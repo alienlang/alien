@@ -1901,6 +1901,10 @@ export function xanPureBuiltinP(op: unknown): unknown {
     {
       return true;
     }
+    case sym("vec-make"):
+    {
+      return true;
+    }
     case sym("vec-ref"):
     {
       return true;

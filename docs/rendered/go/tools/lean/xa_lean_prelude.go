@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -223,7 +223,7 @@ func xalTaExpandTypeBudget(ty any, taenv any, subst any, active any, depth any, 
 		n := xalProperListLen(args)
 		s := xalUnbangTypeStr(hd)
 		b1 := alWrap((budget - 1))
-		if alEq(hd, alSym("quote")) {
+		if (alEq(hd, alSym("quote")) || alTruthy(xalT18CtrTypeP(ty))) {
 			return alCons(true, alCons(ty, b1))
 		} else if alTruthy(xalT14RefTypeP(ty)) {
 			return xalLetOk(
@@ -999,7 +999,7 @@ func xalVerifyPurityWithParsed(parsed any, tmap any, fnTmap any, allowed any, ef
 				return alCons(nil, alCat("purity violation in defun ", alStr(alAt(drec, 0)), ": impure concurrency or effectful function type is unsupported in pure Lean extraction"))
 			} else {
 				fname := alStr(alAt(drec, 0))
-				bnd0 := xalPureAddSyms(alAt(drec, 1), map[any]any{})
+				bnd0 := xalT18PureAddTypedParams(alAt(drec, 1), alAt(drec, 3), map[any]any{})
 				ensBnd := alPut(bnd0, alSym("result"), true)
 				stk0 := xalPurePush(reverse(alAt(drec, 2)), bnd0, nil)
 				stk1 := xalPurePush(reverse(alAt(drec, 8)), bnd0, stk0)
@@ -3619,6 +3619,7 @@ func xalEmitPreludeParts() []struct{ Head string; Tail string } {
 		alCons("Text", xalEmitPreludeStrings()),
 		alCons("", alCat(xalEmitPreludeBytes(), xalEmitPreludeIndexedContainers())),
 		alCons("Text", xalEmitPreludePrinting()),
+		alCons("", xalEmitPreludeT18()),
 	}
 }
 
@@ -3676,6 +3677,7 @@ func xalEmitPreludeExports() any {
 			"aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
 			"aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
 			xalEmitPreludeBytesExports(),
+			xalEmitPreludeT18Exports(),
 		},
 	)
 }
@@ -3736,6 +3738,31 @@ func xalTenvSop(tenv any) any {
 		return nil
 	} else {
 		return alAt(tenv, 3)
+	}
+}
+
+// Extracts the Wave-T15 structural record shape registry from slot 5 of `tenv`, or nil when absent.
+func xalTenvRmap(tenv any) any {
+	if ((!(tenv == nil)) && (alLen(tenv) >= 6)) {
+		return alAt(tenv, 5)
+	} else {
+		return nil
+	}
+}
+
+// Returns a copy of `tenv` carrying the structural record shape registry `rmap` in slot 5.
+func xalTenvWithRmap(tenv any, rmap any) any {
+	if (tenv == nil) {
+		return nil
+	} else {
+		return []any{
+			alAt(tenv, 0),
+			alAt(tenv, 1),
+			alAt(tenv, 2),
+			alAt(tenv, 3),
+			func() any { if (alLen(tenv) >= 5) { return alAt(tenv, 4) }; return nil }(),
+			rmap,
+		}
 	}
 }
 

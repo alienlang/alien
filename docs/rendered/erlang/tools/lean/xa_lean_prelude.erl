@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_ta_expand_type_budget/6, xal_ta_expand_type/5, xal_ta_expand_params/5, xal_ta_expand_let_binds/5, xal_ta_expand_mv_binders/5, xal_ta_expand_cond_cls/5, xal_ta_expand_case_cls/5, xal_ta_expand_match_cls/5, xal_ta_expand_expr_list/5, xal_ta_expand_expr/4, xal_ta_expand_struct_fields/5, xal_ta_expand_data_vars/5, xal_ta_collect_loop/6, xal_ta_validate_all/4, xal_ta_rw_forms_loop/5, xal_has_sym_loop/2, xal_has_norm_type_sym_loop/1, xal_expand_type_aliases/1, xal_param_dup_ci_p/2, xal_verify_purity_with_parsed/6, xal_modeled_name_conflict/1, xal_verify_purity_and_parse/1, xal_verify_purity_loop/1, xal_reg_variants_loop/4, xal_reg_struct_ops_fields/5, xal_reg_struct_ops/2, xal_collect_parsed_loop/10, xal_add_uniq/2, xal_collect_calls_loop/3, xal_build_callgraph_loop/3, xal_build_noself_cg_loop/3, xal_scc_trim/2, xal_scc_close/4, xal_scc_scan/7, xal_scc_nonterminal_edge_p/2, xal_find_cycles_loop/4, xal_find_cycles/2, xal_deps_ready_p/3, xal_topo_pick/5, xal_topo_sort_loop/5, xal_build_allowed_map/2, xal_topo_sort/2, xal_check_dup_variants_in_vs/3, xal_check_dup_tdecls_loop/3, xal_tdecl_name/1, xal_build_tdecl_name_map/2, xal_collect_ty_deps/4, xal_collect_tylist_deps/4, xal_collect_variants_deps/4, xal_build_tdecl_deps/3, xal_tdecl_topo_pick/5, xal_tdecl_topo_sort_loop/5, xal_topo_sort_tdecls/1, xal_fx_mod_const/0, xal_fx_half_const/0, xal_div_op_p/1, xal_fx_div_op_p/1, xal_zero_lit_p/2, xal_nonzero_lit_p/2, xal_int_bin_only_op_p/1, xal_int_arith_op_p/1, xal_int_cmp_op_p/1, xal_pure_int_cond_p/2, xal_pure_int_args_p/2, xal_pure_int_binds_p/3, xal_bind_names/2, xal_pure_int_expr_p/2, xal_defun_pure_int_p/1, xal_lean_keyword_p/1, xal_is_ident_char/1, xal_san_char/1, xal_san_loop/5, xal_lean_ident/1, xal_var_encode_loop/5, xal_lean_var/1, xal_esc_loop/5, xal_lean_str/1, xal_data_tag/2, xal_lean_int/1, xal_aval_ctor_pats/0, xal_decaval_fragments/2, xal_decaval_offdiag_inner/3, xal_decaval_offdiag_loop/3, xal_emit_decaval_offdiag/0, xal_emit_prelude_body/0, xal_emit_prelude/1, xal_emit_prelude_exports/0, xal_emit_prelude_import/1, xal_tenv_smap/1, xal_tenv_dmap/1, xal_tenv_vmap/1, xal_tenv_sop/1, xal_emit_datum_list/2, xal_emit_datum/1, xal_emit_expr_list/6, xal_fold_left/3, xal_fold_right_rev/3, xal_emit_progn/5, xal_emit_and/5, xal_emit_or/5, xal_emit_cond_default_p/4, xal_emit_cond/5]).
+-export([xal_ta_expand_type_budget/6, xal_ta_expand_type/5, xal_ta_expand_params/5, xal_ta_expand_let_binds/5, xal_ta_expand_mv_binders/5, xal_ta_expand_cond_cls/5, xal_ta_expand_case_cls/5, xal_ta_expand_match_cls/5, xal_ta_expand_expr_list/5, xal_ta_expand_expr/4, xal_ta_expand_struct_fields/5, xal_ta_expand_data_vars/5, xal_ta_collect_loop/6, xal_ta_validate_all/4, xal_ta_rw_forms_loop/5, xal_has_sym_loop/2, xal_has_norm_type_sym_loop/1, xal_expand_type_aliases/1, xal_param_dup_ci_p/2, xal_verify_purity_with_parsed/6, xal_modeled_name_conflict/1, xal_verify_purity_and_parse/1, xal_verify_purity_loop/1, xal_reg_variants_loop/4, xal_reg_struct_ops_fields/5, xal_reg_struct_ops/2, xal_collect_parsed_loop/10, xal_add_uniq/2, xal_collect_calls_loop/3, xal_build_callgraph_loop/3, xal_build_noself_cg_loop/3, xal_scc_trim/2, xal_scc_close/4, xal_scc_scan/7, xal_scc_nonterminal_edge_p/2, xal_find_cycles_loop/4, xal_find_cycles/2, xal_deps_ready_p/3, xal_topo_pick/5, xal_topo_sort_loop/5, xal_build_allowed_map/2, xal_topo_sort/2, xal_check_dup_variants_in_vs/3, xal_check_dup_tdecls_loop/3, xal_tdecl_name/1, xal_build_tdecl_name_map/2, xal_collect_ty_deps/4, xal_collect_tylist_deps/4, xal_collect_variants_deps/4, xal_build_tdecl_deps/3, xal_tdecl_topo_pick/5, xal_tdecl_topo_sort_loop/5, xal_topo_sort_tdecls/1, xal_fx_mod_const/0, xal_fx_half_const/0, xal_div_op_p/1, xal_fx_div_op_p/1, xal_zero_lit_p/2, xal_nonzero_lit_p/2, xal_int_bin_only_op_p/1, xal_int_arith_op_p/1, xal_int_cmp_op_p/1, xal_pure_int_cond_p/2, xal_pure_int_args_p/2, xal_pure_int_binds_p/3, xal_bind_names/2, xal_pure_int_expr_p/2, xal_defun_pure_int_p/1, xal_lean_keyword_p/1, xal_is_ident_char/1, xal_san_char/1, xal_san_loop/5, xal_lean_ident/1, xal_var_encode_loop/5, xal_lean_var/1, xal_esc_loop/5, xal_lean_str/1, xal_data_tag/2, xal_lean_int/1, xal_aval_ctor_pats/0, xal_decaval_fragments/2, xal_decaval_offdiag_inner/3, xal_decaval_offdiag_loop/3, xal_emit_decaval_offdiag/0, xal_emit_prelude_body/0, xal_emit_prelude/1, xal_emit_prelude_exports/0, xal_emit_prelude_import/1, xal_tenv_smap/1, xal_tenv_dmap/1, xal_tenv_vmap/1, xal_tenv_sop/1, xal_tenv_rmap/1, xal_tenv_with_rmap/2, xal_emit_datum_list/2, xal_emit_datum/1, xal_emit_expr_list/6, xal_fold_left/3, xal_fold_right_rev/3, xal_emit_progn/5, xal_emit_and/5, xal_emit_or/5, xal_emit_cond_default_p/4, xal_emit_cond/5]).
 
 %% Expands type aliases in one type expression with a shared step/node budget, rejecting cycles, arity errors, and DoS blowups.
 xal_ta_expand_type_budget(Ty, Taenv, Subst, Active, Depth, Budget) ->
@@ -51,7 +51,7 @@ xal_ta_expand_type_budget(Ty, Taenv, Subst, Active, Depth, Budget) ->
                         N = xal_proper_list_len(Args),
                         S = xal_unbang_type_str(Hd),
                         B1_1 = al_wrap((Budget - 1)),
-                        case (Hd =:= quote) of
+                        case ((Hd =:= quote) orelse al_truthy(xal_t18_ctr_type_p(Ty))) of
                             true -> [true | al_cons(Ty, B1_1)];
                             false -> case al_truthy(xal_t14_ref_type_p(Ty)) of
                                 true -> xal_let_ok(
@@ -881,7 +881,7 @@ xal_verify_purity_with_parsed(Parsed, Tmap, FnTmap, Allowed, Effects, Vmap) ->
                                             (al_null(al_at(Drec, 4)) orelse al_truthy(xal_type_pure_ok_p(al_at(Drec, 4)))))) of
                                             true -> al_cons(nil, ("purity violation in defun " ++ al_str(al_at(Drec, 0)) ++ ": impure concurrency or effectful function type is unsupported in pure Lean extraction"));
                                             false -> Fname = al_str(al_at(Drec, 0)),
-                                            Bnd0 = xal_pure_add_syms(al_at(Drec, 1), #{}),
+                                            Bnd0 = xal_t18_pure_add_typed_params(al_at(Drec, 1), al_at(Drec, 3), #{}),
                                             EnsBnd = al_put(Bnd0, result, true),
                                             Stk0 = xal_pure_push(lists:reverse(al_at(Drec, 2)), Bnd0, nil),
                                             Stk1 = xal_pure_push(lists:reverse(al_at(Drec, 8)), Bnd0, Stk0),
@@ -3437,7 +3437,8 @@ xal_emit_prelude_parts() ->
         al_cons("Equality", xal_emit_prelude_list_operations()),
         al_cons("Text", xal_emit_prelude_strings()),
         al_cons("", (xal_emit_prelude_bytes() ++ xal_emit_prelude_indexed_containers())),
-        al_cons("Text", xal_emit_prelude_printing())
+        al_cons("Text", xal_emit_prelude_printing()),
+        al_cons("", xal_emit_prelude_t18())
     ].
 
 %% Emit the full prelude in its original declaration order for ordinary extraction.
@@ -3485,7 +3486,8 @@ xal_emit_prelude_exports() ->
             "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign ",
             "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
             "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
-            xal_emit_prelude_bytes_exports()
+            xal_emit_prelude_bytes_exports(),
+            xal_emit_prelude_t18_exports()
         ]
     ).
 
@@ -3537,6 +3539,31 @@ xal_tenv_sop(Tenv) ->
     case (Tenv =:= nil orelse Tenv =:= []) of
         true -> nil;
         false -> al_at(Tenv, 3)
+    end.
+
+%% Extracts the Wave-T15 structural record shape registry from slot 5 of `tenv`, or nil when absent.
+xal_tenv_rmap(Tenv) ->
+    case ((not (Tenv =:= nil orelse Tenv =:= [])) andalso (al_len(Tenv) >= 6)) of
+        true -> al_at(Tenv, 5);
+        false -> nil
+    end.
+
+%% Returns a copy of `tenv` carrying the structural record shape registry `rmap` in slot 5.
+xal_tenv_with_rmap(Tenv, Rmap) ->
+    case (Tenv =:= nil orelse Tenv =:= []) of
+        true -> nil;
+        false ->
+            al_vec([
+                al_at(Tenv, 0),
+                al_at(Tenv, 1),
+                al_at(Tenv, 2),
+                al_at(Tenv, 3),
+                case (al_len(Tenv) >= 5) of
+                    true -> al_at(Tenv, 4);
+                    false -> nil
+                end,
+                Rmap
+            ])
     end.
 
 %% Emits a list of quoted S-expression elements as Lean `AVal` datum expressions.

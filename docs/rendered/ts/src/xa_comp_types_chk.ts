@@ -2837,13 +2837,16 @@ export function xaStrictCheckBodyLoop(stk: unknown, st0: unknown, fn: unknown): 
   }
 }
 
-/** Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`. */
+/**
+ * Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`; the
+ * reserved element binder `__xa_re` of a generated element-refinement check is exempt (user code cannot bind it).
+ */
 export function xaStrictCheckTypedBinders(bs: unknown, st0: unknown, fn: unknown, what: unknown): unknown {
   if ((pairp(bs) === null)) {
     return true;
   } else {
     const b = head(bs);
-    if ((pairp(b) && pairp(tail(b)))) {
+    if ((pairp(b) && pairp(tail(b)) && (!(al_eq(head(b), sym("__xa_re")))))) {
       const _ok = xaStrictCheckRawTypeLoop([nth(1n, b)], st0, fn, (what + (" " + al_str(head(b)))));
       return xaStrictCheckTypedBinders(tail(bs), st0, fn, what);
     } else {

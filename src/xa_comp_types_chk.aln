@@ -1922,12 +1922,13 @@
                  (xa-strict-check-body-loop (xa-strict-push-cond-cls args rem) st0 fn))
                 (t (xa-strict-check-body-loop (xa-rev-prepend args rem) st0 fn))))))))))
 
-;; Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`.
+;; Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`; the
+;; reserved element binder `__xa_re` of a generated element-refinement check is exempt (user code cannot bind it).
 (def xa-strict-check-typed-binders (bs st0 fn what)
   (if (null (pairp bs))
     t
     (let ((b (car bs)))
-      (if (and (pairp b) (pairp (cdr b)))
+      (if (and (pairp b) (pairp (cdr b)) (not (eq (car b) '__xa_re)))
         (let ((_ok (xa-strict-check-raw-type-loop (list (nth 1 b)) st0 fn (cat what (cat " " (str (car b)))))))
           (xa-strict-check-typed-binders (cdr bs) st0 fn what))
         (xa-strict-check-typed-binders (cdr bs) st0 fn what)))))

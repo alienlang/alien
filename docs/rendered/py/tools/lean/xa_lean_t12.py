@@ -1302,7 +1302,13 @@ def xal_t14_after_pat_p(p: Any) -> bool:
 def xal_t14_check_unextracted(parsed: list[Any], top_other: list[Any], defuns: list[Any], tenv: Any, crefs: dict[Any, bool]) -> tuple[bool, Any]:
     ctors = xal_t14_union_names(xal_t14_proof_ctor_names(tenv, defuns), crefs)
     fns = xal_collect_req_names(defuns, tenv, xal_t14_proof_fn_names(defuns, tenv, {}))
-    names = xal_t14_with_writes(xal_t14_union_names(ctors, fns), ctors)
+    u0 = xal_t14_union_names(ctors, fns)
+    names0 = xal_t14_with_writes(u0, ctors)
+    names = (
+        map_put(map_put(map_put(names0, sym("vec-set"), True), sym("put"), True), sym("map-put"), True)
+        if al_truthy(xal_t18_has_refined_types_p(defuns, xal_tenv_rmap(tenv)))
+        else names0
+    )
     if al_num_eq(al_len(names), 0):
         return cons(True, None)
     else:
@@ -1312,7 +1318,7 @@ def xal_t14_check_unextracted(parsed: list[Any], top_other: list[Any], defuns: l
         else:
             return cons(
                 None,
-                ("Lean verify error: a top-level expression or effectful function uses '" + str(hit) + "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition" + " the Lean model assumes; move the code into a typed pure function so it is proved")
+                ("Lean verify error: a top-level expression or effectful function uses '" + str(hit) + "', which builds, rewrites or assumes a refined ADT, record, container or struct field, or has a precondition" + " the Lean model assumes; move the code into a typed pure function so it is proved")
             )
 
 # Adds the raw positional writes `vec-set` and `put` once any constructor stores a proof: applied to such a value
@@ -1327,7 +1333,12 @@ def xal_t14_with_writes(names: dict[Any, bool], ctors: dict[Any, bool]) -> dict[
 # constructor argument, so the value could break the invariant that typed `match` binders assume.
 def xal_t14_check_untyped_ctors(defuns: list[Any], tsigs: Any, tenv: Any) -> tuple[bool, Any]:
     ctors = xal_t14_proof_ctor_names(tenv, defuns)
-    names = xal_t14_with_writes(ctors, ctors)
+    names0 = xal_t14_with_writes(ctors, ctors)
+    names = (
+        map_put(map_put(map_put(names0, sym("vec-set"), True), sym("put"), True), sym("map-put"), True)
+        if al_truthy(xal_t18_has_refined_types_p(defuns, xal_tenv_rmap(tenv)))
+        else names0
+    )
     if al_num_eq(al_len(names), 0):
         return xal_t14_check_typed_proof_sigs(defuns, tsigs, tenv)
     else:

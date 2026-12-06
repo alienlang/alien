@@ -2545,6 +2545,7 @@ function xalCheckPureRegularCall(hd: unknown, expr: unknown, bnd: unknown, rem: 
     return cons(null, xalBuiltinArityProblem(hd, tail(expr)));
   } else if ((al_truthy(xalPureSpecialP(hd)) ||
     al_truthy(xalPureBuiltinP(hd)) ||
+    al_truthy(xalT18ContractHeadP(hd)) ||
     ((!(allowed === null)) && allowed.has(hd)))) {
     if (al_truthy(xalProperListP(tail(expr)))) {
       return xalCheckExprPureLoop(xalPurePush(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap, epset);
@@ -3520,6 +3521,8 @@ function xalEffArgsPureP(targs: unknown, allParams: unknown): unknown {
 export function xalTypeExprPWithEff(expr: unknown, tmap: unknown, epset: unknown, allowBang: unknown, inArg: unknown): unknown {
   if (al_truthy(xalT14RefTypeP(expr))) {
     return xalTypeExprPWithEff(head(tail(expr)), tmap, epset, null, null);
+  } else if (al_truthy(xalT18CtrTypeP(expr))) {
+    return true;
   } else if ((expr === null)) {
     return al_bool((inArg === null));
   } else if (symbolp(expr)) {

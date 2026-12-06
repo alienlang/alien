@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -63,7 +63,7 @@ pub fn xal_ta_expand_type_budget(ty: Val, taenv: Val, subst: Val, active: Val, d
         let n = xal_proper_list_len(args);
         let s = xal_unbang_type_str(hd);
         let b1 = al_wrap((budget - 1));
-        if al_eq(hd, sym("quote")) {
+        if (al_eq(hd, sym("quote")) || al_truthy(&(xal_t18_ctr_type_p(ty)))) {
             cons(true, cons(ty, b1))
         } else if al_truthy(&(xal_t14_ref_type_p(ty))) {
             xal_let_ok(
@@ -852,7 +852,7 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
                 )
             } else {
                 let fname = (al_at(drec, 0)).to_string();
-                let bnd0 = xal_pure_add_syms(al_at(drec, 1), HashMap::new());
+                let bnd0 = xal_t18_pure_add_typed_params(al_at(drec, 1), al_at(drec, 3), HashMap::new());
                 let ens_bnd = map_put(bnd0, sym("result"), true);
                 let stk0 = xal_pure_push(reverse(al_at(drec, 2)), bnd0, None);
                 let stk1 = xal_pure_push(reverse(al_at(drec, 8)), bnd0, stk0);
@@ -3365,7 +3365,8 @@ fn xal_emit_prelude_parts() -> Vec<(String, String)> {
         cons("Equality", xal_emit_prelude_list_operations()),
         cons("Text", xal_emit_prelude_strings()),
         cons("", concat(xal_emit_prelude_bytes(), xal_emit_prelude_indexed_containers())),
-        cons("Text", xal_emit_prelude_printing())
+        cons("Text", xal_emit_prelude_printing()),
+        cons("", xal_emit_prelude_t18())
     ]
 }
 
@@ -3422,7 +3423,8 @@ pub fn xal_emit_prelude_exports() -> Val {
             "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign ",
             "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
             "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
-            xal_emit_prelude_bytes_exports()
+            xal_emit_prelude_bytes_exports(),
+            xal_emit_prelude_t18_exports()
         ]
     )
 }
@@ -3483,6 +3485,31 @@ pub fn xal_tenv_sop(tenv: Val) -> Val {
         None
     } else {
         al_at(tenv, 3)
+    }
+}
+
+/// Extracts the Wave-T15 structural record shape registry from slot 5 of `tenv`, or nil when absent.
+pub fn xal_tenv_rmap(tenv: Val) -> Val {
+    if ((!tenv.is_none()) && (tenv.len() >= 6)) {
+        al_at(tenv, 5)
+    } else {
+        None
+    }
+}
+
+/// Returns a copy of `tenv` carrying the structural record shape registry `rmap` in slot 5.
+pub fn xal_tenv_with_rmap(tenv: Val, rmap: Val) -> Val {
+    if tenv.is_none() {
+        None
+    } else {
+        vec![
+            al_at(tenv, 0),
+            al_at(tenv, 1),
+            al_at(tenv, 2),
+            al_at(tenv, 3),
+            (if (tenv.len() >= 5) { al_at(tenv, 4) } else { None }),
+            rmap
+        ]
     }
 }
 

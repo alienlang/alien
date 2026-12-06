@@ -764,7 +764,7 @@ func xanVcEvalVecCtorBrs(brs any, mode any, targetK any, acc any) any {
 			return xanLetOk(
 				(_tc(xanVcCheckArgKinds(aks, eks, alSym("tuple"))))(s1(xanVcProveTupleSlotRanges(aids, aks, eks, st))),
 				func() any {
-					ar := xanStApp(s1, "tuple", alSym("tuple"), aids, targetK)
+					ar := xanStApp(xanT12AddUtdFacts(s1, aids, aks), "tuple", alSym("tuple"), aids, targetK)
 					tid := alHead(ar)
 					s2 := xanStAssumeTupleLen(alTail(ar), tid, targetK)
 					rk := func() any { if alTruthy(xanAnyUtdP(aks)) { return xanUtdKind(targetK) }; return targetK }()
@@ -776,7 +776,7 @@ func xanVcEvalVecCtorBrs(brs any, mode any, targetK any, acc any) any {
 			return xanLetOk(
 				(s1(xanVcCheckVecHomogElems(aids, aks, ek, st)))(),
 				func() any {
-					ar := xanStApp(s1, "vec", alSym("vec"), aids, targetK)
+					ar := xanStApp(xanT12AddUtdFacts(s1, aids, aks), "vec", alSym("vec"), aids, targetK)
 					return xanVcEvalVecCtorBrs(
 						alTail(brs),
 						mode,
@@ -803,7 +803,7 @@ func xanVcEvalVecCtorBrs(brs any, mode any, targetK any, acc any) any {
 					return xanLetOk(
 						(s1(xanVcProveTupleSlotRanges(aids, aks, eks, st)))(),
 						func() any {
-							ar := xanStApp(s1, "tuple", alSym("tuple"), aids, tupK)
+							ar := xanStApp(xanT12AddUtdFacts(s1, aids, aks), "tuple", alSym("tuple"), aids, tupK)
 							tid := alHead(ar)
 							s2 := xanStAssumeTupleLen(alTail(ar), tid, tupK)
 							rk := func() any { if alTruthy(hasUtd) { return xanUtdKind(tupK) }; return tupK }()
@@ -831,10 +831,14 @@ func xanVcEvalVecCtor(args any, env any, st any, genv any, expK any) any {
 			)
 		}
 	} else if (pairp(innerEk) && alEq(alHead(innerEk), alSym("vec"))) {
-		return xanLetOk(
-			(ar(xanVcEvalArgsTyped(args, xanRepeatKind(alen, alTail(innerEk), nil), env, st, genv)))(),
-			xanVcEvalVecCtorBrs(ar, alSym("pvec-typed"), innerEk, nil),
-		)
+		if alTruthy(xanT18RefContainerKindP(innerEk)) {
+			return xanT18EvalVecCtorRef(args, env, st, genv, innerEk)
+		} else {
+			return xanLetOk(
+				(ar(xanVcEvalArgsTyped(args, xanRepeatKind(alen, alTail(innerEk), nil), env, st, genv)))(),
+				xanVcEvalVecCtorBrs(ar, alSym("pvec-typed"), innerEk, nil),
+			)
+		}
 	} else if (alEq(innerEk, alSym("vec")) || (alen == 0)) {
 		return xanLetOk(
 			(ar(xanVcEvalArgs(args, env, st, genv)))(),
@@ -1657,7 +1661,11 @@ func xanVcEval(expr any, env any, st any, genv any, expK any) any {
 		s2 := xanStAddEqInt(alTail(lr), xanLinAdd(xanLinVar(alHead(lr)), xanLinConst((0 - alLen(expr)))))
 		return alCons(true, []any{[]any{alHead(ar), alSym("str"), s2}})
 	} else if vecp(expr) {
-		return xanVcEvalVecLitTyped(st, xanVecToList(expr), expK)
+		if (pairp(expK) && alEq(alHead(expK), alSym("vec")) && alTruthy(xanT18RefContainerKindP(expK))) {
+			return xanT18EvalVecLitRef(st, xanVecToList(expr), expK, genv)
+		} else {
+			return xanVcEvalVecLitTyped(st, xanVecToList(expr), expK)
+		}
 	} else if symbolp(expr) {
 		if alHas(env, expr) {
 			bk := alGet(env, expr)
@@ -1758,7 +1766,11 @@ func xanVcEvalApp(hd any, args any, alen any, expr any, env any, st any, genv an
 			return alCons(nil, "Unsupported quoted literal in verified contract")
 		}
 	} else if alEq(hd, alSym("__xa_vec_lit")) {
-		return xanVcEvalVecLitTyped(st, args, expK)
+		if (pairp(expK) && alEq(alHead(expK), alSym("vec")) && alTruthy(xanT18RefContainerKindP(expK))) {
+			return xanT18EvalVecLitRef(st, args, expK, genv)
+		} else {
+			return xanVcEvalVecLitTyped(st, args, expK)
+		}
 	} else if alEq(hd, alSym("and")) {
 		return xanVcEvalAnd(args, env, st, genv, expK)
 	} else if alEq(hd, alSym("or")) {
@@ -1891,7 +1903,11 @@ func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv a
 			if alTruthy(isPair) {
 				return alHead(alTail(expK))
 			} else if (pairp(expK) && alEq(alHead(expK), alSym("list"))) {
-				return alTail(expK)
+				if alTruthy(xanT12RefKP(alTail(expK))) {
+					return xanT12RefKBase(alTail(expK))
+				} else {
+					return alTail(expK)
+				}
 			} else {
 				return nil
 			}
@@ -1907,7 +1923,7 @@ func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv a
 		}()
 		return xanLetOk(
 			(ar(xanVcEvalArgsTyped(args, []any{headEk, tailEk}, env, st, genv)))(),
-			xanVcEvalConsBrs(ar, expK, nil),
+			xanT18EvalConsBrs(ar, expK, genv, nil),
 		)
 	} else if alEq(hd, alSym("list")) {
 		if (args == nil) {
@@ -1954,10 +1970,32 @@ func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv a
 		alEq(hd, alSym("i32-vec-sum")) ||
 		alEq(hd, alSym("u8-vec-sum")) ||
 		alEq(hd, alSym("vec-len")) ||
-		alEq(hd, alSym("vec-ref")) ||
 		alEq(hd, alSym("len")) ||
 		alEq(hd, alSym("length"))) {
 		return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalVecOp(hd, ar, nil))
+	} else if (alEq(hd, alSym("vec-ref")) ||
+		alEq(hd, alSym("at")) ||
+		alEq(hd, alSym("vec-make")) ||
+		alEq(hd, alSym("vec-set")) ||
+		alEq(hd, alSym("car")) ||
+		alEq(hd, alSym("cdr")) ||
+		alEq(hd, alSym("nth")) ||
+		alEq(hd, alSym("pvec-empty")) ||
+		alEq(hd, alSym("pvec-len")) ||
+		alEq(hd, alSym("pvec-ref")) ||
+		alEq(hd, alSym("pvec-set")) ||
+		alEq(hd, alSym("pvec-push")) ||
+		alEq(hd, alSym("make-map")) ||
+		alEq(hd, alSym("map")) ||
+		alEq(hd, alSym("has")) ||
+		alEq(hd, alSym("map-has")) ||
+		alEq(hd, alSym("get")) ||
+		alEq(hd, alSym("map-get")) ||
+		alEq(hd, alSym("put")) ||
+		alEq(hd, alSym("map-put")) ||
+		alEq(hd, alSym("del")) ||
+		alEq(hd, alSym("map-del"))) {
+		return xanT18EvalOp(hd, args, alen, env, st, genv, expK)
 	} else if ((alEq(hd, alSym("has")) || alEq(hd, alSym("map-has"))) && (alen == 2)) {
 		return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcMapMembership(ar, nil))
 	} else if (alEq(hd, alSym("map-get-or")) ||
@@ -1966,12 +2004,12 @@ func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv a
 		alEq(hd, alSym("pvec-get-or"))) {
 		return xanLetOk(
 			(ar(xanVcEvalArgsTyped(args, []any{nil, nil, expK}, env, st, genv)))(),
-			xanVcEvalSafeStdlib(hd, ar, nil),
+			xanT18EvalGetOrRef(hd, ar, genv, nil),
 		)
 	} else if alEq(hd, alSym("list-head-or")) {
 		return xanLetOk(
 			(ar(xanVcEvalArgsTyped(args, []any{alSym("empty-list"), expK}, env, st, genv)))(),
-			xanVcEvalSafeStdlib(hd, ar, nil),
+			xanT18EvalGetOrRef(hd, ar, genv, nil),
 		)
 	} else if alEq(hd, alSym("try-parse-lisp")) {
 		return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalSafeStdlib(hd, ar, nil))
@@ -2610,7 +2648,12 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 		srec := alAt(sinfo, 2)
 		tps := alAt(srec, 0)
 		fspecs := alAt(srec, 1)
-		isRaw := xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv))
+		isRaw := alAnd(
+			(!(alTruthy(stringEqAt(stringDowncase(alStr(sn)), 0, xanT15RecPfx())))),
+			func() any {
+				return xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv))
+			},
+		)
 		intLo := func() any { if alTruthy(isRaw) { return xanI64RawMin() }; return xanFxMin() }()
 		intHi := func() any { if alTruthy(isRaw) { return xanI64RawMax() }; return xanFxMax() }()
 		if alTruthy(xanTypeMentionsFutureP(sn, xanGeSmap(genv), xanGeDmap(genv), map[any]any{})) {
@@ -2724,7 +2767,7 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 										pairp(alAt(sd, 1)) &&
 										alEq(alHead(alAt(sd, 1)), alSym("smake")) &&
 										alEq(alTail(alAt(sd, 1)), sn)) {
-										return xanStAddTeq(s1b, gid, nth(fidx, alAt(sd, 2)))
+										return xanT18LinkOptSmake(s1b, gid, nth(fidx, alAt(sd, 2)), fk)
 									} else {
 										return s1b
 									}
@@ -3008,85 +3051,136 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 				inContract := alEq(xanStMode(st0), alSym("off"))
 				outK := func() any { if (alTruthy(inContract) && (!alTruthy(xanValuesKindP(resK)))) { return xanUtdKind(resK) }; return resK }()
 				return xanLetOk(
-					(tchk(xanVcCheckArgKinds(aks, pkinds, fname)))(
-						_ul(
-							xanT14UtdInvArgs(
-								aks,
-								aids,
-								st0,
-								pkinds,
-								xanGeSmap(genv),
-								xanGeDmap(genv),
-								alCat("call to ", alStr(fname)),
-							),
-						),
-						cchk(func() any { if alTruthy(inContract) { return xanVcContractGuardCheck(aks, pkinds, xanSigParamGuardedP(sig), fname) }; return alCons(true, nil) }()),
-						stA0(
-							xanVcGuardIntArgs(
-								aids,
-								aks,
-								pkinds,
-								gs,
-								xanFxMin(),
-								xanFxMax(),
-								st0,
-								alCat("call to ", alStr(fname), " i64 arg fix61"),
-							),
-						),
-						stA(func() any { if (instTpBind == nil) { return alCons(true, stA0) }; return xanT12ProveSymsetArgs(aids, aks, pkinds, stA0, gCall, fname) }()),
-					),
+					(cAr(xanT18CheckContainerArgs(aids, aks, pkinds, st0, gCall, fname, nil)))(),
 					func() any {
-						cenv := xanVcBindCallEnv(pnames, aids, aks, pkinds, gs, map[any]any{})
+						st0_2 := alHead(cAr)
+						aks_2 := alTail(cAr)
 						return xanLetOk(
-							(st1r(xanVcProvePredsOnSt(reqs, cenv, xanStEvOff(stA), gCall, alCat("requires of ", alStr(fname)))))(),
+							(tchk(xanVcCheckArgKinds(aks_2, pkinds, fname)))(
+								_ul(
+									xanT14UtdInvArgs(
+										aks_2,
+										aids,
+										st0_2,
+										pkinds,
+										xanGeSmap(genv),
+										xanGeDmap(genv),
+										alCat("call to ", alStr(fname)),
+									),
+								),
+								cchk(func() any { if alTruthy(inContract) { return xanVcContractGuardCheck(aks_2, pkinds, xanSigParamGuardedP(sig), fname) }; return alCons(true, nil) }()),
+								stA0(
+									xanVcGuardIntArgs(
+										aids,
+										aks_2,
+										pkinds,
+										gs,
+										xanFxMin(),
+										xanFxMax(),
+										st0_2,
+										alCat("call to ", alStr(fname), " i64 arg fix61"),
+									),
+								),
+								stA(func() any { if (instTpBind == nil) { return alCons(true, stA0) }; return xanT12ProveSymsetArgs(aids, aks_2, pkinds, stA0, gCall, fname) }()),
+							),
 							func() any {
-								st1 := xanStEvRestore(st1r, stA)
-								if alEq(fname, xanGeCurFn(genv)) {
-									return xanLetOk(
-										(s3r(
-											func() any {
-												if (!(xanGeCurDecs(genv) == nil)) {
-													return xanLetOk(
-														(mr(xanVcEvalMeasures(decs, cenv, xanStEvOff(st1), gCall, nil)))(),
-														func() any {
-															argDecs := alHead(mr)
-															s2 := alTail(mr)
+								cenv := xanVcBindCallEnv(pnames, aids, aks_2, pkinds, gs, map[any]any{})
+								return xanLetOk(
+									(st1r(xanVcProvePredsOnSt(reqs, cenv, xanStEvOff(stA), gCall, alCat("requires of ", alStr(fname)))))(),
+									func() any {
+										st1 := xanStEvRestore(st1r, stA)
+										if alEq(fname, xanGeCurFn(genv)) {
+											return xanLetOk(
+												(s3r(
+													func() any {
+														if (!(xanGeCurDecs(genv) == nil)) {
 															return xanLetOk(
-																(nn1(xanVcProveAllNonneg(xanGeCurDecs(genv), s2, "decreases current")))(nn2(xanVcProveAllNonneg(argDecs, nn1, "decreases recursive"))),
-																xanVcProveLexDec(xanGeCurDecs(genv), argDecs, nn2),
+																(mr(xanVcEvalMeasures(decs, cenv, xanStEvOff(st1), gCall, nil)))(),
+																func() any {
+																	argDecs := alHead(mr)
+																	s2 := alTail(mr)
+																	return xanLetOk(
+																		(nn1(xanVcProveAllNonneg(xanGeCurDecs(genv), s2, "decreases current")))(nn2(xanVcProveAllNonneg(argDecs, nn1, "decreases recursive"))),
+																		xanVcProveLexDec(xanGeCurDecs(genv), argDecs, nn2),
+																	)
+																}(),
+															)
+														} else {
+															return xanVcProveAdtDec(xanGeCurAdts(genv), aids, st1)
+														}
+													}(),
+												))(),
+												func() any {
+													s3 := xanStEvRestore(s3r, st1)
+													ar := xanStApp(s3, alCat("fn:", alStr(fname)), alCons(alSym("fn"), fname), aids, retK)
+													rid := alHead(ar)
+													return xanLetOk(
+														(s4e(xanStEvent(alTail(ar), alCons(alSym("call"), alStr(fname)), aids)))(),
+														func() any {
+															s4 := func() any {
+																if alTruthy(inContract) {
+																	return s4e
+																} else if alEq(xanUnwrapSingleVal(formalRetK), alSym("int")) {
+																	return xanStAssumeRange(s4e, rid, xanFxMin(), xanFxMax())
+																} else if (alTruthy(retGuarded) && alTruthy(xanTupleKindP(resK))) {
+																	return xanStAssumeTupleLen(s4e, rid, resK)
+																} else {
+																	return s4e
+																}
+															}()
+															ihEnv := alPut(cenv, alSym("result"), alCons(rid, resK))
+															return xanLetOk(
+																(ihr(
+																	xanVcAssumePreds(
+																		func() any { if alTruthy(inContract) { return nil }; return ens }(),
+																		ihEnv,
+																		[]any{xanStEvOff(s4)},
+																		gCall,
+																	),
+																))(),
+																xanVcEvalFnCall(
+																	fname,
+																	alTail(brs),
+																	genv,
+																	expK,
+																	xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(ihr, s4, nil), rid, outK, nil), acc),
+																),
 															)
 														}(),
 													)
-												} else {
-													return xanVcProveAdtDec(xanGeCurAdts(genv), aids, st1)
-												}
-											}(),
-										))(),
-										func() any {
-											s3 := xanStEvRestore(s3r, st1)
-											ar := xanStApp(s3, alCat("fn:", alStr(fname)), alCons(alSym("fn"), fname), aids, retK)
+												}(),
+											)
+										} else if ((!alTruthy(isRec)) && (xanGeIdepth(genv) < 4) && alHas(xanGeFnmap(genv), fname)) {
+											d := alGet(xanGeFnmap(genv), fname)
+											genvIn := xanGeWithInline(gCall, alWrap((xanGeIdepth(genv) + 1)), xanGeTctx(gCall))
+											return xanLetOk(
+												(ir(xanVcEvalProgn(alAt(d, 9), cenv, st1, genvIn, retK)))(gr(xanVcGuardRetBrs(ir, retK, retGuarded, nil))),
+												xanVcEvalFnCall(fname, alTail(brs), genv, expK, xanRevAppend(gr, acc)),
+											)
+										} else {
+											ar := xanStApp(st1, alCat("fn:", alStr(fname)), alCons(alSym("fn"), fname), aids, retK)
 											rid := alHead(ar)
 											return xanLetOk(
-												(s4e(xanStEvent(alTail(ar), alCons(alSym("call"), alStr(fname)), aids)))(),
+												(s2e(xanStEvent(alTail(ar), alCons(alSym("call"), alStr(fname)), aids)))(),
 												func() any {
-													s4 := func() any {
+													s2 := func() any {
 														if alTruthy(inContract) {
-															return s4e
+															return s2e
 														} else if alEq(xanUnwrapSingleVal(formalRetK), alSym("int")) {
-															return xanStAssumeRange(s4e, rid, xanFxMin(), xanFxMax())
+															return xanStAssumeRange(s2e, rid, xanFxMin(), xanFxMax())
 														} else if (alTruthy(retGuarded) && alTruthy(xanTupleKindP(resK))) {
-															return xanStAssumeTupleLen(s4e, rid, resK)
+															return xanStAssumeTupleLen(s2e, rid, resK)
 														} else {
-															return s4e
+															return s2e
 														}
 													}()
-													ihEnv := alPut(cenv, alSym("result"), alCons(rid, resK))
+													eEnv := alPut(cenv, alSym("result"), alCons(rid, resK))
 													return xanLetOk(
-														(ihr(
+														(er(
 															xanVcAssumePreds(
 																func() any { if alTruthy(inContract) { return nil }; return ens }(),
-																ihEnv,
-																[]any{xanStEvOff(s4)},
+																eEnv,
+																[]any{xanStEvOff(s2)},
 																gCall,
 															),
 														))(),
@@ -3095,58 +3189,14 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 															alTail(brs),
 															genv,
 															expK,
-															xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(ihr, s4, nil), rid, outK, nil), acc),
+															xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(er, s2, nil), rid, outK, nil), acc),
 														),
 													)
 												}(),
 											)
-										}(),
-									)
-								} else if ((!alTruthy(isRec)) && (xanGeIdepth(genv) < 4) && alHas(xanGeFnmap(genv), fname)) {
-									d := alGet(xanGeFnmap(genv), fname)
-									genvIn := xanGeWithInline(gCall, alWrap((xanGeIdepth(genv) + 1)), xanGeTctx(gCall))
-									return xanLetOk(
-										(ir(xanVcEvalProgn(alAt(d, 9), cenv, st1, genvIn, retK)))(gr(xanVcGuardRetBrs(ir, retK, retGuarded, nil))),
-										xanVcEvalFnCall(fname, alTail(brs), genv, expK, xanRevAppend(gr, acc)),
-									)
-								} else {
-									ar := xanStApp(st1, alCat("fn:", alStr(fname)), alCons(alSym("fn"), fname), aids, retK)
-									rid := alHead(ar)
-									return xanLetOk(
-										(s2e(xanStEvent(alTail(ar), alCons(alSym("call"), alStr(fname)), aids)))(),
-										func() any {
-											s2 := func() any {
-												if alTruthy(inContract) {
-													return s2e
-												} else if alEq(xanUnwrapSingleVal(formalRetK), alSym("int")) {
-													return xanStAssumeRange(s2e, rid, xanFxMin(), xanFxMax())
-												} else if (alTruthy(retGuarded) && alTruthy(xanTupleKindP(resK))) {
-													return xanStAssumeTupleLen(s2e, rid, resK)
-												} else {
-													return s2e
-												}
-											}()
-											eEnv := alPut(cenv, alSym("result"), alCons(rid, resK))
-											return xanLetOk(
-												(er(
-													xanVcAssumePreds(
-														func() any { if alTruthy(inContract) { return nil }; return ens }(),
-														eEnv,
-														[]any{xanStEvOff(s2)},
-														gCall,
-													),
-												))(),
-												xanVcEvalFnCall(
-													fname,
-													alTail(brs),
-													genv,
-													expK,
-													xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(er, s2, nil), rid, outK, nil), acc),
-												),
-											)
-										}(),
-									)
-								}
+										}
+									}(),
+								)
 							}(),
 						)
 					}(),
@@ -3265,7 +3315,7 @@ func xanVcCheckEnsuresOnBrs(brs any, retK any, ens any, baseEnv any, genv any, n
 		effRet := xanUnwrapSingleVal(retK)
 		guardedRetP := (!alTruthy(xanValuesKindP(retK)))
 		return xanLetOk(
-			(stR(xanVcCheckRetValue(rid, rk, retK, guardedRetP, st, alStr(nm))))(),
+			(cRr(xanT18CheckContainerRet(rid, rk, retK, st, genv, alStr(nm))))(stR(xanVcCheckRetValue(rid, alTail(cRr), retK, guardedRetP, alHead(cRr), alStr(nm)))),
 			func() any {
 				if (ens == nil) {
 					return xanVcCheckEnsuresOnBrs(

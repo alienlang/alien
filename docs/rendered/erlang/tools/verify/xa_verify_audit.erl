@@ -841,14 +841,14 @@ xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
                                     true -> nil;
                                     false -> case ((S =:= "!vec") andalso
                                         ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_t12_tylen_slot_k_p(al_car(al_cdr(Args))))))) of
-                                        true -> Ek = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                        true -> Ek = xan_t18_type_kind_container_elem(al_car(Args), Smap, Dmap, TpBind, Intarg),
                                         case (Ek =:= nil orelse Ek =:= []) of
                                             true -> nil;
                                             false -> al_cons(vec, Ek)
                                         end;
                                         false -> case ((S =:= "!map") andalso (N =:= 2)) of
                                             true -> Kk = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
-                                            Vk = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
+                                            Vk = xan_t18_type_kind_container_elem(al_nth(1, Args), Smap, Dmap, TpBind, Intarg),
                                             case ((Kk =:= nil orelse Kk =:= []) orelse (Vk =:= nil orelse Vk =:= [])) of
                                                 true -> nil;
                                                 false -> [map | al_cons(Kk, Vk)]
@@ -907,27 +907,27 @@ xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
                                                         false -> case (S =:= "future") of
                                                             true -> nil;
                                                             false -> case ((S =:= "list") andalso (N =:= 1)) of
-                                                                true -> Ek_1 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                                                true -> Ek_1 = xan_t18_type_kind_container_elem(al_car(Args), Smap, Dmap, TpBind, Intarg),
                                                                 case (Ek_1 =:= nil orelse Ek_1 =:= []) of
                                                                     true -> nil;
                                                                     false -> al_cons(list, Ek_1)
                                                                 end;
                                                                 false -> case ((S =:= "vec") andalso
                                                                     ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_t12_tylen_slot_k_p(al_car(al_cdr(Args))))))) of
-                                                                    true -> Ek_2 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                                                    true -> Ek_2 = xan_t18_type_kind_container_elem(al_car(Args), Smap, Dmap, TpBind, Intarg),
                                                                     case (Ek_2 =:= nil orelse Ek_2 =:= []) of
                                                                         true -> nil;
                                                                         false -> al_cons(vec, Ek_2)
                                                                     end;
                                                                     false -> case ((S =:= "pvec") andalso (N =:= 1)) of
-                                                                        true -> Ek_3 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                                                        true -> Ek_3 = xan_t18_type_kind_container_elem(al_car(Args), Smap, Dmap, TpBind, Intarg),
                                                                         case (Ek_3 =:= nil orelse Ek_3 =:= []) of
                                                                             true -> nil;
                                                                             false -> al_cons(pvec, Ek_3)
                                                                         end;
                                                                         false -> case ((S =:= "map") andalso (N =:= 2)) of
                                                                             true -> Kk_1 = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
-                                                                            Vk_1 = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
+                                                                            Vk_1 = xan_t18_type_kind_container_elem(al_nth(1, Args), Smap, Dmap, TpBind, Intarg),
                                                                             case ((Kk_1 =:= nil orelse Kk_1 =:= []) orelse (Vk_1 =:= nil orelse Vk_1 =:= [])) of
                                                                                 true -> nil;
                                                                                 false -> [map | al_cons(Kk_1, Vk_1)]
@@ -1371,7 +1371,10 @@ xan_kind_compat_p(Actual, Expected) ->
                                                                                 (is_list(Expected) andalso Expected =/= []) andalso
                                                                                 (al_car(Expected) =:= 'fn-eff')) of
                                                                                 true -> (al_cdr(Actual) =:= al_cdr(al_cdr(Expected)));
-                                                                                false -> nil
+                                                                                false -> case al_truthy(xan_t18_container_widen_compat_p(Actual, Expected)) of
+                                                                                    true -> true;
+                                                                                    false -> nil
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1484,23 +1487,11 @@ xan_kind_guard_compat_p(Actual, Expected, AllowBool) ->
                     true -> xan_kind_guard_compat_p(Actual, al_car(al_cdr(Expected)), AllowBool);
                     false -> case (al_truthy(xan_utd_p(Actual)) andalso (not al_truthy(xan_utd_p(Expected)))) of
                         true -> Inner = al_cdr(Actual),
-                        case al_truthy(xan_tuple_kind_p(Inner)) of
+                        case al_truthy(xan_t18_ref_container_kind_p(Expected)) of
                             true -> nil;
-                            false -> case al_truthy(xan_opt_kind_p(Expected)) of
-                                true -> case al_truthy(AllowBool) of
-                                    true ->
-                                        case al_truthy(xan_bool_or_opt_bool_p(Expected)) of
-                                            true ->
-                                                case ((Inner =:= bool) orelse al_truthy(xan_bool_or_opt_bool_p(Inner))) of
-                                                    true ->
-                                                        xan_kind_compat_p(Inner, Expected);
-                                                    false -> nil
-                                                end;
-                                            false -> nil
-                                        end;
-                                    false -> nil
-                                end;
-                                false -> case al_truthy(xan_union_kind_p(Expected)) of
+                            false -> case al_truthy(xan_tuple_kind_p(Inner)) of
+                                true -> nil;
+                                false -> case al_truthy(xan_opt_kind_p(Expected)) of
                                     true -> case al_truthy(AllowBool) of
                                         true ->
                                             case al_truthy(xan_bool_or_opt_bool_p(Expected)) of
@@ -1514,10 +1505,25 @@ xan_kind_guard_compat_p(Actual, Expected, AllowBool) ->
                                             end;
                                         false -> nil
                                     end;
-                                    false -> case (al_truthy(AllowBool) orelse (not (Inner =:= bool))) of
-                                        true ->
-                                            xan_kind_compat_p(Inner, Expected);
-                                        false -> nil
+                                    false -> case al_truthy(xan_union_kind_p(Expected)) of
+                                        true -> case al_truthy(AllowBool) of
+                                            true ->
+                                                case al_truthy(xan_bool_or_opt_bool_p(Expected)) of
+                                                    true ->
+                                                        case ((Inner =:= bool) orelse al_truthy(xan_bool_or_opt_bool_p(Inner))) of
+                                                            true ->
+                                                                xan_kind_compat_p(Inner, Expected);
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                        false -> case (al_truthy(AllowBool) orelse (not (Inner =:= bool))) of
+                                            true ->
+                                                xan_kind_compat_p(Inner, Expected);
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end

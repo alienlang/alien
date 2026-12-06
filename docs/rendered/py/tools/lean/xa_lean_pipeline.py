@@ -1101,13 +1101,7 @@ def xal_translate_program_opts(forms0, mod_name, use_pre):
 def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
     return xal_let_ok_or(
         xal_fail_mv4,
-        (_internal(
-            (
-                cons(None, "Type error: reserved ADT field marker")
-                if al_truthy(xal_has_sym_loop([forms0], sym("__xat_match_field")))
-                else cons(True, None)
-            )
-        ))(
+        (_internal((cons(None, "Type error: reserved ADT field marker") if al_truthy(xal_has_sym_loop([forms0], sym("__xat_match_field"))) else (cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") if (not (xal_t15_find_sym([forms0], "__xal_t18_") is None)) else cons(True, None)))))(
             nforms(
                 (
                     xal_mnorm_eval(forms0, None)
@@ -1118,7 +1112,7 @@ def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
             t15(xal_t15_desugar(mforms)),
-            tforms(xal_t9c_desugar(head(t15))),
+            tforms(xal_t9c_desugar(al_at(t15, 0))),
             forms1(xal_expand_thread_forms(tforms)),
             forms((cons(True, forms1) if (roots is None) else xal_roots_prune(forms1, roots))),
             pinfo(xal_verify_purity_and_parse(forms))
@@ -1126,25 +1120,28 @@ def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
         (
             lambda parsed:
                 (
-                    lambda defuns, tdecls, laws, def_map, tenv, top_other:
+                    lambda defuns, tdecls, laws, def_map, tenv0, top_other:
                         (
-                            lambda vres:
+                            lambda tenv:
                                 (
-                                    (None, tail(vres), 0, 0)
-                                    if (head(vres) is None)
-                                    else (
-                                        lambda t14:
-                                            (
-                                                (None, tail(t14), 0, 0)
-                                                if (head(t14) is None)
-                                                else (
-                                                    lambda r:
-                                                        (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
-                                                )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, tail(t15)))
-                                            )
-                                    )(xal_t14_check_unextracted(parsed, top_other, defuns, tenv, xal_t12_ctor_ref_names(forms)))
-                                )
-                        )(xal_translate_validate(tdecls, defuns, laws, top_other, tenv))
+                                    lambda vres:
+                                        (
+                                            (None, tail(vres), 0, 0)
+                                            if (head(vres) is None)
+                                            else (
+                                                lambda t14:
+                                                    (
+                                                        (None, tail(t14), 0, 0)
+                                                        if (head(t14) is None)
+                                                        else (
+                                                            lambda r:
+                                                                (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+                                                        )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, al_at(t15, 1)))
+                                                    )
+                                            )(xal_t14_check_unextracted(parsed, top_other, defuns, tenv, xal_t12_ctor_ref_names(forms)))
+                                        )
+                                )(xal_translate_validate(tdecls, defuns, laws, top_other, tenv))
+                        )(xal_tenv_with_rmap(tenv0, al_at(t15, 2)))
                 )(*(xal_collect_parsed_loop(parsed, None, None, None, None, {}, {}, {}, {}, {})))
         )(tail(pinfo))
     )

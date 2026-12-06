@@ -197,11 +197,22 @@ function xalT12ForwardPass(forms, acc) {
       (xalProperListLen(f) === 3n) &&
       symbolp(head(tail(f))) &&
       (!(head(tail(f)) === null)) &&
+      (!acc.has(head(tail(f)))) &&
       symbolp(nth(2n, f)) &&
       (!(nth(2n, f) === null)) &&
-      acc.has(nth(2n, f)) &&
-      (!acc.has(head(tail(f)))))) {
+      acc.has(nth(2n, f)))) {
       return xalT12ForwardPass(tail(forms), mapPut(acc, head(tail(f)), (acc.get(nth(2n, f)) ?? null)));
+    } else if ((al_equal(xalT12HeadName(f), "type") &&
+      (xalProperListLen(f) === 3n) &&
+      symbolp(head(tail(f))) &&
+      (!(head(tail(f)) === null)) &&
+      (!acc.has(head(tail(f)))) &&
+      pairp(nth(2n, f)) &&
+      al_truthy(xalProperListP(nth(2n, f))) &&
+      symbolp(head(nth(2n, f))) &&
+      al_truthy(xalT18CompoundCtrHeadP(xalUnbangTypeStr(head(nth(2n, f))))) &&
+      al_truthy(xalT18HasRefAnywhereP(nth(2n, f), acc, null, 16n)))) {
+      return xalT12ForwardPass(tail(forms), mapPut(acc, head(tail(f)), cons(sym("ctr"), nth(2n, f))));
     } else {
       return xalT12ForwardPass(tail(forms), acc);
     }
@@ -317,6 +328,13 @@ function xalT12RwType(ty, subject, amap, tmap, srefs) {
     return [null, serr];
   } else if (((!(al === null)) && al_eq(head(al), sym("symset")))) {
     return xalT12SymSubject(tail(al), subject);
+  } else if (((!(al === null)) && al_eq(head(al), sym("ctr")))) {
+    const cr = xalT18RwContainer(tail(al), subject, amap, tmap);
+    if (al_eq(al_at(cr, 0n), sym("none"))) {
+      return [sym("ok"), ty, null];
+    } else {
+      return cr;
+    }
   } else if ((!(al === null))) {
     const r = xalT12ResolveRefine(tail(al), amap, tmap, mapPut(new Map(), ty, true), 32n);
     if ((head(r) === null)) {
@@ -364,7 +382,12 @@ function xalT12RwType(ty, subject, amap, tmap, srefs) {
   } else if ((!(xalT12StructInvariant(ty, subject, srefs) === null))) {
     return [sym("ok"), ty, xalT12StructInvariant(ty, subject, srefs)];
   } else {
-    return [sym("ok"), ty, null];
+    const cr = xalT18RwContainer(ty, subject, amap, tmap);
+    if (al_eq(al_at(cr, 0n), sym("none"))) {
+      return [sym("ok"), ty, null];
+    } else {
+      return cr;
+    }
   }
 }
 
@@ -437,6 +460,11 @@ function xalT12RwFieldType(ty, amap, tmap) {
       b,
       [xalT12SymsetFact(xalT12SymsetMembers(xalT12SymsetKind(tail(al))), b, null)]
     ];
+  } else if (((!(al === null)) && al_eq(head(al), sym("ctr")))) {
+    return [
+      null,
+      ("Lean verify error: refined container " + al_str(ty) + " is only modelled at function parameter and return boundaries")
+    ];
   } else if ((!(al === null))) {
     const r = xalT12ResolveRefine(tail(al), amap, tmap, mapPut(new Map(), ty, true), 32n);
     if ((head(r) === null)) {
@@ -484,6 +512,8 @@ function xalT12RwFieldType(ty, amap, tmap) {
     }
   } else if (al_truthy(xalT12RefineZeroPredP(ty, tmap))) {
     return [null, ("Type error: refined field declares a binder but no predicate: " + formatSexp(ty))];
+  } else if ((!(xalT18CheckFieldCtr(ty, amap, tmap) === null))) {
+    return [null, xalT18CheckFieldCtr(ty, amap, tmap)];
   } else {
     return [sym("ok"), ty, null, null];
   }
@@ -1899,6 +1929,17 @@ function xalT12PassDefuns(forms, amap, tmap, srefs, crefs, decls, lvsigs, acc) {
         return xalT12Err(al_at(r, 1n));
       } else {
         return xalT12PassDefuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons([sym("type"), head(tail(f)), xalT14RefType(al_at(r, 1n), al_at(r, 2n), al_at(r, 3n))], acc));
+      }
+    } else if ((al_equal(xalT12HeadName(f), "type") &&
+      (xalProperListLen(f) === 3n) &&
+      symbolp(head(tail(f))) &&
+      amap.has(head(tail(f))) &&
+      al_eq(head((amap.get(head(tail(f))) ?? null)), sym("ctr")))) {
+      const cr = xalT18RwContainer(tail((amap.get(head(tail(f))) ?? null)), sym("__xal_a"), amap, tmap);
+      if (al_eq(al_at(cr, 0n), sym("ok"))) {
+        return xalT12PassDefuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons([sym("type"), head(tail(f)), al_at(cr, 1n)], acc));
+      } else {
+        return xalT12Err(al_at(cr, 1n));
       }
     } else if (al_truthy(xalT12DefunFormP(f))) {
       const r = xalT12RwDefun(f, amap, tmap, srefs, crefs, decls, lvsigs);

@@ -897,7 +897,8 @@
                       (xa-mac-has-match-loop (nth 4 sig))
                       (nth 2 sig)
                       (xa-mac-params-need-p (nth 2 f))
-                      (xa-mac-ret-needs-p (car sig) (nth 1 sig)))
+                      (xa-mac-ret-needs-p (car sig) (nth 1 sig))
+                      (xa-ref-needs-p (list f)))
                   t
                   (xa-mac-top-needs-p (cdr forms)))))
              ((xa-mac-has-match-loop (list f)) t)

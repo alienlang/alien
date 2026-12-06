@@ -508,7 +508,7 @@
     "__xa_recv_stash_take" "__xa_recv_stash_put" "__xa_recv_deadline" "__xa_recv_mbox_raw"
     "__xa_uniq" "__xa_while" "__xa_setq" "__xa_str_range_to_sym" "__xa_map_get_str_range"
     "__xa_mod_priv_meta" "__xa_mod_meta" "__xa_mod_top" "__xa_contract_fail" "__xa_contract_nonnegative"
-    "__xa_contract_assert"
+    "__xa_contract_assert" "__xa_contract_check"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
     "__xa_ffi_cb"))
@@ -1102,7 +1102,7 @@
        ((and (pairp (cdr args)) (symbolp (nth 1 args)) (equal (str (nth 1 args)) "->")
              (xa-lam-ret-has-uniq-p (nth 2 args)))
         (error "Type error: uniqueness annotation ! is not supported in lambda return type"))
-       (t (xa-chk-shape-lam-bind-params (car args)))))
+       (t (xa-chk-shape-lam-bind-params (xa-ref-lam-strip-preds (car args))))))
     ((or (equal hn "bind") (equal hn "mv-let"))
      (if (< n 3) (error "mv-let requires vars, producer, and body") (xa-chk-shape-lam-bind-params (car args))))
     (t (xa-chk-shape-form-b hn args n))))
@@ -2057,7 +2057,7 @@
                 ((equal hn "lambda")
                  (if (null (pairp args))
                    (xa-pure-syntax-loop rem)
-                   (let* ((_idok (xa-pure-id-chk (car args)))
+                   (let* ((_idok (xa-pure-id-chk (xa-ref-lam-strip-preds (car args))))
                           (lh (xa-parse-lambda-hdr args))
                           (_retok (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
                                     (error "Type error: uniqueness annotation ! is not supported in lambda return type")

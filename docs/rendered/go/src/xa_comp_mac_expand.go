@@ -899,6 +899,7 @@ func xaInternalOpNameP(hn any) any {
 		"__xa_contract_fail",
 		"__xa_contract_nonnegative",
 		"__xa_contract_assert",
+		"__xa_contract_check",
 		"__xa_str_range_eq",
 		"__xa_str_range_to_str",
 		"__xa_slice_chk",
@@ -1845,7 +1846,7 @@ func xaChkShapeFormA(hn any, args any, n any) any {
 			alTruthy(xaLamRetHasUniqP(nth(2, args)))) {
 			panic("Type error: uniqueness annotation ! is not supported in lambda return type")
 		} else {
-			return xaChkShapeLamBindParams(alHead(args))
+			return xaChkShapeLamBindParams(xaRefLamStripPreds(alHead(args)))
 		}
 	} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
 		if (n < 3) {
@@ -3152,7 +3153,7 @@ func xaPureSyntaxLoop(stk any) any {
 					if (pairp(args) == nil) {
 						return xaPureSyntaxLoop(rem)
 					} else {
-						_idok := xaPureIdChk(alHead(args))
+						_idok := xaPureIdChk(xaRefLamStripPreds(alHead(args)))
 						lh := xaParseLambdaHdr(args)
 						_retok := func() any { if (alTruthy(nth(2, lh)) && alTruthy(xaLamRetHasUniqP(nth(3, lh)))) { return func() any { panic("Type error: uniqueness annotation ! is not supported in lambda return type") }() }; return true }()
 						nbnd := xaSymSetAddList(nth(1, lh), bnd)

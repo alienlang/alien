@@ -1919,6 +1919,10 @@ function xanPureBuiltinP(op) {
     {
       return true;
     }
+    case sym("vec-make"):
+    {
+      return true;
+    }
     case sym("vec-ref"):
     {
       return true;
