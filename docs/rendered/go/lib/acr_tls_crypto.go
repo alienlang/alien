@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 81 fns, 2 structs | 0 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -158,7 +158,7 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import exp.crypto_field25519
 
@@ -850,162 +850,6 @@ func edTableEntry(tbl []int64 /* len=320 */, digit int64, secret bool) []Field {
 		edTableCoord(tbl, m, digit, 10),
 		edTableCoord(tbl, m, digit, 15),
 	}
-}
-
-// Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
-// string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
-// five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
-// macro
-func edCombTableLit() any {
-	p := alBigInt("57896044618658097711785492504343953926634992332820282019728792003956564819949")
-	pow := func(self any, b any, e any, acc any) any {
-		if (e == 0) {
-			return acc
-		} else {
-			return self(
-				self,
-				alMod((b * b), p),
-				alDiv(e, 2),
-				func() any { if (alMod(e, 2) == 1) { return alMod((acc * b), p) }; return acc }(),
-			)
-		}
-	}
-	inv := func(x any) any {
-		return pow(pow, alMod(x, p), (p - 2), 1)
-	}
-	d := alMod((-121665 * inv(121666)), p)
-	add := func(a any, b any) any {
-		x1 := alHead(a)
-		y1 := alTail(a)
-		x2 := alHead(b)
-		y2 := alTail(b)
-		k := alMod((d * x1 * x2 * y1 * y2), p)
-		q := inv(((1 + k) * (1 - k)))
-		return alCons(alMod((((x1 * y2) + (y1 * x2)) * (1 - k) * q), p), alMod((((y1 * y2) + (x1 * x2)) * (1 + k) * q), p))
-	}
-	limbs := func(self any, v any, i any, acc any) any {
-		if (i == 5) {
-			return acc
-		} else {
-			r := 2251799813685248
-			return self(self, alDiv(v, r), (i + 1), alCons(alSub(bytesU64(alMod(v, r)), 0, 7), acc))
-		}
-	}
-	niels := func(pt any, acc any) any {
-		x := alHead(pt)
-		y := alTail(pt)
-		return limbs(
-			limbs,
-			alMod((2 * d * x * y), p),
-			0,
-			limbs(limbs, alMod((y - x), p), 0, limbs(limbs, alMod((y + x), p), 0, acc)),
-		)
-	}
-	dbl := func(self any, pt any, n any) any {
-		if (n == 0) {
-			return pt
-		} else {
-			return self(self, add(pt, pt), (n - 1))
-		}
-	}
-	entries := func(self any, base any, cur any, k any, acc any) any {
-		acc_2 := niels(cur, acc)
-		if (k == 8) {
-			return alCons(dbl(dbl, cur, 5), acc_2)
-		} else {
-			return self(self, base, add(cur, base), (k + 1), acc_2)
-		}
-	}
-	tables := func(self any, base any, j any, acc any) any {
-		if (j == 32) {
-			return acc
-		} else {
-			r := entries(entries, base, base, 1, acc)
-			return self(self, alHead(r), (j + 1), alTail(r))
-		}
-	}
-	b := alCons(alBigInt("15112221349535400772501151409588531511454012693041857206046113283949847762202"), alBigInt("46316835694926478169428394003475163141307993866256225615783033603165251855960"))
-	return bytesConcat(reverse(tables(tables, b, 0, nil)))
-}
-
-// The comb table above as a static constant string.
-// local
-func edCombTable() string {
-	return edCombTableLit()
-}
-
-// Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
-// arithmetic carries only, so no step branches on a secret nibble.
-// local
-func edCombRecode(s string, i int64, carry int64, e []int64 /* len=64 */) []int64 /* len=64 */ {
-	if (i == 64) {
-		return e
-	} else {
-		v := alWrap(((alShr(alAt(s, alShr(i, 1)), alWrap(alShl((i & 1), 2))) & 15) + carry))
-		c := func() any { if (i == 63) { return 0 }; return alShr(alWrap((v + 8)), 4) }()
-		var e_2 []int64 /* len=64 */ = alPut(e, i, alWrap((v - alWrap(alShl(c, 4)))))
-		return edCombRecode(s, alWrap((i + 1)), c, e_2)
-	}
-}
-
-// Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
-// scalar, so the range check never depends on secret data.
-func edCombDigits(s string) []int64 /* len=64 */ {
-	if ((!(alLen(s) == 32)) || (alAt(s, 31) >= 128)) {
-		panic("Ed25519 comb scalar must be below 2^255")
-	} else {
-		return edCombRecode(s, 0, 0, i64VecMake(64, 0))
-	}
-}
-
-// All-ones when a equals b (both in 0..15), else zero, without a branch.
-// local
-func ctEqMask(a int64, b int64) int64 {
-	return alWrap((0 - (alShr(alWrap(((a ^ b) - 1)), 8) & 1)))
-}
-
-// One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
-// local
-func edCombLimb(tbl string, off int64, m []int64 /* len=9 */) int64 {
-	return ((((alVecRef(m, 1) & bytesU56At(tbl, off)) | (alVecRef(m, 2) & bytesU56At(tbl, alWrap((off + 105))))) | ((alVecRef(m, 3) & bytesU56At(tbl, alWrap((off + 210)))) | (alVecRef(m, 4) & bytesU56At(tbl, alWrap((off + 315)))))) | (((alVecRef(m, 5) & bytesU56At(tbl, alWrap((off + 420)))) | (alVecRef(m, 6) & bytesU56At(tbl, alWrap((off + 525))))) | ((alVecRef(m, 7) & bytesU56At(tbl, alWrap((off + 630)))) | (alVecRef(m, 8) & bytesU56At(tbl, alWrap((off + 735)))))))
-}
-
-// Read the five limbs of a coordinate and include the identity limb under mask m[0].
-// local
-func edCombCoord(tbl string, off int64, m []int64 /* len=9 */, one int64) Field {
-	return makeField(
-		(edCombLimb(tbl, off, m) | (one & alVecRef(m, 0))),
-		edCombLimb(tbl, alWrap((off + 7)), m),
-		edCombLimb(tbl, alWrap((off + 14)), m),
-		edCombLimb(tbl, alWrap((off + 21)), m),
-		edCombLimb(tbl, alWrap((off + 28)), m),
-	)
-}
-
-// Masks selecting entry |digit| (0 meaning the identity) of a comb row.
-// local
-func edCombMasks(a int64, m []int64 /* len=9 */, j int64) []int64 /* len=9 */ {
-	if (j == 9) {
-		return m
-	} else {
-		var m_2 []int64 /* len=9 */ = alPut(m, j, ctEqMask(a, j))
-		return edCombMasks(a, m_2, alWrap((j + 1)))
-	}
-}
-
-// Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
-// with a full masked scan of the row; the caller applies the sign with masked selection.
-func edCombEntry(row int64, digit int64) struct{ Head []Field; Tail int64 } {
-	neg := (alShr(alWrap((digit + 16)), 4) ^ 1)
-	a := alWrap((digit - alWrap((alWrap((2 * neg)) * digit))))
-	m := edCombMasks(a, i64VecMake(9, 0), 0)
-	tbl := edCombTable()
-	base := alWrap((row * 840))
-	return alCons([]any{
-		edCombCoord(tbl, base, m, 1),
-		edCombCoord(tbl, alWrap((base + 35)), m, 1),
-		edCombCoord(tbl, alWrap((base + 70)), m, 0),
-	}, neg)
 }
 
 // Expand Ed25519 secret: returns (cons scalar prefix).

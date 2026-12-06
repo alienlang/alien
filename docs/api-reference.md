@@ -775,24 +775,26 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
 
 | Function / Form | Signature | Cap | Description |
 |---|---|---|---|
-| [`parse`](../lib/exp/json.aln#L365) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
-| [`parse-unique`](../lib/exp/json.aln#L371) | `(parse-unique s)` | `pure` | Like `parse`, rejecting duplicate decoded object member names at any nesting depth. |
-| [`parse-array-item`](../lib/exp/json.aln#L368) | `(parse-array-item s)` | `pure` | Like `parse`, reserving one level of the 128-container nesting limit for an enclosing array. |
-| [`parse-unique-array-item`](../lib/exp/json.aln#L374) | `(parse-unique-array-item s)` | `pure` | Enforces unique object member names while reserving one nesting level for an enclosing array. |
-| [`stringify`](../lib/exp/json.aln#L685) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
-| [`get-str`](../lib/exp/json.aln#L700) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
-| [`get-int`](../lib/exp/json.aln#L711) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |
-| [`get-bool`](../lib/exp/json.aln#L726) | `(get-bool m key fallback)` | `pure` | Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`). |
-| [`quote-str`](../lib/exp/json.aln#L425) | `(quote-str s)` | `pure` | Escape and quote raw string `s` as a JSON string literal. |
-| [`json-null`](../lib/exp/json.aln#L740) | `(json-null)` | `pure` | Returns canonical JSON null sentinel `'json-null`. |
-| [`json-true`](../lib/exp/json.aln#L742) | `(json-true)` | `pure` | Returns canonical JSON true sentinel `'json-true`. |
-| [`json-false`](../lib/exp/json.aln#L744) | `(json-false)` | `pure` | Returns canonical JSON false sentinel `'json-false`. |
-| [`json-null-p`](../lib/exp/json.aln#L747) | `(json-null-p v)` | `pure` | Predicate testing if `v` equals `'json-null`. |
-| [`json-true-p`](../lib/exp/json.aln#L749) | `(json-true-p v)` | `pure` | Predicate testing if `v` equals `'json-true`. |
-| [`json-false-p`](../lib/exp/json.aln#L751) | `(json-false-p v)` | `pure` | Predicate testing if `v` equals `'json-false`. |
-| [`json-bool-p`](../lib/exp/json.aln#L753) | `(json-bool-p v)` | `pure` | Predicate testing if `v` is `'json-true` or `'json-false`. |
+| [`parse`](../lib/exp/json.aln#L428) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
+| [`parse-unique`](../lib/exp/json.aln#L434) | `(parse-unique s)` | `pure` | Like `parse`, rejecting duplicate decoded object member names at any nesting depth. |
+| [`parse-array-item`](../lib/exp/json.aln#L431) | `(parse-array-item s)` | `pure` | Like `parse`, reserving one level of the 128-container nesting limit for an enclosing array. |
+| [`parse-unique-array-item`](../lib/exp/json.aln#L437) | `(parse-unique-array-item s)` | `pure` | Enforces unique object member names while reserving one nesting level for an enclosing array. |
+| [`parse-range`](../lib/exp/json.aln#L453) | `(parse-range s start end)` | `pure` | Exactly `(parse (sub s start end))`, error offsets included, without copying the range (one line of a larger text); a bad range raises as `sub` does. |
+| [`stringify`](../lib/exp/json.aln#L908) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). One affine string builder holds the whole result; the rows of an array share their first row's sorted key order when their key sets match. |
+| [`stringify-lines`](../lib/exp/json.aln#L936) | `(stringify-lines vals)` | `pure` | JSON Lines text: each value as `stringify` writes it plus LF (`""` for no values), with the errors of stringifying each value in order, written into one builder. |
+| [`get-str`](../lib/exp/json.aln#L949) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
+| [`get-int`](../lib/exp/json.aln#L960) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |
+| [`get-bool`](../lib/exp/json.aln#L975) | `(get-bool m key fallback)` | `pure` | Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`). |
+| [`quote-str`](../lib/exp/json.aln#L502) | `(quote-str s)` | `pure` | Escape and quote raw string `s` as a JSON string literal. |
+| [`json-null`](../lib/exp/json.aln#L989) | `(json-null)` | `pure` | Returns canonical JSON null sentinel `'json-null`. |
+| [`json-true`](../lib/exp/json.aln#L991) | `(json-true)` | `pure` | Returns canonical JSON true sentinel `'json-true`. |
+| [`json-false`](../lib/exp/json.aln#L993) | `(json-false)` | `pure` | Returns canonical JSON false sentinel `'json-false`. |
+| [`json-null-p`](../lib/exp/json.aln#L996) | `(json-null-p v)` | `pure` | Predicate testing if `v` equals `'json-null`. |
+| [`json-true-p`](../lib/exp/json.aln#L998) | `(json-true-p v)` | `pure` | Predicate testing if `v` equals `'json-true`. |
+| [`json-false-p`](../lib/exp/json.aln#L1000) | `(json-false-p v)` | `pure` | Predicate testing if `v` equals `'json-false`. |
+| [`json-bool-p`](../lib/exp/json.aln#L1002) | `(json-bool-p v)` | `pure` | Predicate testing if `v` is `'json-true` or `'json-false`. |
 
-*Aliases*: [`json-parse`](../lib/exp/json.aln#L377), [`json-stringify`](../lib/exp/json.aln#L692), [`json-get-str`](../lib/exp/json.aln#L707), [`json-get-int`](../lib/exp/json.aln#L722), [`json-get-bool`](../lib/exp/json.aln#L737), and [`json-quote-str`](../lib/exp/json.aln#L433) are exported aliases.
+*Aliases*: [`json-parse`](../lib/exp/json.aln#L440), [`json-stringify`](../lib/exp/json.aln#L915), [`json-get-str`](../lib/exp/json.aln#L956), [`json-get-int`](../lib/exp/json.aln#L971), [`json-get-bool`](../lib/exp/json.aln#L986), and [`json-quote-str`](../lib/exp/json.aln#L510) are exported aliases.
 
 ### `exp.path` ([`lib/exp/path.aln`](../lib/exp/path.aln))
 
@@ -815,10 +817,11 @@ Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends 
 
 | Function | Signature | Cap | Description |
 |---|---|---|---|
-| [`parse-lines`](../lib/exp/jsonl.aln#L49) | `(parse-lines text)` | `pure` | Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1. |
-| [`parse-lines-recover`](../lib/exp/jsonl.aln#L54) | `(parse-lines-recover text)` | `pure` | Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error. |
-| [`encode-line`](../lib/exp/jsonl.aln#L59) | `(encode-line val)` | `pure` | Serialize `val` to JSON string terminated by newline `\n`. |
-| [`encode-lines`](../lib/exp/jsonl.aln#L69) | `(encode-lines vals)` | `pure` | Serialize list of values into multi-line JSONL document string. |
+| [`parse-lines`](../lib/exp/jsonl.aln#L46) | `(parse-lines text)` | `pure` | Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1. |
+| [`parse-lines-recover`](../lib/exp/jsonl.aln#L51) | `(parse-lines-recover text)` | `pure` | Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error. |
+| [`fold-lines`](../lib/exp/jsonl.aln#L72) | `(fold-lines text init f)` | `pure` (inherits `f`'s effects) | Streaming fold: calls `(f acc record line)` for each record in order (1-based physical line), returning `(cons t acc)` or the `parse-lines` error `(cons nil err-msg)`; no record list is built. |
+| [`encode-line`](../lib/exp/jsonl.aln#L77) | `(encode-line val)` | `pure` | Serialize `val` to JSON string terminated by newline `\n`. |
+| [`encode-lines`](../lib/exp/jsonl.aln#L82) | `(encode-lines vals)` | `pure` | Serialize list of values into multi-line JSONL document string. |
 
 ### `exp.fs_safe` ([`lib/exp/fs_safe.aln`](../lib/exp/fs_safe.aln))
 

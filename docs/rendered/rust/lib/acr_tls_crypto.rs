@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 81 fns, 2 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -111,7 +111,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls_crypto {
-    // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+    // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
     use exp::crypto_field25519::*;
 
@@ -574,164 +574,6 @@ pub mod acr_tls_crypto {
             ed_table_coord(tbl, m, digit, 10),
             ed_table_coord(tbl, m, digit, 15)
         ]
-    }
-
-    /// Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
-    /// string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
-    /// five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
-    // macro
-    pub fn ed_comb_table_lit() -> Val {
-        let p = compile_error!("Alien integer literal 57896044618658097711785492504343953926634992332820282019728792003956564819949 exceeds the Rust view's i128 range");
-        let pow = (|self_, b, e, acc| {
-            if (e == 0) {
-                acc
-            } else {
-                self_(self_, al_mod((b * b), p), al_div(e, 2), (if (al_mod(e, 2) == 1) { al_mod((acc * b), p) } else { acc }))
-            }
-        });
-        let inv = (|x| {
-            pow(pow, al_mod(x, p), (p - 2), 1)
-        });
-        let d = al_mod((-121665 * inv(121666)), p);
-        let add = (|a, b| {
-            let x1 = head(a);
-            let y1 = tail(a);
-            let x2 = head(b);
-            let y2 = tail(b);
-            let k = al_mod((d * x1 * x2 * y1 * y2), p);
-            let q = inv(((1 + k) * (1 - k)));
-            cons(
-                al_mod((((x1 * y2) + (y1 * x2)) * (1 - k) * q), p),
-                al_mod((((y1 * y2) + (x1 * x2)) * (1 + k) * q), p)
-            )
-        });
-        let limbs = (|self_, v, i, acc| {
-            if (i == 5) {
-                acc
-            } else {
-                let r = 2251799813685248;
-                self_(self_, al_div(v, r), (i + 1), cons(
-                    (&(bytes_u64(al_mod(v, r)))[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    acc
-                ))
-            }
-        });
-        let niels = (|pt, acc| {
-            let x = head(pt);
-            let y = tail(pt);
-            limbs(limbs, al_mod((2 * d * x * y), p), 0, limbs(limbs, al_mod((y - x), p), 0, limbs(limbs, al_mod((y + x), p), 0, acc)))
-        });
-        let dbl = (|self_, pt, n| {
-            if (n == 0) {
-                pt
-            } else {
-                self_(self_, add(pt, pt), (n - 1))
-            }
-        });
-        let entries = (|self_, base, cur, k, acc| {
-            let acc_2 = niels(cur, acc);
-            if (k == 8) {
-                cons(dbl(dbl, cur, 5), acc_2)
-            } else {
-                self_(self_, base, add(cur, base), (k + 1), acc_2)
-            }
-        });
-        let tables = (|self_, base, j, acc| {
-            if (j == 32) {
-                acc
-            } else {
-                let r = entries(entries, base, base, 1, acc);
-                self_(self_, head(r), (j + 1), tail(r))
-            }
-        });
-        let b = cons(
-            compile_error!("Alien integer literal 15112221349535400772501151409588531511454012693041857206046113283949847762202 exceeds the Rust view's i128 range"),
-            compile_error!("Alien integer literal 46316835694926478169428394003475163141307993866256225615783033603165251855960 exceeds the Rust view's i128 range")
-        );
-        bytes_concat(reverse(tables(tables, b, 0, None)))
-    }
-
-    /// The comb table above as a static constant string.
-    // local
-    fn ed_comb_table() -> String {
-        ed_comb_table_lit()
-    }
-
-    /// Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
-    /// arithmetic carries only, so no step branches on a secret nibble.
-    // local
-    fn ed_comb_recode(s: String, i: i64, carry: i64, e: [i64; 64]) -> [i64; 64] {
-        if (i == 64) {
-            e
-        } else {
-            let v = al_wrap((((al_at(s, (i >> 1)) >> (al_wrap(((i & 1) << 2)) & 63)) & 15) + carry));
-            let c = (if (i == 63) { 0 } else { (al_wrap((v + 8)) >> 4) });
-            let e_2: [i64; 64] = map_put(e, i, al_wrap((v - al_wrap((c << 4)))));
-            ed_comb_recode(s, al_wrap((i + 1)), c, e_2)
-        }
-    }
-
-    /// Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
-    /// scalar, so the range check never depends on secret data.
-    pub fn ed_comb_digits(s: String) -> [i64; 64] {
-        if ((!(s.len() == 32)) || (al_at(s, 31) >= 128)) {
-            panic!("{}", "Ed25519 comb scalar must be below 2^255");
-        } else {
-            ed_comb_recode(s, 0, 0, vec![0; (64) as usize])
-        }
-    }
-
-    /// All-ones when a equals b (both in 0..15), else zero, without a branch.
-    // local
-    fn ct_eq_mask(a: i64, b: i64) -> i64 {
-        al_wrap((0 - ((al_wrap(((a ^ b) - 1)) >> 8) & 1)))
-    }
-
-    /// One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
-    // local
-    fn ed_comb_limb(tbl: String, off: i64, m: [i64; 9]) -> i64 {
-        ((((m[1] & bytes_u56_at(tbl, off)) | (m[2] & bytes_u56_at(tbl, al_wrap((off + 105))))) | ((m[3] & bytes_u56_at(tbl, al_wrap((off + 210)))) | (m[4] & bytes_u56_at(tbl, al_wrap((off + 315)))))) | (((m[5] & bytes_u56_at(tbl, al_wrap((off + 420)))) | (m[6] & bytes_u56_at(tbl, al_wrap((off + 525))))) | ((m[7] & bytes_u56_at(tbl, al_wrap((off + 630)))) | (m[8] & bytes_u56_at(tbl, al_wrap((off + 735)))))))
-    }
-
-    /// Read the five limbs of a coordinate and include the identity limb under mask m[0].
-    // local
-    fn ed_comb_coord(tbl: String, off: i64, m: [i64; 9], one: i64) -> Field {
-        make_field(
-            (ed_comb_limb(tbl, off, m) | (one & m[0])),
-            ed_comb_limb(tbl, al_wrap((off + 7)), m),
-            ed_comb_limb(tbl, al_wrap((off + 14)), m),
-            ed_comb_limb(tbl, al_wrap((off + 21)), m),
-            ed_comb_limb(tbl, al_wrap((off + 28)), m)
-        )
-    }
-
-    /// Masks selecting entry |digit| (0 meaning the identity) of a comb row.
-    // local
-    fn ed_comb_masks(a: i64, m: [i64; 9], j: i64) -> [i64; 9] {
-        if (j == 9) {
-            m
-        } else {
-            let m_2: [i64; 9] = map_put(m, j, ct_eq_mask(a, j));
-            ed_comb_masks(a, m_2, al_wrap((j + 1)))
-        }
-    }
-
-    /// Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
-    /// with a full masked scan of the row; the caller applies the sign with masked selection.
-    pub fn ed_comb_entry(row: i64, digit: i64) -> (Vec<Field>, i64) {
-        let neg = ((al_wrap((digit + 16)) >> 4) ^ 1);
-        let a = al_wrap((digit - al_wrap((al_wrap((2 * neg)) * digit))));
-        let m = ed_comb_masks(a, vec![0; (9) as usize], 0);
-        let tbl = ed_comb_table();
-        let base = al_wrap((row * 840));
-        cons(
-            vec![
-                ed_comb_coord(tbl, base, m, 1),
-                ed_comb_coord(tbl, al_wrap((base + 35)), m, 1),
-                ed_comb_coord(tbl, al_wrap((base + 70)), m, 0)
-            ],
-            neg
-        )
     }
 
     /// Expand Ed25519 secret: returns (cons scalar prefix).
