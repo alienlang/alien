@@ -196,6 +196,8 @@ function xalVtAddNzFromPred(pred, vt) {
         const ilen = xalProperListLen(tail(inner));
         if ((al_eq(ihd, sym("not")) && (ilen === 1n))) {
           return xalVtAddNzFromPred(head(iargs), vt);
+        } else if ((al_eq(ihd, sym("null")) && (ilen === 1n) && symbolp(head(iargs)))) {
+          return xalT18VtMarkNonnull(vt, head(iargs));
         } else if (al_eq(ihd, sym("or"))) {
           return xalVtAddNzFromNotOr(iargs, vt);
         } else if (((al_eq(ihd, sym("eq")) || al_eq(ihd, sym("equal"))) && (ilen === 2n))) {
@@ -235,7 +237,7 @@ function xalVtAddNzFromPred(pred, vt) {
       const a = nth(0n, args);
       const b = nth(1n, args);
       const isFx = xalFxCmpOpP(hd);
-      const vt1 = ((al_eq(hd, sym(">")) || al_eq(hd, sym("fx>"))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b >= 0n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a <= 0n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b <= 0n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a >= 0n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b >= 1n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a <= -1n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b <= -1n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a >= 1n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) ? ((symbolp(a) && al_truthy(xalNonzeroLitP(b, isFx))) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalNonzeroLitP(a, isFx))) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) ? xalT12VtNarrowSymEq(a, b, true, vt) : vt))))));
+      const vt1 = ((al_eq(hd, sym(">")) || al_eq(hd, sym("fx>"))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b >= 0n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a <= 0n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b <= 0n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a >= 0n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b >= 1n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a <= -1n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) ? ((symbolp(a) && al_truthy(xalSafeConstForCmp(b, isFx)) && (b <= -1n)) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalSafeConstForCmp(a, isFx)) && (a >= 1n)) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) ? ((symbolp(a) && al_truthy(xalNonzeroLitP(b, isFx))) ? xalVtMarkNz(vt, a, isFx) : ((symbolp(b) && al_truthy(xalNonzeroLitP(a, isFx))) ? xalVtMarkNz(vt, b, isFx) : vt)) : ((al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) ? xalT12VtNarrowSymEq(a, b, true, vt) : ((al_eq(hd, sym("has")) || al_eq(hd, sym("map-has"))) ? xalT18VtMarkHas(vt, a, b) : vt)))))));
       return xalVtAddCmpBounds(hd, a, b, isFx, vt1);
     } else {
       return vt;
@@ -893,7 +895,10 @@ function xalKindBoundaryOkP(actual, expected, allowTbool) {
         ),
         () => al_or(
           (al_truthy(allowTbool) ? (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool"))) : null),
-          () => xalT12SymsetFlowOkP(xalStripUtd(actual), expected)
+          () => al_or(
+            xalT12SymsetFlowOkP(xalStripUtd(actual), expected),
+            () => xalT18KindFlowOkP(xalStripUtd(actual), expected)
+          )
         )
       )
   );
@@ -912,6 +917,8 @@ function xalKindJoin(a, b) {
     return b;
   } else if ((al_truthy(xalT12SymsetKindP(a)) && al_truthy(xalT12SymsetKindP(b)))) {
     return xalT12SymsetJoin(a, b);
+  } else if (al_truthy(xalT18KindFlowOkP(a, b))) {
+    return a;
   } else {
     return null;
   }
@@ -1000,6 +1007,8 @@ function xalRealBoolHeadP(hd, tsigs) {
         sym("not"),
         sym("null"),
         sym("pairp"),
+        sym("has"),
+        sym("map-has"),
         sym("and"),
         sym("or"),
         sym("if"),
@@ -3697,6 +3706,9 @@ function xalTypedExprControl(hd, args, len_2, vt, tsigs, tenv, propCtx, expected
     } else if (al_truthy(xalOptKindP(head(r)))) {
       const em = ("(" + tail(r) + ").isNone");
       return cons(sym("bool"), (al_truthy(propCtx) ? (em + " = true") : em));
+    } else if ((pairp(head(r)) && al_eq(head(head(r)), sym("rlist")))) {
+      const em = ("(" + tail(r) + " = AVal.nil)");
+      return cons(sym("bool"), (al_truthy(propCtx) ? em : ("(decide " + em + ")")));
     } else {
       return null;
     }
@@ -3716,6 +3728,8 @@ function xalTypedExprControl(hd, args, len_2, vt, tsigs, tenv, propCtx, expected
     } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) ||
       (al_eq(hd, sym("len")) && al_truthy(xalTypedVecLenKindP(head(r)))))) {
       return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
+    } else if (al_truthy(xalT18AvalKindP(head(r)))) {
+      return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, null);
     } else {
       return null;
     }
@@ -3846,13 +3860,13 @@ function xalTypedExprControl(hd, args, len_2, vt, tsigs, tenv, propCtx, expected
       })()
     );
   } else {
-    return xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, sop, smap, dmap);
+    return xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, vmap, sop, smap, dmap);
   }
 }
 
-/** Resolve a constructor, structure operation, or declared function signature. */
+/** Resolve a constructor, structure operation, declared function signature, or Wave-T18 container/record op. */
 // local
-function xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, sop, smap, dmap) {
+function xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, vmap, sop, smap, dmap) {
   if (((!(vmap === null)) && vmap.has(hd))) {
     return xalTypedExprAdt(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, smap, dmap);
   } else if (((!(sop === null)) && sop.has(hd))) {
@@ -3875,7 +3889,7 @@ function xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, sop
       );
     }
   } else {
-    return null;
+    return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, null);
   }
 }
 
@@ -3888,6 +3902,8 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
   } else if ((expr === null)) {
     if (al_truthy(xalOptKindP(expectedK))) {
       return cons(expectedK, ("(none : " + xalKindLeanType(expectedK) + ")"));
+    } else if ((pairp(expectedK) && al_eq(head(expectedK), sym("rlist")))) {
+      return cons(expectedK, "AVal.nil");
     } else {
       return cons(sym("bool"), "false");
     }

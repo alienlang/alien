@@ -1296,6 +1296,8 @@ pub fn xa_rec_strip_ref(typ: Val, tnames: Val, tpset: Val) -> Val {
 pub fn xa_rec_strip_ref_core(typ: Val, tnames: Val, tpset: Val) -> Val {
     if al_truthy(&(xa_rec_type_p(typ))) {
         cons(head(typ), xa_rec_strip_ref_items(tail(typ), tnames, tpset, None))
+    } else if (!(xa_ref_ctr_parts(typ, tnames)).is_none()) {
+        xa_ref_ctr_strip(typ, tnames, tpset)
     } else if (xa_ref_spec_kind(typ, tnames, tpset) == 2) {
         head(typ)
     } else {

@@ -749,7 +749,9 @@ def xal_aval_type_pred_fn(ty, tenv):
         hd = head(ty)
         args = tail(ty)
         s = xal_unbang_type_str(head(ty))
-        if al_equal(s, "?"):
+        if al_truthy(xal_t18_ctr_type_p(ty)):
+            return xal_t18_ctr_aval_pred(ty)
+        elif al_equal(s, "?"):
             ip = xal_aval_type_pred_fn(head(args), tenv)
             if (ip is None):
                 return None
@@ -861,7 +863,13 @@ def xal_aval_wrap_val_guard(ty, val_expr, body_expr, tenv, allow_big):
         hd = head(inner)
         args = tail(inner)
         s = xal_unbang_type_str(head(inner))
-        if (not (xal_t12_symlit_name(inner) is None)):
+        if al_truthy(xal_t18_ctr_type_p(inner)):
+            p = xal_t18_ctr_aval_pred(inner)
+            if al_truthy(is_opt):
+                return ("(aGuardTy (aIsOpt " + p + " " + val_expr + ") " + val_expr + " " + body_expr + ")")
+            else:
+                return ("(aGuardTy (" + p + " " + val_expr + ") " + val_expr + " " + body_expr + ")")
+        elif (not (xal_t12_symlit_name(inner) is None)):
             p = xal_aval_type_pred_fn(inner, tenv)
             if al_truthy(is_opt):
                 return ("(aGuardTy (aIsOpt " + p + " " + val_expr + ") " + val_expr + " " + body_expr + ")")
@@ -1747,7 +1755,9 @@ def xal_darec_all_params(darec):
 
 # Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 def xal_type_kind_in(ty, tp_env, smap, dmap, allow_aval):
-    if al_truthy(xal_t14_ref_type_p(ty)):
+    if al_truthy(xal_t18_ctr_type_p(ty)):
+        return xal_t18_ctr_kind(ty)
+    elif al_truthy(xal_t14_ref_type_p(ty)):
         return al_or(
             xal_t14_ref_kind(ty, tp_env, smap, dmap),
             lambda: xal_type_kind_in(head(tail(ty)), tp_env, smap, dmap, allow_aval)
@@ -1766,7 +1776,9 @@ def xal_type_kind_in(ty, tp_env, smap, dmap, allow_aval):
                 return sk
             else:
                 s = xal_unbang_type_str(ty)
-                if al_equal(s, "i64-vec"):
+                if al_truthy(xal_t15_rec_sym_ok_p(s)):
+                    return [sym("rec"), s]
+                elif al_equal(s, "i64-vec"):
                     return sym("i64vec")
                 elif al_equal(s, "f64-vec"):
                     return sym("f64vec")
@@ -2859,10 +2871,11 @@ def xal_vt_clear_nz(vt, sym_2):
         if (map_keys(m13) is None)
         else map_put(vt12, 13, xal_map_drop_vlen_sym_val(map_keys(m13), m13, sym_2, {}))
     )
-    if (sym_2 in vt13):
-        return map_del(vt13, sym_2)
+    vt14 = xal_t18_vt_clear(vt13, sym_2)
+    if (sym_2 in vt14):
+        return map_del(vt14, sym_2)
     else:
-        return vt13
+        return vt14
 
 # Clears refinement facts for a list of newly bound symbols to keep lexical shadowing sound.
 def xal_vt_clear_syms(vt, syms):
@@ -2902,6 +2915,15 @@ def xal_vec_base_sym(vexpr, vt):
                     al_eq(hd, sym("u8-vec-set")) or
                     al_eq(hd, sym("f32-vec-set"))) and
                 al_num_eq(alen, 4)) or
+            (al_eq(hd, sym("vec-set")) and
+                al_num_eq(alen, 4) and
+                al_truthy((
+                    lambda b:
+                        (
+                            al_bool((not (b is None))) and
+                            (pairp(al_map_get_or(vt, b, None)) and al_eq(head(al_map_get_or(vt, b, None)), sym("rvec")))
+                        )
+                )(xal_vec_base_sym(nth(1, vexpr), vt)))) or
             ((al_eq(hd, sym("i32-vec-add")) or
                     al_eq(hd, sym("f32-vec-add")) or
                     al_eq(hd, sym("f32-vec-scale"))) and

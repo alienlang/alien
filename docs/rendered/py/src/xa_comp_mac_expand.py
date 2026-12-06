@@ -648,6 +648,7 @@ def xa_internal_op_name_p(hn):
         "__xa_contract_fail",
         "__xa_contract_nonnegative",
         "__xa_contract_assert",
+        "__xa_contract_check",
         "__xa_str_range_eq",
         "__xa_str_range_to_str",
         "__xa_slice_chk",
@@ -1454,7 +1455,7 @@ def xa_chk_shape_form_a(hn, args, n):
             al_truthy(xa_lam_ret_has_uniq_p(nth(2, args)))):
             raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda return type")
         else:
-            return xa_chk_shape_lam_bind_params(head(args))
+            return xa_chk_shape_lam_bind_params(xa_ref_lam_strip_preds(head(args)))
     elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
         if (n < 3):
             raise RuntimeError("mv-let requires vars, producer, and body")
@@ -2568,7 +2569,7 @@ def xa_pure_syntax_loop(stk):
                     if (pairp(args) is None):
                         return xa_pure_syntax_loop(rem)
                     else:
-                        _idok = xa_pure_id_chk(head(args))
+                        _idok = xa_pure_id_chk(xa_ref_lam_strip_preds(head(args)))
                         lh = xa_parse_lambda_hdr(args)
                         _retok = (
                             raise_err("Type error: uniqueness annotation ! is not supported in lambda return type")

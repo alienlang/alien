@@ -1145,14 +1145,17 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
         (a__internal(
             case al_truthy(xal_has_sym_loop([Forms0], '__xat_match_field')) of
                 true -> al_cons(nil, "Type error: reserved ADT field marker");
-                false -> [true]
+                false -> case (not al_null(xal_t15_find_sym([Forms0], "__xal_t18_"))) of
+                    true -> al_cons(nil, "Reserved extractor name is not allowed in source: __xal_t18_");
+                    false -> [true]
+                end
             end
         ))(nforms(
             case al_truthy(xal_mnorm_needed_p(Forms0, nil)) of
                 true -> xal_mnorm_eval(Forms0, nil);
                 false -> al_cons(true, Forms0)
             end
-        ), a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), t15(xal_t15_desugar(mforms)), tforms(xal_t9c_desugar(al_car(t15))), forms1(xal_expand_thread_forms(tforms)), forms(
+        ), a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), t15(xal_t15_desugar(mforms)), tforms(xal_t9c_desugar(al_at(t15, 0))), forms1(xal_expand_thread_forms(tforms)), forms(
             case (Roots =:= nil orelse Roots =:= []) of
                 true -> al_cons(true, forms1);
                 false -> xal_roots_prune(forms1, Roots)
@@ -1160,7 +1163,8 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
         ), pinfo(xal_verify_purity_and_parse(forms))),
         begin
             Parsed = al_cdr(pinfo),
-            {values, Defuns, Tdecls, Laws, DefMap, Tenv, TopOther} = xal_collect_parsed_loop(Parsed, nil, nil, nil, nil, #{}, #{}, #{}, #{}, #{}),
+            {values, Defuns, Tdecls, Laws, DefMap, Tenv0, TopOther} = xal_collect_parsed_loop(Parsed, nil, nil, nil, nil, #{}, #{}, #{}, #{}, #{}),
+            Tenv = xal_tenv_with_rmap(Tenv0, al_at(t15, 2)),
             Vres = begin
                 % with-arena
                 xal_translate_validate(Tdecls, Defuns, Laws, TopOther, Tenv)
@@ -1172,7 +1176,7 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
                     case al_null(al_car(T14)) of
                         true -> {values, nil, al_cdr(T14), 0, 0};
                         false ->
-                            R = xal_translate_emit_opts(ModName, Defuns, al_cdr(Vres), Laws, DefMap, Tenv, UsePre, al_cdr(t15)),
+                            R = xal_translate_emit_opts(ModName, Defuns, al_cdr(Vres), Laws, DefMap, Tenv, UsePre, al_at(t15, 1)),
                             {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3)}
                     end
             end

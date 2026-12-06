@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 42 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 44 fns, 0 structs | 10 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -443,7 +443,10 @@ def xal_run_self_test_sigs() -> str | None:
                                 xal_st_sigs_unique(),
                                 lambda: al_or(
                                     xal_st_sigs_effects(),
-                                    lambda: al_or(xal_run_self_test_t14_tgen(), lambda: xal_run_self_test_t15())
+                                    lambda: al_or(
+                                        xal_run_self_test_t14_tgen(),
+                                        lambda: al_or(xal_run_self_test_t15(), lambda: xal_st_ref_marks())
+                                    )
                                 )
                             )
                         )
@@ -452,6 +455,59 @@ def xal_run_self_test_sigs() -> str | None:
             )
         )
     )
+
+# Wave-T18D: slot 5 of `__xa_type_meta` carries a refined alias's predicate (`(refine (b pred ...) ...)`) or a refined
+# container alias's raw target (`(ctr T)`); the linker accepts exactly those shapes and the legacy `t` marker, and
+# rejects reserved `__xa_` names, bad binders, non-call predicates, improper lists and non-container targets.
+# local
+def xal_st_ref_marks() -> str | None:
+    ok = [
+        "(__xa_type_meta \"port\" 0 nil i64 (refine (p (and (>= p 1) (<= p 65535)))))",
+        "(__xa_type_meta \"privport\" 0 nil port (refine (q (<= q 1023))))",
+        "(__xa_type_meta \"ports\" 0 nil (vec i64) (ctr (vec Port)))",
+        "(__xa_type_meta \"pm\" 0 nil (map str i64) (ctr (map str Port)))",
+        "(__xa_type_meta \"legacy\" 0 nil i64 t)",
+        "(__xa_type_meta \"optport\" 0 nil (? i64) (ctr (? Port)))",
+        "(__xa_type_meta \"rr\" 0 nil (record (:p i64)) (ctr (record (:p Port) (:q :opt (i64 q (> q 0))))))",
+        "(__xa_type_meta \"p4\" 0 nil (vec i64 4) (ctr (vec Port 4)))",
+        "(__xa_type_meta \"pos\" 0 nil (vec i64) (ctr (vec (i64 p (> p 0)))))",
+        "(__xa_type_meta \"posf\" 0 nil f64 (refine (x (> x 0.0))))"
+    ]
+    bad = [
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p (__xa_contract_fail \"x\"))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (__xa_re (> __xa_re 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (:k (> 1 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p 5)))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p)))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p (> p . 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (ctr (fn (i64) i64)))",
+        "(__xa_type_meta \"p\" 0 nil i64 (ctr (vec Port) extra))",
+        "(__xa_type_meta \"p\" 0 nil i64 (assume (p (> p 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 nil)",
+        "(__xa_type_meta \"p\" 0 nil (vec i64) (ctr (vec (i64 p 123))))",
+        "(__xa_type_meta \"p\" 0 nil (vec i64) (ctr (vec (i64 _ (> 1 0)))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (_ (> 1 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (a/b (> a/b 0))))",
+        "(__xa_type_meta \"p\" 0 nil (? i64) (ctr (? (__xa_x))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (ctr Port))"
+    ]
+    if (not al_truthy(xal_st_all_valid_meta_p(ok))):
+        return "Self-test failed: XIF1 rejected a well-formed refinement mark in __xa_type_meta"
+    elif al_truthy(xal_st_any_valid_meta_p(bad)):
+        return "Self-test failed: XIF1 accepted a malformed refinement mark in __xa_type_meta"
+    else:
+        return None
+
+# True when every metadata text of a list passes `xal-xif-valid-meta-p`.
+# local
+def xal_st_all_valid_meta_p(ms: XalStrlist) -> bool:
+    if (ms is None):
+        return True
+    elif al_truthy(xal_xif_valid_meta_p(head(ms))):
+        return xal_st_all_valid_meta_p(tail(ms))
+    else:
+        return None
 
 # Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
 def xal_run_self_test_xif():

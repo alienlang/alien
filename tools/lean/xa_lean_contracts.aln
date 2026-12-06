@@ -658,6 +658,8 @@
          ((null r) nil)
          ((xal-list-kind-p (car r)) (cons 'bool (cat "(" (cdr r) ").isEmpty")))
          ((xal-opt-kind-p (car r)) (cons 'bool (cat "(" (cdr r) ").isNone")))
+         ((and (pairp (car r)) (eq (car (car r)) 'rlist))
+          (cons 'bool (cat "(decide (" (cdr r) " = AVal.nil))")))
          (t nil))))
     ((and (or (eq hd 'length) (eq hd 'len) (eq hd 'string-length) (eq hd 'vec-len)) (fx= len 1))
      (let ((r (xal-contract-term (car args) vt tsigs tenv nil)))
@@ -671,6 +673,8 @@
          ((or (and (or (eq hd 'length) (eq hd 'len)) (xal-list-kind-p (car r)))
               (and (eq hd 'len) (xal-typed-vec-len-kind-p (car r))))
           (cons 'int (cat "(Int.ofNat (" (cdr r) ").length)")))
+         ((xal-t18-aval-kind-p (car r))
+          (xal-t18-expr-dispatch hd args len vt tsigs tenv nil expected-k t))
          (t nil))))
     ((and (eq hd 'if) (fx= len 3))
      (let* ((cond-e (nth 0 args))
@@ -745,7 +749,7 @@
              (cons rk (if (null astrs)
                         cname
                         (cat "(" cname " " (xal-join astrs " ") ")"))))))))
-    (t nil)))
+    (t (xal-t18-expr-dispatch hd args len vt tsigs tenv nil expected-k t))))
 
 ;; Core contract term translator lowering arithmetic, vectors, structs, ADTs, and typed calls into Lean terms.
 (def xal-contract-term-core (expr vt tsigs tenv expected-k)
@@ -753,9 +757,12 @@
     ((numberp expr) (cons 'int (xal-lean-int expr)))
     ((eq expr t) (cons 'bool "true"))
     ((null expr)
-     (if (xal-opt-kind-p expected-k)
-       (cons expected-k (cat "(none : " (xal-kind-lean-type expected-k) ")"))
-       (cons 'bool "false")))
+     (cond
+       ((xal-opt-kind-p expected-k)
+        (cons expected-k (cat "(none : " (xal-kind-lean-type expected-k) ")")))
+       ((and (pairp expected-k) (eq (car expected-k) 'rlist))
+        (cons expected-k "AVal.nil"))
+       (t (cons 'bool "false"))))
     ((stringp expr) (cons 'str (xal-lean-bytes expr)))
     ;; Wave-T12 #4: a quoted symbol literal denotes exactly the interned symbol `AVal.sym "s"`.
     ((not (null (xal-t12-symlit-name expr)))
@@ -920,6 +927,16 @@
             (len (xal-proper-list-len args))
             (cop (xal-contract-cmp-prop-op hd)))
        (cond
+         ((eq hd '__xal_t18_all) (xal-t18-all-prop args vt tsigs tenv))
+         ((eq hd '__xal_t18_rec) (xal-t18-rec-prop args vt tsigs tenv))
+         ((and (eq hd 'null) (fx= len 1))
+          (let ((r (xal-contract-term (car args) vt tsigs tenv nil)))
+            (cond
+              ((null r) nil)
+              ((and (pairp (car r)) (eq (car (car r)) 'rlist)) (cat "(" (cdr r) " = AVal.nil)"))
+              ((xal-list-kind-p (car r)) (cat "(" (cdr r) ").isEmpty = true"))
+              ((xal-opt-kind-p (car r)) (cat "(" (cdr r) ").isNone = true"))
+              (t nil))))
          ((not (null cop))
           (if (or (not (fx= len 2))
                   (and (xal-fx-cmp-op-p hd) (not (xal-fix61-expr-list-p args vt))))
@@ -1024,7 +1041,7 @@
       (if (null p)
         (cons nil nil)
         (xal-rec-req-binders (cdr reqs) (fx+ idx 1) (xal-vt-add-nz-from-pred (car reqs) vt) tsigs tenv
-          (cons (cat "(_h_req" (str idx) " : " p " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))") acc))))))
+          (cons (cat "(_h_req" (str idx) " : " p " := " (xal-t18-req-tac tenv) ")") acc))))))
 
 ;; Generates the ordered list of `_h_req0`, `_h_req1`, ... hypothesis names passed to a `_typed` call in its spec theorem.
 (def xal-rec-req-names (reqs idx acc)
@@ -1115,8 +1132,8 @@
                 acc)
           acc)))))
 
-;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
-(def xal-try-emit-spec-theorem (lname nm params pkinds ptypes ret-ty vfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
+;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length, record, and `requires` hypotheses.
+(def xal-try-emit-spec-theorem (lname nm params pkinds ptypes ret-ty vfacts rfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
   (if (null ens)
     ""
     (let ((rparams (xal-contract-req-params reqs 0 vt0 tsigs tenv nil)))
@@ -1135,10 +1152,12 @@
                                (xal-fold-infix "∧" (cdr eprops) (car eprops))))
                    (tpstr (xal-fmt-typed-params-loop params pkinds nil))
                    (vlstrs (xal-vlen-spec-binders vfacts 0 nil))
-                   (fixstrs (if (xal-widens-i64-to-int-p ptypes ret-ty)
+                   (rcstrs (xal-t18-rec-spec-binders rfacts 0 nil))
+                   (fixstrs (if (or (xal-widens-i64-to-int-p ptypes ret-ty)
+                                    (xal-t18-needs-fix61-p ptypes ret-ty (xal-tenv-rmap tenv)))
                               (xal-fix61-spec-binders params ptypes 0 nil)
                               nil))
-                   (rstrs (xal-append-fast vlstrs (xal-append-fast (cdr rparams) fixstrs)))
+                   (rstrs (xal-append-fast vlstrs (xal-append-fast rcstrs (xal-append-fast (cdr rparams) fixstrs))))
                    (all-binders
                      (cond
                        ((null rstrs) tpstr)
@@ -1146,8 +1165,9 @@
                        (t (cat tpstr " " (xal-join rstrs " ")))))
                    (pnames (xal-fmt-param-names params nil))
                    (vlnames (xal-vlen-arg-names vfacts 0 nil))
+                   (rcnames (xal-t18-rec-arg-names rfacts 0 nil))
                    (reqnames (if has-reqs (xal-rec-req-names reqs 0 nil) nil))
-                   (rnames (xal-join (xal-append-fast vlnames reqnames) " "))
+                   (rnames (xal-join (xal-append-fast vlnames (xal-append-fast rcnames reqnames)) " "))
                    (call-args (cond
                                 ((and (fx= (len pnames) 0) (fx= (len rnames) 0)) "")
                                 ((fx= (len pnames) 0) rnames)
@@ -1165,22 +1185,22 @@
                                        (xal-collect-typed-callees-loop
                                          (xal-append-fast (get cg nm) c-extra)
                                          cg nf tsigs (put (map) nm t) (list (cat lname "_typed"))))))
+                   (gargs (xal-t18-grind-args tenv))
                    (proof-tac (if is-rec
                                 (cat "  fun_induction " call-rhs " <;> (try simp_all +zetaDelta) <;>\n"
-                                     "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n"
-                                     "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
+                                     "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" gargs "]));\n"
+                                     "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [" gargs "])\n")
                                 (cat "  " (xal-fmt-try-unfolds unfold-callees "") "\n"
                                      "    first\n"
                                      "    | rfl\n"
                                      "    | omega\n"
-                                     ;; Unfold the fixnum-wrap constants before `omega`: a goal over
-                                     ;; `aFxWrap` of literals is closed arithmetic that `omega`
-                                     ;; cannot see through while `aFxModVal` stays opaque.
                                      "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n"
                                      "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n"
+                                     ;; Unfold the fixnum-wrap constants before `omega` so closed arithmetic over `aFxWrap` resolves.
                                      "    | grind (splits := 32)\n"
-                                     "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n"
-                                     "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n"))))
+                                     "    | grind [" gargs "]\n"
+                                     "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" gargs "]));\n"
+                                     "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [" gargs "]))\n"))))
               (cat "set_option linter.unusedSimpArgs false in\n"
                    "theorem " lname "_spec" sig-binders " :\n"
                    "    let " let-binder " := " call-rhs "\n"
@@ -1336,7 +1356,7 @@
          (dmap (xal-map-del-syms (xal-tenv-dmap tenv) fn-tparams))
          (tenv1 (if (null fn-tparams)
                   tenv
-                  (vec smap dmap (xal-tenv-vmap tenv) (xal-tenv-sop tenv))))
+                  (vec smap dmap (xal-tenv-vmap tenv) (xal-tenv-sop tenv) nil (xal-tenv-rmap tenv))))
          (ret-k (if (and (not (null fn-tparams)) (not has-contract))
                   nil
                   (xal-type-kind ret-ty smap dmap))))
@@ -1353,6 +1373,7 @@
               (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
               (let* ((allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
                      (vfacts (xal-vlen-param-facts params ptypes nil))
+                     (rfacts (xal-t18-rec-param-facts params ptypes (xal-tenv-rmap tenv1) nil))
                      (param-vlens (xal-param-vlens-list ptypes nil))
                      (ret-vlen (xal-packed-vec-type-len ret-ty))
                      (fn-vlens (if (null tsigs) (map) (xal-tsigs-ret-vlens-loop (map-keys tsigs) tsigs (map))))
@@ -1372,9 +1393,8 @@
                          (tsigs-body (put tsigs nm (vec ret-k pkinds param-vlens ret-vlen
                                                         (xal-int-exact-type-p ret-ty))))
                          (bres (xal-typed-progn body vt tsigs-body tenv1 ret-k)))
-                    ;; The return guard re-validates the declared top-level type, so an unvalidated result of that
-                    ;; kind is admissible; `bool` results are never checked and must be canonical.
-                    ;; A length-indexed packed-vector return type additionally requires the body's exact length to match.
+                    ;; The return guard re-validates the declared top-level type (`bool` stays canonical);
+                    ;; length-indexed packed-vector returns also require exact length parity.
                     (if (or (null bres)
                             (not (xal-kind-boundary-ok-p (car bres) ret-k nil))
                             (and (not (null ret-vlen))
@@ -1386,7 +1406,8 @@
                           (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
                           (let* ((tpstr (xal-fmt-typed-params-loop params pkinds nil))
                                  (vlstrs (xal-vlen-typed-binders vfacts 0 nil))
-                                 (rrstrs (xal-append-fast vlstrs (cdr rr-res)))
+                                 (rcstrs (xal-t18-rec-typed-binders rfacts 0 tenv1 nil))
+                                 (rrstrs (xal-append-fast vlstrs (xal-append-fast rcstrs (cdr rr-res))))
                                  (all-pstr
                                    (cond
                                      ((null rrstrs) tpstr)
@@ -1395,34 +1416,39 @@
                                      (t (cat tpstr " " (xal-join rrstrs " ")))))
                                  (rstr (xal-kind-lean-type ret-k))
                                  (emit-body (cdr bres))
-                                 ;; Mark small non-recursive _typed defs as @[simp] so caller `_h_req`
-                                 ;; auto-discharge can unfold them via simp_all and prove range obligations
-                                 ;; (e.g. `pz_bit_neg_typed a` returns 0 or 1).  Skip recursive and
-                                 ;; very-large case-split bodies to avoid simp_all explosion.
-                                 (tsimp-attr (if (and (not is-rec) (fx< (len emit-body) 512)) "@[simp] " ""))
+                                 ;; V-06: prove every `decreases` measure is >= 0 on entry under `requires`.
+                                 (mens (xal-dec-nonneg-obligations decs vt0 tsigs-body tenv1 nil))
+                                 (spec-ens (xal-append-fast ens mens))
+                                 (single-inv (and (null mens) (fx= (xal-proper-list-len ens) 1)
+                                                  (pairp (car ens)) (xal-t18-contract-head-p (car (car ens)))))
+                                 (inv-thm (if (and (not is-rec) (not (xal-str-contains-p emit-body "aVecSetChecked"))
+                                                   (not (xal-str-contains-p emit-body "aMapPutChecked")))
+                                            (xal-t18-emit-inv-theorem lname params pkinds ptypes ret-ty ret-k vfacts rfacts reqs vt0 tsigs-body tenv1 has-reqs single-inv)
+                                            ""))
+                                 (tsimp-attr (if (and (not is-rec) (fx< (len emit-body) 512)
+                                                      (fx= (len inv-thm) 0)
+                                                      (not (xal-str-contains-p emit-body "aVecSetChecked"))
+                                                      (not (xal-str-contains-p emit-body "aMapPutChecked")))
+                                               "@[simp] " ""))
                                  (tdef (if (fx= (len all-pstr) 0)
                                          (cat tsimp-attr "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
                                          (cat tsimp-attr "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
                                  (vlen-thm (if (and (not is-rec) (not has-reqs) (not (null ret-vlen)))
                                              (xal-try-emit-vlen-theorem lname nm params pkinds vfacts reqs ret-vlen vt0 tsigs-body tenv1 cg nf has-reqs)
                                              ""))
-                                 ;; V-06: the compiled `decreases` check traps unless every int measure is >= 0 on
-                                 ;; entry, so the spec theorem also proves that (recursive or not) under the requires.
-                                 (mens (xal-dec-nonneg-obligations decs vt0 tsigs-body tenv1 nil))
-                                 (spec-ens (xal-append-fast ens mens))
-                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds ptypes ret-ty vfacts reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs))
+                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds ptypes ret-ty vfacts rfacts reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs))
                                  (tsigs-out (if (and (not (null ret-vlen)) (fx= (len vlen-thm) 0))
                                               (put tsigs nm (vec ret-k pkinds param-vlens nil))
                                               tsigs-body)))
                             (if (and (not (null spec-ens)) (fx= (len spec-thm) 0))
                               (vec nil fail-msg tsigs)
-                              (vec t (cat tdef vlen-thm spec-thm) tsigs-out))))))))))))))))
+                              (vec t (cat tdef vlen-thm spec-thm inv-thm) tsigs-out))))))))))))))))
 
 ;; Attaches (or clears) a declaration's generic type-parameter list in `tenv` so only in-scope type params skip guards.
 (def xal-tenv-with-tparams (tenv tps)
   (if (null tenv)
     nil
-    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) tps)))
+    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) tps (xal-tenv-rmap tenv))))
 
 ;; Emits a non-recursive `AVal` function (with AOT-faithful guards) plus optional `_int`, `_typed`, and `_spec` companions.
 (def xal-emit-nonfuel-defun (d nf tsigs tenv cg)

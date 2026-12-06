@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 334 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 332 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xan_t15_kw_p/1, xan_t15_space_sym_p/1, xan_t15_rec_pfx/0, xan_t15_fnv32_hex/1, xan_t15_rec_form_p/1, xan_t15_rec_op/2, xan_t15_subst_sym_list/3, xan_t15_subst_sym/3, xan_t15_str_lt/3, xan_t15_canon_rec/3, xan_t15_refined_rec_p/2, xan_t15_rw_types/2, xan_t15_ty_rec/2, xan_t15_rw_expr/3, xan_t15_pat_syms/2, xan_t15_env_none/2, xan_t15_rec_def/3, xan_t15_taken/2, xan_t15_dropn/2, xan_t15_records/1, xan_t15_rec_impl_err/1, xan_t15_desugar/1, xan_t15_trait_p/1, xan_t15_pimpl_p/1, xan_t15_tsubst/2, xan_t15_match/5, xan_t15_norm/3, xan_t15_find_inst/3, xan_t15_has_impl1/3, xan_t15_subst_def/2, xan_t15_map_annots/2, xan_t15_zip_map/3, xan_t15_impl_name/3, xan_t15_gen_inst_name/2, xan_t15_tw/4, xan_t15_tw_def/2, xan_t15_alias_names/2, xan_t15_trait_names/2, xan_t15_mentions_alias_p/2, xan_t15_alias_targets/3, xan_t15_traits/1]).
 
@@ -175,7 +175,7 @@ xan_t15_field_refine(Ty, Refs, Aliases, Depth) ->
         false -> case (is_atom(Ty) andalso
             (not (Ty =:= nil orelse Ty =:= [])) andalso
             maps:is_key(string:lowercase(al_str(Ty)), Aliases)) of
-            true -> R = xan_t15_refine_shape(maps:get(string:lowercase(al_str(Ty)), Aliases, nil)),
+            true -> R = xan_t18_rec_follow_refine(Ty, Aliases, 0),
             case (R =:= nil orelse R =:= []) of
                 true -> nil;
                 false -> xan_t15_refine_merge(R, Refs, Aliases, Depth)
@@ -269,9 +269,7 @@ xan_t15_nested_t12_p(Ty, Aliases, Top, Depth) ->
     case (Depth > 64) of
         true -> true;
         false -> case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
-            true -> ((not al_truthy(Top)) andalso
-                maps:is_key(string:lowercase(al_str(Ty)), Aliases) andalso
-                (not al_null(xan_t15_refine_shape(maps:get(string:lowercase(al_str(Ty)), Aliases, nil)))));
+            true -> ((not al_truthy(Top)) andalso (not al_null(xan_t18_rec_follow_refine(Ty, Aliases, 0))));
             false -> case (not ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xan_proper_list_p(Ty)))) of
                 true -> nil;
                 false -> case (al_car(Ty) =:= quote) of
@@ -753,7 +751,7 @@ xan_t15_rw_types(E, Rc) ->
 %% Struct declaration of one record shape: a value field per key and a presence flag per optional key.
 % local
 xan_t15_struct_decl(Ri) ->
-    [struct | al_cons(al_sym(al_at(Ri, 0)), xan_t15_struct_fields(al_at(Ri, 2), nil))].
+    [struct | al_cons(al_sym(al_at(Ri, 0)), xan_t18_rec_open_struct_fields(Ri, xan_t15_struct_fields(al_at(Ri, 2), nil)))].
 
 %% Field list of xan-t15-struct-decl.
 % local
@@ -1199,7 +1197,7 @@ xan_t15_rw_tails(Xs, Wenv, Want, AllTails, Acc, Ks) ->
                 _ ->
                     al_null(al_cdr(Xs))
             end,
-            R = xan_t15_rw_expr(
+            R0 = xan_t15_rw_expr(
                 al_car(Xs),
                 Wenv,
                 case al_truthy(TailP) of
@@ -1207,6 +1205,18 @@ xan_t15_rw_tails(Xs, Wenv, Want, AllTails, Acc, Ks) ->
                     false -> nil
                 end
             ),
+            Co = case (al_truthy(TailP) andalso
+                al_truthy(al_at(R0, 0)) andalso
+                is_list(Want) andalso
+                is_list(al_at(R0, 2)) andalso
+                (not (al_at(R0, 2) =:= Want))) of
+                true -> xan_t18_rec_coerce_open(al_at(R0, 1), al_at(R0, 2), Want, al_at(Wenv, 1));
+                false -> nil
+            end,
+            R = case (Co =:= nil orelse Co =:= []) of
+                true -> R0;
+                false -> Co
+            end,
             case al_null(al_at(R, 0)) of
                 true -> R;
                 false -> case ((not al_truthy(TailP)) andalso is_list(al_at(R, 2))) of
@@ -1306,23 +1316,34 @@ xan_t15_bind_one(B, Wenv, InitR) ->
         true -> xan_t15_ty_rec(al_car(al_cdr(al_car(B))), al_at(Wenv, 1));
         false -> nil
     end,
-    K = al_at(InitR, 2),
-    case (K =:= mixed) of
-        true -> xan_t15_bad("Unmodelled record operation: record value with an ambiguous shape");
-        false -> case (is_list(Want) andalso (not (Want =:= K))) of
-            true -> xan_t15_bad(("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it" ++ " through a typed function parameter"));
-            false -> case (al_truthy(Typed) andalso is_list(K) andalso (not (Want =:= K))) of
-                true -> xan_t15_bad(("Unmodelled record operation: record bound to " ++ al_str(Nm) ++ " at another type"));
-                false -> xan_t15_ok(
-                    [al_car(B), al_at(InitR, 1)],
-                    case is_list(K) of
-                        true -> K;
-                        false -> case (K =:= clo) of
-                            true -> clo;
-                            false -> none
+    Co = case (is_list(Want) andalso is_list(al_at(InitR, 2)) andalso (not (Want =:= al_at(InitR, 2)))) of
+        true -> xan_t18_rec_coerce_open(al_at(InitR, 1), al_at(InitR, 2), Want, al_at(Wenv, 1));
+        false -> nil
+    end,
+    Ir = case (Co =:= nil orelse Co =:= []) of
+        true -> InitR;
+        false -> Co
+    end,
+    K = al_at(Ir, 2),
+    case al_null(al_at(Ir, 0)) of
+        true -> Ir;
+        false -> case (K =:= mixed) of
+            true -> xan_t15_bad("Unmodelled record operation: record value with an ambiguous shape");
+            false -> case (is_list(Want) andalso (not (Want =:= K))) of
+                true -> xan_t15_bad(("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it" ++ " through a typed function parameter"));
+                false -> case (al_truthy(Typed) andalso is_list(K) andalso (not (Want =:= K))) of
+                    true -> xan_t15_bad(("Unmodelled record operation: record bound to " ++ al_str(Nm) ++ " at another type"));
+                    false -> xan_t15_ok(
+                        [al_car(B), al_at(Ir, 1)],
+                        case is_list(K) of
+                            true -> K;
+                            false -> case (K =:= clo) of
+                                true -> clo;
+                                false -> none
+                            end
                         end
-                    end
-                )
+                    )
+                end
             end
         end
     end.
@@ -1499,7 +1520,18 @@ xan_t15_rw_call_args(As, Pts, Wenv, F, I, Acc) ->
         true -> al_vec([true, lists:reverse(Acc), nil]);
         false ->
             Want = xan_t15_ty_rec(al_car(Pts), al_at(Wenv, 1)),
-            R = xan_t15_rw_expr(al_car(As), Wenv, Want),
+            R0 = xan_t15_rw_expr(al_car(As), Wenv, Want),
+            Co = case (al_truthy(al_at(R0, 0)) andalso
+                is_list(Want) andalso
+                is_list(al_at(R0, 2)) andalso
+                (not (al_at(R0, 2) =:= Want))) of
+                true -> xan_t18_rec_coerce_open(al_at(R0, 1), al_at(R0, 2), Want, al_at(Wenv, 1));
+                false -> nil
+            end,
+            R = case (Co =:= nil orelse Co =:= []) of
+                true -> R0;
+                false -> Co
+            end,
             K = al_at(R, 2),
             case al_null(al_at(R, 0)) of
                 true -> R;
@@ -1539,13 +1571,29 @@ xan_t15_lit_loop(Xs, Ri, Wenv, I, Binds, Got, Seen) ->
                 false -> case ((F =:= nil orelse F =:= []) andalso al_truthy(al_at(Ri, 1))) of
                     true -> xan_t15_bad(("Type error: closed record does not accept key " ++ K));
                     false -> case (F =:= nil orelse F =:= []) of
-                        true -> xan_t15_bad(("Unmodelled record operation: undeclared key " ++ K ++ " in an open record literal"));
-                        false -> Want = xan_t15_ty_rec(al_at(F, 2), al_at(Wenv, 1)),
-                        R = xan_t15_rw_expr(al_car(al_cdr(Xs)), Wenv, Want),
+                        true -> R = xan_t15_rw_expr(al_car(al_cdr(Xs)), Wenv, nil),
                         Tmp = al_sym(("__xan_m" ++ al_str(I))),
                         case al_null(al_at(R, 0)) of
                             true -> R;
-                            false -> case (al_truthy(xan_t15_reck_p(al_at(R, 2))) andalso (not (al_at(R, 2) =:= Want))) of
+                            false -> case al_truthy(xan_t15_reck_p(al_at(R, 2))) of
+                                true -> xan_t15_bad(("Unmodelled record operation: record value in extra key " ++ K));
+                                false -> xan_t15_lit_loop(
+                                    al_cdr(al_cdr(Xs)),
+                                    Ri,
+                                    Wenv,
+                                    al_wrap((I + 1)),
+                                    al_cons([Tmp, al_at(R, 1)], Binds),
+                                    Got,
+                                    al_put(Seen, K, true)
+                                )
+                            end
+                        end;
+                        false -> Want = xan_t15_ty_rec(al_at(F, 2), al_at(Wenv, 1)),
+                        R_1 = xan_t15_rw_expr(al_car(al_cdr(Xs)), Wenv, Want),
+                        Tmp_1 = al_sym(("__xan_m" ++ al_str(I))),
+                        case al_null(al_at(R_1, 0)) of
+                            true -> R_1;
+                            false -> case (al_truthy(xan_t15_reck_p(al_at(R_1, 2))) andalso (not (al_at(R_1, 2) =:= Want))) of
                                 true -> xan_t15_bad(("Unmodelled record operation: record value in field " ++ K));
                                 false -> xan_t15_lit_loop(
                                     al_cdr(al_cdr(Xs)),
@@ -1553,16 +1601,16 @@ xan_t15_lit_loop(Xs, Ri, Wenv, I, Binds, Got, Seen) ->
                                     Wenv,
                                     al_wrap((I + 1)),
                                     al_cons([
-                                        Tmp,
+                                        Tmp_1,
                                         case al_truthy(al_at(F, 1)) of
-                                            true -> al_at(R, 1);
-                                            false -> xan_t15_opt_val(F, al_at(R, 1))
+                                            true -> al_at(R_1, 1);
+                                            false -> xan_t15_opt_val(F, al_at(R_1, 1))
                                         end
                                     ], Binds),
                                     al_put(case (Got =:= nil orelse Got =:= []) of
                                         true -> #{};
                                         false -> Got
-                                    end, K, Tmp),
+                                    end, K, Tmp_1),
                                     al_put(Seen, K, true)
                                 )
                             end
@@ -1587,7 +1635,11 @@ xan_t15_lit_finish(Ri, Binds, Got) ->
         true -> xan_t15_bad(("Type error: record is missing required key " ++ Args));
         false ->
             xan_t15_ok(
-                ['let*', Binds, al_cons(al_sym(("make-" ++ string:lowercase(al_at(Ri, 0)))), Args)],
+                [
+                    'let*',
+                    Binds,
+                    al_cons(al_sym(("make-" ++ string:lowercase(al_at(Ri, 0)))), xan_t18_rec_open_lit_args(Ri, Args))
+                ],
                 al_at(Ri, 0)
             )
     end.
@@ -2083,37 +2135,7 @@ xan_t15_merge_args(Fs, Ri, Rj, Acc) ->
 %% record, its predicates over the field read, guarded by the presence flag for an optional key.
 % local
 xan_t15_ref_clauses(Head, Ri, Subj, Acc) ->
-    xan_t15_ref_clauses_loop(al_at(Ri, 2), Head, Ri, Subj, Acc).
-
-%% Loop of xan-t15-ref-clauses.
-% local
-xan_t15_ref_clauses_loop(Fs, Head, Ri, Subj, Acc) ->
-    case (Fs =:= nil orelse Fs =:= []) of
-        true -> Acc;
-        false ->
-            F = al_car(Fs),
-            xan_t15_ref_clauses_loop(
-                al_cdr(Fs),
-                Head,
-                Ri,
-                Subj,
-                xan_t15_ref_preds(al_at(F, 5), Head, Ri, F, Subj, Acc)
-            )
-    end.
-
-%% One contract clause per predicate of one field.
-% local
-xan_t15_ref_preds(Ps, Head, Ri, F, Subj, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
-        false ->
-            P = xan_t15_subst_sym(al_car(Ps), '__xan_fld', [xan_t15_kacc(Ri, F), Subj]),
-            G = case al_truthy(al_at(F, 1)) of
-                true -> P;
-                false -> ['or', ['not', [xan_t15_hacc(Ri, F), Subj]], P]
-            end,
-            xan_t15_ref_preds(al_cdr(Ps), Head, Ri, F, Subj, al_cons([Head, G], Acc))
-    end.
+    xan_t18_rec_ref_clauses(Head, Ri, Subj, Acc).
 
 %% `requires` clauses for every record parameter with refined fields.
 % local

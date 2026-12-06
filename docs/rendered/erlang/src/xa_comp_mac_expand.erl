@@ -796,6 +796,7 @@ xa_internal_op_name_p(Hn) ->
         "__xa_contract_fail",
         "__xa_contract_nonnegative",
         "__xa_contract_assert",
+        "__xa_contract_check",
         "__xa_str_range_eq",
         "__xa_str_range_to_str",
         "__xa_slice_chk",
@@ -1711,7 +1712,7 @@ xa_chk_shape_form_a(Hn, Args, N) ->
                                                     (al_str(al_nth(1, Args)) =:= "->") andalso
                                                     al_truthy(xa_lam_ret_has_uniq_p(al_nth(2, Args)))) of
                                                     true -> error("Type error: uniqueness annotation ! is not supported in lambda return type");
-                                                    false -> xa_chk_shape_lam_bind_params(al_car(Args))
+                                                    false -> xa_chk_shape_lam_bind_params(xa_ref_lam_strip_preds(al_car(Args)))
                                                 end
                                             end
                                         end;
@@ -3077,7 +3078,7 @@ xa_pure_syntax_loop(Stk) ->
                                                                                     true -> case al_null((is_list(Args) andalso Args =/= [])) of
                                                                                         true -> xa_pure_syntax_loop(Rem);
                                                                                         false ->
-                                                                                            _Idok = xa_pure_id_chk(al_car(Args)),
+                                                                                            _Idok = xa_pure_id_chk(xa_ref_lam_strip_preds(al_car(Args))),
                                                                                             Lh = xa_parse_lambda_hdr(Args),
                                                                                             _Retok = case (al_truthy(al_nth(2, Lh)) andalso al_truthy(xa_lam_ret_has_uniq_p(al_nth(3, Lh)))) of
                                                                                                 true -> error("Type error: uniqueness annotation ! is not supported in lambda return type");

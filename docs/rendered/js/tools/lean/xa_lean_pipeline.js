@@ -1320,25 +1320,19 @@ function xalTranslateProgramOpts(forms0, modName, usePre) {
 function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
   return xalLetOkOr(
     xalFailMv4,
-    (_internal(
-      (
-        al_truthy(xalHasSymLoop([forms0], sym("__xat_match_field")))
-          ? cons(null, "Type error: reserved ADT field marker")
-          : cons(true, null)
-      )
-    ))(
+    (_internal((al_truthy(xalHasSymLoop([forms0], sym("__xat_match_field"))) ? cons(null, "Type error: reserved ADT field marker") : ((!(xalT15FindSym([forms0], "__xal_t18_") === null)) ? cons(null, "Reserved extractor name is not allowed in source: __xal_t18_") : cons(true, null)))))(
       nforms((al_truthy(xalMnormNeededP(forms0, null)) ? xalMnormEval(forms0, null) : cons(true, forms0))),
       _pc(xalT9cPrecheckRaw(nforms)),
       mforms(xalExpandModules(nforms)),
       t15(xalT15Desugar(mforms)),
-      tforms(xalT9cDesugar(head(t15))),
+      tforms(xalT9cDesugar(al_at(t15, 0n))),
       forms1(xalExpandThreadForms(tforms)),
       forms(((roots === null) ? cons(true, forms1) : xalRootsPrune(forms1, roots))),
       pinfo(xalVerifyPurityAndParse(forms))
     ),
     (() => {
       const parsed = tail(pinfo);
-      const [defuns, tdecls, laws, defMap, tenv, topOther] = xalCollectParsedLoop(
+      const [defuns, tdecls, laws, defMap, tenv0, topOther] = xalCollectParsedLoop(
       parsed,
       null,
       null,
@@ -1350,6 +1344,7 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
       new Map(),
       new Map()
     );
+      const tenv = xalTenvWithRmap(tenv0, al_at(t15, 2n));
       const vres = xalTranslateValidate(tdecls, defuns, laws, topOther, tenv);
       if ((head(vres) === null)) {
         return [null, tail(vres), 0n, 0n];
@@ -1358,7 +1353,7 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
         if ((head(t14) === null)) {
           return [null, tail(t14), 0n, 0n];
         } else {
-          const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre, tail(t15));
+          const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre, al_at(t15, 1n));
           return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
         }
       }

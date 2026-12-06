@@ -731,6 +731,7 @@ pub fn xa_internal_op_name_p(hn: Val) -> Val {
         "__xa_contract_fail",
         "__xa_contract_nonnegative",
         "__xa_contract_assert",
+        "__xa_contract_check",
         "__xa_str_range_eq",
         "__xa_str_range_to_str",
         "__xa_slice_chk",
@@ -1675,7 +1676,7 @@ pub fn xa_chk_shape_form_a(hn: Val, args: Val, n: Val) -> Val {
             al_truthy(&(xa_lam_ret_has_uniq_p(nth(2, args))))) {
             panic!("{}", "Type error: uniqueness annotation ! is not supported in lambda return type");
         } else {
-            xa_chk_shape_lam_bind_params(head(args))
+            xa_chk_shape_lam_bind_params(xa_ref_lam_strip_preds(head(args)))
         }
     } else if ((hn == "bind") || (hn == "mv-let")) {
         if (n < 3) {
@@ -2957,7 +2958,7 @@ pub fn xa_pure_syntax_loop(stk: Val) -> Val {
                     if pairp(args).is_none() {
                         xa_pure_syntax_loop(rem)
                     } else {
-                        let _idok = xa_pure_id_chk(head(args));
+                        let _idok = xa_pure_id_chk(xa_ref_lam_strip_preds(head(args)));
                         let lh = xa_parse_lambda_hdr(args);
                         let _retok = if (al_truthy(&(nth(2, lh))) && al_truthy(&(xa_lam_ret_has_uniq_p(nth(3, lh))))) {
                             panic!("{}", "Type error: uniqueness annotation ! is not supported in lambda return type")

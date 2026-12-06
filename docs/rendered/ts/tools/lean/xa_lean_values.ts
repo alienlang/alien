@@ -883,7 +883,9 @@ export function xalAvalTypePredFn(ty: unknown, tenv: unknown): unknown {
     const hd = head(ty);
     const args = tail(ty);
     const s = xalUnbangTypeStr(head(ty));
-    if (al_equal(s, "?")) {
+    if (al_truthy(xalT18CtrTypeP(ty))) {
+      return xalT18CtrAvalPred(ty);
+    } else if (al_equal(s, "?")) {
       const ip = xalAvalTypePredFn(head(args), tenv);
       if ((ip === null)) {
         return null;
@@ -1012,7 +1014,14 @@ export function xalAvalWrapValGuard(ty: unknown, valExpr: unknown, bodyExpr: unk
     const hd = head(inner);
     const args = tail(inner);
     const s = xalUnbangTypeStr(head(inner));
-    if ((!(xalT12SymlitName(inner) === null))) {
+    if (al_truthy(xalT18CtrTypeP(inner))) {
+      const p = xalT18CtrAvalPred(inner);
+      if (al_truthy(isOpt)) {
+        return ("(aGuardTy (aIsOpt " + p + " " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      } else {
+        return ("(aGuardTy (" + p + " " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      }
+    } else if ((!(xalT12SymlitName(inner) === null))) {
       const p = xalAvalTypePredFn(inner, tenv);
       if (al_truthy(isOpt)) {
         return ("(aGuardTy (aIsOpt " + p + " " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
@@ -2271,7 +2280,9 @@ function xalDarecAllParams(darec: unknown): unknown {
 
 /** Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor. */
 export function xalTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, dmap: unknown, allowAval: unknown): unknown {
-  if (al_truthy(xalT14RefTypeP(ty))) {
+  if (al_truthy(xalT18CtrTypeP(ty))) {
+    return xalT18CtrKind(ty);
+  } else if (al_truthy(xalT14RefTypeP(ty))) {
     return al_or(
       xalT14RefKind(ty, tpEnv, smap, dmap),
       () => xalTypeKindIn(head(tail(ty)), tpEnv, smap, dmap, allowAval)
@@ -2291,7 +2302,9 @@ export function xalTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, dmap: 
         return sk;
       } else {
         const s = xalUnbangTypeStr(ty);
-        if (al_equal(s, "i64-vec")) {
+        if (al_truthy(xalT15RecSymOkP(s))) {
+          return [sym("rec"), s];
+        } else if (al_equal(s, "i64-vec")) {
           return sym("i64vec");
         } else if (al_equal(s, "f64-vec")) {
           return sym("f64vec");
@@ -3579,10 +3592,11 @@ export function xalVtClearNz(vt: unknown, sym_2: unknown): unknown {
       ? vt12
       : mapPut(vt12, 13n, xalMapDropVlenSymVal(mapKeys(m13), m13, sym_2, new Map()))
   );
-  if (vt13.has(sym_2)) {
-    return mapDel(vt13, sym_2);
+  const vt14 = xalT18VtClear(vt13, sym_2);
+  if (vt14.has(sym_2)) {
+    return mapDel(vt14, sym_2);
   } else {
-    return vt13;
+    return vt14;
   }
 }
 
@@ -3630,6 +3644,15 @@ export function xalVecBaseSym(vexpr: unknown, vt: unknown): unknown {
           al_eq(hd, sym("u8-vec-set")) ||
           al_eq(hd, sym("f32-vec-set"))) &&
         (alen === 4n)) ||
+      (al_eq(hd, sym("vec-set")) &&
+        (alen === 4n) &&
+        al_truthy((() => {
+          const b = xalVecBaseSym(nth(1n, vexpr), vt);
+          return (
+            al_bool((!(b === null))) &&
+            (pairp(al_map_get_or(vt, b, null)) && al_eq(head(al_map_get_or(vt, b, null)), sym("rvec")))
+          );
+        })())) ||
       ((al_eq(hd, sym("i32-vec-add")) ||
           al_eq(hd, sym("f32-vec-add")) ||
           al_eq(hd, sym("f32-vec-scale"))) &&

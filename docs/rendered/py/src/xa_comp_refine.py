@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -275,25 +275,28 @@ def xa_ref_fv_lim():
 
 # Binding special forms the free-variable scan models exactly.
 def xa_ref_fv_binder_head_p(s):
-    return xa_str_in(s, "let", "let*", "lambda")
+    return xa_str_in(s, "let", "let*", "par-let", "lambda")
 
-# Heads the free-variable scan does not model: binding forms whose binders it cannot read, and `quote`,
-# whose datum is not an expression at all. Only that sub-expression is skipped. Every sibling expression
-# still has to pass, so meeting one of these can no longer wave a free variable through the rest of the
-# predicate.
+# Heads whose sub-expression the free-variable scan skips: `quote` and `quasiquote`, whose datum is data, not
+# an expression.
 def xa_ref_fv_opaque_head_p(s):
-    return xa_str_in(
-        s,
-        "bind",
-        "mv-let",
-        "match",
-        "recv-match",
-        "par-let",
-        "with-arena",
-        "case",
-        "quote",
-        "for"
-    )
+    return xa_str_in(s, "quote", "quasiquote")
+
+# Binding forms the free-variable scan cannot read (`bind`, `mv-let`, `match`, `recv-match`, `for`): a predicate
+# using one fails closed, since skipping it would let a free name inside capture a use-site binding.
+def xa_ref_fv_unmodelled_head_p(s):
+    return xa_str_in(s, "bind", "mv-let", "match", "recv-match", "for")
+
+# Pushes the scrutinee and every clause body of a `case` (its keys are data) onto the scan worklist.
+def xa_ref_fv_push_case(e, sc, stk):
+    return xa_ref_fv_push_case_cls(tail(tail(e)), sc, (cons(cons(nth(1, e), sc), stk) if pairp(tail(e)) else stk))
+
+# Clause-body worker of `xa-ref-fv-push-case`.
+def xa_ref_fv_push_case_cls(cls, sc, stk):
+    if (pairp(cls) is None):
+        return stk
+    else:
+        return xa_ref_fv_push_case_cls(tail(cls), sc, (xa_ref_fv_push_body(tail(head(cls)), sc, stk) if pairp(head(cls)) else stk))
 
 # Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
 def xa_ref_fv_literal_sym_p(x):
@@ -406,13 +409,17 @@ def xa_ref_fv_scan(stk, bsym, ctx, n):
             return xa_ref_fv_scan(xa_ref_fv_push_body(e, sc, rem), bsym, ctx, (n + 1))
         elif al_truthy(xa_ref_fv_opaque_head_p(xa_ref_low(head(e)))):
             return xa_ref_fv_scan(rem, bsym, ctx, (n + 1))
+        elif al_truthy(xa_ref_fv_unmodelled_head_p(xa_ref_low(head(e)))):
+            raise RuntimeError(("Type error: refinement predicate in " + (ctx + (" uses " + (xa_ref_low(head(e)) + ", whose binders the capture check does not model")))))
+        elif al_equal(xa_ref_low(head(e)), "case"):
+            return xa_ref_fv_scan(xa_ref_fv_push_case(e, sc, rem), bsym, ctx, (n + 1))
         elif al_truthy(xa_ref_fv_binder_head_p(xa_ref_low(head(e)))):
             hs = xa_ref_low(head(e))
             bs = nth(1, e)
             nsc = xa_ref_fv_add_names(bs, sc)
             if al_equal(hs, "lambda"):
                 return xa_ref_fv_scan(xa_ref_fv_push_body(xa_ref_fv_lam_body(e), nsc, rem), bsym, ctx, (n + 1))
-            elif al_equal(hs, "let"):
+            elif al_truthy(xa_str_in(hs, "let", "par-let")):
                 return xa_ref_fv_scan(xa_ref_fv_push_inits(bs, sc, xa_ref_fv_push_body(tail(tail(e)), nsc, rem)), bsym, ctx, (n + 1))
             else:
                 return xa_ref_fv_scan(xa_ref_fv_push_inits_seq(bs, sc, xa_ref_fv_push_body(tail(tail(e)), nsc, rem)), bsym, ctx, (n + 1))
@@ -459,7 +466,8 @@ def xa_ref_collect_refs(forms, tnames, tab, plains, order):
             return xa_ref_collect_refs(tail(forms), tnames, tab, plains, order)
 
 # Walks an alias chain from `nm`, collecting each level as `(binder . predicates)` from the innermost base
-# outward; a plain alias is followed through, and a repeated name is a cycle and fails closed.
+# outward; a plain alias is followed through, a chain ending at a foreign refined alias (the `" ?foreign"` table of
+# `tab`) takes its serialized levels first, and a repeated name is a cycle and fails closed.
 def xa_ref_chain_loop(nm, tab, plains, seen, acc):
     if (not (xa_sb_has_p(nm, seen) is None)):
         raise RuntimeError(("Type error: cyclic refined type alias " + nm))
@@ -471,7 +479,7 @@ def xa_ref_chain_loop(nm, tab, plains, seen, acc):
         elif (not (pl is None)):
             return xa_ref_chain_loop(xa_ref_low(pl), tab, plains, xa_avl_put(nm, True, seen), acc)
         else:
-            return acc
+            return xa_append_fast(xa_sb_get_val(nm, xa_sb_get_val(" ?foreign", tab)), acc)
 
 # Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
 # `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
@@ -531,9 +539,11 @@ def xa_ref_type_pred_base(rawt, to, rtab, tnames, tpset, ctx):
     elif (symbolp(rawt) and (not (rawt is None))):
         p = xa_ref_alias_pred(xa_ref_low(rawt), to, rtab)
         if (p is None):
-            return None
+            return xa_ref_ctr_alias_pred(rawt, to, rtab, tnames, tpset, ctx)
         else:
             return cons(rawt, p)
+    elif (not (xa_ref_ctr_parts(rawt, tnames) is None)):
+        return xa_ref_ctr_type_pred(rawt, to, rtab, tnames, tpset, ctx)
     else:
         kind = xa_ref_spec_kind(rawt, tnames, tpset)
         _chk = xa_ref_chk_spec(kind, rawt, ctx)
@@ -590,15 +600,18 @@ def xa_ref_rw_ret(rawret, rtab, tnames, tpset, ctx):
     if (symbolp(rawret) and (not (rawret is None))):
         p = al_or(
             xa_ref_alias_pred(xa_ref_low(rawret), sym("result"), rtab),
-            lambda: tail(xa_rec_refine_pred(
-                rawret,
-                sym("result"),
-                rtab,
-                tnames,
-                tpset,
-                ctx,
-                xa_sb_get_val(" ?recalias", rtab)
-            ))
+            lambda: al_or(
+                tail(xa_rec_refine_pred(
+                    rawret,
+                    sym("result"),
+                    rtab,
+                    tnames,
+                    tpset,
+                    ctx,
+                    xa_sb_get_val(" ?recalias", rtab)
+                )),
+                lambda: tail(xa_ref_ctr_alias_pred(rawret, sym("result"), rtab, tnames, tpset, ctx))
+            )
         )
         if (p is None):
             return rawret
@@ -667,11 +680,8 @@ def xa_ref_rw_def(f, rtab, tnames):
         else None
     )
     nret = (head(vr) if al_truthy(isvals) else (xa_ref_rw_ret(rawret, rtab, tnames, tpset, ctx) if al_truthy(hasret) else None))
-    body = (
-        xa_append_fast(tail(vr), nth(4, sig))
-        if (al_truthy(isvals) and (not (tail(vr) is None)))
-        else nth(4, sig)
-    )
+    wbody = xa_ref_wr_body(nth(4, sig), nth(2, f), rtab, tnames, tpset, ctx)
+    body = (xa_append_fast(tail(vr), wbody) if (al_truthy(isvals) and (not (tail(vr) is None))) else wbody)
     withcap = (cons(nth(3, sig), body) if al_truthy(nth(2, sig)) else body)
     nrest = (cons(sym("->"), cons(nret, withcap)) if al_truthy(hasret) else withcap)
     return cons(head(f), cons(hdr, cons(nps, nrest)))
@@ -720,10 +730,1222 @@ def xa_ref_rw_type_form(f, tnames):
         kind = xa_ref_spec_kind(tgt, tnames, tpset)
         if al_equal(kind, 2):
             return [head(f), hdr, head(tgt)]
-        elif al_truthy(xa_rec_type_p(tgt)):
+        elif (al_truthy(xa_rec_type_p(tgt)) or (not (xa_ref_ctr_parts(tgt, tnames) is None))):
             return [head(f), hdr, xa_rec_strip_ref(tgt, tnames, tpset)]
         else:
             return f
+
+# True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+def xa_ref_len_idx_p(x):
+    return ((numberp(x) and al_bool((not f64p(x)))) or (symbolp(x) and al_bool((not (x is None)))))
+
+# Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
+# `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
+# both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
+# including a head the unit declares itself.
+def xa_ref_ctr_parts(rawt, tnames):
+    if (pairp(rawt) and
+        al_truthy(xa_proper_list_p(rawt)) and
+        symbolp(head(rawt)) and
+        (not (head(rawt) is None))):
+        h = xa_ref_low(head(rawt))
+        n = xa_list_len(rawt)
+        if (not (xa_sb_has_p(h, tnames) is None)):
+            return None
+        elif (al_equal(n, 2) and al_truthy(xa_str_in(h, "list", "vec", "pvec"))):
+            return [h, None, nth(1, rawt)]
+        elif (al_equal(n, 2) and al_equal(h, "vector")):
+            return ["vec", None, nth(1, rawt)]
+        elif (al_equal(n, 3) and
+            al_truthy(xa_str_in(h, "vec", "vector")) and
+            al_truthy(xa_ref_len_idx_p(nth(2, rawt)))):
+            return ["vec", None, nth(1, rawt)]
+        elif (al_equal(n, 3) and al_equal(h, "map")):
+            return ["map", nth(1, rawt), nth(2, rawt)]
+        elif (al_equal(n, 2) and al_equal(h, "!vec")):
+            return ["uniq", None, nth(1, rawt)]
+        elif (al_equal(n, 3) and al_equal(h, "!vec") and al_truthy(xa_ref_len_idx_p(nth(2, rawt)))):
+            return ["uniq", None, nth(1, rawt)]
+        elif (al_equal(n, 3) and al_equal(h, "!map")):
+            return ["uniq", nth(1, rawt), nth(2, rawt)]
+        else:
+            return None
+    else:
+        return None
+
+# True for an alias target the container-alias table follows: a container form (whose head the unit does not
+# redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+def xa_ref_talias_target_p(tgt, tnames):
+    return (
+        True
+        if (not (xa_ref_ctr_parts(tgt, tnames) is None))
+        else (
+            True
+            if (symbolp(tgt) and (not (tgt is None)) and (not al_eq(tgt, True)))
+            else (
+                (
+                    (xa_rec_sym_is_p(head(tgt), "?") if al_equal(xa_list_len(tgt), 2) else None)
+                    if al_truthy(xa_proper_list_p(tgt))
+                    else None
+                )
+                if pairp(tgt)
+                else None
+            )
+        )
+    )
+
+# Container-alias table entry of a 0-arity `(type Name T)` whose target `xa-ref-talias-target-p` accepts.
+def xa_ref_ctr_alias_entry(f, tnames, acc):
+    if (pairp(f) and
+        symbolp(head(f)) and
+        al_equal(xa_ref_low(head(f)), "type") and
+        al_truthy(xa_proper_list_p(f)) and
+        al_equal(xa_list_len(f), 3) and
+        symbolp(nth(1, f)) and
+        (not (nth(1, f) is None)) and
+        al_truthy(xa_ref_talias_target_p(nth(2, f), tnames))):
+        return xa_avl_put(xa_ref_low(nth(1, f)), nth(2, f), acc)
+    else:
+        return acc
+
+# Collects the unit's container-valued aliases (`(type Ports (vec Port))`) so a parameter typed by the alias
+# name carries the element refinement of its target.
+def xa_ref_collect_ctr_aliases(forms, tnames, acc):
+    if (forms is None):
+        return acc
+    else:
+        return xa_ref_collect_ctr_aliases(tail(forms), tnames, xa_ref_ctr_alias_entry(head(forms), tnames, acc))
+
+# True when following container alias names from `stk` (a worklist of raw types) never revisits `seen`
+# aliases, so the element-predicate recursion over container aliases is finite. Bounded by a node budget.
+def xa_ref_ctr_acyclic_p(stk, ctab, seen, n):
+    if (stk is None):
+        return True
+    elif (n > 4096):
+        return None
+    elif (symbolp(head(stk)) and (not (head(stk) is None))):
+        nm = xa_ref_low(head(stk))
+        tgt = xa_sb_get_val(nm, ctab)
+        if (tgt is None):
+            return xa_ref_ctr_acyclic_p(tail(stk), ctab, seen, (n + 1))
+        elif (not (xa_sb_has_p(nm, seen) is None)):
+            return None
+        else:
+            return xa_ref_ctr_acyclic_p(cons(tgt, tail(stk)), ctab, xa_avl_put(nm, True, seen), (n + 1))
+    elif (pairp(head(stk)) and al_truthy(xa_proper_list_p(head(stk)))):
+        return xa_ref_ctr_acyclic_p(xa_append_fast(tail(head(stk)), tail(stk)), ctab, seen, (n + 1))
+    else:
+        return xa_ref_ctr_acyclic_p(tail(stk), ctab, seen, (n + 1))
+
+# Keeps only the container aliases whose expansion through other container aliases is acyclic; a cyclic one is
+# left for the alias validator to reject with its own diagnostic.
+def xa_ref_ctr_prune(names, ctab, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_ref_ctr_prune(tail(names), ctab, (
+            xa_avl_put(head(names), xa_sb_get_val(head(names), ctab), acc)
+            if al_truthy(xa_ref_ctr_acyclic_p([head(names)], ctab, None, 0))
+            else acc
+        ))
+
+# Element variable of the generated element-check `lambda`; each nesting level rebinds the same reserved name,
+# and the reserved `__xa_` namespace keeps user code from capturing it.
+def xa_ref_el_var():
+    return sym("__xa_re")
+
+# `(lambda ((__xa_re any)) pred)` checking one element against `etype`, or nil when the element type is
+# unrefined. The binder is typed `any` (the container's own guard already checks element kinds), so
+# `--strict-types` accepts the lambda and no alias inside a generated predicate needs expanding.
+def xa_ref_el_lam(etype, rtab, tnames, tpset, ctx):
+    if (etype is None):
+        return None
+    else:
+        r = xa_ref_type_pred(etype, xa_ref_el_var(), rtab, tnames, tpset, ctx)
+        if (r is None):
+            return None
+        else:
+            return [sym("lambda"), [[xa_ref_el_var(), sym("any")]], tail(r)]
+
+# Rejects an element refinement inside a unique `!vec` / `!map`: the generated all-elements check would read a
+# linear value outside its single owner, so it fails closed rather than dropping the predicate.
+def xa_ref_ctr_uniq_chk(lk, lv, ctx):
+    if ((lk is None) and (lv is None)):
+        return True
+    else:
+        raise RuntimeError(("Type error: refined element type in a unique container is not supported in " + (ctx + "; use (vec T) / (map K V)")))
+
+# All-elements predicate over `to` of a container split by `xa-ref-ctr-parts`: a call of the shadow-proof,
+# tail-recursive `__xa_ref_all_<kind>` loop the desugaring appends to the unit, or nil when no element (or map
+# key) type is refined.
+def xa_ref_ctr_pred(parts, to, rtab, tnames, tpset, ctx):
+    kind = nth(0, parts)
+    lk = xa_ref_el_lam(nth(1, parts), rtab, tnames, tpset, ctx)
+    lv = xa_ref_el_lam(nth(2, parts), rtab, tnames, tpset, ctx)
+    if al_equal(kind, "uniq"):
+        _u = xa_ref_ctr_uniq_chk(lk, lv, ctx)
+        return None
+    elif ((lk is None) and (lv is None)):
+        return None
+    elif al_equal(kind, "list"):
+        return [sym("__xa_ref_all_list"), to, lv]
+    elif al_equal(kind, "vec"):
+        return [sym("__xa_ref_all_vec"), to, lv, 0, [sym("__xa_b_len"), to]]
+    elif al_equal(kind, "pvec"):
+        return [sym("__xa_ref_all_pvec"), to, lv]
+    else:
+        return [sym("__xa_ref_all_map"), to, [sym("__xa_b_map-keys"), to], lk, lv]
+
+# `(base . pred)` of a container annotation with a refined element type, the base keeping its spelling with inline
+# element refinements stripped (`xa-rec-strip-ref`); nil when nothing inside is refined.
+def xa_ref_ctr_type_pred(rawt, to, rtab, tnames, tpset, ctx):
+    parts = xa_ref_ctr_parts(rawt, tnames)
+    if (parts is None):
+        return None
+    else:
+        p = xa_ref_ctr_pred(parts, to, rtab, tnames, tpset, ctx)
+        if (p is None):
+            return None
+        else:
+            return cons(xa_rec_strip_ref(rawt, tnames, tpset), p)
+
+# `(Name . pred)` for an alias name of the container-alias table (`Ports` from `(type Ports (vec Port))`, a chained
+# `(type MorePorts Ports)`, a nullable `(type OptPorts (? (vec Port)))`), or nil. The table is pruned acyclic, so
+# the recursion through `xa-ref-type-pred` is finite.
+def xa_ref_ctr_alias_pred(rawt, to, rtab, tnames, tpset, ctx):
+    tgt = xa_sb_get_val(xa_ref_low(rawt), xa_sb_get_val(" ?ctralias", rtab))
+    if (tgt is None):
+        return None
+    else:
+        r = xa_ref_type_pred(tgt, to, rtab, tnames, tpset, ctx)
+        if (r is None):
+            return None
+        else:
+            return cons(rawt, tail(r))
+
+# Final non-alias target of a container-alias chain from `t0` (following alias names and peeling `(? ...)`),
+# bounded by 32 hops; `t0` itself when it is no alias.
+def xa_ref_ctab_final(t0, rtab, n):
+    t1 = head(xa_ref_unwrap_opt(t0, 0))
+    if (symbolp(t1) and (not (t1 is None)) and (n < 32)):
+        tgt = xa_sb_get_val(xa_ref_low(t1), xa_sb_get_val(" ?ctralias", rtab))
+        if (tgt is None):
+            return t1
+        else:
+            return xa_ref_ctab_final(tgt, rtab, (n + 1))
+    else:
+        return t1
+
+# Strips inline element refinements out of a container annotation (`(vec (i64 p (> p 0)))` -> `(vec i64)`) at
+# any depth, through `xa-rec-strip-ref` so records nested in elements and containers nested in record fields agree.
+def xa_ref_ctr_strip(rawt, tnames, tpset):
+    return cons(head(rawt), xa_ref_ctr_strip_items(tail(rawt), tnames, tpset, None))
+
+# Strips each type argument of a container annotation.
+def xa_ref_ctr_strip_items(xs, tnames, tpset, acc):
+    if (pairp(xs) is None):
+        return reverse(acc)
+    else:
+        return xa_ref_ctr_strip_items(tail(xs), tnames, tpset, cons(xa_rec_strip_ref(head(xs), tnames, tpset), acc))
+
+# True when a type nests a list of 3+ items inside a container element position (also under `(? ...)` and
+# record fields), the shallow signal that an inline element refinement may be present.
+def xa_ref_ctr_scan_p(typ):
+    return xa_ref_ctr_scan_loop([cons(typ, None)], 0)
+
+# Worklist worker of `xa-ref-ctr-scan-p`; each item is `(type . inside-element-p)`.
+def xa_ref_ctr_scan_loop(stk, n):
+    if ((stk is None) or (n > 4096)):
+        return None
+    else:
+        x = head(head(stk))
+        inel = tail(head(stk))
+        rem = tail(stk)
+        parts = xa_ref_ctr_parts(x, None)
+        if (not (parts is None)):
+            return xa_ref_ctr_scan_loop(cons(cons(nth(2, parts), True), cons(cons(nth(1, parts), True), rem)), (n + 1))
+        elif ((xa_proper_list_p(x) if pairp(x) else None) is None):
+            return xa_ref_ctr_scan_loop(rem, (n + 1))
+        elif (al_equal(xa_list_len(x), 2) and al_truthy(xa_rec_sym_is_p(head(x), "?"))):
+            return xa_ref_ctr_scan_loop(cons(cons(nth(1, x), inel), rem), (n + 1))
+        elif al_truthy(xa_rec_type_p(x)):
+            return xa_ref_ctr_scan_loop(xa_ref_ctr_scan_rec(tail(x), rem), (n + 1))
+        elif (al_truthy(inel) and (xa_list_len(x) >= 3)):
+            return True
+        else:
+            return xa_ref_ctr_scan_loop(rem, (n + 1))
+
+# Pushes the field types of a record's items onto the container scan worklist (not as element positions).
+def xa_ref_ctr_scan_rec(items, stk):
+    if (pairp(items) is None):
+        return stk
+    elif (pairp(head(items)) and
+        al_truthy(xa_proper_list_p(head(items))) and
+        (xa_list_len(head(items)) >= 2)):
+        return xa_ref_ctr_scan_rec(tail(items), cons(cons(head(reverse(head(items))), None), stk))
+    else:
+        return xa_ref_ctr_scan_rec(tail(items), stk)
+
+# Collects, as a lookup set, every generated `__xa_ref_all_<kind>` loop name the worklist `stk` of rewritten forms
+# mentions outside quoted data.
+def xa_ref_ctr_used(stk, acc):
+    if (stk is None):
+        return acc
+    elif pairp(head(stk)):
+        x = head(stk)
+        if (symbolp(head(x)) and al_truthy(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote"))):
+            return xa_ref_ctr_used(tail(stk), acc)
+        else:
+            return xa_ref_ctr_used(cons(head(x), cons(tail(x), tail(stk))), acc)
+    elif (symbolp(head(stk)) and
+        (not (head(stk) is None)) and
+        al_truthy(xa_ref_prefix_p(str(head(stk)), "__xa_ref_all_"))):
+        return xa_ref_ctr_used(tail(stk), xa_avl_put(str(head(stk)), True, acc))
+    else:
+        return xa_ref_ctr_used(tail(stk), acc)
+
+# Generated all-elements loop of one container kind: tail recursive, element reads through the shadow-proof
+# `__xa_b_` builtins (a `pvec` through the private stdlib readers `xa-pvec-len` / `xa-pvec-ref`, which no user
+# definition may replace, read inside the top-level helper so no local binding can shadow them either), and a map
+# checks each key and value test that is present.
+def xa_ref_ctr_helper(nm):
+    if al_equal(nm, "__xa_ref_all_list"):
+        return [
+            sym("def-"),
+            sym("__xa_ref_all_list"),
+            [sym("xs"), sym("f")],
+            [
+                sym("if"),
+                [sym("__xa_b_pairp"), sym("xs")],
+                [
+                    sym("if"),
+                    [sym("__xa_b_funcall"), sym("f"), [sym("__xa_b_car"), sym("xs")]],
+                    [sym("__xa_ref_all_list"), [sym("__xa_b_cdr"), sym("xs")], sym("f")],
+                    None
+                ],
+                True
+            ]
+        ]
+    elif al_equal(nm, "__xa_ref_all_vec"):
+        return [
+            sym("def-"),
+            sym("__xa_ref_all_vec"),
+            [sym("v"), sym("f"), sym("i"), sym("n")],
+            [
+                sym("if"),
+                [sym("__xa_b_fx<"), sym("i"), sym("n")],
+                [
+                    sym("if"),
+                    [sym("__xa_b_funcall"), sym("f"), [sym("__xa_b_at"), sym("v"), sym("i")]],
+                    [sym("__xa_ref_all_vec"), sym("v"), sym("f"), [sym("__xa_b_fx+"), sym("i"), 1], sym("n")],
+                    None
+                ],
+                True
+            ]
+        ]
+    elif al_equal(nm, "__xa_ref_all_pvec"):
+        return [
+            sym("def-"),
+            sym("__xa_ref_all_pvec"),
+            [sym("v"), sym("f")],
+            [sym("__xa_ref_all_pvec_l"), sym("v"), sym("f"), 0, [sym("xa-pvec-len"), sym("v")]]
+        ]
+    elif al_equal(nm, "__xa_ref_all_pvec_l"):
+        return [
+            sym("def-"),
+            sym("__xa_ref_all_pvec_l"),
+            [sym("v"), sym("f"), sym("i"), sym("n")],
+            [
+                sym("if"),
+                [sym("__xa_b_fx<"), sym("i"), sym("n")],
+                [
+                    sym("if"),
+                    [sym("__xa_b_funcall"), sym("f"), [sym("xa-pvec-ref"), sym("v"), sym("i")]],
+                    [sym("__xa_ref_all_pvec_l"), sym("v"), sym("f"), [sym("__xa_b_fx+"), sym("i"), 1], sym("n")],
+                    None
+                ],
+                True
+            ]
+        ]
+    else:
+        return [
+            sym("def-"),
+            sym("__xa_ref_all_map"),
+            [sym("m"), sym("ks"), sym("kf"), sym("vf")],
+            [
+                sym("if"),
+                [sym("__xa_b_pairp"), sym("ks")],
+                [
+                    sym("if"),
+                    [
+                        sym("if"),
+                        [sym("__xa_b_null"), sym("kf")],
+                        True,
+                        [sym("__xa_b_funcall"), sym("kf"), [sym("__xa_b_car"), sym("ks")]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("if"),
+                            [sym("__xa_b_null"), sym("vf")],
+                            True,
+                            [
+                                sym("__xa_b_funcall"),
+                                sym("vf"),
+                                [sym("__xa_b_map-get"), sym("m"), [sym("__xa_b_car"), sym("ks")]]
+                            ]
+                        ],
+                        [sym("__xa_ref_all_map"), sym("m"), [sym("__xa_b_cdr"), sym("ks")], sym("kf"), sym("vf")],
+                        None
+                    ],
+                    None
+                ],
+                True
+            ]
+        ]
+
+# True when the unit already defines `nm` at top level (a second desugaring run over its own output).
+def xa_ref_defines_p(forms, nm):
+    if (forms is None):
+        return None
+    elif (pairp(head(forms)) and
+        pairp(tail(head(forms))) and
+        symbolp(nth(1, head(forms))) and
+        al_equal(str(nth(1, head(forms))), nm)):
+        return True
+    else:
+        return xa_ref_defines_p(tail(forms), nm)
+
+# Appends the generated loop of every container kind the rewritten unit references and does not define yet.
+def xa_ref_ctr_add_helpers(forms):
+    used = xa_ref_ctr_used(forms, None)
+    if (used is None):
+        return forms
+    else:
+        return xa_append_fast(
+            forms,
+            xa_ref_ctr_helpers_for([
+                "__xa_ref_all_list",
+                "__xa_ref_all_vec",
+                "__xa_ref_all_pvec",
+                "__xa_ref_all_pvec_l",
+                "__xa_ref_all_map"
+            ], used, forms, None)
+        )
+
+# Helper definitions for the used, not yet defined loop names of `nms`.
+def xa_ref_ctr_helpers_for(nms, used, forms, acc):
+    if (nms is None):
+        return reverse(acc)
+    elif (((not (xa_sb_has_p(head(nms), used) is None)) or
+            (al_equal(head(nms), "__xa_ref_all_pvec_l") and
+                (not (xa_sb_has_p("__xa_ref_all_pvec", used) is None)))) and
+        (xa_ref_defines_p(forms, head(nms)) is None)):
+        return xa_ref_ctr_helpers_for(tail(nms), used, forms, cons(xa_ref_ctr_helper(head(nms)), acc))
+    else:
+        return xa_ref_ctr_helpers_for(tail(nms), used, forms, acc)
+
+# Value variable of a generated write check; reserved, so user code can neither bind nor capture it.
+def xa_ref_wr_var():
+    return sym("__xa_rv")
+
+# Container parts `(kind key-type elem-type)` a declared binder type denotes, peeling `(? ...)` and following
+# container-alias chains; nil when the type is no container.
+def xa_ref_wr_parts(rawt, rtab, tnames):
+    return xa_ref_ctr_parts(xa_ref_ctab_final(rawt, rtab, 0), tnames)
+
+# Name a `let` / `let*` binding, `lambda` parameter or `bind` variable entry introduces (`x`, `(x T)`, `(x init)`,
+# `((x T) init)`), with its declared type when the entry carries one: `(name . type-or-nil)`, or nil.
+def xa_ref_wr_bnd(b, let_p):
+    if (symbolp(b) and (not (b is None))):
+        return cons(b, None)
+    elif (pairp(b) is None):
+        return None
+    elif (pairp(head(b)) and symbolp(head(head(b))) and pairp(tail(head(b)))):
+        return cons(head(head(b)), nth(1, head(b)))
+    elif (symbolp(head(b)) and al_truthy(let_p)):
+        return cons(head(b), None)
+    elif (symbolp(head(b)) and pairp(tail(b))):
+        return cons(head(b), nth(1, b))
+    elif symbolp(head(b)):
+        return cons(head(b), None)
+    else:
+        return None
+
+# Extends the write-check scope with one binder: a typed binder records its declared type, an untyped one
+# shadows any outer tracked binder of the same name.
+def xa_ref_wr_env_add(env, nb):
+    if ((nb is None) or (head(nb) is None)):
+        return env
+    else:
+        return xa_avl_put(xa_ref_low(head(nb)), (" ?sh" if (tail(nb) is None) else tail(nb)), env)
+
+# Receiver a write or alias names, seen through `(progn ... last)` wrappers: the symbol or the original form.
+def xa_ref_wr_recv(c):
+    if (pairp(c) and
+        symbolp(head(c)) and
+        al_equal(xa_ref_low(head(c)), "progn") and
+        pairp(tail(c)) and
+        al_truthy(xa_proper_list_p(c))):
+        return xa_ref_wr_recv(head(reverse(c)))
+    else:
+        return c
+
+# One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer names a tracked binder of
+# `oenv` (directly or through `progn`) inherits that binder's declared type, so `(let ((ys xs)) ...)` keeps the
+# write check; every other entry goes through `xa-ref-wr-bnd`.
+def xa_ref_wr_let_bnd(b, oenv):
+    init = (
+        xa_ref_wr_recv(nth(1, b))
+        if (pairp(b) and symbolp(head(b)) and pairp(tail(b)) and (tail(tail(b)) is None))
+        else None
+    )
+    ty = (xa_sb_get_val(xa_ref_low(init), oenv) if (symbolp(init) and (not (init is None))) else None)
+    if ((ty is None) or al_equal(ty, " ?sh")):
+        return xa_ref_wr_bnd(b, True)
+    else:
+        return cons(head(b), ty)
+
+# Extends `env` with every binding of a parallel `let` list, initializers read in the outer scope `oenv`.
+def xa_ref_wr_env_lets(env, bs, oenv):
+    if (pairp(bs) is None):
+        return env
+    else:
+        return xa_ref_wr_env_lets(xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(head(bs), oenv)), tail(bs), oenv)
+
+# Extends the scope with every entry of a binding or parameter list.
+def xa_ref_wr_env_adds(env, bs, let_p):
+    if (pairp(bs) is None):
+        return env
+    else:
+        return xa_ref_wr_env_adds(xa_ref_wr_env_add(env, xa_ref_wr_bnd(head(bs), let_p)), tail(bs), let_p)
+
+# Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
+# a pattern binds names in shapes this pass does not model.
+def xa_ref_wr_env_shadow(stk, env):
+    if (stk is None):
+        return env
+    elif pairp(head(stk)):
+        return xa_ref_wr_env_shadow(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), env)
+    elif (symbolp(head(stk)) and (not (head(stk) is None))):
+        return xa_ref_wr_env_shadow(tail(stk), xa_avl_put(xa_ref_low(head(stk)), " ?sh", env))
+    else:
+        return xa_ref_wr_env_shadow(tail(stk), env)
+
+# Plan items walking every element of `xs` as an expression under `env` (an improper tail stays verbatim).
+def xa_ref_wr_items(xs, env, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(xs) is None):
+        return xa_rev_prepend(acc, [cons(sym("tail"), xs)])
+    else:
+        return xa_ref_wr_items(tail(xs), env, cons([sym("e"), head(xs), env], acc))
+
+# Plan items of a parallel `let` binding list: each initializer under the outer scope.
+def xa_ref_wr_let_items(bs, env, acc):
+    if (bs is None):
+        return reverse(acc)
+    elif (pairp(bs) is None):
+        return xa_rev_prepend(acc, [cons(sym("tail"), bs)])
+    elif (pairp(head(bs)) and
+        al_truthy(xa_proper_list_p(head(bs))) and
+        al_equal(xa_list_len(head(bs)), 2)):
+        return xa_ref_wr_let_items(tail(bs), env, cons([sym("s"), [cons(sym("r"), head(head(bs))), [sym("e"), nth(1, head(bs)), env]]], acc))
+    else:
+        return xa_ref_wr_let_items(tail(bs), env, cons(cons(sym("r"), head(bs)), acc))
+
+# Plan items of a sequential `let*` binding list: each initializer under the scope its predecessors extend;
+# returns `(items . body-env)`.
+def xa_ref_wr_letstar_items(bs, env, acc):
+    if (bs is None):
+        return cons(reverse(acc), env)
+    elif (pairp(bs) is None):
+        return cons(xa_rev_prepend(acc, [cons(sym("tail"), bs)]), env)
+    elif (pairp(head(bs)) and
+        al_truthy(xa_proper_list_p(head(bs))) and
+        al_equal(xa_list_len(head(bs)), 2)):
+        return xa_ref_wr_letstar_items(tail(bs), xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(head(bs), env)), cons([sym("s"), [cons(sym("r"), head(head(bs))), [sym("e"), nth(1, head(bs)), env]]], acc))
+    else:
+        return xa_ref_wr_letstar_items(tail(bs), xa_ref_wr_env_add(env, xa_ref_wr_bnd(head(bs), True)), cons(cons(sym("r"), head(bs)), acc))
+
+# Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
+# under a scope where every pattern symbol is shadowed when `pat-p`.
+def xa_ref_wr_clause_items(cls, env, pat_p, acc):
+    if (cls is None):
+        return reverse(acc)
+    elif (pairp(cls) is None):
+        return xa_rev_prepend(acc, [cons(sym("tail"), cls)])
+    elif (pairp(head(cls)) and al_truthy(xa_proper_list_p(head(cls)))):
+        cenv = (xa_ref_wr_env_shadow([head(head(cls))], env) if al_truthy(pat_p) else env)
+        return xa_ref_wr_clause_items(tail(cls), env, pat_p, cons(
+            [sym("s"), cons(cons(sym("r"), head(head(cls))), xa_ref_wr_items(tail(head(cls)), cenv, None))],
+            acc
+        ))
+    else:
+        return xa_ref_wr_clause_items(tail(cls), env, pat_p, cons(cons(sym("r"), head(cls)), acc))
+
+# Plan items of `cond` clauses: every element of a clause (test and body) is walked as an expression, but the
+# clause list itself is never a call, so `(cond (vec-set xs 0 0) ...)` is not mistaken for a write.
+def xa_ref_wr_cond_items(cls, env, acc):
+    if (cls is None):
+        return reverse(acc)
+    elif (pairp(cls) is None):
+        return xa_rev_prepend(acc, [cons(sym("tail"), cls)])
+    elif pairp(head(cls)):
+        return xa_ref_wr_cond_items(tail(cls), env, cons([sym("s"), xa_ref_wr_items(head(cls), env, None)], acc))
+    else:
+        return xa_ref_wr_cond_items(tail(cls), env, cons(cons(sym("r"), head(cls)), acc))
+
+# Plan items of a `lambda`: parameters and an optional `-> T` stay verbatim, the body is walked under the
+# parameters' scope (a typed refined-container parameter is tracked).
+def xa_ref_wr_lam_items(x, env):
+    benv = xa_ref_wr_env_adds(env, nth(1, x), None)
+    rest = tail(tail(x))
+    arrow = (
+        pairp(rest) and
+        (symbolp(head(rest)) and (al_equal(xa_ref_low(head(rest)), "->") and pairp(tail(rest))))
+    )
+    return cons(
+        cons(sym("r"), head(x)),
+        cons(
+            cons(sym("r"), nth(1, x)),
+            (
+                cons(
+                    cons(sym("r"), head(rest)),
+                    cons(cons(sym("r"), nth(1, rest)), xa_ref_wr_items(tail(tail(rest)), benv, None))
+                )
+                if al_truthy(arrow)
+                else xa_ref_wr_items(rest, benv, None)
+            )
+        )
+    )
+
+# Plan of the binding forms (`let`, `let*`, `par-let`, `lambda`, `bind`, `mv-let`) for the write-check walk.
+def xa_ref_wr_plan_bind(x, hs, env):
+    if al_equal(hs, "lambda"):
+        return xa_ref_wr_lam_items(x, env)
+    elif al_truthy(xa_str_in(hs, "let", "par-let")):
+        return cons(
+            cons(sym("r"), head(x)),
+            cons(
+                [sym("s"), xa_ref_wr_let_items(nth(1, x), env, None)],
+                xa_ref_wr_items(tail(tail(x)), xa_ref_wr_env_lets(env, nth(1, x), env), None)
+            )
+        )
+    elif al_equal(hs, "let*"):
+        r = xa_ref_wr_letstar_items(nth(1, x), env, None)
+        return cons(
+            cons(sym("r"), head(x)),
+            cons([sym("s"), head(r)], xa_ref_wr_items(tail(tail(x)), tail(r), None))
+        )
+    else:
+        return cons(
+            cons(sym("r"), head(x)),
+            cons(
+                cons(sym("r"), nth(1, x)),
+                cons(
+                    [sym("e"), nth(2, x), env],
+                    xa_ref_wr_items(tail(tail(tail(x))), xa_ref_wr_env_adds(env, nth(1, x), None), None)
+                )
+            )
+        )
+
+# Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
+# list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+def xa_ref_wr_plan(x, env):
+    hs = (xa_ref_low(head(x)) if symbolp(head(x)) else "")
+    if (xa_proper_list_p(x) is None):
+        return xa_ref_wr_items(x, env, None)
+    elif al_truthy(xa_str_in(hs, "quote", "quasiquote")):
+        return None
+    elif (al_truthy(xa_str_in(hs, "let", "let*", "par-let", "lambda")) and
+        pairp(tail(x)) and
+        pairp(tail(tail(x)))):
+        return xa_ref_wr_plan_bind(x, hs, env)
+    elif (al_truthy(xa_str_in(hs, "bind", "mv-let")) and (xa_list_len(x) >= 3)):
+        return xa_ref_wr_plan_bind(x, hs, env)
+    elif (al_truthy(xa_str_in(hs, "match", "case")) and pairp(tail(x))):
+        return cons(
+            cons(sym("r"), head(x)),
+            cons(
+                [sym("e"), nth(1, x), env],
+                xa_ref_wr_clause_items(tail(tail(x)), env, al_equal(hs, "match"), None)
+            )
+        )
+    elif al_equal(hs, "recv-match"):
+        return cons(cons(sym("r"), head(x)), xa_ref_wr_clause_items(tail(x), env, True, None))
+    elif al_equal(hs, "cond"):
+        return cons(cons(sym("r"), head(x)), xa_ref_wr_cond_items(tail(x), env, None))
+    elif (al_truthy(xa_str_in(hs, "for", "dolist", "dotimes", "do")) and pairp(tail(x))):
+        benv = xa_ref_wr_env_shadow([nth(1, x)], env)
+        return cons(
+            cons(sym("r"), head(x)),
+            cons(cons(sym("r"), nth(1, x)), xa_ref_wr_items(tail(tail(x)), benv, None))
+        )
+    else:
+        return xa_ref_wr_items(x, env, None)
+
+# Wraps a written element `expr` in the `__xa_contract_check` marker testing it against `etype` (lowered to an
+# active check under `--check-contracts`, to `expr` itself otherwise); unchanged when `etype` is unrefined.
+def xa_ref_wr_wrap(expr, etype, cx, hs, nm):
+    p = (
+        None
+        if (etype is None)
+        else xa_ref_type_pred(etype, xa_ref_wr_var(), nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx))
+    )
+    if (p is None):
+        return expr
+    else:
+        return [
+            sym("__xa_contract_check"),
+            expr,
+            xa_ref_wr_var(),
+            tail(p),
+            ("Contract violation: " + (hs + (" element written into " + (str(nm) + " failed refinement check"))))
+        ]
+
+# Rewrites one rebuilt write `(vec-set c i v)`, `(put c k v)`, `(map-put m k v)`, `(pvec-set c i v)`,
+# `(pvec-push c v)` or `(map-merge m other)`, also called through `(funcall vec-set ...)`, whose container is a
+# binder in scope with a refined-element container type, so the written key and element are checked; every other
+# node is returned unchanged. A write through any other receiver expression is checked at the next refined boundary.
+def xa_ref_wr_fix(node, env, cx):
+    hs = (xa_ref_low(head(node)) if (pairp(node) and symbolp(head(node))) else "")
+    if (al_equal(hs, "funcall") and
+        pairp(tail(node)) and
+        symbolp(nth(1, node)) and
+        (not (nth(1, node) is None)) and
+        (xa_sb_get_val("funcall", env) is None)):
+        return cons(head(node), xa_ref_wr_fix_direct(tail(node), env, cx))
+    else:
+        return xa_ref_wr_fix_direct(node, env, cx)
+
+# `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
+# container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
+# see `xa-ref-wr-let-bnd`). `(map-merge m other)` into a refined map checks every key and value of `other`.
+def xa_ref_wr_fix_direct(node, env, cx):
+    hs = (xa_ref_low(head(node)) if (pairp(node) and symbolp(head(node))) else "")
+    n = (
+        xa_list_len(node)
+        if al_truthy(xa_str_in(hs, "vec-set", "put", "map-put", "pvec-set", "pvec-push", "map-merge"))
+        else 0
+    )
+    c = (nth(1, node) if (n > 2) else None)
+    rc = xa_ref_wr_recv(c)
+    ty = (
+        xa_sb_get_val(xa_ref_low(rc), env)
+        if (symbolp(rc) and (not (rc is None)) and (xa_sb_get_val(hs, env) is None))
+        else None
+    )
+    parts = (
+        None
+        if ((ty is None) or al_equal(ty, " ?sh"))
+        else xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx))
+    )
+    kind = ("" if (parts is None) else nth(0, parts))
+    if (al_equal(n, 4) and al_equal(kind, "vec") and al_truthy(xa_str_in(hs, "vec-set", "put"))):
+        return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+    elif (al_equal(n, 4) and al_equal(kind, "map") and al_truthy(xa_str_in(hs, "put", "map-put"))):
+        return [
+            head(node),
+            c,
+            xa_ref_wr_wrap(nth(2, node), nth(1, parts), cx, hs, rc),
+            xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)
+        ]
+    elif (al_equal(n, 4) and al_equal(kind, "pvec") and al_equal(hs, "pvec-set")):
+        return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+    elif (al_equal(n, 3) and al_equal(kind, "pvec") and al_equal(hs, "pvec-push")):
+        return [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
+    elif (al_equal(n, 3) and al_equal(kind, "map") and al_equal(hs, "map-merge")):
+        return [head(node), c, xa_ref_wr_wrap_all(nth(2, node), parts, cx, hs, rc)]
+    else:
+        return node
+
+# Wraps a whole merged-in map `expr` in a `__xa_contract_check` of the refined map's all-entries predicate.
+def xa_ref_wr_wrap_all(expr, parts, cx, hs, nm):
+    p = xa_ref_ctr_pred(parts, xa_ref_wr_var(), nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx))
+    if (p is None):
+        return expr
+    else:
+        return [
+            sym("__xa_contract_check"),
+            expr,
+            xa_ref_wr_var(),
+            p,
+            ("Contract violation: " + (hs + (" entries merged into " + (str(nm) + " failed refinement check"))))
+        ]
+
+# Starts walking expression `x` under scope `env`: a leaf or quoted datum is a finished value, a pair pushes a
+# node frame `(n items acc env tail)` holding its rebuild plan.
+def xa_ref_wr_eval(x, env, cx, kstk):
+    if (pairp(x) is None):
+        return xa_ref_wr_cont(x, cx, kstk)
+    elif (symbolp(head(x)) and al_truthy(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote"))):
+        return xa_ref_wr_cont(x, cx, kstk)
+    else:
+        return xa_ref_wr_step(cx, cons([sym("n"), xa_ref_wr_plan(x, env), None, env, None], kstk))
+
+# Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
+# `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
+def xa_ref_wr_step(cx, kstk):
+    fr = head(kstk)
+    items = nth(1, fr)
+    acc = nth(2, fr)
+    rem = tail(kstk)
+    if (items is None):
+        v = xa_rev_prepend(acc, nth(4, fr))
+        return xa_ref_wr_cont((xa_ref_wr_fix(v, nth(3, fr), cx) if al_eq(head(fr), sym("n")) else v), cx, rem)
+    else:
+        it = head(items)
+        nfr = [head(fr), tail(items), acc, nth(3, fr), nth(4, fr)]
+        if al_eq(head(it), sym("r")):
+            return xa_ref_wr_step(cx, cons([head(fr), tail(items), cons(tail(it), acc), nth(3, fr), nth(4, fr)], rem))
+        elif al_eq(head(it), sym("tail")):
+            return xa_ref_wr_step(cx, cons([head(fr), tail(items), acc, nth(3, fr), tail(it)], rem))
+        elif al_eq(head(it), sym("s")):
+            return xa_ref_wr_step(cx, cons([sym("s"), nth(1, it), None, None, None], cons(nfr, rem)))
+        else:
+            return xa_ref_wr_eval(nth(1, it), nth(2, it), cx, cons(nfr, rem))
+
+# Hands a finished value to the frame below it (or returns it when the stack is empty).
+def xa_ref_wr_cont(v, cx, kstk):
+    if (kstk is None):
+        return v
+    else:
+        fr = head(kstk)
+        return xa_ref_wr_step(cx, cons([head(fr), nth(1, fr), cons(v, nth(2, fr)), nth(3, fr), nth(4, fr)], tail(kstk)))
+
+# True when a definition's parameters declare a container type, the cheap gate for the write-check walk.
+def xa_ref_wr_any_ctr_p(ps, rtab, tnames):
+    if (pairp(ps) is None):
+        return None
+    elif (pairp(head(ps)) and
+        pairp(tail(head(ps))) and
+        (not (xa_ref_wr_parts(nth(1, head(ps)), rtab, tnames) is None))):
+        return True
+    else:
+        return xa_ref_wr_any_ctr_p(tail(ps), rtab, tnames)
+
+# True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
+# `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+def xa_ref_wr_binders_p(stk, n):
+    if ((stk is None) or (n > 200000)):
+        return al_bool((n > 200000))
+    elif pairp(head(stk)):
+        x = head(stk)
+        if (symbolp(head(x)) and al_truthy(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote"))):
+            return xa_ref_wr_binders_p(tail(stk), (n + 1))
+        elif (symbolp(head(x)) and
+            al_truthy(xa_str_in(xa_ref_low(head(x)), "lambda", "let", "let*", "par-let", "bind", "mv-let"))):
+            return True
+        else:
+            return xa_ref_wr_binders_p(cons(head(x), cons(tail(x), tail(stk))), (n + 1))
+    else:
+        return xa_ref_wr_binders_p(tail(stk), (n + 1))
+
+# Write-check walk of one definition body (a list of forms) under the scope of its raw parameter list `ps`.
+def xa_ref_wr_body(body, ps, rtab, tnames, tpset, ctx):
+    if ((xa_ref_wr_any_ctr_p(ps, rtab, tnames) is None) and (xa_ref_wr_binders_p([body], 0) is None)):
+        return body
+    else:
+        return xa_ref_wr_eval(body, xa_ref_wr_env_adds(None, ps, None), [rtab, tnames, tpset, ctx], None)
+
+# Node budget of one serialized refinement mark, so a hostile interface record cannot make validation loop.
+def xa_ref_mark_lim():
+    return 4096
+
+# True when the worklist `stk` holds no symbol in the reserved `__xa_` namespace and fits the node budget.
+def xa_ref_mark_clean_p(stk, n):
+    if (stk is None):
+        return True
+    elif (n > xa_ref_mark_lim()):
+        return None
+    elif pairp(head(stk)):
+        return xa_ref_mark_clean_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), (n + 1))
+    elif (symbolp(head(stk)) and
+        (not (head(stk) is None)) and
+        al_truthy(xa_ref_prefix_p(xa_ref_low(head(stk)), "__xa_"))):
+        return None
+    else:
+        return xa_ref_mark_clean_p(tail(stk), (n + 1))
+
+# Fails closed on a malformed refinement mark of foreign alias `nm`.
+def xa_ref_mark_err(nm):
+    raise RuntimeError(("Type error: malformed refinement predicate in __xa_type_meta record for " + nm))
+
+# Validates one serialized chain level `(binder pred ...)` of foreign alias `nm` exactly as a local refined alias
+# is validated (binder shape, predicate grammar, free variables, and the frontend's internal-op scan).
+def xa_ref_chk_level(lv, nm):
+    if ((
+        (
+            (
+                (xa_ref_preds_shape_p(tail(lv)) if al_truthy(xa_ref_binder_sym_p(head(lv))) else None)
+                if (xa_list_len(lv) >= 2)
+                else None
+            )
+            if al_truthy(xa_proper_list_p(lv))
+            else None
+        )
+        if pairp(lv)
+        else None
+    ) is None):
+        return xa_ref_mark_err(nm)
+    else:
+        _fv = xa_ref_fv_chk_preds(tail(lv), head(lv), ("type " + nm))
+        _fe = xa_fe_scan_forms_opts(tail(lv), None)
+        return True
+
+# Validates every chain level of a `(refine lv ...)` mark.
+def xa_ref_chk_levels(lvs, nm):
+    if (lvs is None):
+        return True
+    elif (pairp(lvs) is None):
+        return xa_ref_mark_err(nm)
+    else:
+        _l = xa_ref_chk_level(head(lvs), nm)
+        return xa_ref_chk_levels(tail(lvs), nm)
+
+# Validates slot 5 of a foreign `__xa_type_meta`: `(refine lv ...)` (a refined alias with its base-first chain
+# levels) or `(ctr T)` (a container alias whose raw target carries element refinements); returns the mark.
+def xa_ref_chk_mark(nm, mark):
+    if ((
+        (
+            (xa_ref_mark_clean_p([mark], 0) if pairp(tail(mark)) else None)
+            if al_truthy(xa_proper_list_p(mark))
+            else None
+        )
+        if pairp(mark)
+        else None
+    ) is None):
+        return xa_ref_mark_err(nm)
+    elif (symbolp(head(mark)) and al_equal(xa_ref_low(head(mark)), "refine")):
+        _c = xa_ref_chk_levels(tail(mark), nm)
+        return mark
+    elif (symbolp(head(mark)) and
+        al_equal(xa_ref_low(head(mark)), "ctr") and
+        (tail(tail(mark)) is None) and
+        al_truthy(xa_ref_mark_top_type_p(nth(1, mark)))):
+        _t = xa_ref_chk_type_mark([nth(1, mark)], nm, 0)
+        return mark
+    else:
+        return xa_ref_mark_err(nm)
+
+# True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+def xa_ref_mark_top_type_p(x):
+    uw = xa_ref_unwrap_opt(x, 0)
+    t0 = head(uw)
+    return al_or(
+        xa_rec_type_p(t0),
+        lambda: (
+            (
+                al_bool((tail(uw) > 0)) and
+                (symbolp(t0) and (al_bool((not (t0 is None))) and al_bool((not al_eq(t0, True)))))
+            ) or
+            (
+                al_bool((not (xa_ref_ctr_parts(t0, None) is None))) and
+                al_bool((not al_equal(head(xa_ref_ctr_parts(t0, None)), "uniq")))
+            )
+        )
+    )
+
+# Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+# record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
+def xa_ref_chk_type_mark(stk, nm, n):
+    if (stk is None):
+        return True
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (n > xa_ref_mark_lim()):
+            return xa_ref_mark_err(nm)
+        elif (symbolp(x) or al_truthy(xa_ref_len_idx_p(x))):
+            return xa_ref_chk_type_mark(rem, nm, (n + 1))
+        elif ((xa_proper_list_p(x) if pairp(x) else None) is None):
+            return xa_ref_mark_err(nm)
+        elif (not (xa_ref_ctr_parts(x, None) is None)):
+            if al_equal(head(xa_ref_ctr_parts(x, None)), "uniq"):
+                return xa_ref_mark_err(nm)
+            else:
+                return xa_ref_chk_type_mark(xa_append_fast(tail(x), rem), nm, (n + 1))
+        elif (al_equal(xa_list_len(x), 2) and al_truthy(xa_rec_sym_is_p(head(x), "?"))):
+            return xa_ref_chk_type_mark(cons(nth(1, x), rem), nm, (n + 1))
+        elif al_truthy(xa_rec_type_p(x)):
+            return xa_ref_chk_type_mark(xa_rec_ref_scan_items(tail(x), rem), nm, (n + 1))
+        elif al_equal(xa_ref_spec_kind(x, None, None), 2):
+            _l = xa_ref_chk_level(cons(nth(1, x), tail(tail(x))), nm)
+            return xa_ref_chk_type_mark(cons(head(x), rem), nm, (n + 1))
+        else:
+            return xa_ref_mark_err(nm)
+
+# Shallow shape of a slot-5 refinement mark, the interface-reader check (`xa-ta-valid-meta-p`); the full
+# validation runs when a unit's refinement pass seeds itself from the record (`xa-ref-chk-mark`).
+def xa_ref_mark_shape_p(mark):
+    return (
+        (
+            (
+                (xa_str_in(xa_ref_low(head(mark)), "refine", "ctr") if pairp(tail(mark)) else None)
+                if symbolp(head(mark))
+                else None
+            )
+            if al_truthy(xa_proper_list_p(mark))
+            else None
+        )
+        if pairp(mark)
+        else None
+    )
+
+# Raw foreign alias tables `(alias-table . container-table)` read from the sibling interface metas `ifm`: every
+# `__xa_type_meta` maps to `(own-levels . target)` (own levels from a validated `(refine ...)` mark, else nil), and a
+# validated `(ctr T)` mark maps the alias to its raw container target.
+def xa_ref_foreign_raw(ifm, at, ct):
+    if (pairp(ifm) is None):
+        return cons(at, ct)
+    else:
+        m = head(ifm)
+        if (pairp(m) and
+            symbolp(head(m)) and
+            al_equal(xa_ref_low(head(m)), "__xa_type_meta") and
+            al_truthy(xa_proper_list_p(m)) and
+            (xa_list_len(m) >= 5) and
+            stringp(nth(1, m))):
+            nm = string_downcase(nth(1, m))
+            mark = (xa_ref_chk_mark(nm, nth(5, m)) if (al_equal(xa_list_len(m), 6) and pairp(nth(5, m))) else None)
+            refp = (al_bool((not (mark is None))) and al_equal(xa_ref_low(head(mark)), "refine"))
+            at1 = xa_avl_put(nm, cons((tail(mark) if al_truthy(refp) else None), nth(4, m)), at)
+            ctgt = (None if al_truthy(refp) else (nth(1, mark) if (not (mark is None)) else xa_ref_plain_ctr_target(nth(4, m))))
+            return xa_ref_foreign_raw(tail(ifm), at1, (ct if (ctgt is None) else xa_avl_put(nm, ctgt, ct)))
+        else:
+            return xa_ref_foreign_raw(tail(ifm), at, ct)
+
+# Container-alias table target an UNMARKED foreign alias contributes: its target when it is an alias name, a
+# nullable, container or record form carrying no inline refinement spec (an interface written before a sibling's
+# refined element alias was known keeps that name, so the importer still resolves it); else nil.
+def xa_ref_plain_ctr_target(tgt):
+    if (symbolp(tgt) and (not (tgt is None)) and (not al_eq(tgt, True))):
+        return tgt
+    elif ((xa_ref_mark_top_type_p(tgt) is None) or
+        al_truthy(xa_ref_ctr_scan_p(tgt)) or
+        al_truthy(xa_rec_ref_scan_p(tgt))):
+        return None
+    elif (xa_ref_mark_clean_p([tgt], 0) is None):
+        return None
+    else:
+        return tgt
+
+# Base-first refinement levels of foreign alias `nm`: its own serialized levels after those of the foreign alias
+# its target names, followed through plain and refined foreign aliases alike (an interface written before its
+# siblings were known keeps a chained base unexpanded); a cycle stops the walk for the alias validator to reject.
+def xa_ref_foreign_resolve(nm, at, seen, acc):
+    e = xa_sb_get_val(nm, at)
+    if ((e is None) or (not (xa_sb_has_p(nm, seen) is None))):
+        return acc
+    else:
+        acc1 = xa_append_fast(head(e), acc)
+        tg = tail(e)
+        if (symbolp(tg) and (not (tg is None))):
+            return xa_ref_foreign_resolve(xa_ref_low(tg), at, xa_avl_put(nm, True, seen), acc1)
+        else:
+            return acc1
+
+# Resolved foreign levels table over every name of the raw alias table, keeping the refined ones.
+def xa_ref_foreign_levels(names, at, acc):
+    if (names is None):
+        return acc
+    else:
+        lvs = xa_ref_foreign_resolve(head(names), at, None, None)
+        return xa_ref_foreign_levels(tail(names), at, (acc if (lvs is None) else xa_avl_put(head(names), lvs, acc)))
+
+# Foreign refinement tables `(levels-table . container-table)` seeded from the sibling interface metas `ifm`,
+# validating every serialized mark; nil tables when no sibling publishes a refinement.
+def xa_ref_foreign_tabs(ifm, lt, ct):
+    raw = xa_ref_foreign_raw(ifm, None, ct)
+    at = head(raw)
+    return cons(
+        (lt if (at is None) else xa_ref_foreign_levels(xa_avl_keys_stk([at], None), at, lt)),
+        tail(raw)
+    )
+
+# Copies every foreign alias's levels into the resolved table unless the unit resolved that name itself.
+def xa_ref_add_foreign(names, lt, rtab):
+    if (names is None):
+        return rtab
+    else:
+        return xa_ref_add_foreign(tail(names), lt, (
+            xa_avl_put(head(names), xa_sb_get_val(head(names), lt), rtab)
+            if (xa_sb_has_p(head(names), rtab) is None)
+            else rtab
+        ))
+
+# Foreign container-alias table entries (every non-record target of the foreign table `ct`).
+def xa_ref_foreign_ctr_aliases(ct, tnames):
+    return xa_ref_foreign_split(xa_avl_keys_stk([ct], None), ct, None, tnames, None)
+
+# Record alias table seeded with the record-form targets of the foreign table `ct`.
+def xa_ref_foreign_rec_aliases(ct, ratab):
+    return xa_ref_foreign_split(xa_avl_keys_stk([ct], None), ct, True, None, ratab)
+
+# Worker of the two foreign splits: copies the record-form targets when `rec-p`, every other accepted target
+# otherwise, keeping an entry the unit already declares.
+def xa_ref_foreign_split(names, ct, rec_p, tnames, acc):
+    if (names is None):
+        return acc
+    else:
+        tg = xa_sb_get_val(head(names), ct)
+        isrec = xa_rec_type_p(tg)
+        take = (
+            (
+                isrec
+                if al_truthy(rec_p)
+                else (xa_ref_talias_target_p(tg, tnames) if (isrec is None) else None)
+            )
+            if (xa_sb_has_p(head(names), acc) is None)
+            else None
+        )
+        return xa_ref_foreign_split(tail(names), ct, rec_p, tnames, (xa_avl_put(head(names), tg, acc) if al_truthy(take) else acc))
+
+# Builds `(rtab tnames)` for a unit seeded with the foreign tables `ft`: local refined aliases (a local alias whose
+# chain reaches a foreign refined alias inherits its levels), foreign refined aliases, record aliases, and local
+# plus foreign container aliases.
+def xa_ref_build_tabs(forms, ft):
+    tnames = xa_ref_collect_tnames(forms, None)
+    col = xa_ref_collect_refs(forms, tnames, None, None, None)
+    lt = head(ft)
+    tab = (nth(0, col) if (lt is None) else xa_avl_put(" ?foreign", lt, nth(0, col)))
+    rtab00 = xa_ref_resolve_all(nth(2, col), tab, nth(1, col), None)
+    rtab0 = (rtab00 if (lt is None) else xa_ref_add_foreign(xa_avl_keys_stk([lt], None), lt, rtab00))
+    ratab = xa_ref_foreign_rec_aliases(tail(ft), xa_rec_collect_aliases(forms, None))
+    ctab0 = xa_ref_collect_ctr_aliases(forms, tnames, xa_ref_foreign_ctr_aliases(tail(ft), tnames))
+    ctab = (None if (ctab0 is None) else xa_ref_ctr_prune(xa_avl_keys_stk([ctab0], None), ctab0, None))
+    rtab1 = (rtab0 if (ratab is None) else xa_avl_put(" ?recalias", ratab, rtab0))
+    rtab = (rtab1 if (ctab is None) else xa_avl_put(" ?ctralias", ctab, rtab1))
+    _self = xa_ref_chk_no_self(nth(2, col), rtab)
+    _tfv = xa_ref_fv_chk_type_forms(forms, tnames)
+    return [rtab, tnames]
+
+# Runs the free-variable check over the inline refinement specs nested inside every compound `(type Name T)` target
+# (container elements, `(? ...)`, record fields): an alias is expanded at every use site, so such a predicate may
+# name only its own binder and functions, exactly like a top-level refined alias.
+def xa_ref_fv_chk_type_forms(forms, tnames):
+    if (forms is None):
+        return True
+    elif (pairp(head(forms)) and
+        symbolp(head(head(forms))) and
+        al_equal(xa_ref_low(head(head(forms))), "type") and
+        al_truthy(xa_proper_list_p(head(forms))) and
+        al_equal(xa_list_len(head(forms)), 3) and
+        pairp(nth(2, head(forms))) and
+        (not al_equal(xa_ref_spec_kind(nth(2, head(forms)), tnames, None), 2))):
+        _c = xa_ref_fv_chk_type([nth(2, head(forms))], tnames, ("type " + str(nth(1, head(forms)))), 0)
+        return xa_ref_fv_chk_type_forms(tail(forms), tnames)
+    else:
+        return xa_ref_fv_chk_type_forms(tail(forms), tnames)
+
+# Worklist worker of `xa-ref-fv-chk-type-forms` over one target's type nodes, bounded by a node budget.
+def xa_ref_fv_chk_type(stk, tnames, ctx, n):
+    if ((stk is None) or (n > 4096)):
+        return True
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if ((xa_proper_list_p(x) if pairp(x) else None) is None):
+            return xa_ref_fv_chk_type(rem, tnames, ctx, (n + 1))
+        elif (not (xa_ref_ctr_parts(x, tnames) is None)):
+            return xa_ref_fv_chk_type(xa_append_fast(tail(x), rem), tnames, ctx, (n + 1))
+        elif (al_equal(xa_list_len(x), 2) and al_truthy(xa_rec_sym_is_p(head(x), "?"))):
+            return xa_ref_fv_chk_type(cons(nth(1, x), rem), tnames, ctx, (n + 1))
+        elif al_truthy(xa_rec_type_p(x)):
+            return xa_ref_fv_chk_type(xa_rec_ref_scan_items(tail(x), rem), tnames, ctx, (n + 1))
+        elif al_equal(xa_ref_spec_kind(x, tnames, None), 2):
+            _f = xa_ref_fv_chk_preds(tail(tail(x)), nth(1, x), ctx)
+            return xa_ref_fv_chk_type(rem, tnames, ctx, (n + 1))
+        else:
+            return xa_ref_fv_chk_type(rem, tnames, ctx, (n + 1))
+
+# Slot-5 mark the unit publishes for its own alias `nm`: `(refine lv ...)` when it resolves to refinement levels
+# (refined, chained, or a plain alias of a refined one), `(ctr T)` with `T` the raw container (or `(? container)`)
+# a container-alias chain ends at, or the raw record form of a record alias, when it carries a refinement; else nil.
+def xa_ref_own_mark(nm, rtab, tnames):
+    lvs = xa_sb_get_val(nm, rtab)
+    ctgt = xa_sb_get_val(nm, xa_sb_get_val(" ?ctralias", rtab))
+    cfin = (None if (ctgt is None) else xa_ref_ctr_final_form(ctgt, rtab))
+    rtgt = xa_rec_refine_target(string_to_symbol(nm), xa_sb_get_val(" ?recalias", rtab))
+    if (not (lvs is None)):
+        return cons(sym("refine"), lvs)
+    elif ((not (cfin is None)) and
+        (not al_equal(head(xa_ref_ctr_parts(head(xa_ref_unwrap_opt(cfin, 0)), tnames)), "uniq")) and
+        (not (xa_ref_type_pred(cfin, sym("__xa_re"), rtab, tnames, None, ("type " + nm)) is None))):
+        return [sym("ctr"), cfin]
+    elif ((not (rtgt is None)) and
+        (not (xa_rec_refine_pred(
+            rtgt,
+            sym("__xa_re"),
+            rtab,
+            tnames,
+            None,
+            ("type " + nm),
+            xa_sb_get_val(" ?recalias", rtab)
+        ) is None))):
+        return [sym("ctr"), rtgt]
+    else:
+        return None
+
+# Raw form a container-alias chain ends at, keeping one `(? ...)` wrapper when any link is nullable: the container
+# form, `(? container)` or `(? Name)` (a nullable refined alias) a `(ctr T)` mark publishes, or nil otherwise.
+def xa_ref_ctr_final_form(tgt, rtab):
+    fin = xa_ref_ctab_final(tgt, rtab, 0)
+    opt = xa_ref_ctab_opt_p(tgt, rtab, 0)
+    if (al_truthy(opt) and symbolp(fin) and (not (fin is None))):
+        return [sym("?"), fin]
+    elif (xa_ref_ctr_parts(fin, None) is None):
+        return None
+    elif al_truthy(opt):
+        return [sym("?"), fin]
+    else:
+        return fin
+
+# True when some link of a container-alias chain from `t0` is a nullable `(? ...)`.
+def xa_ref_ctab_opt_p(t0, rtab, n):
+    if (n > 32):
+        return None
+    elif (tail(xa_ref_unwrap_opt(t0, 0)) > 0):
+        return True
+    elif (symbolp(t0) and (not (t0 is None))):
+        tgt = xa_sb_get_val(xa_ref_low(t0), xa_sb_get_val(" ?ctralias", rtab))
+        if (tgt is None):
+            return None
+        else:
+            return xa_ref_ctab_opt_p(tgt, rtab, (n + 1))
+    else:
+        return None
+
+# Marks of the unit's own `(type Name ...)` aliases as a table name -> mark, read from the RAW forms (the
+# desugaring rewrites refined aliases into plain ones) under the foreign tables of `ifm`.
+def xa_ref_export_marks(forms0, ifm):
+    ft = xa_ref_foreign_tabs(ifm, None, None)
+    if ((head(ft) is None) and
+        (tail(ft) is None) and
+        (xa_ref_needs_top_p(forms0) is None) and
+        (xa_ref_collect_ctr_aliases(forms0, None, None) is None)):
+        return None
+    else:
+        bt = xa_ref_build_tabs(forms0, ft)
+        return xa_ref_export_loop(forms0, nth(0, bt), nth(1, bt), None)
+
+# Worker of `xa-ref-export-marks`.
+def xa_ref_export_loop(forms, rtab, tnames, acc):
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_equal(xa_ref_low(head(f)), "type") and
+            al_truthy(xa_proper_list_p(f)) and
+            al_equal(xa_list_len(f), 3)):
+            nm = string_downcase(nth(0, xa_parse_type_hdr(nth(1, f), "Type error")))
+            mk = xa_ref_own_mark(nm, rtab, tnames)
+            return xa_ref_export_loop(tail(forms), rtab, tnames, (acc if (mk is None) else xa_avl_put(nm, mk, acc)))
+        else:
+            return xa_ref_export_loop(tail(forms), rtab, tnames, acc)
 
 # Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
 # declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
@@ -736,12 +1958,15 @@ def xa_ref_lam_guard(nm, pred):
     ]
 
 # Collects the guard statements of a refined lambda parameter list and the de-refined parameter list itself,
-# returning `(params . guards)`.
+# returning `(params . guards)`. The reserved element binder of a generated element-check lambda is kept as is:
+# its predicate is the lambda's whole body already.
 def xa_ref_lam_params(ps, rtab, tnames, pacc, gacc):
     if (ps is None):
         return cons(reverse(pacc), reverse(gacc))
     elif (pairp(ps) is None):
         return cons(xa_rev_prepend(pacc, ps), reverse(gacc))
+    elif (pairp(head(ps)) and al_eq(head(head(ps)), xa_ref_el_var())):
+        return xa_ref_lam_params(tail(ps), rtab, tnames, cons(head(ps), pacc), gacc)
     else:
         p = head(ps)
         np = xa_ref_rw_binder(p, rtab, tnames, None, "lambda")
@@ -806,7 +2031,8 @@ def xa_ref_lam_ret_guard(body, pred):
     ]
 
 # Base type and predicate of a `lambda` return annotation. Besides the inline spec `xa-ref-type-pred`
-# reads, it accepts the two-element `(Alias pred)` form a `def` return already accepts, so
+# reads, it accepts the two-element `(T pred)` form a `def` return already accepts (`T` a refined alias, a
+# container alias or a refined container), so
 # `-> (Port (>= result 80))` enforces the alias range and the inline bound together instead of dropping
 # both. The inline predicate names its value `result`, exactly as on a `def`.
 def xa_ref_lam_ret_pred(rawret, rtab, tnames):
@@ -815,10 +2041,7 @@ def xa_ref_lam_ret_pred(rawret, rtab, tnames):
         return r
     elif ((
         (
-            (
-                al_equal(xa_list_len(rawret), 2) and
-                (symbolp(head(rawret)) and al_bool((not (head(rawret) is None))))
-            )
+            (al_equal(xa_list_len(rawret), 2) and al_bool((not (head(rawret) is None))))
             if al_truthy(xa_proper_list_p(rawret))
             else None
         )
@@ -827,11 +2050,14 @@ def xa_ref_lam_ret_pred(rawret, rtab, tnames):
     ) is None):
         return None
     else:
-        p = xa_ref_alias_pred(xa_ref_low(head(rawret)), sym("__xa_lrr"), rtab)
-        if (p is None):
+        r2 = xa_ref_type_pred(head(rawret), sym("__xa_lrr"), rtab, tnames, None, "lambda")
+        if (r2 is None):
             return None
         else:
-            return cons(head(rawret), xa_ref_conj(p, xa_ref_bind_pred(nth(1, rawret), sym("result"), sym("__xa_lrr"))))
+            return cons(
+                head(r2),
+                xa_ref_conj(tail(r2), xa_ref_bind_pred(nth(1, rawret), sym("result"), sym("__xa_lrr")))
+            )
 
 # Rewrites one `lambda`: strips refinements off its parameters and its return type and attaches their run-time
 # checks, leaving the capability annotation in place.
@@ -1030,10 +2256,46 @@ def xa_ref_binders_refined_p(ps):
         pairp(tail(head(ps))) and
         pairp(nth(1, head(ps))) and
         al_truthy(xa_proper_list_p(nth(1, head(ps)))) and
-        ((xa_list_len(nth(1, head(ps))) >= 3) or al_truthy(xa_rec_ref_scan_p(nth(1, head(ps)))))):
+        ((xa_list_len(nth(1, head(ps))) >= 3) or
+            al_truthy(xa_rec_ref_scan_p(nth(1, head(ps)))) or
+            al_truthy(xa_ref_ctr_scan_p(nth(1, head(ps)))))):
         return True
     else:
         return xa_ref_binders_refined_p(tail(ps))
+
+# True when a `lambda` parameter list carries refinement syntax: a nested inline spec on a binder type or an
+# inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 (> x 0))`).
+def xa_ref_lam_binders_need_p(ps):
+    if (pairp(ps) is None):
+        return None
+    elif (pairp(head(ps)) and
+        al_truthy(xa_proper_list_p(head(ps))) and
+        al_equal(xa_list_len(head(ps)), 3)):
+        return True
+    elif al_truthy(xa_ref_binders_refined_p([head(ps)])):
+        return True
+    else:
+        return xa_ref_lam_binders_need_p(tail(ps))
+
+# Shape view of a `lambda` parameter list for the pre-macro check: an inline predicate written directly on a
+# binder (`(x T pred)`) is dropped so the binder is checked like `(x T)`; the refinement pass rewrites the
+# predicate into the lambda's always-on entry check later. Every other entry, and an improper tail, is kept.
+def xa_ref_lam_strip_preds(ps):
+    return xa_ref_lam_strip_loop(ps, None)
+
+# Worker of `xa-ref-lam-strip-preds`.
+def xa_ref_lam_strip_loop(ps, acc):
+    if (ps is None):
+        return reverse(acc)
+    elif (pairp(ps) is None):
+        return xa_rev_prepend(acc, ps)
+    elif (pairp(head(ps)) and
+        al_truthy(xa_proper_list_p(head(ps))) and
+        al_equal(xa_list_len(head(ps)), 3) and
+        symbolp(head(head(ps)))):
+        return xa_ref_lam_strip_loop(tail(ps), cons([head(head(ps)), nth(1, head(ps))], acc))
+    else:
+        return xa_ref_lam_strip_loop(tail(ps), cons(head(ps), acc))
 
 # True when any variant of a `data` form nests an inline refined field spec.
 def xa_ref_vars_refined_p(vs):
@@ -1050,7 +2312,11 @@ def xa_ref_ret_refined_p(rest):
     return (
         (
             (
-                (True if (xa_list_len(nth(1, sig)) >= 3) else xa_rec_ref_scan_p(nth(1, sig)))
+                (
+                    True
+                    if (xa_list_len(nth(1, sig)) >= 3)
+                    else al_or(xa_rec_ref_scan_p(nth(1, sig)), lambda: xa_ref_ctr_scan_p(nth(1, sig)))
+                )
                 if al_truthy(xa_proper_list_p(nth(1, sig)))
                 else None
             )
@@ -1077,7 +2343,9 @@ def xa_ref_needs_top_p(forms):
                 al_equal(xa_list_len(f), 3) and
                 pairp(nth(2, f)) and
                 al_truthy(xa_proper_list_p(nth(2, f))) and
-                ((xa_list_len(nth(2, f)) >= 3) or al_truthy(xa_rec_ref_scan_p(nth(2, f))))):
+                ((xa_list_len(nth(2, f)) >= 3) or
+                    al_truthy(xa_rec_ref_scan_p(nth(2, f))) or
+                    al_truthy(xa_ref_ctr_scan_p(nth(2, f))))):
                 return True
             elif (al_truthy(xa_str_in(hn, "struct", "defstruct")) and
                 al_truthy(xa_ref_binders_refined_p(tail(tail(f))))):
@@ -1092,8 +2360,20 @@ def xa_ref_needs_top_p(forms):
             else:
                 return xa_ref_needs_top_p(tail(forms))
 
+# True when a `let` / `let*` / `par-let` binding list has a typed binder `((x T) init)` whose type nests an inline
+# refinement spec (directly, in a record field or in a container element).
+def xa_ref_let_bnds_refined_p(bs):
+    if (pairp(bs) is None):
+        return None
+    elif (pairp(head(bs)) and
+        pairp(head(head(bs))) and
+        al_truthy(xa_ref_binders_refined_p([head(head(bs))]))):
+        return True
+    else:
+        return xa_ref_let_bnds_refined_p(tail(bs))
+
 # True when some `lambda` ANYWHERE in the unit carries an inline refinement, on a parameter or on its `->`
-# return. A unit whose top level declares no refined alias, struct, ADT or definition can still write one
+# return, or some typed `let` / `bind` binder carries one. A unit whose top level declares no refined alias, struct, ADT or definition can still write one
 # inside a `lambda`, and only this deeper worklist scan sees it; without it the lambda pass never ran and
 # the refinement was silently dropped. Quoted data is skipped: it is not code.
 def xa_ref_lam_refined_p(stk):
@@ -1109,8 +2389,16 @@ def xa_ref_lam_refined_p(stk):
             return xa_ref_lam_refined_p(rem)
         elif (al_equal(hs, "lambda") and
             pairp(tail(x)) and
-            (al_truthy(xa_ref_binders_refined_p(nth(1, x))) or
+            (al_truthy(xa_ref_lam_binders_need_p(nth(1, x))) or
                 (pairp(tail(tail(x))) and al_truthy(xa_ref_ret_refined_p(tail(tail(x))))))):
+            return True
+        elif (al_truthy(xa_str_in(hs, "let", "let*", "par-let")) and
+            pairp(tail(x)) and
+            al_truthy(xa_ref_let_bnds_refined_p(nth(1, x)))):
+            return True
+        elif (al_truthy(xa_str_in(hs, "bind", "mv-let")) and
+            pairp(tail(x)) and
+            al_truthy(xa_ref_binders_refined_p(nth(1, x)))):
             return True
         else:
             return xa_ref_lam_refined_p(cons(head(x), cons(tail(x), rem)))
@@ -1236,7 +2524,8 @@ def xa_ref_rw_member_def(f, rtab, tnames):
         if al_truthy(hasret)
         else None
     )
-    body = (xa_append_fast(tail(vr), nth(4, sig)) if (al_truthy(isvals) and (not (tail(vr) is None))) else (cons([sym("ensures"), nth(1, nr)], nth(4, sig)) if al_truthy(refined) else nth(4, sig)))
+    wbody = xa_ref_wr_body(nth(4, sig), nth(2, f), rtab, tnames, tpset, ctx)
+    body = (xa_append_fast(tail(vr), wbody) if (al_truthy(isvals) and (not (tail(vr) is None))) else (cons([sym("ensures"), nth(1, nr)], wbody) if al_truthy(refined) else wbody))
     withcap = (cons(nth(3, sig), body) if al_truthy(nth(2, sig)) else body)
     nret = (head(vr) if al_truthy(isvals) else (head(nr) if al_truthy(refined) else rawret))
     nrest = (cons(sym("->"), cons(nret, withcap)) if al_truthy(hasret) else withcap)
@@ -1288,17 +2577,18 @@ def xa_ref_refined_names_loop(forms, tnames, acc):
 # inline refinement slots the rest of the pipeline already lowers, before type-alias expansion and therefore
 # before contract lowering. Idempotent: a desugared unit declares no refined alias and is returned unchanged.
 def xa_ref_desugar(forms):
-    if (xa_ref_needs_p(forms) is None):
+    return xa_ref_desugar_if(forms, None)
+
+# `xa-ref-desugar` seeded with the sibling interface metas `ifm`, so an alias refined in another compilation unit
+# keeps its predicate here; a unit with foreign refinement marks always runs the pass, which also validates them.
+def xa_ref_desugar_if(forms, ifm):
+    ft = xa_ref_foreign_tabs(ifm, None, None)
+    if ((head(ft) is None) and (tail(ft) is None) and (xa_ref_needs_p(forms) is None)):
         return forms
     else:
-        tnames = xa_ref_collect_tnames(forms, None)
-        col = xa_ref_collect_refs(forms, tnames, None, None, None)
-        rtab0 = xa_ref_resolve_all(nth(2, col), nth(0, col), nth(1, col), None)
-        ratab = xa_rec_collect_aliases(forms, None)
-        rtab = (rtab0 if (ratab is None) else xa_avl_put(" ?recalias", ratab, rtab0))
-        _self = xa_ref_chk_no_self(nth(2, col), rtab)
-        top = xa_ref_rw_top(forms, rtab, tnames, None)
-        return xa_ref_rw_lams(top, rtab, tnames, None)
+        bt = xa_ref_build_tabs(forms, ft)
+        top = xa_ref_rw_top(forms, nth(0, bt), nth(1, bt), None)
+        return xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None))
 
 # Refinement predicate carried by a field spec `(f T pred)`, or nil for a plain field.
 def xa_ref_field_pred(sp):
@@ -1442,7 +2732,7 @@ def xa_ta_sub_eff(eff, submap):
         else:
             raise RuntimeError("Type error: a type alias effect parameter needs an effect argument")
 
-# Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker.
+# Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` or `__xa_contract_check` marker.
 def xa_ref_has_assert_p(stk):
     if (stk is None):
         return None
@@ -1453,13 +2743,15 @@ def xa_ref_has_assert_p(stk):
         rem = tail(stk)
         if (symbolp(head(x)) and al_truthy(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote"))):
             return xa_ref_has_assert_p(rem)
-        elif (symbolp(head(x)) and al_equal(str(head(x)), "__xa_contract_assert")):
+        elif (symbolp(head(x)) and
+            al_truthy(xa_str_in(str(head(x)), "__xa_contract_assert", "__xa_contract_check"))):
             return True
         else:
             return xa_ref_has_assert_p(cons(head(x), cons(tail(x), rem)))
 
 # Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
-# `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise.
+# `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and
+# every `__xa_contract_check` write-check marker through `xa-ref-lower-check`.
 def xa_ref_lower_assert_ev(x, check_p, kstk):
     if (pairp(x) is None):
         return xa_ref_lower_assert_cont(x, check_p, kstk)
@@ -1479,19 +2771,30 @@ def xa_ref_lower_assert_cont(val, check_p, kstk):
             return xa_ref_lower_assert_ev(nth(1, fr), check_p, cons([1, val], rem))
         else:
             node = cons(nth(1, fr), val)
-            out = (
-                (
-                    [sym("if"), nth(1, node), None, [sym("__xa_contract_fail"), nth(2, node)]]
-                    if al_truthy(check_p)
-                    else None
-                )
-                if (symbolp(head(node)) and
-                    al_equal(str(head(node)), "__xa_contract_assert") and
-                    pairp(tail(node)) and
-                    pairp(tail(tail(node))))
-                else node
-            )
+            out = ((
+                [sym("if"), nth(1, node), None, [sym("__xa_contract_fail"), nth(2, node)]]
+                if al_truthy(check_p)
+                else None
+            ) if (symbolp(head(node)) and
+                al_equal(str(head(node)), "__xa_contract_assert") and
+                pairp(tail(node)) and
+                pairp(tail(tail(node)))) else (xa_ref_lower_check(node, check_p) if (symbolp(head(node)) and
+                al_equal(str(head(node)), "__xa_contract_check") and
+                al_truthy(xa_proper_list_p(node)) and
+                al_equal(xa_list_len(node), 5)) else node))
             return xa_ref_lower_assert_cont(out, check_p, rem)
+
+# Lowers one `(__xa_contract_check expr var pred msg)` write-check marker: under `--check-contracts` the value is
+# bound once to `var` and returned only when `pred` holds, otherwise the marker erases to `expr` itself.
+def xa_ref_lower_check(node, check_p):
+    if al_truthy(check_p):
+        return [
+            sym("let"),
+            [[nth(2, node), nth(1, node)]],
+            [sym("if"), nth(3, node), nth(2, node), [sym("__xa_contract_fail"), nth(4, node)]]
+        ]
+    else:
+        return nth(1, node)
 
 # Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one.
 def xa_ref_lower_asserts(x, check_p):

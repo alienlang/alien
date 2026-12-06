@@ -352,6 +352,8 @@ func xalVtAddNzFromPred(pred any, vt any) any {
 				ilen := xalProperListLen(alTail(inner))
 				if (alEq(ihd, alSym("not")) && (ilen == 1)) {
 					return xalVtAddNzFromPred(alHead(iargs), vt)
+				} else if (alEq(ihd, alSym("null")) && (ilen == 1) && symbolp(alHead(iargs))) {
+					return xalT18VtMarkNonnull(vt, alHead(iargs))
 				} else if alEq(ihd, alSym("or")) {
 					return xalVtAddNzFromNotOr(iargs, vt)
 				} else if ((alEq(ihd, alSym("eq")) || alEq(ihd, alSym("equal"))) && (ilen == 2)) {
@@ -434,6 +436,8 @@ func xalVtAddNzFromPred(pred any, vt any) any {
 					}
 				} else if (alEq(hd, alSym("eq")) || alEq(hd, alSym("equal"))) {
 					return xalT12VtNarrowSymEq(a, b, true, vt)
+				} else if (alEq(hd, alSym("has")) || alEq(hd, alSym("map-has"))) {
+					return xalT18VtMarkHas(vt, a, b)
 				} else {
 					return vt
 				}
@@ -1103,7 +1107,12 @@ func xalKindBoundaryOkP(actual any, expected any, allowTbool any) any {
 							},
 						),
 						func() any {
-							return xalT12SymsetFlowOkP(xalStripUtd(actual), expected)
+							return alOr(
+								xalT12SymsetFlowOkP(xalStripUtd(actual), expected),
+								func() any {
+									return xalT18KindFlowOkP(xalStripUtd(actual), expected)
+								},
+							)
 						},
 					)
 				},
@@ -1123,6 +1132,8 @@ func xalKindJoin(a any, b any) any {
 		return b
 	} else if (alTruthy(xalT12SymsetKindP(a)) && alTruthy(xalT12SymsetKindP(b))) {
 		return xalT12SymsetJoin(a, b)
+	} else if alTruthy(xalT18KindFlowOkP(a, b)) {
+		return a
 	} else {
 		return nil
 	}
@@ -1217,6 +1228,8 @@ func xalRealBoolHeadP(hd any, tsigs any) any {
 				alSym("not"),
 				alSym("null"),
 				alSym("pairp"),
+				alSym("has"),
+				alSym("map-has"),
 				alSym("and"),
 				alSym("or"),
 				alSym("if"),
@@ -4169,6 +4182,9 @@ func xalTypedExprControl(hd any, args any, len_2 any, vt any, tsigs any, tenv an
 		} else if alTruthy(xalOptKindP(alHead(r))) {
 			em := alCat("(", alTail(r), ").isNone")
 			return alCons(alSym("bool"), func() any { if alTruthy(propCtx) { return alCat(em, " = true") }; return em }())
+		} else if (pairp(alHead(r)) && alEq(alHead(alHead(r)), alSym("rlist"))) {
+			em := alCat("(", alTail(r), " = AVal.nil)")
+			return alCons(alSym("bool"), func() any { if alTruthy(propCtx) { return em }; return alCat("(decide ", em, ")") }())
 		} else {
 			return nil
 		}
@@ -4188,6 +4204,8 @@ func xalTypedExprControl(hd any, args any, len_2 any, vt any, tsigs any, tenv an
 		} else if (((alEq(hd, alSym("length")) || alEq(hd, alSym("len"))) && alTruthy(xalListKindP(alHead(r)))) ||
 			(alEq(hd, alSym("len")) && alTruthy(xalTypedVecLenKindP(alHead(r))))) {
 			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
+		} else if alTruthy(xalT18AvalKindP(alHead(r))) {
+			return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, nil)
 		} else {
 			return nil
 		}
@@ -4314,13 +4332,13 @@ func xalTypedExprControl(hd any, args any, len_2 any, vt any, tsigs any, tenv an
 			}(),
 		)
 	} else {
-		return xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, sop, smap, dmap)
+		return xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, vmap, sop, smap, dmap)
 	}
 }
 
-// Resolve a constructor, structure operation, or declared function signature.
+// Resolve a constructor, structure operation, declared function signature, or Wave-T18 container/record op.
 // local
-func xalTypedExprCall(hd any, args any, len_2 any, vt any, tsigs any, tenv any, expectedK any, vmap any, sop any, smap any, dmap any) any {
+func xalTypedExprCall(hd any, args any, len_2 any, vt any, tsigs any, tenv any, propCtx any, expectedK any, vmap any, sop any, smap any, dmap any) any {
 	if ((!(vmap == nil)) && alHas(vmap, hd)) {
 		return xalTypedExprAdt(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, smap, dmap)
 	} else if ((!(sop == nil)) && alHas(sop, hd)) {
@@ -4343,7 +4361,7 @@ func xalTypedExprCall(hd any, args any, len_2 any, vt any, tsigs any, tenv any, 
 			)
 		}
 	} else {
-		return nil
+		return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, nil)
 	}
 }
 
@@ -4356,6 +4374,8 @@ func xalTypedExprCore(expr any, vt any, tsigs any, tenv any, propCtx any, expect
 	} else if (expr == nil) {
 		if alTruthy(xalOptKindP(expectedK)) {
 			return alCons(expectedK, alCat("(none : ", xalKindLeanType(expectedK), ")"))
+		} else if (pairp(expectedK) && alEq(alHead(expectedK), alSym("rlist"))) {
+			return alCons(expectedK, "AVal.nil")
 		} else {
 			return alCons(alSym("bool"), "false")
 		}

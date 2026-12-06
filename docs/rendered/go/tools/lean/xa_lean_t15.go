@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 305 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 308 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4617,18 +4617,17 @@ func xalT15RefConjs(fs any, acc any) any {
 	} else {
 		f := alHead(fs)
 		k := xalT15LeanKey(alAt(f, 0))
-		rs := xalT15RefList(alAt(f, 5), alCat("(aMapGet v ", k, ")"), nil)
-		if alEq(rs, alSym("bad")) {
+		preds := alAt(f, 5)
+		rd := alCat("(aMapGet v ", k, ")")
+		r := func() any { if (preds == nil) { return nil }; return xalT18RecFieldRefLean(alAt(f, 2), preds, rd) }()
+		if alEq(r, alSym("bad")) {
 			return alCons(nil, alCat("Unmodelled record operation: refinement of record field ", alAt(f, 0), " is outside the modelled subset"))
-		} else if (rs == nil) {
+		} else if (r == nil) {
 			return xalT15RefConjs(alTail(fs), acc)
 		} else if alTruthy(alAt(f, 1)) {
-			return xalT15RefConjs(alTail(fs), xalAppendFast(reverse(rs), acc))
+			return xalT15RefConjs(alTail(fs), alCons(r, acc))
 		} else {
-			return xalT15RefConjs(
-				alTail(fs),
-				alCons(alCat("(!aMapHasB v ", k, " || (", xalJoin(rs, " && "), "))"), acc),
-			)
+			return xalT15RefConjs(alTail(fs), alCons(alCat("(!aMapHasB v ", k, " || ", r, ")"), acc))
 		}
 	}
 }
@@ -4818,8 +4817,6 @@ func xalT15LchkLit(xs any, ri any, seen map[string]bool) any {
 			return alCat("Type error: duplicate record key ", k)
 		} else if ((xalT15Lfield(ri, k) == nil) && alTruthy(alAt(ri, 1))) {
 			return alCat("Type error: closed record does not accept key ", k)
-		} else if (xalT15Lfield(ri, k) == nil) {
-			return alCat("Unmodelled record operation: undeclared key ", k, " in an open record literal")
 		} else {
 			return xalT15LchkLit(alTail(alTail(xs)), ri, alPut(seen, k, true))
 		}
@@ -5020,7 +5017,74 @@ func xalT15LbindParams(ps any, rc any, vars any) any {
 	}
 }
 
-// Check one def's record operations (refinement facts ride on the shape guard, see xal-t15-rec-ref-def).
+// True when a def's header prefix carries no non-pure capability annotation.
+// local
+func xalT15LrecPureP(pre any) bool {
+	rest := func() any { if (pairp(pre) && alTruthy(xalArrowSymP(alHead(pre))) && pairp(alTail(pre))) { return alTail(alTail(pre)) }; return pre }()
+	if (rest == nil) {
+		return true
+	} else {
+		cv := xalParseFnCapSpec(alHead(rest))
+		return ((!(cv == nil)) && alEq(alAt(cv, 0), alSym("pure")))
+	}
+}
+
+// Builds implicit `(requires (__xal_t18_rec 'sname p))` clauses for refined-field record parameters.
+// local
+func xalT15RefRecReqs(ps any, rc any, acc any) any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else if (pairp(alHead(ps)) && symbolp(alHead(alHead(ps))) && pairp(alTail(alHead(ps)))) {
+		sn := xalT15TyRec(alHead(alTail(alHead(ps))), rc)
+		if (stringp(sn) && alTruthy(xalT15RefinedFieldsP(alAt(alGet(alAt(rc, 1), sn), 2), rc))) {
+			return xalT15RefRecReqs(
+				alTail(ps),
+				rc,
+				alCons([]any{
+					alSym("requires"),
+					[]any{alSym("__xal_t18_rec"), []any{alSym("quote"), alSym(sn)}, alHead(alHead(ps))},
+				}, acc),
+			)
+		} else {
+			return xalT15RefRecReqs(alTail(ps), rc, acc)
+		}
+	} else {
+		return xalT15RefRecReqs(alTail(ps), rc, acc)
+	}
+}
+
+// True when a refined-field record shape appears anywhere inside `ty`.
+// local
+func xalT15ContainsRefRecP(ty any, rc any) bool {
+	if symbolp(ty) {
+		sn := xalT15TyRec(ty, rc)
+		return (stringp(sn) && alTruthy(xalT15RefinedFieldsP(alAt(alGet(alAt(rc, 1), sn), 2), rc)))
+	} else if pairp(ty) {
+		return (alTruthy(xalT15ContainsRefRecP(alHead(ty), rc)) ||
+			alTruthy(xalT15ContainsRefRecP(alTail(ty), rc)))
+	} else {
+		return nil
+	}
+}
+
+// Returns an error if a refined-field record appears nested inside a compound param or return type.
+// local
+func xalT15NestedRefRecErr(ps any, rt any, rc any) any {
+	if (pairp(rt) && alTruthy(xalT15ContainsRefRecP(rt, rc))) {
+		return alCat("Unmodelled record operation: refined record nested inside compound type ", formatSexp(rt))
+	} else if (!pairp(ps)) {
+		return nil
+	} else if (pairp(alHead(ps)) &&
+		pairp(alTail(alHead(ps))) &&
+		pairp(alHead(alTail(alHead(ps)))) &&
+		alTruthy(xalT15ContainsRefRecP(alHead(alTail(alHead(ps))), rc))) {
+		return alCat("Unmodelled record operation: refined record nested inside compound type ", formatSexp(alHead(alTail(alHead(ps)))))
+	} else {
+		return xalT15NestedRefRecErr(alTail(ps), nil, rc)
+	}
+}
+
+// Check one def's record operations and attach refined-record boundary contracts for Wave-T18D.
 // local
 func xalT15LrecDef(f any, rc any, sigs any) any {
 	if (!(alTruthy(xalProperListP(f)) &&
@@ -5032,38 +5096,37 @@ func xalT15LrecDef(f any, rc any, sigs any) any {
 		sp := xalT15SplitTail(alTail(alTail(alTail(f))))
 		rt := func() any { if (pairp(alHead(sp)) && alTruthy(xalArrowSymP(alHead(alHead(sp))))) { return alHead(alTail(alHead(sp))) }; return nil }()
 		rk := xalT15TyRec(rt, rc)
+		nerr := xalT15NestedRefRecErr(ps, rt, rc)
 		vars := xalT15LbindParams(ps, rc, alPut(map[any]any{}, " sigs", sigs))
-		bad := xalT15LchkList(alTail(sp), vars, rc)
+		bad := func() any { if (nerr == nil) { return xalT15LchkList(alTail(sp), vars, rc) }; return nerr }()
 		tail := xalT15LastForm(alTail(sp))
 		bad2 := func() any { if ((bad == nil) && stringp(rk)) { return xalT15LchkInto(tail, rk, vars, rc, nil) }; return bad }()
 		if (!(bad2 == nil)) {
 			return alCons(nil, bad2)
-		} else if (!(xalT15RefinedBoundary(ps, rt, rc) == nil)) {
-			return alCons(nil, alCat("Unmodelled record operation: refined record fields at the boundary of ", formatSexp(alHead(alTail(f))), " (alien-lean does not model record field refinements as contracts)"))
 		} else {
-			return alCons(true, f)
+			reqs := func() any { if alTruthy(xalT15LrecPureP(alHead(sp))) { return xalT15RefRecReqs(ps, rc, nil) }; return nil }()
+			ens := func() any {
+				if (stringp(rk) && alTruthy(xalT15RefinedFieldsP(alAt(alGet(alAt(rc, 1), rk), 2), rc))) {
+					return []any{
+						[]any{
+							alSym("ensures"),
+							[]any{alSym("__xal_t18_rec"), []any{alSym("quote"), alSym(rk)}, alSym("result")},
+						},
+					}
+				} else {
+					return nil
+				}
+			}()
+			cforms := xalAppendFast(reqs, ens)
+			if (cforms == nil) {
+				return alCons(true, f)
+			} else {
+				return alCons(true, xalAppendFast(
+					[]any{alHead(f), alHead(alTail(f)), ps},
+					xalAppendFast(alHead(sp), xalAppendFast(cforms, alTail(sp))),
+				))
+			}
 		}
-	}
-}
-
-// First parameter or return type of a def that is a record shape with refined fields (recursively), or nil.
-// local
-func xalT15RefinedBoundary(ps any, rt any, rc any) any {
-	if (stringp(xalT15TyRec(rt, rc)) &&
-		alTruthy(xalT15RefinedFieldsP(alAt(alGet(alAt(rc, 1), xalT15TyRec(rt, rc)), 2), rc))) {
-		return rt
-	} else if (!pairp(ps)) {
-		return nil
-	} else if (pairp(alHead(ps)) &&
-		pairp(alTail(alHead(ps))) &&
-		stringp(xalT15TyRec(alHead(alTail(alHead(ps))), rc)) &&
-		alTruthy(xalT15RefinedFieldsP(
-			alAt(alGet(alAt(rc, 1), xalT15TyRec(alHead(alTail(alHead(ps))), rc)), 2),
-			rc,
-		))) {
-		return alHead(alTail(alHead(ps)))
-	} else {
-		return xalT15RefinedBoundary(alTail(ps), nil, rc)
 	}
 }
 
@@ -5141,6 +5204,11 @@ func xalT15LrecForms(forms any, rc any, sigs any, acc any) any {
 				(ms(xalT15LrecMembers(alTail(f), rc, sigs, nil)))(),
 				xalT15LrecForms(alTail(forms), rc, sigs, alCons(alCons(alHead(f), ms), acc)),
 			)
+		} else if (pairp(f) &&
+			alTruthy(member(alHead(f), []any{alSym("struct"), alSym("data"), alSym("defstruct")})) &&
+			alTruthy(xalProperListP(f)) &&
+			alTruthy(xalT15ContainsRefRecP(alTail(alTail(f)), rc))) {
+			return alCons(nil, alCat("Unmodelled record operation: refined record inside ", alStr(alHead(f)), " declaration"))
 		} else {
 			return xalT15LrecForms(alTail(forms), rc, sigs, alCons(f, acc))
 		}
@@ -5199,11 +5267,11 @@ func xalT15LdefinesRecordP(forms any) bool {
 }
 
 // Wave-T15 record pass for alien-lean: canonical shapes, `__xal_rec_<h>` boundary types guarded by the emitted
-// `aIsRec_<h>` predicates, checked record operations and refinement contracts. Returns `(cons t (cons forms
-// lean-text))`.
+// `aIsRec_<h>` predicates, checked record operations and refinement contracts. Returns `(cons t (vec forms
+// lean-text rec-reg))`.
 func xalT15Records(forms any) any {
 	if (!alTruthy(xalT15LrecPresentP(forms))) {
-		return alCons(true, alCons(forms, ""))
+		return alCons(true, []any{forms, "", map[any]any{}})
 	} else if alTruthy(xalT15LdefinesRecordP(forms)) {
 		return alCons(nil, "Unmodelled record operation: a function named record shadows the record type head")
 	} else if (!(xalT15FindSym([]any{forms}, "__xal_rec_") == nil)) {
@@ -5232,7 +5300,7 @@ func xalT15Records(forms any) any {
 							nil,
 						),
 					))(txt(xalT15RecPreds(alAt(tr, 2)))),
-					alCons(true, alCons(nf, txt)),
+					alCons(true, []any{nf, txt, alAt(alAt(tr, 2), 1)}),
 				)
 			}
 		}

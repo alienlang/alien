@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -106,7 +106,7 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
     const n = xalProperListLen(args);
     const s = xalUnbangTypeStr(hd);
     const b1 = al_wrap((budget - 1n));
-    if (al_eq(hd, sym("quote"))) {
+    if ((al_eq(hd, sym("quote")) || al_truthy(xalT18CtrTypeP(ty)))) {
       return cons(true, cons(ty, b1));
     } else if (al_truthy(xalT14RefTypeP(ty))) {
       return xalLetOk(
@@ -871,7 +871,7 @@ function xalVerifyPurityWithParsed(parsed, tmap, fnTmap, allowed, effects, vmap)
         );
       } else {
         const fname = al_str(al_at(drec, 0n));
-        const bnd0 = xalPureAddSyms(al_at(drec, 1n), new Map());
+        const bnd0 = xalT18PureAddTypedParams(al_at(drec, 1n), al_at(drec, 3n), new Map());
         const ensBnd = mapPut(bnd0, sym("result"), true);
         const stk0 = xalPurePush(reverse(al_at(drec, 2n)), bnd0, null);
         const stk1 = xalPurePush(reverse(al_at(drec, 8n)), bnd0, stk0);
@@ -3513,7 +3513,8 @@ function xalEmitPreludeParts() {
     cons("Equality", xalEmitPreludeListOperations()),
     cons("Text", xalEmitPreludeStrings()),
     cons("", (xalEmitPreludeBytes() + xalEmitPreludeIndexedContainers())),
-    cons("Text", xalEmitPreludePrinting())
+    cons("Text", xalEmitPreludePrinting()),
+    cons("", xalEmitPreludeT18())
   ];
 }
 
@@ -3571,7 +3572,8 @@ function xalEmitPreludeExports() {
       "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign ",
       "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
       "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
-      xalEmitPreludeBytesExports()
+      xalEmitPreludeBytesExports(),
+      xalEmitPreludeT18Exports()
     ]
   );
 }
@@ -3632,6 +3634,31 @@ function xalTenvSop(tenv) {
     return null;
   } else {
     return al_at(tenv, 3n);
+  }
+}
+
+/** Extracts the Wave-T15 structural record shape registry from slot 5 of `tenv`, or nil when absent. */
+function xalTenvRmap(tenv) {
+  if (((!(tenv === null)) && (al_len(tenv) >= 6n))) {
+    return al_at(tenv, 5n);
+  } else {
+    return null;
+  }
+}
+
+/** Returns a copy of `tenv` carrying the structural record shape registry `rmap` in slot 5. */
+function xalTenvWithRmap(tenv, rmap) {
+  if ((tenv === null)) {
+    return null;
+  } else {
+    return [
+      al_at(tenv, 0n),
+      al_at(tenv, 1n),
+      al_at(tenv, 2n),
+      al_at(tenv, 3n),
+      ((al_len(tenv) >= 5n) ? al_at(tenv, 4n) : null),
+      rmap
+    ];
   }
 }
 
