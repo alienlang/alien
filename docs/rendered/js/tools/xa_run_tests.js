@@ -2842,7 +2842,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_pdf_scale_test.aln",
     "tests/exp_fft_test.aln",
     "tests/exp_linalg_test.aln",
-    "tests/exp_linalg_fft_oracle_test.aln"
+    "tests/exp_linalg_fft_oracle_test.aln",
+    "tests/exp_binfmt_test.aln",
+    "tests/exp_binfmt_hostile_test.aln",
+    "tests/exp_binfmt_oracle_test.aln"
   ];
   return append(
     srcFs,
@@ -2965,7 +2968,8 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-arrow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), envS, wd, null),
     xrtCmdJob("exp-pdf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pdf"]), envS, wd, null),
     xrtCmdJob("exp-fft-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fft"]), envS, wd, null),
-    xrtCmdJob("exp-linalg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), envS, wd, null)
+    xrtCmdJob("exp-linalg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), envS, wd, null),
+    xrtCmdJob("exp-binfmt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), envS, wd, null)
   ];
 }
 
