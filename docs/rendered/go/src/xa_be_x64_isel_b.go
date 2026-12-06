@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -278,6 +278,57 @@ func xaBeX64VpcmpgtbQ64(dst any, src1 any, src2 any) any {
 	modrm := (192 | (alWrap(alShl((dst & 7), 3)) | (src2 & 7)))
 	lo := (196 | (alWrap(alShl(b1, 8)) | (alWrap(alShl(b2, 16)) | alWrap(alShl(100, 24)))))
 	hi := (modrm | 2035456)
+	return (lo | alWrap(alShl(hi, 32)))
+}
+
+// Encode AVX2 `vpcmpgtd ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 66 ModRM` + 3-byte NOP `0F 1F 00`).
+// local
+func xaBeX64VpcmpgtdQ64(dst any, src1 any, src2 any) any {
+	rb := func() any { if (dst >= 8) { return 0 }; return 1 }()
+	bb := func() any { if (src2 >= 8) { return 0 }; return 1 }()
+	b1 := (alWrap(alShl(rb, 7)) | (64 | (alWrap(alShl(bb, 5)) | 1)))
+	b2 := (alWrap(alShl(alWrap((15 - src1)), 3)) | 5)
+	modrm := (192 | (alWrap(alShl((dst & 7), 3)) | (src2 & 7)))
+	lo := (196 | (alWrap(alShl(b1, 8)) | (alWrap(alShl(b2, 16)) | alWrap(alShl(102, 24)))))
+	hi := (modrm | 2035456)
+	return (lo | alWrap(alShl(hi, 32)))
+}
+
+// Encode AVX `vmovmskps r32, ymm_src` (3-byte VEX `C4 b1 7C 50 ModRM` + 3-byte NOP `0F 1F 00`).
+// local
+func xaBeX64VmovmskpsQ64(dg any, sx any) any {
+	rb := func() any { if (dg >= 8) { return 0 }; return 1 }()
+	bb := func() any { if (sx >= 8) { return 0 }; return 1 }()
+	b1 := (alWrap(alShl(rb, 7)) | (64 | (alWrap(alShl(bb, 5)) | 1)))
+	modrm := (192 | (alWrap(alShl((dg & 7), 3)) | (sx & 7)))
+	lo := (196 | (alWrap(alShl(b1, 8)) | (alWrap(alShl(124, 16)) | alWrap(alShl(80, 24)))))
+	hi := (modrm | 2035456)
+	return (lo | alWrap(alShl(hi, 32)))
+}
+
+// Encode AVX `vmovmskpd r32, ymm_src` (3-byte VEX `C4 b1 7D 50 ModRM` + 3-byte NOP `0F 1F 00`).
+// local
+func xaBeX64VmovmskpdQ64(dg any, sx any) any {
+	rb := func() any { if (dg >= 8) { return 0 }; return 1 }()
+	bb := func() any { if (sx >= 8) { return 0 }; return 1 }()
+	b1 := (alWrap(alShl(rb, 7)) | (64 | (alWrap(alShl(bb, 5)) | 1)))
+	modrm := (192 | (alWrap(alShl((dg & 7), 3)) | (sx & 7)))
+	lo := (196 | (alWrap(alShl(b1, 8)) | (alWrap(alShl(125, 16)) | alWrap(alShl(80, 24)))))
+	hi := (modrm | 2035456)
+	return (lo | alWrap(alShl(hi, 32)))
+}
+
+// Encode AVX `vcmppd ymm_dst, ymm_src1, ymm_src2, imm` prefixed with canonical 2-byte NOP `66 90`
+// with `imm` in `{0 (EQ_OQ), 1 (LT_OS)}` (< 8, so the 8-byte word fits strictly inside a positive 57-bit fixnum).
+// local
+func xaBeX64VcmppdQ64(dst any, src1 any, src2 any, imm any) any {
+	rb := func() any { if (dst >= 8) { return 0 }; return 1 }()
+	bb := func() any { if (src2 >= 8) { return 0 }; return 1 }()
+	b1 := (alWrap(alShl(rb, 7)) | (64 | (alWrap(alShl(bb, 5)) | 1)))
+	b2 := (alWrap(alShl(alWrap((15 - src1)), 3)) | 5)
+	modrm := (192 | (alWrap(alShl((dst & 7), 3)) | (src2 & 7)))
+	lo := (102 | (alWrap(alShl(144, 8)) | (alWrap(alShl(196, 16)) | alWrap(alShl(b1, 24)))))
+	hi := (b2 | (alWrap(alShl(194, 8)) | (alWrap(alShl(modrm, 16)) | alWrap(alShl(imm, 24)))))
 	return (lo | alWrap(alShl(hi, 32)))
 }
 
@@ -2245,12 +2296,18 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 		} else if alEqual(opstr, "v.cmpeq") {
 			if alEqual(ety, "i8") {
 				return 131
+			} else if alEqual(ety, "f64") {
+				return alSym("vcmpeqpd")
 			} else {
 				return nil
 			}
 		} else if alEqual(opstr, "v.cmpgt") {
 			if alEqual(ety, "i8") {
 				return alSym("vpcmpgtb")
+			} else if alEqual(ety, "i32") {
+				return alSym("vpcmpgtd")
+			} else if alEqual(ety, "f64") {
+				return alSym("vcmpgtpd")
 			} else {
 				return nil
 			}
@@ -2322,6 +2379,12 @@ func xaBeX64VFastBinop(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, lo
 	} else if (tb == 32) {
 		if alEq(opc, alSym("vpcmpgtb")) {
 			return xaBeX64Emit([]any{46, xaBeX64VpcmpgtbQ64(dx, ax, bx)}, st)
+		} else if alEq(opc, alSym("vpcmpgtd")) {
+			return xaBeX64Emit([]any{46, xaBeX64VpcmpgtdQ64(dx, ax, bx)}, st)
+		} else if alEq(opc, alSym("vcmpeqpd")) {
+			return xaBeX64Emit([]any{46, xaBeX64VcmppdQ64(dx, ax, bx, 0)}, st)
+		} else if alEq(opc, alSym("vcmpgtpd")) {
+			return xaBeX64Emit([]any{46, xaBeX64VcmppdQ64(dx, bx, ax, 1)}, st)
 		} else {
 			return xaBeX64Emit([]any{opc, dx, ax, bx}, st)
 		}
@@ -2423,6 +2486,20 @@ func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any
 			__th_1 := st
 			__th_2 := xaBeX64Emit([]any{79, dx, sg}, __th_1)
 			return xaBeX64Emit([]any{133, dx, dx}, __th_2)
+		}
+	} else if ((tb == 32) && alEqual(ety, "i32")) {
+		sg := xaBeX64SelOpGpr(srcOp, locMap, vmap, fr)
+		if (sg >= 0) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{79, dx, sg}, __th_1)
+			return xaBeX64Emit([]any{166, dx, dx}, __th_2)
+		} else if (alEq(tag, alSym("var")) || alEq(tag, alSym("imm-i"))) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(srcOp, 11, locMap, vmap, fr, nil, nil, __th_1)
+			__th_3 := xaBeX64Emit([]any{79, dx, 11}, __th_2)
+			return xaBeX64Emit([]any{166, dx, dx}, __th_3)
+		} else {
+			return nil
 		}
 	} else if ((tb == 16) && alEqual(ety, "i8")) {
 		sg := xaBeX64SelOpGpr(srcOp, locMap, vmap, fr)
@@ -2540,12 +2617,14 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 		tb := xaBeX64VBytes(sty)
 		sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
 		opc := func() any {
-			if (!(alEqual(ety, "i8"))) {
-				return nil
-			} else if (tb == 32) {
+			if (alEqual(ety, "i8") && (tb == 32)) {
 				return 132
-			} else if (tb == 16) {
+			} else if (alEqual(ety, "i8") && (tb == 16)) {
 				return 84
+			} else if (alEqual(ety, "i32") && (tb == 32)) {
+				return alSym("vmovmskps")
+			} else if (alEqual(ety, "f64") && (tb == 32)) {
+				return alSym("vmovmskpd")
 			} else {
 				return nil
 			}
@@ -2553,6 +2632,22 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 		dg := xaBeX64OpGprId(d0Xloc)
 		if ((opc == nil) || (sx < 0)) {
 			return nil
+		} else if alEq(opc, alSym("vmovmskps")) {
+			if (dg >= 0) {
+				return xaBeX64Emit([]any{46, xaBeX64VmovmskpsQ64(dg, sx)}, st)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{46, xaBeX64VmovmskpsQ64(11, sx)}, __th_1)
+				return xaBeX64StoreGpr(d0Xloc, 11, __th_2)
+			}
+		} else if alEq(opc, alSym("vmovmskpd")) {
+			if (dg >= 0) {
+				return xaBeX64Emit([]any{46, xaBeX64VmovmskpdQ64(dg, sx)}, st)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{46, xaBeX64VmovmskpdQ64(11, sx)}, __th_1)
+				return xaBeX64StoreGpr(d0Xloc, 11, __th_2)
+			}
 		} else if (dg >= 0) {
 			return xaBeX64Emit([]any{opc, dg, sx}, st)
 		} else {

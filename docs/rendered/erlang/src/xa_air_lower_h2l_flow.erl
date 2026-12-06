@@ -810,8 +810,7 @@ xa_air_h2l_mark_f64_arg(Opnd, OrigOpnd, B, OtherOp, OtherOrigOp, IsBin, DefBlk, 
         false ->
             Vn = xa_air_v_op_arg1(Opnd),
             Db = xa_sb_get_val(Vn, DefBlk),
-            case (((Db =:= nil orelse Db =:= []) orelse (not (Db =:= B))) andalso
-                (not al_truthy(xa_sb_has_p(Vn, Pbox)))) of
+            case (((Db =:= nil orelse Db =:= []) orelse (Db > B)) andalso (not al_truthy(xa_sb_has_p(Vn, Pbox)))) of
                 true -> xa_sb_put(Vn, true, Mb0);
                 false -> case (al_truthy(IsBin) andalso
                     (not (al_truthy(xa_air_h2l_op_is_kind_p(OtherOrigOp, Kmap, "f64")) orelse
@@ -947,13 +946,17 @@ xa_air_h2l_fp_mark_edge_args(Args, Qs, B, Subst, DefBlk, Conv, MustBox) ->
                 true -> xa_air_h2l_resolve_var(xa_air_v_op_arg1(A), Subst, 0);
                 false -> nil
             end,
+            Db = case (Rv =:= nil orelse Rv =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(Rv, DefBlk)
+            end,
             Keep = case (not (Rv =:= nil orelse Rv =:= [])) of
                 true ->
                     case (is_list(Q) andalso Q =/= []) of
                         true ->
                             case al_truthy(xa_sb_has_p(al_nth(0, Q), Conv)) of
                                 true ->
-                                    (xa_sb_get_val(Rv, DefBlk) =:= B);
+                                    ((not (Db =:= nil orelse Db =:= [])) andalso (Db =< B));
                                 false -> nil
                             end;
                         false -> nil
@@ -1819,10 +1822,11 @@ xa_air_h2l_blks_loop(Blocks, B, Nb, Valtbl, Fp, Seed, St) ->
             Battrs = xa_air_blk_attrs(Blk),
             Insts = xa_air_blk_insts(Blk),
             Term = xa_air_blk_term(Blk),
-            St1 = xa_air_h2l_st_set_f64map(
-                xa_air_h2l_open_blk(Bname, Bparams, Battrs, xa_air_h2l_vs_enter(B, St)),
-                Seed
-            ),
+            St0 = xa_air_h2l_open_blk(Bname, Bparams, Battrs, xa_air_h2l_vs_enter(B, St)),
+            St1 = case (B =:= 0) of
+                true -> xa_air_h2l_st_set_f64map(St0, Seed);
+                false -> St0
+            end,
             Vs1 = xa_air_h2l_st_vs(St1),
             Fz = case (Vs1 =:= nil orelse Vs1 =:= []) of
                 true -> nil;

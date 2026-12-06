@@ -2100,7 +2100,9 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "fd-mmap-read-u8") ||
           al_equal(nm, "fd-mmap-read-i64") ||
           al_equal(nm, "fd-mmap-read-i64-vec") ||
-          al_equal(nm, "fd-mmap-read-f64-vec"))) {
+          al_equal(nm, "fd-mmap-read-f64-vec") ||
+          al_equal(nm, "fd-mmap-read-i32-vec") ||
+          al_equal(nm, "fd-mmap-read-f32-vec"))) {
           return "fs-ro";
         } else if ((al_equal(nm, "fd-open") ||
           al_equal(nm, "fd-close") ||
@@ -2959,6 +2961,7 @@ function xaStaticFixExprP(expr, pfix, funs) {
             "bytes-skip-ws",
             "bytes-scan-atom",
             "bytes-find-byte",
+            "bytes-crc32c",
             "slice-len",
             "slice-ref",
             "f64-vec-len",

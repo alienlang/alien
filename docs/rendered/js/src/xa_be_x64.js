@@ -491,7 +491,7 @@ function xaBeX64FfiNogcP(nm) {
 function xaBeX64RtNogcP(rtName) {
   if ((al_len(rtName) < 6n)) {
     return null;
-  } else if (al_equal(rtName, "rt_w1d_in_nursery")) {
+  } else if ((al_equal(rtName, "rt_w1d_in_nursery") || al_equal(rtName, "rt_w1d_vec_writable"))) {
     return true;
   } else if (al_truthy(xaWordRtNogcP(rtName))) {
     return true;
@@ -3937,7 +3937,7 @@ function xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs, n
     const inNursP = (
       al_truthy(rtCallP)
         ? (
-          al_equal(rtCallee, "rt_w1d_in_nursery") &&
+          (al_equal(rtCallee, "rt_w1d_in_nursery") || al_equal(rtCallee, "rt_w1d_vec_writable")) &&
           (al_bool((xaListLen(rawArgs) === 2n)) && al_bool((xaListLen(defVids) === 1n)))
         )
         : null

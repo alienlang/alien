@@ -360,6 +360,8 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_bytes_scan_atom") ||
         (rtn == "rt_b_bytes_find_byte") ||
         al_truthy(&(xa_word_rt_fix_p(rtn))) ||
+        (rtn == "rt_b_bytes_crc32c") ||
+        (rtn == "rt_b_i64_vec_count_distinct_sel") ||
         (rtn == "rt_b_bytes_find_json_special") ||
         (rtn == "rt_b_bytes_skip_json_ws") ||
         (rtn == "rt_b_bytes_find_byte_in") ||
@@ -378,29 +380,43 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         vec!["tag", 7]
     } else if ((rtn == "rt_ffi_read_i64_vec") ||
         (rtn == "rt_b_i64_vec_make") ||
+        (rtn == "rt_b_fd_mmap_read_i64_vec") ||
         (rtn == "rt_b_i64_vec_from_list") ||
         (rtn == "rt_b_i64_vec_set") ||
-        (rtn == "rt_fbip_i64_vec_set")) {
+        (rtn == "rt_b_bytes_to_i64_vec") ||
+        (rtn == "rt_fbip_i64_vec_set") ||
+        (rtn == "rt_b_i32_vec_hist")) {
         vec!["kind", "i64-vec"]
     } else if ((rtn == "rt_b_i32_vec_make") ||
         (rtn == "rt_b_i32_vec_from_list") ||
+        (rtn == "rt_b_fd_mmap_read_i32_vec") ||
+        (rtn == "rt_b_bytes_to_i32_vec") ||
         (rtn == "rt_b_i32_vec_set") ||
         (rtn == "rt_fbip_i32_vec_set") ||
-        (rtn == "rt_b_i32_vec_add")) {
+        (rtn == "rt_b_i32_vec_filter_range") ||
+        (rtn == "rt_b_f64_vec_filter_sel") ||
+        (rtn == "rt_b_i32_vec_add") ||
+        (rtn == "rt_b_i32_vec_pack_cond") ||
+        (rtn == "rt_b_i32_vec_filter_sel")) {
         vec!["kind", "i32-vec"]
     } else if ((rtn == "rt_b_f32_vec_make") ||
         (rtn == "rt_b_f32_vec_from_list") ||
+        (rtn == "rt_b_fd_mmap_read_f32_vec") ||
         (rtn == "rt_b_f32_vec_set") ||
         (rtn == "rt_fbip_f32_vec_set") ||
+        (rtn == "rt_b_bytes_to_f32_vec") ||
         (rtn == "rt_b_f32_vec_add") ||
         (rtn == "rt_b_f32_vec_scale")) {
         vec!["kind", "f32-vec"]
     } else if ((rtn == "rt_b_u8_vec_make") ||
         (rtn == "rt_b_u8_vec_from_list") ||
+        (rtn == "rt_b_fd_mmap_read_u8") ||
         (rtn == "rt_b_u8_vec_set") ||
         (rtn == "rt_fbip_u8_vec_set") ||
+        (rtn == "rt_b_i32_vec_mask_range") ||
         (rtn == "rt_b_u8_vec_copy_str") ||
-        (rtn == "rt_fbip_u8_vec_copy_str")) {
+        (rtn == "rt_fbip_u8_vec_copy_str") ||
+        (rtn == "rt_b_f64_vec_mask_filter")) {
         vec!["kind", "u8-vec"]
     } else if ((rtn == "rt_b_make_map") ||
         (rtn == "rt_b_map_put") ||
@@ -423,7 +439,11 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f64_vec_scale") ||
         (rtn == "rt_b_f64_vec_axpy") ||
         (rtn == "rt_fbip_f64_vec_axpy") ||
-        (rtn == "rt_ffi_read_f64_vec")) {
+        (rtn == "rt_b_fd_mmap_read_f64_vec") ||
+        (rtn == "rt_b_bytes_to_f64_vec") ||
+        (rtn == "rt_ffi_read_f64_vec") ||
+        (rtn == "rt_b_f64_vec_scatter_add") ||
+        (rtn == "rt_b_f64_vec_mul_add1")) {
         vec!["kind", "f64-vec"]
     } else {
         None

@@ -3261,6 +3261,52 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{3, 3, "rt_b_fd_mmap_read_i64_vec", "fs-ro"}
 	} else if alEqual(hn, "fd-mmap-read-f64-vec") {
 		return []any{3, 3, "rt_b_fd_mmap_read_f64_vec", "fs-ro"}
+	} else if alEqual(hn, "fd-mmap-read-i32-vec") {
+		return []any{3, 3, "rt_b_fd_mmap_read_i32_vec", "fs-ro"}
+	} else if alEqual(hn, "fd-mmap-read-f32-vec") {
+		return []any{3, 3, "rt_b_fd_mmap_read_f32_vec", "fs-ro"}
+	} else if alEqual(hn, "bytes-crc32c") {
+		return []any{3, 3, "rt_b_bytes_crc32c", nil}
+	} else if alEqual(hn, "bytes-to-i64-vec") {
+		return []any{3, 3, "rt_b_bytes_to_i64_vec", nil}
+	} else if alEqual(hn, "bytes-to-f64-vec") {
+		return []any{3, 3, "rt_b_bytes_to_f64_vec", nil}
+	} else if alEqual(hn, "bytes-to-i32-vec") {
+		return []any{3, 3, "rt_b_bytes_to_i32_vec", nil}
+	} else if alEqual(hn, "bytes-to-f32-vec") {
+		return []any{3, 3, "rt_b_bytes_to_f32_vec", nil}
+	} else if alEqual(hn, "bytes-from-tvec") {
+		return []any{3, 3, "rt_b_bytes_from_tvec", nil}
+	} else if alEqual(hn, "i32-vec-filter-range") {
+		return []any{5, 5, "rt_b_i32_vec_filter_range", nil}
+	} else if alEqual(hn, "f64-vec-filter-sel") {
+		return []any{5, 5, "rt_b_f64_vec_filter_sel", nil}
+	} else if alEqual(hn, "i32-vec-hist") {
+		return []any{4, 4, "rt_b_i32_vec_hist", nil}
+	} else if alEqual(hn, "f64-vec-scatter-add") {
+		return []any{5, 5, "rt_b_f64_vec_scatter_add", nil}
+	} else if alEqual(hn, "i64-vec-radix-part8") {
+		return []any{4, 4, "rt_b_i64_vec_radix_part8", nil}
+	} else if alEqual(hn, "i32-vec-pack-cond") {
+		return []any{7, 7, "rt_b_i32_vec_pack_cond", nil}
+	} else if alEqual(hn, "i64-vec-count-distinct-sel") {
+		return []any{2, 2, "rt_b_i64_vec_count_distinct_sel", nil}
+	} else if alEqual(hn, "i64-vec-hash-sum") {
+		return []any{4, 4, "rt_b_i64_vec_hash_sum", nil}
+	} else if alEqual(hn, "f64-vec-mul-add1") {
+		return []any{3, 3, "rt_b_f64_vec_mul_add1", nil}
+	} else if alEqual(hn, "f64-vec-scatter-add2") {
+		return []any{6, 6, "rt_b_f64_vec_scatter_add2", nil}
+	} else if alEqual(hn, "i32-vec-filter-sel") {
+		return []any{4, 4, "rt_b_i32_vec_filter_sel", nil}
+	} else if alEqual(hn, "f64-vec-dot-sel") {
+		return []any{3, 3, "rt_b_f64_vec_dot_sel", nil}
+	} else if alEqual(hn, "i32-vec-mask-range") {
+		return []any{5, 5, "rt_b_i32_vec_mask_range", nil}
+	} else if alEqual(hn, "f64-vec-mask-filter") {
+		return []any{6, 6, "rt_b_f64_vec_mask_filter", nil}
+	} else if alEqual(hn, "f64-vec-mask-dot") {
+		return []any{4, 4, "rt_b_f64_vec_mask_dot", nil}
 	} else if alEqual(hn, "__xa_b_f64") {
 		return []any{1, 1, "rt_b_f64", nil}
 	} else if alEqual(hn, "__xa_slice_chk") {

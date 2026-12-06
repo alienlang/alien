@@ -166,6 +166,8 @@
   (let ((end (fx+ off w)))
     (or (and (fx>= off 16) (fx<= end 24))
         (and (fx>= off 32) (fx<= end 40))
+        (and (fx>= off 40) (fx<= end 48))
+        (and (fx>= off 56) (fx<= end 64))
         (and (fx>= off 200) (fx<= end 208))
         (and (fx>= off 216) (fx<= end 224))
         (and (fx>= off 232) (fx<= end 264))

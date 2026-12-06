@@ -797,6 +797,18 @@ def xa_builtin_info_b(name):
         return [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"]
     elif al_equal(name, "bytes-span-eq"):
         return [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"]
+    elif al_equal(name, "bytes-crc32c"):
+        return [3, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"]
+    elif al_equal(name, "bytes-to-i64-vec"):
+        return [3, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"]
+    elif al_equal(name, "bytes-to-f64-vec"):
+        return [3, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"]
+    elif al_equal(name, "bytes-to-i32-vec"):
+        return [3, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"]
+    elif al_equal(name, "bytes-to-f32-vec"):
+        return [3, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"]
+    elif al_equal(name, "bytes-from-tvec"):
+        return [3, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"]
     elif al_equal(name, "bytes-i64-at"):
         return [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     else:
@@ -925,6 +937,20 @@ def xa_builtin_info_f64(name):
         return [3, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"]
     elif al_equal(name, "f64-vecp"):
         return [1, "rt_b_f64_vecp", "rt_clo_f64_vecp"]
+    elif al_equal(name, "f64-vec-filter-sel"):
+        return [5, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"]
+    elif al_equal(name, "f64-vec-scatter-add"):
+        return [5, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"]
+    elif al_equal(name, "f64-vec-mul-add1"):
+        return [3, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"]
+    elif al_equal(name, "f64-vec-scatter-add2"):
+        return [6, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"]
+    elif al_equal(name, "f64-vec-dot-sel"):
+        return [3, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"]
+    elif al_equal(name, "f64-vec-mask-filter"):
+        return [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"]
+    elif al_equal(name, "f64-vec-mask-dot"):
+        return [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"]
     else:
         return None
 
@@ -1102,6 +1128,10 @@ def xa_builtin_info_fd(name):
         return [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"]
     elif al_equal(name, "fd-mmap-read-f64-vec"):
         return [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"]
+    elif al_equal(name, "fd-mmap-read-i32-vec"):
+        return [3, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"]
+    elif al_equal(name, "fd-mmap-read-f32-vec"):
+        return [3, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"]
     else:
         return None
 
@@ -1396,6 +1426,16 @@ def xa_builtin_info_i32(name):
         return [2, "rt_b_i32_vec_dot", "rt_clo_i32_vec_dot"]
     elif al_equal(name, "i32-vec-sum"):
         return [1, "rt_b_i32_vec_sum", "rt_clo_i32_vec_sum"]
+    elif al_equal(name, "i32-vec-filter-range"):
+        return [5, "rt_b_i32_vec_filter_range", "rt_clo_i32_vec_filter_range"]
+    elif al_equal(name, "i32-vec-hist"):
+        return [4, "rt_b_i32_vec_hist", "rt_clo_i32_vec_hist"]
+    elif al_equal(name, "i32-vec-pack-cond"):
+        return [7, "rt_b_i32_vec_pack_cond", "rt_clo_i32_vec_pack_cond"]
+    elif al_equal(name, "i32-vec-filter-sel"):
+        return [4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"]
+    elif al_equal(name, "i32-vec-mask-range"):
+        return [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
     else:
         return None
 
@@ -1419,6 +1459,12 @@ def xa_builtin_info_i(name):
         return [1, "rt_b_i64_vec_sum", "rt_clo_i64_vec_sum"]
     elif al_equal(name, "i64-vecp"):
         return [1, "rt_b_i64_vecp", "rt_clo_i64_vecp"]
+    elif al_equal(name, "i64-vec-radix-part8"):
+        return [4, "rt_b_i64_vec_radix_part8", "rt_clo_i64_vec_radix_part8"]
+    elif al_equal(name, "i64-vec-count-distinct-sel"):
+        return [2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"]
+    elif al_equal(name, "i64-vec-hash-sum"):
+        return [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"]
     else:
         return xa_builtin_info_i32(name)
 
@@ -3014,12 +3060,12 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 0
     elif al_equal(argc, 2):
         if (al_truthy(xa_word_pure2_p(hname)) or
-            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))):
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))):
             return 1
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
             return 1
         else:
             return 0
@@ -3068,7 +3114,7 @@ def xa_typ_builtin_ret_str(hname, argc):
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "substring", "sub")):
+        if al_truthy(xa_str_in(hname, "substring", "sub", "bytes-from-tvec")):
             return "str"
         else:
             return 0
@@ -3095,33 +3141,45 @@ def xa_typ_builtin_ret(hname, argc):
                     al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) or
-                (al_equal(argc, 3) and al_equal(hname, "ffi-f64-dot-ptr"))):
+                (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) or
+                (al_equal(argc, 4) and al_equal(hname, "f64-vec-mask-dot"))):
                 return "f64"
             elif ((al_equal(argc, 1) and al_equal(hname, "f64-vec-from-list")) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) or
                 (al_equal(argc, 2) and al_equal(hname, "ffi-read-f64-vec")) or
                 (al_equal(argc, 3) and
-                    al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))):
+                    al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"))) or
+                (al_equal(argc, 5) and al_equal(hname, "f64-vec-scatter-add"))):
                 return "f64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "f32-vec-from-list")) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) or
-                (al_equal(argc, 3) and al_equal(hname, "f32-vec-set"))):
+                (al_equal(argc, 3) and
+                    al_truthy(xa_str_in(hname, "f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec")))):
                 return "f32-vec"
             elif ((al_equal(argc, 2) and al_equal(hname, "i64-vec-make")) or
                 (al_equal(argc, 1) and al_equal(hname, "i64-vec-from-list")) or
                 (al_equal(argc, 2) and al_equal(hname, "ffi-read-i64-vec")) or
-                (al_equal(argc, 3) and al_equal(hname, "i64-vec-set"))):
+                (al_equal(argc, 3) and
+                    al_truthy(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) or
+                (al_equal(argc, 4) and al_equal(hname, "i32-vec-hist"))):
                 return "i64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "i32-vec-from-list")) or
                 (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "i32-vec-make", "i32-vec-add"))) or
-                (al_equal(argc, 3) and al_equal(hname, "i32-vec-set"))):
+                (al_equal(argc, 3) and
+                    al_truthy(xa_str_in(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) or
+                (al_equal(argc, 4) and al_equal(hname, "i32-vec-filter-sel")) or
+                (al_equal(argc, 5) and
+                    al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) or
+                (al_equal(argc, 7) and al_equal(hname, "i32-vec-pack-cond"))):
                 return "i32-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "u8-vec-from-list")) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) or
-                (al_equal(argc, 3) and al_equal(hname, "u8-vec-set"))):
+                (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8"))) or
+                (al_equal(argc, 5) and al_equal(hname, "i32-vec-mask-range")) or
+                (al_equal(argc, 6) and al_equal(hname, "f64-vec-mask-filter"))):
                 return "u8-vec"
             elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):
                 return "opt:str"

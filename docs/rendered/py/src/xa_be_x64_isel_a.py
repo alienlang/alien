@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 115 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3406,6 +3406,55 @@ def xa_be_x64_emit_in_nursery(d0, op_obj, loc_map, vmap, fr, data_map, st):
     __th_15 = xa_be_x64_emit([0, ldn], __th_14)
     return xa_be_x64_store_gpr(dloc, rd, __th_15)
 
+# Inline x86-64 fast path for `call.rt rt_w1d_vec_writable(obj) -> i64`: accepts nursery
+# (`obj >=u gs:[16] && obj >=u gs:[65488] && obj <u r13`) OR thread-local old space
+# (`gs:[65488] == 0 && gs:[65496] == 0 && gs:[320] == 0 && gs:[40] <=u obj <u gs:[56]`).
+# local
+def xa_be_x64_emit_vec_writable(d0, op_obj, loc_map, vmap, fr, data_map, st):
+    dloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr)
+    dg = xa_be_x64_op_gpr_id(dloc)
+    rd = (dg if (dg >= 0) else 11)
+    lold_r = xa_be_x64_new_lbl(".Lvw_o_", st)
+    lold = head(lold_r)
+    lno_r = xa_be_x64_new_lbl(".Lvw_n_", tail(lold_r))
+    lno = head(lno_r)
+    ldn_r = xa_be_x64_new_lbl(".Lvw_d_", tail(lno_r))
+    ldn = head(ldn_r)
+    __th_1 = tail(ldn_r)
+    __th_2 = xa_be_x64_load_op_gpr(op_obj, 11, loc_map, vmap, fr, None, data_map, __th_1)
+    __th_3 = xa_be_x64_emit([70, 10, 16], __th_2)
+    __th_4 = xa_be_x64_emit([22, 11, 10], __th_3)
+    __th_5 = xa_be_x64_emit([5, "b", lold], __th_4)
+    __th_6 = xa_be_x64_emit([70, 10, 65488], __th_5)
+    __th_7 = xa_be_x64_emit([22, 11, 10], __th_6)
+    __th_8 = xa_be_x64_emit([5, "b", lold], __th_7)
+    __th_9 = xa_be_x64_emit([22, 11, 13], __th_8)
+    __th_10 = xa_be_x64_emit([5, "ae", lold], __th_9)
+    __th_11 = xa_be_x64_emit([4, rd, 1], __th_10)
+    __th_12 = xa_be_x64_emit([7, ldn], __th_11)
+    __th_13 = xa_be_x64_emit([0, lold], __th_12)
+    __th_14 = xa_be_x64_emit([70, 10, 65488], __th_13)
+    __th_15 = xa_be_x64_emit([28, 10, 10], __th_14)
+    __th_16 = xa_be_x64_emit([5, "ne", lno], __th_15)
+    __th_17 = xa_be_x64_emit([70, 10, 65496], __th_16)
+    __th_18 = xa_be_x64_emit([28, 10, 10], __th_17)
+    __th_19 = xa_be_x64_emit([5, "ne", lno], __th_18)
+    __th_20 = xa_be_x64_emit([70, 10, 320], __th_19)
+    __th_21 = xa_be_x64_emit([28, 10, 10], __th_20)
+    __th_22 = xa_be_x64_emit([5, "ne", lno], __th_21)
+    __th_23 = xa_be_x64_emit([70, 10, 40], __th_22)
+    __th_24 = xa_be_x64_emit([22, 11, 10], __th_23)
+    __th_25 = xa_be_x64_emit([5, "b", lno], __th_24)
+    __th_26 = xa_be_x64_emit([70, 10, 56], __th_25)
+    __th_27 = xa_be_x64_emit([22, 11, 10], __th_26)
+    __th_28 = xa_be_x64_emit([5, "ae", lno], __th_27)
+    __th_29 = xa_be_x64_emit([4, rd, 1], __th_28)
+    __th_30 = xa_be_x64_emit([7, ldn], __th_29)
+    __th_31 = xa_be_x64_emit([0, lno], __th_30)
+    __th_32 = xa_be_x64_emit([4, rd, 0], __th_31)
+    __th_33 = xa_be_x64_emit([0, ldn], __th_32)
+    return xa_be_x64_store_gpr(dloc, rd, __th_33)
+
 def xa_be_x64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
     rt_name = xa_air_v_callee_name(args)
     cargs = tail(args)
@@ -3415,6 +3464,10 @@ def xa_be_x64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
         al_num_eq(xa_list_len(cargs), 1) and
         al_num_eq(xa_list_len(dsts), 1)):
         return xa_be_x64_emit_in_nursery(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
+    elif (al_equal(rt_name, "rt_w1d_vec_writable") and
+        al_num_eq(xa_list_len(cargs), 1) and
+        al_num_eq(xa_list_len(dsts), 1)):
+        return xa_be_x64_emit_vec_writable(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
     elif al_truthy(var_p):
         argc = xa_list_len(cargs)
         st1 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, st0)

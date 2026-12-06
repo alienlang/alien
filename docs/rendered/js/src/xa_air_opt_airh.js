@@ -412,6 +412,8 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_bytes_scan_atom") ||
     al_equal(rtn, "rt_b_bytes_find_byte") ||
     al_truthy(xaWordRtFixP(rtn)) ||
+    al_equal(rtn, "rt_b_bytes_crc32c") ||
+    al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") ||
     al_equal(rtn, "rt_b_bytes_find_json_special") ||
     al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
     al_equal(rtn, "rt_b_bytes_find_byte_in") ||
@@ -432,29 +434,43 @@ function xaAirOptHRtProvenFact(rtn) {
     return ["tag", 7n];
   } else if ((al_equal(rtn, "rt_ffi_read_i64_vec") ||
     al_equal(rtn, "rt_b_i64_vec_make") ||
+    al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") ||
     al_equal(rtn, "rt_b_i64_vec_from_list") ||
     al_equal(rtn, "rt_b_i64_vec_set") ||
-    al_equal(rtn, "rt_fbip_i64_vec_set"))) {
+    al_equal(rtn, "rt_b_bytes_to_i64_vec") ||
+    al_equal(rtn, "rt_fbip_i64_vec_set") ||
+    al_equal(rtn, "rt_b_i32_vec_hist"))) {
     return ["kind", "i64-vec"];
   } else if ((al_equal(rtn, "rt_b_i32_vec_make") ||
     al_equal(rtn, "rt_b_i32_vec_from_list") ||
+    al_equal(rtn, "rt_b_fd_mmap_read_i32_vec") ||
+    al_equal(rtn, "rt_b_bytes_to_i32_vec") ||
     al_equal(rtn, "rt_b_i32_vec_set") ||
     al_equal(rtn, "rt_fbip_i32_vec_set") ||
-    al_equal(rtn, "rt_b_i32_vec_add"))) {
+    al_equal(rtn, "rt_b_i32_vec_filter_range") ||
+    al_equal(rtn, "rt_b_f64_vec_filter_sel") ||
+    al_equal(rtn, "rt_b_i32_vec_add") ||
+    al_equal(rtn, "rt_b_i32_vec_pack_cond") ||
+    al_equal(rtn, "rt_b_i32_vec_filter_sel"))) {
     return ["kind", "i32-vec"];
   } else if ((al_equal(rtn, "rt_b_f32_vec_make") ||
     al_equal(rtn, "rt_b_f32_vec_from_list") ||
+    al_equal(rtn, "rt_b_fd_mmap_read_f32_vec") ||
     al_equal(rtn, "rt_b_f32_vec_set") ||
     al_equal(rtn, "rt_fbip_f32_vec_set") ||
+    al_equal(rtn, "rt_b_bytes_to_f32_vec") ||
     al_equal(rtn, "rt_b_f32_vec_add") ||
     al_equal(rtn, "rt_b_f32_vec_scale"))) {
     return ["kind", "f32-vec"];
   } else if ((al_equal(rtn, "rt_b_u8_vec_make") ||
     al_equal(rtn, "rt_b_u8_vec_from_list") ||
+    al_equal(rtn, "rt_b_fd_mmap_read_u8") ||
     al_equal(rtn, "rt_b_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set") ||
+    al_equal(rtn, "rt_b_i32_vec_mask_range") ||
     al_equal(rtn, "rt_b_u8_vec_copy_str") ||
-    al_equal(rtn, "rt_fbip_u8_vec_copy_str"))) {
+    al_equal(rtn, "rt_fbip_u8_vec_copy_str") ||
+    al_equal(rtn, "rt_b_f64_vec_mask_filter"))) {
     return ["kind", "u8-vec"];
   } else if ((al_equal(rtn, "rt_b_make_map") ||
     al_equal(rtn, "rt_b_map_put") ||
@@ -477,7 +493,11 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_f64_vec_scale") ||
     al_equal(rtn, "rt_b_f64_vec_axpy") ||
     al_equal(rtn, "rt_fbip_f64_vec_axpy") ||
-    al_equal(rtn, "rt_ffi_read_f64_vec"))) {
+    al_equal(rtn, "rt_b_fd_mmap_read_f64_vec") ||
+    al_equal(rtn, "rt_b_bytes_to_f64_vec") ||
+    al_equal(rtn, "rt_ffi_read_f64_vec") ||
+    al_equal(rtn, "rt_b_f64_vec_scatter_add") ||
+    al_equal(rtn, "rt_b_f64_vec_mul_add1"))) {
     return ["kind", "f64-vec"];
   } else {
     return null;

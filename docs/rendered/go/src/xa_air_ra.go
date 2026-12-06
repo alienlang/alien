@@ -1965,10 +1965,20 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 	inNursP := alAnd(
 		x64P,
 		func() any {
-			return (alEqual(opstr, "call.rt") &&
-				alEqual(xaAirVCalleeName(rawArgs), "rt_w1d_in_nursery") &&
-				(xaListLen(rawArgs) == 2) &&
-				(xaListLen(defVids) == 1))
+			return alAnd(
+				alEqual(opstr, "call.rt"),
+				func() any {
+					return alAnd(
+						func() any {
+							cn := xaAirVCalleeName(rawArgs)
+							return (alEqual(cn, "rt_w1d_in_nursery") || alEqual(cn, "rt_w1d_vec_writable"))
+						}(),
+						func() any {
+							return ((xaListLen(rawArgs) == 2) && (xaListLen(defVids) == 1))
+						},
+					)
+				},
+			)
 		},
 	)
 	callP := alAnd((!alTruthy(inNursP)), func() any { return xaAirVAnyCallOpP(opstr) })

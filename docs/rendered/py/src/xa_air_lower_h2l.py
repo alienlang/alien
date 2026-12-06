@@ -153,7 +153,7 @@ def xa_air_h2l_st_set_kinds(st, kind_map, data_map):
     c = st[5]
     return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], kind_map, data_map, c[6], c[7], c[8], c[9], c[10]])
 
-# Replace the intra-block boxed-to-unboxed `f64` tracking map (reset at block boundaries).
+# Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 def xa_air_h2l_st_set_f64map(st, f64map):
     c = st[5]
     if al_eq(c[6], f64map):
@@ -523,26 +523,44 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
         elif (al_equal(rtn, "rt_b_i64_vec_make") or
             al_equal(rtn, "rt_b_i64_vec_from_list") or
             al_equal(rtn, "rt_b_i64_vec_set") or
-            al_equal(rtn, "rt_fbip_i64_vec_set")):
+            al_equal(rtn, "rt_fbip_i64_vec_set") or
+            al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") or
+            al_equal(rtn, "rt_b_bytes_to_i64_vec") or
+            al_equal(rtn, "rt_b_i32_vec_hist")):
             return "i64-vec"
         elif (al_equal(rtn, "rt_b_f64_vec_from_list") or
             al_equal(rtn, "rt_b_f64_vec_set") or
-            al_equal(rtn, "rt_fbip_f64_vec_set")):
+            al_equal(rtn, "rt_fbip_f64_vec_set") or
+            al_equal(rtn, "rt_b_fd_mmap_read_f64_vec") or
+            al_equal(rtn, "rt_b_bytes_to_f64_vec") or
+            al_equal(rtn, "rt_b_f64_vec_scatter_add") or
+            al_equal(rtn, "rt_b_f64_vec_mul_add1")):
             return "f64-vec"
         elif (al_equal(rtn, "rt_b_i32_vec_make") or
             al_equal(rtn, "rt_b_i32_vec_from_list") or
             al_equal(rtn, "rt_b_i32_vec_set") or
-            al_equal(rtn, "rt_fbip_i32_vec_set")):
+            al_equal(rtn, "rt_fbip_i32_vec_set") or
+            al_equal(rtn, "rt_b_fd_mmap_read_i32_vec") or
+            al_equal(rtn, "rt_b_bytes_to_i32_vec") or
+            al_equal(rtn, "rt_b_i32_vec_filter_range") or
+            al_equal(rtn, "rt_b_f64_vec_filter_sel") or
+            al_equal(rtn, "rt_b_i32_vec_pack_cond") or
+            al_equal(rtn, "rt_b_i32_vec_filter_sel")):
             return "i32-vec"
         elif (al_equal(rtn, "rt_b_f32_vec_make") or
             al_equal(rtn, "rt_b_f32_vec_from_list") or
             al_equal(rtn, "rt_b_f32_vec_set") or
-            al_equal(rtn, "rt_fbip_f32_vec_set")):
+            al_equal(rtn, "rt_fbip_f32_vec_set") or
+            al_equal(rtn, "rt_b_fd_mmap_read_f32_vec") or
+            al_equal(rtn, "rt_b_bytes_to_f32_vec")):
             return "f32-vec"
         elif (al_equal(rtn, "rt_b_u8_vec_make") or
             al_equal(rtn, "rt_b_u8_vec_from_list") or
             al_equal(rtn, "rt_b_u8_vec_set") or
-            al_equal(rtn, "rt_fbip_u8_vec_set")):
+            al_equal(rtn, "rt_fbip_u8_vec_set") or
+            al_equal(rtn, "rt_b_fd_mmap_read_u8") or
+            al_equal(rtn, "rt_b_i32_vec_mask_range") or
+            al_equal(rtn, "rt_b_f64_vec_mask_filter")):
             return "u8-vec"
         elif al_equal(rtn, "rt_b_future"):
             return "future"
@@ -561,6 +579,8 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_bytes_scan_atom") or
             al_equal(rtn, "rt_b_bytes_find_byte") or
             al_truthy(xa_word_rt_fix_p(rtn)) or
+            al_equal(rtn, "rt_b_bytes_crc32c") or
+            al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") or
             al_equal(rtn, "rt_b_bytes_find_byte_in") or
             al_equal(rtn, "rt_b_bytes_find_json_special") or
             al_equal(rtn, "rt_b_bytes_skip_json_ws") or
