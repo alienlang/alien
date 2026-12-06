@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 84 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -104,6 +105,7 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -817,6 +819,709 @@ func xaObjWasmEncTags(ts any, acc any) any {
 		return acc
 	} else {
 		return xaObjWasmEncTags(alTail(ts), xaObjWasmUleb(alHead(ts), alCons(0, acc)))
+	}
+}
+
+// Immediate shape of an opcode: 0 none, 1 one LEB, 2 two LEBs, 3 one raw byte, 4 and 8 raw bytes, 9 br_table,
+// 10 the 0xFC prefix, 11 the 0xFD prefix, -1 unknown.
+func xaObjWasmPpShape(op any) any {
+	if ((op <= 1) || (op == 5) || (op == 11) || (op == 15) || (op == 25) || (op == 26) || (op == 27)) {
+		return 0
+	} else if (((op >= 2) && (op <= 4)) || (op == 6)) {
+		return 1
+	} else if (((op >= 7) && (op <= 9)) || (op == 12) || (op == 13) || (op == 16) || (op == 18)) {
+		return 1
+	} else if (op == 14) {
+		return 9
+	} else if ((op == 17) || (op == 19)) {
+		return 2
+	} else if ((op >= 32) && (op <= 38)) {
+		return 1
+	} else if ((op >= 40) && (op <= 62)) {
+		return 2
+	} else if ((op == 63) || (op == 64)) {
+		return 3
+	} else if ((op == 65) || (op == 66)) {
+		return 1
+	} else if (op == 67) {
+		return 4
+	} else if (op == 68) {
+		return 8
+	} else if ((op >= 69) && (op <= 196)) {
+		return 0
+	} else if (op == 208) {
+		return 3
+	} else if (op == 209) {
+		return 0
+	} else if (op == 210) {
+		return 1
+	} else if (op == 252) {
+		return 10
+	} else if (op == 253) {
+		return 11
+	} else {
+		return -1
+	}
+}
+
+// Read one unsigned LEB128 from a forward byte list, returning (value . rest).
+func xaObjWasmPpUleb(xs any, v any, sh any) any {
+	b := alHead(xs)
+	if ((b & 128) == 0) {
+		return alCons((v + (b * sh)), alTail(xs))
+	} else {
+		return xaObjWasmPpUleb(alTail(xs), (v + ((b & 127) * sh)), (sh * 128))
+	}
+}
+
+// Copy one LEB128 (signed or unsigned) from xs onto the reversed accumulator, returning (rest . acc).
+func xaObjWasmPpCopyLeb(xs any, acc any) any {
+	if ((alHead(xs) & 128) == 0) {
+		return alCons(alTail(xs), alCons(alHead(xs), acc))
+	} else {
+		return xaObjWasmPpCopyLeb(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Copy n raw bytes from xs onto the reversed accumulator, returning (rest . acc).
+func xaObjWasmPpCopyN(xs any, n any, acc any) any {
+	if (n <= 0) {
+		return alCons(xs, acc)
+	} else {
+		return xaObjWasmPpCopyN(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Copy k LEB128 values from xs onto the reversed accumulator, returning (rest . acc).
+func xaObjWasmPpCopyLebs(xs any, k any, acc any) any {
+	if (k <= 0) {
+		return alCons(xs, acc)
+	} else {
+		r := xaObjWasmPpCopyLeb(xs, acc)
+		return xaObjWasmPpCopyLebs(alHead(r), alWrap((k - 1)), alTail(r))
+	}
+}
+
+// Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction.
+func xaObjWasmPpCopyPrefixed(op any, xs any, acc any) any {
+	sv := xaObjWasmPpUleb(xs, 0, 1)
+	sub := alHead(sv)
+	r := xaObjWasmPpCopyLeb(xs, acc)
+	if ((op == 252) && (sub <= 7)) {
+		return r
+	} else if ((op == 252) && (sub == 8)) {
+		r2 := xaObjWasmPpCopyLeb(alHead(r), alTail(r))
+		return xaObjWasmPpCopyN(alHead(r2), 1, alTail(r2))
+	} else if ((op == 252) && (sub == 9)) {
+		return xaObjWasmPpCopyLeb(alHead(r), alTail(r))
+	} else if ((op == 252) && (sub == 10)) {
+		return xaObjWasmPpCopyN(alHead(r), 2, alTail(r))
+	} else if ((op == 252) && (sub == 11)) {
+		return xaObjWasmPpCopyN(alHead(r), 1, alTail(r))
+	} else if ((op == 253) && (sub <= 11)) {
+		return xaObjWasmPpCopyLebs(alHead(r), 2, alTail(r))
+	} else {
+		panic(alCat("xa-obj-wasm: undecodable prefixed opcode ", alStr(op), " ", alStr(sub)))
+	}
+}
+
+// Copy the immediates of opcode op (already consumed) from xs onto acc by its shape, returning (rest . acc).
+func xaObjWasmPpCopyImm(op any, xs any, acc any) any {
+	sh := xaObjWasmPpShape(op)
+	if (sh == 0) {
+		return alCons(xs, acc)
+	} else if (sh == 1) {
+		return xaObjWasmPpCopyLeb(xs, acc)
+	} else if (sh == 2) {
+		return xaObjWasmPpCopyLebs(xs, 2, acc)
+	} else if (sh == 3) {
+		return xaObjWasmPpCopyN(xs, 1, acc)
+	} else if ((sh == 4) || (sh == 8)) {
+		return xaObjWasmPpCopyN(xs, sh, acc)
+	} else if (sh == 9) {
+		return xaObjWasmPpCopyLebs(xs, alWrap((alHead(xaObjWasmPpUleb(xs, 0, 1)) + 2)), acc)
+	} else if (sh >= 10) {
+		return xaObjWasmPpCopyPrefixed(op, xs, acc)
+	} else {
+		panic(alCat("xa-obj-wasm: undecodable opcode ", alStr(op)))
+	}
+}
+
+// Increment the integer count of key k in map m.
+func xaObjWasmPpInc(m any, k any) any {
+	c := alGet(m, k)
+	return alPut(m, k, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }())
+}
+
+// Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body.
+func xaObjWasmPpScan(xs any, gets any, ntbr any, last any) any {
+	if (xs == nil) {
+		return []any{gets, ntbr, last}
+	} else if pairp(alHead(xs)) {
+		if alEq(alHead(alHead(xs)), alSym("tbr")) {
+			return xaObjWasmPpScan(alTail(xs), gets, alWrap((ntbr + 1)), -1)
+		} else {
+			panic(alCat("xa-obj-wasm: unexpected body placeholder ", alStr(alHead(xs))))
+		}
+	} else if (alHead(xs) == 32) {
+		r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		return xaObjWasmPpScan(alTail(r), xaObjWasmPpInc(gets, alHead(r)), ntbr, 32)
+	} else {
+		return xaObjWasmPpScan(alHead(xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil)), gets, ntbr, alHead(xs))
+	}
+}
+
+// Emit a pending `local.set` (pend >= 0) onto the reversed accumulator.
+func xaObjWasmPpFlush(pend any, acc any) any {
+	if (pend < 0) {
+		return acc
+	} else {
+		return xaObjWasmPpLop(33, pend, acc)
+	}
+}
+
+// Push a local.get/set/tee (op 32/33/34) of local v as a (loc op v) placeholder, renumbered by xa-obj-wasm-pp-fix.
+func xaObjWasmPpLop(op any, v any, acc any) any {
+	return alCons([]any{alSym("loc"), op, v}, acc)
+}
+
+// Shift a branch label that leaves the body (label >= depth d) past the w wrapper blocks.
+func xaObjWasmPpLbl(v any, d any, w any) any {
+	if (v >= d) {
+		return alWrap((v + w))
+	} else {
+		return v
+	}
+}
+
+// Copy br_table's k remaining labels, shifted by xa-obj-wasm-pp-lbl, returning (rest . acc).
+func xaObjWasmPpBrt(xs any, k any, d any, w any, acc any) any {
+	if (k <= 0) {
+		return alCons(xs, acc)
+	} else {
+		r := xaObjWasmPpUleb(xs, 0, 1)
+		return xaObjWasmPpBrt(
+			alTail(r),
+			alWrap((k - 1)),
+			d,
+			w,
+			xaObjWasmUleb(xaObjWasmPpLbl(alHead(r), d, w), acc),
+		)
+	}
+}
+
+// Inverse of an integer comparison opcode (i32 and i64 eq/ne/lt/gt/le/ge, signed and unsigned), or -1.
+func xaObjWasmPpInvCmp(op any) any {
+	if ((op == 70) || (op == 81)) {
+		return alWrap((op + 1))
+	} else if ((op == 71) || (op == 82)) {
+		return alWrap((op - 1))
+	} else if (((op >= 72) && (op <= 75)) || ((op >= 83) && (op <= 86))) {
+		return xaObjWasmPpInvCmpLo(op)
+	} else if (((op >= 76) && (op <= 79)) || ((op >= 87) && (op <= 90))) {
+		return xaObjWasmPpInvCmpHi(op)
+	} else {
+		return -1
+	}
+}
+
+// lt_s lt_u gt_s gt_u -> ge_s ge_u le_s le_u (i32 72..75 -> 78 79 76 77, i64 83..86 -> 89 90 87 88).
+func xaObjWasmPpInvCmpLo(op any) any {
+	k := func() any { if (op < 80) { return alWrap((op - 72)) }; return alWrap((op - 83)) }()
+	base := func() any { if (op < 80) { return 76 }; return 87 }()
+	return alWrap((base + func() any {
+		if (k == 0) {
+			return 2
+		} else if (k == 1) {
+			return 3
+		} else if (k == 2) {
+			return 0
+		} else {
+			return 1
+		}
+	}()))
+}
+
+// le_s le_u ge_s ge_u -> gt_s gt_u lt_s lt_u (i32 76..79 -> 74 75 72 73, i64 87..90 -> 85 86 83 84).
+func xaObjWasmPpInvCmpHi(op any) any {
+	k := func() any { if (op < 80) { return alWrap((op - 76)) }; return alWrap((op - 87)) }()
+	base := func() any { if (op < 80) { return 72 }; return 83 }()
+	return alWrap((base + func() any {
+		if (k == 0) {
+			return 2
+		} else if (k == 1) {
+			return 3
+		} else if (k == 2) {
+			return 0
+		} else {
+			return 1
+		}
+	}()))
+}
+
+// Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
+// pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
+// cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
+func xaObjWasmPpRw(xs any, gets any, d any, w any, pend any, lc any, cs any, acc any) any {
+	if (xs == nil) {
+		return alCons(xaObjWasmPpFlush(pend, acc), cs)
+	} else if pairp(alHead(xs)) {
+		return xaObjWasmPpRw(
+			alTail(xs),
+			gets,
+			d,
+			w,
+			-1,
+			nil,
+			cs,
+			xaObjWasmBrIf(alWrap((d + alWrap((w - 1)))), xaObjWasmPpFlush(pend, acc)),
+		)
+	} else {
+		op := alHead(xs)
+		if ((op == 32) || (op == 33)) {
+			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+			v := alHead(r)
+			if (op == 33) {
+				return xaObjWasmPpRw(
+					alTail(r),
+					gets,
+					d,
+					w,
+					v,
+					alAnd(lc, func() any { return (pend < 0) }),
+					cs,
+					xaObjWasmPpFlush(pend, acc),
+				)
+			} else if (!(v == pend)) {
+				return xaObjWasmPpRw(
+					alTail(r),
+					gets,
+					d,
+					w,
+					-1,
+					nil,
+					cs,
+					xaObjWasmPpLop(32, v, xaObjWasmPpFlush(pend, acc)),
+				)
+			} else if (alGet(gets, v) == 1) {
+				return xaObjWasmPpRw(alTail(r), gets, d, w, -1, lc, cs, acc)
+			} else {
+				return xaObjWasmPpRw(alTail(r), gets, d, w, -1, nil, cs, xaObjWasmPpLop(34, v, acc))
+			}
+		} else if (op == 34) {
+			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+			return xaObjWasmPpRw(
+				alTail(r),
+				gets,
+				d,
+				w,
+				-1,
+				nil,
+				cs,
+				xaObjWasmPpLop(34, alHead(r), xaObjWasmPpFlush(pend, acc)),
+			)
+		} else if ((op == 69) && alTruthy(lc) && (pend < 0)) {
+			return xaObjWasmPpRw(
+				alTail(xs),
+				gets,
+				d,
+				w,
+				-1,
+				nil,
+				cs,
+				alCons(xaObjWasmPpInvCmp(alHead(acc)), alTail(acc)),
+			)
+		} else {
+			return xaObjWasmPpRwOp(op, alTail(xs), gets, d, w, cs, xaObjWasmPpFlush(pend, acc))
+		}
+	}
+}
+
+// Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
+func xaObjWasmPpRwOp(op any, xs any, gets any, d any, w any, cs any, acc any) any {
+	if ((op == 12) || (op == 13)) {
+		r := xaObjWasmPpUleb(xs, 0, 1)
+		return xaObjWasmPpRw(
+			alTail(r),
+			gets,
+			d,
+			w,
+			-1,
+			nil,
+			cs,
+			xaObjWasmUleb(xaObjWasmPpLbl(alHead(r), d, w), alCons(op, acc)),
+		)
+	} else if (op == 14) {
+		r := xaObjWasmPpUleb(xs, 0, 1)
+		b := xaObjWasmPpBrt(
+			alTail(r),
+			alWrap((alHead(r) + 1)),
+			d,
+			w,
+			xaObjWasmUleb(alHead(r), alCons(op, acc)),
+		)
+		return xaObjWasmPpRw(alHead(b), gets, d, w, -1, nil, cs, alTail(b))
+	} else if ((op == 16) || (op == 18) || (op == 210)) {
+		r := xaObjWasmPpUleb(xs, 0, 1)
+		return xaObjWasmPpRw(
+			alTail(r),
+			gets,
+			d,
+			w,
+			-1,
+			nil,
+			alCons(alHead(r), cs),
+			alCons([]any{alSym("call"), op, alHead(r)}, acc),
+		)
+	} else {
+		r := xaObjWasmPpCopyImm(op, xs, alCons(op, acc))
+		d2 := func() any {
+			if (((op >= 2) && (op <= 4)) || (op == 6)) {
+				return alWrap((d + 1))
+			} else if (op == 11) {
+				return alWrap((d - 1))
+			} else {
+				return d
+			}
+		}()
+		return xaObjWasmPpRw(alHead(r), gets, d2, w, -1, (xaObjWasmPpInvCmp(op) >= 0), cs, alTail(r))
+	}
+}
+
+// Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
+func xaObjWasmPpNoreturnP(op any) any {
+	return ((op == 0) ||
+		(op == 8) ||
+		(op == 9) ||
+		(op == 12) ||
+		(op == 14) ||
+		(op == 15) ||
+		(op == 18) ||
+		(op == 19))
+}
+
+// Post-process one forward body of a function with np parameters, declared locals (valtypes of indices np, np+1,
+// ...), result valtypes rv and trap function index trap-fn. Returns (list body-rev call-targets locals local-remap):
+// unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
+// reachable gets an inner result block plus `return` inside the trap block.
+func xaObjWasmPpBody(body any, np any, locals any, rv any, trapFn any) any {
+	r := xaObjWasmPpBodyRw(body, rv, trapFn)
+	lr := xaObjWasmPpRelocal(alHead(r), np, locals)
+	return []any{alHead(r), alTail(r), alHead(lr), alTail(lr)}
+}
+
+// Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
+func xaObjWasmPpBodyRw(body any, rv any, trapFn any) any {
+	sc := xaObjWasmPpScan(body, map[any]any{}, 0, -1)
+	ntbr := nth(1, sc)
+	w := func() any {
+		if (ntbr == 0) {
+			return 0
+		} else if alTruthy(xaObjWasmPpNoreturnP(nth(2, sc))) {
+			return 1
+		} else {
+			return 2
+		}
+	}()
+	mvChk := func() any { if ((w == 2) && (!(rv == nil)) && (!(alTail(rv) == nil))) { return func() any { panic("wasm-pp: multi-value return unsupported in trap wrapper") }() }; return true }()
+	pre := func() any {
+		if (w == 0) {
+			return nil
+		} else if (w == 1) {
+			return xaObjWasmBlock(64, nil)
+		} else {
+			return xaObjWasmBlock(
+				func() any { if (rv == nil) { return 64 }; return alHead(rv) }(),
+				xaObjWasmBlock(64, nil),
+			)
+		}
+	}()
+	r := xaObjWasmPpRw(body, nth(0, sc), 0, w, -1, nil, nil, pre)
+	if (w == 0) {
+		return r
+	} else {
+		tail := func() any { if (w == 2) { return xaObjWasmEnd(xaObjWasmReturn(xaObjWasmEnd(alHead(r)))) }; return xaObjWasmEnd(alHead(r)) }()
+		return alCons(xaObjWasmUnreachable(alCons([]any{alSym("call"), 16, trapFn}, tail)), alCons(trapFn, alTail(r)))
+	}
+}
+
+// Use counts of the (loc op v) placeholders of a reversed body.
+func xaObjWasmPpLcount(rev any, m any) any {
+	if (rev == nil) {
+		return m
+	} else if (pairp(alHead(rev)) && alEq(alHead(alHead(rev)), alSym("loc"))) {
+		return xaObjWasmPpLcount(alTail(rev), xaObjWasmPpInc(m, nth(2, alHead(rev))))
+	} else {
+		return xaObjWasmPpLcount(alTail(rev), m)
+	}
+}
+
+// Sort entries (negated-count index valtype) of the used declared locals from index i.
+func xaObjWasmPpLents(ls any, i any, cnt any, acc any) any {
+	if (ls == nil) {
+		return reverse(acc)
+	} else {
+		c := alGet(cnt, i)
+		return xaObjWasmPpLents(
+			alTail(ls),
+			alWrap((i + 1)),
+			cnt,
+			func() any { if (c == nil) { return acc }; return alCons([]any{alWrap((0 - c)), i, alHead(ls)}, acc) }(),
+		)
+	}
+}
+
+// Re-key entries (k index valtype) by valtype for grouping same-typed locals into one declaration run.
+func xaObjWasmPpBytype(es any, acc any) any {
+	if (es == nil) {
+		return reverse(acc)
+	} else {
+		return xaObjWasmPpBytype(alTail(es), alCons(alCons(nth(2, alHead(es)), alHead(es)), acc))
+	}
+}
+
+// Split a list after its first n elements: (prefix . rest).
+func xaObjWasmPpSplit(xs any, n any, acc any) any {
+	if ((xs == nil) || (n <= 0)) {
+		return alCons(reverse(acc), xs)
+	} else {
+		return xaObjWasmPpSplit(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Assign indices from next to (type . (k index valtype)) entries: (locals-rev . remap).
+func xaObjWasmPpLassign(es any, next any, lacc any, m any) any {
+	if (es == nil) {
+		return alCons(lacc, m)
+	} else {
+		e := alTail(alHead(es))
+		return xaObjWasmPpLassign(
+			alTail(es),
+			alWrap((next + 1)),
+			alCons(nth(2, e), lacc),
+			alPut(m, nth(1, e), next),
+		)
+	}
+}
+
+// New local declarations and old -> new local index map: used locals only, the (128 - np) most used first (each
+// group sorted by valtype so declarations stay a few runs), parameters unchanged.
+func xaObjWasmPpRelocal(rev any, np any, locals any) any {
+	es := xaAirRaSortCar(xaObjWasmPpLents(locals, np, xaObjWasmPpLcount(rev, map[any]any{}), nil))
+	sp := xaObjWasmPpSplit(es, alWrap((128 - np)), nil)
+	hot := xaAirRaSortCar(xaObjWasmPpBytype(alHead(sp), nil))
+	cold := xaAirRaSortCar(xaObjWasmPpBytype(alTail(sp), nil))
+	a1 := xaObjWasmPpLassign(hot, np, nil, map[any]any{})
+	a2 := xaObjWasmPpLassign(cold, alWrap((np + xaObjWasmLen(hot))), alHead(a1), alTail(a1))
+	return alCons(reverse(alHead(a2)), alTail(a2))
+}
+
+// Turn a post-processed reversed body into forward bytes, renumbering (call op idx) placeholders through remap and
+// (loc op idx) placeholders through the local map lmap (indices it does not hold, the parameters, stay).
+func xaObjWasmPpFix(rev any, remap any, lmap any, out any) any {
+	if (rev == nil) {
+		return out
+	} else if pairp(alHead(rev)) {
+		x := alHead(rev)
+		v := nth(2, x)
+		n := func() any {
+			if alEq(alHead(x), alSym("loc")) {
+				l := alGet(lmap, v)
+				if (l == nil) {
+					return v
+				} else {
+					return l
+				}
+			} else {
+				return alGet(remap, v)
+			}
+		}()
+		return xaObjWasmPpFix(
+			alTail(rev),
+			remap,
+			lmap,
+			alCons(nth(1, x), xaObjWasmPpRevcat(xaObjWasmUleb(n, nil), out)),
+		)
+	} else {
+		return xaObjWasmPpFix(alTail(rev), remap, lmap, alCons(alHead(rev), out))
+	}
+}
+
+// Prepend the reverse of xs onto acc.
+func xaObjWasmPpRevcat(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaObjWasmPpRevcat(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Map function index -> call targets of post-processed funcs (typeidx locals body-rev targets) starting at nimp.
+func xaObjWasmPpCallmap(fs any, i any, m any) any {
+	if (fs == nil) {
+		return m
+	} else {
+		return xaObjWasmPpCallmap(alTail(fs), alWrap((i + 1)), alPut(m, i, nth(3, alHead(fs))))
+	}
+}
+
+// Mark every function index reachable from the worklist through the call map.
+func xaObjWasmPpReach(work any, cm any, seen any) any {
+	if (work == nil) {
+		return seen
+	} else if (!(alGet(seen, alHead(work)) == nil)) {
+		return xaObjWasmPpReach(alTail(work), cm, seen)
+	} else {
+		return xaObjWasmPpReach(
+			xaAppendFast(alGet(cm, alHead(work)), alTail(work)),
+			cm,
+			alPut(seen, alHead(work), true),
+		)
+	}
+}
+
+// Identity index map for the nimp imported functions.
+func xaObjWasmPpImpMap(i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaObjWasmPpImpMap(alWrap((i + 1)), n, alPut(m, i, i))
+	}
+}
+
+// Assign consecutive new indices (from next) to the reachable functions, returning the old -> new map.
+func xaObjWasmPpRenum(fs any, i any, next any, seen any, m any) any {
+	if (fs == nil) {
+		return m
+	} else if (alGet(seen, i) == nil) {
+		return xaObjWasmPpRenum(alTail(fs), alWrap((i + 1)), next, seen, m)
+	} else {
+		return xaObjWasmPpRenum(alTail(fs), alWrap((i + 1)), alWrap((next + 1)), seen, alPut(m, i, next))
+	}
+}
+
+// Final encoder funcs (typeidx locals body) of the reachable functions (typeidx locals body-rev targets local-map),
+// in index order.
+func xaObjWasmPpKeep(fs any, i any, seen any, remap any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else if (alGet(seen, i) == nil) {
+		return xaObjWasmPpKeep(alTail(fs), alWrap((i + 1)), seen, remap, acc)
+	} else {
+		f := alHead(fs)
+		return xaObjWasmPpKeep(
+			alTail(fs),
+			alWrap((i + 1)),
+			seen,
+			remap,
+			alCons([]any{nth(0, f), nth(1, f), xaObjWasmPpFix(nth(2, f), remap, nth(4, f), nil)}, acc),
+		)
+	}
+}
+
+// Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
+// (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+func xaObjWasmPpShake(fs any, nimp any, roots any) any {
+	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
+	remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, xaObjWasmPpImpMap(0, nimp, map[any]any{}))
+	return alCons(xaObjWasmPpKeep(fs, nimp, seen, remap, nil), remap)
+}
+
+// Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
+func xaObjWasmPpRun(body any, rv any) any {
+	r := xaObjWasmPpBody(body, 64, nil, rv, 7)
+	return xaObjWasmPpFix(nth(0, r), xaObjWasmPpImpMap(0, 16, map[any]any{}), nth(3, r), nil)
+}
+
+// Post-processed (typeidx locals body-rev targets local-map) record of a parameterless body for the shake cases.
+func xaObjWasmPpRec(body any) any {
+	r := xaObjWasmPpBody(body, 0, nil, nil, 0)
+	return []any{0, nil, nth(0, r), nth(1, r), nth(3, r)}
+}
+
+// Name of each failing post-pass case among (name got want) triples.
+func xaObjWasmPpCheck(cases any, acc any) any {
+	if (cases == nil) {
+		return reverse(acc)
+	} else if alEqual(nth(1, alHead(cases)), nth(2, alHead(cases))) {
+		return xaObjWasmPpCheck(alTail(cases), acc)
+	} else {
+		return xaObjWasmPpCheck(alTail(cases), alCons(nth(0, alHead(cases)), acc))
+	}
+}
+
+// Post-pass regression cases: tee/elision, immediates that look like local ops, compare inversion, trap branch
+// depths with label shifting (one and two wrapper blocks) and dead-function shaking with call renumbering.
+func xaObjWasmPpSelftest() any {
+	tbr := []any{alSym("tbr")}
+	sh := xaObjWasmPpShake(
+		[]any{xaObjWasmPpRec([]any{16, 3}), xaObjWasmPpRec([]any{16, 1}), xaObjWasmPpRec([]any{16, 0})},
+		1,
+		[]any{1},
+	)
+	rl := xaObjWasmPpBody(
+		[]any{32, 3, 32, 3, 124, 32, 2, 26, 34, 0, 26},
+		1,
+		[]any{126, 127, 126, 126},
+		nil,
+		0,
+	)
+	return xaObjWasmPpCheck(
+		[]any{
+			[]any{
+				"tee-and-elide",
+				xaObjWasmPpRun([]any{32, 0, 33, 1, 32, 1, 32, 1, 124, 33, 2, 32, 2, 26}, nil),
+				[]any{32, 0, 34, 1, 32, 1, 124, 26},
+			},
+			[]any{
+				"immediates",
+				xaObjWasmPpRun([]any{66, 33, 32, 33, 33, 33, 32, 5, 65, 161, 33, 26}, nil),
+				[]any{66, 33, 32, 33, 33, 33, 32, 5, 65, 161, 33, 26},
+			},
+			[]any{
+				"cmp-invert",
+				xaObjWasmPpRun([]any{32, 0, 32, 1, 81, 33, 2, 32, 2, 69, 13, 0}, nil),
+				[]any{32, 0, 32, 1, 82, 13, 0},
+			},
+			[]any{
+				"cmp-keep",
+				xaObjWasmPpRun([]any{32, 0, 32, 1, 81, 33, 2, 32, 2, 69, 32, 2, 26}, nil),
+				[]any{32, 0, 32, 1, 81, 34, 2, 69, 32, 2, 26},
+			},
+			[]any{
+				"trap-depth",
+				xaObjWasmPpRun([]any{2, 64, 65, 1, tbr, 12, 1, 65, 0, 14, 1, 0, 1, 11, 0}, nil),
+				[]any{2, 64, 2, 64, 65, 1, 13, 1, 12, 2, 65, 0, 14, 1, 0, 2, 11, 0, 11, 16, 7, 0},
+			},
+			[]any{
+				"trap-result",
+				xaObjWasmPpRun([]any{65, 1, tbr, 66, 5}, []any{126}),
+				[]any{2, 64, 2, 126, 65, 1, 13, 1, 66, 5, 11, 15, 11, 16, 7, 0},
+			},
+			[]any{"shake-funcs", xaListLen(alHead(sh)), 2},
+			[]any{"shake-calls", nth(2, alHead(alHead(sh))), []any{16, 2}},
+			[]any{"shake-import", nth(2, nth(1, alHead(sh))), []any{16, 0}},
+			[]any{"shake-dead", alGet(alTail(sh), 2), nil},
+			[]any{"relocal-decls", nth(2, rl), []any{126, 127}},
+			[]any{
+				"relocal-body",
+				xaObjWasmPpFix(nth(0, rl), map[any]any{}, nth(3, rl), nil),
+				[]any{32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26},
+			},
+		},
+		nil,
+	)
+}
+
+// CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
+// !caps: !io
+func xaObjWasmPpSelftestCli() any {
+	bad := xaObjWasmPpSelftest()
+	if (bad == nil) {
+		print("[PASS] wasm body post-pass self-test (12 cases)")
+		return 0
+	} else {
+		panic(alCat("wasm body post-pass self-test failed: ", formatSexp(bad)))
 	}
 }
 
