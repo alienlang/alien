@@ -1,0 +1,32 @@
+# Linked crypto regression checks
+
+- `wycheproof_acvp_test.aln`: locally curated Wycheproof-style adversarial cases, RFC known answers, and FIPS 203 validation. Not a full upstream corpus run or an ACVP certification. The RSA signatures are from a disposable test key. The bounds test exercises actual ChaCha20 counter wrap; it does not allocate a 64 GiB AES-GCM message.
+- `sha256_hw_parity_test.aln`: dispatched one-shot SHA-256 versus the portable incremental compressor at each of 518 lengths, with a pinned transcript, standard known answers, and separate HMAC parity. The incremental compressor is in `exp.crypto`; this does not test private runtime streaming entry points.
+- `ct_dudect_linked.aln`: checks exact known answers and expected fixture outcomes before timing the linked calls. Includes both the experimental and TLS/QUIC ChaCha20-Poly1305 implementations, TLS AES-GCM, Ed25519, X25519, ML-KEM-768, and the shipped ChaCha20 QUIC HP path. This branch has no QUIC AES header-protection entry point; that row is explicitly skipped.
+
+## Functional and backend checks
+
+Compile each file with `build/alien --strict-types --lib-dir lib --file <file> --out-elf <bin>`, adding either `-O1` or `-O2`, and either `--target x86-64-linux` or `--target aarch64-linux`. Run each binary with default settings and with `--gc-size 65536`. Run the AArch64 binaries with `qemu-aarch64 -cpu max` if available; otherwise report `[SKIP] AArch64 functional checks: qemu-aarch64 not found`. Do not pass `--timing` under emulation or GC stress.
+
+For SHA-256 run the native binary both with `ALIEN_NO_SHA_NI` unset and with `ALIEN_NO_SHA_NI=1`. Require SHA-NI, SSSE3 and SSE4.1 CPU feature flags before counting the auto run as hardware coverage. On AArch64 QEMU set `ALIEN_A64_SHA2=0` and `ALIEN_A64_SHA2=1` in separate runs, leaving `ALIEN_NO_SHA_NI` unset. Setting `1` is still subject to the guest's feature bits. Use QEMU translation logs (`-d op -D <log>`) in a fresh process for each case: require calls to `crypto_sha256h`, `crypto_sha256h2`, `crypto_sha256su0` and `crypto_sha256su1` only in the enabled trace. A digest PASS without dispatch evidence is functional parity, not hardware coverage.
+
+## Native timing
+
+Use a quiet Linux host, an idle physical core (including its SMT sibling), and a bounded process with sufficient memory to avoid collections. Record the compiler and binary SHA-256, build flags, host CPU/microcode, CPU affinity, runtime heap settings and logs. For example, after building a native binary as above and preflighting `taskset`, `sha256sum` and `grep`:
+
+```sh
+# Set bin and cpu before running. Use a fresh log for each build.
+# Do not substitute a QEMU invocation here.
+set -eu
+sha256sum build/alien-compiler "$bin"
+taskset -c "$cpu" "$bin" --gc-size 2684354560 --gc-thresh 2684354560 \
+  --gc-stats -- --timing > timing.log 2>&1
+grep -q '^GC_COLLECTIONS=0 ' timing.log || { echo 'INCONCLUSIVE: missing or nonzero GC count'; exit 1; }
+grep -q '^NO SIGNAL in sampled trials' timing.log
+```
+
+The measuring executable prints verdicts and exits normally so GC telemetry is available even for failed or inconclusive trials. The log checks above are the gate; the executable's exit code alone is not a timing verdict.
+
+Each of three predetermined trials collects 400 samples per class with randomized order within each pair. Every gated row must have `|t| < 4.5` for uncropped means, means below the pooled 90th-percentile cutoff, and tail-membership rates. The raw `4.5 * SE / mean` noise screen must be at most 5%; this is a coarse resolution screen, not a bound on undetectable leaks. The intentional early-exit control must exceed 20 on the cropped statistic in every trial. Keep failed and inconclusive runs; do not retry until one passes.
+
+AEAD valid/invalid rows report a **public-outcome** difference: invalid inputs skip plaintext decryption. Separate same-outcome rows vary keys and test first/last mismatch. ML-KEM valid/implicit-reject is a gated contrast because the Fujisaki-Okamoto selection is not a public validity result. Timing non-detection in these conditions is not proof of constant-time execution and does not establish coverage of unused or unavailable backends.
