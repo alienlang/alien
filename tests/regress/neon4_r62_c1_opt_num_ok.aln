@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-Rev R61 CRIT-1, valid side: a held `f64p` keeps the true branch of a `(? num)` or `(? (or f64 str))` local
+;; reachable and narrows it to `f64`, whichever order `cond` tests `f64p` and `null` in. `kind` used to be rejected,
+;; because the pruned branch dropped `str` from its inferred return type and `string-length` then saw `i64`.
+(def (id a) ((v a)) -> a v)
+
+(def kind ((x (? num))) (if (f64p x) "f" 0))
+
+(def opt-bump ((x (? num))) -> num
+  (cond
+    ((f64p x) (+ (id x) 1.0))
+    ((null x) 0)
+    (t (+ x 1))))
+
+(def opt-or ((x (? (or f64 str)))) -> f64 (if (f64p x) (+ (id x) 1.0) 0.0))
+
+(def opt-and ((x (? num))) -> bool (and (f64p x) (> (id x) 0.5)))
+
+(def opt-not ((x (? num))) -> f64 (if (not (f64p x)) 0.0 (* (id x) 2.0)))
+
+(def main () -> (list any)
+  (list (string-length (kind 1.5)) (kind 2) (kind nil) (opt-bump 1.5) (opt-bump nil) (opt-bump 3) (opt-or 2.5)
+        (opt-or "s") (opt-or nil) (opt-and 0.7) (opt-and 3) (opt-and nil) (opt-not 2.0) (opt-not 4)))
