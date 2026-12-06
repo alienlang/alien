@@ -11,6 +11,26 @@
 #include <xmmintrin.h>
 #endif
 
+/* The bit-identical AVX-512F / scalar contract below forbids FMA contraction regardless of the
+ * caller's -ffp-contract flag (Clang defaults to "on", GCC's GNU modes to "fast"). The per-function
+ * `#pragma STDC FP_CONTRACT OFF` only covers Clang, so pin it off for this header the way
+ * ext/ml/rt_ann_ops.h does and restore the caller's setting at its end. */
+#if defined(__clang__)
+#pragma float_control(push)
+#pragma clang fp contract(off)
+/* Clang's module-level -ffp-contract=fast (AllowFPOpFusion::Fast in SelectionDAG) overrides
+ * `contract(off)`, `#pragma STDC FP_CONTRACT OFF` and `float_control(precise, on)`, and silently
+ * fused the kernels below into FMAs, breaking the bit-identical AVX-512 / scalar contract. Strict
+ * exception semantics inhibit that fusion, so the contract holds whatever the caller passes. It also
+ * stops Clang auto-vectorizing the scalar tails of these headers (measured on this host: +9% on
+ * rt_tbe_fwd_one_bag and 2x on rt_ann_t16_raw against Clang without it, both then matching GCC,
+ * which the daemon builder prefers and whose own pragma costs nothing). */
+#pragma clang fp exceptions(strict)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 /* -------------------------------------------------------------------------
  * Open-Source Table-Batched Embedding (TBE) CPU Operations (v2)
  *
@@ -355,6 +375,38 @@ static inline uint16_t rt_f32_to_f16_sr(float f, uint32_t rand_bits) {
 }
 
 #if defined(__AVX512F__)
+/* Accumulates one weighted D % 16 != 0 TAIL vector under live-lane mask `m`.
+ * The dead lanes of a tail vector are zero padding, so `0 * psw` with an infinite per-sample weight
+ * raised FE_INVALID on lanes whose results the masked store discards, killing a daemon that traps
+ * FE_INVALID | FE_OVERFLOW with SIGFPE. Both operands are zeroed outside `m` BEFORE the hardware
+ * masked multiply, so the dead lanes compute 0 * 0 and raise nothing even where a compiler lowers a
+ * masked intrinsic to an unmasked operation plus a blend (Clang 22 does). Live lanes keep the exact
+ * non-FMA mul-then-add of the unmasked kernels. */
+static inline __m512 rt_tbe_tail_acc_w(__m512 acc, __m512 v, __m512 vw, __mmask16 m) {
+#if defined(__clang__)
+#pragma clang fp exceptions(strict)
+#endif
+    __m512 p = _mm512_maskz_mul_ps(m, _mm512_maskz_mov_ps(m, v), _mm512_maskz_mov_ps(m, vw));
+    return _mm512_mask_add_ps(acc, m, acc, p);
+}
+
+/* Dequantizes and accumulates one INT8 / INT4 tail vector under live-lane mask `m`, the same dead-lane
+ * rule as rt_tbe_tail_acc_w: an unmasked dead lane computed `0 * scale + bias`, which overflows for an
+ * extreme row bias (+-3e38 over a multi-index bag), and `* psw` turns an infinite weight into NaN.
+ * `use_w` selects the weighted form so an unweighted bag keeps its exact two-operation sequence. */
+static inline __m512 rt_tbe_tail_acc_deq(__m512 acc, __m512 qf, __m512 vs, __m512 vb,
+                                         __m512 vw, bool use_w, __mmask16 m) {
+#if defined(__clang__)
+#pragma clang fp exceptions(strict)
+#endif
+    __m512 q = _mm512_maskz_mov_ps(m, qf);
+    __m512 deq = _mm512_mask_add_ps(_mm512_setzero_ps(), m,
+                                    _mm512_maskz_mul_ps(m, q, _mm512_maskz_mov_ps(m, vs)),
+                                    _mm512_maskz_mov_ps(m, vb));
+    if (use_w) deq = _mm512_maskz_mul_ps(m, deq, _mm512_maskz_mov_ps(m, vw));
+    return _mm512_mask_add_ps(acc, m, acc, deq);
+}
+
 /* Vectorized RNE conversion from 16 f32 lanes to 16 bf16 lanes matching rt_f32_to_bf16. */
 static inline __m256i rt_avx512_f32_to_bf16_rne(__m512 vf) {
     __m512i vu = _mm512_castps_si512(vf);
@@ -817,7 +869,8 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                         acc[v] = _mm512_add_ps(acc[v], _mm512_mul_ps(_mm512_loadu_ps(src + v * 16), vw));
                     }
                     if (tail) {
-                        acc[full_vecs] = _mm512_add_ps(acc[full_vecs], _mm512_mul_ps(_mm512_maskz_loadu_ps(tmask, src + full_vecs * 16), vw));
+                        acc[full_vecs] = rt_tbe_tail_acc_w(acc[full_vecs],
+                            _mm512_maskz_loadu_ps(tmask, src + full_vecs * 16), vw, tmask);
                     }
                 }
             } else if (c->w_dtype == DT_BF16) {
@@ -831,7 +884,8 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                     if (tail) {
                         uint16_t tmp16[16] = {0};
                         memcpy(tmp16, src + full_vecs * 16, (size_t)tail * sizeof(uint16_t));
-                        acc[full_vecs] = _mm512_add_ps(acc[full_vecs], _mm512_mul_ps(rt_avx512_load_bf16_as_f32(tmp16), vw));
+                        acc[full_vecs] = rt_tbe_tail_acc_w(acc[full_vecs],
+                            rt_avx512_load_bf16_as_f32(tmp16), vw, tmask);
                     }
                 }
             } else {
@@ -845,7 +899,8 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                     if (tail) {
                         uint16_t tmp16[16] = {0};
                         memcpy(tmp16, src + full_vecs * 16, (size_t)tail * sizeof(uint16_t));
-                        acc[full_vecs] = _mm512_add_ps(acc[full_vecs], _mm512_mul_ps(rt_avx512_load_f16_as_f32(tmp16), vw));
+                        acc[full_vecs] = rt_tbe_tail_acc_w(acc[full_vecs],
+                            rt_avx512_load_f16_as_f32(tmp16), vw, tmask);
                     }
                 }
             }
@@ -1210,20 +1265,27 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
         float sum_sq = 0.0f;
         for (int k = 0; k < 16; ++k) sum_sq += lanes[k];
         float new_acc = (sum_sq == 0.0f) ? *acc_slot : (*acc_slot + sum_sq * inv_d);
+        /* Decide whether this row updates at all BEFORE touching sqrtf and lrf / denom: a row that
+         * does not update needs neither, and computing them anyway raised FE_INVALID on a negative
+         * stored accumulator (sqrtf) and FE_DIVBYZERO / FE_OVERFLOW on a zero or subnormal denom,
+         * killing an FP-trapping daemon with SIGFPE on a row it then leaves untouched. */
+        bool do_update = (sum_sq != 0.0f || wdf != 0.0f);
+        if (!do_update) {
+            __m512 vz = _mm512_setzero_ps();
+            __mmask16 nz = (unsigned)_mm512_cmp_ps_mask(g0, vz, _CMP_NEQ_UQ) |
+                           (unsigned)_mm512_cmp_ps_mask(g1, vz, _CMP_NEQ_UQ) |
+                           (unsigned)_mm512_cmp_ps_mask(g2, vz, _CMP_NEQ_UQ) |
+                           (unsigned)_mm512_cmp_ps_mask(g3, vz, _CMP_NEQ_UQ);
+            do_update = (nz != 0);
+        }
+        if (!do_update) {
+            *acc_slot = new_acc;
+            return;
+        }
         float denom = sqrtf(new_acc) + epsf;
         float step = lrf / denom;
         if (isfinite(step) && (step != 0.0f || lrf == 0.0f)) {
             *acc_slot = new_acc;
-            bool do_update = (sum_sq != 0.0f || wdf != 0.0f);
-            if (!do_update) {
-                __m512 vz = _mm512_setzero_ps();
-                __mmask16 nz = (unsigned)_mm512_cmp_ps_mask(g0, vz, _CMP_NEQ_UQ) |
-                               (unsigned)_mm512_cmp_ps_mask(g1, vz, _CMP_NEQ_UQ) |
-                               (unsigned)_mm512_cmp_ps_mask(g2, vz, _CMP_NEQ_UQ) |
-                               (unsigned)_mm512_cmp_ps_mask(g3, vz, _CMP_NEQ_UQ);
-                do_update = (nz != 0);
-            }
-            if (!do_update) return;
             if (!loaded_w) {
                 if (w_dtype == DT_F32) {
                     const float *wr = (const float *)w_base + row * 64;
@@ -2790,8 +2852,11 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
             float scale = c->q_params[2 * row];
             float bias = c->q_params[2 * row + 1];
             float w = c->psw ? c->psw[k] : 1.0f;
-            float max_prod = (c->bits == 8 ? 255.0f : 15.0f) * scale;
-            if (!isfinite(max_prod)) {
+            /* In double: the f32 product itself overflows on an extreme finite row ([-3e38, 3e38]
+             * gives scale ~2.35e36), which raises FE_OVERFLOW before the guard can route the row to
+             * the double path and kills an FP-trapping daemon. */
+            double max_prod = (c->bits == 8 ? 255.0 : 15.0) * (double)scale;
+            if (!(max_prod <= (double)FLT_MAX)) {
                 /* Cold overflow path: flush acc to dst, finish this row in double, reload acc. */
                 for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, acc[v]);
                 if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, acc[full_vecs]);
@@ -2827,8 +2892,8 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
                     uint8_t tb[16] = {0};
                     memcpy(tb, qrow + full_vecs * 16, (size_t)tail);
                     __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)tb)));
-                    __m512 deq = _mm512_add_ps(_mm512_mul_ps(qf, vs), vb);
-                    acc[full_vecs] = _mm512_add_ps(acc[full_vecs], c->psw ? _mm512_mul_ps(deq, vw) : deq);
+                    acc[full_vecs] = rt_tbe_tail_acc_deq(acc[full_vecs], qf, vs, vb, vw,
+                                                         c->psw != NULL, tmask);
                 }
             } else {
                 int v = 0;
@@ -2858,14 +2923,19 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
                     uint8_t tb[8] = {0};
                     size_t nbytes = (size_t)((tail + 1) >> 1);
                     memcpy(tb, qrow + full_vecs * 8, nbytes);
+                    /* An odd tail ends mid-byte: the high nibble of the last byte is column D, which
+                     * does not exist. A packed row supplied from outside may hold dirt there, so clear
+                     * it before the (masked) dequantize instead of multiplying it by an extreme scale. */
+                    if ((tail & 1) != 0) tb[nbytes - 1] = (uint8_t)(tb[nbytes - 1] & 0x0Fu);
                     uint64_t b8 = 0;
                     memcpy(&b8, tb, 8);
                     __m128i packed = _mm_cvtsi64_si128((long long)b8);
                     __m128i lo = _mm_and_si128(packed, mask0f);
                     __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
                     __m128i nibs = _mm_unpacklo_epi8(lo, hi);
-                    __m512 deq = _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(nibs)), vs), vb);
-                    acc[full_vecs] = _mm512_add_ps(acc[full_vecs], c->psw ? _mm512_mul_ps(deq, vw) : deq);
+                    __m512 qf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(nibs));
+                    acc[full_vecs] = rt_tbe_tail_acc_deq(acc[full_vecs], qf, vs, vb, vw,
+                                                         c->psw != NULL, tmask);
                 }
             }
         }
@@ -2897,8 +2967,10 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
 
         /* Avoid float32 overflow in q * scale before adding negative bias on extreme
          * finite rows (e.g. [-3e38, 3e38]) while keeping AVX-512 and scalar bit-identical. */
-        float max_prod = (c->bits == 8 ? 255.0f : 15.0f) * scale;
-        if (!isfinite(max_prod)) {
+        /* In double, as in the register-tiled path above: the f32 product overflows before the
+         * guard runs on an extreme finite row. */
+        double max_prod = (c->bits == 8 ? 255.0 : 15.0) * (double)scale;
+        if (!(max_prod <= (double)FLT_MAX)) {
             double sd = (double)scale, bd = (double)bias;
             if (c->bits == 8) {
                 for (; d < D; ++d) {
@@ -3380,5 +3452,11 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
     if (out_h) *out_h = rt_make_handle(slot, s->gen);
     return true;
 }
+
+#if defined(__clang__)
+#pragma float_control(pop)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 
 #endif /* ALIEN_ML_RT_TBE_OPS_H */
