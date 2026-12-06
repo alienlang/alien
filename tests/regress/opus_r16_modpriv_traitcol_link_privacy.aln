@@ -1,0 +1,51 @@
+;; regress: modes=o1,noa64
+;; Opus R16 review HIGH-3: when any unit of an `alien-link` manifest defines a macro, every unit is compiled from its
+;; cached `.xme` expansion; that expansion must carry the module privacy its `(module ...)` forms had, so private
+;; struct and trait-impl helpers stay out of the linked ELF while the exported API still links and runs.
+
+;; Runs a command and returns its combined output, requiring exit status `want` (-1 for any nonzero).
+(def- r16k-run ((cmd (list str)) (want i64)) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (txt (cat (nth 1 r) (nth 2 r))))
+    (if (if (fx< want 0) (not (fx= (car r) 0)) (fx= (car r) want))
+      txt
+      (error (cat "r16 link privacy: " (cat (str cmd) (cat ": " txt)))))))
+
+;; Requires that the linked binary does not export `name`.
+(def- r16k-private ((bin str) (name str)) -> bool !exec
+  (let ((txt (r16k-run (list bin "--call" name) -1)))
+    (if (fx>= (string-find txt "Unknown exported function" 0) 0)
+      t
+      (error (cat "r16 link privacy: " (cat name (cat " is exported: " txt)))))))
+
+;; Requires every name of `names` to stay unexported.
+(def- r16k-privs ((bin str) (names (list str))) -> bool !exec
+  (if (null names) t (let ((_p (r16k-private bin (car names)))) (r16k-privs bin (cdr names)))))
+
+;; Links a 3-unit manifest whose middle unit defines a macro, then checks the API and the private names.
+(def main () -> str (!fs !exec)
+  (let* ((d0 (r16k-run (list "/usr/bin/mktemp" "-d" "/tmp/r16_link_priv_XXXXXX") 0))
+         (dir (sub d0 0 (fx- (len d0) 1)))
+         (u0 (cat dir "/u0.aln"))
+         (u1 (cat dir "/u1.aln"))
+         (u2 (cat dir "/u2.aln"))
+         (mf (cat dir "/m.manifest"))
+         (bin (cat dir "/out.bin"))
+         (_w0 (write-file u0
+                (cat "(module secret\n  (export run Key)\n  (struct Key (k i64))\n"
+                     "  (trait (PrivT a) (pm ((x a)) -> i64))\n"
+                     "  (impl (PrivT i64) (def pm ((x i64)) -> i64 (+ x 7)))\n"
+                     "  (def- wrapped ((k i64)) -> Key (make-key (pm k)))\n"
+                     "  (def run ((k i64)) -> i64 (key-k (wrapped k))))\n")))
+         (_w1 (write-file u1 "(defmacro twice (e) (list '+ e e))\n(def helper ((n i64)) -> i64 (twice n))\n"))
+         (_w2 (write-file u2 "(import secret :as s)\n(def main () -> i64 (+ (s/run 10) (helper 1)))\n"))
+         (_wm (write-file mf (cat u0 (cat "\n" (cat u1 (cat "\n" (cat u2 "\n")))))))
+         (_lk (r16k-run (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" dir "/key")
+                              "./build/alien-link" "--compiler" "./build/alien-compiler" "--manifest" mf
+                              "--out-elf" bin "--cache-dir" (cat dir "/cache")) 0))
+         (got (r16k-run (list bin "--call" "main") 0))
+         (_ok (if (fx>= (string-find got "19" 0) 0) t (error (cat "r16 link privacy: main printed " got))))
+         (_p (r16k-privs bin (list "secret/make-key" "secret/key-k" "secret/wrapped"
+                                   "__xat_impl_secretz2fprivt_i64_pm"))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    "ok"))

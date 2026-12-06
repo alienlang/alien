@@ -846,6 +846,7 @@ func xaBeX64RtFixedArityB(rtName any) any {
 	case 114:
 		if (alEqual(rtName, "rt_b_reverse") ||
 			alEqual(rtName, "rt_b_read_file") ||
+			alEqual(rtName, "rt_b_sys_random_bytes") ||
 			alEqual(rtName, "rt_b_recv_timeout") ||
 			alEqual(rtName, "rt_b_recv_deadline") ||
 			alEqual(rtName, "rt_b_recv_mbox_raw") ||
@@ -30101,10 +30102,14 @@ func xaBeX64CompileJitFromCmod(cmod0 any, symalist any, jitvbase any) any {
 // error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 // !caps: (!jit !io !try)
 func xaBeX64JitFrontend(forms any) any {
-	uforms := xaExpandUserMacros(forms)
-	mforms := xaPrepFormsWith(
-		uforms,
-		alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) }),
+	upm := xaExpandUserMacrosPm(forms, nil, nil)
+	uforms := alHead(upm)
+	mforms := xaModLocalizeGenPrivs(
+		xaPrepFormsWith(
+			uforms,
+			alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) }),
+		),
+		alTail(upm),
 	)
 	noTc := xaCliNoTypecheckP()
 	strictTc := xaCliStrictTypesP()

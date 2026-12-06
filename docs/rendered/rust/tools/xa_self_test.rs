@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 772 fns, 0 structs | 331 effectful]
-// effects: sys-exec=117, spawn=13, io=2
+// effects: sys-exec=119, spawn=13, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1031,8 +1031,12 @@ pub fn xat_compiler_modules() -> Val {
         "xa_air_rt_w1_data_bytes",
         "xa_air_rt_w1_data_poly",
         "xa_air_rt_w1_sys",
+        "xa_air_rt_w1_sys_gc",
+        "xa_air_rt_w1_sys_gc_b",
+        "xa_air_rt_w1_sys_io",
         "xa_air_rt_w1_fd",
         "xa_air_rt_w2_sb",
+        "xa_air_rt_w2_sb_iso",
         "xa_air_rt_w2_par",
         "xa_air_rt_w2_par_lock",
         "xa_air_rt_w2_par_pool",
@@ -1056,6 +1060,19 @@ pub fn xat_compiler_modules() -> Val {
         "xa_air_ra_emit",
         "xa_be_x64",
         "xa_be_a64",
+        "xa_be_a64_asm_a",
+        "xa_be_a64_asm_b",
+        "xa_be_a64_elf",
+        "xa_be_a64_abi",
+        "xa_be_a64_isel_a",
+        "xa_be_a64_isel_b",
+        "xa_be_a64_term",
+        "xa_be_a64_api_a",
+        "xa_be_a64_api_b",
+        "xa_be_a64_prog_a",
+        "xa_be_a64_prog_b",
+        "xa_be_a64_selftest_a",
+        "xa_be_a64_selftest_b",
         "xa_be_wasm",
         "xa_be_wasm_isel",
         "xa_comp_mac",
@@ -1067,6 +1084,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_comp_o2_noalloc",
         "xa_comp_caps",
         "xa_comp_mod",
+        "xa_comp_modscope",
         "xa_acr_driver",
         "xa_acr_x64_switch",
         "xa_acr_a64_switch",
@@ -1273,6 +1291,7 @@ pub fn xat_stage0_native_only_names() -> Val {
         "sys-getcwd",
         "sys-unlink",
         "sys-exec",
+        "sys-random-bytes",
         "proc-spawn",
         "proc-write",
         "proc-read-line",
@@ -21273,7 +21292,7 @@ pub fn xat_mktemp_dir(parent: Val) -> Val {
         vec![
             "/bin/sh",
             "-c",
-            concat("PATH=/usr/bin:/bin; umask 077; d=$1; ", "if [ -n \"$d\" ]; then mkdir -p -- \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; ", "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d -- \"$d/xa_self_test.XXXXXXXX\""),
+            concat("PATH=/usr/bin:/bin; umask 077; d=$1; ", "if [ -n \"$d\" ]; then mkdir -p \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; ", "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d \"$d/xa_self_test.XXXXXXXX\""),
             "sh",
             parent
         ],
@@ -21288,11 +21307,57 @@ pub fn xat_mktemp_dir(parent: Val) -> Val {
     }
 }
 
-/// Dispatch phase index 0..23 to its runner, skipping Phase 3 if Phase 1 did not produce parity output.
+/// Run the native phase subset and mark Linux-only or otherwise unported coverage separately.
+// !caps: (!io !fs !exec)
+pub fn xat_darwin_phase(n: Val, cfg: Val, td: Val) -> Val {
+    let phase = n.to_string();
+    let label = concat("Phase ", phase, ": Linux ELF/kernel or unported fixtures");
+    append_file(xat_path_join(td, "skips.log"), concat("Darwin|", label, "\n"));
+    if (!(al_truthy(&(xat_int_in_list(n, vec![1, 6, 7, 8, 9, 17, 18, 19, 21]))))) {
+        sym("xat-skipped")
+    } else {
+        let root = xat_sl_root(cfg.get("dir"));
+        let cwd = sys_getcwd();
+        let r = sys_exec(
+            vec![
+                "/bin/sh",
+                "-c",
+                "cd \"$1\" || exit; shift; exec \"$@\"",
+                "sh",
+                root,
+                "build/alien-run",
+                "--lib-dir",
+                "lib",
+                "tests/multi_target/darwin_portable_test.aln",
+                "--",
+                phase,
+                td,
+                xat_dm_abs(cfg.get("compiler"), cwd),
+                xat_dm_abs(cfg.get("eval"), cwd),
+                xat_dm_abs(cfg.get("cli"), cwd)
+            ],
+            ""
+        );
+        if (head(tail(r)) == "") {
+            None;
+        } else {
+            print(xat_rstrip_nl(head(tail(r))));
+        }
+        if (head(r) == 0) {
+            None
+        } else {
+            concat("Darwin Phase ", phase, " failed (rc=", head(r).to_string(), "): ", nth(2, r))
+        }
+    }
+}
+
+/// Dispatch phase index 0..23, using the native Mach-O subset instead of executing Linux ELF fixtures on Darwin.
 // !caps: (!io !fs !net !exec !actors !try)
 pub fn xat_run_phase_n(n: Val, cfg: Val, td: Val, pexp: Val) -> Val {
     if (n == 0) {
         (xat_run_phase0(cfg), pexp)
+    } else if al_truthy(&(cfg.get("darwin"))) {
+        (xat_darwin_phase(n, cfg, td), pexp)
     } else if (n == 1) {
         xat_run_phase1(cfg, td)
     } else if (n == 2) {
@@ -21400,7 +21465,9 @@ pub fn xat_print_skips_loop(s: Val, idx: Val, n: Val) -> Val {
         if (bar < 0) {
             None;
         } else {
-            print(concat("  [SKIP] ", (&line[al_wrap((bar + 1))..line.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ": ", (&line[0..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */), " not found"));
+            let tool = (&line[0..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let label = (&line[al_wrap((bar + 1))..line.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            print(concat("  [SKIP] ", label, (if (tool == "Darwin") { " on Darwin" } else { concat(": ", tool, " not found") })));
         }
         xat_print_skips_loop(s, al_wrap((end + 1)), n)
     }
@@ -21430,34 +21497,11 @@ pub fn xat_run_phase_list(phases: Val, cfg: Val, td: Val, pexp: Val, npass: Val,
         if e.is_none() {
             xat_run_phase_list(tail(phases), cfg, td, pexp2, al_wrap((npass + 1)), fails, (if (xat_skip_count(td) > sk0) { al_wrap((nws + 1)) } else { nws }), nps)
         } else if al_eq(e, sym("xat-skipped")) {
-            print(concat("  [SKIP] Phase ", n.to_string(), " executed nothing (prerequisite phase did not pass)"));
+            print(concat("  [SKIP] Phase ", n.to_string(), " executed nothing"));
             xat_run_phase_list(tail(phases), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1)))
         } else {
             print(concat("  [FAIL] ", e));
             xat_run_phase_list(tail(phases), cfg, td, pexp2, npass, cons(e, fails), nws, nps)
-        }
-    }
-}
-
-/// Sequential 0..23 phase runner honoring `--only` and tracking passed, passed-with-skips, skipped, and failed phases.
-// !caps: (!io !fs !net !exec !actors !try)
-pub fn xat_run_all(n: Val, cfg: Val, td: Val, pexp: Val, npass: Val, fails: Val, nws: Val, nps: Val) -> Val {
-    if (n >= xat_total_phases()) {
-        vec![npass, reverse(fails), nws, nps]
-    } else if ((cfg.get("only") >= 0) && (!(n == cfg.get("only")))) {
-        xat_run_all(al_wrap((n + 1)), cfg, td, pexp, npass, fails, nws, nps)
-    } else {
-        let sk0 = xat_skip_count(td);
-        let (e, pe2) = xat_run_phase_n(n, cfg, td, pexp);
-        let pexp2 = (if (n == 1) { pe2 } else { pexp });
-        if e.is_none() {
-            xat_run_all(al_wrap((n + 1)), cfg, td, pexp2, al_wrap((npass + 1)), fails, (if (xat_skip_count(td) > sk0) { al_wrap((nws + 1)) } else { nws }), nps)
-        } else if al_eq(e, sym("xat-skipped")) {
-            print(concat("  [SKIP] Phase ", n.to_string(), " executed nothing (prerequisite phase did not pass)"));
-            xat_run_all(al_wrap((n + 1)), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1)))
-        } else {
-            print(concat("  [FAIL] ", e));
-            xat_run_all(al_wrap((n + 1)), cfg, td, pexp2, npass, cons(e, fails), nws, nps)
         }
     }
 }
@@ -21560,7 +21604,7 @@ pub fn xat_cleanup_and_finish_cfg(cfg: Val, td: Val, t0: Val, res: Val) -> Val {
     if (!al_truthy(&(worker_p))) {
         print(concat("=== SUMMARY: PASS=", (al_wrap((npass - nws))).to_string(), " PASS-WITH-SKIPS=", nws.to_string(), " SKIPPED-PHASES=", nps.to_string(), " FAIL=", nfail.to_string(), " SKIP=", nskip.to_string(), " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
         if (nskip > 0) {
-            print("Skipped checks (optional tool missing; NOT counted as PASS):");
+            print("Skipped checks (NOT counted as PASS):");
             xat_print_skips_loop(skips, 0, skips.len());
         }
         if (nfail > 0) {
@@ -21584,7 +21628,7 @@ pub fn xat_cleanup_and_finish_cfg(cfg: Val, td: Val, t0: Val, res: Val) -> Val {
     } else if (nfail == 0) {
         if (!al_truthy(&(worker_p))) {
             if ((nskip > 0) || (nps > 0)) {
-                print(concat("PASSED WITH ", nskip.to_string(), " SKIPPED CHECKS: ", (al_wrap((npass - nws))).to_string(), " phases fully passed, ", nws.to_string(), " passed with skipped sub-checks, ", nps.to_string(), " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) (", tot_ms.to_string(), " ms total)"));
+                print(concat("PASSED WITH ", nskip.to_string(), " SKIPPED CHECKS: ", (al_wrap((npass - nws))).to_string(), " phases fully passed, ", nws.to_string(), " passed with skipped sub-checks, ", nps.to_string(), " phases skipped entirely (see [SKIP] lines; skipped checks are NOT verified) (", tot_ms.to_string(), " ms total)"));
             } else {
                 print(concat("ALL ", npass.to_string(), " PURE-LISP ZERO-PYTHON VERIFICATION PHASES PASSED (", tot_ms.to_string(), " ms total, 0 optional-tool checks SKIPPED)!"));
             }
@@ -22078,6 +22122,7 @@ pub fn xat_main_run(t0: Val, cfg: Val) -> Val {
             if ((cfg.get("only") < 0) &&
                 cfg.get("phases").is_none() &&
                 (!al_truthy(&(worker_p))) &&
+                (!al_truthy(&(cfg.get("darwin")))) &&
                 (cfg.get("jobs") > 1)) {
                 xat_cleanup_and_finish_cfg(cfg, td, t0, xat_run_parallel_phases(cfg, td))
             } else {
@@ -22108,13 +22153,22 @@ pub fn xat_run_phases(td: Val, t0: Val, steps: Val) -> Val {
     vec![sym("let"), vec![vec![sym("td#"), td], vec![sym("t0#"), t0]], vec![sym("xat-run-phases-step"), sym("td#"), sym("t0#"), unquote_splicing(steps)]]
 }
 
-/// Directory of the running binary from the kernel (/proc/<our pid>/exe via the helper shell's PPID), "" if unknown.
-// !caps: !exec
+/// Find the executable directory via Linux procfs, else argv/PATH and bounded BSD readlink resolution.
+// !caps: (!io !exec)
 pub fn xat_self_dir() -> Val {
-    let ex = sys_exec(vec!["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "");
-    let out = xat_trim(nth(1, ex));
-    if ((nth(0, ex) == 0) && (out.len() > 1) && (al_at(out, 0) == 47)) {
-        xat_dirname(out)
+    let ex = sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            concat("xat_path=$PATH; PATH=/usr/bin:/bin; p=$(readlink \"/proc/$PPID/exe\" 2>/dev/null); xat_proc=$p; ", "if [ -z \"$p\" ]; then p=$1; case $p in */*) ;; *) p=$(PATH=$xat_path command -v \"$p\") || exit 1 ;; esac; fi; case $p in /*) ;; *) p=$PWD/$p ;; esac; ", "i=0; while [ -L \"$p\" ]; do [ \"$i\" -lt 40 ] || exit 1; q=$(readlink \"$p\") || exit 1; case $q in /*) p=$q ;; *) p=${p%/*}/$q ;; esac; i=$((i+1)); done; ", "[ -n \"$xat_proc\" ] || { [ -f \"$p\" ] && [ -x \"$p\" ] || exit 1; }; CDPATH= cd -P \"${p%/*}/.\" && pwd -P"),
+            "_",
+            head(sys_argv())
+        ],
+        ""
+    );
+    let out = xat_rstrip_nl(nth(1, ex));
+    if ((nth(0, ex) == 0) && (out.len() > 0) && (al_at(out, 0) == 47)) {
+        out
     } else {
         ""
     }
@@ -22141,7 +22195,7 @@ pub fn xat_resolve_default(cfg: Val, key: Val, dflt: Val, cand: Val) -> Val {
 }
 
 /// Resolve default tool and repo paths relative to the running executable when located inside an Alien checkout.
-// !caps: (!fs-ro !exec)
+// !caps: (!io !fs-ro !exec)
 pub fn xat_resolve_defaults(cfg: Val) -> Val {
     let sd = xat_self_dir();
     let root0 = (if (sd == "") { "" } else { xat_dirname(sd) });
@@ -22180,7 +22234,11 @@ pub fn xat_selected_has_6(cfg: Val) -> Val {
 pub fn xa_cli_main() -> Val {
     let t0 = sys_time_ns();
     let cfg0 = xat_parse_args(tail(sys_argv()));
-    let cfg = (if cfg0.get("bad-arg").is_none() { xat_resolve_defaults(cfg0) } else { cfg0 });
+    let cfg = if cfg0.get("bad-arg").is_none() {
+        map_put(xat_resolve_defaults(cfg0), "darwin", (head(tail(sys_exec(vec!["uname", "-sm"], ""))) == "Darwin arm64\n"))
+    } else {
+        cfg0
+    };
     if (!cfg.get("bad-arg").is_none()) {
         print(concat("usage error: ", cfg.get("bad-arg")));
         print(xat_usage_line());
@@ -22188,7 +22246,8 @@ pub fn xa_cli_main() -> Val {
     } else if (!cfg.get("help").is_none()) {
         print(xat_usage_line());
         0
-    } else if (cfg.get("worker").is_none() &&
+    } else if ((!al_truthy(&(cfg.get("darwin")))) &&
+        cfg.get("worker").is_none() &&
         al_truthy(&(xat_selected_has_6(cfg))) &&
         (!al_truthy(&(xat_cookie_ok())))) {
         print("[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.");

@@ -7336,7 +7336,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "sys-readdir") or
                 al_equal(nm, "sys-lstat") or
                 al_equal(nm, "sys-readlink") or
-                al_equal(nm, "sys-getcwd")):
+                al_equal(nm, "sys-getcwd") or
+                al_equal(nm, "sys-random-bytes")):
                 return "fs-ro"
             elif (al_equal(nm, "sys-mkdir") or al_equal(nm, "sys-rename") or al_equal(nm, "sys-unlink")):
                 return "fs-rw"

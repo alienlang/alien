@@ -8922,7 +8922,8 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "sys-readdir") ||
           al_equal(nm, "sys-lstat") ||
           al_equal(nm, "sys-readlink") ||
-          al_equal(nm, "sys-getcwd"))) {
+          al_equal(nm, "sys-getcwd") ||
+          al_equal(nm, "sys-random-bytes"))) {
           return "fs-ro";
         } else if ((al_equal(nm, "sys-mkdir") || al_equal(nm, "sys-rename") || al_equal(nm, "sys-unlink"))) {
           return "fs-rw";

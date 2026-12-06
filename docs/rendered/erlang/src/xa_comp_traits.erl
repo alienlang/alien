@@ -9466,7 +9466,8 @@ xa_op_required_cap(Hname0) ->
                                     (Nm =:= "sys-readdir") orelse
                                     (Nm =:= "sys-lstat") orelse
                                     (Nm =:= "sys-readlink") orelse
-                                    (Nm =:= "sys-getcwd")) of
+                                    (Nm =:= "sys-getcwd") orelse
+                                    (Nm =:= "sys-random-bytes")) of
                                     true -> "fs-ro";
                                     false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
                                         true -> "fs-rw";

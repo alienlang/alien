@@ -3499,23 +3499,26 @@ xa_air_l_rt_builtin_hi(Hn) ->
                                                         true -> [0, 0, "rt_b_sys_argv", "io"];
                                                         false -> case (Hn =:= "sys-time-ns") of
                                                             true -> [0, 0, "rt_b_sys_time_ns", "io"];
-                                                            false -> case (Hn =:= "sys-fd-read-ptr") of
-                                                                true -> [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"];
-                                                                false -> case (Hn =:= "sys-fd-read-exact-ptr") of
-                                                                    true -> [3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"];
-                                                                    false -> case (Hn =:= "sys-fd-write-ptr") of
-                                                                        true -> [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"];
-                                                                        false -> case (Hn =:= "sys-fd-read-bytes") of
-                                                                            true -> [2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"];
-                                                                            false -> case (Hn =:= "sys-fd-write-bytes") of
-                                                                                true -> [4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"];
-                                                                                false -> case (Hn =:= "write-file") of
-                                                                                    true -> [2, 2, "rt_b_write_file", "fs-rw"];
-                                                                                    false -> case (Hn =:= "write-stdout") of
-                                                                                        true -> [1, 1, "rt_b_write_stdout", "io"];
-                                                                                        false -> case (Hn =:= "xa-try") of
-                                                                                            true -> [1, 1, "rt_b_xa_try", "try"];
-                                                                                            false -> nil
+                                                            false -> case (Hn =:= "sys-random-bytes") of
+                                                                true -> [1, 1, "rt_b_sys_random_bytes", "fs-ro"];
+                                                                false -> case (Hn =:= "sys-fd-read-ptr") of
+                                                                    true -> [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"];
+                                                                    false -> case (Hn =:= "sys-fd-read-exact-ptr") of
+                                                                        true -> [3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"];
+                                                                        false -> case (Hn =:= "sys-fd-write-ptr") of
+                                                                            true -> [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"];
+                                                                            false -> case (Hn =:= "sys-fd-read-bytes") of
+                                                                                true -> [2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"];
+                                                                                false -> case (Hn =:= "sys-fd-write-bytes") of
+                                                                                    true -> [4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"];
+                                                                                    false -> case (Hn =:= "write-file") of
+                                                                                        true -> [2, 2, "rt_b_write_file", "fs-rw"];
+                                                                                        false -> case (Hn =:= "write-stdout") of
+                                                                                            true -> [1, 1, "rt_b_write_stdout", "io"];
+                                                                                            false -> case (Hn =:= "xa-try") of
+                                                                                                true -> [1, 1, "rt_b_xa_try", "try"];
+                                                                                                false -> nil
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end

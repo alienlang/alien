@@ -8907,7 +8907,8 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "sys-readdir") ||
 				alEqual(nm, "sys-lstat") ||
 				alEqual(nm, "sys-readlink") ||
-				alEqual(nm, "sys-getcwd")) {
+				alEqual(nm, "sys-getcwd") ||
+				alEqual(nm, "sys-random-bytes")) {
 				return "fs-ro"
 			} else if (alEqual(nm, "sys-mkdir") || alEqual(nm, "sys-rename") || alEqual(nm, "sys-unlink")) {
 				return "fs-rw"
