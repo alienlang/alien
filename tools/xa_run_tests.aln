@@ -1763,6 +1763,7 @@
                          "bench/peg/fixtures.aln" "bench/peg/peg_alien.aln" "bench/peg/run.aln"
                          "bench/scicomp/run.aln" "bench/scicomp/bench_scicomp.aln"
                          "bench/sparse_direct/run.aln" "bench/sparse_direct/alien_arm.aln"
+                         "bench/multigrid/run.aln" "bench/multigrid/alien_arm.aln"
                          "bench/fem/run.aln" "bench/fem/alien.aln" "bench/cfd/run.aln" "bench/cfd/alien.aln"
                          "bench/gp_bo/run.aln" "bench/gp_bo/alien.aln"
                          "bench/spectral_pde/run.aln" "bench/spectral_pde/alien.aln"
@@ -1811,6 +1812,7 @@
                         "tests/exp_spectral_pde_test.aln" "tests/exp_spectral_pde_edge_test.aln"
                         "tests/exp_cfd_ns_regress_test.aln"
                         "tests/exp_sparse_direct_test.aln" "tests/exp_sparse_direct_edge_test.aln"
+                        "tests/exp_multigrid_test.aln" "tests/exp_multigrid_edge_test.aln" "tests/exp_multigrid_review_test.aln"
                         "tests/exp_bzip2_xz_test.aln" "tests/exp_bzip2_xz_edge_test.aln" "tests/run_exp_bzip2_xz_oracle.aln"
                         "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln"
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
@@ -2156,6 +2158,7 @@
     (xrt-cmd-job "exp-peg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "peg")) env-s wd nil)
     (xrt-cmd-job "exp-scicomp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "scicomp")) env-s wd nil)
     (xrt-cmd-job "exp-sparse-direct-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sparse_direct")) env-s wd nil)
+    (xrt-cmd-job "exp-multigrid-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "multigrid")) env-s wd nil)
     (xrt-cmd-job "exp-fem-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fem")) env-s wd nil)
     (xrt-cmd-job "exp-raytrace-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raytrace")) env-s wd nil)
     (xrt-cmd-job "exp-vision-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "vision")) env-s wd nil)
