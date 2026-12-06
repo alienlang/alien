@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4391,6 +4391,41 @@ func xaAirH2lBceDenyAdd(ks any, deny any) any {
 	}
 }
 
+// True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
+func xaAirH2lVsDomByP(x any, b any, idom any, n any) any {
+	if (x == b) {
+		return true
+	} else if (n <= 0) {
+		return nil
+	} else {
+		d := xaSbGetVal(x, idom)
+		if (d == nil) {
+			return nil
+		} else {
+			return xaAirH2lVsDomByP(d, b, idom, alWrap((n - 1)))
+		}
+	}
+}
+
+// True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
+// blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
+// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+func xaAirH2lVsFwdEdgeP(ps any, d any, b any, idom any, seenD any) any {
+	if (ps == nil) {
+		return seenD
+	} else if (alHead(ps) == d) {
+		if alTruthy(seenD) {
+			return nil
+		} else {
+			return xaAirH2lVsFwdEdgeP(alTail(ps), d, b, idom, true)
+		}
+	} else if alTruthy(xaAirH2lVsDomByP(alHead(ps), b, idom, 100000)) {
+		return xaAirH2lVsFwdEdgeP(alTail(ps), d, b, idom, seenD)
+	} else {
+		return nil
+	}
+}
+
 // Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 // plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
 // `(acc obligations ends)`.
@@ -4405,7 +4440,7 @@ func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl
 		ml0 := func() any { if (base == nil) { return map[any]any{} }; return nth(1, base) }()
 		plain0 := func() any { if (base == nil) { return map[any]any{} }; return nth(2, base) }()
 		ps := func() any { if (base == nil) { return nil }; return xaSbGetVal(b, predsM) }()
-		singleP := (pairp(ps) && (alTail(ps) == nil) && (alHead(ps) == d))
+		singleP := alAnd(pairp(ps), func() any { return xaAirH2lVsFwdEdgeP(ps, d, b, idom, nil) })
 		ml1 := func() any { if alTruthy(singleP) { return xaAirH2lVsEdgeFact(d, b, blocks, subst, valtbl, alVecRef(acc, 2), ml0) }; return ml0 }()
 		mlp := xaAirH2lBceParamFacts(xaAirBlkParams(alVecRef(blocks, b)), nil, ml1)
 		ir := func() any { if (b == 0) { return alCons(mlp, obl) }; return xaAirH2lBceInduct(b, blocks, predsM, subst, valtbl, ends, deny, mlp, obl) }()
