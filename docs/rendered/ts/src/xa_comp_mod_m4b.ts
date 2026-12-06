@@ -3936,11 +3936,11 @@ export function xaCompileAirM4bElfEval(forms: unknown): unknown {
   return xaCompileAirM4bCmodElf(xaAirPrepCmodCore(forms, "all", true, null, true, null, null, null, true, tcMode, null, true, null), null);
 }
 
-/** Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary. */
+/** Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB). */
 /** @caps (!jit !io !try) */
 export function xaCompileAirM4bElf(forms: unknown): unknown {
   const packed = xaCompileAirM4bElfPacked(forms);
-  return xaChunksToHexLoop(tail(packed), null);
+  return xaChunksToHexSafe(tail(packed));
 }
 
 /**

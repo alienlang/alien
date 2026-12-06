@@ -3967,11 +3967,11 @@ pub fn xa_compile_air_m4b_elf_eval(forms: Val) -> Val {
     ), None)
 }
 
-/// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
+/// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
 // !caps: (!jit !io !try)
 pub fn xa_compile_air_m4b_elf(forms: Val) -> Val {
     let packed = xa_compile_air_m4b_elf_packed(forms);
-    xa_chunks_to_hex_loop(tail(packed), None)
+    xa_chunks_to_hex_safe(tail(packed))
 }
 
 /// Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2818,6 +2818,68 @@ pub fn xa_be_x64_try_mul_mulh(ins0: Val, ins1: Val, ctx: Val, st: Val) -> Val {
     }
 }
 
+/// Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store (type T) base off (var t))` (non-volatile only) when `t` has
+/// 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by `emit-store` address materialization).
+// local
+fn xa_be_x64_try_trunc_store(ins: Val, ins1: Val, ctx: Val, st: Val) -> Val {
+    let op0 = xa_air_inst_op(ins).to_string();
+    let op1 = xa_air_inst_op(ins1).to_string();
+    if (!((op0 == "l.trunc") && (op1 == "l.store"))) {
+        None
+    } else {
+        let d0s = xa_air_inst_dsts(ins);
+        let a0 = xa_air_inst_args(ins);
+        let a1 = xa_air_inst_args(ins1);
+        if (!(pairp(d0s) &&
+            tail(d0s).is_none() &&
+            pairp(a0) &&
+            pairp(tail(a0)) &&
+            al_eq(xa_air_v_op_tag(head(a0)), sym("imm-type")) &&
+            pairp(a1) &&
+            pairp(tail(a1)) &&
+            pairp(tail(tail(a1))) &&
+            pairp(tail(tail(tail(a1)))) &&
+            al_eq(xa_air_v_op_tag(head(a1)), sym("imm-type")))) {
+            None
+        } else {
+            let tn = xa_air_v_dst_name(head(d0s));
+            let tty = xa_air_v_op_arg1(head(a0)).to_string();
+            let src = nth(1, a0);
+            let sty = xa_air_v_op_arg1(head(a1)).to_string();
+            let base = nth(1, a1);
+            let off = nth(2, a1);
+            let val = nth(3, a1);
+            let uc = xa_be_x64_use_cnt(al_at(ctx, 8), tn);
+            let sg = if al_eq(xa_air_v_op_tag(src), sym("var")) {
+                xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(src), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)))
+            } else {
+                -1
+            };
+            if ((tty == sty) &&
+                ((tty == "i8") || (tty == "i16") || (tty == "i32")) &&
+                (sg >= 0) &&
+                (!(sg == 11)) &&
+                (uc == 1) &&
+                al_eq(xa_air_v_op_tag(val), sym("var")) &&
+                (xa_air_v_op_arg1(val) == tn) &&
+                (!(al_eq(xa_air_v_op_tag(base), sym("var")) && (xa_air_v_op_arg1(base) == tn))) &&
+                (!(al_eq(xa_air_v_op_tag(off), sym("var")) && (xa_air_v_op_arg1(off) == tn)))) {
+                xa_be_x64_emit_store(
+                    vec![head(a1), base, off, src],
+                    None,
+                    al_at(ctx, 2),
+                    al_at(ctx, 3),
+                    al_at(ctx, 4),
+                    al_at(ctx, 1),
+                    st
+                )
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 /// Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
 pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st0: Val) -> Val {
@@ -2852,6 +2914,11 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
         } else {
             None
         };
+        let ts_st = if (al_truthy(&(has_next)) && (c0 == 108) && (c2 == 116)) {
+            xa_be_x64_try_trunc_store(ins, ins1, ctx, st)
+        } else {
+            None
+        };
         if al_eq(rmw, sym("skip")) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st)
         } else if (!rmw.is_none()) {
@@ -2860,6 +2927,8 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
         } else if (!vfused.is_none()) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
+        } else if (!ts_st.is_none()) {
+            xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, ts_st)
         } else if (!lek.is_none()) {
             let zd0 = head(xa_air_inst_dsts(ins1));
             let zext_p = al_eq(lek, sym("zext"));
@@ -3303,29 +3372,199 @@ pub fn xa_be_x64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
     }
 }
 
-/// Partition the RA block order so non-entry `cold` blocks are deferred after hot blocks to improve I-cache locality.
+/// True when `blk` is a pure negative-error-code stub (`ret -k` or `jump target(-k)` with `k < 0`, either direct
+/// or via a single constant-form `l.add -k 0`), which should be deferred after hot blocks so happy paths fall through.
+// local
+fn xa_be_x64_neg_err_stub_p(blk: Val) -> Val {
+    let attrs = xa_air_blk_attrs(blk);
+    let tm = xa_air_blk_term(blk);
+    let insts = xa_air_blk_insts(blk);
+    let ni = xa_air_v_ninsts(insts);
+    if (tm.is_none() ||
+        pairp(xa_air_blk_params(blk)) ||
+        (ni > 1) ||
+        (pairp(attrs) &&
+            (al_truthy(&(xa_air_v_has_attr_p(attrs, "handler"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(attrs, "loop-header")))))) {
+        None
+    } else {
+        let cvar = if (ni == 0) {
+            None
+        } else {
+            {
+                let ins = xa_air_v_inst_at(insts, 0);
+                let ds = xa_air_inst_dsts(ins);
+                let ia = xa_air_inst_args(ins);
+                if ((xa_air_inst_op(ins).to_string() == "l.add") &&
+                    pairp(ds) &&
+                    tail(ds).is_none() &&
+                    pairp(ia) &&
+                    pairp(tail(ia)) &&
+                    tail(tail(ia)).is_none() &&
+                    al_eq(xa_air_v_op_tag(head(ia)), sym("imm-i")) &&
+                    (nth(1, ia) == vec![sym("imm-i"), 0]) &&
+                    numberp(xa_air_v_op_arg1(head(ia))) &&
+                    (!f64p(xa_air_v_op_arg1(head(ia)))) &&
+                    (xa_air_v_op_arg1(head(ia)) < 0)) {
+                    xa_air_v_dst_name(head(ds))
+                } else {
+                    sym("bad")
+                }
+            }
+        };
+        let top = xa_air_term_op(tm).to_string();
+        let args = xa_air_term_args(tm);
+        if al_eq(cvar, sym("bad")) {
+            None
+        } else {
+            let opnd = (if ((top == "ret") && pairp(args) && tail(args).is_none()) { head(args) } else { (if ((top == "jump") &&
+                pairp(args) &&
+                tail(args).is_none() &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")) &&
+                pairp(xa_air_v_op_arg2(head(args))) &&
+                tail(xa_air_v_op_arg2(head(args))).is_none()) { head(xa_air_v_op_arg2(head(args))) } else { None }) });
+            if opnd.is_none() {
+                None
+            } else if (ni == 0) {
+                if al_eq(xa_air_v_op_tag(opnd), sym("imm-i")) {
+                    {
+                        let k = xa_air_v_op_arg1(opnd);
+                        (numberp(k) && ((!f64p(k)) && (k < 0)))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                (al_eq(xa_air_v_op_tag(opnd), sym("var")) && (xa_air_v_op_arg1(opnd) == cvar))
+            }
+        }
+    }
+}
+
+/// True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
+// local
+fn xa_be_x64_base_cold_p(bid: Val, blk: Val, bjoin_m: Val) -> Val {
+    if (!(bid == 0)) {
+        al_or(
+            if pairp(xa_air_blk_attrs(blk)) {
+                xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")
+            } else {
+                None
+            },
+            || if ((!bjoin_m.is_none()) && bjoin_m.contains_key(xa_air_blk_name(blk))) {
+                true
+            } else {
+                xa_be_x64_neg_err_stub_p(blk)
+            }
+        )
+    } else {
+        None
+    }
+}
+
+/// Builds a `blk-name -> t` set of cold blocks: base cold blocks plus small non-loop blocks whose every outgoing
+/// edge targets an already-cold block (2-step fixpoint catches collapsed `len < 0` trap/error-only slow paths).
+// local
+fn xa_be_x64_cold_ord_set(blks: Val, n: i64, bjoin_m: Val) -> Val {
+    let m0 = xa_be_x64_cold_ord_seed(blks, 0, n, bjoin_m, HashMap::new());
+    let m1 = xa_be_x64_cold_ord_grow(blks, 0, n, m0, m0);
+    xa_be_x64_cold_ord_grow(blks, 0, n, m1, m1)
+}
+
+/// Seeds base cold block names into map `m`.
+// local
+fn xa_be_x64_cold_ord_seed(blks: Val, i: i64, n: i64, bjoin_m: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let blk = xa_air_v_blk_at(blks, i);
+        xa_be_x64_cold_ord_seed(blks, al_wrap((i + 1)), n, bjoin_m, if al_truthy(&(xa_be_x64_base_cold_p(i, blk, bjoin_m))) {
+            map_put(m, xa_air_blk_name(blk), true)
+        } else {
+            m
+        })
+    }
+}
+
+/// True when every `blk-ref` target of terminator `tm` (`jump` or `br`) is already in cold map `cm`.
+// local
+fn xa_be_x64_term_all_cold_p(tm: Val, cm: Val) -> Val {
+    if tm.is_none() {
+        None
+    } else {
+        let top = xa_air_term_op(tm).to_string();
+        let args = xa_air_term_args(tm);
+        if ((top == "jump") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) {
+            cm.contains_key(xa_air_v_op_arg1(head(args)))
+        } else if ((top == "br") &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            pairp(tail(tail(args))) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("blk-ref")) &&
+            al_eq(xa_air_v_op_tag(nth(2, args)), sym("blk-ref"))) {
+            (
+                cm.contains_key(xa_air_v_op_arg1(nth(1, args))) &&
+                cm.contains_key(xa_air_v_op_arg1(nth(2, args)))
+            )
+        } else {
+            None
+        }
+    }
+}
+
+/// Propagates coldness backward by one step to small non-loop blocks (`<= 4` insts) whose successors are all cold.
+// local
+fn xa_be_x64_cold_ord_grow(blks: Val, i: i64, n: i64, cm: Val, out: Val) -> Val {
+    if (i >= n) {
+        out
+    } else {
+        let blk = xa_air_v_blk_at(blks, i);
+        let bn = xa_air_blk_name(blk);
+        let attrs = xa_air_blk_attrs(blk);
+        let add = if (i > 0) {
+            if (!out.contains_key(bn)) {
+                if xa_air_blk_params(blk).is_none() {
+                    if (xa_air_v_ninsts(xa_air_blk_insts(blk)) <= 4) {
+                        if (!(pairp(attrs) &&
+                                (al_truthy(&(xa_air_v_has_attr_p(attrs, "handler"))) ||
+                                    al_truthy(&(xa_air_v_has_attr_p(attrs, "loop-header")))))) {
+                            xa_be_x64_term_all_cold_p(xa_air_blk_term(blk), cm)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_be_x64_cold_ord_grow(blks, al_wrap((i + 1)), n, cm, (if al_truthy(&(add)) { map_put(out, bn, true) } else { out }))
+    }
+}
+
+/// Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
 pub fn xa_be_x64_partition_cold_order_ex(ord: Val, blks: Val, bjoin_m: Val, hot_acc: Val, cold_acc: Val) -> Val {
+    xa_be_x64_partition_cold_loop(ord, blks, xa_be_x64_cold_ord_set(blks, xa_air_v_nblks(blks), bjoin_m), hot_acc, cold_acc)
+}
+
+/// Linear split of `ord` against precomputed cold block-name set `cm`.
+// local
+fn xa_be_x64_partition_cold_loop(ord: Val, blks: Val, cm: Val, hot_acc: Val, cold_acc: Val) -> Val {
     if ord.is_none() {
         xa_append_fast(reverse(hot_acc), reverse(cold_acc))
     } else {
         let bid = head(ord);
         let blk = xa_air_v_blk_at(blks, bid);
-        let cold_p = if (!(bid == 0)) {
-            al_or(
-                if pairp(xa_air_blk_attrs(blk)) {
-                    xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")
-                } else {
-                    None
-                },
-                || ((!bjoin_m.is_none()) && bjoin_m.contains_key(xa_air_blk_name(blk)))
-            )
+        if cm.contains_key(xa_air_blk_name(blk)) {
+            xa_be_x64_partition_cold_loop(tail(ord), blks, cm, hot_acc, cons(bid, cold_acc))
         } else {
-            None
-        };
-        if al_truthy(&(cold_p)) {
-            xa_be_x64_partition_cold_order_ex(tail(ord), blks, bjoin_m, hot_acc, cons(bid, cold_acc))
-        } else {
-            xa_be_x64_partition_cold_order_ex(tail(ord), blks, bjoin_m, cons(bid, hot_acc), cold_acc)
+            xa_be_x64_partition_cold_loop(tail(ord), blks, cm, cons(bid, hot_acc), cold_acc)
         }
     }
 }

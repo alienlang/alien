@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2761,6 +2761,64 @@ def xa_be_x64_try_mul_mulh(ins0, ins1, ctx, st):
                     mul_op = (63 if al_equal((op1 if al_truthy(fwd_p) else op0), "l.umulh") else 64)
                     return xa_be_x64_emit_mul_wide(mul_op, x0, y0, lo_xloc, hi_xloc, loc_map, vmap, fr, data_map, st)
 
+# Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store (type T) base off (var t))` (non-volatile only) when `t` has
+# 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by `emit-store` address materialization).
+# local
+def xa_be_x64_try_trunc_store(ins, ins1, ctx, st):
+    op0 = str(xa_air_inst_op(ins))
+    op1 = str(xa_air_inst_op(ins1))
+    if (not (al_equal(op0, "l.trunc") and al_equal(op1, "l.store"))):
+        return None
+    else:
+        d0s = xa_air_inst_dsts(ins)
+        a0 = xa_air_inst_args(ins)
+        a1 = xa_air_inst_args(ins1)
+        if (not (pairp(d0s) and
+            (tail(d0s) is None) and
+            pairp(a0) and
+            pairp(tail(a0)) and
+            al_eq(xa_air_v_op_tag(head(a0)), sym("imm-type")) and
+            pairp(a1) and
+            pairp(tail(a1)) and
+            pairp(tail(tail(a1))) and
+            pairp(tail(tail(tail(a1)))) and
+            al_eq(xa_air_v_op_tag(head(a1)), sym("imm-type")))):
+            return None
+        else:
+            tn = xa_air_v_dst_name(head(d0s))
+            tty = str(xa_air_v_op_arg1(head(a0)))
+            src = nth(1, a0)
+            sty = str(xa_air_v_op_arg1(head(a1)))
+            base = nth(1, a1)
+            off = nth(2, a1)
+            val = nth(3, a1)
+            uc = xa_be_x64_use_cnt(al_at(ctx, 8), tn)
+            sg = (
+                xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(src), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)))
+                if al_eq(xa_air_v_op_tag(src), sym("var"))
+                else -1
+            )
+            if (al_equal(tty, sty) and
+                (al_equal(tty, "i8") or al_equal(tty, "i16") or al_equal(tty, "i32")) and
+                (sg >= 0) and
+                (not al_num_eq(sg, 11)) and
+                al_num_eq(uc, 1) and
+                al_eq(xa_air_v_op_tag(val), sym("var")) and
+                al_equal(xa_air_v_op_arg1(val), tn) and
+                (not (al_eq(xa_air_v_op_tag(base), sym("var")) and al_equal(xa_air_v_op_arg1(base), tn))) and
+                (not (al_eq(xa_air_v_op_tag(off), sym("var")) and al_equal(xa_air_v_op_arg1(off), tn)))):
+                return xa_be_x64_emit_store(
+                    [head(a1), base, off, src],
+                    None,
+                    al_at(ctx, 2),
+                    al_at(ctx, 3),
+                    al_at(ctx, 4),
+                    al_at(ctx, 1),
+                    st
+                )
+            else:
+                return None
+
 # Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 # Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
 def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
@@ -2795,6 +2853,11 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 108))
             else None
         )
+        ts_st = (
+            xa_be_x64_try_trunc_store(ins, ins1, ctx, st)
+            if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 116))
+            else None
+        )
         if al_eq(rmw, sym("skip")):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st)
         elif (not (rmw is None)):
@@ -2803,6 +2866,8 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
         elif (not (vfused is None)):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
+        elif (not (ts_st is None)):
+            return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, ts_st)
         elif (not (lek is None)):
             zd0 = head(xa_air_inst_dsts(ins1))
             zext_p = al_eq(lek, sym("zext"))
@@ -3210,25 +3275,185 @@ def xa_be_x64_lower_blks_loop(ord, air_fn, ctx, st):
         st3 = (xa_be_x64_lower_fused_wr_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 3) else (xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 2) else (xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 1) else xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2))))
         return xa_be_x64_lower_blks_loop(tail(ord), air_fn, ctx, st3)
 
-# Partition the RA block order so non-entry `cold` blocks are deferred after hot blocks to improve I-cache locality.
+# True when `blk` is a pure negative-error-code stub (`ret -k` or `jump target(-k)` with `k < 0`, either direct
+# or via a single constant-form `l.add -k 0`), which should be deferred after hot blocks so happy paths fall through.
+# local
+def xa_be_x64_neg_err_stub_p(blk):
+    attrs = xa_air_blk_attrs(blk)
+    tm = xa_air_blk_term(blk)
+    insts = xa_air_blk_insts(blk)
+    ni = xa_air_v_ninsts(insts)
+    if ((tm is None) or
+        pairp(xa_air_blk_params(blk)) or
+        (ni > 1) or
+        (pairp(attrs) and
+            (al_truthy(xa_air_v_has_attr_p(attrs, "handler")) or
+                al_truthy(xa_air_v_has_attr_p(attrs, "loop-header"))))):
+        return None
+    else:
+        cvar = (
+            None
+            if al_num_eq(ni, 0)
+            else (
+                lambda ins:
+                    (
+                        lambda ds:
+                            (
+                                lambda ia:
+                                    (
+                                        xa_air_v_dst_name(head(ds))
+                                        if (al_equal(str(xa_air_inst_op(ins)), "l.add") and
+                                            pairp(ds) and
+                                            (tail(ds) is None) and
+                                            pairp(ia) and
+                                            pairp(tail(ia)) and
+                                            (tail(tail(ia)) is None) and
+                                            al_eq(xa_air_v_op_tag(head(ia)), sym("imm-i")) and
+                                            al_equal(nth(1, ia), [sym("imm-i"), 0]) and
+                                            numberp(xa_air_v_op_arg1(head(ia))) and
+                                            (not f64p(xa_air_v_op_arg1(head(ia)))) and
+                                            (xa_air_v_op_arg1(head(ia)) < 0))
+                                        else sym("bad")
+                                    )
+                            )(xa_air_inst_args(ins))
+                    )(xa_air_inst_dsts(ins))
+            )(xa_air_v_inst_at(insts, 0))
+        )
+        top = str(xa_air_term_op(tm))
+        args = xa_air_term_args(tm)
+        if al_eq(cvar, sym("bad")):
+            return None
+        else:
+            opnd = (head(args) if (al_equal(top, "ret") and pairp(args) and (tail(args) is None)) else (head(xa_air_v_op_arg2(head(args))) if (al_equal(top, "jump") and
+                pairp(args) and
+                (tail(args) is None) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")) and
+                pairp(xa_air_v_op_arg2(head(args))) and
+                (tail(xa_air_v_op_arg2(head(args))) is None)) else None))
+            if (opnd is None):
+                return None
+            elif al_num_eq(ni, 0):
+                return (
+                    (
+                        lambda k:
+                            (numberp(k) and (al_bool((not f64p(k))) and al_bool((k < 0))))
+                    )(xa_air_v_op_arg1(opnd))
+                    if al_eq(xa_air_v_op_tag(opnd), sym("imm-i"))
+                    else None
+                )
+            else:
+                return (al_eq(xa_air_v_op_tag(opnd), sym("var")) and al_equal(xa_air_v_op_arg1(opnd), cvar))
+
+# True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
+# local
+def xa_be_x64_base_cold_p(bid, blk, bjoin_m):
+    return (
+        al_or(
+            (xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold") if pairp(xa_air_blk_attrs(blk)) else None),
+            lambda: (
+                True
+                if ((not (bjoin_m is None)) and (xa_air_blk_name(blk) in bjoin_m))
+                else xa_be_x64_neg_err_stub_p(blk)
+            )
+        )
+        if (not al_num_eq(bid, 0))
+        else None
+    )
+
+# Builds a `blk-name -> t` set of cold blocks: base cold blocks plus small non-loop blocks whose every outgoing
+# edge targets an already-cold block (2-step fixpoint catches collapsed `len < 0` trap/error-only slow paths).
+# local
+def xa_be_x64_cold_ord_set(blks, n: int, bjoin_m):
+    m0 = xa_be_x64_cold_ord_seed(blks, 0, n, bjoin_m, {})
+    m1 = xa_be_x64_cold_ord_grow(blks, 0, n, m0, m0)
+    return xa_be_x64_cold_ord_grow(blks, 0, n, m1, m1)
+
+# Seeds base cold block names into map `m`.
+# local
+def xa_be_x64_cold_ord_seed(blks, i: int, n: int, bjoin_m, m):
+    if (i >= n):
+        return m
+    else:
+        blk = xa_air_v_blk_at(blks, i)
+        return xa_be_x64_cold_ord_seed(blks, al_wrap((i + 1)), n, bjoin_m, (
+            map_put(m, xa_air_blk_name(blk), True)
+            if al_truthy(xa_be_x64_base_cold_p(i, blk, bjoin_m))
+            else m
+        ))
+
+# True when every `blk-ref` target of terminator `tm` (`jump` or `br`) is already in cold map `cm`.
+# local
+def xa_be_x64_term_all_cold_p(tm, cm):
+    if (tm is None):
+        return None
+    else:
+        top = str(xa_air_term_op(tm))
+        args = xa_air_term_args(tm)
+        if (al_equal(top, "jump") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))):
+            return al_bool((xa_air_v_op_arg1(head(args)) in cm))
+        elif (al_equal(top, "br") and
+            pairp(args) and
+            pairp(tail(args)) and
+            pairp(tail(tail(args))) and
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("blk-ref")) and
+            al_eq(xa_air_v_op_tag(nth(2, args)), sym("blk-ref"))):
+            return (
+                al_bool((xa_air_v_op_arg1(nth(1, args)) in cm)) and
+                al_bool((xa_air_v_op_arg1(nth(2, args)) in cm))
+            )
+        else:
+            return None
+
+# Propagates coldness backward by one step to small non-loop blocks (`<= 4` insts) whose successors are all cold.
+# local
+def xa_be_x64_cold_ord_grow(blks, i: int, n: int, cm, out):
+    if (i >= n):
+        return out
+    else:
+        blk = xa_air_v_blk_at(blks, i)
+        bn = xa_air_blk_name(blk)
+        attrs = xa_air_blk_attrs(blk)
+        add = (
+            (
+                (
+                    (
+                        (
+                            xa_be_x64_term_all_cold_p(xa_air_blk_term(blk), cm)
+                            if (not (pairp(attrs) and
+                                (al_truthy(xa_air_v_has_attr_p(attrs, "handler")) or
+                                    al_truthy(xa_air_v_has_attr_p(attrs, "loop-header")))))
+                            else None
+                        )
+                        if (xa_air_v_ninsts(xa_air_blk_insts(blk)) <= 4)
+                        else None
+                    )
+                    if (xa_air_blk_params(blk) is None)
+                    else None
+                )
+                if (not (bn in out))
+                else None
+            )
+            if (i > 0)
+            else None
+        )
+        return xa_be_x64_cold_ord_grow(blks, al_wrap((i + 1)), n, cm, (map_put(out, bn, True) if al_truthy(add) else out))
+
+# Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
 def xa_be_x64_partition_cold_order_ex(ord, blks, bjoin_m, hot_acc, cold_acc):
+    return xa_be_x64_partition_cold_loop(ord, blks, xa_be_x64_cold_ord_set(blks, xa_air_v_nblks(blks), bjoin_m), hot_acc, cold_acc)
+
+# Linear split of `ord` against precomputed cold block-name set `cm`.
+# local
+def xa_be_x64_partition_cold_loop(ord, blks, cm, hot_acc, cold_acc):
     if (ord is None):
         return xa_append_fast(reverse(hot_acc), reverse(cold_acc))
     else:
         bid = head(ord)
         blk = xa_air_v_blk_at(blks, bid)
-        cold_p = (
-            al_or(
-                (xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold") if pairp(xa_air_blk_attrs(blk)) else None),
-                lambda: (al_bool((not (bjoin_m is None))) and al_bool((xa_air_blk_name(blk) in bjoin_m)))
-            )
-            if (not al_num_eq(bid, 0))
-            else None
-        )
-        if al_truthy(cold_p):
-            return xa_be_x64_partition_cold_order_ex(tail(ord), blks, bjoin_m, hot_acc, cons(bid, cold_acc))
+        if (xa_air_blk_name(blk) in cm):
+            return xa_be_x64_partition_cold_loop(tail(ord), blks, cm, hot_acc, cons(bid, cold_acc))
         else:
-            return xa_be_x64_partition_cold_order_ex(tail(ord), blks, bjoin_m, cons(bid, hot_acc), cold_acc)
+            return xa_be_x64_partition_cold_loop(tail(ord), blks, cm, cons(bid, hot_acc), cold_acc)
 
 # Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 def xa_be_x64_partition_cold_order(ord, blks, hot_acc, cold_acc):

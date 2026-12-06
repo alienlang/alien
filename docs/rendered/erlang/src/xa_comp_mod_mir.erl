@@ -1364,11 +1364,11 @@ xa_compile_air_a64_to_elf_packed(Forms) ->
 xa_compile_air_a64_to_elf_o2(Forms) ->
     xa_compile_air_a64_to_elf_full(Forms, "all", true, true, true).
 
-%% Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
+%% Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex (string or chunk list).
 % !caps: (!jit !io !try)
 xa_compile_air_a64_to_elf(Forms) ->
     Packed = xa_compile_air_a64_to_elf_packed(Forms),
-    xa_chunks_to_hex_loop(al_cdr(Packed), nil).
+    xa_chunks_to_hex_safe(al_cdr(Packed)).
 
 %% Emit an 8-byte-aligned tagged static heap string object (header tag 16) for M4b runtime diagnostic messages.
 xa_air_m4b_data_tstr(Lbl, Sval, Acc) ->

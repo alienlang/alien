@@ -2147,6 +2147,18 @@
     (xa-join-rev acc)
     (xa-chunks-to-hex-loop (cdr xs) (cons (xa-chunk-to-hex (car xs)) acc))))
 
+;; Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
+;; within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
+(def xa-chunks-to-hex-safe-loop ((xs list) (tot i64) (acc xa-ir-str-list))
+  (if (null xs)
+    (if (<= tot 67108864) (xa-join-rev acc) (reverse acc))
+    (let ((h (xa-chunk-to-hex (car xs))))
+      (xa-chunks-to-hex-safe-loop (cdr xs) (+ tot (len h)) (cons h acc)))))
+
+;; Convert packed ELF chunks to one hex string (<= 32 MiB ELF) or a list of hex chunk strings (> 32 MiB ELF).
+(def xa-chunks-to-hex-safe ((xs list))
+  (xa-chunks-to-hex-safe-loop xs 0 nil))
+
 ;; Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.
 (def xa-obj-unpack-pk (val cnt acc)
   (if (fx<= cnt 0)

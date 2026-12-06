@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 239 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2865,6 +2865,22 @@ def xa_chunks_to_hex_loop(xs: list[Any], acc: XaIrStrList) -> str:
         return xa_join_rev(acc)
     else:
         return xa_chunks_to_hex_loop(tail(xs), cons(xa_chunk_to_hex(head(xs)), acc))
+
+# Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
+# within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
+def xa_chunks_to_hex_safe_loop(xs: list[Any], tot: int, acc: XaIrStrList):
+    if (xs is None):
+        if (tot <= 67108864):
+            return xa_join_rev(acc)
+        else:
+            return reverse(acc)
+    else:
+        h = xa_chunk_to_hex(head(xs))
+        return xa_chunks_to_hex_safe_loop(tail(xs), (tot + al_len(h)), cons(h, acc))
+
+# Convert packed ELF chunks to one hex string (<= 32 MiB ELF) or a list of hex chunk strings (> 32 MiB ELF).
+def xa_chunks_to_hex_safe(xs: list[Any]):
+    return xa_chunks_to_hex_safe_loop(xs, 0, None)
 
 # Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.
 def xa_obj_unpack_pk(val, cnt, acc):

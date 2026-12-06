@@ -317,10 +317,10 @@ func xaAirOptLOpConstI64(opnd any, ci64M any) any {
 	}
 }
 
-// Constant-folds AIR-L binary i64 arithmetic/bitwise/shift ops when inputs and results fit in 61-bit fixnums.
+// Constant-folds AIR-L binary i64 arithmetic/bitwise/shift ops (61-bit fast path + full 64-bit bitwise/shift).
 func xaAirOptLEvalBin(opstr any, a any, b any) any {
 	if (!(alTruthy(xaAirLFixnumFits(a)) && alTruthy(xaAirLFixnumFits(b)))) {
-		return nil
+		return xaAirOptLEvalBin64(opstr, a, b)
 	} else if alEqual(opstr, "l.add") {
 		r := (a + b)
 		if alTruthy(xaAirLFixnumFits(r)) {
@@ -349,12 +349,12 @@ func xaAirOptLEvalBin(opstr any, a any, b any) any {
 	} else if alEqual(opstr, "l.xor") {
 		return alCons(true, (a ^ b))
 	} else if alEqual(opstr, "l.sar") {
-		return alCons(true, alShr(a, b))
+		return alCons(true, alShr(a, (b & 63)))
 	} else if alEqual(opstr, "l.shr") {
 		if (a >= 0) {
-			return alCons(true, alShr(a, b))
+			return alCons(true, alShr(a, (b & 63)))
 		} else {
-			return nil
+			return xaAirOptLEvalBin64(opstr, a, b)
 		}
 	} else if alEqual(opstr, "l.shl") {
 		s := (b & 63)
@@ -363,13 +363,13 @@ func xaAirOptLEvalBin(opstr any, a any, b any) any {
 		} else if (a == 0) {
 			return alCons(true, 0)
 		} else if (s > 60) {
-			return nil
+			return xaAirOptLEvalBin64(opstr, a, b)
 		} else {
 			r := (a * xaAirOptPow2Val(s, 1))
 			if alTruthy(xaAirLFixnumFits(r)) {
 				return alCons(true, r)
 			} else {
-				return nil
+				return xaAirOptLEvalBin64(opstr, a, b)
 			}
 		}
 	} else {
@@ -1763,6 +1763,29 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 					allocM,
 					fstore1,
 				)
+			} else if (alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
+				pairp(args) &&
+				(alEqual(opstr, "l.ctz") || alEqual(opstr, "l.not"))) {
+				return xaAirOptLSrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					blocks,
+					tag0M,
+					ci64M,
+					cb1M,
+					notB1M,
+					alPut(defM, d0, []any{
+						func() any { if alEqual(opstr, "l.ctz") { return alSym("ctz") }; return alSym("not") }(),
+						nth(0, args),
+					}),
+					subst,
+					ext1,
+					tmpId,
+					accKeep,
+					nchgKeep,
+				)
 			} else {
 				return xaAirOptLSrInsts(
 					insts,
@@ -2525,7 +2548,7 @@ func xaAirOptLSrBinopFacts(insts []any, i int64, n int64, valtbl any, blocks any
 			alEqual(alStr(xaAirVOpType(a0, valtbl)), "i64")) {
 			return alPut(defM, d0, []any{alSym("add-imm"), a0, (0 - alTail(cb))})
 		} else {
-			return defM
+			return xaAirOptLSrRecordBitDef(defM, d0, opstr, a0, a1, ca, cb, valtbl)
 		}
 	}()
 	isF61 := func() any {
@@ -2728,6 +2751,123 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 			ext1,
 			tmpId,
 			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+			true,
+		)
+	} else if (!(xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M) == nil)) {
+		br := xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M)
+		bk := alHead(br)
+		bx := nth(1, br)
+		bv := nth(2, br)
+		if alEq(bk, alSym("const")) {
+			nins := xaAirMkInst(
+				dsts,
+				"l.add",
+				[]any{[]any{alSym("imm-i"), bv}, []any{alSym("imm-i"), 0}},
+				facts,
+				isrc,
+				attrs,
+			)
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				func() any { if (alMod(bv, 8) == 0) { return alPut(tag0M, d0, true) }; return tag0M }(),
+				alPut(ci64M, d0, bv),
+				cb1M,
+				notB1M,
+				defM,
+				alPut(subst, d0, []any{alSym("imm-i"), bv}),
+				[]any{
+					func() any { if alTruthy(xaAirLFixnumFits(bv)) { return alPut(fit61M, d0, true) }; return fit61M }(),
+					allocM,
+					fstore1,
+				},
+				tmpId,
+				xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+				true,
+			)
+		} else if alEq(bk, alSym("copy")) {
+			cr := xaAirOptLCopyToOp(d0, bx, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst)
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				nth(1, cr),
+				nth(2, cr),
+				cb1M,
+				notB1M,
+				nth(3, cr),
+				nth(0, cr),
+				[]any{nth(4, cr), allocM, fstore1},
+				tmpId,
+				xaAirOptLSrAcc(insts, i, ins, acc, chg, true),
+				true,
+			)
+		} else {
+			nins := xaAirMkInst(dsts, opstr, []any{bx, []any{alSym("imm-i"), bv}}, facts, isrc, attrs)
+			ndef := xaAirOptLSrRecordBitDef(
+				defM,
+				d0,
+				opstr,
+				bx,
+				[]any{alSym("imm-i"), bv},
+				nil,
+				alCons(true, bv),
+				valtbl,
+			)
+			nt0 := func() any { if ((alEqual(opstr, "l.shl") && (bv >= 3)) || (alEqual(opstr, "l.and") && (alMod(bv, 8) == 0))) { return alPut(tag0M, d0, true) }; return tag0M }()
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				nt0,
+				ci64M,
+				cb1M,
+				notB1M,
+				ndef,
+				subst,
+				ext1,
+				tmpId,
+				xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+				true,
+			)
+		}
+	} else if (!(xaAirOptLMatchCtzBit(opstr, a0, a1, defM, valtbl) == nil)) {
+		cm := xaAirOptLMatchCtzBit(opstr, a0, a1, defM, valtbl)
+		wOp := alTail(cm)
+		tr := xaAirOptFreshVar("_sr_bt_", tmpId, valtbl)
+		tv := alHead(tr)
+		i1 := xaAirMkInst(
+			[]any{[]any{tv, "i64"}},
+			func() any { if alEq(alHead(cm), alSym("set-low0")) { return "l.add" }; return "l.sub" }(),
+			[]any{wOp, []any{alSym("imm-i"), 1}},
+			nil,
+			isrc,
+			nil,
+		)
+		i2 := xaAirMkInst(dsts, opstr, []any{wOp, []any{alSym("var"), tv}}, facts, isrc, attrs)
+		acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
+		return xaAirOptLSrInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			defM,
+			subst,
+			ext1,
+			alTail(tr),
+			alCons(i2, alCons(i1, acc0)),
 			true,
 		)
 	} else {
