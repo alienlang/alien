@@ -1,6 +1,6 @@
 # Pure WebAssembly interpreter benchmark
 
-Run from the repository root after building the native tools. This Linux suite measures Alien `exp.wasm` against the same Wasm32 bytes in Node/V8 and, optionally, wazero's compiler engine. An independent C reference verifies the checksum of every timed sample. No network RPC is involved: `cold-rpc` models validating, instantiating and calling one tiny module in a new process; `reused-rpc` calls the same export 5,000 times on one instance. Native C does not compile or instantiate Wasm and is included as a lower bound, not an equivalent cold compile.
+Run from the repository root after building the native tools. This Linux suite measures Alien `exp.wasm` against the same Wasm32 bytes in Node/V8 and, optionally, wazero's compiler engine. An independent C reference verifies the checksum of every timed sample, including the native Rust arm when `rustc` is installed. No network RPC is involved: `cold-rpc` models validating, instantiating and calling one tiny module in a new process; `reused-rpc` calls the same export 5,000 times on one instance. Native C and Rust do not compile or instantiate Wasm and are included as lower bounds, not equivalent cold compiles.
 
 | Workload | Work per process |
 | --- | --- |

@@ -2345,7 +2345,8 @@ func xalPackPhdrAlign(flags int64, off int64, vaddr int64, filesz int64, memsz i
 	)
 }
 
-// Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
+// Register packed definitions into the symbol map, preserving wire order and offset diagnostics; a COMDAT template
+// instance keeps its first definition (`xal-check-dup-syms` already verified every duplicate agrees).
 func xalRegDefsLoop(defsBin string, pos int64, n int64, baseVa int64, secLen int64, objId string, kind string, symVa XalIntmap) []any {
 	if (pos >= n) {
 		return []any{symVa, nil}
@@ -2374,7 +2375,7 @@ func xalRegDefsLoop(defsBin string, pos int64, n int64, baseVa int64, secLen int
 					secLen,
 					objId,
 					kind,
-					alPut(symVa, sym, alWrap((baseVa + defOff))),
+					func() any { if (alTruthy(xalComdatSymP(sym)) && alHas(symVa, sym)) { return symVa }; return alPut(symVa, sym, alWrap((baseVa + defOff))) }(),
 				)
 			}
 		}
@@ -3297,7 +3298,8 @@ func xalHasXcloSym(syms XalStrlist) bool {
 	}
 }
 
-// Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map!
+// Scan xclo-defs-bin in forward object order (last-defun-wins, except first-wins for a COMDAT template instance),
+// inserting ONLY syms needed in need-map!
 func xalScanXcloDefsLoop(xbin string, pos int64, n int64, cva int64, cdataLen int64, needMap XalStrset, symVa XalIntmap) XalIntmap {
 	if (pos >= n) {
 		return symVa
@@ -3309,7 +3311,7 @@ func xalScanXcloDefsLoop(xbin string, pos int64, n int64, cva int64, cdataLen in
 		s1 := alWrap((s0 + slen))
 		if ((off < 0) || (alWrap((off + 16)) > cdataLen)) {
 			panic("xclo def offset out of range")
-		} else if alTruthy(alGet(needMap, sym)) {
+		} else if (alTruthy(alGet(needMap, sym)) && (!(alTruthy(xalComdatSymP(sym)) && alHas(symVa, sym)))) {
 			return xalScanXcloDefsLoop(xbin, s1, n, cva, cdataLen, needMap, alPut(symVa, sym, alWrap((cva + off))))
 		} else {
 			return xalScanXcloDefsLoop(xbin, s1, n, cva, cdataLen, needMap, symVa)
@@ -4418,9 +4420,11 @@ func xalParseRelSym(sym string) any {
 }
 
 // Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
-func xalCheckOneUniq(kind AlSym, fn string, oi int64, objUchk XalIntmap, allUexp XalOwnermaskmap) any {
+func xalCheckOneUniq(kind AlSym, fn string, oi int64, objUchk XalIntmap, allUexp XalOwnermaskmap, ownUexp XalIntmap) any {
 	exp := alGet(allUexp, fn)
 	if (exp == nil) {
+		return nil
+	} else if ((stringFind(fn, "__xat_", 0) >= 0) && alHas(ownUexp, fn) && (!(alEq(kind, alSym("clo"))))) {
 		return nil
 	} else if alEq(kind, alSym("clo")) {
 		return alCat("Link error: !unique function ", fn, " cannot escape as closure across .xao2")
@@ -4438,27 +4442,27 @@ func xalCheckOneUniq(kind AlSym, fn string, oi int64, objUchk XalIntmap, allUexp
 }
 
 // Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
-func xalCheckObjUniqRels(rbin string, pos int64, n int64, oi int64, objUchk XalIntmap, allUexp XalOwnermaskmap) any {
+func xalCheckObjUniqRels(rbin string, pos int64, n int64, oi int64, objUchk XalIntmap, allUexp XalOwnermaskmap, ownUexp XalIntmap) any {
 	if (pos >= n) {
 		return nil
 	} else {
 		sym, npos := xalReadStrAt(rbin, pos)
 		parsed := xalParseRelSym(sym)
 		if (parsed == nil) {
-			return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp)
+			return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp, ownUexp)
 		} else {
 			kind := alAt(parsed, 0)
 			raw := alAt(parsed, 1)
 			alt := alAt(parsed, 2)
-			e1 := xalCheckOneUniq(kind, raw, oi, objUchk, allUexp)
+			e1 := xalCheckOneUniq(kind, raw, oi, objUchk, allUexp, ownUexp)
 			if alTruthy(e1) {
 				return e1
 			} else {
-				e2 := func() any { if alTruthy(alt) { return xalCheckOneUniq(kind, alt, oi, objUchk, allUexp) }; return nil }()
+				e2 := func() any { if alTruthy(alt) { return xalCheckOneUniq(kind, alt, oi, objUchk, allUexp, ownUexp) }; return nil }()
 				if alTruthy(e2) {
 					return e2
 				} else {
-					return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp)
+					return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp, ownUexp)
 				}
 			}
 		}
@@ -4479,7 +4483,7 @@ func xalVerifyUniqLinksLoop(iobjs []XalIdxobjpair, allUexp XalOwnermaskmap) any 
 			return xalVerifyUniqLinksLoop(alTail(iobjs), allUexp)
 		} else {
 			objUchk := xalUnpackU64Map(alAt(obj, 17))
-			err := xalCheckObjUniqRels(rbin, 0, rlen, oi, objUchk, allUexp)
+			err := xalCheckObjUniqRels(rbin, 0, rlen, oi, objUchk, allUexp, xalUnpackU64Map(alAt(obj, 16)))
 			if alTruthy(err) {
 				return err
 			} else {
@@ -4525,12 +4529,14 @@ func xalCollectCapInfo(iobjs []XalIdxobjpair, allCexp XalUniqownermaskmap, anyEe
 // direct call (the callee flags any escape of it), so it needs neither EFF_ESCAPE nor !dyn, exactly as in a
 // whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
 // escape and fails closed.
-func xalCheckOneCap(kind AlSym, fn string, oi int64, objEe bool, objCchk XalIntmap, allCexp XalOwnermaskmap) any {
+func xalCheckOneCap(kind AlSym, fn string, oi int64, objEe bool, objCchk XalIntmap, allCexp XalOwnermaskmap, ownCexp XalIntmap) any {
 	exp := alGet(allCexp, fn)
 	raw := alGet(objCchk, fn)
 	if ((!(raw == nil)) && (!alTruthy(xalCchkMaskValidP(raw)))) {
 		return alCat("Link error: invalid CAP_CHECKED mask for ", fn)
 	} else if ((exp == nil) || (alHead(exp) == oi)) {
+		return nil
+	} else if ((stringFind(fn, "__xat_", 0) >= 0) && alHas(ownCexp, fn)) {
 		return nil
 	} else {
 		cmask := alTail(exp)
@@ -4546,27 +4552,27 @@ func xalCheckOneCap(kind AlSym, fn string, oi int64, objEe bool, objCchk XalIntm
 }
 
 // Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
-func xalCheckObjCapRels(rbin string, pos int64, n int64, oi int64, objEe bool, objCchk XalIntmap, allCexp XalOwnermaskmap) any {
+func xalCheckObjCapRels(rbin string, pos int64, n int64, oi int64, objEe bool, objCchk XalIntmap, allCexp XalOwnermaskmap, ownCexp XalIntmap) any {
 	if (pos >= n) {
 		return nil
 	} else {
 		sym, npos := xalReadStrAt(rbin, pos)
 		parsed := xalParseRelSym(sym)
 		if (parsed == nil) {
-			return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp)
+			return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp, ownCexp)
 		} else {
 			kind := alAt(parsed, 0)
 			raw := alAt(parsed, 1)
 			alt := alAt(parsed, 2)
-			e1 := xalCheckOneCap(kind, raw, oi, objEe, objCchk, allCexp)
+			e1 := xalCheckOneCap(kind, raw, oi, objEe, objCchk, allCexp, ownCexp)
 			if alTruthy(e1) {
 				return e1
 			} else {
-				e2 := func() any { if alTruthy(alt) { return xalCheckOneCap(kind, alt, oi, objEe, objCchk, allCexp) }; return nil }()
+				e2 := func() any { if alTruthy(alt) { return xalCheckOneCap(kind, alt, oi, objEe, objCchk, allCexp, ownCexp) }; return nil }()
 				if alTruthy(e2) {
 					return e2
 				} else {
-					return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp)
+					return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp, ownCexp)
 				}
 			}
 		}
@@ -4588,7 +4594,7 @@ func xalVerifyCapLinksLoop(iobjs []XalIdxobjpair, allCexp XalOwnermaskmap) any {
 		} else {
 			objEe := alAt(obj, 20)
 			objCchk := xalUnpackU64Map(alAt(obj, 19))
-			err := xalCheckObjCapRels(rbin, 0, rlen, oi, objEe, objCchk, allCexp)
+			err := xalCheckObjCapRels(rbin, 0, rlen, oi, objEe, objCchk, allCexp, xalUnpackU64Map(alAt(obj, 18)))
 			if alTruthy(err) {
 				return err
 			} else {
@@ -4630,7 +4636,14 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 			nil,
 			(bindOk(isA64(archErr), xalDetectArch(objs)))(
 				iobjs(xalIdxList(objs, 0, nil)),
-				failIf(alOr(xalVerifyUniqLinks(iobjs), func() any { return xalVerifyCapLinks(iobjs) })),
+				failIf(
+					alOr(
+						xalCheckDupSyms(iobjs),
+						func() any {
+							return alOr(xalVerifyUniqLinks(iobjs), func() any { return xalVerifyCapLinks(iobjs) })
+						},
+					),
+				),
 				tlay(xalP1LayoutText(iobjs, isA64, veneerThresh)),
 				failIf(alAt(tlay, 12)),
 				toffsMap(alAt(tlay, 0)),

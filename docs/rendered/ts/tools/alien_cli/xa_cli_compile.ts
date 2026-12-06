@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 130 fns, 0 structs | 61 effectful]
+// [Alien pure view (ts) | 132 fns, 0 structs | 61 effectful]
 // effects: sys-exec=14
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -299,8 +299,6 @@ export function xacDebugInfoErr(opts: XacOpts): unknown {
     return null;
   } else if ((al_truthy(xacNonX64TargetP(opts)) && (!al_truthy(xacA64TargetP(opts))))) {
     return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)");
-  } else if (al_truthy(opts.get("acr"))) {
-    return "-g is not supported with --acr yet";
   } else if ((al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao")))) {
     return "-g is not supported with --xao-cache or --auto-xao yet";
   } else {
@@ -416,19 +414,23 @@ export function xacStrLtP(a: string, b: string, i: bigint): boolean {
 /**
  * Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
  * shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
- * and `xa_stdlib_embed.aln` (the embedded standard library functions).
+ * and `xa_stdlib_embed.aln` (the embedded standard library functions); with `acr-p` (`--acr`) also the ACR runtime
+ * sources `xa_acr_*.aln` except the routine-free `xa_acr_pass.aln`.
  */
-export function xacDebugRtNames(names: unknown, acc: XacStrlist): XacStrlist {
+export function xacDebugRtNames(names: unknown, acrP: boolean, acc: XacStrlist): XacStrlist {
   if ((names === null)) {
     return acc;
   } else {
     const n = head(names);
-    return xacDebugRtNames(tail(names), (
+    return xacDebugRtNames(tail(names), acrP, (
       (stringp(n) &&
         al_truthy(xacStrEndsWithP(n, ".aln")) &&
         (al_equal(n, "xa_comp_mod.aln") ||
           al_truthy(xacStartsWithP(n, "xa_comp_mod_")) ||
           al_equal(n, "xa_stdlib_embed.aln") ||
+          (al_truthy(acrP) &&
+            al_truthy(xacStartsWithP(n, "xa_acr_")) &&
+            (!(al_equal(n, "xa_acr_pass.aln")))) ||
           (al_truthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0n) < 0n))))
         ? xacStrInsert(n, acc)
         : acc
@@ -441,7 +443,7 @@ export function xacDebugRtNames(names: unknown, acc: XacStrlist): XacStrlist {
  * `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
  */
 /** @caps (!fs-ro !try) */
-export function xacDebugRtSources(cwd: string, compiler: string): unknown {
+export function xacDebugRtSources(cwd: string, compiler: string, acrP: boolean): unknown {
   const root = xacDirname(xacDirname(xacCallerPath(cwd, compiler)));
   const src = xacPathJoin(root, "src");
   const r = xaTry(
@@ -450,7 +452,7 @@ export function xacDebugRtSources(cwd: string, compiler: string): unknown {
     })
   );
   if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
-    return cons(root, xacAbsPaths(src, xacDebugRtNames(al_at(r, 1n), null), null));
+    return cons(root, xacAbsPaths(src, xacDebugRtNames(al_at(r, 1n), acrP, null), null));
   } else {
     return [null];
   }
@@ -480,7 +482,7 @@ export function xacDebugParts(opts: XacOpts, compiler: string): readonly unknown
       ? xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0n, xacDirname(man), null), null)
       : cons(entry, xacDebugImportPaths(opts, cwd, entry))
   );
-  const rt = xacDebugRtSources(cwd, compiler);
+  const rt = xacDebugRtSources(cwd, compiler, al_bool((!(opts.get("acr") === null))));
   return [cwd, prog, tail(rt), xacDebugMaps(opts.get("debug-prefix-map-rev"), null), head(rt)];
 }
 
@@ -539,6 +541,30 @@ export function xacDebugPushEach(flag: string, paths: XacStrlist, acc: XacStrlis
 }
 
 /**
+ * True when an `--acr` ELF build needs the ACR options entry (`xa-acr-compile-elf-opts` / `-a64-elf-opts`): a `--caps`
+ * other than `all`, `--check-contracts`, or `-g`; any other build keeps its byte-identical packed ACR entry.
+ */
+export function xacAcrOptsEntryP(opts: XacOpts): boolean {
+  const caps = opts.get("caps");
+  return (
+    (al_bool((!(caps === null))) && al_bool((!(al_equal(caps, "all"))))) ||
+    (
+      al_bool((!(opts.get("check-contracts") === null))) ||
+      al_bool((!(opts.get("debug-spec") === null)))
+    )
+  );
+}
+
+/**
+ * Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
+ * `xac-debug-spec` source description or nil.
+ */
+export function xacAcrOptsArgs(opts: XacOpts): string {
+  const spec = opts.get("debug-spec");
+  return ("(" + (al_truthy(opts.get("o2")) ? "t " : "nil ") + (al_truthy(opts.get("acr-coop")) ? "nil " : "t ") + (al_truthy(opts.get("acr-rt-qos")) ? "t " : "nil ") + xacLispStr(al_map_get_or(opts, "caps", "all")) + " " + (al_truthy(opts.get("check-contracts")) ? "t " : "nil ") + ((spec === null) ? "nil" : spec) + ")");
+}
+
+/**
  * Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
  * the `*-full-prof` entry with the flag argument list.
  */
@@ -575,7 +601,16 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
       const o2 = opts.get("o2");
       const base = ((al_truthy(isA64) && al_truthy(coop)) ? "xa-acr-compile-a64-elf-coop-packed" : ((al_truthy(isA64) && al_truthy(o2)) ? "xa-acr-compile-a64-elf-o2-packed" : (al_truthy(isA64) ? "xa-acr-compile-a64-elf-packed" : (al_truthy(coop) ? "xa-acr-compile-elf-coop-packed" : (al_truthy(o2) ? "xa-acr-compile-elf-o2-packed" : "xa-acr-compile-elf-packed")))));
       const entry = (al_truthy(opts.get("acr-rt-qos")) ? xacAcrRtQosEntry(base) : base);
-      return append([compiler, "--call", entry], inFlags, tail_2);
+      if (al_truthy(xacAcrOptsEntryP(opts))) {
+        return append(
+          [compiler, "--call", (al_truthy(isA64) ? "xa-acr-compile-a64-elf-opts" : "xa-acr-compile-elf-opts")],
+          inFlags,
+          ["--args", xacAcrOptsArgs(opts)],
+          tail_2
+        );
+      } else {
+        return append([compiler, "--call", entry], inFlags, tail_2);
+      }
     })() : (al_truthy(opts.get("debug-spec")) ? append(
       [
         compiler,

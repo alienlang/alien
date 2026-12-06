@@ -549,19 +549,22 @@
                ((res/Ok fv) (res/Ok fv))
                ((res/Err msg) (res/Err (dbt/DbErrIo (cat "ACOL f64 slice read failed: " msg)))))))))))
 
-  ;; Stream chunks of COLD-CHUNK-ROWS i64s and accumulate checked total sum in O(chunk-size) heap.
-  (def- cold-sum-chunks ((h ColdSegHandle) (col-idx i64) (row i64) (nrows i64) (acc i64))
+  ;; Fail closed with DbErrRange unless an exact (possibly BigInt) total fits the signed 61-bit domain.
+  (def- i61-total ((acc int)) -> (res/Result i64 dbt/DbErr)
+    (if (fixnump acc) (res/Ok acc)
+      (res/Err (dbt/DbErrRange "ACOL i64 sum outside signed 61-bit AlienDB domain"))))
+
+  ;; Stream chunks of COLD-CHUNK-ROWS i64s and accumulate the exact total in O(chunk-size) heap. A chunk sum can
+  ;; exceed 61 bits (i64-vec-sum then returns a BigInt), so the total is exact and range-checked only at the end.
+  (def- cold-sum-chunks ((h ColdSegHandle) (col-idx i64) (row i64) (nrows i64) (acc int))
       -> (res/Result i64 dbt/DbErr) (!fs-ro !try)
     (if (fx>= row nrows)
-      (res/Ok acc)
+      (i61-total acc)
       (let* ((rem (fx- nrows row))
              (cnt (if (fx> rem (COLD-CHUNK-ROWS)) (COLD-CHUNK-ROWS) rem)))
         (match (tier25-cold-read-i64-slice h col-idx row cnt)
           ((res/Err e) (res/Err e))
-          ((res/Ok chunk)
-           (match (dbt/db-i64-add acc (i64-vec-sum chunk))
-             ((res/Err e) (res/Err e))
-             ((res/Ok acc2) (cold-sum-chunks h col-idx (fx+ row cnt) nrows acc2))))))))
+          ((res/Ok chunk) (cold-sum-chunks h col-idx (fx+ row cnt) nrows (+ acc (i64-vec-sum chunk))))))))
 
   ;; Compute exact sum of an i64 column using chunked streaming reads (O(chunk-size) peak heap).
   (def tier25-cold-sum-i64 ((h ColdSegHandle) (col-idx i64)) -> (res/Result i64 dbt/DbErr) (!fs-ro !try)
@@ -573,32 +576,25 @@
            (res/Ok 0)
            (cold-sum-chunks h col-idx 0 nrows 0))))))
 
-  ;; Accumulate elements of chunk lying in [lo, hi] with overflow-checked 61-bit addition.
-  (def- range-sum-vec-loop ((v i64-vec) (i i64) (n i64) (lo i64) (hi i64) (acc i64))
-      -> (res/Result i64 dbt/DbErr)
+  ;; Accumulate the exact sum of the elements of chunk lying in [lo, hi].
+  (def- range-sum-vec-loop ((v i64-vec) (i i64) (n i64) (lo i64) (hi i64) (acc int)) -> int
     (if (fx>= i n)
-      (res/Ok acc)
+      acc
       (let ((x (i64-vec-ref v i)))
-        (if (and (fx>= x lo) (fx<= x hi))
-          (match (dbt/db-i64-add acc x)
-            ((res/Err e) (res/Err e))
-            ((res/Ok acc2) (range-sum-vec-loop v (fx+ i 1) n lo hi acc2)))
-          (range-sum-vec-loop v (fx+ i 1) n lo hi acc)))))
+        (range-sum-vec-loop v (fx+ i 1) n lo hi (if (and (fx>= x lo) (fx<= x hi)) (+ acc x) acc)))))
 
-  ;; Stream chunks of COLD-CHUNK-ROWS i64s and sum values falling inside [lo, hi].
+  ;; Stream chunks of COLD-CHUNK-ROWS i64s and sum values falling inside [lo, hi], range-checking the exact total.
   (def- cold-range-sum-chunks ((h ColdSegHandle) (col-idx i64) (row i64) (nrows i64)
-                               (lo i64) (hi i64) (acc i64))
+                               (lo i64) (hi i64) (acc int))
       -> (res/Result i64 dbt/DbErr) (!fs-ro !try)
     (if (fx>= row nrows)
-      (res/Ok acc)
+      (i61-total acc)
       (let* ((rem (fx- nrows row))
              (cnt (if (fx> rem (COLD-CHUNK-ROWS)) (COLD-CHUNK-ROWS) rem)))
         (match (tier25-cold-read-i64-slice h col-idx row cnt)
           ((res/Err e) (res/Err e))
           ((res/Ok chunk)
-           (match (range-sum-vec-loop chunk 0 cnt lo hi acc)
-             ((res/Err e) (res/Err e))
-             ((res/Ok acc2) (cold-range-sum-chunks h col-idx (fx+ row cnt) nrows lo hi acc2))))))))
+           (cold-range-sum-chunks h col-idx (fx+ row cnt) nrows lo hi (range-sum-vec-loop chunk 0 cnt lo hi acc)))))))
 
   ;; Compute exact range sum of values in [lo, hi] with zone-map min/max pruning and chunked reads.
   (def tier25-cold-range-sum-i64 ((h ColdSegHandle) (col-idx i64) (lo i64) (hi i64))
@@ -1379,6 +1375,15 @@
                                                         "")))
                          (res/Ok (vec cs2 wlen saved)))))))))))))))
 
+  ;; compact-one-snap under xa-try: a runtime error (an oversized snapshot, a codec defect) fails just that request
+  ;; with CompactErr instead of killing the compactor and leaving every later caller to time out.
+  (def- compact-isolated ((cs CompactorState) (epoch i64) (snap st/DbSnap))
+      -> (res/Result (tuple CompactorState i64 i64) dbt/DbErr) (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> (res/Result (tuple CompactorState i64 i64) dbt/DbErr)
+                                   (compact-one-snap cs epoch snap))))
+      ((res/Ok r) r)
+      ((res/Err m) (res/Err (dbt/DbErrIo (cat "compaction aborted by a runtime error: " m))))))
+
   ;; Send an optional CompactReply when reply-to is non-nil.
   (def- maybe-reply ((rto (? (pid CompactReply))) (msg CompactReply)) -> bool !actors
     (if (null rto) t (let ((_ (send rto msg))) t)))
@@ -1387,7 +1392,7 @@
   (def- compactor-loop ((cs CompactorState)) -> bool (!actors !fs !try)
     (recv-match
       ((CompactSnap epoch snap rto ref)
-       (match (compact-one-snap cs epoch snap)
+       (match (compact-isolated cs epoch snap)
          ((res/Ok tup)
           (let* ((cs2 (at tup 0))
                  (_ (maybe-reply rto (CompactAck ref epoch (at tup 1) (at tup 2)))))
@@ -1418,31 +1423,53 @@
   (def tier25-compactor-submit-snap ((cp (pid CompactCmd)) (epoch i64) (snap st/DbSnap)) -> bool !actors
     (let ((_ (send cp (CompactSnap epoch snap nil 0)))) t))
 
-  ;; Submit a snapshot and wait up to timeout-ms for CompactAck or CompactErr.
+  ;; One proxied compactor reply (nil after its timeout), tagged with the proxy that awaited it.
+  (struct CompactBox
+    (proxy (pid CompactReply))
+    (reply (? CompactReply)))
+
+  ;; One-shot proxy actor: sends the command (a snapshot when snap is given, else status or stop) with itself as
+  ;; reply-to, awaits one reply up to timeout-ms and forwards it to caller. A reply arriving after the timeout reaches
+  ;; the exited proxy, never the caller's mailbox, so a timed-out call cannot answer a later one.
+  (def- compact-proxy ((caller (pid CompactBox)) (cp (pid CompactCmd)) (kind sym) (epoch i64) (snap (? st/DbSnap))
+                       (timeout-ms i64)) -> bool !actors
+    (let* ((me (self))
+           (_s (send cp (if (null snap)
+                          (if (eq kind 'status) (CompactStatus me 1) (CompactStop me 2))
+                          (CompactSnap epoch snap me epoch))))
+           (rep (recv-match
+                  ((CompactAck r ep w sv) :when (= r epoch) (CompactAck r ep w sv))
+                  ((CompactErr r msg) :when (= r epoch) (CompactErr r msg))
+                  ((CompactStatusReply r st) (CompactStatusReply r st))
+                  ((CompactStopped r st) (CompactStopped r st))
+                  ((:after timeout-ms) nil)))
+           (_ (send caller (make-compactbox me rep))))
+      t))
+
+  ;; Run one compactor request through a fresh proxy and return its reply, or nil on timeout.
+  (def- compact-call ((cp (pid CompactCmd)) (kind sym) (epoch i64) (snap (? st/DbSnap)) (timeout-ms i64))
+      -> (? CompactReply) !actors
+    (let ((wp (spawn compact-proxy (list (self) cp kind epoch snap timeout-ms))))
+      (recv-match ((CompactBox p rep) :when (equal p wp) rep))))
+
+  ;; Submit a snapshot and wait up to timeout-ms for its own CompactAck or CompactErr.
   (def tier25-compactor-submit-snap-sync ((cp (pid CompactCmd)) (epoch i64) (snap st/DbSnap)
                                           (timeout-ms i64)) -> (res/Result CompactReply dbt/DbErr) !actors
-    (let* ((me (self))
-           (_ (send cp (CompactSnap epoch snap me epoch))))
-      (recv-match
-        ((CompactAck r ep w sv)
-         (if (fx= r epoch) (res/Ok (CompactAck r ep w sv)) (res/Err (dbt/DbErrIo "compactor ref mismatch"))))
-        ((CompactErr _ msg) (res/Err (dbt/DbErrIo msg)))
-        ((:after timeout-ms) (res/Err (dbt/DbErrIo "compactor submit timed out"))))))
+    (match (compact-call cp 'snap epoch snap timeout-ms)
+      ((CompactAck r ep w sv) (res/Ok (CompactAck r ep w sv)))
+      ((CompactErr _ msg) (res/Err (dbt/DbErrIo msg)))
+      (_ (res/Err (dbt/DbErrIo "compactor submit timed out")))))
 
   ;; Query live CompactorStatus from the background compactor actor with timeout-ms deadline.
   (def tier25-compactor-status ((cp (pid CompactCmd)) (timeout-ms i64))
       -> (res/Result CompactorStatus dbt/DbErr) !actors
-    (let* ((me (self))
-           (_ (send cp (CompactStatus me 1))))
-      (recv-match
-        ((CompactStatusReply _ st) (res/Ok st))
-        ((:after timeout-ms) (res/Err (dbt/DbErrIo "compactor status timed out"))))))
+    (match (compact-call cp 'status 1 nil timeout-ms)
+      ((CompactStatusReply _ st) (res/Ok st))
+      (_ (res/Err (dbt/DbErrIo "compactor status timed out")))))
 
   ;; Stop the background compactor actor cleanly and return its final CompactorStatus.
   (def tier25-compactor-stop ((cp (pid CompactCmd)) (timeout-ms i64))
       -> (res/Result CompactorStatus dbt/DbErr) !actors
-    (let* ((me (self))
-           (_ (send cp (CompactStop me 2))))
-      (recv-match
-        ((CompactStopped _ st) (res/Ok st))
-        ((:after timeout-ms) (res/Err (dbt/DbErrIo "compactor stop timed out")))))))
+    (match (compact-call cp 'stop 2 nil timeout-ms)
+      ((CompactStopped _ st) (res/Ok st))
+      (_ (res/Err (dbt/DbErrIo "compactor stop timed out"))))))

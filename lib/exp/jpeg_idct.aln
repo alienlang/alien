@@ -30,7 +30,7 @@
       (list 'let (list (list b3 p3))
             (list 'fxor (list 'fxor p0 (list 'fxshl p1 8))
                   (list 'fxor (list 'fxshl p2 16)
-                        (list 'fxshl (list 'if (list 'fx>= b3 128) (list 'fx- b3 256) b3) 24))))))
+                        (list 'fxshl (list 'fx- (list 'fxxor b3 128) 128) 24))))))
 
   ;; Inline 8-entry column store into affine ws[base + r*8] for r = 0..7.
   (defmacro store-col8-m (ws base v0 v1 v2 v3 v4 v5 v6 v7)

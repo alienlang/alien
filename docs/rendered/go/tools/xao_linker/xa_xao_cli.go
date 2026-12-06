@@ -3546,15 +3546,15 @@ func xalRunSelfTestAll(comp string) (any, any) {
 							return print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
 						}
 					}()
-					r16err := xalStR16XaoChecks(c, qemu)
+					r16err := alOr(xalStR16XaoChecks(c, qemu), func() any { return xalStXifT14CrossUnit(c, qemu) })
 					if alTruthy(r16err) {
 						return r16err
 					} else if alEqual(qemu, "") {
-						print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR run, aarch64-linux built)")
-						print("[SKIP] XIF/XAO cross-unit imports/privacy/effects (aarch64-linux run): qemu-aarch64 not found")
+						print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR run, aarch64-linux built)")
+						print("[SKIP] XIF/XAO cross-unit imports/privacy/effects/T14 templates (aarch64-linux run): qemu-aarch64 not found")
 						return nil
 					} else {
-						print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR + aarch64-linux)")
+						print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR + aarch64-linux)")
 						return nil
 					}
 				}
