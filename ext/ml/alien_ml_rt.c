@@ -3487,6 +3487,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_err(fd, req_id, 0, "ERR_UNSUPPORTED", "SHM transport verbs are not available in-process");
         return true;
     }
+    rt_bulk_stage_guard(st, verb);
     if (st->poisoned && strcmp(verb, "SHUTDOWN") != 0) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session is poisoned");
         return true;
