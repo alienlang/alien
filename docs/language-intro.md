@@ -30,7 +30,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
 - **Human Code Review Views (9 Languages, Zero Dual-Source Drift)**: Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, **Erlang**, **C++20**, **Swift**, or **Kotlin** (plus `compact` Alien) on demand (`alien-render --lang`), in `git diff`, or under [`docs/rendered/`](rendered/), with zero duplicate source files to maintain.
 - **Hardened Sandboxing (2 Isolation Tiers, Bounded Fuel & Memory)**: Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`) or [Tier-2 OS-isolated `seccomp-bpf` subprocesses](verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit) (`--safe-jit`).
 - **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 15 Native Tools)**: The entire 171-module compiler (`151` core + `20` opt-in ACR), all 15 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies, and every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
-- **Full Stack on One Language (`exp.*`, `0` Core Bytes Added)**: Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([Alien-Mobile](EXP-MOBILE.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)) without adding a single byte to core Alien binaries.
+- **Full Stack on One Language (`exp.*`, `0` Core Bytes Added)**: Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([AlienTouch](EXP-MOBILE.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)) without adding a single byte to core Alien binaries.
 
 ---
 
@@ -490,7 +490,7 @@ On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/
 
 ```bash
 make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 15 native tools
-make examples     # Compile & run the 6 core examples (Alien-ML and Alien-Mobile run separately)
+make examples     # Compile & run the 6 core examples (Alien-ML and AlienTouch run separately)
 make test         # Run all 24 test phases + tool self-tests (zero Python)
 make test-acr     # Run the strict x86-64 ACR suite, including WebSockets and distributed actors
 make test-acr-a64 # Run the AArch64 ACR suite under QEMU
@@ -558,4 +558,4 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 - **[Multi-Target & C-ABI Guide](MULTI-TARGET.md)**: All 10 targets, C-ABI FFI, Apple XCFramework and Android AAR embedding.
 - **[Verification & Security](verification-and-security.md)**: Plain-English guide to verification, Lean 4 extraction, `--verify-native`, `--opt`, capabilities, and W^X + `seccomp-bpf` sandboxes.
 - **[Benchmarks & Charts](benchmarks.md)**: Auto-updated 7-language, 6-language concurrency, Alien-ML, and Lean 4 tables.
-- **[Documentation Index](README.md)**: Full map of the Alien Stack (Language, AlienDB, AlienWeb, Alien-Mobile, Alien-ML, AlienDW).
+- **[Documentation Index](README.md)**: Full map of the Alien Stack (Language, AlienDB, AlienWeb, AlienTouch, Alien-ML, AlienDW).

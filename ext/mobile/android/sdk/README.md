@@ -1,4 +1,4 @@
-# Alien-Mobile Android SDK Host (Counter & 10,000-Row Pulse Feed)
+# AlienTouch Android SDK Host (Counter & 10,000-Row Pulse Feed)
 
 This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) and the 10,000-row virtualized `pulse_feed.aln` (`AlienPulseFeedActivity`) over `libalien_mobile_jni.so` using `AlienLayoutViewGroup`, `AndroidViewBackend`, `AlienViewReconciler`, and `AlienMobileHost`.
 

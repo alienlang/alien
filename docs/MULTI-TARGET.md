@@ -349,7 +349,7 @@ Run `make test-mt` for the opt-in smoke checks: the swarm selftest, the seeded m
 
 ### Direct Native ARM64 AOT Mobile & `wasm32-web` Interactive Demos
 
-- **Direct Native ARM64 AOT Mobile Mach-O / ELF64**: [`lib/exp/mobile/aot_arm64.aln`](../lib/exp/mobile/aot_arm64.aln) and the runnable driver [`examples/mobile/emit_arm64.aln`](../examples/mobile/emit_arm64.aln) emit standalone AArch64 Mach-O (iOS/macOS) and ELF64 (Android) relocatable objects directly from Alien-Mobile apps without going through a C compiler.
+- **Direct Native ARM64 AOT Mobile Mach-O / ELF64**: [`lib/exp/mobile/aot_arm64.aln`](../lib/exp/mobile/aot_arm64.aln) and the runnable driver [`examples/mobile/emit_arm64.aln`](../examples/mobile/emit_arm64.aln) emit standalone AArch64 Mach-O (iOS/macOS) and ELF64 (Android) relocatable objects directly from AlienTouch apps without going through a C compiler.
 - **`wasm32-web` Interactive Demos**:
   - **AlienOS Microkernel Demo** ([`examples/alien_os/`](../examples/alien_os/README.md)): compiles the pure capability microkernel via `--target wasm32-web -O2 --out-obj` (`examples/alien_os/build_os_wasm.aln`) into a zero-server browser and Node.js interactive demo (including a self-contained single-file HTML bundle and automated E2E harness `examples/alien_os/test_os_wasm.aln`).
   - **AlienPic Cross-Platform UI & Web Playground** ([`examples/mobile/alienpic.aln`](../examples/mobile/alienpic.aln), [Alien-UI Design](ALIEN-UI-DESIGN.md)): runs the single-source AlienPic app natively on iOS UIKit, Android Views, and in the browser via `wasm32-web` (`AMBP v1` DOM host).

@@ -1,4 +1,4 @@
-# Alien-Mobile Wave 3: Widgets, Platform Services, and Direct ARM64 AOT
+# AlienTouch Wave 3: Widgets, Platform Services, and Direct ARM64 AOT
 
 **Status:** Reviewed contract (Opus + Neon `APPROVE`, aligned with `origin/main`). **Landed on `main`**: Milestone 1 Direct Native ARM64 AOT codegen & Mach-O/ELF64 object writers ([`lib/exp/mobile/aot_arm64.aln`](../lib/exp/mobile/aot_arm64.aln), [`examples/mobile/emit_arm64.aln`](../examples/mobile/emit_arm64.aln), [`bench/mobile/bench_aot_arm64.aln`](../bench/mobile/bench_aot_arm64.aln), commit `4ad0585bc`), Wave 3 Core AMEV validation / paired insets staging / deep-link admission (commit `392532337`), and Wave 3 Android View Host (commit `c2bfa5657`, `tests/mobile/AndroidWave3Test.java`). Wave 3 UIKit host polish and full-profile `aot_arm64` parity remain in progress. This is the product-surface wave after the prototype, not the showcase phase called Wave 3 in the [base design](EXP-MOBILE.md#8-phased-implementation-plan-4-implementation-phases--review-gate).
 
