@@ -2,7 +2,14 @@
 
 Five HTTP/1.1 workloads, one host, and one shared database per stack. This is not an official TechEmpower Framework Benchmarks submission. The database arms use embedded, **non-durable** storage, not a remote database.
 
-![AlienWeb benchmark chart, including the historical Wave-4 results](../../../docs/assets/alienweb-benchmarks.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/te-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/te-1-light.svg"><img src="../../../docs/assets/bench/te-1-light.svg" alt="TechEmpower: /json (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/te-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/te-2-light.svg"><img src="../../../docs/assets/bench/te-2-light.svg" alt="TechEmpower: /db (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/te-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/te-3-light.svg"><img src="../../../docs/assets/bench/te-3-light.svg" alt="TechEmpower: /fortunes (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/te-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/te-4-light.svg"><img src="../../../docs/assets/bench/te-4-light.svg" alt="TechEmpower: /queries (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/te-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/te-5-light.svg"><img src="../../../docs/assets/bench/te-5-light.svg" alt="TechEmpower: /updates (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/te-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/te-6-light.svg"><img src="../../../docs/assets/bench/te-6-light.svg" alt="TechEmpower: /json p50 Latency" width="390"></picture>
+</p>
 
 ## Workloads
 

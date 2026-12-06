@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 260" width="390" height="260" role="img" aria-label="AlienOS: Crash &amp; Replacement (us)">
+  <title>AlienOS: Crash &amp; Replacement (us)</title>
+  <desc>AlienOS supervisor crash recovery time vs Linux fork and Node Worker.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="256.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">AlienOS: Crash &amp; Replacement (us)</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#57606a">Linear · Lower is better · Node Worker as text (off-scale)</text>
+  <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#1f2328">Alien ACR supervisor</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">3.65 us</text>
+  <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="63.5" width="4.2" height="9.5" rx="3" fill="#0f766e"/>
+  <text x="16.0" y="89.0" font-size="10.6" font-weight="700" fill="#1f2328">Alien SDK native (sim)</text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">15.22 us</text>
+  <rect x="16.0" y="94.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="94.5" width="17.6" height="9.5" rx="3" fill="#14b8a6"/>
+  <text x="16.0" y="120.0" font-size="10.6" font-weight="600" fill="#57606a">Linux fork + waitpid</text>
+  <text x="370.0" y="120.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">86.93 us</text>
+  <rect x="16.0" y="125.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="125.5" width="100.8" height="9.5" rx="3" fill="#b45309"/>
+  <text x="16.0" y="151.0" font-size="10.6" font-weight="600" fill="#57606a">Alien SDK Wasm32 (sim)</text>
+  <text x="370.0" y="151.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">305.31 us</text>
+  <rect x="16.0" y="156.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="156.5" width="354.0" height="9.5" rx="3" fill="#4f46e5"/>
+  <text x="16.0" y="182.0" font-size="10.6" font-weight="600" fill="#57606a">Node Worker</text>
+  <text x="370.0" y="182.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">35.85 ms</text>
+  <text x="16.0" y="195.0" font-size="8.8" font-style="italic" fill="#6e7781">2,356x slower than Alien SDK native · gap too large for linear</text>
+  <rect x="16.0" y="228.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">23.8x faster vs Linux fork · 9820.7x vs Node</text>
+</svg>
