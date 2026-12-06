@@ -4735,6 +4735,22 @@ fn xa_air_rt_w1d_pq_ntt_builtins() -> Val {
                     sym("totb")
                 ],
                 vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), sym("pc")],
+                    0,
+                    vec![
+                        sym("and"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("v")], 5]],
+                            0
+                        ],
+                        -5
+                    ]
+                ],
+                vec![
                     sym("call-void"),
                     "rt_w1d_pq_ntt_run",
                     vec![
