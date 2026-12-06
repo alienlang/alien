@@ -53,15 +53,21 @@ xa_word_builtin_info(Name) ->
                                                                                                 true -> [4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"];
                                                                                                 false -> case (Name =:= "bytes-aes128-gcm-open") of
                                                                                                     true -> [4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"];
-                                                                                                    false -> case (Name =:= "bytes-chacha20-poly1305-seal") of
-                                                                                                        true -> [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
-                                                                                                        false -> case (Name =:= "bytes-chacha20-poly1305-open") of
-                                                                                                            true -> [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
-                                                                                                            false -> case (Name =:= "f64->bits") of
-                                                                                                                true -> [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
-                                                                                                                false -> case (Name =:= "bits->f64") of
-                                                                                                                    true -> [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
-                                                                                                                    false -> nil
+                                                                                                    false -> case (Name =:= "bytes-aes256-gcm-seal") of
+                                                                                                        true -> [4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"];
+                                                                                                        false -> case (Name =:= "bytes-aes256-gcm-open") of
+                                                                                                            true -> [4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"];
+                                                                                                            false -> case (Name =:= "bytes-chacha20-poly1305-seal") of
+                                                                                                                true -> [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
+                                                                                                                false -> case (Name =:= "bytes-chacha20-poly1305-open") of
+                                                                                                                    true -> [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
+                                                                                                                    false -> case (Name =:= "f64->bits") of
+                                                                                                                        true -> [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
+                                                                                                                        false -> case (Name =:= "bits->f64") of
+                                                                                                                            true -> [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
+                                                                                                                            false -> nil
+                                                                                                                        end
+                                                                                                                    end
                                                                                                                 end
                                                                                                             end
                                                                                                         end
@@ -131,6 +137,8 @@ xa_word_aead4_p(Hn) ->
         Hn,
         "bytes-aes128-gcm-seal",
         "bytes-aes128-gcm-open",
+        "bytes-aes256-gcm-seal",
+        "bytes-aes256-gcm-open",
         "bytes-chacha20-poly1305-seal",
         "bytes-chacha20-poly1305-open"
     ).
@@ -156,7 +164,7 @@ xa_word_ret_type(Hn, Argc) ->
                                 false -> 1
                             end;
                             false -> case ((Argc =:= 4) andalso
-                                al_truthy(xa_str_in(Hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))) of
+                                al_truthy(xa_str_in(Hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal"))) of
                                 true -> "str";
                                 false -> case ((Argc =:= 1) andalso (Hn =:= "f64->bits")) of
                                     true -> "int";
@@ -229,7 +237,7 @@ xa_word_rt_kind(Rtn) ->
         true -> "f64";
         false -> case (Rtn =:= "rt_b_f64_vec_make") of
             true -> "f64-vec";
-            false -> case ((Rtn =:= "rt_b_vec_make") orelse (Rtn =:= "rt_b_list_to_vec")) of
+            false -> case (Rtn =:= "rt_b_vec_make") of
                 true -> "vec";
                 false -> case al_truthy(xa_str_in(
                     Rtn,
@@ -237,6 +245,7 @@ xa_word_rt_kind(Rtn) ->
                     "rt_b_bytes_ascii_downcase",
                     "rt_b_bytes_aes128_ecb_block",
                     "rt_b_bytes_aes128_gcm_seal",
+                    "rt_b_bytes_aes256_gcm_seal",
                     "rt_b_bytes_chacha20_poly1305_seal",
                     "rt_b_strbuf_to_str",
                     "rt_fbip_strbuf_to_str"
@@ -313,6 +322,7 @@ xa_word_rt_nogc_p(Rtn) ->
                 "rt_aead_hw_probe",
                 "rt_aead_aes128_ecb_hw",
                 "rt_aead_aes128_gcm_hw",
+                "rt_aead_aes256_gcm_hw",
                 "rt_aead_chacha20_avx2"
             )
     end.
@@ -349,13 +359,13 @@ xa_word_rt_arity1_p(Rtn) ->
                 Rtn,
                 "rt_b_bytes_ascii_upcase",
                 "rt_b_bytes_ascii_downcase",
-                "rt_b_list_to_vec",
                 "rt_w1d_strbuf_writable",
                 "rt_w1d_vec_writable",
                 "rt_w1d_in_nursery",
                 "rt_aead_hw_probe",
                 "rt_aead_aes128_ecb_hw",
                 "rt_aead_aes128_gcm_hw",
+                "rt_aead_aes256_gcm_hw",
                 "rt_aead_chacha20_avx2"
             )
     end.
@@ -369,6 +379,8 @@ xa_word_rt_arity4_p(Rtn) ->
         "rt_b_bytes_xxh64_low",
         "rt_b_bytes_aes128_gcm_seal",
         "rt_b_bytes_aes128_gcm_open",
+        "rt_b_bytes_aes256_gcm_seal",
+        "rt_b_bytes_aes256_gcm_open",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_bytes_chacha20_poly1305_open"
     ).
