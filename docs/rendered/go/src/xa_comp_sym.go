@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -145,6 +145,13 @@ func xaSymDisp(tp any) any {
 // code breaks), and `sym` never flows back into a singleton without a flow-sensitive narrowing.
 func xaSymWidenOkP(t1 any, t2 any) any {
 	return alAnd(xaSymLitP(t1), func() any { return alEqual(t2, "sym") })
+}
+
+// One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
+// covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
+// (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+func xaSymUnionWidenOkP(da any, db any) any {
+	return (alEqual(db, "sym") && (!(xaSymMembersGen(da) == nil)))
 }
 
 // Container element, key and value types, and every type a fresh unification variable absorbs, infer the
