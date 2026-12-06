@@ -862,6 +862,7 @@
      (list 1 "rt_b_symbol_to_string" "rt_clo_symbol_to_string"))
     ((equal name "sys-argv") (list 0 "rt_b_sys_argv" "rt_clo_sys_argv"))
     ((equal name "sys-stat") (list 1 "rt_b_sys_stat" "rt_clo_sys_stat"))
+    ((equal name "sys-random-bytes") (list 1 "rt_b_sys_random_bytes" "rt_clo_sys_random_bytes"))
     ((equal name "sys-lstat") (list 1 "rt_b_sys_lstat" "rt_clo_sys_lstat"))
     ((equal name "sys-readlink") (list 1 "rt_b_sys_readlink" "rt_clo_sys_readlink"))
     ((equal name "sys-getcwd") (list 0 "rt_b_sys_getcwd" "rt_clo_sys_getcwd"))
@@ -10957,9 +10958,9 @@
               (xa-mod-imp-add-types (xa-avl-keys-stk (list typmap) nil)
                 (nth 0 mrec) typmap (nth 1 opts) (nth 2 opts) stbl))))))))
 
-;; Adds the names a top-level `struct`/`data`/`type` declaration defines (type name, constructor, predicate, field
-;; accessors and updaters) to the top-level definition set, tracking unqualified imported types in source order so
-;; single-field structs referencing imported types parse accurately before collision checks.
+;; Adds the names a top-level `struct`/`data`/`type`/`trait` declaration defines (type or trait name, constructor,
+;; predicate, field accessors and updaters) to the top-level definition set, tracking unqualified imported types in
+;; source order so single-field structs referencing imported types parse accurately before collision checks.
 (def xa-mod-top-decl-defs (forms modmap stbl defs)
   (if (null forms)
     defs
@@ -10984,6 +10985,8 @@
             ((equal hn "type")
              (let ((tname (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error"))))
                (xa-mod-top-decl-defs (cdr forms) modmap stbl (xa-avl-put tname t defs))))
+            ((and (equal hn "trait") (pairp (nth 1 f)) (symbolp (car (nth 1 f))) (not (null (car (nth 1 f)))))
+             (xa-mod-top-decl-defs (cdr forms) modmap stbl (xa-avl-put (string-downcase (str (car (nth 1 f)))) t defs)))
             (t (xa-mod-top-decl-defs (cdr forms) modmap stbl defs))))
         (xa-mod-top-decl-defs (cdr forms) modmap stbl defs)))))
 
@@ -11131,7 +11134,8 @@
          (privmap (xa-mod-build-privmap-loop (cdr ex) modmap nil)))
     (cons (car ex) privmap)))
 
-;; Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO.
+;; Rewrites generated `defun`/`def` forms that `xa-mod-priv-hit` finds private in `privmap` to `defun-local` so private
+;; module struct/data helpers, impl helpers of private traits and specializations of private generics stay unexported.
 (def xa-mod-localize-priv-defs (forms privmap acc)
   (cond
     ((null privmap) forms)
@@ -11142,20 +11146,22 @@
                          (let ((hn (string-downcase (str (car f)))))
                            (or (equal hn "defun") (equal hn "def"))))
                   (let ((fn0 (xa-def-hdr-name (nth 1 f))))
-                    (if (and (not (null fn0)) (not (null (xa-sb-has-p (string-downcase (str fn0)) privmap))))
+                    (if (and (not (null fn0)) (not (null (xa-mod-priv-hit (string-downcase (str fn0)) privmap))))
                       (cons 'defun-local (cdr f))
                       f))
                   f)))
        (xa-mod-localize-priv-defs (cdr forms) privmap (cons nf acc))))))
 
-;; Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`.
+;; Filters a list of generated `defun` forms to only those `xa-mod-priv-hit` does not find module-private in
+;; `privmap` (impl helpers of private traits and specializations of private generics included), returning
+;; `(pub-defs . pub-name-set)`.
 (def xa-mod-filter-pub-defs (defs privmap dacc nset)
   (if (null defs)
     (cons (reverse dacc) nset)
     (let* ((f (car defs))
            (fn0 (if (and (pairp f) (pairp (cdr f))) (xa-def-hdr-name (nth 1 f)) nil))
            (low (if (null fn0) "" (string-downcase (str fn0)))))
-      (if (and (not (null privmap)) (not (null fn0)) (not (null (xa-sb-has-p low privmap))))
+      (if (and (not (null privmap)) (not (null fn0)) (not (null (xa-mod-priv-hit low privmap))))
         (xa-mod-filter-pub-defs (cdr defs) privmap dacc nset)
         (xa-mod-filter-pub-defs (cdr defs) privmap (cons f dacc)
           (if (null fn0) nset (xa-avl-put low t nset)))))))
@@ -11244,8 +11250,9 @@
 (def xa-expand-modules-if (forms ifm)
   (xa-expand-modules-if-opt forms ifm nil))
 
-;; Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
-;; trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+;; Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports (and module-body
+;; bindings, `xa-mod-chk-scope-traits`) that collide with trait methods in `forms` or `tr-ifm`; returns
+;; `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
 (def xa-expand-modules-with-mods-ext (forms outer-types seed-mods tr-ifm partial)
   (let* ((global-types (xa-mod-prescan-types forms outer-types))
          (global-decls (xa-mod-put-tdecls (xa-avl-keys-stk (list global-types) nil) global-types nil))
@@ -11262,6 +11269,7 @@
          (rws (car rwp))
          (top-unqual (cdr rwp))
          (_tic (xa-tr-chk-unqual-imports forms tr-ifm top-unqual))
+         (_msc (xa-mod-chk-scope-traits forms tr-ifm modmap))
          (out (if (null modmap)
                 rws
                 (let ((privmap (xa-mod-build-privmap-loop (xa-avl-keys-stk (list modmap) nil) modmap nil))
@@ -11454,21 +11462,6 @@
          (sl (xa-mod-last-slash low 0 -1)))
     (if (< sl 0) nil (sub low 0 sl))))
 
-;; Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
-;; reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
-;; trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
-(def xa-mod-priv-fail (low privmap ownmod)
-  (let ((hit (xa-avl-get low privmap)))
-    (if (null hit)
-      (let ((tr (xa-tr-helper-trait low)))
-        (if (or (null tr) (< (string-find tr "/" 0) 0)) t (xa-mod-priv-fail tr privmap ownmod)))
-      (let ((pmod (cdr hit)))
-        (if (or (null ownmod) (not (equal pmod ownmod)))
-          (let* ((sl (xa-mod-last-slash low 0 -1))
-                 (mem (if (< sl 0) low (sub low (+ sl 1) (len low)))))
-            (error (cat "Module error: symbol " (cat mem (cat " is not exported by module " pmod)))))
-          t)))))
-
 ;; Walks quoted/quasiquoted data to ensure macro expansions cannot smuggle private `mod/sym` references across modules.
 (def xa-mod-chk-priv-quote (stk privmap ownmod)
   (if (null stk)
@@ -11557,14 +11550,15 @@
 (def xa-mod-chk-priv-loop (stk privmap ownmod)
   (xa-mod-chk-priv-loop-ex stk privmap ownmod t))
 
-;; Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol.
+;; Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol (impl helpers
+;; and specializations included, through `xa-mod-priv-hit`).
 (def xa-mod-chk-export-priv (syms privmap)
   (if (null syms)
     t
     (let* ((s (car syms))
            (_ok (if (symbolp s)
                   (let ((low (string-downcase (str s))))
-                    (if (not (null (xa-sb-has-p low privmap)))
+                    (if (not (null (xa-mod-priv-hit low privmap)))
                       (error (cat "Module error: cannot export private module symbol " (str s)))
                       t))
                   t)))
@@ -11700,7 +11694,7 @@
                         (ownmod (xa-mod-own-of-def lowfn hassl privmap))
                         (_ok (xa-mod-chk-defun-priv-in-ex f privmap ownmod chk-types-p))
                         (nf (if (and (or (equal hn "defun") (equal hn "def"))
-                                     (not (null (xa-sb-has-p lowfn privmap))))
+                                     (not (null (xa-mod-priv-hit lowfn privmap))))
                               (cons 'defun-local (cdr f))
                               f)))
                    (xa-mod-enforce-loop (cdr forms) privmap hasauth (cdr cr) chk-types-p (cons nf acc)))

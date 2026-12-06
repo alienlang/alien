@@ -652,6 +652,7 @@ xa_be_x64_rt_fixed_arity_b(RtName) ->
         end;
         114 -> case ((RtName =:= "rt_b_reverse") orelse
             (RtName =:= "rt_b_read_file") orelse
+            (RtName =:= "rt_b_sys_random_bytes") orelse
             (RtName =:= "rt_b_recv_timeout") orelse
             (RtName =:= "rt_b_recv_deadline") orelse
             (RtName =:= "rt_b_recv_mbox_raw") orelse
@@ -32240,14 +32241,18 @@ xa_be_x64_compile_jit_from_cmod(Cmod0, Symalist, Jitvbase) ->
 %% error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 % !caps: (!jit !io !try)
 xa_be_x64_jit_frontend(Forms) ->
-    Uforms = xa_expand_user_macros(Forms),
-    Mforms = xa_prep_forms_with(
-        Uforms,
-        case xa_forms_use_std_p([Uforms]) of
-            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-            _ ->
-                xa_air_rest_apply_plp_p(Uforms)
-        end
+    Upm = xa_expand_user_macros_pm(Forms, nil, nil),
+    Uforms = al_car(Upm),
+    Mforms = xa_mod_localize_gen_privs(
+        xa_prep_forms_with(
+            Uforms,
+            case xa_forms_use_std_p([Uforms]) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_rest_apply_plp_p(Uforms)
+            end
+        ),
+        al_cdr(Upm)
     ),
     NoTc = xa_cli_no_typecheck_p(),
     StrictTc = xa_cli_strict_types_p(),
