@@ -213,10 +213,84 @@
       (fn-measure txt 0 (ui/vnode-get-i32 n (p/AM-PROP-FONT-WEIGHT))
                   (ui/vnode-get-i32 n (p/AM-PROP-FONT-SIZE-Q4)) w)))
 
+  ;; ---------------------------------------------------------------------------
+  ;; VNode admission: the am_vm.c am_rt_mk_vnode shape rules the typed VNode model can still violate
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a scalar prop with id pid occurs in ps.
+  (def- has-prop-i32? ((ps (list ui/PropI32)) (pid i64)) -> bool
+    (and (not (null ps)) (or (= (ui/propi32-prop-id (car ps)) pid) (has-prop-i32? (cdr ps) pid))))
+
+  ;; True iff a string prop with id pid occurs in ps.
+  (def- has-prop-str? ((ps (list ui/PropStr)) (pid i64)) -> bool
+    (and (not (null ps)) (or (= (ui/propstr-prop-id (car ps)) pid) (has-prop-str? (cdr ps) pid))))
+
+  ;; True iff a nonzero-handler bind of event kind ev occurs in bs.
+  (def- has-live-bind? ((bs (list ui/EventBind)) (ev i64)) -> bool
+    (and (not (null bs))
+         (or (and (= (ui/eventbind-ev-kind (car bs)) ev) (not (= (ui/eventbind-handler-id (car bs)) 0)))
+             (has-live-bind? (cdr bs) ev))))
+
+  ;; True iff some scalar or string prop id repeats, or two nonzero-handler binds share an event kind (am_rt_mk_vnode
+  ;; drops handler-0 binds before its duplicate check). Callers bound the lists to 64 props and 16 binds first.
+  (def- vnode-dups? ((pi (list ui/PropI32)) (ps (list ui/PropStr)) (bs (list ui/EventBind))) -> bool
+    (cond
+      ((not (null pi)) (or (has-prop-i32? (cdr pi) (ui/propi32-prop-id (car pi))) (vnode-dups? (cdr pi) ps bs)))
+      ((not (null ps)) (or (has-prop-str? (cdr ps) (ui/propstr-prop-id (car ps))) (vnode-dups? nil (cdr ps) bs)))
+      ((null bs) nil)
+      ((and (not (= (ui/eventbind-handler-id (car bs)) 0)) (has-live-bind? (cdr bs) (ui/eventbind-ev-kind (car bs)))) t)
+      (t (vnode-dups? nil nil (cdr bs)))))
+
+  ;; True iff kind may hold children (am_vm.c vn_is_container).
+  (def- container-kind? ((kind i64)) -> bool
+    (or (= kind (p/AM-VIEW-BOX)) (= kind (p/AM-VIEW-VSTACK)) (= kind (p/AM-VIEW-HSTACK))
+        (= kind (p/AM-VIEW-ZSTACK)) (= kind (p/AM-VIEW-SCROLL-VIEW))))
+
+  ;; True iff every string prop is UTF-8: am_rt_mk_str rejects a bad string before am_rt_mk_vnode sees its node,
+  ;; so a node holding one is left for the later AM_ERR_UTF8 check.
+  (def- props-utf8? ((ps (list ui/PropStr))) -> bool
+    (or (null ps) (and (cod/utf8-valid? (ui/propstr-val (car ps))) (props-utf8? (cdr ps)))))
+
+  ;; INVALID when n breaks an am_rt_mk_vnode shape rule, else 0: children on a non-container kind or more than
+  ;; AM_MAX_CHILDREN of them, over 64 props or 16 binds (handler-0 binds included), a repeated prop id or live bind
+  ;; kind, or an app-set core-managed TEXT_REV or SCROLL_CONTENT_H (layout injects the extent itself).
+  (def- vnode-admit-slow ((n ui/VNode)) -> i64
+    (let* ((cs (ui/vnode-children n))
+           (pi (ui/vnode-props-i32 n))
+           (ps (ui/vnode-props-str n))
+           (bs (ui/vnode-binds n))
+           (bad (or (and (not (null cs))
+                         (or (not (container-kind? (ui/vnode-kind n))) (> (len cs) (p/AM-MAX-CHILDREN))))
+                    (> (+ (len pi) (len ps)) 64)
+                    (> (len bs) 16)
+                    (has-prop-i32? pi (p/AM-PROP-TEXT-REV))
+                    (has-prop-i32? pi (p/AM-PROP-SCROLL-CONTENT-H))
+                    (vnode-dups? pi ps bs))))
+      (if (and bad (props-utf8? ps)) (p/AM-ERR-INVALID) 0)))
+
+  ;; vnode-admit-slow's verdict, skipping it for the common node with at most one scalar prop (not a core-managed
+  ;; one), one string prop and one bind, and children only on a container kind within AM_MAX_CHILDREN.
+  (def- vnode-admit-err ((n ui/VNode)) -> i64
+    (let ((pi (ui/vnode-props-i32 n))
+          (ps (ui/vnode-props-str n))
+          (bs (ui/vnode-binds n))
+          (cs (ui/vnode-children n)))
+      (if (and (or (null ps) (null (cdr ps)))
+               (or (null bs) (null (cdr bs)))
+               (or (null pi)
+                   (and (null (cdr pi))
+                        (not (= (ui/propi32-prop-id (car pi)) (p/AM-PROP-TEXT-REV)))
+                        (not (= (ui/propi32-prop-id (car pi)) (p/AM-PROP-SCROLL-CONTENT-H)))))
+               (or (null cs) (and (container-kind? (ui/vnode-kind n)) (<= (len cs) (p/AM-MAX-CHILDREN)))))
+        0
+        (vnode-admit-slow n))))
+
   ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A LAZY_LIST at or
   ;; below a materialized lazy row (in-row) is INVALID, as in am_layout.c lay_fill, so rows never nest lists.
+  ;; Each node is first admitted like am_rt_mk_vnode (vnode-admit-err), before its subtree is planned.
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
     (cond
+      ((not (= (vnode-admit-err n) 0)) (res/Err (p/AM-ERR-INVALID)))
       ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
       ((and in-row (or (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))
                        (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))))
