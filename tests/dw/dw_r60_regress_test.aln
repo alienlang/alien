@@ -543,7 +543,241 @@
                    ((res/Err (s/DwErrCorrupt _)) t) (_ nil))))
     (chk "r60-stream-stale-zonemap-failclosed" (and t1-rej t2-rej))))
 
-;; Run all 7 Round-60 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
+;; True iff any filename in xs is a valid reader lease filename (l_<ver>_<hex>.flock).
+(def- has-lease-file-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((st/dw-valid-lease-name-p (car xs)) t)
+    (t (has-lease-file-p (cdr xs)))))
+
+;; Private envelope isolating bounded non-blocking FIFO probes on a child actor.
+(struct FifoProbeRes
+  (wp (pid i64))
+  (ok bool))
+
+;; Execute one selected FIFO reader probe (which = 1..9) and report whether it failed closed with DwErrIo.
+(def- fifo-probe-worker ((tdir str) (sn0 str) (which i64) (reply-to (pid FifoProbeRes))) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((ok (cond
+               ((fx= which 1)
+                (match (st/dw-vacuum-online! tdir 0) ((res/Err (s/DwErrIo _)) t) (_ nil)))
+               ((fx= which 2)
+                (match (st/dw-acquire-reader-lease tdir 2) ((res/Err (s/DwErrIo _)) t) (_ nil)))
+               ((fx= which 3)
+                (match (st/dw-open-table tdir (f/LOCK-MODE-M2)) ((res/Err (s/DwErrIo _)) t) (_ nil)))
+               ((fx= which 4)
+                (match (st/dw-verify-table! tdir) ((res/Err (s/DwErrIo _)) t) (_ nil)))
+               ((fx= which 5)
+                (match (es/dw-stream-q1-mmap tdir (f/LOCK-MODE-M2) 0 2 3 4 1000 1001 1 0.0 1)
+                  ((res/Err (s/DwErrIo _)) t) (_ nil)))
+               ((fx= which 6)
+                (match (es/dw-stream-q1-uring tdir (f/LOCK-MODE-M2) 0 2 3 4 1000 1001 1 0.0)
+                  ((res/Err (s/DwErrIo _)) t) (_ nil)))
+               ((fx= which 7)
+                (match (es/dw-stream-group-topn-mmap tdir (f/LOCK-MODE-M2) 1 3 5 2)
+                  ((res/Err (s/DwErrIo _)) t) (_ nil)))
+               (t nil)))
+         (_s (send reply-to (make-fifoproberes (self) ok))))
+    0))
+
+;; Run one FIFO probe on a child actor with a strict 2,000 ms timeout so a blocking open() fails fast instead of hanging.
+(def- run-fifo-probe ((tdir str) (sn0 str) (which i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((me (self))
+         (wp (spawn fifo-probe-worker (list tdir sn0 which me))))
+    (recv-match
+      ((FifoProbeRes p ok) :when (equal p wp) ok)
+      ((:after 2000) nil))))
+
+;; Create a named pipe (FIFO) at path using mkfifo; returns t on success.
+(def- make-fifo ((mkfifo-bin str) (path str)) -> bool (!exec)
+  (fx= (at (sys-exec (list mkfifo-bin path) "") 0) 0))
+
+;; Group 7 (R66-MED-1): FIFOs in leases/, .gate.flock, CURRENT, TABLE_META & stripes/ fail closed without blocking!
+(def- test-r67-fifo-nonblocking ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (let ((mkfifo-bin (sh/which "mkfifo"))
+        (ln-bin (sh/which "ln")))
+    (if (null mkfifo-bin)
+      (progn (print "[SKIP] r67-fifo-nonblocking: mkfifo not found") 1)
+      (let* ((sc (ev-sc))
+             (tdir (pjoin wdir "g7_fifo"))
+             (_c (st/dw-create-table! wdir "g7_fifo" sc (f/LOCK-MODE-M2)))
+             (st1 (mk-st sc (list (mk-row 1000 1 1 5.0 2) (mk-row 1001 2 1 8.0 3))))
+             (_v1 (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 0 (s/dw-pvec-from-list (list st1)) (f/CODEC-NONE)))
+             (_v2 (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 1 (s/dw-pvec-from-list (list st1)) (f/CODEC-NONE)))
+             (m2 (match (st/dw-open-manifest tdir 2) ((res/Ok m) m) ((res/Err _) (error "g7-m2"))))
+             (sn0 (pvec-ref (f/dwmanifest-stripes m2) 0))
+             ;; 1. FIFO in leases/l_1_*.flock -> dw-vacuum-online! fails closed non-blockingly AND preserves v_1!
+             (fifo-lp (pjoin (pjoin tdir "leases") "l_1_fedcba9876543210.flock"))
+             (mk1 (make-fifo mkfifo-bin fifo-lp))
+             (lease-fifo-ok (and mk1 (run-fifo-probe tdir sn0 1) (res/ok-p (st/dw-open-manifest tdir 1))))
+             (_u1 (sys-unlink fifo-lp))
+             ;; 2. Symlink in leases/l_1_*.flock -> fails closed non-blockingly AND preserves v_1!
+             (sym-lp (pjoin (pjoin tdir "leases") "l_1_1111222233334444.flock"))
+             (sym-ok (if (null ln-bin)
+                       t
+                       (let* ((_ln (sys-exec (list ln-bin "-s" (pjoin tdir "TABLE_META") sym-lp) ""))
+                              (r (and (run-fifo-probe tdir sn0 1) (res/ok-p (st/dw-open-manifest tdir 1))))
+                              (_us (sys-unlink sym-lp)))
+                         r)))
+             ;; 3. FIFO at leases/.gate.flock -> both dw-acquire-reader-lease and dw-vacuum-online! fail closed!
+             (gate-p (pjoin (pjoin tdir "leases") ".gate.flock"))
+             (_ug0 (xa-try (lambda () -> bool (sys-unlink gate-p))))
+             (mk2 (make-fifo mkfifo-bin gate-p))
+             (gate-fifo-ok (and mk2 (run-fifo-probe tdir sn0 2) (run-fifo-probe tdir sn0 1)))
+             (_u2 (sys-unlink gate-p))
+             ;; 4. FIFO at CURRENT -> dw-open-table and dw-verify-table! fail closed non-blockingly!
+             (cur-p (pjoin tdir "CURRENT"))
+             (cur-bak (pjoin tdir "CURRENT.bak"))
+             (_rc1 (sys-rename cur-p cur-bak))
+             (mk3 (make-fifo mkfifo-bin cur-p))
+             (cur-fifo-ok (and mk3 (run-fifo-probe tdir sn0 3) (run-fifo-probe tdir sn0 4)))
+             (_u3 (sys-unlink cur-p))
+             (_rc2 (sys-rename cur-bak cur-p))
+             ;; 5. FIFO at TABLE_META -> dw-open-table and dw-verify-table! fail closed non-blockingly!
+             (tm-p (pjoin tdir "TABLE_META"))
+             (tm-bak (pjoin tdir "TABLE_META.bak"))
+             (_rt1 (sys-rename tm-p tm-bak))
+             (mk4 (make-fifo mkfifo-bin tm-p))
+             (tm-fifo-ok (and mk4 (run-fifo-probe tdir sn0 3) (run-fifo-probe tdir sn0 4)))
+             (_u4 (sys-unlink tm-p))
+             (_rt2 (sys-rename tm-bak tm-p))
+             ;; 6. FIFO at referenced stripe -> open, verify, stream-q1-mmap, stream-q1-uring, stream-group-topn ALL fail closed!
+             (sp (pjoin (pjoin tdir "stripes") sn0))
+             (sp-bak (pjoin (pjoin tdir "stripes") (cat sn0 ".bak")))
+             (_rs1 (sys-rename sp sp-bak))
+             (mk5 (make-fifo mkfifo-bin sp))
+             (stripe-fifo-ok (and mk5 (run-fifo-probe tdir sn0 3) (run-fifo-probe tdir sn0 4)
+                                  (run-fifo-probe tdir sn0 5) (run-fifo-probe tdir sn0 6)
+                                  (run-fifo-probe tdir sn0 7)))
+             (_u5 (sys-unlink sp))
+             (_rs2 (sys-rename sp-bak sp))
+             (no-lease-leak (not (has-lease-file-p (sys-readdir (pjoin tdir "leases"))))))
+        (chk "r67-fifo-nonblocking-failclosed"
+             (and lease-fifo-ok sym-ok gate-fifo-ok cur-fifo-ok tm-fifo-ok stripe-fifo-ok no-lease-leak))))))
+
+;; Seed rows [i..n) into AlienDB table 1 with grp = i mod 11 and amt = 1.0 (11,000 rows => 1,000 per grp 0..10).
+(def- seed-htap-rows ((sn dbst/DbSnap) (i i64) (n i64)) -> dbst/DbSnap
+  (if (fx>= i n)
+    sn
+    (let ((pk (fx+ i 1)))
+      (match (dbst/db-snap-put sn 1 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt (fxmod i 11)) (dbt/DbReal 1.0))))
+        ((res/Ok sn2) (seed-htap-rows sn2 (fx+ i 1) n))
+        ((res/Err _) (error "seed-htap-rows"))))))
+
+;; Hold exclusive .commit.flock on lock-path for hold-ms, notifying ready-to once locked.
+(def- flock-blocker-worker ((lock-path str) (hold-ms i64) (ready-to (pid sym))) -> i64 (!fs !actors)
+  (let ((fd (fd-open lock-path 70 420)))
+    (if (fx< fd 0)
+      (let ((_s (send ready-to 'err))) 0)
+      (let* ((rc (fd-flock fd 2))
+             (_s (send ready-to (if (fx>= rc 0) 'locked 'err)))
+             (_w (recv-match ((:after hold-ms) nil)))
+             (_u (fd-flock fd 8))
+             (_c (fd-close fd)))
+        0))))
+
+;; Absorb one untagged DwHtapReply sent by HtapFlushNow so main's mailbox stays clean.
+(def- sink-reply-worker ((_arg i64)) -> i64 (!actors)
+  (let ((_r (recv-timeout 5000))) 0))
+
+;; Group 8 (R66-MED-2): timed-out query-count [0,10] (11000) followed by [5,5] MUST return 1000, not stale 11000!
+(def- test-r67-htap-unique-token ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((dbsc (dbt/make-tableschema 1 "ord_tok" 1 "id"
+                 (list (dbt/make-coldef "id" 'i64 nil "")
+                       (dbt/make-coldef "grp" 'i64 nil "")
+                       (dbt/make-coldef "amt" 'f64 nil ""))
+                 nil 'sync))
+         (ds0 (match (dbst/db-create-table (dbst/db-empty-snap "r67-tok-uuid") dbsc)
+                ((res/Ok x) x) ((res/Err _) (error "r67-cr"))))
+         (ds1 (seed-htap-rows ds0 0 11000))
+         (btx (dbst/dbsnap-tx-id ds1))
+         (hp (match (cdc/dw-htap-durable-start wdir "ord_tok" ds1 1 77 1 0)
+               ((res/Ok p) p) ((res/Err _) (error "r67-hp"))))
+         (base-ok (and (match (cdc/dw-htap-durable-query-count hp 1 0 10) ((res/Ok c) (fx= c 11000)) (_ nil))
+                       (match (cdc/dw-htap-durable-query-count hp 1 5 5) ((res/Ok c) (fx= c 1000)) (_ nil))))
+         ;; Push 1 tx inserting pk=11001 (grp=99, outside [0..10]) so pending-txs == 1 and flush acquires .commit.flock.
+         (tx1 (dwb/make-dwcdctx btx (fx+ btx 1)
+                (list (dwb/make-dwcdcevent (fx+ btx 1) 1
+                        (dwb/CdcPut (s/dw-pvec-from-list (list (s/DwValI64 11001) (s/DwValI64 99) (s/DwValF64 2.0))))))))
+         (p1-ok (res/ok-p (cdc/dw-htap-durable-push-tx hp tx1)))
+         ;; Queue forged DwHtapReply and unrelated sentinel in caller mailbox before triggering timeouts.
+         (_forged (send (self) (cdc/HtapOkCnt 99999)))
+         (_sent (send (self) 777888999))
+         ;; Block hp inside flush via external .commit.flock for 350 ms so [0,10] and stats time out while queued!
+         (sink (spawn sink-reply-worker (list 0)))
+         (_blk (spawn flock-blocker-worker (list (pjoin (pjoin wdir "ord_tok") ".commit.flock") 350 (self))))
+         (locked-ok (recv-match ('locked t) ((:after 2000) nil)))
+         (_fl (send hp (cdc/HtapFlushNow sink)))
+         (tmo-010 (match (cdc/dw-htap-durable-query-count-timeout hp 1 0 10 80) ((res/Err _) t) (_ nil)))
+         (tmo-st (match (cdc/dw-htap-durable-stats-timeout hp 20) ((res/Err _) t) (_ nil)))
+         ;; Now call public query-count [5,5]: late [0,10]=11000 & late stats arrive first and MUST be discarded!
+         (q-55 (cdc/dw-htap-durable-query-count hp 1 5 5))
+         (q55-ok (match q-55 ((res/Ok c) (fx= c 1000)) (_ nil)))
+         ;; Verify post-flush stats reflect manifest-ver == 2 & pending-txs == 0, and negative timeout fails closed.
+         (post-st-ok (match (cdc/dw-htap-durable-stats hp)
+                       ((res/Ok st0) (and (fx= (cdc/dwhtapstats-manifest-ver st0) 2)
+                                          (fx= (cdc/dwhtapstats-pending-txs st0) 0)))
+                       (_ nil)))
+         (neg-tmo-rej (res/err-p (cdc/dw-htap-durable-query-count-timeout hp 1 5 5 -1)))
+         (forged-kept (recv-match ((cdc/HtapOkCnt v) (fx= v 99999)) ((:after 200) nil)))
+         (sent-kept (recv-match (777888999 t) ((:after 200) nil)))
+         (no-stray (recv-match (_ nil) ((:after 50) t)))
+         (_stop (cdc/dw-htap-durable-stop hp)))
+    (chk "r67-htap-unique-token-no-stale-reply"
+         (and base-ok p1-ok locked-ok tmo-010 tmo-st q55-ok post-st-ok neg-tmo-rej
+              forged-kept sent-kept no-stray))))
+
+;; Craft a 1-row 2-column ALNDW1 stripe with valid zone map [1..2] but corrupt LZ4 key payload (triggers error in dense read!).
+(def- craft-corrupt-lz4-kv ((sc s/DwSchema)) -> str
+  (let* ((k-pay "BADLZ4!!")
+         (v-pay (bytes-from-tvec (f64-vec-from-list (list 42.0)) 0 1))
+         (pm0 (bytes-concat (list (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u64 64) (bytes-u32 8) (bytes-u32 8)
+                                  (bytes-u32 (bytes-crc32c k-pay 0 8)) (bytes-u32 1) (bytes-byte (f/CODEC-LZ4)))))
+         (pm1 (bytes-concat (list (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u64 72) (bytes-u32 8) (bytes-u32 8)
+                                  (bytes-u32 (bytes-crc32c v-pay 0 8)) (bytes-u32 1) (bytes-byte 0))))
+         (cm0 (bytes-concat (list (bytes-byte 0) (bytes-byte (f/CODEC-LZ4)) (bytes-u32 8)
+                                  (bytes-byte 0) (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u32 0) (bytes-u32 1) pm0)))
+         (cm1 (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-u32 8)
+                                  (bytes-byte 0) (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u32 0) (bytes-u32 1) pm1)))
+         (zm0 (enc-iz 1 2 1 0 7))
+         (zm1 (bytes-concat (list (bytes-byte 1) v-pay v-pay (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-byte 7) (bytes-byte 0))))
+         (footer (bytes-concat (list (bytes-u64 (s/dwschema-hash sc)) cm0 cm1 zm0 zm1 (bytes-u32 0) (bytes-u32 0))))
+         (flen (len footer))
+         (fcrc (bytes-crc32c footer 0 flen))
+         (hdr-pre (bytes-concat (list (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))
+                                      (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                      (bytes-u32 0) (bytes-u64 1) (bytes-u32 2) (bytes-u32 2048)
+                                      (bytes-u64 80) (bytes-u32 flen))))
+         (hdr (cat hdr-pre (bytes-u32 (bytes-crc32c hdr-pre 0 44)) (bytes-u64 0) (bytes-u64 0)))
+         (trl (bytes-concat (list (bytes-u32 flen) (bytes-u32 fcrc) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))))
+    (bytes-concat (list hdr k-pay v-pay footer trl))))
+
+;; Group 9: dense Top-N T=1 and T=2 worker errors fail cleanly without hanging, leaking leases, or dirtying mailbox!
+(def- test-r67-dense-worker-error-lease ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((sc (kv-sc))
+         (tk (pjoin wdir "g9_dense_err"))
+         (_ck (st/dw-create-table! wdir "g9_dense_err" sc (f/LOCK-MODE-M2)))
+         (good-st (mk-st sc (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValF64 10.0))))))
+         (good-bs (match (f/dw-stripe-encode-codec sc good-st (f/CODEC-NONE)) ((res/Ok b) b) ((res/Err _) (error "g9-enc"))))
+         (bad-bs (craft-corrupt-lz4-kv sc))
+         (nm1 "s_1_0_0123456789abcdef.alndw")
+         (nm2 "s_1_1_fedcba9876543210.alndw")
+         (_w1 (bytes-write-file good-bs (pjoin (pjoin tk "stripes") nm1) 420))
+         (_w2 (bytes-write-file bad-bs (pjoin (pjoin tk "stripes") nm2) 420))
+         (m1 (f/make-dwmanifest 1 100 (f/COMMIT-NON-CDC) 0 0 0 sc (s/dw-pvec-from-list (list nm1 nm2)) (pvec-empty)))
+         (m1bs (match (f/dw-manifest-encode m1) ((res/Ok b) b) ((res/Err _) (error "g9-m1"))))
+         (_wm (bytes-write-file m1bs (pjoin (pjoin tk "snapshots") "v_1.alndwc") 420))
+         (_sent (send (self) 654321987))
+         (t1-err (res/err-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 1)))
+         (t2-err (res/err-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 2)))
+         (no-lease-leak (not (has-lease-file-p (sys-readdir (pjoin tk "leases")))))
+         (mb-ok (fx= (recv) 654321987)))
+    (chk "r67-dense-worker-error-lease-cleanup" (and t1-err t2-err no-lease-leak mb-ok))))
+
+;; Run all 10 Round-60/64/67 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_r60"
     (lambda ((wdir str)) -> i64
@@ -554,6 +788,9 @@
              (p4b (test-stream-stale-zonemap wdir))
              (p5 (test-htap-cdc-regressions wdir))
              (p6 (test-m1c-simd-edges))
-             (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 p6))))))))
-        (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 7 PASS")
-        (if (fx= tot 7) 0 1)))))
+             (p7 (test-r67-fifo-nonblocking wdir))
+             (p8 (test-r67-htap-unique-token wdir))
+             (p9 (test-r67-dense-worker-error-lease wdir))
+             (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 p9)))))))))))
+        (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 10 PASS")
+        (if (fx= tot 10) 0 1)))))

@@ -18,8 +18,6 @@
     dw-stream-group-topn-mmap)
 
   (import result :as res)
-  (import exp.lz4 :as lz4)
-  (import exp.deflate :as deflate)
   (import exp.dw.schema :as s)
   (import exp.dw.column :as c)
   (import exp.dw.format :as f)
@@ -101,6 +99,25 @@
     (match (res/from-try (xa-try (lambda () -> u8-vec (fd-pread-u8 fd n off))))
       ((res/Ok u) (res/Ok u))
       ((res/Err msg) (res/Err (s/DwErrIo (cat "pread failed: " msg))))))
+
+  ;; Open a regular (non-FIFO, non-symlink) stripe read-only with O_RDONLY|O_NOFOLLOW|O_CLOEXEC (portable 64).
+  ;; Rejects non-regular entries via sys-lstat before fd-open so FIFOs fail closed without blocking
+  ;; (residual TOCTOU if replaced between lstat and open because Alien fd-open portable flags lack O_NONBLOCK).
+  (def- safe-open-stripe-ro ((spath str)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> i64
+                                   (let ((st (sys-lstat spath)))
+                                     (cond
+                                       ((null st) 0)
+                                       ((fx= (fxand (nth 2 st) 61440) 32768) 1)
+                                       (t -1))))))
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "lstat failed on stripe: " spath ": " msg))))
+      ((res/Ok 0) (res/Err (s/DwErrNotFound (cat "stripe not found: " spath))))
+      ((res/Ok 1)
+       (let ((fd (fd-open spath 64 0)))
+         (if (fx< fd 0)
+           (res/Err (s/DwErrIo (cat "stream open stripe failed: " spath)))
+           (res/Ok fd))))
+      ((res/Ok _) (res/Err (s/DwErrIo (cat "non-regular stripe entry: " spath))))))
 
   ;; Validate Q1 schema column indices and physical column types before scanning any stripe.
   (def- validate-q1-cols ((sc s/DwSchema) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)) -> (res/Result bool s/DwErr)
@@ -486,67 +503,67 @@
                                  (cnt i64) (sa f64) (sq i64) (scanned i64) (pruned i64)) -> (res/Result DwStreamQ1Res s/DwErr) (!fs !fs-ro !try)
     (if (fx>= si ns)
       (res/Ok (make-dwstreamq1res cnt sa sq scanned pruned))
-      (let* ((spath (pjoin sdir (pvec-ref snames si)))
-             (fd (fd-open spath 0 0)))
-        (if (fx< fd 0)
-          (res/Err (s/DwErrIo (cat "stream open stripe failed: " spath)))
-          (let* ((sz (fd-size fd))
-                 (hres (open-stripe-parts-pread fd sc sz)))
-            (match hres
-              ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
-              ((res/Ok h)
-                (let ((zs (f/dwstripehandle-zones h)))
-                  (cond
-                    ((q1-zone-prune-p zs c-ts c-reg c-amt ts-lo ts-hi reg-eq min-amt)
-                     (let ((_c (fd-close fd)))
-                       (q1-stripes-strided-mmap sdir sc snames (fx+ si step) step ns c-ts c-reg c-amt c-qty chk-crc
-                                                ts-lo ts-hi reg-eq min-amt cnt sa sq scanned (fx+ pruned 1))))
-                    ((or (zm-has-nulls-p (pvec-ref zs c-ts)) (zm-has-nulls-p (pvec-ref zs c-reg))
-                         (zm-has-nulls-p (pvec-ref zs c-amt)) (zm-has-nulls-p (pvec-ref zs c-qty)))
-                     (let ((_c (fd-close fd)))
-                       (res/Err (s/DwErrUnsupported "streaming Q1 requires non-null columns (use vectorized executor for NULLs)"))))
-                    (t
-                     (let* ((cms (f/dwstripehandle-col-metas h))
-                            (pts (f/dwcolmeta-pages (pvec-ref cms c-ts)))
-                            (preg (f/dwcolmeta-pages (pvec-ref cms c-reg)))
-                            (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
-                            (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
-                            (nc (pvec-len pts))
-                            (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi))
-                            (r1 (cond
-                                  ((or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
-                                       (not (fx= (pvec-len pqty) nc)))
-                                   (let ((_c (fd-close fd)))
-                                     (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))))
-                                  ((fx> step 1)
-                                   (let* ((rp (match (res/from-try
-                                                       (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
-                                                                 (q1-stripe-chunks-pread fd pts preg pamt pqty 0 nc ts-full chk-crc
-                                                                                         ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
-                                                ((res/Ok r) r)
-                                                ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 stripe failed: " msg))))))
-                                          (_c (fd-close fd)))
-                                     rp))
-                                  (t
-                                   (let* ((mh (fd-mmap-ro fd sz 0))
-                                          (_c (fd-close fd)))
-                                     (if (fx<= mh 0)
-                                       (res/Err (s/DwErrIo (cat "fd-mmap-ro failed: " spath)))
-                                       (let* ((rm (match (res/from-try
-                                                           (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
-                                                                     (q1-stripe-chunks-mmap mh pts preg pamt pqty 0 nc ts-full chk-crc
-                                                                                            ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
-                                                    ((res/Ok r) r)
-                                                    ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 stripe failed: " msg))))))
-                                              (_u (fd-munmap mh)))
-                                         rm)))))))
-                       (match r1
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok t3)
-                          (q1-stripes-strided-mmap sdir sc snames (fx+ si step) step ns c-ts c-reg c-amt c-qty chk-crc
-                                                   ts-lo ts-hi reg-eq min-amt
-                                                   (fx+ cnt (vec-ref t3 0)) (f64+ sa (vec-ref t3 1))
-                                                   (fx+ sq (vec-ref t3 2)) (fx+ scanned 1) pruned))))))))))))))
+      (let ((spath (pjoin sdir (pvec-ref snames si))))
+        (match (safe-open-stripe-ro spath)
+          ((res/Err e) (res/Err e))
+          ((res/Ok fd)
+           (let* ((sz (fd-size fd))
+                  (hres (open-stripe-parts-pread fd sc sz)))
+             (match hres
+               ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
+               ((res/Ok h)
+                 (let ((zs (f/dwstripehandle-zones h)))
+                   (cond
+                     ((q1-zone-prune-p zs c-ts c-reg c-amt ts-lo ts-hi reg-eq min-amt)
+                      (let ((_c (fd-close fd)))
+                        (q1-stripes-strided-mmap sdir sc snames (fx+ si step) step ns c-ts c-reg c-amt c-qty chk-crc
+                                                 ts-lo ts-hi reg-eq min-amt cnt sa sq scanned (fx+ pruned 1))))
+                     ((or (zm-has-nulls-p (pvec-ref zs c-ts)) (zm-has-nulls-p (pvec-ref zs c-reg))
+                          (zm-has-nulls-p (pvec-ref zs c-amt)) (zm-has-nulls-p (pvec-ref zs c-qty)))
+                      (let ((_c (fd-close fd)))
+                        (res/Err (s/DwErrUnsupported "streaming Q1 requires non-null columns (use vectorized executor for NULLs)"))))
+                     (t
+                      (let* ((cms (f/dwstripehandle-col-metas h))
+                             (pts (f/dwcolmeta-pages (pvec-ref cms c-ts)))
+                             (preg (f/dwcolmeta-pages (pvec-ref cms c-reg)))
+                             (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
+                             (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
+                             (nc (pvec-len pts))
+                             (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi))
+                             (r1 (cond
+                                   ((or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
+                                        (not (fx= (pvec-len pqty) nc)))
+                                    (let ((_c (fd-close fd)))
+                                      (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))))
+                                   ((fx> step 1)
+                                    (let* ((rp (match (res/from-try
+                                                        (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
+                                                                  (q1-stripe-chunks-pread fd pts preg pamt pqty 0 nc ts-full chk-crc
+                                                                                          ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
+                                                 ((res/Ok r) r)
+                                                 ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 stripe failed: " msg))))))
+                                           (_c (fd-close fd)))
+                                      rp))
+                                   (t
+                                    (let* ((mh (fd-mmap-ro fd sz 0))
+                                           (_c (fd-close fd)))
+                                      (if (fx<= mh 0)
+                                        (res/Err (s/DwErrIo (cat "fd-mmap-ro failed: " spath)))
+                                        (let* ((rm (match (res/from-try
+                                                            (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
+                                                                      (q1-stripe-chunks-mmap mh pts preg pamt pqty 0 nc ts-full chk-crc
+                                                                                             ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
+                                                     ((res/Ok r) r)
+                                                     ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 stripe failed: " msg))))))
+                                               (_u (fd-munmap mh)))
+                                          rm)))))))
+                        (match r1
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok t3)
+                           (q1-stripes-strided-mmap sdir sc snames (fx+ si step) step ns c-ts c-reg c-amt c-qty chk-crc
+                                                    ts-lo ts-hi reg-eq min-amt
+                                                    (fx+ cnt (vec-ref t3 0)) (f64+ sa (vec-ref t3 1))
+                                                    (fx+ sq (vec-ref t3 2)) (fx+ scanned 1) pruned)))))))))))))))
 
   ;; Private tagged envelope isolating parallel Q1 worker replies directly on the caller's mailbox (0 extra coord!).
   (struct Q1WorkerMsg
@@ -803,51 +820,51 @@
                                 -> (res/Result DwStreamQ1Res s/DwErr) (!fs !fs-ro !try)
     (if (fx>= si se)
       (res/Ok (make-dwstreamq1res cnt sa sq scanned pruned))
-      (let* ((spath (pjoin sdir (pvec-ref snames si)))
-             (fd (fd-open spath 0 0)))
-        (if (fx< fd 0)
-          (res/Err (s/DwErrIo (cat "uring stream open stripe failed: " spath)))
-          (let* ((sz (fd-size fd))
-                 (res-one
-                   (match (open-stripe-parts-uring rh fd sc sz)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok h)
-                      (let ((zs (f/dwstripehandle-zones h)))
-                        (cond
-                          ((q1-zone-prune-p zs c-ts c-reg c-amt ts-lo ts-hi reg-eq min-amt)
-                           (res/Ok (vec 0 0.0 0 0 1)))
-                          ((or (zm-has-nulls-p (pvec-ref zs c-ts)) (zm-has-nulls-p (pvec-ref zs c-reg))
-                               (zm-has-nulls-p (pvec-ref zs c-amt)) (zm-has-nulls-p (pvec-ref zs c-qty)))
-                           (res/Err (s/DwErrUnsupported "streaming Q1 requires non-null columns")))
-                          (t
-                           (let* ((cms (f/dwstripehandle-col-metas h))
-                                  (pts (f/dwcolmeta-pages (pvec-ref cms c-ts)))
-                                  (preg (f/dwcolmeta-pages (pvec-ref cms c-reg)))
-                                  (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
-                                  (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
-                                  (nc (pvec-len pts))
-                                  (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi)))
-                             (if (or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
-                                     (not (fx= (pvec-len pqty) nc)))
-                               (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))
-                               (match (match (res/from-try
-                                               (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
-                                                         (q1-stripe-chunks-uring rh fd pts preg pamt pqty 0 nc ts-full
-                                                                                 ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
-                                        ((res/Ok r) r)
-                                        ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 uring stripe failed: " msg)))))
-                                 ((res/Err e) (res/Err e))
-                                 ((res/Ok t3)
-                                  (res/Ok (vec (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) 1 0))))))))))))
-                 (_c (fd-close fd)))
-            (match res-one
-              ((res/Err e) (res/Err e))
-              ((res/Ok v5)
-               (q1-stripes-range-uring rh sdir sc snames (fx+ si 1) se c-ts c-reg c-amt c-qty
-                                       ts-lo ts-hi reg-eq min-amt
-                                       (fx+ cnt (vec-ref v5 0)) (f64+ sa (vec-ref v5 1))
-                                       (fx+ sq (vec-ref v5 2)) (fx+ scanned (vec-ref v5 3))
-                                       (fx+ pruned (vec-ref v5 4))))))))))
+      (let ((spath (pjoin sdir (pvec-ref snames si))))
+        (match (safe-open-stripe-ro spath)
+          ((res/Err e) (res/Err e))
+          ((res/Ok fd)
+           (let* ((sz (fd-size fd))
+                  (res-one
+                    (match (open-stripe-parts-uring rh fd sc sz)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok h)
+                       (let ((zs (f/dwstripehandle-zones h)))
+                         (cond
+                           ((q1-zone-prune-p zs c-ts c-reg c-amt ts-lo ts-hi reg-eq min-amt)
+                            (res/Ok (vec 0 0.0 0 0 1)))
+                           ((or (zm-has-nulls-p (pvec-ref zs c-ts)) (zm-has-nulls-p (pvec-ref zs c-reg))
+                                (zm-has-nulls-p (pvec-ref zs c-amt)) (zm-has-nulls-p (pvec-ref zs c-qty)))
+                            (res/Err (s/DwErrUnsupported "streaming Q1 requires non-null columns")))
+                           (t
+                            (let* ((cms (f/dwstripehandle-col-metas h))
+                                   (pts (f/dwcolmeta-pages (pvec-ref cms c-ts)))
+                                   (preg (f/dwcolmeta-pages (pvec-ref cms c-reg)))
+                                   (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
+                                   (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
+                                   (nc (pvec-len pts))
+                                   (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi)))
+                              (if (or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
+                                      (not (fx= (pvec-len pqty) nc)))
+                                (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))
+                                (match (match (res/from-try
+                                                (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
+                                                          (q1-stripe-chunks-uring rh fd pts preg pamt pqty 0 nc ts-full
+                                                                                  ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
+                                         ((res/Ok r) r)
+                                         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 uring stripe failed: " msg)))))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t3)
+                                   (res/Ok (vec (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) 1 0))))))))))))
+                  (_c (fd-close fd)))
+             (match res-one
+               ((res/Err e) (res/Err e))
+               ((res/Ok v5)
+                (q1-stripes-range-uring rh sdir sc snames (fx+ si 1) se c-ts c-reg c-amt c-qty
+                                        ts-lo ts-hi reg-eq min-amt
+                                        (fx+ cnt (vec-ref v5 0)) (f64+ sa (vec-ref v5 1))
+                                        (fx+ sq (vec-ref v5 2)) (fx+ scanned (vec-ref v5 3))
+                                        (fx+ pruned (vec-ref v5 4)))))))))))
 
   ;; Out-of-core streaming Q1 backed by a persistent io_uring ring handle (`uring-open`/`uring-ring-pread-u8`/`uring-close`).
   (def dw-stream-q1-uring ((tdir str) (mode i64) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)
@@ -891,38 +908,62 @@
                                -> (res/Result (vec i64) s/DwErr) (!fs !fs-ro !try)
     (if (fx>= i n)
       (res/Ok (vec has lo hi))
-      (let* ((spath (pjoin sdir (pvec-ref snames i)))
-             (fd (fd-open spath 0 0)))
-        (if (fx< fd 0)
-          (res/Err (s/DwErrIo (cat "probe key bounds open failed: " spath)))
-          (let* ((sz (fd-size fd))
-                 (hr (open-stripe-parts-pread fd sc sz))
-                 (_c (fd-close fd)))
-            (match hr
-              ((res/Err e) (res/Err e))
-              ((res/Ok h)
-               (let ((zs (f/dwstripehandle-zones h)))
-                 (if (or (zm-has-nulls-p (pvec-ref zs c-key)) (zm-has-nulls-p (pvec-ref zs c-val)))
-                   (res/Err (s/DwErrUnsupported "streaming group-topn requires non-null key/value columns"))
-                   (match (pvec-ref zs c-key)
-                     ((c/IntZone zlo zhi nn _ _)
-                      (cond
-                        ((fx= nn 0)
-                         (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val has lo hi))
-                        ((or (not (fixnump zlo)) (not (fixnump zhi)))
-                         (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0))
-                        (t
-                         (let* ((nlo (if (or (fx= has 0) (fx< zlo lo)) zlo lo))
-                                (nhi (if (or (fx= has 0) (fx> zhi hi)) zhi hi))
-                                ;; Overflow-safe check: span = nhi - nlo + 1 <= 524288 iff nhi - nlo <= 524287.
-                                (too-wide (or (fx< nhi nlo)
-                                              (fx> (fx/ nhi 2) (fx+ (fx/ nlo 2) 262144))
-                                              (fx> (fx- nhi nlo) 524287))))
-                           (if too-wide
-                             (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0)
-                             (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val
-                                                    (if (fx= has 2) 2 1) nlo nhi))))))
-                     (_ (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0))))))))))))
+      (let ((spath (pjoin sdir (pvec-ref snames i))))
+        (match (safe-open-stripe-ro spath)
+          ((res/Err e) (res/Err e))
+          ((res/Ok fd)
+           (let* ((sz (fd-size fd))
+                  (hr (open-stripe-parts-pread fd sc sz))
+                  (_c (fd-close fd)))
+             (match hr
+               ((res/Err e) (res/Err e))
+               ((res/Ok h)
+                (let ((zs (f/dwstripehandle-zones h)))
+                  (if (or (zm-has-nulls-p (pvec-ref zs c-key)) (zm-has-nulls-p (pvec-ref zs c-val)))
+                    (res/Err (s/DwErrUnsupported "streaming group-topn requires non-null key/value columns"))
+                    (match (pvec-ref zs c-key)
+                      ((c/IntZone zlo zhi nn _ _)
+                       (cond
+                         ((fx= nn 0)
+                          (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val has lo hi))
+                         ((or (not (fixnump zlo)) (not (fixnump zhi)))
+                          (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0))
+                         (t
+                          (let* ((nlo (if (or (fx= has 0) (fx< zlo lo)) zlo lo))
+                                 (nhi (if (or (fx= has 0) (fx> zhi hi)) zhi hi))
+                                 ;; Overflow-safe check: span = nhi - nlo + 1 <= 524288 iff nhi - nlo <= 524287.
+                                 (too-wide (or (fx< nhi nlo)
+                                               (fx> (fx/ nhi 2) (fx+ (fx/ nlo 2) 262144))
+                                               (fx> (fx- nhi nlo) 524287))))
+                            (if too-wide
+                              (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0)
+                              (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val
+                                                     (if (fx= has 2) 2 1) nlo nhi))))))
+                      (_ (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0)))))))))))))
+
+  ;; Guarded i64 mmap page read catching kernel/bounds errors outside the FBIP inner loop.
+  (def- safe-read-i64-page-mmap ((mh i64) (pm f/DwChunkPageMeta)) -> (res/Result i64-vec s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (res/Result i64-vec s/DwErr) (read-i64-page-mmap mh pm nil))))
+      ((res/Ok r) r)
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "dense mmap i64 page read failed: " msg))))))
+
+  ;; Guarded f64 mmap page read catching kernel/bounds errors outside the FBIP inner loop.
+  (def- safe-read-f64-page-mmap ((mh i64) (pm f/DwChunkPageMeta)) -> (res/Result f64-vec s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (res/Result f64-vec s/DwErr) (read-f64-page-mmap mh pm nil))))
+      ((res/Ok r) r)
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "dense mmap f64 page read failed: " msg))))))
+
+  ;; Guarded i64 pread page read catching disk I/O errors outside the FBIP inner loop.
+  (def- safe-read-i64-page-pread ((fd i64) (pm f/DwChunkPageMeta)) -> (res/Result i64-vec s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (res/Result i64-vec s/DwErr) (read-i64-page-pread fd pm nil))))
+      ((res/Ok r) r)
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "dense pread i64 page read failed: " msg))))))
+
+  ;; Guarded f64 pread page read catching disk I/O errors outside the FBIP inner loop.
+  (def- safe-read-f64-page-pread ((fd i64) (pm f/DwChunkPageMeta)) -> (res/Result f64-vec s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (res/Result f64-vec s/DwErr) (read-f64-page-pread fd pm nil))))
+      ((res/Ok r) r)
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "dense pread f64 page read failed: " msg))))))
 
   ;; Tight all-in-registers dense perfect-hash accumulation loop (100% certified affine FBIP in-place!).
   ;; Fails closed on any non-fixnum or out-of-range key outside [base..hi] (stale/corrupt zone map)!
@@ -951,10 +992,10 @@
     (if (fx>= ci nc)
       (let ((_u (fd-munmap mh)))
         (dense-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val base hi sums seen))
-      (match (read-i64-page-mmap mh (pvec-ref pk ci) nil)
+      (match (safe-read-i64-page-mmap mh (pvec-ref pk ci))
         ((res/Err e) (let ((_u (fd-munmap mh))) (res/Err e)))
         ((res/Ok kv)
-         (match (read-f64-page-mmap mh (pvec-ref pv ci) nil)
+         (match (safe-read-f64-page-mmap mh (pvec-ref pv ci))
            ((res/Err e) (let ((_u (fd-munmap mh))) (res/Err e)))
            ((res/Ok vv)
             (if (not (fx= (i64-vec-len kv) (f64-vec-len vv)))
@@ -971,10 +1012,10 @@
     (if (fx>= ci nc)
       (let ((_c (fd-close fd)))
         (dense-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val base hi sums seen))
-      (match (read-i64-page-pread fd (pvec-ref pk ci) nil)
+      (match (safe-read-i64-page-pread fd (pvec-ref pk ci))
         ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
         ((res/Ok kv)
-         (match (read-f64-page-pread fd (pvec-ref pv ci) nil)
+         (match (safe-read-f64-page-pread fd (pvec-ref pv ci))
            ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
            ((res/Ok vv)
             (if (not (fx= (i64-vec-len kv) (f64-vec-len vv)))
@@ -1005,31 +1046,31 @@
                                (c-key i64) (c-val i64) (base i64) (hi i64) (sums !f64-vec) (seen !u8-vec)) -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !try)
     (if (fx>= si ns)
       (res/Ok (cons sums seen))
-      (let* ((spath (pjoin sdir (pvec-ref snames si)))
-             (fd (fd-open spath 0 0)))
-        (if (fx< fd 0)
-          (res/Err (s/DwErrIo (cat "dense stream open failed: " spath)))
-          (let* ((sz (fd-size fd))
-                 (hr (open-stripe-parts-pread fd sc sz)))
-            (match hr
-              ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
-              ((res/Ok h)
-                (let* ((cms (f/dwstripehandle-col-metas h))
-                       (pk (f/dwcolmeta-pages (pvec-ref cms c-key)))
-                       (pv (f/dwcolmeta-pages (pvec-ref cms c-val))))
-                  (cond
-                    ((not (fx= (pvec-len pk) (pvec-len pv)))
-                     (let ((_c (fd-close fd))) (res/Err (s/DwErrCorrupt "mismatched dense key/val chunk counts"))))
-                    ((fx> step 1)
-                     (dense-stripe-chunks-pread sdir sc snames si step ns c-key c-val fd pk pv 0 (pvec-len pk)
-                                                base hi sums seen))
-                    (t
-                     (let* ((mh (fd-mmap-ro fd sz 0))
-                            (_c (fd-close fd)))
-                       (if (fx<= mh 0)
-                         (res/Err (s/DwErrIo (cat "dense stream mmap failed: " spath)))
-                         (dense-stripe-chunks sdir sc snames si step ns c-key c-val mh pk pv 0 (pvec-len pk)
-                                              base hi sums seen)))))))))))))
+      (let ((spath (pjoin sdir (pvec-ref snames si))))
+        (match (safe-open-stripe-ro spath)
+          ((res/Err e) (res/Err e))
+          ((res/Ok fd)
+           (let* ((sz (fd-size fd))
+                  (hr (open-stripe-parts-pread fd sc sz)))
+             (match hr
+               ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
+               ((res/Ok h)
+                 (let* ((cms (f/dwstripehandle-col-metas h))
+                        (pk (f/dwcolmeta-pages (pvec-ref cms c-key)))
+                        (pv (f/dwcolmeta-pages (pvec-ref cms c-val))))
+                   (cond
+                     ((not (fx= (pvec-len pk) (pvec-len pv)))
+                      (let ((_c (fd-close fd))) (res/Err (s/DwErrCorrupt "mismatched dense key/val chunk counts"))))
+                     ((fx> step 1)
+                      (dense-stripe-chunks-pread sdir sc snames si step ns c-key c-val fd pk pv 0 (pvec-len pk)
+                                                 base hi sums seen))
+                     (t
+                      (let* ((mh (fd-mmap-ro fd sz 0))
+                             (_c (fd-close fd)))
+                        (if (fx<= mh 0)
+                          (res/Err (s/DwErrIo (cat "dense stream mmap failed: " spath)))
+                          (dense-stripe-chunks sdir sc snames si step ns c-key c-val mh pk pv 0 (pvec-len pk)
+                                               base hi sums seen))))))))))))))
 
   ;; Bitwise OR u8-vec `src` into affine `dst`, then tail-call dense-recv-workers!
   (def- or-u8-into-recv ((src u8-vec) (dst !u8-vec) (i i64) (span i64)
@@ -1045,15 +1086,21 @@
     (wp (pid i64))
     (res (res/Result (pair f64-vec u8-vec) s/DwErr)))
 
-  ;; Spawn nw dense perfect-hash streaming workers (runs outside xa-try so inline FBIP old-space writes stay fast!).
+  ;; Spawn nw dense perfect-hash streaming workers guarded by xa-try (sandbox=3 preserves in-place old-gen FBIP!).
+  ;; Any disk I/O or runtime error returns DwErrIo and sends DenseWorkerMsg so caller never hangs or leaks its lease.
   (def- dense-spawn-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (w i64) (nw i64) (ns i64)
                              (c-key i64) (c-val i64) (base i64) (hi i64) (span i64)
                              (me (pid DenseWorkerMsg)) (acc (list (pid i64)))) -> (list (pid i64)) (!fs !fs-ro !actors !try)
     (if (fx>= w nw)
       acc
       (let ((p (spawn (lambda ((wid i64)) -> i64
-                        (let* ((r (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base hi
-                                                         (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0)))
+                        (let* ((r (match (res/from-try
+                                           (xa-try (lambda () -> (res/Result (pair f64-vec u8-vec) s/DwErr)
+                                                     (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base hi
+                                                                            (s/dw-make-f64-vec-mut span 0.0)
+                                                                            (u8-vec-make span 0)))))
+                                    ((res/Ok dr) dr)
+                                    ((res/Err msg) (res/Err (s/DwErrIo (cat "stream dense worker failed: " msg))))))
                                (_s (send me (make-denseworkermsg (self) r))))
                           0))
                       (list w))))
@@ -1145,10 +1192,10 @@
       (let* ((ak (concat-i64-vecs kl 0 (i64-vec-make tot 0)))
              (av (concat-f64-vecs vl 0 (s/dw-make-f64-vec-mut tot 0.0))))
         (res/Ok (i64-vec-hash-sum ak av 0 tot)))
-      (match (read-i64-page-mmap mh (pvec-ref pk ci) nil)
+      (match (safe-read-i64-page-mmap mh (pvec-ref pk ci))
         ((res/Err e) (res/Err e))
         ((res/Ok kv)
-         (match (read-f64-page-mmap mh (pvec-ref pv ci) nil)
+         (match (safe-read-f64-page-mmap mh (pvec-ref pv ci))
            ((res/Err e) (res/Err e))
            ((res/Ok vv)
             (if (not (fx= (i64-vec-len kv) (f64-vec-len vv)))
@@ -1166,42 +1213,42 @@
         (let* ((ak (concat-i64-vecs kl 0 (i64-vec-make tot 0)))
                (av (concat-f64-vecs vl 0 (s/dw-make-f64-vec-mut tot 0.0))))
           (res/Ok (i64-vec-hash-sum ak av 0 tot))))
-      (let* ((spath (pjoin sdir (pvec-ref snames si)))
-             (fd (fd-open spath 0 0)))
-        (if (fx< fd 0)
-          (res/Err (s/DwErrIo (cat "sparse stream open failed: " spath)))
-          (let* ((sz (fd-size fd))
-                 (hr (open-stripe-parts-pread fd sc sz)))
-            (match hr
-              ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
-              ((res/Ok h)
-               (let* ((mh (fd-mmap-ro fd sz 0))
-                      (_c (fd-close fd)))
-                 (if (fx<= mh 0)
-                   (res/Err (s/DwErrIo (cat "sparse stream mmap failed: " spath)))
-                   (let* ((cms (f/dwstripehandle-col-metas h))
-                          (pk (f/dwcolmeta-pages (pvec-ref cms c-key)))
-                          (pv (f/dwcolmeta-pages (pvec-ref cms c-val)))
-                          (r1 (if (not (fx= (pvec-len pk) (pvec-len pv)))
-                                (res/Err (s/DwErrCorrupt "mismatched sparse key/val chunk counts"))
-                                (sparse-stripe-chunks mh pk pv 0 (pvec-len pk) nil nil 0)))
-                          (_u (fd-munmap mh)))
-                     (match r1
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok pr)
-                        (let* ((nkl (cons (car pr) kl))
-                               (nvl (cons (cdr pr) vl))
-                               (ntot (fx+ tot (i64-vec-len (car pr)))))
-                          (if (fx>= ntot thresh)
-                            (let* ((ak (concat-i64-vecs nkl 0 (i64-vec-make ntot 0)))
-                                   (av (concat-f64-vecs nvl 0 (s/dw-make-f64-vec-mut ntot 0.0)))
-                                   (cpr (i64-vec-hash-sum ak av 0 ntot))
-                                   (u (i64-vec-len (car cpr)))
-                                   (nthresh (if (fx> (fxshl u 1) 524288) (fxshl u 1) 524288)))
-                              (sparse-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val
-                                                      (list (car cpr)) (list (cdr cpr)) u nthresh))
-                            (sparse-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val
-                                                    nkl nvl ntot thresh)))))))))))))))
+      (let ((spath (pjoin sdir (pvec-ref snames si))))
+        (match (safe-open-stripe-ro spath)
+          ((res/Err e) (res/Err e))
+          ((res/Ok fd)
+           (let* ((sz (fd-size fd))
+                  (hr (open-stripe-parts-pread fd sc sz)))
+             (match hr
+               ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
+               ((res/Ok h)
+                (let* ((mh (fd-mmap-ro fd sz 0))
+                       (_c (fd-close fd)))
+                  (if (fx<= mh 0)
+                    (res/Err (s/DwErrIo (cat "sparse stream mmap failed: " spath)))
+                    (let* ((cms (f/dwstripehandle-col-metas h))
+                           (pk (f/dwcolmeta-pages (pvec-ref cms c-key)))
+                           (pv (f/dwcolmeta-pages (pvec-ref cms c-val)))
+                           (r1 (if (not (fx= (pvec-len pk) (pvec-len pv)))
+                                 (res/Err (s/DwErrCorrupt "mismatched sparse key/val chunk counts"))
+                                 (sparse-stripe-chunks mh pk pv 0 (pvec-len pk) nil nil 0)))
+                           (_u (fd-munmap mh)))
+                      (match r1
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pr)
+                         (let* ((nkl (cons (car pr) kl))
+                                (nvl (cons (cdr pr) vl))
+                                (ntot (fx+ tot (i64-vec-len (car pr)))))
+                           (if (fx>= ntot thresh)
+                             (let* ((ak (concat-i64-vecs nkl 0 (i64-vec-make ntot 0)))
+                                    (av (concat-f64-vecs nvl 0 (s/dw-make-f64-vec-mut ntot 0.0)))
+                                    (cpr (i64-vec-hash-sum ak av 0 ntot))
+                                    (u (i64-vec-len (car cpr)))
+                                    (nthresh (if (fx> (fxshl u 1) 524288) (fxshl u 1) 524288)))
+                               (sparse-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val
+                                                       (list (car cpr)) (list (cdr cpr)) u nthresh))
+                             (sparse-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val
+                                                     nkl nvl ntot thresh))))))))))))))))
 
   ;; Extract Top-N from compact (keys . sums) pair returned by i64-vec-hash-sum using canonical total order.
   (def- pair-topn-loop ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (lim i64)
@@ -1251,11 +1298,15 @@
                                         (hi (vec-ref kb 2))
                                         (span (fx+ (fx- hi base) 1)))
                                    (if (fx<= nw 1)
-                                     (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base hi
-                                                                   (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))
-                                       ((res/Err e) (res/Err e))
-                                       ((res/Ok pr)
-                                        (res/Ok (dense-topn-loop (car pr) (cdr pr) 0 span base top-n ninf 0 nil))))
+                                     (match (res/from-try
+                                              (xa-try (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr)
+                                                        (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base hi
+                                                                                      (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))
+                                                          ((res/Err e) (res/Err e))
+                                                          ((res/Ok pr)
+                                                           (res/Ok (dense-topn-loop (car pr) (cdr pr) 0 span base top-n ninf 0 nil)))))))
+                                       ((res/Ok r) r)
+                                       ((res/Err msg) (res/Err (s/DwErrIo (cat "streaming dense topn failed: " msg)))))
                                      (run-isolated-dense-workers sdir sc snames nw ns c-key c-val base hi span top-n)))
                                  ;; Tier 2: Arbitrary sparse keys via native i64-vec-hash-sum!
                                  (match (res/from-try

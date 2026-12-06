@@ -2077,11 +2077,11 @@
                    nil nil tally)))
         (if (sh/file-p bin)
           (run-marker-check repo-dir "dw_r60 aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
-            "ALIEN-DW R60 REGRESSION SUITE: 7 / 7 PASS" t1)
+            "ALIEN-DW R60 REGRESSION SUITE: 10 / 10 PASS" t1)
           t1)))))
 
 ;; Section dw: the AlienDW M1a-W5C suite (its file and lock tests need the default capabilities), the round-54 and
-;; round-56 strict pure regressions, and the round-60 M2a/M1c regressions in every mode plus AArch64 -O2 under qemu.
+;; round-56 strict pure regressions, and the round-60/64/67 M2a/M1c regressions in every mode plus AArch64 -O2 under qemu.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "dw M1a-W5E suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W5E TEST SUITE: 18 / 18 PASS"
@@ -2093,7 +2093,7 @@
       (list "--strict-types" "--caps" "none") "DW_R56_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r56" "tests/dw/dw_r56_regress_test.aln")
     (run-modes repo-dir alien "dw_r60 regressions --strict-types" "tests/dw/dw_r60_regress_test.aln"
-      (list "--strict-types") "ALIEN-DW R60 REGRESSION SUITE: 7 / 7 PASS" (all-modes))
+      (list "--strict-types") "ALIEN-DW R60 REGRESSION SUITE: 10 / 10 PASS" (all-modes))
     (run-dw-r60-a64 repo-dir alien tmp-dir)))
 
 ;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.

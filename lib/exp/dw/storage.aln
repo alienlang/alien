@@ -166,16 +166,33 @@
   (def- mode-is-dir-p ((m i64)) -> bool
     (and (fx>= m 0) (fx= (fxand m 61440) 16384)))
 
-  ;; Try reading a file, returning DwErrNotFound or DwErrIo.
+  ;; Classify lstat mode of path: 1=regular file (S_IFREG), 0=absent (ENOENT), -1=non-regular (fifo/symlink/dir/dev).
+  (def- safe-lstat-reg-p ((path str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> i64
+                                   (let ((st (sys-lstat path)))
+                                     (cond
+                                       ((null st) 0)
+                                       ((fx= (fxand (nth 2 st) 61440) 32768) 1)
+                                       (t -1))))))
+      ((res/Ok k) (res/Ok k))
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "lstat failed: " path ": " msg))))))
+
+  ;; Verify an open readable fd supports kernel pread64 (succeeds on 0-byte/non-empty regular files; rejects FIFO/ESPIPE & dir/EISDIR).
+  (def- safe-fd-seekable-p ((fd i64)) -> bool (!fs-ro !try)
+    (res/ok-p (res/from-try (xa-try (lambda () -> u8-vec (fd-pread-u8 fd 1 0))))))
+
+  ;; Try reading a regular (non-FIFO, non-symlink) file, returning DwErrNotFound or DwErrIo.
+  ;; Rejects non-regular entries via sys-lstat before read-file so FIFOs fail closed without blocking
+  ;; (residual TOCTOU if replaced between lstat and open because Alien read-file omits O_NONBLOCK outside sandbox).
   (def- safe-read-file ((path str)) -> (res/Result str s/DwErr) (!fs-ro !try)
-    (match (safe-stat-mode path)
+    (match (safe-lstat-reg-p path)
       ((res/Err e) (res/Err e))
-      ((res/Ok m)
-       (if (fx< m 0)
-         (res/Err (s/DwErrNotFound (cat "file not found: " path)))
-         (match (res/from-try (xa-try (lambda () -> str (read-file path))))
-           ((res/Ok bs) (res/Ok bs))
-           ((res/Err msg) (res/Err (s/DwErrIo (cat "read failed: " path ": " msg)))))))))
+      ((res/Ok 0) (res/Err (s/DwErrNotFound (cat "file not found: " path))))
+      ((res/Ok 1)
+       (match (res/from-try (xa-try (lambda () -> str (read-file path))))
+         ((res/Ok bs) (res/Ok bs))
+         ((res/Err msg) (res/Err (s/DwErrIo (cat "read failed: " path ": " msg))))))
+      ((res/Ok _) (res/Err (s/DwErrIo (cat "non-regular file: " path))))))
 
   ;; Try writing a file in M1 buffered mode or M2 durable O_CREAT|O_EXCL|O_NOFOLLOW + fdatasync mode.
   (def- write-file-mode ((mode i64) (path str) (data str) (excl bool)) -> (res/Result bool s/DwErr) (!fs !try)
@@ -264,16 +281,36 @@
               (let ((_c (fd-close dfd)))
                 (safe-readdir dir)))))))))
 
+  ;; Acquire M2 kernel flock (op=1 LOCK_SH, op=2 LOCK_EX) on regular lock-path, rejecting FIFOs/symlinks/dirs before & after open.
+  (def- acquire-flock-op ((lock-path str) (op i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (match (safe-lstat-reg-p lock-path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok -1) (res/Err (s/DwErrIo (cat "non-regular lock path: " lock-path))))
+      ((res/Ok _)
+       (let ((fd (fd-open lock-path 70 420)))
+         ;; 70 = RDWR(2)|CREAT(4)|NOFOLLOW(64)
+         (cond
+           ((fx< fd 0)
+            (res/Err (s/DwErrIo (cat "flock open failed: " lock-path))))
+           ((not (safe-fd-seekable-p fd))
+            (let ((_ (fd-close fd))) (res/Err (s/DwErrIo (cat "non-regular open lock fd: " lock-path)))))
+           (t
+            (match (safe-lstat-reg-p lock-path)
+              ((res/Err e) (let ((_ (fd-close fd))) (res/Err e)))
+              ((res/Ok 1)
+               (if (fx< (fd-flock fd op) 0)
+                 (let ((_ (fd-close fd)))
+                   (res/Err (if (fx= op 2)
+                              (s/DwErrLocked (cat "flock LOCK_EX failed: " lock-path))
+                              (s/DwErrIo (cat "flock LOCK_SH failed: " lock-path)))))
+                 (res/Ok fd)))
+              ((res/Ok _)
+               (let ((_ (fd-close fd)))
+                 (res/Err (s/DwErrIo (cat "non-regular lock path after open: " lock-path))))))))))))
+
   ;; Acquire M2 exclusive kernel flock on lock-path, returning open fd >= 0.
-  (def- acquire-flock ((lock-path str)) -> (res/Result i64 s/DwErr) (!fs)
-    (let ((fd (fd-open lock-path 70 420)))
-      ;; 70 = RDWR(2)|CREAT(4)|NOFOLLOW(64)
-      (cond
-        ((fx< fd 0)
-         (res/Err (s/DwErrIo (cat "flock open failed: " lock-path))))
-        ((fx< (fd-flock fd 2) 0)
-         (let ((_ (fd-close fd))) (res/Err (s/DwErrLocked (cat "flock LOCK_EX failed: " lock-path)))))
-        (t (res/Ok fd)))))
+  (def- acquire-flock ((lock-path str)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (acquire-flock-op lock-path 2))
 
   ;; Release M2 flock fd cleanly.
   (def- release-flock ((fd i64)) -> i64 (!fs)
@@ -308,32 +345,37 @@
       (let ((v (dw-parse-manifest-ver (car entries))))
         (scan-max-ver (cdr entries) (if (fx> v best) v best)))))
 
-  ;; Read advisory CURRENT hint FIRST (if present and CRC-valid -> hint_ver, else -1),
-  ;; THEN scan snapshots/v_*.alndwc to resolve v_max, failing closed if hint_ver > v_max!
-  (def- resolve-head-ver ((tdir str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
-    (let* ((cur-path (pjoin tdir "CURRENT"))
-           (hint-ver (match (safe-stat-mode cur-path)
-                       ((res/Err _) -1)
-                       ((res/Ok m)
-                        (if (fx< m 0)
-                          -1
-                          (match (safe-read-file cur-path)
-                            ((res/Err _) -1)
-                            ((res/Ok cbs)
-                             (match (f/dw-current-decode cbs)
-                               ((res/Ok hv) hv)
-                               ((res/Err _) -1)))))))))
-      (match (safe-readdir (pjoin tdir "snapshots"))
-        ((res/Err e) (res/Err e))
-        ((res/Ok entries)
-         (let ((vmax (scan-max-ver entries -1)))
-           (cond
-             ((fx< vmax 0) (res/Err (s/DwErrCorrupt "no valid snapshot manifest found")))
-             ((and (fx>= hint-ver 0) (fx> hint-ver vmax))
-              (res/Err (s/DwErrCorrupt "CURRENT version exceeds highest snapshot manifest (lost head)")))
-             (t (res/Ok vmax))))))))
+  ;; Read advisory CURRENT hint: absent -> -1, non-regular/FIFO/unreadable -> DwErrIo, corrupt payload -> -1.
+  (def- read-current-hint ((cur-path str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
+    (match (safe-lstat-reg-p cur-path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok 0) (res/Ok -1))
+      ((res/Ok 1)
+       (match (safe-read-file cur-path)
+         ((res/Err (s/DwErrNotFound _)) (res/Ok -1))
+         ((res/Err e) (res/Err e))
+         ((res/Ok cbs)
+          (match (f/dw-current-decode cbs)
+            ((res/Ok hv) (res/Ok hv))
+            ((res/Err _) (res/Ok -1))))))
+      ((res/Ok _) (res/Err (s/DwErrIo (cat "non-regular CURRENT entry: " cur-path))))))
 
-  ;; Verify every referenced stripe and delete-vector basename is valid, unique, and exists on disk.
+  ;; Read advisory CURRENT hint FIRST, THEN scan snapshots/v_*.alndwc to resolve v_max, failing closed if hint_ver > v_max!
+  (def- resolve-head-ver ((tdir str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
+    (match (read-current-hint (pjoin tdir "CURRENT"))
+      ((res/Err e) (res/Err e))
+      ((res/Ok hint-ver)
+       (match (safe-readdir (pjoin tdir "snapshots"))
+         ((res/Err e) (res/Err e))
+         ((res/Ok entries)
+          (let ((vmax (scan-max-ver entries -1)))
+            (cond
+              ((fx< vmax 0) (res/Err (s/DwErrCorrupt "no valid snapshot manifest found")))
+              ((and (fx>= hint-ver 0) (fx> hint-ver vmax))
+               (res/Err (s/DwErrCorrupt "CURRENT version exceeds highest snapshot manifest (lost head)")))
+              (t (res/Ok vmax)))))))))
+
+  ;; Verify every referenced stripe and delete-vector basename is valid, unique, and a regular file on disk.
   (def- verify-refs-exist ((dir str) (names (pvec str)) (is-stripe bool) (i i64) (n i64)
                            (seen (map str bool))) -> (res/Result bool s/DwErr) (!fs-ro !try)
     (if (fx>= i n)
@@ -345,12 +387,11 @@
           ((map-has seen nm)
            (res/Err (s/DwErrCorrupt (cat "duplicate data filename in manifest: " nm))))
           (t
-           (match (safe-stat-mode (pjoin dir nm))
+           (match (safe-lstat-reg-p (pjoin dir nm))
              ((res/Err e) (res/Err e))
-             ((res/Ok m)
-              (if (fx< m 0)
-                (res/Err (s/DwErrCorrupt (cat "missing referenced data file: " nm)))
-                (verify-refs-exist dir names is-stripe (fx+ i 1) n (map-put seen nm t))))))))))
+             ((res/Ok 0) (res/Err (s/DwErrCorrupt (cat "missing referenced data file: " nm))))
+             ((res/Ok 1) (verify-refs-exist dir names is-stripe (fx+ i 1) n (map-put seen nm t)))
+             ((res/Ok _) (res/Err (s/DwErrIo (cat "non-regular referenced data file: " nm))))))))))
 
   ;; Load and validate manifest snapshots/v_<ver>.alndwc (CRC32C + schema + unique referenced file existence).
   (def dw-open-manifest ((tdir str) (ver i64)) -> (res/Result f/DwManifest s/DwErr) (!fs-ro !try)
@@ -623,8 +664,7 @@
         (hinc (f/dwmanifest-incarnation head-m))
         (htx (f/dwmanifest-last-tx-id head-m)))
     (cond
-      ((and (not (fx= req-codec (f/CODEC-NONE))) (not (fx= req-codec (f/CODEC-DEFLATE)))
-            (not (fx= req-codec (f/CODEC-LZ4))))
+      ((not (f/dw-valid-codec-p req-codec))
        (res/Err (s/DwErrInvalidArg "unsupported ALNDW1 compression codec")))
       ((and (fx>= expected-parent 0) (not (fx= head-ver expected-parent)))
        (res/Err (s/DwErrConflict "optimistic concurrency conflict: expected_parent != head")))
@@ -680,10 +720,10 @@
                   (let* ((next-ver (fx+ head-ver 1))
                          (sc (f/dwmanifest-schema head-m))
                          (next-mpath (pjoin (pjoin tdir "snapshots") (cat "v_" (str next-ver) ".alndwc"))))
-                    (match (safe-stat-mode next-mpath)
+                    (match (safe-lstat-reg-p next-mpath)
                       ((res/Err e) (res/Err e))
-                      ((res/Ok nm-mode)
-                       (if (fx>= nm-mode 0)
+                      ((res/Ok nm-k)
+                       (if (not (fx= nm-k 0))
                          (res/Err (s/DwErrCorrupt "next snapshot file already exists"))
                          (match (stage-stripes-loop mode tdir sc next-ver new-stripes req-codec 0 (pvec-len new-stripes) (pvec-empty))
                            ((res/Err e) (res/Err e))
@@ -1155,29 +1195,28 @@
            (match (ensure-dir-ok ldir)
              ((res/Err e) (res/Err e))
              ((res/Ok _)
-              (let ((gfd (fd-open (pjoin ldir ".gate.flock") (fd-rdwr-creat-nofollow) 420)))
-                (cond
-                  ((fx< gfd 0) (res/Err (s/DwErrIo "failed to open leases/.gate.flock")))
-                  ((fx< (fd-flock gfd 1) 0)
-                   (let ((_c (fd-close gfd))) (res/Err (s/DwErrIo "failed LOCK_SH on leases/.gate.flock"))))
-                  (t
-                   (let* ((mpath (pjoin (pjoin tdir "snapshots") (cat "v_" (str ver) ".alndwc")))
-                          (lres
-                            (match (safe-stat-mode mpath)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok mm)
-                               (if (fx< mm 0)
-                                 (res/Err (s/DwErrNotFound (cat "snapshot version vanished before lease: v_" (str ver))))
-                                 (match (open-unique-lease-file ldir ver 1 8)
-                                   ((res/Err e) (res/Err e))
-                                   ((res/Ok pr)
-                                    (let ((fd (car pr)) (lpath (cdr pr)))
-                                      (if (fx< (fd-flock fd 1) 0)
-                                        (let* ((_u (try-unlink lpath)) (_c (fd-close fd)))
-                                          (res/Err (s/DwErrIo (cat "failed LOCK_SH on reader lease: " lpath))))
-                                        (res/Ok (make-dwreaderlease ver fd lpath))))))))))
-                          (_rg (release-flock gfd)))
-                     lres)))))))))))
+              (match (acquire-flock-op (pjoin ldir ".gate.flock") 1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok gfd)
+                 (let* ((mpath (pjoin (pjoin tdir "snapshots") (cat "v_" (str ver) ".alndwc")))
+                        (lres
+                          (match (safe-lstat-reg-p mpath)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok 0)
+                             (res/Err (s/DwErrNotFound (cat "snapshot version vanished before lease: v_" (str ver)))))
+                            ((res/Ok 1)
+                             (match (open-unique-lease-file ldir ver 1 8)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok pr)
+                                (let ((fd (car pr)) (lpath (cdr pr)))
+                                  (if (fx< (fd-flock fd 1) 0)
+                                    (let* ((_u (try-unlink lpath)) (_c (fd-close fd)))
+                                      (res/Err (s/DwErrIo (cat "failed LOCK_SH on reader lease: " lpath))))
+                                    (res/Ok (make-dwreaderlease ver fd lpath)))))))
+                            ((res/Ok _)
+                             (res/Err (s/DwErrIo (cat "non-regular snapshot manifest: v_" (str ver)))))))
+                        (_rg (release-flock gfd)))
+                   lres))))))))))
 
   ;; Release an active online reader lease cleanly (unlink FIRST while still locked, then LOCK_UN + close).
   (def dw-release-reader-lease ((lease DwReaderLease)) -> bool (!fs !try)
@@ -1185,20 +1224,42 @@
            (_r (release-flock (dwreaderlease-fd lease))))
       t))
 
-  ;; Classify lstat mode of a lease path: 1=regular file, 0=absent (ENOENT), -1=non-regular (dir/symlink/fifo).
-  (def- safe-lstat-reg-p ((path str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> i64
-                                   (let ((st (sys-lstat path)))
-                                     (cond
-                                       ((null st) 0)
-                                       ((fx= (fxand (nth 2 st) 61440) 32768) 1)
-                                       (t -1))))))
-      ((res/Ok k) (res/Ok k))
-      ((res/Err msg) (res/Err (s/DwErrIo (cat "lstat failed on lease entry: " msg))))))
+  ;; Probe one regular lease entry: check sys-lstat S_IFREG before O_RDONLY|O_NOFOLLOW open so FIFOs never block,
+  ;; then verify the open fd is seekable via pread64 (rejecting ESPIPE/EISDIR) and re-check lstat before LOCK_EX|LOCK_NB.
+  ;; Residual TOCTOU exists only if a concurrent writer swaps a regular file for a FIFO between lstat and fd-open
+  ;; because Alien fd-open portable flags currently lack O_NONBLOCK.
+  (def- probe-one-lease ((lpath str) (nm str) (lv i64) (min-keep i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (match (safe-lstat-reg-p lpath)
+      ((res/Err e) (res/Err e))
+      ((res/Ok 0) (res/Ok min-keep))
+      ((res/Ok 1)
+       (let ((fd (fd-open lpath (fd-rdonly-nofollow) 0)))
+         (cond
+           ((fx= fd -2) (res/Ok min-keep))
+           ((fx< fd 0) (res/Err (s/DwErrIo (cat "cannot probe lease file: " nm))))
+           ((not (safe-fd-seekable-p fd))
+            (let ((_c (fd-close fd)))
+              (res/Err (s/DwErrIo (cat "non-regular open fd in leases dir: " nm)))))
+           (t
+            (match (safe-lstat-reg-p lpath)
+              ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
+              ((res/Ok 0) (let ((_c (fd-close fd))) (res/Ok min-keep)))
+              ((res/Ok 1)
+               (let ((rc (fd-flock fd 6)))
+                 ;; 6 = LOCK_EX(2)|LOCK_NB(4): rc < 0 means active reader holds LOCK_SH -> MUST preserve >= lv!
+                 (if (fx< rc 0)
+                   (let ((_c (fd-close fd)))
+                     (res/Ok (if (fx< lv min-keep) lv min-keep)))
+                   (let* ((_u (try-unlink lpath))
+                          (_r (release-flock fd)))
+                     (res/Ok min-keep)))))
+              ((res/Ok _)
+               (let ((_c (fd-close fd)))
+                 (res/Err (s/DwErrIo (cat "non-regular entry in leases dir: " nm))))))))))
+      ((res/Ok _)
+       (res/Err (s/DwErrIo (cat "non-regular entry in leases dir: " nm))))))
 
-  ;; Scan leases/ under exclusive commit+gate locks: probe each l_<v>_<hex>.flock with non-blocking LOCK_EX|LOCK_NB (6).
-  ;; Opens O_RDONLY|O_NOFOLLOW (64) so other-user 0644 leases can be probed; active leases clamp min-keep down to v,
-  ;; stale leases are unlinked, and non-ENOENT open errors or non-regular entries (dirs/symlinks) fail CLOSED!
+  ;; Scan leases/ under exclusive commit+gate locks: probe each l_<v>_<hex>.flock non-blockingly and fail closed on anomalies.
   (def- probe-leases-loop ((ldir str) (entries (list str)) (min-keep i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
     (if (null entries)
       (res/Ok min-keep)
@@ -1206,36 +1267,9 @@
              (lv (dw-parse-lease-ver nm)))
         (if (fx< lv 0)
           (probe-leases-loop ldir (cdr entries) min-keep)
-          (let* ((lpath (pjoin ldir nm))
-                 ;; Portable 64 = O_RDONLY|O_NOFOLLOW|O_CLOEXEC (works on 0644/0444 leases, never creates).
-                 (fd (fd-open lpath (fd-rdonly-nofollow) 0)))
-            (cond
-              ((fx= fd -2)
-               ;; -ENOENT (-2): lease file was concurrently unlinked on reader release.
-               (probe-leases-loop ldir (cdr entries) min-keep))
-              ((fx< fd 0)
-               ;; Any non-ENOENT open failure (EACCES/EMFILE/ELOOP) MUST fail closed to protect active readers!
-               (res/Err (s/DwErrIo (cat "cannot probe lease file: " nm))))
-              (t
-               (match (safe-lstat-reg-p lpath)
-                 ((res/Err e)
-                  (let ((_c (fd-close fd))) (res/Err e)))
-                 ((res/Ok 0)
-                  (let ((_c (fd-close fd)))
-                    (probe-leases-loop ldir (cdr entries) min-keep)))
-                 ((res/Ok 1)
-                  (let ((rc (fd-flock fd 6)))
-                    ;; 6 = LOCK_EX(2)|LOCK_NB(4): rc < 0 means active reader holds LOCK_SH -> MUST preserve >= lv!
-                    (if (fx< rc 0)
-                      (let ((_c (fd-close fd)))
-                        (probe-leases-loop ldir (cdr entries) (if (fx< lv min-keep) lv min-keep)))
-                      (let* ((_u (try-unlink lpath))
-                             (_r (release-flock fd)))
-                        (probe-leases-loop ldir (cdr entries) min-keep)))))
-                 ((res/Ok _)
-                  ;; Non-regular entry (directory/FIFO/etc.) MUST fail closed instead of unlinking or skipping!
-                  (let ((_c (fd-close fd)))
-                    (res/Err (s/DwErrIo (cat "non-regular entry in leases dir: " nm)))))))))))))
+          (match (probe-one-lease (pjoin ldir nm) nm lv min-keep)
+            ((res/Err e) (res/Err e))
+            ((res/Ok mk) (probe-leases-loop ldir (cdr entries) mk)))))))
 
   ;; Execute online lease-aware vacuum body under exclusive M2 commit+gate locks!
   (def- vacuum-online-under-lock ((tdir str) (keep-versions i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)

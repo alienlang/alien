@@ -82,6 +82,13 @@
   (def dw-valid-codec-p ((tag i64)) -> bool
     (and (fx>= tag (CODEC-NONE)) (fx<= tag (CODEC-LZMA))))
 
+  ;; Verify a page decoder Result matches expected ulen bytes, wrapping errors into DwErrCorrupt.
+  (def- check-dec-res ((name str) (ulen i64) (r (res/Result str str))) -> (res/Result str s/DwErr)
+    (match r
+      ((res/Err msg) (res/Err (s/DwErrCorrupt (cat name " decode failed: " msg))))
+      ((res/Ok dec)
+       (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt (cat name " decoded len != uncomp_len")))))))
+
   ;; Bomb-capped decompression of one ALNDW1 page payload for any supported codec tag (0..5).
   ;; Self-enforces 0 <= ulen <= DW-MAX-COL-UNCOMP (16 MiB) before touching any decoder.
   (def dw-decompress-page-bytes ((payload str) (codec i64) (ulen i64)) -> (res/Result str s/DwErr)
@@ -89,29 +96,12 @@
       ((or (fx< ulen 0) (fx> ulen (s/DW-MAX-COL-UNCOMP)))
        (res/Err (s/DwErrCorrupt "page uncomp_len exceeds hard 16 MiB cap")))
       ((fx= codec (CODEC-NONE))
-       (if (fx= (len payload) ulen)
-         (res/Ok payload)
-         (res/Err (s/DwErrCorrupt "raw page byte length != uncomp_len"))))
-      ((fx= codec (CODEC-LZ4))
-       (match (lz4/block-decompress-limit payload ulen)
-         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "lz4 decode failed: " msg))))
-         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "lz4 decoded len != uncomp_len"))))))
-      ((fx= codec (CODEC-SNAPPY))
-       (match (snappy/decompress-limit payload ulen)
-         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "snappy decode failed: " msg))))
-         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "snappy decoded len != uncomp_len"))))))
-      ((fx= codec (CODEC-ZSTD))
-       (match (zstd/decompress-limits payload ulen 8388608)
-         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "zstd decode failed: " msg))))
-         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "zstd decoded len != uncomp_len"))))))
-      ((fx= codec (CODEC-LZMA))
-       (match (lzma/lzma-decode-opts payload (clim/make-codeclimits ulen 8388608 ulen))
-         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "lzma decode failed: " msg))))
-         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "lzma decoded len != uncomp_len"))))))
-      ((fx= codec (CODEC-DEFLATE))
-       (match (z/deflate-decompress-limit payload ulen)
-         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "deflate decode failed: " msg))))
-         ((res/Ok dec) (if (fx= (len dec) ulen) (res/Ok dec) (res/Err (s/DwErrCorrupt "deflate decoded len != uncomp_len"))))))
+       (if (fx= (len payload) ulen) (res/Ok payload) (res/Err (s/DwErrCorrupt "raw page byte length != uncomp_len"))))
+      ((fx= codec (CODEC-LZ4)) (check-dec-res "lz4" ulen (lz4/block-decompress-limit payload ulen)))
+      ((fx= codec (CODEC-SNAPPY)) (check-dec-res "snappy" ulen (snappy/decompress-limit payload ulen)))
+      ((fx= codec (CODEC-ZSTD)) (check-dec-res "zstd" ulen (zstd/decompress-limits payload ulen 8388608)))
+      ((fx= codec (CODEC-LZMA)) (check-dec-res "lzma" ulen (lzma/lzma-decode-opts payload (clim/make-codeclimits ulen 8388608 ulen))))
+      ((fx= codec (CODEC-DEFLATE)) (check-dec-res "deflate" ulen (z/deflate-decompress-limit payload ulen)))
       (t (res/Err (s/DwErrCorrupt "unknown ALNDW1 codec tag")))))
 
   ;; Persistent TABLE_META lock_mode: M1_LOCKDIR.
