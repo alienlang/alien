@@ -1,7 +1,10 @@
 ;;; tools/scripts/bench_docs_stack_svg.aln -- Linear-scale SVG chart builders for AlienDB, AlienWeb, AlienDW, and A100 GPU ML
 
 (module bench_docs_stack_svg
-  (export build-svg-db build-svg-web build-svg-dw build-svg-ml-a100)
+  (export build-svg-db build-svg-web build-svg-dw build-svg-ml-a100
+          emit-stack-panel db-collect-rows db-fmt-ms db-panel-badge
+          web-collect-rows-key web-fmt-rate web-panel-badge
+          a100-collect-rows a100-row-pairs a100-panel-badge)
   (import exp.str :as s)
   (import exp.sjson :as j)
   (import bench_docs_common)
@@ -72,7 +75,7 @@
           win drawn-refs above-v below-v fmt-fn acc2))))
 
   ;; Emits a complete linear-scale panel card with 4 px visibility window, verbal outliers, and optional bottom badge.
-  (def- emit-stack-panel (px py panel-w panel-h row-y0 stride bar-h title subtitle rows higher-better fmt-fn badge acc)
+  (def emit-stack-panel (px py panel-w panel-h row-y0 stride bar-h title subtitle rows higher-better fmt-fn badge acc)
     (let* ((bw-max (f64- panel-w 28.0))
            (mdot-sep (cat " " (u-mdot) " "))
            (vis-items (lfilter-map
@@ -139,7 +142,7 @@
       (valid-pos-float (jget-raw res ekey))))
 
   ;; Collects 7-database rows #(ekey label ms color is-alien) for one AlienDB benchmark workload.
-  (def- db-collect-rows (db wkey specs acc)
+  (def db-collect-rows (db wkey specs acc)
     (if (null specs)
       (reverse acc)
       (let* ((sp (car specs))
@@ -149,7 +152,7 @@
           (cons (vec ekey (at sp 1) val (at sp 2) (at sp 3)) acc)))))
 
   ;; Formats an AlienDB millisecond measurement with 2 decimals and commas, or scientific notation at >= 1e9.
-  (def- db-fmt-ms (v)
+  (def db-fmt-ms (v)
     (cond
       ((null v) "n/a")
       ((or (f64-ge v 1.0e10) (f64-ge (round-even-f64 v 0) 1.0e9)) (conc-fmt-sci v "ms"))
@@ -186,7 +189,7 @@
       (cons nil (bsvg/vis-pick-fitting cands 9.0 344.0))))
 
   ;; Builds a dynamic speedup callout badge comparing AlienDB/AlienDW against competitors, using neutral slate when trailing.
-  (def- db-panel-badge (rows)
+  (def db-panel-badge (rows)
     (let* ((al-list (lfilter-map (lambda (r) (if (and (at r 4) (pos-f64-p (at r 2))) (at r 2) nil)) rows))
            (al (if (null al-list) nil (car al-list))))
       (if (not (pos-f64-p al))
@@ -325,7 +328,7 @@
       (valid-pos-float (jget-raw ent "rate_per_sec"))))
 
   ;; Collects 4-arm rows #(arm label rate color is-alien) for one AlienWeb workload, preferring alien-key when present.
-  (def- web-collect-rows-key (web wkey alien-key specs acc)
+  (def web-collect-rows-key (web wkey alien-key specs acc)
     (if (null specs)
       (reverse acc)
       (let* ((sp (car specs))
@@ -338,7 +341,7 @@
           (cons (vec arm (at sp 1) val (at sp 2) (at sp 3)) acc)))))
 
   ;; Formats a throughput rate with unit (req/s, RPC/s, pages/s), promoting k/M/sci tiers at rounding boundaries.
-  (def- web-fmt-rate (v unit)
+  (def web-fmt-rate (v unit)
     (cond
       ((null v) "n/a")
       ((or (f64-ge v 1.0e10) (f64-ge (round-even-f64 (f64/ v 1000000.0) 1) 1000.0)) (conc-fmt-sci v unit))
@@ -375,7 +378,7 @@
                nil)))))))
 
   ;; Builds an honest width-checked callout badge showing AlienWeb vs Go, Node.js, and minimal C -O3.
-  (def- web-panel-badge (web wkey alien-key)
+  (def web-panel-badge (web wkey alien-key)
     (let* ((al0 (get-web-rate web wkey alien-key))
            (al (if (pos-f64-p al0) al0 (get-web-rate web wkey "alien")))
            (cv (get-web-rate web wkey "c"))
@@ -587,7 +590,7 @@
       (cons (valid-pos-float (jget-raw cm al-key)) (valid-pos-float (jget-raw cm pt-key)))))
 
   ;; Collects paired rows #(label aln-ms pt-ms) for A100 inference specs #(label model dtype).
-  (def- a100-collect-rows (a100 specs phase cell al-key pt-key acc)
+  (def a100-collect-rows (a100 specs phase cell al-key pt-key acc)
     (if (null specs)
       (reverse acc)
       (let* ((sp (car specs))
@@ -596,7 +599,7 @@
           (cons (vec (at sp 0) (car pr) (cdr pr)) acc)))))
 
   ;; Extracts (aln . pt) cons pairs from paired row vectors for badge tallying.
-  (def- a100-row-pairs (rows)
+  (def a100-row-pairs (rows)
     (lmap (lambda (r) (cons (at r 1) (at r 2))) rows))
 
   ;; Returns t when at least one paired row holds a positive Alien-ML or PyTorch measurement.
@@ -628,7 +631,7 @@
           (a100-tally-loop (cdr pairs) total wins losses ties win-rev)))))
 
   ;; Builds the dynamic A100 badge combining chart speedup range with verified full-sweep win counts.
-  (def- a100-panel-badge (pairs a100 kind win-key pt-key tie-key show-pt-zero)
+  (def a100-panel-badge (pairs a100 kind win-key pt-key tie-key show-pt-zero)
     (let* ((res (a100-tally-loop pairs 0 0 0 0 nil))
            (total (at res 0))
            (wins (at res 1))

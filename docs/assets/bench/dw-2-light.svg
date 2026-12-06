@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 216" width="390" height="216" role="img" aria-label="AlienDW: Top-20 Group-By (Q3)">
+  <title>AlienDW: Top-20 Group-By (Q3)</title>
+  <desc>1M-row high-cardinality top-20 group-by at 8 threads.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="212.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">AlienDW: Top-20 Group-By (Q3)</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#57606a">T=8 pinned cores · Lower is better</text>
+  <text x="16.0" y="60.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienDW</text>
+  <text x="370.0" y="60.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">1.61 ms</text>
+  <rect x="16.0" y="65.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="65.5" width="70.8" height="10.0" rx="3" fill="#0f766e"/>
+  <text x="16.0" y="91.0" font-size="10.6" font-weight="600" fill="#57606a">DuckDB</text>
+  <text x="370.0" y="91.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">5.10 ms</text>
+  <rect x="16.0" y="96.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="96.5" width="224.3" height="10.0" rx="3" fill="#0284c7"/>
+  <text x="16.0" y="122.0" font-size="10.6" font-weight="600" fill="#57606a">Polars</text>
+  <text x="370.0" y="122.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">8.05 ms</text>
+  <rect x="16.0" y="127.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="127.5" width="354.0" height="10.0" rx="3" fill="#b45309"/>
+  <text x="16.0" y="153.0" font-size="10.6" font-weight="600" fill="#57606a">DataFusion</text>
+  <text x="370.0" y="153.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">6.22 ms</text>
+  <rect x="16.0" y="158.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="158.5" width="273.5" height="10.0" rx="3" fill="#4f46e5"/>
+  <rect x="16.0" y="184.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="193.0" y="198.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">3.17x faster vs DuckDB · 3.86x vs DataFusion · 5.00x vs Polars</text>
+</svg>
