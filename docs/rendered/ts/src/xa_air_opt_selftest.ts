@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 89 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1631,6 +1631,82 @@ function xaAirOptStW8aSbposParamFoldP(): unknown {
   );
 }
 
+/** W9A: `l.store` + gated `call.rt` preserves both `sb-not2` and `nz`, folding second guards. */
+// local
+function xaAirOptStW9aStorePreservesSbP(): unknown {
+  return xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x) (= (q val) (call.rt (sym rt_ffi_write_i64) x x x))", 1n);
+}
+
+/** W9A negative: `l.tc.store` STILL kills `sb-not2` (delegates to existing ffi-guard-tc-store-diamond). */
+// local
+function xaAirOptStW9aTcStoreKillsSbP(): unknown {
+  return xaAirOptStFfiSandboxP("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2n);
+}
+
+/** W9A: `rt_ffi_write_i64` with non-zero offset unconditionally marks `p1` as `nz`. */
+// local
+function xaAirOptStW9aNzUnconditionalP(): unknown {
+  const args = [[sym("imm-sym"), "rt_ffi_write_i64"], [sym("var"), "p"], [sym("var"), "off"], [sym("var"), "v"]];
+  const m = xaAirOptLSbposRtNzArgs("rt_ffi_write_i64", args, new Map(), new Map());
+  const args2 = [[sym("imm-sym"), "rt_ffi_ptr_add"], [sym("var"), "q"], [sym("var"), "d"]];
+  const m2 = xaAirOptLSbposRtNzArgs("rt_ffi_ptr_add", args2, new Map(), new Map());
+  return (
+    al_bool(m.has("p")) &&
+    (al_bool((al_len(m) === 1n)) && (al_bool(m2.has("q")) && al_bool((al_len(m2) === 1n))))
+  );
+}
+
+/** W9A positive: `(facts fix)` param and `rt_ffi_scan_copy_json_str` return fold `(l.eq (l.and (l.val.bits v) 7) 0)` to true. */
+// local
+function xaAirOptStW9aFixTagFoldP(): unknown {
+  const src = "(air-module w9a_fixtag (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (vb i64) (l.val.bits p)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))) (func g ((a val) (b val) (c val) (d val) (e val) (h val)) -> (i64) (attrs (effects read write trap)) (block entry ((a val) (b val) (c val) (d val) (e val) (h val)) (= (rv val) (call.rt (sym rt_ffi_scan_copy_json_str) a b c d e h)) (jump (join rv))) (block join ((jv val fix)) (= (rb i64) (l.val.bits jv)) (= (a7 i64) (l.and rb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))))";
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  const gn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "g"));
+  return (
+    al_truthy(fn)
+      ? (
+        al_truthy(gn)
+          ? (
+            (xaAirOptStCountOp(fn, "l.and") === 0n)
+              ? ((xaAirOptStCountOp(gn, "l.and") === 0n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** W9A: `(l.ne (l.and (l.val.bits v) 7) 0)` folds to false when v is known fix. */
+// local
+function xaAirOptStW9aNfixTagFoldP(): unknown {
+  const src = "(air-module w9a_nfix (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (pb i64) (l.val.bits p)) (= (a7 i64) (l.and pb (i 7))) (= (tg b1) (l.ne a7 (i 0))) (br tg cold done)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))";
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? ((xaAirOptStCountOp(fn, "l.ne") === 0n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      : null
+  );
+}
+
+/** W9A negative: an unknown `val` param does NOT fold fixnum tag checks. */
+// local
+function xaAirOptStW9aUnknownNoFoldP(): unknown {
+  const src = "(air-module w9a_unk (func f ((v val)) -> (i64) (attrs (effects read trap)) (block entry ((v val)) (= (vb i64) (l.val.bits v)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg done cold)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))";
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? ((xaAirOptStCountOp(fn, "l.eq") === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      : null
+  );
+}
+
 /** Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls. */
 // local
 function xaAirOptStFfiMvChecks(): unknown {
@@ -1651,7 +1727,7 @@ function xaAirOptStFfiMvChecks(): unknown {
     xaAirOptStCheck(xaAirOptHInlineLeafRtP("rt_ffi_find_json_special"), "h-inline-leaf-rt-ffi"),
     xaAirOptStCheck(al_bool((!al_truthy(xaAirOptHInlineLeafRtP("rt_sandbox_tick")))), "h-inline-leaf-rt-not-tick"),
     xaAirOptStCheck(al_bool((!al_truthy(xaAirOptHInlineLeafRtP("rt_b_char_code_at")))), "h-inline-leaf-rt-not-non-ffi"),
-    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2n), "ffi-guard-store-diamond"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 1n), "ffi-guard-store-diamond"),
     xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2n), "ffi-guard-tc-store-diamond"),
     xaAirOptStCheck(xaAirOptStFfiSandboxAbnormalP(), "ffi-guard-handler-loop"),
     xaAirOptStCheck(xaAirOptStFfiSandboxKeyP(), "ffi-guard-canonical-key"),
@@ -1662,7 +1738,13 @@ function xaAirOptStFfiMvChecks(): unknown {
     xaAirOptStCheck(xaAirOptStW8aFnFixMapP(), "w8a-fn-slot-fix-map"),
     xaAirOptStCheck(xaAirOptStW8aInitFixVP(), "w8a-init-fix-v-params"),
     xaAirOptStCheck(xaAirOptStW8aRtNzArgsP(), "w8a-rt-nz-args-new-ffi"),
-    xaAirOptStCheck(xaAirOptStW8aSbposParamFoldP(), "w8a-sbpos-param-fix-fold")
+    xaAirOptStCheck(xaAirOptStW8aSbposParamFoldP(), "w8a-sbpos-param-fix-fold"),
+    xaAirOptStCheck(xaAirOptStW9aStorePreservesSbP(), "w9a-store-preserves-sb"),
+    xaAirOptStCheck(xaAirOptStW9aTcStoreKillsSbP(), "w9a-tc-store-kills-sb"),
+    xaAirOptStCheck(xaAirOptStW9aNzUnconditionalP(), "w9a-nz-unconditional"),
+    xaAirOptStCheck(xaAirOptStW9aFixTagFoldP(), "w9a-fix-tag-fold"),
+    xaAirOptStCheck(xaAirOptStW9aNfixTagFoldP(), "w9a-nfix-tag-fold"),
+    xaAirOptStCheck(xaAirOptStW9aUnknownNoFoldP(), "w9a-unknown-no-fold")
   ];
 }
 

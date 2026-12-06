@@ -1946,6 +1946,8 @@ function xaBeX64GuardSelftest(cmod0) {
  */
 function xaBeX64Selftest() {
   const _jtblMaskCheck = xaBeX64JtblMaskSelftest();
+  const _peepSextCheck = xaBeX64PeepSextSelftest();
+  const _peepCtzCheck = xaBeX64PeepCtzSelftest();
   const abiVec = xaBeX64RtAbi("rt_b_vec");
   const abiCons = xaBeX64RtAbi("rt_b_cons");
   const abiFxadd = xaBeX64RtAbi("rt_b_fx_add");

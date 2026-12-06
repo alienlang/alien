@@ -1306,3 +1306,101 @@
     (cons (list 72 11 0 10))
     (cons (list 0 l-skip))))
 
+;; Helper: true if any instruction in `ir` has opcode `op`.
+(def- xa-be-x64-st-has-op-p (ir op)
+  (cond
+    ((null ir) nil)
+    ((fx= (car (car ir)) op) t)
+    (t (xa-be-x64-st-has-op-p (cdr ir) op))))
+
+;; Unit tests (positive and negative) for generalized dead in-place `movs{b,w,l}q` before equal/narrower stores.
+(def xa-be-x64-peep-sext-selftest ()
+  (let* (;; Positive 1: movslq rdx across 3 independent straight-line insns before 32-bit store, rdx dead.
+         (p1 (xa-be-x64-liveness-opt
+               (list (list 135 2 0 0) (list 145 32 2 2)
+                     (list 14 6 1 -4) (list 148 11 0 6 1 0) (list 135 0 11 0)
+                     (list 136 7 0 2) (list 21))))
+         ;; Positive 2: movswq rdx before 16-bit store, rdx dead.
+         (p2 (xa-be-x64-liveness-opt
+               (list (list 143 2 0 0) (list 145 16 2 2) (list 144 7 0 2) (list 21))))
+         ;; Positive 3: movslq rdx before indexed 32-bit store, rdx dead.
+         (p3 (xa-be-x64-liveness-opt
+               (list (list 135 2 0 0) (list 145 32 2 2) (list 43 7 6 2) (list 21))))
+         ;; Negative 1: rdx live after 32-bit store.
+         (n1 (xa-be-x64-liveness-opt
+               (list (list 135 2 0 0) (list 145 32 2 2) (list 136 7 0 2) (list 23 0 2) (list 21))))
+         ;; Negative 2: rdx used as base address of store.
+         (n2 (xa-be-x64-liveness-opt
+               (list (list 135 2 0 0) (list 145 32 2 2) (list 136 2 0 2) (list 21))))
+         ;; Negative 3: movslq before 64-bit store.
+         (n3 (xa-be-x64-liveness-opt
+               (list (list 135 2 0 0) (list 145 32 2 2) (list 3 7 0 2) (list 21))))
+         ;; Negative 4: movswq before wider 32-bit store.
+         (n4 (xa-be-x64-liveness-opt
+               (list (list 143 2 0 0) (list 145 16 2 2) (list 136 7 0 2) (list 21))))
+         ;; Negative 5: rdx used as index register in indexed store.
+         (n5 (xa-be-x64-liveness-opt
+               (list (list 135 2 0 0) (list 145 32 2 2) (list 43 7 2 2) (list 21)))))
+    (if (and (not (xa-be-x64-st-has-op-p p1 145))
+             (not (xa-be-x64-st-has-op-p p2 145))
+             (not (xa-be-x64-st-has-op-p p3 145))
+             (xa-be-x64-st-has-op-p n1 145)
+             (xa-be-x64-st-has-op-p n2 145)
+             (xa-be-x64-st-has-op-p n3 145)
+             (xa-be-x64-st-has-op-p n4 145)
+             (xa-be-x64-st-has-op-p n5 145))
+      t
+      (error "x64 selftest: dead movs{b,w,l}q peephole regression"))))
+
+;; Unit tests (positive and negative) for non-zero guarded `bsf`/`bsr` `mov $imm, r11; cmove` elimination.
+(def xa-be-x64-peep-ctz-selftest ()
+  (let* (;; Positive 1: fall-through after `test rdx, rdx; je .Lz` collapses `mov $64, r11; bsf; cmove`.
+         (p1 (xa-be-x64-liveness-opt
+               (list (list 28 2 2) (list 5 "e" ".Lz")
+                     (list 4 11 64) (list 78 0 2) (list 76 "e" 0 11) (list 21)
+                     (list 0 ".Lz") (list 4 0 0) (list 21))))
+         ;; Positive 2: fall-through after `cmp rdx, 0; je .Lz` collapses `l.clz` `mov $127, r11; bsr; cmove`.
+         (p2 (xa-be-x64-liveness-opt
+               (list (list 10 2 0) (list 5 "e" ".Lz")
+                     (list 4 11 127) (list 139 0 2) (list 76 "e" 0 11) (list 33 0 63) (list 21)
+                     (list 0 ".Lz") (list 4 0 64) (list 21))))
+         ;; Positive 3: branch-target `.Lhit` reached solely from `test rcx, rcx; jne .Lhit` collapses.
+         (p3 (xa-be-x64-liveness-opt
+               (list (list 28 1 1) (list 5 "ne" ".Lhit") (list 4 0 0) (list 21)
+                     (list 0 ".Lhit") (list 4 11 64) (list 78 0 1) (list 76 "e" 0 11) (list 21))))
+         ;; Negative 1: `jne` on fall-through means `rdx == 0`, MUST keep `cmove`.
+         (n1 (xa-be-x64-liveness-opt
+               (list (list 28 2 2) (list 5 "ne" ".Lz")
+                     (list 4 11 64) (list 78 0 2) (list 76 "e" 0 11) (list 21)
+                     (list 0 ".Lz") (list 4 0 0) (list 21))))
+         ;; Negative 2: intervening referenced label before `mov $64, r11` MUST keep `cmove`.
+         (n2 (xa-be-x64-liveness-opt
+               (list (list 28 6 6) (list 5 "e" ".Lmid")
+                     (list 28 2 2) (list 5 "e" ".Lz")
+                     (list 0 ".Lmid") (list 4 11 64) (list 78 0 2) (list 76 "e" 0 11) (list 21)
+                     (list 0 ".Lz") (list 4 0 0) (list 21))))
+         ;; Negative 3: different register tested (`rsi`) than `bsf` source (`rdx`) MUST keep `cmove`.
+         (n3 (xa-be-x64-liveness-opt
+               (list (list 28 6 6) (list 5 "e" ".Lz")
+                     (list 4 11 64) (list 78 0 2) (list 76 "e" 0 11) (list 21)
+                     (list 0 ".Lz") (list 4 0 0) (list 21))))
+         ;; Negative 4: `r11` live after `cmove` MUST keep `mov $64, r11; cmove`.
+         (n4 (xa-be-x64-liveness-opt
+               (list (list 28 2 2) (list 5 "e" ".Lz")
+                     (list 4 11 64) (list 78 0 2) (list 76 "e" 0 11) (list 23 0 11) (list 21)
+                     (list 0 ".Lz") (list 4 0 0) (list 21))))
+         ;; Negative 5: `.Lhit` also reached by unconditional `jmp .Lhit` MUST keep `cmove`.
+         (n5 (xa-be-x64-liveness-opt
+               (list (list 28 1 1) (list 5 "ne" ".Lhit") (list 7 ".Lhit")
+                     (list 0 ".Lhit") (list 4 11 64) (list 78 0 1) (list 76 "e" 0 11) (list 21)))))
+    (if (and (not (xa-be-x64-st-has-op-p p1 76))
+             (not (xa-be-x64-st-has-op-p p2 76))
+             (not (xa-be-x64-st-has-op-p p3 76))
+             (xa-be-x64-st-has-op-p n1 76)
+             (xa-be-x64-st-has-op-p n2 76)
+             (xa-be-x64-st-has-op-p n3 76)
+             (xa-be-x64-st-has-op-p n4 76)
+             (xa-be-x64-st-has-op-p n5 76))
+      t
+      (error "x64 selftest: non-zero bsf/bsr cmove peephole regression"))))
+
