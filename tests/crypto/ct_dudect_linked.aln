@@ -5,8 +5,7 @@
 (import exp.crypto_mlkem :as k)
 (import exp.crypto_sha3 :as s3)
 (import acr_tls :as tls)
-(import acr_quic_wire :as quic)
-(import exp.binfmt_wire :as wire)
+(import acr_quic_crypto :as quic)
 (import result :as r)
 
 ;; Fixed-shape fixtures used by the same operation in both timing classes.
@@ -166,9 +165,13 @@
 (def- x255 ((x Input)) -> str
   (need (c/x25519 (input-key x) (input-data x))))
 
-;; Link the production ChaCha20 header protection mask.
+;; Use the same public sample for both secret keys in each HP pair.
+(def- hp-pair ((ka str) (_ma str) (kb str) (sample str)) -> Case
+  (direct ka sample kb sample))
+
+;; Exercise production dispatch for both RFC 9001 header-protection masks.
 (def- hp ((x Input)) -> str
-  (quic/hp-mask (input-key x) (input-data x)))
+  (quic/quic-hp-mask (input-key x) (input-data x)))
 
 ;; Decode public known-answer fixtures with the same fail-closed error handling.
 (def- hex ((s str)) -> str (need (c/hex-decode s)))
@@ -182,9 +185,12 @@
          (u (hex "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
          (x (hex "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
          (hpk (hex "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4"))
-         (sample (hex "5e5cd55c41f69080575d7999c25a5bfb")))
+         (sample (hex "5e5cd55c41f69080575d7999c25a5bfb"))
+         (aes-key (hex "9f50449e04a0e810283a1e9933adedd2"))
+         (aes-sample (hex "d1b1c98dd7689fb8ec11d242b123dc9b")))
     (if (and (equal sig (sign (make-input seed ""))) (equal x (x255 (make-input sk u)))
-             (equal (hex "aefefe7d03") (hp (make-input hpk sample))))
+             (equal (hex "aefefe7d03") (hp (make-input hpk sample)))
+             (equal (hex "437b9aec36") (hp (make-input aes-key aes-sample))))
       t (error "linked Ed25519, X25519 or QUIC HP known answer failed"))))
 
 ;; Pin each measured seal and open to an independent OpenSSL EVP result with non-empty AAD.
@@ -206,13 +212,14 @@
 (def- experiments () -> (list Experiment)
   (append
     (list (make-experiment "early exit control" control (control-cases) 'control 8 8)
-          (make-experiment "Ed25519 sign: fixed/random" sign (pairs 32 64 direct) 'gate 64 64)
-          (make-experiment "X25519: low/high Hamming weight" x255 (x-cases) 'gate 32 32))
+          (make-experiment "Ed25519 sign: fixed/random" sign (pairs 32 64 direct) 'slow-gate 64 64)
+          (make-experiment "X25519: low/high Hamming weight" x255 (x-cases) 'slow-gate 32 32))
     (aead-experiments "exp ChaCha20-Poly1305" 32 chacha-seal chacha-open)
     (aead-experiments "TLS/QUIC ChaCha20-Poly1305" 32 tls-chacha-seal tls-chacha-open)
     (aead-experiments "TLS AES-128-GCM" 16 aes-seal aes-open)
-    (list (make-experiment "ML-KEM-768 decaps: valid/FO rejection" decaps (kem-cases) 'gate 32 32)
-          (make-experiment "QUIC ChaCha20 header protection" hp (pairs 32 16 direct) 'gate 5 5))))
+    (list (make-experiment "ML-KEM-768 decaps: valid/FO rejection" decaps (kem-cases) 'slow-gate 32 32)
+          (make-experiment "QUIC ChaCha20 header protection" hp (pairs 32 16 hp-pair) 'gate 5 5)
+          (make-experiment "QUIC AES-128 header protection" hp (pairs 16 16 hp-pair) 'gate 5 5))))
 
 ;; Check actual rejection, not equivalence with an accepted empty string.
 (def- shape-ok ((v (? str)) (n i64)) -> bool
@@ -298,26 +305,49 @@
   (if (and (fx= (verdict 'gate 0.5 6.0 2.0 0.01) 1)
            (fx= (verdict 'gate 0.5 2.0 6.0 0.01) 1)
            (fx= (verdict 'gate 0.5 2.0 1.0 0.10) 2)
+           (fx= (verdict 'slow-gate 0.5 2.0 6.0 0.01) 1)
+           (fx= (verdict 'slow-gate 0.5 2.0 1.0 0.10) 2)
            (fx= (verdict 'control 20.0 30.0 30.0 0.01) 2)
+           (fx= (pooled-cut (list 9 3 5) (list 5 1 9) 4 1 9) 5)
+           (fx= (pooled-cut (list 9 3 5) (list 5 1 9) 5 1 9) 9)
            (not (shape-ok "" -1)))
     t (error "linked timing gate self-check failed")))
+
+;; Bound the exact percentile search with a single pass, without allocating a sorted copy.
+(def- time-bound ((xs (list i64)) (bound i64) (minimum bool)) -> i64
+  (if (null xs) bound
+    (let ((x (car xs)))
+      (time-bound (cdr xs) (if (if minimum (fx< x bound) (fx> x bound)) x bound) minimum))))
+
+;; Count pooled samples at or below a candidate threshold, independently of labels.
+(def- count-at-most ((xs (list i64)) (cap i64) (count i64)) -> i64
+  (if (null xs) count
+    (count-at-most (cdr xs) cap (if (fx<= (car xs) cap) (fx+ count 1) count))))
+
+;; Find the smallest nanosecond threshold containing rank samples (one-based, ties stay together).
+(def- pooled-cut ((xs (list i64)) (ys (list i64)) (rank i64) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi) lo
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (count (count-at-most ys mid (count-at-most xs mid 0))))
+      (if (fx>= count rank) (pooled-cut xs ys rank lo mid)
+        (pooled-cut xs ys rank (fx+ mid 1) hi)))))
 
 ;; Score pooled 90th-percentile, raw mean, and tail-rate evidence independently.
 (def- trial ((e Experiment) (n i64) (i i64)) -> i64 !io
   (let* ((seed (rng (fx+ 4101 i)))
          (s (collect (experiment-op e) (experiment-cases e) n seed (make-samples nil nil 0)))
          (xs (samples-a s)) (ys (samples-b s))
-         (sorted (wire/sort-list (append xs ys) (lambda ((a i64) (b i64)) -> bool (fx<= a b))))
-         (cap (nth (fx- (fx/ (fx* n 18) 10) 1) sorted))
+         (hi (time-bound ys (time-bound xs 0 nil) nil))
+         (lo (time-bound ys (time-bound xs hi t) t))
+         (cap (if (fx<= lo 0) 0 (pooled-cut xs ys (fx/ (fx* n 18) 10) lo hi)))
          (blank (make-moments 0 0.0 0.0)) (min-n (fx/ n 2))
          (a (crop xs cap blank)) (b (crop ys cap blank))
-         (full-a (crop xs (nth (fx- (fx* n 2) 1) sorted) blank))
-         (full-b (crop ys (nth (fx- (fx* n 2) 1) sorted) blank))
-         (cut (if (fx<= (car sorted) 0) -1.0 (welch a b min-n)))
+         (full-a (crop xs hi blank)) (full-b (crop ys hi blank))
+         (cut (if (fx<= lo 0) -1.0 (welch a b min-n)))
          (raw (welch full-a full-b n))
          (tail-a (tail-moments xs cap blank)) (tail-b (tail-moments ys cap blank))
-         (tail (welch tail-a tail-b n))
-         (resolution (if (fx<= (car sorted) 0) 1.0
+         (tail (if (fx<= lo 0) -1.0 (welch tail-a tail-b n)))
+         (resolution (if (fx<= lo 0) 1.0
                        (f64/ (f64* 9.0 (f64sqrt (f64+ (mean-var full-a) (mean-var full-b))))
                          (f64+ (moments-mean full-a) (moments-mean full-b))))))
     (print (cat (experiment-name e) " trial=" (str i) " seed=" (str seed) " per-class=" (str n)
@@ -327,7 +357,11 @@
                 " rawResolution=" (str resolution) " sink=" (str (samples-sink s))))
     (verdict (experiment-policy e) cut raw tail resolution)))
 
-;; Require all three independent trials, without retrying a failed or noisy row.
+;; Predeclare more observations for the inexpensive rows without selecting on observed timings.
+(def- sample-count ((e Experiment)) -> i64
+  (if (eq (experiment-policy e) 'slow-gate) 400 6400))
+
+;; Require all three independently seeded trials, without retrying a failed or noisy row.
 (def- run-trials ((es (list Experiment)) (i i64) (signals i64) (invalid i64)) -> bool !io
   (cond
     ((null es)
@@ -341,7 +375,7 @@
             nil)
            (t (print "NO SIGNAL in sampled trials; require zero minor and major collections in the runtime log") t)))
     ((fx> i 3) (run-trials (cdr es) 1 signals invalid))
-    (t (let ((r (with-arena (trial (car es) 400 i))))
+    (t (let* ((e (car es)) (r (with-arena (trial e (sample-count e) i))))
          (run-trials es (fx+ i 1) (fx+ signals (if (fx= r 1) 1 0)) (fx+ invalid (if (fx= r 2) 1 0)))))))
 
 ;; Opt into timing explicitly; emulation and GC stress runs should use the default smoke mode.
@@ -359,7 +393,6 @@
   (statistic-guards)
   (let* ((all (experiments)) (warm (preflight all 0)))
     (print (cat "Validated and warmed " (str warm) " fixture pairs"))
-    (print "[SKIP] QUIC AES header-protection timing: no linked AES HP API on this branch")
     (if timing (run-trials all 1 0 0)
       (let ((_ (print "PASS linked smoke (no timing claim)"))) t))))
 
