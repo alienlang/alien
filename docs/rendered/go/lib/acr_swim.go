@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 83 fns, 8 structs | 27 effectful]
+// [Alien pure view (go) | 86 fns, 8 structs | 29 effectful]
 // effects: spawn=1
 package acr_swim
 
@@ -135,21 +135,36 @@ func alUnquoteSplice(x any) any { return x }
 
 // module acr_swim
 
-// export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
+// export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimstatus, swimphase, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
 
 // import acr_crdt as crdt
 
+// Membership state of one node; a closed union so member dispatch is exhaustive and typo-proof.
+type SwimStatus = AlSym /* 'alive | 'suspect | 'dead */
+
+// Failure-detector probe phase: no probe in flight, awaiting a direct ACK, or awaiting an indirect ACK.
+type SwimPhase = AlSym /* 'idle | 'direct | 'indirect */
+
+// Positive protocol timing in milliseconds (a zero period or timeout would spin the detector).
+type SwimMs = int64 /* refine ms: (> ms 0) */
+
+// Non-negative peer count for indirect-probe helpers and gossip fanout.
+type SwimFanout = int64 /* refine k: (>= k 0) */
+
+// Admissible incarnation number in [0, 2^60 - 1] (see swim-incarnation-max).
+type SwimInc = int64 /* refine n: (and (>= n 0) (<= n 1152921504606846975)) */
+
 // Tunable SWIM failure-detector and gossip protocol timings (milliseconds and fanout counts).
 type SwimConfig struct {
-	PeriodMs int64
-	AckTimeoutMs int64
-	IndirectTimeoutMs int64
-	SuspectTimeoutMs int64
-	IndirectK int64
-	GossipFanout int64
+	PeriodMs SwimMs
+	AckTimeoutMs SwimMs
+	IndirectTimeoutMs SwimMs
+	SuspectTimeoutMs SwimMs
+	IndirectK SwimFanout
+	GossipFanout SwimFanout
 }
 
-func makeSwimconfig(periodMs int64, ackTimeoutMs int64, indirectTimeoutMs int64, suspectTimeoutMs int64, indirectK int64, gossipFanout int64) SwimConfig {
+func makeSwimconfig(periodMs SwimMs, ackTimeoutMs SwimMs, indirectTimeoutMs SwimMs, suspectTimeoutMs SwimMs, indirectK SwimFanout, gossipFanout SwimFanout) SwimConfig {
 	return SwimConfig{PeriodMs: periodMs, AckTimeoutMs: ackTimeoutMs, IndirectTimeoutMs: indirectTimeoutMs, SuspectTimeoutMs: suspectTimeoutMs, IndirectK: indirectK, GossipFanout: gossipFanout}
 }
 
@@ -157,12 +172,12 @@ func makeSwimconfig(periodMs int64, ackTimeoutMs int64, indirectTimeoutMs int64,
 type SwimMember struct {
 	Id string
 	NodePid AlPid[SwimMsg]
-	Status AlSym
-	Incarnation int64
+	Status SwimStatus
+	Incarnation SwimInc
 	SinceNs int64
 }
 
-func makeSwimmember(id string, nodePid AlPid[SwimMsg], status AlSym, incarnation int64, sinceNs int64) SwimMember {
+func makeSwimmember(id string, nodePid AlPid[SwimMsg], status SwimStatus, incarnation SwimInc, sinceNs int64) SwimMember {
 	return SwimMember{Id: id, NodePid: nodePid, Status: status, Incarnation: incarnation, SinceNs: sinceNs}
 }
 
@@ -178,16 +193,16 @@ func makeSwimrumor(id string, nodePid AlPid[SwimMsg], status AlSym, incarnation 
 	return SwimRumor{Id: id, NodePid: nodePid, Status: status, Incarnation: incarnation}
 }
 
-// Active failure-detector probe tracking (phase is 'idle, 'direct, or 'indirect).
+// Active failure-detector probe tracking for the current probe phase.
 type SwimProbe struct {
-	Phase AlSym
+	Phase SwimPhase
 	Seq int64
 	TargetId string
 	TargetPid *AlPid[SwimMsg]
 	DeadlineNs int64
 }
 
-func makeSwimprobe(phase AlSym, seq int64, targetId string, targetPid *AlPid[SwimMsg], deadlineNs int64) SwimProbe {
+func makeSwimprobe(phase SwimPhase, seq int64, targetId string, targetPid *AlPid[SwimMsg], deadlineNs int64) SwimProbe {
 	return SwimProbe{Phase: phase, Seq: seq, TargetId: targetId, TargetPid: targetPid, DeadlineNs: deadlineNs}
 }
 
@@ -528,17 +543,35 @@ func hashStrLoop(s string, i int64, n int64, acc int64) int64 {
 	}
 }
 
-// Map SWIM member status symbol to precedence rank (alive < suspect < dead), -1 if unknown.
+// Narrow a wire rumor status into SwimStatus, or nil for an unknown status (such rumors are ignored).
 // local
-func statusRank(st AlSym) int64 {
-	if alEq(st, alSym("dead")) {
-		return 2
-	} else if alEq(st, alSym("suspect")) {
-		return 1
-	} else if alEq(st, alSym("alive")) {
+func rumorStatus(st AlSym) *SwimStatus {
+	__xar_case_k := st
+	switch __xar_case_k {
+	case alSym("alive"):
+		return alSym("alive")
+	case alSym("suspect"):
+		return alSym("suspect")
+	case alSym("dead"):
+		return alSym("dead")
+	default:
+		return nil
+	}
+}
+
+// Precedence rank of a member status (alive < suspect < dead) for equal-incarnation merges.
+// local
+func statusRank(st SwimStatus) int64 {
+	__xar_case_k := st
+	switch __xar_case_k {
+	case alSym("alive"):
 		return 0
-	} else {
-		return -1
+	case alSym("suspect"):
+		return 1
+	case alSym("dead"):
+		return 2
+	default:
+		panic("non-exhaustive")
 	}
 }
 
@@ -777,14 +810,23 @@ func refuteSelf(st SwimState, rinc int64) SwimState {
 // local
 // !caps: !actors
 func applyRumor(st SwimState, r SwimRumor, now int64) SwimState {
+	rst := rumorStatus(swimrumorStatus(r))
+	rinc := swimrumorIncarnation(r)
+	if ((rst == nil) || (rinc < 0) || (rinc > swimIncarnationMax())) {
+		return st
+	} else {
+		return applyKnownRumor(st, r, rst, rinc, now)
+	}
+}
+
+// Merge a rumor whose status and incarnation were already validated by apply-rumor.
+// local
+// !caps: !actors
+func applyKnownRumor(st SwimState, r SwimRumor, rst SwimStatus, rinc SwimInc, now int64) SwimState {
 	myId := swimstateId(st)
 	rid := swimrumorId(r)
 	rpid := swimrumorNodePid(r)
-	rst := swimrumorStatus(r)
-	rinc := swimrumorIncarnation(r)
-	if ((rinc < 0) || (rinc > swimIncarnationMax()) || (statusRank(rst) < 0)) {
-		return st
-	} else if alEqual(rid, myId) {
+	if alEqual(rid, myId) {
 		if ((!(alEq(rst, alSym("alive")))) &&
 			(rinc >= swimstateIncarnation(st)) &&
 			(rinc < swimIncarnationMax())) {
@@ -977,54 +1019,72 @@ func expireRelays(st SwimState, now int64) SwimState {
 	}
 }
 
+// Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
+// target at once when no helper (or no target pid) is available.
+// local
+// !caps: !actors
+func escalateDirectProbe(st SwimState, pr SwimProbe, now int64) SwimState {
+	tid := swimprobeTargetId(pr)
+	tpid := swimprobeTargetPid(pr)
+	cfg := swimstateCfg(st)
+	helpers := collectPeersLoop(
+		mapKeys(swimstateMembers(st)),
+		swimstateMembers(st),
+		swimstateId(st),
+		tid,
+		true,
+		nil,
+	)
+	picked := pickKMembers(helpers, swimconfigIndirectK(cfg), swimstateRng(st), nil)
+	chosen := alHead(picked)
+	if ((chosen == nil) || (tpid == nil)) {
+		return withProbe(markSuspect(st, tid, now), idleProbe())
+	} else {
+		sendToMembers(
+			chosen,
+			SwimPingReq{Seq: swimprobeSeq(pr), TargetId: tid, TargetPid: tpid, Requester: swimstateMe(st), Rumors: stateRumors(st)},
+		)
+		return withRng(
+			withProbe(
+				st,
+				makeSwimprobe(
+					alSym("indirect"),
+					swimprobeSeq(pr),
+					tid,
+					tpid,
+					alWrap((now + msToNs(swimconfigIndirectTimeoutMs(cfg)))),
+				),
+			),
+			alTail(picked),
+		)
+	}
+}
+
 // Handle expired direct or indirect probe timers; an expired probe is always cleared, even when the
 // target is already SUSPECT, DEAD, or retired, so failure detection can never stall.
 // local
 // !caps: !actors
 func checkProbeTimeout(st SwimState, now int64) SwimState {
 	pr := swimstateProbe(st)
-	ph := swimprobePhase(pr)
-	if alEq(ph, alSym("idle")) {
+	pending := (now < swimprobeDeadlineNs(pr))
+	__xar_case_k := swimprobePhase(pr)
+	switch __xar_case_k {
+	case alSym("idle"):
 		return st
-	} else if (now < swimprobeDeadlineNs(pr)) {
-		return st
-	} else if alEq(ph, alSym("direct")) {
-		tid := swimprobeTargetId(pr)
-		tpid := swimprobeTargetPid(pr)
-		cfg := swimstateCfg(st)
-		helpers := collectPeersLoop(
-			mapKeys(swimstateMembers(st)),
-			swimstateMembers(st),
-			swimstateId(st),
-			tid,
-			true,
-			nil,
-		)
-		picked := pickKMembers(helpers, swimconfigIndirectK(cfg), swimstateRng(st), nil)
-		chosen := alHead(picked)
-		if ((chosen == nil) || (tpid == nil)) {
-			return withProbe(markSuspect(st, tid, now), idleProbe())
+	case alSym("direct"):
+		if alTruthy(pending) {
+			return st
 		} else {
-			sendToMembers(
-				chosen,
-				SwimPingReq{Seq: swimprobeSeq(pr), TargetId: tid, TargetPid: tpid, Requester: swimstateMe(st), Rumors: stateRumors(st)},
-			)
-			return withRng(
-				withProbe(
-					st,
-					makeSwimprobe(
-						alSym("indirect"),
-						swimprobeSeq(pr),
-						tid,
-						tpid,
-						alWrap((now + msToNs(swimconfigIndirectTimeoutMs(cfg)))),
-					),
-				),
-				alTail(picked),
-			)
+			return escalateDirectProbe(st, pr, now)
 		}
-	} else {
-		return withProbe(markSuspect(st, swimprobeTargetId(pr), now), idleProbe())
+	case alSym("indirect"):
+		if alTruthy(pending) {
+			return st
+		} else {
+			return withProbe(markSuspect(st, swimprobeTargetId(pr), now), idleProbe())
+		}
+	default:
+		panic("non-exhaustive")
 	}
 }
 
@@ -1410,7 +1470,7 @@ func swimStateIncarnation(st SwimState) int64 {
 }
 
 // Phase of the active probe in st ('idle, 'direct, or 'indirect).
-func swimStateProbePhase(st SwimState) AlSym {
+func swimStateProbePhase(st SwimState) SwimPhase {
 	return swimprobePhase(swimstateProbe(st))
 }
 

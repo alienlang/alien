@@ -2554,9 +2554,13 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "unix-write-bounded") orelse
                     (Nm =:= "unix-close")) of
                     true -> "net";
-                    false -> case ((Nm =:= "uring-probe") orelse (Nm =:= "uring-batch-pread-u8")) of
+                    false -> case ((Nm =:= "uring-probe") orelse
+                        (Nm =:= "uring-batch-pread-u8") orelse
+                        (Nm =:= "uring-open") orelse
+                        (Nm =:= "uring-close") orelse
+                        (Nm =:= "uring-ring-pread-u8")) of
                         true -> "fs-ro";
-                        false -> case (Nm =:= "uring-batch-pwrite-sync") of
+                        false -> case ((Nm =:= "uring-batch-pwrite-sync") orelse (Nm =:= "uring-ring-pwrite-sync")) of
                             true -> "fs-rw";
                             false -> nil
                         end
