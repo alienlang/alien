@@ -147,7 +147,7 @@
     (cond
       ((xao-exact-int-type-p base) 'exact-int)
       ((xao-num-type-p base) 'num)
-      (t nil))))
+      (t (xao-t15-decl-kind base nil nil)))))
 
 ;; Resolve a declared annotation to the fail-closed kind it forces, following `(type ...)` aliases (0-parameter and
 ;; generic, substituting the arguments at the use site) and unwrapping Wave-T12 refinements, with the usual cycle
@@ -158,6 +158,7 @@
     (cond
       ((xao-exact-int-type-p base) 'exact-int)
       ((xao-num-type-p base) 'num)
+      ((not (null (xao-t15-decl-kind base subst aliases))) 'num)
       ((fx>= depth 24) nil)
       ((xao-non-nil-sym-p base)
        (let ((s (string-downcase (str base))))
@@ -1003,7 +1004,8 @@
 (def xao-reserved-type-alias-name-p ((s str)) -> bool
   (or (xao-builtin-type-name-p s) (xao-builtin-type-ctor-p s)
       (equal s "_") (equal s "data") (equal s "module")
-      (equal s "import") (equal s "type")))
+      (equal s "import") (equal s "type") (equal s "record")
+      (xao-t15-space-name-p s)))
 
 ;; Explicit-stack validator checking well-formedness, arity, effect specs, length-indexed vectors, and declaration-aware expansion.
 (def xao-type-expr-loop-eff-ctx (stk tpset epset allow-user aliases)
@@ -1077,6 +1079,7 @@
                   tpset epset allow-user aliases))))
            (t (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)))))
       ((and allow-user (fx> (len s) 0) (not (xao-str-has-slash s)) (not (equal s "_"))
+            (not (equal s "record")) (not (xao-t15-space-name-p s))
             (not (equal s "data")) (not (equal s "module"))
             (not (equal s "import")) (not (equal s "type")))
        (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases))
@@ -1100,6 +1103,11 @@
        (if (and (xao-sym-lit-type-pos-p intarg) (xao-sym-lit-type-p expr))
          (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
          nil))
+      ((xao-t15-rec-head-p hd)
+       (let ((fts (xao-t15-rec-app-fields expr intarg tpset)))
+         (if (eq fts 'bad)
+           nil
+           (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse fts) 'field subst visiting depth cur-al rem) tpset epset allow-user aliases))))
       ((and (xao-refine-type-pos-p intarg)
             (xao-builtin-type-ctor-p s)
             (xao-refine-type-form-p expr cur-al visiting)
@@ -1209,6 +1217,7 @@
             (fx> (len s) 0)
             (not (xao-str-has-slash s))
             (not (fx= (at s 0) 33))
+            (not (xao-t15-space-name-p s))
             (not (xao-builtin-type-name-p s))
             (not (equal s "_"))
             (not (equal s "data")) (not (equal s "module"))
@@ -1491,9 +1500,10 @@
               (xao-collect-in-file-mod-tdecls-loop (cdr forms) base-aliases (put mod-tdecls mname exptm)))))
         (xao-collect-in-file-mod-tdecls-loop (cdr forms) base-aliases mod-tdecls)))))
 
-;; Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`.
+;; Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`,
+;; with every Wave-T15 associated type name registered first so projections taint.
 (def- xao-collect-and-validate-aliases-with (forms base-aliases mod-tdecls)
-  (let* ((base-al (if (null base-aliases) (map) base-aliases))
+  (let* ((base-al (xao-t15-reg-assoc forms "" (if (null base-aliases) (map) base-aliases)))
          (mt0 (if (null mod-tdecls) (map) mod-tdecls))
          (mr (xao-collect-in-file-mod-tdecls-loop forms base-al mt0)))
     (if (null (car mr))
@@ -1696,7 +1706,7 @@
          (let ((ts (string-downcase (str t0))))
            (cond
              ((or (equal ts "values") (equal ts "fn") (equal ts "struct")
-                  (equal ts "?") (equal ts "tuple") (equal ts "or"))
+                  (equal ts "?") (equal ts "tuple") (equal ts "or") (xao-t15-rec-head-p t0))
               (cons rawret nil))
              ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                   (equal ts "future") (equal ts "pid"))
