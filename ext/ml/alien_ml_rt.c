@@ -828,6 +828,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_cuda_streams_sync_comm(st);
     ht_shutdown(st);
     rt_plans_free_all(st);
+    rt_wpack_release_state(st);
     for (int i = 1; i < RT_MAX_SLOTS; ++i) {
         if (st->slots[i].in_use) rt_free_slot_idx(st, i);
     }
