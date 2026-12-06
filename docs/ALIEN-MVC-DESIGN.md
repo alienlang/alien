@@ -1,7 +1,7 @@
 # AlienMVC: Compile-Time Full-Stack MVC Framework for Alien (`exp.mvc`)
 
 > **Status:** Design Specification (v3.2, Final Unanimous Convergence: Opus, Sol, Neon)
-> **Related docs:** [AlienWeb Design](ALIEN-WEB-DESIGN.md) · [AlienWeb Guide](ALIEN-WEB-GUIDE.md) · [AlienDB Design](ALIEN-DB-DESIGN.md) · [AlienDB Guide](ALIEN-DB-GUIDE.md) · [Alien-UI Design](ALIEN-UI-DESIGN.md) · [ACR Runtime](ACR.md) · [Language Guide](language-guide.md) · [Verification & Security](verification-and-security.md) · [Benchmarks](benchmarks.md)
+> **Related docs:** [Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md) · [AlienMVC User Guide](ALIEN-MVC-GUIDE.md) · [Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md) · [AlienWeb Design](ALIEN-WEB-DESIGN.md) · [AlienWeb Guide](ALIEN-WEB-GUIDE.md) · [AlienDB Design](ALIEN-DB-DESIGN.md) · [AlienDB Guide](ALIEN-DB-GUIDE.md) · [Alien-UI Design](ALIEN-UI-DESIGN.md) · [ACR Runtime](ACR.md) · [Language Guide](language-guide.md) · [Verification & Security](verification-and-security.md) · [Benchmarks](benchmarks.md)
 
 ---
 

@@ -426,3 +426,18 @@ build/alien-run bench/touch/render_iteration_gif.aln \
   --mp4-android /path/to/alienpic_android_60fps.mp4
 build/alien-run bench/touch/render_iteration_gif.aln --combine
 ```
+
+---
+
+## Using AlienMVC with AlienTouch (`exp.mvc` + `exp.touch`)
+
+AlienTouch pairs directly with **[Universal AlienMVC](ALIEN-MVC-GUIDE.md)** so iOS, Android, and Web PWA clients share the same domain models, `Changeset` validators, canonical deep-link routes, and live `mvc-delta-v1` sync protocol as AlienWeb servers, Native Desktop apps, and AlienOS domains:
+
+1. **AOT (`--out-obj`) and `wasm32-web` builds**: import `exp.mvc.{core,changeset,schema,universal,sync}` (and shared `exp.db.store` modules) directly alongside `exp.touch.ui` / `exp.touch.layout`. Use `exp.mvc.universal/defui-view` to author flat `:keyword` UI trees targeting `AM_PROFILE_UI_V1 = 2`, `mvc-caps->touch-mask` for explicit capability translation (keeping `CAP-DB-READ` strictly separate from `AM-CAP-STORAGE`), and `exp.mvc.sync/SyncCursor` for gap-free delta sync.
+2. **Standalone `.ambc` Pure Profile builds**: because `lib/exp/touch/fe.aln` disallows modules, imports, generics, maps, and user macros, generate a self-contained monomorphic projection with:
+   ```sh
+   ./build/alien-mvc gen touch-schema Photo title:str caption:str likes:i64 --table-id 10 > photo_touch.aln
+   ```
+3. **Native Desktop reuse**: [`ext/touch/desktop/am_desktop_host.h`](../ext/touch/desktop/am_desktop_host.h) drives the exact same `AM_PROFILE_UI_V1` `.ambc` bytecode on desktop with the full 4-phase commit/recovery protocol.
+
+See the **[AlienMVC User Guide (§9)](ALIEN-MVC-GUIDE.md#9-universal-alienmvc-alientouch-web-pwa-native-desktop--alienos)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the runnable **[Universal AlienPic Touch App](../examples/alienpic/mvc/touch_app.aln)**.

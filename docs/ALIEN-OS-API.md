@@ -463,3 +463,15 @@ Gates: `tests/os_app_api_test.aln` (reference driver, scheduler registry and for
 | Live stateful Wasm | Kernel compartment (section 10.3); runtime cell is follow-up work. |
 | Host commit races | Advisory, re-resolved per file, documented like `exp.fs_safe`. |
 | Snapshot growth | Bounded retention and `< 8 KiB` cursor pages. |
+
+---
+
+## Building Capability-Isolated AlienOS Apps with AlienMVC (`exp.mvc.os`)
+
+Rather than hand-writing raw `OsProg` plumbing for stateful or graphical AlienOS applications, you can build them with **[Universal AlienMVC (`exp.mvc.os`)](ALIEN-MVC-GUIDE.md#95-alienos-capability-isolated-domains-expmvcos)** directly on top of `exp.os` and `exp.os_ref`:
+
+- **Disjoint 2-domain isolation**: `os-mvc-run-app` and `os-mvc-run-compositor` launch the untrusted `app` domain (`rights = 3` R|W on `/app`, zero `G`/`K` revoke rights, send-only `TxCap` to `compositor`) and the `compositor` domain (recv-only `RxCap`, zero VFS access) in **separate `os-run` calls**, so `(os-switch-role "compositor")` deterministically fails with `ERR_ARG`.
+- **Capability-scoped AlienDB persistence**: `os-mvc-save-state` and `os-mvc-load-state` persist compact versioned AlienDB snapshots (`<= 65,536 B`) under `/app` via `FileCap` CAS, surfacing `ERR_CAS`, `ERR_PATH`, `ERR_RIGHTS`, and `ERR_QUOTA` fail-closed.
+- **Zero-copy GUI frames & click round-trips**: `defui-view` trees lower via `exp.mvc.display` into renderable `CompactDisplayFrame` payloads (`<= 48` commands, `<= 3,900 B`), move zero-copy via `os-send-move` (trapping re-read/re-send with `ERR_MOVED`), paint in `compositor` via `exp.browser.paint`, and feed validated `(frame-seq, hit-idx)` clicks back into `app` via `os-mvc-step`.
+
+See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**, and runnable **[Universal AlienPic on AlienOS](../examples/alienpic/mvc/alienos_app.aln)**.
