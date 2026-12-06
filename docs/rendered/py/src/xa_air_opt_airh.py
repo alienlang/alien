@@ -288,6 +288,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_f64_sqrt") or
         al_equal(rtn, "rt_f64_box") or
         al_equal(rtn, "rt_b_f64_vec_ref") or
+        al_truthy(xa_word_rt_f64_p(rtn)) or
         al_equal(rtn, "rt_b_f32_vec_ref") or
         al_equal(rtn, "rt_b_f32_vec_sum") or
         al_equal(rtn, "rt_b_f32_vec_dot") or
@@ -301,6 +302,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_str") or
         al_equal(rtn, "rt_b_string_downcase") or
         al_equal(rtn, "rt_b_string_append") or
+        al_equal(xa_word_rt_kind(rtn), "string") or
         al_equal(rtn, "rt_str_append2") or
         al_equal(rtn, "rt_b_symbol_to_string") or
         al_equal(rtn, "rt_b_string_ref") or
@@ -419,7 +421,8 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_bytes_to_f64_vec") or
         al_equal(rtn, "rt_ffi_read_f64_vec") or
         al_equal(rtn, "rt_b_f64_vec_scatter_add") or
-        al_equal(rtn, "rt_b_f64_vec_mul_add1")):
+        al_equal(rtn, "rt_b_f64_vec_mul_add1") or
+        al_equal(rtn, "rt_b_f64_vec_make")):
         return ["kind", "f64-vec"]
     else:
         return None

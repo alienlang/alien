@@ -959,7 +959,7 @@ def xal_builtin_arity_problem(hd, args):
             return xal_arity_error_text(str(hd), rng, n)
 
 # Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-# bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
+# bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
 # local
 def xal_unmodeled_bytes_p(op: str) -> bool:
     return (
@@ -971,7 +971,7 @@ def xal_unmodeled_bytes_p(op: str) -> bool:
             else (
                 True
                 if al_eq(op, sym("strbuf-push-backref!"))
-                else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) else None))(op)
+                else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) or al_equal(__xar_k, sym("bytes-f64-at")) or al_equal(__xar_k, sym("bytes-f32-at")) or al_equal(__xar_k, sym("bytes-f64be-at")) or al_equal(__xar_k, sym("bytes-ascii-upcase")) or al_equal(__xar_k, sym("bytes-ascii-downcase")) else None))(op)
             )
         )
     )
@@ -1866,6 +1866,8 @@ def xal_check_expr_pure_loop(stk, ctx, allowed, effects, vmap, tmap, epset):
                 return cons(None, ("Lean verify error: effectful op/function cannot be used as value: " + str(expr)))
             elif al_truthy(xal_pure_special_p(expr)):
                 return cons(None, ("Lean verify error: special form cannot be used as value: " + str(expr)))
+            elif al_truthy(xal_unmodeled_bytes_p(expr)):
+                return cons(None, ("No Lean model for native primitive " + str(expr) + " in " + ctx))
             elif ((((not (allowed is None)) and (expr in allowed)) or al_truthy(xal_pure_builtin_p(expr))) and
                 (not ((not (vmap is None)) and (expr in vmap) and (al_at(vmap.get(expr), 2) is None)))):
                 return cons(None, ("Lean verify error: first-class function value is unsupported: " + str(expr)))

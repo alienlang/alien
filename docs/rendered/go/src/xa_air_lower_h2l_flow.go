@@ -180,7 +180,7 @@ func xaAirH2lF64SiteP(op any, args any) any {
 												return alOr(
 													alEqual(callee, "rt_b_f32_vec_ref"),
 													func() any {
-														return stringEqAt(callee, 0, "rt_b_f64")
+														return alOr(stringEqAt(callee, 0, "rt_b_f64"), func() any { return xaWordRtF64P(callee) })
 													},
 												)
 											},
@@ -810,6 +810,8 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 				alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
 				return true
 			} else if alTruthy(xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl))) {
+				return true
+			} else if alTruthy(xaAirH2lWordF64P(cname, args, valtbl)) {
 				return true
 			} else {
 				return nil

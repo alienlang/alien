@@ -491,8 +491,9 @@ function xaAirH2lGuard(cmp, args, fail, src, st) {
 }
 
 /**
- * Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
- * Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+ * Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
+ * current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
+ * Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
  */
 // local
 function xaAirH2lEmitStrbufPushByte(args, kf, dst, st) {
@@ -511,15 +512,7 @@ function xaAirH2lEmitStrbufPushByte(args, kf, dst, st) {
   const s0 = xaAirH2lGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
   const s1 = xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0);
   const s2 = (al_truthy(kf) ? s1 : xaAirH2lEmitFixGuard(bOp, fail, src, s1));
-  const vw = xaAirH2lEmitFresh("i64", "l.val.bits", [sbOp], s2);
-  const obj = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(vw)], [sym("imm-i"), 5n]], tail(vw));
-  const owner = xaAirH2lEmitFresh(
-    "i64",
-    "call.rt",
-    [[sym("imm-sym"), "rt_w1d_in_nursery"], [sym("var"), head(obj)]],
-    tail(obj)
-  );
-  const s3 = xaAirH2lGuard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0n]], fail, src, tail(owner));
+  const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, s2);
   const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
   const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
   const s4 = xaAirH2lGuard("l.ult", [[sym("var"), head(nr)], [sym("var"), head(capr)]], fail, src, tail(capr));
@@ -2591,6 +2584,8 @@ function xaAirH2lLowerRtAccess(ins, dsts, origArgs, args, facts, src, attrs, val
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
     al_equal(xaAirVOpType(nth(2n, args), valtbl), "val"))) {
     return xaAirH2lLowerRtPushByte(args, valtbl, blocks, st0, kmap, dst, ak2);
+  } else if (al_truthy(xaAirH2lWordF64P(cname, args, valtbl))) {
+    return xaAirH2lWordEmitF64(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, facts, attrs, st0);
   } else if (al_truthy(xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst))) {
     return xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0);
   } else if ((al_equal(cname, "rt_b_bytes_skip_ws") &&

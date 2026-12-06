@@ -605,7 +605,7 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                                                         (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
                                                                                                         (Rtn =:= "rt_b_strbuf_len")) of
                                                                                                         true -> "fix";
-                                                                                                        false -> nil
+                                                                                                        false -> xa_word_rt_kind(Rtn)
                                                                                                     end
                                                                                                 end
                                                                                             end

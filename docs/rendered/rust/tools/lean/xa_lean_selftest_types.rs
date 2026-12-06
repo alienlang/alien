@@ -2527,6 +2527,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k27 = xal_st_finish_t12(lean_bin, tmp_dir, xal_st_prep_t12(lean_bin, tmp_dir, use_pre), None, use_pre);
+        let k28 = xal_st_native_prim_reject();
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2552,7 +2553,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                                                                 if al_truthy(&(k22)) {
                                                                                                     if al_truthy(&(k23)) {
                                                                                                         if al_truthy(&(k24)) {
-                                                                                                            (if al_truthy(&(k25)) { (if al_truthy(&(k26)) { k27 } else { None }) } else { None })
+                                                                                                            if al_truthy(&(k25)) {
+                                                                                                                (if al_truthy(&(k26)) { (if al_truthy(&(k27)) { k28 } else { None }) } else { None })
+                                                                                                            } else {
+                                                                                                                None
+                                                                                                            }
                                                                                                         } else {
                                                                                                             None
                                                                                                         }
@@ -2732,6 +2737,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, p25, res_map, true);
         let k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, p26, res_map, true);
         let k27 = xal_st_finish_t12(lean_bin, tmp_dir, p27, res_map, true);
+        let k28 = xal_st_native_prim_reject();
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2757,7 +2763,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                                                                                                 if al_truthy(&(k22)) {
                                                                                                     if al_truthy(&(k23)) {
                                                                                                         if al_truthy(&(k24)) {
-                                                                                                            (if al_truthy(&(k25)) { (if al_truthy(&(k26)) { k27 } else { None }) } else { None })
+                                                                                                            if al_truthy(&(k25)) {
+                                                                                                                (if al_truthy(&(k26)) { (if al_truthy(&(k27)) { k28 } else { None }) } else { None })
+                                                                                                            } else {
+                                                                                                                None
+                                                                                                            }
                                                                                                         } else {
                                                                                                             None
                                                                                                         }

@@ -1153,7 +1153,7 @@ xan_reserved_op_p(Sym) ->
                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                         _ ->
                                             case Sym of
-                                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!' -> true;
+                                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase' -> true;
                                                 _ -> nil
                                             end
                                     end

@@ -783,7 +783,7 @@ xal_builtin_arity_problem(Hd, Args) ->
     end.
 
 %% Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-%% bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
+%% bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
 % local
 % -spec xal_unmodeled_bytes_p(atom()) -> boolean().
 xal_unmodeled_bytes_p(Op) ->
@@ -797,7 +797,7 @@ xal_unmodeled_bytes_p(Op) ->
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
                             case Op of
-                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!' -> true;
+                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase' -> true;
                                 _ -> nil
                             end
                     end
@@ -1732,15 +1732,18 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap, Epset) ->
                                 true -> al_cons(nil, ("Lean verify error: effectful op/function cannot be used as value: " ++ al_str(Expr)));
                                 false -> case al_truthy(xal_pure_special_p(Expr)) of
                                     true -> al_cons(nil, ("Lean verify error: special form cannot be used as value: " ++ al_str(Expr)));
-                                    false -> case ((((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Expr, Allowed)) orelse
-                                            al_truthy(xal_pure_builtin_p(Expr))) andalso
-                                        (not ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
-                                            maps:is_key(Expr, Vmap) andalso
-                                            al_null(al_at(maps:get(Expr, Vmap, nil), 2))))) of
-                                        true -> al_cons(nil, ("Lean verify error: first-class function value is unsupported: " ++ al_str(Expr)));
-                                        false -> case al_truthy(xal_known_type_sym_p(Expr)) of
-                                            true -> al_cons(nil, ("Lean verify error: unbound variable " ++ al_str(Expr) ++ " in " ++ Ctx ++ " (a type name used as a value, e.g. a return type written after the parameter list; the compiler rejects it with Unbound variable)"));
-                                            false -> xal_check_expr_pure_loop(Rem, Ctx, Allowed, Effects, Vmap, Tmap, Epset)
+                                    false -> case al_truthy(xal_unmodeled_bytes_p(Expr)) of
+                                        true -> al_cons(nil, ("No Lean model for native primitive " ++ al_str(Expr) ++ " in " ++ Ctx));
+                                        false -> case ((((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Expr, Allowed)) orelse
+                                                al_truthy(xal_pure_builtin_p(Expr))) andalso
+                                            (not ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
+                                                maps:is_key(Expr, Vmap) andalso
+                                                al_null(al_at(maps:get(Expr, Vmap, nil), 2))))) of
+                                            true -> al_cons(nil, ("Lean verify error: first-class function value is unsupported: " ++ al_str(Expr)));
+                                            false -> case al_truthy(xal_known_type_sym_p(Expr)) of
+                                                true -> al_cons(nil, ("Lean verify error: unbound variable " ++ al_str(Expr) ++ " in " ++ Ctx ++ " (a type name used as a value, e.g. a return type written after the parameter list; the compiler rejects it with Unbound variable)"));
+                                                false -> xal_check_expr_pure_loop(Rem, Ctx, Allowed, Effects, Vmap, Tmap, Epset)
+                                            end
                                         end
                                     end
                                 end

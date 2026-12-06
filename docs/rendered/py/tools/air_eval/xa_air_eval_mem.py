@@ -2517,6 +2517,8 @@ def xaire_packed_rt_spec(rname: str):
             return cons(1, f32_vec_from_list)
         case "rt_b_f32_vec_make":
             return cons(2, f32_vec_make)
+        case "rt_b_f64_vec_make":
+            return cons(2, f64_vec_make)
         case "rt_b_f32_vecp":
             return cons(1, f32_vecp)
         case "rt_b_f32_vec_len":
@@ -2787,6 +2789,12 @@ def xaire_byte_op(key: str):
             return ["rt_b_bytes_u16be_at", 2, sym("u16be-at"), 2]
         case "bytes-u32be-at" | "rt_b_bytes_u32be_at":
             return ["rt_b_bytes_u32be_at", 2, sym("u32be-at"), 4]
+        case "bytes-f64-at" | "rt_b_bytes_f64_at":
+            return ["rt_b_bytes_f64_at", 2, sym("f64-at"), 8]
+        case "bytes-f32-at" | "rt_b_bytes_f32_at":
+            return ["rt_b_bytes_f32_at", 2, sym("f32-at"), 4]
+        case "bytes-f64be-at" | "rt_b_bytes_f64be_at":
+            return ["rt_b_bytes_f64be_at", 2, sym("f64be-at"), 8]
         case "bytes-u64-at" | "rt_b_bytes_u64_at":
             return ["rt_b_bytes_u64_at", 2, sym("u64-at"), 8]
         case "bytes-i64-at" | "rt_b_bytes_i64_at":
@@ -2882,7 +2890,7 @@ def xaire_byte_indexed(op: str, width: Any, text: str, args: XaaeAnyList, dgen: 
         else:
             return (True, [bytes_find_byte(text, i, n)])
     else:
-        n = (lambda __xar_k: (bytes_u32_at(text, i) if al_equal(__xar_k, sym("u32-at")) else (bytes_u64_at(text, i) if al_equal(__xar_k, sym("u64-at")) else (bytes_u16_at(text, i) if al_equal(__xar_k, sym("u16-at")) else (bytes_u56_at(text, i) if al_equal(__xar_k, sym("u56-at")) else (bytes_u16be_at(text, i) if al_equal(__xar_k, sym("u16be-at")) else (bytes_u32be_at(text, i) if al_equal(__xar_k, sym("u32be-at")) else bytes_i64_at(text, i))))))))(op)
+        n = (lambda __xar_k: (bytes_u32_at(text, i) if al_equal(__xar_k, sym("u32-at")) else (bytes_u64_at(text, i) if al_equal(__xar_k, sym("u64-at")) else (bytes_u16_at(text, i) if al_equal(__xar_k, sym("u16-at")) else (bytes_u56_at(text, i) if al_equal(__xar_k, sym("u56-at")) else (bytes_u16be_at(text, i) if al_equal(__xar_k, sym("u16be-at")) else (bytes_u32be_at(text, i) if al_equal(__xar_k, sym("u32be-at")) else (bytes_f64_at(text, i) if al_equal(__xar_k, sym("f64-at")) else (bytes_f32_at(text, i) if al_equal(__xar_k, sym("f32-at")) else (bytes_f64be_at(text, i) if al_equal(__xar_k, sym("f64be-at")) else bytes_i64_at(text, i)))))))))))(op)
         return (True, [(n if al_truthy(xaire_fixnum_p(n)) else xaire_wrap_arena(n, astk))])
 
 # Interpret pure binary primitives without bypassing the interpreter's ban on host filesystem writes.

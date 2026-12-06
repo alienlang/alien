@@ -83,7 +83,7 @@
 
 ;; Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
 (def xa-be-a64-rt-fixed-arity-1 (rt-name)
-  (if (xa-word-rt-arity2-p rt-name) 2 (case (len rt-name)
+  (cond ((xa-word-rt-arity2-p rt-name) 2) ((xa-word-rt-arity1-p rt-name) 1) (t (case (len rt-name)
     (6
      (cond
        ((equal rt-name "rt_neg") 1)
@@ -219,7 +219,7 @@
             (equal rt-name "rt_b_xa_jit_call"))
         3)
        (t -1)))
-    (else (xa-be-a64-rt-fixed-arity-1-g2 rt-name)))))
+    (else (xa-be-a64-rt-fixed-arity-1-g2 rt-name))))))
 
 ;; Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
 ;; respect the function size cap; it also holds the original fallback.

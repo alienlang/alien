@@ -587,7 +587,7 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_strbuf_len")):
             return "fix"
         else:
-            return None
+            return xa_word_rt_kind(rtn)
     else:
         return None
 

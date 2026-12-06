@@ -1100,7 +1100,7 @@ export function xaBuiltinInfoF64(name: unknown): unknown {
   } else if (al_equal(name, "f64-vec-mask-dot")) {
     return [4n, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -3779,7 +3779,7 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "spawn", "make-pid"))))) {
         return "pid";
       } else {
-        return 0n;
+        return xaWordRetType(hname, argc);
       }
     }
   }

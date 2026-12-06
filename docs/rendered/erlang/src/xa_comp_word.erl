@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 19 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pure2_p/1, xa_word_rt_fix_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_push_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/5, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_emit_str_word/10]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_kind/1, xa_word_rt_fix_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_push_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/5, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12]).
 
 %% Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 %% entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
@@ -23,7 +23,25 @@ xa_word_builtin_info(Name) ->
                                     true -> [2, "rt_b_strbuf_push_u56", "rt_clo_strbuf_push_u56"];
                                     false -> case (Name =:= "strbuf-push-u64!") of
                                         true -> [2, "rt_b_strbuf_push_u64", "rt_clo_strbuf_push_u64"];
-                                        false -> nil
+                                        false -> case (Name =:= "bytes-f64-at") of
+                                            true -> [2, "rt_b_bytes_f64_at", "rt_clo_bytes_f64_at"];
+                                            false -> case (Name =:= "bytes-f32-at") of
+                                                true -> [2, "rt_b_bytes_f32_at", "rt_clo_bytes_f32_at"];
+                                                false -> case (Name =:= "bytes-f64be-at") of
+                                                    true -> [2, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at"];
+                                                    false -> case (Name =:= "f64-vec-make") of
+                                                        true -> [2, "rt_b_f64_vec_make", "rt_clo_f64_vec_make"];
+                                                        false -> case (Name =:= "bytes-ascii-upcase") of
+                                                            true -> [1, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"];
+                                                            false -> case (Name =:= "bytes-ascii-downcase") of
+                                                                true -> [1, "rt_b_bytes_ascii_downcase", "rt_clo_bytes_ascii_downcase"];
+                                                                false -> nil
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -51,6 +69,65 @@ xa_word_pure2_p(Hn) ->
         "fxmulhi"
     ).
 
+%% The float string loads: little-endian f64, little-endian f32 widened to f64 and big-endian f64.
+xa_word_f64load_p(Hn) ->
+    xa_str_in(Hn, "bytes-f64-at", "bytes-f32-at", "bytes-f64be-at").
+
+%% The ASCII case maps, each returning its argument itself when no byte changes.
+xa_word_case_p(Hn) ->
+    xa_str_in(Hn, "bytes-ascii-upcase", "bytes-ascii-downcase").
+
+%% Static return type of a wave-2 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
+%% f64-vec-make and a string for the ASCII case maps.
+xa_word_ret_type(Hn, Argc) ->
+    case ((Argc =:= 2) andalso al_truthy(xa_word_f64load_p(Hn))) of
+        true -> "f64";
+        false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
+            true -> "f64-vec";
+            false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
+                true -> "str";
+                false -> 0
+            end
+        end
+    end.
+
+%% Static argument type of a wave-2 builtin call (0 = any): the loads take a string and an integer offset,
+%% f64-vec-make an integer count and any number, the ASCII case maps a string.
+xa_word_arg_type(Hn, Argc, Idx) ->
+    case ((Argc =:= 2) andalso al_truthy(xa_word_f64load_p(Hn))) of
+        true -> case (Idx =:= 0) of
+            true -> "str";
+            false -> 1
+        end;
+        false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
+            true -> case (Idx =:= 0) of
+                true -> 1;
+                false -> 0
+            end;
+            false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
+                true -> "str";
+                false -> 0
+            end
+        end
+    end.
+
+%% Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
+xa_word_rt_f64_p(Rtn) ->
+    xa_str_in(Rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at").
+
+%% Proven result kind of a wave-2 runtime label for the AIR-H facts and the H-to-L kind map, or nil.
+xa_word_rt_kind(Rtn) ->
+    case al_truthy(xa_word_rt_f64_p(Rtn)) of
+        true -> "f64";
+        false -> case (Rtn =:= "rt_b_f64_vec_make") of
+            true -> "f64-vec";
+            false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")) of
+                true -> "string";
+                false -> nil
+            end
+        end
+    end.
+
 %% Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
 xa_word_rt_fix_p(Rtn) ->
     xa_str_in(
@@ -72,13 +149,35 @@ xa_word_rt_nogc_p(Rtn) ->
             (Rtn =:= "rt_w1d_strbuf_writable")
     end.
 
-%% Runtime labels of the word builtins and their affine appends, all of fixed arity two (AArch64 ABI descriptor).
+%% Runtime labels of the word builtins, their affine appends, the float loads and f64-vec-make, all of fixed
+%% arity two (backend ABI descriptors).
 xa_word_rt_arity2_p(Rtn) ->
     case xa_word_rt_fix_p(Rtn) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            (xa_word_push_rt_width(Rtn) > 0)
+            case (xa_word_push_rt_width(Rtn) > 0) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_word_rt_f64_p(Rtn) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            (Rtn =:= "rt_b_f64_vec_make")
+                    end
+            end
     end.
+
+%% Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
+%% FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
+%% x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+xa_word_rt_arity1_p(Rtn) ->
+    xa_str_in(
+        Rtn,
+        "rt_b_bytes_ascii_upcase",
+        "rt_b_bytes_ascii_downcase",
+        "rt_w1d_strbuf_writable",
+        "rt_w1d_vec_writable",
+        "rt_w1d_in_nursery"
+    ).
 
 %% Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
 xa_word_push_rt_width(Rtn) ->
@@ -205,6 +304,23 @@ xa_air_h2l_word_guard(Cmp, Args, Fail, Src, St) ->
     _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Test), al_car(Next), nil, Fail, nil, Src), _Th1),
     xa_air_h2l_open_blk(al_car(Next), nil, nil, _Th2).
 
+%% In-place ownership guard of the inline FBIP fast paths for a tagged heap object `v-op` (a string builder; the
+%% packed-vector setters emit the same probe): `rt_w1d_vec_writable` on its base address, the nursery or current
+%% arena, or old space outside arenas and the sandbox, exactly the test the runtime FBIP routines and
+%% `rt_w1d_strbuf_writable` apply, so large builders stay inline (x86-64 expands the probe without a call). Returns
+%% the state in the block where `v-op` may be updated in place; a frozen, arena-foreign or sandboxed object
+%% branches to `fail`.
+xa_air_h2l_word_owner_guard(VOp, Fail, Src, St) ->
+    Vw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [VOp], St),
+    Obj = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Vw)], ['imm-i', 5]], al_cdr(Vw)),
+    Own = xa_air_h2l_emit_fresh(
+        "i64",
+        "call.rt",
+        [['imm-sym', "rt_w1d_vec_writable"], [var, al_car(Obj)]],
+        al_cdr(Obj)
+    ),
+    xa_air_h2l_word_guard("l.ne", [[var, al_car(Own)], ['imm-i', 0]], Fail, Src, al_cdr(Own)).
+
 %% Store the low `k` bytes of raw word `raw` at the builder's length `n`: one exact-width store for 2, 4 or 8 bytes,
 %% one 8-byte store for 7 (the guard reserved 8 bytes; the extra byte lies past the new length and is never read).
 xa_air_h2l_word_push_store(SbOp, NOp, RawOp, K, St) ->
@@ -230,7 +346,7 @@ xa_air_h2l_word_push_store(SbOp, NOp, RawOp, K, St) ->
         al_cdr(Vr)
     ).
 
-%% Inline an affine strbuf integer append into a writable builder with room for the store (rt_w1d_strbuf_writable:
+%% Inline an affine strbuf integer append into a writable builder with room for the store (xa-air-h2l-word-owner-guard:
 %% the nursery or current arena, or old space outside arenas, so large builders stay inline): length and capacity
 %% loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short builder and a non-fixnum
 %% value (BigInts included) branch to the cold `rt_fbip_strbuf_push_uN` routine, which owns those cases.
@@ -253,8 +369,7 @@ xa_air_h2l_word_emit_push(Args, K, Kf, Dst, St) ->
         true -> S1;
         false -> xa_air_h2l_emit_fix_guard(XOp, Fail, Src, S1)
     end,
-    Owner = xa_air_h2l_emit_fresh("i64", "call.rt", [['imm-sym', "rt_w1d_strbuf_writable"], SbOp], S2),
-    S3 = xa_air_h2l_word_guard("l.ne", [[var, al_car(Owner)], ['imm-i', 0]], Fail, Src, al_cdr(Owner)),
+    S3 = xa_air_h2l_word_owner_guard(SbOp, Fail, Src, S2),
     Nr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SbOp, ['imm-i', 3]], S3),
     Capr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SbOp, ['imm-i', 11]], al_cdr(Nr)),
     Endr = xa_air_h2l_emit_fresh(
@@ -374,7 +489,6 @@ xa_air_h2l_word_str_guards(SOp, IdxOp, KnownStr, IdxKnown, Sblk, Src, St1) ->
 xa_air_h2l_emit_str_word(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ty, Rtn, Dst, St) ->
     Src = xa_air_h2l_st_src(St),
     HasConstK = (not (ConstK =:= nil orelse ConstK =:= [])),
-    Span = xa_air_h2l_word_span(Ty),
     Mem = xa_air_h2l_word_mem(Ty),
     Brf = xa_air_h2l_fresh_blk(St),
     Fblk = al_car(Brf),
@@ -395,35 +509,9 @@ xa_air_h2l_emit_str_word(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ty
         Src,
         al_cdr(Brj)
     ),
-    Uir = case al_truthy(HasConstK) of
-        true -> al_cons(['imm-i', ConstK], St4);
-        false -> case al_truthy(IsI64Idx) of
-            true -> al_cons(IdxOp, St4);
-            false -> Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IdxOp], St4),
-            Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
-            al_cons([var, al_car(Sr)], al_cdr(Sr))
-        end
-    end,
+    Uir = xa_air_h2l_word_raw_idx(IdxOp, IsI64Idx, ConstK, St4),
     UiOp = al_car(Uir),
-    Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SOp, ['imm-i', 6]], al_cdr(Uir)),
-    Bndr = case (Span =:= 1) of
-        true -> xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr));
-        false ->
-            First = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr)),
-            More = xa_air_h2l_fresh_blk(al_cdr(First)),
-            Sb = begin
-                _Th1 = al_cdr(More),
-                _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(First), al_car(More), nil, Sblk, nil, Src), _Th1),
-                xa_air_h2l_open_blk(al_car(More), nil, nil, _Th2)
-            end,
-            Last = xa_air_h2l_emit_fresh("i64", "l.add", [UiOp, ['imm-i', al_wrap((Span - 1))]], Sb),
-            xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Last)], [var, al_car(Lr)]], al_cdr(Last))
-    end,
-    St6 = begin
-        _Th1_1 = al_cdr(Bndr),
-        _Th2_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Bndr), Fblk, nil, Sblk, nil, Src), _Th1_1),
-        xa_air_h2l_open_blk(Fblk, nil, nil, _Th2_1)
-    end,
+    St6 = xa_air_h2l_word_bounds(SOp, UiOp, xa_air_h2l_word_span(Ty), Fblk, Sblk, Src, al_cdr(Uir)),
     B8r = case al_truthy(HasConstK) of
         true ->
             xa_air_h2l_emit_fresh(
@@ -458,6 +546,144 @@ xa_air_h2l_emit_str_word(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ty
     Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], SOp, al_car(Boxr)], al_cdr(Boxr)),
     St9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr)], Src), al_cdr(Svr)),
     xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St9).
+
+%% Raw string index operand of a checked read: the constant offset, the raw i64 index, or the untagged fixnum
+%% index, as `(operand . state)`.
+xa_air_h2l_word_raw_idx(IdxOp, IsI64Idx, ConstK, St) ->
+    case (not (ConstK =:= nil orelse ConstK =:= [])) of
+        true -> al_cons(['imm-i', ConstK], St);
+        false -> case al_truthy(IsI64Idx) of
+            true -> al_cons(IdxOp, St);
+            false -> Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IdxOp], St),
+            Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+            al_cons([var, al_car(Sr)], al_cdr(Sr))
+        end
+    end.
+
+%% Unsigned bounds check of a span-byte string read at raw index ui-op against the length at +6: the first byte,
+%% then (span > 1) the last one, since adding span - 1 to an index below the length cannot wrap. Returns the state
+%% opened in `fblk`, where both held; a failure branches to `sblk`.
+xa_air_h2l_word_bounds(SOp, UiOp, Span, Fblk, Sblk, Src, St) ->
+    Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SOp, ['imm-i', 6]], St),
+    Bndr = case (Span =:= 1) of
+        true -> xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr));
+        false ->
+            First = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr)),
+            More = xa_air_h2l_fresh_blk(al_cdr(First)),
+            Sb = begin
+                _Th1 = al_cdr(More),
+                _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(First), al_car(More), nil, Sblk, nil, Src), _Th1),
+                xa_air_h2l_open_blk(al_car(More), nil, nil, _Th2)
+            end,
+            Last = xa_air_h2l_emit_fresh("i64", "l.add", [UiOp, ['imm-i', al_wrap((Span - 1))]], Sb),
+            xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Last)], [var, al_car(Lr)]], al_cdr(Last))
+    end,
+    _Th1_1 = al_cdr(Bndr),
+    _Th2_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Bndr), Fblk, nil, Sblk, nil, Src), _Th1_1),
+    xa_air_h2l_open_blk(Fblk, nil, nil, _Th2_1).
+
+%% Selects the float string load `call.rt` sites lowered inline by xa-air-h2l-word-emit-f64 (two tagged arguments);
+%% the H-to-L box-elision scan uses the same test, since every such site joins an unboxed f64.
+xa_air_h2l_word_f64_p(Cname, Args, Valtbl) ->
+    case al_truthy(xa_word_rt_f64_p(Cname)) of
+        true ->
+            ((xa_list_len(Args) =:= 3) andalso
+                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val"));
+        false -> nil
+    end.
+
+%% Load the float at raw index ui-op (constant offset ck when known) as `(f64-var . state)`: one unaligned f64 load,
+%% an f32 load widened by `l.cvt.f64.f32` (exact), or a byte-swapped i64 bitcast to f64 for the big-endian load.
+xa_air_h2l_word_f64_load(Cname, SOp, UiOp, Ck, St) ->
+    Mty = case (Cname =:= "rt_b_bytes_f64_at") of
+        true -> "f64";
+        false -> case (Cname =:= "rt_b_bytes_f32_at") of
+            true -> "f32";
+            false -> "i64"
+        end
+    end,
+    Lr = case (Ck =:= nil orelse Ck =:= []) of
+        true ->
+            xa_air_h2l_emit_fresh(
+                Mty,
+                "l.loadx",
+                [['imm-type', Mty], SOp, UiOp, ['imm-i', 1], ['imm-i', 14]],
+                St
+            );
+        false -> xa_air_h2l_emit_fresh(Mty, "l.load", [['imm-type', Mty], SOp, ['imm-i', (14 + Ck)]], St)
+    end,
+    case (Mty =:= "f64") of
+        true -> Lr;
+        false -> case (Mty =:= "f32") of
+            true -> xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[var, al_car(Lr)]], al_cdr(Lr));
+            false -> Sw = xa_air_h2l_emit_fresh("i64", "l.bswap", [[var, al_car(Lr)]], al_cdr(Lr)),
+            xa_air_h2l_emit_fresh("f64", "l.bitcast", [['imm-type', "f64"], [var, al_car(Sw)]], al_cdr(Sw))
+        end
+    end.
+
+%% Lowers a float string load inline: string tag and fixnum index guards (each skipped when proven), the unsigned
+%% bounds check, one load converted to an unboxed f64 and its box, which an f64 consumer elides. A failed check
+%% calls the runtime routine (cold) for the error, whose boxed result the join unboxes.
+xa_air_h2l_word_emit_f64(Cname, Args, OrigArgs, Ak1, Ak2, Kmap, Valtbl, Blocks, Dst, Facts, Attrs, St) ->
+    SOp = al_nth(1, Args),
+    IdxOp = al_nth(2, Args),
+    Ck = xa_air_h2l_const_nonneg_idx(IdxOp, nil, xa_air_h2l_const_fixnum(IdxOp, Valtbl, Blocks), 268435450),
+    Kf = case (not (Ck =:= nil orelse Ck =:= [])) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Ak2 =:= "fix") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_air_h2l_op_is_kind_p(IdxOp, Kmap, "fix") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            xa_air_h2l_op_known_fix_p(IdxOp, Valtbl, Blocks)
+                    end
+            end
+    end,
+    Src = xa_air_h2l_st_src(St),
+    Brf = xa_air_h2l_fresh_blk(St),
+    Brs = xa_air_h2l_fresh_blk(al_cdr(Brf)),
+    Sblk = al_car(Brs),
+    Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
+    Jblk = al_car(Brj),
+    St4 = xa_air_h2l_word_str_guards(
+        SOp,
+        IdxOp,
+        xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "string"),
+        Kf,
+        Sblk,
+        Src,
+        al_cdr(Brj)
+    ),
+    Uir = xa_air_h2l_word_raw_idx(IdxOp, nil, Ck, St4),
+    St6 = xa_air_h2l_word_bounds(
+        SOp,
+        al_car(Uir),
+        case (Cname =:= "rt_b_bytes_f32_at") of
+            true -> 4;
+            false -> 8
+        end,
+        al_car(Brf),
+        Sblk,
+        Src,
+        al_cdr(Uir)
+    ),
+    Fr = xa_air_h2l_word_f64_load(Cname, SOp, al_car(Uir), Ck, St6),
+    St7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fr)], Src), al_cdr(Fr)),
+    St8 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St7),
+    Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Cname], SOp, IdxOp], St8),
+    Uvr = xa_air_h2l_emit_fresh(
+        "f64",
+        "call.rt",
+        [['imm-sym', "rt_f64_unbox"], [var, al_car(Svr)]],
+        al_cdr(Svr)
+    ),
+    St9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Uvr)], Src), al_cdr(Uvr)),
+    Fvr = xa_air_h2l_fresh_val(St9),
+    St10 = xa_air_h2l_open_blk(Jblk, [[al_car(Fvr), "f64", nil]], nil, al_cdr(Fvr)),
+    al_cdr(xa_air_h2l_box_f64_to(al_car(Fvr), Dst, Facts, Attrs, St10)).
 
 %% Alien semantics helpers
 

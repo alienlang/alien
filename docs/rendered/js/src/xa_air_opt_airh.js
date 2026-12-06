@@ -366,6 +366,7 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_f64_sqrt") ||
     al_equal(rtn, "rt_f64_box") ||
     al_equal(rtn, "rt_b_f64_vec_ref") ||
+    al_truthy(xaWordRtF64P(rtn)) ||
     al_equal(rtn, "rt_b_f32_vec_ref") ||
     al_equal(rtn, "rt_b_f32_vec_sum") ||
     al_equal(rtn, "rt_b_f32_vec_dot") ||
@@ -379,6 +380,7 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_str") ||
     al_equal(rtn, "rt_b_string_downcase") ||
     al_equal(rtn, "rt_b_string_append") ||
+    al_equal(xaWordRtKind(rtn), "string") ||
     al_equal(rtn, "rt_str_append2") ||
     al_equal(rtn, "rt_b_symbol_to_string") ||
     al_equal(rtn, "rt_b_string_ref") ||
@@ -497,7 +499,8 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_bytes_to_f64_vec") ||
     al_equal(rtn, "rt_ffi_read_f64_vec") ||
     al_equal(rtn, "rt_b_f64_vec_scatter_add") ||
-    al_equal(rtn, "rt_b_f64_vec_mul_add1"))) {
+    al_equal(rtn, "rt_b_f64_vec_mul_add1") ||
+    al_equal(rtn, "rt_b_f64_vec_make"))) {
     return ["kind", "f64-vec"];
   } else {
     return null;

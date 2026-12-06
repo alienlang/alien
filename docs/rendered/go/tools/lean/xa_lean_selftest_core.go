@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 0 structs | 37 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 38 effectful]
 // effects: spawn=1
 package alien
 
@@ -1860,6 +1860,63 @@ func xalStBareCtorReject() any {
 		"bare-nullary-ctor-fail-closed",
 		pass,
 		func() any { if alTruthy(pass) { return "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted" }; return alCat("rejected=", func() any { if alTruthy(rej) { return "t" }; return "nil" }(), " good=", func() any { if alTruthy(goodOk) { return "t" }; return "nil" }()) }(),
+	)
+}
+
+// One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value.
+// local
+func xalStNativePrimSrcs(ops []string, call bool, acc []string) []string {
+	if (ops == nil) {
+		return acc
+	} else {
+		return xalStNativePrimSrcs(
+			alTail(ops),
+			call,
+			alCons(func() any { if alTruthy(call) { return alCat("(def f (a b) (", alHead(ops), " a b))") }; return alCat("(def g () ", alHead(ops), ")") }(), acc),
+		)
+	}
+}
+
+// Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
+// position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
+// binding that reuses a primitive's name is still an ordinary variable.
+// !caps: !io
+func xalStNativePrimReject() any {
+	ops := []any{
+		"bytes-find-non-ascii",
+		"u8-vec-copy-str",
+		"strbuf-push-backref!",
+		"bytes-u16-at",
+		"bytes-u56-at",
+		"bytes-u16be-at",
+		"bytes-u32be-at",
+		"fxmulhi",
+		"strbuf-push-u16!",
+		"strbuf-push-u32!",
+		"strbuf-push-u56!",
+		"strbuf-push-u64!",
+		"bytes-f64-at",
+		"bytes-f32-at",
+		"bytes-f64be-at",
+		"bytes-ascii-upcase",
+		"bytes-ascii-downcase",
+	}
+	calls := xalStNativePrimSrcs(ops, true, nil)
+	values := xalStNativePrimSrcs(ops, nil, nil)
+	alias := []any{
+		"(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
+		"(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))",
+	}
+	good := xalParseLisp("(def ok-p (bytes-f64-at) bytes-f64-at) (def ok-l () (let ((fxmulhi 3)) (+ fxmulhi 1)))")
+	goodOk := func() any { if alTruthy(alHead(good)) { return xalStTranslatesWithP(alTail(good), "NativeOk", "") }; return nil }()
+	needle := "No Lean model for native primitive "
+	callRej := xalStAllRejectedWithP(calls, needle)
+	valRej := xalStAllRejectedWithP(append(values, alias), needle)
+	pass := alAnd(callRej, func() any { return alAnd(valRej, func() any { return goodOk }) })
+	return xalStReport(
+		"native-primitive-fail-closed",
+		pass,
+		func() any { if alTruthy(pass) { return "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted" }; return alCat("calls=", func() any { if alTruthy(callRej) { return "t" }; return "nil" }(), " values=", func() any { if alTruthy(valRej) { return "t" }; return "nil" }(), " good=", func() any { if alTruthy(goodOk) { return "t" }; return "nil" }()) }(),
 	)
 }
 

@@ -2712,7 +2712,10 @@ func xaO2F64abiAllF64Loop(stk any, kenv any, tenv any, ftypes any, stypes any, f
 						(nth(1, args) <= xaO2F64abiStRawF64Nf(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), stypes))) ||
 					(alEqual(argc, 2) &&
 						(alEqual(hn, "f64-vec-ref") || alEqual(hn, "at")) &&
-						alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))) {
+						alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec")) ||
+					(alEqual(argc, 2) &&
+						alTruthy(xaWordF64loadP(hn)) &&
+						alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "str"))) {
 					return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
 				} else {
 					return nil
@@ -3092,6 +3095,11 @@ func xaO2F64abiStepCallF64(hn any, args any, argc any, rem any, kenv any, tenv a
 			(alEqual(hn, "at") &&
 				alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))) &&
 		alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec") &&
+		alTruthy(xaO2F64abiFixexprP(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn))) {
+		return alCons(alSym("ok"), alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)))
+	} else if (alEqual(argc, 2) &&
+		alTruthy(xaWordF64loadP(hn)) &&
+		alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "str") &&
 		alTruthy(xaO2F64abiFixexprP(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn))) {
 		return alCons(alSym("ok"), alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)))
 	} else {

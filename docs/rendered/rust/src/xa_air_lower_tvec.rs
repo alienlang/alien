@@ -450,11 +450,12 @@ fn xa_air_h2l_emit_packed_set_store(ek: Val, v: Val, i_var: Val, x: Val, known_x
 }
 
 /// Inline certified affine packed vector setters (`rt_fbip_{i64,f64,i32,f32,u8}_vec_set`).
-/// Checks sandbox != 2, subtag (skipped if `known-v`), nursery ownership via `rt_w1d_in_nursery`
-/// (zero privileged TC slot reads in user AIR!), non-negative in-bounds fixnum index, and raw lane
-/// value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). Cold slow path
-/// re-boxes elided f64 if needed and delegates to the full FBIP routine for old-space/frozen/sandboxed/
-/// negative-index/fixnum-to-f64/error cases.
+/// Checks sandbox != 2, subtag (skipped if `known-v`), in-place ownership via `rt_w1d_vec_writable` (the nursery or
+/// current arena, or old space outside arenas: the exact test the FBIP routines apply, so large vectors stay inline;
+/// expanded inline on x86-64, zero privileged TC slot reads in user AIR!), non-negative in-bounds fixnum index, and raw
+/// lane value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). Cold slow path
+/// re-boxes elided f64 if needed and delegates to the full FBIP routine for frozen/sandboxed/negative-index/
+/// fixnum-to-f64/error cases.
 pub fn xa_air_h2l_emit_packed_set(ek: Val, args: Val, known_v: Val, known_i: Val, known_x: Val, dst: Val, st: Val) -> Val {
     let v = nth(1, args);
     let idx = nth(2, args);

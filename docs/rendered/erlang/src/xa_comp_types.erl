@@ -1846,12 +1846,18 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                             true -> "f64-vec";
                                             false -> 1
                                         end;
-                                        false -> case ((Argc =:= 1) andalso (Hn =:= "force")) of
-                                            true -> "future";
-                                            false -> Ty = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
-                                            case (Ty =:= nil orelse Ty =:= []) of
-                                                true -> 0;
-                                                false -> Ty
+                                        false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
+                                            true -> case (Idx =:= 0) of
+                                                true -> 1;
+                                                false -> 0
+                                            end;
+                                            false -> case ((Argc =:= 1) andalso (Hn =:= "force")) of
+                                                true -> "future";
+                                                false -> Ty = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
+                                                case (Ty =:= nil orelse Ty =:= []) of
+                                                    true -> 0;
+                                                    false -> Ty
+                                                end
                                             end
                                         end
                                     end
@@ -1931,7 +1937,7 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                                         true -> "pid";
                                                         false -> case ((Argc =:= 2) andalso (Idx =:= 0) andalso (Hn =:= "has")) of
                                                             true -> "map";
-                                                            false -> 0
+                                                            false -> xa_word_arg_type(Hn, Argc, Idx)
                                                         end
                                                     end
                                                 end

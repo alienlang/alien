@@ -377,6 +377,8 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
 pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
     if al_truthy(&(xa_word_rt_arity2_p(rt_name))) {
         2
+    } else if al_truthy(&(xa_word_rt_arity1_p(rt_name))) {
+        1
     } else {
         match rt_name.len() {
             6 => {

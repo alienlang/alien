@@ -9,7 +9,7 @@
   (import exp.parquet_pages :as p)
   (import exp.parquet_bytes :as by)
   (export Vals Ints Floats Bytes Dict Prep prep-page prep-present prep-aux prep-end validate-page
-          decode-dict fill-ints fill-floats fill-index byte-segs float-nans nan-map f64-zeros f64-at f32-at
+          decode-dict fill-ints fill-floats fill-index byte-segs float-nans nan-map f64-at f32-at
           count-present vals-count dict-nan-map)
 
   ;; Decoded values by level entry. Ints hold BOOLEAN (0/1), INT32 and INT64 (full 64-bit lanes); Floats hold FLOAT
@@ -32,8 +32,9 @@
       ((Bytes gs) (if (fx= (len gs) 0) 0
                     (let ((g (at gs (fx- (len gs) 1)))) (fx+ (by/seg-base g) (by/seg-count g)))))))
 
-  ;; Exact double from two little-endian limbs: one integer-to-double conversion and one exact power-of-two
-  ;; multiply (index 2047 of the table is +inf, 2048 the canonical NaN).
+  ;; Exact double from two little-endian limbs, for BYTE_STREAM_SPLIT values that are not contiguous: one
+  ;; integer-to-double conversion and one exact power-of-two multiply (index 2047 of the table is +inf, 2048 the
+  ;; canonical NaN).
   (defmacro f64-of (lo hi tab)
     `(let* ((e# (fxand (fxshr ,hi 20) 2047)) (m# (fxor ,lo (fxshl (fxand ,hi 1048575) 32)))
             (mag# (cond ((fx= e# 2047) (f64-vec-ref ,tab (if (fx= m# 0) 2047 2048)))
@@ -41,7 +42,7 @@
                         (t (f64* (f64 (fxor m# 4503599627370496)) (f64-vec-ref ,tab e#))))))
        (if (fx< ,hi 2147483648) mag# (f64* mag# -1.0))))
 
-  ;; Exact widening of an IEEE single from its 32-bit pattern.
+  ;; Exact widening of an IEEE single from its 32-bit pattern (BYTE_STREAM_SPLIT).
   (defmacro f32-of (u tab)
     `(let* ((e# (fxand (fxshr ,u 23) 255)) (m# (fxand ,u 8388607))
             (mag# (cond ((fx= e# 255) (f64-vec-ref ,tab (if (fx= m# 0) 2047 2048)))
@@ -49,26 +50,22 @@
                         (t (f64* (f64 (fxor m# 8388608)) (f64-vec-ref ,tab (fx+ e# 925)))))))
        (if (fx< ,u 2147483648) mag# (f64* mag# -1.0))))
 
-  ;; Reads the double stored little-endian at p.
+  ;; A loaded float with every NaN replaced by the canonical NaN of the table (index 2048), as the limb decoders
+  ;; produce; the exact bits of non-canonical NaNs are kept on the side (float-nans).
+  (defmacro canon (x tab)
+    `(let ((v# ,x)) (if (f64= v# v#) v# (f64-vec-ref ,tab 2048))))
+
+  ;; Reads the double stored little-endian at p (one unboxed load).
   (def f64-at ((s str) (p i64) (tab f64-vec)) -> f64
-    (let ((lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4)))) (f64-of lo hi tab)))
+    (canon (bytes-f64-at s p) tab))
 
   ;; Reads the single stored little-endian at p, widened exactly.
   (def f32-at ((s str) (p i64) (tab f64-vec)) -> f64
-    (let ((u (bytes-u32-at s p))) (f32-of u tab)))
+    (canon (bytes-f32-at s p) tab))
 
   ;; True when chunk entry i holds a value.
   (defmacro present? (dense defs i mx)
     `(or ,dense (fx= (i64-vec-ref ,defs ,i) ,mx)))
-
-  ;; Builds a zeroed f64-vec of n lanes, copying a cached template of that size when one is supplied.
-  (def f64-zeros ((n i64) (tmpl (map i64 f64-vec))) -> !f64-vec
-    (let ((tv (get-or tmpl n nil)))
-      (if (null tv) (f64-vec-from-list (zero-list n nil)) (f64-vec-scale tv 0.0))))
-
-  ;; Builds the zero list behind a fresh f64-vec.
-  (def- zero-list ((n i64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0) acc (zero-list (fx- n 1) (cons 0.0 acc))))
 
   ;; Counts entries at the maximum definition level in [i, stop).
   (def count-present ((defs i64-vec) (mx i64) (i i64) (stop i64) (acc i64)) -> i64
@@ -211,8 +208,7 @@
     -> !f64-vec
     (cond ((fx= i stop) out)
           ((present? dense defs i mx)
-           (let ((lo (bytes-u32-at s q)) (hi (bytes-u32-at s (fx+ q 4))))
-             (doubles s (fx+ q 8) tab defs mx dense (put out i (f64-of lo hi tab)) (fx+ i 1) stop)))
+           (doubles s (fx+ q 8) tab defs mx dense (put out i (canon (bytes-f64-at s q) tab)) (fx+ i 1) stop))
           (t (doubles s q tab defs mx dense out (fx+ i 1) stop))))
 
   ;; PLAIN FLOAT widened into lanes by entry.
@@ -220,7 +216,7 @@
     -> !f64-vec
     (cond ((fx= i stop) out)
           ((present? dense defs i mx)
-           (let ((u (bytes-u32-at s q))) (singles s (fx+ q 4) tab defs mx dense (put out i (f32-of u tab)) (fx+ i 1) stop)))
+           (singles s (fx+ q 4) tab defs mx dense (put out i (canon (bytes-f32-at s q) tab)) (fx+ i 1) stop))
           (t (singles s q tab defs mx dense out (fx+ i 1) stop))))
 
   ;; Reassembles split float bytes into a 32-bit pattern (part 0) or the high word (part 1) of value k.
@@ -359,7 +355,7 @@
            ((r/Err x) (r/Err x)) ((r/Ok g) (r/Ok (Bytes (vec g))))))
         ((fx> (if (fx= ty 0) (fxshr (fx+ n 7) 3) (fx* n tw)) (fx- e q)) (r/Err "parquet: truncated dictionary page"))
         ((or (fx= ty 4) (fx= ty 5))
-         (let (((v !f64-vec) (f64-zeros n (map))))
+         (let (((v !f64-vec) (f64-vec-make n 0.0)))
            (r/Ok (Floats (if (fx= ty 4) (singles s q tab none 0 t v 0 n) (doubles s q tab none 0 t v 0 n))
                          (nan-map (plain-nans s q tw none 0 t 0 n nil) (map))))))
         (t (r/Ok (Ints (dict-ints s q ty n)))))))

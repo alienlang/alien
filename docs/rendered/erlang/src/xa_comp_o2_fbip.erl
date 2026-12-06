@@ -803,6 +803,7 @@ xa_o2_fresh_vec_p(Expr, Shad, Mod) ->
                                 true -> xa_str_in(
                                     Hn,
                                     "i64-vec-make",
+                                    "f64-vec-make",
                                     "f64-vec-add",
                                     "f64-vec-mul",
                                     "f64-vec-scale",

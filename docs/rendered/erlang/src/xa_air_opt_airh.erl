@@ -338,6 +338,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
         (Rtn =:= "rt_b_f64_sqrt") orelse
         (Rtn =:= "rt_f64_box") orelse
         (Rtn =:= "rt_b_f64_vec_ref") orelse
+        al_truthy(xa_word_rt_f64_p(Rtn)) orelse
         (Rtn =:= "rt_b_f32_vec_ref") orelse
         (Rtn =:= "rt_b_f32_vec_sum") orelse
         (Rtn =:= "rt_b_f32_vec_dot") orelse
@@ -351,6 +352,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
             (Rtn =:= "rt_b_str") orelse
             (Rtn =:= "rt_b_string_downcase") orelse
             (Rtn =:= "rt_b_string_append") orelse
+            (xa_word_rt_kind(Rtn) =:= "string") orelse
             (Rtn =:= "rt_str_append2") orelse
             (Rtn =:= "rt_b_symbol_to_string") orelse
             (Rtn =:= "rt_b_string_ref") orelse
@@ -469,7 +471,8 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                                                 (Rtn =:= "rt_b_bytes_to_f64_vec") orelse
                                                 (Rtn =:= "rt_ffi_read_f64_vec") orelse
                                                 (Rtn =:= "rt_b_f64_vec_scatter_add") orelse
-                                                (Rtn =:= "rt_b_f64_vec_mul_add1")) of
+                                                (Rtn =:= "rt_b_f64_vec_mul_add1") orelse
+                                                (Rtn =:= "rt_b_f64_vec_make")) of
                                                 true -> ["kind", "f64-vec"];
                                                 false -> nil
                                             end

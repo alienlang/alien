@@ -978,7 +978,8 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 		return "i64-vec"
 	} else if (((argc == 1) && alEqual(bn, "f64-vec-from-list")) ||
 		((argc == 2) &&
-			(alEqual(bn, "f64-vec-add") ||
+			(alEqual(bn, "f64-vec-make") ||
+				alEqual(bn, "f64-vec-add") ||
 				alEqual(bn, "f64-vec-mul") ||
 				alEqual(bn, "f64-vec-scale") ||
 				alEqual(bn, "ffi-read-f64-vec")))) {

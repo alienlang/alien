@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 77 fns, 0 structs | 37 effectful]
+% [Alien pure view (erlang) | 79 fns, 0 structs | 38 effectful]
 % effects: spawn=1
 -module(alien_mod).
--export([xal_st_get_lean_res/6, xal_st_lean_worker/5, xal_st_spawn_lean_workers/7, xal_st_dispatch_init/4, xal_st_fail_queued/3, xal_st_init_live/2, xal_st_pool_loop/6, xal_st_run_lean_pool/6, xal_st_collect_jobs/2, xal_st_prep_live/3, xal_st_finish_live/5, xal_st_prep_typed/3, xal_st_finish_typed/5, xal_st_prep_contracts/3, xal_st_finish_contracts/5, xal_st_prep_adt/3, xal_st_finish_adt/5, xal_st_prep_decreases/3, xal_st_finish_decreases/5, xal_st_prep_hardening/3, xal_st_finish_hardening/5, xal_st_prep_sprint234/3, xal_st_finish_sprint234/5, xal_st_fid_pos_checks/0, xal_st_fid_tac_decide/0, xal_st_fid_entry/5, xal_st_fid_entry_shape/5, xal_st_fid_table/0, xal_st_fid_pos_lines/1, xal_st_fid_neg_lines/1, xal_st_count_nl/4, xal_st_digit_p/1, xal_st_digits_back/2, xal_st_err_lines_loop/4, xal_st_err_lines/1, xal_st_sublist_p/2, xal_st_seq_lines/3, xal_st_next_err/3, xal_st_any_contains_p/2, xal_st_refutation_kind_p/1, xal_st_kinds_loop/3, xal_st_err_kinds_ok/1, xal_st_fid_prep_neg/4, xal_st_fid_eval_neg/2, xal_st_prep_model_fidelity/3, xal_st_finish_model_fidelity/5, xal_st_translates_with_p/3, xal_st_reader_corpus/0, xal_st_reader_float_bad/0, xal_st_reader_all_agree_p/1, xal_st_reader_parity/0, xal_st_kernel_trust_reject/0, xal_st_bare_ctor_reject/0, xal_st_sound2_entries/0, xal_st_sound2_plain/0, xal_st_sound2_plain_lines/1, xal_st_prep_soundness2/3, xal_st_finish_soundness2/5, xal_st_prep_thread/3, xal_st_finish_thread/5, xal_st_prep_dep_if_req/3, xal_st_finish_dep_if_req/5, xal_st_callgraph_cycles/0, xal_st_r5_soundness/0, xal_st_all_rejected_with_p/2, xal_st_prep_wave2/3, xal_st_finish_wave2/5, xal_st_ta_pos_src/0, xal_st_ta_extract_negs/0, xal_st_ta_kernel_negs/0]).
+-export([xal_st_get_lean_res/6, xal_st_lean_worker/5, xal_st_spawn_lean_workers/7, xal_st_dispatch_init/4, xal_st_fail_queued/3, xal_st_init_live/2, xal_st_pool_loop/6, xal_st_run_lean_pool/6, xal_st_collect_jobs/2, xal_st_prep_live/3, xal_st_finish_live/5, xal_st_prep_typed/3, xal_st_finish_typed/5, xal_st_prep_contracts/3, xal_st_finish_contracts/5, xal_st_prep_adt/3, xal_st_finish_adt/5, xal_st_prep_decreases/3, xal_st_finish_decreases/5, xal_st_prep_hardening/3, xal_st_finish_hardening/5, xal_st_prep_sprint234/3, xal_st_finish_sprint234/5, xal_st_fid_pos_checks/0, xal_st_fid_tac_decide/0, xal_st_fid_entry/5, xal_st_fid_entry_shape/5, xal_st_fid_table/0, xal_st_fid_pos_lines/1, xal_st_fid_neg_lines/1, xal_st_count_nl/4, xal_st_digit_p/1, xal_st_digits_back/2, xal_st_err_lines_loop/4, xal_st_err_lines/1, xal_st_sublist_p/2, xal_st_seq_lines/3, xal_st_next_err/3, xal_st_any_contains_p/2, xal_st_refutation_kind_p/1, xal_st_kinds_loop/3, xal_st_err_kinds_ok/1, xal_st_fid_prep_neg/4, xal_st_fid_eval_neg/2, xal_st_prep_model_fidelity/3, xal_st_finish_model_fidelity/5, xal_st_translates_with_p/3, xal_st_reader_corpus/0, xal_st_reader_float_bad/0, xal_st_reader_all_agree_p/1, xal_st_reader_parity/0, xal_st_kernel_trust_reject/0, xal_st_bare_ctor_reject/0, xal_st_native_prim_reject/0, xal_st_sound2_entries/0, xal_st_sound2_plain/0, xal_st_sound2_plain_lines/1, xal_st_prep_soundness2/3, xal_st_finish_soundness2/5, xal_st_prep_thread/3, xal_st_finish_thread/5, xal_st_prep_dep_if_req/3, xal_st_finish_dep_if_req/5, xal_st_callgraph_cycles/0, xal_st_r5_soundness/0, xal_st_all_rejected_with_p/2, xal_st_prep_wave2/3, xal_st_finish_wave2/5, xal_st_ta_pos_src/0, xal_st_ta_extract_negs/0, xal_st_ta_kernel_negs/0]).
 
 %% Returns a precomputed Lean kernel result from the parallel pool map, or runs Lean serially with optional precompiled prelude.
 % !caps: !exec
@@ -1852,6 +1852,85 @@ xal_st_bare_ctor_reject() ->
             true -> "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted";
             false ->
                 ("rejected=" ++ case al_truthy(Rej) of
+            true -> "t";
+            false -> "nil"
+        end ++ " good=" ++ case al_truthy(GoodOk) of
+            true -> "t";
+            false -> "nil"
+        end)
+        end
+    ).
+
+%% One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value.
+% local
+% -spec xal_st_native_prim_srcs(list(string()), boolean(), list(string())) -> list(string()).
+xal_st_native_prim_srcs(Ops, Call, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            xal_st_native_prim_srcs(
+                al_cdr(Ops),
+                Call,
+                al_cons(case al_truthy(Call) of
+                    true -> ("(def f (a b) (" ++ al_car(Ops) ++ " a b))");
+                    false -> ("(def g () " ++ al_car(Ops) ++ ")")
+                end, Acc)
+            )
+    end.
+
+%% Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
+%% position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
+%% binding that reuses a primitive's name is still an ordinary variable.
+% !caps: !io
+xal_st_native_prim_reject() ->
+    Ops = [
+        "bytes-find-non-ascii",
+        "u8-vec-copy-str",
+        "strbuf-push-backref!",
+        "bytes-u16-at",
+        "bytes-u56-at",
+        "bytes-u16be-at",
+        "bytes-u32be-at",
+        "fxmulhi",
+        "strbuf-push-u16!",
+        "strbuf-push-u32!",
+        "strbuf-push-u56!",
+        "strbuf-push-u64!",
+        "bytes-f64-at",
+        "bytes-f32-at",
+        "bytes-f64be-at",
+        "bytes-ascii-upcase",
+        "bytes-ascii-downcase"
+    ],
+    Calls = xal_st_native_prim_srcs(Ops, true, nil),
+    Values = xal_st_native_prim_srcs(Ops, nil, nil),
+    Alias = [
+        "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
+        "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
+    ],
+    Good = xal_parse_lisp("(def ok-p (bytes-f64-at) bytes-f64-at) (def ok-l () (let ((fxmulhi 3)) (+ fxmulhi 1)))"),
+    GoodOk = case al_truthy(al_car(Good)) of
+        true -> xal_st_translates_with_p(al_cdr(Good), "NativeOk", "");
+        false -> nil
+    end,
+    Needle = "No Lean model for native primitive ",
+    CallRej = xal_st_all_rejected_with_p(Calls, Needle),
+    ValRej = xal_st_all_rejected_with_p((Values ++ Alias), Needle),
+    Pass = case al_truthy(CallRej) of
+        true ->
+            case al_truthy(ValRej) of true -> GoodOk; false -> nil end;
+        false -> nil
+    end,
+    xal_st_report(
+        "native-primitive-fail-closed",
+        Pass,
+        case al_truthy(Pass) of
+            true -> "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted";
+            false ->
+                ("calls=" ++ case al_truthy(CallRej) of
+            true -> "t";
+            false -> "nil"
+        end ++ " values=" ++ case al_truthy(ValRej) of
             true -> "t";
             false -> "nil"
         end ++ " good=" ++ case al_truthy(GoodOk) of

@@ -785,12 +785,14 @@ xav_build_mask_map_loop(Xs, Mask, M) ->
     xav_list_fold(fun(Acc, X) -> al_put(Acc, X, Mask) end, M, Xs).
 
 %% Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
-%% in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`).
+%% in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
+%% `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
 xav_rt_i64_unbox_p(Tgt) ->
     ((Tgt =:= "rt_val_to_i64") orelse
         (Tgt =:= "rt_val_to_raw_i64") orelse
         (Tgt =:= "rt_w1d_in_nursery") orelse
-        (Tgt =:= "rt_w1d_strbuf_writable")).
+        (Tgt =:= "rt_w1d_strbuf_writable") orelse
+        (Tgt =:= "rt_w1d_vec_writable")).
 
 %% Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 % -spec xav_rt_strict_noalloc_set() -> xai_str_set().

@@ -794,7 +794,7 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_strbuf_len")) {
 			return "fix"
 		} else {
-			return nil
+			return xaWordRtKind(rtn)
 		}
 	} else {
 		return nil

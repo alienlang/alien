@@ -946,12 +946,14 @@ func xavBuildMaskMapLoop[K any, V any](xs []K, mask V, m map[K]V) map[K]V {
 }
 
 // Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
-// in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`).
+// in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
+// `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
 func xavRtI64UnboxP(tgt any) any {
 	return (alEqual(tgt, "rt_val_to_i64") ||
 		alEqual(tgt, "rt_val_to_raw_i64") ||
 		alEqual(tgt, "rt_w1d_in_nursery") ||
-		alEqual(tgt, "rt_w1d_strbuf_writable"))
+		alEqual(tgt, "rt_w1d_strbuf_writable") ||
+		alEqual(tgt, "rt_w1d_vec_writable"))
 }
 
 // Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)

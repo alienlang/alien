@@ -67,7 +67,11 @@ def xa_air_h2l_f64_site_p(op, args):
                             (
                                 True
                                 if al_equal(callee, "rt_b_at")
-                                else (True if al_equal(callee, "rt_b_f32_vec_ref") else string_eq_at(callee, 0, "rt_b_f64"))
+                                else (
+                                    True
+                                    if al_equal(callee, "rt_b_f32_vec_ref")
+                                    else al_or(string_eq_at(callee, 0, "rt_b_f64"), lambda: xa_word_rt_f64_p(callee))
+                                )
                             )
                     )(str(xa_air_v_op_arg1(head(args))))
                     if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
@@ -528,6 +532,8 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
                 al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
                 return True
             elif al_truthy(xa_air_h2l_tvec_float_p(xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl))):
+                return True
+            elif al_truthy(xa_air_h2l_word_f64_p(cname, args, valtbl)):
                 return True
             else:
                 return None

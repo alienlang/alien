@@ -656,6 +656,7 @@ def xa_o2_fresh_vec_p(expr, shad, mod):
                 return xa_str_in(
                     hn,
                     "i64-vec-make",
+                    "f64-vec-make",
                     "f64-vec-add",
                     "f64-vec-mul",
                     "f64-vec-scale",
