@@ -2097,15 +2097,19 @@
          (xa-air-ra-mk-minst opstr uses defs nil 0)))
       (t
        (let* ((attrs (xa-air-inst-attrs ins))
-              (call-p (if (fx= c0 99)
-                        (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
-                            (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw"))
-                        (equal opstr "h.mv.call")))
-              (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
               (rt-call-p (and (fx= c0 99) (equal opstr "call.rt")))
               (ext-call-p (and (fx= c0 99) (equal opstr "call.ext")))
               (ext-raw-p (and (fx= c0 99) (equal opstr "call.ext.raw")))
               (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
+              (in-nurs-p (and rt-call-p (equal rt-callee "rt_w1d_in_nursery")
+                              (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
+              (call-p (if in-nurs-p
+                        nil
+                        (if (fx= c0 99)
+                          (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
+                              (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+                          (equal opstr "h.mv.call"))))
+              (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
               (rt-gc-p (if (null rt-callee) t (not (xa-be-x64-rt-nogc-p rt-callee))))
               (nogc-call-p
                 (or ext-raw-p
@@ -2132,7 +2136,8 @@
                                (and (fx= c0 104) (xa-air-ra-bridge-is-h-gc-op-p opstr))))
               (f0 (if safepoint-p 1 0))
               (f1 (if call-p (fxor f0 2) f0))
-              (f4 (if arena-enter-p (fxor f1 16) f1))
+              (f2 (if in-nurs-p (fxor f1 4) f1))
+              (f4 (if arena-enter-p (fxor f2 16) f2))
               (f5 (if arena-exit-p (fxor f4 32) f4))
               (f6 (if catch-enter-p (fxor f5 64) f5))
               (flags (if catch-exit-p (fxor f6 128) f6))
@@ -2140,6 +2145,7 @@
                 (cond
                   (ext-call-p (append all-caller-clobs (xa-air-ra-tgt-root target)))
                   ((or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs)
+                  (in-nurs-p (list "r10"))
                   (t nil)))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
               (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))

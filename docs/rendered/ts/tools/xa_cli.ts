@@ -69,6 +69,7 @@ export function xacCompilerModules(): XacStrlist {
     "xa_air_verify.aln",
     "xa_air_selftest.aln",
     "xa_air_lower.aln",
+    "xa_air_lower_tvec.aln",
     "xa_ffi_abi.aln",
     "xa_air_rt.aln",
     "xa_air_rt_expand.aln",
