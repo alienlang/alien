@@ -3025,10 +3025,11 @@ func xaBeX64TryMulMulh(ins0 any, ins1 any, ctx any, st any) any {
 
 // Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 // Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
-func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx any, st any) any {
+func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx any, st0 any) any {
 	if (i >= n) {
-		return st
+		return xaDwsX64CkptEnd(insts, n, st0)
 	} else {
+		st := xaDwsX64CkptAt(insts, i, st0)
 		ins := xaAirVInstAt(insts, i)
 		op0Raw := xaAirInstOp(ins)
 		opstr := func() any { if stringp(op0Raw) { return op0Raw }; return alStr(op0Raw) }()

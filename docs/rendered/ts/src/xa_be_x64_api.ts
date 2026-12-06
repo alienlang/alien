@@ -1960,10 +1960,11 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
     jtblBlkM,
     td
   ];
-  const st0 = [null, null, cmod2];
+  const st0 = [null, null, xaDwsX64Reset(cmod2)];
   const st1 = xaBeX64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeX64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1);
   const st3 = xaBeX64LowerBlksLoop(head(layout), airLFn, ctx, st2);
+  const dbgM = xaDwsX64Map(st3);
   const coldIr = reverse(nth(1n, st3));
   const irRaw = xaRevPrepend(nth(0n, st3), coldIr);
   const coldFirst = ((coldIr === null) ? null : head(coldIr));
@@ -1994,7 +1995,10 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
   );
   const swRes = xaBeX64ShrinkWrapEx(head(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, tail(ccwRes));
   const fxRes = xaBeX64FixExtJcc(head(swRes), fr, tail(swRes), al_bool((!(al_eq(irRcs, irPeep)))));
-  return cons(xaBeX64GuardSink(xaBeX64DropDeadBlks(head(fxRes), null), tail(fxRes)), tail(fxRes));
+  return cons(
+    xaDwsX64Label(xaBeX64GuardSink(xaBeX64DropDeadBlks(head(fxRes), null), tail(fxRes)), dbgM, fnLbl),
+    xaDwsX64Reset(tail(fxRes))
+  );
 }
 
 /** Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`. */

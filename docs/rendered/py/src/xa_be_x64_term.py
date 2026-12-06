@@ -2658,10 +2658,11 @@ def xa_be_x64_try_mul_mulh(ins0, ins1, ctx, st):
 
 # Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 # Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
-def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st):
+def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
     if (i >= n):
-        return st
+        return xa_dws_x64_ckpt_end(insts, n, st0)
     else:
+        st = xa_dws_x64_ckpt_at(insts, i, st0)
         ins = xa_air_v_inst_at(insts, i)
         op0_raw = xa_air_inst_op(ins)
         opstr = (op0_raw if stringp(op0_raw) else str(op0_raw))

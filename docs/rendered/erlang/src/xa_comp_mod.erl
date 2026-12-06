@@ -19876,7 +19876,7 @@ xa_air_m4b_worker_cmod(Mod, Prof) ->
         xa_cmod_xcmpure(Mod),
         xa_cmod_o2_p(Mod),
         xa_cmod_xcmqlbls(Mod),
-        nil
+        xa_cmod_xcmdbg(Mod)
     ).
 
 %% Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,

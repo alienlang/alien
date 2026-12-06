@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -117,7 +117,7 @@ pub fn xa_air_l_kw_free_p(nm: String, env: Val, fn_sigs: Val) -> bool {
     ((xa_sb_has_p(nm, env)).is_none() && (xa_sb_has_p(nm, fn_sigs)).is_none())
 }
 
-/// State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 25-slot cold
+/// State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 27-slot cold
 /// Hot slots:
 ///  0: next-vid          1: cur-binsts-rev    2: blk-hdr (nil or (vec bname bparams battrs))
 ///  3: finished-blks-rev 4: cold (25 slots)
@@ -128,7 +128,7 @@ pub fn xa_air_l_kw_free_p(nm: String, env: Val, fn_sigs: Val) -> bool {
 ///  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
 ///  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
 ///  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-///  24: root-fn
+///  24: root-fn          25: fbip-vars        26: dbg (`-g` only: `#(current-src keymap)`, see xa_dwarf_stmt.aln)
 pub fn xa_air_l_mk_st(fn_sigs: Val, data_tbl: Val, data_rev: Val, next_data_id: Val) -> Val {
     vec![
         0,
@@ -160,6 +160,7 @@ pub fn xa_air_l_mk_st(fn_sigs: Val, data_tbl: Val, data_rev: Val, next_data_id: 
             None,
             None,
             0,
+            None,
             None,
             None
         ]
@@ -386,6 +387,7 @@ pub fn xa_air_l_st_reset_fn(st: Val, fname: Val, arity: Val, retcnt: Val, used: 
             HashMap::new(),
             0,
             c[24],
+            None,
             None
         ]
     ]
@@ -440,7 +442,8 @@ pub fn xa_air_l_st_set_vid(st: Val, vid: Val, used: Val) -> Val {
             c[22],
             c[23],
             c[24],
-            c[25]
+            c[25],
+            c[26]
         ]
     ]
 }
@@ -452,12 +455,32 @@ pub fn xa_air_l_st_set_vid_only(st: Val, vid: Val) -> Val {
 
 /// Atomically advance the SSA value counter and prepend an emitted instruction to the open block.
 pub fn xa_air_l_st_set_vid_inst(st: Val, vid: Val, ins: Val) -> Val {
-    vec![vid, cons(ins, st[1]), st[2], st[3], st[4]]
+    vec![vid, cons(xa_air_l_dbg_ins(st, ins), st[1]), st[2], st[3], st[4]]
 }
 
 /// Prepend an instruction onto the currently open basic block's reversed instruction list.
 pub fn xa_air_l_st_push_inst(st: Val, ins: Val) -> Val {
-    vec![st[0], cons(ins, st[1]), st[2], st[3], st[4]]
+    vec![st[0], cons(xa_air_l_dbg_ins(st, ins), st[1]), st[2], st[3], st[4]]
+}
+
+/// The `-g` debug slot (`#(current-src keymap)`), nil in an ordinary build.
+pub fn xa_air_l_st_dbg(st: Val) -> Val {
+    st[4][26]
+}
+
+/// Replace the `-g` debug slot.
+pub fn xa_air_l_st_set_dbg(st: Val, d: Val) -> Val {
+    xa_air_l_st_with_cold(st, vec_set(st[4], 26, d))
+}
+
+/// Instruction `ins` stamped with the current `-g` source position (`ins` itself in an ordinary build).
+pub fn xa_air_l_dbg_ins(st: Val, ins: Val) -> Val {
+    let d = st[4][26];
+    if d.is_none() {
+        ins
+    } else {
+        xa_dws_l_stamp(ins, d)
+    }
 }
 
 /// Update the next basic-block ID counter in the cold lowering state.
@@ -495,7 +518,8 @@ pub fn xa_air_l_st_set_data(st: Val, data_tbl: Val, data_rev: Val, data_id: Val)
         c[22],
         c[23],
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 }
 
@@ -557,7 +581,8 @@ pub fn xa_air_l_st_set_opts(st: Val, pure_clo_p: Val, is_main_p: Val, setq_names
         c[22],
         c[23],
         root_fn,
-        c[25]
+        c[25],
+        c[26]
     ])
 }
 
@@ -596,7 +621,8 @@ pub fn xa_air_l_st_set_mut(st: Val, mut_keys: Val, mut_vals: Val, mut_id: Val) -
         mut_vals,
         mut_id,
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 }
 
@@ -629,7 +655,8 @@ pub fn xa_air_l_st_set_lam(st: Val, fn_sigs: Val, lam_id: Val, lifted_fns: Val) 
         c[22],
         c[23],
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 }
 
@@ -668,7 +695,8 @@ pub fn xa_air_l_st_mk_lam(st: Val, lam_name: Val, arity: Val, retcnt: Val, fn_si
             HashMap::new(),
             0,
             root0,
-            None
+            None,
+            c[26]
         ]
     ]
 }
@@ -703,7 +731,8 @@ pub fn xa_air_l_st_restore_lam(st: Val, st_end: Val, fn_sigs1: Val, nlifted: Val
         c[22],
         c[23],
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 }
 
@@ -820,11 +849,12 @@ pub fn xa_air_l_emit_inst(ins: Val, st: Val) -> Val {
 
 /// Finalize the open basic block with a terminator, reversing its instructions into program order.
 pub fn xa_air_l_close_blk(term: Val, st: Val) -> Val {
+    let d = xa_air_l_st_dbg(st);
     let fblk = vec![
         xa_air_l_st_bname(st),
         xa_air_l_st_bparams(st),
         reverse(xa_air_l_st_binsts(st)),
-        term,
+        (if d.is_none() { term } else { xa_dws_l_stamp_term(term, d) }),
         xa_air_l_st_battrs(st)
     ];
     xa_air_l_st_add_fblk(st, fblk)

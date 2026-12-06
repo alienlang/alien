@@ -394,7 +394,7 @@ func xacAirDbgArgs(opts XacOpts, spec string) string {
 	return alCat(alSub(full, 0, alWrap((alLen(full) - 1))), " ", spec, ")")
 }
 
-// Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+// Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
 // was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
 func xacDebugInfoErr(opts XacOpts) any {
 	badMap := xacDebugBadMap(alGet(opts, "debug-prefix-map-rev"))
@@ -404,8 +404,8 @@ func xacDebugInfoErr(opts XacOpts) any {
 		return alCat("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: ", badMap)
 	} else if (alGet(opts, "debug-info") == nil) {
 		return nil
-	} else if alTruthy(xacNonX64TargetP(opts)) {
-		return alCat("-g is not supported for --target ", alGet(opts, "target"), " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)")
+	} else if (alTruthy(xacNonX64TargetP(opts)) && (!alTruthy(xacA64TargetP(opts)))) {
+		return alCat("-g is not supported for --target ", alGet(opts, "target"), " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)")
 	} else if alTruthy(alGet(opts, "acr")) {
 		return "-g is not supported with --acr yet"
 	} else if (alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) {
@@ -717,7 +717,11 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 				return append([]any{compiler, "--call", entry}, inFlags, tail)
 			} else if alTruthy(alGet(opts, "debug-spec")) {
 				return append(
-					[]any{compiler, "--call", "xa-compile-air-m4b-elf-dbg"},
+					[]any{
+						compiler,
+						"--call",
+						func() any { if alTruthy(isA64) { return "xa-compile-air-a64-elf-dbg" }; return "xa-compile-air-m4b-elf-dbg" }(),
+					},
 					inFlags,
 					[]any{"--args", xacAirDbgArgs(opts, alGet(opts, "debug-spec"))},
 					tail,

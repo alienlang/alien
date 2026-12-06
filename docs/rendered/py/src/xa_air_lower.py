@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -127,7 +127,7 @@ def xa_air_l_bang_sym_p(x) -> bool:
 def xa_air_l_kw_free_p(nm: str, env, fn_sigs) -> bool:
     return (al_bool((xa_sb_has_p(nm, env) is None)) and al_bool((xa_sb_has_p(nm, fn_sigs) is None)))
 
-# State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 25-slot cold
+# State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 27-slot cold
 # Hot slots:
 #  0: next-vid          1: cur-binsts-rev    2: blk-hdr (nil or (vec bname bparams battrs))
 #  3: finished-blks-rev 4: cold (25 slots)
@@ -138,7 +138,7 @@ def xa_air_l_kw_free_p(nm: str, env, fn_sigs) -> bool:
 #  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
 #  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
 #  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-#  24: root-fn
+#  24: root-fn          25: fbip-vars        26: dbg (`-g` only: `#(current-src keymap)`, see xa_dwarf_stmt.aln)
 def xa_air_l_mk_st(fn_sigs, data_tbl, data_rev, next_data_id):
     return [
         0,
@@ -170,6 +170,7 @@ def xa_air_l_mk_st(fn_sigs, data_tbl, data_rev, next_data_id):
             None,
             None,
             0,
+            None,
             None,
             None
         ]
@@ -358,6 +359,7 @@ def xa_air_l_st_reset_fn(st, fname, arity, retcnt, used, fn_caps, ret_guards, se
             {},
             0,
             c[24],
+            None,
             None
         ]
     ]
@@ -409,7 +411,8 @@ def xa_air_l_st_set_vid(st, vid, used):
             c[22],
             c[23],
             c[24],
-            c[25]
+            c[25],
+            c[26]
         ]
     ]
 
@@ -419,11 +422,27 @@ def xa_air_l_st_set_vid_only(st, vid):
 
 # Atomically advance the SSA value counter and prepend an emitted instruction to the open block.
 def xa_air_l_st_set_vid_inst(st, vid, ins):
-    return [vid, cons(ins, st[1]), st[2], st[3], st[4]]
+    return [vid, cons(xa_air_l_dbg_ins(st, ins), st[1]), st[2], st[3], st[4]]
 
 # Prepend an instruction onto the currently open basic block's reversed instruction list.
 def xa_air_l_st_push_inst(st, ins):
-    return [st[0], cons(ins, st[1]), st[2], st[3], st[4]]
+    return [st[0], cons(xa_air_l_dbg_ins(st, ins), st[1]), st[2], st[3], st[4]]
+
+# The `-g` debug slot (`#(current-src keymap)`), nil in an ordinary build.
+def xa_air_l_st_dbg(st):
+    return st[4][26]
+
+# Replace the `-g` debug slot.
+def xa_air_l_st_set_dbg(st, d):
+    return xa_air_l_st_with_cold(st, vec_set(st[4], 26, d))
+
+# Instruction `ins` stamped with the current `-g` source position (`ins` itself in an ordinary build).
+def xa_air_l_dbg_ins(st, ins):
+    d = st[4][26]
+    if (d is None):
+        return ins
+    else:
+        return xa_dws_l_stamp(ins, d)
 
 # Update the next basic-block ID counter in the cold lowering state.
 def xa_air_l_st_set_bid(st, bid):
@@ -459,7 +478,8 @@ def xa_air_l_st_set_data(st, data_tbl, data_rev, data_id):
         c[22],
         c[23],
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 
 # Mark the current function as having a self-tail-call back-edge so its target block gets `loop-header`.
@@ -515,7 +535,8 @@ def xa_air_l_st_set_opts(st, pure_clo_p, is_main_p, setq_names, root_fn):
         c[22],
         c[23],
         root_fn,
-        c[25]
+        c[25],
+        c[26]
     ])
 
 # Set the current function's FBIP linear-ownership SSA variable maps `(rlin mlin vlin)`.
@@ -552,7 +573,8 @@ def xa_air_l_st_set_mut(st, mut_keys, mut_vals, mut_id):
         mut_vals,
         mut_id,
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 
 # Update module-wide function signatures, lambda counter, and lifted lambda list.
@@ -584,7 +606,8 @@ def xa_air_l_st_set_lam(st, fn_sigs, lam_id, lifted_fns):
         c[22],
         c[23],
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 
 # Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
@@ -622,7 +645,8 @@ def xa_air_l_st_mk_lam(st, lam_name, arity, retcnt, fn_sigs0, rguards, self_tgt,
             {},
             0,
             root0,
-            None
+            None,
+            c[26]
         ]
     ]
 
@@ -656,7 +680,8 @@ def xa_air_l_st_restore_lam(st, st_end, fn_sigs1, nlifted):
         c[22],
         c[23],
         c[24],
-        c[25]
+        c[25],
+        c[26]
     ])
 
 # Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
@@ -753,11 +778,12 @@ def xa_air_l_emit_inst(ins, st):
 
 # Finalize the open basic block with a terminator, reversing its instructions into program order.
 def xa_air_l_close_blk(term, st):
+    d = xa_air_l_st_dbg(st)
     fblk = [
         xa_air_l_st_bname(st),
         xa_air_l_st_bparams(st),
         reverse(xa_air_l_st_binsts(st)),
-        term,
+        (term if (d is None) else xa_dws_l_stamp_term(term, d)),
         xa_air_l_st_battrs(st)
     ]
     return xa_air_l_st_add_fblk(st, fblk)

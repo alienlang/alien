@@ -19470,7 +19470,7 @@ func xaAirM4bWorkerCmod(mod any, prof any) any {
 		xaCmodXcmpure(mod),
 		xaCmodO2P(mod),
 		xaCmodXcmqlbls(mod),
-		nil,
+		xaCmodXcmdbg(mod),
 	)
 }
 

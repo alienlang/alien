@@ -111,7 +111,10 @@ export function xaDwoSecNames(b: unknown, hs: unknown, stroff: unknown, acc: unk
   }
 }
 
-/** True when the object has exactly the ten-section layout `xa-obj-elf-emit` writes for x86-64. */
+/**
+ * True when the object has exactly the ten-section layout the Alien object writer emits for x86-64 (EM_X86_64) and
+ * AArch64 (EM_AARCH64).
+ */
 export function xaDwoLayoutOkP(b: unknown, names: unknown): unknown {
   return (
     (al_len(b) >= 64n)
@@ -120,7 +123,7 @@ export function xaDwoLayoutOkP(b: unknown, names: unknown): unknown {
           ? (
             al_bool((xaDwoRd(b, 16n, 2n) === 1n)) &&
             (
-              al_bool((xaDwoRd(b, 18n, 2n) === 62n)) &&
+              (al_bool((xaDwoRd(b, 18n, 2n) === 62n)) || al_bool((xaDwoRd(b, 18n, 2n) === 183n))) &&
               al_equal(names, [
                 "",
                 ".text",
@@ -417,16 +420,20 @@ export function xaDwoTargetSym(k: unknown): unknown {
   }
 }
 
-/** `.rela` bytes of relocations `(offset type target addend)`. */
-export function xaDwoRela(rels: unknown, acc: unknown): unknown {
+/**
+ * `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
+ * written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+ */
+export function xaDwoRela(rels: unknown, acc: unknown, a64: unknown): unknown {
   if ((rels === null)) {
     return xaDwJoin(reverse(acc));
   } else {
     const r = head(rels);
+    const ty = (al_truthy(a64) ? ((nth(1n, r) === 1n) ? 257n : 258n) : nth(1n, r));
     return xaDwoRela(tail(rels), cons(
-      xaDwJoin([xaDwU64(nth(0n, r)), xaDwU32(nth(1n, r)), xaDwU32(xaDwoTargetSym(nth(2n, r))), xaDwU64(nth(3n, r))]),
+      xaDwJoin([xaDwU64(nth(0n, r)), xaDwU32(ty), xaDwU32(xaDwoTargetSym(nth(2n, r))), xaDwU64(nth(3n, r))]),
       acc
-    ));
+    ), a64);
   }
 }
 
@@ -526,7 +533,7 @@ export function xaDwoKeep(h: unknown, nm: unknown, d: unknown): unknown {
 }
 
 /** Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`). */
-export function xaDwoSections(b: unknown, hs: unknown, names: unknown, dw: unknown, frames: unknown, frel: unknown, symtab: unknown): unknown {
+export function xaDwoSections(b: unknown, hs: unknown, names: unknown, dw: unknown, frames: unknown, frel: unknown, symtab: unknown, a64: unknown): unknown {
   const h = ((i) => {
     return nth(i, hs);
   });
@@ -546,9 +553,33 @@ export function xaDwoSections(b: unknown, hs: unknown, names: unknown, dw: unkno
     xaDwoKeep(h(9n), ".note.GNU-stack", ""),
     xaDwSec(".debug_abbrev", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, xaDwAbbrev()),
     xaDwSec(".debug_info", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 0n)),
-    xaDwSec(".rela.debug_info", 4n, 64n, 0n, 0n, 0n, 6n, 11n, 8n, 24n, xaDwoRela(al_at(dw, 1n), null)),
+    xaDwSec(
+      ".rela.debug_info",
+      4n,
+      64n,
+      0n,
+      0n,
+      0n,
+      6n,
+      11n,
+      8n,
+      24n,
+      xaDwoRela(al_at(dw, 1n), null, a64)
+    ),
     xaDwSec(".debug_line", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 2n)),
-    xaDwSec(".rela.debug_line", 4n, 64n, 0n, 0n, 0n, 6n, 13n, 8n, 24n, xaDwoRela(al_at(dw, 3n), null)),
+    xaDwSec(
+      ".rela.debug_line",
+      4n,
+      64n,
+      0n,
+      0n,
+      0n,
+      6n,
+      13n,
+      8n,
+      24n,
+      xaDwoRela(al_at(dw, 3n), null, a64)
+    ),
     xaDwSec(".debug_ranges", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 4n)),
     xaDwSec(".debug_aranges", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 5n)),
     xaDwSec(
@@ -562,10 +593,10 @@ export function xaDwoSections(b: unknown, hs: unknown, names: unknown, dw: unkno
       16n,
       8n,
       24n,
-      xaDwoRela(al_at(dw, 6n), null)
+      xaDwoRela(al_at(dw, 6n), null, a64)
     ),
     xaDwSec(".debug_frame", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 8n, 0n, frames),
-    xaDwSec(".rela.debug_frame", 4n, 64n, 0n, 0n, 0n, 6n, 18n, 8n, 24n, xaDwoRela(frel, null))
+    xaDwSec(".rela.debug_frame", 4n, 64n, 0n, 0n, 0n, 6n, 18n, 8n, 24n, xaDwoRela(frel, null, a64))
   ];
 }
 
@@ -613,8 +644,8 @@ export function xaDwPatchEhdrN(h: unknown, shoff: unknown, shnum: unknown, shstr
 }
 
 /**
- * Add DWARF debug info, CFI and source-named symbols to the x86-64 ELF object `b`. `dbg` is the source description
- * of `xa-dwarf-elf-from-capture`.
+ * Add DWARF debug info, CFI and source-named symbols to the x86-64 or AArch64 ELF object `b`. `dbg` is the source
+ * description of `xa-dwarf-elf-from-capture`.
  */
 /** @caps (!fs-ro !try) */
 export function xaDwarfObjAdd(b: unknown, dbg: unknown): unknown {
@@ -622,15 +653,18 @@ export function xaDwarfObjAdd(b: unknown, dbg: unknown): unknown {
   const hs = xaDwoShdrs(b, shoff, 0n, xaDwoRd(b, 60n, 2n), null);
   const names = xaDwoSecNames(b, hs, al_at(nth(xaDwoRd(b, 62n, 2n), hs), 4n), null);
   if ((!(al_truthy(xaDwoLayoutOkP(b, names))))) {
-    throw new Error("-g: debug info supports the x86-64 ELF objects of the Alien object writer only");
+    throw new Error("-g: debug info supports the x86-64 and AArch64 ELF objects of the Alien object writer only");
   } else {
-    return xaDwoAddChecked(b, hs, dbg);
+    return xaDwoAddChecked(b, hs, dbg, al_bool((xaDwoRd(b, 18n, 2n) === 183n)));
   }
 }
 
-/** `xa-dwarf-obj-add` once the layout is known: function model, CFI, DWARF, symbol table and the rewritten object. */
+/**
+ * `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object): function model, CFI, DWARF, symbol
+ * table and the rewritten object.
+ */
 /** @caps (!fs-ro !try) */
-export function xaDwoAddChecked(b: unknown, hs: unknown, dbg: unknown): unknown {
+export function xaDwoAddChecked(b: unknown, hs: unknown, dbg: unknown, a64: unknown): unknown {
   const text = xaDwoSecData(b, nth(1n, hs));
   const data = xaDwoSecData(b, nth(2n, hs));
   const st = xaDwoSecData(b, nth(6n, hs));
@@ -650,11 +684,11 @@ export function xaDwoAddChecked(b: unknown, hs: unknown, dbg: unknown): unknown 
     al_wrap((al_len(rsrcs) + 1n))
   ];
   const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), al_len(text), ctx, null), al_at(sc, 2n));
-  const fr = xaDwcDebugFrame(text, 0n, xaDwCfiFuncs(fs, 0n, null));
+  const fr = xaDwcDebugFrame(text, 0n, xaDwCfiFuncs(fs, 0n, null), a64);
   const frel = xaDwoFrameRel(al_at(fr, 3n), null);
   const disp = xaDwDisplay(dbg);
   const dw = xaDwoDebugSections(xaDwFilterUser(fs, true, null), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
-  return xaDwoAssemble(al_sub(b, 0n, 64n), xaDwoSections(b, hs, null, dw, xaDwoZero(al_at(fr, 0n), frel), frel, xaDwoSymtab(st, strs, syms, xaDwoRecMap(fs, new Map()), ((al_at(disp, 1n) === null) ? "<unknown>" : head(al_at(disp, 1n))))));
+  return xaDwoAssemble(al_sub(b, 0n, 64n), xaDwoSections(b, hs, null, dw, xaDwoZero(al_at(fr, 0n), frel), frel, xaDwoSymtab(st, strs, syms, xaDwoRecMap(fs, new Map()), ((al_at(disp, 1n) === null) ? "<unknown>" : head(al_at(disp, 1n)))), a64));
 }
 
 /**
@@ -693,13 +727,13 @@ export function xaDwarfObjCliOpt(a: unknown, rest: unknown, opts: unknown): unkn
 
 /**
  * After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
- * info (x86-64 Linux targets only). Returns the CLI exit status 0.
+ * info (x86-64 and AArch64 Linux targets only). Returns the CLI exit status 0.
  */
 /** @caps (!fs !try) */
 export function xaDwarfObjCliPost(opts: unknown, outObj: unknown): unknown {
   if ((opts.get("debug-comp-dir") === null)) {
     return 0n;
-  } else if ((!(al_equal(opts.get("target"), "x86-64-linux")))) {
+  } else if ((!(al_equal(opts.get("target"), "x86-64-linux") || al_equal(opts.get("target"), "aarch64-linux")))) {
     throw new Error(("-g: debug info is not supported for --target " + al_str(opts.get("target")) + " yet"));
   } else {
     const obj = xaDwarfObjAdd(readFile(outObj), [

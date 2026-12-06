@@ -199,7 +199,8 @@ func xaDwoSecNames(b any, hs any, stroff any, acc any) any {
 	}
 }
 
-// True when the object has exactly the ten-section layout `xa-obj-elf-emit` writes for x86-64.
+// True when the object has exactly the ten-section layout the Alien object writer emits for x86-64 (EM_X86_64) and
+// AArch64 (EM_AARCH64).
 func xaDwoLayoutOkP(b any, names any) any {
 	return alAnd(
 		(alLen(b) >= 64),
@@ -208,7 +209,7 @@ func xaDwoLayoutOkP(b any, names any) any {
 				stringEqAt(b, 0, alCat(bytesByte(127), "ELF")),
 				func() any {
 					return ((xaDwoRd(b, 16, 2) == 1) &&
-						(xaDwoRd(b, 18, 2) == 62) &&
+						((xaDwoRd(b, 18, 2) == 62) || (xaDwoRd(b, 18, 2) == 183)) &&
 						alEqual(names, []any{
 							"",
 							".text",
@@ -512,22 +513,18 @@ func xaDwoTargetSym(k any) any {
 	}
 }
 
-// `.rela` bytes of relocations `(offset type target addend)`.
-func xaDwoRela(rels any, acc any) any {
+// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
+// written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+func xaDwoRela(rels any, acc any, a64 any) any {
 	if (rels == nil) {
 		return xaDwJoin(reverse(acc))
 	} else {
 		r := alHead(rels)
+		ty := func() any { if alTruthy(a64) { return func() any { if (nth(1, r) == 1) { return 257 }; return 258 }() }; return nth(1, r) }()
 		return xaDwoRela(
 			alTail(rels),
-			alCons(xaDwJoin(
-				[]any{
-					xaDwU64(nth(0, r)),
-					xaDwU32(nth(1, r)),
-					xaDwU32(xaDwoTargetSym(nth(2, r))),
-					xaDwU64(nth(3, r)),
-				},
-			), acc),
+			alCons(xaDwJoin([]any{xaDwU64(nth(0, r)), xaDwU32(ty), xaDwU32(xaDwoTargetSym(nth(2, r))), xaDwU64(nth(3, r))}), acc),
+			a64,
 		)
 	}
 }
@@ -633,7 +630,7 @@ func xaDwoKeep(h any, nm any, d any) any {
 }
 
 // Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-func xaDwoSections(b any, hs any, names any, dw any, frames any, frel any, symtab any) any {
+func xaDwoSections(b any, hs any, names any, dw any, frames any, frel any, symtab any, a64 any) any {
 	h := func(i any) any {
 		return nth(i, hs)
 	}
@@ -653,14 +650,14 @@ func xaDwoSections(b any, hs any, names any, dw any, frames any, frel any, symta
 		xaDwoKeep(h(9), ".note.GNU-stack", ""),
 		xaDwSec(".debug_abbrev", 1, 0, 0, 0, 0, 0, 0, 1, 0, xaDwAbbrev()),
 		xaDwSec(".debug_info", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 0)),
-		xaDwSec(".rela.debug_info", 4, 64, 0, 0, 0, 6, 11, 8, 24, xaDwoRela(alAt(dw, 1), nil)),
+		xaDwSec(".rela.debug_info", 4, 64, 0, 0, 0, 6, 11, 8, 24, xaDwoRela(alAt(dw, 1), nil, a64)),
 		xaDwSec(".debug_line", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 2)),
-		xaDwSec(".rela.debug_line", 4, 64, 0, 0, 0, 6, 13, 8, 24, xaDwoRela(alAt(dw, 3), nil)),
+		xaDwSec(".rela.debug_line", 4, 64, 0, 0, 0, 6, 13, 8, 24, xaDwoRela(alAt(dw, 3), nil, a64)),
 		xaDwSec(".debug_ranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 4)),
 		xaDwSec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 5)),
-		xaDwSec(".rela.debug_aranges", 4, 64, 0, 0, 0, 6, 16, 8, 24, xaDwoRela(alAt(dw, 6), nil)),
+		xaDwSec(".rela.debug_aranges", 4, 64, 0, 0, 0, 6, 16, 8, 24, xaDwoRela(alAt(dw, 6), nil, a64)),
 		xaDwSec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
-		xaDwSec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xaDwoRela(frel, nil)),
+		xaDwSec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xaDwoRela(frel, nil, a64)),
 	}
 }
 
@@ -724,23 +721,24 @@ func xaDwPatchEhdrN(h any, shoff any, shnum any, shstrndx any) any {
 	return xaDwJoin([]any{alSub(h, 0, 40), xaDwU64(shoff), alSub(h, 48, 60), xaDwU16(shnum), xaDwU16(shstrndx)})
 }
 
-// Add DWARF debug info, CFI and source-named symbols to the x86-64 ELF object `b`. `dbg` is the source description
-// of `xa-dwarf-elf-from-capture`.
+// Add DWARF debug info, CFI and source-named symbols to the x86-64 or AArch64 ELF object `b`. `dbg` is the source
+// description of `xa-dwarf-elf-from-capture`.
 // !caps: (!fs-ro !try)
 func xaDwarfObjAdd(b any, dbg any) any {
 	shoff := xaDwoRd(b, 40, 8)
 	hs := xaDwoShdrs(b, shoff, 0, xaDwoRd(b, 60, 2), nil)
 	names := xaDwoSecNames(b, hs, alAt(nth(xaDwoRd(b, 62, 2), hs), 4), nil)
 	if (!(alTruthy(xaDwoLayoutOkP(b, names)))) {
-		panic("-g: debug info supports the x86-64 ELF objects of the Alien object writer only")
+		panic("-g: debug info supports the x86-64 and AArch64 ELF objects of the Alien object writer only")
 	} else {
-		return xaDwoAddChecked(b, hs, dbg)
+		return xaDwoAddChecked(b, hs, dbg, (xaDwoRd(b, 18, 2) == 183))
 	}
 }
 
-// `xa-dwarf-obj-add` once the layout is known: function model, CFI, DWARF, symbol table and the rewritten object.
+// `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object): function model, CFI, DWARF, symbol
+// table and the rewritten object.
 // !caps: (!fs-ro !try)
-func xaDwoAddChecked(b any, hs any, dbg any) any {
+func xaDwoAddChecked(b any, hs any, dbg any, a64 any) any {
 	text := xaDwoSecData(b, nth(1, hs))
 	data := xaDwoSecData(b, nth(2, hs))
 	st := xaDwoSecData(b, nth(6, hs))
@@ -760,7 +758,7 @@ func xaDwoAddChecked(b any, hs any, dbg any) any {
 		alWrap((alLen(rsrcs) + 1)),
 	}
 	fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), alLen(text), ctx, nil), alAt(sc, 2))
-	fr := xaDwcDebugFrame(text, 0, xaDwCfiFuncs(fs, 0, nil))
+	fr := xaDwcDebugFrame(text, 0, xaDwCfiFuncs(fs, 0, nil), a64)
 	frel := xaDwoFrameRel(alAt(fr, 3), nil)
 	disp := xaDwDisplay(dbg)
 	dw := xaDwoDebugSections(
@@ -787,6 +785,7 @@ func xaDwoAddChecked(b any, hs any, dbg any) any {
 				xaDwoRecMap(fs, map[any]any{}),
 				func() any { if (alAt(disp, 1) == nil) { return "<unknown>" }; return alHead(alAt(disp, 1)) }(),
 			),
+			a64,
 		),
 	)
 }
@@ -827,12 +826,13 @@ func xaDwarfObjCliOpt(a any, rest any, opts any) any {
 }
 
 // After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
-// info (x86-64 Linux targets only). Returns the CLI exit status 0.
+// info (x86-64 and AArch64 Linux targets only). Returns the CLI exit status 0.
 // !caps: (!fs !try)
 func xaDwarfObjCliPost(opts any, outObj any) any {
 	if (alGet(opts, "debug-comp-dir") == nil) {
 		return 0
-	} else if (!(alEqual(alGet(opts, "target"), "x86-64-linux"))) {
+	} else if (!(alEqual(alGet(opts, "target"), "x86-64-linux") ||
+		alEqual(alGet(opts, "target"), "aarch64-linux"))) {
 		panic(alCat("-g: debug info is not supported for --target ", alStr(alGet(opts, "target")), " yet"))
 	} else {
 		obj := xaDwarfObjAdd(

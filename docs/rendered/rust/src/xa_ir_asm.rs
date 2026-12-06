@@ -1907,13 +1907,18 @@ pub fn xa_peep_loop(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand.
+/// Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand (`-g`
+/// statement labels are kept out of its way by `xa-dws-peep`).
 pub fn xa_peephole(insts: Val) -> Val {
-    let res = xa_peep_loop(insts, None);
-    if al_eq(res, sym("xa-need-norm")) {
-        xa_peep_loop(xa_norm_insts_loop(insts, None), None)
+    if al_truthy(&(xa_dws_ir_marked_p(insts))) {
+        xa_dws_peep(insts, None)
     } else {
-        res
+        let res = xa_peep_loop(insts, None);
+        if al_eq(res, sym("xa-need-norm")) {
+            xa_peep_loop(xa_norm_insts_loop(insts, None), None)
+        } else {
+            res
+        }
     }
 }
 
@@ -2964,13 +2969,18 @@ pub fn xa_peep_o2_pass(insts: Val) -> Val {
     head(xa_peep_o2_pass_chg(insts))
 }
 
-/// Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
+/// Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge (`-g` statement labels
+/// are kept out of their way by `xa-dws-peep`).
 pub fn xa_peephole_o2(insts: Val) -> Val {
-    let p1 = xa_peep_o2_pass_chg(insts);
-    if al_truthy(&(tail(p1))) {
-        xa_peep_o2_pass(head(p1))
+    if al_truthy(&(xa_dws_ir_marked_p(insts))) {
+        xa_dws_peep(insts, true)
     } else {
-        head(p1)
+        let p1 = xa_peep_o2_pass_chg(insts);
+        if al_truthy(&(tail(p1))) {
+            xa_peep_o2_pass(head(p1))
+        } else {
+            head(p1)
+        }
     }
 }
 
