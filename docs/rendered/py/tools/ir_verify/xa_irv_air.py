@@ -1647,6 +1647,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "strbuf-clear!",
         "strbuf-len",
         "strbuf-new",
+        "strbuf-push-backref!",
         "strbuf-push-byte!",
         "strbuf-push-i64!",
         "strbuf-push-slice!",

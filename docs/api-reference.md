@@ -430,6 +430,8 @@ Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operation
 | [`bytes-patch-u32`](../src/xa_air_rt_w1_data_bytes.aln#L209) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
 | [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1434) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
 
+The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance count)`. It appends `count` bytes from `distance` bytes back, copying forward so overlap repeats the pattern. A positive distance must point into initialized data, the count must be nonnegative, and the result must fit the builder capacity limit. Shared builders retain their original value; an affine `!strbuf` can reuse its storage. The operation is not modeled by Lean extraction.
+
 ---
 
 ## 6. Cryptography (`2`)
@@ -477,10 +479,10 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac.aln#L5984)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
+| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac.aln#L5985)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
 | [`pmap-vec`](../src/xa_air_rt_w2_par_pool.aln#L1632) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
 | [`pfold`](../src/xa_air_rt_w2_par_pool.aln#L1886) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
-| `future` ([`xa-mac-rw-future`](../src/xa_comp_mac.aln#L5999)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
+| `future` ([`xa-mac-rw-future`](../src/xa_comp_mac.aln#L6000)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
 | [`force`](../src/xa_air_rt_w2_par_pool.aln#L2256) | `(force fut)` | `pure` | Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments. |
 | [`futurep`](../src/xa_air_rt_w2_par_pool.aln#L2199) | `(futurep x)` | `pure` | `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`. |
 
@@ -497,7 +499,7 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 | [`send`](../src/xa_air_rt_w2_par.aln#L1540) | `(send p msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).) |
 | [`recv`](../src/xa_air_rt_w2_par.aln#L1678) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
 | [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1696) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
-| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac.aln#L5823)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
+| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac.aln#L5824)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
 | [`monitor`](../src/xa_air_rt_w2_par.aln#L1781) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
 | [`make-pid`](../src/xa_air_rt_w2_par.aln#L1048) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
 | [`node-listen`](../src/xa_air_rt_w2_par_tcp.aln#L1616) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |

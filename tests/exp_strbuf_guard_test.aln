@@ -43,6 +43,23 @@
       (strbuf-to-str out)
       (error "strbuf closure regression"))))
 
+;; A dynamic invalid builder fails before the primitive accesses its history.
+(def bad-backref-builder ((x any)) -> strbuf
+  (strbuf-push-backref! x 1 1))
+
+;; A non-fixnum distance is rejected by the primitive rather than by an export guard.
+(def bad-backref-distance ((x any)) -> strbuf
+  (strbuf-push-backref! (strbuf-push-str! (strbuf-new 0) "ab") x 3))
+
+;; First-class append uses the shared native entry and leaves initialized history unchanged.
+(def first-class-backref () -> str
+  (let* ((sb (strbuf-push-str! (strbuf-new 0) "ab"))
+         (push (dynamic strbuf-push-backref!))
+         (out (funcall push sb 2 5)))
+    (if (and (strbufp out) (equal (strbuf-to-str sb) "ab"))
+      (strbuf-to-str out)
+      (error "strbuf backref closure regression"))))
+
 ;; Ensure that caught builder errors preserve the exact native payload, including newlines,
 ;; and that bytes-find-byte-in validates the byte fixnum before checking the string receiver.
 (def caught-errors () -> str !try

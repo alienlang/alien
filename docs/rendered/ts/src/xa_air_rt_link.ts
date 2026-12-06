@@ -458,6 +458,7 @@ export function xaAirRtBcloTable(): unknown {
     ["strbuf_push_str", 2n],
     ["strbuf_push_i64", 2n],
     ["strbuf_push_slice", 4n],
+    ["strbuf_push_backref", 3n],
     ["bytes_i64_at", 2n],
     ["slice", 3n],
     ["slicep", 1n],

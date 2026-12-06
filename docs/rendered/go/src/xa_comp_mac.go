@@ -1502,6 +1502,8 @@ func xaBuiltinInfoSt(name any) any {
 		return []any{2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"}
 	} else if alEqual(name, "strbuf-push-slice!") {
 		return []any{4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"}
+	} else if alEqual(name, "strbuf-push-backref!") {
+		return []any{3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"}
 	} else if alEqual(name, "strbuf-push-i64!") {
 		return []any{2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"}
 	} else if alEqual(name, "strbuf-to-str") {

@@ -1218,6 +1218,8 @@ def xa_builtin_info_st(name):
         return [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
     elif al_equal(name, "strbuf-push-slice!"):
         return [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
+    elif al_equal(name, "strbuf-push-backref!"):
+        return [3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"]
     elif al_equal(name, "strbuf-push-i64!"):
         return [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
     elif al_equal(name, "strbuf-to-str"):

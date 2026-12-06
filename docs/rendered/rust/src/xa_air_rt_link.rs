@@ -427,6 +427,7 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["strbuf_push_str", 2],
         vec!["strbuf_push_i64", 2],
         vec!["strbuf_push_slice", 4],
+        vec!["strbuf_push_backref", 3],
         vec!["bytes_i64_at", 2],
         vec!["slice", 3],
         vec!["slicep", 1],

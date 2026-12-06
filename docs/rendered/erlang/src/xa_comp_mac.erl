@@ -1406,35 +1406,38 @@ xa_builtin_info_st(Name) ->
                         true -> [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
                         false -> case (Name =:= "strbuf-push-slice!") of
                             true -> [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
-                            false -> case (Name =:= "strbuf-push-i64!") of
-                                true -> [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
-                                false -> case (Name =:= "strbuf-to-str") of
-                                    true -> [1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
-                                    false -> case (Name =:= "strbuf-clear!") of
-                                        true -> [1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
-                                        false -> case (Name =:= "str") of
-                                            true -> [1, "rt_b_str", "rt_clo_str"];
-                                            false -> case (Name =:= "stringp") of
-                                                true -> [1, "rt_b_stringp", "rt_clo_stringp"];
-                                                false -> case (Name =:= "string-length") of
-                                                    true -> [1, "rt_b_string_length", "rt_clo_string_length"];
-                                                    false -> case (Name =:= "string-ref") of
-                                                        true -> [2, "rt_b_string_ref", "rt_clo_string_ref"];
-                                                        false -> case (Name =:= "string-append") of
-                                                            true -> [-1, "rt_b_string_append", "rt_clo_string_append"];
-                                                            false -> case (Name =:= "string-downcase") of
-                                                                true -> [1, "rt_b_string_downcase", "rt_clo_string_downcase"];
-                                                                false -> case (Name =:= "string-to-symbol") of
-                                                                    true -> [1, "rt_b_string_to_symbol", "rt_clo_string_to_symbol"];
-                                                                    false -> case (Name =:= "string-to-number") of
-                                                                        true -> [1, "rt_b_string_to_number", "rt_clo_string_to_number"];
-                                                                        false -> case (Name =:= "string-eq-at") of
-                                                                            true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
-                                                                            false -> case (Name =:= "string-find") of
-                                                                                true -> [3, "rt_b_string_find", "rt_clo_string_find"];
-                                                                                false -> case (Name =:= "string-join") of
-                                                                                    true -> [2, "rt_b_string_join", "rt_clo_string_join"];
-                                                                                    false -> nil
+                            false -> case (Name =:= "strbuf-push-backref!") of
+                                true -> [3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"];
+                                false -> case (Name =:= "strbuf-push-i64!") of
+                                    true -> [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
+                                    false -> case (Name =:= "strbuf-to-str") of
+                                        true -> [1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
+                                        false -> case (Name =:= "strbuf-clear!") of
+                                            true -> [1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
+                                            false -> case (Name =:= "str") of
+                                                true -> [1, "rt_b_str", "rt_clo_str"];
+                                                false -> case (Name =:= "stringp") of
+                                                    true -> [1, "rt_b_stringp", "rt_clo_stringp"];
+                                                    false -> case (Name =:= "string-length") of
+                                                        true -> [1, "rt_b_string_length", "rt_clo_string_length"];
+                                                        false -> case (Name =:= "string-ref") of
+                                                            true -> [2, "rt_b_string_ref", "rt_clo_string_ref"];
+                                                            false -> case (Name =:= "string-append") of
+                                                                true -> [-1, "rt_b_string_append", "rt_clo_string_append"];
+                                                                false -> case (Name =:= "string-downcase") of
+                                                                    true -> [1, "rt_b_string_downcase", "rt_clo_string_downcase"];
+                                                                    false -> case (Name =:= "string-to-symbol") of
+                                                                        true -> [1, "rt_b_string_to_symbol", "rt_clo_string_to_symbol"];
+                                                                        false -> case (Name =:= "string-to-number") of
+                                                                            true -> [1, "rt_b_string_to_number", "rt_clo_string_to_number"];
+                                                                            false -> case (Name =:= "string-eq-at") of
+                                                                                true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
+                                                                                false -> case (Name =:= "string-find") of
+                                                                                    true -> [3, "rt_b_string_find", "rt_clo_string_find"];
+                                                                                    false -> case (Name =:= "string-join") of
+                                                                                        true -> [2, "rt_b_string_join", "rt_clo_string_join"];
+                                                                                        false -> nil
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end

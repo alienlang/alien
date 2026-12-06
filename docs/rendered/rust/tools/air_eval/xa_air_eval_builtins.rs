@@ -444,6 +444,9 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "strbuf-push-i64!" => {
             "rt_b_strbuf_push_i64"
         }
+        "strbuf-push-backref!" => {
+            "rt_b_strbuf_push_backref"
+        }
         "strbuf-clear!" => {
             "rt_b_strbuf_clear"
         }

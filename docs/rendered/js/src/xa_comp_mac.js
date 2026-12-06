@@ -1414,6 +1414,8 @@ function xaBuiltinInfoSt(name) {
     return [2n, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
   } else if (al_equal(name, "strbuf-push-slice!")) {
     return [4n, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
+  } else if (al_equal(name, "strbuf-push-backref!")) {
+    return [3n, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"];
   } else if (al_equal(name, "strbuf-push-i64!")) {
     return [2n, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
   } else if (al_equal(name, "strbuf-to-str")) {

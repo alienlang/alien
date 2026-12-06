@@ -1050,7 +1050,10 @@ pub fn xal_builtin_arity_problem(hd: Val, args: Val) -> Val {
 /// Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
 // local
 fn xal_unmodeled_bytes_p(op: Symbol) -> bool {
-    (al_eq(op, sym("bytes-find-non-ascii")) || al_eq(op, sym("u8-vec-copy-str")))
+    (
+        al_eq(op, sym("bytes-find-non-ascii")) ||
+        (al_eq(op, sym("u8-vec-copy-str")) || al_eq(op, sym("strbuf-push-backref!")))
+    )
 }
 
 /// Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
