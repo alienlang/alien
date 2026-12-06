@@ -864,25 +864,29 @@
                             ((r/Err e) (r/Err e))
                             ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))))))))))))))
 
-  ;; Mutable-style threaded state carried across <sheetData> rows, cells, and shared formula anchors.
-  (struct SheetAcc (cells (list t/XlsxCell)) (max-r i64) (max-c i64) (rem i64) (prev-row i64) (shared (map i64 SharedMaster)))
+  ;; Mutable-style threaded state carried across <sheetData> rows, cells, and shared formula anchors; frem is the
+  ;; workbook-wide byte budget left for translated shared-formula copies.
+  (struct SheetAcc (cells (list t/XlsxCell)) (max-r i64) (max-c i64) (rem i64) (prev-row i64) (shared (map i64 SharedMaster))
+    (frem i64))
 
-  ;; Resolve a cell's final formula and updated shared-formula master table for <f t="shared" si="N">.
-  (def- resolve-cell-formula ((crow i64) (ccol i64) (cb CellBody) (sh-map (map i64 SharedMaster)))
-    -> (pair (? str) (map i64 SharedMaster))
+  ;; Resolve a cell's final formula, the updated shared-formula master table for <f t="shared" si="N">, and the
+  ;; remaining expansion budget: every follower's translated copy is charged, and -1 means the budget is exhausted.
+  (def- resolve-cell-formula ((crow i64) (ccol i64) (cb CellBody) (sh-map (map i64 SharedMaster)) (frem i64))
+    -> (tuple (? str) (map i64 SharedMaster) i64)
     (let ((form (cellbody-formula cb))
           (is-sh (cellbody-f-shared cb))
           (si (cellbody-f-si cb)))
       (cond
-        ((or (not is-sh) (fx< si 0)) (cons form sh-map))
-        ((not (null form)) (cons form (put sh-map si (make-sharedmaster crow ccol form))))
+        ((or (not is-sh) (fx< si 0)) (vec form sh-map frem))
+        ((not (null form)) (vec form (put sh-map si (make-sharedmaster crow ccol form)) frem))
         (t (match (r/map-get-opt sh-map si)
              ((r/Some m)
-              (cons (translate-shared-formula (sharedmaster-formula m)
-                                              (fx- crow (sharedmaster-row m))
-                                              (fx- ccol (sharedmaster-col m)))
-                    sh-map))
-             ((r/None) (cons nil sh-map)))))))
+              (let ((mf (sharedmaster-formula m)))
+                (if (fx> (len mf) frem)
+                  (vec nil sh-map -1)
+                  (let ((tf (translate-shared-formula mf (fx- crow (sharedmaster-row m)) (fx- ccol (sharedmaster-col m)))))
+                    (vec tf sh-map (if (fx> (len tf) frem) -1 (fx- frem (len tf))))))))
+             ((r/None) (vec nil sh-map frem)))))))
 
   ;; Parse one <row> element's <c> children and fold non-empty/formula cells into acc.
   (def- read-row-cells ((s str) (i i64) (n i64) (ts i64) (te i64) (cur-row i64) (prev-col i64)
@@ -939,13 +943,15 @@
                                                    (cellattrs-style ca) sst styles date1904)
                              ((r/Err e) (r/Err e))
                              ((r/Ok cval)
-                               (let* ((fres (resolve-cell-formula crow ccol cb (sheetacc-shared acc)))
-                                      (form (car fres))
-                                      (sh2 (cdr fres)))
+                               (let* ((fres (resolve-cell-formula crow ccol cb (sheetacc-shared acc) (sheetacc-frem acc)))
+                                      (form (at fres 0))
+                                      (sh2 (at fres 1))
+                                      (frem2 (at fres 2)))
                                  (cond
+                                   ((fx< frem2 0) (r/Err "xlsx: shared formula expansion exceeds max-xml-bytes"))
                                    ((and (t/xempty-p cval) (null form))
                                     (let ((acc-sh (make-sheetacc (sheetacc-cells acc) (sheetacc-max-r acc) (sheetacc-max-c acc)
-                                                                 (sheetacc-rem acc) (sheetacc-prev-row acc) sh2)))
+                                                                 (sheetacc-rem acc) (sheetacc-prev-row acc) sh2 frem2)))
                                       (read-row-cells s (cellbody-next cb) n ts te cur-row ccol sst styles date1904 lim acc-sh)))
                                    ((fx<= (sheetacc-rem acc) 0)
                                     (r/Err "xlsx: cell count exceeds max-cells"))
@@ -954,7 +960,7 @@
                                            (mr (if (fx> crow (sheetacc-max-r acc)) crow (sheetacc-max-r acc)))
                                            (mc (if (fx> ccol (sheetacc-max-c acc)) ccol (sheetacc-max-c acc)))
                                            (nacc (make-sheetacc (cons cell (sheetacc-cells acc)) mr mc
-                                                                (fx- (sheetacc-rem acc) 1) (sheetacc-prev-row acc) sh2)))
+                                                                (fx- (sheetacc-rem acc) 1) (sheetacc-prev-row acc) sh2 frem2)))
                                       (read-row-cells s (cellbody-next cb) n ts te cur-row ccol sst styles date1904 lim nacc)))))))))))))))))))))
 
   ;; Stream all <row> elements inside <sheetData> until </sheetData>.
@@ -995,7 +1001,7 @@
                 ((r/Ok ra)
                  (let* ((rnum (if (at ra 1) (at ra 0) (fx+ (sheetacc-prev-row acc) 1)))
                         (acc1 (make-sheetacc (sheetacc-cells acc) (sheetacc-max-r acc) (sheetacc-max-c acc)
-                                             (sheetacc-rem acc) rnum (sheetacc-shared acc))))
+                                             (sheetacc-rem acc) rnum (sheetacc-shared acc) (sheetacc-frem acc))))
                    (cond
                      ((or (fx< rnum 1) (fx> rnum (t/xlsxlimits-max-rows lim)))
                       (r/Err "xlsx: row index exceeds max-rows"))
@@ -1127,9 +1133,11 @@
                          ((r/Err e) (r/Err e))
                          ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt)))))))))))))
 
-  ;; Parse one xl/worksheets/sheetN.xml into XlsxSheet and remaining cell budget without building an XML DOM.
+  ;; Parse one xl/worksheets/sheetN.xml into (sheet, remaining cell budget, remaining shared-formula expansion bytes)
+  ;; without building an XML DOM.
   (def xlsx-parse-worksheet ((xml str) (name str) (sheet-id i64) (sst (vec str)) (styles (vec t/XlsxStyle))
-                             (date1904 bool) (lim t/XlsxLimits) (cells-rem i64)) -> (r/Result (pair t/XlsxSheet i64) str)
+                             (date1904 bool) (lim t/XlsxLimits) (cells-rem i64) (form-rem i64))
+    -> (r/Result (tuple t/XlsxSheet i64 i64) str)
     (let ((n (len xml)) (max-b (t/xlsxlimits-max-xml-bytes lim)))
       (if (fx> n max-b)
         (r/Err "xlsx: worksheet XML exceeds max-xml-bytes")
@@ -1145,9 +1153,9 @@
                   (if (cdr tail)
                     (match (skip-epilog xml (car tail) n)
                       ((r/Err e) (r/Err e))
-                      ((r/Ok _) (r/Ok (cons (t/make-xlsxsheet name sheet-id 0 0 (vec) nil) cells-rem))))
+                      ((r/Ok _) (r/Ok (vec (t/make-xlsxsheet name sheet-id 0 0 (vec) nil) cells-rem form-rem))))
                     (let* (((empty-sh (map i64 SharedMaster)) (map))
-                           (acc0 (make-sheetacc nil 0 0 cells-rem 0 empty-sh)))
+                           (acc0 (make-sheetacc nil 0 0 cells-rem 0 empty-sh form-rem)))
                       (match (read-worksheet-body xml (car tail) n ts te sst styles date1904 lim acc0 nil 0)
                         ((r/Err e) (r/Err e))
                         ((r/Ok wres)
@@ -1158,4 +1166,4 @@
                                    (sorted (t/xlsx-sort-dedup-cells (apply vec (reverse (sheetacc-cells fa)))))
                                    (sheet (t/make-xlsxsheet name sheet-id (sheetacc-max-r fa) (sheetacc-max-c fa)
                                                             sorted (at wres 1))))
-                              (r/Ok (cons sheet (sheetacc-rem fa))))))))))))))))))))
+                              (r/Ok (vec sheet (sheetacc-rem fa) (sheetacc-frem fa))))))))))))))))))))
