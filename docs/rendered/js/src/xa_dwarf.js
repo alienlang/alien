@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 128 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 131 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -743,18 +743,33 @@ function xaDwUserName(lbl, fidn, lamo) {
 }
 
 /**
- * Source owner of a user name for line lookup: a lambda's owner, a trait specialization's (`<fn>__xat_<type>`,
- * `<fn>__xat__chk`) generic function, else the name itself.
+ * `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
+ * `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+ */
+function xaDwStripLam(name, i, best) {
+  const d = stringFind(name, ".lambda", i);
+  if ((d < 0n)) {
+    if (((best > 0n) && al_truthy(xaDwDigits(name, al_wrap((best + 7n)))))) {
+      return al_sub(name, 0n, best);
+    } else {
+      return name;
+    }
+  } else {
+    return xaDwStripLam(name, al_wrap((d + 1n)), d);
+  }
+}
+
+/**
+ * Source owner of a user name for line lookup: a lifted lambda's owner (`xa-dw-strip-lam`), then for a trait
+ * specialization (`<fn>__xat_<type>`, `<fn>__xat__chk`) its generic function; a `.lambda` inside a real name stays.
  */
 function xaDwLineKey(name) {
-  const d = stringFind(name, ".lambda", 0n);
-  const x = stringFind(name, "__xat_", 0n);
-  if ((d > 0n)) {
-    return xaDwLineKey(al_sub(name, 0n, d));
-  } else if ((x > 0n)) {
-    return al_sub(name, 0n, x);
+  const base = xaDwStripLam(name, 0n, -1n);
+  const x = stringFind(base, "__xat_", 0n);
+  if ((x > 0n)) {
+    return al_sub(base, 0n, x);
   } else {
-    return name;
+    return base;
   }
 }
 
@@ -832,13 +847,14 @@ function xaDwFnRecords(starts, hi, ctx, acc) {
     const prim = xaDwPrimaryLabel(lbls, null);
     const uname = xaDwUserName(prim, al_at(ctx, 1n), al_at(ctx, 2n));
     const topP = al_equal(prim, "xfn___air_top_init");
-    const fl = ((uname === null) ? xaDwRtLine(lbls, al_at(ctx, 5n), al_at(ctx, 6n)) : (al_truthy(topP) ? ((al_at(ctx, 4n) < 0n) ? null : cons(1n, al_at(ctx, 4n))) : (al_at(ctx, 3n)).get(xaDwLineKey(uname))));
+    const kf = ((uname === null) ? cons(null, xaDwRtLine(lbls, al_at(ctx, 5n), al_at(ctx, 6n))) : (al_truthy(topP) ? cons(true, ((al_at(ctx, 4n) < 0n) ? null : cons(1n, al_at(ctx, 4n)))) : xaDwUserFl(uname, ctx)));
+    const fl = tail(kf);
     return xaDwFnRecords(tail(starts), hi, ctx, cons(
       [
         a,
         end,
         ((uname === null) ? prim : uname),
-        al_bool((!(uname === null))),
+        head(kf),
         ((fl === null) ? 0n : head(fl)),
         ((fl === null) ? 0n : tail(fl)),
         xaDwSeedKind(lbls),
@@ -846,6 +862,33 @@ function xaDwFnRecords(starts, hi, ctx, acc) {
       ],
       acc
     ));
+  }
+}
+
+/**
+ * `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
+ * its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
+ * `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
+ * The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+ */
+function xaDwUserFl(uname, ctx) {
+  const key = xaDwLineKey(uname);
+  const ufl = xaDwGet2(al_at(ctx, 3n), uname, key);
+  const sfl = ((ufl === null) ? xaDwGet2(al_at(ctx, 5n), uname, key) : null);
+  if ((sfl === null)) {
+    return cons(true, ufl);
+  } else {
+    return cons(sym("rt"), sfl);
+  }
+}
+
+/** Value of key `a` in map `m`, else of key `b` (nil when neither is present). */
+function xaDwGet2(m, a, b) {
+  const v = m.get(a);
+  if ((v === null)) {
+    return m.get(b);
+  } else {
+    return v;
   }
 }
 
@@ -868,7 +911,7 @@ function xaDwKnownFids(fs, m) {
     const f = head(fs);
     const fid = xaDwRecFid(al_at(f, 7n));
     return xaDwKnownFids(tail(fs), (
-      (al_truthy(al_at(f, 3n)) && (al_at(f, 5n) > 0n) && (fid >= 0n))
+      (al_eq(al_at(f, 3n), true) && (al_at(f, 5n) > 0n) && (fid >= 0n))
         ? mapPut(m, fid, cons(al_at(f, 4n), al_at(f, 5n)))
         : m
     ));
@@ -907,8 +950,8 @@ function xaDwFormBetween(forms, lo, hi) {
 }
 
 /**
- * `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys
- * `ks` and the file -> forms map `fm`.
+ * `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
+ * and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
  */
 function xaDwFallbackLine(u, km, ks, fm) {
   const lo = xaDwBelow(ks, u, -1n);
@@ -980,7 +1023,7 @@ function xaDwNameLines(fs, m) {
     return m;
   } else {
     return xaDwNameLines(tail(fs), (
-      (al_truthy(al_at(head(fs), 3n)) && (al_at(head(fs), 5n) > 0n))
+      (al_eq(al_at(head(fs), 3n), true) && (al_at(head(fs), 5n) > 0n))
         ? mapPut(m, al_at(head(fs), 2n), cons(al_at(head(fs), 4n), al_at(head(fs), 5n)))
         : m
     ));
@@ -1043,18 +1086,22 @@ function xaDwMinPos(a, b) {
 /**
  * Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
  * v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
- * (`(label "NAME"`) and Typed Alien-S definitions (`(def rt_NAME`).
+ * (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
+ * (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
  */
 function xaDwRtEntries(s, i, n, acc) {
   const r = stringFind(s, "routine \"", i);
   const l = stringFind(s, "(label \"", i);
   const d = stringFind(s, "(def rt_", i);
-  const j = xaDwMinPos(xaDwMinPos(r, l), d);
+  const u = stringFind(s, "(defun ", i);
+  const k = stringFind(s, "(defun-local ", i);
+  const j = xaDwMinPos(xaDwMinPos(xaDwMinPos(r, l), d), xaDwMinPos(u, k));
   if ((j < 0n)) {
     return reverse(acc);
-  } else if ((j === d)) {
-    const e = xaStdScanAtom(s, al_wrap((j + 6n)), n);
-    return xaDwRtEntries(s, e, n, cons(cons(al_sub(s, al_wrap((j + 5n)), e), j), acc));
+  } else if (((j === d) || (j === u) || (j === k))) {
+    const b = al_wrap((j + ((j === d) ? 5n : ((j === u) ? 7n : 13n))));
+    const e = ((b < n) ? xaStdScanAtom(s, al_wrap((b + 1n)), n) : b);
+    return xaDwRtEntries(s, e, n, (((b >= n) || al_truthy(xaStdIsDelim(al_at(s, b)))) ? acc : cons(cons(al_sub(s, b, e), j), acc)));
   } else {
     const q = al_wrap((stringFind(s, "\"", j) + 1n));
     const e = stringFind(s, "\"", q);
@@ -1066,7 +1113,10 @@ function xaDwRtEntries(s, i, n, acc) {
   }
 }
 
-/** Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (first definition wins). */
+/**
+ * Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
+ * replaces an earlier one, as `xa-dw-lines-map` adds them).
+ */
 function xaDwScanRtSource(s, file, m) {
   const ents = xaDwRtEntries(s, 0n, al_len(s), null);
   const offs = xaDwEntsOffs(ents, null);
@@ -1839,7 +1889,7 @@ function xaDwFilterUser(fs, want, acc) {
   if ((fs === null)) {
     return reverse(acc);
   } else {
-    return xaDwFilterUser(tail(fs), want, (al_eq(al_at(head(fs), 3n), want) ? cons(head(fs), acc) : acc));
+    return xaDwFilterUser(tail(fs), want, (al_eq(al_eq(al_at(head(fs), 3n), true), want) ? cons(head(fs), acc) : acc));
   }
 }
 

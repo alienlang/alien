@@ -905,17 +905,17 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
-	extraRoots := xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)
+	cmod1 := cmod0
+	ur := xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, nil)
+	cmod2 := alHead(ur)
+	uIrs := alTail(ur)
+	extraRoots := xaObjRtRootsFor(cmod2, libP, hasFfi, bcloFlbls)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
 	bcloRefs1 := xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0))
 	rtModData := xaAirModData(rtMod)
 	rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
-	cmod1 := cmod0
-	ur := xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, nil)
-	cmod2 := alHead(ur)
-	uIrs := alTail(ur)
 	pswap := xaObjX64AndroidPthreadSwap(
 		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
 		xaAirModFuncs(rtMod),
@@ -1052,9 +1052,14 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
+	cmod1 := cmod0
+	raTgt := xaAirRaTargetA64()
+	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
+	cmod2 := alHead(ur)
+	uIrs := alTail(ur)
 	extraRoots := xaObjA64JitRoots(
 		usesJitP,
-		xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)),
+		xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod2, libP, hasFfi, bcloFlbls)),
 	)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
@@ -1062,11 +1067,6 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloRefs1 := xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0))
 	rtModData := xaAirModData(rtMod)
 	rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
-	cmod1 := cmod0
-	raTgt := xaAirRaTargetA64()
-	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
-	cmod2 := alHead(ur)
-	uIrs := alTail(ur)
 	pswap := xaObjA64ApplePthreadSwap(
 		alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
 		xaAirModFuncs(rtMod),

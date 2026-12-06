@@ -330,18 +330,18 @@ pub fn xac_debug_info_mode_err(opts: XacOpts) -> Val {
     }
 }
 
-/// `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
-/// absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
-/// `.` and `..` segments when it matches).
-pub fn xac_debug_maps(cwd: String, rev: Val, acc: Val) -> Val {
+/// `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values in command-line order, OLD kept as given: the
+/// compiler resolves it against the compilation directory, while an OLD made absolute here could gain an `=` from
+/// that directory and match nothing once the object path re-splits `--debug-map OLD=NEW` at its first `=`.
+pub fn xac_debug_maps(rev: Val, acc: Val) -> Val {
     if rev.is_none() {
         acc
     } else {
         let v = head(rev);
         let e = string_find(v, "=", 0);
-        xac_debug_maps(cwd, tail(rev), cons(
+        xac_debug_maps(tail(rev), cons(
             cons(
-                xac_caller_path(cwd, (&v[0..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                (&v[0..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                 (&v[al_wrap((e + 1))..v.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             ),
             acc
@@ -410,7 +410,8 @@ pub fn xac_str_lt_p(a: String, b: String, i: i64) -> bool {
 }
 
 /// Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-/// shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
+/// shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
+/// and `xa_stdlib_embed.aln` (the embedded standard library functions).
 pub fn xac_debug_rt_names(names: Val, acc: XacStrlist) -> XacStrlist {
     if names.is_none() {
         acc
@@ -420,6 +421,7 @@ pub fn xac_debug_rt_names(names: Val, acc: XacStrlist) -> XacStrlist {
                 al_truthy(&(xac_str_ends_with_p(n, ".aln"))) &&
                 ((n == "xa_comp_mod.aln") ||
                     al_truthy(&(xac_starts_with_p(n, "xa_comp_mod_"))) ||
+                    (n == "xa_stdlib_embed.aln") ||
                     (al_truthy(&(xac_starts_with_p(n, "xa_air_rt"))) && (string_find(n, "_tmpl", 0) < 0)))) {
             xac_str_insert(n, acc)
         } else {
@@ -469,7 +471,7 @@ pub fn xac_debug_parts(opts: XacOpts, compiler: String) -> Vec<Val> {
         cons(entry, xac_debug_import_paths(opts, cwd, entry))
     };
     let rt = xac_debug_rt_sources(cwd, compiler);
-    vec![cwd, prog, tail(rt), xac_debug_maps(cwd, opts.get("debug-prefix-map-rev"), None), head(rt)]
+    vec![cwd, prog, tail(rt), xac_debug_maps(opts.get("debug-prefix-map-rev"), None), head(rt)]
 }
 
 /// Alien list literal of `(old . new)` string pairs.
