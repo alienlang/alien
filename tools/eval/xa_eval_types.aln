@@ -870,7 +870,8 @@
       (xae-t12-ret-alias2 (xae-split-ret-refinement-tp rawret smap tpset) smap tpset)
       t12)))
 
-;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
+;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
+;; datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it.
 (def xae-split-ret-refinement-tp (rawret smap tpset)
   (if (and (pairp rawret)
            (fx= (xae-proper-list-len-loop rawret 0) 2))
@@ -886,7 +887,7 @@
            (has-res (and (not res-tp) (xae-ret-mentions-result-p p0))))
       (cond
         ((and (not res-tp) (not res-ty) (not t0-non-atomic) (eq p0 'result)) (cons t0 p0))
-        ((not (pairp p0)) (cons rawret nil))
+        ((or (not (pairp p0)) (xae-t12-quote-type-p p0)) (cons rawret nil))
         ((and (symbolp t0) (not (null t0)))
          (let ((ts (string-downcase (str t0))))
            (cond

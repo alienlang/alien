@@ -764,14 +764,34 @@
 ;; `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
 ;; as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
 ;; shares a module helper's name keeps reading that local instead of becoming the helper. A spec is read through the
-;; nullable `(? T)` and multi-value `(values T ...)` wrappers the desugaring reads it through (`xa-mod-rw-wrap-types`):
-;; qualified there as a plain type, `(? (i64 p (pos-p p)))` left the module helper `pos-p` bare, unbound, or silently
-;; the top-level `pos-p` of the same name.
+;; nullable `(? T)` and multi-value `(values T ...)` wrappers and the field types of a `(record ...)` the desugaring
+;; reads it through (`xa-mod-rw-wrap-types`, `xa-mod-rw-rec-items`): qualified there as a plain type,
+;; `(? (i64 p (pos-p p)))` or `(record (:port (i64 p (pos-p p))))` left the module helper `pos-p` bare, unbound, or
+;; silently the top-level `pos-p` of the same name.
 (def xa-mod-rw-type-lex (texpr tpset env lex)
   (cond
     ((xa-mod-wrap-type-p texpr) (cons (car texpr) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
+    ((xa-rec-type-p texpr) (cons (car texpr) (xa-mod-rw-rec-items (cdr texpr) tpset env lex nil)))
     ((xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env lex))
     (t (xa-mod-rw-type-eval texpr tpset env nil))))
+
+;; Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
+;; `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
+;; plain type, as before; an improper tail stays verbatim for the record validator.
+(def xa-mod-rw-rec-items (items tpset env lex acc)
+  (if (null (pairp items))
+    (xa-rev-prepend acc items)
+    (let* ((a (car items))
+           (n (if (and (pairp a) (xa-proper-list-p a)) (xa-list-len a) 0)))
+      (xa-mod-rw-rec-items (cdr items) tpset env lex
+        (cons
+          (cond
+            ((equal n 2) (list (xa-mod-rw-type-eval (car a) tpset env nil) (xa-mod-rw-type-lex (nth 1 a) tpset env lex)))
+            ((equal n 3)
+             (list (xa-mod-rw-type-eval (car a) tpset env nil) (xa-mod-rw-type-eval (nth 1 a) tpset env nil)
+               (xa-mod-rw-type-lex (nth 2 a) tpset env lex)))
+            (t (xa-mod-rw-type-eval a tpset env nil)))
+          acc)))))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
@@ -1405,6 +1425,8 @@
 ;; or `result`, `xa-ref-ret-pred-form-p`) makes it a refinement; tested after the hole arm, an unquoted `P` left the
 ;; module helper in `-> ((i64 p (pos-p p)) ,pred)` bare. Behind a hole `T`, a call-form `P` is a refinement unless it
 ;; reads as a type argument (`xa-mtp-type-call-p`), as alien-eval reads it: `-> (,ty (pos-p x))` qualifies `m/pos-p`.
+;; A one-field `(record (:k T))` is no `(T pred)`: its field rewritten as a predicate, `(:a Foo)` lost the module type.
+;; A bare `result` there is the predicate unless a type of that name can stand for it (`xa-mod-ret-result-p`).
 (def xa-mtp-ret-refined-p (rawret env tpset)
   (let* ((t0 (car rawret))
          (p0 (nth 1 rawret))
@@ -1412,6 +1434,7 @@
          (ment-res (and (null res-is-tp) (xa-mtp-mentions-result-p (list p0)))))
     (cond
       ((and (pairp t0) (null (xa-mtp-hole-p t0))) (xa-ref-ret-pred-form-p p0 nil tpset))
+      ((xa-mod-ret-result-p t0 p0 env tpset) t)
       ((xa-mtp-hole-p p0) nil)
       ((null (pairp p0)) nil)
       ((xa-mtp-hole-p t0)
@@ -1419,7 +1442,7 @@
       ((symbolp t0)
        (let ((ts (string-downcase (str t0))))
          (cond
-           ((or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple")) nil)
+           ((xa-str-in ts "values" "fn" "struct" "?" "tuple" "record" "!record") nil)
            ((and (equal (xa-mod-type-arity t0 env) 1) (null ment-res)) nil)
            ((and (or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec") (equal ts "future") (equal ts "pid"))
                  (null ment-res)
@@ -1444,15 +1467,19 @@
 ;; Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
 ;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
 ;; heading a refinement goes through `xa-mtp-rtype` with that scope as well: rewritten as a plain type, the module
-;; helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site.
+;; helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site. So
+;; does the type argument behind a hole head, `(,ty T)`, which `,ty` may make the `(? T)` or `(values T)` wrapper a
+;; spec is read through: `-> (,ty (i64 p (pos-p p)))` left `pos-p` bare for `,ty` = `?`.
 (def xa-mtp-ret (rawret sc mlex env tpset)
-  (cond
-    ((xa-mtp-hole-p rawret) (xa-mtp-hole rawret mlex env))
-    ((and (pairp rawret) (xa-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))
-          (xa-mtp-ret-refined-p rawret env tpset))
-     (list (xa-mtp-rtype (car rawret) tpset mlex env (xa-avl-put "result" t sc))
-           (xa-mtp-expr-tp (nth 1 rawret) (xa-avl-put "result" t sc) mlex env tpset)))
-    (t (xa-mtp-rtype rawret tpset mlex env (xa-avl-put "result" t sc)))))
+  (let ((two (and (pairp rawret) (xa-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))))
+        (rsc (xa-avl-put "result" t sc)))
+    (cond
+      ((xa-mtp-hole-p rawret) (xa-mtp-hole rawret mlex env))
+      ((and two (xa-mtp-ret-refined-p rawret env tpset))
+       (list (xa-mtp-rtype (car rawret) tpset mlex env rsc) (xa-mtp-expr-tp (nth 1 rawret) rsc mlex env tpset)))
+      ((and two (xa-mtp-hole-p (car rawret)))
+       (list (xa-mtp-hole (car rawret) mlex env) (xa-mtp-rtype (nth 1 rawret) tpset mlex env rsc)))
+      (t (xa-mtp-rtype rawret tpset mlex env rsc)))))
 
 ;; Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 ;; only inside `ensures`), then rewrites the remaining body forms without `result` in scope.

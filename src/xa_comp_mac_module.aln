@@ -50,7 +50,8 @@
 ;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped
 ;; `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
 ;; (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
-;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
+;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A one-field `(record (:a Foo))` is no
+;; `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -66,11 +67,12 @@
         (cond
           ((and (pairp t0) (xa-ref-ret-pred-form-p p0 nil fntps))
            (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
+          ((xa-mod-ret-result-p t0 p0 env fntps) (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))
-             (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
-               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?") rlex nil))
+             (if (xa-str-in ts "values" "fn" "struct" "?" "tuple" "record" "!record")
+               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?" "record" "!record") rlex nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
                        (and (not (null ar))
@@ -84,6 +86,18 @@
           (t
            (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))
       (xa-mod-rw-type-lex rawret fntps env (xa-avl-put "result" t lex)))))
+;; True when the `result` of a two-element `(T result)` return is its predicate rather than a type argument, as
+;; alien-eval's `xae-mod-rw-ret-sig` reads it: `T` is a template hole or a symbol heading no wrapper or compound type,
+;; and neither a type parameter nor a 0-arity type the module sees is named `result`, the one type a bare `result` can
+;; stand for. Qualified as a type, `-> (Port result)` beside an imported `(Result a e)` became `(Port r/result)`.
+(def xa-mod-ret-result-p (t0 p0 env tpset)
+  (and (symbolp p0) (equal (xa-ref-low2 p0) "result")
+    (or (xa-mtp-hole-p t0)
+      (and (symbolp t0) (not (null t0))
+        (null (xa-str-in (xa-ref-low t0) "values" "fn" "function" "struct" "?" "tuple" "record" "!record"))))
+    (null (xa-sb-has-p "result" tpset))
+    (not (equal (xa-mod-type-arity p0 env) 0))))
+
 ;; Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
 ;; Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 (def xa-mod-rw-struct-fields (fields tpset env acc)
@@ -2136,12 +2150,15 @@
          (xa-ta-rw-params (cdr ps) submap sdmap tamap tlim (cons p acc)))))))
 
 ;; Expands type aliases in a `->` return annotation, separating `(Type (pred result ...))` refinements from parameterized types.
+;; A quoted datum is a singleton type, never a predicate (`xa-split-ret-refinement-tp`), so `(Port 'foo)` stays the type
+;; application the alias arity check rejects instead of expanding to `(i64 'foo)`.
 (def xa-ta-rw-ret (rawret submap sdmap tamap tlim)
   (if (and (pairp rawret)
         (xa-proper-list-p rawret)
         (pairp (cdr rawret))
         (null (cdr (cdr rawret)))
-        (pairp (nth 1 rawret)))
+        (pairp (nth 1 rawret))
+        (null (xa-sym-type-quote-p (nth 1 rawret))))
     (let* ((t0 (car rawret))
            (p0 (nth 1 rawret))
            (res-is-tp (and (not (null submap)) (not (null (xa-sb-has-p "result" submap)))))
@@ -2509,15 +2526,36 @@
 ;; `xa-mtp-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder and
 ;; has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
 ;; helper is qualified like any other template call instead of staying a bare, unbound name. A spec is read through the
-;; `(? T)` and `(values T ...)` wrappers too, unless a hole stands for part of the wrapper's element list.
+;; `(? T)` and `(values T ...)` wrappers and the field types of a `(record ...)` too (`xa-mtp-rec-items`), unless a hole
+;; stands for part of the element list.
 (def xa-mtp-rtype (texpr tpset mlex env sc)
   (cond
     ((and (xa-mod-wrap-type-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
      (cons (car texpr) (xa-mtp-wrap-types (cdr texpr) tpset mlex env sc nil)))
+    ((and (xa-rec-type-p texpr) (xa-proper-list-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (car texpr) (xa-mtp-rec-items (cdr texpr) tpset mlex env sc nil)))
     ((and (xa-mod-rspec-shape-p texpr) (equal (xa-mod-rspec-kind texpr tpset env) 2))
      (cons (xa-mtp-type (car texpr) tpset mlex env)
        (cons (nth 1 texpr) (xa-mtp-list (cdr (cdr texpr)) (xa-mtp-bind (nth 1 texpr) sc) mlex env tpset))))
     (t (xa-mtp-type texpr tpset mlex env))))
+
+;; Rewrites the items of a template record type: a `(:k T)` / `(:k :opt T)` field's type through `xa-mtp-rtype` under
+;; template scope `sc`, every other part (a key, the `:opt` marker, a hole item, `&open` and its row) as a plain
+;; template type, as before.
+(def xa-mtp-rec-items (items tpset mlex env sc acc)
+  (if (null (pairp items))
+    (reverse acc)
+    (let* ((a (car items))
+           (n (if (and (pairp a) (null (xa-mtp-hole-p a)) (xa-proper-list-p a)) (xa-list-len a) 0)))
+      (xa-mtp-rec-items (cdr items) tpset mlex env sc
+        (cons
+          (cond
+            ((equal n 2) (list (xa-mtp-type (car a) tpset mlex env) (xa-mtp-rtype (nth 1 a) tpset mlex env sc)))
+            ((equal n 3)
+             (list (xa-mtp-type (car a) tpset mlex env) (xa-mtp-type (nth 1 a) tpset mlex env)
+               (xa-mtp-rtype (nth 2 a) tpset mlex env sc)))
+            (t (xa-mtp-type a tpset mlex env)))
+          acc)))))
 
 ;; True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
 ;; refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
