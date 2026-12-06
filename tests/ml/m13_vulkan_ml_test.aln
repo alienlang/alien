@@ -48,12 +48,14 @@
     (expect-all! "rt_vulkan_spirv.h" spv
       (list "0x07230203u" "0x00010000u" "SpvOpCapability" "SpvExecModelGLCompute" "SpvExecModeLocalSize"
         "SpvSCStorageBuffer" "SpvSCPushConstant" "SPV_KHR_storage_buffer_storage_class" "rt_spv_verify_layout"
-        "rt_spv_verify_flow" "rt_spv_verify_interface" "section order violation (spec 2.4)"))
+        "rt_spv_verify_flow" "rt_spv_verify_interface" "section order violation (spec 2.4)"
+        "5.42101086242752217e-20f"))
     (expect-all! "m13_vulkan_driver.c" drv
       (list "rt_vulkan_add_f32(g_ctx" "rt_vulkan_swiglu_f32(g_ctx" "rt_vulkan_rmsnorm_f32(g_ctx"
         "rt_vulkan_softmax_f32(g_ctx" "rt_vulkan_rope_f32(g_ctx" "rt_vulkan_gemm_f32(g_ctx"
         "rt_vulkan_gemv_f32(g_ctx" "rt_vulkan_q8_0_gemv(g_ctx" "it_dispatch(" "VULKAN_SKIP_NO_DEVICE"
-        "rt_vulkan_active_handles(g_ctx) == 0" "M13_VULKAN_DRIVER_PASSED"))
+        "rt_vulkan_active_handles(g_ctx) == 0" "M13_VULKAN_DRIVER_PASSED" "g_ftz = true"
+        "t_rmsnorm(bk, 4, 130, false, 4, false)" "\"rope D == 1\"" "\"gemv N >= 2^31, K == 0\"" "\"q8_0 N >= 2^31, K == 0\""))
     (expect-absent! "rt_vulkan_ops.h" hdr "#include <vulkan")
     (expect-absent! "rt_vulkan_ops.c" imp "#include <vulkan")
     (expect-absent! "rt_vulkan_spirv.h" spv "#include <shaderc")
@@ -77,6 +79,7 @@
     (let ((out (checked! timer "600" (list exe))))
       (expect-contains! (cat tag " driver") out "failures=0")
       (expect-contains! (cat tag " driver") out "M13_VULKAN_DRIVER_PASSED")
+      (expect-contains! (cat tag " driver") out "[PASS] interp FTZ+DAZ rmsnorm max|x| = 1e30 / 1e38 / 3e38")
       out)))
 
 ;; Reports the live Vulkan outcome of one driver run as PASS (device present) or SKIP (no ICD).
@@ -94,7 +97,7 @@
     (print "[SKIP] gcc -Werror driver build: gcc not found")
     (let* ((gcc (str gcc-bin))
            (out (build-and-run! dir gcc "gcc" (list) timer)))
-      (print "[PASS] gcc -std=c11 -O2 -Wall -Wextra -Werror: SPIR-V verifier + interpreter vs FP64 (8 kernels)")
+      (print "[PASS] gcc -std=c11 -O2 -Wall -Wextra -Werror: SPIR-V verifier + interpreter vs FP64 (8 kernels), FTZ+DAZ RMSNorm 3e38")
       (report-live! "gcc" out)
       (build-and-run! dir gcc "gcc-ubsan"
         (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-undefined-trap-on-error") timer)
@@ -103,7 +106,7 @@
     (print "[SKIP] clang -Werror driver build: clang not found")
     (let* ((clang (str clang-bin))
            (out (build-and-run! dir clang "clang" (list) timer)))
-      (print "[PASS] clang -std=c11 -O2 -Wall -Wextra -Werror: SPIR-V verifier + interpreter vs FP64 (8 kernels)")
+      (print "[PASS] clang -std=c11 -O2 -Wall -Wextra -Werror: SPIR-V verifier + interpreter vs FP64 (8 kernels), FTZ+DAZ RMSNorm 3e38")
       (report-live! "clang" out)
       (build-and-run! dir clang "clang-ubsan"
         (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-trap=undefined,float-divide-by-zero") timer)
