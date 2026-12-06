@@ -216,6 +216,7 @@
     ;; Keep the common no-JIT error path out of the JIT unwinder.
     (routine "rt_fatal_str" ((msg val)) -> ()
       (attrs noguard noreturn)
+      (call-void "rt_restore_heap_regs")
       (let ((sb i64 (tc-load sandbox)))
         (if (!= sb 0)
           (let ((tc ptr (i64->ptr (tc-load base))))
@@ -261,6 +262,7 @@
   '(
     (routine "rt_b_error" ((argc i64) (argv ptr)) -> ()
       (attrs noguard noreturn)
+      (call-void "rt_restore_heap_regs")
       (let ((sb i64 (tc-load sandbox)))
         (if (== sb 0)
           (tailcall "rt_w2s_error_uncaught" argc argv))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 93 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1742,6 +1742,81 @@ fn xa_air_opt_st_w9a_unknown_no_fold_p() -> Val {
     }
 }
 
+/// W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
+/// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+// local
+fn xa_air_opt_st_w10b_join_diamond_p() -> Val {
+    let src = concat("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) ", "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) ", "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) ", "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) ", "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))");
+    let p = xa_air_parse_str(src);
+    let r = (if al_truthy(&(xa_air_err_p(p))) { p } else { xa_air_opt_l_mod(tail(p)) });
+    let fn_ = (if al_truthy(&(xa_air_err_p(r))) { None } else { xa_air_opt_st_find_fn(tail(r), "f") });
+    if al_truthy(&(fn_)) {
+        if (xa_air_opt_st_count_op(fn_, "l.eq") == 1) {
+            head(xa_air_verify_mod_opts(tail(r), true))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
+/// folds the loop param's fixnum tag test to true.
+// local
+fn xa_air_opt_st_w10b_join_loop_p() -> Val {
+    let src = concat("(air-module w10b_lp (func f ((n i64)) -> (i64) (attrs (effects read trap)) ", "(block entry ((n i64)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) ", "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) ", "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) ", "(block step () (= (k1 i64) (l.sub k (i 1))) (= (e b1) (l.eq k1 (i 1))) ", "(= (p1 val) (l.fix.word (i 8))) (br e (hdr k1 p) (hdr k1 p1))) ", "(block done () (ret (i 1))) (block cold () (ret (i 0)))))");
+    let p = xa_air_parse_str(src);
+    let r = (if al_truthy(&(xa_air_err_p(p))) { p } else { xa_air_opt_l_mod(tail(p)) });
+    let fn_ = (if al_truthy(&(xa_air_err_p(r))) { None } else { xa_air_opt_st_find_fn(tail(r), "f") });
+    if al_truthy(&(fn_)) {
+        if (xa_air_opt_st_count_op(fn_, "l.and") == 0) {
+            head(xa_air_verify_mod_opts(tail(r), true))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// W10B negative: a loop header with a fixnum preheader but an unproven backedge MUST keep its fixnum tag check
+/// (verifying stale loop-header facts from sweep 1 are cleared on non-fix backedges).
+// local
+fn xa_air_opt_st_w10b_bad_backedge_p() -> Val {
+    let src = concat("(air-module w10b_neg1 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) ", "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) ", "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) ", "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 u))) ", "(block done () (ret (i 1))) (block cold () (ret (i 0)))))");
+    let p = xa_air_parse_str(src);
+    let r = (if al_truthy(&(xa_air_err_p(p))) { p } else { xa_air_opt_l_mod(tail(p)) });
+    let fn_ = (if al_truthy(&(xa_air_err_p(r))) { None } else { xa_air_opt_st_find_fn(tail(r), "f") });
+    if al_truthy(&(fn_)) {
+        if (xa_air_opt_st_count_op(fn_, "l.eq") == 1) {
+            head(xa_air_verify_mod_opts(tail(r), true))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// W10B negative: a loop header with swapped params (p1, p0) from (fix, unknown) MUST keep its fixnum tag check.
+// local
+fn xa_air_opt_st_w10b_swap_params_p() -> Val {
+    let src = concat("(air-module w10b_neg2 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z u))) ", "(block hdr ((k i64) (p0 val) (p1 val)) (= (pb i64) (l.val.bits p0)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) ", "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) ", "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 p1 p0))) ", "(block done () (ret (i 1))) (block cold () (ret (i 0)))))");
+    let p = xa_air_parse_str(src);
+    let r = (if al_truthy(&(xa_air_err_p(p))) { p } else { xa_air_opt_l_mod(tail(p)) });
+    let fn_ = (if al_truthy(&(xa_air_err_p(r))) { None } else { xa_air_opt_st_find_fn(tail(r), "f") });
+    if al_truthy(&(fn_)) {
+        if (xa_air_opt_st_count_op(fn_, "l.eq") == 1) {
+            head(xa_air_verify_mod_opts(tail(r), true))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 // local
 fn xa_air_opt_st_ffi_mv_checks() -> Val {
@@ -1779,7 +1854,11 @@ fn xa_air_opt_st_ffi_mv_checks() -> Val {
         xa_air_opt_st_check(xa_air_opt_st_w9a_nz_unconditional_p(), "w9a-nz-unconditional"),
         xa_air_opt_st_check(xa_air_opt_st_w9a_fix_tag_fold_p(), "w9a-fix-tag-fold"),
         xa_air_opt_st_check(xa_air_opt_st_w9a_nfix_tag_fold_p(), "w9a-nfix-tag-fold"),
-        xa_air_opt_st_check(xa_air_opt_st_w9a_unknown_no_fold_p(), "w9a-unknown-no-fold")
+        xa_air_opt_st_check(xa_air_opt_st_w9a_unknown_no_fold_p(), "w9a-unknown-no-fold"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_join_diamond_p(), "w10b-join-diamond-fix"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept")
     ]
 }
 

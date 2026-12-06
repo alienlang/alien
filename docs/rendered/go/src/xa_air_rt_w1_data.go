@@ -1207,6 +1207,7 @@ func xaAirRtW1dHelperPart01() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
 				alSym("let*"),
 				[]any{

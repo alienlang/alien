@@ -615,7 +615,7 @@ pub fn xav_fpm_merge_keys(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap, acc: XaiFpMa
     } else {
         let k = head(ks);
         let same = (a.contains_key(k) && (b.contains_key(k) && (a.get(k) == b.get(k))));
-        xav_fpm_merge_keys(tail(ks), a, b, (if ((k == 36) || (k == 37)) { {
+        xav_fpm_merge_keys(tail(ks), a, b, (if ((k == 36) || (k == 37) || (k == 39)) { {
             let m = (al_map_get_or(a, k, 0) | al_map_get_or(b, k, 0));
             if (m == 0) {
                 acc

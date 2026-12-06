@@ -631,8 +631,9 @@ function xaAirRtDefaultSigs() {
   const m_12 = xaSbPut("rt_b_xa_try", ["val"], m_11);
   const m_13 = xaSbPut("rt_unwind_return", null, m_12);
   const m_14 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_13);
-  const m_15 = xaSbPut("xa_init_program", null, m_14);
-  return m_15;
+  const m_15 = xaSbPut("rt_restore_heap_regs", null, m_14);
+  const m_16 = xaSbPut("xa_init_program", null, m_15);
+  return m_16;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */

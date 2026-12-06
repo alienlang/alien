@@ -261,14 +261,15 @@ pub fn xa_be_x64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, f
         let st5 = (if (raw_sub > 0) { xa_be_x64_emit(vec![12, 4, raw_sub], st4) } else { st4 });
         xa_be_x64_emit_prof_entry(fr, st5)
     } else {
+        let sraw = xa_be_x64_fr_saved_raw_offs(fr);
         let st2 = {
             let __th_1 = st1;
             let __th_2 = xa_be_x64_emit(vec![18, 5], __th_1);
             let __th_3 = xa_be_x64_emit(vec![1, 5, 4], __th_2);
-            xa_be_x64_emit(vec![20, 0], __th_3)
+            xa_be_x64_emit(vec![20, xa_be_x64_nhr_hdr_tag(sraw)], __th_3)
         };
         let __th_1 = (if (raw_sub > 0) { xa_be_x64_emit(vec![12, 4, raw_sub], st2) } else { st2 });
-        let __th_2 = xa_be_x64_save_raw_roots(xa_be_x64_fr_saved_raw_offs(fr), __th_1);
+        let __th_2 = xa_be_x64_save_raw_roots(sraw, __th_1);
         xa_be_x64_emit_prof_entry(fr, __th_2)
     }
 }

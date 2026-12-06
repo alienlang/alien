@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1242,6 +1242,211 @@ pub fn xav_amir_cs_dirty_bit(r: i64) -> i64 {
     }
 }
 
+/// Expected negative rbp save offset for `r12` or `r13` declared by `fpm` key 38 (`nhr-meta`), or `0` when undeclared.
+pub fn xav_amir_nhr_exp_off(fpm: XaiFpMap, r: i64) -> i64 {
+    let meta = al_map_get_or(fpm, 38, 0);
+    let q = (if (r == 12) { ((meta >> 4) & 15) } else { (if (r == 13) { (meta & 15) } else { 0 }) });
+    if (q == 0) {
+        0
+    } else {
+        al_wrap((0 - al_wrap((q << 3))))
+    }
+}
+
+/// True when `r12` (`r=12`) or `r13` (`r=13`) has been saved into its declared no-heap-regs frame slot.
+pub fn xav_amir_nhr_saved_p(fpm: XaiFpMap, r: i64) -> bool {
+    (!((al_map_get_or(fpm, 39, 0) & (if (r == 12) { 1 } else { 2 })) == 0))
+}
+
+/// True when either `r12` or `r13` is currently dirty (written since save and not yet restored).
+pub fn xav_amir_nhr_dirty_p(fpm: XaiFpMap) -> bool {
+    (!((al_map_get_or(fpm, 39, 0) & 12) == 0))
+}
+
+/// True when `r` (`12` or `13`) is currently dirty in `fpm` key 39.
+pub fn xav_amir_nhr_reg_dirty_p(fpm: XaiFpMap, r: i64) -> bool {
+    (!((al_map_get_or(fpm, 39, 0) & (if (r == 12) { 4 } else { 8 })) == 0))
+}
+
+/// True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
+pub fn xav_amir_nhr_unsaved_decl_p(fpm: XaiFpMap) -> bool {
+    (
+        fpm.contains_key(38) &&
+        (
+            ((!(xav_amir_nhr_exp_off(fpm, 12) == 0)) && (!(al_truthy(&(xav_amir_nhr_saved_p(fpm, 12)))))) ||
+            ((!(xav_amir_nhr_exp_off(fpm, 13) == 0)) && (!(al_truthy(&(xav_amir_nhr_saved_p(fpm, 13))))))
+        )
+    )
+}
+
+/// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+pub fn xav_amir_rt_nhr_safe_p(tgt: String, strict_noalloc: XaiStrSet) -> bool {
+    if (tgt.len() >= 3) {
+        if al_truthy(&(string_eq_at(tgt, 0, "rt_"))) {
+            (
+                strict_noalloc.contains_key(tgt) &&
+                (
+                    (!(tgt == "rt_rem_slot")) &&
+                    (
+                        (!(tgt == "rt_w1d_in_nursery")) &&
+                        ((!(tgt == "rt_w1d_vec_writable")) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_arena_"))))))
+                    )
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Collect local label definitions `(0 lbl)` of one MIR function into a lookup map.
+// local
+fn xav_amir_nhr_local_lbls(insts: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
+    if insts.is_none() {
+        m
+    } else {
+        let ins = head(insts);
+        xav_amir_nhr_local_lbls(tail(insts), (if (pairp(ins) && (head(ins) == 0)) { map_put(m, xav_lbl_key(nth(1, ins)), true) } else { m }))
+    }
+}
+
+/// True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag.
+// local
+fn xav_amir_nhr_has_hdr_p(insts: Vec<Val>) -> bool {
+    if insts.is_none() {
+        None
+    } else if (pairp(head(insts)) &&
+        (head(head(insts)) == 20) &&
+        numberp(nth(1, head(insts))) &&
+        (xav_amir_nhr_hdr_meta(nth(1, head(insts))) > 0)) {
+        true
+    } else {
+        xav_amir_nhr_has_hdr_p(tail(insts))
+    }
+}
+
+/// Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
+/// returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
+// local
+fn xav_amir_nhr_scan_insts(insts: Vec<Val>, l2b: XaiStrSet, strict_noalloc: XaiStrSet, has_hdr: bool, has_jtbl: bool, deps: Val) -> Val {
+    if (deps.is_none() || insts.is_none()) {
+        deps
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        let (rmask, wmask, _xrm, _xwm) = xav_amir_rw_masks(ins);
+        let d1 = (if ((op == 53) || (op == 59)) { None } else { (if ((op == 60) && (!al_truthy(&(has_jtbl)))) { None } else { (if ((op == 20) && numberp(nth(1, ins)) && (nth(1, ins) > 0) && (nth(1, ins) < 65536)) { None } else { (if ((!al_truthy(&(has_hdr))) && (!(((rmask | wmask) & 12288) == 0))) { None } else { (if (((op == 71) || (op == 150)) &&
+            numberp(nth(1, ins)) &&
+            ((nth(1, ins) == 208) || (nth(1, ins) == 70016) || (nth(1, ins) == 70024))) { None } else { (if ((op == 9) || (op == 7) || (op == 8) || (op == 5) || (op == 6)) { {
+            let tgt = (if ((op == 5) || (op == 6)) { nth(2, ins) } else { nth(1, ins) });
+            if ((!(op == 9)) && l2b.contains_key(xav_lbl_key(tgt))) {
+                deps
+            } else if (stringp(tgt) && al_truthy(&(xav_trap_label_p(tgt)))) {
+                deps
+            } else if (!stringp(tgt)) {
+                None
+            } else if ((tgt.len() >= 3) && al_truthy(&(string_eq_at(tgt, 0, "rt_")))) {
+                if al_truthy(&(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc))) {
+                    deps
+                } else {
+                    None
+                }
+            } else {
+                cons(tgt, (if al_eq(deps, true) { None } else { deps }))
+            }
+        } } else { deps }) }) }) }) }) });
+        xav_amir_nhr_scan_insts(tail(insts), l2b, strict_noalloc, has_hdr, has_jtbl, d1)
+    }
+}
+
+/// Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`.
+// local
+fn xav_amir_nhr_init(fents: Vec<Val>, strict_noalloc: XaiStrSet, cands: XaiStrSet, edges: Vec<Val>) -> Val {
+    if fents.is_none() {
+        cons(cands, edges)
+    } else {
+        let fe = head(fents);
+        let flen = (if pairp(fe) { xav_list_len(fe) } else { -1 });
+        let nm = (if (flen >= 5) { (nth(0, fe)).to_string() } else { None });
+        let ngc = (if (flen >= 5) { nth(1, fe) } else { 1 });
+        let insts = (if (flen >= 5) { nth(4, fe) } else { None });
+        let deps = if (nm.is_none() || (!(ngc == 0))) {
+            None
+        } else {
+            xav_amir_nhr_scan_insts(insts, xav_amir_nhr_local_lbls(insts, HashMap::new()), strict_noalloc, xav_amir_nhr_has_hdr_p(insts), (flen == 6), true)
+        };
+        xav_amir_nhr_init(tail(fents), strict_noalloc, (if al_truthy(&(deps)) { map_put(cands, nm, true) } else { cands }), (if pairp(deps) { cons(cons(nm, deps), edges) } else { edges }))
+    }
+}
+
+/// True when every callee label in `ds` remains in `cands`.
+// local
+fn xav_amir_nhr_deps_ok_p(ds: Vec<Val>, cands: XaiStrSet) -> bool {
+    if ds.is_none() {
+        true
+    } else if (!cands.contains_key(head(ds))) {
+        None
+    } else {
+        xav_amir_nhr_deps_ok_p(tail(ds), cands)
+    }
+}
+
+/// One GFP pruning sweep over MIR no-heap-regs call-graph edges.
+// local
+fn xav_amir_nhr_prune_pass(edges: Vec<Val>, cands: XaiStrSet, keep: Vec<Val>, chg: bool) -> Val {
+    if edges.is_none() {
+        vec![cands, keep, chg]
+    } else {
+        let e = head(edges);
+        let nm = head(e);
+        if (!cands.contains_key(nm)) {
+            xav_amir_nhr_prune_pass(tail(edges), cands, keep, chg)
+        } else if al_truthy(&(xav_amir_nhr_deps_ok_p(tail(e), cands))) {
+            xav_amir_nhr_prune_pass(tail(edges), cands, cons(e, keep), chg)
+        } else {
+            xav_amir_nhr_prune_pass(tail(edges), map_del(cands, nm), keep, true)
+        }
+    }
+}
+
+/// Iterate MIR no-heap-regs GFP pruning to convergence.
+// local
+fn xav_amir_nhr_fix(edges: Vec<Val>, cands: XaiStrSet) -> XaiStrSet {
+    let pr = xav_amir_nhr_prune_pass(edges, cands, None, None);
+    if al_truthy(&(nth(2, pr))) {
+        xav_amir_nhr_fix(nth(1, pr), nth(0, pr))
+    } else {
+        nth(0, pr)
+    }
+}
+
+/// Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use.
+pub fn xav_amir_compute_nhr_set(fents: Vec<Val>, strict_noalloc: XaiStrSet) -> XaiStrSet {
+    let init = xav_amir_nhr_init(fents, strict_noalloc, HashMap::new(), None);
+    if tail(init).is_none() {
+        head(init)
+    } else {
+        xav_amir_nhr_fix(tail(init), head(init))
+    }
+}
+
+/// Drop frame-local no-heap-regs metadata on frame teardown while retaining any unrestored `r12`/`r13` dirty bits.
+pub fn xav_amir_nhr_teardown_fpm(fpm: XaiFpMap) -> XaiFpMap {
+    let f1 = (if fpm.contains_key(38) { map_del(fpm, 38) } else { fpm });
+    let cs = (al_map_get_or(f1, 39, 0) & 12);
+    if (cs == 0) {
+        if f1.contains_key(39) {
+            map_del(f1, 39)
+        } else {
+            f1
+        }
+    } else {
+        map_put(f1, 39, cs)
+    }
+}
+
 /// AIR GC-slot range: [-8*(nslots+1) .. -16] (slots 0..nslots-1; saved roots occupy first k slots!)
 pub fn xav_amir_is_gc_slot_p(framed: bool, has_pushi: bool, nslots: i64, off: i64) -> bool {
     if al_truthy(&(framed)) {
@@ -1401,6 +1606,10 @@ pub fn xav_amir_st_merge(old: Vec<Val>, new: Vec<Val>, fn_name: String, blk: i64
         (None, concat(fn_name, " blk#", blk.to_string(), ": MIR saved-root slot offsets mismatch at merge"))
     } else if (!(al_map_get_or(nth(10, old), 35, None) == al_map_get_or(nth(10, new), 35, None))) {
         (None, concat(fn_name, " blk#", blk.to_string(), ": MIR catch record nesting mismatch at merge"))
+    } else if (!(al_map_get_or(nth(10, old), 38, 0) == al_map_get_or(nth(10, new), 38, 0))) {
+        (None, concat(fn_name, " blk#", blk.to_string(), ": MIR no-heap-regs frame header mismatch at merge"))
+    } else if (!((al_map_get_or(nth(10, old), 39, 0) & 3) == (al_map_get_or(nth(10, new), 39, 0) & 3))) {
+        (None, concat(fn_name, " blk#", blk.to_string(), ": MIR no-heap-regs saved-reg state mismatch at merge"))
     } else {
         let struct_fl = (fl1 & 1087);
         let dirty_fl = ((fl1 | fl2) & 448);

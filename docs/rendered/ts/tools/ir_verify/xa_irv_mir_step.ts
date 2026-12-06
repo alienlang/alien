@@ -115,10 +115,25 @@ export function xavAmirStepInst(ins: readonly unknown[], prevIns: unknown, prevV
               (
                 al_bool((base === 5n)) &&
                 (
-                  al_bool((!(xavAmirCsSavedBit(nth(3n, ins)) === 0n))) &&
                   (
-                    al_bool((!(al_truthy(xavFlagP(flags, xavAmirCsSavedBit(nth(3n, ins))))))) &&
-                    al_bool((!(al_truthy(xavFlagP(flags, xavAmirCsDirtyBit(nth(3n, ins)))))))
+                    al_bool((!(xavAmirCsSavedBit(nth(3n, ins)) === 0n))) &&
+                    (
+                      al_bool((!(al_truthy(xavFlagP(flags, xavAmirCsSavedBit(nth(3n, ins))))))) &&
+                      al_bool((!(al_truthy(xavFlagP(flags, xavAmirCsDirtyBit(nth(3n, ins)))))))
+                    )
+                  ) ||
+                  (
+                    (al_bool((nth(3n, ins) === 12n)) || al_bool((nth(3n, ins) === 13n))) &&
+                    (
+                      al_bool((disp === xavAmirNhrExpOff(fpm, nth(3n, ins)))) &&
+                      (
+                        al_bool((!(disp === 0n))) &&
+                        (
+                          al_bool((!(al_truthy(xavAmirNhrSavedP(fpm, nth(3n, ins)))))) &&
+                          al_bool((!(al_truthy(xavAmirNhrRegDirtyP(fpm, nth(3n, ins))))))
+                        )
+                      )
+                    )
                   )
                 )
               )
@@ -259,9 +274,10 @@ function xavAmirStepRegs(ins: readonly unknown[], prevIns: unknown, prevVk: bigi
     return [null, st, (fnName + "@" + al_str(idx) + ": " + elblEscErr)];
   } else if ((!(al_equal(mvrErr, "")))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": " + mvrErr)];
-  } else if ((!((wmask & 8192n) === 0n))) {
+  } else if (((!((wmask & 8192n) === 0n)) && (!(al_truthy(xavAmirNhrSavedP(fpm, 13n)))))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": forbidden write to nursery limit reg r13")];
   } else if (((!((wmask & 4096n) === 0n)) &&
+    (!(al_truthy(xavAmirNhrSavedP(fpm, 12n)))) &&
     (!(((op === 11n) && (nth(1n, ins) === 12n) && (nth(2n, ins) > 0n) && ((nth(2n, ins) & 7n) === 0n)) ||
       ((op === 14n) &&
         (nth(1n, ins) === 12n) &&
@@ -383,12 +399,44 @@ function xavAmirStepCs(ins: readonly unknown[], prevIns: unknown, prevVk: bigint
         return fc0;
       }
     })()));
-    const f4 = (al_truthy(isUncountedCsSave) ? xavFlagSet(f3c, xavAmirCsSavedBit(nth(3n, ins))) : f3c);
+    const f4 = (
+      (al_truthy(isUncountedCsSave) && (!(xavAmirCsSavedBit(nth(3n, ins)) === 0n)))
+        ? xavFlagSet(f3c, xavAmirCsSavedBit(nth(3n, ins)))
+        : f3c
+    );
     const soffs1 = (al_truthy(isUncountedCsSave) ? mapPut(soffs, nth(3n, ins), disp) : soffs);
+    const isNhrSave12 = (al_truthy(isUncountedCsSave) ? al_bool((nth(3n, ins) === 12n)) : null);
+    const isNhrSave13 = (al_truthy(isUncountedCsSave) ? al_bool((nth(3n, ins) === 13n)) : null);
+    const isRest12 = (
+      al_bool((op === 2n)) &&
+      (
+        al_bool((nth(1n, ins) === 12n)) &&
+        (
+          al_bool((nth(2n, ins) === 5n)) &&
+          (al_bool(soffs.has(12n)) && al_bool((nth(3n, ins) === soffs.get(12n))))
+        )
+      )
+    );
+    const isRest13 = (
+      al_bool((op === 2n)) &&
+      (
+        al_bool((nth(1n, ins) === 13n)) &&
+        (
+          al_bool((nth(2n, ins) === 5n)) &&
+          (al_bool(soffs.has(13n)) && al_bool((nth(3n, ins) === soffs.get(13n))))
+        )
+      )
+    );
     const w12 = al_bool((!((wmask & 4096n) === 0n)));
+    const w13 = al_bool((!((wmask & 8192n) === 0n)));
+    const nhrCs0 = al_map_get_or(fpm, 39n, 0n);
+    const nhrCs1 = (al_truthy(isNhrSave12) ? (nhrCs0 | 1n) : (al_truthy(isNhrSave13) ? (nhrCs0 | 2n) : nhrCs0));
+    const nhrCs2 = (al_truthy(isRest12) ? (nhrCs1 & (4n ^ -1n)) : ((al_truthy(w12) && (!((nhrCs1 & 1n) === 0n))) ? (nhrCs1 | 4n) : nhrCs1));
+    const nhrCs3 = (al_truthy(isRest13) ? (nhrCs2 & (8n ^ -1n)) : ((al_truthy(w13) && (!((nhrCs2 & 2n) === 0n))) ? (nhrCs2 | 8n) : nhrCs2));
+    const r12BorrowedP = al_bool((!((nhrCs3 & 5n) === 0n)));
     const notw = ((wmask ^ 65535n) & 65535n);
     const am1 = (() => {
-      const a0 = ((amask & notw) | 4096n);
+      const a0 = (al_truthy(r12BorrowedP) ? (amask & (notw & (4096n ^ 65535n))) : ((amask & notw) | 4096n));
       if (((op === 1n) && (!((amask & xavBit(nth(2n, ins))) === 0n)))) {
         return (a0 | xavBit(nth(1n, ins)));
       } else if (((op === 14n) &&
@@ -401,7 +449,7 @@ function xavAmirStepCs(ins: readonly unknown[], prevIns: unknown, prevVk: bigint
       }
     })();
     const b1 = (
-      al_truthy(w12)
+      (al_truthy(w12) || al_truthy(r12BorrowedP))
         ? 0n
         : (() => {
           const b0 = (r12b & notw);
@@ -428,7 +476,7 @@ function xavAmirStepCs(ins: readonly unknown[], prevIns: unknown, prevVk: bigint
       rslots,
       fpm
     );
-    const fpm1 = xavAmirLlblStep(
+    const fpm0 = xavAmirLlblStep(
       ins,
       prevIns,
       fpm,
@@ -448,6 +496,7 @@ function xavAmirStepCs(ins: readonly unknown[], prevIns: unknown, prevVk: bigint
       wmask,
       codeLbls
     );
+    const fpm1 = ((!(nhrCs3 === 0n)) ? mapPut(fpm0, 39n, nhrCs3) : (fpm0.has(39n) ? mapDel(fpm0, 39n) : fpm0));
     return xavAmirStepXfer(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, isJtblLast, l2b, rtTbls, codeLbls, [f4, soffs1, am1, b1, aux1, fpm1, mvCmovP], wmask);
   }
 }
@@ -558,7 +607,11 @@ function xavAmirStepPushPop(ins: readonly unknown[], prevIns: unknown, prevVk: b
     const nrsp = al_wrap((rsp - 8n));
     const poff = al_wrap((nrsp + 8n));
     if ((al_truthy(framed) && (!al_truthy(hasPushi)) && (rsp === -8n))) {
-      if ((imm < 0n)) {
+      const nhrMeta = ((metaNgc === 0n) ? xavAmirNhrHdrMeta(imm) : 0n);
+      if ((nhrMeta > 0n)) {
+        const pfl = xavHiSet(xavFlagSet(xavFlagSet(f4, 2n), 512n), 0n);
+        return [true, xavAmirMkSt(nrsp, 0n, pfl, am1, b1, vk, rslots, soffs1, aux1, nfx, mapPut(fpm1, 38n, nhrMeta)), null];
+      } else if ((imm < 0n)) {
         return [null, st, (fnName + "@" + al_str(idx) + ": negative prologue nslots " + al_str(imm))];
       } else {
         const pfl = xavHiSet(xavFlagSet(xavFlagSet(f4, 2n), 512n), imm);
@@ -637,7 +690,19 @@ function xavAmirStepPushPop(ins: readonly unknown[], prevIns: unknown, prevVk: b
             : null
         )
       );
-      return [true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, xavVkSet(vk, r, popVk), nrslots, nsoffs, aux1, nnfx, fpm1), null];
+      return [true, xavAmirMkSt(
+        nrsp,
+        nslots,
+        nfl,
+        am1,
+        b1,
+        xavVkSet(vk, r, popVk),
+        nrslots,
+        nsoffs,
+        aux1,
+        nnfx,
+        ((r === 5n) ? xavAmirNhrTeardownFpm(fpm1) : fpm1)
+      ), null];
     }
   } else {
     return null;
@@ -671,7 +736,19 @@ function xavAmirStepRsp(ins: readonly unknown[], prevIns: unknown, prevVk: bigin
     if ((!(al_truthy(framed) && al_truthy(rbpSaved)))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": illegal mov rsp, rbp")];
     } else {
-      return [true, xavAmirMkSt(-8n, nslots, xavFlagClr(f4, 2619n), am1, b1, vk, new Map(), new Map(), aux1, nfx, fpm1), null];
+      return [true, xavAmirMkSt(
+        -8n,
+        nslots,
+        xavFlagClr(f4, 2619n),
+        am1,
+        b1,
+        vk,
+        new Map(),
+        new Map(),
+        aux1,
+        nfx,
+        xavAmirNhrTeardownFpm(fpm1)
+      ), null];
     }
   } else if (((op === 12n) && (nth(1n, ins) === 4n))) {
     const k = nth(2n, ins);
@@ -761,6 +838,19 @@ function xavAmirStepCall(ins: readonly unknown[], prevIns: unknown, prevVk: bigi
       al_equal(tgt, "rt_unwind_return") &&
       (!(al_equal(xavAmirDeliverErr(st, 1n), ""))))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirDeliverErr(st, 1n))];
+    } else if (al_truthy(xavAmirNhrUnsavedDeclP(fpm))) {
+      return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: call/trap " + ((tgt === null) ? "<indirect>" : tgt) + " before declared r12/r13 save")];
+    } else if (((fpm.has(38n) || al_truthy(xavAmirNhrDirtyP(fpm))) &&
+      (!al_truthy(isTrap)) &&
+      al_truthy((() => {
+        const mirNhr = ((xavListLen(rtTbls) > 5n) ? nth(5n, rtTbls) : null);
+        return (
+          al_bool((op === 59n)) ||
+          al_bool((!(stringp(tgt) &&
+            (al_truthy(xavAmirRtNhrSafeP(tgt, strictNoalloc)) || ((!(mirNhr === null)) && mirNhr.has(tgt))))))
+        );
+      })()))) {
+      return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: heap-register-clobbering call " + ((tgt === null) ? "<indirect>" : tgt) + " while r12/r13 borrowed")];
     } else if (al_truthy(isTrap)) {
       return [true, st, null];
     } else if ((al_truthy(isGcCall) && (!(al_truthy(framed) && al_truthy(hasPushi))))) {
@@ -881,20 +971,25 @@ function xavAmirStepCtl(ins: readonly unknown[], prevIns: unknown, prevVk: bigin
     (!(al_equal(xavAmirDeliverErr(st, 1n), ""))))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirDeliverErr(st, 1n))];
   } else if ((((op === 5n) || (op === 6n)) &&
+    al_truthy(xavTrapLabelP(nth(2n, ins))) &&
+    al_truthy(xavAmirNhrUnsavedDeclP(fpm)))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: trap jump " + al_str(nth(2n, ins)) + " before declared r12/r13 save")];
+  } else if ((((op === 5n) || (op === 6n)) &&
     (!(l2b.has(xavLblKey(nth(2n, ins))))) &&
     (!(al_truthy(xavTrapLabelP(nth(2n, ins))))) &&
     ((!(rsp === 0n)) ||
       al_truthy(framed) ||
       al_truthy(rbpSaved) ||
       (!((f4 & 448n) === 0n)) ||
+      al_truthy(xavAmirNhrDirtyP(fpm1)) ||
       pairp(al_map_get_or(fpm, 35n, null))))) {
-    return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: conditional tail jcc to " + al_str(nth(2n, ins)) + ((!(rsp === 0n)) ? (" with rsp=" + al_str(rsp)) : ((al_truthy(framed) || al_truthy(rbpSaved)) ? " with unpopped frame" : ((!((f4 & 448n) === 0n)) ? " with dirty callee-saved reg" : " with a catch record still installed"))))];
+    return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: conditional tail jcc to " + al_str(nth(2n, ins)) + ((!(rsp === 0n)) ? (" with rsp=" + al_str(rsp)) : ((al_truthy(framed) || al_truthy(rbpSaved)) ? " with unpopped frame" : (((!((f4 & 448n) === 0n)) || al_truthy(xavAmirNhrDirtyP(fpm1))) ? " with dirty callee-saved reg" : " with a catch record still installed"))))];
   } else if ((op === 21n)) {
     if ((!(rsp === 0n))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with non-zero rsp=" + al_str(rsp))];
     } else if ((al_truthy(framed) || al_truthy(rbpSaved))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with unpopped frame")];
-    } else if ((!((f4 & 448n) === 0n))) {
+    } else if (((!((f4 & 448n) === 0n)) || al_truthy(xavAmirNhrDirtyP(fpm1)))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with unrestored callee-saved reg")];
     } else if (pairp(al_map_get_or(fpm, 35n, null))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with a catch record still installed")];
@@ -905,6 +1000,8 @@ function xavAmirStepCtl(ins: readonly unknown[], prevIns: unknown, prevVk: bigin
     const tgt = nth(1n, ins);
     if ((al_equal(tgt, "rt_unwind_return") && (!(al_equal(xavAmirDeliverErr(st, 1n), ""))))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirDeliverErr(st, 1n))];
+    } else if ((al_truthy(xavTrapLabelP(tgt)) && al_truthy(xavAmirNhrUnsavedDeclP(fpm)))) {
+      return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: trap jump " + al_str(tgt) + " before declared r12/r13 save")];
     } else if (al_truthy(xavAmirLlblRegP(fpm, xavAmirTrampTargetReg(tgt)))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": forbidden indirect transfer through " + tgt + " to local code label in " + xavRegName(xavAmirTrampTargetReg(tgt)))];
     } else if ((l2b.has(xavLblKey(tgt)) || al_truthy(xavTrapLabelP(tgt)))) {
@@ -913,7 +1010,7 @@ function xavAmirStepCtl(ins: readonly unknown[], prevIns: unknown, prevVk: bigin
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with rsp=" + al_str(rsp))];
     } else if ((al_truthy(framed) || al_truthy(rbpSaved))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with unpopped frame")];
-    } else if ((!((f4 & 448n) === 0n))) {
+    } else if (((!((f4 & 448n) === 0n)) || al_truthy(xavAmirNhrDirtyP(fpm1)))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with dirty callee-saved reg")];
     } else if (pairp(al_map_get_or(fpm, 35n, null))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with a catch record still installed")];
@@ -929,7 +1026,7 @@ function xavAmirStepCtl(ins: readonly unknown[], prevIns: unknown, prevVk: bigin
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with rsp=" + al_str(rsp))];
     } else if ((al_truthy(framed) || al_truthy(rbpSaved))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with unpopped frame")];
-    } else if ((!((f4 & 448n) === 0n))) {
+    } else if (((!((f4 & 448n) === 0n)) || al_truthy(xavAmirNhrDirtyP(fpm1)))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with dirty callee-saved reg")];
     } else if (pairp(al_map_get_or(fpm, 35n, null))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with a catch record still installed")];
@@ -2421,7 +2518,13 @@ export function xavVerifyAirFormRt(form: unknown, rtTbls: readonly unknown[]): u
           const fnEntries = xavAmirCollectEntries(mirFns, new Map());
           const codeLbls = xavAmirCollectCodeLbls(mirFns, new Map());
           const dupErr = xavAmirDupLblErr(mirFns);
-          const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, rtTbls, codeLbls, 0n, 0n)));
+          const mirNhr = (
+            ((mirFns === null) || (!(dupErr === null)))
+              ? new Map()
+              : xavAmirComputeNhrSet(mirFns, nth(0n, rtTbls))
+          );
+          const rtTblsNhr = append(rtTbls, [mirNhr]);
+          const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, rtTblsNhr, codeLbls, 0n, 0n)));
           if ((okM === null)) {
             return [null, ("[" + al_str(mode) + " MIR] " + msgM), al_wrap((nfH + nfL)), mFns, mInsts];
           } else {
