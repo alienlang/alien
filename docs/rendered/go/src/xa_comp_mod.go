@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1113 fns, 0 structs | 124 effectful]
+// [Alien pure view (go) | 1112 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -5193,9 +5193,9 @@ func xaXaoOptHooksA64(localSet any, force any) any {
 // !caps: (!jit !io !try)
 func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any, xmeP any) any {
 	ifm := xaXifPickItemMetas(ifitems, nil)
-	uforms := func() any { if alTruthy(xmeP) { return alHead(xaModXaoPrivmeta(forms0)) }; return forms0 }()
-	mforms := xaExpandProgramIf(uforms, ifm)
-	privmap := xaModUnitPrivmap(forms0, ifm, xmeP)
+	unit := func() any { if alTruthy(xmeP) { return xaModXaoPrivmeta(forms0) }; return alCons(forms0, nil) }()
+	mforms := xaExpandProgramIf(alHead(unit), ifm)
+	privmap := xaModUnitPrivmap(alHead(unit), ifm, alTail(unit))
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
@@ -5607,9 +5607,9 @@ func xaAirXaoX64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cm
 // !caps: (!jit !io !try)
 func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any, xmeP any) any {
 	ifm := xaXifPickItemMetas(ifitems, nil)
-	uforms := func() any { if alTruthy(xmeP) { return alHead(xaModXaoPrivmeta(forms0)) }; return forms0 }()
-	mforms := xaExpandProgramIf(uforms, ifm)
-	privmap := xaModUnitPrivmap(forms0, ifm, xmeP)
+	unit := func() any { if alTruthy(xmeP) { return xaModXaoPrivmeta(forms0) }; return alCons(forms0, nil) }()
+	mforms := xaExpandProgramIf(alHead(unit), ifm)
+	privmap := xaModUnitPrivmap(alHead(unit), ifm, alTail(unit))
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
@@ -12898,19 +12898,6 @@ func xaXaoExpandUnitCore(unitForms any, preludeItems any, unitIdxStr any) any {
 // !caps: !jit
 func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
 	return nth(0, xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr))
-}
-
-// Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
-// wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
-// a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
-// !caps: !jit
-func xaXaoExpandUnitXme(unitForms any, preludeItems any, unitIdxStr any) any {
-	res := xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr)
-	hdr := alCat(";; xao-xme-meta: ", alCat(xaStdFormatSexp([]any{nth(1, res), nth(2, res)}), "\n"))
-	pmf := xaModPrivmetaSrc(nth(3, res))
-	out := func() any { if (pmf == nil) { return nth(0, res) }; return xaAppendFast(nth(0, res), []any{pmf}) }()
-	body := func() any { if (out == nil) { return "" }; return xaFmtSrcProgLoop(out, nil, xaStdLparen(), xaStdRparen()) }()
-	return alCat(hdr, body)
 }
 
 // Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
@@ -23711,6 +23698,7 @@ func xaExpandModulePrivateMacrosSource(forms0 any) any {
 				xaMpmDefNames(body, nil),
 				xaMpmDefNames(ebody, nil),
 			)
+			_sv := func() any { if (alTruthy(xaEsqLoop(ebody, map[any]any{})) || alTruthy(xaEsqLoop(ref, map[any]any{}))) { return xaMpmReject("macro expansion shares a vector literal") }; return true }()
 			out := alCons(alSym("module"), alCons(mname, xaAppendFast(hdrs, ebody)))
 			txt := xaMpmUnwrap(
 				"format",

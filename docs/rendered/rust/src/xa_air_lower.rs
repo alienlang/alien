@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 931 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 934 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -759,15 +759,6 @@ pub fn xa_air_l_intern_data(pfx: Val, kind: Val, key: Val, payload: Val, st: Val
     }
 }
 
-/// Allocate a fresh deterministic module data label without string-key deduplication (for huge literal tables).
-pub fn xa_air_l_alloc_data(pfx: Val, kind: Val, payload: Val, st: Val) -> Val {
-    let did = xa_air_l_st_dataid(st);
-    let lbl = concat(pfx, number_to_string(did));
-    let ndata = cons(vec![lbl, kind, payload], xa_air_l_st_datarev(st));
-    let st1 = xa_air_l_st_set_data(st, xa_air_l_st_datatbl(st), ndata, al_wrap((did + 1)));
-    cons(lbl, st1)
-}
-
 /// Push vector elements `i..n-1` onto the bounded-size traversal stack `stk` tail-recursively.
 pub fn xa_air_l_small_vec_push(v: Val, i: Val, n: Val, stk: Val) -> Val {
     if (i >= n) {
@@ -1048,30 +1039,27 @@ pub fn xa_air_l_materialize_vec_lits(x: Val) -> Val {
     }
 }
 
-/// Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
-/// formatting on giant literal tables) and emit an `h.const` referencing its label. No `(kind pair)` fact is
-/// attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven
-/// dead would then be bounds-checked against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
-pub fn xa_air_l_emit_pair_data(p0: Val, st: Val) -> Val {
+/// Emit a quoted cons-list constant keyed by source datum identity `src` (distinct source literals never alias under
+/// `eq`, while copies sharing one source datum share its label). No `(kind pair)` fact is attached: speculative tag-5
+/// header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven dead would then be bounds-checked
+/// against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
+pub fn xa_air_l_emit_pair_data_src(src: Val, p0: Val, st: Val) -> Val {
     let p = xa_air_l_materialize_vec_lits(p0);
-    let dr = if al_truthy(&(xa_air_l_small_sexp_p(p, None, 128))) {
-        xa_air_l_intern_data("pair_", "pair", concat("P:", xa_std_format_sexp(p)), p, st)
-    } else {
-        xa_air_l_alloc_data("pair_", "pair", p, st)
-    };
+    let dr = xa_air_l_ident_data("pair_", "pair", src, p, st);
     xa_air_l_emit1("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], tail(dr))
 }
 
-/// Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
-/// referencing its label with `(kind vec)` fact.
-pub fn xa_air_l_emit_vec_data(v0: Val, st: Val) -> Val {
+/// Emit a constant vector literal keyed by source datum identity `src` (distinct source literals never alias under
+/// `eq`, while copies sharing one source datum share its label) with `(kind vec)` fact.
+pub fn xa_air_l_emit_vec_data_src(src: Val, v0: Val, st: Val) -> Val {
     let v = xa_air_l_materialize_vec_lits(v0);
-    let dr = if al_truthy(&(xa_air_l_small_sexp_p(v, None, 128))) {
-        xa_air_l_intern_data("vec_", "vec", concat("V:", xa_std_format_sexp(v)), v, st)
-    } else {
-        xa_air_l_alloc_data("vec_", "vec", v, st)
-    };
+    let dr = xa_air_l_ident_data("vec_", "vec", src, v, st);
     xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "vec"]], tail(dr))
+}
+
+/// Emit a constant vector literal keyed by `v0`'s own object identity.
+pub fn xa_air_l_emit_vec_data(v0: Val, st: Val) -> Val {
+    xa_air_l_emit_vec_data_src(v0, v0, st)
 }
 
 /// Emit an `h.const` producing an immediate symbol value.
@@ -2692,14 +2680,14 @@ pub fn xa_air_l_quote_eval(qval: Val, st: Val) -> Val {
     } else if symbolp(qval) {
         xa_air_l_emit_sym(symbol_to_string(qval), st)
     } else if vecp(qval) {
-        xa_air_l_emit_vec_data(qval, st)
+        xa_air_l_emit_vec_data_src(qval, qval, st)
     } else if pairp(qval) {
         if (al_truthy(&(xa_air_proper_list_p(qval))) &&
             symbolp(head(qval)) &&
             al_truthy(&(xa_air_l_sym_eq(head(qval), "__xa_vec_lit")))) {
-            xa_air_l_emit_vec_data(xa_air_list_to_vec(tail(qval)), st)
+            xa_air_l_emit_vec_data_src(qval, xa_air_list_to_vec(tail(qval)), st)
         } else {
-            xa_air_l_emit_pair_data(qval, st)
+            xa_air_l_emit_pair_data_src(qval, qval, st)
         }
     } else {
         xa_air_l_emit_nil(st)
@@ -7520,8 +7508,7 @@ pub fn xa_air_l_wide_call_form(fexpr: Val, args: Val) -> Val {
     vec![string_to_symbol("__xa_b_apply"), fexpr, cons(string_to_symbol("__xa_b_list"), args)]
 }
 
-/// Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
-/// control flow, regions, raw structs, `while`/`setq`) and function/builtin/tail-apply calls.
+/// Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
 pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
     if (!al_truthy(&(xa_air_proper_list_p(expr)))) {
         xa_air_l_cont(vec![sym("err"), "air-lower: improper list in call"], kstk, st)
@@ -7539,316 +7526,337 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
             let argc = xa_list_len(args);
             let fn_sigs = xa_air_l_st_fnsigs(st);
             let c0 = (if (hn.len() > 0) { al_at(hn, 0) } else { 0 });
-            if (!al_truthy(&(xa_air_l_special_c0_p(c0)))) {
-                xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
-            } else if (hn == "quote") {
-                if (!(argc == 1)) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: quote expects 1 arg"], kstk, st)
-                } else {
-                    let qr = xa_air_l_quote_eval(head(args), st);
-                    xa_air_l_return(vec![sym("ok"), head(qr)], in_tail, want_mv, kstk, tail(qr))
-                }
-            } else if ((c0 == 95) && (hn == "__xa_vec_lit")) {
-                let r = xa_air_l_emit_vec_data(xa_air_list_to_vec(args), st);
-                xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-            } else if ((c0 == 95) && (hn == "__xa_ffi_cb")) {
-                xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st)
-            } else if ((c0 == 95) && (hn == "__xa_uniq")) {
-                if (argc < 2) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
-                } else if (al_truthy(&(in_tail)) || (!(want_mv == 1)) || (!stringp(head(args)))) {
-                    xa_air_l_eval(nth(1, args), env, in_tail, want_mv, kstk, st)
-                } else {
-                    xa_air_l_eval(nth(1, args), env, None, 1, cons(vec![sym("uniq-mark"), head(args)], kstk), st)
-                }
-            } else if (hn == "lambda") {
-                if (argc < 2) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: lambda requires params and body"], kstk, st)
-                } else {
-                    let lr = xa_air_l_lower_lambda(head(args), tail(args), env, st);
-                    if al_truthy(&(xa_air_err_p(head(lr)))) {
-                        xa_air_l_cont(vec![sym("err"), tail(head(lr))], kstk, tail(lr))
-                    } else {
-                        xa_air_l_return(vec![sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
-                    }
-                }
-            } else if ((c0 == 95) && (hn == "__xa_while")) {
-                if (argc < 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_while requires condition"], kstk, st)
-                } else {
-                    let brh = xa_air_l_fresh_blk("wh_", st);
-                    let hdr_b = head(brh);
-                    let brb = xa_air_l_fresh_blk("wb_", tail(brh));
-                    let body_b = head(brb);
-                    let brx = xa_air_l_fresh_blk("wx_", tail(brb));
-                    let exit_b = head(brx);
-                    let st1 = tail(brx);
-                    let __th_1 = st1;
-                    let __th_2 = xa_air_l_close_blk(xa_air_l_jump_term(hdr_b, None, st1), __th_1);
-                    let __th_3 = xa_air_l_open_blk_mut(hdr_b, None, vec!["loop-header"], __th_2);
-                    xa_air_l_eval_cond(head(args), env, body_b, exit_b, true, true, cons(vec![sym("while-after-cond"), body_b, exit_b, tail(args), env, in_tail, want_mv, hdr_b], kstk), __th_3)
-                }
-            } else if ((c0 == 95) && (hn == "__xa_setq")) {
-                if (!((argc == 2) && symbolp(head(args)))) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_setq requires var and expr"], kstk, st)
-                } else {
-                    let nm = symbol_to_string(head(args));
-                    let vh = xa_sb_get_val(nm, env);
-                    if (!(pairp(vh) && al_eq(head(vh), sym("mut")))) {
-                        xa_air_l_cont(vec![sym("err"), concat("air-lower: __xa_setq on non-mutable or unbound var ", nm)], kstk, st)
-                    } else {
-                        xa_air_l_eval(nth(1, args), env, None, 1, cons(vec![sym("setq-val"), nth(1, vh), in_tail, want_mv], kstk), st)
-                    }
-                }
-            } else if ((c0 == 95) && (hn == "__xa_raw_f64_struct")) {
-                if (argc < 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_f64_struct expects tag"], kstk, st)
-                } else {
-                    xa_air_l_eval_args(tail(args), env, sym("raw-f64-struct"), vec![head(args), in_tail, want_mv], kstk, st)
-                }
-            } else if ((c0 == 95) && (hn == "__xa_raw_i64_struct")) {
-                if (argc < 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_i64_struct expects tag"], kstk, st)
-                } else {
-                    xa_air_l_eval_args(tail(args), env, sym("raw-i64-struct"), vec![head(args), in_tail, want_mv], kstk, st)
-                }
-            } else if ((c0 == 95) && (hn == "__xa_raw_f64_ref")) {
-                if (!(argc == 2)) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_f64_ref expects 2 args"], kstk, st)
-                } else {
-                    let idx_e = nth(1, args);
-                    let ci = (if (numberp(idx_e) && (idx_e >= 1) && (idx_e <= 6)) { idx_e } else { None });
-                    let knf = (if ci.is_none() { None } else { xa_air_l_known_raw_struct_nf(120, head(args), env, st) });
-                    let eval_list = (if ci.is_none() { args } else { vec![head(args)] });
-                    xa_air_l_eval_args(eval_list, env, sym("raw-f64-ref"), vec![ci, in_tail, want_mv, (numberp(knf) && (ci <= knf))], kstk, st)
-                }
-            } else if ((c0 == 95) && (hn == "__xa_raw_i64_ref")) {
-                if (!(argc == 2)) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"], kstk, st)
-                } else {
-                    let idx_e = nth(1, args);
-                    let ci = (if (numberp(idx_e) && (idx_e >= 1) && (idx_e <= 6)) { idx_e } else { None });
-                    let knf = (if ci.is_none() { None } else { xa_air_l_known_raw_struct_nf(152, head(args), env, st) });
-                    let eval_list = (if ci.is_none() { args } else { vec![head(args)] });
-                    xa_air_l_eval_args(eval_list, env, sym("raw-i64-ref"), vec![ci, in_tail, want_mv, (numberp(knf) && (ci <= knf))], kstk, st)
-                }
-            } else if ((c0 == 95) && (hn == "__xa_lam_ret")) {
-                let nr = xa_air_l_emit_nil(st);
-                xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
-            } else if ((c0 == 95) && (hn == "__xa_plain_vec_p")) {
-                if (!(argc == 1)) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st)
-                } else {
-                    xa_air_l_eval(nth(0, args), env, None, 1, cons(vec![sym("plain-vec-p"), in_tail, want_mv], kstk), st)
-                }
-            } else if ((c0 == 95) && ((hn == "__xa_raw_f64_struct_p") || (hn == "__xa_raw_i64_struct_p"))) {
-                let sub = (if (hn == "__xa_raw_f64_struct_p") { 120 } else { 152 });
-                if (!(argc == 3)) {
-                    xa_air_l_cont(vec![sym("err"), concat("air-lower: ", concat(hn, " expects 3 args"))], kstk, st)
-                } else {
-                    let nf = nth(1, args);
-                    let tag_sym = xa_air_l_unwrap_tag_sym(nth(2, args));
-                    if ((!numberp(nf)) || f64p(nf) || (nf < 0) || (!(al_truthy(&(xa_air_l_fixnum_fits((nf + 1))))))) {
-                        xa_air_l_cont(vec![sym("err"), concat("air-lower: ", concat(hn, " expects valid field count"))], kstk, st)
-                    } else if (!symbolp(tag_sym)) {
-                        xa_air_l_cont(vec![sym("err"), concat("air-lower: ", concat(hn, " expects quoted symbol tag"))], kstk, st)
-                    } else {
-                        xa_air_l_eval(nth(0, args), env, None, 1, cons(vec![sym("raw-struct-p"), sub, nf, tag_sym, in_tail, want_mv], kstk), st)
-                    }
-                }
-            } else if (hn == "->>") {
-                if (argc < 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: ->> requires at least 1 argument"], kstk, st)
-                } else {
-                    let vr = xa_air_l_validate_thread_steps(tail(args));
-                    if al_truthy(&(xa_air_err_p(vr))) {
-                        xa_air_l_cont(vec![sym("err"), tail(vr)], kstk, st)
-                    } else if tail(args).is_none() {
-                        xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
-                    } else {
-                        xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("thread-step"), tail(args), env, in_tail, want_mv], kstk), st)
-                    }
-                }
-            } else if (hn == "progn") {
-                xa_air_l_eval_seq(args, env, in_tail, want_mv, kstk, st)
-            } else if (hn == "let") {
-                if (argc < 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: let requires bindings"], kstk, st)
-                } else if (!al_truthy(&(xa_air_proper_list_p(head(args))))) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: let bindings must be proper list"], kstk, st)
-                } else {
-                    let cr = xa_air_l_check_let_binds(head(args), HashMap::new());
-                    if al_truthy(&(xa_air_err_p(cr))) {
-                        xa_air_l_cont(vec![sym("err"), tail(cr)], kstk, st)
-                    } else if head(args).is_none() {
-                        xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
-                    } else {
-                        let b0 = xa_air_l_let_bind_name(head(head(args)));
-                        xa_air_l_eval(nth(1, b0), env, None, 1, cons(
-                            vec![sym("let-rhs"), head(b0), tail(head(args)), None, tail(args), env, in_tail, want_mv],
-                            kstk
-                        ), st)
-                    }
-                }
-            } else if (hn == "let*") {
-                if (argc < 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: let* requires bindings"], kstk, st)
-                } else if (!al_truthy(&(xa_air_proper_list_p(head(args))))) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: let* bindings must be proper list"], kstk, st)
-                } else if head(args).is_none() {
-                    xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
-                } else {
-                    let b0 = xa_air_l_let_bind_name(head(head(args)));
-                    if b0.is_none() {
-                        xa_air_l_cont(vec![sym("err"), "air-lower: malformed let* binding"], kstk, st)
-                    } else {
-                        let k1 = if xa_air_l_st_setqnames(st).is_none() {
-                            kstk
-                        } else {
-                            cons(vec![sym("restore-mkeys"), xa_air_l_st_mutkeys(st)], kstk)
-                        };
-                        xa_air_l_eval(nth(1, b0), env, None, 1, cons(vec![sym("letstar-rhs"), head(b0), tail(head(args)), tail(args), env, in_tail, want_mv], k1), st)
-                    }
-                }
-            } else if (hn == "if") {
-                if ((argc < 2) || (argc > 3)) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: if expects 2 or 3 arguments"], kstk, st)
-                } else {
-                    let tst = nth(0, args);
-                    let thn = nth(1, args);
-                    let els = (if (argc == 3) { nth(2, args) } else { None });
-                    let brt = xa_air_l_fresh_blk("thn_", st);
-                    let thn_b = head(brt);
-                    let bre = xa_air_l_fresh_blk("els_", tail(brt));
-                    let els_b = head(bre);
-                    let st1 = tail(bre);
-                    xa_air_l_eval_cond(tst, env, thn_b, els_b, true, true, cons(vec![sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv], kstk), st1)
-                }
-            } else if (hn == "cond") {
-                if args.is_none() {
-                    let nr = xa_air_l_emit_nil(st);
-                    xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
-                } else {
-                    let brj = xa_air_l_fresh_blk("cdj_", st);
-                    let jblk = head(brj);
-                    let st1 = tail(brj);
-                    xa_air_l_step_cond_clause(args, env, in_tail, want_mv, jblk, 0, kstk, st1)
-                }
-            } else if (hn == "case") {
-                if (argc < 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: case expects subject"], kstk, st)
-                } else {
-                    xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("case-subj"), tail(args), env, in_tail, want_mv], kstk), st)
-                }
-            } else if (hn == "and") {
-                if args.is_none() {
-                    let tr = xa_air_l_emit_t(st);
-                    xa_air_l_return(vec![sym("ok"), head(tr)], in_tail, want_mv, kstk, tail(tr))
-                } else if tail(args).is_none() {
-                    xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
-                } else {
-                    let brj = xa_air_l_fresh_blk("anj_", st);
-                    let jblk = head(brj);
-                    let st1 = tail(brj);
-                    xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("and-next"), tail(args), env, in_tail, want_mv, jblk, 0], kstk), st1)
-                }
-            } else if (hn == "or") {
-                if args.is_none() {
-                    let nr = xa_air_l_emit_nil(st);
-                    xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
-                } else if tail(args).is_none() {
-                    xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
-                } else {
-                    let brj = xa_air_l_fresh_blk("orj_", st);
-                    let jblk = head(brj);
-                    let st1 = tail(brj);
-                    xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("or-next"), tail(args), env, in_tail, want_mv, jblk, 0], kstk), st1)
-                }
-            } else if (hn == "values") {
-                if (argc > 8) {
-                    xa_air_l_cont(vec![sym("err"), "values: more than 8 return values not supported"], kstk, st)
-                } else {
-                    xa_air_l_eval_args(args, env, sym("values"), vec![in_tail, want_mv], kstk, st)
-                }
-            } else if ((hn == "mv-let") || (hn == "bind")) {
-                if ((argc < 2) || (!al_truthy(&(xa_air_proper_list_p(head(args)))))) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: mv-let requires var list and producer"], kstk, st)
-                } else {
-                    let vars = head(args);
-                    let vr = xa_air_l_check_mv_vars(vars, HashMap::new());
-                    if al_truthy(&(xa_air_err_p(vr))) {
-                        xa_air_l_cont(vec![sym("err"), tail(vr)], kstk, st)
-                    } else {
-                        let nv = xa_list_len(vars);
-                        let prod = nth(1, args);
-                        let body = tail(tail(args));
-                        xa_air_l_eval(prod, env, None, (if (nv > 8) { 8 } else { (if (nv > 0) { nv } else { 1 }) }), cons(vec![sym("mvlet-prod"), vars, nv, body, env, in_tail, want_mv], kstk), st)
-                    }
-                }
-            } else if (hn == "with-arena") {
-                if args.is_none() {
-                    let nr = xa_air_l_emit_nil(st);
-                    xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
-                } else {
-                    let old_ad = xa_air_l_st_adepth(st);
-                    let st1 = xa_air_l_emit_0("h.arena.enter", None, st);
-                    let st2 = xa_air_l_st_set_adepth(st1, al_wrap((old_ad + 1)));
-                    let bmv = if al_truthy(&(in_tail)) {
-                        xa_air_l_retcnt_capacity(xa_air_l_st_retcnt(st2))
-                    } else {
-                        want_mv
-                    };
-                    xa_air_l_eval_seq(args, env, None, bmv, cons(vec![sym("arena-end"), old_ad, in_tail, want_mv], kstk), st2)
-                }
-            } else if (hn == "catch-return") {
-                if args.is_none() {
-                    let nr = xa_air_l_emit_nil(st);
-                    xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
-                } else {
-                    let bmv = (if al_truthy(&(in_tail)) { xa_air_l_retcnt_capacity(xa_air_l_st_retcnt(st)) } else { want_mv });
-                    if (bmv > 8) {
-                        xa_air_l_cont(vec![sym("err"), "air-lower: catch-return exceeds max 8 values"], kstk, st)
-                    } else {
-                        let brh = xa_air_l_fresh_blk("ch_", st);
-                        let hblk = head(brh);
-                        let brj = xa_air_l_fresh_blk("cj_", tail(brh));
-                        let jblk = head(brj);
-                        let st1 = tail(brj);
-                        let old_cs = xa_air_l_st_cstack(st1);
-                        let cur_ad = xa_air_l_st_adepth(st1);
-                        let catch_mkeys = xa_air_l_st_mutkeys(st1);
-                        let pre_mvals = xa_air_l_st_mutvals(st1);
-                        let st2 = xa_air_l_emit_0("h.catch.enter", vec![vec![sym("blk-ref"), hblk, None]], st1);
-                        let handler = (if (bmv > 1) { hblk } else { None });
-                        let st3 = xa_air_l_st_set_cstack(st2, cons(vec![jblk, cur_ad, bmv, catch_mkeys, handler], old_cs));
-                        xa_air_l_eval_seq(args, env, None, bmv, cons(
-                            vec![sym("catch-end"), hblk, jblk, bmv, old_cs, in_tail, want_mv, catch_mkeys, pre_mvals],
-                            kstk
-                        ), st3)
-                    }
-                }
-            } else if (hn == "return-val") {
-                let cs = xa_air_l_st_cstack(st);
-                if (argc > 1) {
-                    xa_air_l_cont(vec![sym("err"), "air-lower: return-val expects at most 1 arg"], kstk, st)
-                } else if args.is_none() {
-                    let nr = xa_air_l_emit_nil(st);
-                    xa_air_l_cont(vec![sym("ok"), head(nr)], cons(vec![sym("ret-val-done")], kstk), tail(nr))
-                } else if (!cs.is_none()) {
-                    let cmv = nth(2, head(cs));
-                    xa_air_l_eval(head(args), env, None, cmv, cons(vec![sym("ret-val-done")], kstk), st)
-                } else {
-                    let rmv = xa_air_l_retcnt_capacity(xa_air_l_infer_expr_retcnt(head(args), env, cons(fn_sigs, true)));
-                    if (rmv > 8) {
-                        xa_air_l_cont(vec![sym("err"), "air-lower: return-val exceeds max 8 return values"], kstk, st)
-                    } else {
-                        xa_air_l_eval(head(args), env, None, rmv, cons(vec![sym("ret-val-done")], kstk), st)
-                    }
-                }
+            if al_truthy(&(xa_air_l_special_c0_p(c0))) {
+                xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_tail, want_mv, kstk, st)
             } else {
                 xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
             }
         }
+    }
+}
+
+/// Lower literals, lambdas and internal forms before dispatching surface control forms.
+pub fn xa_air_l_eval_call_literal(expr: Val, hd: Val, hn: Val, argc: Val, c0: Val, args: Val, env: Val, fn_sigs: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
+    if (hn == "quote") {
+        if (!(argc == 1)) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: quote expects 1 arg"], kstk, st)
+        } else {
+            let qr = xa_air_l_quote_eval(head(args), st);
+            xa_air_l_return(vec![sym("ok"), head(qr)], in_tail, want_mv, kstk, tail(qr))
+        }
+    } else if ((c0 == 95) && (hn == "__xa_vec_lit")) {
+        let r = xa_air_l_emit_vec_data_src(expr, xa_air_list_to_vec(args), st);
+        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+    } else if ((c0 == 95) && (hn == "__xa_ffi_cb")) {
+        xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st)
+    } else if ((c0 == 95) && (hn == "__xa_uniq")) {
+        if (argc < 2) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
+        } else if (al_truthy(&(in_tail)) || (!(want_mv == 1)) || (!stringp(head(args)))) {
+            xa_air_l_eval(nth(1, args), env, in_tail, want_mv, kstk, st)
+        } else {
+            xa_air_l_eval(nth(1, args), env, None, 1, cons(vec![sym("uniq-mark"), head(args)], kstk), st)
+        }
+    } else if (hn == "lambda") {
+        if (argc < 2) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: lambda requires params and body"], kstk, st)
+        } else {
+            let lr = xa_air_l_lower_lambda(head(args), tail(args), env, st);
+            if al_truthy(&(xa_air_err_p(head(lr)))) {
+                xa_air_l_cont(vec![sym("err"), tail(head(lr))], kstk, tail(lr))
+            } else {
+                xa_air_l_return(vec![sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
+            }
+        }
+    } else if ((c0 == 95) && (hn == "__xa_while")) {
+        if (argc < 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: __xa_while requires condition"], kstk, st)
+        } else {
+            let brh = xa_air_l_fresh_blk("wh_", st);
+            let hdr_b = head(brh);
+            let brb = xa_air_l_fresh_blk("wb_", tail(brh));
+            let body_b = head(brb);
+            let brx = xa_air_l_fresh_blk("wx_", tail(brb));
+            let exit_b = head(brx);
+            let st1 = tail(brx);
+            let __th_1 = st1;
+            let __th_2 = xa_air_l_close_blk(xa_air_l_jump_term(hdr_b, None, st1), __th_1);
+            let __th_3 = xa_air_l_open_blk_mut(hdr_b, None, vec!["loop-header"], __th_2);
+            xa_air_l_eval_cond(head(args), env, body_b, exit_b, true, true, cons(vec![sym("while-after-cond"), body_b, exit_b, tail(args), env, in_tail, want_mv, hdr_b], kstk), __th_3)
+        }
+    } else if ((c0 == 95) && (hn == "__xa_setq")) {
+        if (!((argc == 2) && symbolp(head(args)))) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: __xa_setq requires var and expr"], kstk, st)
+        } else {
+            let nm = symbol_to_string(head(args));
+            let vh = xa_sb_get_val(nm, env);
+            if (!(pairp(vh) && al_eq(head(vh), sym("mut")))) {
+                xa_air_l_cont(vec![sym("err"), concat("air-lower: __xa_setq on non-mutable or unbound var ", nm)], kstk, st)
+            } else {
+                xa_air_l_eval(nth(1, args), env, None, 1, cons(vec![sym("setq-val"), nth(1, vh), in_tail, want_mv], kstk), st)
+            }
+        }
+    } else if ((c0 == 95) && (hn == "__xa_raw_f64_struct")) {
+        if (argc < 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_f64_struct expects tag"], kstk, st)
+        } else {
+            xa_air_l_eval_args(tail(args), env, sym("raw-f64-struct"), vec![head(args), in_tail, want_mv], kstk, st)
+        }
+    } else if ((c0 == 95) && (hn == "__xa_raw_i64_struct")) {
+        if (argc < 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_i64_struct expects tag"], kstk, st)
+        } else {
+            xa_air_l_eval_args(tail(args), env, sym("raw-i64-struct"), vec![head(args), in_tail, want_mv], kstk, st)
+        }
+    } else if ((c0 == 95) && (hn == "__xa_raw_f64_ref")) {
+        if (!(argc == 2)) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_f64_ref expects 2 args"], kstk, st)
+        } else {
+            let idx_e = nth(1, args);
+            let ci = (if (numberp(idx_e) && (idx_e >= 1) && (idx_e <= 6)) { idx_e } else { None });
+            let knf = (if ci.is_none() { None } else { xa_air_l_known_raw_struct_nf(120, head(args), env, st) });
+            let eval_list = (if ci.is_none() { args } else { vec![head(args)] });
+            xa_air_l_eval_args(eval_list, env, sym("raw-f64-ref"), vec![ci, in_tail, want_mv, (numberp(knf) && (ci <= knf))], kstk, st)
+        }
+    } else if ((c0 == 95) && (hn == "__xa_raw_i64_ref")) {
+        if (!(argc == 2)) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"], kstk, st)
+        } else {
+            let idx_e = nth(1, args);
+            let ci = (if (numberp(idx_e) && (idx_e >= 1) && (idx_e <= 6)) { idx_e } else { None });
+            let knf = (if ci.is_none() { None } else { xa_air_l_known_raw_struct_nf(152, head(args), env, st) });
+            let eval_list = (if ci.is_none() { args } else { vec![head(args)] });
+            xa_air_l_eval_args(eval_list, env, sym("raw-i64-ref"), vec![ci, in_tail, want_mv, (numberp(knf) && (ci <= knf))], kstk, st)
+        }
+    } else if ((c0 == 95) && (hn == "__xa_lam_ret")) {
+        let nr = xa_air_l_emit_nil(st);
+        xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
+    } else if ((c0 == 95) && (hn == "__xa_plain_vec_p")) {
+        if (!(argc == 1)) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st)
+        } else {
+            xa_air_l_eval(nth(0, args), env, None, 1, cons(vec![sym("plain-vec-p"), in_tail, want_mv], kstk), st)
+        }
+    } else if ((c0 == 95) && ((hn == "__xa_raw_f64_struct_p") || (hn == "__xa_raw_i64_struct_p"))) {
+        let sub = (if (hn == "__xa_raw_f64_struct_p") { 120 } else { 152 });
+        if (!(argc == 3)) {
+            xa_air_l_cont(vec![sym("err"), concat("air-lower: ", concat(hn, " expects 3 args"))], kstk, st)
+        } else {
+            let nf = nth(1, args);
+            let tag_sym = xa_air_l_unwrap_tag_sym(nth(2, args));
+            if ((!numberp(nf)) || f64p(nf) || (nf < 0) || (!(al_truthy(&(xa_air_l_fixnum_fits((nf + 1))))))) {
+                xa_air_l_cont(vec![sym("err"), concat("air-lower: ", concat(hn, " expects valid field count"))], kstk, st)
+            } else if (!symbolp(tag_sym)) {
+                xa_air_l_cont(vec![sym("err"), concat("air-lower: ", concat(hn, " expects quoted symbol tag"))], kstk, st)
+            } else {
+                xa_air_l_eval(nth(0, args), env, None, 1, cons(vec![sym("raw-struct-p"), sub, nf, tag_sym, in_tail, want_mv], kstk), st)
+            }
+        }
+    } else {
+        xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
+    }
+}
+
+/// Lower lexical bindings, branches, sequencing and multiple-value forms.
+pub fn xa_air_l_eval_call_control(hd: Val, hn: Val, argc: Val, args: Val, env: Val, fn_sigs: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
+    if (hn == "->>") {
+        if (argc < 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: ->> requires at least 1 argument"], kstk, st)
+        } else {
+            let vr = xa_air_l_validate_thread_steps(tail(args));
+            if al_truthy(&(xa_air_err_p(vr))) {
+                xa_air_l_cont(vec![sym("err"), tail(vr)], kstk, st)
+            } else if tail(args).is_none() {
+                xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
+            } else {
+                xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("thread-step"), tail(args), env, in_tail, want_mv], kstk), st)
+            }
+        }
+    } else if (hn == "progn") {
+        xa_air_l_eval_seq(args, env, in_tail, want_mv, kstk, st)
+    } else if (hn == "let") {
+        if (argc < 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: let requires bindings"], kstk, st)
+        } else if (!al_truthy(&(xa_air_proper_list_p(head(args))))) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: let bindings must be proper list"], kstk, st)
+        } else {
+            let cr = xa_air_l_check_let_binds(head(args), HashMap::new());
+            if al_truthy(&(xa_air_err_p(cr))) {
+                xa_air_l_cont(vec![sym("err"), tail(cr)], kstk, st)
+            } else if head(args).is_none() {
+                xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
+            } else {
+                let b0 = xa_air_l_let_bind_name(head(head(args)));
+                xa_air_l_eval(nth(1, b0), env, None, 1, cons(
+                    vec![sym("let-rhs"), head(b0), tail(head(args)), None, tail(args), env, in_tail, want_mv],
+                    kstk
+                ), st)
+            }
+        }
+    } else if (hn == "let*") {
+        if (argc < 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: let* requires bindings"], kstk, st)
+        } else if (!al_truthy(&(xa_air_proper_list_p(head(args))))) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: let* bindings must be proper list"], kstk, st)
+        } else if head(args).is_none() {
+            xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
+        } else {
+            let b0 = xa_air_l_let_bind_name(head(head(args)));
+            if b0.is_none() {
+                xa_air_l_cont(vec![sym("err"), "air-lower: malformed let* binding"], kstk, st)
+            } else {
+                let k1 = if xa_air_l_st_setqnames(st).is_none() {
+                    kstk
+                } else {
+                    cons(vec![sym("restore-mkeys"), xa_air_l_st_mutkeys(st)], kstk)
+                };
+                xa_air_l_eval(nth(1, b0), env, None, 1, cons(vec![sym("letstar-rhs"), head(b0), tail(head(args)), tail(args), env, in_tail, want_mv], k1), st)
+            }
+        }
+    } else if (hn == "if") {
+        if ((argc < 2) || (argc > 3)) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: if expects 2 or 3 arguments"], kstk, st)
+        } else {
+            let tst = nth(0, args);
+            let thn = nth(1, args);
+            let els = (if (argc == 3) { nth(2, args) } else { None });
+            let brt = xa_air_l_fresh_blk("thn_", st);
+            let thn_b = head(brt);
+            let bre = xa_air_l_fresh_blk("els_", tail(brt));
+            let els_b = head(bre);
+            let st1 = tail(bre);
+            xa_air_l_eval_cond(tst, env, thn_b, els_b, true, true, cons(vec![sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv], kstk), st1)
+        }
+    } else if (hn == "cond") {
+        if args.is_none() {
+            let nr = xa_air_l_emit_nil(st);
+            xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
+        } else {
+            let brj = xa_air_l_fresh_blk("cdj_", st);
+            let jblk = head(brj);
+            let st1 = tail(brj);
+            xa_air_l_step_cond_clause(args, env, in_tail, want_mv, jblk, 0, kstk, st1)
+        }
+    } else if (hn == "case") {
+        if (argc < 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: case expects subject"], kstk, st)
+        } else {
+            xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("case-subj"), tail(args), env, in_tail, want_mv], kstk), st)
+        }
+    } else if (hn == "and") {
+        if args.is_none() {
+            let tr = xa_air_l_emit_t(st);
+            xa_air_l_return(vec![sym("ok"), head(tr)], in_tail, want_mv, kstk, tail(tr))
+        } else if tail(args).is_none() {
+            xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
+        } else {
+            let brj = xa_air_l_fresh_blk("anj_", st);
+            let jblk = head(brj);
+            let st1 = tail(brj);
+            xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("and-next"), tail(args), env, in_tail, want_mv, jblk, 0], kstk), st1)
+        }
+    } else if (hn == "or") {
+        if args.is_none() {
+            let nr = xa_air_l_emit_nil(st);
+            xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
+        } else if tail(args).is_none() {
+            xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
+        } else {
+            let brj = xa_air_l_fresh_blk("orj_", st);
+            let jblk = head(brj);
+            let st1 = tail(brj);
+            xa_air_l_eval(head(args), env, None, 1, cons(vec![sym("or-next"), tail(args), env, in_tail, want_mv, jblk, 0], kstk), st1)
+        }
+    } else if (hn == "values") {
+        if (argc > 8) {
+            xa_air_l_cont(vec![sym("err"), "values: more than 8 return values not supported"], kstk, st)
+        } else {
+            xa_air_l_eval_args(args, env, sym("values"), vec![in_tail, want_mv], kstk, st)
+        }
+    } else if ((hn == "mv-let") || (hn == "bind")) {
+        if ((argc < 2) || (!al_truthy(&(xa_air_proper_list_p(head(args)))))) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: mv-let requires var list and producer"], kstk, st)
+        } else {
+            let vars = head(args);
+            let vr = xa_air_l_check_mv_vars(vars, HashMap::new());
+            if al_truthy(&(xa_air_err_p(vr))) {
+                xa_air_l_cont(vec![sym("err"), tail(vr)], kstk, st)
+            } else {
+                let nv = xa_list_len(vars);
+                let prod = nth(1, args);
+                let body = tail(tail(args));
+                xa_air_l_eval(prod, env, None, (if (nv > 8) { 8 } else { (if (nv > 0) { nv } else { 1 }) }), cons(vec![sym("mvlet-prod"), vars, nv, body, env, in_tail, want_mv], kstk), st)
+            }
+        }
+    } else {
+        xa_air_l_eval_call_region(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
+    }
+}
+
+/// Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
+pub fn xa_air_l_eval_call_region(hd: Val, hn: Val, argc: Val, args: Val, env: Val, fn_sigs: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
+    if (hn == "with-arena") {
+        if args.is_none() {
+            let nr = xa_air_l_emit_nil(st);
+            xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
+        } else {
+            let old_ad = xa_air_l_st_adepth(st);
+            let st1 = xa_air_l_emit_0("h.arena.enter", None, st);
+            let st2 = xa_air_l_st_set_adepth(st1, al_wrap((old_ad + 1)));
+            let bmv = if al_truthy(&(in_tail)) {
+                xa_air_l_retcnt_capacity(xa_air_l_st_retcnt(st2))
+            } else {
+                want_mv
+            };
+            xa_air_l_eval_seq(args, env, None, bmv, cons(vec![sym("arena-end"), old_ad, in_tail, want_mv], kstk), st2)
+        }
+    } else if (hn == "catch-return") {
+        if args.is_none() {
+            let nr = xa_air_l_emit_nil(st);
+            xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
+        } else {
+            let bmv = (if al_truthy(&(in_tail)) { xa_air_l_retcnt_capacity(xa_air_l_st_retcnt(st)) } else { want_mv });
+            if (bmv > 8) {
+                xa_air_l_cont(vec![sym("err"), "air-lower: catch-return exceeds max 8 values"], kstk, st)
+            } else {
+                let brh = xa_air_l_fresh_blk("ch_", st);
+                let hblk = head(brh);
+                let brj = xa_air_l_fresh_blk("cj_", tail(brh));
+                let jblk = head(brj);
+                let st1 = tail(brj);
+                let old_cs = xa_air_l_st_cstack(st1);
+                let cur_ad = xa_air_l_st_adepth(st1);
+                let catch_mkeys = xa_air_l_st_mutkeys(st1);
+                let pre_mvals = xa_air_l_st_mutvals(st1);
+                let st2 = xa_air_l_emit_0("h.catch.enter", vec![vec![sym("blk-ref"), hblk, None]], st1);
+                let handler = (if (bmv > 1) { hblk } else { None });
+                let st3 = xa_air_l_st_set_cstack(st2, cons(vec![jblk, cur_ad, bmv, catch_mkeys, handler], old_cs));
+                xa_air_l_eval_seq(args, env, None, bmv, cons(
+                    vec![sym("catch-end"), hblk, jblk, bmv, old_cs, in_tail, want_mv, catch_mkeys, pre_mvals],
+                    kstk
+                ), st3)
+            }
+        }
+    } else if (hn == "return-val") {
+        let cs = xa_air_l_st_cstack(st);
+        if (argc > 1) {
+            xa_air_l_cont(vec![sym("err"), "air-lower: return-val expects at most 1 arg"], kstk, st)
+        } else if args.is_none() {
+            let nr = xa_air_l_emit_nil(st);
+            xa_air_l_cont(vec![sym("ok"), head(nr)], cons(vec![sym("ret-val-done")], kstk), tail(nr))
+        } else if (!cs.is_none()) {
+            let cmv = nth(2, head(cs));
+            xa_air_l_eval(head(args), env, None, cmv, cons(vec![sym("ret-val-done")], kstk), st)
+        } else {
+            let rmv = xa_air_l_retcnt_capacity(xa_air_l_infer_expr_retcnt(head(args), env, cons(fn_sigs, true)));
+            if (rmv > 8) {
+                xa_air_l_cont(vec![sym("err"), "air-lower: return-val exceeds max 8 return values"], kstk, st)
+            } else {
+                xa_air_l_eval(head(args), env, None, rmv, cons(vec![sym("ret-val-done")], kstk), st)
+            }
+        }
+    } else {
+        xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
     }
 }
 

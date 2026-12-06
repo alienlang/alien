@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 57 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 57 effectful]
 # effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -529,7 +529,7 @@ def xac_macro_context(opts: XacOpts, compiler: str) -> Any:
 # Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 # local
 def xac_macro_key(ctx: Any, kind: str, src: str) -> str:
-    return xac_macro_digest((("alien-macro-cache-v4\n" if al_equal(kind, "prog") else "alien-macro-cache-v5\n") + kind + "\n" + tail(ctx) + "\n" + src))
+    return xac_macro_digest((("alien-macro-cache-v7\n" if al_equal(kind, "prog") else "alien-macro-cache-v5\n") + kind + "\n" + tail(ctx) + "\n" + src))
 
 # Give an entry's payload and sidecar the same basename.
 # local
@@ -727,12 +727,10 @@ def xac_macro_run_snapshot(runner: Any, entry: str, src: str) -> Any:
     else:
         return [1, "", tail(st)]
 
-# Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
-# compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
-# so a later build compiles the original source instead of reusing privacy-losing text.
+# Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 # local
 # !caps: (!fs !exec !try)
-def xac_macro_program(runner: Any, ctx: Any, path: str, src: str) -> Any:
+def xac_macro_program(runner: Any, ctx: Any, path: str, src: str, required: bool) -> Any:
     if (ctx is None):
         return xac_macro_run(runner, "xa-expand-program-source", path)
     else:
@@ -741,15 +739,22 @@ def xac_macro_program(runner: Any, ctx: Any, path: str, src: str) -> Any:
         if stringp(hit):
             return [0, hit, ""]
         else:
-            r = xac_macro_run_snapshot(runner, "xa-expand-program-source", src)
-            if (al_num_eq(nth(0, r), 0) and (not al_truthy(xac_macro_nocache_p(nth(1, r))))):
+            skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "prog-skip", src))
+            r = (
+                [1, "", ""]
+                if al_equal(xac_macro_read(skip), "skip")
+                else xac_macro_run_snapshot(runner, "xa-expand-program-source-cacheable", src)
+            )
+            if (al_num_eq(nth(0, r), 0) and (not al_truthy(string_eq_at(nth(1, r), 0, ";; xa-nocache:")))):
                 xac_macro_publish(ctx, entry, nth(1, r))
-            return r
-
-# Whether an expansion carries the compiler's non-cacheable marker line.
-# local
-def xac_macro_nocache_p(txt: str) -> bool:
-    return string_eq_at(txt, 0, ";; xa-mod-flat:")
+                return r
+            else:
+                if al_num_eq(nth(0, r), 0):
+                    xac_macro_publish(ctx, skip, "skip")
+                if al_truthy(required):
+                    return xac_macro_run_snapshot(runner, "xa-expand-program-source", src)
+                else:
+                    return [1, "", ""]
 
 # Release the staging snapshot of an expansion. It never points at a cache entry.
 # !caps: (!fs !exec !try)
@@ -786,10 +791,9 @@ def xac_expanded_has_defmacro_p(txt: str) -> bool:
 def xac_expand_macro_input(opts: XacOpts, runner: Any, src_path: str, src: str, bundle: Any, required: bool) -> XacTagged[Any]:
     ctx = (al_at(head(bundle), 1) if al_truthy(bundle) else xac_macro_context(opts, tail(runner)))
     if (al_truthy(ctx) or al_truthy(required)):
-        r = xac_macro_program(runner, ctx, src_path, src)
+        r = xac_macro_program(runner, ctx, src_path, src, required)
         if al_num_eq(nth(0, r), 0):
-            if ((not al_truthy(required)) and
-                (al_truthy(xac_expanded_has_defmacro_p(nth(1, r))) or al_truthy(xac_macro_nocache_p(nth(1, r))))):
+            if ((not al_truthy(required)) and al_truthy(xac_expanded_has_defmacro_p(nth(1, r)))):
                 return cons(sym("direct"), src_path)
             else:
                 return xac_let_ok_with(
@@ -1013,7 +1017,7 @@ def xac_do_expand_macros(opts: XacOpts, self_dir: str, t0: int) -> int:
                                                 lambda src:
                                                     (
                                                         lambda ctx:
-                                                            xac_macro_program(cons(None, compiler), ctx, work_path, src)
+                                                            xac_macro_program(cons(None, compiler), ctx, work_path, src, True)
                                                     )((al_at(head(bpair), 1) if al_truthy(bpair) else (xac_macro_context(opts, compiler) if al_truthy(xac_may_have_defmacro_p(src)) else None)))
                                             )(read_file(work_path)))
                                         ))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 93 fns, 0 structs | 16 effectful]
 -module(alien_mod).
--export([xa_mod_own_trait_methods/2, xa_mod_spec_heads/3, xa_mod_trait_elem_name/1, xa_mod_kw_name_p/1, xa_list_tail_safe/2, xa_list_nth_safe/2, xa_mod_uses_bind_names/2, xa_mod_uses_bind_name/1, xa_mod_uses_bind_one/2, xa_mod_uses_pat_names/2, xa_mod_uses_push/3, xa_mod_uses_clauses/4, xa_mod_pat_vars/1, xa_mod_uses_loop/2, xa_mod_uses_let/4, xa_mod_uses_let_inits/4, xa_mod_uses_unquotes/3, xa_mod_uses_steps/3, xa_mod_uses_cond_clauses/3, xa_mod_def_body/1, xa_mod_eff_form_p/1, xa_mod_bang_name_p/1, xa_mod_uses_param_names/2, xa_mod_form_uses/2, xa_mod_uses_specs/3, xa_mod_uses_variant_specs/2, xa_mod_trait_uses/2, xa_mod_impl_uses/2, xa_mod_body_uses/2, xa_mod_scope_binds/6, xa_mod_import_binds/5, xa_mod_scope_binds_all/3, xa_mod_scope_bind_map/2, xa_mod_chk_scope_traits/3, xa_umac_chk_scope_traits/2, xa_mod_trait_forms/2, xa_mod_unit_privmap/3, xa_mod_priv_union/3, xa_mod_privmeta_src/1, xa_mod_priv_alist/3, xa_mod_has_privmeta_p/1, xa_mod_xao_privmeta/1, xa_mod_xao_privmeta_loop/3, xa_mod_priv_from_src/2, xa_mod_priv_put_alist/2, xa_mpp_split/2, xa_mpp_no_mods_p/1, xa_mpp_keep_defs/4, xa_mpp_hdrs/3, xa_mpp_drop_syms/3, xa_mpp_expand_body/1, xa_mpp_module/2, xa_mpp_modules/3, xa_mpp_imports/2, xa_mpp_drop/2, xa_mpp_source/2, xa_mod_priv_hit/2, xa_xif_pub_trait_metas/4, xa_expand_program_source/1, xa_mod_flat_drops_privacy_p/2, xa_mod_priv_owners/3, xa_mod_flat_decl_p/2, xa_mod_decl_owner_p/2, xa_mod_nocache_marker/0, xa_mod_priv_fail/3, xa_expand_program_pm/2, xa_expand_program_if/2, xa_umac_chk_trait_names/2, xa_compile_xao_a64_xme/3, xa_compile_xao7_a64_xme/3, xa_compile_xao_air_x64_xme/3, xa_compile_xao7_air_x64_xme/3, xa_xao_iface_with_xme/2, xa_xao_iface_xme/1]).
+-export([xa_mod_own_trait_methods/2, xa_mod_spec_heads/3, xa_mod_trait_elem_name/1, xa_mod_kw_name_p/1, xa_list_tail_safe/2, xa_list_nth_safe/2, xa_mod_uses_bind_names/2, xa_mod_uses_bind_name/1, xa_mod_uses_bind_one/2, xa_mod_uses_pat_names/2, xa_mod_uses_push/3, xa_mod_uses_clauses/4, xa_mod_pat_vars/1, xa_mod_uses_loop/2, xa_mod_uses_let/4, xa_mod_uses_let_inits/4, xa_mod_uses_unquotes/3, xa_mod_uses_steps/3, xa_mod_uses_cond_clauses/3, xa_mod_def_body/1, xa_mod_eff_form_p/1, xa_mod_bang_name_p/1, xa_mod_uses_param_names/2, xa_mod_form_uses/2, xa_mod_uses_specs/3, xa_mod_uses_variant_specs/2, xa_mod_trait_uses/2, xa_mod_impl_uses/2, xa_mod_body_uses/2, xa_mod_scope_binds/6, xa_mod_import_binds/5, xa_mod_scope_binds_all/3, xa_mod_scope_bind_map/2, xa_mod_chk_scope_traits/3, xa_umac_chk_scope_traits/2, xa_mod_trait_forms/2, xa_mod_unit_privmap/3, xa_mod_priv_union/3, xa_mod_privmeta_src/2, xa_mod_priv_alist/3, xa_mod_has_privmeta_p/1, xa_mod_xao_privmeta/1, xa_mod_xao_privmeta_loop/4, xa_mod_priv_from_src/2, xa_mod_priv_put_alist/2, xa_mpp_split/2, xa_mpp_no_mods_p/1, xa_mpp_keep_defs/4, xa_mpp_hdrs/3, xa_mpp_drop_syms/3, xa_mpp_expand_body/1, xa_mpp_module/2, xa_mpp_modules/3, xa_mpp_imports/2, xa_mpp_drop/2, xa_mpp_source/2, xa_mod_priv_hit/2, xa_xif_pub_trait_metas/4, xa_expand_program_source/1, xa_expand_program_source_cacheable/1, xa_expand_program_source_mode/2, xa_mod_flat_drops_privacy_p/2, xa_mod_priv_owners/3, xa_mod_flat_decl_p/2, xa_mod_decl_owner_p/2, xa_mod_nocache_marker/0, xa_mod_priv_fail/3, xa_expand_program_pm/2, xa_expand_program_if/2, xa_umac_chk_trait_names/2, xa_compile_xao_a64_xme/3, xa_compile_xao7_a64_xme/3, xa_compile_xao_air_x64_xme/3, xa_compile_xao7_air_x64_xme/3, xa_xao_iface_with_xme/2, xa_xao_iface_xme/1, xa_xme_vec_aliases/1, xa_xme_vec_p/1, xa_xme_vec_elems/1, xa_xme_raw_elems/3, xa_xme_alias_find/3, xa_xme_alias_scan/4, xa_xme_alias_index/3, xa_xme_restore_aliases/2, xa_xme_restore_kids/2, xa_xme_restore_loop/5, xa_xao_expand_unit_xme/3, xa_esq_find/3, xa_esq_plen/2, xa_esq_key/1, xa_esq_vec_p/1, xa_esq_note/2, xa_esq_loop/2]).
 
 %% Lowercase method names of the `(trait ...)` forms in a module body, as an AVL set.
 xa_mod_own_trait_methods(Body, Acc) ->
@@ -669,17 +669,10 @@ xa_mod_trait_forms(Forms, Acc) ->
             )
     end.
 
-%% Privacy map of one XAO compilation unit: what its own `(module ...)` forms declare, plus, for a unit the linker
-%% compiles from its authenticated `.xme` expansion (`xme-p`), the entries the record of that expansion adds for the
-%% modules it already flattened away. The union is additive and this unit's own module ownership always wins, so a
-%% record can only make more names private; every other path never reads one, and the frontend rejects it there.
-xa_mod_unit_privmap(Forms0, Ifm, XmeP) ->
-    Own = case al_truthy(xa_mod_has_forms_p(Forms0)) of
-        true -> al_cdr(xa_mod_unit_iface(Forms0, Ifm));
-        false -> nil
-    end,
-    Xme = case al_truthy(XmeP) of
-        true -> al_cdr(xa_mod_xao_privmeta(Forms0));
+%% Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
+xa_mod_unit_privmap(Forms, Ifm, Xme) ->
+    Own = case al_truthy(xa_mod_has_forms_p(Forms)) of
+        true -> al_cdr(xa_mod_unit_iface(Forms, Ifm));
         false -> nil
     end,
     case (Xme =:= nil orelse Xme =:= []) of
@@ -702,14 +695,16 @@ xa_mod_priv_union(Ks, Src, Dst) ->
             )
     end.
 
-%% Prints the privacy map of an expansion as the `(__xa_mod_priv_meta ...)` record of a cross-unit `.xme` body, the
-%% only carrier of module privacy past flattening. The record is compiler-written into the linker's authenticated
-%% cache and is read back only by the XAO compile and interface entry points (`xa-mod-xao-privmeta`): every other
-%% frontend rejects it as an internal op, so user source can never supply one.
-xa_mod_privmeta_src(Privmap) ->
-    case (Privmap =:= nil orelse Privmap =:= []) of
+%% Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+xa_mod_privmeta_src(Privmap, Aliases) ->
+    case ((Privmap =:= nil orelse Privmap =:= []) andalso (Aliases =:= nil orelse Aliases =:= [])) of
         true -> nil;
-        false -> ['__xa_mod_priv_meta', [quote, xa_mod_priv_alist(xa_avl_keys_stk([Privmap], nil), Privmap, nil)]]
+        false ->
+            Pm = [quote, xa_mod_priv_alist(xa_avl_keys_stk([Privmap], nil), Privmap, nil)],
+            case (Aliases =:= nil orelse Aliases =:= []) of
+                true -> ['__xa_mod_priv_meta', Pm];
+                false -> ['__xa_mod_priv_meta', Pm, [quote, Aliases]]
+            end
     end.
 
 %% `((name . owner) ...)` of a privacy map, in canonical key order.
@@ -734,23 +729,32 @@ xa_mod_has_privmeta_p(Forms) ->
         end
     end.
 
-%% Strips the privacy records of an XAO unit body, returning `(forms . privmap)`. Only the XAO entry points call
-%% this: everywhere else the record stays forbidden user input.
+%% Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 xa_mod_xao_privmeta(Forms) ->
     case al_null(xa_mod_has_privmeta_p(Forms)) of
         true -> [Forms];
-        false -> xa_mod_xao_privmeta_loop(Forms, nil, nil)
+        false -> xa_mod_xao_privmeta_loop(Forms, nil, nil, nil)
     end.
 
-%% Accumulating half of `xa-mod-xao-privmeta`.
-xa_mod_xao_privmeta_loop(Forms, Pm, Acc) ->
+%% Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
+xa_mod_xao_privmeta_loop(Forms, Pm, Aliases, Acc) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
-        true -> al_cons(lists:reverse(Acc), Pm);
+        true -> al_cons(xa_xme_restore_aliases(lists:reverse(Acc), Aliases), Pm);
         false ->
             F = al_car(Forms),
             case (xa_mpm_head(F) =:= "__xa_mod_priv_meta") of
-                true -> xa_mod_xao_privmeta_loop(al_cdr(Forms), xa_mod_priv_from_src(xa_list_nth_safe(F, 1), Pm), Acc);
-                false -> xa_mod_xao_privmeta_loop(al_cdr(Forms), Pm, al_cons(F, Acc))
+                true ->
+                    A = xa_list_nth_safe(F, 2),
+                    xa_mod_xao_privmeta_loop(
+                        al_cdr(Forms),
+                        xa_mod_priv_from_src(xa_list_nth_safe(F, 1), Pm),
+                        case ((is_list(A) andalso A =/= []) andalso (al_car(A) =:= quote)) of
+                            true -> xa_list_nth_safe(A, 1);
+                            false -> Aliases
+                        end,
+                        Acc
+                    );
+                false -> xa_mod_xao_privmeta_loop(al_cdr(Forms), Pm, Aliases, al_cons(F, Acc))
             end
     end.
 
@@ -1025,26 +1029,40 @@ xa_xif_pub_trait_metas(Metas, Privmap, SigTypes, Acc) ->
         end
     end.
 
-%% Expand macros and modules in `forms0` and print the resulting canonical Alien source program, module-preserving
-%% (`xa-mpp-source`) when that provably matches the flattened expansion. Flattened text cannot express which struct,
-%% data and trait helpers a module keeps private, so a module program that falls back to it is printed behind the
-%% `xa-mod-nocache-marker` line and the CLI compiles it directly instead of caching that text.
+%% Print the canonical macro expansion for tooling, preserving module structure when possible.
 % !caps: (!try !jit)
 xa_expand_program_source(Forms0) ->
+    xa_expand_program_source_mode(Forms0, nil).
+
+%% Return only the nocache marker when the expansion cannot be safely read back for compilation.
+% !caps: (!try !jit)
+xa_expand_program_source_cacheable(Forms0) ->
+    xa_expand_program_source_mode(Forms0, true).
+
+%% Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
+% !caps: (!try !jit)
+xa_expand_program_source_mode(Forms0, Cacheable) ->
     Fp = xa_expand_program_pm(Forms0, nil),
     Forms = al_car(Fp),
     case (Forms =:= nil orelse Forms =:= []) of
         true -> "";
-        false ->
-            Mp = xa_mpp_source(Forms0, Forms),
+        false -> case (al_truthy(Cacheable) andalso al_truthy(xa_esq_loop(Forms, #{}))) of
+            true -> ";; xa-nocache: shared vector literal\n";
+            false -> Mp = xa_mpp_source(Forms0, Forms),
             case is_list(Mp) of
                 true -> Mp;
                 false ->
-                    (case al_truthy(xa_mod_flat_drops_privacy_p(Forms, al_cdr(Fp))) of
+                    LosesP = xa_mod_flat_drops_privacy_p(Forms, al_cdr(Fp)),
+                    case (al_truthy(Cacheable) andalso al_truthy(LosesP)) of
+                        true -> ";; xa-nocache: flattened module privacy\n";
+                        false ->
+                            (case al_truthy(LosesP) of
     true -> xa_mod_nocache_marker();
     false -> ""
 end ++ xa_fmt_src_prog_loop(Forms, nil, xa_std_lparen(), xa_std_rparen()))
+                    end
             end
+        end
     end.
 
 %% Whether flattening `forms` loses privacy the expansion knew: a definition keeps it as `defun-local`, but a
@@ -1237,11 +1255,308 @@ xa_xao_iface_with_xme(Forms0, Extforms) ->
 xa_xao_iface_xme(Forms0) ->
     xa_xao_iface_core(Forms0, nil, nil, true, true).
 
+%% Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
+%% objects seen twice. Do not intern equal contents: they only select a bounded identity-lookup bucket.
+xa_xme_vec_aliases(Forms) ->
+    xa_xme_alias_scan([Forms], #{}, 0, nil).
+
+%% Match the source printer's raw and normalized vector forms, including quoted and nested data.
+xa_xme_vec_p(X) ->
+    case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_fmt_src_is_veclit_p(X)
+    end.
+
+%% Return the vector's elements in source order regardless of its representation.
+xa_xme_vec_elems(X) ->
+    case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+        true -> xa_xme_raw_elems(X, al_wrap((al_len(X) - 1)), nil);
+        false -> al_cdr(X)
+    end.
+
+%% Build the sequence of children without recursion on vector depth.
+xa_xme_raw_elems(X, I, Acc) ->
+    case (I < 0) of
+        true -> Acc;
+        false -> xa_xme_raw_elems(X, al_wrap((I - 1)), al_cons(al_at(X, I), Acc))
+    end.
+
+%% Search only as far as AIR's identity bucket window, keeping the cost bounded even for identical contents.
+xa_xme_alias_find(Entries, X, Fuel) ->
+    case ((Entries =:= nil orelse Entries =:= []) orelse (Fuel =:= 0)) of
+        true -> nil;
+        false -> case (al_car(al_car(Entries)) =:= X) of
+            true -> al_cdr(al_car(Entries));
+            false -> xa_xme_alias_find(al_cdr(Entries), X, al_wrap((Fuel - 1)))
+        end
+    end.
+
+%% Walk the syntax in the same preorder as the source printer: vector before its children, then left to right.
+xa_xme_alias_scan(Stk, Seen, I, Aliases) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> lists:reverse(Aliases);
+        false ->
+            X = al_car(Stk),
+            Rest = al_cdr(Stk),
+            case al_truthy(xa_xme_vec_p(X)) of
+                true -> Key = xa_esq_key(X),
+                Ents = maps:get(Key, Seen, nil),
+                Hit = xa_xme_alias_find(Ents, X, 256),
+                Kids = xa_append_fast(xa_xme_vec_elems(X), Rest),
+                case (Hit =:= nil orelse Hit =:= []) of
+                    true -> xa_xme_alias_scan(Kids, al_put(Seen, Key, al_cons(al_cons(X, I), Ents)), al_wrap((I + 1)), Aliases);
+                    false -> xa_xme_alias_scan(Kids, Seen, al_wrap((I + 1)), al_cons([I, Hit], Aliases))
+                end;
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xa_xme_alias_scan([al_car(X) | al_cons(al_cdr(X), Rest)], Seen, I, Aliases);
+                    false -> xa_xme_alias_scan(Rest, Seen, I, Aliases)
+                end
+            end
+    end.
+
+%% Index the sparse alias records and mark their referenced ordinals as canonical values to retain during re-read.
+xa_xme_alias_index(Aliases, Idx, Prev) ->
+    case (Aliases =:= nil orelse Aliases =:= []) of
+        true -> Idx;
+        false ->
+            A = case (is_list(Aliases) andalso Aliases =/= []) of
+                true -> al_car(Aliases);
+                false -> nil
+            end,
+            case ((is_list(A) andalso A =/= []) andalso
+                al_pairp(al_cdr(A)) andalso
+                al_null(al_cdr(al_cdr(A))) andalso
+                is_number(al_car(A)) andalso
+                (not is_float(al_car(A))) andalso
+                is_number(al_nth(1, A)) andalso
+                (not is_float(al_nth(1, A))) andalso
+                (al_car(A) > Prev) andalso
+                (al_nth(1, A) >= 0) andalso
+                (al_nth(1, A) < al_car(A))) of
+                true ->
+                    Prior = al_nth(1, A),
+                    xa_xme_alias_index(al_cdr(Aliases), al_put(al_put(Idx, Prior, Prior), al_car(A), Prior), al_car(A));
+                false -> error("Malformed XME vector identity metadata")
+            end
+    end.
+
+%% Normalize first: normalizing two shared raw vectors separately would rebuild two distinct literal forms again.
+xa_xme_restore_aliases(Forms, Aliases) ->
+    case (Aliases =:= nil orelse Aliases =:= []) of
+        true -> Forms;
+        false ->
+            xa_xme_restore_loop(
+                [al_cons(0, xa_norm_vec_lits(Forms))],
+                nil,
+                0,
+                xa_xme_alias_index(Aliases, #{}, -1),
+                #{}
+            )
+    end.
+
+%% Schedule vector children from right to left so the explicit worklist visits them in source order.
+xa_xme_restore_kids(Rev, Stk) ->
+    case (Rev =:= nil orelse Rev =:= []) of
+        true -> Stk;
+        false -> xa_xme_restore_kids(al_cdr(Rev), al_cons(al_cons(0, al_car(Rev)), Stk))
+    end.
+
+%% Rebuild just the paths to aliases, retaining the first vector object for each referenced ordinal.
+xa_xme_restore_loop(Stk, Vals, I, Pending, Saved) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true ->
+            case (al_len(Pending) =:= 0) of
+                true -> al_car(Vals);
+                false -> error("Unresolved XME vector identity metadata")
+            end;
+        false ->
+            Fr = al_car(Stk),
+            Kind = al_car(Fr),
+            X = al_cdr(Fr),
+            Rest = al_cdr(Stk),
+            case (Kind =:= 1) of
+                true -> A = al_nth(1, Vals),
+                D = al_car(Vals),
+                xa_xme_restore_loop(
+                    Rest,
+                    al_cons(case ((A =:= al_car(X)) andalso (D =:= al_cdr(X))) of
+                        true -> X;
+                        false -> al_cons(A, D)
+                    end, al_cdr(al_cdr(Vals))),
+                    I,
+                    Pending,
+                    Saved
+                );
+                false -> case (Kind =:= 2) of
+                    true -> Ord = al_nth(0, X),
+                    Orig = al_nth(1, X),
+                    Kids = al_nth(2, X),
+                    P = xa_nvl_pop_n(xa_list_len(Kids), Vals, nil),
+                    Elems = al_car(P),
+                    Prior = maps:get(Ord, Pending, nil),
+                    case ((not (Prior =:= nil orelse Prior =:= [])) andalso (not (Ord =:= Prior))) of
+                        true -> V = maps:get(Prior, Saved, nil),
+                        case (V =:= nil orelse V =:= []) of
+                            true -> error("Missing XME vector identity target");
+                            false -> xa_xme_restore_loop(Rest, al_cons(V, al_cdr(P)), I, maps:remove(Ord, Pending), Saved)
+                        end;
+                        false -> V_1 = case al_truthy(xa_nvl_same_p(Elems, Kids)) of
+                            true -> Orig;
+                            false -> case (is_tuple(Orig) andalso element(1, Orig) =:= al_vec) of
+                                true -> al_apply(vec, Elems);
+                                false -> al_cons('__xa_vec_lit', Elems)
+                            end
+                        end,
+                        case (Prior =:= nil orelse Prior =:= []) of
+                            true -> xa_xme_restore_loop(Rest, al_cons(V_1, al_cdr(P)), I, Pending, Saved);
+                            false ->
+                                xa_xme_restore_loop(
+                                    Rest,
+                                    al_cons(V_1, al_cdr(P)),
+                                    I,
+                                    maps:remove(Ord, Pending),
+                                    al_put(Saved, Ord, V_1)
+                                )
+                        end
+                    end;
+                    false -> case al_truthy(xa_xme_vec_p(X)) of
+                        true -> Kids_1 = xa_xme_vec_elems(X),
+                        Resume = al_cons([2 | [I, X, Kids_1]], Rest),
+                        xa_xme_restore_loop(
+                            xa_xme_restore_kids(lists:reverse(Kids_1), Resume),
+                            Vals,
+                            al_wrap((I + 1)),
+                            Pending,
+                            Saved
+                        );
+                        false -> case (is_list(X) andalso X =/= []) of
+                            true -> xa_xme_restore_loop(
+                                [al_cons(0, al_car(X)) | [al_cons(0, al_cdr(X)) | al_cons(al_cons(1, X), Rest)]],
+                                Vals,
+                                I,
+                                Pending,
+                                Saved
+                            );
+                            false -> xa_xme_restore_loop(Rest, al_cons(X, Vals), I, Pending, Saved)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Expand one XAO unit. Attach literal aliases alongside privacy metadata, leaving its source readable by the linker.
+% !caps: !jit
+xa_xao_expand_unit_xme(UnitForms, PreludeItems, UnitIdxStr) ->
+    Res = xa_xao_expand_unit_core(UnitForms, PreludeItems, UnitIdxStr),
+    Forms = xa_norm_vec_lits(al_nth(0, Res)),
+    Hdr = (";; xao-xme-meta: " ++ (xa_std_format_sexp([al_nth(1, Res), al_nth(2, Res)]) ++ "\n")),
+    Meta = xa_mod_privmeta_src(al_nth(3, Res), xa_xme_vec_aliases(Forms)),
+    Out = case (Meta =:= nil orelse Meta =:= []) of
+        true -> Forms;
+        false -> xa_append_fast(Forms, [Meta])
+    end,
+    Body = case (Out =:= nil orelse Out =:= []) of
+        true -> "";
+        false -> xa_fmt_src_prog_loop(Out, nil, xa_std_lparen(), xa_std_rparen())
+    end,
+    (Hdr ++ Body).
+
+%% Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+xa_esq_find(Ents, D, Lim) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> miss;
+        false -> case (Lim =< 0) of
+            true -> full;
+            false -> case (al_car(Ents) =:= D) of
+                true -> hit;
+                false -> xa_esq_find(al_cdr(Ents), D, al_wrap((Lim - 1)))
+            end
+        end
+    end.
+
+%% Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+xa_esq_plen(X, N) ->
+    case (is_list(X) andalso X =/= []) of
+        true -> xa_esq_plen(al_cdr(X), al_wrap((N + 1)));
+        false -> N
+    end.
+
+%% Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+xa_esq_key(D) ->
+    case al_truthy(xa_air_l_small_sexp_p(D, nil, 128)) of
+        true -> ("C:" ++ xa_std_format_sexp(D));
+        false -> case (is_tuple(D) andalso element(1, D) =:= al_vec) of
+            true -> ("V:" ++ number_to_string(al_len(D)));
+            false -> ("L:" ++ number_to_string(xa_esq_plen(D, 0)))
+        end
+    end.
+
+%% Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+xa_esq_vec_p(D) ->
+    ((is_tuple(D) andalso element(1, D) =:= al_vec) orelse
+        ((is_list(D) andalso D =/= []) andalso
+            is_atom(al_car(D)) andalso
+            (symbol_to_string(al_car(D)) =:= "__xa_vec_lit"))).
+
+%% Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+xa_esq_note(D, Seen) ->
+    K = xa_esq_key(D),
+    Ents = maps:get(K, Seen, nil),
+    case (xa_esq_find(Ents, D, 256) =:= miss) of
+        true -> al_put(Seen, K, al_cons(D, Ents));
+        false -> nil
+    end.
+
+%% Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+xa_esq_loop(Stk, Seen) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            Rest = al_cdr(Stk),
+            case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                true -> S1 = xa_esq_note(X, Seen),
+                case (S1 =:= nil orelse S1 =:= []) of
+                    true -> true;
+                    false -> xa_esq_loop(Rest, S1)
+                end;
+                false -> case (not (is_list(X) andalso X =/= [])) of
+                    true -> xa_esq_loop(Rest, Seen);
+                    false -> case (is_atom(al_car(X)) andalso
+                        (symbol_to_string(al_car(X)) =:= "quote") andalso
+                        al_pairp(al_cdr(X))) of
+                        true -> D = al_car(al_cdr(X)),
+                        case al_truthy(xa_esq_vec_p(D)) of
+                            true ->
+                                S1_1 = xa_esq_note(D, Seen),
+                                case (S1_1 =:= nil orelse S1_1 =:= []) of
+                                    true -> true;
+                                    false -> xa_esq_loop(Rest, S1_1)
+                                end;
+                            false -> xa_esq_loop(Rest, Seen)
+                        end;
+                        false -> case al_truthy(xa_esq_vec_p(X)) of
+                            true -> S1_2 = xa_esq_note(X, Seen),
+                            case (S1_2 =:= nil orelse S1_2 =:= []) of
+                                true -> true;
+                                false -> xa_esq_loop(Rest, S1_2)
+                            end;
+                            false -> xa_esq_loop([al_car(X) | al_cons(al_cdr(X), Rest)], Seen)
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -1252,6 +1567,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
@@ -1283,6 +1605,8 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}

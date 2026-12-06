@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1457 fns, 0 structs | 161 effectful]
+// [Alien pure view (go) | 1459 fns, 0 structs | 161 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -23572,22 +23572,16 @@ func xaeNflPk3(rev any, i any, ma any, mb any, mc any, stk any) any {
 	if (rev == nil) {
 		return stk
 	} else {
-		return xaeNflPk3(
-			alTail(rev),
-			alWrap((i - 1)),
-			ma,
-			mb,
-			mc,
-			alCons(alCons(func() any {
-				if (i == 0) {
-					return ma
-				} else if (i == 1) {
-					return mb
-				} else {
-					return mc
-				}
-			}(), alHead(rev)), stk),
-		)
+		m := func() any {
+			if (i == 0) {
+				return ma
+			} else if (i == 1) {
+				return mb
+			} else {
+				return mc
+			}
+		}()
+		return xaeNflPk3(alTail(rev), alWrap((i - 1)), ma, mb, mc, alCons(alCons(m, alHead(rev)), stk))
 	}
 }
 
@@ -23615,6 +23609,31 @@ func xaeNflPopN(n int64, vals []any, acc any) AlPair {
 		return alCons(acc, vals)
 	} else {
 		return xaeNflPopN(alWrap((n - 1)), alTail(vals), alCons(alHead(vals), acc))
+	}
+}
+
+// True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+func xaeNflSameP(a any, b any) any {
+	if alEq(a, b) {
+		return true
+	} else if (pairp(a) && pairp(b) && alEq(alHead(a), alHead(b))) {
+		return xaeNflSameP(alTail(a), alTail(b))
+	} else {
+		return nil
+	}
+}
+
+// True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`.
+func xaeNflVecSameP(xs any, v any, i any) any {
+	if (xs == nil) {
+		return true
+	} else {
+		return alAnd(
+			alEq(alHead(xs), alAt(v, i)),
+			func() any {
+				return xaeNflVecSameP(alTail(xs), v, alWrap((i + 1)))
+			},
+		)
 	}
 }
 
@@ -23670,26 +23689,23 @@ func xaeNflVisitQqPair(kind any, x any, stk any, vals any) any {
 	if alEqual(hn, "__xa_vec_lit") {
 		n := xaeNflListLen(x, 0)
 		dtl := xaeNflListTail(x)
-		stk1 := func() any { if (!(dtl == nil)) { return alCons(alCons(kind, dtl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, nil)), stk) }()
+		stk1 := func() any { if (!(dtl == nil)) { return alCons(alCons(kind, dtl), alCons(alCons(7, alCons(n, x)), stk)) }; return alCons(alCons(2, []any{n, nil, x}), stk) }()
 		return xaeNflLoop(xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), kind, kind, kind, stk1), vals)
 	} else if ((alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) &&
 		pairp(tl) &&
 		(alTail(tl) == nil)) {
 		nk := func() any { if (kind == 10) { return 1 }; return alWrap((kind - 1)) }()
 		return xaeNflLoop(
-			alCons(alCons(1, hd), alCons(alCons(nk, alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			alCons(alCons(1, hd), alCons(alCons(nk, alHead(tl)), alCons(alCons(2, []any{2, nil, x}), stk))),
 			vals,
 		)
 	} else if (alEqual(hn, "quasiquote") && pairp(tl) && (alTail(tl) == nil)) {
 		return xaeNflLoop(
-			alCons(alCons(1, hd), alCons(alCons(alWrap((kind + 1)), alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			alCons(alCons(1, hd), alCons(alCons(alWrap((kind + 1)), alHead(tl)), alCons(alCons(2, []any{2, nil, x}), stk))),
 			vals,
 		)
 	} else {
-		return xaeNflLoop(
-			alCons(alCons(kind, hd), alCons(alCons(kind, tl), alCons(alCons(8, nil), stk))),
-			vals,
-		)
+		return xaeNflLoop(alCons(alCons(kind, hd), alCons(alCons(kind, tl), alCons(alCons(8, x), stk))), vals)
 	}
 }
 
@@ -23702,7 +23718,7 @@ func xaeNflVisitPair(kind any, x any, stk any, vals any) any {
 		tl := xaeNflListTail(x)
 		hn := func() any { if symbolp(alHead(x)) { return stringDowncase(alStr(alHead(x))) }; return "" }()
 		md := xaeNflModes(kind, hn)
-		stk1 := func() any { if ((!(tl == nil)) && ((kind == 4) || ((kind == 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, tl)), stk) }()
+		stk1 := func() any { if ((!(tl == nil)) && ((kind == 4) || ((kind == 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, alCons(n, x)), stk)) }; return alCons(alCons(2, []any{n, tl, x}), stk) }()
 		return xaeNflLoop(
 			xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), alHead(md), nth(1, md), nth(2, md), stk1),
 			vals,
@@ -23717,7 +23733,12 @@ func xaeNflVisit(kind any, x any, stk any, vals any) any {
 	} else if vecp(x) {
 		n := alLen(x)
 		return xaeNflLoop(
-			xaeNflPushVecElems(x, alWrap((n - 1)), xaeNflVecMode(kind), alCons(alCons(3, n), stk)),
+			xaeNflPushVecElems(
+				x,
+				alWrap((n - 1)),
+				xaeNflVecMode(kind),
+				alCons(alCons(3, alCons(n, x)), stk),
+			),
 			vals,
 		)
 	} else if f64p(x) {
@@ -23727,7 +23748,8 @@ func xaeNflVisit(kind any, x any, stk any, vals any) any {
 	}
 }
 
-// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys.
+// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+// reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
 func xaeNflLoop(stk any, vals any) any {
 	if (stk == nil) {
 		return alHead(vals)
@@ -23736,18 +23758,29 @@ func xaeNflLoop(stk any, vals any) any {
 		kind := alHead(fr)
 		x := alTail(fr)
 		if (kind == 2) {
-			pr := xaeNflPopN(alHead(x), vals, alTail(x))
-			return xaeNflLoop(alTail(stk), alCons(alHead(pr), alTail(pr)))
-		} else if (kind == 3) {
-			pr := xaeNflPopN(x, vals, nil)
-			return xaeNflLoop(alTail(stk), alCons(alApply(vec, alHead(pr)), alTail(pr)))
-		} else if (kind == 7) {
-			pr := xaeNflPopN(x, alTail(vals), alHead(vals))
-			return xaeNflLoop(alTail(stk), alCons(alHead(pr), alTail(pr)))
-		} else if (kind == 8) {
+			pr := xaeNflPopN(alHead(x), vals, nth(1, x))
 			return xaeNflLoop(
 				alTail(stk),
-				alCons(alCons(alHead(alTail(vals)), alHead(vals)), alTail(alTail(vals))),
+				alCons(func() any { if alTruthy(xaeNflSameP(alHead(pr), nth(2, x))) { return nth(2, x) }; return alHead(pr) }(), alTail(pr)),
+			)
+		} else if (kind == 3) {
+			pr := xaeNflPopN(alHead(x), vals, nil)
+			return xaeNflLoop(
+				alTail(stk),
+				alCons(func() any { if alTruthy(xaeNflVecSameP(alHead(pr), alTail(x), 0)) { return alTail(x) }; return alApply(vec, alHead(pr)) }(), alTail(pr)),
+			)
+		} else if (kind == 7) {
+			pr := xaeNflPopN(alHead(x), alTail(vals), alHead(vals))
+			return xaeNflLoop(
+				alTail(stk),
+				alCons(func() any { if alTruthy(xaeNflSameP(alHead(pr), alTail(x))) { return alTail(x) }; return alHead(pr) }(), alTail(pr)),
+			)
+		} else if (kind == 8) {
+			a := alHead(alTail(vals))
+			d := alHead(vals)
+			return xaeNflLoop(
+				alTail(stk),
+				alCons(func() any { if (alEq(a, alHead(x)) && alEq(d, alTail(x))) { return x }; return alCons(a, d) }(), alTail(alTail(vals))),
 			)
 		} else {
 			return xaeNflVisit(kind, x, alTail(stk), vals)
