@@ -61,7 +61,7 @@
   (def (cs-has-error-p a) ((cs (mvcc/Changeset a)) (field str) (code str)) -> bool
     (mvcs/cs-has-error-p cs field code))
 
-  ;; Validate that trimmed string val is non-empty.
+  ;; Validate that val is not blank once Unicode whitespace is trimmed.
   (def (validate-required a) ((cs (mvcc/Changeset a)) (field str) (val str)) -> (mvcc/Changeset a)
     (mvcs/validate-required cs field val))
 
@@ -171,12 +171,15 @@
          (split-segs path (+ i 1) n (+ i 1) acc1)))
       (t (split-segs path (+ i 1) n start acc))))
 
-  ;; Parse non-negative base-10 integer string strictly (empty or non-digit -> None).
+  ;; Largest :i64 segment value: the 61-bit fixnum maximum, so parsing a deep link can never overflow.
+  (def- uint-max () -> i64 1152921504606846975)
+
+  ;; Parse non-negative base-10 integer string strictly (empty, non-digit or above uint-max -> None).
   (def- parse-uint-loop ((src str) (i i64) (n i64) (acc i64)) -> (res/Option i64)
     (if (>= i n)
       (res/Some acc)
       (let ((b (byte src i)))
-        (if (or (< b 48) (> b 57) (> acc 900000000000000000))
+        (if (or (< b 48) (> b 57) (> acc (fx/ (- (uint-max) (- b 48)) 10)))
           (res/None)
           (parse-uint-loop src (+ i 1) n (+ (* acc 10) (- b 48)))))))
 
@@ -244,25 +247,30 @@
          ((res/None) fallback)
          ((res/Some n) n)))))
 
-  ;; Substitute :param placeholders in pattern using params to produce a canonical path.
+  ;; True iff v is exactly one canonical deep-link segment ([A-Za-z0-9_-]+: no "/", dots, escapes or empty value).
+  (def- canon-seg? ((v str)) -> bool
+    (and (> (len v) 0) (cod/deep-link-route-valid? (cat "/" v)) (not (has-slash? v 0 (len v)))))
+
+  ;; True iff src contains a "/" byte.
+  (def- has-slash? ((src str) (i i64) (n i64)) -> bool
+    (and (< i n) (or (= (byte src i) 47) (has-slash? src (+ i 1) n))))
+
+  ;; Substitute :param placeholders in pattern using params; "" when a parameter is missing, is not one canonical
+  ;; segment (so it cannot add segments and reach another route) or, for :name:i64, is not an in-range integer.
   (def- build-segs ((pats (list str)) (params (list (pair str str)))
                     (acc (list str))) -> str
     (if (null pats)
       (if (null acc) "/" (bytes-concat (reverse acc)))
       (let* ((pat (car pats))
-             (seg
-               (if (and (> (len pat) 1) (= (byte pat 0) 58))
-                 (let* ((body (sub pat 1 (len pat)))
-                        (pname (if (str-ends-with? body ":i64")
-                                 (sub body 0 (- (len body) 4))
-                                 body)))
-                   (match (lookup-param params pname)
-                     ((res/None) "")
-                     ((res/Some v) v)))
-                 pat)))
-        (build-segs (cdr pats) params (cons (cat "/" seg) acc)))))
+             (ph (and (> (len pat) 1) (= (byte pat 0) 58)))
+             (body (if ph (sub pat 1 (len pat)) pat))
+             (typed (and ph (str-ends-with? body ":i64")))
+             (pname (if typed (sub body 0 (- (len body) 4)) body))
+             (seg (if ph (match (lookup-param params pname) ((res/None) "") ((res/Some v) v)) pat))
+             (ok (or (not ph) (and (canon-seg? seg) (or (not typed) (res/some-p (parse-uint seg)))))))
+        (if ok (build-segs (cdr pats) params (cons (cat "/" seg) acc)) ""))))
 
-  ;; Build a canonical route path string from pattern and named params.
+  ;; Build a canonical route path string from pattern and named params ("" when any parameter is invalid).
   (def build-route-path ((pattern str) (params (list (pair str str)))) -> str
     (build-segs (split-segs pattern 0 (len pattern) 0 nil) params nil))
 

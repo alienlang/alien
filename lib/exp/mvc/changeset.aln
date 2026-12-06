@@ -93,14 +93,33 @@
   ;; 2. Validators
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff s[i..n) is all ASCII whitespace (space, tab, CR, LF, FF, VT).
+  ;; True iff byte i of s exists and lies in [lo, hi].
+  (def- byte-in-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (fx>= (byte s i) lo) (fx<= (byte s i) hi)))
+
+  ;; Byte length of the Unicode White_Space character at i (ASCII space, tab, LF, VT, FF, CR, NEL, NBSP, U+1680,
+  ;; U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000), or 0 when the character there is not whitespace.
+  (def- ws-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) 1)
+        ((and (fx= b 194) (or (byte-in-p s (fx+ i 1) n 133 133) (byte-in-p s (fx+ i 1) n 160 160))) 2)
+        ((and (fx= b 225) (byte-in-p s (fx+ i 1) n 154 154) (byte-in-p s (fx+ i 2) n 128 128)) 3)
+        ((and (fx= b 226) (byte-in-p s (fx+ i 1) n 128 128)
+              (or (byte-in-p s (fx+ i 2) n 128 138) (byte-in-p s (fx+ i 2) n 168 169) (byte-in-p s (fx+ i 2) n 175 175))) 3)
+        ((and (fx= b 226) (byte-in-p s (fx+ i 1) n 129 129) (byte-in-p s (fx+ i 2) n 159 159)) 3)
+        ((and (fx= b 227) (byte-in-p s (fx+ i 1) n 128 128) (byte-in-p s (fx+ i 2) n 128 128)) 3)
+        (t 0))))
+
+  ;; True iff s[i..n) is all Unicode whitespace (like Ecto's String.trim and Rails' blank?, so an all-NBSP or U+3000
+  ;; value cannot satisfy a required field).
   (def- blank-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
-        (if (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) (blank-loop s (fx+ i 1) n) nil))))
+      (let ((k (ws-len s i n)))
+        (if (fx> k 0) (blank-loop s (fx+ i k) n) nil))))
 
-  ;; Error "required" when v is empty or only whitespace.
+  ;; Error "required" when v is empty or only Unicode whitespace.
   (def (validate-required a) ((cs (core/Changeset a)) (field str) (v str)) -> (core/Changeset a)
     (if (blank-loop v 0 (len v)) (cs-add-error cs field "required" "can't be blank") cs))
 

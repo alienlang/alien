@@ -1,0 +1,60 @@
+#!/usr/bin/env alien-run
+;;; tests/dw/r111_pgwire_mailbox_test.aln -- Sol-2 R111: exp.dw.pgwire_server start/stop keep the caller's mailbox
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/dw/r111_pgwire_mailbox_test.aln --run xa-cli-main
+;;;      and: build/alien --acr --gc-size 65536 --lib-dir lib --file tests/dw/r111_pgwire_mailbox_test.aln --run xa-cli-main
+;;; dw-pg-server-start and dw-pg-server-stop used to read the caller's mailbox with recv-timeout and drop every
+;;; message that was not their own reply, so starting or stopping a server silently lost the caller's queued work.
+;;; Also runs a live Simple Query round trip over loopback between start and stop.
+
+(import result :as res)
+(import acr_net :as net)
+(import exp.dw.schema :as s)
+(import exp.dw.pgwire_server :as pgs)
+
+;; Work item the calling actor queues for itself.
+(data Work (Job (n i64)))
+
+;; Print one verdict line and return it.
+(def- check ((label str) (ok bool)) -> bool !io
+  (let ((_ (print (cat (if ok "[PASS] " "[FAIL] ") label)))) ok))
+
+;; Job numbers waiting in this actor's mailbox, in arrival order.
+(def- drain ((acc (list i64))) -> (list i64) !actors
+  (recv-match ((Job n) (drain (cons n acc))) ((:after 0) (reverse acc))))
+
+;; Big-endian 32-bit field.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; Bytes read until a ReadyForQuery frame arrives (or EOF / 10 s of silence).
+(def- read-z ((fd i64) (buf str)) -> str !io
+  (if (fx>= (string-find buf (cat "Z" (be32 5)) 0) 0) buf
+    (let ((ch (net/acr-tcp-read-opt fd 65536 10000))) (if (or (null ch) (fx= (len ch) 0)) buf (read-z fd (cat buf ch))))))
+
+;; Startup plus one Simple Query over loopback: the reply bytes ("" when the connection fails).
+(def- query ((port i64) (sql str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd) ""
+      (let* ((kv (cat "user" (bytes-byte 0) "r111" (bytes-byte 0) (bytes-byte 0)))
+             (_ (net/acr-tcp-write-opt fd (cat (be32 (fx+ 8 (len kv))) (be32 196608) kv) 5000)) (_ (read-z fd ""))
+             (q (cat sql (bytes-byte 0))) (_ (net/acr-tcp-write-opt fd (cat "Q" (be32 (fx+ 4 (len q))) q) 5000))
+             (r (read-z fd "")) (_ (net/acr-tcp-write-opt fd (cat "X" (be32 4)) 5000)) (_ (net/acr-tcp-close fd)))
+        r))))
+
+;; Start, query and stop a server while the caller has work queued before each call.
+(def- suite () -> bool (!io !net !actors !try)
+  (let* ((me (self)) (_ (send me (Job 1))) (_ (send me (Job 2)))
+         (srv (match (pgs/dw-pg-server-start (s/dw-default-config) (make-map) 0) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (a (check "dw-pg-server-start leaves the caller's queued messages in its mailbox" (equal (drain nil) (list 1 2))))
+         (r (query (pgs/dwpgserver-port srv) "SELECT 42 AS ans"))
+         (b (check "live Simple Query round trip returns the row" (and (fx>= (string-find r "ans" 0) 0) (fx>= (string-find r "42" 0) 0))))
+         (_ (send me (Job 3))) (stopped (pgs/dw-pg-server-stop srv))
+         (c (check "dw-pg-server-stop acknowledges and leaves the caller's queued messages" (and stopped (equal (drain nil) (list 3))))))
+    (and a b c)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !net !actors !try)
+  (let* ((r (xa-try (lambda () (suite)))) (ok (and (eq (at r 0) 'ok) (at r 1))))
+    (progn (if (eq (at r 0) 'ok) nil (print (at r 1)))
+           (print (if ok "[PASS] r111_pgwire_mailbox_test" "[FAIL] r111_pgwire_mailbox_test")) (if ok 0 1))))
