@@ -6,13 +6,21 @@
 ;;;   - bench/verify/verif_results.json
 ;;;   - bench/acr/conc_bench/results.json
 ;;;   - bench/ml/results.json
+;;;   - bench/db/results.json
+;;;   - bench/web/results.json
+;;;   - bench/dw/results.json
+;;;   - bench/ml/results_a100_infer.json
 ;;;
-;;; Generates 8 self-contained publication-grade SVG charts under docs/assets/:
+;;; Generates 12 self-contained publication-grade SVG charts under docs/assets/:
 ;;;   - docs/assets/bench-compile-time.svg
 ;;;   - docs/assets/bench-steady-state.svg
 ;;;   - docs/assets/bench-concurrency.svg
 ;;;   - docs/assets/bench-ml.svg
 ;;;   - docs/assets/bench-ml-inference.svg
+;;;   - docs/assets/bench-ml-a100.svg
+;;;   - docs/assets/bench-db.svg
+;;;   - docs/assets/bench-web.svg
+;;;   - docs/assets/bench-dw.svg
 ;;;   - docs/assets/bench-verification.svg
 ;;;   - docs/assets/bench-tokens.svg
 ;;;   - docs/assets/bench-code-and-binary.svg
@@ -29,6 +37,7 @@
 (import exp.fs_safe :as fs)
 
 (import bench_docs_svg :as bsvg)
+(import bench_docs_stack_svg :as bstack)
 (import bench_docs_xml :as bxml)
 (import bench_docs_md :as bmd)
 
@@ -426,47 +435,112 @@
         r
         (preflight-safe-outputs (cdr outputs) root)))))
 
-;; Generates all 8 SVG charts and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
-(def- generate-all-artifacts (assets-dir results verif conc ml)
-  (let ((svg-outputs
-          (list
-            (cons (sh/path-join assets-dir "bench-compile-time.svg")
-                  (bsvg/build-svg-compile-time results))
-            (cons (sh/path-join assets-dir "bench-steady-state.svg")
-                  (bsvg/build-svg-steady-state results))
-            (cons (sh/path-join assets-dir "bench-concurrency.svg")
-                  (bsvg/build-svg-concurrency conc))
-            (cons (sh/path-join assets-dir "bench-ml.svg")
-                  (bsvg/build-svg-ml ml))
-            (cons (sh/path-join assets-dir "bench-ml-inference.svg")
-                  (bsvg/build-svg-ml-inference ml))
-            (cons (sh/path-join assets-dir "bench-verification.svg")
-                  (bsvg/build-svg-verification verif))
-            (cons (sh/path-join assets-dir "bench-tokens.svg")
-                  (bsvg/build-svg-tokens results))
-            (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
-                  (bsvg/build-svg-code-and-binary results))))
-        (blocks
-          (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
-            "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
-            "HIGHLIGHTS_TOKENS" (bmd/build-highlights-tokens results))
-            "HIGHLIGHTS_CONC" (bmd/build-highlights-conc conc))
-            "HEADLINE_TABLE" (bmd/build-headline-table results verif))
-            "STEADY_SUMMARY" (bmd/build-steady-summary results))
-            "STEADY_TABLE" (bmd/build-steady-table results))
-            "CONCURRENCY_SUMMARY" (bmd/build-concurrency-summary conc))
-            "CONCURRENCY_TABLE" (bmd/build-concurrency-table conc))
-            "ML_HEADLINE" (bmd/build-ml-headline ml))
-            "ML_BENCH_SUMMARY" (bmd/build-ml-summary ml))
-            "ML_INFER_SUMMARY" (bmd/build-ml-infer-summary ml))
-            "ML_BENCH_TABLE" (bmd/build-ml-table ml))
-            "VERIF_TABLE" (bmd/build-verif-table verif))
-            "TOKEN_TABLE" (bmd/build-token-table results))
-            "CODE_TABLE" (bmd/build-code-table results))))
+  ;; Loads an optional JSON input file with fail-closed semantics when required or non-regular on disk.
+(def- load-optional-json (path required label) (!fs-ro !try)
+  (cond
+    ((sh/file-p path) (load-json-object path label))
+    ((or required (sys-stat path))
+     (cons 'err (cat "ERROR: " label " not found or not a regular file: " path)))
+    (t (cons 'ok (map)))))
+
+;; Resolves a list of (key path required label) optional JSON inputs into a map of decoded objects, or first error.
+(def- load-optional-inputs (specs acc) (!fs-ro !try)
+  (if (null specs)
+    (cons 'ok acc)
+    (let* ((sp (car specs))
+           (r (load-optional-json (at sp 1) (at sp 2) (at sp 3))))
+      (if (not (eq (car r) 'ok))
+        r
+        (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
+
+;; Generates all 12 SVG charts and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+(def- generate-all-artifacts (assets-dir results opt-maps)
+  (let* ((verif (get opt-maps "verif"))
+         (conc (get opt-maps "conc"))
+         (ml (get opt-maps "ml"))
+         (db (get opt-maps "db"))
+         (web (get opt-maps "web"))
+         (dw (get opt-maps "dw"))
+         (ml-a100 (get opt-maps "ml_a100"))
+         (svg-outputs
+           (list
+             (cons (sh/path-join assets-dir "bench-compile-time.svg")
+                   (bsvg/build-svg-compile-time results))
+             (cons (sh/path-join assets-dir "bench-steady-state.svg")
+                   (bsvg/build-svg-steady-state results))
+             (cons (sh/path-join assets-dir "bench-concurrency.svg")
+                   (bsvg/build-svg-concurrency conc))
+             (cons (sh/path-join assets-dir "bench-ml.svg")
+                   (bsvg/build-svg-ml ml))
+             (cons (sh/path-join assets-dir "bench-ml-inference.svg")
+                   (bsvg/build-svg-ml-inference ml))
+             (cons (sh/path-join assets-dir "bench-ml-a100.svg")
+                   (bstack/build-svg-ml-a100 ml-a100))
+             (cons (sh/path-join assets-dir "bench-db.svg")
+                   (bstack/build-svg-db db))
+             (cons (sh/path-join assets-dir "bench-web.svg")
+                   (bstack/build-svg-web web))
+             (cons (sh/path-join assets-dir "bench-dw.svg")
+                   (bstack/build-svg-dw dw))
+             (cons (sh/path-join assets-dir "bench-verification.svg")
+                   (bsvg/build-svg-verification verif))
+             (cons (sh/path-join assets-dir "bench-tokens.svg")
+                   (bsvg/build-svg-tokens results))
+             (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
+                   (bsvg/build-svg-code-and-binary results))))
+         (blocks
+           (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+             "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
+             "HIGHLIGHTS_TOKENS" (bmd/build-highlights-tokens results))
+             "HIGHLIGHTS_CONC" (bmd/build-highlights-conc conc))
+             "HEADLINE_TABLE" (bmd/build-headline-table results verif))
+             "STEADY_SUMMARY" (bmd/build-steady-summary results))
+             "STEADY_TABLE" (bmd/build-steady-table results))
+             "CONCURRENCY_SUMMARY" (bmd/build-concurrency-summary conc))
+             "CONCURRENCY_TABLE" (bmd/build-concurrency-table conc))
+             "ML_HEADLINE" (bmd/build-ml-headline ml))
+             "ML_BENCH_SUMMARY" (bmd/build-ml-summary ml))
+             "ML_INFER_SUMMARY" (bmd/build-ml-infer-summary ml))
+             "ML_BENCH_TABLE" (bmd/build-ml-table ml))
+             "VERIF_TABLE" (bmd/build-verif-table verif))
+             "TOKEN_TABLE" (bmd/build-token-table results))
+             "CODE_TABLE" (bmd/build-code-table results))))
     (cons svg-outputs blocks)))
 
+;; Applies check or atomic write mode over all validated SVG and Markdown outputs, returning process exit code.
+(def- finish-outputs (all-outputs root check-mode quiet) (!io !fs !exec !try)
+  (let ((total-n (length all-outputs)))
+    (if check-mode
+      (let ((stale-cnt (run-check-loop all-outputs root quiet 0)))
+        (if (> stale-cnt 0)
+          (progn
+            (if (not quiet)
+              (print-err
+                (cat "[FAIL] " (str stale-cnt)
+                     " benchmark doc/chart file(s) out of date. Run `./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`)."))
+              nil)
+            1)
+          (progn
+            (if (not quiet)
+              (print (cat "[OK] All " (str total-n)
+                          " benchmark output files (SVG charts and Markdown) are up to date."))
+              nil)
+            0)))
+      (let ((pf-r (preflight-safe-outputs all-outputs root)))
+        (if (not (eq (car pf-r) 'ok))
+          (progn (print-err (cat "ERROR: " (cdr pf-r))) 1)
+          (let ((wr (run-write-loop all-outputs root quiet 0)))
+            (if (not (eq (car wr) 'ok))
+              (progn (print-err (cat "ERROR: " (cdr wr))) 1)
+              (let ((changed (cdr wr)))
+                (if (not quiet)
+                  (print (cat "[PASS] Benchmark docs updated (" (str changed)
+                              " changed, " (str (- total-n changed)) " unchanged)."))
+                  nil)
+                0))))))))
+
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
-(def- run-update (root results-path verif-path require-verif conc-path require-conc ml-path require-ml check-mode quiet) (!io !fs !exec !try)
+(def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
   (if (not (sh/file-p results-path))
     (progn
       (print-err (cat "ERROR: benchmark results not found: " results-path))
@@ -474,92 +548,57 @@
     (let ((res-r (load-json-object results-path "benchmark results")))
       (if (not (eq (car res-r) 'ok))
         (progn (print-err (cdr res-r)) 1)
-        (let ((ver-r (cond
-                       ((sh/file-p verif-path) (load-json-object verif-path "verification results"))
-                       ((or require-verif (sys-stat verif-path))
-                        (cons 'err (cat "ERROR: verification results not found or not a regular file: " verif-path)))
-                       (t (cons 'ok (map))))))
-          (if (not (eq (car ver-r) 'ok))
-            (progn (print-err (cdr ver-r)) 1)
-            (let ((conc-r (cond
-                            ((sh/file-p conc-path) (load-json-object conc-path "concurrency results"))
-                            ((or require-conc (sys-stat conc-path))
-                             (cons 'err (cat "ERROR: concurrency results not found or not a regular file: " conc-path)))
-                            (t (cons 'ok (map))))))
-              (if (not (eq (car conc-r) 'ok))
-                (progn (print-err (cdr conc-r)) 1)
-                (let ((ml-r (cond
-                              ((sh/file-p ml-path) (load-json-object ml-path "ML results"))
-                              ((or require-ml (sys-stat ml-path))
-                               (cons 'err (cat "ERROR: ML results not found or not a regular file: " ml-path)))
-                              (t (cons 'ok (map))))))
-                  (if (not (eq (car ml-r) 'ok))
-                    (progn (print-err (cdr ml-r)) 1)
-                    (let* ((results (cdr res-r))
-                           (verif (cdr ver-r))
-                           (conc (cdr conc-r))
-                           (ml (cdr ml-r))
-                           (assets-dir (sh/path-join root "docs/assets"))
-                           (gen-tr (xa-try (lambda () (generate-all-artifacts assets-dir results verif conc ml)))))
-                      (if (not (eq (at gen-tr 0) 'ok))
-                        (progn (print-err (cat "ERROR: generation failed: " (str (at gen-tr 1)))) 1)
-                        (let* ((svg-outputs (car (at gen-tr 1)))
-                               (blocks (cdr (at gen-tr 1)))
-                               (vr (validate-all-svgs svg-outputs)))
-                          (if (not (eq (car vr) 'ok))
-                            (progn (print-err (cat "ERROR: SVG validation failed: " (cdr vr))) 1)
-                            (let* ((md-targets
-                                     (list
-                                       (cons (sh/path-join root "README.md")
-                                             (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
-                                                   "ML_HEADLINE"
-                                                   "HIGHLIGHTS_CONC"
-                                                   "HEADLINE_TABLE" "STEADY_SUMMARY"
-                                                   "CONCURRENCY_SUMMARY" "ML_BENCH_SUMMARY"))
-                                       (cons (sh/path-join root "docs/benchmarks.md")
-                                             (list "STEADY_SUMMARY" "STEADY_TABLE"
-                                                   "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
-                                                   "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
-                                                   "ML_BENCH_TABLE"
-                                                   "VERIF_TABLE" "TOKEN_TABLE" "CODE_TABLE"))
-                                       (cons (sh/path-join root "docs/concurrency-guide.md")
-                                             (list "CONCURRENCY_TABLE"))
-                                       (cons (sh/path-join root "docs/ML-GUIDE.md")
-                                             (list "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
-                                                   "ML_BENCH_TABLE"))))
-                                   (md-r (build-md-outputs md-targets blocks nil)))
-                              (if (not (eq (car md-r) 'ok))
-                                (progn (print-err (cdr md-r)) 1)
-                                (let* ((all-outputs (append svg-outputs (cdr md-r)))
-                                       (total-n (length all-outputs)))
-                                  (if check-mode
-                                    (let ((stale-cnt (run-check-loop all-outputs root quiet 0)))
-                                      (if (> stale-cnt 0)
-                                        (progn
-                                          (if (not quiet)
-                                            (print-err
-                                              (cat "[FAIL] " (str stale-cnt)
-                                                   " benchmark doc/chart file(s) out of date. Run `./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`)."))
-                                            nil)
-                                          1)
-                                        (progn
-                                          (if (not quiet)
-                                            (print (cat "[OK] All " (str total-n)
-                                                        " benchmark output files (SVG charts and Markdown) are up to date."))
-                                            nil)
-                                          0)))
-                                    (let ((pf-r (preflight-safe-outputs all-outputs root)))
-                                      (if (not (eq (car pf-r) 'ok))
-                                        (progn (print-err (cat "ERROR: " (cdr pf-r))) 1)
-                                        (let ((wr (run-write-loop all-outputs root quiet 0)))
-                                          (if (not (eq (car wr) 'ok))
-                                            (progn (print-err (cat "ERROR: " (cdr wr))) 1)
-                                            (let ((changed (cdr wr)))
-                                              (if (not quiet)
-                                                (print (cat "[PASS] Benchmark docs updated (" (str changed)
-                                                            " changed, " (str (- total-n changed)) " unchanged)."))
-                                                nil)
-                                              0)))))))))))))))))))))))
+        (let ((opts-r (load-optional-inputs opt-specs (map))))
+          (if (not (eq (car opts-r) 'ok))
+            (progn (print-err (cdr opts-r)) 1)
+            (let* ((results (cdr res-r))
+                   (opt-maps (cdr opts-r))
+                   (assets-dir (sh/path-join root "docs/assets"))
+                   (gen-tr (xa-try (lambda () (generate-all-artifacts assets-dir results opt-maps)))))
+              (if (not (eq (at gen-tr 0) 'ok))
+                (progn (print-err (cat "ERROR: generation failed: " (str (at gen-tr 1)))) 1)
+                (let* ((svg-outputs (car (at gen-tr 1)))
+                       (blocks (cdr (at gen-tr 1)))
+                       (vr (validate-all-svgs svg-outputs)))
+                  (if (not (eq (car vr) 'ok))
+                    (progn (print-err (cat "ERROR: SVG validation failed: " (cdr vr))) 1)
+                    (let* ((md-targets
+                             (list
+                               (cons (sh/path-join root "README.md")
+                                     (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
+                                           "ML_HEADLINE"
+                                           "HIGHLIGHTS_CONC"
+                                           "HEADLINE_TABLE" "STEADY_SUMMARY"
+                                           "CONCURRENCY_SUMMARY" "ML_BENCH_SUMMARY"))
+                               (cons (sh/path-join root "docs/benchmarks.md")
+                                     (list "STEADY_SUMMARY" "STEADY_TABLE"
+                                           "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
+                                           "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
+                                           "ML_BENCH_TABLE"
+                                           "VERIF_TABLE" "TOKEN_TABLE" "CODE_TABLE"))
+                               (cons (sh/path-join root "docs/concurrency-guide.md")
+                                     (list "CONCURRENCY_TABLE"))
+                               (cons (sh/path-join root "docs/ML-GUIDE.md")
+                                     (list "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
+                                           "ML_BENCH_TABLE"))))
+                           (md-r (build-md-outputs md-targets blocks nil)))
+                      (if (not (eq (car md-r) 'ok))
+                        (progn (print-err (cdr md-r)) 1)
+                        (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet)))))))))))))
+
+;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
+(def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)
+  (if (null defs)
+    (cons 'ok (reverse acc))
+    (let* ((d (car defs))
+           (flag (at d 1))
+           (raw-opt (get opts flag))
+           (raw (if (null raw-opt) (sh/path-join root (at d 2)) raw-opt))
+           (rr (resolve-path-strict raw)))
+      (if (not (eq (car rr) 'ok))
+        rr
+        (resolve-opt-specs root opts (cdr defs)
+          (cons (vec (at d 0) (cdr rr) (not (null raw-opt)) (at d 3)) acc))))))
 
 ;; Standalone CLI entrypoint for tools/scripts/update-bench-docs.aln.
 (def xa-cli-main () (!io !fs !exec !try)
@@ -569,6 +608,10 @@
                   (list "verify-results" 'str nil nil "Path to verification results JSON (the default file is optional)")
                   (list "conc-results" 'str nil nil "Path to ACR concurrency results JSON (the default file is optional)")
                   (list "ml-results" 'str nil nil "Path to Alien-ML benchmark results JSON (the default file is optional)")
+                  (list "db-results" 'str nil nil "Path to AlienDB benchmark results JSON (the default file is optional)")
+                  (list "web-results" 'str nil nil "Path to AlienWeb benchmark results JSON (the default file is optional)")
+                  (list "dw-results" 'str nil nil "Path to AlienDW benchmark results JSON (the default file is optional)")
+                  (list "ml-a100-results" 'str nil nil "Path to Alien-ML A100 inference results JSON (the default file is optional)")
                   (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
                   (list "quiet" 'flag nil nil "Suppress routine status output")))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
@@ -597,30 +640,18 @@
                       (raw-res (if (null (get opts "results"))
                                  (sh/path-join root "bench/results.json")
                                  (get opts "results")))
-                      (raw-ver (if (null (get opts "verify-results"))
-                                 (sh/path-join root "bench/verify/verif_results.json")
-                                 (get opts "verify-results")))
-                      (raw-conc (if (null (get opts "conc-results"))
-                                  (sh/path-join root "bench/acr/conc_bench/results.json")
-                                  (get opts "conc-results")))
-                      (raw-ml (if (null (get opts "ml-results"))
-                                (sh/path-join root "bench/ml/results.json")
-                                (get opts "ml-results")))
                       (res-r (resolve-path-strict raw-res))
-                      (ver-r (resolve-path-strict raw-ver))
-                      (conc-r (resolve-path-strict raw-conc))
-                      (ml-r (resolve-path-strict raw-ml)))
+                      (opt-defs
+                        (list
+                          (vec "verif" "verify-results" "bench/verify/verif_results.json" "verification results")
+                          (vec "conc" "conc-results" "bench/acr/conc_bench/results.json" "concurrency results")
+                          (vec "ml" "ml-results" "bench/ml/results.json" "ML results")
+                          (vec "db" "db-results" "bench/db/results.json" "DB results")
+                          (vec "web" "web-results" "bench/web/results.json" "Web results")
+                          (vec "dw" "dw-results" "bench/dw/results.json" "DW results")
+                          (vec "ml_a100" "ml-a100-results" "bench/ml/results_a100_infer.json" "A100 ML results")))
+                      (opts-r (resolve-opt-specs root opts opt-defs nil)))
                  (cond
-                   ((not (eq (car res-r) 'ok))
-                    (progn (print-err (cat "ERROR: " (cdr res-r))) 1))
-                   ((not (eq (car ver-r) 'ok))
-                    (progn (print-err (cat "ERROR: " (cdr ver-r))) 1))
-                   ((not (eq (car conc-r) 'ok))
-                    (progn (print-err (cat "ERROR: " (cdr conc-r))) 1))
-                   ((not (eq (car ml-r) 'ok))
-                    (progn (print-err (cat "ERROR: " (cdr ml-r))) 1))
-                   (t
-                    (run-update root (cdr res-r) (cdr ver-r) (not (null (get opts "verify-results")))
-                      (cdr conc-r) (not (null (get opts "conc-results")))
-                      (cdr ml-r) (not (null (get opts "ml-results")))
-                      (get opts "check") (get opts "quiet")))))))))))))
+                   ((not (eq (car res-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr res-r))) 1))
+                   ((not (eq (car opts-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr opts-r))) 1))
+                   (t (run-update root (cdr res-r) (cdr opts-r) (get opts "check") (get opts "quiet")))))))))))))
