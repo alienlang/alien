@@ -142,6 +142,7 @@ xa_air_rt_pal_lib_lifecycle_state() ->
                     ['and', ['!=', rb, 0], ['>', rcap, 0]],
                     ['call-void', "rt_pal_munmap_raw", rb, [shl, rcap, 3]]
                 ],
+                ['call-void', "rt_w2p_poa_drop", ['+', sc, 2672]],
                 ['if', ['u>', nc, 64], ['set!', nc, 64]],
                 [
                     'let',

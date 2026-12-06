@@ -295,6 +295,7 @@ func xaAirRtPalLibLifecycleState() any {
 						[]any{alSym("shl"), alSym("rcap"), 3},
 					},
 				},
+				[]any{alSym("call-void"), "rt_w2p_poa_drop", []any{alSym("+"), alSym("sc"), 2672}},
 				[]any{alSym("if"), []any{alSym("u>"), alSym("nc"), 64}, []any{alSym("set!"), alSym("nc"), 64}},
 				[]any{
 					alSym("let"),

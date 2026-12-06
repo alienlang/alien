@@ -2550,6 +2550,11 @@ function xaAirRtW2pLockPart10() {
         ],
         [
           sym("if"),
+          [sym("=="), sym("ab"), 1n],
+          [sym("tailcall"), "rt_w2p_poa_unref", [sym("load"), sym("i64"), sym("mp"), 0n]]
+        ],
+        [
+          sym("if"),
           [sym("=="), sym("ab"), 256n],
           [
             sym("let"),

@@ -91,6 +91,26 @@ taskset -c 0-7 /tmp/pmap-retained --call main --args '(131072 400 64)'
 
 The retained join keeps 25,600 results (3.125 GiB of payload) live. The `wire` case keeps the same number of distinct 8 KiB shared binaries live, isolating the hold table from the join's 1 MiB snapshot threshold.
 
+[`pmap_alloc_scaling.aln`](../bench/pmap_alloc_scaling.aln) separates the cost of allocating inside a task from the cost of returning what it allocated. Its arguments are `(mode items lanes rounds)`: mode `0` is pure arithmetic, `1` fills a fresh `lanes`-lane `f64-vec` (2048 lanes is 16 KiB) and returns only its sum, `2` returns the vector itself, and `3` and `4` do the same after a chain of 8 whole-vector ops. It prints the best and total round times in microseconds. Compare one core with eight:
+
+```sh
+build/alien -O2 --file bench/pmap_alloc_scaling.aln --bin /tmp/pmap-scale
+for cpus in 0 0-7; do
+  taskset -c $cpus /tmp/pmap-scale --call main --args '(2 64 2048 2000)'
+done
+```
+
+Task results are packed into per-worker output arenas and the caller copies a large batch of them back in parallel ([Zero-Copy Borrowed Fork-Join Parallelism](internals.md#zero-copy-borrowed-fork-join-parallelism)), so in steady state returning a medium vector makes no system call and retained results scale close to transient ones. Best round time (median of 5 runs) on a 192-vCPU AMD EPYC (Genoa) KVM guest:
+
+| Workload (`mode items lanes`) | 1 core | 8 cores | Speedup |
+|---|---|---|---|
+| Pure arithmetic (`0 64 2048`) | 135 µs | 22 µs | 6.1x |
+| Transient 16 KiB (`1 64 2048`) | 307 µs | 43 µs | 7.1x |
+| Retained 16 KiB (`2 64 2048`) | 224 µs | 55 µs | 4.1x |
+| Retained 16 KiB (`2 126 2048`) | 434 µs | 103 µs | 4.2x |
+| Retained 16 KiB, chunked (`2 256 2048`) | 1,000 µs | 201 µs | 5.0x |
+| Retained 64 KiB (`2 64 8192`) | 855 µs | 166 µs | 5.2x |
+
 ## 4. Concurrency Comparison (`--acr`, 6 Languages)
 
 Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **Node.js**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, using standard libraries only with zero external packages and bit-for-bit verified checksums. See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.md), [methodology](../bench/acr/conc_bench/README.md), and [raw JSON results](../bench/acr/conc_bench/results.json).
