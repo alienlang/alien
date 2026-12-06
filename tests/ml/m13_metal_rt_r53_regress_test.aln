@@ -9,6 +9,10 @@
 ;;;          scale rounded to 0); NaN and Inf weights now fail with a clear message and no leaked tensors.
 ;;;   R53-4: LlamaWeights / LlamaLayerW had no exported constructors, so only llama-random-weights could be
 ;;;          loaded, and mis-sized tensors are now refused before any upload.
+;;;   R55-1: extents in [2^30, 2^31) passed the config check, but fixnums are 61-bit signed, so two-extent size
+;;;          products wrapped (2^30 x 2^30 = -2^60, 2147352580 x 1073807362 = 8); extents are now below 2^30.
+;;;   R55-2: an eps that is finite in f64 but overflows or underflows f32 (1e100, 1e-40) loaded the whole model,
+;;;          then every forward failed with ERR_PARSE from the daemon's strtof; it is now refused up front.
 ;;; ALIEN_ML_RT_BIN=<path> tests a prebuilt daemon; otherwise rt-build-daemon builds (or reuses) one.
 
 (import exp.str :as s)
@@ -55,6 +59,68 @@
                  "llama-load!: ")
     (check! (cat "no tensors uploaded by rejected configs (active " (str (active sess)) ")") (fx= (active sess) h0))
     (print "[PASS] R53-1 llama-load! config validation: heads/kv-heads = 0, negative extents, max-seq = 0, theta = 0")
+    t))
+
+;; The test model with vocab, dim, ffn, layers and max-seq replaced (one head, one kv head).
+(def- big-cfg ((vocab i64) (dim i64) (ffn i64) (layers i64) (max-seq i64)) -> mtl/LlamaCfg
+  (mtl/make-llamacfg vocab dim 1 1 ffn layers max-seq 0.00001 10000.0))
+
+;; R55-1: every extent of 2^30 or more is refused, so no two-extent size product wraps a 61-bit fixnum, and
+;; the largest accepted extents give an exact product (weights-error then reports the mis-sized embedding).
+(def- check-extent-bounds! ((sess rt/RtSession) (w mtl/LlamaWeights)) -> bool (!io !fs !net !try)
+  (let ((h0 (active sess))
+        (msg "vocab, dim, heads, kv-heads, ffn and max-seq must be in [1, 2^30)"))
+    (expect-err! "vocab = dim = 2^30" (lambda () (mtl/llama-load! sess (big-cfg 1073741824 1073741824 128 0 32) 'f32 w))
+                 msg)
+    (expect-err! "vocab = 2147352580, dim = 1073807362"
+                 (lambda () (mtl/llama-load! sess (big-cfg 2147352580 1073807362 128 0 32) 'f32 w)) msg)
+    (expect-err! "max-seq = 2147352580, ffn = 1073807362"
+                 (lambda () (mtl/llama-load! sess (big-cfg 96 64 1073807362 0 2147352580) 'f32 w)) msg)
+    (let ((heads-cfg (mtl/make-llamacfg 96 64 1073741824 2 128 2 32 0.00001 10000.0)))
+      (expect-err! "heads = 2^30" (lambda () (mtl/llama-load! sess heads-cfg 'f32 w)) msg))
+    (expect-err! "layers = 2^30" (lambda () (mtl/llama-load! sess (big-cfg 96 64 128 1073741824 32) 'f32 w))
+                 "layers must be in [0, 2^30)")
+    (expect-err! "vocab = 2^30 - 1, dim = 2^30 - 2"
+                 (lambda () (mtl/llama-load! sess (big-cfg 1073741823 1073741822 128 0 32) 'f32 w))
+                 "embed must hold 1152921501385621506 values, got 6144")
+    (check! (cat "no tensors uploaded by rejected extents (active " (str (active sess)) ")") (fx= (active sess) h0))
+    (print "[PASS] R55-1 extents of 2^30 and (2147352580, 1073807362) refused; (2^30 - 1) x (2^30 - 2) stays exact")
+    t))
+
+;; The test model with eps replaced.
+(def- eps-cfg ((eps f64)) -> mtl/LlamaCfg
+  (mtl/make-llamacfg 96 64 4 2 128 2 32 eps 10000.0))
+
+;; Requires llama-load! to refuse every eps in es by name.
+(def- refuse-eps! ((sess rt/RtSession) (w mtl/LlamaWeights) (es (list f64))) -> bool (!io !fs !net !try)
+  (or (null es)
+      (and (expect-err! (cat "eps = " (f64->str (car es))) (lambda () (mtl/llama-load! sess (eps-cfg (car es)) 'f32 w))
+                        "eps must be 0, or above 2^-126 and finite as an f32")
+           (refuse-eps! sess w (cdr es)))))
+
+;; Requires every eps in es to load, run a 3-token forward on the daemon and free.
+(def- accept-eps! ((sess rt/RtSession) (w mtl/LlamaWeights) (es (list f64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null es)
+    t
+    (let* ((tag (cat " eps = " (f64->str (car es))))
+           (md (ok! (cat "llama-load!" tag) (mtl/llama-load! sess (eps-cfg (car es)) 'f32 w)))
+           (_f (ok! (cat "llama-forward!" tag) (mtl/llama-forward! sess md (list 3 14 15) 0)))
+           (_x (ok! (cat "llama-free!" tag) (mtl/llama-free! sess md))))
+      (accept-eps! sess w (cdr es)))))
+
+;; R55-2: MTL_RMSNORM parses eps with strtof and refuses an f32 overflow or underflow (ERANGE), so llama-load!
+;; refuses such an eps before any upload, and every eps it accepts, up to both f32 boundaries, runs a forward.
+(def- check-eps-bounds! ((sess rt/RtSession) (w mtl/LlamaWeights)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((h0 (active sess)))
+    ;; 1e-50 rounds to 0 in f32, 1.1754942106924411e-38 is the largest subnormal, 1.1754943508222875e-38 is
+    ;; 2^-126 (it prints just below 2^-126) and 3.402823567797337e38 rounds to +Inf.
+    (refuse-eps! sess w (list 1e100 1e-40 1e-50 1.1754942106924411e-38 1.1754943508222875e-38 3.402823567797337e38
+                              (num/f64-inf) (num/f64-nan) -0.00001))
+    (check! (cat "no tensors uploaded by refused eps (active " (str (active sess)) ")") (fx= (active sess) h0))
+    ;; 1.1754943508222878e-38 is the next f64 above 2^-126; 3.4028235e38 rounds down to FLT_MAX.
+    (accept-eps! sess w (list 0.0 -0.0 1.1754943508222878e-38 3.4028234663852886e38 3.4028235e38))
+    (check! (cat "accepted eps loads freed (active " (str (active sess)) ")") (fx= (active sess) h0))
+    (print "[PASS] R55-2 eps overflowing or underflowing f32 refused before upload; f32-edge eps load and forward")
     t))
 
 ;; Allocates one-element tensors until the daemon's slot table is full; returns their handles, newest first.
@@ -167,6 +233,8 @@
          (w (mtl/llama-random-weights (cfg 64 4 2 128) 7))
          (res (xa-try (lambda ()
                         (check-cfg-validation! sess w)
+                        (check-extent-bounds! sess w)
+                        (check-eps-bounds! sess w)
                         (check-load-cleanup! sess w)
                         (check-quant-edges!)
                         (check-constructors! sess w)
