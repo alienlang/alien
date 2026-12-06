@@ -758,7 +758,8 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
 
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-/// I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+/// I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+/// probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
 pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
@@ -767,14 +768,14 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 186) ||
+            (op > 191) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182) ||
             (op == 184) ||
             (op == 185)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..186: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..191: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -818,7 +819,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid VEX yyy operand in op ", op.to_string())
                     }
                 }
-                40 | 42 | 44 | 120 => {
+                40 | 42 | 44 | 187 | 120 => {
                     if (!(((alen == 4) || (alen == 5)) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -831,7 +832,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         None
                     }
                 }
-                41 | 43 | 45 => {
+                41 | 43 | 45 | 188 => {
                     if (!(((alen == 4) || (alen == 5)) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -999,6 +1000,39 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         None
                     } else {
                         concat(fn_name, "@", idx.to_string(), ": fence kind out of 0..2 in op 186")
+                    }
+                }
+                190 => {
+                    if (!((alen == 6) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i3(ins)))) &&
+                        al_truthy(&(xav_i32_ok_p(xav_i4(ins)))) &&
+                        al_truthy(&(fixnump(xav_i5(ins)))) &&
+                        (xav_i5(ins) >= 23) &&
+                        (xav_i5(ins) <= 27))) {
+                        concat(fn_name, "@", idx.to_string(), ": invalid SIB read-modify-write operand in op 190")
+                    } else if (xav_i2(ins) == 4) {
+                        concat(fn_name, "@", idx.to_string(), ": forbidden rsp (reg 4) as SIB index in op 190")
+                    } else {
+                        None
+                    }
+                }
+                191 => {
+                    if ((alen == 1) ||
+                        ((alen == 2) && al_truthy(&(fixnump(xav_i1(ins)))) && (xav_i1(ins) >= 0) && (xav_i1(ins) <= 31))) {
+                        None
+                    } else {
+                        concat(fn_name, "@", idx.to_string(), ": invalid align32 operand in op 191")
+                    }
+                }
+                189 => {
+                    if ((alen == 3) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {
+                        None
+                    } else {
+                        concat(fn_name, "@", idx.to_string(), ": invalid tzcnt-rr operands")
                     }
                 }
                 _ => {
@@ -2185,7 +2219,7 @@ pub fn xav_amir_raw_load_p(ins: Vec<Val>, rsp: i64, framed: bool, rc_frame: bool
         } else {
             xav_amir_hdr_has_p(aux1, nth(1, ins))
         }
-    } else if (op == 44) {
+    } else if ((op == 44) || (op == 187)) {
         (
             (!(xav_fp_base_ea(nth(2, ins), rsp, framed, fpm)).is_none()) ||
             (
@@ -2654,7 +2688,7 @@ fn xav_amir_update_vkind_b(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux:
 /// GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 pub fn xav_amir_escape_src(ins: Vec<Val>) -> i64 {
     match head(ins) {
-        3 | 39 | 41 | 43 | 45 | 72 | 73 | 74 | 136 | 144 => {
+        3 | 39 | 41 | 43 | 45 | 188 | 190 | 72 | 73 | 74 | 136 | 144 => {
             xav_i3(ins)
         }
         17 | 71 | 79 | 92 => {
@@ -3501,7 +3535,7 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
         } else {
             (m0 & ((b ^ 65535) & 65535))
         }
-    } } else { (if ((op == 40) || (op == 42) || (op == 44) || (op == 120)) { {
+    } } else { (if ((op == 40) || (op == 42) || (op == 44) || (op == 187) || (op == 120)) { {
         let b = xav_bit(nth(1, ins));
         if (al_truthy(&(xav_amir_llbl_reg_p(fpm, nth(2, ins)))) ||
             al_truthy(&(xav_amir_llbl_reg_p(fpm, nth(3, ins)))) ||
@@ -3587,8 +3621,11 @@ fn xav_amir_addr_read_op_p(op: i64) -> bool {
                             (
                                 (op == 44) ||
                                 (
-                                    (op == 53) ||
-                                    ((op == 70) || ((op == 72) || ((op == 73) || ((op == 120) || ((op == 135) || (op == 143))))))
+                                    (op == 187) ||
+                                    (
+                                        (op == 53) ||
+                                        ((op == 70) || ((op == 72) || ((op == 73) || ((op == 120) || ((op == 135) || (op == 143))))))
+                                    )
                                 )
                             )
                         )

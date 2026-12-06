@@ -274,7 +274,7 @@
       (list 0 "xfn_r28_pos_1") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5)
       (list 15 11 "xfn_r28_pos_1") (list 4 0 8) (list 7 "rt_tail_guard"))))
 
-;; Positive MIR fixtures 03, entries 32-46 of xav-air-mir-positive-tests, in original suite order.
+;; Positive MIR fixtures 03, entries 32-47 of xav-air-mir-positive-tests, in original suite order.
 (def- xav-air-mir-pos-group-03 () -> list
   (list
     ;; a handler that overwrites r11 before storing it
@@ -362,6 +362,11 @@
     ;; MIR shape pre-check (xav-amir-shape-err) and every later pass (negatives 675, 676)
     (xav-amir-pos "air-mir-pos-r16-ror64-op183" "xfn_r16r_pos_1" 0 t
       (list 0 "xfn_r16r_pos_1") (list 1 0 7) (list 183 0 33) (list 1 1 6) (list 183 1 1) (list 183 1 63) (list 21))
+    ;; P1c: scale-1 SIB qword load/store (187/188, r12 index), tzcnt (189) and SIB read-modify-write (190) pass
+    ;; every MIR pass on a raw buffer (negatives 687..689)
+    (xav-amir-pos "air-mir-pos-p1c-sib-tzcnt-rmw" "xfn_p1c_pos_1" 0 t
+      (list 0 "xfn_p1c_pos_1") (list 187 0 7 6) (list 188 7 6 0 8) (list 189 1 0) (list 190 7 6 1 16 26)
+      (list 190 7 6 2 0 23) (list 1 0 1) (list 21))
     ;; S2 MMIO hardware I/O fences (op 186: 0=lfence, 1=sfence, 2=mfence) pass MIR shape/bounds/dataflow
     (xav-amir-pos "air-mir-pos-s2-io-fence-op186" "xfn_s2_pos_1" 0 t
       (list 0 "xfn_s2_pos_1") (list 1 0 7) (list 186 0) (list 186 1) (list 186 2) (list 21))
@@ -1116,7 +1121,7 @@
     (cons "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183")
-    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..186: 182")
+    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..191: 182")
     (cons "air-mir-neg-w10-nhr-unsaved-r12" "xfn_w10_677@5: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-w10-nhr-wrong-slot" "xfn_w10_678@6: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-w10-nhr-dirty-r12-ret" "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg")
@@ -1126,7 +1131,11 @@
     (cons "air-mir-neg-w10-nhr-trap-before-save" "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save")
     (cons "air-mir-neg-s2-fence-kind-3" "xfn_s2_684@2: fence kind out of 0..2 in op 186")
     (cons "air-mir-neg-s2-fence-kind-float" "xfn_s2_685@2: fence kind out of 0..2 in op 186")
-    (cons "air-mir-neg-s2-fence-extra-arg" "xfn_s2_686@2: fence kind out of 0..2 in op 186")))
+    (cons "air-mir-neg-s2-fence-extra-arg" "xfn_s2_686@2: fence kind out of 0..2 in op 186")
+    (cons "air-mir-neg-p1c-rmw-cmp-alu" "xfn_p1c_687@2: invalid SIB read-modify-write operand in op 190")
+    (cons "air-mir-neg-p1c-rmw-rsp-index" "xfn_p1c_688@2: forbidden rsp (reg 4) as SIB index in op 190")
+    (cons "air-mir-neg-p1c-tzcnt-arity" "xfn_p1c_689@2: invalid tzcnt-rr operands")
+    (cons "air-mir-neg-p1c-rmw-float-alu" "xfn_p1c_690@2: invalid SIB read-modify-write operand in op 190")))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.

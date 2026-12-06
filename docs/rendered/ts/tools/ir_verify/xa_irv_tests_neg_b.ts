@@ -8725,6 +8725,46 @@ function xavAirNegGroup38(): readonly unknown[] {
       [1n, 0n, 7n],
       [186n, 1n, 2n],
       [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-p1c-rmw-cmp-alu",
+      "xfn_p1c_687",
+      0n,
+      true,
+      [0n, "xfn_p1c_687"],
+      [1n, 0n, 7n],
+      [190n, 7n, 0n, 1n, 0n, 22n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-p1c-rmw-rsp-index",
+      "xfn_p1c_688",
+      0n,
+      true,
+      [0n, "xfn_p1c_688"],
+      [1n, 0n, 7n],
+      [190n, 7n, 4n, 1n, 0n, 26n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-p1c-tzcnt-arity",
+      "xfn_p1c_689",
+      0n,
+      true,
+      [0n, "xfn_p1c_689"],
+      [1n, 0n, 7n],
+      [189n, 0n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-p1c-rmw-float-alu",
+      "xfn_p1c_690",
+      0n,
+      true,
+      [0n, "xfn_p1c_690"],
+      [1n, 0n, 7n],
+      [190n, 7n, 0n, 1n, 0n, 23.5],
+      [21n]
     )
   ];
 }

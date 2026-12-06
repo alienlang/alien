@@ -1299,7 +1299,7 @@ func xavAirMirPosGroup02() []any {
 	}
 }
 
-// Positive MIR fixtures 03, entries 32-46 of xav-air-mir-positive-tests, in original suite order.
+// Positive MIR fixtures 03, entries 32-47 of xav-air-mir-positive-tests, in original suite order.
 // local
 func xavAirMirPosGroup03() []any {
 	return []any{
@@ -1647,6 +1647,20 @@ func xavAirMirPosGroup03() []any {
 			[]any{1, 1, 6},
 			[]any{183, 1, 1},
 			[]any{183, 1, 63},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-p1c-sib-tzcnt-rmw",
+			"xfn_p1c_pos_1",
+			0,
+			true,
+			[]any{0, "xfn_p1c_pos_1"},
+			[]any{187, 0, 7, 6},
+			[]any{188, 7, 6, 0, 8},
+			[]any{189, 1, 0},
+			[]any{190, 7, 6, 1, 16, 26},
+			[]any{190, 7, 6, 2, 0, 23},
+			[]any{1, 0, 1},
 			[]any{21},
 		),
 		xavAmirPos(
@@ -2479,7 +2493,7 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..186: 182"),
+		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..191: 182"),
 		alCons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -2490,6 +2504,10 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-s2-fence-kind-3", "xfn_s2_684@2: fence kind out of 0..2 in op 186"),
 		alCons("air-mir-neg-s2-fence-kind-float", "xfn_s2_685@2: fence kind out of 0..2 in op 186"),
 		alCons("air-mir-neg-s2-fence-extra-arg", "xfn_s2_686@2: fence kind out of 0..2 in op 186"),
+		alCons("air-mir-neg-p1c-rmw-cmp-alu", "xfn_p1c_687@2: invalid SIB read-modify-write operand in op 190"),
+		alCons("air-mir-neg-p1c-rmw-rsp-index", "xfn_p1c_688@2: forbidden rsp (reg 4) as SIB index in op 190"),
+		alCons("air-mir-neg-p1c-tzcnt-arity", "xfn_p1c_689@2: invalid tzcnt-rr operands"),
+		alCons("air-mir-neg-p1c-rmw-float-alu", "xfn_p1c_690@2: invalid SIB read-modify-write operand in op 190"),
 	}
 }
 

@@ -1380,6 +1380,13 @@ function xaBeX64EmitLoadEx(dstXloc, args, dty, atomP, zextP, locMap, vmap, fr, d
       const __th_3 = xaBeX64WrapRegWidth(rd, "i8", true, __th_2);
       return xaBeX64StoreGpr(dstXloc, rd, __th_3);
     }
+  } else if ((al_truthy(xaBeX64W64P(mty)) &&
+    (al_truthy(xaBeX64SibRegsOkP(bg, og)) || al_truthy(xaBeX64SibRegsOkP(og, bg))))) {
+    const swapBo = al_bool((!(al_truthy(xaBeX64SibRegsOkP(bg, og)))));
+    const rd = ((dg >= 0n) ? dg : 11n);
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([187n, rd, (al_truthy(swapBo) ? og : bg), (al_truthy(swapBo) ? bg : og)], __th_1);
+    return xaBeX64StoreGpr(dstXloc, rd, __th_2);
   } else {
     const useT0 = (
       al_bool((dg < 0n)) &&
@@ -1633,6 +1640,19 @@ function xaBeX64EmitStore(args, scP, locMap, vmap, fr, dataMap, st) {
       return xaBeX64Emit([41n, sb, si, 11n], __th_2);
     }
   } else if (((!al_truthy(scP)) &&
+    al_truthy(xaBeX64W64P(mty)) &&
+    (al_truthy(xaBeX64SibRegsOkP(bg, og)) || al_truthy(xaBeX64SibRegsOkP(og, bg))))) {
+    const swapBo = al_bool((!(al_truthy(xaBeX64SibRegsOkP(bg, og)))));
+    const sb = (al_truthy(swapBo) ? og : bg);
+    const si = (al_truthy(swapBo) ? bg : og);
+    if ((vg >= 0n)) {
+      return xaBeX64Emit([188n, sb, si, vg], st);
+    } else {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(opVal, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit([188n, sb, si, 11n], __th_2);
+    }
+  } else if (((!al_truthy(scP)) &&
     (!(al_equal(mty, "b1"))) &&
     ((vg >= 0n) ||
       (al_truthy(xaBeX64W64P(mty)) && (!(xaBeX64ConstI32IfOk(opVal, null, dataMap) === null)))))) {
@@ -1735,13 +1755,13 @@ function xaBeX64ImmScale(opSc) {
   }
 }
 
-/** Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and rsp/r12 index). */
+/** Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and an rsp index). */
 function xaBeX64SibRegsOkP(bg, ig) {
   return (
     al_bool((bg >= 0n)) &&
     (
       al_bool((!(bg === 11n))) &&
-      (al_bool((ig >= 0n)) && (al_bool((!(ig === 11n))) && al_bool((!((ig & 7n) === 4n)))))
+      (al_bool((ig >= 0n)) && (al_bool((!(ig === 11n))) && al_bool((!(ig === 4n)))))
     )
   );
 }
@@ -1823,6 +1843,12 @@ function xaBeX64EmitLoadxEx(dstXloc, args, dty, zextP, locMap, vmap, fr, dataMap
     const st0 = (al_truthy(sibLoadIdx) ? xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, st) : (al_truthy(sibLoadBase) ? xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, dataMap, st) : st));
     const __th_1 = st0;
     const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [44n, rd, sibB, sibI] : [44n, rd, sibB, sibI, dispVal]), __th_1);
+    return xaBeX64StoreGpr(dstXloc, rd, __th_2);
+  } else if ((al_truthy(sibOk) && (scVal === 1n) && al_truthy(xaBeX64W64P(mty)))) {
+    const rd = ((dg >= 0n) ? dg : 11n);
+    const st0 = (al_truthy(sibLoadIdx) ? xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, st) : (al_truthy(sibLoadBase) ? xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, dataMap, st) : st));
+    const __th_1 = st0;
+    const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [187n, rd, sibB, sibI] : [187n, rd, sibB, sibI, dispVal]), __th_1);
     return xaBeX64StoreGpr(dstXloc, rd, __th_2);
   } else if ((al_truthy(sibOk) && (scVal === 4n) && al_equal(mty, "i32"))) {
     const rd = ((dg >= 0n) ? dg : 11n);
@@ -1952,7 +1978,7 @@ function xaBeX64EmitStorex(args, valtbl, locMap, vmap, fr, dataMap, st) {
   );
   const sibOp = ((al_truthy(sibOk) &&
     (scVal === 8n) &&
-    (al_equal(mty, "i64") || al_equal(mty, "val") || al_equal(mty, "ptr"))) ? 45n : ((al_truthy(sibOk) && (scVal === 4n) && al_equal(mty, "i32")) ? 43n : ((al_truthy(sibOk) && (scVal === 1n) && al_equal(mty, "i8")) ? 41n : 0n)));
+    (al_equal(mty, "i64") || al_equal(mty, "val") || al_equal(mty, "ptr"))) ? 45n : ((al_truthy(sibOk) && (scVal === 1n) && al_truthy(xaBeX64W64P(mty))) ? 188n : ((al_truthy(sibOk) && (scVal === 4n) && al_equal(mty, "i32")) ? 43n : ((al_truthy(sibOk) && (scVal === 1n) && al_equal(mty, "i8")) ? 41n : 0n))));
   if ((sibOp > 0n)) {
     if (al_truthy(sibLoadIdx)) {
       const __th_1 = st;

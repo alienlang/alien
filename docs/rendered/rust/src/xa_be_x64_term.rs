@@ -2614,16 +2614,19 @@ pub fn xa_be_x64_try_sib_mem_tail(insts: Val, m_idx: Val, n: Val, pname: Val, bg
         let d0 = head(dsts);
         let dty = xa_air_v_dst_type(d0).to_string();
         let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)).to_string() } else { dty });
-        if ((k == 3) && al_truthy(&(xa_be_x64_w64_p(mty))) && al_truthy(&(xa_be_x64_w64_p(dty)))) {
+        if (((k == 3) || (k == 0)) &&
+            al_truthy(&(xa_be_x64_w64_p(mty))) &&
+            al_truthy(&(xa_be_x64_w64_p(dty)))) {
             let dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr);
             let dg = xa_be_x64_op_gpr_id(dx);
             let rd = (if (dg >= 0) { dg } else { 11 });
+            let lop = (if (k == 3) { 44 } else { 187 });
             cons(
                 1,
                 {
                     let __th_1 = st;
                     let __th_2 = xa_be_x64_emit(
-                        (if (disp == 0) { vec![44, rd, bg, ig] } else { vec![44, rd, bg, ig, disp] }),
+                        (if (disp == 0) { vec![lop, rd, bg, ig] } else { vec![lop, rd, bg, ig, disp] }),
                         __th_1
                     );
                     xa_be_x64_store_gpr(dx, rd, __th_2)
@@ -2677,7 +2680,7 @@ pub fn xa_be_x64_try_sib_mem_tail(insts: Val, m_idx: Val, n: Val, pname: Val, bg
         let op_val = nth(2, rem);
         let vty = xa_air_v_op_type(op_val, xa_air_fn_valtbl(air_fn));
         let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { (if (!vty.is_none()) { vty } else { "i64" }) }).to_string();
-        let sop = (if ((k == 3) && al_truthy(&(xa_be_x64_w64_p(mty)))) { 45 } else { (if ((k == 2) && (mty == "i32")) { 43 } else { (if ((k == 0) && (mty == "i8")) { 41 } else { 0 }) }) });
+        let sop = (if ((k == 3) && al_truthy(&(xa_be_x64_w64_p(mty)))) { 45 } else { (if ((k == 0) && al_truthy(&(xa_be_x64_w64_p(mty)))) { 188 } else { (if ((k == 2) && (mty == "i32")) { 43 } else { (if ((k == 0) && (mty == "i8")) { 41 } else { 0 }) }) }) });
         if (sop == 0) {
             None
         } else {
@@ -2811,14 +2814,18 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
         let oplen = opstr.len();
         let c0 = (if (oplen > 0) { al_at(opstr, 0) } else { 0 });
         let c2 = (if (oplen > 2) { al_at(opstr, 2) } else { 0 });
-        let has_next = (al_wrap((i + 1)) < n);
+        let rmw = xa_be_x64_rmw_entry(ctx, ins);
+        let has_next = (
+            (al_wrap((i + 1)) < n) &&
+            (!(al_truthy(&(xa_be_x64_rmw_near_p(ctx, insts, al_wrap((i + 1)), al_wrap((i + 4)), n)))))
+        );
         let ins1 = (if al_truthy(&(has_next)) { xa_air_v_inst_at(insts, al_wrap((i + 1))) } else { None });
         let vfused = if (al_truthy(&(has_next)) && (c0 == 118)) {
             xa_be_x64_try_vload_widen(ins, ins1, ctx, st)
         } else {
             None
         };
-        let rot = if ((c0 == 108) && (c2 == 115)) {
+        let rot = if (al_truthy(&(has_next)) && (c0 == 108) && (c2 == 115)) {
             xa_be_x64_try_rotate(insts, i, n, air_fn, ctx, st)
         } else {
             None
@@ -2828,7 +2835,11 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
         } else {
             None
         };
-        if (!rot.is_none()) {
+        if al_eq(rmw, sym("skip")) {
+            xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st)
+        } else if (!rmw.is_none()) {
+            xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, xa_be_x64_emit_rmw(rmw, ctx, st))
+        } else if (!rot.is_none()) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
         } else if (!vfused.is_none()) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
@@ -3378,14 +3389,25 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
         } else if ((op < 0) ||
-            (op > 186) ||
+            (op > 191) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182) ||
             (op == 184) ||
             (op == 185)) {
-            cons(concat("opcode out of range 0..186 at #", idx.to_string()), errs)
+            cons(concat("opcode out of range 0..191 at #", idx.to_string()), errs)
+        } else if (op == 191) {
+            if (tail(ins).is_none() ||
+                (tail(tail(ins)).is_none() &&
+                    numberp(nth(1, ins)) &&
+                    (!(f64p(nth(1, ins)))) &&
+                    (nth(1, ins) >= 0) &&
+                    (nth(1, ins) <= 31))) {
+                errs
+            } else {
+                cons(concat("invalid align32 padding at #", idx.to_string()), errs)
+            }
         } else if (op == 186) {
             let kind = nth(1, ins);
             if (pairp(tail(ins)) &&
@@ -3529,6 +3551,7 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         (op == 56) ||
         (op == 69) ||
         (op == 78) ||
+        (op == 189) ||
         (op == 79) ||
         (op == 80) ||
         (op == 82) ||
@@ -3694,9 +3717,15 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         (op == 42) ||
         (op == 43) ||
         (op == 44) ||
+        (op == 187) ||
         (op == 45) ||
+        (op == 188) ||
         (op == 120)) {
-        let idx_r = (if ((op == 41) || (op == 43) || (op == 45)) { nth(2, ins) } else { nth(3, ins) });
+        let idx_r = if ((op == 41) || (op == 43) || (op == 45) || (op == 188)) {
+            nth(2, ins)
+        } else {
+            nth(3, ins)
+        };
         let t4 = tail(tail(tail(tail(ins))));
         if (!(al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
             al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
@@ -3706,6 +3735,20 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
             cons(concat("illegal rsp SIB index at #", idx.to_string()), errs)
         } else if (pairp(t4) && (!(numberp(head(t4)) && al_truthy(&(xa_be_x64_i32_fits(head(t4))))))) {
             cons(concat("invalid SIB disp at #", idx.to_string()), errs)
+        } else {
+            errs
+        }
+    } else if (op == 190) {
+        if (!((xa_list_len(ins) == 6) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(3, ins)))) &&
+            numberp(nth(4, ins)) &&
+            al_truthy(&(xa_be_x64_i32_fits(nth(4, ins)))) &&
+            al_truthy(&(xa_be_x64_rmw_alu_p(nth(5, ins)))))) {
+            cons(concat("invalid SIB read-modify-write operand at #", idx.to_string()), errs)
+        } else if (nth(2, ins) == 4) {
+            cons(concat("illegal rsp SIB index at #", idx.to_string()), errs)
         } else {
             errs
         }
@@ -3769,11 +3812,11 @@ pub fn xa_be_x64_chk_neg_rbp_p(ins: Val) -> Val {
             148 => {
                 ((nth(2, ins) == 5) && (numberp(nth(5, ins)) && (nth(5, ins) < 0)))
             }
-            40 | 42 | 44 | 120 => {
+            40 | 42 | 44 | 187 | 120 => {
                 let t4 = tail(tail(tail(tail(ins))));
                 ((nth(2, ins) == 5) && (pairp(t4) && (numberp(head(t4)) && (head(t4) < 0))))
             }
-            41 | 43 | 45 => {
+            41 | 43 | 45 | 188 | 190 => {
                 let t4 = tail(tail(tail(tail(ins))));
                 ((nth(1, ins) == 5) && (pairp(t4) && (numberp(head(t4)) && (head(t4) < 0))))
             }

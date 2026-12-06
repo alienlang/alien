@@ -661,10 +661,201 @@
        (error "Alien-S S1: cap_mint should keep exactly one value guard"))
       (t t))))
 
+;; Leaves for the loop-versioning, eager-condition, nonzero-ctz and read-modify-write probes (see
+;; xa-os-s-emit-p1c-probe); p1c_probe returns 42 when every result matches.
+(def xa-os-s-p1c-src ()
+  '((def scan_words ((buf (slice u8))) -> i64
+      (let* ((off i64 0) (n i64 (len buf)) (acc i64 0))
+        (while (and (>= off 0) (<= off (- n 8)))
+          (set! acc (+ acc (load-u64 buf off)))
+          (set! off (+ off 8)))
+        (return acc)))
+    (def nest_sum ((buf (slice u8))) -> i64
+      (let ((i i64 0) (acc i64 0) (n i64 (len buf)))
+        (while (<= i (- n 8))
+          (let ((j i64 0))
+            (while (< j (+ n 1))
+              (set! j (+ j 4)))
+            (set! acc (+ acc (+ j (load-u64 buf i)))))
+          (set! i (+ i 8)))
+        (return acc)))
+    (def ctz_plain ((a i64)) -> i64 (return (ctz a)))
+    (def ctz_guard ((a i64)) -> i64
+      (if (!= a 0) (return (ctz a)))
+      (return 99))
+    (def ctz_notm1 ((w i64)) -> i64
+      (if (!= w -1) (return (ctz (bit-not w))))
+      (return 99))
+    (def rmw_and ((buf (slice u8 mut)) (off i64) (m i64)) -> i64
+      (let ((w i64 (load-u64 buf off)))
+        (put-u64! buf off (bit-and w m))
+        (return (load-u64 buf off))))
+    (def rmw_shl ((buf (slice u8 mut)) (off i64) (y i64)) -> i64
+      (let ((w i64 (load-u64 buf off)))
+        (put-u64! buf off (+ w (shl y 3)))
+        (return (load-u64 buf off))))
+    (def eager_big ((a i64)) -> i64
+      (if (< a 0) (return 4611686018427387904))
+      (return 0))
+    (def eager3 ((a i64) (b i64) (c i64)) -> i64
+      (if (and (> a 0) (< b 9) (not (or (= a b) (= b c)))) (return 1))
+      (return 0))
+    (def eager2 ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (and (!= b 0) (> a 5))) (return 0))
+      (return 1))
+    (def p1c_probe ((buf (slice u8 mut))) -> i64
+      (if (< (len buf) 16) (return (+ 40 (call-leaf scan_words buf))))
+      (put-u64! buf 0 5)
+      (put-u64! buf 8 7)
+      (if (!= (call-leaf scan_words buf) 12) (return 1))
+      (if (!= (call-leaf ctz_plain 0) 64) (return 2))
+      (if (!= (call-leaf ctz_plain 40) 3) (return 3))
+      (if (!= (call-leaf ctz_guard 0) 99) (return 4))
+      (if (!= (call-leaf ctz_guard 48) 4) (return 5))
+      (if (!= (call-leaf ctz_notm1 -1) 99) (return 6))
+      (if (!= (call-leaf ctz_notm1 -9) 3) (return 7))
+      (if (!= (call-leaf rmw_and buf 8 13) 5) (return 8))
+      (if (!= (load-u64 buf 8) 5) (return 9))
+      (if (!= (+ (call-leaf eager2 3 0) (call-leaf eager2 7 0)) 2) (return 10))
+      (if (!= (+ (call-leaf eager2 -1 0) (call-leaf eager2 7 1)) 0) (return 11))
+      (if (!= (call-leaf nest_sum buf) 50) (return 12))
+      (if (!= (+ (call-leaf eager3 1 2 4) (+ (call-leaf eager3 1 2 2) (call-leaf eager3 0 2 4))) 1) (return 15))
+      (if (!= (+ (call-leaf eager3 2 2 4) (+ (call-leaf eager3 1 9 4) (call-leaf eager3 1 4 4))) 0) (return 16))
+      (if (!= (call-leaf rmw_shl buf 0 2) 21) (return 13))
+      (if (!= (+ (call-leaf eager_big -1) (call-leaf eager_big 1)) 4611686018427387904) (return 14))
+      (return 42))))
+
+;; Emits the probe ELF calling p1c_probe on a 16-byte buffer with claimed length `n`: 16 checks every result
+;; (exit 42), -8 skips the versioned loop (exit 40), and -2^63 makes the loop test wrap so the slow copy's guard
+;; must trap (exit 99).
+(def xa-os-s-emit-p1c-probe (target n out) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-os-s-p1c-src)))
+         (m (xa-os-s-lower-and-verify routines target))
+         (labels (xa-os-s-build-labels routines (map)))
+         (data (list (list 0 "probe_buf") (list 49 16) (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (lea-rip 7 "probe_buf") (mov-ri 6 n)
+                               (call "p1c_probe")
+                               (mov-rr 7 0) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "probe_buf"))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 n nil))
+                        '((bl "p1c_probe") (movz 8 93 0) (svc 0))))))
+    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
+
+;; True when the flattened x86-64 IR of function `nm` in module routines `rs` contains an instruction with opcode op.
+(def xa-os-s-ir-has-op-p (rs nm op)
+  (let* ((m (xa-os-s-lower-and-verify rs "x86-64"))
+         (res (xa-be-x64-compile-mod-opts m (xa-os-s-build-labels rs (map)) (xa-cmod-new) nil t))
+         (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res)))))
+    (xa-os-s-irs-fn-op-p irs nm op)))
+
+;; Walk of xa-os-s-ir-has-op-p over per-function IR lists (each holding its entry label `(0 nm)`).
+(def xa-os-s-irs-fn-op-p (irs nm op)
+  (cond
+    ((null irs) (error (cat "Alien-S P1c: missing IR for " nm)))
+    ((xa-os-s-ir-op-in-p (car irs) (list 0 nm)) (xa-os-s-ir-op-in-p (car irs) op))
+    (t (xa-os-s-irs-fn-op-p (cdr irs) nm op))))
+
+;; True when some instruction of ir has opcode op (or, for a list op, equals it).
+(def xa-os-s-ir-op-in-p (ir op)
+  (cond
+    ((null ir) nil)
+    ((if (pairp op) (equal (car ir) op) (equal (car (car ir)) op)) t)
+    (t (xa-os-s-ir-op-in-p (cdr ir) op))))
+
+;; Code generation facts of the Layer-0 tuning: a slice loop needing `len >= 0` is versioned (the bounds trap stays
+;; only in the slow copy), a guarded ctz is a bare tzcnt (189) while an unguarded one keeps bsf (78), the bitmap
+;; free is one read-modify-write (190) with SIB loads/stores (187/188), and `pte_check` returns eager 0/1 bits.
+(def xa-os-s-check-p1c-codegen ()
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-os-s-p1c-src)))
+         (fns (xa-air-mod-funcs (xa-os-s-lower-and-verify rs "x86-64")))
+         (scan (xa-os-s-find-fn fns "scan_words"))
+         (krs (xa-air-rt-s-expand-mod (xa-os-s-kernel-mod-src)))
+         (pte (xa-os-s-find-fn (xa-air-mod-funcs (xa-os-s-lower-and-verify krs "x86-64")) "pte_check")))
+    (cond
+      ((not (and (fx= (xa-os-s-count-op scan "l.load") 2)
+                 (fx= (xa-os-s-count-traps (xa-air-fn-blocks scan) 0 (xa-air-v-nblks (xa-air-fn-blocks scan)) 0) 1)))
+       (error "Alien-S P1c: scan_words should be versioned with one guarded copy"))
+      ((not (and (xa-os-s-ir-has-op-p rs "ctz_guard" 189) (not (xa-os-s-ir-has-op-p rs "ctz_guard" 78))
+                 (xa-os-s-ir-has-op-p rs "ctz_notm1" 189)))
+       (error "Alien-S P1c: guarded ctz should lower to a bare tzcnt"))
+      ((not (and (xa-os-s-ir-has-op-p rs "ctz_plain" 78) (not (xa-os-s-ir-has-op-p rs "ctz_plain" 189))))
+       (error "Alien-S P1c: unguarded ctz must keep the zero-safe bsf/cmov form"))
+      ((not (and (xa-os-s-ir-has-op-p rs "rmw_and" 190) (xa-os-s-ir-has-op-p rs "rmw_shl" 190) (xa-os-s-ir-has-op-p krs "phys_free_frame" 190)
+                 (xa-os-s-ir-has-op-p krs "phys_alloc_frame" 187) (xa-os-s-ir-has-op-p krs "phys_alloc_frame" 188)))
+       (error "Alien-S P1c: bitmap leaves should use SIB loads/stores and a read-modify-write"))
+      ((not (and (fx= (xa-os-s-count-op pte "l.zext") 2) (fx= (xa-os-s-count-op pte "l.or") 1)))
+       (error "Alien-S P1c: pte_check should return eager 0/1 bits"))
+      ;; Three conjuncts with a nested negated `or`: four zext bits folded into binary and/or, no short circuit.
+      ((let ((e3 (xa-os-s-find-fn fns "eager3")))
+         (not (and (fx= (xa-os-s-count-op e3 "l.zext") 4) (fx= (xa-os-s-count-op e3 "l.and") 3)
+                   (fx= (xa-os-s-count-op e3 "l.or") 0))))
+       (error "Alien-S P1c: eager3 should fold four 0/1 bits into binary and/or"))
+      (t t))))
+
+;; IR of an align32 probe: a branch over k one-byte pushes and an `align32` (191) to label xa_a32_L.
+(def xa-os-s-a32-ir (k acc)
+  (if (<= k 0)
+    (append (list (list 0 "xa_a32_f") (list 7 "xa_a32_L")) acc (list (list 191) (list 0 "xa_a32_L") (list 21)))
+    (xa-os-s-a32-ir (- k 1) (cons (list 18 0) acc))))
+
+;; For one shift k and base vbase: the chunk relaxer and the streaming encoder place xa_a32_L at the same 32-byte
+;; aligned offset and emit exactly as many bytes as they sized (an unaligned base takes the offset-relative path).
+(def xa-os-s-a32-one-ok-p (k vbase)
+  (let* ((ir (xa-os-s-a32-ir k nil))
+         (rel (xa-relax-code-chunk ir 0 vbase nil))
+         (cbytes (xa-enc-chunks-len (xa-pass2-raw-loop (nth 2 rel) 0 vbase (nth 1 rel) nil) 0))
+         (cl (- (xa-lbl-get-val "xa_a32_L" (nth 1 rel)) vbase))
+         (sst (xa-stream-add-ir ir vbase (xa-stream-new 0 nil)))
+         (sbytes (xa-enc-chunks-len (nth 2 sst) 0))
+         (sl (- (xa-lbl-get-val "xa_a32_L" (nth 1 sst)) vbase)))
+    (and (= cbytes (car rel)) (= sbytes (car sst)) (= cl sl) (= (mod cl 32) 0) (= (car rel) (car sst)))))
+
+;; A relaxed `(191 n)` is n fixed bytes in both encoders, with or without a branch over it, at any base.
+(def xa-os-s-a32-fixed-ok-p (n vbase br)
+  (let* ((ir (append (list (list 0 "xa_a32_f")) (if br (list (list 7 "xa_a32_L")) nil)
+               (list (list 191 n) (list 0 "xa_a32_L") (list 21))))
+         (want (+ n (if br 2 0)))
+         (rel (xa-relax-code-chunk ir 0 vbase nil))
+         (cbytes (xa-enc-chunks-len (xa-pass2-raw-loop (nth 2 rel) 0 vbase (nth 1 rel) nil) 0))
+         (sst (xa-stream-add-ir ir vbase (xa-stream-new 0 nil)))
+         (sbytes (xa-enc-chunks-len (nth 2 sst) 0)))
+    (and (= cbytes (car rel)) (= sbytes (car sst))
+         (= (- (xa-lbl-get-val "xa_a32_L" (nth 1 rel)) vbase) want)
+         (= (- (xa-lbl-get-val "xa_a32_L" (nth 1 sst)) vbase) want))))
+
+;; Backward conditional branch over `align32` padding near the rel8 limit: k + 90 pushes, an align32, then `jne` to
+;; the top; both encoders must agree on the bytes and on where the loop label lands.
+(def xa-os-s-a32-back-ok-p (k vbase)
+  (let* ((ir (append (list (list 0 "xa_a32_f") (list 0 "xa_a32_T")) (cdr (cdr (xa-os-s-a32-ir (+ k 90) nil)))))
+         (ir2 (append (reverse (cdr (reverse ir))) (list (list 5 "ne" "xa_a32_T") (list 21))))
+         (rel (xa-relax-code-chunk ir2 0 vbase nil))
+         (cbytes (xa-enc-chunks-len (xa-pass2-raw-loop (nth 2 rel) 0 vbase (nth 1 rel) nil) 0))
+         (sst (xa-stream-add-ir ir2 vbase (xa-stream-new 0 nil)))
+         (sbytes (xa-enc-chunks-len (nth 2 sst) 0)))
+    (and (= cbytes (car rel)) (= sbytes (car sst)) (= (car rel) (car sst))
+         (= (mod (- (xa-lbl-get-val "xa_a32_L" (nth 1 rel)) vbase) 32) 0)
+         (= (xa-lbl-get-val "xa_a32_L" (nth 1 rel)) (xa-lbl-get-val "xa_a32_L" (nth 1 sst))))))
+
+;; Sweeps every 32-byte residue on a 32-aligned and a 16-aligned (not 32-aligned) base.
+(def xa-os-s-check-align32 (k)
+  (cond
+    ((> k 40) t)
+    ((not (and (xa-os-s-a32-one-ok-p k 4194304) (xa-os-s-a32-one-ok-p k 4194320)
+               (xa-os-s-a32-back-ok-p k 4194304) (xa-os-s-a32-back-ok-p k 4194320)
+               (xa-os-s-a32-one-ok-p (+ k 90) 4194304) (xa-os-s-a32-one-ok-p (+ k 90) 4194320)
+               (or (> k 31) (and (xa-os-s-a32-fixed-ok-p k 4194304 t) (xa-os-s-a32-fixed-ok-p k 4194320 t)
+                                 (xa-os-s-a32-fixed-ok-p k 4194304 nil) (xa-os-s-a32-fixed-ok-p k 4194320 nil)))))
+     (error (cat "Alien-S P1c: align32 relax/stream mismatch at shift " (str k))))
+    (t (xa-os-s-check-align32 (+ k 1)))))
+
 ;; Runs all S1 static negative tests, BCE checks, shaker checks, and AArch64 + x86-64 AIR/MIR checks.
 (def xa-os-s-check-static () !try
   (xa-os-s-check-bce-and-shaker)
   (xa-os-s-check-leaf-codegen)
+  (xa-os-s-check-p1c-codegen)
+  (xa-os-s-check-align32 0)
   (xa-os-s-assert-reject "direct-cycle"
     '((def rec ((x i64)) -> i64 (return (call-leaf rec x)))) "recursive call-leaf cycle")
   (xa-os-s-assert-reject "mutual-cycle"
@@ -688,6 +879,10 @@
     '((struct-layout S (a u64) (a u32))) "duplicate struct field")
   (xa-os-s-assert-reject "bad-field-ty"
     '((struct-layout S (a f64))) "field type must be")
+  (xa-os-s-assert-reject "eager-if-literal-range"
+    '((def f ((x i64)) -> i64 (return (if (< x 0) 9223372036854775808 0)))) "i64 literal out of range")
+  (xa-os-s-assert-reject "eager-return-literal-range"
+    '((def f ((x i64)) -> i64 (if (< x 0) (return 9223372036854775808)) (return 0))) "i64 literal out of range")
   (xa-os-s-assert-reject "put-u64-on-ro"
     '((def f ((s (slice u8))) -> i64 (put-u64! s 0 1) (return 0))) "requires a (slice u8 mut)")
   "ok")

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -227,6 +227,21 @@ func xaAlign16Pad(n int64) int64 {
 	return (alWrap((0 - n)) & 15)
 }
 
+// Compute bytes (0..31) needed to align an offset up to a 32-byte boundary.
+func xaAlign32Pad(n int64) int64 {
+	return (alWrap((0 - n)) & 31)
+}
+
+// Padding of an `align32` (191): the explicit byte count a relaxer recorded as `(191 n)`, else the pad of pos. Pass 1
+// sizes against the chunk or stream offset and relaxation fixes n, so every later pass emits exactly those bytes.
+func xaAlign32OpPad(ins any, pos int64) int64 {
+	if pairp(alTail(ins)) {
+		return nth(1, ins)
+	} else {
+		return xaAlign32Pad(pos)
+	}
+}
+
 // Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
 func xaInstSize(ins any, pos any) any {
 	__xar_case_k := alHead(ins)
@@ -279,13 +294,15 @@ func xaInstSize(ins any, pos any) any {
 		return xaShiftriSize(nth(2, ins))
 	case 37, 76, 78, 139:
 		return 4
+	case 189:
+		return 5
 	case 38:
 		return alWrap((3 + xaMemTailLen(nth(2, ins), nth(3, ins))))
 	case 40:
 		return alWrap((3 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
-	case 41, 43, 45:
+	case 41, 43, 45, 188, 190:
 		return alWrap((2 + xaIdxDispTailLen(nth(1, ins), xaIdxDisp(ins))))
-	case 42, 44:
+	case 42, 44, 187:
 		return alWrap((2 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
 	case 46, 47:
 		return 8
@@ -297,6 +314,8 @@ func xaInstSize(ins any, pos any) any {
 		return xaAlign8Pad(pos)
 	case 51:
 		return xaAlign16Pad(pos)
+	case 191:
+		return xaAlign32OpPad(ins, pos)
 	case 59, 60:
 		return alWrap((2 + xaRegHi(nth(1, ins))))
 	case 70, 71:
@@ -1004,6 +1023,25 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		panic("xa-enc-inst-raw: op 185 is reserved/unsupported")
 	case 186:
 		return xaEncFenceRaw(nth(1, ins), acc)
+	case 187:
+		return xaEncIdxopDispRaw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), 0, xaIdxDisp(ins), acc)
+	case 188:
+		return xaEncIdxopDispRaw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xaIdxDisp(ins), acc)
+	case 189:
+		return xaEncTzcntRaw(nth(1, ins), nth(2, ins), acc)
+	case 191:
+		return xaPushNopsRaw(xaAlign32OpPad(ins, vaddr), acc)
+	case 190:
+		return xaEncIdxopDispRaw(
+			1,
+			xaAluRrOpcode(nth(5, ins)),
+			nth(3, ins),
+			nth(1, ins),
+			nth(2, ins),
+			0,
+			nth(4, ins),
+			acc,
+		)
 	default:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
 	}
@@ -1260,6 +1298,14 @@ func xaEncBsfRaw(dst any, src any, acc any) any {
 	rex := xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
 	mrm := xaModrm(3, xaRegLo(dst), xaRegLo(src))
 	return alCons(xaPk4(rex, 15, 188, mrm), acc)
+}
+
+// Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
+// so the backend only selects it for an `l.ctz` operand proven nonzero.
+func xaEncTzcntRaw(dst any, src any, acc any) any {
+	rex := xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
+	mrm := xaModrm(3, xaRegLo(dst), xaRegLo(src))
+	return alCons(xaPk5(243, rex, 15, 188, mrm), acc)
 }
 
 // Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
@@ -2111,6 +2157,8 @@ func xaPass1AlignLoop(insts any, pos any, vbase any, acnt any, tbl any) any {
 			sz := xaInstSize(ins, pos)
 			if ((op == 51) || (op == 50)) {
 				return xaPass1AlignLoop(alTail(insts), alWrap((pos + sz)), vbase, alWrap((acnt + 1)), tbl)
+			} else if ((op == 191) && (alTail(ins) == nil)) {
+				return xaPass1AlignLoop(alTail(insts), alWrap((pos + sz)), vbase, alWrap((acnt + 3)), tbl)
 			} else {
 				return xaPass1AlignLoop(alTail(insts), alWrap((pos + sz)), vbase, acnt, tbl)
 			}
@@ -2119,7 +2167,7 @@ func xaPass1AlignLoop(insts any, pos any, vbase any, acnt any, tbl any) any {
 }
 
 // Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
-// Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+// Intervening instructions never grow; each alignment directive can add at most 15 bytes (an align32 counts as 3).
 // local
 func xaRel8SpanP(dst any, pos any, aligns any, nearSize any) any {
 	gap := alWrap((dst - pos))
@@ -2164,6 +2212,19 @@ func xaRelaxPass1Loop(insts any, oldp any, newp any, vbase any, acnt any, tbla a
 			return xaRelaxP1Align16(ins, alTail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
 		} else if (op == 50) {
 			return xaRelaxP1Align8(ins, alTail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
+		} else if ((op == 191) && (alTail(ins) == nil)) {
+			osz := xaAlign32Pad(oldp)
+			nsz := xaAlign32Pad(newp)
+			return xaRelaxPass1Loop(
+				alTail(insts),
+				alWrap((oldp + osz)),
+				alWrap((newp + nsz)),
+				vbase,
+				alWrap((acnt + 3)),
+				tbla,
+				tbl1,
+				alCons([]any{191, nsz}, acc),
+			)
 		} else {
 			va := alWrap((vbase + oldp))
 			if ((op == 5) && alTruthy(xaCanShortBrP(nth(2, ins), va, acnt, tbla, 6))) {
@@ -2557,7 +2618,16 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 				alWrap((meta + 2)),
 			)
 		default:
-			if numberp(op) {
+			if ((op == 191) && (alTail(ins) == nil)) {
+				next := alWrap((pos + xaAlign32Pad(pos)))
+				return xaStreamPass1AlignCursor(
+					rest,
+					next,
+					next,
+					alCons((alWrap(alShl(alWrap((pos - origin)), 6)) | 31), evts),
+					alWrap((meta + 6)),
+				)
+			} else if numberp(op) {
 				return xaStreamPass1AlignCursor(rest, alWrap((pos + xaInstSize(ins, pos))), origin, evts, meta)
 			} else {
 				return nil
@@ -2700,6 +2770,8 @@ func xaRelaxFnEvents(evts any, newp any, vbase any, tbla any, usemap any, gtbl a
 			p0 := alWrap((newp + alShr(ev, 6)))
 			if (op == 51) {
 				return xaRelaxFnEvents(rest, alWrap((p0 + xaAlign16Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
+			} else if (op == 31) {
+				return xaRelaxFnEvents(rest, alWrap((p0 + xaAlign32Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
 			} else {
 				return xaRelaxFnEvents(rest, alWrap((p0 + xaAlign8Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
 			}
@@ -3328,6 +3400,17 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 		va := alWrap((vbase + pos))
 		__xar_case_k := op
 		switch __xar_case_k {
+		case 191:
+			pad := xaAlign32OpPad(ins, pos)
+			return xaStreamFnPass2Unaligned(
+				rest,
+				alWrap((pos + pad)),
+				vbase,
+				gtbl,
+				ltbl,
+				brflags,
+				xaPushNopsRaw(pad, acc),
+			)
 		case 5:
 			t1 := alTail(ins)
 			cc := alHead(t1)
@@ -3394,9 +3477,23 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 	}
 }
 
-// Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback.
+// True when insts hold an `align32` (191).
+func xaHasAlign32P(insts any) any {
+	if (insts == nil) {
+		return nil
+	} else if (alHead(alHead(insts)) == 191) {
+		return true
+	} else {
+		return xaHasAlign32P(alTail(insts))
+	}
+}
+
+// Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback. Pass 1
+// pads align32 against the stream offset; the fast path pads against vaddr, so it needs a 32-byte aligned base when
+// the function holds an align32, and the fallback pads an align32 against the offset itself (align8/align16 keep
+// their vaddr padding there, so only 16-byte aligned bases are exact for them).
 func xaStreamFnPass2(insts any, pos any, vbase any, gtbl any, ltbl any, brflags any, acc any) any {
-	if ((vbase & 15) == 0) {
+	if (((vbase & 15) == 0) && (((vbase & 31) == 0) || (!alTruthy(xaHasAlign32P(insts))))) {
 		return xaStreamFnPass2Loop(insts, alWrap((vbase + pos)), gtbl, ltbl, brflags, acc)
 	} else {
 		return xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc)
@@ -4656,7 +4753,7 @@ func xaObjX64UnwPreOkP(ins any) any {
 	switch __xar_case_k {
 	case 19:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 145, 148, 163, 183:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 145, 148, 163, 183:
 		d := nth(1, ins)
 		return (!(alEqual(d, 4) || alEqual(d, 5)))
 	case 76:

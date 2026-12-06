@@ -2652,15 +2652,16 @@ function xaBeX64TrySibMemTail(insts, mIdx, n, pname, bg, ig, k, airFn, ctx, st) 
     const d0 = head(dsts);
     const dty = al_str(xaAirVDstType(d0));
     const mty = (al_truthy(hasTy) ? al_str(xaAirVOpArg1(head(args))) : dty);
-    if (((k === 3n) && al_truthy(xaBeX64W64P(mty)) && al_truthy(xaBeX64W64P(dty)))) {
+    if ((((k === 3n) || (k === 0n)) && al_truthy(xaBeX64W64P(mty)) && al_truthy(xaBeX64W64P(dty)))) {
       const dx = xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr);
       const dg = xaBeX64OpGprId(dx);
       const rd = ((dg >= 0n) ? dg : 11n);
+      const lop = ((k === 3n) ? 44n : 187n);
       return cons(
         1n,
         (() => {
           const __th_1 = st;
-          const __th_2 = xaBeX64Emit(((disp === 0n) ? [44n, rd, bg, ig] : [44n, rd, bg, ig, disp]), __th_1);
+          const __th_2 = xaBeX64Emit(((disp === 0n) ? [lop, rd, bg, ig] : [lop, rd, bg, ig, disp]), __th_1);
           return xaBeX64StoreGpr(dx, rd, __th_2);
         })()
       );
@@ -2705,7 +2706,7 @@ function xaBeX64TrySibMemTail(insts, mIdx, n, pname, bg, ig, k, airFn, ctx, st) 
     const opVal = nth(2n, rem);
     const vty = xaAirVOpType(opVal, xaAirFnValtbl(airFn));
     const mty = al_str((al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : ((!(vty === null)) ? vty : "i64")));
-    const sop = (((k === 3n) && al_truthy(xaBeX64W64P(mty))) ? 45n : (((k === 2n) && al_equal(mty, "i32")) ? 43n : (((k === 0n) && al_equal(mty, "i8")) ? 41n : 0n)));
+    const sop = (((k === 3n) && al_truthy(xaBeX64W64P(mty))) ? 45n : (((k === 0n) && al_truthy(xaBeX64W64P(mty))) ? 188n : (((k === 2n) && al_equal(mty, "i32")) ? 43n : (((k === 0n) && al_equal(mty, "i8")) ? 41n : 0n))));
     if ((sop === 0n)) {
       return null;
     } else {
@@ -2842,16 +2843,28 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
     const oplen = al_len(opstr);
     const c0 = ((oplen > 0n) ? al_at(opstr, 0n) : 0n);
     const c2 = ((oplen > 2n) ? al_at(opstr, 2n) : 0n);
-    const hasNext = al_bool((al_wrap((i + 1n)) < n));
+    const rmw = xaBeX64RmwEntry(ctx, ins);
+    const hasNext = (
+      al_bool((al_wrap((i + 1n)) < n)) &&
+      al_bool((!(al_truthy(xaBeX64RmwNearP(ctx, insts, al_wrap((i + 1n)), al_wrap((i + 4n)), n)))))
+    );
     const ins1 = (al_truthy(hasNext) ? xaAirVInstAt(insts, al_wrap((i + 1n))) : null);
     const vfused = ((al_truthy(hasNext) && (c0 === 118n)) ? xaBeX64TryVloadWiden(ins, ins1, ctx, st) : null);
-    const rot = (((c0 === 108n) && (c2 === 115n)) ? xaBeX64TryRotate(insts, i, n, airFn, ctx, st) : null);
+    const rot = (
+      (al_truthy(hasNext) && (c0 === 108n) && (c2 === 115n))
+        ? xaBeX64TryRotate(insts, i, n, airFn, ctx, st)
+        : null
+    );
     const lek = (
       (al_truthy(hasNext) && (c0 === 108n) && (c2 === 108n))
         ? xaBeX64FusibleLoadExtKind(ins, ins1, al_at(ctx, 8n))
         : null
     );
-    if ((!(rot === null))) {
+    if (al_eq(rmw, sym("skip"))) {
+      return xaBeX64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, st);
+    } else if ((!(rmw === null))) {
+      return xaBeX64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, xaBeX64EmitRmw(rmw, ctx, st));
+    } else if ((!(rot === null))) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 3n)), n, bstart, airFn, ctx, rot);
     } else if ((!(vfused === null))) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, vfused);
@@ -3390,14 +3403,25 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
     } else if (((op < 0n) ||
-      (op > 186n) ||
+      (op > 191n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n) ||
       (op === 184n) ||
       (op === 185n))) {
-      return cons(("opcode out of range 0..186 at #" + al_str(idx)), errs);
+      return cons(("opcode out of range 0..191 at #" + al_str(idx)), errs);
+    } else if ((op === 191n)) {
+      if (((tail(ins) === null) ||
+        ((tail(tail(ins)) === null) &&
+          numberp(nth(1n, ins)) &&
+          (!(f64p(nth(1n, ins)))) &&
+          (nth(1n, ins) >= 0n) &&
+          (nth(1n, ins) <= 31n)))) {
+        return errs;
+      } else {
+        return cons(("invalid align32 padding at #" + al_str(idx)), errs);
+      }
     } else if ((op === 186n)) {
       const kind = nth(1n, ins);
       if ((pairp(tail(ins)) &&
@@ -3547,6 +3571,7 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
     (op === 56n) ||
     (op === 69n) ||
     (op === 78n) ||
+    (op === 189n) ||
     (op === 79n) ||
     (op === 80n) ||
     (op === 82n) ||
@@ -3710,9 +3735,11 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
     (op === 42n) ||
     (op === 43n) ||
     (op === 44n) ||
+    (op === 187n) ||
     (op === 45n) ||
+    (op === 188n) ||
     (op === 120n))) {
-    const idxR = (((op === 41n) || (op === 43n) || (op === 45n)) ? nth(2n, ins) : nth(3n, ins));
+    const idxR = (((op === 41n) || (op === 43n) || (op === 45n) || (op === 188n)) ? nth(2n, ins) : nth(3n, ins));
     const t4 = tail(tail(tail(tail(ins))));
     if ((!(al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
       al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
@@ -3722,6 +3749,20 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
       return cons(("illegal rsp SIB index at #" + al_str(idx)), errs);
     } else if ((pairp(t4) && (!(numberp(head(t4)) && al_truthy(xaBeX64I32Fits(head(t4))))))) {
       return cons(("invalid SIB disp at #" + al_str(idx)), errs);
+    } else {
+      return errs;
+    }
+  } else if ((op === 190n)) {
+    if ((!((xaListLen(ins) === 6n) &&
+      al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
+      al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
+      al_truthy(xaBeX64ChkRegP(nth(3n, ins))) &&
+      numberp(nth(4n, ins)) &&
+      al_truthy(xaBeX64I32Fits(nth(4n, ins))) &&
+      al_truthy(xaBeX64RmwAluP(nth(5n, ins)))))) {
+      return cons(("invalid SIB read-modify-write operand at #" + al_str(idx)), errs);
+    } else if ((nth(2n, ins) === 4n)) {
+      return cons(("illegal rsp SIB index at #" + al_str(idx)), errs);
     } else {
       return errs;
     }
@@ -3822,6 +3863,7 @@ function xaBeX64ChkNegRbpP(ins) {
       case 40n:
       case 42n:
       case 44n:
+      case 187n:
       case 120n:
       {
         const t4 = tail(tail(tail(tail(ins))));
@@ -3830,6 +3872,8 @@ function xaBeX64ChkNegRbpP(ins) {
       case 41n:
       case 43n:
       case 45n:
+      case 188n:
+      case 190n:
       {
         const t4 = tail(tail(tail(tail(ins))));
         return (al_equal(nth(1n, ins), 5n) && (pairp(t4) && (numberp(head(t4)) && al_bool((head(t4) < 0n)))));

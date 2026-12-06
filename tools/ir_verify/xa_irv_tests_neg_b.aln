@@ -2380,7 +2380,18 @@
     (xav-amir-neg "air-mir-neg-s2-fence-kind-float" "xfn_s2_685" 0 t
       (list 0 "xfn_s2_685") (list 1 0 7) (list 186 1.5) (list 21))
     (xav-amir-neg "air-mir-neg-s2-fence-extra-arg" "xfn_s2_686" 0 t
-      (list 0 "xfn_s2_686") (list 1 0 7) (list 186 1 2) (list 21))))
+      (list 0 "xfn_s2_686") (list 1 0 7) (list 186 1 2) (list 21))
+    ;; 687..689. P1c: the read-modify-write op 190 names only add/sub/or/and/xor and never an rsp index; tzcnt (189)
+    ;;      takes exactly two registers.
+    (xav-amir-neg "air-mir-neg-p1c-rmw-cmp-alu" "xfn_p1c_687" 0 t
+      (list 0 "xfn_p1c_687") (list 1 0 7) (list 190 7 0 1 0 22) (list 21))
+    (xav-amir-neg "air-mir-neg-p1c-rmw-rsp-index" "xfn_p1c_688" 0 t
+      (list 0 "xfn_p1c_688") (list 1 0 7) (list 190 7 4 1 0 26) (list 21))
+    (xav-amir-neg "air-mir-neg-p1c-tzcnt-arity" "xfn_p1c_689" 0 t
+      (list 0 "xfn_p1c_689") (list 1 0 7) (list 189 0) (list 21))
+    ;; 690. P1c: a fractional ALU field (23.5) never reaches the fixnum comparisons of op 190
+    (xav-amir-neg "air-mir-neg-p1c-rmw-float-alu" "xfn_p1c_690" 0 t
+      (list 0 "xfn_p1c_690") (list 1 0 7) (list 190 7 0 1 0 23.5) (list 21))))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 212 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 240 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -298,13 +298,13 @@ func xaBeX64ShSlotTouch(ins any, off any, groot any) any {
 		} else {
 			return nil
 		}
-	case 148, 40, 42, 44, 120:
+	case 148, 40, 42, 44, 187, 120:
 		if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
 			return alSym("use")
 		} else {
 			return nil
 		}
-	case 41, 43, 45:
+	case 41, 43, 45, 188, 190:
 		if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
 			return alSym("use")
 		} else {
@@ -421,7 +421,7 @@ func xaBeX64ShDeadWalk(iv any, n any, lblPos any, kind any, dst any, callArityM 
 					b1,
 				)
 			}
-		case 51:
+		case 51, 191:
 			return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, alWrap((i + 1)), wl, seen, b1)
 		case 5, 6:
 			tgt := nth(2, ins)
@@ -1384,7 +1384,7 @@ func xaBeX64ShRbpEscapeP(ins any) any {
 		return ((nth(2, ins) == 5) || (nth(3, ins) == 5))
 	case 1:
 		return ((nth(2, ins) == 5) && (!(nth(1, ins) == 4)))
-	case 3, 39, 41, 43, 45, 72, 73, 74, 76, 136, 144, 145:
+	case 3, 39, 41, 43, 45, 188, 190, 72, 73, 74, 76, 136, 144, 145:
 		return (nth(3, ins) == 5)
 	case 17, 56, 71, 79:
 		return (nth(2, ins) == 5)
@@ -1477,7 +1477,7 @@ func xaBeX64GsGrowP(ins any) any {
 		return (nth(3, ins) == 4)
 	case 76, 140, 145:
 		return (nth(2, ins) == 4)
-	case 1, 2, 4, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 183, 138, 139, 141, 143, 148, 163, 177:
+	case 1, 2, 4, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == 4)
 	default:
 		return nil
@@ -1610,7 +1610,7 @@ func xaBeX64GsFlagsWalk(iv any, n any, lblPos any, i any, wl any, seen map[any]a
 			} else {
 				return xaBeX64GsFlagsWalk(iv, n, lblPos, alWrap((i + 1)), wl, alPut(seen, i, true), b1)
 			}
-		} else if (op == 51) {
+		} else if ((op == 51) || (op == 191)) {
 			return xaBeX64GsFlagsWalk(iv, n, lblPos, alWrap((i + 1)), wl, seen, b1)
 		} else if ((op == 5) || (op == 6) || (op == 60)) {
 			return nil
@@ -1671,7 +1671,7 @@ func xaBeX64GsLocalClobber(iv any, i any, n any, r11Done any, flDone any, k any)
 		if alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 0, 5, 6, 7, 8, 21, 51, 60, 75:
+			case 0, 5, 6, 7, 8, 21, 51, 191, 60, 75:
 				return true
 			default:
 				return nil
@@ -1911,7 +1911,557 @@ func xaBeX64GuardSinkCfg(ir any) any {
 	}
 }
 
-// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
+// Counts the `(blk-ref name ...)` operands naming each block anywhere in the worklist of operand trees, so a block
+// reached by any branch, switch arm or handler edge other than the one being examined is never treated as single-entry.
+// local
+func xaBeX64NzcRefs(stk any, m any) any {
+	if (stk == nil) {
+		return m
+	} else if (!pairp(alHead(stk))) {
+		return xaBeX64NzcRefs(alTail(stk), m)
+	} else if (alEq(alHead(alHead(stk)), alSym("blk-ref")) && pairp(alTail(alHead(stk)))) {
+		nm := nth(1, alHead(stk))
+		return xaBeX64NzcRefs(
+			alCons(alTail(alTail(alHead(stk))), alTail(stk)),
+			alPut(m, nm, alWrap((func() any { if alHas(m, nm) { return alGet(m, nm) }; return 0 }() + 1))),
+		)
+	} else {
+		return xaBeX64NzcRefs(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), m)
+	}
+}
+
+// Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+// local
+func xaBeX64NzcAllForms(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		b := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(b)
+		acc1 := xaBeX64NzcInstsForms(insts, 0, xaAirVNinsts(insts), alCons(xaAirBlkTerm(b), acc))
+		return xaBeX64NzcAllForms(blks, alWrap((i + 1)), n, acc1)
+	}
+}
+
+// Pushes the instructions i..n-1 of one block onto acc.
+// local
+func xaBeX64NzcInstsForms(insts any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaBeX64NzcInstsForms(insts, alWrap((i + 1)), n, alCons(xaAirVInstAt(insts, i), acc))
+	}
+}
+
+// Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
+// local
+func xaBeX64NzcDefs(blks any, i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+		return xaBeX64NzcDefs(blks, alWrap((i + 1)), n, xaBeX64NzcDefsInsts(insts, 0, xaAirVNinsts(insts), m))
+	}
+}
+
+// Adds the single-destination definitions of instructions i..n-1 to m.
+// local
+func xaBeX64NzcDefsInsts(insts any, i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		ds := xaAirInstDsts(ins)
+		return xaBeX64NzcDefsInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if (pairp(ds) && (alTail(ds) == nil)) { return alPut(m, xaAirVDstName(alHead(ds)), ins) }; return m }(),
+		)
+	}
+}
+
+// Splits an `l.ne`/`l.eq` of an i64 variable and an integer immediate (either order) into (var-name . k), else nil.
+// local
+func xaBeX64NzcVarImm(args any, valtbl any) any {
+	a := nth(0, args)
+	b := nth(1, args)
+	if (alEq(xaAirVOpTag(a), alSym("var")) &&
+		alEq(xaAirVOpTag(b), alSym("imm-i")) &&
+		alEqual(alStr(xaAirVOpType(a, valtbl)), "i64")) {
+		return alCons(xaAirVOpArg1(a), xaAirVOpArg1(b))
+	} else if (alEq(xaAirVOpTag(b), alSym("var")) &&
+		alEq(xaAirVOpTag(a), alSym("imm-i")) &&
+		alEqual(alStr(xaAirVOpType(b, valtbl)), "i64")) {
+		return alCons(xaAirVOpArg1(b), xaAirVOpArg1(a))
+	} else {
+		return nil
+	}
+}
+
+// True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
+// `~v` for k = -1, so it is nonzero wherever v != k is known.
+// local
+func xaBeX64NzcDiffP(ins any, v any, k any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	a := nth(0, args)
+	b := nth(1, args)
+	aV := (alEq(xaAirVOpTag(a), alSym("var")) && alEqual(xaAirVOpArg1(a), v))
+	bV := (alEq(xaAirVOpTag(b), alSym("var")) && alEqual(xaAirVOpArg1(b), v))
+	aK := (alEq(xaAirVOpTag(a), alSym("imm-i")) && (xaAirVOpArg1(a) == k))
+	bK := (alEq(xaAirVOpTag(b), alSym("imm-i")) && (xaAirVOpArg1(b) == k))
+	if (!(alEqual(alStr(xaAirVDstType(alHead(xaAirInstDsts(ins)))), "i64"))) {
+		return nil
+	} else if alEqual(op, "l.xor") {
+		return alOr(
+			alAnd(aV, func() any { return bK }),
+			func() any {
+				return alAnd(bV, func() any { return aK })
+			},
+		)
+	} else if alEqual(op, "l.sub") {
+		return alAnd(aV, func() any { return bK })
+	} else if alEqual(op, "l.add") {
+		return alOr(
+			alAnd(
+				aV,
+				func() any {
+					return (alEq(xaAirVOpTag(b), alSym("imm-i")) && ((xaAirVOpArg1(b) + k) == 0))
+				},
+			),
+			func() any {
+				return alAnd(
+					bV,
+					func() any {
+						return (alEq(xaAirVOpTag(a), alSym("imm-i")) && ((xaAirVOpArg1(a) + k) == 0))
+					},
+				)
+			},
+		)
+	} else if alEqual(op, "l.not") {
+		return alAnd(aV, func() any { return (k == -1) })
+	} else {
+		return nil
+	}
+}
+
+// Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
+// `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
+// local
+func xaBeX64NzcScan(insts any, i any, n any, v any, k any, nzs any, res any) any {
+	if (i >= n) {
+		return res
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		ds := xaAirInstDsts(ins)
+		d := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return alHead(ds) }; return nil }()
+		args := xaAirInstArgs(ins)
+		a := func() any { if pairp(args) { return alHead(args) }; return nil }()
+		if (d == nil) {
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, nzs, res)
+		} else if (alEqual(alStr(xaAirInstOp(ins)), "l.ctz") &&
+			alEq(xaAirVOpTag(a), alSym("var")) &&
+			alEqual(alStr(xaAirVDstType(d)), "i64") &&
+			alHas(nzs, xaAirVOpArg1(a))) {
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, nzs, alPut(res, xaAirVDstName(d), true))
+		} else if alTruthy(xaBeX64NzcDiffP(ins, v, k)) {
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, alPut(nzs, xaAirVDstName(d), true), res)
+		} else {
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, nzs, res)
+		}
+	}
+}
+
+// For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
+// the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
+// local
+func xaBeX64NzcBlk(blks any, i any, defs any, refs any, valtbl any, entry any, res any) any {
+	tm := xaAirBlkTerm(xaAirVBlkAt(blks, i))
+	targs := func() any { if pairp(tm) { return xaAirTermArgs(tm) }; return nil }()
+	c := func() any { if pairp(targs) { return alHead(targs) }; return nil }()
+	cdef := func() any {
+		if (pairp(tm) &&
+			alEqual(alStr(xaAirTermOp(tm)), "br") &&
+			alEq(xaAirVOpTag(c), alSym("var")) &&
+			alHas(defs, xaAirVOpArg1(c))) {
+			return alGet(defs, xaAirVOpArg1(c))
+		} else {
+			return nil
+		}
+	}()
+	cop := func() any { if (cdef == nil) { return "" }; return alStr(xaAirInstOp(cdef)) }()
+	vk := func() any { if (alEqual(cop, "l.ne") || alEqual(cop, "l.eq")) { return xaBeX64NzcVarImm(xaAirInstArgs(cdef), valtbl) }; return nil }()
+	tn := func() any { if (vk == nil) { return nil }; return xaAirVOpArg1(nth(1, targs)) }()
+	fn := func() any { if (vk == nil) { return nil }; return xaAirVOpArg1(nth(2, targs)) }()
+	sn := func() any { if alEqual(cop, "l.ne") { return tn }; return fn }()
+	if ((vk == nil) ||
+		(!stringp(tn)) ||
+		(!stringp(fn)) ||
+		alEqual(tn, fn) ||
+		alEqual(sn, entry) ||
+		(!(alHas(refs, sn))) ||
+		(!(alGet(refs, sn) == 1))) {
+		return res
+	} else {
+		return xaBeX64NzcTarget(blks, 0, xaAirVNblks(blks), sn, alHead(vk), alTail(vk), res)
+	}
+}
+
+// Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
+// local
+func xaBeX64NzcTarget(blks any, j any, n any, sn any, v any, k any, res any) any {
+	if (j >= n) {
+		return res
+	} else if alEqual(xaAirBlkName(xaAirVBlkAt(blks, j)), sn) {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, j))
+		return xaBeX64NzcScan(
+			insts,
+			0,
+			xaAirVNinsts(insts),
+			v,
+			k,
+			func() any { if (k == 0) { return alPut(map[any]any{}, v, true) }; return map[any]any{} }(),
+			res,
+		)
+	} else {
+		return xaBeX64NzcTarget(blks, alWrap((j + 1)), n, sn, v, k, res)
+	}
+}
+
+// Applies xa-be-x64-nzc-blk to blocks i..n-1.
+// local
+func xaBeX64NzcBlks(blks any, i any, n any, defs any, refs any, valtbl any, entry any, res any) any {
+	if (i >= n) {
+		return res
+	} else {
+		return xaBeX64NzcBlks(
+			blks,
+			alWrap((i + 1)),
+			n,
+			defs,
+			refs,
+			valtbl,
+			entry,
+			xaBeX64NzcBlk(blks, i, defs, refs, valtbl, entry, res),
+		)
+	}
+}
+
+// True when some instruction of blocks i..n-1 is an `l.ctz` (so functions without one skip the analysis).
+// local
+func xaBeX64NzcHasCtzP(blks any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaBeX64NzcInstsCtzP(
+		xaAirBlkInsts(xaAirVBlkAt(blks, i)),
+		0,
+		xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blks, i))),
+	)) {
+		return true
+	} else {
+		return xaBeX64NzcHasCtzP(blks, alWrap((i + 1)), n)
+	}
+}
+
+// True when one of instructions i..n-1 is an `l.ctz`.
+// local
+func xaBeX64NzcInstsCtzP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alEqual(alStr(xaAirInstOp(xaAirVInstAt(insts, i))), "l.ctz") {
+		return true
+	} else {
+		return xaBeX64NzcInstsCtzP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
+// reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
+// Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
+func xaBeX64NzCtzMap(airFn any) any {
+	blks := xaAirFnBlocks(airFn)
+	n := xaAirVNblks(blks)
+	if ((n == 0) || (!(alTruthy(xaBeX64NzcHasCtzP(blks, 0, n))))) {
+		return nil
+	} else {
+		refs := xaBeX64NzcRefs(xaBeX64NzcAllForms(blks, 0, n, nil), map[any]any{})
+		defs := xaBeX64NzcDefs(blks, 0, n, map[any]any{})
+		return xaBeX64NzcBlks(
+			blks,
+			0,
+			n,
+			defs,
+			refs,
+			xaAirFnValtbl(airFn),
+			xaAirBlkName(xaAirVBlkAt(blks, 0)),
+			map[any]any{},
+		)
+	}
+}
+
+// True when ctx (slot 14, xa-be-x64-nz-ctz-map) proves the source of the `l.ctz` with destination d0 nonzero.
+func xaBeX64NzCtzP(ctx any, d0 any) any {
+	m := func() any { if (alLen(ctx) > 14) { return alAt(ctx, 14) }; return nil }()
+	return ((!(m == nil)) && alHas(m, xaAirVDstName(d0)))
+}
+
+// MIR ALU opcode (23 add, 24 sub, 25 or, 26 and, 27 xor) of an i64 combine whose one operand is var w (the left
+// one for sub), or 0.
+// local
+func xaBeX64RmwOp(ins any, w any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	a := nth(0, args)
+	b := nth(1, args)
+	aW := (alEq(xaAirVOpTag(a), alSym("var")) && alEqual(xaAirVOpArg1(a), w))
+	bW := (alEq(xaAirVOpTag(b), alSym("var")) && alEqual(xaAirVOpArg1(b), w))
+	code := func() any {
+		if alEqual(op, "l.add") {
+			return 23
+		} else if alEqual(op, "l.sub") {
+			return 24
+		} else if alEqual(op, "l.or") {
+			return 25
+		} else if alEqual(op, "l.and") {
+			return 26
+		} else if alEqual(op, "l.xor") {
+			return 27
+		} else {
+			return 0
+		}
+	}()
+	if ((code == 0) || (alTruthy(aW) && alTruthy(bW))) {
+		return 0
+	} else if (code == 24) {
+		if alTruthy(aW) {
+			return 24
+		} else {
+			return 0
+		}
+	} else if (alTruthy(aW) || alTruthy(bW)) {
+		return code
+	} else {
+		return 0
+	}
+}
+
+// True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
+// store or call, so delaying the load past them changes nothing.
+// local
+func xaBeX64RmwPureP(ins any) any {
+	return xaAirRtInListP(
+		alStr(xaAirInstOp(ins)),
+		[]any{
+			"l.add",
+			"l.sub",
+			"l.mul",
+			"l.and",
+			"l.or",
+			"l.xor",
+			"l.shl",
+			"l.shr",
+			"l.sar",
+			"l.not",
+			"l.neg",
+			"l.ctz",
+			"l.clz",
+			"l.popcnt",
+			"l.eq",
+			"l.ne",
+			"l.lt",
+			"l.le",
+			"l.gt",
+			"l.ge",
+			"l.ult",
+			"l.ule",
+			"l.ugt",
+			"l.uge",
+			"l.zext",
+			"l.sext",
+			"l.trunc",
+		},
+	)
+}
+
+// Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.
+// local
+func xaBeX64RmwFindOp(insts any, k any, n any, w any, fuel any) any {
+	if ((k >= n) || (fuel <= 0)) {
+		return -1
+	} else if (xaBeX64RmwOp(xaAirVInstAt(insts, k), w) > 0) {
+		return k
+	} else if alTruthy(xaBeX64RmwPureP(xaAirVInstAt(insts, k))) {
+		return xaBeX64RmwFindOp(insts, alWrap((k + 1)), n, w, alWrap((fuel - 1)))
+	} else {
+		return -1
+	}
+}
+
+// GPR of var operand o under the function's allocation, or -1 when it is not a register-resident var.
+// local
+func xaBeX64RmwGpr(o any, ctx any) any {
+	if alEq(xaAirVOpTag(o), alSym("var")) {
+		return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(o), alAt(ctx, 2), alAt(ctx, 3), alAt(ctx, 4)))
+	} else {
+		return -1
+	}
+}
+
+// True when `ins` is a plain i64 `l.load`/`l.store` whose first two non-type operands are vars named p and o.
+// local
+func xaBeX64RmwMemP(ins any, opname any, p any, o any) any {
+	args := xaAirInstArgs(ins)
+	return (alEqual(alStr(xaAirInstOp(ins)), opname) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")) &&
+		alEqual(alStr(xaAirVOpArg1(alHead(args))), "i64") &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+		alEq(xaAirVOpTag(nth(2, args)), alSym("var")) &&
+		((p == nil) ||
+			(alEqual(xaAirVOpArg1(nth(1, args)), p) && alEqual(xaAirVOpArg1(nth(2, args)), o))))
+}
+
+// Records one fusible triple starting at load index i of a block in m: the load and combine are skipped and the
+// store becomes `(op [b+i], x)`. Requires single-use i64 results, the combine directly before the store, the same
+// register-resident base/offset vars on both memory ops, and only pure ops between load and combine.
+// local
+func xaBeX64RmwAt(insts any, i any, n any, ctx any, m any) any {
+	ld := xaAirVInstAt(insts, i)
+	ds := xaAirInstDsts(ld)
+	if (!(pairp(ds) &&
+		(alTail(ds) == nil) &&
+		alEqual(alStr(xaAirVDstType(alHead(ds))), "i64") &&
+		alTruthy(xaBeX64RmwMemP(ld, "l.load", nil, nil)))) {
+		return m
+	} else {
+		w := xaAirVDstName(alHead(ds))
+		args := xaAirInstArgs(ld)
+		p := xaAirVOpArg1(nth(1, args))
+		o := xaAirVOpArg1(nth(2, args))
+		k := func() any { if alEqual(xaBeX64UseCnt(alAt(ctx, 8), w), 1) { return xaBeX64RmwFindOp(insts, alWrap((i + 1)), n, w, 8) }; return -1 }()
+		a := func() any { if (k >= 0) { return xaAirVInstAt(insts, k) }; return nil }()
+		ads := func() any { if (a == nil) { return nil }; return xaAirInstDsts(a) }()
+		nw := func() any { if (pairp(ads) && (alTail(ads) == nil) && alEqual(alStr(xaAirVDstType(alHead(ads))), "i64")) { return xaAirVDstName(alHead(ads)) }; return nil }()
+		s := func() any { if ((!(nw == nil)) && (alWrap((k + 1)) < n)) { return xaAirVInstAt(insts, alWrap((k + 1))) }; return nil }()
+		sv := func() any { if (s == nil) { return nil }; return nth(3, xaAirInstArgs(s)) }()
+		bg := xaBeX64RmwGpr(nth(1, args), ctx)
+		ig := xaBeX64RmwGpr(nth(2, args), ctx)
+		if (!((!(s == nil)) &&
+			alTruthy(xaBeX64RmwMemP(s, "l.store", p, o)) &&
+			alEq(xaAirVOpTag(sv), alSym("var")) &&
+			alEqual(xaAirVOpArg1(sv), nw) &&
+			alEqual(xaBeX64UseCnt(alAt(ctx, 8), nw), 1) &&
+			(alTruthy(xaBeX64SibRegsOkP(bg, ig)) || alTruthy(xaBeX64SibRegsOkP(ig, bg))))) {
+			return m
+		} else {
+			aargs := xaAirInstArgs(a)
+			x := func() any { if (alEq(xaAirVOpTag(alHead(aargs)), alSym("var")) && alEqual(xaAirVOpArg1(alHead(aargs)), w)) { return nth(1, aargs) }; return alHead(aargs) }()
+			swap := (!(alTruthy(xaBeX64SibRegsOkP(bg, ig))))
+			if (!(alEq(xaAirVOpTag(x), alSym("var")) ||
+				(alEq(xaAirVOpTag(x), alSym("imm-i")) && alTruthy(xaBeX64I32Fits(xaAirVOpArg1(x)))))) {
+				return m
+			} else {
+				return alPut(alPut(alPut(m, alCat("s:", w), true), alCat("s:", nw), true), alCat("r:", nw), []any{
+					func() any { if alTruthy(swap) { return ig }; return bg }(),
+					func() any { if alTruthy(swap) { return bg }; return ig }(),
+					x,
+					xaBeX64RmwOp(a, w),
+				})
+			}
+		}
+	}
+}
+
+// Scans instructions i..n-1 of one block for fusible read-modify-write triples.
+// local
+func xaBeX64RmwInsts(insts any, i any, n any, ctx any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaBeX64RmwInsts(insts, alWrap((i + 1)), n, ctx, xaBeX64RmwAt(insts, i, n, ctx, m))
+	}
+}
+
+// Scans blocks i..n-1.
+// local
+func xaBeX64RmwBlks(blks any, i any, n any, ctx any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+		return xaBeX64RmwBlks(
+			blks,
+			alWrap((i + 1)),
+			n,
+			ctx,
+			xaBeX64RmwInsts(insts, 0, xaAirVNinsts(insts), ctx, m),
+		)
+	}
+}
+
+// Map of the fused read-modify-write triples of a function (keys "s:<load or combine dst>" are skipped,
+// "r:<combine dst>" gives the store's `(base-gpr idx-gpr x-operand alu-op)`), or nil when there is none.
+func xaBeX64RmwMap(airFn any, ctx any) any {
+	blks := xaAirFnBlocks(airFn)
+	m := xaBeX64RmwBlks(blks, 0, xaAirVNblks(blks), ctx, map[any]any{})
+	if (alLen(m) == 0) {
+		return nil
+	} else {
+		return m
+	}
+}
+
+// True for the ALU opcodes a read-modify-write (190) may name.
+func xaBeX64RmwAluP(op any) any {
+	return (numberp(op) && (!f64p(op)) && (op >= 23) && (op <= 27))
+}
+
+// The fusion entry of AIR instruction ins (ctx slot 15): 'skip for a fused load or combine, the store's entry for a
+// fused store, else nil.
+func xaBeX64RmwEntry(ctx any, ins any) any {
+	m := func() any { if (alLen(ctx) > 15) { return alAt(ctx, 15) }; return nil }()
+	if (m == nil) {
+		return nil
+	} else {
+		ds := xaAirInstDsts(ins)
+		if (pairp(ds) && (alTail(ds) == nil) && alHas(m, alCat("s:", xaAirVDstName(alHead(ds))))) {
+			return alSym("skip")
+		} else if ((ds == nil) &&
+			alEqual(alStr(xaAirInstOp(ins)), "l.store") &&
+			pairp(alTail(alTail(alTail(xaAirInstArgs(ins))))) &&
+			alEq(xaAirVOpTag(nth(3, xaAirInstArgs(ins))), alSym("var"))) {
+			return alGet(m, alCat("r:", xaAirVOpArg1(nth(3, xaAirInstArgs(ins)))))
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when one of instructions i..j-1 (below n) belongs to a fused read-modify-write triple, so no lookahead
+// fusion may consume it (its load or combine is skipped and its store reads the operands' registers).
+func xaBeX64RmwNearP(ctx any, insts any, i any, j any, n any) any {
+	if ((i >= j) || (i >= n) || (!(alLen(ctx) > 15)) || (alAt(ctx, 15) == nil)) {
+		return nil
+	} else if (!(xaBeX64RmwEntry(ctx, xaAirVInstAt(insts, i)) == nil)) {
+		return true
+	} else {
+		return xaBeX64RmwNearP(ctx, insts, alWrap((i + 1)), j, n)
+	}
+}
+
+// Emits a fused store `(190 b i x 0 op)`, loading an immediate or spilled combine operand into r11 first.
+func xaBeX64EmitRmw(e any, ctx any, st any) any {
+	x := nth(2, e)
+	xg := xaBeX64RmwGpr(x, ctx)
+	if (xg >= 0) {
+		return xaBeX64Emit([]any{190, nth(0, e), nth(1, e), xg, 0, nth(3, e)}, st)
+	} else {
+		__th_1 := st
+		__th_2 := xaBeX64LoadOpGpr(x, 11, alAt(ctx, 2), alAt(ctx, 3), alAt(ctx, 4), nil, alAt(ctx, 1), __th_1)
+		return xaBeX64Emit([]any{190, nth(0, e), nth(1, e), 11, 0, nth(3, e)}, __th_2)
+	}
+}
+
 // Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 // `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, fnLblMap any, dataMap any, fnLbl any, entryAliases any, noguardP any, blkLblMap any, bmap any, useCntM any, bjoinM any, emitOrd any, target any, cloSelfVids any, cmod1 any, svM any, td any) any {
@@ -1951,7 +2501,7 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	jtblBlkM := alHead(jblRes)
 	cmod2 := alTail(jblRes)
 	layout := xaAirOptLoopLayout(emitOrd, blks, bmap, nil, nil)
-	ctx := []any{
+	ctx0 := []any{
 		fnLblMap,
 		dataMap,
 		locMap,
@@ -1966,7 +2516,10 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 		xaBeX64SavePlanMap(xaAirRaResSavePlan(raRes), map[any]any{}),
 		jtblBlkM,
 		td,
+		xaBeX64NzCtzMap(airLFn),
+		nil,
 	}
+	ctx := vecSet(ctx0, 15, xaBeX64RmwMap(airLFn, ctx0))
 	st0 := []any{nil, nil, xaDwsX64Reset(cmod2)}
 	st1 := xaBeX64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0)
 	st2 := xaBeX64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1)
@@ -3793,13 +4346,13 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 	}
 }
 
-// Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
-// function entries; entry points called only from outside the module keep the packed layout.
+// Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
+// leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
 func xaBeX64IpraAlign(ipra any, fn any, ir any) any {
 	if ((ipra == nil) || (!(alHas(alVecRef(ipra, 3), xaAirFnName(fn))))) {
 		return ir
 	} else {
-		return alCons([]any{51}, ir)
+		return alCons([]any{191}, ir)
 	}
 }
 

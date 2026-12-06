@@ -2585,6 +2585,19 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     {
       return acc;
     }
+    case 191n:
+    {
+      if (((tail(ins) === null) ||
+        ((tail(tail(ins)) === null) &&
+          numberp(nth(1n, ins)) &&
+          (!(f64p(nth(1n, ins)))) &&
+          (nth(1n, ins) >= 0n) &&
+          (nth(1n, ins) <= 31n)))) {
+        return acc;
+      } else {
+        return xaLeanPushInvalid(191n, acc);
+      }
+    }
     case 47n:
     {
       if ((!(al_truthy(xaSbHasP(nth(1n, ins), tbl))))) {
@@ -2607,6 +2620,7 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     case 56n:
     case 69n:
     case 78n:
+    case 189n:
     case 139n:
     case 79n:
     case 80n:
@@ -2787,6 +2801,22 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     {
       return xaLeanPushSib(45n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 3n, xaIdxDisp(ins), acc);
     }
+    case 187n:
+    {
+      return xaLeanPushSib(187n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 0n, xaIdxDisp(ins), acc);
+    }
+    case 188n:
+    {
+      return xaLeanPushSib(188n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, xaIdxDisp(ins), acc);
+    }
+    case 190n:
+    {
+      if (al_truthy(xaBeX64RmwAluP(nth(5n, ins)))) {
+        return xaLeanPushSib(190n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, nth(4n, ins), acc);
+      } else {
+        return xaLeanPushInvalid(190n, acc);
+      }
+    }
     case 71n:
     {
       return xaLeanPushAluimm(71n, nth(2n, ins), nth(1n, ins), acc);
@@ -2873,7 +2903,10 @@ function xaLeanCollectRtVexLoop(insts, pos, vbase, tbl, acc) {
     if ((((op >= 106n) && (op <= 135n)) ||
       (op === 142n) ||
       ((op >= 151n) && (op <= 163n)) ||
-      ((op >= 40n) && (op <= 45n)))) {
+      ((op >= 40n) && (op <= 45n)) ||
+      (op === 187n) ||
+      (op === 188n) ||
+      (op === 190n))) {
       const va = al_wrap((vbase + pos));
       const nacc = xaLeanInstChecks(ins, va, tbl, acc);
       return xaLeanCollectRtVexLoop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc);

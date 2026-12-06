@@ -482,13 +482,13 @@ export function xaBeX64LeafMinsOkP(ins: unknown, lm: unknown): unknown {
   const op = (pairp(ins) ? head(ins) : null);
   if ((!numberp(op))) {
     return null;
-  } else if (((op === 0n) || (op === 21n) || (op === 51n))) {
+  } else if (((op === 0n) || (op === 21n) || (op === 51n) || (op === 191n))) {
     return true;
   } else if (((op === 5n) || (op === 6n))) {
     return (stringp(nth(1n, ins)) && al_bool(lm.has(nth(2n, ins))));
   } else if (((op === 7n) || (op === 8n))) {
     return al_bool(lm.has(nth(1n, ins)));
-  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 14n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 29n, 30n, 37n, 56n, 69n, 77n, 78n, 139n, 163n]))) {
+  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 14n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 29n, 30n, 37n, 56n, 69n, 77n, 78n, 189n, 139n, 163n]))) {
     return (al_truthy(xaBeX64LeafRegOkP(nth(1n, ins))) ? xaBeX64LeafRegOkP(nth(2n, ins)) : null);
   } else if (al_truthy(xaBeX64LeafInP(op, [
     4n,
@@ -655,6 +655,7 @@ export function xaBeX64LeafFlagsDeadP(xs: unknown, live: unknown, tails: unknown
     36n,
     37n,
     51n,
+    191n,
     56n,
     57n,
     58n,
@@ -664,6 +665,7 @@ export function xaBeX64LeafFlagsDeadP(xs: unknown, live: unknown, tails: unknown
     69n,
     77n,
     78n,
+    189n,
     137n,
     183n,
     138n,
@@ -685,7 +687,7 @@ export function xaBeX64LeafFlagsDeadP(xs: unknown, live: unknown, tails: unknown
  */
 export function xaBeX64LeafReadsRegP(ins: unknown, r: unknown): unknown {
   const op = head(ins);
-  if (al_truthy(xaBeX64LeafInP(op, [0n, 4n, 5n, 6n, 7n, 8n, 16n, 21n, 51n]))) {
+  if (al_truthy(xaBeX64LeafInP(op, [0n, 4n, 5n, 6n, 7n, 8n, 16n, 21n, 51n, 191n]))) {
     return null;
   } else if (al_truthy(xaBeX64LeafInP(op, [1n, 14n, 56n, 77n]))) {
     return al_equal(nth(2n, ins), r);
@@ -966,7 +968,7 @@ export function xaBeX64LeafEmitInsts(xs: unknown, lm: unknown, conv: unknown, de
     const ins = head(xs);
     const op = (pairp(ins) ? head(ins) : null);
     if (al_truthy(dead)) {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, (al_equal(ins, [51n]) ? cons(ins, acc) : acc));
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
     } else if ((!(al_truthy(xaBeX64LeafMinsOkP(ins, lm))))) {
       return sym("fail");
     } else if (al_equal(op, 21n)) {
@@ -1007,7 +1009,7 @@ export function xaBeX64LeafEmitBlks(blks: unknown, seen: unknown, lm: unknown, c
 export function xaBeX64LeafEndsP(racc: unknown): unknown {
   if ((racc === null)) {
     return null;
-  } else if (al_equal(head(racc), [51n])) {
+  } else if ((al_equal(head(racc), [51n]) || al_equal(head(racc), [191n]))) {
     return xaBeX64LeafEndsP(tail(racc));
   } else {
     return (pairp(head(racc)) && (al_equal(head(head(racc)), 21n) || al_equal(head(head(racc)), 7n)));

@@ -532,7 +532,7 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
                 xav_fpm_load_dst(f0, fpm, d, xav_i2(ins), xav_i3(ins), w)
             }
         }
-        40 | 42 | 44 | 120 => {
+        40 | 42 | 44 | 187 | 120 => {
             let d = xav_i1(ins);
             let f0 = xav_fpm_del_reg(fpm, xav_i1(ins));
             if ((d == 4) ||
@@ -796,7 +796,7 @@ pub fn xav_vk_join(v1: i64, v2: i64) -> i64 {
 pub fn xav_inst_rw_masks(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 5 | 6 | 7 | 8 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 75 | 105 | 186 => {
+        0 | 5 | 6 | 7 | 8 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 75 | 105 | 186 => {
             (0, 0, 0, 0)
         }
         1 => {
@@ -850,10 +850,10 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
             let s = xav_i2(ins);
             ((xav_bitm(d) | xav_bitm(s)), xav_bitm(d), 0, 0)
         }
-        40 | 42 | 44 | 120 => {
+        40 | 42 | 44 | 187 | 120 => {
             ((xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)), 0, 0)
         }
-        41 | 43 | 45 => {
+        41 | 43 | 45 | 188 | 190 => {
             ((xav_bitm(xav_i1(ins)) | (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins)))), 0, 0, 0)
         }
         52 => {
@@ -868,7 +868,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         56 | 69 => {
             (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
         }
-        78 | 139 => {
+        78 | 189 | 139 => {
             ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), xav_bitm(xav_i1(ins)), 0, 0)
         }
         57 | 58 | 67 => {
@@ -1219,6 +1219,9 @@ pub fn xav_mem_access_info(ins: Val) -> Val {
         44 => {
             (6, xav_i2(ins), 0, 8)
         }
+        187 => {
+            (6, xav_i2(ins), 0, 8)
+        }
         120 => {
             (6, xav_i2(ins), 0, 4)
         }
@@ -1229,6 +1232,12 @@ pub fn xav_mem_access_info(ins: Val) -> Val {
             (7, xav_i1(ins), 0, 4)
         }
         45 => {
+            (7, xav_i1(ins), 0, 8)
+        }
+        188 => {
+            (7, xav_i1(ins), 0, 8)
+        }
+        190 => {
             (7, xav_i1(ins), 0, 8)
         }
         _ => {
@@ -1324,7 +1333,7 @@ pub fn xav_rt_nonfx_ret_p(tgt: Val) -> Val {
 pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i64, rsp: i64, framed: bool, nslots: i64, vk: i64, rslots: XaiRslotsMap, r10_alloc: bool, nfx: i64, code_lbls: XaiStrSet, fpm: XaiFpMap) -> Val {
     let op = head(ins);
     match op {
-        38 | 40 | 42 | 56 | 69 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 183 => {
+        38 | 40 | 42 | 56 | 69 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 183 => {
             let d = xav_i1(ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
@@ -1706,7 +1715,7 @@ fn xav_update_vkind_alu(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             let d = nth(1, ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
-        44 => {
+        44 | 187 => {
             let d = nth(1, ins);
             let be = xav_fp_base_ea(nth(2, ins), rsp, framed, fpm);
             (xav_vk_set(vk, d, (if (!be.is_none()) { 2 } else { 3 })), rslots, xav_nfx_clr(nfx, d))
@@ -1786,7 +1795,7 @@ pub fn xav_gpr_write_superset(ins: Vec<Val>) -> i64 {
         19 => {
             (xav_bitm(xav_i1(ins)) | 16)
         }
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 186 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 186 => {
             0
         }
         _ => {

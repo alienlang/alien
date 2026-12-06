@@ -2565,10 +2565,13 @@ def xa_be_x64_try_sib_mem_tail(insts, m_idx, n, pname, bg, ig, k, air_fn, ctx, s
         d0 = head(dsts)
         dty = str(xa_air_v_dst_type(d0))
         mty = (str(xa_air_v_op_arg1(head(args))) if al_truthy(has_ty) else dty)
-        if (al_num_eq(k, 3) and al_truthy(xa_be_x64_w64_p(mty)) and al_truthy(xa_be_x64_w64_p(dty))):
+        if ((al_num_eq(k, 3) or al_num_eq(k, 0)) and
+            al_truthy(xa_be_x64_w64_p(mty)) and
+            al_truthy(xa_be_x64_w64_p(dty))):
             dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr)
             dg = xa_be_x64_op_gpr_id(dx)
             rd = (dg if (dg >= 0) else 11)
+            lop = (44 if al_num_eq(k, 3) else 187)
             return cons(
                 1,
                 (
@@ -2576,7 +2579,7 @@ def xa_be_x64_try_sib_mem_tail(insts, m_idx, n, pname, bg, ig, k, air_fn, ctx, s
                         (
                             lambda __th_2:
                                 xa_be_x64_store_gpr(dx, rd, __th_2)
-                        )(xa_be_x64_emit(([44, rd, bg, ig] if al_num_eq(disp, 0) else [44, rd, bg, ig, disp]), __th_1))
+                        )(xa_be_x64_emit(([lop, rd, bg, ig] if al_num_eq(disp, 0) else [lop, rd, bg, ig, disp]), __th_1))
                 )(st)
             )
         elif (al_num_eq(k, 2) and al_equal(mty, "i32") and al_equal(dty, "i32")):
@@ -2625,7 +2628,7 @@ def xa_be_x64_try_sib_mem_tail(insts, m_idx, n, pname, bg, ig, k, air_fn, ctx, s
         op_val = nth(2, rem)
         vty = xa_air_v_op_type(op_val, xa_air_fn_valtbl(air_fn))
         mty = str((xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else (vty if (not (vty is None)) else "i64")))
-        sop = (45 if (al_num_eq(k, 3) and al_truthy(xa_be_x64_w64_p(mty))) else (43 if (al_num_eq(k, 2) and al_equal(mty, "i32")) else (41 if (al_num_eq(k, 0) and al_equal(mty, "i8")) else 0)))
+        sop = (45 if (al_num_eq(k, 3) and al_truthy(xa_be_x64_w64_p(mty))) else (188 if (al_num_eq(k, 0) and al_truthy(xa_be_x64_w64_p(mty))) else (43 if (al_num_eq(k, 2) and al_equal(mty, "i32")) else (41 if (al_num_eq(k, 0) and al_equal(mty, "i8")) else 0))))
         if al_num_eq(sop, 0):
             return None
         else:
@@ -2754,7 +2757,11 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
         oplen = al_len(opstr)
         c0 = (al_at(opstr, 0) if (oplen > 0) else 0)
         c2 = (al_at(opstr, 2) if (oplen > 2) else 0)
-        has_next = al_bool((al_wrap((i + 1)) < n))
+        rmw = xa_be_x64_rmw_entry(ctx, ins)
+        has_next = (
+            al_bool((al_wrap((i + 1)) < n)) and
+            al_bool((not al_truthy(xa_be_x64_rmw_near_p(ctx, insts, al_wrap((i + 1)), al_wrap((i + 4)), n))))
+        )
         ins1 = (xa_air_v_inst_at(insts, al_wrap((i + 1))) if al_truthy(has_next) else None)
         vfused = (
             xa_be_x64_try_vload_widen(ins, ins1, ctx, st)
@@ -2763,7 +2770,7 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
         )
         rot = (
             xa_be_x64_try_rotate(insts, i, n, air_fn, ctx, st)
-            if (al_num_eq(c0, 108) and al_num_eq(c2, 115))
+            if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 115))
             else None
         )
         lek = (
@@ -2771,7 +2778,11 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 108))
             else None
         )
-        if (not (rot is None)):
+        if al_eq(rmw, sym("skip")):
+            return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st)
+        elif (not (rmw is None)):
+            return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, xa_be_x64_emit_rmw(rmw, ctx, st))
+        elif (not (rot is None)):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
         elif (not (vfused is None)):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
@@ -3274,14 +3285,24 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 186) or
+            (op > 191) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182) or
             al_num_eq(op, 184) or
             al_num_eq(op, 185)):
-            return cons(("opcode out of range 0..186 at #" + str(idx)), errs)
+            return cons(("opcode out of range 0..191 at #" + str(idx)), errs)
+        elif al_num_eq(op, 191):
+            if ((tail(ins) is None) or
+                ((tail(tail(ins)) is None) and
+                    numberp(nth(1, ins)) and
+                    (not f64p(nth(1, ins))) and
+                    (nth(1, ins) >= 0) and
+                    (nth(1, ins) <= 31))):
+                return errs
+            else:
+                return cons(("invalid align32 padding at #" + str(idx)), errs)
         elif al_num_eq(op, 186):
             kind = nth(1, ins)
             if (pairp(tail(ins)) and
@@ -3417,6 +3438,7 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
         al_num_eq(op, 56) or
         al_num_eq(op, 69) or
         al_num_eq(op, 78) or
+        al_num_eq(op, 189) or
         al_num_eq(op, 79) or
         al_num_eq(op, 80) or
         al_num_eq(op, 82) or
@@ -3570,9 +3592,15 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
         al_num_eq(op, 42) or
         al_num_eq(op, 43) or
         al_num_eq(op, 44) or
+        al_num_eq(op, 187) or
         al_num_eq(op, 45) or
+        al_num_eq(op, 188) or
         al_num_eq(op, 120)):
-        idx_r = (nth(2, ins) if (al_num_eq(op, 41) or al_num_eq(op, 43) or al_num_eq(op, 45)) else nth(3, ins))
+        idx_r = (
+            nth(2, ins)
+            if (al_num_eq(op, 41) or al_num_eq(op, 43) or al_num_eq(op, 45) or al_num_eq(op, 188))
+            else nth(3, ins)
+        )
         t4 = tail(tail(tail(tail(ins))))
         if (not (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
             al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
@@ -3582,6 +3610,19 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
             return cons(("illegal rsp SIB index at #" + str(idx)), errs)
         elif (pairp(t4) and (not (numberp(head(t4)) and al_truthy(xa_be_x64_i32_fits(head(t4)))))):
             return cons(("invalid SIB disp at #" + str(idx)), errs)
+        else:
+            return errs
+    elif al_num_eq(op, 190):
+        if (not (al_num_eq(xa_list_len(ins), 6) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(3, ins))) and
+            numberp(nth(4, ins)) and
+            al_truthy(xa_be_x64_i32_fits(nth(4, ins))) and
+            al_truthy(xa_be_x64_rmw_alu_p(nth(5, ins))))):
+            return cons(("invalid SIB read-modify-write operand at #" + str(idx)), errs)
+        elif al_num_eq(nth(2, ins), 4):
+            return cons(("illegal rsp SIB index at #" + str(idx)), errs)
         else:
             return errs
     elif (al_num_eq(op, 108) or
@@ -3636,10 +3677,10 @@ def xa_be_x64_chk_neg_rbp_p(ins):
             return (al_equal(nth(1, ins), 5) and (numberp(nth(2, ins)) and al_bool((nth(2, ins) < 0))))
         elif al_equal(__xar_case_k, 148):
             return (al_equal(nth(2, ins), 5) and (numberp(nth(5, ins)) and al_bool((nth(5, ins) < 0))))
-        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120):
+        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 120):
             t4 = tail(tail(tail(tail(ins))))
             return (al_equal(nth(2, ins), 5) and (pairp(t4) and (numberp(head(t4)) and al_bool((head(t4) < 0)))))
-        elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
+        elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190):
             t4 = tail(tail(tail(tail(ins))))
             return (al_equal(nth(1, ins), 5) and (pairp(t4) and (numberp(head(t4)) and al_bool((head(t4) < 0)))))
         else:

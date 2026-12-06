@@ -8601,6 +8601,46 @@ def xav_air_neg_group_38() -> list[Any]:
             [1, 0, 7],
             [186, 1, 2],
             [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-rmw-cmp-alu",
+            "xfn_p1c_687",
+            0,
+            True,
+            [0, "xfn_p1c_687"],
+            [1, 0, 7],
+            [190, 7, 0, 1, 0, 22],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-rmw-rsp-index",
+            "xfn_p1c_688",
+            0,
+            True,
+            [0, "xfn_p1c_688"],
+            [1, 0, 7],
+            [190, 7, 4, 1, 0, 26],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-tzcnt-arity",
+            "xfn_p1c_689",
+            0,
+            True,
+            [0, "xfn_p1c_689"],
+            [1, 0, 7],
+            [189, 0],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-rmw-float-alu",
+            "xfn_p1c_690",
+            0,
+            True,
+            [0, "xfn_p1c_690"],
+            [1, 0, 7],
+            [190, 7, 0, 1, 0, 23.5],
+            [21]
         )
     ]
 

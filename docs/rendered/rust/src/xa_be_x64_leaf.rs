@@ -420,13 +420,13 @@ pub fn xa_be_x64_leaf_mins_ok_p(ins: Val, lm: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!numberp(op)) {
         None
-    } else if ((op == 0) || (op == 21) || (op == 51)) {
+    } else if ((op == 0) || (op == 21) || (op == 51) || (op == 191)) {
         true
     } else if ((op == 5) || (op == 6)) {
         (stringp(nth(1, ins)) && lm.contains_key(nth(2, ins)))
     } else if ((op == 7) || (op == 8)) {
         lm.contains_key(nth(1, ins))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163]))) {
         if al_truthy(&(xa_be_x64_leaf_reg_ok_p(nth(1, ins)))) {
             xa_be_x64_leaf_reg_ok_p(nth(2, ins))
         } else {
@@ -588,6 +588,7 @@ pub fn xa_be_x64_leaf_flags_dead_p(xs: Val, live: Val, tails: Val, seen: Val) ->
         36,
         37,
         51,
+        191,
         56,
         57,
         58,
@@ -597,6 +598,7 @@ pub fn xa_be_x64_leaf_flags_dead_p(xs: Val, live: Val, tails: Val, seen: Val) ->
         69,
         77,
         78,
+        189,
         137,
         183,
         138,
@@ -616,7 +618,7 @@ pub fn xa_be_x64_leaf_flags_dead_p(xs: Val, live: Val, tails: Val, seen: Val) ->
 /// of read-modify-write ALU ops, cmov and setcc; rcx for shifts by cl. Unmodelled ops count as reading every operand.
 pub fn xa_be_x64_leaf_reads_reg_p(ins: Val, r: Val) -> Val {
     let op = head(ins);
-    if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![0, 4, 5, 6, 7, 8, 16, 21, 51]))) {
+    if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![0, 4, 5, 6, 7, 8, 16, 21, 51, 191]))) {
         None
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 14, 56, 77]))) {
         (nth(2, ins) == r)
@@ -887,7 +889,7 @@ pub fn xa_be_x64_leaf_emit_insts(xs: Val, lm: Val, conv: Val, dead: Val, acc: Va
         let ins = head(xs);
         let op = (if pairp(ins) { head(ins) } else { None });
         if al_truthy(&(dead)) {
-            xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, true, (if (ins == vec![51]) { cons(ins, acc) } else { acc }))
+            xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, true, (if ((ins == vec![51]) || (ins == vec![191])) { cons(ins, acc) } else { acc }))
         } else if (!(al_truthy(&(xa_be_x64_leaf_mins_ok_p(ins, lm))))) {
             sym("fail")
         } else if (op == 21) {
@@ -924,7 +926,7 @@ pub fn xa_be_x64_leaf_emit_blks(blks: Val, seen: Val, lm: Val, conv: Val, acc: V
 pub fn xa_be_x64_leaf_ends_p(racc: Val) -> Val {
     if racc.is_none() {
         None
-    } else if (head(racc) == vec![51]) {
+    } else if ((head(racc) == vec![51]) || (head(racc) == vec![191])) {
         xa_be_x64_leaf_ends_p(tail(racc))
     } else {
         (pairp(head(racc)) && ((head(head(racc)) == 21) || (head(head(racc)) == 7)))

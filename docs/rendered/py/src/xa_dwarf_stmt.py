@@ -615,13 +615,19 @@ def xa_dws_dbg_label_p(ins):
         else None
     )
 
-# True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label).
+# True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
+# may follow an entry align16/align32).
 def xa_dws_ir_marked_p(insts):
-    return (
-        (xa_dws_dbg_label_p(head(tail(insts))) if pairp(tail(insts)) else None)
-        if pairp(insts)
-        else None
-    )
+    if (pairp(insts) and
+        pairp(head(insts)) and
+        (al_equal(head(insts), [51]) or al_equal(head(insts), [191]))):
+        return xa_dws_ir_marked_p(tail(insts))
+    else:
+        return (
+            (xa_dws_dbg_label_p(head(tail(insts))) if pairp(tail(insts)) else None)
+            if pairp(insts)
+            else None
+        )
 
 # Remove the statement labels of `xs`: `(stripped . anchors)`, anchors mapping instruction content to the
 # `(object . labels)` entries (program order) of the instructions they preceded.
