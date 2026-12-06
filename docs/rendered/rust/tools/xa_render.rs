@@ -17,21 +17,21 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 /// Print CLI usage and flag documentation for `alien-render --help` and return exit code 0.
 // !caps: !io
 pub fn xar_print_help() -> Val {
-    print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Compact Alien Pure Code-Review Renderer");
+    print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Swift / Kotlin / Compact Alien Pure Code-Review Renderer");
     print("");
     print("Usage: alien-render [options] [<in.aln>]");
     print("  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)");
-    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|compact|alien (default: py)");
+    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)");
     print("  --out <out-file>     Output file path (default: stdout)");
     print("  --annotate           Emit # Alien: / // Alien: / % Alien: / ; Alien: comments above top-level defs");
     print("  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)");
-    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++ & compact self-test suite");
+    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++, Swift, Kotlin & compact self-test suite");
     print("  --help, -h           Show this help message");
     0
 }
 
 /// Normalize CLI `--lang` target aliases (`python`->`py`, `javascript`->`js`, `typescript`->`ts`,
-/// `rs`->`rust`, `c++`/`cxx`->`cpp`, `alien`->`compact`).
+/// `rs`->`rust`, `c++`/`cxx`->`cpp`, `kt`->`kotlin`, `alien`->`compact`).
 pub fn xar_norm_lang(raw: Val) -> Val {
     let low = string_downcase(raw);
     if al_truthy(&(xar_str_eq2(low, "py", "python"))) {
@@ -48,6 +48,10 @@ pub fn xar_norm_lang(raw: Val) -> Val {
         "erl"
     } else if ((low == "cpp") || (low == "c++") || (low == "cxx")) {
         "cpp"
+    } else if (low == "swift") {
+        "swift"
+    } else if al_truthy(&(xar_str_eq2(low, "kotlin", "kt"))) {
+        "kotlin"
     } else if al_truthy(&(xar_str_eq2(low, "compact", "alien"))) {
         "compact"
     } else {
@@ -211,8 +215,8 @@ pub fn xa_cli_main() -> Val {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 49)) {
-                xar_err(concat("invalid --st-case index (expected 1..49): ", sidx))
+            if ((idx < 1) || (idx > 51)) {
+                xar_err(concat("invalid --st-case index (expected 1..51): ", sidx))
             } else if al_truthy(&(xar_st_run_one(idx, nth(2, args)))) {
                 0
             } else {
