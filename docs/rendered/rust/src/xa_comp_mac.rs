@@ -1076,6 +1076,14 @@ pub fn xa_builtin_info_f64(name: Val) -> Val {
         vec![6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"]
     } else if (name == "f64-vec-mask-dot") {
         vec![4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"]
+    } else if (name == "f64-beam-reset") {
+        vec![4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"]
+    } else if (name == "f64-beam-merge") {
+        vec![7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"]
+    } else if (name == "f64-beam-pop") {
+        vec![2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"]
+    } else if (name == "f64-beam-sort") {
+        vec![3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"]
     } else {
         xa_word_builtin_info(name)
     }
@@ -1103,6 +1111,16 @@ pub fn xa_builtin_info_f32(name: Val) -> Val {
         vec![2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"]
     } else if (name == "f32-vec-sum") {
         vec![1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"]
+    } else if (name == "f32-vec-dot-batch") {
+        vec![8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"]
+    } else if (name == "f32-vec-dot-rows") {
+        vec![7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"]
+    } else if (name == "f32-vec-dot-at") {
+        vec![5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"]
+    } else if (name == "f32-beam-step") {
+        vec![10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"]
+    } else if (name == "f32-vec-rng-select") {
+        vec![10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     } else {
         None
     }
@@ -3650,14 +3668,21 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 2) &&
                     al_truthy(&(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))) ||
                 ((argc == 3) && al_truthy(&(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel")))) ||
-                ((argc == 4) && (hname == "f64-vec-mask-dot"))) {
+                ((argc == 4) && (hname == "f64-vec-mask-dot")) ||
+                ((argc == 5) && (hname == "f32-vec-dot-at"))) {
                 "f64"
             } else if (((argc == 1) && (hname == "f64-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")))) ||
                 ((argc == 2) && (hname == "ffi-read-f64-vec")) ||
                 ((argc == 3) &&
                     al_truthy(&(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec")))) ||
-                ((argc == 5) && (hname == "f64-vec-scatter-add"))) {
+                ((argc == 5) && (hname == "f64-vec-scatter-add")) ||
+                ((argc == 8) && (hname == "f32-vec-dot-batch")) ||
+                ((argc == 7) && al_truthy(&(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge")))) ||
+                ((argc == 10) && (hname == "f32-beam-step")) ||
+                ((argc == 4) && (hname == "f64-beam-reset")) ||
+                ((argc == 2) && (hname == "f64-beam-pop")) ||
+                ((argc == 3) && (hname == "f64-beam-sort"))) {
                 "f64-vec"
             } else if (((argc == 1) && (hname == "f32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) ||
@@ -3677,7 +3702,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                     al_truthy(&(xa_str_in(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")))) ||
                 ((argc == 4) && (hname == "i32-vec-filter-sel")) ||
                 ((argc == 5) && al_truthy(&(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel")))) ||
-                ((argc == 7) && (hname == "i32-vec-pack-cond"))) {
+                ((argc == 7) && (hname == "i32-vec-pack-cond")) ||
+                ((argc == 10) && (hname == "f32-vec-rng-select"))) {
                 "i32-vec"
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
                 ((argc == 2) &&

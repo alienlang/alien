@@ -222,7 +222,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1063)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1080)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L164) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2285) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt_core_str.aln#L1202) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -409,6 +409,31 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 | [`f32-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L1452) | `(f32-vec-scale v s)` | `pure` | Element-wise IEEE `f32` scaling (`inf` on `f32` overflow). |
 | [`f32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1474) | `(f32-vec-dot a b)` | `pure` | Dot product returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path (AVX2, scalar tail, SSE2 fallback). |
 | [`f32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1351) | `(f32-vec-sum v)` | `pure` | Sum returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path. |
+
+### `f32` Gather-Dot & Best-First Beam Primitives (`9`)
+
+Pure (`--caps none`) building blocks for vector search over a row-major `f32-vec` slab (row `r` at lanes
+`[r*stride, r*stride+dim)`). The gather-dots use one canonical order on every target: 16 fused `f32` lane
+accumulators (`vfmadd231ps` 8-wide on AVX2+FMA, `fmla` on NEON), the `f32` lane sums `s[l] = L[l] + L[8+l]`, then the
+`f64` total `((s0+s4)+(s2+s6))+((s1+s5)+(s3+s7))` plus an unfused `f64` tail; the scalar fallback (no AVX2+FMA,
+portable targets) rounds each fused step to `f32` and matches except for rare double-rounding ties. Unlike
+`f32-vec-dot`, products accumulate in `f32`. A beam block at lane `b` of an `f64-vec` holds `k`, the candidate count,
+the candidate capacity and the result count in lanes `b..b+3`, then `k` result pairs `(key, payload)` (a max-heap,
+unused entries `(1e300, -1)`) and the candidate pairs (a min-heap). Every argument (types, ranges, every listed row and
+payload) is checked before use and a bad one traps; the vector a builtin returns is updated in place only when it is a
+uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is returned and the argument is unchanged.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| [`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2657) | `(f32-vec-dot-batch q fl dim stride ids off cnt out)` | `pure` | `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`. |
+| [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2685) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
+| [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2710) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
+| [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2602) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
+| [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2617) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
+| [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2634) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
+| [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2648) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending key order (all when `m >= k`); ends the search. |
+| [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2753) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
+| [`f32-vec-rng-select`](../src/xa_air_rt_w1_data.aln#L2872) | `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)` | `pure` | Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it. |
 
 ### Packed 8-Wide AVX2 `i32-vec` (`9`)
 

@@ -280,7 +280,9 @@ def xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args):
 
 # Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 def xa_air_opt_h_rt_proven_fact(rtn):
-    if (al_equal(rtn, "rt_b_f64") or
+    if (not (xa_air_rt_simd_fact(rtn) is None)):
+        return xa_air_rt_simd_fact(rtn)
+    elif (al_equal(rtn, "rt_b_f64") or
         al_equal(rtn, "rt_b_f64_add") or
         al_equal(rtn, "rt_b_f64_sub") or
         al_equal(rtn, "rt_b_f64_mul") or

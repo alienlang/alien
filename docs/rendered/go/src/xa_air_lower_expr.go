@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -808,7 +808,9 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 				)
 				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 			} else if ((alEq(tag, alSym("prim-h")) || alEq(tag, alSym("prim-call-rt"))) &&
-				((argc == 3) || alTruthy(stringEqAt(xaBiName(hn), 0, "strbuf-"))) &&
+				((argc == 3) ||
+					alTruthy(stringEqAt(xaBiName(hn), 0, "strbuf-")) ||
+					(xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0)) &&
 				(!(xaAirLFbipUpdLbl(hn, args, env, st) == nil))) {
 				return xaAirLEvalArgs(
 					args,
@@ -1004,12 +1006,34 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 	}
 }
 
+// Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
+// gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
+// diversity selection), else -1.
+func xaAirLRoUpdIdx(bn any, argc any) any {
+	if ((argc == 8) && alEqual(bn, "f32-vec-dot-batch")) {
+		return 7
+	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
+		return 6
+	} else if (((argc == 4) && alEqual(bn, "f64-beam-reset")) ||
+		((argc == 7) && alEqual(bn, "f64-beam-merge")) ||
+		((argc == 2) && alEqual(bn, "f64-beam-pop")) ||
+		((argc == 3) && alEqual(bn, "f64-beam-sort")) ||
+		((argc == 10) && alEqual(bn, "f32-vec-rng-select")) ||
+		((argc == 10) && alEqual(bn, "f32-beam-step"))) {
+		return 0
+	} else {
+		return -1
+	}
+}
+
 // Argument index of the container an ownership-preserving update builtin returns, else -1.
 func xaAirLUniqUpdIdx(bn any, argc any) any {
 	if (alTruthy(xaStrbufUpdateP(bn, argc)) || ((argc == 1) && alEqual(bn, "strbuf-clear!"))) {
 		return 0
 	} else if ((argc == 3) && alEqual(bn, "f64-vec-axpy")) {
 		return 2
+	} else if (xaAirLRoUpdIdx(bn, argc) >= 0) {
+		return xaAirLRoUpdIdx(bn, argc)
 	} else if ((argc == 3) &&
 		(alEqual(bn, "put") ||
 			alEqual(bn, "vec-set") ||
@@ -1126,6 +1150,12 @@ func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 			return nil
 		} else {
 			return "rt_fbip_f64_vec_axpy"
+		}
+	} else if (xaAirLRoUpdIdx(bn, xaListLen(args)) >= 0) {
+		if alEqual(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), func() any { if alEqual(bn, "f32-vec-rng-select") { return "i32-vec" }; return "f64-vec" }()) {
+			return alCat("rt_fbip_", alSub(nth(1, xaBuiltinInfo(bn)), 5, alLen(nth(1, xaBuiltinInfo(bn)))))
+		} else {
+			return nil
 		}
 	} else if alEqual(bn, "u8-vec-copy-str") {
 		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {

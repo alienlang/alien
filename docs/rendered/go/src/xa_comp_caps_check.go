@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1121,6 +1121,59 @@ func xaUqFreshRoP(hn any, argc any) any {
 	)
 }
 
+// Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
+// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
+// and the diversity selection its leading i32-vec), else -1.
+func xaUqRoUpdIdx(hn any, argc any) any {
+	if (alEqual(argc, 8) && alEqual(hn, "f32-vec-dot-batch")) {
+		return 7
+	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
+		return 6
+	} else if ((alEqual(argc, 4) && alEqual(hn, "f64-beam-reset")) ||
+		(alEqual(argc, 7) && alEqual(hn, "f64-beam-merge")) ||
+		(alEqual(argc, 2) && alEqual(hn, "f64-beam-pop")) ||
+		(alEqual(argc, 3) && alEqual(hn, "f64-beam-sort")) ||
+		(alEqual(argc, 10) && alEqual(hn, "f32-vec-rng-select")) ||
+		(alEqual(argc, 10) && alEqual(hn, "f32-beam-step"))) {
+		return 0
+	} else {
+		return -1
+	}
+}
+
+// Arguments of a call except the one at index tidx, in order.
+func xaUqDropNth(args any, tidx any, i any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else if alEqual(i, tidx) {
+		return xaUqDropNth(alTail(args), tidx, (i + 1), acc)
+	} else {
+		return xaUqDropNth(alTail(args), tidx, (i + 1), alCons(alHead(args), acc))
+	}
+}
+
+// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+// (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
+func xaUqEvalRoUpd(hn any, args any, tidx any, env any, dead any, uid any, kstk any, state any) any {
+	ro := xaUqDropNth(args, tidx, 0, nil)
+	targ := nth(tidx, args)
+	bs := xaUqCollectRoBorrows(ro, env, nil)
+	k3 := func() any { if (bs == nil) { return kstk }; return alCons([]any{alSym("chk-borrows"), bs}, kstk) }()
+	k2 := alCons([]any{
+		alSym("ro-upd-done"),
+		env,
+		func() any { if alEqual(hn, "f32-vec-rng-select") { return "i32-vec" }; return "f64-vec" }(),
+	}, k3)
+	return xaUqEvalRoArgsLoop(
+		ro,
+		env,
+		dead,
+		uid,
+		alCons([]any{alSym("ro-upd-target"), targ, env}, k2),
+		state,
+	)
+}
+
 // Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 // base type it returns.
 func xaUqUpdResultBase(hn any, vbase any) any {
@@ -1889,8 +1942,11 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 						(alEqual(argc, 3) &&
 							alTruthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
 						(alEqual(argc, 4) && alEqual(bhn, "crc32c-u8-vec")) ||
-						(alEqual(argc, 5) && alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice")))) {
+						(alEqual(argc, 5) &&
+							alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) {
 						return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
+					} else if (xaUqRoUpdIdx(bhn, argc) >= 0) {
+						return xaUqEvalRoUpd(bhn, args, xaUqRoUpdIdx(bhn, argc), env, dead, uid, kstk, state)
 					} else {
 						tidx := xaUqUpdTargetIdx(bhn, argc)
 						if (tidx >= 0) {
@@ -2217,6 +2273,18 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 	} else if alEq(kind, alSym("chk-borrows")) {
 		_ok := xaUqCheckBorrows(nth(1, fr), dead)
 		return xaUqCont(val, dead, uid, rem, state)
+	} else if alEq(kind, alSym("ro-upd-target")) {
+		return xaUqEval(nth(1, fr), nil, nth(2, fr), dead, uid, rem, state)
+	} else if alEq(kind, alSym("ro-upd-done")) {
+		c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
+		wasu := (pairp(alHead(c)) && alEq(alHead(alHead(c)), alSym("ufresh")))
+		return xaUqCont(
+			func() any { if alTruthy(wasu) { return []any{alSym("ufresh"), nth(2, fr)} }; return alSym("shared") }(),
+			alTail(c),
+			uid,
+			rem,
+			state,
+		)
 	} else if alEq(kind, alSym("ret-shared")) {
 		return xaUqCont(alSym("shared"), dead, uid, rem, state)
 	} else if alEq(kind, alSym("ret-err")) {

@@ -3464,21 +3464,26 @@ def xa_be_x64_lower_inst_op_lc(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
     elif al_equal(opstr, "l.cvt.i64.f64"):
         dx = xa_be_x64_op_gpr_id(d0_xloc)
         r_d = (dx if (dx >= 0) else 11)
+        sx = xa_be_x64_v_op_xid(head(args), loc_map, vmap, fr)
         tx = xa_be_x64_pick_xmm_temp(None)
         tmp0 = xa_be_x64_fr_tmp0(fr)
         s0 = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, tx, 5, tmp0), __th_4)
-                                )(xa_be_x64_emit([93, r_d, tx], __th_3))
-                        )(xa_be_x64_load_op_xmm(head(args), tx, loc_map, vmap, fr, data_map, __th_2))
-                )(xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp0, tx), __th_1))
-        )(st)
+            xa_be_x64_emit([93, r_d, sx], st)
+            if (sx >= 0)
+            else (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, tx, 5, tmp0), __th_4)
+                                    )(xa_be_x64_emit([93, r_d, tx], __th_3))
+                            )(xa_be_x64_load_op_xmm(head(args), tx, loc_map, vmap, fr, data_map, __th_2))
+                    )(xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp0, tx), __th_1))
+            )(st)
+        )
         return xa_be_x64_store_gpr(d0_xloc, r_d, s0)
     elif al_equal(opstr, "l.cvt.f64.i64"):
         dx = xa_be_x64_op_xmm_id(d0_xloc)

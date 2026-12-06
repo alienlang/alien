@@ -330,151 +330,154 @@ xa_air_opt_h_note_cond_src(CondM, Opstr, D0, Args) ->
 
 %% Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 xa_air_opt_h_rt_proven_fact(Rtn) ->
-    case ((Rtn =:= "rt_b_f64") orelse
-        (Rtn =:= "rt_b_f64_add") orelse
-        (Rtn =:= "rt_b_f64_sub") orelse
-        (Rtn =:= "rt_b_f64_mul") orelse
-        (Rtn =:= "rt_b_f64_div") orelse
-        (Rtn =:= "rt_b_f64_sqrt") orelse
-        (Rtn =:= "rt_f64_box") orelse
-        (Rtn =:= "rt_b_f64_vec_ref") orelse
-        al_truthy(xa_word_rt_f64_p(Rtn)) orelse
-        (Rtn =:= "rt_b_f32_vec_ref") orelse
-        (Rtn =:= "rt_b_f32_vec_sum") orelse
-        (Rtn =:= "rt_b_f32_vec_dot") orelse
-        (Rtn =:= "rt_b_f64_vec_sum") orelse
-        (Rtn =:= "rt_b_f64_vec_dot") orelse
-        (Rtn =:= "rt_ffi_read_f64")) of
-        true -> ["kind", "f64"];
-        false -> case ((Rtn =:= "rt_b_f64_to_str") orelse
-            (Rtn =:= "rt_b_number_to_string") orelse
-            (Rtn =:= "rt_b_substring") orelse
-            (Rtn =:= "rt_b_str") orelse
-            (Rtn =:= "rt_b_string_downcase") orelse
-            (Rtn =:= "rt_b_string_append") orelse
-            (xa_word_rt_kind(Rtn) =:= "string") orelse
-            (Rtn =:= "rt_str_append2") orelse
-            (Rtn =:= "rt_b_symbol_to_string") orelse
-            (Rtn =:= "rt_b_string_ref") orelse
-            (Rtn =:= "rt_b_string_join") orelse
-            (Rtn =:= "rt_b_slice_to_string") orelse
-            (Rtn =:= "rt_b_format_sexp") orelse
-            (Rtn =:= "rt_b_sha256") orelse
-            (Rtn =:= "rt_str_range_to_str") orelse
-            (Rtn =:= "rt_b_mmap_file") orelse
-            (Rtn =:= "rt_b_read_file") orelse
-            (Rtn =:= "rt_b_bytes_concat") orelse
-            (Rtn =:= "rt_b_bytes_byte") orelse
-            (Rtn =:= "rt_ffi_read_str")) of
-            true -> ["kind", "string"];
-            false -> case ((Rtn =:= "rt_b_string_length") orelse
-                (Rtn =:= "rt_b_vec_len") orelse
-                (Rtn =:= "rt_b_char_code") orelse
-                (Rtn =:= "rt_b_char_code_at") orelse
-                (Rtn =:= "rt_b_map_len") orelse
-                (Rtn =:= "rt_b_f64_vec_len") orelse
-                (Rtn =:= "rt_b_i64_vec_len") orelse
-                (Rtn =:= "rt_b_i32_vec_len") orelse
-                (Rtn =:= "rt_b_f32_vec_len") orelse
-                (Rtn =:= "rt_b_u8_vec_len") orelse
-                (Rtn =:= "rt_b_i32_vec_ref") orelse
-                (Rtn =:= "rt_b_u8_vec_ref") orelse
-                (Rtn =:= "rt_b_len") orelse
-                (Rtn =:= "rt_b_length") orelse
-                (Rtn =:= "rt_b_string_find") orelse
-                (Rtn =:= "rt_b_bytes_skip_ws") orelse
-                (Rtn =:= "rt_b_bytes_scan_atom") orelse
-                (Rtn =:= "rt_b_bytes_find_byte") orelse
-                al_truthy(xa_word_rt_fix_p(Rtn)) orelse
-                (Rtn =:= "rt_b_bytes_crc32c") orelse
-                (Rtn =:= "rt_b_i64_vec_count_distinct_sel") orelse
-                (Rtn =:= "rt_b_bytes_find_json_special") orelse
-                (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
-                (Rtn =:= "rt_b_bytes_find_byte_in") orelse
-                (Rtn =:= "rt_b_bytes_find_non_ascii") orelse
-                (Rtn =:= "rt_ffi_read_u8") orelse
-                (Rtn =:= "rt_ffi_memcpy") orelse
-                (Rtn =:= "rt_ffi_memset") orelse
-                (Rtn =:= "rt_ffi_find_json_special") orelse
-                (Rtn =:= "rt_ffi_skip_json_ws") orelse
-                (Rtn =:= "rt_ffi_copy_at") orelse
-                (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
-                (Rtn =:= "rt_ffi_parse_i64_to") orelse
-                (Rtn =:= "rt_ffi_parse_f64_to")) of
-                true -> "fix";
-                false -> case ((Rtn =:= "rt_ffi_write_i64") orelse
-                    (Rtn =:= "rt_ffi_write_u8") orelse
-                    (Rtn =:= "rt_ffi_write_f64")) of
-                    true -> ["tag", 7];
-                    false -> case ((Rtn =:= "rt_ffi_read_i64_vec") orelse
-                        (Rtn =:= "rt_b_i64_vec_make") orelse
-                        (Rtn =:= "rt_b_fd_mmap_read_i64_vec") orelse
-                        (Rtn =:= "rt_b_i64_vec_from_list") orelse
-                        (Rtn =:= "rt_b_i64_vec_set") orelse
-                        (Rtn =:= "rt_b_bytes_to_i64_vec") orelse
-                        (Rtn =:= "rt_fbip_i64_vec_set") orelse
-                        (Rtn =:= "rt_b_i32_vec_hist")) of
-                        true -> ["kind", "i64-vec"];
-                        false -> case ((Rtn =:= "rt_b_i32_vec_make") orelse
-                            (Rtn =:= "rt_b_i32_vec_from_list") orelse
-                            (Rtn =:= "rt_b_fd_mmap_read_i32_vec") orelse
-                            (Rtn =:= "rt_b_bytes_to_i32_vec") orelse
-                            (Rtn =:= "rt_b_i32_vec_set") orelse
-                            (Rtn =:= "rt_fbip_i32_vec_set") orelse
-                            (Rtn =:= "rt_b_i32_vec_filter_range") orelse
-                            (Rtn =:= "rt_b_f64_vec_filter_sel") orelse
-                            (Rtn =:= "rt_b_i32_vec_add") orelse
-                            (Rtn =:= "rt_b_i32_vec_pack_cond") orelse
-                            (Rtn =:= "rt_b_i32_vec_filter_sel")) of
-                            true -> ["kind", "i32-vec"];
-                            false -> case ((Rtn =:= "rt_b_f32_vec_make") orelse
-                                (Rtn =:= "rt_b_f32_vec_from_list") orelse
-                                (Rtn =:= "rt_b_fd_mmap_read_f32_vec") orelse
-                                (Rtn =:= "rt_b_f32_vec_set") orelse
-                                (Rtn =:= "rt_fbip_f32_vec_set") orelse
-                                (Rtn =:= "rt_b_bytes_to_f32_vec") orelse
-                                (Rtn =:= "rt_b_f32_vec_add") orelse
-                                (Rtn =:= "rt_b_f32_vec_scale")) of
-                                true -> ["kind", "f32-vec"];
-                                false -> case ((Rtn =:= "rt_b_u8_vec_make") orelse
-                                    (Rtn =:= "rt_b_u8_vec_from_list") orelse
-                                    (Rtn =:= "rt_b_fd_mmap_read_u8") orelse
-                                    (Rtn =:= "rt_b_u8_vec_set") orelse
-                                    (Rtn =:= "rt_fbip_u8_vec_set") orelse
-                                    (Rtn =:= "rt_b_i32_vec_mask_range") orelse
-                                    (Rtn =:= "rt_b_u8_vec_copy_str") orelse
-                                    (Rtn =:= "rt_fbip_u8_vec_copy_str") orelse
-                                    (Rtn =:= "rt_b_f64_vec_mask_filter")) of
-                                    true -> ["kind", "u8-vec"];
-                                    false -> case ((Rtn =:= "rt_b_make_map") orelse
-                                        (Rtn =:= "rt_b_map_put") orelse
-                                        (Rtn =:= "rt_fbip_map_put") orelse
-                                        (Rtn =:= "rt_b_map_from_pairs") orelse
-                                        (Rtn =:= "rt_b_map_merge") orelse
-                                        (Rtn =:= "rt_b_map_del")) of
-                                        true -> ["kind", "map"];
-                                        false -> case ((Rtn =:= "rt_b_sym") orelse
-                                            (Rtn =:= "rt_b_string_to_symbol") orelse
-                                            (Rtn =:= "rt_str_range_to_sym") orelse
-                                            (Rtn =:= "rt_intern_buf_ptr") orelse
-                                            (Rtn =:= "rt_intern_buf")) of
-                                            true -> ["kind", "symbol"];
-                                            false -> case ((Rtn =:= "rt_b_f64_vec_from_list") orelse
-                                                (Rtn =:= "rt_b_f64_vec_set") orelse
-                                                (Rtn =:= "rt_fbip_f64_vec_set") orelse
-                                                (Rtn =:= "rt_b_f64_vec_add") orelse
-                                                (Rtn =:= "rt_b_f64_vec_mul") orelse
-                                                (Rtn =:= "rt_b_f64_vec_scale") orelse
-                                                (Rtn =:= "rt_b_f64_vec_axpy") orelse
-                                                (Rtn =:= "rt_fbip_f64_vec_axpy") orelse
-                                                (Rtn =:= "rt_b_fd_mmap_read_f64_vec") orelse
-                                                (Rtn =:= "rt_b_bytes_to_f64_vec") orelse
-                                                (Rtn =:= "rt_ffi_read_f64_vec") orelse
-                                                (Rtn =:= "rt_b_f64_vec_scatter_add") orelse
-                                                (Rtn =:= "rt_b_f64_vec_mul_add1") orelse
-                                                (Rtn =:= "rt_b_f64_vec_make")) of
-                                                true -> ["kind", "f64-vec"];
-                                                false -> nil
+    case (not al_null(xa_air_rt_simd_fact(Rtn))) of
+        true -> xa_air_rt_simd_fact(Rtn);
+        false -> case ((Rtn =:= "rt_b_f64") orelse
+            (Rtn =:= "rt_b_f64_add") orelse
+            (Rtn =:= "rt_b_f64_sub") orelse
+            (Rtn =:= "rt_b_f64_mul") orelse
+            (Rtn =:= "rt_b_f64_div") orelse
+            (Rtn =:= "rt_b_f64_sqrt") orelse
+            (Rtn =:= "rt_f64_box") orelse
+            (Rtn =:= "rt_b_f64_vec_ref") orelse
+            al_truthy(xa_word_rt_f64_p(Rtn)) orelse
+            (Rtn =:= "rt_b_f32_vec_ref") orelse
+            (Rtn =:= "rt_b_f32_vec_sum") orelse
+            (Rtn =:= "rt_b_f32_vec_dot") orelse
+            (Rtn =:= "rt_b_f64_vec_sum") orelse
+            (Rtn =:= "rt_b_f64_vec_dot") orelse
+            (Rtn =:= "rt_ffi_read_f64")) of
+            true -> ["kind", "f64"];
+            false -> case ((Rtn =:= "rt_b_f64_to_str") orelse
+                (Rtn =:= "rt_b_number_to_string") orelse
+                (Rtn =:= "rt_b_substring") orelse
+                (Rtn =:= "rt_b_str") orelse
+                (Rtn =:= "rt_b_string_downcase") orelse
+                (Rtn =:= "rt_b_string_append") orelse
+                (xa_word_rt_kind(Rtn) =:= "string") orelse
+                (Rtn =:= "rt_str_append2") orelse
+                (Rtn =:= "rt_b_symbol_to_string") orelse
+                (Rtn =:= "rt_b_string_ref") orelse
+                (Rtn =:= "rt_b_string_join") orelse
+                (Rtn =:= "rt_b_slice_to_string") orelse
+                (Rtn =:= "rt_b_format_sexp") orelse
+                (Rtn =:= "rt_b_sha256") orelse
+                (Rtn =:= "rt_str_range_to_str") orelse
+                (Rtn =:= "rt_b_mmap_file") orelse
+                (Rtn =:= "rt_b_read_file") orelse
+                (Rtn =:= "rt_b_bytes_concat") orelse
+                (Rtn =:= "rt_b_bytes_byte") orelse
+                (Rtn =:= "rt_ffi_read_str")) of
+                true -> ["kind", "string"];
+                false -> case ((Rtn =:= "rt_b_string_length") orelse
+                    (Rtn =:= "rt_b_vec_len") orelse
+                    (Rtn =:= "rt_b_char_code") orelse
+                    (Rtn =:= "rt_b_char_code_at") orelse
+                    (Rtn =:= "rt_b_map_len") orelse
+                    (Rtn =:= "rt_b_f64_vec_len") orelse
+                    (Rtn =:= "rt_b_i64_vec_len") orelse
+                    (Rtn =:= "rt_b_i32_vec_len") orelse
+                    (Rtn =:= "rt_b_f32_vec_len") orelse
+                    (Rtn =:= "rt_b_u8_vec_len") orelse
+                    (Rtn =:= "rt_b_i32_vec_ref") orelse
+                    (Rtn =:= "rt_b_u8_vec_ref") orelse
+                    (Rtn =:= "rt_b_len") orelse
+                    (Rtn =:= "rt_b_length") orelse
+                    (Rtn =:= "rt_b_string_find") orelse
+                    (Rtn =:= "rt_b_bytes_skip_ws") orelse
+                    (Rtn =:= "rt_b_bytes_scan_atom") orelse
+                    (Rtn =:= "rt_b_bytes_find_byte") orelse
+                    al_truthy(xa_word_rt_fix_p(Rtn)) orelse
+                    (Rtn =:= "rt_b_bytes_crc32c") orelse
+                    (Rtn =:= "rt_b_i64_vec_count_distinct_sel") orelse
+                    (Rtn =:= "rt_b_bytes_find_json_special") orelse
+                    (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
+                    (Rtn =:= "rt_b_bytes_find_byte_in") orelse
+                    (Rtn =:= "rt_b_bytes_find_non_ascii") orelse
+                    (Rtn =:= "rt_ffi_read_u8") orelse
+                    (Rtn =:= "rt_ffi_memcpy") orelse
+                    (Rtn =:= "rt_ffi_memset") orelse
+                    (Rtn =:= "rt_ffi_find_json_special") orelse
+                    (Rtn =:= "rt_ffi_skip_json_ws") orelse
+                    (Rtn =:= "rt_ffi_copy_at") orelse
+                    (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
+                    (Rtn =:= "rt_ffi_parse_i64_to") orelse
+                    (Rtn =:= "rt_ffi_parse_f64_to")) of
+                    true -> "fix";
+                    false -> case ((Rtn =:= "rt_ffi_write_i64") orelse
+                        (Rtn =:= "rt_ffi_write_u8") orelse
+                        (Rtn =:= "rt_ffi_write_f64")) of
+                        true -> ["tag", 7];
+                        false -> case ((Rtn =:= "rt_ffi_read_i64_vec") orelse
+                            (Rtn =:= "rt_b_i64_vec_make") orelse
+                            (Rtn =:= "rt_b_fd_mmap_read_i64_vec") orelse
+                            (Rtn =:= "rt_b_i64_vec_from_list") orelse
+                            (Rtn =:= "rt_b_i64_vec_set") orelse
+                            (Rtn =:= "rt_b_bytes_to_i64_vec") orelse
+                            (Rtn =:= "rt_fbip_i64_vec_set") orelse
+                            (Rtn =:= "rt_b_i32_vec_hist")) of
+                            true -> ["kind", "i64-vec"];
+                            false -> case ((Rtn =:= "rt_b_i32_vec_make") orelse
+                                (Rtn =:= "rt_b_i32_vec_from_list") orelse
+                                (Rtn =:= "rt_b_fd_mmap_read_i32_vec") orelse
+                                (Rtn =:= "rt_b_bytes_to_i32_vec") orelse
+                                (Rtn =:= "rt_b_i32_vec_set") orelse
+                                (Rtn =:= "rt_fbip_i32_vec_set") orelse
+                                (Rtn =:= "rt_b_i32_vec_filter_range") orelse
+                                (Rtn =:= "rt_b_f64_vec_filter_sel") orelse
+                                (Rtn =:= "rt_b_i32_vec_add") orelse
+                                (Rtn =:= "rt_b_i32_vec_pack_cond") orelse
+                                (Rtn =:= "rt_b_i32_vec_filter_sel")) of
+                                true -> ["kind", "i32-vec"];
+                                false -> case ((Rtn =:= "rt_b_f32_vec_make") orelse
+                                    (Rtn =:= "rt_b_f32_vec_from_list") orelse
+                                    (Rtn =:= "rt_b_fd_mmap_read_f32_vec") orelse
+                                    (Rtn =:= "rt_b_f32_vec_set") orelse
+                                    (Rtn =:= "rt_fbip_f32_vec_set") orelse
+                                    (Rtn =:= "rt_b_bytes_to_f32_vec") orelse
+                                    (Rtn =:= "rt_b_f32_vec_add") orelse
+                                    (Rtn =:= "rt_b_f32_vec_scale")) of
+                                    true -> ["kind", "f32-vec"];
+                                    false -> case ((Rtn =:= "rt_b_u8_vec_make") orelse
+                                        (Rtn =:= "rt_b_u8_vec_from_list") orelse
+                                        (Rtn =:= "rt_b_fd_mmap_read_u8") orelse
+                                        (Rtn =:= "rt_b_u8_vec_set") orelse
+                                        (Rtn =:= "rt_fbip_u8_vec_set") orelse
+                                        (Rtn =:= "rt_b_i32_vec_mask_range") orelse
+                                        (Rtn =:= "rt_b_u8_vec_copy_str") orelse
+                                        (Rtn =:= "rt_fbip_u8_vec_copy_str") orelse
+                                        (Rtn =:= "rt_b_f64_vec_mask_filter")) of
+                                        true -> ["kind", "u8-vec"];
+                                        false -> case ((Rtn =:= "rt_b_make_map") orelse
+                                            (Rtn =:= "rt_b_map_put") orelse
+                                            (Rtn =:= "rt_fbip_map_put") orelse
+                                            (Rtn =:= "rt_b_map_from_pairs") orelse
+                                            (Rtn =:= "rt_b_map_merge") orelse
+                                            (Rtn =:= "rt_b_map_del")) of
+                                            true -> ["kind", "map"];
+                                            false -> case ((Rtn =:= "rt_b_sym") orelse
+                                                (Rtn =:= "rt_b_string_to_symbol") orelse
+                                                (Rtn =:= "rt_str_range_to_sym") orelse
+                                                (Rtn =:= "rt_intern_buf_ptr") orelse
+                                                (Rtn =:= "rt_intern_buf")) of
+                                                true -> ["kind", "symbol"];
+                                                false -> case ((Rtn =:= "rt_b_f64_vec_from_list") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_set") orelse
+                                                    (Rtn =:= "rt_fbip_f64_vec_set") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_add") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_mul") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_scale") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_axpy") orelse
+                                                    (Rtn =:= "rt_fbip_f64_vec_axpy") orelse
+                                                    (Rtn =:= "rt_b_fd_mmap_read_f64_vec") orelse
+                                                    (Rtn =:= "rt_b_bytes_to_f64_vec") orelse
+                                                    (Rtn =:= "rt_ffi_read_f64_vec") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_scatter_add") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_mul_add1") orelse
+                                                    (Rtn =:= "rt_b_f64_vec_make")) of
+                                                    true -> ["kind", "f64-vec"];
+                                                    false -> nil
+                                                end
                                             end
                                         end
                                     end

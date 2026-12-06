@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1833,6 +1833,36 @@ def xa_be_x64_sib_regs_ok_p(bg, ig):
         )
     )
 
+# Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled.
+def xa_be_x64_lea_scale_p(sc):
+    return (
+        al_bool(al_num_eq(sc, 1)) or
+        (
+            al_bool(al_num_eq(sc, 2)) or
+            (al_bool(al_num_eq(sc, 4)) or (al_bool(al_num_eq(sc, 8)) or al_bool(al_num_eq(sc, 16))))
+        )
+    )
+
+# r11 = bg + ig * sc for register-resident base and index (one lea-sib; scale 16 doubles the index first), so an
+# indexed f64/f32 access needs no saved temporary.
+def xa_be_x64_emit_lea_scaled(bg, ig, sc, st):
+    if al_num_eq(sc, 16):
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([148, 11, ig, ig, 0, 0], __th_1)
+        return xa_be_x64_emit([148, 11, bg, 11, 3, 0], __th_2)
+    else:
+        return xa_be_x64_emit(
+            [
+                148,
+                11,
+                bg,
+                ig,
+                (0 if al_num_eq(sc, 1) else (1 if al_num_eq(sc, 2) else (2 if al_num_eq(sc, 4) else 3))),
+                0
+            ],
+            st
+        )
+
 # Lower indexed l.loadx using direct x86-64 SIB loads (scales 1/4/8) when legal, else clean address calc.
 def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data_map, st):
     has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
@@ -1931,6 +1961,11 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
         __th_3 = xa_be_x64_emit([28, dg, dg], __th_2)
         __th_4 = xa_be_x64_emit([140, "ne", dg], __th_3)
         return xa_be_x64_emit([141, dg], __th_4)
+    elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
+        al_truthy(sib_both) and
+        (not (disp_val is None)) and
+        al_truthy(xa_be_x64_lea_scale_p(sc_val))):
+        return xa_be_x64_load_from_mem(dst_xloc, mty, 11, disp_val, fr, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     else:
         use_t0 = (
             al_bool((dg < 0)) and
@@ -2070,6 +2105,13 @@ def xa_be_x64_emit_storex(args, valtbl, loc_map, vmap, fr, data_map, st):
                 ([sib_op, bg, ig, 11] if al_num_eq(disp_val, 0) else [sib_op, bg, ig, 11, disp_val]),
                 __th_2
             )
+    elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
+        al_truthy(v_var_p) and
+        (xa_be_x64_op_xmm_id(v_xloc) >= 0) and
+        al_truthy(sib_both) and
+        (not (disp_val is None)) and
+        al_truthy(xa_be_x64_lea_scale_p(sc_val))):
+        return xa_be_x64_store_to_mem(mty, 11, disp_val, op_val, None, loc_map, vmap, fr, data_map, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
         al_truthy(v_var_p) and
         (xa_be_x64_op_xmm_id(v_xloc) >= 0)):

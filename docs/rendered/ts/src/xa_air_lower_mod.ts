@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 209 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3702,7 +3702,22 @@ export function xaAirLRccKnownF64P(e: unknown, fpar: unknown, fnSigs: unknown): 
           al_equal(hn, "f64-") ||
           (
             al_equal(hn, "f64*") ||
-            (al_equal(hn, "f64/") || (al_equal(hn, "f64sqrt") || al_equal(hn, "f64")))
+            (
+              al_equal(hn, "f64/") ||
+              (
+                al_equal(hn, "f64sqrt") ||
+                (
+                  al_equal(hn, "f64") ||
+                  (
+                    al_equal(hn, "f64-vec-ref") ||
+                    (
+                      al_equal(hn, "f32-vec-ref") ||
+                      (al_equal(hn, "f64-vec-dot") || (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at")))
+                    )
+                  )
+                )
+              )
+            )
           )
         )
       );
@@ -3837,8 +3852,36 @@ export function xaAirLRccUsesOkP(stk: unknown, p: unknown, rraw: unknown, fpar: 
         pairp(args)
           ? cons(cons(head(args), sym("none")), xaAirLRccPushBody(tail(args), tl, rem))
           : rem
-      ) : ((al_equal(hn0, "progn") || al_equal(hn0, "and") || al_equal(hn0, "or")) ? xaAirLRccPushBody(args, tl, rem) : (al_equal(hn0, "lambda") ? xaAirLRccPushNone(args, rem) : ((cls > 0n) ? xaAirLRccPushF64Args(args, p, cls, fpar, fnSigs, rem) : (al_truthy(xaSbHasP(hn0, pm)) ? xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), p, rem) : xaAirLRccPushNone(args, rem)))))))))), p, rraw, fpar, pm, fnSigs);
+      ) : ((al_equal(hn0, "progn") || al_equal(hn0, "and") || al_equal(hn0, "or")) ? xaAirLRccPushBody(args, tl, rem) : (al_equal(hn0, "lambda") ? xaAirLRccPushNone(args, rem) : ((cls > 0n) ? xaAirLRccPushF64Args(args, p, cls, fpar, fnSigs, rem) : (al_truthy(xaAirLRccFsetP(hn, args, fnSigs)) ? xaAirLRccPushSetArgs(args, p, rem) : (al_truthy(xaSbHasP(hn0, pm)) ? xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), p, rem) : xaAirLRccPushNone(args, rem))))))))))), p, rraw, fpar, pm, fnSigs);
     }
+  }
+}
+
+/**
+ * True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
+ * (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+ */
+export function xaAirLRccFsetP(hn: unknown, args: unknown, fnSigs: unknown): unknown {
+  return (
+    (al_equal(hn, "f64-vec-set") || al_equal(hn, "f32-vec-set")) &&
+    (
+      al_bool((!(al_truthy(xaSbHasP(hn, fnSigs))))) &&
+      (
+        pairp(args) &&
+        (pairp(tail(args)) && (pairp(tail(tail(args))) && al_bool((tail(tail(tail(args))) === null))))
+      )
+    )
+  );
+}
+
+/** Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`. */
+export function xaAirLRccPushSetArgs(args: unknown, p: unknown, stk: unknown): unknown {
+  const x = nth(2n, args);
+  const s1 = cons(cons(head(args), sym("none")), cons(cons(nth(1n, args), sym("none")), stk));
+  if ((symbolp(x) && al_equal(symbolToString(x), p))) {
+    return s1;
+  } else {
+    return cons(cons(x, sym("none")), s1);
   }
 }
 

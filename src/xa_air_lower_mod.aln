@@ -2319,7 +2319,8 @@
           (let ((rg (nth 3 (xa-sb-get-val hn fn-sigs))))
             (and (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
          (t (or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/") (equal hn "f64sqrt")
-                (equal hn "f64"))))))))
+                (equal hn "f64") (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "f64-vec-dot")
+                (equal hn "f32-vec-dot") (equal hn "f32-vec-dot-at"))))))))
 
 ;; Push each form of a body: the last with context `ctx`, the others with 'none.
 (def xa-air-l-rcc-push-body (forms ctx stk)
@@ -2405,9 +2406,22 @@
                ((or (equal hn0 "progn") (equal hn0 "and") (equal hn0 "or")) (xa-air-l-rcc-push-body args tl rem))
                ((equal hn0 "lambda") (xa-air-l-rcc-push-none args rem))
                ((fx> cls 0) (xa-air-l-rcc-push-f64-args args p cls fpar fn-sigs rem))
+               ((xa-air-l-rcc-fset-p hn args fn-sigs) (xa-air-l-rcc-push-set-args args p rem))
                ((xa-sb-has-p hn0 pm) (xa-air-l-rcc-push-call-args args (xa-sb-get-val hn0 pm) p rem))
                (t (xa-air-l-rcc-push-none args rem)))
              p rraw fpar pm fn-sigs)))))))
+
+;; True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
+;; (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+(def xa-air-l-rcc-fset-p (hn args fn-sigs)
+  (and (or (equal hn "f64-vec-set") (equal hn "f32-vec-set")) (not (xa-sb-has-p hn fn-sigs))
+       (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))))
+
+;; Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`.
+(def xa-air-l-rcc-push-set-args (args p stk)
+  (let* ((x (nth 2 args))
+         (s1 (cons (cons (car args) 'none) (cons (cons (nth 1 args) 'none) stk))))
+    (if (and (symbolp x) (equal (symbol-to-string x) p)) s1 (cons (cons x 'none) s1))))
 
 ;; Push every element of a list with context `ctx` (the branches of an `if`).
 (def xa-air-l-rcc-push-none-ctx (xs ctx stk)

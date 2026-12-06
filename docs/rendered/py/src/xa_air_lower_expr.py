@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 134 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -543,7 +543,9 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 )
                 return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
             elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
-                (al_num_eq(argc, 3) or al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) and
+                (al_num_eq(argc, 3) or
+                    al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-")) or
+                    (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0)) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
                 return xa_air_l_eval_args(
                     args,
@@ -702,6 +704,24 @@ def xa_air_l_uniq_fresh_base(bn, argc):
     else:
         return None
 
+# Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
+# gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
+# diversity selection), else -1.
+def xa_air_l_ro_upd_idx(bn, argc):
+    if (al_num_eq(argc, 8) and al_equal(bn, "f32-vec-dot-batch")):
+        return 7
+    elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
+        return 6
+    elif ((al_num_eq(argc, 4) and al_equal(bn, "f64-beam-reset")) or
+        (al_num_eq(argc, 7) and al_equal(bn, "f64-beam-merge")) or
+        (al_num_eq(argc, 2) and al_equal(bn, "f64-beam-pop")) or
+        (al_num_eq(argc, 3) and al_equal(bn, "f64-beam-sort")) or
+        (al_num_eq(argc, 10) and al_equal(bn, "f32-vec-rng-select")) or
+        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-step"))):
+        return 0
+    else:
+        return -1
+
 # Argument index of the container an ownership-preserving update builtin returns, else -1.
 def xa_air_l_uniq_upd_idx(bn, argc):
     if (al_truthy(xa_strbuf_update_p(bn, argc)) or
@@ -709,6 +729,8 @@ def xa_air_l_uniq_upd_idx(bn, argc):
         return 0
     elif (al_num_eq(argc, 3) and al_equal(bn, "f64-vec-axpy")):
         return 2
+    elif (xa_air_l_ro_upd_idx(bn, argc) >= 0):
+        return xa_air_l_ro_upd_idx(bn, argc)
     elif (al_num_eq(argc, 3) and
         (al_equal(bn, "put") or
             al_equal(bn, "vec-set") or
@@ -811,6 +833,11 @@ def xa_air_l_fbip_upd_lbl(hn, args, env, st):
             return None
         else:
             return "rt_fbip_f64_vec_axpy"
+    elif (xa_air_l_ro_upd_idx(bn, xa_list_len(args)) >= 0):
+        if al_equal(xa_air_l_uniq_expr_base(nth(xa_air_l_ro_upd_idx(bn, xa_list_len(args)), args), env, st), ("i32-vec" if al_equal(bn, "f32-vec-rng-select") else "f64-vec")):
+            return ("rt_fbip_" + al_sub((nth(1, xa_builtin_info(bn))), 5, al_len(nth(1, xa_builtin_info(bn)))))
+        else:
+            return None
     elif al_equal(bn, "u8-vec-copy-str"):
         if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
             return "rt_fbip_u8_vec_copy_str"
