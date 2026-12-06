@@ -1887,7 +1887,9 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					} else if ((alEqual(argc, 1) && alTruthy(xaUqRo1argP(bhn))) ||
 						(alEqual(argc, 2) && alTruthy(xaUqRo2argP(bhn))) ||
 						(alEqual(argc, 3) &&
-							alTruthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))) {
+							alTruthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
+						(alEqual(argc, 4) && alEqual(bhn, "crc32c-u8-vec")) ||
+						(alEqual(argc, 5) && alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice")))) {
 						return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
 					} else {
 						tidx := xaUqUpdTargetIdx(bhn, argc)

@@ -3275,10 +3275,20 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{3, 3, "rt_b_fd_pread_u8", "fs-ro"}
 	} else if alEqual(hn, "fd-pwrite-u8") {
 		return []any{5, 5, "rt_b_fd_pwrite_u8", "fs-rw"}
+	} else if alEqual(hn, "fd-pwrite-u8-slice") {
+		return []any{5, 5, "rt_b_fd_pwrite_u8", "fs-rw"}
+	} else if alEqual(hn, "crc32c-u8-vec") {
+		return []any{4, 4, "rt_b_crc32c_u8_vec", nil}
+	} else if alEqual(hn, "crc32c-str") {
+		return []any{4, 4, "rt_b_crc32c_str", nil}
 	} else if alEqual(hn, "fd-fdatasync") {
 		return []any{1, 1, "rt_b_fd_fdatasync", "fs-rw"}
 	} else if alEqual(hn, "fd-ftruncate") {
 		return []any{2, 2, "rt_b_fd_ftruncate", "fs-rw"}
+	} else if alEqual(hn, "fd-fallocate") {
+		return []any{3, 3, "rt_b_fd_fallocate", "fs-rw"}
+	} else if alEqual(hn, "fd-fallocate-keep-size") {
+		return []any{3, 3, "rt_b_fd_fallocate_keep_size", "fs-rw"}
 	} else if alEqual(hn, "fd-fsync-dir") {
 		return []any{1, 1, "rt_b_fd_fsync_dir", "fs-rw"}
 	} else if alEqual(hn, "fd-flock") {

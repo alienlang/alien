@@ -612,7 +612,7 @@ export function xaAirRtParseRoutineHdr(form: unknown): unknown {
 
 /** Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only). */
 export function xaAirRtNogcExtP(fnm: unknown): unknown {
-  return al_equal(fnm, "rt_sha256_blocks_shani");
+  return (al_equal(fnm, "rt_sha256_blocks_shani") || al_equal(fnm, "rt_crc32c_hw"));
 }
 
 /** Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries. */
@@ -627,11 +627,12 @@ export function xaAirRtDefaultSigs(): unknown {
   const m_8 = xaSbPut("rt_jit_invoke_tramp", ["val"], m_7);
   const m_9 = xaSbPut("rt_sb_longjmp", null, m_8);
   const m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9);
-  const m_11 = xaSbPut("rt_b_xa_try", ["val"], m_10);
-  const m_12 = xaSbPut("rt_unwind_return", null, m_11);
-  const m_13 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_12);
-  const m_14 = xaSbPut("xa_init_program", null, m_13);
-  return m_14;
+  const m_11 = xaSbPut("rt_crc32c_hw", ["i64"], m_10);
+  const m_12 = xaSbPut("rt_b_xa_try", ["val"], m_11);
+  const m_13 = xaSbPut("rt_unwind_return", null, m_12);
+  const m_14 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_13);
+  const m_15 = xaSbPut("xa_init_program", null, m_14);
+  return m_15;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
@@ -899,6 +900,8 @@ export function xaAirRtSysPalName(sname: unknown): unknown {
     return "rt_pal_sys_enosys1";
   } else if (al_equal(sname, "ftruncate")) {
     return "rt_pal_sys_enosys2";
+  } else if (al_equal(sname, "fallocate")) {
+    return "rt_pal_sys_enosys4";
   } else if (al_equal(sname, "fsync")) {
     return "rt_pal_sys_enosys1";
   } else if (al_equal(sname, "flock")) {

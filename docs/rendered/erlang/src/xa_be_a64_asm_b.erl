@@ -4215,7 +4215,7 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
                                     104 -> case N of
                                         10 -> (Lbl =:= "rt_hs_next");
                                         11 -> (Lbl =:= "rt_hs_slots");
-                                        12 -> (Lbl =:= "rt_hash_seed");
+                                        12 -> ((Lbl =:= "rt_hash_seed") orelse (Lbl =:= "rt_has_sse42"));
                                         13 -> (Lbl =:= "rt_has_sha_ni");
                                         15 -> (Lbl =:= "rt_has_avx2_fma");
                                         _ -> nil

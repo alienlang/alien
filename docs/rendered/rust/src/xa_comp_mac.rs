@@ -953,6 +953,10 @@ pub fn xa_builtin_info_c(name: Val) -> Val {
         vec![2, "rt_b_char_code_at", "rt_clo_char_code_at"]
     } else if (name == "cli-args") {
         vec![0, "rt_b_cli_args", "rt_clo_cli_args"]
+    } else if (name == "crc32c-u8-vec") {
+        vec![4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"]
+    } else if (name == "crc32c-str") {
+        vec![4, "rt_b_crc32c_str", "rt_clo_crc32c_str"]
     } else {
         None
     }
@@ -1248,10 +1252,16 @@ pub fn xa_builtin_info_fd(name: Val) -> Val {
         vec![3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"]
     } else if (name == "fd-pwrite-u8") {
         vec![5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"]
+    } else if (name == "fd-pwrite-u8-slice") {
+        vec![5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8_slice"]
     } else if (name == "fd-fdatasync") {
         vec![1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"]
     } else if (name == "fd-ftruncate") {
         vec![2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"]
+    } else if (name == "fd-fallocate") {
+        vec![3, "rt_b_fd_fallocate", "rt_clo_fd_fallocate"]
+    } else if (name == "fd-fallocate-keep-size") {
+        vec![3, "rt_b_fd_fallocate_keep_size", "rt_clo_fd_fallocate_keep_size"]
     } else if (name == "fd-fsync-dir") {
         vec![1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
     } else if (name == "fd-flock") {
@@ -3557,7 +3567,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 4) {
-        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes"))) {
+        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str"))) {
             1
         } else {
             0

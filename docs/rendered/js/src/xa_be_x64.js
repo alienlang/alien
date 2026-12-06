@@ -756,7 +756,10 @@ function xaBeX64RtNogcP(rtName) {
       }
       case 99n:
       {
-        return (al_equal(rtName, "rt_cmp") || al_equal(rtName, "rt_cmp_i"));
+        return (
+          al_equal(rtName, "rt_cmp") ||
+          (al_equal(rtName, "rt_cmp_i") || al_equal(rtName, "rt_crc32c_hw"))
+        );
       }
       case 101n:
       {
@@ -1244,7 +1247,7 @@ function xaBeX64RtFixedArity2(rtName) {
         al_equal(rtName, "rt_cstr_to_num") ||
         al_equal(rtName, "rt_call_clo_vec"))) {
         return 2n;
-      } else if (al_equal(rtName, "rt_call_clo")) {
+      } else if ((al_equal(rtName, "rt_call_clo") || al_equal(rtName, "rt_crc32c_hw"))) {
         return 3n;
       } else if (al_equal(rtName, "rt_clone_thread")) {
         return 4n;

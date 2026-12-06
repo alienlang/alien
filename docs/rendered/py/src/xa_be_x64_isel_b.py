@@ -3162,6 +3162,8 @@ def xa_be_x64_sys_num(sname):
         return 426
     elif al_equal(sname, "ftruncate"):
         return 77
+    elif al_equal(sname, "fallocate"):
+        return 285
     elif al_equal(sname, "getcwd"):
         return 79
     elif al_equal(sname, "chdir"):

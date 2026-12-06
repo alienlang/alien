@@ -1802,7 +1802,7 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
                         elif al_equal(__xar_case_k_3, 11):
                             return al_equal(lbl, "rt_hs_slots")
                         elif al_equal(__xar_case_k_3, 12):
-                            return al_equal(lbl, "rt_hash_seed")
+                            return (al_equal(lbl, "rt_hash_seed") or al_equal(lbl, "rt_has_sse42"))
                         elif al_equal(__xar_case_k_3, 13):
                             return al_equal(lbl, "rt_has_sha_ni")
                         elif al_equal(__xar_case_k_3, 15):

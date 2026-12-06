@@ -3953,7 +3953,7 @@ func xaBeA64PeepAligned8LblP(lbl any) any {
 						case 11:
 							return alEqual(lbl, "rt_hs_slots")
 						case 12:
-							return alEqual(lbl, "rt_hash_seed")
+							return (alEqual(lbl, "rt_hash_seed") || alEqual(lbl, "rt_has_sse42"))
 						case 13:
 							return alEqual(lbl, "rt_has_sha_ni")
 						case 15:

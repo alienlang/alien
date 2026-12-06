@@ -221,7 +221,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                                             (rt_name == "rt_b_map_len") ||
                                             (
                                                 (rt_name == "rt_slice_chk") ||
-                                                ((rt_name == "rt_b_map_has") || ((rt_name == "rt_b_map_get") || (rt_name == "rt_f64_unbox")))
+                                                (
+                                                    (rt_name == "rt_b_map_has") ||
+                                                    ((rt_name == "rt_b_map_get") || ((rt_name == "rt_f64_unbox") || (rt_name == "rt_crc32c_hw")))
+                                                )
                                             )
                                         )
                                     )
@@ -519,7 +522,10 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                     (rt_name == "rt_sub2_fold") ||
                     (rt_name == "rt_mul2_fold")) {
                     2
-                } else if ((rt_name == "rt_b_map_put") || (rt_name == "rt_b_vec_set") || (rt_name == "rt_slice_chk")) {
+                } else if ((rt_name == "rt_b_map_put") ||
+                    (rt_name == "rt_b_vec_set") ||
+                    (rt_name == "rt_slice_chk") ||
+                    (rt_name == "rt_crc32c_hw")) {
                     3
                 } else if (rt_name == "rt_alloc_clo") {
                     4

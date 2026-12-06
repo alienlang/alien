@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1175,6 +1175,113 @@ func xaRtActEmitShani64roundsOnto(acc any) any {
 	__th_2 := xaRtActEmitShaniGroupsLoop(0, __th_1)
 	__th_3 := xaOp2("paddd-xx", 1, 9, __th_2)
 	return xaOp2("paddd-xx", 2, 10, __th_3)
+}
+
+// Return the 6-byte encoding of SSE4.2 `crc32 rax, qword ptr [rsi]` (F2 48 0F 38 F1 06).
+func xaRtCrc32cQBytes() any {
+	return bytesConcat([]any{bytesByte(242), bytesByte(72), bytesByte(15), bytesByte(56), bytesByte(241), bytesByte(6)})
+}
+
+// Return the 5-byte encoding of SSE4.2 `crc32 eax, byte ptr [rsi]` (F2 0F 38 F0 06).
+func xaRtCrc32cBBytes() any {
+	return bytesConcat([]any{bytesByte(242), bytesByte(15), bytesByte(56), bytesByte(240), bytesByte(6)})
+}
+
+// Emit the x86-64 SSE4.2 CRC32C leaf `rt_crc32c_hw(rdi=seed_u32, rsi=ptr, rdx=len) -> rax=crc_u32`, chaining a
+// finished CRC like `dbt/crc32c-update`. Frameless nogc leaf clobbering only rax, rsi, rdx and flags; callers gate it
+// on `rt_has_sse42` == 1, since the crc32 instructions raise #UD without SSE4.2. A negative len instead runs
+// `m4b_detect_sse42` and returns the flag it stored (1 or 2): C-hosted objects and libraries never run the static-ELF
+// startup probe, so their first CRC32C settles it (racing first calls store the same value).
+func xaRtCrc32cHwOnto(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_crc32c_hw"),
+		cmpRi(2, 0),
+		jcc("l", ".Lrt_crc32c_hw_probe"),
+		movRr32(0, 7),
+		notR(0),
+		cmpRi(2, 8),
+		jcc("b", ".Lrt_crc32c_hw_tail"),
+		label(".Lrt_crc32c_hw_q"),
+		ascii(xaRtCrc32cQBytes()),
+		addRi(6, 8),
+		subRi(2, 8),
+		cmpRi(2, 8),
+		jcc("ae", ".Lrt_crc32c_hw_q"),
+		label(".Lrt_crc32c_hw_tail"),
+		cmpRi(2, 0),
+		jcc("e", ".Lrt_crc32c_hw_done"),
+		label(".Lrt_crc32c_hw_b"),
+		ascii(xaRtCrc32cBBytes()),
+		addRi(6, 1),
+		subRi(2, 1),
+		jcc("ne", ".Lrt_crc32c_hw_b"),
+		label(".Lrt_crc32c_hw_done"),
+		notR(0),
+		movRr32(0, 0),
+		ret(),
+		label(".Lrt_crc32c_hw_probe"),
+		call("m4b_detect_sse42"),
+		movRrip(0, "rt_has_sse42"),
+		ret(),
+		xaRtCrc32cDetectOnto,
+	)
+}
+
+// Emit `m4b_detect_sse42()`, called by `m4b_detect_cpu_features`: sets `rt_has_sse42` to 1 when CPUID.1:ECX bit 20
+// (SSE4.2) is set and `ALIEN_NO_SSE42=1` is absent from the environment, else to 2 (portable CRC32C loop). Keeps rbx.
+func xaRtCrc32cDetectOnto(acc any) any {
+	return xaAsm(
+		acc,
+		label("m4b_detect_sse42"),
+		push(3),
+		movRi(0, 1),
+		xorRr(1, 1),
+		cpuid(),
+		pop(3),
+		movRi(0, 2),
+		testRi(1, 1048576),
+		jcc("e", ".Lrt_sse42_store"),
+		movRrip(8, "rt_cli_envp"),
+		cmpRi(8, 0),
+		jcc("e", ".Lrt_sse42_set"),
+		label(".Lrt_sse42_env_lp"),
+		movRm(9, 8, 0),
+		cmpRi(9, 0),
+		jcc("e", ".Lrt_sse42_set"),
+		addRi(8, 8),
+		leaRip(10, ".Lrt_sse42_env_key"),
+		movRi(11, 15),
+		label(".Lrt_sse42_env_cmp"),
+		cmpRi(11, 0),
+		jcc("e", ".Lrt_sse42_env_hit"),
+		movzxRm8(0, 9, 0),
+		movzxRm8(2, 10, 0),
+		cmpRr(0, 2),
+		jcc("ne", ".Lrt_sse42_env_lp"),
+		addRi(9, 1),
+		addRi(10, 1),
+		subRi(11, 1),
+		jmp(".Lrt_sse42_env_cmp"),
+		label(".Lrt_sse42_env_hit"),
+		movzxRm8(0, 9, 0),
+		cmpRi(0, 49),
+		jcc("ne", ".Lrt_sse42_env_lp"),
+		movzxRm8(0, 9, 1),
+		cmpRi(0, 0),
+		jcc("e", ".Lrt_sse42_no"),
+		jmp(".Lrt_sse42_env_lp"),
+		label(".Lrt_sse42_no"),
+		movRi(0, 2),
+		jmp(".Lrt_sse42_store"),
+		label(".Lrt_sse42_set"),
+		movRi(0, 1),
+		label(".Lrt_sse42_store"),
+		movRipr("rt_has_sse42", 0),
+		ret(),
+		label(".Lrt_sse42_env_key"),
+		ascii("ALIEN_NO_SSE42="),
+	)
 }
 
 // Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.

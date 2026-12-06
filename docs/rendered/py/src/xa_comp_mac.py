@@ -838,6 +838,10 @@ def xa_builtin_info_c(name):
         return [2, "rt_b_char_code_at", "rt_clo_char_code_at"]
     elif al_equal(name, "cli-args"):
         return [0, "rt_b_cli_args", "rt_clo_cli_args"]
+    elif al_equal(name, "crc32c-u8-vec"):
+        return [4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"]
+    elif al_equal(name, "crc32c-str"):
+        return [4, "rt_b_crc32c_str", "rt_clo_crc32c_str"]
     else:
         return None
 
@@ -1106,10 +1110,16 @@ def xa_builtin_info_fd(name):
         return [3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"]
     elif al_equal(name, "fd-pwrite-u8"):
         return [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"]
+    elif al_equal(name, "fd-pwrite-u8-slice"):
+        return [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8_slice"]
     elif al_equal(name, "fd-fdatasync"):
         return [1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"]
     elif al_equal(name, "fd-ftruncate"):
         return [2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"]
+    elif al_equal(name, "fd-fallocate"):
+        return [3, "rt_b_fd_fallocate", "rt_clo_fd_fallocate"]
+    elif al_equal(name, "fd-fallocate-keep-size"):
+        return [3, "rt_b_fd_fallocate_keep_size", "rt_clo_fd_fallocate_keep_size"]
     elif al_equal(name, "fd-fsync-dir"):
         return [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
     elif al_equal(name, "fd-flock"):
@@ -3070,7 +3080,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 4):
-        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes")):
+        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str")):
             return 1
         else:
             return 0

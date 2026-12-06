@@ -1635,6 +1635,7 @@ func xaBeWasmUnsupSysMsg(nm any, wasi any) any {
 		alEqual(nm, "readlinkat") ||
 		alEqual(nm, "getcwd") ||
 		alEqual(nm, "ftruncate") ||
+		alEqual(nm, "fallocate") ||
 		alEqual(nm, "lseek")) {
 		return alCat("unsupported on ", func() any { if alTruthy(wasi) { return "wasm32-wasi" }; return "wasm32" }(), ": filesystem access (", func() any {
 			if alEqual(nm, "openat") {
