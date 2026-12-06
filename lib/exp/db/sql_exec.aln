@@ -172,14 +172,15 @@
              (st/db-txn-put tx2 id (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText name) (dbt/DbText table)
                                                           (dbt/DbText col) (dbt/DbBool uniq))))))))))
 
-  ;; Map SQL types that can be represented without losing the native storage type.
+  ;; Map SQL types that can be represented without losing the native storage type (floating point is AlienDB's f64,
+  ;; the type sql_render and the SQL write validation know).
   (def- storage-type ((decl str)) -> sym
     (let ((name (string-downcase decl)))
       (cond
         ((or (equal name "integer") (equal name "int") (equal name "bigint")
              (equal name "smallint") (equal name "int8") (equal name "int4")) 'i64)
         ((or (equal name "text") (equal name "varchar") (equal name "character varying")) 'str)
-        ((or (equal name "real") (equal name "float8") (equal name "double precision")) 'real)
+        ((or (equal name "real") (equal name "float8") (equal name "double precision")) 'f64)
         ((or (equal name "bool") (equal name "boolean")) 'bool)
         (t 'unsupported))))
 
