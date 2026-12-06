@@ -7,7 +7,8 @@
 (def xae-test-t12 () (!io !fs !net !exec !actors !jit !try)
   (and (xae-test-t12-sing) (xae-test-t12-sing-pos) (xae-test-t12-case) (xae-test-t12-case-bad)
        (xae-test-t12-len) (xae-test-t12-len-bad) (xae-test-t12-refine) (xae-test-t12-refine-bad)
-       (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-r63)))
+       (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-r63) (xae-test-t12-r65)
+       (xae-test-t12-r65-decl)))
 
 ;; Suite 18 part 1: a singleton symbol literal type guards its one inhabitant, widens into `sym`, and never
 ;; accepts a different symbol or a non-symbol (`sym` does not narrow into a singleton).
@@ -539,3 +540,62 @@
     (xae-assert-err-msg "t12-r63-let-hygiene"
       "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((even-p i64)) -> i64 (let (((x Even) 4)) x)) 1"
       "let binder x calls even-p, which a local binding of the same name shadows there" (xae-make-env))))
+
+;; Suite 18 part 13 (Opus-2 R65): a `fn` parameter list is a list of types, and every static check reads inline
+;; refinement predicates as code through `(? ...)` and into typed `let` / `bind` binder specs: free variables, carried
+;; trait-contract captures, use-site hygiene and type-parameter binders alike.
+(def xae-test-t12-r65 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-run "t12-r65-fn3-ok"
+      "(def f ((g (fn (i64 bool (list i64)) i64))) -> i64 (funcall g 1 t (list 2))) (f (lambda ((a i64) (b bool) (c (list i64))) -> i64 (+ a (car c))))"
+      3 (xae-make-env))
+    (xae-assert-err-msg "t12-r65-fn3-nested"
+      "(def f ((g (fn ((i64 q (> q 0)) bool (list i64)) i64))) -> i64 7) 1" "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-err-msg "t12-r65-fv-opt-lam"
+      "(type Sneak (i64 p (= ((lambda ((a (? (i64 q (= q y))))) -> (? i64) a) p) p))) 1" "references free variable y" (xae-make-env))
+    (xae-assert-err-msg "t12-r65-fv-let"
+      "(type Sneak (i64 p (= (let* (((a (i64 q (= q y))) p)) a) p))) 1" "references free variable y" (xae-make-env))
+    (xae-assert-err-msg "t12-r65-fv-bind"
+      "(type Sneak (i64 p (= (bind ((a (i64 q (= q y))) b) (values p 1) a) p))) 1" "references free variable y" (xae-make-env))
+    (xae-assert-run "t12-r65-fv-ok"
+      "(type Ok (i64 p (= (let* ((k p) ((a (i64 q (= q k))) k)) a) p))) (def f ((x Ok)) -> i64 x) (f 4)" 4 (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r65-trait-let"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+       (trait (C a) (m ((x a) (y i64) (g (fn (i64) bool))) -> i64 (requires (= (let (((z (i64 q (even-p q))) y)) z) y))))
+       (impl (C i64) (def m ((x i64) (y i64) (even-p (fn (i64) bool))) -> i64 y)) 1"
+      "calls even-p, which an impl parameter of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r65-hyg-spec"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((even-p (fn (i64) bool)) (x (i64 q (= (let (((w Even) q)) w) q)))) -> i64 x) 1"
+      "let binder w calls even-p, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r65-hyg-opt-let"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((x i64)) -> i64 (let ((even-p 1)) (let (((a (? (i64 q (= (let (((w Even) q)) w) q)))) x)) 0))) 1"
+      "let binder w calls even-p, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-err-msg "t12-r65-tp-spec"
+      "(def (f E) ((x i64)) -> i64 (funcall (lambda ((a (i64 q (= (let (((b (i64 E (> E 0))) q)) b) q)))) -> i64 a) x)) 1"
+      "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-err-msg "t12-r65-alias-nested"
+      "(type A (i64 p (= (let (((b (list (i64 q (> q 0)))) (list p))) p) p))) 1" "Type i64 expects 0 type arguments, got 2" (xae-make-env))))
+
+;; Suite 18 part 14 (Opus-2 R65): a `type` head in an expression calls a local, whose arguments are code to every check
+;; and whose first argument is no alias header; a module helper inside `(? spec)` or `(values spec ...)` is qualified
+;; while a parameter of the same name stays the parameter.
+(def xae-test-t12-r65-decl () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t12-r65-type-call-hyg"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((even-p (fn (i64) bool)) (type (fn (i64) i64)) (y i64)) -> i64 (type (let (((a Even) y)) a))) 1"
+      "let binder a calls even-p, which a local binding of the same name shadows there" (xae-make-env))
+    (xae-assert-run "t12-r65-type-call-ok"
+      "(def f ((type (fn (i64 i64) i64)) (p i64)) -> i64 (type (+ 0 p) (let (((a (i64 p (> p 0))) p)) a))) (f (lambda ((u i64) (v i64)) -> i64 v) 3)"
+      3 (xae-make-env-ct))
+    (xae-assert-run "t12-r65-mod-param-lex"
+      "(module M (export f g) (def- lim ((x i64)) -> bool (= x 999))
+         (def f ((lim (fn (i64) bool)) (x (? (i64 p (funcall lim p))))) -> (? i64) x)
+         (def g ((lim (fn (i64) bool)) (x i64)) -> (values (i64 p (funcall lim p)) i64) (values x 1)))
+       (import M)
+       (bind (a b) (M/g (lambda ((z i64)) -> bool (> z 0)) 6) (+ a (M/f (lambda ((z i64)) -> bool (> z 0)) 5)))"
+      11 (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r65-mod-opt-helper"
+      "(module M (export f) (def- pos-p ((x i64)) -> bool (> x 0)) (def f ((x (? (i64 p (pos-p p))))) -> (? i64) x))
+       (import M)
+       (M/f -5)"
+      "Contract violation (requires) in m/f" (xae-make-env-ct))))

@@ -294,6 +294,34 @@
             (xa-mac-rw-param-preds (cdr ps) stbl gid (cons p acc))))
         (xa-mac-rw-param-preds (cdr ps) stbl gid (cons p acc))))))
 
+;; Macro-expands the parameter and return refinement predicates of the helpers a `struct` / `data` expansion just
+;; emitted, the forms of `nacc` ahead of `prev`, as the definition arm does for a written `def`. A field invariant
+;; holding a typed `let`, `bind`, `match` or other sugar reached the generated constructor, accessor and updater
+;; contracts raw, and `-O2` rejected them ("Malformed let form"). Returns `(forms . gid)`.
+(def xa-mac-rw-gen-preds (nacc prev stbl gid racc)
+  (if (or (eq nacc prev) (null (pairp nacc)))
+    (cons (xa-rev-prepend racc nacc) gid)
+    (let ((r (xa-mac-rw-gen-defun (car nacc) stbl gid)))
+      (xa-mac-rw-gen-preds (cdr nacc) prev stbl (cdr r) (cons (car r) racc)))))
+
+;; One generated helper `(defun hdr params -> ret body)` with its parameter and return predicates macro-expanded under
+;; the helper's own type parameters, or the form itself when none needs it. Returns `(form . gid)`.
+(def xa-mac-rw-gen-defun (f stbl gid)
+  (if (null (and (pairp f) (symbolp (car f)) (equal (str (car f)) "defun") (pairp (cdr f)) (pairp (cdr (cdr f)))))
+    (cons f gid)
+    (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+           (hasret (nth 0 sig)))
+      (if (and (null (xa-mac-params-need-p (nth 2 f))) (null (xa-mac-ret-needs-p hasret (nth 1 sig))))
+        (cons f gid)
+        (let* ((hdr (nth 1 f))
+               (tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
+               (fnstbl (if (pairp hdr) (xa-avl-put "__fn_tparams" (xa-str-list-to-avl tps nil) stbl) stbl))
+               (rwp (xa-mac-rw-param-preds (nth 2 f) fnstbl gid nil))
+               (rwr (xa-mac-rw-ret-pred hasret (nth 1 sig) fnstbl (cdr rwp)))
+               (withcap (if (nth 2 sig) (cons (nth 3 sig) (nth 4 sig)) (nth 4 sig)))
+               (nrest (if hasret (cons '-> (cons (car rwr) withcap)) withcap)))
+          (cons (cons (car f) (cons hdr (cons (car rwp) nrest))) (cdr rwr)))))))
+
 ;; Macro-expands an optional return-type refinement predicate while leaving plain/generic return types untouched.
 (def xa-mac-rw-ret-pred (hasret rawret stbl gid)
   (if (null hasret)
@@ -437,9 +465,11 @@
          (let ((hn (str (car f))))
            (cond
              ((or (equal hn "defstruct") (equal hn "struct"))
-              (xa-mac-top-next rem stbl gid (xa-mac-expand-defstruct f stbl acc) acc lim cnt))
+              (let ((r (xa-mac-rw-gen-preds (xa-mac-expand-defstruct f stbl acc) acc stbl gid nil)))
+                (xa-mac-top-next rem stbl (cdr r) (car r) acc lim cnt)))
              ((equal hn "data")
-              (xa-mac-top-next rem stbl gid (xa-mac-expand-data f stbl acc) acc lim cnt))
+              (let ((r (xa-mac-rw-gen-preds (xa-mac-expand-data f stbl acc) acc stbl gid nil)))
+                (xa-mac-top-next rem stbl (cdr r) (car r) acc lim cnt)))
              ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta")
                 (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta") (equal hn "__xa_type_meta"))
               (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
