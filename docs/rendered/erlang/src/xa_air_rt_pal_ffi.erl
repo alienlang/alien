@@ -2747,12 +2747,10 @@ xa_air_rt_pal_ffi_json_entry() ->
                     [
                         'or',
                         ['!=', ['and', ['or', ['or', ['or', wd, wo], wc], ['or', ['or', ws, wl], we]], 7], 0],
-                        ['<=', wd, 0],
-                        ['<=', ws, 0],
+                        ['<', ['or', ['or', ['-', wd, 8], wd], ['or', ['-', ws, 8], ws]], 0],
                         ['u>', wo, wc],
-                        ['u>', wc, 2147483648],
-                        ['u>', wl, we],
-                        ['u>', we, 2147483648]
+                        ['u>=', ['or', wc, we], 2147483648],
+                        ['u>', wl, we]
                     ],
                     [tailcall, "rt_ffi_scan_copy_json_str_slow", dpv, dov, dcv, spv, sov, sev]
                 ],
@@ -2974,8 +2972,7 @@ xa_air_rt_pal_ffi_parse_i64_routines() ->
                             [
                                 'or',
                                 ['!=', ['and', ['or', ['or', ws, wp], ['or', we, ['or', wo, wf]]], 7], 0],
-                                ['<=', ws, 0],
-                                ['<=', wo, 0],
+                                ['<', ['or', ['or', ['-', ws, 8], ws], ['or', ['-', wo, 8], wo]], 0],
                                 ['u>', wp, we],
                                 ['u>', we, 2147483648],
                                 ['<=', wf, ['-', 0, wo]]
@@ -3306,8 +3303,7 @@ xa_air_rt_pal_ffi_parse_f64_routines() ->
                     [
                         'or',
                         ['!=', ['and', ['or', ['or', ws, wp], ['or', we, ['or', wo, wf]]], 7], 0],
-                        ['<=', ws, 0],
-                        ['<=', wo, 0],
+                        ['<', ['or', ['or', ['-', ws, 8], ws], ['or', ['-', wo, 8], wo]], 0],
                         ['u>', wp, we],
                         ['u>', we, 2147483648],
                         ['<=', wf, ['-', 0, wo]]
