@@ -20,11 +20,11 @@ fi
 mkdir -p "$OUT_DIR"
 
 echo "==> Compiling $APP_SRC -> $OUT_DIR/alienpic.ambc"
-"$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/mobile/emit_bytecode.aln" "$APP_SRC" "$OUT_DIR/alienpic.ambc"
+"$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/touch/emit_bytecode.aln" "$APP_SRC" "$OUT_DIR/alienpic.ambc"
 
 if [ "$DIRECT_ARM64" -eq 1 ]; then
   echo "==> Emitting zero-clang Direct ARM64 Mach-O -> $OUT_DIR/alienpic_ios_arm64.o"
-  "$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/mobile/emit_arm64.aln" \
+  "$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/touch/emit_arm64.aln" \
     "$APP_SRC" "$OUT_DIR/alienpic_ios_arm64.o" am_aot ios wave3
 fi
 

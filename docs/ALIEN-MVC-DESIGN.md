@@ -33,7 +33,7 @@ Yet writing a real CRUD + real-time MVC application today still incurs heavy man
    - Preserve `exp.web.html`'s opaque unforgeable `SafeHtml` boundary, opaque materialized `SafeHtmlFragment`, and `"u-"` DOM-clobbering prefix on `id`/`name`.
    - Enforce AlienWeb's full 3-check `Sec-Fetch-Site` + `Origin` rule, mandatory framework-level BREACH-masked CSRF (single `Set-Cookie`, H2-safe), mandatory explicit `:permit` & `:expose` allowlists, strict post-decode ambiguity rejection, local open-redirect blocking, HKDF-separated AEAD session & CSRF subkeys, deterministic collision-free 96-bit AEAD nonces, synchronous revocation propagation, and fail-closed `before-action` chains.
    - Delegate **all** cryptographic primitives exclusively to existing public APIs in `exp.crypto`, `exp.web.mw`, `exp.web.auth`, and `exp.webauth` (never duplicating or modifying crypto implementations owned by the crypto owner).
-4. **Pure core (`--caps none --strict-types`), thin ACR shell, and cross-target reuse (`exp.mobile` / Wasm)**: isolate dependency-free shared ADTs in `exp.mvc.core` (importing only `result`) and keep schema/changeset/routing/view/form/session/controller logic 100% pure so pure modules compile cleanly to native, iOS/Android AOT (`--out-obj`), and `wasm32`, with a dedicated monomorphic source generator for `.ambc` Mobile Pure Profile builds.
+4. **Pure core (`--caps none --strict-types`), thin ACR shell, and cross-target reuse (`exp.touch` / Wasm)**: isolate dependency-free shared ADTs in `exp.mvc.core` (importing only `result`) and keep schema/changeset/routing/view/form/session/controller logic 100% pure so pure modules compile cleanly to native, iOS/Android AOT (`--out-obj`), and `wasm32`, with a dedicated monomorphic source generator for `.ambc` Touch Pure Profile builds.
 5. **Single static native binary with clear operational semantics**: compile an entire MVC app into one static binary with zero external dependencies, honest durability/delivery/transport contracts, and clean fail-closed `DiskDb` fencing.
 6. **Close remaining full-stack runtime gaps**: pair AlienMVC with targeted runtime/compiler follow-ups (`AmortizedLease` promoted into Phase 2; TCP `getpeername`, ACR park/wake + vDSO clock, compact parked-actor memory, H2 SSE hooks, and Wave-11 hot-path inlining in Phase 4).
 
@@ -140,15 +140,15 @@ Per Alien's staged macro rules (`docs/language-guide.md`, Sections 9 & 10):
 5. **Exact generated-symbol collision checking**: `defschema` and `defmodel` collect the **complete set of emitted symbol names** (struct, constructor, predicate, field getters, `with-<field>` updaters if any, `schema`, `table-id`, `permit-*`, `changeset-*`, `find`, `all`, `count`, `paginate-*`, `find-by-*`, `range-*`, `preload-*`) and reject any duplicate or column starting with `"u-"` or `"_"` at macro-expansion time (catching collisions like a `with-title` column alongside `title` automatically!).
 6. **Effect polymorphism (`!e`) & size limits**: every emitted `def` carries full `--strict-types` parameter, return, and effect annotations (preserving explicit `!e` parameters, never erasing to `any`). Every library file in `lib/exp/mvc/` stays `<= 2,000` LOC (target `250–700` LOC), every tool file `<= 3,000` LOC, every function `<= 150` LOC, zero `static` mutables, and all runtime hot loops strictly tail-recursive (noting that compile-time macro AST walkers and bounded-depth `<= 128` HTML tree walks operate on bounded depth).
 
-### 2.3 Cross-Target Reuse Contract (`exp.mobile` / Alien-UI Seams)
+### 2.3 Cross-Target Reuse Contract (`exp.touch` / Alien-UI Seams)
 
-To let mobile and WebAssembly apps (e.g., `examples/alienpic/`, `lib/exp/mobile/mvc.aln` owned by the mobile owner) reuse AlienMVC cleanly without pulling HTTP, ACR actors, or `DiskDb`:
+To let mobile and WebAssembly apps (e.g., `examples/alienpic/`, `lib/exp/touch/mvc.aln` owned by the mobile owner) reuse AlienMVC cleanly without pulling HTTP, ACR actors, or `DiskDb`:
 
 1. **Zero-Dependency Leaf (`exp.mvc.core`)**: imports ONLY `result` and exports `(data (BeforeOutcome ctx resp) (BeforeContinue (ctx ctx)) (BeforeHalt (resp resp)))`, `FieldErr`, `(Changeset a)`, `RawParams`, `PermittedParams`, `Page`, `RouteDoc`, and `RepoErr`.
 2. **Pure Schema Module (`exp.mvc.schema`)**: imports ONLY `result`, `exp.mvc.core`, `exp.mvc.changeset`, `exp.db.types`, and `exp.json` (ZERO `exp.web.*`, `acr_*`, or `exp.db.storage` imports!). Compiles cleanly under `--caps none --strict-types` for **native, iOS/Android AOT (`--out-obj`), and `wasm32`** (verified by a Phase 1 multi-target CI gate).
-3. **Standalone Monomorphic `.ambc` Mobile Pure Profile Generator**: because `lib/exp/mobile/fe.aln` rejects `(module ...)`, `(import ...)`, generic `(struct (Foo a) ...)` / `(data (Bar a b) ...)`, user `defmacro`, unordered `map` ops, floats, and `!strbuf`, `.ambc` bytecode builds do **not** import `exp.mvc.core` directly; instead, `tools/mvc/alien_mvc.aln gen mobile-schema` emits standalone **module-free, import-free, map-free, float-free, monomorphically specialized** `.aln` source (flattening `PostChangeset`, `MobileBeforeOutcome`, `FieldErr`, `Post`, and typed route path helpers into concrete symbol-named structs/ADTs) supporting `required`, byte `length`, `range-i64`, `inclusion`, and `custom` validators (while `exp.regex` format validators stay native/AOT/Wasm-only).
-4. **Canonical Shared Flat `:keyword` View Subset**: Section 3.1 freezes the portable element grammar `(:<tag> :prop val ... children...)` and portable control forms (`:text`, `:int`, `:if`, `:when`, `:let`, `:let*`, `:for`, `:frag`). Web-only forms (`:embed`, `:yield`, `:live-root`, `:json-script`, `:bootstrap`) stay strictly in `exp.mvc.view`; `exp.mobile.mvc` lowers the portable subset to zero-alloc `VNode` + style-table packing.
-5. **Pure Route Descriptors & Typed Path Helpers (`exp.mvc.router`)**: `RouteDoc` lives in `exp.mvc.core`, and `exp.mvc.router` stays `--caps none --strict-types` (zero ACR/disk imports) so AOT/Wasm apps share the exact URL path space with Web SSR (and `gen mobile-schema` emits first-order deep-link helpers for `.ambc`).
+3. **Standalone Monomorphic `.ambc` Touch Pure Profile Generator**: because `lib/exp/touch/fe.aln` rejects `(module ...)`, `(import ...)`, generic `(struct (Foo a) ...)` / `(data (Bar a b) ...)`, user `defmacro`, unordered `map` ops, floats, and `!strbuf`, `.ambc` bytecode builds do **not** import `exp.mvc.core` directly; instead, `tools/mvc/alien_mvc.aln gen touch-schema` emits standalone **module-free, import-free, map-free, float-free, monomorphically specialized** `.aln` source (flattening `PostChangeset`, `TouchBeforeOutcome`, `FieldErr`, `Post`, and typed route path helpers into concrete symbol-named structs/ADTs) supporting `required`, byte `length`, `range-i64`, `inclusion`, and `custom` validators (while `exp.regex` format validators stay native/AOT/Wasm-only).
+4. **Canonical Shared Flat `:keyword` View Subset**: Section 3.1 freezes the portable element grammar `(:<tag> :prop val ... children...)` and portable control forms (`:text`, `:int`, `:if`, `:when`, `:let`, `:let*`, `:for`, `:frag`). Web-only forms (`:embed`, `:yield`, `:live-root`, `:json-script`, `:bootstrap`) stay strictly in `exp.mvc.view`; `exp.touch.mvc` lowers the portable subset to zero-alloc `VNode` + style-table packing.
+5. **Pure Route Descriptors & Typed Path Helpers (`exp.mvc.router`)**: `RouteDoc` lives in `exp.mvc.core`, and `exp.mvc.router` stays `--caps none --strict-types` (zero ACR/disk imports) so AOT/Wasm apps share the exact URL path space with Web SSR (and `gen touch-schema` emits first-order deep-link helpers for `.ambc`).
 
 ---
 
@@ -190,7 +190,7 @@ To let mobile and WebAssembly apps (e.g., `examples/alienpic/`, `lib/exp/mobile/
      - Statically visible nested `:form` inside `:form`, or interactive (`:a` / `:button`) inside `:a` / `:button`.
 
 2. **Reserved Control & Composition Forms:**
-   - **Portable subset (shared with `exp.mobile.mvc`)**:
+   - **Portable subset (shared with `exp.touch.mvc`)**:
      - `(:text expr)`: escaped `str` text (also default for string literals and non-keyword child expressions).
      - `(:int expr)`: `i64` decimal formatting via `html-sb-int` (pushing decimal digits via `str` into builder chunks, then copied once in `html-sb-finish`).
      - `(:if cond then-form [else-form])` / `(:when cond body...)`: conditional emission threading builder `b#`.
@@ -600,7 +600,7 @@ or short secret fails closed unless `:dev-ephemeral-secret` is explicitly enable
 
 Pure-Alien zero-Python CLI (`<= 3,000` LOC, every fn `<= 150` LOC):
 - `alien-mvc new <app-name>` (supports `--template mvc` default and `--template web-api` starter)
-- `alien-mvc gen scaffold <Model> field:type ...` / `gen model` / `gen migration` / `gen mobile-schema` (standalone monomorphic `.ambc`-compatible source emitter!)
+- `alien-mvc gen scaffold <Model> field:type ...` / `gen model` / `gen migration` / `gen touch-schema` (standalone monomorphic `.ambc`-compatible source emitter!)
 - `alien-mvc routes --file app.aln`
 - `alien-mvc db:migrate --file app.aln` / `db:status`
 - `alien-mvc dev --file app.aln --port 8080` (auto-rebuild + `DevReloadHub` SSR refresh)
@@ -674,7 +674,7 @@ Matched feature-parity **Multi-User Board MVC App** (`User`, `Post`, `Comment`; 
 | `lib/exp/web/html.aln` *(additive)* | ~1,180 / 2,000 | `!pure` | All-3-producer `SafeHtml` metadata, sticky `overflowed`, opaque `SafeHtmlFragment`, `html-sb-live-root-open`, pre-seal `html-sb-embed` / `embed-checked`, void-safe `leaf`, `data`/`aria`/`bool`/`json-script`/`bootstrap`/`doctype`/`open-class`, 7B SWAR clean-text + exact-cap flush |
 | `lib/exp/web/data.aln` *(additive, Phase 2)* | ~640 / 2,000 | `!io !actors` | Reusable `AmortizedLease` helper for Reader Actors & W6 |
 | `lib/exp/web/proxy.aln` *(Wave 5 prereq)* | <= 1,400 / 2,000 | `!pure` + `!io !actors` | `TrustedProxyCfg`, `proxy-extract-client` (on `exp.cidr`), `DrainCoord` graceful drain |
-| `lib/exp/mvc/core.aln` | ~200 / 2,000 | `!pure` (imports ONLY `result`) | Zero-dep leaf shared with `exp.mobile`/Wasm: `(BeforeOutcome ctx resp)`, `FieldErr`, `(Changeset a)`, `RawParams`, `PermittedParams`, `Page`, `RouteDoc`, `RepoErr` |
+| `lib/exp/mvc/core.aln` | ~200 / 2,000 | `!pure` (imports ONLY `result`) | Zero-dep leaf shared with `exp.touch`/Wasm: `(BeforeOutcome ctx resp)`, `FieldErr`, `(Changeset a)`, `RawParams`, `PermittedParams`, `Page`, `RouteDoc`, `RepoErr` |
 | `lib/exp/mvc/changeset.aln` | ~320 / 2,000 | `!pure` | Pure validation combinators + `cs-errors->json` |
 | `lib/exp/mvc/schema.aln` | ~480 / 2,000 | `!pure` (zero `exp.web.*`) | Pure `defschema` macro (struct + `row-ver`, `table-id`, `TableSchema`, unique metadata, mandatory opt-in `:permit` create/update, mandatory `:expose` JSON, `DbRow` codecs, symbol-collision check) |
 | `lib/exp/mvc/types.aln` | ~280 / 2,000 | `!pure` | Web ADTs (`MvcEntropy`, `MvcReq`, `MvcResp`, `MvcCtx`, `Flash`, `SessionData`, `AuthUser`, `StreamOp`, `RoutePolicy`, `AppCfg`) |
@@ -691,12 +691,12 @@ Matched feature-parity **Multi-User Board MVC App** (`User`, `Post`, `Comment`; 
 | `lib/exp/mvc/job.aln` | ~480 / 2,000 | `!fs !io !actors !try` | `defjob`, durable `_mvc_jobs`/`_mvc_job_dlq`/`_mvc_cron_state`, expiry-checked `lease-epoch` fencing, claim-time `attempts < max-attempts`, `acr_supervisor` workers, `exp.cron` |
 | `lib/exp/mvc/app.aln` | ~1,100 / 2,000 | `!fs !io !actors !try` | `defapp`, `mvc-serve` (H1 and SSE, `ReqEnv.nonce`, rate limiting, `DrainCoord`, and an in-memory `StaticBundle` with MVC CSP) |
 | `lib/exp/mvc/test_acr.aln` | ~260 / 2,000 | `!fs !io !actors !try` | Full-stack ACR + `DurableMemory` `DiskDb` integration & crash/fence/stale-lease injection harness |
-| `tools/mvc/alien_mvc.aln` | ~750 / 3,000 | `!fs !io !try` | `alien-mvc` CLI (`new`, `gen scaffold/model/migration/mobile-schema`, `routes`, `db:migrate/status`, `dev`) |
+| `tools/mvc/alien_mvc.aln` | ~750 / 3,000 | `!fs !io !try` | `alien-mvc` CLI (`new`, `gen scaffold/model/migration/touch-schema`, `routes`, `db:migrate/status`, `dev`) |
 | `examples/mvc/alienmvc_board.aln` | ~150 | `--acr --strict-types` | Full-stack real-time board showcase replacing 1,036-LOC manual plumbing |
 | `bench/verify/mvc/AlienMvcSafety.lean` | ~1,400 | Lean 4.36.0 Init-only | 6 formal safety models (0 `sorry`, 0 `admit`, 0 custom axioms) |
 | `tests/mvc/*.aln` & `bench/web/mvc/*` | — | — | Unit, security/adversarial, multi-module/`.xao`/wasm32, integration, crash/fence/stale-lease injection, and matched MVC benchmarks |
 
-*Cross-team ownership boundary:* the web owner owns `lib/exp/mvc/*`, `docs/ALIEN-MVC-{DESIGN,GUIDE}.md`, `tools/mvc/`, `examples/mvc/`, `tests/mvc/`, `bench/web/mvc/`, and `bench/verify/mvc/`. The mobile owner owns the mobile/AlienPic adapter `lib/exp/mobile/mvc.aln` consuming `exp.mvc.core` + `exp.mvc.{changeset,schema,router}` (AOT/Wasm) or standalone monomorphic `gen mobile-schema` output (`.ambc`) and sharing the §3.1 portable `:keyword` view subset. The crypto owner owns all cryptographic internals (`lib/exp/crypto*`, `lib/exp/webauth.aln`, `lib/acr_tls*`). The acr owner coordinates any Phase 4 `src/xa_acr_*` / `lib/acr_net.aln` runtime additions (`acr-tcp-peer-addr`, vDSO clock, parked-actor memory).
+*Cross-team ownership boundary:* the web owner owns `lib/exp/mvc/*`, `docs/ALIEN-MVC-{DESIGN,GUIDE}.md`, `tools/mvc/`, `examples/mvc/`, `tests/mvc/`, `bench/web/mvc/`, and `bench/verify/mvc/`. The mobile owner owns the mobile/AlienPic adapter `lib/exp/touch/mvc.aln` consuming `exp.mvc.core` + `exp.mvc.{changeset,schema,router}` (AOT/Wasm) or standalone monomorphic `gen touch-schema` output (`.ambc`) and sharing the §3.1 portable `:keyword` view subset. The crypto owner owns all cryptographic internals (`lib/exp/crypto*`, `lib/exp/webauth.aln`, `lib/acr_tls*`). The acr owner coordinates any Phase 4 `src/xa_acr_*` / `lib/acr_net.aln` runtime additions (`acr-tcp-peer-addr`, vDSO clock, parked-actor memory).
 
 ### 11.2 Phased Delivery Plan
 

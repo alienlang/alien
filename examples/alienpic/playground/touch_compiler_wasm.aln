@@ -1,0 +1,50 @@
+;;; examples/alienpic/playground/touch_compiler_wasm.aln -- Browser wasm32-web AMBC v1 compiler
+;;; Compiles Alien-UI Pure Profile (.aln) source directly to verified AMBC v1 bytecode and AMSD v1
+;;; schema hashes inside the browser for instant zero-server hot-reload in the AlienPic Playground.
+;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alien_touch_compiler.wasm
+
+(import exp.json :as json)
+(import exp.touch.bc_emit :as bc)
+(import exp.touch.fe :as fe)
+
+;; Maximum source input accepted from browser editor (256 KiB).
+(def- max-src-bytes () -> i64 262144)
+
+;; Write byte string s into caller output buffer, returning len or negative required-size code (-1 - len).
+(def- write-out-bytes ((s str) (out-buf any) (out-cap i64) (err-base i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn
+        (ffi-write-bytes out-buf out-cap s)
+        (if (fx= err-base 0) n (fx- err-base n))))))
+
+;; Compile Alien-UI source into AMBC v1 bytecode; returns >=0 bytes, <=-2&-999999 size needed, <=-1000000 JSON error.
+(def ambc-compile ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len (max-src-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let ((src (ffi-read-str in-ptr in-len)))
+      (match (bc/bc-compile-src src)
+        ((bc/BcErr code msg)
+         (let ((diag (cat "{\"ok\":false,\"code\":" (str code) ",\"msg\":" (json/quote-str msg) "}")))
+           (write-out-bytes diag out-buf out-cap -1000000)))
+        ((bc/BcOk bytes)
+         (write-out-bytes bytes out-buf out-cap 0))))))
+
+;; Compute the 16-hex-char AMSD v1 State schema hash for an Alien-UI source file (empty diagnostic on error).
+(def ambc-schema-hash ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len (max-src-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let ((src (ffi-read-str in-ptr in-len)))
+      (match (fe/fe-compile src)
+        ((fe/FeErr code msg)
+         (let ((diag (cat "{\"ok\":false,\"code\":" (str code) ",\"msg\":" (json/quote-str msg) "}")))
+           (write-out-bytes diag out-buf out-cap -1000000)))
+        ((fe/FeOk mir)
+         (write-out-bytes (fe/fe-schema-hash-hex mir) out-buf out-cap 0))))))
+
+(export-c "ambc_compile" ambc-compile
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "ambc_schema_hash" ambc-schema-hash
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

@@ -1,5 +1,5 @@
 // tests/web/alienpic_e2e_test.mjs -- End-to-end verification of the built AlienPic
-// static Web bundle (alien_mobile_vm.wasm + alienpic.ambc + AlienWebHost + sw.js).
+// static Web bundle (alien_touch_vm.wasm + alienpic.ambc + AlienWebHost + sw.js).
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -168,7 +168,7 @@ async function main() {
   const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "am_web_measure.mjs")).href);
   // Grapheme segmenter stand-in avoids small-ICU Node crashes while preserving ZWJ clusters.
   const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
-  const wasmBytes = fs.readFileSync(path.join(vDir, "alien_mobile_vm.wasm"));
+  const wasmBytes = fs.readFileSync(path.join(vDir, "alien_touch_vm.wasm"));
   const ambcBytes = new Uint8Array(fs.readFileSync(path.join(vDir, "alienpic.ambc")));
   const { instance } = await WebAssembly.instantiate(wasmBytes, {});
   const env = makeFakeEnv();

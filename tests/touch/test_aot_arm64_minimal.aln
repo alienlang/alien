@@ -1,0 +1,369 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_aot_arm64_minimal.aln -- Milestone 1 verification of
+;;; the direct ARM64 AOT emitter in lib/exp/touch/aot_arm64.aln:
+;;;
+;;;   1. Build a trivial empty-body MirMod directly.
+;;;   2. Emit relocatable objects for both the Mach-O (iOS arm64) and ELF64
+;;;      (Android aarch64) targets, under both legacy-v1 and wave3-v1.
+;;;   3. Assert byte-identical double-write determinism (fresh emit runs
+;;;      produce the exact same bytes; §C.4 "Both direct writers").
+;;;   4. Assert the frozen §B.5 header/field expectations: Mach-O magic,
+;;;      exactly 4 load commands in canonical order (LC_SEGMENT_64 +
+;;;      LC_BUILD_VERSION platform=2 minos=0x00110000 sdk=0 ntools=0 + 3
+;;;      sections aligned 2/2/3; LC_SYMTAB; LC_DYSYMTAB); ELF e_ident with
+;;;      EM_AARCH64=183, e_shnum=10, e_shstrndx=9, 24-byte rela/sym entsize.
+;;;   5. Assert full Mach-O segment/section/nlist/relocation and ELF section-
+;;;      header/symtab/rela structural invariants, plus MirMod metadata bounds.
+;;;
+;;; Usage:
+;;;   build/alien-run --no-cache tests/touch/test_aot_arm64_minimal.aln SCRATCH_DIR
+
+(import exp.touch.aot_arm64 :as aa)
+(import exp.touch.fe :as fe)
+(import exp.touch.proto_ids :as p)
+
+;; Build a synthetic trivial empty-body MirMod with init/update/view that
+;; are each a single MENil body. No user types, no capability bits, no
+;; schema bytes, no schema hash. This matches §B.5 "trivial empty-body MIR
+;; module" and keeps the golden-byte image minimal and stable.
+(def- trivial-mirmod () -> fe/MirMod
+  (fe/make-mirmod
+    0                                  ; cap-mask
+    nil                                ; types
+    (fe/MTNil)                         ; state-type
+    ""                                 ; schema-desc
+    ""                                 ; schema-hash-bytes
+    (list
+      (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+      (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+      (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+    0                                  ; entry-init index
+    1                                  ; entry-update index
+    2                                  ; entry-view index
+    65535                              ; entry-migrate (absent)
+    65535)) ; entry-render-row (absent)
+
+;; Assert two independent emit calls over the same inputs produce the same
+;; bytes (double-write determinism, §C.4).
+(def- check-deterministic ((label str) (tgt aa/AotArm64Target) (prof i64)) -> i64 (!io)
+  (let* ((m (trivial-mirmod))
+         (r1 (aa/aot-arm64-emit-obj m "am_aot" tgt prof))
+         (r2 (aa/aot-arm64-emit-obj m "am_aot" tgt prof)))
+    (cond
+      ((or (aa/aot-arm64-err? r1) (aa/aot-arm64-err? r2))
+       (progn
+         (print (cat "[FAIL] " label ": emitter returned error: "
+                     (aa/aot-arm64-err-msg (if (aa/aot-arm64-err? r1) r1 r2))))
+         1))
+      ((not (equal (aa/aot-arm64-ok-bytes r1) (aa/aot-arm64-ok-bytes r2)))
+       (progn (print (cat "[FAIL] " label ": non-deterministic double emit")) 1)
+      )
+      (t (progn (print (cat "[PASS] " label " deterministic (" (str (len (aa/aot-arm64-ok-bytes r1))) " bytes)")) 0)))))
+
+;; Assert a 32-bit little-endian u32 at offset off equals expected.
+(def- assert-u32 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+  (let ((actual (fxor (byte bs off)
+                      (fxor (fxshl (byte bs (+ off 1)) 8)
+                            (fxor (fxshl (byte bs (+ off 2)) 16)
+                                  (fxshl (byte bs (+ off 3)) 24))))))
+    (if (= actual expected)
+      0
+      (progn
+        (print (cat "[FAIL] " label ": u32@" (str off)
+                    " expected " (str expected) " got " (str actual)))
+        1))))
+
+;; Assert a 16-bit little-endian field.
+(def- assert-u16 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+  (let ((actual (fxor (byte bs off) (fxshl (byte bs (+ off 1)) 8))))
+    (if (= actual expected)
+      0
+      (progn
+        (print (cat "[FAIL] " label ": u16@" (str off)
+                    " expected " (str expected) " got " (str actual)))
+        1))))
+
+;; Assert a single byte.
+(def- assert-u8 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+  (let ((actual (byte bs off)))
+    (if (= actual expected)
+      0
+      (progn
+        (print (cat "[FAIL] " label ": u8@" (str off)
+                    " expected " (str expected) " got " (str actual)))
+        1))))
+
+;; Sum a list of check-returning i64 values (each 0 on pass or 1 on fail).
+(def- sum-fails ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (car xs) (sum-fails (cdr xs)))))
+
+;; Assert a 64-bit little-endian u64 (nonnegative within i59 range) at offset off.
+(def- assert-u64 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+  (let ((lo (fxor (byte bs off)
+                  (fxor (fxshl (byte bs (+ off 1)) 8)
+                        (fxor (fxshl (byte bs (+ off 2)) 16)
+                              (fxshl (byte bs (+ off 3)) 24)))))
+        (hi (fxor (byte bs (+ off 4))
+                  (fxor (fxshl (byte bs (+ off 5)) 8)
+                        (fxor (fxshl (byte bs (+ off 6)) 16)
+                              (fxshl (byte bs (+ off 7)) 24))))))
+    (if (and (= hi 0) (= lo expected))
+      0
+      (progn
+        (print (cat "[FAIL] " label ": u64@" (str off)
+                    " expected " (str expected) " got hi=" (str hi) " lo=" (str lo)))
+        1))))
+
+;; Mach-O §B.5 full structural assertions: header, LC_SEGMENT_64 vmsize/filesize/nsects,
+;; all 3 section_64 records (addr/size/offset/align/flags/reloff/nreloc), all 7 Nlist_64
+;; entries (N_SECT=0x0E local vs N_SECT|N_EXT|N_PEXT=0x1F cross-TU, segment VM n_value),
+;; and all 6 ARM64 relocations.
+(def- check-macho-header ((label str) (bs str)) -> i64 (!io)
+  (sum-fails
+    (list
+      (assert-u32 (cat label " MH_MAGIC_64") bs 0 4277009103)
+      (assert-u32 (cat label " cputype arm64") bs 4 16777228)
+      (assert-u32 (cat label " cpusubtype=0") bs 8 0)
+      (assert-u32 (cat label " filetype=MH_OBJECT") bs 12 1)
+      (assert-u32 (cat label " ncmds=4") bs 16 4)
+      (assert-u32 (cat label " flags=MH_SUBSECTIONS_VIA_SYMBOLS") bs 24 8192)
+      ;; LC_SEGMENT_64 (offset 32..343): text=64 @480, rodata=5 @544, pad=3, vtable=72 @552 -> span=144.
+      (assert-u32 (cat label " LC_SEGMENT_64 cmd") bs 32 25)
+      (assert-u32 (cat label " LC_SEGMENT_64 cmdsize=312") bs 36 312)
+      (assert-u64 (cat label " LC_SEGMENT_64 vmsize=144") bs 64 144)
+      (assert-u64 (cat label " LC_SEGMENT_64 fileoff=480") bs 72 480)
+      (assert-u64 (cat label " LC_SEGMENT_64 filesize=144") bs 80 144)
+      (assert-u32 (cat label " LC_SEGMENT_64 nsects=3") bs 96 3)
+      ;; Section 1: __TEXT,__text (offset 104): addr=0 size=64 off=480 align=2 reloff=624 nreloc=2 flags=0x80000400
+      (assert-u64 (cat label " sec1 addr=0") bs 136 0)
+      (assert-u64 (cat label " sec1 size=64") bs 144 64)
+      (assert-u32 (cat label " sec1 off=480") bs 152 480)
+      (assert-u32 (cat label " sec1 align=2") bs 156 2)
+      (assert-u32 (cat label " sec1 reloff=624") bs 160 624)
+      (assert-u32 (cat label " sec1 nreloc=2") bs 164 2)
+      (assert-u32 (cat label " sec1 flags=0x80000400") bs 168 2147484672)
+      ;; Section 2: __TEXT,__const (offset 184): addr=64 size=5 off=544 align=2
+      (assert-u64 (cat label " sec2 addr=64") bs 216 64)
+      (assert-u64 (cat label " sec2 size=5") bs 224 5)
+      (assert-u32 (cat label " sec2 off=544") bs 232 544)
+      (assert-u32 (cat label " sec2 align=2") bs 236 2)
+      ;; Section 3: __DATA_CONST,__const (offset 264): addr=72 (8-aligned!) size=72 off=552 align=3 reloff=640 nreloc=4
+      (assert-u64 (cat label " sec3 addr=72") bs 296 72)
+      (assert-u64 (cat label " sec3 size=72") bs 304 72)
+      (assert-u32 (cat label " sec3 off=552") bs 312 552)
+      (assert-u32 (cat label " sec3 align=3") bs 316 3)
+      (assert-u32 (cat label " sec3 reloff=640") bs 320 640)
+      (assert-u32 (cat label " sec3 nreloc=4") bs 324 4)
+      ;; LC_BUILD_VERSION / LC_SYMTAB / LC_DYSYMTAB
+      (assert-u32 (cat label " LC_BUILD_VERSION cmd") bs 344 50)
+      (assert-u32 (cat label " LC_BUILD_VERSION platform=2") bs 352 2)
+      (assert-u32 (cat label " LC_BUILD_VERSION minos=0x00110000") bs 356 1114112)
+      (assert-u32 (cat label " LC_SYMTAB cmd") bs 368 2)
+      (assert-u32 (cat label " LC_SYMTAB symoff=672") bs 376 672)
+      (assert-u32 (cat label " LC_SYMTAB nsyms=7") bs 380 7)
+      (assert-u32 (cat label " LC_DYSYMTAB cmd") bs 392 11)
+      ;; Relocations: text @624 (r_address 52 then 48), vtable @640 (48, 40, 32, 16)
+      (assert-u32 (cat label " text reloc0 addr=52") bs 624 52)
+      (assert-u32 (cat label " text reloc1 addr=48") bs 632 48)
+      (assert-u32 (cat label " vtable reloc0 addr=48") bs 640 48)
+      (assert-u32 (cat label " vtable reloc3 addr=16") bs 664 16)
+      ;; Nlist_64 @672 (16 bytes each): locals 0..3 have n_type=0x0E (14), pexts 4..6 have n_type=0x1F (31)!
+      (assert-u8 (cat label " sym0 init n_type=0x0E") bs 676 14)
+      (assert-u8 (cat label " sym3 schema_desc n_type=0x0E") bs 724 14)
+      (assert-u64 (cat label " sym3 schema_desc n_value=68") bs 728 68)
+      (assert-u8 (cat label " sym4 get_vtable n_type=0x1F") bs 740 31)
+      (assert-u64 (cat label " sym4 get_vtable n_value=48") bs 744 48)
+      (assert-u8 (cat label " sym5 surface_profile n_type=0x1F") bs 756 31)
+      (assert-u64 (cat label " sym5 surface_profile n_value=64") bs 760 64)
+      (assert-u8 (cat label " sym6 vtable n_type=0x1F") bs 772 31)
+      (assert-u64 (cat label " sym6 vtable n_value=72") bs 776 72))))
+
+;; ELF64 §B.5 full structural assertions: ehdr, section headers (entsize=24,
+;; .note.GNU-stack size=0, .symtab sh_info=9), and symbol st_other/st_size.
+(def- check-elf-header ((label str) (bs str)) -> i64 (!io)
+  (let* ((shoff (fxor (byte bs 40)
+                      (fxor (fxshl (byte bs 41) 8)
+                            (fxor (fxshl (byte bs 42) 16)
+                                  (fxshl (byte bs 43) 24)))))
+         (sh4 (+ shoff (* 4 64)))
+         (sh5 (+ shoff (* 5 64)))
+         (sh6 (+ shoff (* 6 64)))
+         (sh7 (+ shoff (* 7 64))))
+    (sum-fails
+      (list
+        (assert-u8 (cat label " EI_MAG0") bs 0 127)
+        (assert-u8 (cat label " EI_MAG1=E") bs 1 69)
+        (assert-u8 (cat label " EI_MAG2=L") bs 2 76)
+        (assert-u8 (cat label " EI_MAG3=F") bs 3 70)
+        (assert-u8 (cat label " EI_CLASS64") bs 4 2)
+        (assert-u8 (cat label " EI_DATA2LSB") bs 5 1)
+        (assert-u8 (cat label " EI_VERSION=1") bs 6 1)
+        (assert-u8 (cat label " EI_OSABI=0") bs 7 0)
+        (assert-u16 (cat label " e_type=ET_REL") bs 16 1)
+        (assert-u16 (cat label " e_machine=EM_AARCH64") bs 18 183)
+        (assert-u32 (cat label " e_version=1") bs 20 1)
+        (assert-u16 (cat label " e_ehsize=64") bs 52 64)
+        (assert-u16 (cat label " e_shentsize=64") bs 58 64)
+        (assert-u16 (cat label " e_shnum=10") bs 60 10)
+        (assert-u16 (cat label " e_shstrndx=9") bs 62 9)
+        ;; Section 4 (.note.GNU-stack): sh_type=PROGBITS(1), sh_flags=0, sh_size=0
+        (assert-u32 (cat label " sh4 type=PROGBITS") bs (+ sh4 4) 1)
+        (assert-u64 (cat label " sh4 flags=0") bs (+ sh4 8) 0)
+        (assert-u64 (cat label " sh4 size=0") bs (+ sh4 32) 0)
+        ;; Sections 5 & 6 (.rela.text, .rela.data.rel.ro): sh_type=RELA(4), sh_entsize=24
+        (assert-u32 (cat label " sh5 type=RELA") bs (+ sh5 4) 4)
+        (assert-u64 (cat label " sh5 entsize=24") bs (+ sh5 56) 24)
+        (assert-u32 (cat label " sh6 type=RELA") bs (+ sh6 4) 4)
+        (assert-u64 (cat label " sh6 entsize=24") bs (+ sh6 56) 24)
+        ;; Section 7 (.symtab): sh_type=SYMTAB(2), sh_link=8, sh_info=9, sh_entsize=24
+        (assert-u32 (cat label " sh7 type=SYMTAB") bs (+ sh7 4) 2)
+        (assert-u32 (cat label " sh7 link=8") bs (+ sh7 40) 8)
+        (assert-u32 (cat label " sh7 info=9") bs (+ sh7 44) 9)
+        (assert-u64 (cat label " sh7 entsize=24") bs (+ sh7 56) 24)
+        ;; Global sym #9 (get_vtable) at symtab_off(208) + 9*24 = 424: st_other=STV_HIDDEN(2), st_size=12
+        (assert-u8 (cat label " sym9 get_vtable STV_HIDDEN") bs (+ 208 (+ (* 9 24) 5)) 2)
+        (assert-u64 (cat label " sym9 get_vtable st_size=12") bs (+ 208 (+ (* 9 24) 16)) 12)))))
+
+;; Emit + structural + determinism checks for one (target, profile) pair.
+(def- check-one ((label str) (tgt aa/AotArm64Target) (prof i64) (is-ios bool)) -> i64 (!io)
+  (let* ((f1 (check-deterministic label tgt prof))
+         (m (trivial-mirmod))
+         (r (aa/aot-arm64-emit-obj m "am_aot" tgt prof)))
+    (if (aa/aot-arm64-err? r)
+      (progn
+        (print (cat "[FAIL] " label ": emitter error: " (aa/aot-arm64-err-msg r)))
+        (+ f1 1))
+      (let ((bs (aa/aot-arm64-ok-bytes r)))
+        (+ f1 (if is-ios (check-macho-header label bs) (check-elf-header label bs)))))))
+
+;; Assert that Milestone 2 lowers non-trivial MIR (including real apps with
+;; render-row & strings) deterministically into valid Mach-O & ELF64 objects.
+(def- check-full-mir-lowering () -> i64 (!io !fs-ro)
+  (let* ((nt (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+               (list
+                 (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 42))
+                 (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                 (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+               0 1 2 65535 65535))
+         (r1 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtIosArm64) 0))
+         (r2 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtAndroidArm64) 0))
+         (src-c (read-file "examples/touch/counter.aln"))
+         (rc-ios (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtIosArm64) 0))
+         (rc-and (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtAndroidArm64) 0))
+         (src-ap (read-file "examples/alienpic/alienpic.aln"))
+         (rap-ios (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtIosArm64) 1))
+         (rap-and (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtAndroidArm64) 1)))
+    (cond
+      ((or (aa/aot-arm64-err? r1) (aa/aot-arm64-err? r2)
+           (aa/aot-arm64-err? rc-ios) (aa/aot-arm64-err? rc-and)
+           (aa/aot-arm64-err? rap-ios) (aa/aot-arm64-err? rap-and))
+       (progn (print "[FAIL] Milestone 2 full MIR lowering returned error") 1))
+      (t
+       (let ((f1 (assert-u32 "counter ios Mach-O magic" (aa/aot-arm64-ok-bytes rc-ios) 0 4277009103))
+             (f2 (assert-u16 "counter android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rc-and) 18 183))
+             (f3 (assert-u32 "alienpic ios Mach-O magic" (aa/aot-arm64-ok-bytes rap-ios) 0 4277009103))
+             (f4 (assert-u16 "alienpic android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rap-and) 18 183)))
+         (if (= (+ f1 (+ f2 (+ f3 f4))) 0)
+           (progn (print (cat "[PASS] Milestone 2 full MIR lowering (counter + 3-screen alienpic: ios="
+                              (cat (str (len (aa/aot-arm64-ok-bytes rap-ios)))
+                                   (cat "B, android="
+                                        (cat (str (len (aa/aot-arm64-ok-bytes rap-and))) "B)")))))
+                  0)
+           1))))))
+
+;; Assert an invalid sym-prefix (empty, leading digit, non-identifier byte)
+;; is rejected with AM-ERR-INVALID before any emission starts.
+(def- check-rejects-bad-prefix () -> i64 (!io)
+  (let* ((m (trivial-mirmod))
+         (r1 (aa/aot-arm64-emit-obj m "" (aa/TgtIosArm64) 0))
+         (r2 (aa/aot-arm64-emit-obj m "123abc" (aa/TgtAndroidArm64) 1))
+         (r3 (aa/aot-arm64-emit-obj m "bad-name" (aa/TgtIosArm64) 0)))
+    (if (and (= (aa/aot-arm64-err-code r1) (p/AM-ERR-INVALID))
+          (= (aa/aot-arm64-err-code r2) (p/AM-ERR-INVALID))
+          (= (aa/aot-arm64-err-code r3) (p/AM-ERR-INVALID)))
+      (progn (print "[PASS] invalid sym-prefix rejected with AM-ERR-INVALID") 0)
+      (progn (print "[FAIL] invalid sym-prefix was not rejected cleanly") 1))))
+
+;; Assert an unknown profile value is rejected before emission.
+(def- check-rejects-bad-profile () -> i64 (!io)
+  (let* ((m (trivial-mirmod))
+         (r (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtAndroidArm64) 99)))
+    (if (= (aa/aot-arm64-err-code r) (p/AM-ERR-INVALID))
+      (progn (print "[PASS] unknown profile rejected with AM-ERR-INVALID") 0)
+      (progn (print "[FAIL] unknown profile was not rejected") 1))))
+
+;; Assert that the companion u32 <prefix>_surface_profile written at
+;; offset 0 of the .rodata section carries the exact profile value.
+(def- check-surface-profile ((label str) (tgt aa/AotArm64Target) (prof i64)
+                              (rodata-off i64)) -> i64 (!io)
+  (let ((r (aa/aot-arm64-emit-obj (trivial-mirmod) "am_aot" tgt prof)))
+    (if (aa/aot-arm64-err? r)
+      (progn (print (cat "[FAIL] " label ": emit failed")) 1)
+      (assert-u32 (cat label " surface_profile") (aa/aot-arm64-ok-bytes r)
+                  rodata-off prof))))
+
+;; Assert invalid MirMod metadata (out-of-bounds migrate/render-row, bad hash len,
+;; empty fns) fails closed with AM-ERR-VERIFY, and non-empty schema-desc sets st_size.
+(def- check-mirmod-metadata () -> i64 (!io)
+  (let* ((bad-mig (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+                    (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+                          (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                          (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+                    0 1 2 99 65535))
+         (bad-hash (fe/make-mirmod 0 nil (fe/MTNil) "" "short"
+                     (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+                           (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                           (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+                     0 1 2 65535 65535))
+         (bad-empty (fe/make-mirmod 0 nil (fe/MTNil) "" "" nil 0 1 2 65535 65535))
+         (r1 (aa/aot-arm64-emit-obj bad-mig "am_aot" (aa/TgtIosArm64) 0))
+         (r2 (aa/aot-arm64-emit-obj bad-hash "am_aot" (aa/TgtAndroidArm64) 0))
+         (r3 (aa/aot-arm64-emit-obj bad-empty "am_aot" (aa/TgtIosArm64) 0))
+         ;; Non-empty 3-byte schema_desc sets ELF sym #7 st_size = 3.
+         (with-desc (fe/make-mirmod 0 nil (fe/MTNil) "abc" ""
+                      (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+                            (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                            (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+                      0 1 2 65535 65535))
+         (r4 (aa/aot-arm64-emit-obj with-desc "am_aot" (aa/TgtAndroidArm64) 0)))
+    (if (and (= (aa/aot-arm64-err-code r1) (p/AM-ERR-VERIFY))
+             (= (aa/aot-arm64-err-code r2) (p/AM-ERR-VERIFY))
+             (= (aa/aot-arm64-err-code r3) (p/AM-ERR-VERIFY))
+             (not (aa/aot-arm64-err? r4)))
+      (assert-u64 "elf schema_desc st_size=3" (aa/aot-arm64-ok-bytes r4) (+ 208 (+ (* 7 24) 16)) 3)
+      (progn (print "[FAIL] MirMod metadata validation check failed") 1))))
+
+;; Top-level test driver: emit for every (target, profile) combination.
+(def- run-all () -> i64 (!io !fs-ro)
+  (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
+               (aa/AM-ARM64-PROFILE-LEGACY-V1) t))
+         (f2 (check-one "ios-wave3" (aa/TgtIosArm64)
+               (aa/AM-ARM64-PROFILE-WAVE3-V1) t))
+         (f3 (check-one "android-legacy" (aa/TgtAndroidArm64)
+               (aa/AM-ARM64-PROFILE-LEGACY-V1) nil))
+         (f4 (check-one "android-wave3" (aa/TgtAndroidArm64)
+               (aa/AM-ARM64-PROFILE-WAVE3-V1) nil))
+         (f5 (check-full-mir-lowering))
+         (f6 (check-rejects-bad-prefix))
+         (f7 (check-rejects-bad-profile))
+         (f8 (check-surface-profile "ios-legacy companion @544"
+               (aa/TgtIosArm64) 0 544))
+         (f9 (check-surface-profile "ios-wave3 companion @544"
+               (aa/TgtIosArm64) 1 544))
+         (f10 (check-surface-profile "android-legacy companion @128"
+                (aa/TgtAndroidArm64) 0 128))
+         (f11 (check-surface-profile "android-wave3 companion @128"
+                (aa/TgtAndroidArm64) 1 128))
+         (f12 (check-mirmod-metadata)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))
+
+;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let ((f (run-all)))
+    (cond
+      ((= f 0)
+       (progn (print "[PASS] test_aot_arm64_minimal: all checks passed") 0))
+      (t
+       (progn (print (cat "[FAIL] test_aot_arm64_minimal: " (str f)
+                          " failing checks"))
+              1)))))

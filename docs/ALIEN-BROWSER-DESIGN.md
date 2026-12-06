@@ -25,7 +25,7 @@ Alien already provides pure, zero-dependency implementations of almost the entir
 - **Microkernel & Capabilities**: `exp.os`, `exp.os_sys`, `exp.os_vfs`, `exp.os_ref*`, `exp.os_service`.
 - **Networking & TLS**: `acr_net`, `acr_tls` (TLS 1.3), `exp.x509`, `acr_quic`, `acr_http` (public API), `acr_h2`, `acr_h3`, `acr_ws`, `exp.dns`, `exp.uri`, `exp.deflate` (`crc32`, `gzip-decompress-limit`, `zlib-decompress-limit`, `deflate-decompress-limit`), `exp.zstd` (`decompress-limits`).
 - **Media, Vector, Fonts & Text**: `exp.png`, `exp.jpeg`, `exp.gif`, `exp.webp_lossless`, `exp.bmp`, `exp.svg`, `exp.ttf` (SFNT/glyf/`kern`), `exp.raster` (AA scanline rasterizer), `exp.unicode` (UTF-8, normalization, grapheme/word segmentation, `script`/`script-name`), `exp.wav`, `exp.flac`.
-- **UI & Storage**: `exp.mobile` (Q4 Flexbox/LazyList layout, reconciler), `lib/exp/db/store.aln` / `storage.aln` / `exp.sqlite`.
+- **UI & Storage**: `exp.touch` (Q4 Flexbox/LazyList layout, reconciler), `lib/exp/db/store.aln` / `storage.aln` / `exp.sqlite`.
 
 **AlienBrowser** builds on this stack with three principles:
 1. **Pure S-expressions everywhere (Tier-1 AML)**: One unambiguous S-expression syntax (`.aml`) and a canonical, O(N)-validated flat binary slab (`.amlb`) replace HTML + CSS + inline JS with zero global symbol interning, O(1) lexical style resolution, typed reactive bytecode, and mandatory upfront `(caps ...)` declarations.
@@ -454,7 +454,7 @@ Gate 4 is a **build/CI merge acceptance gate** with explicit separation between 
 
 ### 5.1 Deterministic Q4 Geometry & Layout (`lib/exp/browser/layout*.aln`)
 
-- **Q4 Coordinate Envelope**: All coordinates use Q4 fixed-point units (`1 px = 16 Q4`) clamped to `[-536870912, 536870911]` (`[-2^29, 2^29 - 1]`, matching `lib/exp/mobile/verify_mobile.aln`) with saturating arithmetic.
+- **Q4 Coordinate Envelope**: All coordinates use Q4 fixed-point units (`1 px = 16 Q4`) clamped to `[-536870912, 536870911]` (`[-2^29, 2^29 - 1]`, matching `lib/exp/touch/verify_touch.aln`) with saturating arithmetic.
 - **Deterministic `f64 -> Q4` Text Measurement**: `q4-from-f64(x)` maps nonfinite or `<= 0.0` to `0`, else `floor(x * 16.0 + 0.5)` clamped to `[0, 536870911]`. Kerning uses `exp.ttf` (`kern` Format 0 only in v1); wrapping uses `exp.unicode/words` + `graphemes` with deterministic character fallback.
 - **Layout Modes**:
   1. **Block & Inline Flow (`layout_flow.aln`)**: block stacking (explicit `gap` in AML; margin collapsing in Legacy mode), inline span wrapping, tables (capped at `64` cols).

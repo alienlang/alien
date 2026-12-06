@@ -19,7 +19,7 @@
 ./build/alien-run --lib-dir lib examples/alienpic/build_web.aln --out-dir dist/alienpic
 ```
 
-Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js` precaching the immutable `./v/<bundleSha12>/...` core runtime files including `alien_mobile_vm.wasm`, `alienpic.ambc`, and 7 zero-dependency ES host modules, plus immutable content-hashed `./media/<mediaSha12>/` assets containing 240 `photo_0..239.jpg` alien photos (40 unique photos per world) and 12 `avatar_0..11.jpg` creator profile portraits loaded on demand). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
+Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js` precaching the immutable `./v/<bundleSha12>/...` core runtime files including `alien_touch_vm.wasm`, `alienpic.ambc`, and 7 zero-dependency ES host modules, plus immutable content-hashed `./media/<mediaSha12>/` assets containing 240 `photo_0..239.jpg` alien photos (40 unique photos per world) and 12 `avatar_0..11.jpg` creator profile portraits loaded on demand). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
 
 Verify end-to-end with Node:
 
@@ -39,7 +39,7 @@ cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/Loc
 
 ## 3. Native Android Host (Views + Compose Bridge)
 
-Android hosts (`ext/mobile/android/`: `AlienMobileHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/mobile/android/compose/AlienComposeBridge.kt`) can run the same `alienpic.ambc` by bundling `examples/alienpic/assets/photo_0..239.jpg` and `avatar_0..11.jpg` into `res/drawable/`.
+Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/touch/android/compose/AlienComposeBridge.kt`) can run the same `alienpic.ambc` by bundling `examples/alienpic/assets/photo_0..239.jpg` and `avatar_0..11.jpg` into `res/drawable/`.
 
 ## 4. Zero-Server Full-Stack Web Playground (Web · DB · Warehouse · ML)
 

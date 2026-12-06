@@ -7,7 +7,7 @@
 
 (import exp.sh :as sh)
 (import exp.str :as s)
-(import exp.mobile.bc_emit :as bc)
+(import exp.touch.bc_emit :as bc)
 
 ;; Abort build with diagnostic message if an invariant or budget fails.
 (def- need ((ok bool) (msg str)) -> bool
@@ -69,7 +69,7 @@
          "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
          "<meta name=\"theme-color\" content=\"#0b1120\">\n"
          "<meta name=\"alien-gen\" content=\"" gen "\">\n"
-         "<meta name=\"alienpic-wasm\" content=\"" base "alien_mobile_vm.wasm\">\n"
+         "<meta name=\"alienpic-wasm\" content=\"" base "alien_touch_vm.wasm\">\n"
          "<meta name=\"alienpic-ambc\" content=\"" base "alienpic.ambc\">\n"
          "<meta name=\"alienpic-assets\" content=\"./media/" mgen "/\">\n"
          "<title>AlienPic</title>\n"
@@ -99,7 +99,7 @@
        "  ]\n"
        "}\n"))
 
-;; Inject concrete RELEASE_MANIFEST into ext/mobile/web/sw.js template.
+;; Inject concrete RELEASE_MANIFEST into ext/touch/web/sw.js template.
 (def- render-sw-js ((template str) (gen str) (entries (list (pair str str)))) -> str
   (let* ((needle "self.__ALIEN_RELEASE__ || { gen: \"000000000000\", files: {} }")
          (pos (s/index-of template needle)))
@@ -121,7 +121,7 @@
 
 ;; Build all static assets, enforce §1.4 budgets, and write dist/alienpic atomically.
 (def- build-static ((root str) (out-dir str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
-  (let* ((web-core (cat root "/ext/mobile/web"))
+  (let* ((web-core (cat root "/ext/touch/web"))
          (app-dir (cat root "/examples/alienpic"))
          (stage (cat tmp "/stage"))
          (icons-tmp (cat tmp "/icons"))
@@ -136,7 +136,7 @@
     (need
       (and (sh/mkdir-p stage) (sh/mkdir-p icons-tmp) (sh/mkdir-p media-tmp))
       "mkdir staging failed")
-    ;; 1. Build audited Release alien_mobile_vm.wasm
+    ;; 1. Build audited Release alien_touch_vm.wasm
     (let* ((alien-run (let ((b (cat root "/build/alien-run")))
                         (if (sh/file-p b) b "alien-run"))))
       (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
@@ -155,9 +155,9 @@
     (let* ((js-entries (copy-files web-core stage "" host-js nil))
            (app-entries (copy-files (cat app-dir "/web") stage ""
                                     (list "alienpic_web.mjs" "styles.css") nil))
-           (wasm-raw (read-file (cat stage "/alien_mobile_vm.wasm")))
+           (wasm-raw (read-file (cat stage "/alien_touch_vm.wasm")))
            (ambc-raw (read-file (cat stage "/alienpic.ambc")))
-           (core-list (append (list (cons "alien_mobile_vm.wasm" wasm-raw)
+           (core-list (append (list (cons "alien_touch_vm.wasm" wasm-raw)
                                     (cons "alienpic.ambc" ambc-raw))
                               (append js-entries app-entries)))
            (icon-entries (append (copy-files icons-tmp stage "assets/" icons nil)
@@ -179,7 +179,7 @@
            (sw-src (render-sw-js (read-file (cat web-core "/sw.js")) gen sw-entries)))
       (need (sh/write-atomic (cat stage "/index.html") idx-html 420) "stage index.html")
       (need (sh/write-atomic (cat stage "/manifest.webmanifest") man-json 420) "stage manifest")
-      (let* ((wasm-gz (gz-bytes (cat stage "/alien_mobile_vm.wasm")))
+      (let* ((wasm-gz (gz-bytes (cat stage "/alien_touch_vm.wasm")))
              (ambc-gz (gz-bytes (cat stage "/alienpic.ambc")))
              (js-gz (sum-gz stage host-js 0))
              (glue-gz (+ (gz-bytes (cat stage "/index.html"))
@@ -197,7 +197,7 @@
         (need
           (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets) (sh/mkdir-p out-media))
           "mkdir out-dir failed")
-        (copy-files stage v-dir "" (append (list "alien_mobile_vm.wasm" "alienpic.ambc"
+        (copy-files stage v-dir "" (append (list "alien_touch_vm.wasm" "alienpic.ambc"
                                                  "alienpic_web.mjs" "styles.css") host-js) nil)
         (copy-files icons-tmp v-assets "" icons nil)
         (copy-files (cat app-dir "/assets") v-assets "" svg-icons nil)

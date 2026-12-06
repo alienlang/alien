@@ -1,5 +1,5 @@
 ;;; examples/alienpic/playground/alienpic_live.aln -- Live Full-Stack AlienPic UI
-;;; Runs in alien_mobile_vm_dev.wasm (AM_PROFILE_UI_V1 = 2) with instant hot-reload.
+;;; Runs in alien_touch_vm_dev.wasm (AM_PROFILE_UI_V1 = 2) with instant hot-reload.
 ;;; Try editing Alien teal colors, header title, card height, or badges and press Ctrl/Cmd+Enter!
 
 (caps timer haptic net storage native)
