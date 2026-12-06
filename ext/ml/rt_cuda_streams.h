@@ -803,6 +803,9 @@ static bool rt_streams_nccl_async_op(RtState *st, int kind, int pg_id,
     if (!rt_streams_wait_event_on(st, ss, ss->comm_stream, wait_eid, errcode, errbuf, errsz)) return false;
 
     if (count > 0) {
+        /* Keep comm_stream async AllReduce strictly on NCCL so the per-PG P2P one-shot arena
+         * (local_seq / arr_flag / done_flag) is exclusively owned by compute stream st->cu.stream
+         * with zero possibility of concurrent cross-stream sequence races. */
         const void *sb = (const void *)(uintptr_t)in->dev_ptr;
         void *rb = (void *)(uintptr_t)out->dev_ptr;
         if (!rt_dist_nccl_launch_on_stream(pg, kind, sb, rb, count, ndt, nop, root,
@@ -811,6 +814,98 @@ static bool rt_streams_nccl_async_op(RtState *st, int kind, int pg_id,
         }
     }
     if (!rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, errcode, errbuf, errsz)) return false;
+    return true;
+}
+
+/* Capture-safe single-tensor collective on active stream st->cu.stream (eager or CUDA Graph capture).
+ * kind: 1 = ALLREDUCE (auto P2P fast path + NCCL fallback), 2 = ALLGATHER, 3 = REDUCESCATTER. */
+static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id,
+                                       uint64_t in_h, uint64_t out_h, const char *op_str,
+                                       char *payload, size_t payload_sz,
+                                       char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_streams_ensure(st, errcode, errbuf, errsz)) return false;
+    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+    if (!pg) return false;
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "capture collective requires an active nccl process group");
+        return false;
+    }
+    RtSlot *in = rt_lookup_handle(st, in_h);
+    RtSlot *out = rt_lookup_handle(st, out_h);
+    if (!in || !out) {
+        strcpy(errcode, "ERR_STALE_HANDLE");
+        snprintf(errbuf, errsz, "stale handle in capture collective");
+        return false;
+    }
+    if (!in->is_cuda || !out->is_cuda || in->dtype != out->dtype) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "capture collective requires matching CUDA slots");
+        return false;
+    }
+    ncclDataType_t ndt = ncclFloat32;
+    if (!rt_dtype_to_nccl(in->dtype, &ndt)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "unsupported NCCL dtype in capture collective");
+        return false;
+    }
+    ncclRedOp_t nop = ncclSum;
+    size_t count = 0;
+    int W = pg->world_size;
+    if (kind == 1) {
+        if (!rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
+        if (in->numel != out->numel) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "NCCL_ALLREDUCE_CAPTURE numel mismatch");
+            return false;
+        }
+        count = (size_t)in->numel;
+    } else if (kind == 2) {
+        int64_t expected_out = 0;
+        if (__builtin_mul_overflow(in->numel, (int64_t)W, &expected_out) || out->numel != expected_out) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "NCCL_ALLGATHER_CAPTURE requires out.numel == in.numel * world_size");
+            return false;
+        }
+        count = (size_t)in->numel;
+    } else if (kind == 3) {
+        if (!rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
+        if (W <= 0 || (in->numel % (int64_t)W) != 0 || out->numel != (in->numel / (int64_t)W)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "NCCL_REDUCESCATTER_CAPTURE requires divisible numel and out.numel == in.numel / world_size");
+            return false;
+        }
+        count = (size_t)out->numel;
+    } else {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        return false;
+    }
+    CUstream stream = st->cu.stream;
+    if (count == 0) {
+        snprintf(payload, payload_sz, "noop");
+        return true;
+    }
+    int p2p_op = (nop == ncclSum) ? 0 : (nop == ncclAvg ? 1 : (nop == ncclMax ? 2 : -1));
+    if (kind == 1 && p2p_op >= 0 && rt_p2p_ar_eligible(pg, in, p2p_op)) {
+        if (!rt_p2p_ar_launch_on_stream(st, pg, in, out, p2p_op, stream, errcode, errbuf, errsz)) {
+            return false;
+        }
+        snprintf(payload, payload_sz, "p2p");
+        return true;
+    }
+    const void *sb = (const void *)(uintptr_t)in->dev_ptr;
+    void *rb = (void *)(uintptr_t)out->dev_ptr;
+    ncclResult_t nr = ncclSuccess;
+    if (kind == 1) nr = g_nccl.ncclAllReduce(sb, rb, count, ndt, nop, pg->nccl_comm, stream);
+    else if (kind == 2) nr = g_nccl.ncclAllGather(sb, rb, count, ndt, pg->nccl_comm, stream);
+    else nr = g_nccl.ncclReduceScatter(sb, rb, count, ndt, nop, pg->nccl_comm, stream);
+    if (nr != ncclSuccess) {
+        if (!st->cu.is_capturing) rt_nccl_abort_comm(pg);
+        strcpy(errcode, "ERR_DIST_NCCL");
+        snprintf(errbuf, errsz, "capture NCCL op %d failed: %d", kind, (int)nr);
+        return false;
+    }
+    snprintf(payload, payload_sz, "nccl");
     return true;
 }
 
@@ -1171,6 +1266,118 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
     return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, errcode, errbuf, errsz);
 }
 
+/* Grouped zero-copy async AllGather (kind=2) or ReduceScatter (kind=3) across n layer tensors
+ * on comm_stream via ncclGroupStart/ncclGroupEnd, overlapped with compute via CUDA events. */
+static bool rt_streams_bucket_fsdp_async(RtState *st, int kind, int pg_id, const char *op_str,
+                                         int wait_eid, int done_eid, int n,
+                                         const uint64_t *in_hs, const uint64_t *out_hs,
+                                         char *errcode, char *errbuf, size_t errsz) {
+    RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
+    if (!ss) return false;
+    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+    if (!pg) return false;
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "bucket FSDP collective requires an active nccl process group");
+        return false;
+    }
+    ncclRedOp_t nop = ncclSum;
+    if (kind == 3 && !rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
+    if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
+        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
+        return false;
+    }
+    if (!rt_streams_bucket_count_ok(n, errcode, errbuf, errsz)) return false;
+
+    int W = pg->world_size;
+    RtSlot *src_ne[RT_MAX_BUCKET_TENSORS];
+    RtSlot *dst_ne[RT_MAX_BUCKET_TENSORS];
+    ncclDataType_t ndts[RT_MAX_BUCKET_TENSORS];
+    size_t counts[RT_MAX_BUCKET_TENSORS];
+    int m = 0;
+
+    for (int i = 0; i < n; ++i) {
+        RtSlot *s_in = rt_lookup_handle(st, in_hs[i]);
+        RtSlot *s_out = rt_lookup_handle(st, out_hs[i]);
+        if (!s_in || !s_out) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "stale handle at FSDP bucket index %d", i);
+            return false;
+        }
+        if (!s_in->is_cuda || !s_out->is_cuda || s_in->dtype != s_out->dtype) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "FSDP bucket requires matching CUDA slots at index %d", i);
+            return false;
+        }
+        ncclDataType_t ndt = ncclFloat32;
+        if (!rt_dtype_to_nccl(s_in->dtype, &ndt)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "unsupported NCCL dtype in FSDP bucket at index %d", i);
+            return false;
+        }
+        size_t cnt = 0;
+        if (kind == 2) {
+            int64_t expected_out = 0;
+            if (__builtin_mul_overflow(s_in->numel, (int64_t)W, &expected_out) || s_out->numel != expected_out) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "FSDP bucket AllGather out.numel != in.numel * W at index %d", i);
+                return false;
+            }
+            cnt = (size_t)s_in->numel;
+        } else {
+            if (W <= 0 || (s_in->numel % (int64_t)W) != 0 || s_out->numel != (s_in->numel / (int64_t)W)) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "FSDP bucket ReduceScatter size mismatch at index %d", i);
+                return false;
+            }
+            cnt = (size_t)s_out->numel;
+        }
+        if (cnt == 0) continue;
+        for (int j = 0; j < m; ++j) {
+            if (dst_ne[j]->dev_ptr == s_out->dev_ptr) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "duplicate output buffer in FSDP bucket at index %d", i);
+                return false;
+            }
+        }
+        src_ne[m] = s_in;
+        dst_ne[m] = s_out;
+        ndts[m] = ndt;
+        counts[m] = cnt;
+        m++;
+    }
+
+    if (!rt_streams_ensure_comm(st, ss, errcode, errbuf, errsz)) return false;
+    if (!rt_streams_wait_event_on(st, ss, ss->comm_stream, wait_eid, errcode, errbuf, errsz)) return false;
+    if (m == 0) {
+        return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, errcode, errbuf, errsz);
+    }
+
+    bool use_group = (m > 1 && g_nccl.ncclGroupStart && g_nccl.ncclGroupEnd);
+    ncclResult_t nr = use_group ? g_nccl.ncclGroupStart() : ncclSuccess;
+    if (nr == ncclSuccess) {
+        ncclResult_t first_err = ncclSuccess;
+        for (int i = 0; i < m && first_err == ncclSuccess; ++i) {
+            const void *sb = (const void *)(uintptr_t)src_ne[i]->dev_ptr;
+            void *rb = (void *)(uintptr_t)dst_ne[i]->dev_ptr;
+            if (kind == 2) {
+                first_err = g_nccl.ncclAllGather(sb, rb, counts[i], ndts[i], pg->nccl_comm, ss->comm_stream);
+            } else {
+                first_err = g_nccl.ncclReduceScatter(sb, rb, counts[i], ndts[i], nop, pg->nccl_comm, ss->comm_stream);
+            }
+        }
+        ncclResult_t end_err = use_group ? g_nccl.ncclGroupEnd() : ncclSuccess;
+        nr = (first_err != ncclSuccess) ? first_err : end_err;
+    }
+    if (nr != ncclSuccess) {
+        rt_nccl_abort_comm(pg);
+        strcpy(errcode, "ERR_DIST_NCCL");
+        snprintf(errbuf, errsz, "grouped FSDP async NCCL op %d failed: %d", kind, (int)nr);
+        return false;
+    }
+    return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, errcode, errbuf, errsz);
+}
+
 /* -------------------------------------------------------------------------
  * RPC Dispatcher: Returns 1 = OK, -1 = ERROR, 0 = unknown verb
  * ------------------------------------------------------------------------- */
@@ -1180,11 +1387,14 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
                                         char *errcode, char *errbuf, size_t errsz) {
     payload[0] = '\0';
     /* Host syncs on a capturing stream fail and (via rt_streams_sync_handle) would poison the
-     * session, and NCCL work must never be captured while peers run it eagerly (S7 policy):
-     * refuse these verbs during capture; send_err then aborts the capture cleanly. */
+     * session, and eager async NCCL work must never be captured while peers run it eagerly
+     * (S7 policy); only explicit NCCL_*_CAPTURE verbs run on the capturing stream. */
+    bool is_nccl_capture = (strcmp(verb, "NCCL_ALLREDUCE_CAPTURE") == 0 ||
+                            strcmp(verb, "NCCL_ALLGATHER_CAPTURE") == 0 ||
+                            strcmp(verb, "NCCL_REDUCESCATTER_CAPTURE") == 0);
     if (st->cu.is_capturing &&
         (strcmp(verb, "STREAM_SYNC") == 0 || strcmp(verb, "EVENT_SYNC") == 0 ||
-         strcmp(verb, "EVENT_ELAPSED_MS") == 0 || strncmp(verb, "NCCL_", 5) == 0)) {
+         strcmp(verb, "EVENT_ELAPSED_MS") == 0 || (strncmp(verb, "NCCL_", 5) == 0 && !is_nccl_capture))) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "%s is not allowed during CUDA Graph capture", verb);
         return -1;
@@ -1268,7 +1478,9 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         if (sid == -1 && !ss->has_comm_stream) return 1;
         CUstream s = NULL;
         if (!rt_streams_resolve(st, ss, sid, &s, errcode, errbuf, errsz)) return -1;
-        return rt_streams_sync_handle(st, s, errcode, errbuf, errsz) ? 1 : -1;
+        if (!rt_streams_sync_handle(st, s, errcode, errbuf, errsz)) return -1;
+        rt_p2p_ar_on_stream_sync(s);
+        return rt_p2p_ar_check_poison(st, errcode, errbuf, errsz) ? 1 : -1;
     }
 
     if (strcmp(verb, "STREAM_FREE") == 0) {
@@ -1303,7 +1515,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             st->cu.stream = ss->default_stream;
             ss->active_sid = 0;
         }
-        /* Synced above: detach its cuBLASLt buffers before the CUstream address can be recycled. */
+        /* Synced above: detach its cuBLASLt buffers and P2P stream tracking before CUstream address reuse. */
+        rt_p2p_ar_on_stream_free(ss->streams[sid]);
         rt_cublaslt_on_stream_free(st, ss->streams[sid]);
         CUresult dr = st->cu.cuStreamDestroy_v2(ss->streams[sid]);
         ss->streams[sid] = NULL;
@@ -1589,6 +1802,93 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         if (!rt_streams_parse_handle_list(toks, ntoks, out_start, n, csv_mode, out_hs, errcode, errbuf, errsz)) return -1;
         return rt_streams_bucket_allreduce_async(st, pg_id, toks[4], wait_eid, done_eid, n, in_hs, out_hs,
                                                  errcode, errbuf, errsz) ? 1 : -1;
+    }
+
+    if (strcmp(verb, "NCCL_BUCKET_ALLGATHER_ASYNC") == 0) {
+        int pg_id = 0, wait_eid = 0, done_eid = 0, n = 0;
+        if (ntoks < 9 || !rt_parse_int(toks[3], &pg_id) ||
+            !rt_parse_int(toks[4], &wait_eid) || !rt_parse_int(toks[5], &done_eid) ||
+            !rt_parse_int(toks[6], &n)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_BUCKET_ALLGATHER_ASYNC expects pg_id wait_eid done_eid n in... out...");
+            return -1;
+        }
+        if (!rt_streams_bucket_count_ok(n, errcode, errbuf, errsz)) return -1;
+        bool csv_mode = (ntoks == 9 && (n == 1 || (strchr(toks[7], ',') != NULL && strchr(toks[8], ',') != NULL)));
+        if (!csv_mode && ntoks != 7 + 2 * n) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_BUCKET_ALLGATHER_ASYNC handle count mismatch");
+            return -1;
+        }
+        uint64_t in_hs[RT_MAX_BUCKET_TENSORS], out_hs[RT_MAX_BUCKET_TENSORS];
+        if (!rt_streams_parse_handle_list(toks, ntoks, 7, n, csv_mode, in_hs, errcode, errbuf, errsz)) return -1;
+        int out_start = csv_mode ? 8 : (7 + n);
+        if (!rt_streams_parse_handle_list(toks, ntoks, out_start, n, csv_mode, out_hs, errcode, errbuf, errsz)) return -1;
+        return rt_streams_bucket_fsdp_async(st, 2, pg_id, NULL, wait_eid, done_eid, n, in_hs, out_hs,
+                                            errcode, errbuf, errsz) ? 1 : -1;
+    }
+
+    if (strcmp(verb, "NCCL_BUCKET_REDUCESCATTER_ASYNC") == 0) {
+        int pg_id = 0, wait_eid = 0, done_eid = 0, n = 0;
+        if (ntoks < 10 || !rt_parse_int(toks[3], &pg_id) ||
+            !rt_parse_int(toks[5], &wait_eid) || !rt_parse_int(toks[6], &done_eid) ||
+            !rt_parse_int(toks[7], &n)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_BUCKET_REDUCESCATTER_ASYNC expects pg_id op wait_eid done_eid n in... out...");
+            return -1;
+        }
+        if (!rt_streams_bucket_count_ok(n, errcode, errbuf, errsz)) return -1;
+        bool csv_mode = (ntoks == 10 && (n == 1 || (strchr(toks[8], ',') != NULL && strchr(toks[9], ',') != NULL)));
+        if (!csv_mode && ntoks != 8 + 2 * n) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_BUCKET_REDUCESCATTER_ASYNC handle count mismatch");
+            return -1;
+        }
+        uint64_t in_hs[RT_MAX_BUCKET_TENSORS], out_hs[RT_MAX_BUCKET_TENSORS];
+        if (!rt_streams_parse_handle_list(toks, ntoks, 8, n, csv_mode, in_hs, errcode, errbuf, errsz)) return -1;
+        int out_start = csv_mode ? 9 : (8 + n);
+        if (!rt_streams_parse_handle_list(toks, ntoks, out_start, n, csv_mode, out_hs, errcode, errbuf, errsz)) return -1;
+        return rt_streams_bucket_fsdp_async(st, 3, pg_id, toks[4], wait_eid, done_eid, n, in_hs, out_hs,
+                                            errcode, errbuf, errsz) ? 1 : -1;
+    }
+
+    if (strcmp(verb, "NCCL_ALLREDUCE_CAPTURE") == 0) {
+        int pg_id = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (ntoks != 7 || !rt_parse_int(toks[3], &pg_id) ||
+            !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_ALLREDUCE_CAPTURE expects pg_id in_h out_h op");
+            return -1;
+        }
+        return rt_streams_nccl_capture_op(st, 1, pg_id, in_h, out_h, toks[6], payload, payload_sz,
+                                          errcode, errbuf, errsz) ? 1 : -1;
+    }
+
+    if (strcmp(verb, "NCCL_ALLGATHER_CAPTURE") == 0) {
+        int pg_id = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (ntoks != 6 || !rt_parse_int(toks[3], &pg_id) ||
+            !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_ALLGATHER_CAPTURE expects pg_id in_h out_h");
+            return -1;
+        }
+        return rt_streams_nccl_capture_op(st, 2, pg_id, in_h, out_h, NULL, payload, payload_sz,
+                                          errcode, errbuf, errsz) ? 1 : -1;
+    }
+
+    if (strcmp(verb, "NCCL_REDUCESCATTER_CAPTURE") == 0) {
+        int pg_id = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (ntoks != 7 || !rt_parse_int(toks[3], &pg_id) ||
+            !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_REDUCESCATTER_CAPTURE expects pg_id in_h out_h op");
+            return -1;
+        }
+        return rt_streams_nccl_capture_op(st, 3, pg_id, in_h, out_h, toks[6], payload, payload_sz,
+                                          errcode, errbuf, errsz) ? 1 : -1;
     }
 
     return 0;
