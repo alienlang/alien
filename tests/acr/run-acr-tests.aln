@@ -12,14 +12,14 @@
 (type StrList (list str))
 (type Tally (vec i64))
 
-;; Return an initial #(pass fail skip) counter vector.
+;; Return an initial #(pass fail stage-skip sub-skip) counter vector.
 (def- mk-tally () -> Tally
-  (vec 0 0 0))
+  (vec 0 0 0 0))
 
 ;; Increment the pass counter in tally and print a [PASS] status line.
 (def- record-pass ((tly Tally) (msg str)) -> Tally !io
   (print (cat "[PASS] " msg))
-  (vec (fx+ (at tly 0) 1) (at tly 1) (at tly 2)))
+  (vec (fx+ (at tly 0) 1) (at tly 1) (at tly 2) (at tly 3)))
 
 ;; Increment the fail counter in tally and print a [FAIL] diagnostic line.
 (def- record-fail ((tly Tally) (msg str) (detail str)) -> Tally !io
@@ -27,21 +27,46 @@
   (if (fx> (len detail) 0)
     (print (cat "       " detail))
     nil)
-  (vec (at tly 0) (fx+ (at tly 1) 1) (at tly 2)))
+  (vec (at tly 0) (fx+ (at tly 1) 1) (at tly 2) (at tly 3)))
 
-;; Increment the skip counter in tally and print a [SKIP] status line.
+;; Increment the stage/fixture skip counter in tally and print a [SKIP] status line.
 (def- record-skip ((tly Tally) (msg str)) -> Tally !io
   (print (cat "[SKIP] " msg))
-  (vec (at tly 0) (at tly 1) (fx+ (at tly 2) 1)))
+  (vec (at tly 0) (at tly 1) (fx+ (at tly 2) 1) (at tly 3)))
 
-;; Records each distinct `[SKIP]` line of a fixture's output (from tk/skip-scan) as a skip of tag, so a sub-check that a
-;; passing fixture skipped is counted (and fails --strict) instead of vanishing behind its PASS.
+;; Increment the optional-tool sub-check skip counter in tally and print a [SKIP] status line.
+(def- record-subskip ((tly Tally) (msg str)) -> Tally !io
+  (print (cat "[SKIP] " msg))
+  (vec (at tly 0) (at tly 1) (at tly 2) (fx+ (at tly 3) 1)))
+
+;; Records each distinct `[SKIP]` line of a passing fixture's output (from tk/skip-scan) as an optional sub-check skip
+;; of tag, so it is counted in SKIP (and fails --strict, while --strict-stages still rejects any skipped stage/fixture).
 (def- record-subskips ((tly Tally) (tag str) (lines StrList)) -> Tally !io
   (if (null lines)
     tly
     (let* ((ln (car lines))
            (why (if (s/starts-with ln "[SKIP] ") (sub ln 7 (len ln)) ln)))
-      (record-subskips (record-skip tly (cat tag ": " why)) tag (cdr lines)))))
+      (record-subskips (record-subskip tly (cat tag ": " why)) tag (cdr lines)))))
+
+;; Print the suite summary and return 0 on pass or 1 on failure, 0-pass run, or disallowed skip.
+(def- finish-suite ((tly Tally) (strict-p bool) (strict-stages-p bool)) -> i64 !io
+  (let* ((pass (at tly 0))
+         (fail (at tly 1))
+         (st-skip (at tly 2))
+         (sub-skip (at tly 3))
+         (tot-skip (fx+ st-skip sub-skip))
+         (detail (if (fx> sub-skip 0)
+                   (cat " (stage=" (str st-skip) " optional-sub=" (str sub-skip) ")")
+                   "")))
+    (print (cat "=== ACR Test Suite Summary: PASS=" (str pass)
+                " FAIL=" (str fail)
+                " SKIP=" (str tot-skip) detail " ==="))
+    (if (and (fx> pass 0)
+             (fx= fail 0)
+             (or (not strict-p) (fx= tot-skip 0))
+             (or (not strict-stages-p) (fx= st-skip 0)))
+      0
+      1)))
 
 ;; Return the first executable file path from candidates, or nil if none exist.
 (def- find-first-exec ((cands StrList)) !fs-ro
@@ -814,6 +839,7 @@
                                  "t_r48_acr_pfold_tree_spawn_args"
                                  "t_r105_dw_lakehouse_cas_http"
                                  "t_r107_dw_lakehouse_nonce_http"
+                                 "t_r52_acr_fut_reclaim"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
@@ -907,10 +933,7 @@
              (t6d (run-stage-dwarf-caps t6b alien-run acr-comp stock-cli))
              (t6 (test-bench-cleanup t6d alien-run stock-comp stock-cli))
              (t7 (run-stage-scale t6 work-dir scale-n (get opts "skip-scale"))))
-        (print (cat "=== ACR Test Suite Summary: PASS=" (str (at t7 0))
-                    " FAIL=" (str (at t7 1))
-                    " SKIP=" (str (at t7 2)) " ==="))
-        (if (and (fx= (at t7 1) 0) (or (not strict-p) (fx= (at t7 2) 0))) 0 1)))))
+        (finish-suite t7 strict-p (get opts "strict-stages"))))))
 
 ;; Build declarative CLI option specs for run-acr-tests.aln.
 (def- cli-specs () -> (list any)
@@ -927,7 +950,8 @@
     (list "skip-model" 'flag nil nil "Skip scheduler-model-test.aln (O1 & O2)")
     (list "skip-parity" 'flag nil nil "Skip stock air-m4b stdout/exit parity checks")
     (list "skip-scale" 'flag nil nil "Skip t07 scale & resource benchmark")
-    (list "strict" 'flag nil nil "Exit non-zero if any stage is [SKIP] in addition to [FAIL]")
+    (list "strict" 'flag nil nil "Exit non-zero if any stage or optional sub-check is [SKIP] in addition to [FAIL]")
+    (list "strict-stages" 'flag nil nil "Exit non-zero if any stage/fixture is [SKIP] (allows optional host-tool sub-skips inside passing fixtures)")
     (list "verbose" 'flag "-v" nil "Print fixture stdout on pass")))
 
 ;; CLI entry point parsing flags, managing scratch work-dir lifecycle, and running the ACR suite.

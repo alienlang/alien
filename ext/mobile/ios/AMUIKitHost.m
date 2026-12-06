@@ -1894,7 +1894,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   if (!n || n.doubleTapGesture != g || !n->_handlers[AM_EV_DOUBLE_TAP]) return;
   CGPoint loc = [g locationInView:n.view];
   (void)am_ios_host_send_double_tap(_alienHost, n.nodeId, n->_handlers[AM_EV_DOUBLE_TAP],
-                                    n->_epochs[AM_EV_DOUBLE_TAP], q4(loc.x), q4(loc.y), 0);
+                                    am_ios_host_view_epoch(_alienHost), q4(loc.x), q4(loc.y), 0);
   [self dispatchCommittedEffects];
 }
 - (void)gesturePinch:(UIPinchGestureRecognizer *)g {
@@ -1915,7 +1915,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   int32_t scaleQ8 = (int32_t)llround(MIN(4096.0, MAX(16.0, relScale * 256.0)));
   CGPoint loc = [g locationInView:n.view];
   (void)am_ios_host_send_pinch(_alienHost, n.nodeId, n->_handlers[AM_EV_PINCH],
-                               n->_epochs[AM_EV_PINCH], scaleQ8, q4(loc.x), q4(loc.y), phase, 0);
+                               am_ios_host_view_epoch(_alienHost), scaleQ8, q4(loc.x), q4(loc.y), phase, 0);
   [self dispatchCommittedEffects];
 }
 - (void)gesturePan:(UIPanGestureRecognizer *)g {
@@ -1933,7 +1933,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   int16_t vx = (int16_t)llround(MIN(32767.0, MAX(-32767.0, vel.x)));
   int16_t vy = (int16_t)llround(MIN(32767.0, MAX(-32767.0, vel.y)));
   (void)am_ios_host_send_pan(_alienHost, n.nodeId, n->_handlers[AM_EV_PAN],
-                             n->_epochs[AM_EV_PAN], q4(tr.x), q4(tr.y), vx, vy, phase, 0);
+                             am_ios_host_view_epoch(_alienHost), q4(tr.x), q4(tr.y), vx, vy, phase, 0);
   [self dispatchCommittedEffects];
 }
 - (void)viewDidLoad {
@@ -1955,7 +1955,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   AMUIKitNode *n = nodeForView(self, g.view);
   if (!n || n.longPressGesture != g || !n->_handlers[AM_EV_LONG_PRESS]) return;
   (void)am_ios_host_send_long_press(_alienHost, n.nodeId, n->_handlers[AM_EV_LONG_PRESS],
-                                    n->_epochs[AM_EV_LONG_PRESS], 0);
+                                    am_ios_host_view_epoch(_alienHost), 0);
   [self dispatchCommittedEffects];
 }
 - (void)gestureSwipe:(UISwipeGestureRecognizer *)g {
@@ -1967,7 +1967,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   else if (g.direction == UISwipeGestureRecognizerDirectionUp) { dir = 3; dx = 0; dy = -1024; }
   else if (g.direction == UISwipeGestureRecognizerDirectionDown) { dir = 4; dx = 0; dy = 1024; }
   (void)am_ios_host_send_swipe(_alienHost, n.nodeId, n->_handlers[AM_EV_SWIPE],
-                               n->_epochs[AM_EV_SWIPE], dx, dir, dy, 120, 0);
+                               am_ios_host_view_epoch(_alienHost), dx, dir, dy, 120, 0);
   [self dispatchCommittedEffects];
 }
 - (void)refreshTriggered:(UIRefreshControl *)rc {
@@ -1977,7 +1977,7 @@ AMUIKitOps am_uikit_host_ops(void) {
     return;
   }
   (void)am_ios_host_send_refresh(_alienHost, n.nodeId, n->_handlers[AM_EV_REFRESH],
-                                 n->_epochs[AM_EV_REFRESH], 1024, 0);
+                                 am_ios_host_view_epoch(_alienHost), 1024, 0);
   [self dispatchCommittedEffects];
 }
 - (void)keyboardWillChangeFrame:(NSNotification *)note {
@@ -2044,16 +2044,20 @@ AMUIKitOps am_uikit_host_ops(void) {
 - (void)buttonTap:(UIButton *)b {
   NSCAssert([NSThread isMainThread], @"Alien tap off main thread");
   AMUIKitNode *n = nodeForView(self, b);
-  if (n)
-    am_ios_host_send_tap(_alienHost, n.nodeId, n->_handlers[AM_EV_TAP],
-                         n->_epochs[AM_EV_TAP], 0);
+  if (n) {
+    (void)am_ios_host_send_tap(_alienHost, n.nodeId, n->_handlers[AM_EV_TAP],
+                               am_ios_host_view_epoch(_alienHost), 0);
+    [self dispatchCommittedEffects];
+  }
 }
 - (void)gestureTap:(UITapGestureRecognizer *)g {
   NSCAssert([NSThread isMainThread], @"Alien tap off main thread");
   AMUIKitNode *n = nodeForView(self, g.view);
-  if (n && n.tapGesture == g && n->_handlers[AM_EV_TAP])
-    am_ios_host_send_tap(_alienHost, n.nodeId, n->_handlers[AM_EV_TAP],
-                         n->_epochs[AM_EV_TAP], 0);
+  if (n && n.tapGesture == g && n->_handlers[AM_EV_TAP]) {
+    (void)am_ios_host_send_tap(_alienHost, n.nodeId, n->_handlers[AM_EV_TAP],
+                               am_ios_host_view_epoch(_alienHost), 0);
+    [self dispatchCommittedEffects];
+  }
 }
 - (void)toggleChanged:(UISwitch *)s {
   NSCAssert([NSThread isMainThread], @"Alien toggle off main thread");
@@ -2064,7 +2068,7 @@ AMUIKitOps am_uikit_host_ops(void) {
     return;
   if (n->_handlers[AM_EV_TOGGLE])
     (void)am_ios_host_send_toggle(_alienHost, n.nodeId, n->_handlers[AM_EV_TOGGLE],
-                                  n->_epochs[AM_EV_TOGGLE], s.on, 0);
+                                  am_ios_host_view_epoch(_alienHost), s.on, 0);
   /* The model may decline the toggle without emitting a property patch. */
   if (N(self, n.nodeId) == n && s.on != n.committedChecked) {
     _suppressCallbacks = YES;
@@ -2097,7 +2101,7 @@ AMUIKitOps am_uikit_host_ops(void) {
     n.localEditRev = rev;
     rc = am_ios_host_send_text_change(
         _alienHost, n.nodeId, n->_handlers[AM_EV_TEXT_CHANGE],
-        n->_epochs[AM_EV_TEXT_CHANGE], rev, d.bytes, (uint16_t)d.length, 0);
+        am_ios_host_view_epoch(_alienHost), rev, d.bytes, (uint16_t)d.length, 0);
   }
   if (N(self, n.nodeId) != n)
     return; /* The edit remounted the field, or Pass 2 reset the host. */
@@ -2179,8 +2183,10 @@ AMUIKitOps am_uikit_host_ops(void) {
   uint32_t depth = sender.resultingDepth;
   if (depth < _modalScreenIds.count &&
       _modalScreenIds[depth].unsignedIntValue == sender.screenId &&
-      [sender isDescendantOfView:_modalViews[depth]])
-    (void)am_ios_host_send_dismiss_modal(_alienHost, sender.viewEpoch, depth, 0);
+      [sender isDescendantOfView:_modalViews[depth]]) {
+    (void)am_ios_host_send_dismiss_modal(_alienHost, am_ios_host_view_epoch(_alienHost), depth, 0);
+    [self dispatchCommittedEffects];
+  }
 }
 - (void)dealloc {
   [NSNotificationCenter.defaultCenter removeObserver:self];

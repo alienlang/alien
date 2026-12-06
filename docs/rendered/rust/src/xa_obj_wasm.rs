@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -750,21 +750,75 @@ pub fn xa_obj_wasm_pp_inc(m: Val, k: Val) -> Val {
     map_put(m, k, (if c.is_none() { 1 } else { al_wrap((c + 1)) }))
 }
 
-/// Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body.
-pub fn xa_obj_wasm_pp_scan(xs: Val, gets: Val, ntbr: Val, last: Val) -> Val {
+/// Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
+pub fn xa_obj_wasm_pp_scan(xs: Val, gets: Val, writes: Val, ntbr: Val, last: Val) -> Val {
     if xs.is_none() {
-        vec![gets, ntbr, last]
+        vec![gets, writes, ntbr, last]
     } else if pairp(head(xs)) {
         if al_eq(head(head(xs)), sym("tbr")) {
-            xa_obj_wasm_pp_scan(tail(xs), gets, al_wrap((ntbr + 1)), -1)
+            xa_obj_wasm_pp_scan(tail(xs), gets, writes, al_wrap((ntbr + 1)), -1)
         } else {
             panic!("{}", concat("xa-obj-wasm: unexpected body placeholder ", head(xs).to_string()));
         }
+    } else if ((head(xs) >= 32) && (head(xs) <= 34)) {
+        let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        if (head(xs) == 32) {
+            xa_obj_wasm_pp_scan(tail(r), xa_obj_wasm_pp_inc(gets, head(r)), writes, ntbr, 32)
+        } else {
+            xa_obj_wasm_pp_scan(tail(r), gets, xa_obj_wasm_pp_inc(writes, head(r)), ntbr, head(xs))
+        }
+    } else {
+        xa_obj_wasm_pp_scan(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), gets, writes, ntbr, head(xs))
+    }
+}
+
+/// End of a straight-line region. Trap placeholders only side-exit; they cannot enter another region in this body.
+pub fn xa_obj_wasm_pp_copy_barrier_p(op: Val) -> Val {
+    ((op == 0) || (((op >= 2) && (op <= 15)) || ((op == 18) || ((op == 19) || (op == 25)))))
+}
+
+/// Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+pub fn xa_obj_wasm_pp_copy_dst(xs: Val) -> Val {
+    if (pairp(xs) && (!pairp(head(xs))) && (head(xs) == 33)) {
+        xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+    } else {
+        None
+    }
+}
+
+/// Find single-read, single-write copies whose use is in the same region and sees the original source version.
+/// A write token changes even for a GC reload. This deliberately does not coalesce overlapping copy chains.
+pub fn xa_obj_wasm_pp_copies(xs: Val, np: Val, gets: Val, writes: Val, versions: Val, pending: Val, copies: Val) -> Val {
+    if xs.is_none() {
+        copies
+    } else if pairp(head(xs)) {
+        xa_obj_wasm_pp_copies(tail(xs), np, gets, writes, versions, pending, copies)
     } else if (head(xs) == 32) {
         let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-        xa_obj_wasm_pp_scan(tail(r), xa_obj_wasm_pp_inc(gets, head(r)), ntbr, 32)
+        let v = head(r);
+        let p = pending.get(v);
+        let dst = (if p.is_none() { xa_obj_wasm_pp_copy_dst(tail(r)) } else { None });
+        if ((!p.is_none()) && al_eq(tail(p), versions.get(head(p)))) {
+            xa_obj_wasm_pp_copies(tail(r), np, gets, writes, versions, pending, map_put(copies, v, head(p)))
+        } else if ((!dst.is_none()) &&
+            (head(dst) >= np) &&
+            (!(v == head(dst))) &&
+            al_eq(gets.get(head(dst)), 1) &&
+            al_eq(writes.get(head(dst)), 1)) {
+            xa_obj_wasm_pp_copies(tail(dst), np, gets, writes, xa_obj_wasm_pp_inc(versions, head(dst)), map_put(pending, head(dst), cons(v, versions.get(v))), copies)
+        } else {
+            xa_obj_wasm_pp_copies(tail(r), np, gets, writes, versions, pending, copies)
+        }
+    } else if ((head(xs) == 33) || (head(xs) == 34)) {
+        let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        xa_obj_wasm_pp_copies(tail(r), np, gets, writes, xa_obj_wasm_pp_inc(versions, head(r)), pending, copies)
     } else {
-        xa_obj_wasm_pp_scan(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), gets, ntbr, head(xs))
+        let rest = head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None));
+        if al_truthy(&(xa_obj_wasm_pp_copy_barrier_p(head(xs)))) {
+            xa_obj_wasm_pp_copies(rest, np, gets, writes, HashMap::new(), HashMap::new(), copies)
+        } else {
+            xa_obj_wasm_pp_copies(rest, np, gets, writes, versions, pending, copies)
+        }
     }
 }
 
@@ -830,55 +884,64 @@ pub fn xa_obj_wasm_pp_inv_cmp_hi(op: Val) -> Val {
     al_wrap((base + (if (k == 0) { 2 } else { (if (k == 1) { 3 } else { (if (k == 2) { 0 } else { 1 }) }) })))
 }
 
-/// Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
-/// pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
-/// cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
-pub fn xa_obj_wasm_pp_rw(xs: Val, gets: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
+/// Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+pub fn xa_obj_wasm_pp_rw(xs: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(xa_obj_wasm_pp_flush(pend, acc), cs)
     } else if pairp(head(xs)) {
-        xa_obj_wasm_pp_rw(tail(xs), gets, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
+        xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
     } else {
         let op = head(xs);
-        if ((op == 32) || (op == 33)) {
+        if (op == 32) {
             let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-            let v = head(r);
-            if (op == 33) {
-                xa_obj_wasm_pp_rw(tail(r), gets, d, w, v, (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, xa_obj_wasm_pp_flush(pend, acc))
-            } else if (!(v == pend)) {
-                xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
-            } else if (gets.get(v) == 1) {
-                xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, lc, cs, acc)
+            let dst = xa_obj_wasm_pp_copy_dst(tail(r));
+            let src = tail(lp).get(head(r));
+            if ((!dst.is_none()) && al_eq(tail(lp).get(head(dst)), head(r))) {
+                xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
             } else {
-                xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
+                xa_obj_wasm_pp_rw_get(tail(r), (if src.is_none() { head(r) } else { src }), lp, d, w, pend, lc, cs, acc)
             }
+        } else if (op == 33) {
+            let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+            xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, xa_obj_wasm_pp_flush(pend, acc))
         } else if (op == 34) {
             let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-            xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
+            xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
         } else if ((op == 69) && al_truthy(&(lc)) && (pend < 0)) {
-            xa_obj_wasm_pp_rw(tail(xs), gets, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+            xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
         } else {
-            xa_obj_wasm_pp_rw_op(op, tail(xs), gets, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+            xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
         }
     }
 }
 
+/// Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+pub fn xa_obj_wasm_pp_rw_get(xs: Val, v: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
+    if (!(v == pend)) {
+        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
+    } else if al_eq(head(lp).get(v), 1) {
+        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, lc, cs, acc)
+    } else {
+        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
+    }
+}
+
 /// Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
-pub fn xa_obj_wasm_pp_rw_op(op: Val, xs: Val, gets: Val, d: Val, w: Val, cs: Val, acc: Val) -> Val {
+pub fn xa_obj_wasm_pp_rw_op(op: Val, xs: Val, lp: Val, d: Val, w: Val, cs: Val, acc: Val) -> Val {
     if ((op == 12) || (op == 13)) {
         let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
-        xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
     } else if (op == 14) {
         let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
         let b = xa_obj_wasm_pp_brt(tail(r), al_wrap((head(r) + 1)), d, w, xa_obj_wasm_uleb(head(r), cons(op, acc)));
-        xa_obj_wasm_pp_rw(head(b), gets, d, w, -1, None, cs, tail(b))
+        xa_obj_wasm_pp_rw(head(b), lp, d, w, -1, None, cs, tail(b))
     } else if ((op == 16) || (op == 18) || (op == 210)) {
         let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
-        xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cons(head(r), cs), cons(vec![sym("call"), op, head(r)], acc))
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cons(head(r), cs), cons(vec![sym("call"), op, head(r)], acc))
     } else {
         let r = xa_obj_wasm_pp_copy_imm(op, xs, cons(op, acc));
         let d2 = (if (((op >= 2) && (op <= 4)) || (op == 6)) { al_wrap((d + 1)) } else { (if (op == 11) { al_wrap((d - 1)) } else { d }) });
-        xa_obj_wasm_pp_rw(head(r), gets, d2, w, -1, (xa_obj_wasm_pp_inv_cmp(op) >= 0), cs, tail(r))
+        xa_obj_wasm_pp_rw(head(r), lp, d2, w, -1, (xa_obj_wasm_pp_inv_cmp(op) >= 0), cs, tail(r))
     }
 }
 
@@ -898,23 +961,28 @@ pub fn xa_obj_wasm_pp_noreturn_p(op: Val) -> Val {
 /// unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
 /// reachable gets an inner result block plus `return` inside the trap block.
 pub fn xa_obj_wasm_pp_body(body: Val, np: Val, locals: Val, rv: Val, trap_fn: Val) -> Val {
-    let r = xa_obj_wasm_pp_body_rw(body, rv, trap_fn);
+    let r = xa_obj_wasm_pp_body_rw(body, np, locals, rv, trap_fn);
     let lr = xa_obj_wasm_pp_relocal(head(r), np, locals);
     vec![head(r), tail(r), head(lr), tail(lr)]
 }
 
 /// Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
-pub fn xa_obj_wasm_pp_body_rw(body: Val, rv: Val, trap_fn: Val) -> Val {
-    let sc = xa_obj_wasm_pp_scan(body, HashMap::new(), 0, -1);
-    let ntbr = nth(1, sc);
-    let w = (if (ntbr == 0) { 0 } else { (if al_truthy(&(xa_obj_wasm_pp_noreturn_p(nth(2, sc)))) { 1 } else { 2 }) });
+pub fn xa_obj_wasm_pp_body_rw(body: Val, np: Val, locals: Val, rv: Val, trap_fn: Val) -> Val {
+    let sc = xa_obj_wasm_pp_scan(body, HashMap::new(), HashMap::new(), 0, -1);
+    let copies = if locals.is_none() {
+        HashMap::new()
+    } else {
+        xa_obj_wasm_pp_copies(body, np, nth(0, sc), nth(1, sc), HashMap::new(), HashMap::new(), HashMap::new())
+    };
+    let ntbr = nth(2, sc);
+    let w = (if (ntbr == 0) { 0 } else { (if al_truthy(&(xa_obj_wasm_pp_noreturn_p(nth(3, sc)))) { 1 } else { 2 }) });
     let mv_chk = if ((w == 2) && (!rv.is_none()) && (!tail(rv).is_none())) {
         panic!("{}", "wasm-pp: multi-value return unsupported in trap wrapper")
     } else {
         true
     };
     let pre = (if (w == 0) { None } else { (if (w == 1) { xa_obj_wasm_block(64, None) } else { xa_obj_wasm_block((if rv.is_none() { 64 } else { head(rv) }), xa_obj_wasm_block(64, None)) }) });
-    let r = xa_obj_wasm_pp_rw(body, nth(0, sc), 0, w, -1, None, None, pre);
+    let r = xa_obj_wasm_pp_rw(body, cons(nth(0, sc), copies), 0, w, -1, None, None, pre);
     if (w == 0) {
         r
     } else {
@@ -1161,12 +1229,42 @@ pub fn xa_obj_wasm_pp_selftest() -> Val {
     ], None)
 }
 
+/// Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices.
+pub fn xa_obj_wasm_pp_copy_test(body: Val) -> Val {
+    let r = xa_obj_wasm_pp_body_rw(body, 1, vec![126, 126], None, 7);
+    xa_obj_wasm_pp_fix(head(r), xa_obj_wasm_pp_imp_map(0, 16, HashMap::new()), HashMap::new(), None)
+}
+
+/// Pin the single-use optimization and its guards against changed sources, branch joins, GC reloads and chains.
+pub fn xa_obj_wasm_pp_copy_selftest() -> Val {
+    let modified = vec![32, 0, 33, 1, 66, 5, 34, 0, 26, 32, 1, 26];
+    let branch = vec![32, 0, 33, 1, 65, 1, 4, 64, 66, 5, 33, 0, 11, 32, 1, 26];
+    let reload = vec![32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 33, 1, 32, 1, 26];
+    let twice = vec![32, 0, 33, 1, 1, 32, 1, 32, 1, 124, 26];
+    xa_obj_wasm_pp_check(vec![
+        vec!["copy-single", xa_obj_wasm_pp_copy_test(vec![32, 0, 33, 1, 1, 32, 1, 26]), vec![1, 32, 0, 26]],
+        vec!["copy-tee-modified", xa_obj_wasm_pp_copy_test(modified), modified],
+        vec!["copy-branch-boundary", xa_obj_wasm_pp_copy_test(branch), branch],
+        vec![
+            "copy-gc-reload",
+            xa_obj_wasm_pp_copy_test(reload),
+            vec![32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 26]
+        ],
+        vec!["copy-two-reads", xa_obj_wasm_pp_copy_test(twice), twice],
+        vec![
+            "copy-chain",
+            xa_obj_wasm_pp_copy_test(vec![32, 0, 33, 1, 1, 32, 1, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]),
+            vec![1, 32, 0, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]
+        ]
+    ], None)
+}
+
 /// CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 // !caps: !io
 pub fn xa_obj_wasm_pp_selftest_cli() -> Val {
-    let bad = xa_obj_wasm_pp_selftest();
+    let bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest());
     if bad.is_none() {
-        print("[PASS] wasm body post-pass self-test (12 cases)");
+        print("[PASS] wasm body post-pass self-test (18 cases)");
         0
     } else {
         panic!("{}", concat("wasm body post-pass self-test failed: ", format_sexp(bad)));

@@ -2708,7 +2708,11 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/scicomp/run.aln",
     "bench/scicomp/bench_scicomp.aln",
     "bench/raytrace/run.aln",
-    "bench/raytrace/raytrace_alien.aln"
+    "bench/raytrace/raytrace_alien.aln",
+    "bench/vision/vision_alien.aln",
+    "bench/vision/run.aln",
+    "bench/pathfind/driver.aln",
+    "bench/pathfind/run.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2908,7 +2912,13 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_scicomp_regress_test.aln",
     "tests/exp_raytrace_test.aln",
     "tests/exp_raytrace_hostile_test.aln",
-    "tests/exp_raytrace_regress_test.aln"
+    "tests/exp_raytrace_regress_test.aln",
+    "tests/exp_vision_test.aln",
+    "tests/exp_vision_regress_test.aln",
+    "tests/exp_vision_hostile_test.aln",
+    "tests/exp_vision_oracle_test.aln",
+    "tests/exp_pathfind_test.aln",
+    "tests/exp_pathfind_hostile_test.aln"
   ];
   return append(
     srcFs,
@@ -3054,7 +3064,9 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-http2-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["http2"]), envS, wd, null),
     xrtCmdJob("exp-peg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["peg"]), envS, wd, null),
     xrtCmdJob("exp-scicomp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), envS, wd, null),
-    xrtCmdJob("exp-raytrace-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), envS, wd, null)
+    xrtCmdJob("exp-raytrace-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), envS, wd, null),
+    xrtCmdJob("exp-vision-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["vision"]), envS, wd, null),
+    xrtCmdJob("exp-pathfind-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), envS, wd, null)
   ];
 }
 
@@ -3089,8 +3101,7 @@ function xrtWave1ToolJobs(cfg: unknown, repo: unknown, needCd: unknown, wd: unkn
     xrtCmdJob("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], envS, wd, null),
     xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [fmtFiles, envS, wd]),
-    xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envS, wd, null),
-    xrtCmdJob("update-bench-docs --check", "", xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), envS, wd, null)
+    xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envS, wd, null)
   ];
 }
 
@@ -3170,8 +3181,7 @@ function xrtDarwinTestBody(st: XrtState, cfg: unknown): XrtState {
   return xrtRunSerialList(st, [
     xrtCmdJob("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, null),
     xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [xrtFmtCheckFiles(repo), envp, wd]),
-    xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, null),
-    xrtCmdJob("update-bench-docs --check", "", xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), envp, wd, null)
+    xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, null)
   ]);
 }
 

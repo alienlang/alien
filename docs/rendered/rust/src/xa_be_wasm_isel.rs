@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2402,24 +2402,54 @@ pub fn xa_be_wasm_pro(fx: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Assign block-parameter locals from jump arguments (stack-based parallel copy) and branch to the target.
-pub fn xa_be_wasm_edge(bref: Val, bi: Val, d: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    let name = xa_air_v_op_arg1(bref);
-    let eargs = xa_air_v_op_arg2(bref);
-    let j = fx.get("bidx").get(name);
+/// Index of an edge target in the emitted block order.
+pub fn xa_be_wasm_edge_idx(bref: Val, fx: Val) -> Val {
+    fx.get("bidx").get(xa_air_v_op_arg1(bref))
+}
+
+/// Number of structured labels already closed upon entering b.
+pub fn xa_be_wasm_label_level(fx: Val, b: Val) -> Val {
+    fx.get("label-levels").get(b)
+}
+
+/// Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+pub fn xa_be_wasm_fwd_depth(bi: Val, j: Val, d: Val, fx: Val) -> Val {
+    let level = xa_be_wasm_label_level(fx, j);
+    if (level <= xa_be_wasm_label_level(fx, al_wrap((j - 1)))) {
+        panic!("{}", "xa-be-wasm: missing forward branch label");
+    } else {
+        al_wrap((al_wrap((al_wrap((level - xa_be_wasm_label_level(fx, bi))) - 1)) + d))
+    }
+}
+
+/// Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+pub fn xa_be_wasm_edge_copy(bref: Val, j: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let params = fx.get("bparams").get(j);
-    let r = xa_be_wasm_edge_push(eargs, params, fx, mc, acc);
-    let a1 = xa_be_wasm_edge_pop(reverse(params), fx, head(r));
-    let nb = fx.get("nb");
+    let r = xa_be_wasm_edge_push(xa_air_v_op_arg2(bref), params, fx, mc, acc);
+    cons(xa_be_wasm_edge_pop(reverse(params), fx, head(r)), tail(r))
+}
+
+/// Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
+pub fn xa_be_wasm_edge(bref: Val, bi: Val, d: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let j = xa_be_wasm_edge_idx(bref, fx);
+    let r = xa_be_wasm_edge_copy(bref, j, fx, mc, acc);
+    let a1 = head(r);
     cons(
-        (if ((j == al_wrap((bi + 1))) && (d == 0)) { a1 } else { (if (j > bi) { xa_obj_wasm_br(al_wrap((al_wrap((al_wrap((j - bi)) - 1)) + d)), a1) } else { {
-            let __th_1 = a1;
-            let __th_2 = xa_obj_wasm_i32_const(j, __th_1);
-            let __th_3 = xa_obj_wasm_local_set(fx.get("tpc"), __th_2);
-            xa_obj_wasm_br(al_wrap((al_wrap((al_wrap((nb - 1)) - bi)) + d)), __th_3)
-        } }) }),
+        (if ((j == al_wrap((bi + 1))) && (d == 0)) { a1 } else { (if (j > bi) { xa_obj_wasm_br(xa_be_wasm_fwd_depth(bi, j, d, fx), a1) } else { xa_be_wasm_back_edge(bi, j, d, fx, a1) }) }),
         tail(r)
     )
+}
+
+/// Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+pub fn xa_be_wasm_back_edge(bi: Val, j: Val, d: Val, fx: Val, acc: Val) -> Val {
+    let route = fx.get("dispatch");
+    let a1 = if route.is_none() {
+        acc
+    } else {
+        xa_obj_wasm_local_set(fx.get("tpc"), xa_obj_wasm_i32_const(route.get(j), acc))
+    };
+    let depth = al_wrap((fx.get("nlabels") - xa_be_wasm_label_level(fx, bi)));
+    xa_obj_wasm_br(al_wrap((depth + d)), a1)
 }
 
 /// Push edge arguments converted to the target parameters' valtypes.
@@ -2443,25 +2473,56 @@ pub fn xa_be_wasm_edge_pop(rparams: Val, fx: Val, acc: Val) -> Val {
     }
 }
 
-/// Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+/// A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
 pub fn xa_be_wasm_brif_p(bref: Val, bi: Val, fx: Val) -> Val {
-    (xa_air_v_op_arg2(bref).is_none() && (fx.get("bidx").get(xa_air_v_op_arg1(bref)) > bi))
+    (xa_air_v_op_arg2(bref).is_none() && (xa_be_wasm_edge_idx(bref, fx) > al_wrap((bi + 1))))
 }
 
-/// Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+/// Emit `br_if` to the compact label of a forward no-argument edge.
 pub fn xa_be_wasm_brif(bref: Val, bi: Val, d: Val, fx: Val, acc: Val) -> Val {
-    xa_obj_wasm_br_if(
-        al_wrap((al_wrap((al_wrap((fx.get("bidx").get(xa_air_v_op_arg1(bref)) - bi)) - 1)) + d)),
-        acc
-    )
+    xa_obj_wasm_br_if(xa_be_wasm_fwd_depth(bi, xa_be_wasm_edge_idx(bref, fx), d, fx), acc)
 }
 
-/// Is a block ref a no-argument fallthrough to the next block?
+/// An edge to the next emitted block can fall through after assigning its arguments.
 pub fn xa_be_wasm_fall_p(bref: Val, bi: Val, fx: Val) -> Val {
-    (
-        xa_air_v_op_arg2(bref).is_none() &&
-        (fx.get("bidx").get(xa_air_v_op_arg1(bref)) == al_wrap((bi + 1)))
-    )
+    (xa_be_wasm_edge_idx(bref, fx) == al_wrap((bi + 1)))
+}
+
+/// Emit a conditional arm, treating the immediate successor as fallthrough out of the `if`.
+pub fn xa_be_wasm_br_arm(bref: Val, bi: Val, d: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_fall_p(bref, bi, fx))) {
+        xa_be_wasm_edge_copy(bref, al_wrap((bi + 1)), fx, mc, acc)
+    } else {
+        xa_be_wasm_edge(bref, bi, d, fx, mc, acc)
+    }
+}
+
+/// Emit a top-level conditional terminator, keeping each parallel copy inside its own arm when necessary.
+pub fn xa_be_wasm_emit_br(args: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r0 = xa_be_wasm_op(nth(0, args), 127, None, fx, mc, acc);
+    let bt = nth(1, args);
+    let bf = nth(2, args);
+    let tf = xa_be_wasm_fall_p(bt, bi, fx);
+    let ff = xa_be_wasm_fall_p(bf, bi, fx);
+    if al_truthy(&(xa_be_wasm_brif_p(bt, bi, fx))) {
+        xa_be_wasm_edge(bf, bi, 0, fx, tail(r0), xa_be_wasm_brif(bt, bi, 0, fx, head(r0)))
+    } else if al_truthy(&(xa_be_wasm_brif_p(bf, bi, fx))) {
+        xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, cons(69, head(r0))))
+    } else if (al_truthy(&(ff)) && xa_air_v_op_arg2(bf).is_none()) {
+        let r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
+        cons(xa_obj_wasm_end(head(r1)), tail(r1))
+    } else if (al_truthy(&(tf)) && xa_air_v_op_arg2(bt).is_none()) {
+        let r1 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, cons(69, head(r0))));
+        cons(xa_obj_wasm_end(head(r1)), tail(r1))
+    } else {
+        let r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
+        let r2 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r1), xa_obj_wasm_else(head(r1)));
+        let a1 = xa_obj_wasm_end(head(r2));
+        cons(
+            (if (al_truthy(&(tf)) || al_truthy(&(ff))) { a1 } else { xa_obj_wasm_unreachable(a1) }),
+            tail(r2)
+        )
+    }
 }
 
 /// Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
@@ -2595,37 +2656,16 @@ pub fn xa_be_wasm_trap_fn(kind: Val) -> Val {
     xa_be_a64_trap_label(kind)
 }
 
-/// Lower a block terminator at extra structured-nesting depth d.
-pub fn xa_be_wasm_lower_term(tm: Val, bi: Val, d: Val, fx: Val, mc: Val, acc: Val) -> Val {
+/// Lower a block's terminator at the outer level of its structured body.
+pub fn xa_be_wasm_lower_term(tm: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let op = xa_air_term_op(tm).to_string();
     let args = xa_air_term_args(tm);
     if (op == "jump") {
-        xa_be_wasm_edge(head(args), bi, d, fx, mc, acc)
+        xa_be_wasm_edge(head(args), bi, 0, fx, mc, acc)
     } else if (op == "br") {
-        let r0 = xa_be_wasm_op(nth(0, args), 127, None, fx, mc, acc);
-        let bt = nth(1, args);
-        let bf = nth(2, args);
-        if ((d == 0) &&
-            al_truthy(&(xa_be_wasm_fall_p(bt, bi, fx))) &&
-            al_truthy(&(xa_be_wasm_brif_p(bf, bi, fx)))) {
-            cons(xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))), tail(r0))
-        } else if al_truthy(&(xa_be_wasm_brif_p(bt, bi, fx))) {
-            xa_be_wasm_edge(bf, bi, d, fx, tail(r0), xa_be_wasm_brif(bt, bi, d, fx, head(r0)))
-        } else if al_truthy(&(xa_be_wasm_brif_p(bf, bi, fx))) {
-            xa_be_wasm_edge(bt, bi, d, fx, tail(r0), xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))))
-        } else if ((d == 0) && al_truthy(&(xa_be_wasm_fall_p(bf, bi, fx)))) {
-            let r1 = xa_be_wasm_edge(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
-            cons(xa_obj_wasm_end(head(r1)), tail(r1))
-        } else if ((d == 0) && al_truthy(&(xa_be_wasm_fall_p(bt, bi, fx)))) {
-            let r1 = xa_be_wasm_edge(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, cons(69, head(r0))));
-            cons(xa_obj_wasm_end(head(r1)), tail(r1))
-        } else {
-            let r1 = xa_be_wasm_edge(bt, bi, al_wrap((d + 1)), fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
-            let r2 = xa_be_wasm_edge(bf, bi, al_wrap((d + 1)), fx, tail(r1), xa_obj_wasm_else(head(r1)));
-            cons(xa_obj_wasm_unreachable(xa_obj_wasm_end(head(r2))), tail(r2))
-        }
+        xa_be_wasm_emit_br(args, bi, fx, mc, acc)
     } else if (op == "switch") {
-        xa_be_wasm_emit_switch(args, bi, d, fx, mc, acc)
+        xa_be_wasm_emit_switch(args, bi, 0, fx, mc, acc)
     } else if (op == "ret") {
         xa_be_wasm_emit_ret(args, fx, mc, acc)
     } else if ((op == "tailcall") || (op == "tailcall.u")) {
@@ -3067,34 +3107,64 @@ pub fn xa_be_wasm_scan_insts(insts: Val, i: Val, n: Val, mc: Val, s: Val, r: Val
     }
 }
 
-/// Does any block have a backward (or self) edge in block order?
-pub fn xa_be_wasm_has_back_p(infos: Val, i: Val, n: Val) -> Val {
-    if (i >= n) {
-        None
-    } else if al_truthy(&(xa_be_wasm_any_le(nth(0, infos.get(i)), i))) {
-        true
-    } else {
-        xa_be_wasm_has_back_p(infos, al_wrap((i + 1)), n)
-    }
-}
-
-/// Is any element <= i?
-pub fn xa_be_wasm_any_le(xs: Val, i: Val) -> Val {
-    if xs.is_none() {
-        None
-    } else if (head(xs) <= i) {
-        true
-    } else {
-        xa_be_wasm_any_le(tail(xs), i)
-    }
-}
-
 /// Map block index -> parameter names (entry block uses its own parameter names, aliased to function params).
 pub fn xa_be_wasm_bparams(blks: Val, i: Val, n: Val, m: Val) -> Val {
     if (i >= n) {
         m
     } else {
         xa_be_wasm_bparams(blks, al_wrap((i + 1)), n, map_put(m, i, xa_be_wasm_param_names(xa_air_blk_params(xa_air_v_blk_at(blks, i)), None)))
+    }
+}
+
+/// Mark forward targets that need a label and backward targets that need a dispatcher case, excluding entry.
+pub fn xa_be_wasm_label_targets(succs: Val, i: Val, min_j: Val, marks: Val, back: Val) -> Val {
+    if succs.is_none() {
+        cons(marks, back)
+    } else {
+        let j = head(succs);
+        if (j <= i) {
+            xa_be_wasm_label_targets(tail(succs), i, min_j, (if (j == 0) { marks } else { map_put(marks, j, true) }), map_put(back, j, true))
+        } else if (j >= min_j) {
+            xa_be_wasm_label_targets(tail(succs), i, min_j, map_put(marks, j, true), back)
+        } else {
+            xa_be_wasm_label_targets(tail(succs), i, min_j, marks, back)
+        }
+    }
+}
+
+/// Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm.
+pub fn xa_be_wasm_label_marks(blks: Val, infos: Val, i: Val, n: Val, layout: Val) -> Val {
+    if (i >= n) {
+        layout
+    } else {
+        let tm = xa_air_blk_term(xa_air_v_blk_at(blks, i));
+        let min_j = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "switch")) {
+            al_wrap((i + 1))
+        } else {
+            al_wrap((i + 2))
+        };
+        xa_be_wasm_label_marks(blks, infos, al_wrap((i + 1)), n, xa_be_wasm_label_targets(nth(0, infos.get(i)), i, min_j, head(layout), tail(layout)))
+    }
+}
+
+/// Map each block to the prefix count of used labels through its entry.
+pub fn xa_be_wasm_label_levels(marks: Val, i: Val, n: Val, level: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let level1 = (if marks.get(i).is_none() { level } else { al_wrap((level + 1)) });
+        xa_be_wasm_label_levels(marks, al_wrap((i + 1)), n, level1, map_put(acc, i, level1))
+    }
+}
+
+/// Assign compact PCs to actual backward targets. The extra innermost block gives entry label depth 0.
+pub fn xa_be_wasm_dispatch_plan(back: Val, levels: Val, i: Val, n: Val, pc: Val, routes: Val, depths: Val) -> Val {
+    if (i >= n) {
+        cons(routes, reverse(depths))
+    } else if ((i == 0) || (!back.get(i).is_none())) {
+        xa_be_wasm_dispatch_plan(back, levels, al_wrap((i + 1)), n, al_wrap((pc + 1)), map_put(routes, i, pc), cons(levels.get(i), depths))
+    } else {
+        xa_be_wasm_dispatch_plan(back, levels, al_wrap((i + 1)), n, pc, routes, depths)
     }
 }
 
@@ -3111,6 +3181,15 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let next = nth(2, al);
     let cfg = xa_be_wasm_cfg_info(blks, valtbl);
     let infos = nth(2, cfg);
+    let layout = xa_be_wasm_label_marks(blks, infos, 0, nb, cons(HashMap::new(), HashMap::new()));
+    let levels = xa_be_wasm_label_levels(head(layout), 0, nb, 0, HashMap::new());
+    let back = tail(layout);
+    let entry_only = al_eq(back.len(), (if back.get(0).is_none() { 0 } else { 1 }));
+    let dispatch = if al_truthy(&(entry_only)) {
+        None
+    } else {
+        xa_be_wasm_dispatch_plan(back, levels, 0, nb, 0, HashMap::new(), None)
+    };
     let livein = xa_be_wasm_live_fix(infos, HashMap::new(), nb);
     let across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, valtbl, mc.get("nogc"), HashMap::new());
     let sl = xa_be_wasm_assign_slots(map_keys(across), across, HashMap::new(), 0);
@@ -3161,12 +3240,16 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let __th_29 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_28);
     let __th_30 = xa_be_wasm_mput("bparams", xa_be_wasm_bparams(blks, 0, nb, HashMap::new()), __th_29);
     let __th_31 = xa_be_wasm_mput("nb", nb, __th_30);
-    let __th_32 = xa_be_wasm_mput("back", xa_be_wasm_has_back_p(infos, 0, nb), __th_31);
-    let __th_33 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(rets), __th_32);
-    let __th_34 = xa_be_wasm_mput("rets", rets, __th_33);
-    let __th_35 = xa_be_wasm_mput("dm", dm, __th_34);
-    let __th_36 = xa_be_wasm_mput("flm", flm, __th_35);
-    xa_be_wasm_mput("rt-p", rt_p, __th_36)
+    let __th_32 = xa_be_wasm_mput("back", (back.len() > 0), __th_31);
+    let __th_33 = xa_be_wasm_mput("dispatch", head(dispatch), __th_32);
+    let __th_34 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_33);
+    let __th_35 = xa_be_wasm_mput("label-levels", levels, __th_34);
+    let __th_36 = xa_be_wasm_mput("nlabels", head(layout).len(), __th_35);
+    let __th_37 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(rets), __th_36);
+    let __th_38 = xa_be_wasm_mput("rets", rets, __th_37);
+    let __th_39 = xa_be_wasm_mput("dm", dm, __th_38);
+    let __th_40 = xa_be_wasm_mput("flm", flm, __th_39);
+    xa_be_wasm_mput("rt-p", rt_p, __th_40)
 }
 
 /// Emit one block's instructions and terminator.
@@ -3177,7 +3260,7 @@ pub fn xa_be_wasm_emit_blk(b: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Val {
     if tm.is_none() {
         cons(xa_obj_wasm_unreachable(head(r)), tail(r))
     } else {
-        xa_be_wasm_lower_term(tm, bi, 0, fx, tail(r), head(r))
+        xa_be_wasm_lower_term(tm, bi, fx, tail(r), head(r))
     }
 }
 
@@ -3191,13 +3274,17 @@ pub fn xa_be_wasm_emit_insts(insts: Val, i: Val, n: Val, bi: Val, fx: Val, mc: V
     }
 }
 
-/// Emit all blocks in order, closing one structured block label after each.
+/// Emit all blocks in order, closing a Wasm label only when the next block has one.
 pub fn xa_be_wasm_emit_blks(blks: Val, i: Val, n: Val, fx: Val, mc: Val, acc: Val) -> Val {
     if (i >= n) {
         cons(acc, mc)
     } else {
         let r = xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, i), i, fx, mc, acc);
-        let a1 = (if (i < al_wrap((n - 1))) { xa_obj_wasm_end(head(r)) } else { head(r) });
+        let close = (
+            (i < al_wrap((n - 1))) &&
+            (xa_be_wasm_label_level(fx, i) < xa_be_wasm_label_level(fx, al_wrap((i + 1))))
+        );
+        let a1 = (if al_truthy(&(close)) { xa_obj_wasm_end(head(r)) } else { head(r) });
         xa_be_wasm_emit_blks(blks, al_wrap((i + 1)), n, fx, tail(r), a1)
     }
 }
@@ -3208,15 +3295,6 @@ pub fn xa_be_wasm_open_blocks(k: Val, acc: Val) -> Val {
         acc
     } else {
         xa_be_wasm_open_blocks(al_wrap((k - 1)), xa_obj_wasm_block(64, acc))
-    }
-}
-
-/// Ascending list 0..n-1.
-pub fn xa_be_wasm_iota(n: Val, acc: Val) -> Val {
-    if (n <= 0) {
-        acc
-    } else {
-        xa_be_wasm_iota(al_wrap((n - 1)), cons(al_wrap((n - 1)), acc))
     }
 }
 
@@ -3252,31 +3330,29 @@ pub fn xa_be_wasm_alloc_pro(nm: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
+/// Enter the loop's first block or the block selected by a previously taken backward edge.
+pub fn xa_be_wasm_emit_dispatch(fx: Val, acc: Val) -> Val {
+    let depths = fx.get("dispatch-depths");
+    if depths.is_none() {
+        acc
+    } else {
+        let __th_1 = acc;
+        let __th_2 = xa_obj_wasm_block(64, __th_1);
+        let __th_3 = xa_obj_wasm_local_get(fx.get("tpc"), __th_2);
+        let __th_4 = xa_obj_wasm_br_table(depths, 0, __th_3);
+        xa_obj_wasm_end(__th_4)
+    }
+}
+
 /// Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
 pub fn xa_be_wasm_emit_body(fn_: Val, fx: Val, mc: Val) -> Val {
     let blks = xa_air_fn_blocks(fn_);
-    let nb = fx.get("nb");
     let a0 = xa_be_wasm_pro(fx, mc, xa_be_wasm_alloc_pro(xa_air_fn_name(fn_), mc, None));
     let back = fx.get("back");
-    if (nb == 1) {
-        let r = xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, 0), 0, fx, mc, a0);
-        cons(xa_obj_wasm_unreachable(head(r)), tail(r))
-    } else if al_truthy(&(back)) {
-        let a1 = {
-            let __th_1 = a0;
-            let __th_2 = xa_obj_wasm_loop(64, __th_1);
-            let __th_3 = xa_be_wasm_open_blocks(nb, __th_2);
-            let __th_4 = xa_obj_wasm_local_get(fx.get("tpc"), __th_3);
-            let __th_5 = xa_obj_wasm_br_table(xa_be_wasm_iota(nb, None), 0, __th_4);
-            xa_obj_wasm_end(__th_5)
-        };
-        let r = xa_be_wasm_emit_blks(blks, 0, nb, fx, mc, a1);
-        cons(xa_obj_wasm_unreachable(xa_obj_wasm_end(head(r))), tail(r))
-    } else {
-        let a1 = xa_be_wasm_open_blocks(al_wrap((nb - 1)), a0);
-        let r = xa_be_wasm_emit_blks(blks, 0, nb, fx, mc, a1);
-        cons(xa_obj_wasm_unreachable(head(r)), tail(r))
-    }
+    let a1 = xa_be_wasm_open_blocks(fx.get("nlabels"), (if al_truthy(&(back)) { xa_obj_wasm_loop(64, a0) } else { a0 }));
+    let r = xa_be_wasm_emit_blks(blks, 0, fx.get("nb"), fx, mc, xa_be_wasm_emit_dispatch(fx, a1));
+    let a2 = (if al_truthy(&(back)) { xa_obj_wasm_end(head(r)) } else { head(r) });
+    cons(xa_obj_wasm_unreachable(a2), tail(r))
 }
 
 /// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.

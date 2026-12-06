@@ -91,49 +91,317 @@
       ((eq (dbt/coldef-type (car cs)) 'bytes) t)
       (t (has-bytes-col-p (cdr cs)))))
 
-  ;; Project a native schema before importing all rows or just the RETURNING rows.
-  (def- project-schema ((sdb sql/SqlDb) (sc dbt/TableSchema)) -> (res/Result sql/SqlDb dbt/DbErr)
-    (if (has-bytes-col-p (dbt/tableschema-cols sc))
-           (res/Err (dbt/DbErrUnsupported "M0 sql_compat does not support raw bytes columns"))
-           (let ((sc-compat (dbt/make-tableschema (dbt/tableschema-id sc) (dbt/tableschema-name sc)
-                                                  (dbt/tableschema-version sc) (dbt/tableschema-pk-col sc)
-                                                  (strip-checks-loop (dbt/tableschema-cols sc) nil)
-                                                  (dbt/tableschema-indexes sc) (dbt/tableschema-sync-mode sc))))
-             (match (sr/db-render-ddl (sr/DialectSqlite) sc-compat)
-               ((res/Err e) (res/Err e))
-               ((res/Ok ddl)
-                (match (sql/sql-exec sdb ddl)
-                  ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                  ((res/Ok run) (res/Ok (sql/sqlrun-db run)))))))))
+  ;; Map a native AlienDB column type symbol to its SQLite/exp.sql DDL type keyword.
+  (def- col-sql-type ((ty sym)) -> str
+    (cond ((eq ty 'i64) "INTEGER") ((eq ty 'f64) "REAL") ((eq ty 'bool) "INTEGER") (t "TEXT")))
 
-  ;; Check the row bound before allocating a whole snapshot projection or importing rows.
-  (def- project-table ((sdb sql/SqlDb) (snap st/DbSnap) (tid i64)) -> (res/Result sql/SqlDb dbt/DbErr)
-    (let* ((td (get (st/dbsnap-tables snap) tid)) (sc (st/tabledata-schema td)) (name (dbt/tableschema-name sc)))
+  ;; Render one column DDL line with optional DEFAULT literal for exp.sql projection.
+  (def- render-proj-cols ((pk str) (cols (list dbt/ColDef)) (dflts (map str str)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
+    (if (null cols)
+      (res/Ok (reverse acc))
+      (let* ((c (car cols))
+             (cn (dbt/coldef-name c))
+             (clow (string-downcase cn)))
+        (match (sr/sql-quote-ident cn)
+          ((res/Err e) (res/Err e))
+          ((res/Ok qn)
+            (let* ((base
+                     (cat qn
+                       " "
+                       (col-sql-type (dbt/coldef-type c))
+                       (cond
+                         ((equal cn pk) " PRIMARY KEY")
+                         ((dbt/coldef-nullable c) "")
+                         (t " NOT NULL"))))
+                   (dv (get dflts clow))
+                   (line (if (null dv) base (cat base " DEFAULT " dv))))
+              (render-proj-cols pk (cdr cols) dflts (cons line acc))))))))
+
+  ;; Project a native schema with optional ALTER TABLE column DEFAULTs into exp.sql.
+  (def- project-schema-dflts ((sdb sql/SqlDb) (sc dbt/TableSchema) (dflts (map str str)))
+      -> (res/Result sql/SqlDb dbt/DbErr)
+    (cond
+      ((has-bytes-col-p (dbt/tableschema-cols sc))
+       (res/Err (dbt/DbErrUnsupported "M0 sql_compat does not support raw bytes columns")))
+      ((fx= (len dflts) 0)
+       (let ((sc-compat (dbt/make-tableschema (dbt/tableschema-id sc) (dbt/tableschema-name sc)
+                                              (dbt/tableschema-version sc) (dbt/tableschema-pk-col sc)
+                                              (strip-checks-loop (dbt/tableschema-cols sc) nil)
+                                              (dbt/tableschema-indexes sc) (dbt/tableschema-sync-mode sc))))
+         (match (sr/db-render-ddl (sr/DialectSqlite) sc-compat)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ddl)
+            (match (sql/sql-exec sdb ddl)
+              ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+              ((res/Ok run) (res/Ok (sql/sqlrun-db run))))))))
+      (t
+       (match (sr/sql-quote-ident (dbt/tableschema-name sc))
+         ((res/Err e) (res/Err e))
+         ((res/Ok qtn)
+          (match (render-proj-cols (dbt/tableschema-pk-col sc) (dbt/tableschema-cols sc) dflts nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok clines)
+             (let ((ddl (cat "CREATE TABLE " qtn " (\n" (string-join clines ",\n") "\n);")))
+               (match (sql/sql-exec sdb ddl)
+                 ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                 ((res/Ok run) (res/Ok (sql/sqlrun-db run))))))))))))
+
+  ;; Project a native schema without extra column defaults.
+  (def- project-schema ((sdb sql/SqlDb) (sc dbt/TableSchema)) -> (res/Result sql/SqlDb dbt/DbErr)
+    (project-schema-dflts sdb sc (map)))
+
+  ;; True when logical table tlow has an "alter" shadow redirect or "view" entry in __aliendb_w7_catalog.
+  (def- w7-table-redirected-p ((snap st/DbSnap) (tlow str)) -> bool
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) nil (w7-redir-loop (st/db-snap-all-rows snap cid) tlow))))
+
+  ;; Scan catalog rows for an "alter" or "view" entry matching tlow.
+  (def- w7-redir-loop ((rows (list dbt/DbRow)) (tlow str)) -> bool
+    (if (null rows) nil
+      (let ((hit
+              (match (dbt/dbrow-vals (car rows))
+                ((vec _ (dbt/DbText k) (dbt/DbText n) _ _)
+                 (and (or (equal k "alter") (equal k "view")) (equal (string-downcase n) tlow)))
+                (_ nil))))
+        (or hit (w7-redir-loop (cdr rows) tlow)))))
+
+  ;; Collect col-lower -> default-literal map for logical table tlow from __aliendb_w7_catalog.
+  (def- w7-col-defaults ((snap st/DbSnap) (tlow str)) -> (map str str)
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) (map) (w7-dflts-loop (st/db-snap-all-rows snap cid) tlow (cat tlow ".") (map)))))
+
+  ;; Fold "default" catalog rows for table tlow into col-lower -> sql-literal.
+  (def- w7-dflts-loop ((rows (list dbt/DbRow)) (tlow str) (pfx str) (acc (map str str))) -> (map str str)
+    (if (null rows) acc
+      (w7-dflts-loop (cdr rows) tlow pfx
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) (dbt/DbText tbl) (dbt/DbText spc))
+           (if (and (equal k "default") (equal (string-downcase tbl) tlow) (string-eq-at n 0 pfx))
+             (put acc (sub n (len pfx) (len n)) spc)
+             acc))
+          (_ acc)))))
+
+  ;; Build lowercase logical-table -> physical-table map from __aliendb_w7_catalog "alter" entries (O(1) empty when absent).
+  (def- w7-alter-map ((snap st/DbSnap)) -> (map str str)
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) (map) (w7-alter-loop (st/db-snap-all-rows snap cid) (map)))))
+
+  ;; Fold "alter" rows in __aliendb_w7_catalog into logical-lower -> physical-name.
+  (def- w7-alter-loop ((rows (list dbt/DbRow)) (acc (map str str))) -> (map str str)
+    (if (null rows) acc
+      (w7-alter-loop (cdr rows)
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+           (if (equal k "alter") (put acc (string-downcase n) spc) acc))
+          (_ acc)))))
+
+  ;; Collect (view-name-lower . select-sql) pairs from __aliendb_w7_catalog in creation order (O(1) nil when absent).
+  (def- w7-views ((snap st/DbSnap)) -> (list (pair str str))
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) nil (w7-views-loop (st/db-snap-all-rows snap cid) nil))))
+
+  ;; Fold "view" rows in __aliendb_w7_catalog into (name . select-sql) pairs.
+  (def- w7-views-loop ((rows (list dbt/DbRow)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null rows) (reverse acc)
+      (w7-views-loop (cdr rows)
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+           (if (equal k "view") (cons (cons (string-downcase n) spc) acc) acc))
+          (_ acc)))))
+
+  ;; Collect all views transitively referenced by idents (in catalog order), skipping any shadowed CTE names.
+  (def- needed-views ((vs (list (pair str str))) (idents (map str bool)) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (let ((added (needed-views-pass vs idents acc nil)))
+      (if (not (cdr added)) (reverse acc)
+        (needed-views vs (car added) (needed-views-keep vs (car added) nil)))))
+
+  ;; One pass adding referenced views' identifiers into idents, returning (idents2 . changed?).
+  (def- needed-views-pass ((vs (list (pair str str))) (idents (map str bool)) (acc (list (pair str str)))
+                           (changed bool)) -> (pair (map str bool) bool)
+    (if (null vs) (cons idents changed)
+      (let* ((v (car vs)) (vn (car v)))
+        (if (and (has idents vn) (not (view-in-p vn acc)))
+          (let ((sub-ids (referenced-names (cdr v))))
+            (needed-views-pass (cdr vs) (if (null sub-ids) idents (merge-name-sets idents (map-keys sub-ids)))
+                               (cons v acc) t))
+          (needed-views-pass (cdr vs) idents acc changed)))))
+
+  ;; True when view name vn is already in acc.
+  (def- view-in-p ((vn str) (acc (list (pair str str)))) -> bool
+    (and (not (null acc)) (or (equal (car (car acc)) vn) (view-in-p vn (cdr acc)))))
+
+  ;; Merge keys ks into m.
+  (def- merge-name-sets ((m (map str bool)) (ks (list str))) -> (map str bool)
+    (if (null ks) m (merge-name-sets (put m (car ks) t) (cdr ks))))
+
+  ;; Keep views in catalog order whose names are in idents.
+  (def- needed-views-keep ((vs (list (pair str str))) (idents (map str bool)) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (if (null vs) acc
+      (needed-views-keep (cdr vs) idents (if (has idents (car (car vs))) (cons (car vs) acc) acc))))
+
+  ;; Format a list of (name . select-sql) views as CTE definitions "v1 AS (...), v2 AS (...)".
+  (def- format-view-ctes ((vs (list (pair str str))) (acc (list str))) -> str
+    (if (null vs) (string-join (reverse acc) ", ")
+      (let* ((v (car vs))
+             (qn (match (sr/sql-quote-ident (car v)) ((res/Ok q) q) (_ (car v)))))
+        (format-view-ctes (cdr vs) (cons (cat qn " AS (" (cdr v) ")") acc)))))
+
+  ;; Skip a parenthesized token group starting at '(' at index i; returns index after ')' or len ts.
+  (def- skip-paren-toks ((ts (vec sl/Tok)) (i i64) (depth i64)) -> i64
+    (if (fx>= i (len ts)) (len ts)
+      (let ((k (sl/tok-kind (at ts i))) (tx (sl/tok-text (at ts i))))
+        (cond
+          ((and (fx= k 5) (equal tx "(")) (skip-paren-toks ts (fx+ i 1) (fx+ depth 1)))
+          ((and (fx= k 5) (equal tx ")")) (if (fx<= depth 1) (fx+ i 1) (skip-paren-toks ts (fx+ i 1) (fx- depth 1))))
+          (t (skip-paren-toks ts (fx+ i 1) depth))))))
+
+  ;; Extract lowercase CTE names defined by a query's own WITH [RECURSIVE] clause.
+  (def- extract-query-ctes ((ts (vec sl/Tok)) (i i64) (acc (map str bool))) -> (map str bool)
+    (if (fx>= i (len ts)) acc
+      (let ((k (sl/tok-kind (at ts i))) (tx (sl/tok-text (at ts i))))
+        (if (not (or (fx= k 1) (fx= k 2))) acc
+          (let* ((acc2 (put acc (string-downcase tx) t))
+                 (j0 (fx+ i 1))
+                 (j1 (if (and (fx< j0 (len ts)) (fx= (sl/tok-kind (at ts j0)) 5) (equal (sl/tok-text (at ts j0)) "("))
+                       (skip-paren-toks ts j0 0) j0))
+                 (j2 (if (and (fx< j1 (len ts)) (fx= (sl/tok-kind (at ts j1)) 1)
+                              (equal (string-downcase (sl/tok-text (at ts j1))) "as"))
+                       (fx+ j1 1) -1))
+                 (j3 (cond
+                       ((fx< j2 0) -1)
+                       ((and (fx< j2 (len ts)) (fx= (sl/tok-kind (at ts j2)) 1)
+                             (equal (string-downcase (sl/tok-text (at ts j2))) "materialized"))
+                        (fx+ j2 1))
+                       ((and (fx< (fx+ j2 1) (len ts)) (fx= (sl/tok-kind (at ts j2)) 1)
+                             (equal (string-downcase (sl/tok-text (at ts j2))) "not")
+                             (equal (string-downcase (sl/tok-text (at ts (fx+ j2 1)))) "materialized"))
+                        (fx+ j2 2))
+                       (t j2))))
+            (if (or (fx< j3 0) (fx>= j3 (len ts))
+                    (not (and (fx= (sl/tok-kind (at ts j3)) 5) (equal (sl/tok-text (at ts j3)) "("))))
+              acc2
+              (let ((after (skip-paren-toks ts j3 0)))
+                (if (and (fx< after (len ts)) (fx= (sl/tok-kind (at ts after)) 5) (equal (sl/tok-text (at ts after)) ","))
+                  (extract-query-ctes ts (fx+ after 1) acc2)
+                  acc2))))))))
+
+  ;; Filter out catalog views shadowed by the query's own WITH CTE names.
+  (def- drop-shadowed-views ((vs (list (pair str str))) (qctes (map str bool)) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (if (null vs) (reverse acc)
+      (drop-shadowed-views (cdr vs) qctes (if (has qctes (car (car vs))) acc (cons (car vs) acc)))))
+
+  ;; True when every view dependency of v (other than itself) inside need-set is already in emitted.
+  (def- view-deps-ready-p ((vn str) (refs (list str)) (need-set (map str bool)) (emitted (map str bool))) -> bool
+    (cond
+      ((null refs) t)
+      ((and (has need-set (car refs)) (not (equal (car refs) vn)) (not (has emitted (car refs)))) nil)
+      (t (view-deps-ready-p vn (cdr refs) need-set emitted))))
+
+  ;; One pass of topological sort: emit views whose dependencies are satisfied, deferring the rest.
+  (def- topo-views-pass ((rem (list (pair str str))) (need-set (map str bool)) (emitted (map str bool))
+                         (out (list (pair str str))) (defer (list (pair str str))))
+      -> (tuple (list (pair str str)) (list (pair str str)) (map str bool))
+    (if (null rem) (vec out (reverse defer) emitted)
+      (let* ((v (car rem)) (vn (car v)) (rset (referenced-names (cdr v)))
+             (rks (if (null rset) nil (map-keys rset))))
+        (if (view-deps-ready-p vn rks need-set emitted)
+          (topo-views-pass (cdr rem) need-set (put emitted vn t) (cons v out) defer)
+          (topo-views-pass (cdr rem) need-set emitted out (cons v defer))))))
+
+  ;; Topologically order views so referenced views always precede views that depend on them.
+  (def- topo-sort-views ((rem (list (pair str str))) (need-set (map str bool)) (emitted (map str bool))
+                         (out (list (pair str str))) (fuel i64)) -> (list (pair str str))
+    (if (or (null rem) (fx<= fuel 0))
+      (append (reverse out) rem)
+      (let* ((step (topo-views-pass rem need-set emitted out nil))
+             (out2 (at step 0)) (rem2 (at step 1)) (em2 (at step 2)))
+        (if (fx= (len rem2) (len rem))
+          (append (reverse out2) rem2)
+          (topo-sort-views rem2 need-set em2 out2 (fx- fuel 1))))))
+
+  ;; Build a name set from a list of (name . sql) views.
+  (def- view-name-set ((vs (list (pair str str))) (acc (map str bool))) -> (map str bool)
+    (if (null vs) acc (view-name-set (cdr vs) (put acc (car (car vs)) t))))
+
+  ;; Expand catalog views referenced by query-sql as topologically ordered prepended CTEs, respecting CTE shadowing.
+  (def- expand-views-sql ((snap st/DbSnap) (sql str)) -> str
+    (let ((vs0 (w7-views snap)))
+      (if (null vs0) sql
+        (let* ((tok-r (lex-safe sql))
+               (qctes (match tok-r
+                        ((res/Ok ts)
+                         (if (and (fx> (len ts) 0) (fx= (sl/tok-kind (at ts 0)) 1)
+                                  (equal (string-downcase (sl/tok-text (at ts 0))) "with"))
+                           (let ((rec (and (fx> (len ts) 1) (fx= (sl/tok-kind (at ts 1)) 1)
+                                           (equal (string-downcase (sl/tok-text (at ts 1))) "recursive"))))
+                             (extract-query-ctes ts (if rec 2 1) (map)))
+                           (map)))
+                        (_ (map))))
+               (vs (if (fx= (len qctes) 0) vs0 (drop-shadowed-views vs0 qctes nil)))
+               (idents (if (null vs) nil (referenced-names sql))))
+          (if (null idents) sql
+            (let ((need0 (needed-views vs idents nil)))
+              (if (null need0) sql
+                (let* ((need (topo-sort-views need0 (view-name-set need0 (map)) (map) nil (len need0)))
+                       (ctes (format-view-ctes need nil)))
+                  (match tok-r
+                    ((res/Ok ts)
+                     (if (and (fx> (len ts) 0) (fx= (sl/tok-kind (at ts 0)) 1)
+                              (equal (string-downcase (sl/tok-text (at ts 0))) "with"))
+                       (let* ((rec (and (fx> (len ts) 1) (fx= (sl/tok-kind (at ts 1)) 1)
+                                        (equal (string-downcase (sl/tok-text (at ts 1))) "recursive")))
+                              (pos (sl/tok-end (at ts (if rec 1 0)))))
+                         (cat (sub sql 0 pos) " " ctes ", " (sub sql pos (len sql))))
+                       (cat "WITH " ctes " " sql)))
+                    (_ (cat "WITH " ctes " " sql)))))))))))
+
+  ;; Check the row bound before allocating a whole snapshot projection or importing rows (honoring ALTER TABLE & DEFAULTs).
+  (def- project-table ((sdb sql/SqlDb) (snap st/DbSnap) (tid i64) (amap (map str str))) -> (res/Result sql/SqlDb dbt/DbErr)
+    (let* ((td (get (st/dbsnap-tables snap) tid)) (sc0 (st/tabledata-schema td)) (name (dbt/tableschema-name sc0))
+           (low (string-downcase name))
+           (alt (get amap low))
+           (ptd (if (null alt) td (match (st/db-table-by-name snap alt) ((res/Ok t2) t2) (_ td))))
+           (ptid (dbt/tableschema-id (st/tabledata-schema ptd)))
+           (psc (st/tabledata-schema ptd))
+           (dflts (if (null alt) (map) (w7-col-defaults snap low)))
+           (sc (if (null alt) sc0
+                 (dbt/make-tableschema ptid name (dbt/tableschema-version psc) (dbt/tableschema-pk-col psc)
+                                       (dbt/tableschema-cols psc) (dbt/tableschema-indexes psc)
+                                       (dbt/tableschema-sync-mode psc)))))
       (cond
         ((se/sql-hidden-table-p name) (res/Ok sdb))
-        ((fx> (st/db-snap-count snap tid) 10000) (res/Err (dbt/DbErrRange "SQL scan exceeds 10000 rows")))
+        ((fx> (st/db-snap-count snap ptid) 10000) (res/Err (dbt/DbErrRange "SQL scan exceeds 10000 rows")))
         (t
-         (match (project-schema sdb sc)
+         (match (project-schema-dflts sdb sc dflts)
            ((res/Err e) (res/Err e))
            ((res/Ok sdb2)
-            (match (sql/sql-bulk-insert sdb2 name (rows-to-sqlvecs (st/db-snap-all-rows snap tid) nil))
+            (match (sql/sql-bulk-insert sdb2 name (rows-to-sqlvecs (st/db-snap-all-rows snap ptid) nil))
               ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
               ((res/Ok sdb3) (res/Ok sdb3)))))))))
 
   ;; Project all tables in DbSnap into a bounded pure exp.sql database.
-  (def- project-snap-loop ((sdb sql/SqlDb) (snap st/DbSnap) (tids (list i64)) (budget i64))
+  (def- project-snap-loop ((sdb sql/SqlDb) (snap st/DbSnap) (tids (list i64)) (budget i64) (amap (map str str)))
       -> (res/Result sql/SqlDb dbt/DbErr)
     (if (null tids) (res/Ok sdb)
-      (let* ((tid (car tids)) (sc (st/tabledata-schema (get (st/dbsnap-tables snap) tid)))
-             (width (len (dbt/tableschema-cols sc))) (rows (st/db-snap-count snap tid)))
+      (let* ((tid (car tids)) (sc0 (st/tabledata-schema (get (st/dbsnap-tables snap) tid)))
+             (name (dbt/tableschema-name sc0))
+             (alt (get amap (string-downcase name)))
+             (ptd (if (null alt) (get (st/dbsnap-tables snap) tid)
+                    (match (st/db-table-by-name snap alt) ((res/Ok t2) t2) (_ (get (st/dbsnap-tables snap) tid)))))
+             (psc (st/tabledata-schema ptd))
+             (ptid (dbt/tableschema-id psc))
+             (width (len (dbt/tableschema-cols psc))) (rows (st/db-snap-count snap ptid)))
         (cond
-          ((se/sql-hidden-table-p (dbt/tableschema-name sc)) (project-snap-loop sdb snap (cdr tids) budget))
+          ((se/sql-hidden-table-p name) (project-snap-loop sdb snap (cdr tids) budget amap))
           ((or (fx> width 2000) (fx> rows 10000) (fx> (fx* width (fx+ rows 1)) budget))
            (res/Err (dbt/DbErrRange "SQL projection exceeds row or cell limit")))
           (t
-           (match (project-table sdb snap tid)
+           (match (project-table sdb snap tid amap)
              ((res/Err e) (res/Err e))
-             ((res/Ok sdb2) (project-snap-loop sdb2 snap (cdr tids) (fx- budget (fx* width (fx+ rows 1)))))))))))
+             ((res/Ok sdb2) (project-snap-loop sdb2 snap (cdr tids) (fx- budget (fx* width (fx+ rows 1))) amap))))))))
 
   ;; Convert one SQL result row (vec SqlValue) to (list DbVal).
   (def- convert-row-loop ((svs (vec sql/SqlValue)) (i i64) (n i64) (acc (list dbt/DbVal)))
@@ -268,6 +536,7 @@
                  (opc (fast-op-code t6)))
             (if (and (fx>= opc 0)
                      (equal t7 "?")
+                     (not (w7-table-redirected-p snap (string-downcase t3)))
                      (fx> (len t1) 5)
                      (fx= (at t1 (fx- (len t1) 1)) 41)
                      (equal (string-downcase t0) "select")
@@ -292,9 +561,10 @@
   ;; named in names (lowercase; nil = every table) are projected, so an oversized or unrelated table neither fails
   ;; nor slows a statement that never mentions it.
   (def- project-db ((snap st/DbSnap) (names (? (map str bool)))) -> (res/Result sql/SqlDb dbt/DbErr)
-    (let ((tids (select-tids (st/dbsnap-tables snap) (map-keys (st/dbsnap-tables snap)) names nil)))
+    (let ((tids (select-tids (st/dbsnap-tables snap) (map-keys (st/dbsnap-tables snap)) names nil))
+          (amap (w7-alter-map snap)))
       (if (fx> (length tids) 1024) (res/Err (dbt/DbErrRange "SQL projection exceeds 1024 tables"))
-        (match (project-snap-loop (sql/sql-open-limits 10000 32) snap tids 1000000)
+        (match (project-snap-loop (sql/sql-open-limits 10000 32) snap tids 1000000 amap)
           ((res/Err e) (res/Err e))
           ((res/Ok sdb)
            (match (se/sql-index-ddls-for snap names)
@@ -501,7 +771,7 @@
     (match (se/sqlcommand-stmt cmd)
       ((p/SSelect (p/Query nil (cons (p/Core nil rcols (cons (p/FTable tname nil _) nil)
                                              (cons wexpr nil) nil nil nil) nil) nil nil nil nil))
-       (if (or (se/sql-hidden-table-p tname) (null rcols))
+       (if (or (se/sql-hidden-table-p tname) (null rcols) (w7-table-redirected-p snap (string-downcase tname)))
          nil
          (match (lookup-sql-table snap tname)
            ((res/Err _) nil)
@@ -545,9 +815,8 @@
         fast
         (db-sql-query snap query-sql params))))
 
-  ;; Execute a read-only SQL query, supporting EXPLAIN and direct aggregate/PK fast paths before exp.sql.
-  (def db-sql-query ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
-      -> (res/Result SqlCompatResult dbt/DbErr)
+  ;; Execute a read-only SQL query, supporting EXPLAIN, views, ALTER TABLE, and direct aggregate/PK fast paths.
+  (def db-sql-query ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal))) -> (res/Result SqlCompatResult dbt/DbErr)
     (if (adv/sql-explain-p query-sql)
       (match (adv/sql-exec-explain snap query-sql)
         ((res/Err e) (res/Err e))
@@ -556,15 +825,17 @@
              (fast (if (not (null fast-pk)) fast-pk (try-fast-sum snap query-sql params))))
         (if (not (null fast))
           fast
-          (match (project-db snap (referenced-names query-sql))
-            ((res/Err e) (res/Err e))
-            ((res/Ok sdb)
-             (match (se/sql-normalize query-sql nil)
-               ((res/Err e) (res/Err (dbt/DbErrSql e)))
-               ((res/Ok normalized)
-                (match (sql/sql-exec-params sdb normalized (apply vec (params-to-sql params nil)))
-                  ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                  ((res/Ok run) (run-result run)))))))))))
+          (let ((eff-sql (if (has (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")
+                           (expand-views-sql snap query-sql) query-sql)))
+            (match (project-db snap (referenced-names eff-sql))
+              ((res/Err e) (res/Err e))
+              ((res/Ok sdb)
+               (match (se/sql-normalize eff-sql nil)
+                 ((res/Err e) (res/Err (dbt/DbErrSql e)))
+                 ((res/Ok normalized)
+                  (match (sql/sql-exec-params sdb normalized (apply vec (params-to-sql params nil)))
+                    ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                    ((res/Ok run) (run-result run))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; SQL Write Validation (Column Types & CHECK Refinements)
@@ -1105,7 +1376,7 @@
   ;; Reconcile one table's rows after the statement si (sdb) back into pure DbTxn staging ops; sdb-pre, the projection
   ;; before the statement, is read back (and probed for an UPDATE's matched rows) only when the table holds a
   ;; mistyped stored value.
-  (def- sync-one-table ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (si StmtInfo) (tid i64))
+  (def- sync-one-table ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (si StmtInfo) (tid i64) (sql-name str))
       -> (res/Result st/DbTxn dbt/DbErr)
     (match (st/db-table-by-id (st/dbtxn-staging-snap tx) tid)
       ((res/Err e) (res/Err e))
@@ -1118,7 +1389,7 @@
               (read-back (rows-mistyped-p cols old-rows old-pks)))
          (if (fx< pk-pos 0)
            (res/Err (dbt/DbErrConstraint "table schema missing pk column"))
-           (match (sr/sql-quote-ident (dbt/tableschema-name sc))
+           (match (sr/sql-quote-ident sql-name)
              ((res/Err e) (res/Err e))
              ((res/Ok tq)
               (match (if read-back (select-raw sdb-pre tq) (res/Ok nil))
@@ -1128,7 +1399,7 @@
                    ((res/Err e) (res/Err e))
                    ((res/Ok rows)
                     (let* ((upd (if read-back
-                                  (update-repair sdb-pre si (dbt/tableschema-name sc) (dbt/tableschema-pk-col sc) cols)
+                                  (update-repair sdb-pre si sql-name (dbt/tableschema-pk-col sc) cols)
                                   nil))
                            (ctx (make-syncctx tid pk-pos cols old-rows read-back (img-map-loop pre-rows pk-pos (map))
                                               (if (null upd) nil (car upd)) (if (null upd) (map) (cdr upd)))))
@@ -1136,28 +1407,62 @@
                         ((res/Err e) (res/Err e))
                         ((res/Ok pr) (sync-table-dels (car pr) tid old-pks (cdr pr))))))))))))))))
 
-  ;; Collect only the puts added by this INSERT VALUES statement, in staging scan order.
-  (def- returning-rows ((ops (list st/TxnOp)) (n i64) (acc (list (vec sql/SqlValue))))
-      -> (list (vec sql/SqlValue))
-    (if (or (null ops) (fx<= n 0)) acc
+  ;; Collect puts (INSERT/UPDATE) or pre-delete rows (DELETE) added by this statement for RETURNING, tracking seen PKs.
+  (def- returning-rows-seen ((ops (list st/TxnOp)) (n i64) (pre-snap st/DbSnap) (is-del bool)
+                             (seen (map i64 bool)) (acc (list (vec sql/SqlValue))))
+      -> (pair (list (vec sql/SqlValue)) (map i64 bool))
+    (if (or (null ops) (fx<= n 0)) (cons acc seen)
       (match (car ops)
-        ((st/TxnPut _ _ row)
-         (let ((vs (dbt/dbrow-vals row)))
-           (returning-rows (cdr ops) (fx- n 1) (cons (row-to-sqlvec-loop vs 0 (len vs) nil) acc))))
-        (_ (returning-rows (cdr ops) (fx- n 1) acc)))))
+        ((st/TxnPut _ pk row)
+         (if is-del
+           (returning-rows-seen (cdr ops) (fx- n 1) pre-snap is-del seen acc)
+           (let ((vs (dbt/dbrow-vals row)))
+             (returning-rows-seen (cdr ops) (fx- n 1) pre-snap is-del (put seen pk t)
+                                  (cons (row-to-sqlvec-loop vs 0 (len vs) nil) acc)))))
+        ((st/TxnDel tid pk)
+         (if (not is-del)
+           (returning-rows-seen (cdr ops) (fx- n 1) pre-snap is-del seen acc)
+           (match (st/db-snap-get pre-snap tid pk)
+             ((res/Ok row)
+              (let ((vs (dbt/dbrow-vals row)))
+                (returning-rows-seen (cdr ops) (fx- n 1) pre-snap is-del (put seen pk t)
+                                     (cons (row-to-sqlvec-loop vs 0 (len vs) nil) acc))))
+             ((res/Err _) (returning-rows-seen (cdr ops) (fx- n 1) pre-snap is-del seen acc)))))
+        (_ (returning-rows-seen (cdr ops) (fx- n 1) pre-snap is-del seen acc)))))
 
-  ;; Evaluate RETURNING over just the inserted rows using the usual column binder.
-  (def- insert-result ((tx st/DbTxn) (table st/TableData) (projection str) (changes i64) (pre-ops-len i64))
+  ;; Append unchanged matched UPDATE rows (not in seen-pks) so UPDATE ... RETURNING includes no-op updates.
+  (def- append-unchanged-ret ((snap st/DbSnap) (tid i64) (pks (list i64)) (seen (map i64 bool))
+                              (acc (list (vec sql/SqlValue)))) -> (list (vec sql/SqlValue))
+    (if (null pks) acc
+      (let ((pk (car pks)))
+        (if (has seen pk)
+          (append-unchanged-ret snap tid (cdr pks) seen acc)
+          (match (st/db-snap-get snap tid pk)
+            ((res/Ok row)
+             (let ((vs (dbt/dbrow-vals row)))
+               (append-unchanged-ret snap tid (cdr pks) seen (cons (row-to-sqlvec-loop vs 0 (len vs) nil) acc))))
+            ((res/Err _) (append-unchanged-ret snap tid (cdr pks) seen acc)))))))
+
+  ;; Evaluate RETURNING over just the affected rows (puts + unchanged matched UPDATE rows, or deleted rows for DELETE).
+  (def- insert-result ((tx st/DbTxn) (pre-snap st/DbSnap) (table st/TableData) (sql-name str)
+                       (projection str) (changes i64) (pre-ops-len i64) (is-del bool) (upd-matched (map i64 bool)))
       -> (res/Result SqlCompatResult dbt/DbErr)
-    (let* ((sc (st/tabledata-schema table)) (name (dbt/tableschema-name sc))
-           (new-ops (fx- (len (st/dbtxn-ops tx)) pre-ops-len)))
+    (let* ((sc0 (st/tabledata-schema table))
+           (sc (dbt/make-tableschema (dbt/tableschema-id sc0) sql-name (dbt/tableschema-version sc0)
+                                     (dbt/tableschema-pk-col sc0) (dbt/tableschema-cols sc0)
+                                     (dbt/tableschema-indexes sc0) (dbt/tableschema-sync-mode sc0)))
+           (new-ops (fx- (len (st/dbtxn-ops tx)) pre-ops-len))
+           (rp (returning-rows-seen (st/dbtxn-ops tx) new-ops pre-snap is-del (map) nil))
+           (rrows (if (fx= (len upd-matched) 0) (car rp)
+                    (append-unchanged-ret (st/dbtxn-staging-snap tx) (dbt/tableschema-id sc0)
+                                          (map-keys upd-matched) (cdr rp) (car rp)))))
       (match (project-schema (sql/sql-open-limits 10000 32) sc)
         ((res/Err e) (res/Err e))
         ((res/Ok sdb)
-         (match (sql/sql-bulk-insert sdb name (returning-rows (st/dbtxn-ops tx) new-ops nil))
+         (match (sql/sql-bulk-insert sdb sql-name rrows)
            ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
            ((res/Ok sdb2)
-            (match (sr/sql-quote-ident name)
+            (match (sr/sql-quote-ident sql-name)
               ((res/Err e) (res/Err e))
               ((res/Ok qname)
                (match (sql/sql-exec sdb2 (cat "SELECT " projection " FROM " qname))
@@ -1318,44 +1623,63 @@
 
   ;; Reconcile only the targeted table; every SQL write shares its SI guard with CREATE INDEX. The projection sdb
   ;; before the statement and its StmtInfo let reconciliation keep untouched rows and repair assigned columns.
-  (def- stage-rows ((tx st/DbTxn) (name str) (cmd se/SqlCommand) (params (list dbt/DbVal)))
-      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+  (def- stage-rows ((tx st/DbTxn) (name str) (cmd se/SqlCommand) (params (list dbt/DbVal))) -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
     (let ((snap (st/dbtxn-staging-snap tx))
           (body (se/sqlcommand-body cmd)))
-      (if (se/sql-hidden-table-p name) (res/Err (dbt/DbErrNotFound "table name not found"))
+      (if (se/sql-hidden-table-p name)
+        (res/Err (dbt/DbErrNotFound "table name not found"))
         (match (lookup-sql-table snap name)
           ((res/Err e) (res/Err e))
           ((res/Ok td)
-           (let* ((fast-u (try-fast-pk-update tx td cmd params))
-                  (fast (if (not (null fast-u)) fast-u (try-fast-insert tx td cmd params))))
-             (if (not (null fast))
-               fast
-               (let ((pvec (apply vec (params-to-sql params nil))))
-                 (match (project-db snap (referenced-names body))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok sdb)
-                    (match (sql/sql-exec-params sdb body pvec)
-                      ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                      ((res/Ok run)
-                       (match (sync-one-table (se/sql-guard-write tx name) sdb (sql/sqlrun-db run)
-                                              (run-stmtinfo body pvec run) (dbt/tableschema-id (st/tabledata-schema td)))
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok tx2)
-                          (match (run-result run)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok qr)
-                             (let ((projection (se/sqlcommand-returning cmd)))
-                               (if (equal projection "") (res/Ok (cons tx2 qr))
-                                 (match (insert-result tx2 td projection (sqlcompatresult-changes qr)
-                                                       (len (st/dbtxn-ops tx)))
-                                   ((res/Err e) (res/Err e))
-                                   ((res/Ok r) (res/Ok (cons tx2 r))))))))))))))))))))))
+            (let* ((redir (w7-table-redirected-p snap (string-downcase name)))
+                   (fast-u (if redir nil (try-fast-pk-update tx td cmd params)))
+                   (fast
+                     (cond
+                       ((not (null fast-u)) fast-u)
+                       (redir nil)
+                       (t (try-fast-insert tx td cmd params))))
+                   (is-del (match (se/sqlcommand-stmt cmd) ((p/SDelete _ _ _ _) t) (_ nil)))
+                   (is-upd (match (se/sqlcommand-stmt cmd) ((p/SUpdate _ _ _ _ _ _) t) (_ nil)))
+                   (sql-name (casefold-name (map-keys (st/dbsnap-name-to-id snap)) (string-downcase name))))
+              (if (not (null fast))
+                fast
+                (let ((pvec (apply vec (params-to-sql params nil))))
+                  (match (project-db snap (referenced-names body))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok sdb)
+                     (match (sql/sql-exec-params sdb body pvec)
+                       ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                       ((res/Ok run)
+                        (match (sync-one-table (se/sql-guard-write tx name) sdb (sql/sqlrun-db run)
+                                               (run-stmtinfo body pvec run)
+                                               (dbt/tableschema-id (st/tabledata-schema td)) sql-name)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx2)
+                           (match (run-result run)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok qr)
+                              (let ((projection (se/sqlcommand-returning cmd)))
+                                (if (equal projection "") (res/Ok (cons tx2 qr))
+                                  (let* ((sc (st/tabledata-schema td))
+                                         (um (if is-upd
+                                               (update-repair sdb (run-stmtinfo body pvec run) sql-name
+                                                              (dbt/tableschema-pk-col sc) (dbt/tableschema-cols sc))
+                                               nil)))
+                                    (match (insert-result tx2 snap td sql-name projection (sqlcompatresult-changes qr)
+                                                          (len (st/dbtxn-ops tx)) is-del
+                                                          (if (null um) (map) (cdr um)))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok r) (res/Ok (cons tx2 r)))))))))))))))))))))))
 
-  ;; Preserve the SQLite bridge's case-insensitive lookup for imported native schemas.
+  ;; Preserve the SQLite bridge's case-insensitive lookup for imported native schemas (honoring ALTER TABLE redirection).
   (def- lookup-sql-table ((snap st/DbSnap) (name str)) -> (res/Result st/TableData dbt/DbErr)
-    (let ((names (st/dbsnap-name-to-id snap)))
-      (if (has names name) (st/db-table-by-name snap name)
-        (st/db-table-by-name snap (casefold-name (map-keys names) name)))))
+    (let* ((amap (w7-alter-map snap))
+           (alt (get amap (string-downcase name))))
+      (if (not (null alt))
+        (st/db-table-by-name snap alt)
+        (let ((names (st/dbsnap-name-to-id snap)))
+          (if (has names name) (st/db-table-by-name snap name)
+            (st/db-table-by-name snap (casefold-name (map-keys names) name)))))))
 
   ;; Find the actual catalog spelling without changing the stored schema.
   (def- casefold-name ((names (list str)) (target str)) -> str
@@ -1398,7 +1722,7 @@
       (let* ((tid (car tids)) (snap (st/dbtxn-staging-snap tx))
              (name (dbt/tableschema-name (st/tabledata-schema (get (st/dbsnap-tables snap) tid)))))
         (if (se/sql-hidden-table-p name) (sync-legacy-tables tx sdb-pre sdb si (cdr tids))
-          (match (sync-one-table (se/sql-guard-write tx name) sdb-pre sdb si tid)
+          (match (sync-one-table (se/sql-guard-write tx name) sdb-pre sdb si tid name)
             ((res/Err e) (res/Err e))
             ((res/Ok tx2) (sync-legacy-tables tx2 sdb-pre sdb si (cdr tids))))))))
 

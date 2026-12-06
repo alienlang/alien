@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -652,20 +652,72 @@ def xa_obj_wasm_pp_inc(m, k):
     c = m.get(k)
     return map_put(m, k, (1 if (c is None) else al_wrap((c + 1))))
 
-# Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body.
-def xa_obj_wasm_pp_scan(xs, gets, ntbr, last):
+# Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
+def xa_obj_wasm_pp_scan(xs, gets, writes, ntbr, last):
     if (xs is None):
-        return [gets, ntbr, last]
+        return [gets, writes, ntbr, last]
     elif pairp(head(xs)):
         if al_eq(head(head(xs)), sym("tbr")):
-            return xa_obj_wasm_pp_scan(tail(xs), gets, al_wrap((ntbr + 1)), -1)
+            return xa_obj_wasm_pp_scan(tail(xs), gets, writes, al_wrap((ntbr + 1)), -1)
         else:
             raise RuntimeError(("xa-obj-wasm: unexpected body placeholder " + str(head(xs))))
+    elif ((head(xs) >= 32) and (head(xs) <= 34)):
+        r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        if al_num_eq(head(xs), 32):
+            return xa_obj_wasm_pp_scan(tail(r), xa_obj_wasm_pp_inc(gets, head(r)), writes, ntbr, 32)
+        else:
+            return xa_obj_wasm_pp_scan(tail(r), gets, xa_obj_wasm_pp_inc(writes, head(r)), ntbr, head(xs))
+    else:
+        return xa_obj_wasm_pp_scan(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), gets, writes, ntbr, head(xs))
+
+# End of a straight-line region. Trap placeholders only side-exit; they cannot enter another region in this body.
+def xa_obj_wasm_pp_copy_barrier_p(op):
+    return (
+        al_bool(al_num_eq(op, 0)) or
+        (
+            (al_bool((op >= 2)) and al_bool((op <= 15))) or
+            (al_bool(al_num_eq(op, 18)) or (al_bool(al_num_eq(op, 19)) or al_bool(al_num_eq(op, 25))))
+        )
+    )
+
+# Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+def xa_obj_wasm_pp_copy_dst(xs):
+    if (pairp(xs) and (not pairp(head(xs))) and al_num_eq(head(xs), 33)):
+        return xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+    else:
+        return None
+
+# Find single-read, single-write copies whose use is in the same region and sees the original source version.
+# A write token changes even for a GC reload. This deliberately does not coalesce overlapping copy chains.
+def xa_obj_wasm_pp_copies(xs, np, gets, writes, versions, pending, copies):
+    if (xs is None):
+        return copies
+    elif pairp(head(xs)):
+        return xa_obj_wasm_pp_copies(tail(xs), np, gets, writes, versions, pending, copies)
     elif al_num_eq(head(xs), 32):
         r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-        return xa_obj_wasm_pp_scan(tail(r), xa_obj_wasm_pp_inc(gets, head(r)), ntbr, 32)
+        v = head(r)
+        p = pending.get(v)
+        dst = (xa_obj_wasm_pp_copy_dst(tail(r)) if (p is None) else None)
+        if ((not (p is None)) and al_eq(tail(p), versions.get(head(p)))):
+            return xa_obj_wasm_pp_copies(tail(r), np, gets, writes, versions, pending, map_put(copies, v, head(p)))
+        elif ((not (dst is None)) and
+            (head(dst) >= np) and
+            (not al_num_eq(v, head(dst))) and
+            al_eq(gets.get(head(dst)), 1) and
+            al_eq(writes.get(head(dst)), 1)):
+            return xa_obj_wasm_pp_copies(tail(dst), np, gets, writes, xa_obj_wasm_pp_inc(versions, head(dst)), map_put(pending, head(dst), cons(v, versions.get(v))), copies)
+        else:
+            return xa_obj_wasm_pp_copies(tail(r), np, gets, writes, versions, pending, copies)
+    elif (al_num_eq(head(xs), 33) or al_num_eq(head(xs), 34)):
+        r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        return xa_obj_wasm_pp_copies(tail(r), np, gets, writes, xa_obj_wasm_pp_inc(versions, head(r)), pending, copies)
     else:
-        return xa_obj_wasm_pp_scan(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), gets, ntbr, head(xs))
+        rest = head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None))
+        if al_truthy(xa_obj_wasm_pp_copy_barrier_p(head(xs))):
+            return xa_obj_wasm_pp_copies(rest, np, gets, writes, {}, {}, copies)
+        else:
+            return xa_obj_wasm_pp_copies(rest, np, gets, writes, versions, pending, copies)
 
 # Emit a pending `local.set` (pend >= 0) onto the reversed accumulator.
 def xa_obj_wasm_pp_flush(pend, acc):
@@ -718,51 +770,58 @@ def xa_obj_wasm_pp_inv_cmp_hi(op):
     base = (72 if (op < 80) else 83)
     return al_wrap((base + (2 if al_num_eq(k, 0) else (3 if al_num_eq(k, 1) else (0 if al_num_eq(k, 2) else 1)))))
 
-# Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
-# pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
-# cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
-def xa_obj_wasm_pp_rw(xs, gets, d, w, pend, lc, cs, acc):
+# Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+def xa_obj_wasm_pp_rw(xs, lp, d, w, pend, lc, cs, acc):
     if (xs is None):
         return cons(xa_obj_wasm_pp_flush(pend, acc), cs)
     elif pairp(head(xs)):
-        return xa_obj_wasm_pp_rw(tail(xs), gets, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
+        return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
     else:
         op = head(xs)
-        if (al_num_eq(op, 32) or al_num_eq(op, 33)):
+        if al_num_eq(op, 32):
             r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-            v = head(r)
-            if al_num_eq(op, 33):
-                return xa_obj_wasm_pp_rw(tail(r), gets, d, w, v, (al_bool((pend < 0)) if al_truthy(lc) else None), cs, xa_obj_wasm_pp_flush(pend, acc))
-            elif (not al_num_eq(v, pend)):
-                return xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
-            elif al_num_eq(gets.get(v), 1):
-                return xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, lc, cs, acc)
+            dst = xa_obj_wasm_pp_copy_dst(tail(r))
+            src = tail(lp).get(head(r))
+            if ((not (dst is None)) and al_eq(tail(lp).get(head(dst)), head(r))):
+                return xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
             else:
-                return xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
+                return xa_obj_wasm_pp_rw_get(tail(r), (head(r) if (src is None) else src), lp, d, w, pend, lc, cs, acc)
+        elif al_num_eq(op, 33):
+            r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+            return xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (al_bool((pend < 0)) if al_truthy(lc) else None), cs, xa_obj_wasm_pp_flush(pend, acc))
         elif al_num_eq(op, 34):
             r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-            return xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
+            return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
         elif (al_num_eq(op, 69) and al_truthy(lc) and (pend < 0)):
-            return xa_obj_wasm_pp_rw(tail(xs), gets, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+            return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
         else:
-            return xa_obj_wasm_pp_rw_op(op, tail(xs), gets, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+            return xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+
+# Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+def xa_obj_wasm_pp_rw_get(xs, v, lp, d, w, pend, lc, cs, acc):
+    if (not al_num_eq(v, pend)):
+        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
+    elif al_eq(head(lp).get(v), 1):
+        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, lc, cs, acc)
+    else:
+        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
 
 # Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
-def xa_obj_wasm_pp_rw_op(op, xs, gets, d, w, cs, acc):
+def xa_obj_wasm_pp_rw_op(op, xs, lp, d, w, cs, acc):
     if (al_num_eq(op, 12) or al_num_eq(op, 13)):
         r = xa_obj_wasm_pp_uleb(xs, 0, 1)
-        return xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
     elif al_num_eq(op, 14):
         r = xa_obj_wasm_pp_uleb(xs, 0, 1)
         b = xa_obj_wasm_pp_brt(tail(r), al_wrap((head(r) + 1)), d, w, xa_obj_wasm_uleb(head(r), cons(op, acc)))
-        return xa_obj_wasm_pp_rw(head(b), gets, d, w, -1, None, cs, tail(b))
+        return xa_obj_wasm_pp_rw(head(b), lp, d, w, -1, None, cs, tail(b))
     elif (al_num_eq(op, 16) or al_num_eq(op, 18) or al_num_eq(op, 210)):
         r = xa_obj_wasm_pp_uleb(xs, 0, 1)
-        return xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cons(head(r), cs), cons([sym("call"), op, head(r)], acc))
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cons(head(r), cs), cons([sym("call"), op, head(r)], acc))
     else:
         r = xa_obj_wasm_pp_copy_imm(op, xs, cons(op, acc))
         d2 = (al_wrap((d + 1)) if (((op >= 2) and (op <= 4)) or al_num_eq(op, 6)) else (al_wrap((d - 1)) if al_num_eq(op, 11) else d))
-        return xa_obj_wasm_pp_rw(head(r), gets, d2, w, -1, al_bool((xa_obj_wasm_pp_inv_cmp(op) >= 0)), cs, tail(r))
+        return xa_obj_wasm_pp_rw(head(r), lp, d2, w, -1, al_bool((xa_obj_wasm_pp_inv_cmp(op) >= 0)), cs, tail(r))
 
 # Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
 def xa_obj_wasm_pp_noreturn_p(op):
@@ -788,22 +847,27 @@ def xa_obj_wasm_pp_noreturn_p(op):
 # unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
 # reachable gets an inner result block plus `return` inside the trap block.
 def xa_obj_wasm_pp_body(body, np, locals, rv, trap_fn):
-    r = xa_obj_wasm_pp_body_rw(body, rv, trap_fn)
+    r = xa_obj_wasm_pp_body_rw(body, np, locals, rv, trap_fn)
     lr = xa_obj_wasm_pp_relocal(head(r), np, locals)
     return [head(r), tail(r), head(lr), tail(lr)]
 
 # Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
-def xa_obj_wasm_pp_body_rw(body, rv, trap_fn):
-    sc = xa_obj_wasm_pp_scan(body, {}, 0, -1)
-    ntbr = nth(1, sc)
-    w = (0 if al_num_eq(ntbr, 0) else (1 if al_truthy(xa_obj_wasm_pp_noreturn_p(nth(2, sc))) else 2))
+def xa_obj_wasm_pp_body_rw(body, np, locals, rv, trap_fn):
+    sc = xa_obj_wasm_pp_scan(body, {}, {}, 0, -1)
+    copies = (
+        {}
+        if (locals is None)
+        else xa_obj_wasm_pp_copies(body, np, nth(0, sc), nth(1, sc), {}, {}, {})
+    )
+    ntbr = nth(2, sc)
+    w = (0 if al_num_eq(ntbr, 0) else (1 if al_truthy(xa_obj_wasm_pp_noreturn_p(nth(3, sc))) else 2))
     mv_chk = (
         raise_err("wasm-pp: multi-value return unsupported in trap wrapper")
         if (al_num_eq(w, 2) and (not (rv is None)) and (not (tail(rv) is None)))
         else True
     )
     pre = (None if al_num_eq(w, 0) else (xa_obj_wasm_block(64, None) if al_num_eq(w, 1) else xa_obj_wasm_block((64 if (rv is None) else head(rv)), xa_obj_wasm_block(64, None))))
-    r = xa_obj_wasm_pp_rw(body, nth(0, sc), 0, w, -1, None, None, pre)
+    r = xa_obj_wasm_pp_rw(body, cons(nth(0, sc), copies), 0, w, -1, None, None, pre)
     if al_num_eq(w, 0):
         return r
     else:
@@ -1006,12 +1070,36 @@ def xa_obj_wasm_pp_selftest():
         ]
     ], None)
 
+# Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices.
+def xa_obj_wasm_pp_copy_test(body):
+    r = xa_obj_wasm_pp_body_rw(body, 1, [126, 126], None, 7)
+    return xa_obj_wasm_pp_fix(head(r), xa_obj_wasm_pp_imp_map(0, 16, {}), {}, None)
+
+# Pin the single-use optimization and its guards against changed sources, branch joins, GC reloads and chains.
+def xa_obj_wasm_pp_copy_selftest():
+    modified = [32, 0, 33, 1, 66, 5, 34, 0, 26, 32, 1, 26]
+    branch = [32, 0, 33, 1, 65, 1, 4, 64, 66, 5, 33, 0, 11, 32, 1, 26]
+    reload = [32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 33, 1, 32, 1, 26]
+    twice = [32, 0, 33, 1, 1, 32, 1, 32, 1, 124, 26]
+    return xa_obj_wasm_pp_check([
+        ["copy-single", xa_obj_wasm_pp_copy_test([32, 0, 33, 1, 1, 32, 1, 26]), [1, 32, 0, 26]],
+        ["copy-tee-modified", xa_obj_wasm_pp_copy_test(modified), modified],
+        ["copy-branch-boundary", xa_obj_wasm_pp_copy_test(branch), branch],
+        ["copy-gc-reload", xa_obj_wasm_pp_copy_test(reload), [32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 26]],
+        ["copy-two-reads", xa_obj_wasm_pp_copy_test(twice), twice],
+        [
+            "copy-chain",
+            xa_obj_wasm_pp_copy_test([32, 0, 33, 1, 1, 32, 1, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]),
+            [1, 32, 0, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]
+        ]
+    ], None)
+
 # CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 # !caps: !io
 def xa_obj_wasm_pp_selftest_cli():
-    bad = xa_obj_wasm_pp_selftest()
+    bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest())
     if (bad is None):
-        print("[PASS] wasm body post-pass self-test (12 cases)")
+        print("[PASS] wasm body post-pass self-test (18 cases)")
         return 0
     else:
         raise RuntimeError(("wasm body post-pass self-test failed: " + format_sexp(bad)))
