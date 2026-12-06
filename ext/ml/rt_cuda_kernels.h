@@ -1848,6 +1848,32 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
     "L_E: ret;\n"
     "}\n"
+    ".visible .entry alien_vec_max_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .u64 %rd<16>; .reg .f32 %fa<5>; .reg .f32 %fb<5>; .reg .f32 %fc<5>;\n"
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_out]; ld.param.u64 %rd3, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
+    "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
+    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
+    "  shl.b64 %rd12, %rd11, 4;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.v4.f32 {%fa0, %fa1, %fa2, %fa3}, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.v4.f32 {%fb0, %fb1, %fb2, %fb3}, [%rd14];\n"
+    "  max.NaN.f32 %fc0, %fa0, %fb0; max.NaN.f32 %fc1, %fa1, %fb1;\n"
+    "  max.NaN.f32 %fc2, %fa2, %fb2; max.NaN.f32 %fc3, %fa3, %fb3;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.v4.f32 [%rd15], {%fc0, %fc1, %fc2, %fc3};\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
+    "  shl.b64 %rd12, %rd11, 2;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
+    "  max.NaN.f32 %fc4, %fa4, %fb4;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "L_E: ret;\n"
+    "}\n"
     ".visible .entry alien_vec_bcast_f32(\n"
     "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_out,\n"
     "  .param .u64 p_rows, .param .u64 p_cols,\n"
@@ -1986,6 +2012,7 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
     "L_E: ret;\n"
     "}\n"
+    /* silu(-Inf) is +0 (matching rt_silu_libm_f32), not -Inf * 0 = NaN: every lane selects 0 for an exact -Inf input. */
     ".visible .entry alien_vec_silu_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
     "  .reg .pred %p<6>; .reg .u32 %r<4>; .reg .u64 %rd<15>; .reg .f32 %f<16>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
@@ -2000,15 +2027,19 @@ static const char RT_CUDA_VEC_PTX[] =
     "  abs.f32 %f8, %f0; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
     "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f0, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
     "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f4, %f0, %f10;\n"
+    "  setp.eq.f32 %p3, %f0, 0fFF800000; selp.f32 %f4, 0f00000000, %f4, %p3;\n"
     "  abs.f32 %f8, %f1; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
     "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f1, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
     "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f5, %f1, %f10;\n"
+    "  setp.eq.f32 %p3, %f1, 0fFF800000; selp.f32 %f5, 0f00000000, %f5, %p3;\n"
     "  abs.f32 %f8, %f2; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
     "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f2, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
     "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f6, %f2, %f10;\n"
+    "  setp.eq.f32 %p3, %f2, 0fFF800000; selp.f32 %f6, 0f00000000, %f6, %p3;\n"
     "  abs.f32 %f8, %f3; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
     "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f3, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
     "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f7, %f3, %f10;\n"
+    "  setp.eq.f32 %p3, %f3, 0fFF800000; selp.f32 %f7, 0f00000000, %f7, %p3;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.v4.f32 [%rd13], {%f4, %f5, %f6, %f7};\n"
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
@@ -2018,6 +2049,7 @@ static const char RT_CUDA_VEC_PTX[] =
     "  abs.f32 %f8, %f0; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
     "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f0, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
     "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f4, %f0, %f10;\n"
+    "  setp.eq.f32 %p3, %f0, 0fFF800000; selp.f32 %f4, 0f00000000, %f4, %p3;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f4;\n"
     "L_E: ret;\n"
     "}\n"
@@ -2411,6 +2443,9 @@ static bool rt_cuda_ensure_vec_mod(RtState *st, char *errcode, char *errbuf, siz
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_sub_f32,       mod, "alien_vec_sub_f32") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_mul_f32,       mod, "alien_vec_mul_f32") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_div_f32,       mod, "alien_vec_div_f32") == CUDA_SUCCESS);
+    /* CR3-W2 begin: exact NaN-propagating f32 max (row-max tournaments of legalized serving plans). */
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_max_f32,       mod, "alien_vec_max_f32") == CUDA_SUCCESS);
+    /* CR3-W2 end */
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_bcast_f32,     mod, "alien_vec_bcast_f32") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_exp_f32,       mod, "alien_vec_exp_f32") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_silu_f32,      mod, "alien_vec_silu_f32") == CUDA_SUCCESS);
@@ -2444,6 +2479,9 @@ static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
     else if (strcmp(op, "sub") == 0) fn = st->cu.fn_vec_sub_f32;
     else if (strcmp(op, "mul") == 0) fn = st->cu.fn_vec_mul_f32;
     else if (strcmp(op, "div") == 0) fn = st->cu.fn_vec_div_f32;
+    /* CR3-W2 begin */
+    else if (strcmp(op, "max") == 0) fn = st->cu.fn_vec_max_f32;
+    /* CR3-W2 end */
     else {
         if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA_VEC_BIN op");
