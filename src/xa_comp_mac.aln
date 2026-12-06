@@ -1236,6 +1236,7 @@
               (base (if (> (len s) 1) (string-downcase (sub s 1 (len s))) ""))
               (argc (xa-list-len (cdr typ))))
          (cond
+           ((equal base "record") "map")
            ((equal base "vec")
             (cond
               ((equal argc 1) "vec")
@@ -1279,7 +1280,7 @@
     "str" "string" "sym" "symbol" "slice" "strbuf" "f64-vec" "i64-vec" "f32-vec"
     "i32-vec" "u8-vec" "vec" "vector" "pvec" "map" "pid" "pair" "list" "fn"
     "function" "values" "struct" "data" "type" "module" "import"
-    "?" "tuple" "future" "or"))
+    "?" "tuple" "future" "or" "record"))
 
 ;; True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
 ;; user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out
@@ -1732,6 +1733,11 @@
                 (argc (xa-list-len args))
                 (td (xa-lookup-tdecl-info s stbl isstypes)))
            (cond
+             ((xa-rec-type-p expr)
+              (if (and (not (null intarg)) (xa-rec-unique-p expr))
+                nil
+                (xa-is-type-expr-loop (xa-push-targs-tag (reverse (xa-rec-raw-field-types expr)) t rem)
+                  stbl isstypes tpset allow_alltp strict)))
              ((xa-sym-type-quote-p expr)
               (if (null (xa-sym-quote-expr-name expr))
                 nil
@@ -1862,15 +1868,17 @@
          (xa-norm-type-validate-app expr intarg rem stbl isstypes tpset allow_alltp partial pending))
         (t (error (cat "Type error: invalid type expression " (str expr))))))))
 
-;; Validation arm of `xa-norm-type-validate-core` for a type application `(Head arg ...)`: dispatches on the head
-;; (symbol-type quotes, fixed-length vectors, uniqueness heads, declared generics and builtin constructors) and pushes
-;; the arguments to check onto the explicit stack; split out so the core loop stays under the function size cap.
+;; Pair arm of `xa-norm-type-validate-core`: validates one parameterized application `(head args ...)` (records,
+;; singleton quotes, length-indexed vectors, unique containers, declared generics and builtin constructors) and
+;; continues the worklist. Split out so the core walker stays under the function size cap.
 (def xa-norm-type-validate-app (expr intarg rem stbl isstypes tpset allow_alltp partial pending)
   (let* ((hs (string-downcase (str (car expr))))
          (args (cdr expr))
          (td (xa-lookup-tdecl-info hs stbl isstypes))
          (got (xa-list-len args)))
     (cond
+      ((xa-rec-type-p expr)
+       (xa-norm-type-validate-rec expr intarg rem stbl isstypes tpset allow_alltp partial pending))
       ((xa-sym-type-quote-p expr)
        (let ((_qn (xa-sym-type-quote-name expr)))
          (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
@@ -1947,6 +1955,23 @@
          (if (not (equal want got))
            (error (cat "Type error: Type " (cat hs (cat " expects " (cat (str want) (cat (if (equal want 1) " type argument, got " " type arguments, got ") (str got)))))))
            (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))))
+
+;; Record arm of `xa-norm-type-validate-app`: parses the field grammar (keys, duplicates, `&open` placement),
+;; rejects `!record` below the top level and an undeclared row variable, and queues every field type as a type
+;; argument.
+(def xa-norm-type-validate-rec (expr intarg rem stbl isstypes tpset allow_alltp partial pending)
+  (let* ((pr (xa-rec-parse expr))
+         (rv (xa-rec-p-row pr)))
+    (cond
+      ((and (not (null intarg)) (xa-rec-unique-p expr))
+       (error "Type error: uniqueness annotation ! is only allowed at top level"))
+      ((and (not (null rv)) (not (null stbl))
+            (null (and (not (null tpset)) (xa-sb-has-p rv tpset)))
+            (null (and allow_alltp (xa-all-tparams-has-p rv stbl isstypes))))
+       (error (cat "Type error: row variable " (cat rv " is not declared in the header"))))
+      (t
+       (xa-norm-type-validate-core (xa-push-targs-tag (reverse (xa-rec-raw-field-types expr)) t rem)
+         stbl isstypes tpset allow_alltp partial pending)))))
 
 ;; Validates a surface type expression against declared types and normalizes it to internal gradual-type form.
 (def xa-norm-type-val-in (typ stbl isstypes tpset allow_alltp)
@@ -2043,6 +2068,7 @@
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
          (xa-vecn-desc (nth 0 pr) (xa-vecn-norm-len pr typ stbl isstypes tpset allow_alltp))))
+      ((xa-rec-type-p typ) (xa-rec-code typ (list stbl isstypes tpset allow_alltp)))
       ((xa-type-is-unique-p typ) (xa-type-unique-base typ))
       ((stringp typ)
        (cond
@@ -2170,6 +2196,7 @@
     ((equal t1 t2) t)
     ((xa-typ-num-widen-ok-p t1 t2) t)
     ((xa-sym-widen-ok-p t1 t2) t)
+    ((or (xa-typ-rec-code-p t1) (xa-typ-rec-code-p t2)) (and (xa-typ-map-like-p t1) (xa-typ-map-like-p t2)))
     ((or (xa-typ-is-vecn-p t1) (xa-typ-is-vecn-p t2)) (xa-typ-vecn-compat-p t1 t2))
     ((and (xa-typ-is-struct-p t1) (equal t2 "vec")) t)
     ((and (xa-typ-is-tup-p t1) (equal t2 "vec")) t)

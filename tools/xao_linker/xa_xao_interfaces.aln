@@ -1213,6 +1213,7 @@
                         ((equal h "__xa_tgen_none")
                          (and (string-eq-at m 0 "(__xa_tgen_none ") (fx= (xal-list-len f) 3) (xal-tgen-name-p (nth 1 f))
                               (stringp (nth 2 f)) (fx> (len (nth 2 f)) 0)))
+                        ((equal h "__xa_xif_feat") (and (equal m "(__xa_xif_feat \"t15\")") (fx= (xal-list-len f) 2)))
                         ((equal h "__xa_mod_meta")
                          (and (fx= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
@@ -1274,6 +1275,7 @@
                       (or (equal h "def") (equal h "defun")))
                     (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
                     (xal-xif-proper-list-p (nth 2 f))
+                    (xal-xif-records-ok-p (xal-xif-stub-param-types (nth 2 f) (list (cdr (cdr (cdr f))))) 0)
                     (or (fx< ar 0) (fx= (xal-xif-param-count (nth 2 f) 0) ar))
                     (let ((hdr (nth 1 f)))
                       (cond
@@ -1283,6 +1285,77 @@
                               (pairp (cdr hdr)) (xal-xif-hdr-tparam-list-p (cdr hdr)))
                          (equal (string-downcase (str (car hdr))) (string-downcase name)))
                         (t nil))))))))))
+
+;; Wave-T15: every `(record ...)` / `(!record ...)` form inside a stub's parameter list and return spec must follow
+;; the record grammar (keyword keys, `(:k T)` or `(:k :opt T)`, no duplicate key, `&open [r]` last), so a hand-edited
+;; `(record (:k))` is rejected rather than accepted as a well-formed list. Explicit stack; bounded node count.
+(def xal-xif-records-ok-p (stk (n i64)) -> bool
+  (cond
+    ((null stk) t)
+    ((fx> n 100000) nil)
+    ((not (pairp (car stk))) (xal-xif-records-ok-p (cdr stk) (fx+ n 1)))
+    ((xal-xif-rec-head-p (car (car stk)))
+     (and (xal-xif-rec-items-ok-p (cdr (car stk)) nil)
+          (xal-xif-records-ok-p (xal-xif-rec-push-types (cdr (car stk)) (cdr stk)) (fx+ n 1))))
+    (t (xal-xif-records-ok-p (xal-xif-push-elems (car stk) (cdr stk)) (fx+ n 1)))))
+
+;; Pushes every element of list `xs` (and an improper tail atom) onto the walk stack `rem`.
+(def xal-xif-push-elems (xs rem)
+  (cond
+    ((null xs) rem)
+    ((not (pairp xs)) (cons xs rem))
+    (t (xal-xif-push-elems (cdr xs) (cons (car xs) rem)))))
+
+;; Type positions of a stub: each typed parameter's annotation (never a binder name, so a parameter called `record`
+;; is not read as a type), pushed in front of `acc` (the return spec and capability tail).
+(def xal-xif-stub-param-types (ps acc)
+  (cond
+    ((not (pairp ps)) acc)
+    ((and (pairp (car ps)) (pairp (cdr (car ps)))) (xal-xif-stub-param-types (cdr ps) (cons (cdr (car ps)) acc)))
+    (t (xal-xif-stub-param-types (cdr ps) acc))))
+
+;; True for the `record` / `!record` type heads.
+(def xal-xif-rec-head-p (h) -> bool
+  (and (symbolp h) (not (null h))
+       (or (equal (string-downcase (str h)) "record") (equal (string-downcase (str h)) "!record"))))
+
+;; True for a keyword record key symbol (`:k`, at least one byte after the colon).
+(def xal-xif-rec-kw-p (k) -> bool
+  (and (symbolp k) (not (null k)) (fx>= (len (str k)) 2) (fx= (at (str k) 0) 58)))
+
+;; True when string `s` is in list `xs`.
+(def xal-xif-rec-seen-p ((s str) xs) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (xal-xif-rec-seen-p s (cdr xs)))))
+
+;; Validates the items of one record form: fields, then an optional `&open [row]` tail, with no duplicate key.
+(def xal-xif-rec-items-ok-p (items seen) -> bool
+  (cond
+    ((null items) t)
+    ((not (pairp items)) nil)
+    ((and (symbolp (car items)) (not (null (car items))) (equal (string-downcase (str (car items))) "&open"))
+     (or (null (cdr items))
+         (and (pairp (cdr items)) (null (cdr (cdr items))) (symbolp (car (cdr items))) (not (null (car (cdr items))))
+              (not (eq (car (cdr items)) t)) (not (fx= (at (str (car (cdr items))) 0) 33))
+              (not (xal-xif-rec-kw-p (car (cdr items)))))))
+    (t
+     (let ((it (car items)))
+       (and (pairp it) (xal-xif-proper-list-p it) (xal-xif-rec-kw-p (car it))
+            (or (fx= (xal-list-len it) 2)
+                (and (fx= (xal-list-len it) 3) (symbolp (nth 1 it)) (not (null (nth 1 it)))
+                     (equal (string-downcase (str (nth 1 it))) ":opt")))
+            (not (xal-xif-rec-seen-p (str (car it)) seen))
+            (xal-xif-rec-items-ok-p (cdr items) (cons (str (car it)) seen)))))))
+
+;; Pushes the field types of a (validated) record form's items onto the walk stack, so nested records are checked.
+(def xal-xif-rec-push-types (items rem)
+  (cond
+    ((not (pairp items)) rem)
+    ((and (pairp (car items)) (pairp (cdr (car items))))
+     (xal-xif-rec-push-types (cdr items) (cons (if (pairp (cdr (cdr (car items)))) (nth 2 (car items)) (nth 1 (car items))) rem)))
+    (t (xal-xif-rec-push-types (cdr items) rem))))
 
 ;; Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name with proper parameter list.
 (def xal-xif-valid-stub-p ((name str) (stub str)) -> bool
