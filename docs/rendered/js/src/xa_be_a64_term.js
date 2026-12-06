@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 114 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2866,27 +2866,9 @@ function xaBeA64EmitFusedMulAddsub(m, ctx, st) {
   return xaBeA64StoreGpr(dstXloc, rd, __th_2);
 }
 
-/**
- * Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
- * (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
- */
-// local
-function xaBeA64LowerBlkInstsOp(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0) {
-  const rot = (
-    ((c0 === 108n) && (al_len(op0) > 2n) && (al_at(op0, 2n) === 115n))
-      ? xaBeA64TryRotate(insts, i, n, airFn, ctx, st)
-      : null
-  );
-  if ((rot === null)) {
-    return xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0);
-  } else {
-    return xaBeA64LowerBlkInsts(insts, al_wrap((i + 3n)), n, bstart, airFn, ctx, rot);
-  }
-}
-
 /** Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes. */
 // local
-function xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0) {
+function xaBeA64LowerBlkInstsOp(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0) {
   if ((i >= n)) {
     return st;
   } else if ((al_wrap((i + 1n)) < n)) {
@@ -3024,37 +3006,6 @@ function xaBeA64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st) {
     const op0 = xaBeA64OpStr(xaAirInstOp(ins));
     const c0 = ((al_len(op0) > 0n) ? al_at(op0, 0n) : 0n);
     return xaBeA64LowerBlkInstsOp(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0);
-  }
-}
-
-/**
- * Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
- * one `ror xd, xn, #(64-k)` (EXTR) from x's register into the destination's (x16 when spilled). Returns the new
- * state, or nil. Writing d two instructions early is safe: only x and the dead halves end their lives in the window.
- */
-function xaBeA64TryRotate(insts, i, n, airFn, ctx, st) {
-  const m = xaAirRotlMatch(insts, i, n, xaAirFnValtbl(airFn));
-  if (((m === null) ||
-    (!(al_equal(xaBeA64UseCntGet(al_at(ctx, 8n), nth(3n, m)), 1n))) ||
-    (!(al_equal(xaBeA64UseCntGet(al_at(ctx, 8n), nth(4n, m)), 1n))))) {
-    return null;
-  } else {
-    const locMap = al_at(ctx, 2n);
-    const vmap = al_at(ctx, 3n);
-    const fr = al_at(ctx, 4n);
-    const dXloc = xaBeA64VregLoc(nth(2n, m), locMap, vmap, fr);
-    const dg = xaBeA64OpGprId(dXloc);
-    const rd = ((dg >= 0n) ? dg : 16n);
-    const xg = xaBeA64OpGprId(xaBeA64VregLoc(head(m), locMap, vmap, fr));
-    const rn = ((xg >= 0n) ? xg : rd);
-    const st1 = (
-      (xg >= 0n)
-        ? st
-        : xaBeA64LoadOpGpr([sym("var"), head(m)], rd, locMap, vmap, fr, null, al_at(ctx, 1n), st)
-    );
-    const __th_1 = st1;
-    const __th_2 = xaBeA64Emit([sym("ror-i64"), rd, rn, al_wrap((64n - nth(1n, m)))], __th_1);
-    return xaBeA64StoreGpr(dXloc, rd, __th_2);
   }
 }
 
@@ -3627,18 +3578,6 @@ function xaBeA64ChkOneInst(ins, idx, errs) {
           return errs;
         } else {
           return cons(("invalid ror-i32 operand at #" + al_str(idx)), errs);
-        }
-      }
-      case sym("ror-i64"):
-      {
-        if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
-          al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
-          al_truthy(xaBeA64ChkFxP(nth(3n, ins))) &&
-          (nth(3n, ins) >= 0n) &&
-          (nth(3n, ins) <= 63n))) {
-          return errs;
-        } else {
-          return cons(("invalid ror-i64 operand at #" + al_str(idx)), errs);
         }
       }
       case sym("and-bm"):

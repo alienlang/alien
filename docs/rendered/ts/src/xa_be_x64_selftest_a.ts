@@ -1948,7 +1948,6 @@ export function xaBeX64Selftest(): unknown {
   const _jtblMaskCheck = xaBeX64JtblMaskSelftest();
   const _peepSextCheck = xaBeX64PeepSextSelftest();
   const _peepCtzCheck = xaBeX64PeepCtzSelftest();
-  const _rotateCheck = xaBeX64RotateSelftest();
   const _wordAbiCheck = xaWordAbiSelftest();
   const abiVec = xaBeX64RtAbi("rt_b_vec");
   const abiCons = xaBeX64RtAbi("rt_b_cons");

@@ -1176,8 +1176,8 @@ def xav_rt_xmm_partial_map() -> XaiStrIntMap:
         "rt_b_str",
         "rt_b_format_sexp"
     ], 15, m1)
-    m3 = map_put(map_put(m2, "rt_b_f64_vec_sum", 31), "rt_b_f64_vec_sum_u", 31)
-    m4 = map_put(map_put(m3, "rt_b_f64_vec_dot", 63), "rt_b_f64_vec_dot_u", 63)
+    m3 = map_put(m2, "rt_b_f64_vec_sum", 31)
+    m4 = map_put(m3, "rt_b_f64_vec_dot", 63)
     m5 = map_put(m4, "rt_b_bytes_skip_ws", 255)
     m6 = map_put(m5, "rt_b_f64_vec_axpy", 511)
     m7 = map_put(m6, "rt_fbip_f64_vec_axpy", 511)

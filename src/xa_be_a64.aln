@@ -719,14 +719,6 @@
              (fxor (fxshl (xa-be-a64-chk-reg31 a2 "rn") 16)
                (fxor (fxshl sh 10)
                  (fxor (fxshl a2 5) (xa-be-a64-chk-reg31 a1 "rd"))))))))
-      ;; ror xd, xn, #imm = EXTR xd, xn, xn, #imm (sf=1, N=1)
-      (ror-i64
-       (let ((sh (xa-be-a64-chk-u a3 63 "ror-i64")))
-         (xa-be-a64-u32
-           (fxor 2478833664
-             (fxor (fxshl (xa-be-a64-chk-reg31 a2 "rn") 16)
-               (fxor (fxshl sh 10)
-                 (fxor (fxshl a2 5) (xa-be-a64-chk-reg31 a1 "rd"))))))))
       (ubfm (xa-be-a64-bitm-word 3544186880 a1 a2 1 a3 a4))
       (sbfm (xa-be-a64-bitm-word 2470445056 a1 a2 1 a3 a4))
       (clz (xa-be-a64-dproc2-word 3670020096 a1 a2 0))

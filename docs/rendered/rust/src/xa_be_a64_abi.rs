@@ -712,15 +712,13 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
         18 => {
             if ((rt_name == "rt_b_recv_deadline") ||
                 (rt_name == "rt_b_recv_mbox_raw") ||
-                (rt_name == "rt_b_string_length") ||
-                (rt_name == "rt_b_f64_vec_sum_u")) {
+                (rt_name == "rt_b_string_length")) {
                 1
             } else if ((rt_name == "rt_arena_unwind_to") ||
                 (rt_name == "rt_b_bytes_skip_ws") ||
                 (rt_name == "rt_b_f32_vec_scale") ||
                 (rt_name == "rt_b_f64_vec_scale") ||
-                (rt_name == "rt_b_write_elf_raw") ||
-                (rt_name == "rt_b_f64_vec_dot_u")) {
+                (rt_name == "rt_b_write_elf_raw")) {
                 2
             } else if (rt_name == "rt_b_shm_ring_call") {
                 3

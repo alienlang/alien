@@ -1662,27 +1662,9 @@
     (t
      (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0))))
 
-;; True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
-;; raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
-(def xa-air-h2l-f64v-red-p (cname args dst valtbl)
-  (and (not (null dst))
-       (or (and (equal cname "rt_b_f64_vec_sum") (fx= (xa-list-len args) 2)
-                (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
-           (and (equal cname "rt_b_f64_vec_dot") (fx= (xa-list-len args) 3)
-                (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
-                (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")))))
-
-;; Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
-;; checks and charges): the result joins `f64-unbox-map`, and its box is built only when a boxed use remains.
-(def xa-air-h2l-emit-f64v-red (cname args dst facts attrs st)
-  (let ((ur (xa-air-h2l-emit-fresh "f64" "call.rt" (cons (list 'imm-sym (cat cname "_u")) (cdr args)) st)))
-    (cdr (xa-air-h2l-box-f64-to (car ur) dst facts attrs (cdr ur)))))
-
 ;; Specialize runtime container and byte operations before trying the numeric paths.
 (def- xa-air-h2l-lower-rt-access (ins dsts orig-args args facts src attrs valtbl blocks st0 kmap dst ak1 ak2 cname tvk tvk0 blop cpred)
   (cond
-    ((xa-air-h2l-f64v-red-p cname args dst valtbl)
-     (xa-air-h2l-emit-f64v-red cname args dst facts attrs st0))
     ((and (equal cname "rt_b_numberp") (fx= (xa-list-len args) 2)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
      (if (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T14: matching a `(Box !io)` keeps the callback's `!io`, so calling the bound callback from a pure function is
+;; a capability error naming the effect (not a laundered `any` call).
+(data (Box !e) (HBox (h (fn (i64) i64 !e))) (NoBox (n i64)))
+(def run ((b (Box !io)) (x i64)) -> i64 (match b ((HBox h) (funcall h x)) ((NoBox n) n)))
+(def pr ((x i64)) -> i64 !io (progn (print x) x))
+(def main () -> i64 !io (run (HBox pr) 7))

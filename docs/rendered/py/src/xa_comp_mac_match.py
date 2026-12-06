@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -27,6 +27,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -365,6 +368,122 @@ def xa_mac_pb_push_vec(pats, vs, idx, stk):
         )
         return xa_mac_pb_push_vec(tail(pats), vs, (idx - 1), nstk)
 
+# Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
+# reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
+# binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
+def xa_mac_adt_fld_proj(vs, idx, vname, stbl):
+    proj = [sym("__xa_b_vec-ref"), vs, idx]
+    vrec = (
+        None
+        if ((vname is None) or (symbolp(vs) is None))
+        else xa_sb_get_val(("__data_var:" + vname), stbl)
+    )
+    fnm = (None if (vrec is None) else xa_nth_safe((idx - 1), nth(3, vrec)))
+    drec = (None if (fnm is None) else xa_sb_get_val(("__data_type:" + nth(0, vrec)), stbl))
+    raws = (None if (drec is None) else tail(assoc(vname, nth(5, drec))))
+    rawt = (xa_nth_safe((idx - 1), raws) if pairp(raws) else 0)
+    if ((fnm is None) or (rawt is None) or al_equal(rawt, 0)):
+        return proj
+    else:
+        acc = string_to_symbol((vname + ("-" + string_downcase(str(fnm)))))
+        hint = (
+            None
+            if (nth(4, drec) is None)
+            else xa_mac_mfld_hint(rawt, nth(0, vrec), nth(4, drec), vs, stbl)
+        )
+        return [
+            sym("__xa_uniq"),
+            None,
+            proj,
+            None,
+            [sym("quote"), ([acc, nth(0, vrec)] if (hint is None) else [acc, nth(0, vrec), hint])]
+        ]
+
+# Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
+# accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
+# any parameter stays unknown or the type mentions an effect token (only the generic checker models effects).
+def xa_mac_mfld_hint(rawt, tname, tps, vs, stbl):
+    srt = xa_sb_get_val((" ?mvty:" + str(vs)), stbl)
+    targs = (
+        tail(srt)
+        if (pairp(srt) and
+            symbolp(head(srt)) and
+            (not (head(srt) is None)) and
+            al_equal(string_downcase(str(head(srt))), tname))
+        else None
+    )
+    h = xa_mac_ty_subst_eval(rawt, tps, targs, None)
+    if al_truthy(xa_mac_ty_opaque_p([h], stbl)):
+        return None
+    else:
+        return h
+
+# True when a raw type worklist holds an unknown (0) slot, an effect token, or a type parameter of the enclosing
+# definition (a trait specialization rewrites those only inside type annotations) outside a quoted symbol.
+def xa_mac_ty_opaque_p(stk, stbl):
+    if (stk is None):
+        return None
+    elif al_equal(head(stk), 0):
+        return True
+    elif (symbolp(head(stk)) and
+        (not (head(stk) is None)) and
+        (al_equal(al_at(str(head(stk)), 0), 33) or
+            al_truthy(xa_mac_fn_tparam_p(string_downcase(str(head(stk))), stbl)))):
+        return True
+    elif (pairp(head(stk)) and al_equal(head(head(stk)), sym("quote"))):
+        return xa_mac_ty_opaque_p(tail(stk), stbl)
+    elif pairp(head(stk)):
+        return xa_mac_ty_opaque_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), stbl)
+    else:
+        return xa_mac_ty_opaque_p(tail(stk), stbl)
+
+# Explicit-stack substitution of ADT type parameters `tps` by `targs` at every position of a raw type (an
+# unbound parameter becomes 0); quoted symbols are left alone.
+def xa_mac_ty_subst_eval(rt, tps, targs, kstk):
+    if (symbolp(rt) and (not (rt is None))):
+        return xa_mac_ty_subst_cont(xa_mac_mat_targ_for(string_downcase(str(rt)), rt, tps, targs), tps, targs, kstk)
+    elif (pairp(rt) and al_equal(head(rt), sym("quote"))):
+        return xa_mac_ty_subst_cont(rt, tps, targs, kstk)
+    elif pairp(rt):
+        return xa_mac_ty_subst_eval(head(rt), tps, targs, cons([None, tail(rt)], kstk))
+    else:
+        return xa_mac_ty_subst_cont(rt, tps, targs, kstk)
+
+# Continuation step of `xa-mac-ty-subst-eval` rebuilding each list once its elements are substituted.
+def xa_mac_ty_subst_cont(val, tps, targs, kstk):
+    if (kstk is None):
+        return val
+    else:
+        fr = head(kstk)
+        ndone = cons(val, nth(0, fr))
+        todo = nth(1, fr)
+        if pairp(todo):
+            return xa_mac_ty_subst_eval(head(todo), tps, targs, cons([ndone, tail(todo)], tail(kstk)))
+        else:
+            return xa_mac_ty_subst_cont(xa_rev_prepend(ndone, todo), tps, targs, tail(kstk))
+
+# Records the declared raw type of a bound match value `vs` as ` ?mvty:<vs>` (from a typed scrutinee parameter or
+# from a field-read marker's instantiated hint), so nested field reads can instantiate generic field types.
+def xa_mac_mvty_note(vs, ve, stbl):
+    spec = (xa_gtyp_mfld_spec(tail(ve)) if (pairp(ve) and al_equal(head(ve), sym("__xa_uniq"))) else None)
+    if (pairp(spec) and pairp(tail(tail(spec)))):
+        return xa_avl_put((" ?mvty:" + str(vs)), nth(2, spec), stbl)
+    else:
+        return stbl
+
+# Pushes variable-bearing ADT variant field subpatterns (last field first) paired with typed field reads.
+def xa_mac_pb_push_adt(pats, vs, idx, vname, stbl, stk):
+    if (pats is None):
+        return stk
+    else:
+        p = head(pats)
+        nstk = (
+            cons(cons(p, xa_mac_adt_fld_proj(vs, idx, vname, stbl)), stk)
+            if al_truthy(xa_mac_pat_has_vars_p(p))
+            else stk
+        )
+        return xa_mac_pb_push_adt(tail(pats), vs, (idx - 1), vname, stbl, nstk)
+
 # Explicit-stack extractor producing `let*` variable bindings from a matched pattern without re-testing structure.
 def xa_mac_pb_loop(stk, allow_adt, bnds, stbl, gid):
     if (stk is None):
@@ -409,7 +528,7 @@ def xa_mac_pb_compound(hn, args, ve, rem, allow_adt, bnds, stbl, gid):
         gp = xa_mac_gensym(gid)
         vs = head(gp)
         gid1 = tail(gp)
-        return xa_mac_pb_compound_sym(hn, args, vs, rem, allow_adt, cons([vs, ve], bnds), stbl, gid1)
+        return xa_mac_pb_compound_sym(hn, args, vs, rem, allow_adt, cons([vs, ve], bnds), xa_mac_mvty_note(vs, ve, stbl), gid1)
 
 # Dispatches subpattern binding extraction for `cons`, `vec`, struct, and ADT variant patterns.
 def xa_mac_pb_compound_sym(hn, args, vs, rem, allow_adt, bnds, stbl, gid):
@@ -431,7 +550,7 @@ def xa_mac_pb_compound_sym(hn, args, vs, rem, allow_adt, bnds, stbl, gid):
                 return xa_mac_pb_loop(rem, allow_adt, bnds, stbl, gid)
             else:
                 nf = xa_list_len(nth(3, tail(vhit)))
-                s1 = xa_mac_pb_push_vec(reverse(args), vs, nf, rem)
+                s1 = xa_mac_pb_push_adt(reverse(args), vs, nf, string_downcase(hn), stbl, rem)
                 return xa_mac_pb_loop(s1, allow_adt, bnds, stbl, gid)
         else:
             nf = tail(tail(shit))
@@ -994,14 +1113,14 @@ def xa_mac_adt_norm_scls(scls, acc):
         )
         return xa_mac_adt_norm_scls(tail(scls), cons([npat, nth(1, scl), nth(2, scl), nth(3, scl)], acc))
 
-# Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via `__xa_b_vec-ref`.
-def xa_mac_adt_build_bnds(pats, vsym, idx, acc):
+# Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via typed field reads.
+def xa_mac_adt_build_bnds(pats, vsym, idx, vname, stbl, acc):
     if (pats is None):
         return reverse(acc)
     else:
         p = head(pats)
-        nacc = (acc if al_equal(str(p), "_") else cons([p, [sym("__xa_b_vec-ref"), vsym, idx]], acc))
-        return xa_mac_adt_build_bnds(tail(pats), vsym, (idx + 1), nacc)
+        nacc = (acc if al_equal(str(p), "_") else cons([p, xa_mac_adt_fld_proj(vsym, idx, vname, stbl)], acc))
+        return xa_mac_adt_build_bnds(tail(pats), vsym, (idx + 1), vname, stbl, nacc)
 
 # Tests whether a Maranget pattern-matrix cell is a wildcard/binding variable rather than a literal or nullary variant.
 def xa_mac_mat_is_wild_p(p, stbl):
@@ -1265,6 +1384,15 @@ def xa_mac_adt_ung_subs_rows(subs, acc):
         return acc
     else:
         return xa_mac_adt_ung_subs_rows(tail(subs), cons(nth(0, head(subs)), acc))
+
+# Declared raw type of a scrutinee naming a typed, never-rebound parameter of the enclosing definition (see
+# `xa-mac-def-scope-stbl`), or nil.
+def xa_mac_scrut_rawt(scrut, stbl):
+    pm = (xa_sb_get_val(" ?mtparams", stbl) if (symbolp(scrut) and (not (scrut is None))) else None)
+    if (pm is None):
+        return None
+    else:
+        return xa_sb_get_val(string_downcase(str(scrut)), pm)
 
 # Finds the declared type arguments of a scrutinee naming a typed, never-rebound parameter of the enclosing
 # definition (see `xa-mac-def-scope-stbl`) whose type is the matched ADT; nil leaves type parameters open.
@@ -1546,22 +1674,23 @@ def xa_mac_adt_fields_eval(fargs, vsym, idx, stbl, gid, tests):
         ntests = (tests if al_eq(head(tr), True) else cons(head(tr), tests))
         return xa_mac_adt_fields_eval(tail(fargs), vsym, (idx + 1), stbl, tail(tr), ntests)
 
-# Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with `__xa_b_vec-ref` projections.
-def xa_mac_adt_fields_push(fargs, vsym, idx, stk):
+# Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with typed field reads.
+def xa_mac_adt_fields_push(fargs, vsym, idx, vname, stbl, stk):
     if (fargs is None):
         return stk
     else:
         fa = head(fargs)
         nstk = (
-            cons(cons(fa, [sym("__xa_b_vec-ref"), vsym, idx]), stk)
+            cons(cons(fa, xa_mac_adt_fld_proj(vsym, idx, vname, stbl)), stk)
             if al_truthy(xa_mac_pat_has_vars_p(fa))
             else stk
         )
-        return xa_mac_adt_fields_push(tail(fargs), vsym, (idx + 1), nstk)
+        return xa_mac_adt_fields_push(tail(fargs), vsym, (idx + 1), vname, stbl, nstk)
 
-# Extracts `let*` variable bindings for all fields of a matched ADT variant.
+# Extracts `let*` variable bindings for all fields of the matched ADT variant that `xa-mac-adt-build-arms`
+# records under `" ?mvar"`.
 def xa_mac_adt_fields_bnds(fargs, vsym, stbl, gid):
-    stk = reverse(xa_mac_adt_fields_push(fargs, vsym, 1, None))
+    stk = reverse(xa_mac_adt_fields_push(fargs, vsym, 1, xa_sb_get_val(" ?mvar", stbl), stbl, None))
     if (stk is None):
         return cons(None, gid)
     else:
@@ -1692,7 +1821,7 @@ def xa_mac_adt_build_arms(vmeta, vcls, vsym, stbl, elsebody, gid, arms):
             if ((tail(subs) is None) and
                 (nth(1, s0) is None) and
                 al_truthy(xa_mac_adt_simple_fields_p(nth(0, s0), stbl))):
-                bnds = xa_mac_adt_build_bnds(nth(0, s0), vsym, 1, None)
+                bnds = xa_mac_adt_build_bnds(nth(0, s0), vsym, 1, vname, stbl, None)
                 bexpr = xa_mac_mk_progn(nth(3, s0))
                 armbody0 = (bexpr if (bnds is None) else [sym("let"), bnds, bexpr])
                 armbody = [
@@ -1704,7 +1833,7 @@ def xa_mac_adt_build_arms(vmeta, vcls, vsym, stbl, elsebody, gid, arms):
                 arm = [[tagk], armbody]
                 return xa_mac_adt_build_arms(tail(vmeta), vcls, vsym, stbl, elsebody, gid, cons(arm, arms))
             else:
-                cr = xa_mac_adt_subchain_loop(reverse(subs), vsym, stbl, gid, elsebody)
+                cr = xa_mac_adt_subchain_loop(reverse(subs), vsym, xa_avl_put(" ?mvar", vname, stbl), gid, elsebody)
                 armbody = [
                     sym("if"),
                     [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), vsym], (exp + 1)],
@@ -1877,14 +2006,16 @@ def xa_mac_subst_sym_cont(val, target, rep, kstk):
 
 # Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 # or `if` chain.
-def xa_mac_expand_match(scrut, clauses, stbl, gid):
+def xa_mac_expand_match(scrut, clauses, stbl0, gid0):
     scls0 = xa_mac_split_all_clauses(clauses, None)
-    adt = xa_mac_adt_detect(clauses, stbl)
-    allow_adt = (True if (not (adt is None)) else xa_mac_has_any_adt_p(clauses, stbl))
-    _dup = xa_mac_check_clause_dups(scls0, allow_adt, stbl)
-    gp = xa_mac_gensym(gid)
+    adt = xa_mac_adt_detect(clauses, stbl0)
+    allow_adt = (True if (not (adt is None)) else xa_mac_has_any_adt_p(clauses, stbl0))
+    _dup = xa_mac_check_clause_dups(scls0, allow_adt, stbl0)
+    gp = xa_mac_gensym(gid0)
     vsym = head(gp)
     gid1 = tail(gp)
+    srt = xa_mac_scrut_rawt(scrut, stbl0)
+    stbl = (stbl0 if (srt is None) else xa_avl_put((" ?mvty:" + str(vsym)), srt, stbl0))
     res = (
         (
             lambda cr:

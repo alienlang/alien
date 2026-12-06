@@ -1150,8 +1150,7 @@
                        nil)))
                   (t nil))))))))))
 
-;; Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), 2 (2-insn l.and + l.eq/ne 0 + br) or 3 (2-insn inline TC-window
-;; probe `call.rt rt_w1d_vec_writable|rt_w1d_in_nursery` + l.eq/ne 0 + br, `xa-be-x64-wr-test-info`).
+;; Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), or 2 (2-insn l.and + l.eq/ne 0 + br)
 ;; When from-bjoin-p is true, tbref/fbref came from a bool-join block J (not exclusively this block),
 ;; so edge-arg substitution is disallowed and uc == 1 is required strictly.
 (def xa-be-x64-fusible-br-kind (insts ni term use-cnt-m air-fn ctx from-bjoin-p)
@@ -1181,11 +1180,6 @@
                     (lop (if (stringp lop0) lop0 (str lop0)))
                     (ldsts (xa-air-inst-dsts last-ins)))
                (cond
-                 ((and (fx>= ni 2) (or (equal lop "l.ne") (equal lop "l.eq"))
-                       (not (equal (xa-air-v-op-arg1 tbref) (xa-air-v-op-arg1 fbref)))
-                       (pairp ldsts) (null (cdr ldsts)) (equal (xa-air-v-dst-name (car ldsts)) cname)
-                       (not (null (xa-be-x64-wr-test-info (xa-air-v-inst-at insts (fx- ni 2)) last-ins use-cnt-m))))
-                  3)
                  ((or (xa-be-x64-cmp-op-p lop) (equal lop "l.fcmp"))
                   (if (and (pairp ldsts) (null (cdr ldsts))
                            (equal (xa-air-v-dst-name (car ldsts)) cname))
@@ -1288,75 +1282,6 @@
                    (xa-be-x64-emit (list 28 (nth 2 tinfo) 11))))
                 (t (xa-be-x64-emit (list 28 (nth 2 tinfo) (nth 3 tinfo)) st)))))
     (xa-be-x64-emit-cc-br cc bid tbref fbref next-bid air-fn ctx st1)))
-
-;; Recognize the inline TC-window probe `w = call.rt rt_w1d_vec_writable|rt_w1d_in_nursery(obj)` (single use) tested
-;; by `l.ne w 0` / `l.eq w 0` (either operand order) as the last two instructions of a block, so its `br` lowers to
-;; direct jumps (`xa-be-x64-lower-fused-wr-br`). Returns `(list vw-p eq-p obj-op)` or nil.
-(def xa-be-x64-wr-test-info (prev-ins last-ins use-cnt-m)
-  (let* ((lop0 (xa-air-inst-op last-ins))
-         (lop (if (stringp lop0) lop0 (str lop0)))
-         (pop0 (xa-air-inst-op prev-ins))
-         (pop (if (stringp pop0) pop0 (str pop0))))
-    (if (not (and (or (equal lop "l.eq") (equal lop "l.ne")) (equal pop "call.rt")))
-      nil
-      (let* ((largs (xa-air-inst-args last-ins))
-             (la0 (nth 0 largs))
-             (la1 (nth 1 largs))
-             (wname (cond
-                      ((and (eq (xa-air-v-op-tag la0) 'var) (eq (xa-air-v-op-tag la1) 'imm-i)
-                            (equal (xa-air-v-op-arg1 la1) 0))
-                       (xa-air-v-op-arg1 la0))
-                      ((and (eq (xa-air-v-op-tag la1) 'var) (eq (xa-air-v-op-tag la0) 'imm-i)
-                            (equal (xa-air-v-op-arg1 la0) 0))
-                       (xa-air-v-op-arg1 la1))
-                      (t nil)))
-             (pargs (xa-air-inst-args prev-ins))
-             (pdsts (xa-air-inst-dsts prev-ins))
-             (rtn (xa-air-v-callee-name pargs)))
-        (if (and (not (null wname)) (fx= (xa-list-len largs) 2)
-                 (or (equal rtn "rt_w1d_vec_writable") (equal rtn "rt_w1d_in_nursery"))
-                 (fx= (xa-list-len pargs) 2)
-                 (pairp pdsts) (null (cdr pdsts))
-                 (equal (xa-air-v-dst-name (car pdsts)) wname)
-                 (equal (xa-be-x64-use-cnt use-cnt-m wname) 1))
-          (list (equal rtn "rt_w1d_vec_writable") (equal lop "l.eq") (nth 1 pargs))
-          nil)))))
-
-;; Lower a fused TC-window probe + `l.eq`/`l.ne 0` + `br` (fusible kind 3) as direct jumps: the probe's miss edge
-;; (an out-of-line copy stub when the edge carries block arguments) and its writable edge (copies inline after the hot
-;; nursery window), so neither the probe's 0/1 result nor the b1 compare is materialized.
-(def xa-be-x64-lower-fused-wr-br (bid prev-ins last-ins term next-bid air-fn ctx st)
-  (let* ((targs (xa-air-term-args term))
-         (cname (xa-air-v-op-arg1 (car targs)))
-         (tbref0 (xa-be-x64-bref-subst cname 1 (nth 1 targs)))
-         (fbref0 (xa-be-x64-bref-subst cname 0 (nth 2 targs)))
-         (info (xa-be-x64-wr-test-info prev-ins last-ins (at ctx 8)))
-         (eq-p (nth 1 info))
-         (bjoin-m (at ctx 9))
-         (wbref1 (if eq-p fbref0 tbref0))
-         (nbref1 (if eq-p tbref0 fbref0))
-         (wbref (if (null bjoin-m) wbref1 (xa-be-x64-resolve-bref wbref1 bjoin-m 6)))
-         (nbref (if (null bjoin-m) nbref1 (xa-be-x64-resolve-bref nbref1 bjoin-m 6)))
-         (wbid (get (at ctx 7) (xa-air-v-op-arg1 wbref)))
-         (nbid (get (at ctx 7) (xa-air-v-op-arg1 nbref)))
-         (wlbl (xa-be-x64-block-label (at ctx 6) wbid))
-         (nlbl (xa-be-x64-block-label (at ctx 6) nbid))
-         (wmovs (xa-be-x64-bref-edge-movs wbref air-fn ctx))
-         (nmovs (xa-be-x64-bref-edge-movs nbref air-fn ctx))
-         (wec-p (or (xa-be-x64-edge-has-const-p (xa-air-v-op-arg2 wbref)) (pairp wmovs)))
-         (nec-p (or (xa-be-x64-edge-has-const-p (xa-air-v-op-arg2 nbref)) (pairp nmovs)))
-         (nr (if nec-p (xa-be-x64-new-lbl ".Lvwn_" st) (cons nlbl st)))
-         (st1 (if nec-p (xa-be-x64-emit-cold-edge-stub (car nr) nmovs nbref nlbl air-fn ctx (cdr nr)) (cdr nr)))
-         (wr (if wec-p (xa-be-x64-new-lbl ".Lvww_" st1) (cons wlbl st1)))
-         (w-next-p (and (not (null next-bid)) (fx= wbid next-bid)))
-         (st2 (xa-be-x64-emit-wr-probe-br (nth 0 info) (nth 2 info) (car wr) (car nr) (or wec-p w-next-p)
-                (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) (cdr wr))))
-    (if wec-p
-      (let ((st3 (->> st2
-                   (xa-be-x64-emit (list 0 (car wr)))
-                   (xa-be-x64-emit-edge-copies-movs wmovs wbref air-fn ctx))))
-        (if w-next-p st3 (xa-be-x64-emit (list 7 wlbl) st3)))
-      st2)))
 
 ;; Lower a fused compare/fcmp/ovf + `br` pair directly from RFLAGS without materializing a b1 boolean.
 (def xa-be-x64-lower-fused-br (bid last-ins term next-bid air-fn ctx st)
@@ -2079,10 +2004,8 @@
            (has-next (fx< (fx+ i 1) n))
            (ins1 (if has-next (xa-air-v-inst-at insts (fx+ i 1)) nil))
            (vfused (if (and has-next (fx= c0 118)) (xa-be-x64-try-vload-widen ins ins1 ctx st) nil))
-           (rot (if (and (fx= c0 108) (fx= c2 115)) (xa-be-x64-try-rotate insts i n air-fn ctx st) nil))
            (lek (if (and has-next (fx= c0 108) (fx= c2 108)) (xa-be-x64-fusible-load-ext-kind ins ins1 (at ctx 8)) nil)))
       (cond
-        ((not (null rot)) (xa-be-x64-lower-blk-insts insts (fx+ i 3) n bstart air-fn ctx rot))
         ((not (null vfused)) (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx vfused))
         ((not (null lek))
          (let* ((zd0 (car (xa-air-inst-dsts ins1)))
@@ -2131,23 +2054,6 @@
                                          (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)))
                                    (xa-be-x64-lower-inst-op ins ipos air-fn ctx st opstr c0 c2))))
                        (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st1)))))))))))))
-
-;; Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
-;; one `ror r64, 64-k` in the destination's register (r11 when it is spilled). Returns the new state, or nil. The
-;; rotate writes d two instructions early, which is safe: only x and the dead halves end their lives in the window.
-(def xa-be-x64-try-rotate (insts i n air-fn ctx st)
-  (let ((m (xa-air-rotl-match insts i n (xa-air-fn-valtbl air-fn))))
-    (if (or (null m)
-            (not (equal (xa-be-x64-use-cnt (at ctx 8) (nth 3 m)) 1))
-            (not (equal (xa-be-x64-use-cnt (at ctx 8) (nth 4 m)) 1)))
-      nil
-      (let* ((d-xloc (xa-be-x64-vreg-loc (nth 2 m) (at ctx 2) (at ctx 3) (at ctx 4)))
-             (dg (xa-be-x64-op-gpr-id d-xloc))
-             (rd (if (fx>= dg 0) dg 11)))
-        (->> st
-          (xa-be-x64-load-op-gpr (list 'var (car m)) rd (at ctx 2) (at ctx 3) (at ctx 4) nil (at ctx 1))
-          (xa-be-x64-emit (list 183 rd (fx- 64 (nth 1 m))))
-          (xa-be-x64-store-gpr d-xloc rd))))))
 
 ;; Fuse `t = v.load (vec f32 4)|(vec i32 4) base off` with a following `v.widen` to 32 bytes of t (t's only use)
 ;; into one widening load (vcvtps2pd / vpmovsxdq ymm, m128). Returns the new codegen state,
@@ -2332,14 +2238,9 @@
            (term (xa-be-x64-norm-term-bjoin orig-term (at ctx 9)))
            (from-bjoin-p (not (eq term orig-term)))
            (fkind (xa-be-x64-fusible-br-kind insts ni term (at ctx 8) air-fn ctx from-bjoin-p))
-           (emit-n (cond ((or (fx= fkind 2) (fx= fkind 3)) (fx- ni 2)) ((fx= fkind 1) (fx- ni 1)) (t ni)))
+           (emit-n (cond ((fx= fkind 2) (fx- ni 2)) ((fx= fkind 1) (fx- ni 1)) (t ni)))
            (st2 (xa-be-x64-lower-blk-insts insts 0 emit-n bstart air-fn ctx st1))
            (st3 (cond
-                  ((fx= fkind 3)
-                   (xa-be-x64-lower-fused-wr-br bid
-                     (xa-air-v-inst-at insts (fx- ni 2))
-                     (xa-air-v-inst-at insts (fx- ni 1))
-                     term next-bid air-fn ctx st2))
                   ((fx= fkind 2)
                    (xa-be-x64-lower-fused-and-br bid
                      (xa-air-v-inst-at insts (fx- ni 2))
@@ -2407,8 +2308,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 183) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..183 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 181) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cons (cat "opcode out of range 0..181 at #" (str idx)) errs))
         ((or (fx= op 177) (fx= op 178))
          (if (xa-be-x64-chk-reg-p (nth 1 ins))
            errs
@@ -2435,7 +2336,7 @@
                   (xa-be-x64-i32-fits (nth 2 ins)))
            errs
            (cons (cat "invalid reg-imm32 operand at #" (str idx)) errs)))
-        ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 137) (fx= op 183))
+        ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 137))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins))
                   (numberp (nth 2 ins))
                   (fx>= (nth 2 ins) 0)

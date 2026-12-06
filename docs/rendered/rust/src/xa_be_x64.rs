@@ -758,7 +758,6 @@ pub fn xa_be_x64_rt_fixed_arity_b_lo(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_f64_eq") ||
                 (rt_name == "rt_b_f64_vec_ref") ||
                 (rt_name == "rt_b_f64_vec_dot") ||
-                (rt_name == "rt_b_f64_vec_dot_u") ||
                 (rt_name == "rt_b_f64_vec_add") ||
                 (rt_name == "rt_b_f64_vec_mul") ||
                 (rt_name == "rt_b_f64_vec_scale") ||
@@ -784,7 +783,6 @@ pub fn xa_be_x64_rt_fixed_arity_b_lo(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_f64_vec_from_list") ||
                 (rt_name == "rt_b_f64_vec_len") ||
                 (rt_name == "rt_b_f64_vec_sum") ||
-                (rt_name == "rt_b_f64_vec_sum_u") ||
                 (rt_name == "rt_b_f32_vec_from_list") ||
                 (rt_name == "rt_b_f32_vec_len") ||
                 (rt_name == "rt_b_f32_vec_sum")) {

@@ -192,15 +192,6 @@ export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeState): un
           xaireOkStar((fv(xaireRtUnboxF64(nth(0n, vals), dgen, mem)))(), [true, [xaireMkF64(fv)]])
         );
       }
-      case "rt_b_f64_vec_sum_u":
-      case "rt_b_f64_vec_dot_u":
-      {
-        const bname = (al_equal(rname, "rt_b_f64_vec_sum_u") ? "rt_b_f64_vec_sum" : "rt_b_f64_vec_dot");
-        return xaireOkStar(
-          (rs(xaireCallPackedRt(bname, xairePackedRtSpec(bname), vals, st)))(),
-          xaireOkStar((fv(xaireRtUnboxF64(head(rs), dgen, mem)))(), [true, [xaireMkF64(fv)]])
-        );
-      }
       case "rt_val_to_i64":
       case "rt_val_to_raw_i64":
       {

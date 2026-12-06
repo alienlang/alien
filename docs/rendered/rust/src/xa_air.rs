@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2990,95 +2990,6 @@ pub fn xa_air_v_has_imm_data_arg_p(args: Val) -> Val {
         true
     } else {
         xa_air_v_has_imm_data_arg_p(tail(args))
-    }
-}
-
-/// `(kind x k dst)` for `dst = l.shl|l.shr x k` with an i64 var x and dst and a constant count 1..63 (kind 'shl or
-/// 'shr), else nil: one half of the 64-bit rotate idiom `xa-air-rotl-match` recognizes. The count is compared with
-/// generic `>=`/`<=` because an `imm-i` past the fixnum range (a BigInt such as 2^62) is a valid i64 immediate.
-pub fn xa_air_rot_half(ins: Val, valtbl: Val) -> Val {
-    let op = xa_air_inst_op(ins).to_string();
-    let args = xa_air_inst_args(ins);
-    let ds = xa_air_inst_dsts(ins);
-    if (((op == "l.shl") || (op == "l.shr")) &&
-        pairp(ds) &&
-        tail(ds).is_none() &&
-        al_truthy(&(xa_air_type_eq_p(xa_air_v_dst_type(head(ds)), "i64"))) &&
-        pairp(args) &&
-        pairp(tail(args)) &&
-        tail(tail(args)).is_none() &&
-        al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
-        al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(head(args), valtbl), "i64"))) &&
-        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
-        numberp(xa_air_v_op_arg1(nth(1, args))) &&
-        (xa_air_v_op_arg1(nth(1, args)) >= 1) &&
-        (xa_air_v_op_arg1(nth(1, args)) <= 63)) {
-        vec![
-            (if (op == "l.shl") { sym("shl") } else { sym("shr") }),
-            xa_air_v_op_arg1(head(args)),
-            xa_air_v_op_arg1(nth(1, args)),
-            xa_air_v_dst_name(head(ds))
-        ]
-    } else {
-        None
-    }
-}
-
-/// Destination of `d = l.or|l.xor|l.add a b` (either operand order, i64 d), else nil. The two rotate halves have
-/// disjoint bits, so all three combine ops give the same word.
-pub fn xa_air_rot_comb(ins: Val, a: Val, b: Val) -> Val {
-    let op = xa_air_inst_op(ins).to_string();
-    let args = xa_air_inst_args(ins);
-    let ds = xa_air_inst_dsts(ins);
-    if (((op == "l.or") || (op == "l.xor") || (op == "l.add")) &&
-        pairp(ds) &&
-        tail(ds).is_none() &&
-        al_truthy(&(xa_air_type_eq_p(xa_air_v_dst_type(head(ds)), "i64"))) &&
-        pairp(args) &&
-        pairp(tail(args)) &&
-        tail(tail(args)).is_none() &&
-        al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
-        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
-        (((xa_air_v_op_arg1(head(args)) == a) && (xa_air_v_op_arg1(nth(1, args)) == b)) ||
-            ((xa_air_v_op_arg1(head(args)) == b) && (xa_air_v_op_arg1(nth(1, args)) == a)))) {
-        xa_air_v_dst_name(head(ds))
-    } else {
-        None
-    }
-}
-
-/// The 64-bit rotate idiom in the three adjacent instructions at index i: `a = l.shl x k` and `b = l.shr x (64 - k)`
-/// in either order, then `d = l.or|l.xor|l.add a b`. Returns `(x k d a b)` (d = rotl(x, k) = rotr(x, 64 - k)) or
-/// nil; a backend may emit one rotate for the three only after proving a and b have no other use.
-pub fn xa_air_rotl_match(insts: Val, i: Val, n: Val, valtbl: Val) -> Val {
-    if (al_wrap((i + 3)) > n) {
-        None
-    } else {
-        let h0 = xa_air_rot_half(xa_air_v_inst_at(insts, i), valtbl);
-        let h1 = if h0.is_none() {
-            None
-        } else {
-            xa_air_rot_half(xa_air_v_inst_at(insts, al_wrap((i + 1))), valtbl)
-        };
-        if (h1.is_none() ||
-            al_eq(head(h0), head(h1)) ||
-            (!(nth(1, h0) == nth(1, h1))) ||
-            (!(al_wrap((nth(2, h0) + nth(2, h1))) == 64))) {
-            None
-        } else {
-            let d = xa_air_rot_comb(xa_air_v_inst_at(insts, al_wrap((i + 2))), nth(3, h0), nth(3, h1));
-            if d.is_none() {
-                None
-            } else {
-                vec![
-                    nth(1, h0),
-                    nth(2, (if al_eq(head(h0), sym("shl")) { h0 } else { h1 })),
-                    d,
-                    nth(3, h0),
-                    nth(3, h1)
-                ]
-            }
-        }
     }
 }
 

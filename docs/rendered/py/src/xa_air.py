@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2654,77 +2654,6 @@ def xa_air_v_has_imm_data_arg_p(args):
         return True
     else:
         return xa_air_v_has_imm_data_arg_p(tail(args))
-
-# `(kind x k dst)` for `dst = l.shl|l.shr x k` with an i64 var x and dst and a constant count 1..63 (kind 'shl or
-# 'shr), else nil: one half of the 64-bit rotate idiom `xa-air-rotl-match` recognizes. The count is compared with
-# generic `>=`/`<=` because an `imm-i` past the fixnum range (a BigInt such as 2^62) is a valid i64 immediate.
-def xa_air_rot_half(ins, valtbl):
-    op = str(xa_air_inst_op(ins))
-    args = xa_air_inst_args(ins)
-    ds = xa_air_inst_dsts(ins)
-    if ((al_equal(op, "l.shl") or al_equal(op, "l.shr")) and
-        pairp(ds) and
-        (tail(ds) is None) and
-        al_truthy(xa_air_type_eq_p(xa_air_v_dst_type(head(ds)), "i64")) and
-        pairp(args) and
-        pairp(tail(args)) and
-        (tail(tail(args)) is None) and
-        al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
-        al_truthy(xa_air_type_eq_p(xa_air_v_op_type(head(args), valtbl), "i64")) and
-        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
-        numberp(xa_air_v_op_arg1(nth(1, args))) and
-        (xa_air_v_op_arg1(nth(1, args)) >= 1) and
-        (xa_air_v_op_arg1(nth(1, args)) <= 63)):
-        return [
-            (sym("shl") if al_equal(op, "l.shl") else sym("shr")),
-            xa_air_v_op_arg1(head(args)),
-            xa_air_v_op_arg1(nth(1, args)),
-            xa_air_v_dst_name(head(ds))
-        ]
-    else:
-        return None
-
-# Destination of `d = l.or|l.xor|l.add a b` (either operand order, i64 d), else nil. The two rotate halves have
-# disjoint bits, so all three combine ops give the same word.
-def xa_air_rot_comb(ins, a, b):
-    op = str(xa_air_inst_op(ins))
-    args = xa_air_inst_args(ins)
-    ds = xa_air_inst_dsts(ins)
-    if ((al_equal(op, "l.or") or al_equal(op, "l.xor") or al_equal(op, "l.add")) and
-        pairp(ds) and
-        (tail(ds) is None) and
-        al_truthy(xa_air_type_eq_p(xa_air_v_dst_type(head(ds)), "i64")) and
-        pairp(args) and
-        pairp(tail(args)) and
-        (tail(tail(args)) is None) and
-        al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
-        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
-        ((al_equal(xa_air_v_op_arg1(head(args)), a) and al_equal(xa_air_v_op_arg1(nth(1, args)), b)) or
-            (al_equal(xa_air_v_op_arg1(head(args)), b) and al_equal(xa_air_v_op_arg1(nth(1, args)), a)))):
-        return xa_air_v_dst_name(head(ds))
-    else:
-        return None
-
-# The 64-bit rotate idiom in the three adjacent instructions at index i: `a = l.shl x k` and `b = l.shr x (64 - k)`
-# in either order, then `d = l.or|l.xor|l.add a b`. Returns `(x k d a b)` (d = rotl(x, k) = rotr(x, 64 - k)) or
-# nil; a backend may emit one rotate for the three only after proving a and b have no other use.
-def xa_air_rotl_match(insts, i, n, valtbl):
-    if (al_wrap((i + 3)) > n):
-        return None
-    else:
-        h0 = xa_air_rot_half(xa_air_v_inst_at(insts, i), valtbl)
-        h1 = (None if (h0 is None) else xa_air_rot_half(xa_air_v_inst_at(insts, al_wrap((i + 1))), valtbl))
-        if ((h1 is None) or
-            al_eq(head(h0), head(h1)) or
-            (not al_equal(nth(1, h0), nth(1, h1))) or
-            (not al_num_eq(al_wrap((nth(2, h0) + nth(2, h1))), 64))):
-            return None
-        else:
-            d = xa_air_rot_comb(xa_air_v_inst_at(insts, al_wrap((i + 2))), nth(3, h0), nth(3, h1))
-            if (d is None):
-                return None
-            else:
-                return [nth(1, h0), nth(2, (h0 if al_eq(head(h0), sym("shl")) else h1)), d, nth(3, h0), nth(3, h1)]
 
 # Extracts outgoing CFG edges (target-bid arg-ops nil) from a terminator's blk-ref and sw-arm arguments.
 def xa_air_v_term_edges_loop(args, blkidx, acc):

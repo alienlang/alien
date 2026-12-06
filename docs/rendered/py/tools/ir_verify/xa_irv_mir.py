@@ -700,7 +700,7 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
     )
 
 # Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
-# FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
+# FSGSBASE 177..178, paddb 179);
 # `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
 def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet):
     if (not pairp(ins)):
@@ -710,12 +710,11 @@ def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSe
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 183) or
+            (op > 181) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
-            al_num_eq(op, 149) or
-            al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..183: " + str(op))
+            al_num_eq(op, 149)):
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..181: " + str(op))
         elif (al_num_eq(op, 177) or al_num_eq(op, 178)):
             if (not (al_num_eq(alen, 2) and al_truthy(xav_reg_ok_p(nth(1, ins))))):
                 return (fn_name + "@" + str(idx) + ": invalid FSGSBASE reg operand in op " + str(op))
@@ -882,15 +881,6 @@ def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSe
                 return None
             else:
                 return (fn_name + "@" + str(idx) + ": invalid xor-rr32 operands")
-        elif al_num_eq(op, 183):
-            if (al_num_eq(alen, 3) and
-                al_truthy(xav_reg_ok_p(nth(1, ins))) and
-                numberp(nth(2, ins)) and
-                (nth(2, ins) >= 0) and
-                (nth(2, ins) <= 63)):
-                return None
-            else:
-                return (fn_name + "@" + str(idx) + ": rotate immediate out of 0..63 in op 183")
         else:
             return xav_amir_check_inst_labels(ins, fn_name, idx, local_lbls, fn_entries, code_lbls, op, alen)
 

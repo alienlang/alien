@@ -505,7 +505,7 @@ function xavAirMirPosGroup02(): readonly unknown[] {
   ];
 }
 
-/** Positive MIR fixtures 03, entries 32-46 of xav-air-mir-positive-tests, in original suite order. */
+/** Positive MIR fixtures 03, entries 32-45 of xav-air-mir-positive-tests, in original suite order. */
 // local
 function xavAirMirPosGroup03(): readonly unknown[] {
   return [
@@ -634,7 +634,6 @@ function xavAirMirPosGroup03(): readonly unknown[] {
     xavAmirPos("air-mir-pos-o2r37-std-static-tags", "xfn_o2r37_pos_2", 2n, true, [0n, "xfn_o2r37_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [12n, 4n, 16n], [142n, 5n, -16n, 7n], [142n, 5n, -24n, 7n], [15n, 0n, "std_xclo:foo_xfn_1"], [11n, 0n, 4n], [3n, 5n, -16n, 0n], [15n, 0n, "std_xstr_1"], [11n, 0n, 2n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-o2r37-prefixed-value-slots", "xfn_o2r37_pos_3", 2n, true, [0n, "xfn_o2r37_pos_3"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [12n, 4n, 16n], [142n, 5n, -16n, 7n], [142n, 5n, -24n, 7n], [16n, 0n, "std_xsym_1"], [3n, 5n, -16n, 0n], [16n, 0n, "o1a2b3c4d_2_xq_3"], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-o2r37-entries-named-like-data", "xfn_o2r37_pos_4", 0n, true, [0n, "xfn_o2r37_pos_4"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn:foo_xjtbl_1"], [59n, 11n], [15n, 11n, "std_xfn:foo_xclo_1"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-r16-ror64-op183", "xfn_r16r_pos_1", 0n, true, [0n, "xfn_r16r_pos_1"], [1n, 0n, 7n], [183n, 0n, 33n], [1n, 1n, 6n], [183n, 1n, 1n], [183n, 1n, 63n], [21n]),
     xavAmirPos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0n, true, [0n, "xfn_o2r37_pos_5"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_pos_5"], [47n, "xstr_0"], [47n, "xfn_o2r37_pos_5"], [47n, "std_xclo:foo_xfn_1"], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n]),
     cons(
       "air-pos-r28-builtin-clo-strbuf-fd",
@@ -3096,9 +3095,7 @@ function xavAirNegExpectedGroup06(): XaiStrPairList {
     cons(
       "air-mir-neg-r16-in-nursery-raw-root",
       "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
-    ),
-    cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182")
+    )
   ];
 }
 

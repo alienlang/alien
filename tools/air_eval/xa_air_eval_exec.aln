@@ -54,12 +54,6 @@
        (xaire-req-arity 1 "rt_f64_unbox" vals
          (xaire-ok* ((fv (xaire-rt-unbox-f64 (nth 0 vals) dgen mem)))
            (values t (list (xaire-mk-f64 fv))))))
-      ;; The raw-f64 f64-vec-sum / f64-vec-dot entries H2L calls: the boxed routine's value as an f64 register value.
-      (("rt_b_f64_vec_sum_u" "rt_b_f64_vec_dot_u")
-       (let ((bname (if (equal rname "rt_b_f64_vec_sum_u") "rt_b_f64_vec_sum" "rt_b_f64_vec_dot")))
-         (xaire-ok* ((rs (xaire-call-packed-rt bname (xaire-packed-rt-spec bname) vals st)))
-           (xaire-ok* ((fv (xaire-rt-unbox-f64 (car rs) dgen mem)))
-             (values t (list (xaire-mk-f64 fv)))))))
       (("rt_val_to_i64" "rt_val_to_raw_i64")
        (xaire-req-arity 1 rname vals
          (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))

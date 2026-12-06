@@ -2640,6 +2640,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		k27 := xalStFinishT12(leanBin, tmpDir, xalStPrepT12(leanBin, tmpDir, usePre), nil, usePre)
 		k28 := xalStNativePrimReject()
 		k29 := xalStFinishBytes(leanBin, tmpDir, xalStPrepBytes(leanBin, tmpDir, usePre), nil, usePre)
+		k30 := xalStFinishT14(leanBin, tmpDir, xalStPrepT14(leanBin, tmpDir, usePre), nil, usePre)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2721,7 +2722,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																																						return alAnd(
 																																																							k26,
 																																																							func() any {
-																																																								return alAnd(k27, func() any { return alAnd(k28, func() any { return k29 }) })
+																																																								return alAnd(
+																																																									k27,
+																																																									func() any {
+																																																										return alAnd(k28, func() any { return alAnd(k29, func() any { return k30 }) })
+																																																									},
+																																																								)
 																																																							},
 																																																						)
 																																																					},
@@ -2829,6 +2835,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p26 := xalStPrepT11Intnum(leanBin, tmpDir, true)
 		p27 := xalStPrepT12(leanBin, tmpDir, true)
 		p29 := xalStPrepBytes(leanBin, tmpDir, true)
+		p30 := xalStPrepT14(leanBin, tmpDir, true)
 		jobs := xalStCollectJobs(
 			[]any{
 				p9,
@@ -2842,6 +2849,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 				p22,
 				p26,
 				p27,
+				p30,
 				p15,
 				p4,
 				p7,
@@ -2887,6 +2895,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k27 := xalStFinishT12(leanBin, tmpDir, p27, resMap, true)
 		k28 := xalStNativePrimReject()
 		k29 := xalStFinishBytes(leanBin, tmpDir, p29, resMap, true)
+		k30 := xalStFinishT14(leanBin, tmpDir, p30, resMap, true)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2968,7 +2977,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																																						return alAnd(
 																																																							k26,
 																																																							func() any {
-																																																								return alAnd(k27, func() any { return alAnd(k28, func() any { return k29 }) })
+																																																								return alAnd(
+																																																									k27,
+																																																									func() any {
+																																																										return alAnd(k28, func() any { return alAnd(k29, func() any { return k30 }) })
+																																																									},
+																																																								)
 																																																							},
 																																																						)
 																																																					},

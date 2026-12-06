@@ -2750,7 +2750,6 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     case 35n:
     case 36n:
     case 137n:
-    case 183n:
     {
       return xaLeanPushShiftimm(op, nth(1n, ins), nth(2n, ins), acc);
     }

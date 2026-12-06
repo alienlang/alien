@@ -85,18 +85,7 @@ xaire_call_rt(Rname, Vals, St) ->
                     {values, true, [xaire_mk_f64(fv)]}
                 )
             );
-            AlCase_8 when AlCase_8 =:= "rt_b_f64_vec_sum_u"; AlCase_8 =:= "rt_b_f64_vec_dot_u" -> Bname = case (Rname =:= "rt_b_f64_vec_sum_u") of
-                true -> "rt_b_f64_vec_sum";
-                false -> "rt_b_f64_vec_dot"
-            end,
-            xaire_ok_star_(
-                (rs(xaire_call_packed_rt(Bname, xaire_packed_rt_spec(Bname), Vals, St)))(),
-                xaire_ok_star_(
-                    (fv(xaire_rt_unbox_f64(al_car(rs), dgen, mem)))(),
-                    {values, true, [xaire_mk_f64(fv)]}
-                )
-            );
-            AlCase_9 when AlCase_9 =:= "rt_val_to_i64"; AlCase_9 =:= "rt_val_to_raw_i64" -> xaire_req_arity(
+            AlCase_8 when AlCase_8 =:= "rt_val_to_i64"; AlCase_8 =:= "rt_val_to_raw_i64" -> xaire_req_arity(
                 1,
                 Rname,
                 Vals,
@@ -135,8 +124,8 @@ xaire_call_rt(Rname, Vals, St) ->
                     end
                 end
             );
-            AlCase_10 when AlCase_10 =:= "rt_w1d_in_nursery"; AlCase_10 =:= "rt_w1d_strbuf_writable"; AlCase_10 =:= "rt_w1d_vec_writable" -> xaire_req_arity(1, Rname, Vals, {values, true, [xaire_mk_i64(0)]});
-            AlCase_11 when AlCase_11 =:= "rt_b_f64_add"; AlCase_11 =:= "rt_b_f64_sub"; AlCase_11 =:= "rt_b_f64_mul"; AlCase_11 =:= "rt_b_f64_div" -> xaire_req_arity(
+            AlCase_9 when AlCase_9 =:= "rt_w1d_in_nursery"; AlCase_9 =:= "rt_w1d_strbuf_writable"; AlCase_9 =:= "rt_w1d_vec_writable" -> xaire_req_arity(1, Rname, Vals, {values, true, [xaire_mk_i64(0)]});
+            AlCase_10 when AlCase_10 =:= "rt_b_f64_add"; AlCase_10 =:= "rt_b_f64_sub"; AlCase_10 =:= "rt_b_f64_mul"; AlCase_10 =:= "rt_b_f64_div" -> xaire_req_arity(
                 2,
                 Rname,
                 Vals,
@@ -162,7 +151,7 @@ xaire_call_rt(Rname, Vals, St) ->
                     {values, true, [xaire_wrap_arena(f64sqrt(fa), astk)]}
                 )
             );
-            AlCase_12 when AlCase_12 =:= "rt_b_f64_lt"; AlCase_12 =:= "rt_b_f64_gt"; AlCase_12 =:= "rt_b_f64_eq" -> xaire_req_arity(
+            AlCase_11 when AlCase_11 =:= "rt_b_f64_lt"; AlCase_11 =:= "rt_b_f64_gt"; AlCase_11 =:= "rt_b_f64_eq" -> xaire_req_arity(
                 2,
                 Rname,
                 Vals,
