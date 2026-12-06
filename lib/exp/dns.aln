@@ -394,32 +394,34 @@
                     (let (((next !strbuf) (strbuf-push-byte! lbl c1))) (parse-label-esc s (fx+ i 2) n next)))))))
           ((fx>= (strbuf-len lbl) 63) (values "label exceeds 63 bytes" i ""))
           (t (let (((next !strbuf) (strbuf-push-byte! lbl c))) (parse-label-esc s (fx+ i 1) n next)))))))
-  ;; Scans a plain label until '.' or '\' or end, falling back to parse-label-esc on '\'.
-  (def- parse-label-fast ((s str) (start i64) (i i64) (n i64)) -> (values str i64 str)
-    (if (fx>= i n)
-      (if (fx> (fx- i start) 63) (values "label exceeds 63 bytes" i "") (values "" i (sub s start i)))
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 46) (if (fx> (fx- i start) 63) (values "label exceeds 63 bytes" i "") (values "" (fx+ i 1) (sub s start i))))
-          ((fx= c 92)
-           (if (fx> (fx- i start) 63) (values "label exceeds 63 bytes" i "")
-             (let* (((sb !strbuf) (strbuf-new 64)) ((pre !strbuf) (strbuf-push-slice! sb s start i)))
-               (parse-label-esc s i n pre))))
-          ((fx>= (fx- i start) 63) (values "label exceeds 63 bytes" i ""))
-          (t (parse-label-fast s start (fx+ i 1) n))))))
-  ;; Loops over presentation-format labels in s[i..n), appending wire-format labels into out.
+  ;; Scan the plain label span without slicing it; only escaped labels need a temporary byte string.
+  (def- parse-label-fast ((s str) (start i64) (i i64) (n i64)) -> (values str i64 (? str) i64)
+    (let ((ll (fx- i start)))
+      (cond
+        ((fx>= i n) (values "" i nil ll))
+        (t (let ((c (byte s i)))
+             (cond
+               ((fx= c 46) (values "" (fx+ i 1) nil ll))
+               ((fx= c 92)
+                (let* (((sb !strbuf) (strbuf-new 64)) ((pre !strbuf) (strbuf-push-slice! sb s start i)))
+                  (bind ((err str) (next i64) (lbl str)) (parse-label-esc s i n pre)
+                    (values err next lbl (len lbl)))))
+               ((fx>= ll 63) (values "label exceeds 63 bytes" i nil 0))
+               (else (parse-label-fast s start (fx+ i 1) n))))))))
+  ;; Copy validated presentation labels directly into their final wire buffer.
   (def- parse-name-loop ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result DnsName str)
     (if (fx>= i n)
-      (let (((fin !strbuf) (strbuf-push-byte! out 0))) (res/Ok (make-dnsname (strbuf-to-str fin))))
-      (bind ((err str) (next-i i64) (lbl str)) (parse-label-fast s i i n)
-        (let ((ll (len lbl)))
-          (cond
-            ((fx> (len err) 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': " err)))
-            ((fx= ll 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty label")))
-            ((fx> (fx+ (strbuf-len out) (fx+ 1 ll)) 254)
-             (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
-            (t (let* (((s1 !strbuf) (strbuf-push-byte! out ll)) ((s2 !strbuf) (strbuf-push-str! s1 lbl)))
-                 (parse-name-loop s next-i n s2))))))))
+      (res/Ok (make-dnsname (strbuf-to-str (strbuf-push-byte! out 0))))
+      (bind ((err str) (next-i i64) (lbl (? str)) (ll i64)) (parse-label-fast s i i n)
+        (cond
+          ((fx> (len err) 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': " err)))
+          ((fx= ll 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty label")))
+          ((fx> (fx+ (strbuf-len out) (fx+ 1 ll)) 254)
+           (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
+          (else (let (((s1 !strbuf) (strbuf-push-byte! out ll)))
+                  (parse-name-loop s next-i n
+                                   (if (null lbl) (strbuf-push-slice! s1 s i (fx+ i ll))
+                                     (strbuf-push-str! s1 lbl)))))))))
   ;; Parses an RFC 1035 / RFC 4343 presentation domain name (\., \\, \DDD) into a validated DnsName.
   (def (dns-name-parse a) ((raw a)) -> (res/Result DnsName str)
     (if (not (stringp raw)) (res/Err "dns: domain name must be a string")
@@ -604,10 +606,8 @@
   ;; Packs 8 hextets with optional zero-compression gap into a 16-byte AAAA RDATA string.
   (def- pack-v6-bytes ((v (vec i64 8)) (gap i64) (pad i64) (i i64) (sb !strbuf)) -> str
     (if (fx>= i 8) (strbuf-to-str sb)
-      (let* ((h (cond ((fx< i gap) (at v i)) ((fx< i (fx+ gap pad)) 0) (t (at v (fx- i pad)))))
-             ((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr h 8) 255)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand h 255))))
-        (pack-v6-bytes v gap pad (fx+ i 1) s2))))
+      (let ((h (cond ((fx< i gap) (at v i)) ((fx< i (fx+ gap pad)) 0) (t (at v (fx- i pad))))))
+        (pack-v6-bytes v gap pad (fx+ i 1) (put-be16 sb h)))))
   ;; Converts an RFC 4291 / RFC 5952 IPv6 string into its 16-byte AAAA RDATA representation.
   (def (dns-ipv6-parse a) ((raw a)) -> (res/Result str str)
     (if (not (stringp raw))
@@ -648,7 +648,7 @@
         ((fx> d1 0) (let (((s1 !strbuf) (strbuf-push-byte! sb (hex-ch d1)))) (strbuf-push-byte! s1 (hex-ch d0))))
         (t (strbuf-push-byte! sb (hex-ch d0))))))
   ;; Reads the i-th big-endian 16-bit hextet from 16-byte AAAA RDATA b.
-  (def- v6-hextet ((b str) (i i64)) -> i64 (fxor (fxshl (byte b (fxshl i 1)) 8) (byte b (fx+ (fxshl i 1) 1))))
+  (def- v6-hextet ((b str) (i i64)) -> i64 (bytes-u16be-at b (fxshl i 1)))
   ;; Finds the leftmost longest run of >= 2 zero hextets in 16-byte b, returning (values start len).
   (def- v6-best-zeros ((b str) (i i64) (cur-s i64) (cur-l i64) (best-s i64) (best-l i64)) -> (values i64 i64)
     (cond
@@ -1195,19 +1195,16 @@
   (def- (fail a) ((msg str)) -> a (return-val (res/Err (cat "dns: " msg))))
   ;; Aborts the enclosing catch-return boundary from a strbuf-producing emitter.
   (def- fail-sb ((msg str)) -> !strbuf (return-val (res/Err (cat "dns: " msg))))
-  ;; Reads a big-endian unsigned 16-bit integer at offset i in s.
-  (def- be16 ((s str) (i i64)) -> i64 (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
-  ;; Reads a big-endian unsigned 32-bit integer at offset i in s.
-  (def- be32 ((s str) (i i64)) -> i64 (fxor (fxshl (be16 s i) 16) (be16 s (fx+ i 2))))
   ;; Checks that k additional bytes fit in sb within cap before writing.
   (def- room ((sb !strbuf) (k i64) (cap i64)) -> !strbuf
     (if (fx> (fx+ (strbuf-len sb) k) cap) (fail-sb "encoded message exceeds max-bytes") sb))
   ;; Appends a big-endian uint16 to sb (caller has checked room).
   (def- put-be16 ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))) (strbuf-push-byte! s1 (fxand v 255))))
+    (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
   ;; Appends a big-endian uint32 to sb (caller has checked room).
   (def- put-be32 ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((s1 !strbuf) (put-be16 sb (fxand (fxshr v 16) 65535)))) (put-be16 s1 (fxand v 65535))))
+    (strbuf-push-u32! sb (fxor (fxor (fxand (fxshr v 24) 255) (fxand (fxshr v 8) 65280))
+                              (fxor (fxand (fxshl v 8) 16711680) (fxshl (fxand v 255) 24)))))
 
   ;; === Hardened RFC 1035 / RFC 6891 wire-format decoder (O(1) visited map) ===
   ;; Multi-hop compressed name decoder using an O(1) visited map for cycle, hop-limit, reserved-bit, and byte guards.
@@ -1232,7 +1229,7 @@
                     (dec-name-comp wire pkt-len cnext next-pos s1 visited allow-fwd hops max-hops max-nb used-nb))))))
           ((fx= tag 192)
            (if (fx> (fx+ cur 2) pkt-len) (fail "truncated compression pointer")
-             (let ((ptr (fxor (fxshl (fxand b 63) 8) (byte wire (fx+ cur 1)))) (nhops (fx+ hops 1)))
+             (let ((ptr (fxand (bytes-u16be-at wire cur) 16383)) (nhops (fx+ hops 1)))
                (cond
                  ((or (fx= ptr cur) (has visited cur) (has visited ptr)) (fail "compression pointer cycle"))
                  ((fx< ptr 12) (fail "compression pointer targets header"))
@@ -1262,7 +1259,7 @@
                (t (dec-name-oneptr wire pkt-len tstart cnext next-pos first-pos allow-fwd max-hops max-nb used-nb)))))
           ((fx= tag 192)
            (if (fx> (fx+ cur 2) pkt-len) (fail "truncated compression pointer")
-             (let ((ptr (fxor (fxshl (fxand b 63) 8) (byte wire (fx+ cur 1)))))
+             (let ((ptr (fxand (bytes-u16be-at wire cur) 16383)))
                (cond
                  ((or (fx= ptr cur) (fx= cur first-pos) (fx= ptr first-pos)) (fail "compression pointer cycle"))
                  ((fx< ptr 12) (fail "compression pointer targets header"))
@@ -1295,7 +1292,7 @@
            (cond
              ((not allow-ptr) (fail "compression pointer forbidden in uncompressed field"))
              ((fx> (fx+ pos 2) limit) (fail "truncated compression pointer"))
-             (t (let ((ptr (fxor (fxshl (fxand b 63) 8) (byte wire (fx+ pos 1)))) (next-pos (fx+ pos 2)))
+             (t (let ((ptr (fxand (bytes-u16be-at wire pos) 16383)) (next-pos (fx+ pos 2)))
                   (cond
                     ((fx= ptr pos) (fail "compression pointer cycle"))
                     ((fx< ptr 12) (fail "compression pointer targets header"))
@@ -1322,7 +1319,7 @@
          (t (reverse acc))))
       ((fx> (fx+ pos 4) rend) (fail "truncated OPT option header"))
       (t
-       (let* ((code (be16 wire pos)) (olen (be16 wire (fx+ pos 2)))
+       (let* ((code (bytes-u16be-at wire pos)) (olen (bytes-u16be-at wire (fx+ pos 2)))
               (dstart (fx+ pos 4)) (dend (fx+ dstart olen)))
          (if (fx> dend rend) (fail "truncated OPT option data")
            (dec-opt-tlv-loop wire dend rend (cons (make-dnsoptoption code (sub wire dstart dend)) acc)))))))
@@ -1340,19 +1337,19 @@
         (6 (bind ((mname DnsName) (p1 i64) (u1 i64)) (dec-name-fast wire pkt-len rstart rstart rend t allow-fwd max-hops max-nb used-nb)
              (bind ((rname DnsName) (p2 i64) (u2 i64)) (dec-name-fast wire pkt-len p1 p1 rend t allow-fwd max-hops max-nb u1)
                (if (fx= (fx- rend p2) 20)
-                 (values (DnsSOA mname rname (be32 wire p2) (be32 wire (fx+ p2 4)) (be32 wire (fx+ p2 8))
-                                 (be32 wire (fx+ p2 12)) (be32 wire (fx+ p2 16))) u2)
+                 (values (DnsSOA mname rname (bytes-u32be-at wire p2) (bytes-u32be-at wire (fx+ p2 4)) (bytes-u32be-at wire (fx+ p2 8))
+                                 (bytes-u32be-at wire (fx+ p2 12)) (bytes-u32be-at wire (fx+ p2 16))) u2)
                  (fail "invalid SOA RDATA length")))))
         (12 (bind ((nm DnsName) (np i64) (nu i64)) (dec-name-fast wire pkt-len rstart rstart rend t allow-fwd max-hops max-nb used-nb)
               (if (fx= np rend) (values (DnsPTR nm) nu) (fail "trailing bytes in PTR RDATA"))))
         (15 (if (fx< rdlen 3) (fail "truncated MX RDATA")
               (bind ((nm DnsName) (np i64) (nu i64)) (dec-name-fast wire pkt-len (fx+ rstart 2) (fx+ rstart 2) rend t allow-fwd max-hops max-nb used-nb)
-                (if (fx= np rend) (values (DnsMX (be16 wire rstart) nm) nu) (fail "trailing bytes in MX RDATA")))))
+                (if (fx= np rend) (values (DnsMX (bytes-u16be-at wire rstart) nm) nu) (fail "trailing bytes in MX RDATA")))))
         (16 (if (fx< rdlen 1) (fail "empty TXT RDATA") (values (DnsTXT (dec-txt-loop wire rstart rend nil)) used-nb)))
         (28 (if (fx= rdlen 16) (values (DnsAAAA (sub wire rstart rend)) used-nb) (fail "AAAA RDATA must be 16 bytes")))
         (33 (if (fx< rdlen 7) (fail "truncated SRV RDATA")
               (bind ((nm DnsName) (np i64) (nu i64)) (dec-name-fast wire pkt-len (fx+ rstart 6) (fx+ rstart 6) rend t allow-fwd max-hops max-nb used-nb)
-                (if (fx= np rend) (values (DnsSRV (be16 wire rstart) (be16 wire (fx+ rstart 2)) (be16 wire (fx+ rstart 4)) nm) nu)
+                (if (fx= np rend) (values (DnsSRV (bytes-u16be-at wire rstart) (bytes-u16be-at wire (fx+ rstart 2)) (bytes-u16be-at wire (fx+ rstart 4)) nm) nu)
                   (fail "trailing bytes in SRV RDATA")))))
         (41 (cond
               ((not allow-opt) (fail "OPT pseudo-RR is only allowed in additional section"))
@@ -1362,15 +1359,15 @@
                                  (fx= (fxand (fxshr ttl 15) 1) 1) (fxand ttl 32767)
                                  (dec-opt-tlv-loop wire rstart rend nil)) used-nb))))
         (43 (if (fx< rdlen 5) (fail "truncated DS RDATA")
-              (values (DnsDS (be16 wire rstart) (byte wire (fx+ rstart 2)) (byte wire (fx+ rstart 3))
+              (values (DnsDS (bytes-u16be-at wire rstart) (byte wire (fx+ rstart 2)) (byte wire (fx+ rstart 3))
                              (sub wire (fx+ rstart 4) rend)) used-nb)))
         (46 (if (fx< rdlen 19) (fail "truncated RRSIG RDATA")
               (bind ((sg DnsName) (np i64) (nu i64)) (dec-name-fast wire pkt-len (fx+ rstart 18) (fx+ rstart 18) rend nil allow-fwd max-hops max-nb used-nb)
-                (values (DnsRRSIG (be16 wire rstart) (byte wire (fx+ rstart 2)) (byte wire (fx+ rstart 3))
-                                  (be32 wire (fx+ rstart 4)) (be32 wire (fx+ rstart 8)) (be32 wire (fx+ rstart 12))
-                                  (be16 wire (fx+ rstart 16)) sg (sub wire np rend)) nu))))
+                (values (DnsRRSIG (bytes-u16be-at wire rstart) (byte wire (fx+ rstart 2)) (byte wire (fx+ rstart 3))
+                                  (bytes-u32be-at wire (fx+ rstart 4)) (bytes-u32be-at wire (fx+ rstart 8)) (bytes-u32be-at wire (fx+ rstart 12))
+                                  (bytes-u16be-at wire (fx+ rstart 16)) sg (sub wire np rend)) nu))))
         (48 (if (fx< rdlen 4) (fail "truncated DNSKEY RDATA")
-              (values (DnsDNSKEY (be16 wire rstart) (byte wire (fx+ rstart 2)) (byte wire (fx+ rstart 3))
+              (values (DnsDNSKEY (bytes-u16be-at wire rstart) (byte wire (fx+ rstart 2)) (byte wire (fx+ rstart 3))
                                  (sub wire (fx+ rstart 4) rend)) used-nb)))
         (257 (if (fx< rdlen 3) (fail "truncated CAA RDATA")
                (let ((fl (byte wire rstart)) (tl (byte wire (fx+ rstart 1))))
@@ -1386,7 +1383,7 @@
       (bind ((nm DnsName) (p1 i64) (u1 i64)) (dec-name-fast wire pkt-len pos pos pkt-len t allow-fwd max-hops max-nb used-nb)
         (if (fx> (fx+ p1 4) pkt-len) (fail "truncated question")
           (dec-questions wire pkt-len (fx+ p1 4) (fx- left 1) allow-fwd max-hops max-nb u1
-                         (cons (make-dnsquestion nm (be16 wire p1) (be16 wire (fx+ p1 2))) acc))))))
+                         (cons (make-dnsquestion nm (bytes-u16be-at wire p1) (bytes-u16be-at wire (fx+ p1 2))) acc))))))
   ;; Decodes left resource records from wire starting at pos, returning (values rrs next-pos used-nb).
   (def- dec-rrs ((wire str) (pkt-len i64) (pos i64) (left i64) (allow-opt bool) (opt-seen bool)
                  (allow-fwd bool) (max-hops i64) (max-nb i64) (used-nb i64) (acc (list DnsRR)))
@@ -1394,8 +1391,8 @@
     (if (fx= left 0) (values (if (or (null acc) (null (cdr acc))) acc (reverse acc)) pos used-nb)
       (bind ((nm DnsName) (p1 i64) (u1 i64)) (dec-name-fast wire pkt-len pos pos pkt-len t allow-fwd max-hops max-nb used-nb)
         (if (fx> (fx+ p1 10) pkt-len) (fail "truncated resource record header")
-          (let* ((rtype (be16 wire p1)) (rclass (be16 wire (fx+ p1 2))) (ttl (be32 wire (fx+ p1 4)))
-                 (rdlen (be16 wire (fx+ p1 8))) (rstart (fx+ p1 10)) (rend (fx+ rstart rdlen)))
+          (let* ((rtype (bytes-u16be-at wire p1)) (rclass (bytes-u16be-at wire (fx+ p1 2))) (ttl (bytes-u32be-at wire (fx+ p1 4)))
+                 (rdlen (bytes-u16be-at wire (fx+ p1 8))) (rstart (fx+ p1 10)) (rend (fx+ rstart rdlen)))
             (if (fx> rend pkt-len) (fail "truncated resource record RDATA")
               (bind ((rd DnsRData) (u2 i64))
                     (dec-rdata wire pkt-len nm rtype rclass ttl rstart rend allow-opt opt-seen allow-fwd max-hops max-nb u1)
@@ -1407,13 +1404,13 @@
     (cond
       ((fx> n max-b) (fail "message exceeds max-bytes"))
       ((fx< n 12) (fail "truncated header (need 12 bytes)"))
-      (t (let* ((id (be16 wire 0)) (flags (be16 wire 2))
+      (t (let* ((id (bytes-u16be-at wire 0)) (flags (bytes-u16be-at wire 2))
                 (qr (fx= (fxand (fxshr flags 15) 1) 1)) (opcode (fxand (fxshr flags 11) 15))
                 (aa (fx= (fxand (fxshr flags 10) 1) 1)) (tc (fx= (fxand (fxshr flags 9) 1) 1))
                 (rd (fx= (fxand (fxshr flags 8) 1) 1)) (ra (fx= (fxand (fxshr flags 7) 1) 1))
                 (z (fx= (fxand (fxshr flags 6) 1) 1)) (ad (fx= (fxand (fxshr flags 5) 1) 1))
                 (cd (fx= (fxand (fxshr flags 4) 1) 1)) (rcode (fxand flags 15))
-                (qd (be16 wire 4)) (an (be16 wire 6)) (ns (be16 wire 8)) (ar (be16 wire 10))
+                (qd (bytes-u16be-at wire 4)) (an (bytes-u16be-at wire 6)) (ns (bytes-u16be-at wire 8)) (ar (bytes-u16be-at wire 10))
                 (tot-rr (fx+ an (fx+ ns ar))))
            (cond
              ((and strict-z z) (fail "reserved header Z bit is non-zero"))
@@ -1870,7 +1867,7 @@
             (cond
               ((fx< o 0) (res/Err "dns: TCP offset out of range"))
               ((fx> (fx+ o 2) n) (res/Err "dns: truncated TCP length prefix"))
-              (t (let* ((flen (be16 s o)) (end (fx+ (fx+ o 2) flen)))
+              (t (let* ((flen (bytes-u16be-at s o)) (end (fx+ (fx+ o 2) flen)))
                    (cond
                      ((fx< flen 12) (res/Err "dns: TCP frame shorter than 12-byte DNS header"))
                      ((fx> end n) (res/Err "dns: truncated TCP frame body"))
@@ -1878,7 +1875,7 @@
   ;; Tail-recursive O(N) scan extracting all complete TCP frames from s[off..n); rest-offset -1 flags a runt frame.
   (def- unframe-tcp-loop ((s str) (off i64) (n i64) (acc (list str))) -> (pair (list str) i64)
     (if (fx> (fx+ off 2) n) (cons (reverse acc) off)
-      (let* ((flen (be16 s off)) (end (fx+ (fx+ off 2) flen)))
+      (let* ((flen (bytes-u16be-at s off)) (end (fx+ (fx+ off 2) flen)))
         (cond
           ((fx< flen 12) (cons nil -1))
           ((fx> end n) (cons (reverse acc) off))

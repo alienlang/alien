@@ -2,7 +2,7 @@
 (module exp.http1_lex
   (import result :as res)
   (export digit? hex-val ows? field-byte? tchar? qdtext? cookie-octet? all-tchar-loop all-vchar-loop
-    all-field-bytes-loop ascii-ieq? span-ieq-lower? skip-ows rskip-ows scan-tchars sub-ascii-lower
+    all-field-bytes-loop skip-printable-ascii ascii-ieq? span-ieq-lower? skip-ows rskip-ows scan-tchars sub-ascii-lower
     find-byte-in valid-host-value? parse-uint-bounded-loop parse-cl-item parse-te-field-loop
     scan-connection-loop valid-http-version? parse-status-code)
 
@@ -32,16 +32,13 @@
         (and (fx>= b 32) (fx<= b 126))
         (fx>= b 128)))
 
-  ;; Returns t when b is an RFC 9110 section 5.6.2 token character (tchar).
+  ;; Inline the RFC 9110 class table for octets already read from a string.
+  (defmacro tchar-byte? (b)
+    `(fx= (byte "0000000000000000000000000000000001011111001101101111111111000000011111111111111111111111111000111111111111111111111111111110101000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ,b) 49))
+
+  ;; Shared classifier for other internal HTTP scanners.
   (def- tchar? ((b i64)) -> bool
-    (cond
-      ((and (fx>= b 97) (fx<= b 122)) t)
-      ((and (fx>= b 65) (fx<= b 90)) t)
-      ((and (fx>= b 48) (fx<= b 57)) t)
-      ((or (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
-           (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
-           (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)) t)
-      (t nil)))
+    (and (fx>= b 0) (fx<= b 255) (tchar-byte? b)))
 
   ;; Returns t when b is a valid RFC 9110 qdtext byte inside a quoted-string.
   (def- qdtext? ((b i64)) -> bool
@@ -66,8 +63,18 @@
   (def- all-tchar-loop ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
-      ((tchar? (byte s i)) (all-tchar-loop s (fx+ i 1) end))
+      ((tchar-byte? (byte s i)) (all-tchar-loop s (fx+ i 1) end))
       (t nil)))
+
+  ;; Skip seven printable ASCII lanes per step. If a lane might be special, leave the whole word to the caller.
+  (def- skip-printable-ascii ((s str) (i i64) (end i64)) -> i64
+    (if (fx> (fx+ i 7) end) i
+      (let* ((x (bytes-u56-at s i))
+             (hi 36170086419038336) ;; 0x80808080808080
+             (low (fx- x 9042521604759584)) ;; 0x20202020202020
+             (del (fx+ x 282578800148737))) ;; 0x01010101010101
+        (if (and (fx= (fxand x hi) 0) (fx= (fxand low hi) 0) (fx= (fxand del hi) 0))
+          (skip-printable-ascii s (fx+ i 7) end) i))))
 
   ;; Returns t when every byte in s[i .. end) is VCHAR (0x21..0x7E).
   (def- all-vchar-loop ((s str) (i i64) (end i64)) -> bool
@@ -78,10 +85,11 @@
 
   ;; Returns t when every byte in s[i .. end) satisfies field-byte? (zero CTL/CR/LF/NUL/DEL).
   (def- all-field-bytes-loop ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((field-byte? (byte s i)) (all-field-bytes-loop s (fx+ i 1) end))
-      (t nil)))
+    (let ((p (skip-printable-ascii s i end)))
+      (cond
+        ((fx>= p end) t)
+        ((field-byte? (byte s p)) (all-field-bytes-loop s (fx+ p 1) end))
+        (t nil))))
 
   ;; Returns t when slices a[0..n) and b[0..n) match under ASCII case-insensitive comparison.
   (def- ascii-ieq-loop ((a str) (b str) (i i64) (n i64)) -> bool
@@ -123,7 +131,7 @@
 
   ;; Advances index i past RFC 9110 tchar bytes within [i .. end).
   (def- scan-tchars ((s str) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (tchar? (byte s i)))
+    (if (and (fx< i end) (tchar-byte? (byte s i)))
       (scan-tchars s (fx+ i 1) end)
       i))
 
@@ -131,12 +139,29 @@
   (def- sub-ascii-lower ((s str) (start i64) (end i64)) -> str
     (string-downcase (sub s start end)))
 
-  ;; Finds first occurrence of target byte in s[i .. end), or -1 if absent, never scanning past end.
-  (def- find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
+  ;; Check the last few bytes or the first word with a candidate lane.
+  (def- find-byte-tail ((s str) (i i64) (end i64) (target i64)) -> i64
     (cond
       ((fx>= i end) -1)
       ((fx= (byte s i) target) i)
-      (t (find-byte-in s (fx+ i 1) end target))))
+      (else (find-byte-tail s (fx+ i 1) end target))))
+
+  ;; Find a byte using zero-lane detection on bounded words. No probe crosses a line or field boundary.
+  (def- find-byte-words ((s str) (i i64) (end i64) (target i64) (lanes i64)) -> i64
+    (if (fx> (fx+ i 7) end) (find-byte-tail s i end target)
+      (let* ((x (fxxor (bytes-u56-at s i) lanes))
+             (z (fxand (fx- x 282578800148737) (fxxor x -1))))
+        (if (fx= (fxand z 36170086419038336) 0)
+          (find-byte-words s (fx+ i 7) end target lanes)
+          (find-byte-tail s i (fx+ i 7) target)))))
+
+  ;; Use the runtime's vector scan only when the requested range reaches the end of the string.
+  (def- find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
+    (cond
+      ((fx>= i end) -1)
+      ((fx= end (len s)) (bytes-find-byte s i target))
+      ((fx< (fx- end i) 14) (find-byte-tail s i end target))
+      (else (find-byte-words s i end target (fx* target 282578800148737)))))
 
   ;; Validates port digits s[i .. end) as a non-empty decimal integer in 0..65535.
   (def- valid-port-loop ((s str) (i i64) (end i64) (acc i64)) -> bool
