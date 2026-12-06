@@ -2,7 +2,12 @@
 
 (module bench_docs_svg
   (export build-svg-compile-time build-svg-steady-state build-svg-verification build-svg-tokens
-          build-svg-code-and-binary build-svg-concurrency build-svg-ml build-svg-ml-inference)
+          build-svg-code-and-binary build-svg-concurrency build-svg-ml build-svg-ml-inference
+          svg-card-head svg-divider svg-finish emit-legend-loop emit-panel-frame
+          emit-two-panel-badge emit-ml-panel-badge emit-track-bar emit-verbal-track-row
+          exact-bar-width vis-select-window vis-in-window-p vis-partition-rows
+          vis-verbal-note vis-panel-subtitle vis-short-label vis-pick-fitting
+          conc-legend-label emit-ml-paired-panel)
   (import exp.str :as s)
   (import exp.sjson :as j)
   (import bench_docs_common)
@@ -75,7 +80,7 @@
       nil))
 
   ;; Builds an SVG card header plus standard title and subtitle text elements (already XML-safe).
-  (def- svg-card-head (w h aria-title desc title-xml title-fs sub-xml sub-fs)
+  (def svg-card-head (w h aria-title desc title-xml title-fs sub-xml sub-fs)
     (push-lines
       (list
         (svg-elem "text" (("x" "22") ("y" "29") ("font-size" title-fs) ("font-weight" "700")
@@ -85,13 +90,13 @@
       (svg-header-rev w h aria-title desc)))
 
   ;; Emits a horizontal grid divider spanning the standard 22px card margins at y-str.
-  (def- svg-divider (w y-str acc)
+  (def svg-divider (w y-str acc)
     (cons (svg-empty "line" ("x1" "22") ("y1" y-str) ("x2" (str (- w 22))) ("y2" y-str)
                      ("stroke" (grid-color)) ("stroke-width" "1"))
           acc))
 
   ;; Finalizes a reversed SVG line accumulator into a newline-terminated SVG document string.
-  (def- svg-finish (acc)
+  (def svg-finish (acc)
     (cat (string-join (reverse (cons "</svg>" acc)) "\n") "\n"))
 
   ;; Emits an inline callout pill (rect + centered text) if it fits within w-lim, else returns acc unchanged.
@@ -123,7 +128,7 @@
         acc)))
 
   ;; Emits a labeled horizontal track bar (label, right-aligned value, gray track, optional colored fill or zero tick).
-  (def- emit-track-bar (px panel-w y label val-str fill-w color lfs lfw lcol vfs vfw vcol ty-off th rx acc)
+  (def emit-track-bar (px panel-w y label val-str fill-w color lfs lfw lcol vfs vfw vcol ty-off th rx acc)
     (let* ((bx (f64+ px 14.0))
            (bw-max (f64- panel-w 28.0))
            (ty (f64+ y ty-off))
@@ -150,7 +155,7 @@
                acc1)))))
 
   ;; Clamps a finite positive bar width to max-w, returning 0.0 for non-finite or non-positive inputs.
-  (def- exact-bar-width (raw max-w)
+  (def exact-bar-width (raw max-w)
     (if (or (not (f64-finite-p raw)) (not (f64> raw 0.0))
             (not (f64-finite-p max-w)) (not (f64> max-w 0.0)))
       0.0
@@ -204,7 +209,7 @@
         (vis-scan-i arr (fx+ i 1) n track-w use-nice-axis req-aliens b2))))
 
   ;; Selects the largest linear visibility window (lo . hi) with >= 1 Alien arm when present, breaking ties by smallest value.
-  (def- vis-select-window (items track-w use-nice-axis)
+  (def vis-select-window (items track-w use-nice-axis)
     (if (null items)
       nil
       (let* ((sorted (sort-by items vis-item-le))
@@ -216,7 +221,7 @@
         (if (null best) nil (cons (at best 1) (at best 2))))))
 
   ;; Tests whether positive value val falls within visibility window (lo . hi).
-  (def- vis-in-window-p (val win)
+  (def vis-in-window-p (val win)
     (and (pos-f64-p val) (not (null win)) (f64-ge val (car win)) (f64-le val (cdr win))))
 
   ;; Tests whether every present positive value in paired (av, pv) draws at least 4 px on scale vmax and fits <= vmax.
@@ -232,7 +237,7 @@
     (f64-le (f64* (f64 (utf8-char-len txt)) (f64* fs 0.58)) max-w))
 
   ;; Returns the first candidate string in cands that fits within max-w at font-size fs, or the last candidate.
-  (def- vis-pick-fitting (cands fs max-w)
+  (def vis-pick-fitting (cands fs max-w)
     (cond
       ((null cands) "")
       ((null (cdr cands)) (car cands))
@@ -240,7 +245,7 @@
       (t (vis-pick-fitting (cdr cands) fs max-w))))
 
   ;; Strips any trailing parenthetical suffix from a row label for concise subtitle and comparison text.
-  (def- vis-short-label (lbl)
+  (def vis-short-label (lbl)
     (let ((p (string-find lbl " (" 0)))
       (if (fx> p 0) (sub lbl 0 p) lbl)))
 
@@ -290,7 +295,7 @@
 
   ;; Builds a width-checked verbal note for an out-of-window positive value (or overflowing BigInt when val is nil).
   ;; Compact (narrow-panel) notes omit the ratio, since the row already prints the value.
-  (def- vis-verbal-note (val win drawn-refs above-verb below-verb compact bw-max note-fs)
+  (def vis-verbal-note (val win drawn-refs above-verb below-verb compact bw-max note-fs)
     (cond
       ((or (null val) (null win) (null drawn-refs))
        (vis-pick-fitting
@@ -345,7 +350,7 @@
       (t (vis-pick-char-limit (cdr cands) lim))))
 
   ;; Builds a panel subtitle noting verbal rows within panel width bounds (<= 59 chars normal, <= 37 compact).
-  (def- vis-panel-subtitle (base-sub verbal-names dir-label compact compact-reason mdot-sep)
+  (def vis-panel-subtitle (base-sub verbal-names dir-label compact compact-reason mdot-sep)
     (if (null verbal-names)
       base-sub
       (let* ((has-dup (vis-has-dup-p verbal-names))
@@ -380,7 +385,7 @@
     (if (f64-ge v 1.0e9) (conc-fmt-sci v "ms") (cat (fmt1c v) " ms")))
 
   ;; Partitions positive #(val short-lbl is-alien) rows into (drawn-refs . verbal-names) against visibility window win.
-  (def- vis-partition-rows (items win drawn-rev verb-rev)
+  (def vis-partition-rows (items win drawn-rev verb-rev)
     (if (null items)
       (cons (reverse drawn-rev) (reverse verb-rev))
       (let* ((it (car items))
@@ -392,7 +397,7 @@
           (vis-partition-rows (cdr items) win drawn-rev (cons lbl verb-rev))))))
 
   ;; Emits a verbal track-panel row (label, right-aligned value, italic comparison note, zero bar rects).
-  (def- emit-verbal-track-row (px panel-w y label val-str note lfs lfw lcol vfs vfw vcol note-off note-fs acc)
+  (def emit-verbal-track-row (px panel-w y label val-str note lfs lfw lcol vfs vfw vcol note-off note-fs acc)
     (let* ((bx (f64+ px 14.0))
            (bw-max (f64- panel-w 28.0)))
       (push-lines
@@ -425,7 +430,7 @@
           (cons l2 (cons l1 acc))))))
 
   ;; Emits horizontal legend swatches and labels across arm-defs and widths onto acc.
-  (def- emit-legend-loop (arm-defs widths lx ly font-sz acc)
+  (def emit-legend-loop (arm-defs widths lx ly font-sz acc)
     (if (or (null arm-defs) (null widths))
       acc
       (let* ((ad (car arm-defs))
@@ -858,7 +863,7 @@
   ;; ===========================================================================
 
   ;; Emits a rounded panel card with title and subtitle onto acc.
-  (def- emit-panel-frame (px panel-y panel-w panel-h title subtitle acc)
+  (def emit-panel-frame (px panel-y panel-w panel-h title subtitle acc)
     (push-lines
       (list
         (svg-empty "rect" ("x" (fmt1 px)) ("y" (fmt1 panel-y)) ("width" (fmt1 panel-w))
@@ -1199,7 +1204,7 @@
         5.5 9.5 "3" acc)))
 
   ;; Emits a 2-panel bottom highlight badge shared by Chart 5 and Chart 6.
-  (def- emit-two-panel-badge (px panel-y panel-w panel-h font-sz text acc)
+  (def emit-two-panel-badge (px panel-y panel-w panel-h font-sz text acc)
     (emit-panel-badge px panel-y panel-w panel-h 30.0 "21" "4" "0.8" 14.0 font-sz
       (badge-bg) (badge-border) (badge-text) text acc))
 
@@ -1561,7 +1566,7 @@
   ;; ===========================================================================
 
   ;; Appends a parenthesized version tag to a legend label when compact enough to fit safely.
-  (def- conc-legend-label (base ver max-len)
+  (def conc-legend-label (base ver max-len)
     (if (and (stringp ver) (fx> (len ver) 0) (fx<= (len ver) max-len))
       (cat base " (" ver ")")
       base))
@@ -1783,7 +1788,7 @@
   ;; ===========================================================================
 
   ;; Emits a bottom panel badge in teal highlight style when positive, or neutral slate when Alien did not win.
-  (def- emit-ml-panel-badge (px py panel-w panel-h font-sz text positive acc)
+  (def emit-ml-panel-badge (px py panel-w panel-h font-sz text positive acc)
     (emit-panel-badge px py panel-w panel-h 30.0 "21" "4" "0.8" 14.0 font-sz
       (if positive (badge-bg) "#f1f5f9")
       (if positive (badge-border) "#cbd5e1")
@@ -2026,7 +2031,7 @@
           row-stride bar-h sep-gap cap-gap row-gap fmt-fn acc2))))
 
   ;; Emits one complete paired Alien-ML vs PyTorch panel card (bar groups, mixed, or clean text panel when all rows are verbal).
-  (def- emit-ml-paired-panel (px py panel-w panel-h title subtitle groups row-start row-stride bar-h sep-gap cap-gap row-gap fmt-fn badge acc)
+  (def emit-ml-paired-panel (px py panel-w panel-h title subtitle groups row-start row-stride bar-h sep-gap cap-gap row-gap fmt-fn badge acc)
     (let* ((bw-max (f64- panel-w 28.0))
            (mdot-sep (cat " " (u-mdot) " "))
            (tally (ml-paired-panel-tally groups bw-max 0 0 nil nil))
