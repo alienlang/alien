@@ -1898,9 +1898,12 @@
       (run-pdf-hostile-a64 repo-dir alien tmp-dir)
       (run-modes repo-dir alien "exp_pdf_r68 amplification regressions (< 5 ms)" "tests/exp_pdf_r68_regress_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R68_OK ALL_TESTS_PASSED" (all-modes))
+      (run-modes repo-dir alien "exp_pdf_r70 failed-decode and writer-limit regressions (< 5 ms)" "tests/exp_pdf_r70_regress_test.aln"
+        (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R70_OK ALL_TESTS_PASSED" (all-modes))
       (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_pdf_r68 1M q operators and 500k shown strings" "tests/exp_pdf_r68_regress_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") (list "mem-qstack" "mem-chunks") "PDF_R68_MEM_OK" (mem-limits 16777216 4294967296 0) (all-modes))
       (run-pdf-r68-a64 repo-dir alien tmp-dir)
+      (run-pdf-r70-a64 repo-dir alien tmp-dir)
       (run-modes repo-dir alien "exp_pdf_scale 200-page report, 2k pages, 200k objects, 120k ops, 16 MiB inflate"
         "tests/exp_pdf_scale_test.aln" (list "--strict-types" "--caps" "io") "PDF_SCALE_OK" (list 'o2))
       (run-pdf-fuzz repo-dir alien 'o2)
@@ -1939,6 +1942,19 @@
               (list qemu bin "--gc-size" "4194304" "--call" "mem-qstack-rss") nil "PDF_R68_RSS_OK qstack")
             (run-marker-check repo-dir "exp_pdf_r68 500k shown strings, VmHWM growth <= 24 MiB, aarch64 -O2 (qemu-aarch64)"
               (list qemu bin "--gc-size" "4194304" "--call" "mem-chunks-rss") nil "PDF_R68_RSS_OK chunks")))))))
+
+;; The round-70 regressions on aarch64-linux -O2 under qemu-aarch64 with the 250 ms emulation budget per case.
+(def run-pdf-r70-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "exp_pdf_r70_a64")))
+    (if (null qemu) (progn (print "[SKIP] exp_pdf_r70 aarch64 -O2: qemu-aarch64 not found") tally)
+      (let ((t1 (run-marker-check repo-dir "exp_pdf_r70 build aarch64 -O2"
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file"
+                        "tests/exp_pdf_r70_regress_test.aln" "--bin" bin)
+                  nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_pdf_r70 aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main-emulated") nil
+            "PDF_R70_OK ALL_TESTS_PASSED" t1)
+          t1)))))
 
 ;; Compiles each listed lib/exp module with --caps none --strict-types -O2.
 (def run-pdf-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
