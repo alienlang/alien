@@ -5658,16 +5658,17 @@ fn xa_acr_rt_sched_vdso_clock() -> Val {
             None,
             sym("->"),
             vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 1],
             vec![
                 sym("let"),
                 vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
+                vec![sym("if"), vec![sym("<"), sym("now"), 0], vec![sym("ret"), vec![sym("fix-word"), 0]]],
                 vec![
-                    sym("ret"),
-                    vec![
-                        sym("fix-word"),
-                        vec![sym("shl"), vec![sym("if"), vec![sym("<"), sym("now"), 0], 0, sym("now")], 3]
-                    ]
-                ]
+                    sym("if"),
+                    vec![sym("=="), vec![sym("sar"), vec![sym("shl"), sym("now"), 3], 3], sym("now")],
+                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("now"), 3]]]
+                ],
+                vec![sym("ret"), vec![sym("call-rt"), "rt_u64_to_val", sym("now")]]
             ]
         ]
     ]
