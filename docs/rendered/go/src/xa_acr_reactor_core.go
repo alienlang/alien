@@ -728,12 +728,41 @@ func xaAcrReactorCoreHeapRoutines() any {
 						alSym("let*"),
 						[]any{
 							[]any{
+								alSym("nws"),
+								alSym("i64"),
+								[]any{
+									alSym("load-acq"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_reactor_nwshards"}},
+									0,
+								},
+							},
+							[]any{
 								alSym("want"),
 								alSym("i64"),
 								[]any{
-									alSym("+"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cw")}, 72},
-									1,
+									alSym("if"),
+									[]any{alSym(">"), alSym("nws"), 1},
+									[]any{
+										alSym("+"),
+										[]any{
+											alSym("urem"),
+											[]any{
+												alSym("xadd"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_reactor_home_rr"}},
+												0,
+												1,
+											},
+											alSym("nws"),
+										},
+										1,
+									},
+									[]any{
+										alSym("+"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cw")}, 72},
+										1,
+									},
 								},
 							},
 							[]any{
@@ -752,16 +781,7 @@ func xaAcrReactorCoreHeapRoutines() any {
 							[]any{
 								alSym("and"),
 								[]any{alSym("!="), alSym("shs"), 0},
-								[]any{
-									alSym("<="),
-									alSym("want"),
-									[]any{
-										alSym("load-acq"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_reactor_nwshards"}},
-										0,
-									},
-								},
+								[]any{alSym("<="), alSym("want"), alSym("nws")},
 							},
 							[]any{
 								alSym("let"),
