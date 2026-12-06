@@ -2354,7 +2354,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/peg/peg_alien.aln",
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
-        "bench/scicomp/bench_scicomp.aln"
+        "bench/scicomp/bench_scicomp.aln",
+        "bench/raytrace/run.aln",
+        "bench/raytrace/raytrace_alien.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2551,7 +2553,10 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_scicomp_test.aln",
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
-        "tests/exp_scicomp_regress_test.aln"
+        "tests/exp_scicomp_regress_test.aln",
+        "tests/exp_raytrace_test.aln",
+        "tests/exp_raytrace_hostile_test.aln",
+        "tests/exp_raytrace_regress_test.aln"
     ]
     return append(
         src_fs,
@@ -2702,7 +2707,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-ropecrdt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ropecrdt"]), env_s, wd, None),
         xrt_cmd_job("exp-http2-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["http2"]), env_s, wd, None),
         xrt_cmd_job("exp-peg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["peg"]), env_s, wd, None),
-        xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), env_s, wd, None)
+        xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), env_s, wd, None),
+        xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
