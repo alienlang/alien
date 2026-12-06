@@ -1780,7 +1780,7 @@ pub fn xat_phase0_init_prefix(comp: Val) -> Val {
         if ((!(head(res) == 0)) || (ab < 0)) {
             concat("probe `", comp, " --gc-stats --call xa-qs-min-cells` failed (rc ", head(res).to_string(), "): ", xat_trunc(xat_trim(nth(2, res)), 200))
         } else if (ab > xat_phase0_init_prefix_budget()) {
-            concat("compiler init prefix ", ab.to_string(), " B exceeds the ", xat_phase0_init_prefix_budget().to_string(), " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)")
+            concat("compiler init prefix ", ab.to_string(), " B exceeds the ", xat_phase0_init_prefix_budget().to_string(), " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod_m4b.aln)")
         } else {
             ab
         }

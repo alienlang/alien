@@ -1305,7 +1305,7 @@
               (xat-trunc (xat-trim (nth 2 res)) 200)))
         ((fx> ab (xat-phase0-init-prefix-budget))
          (cat "compiler init prefix " (str ab) " B exceeds the " (str (xat-phase0-init-prefix-budget))
-              " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)"))
+              " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod_m4b.aln)"))
         (t ab)))))
 
 ;; Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
