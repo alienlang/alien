@@ -20,13 +20,15 @@
  *
  * CLI:
  *   kvm_boot --kernel ELF --disk FILE
- *            [--script FILE | --bench-boot --baseline PATH --json PATH]
+ *            [--script FILE |
+ *             --bench-boot [--bench-warm] --baseline PATH --json PATH |
+ *             --bench-warm [--baseline PATH] --json PATH]
  *            [--blk-slot N] [--blk-legacy-used] [--blk-stall] [--no-start-info]
  *   Exit 77 only when opening /dev/kvm fails with ENOENT, ENODEV, EACCES or EPERM,
- *   or when --bench-boot cannot pin two CPUs; API and ioctl failures exit 1.
- *   The last four options are test-only device and boot-ABI quirks (not with
- *   --bench-boot): move the block device to slot N, omit the status byte from
- *   used.len, never complete requests (and require a guest reset before
+ *   or when --bench-boot / --bench-warm cannot pin two CPUs; API and ioctl failures
+ *   exit 1. The last four options are test-only device and boot-ABI quirks (not with
+ *   --bench-boot or --bench-warm): move the block device to slot N, omit the status
+ *   byte from used.len, never complete requests (and require a guest reset before
  *   shutdown), or enter with EBX=0.
  */
 #define _GNU_SOURCE
@@ -195,7 +197,36 @@ static int elf64_find_pvh_entry(int fd, uint64_t file_size, const Elf64_Phdr *ph
     return found ? 0 : -1;
 }
 
-static int elf64_load_into_ram(const char *path, uint8_t *ram, uint64_t ram_size, uint64_t *out_entry) {
+typedef struct {
+    uint64_t addr;
+    uint64_t filesz;
+    uint8_t *data;
+} ElfSeg;
+
+typedef struct {
+    uint64_t entry;
+    ElfSeg segs[MAX_ELF_PHDRS];
+    size_t nsegs;
+} ElfImage;
+
+static void elf64_image_destroy(ElfImage *img) {
+    for (size_t i = 0; i < img->nsegs; ++i) free(img->segs[i].data);
+    memset(img, 0, sizeof *img);
+}
+
+static void elf64_image_copy_to_ram(const ElfImage *img, uint8_t *ram) {
+    for (size_t i = 0; i < img->nsegs; ++i) {
+        if (img->segs[i].filesz > 0u) {
+            memcpy(ram + img->segs[i].addr, img->segs[i].data, (size_t)img->segs[i].filesz);
+        }
+    }
+}
+
+/* Validates ELF64 headers, PVH note, and PT_LOAD bounds/non-overlap; optionally copies segments
+ * directly into ram or into an in-memory ElfImage for warm-VM reloads. */
+static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64_t ram_size,
+                           uint64_t *out_entry) {
+    if (img != NULL) memset(img, 0, sizeof *img);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "kvm_boot: open kernel '%s': %s\n", path, strerror(errno));
@@ -255,19 +286,16 @@ static int elf64_load_into_ram(const char *path, uint8_t *ram, uint64_t ram_size
         const Elf64_Phdr *ph = &phdrs[i];
         if (ph->p_type == PT_INTERP || ph->p_type == PT_DYNAMIC) {
             fprintf(stderr, "kvm_boot: dynamic ELF64 kernel not supported ('%s')\n", path);
-            close(fd);
-            return -1;
+            goto fail;
         }
         if (ph->p_type != PT_LOAD) continue;
         if (ph->p_filesz > ph->p_memsz) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD filesz > memsz in '%s'\n", path);
-            close(fd);
-            return -1;
+            goto fail;
         }
         if (ph->p_offset > file_size || ph->p_filesz > file_size - ph->p_offset) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD file range out of bounds in '%s'\n", path);
-            close(fd);
-            return -1;
+            goto fail;
         }
         if (ph->p_memsz == 0) continue;
 
@@ -275,32 +303,47 @@ static int elf64_load_into_ram(const char *path, uint8_t *ram, uint64_t ram_size
         if (addr >= ram_size || ph->p_memsz > ram_size - addr) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD [%#" PRIx64 ", +%#" PRIx64 ") outside 8 MiB RAM\n",
                     addr, (uint64_t)ph->p_memsz);
-            close(fd);
-            return -1;
+            goto fail;
         }
         uint64_t end = addr + ph->p_memsz;
         if (addr < PVH_LOW_END && PVH_INFO_ADDR < end) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD overlaps the PVH start_info area in '%s'\n", path);
-            close(fd);
-            return -1;
+            goto fail;
         }
         for (size_t j = 0; j < nspans; ++j) {
             if (addr < spans[j].end && spans[j].start < end) {
                 fprintf(stderr, "kvm_boot: overlapping ELF64 PT_LOAD segments in '%s'\n", path);
-                close(fd);
-                return -1;
+                goto fail;
             }
         }
         spans[nspans].start = addr;
         spans[nspans].end = end;
         ++nspans;
 
-        if (ph->p_filesz > 0u) {
-            if (pread_exact(fd, ram + addr, (size_t)ph->p_filesz, ph->p_offset) != 0) {
+        if (ram != NULL) {
+            if (ph->p_filesz > 0u && pread_exact(fd, ram + addr, (size_t)ph->p_filesz, ph->p_offset) != 0) {
                 fprintf(stderr, "kvm_boot: failed to read ELF64 PT_LOAD data '%s'\n", path);
-                close(fd);
-                return -1;
+                goto fail;
             }
+        } else if (img != NULL) {
+            ElfSeg *seg = &img->segs[img->nsegs];
+            seg->addr = addr;
+            seg->filesz = ph->p_filesz;
+            seg->data = NULL;
+            if (ph->p_filesz > 0u) {
+                seg->data = (uint8_t *)malloc((size_t)ph->p_filesz);
+                if (seg->data == NULL) {
+                    fprintf(stderr, "kvm_boot: out of memory loading ELF64 segment '%s'\n", path);
+                    goto fail;
+                }
+                if (pread_exact(fd, seg->data, (size_t)ph->p_filesz, ph->p_offset) != 0) {
+                    fprintf(stderr, "kvm_boot: failed to read ELF64 PT_LOAD data '%s'\n", path);
+                    free(seg->data);
+                    seg->data = NULL;
+                    goto fail;
+                }
+            }
+            ++img->nsegs;
         }
         /* Intentionally require e_entry inside file-backed executable bytes (reject BSS-only entry). */
         if ((ph->p_flags & PF_X) != 0u && entry >= addr && entry < addr + ph->p_filesz) {
@@ -312,10 +355,25 @@ static int elf64_load_into_ram(const char *path, uint8_t *ram, uint64_t ram_size
     if (nspans == 0 || !entry_covered) {
         fprintf(stderr, "kvm_boot: ELF64 '%s' missing executable PT_LOAD covering PVH entry %#" PRIx64 "\n",
                 path, entry);
+        if (img != NULL) elf64_image_destroy(img);
         return -1;
     }
-    *out_entry = entry;
+    if (img != NULL) img->entry = entry;
+    if (out_entry != NULL) *out_entry = entry;
     return 0;
+
+fail:
+    close(fd);
+    if (img != NULL) elf64_image_destroy(img);
+    return -1;
+}
+
+static int elf64_load_into_ram(const char *path, uint8_t *ram, uint64_t ram_size, uint64_t *out_entry) {
+    return elf64_load_impl(path, ram, NULL, ram_size, out_entry);
+}
+
+static int elf64_load_image(const char *path, uint64_t ram_size, ElfImage *img) {
+    return elf64_load_impl(path, NULL, img, ram_size, NULL);
 }
 
 /* Publishes hvm_start_info v1 and a RAM plus virtio-MMIO memory map for the PVH entry. */
@@ -348,9 +406,28 @@ typedef enum {
 
 typedef enum {
     BENCH_STAGE_BANNER = 0,
-    BENCH_STAGE_PS = 1,
-    BENCH_STAGE_HALT = 2
+    BENCH_STAGE_PS,
+    BENCH_STAGE_SPAWN,
+    BENCH_STAGE_WRITE,
+    BENCH_STAGE_HALT
 } BenchStage;
+
+#define WARM_SPAWN_CMD "spawn reset-probe\n"
+#define WARM_SPAWN_REPLY "spawn slot=0 frame=0 name=reset-probe\nos> "
+#define WARM_WRITE_CMD "blk-write 0 reset-probe\n"
+#define WARM_WRITE_REPLY "error: block I/O failed\nos> "
+
+static const struct {
+    const char *name;
+    const char *reply;
+    size_t len;
+} bench_replies[] = {
+    [BENCH_STAGE_BANNER] = {"banner", BOOT_BANNER_STR, BOOT_BANNER_LEN},
+    [BENCH_STAGE_PS] = {"ps", BOOT_PS_REPLY_STR, BOOT_PS_REPLY_LEN},
+    [BENCH_STAGE_SPAWN] = {"spawn witness", WARM_SPAWN_REPLY, sizeof WARM_SPAWN_REPLY - 1u},
+    [BENCH_STAGE_WRITE] = {"read-only disk witness", WARM_WRITE_REPLY, sizeof WARM_WRITE_REPLY - 1u},
+    [BENCH_STAGE_HALT] = {"halt", NULL, 0u},
+};
 
 typedef enum {
     COM1_RES_OK = 0,
@@ -383,7 +460,8 @@ typedef struct {
     uint32_t eof_lsr_polls;
     uint32_t idle_lsr_polls;
 
-    /* Bench TX capture state. */
+    /* Bench TX capture state; only warm boots dirty the guest after recording ps. */
+    int warm_witness;
     BenchStage bench_stage;
     char cap_buf[256];
     size_t cap_len;
@@ -481,12 +559,41 @@ static Com1Result com1_poll_stdin(Com1 *u, int timeout_ms) {
     return COM1_RES_OK;
 }
 
+/* Timestamp the two measurement markers before sending any follow-up command. */
+static Com1Result com1_bench_advance(Com1 *u) {
+    const char *cmd = BOOT_HALT_CMD_STR;
+    size_t len = BOOT_HALT_CMD_LEN;
+    BenchStage next = BENCH_STAGE_HALT;
+    if (u->bench_stage == BENCH_STAGE_BANNER) {
+        u->t_banner = monotonic_ns();
+        next = BENCH_STAGE_PS;
+        cmd = BOOT_PS_CMD_STR;
+        len = BOOT_PS_CMD_LEN;
+    } else if (u->bench_stage == BENCH_STAGE_PS) {
+        u->t_ps = monotonic_ns();
+        if (u->warm_witness) {
+            next = BENCH_STAGE_SPAWN;
+            cmd = WARM_SPAWN_CMD;
+            len = sizeof WARM_SPAWN_CMD - 1u;
+        }
+    } else if (u->bench_stage == BENCH_STAGE_SPAWN) {
+        /* Dirty the block queue as well as process state, without modifying the file. */
+        next = BENCH_STAGE_WRITE;
+        cmd = WARM_WRITE_CMD;
+        len = sizeof WARM_WRITE_CMD - 1u;
+    }
+    u->bench_stage = next;
+    u->cap_len = 0;
+    u->cap_buf[0] = '\0';
+    return com1_queue_rx(u, cmd, len) == 0 ? COM1_RES_OK : COM1_RES_IO_ERR;
+}
+
 static Com1Result com1_bench_tx_byte(Com1 *u, uint8_t ch) {
-    if (u->bench_stage == BENCH_STAGE_HALT) return COM1_RES_OK;
+    BenchStage stage = u->bench_stage;
+    if (stage == BENCH_STAGE_HALT) return COM1_RES_OK;
 
-    const char *want = (u->bench_stage == BENCH_STAGE_BANNER) ? BOOT_BANNER_STR : BOOT_PS_REPLY_STR;
-    size_t want_len = (u->bench_stage == BENCH_STAGE_BANNER) ? BOOT_BANNER_LEN : BOOT_PS_REPLY_LEN;
-
+    const char *want = bench_replies[stage].reply;
+    size_t want_len = bench_replies[stage].len;
     if (u->cap_len < sizeof(u->cap_buf) - 1u) {
         u->cap_buf[u->cap_len] = (char)ch;
         u->cap_buf[u->cap_len + 1u] = '\0';
@@ -496,28 +603,12 @@ static Com1Result com1_bench_tx_byte(Com1 *u, uint8_t ch) {
     if (u->cap_len > want_len || (char)ch != want[u->cap_len - 1u]) {
         snprintf(u->bench_err, sizeof u->bench_err,
                  "unexpected %s output at byte %zu (got %#04x, want %#04x, seen='%.*s')",
-                 u->bench_stage == BENCH_STAGE_BANNER ? "banner" : "ps", u->cap_len - 1u, (unsigned)ch,
+                 bench_replies[stage].name, u->cap_len - 1u, (unsigned)ch,
                  u->cap_len <= want_len ? (unsigned)(unsigned char)want[u->cap_len - 1u] : 0u,
                  (int)(u->cap_len < 64u ? u->cap_len : 64u), u->cap_buf);
         return COM1_RES_BENCH_MISMATCH;
     }
-
-    if (u->cap_len == want_len) {
-        if (u->bench_stage == BENCH_STAGE_BANNER) {
-            u->t_banner = monotonic_ns();
-            u->bench_stage = BENCH_STAGE_PS;
-            u->cap_len = 0;
-            u->cap_buf[0] = '\0';
-            if (com1_queue_rx(u, BOOT_PS_CMD_STR, BOOT_PS_CMD_LEN) != 0) return COM1_RES_IO_ERR;
-        } else {
-            u->t_ps = monotonic_ns();
-            u->bench_stage = BENCH_STAGE_HALT;
-            u->cap_len = 0;
-            u->cap_buf[0] = '\0';
-            if (com1_queue_rx(u, BOOT_HALT_CMD_STR, BOOT_HALT_CMD_LEN) != 0) return COM1_RES_IO_ERR;
-        }
-    }
-    return COM1_RES_OK;
+    return u->cap_len == want_len ? com1_bench_advance(u) : COM1_RES_OK;
 }
 
 static Com1Result com1_handle_io(Com1 *u, uint16_t port, uint8_t direction, uint8_t size,
@@ -611,7 +702,7 @@ static Com1Result com1_handle_io(Com1 *u, uint16_t port, uint8_t direction, uint
                 } else if (u->mode == COM1_MODE_BENCH && u->idle_lsr_polls >= EOF_LSR_POLL_LIMIT) {
                     snprintf(u->bench_err, sizeof u->bench_err,
                              "guest stalled polling RX during %s stage (seen='%.*s')",
-                             u->bench_stage == BENCH_STAGE_BANNER ? "banner" : "ps",
+                             bench_replies[u->bench_stage].name,
                              (int)(u->cap_len < 64u ? u->cap_len : 64u), u->cap_buf);
                     return COM1_RES_BENCH_MISMATCH;
                 }
@@ -724,6 +815,36 @@ static void set_flat32_seg(struct kvm_segment *s, uint16_t sel, uint8_t type) {
     s->unusable = 0u;
 }
 
+static void vm_fill_flat32_sregs(struct kvm_sregs *sr) {
+    set_flat32_seg(&sr->cs, 0x08u, 0x0bu); /* 32-bit flat execute/read code */
+    set_flat32_seg(&sr->ds, 0x10u, 0x03u); /* 32-bit flat read/write data */
+    sr->es = sr->fs = sr->gs = sr->ss = sr->ds;
+
+    memset(&sr->tr, 0, sizeof sr->tr);
+    sr->tr.base = 0u;
+    sr->tr.limit = 0x67u;
+    sr->tr.selector = 0u;
+    sr->tr.type = 0x0bu; /* 32-bit busy TSS */
+    sr->tr.present = 1u;
+
+    memset(&sr->ldt, 0, sizeof sr->ldt);
+    sr->ldt.type = 0x02u;
+    sr->ldt.unusable = 1u;
+
+    sr->gdt.base = 0u;
+    sr->gdt.limit = 0u;
+    sr->idt.base = 0u;
+    sr->idt.limit = 0u;
+
+    sr->cr0 = 0x00000011u; /* PE (ET is read-as-one); all other writable bits clear */
+    sr->cr2 = 0u;
+    sr->cr3 = 0u;
+    sr->cr4 = 0u;
+    sr->cr8 = 0u;
+    sr->efer = 0u;
+    memset(sr->interrupt_bitmap, 0, sizeof sr->interrupt_bitmap);
+}
+
 /* PVH entry state: flat 32-bit CS/DS/ES/SS, 32-bit TSS with limit 0x67, CR0=PE, CR4=0, EBX=start_info. */
 static int vm_init_cpu_flat32(int vcpu_fd, uint64_t entry, uint64_t start_info) {
     struct kvm_sregs sr;
@@ -731,32 +852,7 @@ static int vm_init_cpu_flat32(int vcpu_fd, uint64_t entry, uint64_t start_info) 
         fprintf(stderr, "kvm_boot: KVM_GET_SREGS: %s\n", strerror(errno));
         return -1;
     }
-
-    set_flat32_seg(&sr.cs, 0x08u, 0x0bu); /* 32-bit flat execute/read code */
-    set_flat32_seg(&sr.ds, 0x10u, 0x03u); /* 32-bit flat read/write data */
-    sr.es = sr.fs = sr.gs = sr.ss = sr.ds;
-
-    memset(&sr.tr, 0, sizeof sr.tr);
-    sr.tr.base = 0u;
-    sr.tr.limit = 0x67u;
-    sr.tr.selector = 0u;
-    sr.tr.type = 0x0bu; /* 32-bit busy TSS */
-    sr.tr.present = 1u;
-
-    memset(&sr.ldt, 0, sizeof sr.ldt);
-    sr.ldt.type = 0x02u;
-    sr.ldt.unusable = 1u;
-
-    sr.gdt.base = 0u;
-    sr.gdt.limit = 0u;
-    sr.idt.base = 0u;
-    sr.idt.limit = 0u;
-
-    sr.cr0 = 0x00000011u; /* PE (ET is read-as-one); all other writable bits clear */
-    sr.cr2 = 0u;
-    sr.cr3 = 0u;
-    sr.cr4 = 0u;
-    sr.efer = 0u;
+    vm_fill_flat32_sregs(&sr);
 
     if (ioctl(vcpu_fd, KVM_SET_SREGS, &sr) != 0) {
         fprintf(stderr, "kvm_boot: KVM_SET_SREGS: %s\n", strerror(errno));
@@ -776,7 +872,8 @@ static int vm_init_cpu_flat32(int vcpu_fd, uint64_t entry, uint64_t start_info) 
 }
 
 static int vm_create(Vm *vm, const char *kernel_path, const char *disk_path, Com1Mode mode,
-                     const uint8_t *script_buf, size_t script_len, const VmQuirks *quirks) {
+                     const uint8_t *script_buf, size_t script_len, const VmQuirks *quirks,
+                     ElfImage *reload) {
     memset(vm, 0, sizeof *vm);
     vm->kvm_fd = vm->vm_fd = vm->vcpu_fd = vm->disk_fd = -1;
 
@@ -794,6 +891,8 @@ static int vm_create(Vm *vm, const char *kernel_path, const char *disk_path, Com
         return 1;
     }
 
+    /* Single polling vCPU with COM1 and virtio in userspace. No KVM_CREATE_IRQCHIP,
+     * in-kernel LAPIC, or KVM_CREATE_PIT2; there is no such state to replay. */
     /* Set 3-page Intel VMX real-mode TSS window well clear of 8 MiB RAM and 0xfeb00000 MMIO. */
     if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_SET_TSS_ADDR) > 0) {
         if (ioctl(vm->vm_fd, KVM_SET_TSS_ADDR, 0xfffbd000UL) != 0) {
@@ -811,6 +910,14 @@ static int vm_create(Vm *vm, const char *kernel_path, const char *disk_path, Com
         return 1;
     }
 
+    /* Linux readiness probes share no guest data. With interleaved fork/clone,
+     * inheriting warm RAM would write-protect it for COW and invalidate KVM mappings. */
+    if (reload != NULL && madvise(vm->ram, (size_t)GUEST_RAM_SIZE, MADV_DONTFORK) != 0) {
+        fprintf(stderr, "kvm_boot: MADV_DONTFORK guest RAM: %s\n", strerror(errno));
+        vm_destroy(vm);
+        return 1;
+    }
+
     struct kvm_userspace_memory_region region;
     memset(&region, 0, sizeof region);
     region.slot = 0u;
@@ -824,17 +931,25 @@ static int vm_create(Vm *vm, const char *kernel_path, const char *disk_path, Com
     }
 
     uint64_t entry = 0;
-    if (elf64_load_into_ram(kernel_path, vm->ram, GUEST_RAM_SIZE, &entry) != 0) {
+    if (reload != NULL) {
+        if (elf64_load_image(kernel_path, GUEST_RAM_SIZE, reload) != 0) {
+            vm_destroy(vm);
+            return 1;
+        }
+        entry = reload->entry;
+        elf64_image_copy_to_ram(reload, vm->ram);
+    } else if (elf64_load_into_ram(kernel_path, vm->ram, GUEST_RAM_SIZE, &entry) != 0) {
         vm_destroy(vm);
         return 1;
     }
 
-    if (vblk_open_disk(disk_path, &vm->disk_fd, &vm->disk_size) != 0) {
+    int read_only = reload != NULL; /* Reusable VMs open an existing backing file read-only. */
+    if (vblk_open_disk(disk_path, read_only, &vm->disk_fd, &vm->disk_size) != 0) {
         vm_destroy(vm);
         return 1;
     }
     uint64_t start_info = quirks->no_start_info ? 0u : pvh_write_start_info(vm->ram, GUEST_RAM_SIZE);
-    vblk_init(&vm->vblk, vm->disk_fd, vm->disk_size, vm->ram, GUEST_RAM_SIZE);
+    vblk_init(&vm->vblk, vm->disk_fd, vm->disk_size, vm->ram, GUEST_RAM_SIZE, read_only);
     vm->vblk.slot = quirks->blk_slot;
     vm->vblk.legacy_used_len = quirks->legacy_used_len;
     vm->vblk.stall = quirks->blk_stall;
@@ -998,6 +1113,293 @@ static int vm_run_loop(Vm *vm) {
     }
 }
 
+/* ---- Warm-VM lifecycle: pre-created VM/vCPU/RAM with full per-boot reset ---- */
+#define WARM_MAX_MSRS 11u
+/* Outside the PVH structs, inside the page the ELF loader protects from PT_LOAD. */
+#define WARM_RAM_CANARY_ADDR (PVH_LOW_END - sizeof(uint64_t))
+_Static_assert(WARM_RAM_CANARY_ADDR >= PVH_MEMMAP_ADDR + 2u * sizeof(struct hvm_memmap_table_entry),
+               "warm reset witness must not overlap PVH data");
+
+typedef struct {
+    uint32_t nmsrs;
+    uint32_t pad;
+    struct kvm_msr_entry entries[WARM_MAX_MSRS];
+} WarmMsrBuf;
+_Static_assert(offsetof(WarmMsrBuf, entries) == offsetof(struct kvm_msrs, entries), "KVM MSR ABI");
+
+typedef struct {
+    Vm vm;
+    ElfImage elf;
+    int has_run;
+
+    /* Initial PVH register and event state, captured before the first KVM_RUN. */
+    struct kvm_sregs init_sregs;
+    struct kvm_regs init_regs;
+    int has_vcpu_events;
+    struct kvm_vcpu_events init_events;
+    int has_debugregs;
+    struct kvm_debugregs init_dregs;
+    int has_xsave;
+    struct kvm_xsave *init_xsave;
+    struct kvm_fpu init_fpu;
+    int has_xcrs;
+    struct kvm_xcrs init_xcrs;
+    int has_mp_state;
+    struct kvm_mp_state init_mp;
+    WarmMsrBuf init_msrs;
+} WarmVm;
+
+static void vm_warm_destroy(WarmVm *w) {
+    free(w->init_xsave);
+    w->init_xsave = NULL;
+    elf64_image_destroy(&w->elf);
+    vm_destroy(&w->vm);
+}
+
+/* The shipped PVH guest writes only EFER (restored by KVM_SET_SREGS). It does
+ * not enable pvclock, steal time, async PF, or write TSC_AUX or SPEC_CTRL.
+ * These additional architectural MSRs are restored when KVM exposes them. */
+static void vm_warm_snapshot_msrs(int vcpu_fd, WarmMsrBuf *out) {
+    static const uint32_t k_msr_indices[WARM_MAX_MSRS] = {
+        0x00000010u, /* IA32_TSC */
+        0x0000003bu, /* IA32_TSC_ADJUST */
+        0x00000174u, /* IA32_SYSENTER_CS */
+        0x00000175u, /* IA32_SYSENTER_ESP */
+        0x00000176u, /* IA32_SYSENTER_EIP */
+        0x00000277u, /* IA32_PAT */
+        0xc0000081u, /* MSR_STAR */
+        0xc0000082u, /* MSR_LSTAR */
+        0xc0000083u, /* MSR_CSTAR */
+        0xc0000084u, /* MSR_SYSCALL_MASK */
+        0xc0000102u, /* MSR_KERNEL_GS_BASE */
+    };
+    memset(out, 0, sizeof *out);
+    uint32_t n = 0u;
+    for (size_t i = 0; i < WARM_MAX_MSRS; ++i) {
+        WarmMsrBuf probe = {.nmsrs = 1u};
+        probe.entries[0].index = k_msr_indices[i];
+        if (ioctl(vcpu_fd, KVM_GET_MSRS, &probe) == 1 &&
+            ioctl(vcpu_fd, KVM_SET_MSRS, &probe) == 1) {
+            out->entries[n++] = probe.entries[0];
+        }
+    }
+    out->nmsrs = n;
+}
+
+/* Pre-create a normal PVH VM once, retaining the validated ELF for repeated reloads. */
+static int vm_warm_init(WarmVm *w, const char *kernel_path, const char *disk_path) {
+    static const VmQuirks none;
+    memset(w, 0, sizeof *w);
+    Vm *vm = &w->vm;
+    int rc = vm_create(vm, kernel_path, disk_path, COM1_MODE_BENCH, NULL, 0u, &none, &w->elf);
+    if (rc != 0) {
+        elf64_image_destroy(&w->elf); /* vm_create already cleaned up the VM. */
+        return rc;
+    }
+    if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) {
+        fprintf(stderr, "kvm_boot: KVM_CAP_IMMEDIATE_EXIT required for --bench-warm\n");
+        vm_warm_destroy(w);
+        return 1;
+    }
+
+    if (ioctl(vm->vcpu_fd, KVM_GET_SREGS, &w->init_sregs) != 0 ||
+        ioctl(vm->vcpu_fd, KVM_GET_REGS, &w->init_regs) != 0) {
+        fprintf(stderr, "kvm_boot: warm boot register snapshot: %s\n", strerror(errno));
+        vm_warm_destroy(w);
+        return 1;
+    }
+
+    if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_VCPU_EVENTS) > 0) {
+        if (ioctl(vm->vcpu_fd, KVM_GET_VCPU_EVENTS, &w->init_events) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_VCPU_EVENTS: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+        w->has_vcpu_events = 1;
+    }
+
+    if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_DEBUGREGS) > 0) {
+        if (ioctl(vm->vcpu_fd, KVM_GET_DEBUGREGS, &w->init_dregs) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_DEBUGREGS: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+        w->has_debugregs = 1;
+    }
+
+    int xsave2_sz = 0;
+#ifdef KVM_CAP_XSAVE2
+    xsave2_sz = ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_XSAVE2);
+#endif
+    if (xsave2_sz > 0) {
+        size_t alloc_sz = (size_t)xsave2_sz;
+        if (alloc_sz < sizeof(struct kvm_xsave)) alloc_sz = sizeof(struct kvm_xsave);
+        w->init_xsave = (struct kvm_xsave *)calloc(1u, alloc_sz);
+        if (w->init_xsave == NULL) {
+            vm_warm_destroy(w);
+            return 1;
+        }
+#ifdef KVM_GET_XSAVE2
+        if (ioctl(vm->vcpu_fd, KVM_GET_XSAVE2, w->init_xsave) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_XSAVE2: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+#else
+        if (ioctl(vm->vcpu_fd, KVM_GET_XSAVE, w->init_xsave) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_XSAVE: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+#endif
+        w->has_xsave = 1;
+    } else if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_XSAVE) > 0) {
+        w->init_xsave = (struct kvm_xsave *)calloc(1u, sizeof(struct kvm_xsave));
+        if (w->init_xsave == NULL) {
+            vm_warm_destroy(w);
+            return 1;
+        }
+        if (ioctl(vm->vcpu_fd, KVM_GET_XSAVE, w->init_xsave) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_XSAVE: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+        w->has_xsave = 1;
+    } else {
+        if (ioctl(vm->vcpu_fd, KVM_GET_FPU, &w->init_fpu) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_FPU: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+    }
+
+    if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_XCRS) > 0) {
+        if (ioctl(vm->vcpu_fd, KVM_GET_XCRS, &w->init_xcrs) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_XCRS: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+        w->has_xcrs = 1;
+    }
+
+    if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_MP_STATE) > 0) {
+        if (ioctl(vm->vcpu_fd, KVM_GET_MP_STATE, &w->init_mp) != 0) {
+            fprintf(stderr, "kvm_boot: warm init KVM_GET_MP_STATE: %s\n", strerror(errno));
+            vm_warm_destroy(w);
+            return 1;
+        }
+        w->has_mp_state = 1;
+    }
+
+    vm_warm_snapshot_msrs(vm->vcpu_fd, &w->init_msrs);
+    return 0;
+}
+
+/* Full warm-VM reset executed inside the timed interval before each warm boot:
+ * drains any pending userspace IO completion, wipes all 8 MiB guest RAM, reloads
+ * ELF PT_LOAD segments and PVH start_info, restores the PVH vCPU snapshot,
+ * and resets VirtIO-MMIO (including ident_reads=0) and COM1 UART state. */
+static int vm_warm_reset(WarmVm *w) {
+    Vm *vm = &w->vm;
+
+    if (w->has_run) {
+        vm->run->immediate_exit = 1;
+        int drc = ioctl(vm->vcpu_fd, KVM_RUN, 0);
+        int derr = errno;
+        vm->run->immediate_exit = 0;
+        if (drc == 0) {
+            /* In particular, KVM_EXIT_SHUTDOWN is fatal, not a completed drain. */
+            fprintf(stderr, "kvm_boot: unexpected KVM exit %u while draining warm VM I/O\n",
+                    vm->run->exit_reason);
+            return -1;
+        }
+        if (!(drc < 0 && derr == EINTR)) {
+            fprintf(stderr, "kvm_boot: warm reset pending IO drain failed (rc=%d, errno=%d)\n",
+                    drc, derr);
+            return -1;
+        }
+    }
+    vm->run->request_interrupt_window = 0;
+
+    memset(vm->ram, 0, (size_t)GUEST_RAM_SIZE);
+    elf64_image_copy_to_ram(&w->elf, vm->ram);
+    (void)pvh_write_start_info(vm->ram, GUEST_RAM_SIZE);
+    if (vblk_rd64(vm->ram + WARM_RAM_CANARY_ADDR) != 0u) {
+        fprintf(stderr, "kvm_boot: RAM witness survived warm reset\n");
+        return -1;
+    }
+
+    if (ioctl(vm->vcpu_fd, KVM_SET_SREGS, &w->init_sregs) != 0) {
+        fprintf(stderr, "kvm_boot: warm KVM_SET_SREGS: %s\n", strerror(errno));
+        return -1;
+    }
+    if (ioctl(vm->vcpu_fd, KVM_SET_REGS, &w->init_regs) != 0) {
+        fprintf(stderr, "kvm_boot: warm KVM_SET_REGS: %s\n", strerror(errno));
+        return -1;
+    }
+    if (w->has_vcpu_events && ioctl(vm->vcpu_fd, KVM_SET_VCPU_EVENTS, &w->init_events) != 0) {
+        fprintf(stderr, "kvm_boot: warm KVM_SET_VCPU_EVENTS: %s\n", strerror(errno));
+        return -1;
+    }
+    if (w->has_debugregs && ioctl(vm->vcpu_fd, KVM_SET_DEBUGREGS, &w->init_dregs) != 0) {
+        fprintf(stderr, "kvm_boot: warm KVM_SET_DEBUGREGS: %s\n", strerror(errno));
+        return -1;
+    }
+    if (w->has_xsave) {
+        if (ioctl(vm->vcpu_fd, KVM_SET_XSAVE, w->init_xsave) != 0) {
+            fprintf(stderr, "kvm_boot: warm KVM_SET_XSAVE: %s\n", strerror(errno));
+            return -1;
+        }
+    } else if (ioctl(vm->vcpu_fd, KVM_SET_FPU, &w->init_fpu) != 0) {
+        fprintf(stderr, "kvm_boot: warm KVM_SET_FPU: %s\n", strerror(errno));
+        return -1;
+    }
+    if (w->has_xcrs && ioctl(vm->vcpu_fd, KVM_SET_XCRS, &w->init_xcrs) != 0) {
+        fprintf(stderr, "kvm_boot: warm KVM_SET_XCRS: %s\n", strerror(errno));
+        return -1;
+    }
+    if (w->has_mp_state && ioctl(vm->vcpu_fd, KVM_SET_MP_STATE, &w->init_mp) != 0) {
+        fprintf(stderr, "kvm_boot: warm KVM_SET_MP_STATE: %s\n", strerror(errno));
+        return -1;
+    }
+    if (w->init_msrs.nmsrs > 0u) {
+        int nset = ioctl(vm->vcpu_fd, KVM_SET_MSRS, &w->init_msrs);
+        if (nset != (int)w->init_msrs.nmsrs) {
+            fprintf(stderr, "kvm_boot: warm KVM_SET_MSRS: got %d, want %u\n",
+                    nset, w->init_msrs.nmsrs);
+            return -1;
+        }
+    }
+
+    vblk_init(&vm->vblk, vm->disk_fd, vm->disk_size, vm->ram, GUEST_RAM_SIZE, 1);
+    com1_init(&vm->com1, COM1_MODE_BENCH, NULL, 0u);
+    vm->com1.warm_witness = 1;
+    return 0;
+}
+
+/* Resets and boots one warm VM through exact banner and ps reply. The warm
+ * reset witnesses and halt run after the timed interval. */
+static int vm_boot_warm_one(WarmVm *w, uint64_t *out_banner_ns, uint64_t *out_ps_ns,
+                            uint64_t *out_ps_delta_ns, uint64_t *out_disk_bytes) {
+    uint64_t t0 = monotonic_ns();
+    if (vm_warm_reset(w) != 0) return 1;
+    w->has_run = 1;
+    int rc = vm_run_loop(&w->vm);
+    if (rc == 0) {
+        if (w->vm.com1.t_banner < t0 || w->vm.com1.t_ps < w->vm.com1.t_banner) {
+            fprintf(stderr, "kvm_boot: invalid warm bench timestamps\n");
+            return 1;
+        }
+        *out_banner_ns = w->vm.com1.t_banner - t0;
+        *out_ps_ns = w->vm.com1.t_ps - t0;
+        *out_ps_delta_ns = w->vm.com1.t_ps - w->vm.com1.t_banner;
+        *out_disk_bytes = w->vm.disk_size;
+        /* After halt and outside timing, dirty a byte range the guest will not initialize. */
+        vblk_wr64(w->vm.ram + WARM_RAM_CANARY_ADDR, UINT64_C(0xfedcba9876543210));
+    }
+    return rc;
+}
+
 /* Boots one completely fresh VM from before open("/dev/kvm") through exact banner and ps reply.
  * Halt and VM teardown run outside the timed interval. */
 static int vm_boot_bench_one(const char *kernel_path, const char *disk_path,
@@ -1006,7 +1408,7 @@ static int vm_boot_bench_one(const char *kernel_path, const char *disk_path,
     static const VmQuirks none;
     Vm vm;
     uint64_t t0 = monotonic_ns();
-    int rc = vm_create(&vm, kernel_path, disk_path, COM1_MODE_BENCH, NULL, 0u, &none);
+    int rc = vm_create(&vm, kernel_path, disk_path, COM1_MODE_BENCH, NULL, 0u, &none, NULL);
     if (rc != 0) return rc;
     rc = vm_run_loop(&vm);
     if (rc == 0) {
@@ -1067,13 +1469,14 @@ static void usage(const char *prog) {
             "Usage:\n"
             "  %s --kernel ELF --disk FILE\n"
             "  %s --kernel ELF --disk FILE --script FILE\n"
-            "  %s --kernel ELF --disk FILE --bench-boot --baseline PATH --json PATH\n"
+            "  %s --kernel ELF --disk FILE --bench-boot [--bench-warm] --baseline PATH --json PATH\n"
+            "  %s --kernel ELF --disk FILE --bench-warm [--baseline PATH] --json PATH\n"
             "Test-only quirks (interactive or --script only):\n"
             "  --blk-slot N       place the block device in 512-byte slot N (0..7) at 0xfeb00000\n"
             "  --blk-legacy-used  omit the status byte from used.len\n"
             "  --blk-stall        never complete requests; require a guest reset before shutdown\n"
             "  --no-start-info    enter the PVH entry point with EBX=0\n",
-            prog, prog, prog);
+            prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -1083,6 +1486,7 @@ int main(int argc, char **argv) {
     const char *baseline_path = NULL;
     const char *json_path = NULL;
     int bench_boot = 0;
+    int bench_warm = 0;
     int quirky = 0;
     VmQuirks quirks;
     memset(&quirks, 0, sizeof quirks);
@@ -1113,6 +1517,12 @@ int main(int argc, char **argv) {
                 return 2;
             }
             bench_boot = 1;
+        } else if (strcmp(arg, "--bench-warm") == 0) {
+            if (bench_warm) {
+                usage(argv[0]);
+                return 2;
+            }
+            bench_warm = 1;
         } else if (strcmp(arg, "--baseline") == 0) {
             if (baseline_path != NULL || i + 1 >= argc) {
                 usage(argv[0]);
@@ -1144,19 +1554,24 @@ int main(int argc, char **argv) {
         }
     }
 
+    int any_bench = bench_boot || bench_warm;
     if (kernel_path == NULL || disk_path == NULL) {
         usage(argv[0]);
         return 2;
     }
-    if (script_path != NULL && (bench_boot || baseline_path != NULL || json_path != NULL)) {
+    if (script_path != NULL && (any_bench || baseline_path != NULL || json_path != NULL)) {
         usage(argv[0]);
         return 2;
     }
-    if (!bench_boot && (baseline_path != NULL || json_path != NULL)) {
+    if (!any_bench && (baseline_path != NULL || json_path != NULL)) {
         usage(argv[0]);
         return 2;
     }
-    if (bench_boot && (baseline_path == NULL || json_path == NULL || quirky)) {
+    if (any_bench && (json_path == NULL || quirky)) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (bench_boot && baseline_path == NULL) {
         usage(argv[0]);
         return 2;
     }
@@ -1164,7 +1579,9 @@ int main(int argc, char **argv) {
     int probe = kvm_probe_available();
     if (probe != 0) return probe;
 
-    if (bench_boot) return run_bench_boot(kernel_path, disk_path, baseline_path, json_path);
+    if (any_bench) {
+        return run_bench_suite(kernel_path, disk_path, baseline_path, json_path, bench_boot, bench_warm);
+    }
 
     uint8_t *script_buf = NULL;
     size_t script_len = 0;
@@ -1192,7 +1609,7 @@ int main(int argc, char **argv) {
     }
 
     Vm vm;
-    int rc = vm_create(&vm, kernel_path, disk_path, mode, script_buf, script_len, &quirks);
+    int rc = vm_create(&vm, kernel_path, disk_path, mode, script_buf, script_len, &quirks, NULL);
     if (rc == 0) {
         rc = vm_run_loop(&vm);
         vm_destroy(&vm);

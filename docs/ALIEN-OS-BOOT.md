@@ -1,6 +1,6 @@
 # AlienOS x86-64 Bare-Metal KVM Boot Guide
 
-This guide documents the freestanding x86-64 AlienOS kernel image (`alienos-x64.elf`), its standalone Linux `/dev/kvm` launcher (`kvm_boot`), its end-to-end verification script ([`tests/run_os_boot_test.aln`](../tests/run_os_boot_test.aln)), and its cold-boot benchmark harness (`--bench-boot`).
+This guide documents the freestanding x86-64 AlienOS kernel image (`alienos-x64.elf`), its standalone Linux `/dev/kvm` launcher (`kvm_boot`), its end-to-end verification script ([`tests/run_os_boot_test.aln`](../tests/run_os_boot_test.aln)), and its cold (`--bench-boot`) and warm-VM (`--bench-warm`) boot benchmarks.
 
 For the overarching three-layer architecture see [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md). For the Typed Alien-S systems subset used by the kernel leaves see [`docs/ALIEN-S.md`](ALIEN-S.md). For the Ring-3 to Ring-0 syscall microbenchmark see [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md).
 
@@ -12,14 +12,14 @@ The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from m
 
 | Path | Role |
 |---|---|
-| `examples/alien_os/boot_x64/kernel_emit.aln` | Expands and verifies the combined S1 Layer-0 and S2 VirtIO-MMIO Typed Alien-S module via the privileged AIR-L verifier and x86-64 backend, emitting `.alien.leaves` at fixed VMA `0x4000b0`. |
+| `examples/alien_os/boot_x64/kernel_emit.aln` | Expands and verifies the combined S1 Layer-0 and S2 VirtIO-MMIO Typed Alien-S module via the privileged AIR-L verifier and x86-64 backend, emitting `.alien.leaves` at the compiler's checked text VMA (`0x4000c0`, or `0x4000b0` before 32-byte alignment). |
 | `examples/alien_os/boot_x64/boot_entry.S` | Multiboot2 header, Xen PVH `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), boot-protocol check (Multiboot2 `EAX` magic or a PVH `hvm_start_info` in `EBX`), 32-bit to 64-bit long-mode transition, explicit page-table initialization (without touching idle domain frames or unused stack pages on boot), 4-level page tables, GDT/TSS descriptor slot, dedicated IST stacks for `#PF` (IST1) and `#DF` (IST2), Ring-3 probe trampoline (`enter_probe`), hardware exception ISRs (`#UD`, `#GP`, `#PF`, `#DF`), and position-independent Ring-3 fault probes. |
 | `examples/alien_os/boot_x64/guest.c` | Freestanding C11 (`-ffreestanding -fno-stack-protector -mno-red-zone -mgeneral-regs-only`) platform glue: 16550A COM1 UART (`0x3f8`), PVH `start_info` validation, 64-bit TSS/IDT setup, fault handler (`kernel_fault`), 8-slot domain table, 8-frame pool, VirtIO-MMIO discovery, ACPI/ISA shutdown (`0x604` / `0xf4`), and the serial shell. |
-| `examples/alien_os/boot_x64/kernel.ld` | Identity-linked ELF64 linker script keeping `.multiboot2` and `.note.Xen` in the first 32 KiB, bootstrap sections below `0x400000`, and `.alien.leaves` at `0x4000b0` within 8 MiB RAM. |
-| `examples/alien_os/boot_x64/kvm_boot.c` | Standalone Linux `/dev/kvm` launcher (includes private headers `kvm_boot_virtio.h` and `kvm_boot_bench.h`): 8 MiB guest RAM, ELF64 `PT_LOAD` loader, Xen PVH boot ABI (entry from the ELF note, `hvm_start_info` in `EBX`), polled COM1 UART, ACPI PM1a poweroff (`0x604`), interactive/scripted execution, test-only device quirks, and cold-boot benchmarking. |
+| `examples/alien_os/boot_x64/kernel.ld` | Identity-linked ELF64 linker script keeping `.multiboot2` and `.note.Xen` in the first 32 KiB, bootstrap sections below `0x400000`, and `.alien.leaves` at the address exported by the emitter within 8 MiB RAM. |
+| `examples/alien_os/boot_x64/kvm_boot.c` | Standalone Linux `/dev/kvm` launcher (includes private headers `kvm_boot_virtio.h` and `kvm_boot_bench.h`): 8 MiB guest RAM, ELF64 `PT_LOAD` loader, Xen PVH boot ABI (entry from the ELF note, `hvm_start_info` in `EBX`), polled COM1 UART, ACPI PM1a poweroff (`0x604`), interactive/scripted execution, test-only device quirks, and cold and warm-VM boot benchmarking. |
 | `examples/alien_os/boot_x64/boot_probe.S` | Static, libc-free x86-64 Linux binary that emits `"ready\n"` via raw `write`/`exit` syscalls, used as the readiness baseline for `--bench-boot`. |
 | `examples/alien_os/boot_x64/build_boot.aln` | Pure-Alien build driver emitting `alienos-x64.elf`, `kvm_boot`, and `boot_probe` into `WORKDIR`. |
-| [`tests/run_os_boot_test.aln`](../tests/run_os_boot_test.aln) | Pure-Alien E2E harness validating the build, ELF64/PVH/Multiboot2 headers, `readelf`, golden VM transcripts, the exact backing-disk bytes, disk persistence across cold reboot, kernel-panic and device-quirk regression VMs, and `--bench-boot` JSON schema. |
+| [`tests/run_os_boot_test.aln`](../tests/run_os_boot_test.aln) | Pure-Alien E2E harness validating the build, ELF64/PVH/Multiboot2 headers, `readelf`, golden VM transcripts, the exact backing-disk bytes, disk persistence across cold reboot, kernel-panic and device-quirk regression VMs, and cold and warm-VM benchmark JSON. |
 
 ### Verified Typed Alien-S Leaves
 
@@ -49,7 +49,7 @@ The headers conform to the Xen PVH and Multiboot2 binary layouts and are validat
 | `0x00000000 .. 0x007fffff` | 8 MiB identity-mapped supervisor RAM (four 2 MiB pages, `U/S = 0`). |
 | `0x00006000 .. 0x00006fff` | PVH `hvm_start_info` (`0x6000`) and its two-entry memory map (`0x6040`), written by `kvm_boot`; no `PT_LOAD` segment may overlap this page. |
 | `0x00100000 .. < 0x00400000` | `.multiboot2`, `.note.Xen`, `.text`, `.rodata`, `.data`, `.bss` (shell stack, TSS `rsp0` stack, `#PF` and `#DF` IST stacks, page tables, IDT, TSS, 8-frame pool, DMA buffer). |
-| `0x004000b0 .. <= 0x00800000` | `.alien.leaves` verified Typed Alien-S machine code blob (supervisor-only). |
+| Emitted text VMA (`0x004000c0` or `0x004000b0`) to `0x00800000` | Region for the `.alien.leaves` verified Typed Alien-S machine code blob (supervisor-only). |
 | `0x40000000 .. 0x40000fff` | Single 4 KiB Ring-3 probe alias (`U/S = 1`, read/execute only), mapped solely during `enter_probe` and unmapped with `invlpg` on trap. |
 | `0xc0000000 .. 0xffffffff` | 1 GiB uncached supervisor MMIO aperture; `kvm_boot` exposes the VirtIO-MMIO v2 block device in 512-byte slot 0 of `0xfeb00000` (the guest scans up to eight 512-byte slots from `0xfeb00000` and eight 4 KiB slots from `0xd0000000`). The other slots of the `0xfeb00000` page read as empty windows (even slots) or a virtio-net decoy (odd slots). |
 
@@ -64,7 +64,7 @@ Build prerequisites:
 
 Optional runtime and verification prerequisites:
 
-- Linux `/dev/kvm` read/write access (required for live KVM execution and `--bench-boot`). `kvm_boot` exits `77` only when opening `/dev/kvm` fails with `ENOENT`, `ENODEV`, `EACCES` or `EPERM`. An unexpected KVM API version or a failed KVM ioctl exits `1`.
+- Linux `/dev/kvm` read/write access (required for live KVM execution and both benchmark modes). `kvm_boot` exits `77` when opening `/dev/kvm` fails with `ENOENT`, `ENODEV`, `EACCES` or `EPERM`, or when a benchmark cannot pin two CPUs. An unexpected KVM API version or a failed KVM ioctl exits `1`.
 - GNU `readelf` (optional cross-check in the E2E script; pure-Alien ELF/PVH/Multiboot2 binary validation runs with zero external tools)
 
 Build all three artifacts (`alienos-x64.elf`, `kvm_boot`, `boot_probe`) into a working directory:
@@ -80,7 +80,7 @@ If `build/alien-compiler`, `cc`, `as`, or `ld` is missing, `build_boot.aln` prin
 
 ## 4. Running `kvm_boot`
 
-`kvm_boot` supports interactive, scripted, and cold-boot benchmark modes:
+`kvm_boot` supports interactive, scripted, cold-boot, and warm-VM benchmark modes:
 
 ```bash
 # Interactive serial shell (Ctrl-C or `halt` exits)
@@ -101,9 +101,17 @@ If `build/alien-compiler`, `cc`, `as`, or `ld` is missing, `build_boot.aln` prin
   --bench-boot \
   --baseline /tmp/alienos-boot/boot_probe \
   --json /tmp/alienos-boot/boot_bench.json
+
+# Warm-VM reset only, with an existing sector-aligned disk image.
+# Add --bench-boot and --baseline to collect all arms.
+/tmp/alienos-boot/kvm_boot \
+  --kernel /tmp/alienos-boot/alienos-x64.elf \
+  --disk /tmp/alienos-boot/bench.img \
+  --bench-warm \
+  --json /tmp/alienos-boot/warm_bench.json
 ```
 
-Test-only quirks (interactive and `--script` modes only; `--bench-boot` rejects them) let the E2E suite exercise driver paths that the default device never takes:
+Test-only quirks (interactive and `--script` modes only; both benchmark modes reject them) let the E2E suite exercise driver paths that the default device never takes:
 
 | Flag | Effect |
 |---|---|
@@ -114,7 +122,7 @@ Test-only quirks (interactive and `--script` modes only; `--bench-boot` rejects 
 
 Backing disk behavior (`kvm_boot_virtio.h`):
 
-- If `--disk FILE` does not exist or is empty (0 bytes), `kvm_boot` creates and sizes it to 1 MiB (2048 512-byte sectors).
+- Interactive, scripted and cold-boot modes create or extend a missing or empty `--disk FILE` to 1 MiB (2048 512-byte sectors). Warm-only mode requires an existing, nonempty image and opens it read-only. The combined benchmark can create the disk in the cold warmup before opening it read-only for the warm VM.
 - Existing non-empty disk files must have a size that is a non-zero multiple of 512 bytes.
 - Every VirtIO block write calls `fdatasync()` so committed sectors survive VM shutdown and subsequent boots.
 - Ordinary out-of-range LBAs return VirtIO I/O error status (`error: block I/O failed` in the guest shell) while keeping the virtqueue operational for subsequent requests.
@@ -151,7 +159,9 @@ On boot, the guest initializes COM1, installs the 64-bit TSS and IDT, verifies t
 
 ---
 
-## 6. Cold-Boot Benchmark Methodology (`--bench-boot`)
+## 6. Boot Benchmark Methodology
+
+### Cold boot (`--bench-boot`)
 
 `kvm_boot --bench-boot` measures cold VM startup latency against Linux process and namespace spawn baselines using `CLOCK_MONOTONIC_RAW` and writes a strict RFC 8259 JSON report (`schema: "alien-os-kvm-boot-bench/1"`):
 
@@ -165,14 +175,26 @@ On boot, the guest initializes COM1, installs the 64-bit TSS and IDT, verifies t
 - **Sampling and strict CPU pinning**: 1 untimed warmup pass followed by 31 rotated measurement rounds (`runs >= 25`) with nearest-rank `min_ns`, `median_ns`, `p95_ns`, `p99_ns`, `max_ns`, `mean_ns`, and raw `samples_ns`. The process pins itself to CPUs `28` and `29` whenever both are in its allowed affinity mask. Otherwise, it uses the two lowest allowed CPUs. Host metadata records the numeric kernel release (`meta.kernel`, stripped to `major.minor[.patch]`, for example `"Linux 6.16.1"`), CPU model (`meta.cpu_model`), pinned CPU set (`meta.pinned = true`, `meta.cpu_set`, `meta.cpu_set_fallback`, `meta.pin_skip_reason = null`), guest RAM size, and disk size with zero internal host paths. The E2E suite checks `meta.cpu_set` against the inherited `Cpus_allowed_list`: `[28, 29]` is required when both CPUs are allowed.
 - **Skip semantics**: If `/dev/kvm` is unavailable (see section 3), or fewer than two CPUs can be pinned, `kvm_boot --bench-boot` prints `[SKIP] ...`, writes no JSON file, and exits `77`. An optional unprivileged namespace arm can be downgraded to `"status": "skipped"` with a `"skip_reason"` only during the untimed warmup. A namespace failure in a measured round is an error (exit `1`), so collected samples are never silently dropped. Latency depends on the host CPU, kernel, and KVM configuration. See the [recorded benchmark results](../examples/alien_os/boot_x64/boot_results.json) for raw samples and summary statistics. Cold means a new VM and vCPU for each sample, not a cold host filesystem cache. The 64 KiB backing file is reused and boot performs no disk reads or writes. The Linux comparisons start processes under an already-running kernel, not a Linux VM.
 
+### Warm-VM reset (`--bench-warm`)
+
+This arm reuses a single VM and polling vCPU. Before each boot it completes pending KVM userspace I/O, zeros all 8 MiB of guest RAM, reloads ELF segments from memory, rewrites PVH start information, restores the guest's initial vCPU state, and resets COM1 and VirtIO-MMIO. The VM has no in-kernel IRQ chip, LAPIC or PIT to restore. The shipped guest writes only EFER (part of the special-register snapshot); it does not use KVM paravirtual MSRs, TSC_AUX, or SPEC_CTRL. This is a reset benchmark for the shipped kernel, not a checkpoint facility for arbitrary guests.
+
+The backing file stays open read-only; requests to write a sector fail and the JSON destination must be a different file. The warm timer includes the reset and ELF copy. It excludes `KVM_CREATE_VM`, `KVM_CREATE_VCPU`, initial memory registration and vCPU setup, opening the disk, and reading and validating the ELF image from the host filesystem. It does not resume a guest already at the prompt.
+
+- `alienos_kvm_warm_banner` ends at the same exact boot banner and prompt as the cold arm.
+- `alienos_kvm_warm_ps` ends at the same exact `ps active=0\nos> ` reply to a real `ps` command. `alienos_kvm_warm_ps_delta` measures the gap between those markers. After the timer stops, each warm sample must spawn a domain and complete a rejected disk write before `halt`. This leaves guest RAM and the VirtIO queue dirty for the next reset. The first `ps` of that reset must see an empty domain table. The VMM also dirties a reserved RAM word after halt and verifies its erasure on the next reset, independent of the guest's own initialization.
+- Warm sampling uses the same clock, pinning rules, and statistics: one untimed warmup and 31 measured boots. `--bench-boot --bench-warm` rotates the warm reset alongside the cold and Linux arms without changing the cold timing boundaries. Warm guest RAM is excluded from readiness-process forks to avoid writing it through copy-on-write mappings. JSON `timing_scope` labels distinguish reset-to-marker, creation-to-marker and Linux readiness intervals.
+
+On AMD EPYC Genoa with nested KVM, the combined capture on CPUs 28 and 29 measured **865.4 us** to the warm banner and **1,119.6 us** to the first `ps` reply (medians). Cold boot to `ps` took **1,765.7 us** in the same capture. Warm reset was 1.58x faster but did not meet the 600 us target. The cold arm creates a new VM and vCPU on every sample, but the warm VM remains alive elsewhere in the process. A separate cold-only check took 3,309.3 us to `ps`; it is not used for the speedup. The checked-in [raw results](../examples/alien_os/boot_x64/boot_results.json) include the new warm samples and preserve the earlier cold and Linux samples unchanged.
+
 ---
 
 ## 7. End-to-End Verification
 
-Run the full pure-Alien E2E suite (builds all artifacts, validates ELF64/PVH/Multiboot2 headers and `readelf`, checks `boot_probe`, runs VM #1 and VM #2 golden transcripts on a shared backing disk, runs the regression VMs, and runs `--bench-boot` with strict JSON schema validation):
+Run the full pure-Alien E2E suite. It builds all artifacts, validates ELF64/PVH/Multiboot2 headers and `readelf`, checks `boot_probe`, runs VM #1 and VM #2 golden transcripts on a shared backing disk and the regression VMs, and validates the combined cold and warm-VM benchmark JSON, including the per-sample timing deltas for both arms.
 
 ```bash
-# Default temporary workdir (runs full E2E + --bench-boot and cleans up on exit)
+# Default temporary workdir (full E2E and both benchmarks; cleans up on exit)
 PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
   tests/run_os_boot_test.aln
 
@@ -180,7 +202,7 @@ PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
 PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
   tests/run_os_boot_test.aln /tmp/alienos-boot /tmp/alienos-boot/boot_results.json
 
-# Functional E2E only (skip --bench-boot)
+# Functional E2E only (skip both benchmarks)
 PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
   tests/run_os_boot_test.aln --no-bench /tmp/alienos-boot
 ```
@@ -188,9 +210,9 @@ PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib \
 The CLI accepts optional positional arguments `WORKDIR` and `RESULTS_JSON` (plus an optional leading `--no-bench` flag):
 
 - When `WORKDIR` is omitted, a temporary working directory is created and removed on exit.
-- When `RESULTS_JSON` is omitted, `--bench-boot` writes its JSON report to `<WORKDIR>/boot_bench.json`. The suite deletes any existing file at that path first and runs the benchmark on a fresh 65,536-byte zeroed `bench.img`, so a stale report can never pass.
+- When `RESULTS_JSON` is omitted, both benchmarks share `<WORKDIR>/boot_bench.json`. The suite first deletes any existing report and runs on a fresh 65,536-byte `bench.img` with a known byte pattern. It checks the disk is byte-identical afterward.
 - A KVM exit `77` counts as a skip only when `/dev/kvm` is absent or cannot be opened read-write by the suite itself. Otherwise, exit `77` fails the run.
-- To skip only the `--bench-boot` stage during fast functional checks, pass `--no-bench` or set `ALIEN_OS_BOOT_NO_BENCH=1` (the suite prints an explicit `[SKIP]` line and reports `[PASS-WITH-SKIPS]`).
+- To skip only the benchmark stage during fast functional checks, pass `--no-bench` or set `ALIEN_OS_BOOT_NO_BENCH=1` (the suite prints an explicit `[SKIP]` line and reports `[PASS-WITH-SKIPS]`).
 
 The scripted KVM verification covers:
 
