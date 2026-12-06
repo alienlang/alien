@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 183 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_to_vec/1, xa_air_ra_in_list_p/2, xa_air_ra_add_unique/2, xa_air_ra_map_from_list_loop/3, xa_air_ra_map_from_list/1, xa_air_ra_wl_set_loop/2, xa_air_ra_align_up/2, xa_air_ra_max2/2, xa_air_ra_min2/2, xa_air_ra_q_empty_p/1, xa_air_ra_q_push/2, xa_air_ra_q_pop/1, xa_air_ra_iset_union_loop/3, xa_air_ra_iset_union/2, xa_air_ra_iset_diff_loop/3, xa_air_ra_iset_diff/2, xa_air_ra_iset_ud_loop/4, xa_air_ra_iset_union_diff/3, xa_air_ra_iset_eq_p/2, xa_air_ra_bm_andnot/2, xa_air_ra_bm_from_list_loop/2, xa_air_ra_bm_to_list_loop/3, xa_air_ra_bm_to_list_rev/3, xa_air_ra_bm_to_list/1, xa_air_ra_csort_asc/3, xa_air_ra_csort_desc/3, xa_air_ra_csort_runs/2, xa_air_ra_csort_merge/3, xa_air_ra_csort_pass/2, xa_air_ra_csort_outer/1, xa_air_ra_sort_car/1, xa_air_ra_ev_drop_eq/2, xa_air_ra_ev_first/2, xa_air_ra_ev_tied/3, xa_air_ra_ev_uniq/3, xa_air_ra_ivsort_runs/2, xa_air_ra_msort_pass/2, xa_air_ra_msort_outer/1, xa_air_ra_sort/2, xa_air_ra_dedup_sorted_int_loop/4, xa_air_ra_isort_asc/3, xa_air_ra_isort_desc/3, xa_air_ra_isort_runs/2, xa_air_ra_isort_merge/3, xa_air_ra_isort_pass/2, xa_air_ra_isort_outer/1, xa_air_ra_isort/1, xa_air_ra_iset_from_list/1, xa_air_ra_heap_lt/4, xa_air_ra_heap_up/2, xa_air_ra_heap_down/3, xa_air_ra_heap_merge/2, xa_air_ra_heap_push/3, xa_air_ra_heap_min_key/1, xa_air_ra_heap_min_val/1, xa_air_ra_heap_pop/1, xa_air_ra_vec_any_between_loop/5, xa_air_ra_vec_any_between_p/3, xa_air_ra_vec_first_gt/4, xa_air_ra_vec_has_p/2, xa_air_ra_mk_target/11, xa_air_ra_tgt_idx_pools/3, xa_air_ra_tgt_idx_list/3, xa_air_ra_tgt_idx_mask/3, xa_air_ra_tgt_pool_masks/2, xa_air_ra_idx_list_mask/2, xa_air_ra_tgt_name/1, xa_air_ra_tgt_root/1, xa_air_ra_tgt_rawsave/1, xa_air_ra_tgt_scratch/1, xa_air_ra_tgt_fp/1, xa_air_ra_tgt_fpsave/1, xa_air_ra_tgt_reserved/1, xa_air_ra_tgt_stack_align/1, xa_air_ra_tgt_args/1, xa_air_ra_tgt_rets/1, xa_air_ra_tgt_all_caller/1, xa_air_ra_tgt_reg_names/1, xa_air_ra_tgt_reg_idx_map/1, xa_air_ra_tgt_caller_mask/1, xa_air_ra_tgt_idx_pools_vec/1, xa_air_ra_tgt_pool_mask_vec/1, xa_air_ra_tgt_is_root_p/2, xa_air_ra_tgt_is_rawsave_p/2, xa_air_ra_tgt_is_scratch_p/2, xa_air_ra_tgt_is_fp_p/2, xa_air_ra_tgt_is_fpsave_p/2, xa_air_ra_tgt_is_pinned_p/2, xa_air_ra_tgt_is_reserved_p/2, xa_air_ra_tgt_reg_class/2, xa_air_ra_target_x64/0, xa_air_ra_target_x64_r15/0, xa_air_ra_target_win64/0, xa_air_ra_target_x64_nhr/0, xa_air_ra_target_x64_r15_nhr/0, xa_air_ra_target_win64_nhr/0, xa_air_ra_target_x64_for_nhr/1, xa_air_ra_target_for_x64_td/1, xa_air_ra_target_a64/0, xa_air_ra_mk_vreg/3, xa_air_ra_vreg_id/1, xa_air_ra_vreg_name/1, xa_air_ra_vreg_rep/1, xa_air_ra_mk_use/2, xa_air_ra_mk_def/2, xa_air_ra_mk_minst/5, xa_air_ra_minst_clobbers/1, xa_air_ra_minst_flags/1, xa_air_ra_mk_mblk/7, xa_air_ra_mk_mblk_h/8, xa_air_ra_mk_mblk_hc/9, xa_air_ra_mk_mblk_hn/10, xa_air_ra_mk_mblk_hca/10, xa_air_ra_mblk_name/1, xa_air_ra_mblk_params/1, xa_air_ra_mblk_minsts/1, xa_air_ra_mblk_catch_enters/1, xa_air_ra_mblk_has_norm_succs_p/1, xa_air_ra_mblk_norm_succs/1, xa_air_ra_mk_mfn/6, xa_air_ra_mfn_vregs/1, xa_air_ra_mfn_blks/1, xa_air_ra_mfn_has_safepoint/1, xa_air_ra_norm_rep/1, xa_air_ra_norm_rep_slow/1, xa_air_ra_rep_kind/1, xa_air_ra_vmap_get/2, xa_air_ra_vrep_get/2, xa_air_ra_bridge_vregs_v/2, xa_air_ra_bridge_vregs_scan/6, xa_air_ra_bridge_vmap_loop/3, xa_air_ra_bridge_vregs_loop/6, xa_air_ra_bridge_blk_map_loop/4, xa_air_ra_bridge_param_vids/3, xa_air_ra_bridge_blk_param_vids_loop/5, xa_air_ra_bridge_is_h_gc_op_p/1, xa_air_ra_bridge_is_flag_def_op_p/1, xa_air_ra_bridge_is_x64_2addr_p/1, xa_air_ra_bridge_dst_vids/3, xa_air_ra_bridge_build_uses_raw/12, xa_air_ra_bridge_build_defs/12, xa_air_ra_bridge_raw_arg0_var_p/1, xa_air_ra_bridge_inst/4, xa_air_ra_bridge_insts_loop/7, xa_air_ra_bridge_edge_pairs/4, xa_air_ra_bridge_blk_refs_loop/6, xa_air_ra_bridge_hcase_refs_insts/8, xa_air_ra_bridge_catch_step_insts/8, xa_air_ra_bridge_catch_succs/3, xa_air_ra_bridge_catch_wl_push/5, xa_air_ra_bridge_catch_prop_handlers/4, xa_air_ra_bridge_catch_wl/6, xa_air_ra_bridge_catch_enters_insts/5, xa_air_ra_bridge_any_flag_p/2, xa_air_ra_bridge_blocks_loop/12, xa_air_ra_blocks_have_handler_p/3, xa_air_ra_from_air_fn/2, xa_air_ra_str_has_p/2, xa_air_ra_all_digits_p/3, xa_air_ra_cold_name_p/1, xa_air_ra_rpo_cold_blk_p/1, xa_air_ra_rpo_cold_vec_loop/4, xa_air_ra_rpo_split_succs/4, xa_air_ra_bset_new/1, xa_air_ra_bset_has/2, xa_air_ra_bset_add/2, xa_air_ra_bset_del/2, xa_air_ra_rpo_path_child/2, xa_air_ra_rpo_heads_loop/6, xa_air_ra_rpo_mem_p/2, xa_air_ra_rpo_loop_split/4, xa_air_ra_rpo_order_succs/5, xa_air_ra_rpo_dfs_loop/7, xa_air_ra_rpo_unreached_loop/7, xa_air_ra_rpo_order/1, xa_air_ra_rpo_order_cv/2]).
+-export([xa_air_ra_to_vec/1, xa_air_ra_in_list_p/2, xa_air_ra_add_unique/2, xa_air_ra_map_from_list_loop/3, xa_air_ra_map_from_list/1, xa_air_ra_wl_set_loop/2, xa_air_ra_align_up/2, xa_air_ra_max2/2, xa_air_ra_min2/2, xa_air_ra_q_empty_p/1, xa_air_ra_q_push/2, xa_air_ra_q_pop/1, xa_air_ra_iset_union_loop/3, xa_air_ra_iset_union/2, xa_air_ra_iset_diff_loop/3, xa_air_ra_iset_diff/2, xa_air_ra_iset_ud_loop/4, xa_air_ra_iset_union_diff/3, xa_air_ra_iset_eq_p/2, xa_air_ra_bm_andnot/2, xa_air_ra_bm_from_list_loop/2, xa_air_ra_bm_to_list_loop/3, xa_air_ra_bm_to_list_rev/3, xa_air_ra_bm_to_list/1, xa_air_ra_csort_asc/3, xa_air_ra_csort_desc/3, xa_air_ra_csort_runs/2, xa_air_ra_csort_merge/3, xa_air_ra_csort_pass/2, xa_air_ra_csort_outer/1, xa_air_ra_sort_car/1, xa_air_ra_ev_drop_eq/2, xa_air_ra_ev_first/2, xa_air_ra_ev_tied/3, xa_air_ra_ev_uniq/3, xa_air_ra_ivsort_runs/2, xa_air_ra_msort_pass/2, xa_air_ra_msort_outer/1, xa_air_ra_sort/2, xa_air_ra_dedup_sorted_int_loop/4, xa_air_ra_isort_asc/3, xa_air_ra_isort_desc/3, xa_air_ra_isort_runs/2, xa_air_ra_isort_merge/3, xa_air_ra_isort_pass/2, xa_air_ra_isort_outer/1, xa_air_ra_isort/1, xa_air_ra_iset_from_list/1, xa_air_ra_heap_lt/4, xa_air_ra_heap_up/2, xa_air_ra_heap_down/3, xa_air_ra_heap_merge/2, xa_air_ra_heap_push/3, xa_air_ra_heap_min_key/1, xa_air_ra_heap_min_val/1, xa_air_ra_heap_pop/1, xa_air_ra_vec_any_between_loop/5, xa_air_ra_vec_any_between_p/3, xa_air_ra_vec_first_gt/4, xa_air_ra_vec_has_p/2, xa_air_ra_mk_target/11, xa_air_ra_tgt_idx_pools/3, xa_air_ra_tgt_idx_list/3, xa_air_ra_tgt_idx_mask/3, xa_air_ra_tgt_pool_masks/2, xa_air_ra_idx_list_mask/2, xa_air_ra_tgt_name/1, xa_air_ra_tgt_root/1, xa_air_ra_tgt_rawsave/1, xa_air_ra_tgt_scratch/1, xa_air_ra_tgt_fp/1, xa_air_ra_tgt_fpsave/1, xa_air_ra_tgt_reserved/1, xa_air_ra_tgt_stack_align/1, xa_air_ra_tgt_args/1, xa_air_ra_tgt_rets/1, xa_air_ra_tgt_all_caller/1, xa_air_ra_tgt_reg_names/1, xa_air_ra_tgt_reg_idx_map/1, xa_air_ra_tgt_caller_mask/1, xa_air_ra_tgt_idx_pools_vec/1, xa_air_ra_tgt_pool_mask_vec/1, xa_air_ra_tgt_is_root_p/2, xa_air_ra_tgt_is_rawsave_p/2, xa_air_ra_tgt_is_scratch_p/2, xa_air_ra_tgt_is_fp_p/2, xa_air_ra_tgt_is_fpsave_p/2, xa_air_ra_tgt_is_pinned_p/2, xa_air_ra_tgt_is_reserved_p/2, xa_air_ra_tgt_reg_class/2, xa_air_ra_target_x64/0, xa_air_ra_target_x64_r15/0, xa_air_ra_target_win64/0, xa_air_ra_target_x64_nhr/0, xa_air_ra_target_x64_r15_nhr/0, xa_air_ra_target_win64_nhr/0, xa_air_ra_target_x64_for_nhr/1, xa_air_ra_target_for_x64_td/1, xa_air_ra_target_a64/0, xa_air_ra_mk_vreg/3, xa_air_ra_vreg_id/1, xa_air_ra_vreg_name/1, xa_air_ra_vreg_rep/1, xa_air_ra_mk_use/2, xa_air_ra_mk_def/2, xa_air_ra_mk_minst/5, xa_air_ra_minst_clobbers/1, xa_air_ra_minst_flags/1, xa_air_ra_mk_mblk/7, xa_air_ra_mk_mblk_h/8, xa_air_ra_mk_mblk_hc/9, xa_air_ra_mk_mblk_hn/10, xa_air_ra_mk_mblk_hca/10, xa_air_ra_mblk_name/1, xa_air_ra_mblk_params/1, xa_air_ra_mblk_minsts/1, xa_air_ra_mblk_catch_enters/1, xa_air_ra_mblk_has_norm_succs_p/1, xa_air_ra_mblk_norm_succs/1, xa_air_ra_mk_mfn/6, xa_air_ra_mfn_vregs/1, xa_air_ra_mfn_blks/1, xa_air_ra_mfn_has_safepoint/1, xa_air_ra_norm_rep/1, xa_air_ra_norm_rep_slow/1, xa_air_ra_rep_kind/1, xa_air_ra_vmap_get/2, xa_air_ra_vrep_get/2, xa_air_ra_bridge_vregs_v/2, xa_air_ra_bridge_vregs_scan/6, xa_air_ra_bridge_vmap_loop/3, xa_air_ra_bridge_vregs_loop/6, xa_air_ra_bridge_blk_map_loop/4, xa_air_ra_bridge_param_vids/3, xa_air_ra_bridge_blk_param_vids_loop/5, xa_air_ra_bridge_is_h_gc_op_p/1, xa_air_ra_bridge_is_flag_def_op_p/1, xa_air_ra_bridge_is_x64_2addr_p/1, xa_air_ra_bridge_dst_vids/3, xa_air_ra_bridge_build_uses_raw/12, xa_air_ra_bridge_build_defs/12, xa_air_ra_bridge_raw_arg0_var_p/1, xa_air_ra_bridge_inst/4, xa_air_ra_bridge_insts_loop/7, xa_air_ra_bridge_edge_pairs/4, xa_air_ra_bridge_blk_refs_loop/6, xa_air_ra_bridge_hcase_refs_insts/8, xa_air_ra_bridge_catch_step_insts/8, xa_air_ra_bridge_catch_succs/3, xa_air_ra_bridge_catch_wl_push/5, xa_air_ra_bridge_catch_prop_handlers/4, xa_air_ra_bridge_catch_wl/6, xa_air_ra_bridge_catch_enters_insts/5, xa_air_ra_bridge_any_flag_p/2, xa_air_ra_bridge_blocks_loop/12, xa_air_ra_blocks_have_handler_p/3, xa_air_ra_from_air_fn/2, xa_air_ra_str_has_p/2, xa_air_ra_all_digits_p/3, xa_air_ra_cold_name_p/1, xa_air_ra_rpo_cold_blk_p/1, xa_air_ra_rpo_cold_vec_loop/4, xa_air_ra_rpo_split_succs/4, xa_air_ra_bset_new/1, xa_air_ra_bset_has/2, xa_air_ra_bset_add/2, xa_air_ra_bset_del/2, xa_air_ra_rpo_path_child/2, xa_air_ra_rpo_heads_loop/6, xa_air_ra_rpo_mem_p/2, xa_air_ra_rpo_loop_split/4, xa_air_ra_rpo_order_succs/5, xa_air_ra_rpo_dfs_loop/7, xa_air_ra_rpo_unreached_loop/7, xa_air_ra_rpo_order/1, xa_air_ra_rpo_order_cv/2, xa_air_ra_ld_edges_succs/6, xa_air_ra_ld_edges/5, xa_air_ra_ld_preds/5, xa_air_ra_ld_latches/3, xa_air_ra_loop_depths/2]).
 -export_type([xa_air_ra_reg_list/0, xa_air_ra_iset/0, xa_air_ra_int_vec/0, xa_air_ra_reg_idx_map/0, xa_air_ra_int_set/0, xa_air_ra_str_set/0, xa_air_ra_int_map/0, xa_air_ra_int_pair/0, xa_air_ra_span_map/0, xa_air_ra_queue/1, xa_air_ra_cmp/1]).
 
 %% List of physical register names for target register descriptors and ABI pools.
@@ -757,7 +757,7 @@ xa_air_ra_vec_has_p(V, X) ->
 
 %% Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools, plus the
 %% register numbering the linear scan works in (slots 23..27: index -> name vector, name -> index map, caller-saved
-%% mask, and the nine candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
+%% mask, and the ten candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
 % -spec xa_air_ra_mk_target(string(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), xa_air_ra_reg_list(), integer(), xa_air_ra_reg_list(), xa_air_ra_reg_list()) -> list().
 xa_air_ra_mk_target(Name, Root, Rawsave, Scratch, Fp, Fpsave, Pinned, Reserved, StackAlign, Args, Rets) ->
     Names = xa_append_fast(Root, xa_append_fast(Rawsave, xa_append_fast(Scratch, xa_append_fast(Fp, Fpsave)))),
@@ -775,7 +775,8 @@ xa_air_ra_mk_target(Name, Root, Rawsave, Scratch, Fp, Fpsave, Pinned, Reserved, 
         xa_append_fast(xa_append_fast(Scratch, Rawsave), Root),
         Fpsave,
         xa_append_fast(Fp, Fpsave),
-        Fp
+        Fp,
+        xa_append_fast(Root, Scratch)
     ],
     Ipools = xa_air_ra_tgt_idx_pools(Pools, IdxM, nil),
     al_vec([
@@ -937,12 +938,12 @@ xa_air_ra_tgt_reg_idx_map(Tgt) ->
 xa_air_ra_tgt_caller_mask(Tgt) ->
     al_at(Tgt, 25).
 
-%% Accessor for the nine candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
+%% Accessor for the ten candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
 % -spec xa_air_ra_tgt_idx_pools_vec(list()) -> list().
 xa_air_ra_tgt_idx_pools_vec(Tgt) ->
     al_at(Tgt, 26).
 
-%% Accessor for the fixnum masks of the nine candidate pools.
+%% Accessor for the fixnum masks of the ten candidate pools.
 % -spec xa_air_ra_tgt_pool_mask_vec(list()) -> list().
 xa_air_ra_tgt_pool_mask_vec(Tgt) ->
     al_at(Tgt, 27).
@@ -3005,6 +3006,140 @@ xa_air_ra_rpo_order_cv(Mfn, ColdV) ->
             AllRpo = xa_air_ra_rpo_unreached_loop(1, Nblks, Blks, ColdV, Heads_1, al_car(Res0), ReachRpo),
             AllRpo
         end
+    end.
+
+%% Fills `pv[b]` with the position of block `b` in the order `ord` (from position `k`); ids outside `pv` are skipped.
+% local
+% !unique: Pv: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_ld_pos_fill(any(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_ld_pos_fill(Ord, K, Pv) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> Pv;
+        false ->
+            B = al_car(Ord),
+            xa_air_ra_ld_pos_fill(
+                al_cdr(Ord),
+                al_wrap((K + 1)),
+                case ((B >= 0) andalso (B < al_len(Pv))) of
+                    true -> i64_vec_set(Pv, B, K);
+                    false -> Pv
+                end
+            )
+    end.
+
+%% Conses the retreating edges `(h . b)` of block `b` (position `bp`) to its successors `succs` onto `acc`.
+xa_air_ra_ld_edges_succs(Succs, B, Bp, Posv, N, Acc) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> Acc;
+        false ->
+            S = al_car(Succs),
+            xa_air_ra_ld_edges_succs(
+                al_cdr(Succs),
+                B,
+                Bp,
+                Posv,
+                N,
+                case ((S >= 0) andalso (S < N) andalso (al_at(Posv, S) >= 0) andalso (al_at(Posv, S) =< Bp)) of
+                    true -> al_cons(al_cons(S, B), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Retreating edges `(header . latch)` of the blocks of `ord`, consed onto `acc`.
+xa_air_ra_ld_edges(Ord, Blks, Posv, N, Acc) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> Acc;
+        false ->
+            B = al_car(Ord),
+            xa_air_ra_ld_edges(
+                al_cdr(Ord),
+                Blks,
+                Posv,
+                N,
+                xa_air_ra_ld_edges_succs(al_at(al_at(Blks, B), 5), B, al_at(Posv, B), Posv, N, Acc)
+            )
+    end.
+
+%% Conses the predecessor entries `pv[base + k]` for `k` in [k, e) (xa-air-ra-liv-preds-pv) onto `stk`.
+xa_air_ra_ld_preds(Pv, Base, K, E, Stk) ->
+    case (K >= E) of
+        true -> Stk;
+        false -> xa_air_ra_ld_preds(Pv, Base, al_wrap((K + 1)), E, al_cons(al_at(Pv, al_wrap((Base + K))), Stk))
+    end.
+
+%% Natural-loop walk of header `h` (position `hp`) over the vector `dm` (`dm[b]`: depth, `dm[n + b]`: the last
+%% header walk that reached b, plus one): pops `stk`, and a block first reached in this walk, not above h in the
+%% order, gains one depth level and, unless it is h, pushes its predecessors (table `pv`).
+% local
+% !unique: Dm: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_ld_walk(any(), integer(), integer(), any(), any(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_ld_walk(Stk, H, Hp, Posv, Pv, N, Dm) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Dm;
+        false ->
+            B = al_car(Stk),
+            case ((al_at(Dm, al_wrap((N + B))) =:= al_wrap((H + 1))) orelse (al_at(Posv, B) < Hp)) of
+                true -> xa_air_ra_ld_walk(al_cdr(Stk), H, Hp, Posv, Pv, N, Dm);
+                false ->
+                    D = al_at(Dm, B),
+                    xa_air_ra_ld_walk(
+                        case (B =:= H) of
+                            true -> al_cdr(Stk);
+                            false -> xa_air_ra_ld_preds(Pv, al_wrap((2 * N)), xa_air_ra_lp_start(Pv, B), al_at(Pv, B), al_cdr(Stk))
+                        end,
+                        H,
+                        Hp,
+                        Posv,
+                        Pv,
+                        N,
+                        i64_vec_set(i64_vec_set(Dm, al_wrap((N + B)), al_wrap((H + 1))), B, al_wrap((D + 1)))
+                    )
+            end
+    end.
+
+%% The leading latches of header `h` in the header-sorted edges `hl`, consed onto `acc`: `(latches . rest)`.
+xa_air_ra_ld_latches(Hl, H, Acc) ->
+    case ((is_list(Hl) andalso Hl =/= []) andalso (al_car(al_car(Hl)) =:= H)) of
+        true -> xa_air_ra_ld_latches(al_cdr(Hl), H, al_cons(al_cdr(al_car(Hl)), Acc));
+        false -> al_cons(Acc, Hl)
+    end.
+
+%% One natural-loop walk per header of the header-sorted retreating edges `hl`, started from its latches.
+% local
+% !unique: Dm: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_ld_groups(any(), any(), any(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_ld_groups(Hl, Posv, Pv, N, Dm) ->
+    case (Hl =:= nil orelse Hl =:= []) of
+        true -> Dm;
+        false ->
+            H = al_car(al_car(Hl)),
+            G = xa_air_ra_ld_latches(Hl, H, [H]),
+            xa_air_ra_ld_groups(
+                al_cdr(G),
+                Posv,
+                Pv,
+                N,
+                xa_air_ra_ld_walk(al_car(G), H, al_at(Posv, H), Posv, Pv, N, Dm)
+            )
+    end.
+
+%% Natural-loop nesting depth of every block of `blks` laid out in `ord`: an i64-vec whose slot b is block b's depth
+%% (the slots past the block count are walk scratch), or nil when the order has no retreating edge (no loop).
+xa_air_ra_loop_depths(Ord, Blks) ->
+    N = al_len(Blks),
+    Posv = xa_air_ra_ld_pos_fill(Ord, 0, al_vec(lists:duplicate(N, -1))),
+    Hl = xa_air_ra_ld_edges(Ord, Blks, Posv, N, nil),
+    case (Hl =:= nil orelse Hl =:= []) of
+        true -> nil;
+        false ->
+            xa_air_ra_ld_groups(
+                xa_air_ra_sort_car(Hl),
+                Posv,
+                xa_air_ra_liv_preds_pv(Blks, N),
+                N,
+                al_vec(lists:duplicate(al_wrap((2 * N)), 0))
+            )
     end.
 
 %% Alien semantics helpers
