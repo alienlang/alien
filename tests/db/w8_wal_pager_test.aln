@@ -170,7 +170,7 @@
 (def- iv ((xs (list i64))) -> i64-vec (i64-vec-from-list xs))
 
 ;; Count keys bkey(i) for i in [i, n) whose lookup misses or returns the wrong value (into the scan-n register).
-(def- count-bad ((st !i64-vec) (i i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- count-bad ((st !i64-vec) (i i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i n)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* ((k (bkey i))
@@ -179,7 +179,7 @@
       (count-bad s1 (fx+ i 1) n (if ok bad (fx+ bad 1))))))
 
 ;; Count gap keys bkey(i) + 1 .. + 6 (never loaded) for i in [i, n) that a lookup finds (into the scan-n register).
-(def- count-ghosts ((st !i64-vec) (i i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- count-ghosts ((st !i64-vec) (i i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i n)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* (((s1 !i64-vec) (pg/pager-get st (fx+ (bkey i) (fx+ 1 (fxmod i 6)))))
@@ -196,7 +196,7 @@
         (model-range (fx+ i 1) n lo hi cnt sum)))))
 
 ;; True when the scan of [lo, hi] (no limit) over a bulk tree of n rows matches the model count and value sum.
-(def- scan-matches ((st !i64-vec) (n i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro)
+(def- scan-matches ((st !i64-vec) (n i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
   (let* (((s1 !i64-vec) (pg/pager-scan-range st lo hi 1000000))
          (m (model-range 0 n lo hi 0 0))
          (ok (and (fx= (reg s1 (pg/pager-ix-scan-n)) (car m)) (fx= (reg s1 (pg/pager-ix-val)) (cdr m)))))
@@ -204,7 +204,7 @@
 
 ;; Full verification of a bulk tree of n rows: every key, sampled gaps, three range scans, the row count. Returns the
 ;; failure count in the scan-n register.
-(def- verify-bulk ((st !i64-vec) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- verify-bulk ((st !i64-vec) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (let* (((s1 !i64-vec) (count-bad st 0 n 0))
          (bad (reg s1 (pg/pager-ix-scan-n)))
          ((s2 !i64-vec) (count-ghosts s1 0 n 0))
@@ -235,7 +235,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Bulk-load keys/vals into a fresh pager in dir and return (found . val) of the call plus the row count afterwards.
-(def- bulk-outcome ((st !i64-vec) (keys i64-vec) (vals i64-vec)) -> !i64-vec (!fs !fs-ro)
+(def- bulk-outcome ((st !i64-vec) (keys i64-vec) (vals i64-vec)) -> !i64-vec (!fs !fs-ro !try)
   (pg/pager-bulk-load st keys vals))
 
 ;; True when the state rejected a bulk load with code (found 0, val code, no error, rows unchanged at rows0); a macro
@@ -303,7 +303,7 @@
   (if (fx>= i n) v (wfill (i64-vec-set v i (if (fx= vals 0) (wkey i n) (fxand (wkey i n) 65535))) (fx+ i 1) n vals)))
 
 ;; Count wide keys i.. that miss, and their +1 neighbors (never loaded, except past the maximum) that hit.
-(def- wide-bad ((st !i64-vec) (i i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- wide-bad ((st !i64-vec) (i i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i n)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* ((k (wkey i n))
@@ -464,7 +464,7 @@
          (chk "bulk-boundary-apg1-audit" (fx= aud 0)))))
 
 ;; Put keys 0..n-1 then delete them all (rows 0, the tree stays taller than one leaf).
-(def- fill-then-empty ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- fill-then-empty ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (cond
     ((fx< i n) (fill-then-empty (pg/pager-put st (fx* i 13) i) (fx+ i 1) n))
     ((fx< i (fx* n 2)) (fill-then-empty (pg/pager-del st (fx* (fx- i n) 13)) (fx+ i 1) n))
@@ -521,7 +521,7 @@
 
 ;; Apply the edits to keys perm(i) for i in [i, m) of 0..m-1: insert odd keys, update every third key, delete every
 ;; fifth, committing every 997 operations.
-(def- edit-loop ((st !i64-vec) (i i64) (m i64)) -> !i64-vec (!fs !fs-ro)
+(def- edit-loop ((st !i64-vec) (i i64) (m i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i m)
     (pg/pager-commit st)
     (let* ((k (fxmod (fx* i 7919) m))
@@ -531,7 +531,7 @@
       (edit-loop (if (fx= (fxmod i 997) 996) (pg/pager-commit s3) s3) (fx+ i 1) m))))
 
 ;; Count keys -2 .. 2n+1 that disagree with the edit model (into the scan-n register).
-(def- edit-bad ((st !i64-vec) (k i64) (hi i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- edit-bad ((st !i64-vec) (k i64) (hi i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx> k hi)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* (((s1 !i64-vec) (pg/pager-get st k))

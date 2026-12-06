@@ -56,7 +56,7 @@
 (def- model-live-p ((k i64)) -> bool (not (fx= (fxmod k 5) 0)))
 
 ;; Insert keys i..n-1 of the permutation with value 3k+1, committing every 500 puts.
-(def- load-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- load-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i n)
     (pg/pager-commit st)
     (let* ((k (key-at i n))
@@ -64,7 +64,7 @@
       (load-loop (if (fx= (fxmod i 500) 499) (pg/pager-commit s1) s1) (fx+ i 1) n))))
 
 ;; Update every key divisible by 3 to 7k+2 and delete every key divisible by 5 (scattered order).
-(def- mutate-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- mutate-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i n)
     (pg/pager-commit st)
     (let* ((k (key-at i n))
@@ -73,7 +73,7 @@
       (mutate-loop (if (fx= (fxmod i 700) 699) (pg/pager-commit s2) s2) (fx+ i 1) n))))
 
 ;; Count keys k < n whose lookup disagrees with the model; the count goes to the scan-n register.
-(def- verify-loop ((st !i64-vec) (k i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- verify-loop ((st !i64-vec) (k i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k n)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* (((s1 !i64-vec) (pg/pager-get st k))
@@ -142,14 +142,14 @@
          (chk "close-reopen-keeps-rows" (and (fx= rc 0) (fx= bad2 0) (fx= rows2 (car (model-range 0 n 0 0))) (fx= rc2 0))))))
 
 ;; Insert keys lo..hi-1 with value k*11, committing every step puts.
-(def- put-range ((st !i64-vec) (k i64) (hi i64) (step i64)) -> !i64-vec (!fs !fs-ro)
+(def- put-range ((st !i64-vec) (k i64) (hi i64) (step i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k hi)
     st
     (let (((s1 !i64-vec) (pg/pager-put st k (fx* k 11))))
       (put-range (if (fx= (fxmod k step) (fx- step 1)) (pg/pager-commit s1) s1) (fx+ k 1) hi step))))
 
 ;; Count keys in [k, hi) that are missing or carry a value other than k*11; the count goes to scan-n.
-(def- count-missing ((st !i64-vec) (k i64) (hi i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- count-missing ((st !i64-vec) (k i64) (hi i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k hi)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* (((s1 !i64-vec) (pg/pager-get st k))
@@ -157,7 +157,7 @@
       (count-missing s1 (fx+ k 1) hi (if ok bad (fx+ bad 1))))))
 
 ;; Count keys in [k, hi) that are present; the count goes to scan-n.
-(def- count-present ((st !i64-vec) (k i64) (hi i64) (cnt i64)) -> !i64-vec (!fs !fs-ro)
+(def- count-present ((st !i64-vec) (k i64) (hi i64) (cnt i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k hi)
     (i64-vec-set st (pg/pager-ix-scan-n) cnt)
     (let* (((s1 !i64-vec) (pg/pager-get st k))
