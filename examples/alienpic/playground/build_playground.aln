@@ -1,0 +1,99 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/playground/build_playground.aln -- Build self-contained Zero-Server
+;;; AlienPic Full-Stack Wasm Playground (AlienUI VM + In-Browser AMBC Compiler + AlienWeb/AlienDB
+;;; Wasm Backend + Web Code Editor + Live Hot-Reload).
+;;; Output: dist/alienpic-playground/ (static files, GitHub Pages ready, zero backend server).
+
+(import exp.sh :as sh)
+(import exp.mobile.bc_emit :as bc)
+
+;; Abort build with diagnostic message if an invariant fails.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_playground: " msg))))
+
+;; Execute a subprocess and return stdout, aborting on nonzero exit.
+(def- run-cmd ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat "build_playground: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+;; Measure gzip-9 byte size of a file on disk.
+(def- gz-bytes ((path str)) -> i64 !exec
+  (len (run-cmd (list "gzip" "-9nc" path))))
+
+;; Copy a list of files from src-dir into dst-dir atomically.
+(def- copy-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (raw (read-file (cat src-dir "/" nm)))
+           (dst (cat dst-dir "/" nm)))
+      (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
+      (copy-files src-dir dst-dir (cdr names)))))
+
+;; Build photo_0.jpg .. photo_n.jpg filename list.
+(def- photo-names ((i i64) (acc (list str))) -> (list str)
+  (if (< i 0) acc (photo-names (- i 1) (cons (cat "photo_" (str i) ".jpg") acc))))
+
+;; Build all 3 Wasm artifacts, compile starter AMBC, and assemble static dist directory.
+(def- build-bundle ((root str) (out-dir str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((play-dir (cat root "/examples/alienpic/playground"))
+         (web-core (cat root "/ext/mobile/web"))
+         (pic-assets (cat root "/examples/alienpic/assets"))
+         (out-assets (cat out-dir "/assets"))
+         (alien-bin (let ((b (cat root "/build/alien"))) (if (sh/file-p b) b "alien")))
+         (alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run")))
+         (host-js (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
+                        "am_web_native.mjs" "am_web_reconciler.mjs" "am_web_gestures.mjs"
+                        "am_web_host.mjs" "am_web_dev_client.mjs"))
+         (play-web (list "index.html" "playground.css" "playground_engine.mjs"
+                         "playground_editor.mjs" "playground_app.mjs"))
+         (photos (photo-names 23 nil)))
+    (need (and (sh/mkdir-p out-dir) (sh/mkdir-p out-assets)) "mkdir out-dir failed")
+    ;; 1. Build audited Dev alien_mobile_vm_dev.wasm (exports am_wasm_hot_reload)
+    (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
+                   (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
+    ;; 2. Build browser AMBC v1 compiler (alien_mobile_compiler.wasm)
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--lib-dir" (cat root "/lib")
+                   "--file" (cat play-dir "/mobile_compiler_wasm.aln")
+                   "--out-obj" (cat out-dir "/alien_mobile_compiler.wasm")))
+    ;; 3. Build browser AlienWeb + AlienDB backend (alienpic_backend.wasm)
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--lib-dir" (cat root "/lib")
+                   "--file" (cat play-dir "/backend_wasm.aln")
+                   "--out-obj" (cat out-dir "/alienpic_backend.wasm")))
+    ;; 4. Compile initial alienpic_live.aln -> alienpic_live.ambc
+    (let* ((ui-src (read-file (cat play-dir "/alienpic_live.aln")))
+           (ambc (match (bc/bc-compile-src ui-src)
+                   ((bc/BcErr code msg) (error (cat "alienpic_live compile failed (" (str code) "): " msg)))
+                   ((bc/BcOk bytes) bytes))))
+      (need (sh/write-atomic (cat out-dir "/alienpic_live.ambc") ambc 420) "write ambc failed"))
+    ;; 5. Copy source templates, host ES modules, IDE web UI, and starter photos
+    (copy-files play-dir out-dir (list "alienpic_live.aln" "backend_default.aln"))
+    (copy-files web-core out-dir host-js)
+    (copy-files (cat play-dir "/web") out-dir play-web)
+    (copy-files pic-assets out-assets photos)
+    (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll failed")
+    (let* ((vm-gz (gz-bytes (cat out-dir "/alien_mobile_vm_dev.wasm")))
+           (cmp-gz (gz-bytes (cat out-dir "/alien_mobile_compiler.wasm")))
+           (be-gz (gz-bytes (cat out-dir "/alienpic_backend.wasm")))
+           (ambc-gz (gz-bytes (cat out-dir "/alienpic_live.ambc"))))
+      (print (cat "AlienPic Full-Stack Playground built: out=" out-dir))
+      (print (cat "  vm-dev.wasm=" (str vm-gz) "B gz  compiler.wasm=" (str cmp-gz)
+                  "B gz  backend.wasm=" (str be-gz) "B gz  ambc=" (str ambc-gz) "B gz"))
+      0)))
+
+;; Entrypoint accepting optional [--out-dir DIR] (default: dist/alienpic-playground).
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (out-dir (cond
+                    ((null args) "dist/alienpic-playground")
+                    ((and (= (len args) 2) (equal (car args) "--out-dir")) (car (cdr args)))
+                    (t ""))))
+    (cond
+      ((equal script "") (progn (print-err "build_playground: ALIEN_SCRIPT_PATH not set (run via alien-run)") 2))
+      ((equal out-dir "") (progn (print-err "usage: build_playground.aln [--out-dir DIR]") 2))
+      (t (let ((root (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script)))))))
+           (build-bundle root out-dir))))))
