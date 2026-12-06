@@ -1561,26 +1561,27 @@ xa_air_rt_s_guarded(Specs, St) ->
     _Th2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [['imm-sym', "bounds"]], nil, nil), _Th1),
     xa_air_rt_open_blk(al_car(R), nil, nil, _Th2).
 
-%% Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-%% "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
-%% Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
-%% and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+%% Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
+%% len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
 xa_air_rt_s_idx_specs(Mode, Len, Idx, Span) ->
     Neg = ["l.lt", Idx, ['imm-i', 0]],
     HasEnd = ((Mode =:= "both") orelse (Mode =:= "end")),
-    case (not (al_truthy(HasEnd) orelse (Mode =:= "neg") orelse (Mode =:= "none"))) of
-        true -> error(("xa-air-rt: unknown typed Alien-S check mode " ++ al_str(Mode)));
-        false -> case ((Span > 1) andalso al_truthy(HasEnd)) of
-            true -> [["l.lt", Len, ['imm-i', Span]], ["subk", Len, Span], ["l.ugt", Idx, tmp]];
-            false -> case (Mode =:= "none") of
-                true -> nil;
-                false -> case (Span > 1) of
-                    true -> [Neg];
-                    false -> case (Mode =:= "both") of
-                        true -> [Neg, ["l.ge", Idx, Len]];
-                        false -> case (Mode =:= "end") of
-                            true -> [["l.ge", Idx, Len]];
-                            false -> [Neg]
+    case ((Span > 1) andalso (Mode =:= "range")) of
+        true -> [["subk", Len, Span], ["l.ugt", Idx, tmp]];
+        false -> case (not (al_truthy(HasEnd) orelse (Mode =:= "neg") orelse (Mode =:= "none"))) of
+            true -> error(("xa-air-rt: unknown typed Alien-S check mode " ++ al_str(Mode)));
+            false -> case ((Span > 1) andalso al_truthy(HasEnd)) of
+                true -> [["l.lt", Len, ['imm-i', Span]], ["subk", Len, Span], ["l.ugt", Idx, tmp]];
+                false -> case (Mode =:= "none") of
+                    true -> nil;
+                    false -> case (Span > 1) of
+                        true -> [Neg];
+                        false -> case (Mode =:= "both") of
+                            true -> [Neg, ["l.ge", Idx, Len]];
+                            false -> case (Mode =:= "end") of
+                                true -> [["l.ge", Idx, Len]];
+                                false -> [Neg]
+                            end
                         end
                     end
                 end
@@ -1623,13 +1624,15 @@ xa_air_rt_s_width_ty(W) ->
         end
     end.
 
-%% Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+%% Adds the field offset after checking the base. A literal base index stays a single displacement.
 xa_air_rt_s_add_off(Idx, Off, St) ->
     case (Off == 0) of
         true -> al_cons(Idx, St);
-        false ->
-            R = xa_air_rt_emit1("fo_", "i64", "l.add", [Idx, ['imm-i', Off]], St),
+        false -> case (xa_air_v_op_tag(Idx) =:= 'imm-i') of
+            true -> al_cons(['imm-i', xa_air_opt_i64_wrap((xa_air_v_op_arg1(Idx) + Off))], St);
+            false -> R = xa_air_rt_emit1("fo_", "i64", "l.add", [Idx, ['imm-i', Off]], St),
             al_cons(al_car(al_car(R)), al_cdr(R))
+        end
     end.
 
 %% Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.

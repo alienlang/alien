@@ -730,6 +730,52 @@
             (if (!= n (len b)) (return 0))
             (while (< i n) (if (!= (at a i) (at b i)) (return 0)) (set! i (+ i 1)))
             (return 1))))
+      (checked-read-dominates ((xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((a i64 (at s i))) (return (+ a (at s i))))))
+      (wide-store-proves-minimum-length ((xa-s-load-u64 range))
+        (def f ((s (slice u8 mut)) (i i64) (j i64)) -> i64
+          (put-u64! s i 0)
+          (return (load-u64 s j))))
+      (checked-read-too-narrow ((xa-s-byte-at both) (xa-s-load-u64 end))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let* ((a i64 (at s i))) (return (+ a (load-u64 s i))))))
+      (checked-read-other-slice ((xa-s-byte-at both) (xa-s-byte-at end))
+        (def f ((s (slice u8)) (b (slice u8)) (i i64)) -> i64
+          (let* ((a i64 (at s i))) (return (+ a (at b i))))))
+      (checked-read-in-comparison ((xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (= (at s i) 0) (return 0))
+          (return (at s i))))
+      (parallel-let-does-not-teach-shadow ((xa-s-byte-at both) (xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((i i64 -1) (a i64 (at s i))) (return (+ a (at s i))))))
+      (conditional-read-does-not-dominate ((xa-s-byte-at both) (xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64) (flag i64)) -> i64
+          (let ((a i64 (if (= flag 0) 0 (at s i)))) (return (+ a (at s i))))))
+      (unchecked-read-does-not-teach ((xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((a i64 (at-unchecked s i))) (return (+ a (at s i))))))
+      (checked-read-reassigned-index ((xa-s-byte-at both) (xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64) (j i64)) -> i64
+          (let ((a i64 (at s i))) (set! i j) (return (+ a (at s i))))))
+      (nonnegative-scaled-index ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (< (len s) 8) (return -1))
+          (let* ((w i64 (shr i 6)) (off i64 (* w 8)))
+            (if (> off (- (len s) 8)) (return -1))
+            (return (load-u64 s off)))))
+      (scale-can-wrap ((xa-s-load-u64 neg))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (< (len s) 8) (return -1))
+          (let* ((w i64 (shr i 1)) (off i64 (* w 8)))
+            (if (> off (- (len s) 8)) (return -1))
+            (return (load-u64 s off)))))
+      (shift-count-mod64-can-be-zero ((xa-s-byte-at neg))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((off i64 (shr i -64)))
+            (if (>= off (len s)) (return -1))
+            (return (at s off)))))
       (put-index-proven ((xa-s-byte-put none))
         (def f ((d (slice u8 mut))) -> i64
           (let* ((i i64 0))
