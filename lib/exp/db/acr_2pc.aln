@@ -14,7 +14,7 @@
     TwoPcPartReply PartVoteYes PartVoteNo PartAck PartBalance PartErr
     TwoPcMut make-twopcmut twopcmut-table-id twopcmut-key twopcmut-val
     twopcmut-expected-ver
-    coord-open coord-close coord-log-entry coord-encode-entry coord-recover-from-log
+    coord-open coord-open-strict coord-close coord-log-entry coord-encode-entry coord-recover-from-log
     coord-run-2pc coord-run-2pc-with-hook
     part-open part-close part-actor-entry part-start
     part-prepare part-commit part-abort part-get-balance part-stop
@@ -179,35 +179,74 @@
       ((fx= (byte s i) 0) (zero-tail-p s (fx+ i 1) n))
       (t nil)))
 
-  ;; True when the bytes after the last valid frame at off can only be an interrupted final append: zero fill,
-  ;; or a frame header or body running past EOF. A complete but unreadable frame may hold an acknowledged write.
-  (def- torn-tail-p ((s str) (off i64)) -> bool
-    (let ((n (len s)))
-      (or (zero-tail-p s off n)
-          (fx> (fx+ off 4) n)
-          (let ((blen (bytes-u32-at s off)))
-            (and (fx<= blen (max-frame-bytes)) (fx> (fx+ (fx+ off 8) blen) n))))))
+  ;; Tags whose frame body is the tag and txid only (length 9): coordinator COMPLETE; participant COMMIT, ABORT, and
+  ;; a PREPARE without mutations.
+  (def- fixed-tag-p ((part bool) (tag i64)) -> bool
+    (if part (and (fx>= tag 1) (fx<= tag 3)) (fx= tag 4)))
 
-  ;; Makes a log fd safe to append to after replaying s up to valid-end. A torn final append is truncated and
-  ;; synced, so later appends stay replayable; an unreadable, changed or corrupt log closes fd and returns -1.
-  (def- seal-log-tail ((fd i64) (s str) (valid-end i64)) -> i64 (!fs !fs-ro)
+  ;; Tags whose frame body ends with a counted list: coordinator PREPARE_START and decisions (8-byte ports),
+  ;; participant PREPARE (32-byte mutations).
+  (def- list-tag-p ((part bool) (tag i64)) -> bool
+    (if part (fx= tag 1) (and (fx>= tag 1) (fx<= tag 3))))
+
+  ;; True when the header bytes of the frame at off that s holds match a frame the log writer produces: a length in
+  ;; [9, max-frame-bytes], a known tag, length 9 for tag-and-txid frames and 13 + count * item size for list frames.
+  (def- frame-header-ok-p ((s str) (off i64) (part bool)) -> bool
+    (let* ((n (len s))
+           (blen (bytes-u32-at s off))
+           (item (if part 32 8))
+           (tag (if (fx< (fx+ off 4) n) (byte s (fx+ off 4)) -1)))
+      (cond
+        ((or (fx< blen 9) (fx> blen (max-frame-bytes))) nil)
+        ((fx< tag 0) t)
+        ((and (fx= blen 9) (fixed-tag-p part tag)) t)
+        ((or (not (list-tag-p part tag)) (fx< blen 13) (not (fx= (fxmod (fx- blen 13) item) 0))) nil)
+        ((fx> (fx+ off 17) n) t)
+        (t (fx= blen (fx+ 13 (fx* item (bytes-u32-at s (fx+ off 13)))))))))
+
+  ;; True when the bytes after the last valid frame at off can only be one interrupted final append: zero fill no
+  ;; longer than a frame, or a strict prefix of a well-formed frame. A complete but unreadable frame or an impossible
+  ;; header may hide an acknowledged write, so it is never treated as torn.
+  (def- torn-tail-p ((s str) (off i64) (part bool)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((zero-tail-p s off n) (fx<= (fx- n off) (fx+ (max-frame-bytes) 8)))
+        ((fx> (fx+ off 4) n) t)
+        (t (and (frame-header-ok-p s off part) (fx> (fx+ (fx+ off 8) (bytes-u32-at s off)) n))))))
+
+  ;; Makes a log fd safe to append to after replaying s up to valid-end: returns fd when the replayed frames cover the
+  ;; log or, with repair, after truncating and syncing a torn final append. Otherwise (unreadable, changed or corrupt
+  ;; log, or any trailing bytes without repair) closes fd and returns -1, leaving the bytes untouched.
+  (def- seal-log-tail ((fd i64) (s str) (valid-end i64) (part bool) (repair bool)) -> i64 !fs
     (cond
       ((fx< fd 0) fd)
       ((not (fx= (fd-size fd) (len s))) (let ((_cl (fd-close fd))) -1))
       ((fx= valid-end (len s)) fd)
-      ((and (torn-tail-p s valid-end) (fx= (fd-ftruncate fd valid-end) 0) (fx= (fd-fdatasync fd) 0)) fd)
+      ((and repair (torn-tail-p s valid-end part) (fx= (fd-ftruncate fd valid-end) 0) (fx= (fd-fdatasync fd) 0)) fd)
       (t (let ((_cl (fd-close fd))) -1))))
 
-  ;; Open or create the coordinator log file and replay persisted entries. A torn final append is truncated before
-  ;; any new append; an unreadable or corrupt log yields log-fd -1, so coord-log-entry fails closed.
-  (def coord-open ((dir str)) -> CoordState (!fs !fs-ro !try)
+  ;; Shared body of coord-open (repair) and coord-open-strict. A log that cannot be sealed yields log-fd -1 and no
+  ;; entries, so neither recovery nor coord-log-entry can act on a prefix that may hide a decision.
+  (def- coord-open-mode ((dir str) (repair bool)) -> CoordState (!fs !fs-ro !try)
     (let* ((_mk (xa-try (lambda () (sys-mkdir dir))))
            (path (cat dir "/2pc_coord.log"))
            (rd (xa-try (lambda () (read-file path))))
            (bytes (if (and (vecp rd) (eq (vec-ref rd 0) 'ok)) (vec-ref rd 1) ""))
            (rp (replay-log-frames bytes 0 nil))
-           (fd (seal-log-tail (fd-open path 37 420) bytes (cdr rp))))
-      (make-coordstate dir fd (car rp))))
+           (fd (seal-log-tail (fd-open path 37 420) bytes (cdr rp) nil repair)))
+      (make-coordstate dir fd (if (fx< fd 0) nil (car rp)))))
+
+  ;; Open or create the coordinator log file and replay persisted entries. A torn final append is truncated before
+  ;; any new append; an unreadable or corrupt log yields log-fd -1 and no entries, so recovery and coord-log-entry
+  ;; fail closed.
+  (def coord-open ((dir str)) -> CoordState (!fs !fs-ro !try)
+    (coord-open-mode dir t))
+
+  ;; Open the coordinator log without ever modifying it, for logs that are only replaced by copy-on-write (the
+  ;; acr_raft_2pc journal) and so cannot hold a benign torn append: any byte after the last valid frame yields log-fd
+  ;; -1 and no entries.
+  (def coord-open-strict ((dir str)) -> CoordState (!fs !fs-ro !try)
+    (coord-open-mode dir nil))
 
   ;; Close the coordinator log fd.
   (def coord-close ((cs CoordState)) -> bool !fs
@@ -219,18 +258,40 @@
   (def coord-encode-entry ((entry TwoPcLogEntry)) -> str
     (enc-log-entry entry))
 
-  ;; Append and fdatasync one log entry; fail-closed on write or sync error.
+  ;; Encoded frame size of one coordinator log entry (length, body and CRC), as enc-log-entry writes it.
+  (def- entry-frame-bytes ((e TwoPcLogEntry)) -> i64
+    (match e
+      ((LogPrepareStart _ ports) (fx+ 21 (fx* 8 (len ports))))
+      ((LogCommitDecision _ ports) (fx+ 21 (fx* 8 (len ports))))
+      ((LogAbortDecision _ ports) (fx+ 21 (fx* 8 (len ports))))
+      ((LogComplete _) 17)))
+
+  ;; Total frame bytes of es plus acc: where a coordinator log holding exactly those entries ends.
+  (def- log-frames-bytes ((es (list TwoPcLogEntry)) (acc i64)) -> i64
+    (if (null es) acc (log-frames-bytes (cdr es) (fx+ acc (entry-frame-bytes (car es))))))
+
+  ;; Append frame to an O_APPEND log fd that must end at end, then fdatasync: 'ok; 'stale when the log does not end at
+  ;; end (nothing written); 'rolled-back when a short write (ENOSPC, EFBIG) or failed sync was undone by truncating
+  ;; back to end and syncing; 'torn when that rollback failed. Partial bytes a failed truncate leaves make every later
+  ;; append through the same state 'stale, so no frame can land behind a torn one.
+  (def- append-log-frame ((fd i64) (frame str) (end i64)) -> sym !fs
+    (cond
+      ((or (fx< fd 0) (not (fx= (fd-size fd) end))) 'stale)
+      ((and (fx= (fd-write-append fd frame) (len frame)) (fx= (fd-fdatasync fd) 0)) 'ok)
+      ((and (fx= (fd-ftruncate fd end) 0) (fx= (fd-fdatasync fd) 0)) 'rolled-back)
+      (t 'torn)))
+
+  ;; Append and fdatasync one log entry; fail closed on write or sync error. The log must end at the frames of the
+  ;; replayed and logged entries: a failed append is rolled back to there, and a log that does not end there (a failed
+  ;; rollback, or bytes written behind this state) refuses the append.
   (def coord-log-entry ((cs CoordState) (entry TwoPcLogEntry)) -> (res/Result CoordState str) !fs
     (let* ((fd (coordstate-log-fd cs))
-           (bs (enc-log-entry entry))
-           (wrc (fd-write-append fd bs)))
-      (if (not (fx= wrc (len bs)))
-        (res/Err "coord-log-entry: short write")
-        (let ((sr (fd-fdatasync fd)))
-          (if (not (fx= sr 0))
-            (res/Err "coord-log-entry: fdatasync failed")
-            (res/Ok (make-coordstate (coordstate-dir cs) fd
-                       (append (coordstate-entries cs) (list entry)))))))))
+           (st (append-log-frame fd (enc-log-entry entry) (log-frames-bytes (coordstate-entries cs) 0))))
+      (cond
+        ((eq st 'ok) (res/Ok (make-coordstate (coordstate-dir cs) fd (append (coordstate-entries cs) (list entry)))))
+        ((eq st 'stale) (res/Err "coord-log-entry: log does not end at its last logged frame"))
+        ((eq st 'rolled-back) (res/Err "coord-log-entry: write or fdatasync failed; append rolled back"))
+        (t (res/Err "coord-log-entry: write or fdatasync failed; rollback failed, reopen to repair")))))
 
   ;; Encode a TwoPcMut to binary.
   (def- enc-mutation ((m TwoPcMut)) -> str
@@ -470,16 +531,13 @@
         ((res/Ok pr) (res/Ok (car pr)))
         ((res/Err _e) (res/Err "apply-mutations: storage txn failed")))))
 
-  ;; Write a participant log record with fdatasync; fail-closed on write or sync error.
-  (def- part-log-write ((log-fd i64) (tag i64) (tx-id i64) (muts (? (list TwoPcMut)))) -> bool !fs
+  ;; Append and fdatasync one participant log record at end, where the log must currently end. Returns the new end,
+  ;; or -1 when the append failed (rolled back) or was refused (append-log-frame), so callers keep their old end.
+  (def- part-log-write ((log-fd i64) (end i64) (tag i64) (tx-id i64) (muts (? (list TwoPcMut)))) -> i64 !fs
     (let* ((mut-bs (if (null muts) "" (enc-mutations muts nil)))
            (body (bytes-concat (list (bytes-byte tag) (enc-i61-raw tx-id) mut-bs)))
-           (crc (dbt/crc32c body))
-           (frame (bytes-concat (list (dbt/enc-u32 (len body)) body (dbt/enc-u32 crc))))
-           (wrc (fd-write-append log-fd frame)))
-      (if (not (fx= wrc (len frame)))
-        nil
-        (fx= (fd-fdatasync log-fd) 0))))
+           (frame (bytes-concat (list (dbt/enc-u32 (len body)) body (dbt/enc-u32 (dbt/crc32c body))))))
+      (if (eq (append-log-frame log-fd frame end) 'ok) (fx+ end (len frame)) -1)))
 
   ;; Decode one participant log entry from s at off, returning (tag tx-id muts next-off) or nil.
   (def- dec-part-log-entry ((s str) (off i64)) -> (? (list i64))
@@ -503,10 +561,12 @@
       (let ((pr (dec-mutations s (fx+ bstart 9))))
         (if (null pr) nil (car pr)))))
 
-  ;; Participant actor-private state with DiskDb handle and per-key locks.
+  ;; Participant actor-private state with DiskDb handle and per-key locks; log-end is where the participant log must
+  ;; end (the last replayed or appended frame), which every append checks first.
   (struct PartActorState
     (dir str)
     (log-fd i64)
+    (log-end i64)
     (lfd i64)
     (accept-pid (? (pid sym)))
     (prepared (map i64 PartIntent))
@@ -546,44 +606,42 @@
       ((not (check-expected-vers (stor/diskdb-snap (partactorstate-ddb ps)) muts))
        (cons ps (PartVoteNo "expected-ver mismatch")))
       (t
-       (let ((wok (part-log-write (partactorstate-log-fd ps) 1 tx-id muts)))
-         (if (not wok)
+       (let ((end (part-log-write (partactorstate-log-fd ps) (partactorstate-log-end ps) 1 tx-id muts)))
+         (if (fx< end 0)
            (cons ps (PartErr "participant log write failed"))
            (let* ((locks2 (acquire-locks (partactorstate-locks ps) muts tx-id))
                   (prep2 (put (partactorstate-prepared ps) tx-id
                               (make-partintent tx-id muts))))
-             (cons (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps)
+             (cons (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps) end
                      (partactorstate-lfd ps) (partactorstate-accept-pid ps)
                      prep2 (partactorstate-committed ps) (partactorstate-aborted ps)
                      locks2 (partactorstate-ddb ps))
                    (PartVoteYes))))))))
 
-  ;; Handle COMMIT command idempotently with fail-closed storage check.
+  ;; Handle COMMIT command idempotently with fail-closed storage check. A tx whose COMMIT record is not durable yet
+  ;; stays prepared (locks held) and is also marked committed (its values are applied, so ABORT is refused); a
+  ;; retried COMMIT re-applies the same values and logs the record before acknowledging.
   (def- handle-commit ((ps PartActorState) (tx-id i64))
       -> (pair PartActorState TwoPcPartReply) (!fs !try)
     (cond
-      ((has (partactorstate-committed ps) tx-id)
-       (cons ps (PartAck)))
-      ((not (has (partactorstate-prepared ps) tx-id))
-       (cons ps (PartErr "not prepared")))
-      (t
-       (let* ((intent (get (partactorstate-prepared ps) tx-id))
-              (muts (partintent-mutations intent)))
-         (match (apply-mutations (partactorstate-ddb ps) muts)
-           ((res/Err e)
-            (cons ps (PartErr e)))
-           ((res/Ok ddb2)
-            (let* ((wok (part-log-write (partactorstate-log-fd ps) 2 tx-id nil))
-                   (locks2 (release-locks (partactorstate-locks ps) muts tx-id))
-                   (ps2 (make-partactorstate (partactorstate-dir ps)
-                          (partactorstate-log-fd ps) (partactorstate-lfd ps)
-                          (partactorstate-accept-pid ps)
-                          (del (partactorstate-prepared ps) tx-id)
-                          (put (partactorstate-committed ps) tx-id t)
-                          (partactorstate-aborted ps) locks2 ddb2)))
-              (if (not wok)
-                (cons ps2 (PartErr "commit log write failed"))
-                (cons ps2 (PartAck))))))))))
+      ((has (partactorstate-prepared ps) tx-id) (commit-prepared ps tx-id))
+      ((has (partactorstate-committed ps) tx-id) (cons ps (PartAck)))
+      (t (cons ps (PartErr "not prepared")))))
+
+  ;; Apply a prepared tx to the DiskDb and log its COMMIT record; on a failed log write keep it prepared too.
+  (def- commit-prepared ((ps PartActorState) (tx-id i64)) -> (pair PartActorState TwoPcPartReply) (!fs !try)
+    (let ((muts (partintent-mutations (get (partactorstate-prepared ps) tx-id))))
+      (match (apply-mutations (partactorstate-ddb ps) muts)
+        ((res/Err e) (cons ps (PartErr e)))
+        ((res/Ok ddb2)
+         (let* ((end (part-log-write (partactorstate-log-fd ps) (partactorstate-log-end ps) 2 tx-id nil))
+                (ok (fx>= end 0)))
+           (cons (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps)
+                   (if ok end (partactorstate-log-end ps)) (partactorstate-lfd ps) (partactorstate-accept-pid ps)
+                   (if ok (del (partactorstate-prepared ps) tx-id) (partactorstate-prepared ps))
+                   (put (partactorstate-committed ps) tx-id t) (partactorstate-aborted ps)
+                   (if ok (release-locks (partactorstate-locks ps) muts tx-id) (partactorstate-locks ps)) ddb2)
+                 (if ok (PartAck) (PartErr "commit log write failed"))))))))
 
   ;; Handle ABORT command idempotently; return PartErr if already committed.
   (def- handle-abort ((ps PartActorState) (tx-id i64)) -> (pair PartActorState TwoPcPartReply) (!fs !try)
@@ -593,10 +651,10 @@
       ((has (partactorstate-committed ps) tx-id)
        (cons ps (PartErr "cannot abort committed tx")))
       ((not (has (partactorstate-prepared ps) tx-id))
-       (let ((wok (part-log-write (partactorstate-log-fd ps) 3 tx-id nil)))
-         (if (not wok)
+       (let ((end (part-log-write (partactorstate-log-fd ps) (partactorstate-log-end ps) 3 tx-id nil)))
+         (if (fx< end 0)
            (cons ps (PartErr "abort log write failed"))
-           (cons (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps)
+           (cons (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps) end
                    (partactorstate-lfd ps) (partactorstate-accept-pid ps)
                    (partactorstate-prepared ps) (partactorstate-committed ps)
                    (put (partactorstate-aborted ps) tx-id t)
@@ -605,11 +663,11 @@
       (t
        (let* ((intent (get (partactorstate-prepared ps) tx-id))
               (muts (partintent-mutations intent))
-              (wok (part-log-write (partactorstate-log-fd ps) 3 tx-id nil)))
-         (if (not wok)
+              (end (part-log-write (partactorstate-log-fd ps) (partactorstate-log-end ps) 3 tx-id nil)))
+         (if (fx< end 0)
            (cons ps (PartErr "abort log write failed"))
            (let ((locks2 (release-locks (partactorstate-locks ps) muts tx-id)))
-             (cons (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps)
+             (cons (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps) end
                      (partactorstate-lfd ps) (partactorstate-accept-pid ps)
                      (del (partactorstate-prepared ps) tx-id)
                      (partactorstate-committed ps)
@@ -680,7 +738,7 @@
          (part-actor-loop ps)))
       ((PartSetAcceptPid apid)
        (part-actor-loop (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps)
-                          (partactorstate-lfd ps) apid (partactorstate-prepared ps)
+                          (partactorstate-log-end ps) (partactorstate-lfd ps) apid (partactorstate-prepared ps)
                           (partactorstate-committed ps) (partactorstate-aborted ps)
                           (partactorstate-locks ps) (partactorstate-ddb ps))))
       ((PartStop rto)
@@ -753,7 +811,7 @@
            (rd (xa-try (lambda () (read-file log-path))))
            (log-bytes (if (and (vecp rd) (eq (vec-ref rd 0) 'ok)) (vec-ref rd 1) ""))
            (rs (replay-part-log-loop log-bytes 0 (make-partreplaystate (map) (map) (map) (map) 0)))
-           (log-fd (seal-log-tail (fd-open log-path 37 420) log-bytes (partreplaystate-r-end rs))))
+           (log-fd (seal-log-tail (fd-open log-path 37 420) log-bytes (partreplaystate-r-end rs) t t)))
       (if (fx< log-fd 0)
         nil
         (part-open-db dir log-fd rs))))
@@ -787,7 +845,7 @@
                             nil))))))
            (if (null ddb2)
              nil
-             (make-partactorstate dir log-fd -1 nil
+             (make-partactorstate dir log-fd (partreplaystate-r-end rs) -1 nil
                (partreplaystate-r-prep rs) (partreplaystate-r-comm rs)
                (partreplaystate-r-abrt rs) (partreplaystate-r-locks rs) ddb2)))))))
 
@@ -814,7 +872,8 @@
           (if (null ps)
             (let ((_cl (net/acr-tcp-close lfd))) nil)
             (let* ((ps2 (make-partactorstate (partactorstate-dir ps) (partactorstate-log-fd ps)
-                          lfd nil (partactorstate-prepared ps) (partactorstate-committed ps)
+                          (partactorstate-log-end ps) lfd nil (partactorstate-prepared ps)
+                          (partactorstate-committed ps)
                           (partactorstate-aborted ps) (partactorstate-locks ps)
                           (partactorstate-ddb ps)))
                    (actor-pid (spawn part-actor-entry (list ps2)))
@@ -932,6 +991,15 @@
          (if (fx= tid tx-id) t (has-commit-decision (cdr entries) tx-id)))
         (_ (has-commit-decision (cdr entries) tx-id)))))
 
+  ;; Check if a tx-id has an ABORT_DECISION entry.
+  (def- has-abort-decision ((entries (list TwoPcLogEntry)) (tx-id i64)) -> bool
+    (if (null entries)
+      nil
+      (match (car entries)
+        ((LogAbortDecision tid _ports)
+         (if (fx= tid tx-id) t (has-abort-decision (cdr entries) tx-id)))
+        (_ (has-abort-decision (cdr entries) tx-id)))))
+
   ;; Find shard ports for a given tx-id from any entry that records them.
   (def- find-shard-ports ((entries (list TwoPcLogEntry)) (tx-id i64)) -> (? (list i64))
     (if (null entries)
@@ -956,10 +1024,18 @@
                    ((LogComplete txid) txid))))
         (collect-tx-ids (cdr entries) (put seen tid t)))))
 
-  ;; Recover incomplete transactions from the coordinator log after crash.
+  ;; Recover incomplete transactions from the coordinator log after a crash. A log that is closed (corrupt or
+  ;; unreadable at open) or no longer ends at its entries drives no PartCommit or PartAbort: a decision may be among
+  ;; the bytes those entries do not cover.
   (def coord-recover-from-log ((cs CoordState)) -> CoordState (!io !fs !actors)
-    (let ((tx-ids (collect-tx-ids (coordstate-entries cs) (map))))
-      (recover-tx-loop cs tx-ids)))
+    (if (coord-log-intact-p cs)
+      (recover-tx-loop cs (collect-tx-ids (coordstate-entries cs) (map)))
+      cs))
+
+  ;; True when the coordinator log is open and ends exactly at the frames of its replayed and logged entries.
+  (def- coord-log-intact-p ((cs CoordState)) -> bool !fs
+    (let ((fd (coordstate-log-fd cs)))
+      (and (fx>= fd 0) (fx= (fd-size fd) (log-frames-bytes (coordstate-entries cs) 0)))))
 
   ;; Process each incomplete tx-id for recovery.
   (def- recover-tx-loop ((cs CoordState) (tx-ids (list i64))) -> CoordState (!io !fs !actors)
@@ -968,25 +1044,24 @@
       (let ((cs2 (recover-one-tx cs (car tx-ids))))
         (recover-tx-loop cs2 (cdr tx-ids)))))
 
-  ;; Recover one transaction based on durable log state.
+  ;; Recover one transaction based on durable log state. A transaction without a logged decision is aborted only
+  ;; after LogAbortDecision is durable, so no PartAbort can contradict a decision record on disk.
   (def- recover-one-tx ((cs CoordState) (tx-id i64)) -> CoordState (!io !fs !actors)
-    (let ((entries (coordstate-entries cs)))
-      (if (has-complete entries tx-id)
-        cs
-        (let ((ports (find-shard-ports entries tx-id)))
-          (cond
-            ((null ports) cs)
-            ((has-commit-decision entries tx-id)
-             (let ((p2ok (phase2-send-all (PartCommit tx-id (self)) ports 20)))
-               (if p2ok
-                 (match (coord-log-entry cs (LogComplete tx-id))
-                   ((res/Err _e) cs)
-                   ((res/Ok cs2) cs2))
-                 cs)))
-            (t
-             (let ((p2ok (phase2-send-all (PartAbort tx-id (self)) ports 20)))
-               (if p2ok
-                 (match (coord-log-entry cs (LogComplete tx-id))
-                   ((res/Err _e) cs)
-                   ((res/Ok cs2) cs2))
-                 cs)))))))))
+    (let* ((entries (coordstate-entries cs))
+           (ports (find-shard-ports entries tx-id)))
+      (cond
+        ((or (has-complete entries tx-id) (null ports)) cs)
+        ((has-commit-decision entries tx-id) (finish-recovered-tx cs tx-id ports t))
+        ((has-abort-decision entries tx-id) (finish-recovered-tx cs tx-id ports nil))
+        (t (match (coord-log-entry cs (LogAbortDecision tx-id ports))
+             ((res/Err _e) cs)
+             ((res/Ok cs2) (finish-recovered-tx cs2 tx-id ports nil)))))))
+
+  ;; Send the logged decision to every shard, then log COMPLETE once all of them acknowledged it.
+  (def- finish-recovered-tx ((cs CoordState) (tx-id i64) (ports (list i64)) (commit bool)) -> CoordState
+      (!io !fs !actors)
+    (if (phase2-send-all (if commit (PartCommit tx-id (self)) (PartAbort tx-id (self))) ports 20)
+      (match (coord-log-entry cs (LogComplete tx-id))
+        ((res/Err _e) cs)
+        ((res/Ok cs2) cs2))
+      cs)))
