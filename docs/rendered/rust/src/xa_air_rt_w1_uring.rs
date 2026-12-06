@@ -125,7 +125,7 @@ pub fn xa_air_rt_w1u_fd_mmap_ro_routine() -> Val {
                     ],
                     vec![
                         sym("let"),
-                        vec![vec![sym("st_size"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 24]]],
+                        vec![vec![sym("st_size"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 8]]],
                         vec![
                             sym("if"),
                             vec![

@@ -1,0 +1,144 @@
+;;; lib/exp/sql_eval_ops.aln -- Generic executor row sorting, dedup, set and compound helpers for exp.sql
+;;; Macro-free internal helpers. Comparison, key normalization and row production use caller-supplied operations.
+
+(module exp.sql_eval_ops
+  (export take-n drop-list eval-sort-rows eval-dedupe eval-sort-keys group-lists eval-compound)
+  (import exp.sql_bind)
+  (import exp.sql_util)
+
+  ;; First n elements of a list.
+  (def (take-n a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; The list without its first n elements.
+  (def (drop-list a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (fx<= n 0) (null xs)) xs (drop-list (cdr xs) (fx- n 1))))
+
+  ;; Stable merge of two lists sorted under cmp (left wins ties).
+  (def- (merge-sorted a) ((x (list a)) (y (list a)) (cmp (fn (a a) i64)) (acc (list a))) -> (list a)
+    (cond
+      ((null x) (append (reverse acc) y))
+      ((null y) (append (reverse acc) x))
+      ((fx<= (funcall cmp (car x) (car y)) 0) (merge-sorted (cdr x) y cmp (cons (car x) acc)))
+      (t (merge-sorted x (cdr y) cmp (cons (car y) acc)))))
+
+  ;; Stable merge sort of n elements under cmp.
+  (def- (merge-sort a) ((xs (list a)) (n i64) (cmp (fn (a a) i64))) -> (list a)
+    (if (fx<= n 1) xs (let ((h (fx/ n 2))) (merge-sorted (merge-sort (take-n xs h nil) h cmp) (merge-sort (drop-list xs h) (fx- n h) cmp) cmp nil))))
+
+  ;; Lexicographic comparison of two value lists under cmp.
+  (def- (eval-list-cmp v) ((a (list v)) (b (list v)) (cmp (fn (v v) i64))) -> i64
+    (cond
+      ((and (null a) (null b)) 0)
+      ((null a) -1)
+      ((null b) 1)
+      (t (let ((c (funcall cmp (car a) (car b)))) (if (fx= c 0) (eval-list-cmp (cdr a) (cdr b) cmp) c)))))
+
+  ;; Order of two rows under the sort keys (NULL placement per key, DESC reverses).
+  (def- (eval-row-cmp v) ((a (vec v)) (b (vec v)) (keys (list SortKey)) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> i64
+    (if (null keys) 0
+      (match (car keys)
+        ((SortKey i desc nf)
+         (let* ((x (at a i)) (y (at b i))
+                (c (cond ((and (funcall np x) (funcall np y)) 0) ((funcall np x) (if nf -1 1)) ((funcall np y) (if nf 1 -1))
+                         (t (let ((d (funcall cmp x y))) (if desc (fx- 0 d) d))))))
+           (if (fx= c 0) (eval-row-cmp a b (cdr keys) np cmp) c))))))
+
+  ;; Stable merge sort of n rows under the sort keys.
+  (def (eval-sort-rows v) ((xs (list (vec v))) (n i64) (keys (list SortKey)) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (list (vec v))
+    (merge-sort xs n (lambda ((a (vec v)) (b (vec v))) -> i64 (eval-row-cmp a b keys np cmp))))
+
+  ;; Ascending sort keys over the first n columns.
+  (def- all-keys ((i i64) (n i64) (acc (list SortKey))) -> (list SortKey)
+    (if (fx>= i n) (reverse acc) (all-keys (fx+ i 1) n (cons (SortKey i nil t) acc))))
+
+  ;; Key of the first n values of a row, each normalized by kf.
+  (def- (eval-prefix-key v) ((row (vec v)) (i i64) (n i64) (kf (fn (v) v)) (acc (list v))) -> (list v)
+    (if (fx>= i n) (reverse acc) (eval-prefix-key row (fx+ i 1) n kf (cons (funcall kf (at row i)) acc))))
+
+  ;; Rows with duplicates (on the first n columns) removed, keeping first occurrences in order.
+  (def (eval-dedupe v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (seen (map (list v) bool)) (acc (list (vec v)))) -> (list (vec v))
+    (if (null rows) (reverse acc)
+      (let ((k (eval-prefix-key (car rows) 0 n kf nil)))
+        (if (has seen k) (eval-dedupe (cdr rows) n kf seen acc) (eval-dedupe (cdr rows) n kf (put seen k t) (cons (car rows) acc))))))
+
+  ;; Distinct set m with rows added in order; with last set a row replaces a stored row with the same key, else
+  ;; the first row of each key stays (UNION without ORDER BY keeps the later row, sorted merge the first).
+  (def- (eval-set-add-rows v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v))) (last bool)) -> (map (list v) (vec v))
+    (if (null rows) m (let ((k (eval-prefix-key (car rows) 0 n kf nil))) (eval-set-add-rows (cdr rows) n kf (if (or last (not (has m k))) (put m k (car rows)) m) last))))
+
+  ;; m with each key of rows mapped to bm's row for it (ORDER BY UNION merge outputs the right operand's row).
+  (def- (eval-set-put-first v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v))) (bm (map (list v) (vec v)))) -> (map (list v) (vec v))
+    (if (null rows) m (let ((k (eval-prefix-key (car rows) 0 n kf nil))) (eval-set-put-first (cdr rows) n kf (put m k (get bm k)) bm))))
+
+  ;; The entries of distinct set m whose keys also occur in rows (INTERSECT keeps m's row of each key).
+  (def- (eval-set-keep-rows v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v))) (acc (map (list v) (vec v)))) -> (map (list v) (vec v))
+    (if (null rows) acc (let ((k (eval-prefix-key (car rows) 0 n kf nil))) (eval-set-keep-rows (cdr rows) n kf m (if (has m k) (put acc k (get m k)) acc)))))
+
+  ;; Distinct set m without the keys of rows (EXCEPT).
+  (def- (eval-set-drop-rows v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v)))) -> (map (list v) (vec v))
+    (if (null rows) m (eval-set-drop-rows (cdr rows) n kf (del m (eval-prefix-key (car rows) 0 n kf nil)))))
+
+  ;; Rows of distinct set m for keys ks, prepended to acc.
+  (def- (eval-set-vals v) ((m (map (list v) (vec v))) (ks (list (list v))) (acc (list (vec v)))) -> (list (vec v))
+    (if (null ks) acc (eval-set-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Rows of distinct set m in ascending order of all n columns (keys are distinct, so their order is total).
+  (def- (eval-set-sorted v) ((m (map (list v) (vec v))) (n i64) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (list (vec v))
+    (let ((rows (eval-set-vals m (map-keys m) nil))) (eval-sort-rows rows (length rows) (all-keys 0 n nil) np cmp)))
+
+  ;; Merge sort of key lists under cmp.
+  (def (eval-sort-keys v) ((ks (list (list v))) (n i64) (cmp (fn (v v) i64))) -> (list (list v))
+    (merge-sort ks n (lambda ((a (list v)) (b (list v))) -> i64 (eval-list-cmp a b cmp))))
+
+  ;; Row lists of the groups in key order.
+  (def (group-lists v a) ((ks (list (list v))) (m (map (list v) (list a))) (acc (list (list a)))) -> (list (list a))
+    (if (null ks) (reverse acc) (group-lists (cdr ks) m (cons (reverse (get-or m (car ks) nil)) acc))))
+
+  ;; Partial result of a compound SELECT: rows in order (newest first, with their count) or, after a set operator,
+  ;; the distinct rows by key.
+  (data (CompAcc v) (CBag (rev (list (vec v))) (cnt i64)) (CSet (m (map (list v) (vec v)))))
+
+  ;; Distinct set of a partial result; a bag keeps the last row of a key, or the first under ORDER BY (sorted).
+  (def- (comp-set v) ((st (CompAcc v)) (n i64) (srt bool) (kf (fn (v) v))) -> (map (list v) (vec v))
+    (match st ((CSet m) m) ((CBag rev _c) (eval-set-add-rows (reverse rev) n kf (map) (not srt)))))
+
+  ;; Adds rows to the back of a newest-first bag without copying the existing bag.
+  (def- (rows-onto a) ((rows (list a)) (acc (list a))) -> (list a)
+    (if (null rows) acc (rows-onto (cdr rows) (cons (car rows) acc))))
+
+  ;; Row count of a partial result.
+  (def- (comp-count v) ((st (CompAcc v))) -> i64
+    (match st ((CSet m) (len m)) ((CBag _r c) c)))
+
+  ;; Applies the compound operators to the remaining terms in O(rows read) per step, never re-reading the rows
+  ;; combined so far. sets counts set operators left in ops; prod yields a term's rows given (term, need, rows
+  ;; already held, sorted, sets) and chk enforces the row cap after each step.
+  (def- (comp-loop tm v) ((st (CompAcc v)) (terms (list tm)) (ops (list i64)) (sets i64) (n i64) (srt bool) (need i64)
+                          (kf (fn (v) v)) (np (fn (v) bool)) (cmp (fn (v v) i64))
+                          (prod (fn (tm i64 i64 bool i64) (list (vec v)))) (chk (fn (i64) bool))) -> (CompAcc v)
+    (cond
+      ((null ops) st)
+      ((and (not srt) (fx= sets 0) (fx>= need 0) (fx>= (comp-count st) need)) st)
+      ((and srt (or (fx= (car ops) 3) (fx= (car ops) 4)) (fx= (comp-count st) 0))
+       (comp-loop (CSet (map)) (cdr terms) (cdr ops) (fx- sets 1) n srt need kf np cmp prod chk))
+      (t (let* ((op (car ops)) (rows (funcall prod (car terms) need (comp-count st) srt sets))
+                (st2 (cond
+                       ((and (fx= op 2) (fx> sets 0)) (CSet (eval-set-add-rows rows n kf (comp-set st n srt kf) (not srt))))
+                       ((fx= op 2) (CBag (rows-onto rows (match st ((CSet m) (reverse (eval-set-sorted m n np cmp))) ((CBag rev _c) rev))) (fx+ (comp-count st) (length rows))))
+                       ((and (fx= op 1) srt) (CSet (eval-set-put-first rows n kf (comp-set st n t kf) (eval-set-add-rows rows n kf (map) nil))))
+                       ((fx= op 1) (CSet (eval-set-add-rows rows n kf (comp-set st n nil kf) t)))
+                       ((fx= op 3) (CSet (eval-set-keep-rows rows n kf (comp-set st n srt kf) (map))))
+                       (t (CSet (eval-set-drop-rows rows n kf (comp-set st n srt kf)))))))
+           (progn (funcall chk (comp-count st2))
+                  (comp-loop st2 (cdr terms) (cdr ops) (if (fx= op 2) sets (fx- sets 1)) n srt need kf np cmp prod chk))))))
+
+  ;; Combines term results with compound operators; set operators return distinct rows in sorted order. prod
+  ;; yields the first term's rows under the same (term, need, count, sorted, sets) contract as comp-loop.
+  (def (eval-compound tm v) ((terms (list tm)) (ops (list i64)) (n i64) (srt bool) (need i64)
+                             (kf (fn (v) v)) (np (fn (v) bool)) (cmp (fn (v v) i64))
+                             (prod (fn (tm i64 i64 bool i64) (list (vec v)))) (chk (fn (i64) bool))) -> (list (vec v))
+    (let* ((sets (count-sets ops 0)) (acc (funcall prod (car terms) need 0 srt sets)))
+      (match (comp-loop (CBag (reverse acc) (length acc)) (cdr terms) ops sets n srt need kf np cmp prod chk)
+        ((CSet m) (eval-set-sorted m n np cmp))
+        ((CBag rev _c) (reverse rev))))))
