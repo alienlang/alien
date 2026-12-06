@@ -321,12 +321,13 @@
 #define RQM_REDUCE(I, J, NT, SLOT, GROUP, WK) \
     "  bar.sync 0;\n" \
     "  mov.u32 %r2, quant_shared; mad.lo.u32 %r1, %gt, 16, %r2;\n" \
-    "  setp.eq.u32 %pa, %kg, 0; @%pa bra.uni red_lead;\n" \
+    "  setp.eq.u32 %pa, %kg, 0; @%pa bra.uni red_sync;\n" \
     "  sub.u32 %r0, %kg, 1; mad.lo.u32 %r1, %r0, " GROUP ", %r1;\n" \
     RQM_IJ2(I, J, RQM_RED_ST, NT, SLOT) \
-    "  bar.sync 0; ret;\n" \
-    "red_lead:\n" \
-    "  bar.sync 0; mov.u32 %r2, 1;\n" \
+    "red_sync:\n" \
+    "  bar.sync 0;\n" \
+    "  setp.ne.u32 %pa, %kg, 0; @%pa ret;\n" \
+    "  mov.u32 %r2, 1;\n" \
     "red_loop:\n" \
     RQM_IJ2(I, J, RQM_RED_ADD, NT, SLOT) \
     "  add.u32 %r1, %r1, " GROUP "; add.u32 %r2, %r2, 1;\n" \
@@ -689,11 +690,12 @@
     "  bra.uni chunk_loop;\n" \
     "chunk_done:\n" \
     "  mov.u32 %r2, quant_shared; mad.lo.u32 %r1, %warp, " #NTT "*512, %r2; mad.lo.u32 %r1, %lane, 16, %r1;\n" \
-    "  setp.eq.u32 %pa, %warp, 0; @%pa bra.uni red_lead;\n" \
+    "  setp.eq.u32 %pa, %warp, 0; @%pa bra.uni red_sync;\n" \
     RQV_RED_ST_##NTT \
-    "  bar.sync 0; ret;\n" \
-    "red_lead:\n" \
-    "  bar.sync 0; mov.u32 %r0, 1;\n" \
+    "red_sync:\n" \
+    "  bar.sync 0;\n" \
+    "  setp.ne.u32 %pa, %warp, 0; @%pa ret;\n" \
+    "  mov.u32 %r0, 1;\n" \
     "red_loop:\n" \
     "  setp.ge.u32 %pa, %r0, %nw; @%pa bra.uni red_done;\n" \
     "  add.u32 %r1, %r1, " #NTT "*512;\n" \
