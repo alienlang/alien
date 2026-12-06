@@ -7363,16 +7363,21 @@ func xaAcrRtSchedVdsoClock() any {
 			nil,
 			alSym("->"),
 			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 				[]any{
-					alSym("ret"),
-					[]any{
-						alSym("fix-word"),
-						[]any{alSym("shl"), []any{alSym("if"), []any{alSym("<"), alSym("now"), 0}, 0, alSym("now")}, 3},
-					},
+					alSym("if"),
+					[]any{alSym("<"), alSym("now"), 0},
+					[]any{alSym("ret"), []any{alSym("fix-word"), 0}},
 				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("sar"), []any{alSym("shl"), alSym("now"), 3}, 3}, alSym("now")},
+					[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("now"), 3}}},
+				},
+				[]any{alSym("ret"), []any{alSym("call-rt"), "rt_u64_to_val", alSym("now")}},
 			},
 		},
 	}

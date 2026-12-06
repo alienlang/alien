@@ -6260,19 +6260,19 @@ fn xa_acr_upb_stg_routines() -> Val {
                     vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                 ],
                 vec![
-                    sym("xadd"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_miss"]],
-                    0,
-                    1
-                ],
-                vec![
                     sym("let"),
                     vec![vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0]]],
                     vec![
                         sym("if"),
                         vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
                         vec![sym("ret"), 0]
+                    ],
+                    vec![
+                        sym("xadd"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_miss"]],
+                        0,
+                        1
                     ],
                     vec![sym("ret"), sym("m")]
                 ]
@@ -6885,7 +6885,12 @@ fn xa_acr_upb_send_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), sym("big"), 0],
-                            vec![sym("call-void"), "rt_acr_upb_stg_put", sym("stg")]
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("status"), 0],
+                                vec![sym("call-void"), "rt_acr_upb_stg_put", sym("stg")],
+                                vec![sym("sys-void"), sym("munmap"), sym("stg"), 65536]
+                            ]
                         ],
                         vec![
                             sym("let"),

@@ -2046,9 +2046,14 @@
 
     ;; sys-time-ns under --acr (the ACR pass rewrites rt_b_sys_time_ns here): CLOCK_MONOTONIC through the vDSO
     ;; reader rt_acr_now_ns, so library deadlines and timestamps cost no clock_gettime syscall once vDSO is probed.
+    ;; Same capability check and fixnum / u64 result as the stock rt_b_sys_time_ns.
     (routine "rt_acr_sys_time_ns" () -> (val)
+      (call-void "rt_w1s_chk_cap" 1)
       (let ((now i64 (call "rt_acr_now_ns")))
-        (ret (fix-word (shl (if (< now 0) 0 now) 3)))))))
+        (if (< now 0) (ret (fix-word 0)))
+        (if (== (sar (shl now 3) 3) now)
+          (ret (fix-word (shl now 3))))
+        (ret (call-rt "rt_u64_to_val" now))))))
 
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.

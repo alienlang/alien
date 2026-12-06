@@ -1648,6 +1648,20 @@ fn xa_acr_lib_free_routines() -> Val {
                 vec![
                     sym("store-rel"),
                     sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_cap"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_miss"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
                     vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_reactor_shard_base"]],
                     0,
                     0

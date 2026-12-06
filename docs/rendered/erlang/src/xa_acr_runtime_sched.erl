@@ -3355,10 +3355,13 @@ xa_acr_rt_sched_vdso_clock() ->
             nil,
             '->',
             [val],
+            ['call-void', "rt_w1s_chk_cap", 1],
             [
                 'let',
                 [[now, i64, [call, "rt_acr_now_ns"]]],
-                [ret, ['fix-word', [shl, ['if', ['<', now, 0], 0, now], 3]]]
+                ['if', ['<', now, 0], [ret, ['fix-word', 0]]],
+                ['if', ['==', [sar, [shl, now, 3], 3], now], [ret, ['fix-word', [shl, now, 3]]]],
+                [ret, ['call-rt', "rt_u64_to_val", now]]
             ]
         ]
     ].
