@@ -3704,29 +3704,7 @@ func xaAirRtW2pXferUnpackRoutines() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("and"), []any{alSym(">"), alSym("nref"), 0}, []any{alSym("not"), alSym("capped")}},
-					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("stats"),
-								alSym("ptr"),
-								[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 69704}},
-							},
-						},
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("or"),
-								[]any{alSym("u>="), []any{alSym("load"), alSym("i64"), alSym("stats"), 0}, 134217728},
-								[]any{alSym("u>="), []any{alSym("load"), alSym("i64"), alSym("stats"), 8}, 256},
-							},
-							[]any{
-								alSym("progn"),
-								[]any{alSym("tc-store"), alSym("is-major"), 1},
-								[]any{alSym("call-void"), "rt_gc_entry"},
-							},
-						},
-					},
+					[]any{alSym("call-void"), "rt_w2p_hold_gc_pressure"},
 				},
 				[]any{
 					alSym("let*"),

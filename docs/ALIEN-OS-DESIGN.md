@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-icon.svg">
+    <img src="assets/alien-os-icon.svg" alt="AlienOS icon" width="44">
+  </picture>
+</p>
+
 # AlienOS: Capability-Actor Microkernel Architecture, Typed Alien-S Evolution, MIR Verifier Hardening & Wasm32 Prototype Design
 
 - **Status**: Approved v2.1 (Iterated to unanimous convergence across Opus 5.5, Codex, and Neon 4)
@@ -6,6 +14,7 @@
   - Proposed Phase S1 **Typed Alien-S** compiler upgrades (`src/xa_air_rt_expand.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_a64_abi.aln`, `docs/ALIEN-S.md`, `tests/alien_s_*`) directly useful for Alien's own native runtime and low-level systems work.
   - Proposed Phase V1 **`alien-ir-verify` MIR verifier** soundness upgrades (`tools/ir_verify/`, `src/xa_comp_mod_mprelude.aln`, `docs/internals.md`) closing two documented open boundaries: jump-table index bounds (`xjtbl_*`) and unprivileged `call.rt` allowlist + argument provenance checks.
   - Runnable prototype (`examples/alien_os/` + `tests/alien_s_os_selftest.aln`) combining hosted native `Alien-S` Layer-0 kernel primitives (verified on x86-64 and AArch64) with a pure-Alien capability/actor microkernel model and a zero-server interactive **`--target wasm32-web`** browser + Node.js demo.
+- **App API & SDK**: The capability-injected two-tier application interface (Tier 1 `exp.os`, Tier 2 `exp.os_sys` over the 15 Layer-0 syscalls of section 2.2), the portable reference microkernel driver, the stateful kernel-service ABI and the host adapter are specified in [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md); the sample apps `app-cat`, `app-pipe` and `app-monitor` run in the shell and Wasm demo of section 5 via `apps` and `run <app> [args]`.
 - **Core Alien Impact**: No runtime regressions on existing Alien programs (to be measured before merge); zero new external dependencies; strict Wave R0 file/function size caps (`max-waivers 0`); exact Stage-2 == Stage-3 fixed point preserved.
 
 ---
@@ -43,6 +52,14 @@ Building a POSIX-style monolithic kernel in high-level Alien would fight the lan
 ---
 
 ## 2. Three-Layer AlienOS Architecture
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-arch-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-arch.svg">
+    <img src="assets/alien-os-arch.svg" alt="AlienOS Three-Layer Capability-Actor Microkernel Architecture" width="820">
+  </picture>
+</p>
 
 ```text
 +-----------------------------------------------------------------------------+
@@ -277,6 +294,7 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 - `examples/alien_os/os_shell.aln` (`--caps none`):
   - Pure command parser/evaluator (`help`, `status`, `ps`, `caps`, `grant <cap> <to-dom> <mask>`, `revoke-obj <obj>`, `revoke-slot <cap>`, `frames`, `ipc-send <src> <dst> <msg>`, `uam-demo`, `ls`, `cat <path>`, `write <path> <text>`, `crash <svc>`, `tick [n]`, `mir-demo <case>`, `reset`).
   - `mir-demo` is explicitly labeled in UI and docs as an **educational simulation of the V1 MIR policy rules** (separate from the real native `alien-ir-verify` binary tested in CI).
+  - `apps` and `run <app> [args]` execute the SDK sample apps ([`examples/alien_os/os_apps.aln`](../examples/alien_os/os_apps.aln)) over the AlienOS driver ([`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln)) with loader-derived capabilities only (see [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) section 11).
 
 ### 5.3 Part C: Zero-Server Interactive Wasm32 Demo (`examples/alien_os/os_wasm.aln` + `web/`)
 - Compiled directly via Alien's native zero-dependency Wasm backend (`build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_os/os_wasm.aln --out-obj alien_os.wasm`).
@@ -296,6 +314,7 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 | Typed Alien-S (S1) | `src/xa_air_rt_expand.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_a64_abi.aln` | 3,000 LOC / 150 fn | `xa_air_rt_expand.aln`: 839 -> ~1,250; `xa_air_rt.aln`: 2,381 -> ~2,470; `xa_air_rt_link.aln`: +~5; `xa_be_a64_abi.aln`: +~5 |
 | MIR Verifier (V1) | `tools/ir_verify/xa_irv_mir_policy.aln` (NEW), `tools/ir_verify/xa_irv_tests_policy.aln` (NEW), minimal hooks in `xa_irv_mir.aln`, `xa_irv_mir_step.aln`, `xa_irv_selftest.aln`, `src/xa_comp_mod_mprelude.aln`, `Makefile` (`IR_VERIFY_MODULES`) | 3,000 LOC / 150 fn | New shards <= 700 LOC each; surgical hooks avoid peer merge conflicts |
 | Native Alien-S OS Tests | `tests/alien_s_os_selftest.aln`, `tests/run_alien_s_os_selftest.aln`, `tests/alien_s_typed_selftest.aln` | 3,000 / 2,000 LOC | Runs on x86-64 AND AArch64 (`qemu-aarch64`) |
+| S1 Differential Fuzz | `tests/alien_s_s1_fuzz_test.aln`, `tests/run_alien_s_s1_fuzz.aln`, `tests/alien_s_s1_fuzz_ref.c` | 3,000 LOC | o0/opt/fast-RA ELFs on x86-64 AND AArch64 vs a C oracle (`gcc -O2` + `clang` ASan/UBSan) |
 | AlienOS Prototype + Wasm Demo | `examples/alien_os/{os_kernel,os_shell,os_wasm,build_os_wasm,test_os_native,test_os_wasm}.aln`, `examples/alien_os/web/{index.html,os_demo.mjs,os_demo.css}` | 2,000 LOC / 150 fn | Pure `--caps none` core; thin `!ffi` Wasm adapter; Alien-First test driver |
 
 ### 6.2 Mandatory Verification Gates
@@ -303,7 +322,7 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 2. **Stage-0 & Wave R0**: `./build/alien-test --only 0` (Stage-0 compliance, zero-waiver file/fn size caps, module list parity).
 3. **Full compiler/parity regression gates**: `build/alien-test` (`-O1 == -O2 == GC64K` parity, AArch64 via `qemu-aarch64` with explicit `[SKIP]` if absent), `make examples`, and `make verify` (preflighting `lean`, reporting `[SKIP]` honestly if `lean` is absent on the host).
 4. **MIR verifier gates**: `./build/alien-ir-verify --self-test` + full corpus MIR sweep (`tools/`, `tests/`, `lib/`, `examples/` at `-O1`, `-O2`, `air-m4b`, proving 0 false rejects) + negative PoC suite (`test`-then-dispatch, `sar`-then-dispatch, signed `jge` jump-table guard, missing metadata, `rt_pal_mprotect` / `rt_gc_run` call, `--strict-unpriv` rejecting `rt_ffi_*`, leaked TC/frame/local-label args on direct & indirect calls and `rt_tail_guard` `r10`/`rax`, out-of-window `rt_b_vec` array footprint -- each verified to fail closed).
-5. **Typed Alien-S gates (x86-64 & AArch64)**: `./build/alien-run tests/run_alien_s_selftest.aln`, `./build/alien-run tests/run_alien_s_num_selftest.aln`, `./build/alien-run tests/run_alien_s_os_selftest.aln` (incl. `load-u16` `0x8000`/`0xFFFF` zero-ext, negative `base-off` `field-get` trap, checked-only tree-shaking retaining `rt_prim_oob`, `call-leaf` DAG rejection + `safepoint-p = nil` check on both targets).
+5. **Typed Alien-S gates (x86-64 & AArch64)**: `./build/alien-run tests/run_alien_s_selftest.aln`, `./build/alien-run tests/run_alien_s_num_selftest.aln`, `./build/alien-run tests/run_alien_s_os_selftest.aln` (incl. `load-u16` `0x8000`/`0xFFFF` zero-ext, negative `base-off` `field-get` trap, checked-only tree-shaking retaining `rt_prim_oob`, `call-leaf` DAG rejection + `safepoint-p = nil` check on both targets), and `./build/alien-run --lib-dir lib tests/run_alien_s_s1_fuzz.aln` (deterministic differential fuzz of every S1 feature, including generated random leaves, against the C reference; `S1_FUZZ_SEED` / `S1_FUZZ_SCALE` widen it).
 6. **Prototype & Wasm32 demo gates**: `./build/alien-run --lib-dir lib examples/alien_os/test_os_native.aln`, `./build/alien-run --lib-dir lib examples/alien_os/build_os_wasm.aln`, `./build/alien-run --lib-dir lib examples/alien_os/test_os_wasm.aln` (verifying real compiled `.wasm` binary + standalone HTML bundle integrity).
 7. **Hygiene, docs & review**: `./build/alien-fmt --check`, `make render-src`, `./tools/scripts/sync-doc-links.aln --check`, `IP_HITS=0`, benchmark sanity check confirming zero performance regression, and independent cross-model adversarial review (Opus <-> Neon) before merge.
 

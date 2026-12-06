@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 87 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -50,13 +50,19 @@ pub type XaiIntPair = (i64, i64);
 
 pub type XaiIntPairList = Vec<XaiIntPair>;
 
-pub type XaiRslotsMap = HashMap<i64, Val>;
+pub type XaiRslotsMap = Val;
+
+pub type XaiRslotsOv = HashMap<i64, Val>;
+
+pub type XaiBlkVec = Vec<XaiIntPair>;
 
 pub type XaiInstMap = HashMap<i64, Vec<Val>>;
 
 pub type XaiInstVec = Vec<Val>;
 
-pub type XaiStateMap = HashMap<i64, Vec<Val>>;
+pub type XaiAmirSt = Vec<Val>;
+
+pub type XaiStateMap = HashMap<i64, XaiAmirSt>;
 
 pub type XaiCfgMap = HashMap<String, Val>;
 
@@ -68,7 +74,7 @@ pub type XaiP1StateMap = HashMap<i64, XaiP1State>;
 
 pub type XaiRpoFrame = (i64, XaiIntList);
 
-pub type XaiEdge = (i64, Vec<Val>);
+pub type XaiEdge = (i64, XaiAmirSt);
 
 pub type XaiEdgeList = Vec<XaiEdge>;
 
@@ -77,6 +83,48 @@ pub type XaiPred<A> = Box<dyn Fn(A) -> bool>;
 pub type XaiNegChecker = Box<dyn Fn(Val) -> (bool, String)>;
 
 pub type XaiNegCaseList = Vec<(String, Val)>;
+
+/// Inline operand extractors for short IR instruction lists (avoid out-of-line rt_b_nth calls on hot paths).
+// macro
+pub fn xav_i1(x: Val) -> Val {
+    vec![sym("car"), vec![sym("cdr"), x]]
+}
+
+/// Extract 3rd element (index 2) of a proper instruction list via inline car/cdr loads.
+// macro
+pub fn xav_i2(x: Val) -> Val {
+    vec![sym("car"), vec![sym("cdr"), vec![sym("cdr"), x]]]
+}
+
+/// Extract 4th element (index 3) of a proper instruction list via inline car/cdr loads.
+// macro
+pub fn xav_i3(x: Val) -> Val {
+    vec![sym("car"), vec![sym("cdr"), vec![sym("cdr"), vec![sym("cdr"), x]]]]
+}
+
+/// Extract 5th element (index 4) of a proper instruction list via inline car/cdr loads.
+// macro
+pub fn xav_i4(x: Val) -> Val {
+    vec![sym("car"), vec![sym("cdr"), vec![sym("cdr"), vec![sym("cdr"), vec![sym("cdr"), x]]]]]
+}
+
+/// Extract 6th element (index 5) of a proper instruction list via inline car/cdr loads.
+// macro
+pub fn xav_i5(x: Val) -> Val {
+    vec![sym("car"), vec![sym("cdr"), vec![sym("cdr"), vec![sym("cdr"), vec![sym("cdr"), vec![sym("cdr"), x]]]]]]
+}
+
+/// Inline single-bit register mask (1 << r) for hot MIR dataflow loops.
+// macro
+pub fn xav_bitm(r: Val) -> Val {
+    vec![sym("fxshl"), 1, r]
+}
+
+/// Inline bit-test predicate on an abstract-state flags word.
+// macro
+pub fn xav_flag_pm(flags: Val, bit: Val) -> Val {
+    vec![sym("not"), vec![sym("fx="), vec![sym("fxand"), flags, bit], 0]]
+}
 
 /// Hygienic multi-value error-chain binder.
 /// Each step is:
@@ -233,8 +281,57 @@ pub fn xav_list_len_loop(xs: Val, acc: i64) -> i64 {
 }
 
 /// Return proper list length or -1 for dotted lists during strict instruction arity checks.
+/// Unrolls lengths 0..6 inline to avoid recursive calls on 1..6-element IR instructions.
 pub fn xav_list_len(xs: Val) -> i64 {
-    xav_list_len_loop(xs, 0)
+    if xs.is_none() {
+        0
+    } else if (!pairp(xs)) {
+        -1
+    } else {
+        let t1 = tail(xs);
+        if t1.is_none() {
+            1
+        } else if (!pairp(t1)) {
+            -1
+        } else {
+            let t2 = tail(t1);
+            if t2.is_none() {
+                2
+            } else if (!pairp(t2)) {
+                -1
+            } else {
+                let t3 = tail(t2);
+                if t3.is_none() {
+                    3
+                } else if (!pairp(t3)) {
+                    -1
+                } else {
+                    let t4 = tail(t3);
+                    if t4.is_none() {
+                        4
+                    } else if (!pairp(t4)) {
+                        -1
+                    } else {
+                        let t5 = tail(t4);
+                        if t5.is_none() {
+                            5
+                        } else if (!pairp(t5)) {
+                            -1
+                        } else {
+                            let t6 = tail(t5);
+                            if t6.is_none() {
+                                6
+                            } else if (!pairp(t6)) {
+                                -1
+                            } else {
+                                xav_list_len_loop(t6, 6)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Compute clamped non-negative elapsed milliseconds since a sys-time-ns timestamp.
@@ -554,6 +651,232 @@ pub fn xav_set_eq_p<K>(a: HashMap<K, bool>, b: HashMap<K, bool>) -> bool {
     (a == b)
 }
 
+/// Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
+/// or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+// local
+fn xav_rs_enc(v: Val) -> i64 {
+    if v.is_none() {
+        0
+    } else if al_eq(v, sym("fx")) {
+        1
+    } else if al_eq(v, sym("nfx")) {
+        2
+    } else if al_eq(v, sym("uninit")) {
+        3
+    } else if al_eq(v, true) {
+        4
+    } else if al_eq(v, sym("alloc")) {
+        5
+    } else {
+        -1
+    }
+}
+
+/// Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+// local
+fn xav_rs_dec(c: i64) -> Val {
+    match c {
+        0 => {
+            None
+        }
+        1 => {
+            sym("fx")
+        }
+        2 => {
+            sym("nfx")
+        }
+        3 => {
+            sym("uninit")
+        }
+        5 => {
+            sym("alloc")
+        }
+        _ => {
+            true
+        }
+    }
+}
+
+/// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+// local
+fn xav_rs_set_lane(w: i64, slot: i64, c: i64) -> i64 {
+    let sh = al_wrap((slot * 3));
+    ((w & (al_wrap((7 << (sh & 63))) ^ -1)) | al_wrap((c << (sh & 63))))
+}
+
+/// Read slot tag at rbp-relative offset `off` from compact bit-packed `rs` (`i64` for slots 0..18, or `(w0 w1 . ov)`).
+pub fn xav_rs_get(rs: XaiRslotsMap, off: i64) -> Val {
+    if al_eq(rs, 0) {
+        None
+    } else if (((off & 7) == 0) && (off <= -16)) {
+        let slot = (al_wrap((-16 - off)) >> 3);
+        if (slot < 19) {
+            let w0 = (if numberp(rs) { rs } else { head(rs) });
+            let c = ((w0 >> (al_wrap((slot * 3)) & 63)) & 7);
+            if (!(c == 0)) {
+                xav_rs_dec(c)
+            } else if numberp(rs) {
+                None
+            } else {
+                let ov = tail(tail(rs));
+                if (ov.len() == 0) {
+                    None
+                } else {
+                    ov.get(off)
+                }
+            }
+        } else if numberp(rs) {
+            None
+        } else if (slot < 38) {
+            let c = ((head(tail(rs)) >> (al_wrap((al_wrap((slot - 19)) * 3)) & 63)) & 7);
+            if (!(c == 0)) {
+                xav_rs_dec(c)
+            } else {
+                let ov = tail(tail(rs));
+                if (ov.len() == 0) {
+                    None
+                } else {
+                    ov.get(off)
+                }
+            }
+        } else {
+            let ov = tail(tail(rs));
+            if (ov.len() == 0) {
+                None
+            } else {
+                ov.get(off)
+            }
+        }
+    } else if numberp(rs) {
+        None
+    } else {
+        let ov = tail(tail(rs));
+        if (ov.len() == 0) {
+            None
+        } else {
+            ov.get(off)
+        }
+    }
+}
+
+/// Update slot tag at rbp-relative offset `off` in compact bit-packed `rs`, preserving eq when unchanged,
+/// keeping slots `0..18` (`-16..-160`) as an unboxed 57-bit fixnum, slots `19..37` (`-168..-312`) in `w1`,
+/// and routing deeper slots or unknown tags to the overflow HAMT map `ov`.
+pub fn xav_rs_put(rs: XaiRslotsMap, off: i64, val: Val) -> XaiRslotsMap {
+    let c = xav_rs_enc(val);
+    if ((c >= 0) && ((off & 7) == 0) && (off <= -16) && (off >= -160)) {
+        let slot = (al_wrap((-16 - off)) >> 3);
+        let w0 = (if numberp(rs) { rs } else { head(rs) });
+        let nw0 = xav_rs_set_lane(w0, slot, c);
+        if numberp(rs) {
+            if (nw0 == w0) {
+                rs
+            } else {
+                nw0
+            }
+        } else {
+            let w1 = head(tail(rs));
+            let ov = tail(tail(rs));
+            let nov = (if ((ov.len() > 0) && ov.contains_key(off)) { map_del(ov, off) } else { ov });
+            if ((nw0 == w0) && al_eq(nov, ov)) {
+                rs
+            } else if ((w1 == 0) && (nov.len() == 0)) {
+                nw0
+            } else {
+                cons(nw0, cons(w1, nov))
+            }
+        }
+    } else if ((c >= 0) && ((off & 7) == 0) && (off <= -168) && (off >= -312)) {
+        let slot = al_wrap(((al_wrap((-16 - off)) >> 3) - 19));
+        let w0 = (if numberp(rs) { rs } else { head(rs) });
+        let w1 = (if numberp(rs) { 0 } else { head(tail(rs)) });
+        let ov = (if numberp(rs) { HashMap::new() } else { tail(tail(rs)) });
+        let nw1 = xav_rs_set_lane(w1, slot, c);
+        let nov = (if ((ov.len() > 0) && ov.contains_key(off)) { map_del(ov, off) } else { ov });
+        if ((nw1 == w1) && al_eq(nov, ov)) {
+            rs
+        } else if ((nw1 == 0) && (nov.len() == 0)) {
+            w0
+        } else {
+            cons(w0, cons(nw1, nov))
+        }
+    } else {
+        let w0a = (if numberp(rs) { rs } else { head(rs) });
+        let w1a = (if numberp(rs) { 0 } else { head(tail(rs)) });
+        let ov = (if numberp(rs) { HashMap::new() } else { tail(tail(rs)) });
+        let w0 = if (((off & 7) == 0) && (off <= -16) && (off >= -160)) {
+            xav_rs_set_lane(w0a, (al_wrap((-16 - off)) >> 3), 0)
+        } else {
+            w0a
+        };
+        let w1 = if (((off & 7) == 0) && (off <= -168) && (off >= -312)) {
+            xav_rs_set_lane(w1a, al_wrap(((al_wrap((-16 - off)) >> 3) - 19)), 0)
+        } else {
+            w1a
+        };
+        let oldv = (if (ov.len() == 0) { None } else { ov.get(off) });
+        if ((w0 == w0a) && (w1 == w1a) && al_eq(oldv, val)) {
+            rs
+        } else {
+            let nov = (if val.is_none() { map_del(ov, off) } else { map_put(ov, off, val) });
+            if ((w1 == 0) && (nov.len() == 0)) {
+                w0
+            } else {
+                cons(w0, cons(w1, nov))
+            }
+        }
+    }
+}
+
+/// Delete slot tag at rbp-relative offset `off` from compact bit-packed `rs`.
+pub fn xav_rs_del(rs: XaiRslotsMap, off: i64) -> XaiRslotsMap {
+    if al_eq(rs, 0) {
+        rs
+    } else {
+        xav_rs_put(rs, off, None)
+    }
+}
+
+/// Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice.
+// local
+fn xav_rs_merge_code(ca: i64, cb: i64) -> i64 {
+    if ((ca == 4) || (cb == 4)) {
+        4
+    } else if ((ca == 5) && (cb == 5)) {
+        5
+    } else if ((ca == 5) || (cb == 5)) {
+        4
+    } else if ((ca == 3) || (cb == 3)) {
+        3
+    } else if ((ca == 2) || (cb == 2)) {
+        2
+    } else if ((ca == 1) && (cb == 1)) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Merge differing 3-bit lanes of two 57-bit fixnum slot words `wa`, `wb` (19 lanes, bounded by `sh < 57`).
+// local
+fn xav_rs_merge_word(wa: i64, wb: i64, diff: i64, sh: i64) -> i64 {
+    if ((diff == 0) || (sh >= 57)) {
+        wa
+    } else if ((diff & 7) == 0) {
+        xav_rs_merge_word(wa, wb, (diff >> 3), al_wrap((sh + 3)))
+    } else {
+        let ca = ((wa >> (sh & 63)) & 7);
+        let cb = ((wb >> (sh & 63)) & 7);
+        let cm = xav_rs_merge_code(ca, cb);
+        let wa1 = if (cm == ca) {
+            wa
+        } else {
+            ((wa & (al_wrap((7 << (sh & 63))) ^ -1)) | al_wrap((cm << (sh & 63))))
+        };
+        xav_rs_merge_word(wa1, wb, (diff >> 3), al_wrap((sh + 3)))
+    }
+}
+
 /// Join stack-slot taints. An allocation pointer survives only when both paths agree.
 pub fn xav_rslots_merge_val(va: Val, vb: Val) -> Val {
     if (al_eq(va, true) || al_eq(vb, true)) {
@@ -573,9 +896,8 @@ pub fn xav_rslots_merge_val(va: Val, vb: Val) -> Val {
     }
 }
 
-/// Update only left-hand slots whose taint changes in the join; a slot that becomes clean (nil) is removed, since every
-/// reader treats a present key with an unknown tag as raw.
-pub fn xav_rslots_merge_left(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
+/// Update only left-hand overflow slots whose taint changes in the join.
+pub fn xav_rslots_merge_left(ks: XaiIntList, a: XaiRslotsOv, b: XaiRslotsOv) -> XaiRslotsOv {
     if ks.is_none() {
         a
     } else {
@@ -586,25 +908,127 @@ pub fn xav_rslots_merge_left(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -
     }
 }
 
-/// Add right-only slots, demoting allocation pointers that lack left-hand proof (a right-only 'fx slot joins clean).
-pub fn xav_rslots_merge_right(ks: XaiIntList, acc: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
+/// Add right-only overflow slots not in `orig-a`, demoting allocation pointers that lack left-hand proof.
+pub fn xav_rslots_merge_right(ks: XaiIntList, orig_a: XaiRslotsOv, acc: XaiRslotsOv, b: XaiRslotsOv) -> XaiRslotsOv {
     if ks.is_none() {
         acc
     } else {
         let k = head(ks);
-        let v = (if acc.contains_key(k) { None } else { xav_rslots_merge_val(None, b.get(k)) });
-        xav_rslots_merge_right(tail(ks), (if v.is_none() { acc } else { map_put(acc, k, v) }), b)
+        let v = (if orig_a.contains_key(k) { None } else { xav_rslots_merge_val(None, b.get(k)) });
+        xav_rslots_merge_right(tail(ks), orig_a, (if v.is_none() { acc } else { map_put(acc, k, v) }), b)
     }
 }
 
-/// Reuse an equal slot map, or update a persistent input only at changed slots.
-pub fn xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
-    if (a == b) {
-        a
-    } else if (a.len() < b.len()) {
-        xav_rslots_merge(b, a)
+/// Compare two overflow HAMT rslots maps by key/value eq without invoking generic equal.
+// local
+fn xav_rslots_ov_eq_loop(ks: XaiIntList, a: XaiRslotsOv, b: XaiRslotsOv) -> bool {
+    if ks.is_none() {
+        true
+    } else if al_truthy(&({
+        let k = head(ks);
+        (b.contains_key(k) && al_eq(a.get(k), b.get(k)))
+    })) {
+        xav_rslots_ov_eq_loop(tail(ks), a, b)
     } else {
-        xav_rslots_merge_right(map_keys(b), xav_rslots_merge_left(map_keys(a), a, b), b)
+        None
+    }
+}
+
+/// Fast pointer-first equality for overflow HAMT rslots maps.
+// local
+fn xav_rslots_ov_eq_p(a: XaiRslotsOv, b: XaiRslotsOv) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (!(a.len() == b.len())) {
+        None
+    } else if (a.len() == 0) {
+        true
+    } else {
+        xav_rslots_ov_eq_loop(map_keys(a), a, b)
+    }
+}
+
+/// Merge two overflow HAMT rslots maps keeping `a` pointer-identical when unchanged.
+// local
+fn xav_rslots_ov_merge(a: XaiRslotsOv, b: XaiRslotsOv) -> XaiRslotsOv {
+    if al_eq(a, b) {
+        a
+    } else if (a.len() == 0) {
+        xav_rslots_merge_right(map_keys(b), a, a, b)
+    } else if (b.len() == 0) {
+        xav_rslots_merge_left(map_keys(a), a, b)
+    } else {
+        xav_rslots_merge_right(map_keys(b), a, xav_rslots_merge_left(map_keys(a), a, b), b)
+    }
+}
+
+/// Fast O(1) equality for compact bit-packed `rslots` (1 instruction for <= 19-slot frames).
+pub fn xav_rslots_eq_p(a: XaiRslotsMap, b: XaiRslotsMap) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (numberp(a) || numberp(b)) {
+        None
+    } else {
+        if (head(a) == head(b)) {
+            if (head(tail(a)) == head(tail(b))) {
+                xav_rslots_ov_eq_p(tail(tail(a)), tail(tail(b)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames.
+pub fn xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
+    if al_eq(a, b) {
+        a
+    } else if (numberp(a) && numberp(b)) {
+        xav_rs_merge_word(a, b, (a ^ b), 0)
+    } else {
+        let w0a = (if numberp(a) { a } else { head(a) });
+        let w1a = (if numberp(a) { 0 } else { head(tail(a)) });
+        let ova = (if numberp(a) { HashMap::new() } else { tail(tail(a)) });
+        let w0b = (if numberp(b) { b } else { head(b) });
+        let w1b = (if numberp(b) { 0 } else { head(tail(b)) });
+        let ovb = (if numberp(b) { HashMap::new() } else { tail(tail(b)) });
+        let nw0 = (if (w0a == w0b) { w0a } else { xav_rs_merge_word(w0a, w0b, (w0a ^ w0b), 0) });
+        let nw1 = (if (w1a == w1b) { w1a } else { xav_rs_merge_word(w1a, w1b, (w1a ^ w1b), 0) });
+        let nov = xav_rslots_ov_merge(ova, ovb);
+        if ((nw1 == 0) && (nov.len() == 0)) {
+            nw0
+        } else if ((!numberp(a)) && (nw0 == w0a) && (nw1 == w1a) && al_eq(nov, ova)) {
+            a
+        } else {
+            cons(nw0, cons(nw1, nov))
+        }
+    }
+}
+
+/// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+pub fn xav_rs_word_bad_p(w: i64, slot: i64, rem: i64, lo: i64, hi: i64) -> bool {
+    if ((w == 0) || (rem <= 0) || (slot >= hi)) {
+        None
+    } else {
+        let c = (w & 7);
+        if ((c == 4) || (c == 5) || ((c == 3) && (slot < lo))) {
+            true
+        } else {
+            xav_rs_word_bad_p((w >> 3), al_wrap((slot + 1)), al_wrap((rem - 1)), lo, hi)
+        }
+    }
+}
+
+/// Clear every `'fx` (code 1) 3-bit lane in 57-bit word `w` to `0` (`nil`), bounded by `sh < 57`.
+pub fn xav_rs_word_drop_fx(w: i64, cur: i64, sh: i64) -> i64 {
+    if ((cur == 0) || (sh >= 57)) {
+        w
+    } else if ((cur & 7) == 1) {
+        xav_rs_word_drop_fx((w & (al_wrap((7 << (sh & 63))) ^ -1)), (cur >> 3), al_wrap((sh + 3)))
+    } else {
+        xav_rs_word_drop_fx(w, (cur >> 3), al_wrap((sh + 3)))
     }
 }
 
@@ -770,83 +1194,67 @@ pub fn xav_valid_cc_p(cc: Val) -> bool {
 }
 
 /// Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_rt_*.aln;
-/// NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!)
+/// NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!).
+/// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) rejection of non-trap symbols.
 pub fn xav_trap_label_p(lbl: Val) -> bool {
-    if (!stringp(lbl)) {
+    if (!(stringp(lbl) && (lbl.len() >= 6) && al_truthy(&(string_eq_at(lbl, 0, "rt_"))))) {
         None
     } else {
-        al_or(
-            xav_str_starts_with_p(lbl, "rt_err_"),
-            || al_or(
-                xav_str_starts_with_p(lbl, "rt_sb_unwind"),
-                || (
-                    (lbl == "rt_fatal") ||
-                    (
-                        (lbl == "rt_b_error") ||
+        match al_at(lbl, 3) {
+            98 => {
+                (
+                    (lbl == "rt_b_error") ||
+                    ((lbl == "rt_b_error_sb") || ((lbl == "rt_bytes_notstr") || (lbl == "rt_bad_ret")))
+                )
+            }
+            99 => {
+                ((lbl == "rt_cap_err") || (lbl == "rt_contract_err"))
+            }
+            100 => {
+                (lbl == "rt_div_zero")
+            }
+            101 => {
+                string_eq_at(lbl, 0, "rt_err_")
+            }
+            102 => {
+                ((lbl == "rt_fatal") || (lbl == "rt_fx_ovf"))
+            }
+            103 => {
+                (lbl == "rt_gc_oom")
+            }
+            105 => {
+                (lbl == "rt_io_err")
+            }
+            111 => {
+                ((lbl == "rt_oom") || (lbl == "rt_oob_err"))
+            }
+            112 => {
+                (lbl == "rt_prim_oob")
+            }
+            115 => {
+                al_or(
+                    string_eq_at(lbl, 0, "rt_sb_unwind"),
+                    || (
+                        (lbl == "rt_sandbox_fuel_err") ||
                         (
-                            (lbl == "rt_b_error_sb") ||
+                            (lbl == "rt_sandbox_mem_err") ||
                             (
-                                (lbl == "rt_prim_oob") ||
+                                (lbl == "rt_sandbox_stack_err") ||
                                 (
-                                    (lbl == "rt_bytes_notstr") ||
+                                    (lbl == "rt_sb_stack_err") ||
                                     (
-                                        (lbl == "rt_io_err") ||
+                                        (lbl == "rt_sb_cap_err") ||
                                         (
-                                            (lbl == "rt_bad_ret") ||
+                                            (lbl == "rt_sb_bad_lim") ||
                                             (
-                                                (lbl == "rt_unwind_return") ||
+                                                (lbl == "rt_sb_bad_arity") ||
                                                 (
-                                                    (lbl == "rt_cap_err") ||
+                                                    (lbl == "rt_sb_fn_notstr") ||
                                                     (
-                                                        (lbl == "rt_contract_err") ||
+                                                        (lbl == "rt_sb_nested_err") ||
                                                         (
-                                                            (lbl == "rt_fx_ovf") ||
-                                                            (
-                                                                (lbl == "rt_div_zero") ||
-                                                                (
-                                                                    (lbl == "rt_oom") ||
-                                                                    (
-                                                                        (lbl == "rt_gc_oom") ||
-                                                                        (
-                                                                            (lbl == "rt_oob_err") ||
-                                                                            (
-                                                                                (lbl == "rt_type_err") ||
-                                                                                (
-                                                                                    (lbl == "rt_sandbox_fuel_err") ||
-                                                                                    (
-                                                                                        (lbl == "rt_sandbox_mem_err") ||
-                                                                                        (
-                                                                                            (lbl == "rt_sandbox_stack_err") ||
-                                                                                            (
-                                                                                                (lbl == "rt_sb_stack_err") ||
-                                                                                                (
-                                                                                                    (lbl == "rt_sb_cap_err") ||
-                                                                                                    (
-                                                                                                        (lbl == "rt_sb_bad_lim") ||
-                                                                                                        (
-                                                                                                            (lbl == "rt_sb_bad_arity") ||
-                                                                                                            (
-                                                                                                                (lbl == "rt_sb_fn_notstr") ||
-                                                                                                                (
-                                                                                                                    (lbl == "rt_sb_nested_err") ||
-                                                                                                                    (
-                                                                                                                        (lbl == "rt_sb_nested_sb_err") ||
-                                                                                                                        ((lbl == "rt_sb_nested_try_err") || (lbl == "rt_sb_do_longjmp"))
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
+                                                            (lbl == "rt_sb_nested_sb_err") ||
+                                                            ((lbl == "rt_sb_nested_try_err") || (lbl == "rt_sb_do_longjmp"))
                                                         )
                                                     )
                                                 )
@@ -858,8 +1266,60 @@ pub fn xav_trap_label_p(lbl: Val) -> bool {
                         )
                     )
                 )
-            )
-        )
+            }
+            116 => {
+                (lbl == "rt_type_err")
+            }
+            117 => {
+                (lbl == "rt_unwind_return")
+            }
+            _ => {
+                None
+            }
+        }
+    }
+}
+
+/// O(1) byte-dispatched check for variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
+pub fn xav_rt_variadic_name_p(lbl: String) -> bool {
+    if (!((lbl.len() >= 8) && al_truthy(&(string_eq_at(lbl, 0, "rt_b_"))))) {
+        None
+    } else {
+        match al_at(lbl, 5) {
+            97 => {
+                ((lbl == "rt_b_append") || ((lbl == "rt_b_apply") || (lbl == "rt_b_add")))
+            }
+            101 => {
+                (lbl == "rt_b_error")
+            }
+            102 => {
+                ((lbl == "rt_b_funcall") || (lbl == "rt_b_fx_sub_v"))
+            }
+            108 => {
+                (lbl == "rt_b_list")
+            }
+            109 => {
+                ((lbl == "rt_b_mul") || (lbl == "rt_b_map_new"))
+            }
+            112 => {
+                ((lbl == "rt_b_print") || (lbl == "rt_b_print_err"))
+            }
+            115 => {
+                ((lbl == "rt_b_string_append") || (lbl == "rt_b_sub"))
+            }
+            118 => {
+                (lbl == "rt_b_vec")
+            }
+            120 => {
+                (
+                    (lbl == "rt_b_xa_jit_sandbox") ||
+                    ((lbl == "rt_b_xa_jit_sandbox_stats") || (lbl == "rt_b_xa_jit_sandbox_isolated"))
+                )
+            }
+            _ => {
+                None
+            }
+        }
     }
 }
 
@@ -1472,8 +1932,8 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                 }
                 1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 139 => {
                     if ((alen == 3) &&
-                        al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                        al_truthy(&(xav_reg_ok_p(nth(2, ins))))) {
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {
                         None
                     } else {
                         concat(fn_name, "@", idx.to_string(), ": invalid reg-reg operand in op ", op.to_string())
@@ -1481,9 +1941,9 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                 }
                 2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 => {
                     if ((alen == 4) &&
-                        al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                        al_truthy(&(xav_reg_ok_p(nth(2, ins)))) &&
-                        al_truthy(&(xav_i32_ok_p(nth(3, ins))))) {
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
+                        al_truthy(&(xav_i32_ok_p(xav_i3(ins))))) {
                         None
                     } else {
                         concat(fn_name, "@", idx.to_string(), ": invalid reg-mem operand/disp in op ", op.to_string())
@@ -1491,9 +1951,9 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                 }
                 3 | 39 | 72 | 73 | 74 | 96 | 98 | 107 | 115 | 122 | 128 | 136 => {
                     if ((alen == 4) &&
-                        al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                        al_truthy(&(xav_i32_ok_p(nth(2, ins)))) &&
-                        al_truthy(&(xav_reg_ok_p(nth(3, ins))))) {
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_i32_ok_p(xav_i2(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i3(ins))))) {
                         None
                     } else {
                         concat(fn_name, "@", idx.to_string(), ": invalid mem-reg operand/disp in op ", op.to_string())
@@ -1501,8 +1961,8 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                 }
                 4 => {
                     if ((alen == 3) &&
-                        al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                        al_truthy(&(xav_i64_ok_p(nth(2, ins))))) {
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_i64_ok_p(xav_i2(ins))))) {
                         None
                     } else {
                         concat(fn_name, "@", idx.to_string(), ": invalid mov-ri operand/imm64")
@@ -1510,11 +1970,11 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                 }
                 5 | 6 => {
                     if (!((alen == 3) &&
-                        al_truthy(&(xav_valid_cc_p(nth(1, ins)))) &&
-                        al_truthy(&(xav_lbl_operand_ok_p(nth(2, ins)))))) {
+                        al_truthy(&(xav_valid_cc_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_lbl_operand_ok_p(xav_i2(ins)))))) {
                         concat(fn_name, "@", idx.to_string(), ": invalid jcc condition/label in op ", op.to_string())
                     } else {
-                        let tgt = nth(2, ins);
+                        let tgt = xav_i2(ins);
                         let k = xav_lbl_key(tgt);
                         if (local_lbls.contains_key(k) || al_truthy(&(xav_trap_label_p(tgt)))) {
                             None
@@ -1524,14 +1984,14 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                     }
                 }
                 7 | 8 => {
-                    if (!((alen == 2) && al_truthy(&(xav_lbl_operand_ok_p(nth(1, ins)))))) {
+                    if (!((alen == 2) && al_truthy(&(xav_lbl_operand_ok_p(xav_i1(ins)))))) {
                         concat(fn_name, "@", idx.to_string(), ": invalid jmp label in op ", op.to_string())
                     } else {
-                        let tgt = nth(1, ins);
+                        let tgt = xav_i1(ins);
                         let k = xav_lbl_key(tgt);
                         if (local_lbls.contains_key(k) ||
                             fn_entries.contains_key(k) ||
-                            (stringp(tgt) && al_truthy(&(xav_str_starts_with_p(tgt, "rt_"))))) {
+                            (stringp(tgt) && al_truthy(&(string_eq_at(tgt, 0, "rt_"))))) {
                             None
                         } else {
                             concat(fn_name, "@", idx.to_string(), ": jmp target neither local nor valid fn entry/rt_*: ", tgt.to_string())
@@ -1539,13 +1999,12 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                     }
                 }
                 9 => {
-                    if (!((alen == 2) && al_truthy(&(xav_lbl_operand_ok_p(nth(1, ins)))))) {
+                    if (!((alen == 2) && al_truthy(&(xav_lbl_operand_ok_p(xav_i1(ins)))))) {
                         concat(fn_name, "@", idx.to_string(), ": invalid call label")
                     } else {
-                        let tgt = nth(1, ins);
+                        let tgt = xav_i1(ins);
                         let k = xav_lbl_key(tgt);
-                        if (fn_entries.contains_key(k) ||
-                            (stringp(tgt) && al_truthy(&(xav_str_starts_with_p(tgt, "rt_"))))) {
+                        if (fn_entries.contains_key(k) || (stringp(tgt) && al_truthy(&(string_eq_at(tgt, 0, "rt_"))))) {
                             None
                         } else {
                             concat(fn_name, "@", idx.to_string(), ": call target not a valid fn entry or rt_* helper: ", tgt.to_string())
@@ -1566,8 +2025,8 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
     match op {
         10 | 11 | 12 | 13 | 31 | 32 | 33 | 70 => {
             if ((alen == 3) &&
-                al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                al_truthy(&(xav_i32_ok_p(nth(2, ins))))) {
+                al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                al_truthy(&(xav_i32_ok_p(xav_i2(ins))))) {
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid alu/gs imm32 operand in op ", op.to_string())
@@ -1575,8 +2034,8 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
         }
         15 | 16 => {
             if ((alen == 3) &&
-                al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                al_truthy(&(xav_lbl_operand_ok_p(nth(2, ins))))) {
+                al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                al_truthy(&(xav_lbl_operand_ok_p(xav_i2(ins))))) {
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid rip-load operand in op ", op.to_string())
@@ -1584,22 +2043,22 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
         }
         17 => {
             if ((alen == 3) &&
-                al_truthy(&(xav_lbl_operand_ok_p(nth(1, ins)))) &&
-                al_truthy(&(xav_reg_ok_p(nth(2, ins))))) {
+                al_truthy(&(xav_lbl_operand_ok_p(xav_i1(ins)))) &&
+                al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid mov-ripr operand")
             }
         }
         18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 => {
-            if ((alen == 2) && al_truthy(&(xav_reg_ok_p(nth(1, ins))))) {
+            if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid unary reg operand in op ", op.to_string())
             }
         }
         20 => {
-            if ((alen == 2) && al_truthy(&(xav_i32_ok_p(nth(1, ins))))) {
+            if ((alen == 2) && al_truthy(&(xav_i32_ok_p(xav_i1(ins))))) {
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid push-i imm32")
@@ -1614,10 +2073,10 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
         }
         34 | 35 | 36 => {
             if ((alen == 3) &&
-                al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                numberp(nth(2, ins)) &&
-                (nth(2, ins) >= 0) &&
-                (nth(2, ins) <= 63)) {
+                al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                numberp(xav_i2(ins)) &&
+                (xav_i2(ins) >= 0) &&
+                (xav_i2(ins) <= 63)) {
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": shift immediate out of 0..63 in op ", op.to_string())
@@ -1625,10 +2084,10 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
         }
         137 => {
             if ((alen == 3) &&
-                al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
-                numberp(nth(2, ins)) &&
-                (nth(2, ins) >= 0) &&
-                (nth(2, ins) <= 31)) {
+                al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                numberp(xav_i2(ins)) &&
+                (xav_i2(ins) >= 0) &&
+                (xav_i2(ins) <= 31)) {
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": rotate immediate out of 0..31 in op 137")
@@ -1775,14 +2234,18 @@ pub fn xav_is_tg_sublabel_p(lbl: String) -> bool {
     }
 }
 
-/// Collect local label definitions in an instruction stream into a map
+/// Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
 pub fn xav_collect_labels_loop(insts: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
     if insts.is_none() {
         m
     } else {
         let ins = head(insts);
-        if (pairp(ins) && numberp(head(ins)) && (head(ins) == 0) && pairp(tail(ins))) {
-            xav_collect_labels_loop(tail(insts), map_put(m, xav_lbl_key(nth(1, ins)), true))
+        if (pairp(ins) &&
+            numberp(head(ins)) &&
+            (head(ins) == 0) &&
+            (xav_list_len(ins) == 2) &&
+            al_truthy(&(xav_lbl_operand_ok_p(xav_i1(ins))))) {
+            xav_collect_labels_loop(tail(insts), map_put(m, xav_lbl_key(xav_i1(ins)), true))
         } else {
             xav_collect_labels_loop(tail(insts), m)
         }
@@ -1808,7 +2271,15 @@ pub fn xav_is_term_inst_p(ins: Vec<Val>) -> bool {
                     if (op == 21) {
                         true
                     } else {
-                        (if (op == 60) { true } else { (if (op == 9) { xav_trap_label_p(nth(1, ins)) } else { None }) })
+                        if (op == 60) {
+                            true
+                        } else {
+                            if (op == 9) {
+                                (if pairp(tail(ins)) { xav_trap_label_p(xav_i1(ins)) } else { None })
+                            } else {
+                                None
+                            }
+                        }
                     }
                 }
             }
@@ -1816,59 +2287,66 @@ pub fn xav_is_term_inst_p(ins: Vec<Val>) -> bool {
     }
 }
 
-/// Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
-pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, l2i: XaiStrIntMap, llist: Vec<Val>, bstarts: XaiIntSet) -> Vec<Val> {
+/// True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+// local
+fn xav_inst_needs_ubnd_p(ins: Vec<Val>, op: i64) -> bool {
+    if (op == 60) {
+        true
+    } else if (((op == 5) || (op == 6)) && pairp(tail(ins)) && pairp(tail(tail(ins)))) {
+        let tgt = xav_i2(ins);
+        if stringp(tgt) {
+            (if (tgt == "rt_call_clo") { true } else { xav_rt_variadic_name_p(tgt) })
+        } else {
+            None
+        }
+    } else if (((op == 7) || (op == 8) || (op == 9)) && pairp(tail(ins))) {
+        let tgt = xav_i1(ins);
+        if stringp(tgt) {
+            (if (tgt == "rt_call_clo") { true } else { xav_rt_variadic_name_p(tgt) })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and `need-ubnd`
+/// directly without intermediate `bstarts`, `l2i`, `i2b`, or `(map-keys l2i)` sorting.
+pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, prev_term: bool, bacc: Vec<Val>, l2b: XaiStrIntMap, llist: Vec<Val>, need_ubnd: bool) -> Vec<Val> {
     if insts.is_none() {
-        vec![idx, l2i, reverse(llist), bstarts]
+        let has_tail = (cur_start < idx);
+        let bacc2 = (if al_truthy(&(has_tail)) { cons(cons(cur_start, idx), bacc) } else { bacc });
+        let nb2 = (if al_truthy(&(has_tail)) { al_wrap((nb + 1)) } else { nb });
+        vec![idx, apply(vec, reverse(bacc2)), nb2, l2b, reverse(llist), need_ubnd]
     } else {
         let ins = head(insts);
         let op = head(ins);
-        let bs1 = (if (idx == 0) { map_put(bstarts, 0, true) } else { bstarts });
-        let is_lbl = (op == 0);
-        let l2i2 = (if al_truthy(&(is_lbl)) { map_put(l2i, xav_lbl_key(nth(1, ins)), idx) } else { l2i });
-        let llist2 = (if al_truthy(&(is_lbl)) { cons(nth(1, ins), llist) } else { llist });
-        let bs2 = (if al_truthy(&(is_lbl)) { map_put(bs1, idx, true) } else { bs1 });
-        let bs3 = if (al_truthy(&(xav_is_term_inst_p(ins))) && (!tail(insts).is_none())) {
-            map_put(bs2, al_wrap((idx + 1)), true)
-        } else {
-            bs2
-        };
-        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), l2i2, llist2, bs3)
+        let is_lbl = ((op == 0) && pairp(tail(ins)));
+        let new_blk = (if (idx > cur_start) { (if al_truthy(&(is_lbl)) { is_lbl } else { prev_term }) } else { None });
+        let bacc1 = (if al_truthy(&(new_blk)) { cons(cons(cur_start, idx), bacc) } else { bacc });
+        let nb1 = (if al_truthy(&(new_blk)) { al_wrap((nb + 1)) } else { nb });
+        let cs1 = (if al_truthy(&(new_blk)) { idx } else { cur_start });
+        let l2b1 = (if al_truthy(&(is_lbl)) { map_put(l2b, xav_lbl_key(xav_i1(ins)), nb1) } else { l2b });
+        let llist1 = (if al_truthy(&(is_lbl)) { cons(xav_i1(ins), llist) } else { llist });
+        let term_p = xav_is_term_inst_p(ins);
+        let nu1 = (if al_truthy(&(need_ubnd)) { need_ubnd } else { xav_inst_needs_ubnd_p(ins, op) });
+        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nu1)
     }
 }
 
-/// Build O(1) instruction vector, label map, label list, and block-start set for one function.
+/// Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, and `need-ubnd` in one pass.
 pub fn xav_index_fn(insts: Vec<Val>) -> Vec<Val> {
-    let res = xav_index_fn_loop(insts, 0, HashMap::new(), None, HashMap::new());
-    vec![nth(0, res), apply(vec, insts), nth(1, res), nth(2, res), nth(3, res)]
-}
-
-/// Build basic blocks from bstarts over 0..n-1
-/// Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
-pub fn xav_build_blocks_loop(idx: i64, n: i64, bstarts: XaiIntSet, cur_start: i64, nb: i64, bmap: XaiIntListMap, i2b: XaiIntIntMap) -> Vec<Val> {
-    if (idx >= n) {
-        if (cur_start < n) {
-            vec![al_wrap((nb + 1)), map_put(bmap, nb, vec![cur_start, n]), map_put(i2b, cur_start, nb)]
-        } else {
-            vec![nb, bmap, i2b]
-        }
-    } else if ((idx > cur_start) && bstarts.contains_key(idx)) {
-        xav_build_blocks_loop(al_wrap((idx + 1)), n, bstarts, idx, al_wrap((nb + 1)), map_put(bmap, nb, vec![cur_start, idx]), map_put(i2b, cur_start, nb))
-    } else {
-        xav_build_blocks_loop(al_wrap((idx + 1)), n, bstarts, cur_start, nb, bmap, i2b)
-    }
-}
-
-/// Map every label key in l2i to its block id
-pub fn xav_map_lbls_to_blks(ks: XaiStrList, l2i: XaiStrIntMap, i2b: XaiIntIntMap, out: XaiStrIntMap) -> XaiStrIntMap {
-    if ks.is_none() {
-        out
-    } else {
-        let k = head(ks);
-        let idx = l2i.get(k);
-        let blk = i2b.get(idx);
-        xav_map_lbls_to_blks(tail(ks), l2i, i2b, map_put(out, k, blk))
-    }
+    let res = xav_index_fn_loop(insts, 0, 0, 0, None, None, HashMap::new(), None, None);
+    vec![
+        nth(0, res),
+        apply(vec, insts),
+        nth(1, res),
+        nth(2, res),
+        nth(3, res),
+        nth(4, res),
+        nth(5, res)
+    ]
 }
 
 /// Check if jmp-r at last-idx is a case jump-table dispatch:
@@ -1881,12 +2359,12 @@ pub fn xav_jtbl_label_at(imap: XaiInstVec, start_idx: i64, last_idx: i64, dst_re
         let i1 = al_at(imap, al_wrap((last_idx - 1)));
         let i2 = al_at(imap, al_wrap((last_idx - 2)));
         if ((head(i1) == 44) &&
-            (nth(1, i1) == dst_reg) &&
+            (xav_i1(i1) == dst_reg) &&
             (head(i2) == 15) &&
-            (nth(1, i2) == nth(2, i1)) &&
-            stringp(nth(2, i2)) &&
-            al_truthy(&(xav_str_contains_p(nth(2, i2), ".Lctbl_")))) {
-            nth(2, i2)
+            (xav_i1(i2) == xav_i2(i1)) &&
+            stringp(xav_i2(i2)) &&
+            al_truthy(&(xav_str_contains_p(xav_i2(i2), ".Lctbl_")))) {
+            xav_i2(i2)
         } else {
             None
         }
@@ -1920,17 +2398,17 @@ pub fn xav_jtbl_succs(tlbl: String, llist: Vec<Val>, l2b: XaiStrIntMap) -> XaiIn
 
 /// Compute successors of block b: (values succs is-jtbl-p fall-err)
 /// Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
-    let br = bmap.get(b);
-    let s = nth(0, br);
-    let e = nth(1, br);
+pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
+    let br = al_at(bmap, b);
+    let s = head(br);
+    let e = tail(br);
     let last_idx = al_wrap((e - 1));
     let ins = al_at(imap, last_idx);
     let op = head(ins);
     let has_fall = (al_wrap((b + 1)) < nb);
     let fall = (if al_truthy(&(has_fall)) { vec![al_wrap((b + 1))] } else { None });
     if ((op == 7) || (op == 8)) {
-        let k = xav_lbl_key(nth(1, ins));
+        let k = xav_lbl_key(xav_i1(ins));
         if l2b.contains_key(k) {
             (vec![l2b.get(k)], None, None)
         } else {
@@ -1940,7 +2418,7 @@ pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, l
         if (!al_truthy(&(has_fall))) {
             (None, None, concat(fn_name, "@", last_idx.to_string(), ": conditional branch falls off end of function without ret/jmp/trap"))
         } else {
-            let k = xav_lbl_key(nth(2, ins));
+            let k = xav_lbl_key(xav_i2(ins));
             if l2b.contains_key(k) {
                 (cons(l2b.get(k), fall), None, None)
             } else {
@@ -1950,7 +2428,7 @@ pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, l
     } else if (op == 21) {
         (None, None, None)
     } else if (op == 60) {
-        let tlbl = xav_jtbl_label_at(imap, s, last_idx, nth(1, ins));
+        let tlbl = xav_jtbl_label_at(imap, s, last_idx, xav_i1(ins));
         if tlbl.is_none() {
             (None, None, None)
         } else {
@@ -1961,7 +2439,7 @@ pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, l
                 (js, true, None)
             }
         }
-    } else if ((op == 9) && al_truthy(&(xav_trap_label_p(nth(1, ins))))) {
+    } else if ((op == 9) && al_truthy(&(xav_trap_label_p(xav_i1(ins))))) {
         (None, None, None)
     } else {
         if (!al_truthy(&(has_fall))) {

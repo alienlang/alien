@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 8 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 9 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -650,8 +650,115 @@ fn xav_pol_neg_call_cases() -> Vec<Val> {
                 vec![47, "xfn_other_unit"]
             ]),
             "quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit"
+        ],
+        vec![
+            "v1-neg-ubnd-post-call",
+            None,
+            xav_pol_jtbl_dump("xfn_v1n25", 0, vec![
+                vec![0, "xfn_v1n25"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 0, 0],
+                vec![4, 7, 7],
+                vec![9, "rt_b_car"],
+                vec![15, 11, "xjtbl_v1n25"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v1n25"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, "xjtd_v1n25"],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![vec!["xjtbl_v1n25", "xjta_v1n25", "xjtd_v1n25"]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v1-neg-escape-xchg-rbp",
+            None,
+            xav_pol_dump("xfn_v1n26", 0, vec![
+                vec![0, "xfn_v1n26"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![73, 7, 0, 5],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "frame-derived address escapes through a memory store"
         ]
     ]
+}
+
+/// Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
+/// and standalone `xav-amir-step-inst` call ubnd clearing.
+// local
+fn xav_run_rslots_ubnd_unit_tests(rt_a: Vec<Val>) -> Val {
+    let a18 = xav_rs_put(0, -160, sym("alloc"));
+    let a19 = xav_rs_put(0, -168, sym("alloc"));
+    let f19 = xav_rs_put(0, -168, sym("fx"));
+    let a37 = xav_rs_put(0, -312, sym("alloc"));
+    let a38 = xav_rs_put(0, -320, sym("alloc"));
+    let a39 = xav_rs_put(0, -328, sym("alloc"));
+    let f39 = xav_rs_put(0, -328, sym("fx"));
+    let c0 = xav_rs_put(0, -16, sym("custom"));
+    let c39 = xav_rs_put(0, -328, sym("custom"));
+    let st_pre = xav_amir_mk_st(
+        -16,
+        0,
+        3,
+        4096,
+        0,
+        1515543125,
+        0,
+        None,
+        0,
+        0,
+        HashMap::new(),
+        map_put(HashMap::new(), 0, 2),
+        1
+    );
+    let (okc, st_post, _errc) = xav_amir_step_inst(
+    vec![9, "rt_b_car"],
+    None,
+    1515543125,
+    0,
+    0,
+    st_pre,
+    "u_call",
+    0,
+    0,
+    None,
+    HashMap::new(),
+    rt_a,
+    HashMap::new()
+);
+    if (!(al_eq(xav_rs_get(xav_rslots_merge(a18, 0), -160), true) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a19, 0), -168), true) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a19, f19), -168), true) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a19, a19), -168), sym("alloc")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a37, 0), -312), true) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a38, 0), -320), true) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a39, 0), -328), true) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a39, f39), -328), true) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a39, a39), -328), sym("alloc")))) {
+        (None, "rslots unit failed: slot 18/19/39 'alloc merge mismatch")
+    } else if (!(al_eq(xav_rs_get(c0, -16), sym("custom")) &&
+        al_truthy(&(xav_amir_rslots_has_gc_p(c0, true, true, 1))) &&
+        (xav_rs_get(xav_rslots_merge(f39, c39), -328)).is_none() &&
+        (xav_rs_get(xav_rslots_drop_fx(f19), -168)).is_none())) {
+        (None, "rslots unit failed: unknown tag overflow or drop-fx mismatch")
+    } else if (!(al_truthy(&(okc)) && (al_at(st_post, 12) == 0) && ((al_at(st_post, 11)).len() == 0))) {
+        (None, "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call")
+    } else {
+        (true, None)
+    }
 }
 
 /// Run all positive Phase V1 policy checks against Tier A and (where marked) Tier B tables.
@@ -703,19 +810,24 @@ fn xav_run_pol_neg_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i6
     }
 }
 
-/// Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives).
+/// Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
     let rt_b = xav_make_rt_tables_opts(true);
     let negs = append(xav_pol_neg_jtbl_cases(), xav_pol_neg_call_cases());
-    let (okp, np, errp) = xav_run_pol_pos_loop(xav_pol_pos_cases(), rt_a, rt_b, 0);
-    if okp.is_none() {
-        (None, 0, 0, errp)
+    let (oku, erru) = xav_run_rslots_ubnd_unit_tests(rt_a);
+    if oku.is_none() {
+        (None, 0, 0, erru)
     } else {
-        let (okn, nn, errn) = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0);
-        if okn.is_none() {
-            (None, np, nn, errn)
+        let (okp, np, errp) = xav_run_pol_pos_loop(xav_pol_pos_cases(), rt_a, rt_b, 0);
+        if okp.is_none() {
+            (None, 0, 0, errp)
         } else {
-            (true, np, nn, None)
+            let (okn, nn, errn) = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0);
+            if okn.is_none() {
+                (None, np, nn, errn)
+            } else {
+                (true, np, nn, None)
+            }
         }
     }
 }
