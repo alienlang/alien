@@ -3922,7 +3922,9 @@ xac_macro_modules_loop(Runner, Ctx, Parts, Amb, CleanDeps, ConflictDeps, Acc) ->
             xac_macro_modules_loop(Runner, Ctx, al_cdr(Parts), Amb, Clean, Cdeps, al_cons(Next, Acc))
     end.
 
-%% Materialize imports and carry one cache context through both expansion tiers.
+%% Materialize imports and carry one cache context through both expansion tiers. The bundle record is
+%% (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
+%% `--verify` can tell entry modules from library modules without re-reading the entry file.
 % local
 % !caps: (!fs !exec !try)
 % -spec xac_prepare_bundled_file_ex(xac_opts(), string(), boolean(), string(), any()) -> xac_tagged(any()).
@@ -3963,7 +3965,7 @@ xac_prepare_bundled_file_ex(Opts, EntryPath, LibOk, SelfDir, Runner) ->
             xac_let_ok_with(
                 e(al_cons(err, e)),
                 (stage(xac_stage_source(Src)))(),
-                [bundled | al_cons(al_vec([stage, Ctx, MacRunner]), al_cdr(stage))]
+                [bundled | al_cons(al_vec([stage, Ctx, MacRunner, al_cdr(al_car(lists:reverse(Pairs)))]), al_cdr(stage))]
             )
         end
     end.

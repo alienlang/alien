@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 10 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 12 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,23 +54,42 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
 // True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
 func xaGtypEffClaimNegP(t0 any, subst any) any {
-	return alAnd(
-		(!(t0 == nil)),
-		func() any {
-			return alAnd(
-				(!(alEqual(t0, "__err__"))),
-				func() any {
-					return xaGtypEffClaimPolP([]any{alCons(t0, nil)}, subst, 0)
-				},
-			)
-		},
-	)
+	return alAnd(pairp(t0), func() any { return xaGtypEffClaimPolP([]any{alCons(t0, nil)}, subst, 0) })
 }
 
 // Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
@@ -211,6 +230,34 @@ func xaGtypJoinAnyClaim(d1 any, d2 any, subst any) any {
 		return d1
 	} else {
 		return nil
+	}
+}
+
+// Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+// under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+func xaGtypOrRefineMem(bn any, m any) any {
+	if (alEqual(bn, "fixnump") && (alEqual(m, "int") || alEqual(m, "num"))) {
+		return "i64"
+	} else if (alEqual(bn, "integerp") && alEqual(m, "num")) {
+		return "int"
+	} else if (alEqual(bn, "f64p") && alEqual(m, "num")) {
+		return "f64"
+	} else {
+		return m
+	}
+}
+
+// Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+func xaGtypChkAnyArgs(hn any, args any, state any, dyn any) any {
+	if (args == nil) {
+		return dyn
+	} else {
+		ta := alHead(args)
+		if (pairp(ta) && alTruthy(xaGtypEffClaimNegP(ta, alHead(dyn)))) {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected any, got ", xaGtypFmtEval(ta, alHead(dyn), nil)))))))
+		} else {
+			return xaGtypChkAnyArgs(hn, alTail(args), state, dyn)
+		}
 	}
 }
 

@@ -1351,6 +1351,25 @@ test("sw: 30 s reserved-navigation grace keeps a dead client's pin and its gener
   s = await w.state(); ok(!s.client_pin.nav1 && !s.gen_cache[G1], "expired pin -> N pruned");
 });
 
+test("reconciler: AM_P_CONTENT_MODE (prop 18) maps 0/1/2/unknown onto img.style.objectFit only", async () => {
+  const modeProp = P.AM.AM_PROP_IMAGE_FIT;
+  eq(modeProp, 18, "AM_P_CONTENT_MODE id");
+  const imgTree = (mode) => ambp(1, 1, 1, [
+    OP.create(1, 0), OP.create(2, 7), OP.create(3, 0), OP.root(1),
+    OP.insert(1, 2, 0), OP.insert(1, 3, 1),
+    OP.frame(1, 0, 0, 1600, 1600), OP.frame(2, 0, 0, 800, 800), OP.frame(3, 0, 0, 800, 800),
+    ...(mode === undefined ? [] : [OP.i32(2, modeProp, mode)]),
+    OP.i32(3, modeProp, 1),
+  ]);
+  for (const [mode, want] of [[undefined, "contain"], [0, "contain"], [1, "cover"], [2, "fill"], [99, "contain"], [-1, "contain"]]) {
+    const r = await booted({ tree: imgTree(mode) });
+    const img = r.host.rec.els.get(2).el, box = r.host.rec.els.get(3).el;
+    eq(img.tagName, "IMG");
+    eq(img.style.objectFit, want, `img mode ${mode}`);
+    eq(box.style.objectFit, undefined, `non-img untouched for mode ${mode}`);
+  }
+});
+
 // ============================================================ 10. static gates
 const CORE = ["am_web_protocol", "am_web_codec", "am_web_measure", "am_web_native", "am_web_reconciler", "am_web_gestures", "am_web_host"].map((m) => m + ".mjs");
 const ALL = [...CORE, "am_web_dev_client.mjs", "sw.js", "index.html", "manifest.webmanifest"];

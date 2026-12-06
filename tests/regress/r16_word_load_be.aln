@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Fixnum big-endian word loads (bytes-u16be-at, bytes-u32be-at) on the typed inline, constant-offset, untyped
+;; runtime and first-class paths, including offset 0 (the 16-bit load reads the word ending at offset + 2).
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; Seven bytes FF 01 80 7F FE 00 C3, mixing top-bit-set and zero bytes.
+(def- mixed () -> str
+  (bytes-concat (list (bytes-byte 255) (bytes-byte 1) (bytes-byte 128) (bytes-byte 127) (bytes-byte 254)
+                      (bytes-byte 0) (bytes-byte 195))))
+
+;; Typed loads lower inline on a proven string.
+(def- t16 ((s str) (i i64)) -> i64 (bytes-u16be-at s i))
+(def- t32 ((s str) (i i64)) -> i64 (bytes-u32be-at s i))
+
+;; Constant offsets fold into the load displacement.
+(def- c16 ((s str)) -> i64 (bytes-u16be-at s 0))
+(def- c32 ((s str)) -> i64 (bytes-u32be-at s 3))
+
+;; Untyped calls go through the runtime routines.
+(def- u16 (s i) (bytes-u16be-at (dyn s) (dyn i)))
+(def- u32 (s i) (bytes-u32be-at (dyn s) (dyn i)))
+
+;; Big-endian loads read the same bytes as the little-endian ones in reverse order.
+(def- swap-ok ((s str) (i i64)) -> bool
+  (and (fx= (t16 s i) (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+       (fx= (fxand (t32 s i) 65535) (t16 s (fx+ i 2)))
+       (fx= (fxshr (t32 s i) 16) (t16 s i))))
+
+(def main () !try
+  (let ((s (mixed)))
+    (list (t16 s 0) (t16 s 5) (t32 s 0) (t32 s 3) (c16 s) (c32 s) (c16 "\n\t")
+          (u16 s 0) (u16 s 5) (u32 s 2) (funcall (dyn bytes-u32be-at) s 1) (funcall (dyn bytes-u16be-at) s 4)
+          (swap-ok s 0) (swap-ok s 1) (swap-ok s 2) (swap-ok s 3)
+          (xa-try (lambda () (t16 s 6)))
+          (xa-try (lambda () (t32 s 4)))
+          (xa-try (lambda () (u16 s -1)))
+          (xa-try (lambda () (u32 s 2.0)))
+          (xa-try (lambda () (u16 (dyn 'abc) 0)))
+          (xa-try (lambda () (u32 "abc" 0))))))

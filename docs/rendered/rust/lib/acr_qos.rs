@@ -643,7 +643,7 @@ pub mod acr_qos {
         let wn = qos_head_wait(qosst_nm(st), now);
         let wl = qos_head_wait(qosst_lo(st), now);
         let share = (qosst_streak(st) >= qosst_burst(st));
-        let lower = (if ((wl >= 0) && (wl >= wn)) { sym(":low") } else { (if (wn >= 0) { sym(":normal") } else { None }) });
+        let lower: Option<Symbol> = (if ((wl >= 0) && (wl >= wn)) { sym(":low") } else { (if (wn >= 0) { sym(":normal") } else { None }) });
         if (wh >= 0) {
             if (al_truthy(&(share)) && (!lower.is_none())) {
                 cons(lower, sym(":burst"))

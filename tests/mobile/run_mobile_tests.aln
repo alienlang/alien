@@ -510,6 +510,7 @@
       "tests/mobile/test_r48_identity_regress.aln"
       "tests/mobile/test_r79_aot_branch_work.aln"
       "tests/mobile/test_ui_v1_dsl.aln"
+      "tests/mobile/test_r79_aot_const_str.aln"
       "tests/mobile/ui_v1_native_fixture.aln"
       "lib/exp/mobile/gen_proto_ids.aln"
       "tests/mobile/r15_textfield.aln"
@@ -560,6 +561,7 @@
         (list "tests/mobile/test_r15_regress.c" "-Wframe-larger-than=262144")
         (list "tests/mobile/test_compact_slab.c")
         (list "tests/mobile/test_r72_mcache_thrash.c")
+        (list "tests/mobile/test_r79_aot_const_str.c")
         (list "tests/mobile/test_ui_v1_core.c")
         (list "tests/mobile/test_ios_ui_v1.c")
         (list "bench/mobile/am_napi_addon.c")
@@ -781,8 +783,11 @@
          (f15 (run "R79 VM == AOT case/match/predicate work metering parity"
                 (list "build/alien-run" "--no-cache"
                       "tests/mobile/test_r79_aot_branch_work.aln" (cat root "/r79"))))
-         (f16 (ui-v1-suite r15)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16)))))))))))))))))
+         (f16 (ui-v1-suite r15))
+         (f17 (run "R79 VM == AOT per-code-slot string literal interning parity"
+                (list "build/alien-run" "--no-cache"
+                      "tests/mobile/test_r79_aot_const_str.aln" (cat root "/r79str")))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 f17))))))))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

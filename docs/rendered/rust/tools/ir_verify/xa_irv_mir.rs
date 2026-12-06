@@ -635,6 +635,7 @@ fn xav_amir_rt_data_globals() -> Vec<Val> {
         "rt_rl_stdin_poison",
         "rt_proc_tab",
         "rt_mmap_tab",
+        "rt_uring_tab",
         "rt_pal_futex_table"
     ]
 }
@@ -1141,7 +1142,8 @@ pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, 
         al_truthy(&(xav_amir_tag_ptr_base_p(nth(1, ins), vk, amask, aux)))) { (u0 | xav_bit(nth(1, ins))) } else { (if ((op == 14) &&
         ((nth(3, ins) == -5) || (nth(3, ins) == -2) || (nth(3, ins) == -1)) &&
         al_truthy(&(xav_amir_tag_ptr_base_p(nth(2, ins), vk, amask, aux)))) { (u0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(&(xav_amir_untag_has_p(aux, nth(2, ins))))) { (u0 | xav_bit(nth(1, ins))) } else { u0 }) }) }) });
-    let fx1 = (if ((op == 34) && (nth(2, ins) == 3)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 4) && (al_mod(nth(2, ins), 8) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 31) && ((nth(2, ins) & 7) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if (((op == 24) || (op == 27) || (op == 163)) && (nth(1, ins) == nth(2, ins))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 77) && (nth(3, ins) == 8)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 37) &&
+    let fx1 = (if ((op == 34) && (((nth(2, ins) & 63) >= 3) || al_truthy(&(xav_amir_fx_has_p(aux, nth(1, ins)))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 4) && (al_mod(nth(2, ins), 8) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 31) && ((nth(2, ins) & 7) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if (((op == 24) || (op == 27) || (op == 163)) && (nth(1, ins) == nth(2, ins))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 77) &&
+        ((al_mod(nth(3, ins), 8) == 0) || al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins)))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 37) &&
         (al_truthy(&(xav_amir_fx_has_p(aux, nth(1, ins)))) ||
             al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins)))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 26) &&
         (al_truthy(&(xav_amir_fx_has_p(aux, nth(1, ins)))) ||
@@ -1149,7 +1151,10 @@ pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, 
         al_truthy(&(xav_amir_fx_has_p(aux, nth(1, ins)))) &&
         al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if (((op == 11) || (op == 12)) &&
         ((nth(2, ins) & 7) == 0) &&
-        al_truthy(&(xav_amir_fx_has_p(aux, nth(1, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 14) && ((nth(3, ins) & 7) == 0) && al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 12) &&
+        al_truthy(&(xav_amir_fx_has_p(aux, nth(1, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 14) && ((nth(3, ins) & 7) == 0) && al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 148) &&
+        ((nth(5, ins) & 7) == 0) &&
+        al_truthy(&(xav_amir_fx_has_p(aux, nth(2, ins)))) &&
+        ((nth(4, ins) == 3) || al_truthy(&(xav_amir_fx_has_p(aux, nth(3, ins)))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 12) &&
         (nth(2, ins) == 8) &&
         (!prev_ins.is_none()) &&
         (head(prev_ins) == 35) &&
@@ -1161,7 +1166,7 @@ pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, 
         (head(prev_ins) == 35) &&
         (nth(1, prev_ins) == nth(2, ins)) &&
         (nth(2, prev_ins) == 8) &&
-        al_truthy(&(xav_amir_hdr_has_p(prev_aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { fx0 }) }) }) }) }) }) }) }) }) }) }) }) });
+        al_truthy(&(xav_amir_hdr_has_p(prev_aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { fx0 }) }) }) }) }) }) }) }) }) }) }) }) }) });
     xav_amir_pack_aux(h1, fx1, u1)
 }
 
@@ -1736,13 +1741,15 @@ pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_au
             let dst = nth(1, ins);
             let base = nth(2, ins);
             let idx = nth(3, ins);
+            let scale = nth(4, ins);
             let disp = nth(5, ins);
             let bk = xav_vk_get(vk, base);
-            let ik = xav_vk_get(vk, idx);
+            let ik = (if (scale == 3) { 1 } else { xav_vk_get(vk, idx) });
+            let infx = (if (scale == 3) { None } else { xav_nfx_p(nfx, idx) });
             let k = (if ((bk == 2) ||
                 (ik == 2) ||
                 al_truthy(&(xav_nfx_p(nfx, base))) ||
-                al_truthy(&(xav_nfx_p(nfx, idx))) ||
+                al_truthy(&(infx)) ||
                 (!((disp & 7) == 0))) { 2 } else { (if ((bk == 1) && (ik == 1)) { 1 } else { 3 }) });
             (xav_vk_set(vk, dst, k), rslots, xav_nfx_clr(nfx, dst))
         }

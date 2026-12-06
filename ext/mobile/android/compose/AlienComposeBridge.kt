@@ -11,8 +11,8 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.lifecycle.ViewTreeLifecycleOwner
-import androidx.savedstate.ViewTreeSavedStateRegistryOwner
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import androidx.savedstate.findViewTreeSavedStateRegistryOwner
 import com.alien.mobile.AlienNativeRegistries
 
 object AlienComposeBridge {
@@ -37,10 +37,10 @@ object AlienComposeBridge {
                 initialConfig: String,
                 emitter: AlienNativeRegistries.NativeEventEmitter
             ): View {
-                check(ViewTreeLifecycleOwner.get(hostRoot) != null) {
+                check(hostRoot.findViewTreeLifecycleOwner() != null) {
                     "AlienComposeBridge requires ViewTreeLifecycleOwner attached on host root"
                 }
-                check(ViewTreeSavedStateRegistryOwner.get(hostRoot) != null) {
+                check(hostRoot.findViewTreeSavedStateRegistryOwner() != null) {
                     "AlienComposeBridge requires ViewTreeSavedStateRegistryOwner attached on host root"
                 }
                 val state = mutableStateOf(initialConfig)

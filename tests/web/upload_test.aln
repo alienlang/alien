@@ -1,0 +1,218 @@
+;;; tests/web/upload_test.aln -- Pure (--caps none --strict-types) test suite for exp.web.upload
+;;; Run with:
+;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/upload_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/upload_test.aln --run main
+
+(import result :as res)
+(import exp.web.upload :as up)
+
+;; Fail loudly with label if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; 1. Boundary extraction strict RFC 7578/2046 validation tests.
+(def- test-extract-boundary () -> bool
+  (let* ((b70 "0123456789012345678901234567890123456789012345678901234567890123456789")
+         (b71 (cat b70 "x")))
+    (and
+      (chk "bnd-simple"
+        (match (up/multipart-extract-boundary "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk")
+          ((res/Ok b) (equal b "----WebKitFormBoundary7MA4YWxk"))
+          (_ nil)))
+      (chk "bnd-quoted"
+        (match (up/multipart-extract-boundary "Multipart/Form-Data; charset=utf-8; BOUNDARY=\"abc def 123\"")
+          ((res/Ok b) (equal b "abc def 123"))
+          (_ nil)))
+      (chk "bnd-exact-70"
+        (match (up/multipart-extract-boundary (cat "multipart/form-data; boundary=" b70))
+          ((res/Ok b) (equal b b70))
+          (_ nil)))
+      (chk "bnd-reject-71"
+        (match (up/multipart-extract-boundary (cat "multipart/form-data; boundary=" b71))
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil)))
+      (chk "bnd-reject-missing"
+        (match (up/multipart-extract-boundary "multipart/form-data")
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil)))
+      (chk "bnd-reject-empty"
+        (match (up/multipart-extract-boundary "multipart/form-data; boundary=")
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil)))
+      (chk "bnd-reject-crlf"
+        (match (up/multipart-extract-boundary "multipart/form-data; boundary=\"abc\r\ndef\"")
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil)))
+      (chk "bnd-reject-nul"
+        (match (up/multipart-extract-boundary (cat "multipart/form-data; boundary=\"ab" (bytes-byte 0) "c\""))
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil)))
+      (chk "bnd-reject-wrong-type"
+        (match (up/multipart-extract-boundary "application/json; boundary=abc")
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil)))
+      (chk "bnd-reject-dup"
+        (match (up/multipart-extract-boundary "multipart/form-data; boundary=a; boundary=b")
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil)))
+      (chk "bnd-reject-non-bchar"
+        (match (up/multipart-extract-boundary "multipart/form-data; boundary=\"abc$def\"")
+          ((res/Err e) (fx= (up/multiparterr-status e) 400))
+          (_ nil))))))
+
+;; 2. Filename sanitization tests.
+(def- test-sanitize-filename () -> bool
+  (let* ((bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+         (utf8-chk (cat (bytes-byte 226) (bytes-byte 156) (bytes-byte 147))))
+    (and
+      (chk "fn-unix-traversal" (equal (up/upload-sanitize-filename "../../etc/passwd" 128) "passwd"))
+      (chk "fn-win-traversal" (equal (up/upload-sanitize-filename "C:\\Windows\\System32\\cmd.exe" 128) "cmd.exe"))
+      (chk "fn-leading-dots" (equal (up/upload-sanitize-filename "...hidden.txt" 128) "hidden.txt"))
+      (chk "fn-leading-dash" (equal (up/upload-sanitize-filename "--evil-flag.txt" 128) "evil-flag.txt"))
+      (chk "fn-strip-colon" (equal (up/upload-sanitize-filename "C:evil.txt:stream" 128) "Cevil.txtstream"))
+      (chk "fn-collapse-dotdot" (equal (up/upload-sanitize-filename "a..b...c.png" 128) "a.b.c.png"))
+      (chk "fn-strip-nul-ctrl" (equal (up/upload-sanitize-filename (cat "pic" (bytes-byte 0) "\r\n1.jpg") 128) "pic1.jpg"))
+      (chk "fn-strip-bidi" (equal (up/upload-sanitize-filename (cat "a" bidi-rlo "txt.exe") 128) "atxt.exe"))
+      (chk "fn-max-len" (equal (up/upload-sanitize-filename "abcdefghij.txt" 6) "abcdef"))
+      (chk "fn-max-len-strip-trailing-dot" (equal (up/upload-sanitize-filename "abcd. x" 5) "abcd"))
+      (chk "fn-max-len-utf8-safe" (equal (up/upload-sanitize-filename (cat "ab" utf8-chk "z") 4) "ab"))
+      (chk "fn-only-dots" (equal (up/upload-sanitize-filename "../../..." 128) ""))
+      (chk "fn-empty" (equal (up/upload-sanitize-filename "" 128) "")))))
+
+;; Feed body into st in fixed step-byte chunks to stress split-boundary streaming.
+(def- feed-chunks-loop ((st up/MultipartStream) (body str) (pos i64) (n i64) (step i64))
+  -> (res/Result up/MultipartStream up/MultipartErr)
+  (if (fx>= pos n)
+    (res/Ok st)
+    (let* ((end0 (fx+ pos step))
+           (end (if (fx> end0 n) n end0)))
+      (match (up/multipart-stream-feed st (sub body pos end))
+        ((res/Err e) (res/Err e))
+        ((res/Ok st1) (feed-chunks-loop st1 body end n step))))))
+
+;; Parse body via streaming in step-byte chunks.
+(def- stream-parse-step ((cfg up/MultipartCfg) (bnd str) (body str) (step i64))
+  -> (res/Result (list up/MultipartPart) up/MultipartErr)
+  (match (up/multipart-stream-new cfg bnd)
+    ((res/Err e) (res/Err e))
+    ((res/Ok st0)
+     (match (feed-chunks-loop st0 body 0 (len body) step)
+       ((res/Err e) (res/Err e))
+       ((res/Ok st1) (up/multipart-stream-finish st1))))))
+
+;; Check two MultipartPart values for exact field equality.
+(def- part-eq-p ((a up/MultipartPart) (b up/MultipartPart)) -> bool
+  (and (equal (up/multipartpart-name a) (up/multipartpart-name b))
+       (equal (up/multipartpart-filename a) (up/multipartpart-filename b))
+       (equal (up/multipartpart-content-type a) (up/multipartpart-content-type b))
+       (equal (up/multipartpart-data a) (up/multipartpart-data b))))
+
+;; 3. One-shot and split-chunk (1B, 3B, 7B) streaming parity tests.
+(def- test-streaming-parity () -> bool
+  (let* ((bnd "BOUND42")
+         (cfg (up/multipart-default-cfg))
+         (body (cat "--BOUND42\r\n"
+                    "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+                    "hello\r\n--BOUND4\r\nworld"
+                    "\r\n--BOUND42\r\n"
+                    "Content-Disposition: form-data; name=\"avatar\"; filename=\"../../dir/..my_pic.png\"\r\n"
+                    "Content-Type: image/png\r\n\r\n"
+                    (cat (bytes-byte 137) "PNG" (bytes-byte 0) "\r\nDATA")
+                    "\r\n--BOUND42--\r\n"))
+         (r-oneshot (up/multipart-parse cfg bnd body))
+         (r-1b (stream-parse-step cfg bnd body 1))
+         (r-3b (stream-parse-step cfg bnd body 3))
+         (r-7b (stream-parse-step cfg bnd body 7))
+         (r-empty (up/multipart-parse cfg bnd "--BOUND42--")))
+    (match r-oneshot
+      ((res/Err e) (chk (cat "oneshot-ok: " (up/multiparterr-msg e)) nil))
+      ((res/Ok ps)
+       (let ((p0 (car ps))
+             (p1 (car (cdr ps))))
+         (and
+           (chk "part-count-2" (fx= (len ps) 2))
+           (chk "p0-name" (equal (up/multipartpart-name p0) "title"))
+           (chk "p0-filename-empty" (equal (up/multipartpart-filename p0) ""))
+           (chk "p0-ct" (equal (up/multipartpart-content-type p0) "text/plain"))
+           (chk "p0-data-with-partial-bnd" (equal (up/multipartpart-data p0) "hello\r\n--BOUND4\r\nworld"))
+           (chk "p1-name" (equal (up/multipartpart-name p1) "avatar"))
+           (chk "p1-sanitized-fn" (equal (up/multipartpart-filename p1) "my_pic.png"))
+           (chk "p1-ct" (equal (up/multipartpart-content-type p1) "image/png"))
+           (chk "p1-binary-data" (equal (up/multipartpart-data p1) (cat (bytes-byte 137) "PNG" (bytes-byte 0) "\r\nDATA")))
+           (chk "stream-1b-exact-parity"
+             (match r-1b ((res/Ok ps1) (and (fx= (len ps1) 2) (part-eq-p p0 (car ps1)) (part-eq-p p1 (car (cdr ps1))))) (_ nil)))
+           (chk "stream-3b-exact-parity"
+             (match r-3b ((res/Ok ps3) (and (fx= (len ps3) 2) (part-eq-p p0 (car ps3)) (part-eq-p p1 (car (cdr ps3))))) (_ nil)))
+           (chk "stream-7b-exact-parity"
+             (match r-7b ((res/Ok ps7) (and (fx= (len ps7) 2) (part-eq-p p0 (car ps7)) (part-eq-p p1 (car (cdr ps7))))) (_ nil)))
+           (chk "empty-multipart-ok"
+             (match r-empty ((res/Ok pe) (null pe)) (_ nil)))))))))
+
+;; 4. Fail-closed admission limits (413) and malformed/disallowed-type (400) tests.
+(def- test-limits-and-errors () -> bool
+  (let* ((bnd "B")
+         (two-parts (cat "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n12345\r\n"
+                         "--B\r\nContent-Disposition: form-data; name=\"b\"\r\nContent-Type: text/html\r\n\r\n67890\r\n--B--"))
+         (cfg-max-parts (up/make-multipartcfg 1 1024 4096 1024 nil))
+         (cfg-max-part (up/make-multipartcfg 8 4 4096 1024 nil))
+         (cfg-max-total (up/make-multipartcfg 8 1024 32 1024 nil))
+         (cfg-max-hdr (up/make-multipartcfg 8 1024 4096 16 nil))
+         (cfg-allow-png (up/make-multipartcfg 8 1024 4096 1024 (list "text/plain" "image/png")))
+         (truncated "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello")
+         (dup-disp "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nhi\r\n--B--")
+         (dup-ct "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\nContent-Type: image/png\r\n\r\nhi\r\n--B--")
+         (dup-name "--B\r\nContent-Disposition: form-data; name=\"a\"; name=\"b\"\r\n\r\nhi\r\n--B--")
+         (dup-fn "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"; filename=\"b.txt\"\r\n\r\nhi\r\n--B--")
+         (bad-hdr "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nBad Header: x\r\n\r\nhi\r\n--B--")
+         (dot-fn "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"..\"\r\n\r\ndata\r\n--B--"))
+    (and
+      (chk "reject-max-parts-413"
+        (match (up/multipart-parse cfg-max-parts bnd two-parts)
+          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
+      (chk "reject-max-part-bytes-413"
+        (match (up/multipart-parse cfg-max-part bnd two-parts)
+          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
+      (chk "reject-max-total-bytes-413"
+        (match (up/multipart-parse cfg-max-total bnd two-parts)
+          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
+      (chk "reject-max-header-bytes-413"
+        (match (up/multipart-parse cfg-max-hdr bnd two-parts)
+          ((res/Err e) (fx= (up/multiparterr-status e) 413)) (_ nil)))
+      (chk "reject-disallowed-ct-400-no-echo"
+        (match (up/multipart-parse cfg-allow-png bnd two-parts)
+          ((res/Err e)
+           (and (fx= (up/multiparterr-status e) 400)
+                (fx< (string-find (up/multiparterr-msg e) "text/html" 0) 0)))
+          (_ nil)))
+      (chk "reject-truncated-400"
+        (match (up/multipart-parse (up/multipart-default-cfg) bnd truncated)
+          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "reject-dup-disposition-400"
+        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-disp)
+          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "reject-dup-ct-400"
+        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-ct)
+          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "reject-dup-name-400"
+        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-name)
+          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "reject-dup-filename-400"
+        (match (up/multipart-parse (up/multipart-default-cfg) bnd dup-fn)
+          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "reject-invalid-part-hdr-name-400"
+        (match (up/multipart-parse (up/multipart-default-cfg) bnd bad-hdr)
+          ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "empty-sanitized-filename-stays-file"
+        (match (up/multipart-parse (up/multipart-default-cfg) bnd dot-fn)
+          ((res/Ok ps)
+           (and (fx= (len ps) 1)
+                (equal (up/multipartpart-filename (car ps)) "unnamed")
+                (equal (up/multipartpart-content-type (car ps)) "application/octet-stream")))
+          (_ nil))))))
+
+;; Run all exp.web.upload tests.
+(def main () -> i64
+  (if (and (test-extract-boundary) (test-sanitize-filename)
+           (test-streaming-parity) (test-limits-and-errors))
+    0
+    1))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1870,6 +1870,15 @@ def xa_tr_spec_owner_ks(ks, seen, acc):
             else acc
         ))
 
+# Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
+# templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+def xa_tr_own_ks_cons(nm, own, acc):
+    acc1 = cons(cons(nm, own), acc)
+    if al_truthy(xa_tr_bimpl_name_p(nm)):
+        return cons(cons(xa_tr_chk_name(nm), own), acc1)
+    else:
+        return acc1
+
 # The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 # `io:` keys of the trait table.
 def xa_tr_own_ks(ks, ctx, acc):
@@ -1878,7 +1887,7 @@ def xa_tr_own_ks(ks, ctx, acc):
     else:
         k = head(ks)
         return xa_tr_own_ks(tail(ks), ctx, (
-            cons(cons(al_sub(k, 3, al_len(k)), tail(xa_avl_get(k, ctx))), acc)
+            xa_tr_own_ks_cons(al_sub(k, 3, al_len(k)), tail(xa_avl_get(k, ctx)), acc)
             if ((al_len(k) > 3) and al_equal(al_sub(k, 0, 3), "io:"))
             else acc
         ))

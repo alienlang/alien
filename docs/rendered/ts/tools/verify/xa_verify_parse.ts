@@ -2134,7 +2134,7 @@ export function xanPureBuiltinP(op: unknown): unknown {
   }
 }
 
-/** Reserve the native byte primitives without treating them as proved or exempting their range checks. */
+/** Reserve the native byte and word primitives without treating them as proved or exempting their range checks. */
 export function xanReservedOpP(sym_2: unknown): unknown {
   return al_or(
     xanSpecialHeadP(sym_2),
@@ -2142,7 +2142,34 @@ export function xanReservedOpP(sym_2: unknown): unknown {
       xanPureBuiltinP(sym_2),
       () => al_or(
         xanImpureOpP(sym_2),
-        () => (al_eq(sym_2, sym("bytes-find-non-ascii")) || al_eq(sym_2, sym("u8-vec-copy-str")))
+        () => (
+          al_eq(sym_2, sym("bytes-find-non-ascii"))
+            ? true
+            : (
+              al_eq(sym_2, sym("u8-vec-copy-str"))
+                ? true
+                : (() => {
+                  switch (sym_2) {
+                    case sym("bytes-u16-at"):
+                    case sym("bytes-u56-at"):
+                    case sym("bytes-u16be-at"):
+                    case sym("bytes-u32be-at"):
+                    case sym("fxmulhi"):
+                    case sym("strbuf-push-u16!"):
+                    case sym("strbuf-push-u32!"):
+                    case sym("strbuf-push-u56!"):
+                    case sym("strbuf-push-u64!"):
+                    {
+                      return true;
+                    }
+                    default:
+                    {
+                      return null;
+                    }
+                  }
+                })()
+            )
+        )
       )
     )
   );

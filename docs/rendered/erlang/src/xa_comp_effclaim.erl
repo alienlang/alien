@@ -1,16 +1,12 @@
-% [Alien pure view (erlang) | 10 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 12 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_join_any_claim/3]).
+-export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_join_any_claim/3, xa_gtyp_or_refine_mem/2, xa_gtyp_chk_any_args/4]).
 
 %% True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
 xa_gtyp_eff_claim_neg_p(T0, Subst) ->
-    case (not (T0 =:= nil orelse T0 =:= [])) of
+    case (is_list(T0) andalso T0 =/= []) of
         true ->
-            case (not (T0 =:= "__err__")) of
-                true ->
-                    xa_gtyp_eff_claim_pol_p([[T0]], Subst, 0);
-                false -> nil
-            end;
+            xa_gtyp_eff_claim_pol_p([[T0]], Subst, 0);
         false -> nil
     end.
 
@@ -155,11 +151,47 @@ xa_gtyp_join_any_claim(D1, D2, Subst) ->
         end
     end.
 
+%% Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+%% under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+xa_gtyp_or_refine_mem(Bn, M) ->
+    case ((Bn =:= "fixnump") andalso ((M =:= "int") orelse (M =:= "num"))) of
+        true -> "i64";
+        false -> case ((Bn =:= "integerp") andalso (M =:= "num")) of
+            true -> "int";
+            false -> case ((Bn =:= "f64p") andalso (M =:= "num")) of
+                true -> "f64";
+                false -> M
+            end
+        end
+    end.
+
+%% Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+xa_gtyp_chk_any_args(Hn, Args, State, Dyn) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Dyn;
+        false ->
+            Ta = al_car(Args),
+            case ((is_list(Ta) andalso Ta =/= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(Ta, al_car(Dyn)))) of
+                true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to " ++ (Hn ++ (" expected any, got " ++ xa_gtyp_fmt_eval(Ta, al_car(Dyn), nil)))))));
+                false -> xa_gtyp_chk_any_args(Hn, al_cdr(Args), State, Dyn)
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

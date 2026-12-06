@@ -833,7 +833,7 @@ xa_builtin_info_b(Name) ->
                                                                         true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
                                                                         false -> case (Name =:= "bytes-i64-at") of
                                                                             true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
-                                                                            false -> nil
+                                                                            false -> xa_word_builtin_info(Name)
                                                                         end
                                                                     end
                                                                 end
@@ -938,7 +938,7 @@ xa_builtin_info_fx(Name) ->
                                                             true -> [2, "rt_b_fxshl", "rt_clo_fxshl"];
                                                             false -> case (Name =:= "fxshr") of
                                                                 true -> [2, "rt_b_fxshr", "rt_clo_fxshr"];
-                                                                false -> nil
+                                                                false -> xa_word_builtin_info(Name)
                                                             end
                                                         end
                                                     end
@@ -1442,7 +1442,7 @@ xa_builtin_info_st(Name) ->
                                                                                     true -> [3, "rt_b_string_find", "rt_clo_string_find"];
                                                                                     false -> case (Name =:= "string-join") of
                                                                                         true -> [2, "rt_b_string_join", "rt_clo_string_join"];
-                                                                                        false -> nil
+                                                                                        false -> xa_word_builtin_info(Name)
                                                                                     end
                                                                                 end
                                                                             end
@@ -1731,7 +1731,19 @@ xa_builtin_info_u(Name) ->
                                             true -> [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"];
                                             false -> case (Name =:= "uring-batch-pread-u8") of
                                                 true -> [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"];
-                                                false -> xa_builtin_info_u8(Name)
+                                                false -> case (Name =:= "uring-open") of
+                                                    true -> [1, "rt_b_uring_open", "rt_clo_uring_open"];
+                                                    false -> case (Name =:= "uring-close") of
+                                                        true -> [1, "rt_b_uring_close", "rt_clo_uring_close"];
+                                                        false -> case (Name =:= "uring-ring-pwrite-sync") of
+                                                            true -> [5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"];
+                                                            false -> case (Name =:= "uring-ring-pread-u8") of
+                                                                true -> [4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"];
+                                                                false -> xa_builtin_info_u8(Name)
+                                                            end
+                                                        end
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -3770,10 +3782,11 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 false -> 0
             end;
             false -> case (Argc =:= 2) of
-                true -> case al_truthy(xa_str_in(
-                    Hname,
-                    ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"]
-                )) of
+                true -> case (al_truthy(xa_word_pure2_p(Hname)) orelse
+                    al_truthy(xa_str_in(
+                        Hname,
+                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"]
+                    ))) of
                     true -> 1;
                     false -> 0
                 end;
@@ -18254,7 +18267,10 @@ xa_mod_chk_priv_loop_ex(Stk, Privmap, Ownmod, ChkTypesP) ->
                                                 );
                                                 false -> case (Hn =:= "__xa_setq") of
                                                     true -> xa_mod_chk_priv_loop_ex([al_car(Args) | al_cons(al_nth(1, Args), Rem)], Privmap, Ownmod, ChkTypesP);
-                                                    false -> xa_mod_chk_priv_loop_ex(al_cons(Hd, xa_rev_prepend_safe(Args, Rem)), Privmap, Ownmod, ChkTypesP)
+                                                    false -> case (Hn =:= "__xa_uniq") of
+                                                        true -> xa_mod_chk_priv_uniq(Args, Rem, Privmap, Ownmod, ChkTypesP);
+                                                        false -> xa_mod_chk_priv_loop_ex(al_cons(Hd, xa_rev_prepend_safe(Args, Rem)), Privmap, Ownmod, ChkTypesP)
+                                                    end
                                                 end
                                             end
                                         end
@@ -18418,7 +18434,7 @@ xa_mod_own_of_def(Lowfn, Hassl, Privmap) ->
     case al_truthy(Hassl) of
         true -> xa_mod_priv_of_fn(Lowfn);
         false ->
-            Hit = case al_truthy(xa_tr_impl_helper_p(Lowfn)) of
+            Hit = case (al_truthy(xa_tr_impl_helper_p(Lowfn)) orelse al_truthy(xa_tr_bimpl_name_p(Lowfn))) of
                 true -> xa_avl_get(("__xat_own:" ++ Lowfn), Privmap);
                 false -> nil
             end,

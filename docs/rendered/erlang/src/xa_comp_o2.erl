@@ -2339,7 +2339,7 @@ xa_o2_sf_fx_op_p(Hn, Argc) ->
         false ->
             case (Argc =:= 2) of
                 true ->
-                    xa_str_in(Hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr");
+                    xa_str_in(Hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi");
                 false -> nil
             end
     end.
@@ -2351,7 +2351,11 @@ xa_o2_sf_small_int_bi_p(Hn, Argc) ->
         _ ->
             case (Argc =:= 2) of
                 true ->
-                    xa_str_in(Hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte");
+                    case xa_word_pure2_p(Hn) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            xa_str_in(Hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")
+                    end;
                 false -> nil
             end
     end.
@@ -2755,7 +2759,8 @@ xa_o2_tf_fx_op_p(Hn, Argc) ->
                         "fxor",
                         "fxxor",
                         "fxshl",
-                        "fxshr"
+                        "fxshr",
+                        "fxmulhi"
                     );
                 false -> nil
             end
@@ -3335,42 +3340,46 @@ xa_o2_cse_bi2_p(Hn, Args, Rtenv, Mset, Ctxinfo) ->
                 _ ->
                     xa_o2_cse_boxed_struct_or_adt_p(T0_1, al_nth(3, Ctxinfo))
             end;
-            false -> xa_str_in(
-                Hn,
-                "char-code-at",
-                "byte",
-                "i32-vec-ref",
-                "u8-vec-ref",
-                "map-get",
-                "get",
-                "map-has",
-                "has",
-                "fx+",
-                "fx-",
-                "fx*",
-                "fx/",
-                "fxmod",
-                "fx<",
-                "fx>",
-                "fx<=",
-                "fx>=",
-                "fx=",
-                "fxand",
-                "fxor",
-                "fxxor",
-                "fxshl",
-                "fxshr",
-                "eq",
-                "equal",
-                "<",
-                ">",
-                "<=",
-                ">=",
-                "=",
-                "bytes-skip-ws",
-                "bytes-scan-atom",
-                "bytes-u32-at"
-            )
+            false -> case xa_word_pure2_p(Hn) of
+                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                _ ->
+                    xa_str_in(
+                        Hn,
+                        "char-code-at",
+                        "byte",
+                        "i32-vec-ref",
+                        "u8-vec-ref",
+                        "map-get",
+                        "get",
+                        "map-has",
+                        "has",
+                        "fx+",
+                        "fx-",
+                        "fx*",
+                        "fx/",
+                        "fxmod",
+                        "fx<",
+                        "fx>",
+                        "fx<=",
+                        "fx>=",
+                        "fx=",
+                        "fxand",
+                        "fxor",
+                        "fxxor",
+                        "fxshl",
+                        "fxshr",
+                        "eq",
+                        "equal",
+                        "<",
+                        ">",
+                        "<=",
+                        ">=",
+                        "=",
+                        "bytes-skip-ws",
+                        "bytes-scan-atom",
+                        "bytes-u32-at"
+                    )
+            end
         end
     end.
 

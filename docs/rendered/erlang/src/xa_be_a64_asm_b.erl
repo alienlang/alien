@@ -4287,6 +4287,7 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
                                     end;
                                     116 -> ((N =:= 15) andalso (Lbl =:= "rt_tcp_conn_cnt"));
                                     117 -> case N of
+                                        12 -> (Lbl =:= "rt_uring_tab");
                                         13 -> (Lbl =:= "rt_ux_fd_lock");
                                         14 -> (Lbl =:= "rt_unix_fd_tab");
                                         16 -> (Lbl =:= "rt_user_cli_list");

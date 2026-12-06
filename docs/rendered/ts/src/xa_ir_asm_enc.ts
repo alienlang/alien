@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 228 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1968,6 +1968,15 @@ export function xaEncMovdquXripRaw(xmm: unknown, lbl: unknown, vaddr: unknown, l
   return xaEncMovdquXripDst(xmm, lbl, xaLookupLabel(lbl, lbls), vaddr, acc);
 }
 
+/** Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15). */
+export function xaEncMovdquXripExt(xmm: unknown, acc: unknown): unknown {
+  const x = xaChkReg16(xmm, "movdqu-xrip");
+  const hi = xaRegHi(x);
+  const mrm = xaModrm(0n, xaRegLo(x), 5n);
+  const pfx = ((hi === 1n) ? xaPk5(243n, 68n, 15n, 111n, mrm) : xaPk4(243n, 15n, 111n, mrm));
+  return cons(xaPkU32(0n), cons(pfx, acc));
+}
+
 /** Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs. */
 export function xaEncMovriRaw(dst: unknown, imm: unknown, acc: unknown): unknown {
   const hi = xaRegHi(dst);
@@ -3742,7 +3751,10 @@ function xaRtBssBufferP(lbl: unknown): unknown {
                     al_equal(lbl, "rt_proc_tab") ||
                     (
                       al_equal(lbl, "rt_mmap_tab") ||
-                      (al_equal(lbl, "rt_pal_futex_table") || al_equal(lbl, "rt_lib_init_errbuf"))
+                      (
+                        al_equal(lbl, "rt_uring_tab") ||
+                        (al_equal(lbl, "rt_pal_futex_table") || al_equal(lbl, "rt_lib_init_errbuf"))
+                      )
                     )
                   )
                 )
@@ -4453,7 +4465,7 @@ export function xaInstSizeOpts(ins: unknown, pos: unknown, tcR15P: unknown): unk
       return 7n;
     } else if ((op === 150n)) {
       return 11n;
-    } else if ((op === 180n)) {
+    } else if ((op === 182n)) {
       return 8n;
     } else {
       return xaInstSize(ins, pos);
@@ -4476,7 +4488,7 @@ export function xaEncInstRawOpts(ins: unknown, vaddr: unknown, lbls: unknown, ac
     return xaEncR15opRaw(137n, nth(2n, ins), nth(1n, ins), acc);
   } else if ((al_truthy(tcR15P) && (op === 150n))) {
     return xaEncMovR15i64Raw(nth(1n, ins), nth(2n, ins), acc);
-  } else if ((al_truthy(win64P) && (op === 180n))) {
+  } else if ((al_truthy(win64P) && (op === 182n))) {
     return cons(xaPkU32(xaChkI32(nth(1n, ins), "win64-probe")), cons(xaPk4(72n, 133n, 164n, 36n), acc));
   } else {
     return xaEncInstRaw(ins, vaddr, lbls, acc);
@@ -4912,7 +4924,7 @@ export function xaObjX64CollectUnwind(insts: unknown, pos: unknown, tcR15P: unkn
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons(xaObjX64UnwPushOp(nth(1n, ins), rel), ops), nk, acc);
         } else if ((op === 20n)) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, 8n], ops), nk, acc);
-        } else if ((op === 180n)) {
+        } else if ((op === 182n)) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), pro, ops, nk, acc);
         } else if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5n, 0n], ops), 0n, acc);
@@ -4939,16 +4951,16 @@ export function xaObjX64CollectUnwind(insts: unknown, pos: unknown, tcR15P: unkn
   }
 }
 
-/** Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
+/** Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
 export function xaObjX64Win64Probes(k: unknown, n: unknown, acc: unknown): unknown {
   if ((k > n)) {
     if (((n & 4095n) === 0n)) {
       return acc;
     } else {
-      return cons([180n, al_wrap((0n - n))], acc);
+      return cons([182n, al_wrap((0n - n))], acc);
     }
   } else {
-    return xaObjX64Win64Probes(al_wrap((k + 4096n)), n, cons([180n, al_wrap((0n - k))], acc));
+    return xaObjX64Win64Probes(al_wrap((k + 4096n)), n, cons([182n, al_wrap((0n - k))], acc));
   }
 }
 

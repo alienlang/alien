@@ -1817,6 +1817,10 @@
     (("rt_b_strbuf_push_slice" "rt_fbip_strbuf_push_slice") (cons 4 strbuf-push-slice!))
     (("rt_b_strbuf_push_backref" "rt_fbip_strbuf_push_backref") (cons 3 strbuf-push-backref!))
     (("rt_b_strbuf_push_i64" "rt_fbip_strbuf_push_i64") (cons 2 strbuf-push-i64!))
+    (("rt_b_strbuf_push_u16" "rt_fbip_strbuf_push_u16") (cons 2 strbuf-push-u16!))
+    (("rt_b_strbuf_push_u32" "rt_fbip_strbuf_push_u32") (cons 2 strbuf-push-u32!))
+    (("rt_b_strbuf_push_u56" "rt_fbip_strbuf_push_u56") (cons 2 strbuf-push-u56!))
+    (("rt_b_strbuf_push_u64" "rt_fbip_strbuf_push_u64") (cons 2 strbuf-push-u64!))
     (("rt_b_strbuf_clear" "rt_fbip_strbuf_clear") (cons 1 strbuf-clear!))
     (else nil)))
 
@@ -1913,12 +1917,17 @@
     (("bytes-u64" "rt_b_bytes_u64") '("rt_b_bytes_u64" 1 u64))
     (("bytes-concat" "rt_b_bytes_concat") '("rt_b_bytes_concat" 1 concat))
     (("bytes-u32-at" "rt_b_bytes_u32_at") '("rt_b_bytes_u32_at" 2 u32-at 4))
+    (("bytes-u16-at" "rt_b_bytes_u16_at") '("rt_b_bytes_u16_at" 2 u16-at 2))
+    (("bytes-u56-at" "rt_b_bytes_u56_at") '("rt_b_bytes_u56_at" 2 u56-at 7))
+    (("bytes-u16be-at" "rt_b_bytes_u16be_at") '("rt_b_bytes_u16be_at" 2 u16be-at 2))
+    (("bytes-u32be-at" "rt_b_bytes_u32be_at") '("rt_b_bytes_u32be_at" 2 u32be-at 4))
     (("bytes-u64-at" "rt_b_bytes_u64_at") '("rt_b_bytes_u64_at" 2 u64-at 8))
     (("bytes-i64-at" "rt_b_bytes_i64_at") '("rt_b_bytes_i64_at" 2 i64-at 8))
     (("bytes-patch-u32" "rt_b_bytes_patch_u32") '("rt_b_bytes_patch_u32" 3 patch 4))
     (("bytes-skip-ws" "rt_b_bytes_skip_ws") '("rt_b_bytes_skip_ws" 2 ws))
     (("bytes-scan-atom" "rt_b_bytes_scan_atom") '("rt_b_bytes_scan_atom" 2 atom))
     (("bytes-find-byte" "rt_b_bytes_find_byte") '("rt_b_bytes_find_byte" 3 find))
+    (("bytes-find-non-ascii" "rt_b_bytes_find_non_ascii") '("rt_b_bytes_find_non_ascii" 2 non-ascii))
     (("bytes-find-byte-in" "rt_b_bytes_find_byte_in") '("rt_b_bytes_find_byte_in" 4 find-in))
     (("bytes-find-json-special" "rt_b_bytes_find_json_special") '("rt_b_bytes_find_json_special" 3 special))
     (("bytes-skip-json-ws" "rt_b_bytes_skip_json_ws") '("rt_b_bytes_skip_json_ws" 3 json-ws))
@@ -1951,6 +1960,10 @@
        (values nil (list 'trap "bounds" "Index out of bounds")))
       ((eq op 'ws) (values t (list (bytes-skip-ws text i))))
       ((eq op 'atom) (values t (list (bytes-scan-atom text i))))
+      ((eq op 'non-ascii)
+       (if (or (< i 0) (> i (len text)))
+         (values nil (list 'trap "bounds" "Index out of bounds"))
+         (values t (list (bytes-find-non-ascii text i)))))
       ((eq op 'patch)
        (bind (ok-value n) (xaire-deref-mem (cadr args) dgen mem)
          (cond
@@ -1980,6 +1993,10 @@
        (let ((n (case op
                   (u32-at (bytes-u32-at text i))
                   (u64-at (bytes-u64-at text i))
+                  (u16-at (bytes-u16-at text i))
+                  (u56-at (bytes-u56-at text i))
+                  (u16be-at (bytes-u16be-at text i))
+                  (u32be-at (bytes-u32be-at text i))
                   (else (bytes-i64-at text i)))))
          (values t (list (if (xaire-fixnum-p n) n (xaire-wrap-arena n astk)))))))))
 
@@ -2643,6 +2660,7 @@
                                  ((equal op "fxor") (fxor a b))
                                  ((equal op "fxxor") (fxxor a b))
                                  ((equal op "fxshl") (fxshl a b))
+                                 ((equal op "fxmulhi") (fxmulhi a b))
                                  (t (fxshr a b)))))))))))))
 
 ;; Maps each fixnum runtime entry point to its source-level builtin name.
@@ -2663,6 +2681,7 @@
     ((equal rname "rt_b_fxxor") "fxxor")
     ((equal rname "rt_b_fxshl") "fxshl")
     ((equal rname "rt_b_fxshr") "fxshr")
+    ((equal rname "rt_b_fxmulhi") "fxmulhi")
     (t nil)))
 
 ;; Extracts the element count of a host vec, AIR-H struct, or tag-5 heap vec/raw-struct href, returning `nil` otherwise.

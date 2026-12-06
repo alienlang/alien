@@ -9,12 +9,15 @@
 (def- m4-sq ((parent pid) (i i64)) !actors
   (send parent (fx* i i)))
 
-;; Spawn fanout children i..n-1.
+;; Spawn fanout children i..n-1 (alternating top-level functions and heap-capturing closures to cover capture pooling).
 (def- m4-spawn-sq ((me pid) (i i64) (n i64)) -> i64 !actors
   (if (fx>= i n)
     n
     (progn
-      (spawn m4-sq (list me i))
+      (if (fx= (fxand i 1) 0)
+        (let ((p (cons i i)))
+          (spawn (lambda () (send me (fx* (car p) (cdr p)))) nil))
+        (spawn m4-sq (list me i)))
       (m4-spawn-sq me (fx+ i 1) n))))
 
 ;; Sum n integer replies (-1 on a 10 s timeout).

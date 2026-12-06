@@ -60,7 +60,8 @@
              (v (get-or m k "")))
         (map-to-pairs m (cdr ks) (cons (cons k v) acc)))))
 
-  ;; Convert an H2ReqMap into a normalized WebReq for unified routing across H1 and H2.
+  ;; Convert an H2ReqMap into a normalized WebReq for unified routing across H1 and H2. A query-free path is
+  ;; shared without slicing and an empty header map skips the sorted map-keys pass.
   (def- h2-to-webreq ((hreq h2/H2ReqMap) (peer-cert str)) -> wt/WebReq
     (let* ((raw-path (h2/acr-h2-req-path hreq))
            (qpos (bytes-find-byte raw-path 0 63))
@@ -68,11 +69,37 @@
            (raw-q (if (fx< qpos 0) "" (sub raw-path (fx+ qpos 1) (len raw-path))))
            (body (h2/acr-h2-req-body hreq))
            (hm (h2/acr-h2-req-headers hreq))
-           (hlist (map-to-pairs hm (map-keys hm) nil)))
+           (hlist (if (fx= (len hm) 0) nil (map-to-pairs hm (map-keys hm) nil))))
       (wt/make-webreq (wt/ProtoH2) (h2/acr-h2-req-method hreq) path raw-q
         (h2/acr-h2-req-authority hreq) hlist #()
         (if (fx= (len body) 0) (wt/ReqEmpty) (wt/ReqBytes body))
         "" peer-cert 0 "")))
+
+  ;; True iff s[i..n) holds an ASCII uppercase byte.
+  (def- has-upper-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) t)
+      (t (has-upper-p s (fx+ i 1) n))))
+
+  ;; Lowercase a header name, sharing the original string when it is already lowercase (the common case for
+  ;; wt/resp-* builders) so the H2 conversion allocates no per-header copy.
+  (def- hdr-lower ((s str)) -> str
+    (if (has-upper-p s 0 (len s)) (string-downcase s) s))
+
+  ;; Hop-by-hop and transport-owned names never forwarded on H2 (RFC 9113 8.2.2), plus Content-Length and
+  ;; nosniff, which the transport sets itself. Dispatches on length so most names cost one integer compare.
+  (def- h2-strip-hdr-p ((lk str)) -> bool
+    (let ((n (len lk)))
+      (cond
+        ((fx= n 2) (equal lk "te"))
+        ((fx= n 7) (equal lk "upgrade"))
+        ((fx= n 10) (or (equal lk "connection") (equal lk "keep-alive")))
+        ((fx= n 14) (equal lk "content-length"))
+        ((fx= n 16) (equal lk "proxy-connection"))
+        ((fx= n 17) (equal lk "transfer-encoding"))
+        ((fx= n 22) (equal lk "x-content-type-options"))
+        (t nil))))
 
   ;; Convert response header pairs into a lowercase H2 map: strips forbidden headers, comma-joins Vary,
   ;; and fails closed if >1 Set-Cookie is present (acr_h2 H2RespMap is map-keyed and cannot carry multiple Set-Cookie).
@@ -80,12 +107,10 @@
     (if (null hs)
       (res/Ok acc)
       (let* ((kv (car hs))
-             (lk (string-downcase (car kv)))
+             (lk (hdr-lower (car kv)))
              (v (cdr kv)))
         (cond
-          ((or (equal lk "connection") (equal lk "transfer-encoding") (equal lk "keep-alive")
-               (equal lk "upgrade") (equal lk "te") (equal lk "proxy-connection")
-               (equal lk "content-length") (equal lk "x-content-type-options"))
+          ((h2-strip-hdr-p lk)
            (pairs-to-h2-map (cdr hs) acc sc-cnt))
           ((equal lk "set-cookie")
            (if (fx>= sc-cnt 1)
@@ -96,38 +121,44 @@
              (pairs-to-h2-map (cdr hs) (put acc "vary" (if (null prev) v (cat prev ", " v))) sc-cnt)))
           (t (pairs-to-h2-map (cdr hs) (put acc lk v) sc-cnt))))))
 
-  ;; Convert a validated WebResp into an H2RespMap: enforces TRACE -> 405, safe HTML sink, canonical nosniff,
-  ;; bodyless suppression, explicit 501 for RespAssetId, multi-Set-Cookie fail-closed, wall clock, & CSP nonce.
+  ;; Fail-closed plain-text H2 response carrying the canonical nosniff header.
+  (def- h2-plain-resp ((st i64) (msg str)) -> h2/H2RespMap
+    (h2/acr-h2-response st (map "content-type" "text/plain" "x-content-type-options" "nosniff") msg))
+
+  ;; Response body bytes for H2, empty for HEAD and bodyless statuses (RespAssetId never reaches here).
+  (def- h2-body-bytes ((resp wt/WebResp) (no-body bool)) -> str
+    (if no-body
+      ""
+      (match (wt/webresp-body resp)
+        ((wt/RespEmpty) "")
+        ((wt/RespBytes b) b)
+        ((wt/RespHtml doc) (html/safehtml-bytes doc))
+        ((wt/RespAssetId _) ""))))
+
+  ;; Convert a handler WebResp into an H2RespMap: explicit 501 for RespAssetId, 500 for a non-final status, unsafe
+  ;; HTML sink, header injection or multiple Set-Cookie, canonical nosniff, and bodyless suppression.
+  (def- webresp-to-h2 ((meth str) (resp wt/WebResp)) -> h2/H2RespMap
+    (match (wt/webresp-body resp)
+      ((wt/RespAssetId _) (h2-plain-resp 501 "Not Implemented: static asset streaming over TLS/H2"))
+      (_
+       (match (wt/validate-resp-headers resp)
+         ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+         ((res/Ok _)
+          (match (pairs-to-h2-map (wt/webresp-headers resp) (map "x-content-type-options" "nosniff") 0)
+            ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+            ((res/Ok hm0)
+             (let ((st (wt/webresp-status resp)))
+               (h2/acr-h2-response st hm0
+                 (h2-body-bytes resp (or (equal meth "HEAD") (wt/resp-status-bodyless-p st))))))))))))
+
+  ;; Route one H2 request: TRACE -> 405 before the handler runs; otherwise the handler sees a fresh ReqEnv
+  ;; (wall clock and its own 128-bit CSP nonce) and its response passes the webresp-to-h2 checks.
   (def- (dispatch-h2-req !e) ((hreq h2/H2ReqMap) (peer-cert str) (wall-off-s i64)
                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> h2/H2RespMap (!io !fs-ro !e)
     (let ((meth (h2/acr-h2-req-method hreq)))
       (if (equal meth "TRACE")
         (h2/acr-h2-response 405 (map "allow" "GET, HEAD, OPTIONS" "x-content-type-options" "nosniff") "Method Not Allowed")
-        (let* ((req (h2-to-webreq hreq peer-cert))
-               (resp (funcall handler req (tls-req-env wall-off-s))))
-          (match (wt/webresp-body resp)
-            ((wt/RespAssetId _)
-             (h2/acr-h2-response 501 (map "content-type" "text/plain" "x-content-type-options" "nosniff")
-               "Not Implemented: static asset streaming over TLS/H2"))
-            (_
-             (match (wt/validate-resp-headers resp)
-               ((res/Err _)
-                (h2/acr-h2-response 500 (map "content-type" "text/plain" "x-content-type-options" "nosniff") "Internal Server Error"))
-               ((res/Ok _)
-                (match (pairs-to-h2-map (wt/webresp-headers resp) (map "x-content-type-options" "nosniff") 0)
-                  ((res/Err _)
-                   (h2/acr-h2-response 500 (map "content-type" "text/plain" "x-content-type-options" "nosniff") "Internal Server Error"))
-                  ((res/Ok hm0)
-                   (let* ((st (wt/webresp-status resp))
-                          (no-body (or (equal meth "HEAD") (wt/resp-status-bodyless-p st)))
-                          (body (if no-body
-                                  ""
-                                  (match (wt/webresp-body resp)
-                                    ((wt/RespEmpty) "")
-                                    ((wt/RespBytes b) b)
-                                    ((wt/RespHtml doc) (html/safehtml-bytes doc))
-                                    ((wt/RespAssetId _) "")))))
-                     (h2/acr-h2-response st hm0 body))))))))))))
+        (webresp-to-h2 meth (funcall handler (h2-to-webreq hreq peer-cert) (tls-req-env wall-off-s))))))
 
   ;; Incremental O(N) TLS header reader: scans only 3-byte overlap tail + new chunk, concatenating ONCE on delimiter.
   (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))

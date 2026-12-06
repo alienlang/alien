@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 14 structs | 56 effectful]
+// [Alien pure view (rust) | 115 fns, 14 structs | 56 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -17,7 +17,10 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_raft {
-    // export: raftcommand, raftlogentry, raftnodestate, raftcluster, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+    // export: raftcommand, raftlogentry, raftnodestate, raftcluster, raftrole, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-role-of, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+
+    /// Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof.
+    pub type RaftRole = Symbol /* 'follower | 'candidate | 'leader */;
 
     /// Fixed-shape command tuple storing tag, key, expected/current value, and replacement value.
     pub type RaftCommand = (Symbol, String, String, String);
@@ -38,7 +41,7 @@ pub mod acr_raft {
     pub struct RaftNodeState {
         pub id: i64,
         pub term: i64,
-        pub role: Symbol,
+        pub role: RaftRole,
         pub voted_for: Option<i64>,
         pub log: HashMap<i64, RaftLogEntry>,
         pub last_index: i64,
@@ -54,7 +57,7 @@ pub mod acr_raft {
         pub alive: bool,
     }
 
-    pub fn make_raftnodestate(id: i64, term: i64, role: Symbol, voted_for: Option<i64>, log: HashMap<i64, RaftLogEntry>, last_index: i64, last_term: i64, commit_index: i64, last_applied: i64, snapshot_index: i64, snapshot_term: i64, snapshot_kv: HashMap<String, String>, kv: HashMap<String, String>, next_index: HashMap<i64, i64>, match_index: HashMap<i64, i64>, alive: bool) -> RaftNodeState {
+    pub fn make_raftnodestate(id: i64, term: i64, role: RaftRole, voted_for: Option<i64>, log: HashMap<i64, RaftLogEntry>, last_index: i64, last_term: i64, commit_index: i64, last_applied: i64, snapshot_index: i64, snapshot_term: i64, snapshot_kv: HashMap<String, String>, kv: HashMap<String, String>, next_index: HashMap<i64, i64>, match_index: HashMap<i64, i64>, alive: bool) -> RaftNodeState {
         RaftNodeState { id, term, role, voted_for, log, last_index, last_term, commit_index, last_applied, snapshot_index, snapshot_term, snapshot_kv, kv, next_index, match_index, alive }
     }
 
@@ -118,7 +121,7 @@ pub mod acr_raft {
     pub enum RaftRouterMsg {
         RouterAttach(HashMap<i64, Pid<RaftNodeMsg>>),
         RouterRpc(i64, i64, RaftRpc),
-        RouterRole(i64, i64, Symbol),
+        RouterRole(i64, i64, RaftRole),
         RouterNewRef(Pid<RaftReplyMsg>),
         RouterClient(Pid<RaftReplyMsg>, i64, i64, RaftClientReq),
         RouterInspect(Pid<RaftReplyMsg>, i64, i64),
@@ -192,7 +195,7 @@ pub mod acr_raft {
         pub groups: HashMap<i64, i64>,
         pub alive: HashMap<i64, bool>,
         pub terms: HashMap<i64, i64>,
-        pub roles: HashMap<i64, Symbol>,
+        pub roles: HashMap<i64, RaftRole>,
         pub cached_leader: i64,
         pub next_ref: i64,
         pub drop_every: i64,
@@ -208,7 +211,7 @@ pub mod acr_raft {
         pub stat_reord: i64,
     }
 
-    pub fn make_raftrouterst(n: i64, nodes: HashMap<i64, Pid<RaftNodeMsg>>, groups: HashMap<i64, i64>, alive: HashMap<i64, bool>, terms: HashMap<i64, i64>, roles: HashMap<i64, Symbol>, cached_leader: i64, next_ref: i64, drop_every: i64, dup_every: i64, reorder_every: i64, counter: i64, held_from: i64, held_to: i64, held: Option<RaftRpc>, stat_fwd: i64, stat_drop: i64, stat_dup: i64, stat_reord: i64) -> RaftRouterSt {
+    pub fn make_raftrouterst(n: i64, nodes: HashMap<i64, Pid<RaftNodeMsg>>, groups: HashMap<i64, i64>, alive: HashMap<i64, bool>, terms: HashMap<i64, i64>, roles: HashMap<i64, RaftRole>, cached_leader: i64, next_ref: i64, drop_every: i64, dup_every: i64, reorder_every: i64, counter: i64, held_from: i64, held_to: i64, held: Option<RaftRpc>, stat_fwd: i64, stat_drop: i64, stat_dup: i64, stat_reord: i64) -> RaftRouterSt {
         RaftRouterSt { n, nodes, groups, alive, terms, roles, cached_leader, next_ref, drop_every, dup_every, reorder_every, counter, held_from, held_to, held, stat_fwd, stat_drop, stat_dup, stat_reord }
     }
 
@@ -391,8 +394,25 @@ pub mod acr_raft {
         }
     }
 
+    /// Narrow a caller-supplied role symbol into RaftRole (e.g. before make-raftnodestate), aborting on an
+    /// unknown role.
+    pub fn raft_role_of(role: Symbol) -> RaftRole {
+        let __xar_case_k = role;
+        if __xar_case_k == sym("follower") {
+            sym("follower")
+        } else if __xar_case_k == sym("candidate") {
+            sym("candidate")
+        } else if __xar_case_k == sym("leader") {
+            sym("leader")
+        } else {
+            panic!("{}", concat("raft: unknown role: ", role.to_string()));
+        }
+    }
+
     /// Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
-    pub fn raft_make_node(id: i64, term: i64, role: Symbol, voted_for: Option<i64>, entries: Vec<RaftLogEntry>, commit_index: i64, snap_idx: i64, snap_term: i64) -> RaftNodeState {
+    /// role stays a plain sym for existing callers and is narrowed (unknown roles abort) here.
+    pub fn raft_make_node(id: i64, term: i64, role0: Symbol, voted_for: Option<i64>, entries: Vec<RaftLogEntry>, commit_index: i64, snap_idx: i64, snap_term: i64) -> RaftNodeState {
+        let role = raft_role_of(role0);
         let last = list_last_entry(entries);
         let last_index = (if last.is_none() { snap_idx } else { raftlogentry_index(last) });
         let last_term = (if last.is_none() { snap_term } else { raftlogentry_term(last) });
@@ -1396,12 +1416,17 @@ pub mod acr_raft {
     fn node_tick(rt: RaftNodeRt) -> RaftNodeRt {
         let st = raftnodert_st(rt);
         let idle = al_wrap((raftnodert_idle(rt) + 1));
-        if al_eq(raftnodestate_role(st), sym("leader")) {
+        let __xar_case_k = raftnodestate_role(st);
+        if __xar_case_k == sym("leader") {
             leader_round(rt)
-        } else if (idle >= election_ticks(st, raftnodert_n(rt))) {
-            start_election(raftnodert_with_idle(rt, 0))
+        } else if __xar_case_k == sym("follower") || __xar_case_k == sym("candidate") {
+            if (idle >= election_ticks(st, raftnodert_n(rt))) {
+                start_election(raftnodert_with_idle(rt, 0))
+            } else {
+                raftnodert_with_idle(rt, idle)
+            }
         } else {
-            raftnodert_with_idle(rt, idle)
+            unreachable!("non-exhaustive case")
         }
     }
 

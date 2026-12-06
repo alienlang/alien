@@ -3166,6 +3166,33 @@ func xaAirRtCoreNumPart2() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_b_fxmulhi",
+			[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wa"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}},
+					[]any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wa"), alSym("wb")}, 7}, 0},
+					[]any{alSym("tailcall"), "rt_err_not_num_val"},
+				},
+				[]any{
+					alSym("ret"),
+					[]any{
+						alSym("fix-word"),
+						[]any{alSym("and"), []any{alSym("shl"), []any{alSym("mulh"), alSym("wa"), alSym("wb")}, 1}, -8},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_b_numberp",
 			[]any{[]any{alSym("x"), alSym("val")}},
 			alSym("->"),

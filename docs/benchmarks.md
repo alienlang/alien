@@ -241,6 +241,7 @@ Interleaved A/B harnesses compare two compiler builds on focused runtime routine
 | [`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln) | Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)) | `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
 | [`bench/hmac_bench_run.aln`](../bench/hmac_bench_run.aln) | SHA-256/HMAC-SHA256 on 64 MiB bulk data and 300,000 small messages ([`bench/hmac_bench.aln`](../bench/hmac_bench.aln)) | `bench/hmac_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
 | [`bench/map_key_prepare.aln`](../bench/map_key_prepare.aln) | One `map-keys` call over keys that share an `n`-node graph | compile it, then run `--call bench-deep --args '(8192)'` |
+| [`bench/word_bench_run.aln`](../bench/word_bench_run.aln) | One build, not two: a `bytes-u56-at` word scan, a `strbuf-push-u56!` word append and an `fxmulhi` multiply chain against their former idioms and a `gcc -O2` baseline ([`bench/word_bench.aln`](../bench/word_bench.aln), [`bench/word_bench.c`](../bench/word_bench.c)); kernel time only, checksums cross-checked | `PIN=4 bench/word_bench_run.aln [--reps N] [--compiler PATH]` |
 
 ---
 

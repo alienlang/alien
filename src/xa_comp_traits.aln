@@ -111,14 +111,23 @@
          nil
          (xa-tr-zdec-loop s (+ i 3) n (cat acc (bytes-byte (+ (* hi 16) lo)))))))))
 
-;; Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
-;; (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
-;; the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+;; Returns the trait-name start offset in an impl helper (`__xat_impl_` -> 11) or parameterized-impl template
+;; (`__xat_bimpl_` -> 12), or 0 for any other symbol name.
+(def xa-tr-helper-trait-off (nm)
+  (cond
+    ((and (> (len nm) 11) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 11) "__xat_impl_")) 11)
+    ((and (> (len nm) 12) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 12) "__xat_bimpl_")) 12)
+    (t 0)))
+
+;; Trait an impl helper `__xat_impl_<trait>_<type>_<method>` or parameterized-impl template
+;; `__xat_bimpl_<trait>_<ctor>_<method>` implements a method of, decoded from the first component (`mz2ford` -> `m/ord`),
+;; or nil for any other name. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
 (def xa-tr-helper-trait (nm)
-  (if (and (> (len nm) 11) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 11) "__xat_impl_"))
-    (let ((e (string-find nm "_" 11)))
-      (if (< e 12) nil (xa-tr-zdec-loop (sub nm 11 e) 0 (- e 11) "")))
-    nil))
+  (let ((off (xa-tr-helper-trait-off nm)))
+    (if (= off 0)
+      nil
+      (let ((e (string-find nm "_" off)))
+        (if (<= e off) nil (xa-tr-zdec-loop (sub nm off e) 0 (- e off) ""))))))
 
 ;; Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
 ;; it carries no module prefix.

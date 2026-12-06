@@ -3136,6 +3136,14 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(3, strbufPushBackrefBang)
 	case "rt_b_strbuf_push_i64", "rt_fbip_strbuf_push_i64":
 		return alCons(2, strbufPushI64Bang)
+	case "rt_b_strbuf_push_u16", "rt_fbip_strbuf_push_u16":
+		return alCons(2, strbufPushU16Bang)
+	case "rt_b_strbuf_push_u32", "rt_fbip_strbuf_push_u32":
+		return alCons(2, strbufPushU32Bang)
+	case "rt_b_strbuf_push_u56", "rt_fbip_strbuf_push_u56":
+		return alCons(2, strbufPushU56Bang)
+	case "rt_b_strbuf_push_u64", "rt_fbip_strbuf_push_u64":
+		return alCons(2, strbufPushU64Bang)
 	case "rt_b_strbuf_clear", "rt_fbip_strbuf_clear":
 		return alCons(1, strbufClearBang)
 	default:
@@ -3345,6 +3353,14 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_concat", 1, alSym("concat")}
 	case "bytes-u32-at", "rt_b_bytes_u32_at":
 		return []any{"rt_b_bytes_u32_at", 2, alSym("u32-at"), 4}
+	case "bytes-u16-at", "rt_b_bytes_u16_at":
+		return []any{"rt_b_bytes_u16_at", 2, alSym("u16-at"), 2}
+	case "bytes-u56-at", "rt_b_bytes_u56_at":
+		return []any{"rt_b_bytes_u56_at", 2, alSym("u56-at"), 7}
+	case "bytes-u16be-at", "rt_b_bytes_u16be_at":
+		return []any{"rt_b_bytes_u16be_at", 2, alSym("u16be-at"), 2}
+	case "bytes-u32be-at", "rt_b_bytes_u32be_at":
+		return []any{"rt_b_bytes_u32be_at", 2, alSym("u32be-at"), 4}
 	case "bytes-u64-at", "rt_b_bytes_u64_at":
 		return []any{"rt_b_bytes_u64_at", 2, alSym("u64-at"), 8}
 	case "bytes-i64-at", "rt_b_bytes_i64_at":
@@ -3357,6 +3373,8 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_scan_atom", 2, alSym("atom")}
 	case "bytes-find-byte", "rt_b_bytes_find_byte":
 		return []any{"rt_b_bytes_find_byte", 3, alSym("find")}
+	case "bytes-find-non-ascii", "rt_b_bytes_find_non_ascii":
+		return []any{"rt_b_bytes_find_non_ascii", 2, alSym("non-ascii")}
 	case "bytes-find-byte-in", "rt_b_bytes_find_byte_in":
 		return []any{"rt_b_bytes_find_byte_in", 4, alSym("find-in")}
 	case "bytes-find-json-special", "rt_b_bytes_find_json_special":
@@ -3402,6 +3420,12 @@ func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen X
 		return alValues(true, []any{bytesSkipWs(text, i)})
 	} else if alEq(op, alSym("atom")) {
 		return alValues(true, []any{bytesScanAtom(text, i)})
+	} else if alEq(op, alSym("non-ascii")) {
+		if ((i < 0) || (i > alLen(text))) {
+			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+		} else {
+			return alValues(true, []any{bytesFindNonAscii(text, i)})
+		}
 	} else if alEq(op, alSym("patch")) {
 		okValue, n := xaireDerefMem(alHead(alTail(args)), dgen, mem)
 		if (okValue == nil) {
@@ -3448,6 +3472,14 @@ func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen X
 				return bytesU32At(text, i)
 			case alSym("u64-at"):
 				return bytesU64At(text, i)
+			case alSym("u16-at"):
+				return bytesU16At(text, i)
+			case alSym("u56-at"):
+				return bytesU56At(text, i)
+			case alSym("u16be-at"):
+				return bytesU16beAt(text, i)
+			case alSym("u32be-at"):
+				return bytesU32beAt(text, i)
 			default:
 				return bytesI64At(text, i)
 			}
@@ -4595,6 +4627,8 @@ func xaireRtFx(op string, vals XaaeAnyList, dgen XaaeGenSet) (any, any) {
 							return (a ^ b)
 						} else if alEqual(op, "fxshl") {
 							return alWrap(alShl(a, b))
+						} else if alEqual(op, "fxmulhi") {
+							return fxmulhi(a, b)
 						} else {
 							return alShr(a, b)
 						}
@@ -4637,6 +4671,8 @@ func xaireRtFxName(rname string) any {
 		return "fxshl"
 	} else if alEqual(rname, "rt_b_fxshr") {
 		return "fxshr"
+	} else if alEqual(rname, "rt_b_fxmulhi") {
+		return "fxmulhi"
 	} else {
 		return nil
 	}

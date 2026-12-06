@@ -8261,7 +8261,7 @@ function xavAirNegGroup37() {
   ];
 }
 
-/** Negative suite group 38, suite entries 675-684 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order. */
+/** Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order. */
 // local
 /** @returns {readonly unknown[]} */
 function xavAirNegGroup38() {
@@ -8439,6 +8439,42 @@ function xavAirNegGroup38() {
       [0n, ".Ldat_o2r37_672"],
       [47n, 99999n],
       [0n, 30n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r16-strbuf-writable-raw-root",
+      "xfn_r16w_673",
+      1n,
+      true,
+      [0n, "xfn_r16w_673"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [12n, 4n, 8n],
+      [142n, 5n, -16n, 7n],
+      [9n, "rt_w1d_strbuf_writable"],
+      [3n, 5n, -16n, 0n],
+      [9n, "rt_b_cons"],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r16-in-nursery-raw-root",
+      "xfn_r16w_674",
+      1n,
+      true,
+      [0n, "xfn_r16w_674"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [12n, 4n, 8n],
+      [142n, 5n, -16n, 7n],
+      [9n, "rt_w1d_in_nursery"],
+      [3n, 5n, -16n, 0n],
+      [9n, "rt_b_cons"],
       [1n, 4n, 5n],
       [19n, 5n],
       [21n]

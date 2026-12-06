@@ -1825,6 +1825,13 @@
          (pk (xa-pk3-u32 rex opc mrm 0)))
     (xa-xao-text-loop rem (+ pos 7) tbl (cons pk chs) defs (cons (cons (+ pos 3) lbl) rels))))
 
+;; Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
+(def xa-xao-text-movdqu-xrip (xmm lbl pos rem tbl chs defs rels)
+  (let ((sz (if (fx= (xa-reg-hi (xa-chk-reg16 xmm "movdqu-xrip")) 1) 9 8)))
+    (if (not (xa-sb-has-p lbl tbl))
+      (xa-xao-text-loop rem (+ pos sz) tbl (xa-enc-movdqu-xrip-ext xmm chs) defs (cons (cons (+ pos (- sz 4)) lbl) rels))
+      (xa-xao-text-loop rem (+ pos sz) tbl (xa-enc-movdqu-xrip-raw xmm lbl pos tbl chs) defs rels))))
+
 ;; Assemble relaxed code IR into an XAO `.text` chunk list, recording local symbol definitions and external 32-bit relocations.
 (def xa-xao-text-loop (insts pos tbl chs defs rels)
   (if (null insts)
@@ -1846,6 +1853,7 @@
          (xa-xao-text-ripop 139 (nth 1 ins) (nth 2 ins) pos rem tbl chs defs rels))
         ((equal op 17)
          (xa-xao-text-ripop 137 (nth 2 ins) (nth 1 ins) pos rem tbl chs defs rels))
+        ((equal op 180) (xa-xao-text-movdqu-xrip (nth 1 ins) (nth 2 ins) pos rem tbl chs defs rels))
         (t
          (let* ((sz (xa-inst-size ins pos))
                 (nchs (xa-enc-inst-raw ins pos tbl chs)))
@@ -10188,7 +10196,7 @@
       (zero-bytes 32768)
       (label "rt_shm_tab")
       (zero-bytes 2048)
-      (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208)
+      (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
       (align8)
       (label "m4b_shani_shuf")
       (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
@@ -12365,12 +12373,13 @@
 ;;; `| 4` for a static string address). Every compiled instruction that touches its `xq_*` slot first calls
 ;;; `xa_qs_chk`, which on first use relocates the image, patches the atoms from the frozen symbol, bignum, f64 and
 ;;; string sources, stores the tagged root in the slot and publishes the descriptor flag under a per-quote spin lock.
-;;; The fix allocates nothing and preserves the flags and every register, so the patched site needs no safepoint.
-;;; Images lie outside every heap like the retired init prefix, and each quote keeps one identity for the process.
+;;; The fix allocates nothing and preserves flags/registers; images live outside the heap with fixed identity.
 
-;; Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
-;; image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
-(def xa-qs-min-cells () 1024)
+;; Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
+(def xa-qs-min-cells () 128)
+
+;; Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
+(def xa-qs-prefault-p (imgs n) (if (null imgs) (fx>= n 65536) (xa-qs-prefault-p (cdr imgs) (fx+ n (nth 2 (car imgs))))))
 
 ;; True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
 (def xa-qs-marker-p (hd)
@@ -12746,7 +12755,7 @@
              (st1 (at ir 1))
              (epr (xa-cmod-intern-str "ALIEN_NO_PREFAULT=" (at st1 0)))
              (qmod1 (cdr epr))
-             (pre-ir (xa-qs-prefault-ir (xa-obj-sym "xstr_" (car epr) qmod1)))
+             (pre-ir (if (xa-qs-prefault-p (at ir 0) 0) (xa-qs-prefault-ir (xa-obj-sym "xstr_" (car epr) qmod1)) nil))
              (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) sq nil))
              (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir))
              (sst2 (xa-stream-add-ir (xa-qs-routines-ir) 4194304 (cdr ipr))))
@@ -12891,7 +12900,7 @@
                  (mov-ri 0 231)
                  (syscall))
                a0))
-         (a2 (if (null (xa-sb-has-p "rt_w2s_jit_cli_exec" rt-names))
+         (a2 (if (not (or (xa-sb-has-p "rt_w2s_jit_cli_exec" rt-names) (xa-sb-has-p "rt_aot_jit_cli_exec" rt-names)))
                (xa-asm a1
                  (label "rt_w2s_jit_cli_exec")
                  (mov-ri 7 1)
@@ -12903,7 +12912,7 @@
                  (label "rt_w2s_jit_cli_cleanup")
                  (ret))
                a2)))
-    (reverse a3)))
+    (reverse (xa-air-m4b-standalone-jit-stubs (xa-air-rt-standalone-jit-alts) rt-names a3))))
 
 ;; Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
 (def xa-air-m4b-jit-err-i64-stubs (i acc)
@@ -13496,32 +13505,32 @@
 ;; With a complete index (every shard has its link line and every reached routine a record) a non-sandbox compile
 ;; selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
 (def xa-air-m4b-select-rt-raw-indexed (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index)
-  (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index nil))
+  (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index nil (not (xa-cmod-o2-p cmod0b))))
 
-;; `xa-air-m4b-select-rt-raw-indexed` handing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil)
-;; to the template-only selection.
-(def xa-air-m4b-select-rt-raw-prep (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep)
+;; Select the runtime using the fused wave's preparation `prep` when available.
+(def xa-air-m4b-select-rt-raw-prep (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep compact-p)
   (if uses-jit-p
     (if (xa-air-m4b-tmpl-have-p)
       (xa-comp-rt-full-fast)
       (xa-air-rt-full-raw-and-lbl-map))
-    (let* ((er0 (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil))
+    (let* ((link-mode (if compact-p 'compact t))
+           (er0 (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil))
            (extra-roots (if has-quos-p
                           (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
                           er0))
            (roots (if (xa-air-m4b-main-export-p cmod0b)
                     extra-roots
-                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 extra-roots)))
+                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 extra-roots compact-p)))
            (fast (if (or (null index) (xa-cmod-sandbox-p cmod0b))
                    nil
-                   (xa-air-m4b-select-rt-tmpl index u-refs roots bclo-tbl prep))))
+                   (xa-air-m4b-select-rt-tmpl index u-refs roots bclo-tbl prep compact-p))))
       (if (not (null fast))
         fast
-        (let* ((r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots t index))
+        (let* ((r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots link-mode index))
                (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
           (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
                    (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
-            (let ((r2 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) t
+            (let ((r2 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) link-mode
                         index)))
               (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
             (xa-append-fast r1 (list nm1))))))))
@@ -13534,21 +13543,21 @@
 ;; its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
 ;; wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
 ;; holds (per-record-closure-lists) for the closure merge.
-(def xa-air-m4b-select-rt-tmpl (index u-refs roots bclo-tbl prep)
-  (let ((li (xa-air-m4b-tmpl-link-info index 0 nil (map))))
+(def xa-air-m4b-select-rt-tmpl (index u-refs roots bclo-tbl prep compact-p)
+  (let ((li (xa-air-m4b-tmpl-standalone-link-info index compact-p)))
     (if (null li)
       nil
       (let* ((rnames (car li))
-             (recs (at index 3))
+             (recs (nth 2 li))
              (wl0 (xa-air-m4b-tmpl-err-roots rnames
                     (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend roots u-refs))))
              ;; The wave's preparation already closed the roots every static ELF keeps; walking on from that closed
              ;; set reaches exactly the closure of all the roots.
-             (v0 (xa-air-m4b-tmpl-reach wl0 (if (or (null prep) (null (at prep 4))) (map) (at prep 4)) recs (cdr li)
+             (v0 (xa-air-m4b-tmpl-reach wl0 (if (or (null prep) (null (at prep 4)) (not (eq compact-p (at prep 7)))) (map) (at prep 4)) recs (cadr li)
                    bclo-tbl index))
              (v1 (if (and (not (null v0)) (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" v0)
                           (not (xa-sb-has-p "rt_sandbox_worker_main" v0)))
-                   (xa-air-m4b-tmpl-reach (list "rt_sandbox_worker_main") v0 recs (cdr li) bclo-tbl index)
+                   (xa-air-m4b-tmpl-reach (list "rt_sandbox_worker_main") v0 recs (cadr li) bclo-tbl index)
                    v0))
              (kept (if (null v1) nil (xa-air-m4b-tmpl-kept rnames v1 recs nil))))
         (cond
@@ -13565,17 +13574,16 @@
 ;; M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
 ;; stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
 ;; collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
-(def xa-air-m4b-stage2-rt-from-refs (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p)
-  (xa-air-m4b-stage2-rt-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p nil))
+(def xa-air-m4b-stage2-rt-from-refs (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p compact-p)
+  (xa-air-m4b-stage2-rt-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p nil compact-p))
 
-;; `xa-air-m4b-stage2-rt-from-refs` reusing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil):
-;; its template index, its trampoline stream when no JIT note moves the code offset, and its closed root set and parsed
-;; data records for the selection.
-(def xa-air-m4b-stage2-rt-prep (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep)
+;; Link the selected runtime, reusing the fused wave's prepared index, trampolines, roots and data when available.
+;; A JIT ELF note moves the code offset, so its link must rebuild the trampoline stream.
+(def xa-air-m4b-stage2-rt-prep (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          ;; Routines are lowered inside the codegen workers; the shaken runtime's kept-name set feeds the non-JIT stubs.
          (index (if (null prep) (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)) (at prep 5)))
-         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep compact-p))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
@@ -13687,7 +13695,7 @@
   (let ((u-refs (if (or uses-jit-p (null lmod))
                   nil
                   (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))))
-    (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b uses-jit-p bclo-refs0 nil jit-note-p)))
+    (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b uses-jit-p bclo-refs0 nil jit-note-p (not (xa-cmod-o2-p cmod0b)))))
 
 ;; True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
 ;; so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
@@ -14035,8 +14043,8 @@
 ;; after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
 ;; builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
 ;; template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
-;; them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p).
-;; Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p).
+;; them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p o2-p).
+;; Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p compact-p).
 (def xa-air-m4b-rt-prep (task)
   (xa-air-m4b-rt-prep-index task (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts))))
 
@@ -14047,7 +14055,8 @@
          (cli-main-p (nth 2 task))
          (bclo-tbl (xa-air-rt-bclo-table))
          (pal (xa-air-rt-pal-data))
-         (li (xa-air-m4b-tmpl-link-info index 0 nil (map))))
+         (compact-p (not (nth 3 task)))
+         (li (xa-air-m4b-tmpl-standalone-link-info index compact-p)))
     (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304 (xa-stream-new 176 nil))
          (xa-air-rt-static-data-items (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) bclo-tbl nil)
          (if (null cmodp) nil (xa-air-rt-collect-bclo-refs nil cmodp))
@@ -14056,8 +14065,8 @@
            nil
            (xa-air-m4b-tmpl-reach
              (xa-air-m4b-tmpl-err-roots (car li) (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-air-m4b-static-rt-roots)))
-             (map) (at index 3) (cdr li) bclo-tbl index))
-         index cli-main-p)))
+             (map) (nth 2 li) (cadr li) bclo-tbl index))
+         index cli-main-p compact-p)))
 
 ;; The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
 (def xa-air-m4b-static-pal-labels (pal)
@@ -14179,7 +14188,7 @@
                             (xa-append-fast u-tasks
                               (list (list (+ id0 (* (+ k-user 1) 10000000)) top-hfns cmodw data-kinds fn-lbl-map data-map top-fn wopts)))
                             u-tasks)))
-             (wave (xa-air-m4b-pmap-fused all-tasks 'hfn chk (list nil mod-data (xa-air-m4b-main-export-p cmodp))))
+             (wave (xa-air-m4b-pmap-fused all-tasks 'hfn chk (list nil mod-data (xa-air-m4b-main-export-p cmodp) (xa-cmod-o2-p cmodp))))
              (raw-vec (car wave))
              (prep (cdr wave))
              (top-raw (if has-top (at raw-vec k-user) nil))
@@ -14204,7 +14213,7 @@
              (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
              (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
              (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-             (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep))
+             (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep (not (xa-cmod-o2-p cmod-rt0))))
              (cmod0d (nth 0 s2))
              (sst2 (nth 1 s2))
              (bclo-refs (nth 2 s2))
@@ -14328,7 +14337,7 @@
                                       (list (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
                                                   top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))
                                     u-tasks)))
-                     (wave (xa-air-m4b-pmap-fused all-tasks 'def chk (list cmodp nil (xa-air-m4b-main-export-p cmodp))))
+                     (wave (xa-air-m4b-pmap-fused all-tasks 'def chk (list cmodp nil (xa-air-m4b-main-export-p cmodp) (xa-cmod-o2-p cmodp))))
                      (raw-vec (car wave))
                      (prep (cdr wave))
                      (top-raw (if has-top (at raw-vec k-user) nil))
@@ -14353,7 +14362,7 @@
                      (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                      ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
                      (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-                     (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep))
+                     (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep (not (xa-cmod-o2-p cmod-rt0))))
                      (cmod0d (nth 0 s2))
                      (sst2 (nth 1 s2))
                      (bclo-refs (nth 2 s2))

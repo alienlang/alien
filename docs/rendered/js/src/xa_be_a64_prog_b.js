@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 120 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 124 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -64,8 +64,13 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 /** Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines. */
 function xaBeA64TrampolineIr() {
+  return xaBeA64TrampolineIrOpts(null);
+}
+
+/** Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher. */
+function xaBeA64TrampolineIrOpts(cliMainP) {
   return xaAppendFast(
-    xaBeA64TrampStartIr(),
+    xaBeA64TrampStartIrOpts(cliMainP),
     xaAppendFast(xaBeA64TrampCoreIr(), xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIr()))
   );
 }
@@ -801,7 +806,24 @@ function xaBeA64CollectLblsInto(forms, tbl) {
  * (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
  */
 function xaBeA64ExtraRoots(cmod0c, bcloFlbls, usesJitP) {
-  const baseRoots = [
+  return xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, null);
+}
+
+/** Remove only generic CLI roots, keeping the original order and preserving independent closure roots. */
+// local
+function xaBeA64CustomCliRoots(roots, generic, acc) {
+  if ((roots === null)) {
+    return reverse(acc);
+  } else {
+    const root = head(roots);
+    return xaBeA64CustomCliRoots(tail(roots), generic, (al_truthy(xaBeA64InListP(root, generic)) ? acc : cons(root, acc)));
+  }
+}
+
+/** Keep generic CLI roots for general-purpose and ACR dispatchers, not for proven custom CLI ELFs. */
+// local
+function xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, cliMainP) {
+  const startup = [
     "rt_gc_run",
     "rt_intern_buf",
     "rt_err_notfn",
@@ -844,6 +866,11 @@ function xaBeA64ExtraRoots(cmod0c, bcloFlbls, usesJitP) {
     "rt_cli_emit_result",
     "rt_print_profile"
   ];
+  const baseRoots = (
+    al_truthy(cliMainP)
+      ? xaBeA64CustomCliRoots(startup, cons("rt_b_cdr", xaAirM4bGenericCliRoots()), null)
+      : startup
+  );
   const jitRoots = (
     al_truthy(usesJitP)
       ? cons(
@@ -876,7 +903,8 @@ function xaBeA64UnusedJitCliStubs(rtMod) {
       : null
   );
   const s1 = (
-    (xaAirRtFindFn(fns, "rt_w2s_jit_cli_exec") === null)
+    ((xaAirRtFindFn(fns, "rt_w2s_jit_cli_exec") === null) &&
+      (xaAirRtFindFn(fns, "rt_aot_jit_cli_exec") === null))
       ? cons(
         [sym("lbl"), "rt_w2s_jit_cli_exec"],
         cons([sym("movz"), 0n, 1n, 0n], cons([sym("movz"), 8n, 94n, 0n], cons([sym("svc"), 0n], s0)))
@@ -888,7 +916,23 @@ function xaBeA64UnusedJitCliStubs(rtMod) {
       ? cons([sym("lbl"), "rt_w2s_jit_cli_cleanup"], cons([sym("ret")], s1))
       : s1
   );
-  return s2;
+  return xaBeA64StandaloneJitStubs(xaAirRtStandaloneJitAlts(), fns, s2);
+}
+
+/** Route the original ABI entries to any standalone alternatives retained by the runtime walk. */
+// local
+function xaBeA64StandaloneJitStubs(alts, fns, acc) {
+  if ((alts === null)) {
+    return acc;
+  } else {
+    const edge = head(alts);
+    const next = (
+      al_truthy(xaAirRtFindFn(fns, tail(edge)))
+        ? cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
+        : acc
+    );
+    return xaBeA64StandaloneJitStubs(tail(alts), fns, next);
+  }
 }
 
 /** Insert a chunk's string symbol definitions into a defined-label lookup set. */
@@ -939,7 +983,7 @@ function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bclo
       : xaBeA64MergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
   );
   const jitStubs = (al_truthy(usesJitP) ? null : xaBeA64UnusedJitCliStubs(rtMod));
-  const pfxIr = xaAppendFast(xaBeA64TrampolineIr(), jitStubs);
+  const pfxIr = xaAppendFast(xaBeA64TrampolineIrOpts(xaAirM4bMainExportP(cmod0c)), jitStubs);
   const pfxChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0n, xaBeA64StreamNew(0n, null)));
   const initChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0n, xaBeA64StreamNew(0n, null)));
   const jitSyms = (
@@ -957,7 +1001,7 @@ function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bclo
       : null
   );
   const codeChunks = cons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, cons(initChunk, topChunks))));
-  const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const udata = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const rtData = xaBeA64RtDataForOpts(bcloRefsF, jitSyms);
   const jitNoteP = (al_truthy(usesJitP) ? xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) : null);
   return xaBeA64LinkRuntimePacked(codeChunks, rtData, udata, jitNoteP);
@@ -1004,21 +1048,27 @@ function xaBeA64MergeTopFused(topRes, mpl, newId) {
 }
 
 /**
- * Select the full raw runtime for JIT. For ordinary ELFs, resolve isolated-sandbox worker
- * requirements before lowering the shaken runtime.
+ * Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
+ * of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
  */
 // local
-function xaBeA64ElfRtPlan(usesJitP, lmod, extraRoots) {
+function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs) {
   if (al_truthy(usesJitP)) {
     return xaAirRtFullRawAndLblMap();
   } else {
-    const refs = ((lmod === null) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
-    const raw = xaAirRtShakenRawFromRefs("aarch64", refs, extraRoots);
+    const extraRoots = xaAirM4bUnbackedJitRoots(refs, bcloRefs, roots, true);
+    const raw = xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, sym("compact"), null);
     const names = xaAirRtRformNamesMap(nth(1n, raw), new Map());
     const live = (
       (al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) &&
         (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", names)))))
-        ? xaAirRtShakenRawFromRefs("aarch64", refs, cons("rt_sandbox_worker_main", extraRoots))
+        ? xaAirRtShakenRawFromRefsOpts(
+          "aarch64",
+          refs,
+          cons("rt_sandbox_worker_main", extraRoots),
+          sym("compact"),
+          null
+        )
         : raw
     );
     const fns = xaAirRtLowerRoutines(nth(1n, live), "aarch64", nth(2n, live));
@@ -1121,8 +1171,8 @@ function xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contrac
       const bcloRefs0 = nth(3n, mpl);
       const usesJitP = nth(4n, mpl);
       const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
-      const extraRoots = xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, usesJitP));
-      const rtPr = xaBeA64ElfRtPlan(usesJitP, null, extraRoots);
+      const extraRoots = xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c));
+      const rtPr = xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0);
       return xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bcloRefs0, rtPr, topFn, fnLblMap0);
     }
   } else {
@@ -1156,11 +1206,15 @@ function xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contrac
     const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
     const topChunks = nth(0n, tPl);
     const cmod0c = nth(1n, tPl);
-    const usesJitP = xaAirRtModUsesJitP(lmod);
     const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0c);
+    const refs = xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null);
+    const usesJitP = al_or(
+      xaAirRtAnyJitFnP(xaAirModFuncs(lmod)),
+      () => al_or(xaAirM4bAnyFullRuntimeRefP(refs), () => xaAirM4bAnyFullRuntimeRefP(bcloRefs0))
+    );
     const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
-    const extraRoots = xaBeA64ExtraRoots(cmod0c, bcloFlbls, usesJitP);
-    const rtPr = xaBeA64ElfRtPlan(usesJitP, lmod, extraRoots);
+    const extraRoots = xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c));
+    const rtPr = xaBeA64ElfRtPlan(usesJitP, refs, extraRoots, bcloRefs0);
     return xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bcloRefs0, rtPr, topFn, fnLblMap);
   }
 }

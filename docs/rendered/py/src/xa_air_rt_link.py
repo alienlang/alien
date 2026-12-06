@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -566,9 +566,24 @@ def xa_air_rt_bclo_table():
         ["fd_mmap_read_f64_vec", 3],
         ["uring_probe", 0],
         ["uring_batch_pwrite_sync", 4],
-        ["uring_batch_pread_u8", 3]
+        ["uring_batch_pread_u8", 3],
+        ["uring_open", 1],
+        ["uring_close", 1],
+        ["uring_ring_pwrite_sync", 5],
+        ["uring_ring_pread_u8", 4]
     ], m2)
-    return m3
+    m4 = xa_air_rt_bclo_add_specs([
+        ["bytes_u16_at", 2],
+        ["bytes_u56_at", 2],
+        ["bytes_u16be_at", 2],
+        ["bytes_u32be_at", 2],
+        ["fxmulhi", 2],
+        ["strbuf_push_u16", 2],
+        ["strbuf_push_u32", 2],
+        ["strbuf_push_u56", 2],
+        ["strbuf_push_u64", 2]
+    ], m3)
+    return m4
 
 # Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
 def xa_air_rt_new_bclo_p(lbl, tbl, seen):
@@ -1217,9 +1232,27 @@ def xa_air_rt_shake_core_roots():
         "rt_alloc_clo"
     ]
 
-# Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-# data on static targets), keeping complete signatures and function label map for lowering and lookup.
-def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, index):
+# A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
+# to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
+def xa_air_rt_standalone_jit_alts():
+    return [
+        cons("rt_b_xa_jit_call", "rt_aot_jit_call"),
+        cons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
+        cons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind")
+    ]
+
+# Override old entry names for the runtime dependency walk. When using template records,
+# hide the old canonical record so the existing alias lookup takes precedence.
+def xa_air_rt_standalone_jit_aliases(alts, recs, aliases):
+    if (alts is None):
+        return cons(recs, aliases)
+    else:
+        edge = head(alts)
+        return xa_air_rt_standalone_jit_aliases(tail(alts), (None if (recs is None) else map_del(recs, head(edge))), xa_sb_put(head(edge), tail(edge), aliases))
+
+# Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
+# selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, link_mode, index):
     forms = xa_air_rt_full_merged_forms_for(target)
     maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
     body_m = nth(0, maps)
@@ -1233,8 +1266,12 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     bclo_tbl = xa_air_rt_bclo_table()
     visited = (
-        xa_air_rt_raw_worklist_indexed(wl0, {}, alias_m, body_m, target, bclo_tbl, index)
-        if al_truthy(trim_data)
+        xa_air_rt_raw_worklist_indexed(wl0, {}, (
+            tail(xa_air_rt_standalone_jit_aliases(xa_air_rt_standalone_jit_alts(), None, alias_m))
+            if al_eq(link_mode, sym("compact"))
+            else alias_m
+        ), body_m, target, bclo_tbl, index)
+        if al_truthy(link_mode)
         else xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl)
     )
     kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
@@ -1245,7 +1282,7 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     dr = xa_air_rt_split_mod_items(kept_forms, None, None)
     return [
-        (xa_air_rt_raw_live_data(head(dr), visited, None) if al_truthy(trim_data) else head(dr)),
+        (xa_air_rt_raw_live_data(head(dr), visited, None) if al_truthy(link_mode) else head(dr)),
         tail(dr),
         sigs,
         lbl_map
@@ -1794,7 +1831,8 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_proc_tab",
         "rt_has_avx2_fma",
         "rt_has_sha_ni",
-        "rt_mmap_tab"
+        "rt_mmap_tab",
+        "rt_uring_tab"
     ]
     all = xa_append_fast(
         xa_air_rt_jit_filter_keys(map_keys(lmap), None),

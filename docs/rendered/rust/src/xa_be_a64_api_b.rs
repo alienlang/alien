@@ -3408,8 +3408,8 @@ pub fn xa_be_a64_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, funs: Val, t
             al_or(
                 xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn4)),
                 || al_or(
-                    xa_air_rt_any_jit_ref_p(fn_refs),
-                    || (if (!(al_eq(nb_acc, bclo_acc))) { xa_air_rt_any_jit_ref_p(nb_acc) } else { None })
+                    xa_air_m4b_any_full_runtime_ref_p(fn_refs),
+                    || (if (!(al_eq(nb_acc, bclo_acc))) { xa_air_m4b_any_full_runtime_ref_p(nb_acc) } else { None })
                 )
             )
         };
@@ -3487,7 +3487,7 @@ pub fn xa_be_a64_par_fused_chunk(task: Val) -> Val {
             xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(mf), bclo_tbl, head(b2), tail(b2))
         };
         let bclo_refs = (if al_truthy(&(jit0)) { None } else { reverse(tail(b3)) });
-        let uses_jit_p = (if al_truthy(&(jit0)) { jit0 } else { xa_air_rt_any_jit_ref_p(bclo_refs) });
+        let uses_jit_p = (if al_truthy(&(jit0)) { jit0 } else { xa_air_m4b_any_full_runtime_ref_p(bclo_refs) });
         let u_refs = (if al_truthy(&(uses_jit_p)) { None } else { rt_refs });
         xa_air_ok(vec![chunk, mf, u_refs, bclo_refs, uses_jit_p])
     }

@@ -248,7 +248,12 @@ def translate_call(exp, node, suffix, captured):
         exp.ids[node] = exp.emit(node.name, suffix, [first()], d["shape"], d["dtype"], {"axes": exp.axes_of(dims, len(exp.by_id[first()]["shape"])), "keepdim": 1 if keep else 0}); return
     if suffix in ("softmax", "_softmax"):
         if kw.get("dtype") not in (None, torch.float32) or suffix == "_softmax" and len(args) > 2 and args[2]: raise ValueError("unsupported softmax dtype")
-        dim = args[1] if len(args) > 1 else kw.get("dim", -1)
+        dim = args[1] if len(args) > 1 else kw.get("dim")
+        if dim is None:
+            if node.target is not F.softmax:
+                raise ValueError("softmax requires an explicit dimension")
+            # The legacy functional API chooses its default axis by rank, not from the end.
+            dim = 0 if rank in (0, 1, 3) else 1
         exp.ids[node] = exp.emit(node.name, "softmax", [first()], d["shape"], d["dtype"], {"axis": exp.norm_axis(dim, rank)}); return
     raise ValueError(f"unsupported op {suffix!r} in node {node.name}")
 def translate_layer_norm(exp, node, captured):

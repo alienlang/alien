@@ -2,7 +2,7 @@
    Dependency-free Lean 4 (Init core only, no Lake, no Mathlib, 0 sorry, 0 admit, 0 custom axioms).
 
    Proves six core abstract safety models corresponding to `docs/ALIEN-WEB-DESIGN.md` Section 9 (Models 1-6)
-   plus two post-v2.4 formal verification extensions (Models 7-8):
+   plus six formal verification extensions (Models 7-12):
    1. `HtmlEscapeSafety`: Byte-level HTML text escaping (`escapeText`), JSON-script escaping (`escapeJsonScript`),
       real byte-prefix URL scheme allowlist (`safeUrlBytes` checking `http://`, `https://`, `mailto:`, single-slash
       `/`, `./`, `../`, `#`, `?` while rejecting C0/DEL controls, backslash `\`, and `//`), and `u-` user ID prefixing.
@@ -26,6 +26,19 @@
       `lib/exp/web/html.aln` (`strbuf-push-html-text!`, `strbuf-push-html-attr!`, `strbuf-push-safe-url!` with
       `#blocked-url`, C0/DEL stripping in attributes, validated tag/attr names, buffer-level `noRawSpecials`, and
       byte-for-byte equivalence to `HtmlEscapeSafety.escapeText`).
+   9. `WsRfc6455FramingSafety`: RFC 6455 canonical payload-length uniqueness (7/16/64-bit, MSB clear), header
+      acceptance matching `lib/exp/web/ws.aln` (RSV, reserved opcodes, control FIN and <= 125 bytes, 1-byte close,
+      masking policy in both directions), fragmentation state machine, IANA close-status predicate and status-less
+      encoding of reserved codes, XOR mask involution, and the fail-closed single-Origin allowlist gate.
+   10. `StaticBundleCspSafety`: `lib/exp/web/static_bundle.aln` path safety and exact-key manifest resolution (no
+      traversal, NUL, backslash, or decoding), `nosniff` on every branch, `no-cache` service-worker files, Profile A
+      CSP script sources (no `'unsafe-inline'` / `'unsafe-eval'`, `'strict-dynamic'` only with a valid nonce), and
+      distinct raw vs gzip (weakened) ETags.
+   11. `DevReloadProtocolSafety`: `lib/exp/web/dev_reload.aln` loopback Host/Origin allowlists, fail-closed
+      `alien-dev-v1` negotiation, hub revision monotonicity, atomic subscribe + snapshot (no missed revision),
+      8-client cap, 1 KiB inbound cap (1009), data-frame rejection (1008), and Close 1000 shutdown.
+   12. `ByteRangeAndRateLimitSafety`: RFC 9110 single byte-range resolution bounds and token-bucket admission
+      (capacity bound, capped refill, exact deduction, conservative deny with positive `retry_after`).
 
    Model assumptions (honest scope): these are abstract transition-system and byte-automaton models of the pure
    Alien modules under `lib/exp/web/`, paired with differential conformance and live integration tests in
@@ -1322,6 +1335,786 @@ theorem streaming_soundness_witness :
 
 end SafeHtmlStreamingSoundness
 
+-- ============================================================================
+-- 9. WsRfc6455FramingSafety
+-- ============================================================================
+/- Mirrors `lib/exp/web/ws.aln`: `ws-encode-frame` length selection, `decode-len64` / 16-bit minimal-length
+   checks, the header check order of `ws-decode-frame-core` (RSV, opcode, continuation sequencing, control
+   FIN/length, 1-byte close, masking policy), `ws-fragment-step`, the IANA close-status predicate kept local in
+   `ws.aln`, `ws-encode-close-payload` (status-less payload for reserved codes), `xor-mask-loop`, and the
+   fail-closed Origin gate of `ws-upgrade-validate` (empty allowlist, duplicate or missing Origin rejected). -/
+namespace WsRfc6455FramingSafety
+
+/-- Wire payload-length form: 7-bit, 16-bit extended (`126`), or 64-bit extended (`127`). -/
+inductive LenEnc where
+  | short (n : Nat)
+  | ext16 (n : Nat)
+  | ext64 (n : Nat)
+deriving DecidableEq
+
+def LenEnc.len : LenEnc → Nat
+  | .short n => n
+  | .ext16 n => n
+  | .ext64 n => n
+
+/-- Encoder choice in `ws-encode-frame` / `ws-encode-masked-frame`. -/
+def encodeLen (n : Nat) : LenEnc :=
+  if n ≤ 125 then .short n else if n ≤ 65535 then .ext16 n else .ext64 n
+
+/-- Decoder acceptance: minimal 16-bit (`>= 126`), minimal 64-bit (`> 65535`) with MSB clear. -/
+def lenCanonical : LenEnc → Prop
+  | .short n => n ≤ 125
+  | .ext16 n => 126 ≤ n ∧ n ≤ 65535
+  | .ext64 n => 65536 ≤ n ∧ n < 9223372036854775808
+
+def headerLenBytes : LenEnc → Nat
+  | .short _ => 2
+  | .ext16 _ => 4
+  | .ext64 _ => 10
+
+theorem encodeLen_canonical (n : Nat) (h : n < 9223372036854775808) : lenCanonical (encodeLen n) := by
+  unfold encodeLen
+  split
+  · simp [lenCanonical]; omega
+  · split
+    · simp [lenCanonical]; omega
+    · simp [lenCanonical]; omega
+
+theorem encodeLen_len (n : Nat) : (encodeLen n).len = n := by
+  unfold encodeLen; split
+  · rfl
+  · split <;> rfl
+
+/-- Uniqueness: every encoding the decoder accepts is exactly the encoder's choice for its length. -/
+theorem canonical_unique (e : LenEnc) (h : lenCanonical e) : encodeLen e.len = e := by
+  cases e with
+  | short n => simp [lenCanonical] at h; simp [LenEnc.len, encodeLen, h]
+  | ext16 n =>
+    simp [lenCanonical] at h
+    have h1 : ¬ n ≤ 125 := by omega
+    simp [LenEnc.len, encodeLen, h1, h.2]
+  | ext64 n =>
+    simp [lenCanonical] at h
+    have h1 : ¬ n ≤ 125 := by omega
+    have h2 : ¬ n ≤ 65535 := by omega
+    simp [LenEnc.len, encodeLen, h1, h2]
+
+theorem header_len_by_payload (n : Nat) :
+    headerLenBytes (encodeLen n) = (if n ≤ 125 then 2 else if n ≤ 65535 then 4 else 10) := by
+  unfold encodeLen; split
+  · rfl
+  · split <;> rfl
+
+theorem ext64_msb_clear (n : Nat) (h : lenCanonical (.ext64 n)) : n < 9223372036854775808 := h.2
+
+def validOpcode (op : Nat) : Bool :=
+  op == 0 || op == 1 || op == 2 || op == 8 || op == 9 || op == 10
+
+theorem reserved_opcodes_rejected (op : Nat) (h : (3 ≤ op ∧ op ≤ 7) ∨ (11 ≤ op ∧ op ≤ 15)) :
+    validOpcode op = false := by
+  unfold validOpcode
+  rcases h with ⟨h1, h2⟩ | ⟨h1, h2⟩
+  all_goals
+    have : op ≠ 0 := by omega
+    have : op ≠ 1 := by omega
+    have : op ≠ 2 := by omega
+    have : op ≠ 8 := by omega
+    have : op ≠ 9 := by omega
+    have : op ≠ 10 := by omega
+    simp_all
+
+structure Hdr where
+  fin : Bool
+  rsv : Nat
+  op : Nat
+  masked : Bool
+  len7 : Nat
+
+inductive Verdict where
+  | accept
+  | reject (code : Nat)
+deriving DecidableEq
+
+/-- Mask policy of `ws-decode-frame-core`: `1` require, `-1` forbid (client side), `0` either. -/
+def checkHdr (maskPolicy : Int) (msgOp : Int) (h : Hdr) : Verdict :=
+  if h.rsv ≠ 0 then .reject 1002
+  else if validOpcode h.op = false then .reject 1002
+  else if msgOp = 0 ∧ h.op = 0 then .reject 1002
+  else if msgOp > 0 ∧ (h.op = 1 ∨ h.op = 2) then .reject 1002
+  else if h.op ≥ 8 ∧ h.fin = false then .reject 1002
+  else if h.op ≥ 8 ∧ h.len7 > 125 then .reject 1002
+  else if h.op = 8 ∧ h.len7 = 1 then .reject 1002
+  else if maskPolicy > 0 ∧ h.masked = false then .reject 1002
+  else if maskPolicy < 0 ∧ h.masked = true then .reject 1002
+  else .accept
+
+/-- Every accepted header has RSV clear, a defined opcode, and only legal sequencing. -/
+theorem accepted_header_wellformed {mp mo : Int} {h : Hdr} (ha : checkHdr mp mo h = .accept) :
+    h.rsv = 0 ∧ validOpcode h.op = true ∧ ¬ (mo = 0 ∧ h.op = 0) ∧ ¬ (mo > 0 ∧ (h.op = 1 ∨ h.op = 2)) := by
+  unfold checkHdr at ha
+  repeat (split at ha; (· simp at ha))
+  rename_i h1 h2 h3 h4 _ _ _ _ _
+  refine ⟨by simpa using h1, by simpa using h2, h3, h4⟩
+
+/-- Control frames that pass are final and carry at most 125 payload bytes; a close is never 1 byte. -/
+theorem accepted_control_bounds {mp mo : Int} {h : Hdr} (ha : checkHdr mp mo h = .accept) (hc : h.op ≥ 8) :
+    h.fin = true ∧ h.len7 ≤ 125 ∧ ¬ (h.op = 8 ∧ h.len7 = 1) := by
+  unfold checkHdr at ha
+  repeat (split at ha; (· simp at ha))
+  rename_i _ _ _ _ h5 h6 h7 _ _
+  refine ⟨?_, ?_, h7⟩
+  · cases hf : h.fin
+    · exact absurd ⟨hc, hf⟩ h5
+    · rfl
+  · have := fun hg => h6 ⟨hc, hg⟩
+    omega
+
+theorem accepted_mask_policy {mp mo : Int} {h : Hdr} (ha : checkHdr mp mo h = .accept) :
+    (mp > 0 → h.masked = true) ∧ (mp < 0 → h.masked = false) := by
+  unfold checkHdr at ha
+  repeat (split at ha; (· simp at ha))
+  rename_i _ _ _ _ _ _ _ h8 h9
+  constructor
+  · intro hp; cases hm : h.masked
+    · exact absurd ⟨hp, hm⟩ h8
+    · rfl
+  · intro hn; cases hm : h.masked
+    · rfl
+    · exact absurd ⟨hn, hm⟩ h9
+
+/-- `ws-fragment-step`: `0` = no message open, otherwise the opening data opcode. -/
+def fragStep (st : Nat) (fin : Bool) (op : Nat) : Option Nat :=
+  if op ≥ 8 then some st
+  else if op = 0 then (if st = 0 then none else if fin then some 0 else some st)
+  else if st ≠ 0 then none
+  else if fin then some st else some op
+
+theorem control_preserves_fragment_state (st : Nat) (fin : Bool) (op : Nat) (h : op ≥ 8) :
+    fragStep st fin op = some st := by
+  simp [fragStep, h]
+
+theorem no_nested_data_start (st : Nat) (fin : Bool) (op : Nat) (hs : st ≠ 0) (hop : op = 1 ∨ op = 2) :
+    fragStep st fin op = none := by
+  rcases hop with rfl | rfl <;> simp [fragStep, hs]
+
+theorem orphan_continuation_rejected (fin : Bool) : fragStep 0 fin 0 = none := by
+  simp [fragStep]
+
+/-- Starting from no open message and feeding only defined opcodes, the state stays in `{0, 1, 2}`. -/
+theorem fragment_state_closed {st st' : Nat} {fin : Bool} {op : Nat}
+    (hst : st = 0 ∨ st = 1 ∨ st = 2) (hop : validOpcode op = true) (h : fragStep st fin op = some st') :
+    st' = 0 ∨ st' = 1 ∨ st' = 2 := by
+  unfold fragStep at h
+  split at h
+  · cases h; exact hst
+  · split at h
+    · split at h
+      · cases h
+      · split at h <;> (cases h; first | exact Or.inl rfl | exact hst)
+    · split at h
+      · cases h
+      · rename_i hge hne0 hst0
+        have h0 : st = 0 := by simpa using hst0
+        split at h
+        · cases h; exact Or.inl h0
+        · cases h
+          unfold validOpcode at hop
+          simp at hop
+          omega
+
+/-- IANA/RFC 6455 on-the-wire close statuses accepted by `ws.aln`. -/
+def validCloseCode (c : Nat) : Bool :=
+  (1000 ≤ c && c ≤ 1003) || (1007 ≤ c && c ≤ 1014) || (3000 ≤ c && c ≤ 4999)
+
+theorem reserved_close_codes_rejected (c : Nat)
+    (h : c ≤ 999 ∨ (1004 ≤ c ∧ c ≤ 1006) ∨ c = 1015 ∨ (1016 ≤ c ∧ c ≤ 2999) ∨ 5000 ≤ c) :
+    validCloseCode c = false := by
+  unfold validCloseCode
+  rcases h with h | ⟨h1, h2⟩ | h | ⟨h1, h2⟩ | h
+  all_goals
+    simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    omega
+
+/-- `ws-encode-close-payload`: status bytes only for wire-legal codes, else an empty payload. -/
+def closePayloadStatus (c : Nat) : Option Nat :=
+  if validCloseCode c then some c else none
+
+theorem close_payload_never_reserved (c s : Nat) (h : closePayloadStatus c = some s) :
+    validCloseCode s = true := by
+  unfold closePayloadStatus at h
+  split at h
+  · cases h; assumption
+  · cases h
+
+/-- RFC 6455 section 5.3 masking applied by `xor-mask-loop` with key byte `i mod 4`. -/
+def maskFrom (k0 k1 k2 k3 : UInt8) : Nat → List UInt8 → List UInt8
+  | _, [] => []
+  | i, b :: rest =>
+    let k := if i % 4 = 0 then k0 else if i % 4 = 1 then k1 else if i % 4 = 2 then k2 else k3
+    (b ^^^ k) :: maskFrom k0 k1 k2 k3 (i + 1) rest
+
+theorem mask_involutive (k0 k1 k2 k3 : UInt8) (i : Nat) (bs : List UInt8) :
+    maskFrom k0 k1 k2 k3 i (maskFrom k0 k1 k2 k3 i bs) = bs := by
+  induction bs generalizing i with
+  | nil => rfl
+  | cons b rest ih =>
+    simp only [maskFrom]
+    rw [ih, UInt8.xor_assoc, UInt8.xor_self, UInt8.xor_zero]
+
+theorem mask_length (k0 k1 k2 k3 : UInt8) (i : Nat) (bs : List UInt8) :
+    (maskFrom k0 k1 k2 k3 i bs).length = bs.length := by
+  induction bs generalizing i with
+  | nil => rfl
+  | cons b rest ih => simp [maskFrom, ih]
+
+/-- Fail-closed Origin gate: non-empty allowlist, exactly one Origin header, exact membership. -/
+def originGate (allow origins : List String) : Bool :=
+  match origins with
+  | [o] => !allow.isEmpty && allow.contains o
+  | _ => false
+
+theorem origin_gate_sound (allow origins : List String) (h : originGate allow origins = true) :
+    ∃ o, origins = [o] ∧ o ∈ allow := by
+  unfold originGate at h
+  split at h
+  · rename_i o
+    simp at h
+    exact ⟨o, rfl, h.2⟩
+  · cases h
+
+theorem origin_gate_empty_allowlist (origins : List String) : originGate [] origins = false := by
+  unfold originGate; split <;> rfl
+
+theorem origin_gate_rejects_duplicates (allow : List String) (a b : String) (rest : List String) :
+    originGate allow (a :: b :: rest) = false := rfl
+
+end WsRfc6455FramingSafety
+
+-- ============================================================================
+-- 10. StaticBundleCspSafety
+-- ============================================================================
+/- Mirrors `lib/exp/web/static_bundle.aln` and the Profile A CSP of `lib/exp/web/mw.aln`: `safe-url-path-p`
+   (leading `/`, no C0/DEL, `\`, `?`, `#`, or `..`), registration that admits only safe keys, exact-key manifest
+   lookup with no percent-decoding (so `%2e%2e` is an opaque literal key), the unconditional `nosniff` header on
+   every response branch, `no-cache` for `sw.js` / `__sw_state.json`, `build-wasm-csp` script sources, and the
+   gzip variant's weakened ETag (`weaken-etags`), which keeps raw and compressed validators distinct. -/
+namespace StaticBundleCspSafety
+
+def isBadPathByte (b : UInt8) : Bool :=
+  b ≤ 31 || b == 127 || b == 92 || b == 63 || b == 35
+
+def safeLoop : List UInt8 → Bool
+  | [] => true
+  | b :: rest =>
+    if isBadPathByte b then false
+    else match rest with
+      | c :: _ => if b == 46 && c == 46 then false else safeLoop rest
+      | [] => true
+
+def safePath : List UInt8 → Bool
+  | [] => false
+  | b :: rest => b == 47 && safeLoop (b :: rest)
+
+def hasDotDot : List UInt8 → Bool
+  | a :: b :: rest => (a == 46 && b == 46) || hasDotDot (b :: rest)
+  | _ => false
+
+theorem safeLoop_no_bad_byte (p : List UInt8) (h : safeLoop p = true) : ∀ b ∈ p, isBadPathByte b = false := by
+  induction p with
+  | nil => intro b hb; cases hb
+  | cons x rest ih =>
+    intro b hb
+    unfold safeLoop at h
+    split at h
+    · cases h
+    · rename_i hx
+      have hx' : isBadPathByte x = false := by simpa using hx
+      cases rest with
+      | nil =>
+        simp at hb; subst hb; exact hx'
+      | cons c tl =>
+        simp only at h
+        split at h
+        · cases h
+        · simp at hb
+          rcases hb with rfl | hb
+          · exact hx'
+          · exact ih h b (by simpa using hb)
+
+theorem safeLoop_no_dotdot (p : List UInt8) (h : safeLoop p = true) : hasDotDot p = false := by
+  induction p with
+  | nil => rfl
+  | cons x rest ih =>
+    unfold safeLoop at h
+    split at h
+    · cases h
+    · cases rest with
+      | nil => rfl
+      | cons c tl =>
+        simp only at h
+        split at h
+        · cases h
+        · rename_i hdd
+          simp only [hasDotDot, Bool.or_eq_false_iff]
+          exact ⟨by simpa using hdd, ih h⟩
+
+/-- Every safe path is absolute and free of NUL/C0/DEL, backslash, query/fragment bytes, and `..`. -/
+theorem safePath_sound (p : List UInt8) (h : safePath p = true) :
+    p.head? = some 47 ∧ hasDotDot p = false ∧ ∀ b ∈ p, b ≠ 0 ∧ b ≠ 92 ∧ b ≠ 127 := by
+  cases p with
+  | nil => cases h
+  | cons x rest =>
+    simp only [safePath, Bool.and_eq_true, beq_iff_eq] at h
+    refine ⟨by simp [h.1], safeLoop_no_dotdot _ h.2, ?_⟩
+    intro b hb
+    have hb' := safeLoop_no_bad_byte _ h.2 b hb
+    simp only [isBadPathByte, Bool.or_eq_false_iff, decide_eq_false_iff_not, beq_eq_false_iff_ne] at hb'
+    obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, _⟩, _⟩ := hb'
+    refine ⟨?_, h3, h2⟩
+    intro h0; subst h0; exact h1 (by decide)
+
+/-- Manifest built only through `register-verified-asset`, which rejects unsafe keys. -/
+inductive Manifest : List (List UInt8) → Prop where
+  | empty : Manifest []
+  | add {m k} : Manifest m → safePath k = true → Manifest (k :: m)
+
+def resolve (m : List (List UInt8)) (p : List UInt8) : Option (List UInt8) :=
+  if safePath p && m.contains p then some p else none
+
+theorem manifest_keys_safe {m : List (List UInt8)} (hm : Manifest m) : ∀ k ∈ m, safePath k = true := by
+  induction hm with
+  | empty => intro k hk; cases hk
+  | add _ hs ih =>
+    intro k hk
+    simp at hk
+    rcases hk with rfl | hk
+    · exact hs
+    · exact ih k hk
+
+/-- Resolution returns the literal request key (no decoding), and only keys inside the manifest domain. -/
+theorem resolve_in_manifest {m : List (List UInt8)} {p k : List UInt8} (h : resolve m p = some k) :
+    k = p ∧ k ∈ m ∧ safePath k = true := by
+  unfold resolve at h
+  split at h
+  · rename_i hc
+    cases h
+    simp only [Bool.and_eq_true, List.contains_iff_mem] at hc
+    exact ⟨rfl, hc.2, hc.1⟩
+  · cases h
+
+theorem traversal_never_resolves (m : List (List UInt8)) (p : List UInt8) (h : hasDotDot p = true) :
+    resolve m p = none := by
+  unfold resolve
+  split
+  · rename_i hc
+    simp only [Bool.and_eq_true] at hc
+    have := (safePath_sound p hc.1).2.1
+    rw [h] at this; cases this
+  · rfl
+
+/-- Abstract response of `static-bundle-handle-req`: every branch attaches `x-content-type-options`. -/
+inductive Branch where
+  | badMethod | unsafePath | notFound | notModified | ok
+deriving DecidableEq
+
+def nosniff : String × String := ("x-content-type-options", "nosniff")
+
+def branchHeaders (path cc csp : String) : Branch → List (String × String)
+  | .badMethod => [("allow", "GET, HEAD"), nosniff]
+  | .unsafePath => [nosniff]
+  | .notFound => [nosniff]
+  | .notModified => [("etag", path), ("cache-control", cc), nosniff, ("content-security-policy", csp)]
+  | .ok => [("etag", path), ("cache-control", cc), nosniff, ("content-security-policy", csp)]
+
+theorem nosniff_on_every_branch (path cc csp : String) (b : Branch) : nosniff ∈ branchHeaders path cc csp b := by
+  cases b <;> simp [branchHeaders]
+
+/-- Path classes driving `static-bundle-cache-control-for-path`. -/
+structure PathClass where
+  swScript : Bool
+  swState : Bool
+  html : Bool
+  manifest : Bool
+  versioned : Bool
+
+def cacheControl (c : PathClass) : String :=
+  if c.swScript || c.swState || c.html || c.manifest then "no-cache"
+  else if c.versioned then "public, max-age=31536000, immutable"
+  else "public, max-age=3600"
+
+theorem sw_files_no_cache (c : PathClass) (h : c.swScript = true ∨ c.swState = true) :
+    cacheControl c = "no-cache" := by
+  rcases h with h | h <;> simp [cacheControl, h]
+
+/-- CSP source expressions emitted by `build-wasm-csp` / `build-csp`. -/
+inductive Src where
+  | self_ | none_ | wasmUnsafeEval | strictDynamic | nonce (n : String) | unsafeInline | unsafeEval
+deriving DecidableEq
+
+def nonceValid (n : String) : Bool := 16 ≤ n.length && n.length ≤ 128
+
+def wasmScriptSrc (n : String) : List Src :=
+  if nonceValid n then [.nonce n, .strictDynamic, .wasmUnsafeEval] else [.self_, .wasmUnsafeEval]
+
+def legacyScriptSrc (n : String) : List Src :=
+  if nonceValid n then [.nonce n, .strictDynamic] else [.none_]
+
+theorem profileA_empty_nonce : wasmScriptSrc "" = [.self_, .wasmUnsafeEval] := by
+  simp [wasmScriptSrc, nonceValid]
+
+theorem profileA_never_unsafe (n : String) :
+    Src.unsafeInline ∉ wasmScriptSrc n ∧ Src.unsafeEval ∉ wasmScriptSrc n ∧
+    Src.unsafeInline ∉ legacyScriptSrc n ∧ Src.unsafeEval ∉ legacyScriptSrc n := by
+  unfold wasmScriptSrc legacyScriptSrc
+  split <;> simp
+
+theorem strict_dynamic_requires_nonce (n : String) (h : Src.strictDynamic ∈ wasmScriptSrc n) :
+    nonceValid n = true ∧ Src.nonce n ∈ wasmScriptSrc n := by
+  unfold wasmScriptSrc at *
+  split at h
+  · rename_i hv; simp [hv]
+  · simp at h
+
+/-- ETag validator: `weak = true` is the `W/` form produced for gzip variants. -/
+structure ETag where
+  weak : Bool
+  tag : String
+deriving DecidableEq
+
+inductive Enc where
+  | identity | gzip
+deriving DecidableEq
+
+def variantEtag (t : ETag) : Enc → ETag
+  | .identity => t
+  | .gzip => { t with weak := true }
+
+/-- RFC 9110 strong comparison: both strong and equal opaque tags. -/
+def strongEq (a b : ETag) : Bool := !a.weak && !b.weak && a.tag == b.tag
+
+theorem gzip_etag_distinct_from_raw (t : ETag) (h : t.weak = false) :
+    variantEtag t .gzip ≠ variantEtag t .identity ∧ strongEq (variantEtag t .gzip) (variantEtag t .identity) = false := by
+  constructor
+  · intro heq
+    have := congrArg ETag.weak heq
+    simp [variantEtag, h] at this
+  · simp [strongEq, variantEtag]
+
+end StaticBundleCspSafety
+
+-- ============================================================================
+-- 11. DevReloadProtocolSafety
+-- ============================================================================
+/- Mirrors `lib/exp/web/dev_reload.aln`: `dev-reload-host-allowed-p` / `dev-reload-origin-allowed-p` (exact
+   loopback forms for a port in `1..65535`), the check order of `dev-reload-upgrade-validate` (path 404, Host 403,
+   RFC 6455 + Origin, then `alien-dev-v1` 400), the single-owner `hub-loop` (join with snapshot under the
+   `DEV-RELOAD-MAX-CLIENTS` cap, publish `rev + 1` to every subscriber, leave/DOWN, stop with Close 1000), and
+   `process-ws-buf` (Close -> 1000, cumulative rx > 1024 -> 1009, client data frames -> 1008, ping -> pong). -/
+namespace DevReloadProtocolSafety
+
+def allowedHosts (port : Nat) : List String :=
+  ["localhost:" ++ toString port, "127.0.0.1:" ++ toString port, "[::1]:" ++ toString port]
+
+def allowedOrigins (port : Nat) : List String :=
+  ["http://localhost:" ++ toString port, "http://127.0.0.1:" ++ toString port, "http://[::1]:" ++ toString port]
+
+def portOk (port : Nat) : Bool := 1 ≤ port && port ≤ 65535
+
+def hostAllowed (host : String) (port : Nat) : Bool := portOk port && (allowedHosts port).contains host
+
+def originAllowed (origin : String) (port : Nat) : Bool := portOk port && (allowedOrigins port).contains origin
+
+theorem host_allowed_is_loopback (host : String) (port : Nat) (h : hostAllowed host port = true) :
+    1 ≤ port ∧ port ≤ 65535 ∧
+    (host = "localhost:" ++ toString port ∨ host = "127.0.0.1:" ++ toString port ∨ host = "[::1]:" ++ toString port) := by
+  simp only [hostAllowed, portOk, allowedHosts, Bool.and_eq_true, decide_eq_true_eq, List.contains_iff_mem,
+    List.mem_cons, List.not_mem_nil, or_false] at h
+  exact ⟨h.1.1, h.1.2, h.2⟩
+
+theorem origin_allowed_is_loopback (origin : String) (port : Nat) (h : originAllowed origin port = true) :
+    1 ≤ port ∧ port ≤ 65535 ∧
+    (origin = "http://localhost:" ++ toString port ∨ origin = "http://127.0.0.1:" ++ toString port ∨
+     origin = "http://[::1]:" ++ toString port) := by
+  simp only [originAllowed, portOk, allowedOrigins, Bool.and_eq_true, decide_eq_true_eq, List.contains_iff_mem,
+    List.mem_cons, List.not_mem_nil, or_false] at h
+  exact ⟨h.1.1, h.1.2, h.2⟩
+
+theorem bad_port_rejects_everything (host : String) (port : Nat) (hp : port = 0 ∨ 65535 < port) :
+    hostAllowed host port = false ∧ originAllowed host port = false := by
+  have : portOk port = false := by
+    simp only [portOk, Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+  simp [hostAllowed, originAllowed, this]
+
+inductive UpgradeVerdict where
+  | ok | notFound | forbidden | wsReject | badSubproto
+deriving DecidableEq
+
+def upgradeVerdict (pathOk hostOk wsOk subOk : Bool) : UpgradeVerdict :=
+  if !pathOk then .notFound
+  else if !hostOk then .forbidden
+  else if !wsOk then .wsReject
+  else if !subOk then .badSubproto
+  else .ok
+
+/-- `alien-dev-v1` negotiation is fail-closed: an accepted upgrade had every check pass. -/
+theorem upgrade_ok_requires_all (p h w s : Bool) (hv : upgradeVerdict p h w s = .ok) :
+    p = true ∧ h = true ∧ w = true ∧ s = true := by
+  cases p <;> cases h <;> cases w <;> cases s <;> simp_all [upgradeVerdict]
+
+theorem missing_subproto_rejected (p h w : Bool) : upgradeVerdict p h w false ≠ .ok := by
+  cases p <;> cases h <;> cases w <;> simp [upgradeVerdict]
+
+/-- Hub state: authoritative revision plus `(client, last revision delivered)` subscriptions. -/
+structure Hub where
+  rev : Nat
+  clients : List (Nat × Nat)
+  stopped : Bool
+
+def maxClients : Nat := 8
+
+inductive HubStep : Hub → Hub → Prop where
+  | join {h : Hub} (c : Nat) :
+      h.stopped = false → h.clients.length < maxClients →
+      HubStep h { h with clients := (c, h.rev) :: h.clients.filter (fun p => p.1 != c) }
+  | joinFull {h : Hub} (c : Nat) :
+      h.clients.length ≥ maxClients → HubStep h h
+  | publish {h : Hub} :
+      h.stopped = false → HubStep h { h with rev := h.rev + 1, clients := h.clients.map (fun p => (p.1, h.rev + 1)) }
+  | leave {h : Hub} (c : Nat) :
+      HubStep h { h with clients := h.clients.filter (fun p => p.1 != c) }
+  | stop {h : Hub} :
+      HubStep h { h with clients := [], stopped := true }
+
+inductive Reachable (r0 : Nat) : Hub → Prop where
+  | init : Reachable r0 ⟨r0, [], false⟩
+  | step {h h'} : Reachable r0 h → HubStep h h' → Reachable r0 h'
+
+def Inv (r0 : Nat) (h : Hub) : Prop :=
+  r0 ≤ h.rev ∧ h.clients.length ≤ maxClients ∧ ∀ p ∈ h.clients, p.2 = h.rev
+
+theorem hub_inv {r0 : Nat} {h : Hub} (hr : Reachable r0 h) : Inv r0 h := by
+  induction hr with
+  | init => exact ⟨Nat.le_refl _, by simp [maxClients], by simp⟩
+  | @step hh _ _ hs ih =>
+    obtain ⟨hrev, hlen, hseen⟩ := ih
+    cases hs with
+    | join c _ hcap =>
+      have hf := List.length_filter_le (fun p : Nat × Nat => p.1 != c) hh.clients
+      refine ⟨hrev, by simp only [List.length_cons]; simp only [maxClients] at hcap ⊢; omega, ?_⟩
+      intro p hp
+      rcases List.mem_cons.mp hp with rfl | hp
+      · rfl
+      · exact hseen p (List.mem_filter.mp hp).1
+    | joinFull _ _ => exact ⟨hrev, hlen, hseen⟩
+    | publish _ =>
+      refine ⟨by simp; omega, by simpa using hlen, ?_⟩
+      intro p hp
+      simp at hp
+      obtain ⟨a, b, _, rfl⟩ := hp
+      rfl
+    | leave c =>
+      refine ⟨hrev, Nat.le_trans (List.length_filter_le _ _) hlen, ?_⟩
+      intro p hp
+      exact hseen p (List.mem_filter.mp hp).1
+    | stop => exact ⟨hrev, by simp [maxClients], by simp⟩
+
+/-- Every publish strictly increases the authoritative revision. -/
+theorem publish_rev_monotonic {h h' : Hub} (hs : HubStep h h') : h.rev ≤ h'.rev ∧
+    (h'.rev ≠ h.rev → h'.rev = h.rev + 1) := by
+  cases hs <;> simp
+
+/-- Atomic subscribe + snapshot: every live subscriber is exactly at the current revision, so the next publish
+    delivers precisely its successor (no revision is ever skipped after the snapshot). -/
+theorem subscriber_never_misses_revision {r0 : Nat} {h : Hub} (hr : Reachable r0 h) (hns : h.stopped = false)
+    (c last : Nat) (hc : (c, last) ∈ h.clients) :
+    last = h.rev ∧ ∃ h', HubStep h h' ∧ (c, last + 1) ∈ h'.clients ∧ h'.rev = last + 1 := by
+  have hl := (hub_inv hr).2.2 _ hc
+  simp at hl
+  refine ⟨hl, _, HubStep.publish hns, ?_, by simp [hl]⟩
+  simp only [List.mem_map]
+  exact ⟨(c, last), hc, by simp [hl]⟩
+
+theorem client_cap_respected {r0 : Nat} {h : Hub} (hr : Reachable r0 h) : h.clients.length ≤ 8 :=
+  (hub_inv hr).2.1
+
+/-- Client inbound frame handling outcome (`process-ws-buf`). -/
+inductive RxAction where
+  | continue_ (rx : Nat) | pong (rx : Nat) | close (code : Nat)
+deriving DecidableEq
+
+def maxRx : Nat := 1024
+
+def onClientFrame (rx consumed op : Nat) : RxAction :=
+  if op = 8 then .close 1000
+  else if rx + consumed > maxRx then .close 1009
+  else if op = 0 ∨ op = 1 ∨ op = 2 then .close 1008
+  else if op = 9 then .pong (rx + consumed)
+  else .continue_ (rx + consumed)
+
+/-- The connection only keeps running while the cumulative client payload stays within 1 KiB. -/
+theorem rx_cap_enforced (rx consumed op r : Nat) (h : onClientFrame rx consumed op = .continue_ r ∨
+    onClientFrame rx consumed op = .pong r) : r ≤ 1024 ∧ r = rx + consumed := by
+  unfold onClientFrame at h
+  repeat (split at h; (· simp at h))
+  rename_i _ hcap _
+  split at h <;> (rcases h with h | h <;> simp at h) <;> (subst h; simp [maxRx] at hcap; omega)
+
+theorem client_data_frames_closed (rx consumed op : Nat) (hop : op = 0 ∨ op = 1 ∨ op = 2) :
+    onClientFrame rx consumed op = .close 1008 ∨ onClientFrame rx consumed op = .close 1009 := by
+  unfold onClientFrame
+  have : op ≠ 8 := by omega
+  simp only [this, ite_false]
+  split
+  · exact Or.inr rfl
+  · simp
+
+/-- Clean shutdown: stop sends Close 1000 to each subscriber and leaves no subscriptions. -/
+def stopFrames (h : Hub) : List (Nat × Nat) := h.clients.map (fun p => (p.1, 1000))
+
+theorem clean_shutdown_close_1000 {h h' : Hub} (hs : HubStep h h') (hstop : h'.stopped = true)
+    (hwas : h.stopped = false) : h'.clients = [] ∧ ∀ f ∈ stopFrames h, f.2 = 1000 := by
+  cases hs with
+  | stop => refine ⟨rfl, ?_⟩; intro f hf; simp [stopFrames] at hf; obtain ⟨_, _, _, rfl⟩ := hf; rfl
+  | join => simp_all
+  | joinFull => simp_all
+  | publish => simp_all
+  | leave => simp_all
+
+end DevReloadProtocolSafety
+
+-- ============================================================================
+-- 12. ByteRangeAndRateLimitSafety
+-- ============================================================================
+/- Specification model for RFC 9110 section 14 single byte-range resolution and the token-bucket admission
+   behind `WebErrRateLimited (retry-after)` in `lib/exp/web/types.aln`. A satisfiable range always yields
+   `0 <= start <= end < total` with `content_len = end - start + 1 <= total`; an empty representation never
+   yields a partial response. The bucket never exceeds capacity, refill is capped, allow deducts exactly `cost`,
+   and deny leaves the state untouched with a strictly positive `retry_after`. -/
+namespace ByteRangeAndRateLimitSafety
+
+inductive RangeSpec where
+  | fromTo (a b : Nat)
+  | from_ (a : Nat)
+  | suffix (n : Nat)
+
+inductive RangeOutcome where
+  | full
+  | part (s e : Nat)
+  | unsatisfiable
+deriving DecidableEq
+
+/-- RFC 9110 14.1.2 resolution; a syntactically invalid `a > b` spec is ignored (full 200 response). -/
+def resolveRange (total : Nat) : RangeSpec → RangeOutcome
+  | .fromTo a b =>
+    if b < a then .full
+    else if total ≤ a then .unsatisfiable
+    else .part a (min b (total - 1))
+  | .from_ a => if total ≤ a then .unsatisfiable else .part a (total - 1)
+  | .suffix n => if n = 0 ∨ total = 0 then .unsatisfiable else .part (total - min n total) (total - 1)
+
+def wellFormed : RangeSpec → Prop
+  | .fromTo a b => a ≤ b
+  | _ => True
+
+theorem range_partial_valid (total : Nat) (r : RangeSpec) (s e : Nat) (h : resolveRange total r = .part s e) :
+    s ≤ e ∧ e < total := by
+  cases r with
+  | fromTo a b =>
+    simp only [resolveRange] at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · cases h; constructor <;> omega
+  | from_ a =>
+    simp only [resolveRange] at h
+    split at h
+    · cases h
+    · cases h; constructor <;> omega
+  | suffix n =>
+    simp only [resolveRange] at h
+    split at h
+    · cases h
+    · cases h; constructor <;> omega
+
+theorem range_content_length_bounded (total : Nat) (r : RangeSpec) (s e : Nat)
+    (h : resolveRange total r = .part s e) : e - s + 1 ≤ total := by
+  have := range_partial_valid total r s e h
+  omega
+
+theorem empty_resource_unsatisfiable (r : RangeSpec) (hw : wellFormed r) :
+    resolveRange 0 r = .unsatisfiable := by
+  cases r with
+  | fromTo a b => simp [wellFormed] at hw; simp [resolveRange]; omega
+  | from_ a => simp [resolveRange]
+  | suffix n => simp [resolveRange]
+
+theorem empty_resource_never_partial (r : RangeSpec) (s e : Nat) : resolveRange 0 r ≠ .part s e := by
+  intro h
+  have := range_partial_valid 0 r s e h
+  omega
+
+theorem oversized_suffix_is_whole (total n : Nat) (ht : 0 < total) (hn : total ≤ n) :
+    resolveRange total (.suffix n) = .part 0 (total - 1) := by
+  have h1 : ¬ (n = 0 ∨ total = 0) := by omega
+  simp [resolveRange, h1, Nat.min_eq_right hn]
+
+structure Bucket where
+  tokens : Nat
+  cap : Nat
+  rate : Nat
+
+def Bucket.ok (b : Bucket) : Prop := b.tokens ≤ b.cap
+
+def refill (b : Bucket) (dt : Nat) : Bucket := { b with tokens := min b.cap (b.tokens + dt * b.rate) }
+
+inductive Decision where
+  | allow (b : Bucket)
+  | deny (b : Bucket) (retryAfter : Nat)
+
+/-- `retry_after` rounds the missing tokens up to whole refill intervals (at least 1). -/
+def take (b : Bucket) (cost : Nat) : Decision :=
+  if cost ≤ b.tokens then .allow { b with tokens := b.tokens - cost }
+  else .deny b ((cost - b.tokens + b.rate - 1) / max b.rate 1 + 1)
+
+theorem refill_capped (b : Bucket) (dt : Nat) : (refill b dt).tokens ≤ b.cap ∧ (refill b dt).cap = b.cap := by
+  simp [refill]; omega
+
+theorem refill_monotone (b : Bucket) (dt : Nat) (hb : b.ok) : b.tokens ≤ (refill b dt).tokens := by
+  simp [refill, Bucket.ok] at *; omega
+
+theorem take_allow_exact (b b' : Bucket) (cost : Nat) (h : take b cost = .allow b') :
+    cost ≤ b.tokens ∧ b'.tokens = b.tokens - cost ∧ b'.tokens + cost = b.tokens ∧ b'.cap = b.cap := by
+  unfold take at h
+  split at h
+  · cases h; rename_i hc; simp; omega
+  · cases h
+
+theorem take_deny_conservative (b b' : Bucket) (cost r : Nat) (h : take b cost = .deny b' r) :
+    b' = b ∧ b.tokens < cost ∧ 0 < r := by
+  unfold take at h
+  split at h
+  · cases h
+  · cases h; rename_i hc; exact ⟨rfl, by omega, Nat.succ_pos _⟩
+
+theorem bucket_inv_preserved (b : Bucket) (cost dt : Nat) (hb : b.ok) :
+    (refill b dt).ok ∧ (match take b cost with
+      | .allow b' => b'.ok
+      | .deny b' _ => b'.ok) := by
+  refine ⟨(refill_capped b dt).1, ?_⟩
+  cases ht : take b cost with
+  | allow b' =>
+    have := take_allow_exact b b' cost ht
+    show b'.tokens ≤ b'.cap
+    simp [Bucket.ok] at hb
+    omega
+  | deny b' r =>
+    have := take_deny_conservative b b' cost r ht
+    show b'.ok
+    rw [this.1]; exact hb
+
+end ByteRangeAndRateLimitSafety
+
 end AlienWebSafety
 
 -- Axiom audits (every public theorem uses only standard Lean axioms, 0 sorryAx, 0 custom axioms)
@@ -1392,3 +2185,57 @@ end AlienWebSafety
 #print axioms AlienWebSafety.SafeHtmlStreamingSoundness.safeUrlStream_safe
 #print axioms AlienWebSafety.SafeHtmlStreamingSoundness.streaming_url_attr_safe
 #print axioms AlienWebSafety.SafeHtmlStreamingSoundness.streaming_soundness_witness
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.encodeLen_canonical
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.encodeLen_len
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.canonical_unique
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.header_len_by_payload
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.ext64_msb_clear
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.reserved_opcodes_rejected
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.accepted_header_wellformed
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.accepted_control_bounds
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.accepted_mask_policy
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.control_preserves_fragment_state
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.no_nested_data_start
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.orphan_continuation_rejected
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.fragment_state_closed
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.reserved_close_codes_rejected
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.close_payload_never_reserved
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.mask_involutive
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.mask_length
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.origin_gate_sound
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.origin_gate_empty_allowlist
+#print axioms AlienWebSafety.WsRfc6455FramingSafety.origin_gate_rejects_duplicates
+#print axioms AlienWebSafety.StaticBundleCspSafety.safeLoop_no_bad_byte
+#print axioms AlienWebSafety.StaticBundleCspSafety.safeLoop_no_dotdot
+#print axioms AlienWebSafety.StaticBundleCspSafety.safePath_sound
+#print axioms AlienWebSafety.StaticBundleCspSafety.manifest_keys_safe
+#print axioms AlienWebSafety.StaticBundleCspSafety.resolve_in_manifest
+#print axioms AlienWebSafety.StaticBundleCspSafety.traversal_never_resolves
+#print axioms AlienWebSafety.StaticBundleCspSafety.nosniff_on_every_branch
+#print axioms AlienWebSafety.StaticBundleCspSafety.sw_files_no_cache
+#print axioms AlienWebSafety.StaticBundleCspSafety.profileA_empty_nonce
+#print axioms AlienWebSafety.StaticBundleCspSafety.profileA_never_unsafe
+#print axioms AlienWebSafety.StaticBundleCspSafety.strict_dynamic_requires_nonce
+#print axioms AlienWebSafety.StaticBundleCspSafety.gzip_etag_distinct_from_raw
+#print axioms AlienWebSafety.DevReloadProtocolSafety.host_allowed_is_loopback
+#print axioms AlienWebSafety.DevReloadProtocolSafety.origin_allowed_is_loopback
+#print axioms AlienWebSafety.DevReloadProtocolSafety.bad_port_rejects_everything
+#print axioms AlienWebSafety.DevReloadProtocolSafety.upgrade_ok_requires_all
+#print axioms AlienWebSafety.DevReloadProtocolSafety.missing_subproto_rejected
+#print axioms AlienWebSafety.DevReloadProtocolSafety.hub_inv
+#print axioms AlienWebSafety.DevReloadProtocolSafety.publish_rev_monotonic
+#print axioms AlienWebSafety.DevReloadProtocolSafety.subscriber_never_misses_revision
+#print axioms AlienWebSafety.DevReloadProtocolSafety.client_cap_respected
+#print axioms AlienWebSafety.DevReloadProtocolSafety.rx_cap_enforced
+#print axioms AlienWebSafety.DevReloadProtocolSafety.client_data_frames_closed
+#print axioms AlienWebSafety.DevReloadProtocolSafety.clean_shutdown_close_1000
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.range_partial_valid
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.range_content_length_bounded
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.empty_resource_unsatisfiable
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.empty_resource_never_partial
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.oversized_suffix_is_whole
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.refill_capped
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.refill_monotone
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.take_allow_exact
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.take_deny_conservative
+#print axioms AlienWebSafety.ByteRangeAndRateLimitSafety.bucket_inv_preserved
