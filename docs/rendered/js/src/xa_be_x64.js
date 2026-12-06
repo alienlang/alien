@@ -1212,6 +1212,10 @@ function xaBeX64RtFixedArityB(rtName) {
 function xaBeX64RtFixedArity1(rtName) {
   if ((al_len(rtName) < 6n)) {
     return -1n;
+  } else if (al_truthy(xaWordRtArity2P(rtName))) {
+    return 2n;
+  } else if (al_truthy(xaWordRtArity1P(rtName))) {
+    return 1n;
   } else if (((al_at(rtName, 3n) === 98n) && (al_at(rtName, 4n) === 95n))) {
     return xaBeX64RtFixedArityB(rtName);
   } else {

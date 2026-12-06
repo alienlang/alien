@@ -741,7 +741,7 @@ def xa_uq_fresh_prod_type(hn, argc):
         return "i64-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "f64-vec-from-list")) or
         (al_equal(argc, 2) and
-            al_truthy(xa_str_in(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))):
+            al_truthy(xa_str_in(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))):
         return "f64-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "f32-vec-from-list")) or
         (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))):

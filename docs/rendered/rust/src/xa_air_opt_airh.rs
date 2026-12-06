@@ -314,6 +314,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f64_sqrt") ||
         (rtn == "rt_f64_box") ||
         (rtn == "rt_b_f64_vec_ref") ||
+        al_truthy(&(xa_word_rt_f64_p(rtn))) ||
         (rtn == "rt_b_f32_vec_ref") ||
         (rtn == "rt_b_f32_vec_sum") ||
         (rtn == "rt_b_f32_vec_dot") ||
@@ -327,6 +328,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_str") ||
         (rtn == "rt_b_string_downcase") ||
         (rtn == "rt_b_string_append") ||
+        (xa_word_rt_kind(rtn) == "string") ||
         (rtn == "rt_str_append2") ||
         (rtn == "rt_b_symbol_to_string") ||
         (rtn == "rt_b_string_ref") ||
@@ -443,7 +445,8 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_bytes_to_f64_vec") ||
         (rtn == "rt_ffi_read_f64_vec") ||
         (rtn == "rt_b_f64_vec_scatter_add") ||
-        (rtn == "rt_b_f64_vec_mul_add1")) {
+        (rtn == "rt_b_f64_vec_mul_add1") ||
+        (rtn == "rt_b_f64_vec_make")) {
         vec!["kind", "f64-vec"]
     } else {
         None

@@ -1216,7 +1216,7 @@ func xaBuiltinInfoF64(name any) any {
 	} else if alEqual(name, "f64-vec-mask-dot") {
 		return []any{4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -4139,7 +4139,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "spawn", "make-pid")))) {
 				return "pid"
 			} else {
-				return 0
+				return xaWordRetType(hname, argc)
 			}
 		}
 	}

@@ -1086,7 +1086,7 @@ func xaUqFreshProdType(hn any, argc any) any {
 		return "i64-vec"
 	} else if ((alEqual(argc, 1) && alEqual(hn, "f64-vec-from-list")) ||
 		(alEqual(argc, 2) &&
-			alTruthy(xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))) {
+			alTruthy(xaStrIn(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))) {
 		return "f64-vec"
 	} else if ((alEqual(argc, 1) && alEqual(hn, "f32-vec-from-list")) ||
 		(alEqual(argc, 2) && alTruthy(xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) {

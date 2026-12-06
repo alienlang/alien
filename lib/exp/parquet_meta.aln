@@ -75,11 +75,7 @@
   ;; Builds 2^(e - 1075) for e in [1, 2046] (index 0 repeats 2^-1074 for subnormals), then +inf at 2047 and the
   ;; canonical NaN at 2048; one exact multiply turns a significand into its double.
   (def pow2-table () -> f64-vec
-    (pow2-fill (f64-vec-from-list (pow2-zeros 2049 nil)) 1 (f64 "4.9406564584124654e-324")))
-
-  ;; Builds the zero list that sizes the table.
-  (def- pow2-zeros ((n i64) (acc (list f64))) -> (list f64)
-    (if (fx= n 0) acc (pow2-zeros (fx- n 1) (cons 0.0 acc))))
+    (pow2-fill (f64-vec-make 2049 0.0) 1 (f64 "4.9406564584124654e-324")))
 
   ;; Doubles exactly from the smallest subnormal upward.
   (def- pow2-fill ((tb !f64-vec) (i i64) (x f64)) -> !f64-vec

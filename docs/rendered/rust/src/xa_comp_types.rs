@@ -1601,6 +1601,12 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                     } else {
                         1
                     }
+                } else if ((argc == 2) && (hn == "f64-vec-make")) {
+                    if (idx == 0) {
+                        1
+                    } else {
+                        0
+                    }
                 } else if ((argc == 1) && (hn == "force")) {
                     "future"
                 } else {
@@ -1693,7 +1699,7 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                 } else if ((argc == 2) && (idx == 0) && (hn == "has")) {
                     "map"
                 } else {
-                    0
+                    xa_word_arg_type(hn, argc, idx)
                 }
             }
             100 | 103 | 109 => {

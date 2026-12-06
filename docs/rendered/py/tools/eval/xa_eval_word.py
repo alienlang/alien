@@ -40,6 +40,18 @@ xae_def_b(xae_b_strbuf_push_u56, "strbuf-push-u56!", strbuf_push_u56_bang, any, 
 
 xae_def_b(xae_b_strbuf_push_u64, "strbuf-push-u64!", strbuf_push_u64_bang, any, any)
 
+xae_def_b_bytes_at(xae_b_bytes_f64_at, "bytes-f64-at", 8, bytes_f64_at)
+
+xae_def_b_bytes_at(xae_b_bytes_f32_at, "bytes-f32-at", 4, bytes_f32_at)
+
+xae_def_b_bytes_at(xae_b_bytes_f64be_at, "bytes-f64be-at", 8, bytes_f64be_at)
+
+xae_def_b(xae_b_f64_vec_make, "f64-vec-make", f64_vec_make, any, any)
+
+xae_def_b(xae_b_bytes_ascii_upcase, "bytes-ascii-upcase", bytes_ascii_upcase, str)
+
+xae_def_b(xae_b_bytes_ascii_downcase, "bytes-ascii-downcase", bytes_ascii_downcase, str)
+
 # Registers the word builtins in the global binding map built by xae-make-env-ex.
 def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
     return xae_reg_builtins(
@@ -53,7 +65,13 @@ def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
             sym("strbuf-push-u16!"),
             sym("strbuf-push-u32!"),
             sym("strbuf-push-u56!"),
-            sym("strbuf-push-u64!")
+            sym("strbuf-push-u64!"),
+            sym("bytes-f64-at"),
+            sym("bytes-f32-at"),
+            sym("bytes-f64be-at"),
+            sym("f64-vec-make"),
+            sym("bytes-ascii-upcase"),
+            sym("bytes-ascii-downcase")
         ]
     )
 
@@ -78,6 +96,18 @@ def xae_dispatch_word(bname, arg_vals, genv):
         return xae_b_strbuf_push_u56(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("strbuf-push-u64!")):
         return xae_b_strbuf_push_u64(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-f64-at")):
+        return xae_b_bytes_f64_at(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-f32-at")):
+        return xae_b_bytes_f32_at(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-f64be-at")):
+        return xae_b_bytes_f64be_at(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("f64-vec-make")):
+        return xae_b_f64_vec_make(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-ascii-upcase")):
+        return xae_b_bytes_ascii_upcase(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-ascii-downcase")):
+        return xae_b_bytes_ascii_downcase(arg_vals, genv)
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 

@@ -472,6 +472,8 @@ function xaBeA64RtNogcP(rtName) {
 function xaBeA64RtFixedArity1(rtName) {
   if (al_truthy(xaWordRtArity2P(rtName))) {
     return 2n;
+  } else if (al_truthy(xaWordRtArity1P(rtName))) {
+    return 1n;
   } else {
     switch (al_len(rtName)) {
       case 6n:

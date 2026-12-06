@@ -748,7 +748,8 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
         "i64-vec"
     } else if (((argc == 1) && (bn == "f64-vec-from-list")) ||
         ((argc == 2) &&
-            ((bn == "f64-vec-add") ||
+            ((bn == "f64-vec-make") ||
+                (bn == "f64-vec-add") ||
                 (bn == "f64-vec-mul") ||
                 (bn == "f64-vec-scale") ||
                 (bn == "ffi-read-f64-vec")))) {

@@ -1393,6 +1393,11 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                     return "f64-vec"
                 else:
                     return 1
+            elif (al_equal(argc, 2) and al_equal(hn, "f64-vec-make")):
+                if al_equal(idx, 0):
+                    return 1
+                else:
+                    return 0
             elif (al_equal(argc, 1) and al_equal(hn, "force")):
                 return "future"
             else:
@@ -1473,7 +1478,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
             elif (al_equal(argc, 2) and al_equal(idx, 0) and al_equal(hn, "has")):
                 return "map"
             else:
-                return 0
+                return xa_word_arg_type(hn, argc, idx)
         elif al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 109):
             if (al_equal(argc, 1) and al_equal(hn, "monitor")):
                 return "pid"

@@ -73,7 +73,7 @@
              (xaire-trap "type" "rt_i64_to_val expects i64")))))
       ;; Virtual AIR-L heap values never live in a native nursery or writable old space, so in-place fast paths take
       ;; the checked call.rt.
-      (("rt_w1d_in_nursery" "rt_w1d_strbuf_writable")
+      (("rt_w1d_in_nursery" "rt_w1d_strbuf_writable" "rt_w1d_vec_writable")
        (xaire-req-arity 1 rname vals
          (values t (list (xaire-mk-i64 0)))))
       (("rt_b_f64_add" "rt_b_f64_sub" "rt_b_f64_mul" "rt_b_f64_div")
@@ -199,6 +199,13 @@
            (if (stringp dv)
              (values t (list (xaire-wrap-arena (string-downcase dv) astk)))
              (xaire-trap "type" "rt_b_string_downcase expects string")))))
+      (("rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase")
+       (xaire-req-arity 1 rname vals
+         (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))
+           (cond
+             ((not (stringp dv)) (xaire-trap "type" "Expected string"))
+             ((equal rname "rt_b_bytes_ascii_upcase") (values t (list (xaire-wrap-arena (bytes-ascii-upcase dv) astk))))
+             (t (values t (list (xaire-wrap-arena (bytes-ascii-downcase dv) astk))))))))
       ("rt_b_string_to_number"
        (xaire-req-arity 1 "rt_b_string_to_number" vals
          (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))
@@ -608,6 +615,9 @@
         ((and (stringp dv) (or (equal mty "i16") (equal mty "i32") (equal mty "i64")))
          (let ((word (xaire-host-str-load dv (+ off 2) (xaire-type-bytes mty) 0 0)))
            (if (null word) (values nil nil) (values t (xaire-mk-int-typed word mty)))))
+        ((and (stringp dv) (or (equal mty "f64") (equal mty "f32")) (>= off 14)
+              (<= (+ (- off 14) (if (equal mty "f64") 8 4)) (len dv)))
+         (values t (xaire-mk-f64 (if (equal mty "f64") (bytes-f64-at dv (- off 14)) (bytes-f32-at dv (- off 14))))))
         ((and (mapp dv) (= off 3))
          (values t (xaire-mk-i64 (xaire-map-count dv))))
         ((and (mapp dv) (= off 11))
@@ -654,7 +664,7 @@
       (if (null b) nil (xaire-host-str-load s o w (+ k 1) (+ acc (* b (xaire-pow2 (* 8 k)))))))))
 
 ;; Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
-;; words anywhere in the string object).
+;; words anywhere in the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
 (def xaire-host-loadx-shortcut ((base any) (idx any) (scale any) (disp any) (mty any) (dgen xaae-gen-set))
   (bind (okd dv) (xaire-deref base dgen)
     (cond
@@ -672,6 +682,11 @@
          (if (null word)
            (values 'err (list 'trap "bounds" (cat "l.loadx " (str mty) " outside the string object")))
            (values t (xaire-mk-int-typed word mty)))))
+      ((and (stringp dv) (or (equal mty "f64") (equal mty "f32")))
+       (let ((p (- (+ (* idx scale) disp) 14)))
+         (if (or (< p 0) (> (+ p (if (equal mty "f64") 8 4)) (len dv)))
+           (values 'err (list 'trap "bounds" (cat "l.loadx " (str mty) " outside the string payload")))
+           (values t (xaire-mk-f64 (if (equal mty "f64") (bytes-f64-at dv p) (bytes-f32-at dv p)))))))
       (t (values nil nil)))))
 
 ;; Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).

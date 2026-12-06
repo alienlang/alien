@@ -1017,7 +1017,7 @@ xa_uq_fresh_prod_type(Hn, Argc) ->
                     true -> "i64-vec";
                     false -> case (((Argc =:= 1) andalso (Hn =:= "f64-vec-from-list")) orelse
                         ((Argc =:= 2) andalso
-                            al_truthy(xa_str_in(Hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))) of
+                            al_truthy(xa_str_in(Hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))) of
                         true -> "f64-vec";
                         false -> case (((Argc =:= 1) andalso (Hn =:= "f32-vec-from-list")) orelse
                             ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) of
