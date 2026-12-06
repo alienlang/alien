@@ -298,7 +298,7 @@
                    (and (fx<= slen 2) (fx= (byte path pos) 46) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
                    (and (fx>= sep 0) (fx= next n)))
              nil
-             (let* ((st-child (static-list-find sl path pos slen))
+             (let* ((st-child (if (null sl) nil (static-list-find sl path pos slen)))
                     (st-hit (if (null st-child) nil (trie-match st-child path next n caps))))
                (if (not (null st-hit))
                  st-hit
