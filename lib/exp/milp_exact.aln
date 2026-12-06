@@ -1,7 +1,50 @@
 ;;; Exact signs of finite binary64 dot products used by MILP certificates.
 (module exp.milp_exact
   (import exp.stats_num :as n)
-  (export residual-sign)
+  (export residual-sign rationalize-vec)
+
+  ;; Greatest common divisor of positive fixnum denominators.
+  (def- gcd-i64 ((a i64) (b i64)) -> i64
+    (if (fx= b 0) a (gcd-i64 b (fx- a (fx* (fx/ a b) b)))))
+
+  ;; Largest finite absolute entry of d, or -1.0 if any entry is non-finite.
+  (def- max-abs ((d f64-vec) (i i64) (best f64)) -> f64
+    (if (fx= i (len d)) best
+      (let ((v (n/abs (f64-vec-ref d i))))
+        (if (not (n/finite? v)) -1.0 (max-abs d (fx+ i 1) (n/max-f best v))))))
+
+  ;; Continued-fraction best rational convergent p/q to x in [0, 1] with 1 <= q <= max-den.
+  (def- cf-approx ((x f64) (max-den i64) (p0 i64) (q0 i64) (p1 i64) (q1 i64) (steps i64)) -> (values i64 i64)
+    (if (or (not (n/finite? x)) (f64> x 1e15)) (values p1 q1)
+      (let ((a (f64->int x)))
+        (if (and (fx> q1 0) (fx> a (fx/ (fx- max-den q0) q1))) (values p1 q1)
+          (let ((p2 (fx+ (fx* a p1) p0)) (q2 (fx+ (fx* a q1) q0)) (rem (f64- x (f64 a))))
+            (if (or (fx<= steps 1) (f64< rem 1e-12)) (values p2 q2)
+              (cf-approx (f64/ 1.0 rem) max-den p1 q1 p2 q2 (fx- steps 1))))))))
+
+  ;; Scales rationalized entries by the common denominator L, preserving exact original signs.
+  (def- rat-build ((d f64-vec) (ps i64-vec) (qs i64-vec) (lcm i64) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx= j (len d)) out
+      (let* ((mag (f64 (fx* (fx/ lcm (i64-vec-ref qs j)) (i64-vec-ref ps j))))
+             (v (if (and (f64> mag 0.0) (f64< (f64-vec-ref d j) 0.0)) (f64- 0.0 mag) mag)))
+        (rat-build d ps qs lcm (put out j v) (fx+ j 1)))))
+
+  ;; Collects bounded rational convergents and builds the integer-scaled vector, or nil on LCM overflow past 2^52.
+  (def- rat-collect ((d f64-vec) (mx f64) (max-den i64) (ps !i64-vec) (qs !i64-vec) (j i64) (lcm i64)) -> (? f64-vec)
+    (if (fx= j (len d)) (rat-build d ps qs lcm (f64-vec-make (len d) 0.0) 0)
+      (let ((r (f64/ (n/abs (f64-vec-ref d j)) mx)))
+        (if (f64< r 1e-13)
+          (rat-collect d mx max-den (put ps j 0) (put qs j 1) (fx+ j 1) lcm)
+          (bind ((p i64) (q i64)) (cf-approx r max-den 0 1 1 0 24)
+            (let ((step (fx/ q (gcd-i64 lcm q))))
+              (if (fx> lcm (fx/ 4503599627370496 step)) nil
+                (rat-collect d mx max-den (put ps j p) (put qs j q) (fx+ j 1) (fx* lcm step)))))))))
+
+  ;; Returns an exact integer-valued binary64 multiple of a candidate direction, or nil if no bounded rational fits.
+  (def rationalize-vec ((d f64-vec) (max-den i64)) -> (? f64-vec)
+    (let ((mx (max-abs d 0 0.0)) (w (len d)))
+      (if (or (fx= w 0) (not (f64> mx 0.0))) nil
+        (rat-collect d mx max-den (i64-vec-make w 0) (i64-vec-make w 1) 0 1))))
 
   ;; A signed integer significand times 2^exponent, including subnormals.
   (struct Dyadic (value int) (exponent i64))
