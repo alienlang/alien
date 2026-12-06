@@ -1,4 +1,4 @@
-# Experimental library cross-language benchmarks
+# Extension library cross-language benchmarks
 
 Run from the repository root on Linux after building the toolchain:
 
