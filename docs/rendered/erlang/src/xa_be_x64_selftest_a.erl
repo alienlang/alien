@@ -2579,7 +2579,8 @@ xa_be_x64_selftest_c4(S) ->
         "_p2_",
         xa_cmod_xcmpure(Cmod0),
         xa_cmod_xcmo2(Cmod0),
-        xa_cmod_xcmqlbls(Cmod0)
+        xa_cmod_xcmqlbls(Cmod0),
+        nil
     ),
     ParLblOk = (al_car(xa_be_x64_new_data_lbl("xjtbl_", [nil, nil, ParCmod])) =:= "_p2_xjtbl_1"),
     NegChk = xa_be_x64_check_ir([[0, "xfn_bad"], [21]], true, 2),

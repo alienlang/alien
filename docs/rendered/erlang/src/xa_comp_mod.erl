@@ -19841,7 +19841,8 @@ xa_air_m4b_worker_cmod(Mod, Prof) ->
         xa_cmod_xcmobjpfx(Mod),
         xa_cmod_xcmpure(Mod),
         xa_cmod_o2_p(Mod),
-        xa_cmod_xcmqlbls(Mod)
+        xa_cmod_xcmqlbls(Mod),
+        nil
     ).
 
 %% Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
@@ -21146,11 +21147,11 @@ xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, C
     end,
     Rtdata = xa_air_m4b_rt_data_opts(BcloRefs, JitSyms),
     Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
-    xa_stream_finish_elf_opts(
+    xa_dwarf_finish_elf(
+        Modf,
         Sstf,
         Rtdata,
         Udata,
-        0,
         case al_truthy(JitNoteP) of
             true -> ("M4B_X64_" ++ "JIT_V01");
             false -> nil
@@ -21341,11 +21342,11 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
             end,
             Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
             Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
-            xa_stream_finish_elf_opts(
+            xa_dwarf_finish_elf(
+                Modf,
                 Sstf,
                 Rtdata,
                 Udata,
-                0,
                 case al_truthy(JitNoteP) of
                     true -> ("M4B_X64_" ++ "JIT_V01");
                     false -> nil
@@ -21629,11 +21630,11 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                             end,
                             Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
                             Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
-                            xa_stream_finish_elf_opts(
+                            xa_dwarf_finish_elf(
+                                Modf,
                                 Sstf,
                                 Rtdata,
                                 Udata,
-                                0,
                                 case al_truthy(JitNoteP) of
                                     true -> ("M4B_X64_" ++ "JIT_V01");
                                     false -> nil
@@ -21699,11 +21700,11 @@ xa_air_m4b_finish_hmod(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod) ->
     end,
     Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
     Udata = xa_build_user_data_pooled(Modf),
-    xa_stream_finish_elf_opts(
+    xa_dwarf_finish_elf(
+        Modf,
         Sstf,
         Rtdata,
         Udata,
-        0,
         case al_truthy(JitNoteP) of
             true -> ("M4B_X64_" ++ "JIT_V01");
             false -> nil
@@ -23302,7 +23303,7 @@ xa_obj_cli_parse(Av, Opts) ->
                                                                                             true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "file", al_car(Rest)));
                                                                                             false -> case (A =:= "--aln-manifest") of
                                                                                                 true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "manifest", al_car(Rest)));
-                                                                                                false -> error(("xa-compile-air-obj-cli: unknown option: " ++ al_str(A)))
+                                                                                                false -> xa_dwarf_obj_cli_opt(A, Rest, Opts)
                                                                                             end
                                                                                         end
                                                                                     end
@@ -23415,7 +23416,7 @@ xa_compile_air_obj_cli() ->
         NurseryBytes,
         (not al_null(maps:get("eval-host", Opts, nil)))
     ),
-    0.
+    xa_dwarf_obj_cli_post(Opts, OutObj).
 
 %% The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60
 %% and more always pass), see `xa-jit-sym-len-mask`. A call-free loop (one tag and one length test per entry, no string
