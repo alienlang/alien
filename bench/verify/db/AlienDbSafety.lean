@@ -2,8 +2,9 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves nine core database invariants using only Lean 4 core Init (zero Mathlib, zero sorry,
-  zero native_decide, standard kernel axioms only):
+  Proves thirteen core database invariants (107 sealed public theorems in this file, plus 10
+  `--verify` contract proofs = 117 total, 22 private helper lemmas, 0 `sorry`) using only Lean 4
+  core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
     2. WAL Crash-Recovery Atomicity (wal_recovery_atomic, wal_torn_tail_preserves_committed,
@@ -38,6 +39,18 @@
        one-way rw histories, arbitrary-length serializability acyclicity over (wr, ww, rw)
        dependency paths via a strict potential function, and explicit summarized-flag SIREAD
        GC (`ssiGcStep`) preserving sticky `hasOutConflict`/`hasInConflict` across pruning.
+   10. B*-Tree Sibling Redistribution (`pager.aln`): strict sortedness and separator
+       preservation under right/left sibling shifts, exact entry-count and membership
+       conservation, and key-lookup equivalence across the redistributed leaf pair.
+   11. PITR WAL-Prefix Monotonicity & Recovery Soundness (`pitr.aln`): prefix monotonicity
+       of LSN-bounded replay, zero post-disaster contamination, exact target recovery
+       equivalence, contiguous archive segment gap-freedom, and fail-closed CRC rejection.
+   12. Online Shard-Split Dual-Write Linearizability (`acr_elastic.aln`): disjoint total
+       keyspace partitioning, dual-write catchup mirror preservation across arbitrary write
+       sequences, cutover read equivalence, stale-epoch fencing, and strict epoch monotonicity.
+   13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln` / PG wire):
+       silent rollback, FIFO delivery of committed notifications on subscribed channels,
+       `UNLISTEN` delivery stop, channel isolation, and zero premature visibility before commit.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -1594,6 +1607,835 @@ theorem ssi_gc_preserves_sticky_out_conflict (H : List SsiTxnRec) (minActiveSnap
     · simp [ssiGcRetain, hout2]
     · simp [ssiIsPivotFlag, ssiRecordInConflict, ssiGcRetain, hout2]
 
+/-! ## 10. B*-Tree Sibling Redistribution (`pager.aln`) -/
+
+/-- Strictly ascending key order for a B*-tree leaf entry list `(key, val)`. -/
+inductive BStarSorted : List (Nat × Nat) → Prop where
+  | nil : BStarSorted []
+  | cons (x : Nat × Nat) (xs : List (Nat × Nat))
+      (hlt : ∀ y ∈ xs, x.1 < y.1) (hxs : BStarSorted xs) : BStarSorted (x :: xs)
+
+/-- Every key in `L` is strictly less than every key in `R`. -/
+def BStarAllLt (L R : List (Nat × Nat)) : Prop :=
+  ∀ x ∈ L, ∀ y ∈ R, x.1 < y.1
+
+private theorem bstar_sorted_append_iff (L R : List (Nat × Nat)) :
+    BStarSorted (L ++ R) ↔ BStarSorted L ∧ BStarSorted R ∧ BStarAllLt L R := by
+  induction L with
+  | nil =>
+    simp [BStarAllLt]
+    intro _
+    exact BStarSorted.nil
+  | cons a xs ih =>
+    constructor
+    · intro h
+      cases h with
+      | cons _ _ hlt hrest =>
+        have ⟨hxs, hR, hall⟩ := ih.mp hrest
+        refine ⟨BStarSorted.cons a xs (fun y hy => hlt y (List.mem_append_left R hy)) hxs, hR, ?_⟩
+        intro x hx y hy
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hxs'
+        · exact hlt y (List.mem_append_right xs hy)
+        · exact hall x hxs' y hy
+    · intro ⟨hL, hR, hall⟩
+      cases hL with
+      | cons _ _ hlt hxs =>
+        apply BStarSorted.cons
+        · intro y hy
+          change y ∈ xs ++ R at hy
+          rw [List.mem_append] at hy
+          rcases hy with hy | hy
+          · exact hlt y hy
+          · exact hall a (List.Mem.head xs) y hy
+        · exact ih.mpr ⟨hxs, hR, fun x hx y hy => hall x (List.Mem.tail a hx) y hy⟩
+
+/-- Shift `m` rightmost entries from left leaf `L` into right leaf `R`. -/
+def bstarShiftRight (L R : List (Nat × Nat)) (m : Nat) :
+    List (Nat × Nat) × List (Nat × Nat) :=
+  let cut := L.length - m
+  (L.take cut, L.drop cut ++ R)
+
+/-- Shift `m` leftmost entries from right leaf `R` into left leaf `L`. -/
+def bstarShiftLeft (L R : List (Nat × Nat)) (m : Nat) :
+    List (Nat × Nat) × List (Nat × Nat) :=
+  (L ++ R.take m, R.drop m)
+
+/-- Minimum key of a non-empty leaf (used as the parent separator key `newSep`). -/
+def bstarMinKey : List (Nat × Nat) → Nat
+  | [] => 0
+  | x :: _ => x.1
+
+/-- Linear key lookup in a single leaf. -/
+def bstarLeafLookup : List (Nat × Nat) → Nat → Option Nat
+  | [], _ => none
+  | (k', v) :: rest, k => if k == k' then some v else bstarLeafLookup rest k
+
+/-- Two-leaf routed lookup using parent separator `sep`: keys `< sep` go left, `>= sep` go right. -/
+def bstarTwoLeafLookup (L R : List (Nat × Nat)) (sep k : Nat) : Option Nat :=
+  if k < sep then bstarLeafLookup L k else bstarLeafLookup R k
+
+private theorem bstar_leafLookup_none_of_lt (L : List (Nat × Nat)) (k : Nat)
+    (h : ∀ x ∈ L, x.1 < k) : bstarLeafLookup L k = none := by
+  induction L with
+  | nil => rfl
+  | cons x xs ih =>
+    cases x with
+    | mk k' v =>
+      have hlt : k' < k := h (k', v) (List.Mem.head xs)
+      have hne : (k == k') = false := by
+        simp [beq_eq_false_iff_ne]
+        exact Nat.ne_of_gt hlt
+      simp only [bstarLeafLookup, hne]
+      exact ih (fun y hy => h y (List.Mem.tail (k', v) hy))
+
+private theorem bstar_leafLookup_none_of_gt (R : List (Nat × Nat)) (k : Nat)
+    (h : ∀ y ∈ R, k < y.1) : bstarLeafLookup R k = none := by
+  induction R with
+  | nil => rfl
+  | cons y ys ih =>
+    cases y with
+    | mk k' v =>
+      have hlt : k < k' := h (k', v) (List.Mem.head ys)
+      have hne : (k == k') = false := by
+        simp [beq_eq_false_iff_ne]
+        exact Nat.ne_of_lt hlt
+      simp only [bstarLeafLookup, hne]
+      exact ih (fun z hz => h z (List.Mem.tail (k', v) hz))
+
+private theorem bstar_leafLookup_append (L R : List (Nat × Nat)) (k : Nat) :
+    bstarLeafLookup (L ++ R) k =
+      match bstarLeafLookup L k with
+      | some v => some v
+      | none => bstarLeafLookup R k := by
+  induction L with
+  | nil => rfl
+  | cons x xs ih =>
+    cases x with
+    | mk k' v =>
+      simp only [List.cons_append, bstarLeafLookup]
+      by_cases heq : k = k'
+      · simp [heq]
+      · simp [beq_iff_eq, heq, ih]
+
+private theorem bstar_twoLeafLookup_eq_append (L R : List (Nat × Nat)) (sep k : Nat)
+    (hL : ∀ x ∈ L, x.1 < sep) (hR : ∀ y ∈ R, sep ≤ y.1) :
+    bstarTwoLeafLookup L R sep k = bstarLeafLookup (L ++ R) k := by
+  rw [bstar_leafLookup_append]
+  unfold bstarTwoLeafLookup
+  by_cases hk : k < sep
+  · simp only [hk, ↓reduceIte]
+    have hnone : bstarLeafLookup R k = none :=
+      bstar_leafLookup_none_of_gt R k (fun y hy => Nat.lt_of_lt_of_le hk (hR y hy))
+    cases hlook : bstarLeafLookup L k with
+    | some v => rfl
+    | none => exact hnone.symm
+  · simp only [hk, ↓reduceIte]
+    have hge : sep ≤ k := Nat.le_of_not_lt hk
+    have hnone : bstarLeafLookup L k = none :=
+      bstar_leafLookup_none_of_lt L k (fun x hx => Nat.lt_of_lt_of_le (hL x hx) hge)
+    rw [hnone]
+
+private theorem bstar_minKey_le_all (R : List (Nat × Nat)) (hR : BStarSorted R) :
+    ∀ y ∈ R, bstarMinKey R ≤ y.1 := by
+  cases hR with
+  | nil => intro y hy; cases hy
+  | cons a xs hlt _ =>
+    intro y hy
+    simp only [bstarMinKey]
+    simp only [List.mem_cons] at hy
+    rcases hy with rfl | hmem
+    · exact Nat.le_refl _
+    · exact Nat.le_of_lt (hlt y hmem)
+
+/-- 1. Shifting `m` rightmost keys from sorted left leaf `L` to sorted right leaf `R`
+    preserves strict sortedness of both leaves and the separator invariant `max(L') < newSep ≤ min(R')`. -/
+theorem bstar_shift_right_sorted (L R : List (Nat × Nat)) (m : Nat)
+    (hL : BStarSorted L) (hR : BStarSorted R) (hLR : BStarAllLt L R)
+    (hne : (bstarShiftRight L R m).2 ≠ []) :
+    let (L', R') := bstarShiftRight L R m
+    let newSep := bstarMinKey R'
+    BStarSorted L' ∧ BStarSorted R' ∧
+    (∀ x ∈ L', x.1 < newSep) ∧ (∀ y ∈ R', newSep ≤ y.1) := by
+  dsimp only [bstarShiftRight] at hne ⊢
+  have hcat : L.take (L.length - m) ++ (L.drop (L.length - m) ++ R) = L ++ R := by
+    rw [← List.append_assoc, List.take_append_drop]
+  have hcomb : BStarSorted (L ++ R) := (bstar_sorted_append_iff L R).mpr ⟨hL, hR, hLR⟩
+  rw [← hcat] at hcomb
+  have ⟨hL', hR', hall⟩ := (bstar_sorted_append_iff _ _).mp hcomb
+  refine ⟨hL', hR', ?_, bstar_minKey_le_all _ hR'⟩
+  intro x hx
+  cases hR'eq : L.drop (L.length - m) ++ R with
+  | nil => exact absurd hR'eq hne
+  | cons hd tl =>
+    simp only [bstarMinKey]
+    exact hall x hx hd (by rw [hR'eq]; exact List.Mem.head tl)
+
+/-- 2. Symmetric left shift from `R` into `L` preserves strict sortedness and `max(L') < newSep ≤ min(R')`. -/
+theorem bstar_shift_left_sorted (L R : List (Nat × Nat)) (m : Nat)
+    (hL : BStarSorted L) (hR : BStarSorted R) (hLR : BStarAllLt L R)
+    (hne : (bstarShiftLeft L R m).2 ≠ []) :
+    let (L', R') := bstarShiftLeft L R m
+    let newSep := bstarMinKey R'
+    BStarSorted L' ∧ BStarSorted R' ∧
+    (∀ x ∈ L', x.1 < newSep) ∧ (∀ y ∈ R', newSep ≤ y.1) := by
+  dsimp only [bstarShiftLeft] at hne ⊢
+  have hcat : (L ++ R.take m) ++ R.drop m = L ++ R := by
+    rw [List.append_assoc, List.take_append_drop]
+  have hcomb : BStarSorted (L ++ R) := (bstar_sorted_append_iff L R).mpr ⟨hL, hR, hLR⟩
+  rw [← hcat] at hcomb
+  have ⟨hL', hR', hall⟩ := (bstar_sorted_append_iff _ _).mp hcomb
+  refine ⟨hL', hR', ?_, bstar_minKey_le_all _ hR'⟩
+  intro x hx
+  cases hR'eq : R.drop m with
+  | nil => exact absurd hR'eq hne
+  | cons hd tl =>
+    simp only [bstarMinKey]
+    exact hall x hx hd (by rw [hR'eq]; exact List.Mem.head tl)
+
+/-- 3. Right sibling shift conserves total entry count: `|L'| + |R'| = |L| + |R|`. -/
+theorem bstar_shift_right_conserves_len (L R : List (Nat × Nat)) (m : Nat) :
+    (bstarShiftRight L R m).1.length + (bstarShiftRight L R m).2.length =
+      L.length + R.length := by
+  dsimp only [bstarShiftRight]
+  have hcat : L.take (L.length - m) ++ (L.drop (L.length - m) ++ R) = L ++ R := by
+    rw [← List.append_assoc, List.take_append_drop]
+  have hlen := congrArg List.length hcat
+  simp only [List.length_append] at hlen ⊢
+  exact hlen
+
+/-- 4. Right sibling shift conserves exact entry membership: `e ∈ L' ∨ e ∈ R' ↔ e ∈ L ∨ e ∈ R`. -/
+theorem bstar_shift_right_conserves_mem (L R : List (Nat × Nat)) (m : Nat) (e : Nat × Nat) :
+    (e ∈ (bstarShiftRight L R m).1 ∨ e ∈ (bstarShiftRight L R m).2) ↔ (e ∈ L ∨ e ∈ R) := by
+  dsimp only [bstarShiftRight]
+  have hcat : L.take (L.length - m) ++ (L.drop (L.length - m) ++ R) = L ++ R := by
+    rw [← List.append_assoc, List.take_append_drop]
+  rw [← List.mem_append, hcat, List.mem_append]
+
+/-- 5. Lookup in the redistributed two-leaf pair using `newSep` equals the original two-leaf lookup
+    for ALL keys `k`. -/
+theorem bstar_shift_right_lookup_exact (L R : List (Nat × Nat)) (m oldSep : Nat)
+    (hL : BStarSorted L) (hR : BStarSorted R) (hLR : BStarAllLt L R)
+    (hOldL : ∀ x ∈ L, x.1 < oldSep) (hOldR : ∀ y ∈ R, oldSep ≤ y.1)
+    (hne : (bstarShiftRight L R m).2 ≠ []) (k : Nat) :
+    let (L', R') := bstarShiftRight L R m
+    bstarTwoLeafLookup L' R' (bstarMinKey R') k = bstarTwoLeafLookup L R oldSep k := by
+  have ⟨_, _, hNewL, hNewR⟩ := bstar_shift_right_sorted L R m hL hR hLR hne
+  dsimp only [bstarShiftRight] at hNewL hNewR ⊢
+  rw [bstar_twoLeafLookup_eq_append _ _ (bstarMinKey _) k hNewL hNewR]
+  rw [bstar_twoLeafLookup_eq_append L R oldSep k hOldL hOldR]
+  have hcat : L.take (L.length - m) ++ (L.drop (L.length - m) ++ R) = L ++ R := by
+    rw [← List.append_assoc, List.take_append_drop]
+  rw [hcat]
+
+/-! ## 11. PITR WAL-Prefix Monotonicity & Recovery Soundness (`pitr.aln`) -/
+
+/-- Abstract committed multi-op APWR WAL transaction record with contiguous LSN range `[startLsn, endLsn]`
+    and commit timestamp, matching `PitrTxnRecord` in `lib/exp/db/pitr.aln`. -/
+structure PitrTxn where
+  startLsn : Nat
+  endLsn : Nat
+  commitTs : Nat
+  ops : List (Nat × Option Nat)
+  deriving DecidableEq, Repr
+
+abbrev PitrState := Nat → Option Nat
+
+def pitrApplyOp (st : PitrState) (kv : Nat × Option Nat) : PitrState :=
+  fun k => if k == kv.1 then kv.2 else st k
+
+def pitrApplyTxn (st : PitrState) (tx : PitrTxn) : PitrState :=
+  tx.ops.foldl pitrApplyOp st
+
+def pitrApplyLog (base : PitrState) (log : List PitrTxn) : PitrState :=
+  log.foldl pitrApplyTxn base
+
+/-- Stop-at-first-past-target LSN replay prefix, matching `replay-apws-loop` in `pitr.aln`. -/
+def replayLogUntilLsn (baseLsn targetLsn : Nat) : List PitrTxn → List PitrTxn
+  | [] => []
+  | tx :: rest =>
+    if tx.endLsn ≤ baseLsn then
+      replayLogUntilLsn baseLsn targetLsn rest
+    else if tx.endLsn ≤ targetLsn then
+      tx :: replayLogUntilLsn baseLsn targetLsn rest
+    else
+      []
+
+/-- Stop-at-first-past-target LSN state replay (`pitr-restore-to-lsn`). -/
+def replayUntilLsn (base : PitrState) (baseLsn targetLsn : Nat) : List PitrTxn → PitrState
+  | [] => base
+  | tx :: rest =>
+    if tx.endLsn ≤ baseLsn then
+      replayUntilLsn base baseLsn targetLsn rest
+    else if tx.endLsn ≤ targetLsn then
+      replayUntilLsn (pitrApplyTxn base tx) baseLsn targetLsn rest
+    else
+      base
+
+/-- Stop-at-first-past-target timestamp state replay (`pitr-restore-to-ts`). -/
+def replayUntilTs (base : PitrState) (baseLsn targetTs : Nat) : List PitrTxn → PitrState
+  | [] => base
+  | tx :: rest =>
+    if tx.endLsn ≤ baseLsn then
+      replayUntilTs base baseLsn targetTs rest
+    else if tx.commitTs ≤ targetTs then
+      replayUntilTs (pitrApplyTxn base tx) baseLsn targetTs rest
+    else
+      base
+
+private theorem replayUntilLsn_eq_applyLog (base : PitrState) (baseLsn targetLsn : Nat)
+    (wal : List PitrTxn) :
+    replayUntilLsn base baseLsn targetLsn wal =
+      pitrApplyLog base (replayLogUntilLsn baseLsn targetLsn wal) := by
+  induction wal generalizing base with
+  | nil => rfl
+  | cons tx rest ih =>
+    unfold replayUntilLsn replayLogUntilLsn
+    by_cases hbase : tx.endLsn ≤ baseLsn
+    · simp only [hbase, ↓reduceIte]
+      exact ih base
+    · by_cases htgt : tx.endLsn ≤ targetLsn
+      · simp only [hbase, htgt, ↓reduceIte, pitrApplyLog, List.foldl_cons]
+        exact ih (pitrApplyTxn base tx)
+      · simp only [hbase, htgt, ↓reduceIte, pitrApplyLog, List.foldl_nil]
+
+/-- 1. Stop-at-first-past-target LSN replay up to `t1 ≤ t2` always yields a prefix of the
+    replay log up to `t2` over arbitrary transaction lists. -/
+theorem pitr_prefix_monotone (baseLsn t1 t2 : Nat) (wal : List PitrTxn)
+    (hle : t1 ≤ t2) :
+    ∃ suf, replayLogUntilLsn baseLsn t2 wal = replayLogUntilLsn baseLsn t1 wal ++ suf := by
+  induction wal with
+  | nil => exact ⟨[], rfl⟩
+  | cons tx rest ih =>
+    unfold replayLogUntilLsn
+    by_cases hbase : tx.endLsn ≤ baseLsn
+    · simp only [hbase, ↓reduceIte]
+      exact ih
+    · by_cases h1 : tx.endLsn ≤ t1
+      · have h2 : tx.endLsn ≤ t2 := Nat.le_trans h1 hle
+        rcases ih with ⟨suf, hsuf⟩
+        refine ⟨suf, ?_⟩
+        simp only [hbase, h1, h2, ↓reduceIte, List.cons_append]
+        exact congrArg (List.cons tx) hsuf
+      · by_cases h2 : tx.endLsn ≤ t2
+        · refine ⟨tx :: replayLogUntilLsn baseLsn t2 rest, ?_⟩
+          simp only [hbase, h1, h2, ↓reduceIte, List.nil_append]
+        · exact ⟨[], by simp [hbase, h1, h2]⟩
+
+/-- 2. Any post-disaster transactions with `endLsn > targetLsn` have ZERO effect on
+    stop-at-first-past-target `replayUntilLsn`. -/
+theorem pitr_restore_excludes_post_disaster (base : PitrState) (baseLsn targetLsn : Nat)
+    (pre post : List PitrTxn)
+    (hpost : ∀ tx ∈ post, targetLsn < tx.endLsn) (hge : baseLsn ≤ targetLsn) :
+    replayUntilLsn base baseLsn targetLsn (pre ++ post) =
+      replayUntilLsn base baseLsn targetLsn pre := by
+  induction pre generalizing base with
+  | nil =>
+    cases post with
+    | nil => rfl
+    | cons tx rest =>
+      have hgt : targetLsn < tx.endLsn := hpost tx (List.Mem.head rest)
+      have hn1 : ¬ (tx.endLsn ≤ baseLsn) := by omega
+      have hn2 : ¬ (tx.endLsn ≤ targetLsn) := by omega
+      simp [replayUntilLsn, hn1, hn2]
+  | cons tx rest ih =>
+    simp only [List.cons_append, replayUntilLsn]
+    by_cases hbase : tx.endLsn ≤ baseLsn
+    · simp only [hbase, ↓reduceIte]
+      exact ih base
+    · by_cases htgt : tx.endLsn ≤ targetLsn
+      · simp only [hbase, htgt, ↓reduceIte]
+        exact ih (pitrApplyTxn base tx)
+      · simp [hbase, htgt]
+
+/-- 3. Restoring to `targetLsn` over `pre ++ post` equals applying `base` plus exactly `pre`
+    when every `tx ∈ pre` lies in `(baseLsn, targetLsn]` and every `tx ∈ post` has `endLsn > targetLsn`. -/
+theorem pitr_restore_exact_target (base : PitrState) (baseLsn targetLsn : Nat)
+    (pre post : List PitrTxn)
+    (hpre : ∀ tx ∈ pre, baseLsn < tx.endLsn ∧ tx.endLsn ≤ targetLsn)
+    (hpost : ∀ tx ∈ post, targetLsn < tx.endLsn) (hge : baseLsn ≤ targetLsn) :
+    replayUntilLsn base baseLsn targetLsn (pre ++ post) = pitrApplyLog base pre := by
+  rw [pitr_restore_excludes_post_disaster base baseLsn targetLsn pre post hpost hge]
+  rw [replayUntilLsn_eq_applyLog]
+  have hkeep : replayLogUntilLsn baseLsn targetLsn pre = pre := by
+    induction pre with
+    | nil => rfl
+    | cons tx rest ih =>
+      have hx := hpre tx (List.Mem.head rest)
+      have hn1 : ¬ (tx.endLsn ≤ baseLsn) := Nat.not_le_of_gt hx.1
+      simp only [replayLogUntilLsn, hn1, hx.2, ↓reduceIte]
+      exact congrArg (List.cons tx) (ih (fun y hy => hpre y (List.Mem.tail tx hy)))
+  rw [hkeep]
+
+/-- 4. Timestamp-target PITR (`pitr-restore-to-ts`): over `pre ++ post`, if every `tx ∈ pre` has
+    `baseLsn < endLsn` and `commitTs ≤ targetTs`, and every `tx ∈ post` has `baseLsn < endLsn`
+    and `commitTs > targetTs`, then `replayUntilTs` applies `pre` and excludes all of `post`. -/
+theorem pitr_restore_ts_excludes_post_disaster (base : PitrState) (baseLsn targetTs : Nat)
+    (pre post : List PitrTxn)
+    (hpre : ∀ tx ∈ pre, baseLsn < tx.endLsn ∧ tx.commitTs ≤ targetTs)
+    (hpost : ∀ tx ∈ post, baseLsn < tx.endLsn ∧ targetTs < tx.commitTs) :
+    replayUntilTs base baseLsn targetTs (pre ++ post) = pitrApplyLog base pre := by
+  induction pre generalizing base with
+  | nil =>
+    cases post with
+    | nil => rfl
+    | cons tx rest =>
+      have hx := hpost tx (List.Mem.head rest)
+      have hn1 : ¬ (tx.endLsn ≤ baseLsn) := Nat.not_le_of_gt hx.1
+      have hn2 : ¬ (tx.commitTs ≤ targetTs) := Nat.not_le_of_gt hx.2
+      simp [replayUntilTs, pitrApplyLog, hn1, hn2]
+  | cons tx rest ih =>
+    have hx := hpre tx (List.Mem.head rest)
+    have hn1 : ¬ (tx.endLsn ≤ baseLsn) := Nat.not_le_of_gt hx.1
+    simp only [List.cons_append, replayUntilTs, pitrApplyLog, List.foldl_cons, hn1, hx.2, ↓reduceIte]
+    exact ih (pitrApplyTxn base tx) (fun y hy => hpre y (List.Mem.tail tx hy))
+
+/-- Immutable archived WAL segment LSN range `[startLsn, endLsn]`. -/
+structure PitrSeg where
+  startLsn : Nat
+  endLsn : Nat
+  deriving DecidableEq, Repr
+
+/-- Gap-free contiguous archived WAL segment chain spanning `(baseLsn, tip]`. -/
+inductive PitrSegChain : Nat → List PitrSeg → Nat → Prop where
+  | nil (b : Nat) : PitrSegChain b [] b
+  | cons (b : Nat) (s : PitrSeg) (rest : List PitrSeg) (tip : Nat)
+      (hstart : s.startLsn = b + 1)
+      (hvalid : s.startLsn ≤ s.endLsn)
+      (hrest : PitrSegChain s.endLsn rest tip) :
+      PitrSegChain b (s :: rest) tip
+
+/-- 5. A contiguous archived WAL segment chain covers every LSN in `[baseLsn + 1, tip]` with no gap. -/
+theorem pitr_archive_contiguous_no_gap (baseLsn tip lsn : Nat) (segs : List PitrSeg)
+    (hchain : PitrSegChain baseLsn segs tip)
+    (hlo : baseLsn < lsn) (hhi : lsn ≤ tip) :
+    ∃ seg ∈ segs, seg.startLsn ≤ lsn ∧ lsn ≤ seg.endLsn := by
+  induction hchain with
+  | nil b =>
+    exact absurd hhi (Nat.not_le_of_gt hlo)
+  | cons b s rest t hstart hvalid _ ih =>
+    by_cases hle : lsn ≤ s.endLsn
+    · exact ⟨s, List.Mem.head rest, by omega, hle⟩
+    · have hgt : s.endLsn < lsn := Nat.lt_of_not_ge hle
+      rcases ih hgt hhi with ⟨seg, hmem, h1, h2⟩
+      exact ⟨seg, List.Mem.tail s hmem, h1, h2⟩
+
+/-- Abstract CRC-protected archive component (manifest or archived segment) with stored & computed CRC32C. -/
+structure PitrCrcItem where
+  storedCrc : Nat
+  computedCrc : Nat
+  deriving DecidableEq, Repr
+
+/-- Verify manifest CRC and every archived segment CRC in `segs` before loading `baseState`. -/
+def pitrVerifyChain (items : List PitrCrcItem) : Bool :=
+  items.foldl (fun ok it => ok && (it.storedCrc == it.computedCrc)) true
+
+def pitrVerifyArchiveAndLoad (manifest : PitrCrcItem) (segs : List PitrCrcItem)
+    (baseState : PitrState) : Option PitrState :=
+  if pitrVerifyChain (manifest :: segs) then some baseState else none
+
+private theorem pitrVerifyChain_false_init (items : List PitrCrcItem) :
+    items.foldl (fun ok it => ok && (it.storedCrc == it.computedCrc)) false = false := by
+  induction items with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.foldl_cons, Bool.false_and]
+    exact ih
+
+private theorem pitrVerifyChain_false_of_bad_mem (items : List PitrCrcItem) (bad : PitrCrcItem)
+    (hmem : bad ∈ items) (hbad : bad.storedCrc ≠ bad.computedCrc) :
+    pitrVerifyChain items = false := by
+  unfold pitrVerifyChain
+  induction items with
+  | nil => cases hmem
+  | cons x xs ih =>
+    simp only [List.foldl_cons, Bool.true_and]
+    cases hmem with
+    | head =>
+      have hne : (bad.storedCrc == bad.computedCrc) = false := by simp [beq_eq_false_iff_ne, hbad]
+      rw [hne]
+      exact pitrVerifyChain_false_init xs
+    | tail _ htail =>
+      cases hxeq : (x.storedCrc == x.computedCrc)
+      · exact pitrVerifyChain_false_init xs
+      · exact ih htail
+
+/-- 6. Any tampered/corrupt CRC in EITHER the PITR manifest OR ANY segment in an arbitrary
+    archived segment list causes `pitrVerifyArchiveAndLoad` to fail closed (`none`). -/
+theorem pitr_corrupt_manifest_rejected (manifest : PitrCrcItem) (segs : List PitrCrcItem)
+    (baseState : PitrState)
+    (hbad : manifest.storedCrc ≠ manifest.computedCrc ∨
+            ∃ s ∈ segs, s.storedCrc ≠ s.computedCrc) :
+    pitrVerifyArchiveAndLoad manifest segs baseState = none := by
+  unfold pitrVerifyArchiveAndLoad
+  have hfalse : pitrVerifyChain (manifest :: segs) = false := by
+    cases hbad with
+    | inl hm =>
+      exact pitrVerifyChain_false_of_bad_mem (manifest :: segs) manifest (List.Mem.head segs) hm
+    | inr hseg =>
+      rcases hseg with ⟨s, hs, hsbad⟩
+      exact pitrVerifyChain_false_of_bad_mem (manifest :: segs) s (List.Mem.tail manifest hs) hsbad
+  rw [hfalse]
+  rfl
+
+/-! ## 12. Online Shard-Split Dual-Write Linearizability (`acr_elastic.aln`) -/
+
+abbrev ShardMap := Nat → Option Nat
+
+inductive SplitPhase where
+  | SingleShard
+  | DualWriteCatchup
+  | Cutover
+  deriving DecidableEq, Repr
+
+structure ElasticRouter where
+  epoch : Nat
+  splitKey : Nat
+  phase : SplitPhase
+  parent : ShardMap
+  child : ShardMap
+
+def shardPut (s : ShardMap) (k : Nat) (v : Option Nat) : ShardMap :=
+  fun x => if x == k then v else s x
+
+def elasticDualWrite (r : ElasticRouter) (k : Nat) (v : Option Nat) : ElasticRouter :=
+  { r with
+    parent := shardPut r.parent k v
+    child := if k ≥ r.splitKey then shardPut r.child k v else r.child }
+
+def elasticDualWriteSeq (r : ElasticRouter) (ops : List (Nat × Option Nat)) : ElasticRouter :=
+  ops.foldl (fun acc kv => elasticDualWrite acc kv.1 kv.2) r
+
+def elasticCutover (r : ElasticRouter) : ElasticRouter :=
+  { r with epoch := r.epoch + 1, phase := .Cutover }
+
+def elasticRunRound (r : ElasticRouter) (ops : List (Nat × Option Nat)) : ElasticRouter :=
+  elasticCutover (elasticDualWriteSeq r ops)
+
+def elasticRunRounds (r : ElasticRouter) (rounds : List (List (Nat × Option Nat))) : ElasticRouter :=
+  rounds.foldl elasticRunRound r
+
+def elasticRead (r : ElasticRouter) (k : Nat) : Option Nat :=
+  match r.phase with
+  | .Cutover => if k < r.splitKey then r.parent k else r.child k
+  | _ => r.parent k
+
+def elasticAcceptEpoch (r : ElasticRouter) (reqEpoch : Nat) : Bool :=
+  decide (r.epoch ≤ reqEpoch)
+
+private theorem split_dual_write_step (r : ElasticRouter) (wk : Nat) (wv : Option Nat)
+    (hmir : ∀ k, k ≥ r.splitKey → r.child k = r.parent k) :
+    ∀ k, k ≥ (elasticDualWrite r wk wv).splitKey →
+      (elasticDualWrite r wk wv).child k = (elasticDualWrite r wk wv).parent k := by
+  intro k hk
+  dsimp only [elasticDualWrite] at hk ⊢
+  by_cases hwk : wk ≥ r.splitKey
+  · simp only [hwk, ↓reduceIte, shardPut]
+    by_cases heq : k = wk
+    · simp [heq]
+    · simp [beq_iff_eq, heq, hmir k hk]
+  · simp only [hwk, ↓reduceIte, shardPut]
+    have hne : k ≠ wk := by omega
+    simp [beq_iff_eq, hne, hmir k hk]
+
+private theorem split_dual_write_preserves_left_step (r : ElasticRouter) (wk : Nat) (wv : Option Nat) :
+    ∀ k, k < r.splitKey → (elasticDualWrite r wk wv).child k = r.child k := by
+  intro k hk
+  dsimp only [elasticDualWrite]
+  by_cases hwk : wk ≥ r.splitKey
+  · have hne : k ≠ wk := by omega
+    simp [hwk, shardPut, beq_iff_eq, hne]
+  · simp [hwk]
+
+private theorem split_dual_write_seq_splitKey (r : ElasticRouter) (ops : List (Nat × Option Nat)) :
+    (elasticDualWriteSeq r ops).splitKey = r.splitKey := by
+  induction ops generalizing r with
+  | nil => rfl
+  | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
+
+private theorem split_dual_write_seq_epoch (r : ElasticRouter) (ops : List (Nat × Option Nat)) :
+    (elasticDualWriteSeq r ops).epoch = r.epoch := by
+  induction ops generalizing r with
+  | nil => rfl
+  | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
+
+private theorem split_dual_write_seq_phase (r : ElasticRouter) (ops : List (Nat × Option Nat)) :
+    (elasticDualWriteSeq r ops).phase = r.phase := by
+  induction ops generalizing r with
+  | nil => rfl
+  | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
+
+/-- 1. Over any multi-step `DualWriteCatchup` write trace `ops`, writes partition cleanly at
+    `splitKey`: keys `< splitKey` never mutate `child`, while keys `>= splitKey` remain
+    strictly mirrored between `child` and `parent`. -/
+theorem split_partition_disjoint (r : ElasticRouter) (ops : List (Nat × Option Nat))
+    (hmir : ∀ k, k ≥ r.splitKey → r.child k = r.parent k) :
+    let r' := elasticDualWriteSeq r ops
+    (∀ k, k < r.splitKey → r'.child k = r.child k) ∧
+    (∀ k, k ≥ r.splitKey → r'.child k = r'.parent k) := by
+  induction ops generalizing r with
+  | nil => exact ⟨fun _ _ => rfl, hmir⟩
+  | cons kv rest ih =>
+    have hstep := split_dual_write_step r kv.1 kv.2 hmir
+    have hleft := split_dual_write_preserves_left_step r kv.1 kv.2
+    have ⟨hl, hr⟩ := ih (elasticDualWrite r kv.1 kv.2) hstep
+    refine ⟨?_, ?_⟩
+    · intro k hk
+      change (elasticDualWriteSeq (elasticDualWrite r kv.1 kv.2) rest).child k = r.child k
+      rw [hl k hk, hleft k hk]
+    · exact hr
+
+/-- 2. During `DualWriteCatchup`, every write to `k >= splitKey` is mirrored to child so
+    post-catchup child matches parent on all `k >= splitKey` after arbitrary write sequences. -/
+theorem split_dual_write_preserves_key (r : ElasticRouter) (ops : List (Nat × Option Nat))
+    (hmir : ∀ k, k ≥ r.splitKey → r.child k = r.parent k) :
+    let r' := elasticDualWriteSeq r ops
+    ∀ k, k ≥ r'.splitKey → r'.child k = r'.parent k := by
+  induction ops generalizing r with
+  | nil => exact hmir
+  | cons kv rest ih =>
+    exact ih (elasticDualWrite r kv.1 kv.2) (split_dual_write_step r kv.1 kv.2 hmir)
+
+/-- 3. After an arbitrary `DualWriteCatchup` write trace `ops` followed by cutover, reading any
+    key `k` through the post-cutover 2-shard router returns the EXACT value of the pre-cutover
+    1-shard router after `ops` for ALL keys `k`. -/
+theorem split_cutover_read_equivalence (r : ElasticRouter) (ops : List (Nat × Option Nat))
+    (hphase : r.phase = .DualWriteCatchup)
+    (hmir : ∀ k, k ≥ r.splitKey → r.child k = r.parent k) (k : Nat) :
+    elasticRead (elasticCutover (elasticDualWriteSeq r ops)) k =
+      elasticRead (elasticDualWriteSeq r ops) k := by
+  let r' := elasticDualWriteSeq r ops
+  have hp' : r'.phase = .DualWriteCatchup := by
+    change (elasticDualWriteSeq r ops).phase = .DualWriteCatchup
+    rw [split_dual_write_seq_phase, hphase]
+  have hmir' : ∀ x, x ≥ r'.splitKey → r'.child x = r'.parent x :=
+    split_dual_write_preserves_key r ops hmir
+  change elasticRead (elasticCutover r') k = elasticRead r' k
+  unfold elasticRead elasticCutover
+  rw [hp']
+  dsimp only
+  by_cases hk : k < r'.splitKey
+  · simp [hk]
+  · simp only [hk, ↓reduceIte]
+    exact hmir' k (Nat.le_of_not_lt hk)
+
+private theorem split_run_rounds_epoch (r : ElasticRouter)
+    (rounds : List (List (Nat × Option Nat))) :
+    (elasticRunRounds r rounds).epoch = r.epoch + rounds.length := by
+  induction rounds generalizing r with
+  | nil => simp [elasticRunRounds]
+  | cons ops rest ih =>
+    simp only [elasticRunRounds, List.foldl_cons, List.length_cons]
+    have h1 := ih (elasticRunRound r ops)
+    unfold elasticRunRounds at h1
+    rw [h1]
+    unfold elasticRunRound elasticCutover
+    dsimp only
+    rw [split_dual_write_seq_epoch]
+    omega
+
+/-- 4. Across any non-empty multi-round split trace `rounds`, the router epoch strictly increases
+    by `rounds.length` (`(elasticRunRounds r rounds).epoch > r.epoch`). -/
+theorem split_epoch_strictly_monotone (r : ElasticRouter)
+    (rounds : List (List (Nat × Option Nat))) (hne : rounds ≠ []) :
+    (elasticRunRounds r rounds).epoch > r.epoch := by
+  rw [split_run_rounds_epoch]
+  cases rounds with
+  | nil => exact absurd rfl hne
+  | cons _ _ => simp [List.length_cons]
+
+/-- 5. After any multi-round split trace `rounds`, EVERY stale routing epoch
+    `reqEpoch < r.epoch + rounds.length` (including every prior round's epoch) is rejected. -/
+theorem split_stale_epoch_rejected (r : ElasticRouter)
+    (rounds : List (List (Nat × Option Nat))) (reqEpoch : Nat)
+    (hstale : reqEpoch < r.epoch + rounds.length) :
+    elasticAcceptEpoch (elasticRunRounds r rounds) reqEpoch = false := by
+  unfold elasticAcceptEpoch
+  rw [split_run_rounds_epoch]
+  simp [Nat.not_le_of_gt hstale]
+
+/-! ## 13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln` / PG wire) -/
+
+structure NotifyMsg where
+  channel : Nat
+  payload : Nat
+  deriving DecidableEq, Repr
+
+structure NotifyListener where
+  subs : List Nat
+  inbox : List NotifyMsg
+  deriving DecidableEq, Repr
+
+structure NotifyTxn where
+  staged : List NotifyMsg
+  deriving DecidableEq, Repr
+
+structure NotifySys where
+  listener : NotifyListener
+  activeTxn : NotifyTxn
+  deriving DecidableEq, Repr
+
+/-- Multi-step transaction command trace for transactional `LISTEN`/`NOTIFY`. -/
+inductive TxnStep where
+  | stage (msg : NotifyMsg)
+  | noop
+  deriving DecidableEq, Repr
+
+def notifyUnlisten (l : NotifyListener) (ch : Nat) : NotifyListener :=
+  { l with subs := l.subs.filter (fun c => c != ch) }
+
+def notifyStage (sys : NotifySys) (msg : NotifyMsg) : NotifySys :=
+  { sys with activeTxn := { staged := sys.activeTxn.staged ++ [msg] } }
+
+def notifyRunStep (sys : NotifySys) : TxnStep → NotifySys
+  | .stage m => notifyStage sys m
+  | .noop => sys
+
+def notifyRunSteps (sys : NotifySys) (steps : List TxnStep) : NotifySys :=
+  steps.foldl notifyRunStep sys
+
+def stagedFromSteps : List TxnStep → List NotifyMsg
+  | [] => []
+  | .stage m :: rest => m :: stagedFromSteps rest
+  | .noop :: rest => stagedFromSteps rest
+
+def notifyDeliver (l : NotifyListener) (msgs : List NotifyMsg) : NotifyListener :=
+  { l with inbox := l.inbox ++ msgs.filter (fun m => l.subs.contains m.channel) }
+
+def notifyCommit (sys : NotifySys) : NotifySys :=
+  { listener := notifyDeliver sys.listener sys.activeTxn.staged, activeTxn := { staged := [] } }
+
+def notifyRollback (sys : NotifySys) : NotifySys :=
+  { sys with activeTxn := { staged := [] } }
+
+private theorem list_filter_all_true {α : Type} (p : α → Bool) (xs : List α)
+    (h : ∀ x ∈ xs, p x = true) : xs.filter p = xs := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.filter_cons, h a (List.Mem.head rest)]
+    exact congrArg (List.cons a) (ih (fun y hy => h y (List.Mem.tail a hy)))
+
+private theorem list_filter_all_false {α : Type} (p : α → Bool) (xs : List α)
+    (h : ∀ x ∈ xs, p x = false) : xs.filter p = [] := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.filter_cons, h a (List.Mem.head rest)]
+    exact ih (fun y hy => h y (List.Mem.tail a hy))
+
+private theorem list_contains_false_of_not_mem (xs : List Nat) (x : Nat)
+    (h : ∀ y ∈ xs, y ≠ x) : xs.contains x = false := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+    have hne : (x == a) = false := by
+      simp [beq_eq_false_iff_ne]
+      exact (h a (List.Mem.head rest)).symm
+    simp only [List.contains, List.elem, hne]
+    exact ih (fun y hy => h y (List.Mem.tail a hy))
+
+private theorem notifyRunSteps_listener (sys : NotifySys) (steps : List TxnStep) :
+    (notifyRunSteps sys steps).listener = sys.listener := by
+  induction steps generalizing sys with
+  | nil => rfl
+  | cons st rest ih =>
+    simp only [notifyRunSteps, List.foldl_cons]
+    have h1 := ih (notifyRunStep sys st)
+    unfold notifyRunSteps at h1
+    rw [h1]
+    cases st <;> rfl
+
+private theorem notifyRunSteps_staged (sys : NotifySys) (steps : List TxnStep) :
+    (notifyRunSteps sys steps).activeTxn.staged =
+      sys.activeTxn.staged ++ stagedFromSteps steps := by
+  induction steps generalizing sys with
+  | nil => simp [notifyRunSteps, stagedFromSteps]
+  | cons st rest ih =>
+    simp only [notifyRunSteps, List.foldl_cons]
+    have h1 := ih (notifyRunStep sys st)
+    unfold notifyRunSteps at h1
+    rw [h1]
+    cases st with
+    | stage m =>
+      simp [notifyRunStep, notifyStage, stagedFromSteps, List.append_assoc]
+    | noop =>
+      simp [notifyRunStep, stagedFromSteps]
+
+/-- 1. Over any arbitrary multi-step uncommitted transaction trace `steps`, staging notifications
+    and executing ops before `COMMIT` NEVER modifies any listener's inbox. -/
+theorem notify_no_premature_delivery (sys : NotifySys) (steps : List TxnStep) :
+    (notifyRunSteps sys steps).listener.inbox = sys.listener.inbox := by
+  rw [notifyRunSteps_listener]
+
+/-- 2. Over any arbitrary multi-step transaction trace `steps` ending in `ROLLBACK`, ZERO
+    notifications are delivered to any listener and all staged messages are discarded. -/
+theorem notify_rollback_silent (sys : NotifySys) (steps : List TxnStep) :
+    (notifyRollback (notifyRunSteps sys steps)).listener.inbox = sys.listener.inbox ∧
+    (notifyRollback (notifyRunSteps sys steps)).activeTxn.staged = [] := by
+  refine ⟨?_, rfl⟩
+  unfold notifyRollback
+  dsimp only
+  rw [notifyRunSteps_listener]
+
+/-- 3. Over any multi-step transaction trace `steps` ending in `COMMIT`, all previously and
+    newly staged notifications on subscribed channels are delivered in exact FIFO order. -/
+theorem notify_commit_delivers_all (sys : NotifySys) (steps : List TxnStep)
+    (hsub : ∀ m ∈ sys.activeTxn.staged ++ stagedFromSteps steps,
+      sys.listener.subs.contains m.channel = true) :
+    (notifyCommit (notifyRunSteps sys steps)).listener.inbox =
+      sys.listener.inbox ++ (sys.activeTxn.staged ++ stagedFromSteps steps) := by
+  unfold notifyCommit notifyDeliver
+  dsimp only
+  rw [notifyRunSteps_listener, notifyRunSteps_staged]
+  rw [list_filter_all_true _ _ hsub]
+
+/-- 4. After `UNLISTEN ch`, running any multi-step transaction trace `steps` targeting `ch`
+    and committing delivers zero notifications to that listener. -/
+theorem notify_unlisten_stops_delivery (l : NotifyListener) (ch : Nat) (steps : List TxnStep)
+    (hch : ∀ m ∈ stagedFromSteps steps, m.channel = ch) :
+    (notifyCommit (notifyRunSteps { listener := notifyUnlisten l ch, activeTxn := { staged := [] } }
+      steps)).listener.inbox = l.inbox := by
+  unfold notifyCommit notifyDeliver
+  dsimp only
+  rw [notifyRunSteps_listener, notifyRunSteps_staged]
+  simp only [List.nil_append]
+  unfold notifyUnlisten
+  dsimp only
+  have hnone : ∀ m ∈ stagedFromSteps steps,
+      (l.subs.filter (fun c => c != ch)).contains m.channel = false := by
+    intro m hm
+    rw [hch m hm]
+    apply list_contains_false_of_not_mem
+    intro y hy
+    rw [List.mem_filter] at hy
+    have hne : (y != ch) = true := hy.2
+    simp [bne_iff_ne] at hne
+    exact hne
+  rw [list_filter_all_false _ _ hnone, List.append_nil]
+
+/-- 5. `NOTIFY ch1` over any multi-step transaction trace `steps` targeting `ch1` never delivers
+    to a listener subscribed only to `ch2 ≠ ch1`. -/
+theorem notify_channel_isolation (l : NotifyListener) (ch1 ch2 : Nat) (steps : List TxnStep)
+    (hsub : l.subs = [ch2]) (hne : ch1 ≠ ch2)
+    (hmsgs : ∀ m ∈ stagedFromSteps steps, m.channel = ch1) :
+    (notifyCommit (notifyRunSteps { listener := l, activeTxn := { staged := [] } }
+      steps)).listener.inbox = l.inbox := by
+  unfold notifyCommit notifyDeliver
+  dsimp only
+  rw [notifyRunSteps_listener, notifyRunSteps_staged]
+  simp only [List.nil_append]
+  rw [hsub]
+  have hnone : ∀ m ∈ stagedFromSteps steps, ([ch2] : List Nat).contains m.channel = false := by
+    intro m hm
+    rw [hmsgs m hm]
+    apply list_contains_false_of_not_mem
+    intro y hy
+    simp only [List.mem_singleton] at hy
+    subst hy
+    exact hne.symm
+  rw [list_filter_all_false _ _ hnone, List.append_nil]
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -1680,5 +2522,26 @@ theorem ssi_gc_preserves_sticky_out_conflict (H : List SsiTxnRec) (minActiveSnap
 #print axioms ssi_serializability_acyclic
 #print axioms ssi_gc_safe_no_concurrent_active
 #print axioms ssi_gc_preserves_sticky_out_conflict
+#print axioms bstar_shift_right_sorted
+#print axioms bstar_shift_left_sorted
+#print axioms bstar_shift_right_conserves_len
+#print axioms bstar_shift_right_conserves_mem
+#print axioms bstar_shift_right_lookup_exact
+#print axioms pitr_prefix_monotone
+#print axioms pitr_restore_excludes_post_disaster
+#print axioms pitr_restore_exact_target
+#print axioms pitr_restore_ts_excludes_post_disaster
+#print axioms pitr_archive_contiguous_no_gap
+#print axioms pitr_corrupt_manifest_rejected
+#print axioms split_partition_disjoint
+#print axioms split_dual_write_preserves_key
+#print axioms split_cutover_read_equivalence
+#print axioms split_stale_epoch_rejected
+#print axioms split_epoch_strictly_monotone
+#print axioms notify_rollback_silent
+#print axioms notify_commit_delivers_all
+#print axioms notify_unlisten_stops_delivery
+#print axioms notify_channel_isolation
+#print axioms notify_no_premature_delivery
 
 end AlienDbSafety
