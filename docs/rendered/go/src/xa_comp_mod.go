@@ -22426,7 +22426,7 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 	hasMm := (stringp(modmapPath) && (alLen(modmapPath) > 0))
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
+	mtOpts := xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP())
 	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
@@ -22611,6 +22611,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "contracts", true))
 		} else if alEqual(a, "--eval-host") {
 			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
+		} else if alEqual(a, "--a64-lse") {
+			return xaObjCliParse(rest, alPut(opts, "a64-lse", true))
 		} else if alEqual(a, "--file") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {

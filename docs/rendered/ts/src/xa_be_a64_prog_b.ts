@@ -1032,7 +1032,10 @@ function xaBeA64ElfRtPlan(usesJitP: unknown, lmod: unknown, extraRoots: unknown)
  */
 /** @caps (!jit !io !try) */
 export function xaBeA64BuildElfFromAirOpts(forms: unknown, capsStr: unknown, shk: unknown, prof: unknown, pure: unknown, o2: unknown, contracts: unknown, traceFn: unknown): unknown {
-  const cmod0 = xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true);
+  const cmod0 = xaBeA64CmodWithLse(
+    xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+    xaBeA64CliLseP()
+  );
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
@@ -1991,24 +1994,34 @@ export function xaBeA64TrampSaTcOnto(cSym: unknown, failLbl: unknown, acc: unkno
 }
 
 /**
- * Clear the TC's pending error and release-decrement the aggregate only on
- * its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
+ * Clear the TC's pending error and release-decrement the aggregate only on its 1 -> 0 transition.
+ * Uses ARMv8.1-A `ldaddal-x` when `lse-p` is set, else baseline ARMv8.0 exclusives.
  */
-export function xaBeA64TrampClearErrOnto(libP: unknown, done: unknown, retry: unknown, acc: unknown): unknown {
+export function xaBeA64TrampClearErrOnto(libP: unknown, lseP: unknown, done: unknown, retry: unknown, acc: unknown): unknown {
   if ((!al_truthy(libP))) {
     return xaBeA64EmitStoreOffOnto(sym("x"), 31n, 28n, 70048n, 17n, acc);
   } else {
-    const __th_1 = acc;
-    const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70048n, 17n, __th_1);
-    const __th_3 = cons([sym("cbz"), 16n, done], __th_2);
-    const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 31n, 28n, 70048n, 17n, __th_3);
-    const __th_5 = cons([sym("adr-lbl"), 17n, "rt_lib_err_active"], __th_4);
-    const __th_6 = cons([sym("lbl"), retry], __th_5);
-    const __th_7 = cons([sym("ldaxr-x"), 16n, 17n], __th_6);
-    const __th_8 = cons([sym("sub-i"), 16n, 16n, 1n], __th_7);
-    const __th_9 = cons([sym("stlxr-x"), 9n, 16n, 17n], __th_8);
-    const __th_10 = cons([sym("cbnz"), 9n, retry], __th_9);
-    return cons([sym("lbl"), done], __th_10);
+    const a0 = (() => {
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70048n, 17n, __th_1);
+      const __th_3 = cons([sym("cbz"), 16n, done], __th_2);
+      const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 31n, 28n, 70048n, 17n, __th_3);
+      return cons([sym("adr-lbl"), 17n, "rt_lib_err_active"], __th_4);
+    })();
+    if (al_truthy(lseP)) {
+      const __th_1 = a0;
+      const __th_2 = cons([sym("movn"), 16n, 0n, 0n], __th_1);
+      const __th_3 = cons([sym("ldaddal-x"), 16n, 31n, 17n], __th_2);
+      return cons([sym("lbl"), done], __th_3);
+    } else {
+      const __th_1 = a0;
+      const __th_2 = cons([sym("lbl"), retry], __th_1);
+      const __th_3 = cons([sym("ldaxr-x"), 16n, 17n], __th_2);
+      const __th_4 = cons([sym("sub-i"), 16n, 16n, 1n], __th_3);
+      const __th_5 = cons([sym("stlxr-x"), 9n, 16n, 17n], __th_4);
+      const __th_6 = cons([sym("cbnz"), 9n, retry], __th_5);
+      return cons([sym("lbl"), done], __th_6);
+    }
   }
 }
 
@@ -2059,7 +2072,7 @@ export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: u
   const a7 = (() => {
     const __th_1 = a6;
     const __th_2 = xaBeA64TrampSaveTcLoop(tcSpecs, base, __th_1);
-    const __th_3 = xaBeA64TrampClearErrOnto(libP, (".Ltramp_clre_" + cSym), (".Ltramp_retre_" + cSym), __th_2);
+    const __th_3 = xaBeA64TrampClearErrOnto(libP, ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null), (".Ltramp_clre_" + cSym), (".Ltramp_retre_" + cSym), __th_2);
     const __th_4 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_3);
     const __th_5 = cons([sym("add-i"), 16n, 16n, 1n], __th_4);
     return xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_5);
@@ -2124,7 +2137,7 @@ export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: u
     const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, al_wrap((base + 400n)), 17n, __th_1);
     const __th_3 = cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_2);
     const __th_4 = xaBeA64TrampRestoreTcLoop(tcSpecs, base, __th_3);
-    const __th_5 = xaBeA64TrampClearErrOnto(libP, (".Ltramp_clrx_" + cSym), (".Ltramp_retrx_" + cSym), __th_4);
+    const __th_5 = xaBeA64TrampClearErrOnto(libP, ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null), (".Ltramp_clrx_" + cSym), (".Ltramp_retrx_" + cSym), __th_4);
     const __th_6 = xaBeA64EmitStoreOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_5);
     const __th_7 = xaBeA64EmitStoreOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_6);
     const __th_8 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_7);

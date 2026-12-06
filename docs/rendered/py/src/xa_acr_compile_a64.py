@@ -894,7 +894,10 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
         if (nth(0, ver) is None):
             raise RuntimeError(("acr-compile-a64: optional AIR verification failed: " + xa_be_a64_join_errs(nth(1, ver))))
         else:
-            cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b)
+            cmod0p = xa_be_a64_cmod_with_lse(
+                xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b),
+                xa_be_a64_cli_lse_p()
+            )
             f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None)
             ra_tgt = xa_air_ra_target_a64()
             sv_m = xa_be_a64_compute_sv_lbls(user_lfuncs, fn_lbl_map)
@@ -1085,7 +1088,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
         True,
         True,
         o2_p,
-        xa_mt_opts_mk(td1, True, lib_p1, pfx, None, None)
+        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, True, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p())
     )
     top_fn = nth(0, s1)
     fn_lbl_map0 = nth(1, s1)
