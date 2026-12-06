@@ -933,7 +933,7 @@
     ("l.ugt" 2 2 nil) ("l.ule" 2 2 nil) ("l.ult" 2 2 nil) ("l.umulh" 2 2 nil) ("l.urem" 2 2 nil)
     ("l.val.bits" 1 1 nil) ("l.val.from.i64" 1 1 t) ("l.xadd" 4 4 nil) ("l.xchg" 4 4 nil) ("l.xor" 2 2 nil)
     ("l.zext" 1 2 nil) ("v.load" 3 3 nil) ("v.store" 4 4 nil) ("v.add" 2 2 nil) ("v.mul" 2 2 nil)
-    ("v.or" 2 2 nil) ("v.fma" 3 3 nil) ("v.broadcast" 1 2 nil) ("v.cmpeq" 2 2 nil) ("v.movemask" 1 2 nil)
+    ("v.or" 2 2 nil) ("v.fma" 3 3 nil) ("v.broadcast" 1 2 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
     ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 -1 nil) ("call.ext.raw" 2 -1 nil)
     ("jump" 1 -1 nil) ("br" 3 3 nil)
@@ -990,7 +990,7 @@
     "f32-vec-from-list" "f32-vec-len" "f32-vec-make" "f32-vec-ref" "f32-vec-scale" "f32-vec-set" "f32-vec-sum"
     "f32-vecp" "f64" "f64*" "f64+" "f64-" "f64->int" "f64->str" "f64-vec-add" "f64-vec-axpy" "f64-vec-dot"
     "f64-vec-from-list" "f64-vec-len" "f64-vec-mul" "f64-vec-ref" "f64-vec-scale" "f64-vec-set" "f64-vec-sum"
-    "f64-vecp" "f64/" "f64<" "f64=" "f64>" "f64p" "f64sqrt" "ffi-alloc-buf" "ffi-copy-at" "ffi-find-json-special" "ffi-free-buf" "ffi-memcpy" "ffi-memset" "ffi-parse-i64-to" "ffi-scan-copy-json-str" "ffi-skip-json-ws" "ffi-span-eq"
+    "f64-vecp" "f64/" "f64<" "f64=" "f64>" "f64p" "f64sqrt" "ffi-alloc-buf" "ffi-copy-at" "ffi-find-json-special" "ffi-free-buf" "ffi-memcpy" "ffi-memset" "ffi-parse-f64-to" "ffi-parse-i64-to" "ffi-scan-copy-json-str" "ffi-skip-json-ws" "ffi-span-eq"
     "ffi-null-ptr" "ffi-ptr-add" "ffi-ptr-null?" "ffi-read-bytes" "ffi-read-cstr" "ffi-read-f64" "ffi-read-f64-vec"
     "ffi-read-f64-vec-into!" "ffi-read-i64" "ffi-read-i64-vec" "ffi-read-str" "ffi-read-u8" "ffi-write-bytes"
     "ffi-write-f64" "ffi-write-f64-vec" "ffi-write-i64" "ffi-write-i64-vec" "ffi-write-u8" "force" "format-program"
@@ -1533,7 +1533,7 @@
          (rem (xav-air-after-ty args))
          (d0 (if (pairp dsts) (cdr (car dsts)) nil)))
     (cond
-      ((or (equal op "v.add") (equal op "v.mul") (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.or"))
+      ((or (equal op "v.add") (equal op "v.mul") (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.or"))
        (or (xav-air-dst1-err dsts "vec" op) (xav-air-opnds-in-err args "vec" val-ty op 0)))
       ((equal op "v.broadcast")
        (or (xav-air-dst1-err dsts "vec" op) (xav-air-opnd-in-err (xav-air-nth-opnd rem 0) "scalar" val-ty "v.broadcast lane")))

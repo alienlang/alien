@@ -2679,7 +2679,10 @@ def xa_air_v_typing_vec_a_op_p(opstr) -> bool:
                         al_equal(opstr, "v.fma") or
                         (
                             al_equal(opstr, "v.cmpeq") or
-                            (al_equal(opstr, "v.or") or (al_equal(opstr, "v.broadcast") or al_equal(opstr, "v.widen")))
+                            (
+                                al_equal(opstr, "v.cmpgt") or
+                                (al_equal(opstr, "v.or") or (al_equal(opstr, "v.broadcast") or al_equal(opstr, "v.widen")))
+                            )
                         )
                     )
                 )
@@ -2753,6 +2756,7 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.fma") or
         al_equal(opstr, "v.cmpeq") or
+        al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.or")):
         e1 = (
             errs

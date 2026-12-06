@@ -231,7 +231,8 @@
       (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
       (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
       (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
-      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")))
+      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
+      (equal nm "rt_ffi_parse_f64_to")))
 
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 ;; safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
@@ -296,7 +297,7 @@
        (99 (or (equal rt-name "rt_cmp") (equal rt-name "rt_cmp_i")))
        (101 (or (equal rt-name "rt_equal_bool") (equal rt-name "rt_el_core")))
        (102 (or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_both")
-                (xa-be-x64-ffi-nogc-p rt-name)))
+                (equal rt-name "rt_fatal_str") (xa-be-x64-ffi-nogc-p rt-name)))
        (109 (equal rt-name "rt_map_get_str_range"))
        (114 (or (equal rt-name "rt_rem_slot") (equal rt-name "rt_ryu_ent_mv")))
        (115 (or (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_eq")
@@ -934,7 +935,7 @@
         (equal op "l.store") (equal op "l.store.rel") (equal op "l.store.sc")
         (equal op "l.storex") (equal op "l.tc.load") (equal op "l.tc.store")
         (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
-        (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.movemask")
+        (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.movemask")
         (equal op "v.broadcast") (equal op "v.reduce")
         (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
         (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
@@ -1967,7 +1968,7 @@
               (eq (xa-air-v-op-tag (nth 1 raw-args)) 'var)
               (eq (xa-air-v-op-tag (nth 2 raw-args)) 'var))
        2 nil))
-    ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.cmpeq") (equal opstr "v.or"))
+    ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or"))
      (if (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'var)
               (pairp dsts) (fx<= (xa-air-type-bytes (xa-air-v-dst-type (car dsts))) 16))
        0 nil))

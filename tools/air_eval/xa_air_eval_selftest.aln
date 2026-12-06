@@ -555,6 +555,25 @@
                      (= (ri i64) (l.cvt.i64.f64 rmin))
                      (ret m64 m32 ri))))")
          (acc (xaire-st-check "33.simd_float_cmpeq_movemask" m33 "xa_main" nil 1000 nil 'done "(values 3 15 2)" acc))
+         ;; 33b. Signed byte and float v.cmpgt + v.movemask
+         (m33b "(air-module m33b
+                  (func xa_main () -> (i64 i64 i64)
+                    (block entry ()
+                      (= (p ptr) (l.alloc (i 24) (i 8)))
+                      (l.store i64 p (i 0) (i 9223372036854775807))
+                      (l.store i64 p (i 8) (i -1))
+                      (= (w (v i8 16)) (v.load (type (v i8 16)) p (i 0)))
+                      (= (v32 (v i8 16)) (v.broadcast (type (v i8 16)) (i 32)))
+                      (= (g (v i8 16)) (v.cmpgt v32 w))
+                      (= (mb i64) (v.movemask (type (v i8 16)) g))
+                      (= (fa (v f64 2)) (v.broadcast (type (v f64 2)) (f 3.5)))
+                      (= (fb (v f64 2)) (v.broadcast (type (v f64 2)) (f 1.5)))
+                      (= (fg (v f64 2)) (v.cmpgt fa fb))
+                      (= (mf i64) (v.movemask fg))
+                      (= (fg2 (v f64 2)) (v.cmpgt fb fa))
+                      (= (mf2 i64) (v.movemask fg2))
+                      (ret mb mf mf2))))")
+         (acc (xaire-st-check "33b.simd_cmpgt" m33b "xa_main" nil 1000 nil 'done "(values 65407 3 0)" acc))
          ;; 33a. v.or (integer lanes), v.widen (i32 -> i64 sign-extended, f32 -> f64), v.extract (lane), v.zeroupper
          (m33a "(air-module m33a
                   (func xa_main () -> (i64 i64 i64 i64)
