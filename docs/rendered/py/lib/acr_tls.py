@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 2 structs | 50 effectful]
+# [Alien pure view (python) | 166 fns, 3 structs | 54 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -53,6 +53,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -337,10 +338,16 @@ def acr_tls__x25519_scalarmult(k: str, u: str) -> str:
         coord = fp_load(u)
         return acr_tls__x25519_ladder(x25519_clamp_scalar(k), coord, 254, fp_small(1), fp_small(0), coord, fp_small(1), 0)
 
-# X25519 base-point multiplication (u = 9).
+# X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
+# comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
 def acr_tls__x25519_base(k: str) -> str:
-    base9 = (bytes_byte(9) + zero_bytes(31))
-    return acr_tls__x25519_scalarmult(k, base9)
+    if (not al_num_eq(al_len(k), 32)):
+        raise RuntimeError("X25519 requires 32-byte inputs")
+    else:
+        pt = acr_tls__ed_scalarmult_base(x25519_clamp_scalar(k))
+        y = nth(1, pt)
+        z = nth(2, pt)
+        return fp_to_bytes(acr_tls__fp_mul(acr_tls__fp_add(z, y), acr_tls__fp_inv(acr_tls__fp_sub(z, y))))
 
 # Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
 # macro
@@ -1215,15 +1222,68 @@ def acr_tls__ed_window_loop(scalar: str, tbl: Annotated[list[int], 640], secret:
 def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 640], secret: bool) -> list[Field]:
     return acr_tls__ed_window_loop(scalar, tbl, secret, 63, ed_identity())
 
-# The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
+# Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
+# swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
+# local
+def acr_tls__ed_comb_madd(p: list[Field], entry: tuple[list[Field], int]) -> list[Field]:
+    n = head(entry)
+    neg = tail(entry)
+    ypx = nth(0, n)
+    ymx = nth(1, n)
+    t2d = nth(2, n)
+    qp = acr_tls__fp_select(ypx, ymx, neg)
+    qm = acr_tls__fp_select(ymx, ypx, neg)
+    qt = acr_tls__fp_select(t2d, acr_tls__fp_sub(fp_small(0), t2d), neg)
+    x1 = nth(0, p)
+    y1 = nth(1, p)
+    z1 = nth(2, p)
+    a = acr_tls__fp_mul(acr_tls__fp_sub(y1, x1), qm)
+    b = acr_tls__fp_mul(acr_tls__fp_add(y1, x1), qp)
+    c = acr_tls__fp_mul(nth(3, p), qt)
+    dd = acr_tls__fp_add(z1, z1)
+    e = acr_tls__fp_sub(b, a)
+    f = acr_tls__fp_sub(dd, c)
+    g = acr_tls__fp_add(dd, c)
+    h = acr_tls__fp_add(b, a)
+    return [acr_tls__fp_mul(e, f), acr_tls__fp_mul(g, h), acr_tls__fp_mul(f, g), acr_tls__fp_mul(e, h)]
+
+# Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
+# local
+def acr_tls__ed_comb_loop(e: Annotated[list[int], 64], i: int, acc: list[Field]) -> list[Field]:
+    if (i > 63):
+        return acc
+    else:
+        return acr_tls__ed_comb_loop(e, al_wrap((i + 2)), acr_tls__ed_comb_madd(acc, ed_comb_entry((i >> 1), al_vec_ref(e, i))))
+
+# Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
+# then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+# local
+def acr_tls__ed_scalarmult_base(s: str) -> list[Field]:
+    e = ed_comb_digits(s)
+    odd = acr_tls__ed_comb_loop(e, 1, ed_identity())
+    return acr_tls__ed_comb_loop(e, 0, acr_tls__ed_point_double(acr_tls__ed_point_double(acr_tls__ed_point_double(acr_tls__ed_point_double(odd)))))
+
+# The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
+# [L]B = identity.
 # local
 def acr_tls__ed_window_self_check() -> bool:
     tbl = acr_tls__ed_table(acr_tls__ed_b())
     k = (bytes_u64(-1) + bytes_u64(81985529216486895) + zero_bytes(15) + bytes_byte(15))
+    k2 = (bytes_u64(-1) + bytes_u64(-1) + bytes_u64(-1) + bytes_u64(9223372036854775807))
     lb = decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989")
+    kb = acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, True))
     return (
-        al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, True)), acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, None))) and
-        al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(lb, tbl, True)), acr_tls__ed_encode_point(ed_identity()))
+        al_equal(kb, acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, None))) and
+        (
+            al_equal(kb, acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(k))) and
+            (
+                al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k2, tbl, None)), acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(k2))) and
+                (
+                    al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(lb, tbl, True)), acr_tls__ed_encode_point(ed_identity())) and
+                    al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(lb)), acr_tls__ed_encode_point(ed_identity()))
+                )
+            )
+        )
     )
 
 # ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
@@ -1284,7 +1344,7 @@ def acr_tls__ed_decode_point(s: str) -> P:
 def acr_tls__ed25519_pubkey(seed: str) -> str:
     expanded = ed_expand_secret(seed)
     a = head(expanded)
-    return acr_tls__ed_encode_point(acr_tls__ed_scalarmult(a, acr_tls__ed_table(acr_tls__ed_b()), True))
+    return acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(a))
 
 # Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
 def acr_tls__ed25519_sign(seed: str, msg: str) -> str:
@@ -1301,11 +1361,10 @@ def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
     expanded = ed_expand_secret(seed)
     a = head(expanded)
     prefix = tail(expanded)
-    btbl = acr_tls__ed_table(acr_tls__ed_b())
-    pub_2 = (acr_tls__ed_encode_point(acr_tls__ed_scalarmult(a, btbl, True)) if (pub is None) else pub)
+    pub_2 = (acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(a)) if (pub is None) else pub)
     r_hash = acr_tls__sha512((prefix + msg))
     r_sc = ed_hash_to_scalar(r_hash)
-    r_enc = acr_tls__ed_encode_point(acr_tls__ed_scalarmult(r_sc, btbl, True))
+    r_enc = acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(r_sc))
     k_hash = acr_tls__sha512((r_enc + pub_2 + msg))
     k = ed_hash_to_scalar(k_hash)
     sv = decimal_to_le32(str(((al_int(le32_decimal(r_sc)) + (al_int(le32_decimal(k)) * al_int(le32_decimal(a)))) % 7237005577332262213973186563042994240857116359379907606001950938285454250989)))
@@ -1349,7 +1408,7 @@ def acr_tls__ed25519_verify(pub: str, msg: str, sig: str) -> bool:
                 return None
             else:
                 k = ed_hash_to_scalar(acr_tls__sha512((r_bytes + pub + msg)))
-                sb = acr_tls__ed_scalarmult(sv, acr_tls__ed_table(acr_tls__ed_b()), None)
+                sb = acr_tls__ed_scalarmult_base(sv)
                 ka = acr_tls__ed_scalarmult(k, acr_tls__ed_table(a), None)
                 return acr_tls__ed_point_eq(sb, acr_tls__ed_point_add(r, ka))
 
@@ -1396,9 +1455,24 @@ def acr_tls__acr_tls_self_signed_cert() -> tuple[str, str]:
     cert = der_seq((tbs + sig_alg + der_bitstring(sig)))
     return cons(cert, seed)
 
+# Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
+# ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
+# (unread bytes of rbuf from offset roff).
+@dataclass(frozen=True)
+class AcrTls__TLSConnMeta:
+    update_owed: bool
+    cipher: int
+    alpn: str
+    peer_cert: str
+    rbuf: str
+    roff: int
+
 # Opaque application traffic state; use only the latest returned state for each socket. It keeps
 # both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
-# interface: lib/acr_http.aln and tests match all 11 positions to read fd.
+# interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
+# The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
+# ahead in the metadata. lib/acr_grpc_tls.aln splits a connection without its metadata, which lib/acr_grpc.aln does
+# right after the handshake; a split after acr-tls-read would drop read-ahead and fail closed on the next record.
 @dataclass(frozen=True)
 class AcrTls__TLSConnection:
     fd: int
@@ -1411,7 +1485,7 @@ class AcrTls__TLSConnection:
     s_seq: Word64
     c_secret: str
     s_secret: str
-    meta: Tlsmeta
+    meta: AcrTls__TLSConnMeta
 
 # Server handshake profile: certificate chain, signing key and kind ('ed25519 or 'p256), ALPN protocols in
 # server preference order, client trust anchors (non-empty requests a client certificate), whether a
@@ -1756,10 +1830,11 @@ def acr_tls__tls_connect_impl(host: str, port: int, cfg: Tlsclientcfg, timeout_m
         if (fd is None):
             return None
         else:
-            priv = random32()
+            rnd = random32_pair()
+            priv = head(rnd)
             pub = acr_tls__x25519_base(priv)
             ch = tls_build_client_hello(
-                random32(),
+                tail(rnd),
                 pub,
                 tlsclientcfg_sni(cfg),
                 tlsclientcfg_ciphers(cfg),
@@ -2144,7 +2219,7 @@ def acr_tls__tls_app_connection(fd: int, ak: dict[str, str], client: bool, ciphe
         tls_seq_zero(),
         ak.get(sym("c-ap")),
         ak.get(sym("s-ap")),
-        make_tlsmeta(None, cipher, alpn, peer)
+        acr_tls__make_tlsconnmeta(None, cipher, alpn, peer, "", 0)
     )
 
 # Send the client's second flight, then install application keys derived from the transcript through
@@ -2361,13 +2436,14 @@ def acr_tls__tls_server_retry(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int,
 # local
 # !caps: (!io !fs-ro)
 def acr_tls__tls_server_hello(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int, prefix: str, hello: Tlshello, cipher: int, ccs_sent: bool) -> AcrTls__TLSConnection | None:
-    priv = random32()
+    rnd = random32_pair()
+    priv = head(rnd)
     shared = acr_tls__tls_shared_secret(priv, al_at(hello, 0))
     sid = al_at(hello, 1)
     if (shared is None):
         return tls_abort(fd)
     else:
-        sh = tls_build_server_hello(random32(), acr_tls__x25519_base(priv), sid, cipher)
+        sh = tls_build_server_hello(tail(rnd), acr_tls__x25519_base(priv), sid, cipher)
         tr = (prefix + sh)
         hk = tls13_derive_hs_secrets(shared, sha256(tr), tls_cipher_key_len(cipher))
         if ((tls_write_record(fd, 22, sh) is None) or
@@ -2469,7 +2545,7 @@ def acr_tls__tls_server_client_fin(fd: int, hk: dict[str, str], tr: str, ftr: st
 # Whether this side still owes the peer its own KeyUpdate.
 # local
 def acr_tls__tls_update_owed(c: AcrTls__TLSConnection) -> bool:
-    return tlsmeta_update_owed(acr_tls__tlsconnection_meta(c))
+    return acr_tls__tlsconnmeta_update_owed(acr_tls__tlsconnection_meta(c))
 
 # Copy the state with one direction's traffic secret, key, IV and sequence replaced.
 # local
@@ -2485,10 +2561,7 @@ def acr_tls__tls_set_dir(c: AcrTls__TLSConnection, client_dir: bool, secret: str
         (acr_tls__tlsconnection_s_seq(c) if al_truthy(client_dir) else seq),
         (secret if al_truthy(client_dir) else acr_tls__tlsconnection_c_secret(c)),
         (acr_tls__tlsconnection_s_secret(c) if al_truthy(client_dir) else secret),
-        (
-            lambda m:
-                make_tlsmeta(owed, tlsmeta_cipher(m), tlsmeta_alpn(m), tlsmeta_peer_cert(m))
-        )(acr_tls__tlsconnection_meta(c))
+        acr_tls__tlsconnmeta_with_update_owed(acr_tls__tlsconnection_meta(c), owed)
     )
 
 # Copy the state with one current direction's record sequence advanced.
@@ -2509,7 +2582,7 @@ def acr_tls__tls_rotate(c: AcrTls__TLSConnection, client_dir: bool, owed: bool) 
         if al_truthy(client_dir)
         else acr_tls__tlsconnection_s_secret(c)
     ), "traffic upd", "", 32)
-    return acr_tls__tls_set_dir(c, client_dir, next, acr_tls__hkdf_expand_label(next, "key", "", tls_cipher_key_len(tlsmeta_cipher(acr_tls__tlsconnection_meta(c)))), acr_tls__hkdf_expand_label(next, "iv", "", 12), tls_seq_zero(), owed)
+    return acr_tls__tls_set_dir(c, client_dir, next, acr_tls__hkdf_expand_label(next, "key", "", tls_cipher_key_len(acr_tls__acr_tls_cipher(c))), acr_tls__hkdf_expand_label(next, "iv", "", 12), tls_seq_zero(), owed)
 
 # This endpoint's write sequence (the client direction for a client).
 # local
@@ -2608,7 +2681,9 @@ def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: 
     if ((budget <= 0) or (not al_truthy(tls_seq_ok(seq)))):
         return None
     else:
-        rec = tls_read_record(acr_tls__tlsconnection_fd(conn), deadline)
+        m = acr_tls__tlsconnection_meta(conn)
+        rr = acr_tls__tls_buf_record(acr_tls__tlsconnection_fd(conn), acr_tls__tlsconnmeta_rbuf(m), acr_tls__tlsconnmeta_roff(m), deadline)
+        rec = (None if (rr is None) else al_at(rr, 0))
         dec = (
             None
             if (rec is None)
@@ -2623,7 +2698,15 @@ def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: 
         else:
             ct = head(dec)
             body = tail(dec)
-            next = acr_tls__tls_update_seq(conn, al_bool((not al_truthy(client))), tls_seq_next(seq))
+            c1 = acr_tls__tls_update_seq(conn, al_bool((not al_truthy(client))), tls_seq_next(seq))
+            m1 = acr_tls__tlsconnmeta_with_rbuf(
+                acr_tls__tlsconnection_meta(c1),
+                ("" if (rr is None) else al_at(rr, 1))
+            )
+            next = acr_tls__tlsconnection_with_meta(
+                c1,
+                acr_tls__tlsconnmeta_with_roff(m1, (0 if (rr is None) else al_at(rr, 2)))
+            )
             if al_num_eq(ct, 22):
                 sp = tls_ph_split(body, 0, pend, have, want, None, client)
                 if (sp is None):
@@ -2645,6 +2728,70 @@ def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: 
             else:
                 return None
 
+# Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
+# timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
+# A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
+# local
+# !caps: !io
+def acr_tls__tls_fill_loop(fd: int, have: int, need: int, deadline: int, acc: list[str]) -> str | None:
+    if (have >= need):
+        if (tail(acc) is None):
+            return head(acc)
+        else:
+            return bytes_concat(reverse(acc))
+    else:
+        miss = al_wrap((need - have))
+        c = acr_tcp_read_opt(fd, (al_wrap((miss + 4096)) if (miss > 4096) else 4096), tls_ms_left(deadline))
+        if ((c is None) or al_num_eq(al_len(c), 0)):
+            return None
+        else:
+            return acr_tls__tls_fill_loop(fd, al_wrap((have + al_len(c))), need, deadline, cons(c, acc))
+
+# Read-ahead buffer buf extended to at least need bytes.
+# local
+# !caps: !io
+def acr_tls__tls_fill(fd: int, buf: str, need: int, deadline: int) -> str | None:
+    if (al_len(buf) >= need):
+        return buf
+    elif al_num_eq(al_len(buf), 0):
+        return acr_tls__tls_fill_loop(fd, 0, need, deadline, None)
+    else:
+        return acr_tls__tls_fill_loop(fd, al_len(buf), need, deadline, [buf])
+
+# The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read).
+# local
+# !caps: !io
+def acr_tls__tls_fill_at(fd: int, buf: str, off: int, need: int, deadline: int) -> str | None:
+    return acr_tls__tls_fill(fd, (buf if al_num_eq(off, 0) else al_sub(buf, off, al_len(buf))), need, deadline)
+
+# Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
+# the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
+# two per record, and slicing never copies the unread tail.
+# local
+# !caps: !io
+def acr_tls__tls_buf_record(fd: int, buf: str, off: int, deadline: int) -> P:
+    ok5 = al_bool((al_wrap((al_len(buf) - off)) >= 5))
+    b0 = (buf if al_truthy(ok5) else acr_tls__tls_fill_at(fd, buf, off, 5, deadline))
+    b: str = ("" if (b0 is None) else b0)
+    o = (off if al_truthy(ok5) else 0)
+    hdr = ("" if (b0 is None) else al_sub(b, o, al_wrap((o + 5))))
+    if (not al_truthy(tls_record_header_ok(hdr))):
+        result = None
+    else:
+        n = al_wrap((5 + u16_be_at(hdr, 3)))
+        okb = al_bool((al_wrap((al_len(b) - o)) >= n))
+        all = (b if al_truthy(okb) else acr_tls__tls_fill_at(fd, b, o, n, deadline))
+        o2 = (o if al_truthy(okb) else 0)
+        end = al_wrap((o2 + n))
+        if (all is None):
+            result = None
+        elif al_num_eq(end, al_len(all)):
+            result = [[al_at(hdr, 0), hdr, al_sub(all, al_wrap((o2 + 5)), end)], "", 0]
+        else:
+            result = [[al_at(hdr, 0), hdr, al_sub(all, al_wrap((o2 + 5)), end)], all, end]
+    assert al_truthy(tuple(tlsrecord, str, i64)), "ensures"
+    return result
+
 # Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
 # its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
 # local
@@ -2662,7 +2809,7 @@ def acr_tls__tls_post_hs_self_check() -> bool:
         make_word64(0, 7),
         sec,
         sec,
-        make_tlsmeta(None, 4867, "", "")
+        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0)
     )
     ku = (bytes_byte(24) + bytes_u24_be(1) + bytes_byte(1))
     nst = (bytes_byte(4) + bytes_u24_be(15) + bytes_u32_be(3600) + bytes_u32_be(0) + bytes_byte(1) + "a" + bytes_u16_be(1) + "b" + bytes_u16_be(0))
@@ -2757,20 +2904,20 @@ def acr_tls__acr_tls_close(conn: AcrTls__TLSConnection) -> bool:
 
 # Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
 def acr_tls__acr_tls_cipher(conn: AcrTls__TLSConnection) -> int:
-    return tlsmeta_cipher(acr_tls__tlsconnection_meta(conn))
+    return acr_tls__tlsconnmeta_cipher(acr_tls__tlsconnection_meta(conn))
 
 # Negotiated ALPN protocol, or "" when none was agreed.
 def acr_tls__acr_tls_alpn(conn: AcrTls__TLSConnection) -> str:
-    return tlsmeta_alpn(acr_tls__tlsconnection_meta(conn))
+    return acr_tls__tlsconnmeta_alpn(acr_tls__tlsconnection_meta(conn))
 
 # Whether this endpoint owes the peer a TLS 1.3 KeyUpdate response.
 def acr_tls__acr_tls_update_owed(conn: AcrTls__TLSConnection) -> bool:
-    return tlsmeta_update_owed(acr_tls__tlsconnection_meta(conn))
+    return acr_tls__tls_update_owed(conn)
 
 # DER leaf certificate the peer authenticated with: the server certificate on a client connection, the
 # verified client certificate on an mTLS server connection, or "" when the peer sent none.
 def acr_tls__acr_tls_peer_cert(conn: AcrTls__TLSConnection) -> str:
-    return tlsmeta_peer_cert(acr_tls__tlsconnection_meta(conn))
+    return acr_tls__tlsconnmeta_peer_cert(acr_tls__tlsconnection_meta(conn))
 
 # Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 # local
