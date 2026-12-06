@@ -1749,7 +1749,9 @@
                          "bench/search/run.aln"
                          "bench/search/bm25_alien.aln"
                          "bench/search/hnsw_alien.aln"
-                         "bench/raster/scene.aln" "bench/raster/run.aln"))
+                         "bench/raster/scene.aln" "bench/raster/run.aln"
+                         "bench/crypto_proto/alien_arm.aln"
+                         "bench/crypto_proto/run.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1772,7 +1774,7 @@
                         "tests/exp_regex_perf_time.aln"
                         "tests/exp_deflate_test.aln" "tests/exp_deflate_bomb_time.aln"
                         "tests/exp_zstd_test.aln" "tests/exp_lz4_test.aln" "tests/exp_compression_scale_test.aln" "tests/exp_compression_mutations_test.aln"
-                        "tests/exp_crypto_test.aln" "tests/exp_crypto_mem_test.aln" "tests/exp_webauth_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
+                        "tests/exp_crypto_test.aln" "tests/exp_crypto_mem_test.aln" "tests/exp_crypto_proto_test.aln" "tests/exp_crypto_proto_hostile_test.aln" "tests/exp_webauth_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
                         "tests/exp_wasm_scale_test.aln"
                         "tests/exp_archive_test.aln" "tests/exp_archive_bomb_time.aln"
                         "tests/exp_sat_test.aln"
@@ -2002,7 +2004,8 @@
     (xrt-cmd-job "exp-search-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "search")) env-s wd nil)
     (xrt-cmd-job "exp-geo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geo")) env-s wd nil)
     (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)
-    (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)))
+    (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
+    (xrt-cmd-job "exp-cryptoproto-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cryptoproto")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
