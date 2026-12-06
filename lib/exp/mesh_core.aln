@@ -284,13 +284,20 @@
   ;; vector divided by 2^k otherwise.
   (def norm3 ((x f64) (y f64) (z f64)) -> f64 (f64* (norm3-raw x y z) 1.0))
 
-  ;; Stores the unit vector of (x, y, z) at lanes o..o+2 (zero vector when its length is zero or not finite).
+  ;; Stores the unit vector of (x, y, z) at lanes o..o+2 (zero vector when its length is zero or not finite;
+  ;; rescales by an exact power of two 2^+-1000 outside (1e-300, 1e300) so subnormal vectors normalize to unit length).
   (def- store-unit ((out !f64-vec) (o i64) (x f64) (y f64) (z f64)) -> !f64-vec
-    (let* ((l (norm3-raw x y z)))
-      (if (and (f64> l 0.0) (f64= (f64- l l) 0.0))
-        (let ((inv (f64/ 1.0 l)))
-          (f64-vec-set (f64-vec-set (f64-vec-set out o (f64* x inv)) (fx+ o 1) (f64* y inv)) (fx+ o 2) (f64* z inv)))
-        (f64-vec-set (f64-vec-set (f64-vec-set out o 0.0) (fx+ o 1) 0.0) (fx+ o 2) 0.0))))
+    (let ((l (norm3-raw x y z)))
+      (cond
+        ((and (f64> l 1.0e-300) (f64< l 1.0e300))
+         (let ((inv (f64/ 1.0 l)))
+           (f64-vec-set (f64-vec-set (f64-vec-set out o (f64* x inv)) (fx+ o 1) (f64* y inv)) (fx+ o 2) (f64* z inv))))
+        ((and (f64> l 0.0) (f64= (f64- l l) 0.0))
+         (let* ((s (if (f64< l 1.0) 1.0715086071862673e301 9.332636185032189e-302))
+                (sx (f64* x s)) (sy (f64* y s)) (sz (f64* z s))
+                (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))))
+           (f64-vec-set (f64-vec-set (f64-vec-set out o (f64* sx si)) (fx+ o 1) (f64* sy si)) (fx+ o 2) (f64* sz si))))
+        (t (f64-vec-set (f64-vec-set (f64-vec-set out o 0.0) (fx+ o 1) 0.0) (fx+ o 2) 0.0)))))
 
   ;; Writes the unit face normal of every triangle k in [k, nt) into out.
   (def- face-normal-loop ((p f64-vec) (tr i32-vec) (k i64) (nt i64) (out !f64-vec)) -> !f64-vec
@@ -386,33 +393,40 @@
   (def- mat-buffer ((own i32-vec) (other i32-vec) (nt i64)) -> i32-vec
     (if (and (fx= (i32-vec-len own) 0) (fx> (i32-vec-len other) 0)) (i32-vec-make nt 0) own))
 
-  ;; Concatenates two validated meshes under lim (indices of b are offset; absent attributes become -1 or 0).
+  ;; Concatenates two validated meshes under lim (validates inputs before offsetting indices so malformed meshes
+  ;; never raise i32 overflow; absent attributes become -1 or 0).
   (def mesh-merge-opts ((a Mesh) (b Mesh) (lim MeshLimits)) -> (res/Result Mesh str)
-    (cond
-      ((fx> (fx+ (mesh-vertex-count a) (mesh-vertex-count b)) (meshlimits-max-vertices lim))
-       (res/Err "mesh: merged vertex count exceeds limit"))
-      ((fx> (fx+ (mesh-tri-count a) (mesh-tri-count b)) (meshlimits-max-triangles lim))
-       (res/Err "mesh: merged triangle count exceeds limit"))
-      ((fx> (fx+ (mesh-normal-count a) (mesh-normal-count b)) (meshlimits-max-normals lim))
-       (res/Err "mesh: merged normal count exceeds limit"))
-      ((fx> (fx+ (mesh-uv-count a) (mesh-uv-count b)) (meshlimits-max-uvs lim))
-       (res/Err "mesh: merged uv count exceeds limit"))
-      (t
-       (let* ((ta (fx* 3 (mesh-tri-count a))) (tb (fx* 3 (mesh-tri-count b)))
-              (tn-a (corner-buffer (mesh-tri-normals a) (mesh-tri-normals b) ta))
-              (tn-b (corner-buffer (mesh-tri-normals b) (mesh-tri-normals a) tb))
-              (tu-a (corner-buffer (mesh-tri-uvs a) (mesh-tri-uvs b) ta))
-              (tu-b (corner-buffer (mesh-tri-uvs b) (mesh-tri-uvs a) tb)))
-         (mesh-validate-opts
-           (make-mesh (f64-vec-concat (mesh-positions a) (mesh-positions b))
-                      (f64-vec-concat (mesh-normals a) (mesh-normals b))
-                      (f64-vec-concat (mesh-uvs a) (mesh-uvs b))
-                      (i32-vec-concat (mesh-tris a) (i32-vec-offset (mesh-tris b) (mesh-vertex-count a)))
-                      (i32-vec-concat tn-a (i32-vec-offset tn-b (mesh-normal-count a)))
-                      (i32-vec-concat tu-a (i32-vec-offset tu-b (mesh-uv-count a)))
-                      (i32-vec-concat (mat-buffer (mesh-mats a) (mesh-mats b) (mesh-tri-count a))
-                                      (mat-buffer (mesh-mats b) (mesh-mats a) (mesh-tri-count b))))
-           lim)))))
+    (match (mesh-validate-opts a lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (mesh-validate-opts b lim)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (cond
+            ((fx> (fx+ (mesh-vertex-count a) (mesh-vertex-count b)) (meshlimits-max-vertices lim))
+             (res/Err "mesh: merged vertex count exceeds limit"))
+            ((fx> (fx+ (mesh-tri-count a) (mesh-tri-count b)) (meshlimits-max-triangles lim))
+             (res/Err "mesh: merged triangle count exceeds limit"))
+            ((fx> (fx+ (mesh-normal-count a) (mesh-normal-count b)) (meshlimits-max-normals lim))
+             (res/Err "mesh: merged normal count exceeds limit"))
+            ((fx> (fx+ (mesh-uv-count a) (mesh-uv-count b)) (meshlimits-max-uvs lim))
+             (res/Err "mesh: merged uv count exceeds limit"))
+            (t
+             (let* ((ta (fx* 3 (mesh-tri-count a))) (tb (fx* 3 (mesh-tri-count b)))
+                    (tn-a (corner-buffer (mesh-tri-normals a) (mesh-tri-normals b) ta))
+                    (tn-b (corner-buffer (mesh-tri-normals b) (mesh-tri-normals a) tb))
+                    (tu-a (corner-buffer (mesh-tri-uvs a) (mesh-tri-uvs b) ta))
+                    (tu-b (corner-buffer (mesh-tri-uvs b) (mesh-tri-uvs a) tb)))
+               (mesh-validate-opts
+                 (make-mesh (f64-vec-concat (mesh-positions a) (mesh-positions b))
+                            (f64-vec-concat (mesh-normals a) (mesh-normals b))
+                            (f64-vec-concat (mesh-uvs a) (mesh-uvs b))
+                            (i32-vec-concat (mesh-tris a) (i32-vec-offset (mesh-tris b) (mesh-vertex-count a)))
+                            (i32-vec-concat tn-a (i32-vec-offset tn-b (mesh-normal-count a)))
+                            (i32-vec-concat tu-a (i32-vec-offset tu-b (mesh-uv-count a)))
+                            (i32-vec-concat (mat-buffer (mesh-mats a) (mesh-mats b) (mesh-tri-count a))
+                                            (mat-buffer (mesh-mats b) (mesh-mats a) (mesh-tri-count b))))
+                 lim)))))))))
 
   ;; Concatenates two meshes under the default limits.
   (def mesh-merge ((a Mesh) (b Mesh)) -> (res/Result Mesh str)
@@ -428,21 +442,42 @@
           (fx+ i 2) (f64+ (f64* (f64-vec-ref src (fx+ i 2)) (f64-vec-ref s 2)) (f64-vec-ref s 5)))
         s)))
 
-  ;; Scales positions per axis then translates; normals are scaled by the inverse scale and renormalized
-  ;; (dropped when a scale factor is zero). A negative scale product flips the winding to keep normals outward.
-  ;; Only whole 3-lane groups are transformed, so an unvalidated mesh never raises.
+  ;; Transforms stored normals when at least one reciprocal 1/s_i overflows: scales each normal by the smallest |s_j|
+  ;; among its nonzero axes so extreme anisotropic ratios never zero out orthogonal axis-aligned normals.
+  (def- scale-nrm-sub ((src f64-vec) (i i64) (n i64) (out !f64-vec) (sx f64) (sy f64) (sz f64)
+                       (ax f64) (ay f64) (az f64) (hi f64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((nx (f64-vec-ref src i)) (ny (f64-vec-ref src (fx+ i 1))) (nz (f64-vec-ref src (fx+ i 2)))
+             (lo1 (if (f64= nx 0.0) hi ax))
+             (lo2 (if (and (not (f64= ny 0.0)) (f64< ay lo1)) ay lo1))
+             (lo (if (and (not (f64= nz 0.0)) (f64< az lo2)) az lo2))
+             (rx (if (f64= nx 0.0) 0.0 (f64* nx (f64/ lo sx))))
+             (ry (if (f64= ny 0.0) 0.0 (f64* ny (f64/ lo sy))))
+             (rz (if (f64= nz 0.0) 0.0 (f64* nz (f64/ lo sz)))))
+        (scale-nrm-sub src (fx+ i 3) n (store-unit out i rx ry rz) sx sy sz ax ay az hi))))
+
+  ;; Scales positions per axis then translates; normals use direct inverse scales when all three 1/s_i are finite and
+  ;; fall back to per-normal active-axis scaling when a scale is subnormal (dropped when a scale factor is zero). An
+  ;; odd count of negative scale factors flips the winding without relying on product underflow/overflow.
   (def mesh-scale-translate ((m Mesh) (sx f64) (sy f64) (sz f64) (tx f64) (ty f64) (tz f64)) -> Mesh
     (let* ((np (f64-vec-len (mesh-positions m)))
            (pos (affine-loop (mesh-positions m) 0 (fx* 3 (fx/ np 3)) (f64-vec-make np 0.0) (f64-vec-from-list (list sx sy sz tx ty tz))))
            (zero-scale (or (f64= sx 0.0) (f64= sy 0.0) (f64= sz 0.0)))
            (nn (f64-vec-len (mesh-normals m)))
+           (n3 (fx* 3 (fx/ nn 3)))
            (nrm (if zero-scale (f64-vec-make 0 0.0)
-                  (let (((raw !f64-vec) (affine-loop (mesh-normals m) 0 (fx* 3 (fx/ nn 3)) (f64-vec-make nn 0.0)
-                               (f64-vec-from-list (list (f64/ 1.0 sx) (f64/ 1.0 sy) (f64/ 1.0 sz) 0.0 0.0 0.0)))))
-                    (normalize-loop raw 0 (fx* 3 (fx/ nn 3))))))
+                  (let ((ix (f64/ 1.0 sx)) (iy (f64/ 1.0 sy)) (iz (f64/ 1.0 sz)))
+                    (if (and (f64-finite? ix) (f64-finite? iy) (f64-finite? iz))
+                      (let (((raw !f64-vec) (affine-loop (mesh-normals m) 0 n3 (f64-vec-make nn 0.0)
+                                   (f64-vec-from-list (list ix iy iz 0.0 0.0 0.0)))))
+                        (normalize-loop raw 0 n3))
+                      (let* ((ax (fabs sx)) (ay (fabs sy)) (az (fabs sz))
+                             (hi (let ((ab (if (f64> ax ay) ax ay))) (if (f64> ab az) ab az))))
+                        (scale-nrm-sub (mesh-normals m) 0 n3 (f64-vec-make nn 0.0) sx sy sz ax ay az hi))))))
            (moved (make-mesh pos nrm (mesh-uvs m) (mesh-tris m)
-                             (if zero-scale (i32-vec-make 0 0) (mesh-tri-normals m)) (mesh-tri-uvs m) (mesh-mats m))))
-      (if (f64< (f64* (f64* sx sy) sz) 0.0) (mesh-flip-winding moved) moved)))
+                             (if zero-scale (i32-vec-make 0 0) (mesh-tri-normals m)) (mesh-tri-uvs m) (mesh-mats m)))
+           (neg-cnt (fx+ (fx+ (if (f64< sx 0.0) 1 0) (if (f64< sy 0.0) 1 0)) (if (f64< sz 0.0) 1 0))))
+      (if (fx= (fxand neg-cnt 1) 1) (mesh-flip-winding moved) moved)))
 
   ;; Rotates lanes [i, n) of src about axis (0 = x, 1 = y, 2 = z) by (cos c, sin s) into out.
   (def- rotate-loop ((src f64-vec) (i i64) (n i64) (out !f64-vec) (axis i64) (c f64) (s f64)) -> !f64-vec
