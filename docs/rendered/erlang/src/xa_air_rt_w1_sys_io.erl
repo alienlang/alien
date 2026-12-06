@@ -19,28 +19,16 @@ xa_air_rt_w1s_rt_b_sys_exec_piece_1() ->
         ]
     ].
 
-%% Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; constructs the top-level `(let ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
+%% Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; builds the char*[] argv (rt_w1s_argv_build) and constructs the top-level `(let* ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
 % local
 xa_air_rt_w1s_rt_b_sys_exec_piece_2() ->
     [
         [
-            'let',
-            [[av_buf, i64, ['ptr->i64', [alloca, 2064]]], [cur, val, argv], [argc, i64, 0]],
+            'let*',
             [
-                while,
-                ['==', ['and', ['val->i64', cur], 7], 1],
-                ['if', ['>=', argc, 256], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
-                [
-                    'let',
-                    [[elem, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]]],
-                    ['call-void', "rt_w1s_str_check_no_nul", elem],
-                    [storex, i64, ['i64->ptr', av_buf], argc, 8, 0, ['+', ['-', ['val->i64', elem], 2], 16]],
-                    ['set!', argc, ['+', argc, 1]],
-                    ['set!', cur, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
-                ]
+                [av_stk, i64, ['ptr->i64', [alloca, 2064]]],
+                [av_buf, i64, [call, "rt_w1s_argv_build", argv, av_stk]]
             ],
-            ['if', ['!=', ['val->i64', cur], 7], [progn, ['call-void', "rt_err_pair"], [ret, [nil]]]],
-            [storex, i64, ['i64->ptr', av_buf], argc, 8, 0, 0],
             xa_air_rt_w1s_rt_b_sys_exec_pipes_form()
         ]
     ].
@@ -2771,10 +2759,78 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
         ]
     ].
 
-%% Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
+%% Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: the argv builder shared by sys-exec and
+%% proc-spawn, then the oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
 % local
 xa_air_rt_w1s_os_io_routines_part_12() ->
-    [xa_air_rt_w1s_rt_b_sys_exec_form()].
+    [[
+    routine,
+    "rt_w1s_argv_build",
+    [[argv, val], [stk, i64]],
+    '->',
+    [i64],
+    [
+        'let',
+        [[cur, val, argv], [argc, i64, 0], [tot, i64, 0]],
+        [
+            while,
+            ['==', ['and', ['val->i64', cur], 7], 1],
+            [
+                'if',
+                ['>=', argc, 1048576],
+                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w1s_argv_big"]], [ret, 0]]
+            ],
+            [
+                'let',
+                [[elem, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]]],
+                ['call-void', "rt_w1s_str_check_no_nul", elem],
+                ['set!', tot, ['+', ['+', tot, [load, i64, ['i64->ptr', ['-', ['val->i64', elem], 2]], 8]], 1]],
+                [
+                    'if',
+                    ['>', tot, 16777216],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w1s_argv_bytes"]], [ret, 0]]
+                ]
+            ],
+            ['set!', argc, ['+', argc, 1]],
+            ['set!', cur, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
+        ],
+        ['if', ['!=', ['val->i64', cur], 7], [progn, ['call-void', "rt_err_pair"], [ret, 0]]],
+        [
+            'let',
+            [[buf, i64, stk]],
+            [
+                'if',
+                ['>', argc, 256],
+                [
+                    'let',
+                    [[hb, val, [call, "rt_str_alloc", [shl, ['+', argc, 1], 3]]]],
+                    ['set!', buf, ['+', ['-', ['val->i64', hb], 2], 16]]
+                ]
+            ],
+            [
+                'let',
+                [[c2, val, argv], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, argc],
+                    [
+                        storex,
+                        i64,
+                        ['i64->ptr', buf],
+                        i,
+                        8,
+                        0,
+                        ['+', ['-', ['val->i64', [load, val, ['i64->ptr', ['-', ['val->i64', c2], 1]], 8]], 2], 16]
+                    ],
+                    ['set!', c2, [load, val, ['i64->ptr', ['-', ['val->i64', c2], 1]], 16]],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ],
+            [storex, i64, ['i64->ptr', buf], argc, 8, 0, 0],
+            [ret, buf]
+        ]
+    ]
+] | [xa_air_rt_w1s_rt_b_sys_exec_form()]].
 
 %% Assembles the os-io-routines Alien-S v2 routine bundle by appending its 12 decomposed parts.
 xa_air_rt_w1s_os_io_routines() ->

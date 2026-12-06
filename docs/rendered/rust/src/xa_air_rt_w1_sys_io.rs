@@ -18,68 +18,16 @@ fn xa_air_rt_w1s_rt_b_sys_exec_piece_1() -> Val {
     ]
 }
 
-/// Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; constructs the top-level `(let ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
+/// Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; builds the char*[] argv (rt_w1s_argv_build) and constructs the top-level `(let* ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
 // local
 fn xa_air_rt_w1s_rt_b_sys_exec_piece_2() -> Val {
     vec![
         vec![
-            sym("let"),
+            sym("let*"),
             vec![
-                vec![sym("av_buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2064]]],
-                vec![sym("cur"), sym("val"), sym("argv")],
-                vec![sym("argc"), sym("i64"), 0]
+                vec![sym("av_stk"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2064]]],
+                vec![sym("av_buf"), sym("i64"), vec![sym("call"), "rt_w1s_argv_build", sym("argv"), sym("av_stk")]]
             ],
-            vec![
-                sym("while"),
-                vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("cur")], 7], 1],
-                vec![
-                    sym("if"),
-                    vec![sym(">="), sym("argc"), 256],
-                    vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
-                ],
-                vec![
-                    sym("let"),
-                    vec![
-                        vec![
-                            sym("elem"),
-                            sym("val"),
-                            vec![
-                                sym("load"),
-                                sym("val"),
-                                vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("cur")], 1]],
-                                8
-                            ]
-                        ]
-                    ],
-                    vec![sym("call-void"), "rt_w1s_str_check_no_nul", sym("elem")],
-                    vec![
-                        sym("storex"),
-                        sym("i64"),
-                        vec![sym("i64->ptr"), sym("av_buf")],
-                        sym("argc"),
-                        8,
-                        0,
-                        vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("elem")], 2], 16]
-                    ],
-                    vec![sym("set!"), sym("argc"), vec![sym("+"), sym("argc"), 1]],
-                    vec![
-                        sym("set!"),
-                        sym("cur"),
-                        vec![
-                            sym("load"),
-                            sym("val"),
-                            vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("cur")], 1]],
-                            16
-                        ]
-                    ]
-                ]
-            ],
-            vec![
-                sym("if"),
-                vec![sym("!="), vec![sym("val->i64"), sym("cur")], 7],
-                vec![sym("progn"), vec![sym("call-void"), "rt_err_pair"], vec![sym("ret"), vec![None]]]
-            ],
-            vec![sym("storex"), sym("i64"), vec![sym("i64->ptr"), sym("av_buf")], sym("argc"), 8, 0, 0],
             xa_air_rt_w1s_rt_b_sys_exec_pipes_form()
         ]
     ]
@@ -4690,10 +4638,169 @@ fn xa_air_rt_w1s_os_io_routines_part_11() -> Val {
     ]
 }
 
-/// Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
+/// Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: the argv builder shared by sys-exec and
+/// proc-spawn, then the oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
 // local
 fn xa_air_rt_w1s_os_io_routines_part_12() -> Val {
-    vec![xa_air_rt_w1s_rt_b_sys_exec_form()]
+    cons(
+        vec![
+            sym("routine"),
+            "rt_w1s_argv_build",
+            vec![vec![sym("argv"), sym("val")], vec![sym("stk"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("cur"), sym("val"), sym("argv")],
+                    vec![sym("argc"), sym("i64"), 0],
+                    vec![sym("tot"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("cur")], 7], 1],
+                    vec![
+                        sym("if"),
+                        vec![sym(">="), sym("argc"), 1048576],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w1s_argv_big"]],
+                            vec![sym("ret"), 0]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("elem"),
+                                sym("val"),
+                                vec![
+                                    sym("load"),
+                                    sym("val"),
+                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("cur")], 1]],
+                                    8
+                                ]
+                            ]
+                        ],
+                        vec![sym("call-void"), "rt_w1s_str_check_no_nul", sym("elem")],
+                        vec![
+                            sym("set!"),
+                            sym("tot"),
+                            vec![
+                                sym("+"),
+                                vec![
+                                    sym("+"),
+                                    sym("tot"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("elem")], 2]],
+                                        8
+                                    ]
+                                ],
+                                1
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">"), sym("tot"), 16777216],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w1s_argv_bytes"]],
+                                vec![sym("ret"), 0]
+                            ]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("argc"), vec![sym("+"), sym("argc"), 1]],
+                    vec![
+                        sym("set!"),
+                        sym("cur"),
+                        vec![
+                            sym("load"),
+                            sym("val"),
+                            vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("cur")], 1]],
+                            16
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("val->i64"), sym("cur")], 7],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_err_pair"], vec![sym("ret"), 0]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("buf"), sym("i64"), sym("stk")]],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("argc"), 256],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("hb"),
+                                    sym("val"),
+                                    vec![sym("call"), "rt_str_alloc", vec![sym("shl"), vec![sym("+"), sym("argc"), 1], 3]]
+                                ]
+                            ],
+                            vec![
+                                sym("set!"),
+                                sym("buf"),
+                                vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("hb")], 2], 16]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("c2"), sym("val"), sym("argv")], vec![sym("i"), sym("i64"), 0]],
+                        vec![
+                            sym("while"),
+                            vec![sym("<"), sym("i"), sym("argc")],
+                            vec![
+                                sym("storex"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), sym("buf")],
+                                sym("i"),
+                                8,
+                                0,
+                                vec![
+                                    sym("+"),
+                                    vec![
+                                        sym("-"),
+                                        vec![
+                                            sym("val->i64"),
+                                            vec![
+                                                sym("load"),
+                                                sym("val"),
+                                                vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("c2")], 1]],
+                                                8
+                                            ]
+                                        ],
+                                        2
+                                    ],
+                                    16
+                                ]
+                            ],
+                            vec![
+                                sym("set!"),
+                                sym("c2"),
+                                vec![
+                                    sym("load"),
+                                    sym("val"),
+                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("c2")], 1]],
+                                    16
+                                ]
+                            ],
+                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                        ]
+                    ],
+                    vec![sym("storex"), sym("i64"), vec![sym("i64->ptr"), sym("buf")], sym("argc"), 8, 0, 0],
+                    vec![sym("ret"), sym("buf")]
+                ]
+            ]
+        ],
+        vec![xa_air_rt_w1s_rt_b_sys_exec_form()]
+    )
 }
 
 /// Assembles the os-io-routines Alien-S v2 routine bundle by appending its 12 decomposed parts.

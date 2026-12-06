@@ -2378,22 +2378,17 @@ pub fn xae_b_xa_jit_call(args: Val, genv: Val) -> Val {
     }
 }
 
-/// Builtin handler for sys-exec validating a non-empty string argv list and string stdin before executing.
+/// Builtin handler for sys-exec delegating stdin and argv validation to the host runtime so every error message
+/// (Expected string, Expected pair, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled
+/// backends, which check stdin first; it also walks a long argv once instead of twice.
 // !caps: !exec
 pub fn xae_b_sys_exec(args: Val, genv: Val) -> Val {
     xae_arity2(args, "sys-exec");
-    let argv = head(args);
-    let stdin_s = xae_expect_str(head(tail(args)), "sys-exec");
-    if (!pairp(argv)) {
-        xae_raise("sys-exec expects non-empty argv list")
-    } else {
-        xae_check_str_list(argv, "sys-exec");
-        sys_exec(argv, stdin_s)
-    }
+    sys_exec(head(args), head(tail(args)))
 }
 
 /// Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
-/// Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
+/// Expected string, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled backends.
 // !caps: !exec
 pub fn xae_b_proc_spawn(args: Val, genv: Val) -> Val {
     proc_spawn(xae_arity1(args, "proc-spawn"))
