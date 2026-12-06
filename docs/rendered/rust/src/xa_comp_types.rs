@@ -156,11 +156,7 @@ pub fn xa_typ_f64_test_vars(stk: Val, env: Val, funs: Val, mset: Val, acc: Val) 
             } else if (pairp(args) && tail(args).is_none()) {
                 let name = xa_bi_name(hn);
                 let isnot = (name == "not");
-                let tgt = if (al_truthy(&(truth)) && symbolp(head(args))) {
-                    xa_typ_scalar_pred_target(name)
-                } else {
-                    None
-                };
+                let tgt = (if symbolp(head(args)) { xa_typ_scalar_pred_fact(name, truth) } else { None });
                 if (!(al_truthy(&(isnot)) || al_truthy(&(tgt)))) {
                     xa_typ_f64_test_vars(rem, env, funs, mset, acc)
                 } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) &&
@@ -187,7 +183,7 @@ pub fn xa_typ_f64_test_vars(stk: Val, env: Val, funs: Val, mset: Val, acc: Val) 
 
 /// Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
 /// or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
-/// `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+/// `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 /// A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 /// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 pub fn xa_typ_pred_refine_one(tp: Val, tgt: Val) -> Val {
@@ -206,7 +202,7 @@ pub fn xa_typ_pred_refine_one(tp: Val, tgt: Val) -> Val {
             "f64"
         }
     } else if (tgt == "int") {
-        if (tp == 1) {
+        if ((tp == 1) || (tp == "opt:i64")) {
             1
         } else if (tp.is_none() || (tp == 0)) {
             "int"
@@ -218,7 +214,7 @@ pub fn xa_typ_pred_refine_one(tp: Val, tgt: Val) -> Val {
             sym("dead")
         }
     } else {
-        if (tp == 1) {
+        if ((tp == 1) || (tp == "opt:i64")) {
             1
         } else if (tp.is_none() || (tp == 0)) {
             1
@@ -240,7 +236,7 @@ pub fn xa_typ_f64_refine(vars: Val, env: Val) -> Val {
     } else {
         let vn = head(head(vars));
         let tgt = tail(head(vars));
-        let nt = xa_typ_pred_refine_one(xa_sb_get_val(vn, env), tgt);
+        let nt = xa_typ_pred_refine_fact(xa_sb_get_val(vn, env), tgt);
         if al_eq(nt, sym("dead")) {
             None
         } else {
@@ -361,37 +357,24 @@ pub fn xa_typ_env_bind_params(params: Val, ptypes: Val, env: Val) -> Val {
     }
 }
 
-/// Refines dynamic locals without replacing type parameters or unresolved unification variables.
+/// Refines dynamic locals through held-`f64p` facts as `xa-gtyp-f64p-kind` classifies them, returning nil only when
+/// one makes the path unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
 pub fn xa_gtyp_f64_refine(vars: Val, env: Val, subst: Val) -> Val {
     if vars.is_none() {
         cons(true, env)
     } else {
         let vn = head(head(vars));
-        let tgt = tail(head(vars));
-        let tp = xa_gtyp_deref(xa_sb_get_val(vn, head(env)), subst);
-        if (!(tgt == "f64")) {
-            xa_gtyp_f64_refine(tail(vars), env, subst)
-        } else if (pairp(tp) && (head(tp) == "?")) {
-            let in_ = xa_gtyp_deref(nth(1, tp), subst);
-            if (pairp(in_) && (head(in_) == "tp")) {
-                xa_gtyp_f64_refine(tail(vars), env, subst)
-            } else if (in_.is_none() || (in_ == "f64") || (in_ == "float") || (pairp(in_) && (head(in_) == "uv"))) {
-                xa_gtyp_f64_refine(tail(vars), xa_gtyp_env_put(vn, "f64", env), subst)
-            } else {
-                None
-            }
-        } else if pairp(tp) {
-            if ((head(tp) == "g") || (head(tp) == "fn") || (head(tp) == "h") || (head(tp) == "values")) {
-                None
-            } else {
-                xa_gtyp_f64_refine(tail(vars), env, subst)
-            }
-        } else if (tp.is_none() ||
-            (tp == 0) ||
-            al_truthy(&(xa_str_in(tp, "f64", "float", "any", "__err__", "num")))) {
+        let k = if (tail(head(vars)) == "f64") {
+            xa_gtyp_f64p_kind(xa_sb_get_val(vn, head(env)), subst)
+        } else {
+            sym("keep")
+        };
+        if al_eq(k, sym("dead")) {
+            None
+        } else if al_eq(k, sym("f64")) {
             xa_gtyp_f64_refine(tail(vars), xa_gtyp_env_put(vn, "f64", env), subst)
         } else {
-            None
+            xa_gtyp_f64_refine(tail(vars), env, subst)
         }
     }
 }
