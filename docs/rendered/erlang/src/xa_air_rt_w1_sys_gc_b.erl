@@ -656,12 +656,32 @@ xa_air_rt_w1s_rt_gc_run_path_c_form() ->
             [
                 'if',
                 ['u>=', new_sz, 4294967296],
-                [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
-            ],
-            [
-                'let',
-                [[dbl, i64, [shl, new_sz, 1]]],
-                ['set!', new_sz, ['if', ['u>', dbl, 4294967296], 4294967296, dbl]]
+                [
+                    'if',
+                    ['u>', need, 8589934592],
+                    [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]],
+                    [
+                        'let',
+                        [
+                            [
+                                ns_need,
+                                i64,
+                                [
+                                    'if',
+                                    ['==', ['arch-id'], 1],
+                                    ['and', ['+', need, 16383], -16384],
+                                    ['and', ['+', need, 4095], -4096]
+                                ]
+                            ]
+                        ],
+                        ['set!', new_sz, ['if', ['u>', ns_need, 8589934592], 8589934592, ns_need]]
+                    ]
+                ],
+                [
+                    'let',
+                    [[dbl, i64, [shl, new_sz, 1]]],
+                    ['set!', new_sz, ['if', ['u>', dbl, 4294967296], 4294967296, dbl]]
+                ]
             ]
         ],
         [

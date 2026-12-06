@@ -1125,19 +1125,43 @@ fn xa_air_rt_w1s_rt_gc_run_path_c_form() -> Val {
                 sym("if"),
                 vec![sym("u>="), sym("new_sz"), 4294967296],
                 vec![
-                    sym("progn"),
-                    vec![sym("tc-store"), sym("is-major"), 0],
-                    vec![sym("call-void"), "rt_gc_oom"],
-                    vec![sym("ret")]
-                ]
-            ],
-            vec![
-                sym("let"),
-                vec![vec![sym("dbl"), sym("i64"), vec![sym("shl"), sym("new_sz"), 1]]],
+                    sym("if"),
+                    vec![sym("u>"), sym("need"), 8589934592],
+                    vec![
+                        sym("progn"),
+                        vec![sym("tc-store"), sym("is-major"), 0],
+                        vec![sym("call-void"), "rt_gc_oom"],
+                        vec![sym("ret")]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("ns_need"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), vec![sym("arch-id")], 1],
+                                    vec![sym("and"), vec![sym("+"), sym("need"), 16383], -16384],
+                                    vec![sym("and"), vec![sym("+"), sym("need"), 4095], -4096]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("set!"),
+                            sym("new_sz"),
+                            vec![sym("if"), vec![sym("u>"), sym("ns_need"), 8589934592], 8589934592, sym("ns_need")]
+                        ]
+                    ]
+                ],
                 vec![
-                    sym("set!"),
-                    sym("new_sz"),
-                    vec![sym("if"), vec![sym("u>"), sym("dbl"), 4294967296], 4294967296, sym("dbl")]
+                    sym("let"),
+                    vec![vec![sym("dbl"), sym("i64"), vec![sym("shl"), sym("new_sz"), 1]]],
+                    vec![
+                        sym("set!"),
+                        sym("new_sz"),
+                        vec![sym("if"), vec![sym("u>"), sym("dbl"), 4294967296], 4294967296, sym("dbl")]
+                    ]
                 ]
             ]
         ],

@@ -67,7 +67,14 @@ def acr_http_client__format_http_request_wire[K, U](host: str, port: int, method
     has_conn = al_at(ft, 2)
     has_te = al_at(ft, 3)
     has_host = al_at(ft, 4)
-    h2 = (h1 if al_truthy(has_host) else cons(("Host: " + host + ":" + str(port) + "\r\n"), h1))
+    host_hdr = (
+        ("[" + host + "]")
+        if ((al_len(host) > 0) and
+            (bytes_find_byte(host, 0, 58) >= 0) and
+            (not al_num_eq(al_at(host, 0), 91)))
+        else host
+    )
+    h2 = (h1 if al_truthy(has_host) else cons(("Host: " + host_hdr + ":" + str(port) + "\r\n"), h1))
     h3 = (
         h2
         if al_truthy(has_conn)
@@ -97,7 +104,11 @@ def acr_http_client__read_http_response_loop[V](fd: int, buf: str, method: str, 
         first_crlf = string_find(hdr_block, "\r\n", 0)
         sline = (al_sub(hdr_block, 0, first_crlf) if (first_crlf >= 0) else hdr_block)
         hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else hblen)
-        sl = parse_status_line(sline)
+        sl = (
+            parse_status_line(sline)
+            if al_truthy(http_head_framing_ok_p(hdr_block))
+            else [sym("err"), "invalid header framing", 0, ""]
+        )
         if (not al_eq(al_at(sl, 0), sym("ok"))):
             return cons(None, None)
         else:
@@ -125,13 +136,13 @@ def acr_http_client__read_http_response_loop[V](fd: int, buf: str, method: str, 
                     (al_bool(al_num_eq(status, 204)) or al_bool(al_num_eq(status, 304)))
                 )
             )
-            if al_truthy(is_interim):
+            if (headers0 is None):
+                return cons(None, None)
+            elif al_truthy(is_interim):
                 if (rem_1xx <= 0):
                     return cons(None, None)
                 else:
                     return acr_http_client__read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
-            elif (headers0 is None):
-                return cons(None, None)
             elif al_truthy(no_body):
                 return cons(
                     acr_http_client__hrec({
@@ -231,7 +242,11 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
         first_crlf = string_find(hdr_block, "\r\n", 0)
         sline = (al_sub(hdr_block, 0, first_crlf) if (first_crlf >= 0) else hdr_block)
         hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else hblen)
-        sl = parse_status_line(sline)
+        sl = (
+            parse_status_line(sline)
+            if al_truthy(http_head_framing_ok_p(hdr_block))
+            else [sym("err"), "invalid header framing", 0, ""]
+        )
         if (not al_eq(al_at(sl, 0), sym("ok"))):
             return [sym("err"), None, "", c1]
         else:
@@ -247,14 +262,21 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
                 al_bool((status >= 100)) and
                 (al_bool((status < 200)) and al_bool((not al_num_eq(status, 101))))
             )
+            upgrade = (
+                al_bool(al_num_eq(status, 101)) or
+                (al_equal(method, "CONNECT") and (al_bool((status >= 200)) and al_bool((status < 300))))
+            )
             no_body = (
-                al_equal(method, "HEAD") or
-                (
-                    al_bool(al_num_eq(status, 101)) or
+                upgrade
+                if al_truthy(upgrade)
+                else (
+                    al_equal(method, "HEAD") or
                     (al_bool(al_num_eq(status, 204)) or al_bool(al_num_eq(status, 304)))
                 )
             )
-            if al_truthy(is_interim):
+            if (headers0 is None):
+                return [sym("err"), None, "", c1]
+            elif al_truthy(is_interim):
                 if (rem_1xx <= 0):
                     return [sym("err"), None, "", c1]
                 else:

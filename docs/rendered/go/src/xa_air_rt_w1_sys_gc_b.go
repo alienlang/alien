@@ -1383,19 +1383,48 @@ func xaAirRtW1sRtGcRunPathCForm() any {
 				alSym("if"),
 				[]any{alSym("u>="), alSym("new_sz"), 4294967296},
 				[]any{
-					alSym("progn"),
-					[]any{alSym("tc-store"), alSym("is-major"), 0},
-					[]any{alSym("call-void"), "rt_gc_oom"},
-					[]any{alSym("ret")},
+					alSym("if"),
+					[]any{alSym("u>"), alSym("need"), 8589934592},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("tc-store"), alSym("is-major"), 0},
+						[]any{alSym("call-void"), "rt_gc_oom"},
+						[]any{alSym("ret")},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("ns_need"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("arch-id")}, 1},
+									[]any{alSym("and"), []any{alSym("+"), alSym("need"), 16383}, -16384},
+									[]any{alSym("and"), []any{alSym("+"), alSym("need"), 4095}, -4096},
+								},
+							},
+						},
+						[]any{
+							alSym("set!"),
+							alSym("new_sz"),
+							[]any{
+								alSym("if"),
+								[]any{alSym("u>"), alSym("ns_need"), 8589934592},
+								8589934592,
+								alSym("ns_need"),
+							},
+						},
+					},
 				},
-			},
-			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("dbl"), alSym("i64"), []any{alSym("shl"), alSym("new_sz"), 1}}},
 				[]any{
-					alSym("set!"),
-					alSym("new_sz"),
-					[]any{alSym("if"), []any{alSym("u>"), alSym("dbl"), 4294967296}, 4294967296, alSym("dbl")},
+					alSym("let"),
+					[]any{[]any{alSym("dbl"), alSym("i64"), []any{alSym("shl"), alSym("new_sz"), 1}}},
+					[]any{
+						alSym("set!"),
+						alSym("new_sz"),
+						[]any{alSym("if"), []any{alSym("u>"), alSym("dbl"), 4294967296}, 4294967296, alSym("dbl")},
+					},
 				},
 			},
 		},

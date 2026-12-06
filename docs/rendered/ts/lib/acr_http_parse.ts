@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 90 fns, 2 structs | 21 effectful]
+// [Alien pure view (ts) | 93 fns, 2 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -69,7 +69,7 @@ import * as tls from "./acr_tls";
 import * as acr_http_tls_buf from "./acr_http_tls_buf";
 
 export namespace acr_http_parse {
-  // export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-parse-headers, http-read-exact-body, http-read-chunked
+  // export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
   /**
    * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
@@ -788,12 +788,12 @@ export namespace acr_http_parse {
   /**
    * Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
    * fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
-   * Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
-   * whitespace before the colon), a control byte in a value, or duplicate Host; lenient mode
-   * (client responses) skips lines without a colon and trims whitespace around names.
+   * Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
+   * non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
+   * rejects duplicate Host fields on requests.
    */
   // local
-  function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>, dups: ReadonlyMap<string, readonly string[]>, ndups: bigint, strict: boolean): ReadonlyMap<string, string> | null {
+  function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>, dups: ReadonlyMap<string, readonly string[]>, ndups: bigint, rejectDupHost: boolean): ReadonlyMap<string, string> | null {
     if ((pos >= n)) {
       if ((ndups === 0n)) {
         return acc;
@@ -805,36 +805,27 @@ export namespace acr_http_parse {
       const eol = ((crlf >= 0n) ? crlf : n);
       const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
       if ((eol === pos)) {
-        return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
+        return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, rejectDupHost);
       } else {
         const colon = bytesFindByte(raw, pos, 58n);
-        if ((al_truthy(strict) &&
-          ((colon < 0n) ||
-            (colon >= eol) ||
-            (!(al_truthy(tokenRangeP(raw, pos, colon)))) ||
-            (!(al_truthy(noCtlLoop(raw, al_wrap((colon + 1n)), eol))))))) {
+        if (((colon < 0n) ||
+          (colon >= eol) ||
+          (!(al_truthy(tokenRangeP(raw, pos, colon)))) ||
+          (!(al_truthy(noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
           return null;
-        } else if (((colon < 0n) || (colon >= eol))) {
-          return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
         } else {
-          const klo = (al_truthy(strict) ? pos : trimLeftIdx(raw, pos, colon));
-          const khi = (al_truthy(strict) ? colon : trimRightIdx(raw, klo, colon));
-          if ((khi <= klo)) {
-            return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
-          } else {
-            const k = internHeaderName(raw, klo, khi);
-            const vlo = trimLeftIdx(raw, al_wrap((colon + 1n)), eol);
-            const vhi = trimRightIdx(raw, vlo, eol);
-            const v = ((vlo < vhi) ? al_sub(raw, vlo, vhi) : "");
-            if (acc.has(k)) {
-              if ((al_truthy(strict) && al_equal(k, "host"))) {
-                return null;
-              } else {
-                return parseHeadersLoop(raw, nextPos, n, acc, mapPut(dups, k, cons(v, (dups.has(k) ? dups.get(k) : null))), al_wrap((ndups + 1n)), strict);
-              }
+          const k = internHeaderName(raw, pos, colon);
+          const vlo = trimLeftIdx(raw, al_wrap((colon + 1n)), eol);
+          const vhi = trimRightIdx(raw, vlo, eol);
+          const v = ((vlo < vhi) ? al_sub(raw, vlo, vhi) : "");
+          if (acc.has(k)) {
+            if ((al_truthy(rejectDupHost) && al_equal(k, "host"))) {
+              return null;
             } else {
-              return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, ndups, strict);
+              return parseHeadersLoop(raw, nextPos, n, acc, mapPut(dups, k, cons(v, (dups.has(k) ? dups.get(k) : null))), al_wrap((ndups + 1n)), rejectDupHost);
             }
+          } else {
+            return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, ndups, rejectDupHost);
           }
         }
       }
@@ -923,22 +914,47 @@ export namespace acr_http_parse {
     }
   }
 
-  /** Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 ""). */
+  /** Returns t if s[lo..hi) is an exact 3-digit HTTP status code in 100..999. */
+  // local
+  function statusCodeDigitsP(s: string, lo: bigint, hi: bigint): boolean {
+    return (
+      (al_wrap((hi - lo)) === 3n)
+        ? (() => {
+          const d0 = al_at(s, lo);
+          const d1 = al_at(s, al_wrap((lo + 1n)));
+          const d2 = al_at(s, al_wrap((lo + 2n)));
+          return (
+            al_bool((d0 >= 49n)) &&
+            (
+              al_bool((d0 <= 57n)) &&
+              (
+                al_bool((d1 >= 48n)) &&
+                (al_bool((d1 <= 57n)) && (al_bool((d2 >= 48n)) && al_bool((d2 <= 57n))))
+              )
+            )
+          );
+        })()
+        : null
+    );
+  }
+
+  /** Parses an HTTP/1.x status line strictly into #('ok version status reason) or #('err detail 0 ""). */
   export function parseStatusLine(line: string): StatusLine {
     const n = al_len(line);
     const sp1 = bytesFindByte(line, 0n, 32n);
-    if ((sp1 <= 0n)) {
+    if (((sp1 <= 0n) || (!(al_truthy(http1VersionRangeP(line, 0n, sp1)))))) {
       return [sym("err"), "bad status line", 0n, ""];
     } else {
-      const version = al_sub(line, 0n, sp1);
       const sp2 = bytesFindByte(line, al_wrap((sp1 + 1n)), 32n);
-      const codeStr = ((sp2 >= 0n) ? al_sub(line, al_wrap((sp1 + 1n)), sp2) : al_sub(line, al_wrap((sp1 + 1n)), n));
-      const reason = (((sp2 >= 0n) && (al_wrap((sp2 + 1n)) < n)) ? al_sub(line, al_wrap((sp2 + 1n)), n) : "");
-      const code = parseNonnegInt(codeStr);
-      if (((code < 100n) || (code > 999n))) {
+      const codeLo = al_wrap((sp1 + 1n));
+      const codeHi = ((sp2 >= 0n) ? sp2 : n);
+      const rlo = ((sp2 >= 0n) ? al_wrap((sp2 + 1n)) : n);
+      if (((!(al_truthy(statusCodeDigitsP(line, codeLo, codeHi)))) ||
+        (!(al_truthy(noCtlLoop(line, rlo, n)))))) {
         return [sym("err"), "invalid status code", 0n, ""];
       } else {
-        return [sym("ok"), version, code, reason];
+        const code = al_wrap((al_wrap((al_wrap((al_at(line, codeLo) - 48n)) * 100n)) + al_wrap((al_wrap((al_wrap((al_at(line, al_wrap((codeLo + 1n))) - 48n)) * 10n)) + al_wrap((al_at(line, al_wrap((codeLo + 2n))) - 48n))))));
+        return [sym("ok"), internVersion(line, 0n, sp1), code, ((rlo < n) ? al_sub(line, rlo, n) : "")];
       }
     }
   }
@@ -1336,9 +1352,37 @@ export namespace acr_http_parse {
   }
 
   /**
+   * Validates one non-empty chunked trailer line (RFC 9112 7.1.2): token name before ':',
+   * no CTL bytes in value, and no forbidden framing/routing fields (Content-Length, Transfer-Encoding, Host).
+   */
+  // local
+  function trailerLineOkP(line: string): boolean {
+    const n = al_len(line);
+    const colon = bytesFindByte(line, 0n, 58n);
+    return (
+      (colon > 0n)
+        ? (
+          al_truthy(tokenRangeP(line, 0n, colon))
+            ? (
+              al_truthy(noCtlLoop(line, al_wrap((colon + 1n)), n))
+                ? (
+                  al_bool((!(al_truthy(eqCiSliceP(line, 0n, colon, "content-length"))))) &&
+                  (
+                    al_bool((!(al_truthy(eqCiSliceP(line, 0n, colon, "transfer-encoding"))))) &&
+                    al_bool((!(al_truthy(eqCiSliceP(line, 0n, colon, "host")))))
+                  )
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /**
    * Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
-   * Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
-   * cannot end at a different offset for a recipient that honors bare LF.
+   * Rejects non-header, obs-fold, CTL-bearing, or forbidden framing trailer lines.
    */
   // local
   /** @caps !io */
@@ -1354,7 +1398,7 @@ export namespace acr_http_parse {
         const rest = al_at(lr, 2n);
         if ((al_len(line) === 0n)) {
           return [sym("ok"), "", rest];
-        } else if ((!(al_truthy(noCtlLoop(line, 0n, al_len(line)))))) {
+        } else if ((!al_truthy(trailerLineOkP(line)))) {
           return [sym("err"), "invalid trailer line", ""];
         } else {
           return consumeTrailers(fd, rest, timeoutMs, al_wrap((maxLines - 1n)));
@@ -1410,19 +1454,21 @@ export namespace acr_http_parse {
     }
   }
 
-  /** Reads all remaining bytes from fd until clean EOF, bounded by max-body. */
+  /** Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively. */
   /** @caps !io */
   export function readUntilEofLoop(fd: bigint, maxBody: bigint, timeoutMs: bigint, total: bigint, chunks: readonly string[]): RdRes {
-    if ((total >= maxBody)) {
+    if ((total > maxBody)) {
       return [sym("err"), "body too large", ""];
     } else {
       const rem = al_wrap((maxBody - total));
-      const ask = ((rem < 16384n) ? rem : 16384n);
+      const ask = ((rem < 16383n) ? al_wrap((rem + 1n)) : 16384n);
       const chunk = net.acrTcpReadOpt(fd, ask, timeoutMs);
       if ((chunk === null)) {
         return [sym("err"), "timeout reading body", ""];
       } else if ((al_len(chunk) === 0n)) {
         return [sym("ok"), bytesConcat(reverse(chunks)), ""];
+      } else if ((al_len(chunk) > rem)) {
+        return [sym("err"), "body too large", ""];
       } else {
         return readUntilEofLoop(fd, maxBody, timeoutMs, al_wrap((total + al_len(chunk))), cons(chunk, chunks));
       }
@@ -1579,7 +1625,7 @@ export namespace acr_http_parse {
         const rest = __xar_m.rest;
         if ((al_len(line) === 0n)) {
           return TlsBufOk(c1, "", rest);
-        } else if ((!(al_truthy(noCtlLoop(line, 0n, al_len(line)))))) {
+        } else if ((!al_truthy(trailerLineOkP(line)))) {
           return TlsBufErr(c1, "invalid trailer line");
         } else {
           return tlsConsumeTrailers(c1, rest, timeoutMs, al_wrap((maxLines - 1n)));
@@ -1680,10 +1726,10 @@ export namespace acr_http_parse {
     return null;
   }
 
-  /** Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body. */
+  /** Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively. */
   /** @caps !io */
   export function tlsReadUntilEofLoop(conn: tls.Tlsconnection, maxBody: bigint, timeoutMs: bigint, total: bigint, chunks: readonly string[]): TlsBufRes {
-    if ((total >= maxBody)) {
+    if ((total > maxBody)) {
       return TlsBufTooLarge(conn, "body too large");
     } else {
       const rd = tlsReadChunk(conn, timeoutMs);
@@ -1694,7 +1740,7 @@ export namespace acr_http_parse {
       } else {
         const c1 = head(rd);
         const d1 = tail(rd);
-        if ((al_wrap((total + al_len(d1))) > maxBody)) {
+        if ((al_len(d1) > al_wrap((maxBody - total)))) {
           return TlsBufTooLarge(c1, "body too large");
         } else {
           return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, al_wrap((total + al_len(d1))), cons(d1, chunks));
@@ -1812,7 +1858,12 @@ export namespace acr_http_parse {
     return shouldKeepAliveP(version, headers);
   }
 
-  /** Parses the response header fields of raw[pos..n) in lenient (client) mode, returning nil when parsing fails. */
+  /** True when an HTTP head block has no NUL byte and no bare CR or bare LF (exported head-framing-ok-p). */
+  export function httpHeadFramingOkP(blk: string): boolean {
+    return headFramingOkP(blk);
+  }
+
+  /** Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers. */
   export function httpParseHeaders(raw: string, pos: bigint, n: bigint): ReadonlyMap<string, string> | null {
     return parseHeadersLoop(raw, pos, n, new Map(), new Map(), 0n, null);
   }
