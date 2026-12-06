@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_start_ir_opts/1, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0]).
+-export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base_tgt/1, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts_tgt/3, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_start_ir_opts/1, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0]).
 
 %% Update cmod :data slot (index 16) cleanly without forward macro xa-cmod-upd
 xa_be_a64_cmod_set_data(Mod, Dacc) ->
@@ -145,7 +145,134 @@ xa_be_a64_rt_data_strs() ->
 
 %% Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
 %% symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
+%% Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
+% local
+xa_be_a64_u32_list_bytes_loop(Ws, Acc) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> xa_be_a64_u32_list_bytes_loop(al_cdr(Ws), al_cons(bytes_u32(al_car(Ws)), Acc))
+    end.
+
+%% Return the 256-byte packed SHA-256 K64 round constant table in little-endian u32 order for ARMv8 SHA2.
+% local
+xa_be_a64_sha256_k64_bytes() ->
+    xa_be_a64_u32_list_bytes_loop(
+        [
+            1116352408,
+            1899447441,
+            3049323471,
+            3921009573,
+            961987163,
+            1508970993,
+            2453635748,
+            2870763221,
+            3624381080,
+            310598401,
+            607225278,
+            1426881987,
+            1925078388,
+            2162078206,
+            2614888103,
+            3248222580,
+            3835390401,
+            4022224774,
+            264347078,
+            604807628,
+            770255983,
+            1249150122,
+            1555081692,
+            1996064986,
+            2554220882,
+            2821834349,
+            2952996808,
+            3210313671,
+            3336571891,
+            3584528711,
+            113926993,
+            338241895,
+            666307205,
+            773529912,
+            1294757372,
+            1396182291,
+            1695183700,
+            1986661051,
+            2177026350,
+            2456956037,
+            2730485921,
+            2820302411,
+            3259730800,
+            3345764771,
+            3516065817,
+            3600352804,
+            4094571909,
+            275423344,
+            430227734,
+            506948616,
+            659060556,
+            883997877,
+            958139571,
+            1322822218,
+            1537002063,
+            1747873779,
+            1955562222,
+            2024104815,
+            2227730452,
+            2361852424,
+            2428436474,
+            2756734187,
+            3204031479,
+            3329325298
+        ],
+        nil
+    ).
+
+%% Emit AArch64 hardware feature flags, SHA-256 K64 table, and CPU-override env prefixes for target `apple-p`.
+% local
+xa_be_a64_rt_data_hw_tail(AppleP) ->
+    xa_append_fast(
+        [
+            [lbl, "rt_has_avx2_fma"],
+            [u64, 1],
+            [lbl, "rt_has_sha_ni"],
+            [
+                u64,
+                case al_truthy(AppleP) of
+                    true -> 1;
+                    false -> 0
+                end
+            ],
+            [lbl, "rt_has_sse42"],
+            [
+                u64,
+                case al_truthy(AppleP) of
+                    true -> 1;
+                    false -> 2
+                end
+            ],
+            [align16],
+            [lbl, "a64_sha256_k64"],
+            [bytes, xa_be_a64_sha256_k64_bytes()]
+        ],
+        xa_append_fast(
+            xa_be_a64_rt_cstr_data("a64_env_crc32", "ALIEN_A64_CRC32="),
+            xa_append_fast(
+                xa_be_a64_rt_cstr_data("a64_env_sha2", "ALIEN_A64_SHA2="),
+                xa_be_a64_rt_cstr_data("a64_env_noshani", "ALIEN_NO_SHA_NI=")
+            )
+        )
+    ).
+
+%% Emit core RW runtime data layout parameterized by `apple-p` (Apple Silicon baseline guarantees CRC32 + SHA2).
+xa_be_a64_rt_data_globals_base_tgt(AppleP) ->
+    xa_append_fast(xa_be_a64_rt_data_globals_base_core(), xa_be_a64_rt_data_hw_tail(AppleP)).
+
+%% Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
 xa_be_a64_rt_data_globals_base() ->
+    xa_be_a64_rt_data_globals_base_tgt(nil).
+
+%% Emit core RW runtime data layout before the hardware feature tail.
+% local
+xa_be_a64_rt_data_globals_base_core() ->
     [
         [align8],
         [lbl, "a64_static_roots_start"],
@@ -336,13 +463,7 @@ xa_be_a64_rt_data_globals_base() ->
         [lbl, "a64_bench_t0"],
         [zeros, 16],
         [lbl, "a64_bench_t1"],
-        [zeros, 16],
-        [lbl, "rt_has_avx2_fma"],
-        [u64, 1],
-        [lbl, "rt_has_sha_ni"],
-        [u64, 0],
-        [lbl, "rt_has_sse42"],
-        [u64, 2]
+        [zeros, 16]
     ].
 
 %% Emit core runtime globals followed by an empty `rt_jit_symtab` terminator.
@@ -379,8 +500,9 @@ xa_be_a64_rt_jit_symtab_data(Syms) ->
     Ents = xa_be_a64_rt_jsym_ents_loop(Syms, 0, nil),
     xa_append_fast(S1, xa_append_fast(Hdr, Ents)).
 
-%% Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab).
-xa_be_a64_rt_data_for_opts(BcloRefs, JitSyms) ->
+%% Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
+%% with `apple-p` selecting baseline Apple Silicon CRC32/SHA2 flags.
+xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, AppleP) ->
     BcloData = case (BcloRefs =:= nil orelse BcloRefs =:= []) of
         true -> nil;
         false -> xa_be_a64_rt_bclo_data_loop(BcloRefs, xa_air_rt_bclo_table(), #{}, nil)
@@ -410,9 +532,13 @@ xa_be_a64_rt_data_for_opts(BcloRefs, JitSyms) ->
         ],
         xa_append_fast(
             xa_be_a64_rt_data_strs(),
-            xa_append_fast(xa_be_a64_rt_data_globals_base(), xa_append_fast(BcloData, SymtabData))
+            xa_append_fast(xa_be_a64_rt_data_globals_base_tgt(AppleP), xa_append_fast(BcloData, SymtabData))
         )
     ).
+
+%% Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
+xa_be_a64_rt_data_for_opts(BcloRefs, JitSyms) ->
+    xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, nil).
 
 %% Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 %% handle table, init error buffer) for relocatable AArch64 objects; the 8 KiB futex parking table only on Apple
@@ -573,6 +699,7 @@ xa_be_a64_tramp_start_ir_p1() ->
         ['add-r-lsl', 0, 20, 0, 3],
         ['adr-lbl', 16, "rt_cli_envp"],
         ['str-x', 0, 16, 0],
+        [bl, "a64_detect_cpu_features"],
         [movz, 21, 64, 1],
         [movz, 23, 0, 0],
         [movz, 22, 1, 0],
@@ -2432,14 +2559,23 @@ xa_be_a64_tramp_try_ir_c() ->
         [br, 16]
     ].
 
-%% Emit AArch64 JIT/sandbox invocation and unwind trampolines: `rt_jit_invoke_tramp` (raw + sandboxed modes
-%% with fuel/memory/stack isolation), `rt_sb_catch_a64`, and `rt_sb_longjmp`.
+%% Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
+%% `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
 xa_be_a64_tramp_sb_ir() ->
     xa_append_fast(
         xa_be_a64_tramp_sb_ir_p1(),
         xa_append_fast(
             xa_be_a64_tramp_sb_ir_p2(),
-            xa_append_fast(xa_be_a64_tramp_sb_ir_p3(), xa_be_a64_tramp_sb_ir_p4())
+            xa_append_fast(
+                xa_be_a64_tramp_sb_ir_p3(),
+                xa_append_fast(
+                    xa_be_a64_tramp_sb_ir_p4(),
+                    xa_append_fast(
+                        xa_be_a64_tramp_sha256_hw_ir(),
+                        xa_append_fast(xa_be_a64_tramp_crc32c_hw_ir(), xa_be_a64_tramp_cpu_detect_ir())
+                    )
+                )
+            )
         )
     ).
 
@@ -2829,10 +2965,217 @@ xa_be_a64_tramp_sb_ir_p4() ->
         ['ldr-x', 24, 28, 384],
         ['ldr-x', 25, 28, 392],
         ['ldr-x', 16, 28, 360],
-        [br, 16],
-        [lbl, "rt_sha256_blocks_shani"],
-        [ret],
+        [br, 16]
+    ].
+
+%% Emit the 16 unrolled 4-round groups (64 rounds) of ARMv8 hardware SHA-256 compression.
+% local
+xa_be_a64_sha256_rounds_ir(G, Acc) ->
+    case (G >= 16) of
+        true -> lists:reverse(Acc);
+        false ->
+            Vm = al_wrap((4 + (G band 3))),
+            A1 = begin
+                _Th1 = Acc,
+                _Th2 = al_cons(['ldr-q', 18, 3, al_wrap((G * 16))], _Th1),
+                _Th3 = al_cons(['v-add', s4, 16, Vm, 18], _Th2),
+                _Th4 = al_cons(['v-mov', 17, 0], _Th3),
+                _Th5 = al_cons(['v-sha256h', 0, 1, 16], _Th4),
+                al_cons(['v-sha256h2', 1, 17, 16], _Th5)
+            end,
+            A2 = case (G < 12) of
+                true ->
+                    Vm1 = al_wrap((4 + (al_wrap((G + 1)) band 3))),
+                    Vm2 = al_wrap((4 + (al_wrap((G + 2)) band 3))),
+                    Vm3 = al_wrap((4 + (al_wrap((G + 3)) band 3))),
+                    [['v-sha256su1', Vm, Vm2, Vm3] | al_cons(['v-sha256su0', Vm, Vm1], A1)];
+                false -> A1
+            end,
+            xa_be_a64_sha256_rounds_ir(al_wrap((G + 1)), A2)
+    end.
+
+%% Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`.
+% local
+xa_be_a64_tramp_sha256_hw_ir() ->
+    xa_append_fast(
+        [
+            [lbl, "rt_sha256_blocks_shani"],
+            ['cmp-i', 2, 0],
+            [bcond, "le", ".La_sha256_done"],
+            ['adr-lbl', 3, "a64_sha256_k64"],
+            ['ldr-q', 0, 0, 0],
+            ['ldr-q', 1, 0, 16],
+            [lbl, ".La_sha256_blk"],
+            ['v-mov', 2, 0],
+            ['v-mov', 3, 1],
+            ['ldr-q', 4, 1, 0],
+            ['v-rev32', 4, 4],
+            ['ldr-q', 5, 1, 16],
+            ['v-rev32', 5, 5],
+            ['ldr-q', 6, 1, 32],
+            ['v-rev32', 6, 6],
+            ['ldr-q', 7, 1, 48],
+            ['v-rev32', 7, 7],
+            ['add-i', 1, 1, 64]
+        ],
+        xa_append_fast(
+            xa_be_a64_sha256_rounds_ir(0, nil),
+            [
+                ['v-add', s4, 0, 0, 2],
+                ['v-add', s4, 1, 1, 3],
+                ['subs-i', 2, 2, 1],
+                [bcond, "ne", ".La_sha256_blk"],
+                ['str-q', 0, 0, 0],
+                ['str-q', 1, 0, 16],
+                [lbl, ".La_sha256_done"],
+                [ret]
+            ]
+        )
+    ).
+
+%% Emit the frameless ARMv8.1 CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
+% local
+xa_be_a64_tramp_crc32c_hw_ir() ->
+    [
         [lbl, "rt_crc32c_hw"],
+        [tbnz, 2, 63, ".La_crc32c_probe"],
+        ['mvn-r', 0, 0],
+        ['cmp-i', 2, 8],
+        [bcond, "lo", ".La_crc32c_t4"],
+        [lbl, ".La_crc32c_q"],
+        ['ldr-x', 3, 1, 0],
+        [crc32cx, 0, 0, 3],
+        ['add-i', 1, 1, 8],
+        ['sub-i', 2, 2, 8],
+        ['cmp-i', 2, 8],
+        [bcond, "hs", ".La_crc32c_q"],
+        [lbl, ".La_crc32c_t4"],
+        [tbz, 2, 2, ".La_crc32c_t2"],
+        ['ldr-w', 3, 1, 0],
+        [crc32cw, 0, 0, 3],
+        ['add-i', 1, 1, 4],
+        [lbl, ".La_crc32c_t2"],
+        [tbz, 2, 1, ".La_crc32c_t1"],
+        ['ldr-h', 3, 1, 0],
+        [crc32ch, 0, 0, 3],
+        ['add-i', 1, 1, 2],
+        [lbl, ".La_crc32c_t1"],
+        [tbz, 2, 0, ".La_crc32c_done"],
+        ['ldr-b', 3, 1, 0],
+        [crc32cb, 0, 0, 3],
+        [lbl, ".La_crc32c_done"],
+        ['mvn-r', 0, 0],
+        [ubfm, 0, 0, 0, 31],
+        [ret],
+        [lbl, ".La_crc32c_probe"],
+        ['adr-lbl', 16, "rt_has_sse42"],
+        ['ldr-x', 0, 16, 0],
+        [cbnz, 0, ".La_crc32c_pret"],
+        [movz, 0, 2, 0],
+        ['str-x', 0, 16, 0],
+        [lbl, ".La_crc32c_pret"],
+        [ret]
+    ].
+
+%% Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
+%% `a64_detect_cpu_features(x0=envp)` probing env overrides and Linux/Android `AT_HWCAP` CRC32/SHA2 bits.
+% local
+xa_be_a64_tramp_cpu_detect_ir() ->
+    [
+        [lbl, "a64_env_prefix_val"],
+        [lbl, ".La_epv_lp"],
+        ['ldr-b', 2, 1, 0],
+        [cbz, 2, ".La_epv_val"],
+        ['ldr-b', 3, 0, 0],
+        ['cmp-r', 3, 2],
+        [bcond, "ne", ".La_epv_no"],
+        ['add-i', 0, 0, 1],
+        ['add-i', 1, 1, 1],
+        [b, ".La_epv_lp"],
+        [lbl, ".La_epv_val"],
+        ['ldr-b', 2, 0, 0],
+        ['ldr-b', 3, 0, 1],
+        [cbnz, 3, ".La_epv_no"],
+        ['cmp-i', 2, 48],
+        [bcond, "eq", ".La_epv_z"],
+        ['cmp-i', 2, 49],
+        [bcond, "eq", ".La_epv_o"],
+        [lbl, ".La_epv_no"],
+        [movn, 0, 0, 0],
+        [ret],
+        [lbl, ".La_epv_z"],
+        [movz, 0, 0, 0],
+        [ret],
+        [lbl, ".La_epv_o"],
+        [movz, 0, 1, 0],
+        [ret],
+        [lbl, "a64_detect_cpu_features"],
+        [cbz, 0, ".La_cpu_ret_imm"],
+        ['mov-rr', 4, 0],
+        [movn, 5, 0, 0],
+        [movn, 6, 0, 0],
+        ['mov-rr', 7, 30],
+        [lbl, ".La_cpu_env_lp"],
+        ['ldr-x', 8, 4, 0],
+        ['add-i', 4, 4, 8],
+        [cbz, 8, ".La_cpu_auxv"],
+        ['mov-rr', 0, 8],
+        ['adr-lbl', 1, "a64_env_crc32"],
+        [bl, "a64_env_prefix_val"],
+        ['cmp-i', 0, 0],
+        [bcond, "lt", ".La_cpu_chk_sha"],
+        [movz, 5, 1, 0],
+        [cbnz, 0, ".La_cpu_env_lp"],
+        [movz, 5, 2, 0],
+        [b, ".La_cpu_env_lp"],
+        [lbl, ".La_cpu_chk_sha"],
+        ['mov-rr', 0, 8],
+        ['adr-lbl', 1, "a64_env_sha2"],
+        [bl, "a64_env_prefix_val"],
+        ['cmp-i', 0, 0],
+        [bcond, "lt", ".La_cpu_chk_noshani"],
+        ['mov-rr', 6, 0],
+        [b, ".La_cpu_env_lp"],
+        [lbl, ".La_cpu_chk_noshani"],
+        ['mov-rr', 0, 8],
+        ['adr-lbl', 1, "a64_env_noshani"],
+        [bl, "a64_env_prefix_val"],
+        ['cmp-i', 0, 1],
+        [bcond, "ne", ".La_cpu_env_lp"],
+        [movz, 6, 0, 0],
+        [b, ".La_cpu_env_lp"],
+        [lbl, ".La_cpu_auxv"],
+        [movz, 8, 0, 0],
+        [lbl, ".La_cpu_aux_lp"],
+        ['ldr-x', 0, 4, 0],
+        ['ldr-x', 1, 4, 8],
+        ['add-i', 4, 4, 16],
+        [cbz, 0, ".La_cpu_apply"],
+        ['cmp-i', 0, 16],
+        [bcond, "ne", ".La_cpu_aux_lp"],
+        ['mov-rr', 8, 1],
+        [b, ".La_cpu_aux_lp"],
+        [lbl, ".La_cpu_apply"],
+        [tbnz, 5, 63, ".La_cpu_crc_hw"],
+        [b, ".La_cpu_crc_st"],
+        [lbl, ".La_cpu_crc_hw"],
+        [movz, 5, 2, 0],
+        [tbz, 8, 7, ".La_cpu_crc_st"],
+        [movz, 5, 1, 0],
+        [lbl, ".La_cpu_crc_st"],
+        ['adr-lbl', 16, "rt_has_sse42"],
+        ['str-x', 5, 16, 0],
+        [tbnz, 6, 63, ".La_cpu_sha_hw"],
+        [b, ".La_cpu_sha_st"],
+        [lbl, ".La_cpu_sha_hw"],
+        [movz, 6, 0, 0],
+        [tbz, 8, 6, ".La_cpu_sha_st"],
+        [movz, 6, 1, 0],
+        [lbl, ".La_cpu_sha_st"],
+        ['adr-lbl', 16, "rt_has_sha_ni"],
+        ['str-x', 6, 16, 0],
+        ['mov-rr', 30, 7],
+        [lbl, ".La_cpu_ret_imm"],
         [ret]
     ].
 

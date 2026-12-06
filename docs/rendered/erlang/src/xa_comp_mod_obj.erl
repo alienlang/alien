@@ -1071,10 +1071,10 @@ xa_obj_a64_build_ir(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, E
         RtLblMap,
         TrampIr,
         RtIrs,
-        xa_append_fast(xa_be_a64_rt_data_for_opts(BcloRefs, nil), RtDataPal)
+        xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(BcloRefs, nil, AppleP), RtDataPal)
     ),
     RtSplit = xa_rt_bss_split(
-        xa_append_fast(xa_be_a64_rt_data_for_opts(BcloRefs, JitSyms), RtDataPal),
+        xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(BcloRefs, JitSyms, AppleP), RtDataPal),
         lbl,
         zeros
     ),
