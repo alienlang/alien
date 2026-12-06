@@ -11,7 +11,7 @@
           "propext"
         ],
         "file": "alien_actor_sandbox_proofs.lean",
-        "lean_check_ms": 7412,
+        "lean_check_ms": 7574,
         "loc": 2425,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -24,7 +24,7 @@
           "propext"
         ],
         "file": "alien_compiler_proofs.lean",
-        "lean_check_ms": 2951,
+        "lean_check_ms": 3023,
         "loc": 2111,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -37,7 +37,7 @@
           "propext"
         ],
         "file": "alien_gc_hamt_proofs.lean",
-        "lean_check_ms": 5665,
+        "lean_check_ms": 5849,
         "loc": 3925,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -50,7 +50,7 @@
           "propext"
         ],
         "file": "alien_macro_proofs.lean",
-        "lean_check_ms": 17195,
+        "lean_check_ms": 17577,
         "loc": 8237,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -63,7 +63,7 @@
           "propext"
         ],
         "file": "alien_opt_rules.lean",
-        "lean_check_ms": 2591,
+        "lean_check_ms": 2630,
         "loc": 2452,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -76,7 +76,7 @@
           "propext"
         ],
         "file": "alien_security_invariants.lean",
-        "lean_check_ms": 11802,
+        "lean_check_ms": 12339,
         "loc": 5303,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -95,12 +95,12 @@
       "bonus_corollaries_proved": 1,
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "extracted_lean_code_loc": 1288,
-      "extracted_lean_loc": 1369,
-      "extraction_ms": 3.58,
-      "lean_extract_check_ms": 7615,
-      "lean_proofs_check_ms": 971,
-      "lean_total_check_ms": 8586,
+      "extracted_lean_code_loc": 1297,
+      "extracted_lean_loc": 1381,
+      "extraction_ms": 3.42,
+      "lean_extract_check_ms": 7861,
+      "lean_proofs_check_ms": 970,
+      "lean_total_check_ms": 8831,
       "mechanical_extraction": true,
       "proofs_lean_code_loc": 77,
       "proofs_lean_loc": 103,
@@ -116,8 +116,8 @@
         "pure_audit_rejects_setq": 0
       },
       "total_hypotheses_7_theorems": 1,
-      "total_lean_code_loc": 1365,
-      "total_lean_loc": 1472
+      "total_lean_code_loc": 1374,
+      "total_lean_loc": 1484
     },
     "c11_model": {
       "axioms_observed": [
@@ -126,7 +126,7 @@
       ],
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "lean_total_check_ms": 1028,
+      "lean_total_check_ms": 985,
       "mechanical_extraction": false,
       "model_and_proofs_code_loc": 423,
       "model_and_proofs_lean_loc": 514,
@@ -183,10 +183,12 @@
       "[PASS] prelude-scanner-live-bypasses -- 60/60 live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner",
       "[PASS] t11-int-num-modtraits-lean4 -- exit=0 sorry=0 warnings=0 theorems=38 defuns=42 rejected=99 kernel_refuted=22",
       "[PASS] t12-symunion-vlen-refine-lean4 -- exit=0 sorry=0 warnings=0 theorems=41 defuns=44 rejected=70 kernel_refuted=21",
-      "[PASS] native-primitive-fail-closed -- 13 unmodeled native primitives rejected in call and value position; bound locals with their names accepted",
+      "[PASS] native-primitive-fail-closed -- 15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted",
       "[PASS] bytes-fxmulhi-exact-lean4 -- exit=0 sorry=0 warnings=0 theorems=13 defuns=13 lean_lines=69",
+      "[PASS] t14-match-binders-lean4 -- exit=0 sorry=0 warnings=0 theorems=12 defuns=18 rejected=25 kernel_refuted=15",
+      "[PASS] t15-traits-records-lean4 -- exit=0 sorry=0 warnings=0 defuns=21 rejected=36 kernel_refuted=6 positive_theorems=10 module_rejected=8 module_kernel_refuted=3",
       "[PASS] callgraph-cycles -- diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition",
-      "SELF-TEST ALL PASSED in 9505.6 ms"
+      "SELF-TEST ALL PASSED in 12403.2 ms"
     ]
   },
   "static_verification_surface": {
