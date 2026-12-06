@@ -2813,7 +2813,13 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_sqlite_oracle_test.aln",
     "tests/exp_git_test.aln",
     "tests/exp_git_scale_test.aln",
-    "tests/exp_git_oracle_test.aln"
+    "tests/exp_git_oracle_test.aln",
+    "tests/exp_flatbuffers_test.aln",
+    "tests/exp_arrow_ipc_test.aln",
+    "tests/exp_arrow_ipc_hostile_test.aln",
+    "tests/exp_arrow_ipc_oracle_test.aln",
+    "tests/exp_arrow_ipc_scale_test.aln",
+    "tests/exp_arrow_ipc_regress_test.aln"
   ];
   return append(
     srcFs,
@@ -2930,7 +2936,9 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-parquet-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), envS, wd, null),
     xrtCmdJob("exp-image-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]), envS, wd, null),
     xrtCmdJob("exp-sqlite-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), envS, wd, null),
-    xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null)
+    xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null),
+    xrtCmdJob("exp-flatbuffers-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), envS, wd, null),
+    xrtCmdJob("exp-arrow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), envS, wd, null)
   ];
 }
 
