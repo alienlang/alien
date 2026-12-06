@@ -628,14 +628,15 @@ def xca_ld(c: XaiCfgMap, st, idx: int, dst: int, b: int, ix: int, disp: int, w: 
         c2, av = xcb_load(c, st, b, ix, disp, w, signed_p, idx)
         return (c2, (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, av, vn)), 0, None)
 
-# An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
-# TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+# An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
+# stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 def xca_tc_region_join(c: XaiCfgMap, v):
     r = c.get("store").get("tcb")
-    if ((r is None) or (al_or(al_at(r, 0), lambda: al_at(r, 1)) is None)):
-        return v
-    else:
+    if (al_truthy(c.get("unkst")) or
+        ((not (r is None)) and (not (al_or(al_at(r, 0), lambda: al_at(r, 1)) is None)))):
         return xct_join(v, xct_mk(True, 0, 0, None, None, None, None))
+    else:
+        return v
 
 # True when base value b may point into the thread control block.
 def xca_tc_p(b) -> bool:
@@ -643,13 +644,14 @@ def xca_tc_p(b) -> bool:
     return (al_bool((not (rs is None))) and al_bool(("tcb" in rs)))
 
 # Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-# block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+# block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
 def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, disp: int, w: int, v):
     base = xcb_reg(st, b)
     tco = (xca_tc_off(base, disp) if (ix < 0) else None)
+    tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(xcb_reg(st, ix)) if (ix >= 0) else None))
     c1 = (
         xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
-        if (al_truthy(xca_tc_p(base)) and (al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c, v))))
+        if (al_truthy(tc_p) and (al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c, v))))
         else c
     )
     if (not (tco is None)):

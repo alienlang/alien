@@ -434,22 +434,25 @@
       (t (bind (c2 av) (xcb-load c st b ix disp w signed-p idx)
            (values c2 (if (fx= dst 31) st (xcb-set-vn st dst av vn)) 0 nil))))))
 
-;; An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
-;; TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+;; An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
+;; stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 (def xca-tc-region-join ((c xai-cfg-map) v)
   (let ((r (get (get c "store") "tcb")))
-    (if (or (null r) (null (or (at r 0) (at r 1)))) v (xct-join v (xct-mk t 0 0 nil nil nil nil)))))
+    (if (or (get c "unkst") (and (not (null r)) (not (null (or (at r 0) (at r 1))))))
+      (xct-join v (xct-mk t 0 0 nil nil nil nil))
+      v)))
 
 ;; True when base value b may point into the thread control block.
 (def xca-tc-p (b) -> bool
   (let ((rs (xct-rs b))) (and (not (null rs)) (has rs "tcb"))))
 
 ;; Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-;; block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+;; block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
 (def xca-st ((c xai-cfg-map) st (idx i64) (b i64) (ix i64) (disp i64) (w i64) v)
   (let* ((base (xcb-reg st b))
          (tco (if (fx< ix 0) (xca-tc-off base disp) nil))
-         (c1 (if (and (xca-tc-p base) (or (xct-s v) (xct-store-taint c v)))
+         (tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p (xcb-reg st ix)))))
+         (c1 (if (and tc-p (or (xct-s v) (xct-store-taint c v)))
                (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
                c)))
     (cond
