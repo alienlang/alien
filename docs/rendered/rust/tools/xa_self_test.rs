@@ -9239,7 +9239,7 @@ pub fn xat_private_group_p(linker: Val, td: Val) -> Val {
                 vec![
                     "set -eu; export PATH=/usr/bin:/bin",
                     "lkb=$1; d=$(mktemp -d -- \"$2/o.XXXXXX\") || { echo unknown; exit 0; }",
-                    "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln",
+                    "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln",
                     "[ -f \"$lk\" ] || { echo unknown; exit 0; }",
                     "ext() { sed -n \"s/^ *\\\"\\($2() .*\\)\\\"\\$/\\1/p\" \"$1\" | sed 's/\\\\\\([\"\\\\]\\)/\\1/g'; }",
                     "ext \"$lk\" pgdecide > \"$d/odec\"; ext \"$lk\" pgsafe > \"$d/osafe\"",
@@ -9278,7 +9278,7 @@ pub fn xat_check_xao_ancestors_shared(linker: Val, comp: Val, td: Val, key: Val,
     if (!(head(setup) == 0)) {
         "XAO test could not create shared primary-group directory"
     } else if (private == "unknown") {
-        xat_skip("tools/xa_xao_linker.aln source", "XAO group-writable ancestor accept/reject expectation", td);
+        xat_skip("tools/xao_linker/xa_xao_objects.aln source", "XAO group-writable ancestor accept/reject expectation", td);
         None
     } else if (private == "yes") {
         if (!(head(bad_cache) == 0)) {
@@ -12519,7 +12519,7 @@ pub fn xat_pg_fixtures_script() -> Val {
     string_join(
         vec![
             "lkb=$1; clb=$2; d=$3",
-            "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
+            "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
             "[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77",
             "set -eu",
             "export PATH=/usr/bin:/bin",
@@ -12583,7 +12583,7 @@ pub fn xat_sec_pg_fixtures(linker: Val, cli: Val, td: Val) -> Val {
     if (!(head(mk) == 0)) {
         "pgsafe fixtures: cannot create temp dir"
     } else if (head(res) == 77) {
-        xat_skip("tools/xa_xao_linker.aln and tools/alien_cli/xa_cli_compile.aln sources", "XAO private-group pgsafe fixture tests", td);
+        xat_skip("tools/xao_linker/xa_xao_objects.aln and tools/alien_cli/xa_cli_compile.aln sources", "XAO private-group pgsafe fixture tests", td);
         None
     } else if (head(res) == 0) {
         None
@@ -12622,7 +12622,7 @@ pub fn xat_sec_toolchain_a15(cli: Val, comp: Val, td: Val, linker: Val) -> Val {
     let priv_ = xat_private_group_p(linker, td);
     let res = sys_exec(vec!["/bin/sh", "-c", script, "_", cli, comp, td, priv_], "");
     if (priv_ == "unknown") {
-        xat_skip("tools/xa_xao_linker.aln source (private-group oracle returned unknown)", "XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)", td);
+        xat_skip("tools/xao_linker/xa_xao_objects.aln source (private-group oracle returned unknown)", "XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)", td);
     }
     if (head(res) == 0) {
         None
