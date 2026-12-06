@@ -6470,7 +6470,7 @@
                            (string-join (list
     "set -eu; export PATH=/usr/bin:/bin"
                            "lkb=$1; d=$(mktemp -d -- \"$2/o.XXXXXX\") || { echo unknown; exit 0; }"
-                           "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln"
+                           "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln"
                            "[ -f \"$lk\" ] || { echo unknown; exit 0; }"
                            "ext() { sed -n \"s/^ *\\\"\\($2() .*\\)\\\"\\$/\\1/p\" \"$1\" | sed 's/\\\\\\([\"\\\\]\\)/\\1/g'; }"
                            "ext \"$lk\" pgdecide > \"$d/odec\"; ext \"$lk\" pgsafe > \"$d/osafe\""
@@ -6494,7 +6494,7 @@
     (cond
       ((not (fx= (car setup) 0)) "XAO test could not create shared primary-group directory")
       ((equal private "unknown")
-        (progn (xat-skip "tools/xa_xao_linker.aln source" "XAO group-writable ancestor accept/reject expectation" td) nil))
+        (progn (xat-skip "tools/xao_linker/xa_xao_objects.aln source" "XAO group-writable ancestor accept/reject expectation" td) nil))
       ((equal private "yes")
        ;; private primary group (only this user can write through the group bit): 0770 == 0700, must work
        (cond
@@ -9033,7 +9033,7 @@
   (string-join
    (list
     "lkb=$1; clb=$2; d=$3"
-    "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln"
+    "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln"
     "[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77"
     "set -eu"
     "export PATH=/usr/bin:/bin"
@@ -9094,7 +9094,7 @@
     (cond
       ((not (fx= (car mk) 0)) "pgsafe fixtures: cannot create temp dir")
       ((fx= (car res) 77)
-       (progn (xat-skip "tools/xa_xao_linker.aln and tools/alien_cli/xa_cli_compile.aln sources" "XAO private-group pgsafe fixture tests" td) nil))
+       (progn (xat-skip "tools/xao_linker/xa_xao_objects.aln and tools/alien_cli/xa_cli_compile.aln sources" "XAO private-group pgsafe fixture tests" td) nil))
       ((fx= (car res) 0) nil)
       (t
        (cat "pgsafe fixtures: " (xat-trunc (cat (cadr res) (nth 2 res)) 400))))))
@@ -9125,7 +9125,7 @@
                    "\n"))
          (priv (xat-private-group-p linker td))
          (res (sys-exec (list "/bin/sh" "-c" script "_" cli comp td priv) "")))
-    (progn (if (equal priv "unknown") (xat-skip "tools/xa_xao_linker.aln source (private-group oracle returned unknown)" "XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)" td) nil)
+    (progn (if (equal priv "unknown") (xat-skip "tools/xao_linker/xa_xao_objects.aln source (private-group oracle returned unknown)" "XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)" td) nil)
     (if (fx= (car res) 0) nil (cat "xao-cache trust: " (cadr res) (nth 2 res))))))
 
 ;; Front-end/linker regressions (fix3-frontend): odd symbol names survive the XAO1 text link path (--xao-cache), the CLI
