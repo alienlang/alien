@@ -1,0 +1,603 @@
+;;; Pure projective B-spline curves, edits, interpolation, and geometric queries.
+(module exp.nurbs_curve
+  (export NurbsCurve nurbscurve-axis nurbscurve-controls nurbs-curve
+          nurbs-curve-eval nurbs-curve-ders nurbs-curve-diffgeom nurbs-curve-insert-knot nurbs-curve-split
+          nurbs-curve-elevate-degree NurbsInterpolation nurbsinterpolation-curve nurbsinterpolation-parameters
+          nurbs-curve-interpolate nurbs-curve-length nurbs-curve-closest-point NurbsCurveFoot
+          nurbscurvefoot-u nurbscurvefoot-point nurbscurvefoot-distance nurbs-circle nurbs-arc)
+  (import result :as res)
+  (import exp.nurbs_basis :as b)
+  (import exp.mesh_core :as m)
+  (import exp.ml.math_pure :as mp)
+
+  (struct NurbsCurve (axis b/NurbsAxis) (controls f64-vec))
+  (struct NurbsInterpolation (curve NurbsCurve) (parameters f64-vec))
+  (struct NurbsCurveFoot (u f64) (point f64-vec) (distance f64))
+
+  ;; Clamp finite parameter steps with operand order fixed across targets.
+  (def- f64min ((x f64) (y f64)) -> f64 (if (f64< x y) x y))
+
+  ;; Select the larger finite endpoint or local tolerance.
+  (def- f64max ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+
+  ;; Check the project's interleaved homogeneous buffer once, before constructing a curve.
+  (def nurbs-curve ((axis b/NurbsAxis) (controls f64-vec)) -> (res/Result NurbsCurve str)
+    (let ((n (b/nurbsaxis-count axis)) (cap (b/nurbslimits-lanes (b/nurbsaxis-limits axis))) (lenh (f64-vec-len controls)))
+      (if (and (fixnump n) (fixnump cap) (fx= lenh (fx* 4 n)) (fx<= lenh cap) (b/nurbs-controls-valid? controls))
+        (res/Ok (make-nurbscurve axis controls)) (res/Err "nurbs: invalid curve controls"))))
+
+  ;; Contract the complete basis row without shifting the control coordinates.
+  (def- hdot ((bs f64-vec) (h f64-vec) (lane i64) (i i64) (stop i64) (sum f64)) -> f64
+    (if (fx= i stop) sum
+      (let ((a (f64-vec-ref bs i)))
+        (hdot bs h (fx+ lane 4) (fx+ i 1) stop
+          (if (f64= a 0.0) sum (f64+ sum (f64* a (f64-vec-ref h lane))))))))
+
+  ;; Differentiate the local homogeneous control polygon as in A3.3, not a sum of large signed basis derivatives.
+  (def- control-derivative ((h f64-vec) (knots f64-vec) (p i64) (i i64) (lane i64) (k i64)) -> f64
+    (if (fx= k 0) (f64-vec-ref h lane)
+      (let ((den (f64- (f64-vec-ref knots (fx+ (fx+ i p) 1)) (f64-vec-ref knots (fx+ i k))))
+            (prev (fx- k 1)))
+        (if (f64= den 0.0) 0.0
+          (let ((left (control-derivative h knots p i lane prev))
+                (right (control-derivative h knots p (fx+ i 1) (fx+ lane 4) prev)))
+            (f64* (f64 (fx- (fx+ p 1) k)) (f64/ (f64- right left) den)))))))
+
+  ;; Contract the derivative control polygon against the corresponding lower-degree nonnegative basis.
+  (def- derivative-dot ((bs f64-vec) (h f64-vec) (knots f64-vec) (p i64) (control i64) (lane i64)
+                        (k i64) (slot i64) (stop i64) (sum f64)) -> f64
+    (if (fx= slot stop) sum
+      (let ((a (f64-vec-ref bs slot)))
+        (derivative-dot bs h knots p (fx+ control 1) (fx+ lane 4) k (fx+ slot 1) stop
+          (if (f64= a 0.0) sum (f64+ sum (f64* a (control-derivative h knots p control lane k))))))))
+
+  ;; Fill the homogeneous jet with one row per polynomial degree, dropping unavailable rows.
+  (def- hjet-fill ((bs f64-vec) (h f64-vec) (knots f64-vec) (first i64) (width i64) (i i64) (stop i64)
+                    (out !f64-vec)) -> f64-vec
+    (if (fx= i stop) out
+      (let* ((c (fxmod i 4)) (k (fx/ i 4)) (start (fx* k width)) (lane (fx+ (fx* 4 first) c))
+             (x (cond ((fx>= start (f64-vec-len bs)) 0.0)
+                      ((fx= k 0) (hdot bs h lane 0 width 0.0))
+                      (t (derivative-dot bs h knots (fx- width 1) first lane k (fx+ start k) (fx+ start width) 0.0)))))
+        (hjet-fill bs h knots first width (fx+ i 1) stop (f64-vec-set out i x)))))
+
+  ;; Obtain homogeneous rows before any quotient rule is applied.
+  (def- hjet ((c NurbsCurve) (u f64) (order i64)) -> (res/Result f64-vec str)
+    (let* ((a (nurbscurve-axis c)) (p (b/nurbsaxis-degree a)) (cap (b/nurbslimits-lanes (b/nurbsaxis-limits a)))
+           (lanes (fx* 4 (fx+ order 1))))
+      (if (and (fixnump p) (fixnump cap) (fx<= lanes cap))
+        (match (b/nurbs-basis-levels a u (if (fx< p order) p order))
+          ((res/Err e) (res/Err e))
+          ((res/Ok sample)
+           (let ((first (b/nurbsbasis-first sample)))
+             (if (fixnump first)
+               (res/Ok (hjet-fill (b/nurbsbasis-values sample) (nurbscurve-controls c) (b/nurbsaxis-knots a) first (fx+ p 1) 0 lanes
+                         (f64-vec-make lanes 0.0)))
+               (res/Err "nurbs: wide basis offset")))))
+        (res/Err "nurbs: curve jet exceeds limits"))))
+
+  ;; Apply the binomial homogeneous quotient rule, in ascending derivative order.
+  (def- quotient ((h f64-vec) (w f64) (i i64) (stop i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i stop) out
+      (let* ((d (fx/ i 3)) (c (fxmod i 3)) (x (f64-vec-ref h (fx+ (fx* 4 d) c)))
+             (num (case d
+                    (0 x)
+                    (1 (f64- x (f64* (f64-vec-ref h 7) (f64-vec-ref out c))))
+                    (2 (f64- (f64- x (f64* (f64* 2.0 (f64-vec-ref h 7)) (f64-vec-ref out (fx+ c 3))))
+                             (f64* (f64-vec-ref h 11) (f64-vec-ref out c))))
+                    (else (f64- (f64- (f64- x (f64* (f64* 3.0 (f64-vec-ref h 7)) (f64-vec-ref out (fx+ c 6))))
+                                       (f64* (f64* 3.0 (f64-vec-ref h 11)) (f64-vec-ref out (fx+ c 3))))
+                                (f64* (f64-vec-ref h 15) (f64-vec-ref out c)))))))
+        (quotient h w (fx+ i 1) stop (f64-vec-set out i (f64/ num w))))))
+
+  ;; Packed Cartesian rows C, C', C'', C''' (last row is needed for torsion).
+  (def nurbs-curve-ders ((c NurbsCurve) (u f64) (order int)) -> (res/Result f64-vec str)
+    (if (not (and (fixnump order) (fx>= order 0) (fx<= order 3))) (res/Err "nurbs: invalid curve jet order")
+      (match (hjet c u order)
+        ((res/Err e) (res/Err e))
+        ((res/Ok h)
+         (let ((w (f64-vec-ref h 3)) (lanes (fx* 3 (fx+ order 1))))
+           (if (not (and (f64> w 0.0) (m/f64-vec-all-finite? h))) (res/Err "nurbs: unrepresentable homogeneous jet")
+             (let ((out (quotient h w 0 lanes (f64-vec-make lanes 0.0))))
+               (if (m/f64-vec-all-finite? out) (res/Ok out) (res/Err "nurbs: unrepresentable curve jet")))))))))
+
+  ;; Evaluate only the position, including on unweighted or unclamped curves.
+  (def nurbs-curve-eval ((c NurbsCurve) (u f64)) -> (res/Result f64-vec str) (nurbs-curve-ders c u 0))
+
+  ;; Apply the Frenet formulas, rejecting zero speed and defining zero-curvature torsion as zero.
+  (def- frenet ((d f64-vec)) -> (res/Result f64-vec str)
+    (let* ((x (f64-vec-ref d 3)) (y (f64-vec-ref d 4)) (z (f64-vec-ref d 5))
+           (a (f64-vec-ref d 6)) (bb (f64-vec-ref d 7)) (c (f64-vec-ref d 8))
+           (speed (m/norm3 x y z)))
+      (if (not (and (f64> speed 0.0) (m/f64-finite? speed))) (res/Err "nurbs: zero or unrepresentable curve speed")
+        (let* ((tx (f64/ x speed)) (ty (f64/ y speed)) (tz (f64/ z speed))
+               (cx (f64- (f64* ty c) (f64* tz bb))) (cy (f64- (f64* tz a) (f64* tx c)))
+               (cz (f64- (f64* tx bb) (f64* ty a))) (cn (m/norm3 cx cy cz))
+               (k (f64/ (f64/ cn speed) speed))
+               (torsion (if (not (f64> cn (f64* 1.0e-13 (m/norm3 a bb c)))) 0.0
+                          (f64/ (f64/ (f64+ (f64+ (f64* (f64/ cx cn) (f64-vec-ref d 9))
+                                                   (f64* (f64/ cy cn) (f64-vec-ref d 10)))
+                                            (f64* (f64/ cz cn) (f64-vec-ref d 11))) cn) speed)))
+               (out (f64-vec-from-list (list tx ty tz k torsion))))
+          (if (m/f64-vec-all-finite? out) (res/Ok out) (res/Err "nurbs: unrepresentable Frenet quantities"))))))
+
+  ;; Returns (unit-tangent-x, unit-tangent-y, unit-tangent-z, curvature, torsion).
+  (def nurbs-curve-diffgeom ((c NurbsCurve) (u f64)) -> (res/Result f64-vec str)
+    (match (nurbs-curve-ders c u 3) ((res/Err e) (res/Err e)) ((res/Ok d) (frenet d))))
+
+  ;; Preserve the parameterization while adding interior knots.
+  (def nurbs-curve-insert-knot ((c NurbsCurve) (u f64) (times int)) -> (res/Result NurbsCurve str)
+    (match (b/nurbs-insert-axis (nurbscurve-axis c) (nurbscurve-controls c) u times 1 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ref) (res/Ok (make-nurbscurve (b/nurbsrefinement-axis ref) (b/nurbsrefinement-controls ref))))))
+
+  ;; Build an independent packed slice of controls or knots.
+  (def- copy-slice ((src f64-vec) (start i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx= i n) dst (copy-slice src start (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src (fx+ start i))))))
+
+  ;; Keep the duplicated endpoint only on the exposed edge of each half.
+  (def- split-piece ((c NurbsCurve) (u f64) (p i64) (s i64) (n i64) (left bool)) -> (res/Result NurbsCurve str)
+    (let* ((a (nurbscurve-axis c)) (k (b/nurbsaxis-knots a)) (cut (fx- s p))
+           (count (if left (fx+ cut 1) (fx- n cut))) (size (fx+ (fx+ count p) 1))
+           (knots (copy-slice k (if left 0 cut) (if left 0 1) (if left (fx- size 1) size) (f64-vec-make size u)))
+           (lanes (fx* count 4))
+           (h (copy-slice (nurbscurve-controls c) (if left 0 (fx* cut 4)) 0 lanes (f64-vec-make lanes 0.0))))
+      (match (b/nurbs-axis p count knots (b/nurbsaxis-limits a))
+        ((res/Err e) (res/Err e))
+        ((res/Ok axis) (res/Ok (make-nurbscurve axis h))))))
+
+  ;; At full interior multiplicity the two pieces share just one control point.
+  (def- split-refined ((c NurbsCurve) (u f64) (p i64)) -> (res/Result (pair NurbsCurve NurbsCurve) str)
+    (let* ((a (nurbscurve-axis c)) (n (b/nurbsaxis-count a)))
+      (match (b/nurbs-find-span a u)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s)
+         (if (and (fixnump n) (fixnump s))
+           (match (split-piece c u p s n t)
+             ((res/Err e) (res/Err e))
+             ((res/Ok l) (match (split-piece c u p s n nil) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (cons l r))))))
+           (res/Err "nurbs: wide split shape"))))))
+
+  ;; Split at an interior parameter without rescaling either domain.
+  (def nurbs-curve-split ((c NurbsCurve) (u f64)) -> (res/Result (pair NurbsCurve NurbsCurve) str)
+    (let* ((a (nurbscurve-axis c)) (p (b/nurbsaxis-degree a)))
+      (match (b/nurbs-knot-multiplicity a u)
+        ((res/Err e) (res/Err e))
+        ((res/Ok mult)
+         (if (and (fixnump mult) (fixnump p))
+           (match (nurbs-curve-insert-knot c u (fx- p mult))
+             ((res/Err e) (res/Err e)) ((res/Ok ref) (split-refined ref u p)))
+           (res/Err "nurbs: wide split multiplicity"))))))
+
+  ;; Write a row of a compact, zero-padded collocation matrix.
+  (def- collocation-row ((v f64-vec) (i i64) (n i64) (base i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (collocation-row v (fx+ i 1) n base (f64-vec-set out (fx+ base i) (f64-vec-ref v i)))))
+
+  ;; B-spline support and the ordered sample sites constrain nonzeros to the degree-wide bands.
+  (def- collocation ((axis b/NurbsAxis) (sites f64-vec) (p i64) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (match (b/nurbs-basis-funs axis (f64-vec-ref sites i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok row)
+         (let ((first (b/nurbsbasis-first row)))
+           (if (and (fixnump first) (fx>= first (fx- i p)) (fx<= first i))
+             (collocation axis sites p (fx+ i 1) n
+               (collocation-row (b/nurbsbasis-values row) 0 (fx+ p 1) (fx+ (fx* i (fx+ (fx* 2 p) 1)) (fx+ (fx- first i) p)) out))
+             (res/Err "nurbs: unsupported collocation bandwidth")))))))
+
+  ;; A shared band solve handles Cartesian interpolation and homogeneous degree elevation.
+  (def- fit-controls ((axis b/NurbsAxis) (sites f64-vec) (rhs f64-vec) (nr i64)) -> (res/Result f64-vec str)
+    (let* ((n (b/nurbsaxis-count axis)) (p (b/nurbsaxis-degree axis)) (lim (b/nurbsaxis-limits axis)) (cap (b/nurbslimits-lanes lim)))
+      (if (and (fixnump n) (fixnump p) (fixnump cap) (fx<= (fx* n (fx+ (fx* p 2) 1)) cap))
+        (match (collocation axis sites p 0 n (f64-vec-make (fx* n (fx+ (fx* 2 p) 1)) 0.0))
+          ((res/Err e) (res/Err e))
+          ((res/Ok band) (b/nurbs-solve-band band rhs n p p nr lim)))
+        (res/Err "nurbs: collocation workspace exceeds limits"))))
+
+  ;; Accumulate chord-length or centripetal sites, rejecting coincident or numerically indistinguishable points.
+  (def- parameterize ((q f64-vec) (j i64) (n i64) (acc f64) (centripetal bool) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= j n) (normalize-sites 1 n acc out)
+      (let* ((i (fx* j 3)) (d (m/norm3 (f64- (f64-vec-ref q i) (f64-vec-ref q (fx- i 3)))
+                                       (f64- (f64-vec-ref q (fx+ i 1)) (f64-vec-ref q (fx- i 2)))
+                                       (f64- (f64-vec-ref q (fx+ i 2)) (f64-vec-ref q (fx- i 1)))))
+             (v (f64+ acc (if centripetal (f64sqrt d) d))))
+        (if (and (f64> v acc) (m/f64-finite? v))
+          (parameterize q (fx+ j 1) n v centripetal (f64-vec-set out j v))
+          (res/Err "nurbs: coincident or unrepresentable interpolation sites")))))
+
+  ;; Normalize sites after total chord length is known.
+  (def- normalize-sites ((i i64) (n i64) (total f64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (let ((x (f64/ (f64-vec-ref out i) total)) (prev (f64-vec-ref out (fx- i 1))))
+        (if (f64> x prev) (normalize-sites (fx+ i 1) n total (f64-vec-set out i x))
+          (res/Err "nurbs: interpolation sites coalesced")))))
+
+  ;; Open cubic knot averaging as in global B-spline interpolation.
+  (def- average-knots ((q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (fx+ n 4)) out
+      (let ((x (if (fx>= i n) 1.0
+                 (f64/ (f64+ (f64+ (f64-vec-ref q (fx- i 3)) (f64-vec-ref q (fx- i 2))) (f64-vec-ref q (fx- i 1))) 3.0))))
+        (average-knots q (fx+ i 1) n (f64-vec-set out i x)))))
+
+  ;; Convert solved Cartesian points to homogeneous controls with unit weights.
+  (def- unit-controls ((xyz f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((src (fx* i 3)) (dst (fx* i 4)) (x (f64-vec-ref xyz src))
+             (y (f64-vec-ref xyz (fx+ src 1))) (z (f64-vec-ref xyz (fx+ src 2))))
+        (unit-controls xyz (fx+ i 1) n (f64-vec-set (f64-vec-set (f64-vec-set out dst x) (fx+ dst 1) y) (fx+ dst 2) z)))))
+
+  ;; Turn the parameterization into a cubic interpolant and retain its sample sites.
+  (def- interpolate-sites ((xyz f64-vec) (sites f64-vec) (n i64) (lim b/NurbsLimits)) -> (res/Result NurbsInterpolation str)
+    (match (b/nurbs-axis 3 n (average-knots sites 4 n (f64-vec-make (fx+ n 4) 0.0)) lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok axis)
+       (match (fit-controls axis sites xyz 3)
+         ((res/Err e) (res/Err e))
+         ((res/Ok solved)
+          (let ((h (unit-controls solved 0 n (f64-vec-make (fx* n 4) 1.0))))
+            (res/Ok (make-nurbsinterpolation (make-nurbscurve axis h) sites))))))))
+
+  ;; Global cubic interpolation of packed XYZ data; method is 'chord or 'centripetal.
+  (def nurbs-curve-interpolate ((xyz f64-vec) (method sym) (lim b/NurbsLimits)) -> (res/Result NurbsInterpolation str)
+    (let* ((size (f64-vec-len xyz)) (n (fx/ size 3)) (cap (b/nurbslimits-lanes lim)) (maxp (b/nurbslimits-degree lim)))
+      (cond
+        ((not (or (eq method 'chord) (eq method 'centripetal))) (res/Err "nurbs: unknown interpolation method"))
+        ((not (and (fixnump cap) (fixnump maxp) (fx>= n 4) (fx= (fxmod size 3) 0)
+                   (fx>= maxp 3) (fx<= (fx* n 7) cap))) (res/Err "nurbs: interpolation shape exceeds limits"))
+        ((not (m/f64-vec-all-finite? xyz)) (res/Err "nurbs: nonfinite interpolation points"))
+        (t (match (parameterize xyz 1 n 0.0 (eq method 'centripetal) (f64-vec-make n 0.0))
+             ((res/Err e) (res/Err e)) ((res/Ok sites) (interpolate-sites xyz sites n lim)))))))
+
+  ;; Count additional distinct interior knots to preserve continuity under one degree increase.
+  (def- raised-count ((k f64-vec) (i i64) (n i64) (lo f64) (hi f64) (last f64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let* ((x (f64-vec-ref k i)) (inside (and (f64> x lo) (f64< x hi))))
+        (raised-count k (fx+ i 1) n lo hi x
+          (if inside (fx+ acc (if (f64= x last) 1 2)) acc)))))
+
+  ;; Build the raised knot vector (clamped to the original active interval).
+  (def- raised-fill ((k f64-vec) (i i64) (n i64) (lo f64) (hi f64) (last f64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((x (f64-vec-ref k i)))
+        (cond ((not (and (f64> x lo) (f64< x hi))) (raised-fill k (fx+ i 1) n lo hi x j out))
+              ((f64= x last) (raised-fill k (fx+ i 1) n lo hi x (fx+ j 1) (f64-vec-set out j x)))
+              (t (raised-fill k (fx+ i 1) n lo hi x (fx+ j 2) (f64-vec-set (f64-vec-set out j x) (fx+ j 1) x)))))))
+
+  ;; Calculate Greville abscissae relative to the first knot in each average to avoid overflow.
+  (def- greville-sum ((k f64-vec) (i i64) (stop i64) (base f64) (p f64) (sum f64)) -> f64
+    (if (fx= i stop) (f64+ base sum)
+      (greville-sum k (fx+ i 1) stop base p (f64+ sum (f64/ (f64- (f64-vec-ref k i) base) p)))))
+
+  ;; Build strictly ordered collocation sites for the raised space.
+  (def- greville ((k f64-vec) (p i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((x (greville-sum k (fx+ i 2) (fx+ (fx+ i p) 1) (f64-vec-ref k (fx+ i 1)) (f64 p) 0.0)))
+        (greville k p (fx+ i 1) n (f64-vec-set out i x)))))
+
+  ;; Sample the original homogeneous curve, not its Cartesian quotient.
+  (def- sample-h ((c NurbsCurve) (sites f64-vec) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (match (hjet c (f64-vec-ref sites i) 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok h) (sample-h c sites (fx+ i 1) n (collocation-row h 0 4 (fx* 4 i) out))))))
+
+  ;; A Bézier chain can be elevated by convex blends without solving an interpolation system.
+  (def- bezier-joins? ((k f64-vec) (i i64) (n i64) (p i64)) -> bool
+    (or (fx= i n)
+        (and (fx<= (fx+ i p) n) (f64= (f64-vec-ref k i) (f64-vec-ref k (fx- (fx+ i p) 1)))
+             (bezier-joins? k (fx+ i p) n p))))
+
+  ;; Elevate each projective Bézier segment and keep its shared control only once.
+  (def- elevate-beziers ((h f64-vec) (p i64) (q i64) (i i64) (lanes i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i lanes) out
+      (let* ((j (fx/ i 4)) (b0 (fxmod j q)) (old (fx+ (fx* (fx+ (fx* (fx/ j q) p) b0) 4) (fxmod i 4)))
+             (x (if (fx= b0 0) (f64-vec-ref h old)
+                  (f64+ (f64* (f64/ (f64 b0) (f64 q)) (f64-vec-ref h (fx- old 4)))
+                        (f64* (f64/ (f64 (fx- q b0)) (f64 q)) (f64-vec-ref h old))))))
+        (elevate-beziers h p q (fx+ i 1) lanes (f64-vec-set out i x)))))
+
+  ;; The local A5.9 pass streams clamped knots and rebuilds only one segment at a time.
+  (struct ElevationPlan (old-knots f64-vec) (new-knots f64-vec) (ctrl f64-vec) (degree i64))
+  (struct ElevationStrips (current f64-vec) (saved f64-vec))
+
+  ;; Blend one projective point from two entries, retaining its buffer for the next update.
+  (def- elevate-blend ((out !f64-vec) (dst i64) (a i64) (bb i64) (alpha f64) (c i64)) -> !f64-vec
+    (if (fx= c 4) out
+      (let ((x (f64-vec-ref out (fx+ (fx* 4 a) c))) (y (f64-vec-ref out (fx+ (fx* 4 bb) c))))
+        (elevate-blend (f64-vec-set out (fx+ (fx* 4 dst) c) (f64+ (f64* alpha x) (f64* (f64- 1.0 alpha) y)))
+          dst a bb alpha (fx+ c 1)))))
+
+  ;; Locate the right edge of one repeated knot in the original clamped axis.
+  (def- elevate-run-end ((knots f64-vec) (i i64) (end i64) (v f64)) -> i64
+    (if (and (fx< i end) (f64= (f64-vec-ref knots (fx+ i 1)) v)) (elevate-run-end knots (fx+ i 1) end v) i))
+
+  ;; Insert one missing knot into the current Bézier strip, from right to left.
+  (def- elevate-extract ((k f64-vec) (a i64) (j i64) (degree i64) (at i64) (lo f64) (hi f64) (out !f64-vec)) -> !f64-vec
+    (if (fx< at j) out
+      (let ((alpha (f64/ (f64- hi lo) (f64- (f64-vec-ref k (fx+ a (fx+ (fx- at j) degree))) lo))))
+        (elevate-extract k a j degree (fx- at 1) lo hi (elevate-blend out at at (fx- at 1) alpha 0)))))
+
+  ;; Insert until the current span is in Bézier form, capturing the continuation strip.
+  (def- elevate-extract-all ((d ElevationPlan) (a i64) (mult i64) (r i64) (j i64) (lo f64) (hi f64)
+                             (b0 !f64-vec) (next !f64-vec)) -> ElevationStrips
+    (if (fx> j r) (make-elevationstrips b0 next)
+      (let* ((p (elevationplan-degree d)) (src (fx* p 4)) (dst (fx* (fx- r j) 4))
+             ((new !f64-vec) (elevate-extract (elevationplan-old-knots d) a (fx+ mult j) (fx+ mult 1) p lo hi b0))
+             (x (f64-vec-ref new src)) (y (f64-vec-ref new (fx+ src 1))) (z (f64-vec-ref new (fx+ src 2))) (w (f64-vec-ref new (fx+ src 3))))
+        (elevate-extract-all d a mult r (fx+ j 1) lo hi new
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set next dst x) (fx+ dst 1) y) (fx+ dst 2) z) (fx+ dst 3) w)))))
+
+  ;; Reverse the redundant insertions into already emitted elevated controls on the left.
+  (def- rejoin-left ((k f64-vec) (lo f64) (hi f64) (first i64) (last i64) (i i64) (j i64)
+                     (tr i64) (oldr i64) (cind i64) (out !f64-vec)) -> !f64-vec
+    (cond ((fx>= tr oldr) out)
+          ((fx<= (fx- j i) tr) (rejoin-left k lo hi (fx- first 1) (fx+ last 1) (fx- first 1) (fx+ last 1) (fx+ tr 1) oldr cind out))
+          ((fx< i cind)
+           (let* ((u (f64-vec-ref k i)) (alpha (f64/ (f64- hi u) (f64- lo u))))
+             (rejoin-left k lo hi first last (fx+ i 1) (fx- j 1) tr oldr cind (elevate-blend out i i (fx- i 1) alpha 0))))
+          (t (rejoin-left k lo hi first last (fx+ i 1) (fx- j 1) tr oldr cind out))))
+
+  ;; The mirrored part of the knot rejoin updates only the elevated strip, not the left controls.
+  (def- rejoin-right ((k f64-vec) (lo f64) (hi f64) (q i64) (kind i64) (first i64) (last i64) (i i64) (j i64)
+                      (tr i64) (oldr i64) (left i64) (out !f64-vec)) -> !f64-vec
+    (cond ((fx>= tr oldr) out)
+          ((fx<= (fx- j i) tr) (rejoin-right k lo hi q kind (fx- first 1) (fx+ last 1) (fx- first 1) (fx+ last 1) (fx+ tr 1) oldr left out))
+          ((fx>= j left)
+           (let* ((sub (fx- j tr)) (slot (if (fx<= sub (fx+ (fx- kind q) oldr)) sub (fx- kind 1)))
+                  (gamma (f64/ (f64- hi (f64-vec-ref k slot)) (f64- hi lo))) (dst (fx+ (fx- j kind) 1)))
+             (rejoin-right k lo hi q kind first last (fx+ i 1) (fx- j 1) tr oldr left (elevate-blend out dst dst (fx+ dst 1) gamma 0))))
+          (t (rejoin-right k lo hi q kind first last (fx+ i 1) (fx- j 1) tr oldr left out))))
+
+  ;; Emit the portion of the raised strip that will not overlap the next one.
+  (def- elevate-write ((strip f64-vec) (i i64) (end i64) (at i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i end) out
+      (elevate-write strip (fx+ i 1) end (fx+ at 1) (f64-vec-set out at (f64-vec-ref strip i)))))
+
+  ;; Restore unprocessed controls after the next strip's already extracted prefix.
+  (def- elevate-next ((h f64-vec) (src i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (elevate-next h src (fx+ i 1) n (f64-vec-set out i (f64-vec-ref h (fx+ src i))))))
+
+  ;; Combine the extracted prefix with the original controls beyond it for the next span.
+  (def- elevate-continue ((saved f64-vec) (h f64-vec) (src i64) (split i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (let ((x (if (fx< i split) (f64-vec-ref saved i) (f64-vec-ref h (fx+ src i)))))
+        (elevate-continue saved h src split (fx+ i 1) n (f64-vec-set out i x)))))
+
+  ;; Elevate a single strip, rejoin its knots, and advance with only fixed-degree scratch buffers.
+  (def- elevate-spans ((d ElevationPlan) (a i64) (j i64) (oldr i64) (kind i64) (cind i64)
+                       (b0 !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((k (elevationplan-old-knots d)) (kk (elevationplan-new-knots d)) (h (elevationplan-ctrl d)) (p (elevationplan-degree d))
+           (q (fx+ p 1)) (nk1 (fx- (f64-vec-len k) 1)) (lo (f64-vec-ref k a)) (hi (f64-vec-ref k j))
+           (end (elevate-run-end k j nk1 hi)) (mult (fx+ (fx- end j) 1)) (r (fx- p mult))
+           (left (if (fx> oldr 0) (fx/ (fx+ oldr 2) 2) 1)) (right (if (fx> r 0) (fx- q (fx/ (fx+ r 1) 2)) q))
+           (full (fx* 4 (fx+ q 1))) (width (fx* 4 q))
+           (strips (elevate-extract-all d a mult r 1 lo hi b0 (f64-vec-make width 0.0)))
+           ((raised !f64-vec) (elevate-beziers (elevationstrips-current strips) p q 0 full (f64-vec-make full 0.0)))
+           (first (fx- kind 2))
+           ((blend !f64-vec) (rejoin-right kk lo hi q kind first kind first kind 1 oldr left raised))
+           ((keep !f64-vec) (rejoin-left kk lo hi first kind first kind 1 oldr cind out))
+           ((all !f64-vec) (elevate-write blend (fx* 4 left) (fx* 4 (fx+ right 1)) (fx* 4 cind) keep)))
+      (if (fx= end nk1) all
+        (elevate-spans d end (fx+ end 1) r (if (fx= a p) kind (fx+ kind (fx- q oldr))) (fx+ cind (fx+ (fx- right left) 1))
+          (elevate-continue (elevationstrips-saved strips) h (fx* 4 (fx- end p)) (fx* 4 r) 0 width (f64-vec-make width 0.0)) all))))
+
+  ;; Prefer local knot rejoining at low degree; validate every newly produced projective weight.
+  (def- elevate-local ((c NurbsCurve) (axis b/NurbsAxis) (p i64) (n i64)) -> (res/Result NurbsCurve str)
+    (let* ((h (nurbscurve-controls c)) (a (nurbscurve-axis c)) (cap (b/nurbslimits-lanes (b/nurbsaxis-limits a)))
+           (start (fx* 4 (fx+ p 1))) (n4 (fx* 4 n)))
+      (if (and (fixnump cap) (fx<= (fx+ start 4) cap))
+        (let* ((plan (make-elevationplan (b/nurbsaxis-knots a) (b/nurbsaxis-knots axis) h p))
+               ((strip !f64-vec) (elevate-next h 0 0 start (f64-vec-make start 0.0)))
+               ((out !f64-vec) (elevate-next h 0 0 4 (f64-vec-make n4 0.0))))
+          (match (nurbs-curve axis (elevate-spans plan p (fx+ p 1) -1 (fx+ p 2) 1 strip out))
+            ((res/Err _) (elevate-fit c axis (fx+ p 1) n)) ((res/Ok v) (res/Ok v))))
+        (res/Err "nurbs: local elevation exceeds limits"))))
+
+  ;; Both homogeneous spline spaces are nested: collocation is a change of basis, not a geometric fit.
+  (def- elevate-fit ((c NurbsCurve) (axis b/NurbsAxis) (p i64) (n i64)) -> (res/Result NurbsCurve str)
+    (let ((sites (greville (b/nurbsaxis-knots axis) p 0 n (f64-vec-make n 0.0))))
+      (match (sample-h c sites 0 n (f64-vec-make (fx* n 4) 0.0))
+        ((res/Err e) (res/Err e))
+        ((res/Ok rhs)
+         (match (fit-controls axis sites rhs 4)
+           ((res/Err e) (res/Err e)) ((res/Ok h) (nurbs-curve axis h)))))))
+
+  ;; Very different adjacent nonempty spans make the A5.9 knot rejoin subtract nearly equal values.
+  (def- similar-spans? ((k f64-vec) (i i64) (end i64) (prev f64)) -> bool
+    (if (fx= i end) t
+      (let ((w (f64- (f64-vec-ref k (fx+ i 1)) (f64-vec-ref k i))))
+        (if (f64= w 0.0) (similar-spans? k (fx+ i 1) end prev)
+          (and (or (f64= prev 0.0) (not (f64< (f64min w prev) (f64* 1.0e-8 (f64max w prev)))))
+               (similar-spans? k (fx+ i 1) end w))))))
+
+  ;; Elevate by one degree without changing the active knot domain or its interior continuity.
+  (def nurbs-curve-elevate-degree ((c NurbsCurve)) -> (res/Result NurbsCurve str)
+    (let* ((a (nurbscurve-axis c)) (lim (b/nurbsaxis-limits a)) (p (b/nurbsaxis-degree a))
+           (cap (b/nurbslimits-lanes lim)) (maxp (b/nurbslimits-degree lim)))
+      (if (not (and (fixnump p) (fixnump cap) (fixnump maxp) (fx< p maxp))) (res/Err "nurbs: raised degree exceeds limits")
+        (let* ((newp (fx+ p 1)) (w (fx+ newp 1)) (k (b/nurbsaxis-knots a)) (nk (f64-vec-len k))
+               (lo (b/nurbs-axis-min a)) (hi (b/nurbs-axis-max a)) (n (raised-count k 0 nk lo hi lo w))
+               (size (fx+ n w)) (clamped (b/nurbs-axis-clamped? a))
+               (chain (and clamped (bezier-joins? k (fx+ p 1) (fx- nk (fx+ p 1)) p)))
+               (local (and clamped (fx<= p 4) (similar-spans? k p (fx- nk (fx+ p 1)) 0.0))))
+          (if (or (fx> (fx* n 4) cap) (fx> size cap))
+            (res/Err "nurbs: raised axis exceeds limits")
+            (let* (((head !f64-vec) (seed-endpoints 0 w lo (f64-vec-make size hi))) (knots (raised-fill k 0 nk lo hi lo w head)))
+              (match (b/nurbs-axis newp n knots lim)
+                ((res/Err e) (res/Err e))
+                ((res/Ok axis)
+                 (cond (chain (nurbs-curve axis (elevate-beziers (nurbscurve-controls c) p newp 0 (fx* n 4)
+                                                   (f64-vec-make (fx* n 4) 0.0))))
+                       (local (elevate-local c axis p n))
+                       (t (elevate-fit c axis newp n)))))))))))
+
+  ;; Clamp prefix knots to the left endpoint of the preserved domain.
+  (def- seed-endpoints ((i i64) (n i64) (lo f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out (seed-endpoints (fx+ i 1) n lo (f64-vec-set out i lo))))
+
+  ;; Construct open degree-two knots with evenly parameterized rational quadratic segments.
+  (def- arc-knots ((i i64) (n i64) (segments i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((u (if (fx>= i (fx- n 3)) 1.0 (f64/ (f64 (fx/ (fx- i 1) 2)) (f64 segments)))))
+        (arc-knots (fx+ i 1) n segments (f64-vec-set out i u)))))
+
+  ;; Cardinal coordinates and tangent intersections keep the full circle's seam exact.
+  (def- circle-coord ((i i64)) -> f64
+    (case (fxand i 7) (0 1.0) (1 1.0) (2 0.0) (3 -1.0) (4 -1.0) (5 -1.0) (6 0.0) (else 1.0)))
+
+  ;; Build weighted control coordinates, using exact cardinal values for the closed circle.
+  (def- arc-controls ((r f64) (start f64) (sweep f64) (segments i64) (circle bool) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((odd (fx= (fxand i 1) 1)) (step (f64/ sweep (f64 (fx* 2 segments)))) (a (f64* (f64 i) step))
+             (c (mp/cos a)) (s (mp/sin a)) (cs (mp/cos start)) (ss (mp/sin start))
+             (w (if odd (if circle 0.7071067811865475244 (mp/cos step)) 1.0))
+             (cx (if circle (f64* w (circle-coord i)) (f64- (f64* cs c) (f64* ss s))))
+             (cy (if circle (f64* w (circle-coord (fx- i 2))) (f64+ (f64* ss c) (f64* cs s)))) (j (fx* i 4)))
+        (arc-controls r start sweep segments circle (fx+ i 1) n
+          (f64-vec-set (f64-vec-set (f64-vec-set out j (f64* r cx)) (fx+ j 1) (f64* r cy)) (fx+ j 3) w)))))
+
+  ;; Assemble an exact piecewise rational quadratic arc after checking the budget.
+  (def- build-arc ((r f64) (start f64) (sweep f64) (segments i64) (circle bool) (lim b/NurbsLimits)) -> (res/Result NurbsCurve str)
+    (let* ((n (fx+ (fx* segments 2) 1)) (size (fx+ n 3)) (cap (b/nurbslimits-lanes lim)) (maxp (b/nurbslimits-degree lim)))
+      (if (not (and (fixnump cap) (fixnump maxp) (fx>= maxp 2) (fx<= (fx* n 4) cap)))
+        (res/Err "nurbs: conic exceeds limits")
+        (match (b/nurbs-axis 2 n (arc-knots 3 size segments (f64-vec-make size 0.0)) lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok axis)
+           (nurbs-curve axis (arc-controls r start sweep segments circle 0 n (f64-vec-make (fx* n 4) 0.0))))))))
+
+  ;; Exact axis-aligned full circle in the XY plane, counterclockwise from (R, 0, 0).
+  (def nurbs-circle ((radius f64) (lim b/NurbsLimits)) -> (res/Result NurbsCurve str)
+    (if (and (f64> radius 0.0) (m/f64-finite? radius)) (build-arc radius 0.0 6.283185307179586 4 t lim)
+      (res/Err "nurbs: invalid circle radius")))
+
+  ;; Signed sweep in radians, at most one revolution, starting at the supplied angle.
+  (def nurbs-arc ((radius f64) (start f64) (sweep f64) (lim b/NurbsLimits)) -> (res/Result NurbsCurve str)
+    (let ((a (if (f64< sweep 0.0) (f64- 0.0 sweep) sweep)))
+      (if (and (m/f64-finite? radius) (m/f64-finite? start) (f64> radius 0.0) (f64> a 0.0) (not (f64> a 6.283185307179586)))
+        (build-arc radius start sweep (cond ((not (f64> a 1.5707963267948966)) 1)
+                                           ((not (f64> a 3.141592653589793)) 2)
+                                           ((not (f64> a 4.71238898038469)) 3) (t 4)) nil lim)
+        (res/Err "nurbs: invalid arc radius or angles"))))
+
+  ;; Positive halves of the 16-point Gauss-Legendre abscissae and weights, interleaved.
+  (def- quadrature-table () -> f64-vec
+    (f64-vec-from-list (list 0.09501250983763744 0.18945061045506850 0.28160355077925891 0.18260341504492359
+                             0.45801677765722739 0.16915651939500254 0.61787624440264375 0.14959598881657673
+                             0.75540440835500303 0.12462897125553387 0.86563120238783174 0.09515851168249278
+                             0.94457502307323258 0.06225352393864789 0.98940093499164993 0.02715245941175409)))
+
+  ;; A nonfinite sentinel aborts quadrature if the curve speed cannot be represented.
+  (def- speed-at ((c NurbsCurve) (u f64)) -> f64
+    (match (nurbs-curve-ders c u 1)
+      ((res/Err _) (f64/ 0.0 0.0))
+      ((res/Ok d) (m/norm3 (f64-vec-ref d 3) (f64-vec-ref d 4) (f64-vec-ref d 5)))))
+
+  ;; Integrate each symmetric pair with physical panel weights.
+  (def- panel ((c NurbsCurve) (q f64-vec) (mid f64) (half f64) (i i64) (sum f64)) -> f64
+    (if (fx= i 16) sum
+      (let* ((dx (f64* half (f64-vec-ref q i))) (w (f64* half (f64-vec-ref q (fx+ i 1))))
+             (l (speed-at c (f64- mid dx))) (r (speed-at c (f64+ mid dx))))
+        (panel c q mid half (fx+ i 2) (f64+ sum (f64+ (f64* w l) (f64* w r)))))))
+
+  ;; Compare panels relatively; permit a negligible contribution relative to the whole span at a cusp.
+  (def- adaptive-panel ((c NurbsCurve) (q f64-vec) (l f64) (r f64) (whole f64) (scale f64)
+                        (depth i64) (budget i64)) -> (pair f64 i64)
+    (if (fx<= budget 0) (cons (f64/ 0.0 0.0) 0)
+      (let* ((half (f64* 0.5 (f64- r l))) (mid (f64+ l half)) (quarter (f64* 0.5 half))
+             (a (panel c q (f64+ l quarter) quarter 0 0.0)) (b0 (panel c q (f64+ mid quarter) quarter 0 0.0))
+             (sum (f64+ a b0)) (err (f64max (f64- sum whole) (f64- whole sum))) (remaining (fx- budget 1)))
+        (cond
+          ((not (and (m/f64-finite? sum) (m/f64-finite? whole))) (cons (f64/ 0.0 0.0) remaining))
+          ((and (f64= sum 0.0) (f64= whole 0.0)) (cons 0.0 remaining))
+          ((and (f64> sum 0.0) (not (f64> err (f64* 2.0e-15 sum)))) (cons sum remaining))
+          ((and (f64> scale 0.0) (not (f64> err (f64* 2.0e-16 scale)))) (cons sum remaining))
+          ((or (fx= depth 0) (f64= l mid) (f64= mid r)) (cons (f64/ 0.0 0.0) remaining))
+          (t (let ((left (adaptive-panel c q l mid a scale (fx- depth 1) remaining)))
+               (if (m/f64-finite? (car left))
+                 (let ((right (adaptive-panel c q mid r b0 scale (fx- depth 1) (cdr left))))
+                   (cons (f64+ (car left) (car right)) (cdr right)))
+                 left)))))))
+
+  ;; Split integration at knots and use compensated accumulation of individual span lengths.
+  (def- length-spans ((c NurbsCurve) (q f64-vec) (k f64-vec) (i i64) (n i64) (a f64) (b0 f64)
+                       (sum f64) (correction f64)) -> (res/Result f64 str)
+    (if (fx= i n) (res/Ok sum)
+      (let* ((lo (f64max a (f64-vec-ref k i))) (hi (f64min b0 (f64-vec-ref k (fx+ i 1)))))
+        (if (not (f64< lo hi)) (length-spans c q k (fx+ i 1) n a b0 sum correction)
+          (let* ((half (f64* 0.5 (f64- hi lo))) (whole (panel c q (f64+ lo half) half 0 0.0))
+                 (part (car (adaptive-panel c q lo hi whole whole 32 8192))) (y (f64- part correction)) (s (f64+ sum y)))
+            (if (m/f64-finite? s) (length-spans c q k (fx+ i 1) n a b0 s (f64- (f64- s sum) y))
+              (res/Err "nurbs: arc length not resolved")))))))
+
+  ;; Arc length on an ordered subinterval of the active domain; no extrapolation.
+  (def nurbs-curve-length ((c NurbsCurve) (lo f64) (hi f64)) -> (res/Result f64 str)
+    (let* ((a (nurbscurve-axis c)) (p (b/nurbsaxis-degree a)) (n (b/nurbsaxis-count a))
+           (cap (b/nurbslimits-lanes (b/nurbsaxis-limits a))))
+      (cond ((not (and (fixnump p) (fixnump n) (fixnump cap) (fx>= cap 16) (m/f64-finite? lo) (m/f64-finite? hi)
+                       (not (f64> lo hi)) (not (f64< lo (b/nurbs-axis-min a))) (not (f64> hi (b/nurbs-axis-max a)))))
+             (res/Err "nurbs: invalid length interval or workspace"))
+            ((f64= lo hi) (res/Ok 0.0))
+            (t (length-spans c (quadrature-table) (b/nurbsaxis-knots a) p n lo hi 0.0 0.0)))))
+
+  ;; Dot three shifted lanes with one Cartesian triple, without intermediate vectors.
+  (def- dot3 ((x f64) (y f64) (z f64) (v f64-vec) (i i64)) -> f64
+    (f64+ (f64+ (f64* x (f64-vec-ref v i)) (f64* y (f64-vec-ref v (fx+ i 1)))) (f64* z (f64-vec-ref v (fx+ i 2)))))
+
+  ;; Measure a candidate without allocating difference vectors.
+  (def- distance ((d f64-vec) (target f64-vec)) -> f64
+    (m/norm3 (f64- (f64-vec-ref d 0) (f64-vec-ref target 0)) (f64- (f64-vec-ref d 1) (f64-vec-ref target 1))
+             (f64- (f64-vec-ref d 2) (f64-vec-ref target 2))))
+
+  ;; Halve a Newton step until the distance is nonincreasing within roundoff.
+  (def- closest-step ((c NurbsCurve) (q f64-vec) (u f64) (step f64) (dist f64) (lo f64) (hi f64) (left i64)) -> f64
+    (let ((x (f64min hi (f64max lo (f64- u step)))))
+      (if (or (fx= left 0) (f64= u x)) u
+        (match (nurbs-curve-eval c x)
+          ((res/Err _) (closest-step c q u (f64* 0.5 step) dist lo hi (fx- left 1)))
+          ((res/Ok v) (let ((d (distance v q)))
+                       (if (and (m/f64-finite? d) (not (f64> (f64- d dist) (f64* 8.881784197001252e-16 dist)))) x
+                         (closest-step c q u (f64* 0.5 step) dist lo hi (fx- left 1)))))))))
+
+  ;; Newton with a positive Gauss-Newton fallback and projection to the current span.
+  (def- closest-local ((c NurbsCurve) (q f64-vec) (u f64) (lo f64) (hi f64) (left i64)) -> f64
+    (if (fx= left 0) u
+      (match (nurbs-curve-ders c u 2)
+        ((res/Err _) u)
+        ((res/Ok d)
+         (let* ((x (f64- (f64-vec-ref d 0) (f64-vec-ref q 0))) (y (f64- (f64-vec-ref d 1) (f64-vec-ref q 1)))
+                (z (f64- (f64-vec-ref d 2) (f64-vec-ref q 2))) (g (dot3 x y z d 3))
+                (gn (dot3 (f64-vec-ref d 3) (f64-vec-ref d 4) (f64-vec-ref d 5) d 3))
+                (h (f64+ gn (dot3 x y z d 6))) (den (if (f64> h (f64* 0.01 gn)) h gn)))
+           (if (not (and (f64> den 0.0) (m/f64-finite? (f64/ g den)))) u
+             (let ((next (closest-step c q u (f64/ g den) (m/norm3 x y z) lo hi 16)))
+               (if (f64= next u) u (closest-local c q next lo hi (fx- left 1))))))))))
+
+  ;; Preserve the best seen candidate, including every span boundary.
+  (def- best-curve-foot ((c NurbsCurve) (q f64-vec) (u f64) (old NurbsCurveFoot)) -> NurbsCurveFoot
+    (match (nurbs-curve-eval c u)
+      ((res/Err _) old)
+      ((res/Ok v) (let ((d (distance v q))) (if (f64< d (nurbscurvefoot-distance old)) (make-nurbscurvefoot u v d) old)))))
+
+  ;; Seed every positive knot span instead of relying on a single initial parameter.
+  (def- curve-seeds ((c NurbsCurve) (q f64-vec) (k f64-vec) (i i64) (n i64) (j i64) (best NurbsCurveFoot)) -> NurbsCurveFoot
+    (if (fx= i n) best
+      (let ((lo (f64-vec-ref k i)) (hi (f64-vec-ref k (fx+ i 1))))
+        (cond ((or (f64= lo hi) (fx> j 8)) (curve-seeds c q k (fx+ i 1) n 0 best))
+              (t (let* ((seed (if (fx= j 8) hi (f64+ lo (f64* (f64- hi lo) (f64* 0.125 (f64 j))))))
+                        (next (closest-local c q seed lo hi 24)))
+                   (curve-seeds c q k i n (fx+ j 1)
+                     (best-curve-foot c q next (if (or (fx= j 0) (fx= j 8)) (best-curve-foot c q seed best) best)))))))))
+
+  ;; Bounded best-found closest point, with all span endpoints included in the search.
+  (def nurbs-curve-closest-point ((c NurbsCurve) (q f64-vec)) -> (res/Result NurbsCurveFoot str)
+    (let* ((a (nurbscurve-axis c)) (p (b/nurbsaxis-degree a)) (n (b/nurbsaxis-count a)) (u (b/nurbs-axis-min a)))
+      (if (and (fixnump p) (fixnump n) (fx= (f64-vec-len q) 3) (m/f64-vec-all-finite? q))
+        (match (nurbs-curve-eval c u)
+          ((res/Err e) (res/Err e))
+          ((res/Ok v)
+           (let ((best (curve-seeds c q (b/nurbsaxis-knots a) p n 0 (make-nurbscurvefoot u v (distance v q)))))
+             (if (m/f64-finite? (nurbscurvefoot-distance best)) (res/Ok best) (res/Err "nurbs: unrepresentable distance")))))
+        (res/Err "nurbs: invalid curve target")))))
