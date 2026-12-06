@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 101 fns, 0 structs | 10 effectful]
-// effects: sys-exec=1
+// [Alien pure view (rust) | 103 fns, 0 structs | 11 effectful]
+// effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1759,8 +1759,37 @@ pub fn xat_phase0_size_lint_selfcheck() -> Val {
     )
 }
 
+/// Init-prefix budget in bytes: the heap `xa_init_program` builds before any `--call` code runs (interned symbols and
+/// the quotes below `xa-qs-min-cells`), read as ALLOC_BYTES of an allocation-free call. 0.80 MiB when this gate landed;
+/// quotes split under the old 1,024-cell static-image bound had grown it to 8.1 MiB (docs/internals.md).
+pub fn xat_phase0_init_prefix_budget() -> Val {
+    1572864
+}
+
+/// Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
+/// ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
+/// other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+// !caps: (!fs-ro !exec)
+pub fn xat_phase0_init_prefix(comp: Val) -> Val {
+    if ((!al_truthy(&(xat_stat_exists(comp)))) ||
+        (!(head(tail(sys_exec(vec!["uname", "-sm"], ""))) == "Linux x86_64\n"))) {
+        -1
+    } else {
+        let res = sys_exec(vec![comp, "--gc-stats", "--call", "xa-qs-min-cells"], "");
+        let ab = xat_extract_int_after(nth(2, res), "ALLOC_BYTES=");
+        if ((!(head(res) == 0)) || (ab < 0)) {
+            concat("probe `", comp, " --gc-stats --call xa-qs-min-cells` failed (rc ", head(res).to_string(), "): ", xat_trunc(xat_trim(nth(2, res)), 200))
+        } else if (ab > xat_phase0_init_prefix_budget()) {
+            concat("compiler init prefix ", ab.to_string(), " B exceeds the ", xat_phase0_init_prefix_budget().to_string(), " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)")
+        } else {
+            ab
+        }
+    }
+}
+
 /// Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
-/// collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, and module-list parity.
+/// collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
+/// compiler init-prefix budget.
 // !caps: (!io !fs-ro !exec)
 pub fn xat_run_phase0(cfg: Val) -> Val {
     let t0 = sys_time_ns();
@@ -1912,6 +1941,23 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         xat_phase0_size_lint(root)
                     };
                     let sl_ms = xat_ms_since(t_sl);
+                    let ip = if (al_truthy(&(dups)) ||
+                            al_truthy(&(w12_sc)) ||
+                            al_truthy(&(t7_sc)) ||
+                            al_truthy(&(t9a_sc)) ||
+                            al_truthy(&(t9b_sc)) ||
+                            al_truthy(&(t9c_sc)) ||
+                            al_truthy(&(t11_sc)) ||
+                            al_truthy(&(sl_sc)) ||
+                            al_truthy(&(obj_err)) ||
+                            al_truthy(&(embed_err)) ||
+                            al_truthy(&(rg_err)) ||
+                            al_truthy(&(ml_err)) ||
+                            al_truthy(&(size_err))) {
+                        None
+                    } else {
+                        xat_phase0_init_prefix(comp)
+                    };
                     let ms = xat_ms_since(t0);
                     if (!dups.is_none()) {
                         concat("Phase 0 tools/src name collision: ", head(dups))
@@ -1939,11 +1985,17 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         concat("Phase 0 compiler module-list parity: ", ml_err)
                     } else if al_truthy(&(size_err)) {
                         concat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", size_err)
+                    } else if stringp(ip) {
+                        concat("Phase 0 init-prefix budget (docs/internals.md): ", ip)
                     } else if (fcnt < 8) {
                         concat("Phase 0 tools scan found only ", fcnt.to_string(), " tools/*.aln files (expected >= 8) in ", tools_dir)
                     } else {
                         print(
-                            concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", xat_list_len(xat_compiler_modules()).to_string(), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", if al_truthy(&(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp")))) {
+                            concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", xat_list_len(xat_compiler_modules()).to_string(), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", if (ip < 0) {
+                                "init prefix skipped (Linux x86-64 compiler only), "
+                            } else {
+                                concat("init prefix ", ip.to_string(), " B <= ", xat_phase0_init_prefix_budget().to_string(), " B, ")
+                            }, if al_truthy(&(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp")))) {
                                 "module lists in sync + size ratchet OK ("
                             } else {
                                 "module lists + size ratchet skipped (scratch --dir without a Makefile) ("

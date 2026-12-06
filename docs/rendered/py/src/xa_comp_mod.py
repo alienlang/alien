@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1113 fns, 0 structs | 123 effectful]
+# [Alien pure view (python) | 1114 fns, 0 structs | 123 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -14913,10 +14913,16 @@ def xa_air_m4b_trampoline_ir_opts(cli_main_p):
 def xa_air_m4b_trampoline_ir():
     return xa_air_m4b_trampoline_ir_opts(None)
 
-# Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
-# image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
+# Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
 def xa_qs_min_cells():
-    return 1024
+    return 128
+
+# Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
+def xa_qs_prefault_p(imgs, n):
+    if (imgs is None):
+        return al_bool((n >= 65536))
+    else:
+        return xa_qs_prefault_p(tail(imgs), al_wrap((n + nth(2, head(imgs)))))
 
 # True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
 def xa_qs_marker_p(hd):
@@ -15367,7 +15373,11 @@ def xa_air_m4b_compile_init_program_qs(cmod, top_fn, sst):
         st1 = al_at(ir, 1)
         epr = xa_cmod_intern_str("ALIEN_NO_PREFAULT=", al_at(st1, 0))
         qmod1 = tail(epr)
-        pre_ir = xa_qs_prefault_ir(xa_obj_sym("xstr_", head(epr), qmod1))
+        pre_ir = (
+            xa_qs_prefault_ir(xa_obj_sym("xstr_", head(epr), qmod1))
+            if al_truthy(xa_qs_prefault_p(al_at(ir, 0), 0))
+            else None
+        )
         eager = xa_qs_eager_quos(reverse(xa_cmod_xcmquos(qmod1)), sq, None)
         ipr = xa_air_m4b_init_program_core(qmod1, eager, top_fn, sst, pre_ir)
         sst2 = xa_stream_add_ir(xa_qs_routines_ir(), 4194304, tail(ipr))

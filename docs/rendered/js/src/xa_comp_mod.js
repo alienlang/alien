@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1113 fns, 0 structs | 123 effectful]
+// [Alien pure view (js) | 1114 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -17255,12 +17255,18 @@ function xaAirM4bTrampolineIr() {
   return xaAirM4bTrampolineIrOpts(null);
 }
 
-/**
- * Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
- * image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
- */
+/** Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions. */
 function xaQsMinCells() {
-  return 1024n;
+  return 128n;
+}
+
+/** Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves. */
+function xaQsPrefaultP(imgs, n) {
+  if ((imgs === null)) {
+    return al_bool((n >= 65536n));
+  } else {
+    return xaQsPrefaultP(tail(imgs), al_wrap((n + nth(2n, head(imgs)))));
+  }
 }
 
 /** True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal. */
@@ -17770,7 +17776,11 @@ function xaAirM4bCompileInitProgramQs(cmod, topFn, sst) {
     const st1 = al_at(ir, 1n);
     const epr = xaCmodInternStr("ALIEN_NO_PREFAULT=", al_at(st1, 0n));
     const qmod1 = tail(epr);
-    const preIr = xaQsPrefaultIr(xaObjSym("xstr_", head(epr), qmod1));
+    const preIr = (
+      al_truthy(xaQsPrefaultP(al_at(ir, 0n), 0n))
+        ? xaQsPrefaultIr(xaObjSym("xstr_", head(epr), qmod1))
+        : null
+    );
     const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, null);
     const ipr = xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr);
     const sst2 = xaStreamAddIr(xaQsRoutinesIr(), 4194304n, tail(ipr));
