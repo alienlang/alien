@@ -11,7 +11,7 @@
 
 (module exp.dw.query_dsl
   (export
-    deftable defquery-global-agg defquery-direct-group
+    deftable defquery-global-agg defquery-direct-group defquery-udf-filter-agg
     dw-staged-check-schema dw-zone-all-in-range dw-zone-flt-no-nan
     dw-col-get-i64-vec dw-col-get-i32-vec dw-col-get-f64-vec
     dw-morsel-direct-merge-i64 dw-morsel-direct-merge-f64
@@ -362,4 +362,146 @@
                               (list scan-fn '(exp.dw.column/dwtable-stripes tbl) 0
                                     '(pvec-len (exp.dw.column/dwtable-stripes tbl)) max-cap
                                     (list 'i64-vec-make max-cap 0)
-                                    (list 'exp.dw.schema/dw-make-f64-vec-mut max-cap 0.0)))))))))
+                                    (list 'exp.dw.schema/dw-make-f64-vec-mut max-cap 0.0))))))))
+
+  ;; Hygienic compile-time UDF JIT macro (M2b): fuses Zone-Map Pruning + Full-Inclusion ts Skip +
+  ;; AVX2 i32-vec-filter-range on reg + NULL validity bitmap guards + arbitrary user Alien UDF expression
+  ;; directly into a monomorphic `-O2` unboxed x86-64 loop! All internal bindings use `__dw_*` prefix and
+  ;; `udf-expr` runs inside an isolated inner `let` binding ONLY `a-var` and `q-var` (zero capture!).
+  (defmacro defquery-udf-filter-agg (qname schema-fn ts-col reg-col amt-col qty-col a-var q-var udf-expr)
+    (let ((sel-nots-fn (sym (cat (str qname) "__udf_snt")))
+          (sel-ts-fn (sym (cat (str qname) "__udf_st")))
+          (sel-null-fn (sym (cat (str qname) "__udf_snl")))
+          (stripe-fn (sym (cat (str qname) "__udf_str")))
+          (scan-fn (sym (cat (str qname) "__udf_sc"))))
+      (list 'progn
+            ;; Fast path: 0 NULLs + full-included ts (zero validity checks, zero ts reads!).
+            (list 'def- sel-nots-fn
+                  '((__dw_av f64-vec) (__dw_qv i32-vec) (__dw_sel i32-vec)
+                    (__dw_j i64) (__dw_k i64) (__dw_cnt i64) (__dw_acc f64))
+                  '-> '(tuple i64 f64)
+                  (list 'if '(fx>= __dw_j __dw_k)
+                        '(vec __dw_cnt __dw_acc)
+                        (list 'let*
+                              (list '(__dw_r (i32-vec-ref __dw_sel __dw_j))
+                                    (list '__dw_v
+                                          (list 'let (list (list a-var '(f64-vec-ref __dw_av __dw_r))
+                                                           (list q-var '(i32-vec-ref __dw_qv __dw_r)))
+                                                udf-expr)))
+                              (list sel-nots-fn '__dw_av '__dw_qv '__dw_sel '(fx+ __dw_j 1) '__dw_k
+                                    '(fx+ __dw_cnt 1) '(f64+ __dw_acc __dw_v)))))
+            ;; Non-null path with explicit ts bounds check.
+            (list 'def- sel-ts-fn
+                  '((__dw_tv i64-vec) (__dw_av f64-vec) (__dw_qv i32-vec) (__dw_sel i32-vec)
+                    (__dw_j i64) (__dw_k i64) (__dw_tlo i64) (__dw_thi i64) (__dw_cnt i64) (__dw_acc f64))
+                  '-> '(tuple i64 f64)
+                  (list 'if '(fx>= __dw_j __dw_k)
+                        '(vec __dw_cnt __dw_acc)
+                        (list 'let* '((__dw_r (i32-vec-ref __dw_sel __dw_j))
+                                      (__dw_t0 (i64-vec-ref __dw_tv __dw_r)))
+                              (list 'if '(and (fx>= __dw_t0 __dw_tlo) (fx<= __dw_t0 __dw_thi))
+                                    (list 'let (list (list '__dw_v
+                                                           (list 'let (list (list a-var '(f64-vec-ref __dw_av __dw_r))
+                                                                            (list q-var '(i32-vec-ref __dw_qv __dw_r)))
+                                                                 udf-expr)))
+                                          (list sel-ts-fn '__dw_tv '__dw_av '__dw_qv '__dw_sel '(fx+ __dw_j 1) '__dw_k
+                                                '__dw_tlo '__dw_thi '(fx+ __dw_cnt 1) '(f64+ __dw_acc __dw_v)))
+                                    (list sel-ts-fn '__dw_tv '__dw_av '__dw_qv '__dw_sel '(fx+ __dw_j 1) '__dw_k
+                                          '__dw_tlo '__dw_thi '__dw_cnt '__dw_acc)))))
+            ;; Checked NULL-safe path: skips any row where ts/reg/amt/qty validity bit is 0!
+            (list 'def- sel-null-fn
+                  '((__dw_tv i64-vec) (__dw_av f64-vec) (__dw_qv i32-vec)
+                    (__dw_tbm (? i64-vec)) (__dw_rbm (? i64-vec)) (__dw_abm (? i64-vec)) (__dw_qbm (? i64-vec))
+                    (__dw_sel i32-vec) (__dw_j i64) (__dw_k i64) (__dw_tlo i64) (__dw_thi i64)
+                    (__dw_cnt i64) (__dw_acc f64))
+                  '-> '(tuple i64 f64)
+                  (list 'if '(fx>= __dw_j __dw_k)
+                        '(vec __dw_cnt __dw_acc)
+                        (list 'let* '((__dw_r (i32-vec-ref __dw_sel __dw_j))
+                                      (__dw_ok (and (exp.dw.column/dw-valid-get __dw_rbm __dw_r)
+                                                    (exp.dw.column/dw-valid-get __dw_tbm __dw_r)
+                                                    (exp.dw.column/dw-valid-get __dw_abm __dw_r)
+                                                    (exp.dw.column/dw-valid-get __dw_qbm __dw_r))))
+                              (list 'if '(and __dw_ok
+                                              (let ((__dw_t0 (i64-vec-ref __dw_tv __dw_r)))
+                                                (and (fx>= __dw_t0 __dw_tlo) (fx<= __dw_t0 __dw_thi))))
+                                    (list 'let (list (list '__dw_v
+                                                           (list 'let (list (list a-var '(f64-vec-ref __dw_av __dw_r))
+                                                                            (list q-var '(i32-vec-ref __dw_qv __dw_r)))
+                                                                 udf-expr)))
+                                          (list sel-null-fn '__dw_tv '__dw_av '__dw_qv '__dw_tbm '__dw_rbm '__dw_abm '__dw_qbm
+                                                '__dw_sel '(fx+ __dw_j 1) '__dw_k '__dw_tlo '__dw_thi
+                                                '(fx+ __dw_cnt 1) '(f64+ __dw_acc __dw_v)))
+                                    (list sel-null-fn '__dw_tv '__dw_av '__dw_qv '__dw_tbm '__dw_rbm '__dw_abm '__dw_qbm
+                                          '__dw_sel '(fx+ __dw_j 1) '__dw_k '__dw_tlo '__dw_thi '__dw_cnt '__dw_acc)))))
+            (list 'def- stripe-fn
+                  '((__dw_chs (pvec exp.dw.column/DwChunk)) (__dw_ci i64) (__dw_nc i64) (__dw_tsf bool)
+                    (__dw_tlo i64) (__dw_thi i64) (__dw_req i64) (__dw_cnt i64) (__dw_acc f64))
+                  '-> '(tuple i64 f64)
+                  (list 'if '(fx>= __dw_ci __dw_nc)
+                        '(vec __dw_cnt __dw_acc)
+                        (list 'let*
+                              (list '(__dw_ch (pvec-ref __dw_chs __dw_ci))
+                                    '(__dw_cols (exp.dw.column/dwchunk-cols __dw_ch))
+                                    (list '__dw_rc (list 'pvec-ref '__dw_cols reg-col))
+                                    '(__dw_rv (exp.dw.query_dsl/dw-col-get-i32-vec __dw_rc))
+                                    '(__dw_sel (i32-vec-filter-range __dw_rv 0 (exp.dw.column/dwchunk-rows __dw_ch) __dw_req __dw_req))
+                                    '(__dw_k (i32-vec-len __dw_sel)))
+                              (list 'if '(fx= __dw_k 0)
+                                    (list stripe-fn '__dw_chs '(fx+ __dw_ci 1) '__dw_nc '__dw_tsf '__dw_tlo '__dw_thi '__dw_req '__dw_cnt '__dw_acc)
+                                    (list 'let*
+                                          (list (list '__dw_tc (list 'pvec-ref '__dw_cols ts-col))
+                                                (list '__dw_ac (list 'pvec-ref '__dw_cols amt-col))
+                                                (list '__dw_qc (list 'pvec-ref '__dw_cols qty-col))
+                                                '(__dw_tbm (exp.dw.column/dw-col-valid __dw_tc))
+                                                '(__dw_rbm (exp.dw.column/dw-col-valid __dw_rc))
+                                                '(__dw_abm (exp.dw.column/dw-col-valid __dw_ac))
+                                                '(__dw_qbm (exp.dw.column/dw-col-valid __dw_qc))
+                                                '(__dw_av (exp.dw.query_dsl/dw-col-get-f64-vec __dw_ac))
+                                                '(__dw_qv (exp.dw.query_dsl/dw-col-get-i32-vec __dw_qc))
+                                                (list '__dw_res
+                                                      (list 'cond
+                                                            (list '(and (null __dw_tbm) (null __dw_rbm) (null __dw_abm) (null __dw_qbm))
+                                                                  (list 'if '__dw_tsf
+                                                                        (list sel-nots-fn '__dw_av '__dw_qv '__dw_sel 0 '__dw_k '__dw_cnt '__dw_acc)
+                                                                        (list sel-ts-fn '(exp.dw.query_dsl/dw-col-get-i64-vec __dw_tc)
+                                                                              '__dw_av '__dw_qv '__dw_sel 0 '__dw_k '__dw_tlo '__dw_thi '__dw_cnt '__dw_acc)))
+                                                            (list 't
+                                                                  (list sel-null-fn '(exp.dw.query_dsl/dw-col-get-i64-vec __dw_tc)
+                                                                        '__dw_av '__dw_qv '__dw_tbm '__dw_rbm '__dw_abm '__dw_qbm
+                                                                        '__dw_sel 0 '__dw_k '__dw_tlo '__dw_thi '__dw_cnt '__dw_acc)))))
+                                          (list stripe-fn '__dw_chs '(fx+ __dw_ci 1) '__dw_nc '__dw_tsf '__dw_tlo '__dw_thi '__dw_req
+                                                '(vec-ref __dw_res 0) '(vec-ref __dw_res 1)))))))
+            (list 'def- scan-fn
+                  '((__dw_sts (pvec exp.dw.column/DwStripe)) (__dw_si i64) (__dw_ns i64)
+                    (__dw_tlo i64) (__dw_thi i64) (__dw_req i64) (__dw_cnt i64) (__dw_acc f64))
+                  '-> '(result/Result (tuple i64 f64) exp.dw.schema/DwErr)
+                  (list 'if '(fx>= __dw_si __dw_ns)
+                        '(result/Ok (vec __dw_cnt __dw_acc))
+                        (list 'let*
+                              (list '(__dw_st (pvec-ref __dw_sts __dw_si))
+                                    '(__dw_zs (exp.dw.column/dwstripe-zones __dw_st))
+                                    (list '__dw_tz (list 'pvec-ref '__dw_zs ts-col))
+                                    (list '__dw_rz (list 'pvec-ref '__dw_zs reg-col))
+                                    '(__dw_keep (and (exp.dw.column/dw-zone-may-match __dw_tz (exp.dw.column/ZmBetween)
+                                                       (exp.dw.schema/DwValI64 __dw_tlo) (exp.dw.schema/DwValI64 __dw_thi))
+                                                     (exp.dw.column/dw-zone-may-match __dw_rz (exp.dw.column/ZmEq)
+                                                       (exp.dw.schema/DwValI32 __dw_req) (exp.dw.schema/DwValNull)))))
+                              (list 'if '(not __dw_keep)
+                                    (list scan-fn '__dw_sts '(fx+ __dw_si 1) '__dw_ns '__dw_tlo '__dw_thi '__dw_req '__dw_cnt '__dw_acc)
+                                    (list 'let*
+                                          (list '(__dw_chs (exp.dw.column/dwstripe-chunks __dw_st))
+                                                '(__dw_tsf (exp.dw.query_dsl/dw-zone-all-in-range __dw_tz __dw_tlo __dw_thi))
+                                                (list '__dw_r (list stripe-fn '__dw_chs 0 '(pvec-len __dw_chs)
+                                                                    '__dw_tsf '__dw_tlo '__dw_thi '__dw_req '__dw_cnt '__dw_acc)))
+                                          (list scan-fn '__dw_sts '(fx+ __dw_si 1) '__dw_ns '__dw_tlo '__dw_thi '__dw_req
+                                                '(vec-ref __dw_r 0) '(vec-ref __dw_r 1)))))))
+            (list 'def qname
+                  '((__dw_tbl exp.dw.column/DwTable) (__dw_tlo i64) (__dw_thi i64) (__dw_req i64))
+                  '-> '(result/Result (tuple i64 f64) exp.dw.schema/DwErr)
+                  (list 'match (list 'exp.dw.query_dsl/dw-staged-check-schema (list schema-fn) '__dw_tbl)
+                        '((result/Err __dw_e) (result/Err __dw_e))
+                        (list '(result/Ok _)
+                              (list scan-fn '(exp.dw.column/dwtable-stripes __dw_tbl) 0
+                                    '(pvec-len (exp.dw.column/dwtable-stripes __dw_tbl))
+                                    '__dw_tlo '__dw_thi '__dw_req 0 0.0))))))))
