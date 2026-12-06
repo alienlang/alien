@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -929,7 +929,7 @@ func xaAirRaVecHasP(v any, x int64) bool {
 
 // Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools, plus the
 // register numbering the linear scan works in (slots 23..27: index -> name vector, name -> index map, caller-saved
-// mask, and the nine candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
+// mask, and the ten candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
 func xaAirRaMkTarget(name string, root XaAirRaRegList, rawsave XaAirRaRegList, scratch XaAirRaRegList, fp XaAirRaRegList, fpsave XaAirRaRegList, pinned XaAirRaRegList, reserved XaAirRaRegList, stackAlign int64, args XaAirRaRegList, rets XaAirRaRegList) []any {
 	names := xaAppendFast(root, xaAppendFast(rawsave, xaAppendFast(scratch, xaAppendFast(fp, fpsave))))
 	_lim := func() any { if (xaListLen(names) > 60) { return func() any { panic(alCat("air-ra: more than 60 allocatable registers on ", name)) }() }; return nil }()
@@ -944,6 +944,7 @@ func xaAirRaMkTarget(name string, root XaAirRaRegList, rawsave XaAirRaRegList, s
 		fpsave,
 		xaAppendFast(fp, fpsave),
 		fp,
+		xaAppendFast(root, scratch),
 	}
 	ipools := xaAirRaTgtIdxPools(pools, idxM, nil)
 	return []any{
@@ -1107,12 +1108,12 @@ func xaAirRaTgtCallerMask(tgt []any) int64 {
 	return alVecRef(tgt, 25)
 }
 
-// Accessor for the nine candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
+// Accessor for the ten candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
 func xaAirRaTgtIdxPoolsVec(tgt []any) []any {
 	return alVecRef(tgt, 26)
 }
 
-// Accessor for the fixnum masks of the nine candidate pools.
+// Accessor for the fixnum masks of the ten candidate pools.
 func xaAirRaTgtPoolMaskVec(tgt []any) []any {
 	return alVecRef(tgt, 27)
 }
@@ -3100,6 +3101,138 @@ func xaAirRaRpoOrderCv(mfn any, coldV any) any {
 		reachRpo := alTail(res0)
 		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, heads, alHead(res0), reachRpo)
 		return allRpo
+	}
+}
+
+// Fills `pv[b]` with the position of block `b` in the order `ord` (from position `k`); ids outside `pv` are skipped.
+// local
+// !unique: pv: !i64-vec, -> !i64-vec
+func xaAirRaLdPosFill(ord any, k int64, pv []int64) []int64 {
+	if (ord == nil) {
+		return pv
+	} else {
+		b := alHead(ord)
+		return xaAirRaLdPosFill(
+			alTail(ord),
+			alWrap((k + 1)),
+			func() any { if ((b >= 0) && (b < alLen(pv))) { return i64VecSet(pv, b, k) }; return pv }(),
+		)
+	}
+}
+
+// Conses the retreating edges `(h . b)` of block `b` (position `bp`) to its successors `succs` onto `acc`.
+func xaAirRaLdEdgesSuccs(succs any, b any, bp any, posv any, n any, acc any) any {
+	if (succs == nil) {
+		return acc
+	} else {
+		s := alHead(succs)
+		return xaAirRaLdEdgesSuccs(
+			alTail(succs),
+			b,
+			bp,
+			posv,
+			n,
+			func() any { if ((s >= 0) && (s < n) && (alVecRef(posv, s) >= 0) && (alVecRef(posv, s) <= bp)) { return alCons(alCons(s, b), acc) }; return acc }(),
+		)
+	}
+}
+
+// Retreating edges `(header . latch)` of the blocks of `ord`, consed onto `acc`.
+func xaAirRaLdEdges(ord any, blks any, posv any, n any, acc any) any {
+	if (ord == nil) {
+		return acc
+	} else {
+		b := alHead(ord)
+		return xaAirRaLdEdges(
+			alTail(ord),
+			blks,
+			posv,
+			n,
+			xaAirRaLdEdgesSuccs(alVecRef(alVecRef(blks, b), 5), b, alVecRef(posv, b), posv, n, acc),
+		)
+	}
+}
+
+// Conses the predecessor entries `pv[base + k]` for `k` in [k, e) (xa-air-ra-liv-preds-pv) onto `stk`.
+func xaAirRaLdPreds(pv any, base any, k any, e any, stk any) any {
+	if (k >= e) {
+		return stk
+	} else {
+		return xaAirRaLdPreds(pv, base, alWrap((k + 1)), e, alCons(alVecRef(pv, alWrap((base + k))), stk))
+	}
+}
+
+// Natural-loop walk of header `h` (position `hp`) over the vector `dm` (`dm[b]`: depth, `dm[n + b]`: the last
+// header walk that reached b, plus one): pops `stk`, and a block first reached in this walk, not above h in the
+// order, gains one depth level and, unless it is h, pushes its predecessors (table `pv`).
+// local
+// !unique: dm: !i64-vec, -> !i64-vec
+func xaAirRaLdWalk(stk any, h int64, hp int64, posv any, pv any, n int64, dm []int64) []int64 {
+	if (stk == nil) {
+		return dm
+	} else {
+		b := alHead(stk)
+		if ((alVecRef(dm, alWrap((n + b))) == alWrap((h + 1))) || (alVecRef(posv, b) < hp)) {
+			return xaAirRaLdWalk(alTail(stk), h, hp, posv, pv, n, dm)
+		} else {
+			d := alVecRef(dm, b)
+			return xaAirRaLdWalk(
+				func() any { if (b == h) { return alTail(stk) }; return xaAirRaLdPreds(pv, alWrap((2 * n)), xaAirRaLpStart(pv, b), alVecRef(pv, b), alTail(stk)) }(),
+				h,
+				hp,
+				posv,
+				pv,
+				n,
+				i64VecSet(i64VecSet(dm, alWrap((n + b)), alWrap((h + 1))), b, alWrap((d + 1))),
+			)
+		}
+	}
+}
+
+// The leading latches of header `h` in the header-sorted edges `hl`, consed onto `acc`: `(latches . rest)`.
+func xaAirRaLdLatches(hl any, h any, acc any) any {
+	if (pairp(hl) && (alHead(alHead(hl)) == h)) {
+		return xaAirRaLdLatches(alTail(hl), h, alCons(alTail(alHead(hl)), acc))
+	} else {
+		return alCons(acc, hl)
+	}
+}
+
+// One natural-loop walk per header of the header-sorted retreating edges `hl`, started from its latches.
+// local
+// !unique: dm: !i64-vec, -> !i64-vec
+func xaAirRaLdGroups(hl any, posv any, pv any, n int64, dm []int64) []int64 {
+	if (hl == nil) {
+		return dm
+	} else {
+		h := alHead(alHead(hl))
+		g := xaAirRaLdLatches(hl, h, []any{h})
+		return xaAirRaLdGroups(
+			alTail(g),
+			posv,
+			pv,
+			n,
+			xaAirRaLdWalk(alHead(g), h, alVecRef(posv, h), posv, pv, n, dm),
+		)
+	}
+}
+
+// Natural-loop nesting depth of every block of `blks` laid out in `ord`: an i64-vec whose slot b is block b's depth
+// (the slots past the block count are walk scratch), or nil when the order has no retreating edge (no loop).
+func xaAirRaLoopDepths(ord any, blks any) any {
+	n := alLen(blks)
+	posv := xaAirRaLdPosFill(ord, 0, i64VecMake(n, -1))
+	hl := xaAirRaLdEdges(ord, blks, posv, n, nil)
+	if (hl == nil) {
+		return nil
+	} else {
+		return xaAirRaLdGroups(
+			xaAirRaSortCar(hl),
+			posv,
+			xaAirRaLivPredsPv(blks, n),
+			n,
+			i64VecMake(alWrap((2 * n)), 0),
+		)
 	}
 }
 
