@@ -438,8 +438,9 @@ static int v_assign(Rec *R, uint32_t idx, void *arg) {
     if (!a->full && n->match != 0U) {
         n->node_id = R->on[n->match - 1U].node_id;
     } else {
-        n->node_id = a->next_id;
-        a->next_id += 1U;
+        /* Stop before uint32 wrap can hide exhaustion from the reset check. */
+        if (a->next_id >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
+        n->node_id = a->next_id++;
     }
     return AM_OK;
 }
@@ -911,8 +912,10 @@ int am_reconcile_emit(AmApp *app) {
 
     bool full = want_full;
     if (!full) {
-        if ((rc = rec_finalize(&R, false, &need_reset)) != AM_OK) return rc;
-        if (need_reset) {
+        rc = rec_finalize(&R, false, &need_reset);
+        if (rc != AM_OK && rc != AM_ERR_EPOCH_EXHAUSTED) return rc;
+        /* Discard partial ID assignment and re-finalize the whole tree. */
+        if (need_reset || rc == AM_ERR_EPOCH_EXHAUSTED) {
             full = true;
         } else {
             am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
