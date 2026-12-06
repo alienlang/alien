@@ -2663,6 +2663,17 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
     al_equal(xaAirVOpType(nth(2n, args), valtbl), "val"))) {
     return xaAirH2lLowerRtPushByte(args, valtbl, blocks, st0, kmap, dst, ak2);
+  } else if (al_truthy(xaAirH2lWordF2bP(cname, args, valtbl, dst))) {
+    return xaAirH2lWordEmitF2b(nth(1n, args), xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"), dst, st0);
+  } else if (al_truthy(xaAirH2lWordB2fP(cname, args, valtbl))) {
+    return xaAirH2lWordEmitB2f(
+      nth(1n, args),
+      xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks),
+      dst,
+      facts,
+      attrs,
+      st0
+    );
   } else if (al_truthy(xaAirH2lWordF64P(cname, args, valtbl))) {
     return xaAirH2lWordEmitF64(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, facts, attrs, st0);
   } else if (al_truthy(xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst))) {

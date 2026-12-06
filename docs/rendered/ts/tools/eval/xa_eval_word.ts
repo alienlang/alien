@@ -42,6 +42,10 @@ xaeDefB(xaeBBytesAsciiUpcase, "bytes-ascii-upcase", bytesAsciiUpcase, str);
 
 xaeDefB(xaeBBytesAsciiDowncase, "bytes-ascii-downcase", bytesAsciiDowncase, str);
 
+xaeDefB(xaeBF64ToBits, "f64->bits", f64ToBits, f64);
+
+xaeDefB(xaeBBitsToF64, "bits->f64", bitsToF64, any);
+
 /**
  * XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
  * builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
@@ -87,7 +91,9 @@ export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
       sym("bytes-xxh64"),
       sym("bytes-xxh64-low"),
       sym("strbuf-push-f64!"),
-      sym("strbuf-push-f32!")
+      sym("strbuf-push-f32!"),
+      sym("f64->bits"),
+      sym("bits->f64")
     ]
   );
 }
@@ -178,6 +184,14 @@ export function xaeDispatchWord(bname: unknown, argVals: unknown, genv: unknown)
     case sym("strbuf-push-f32!"):
     {
       return xaeBStrbufPushF32(argVals, genv);
+    }
+    case sym("f64->bits"):
+    {
+      return xaeBF64ToBits(argVals, genv);
+    }
+    case sym("bits->f64"):
+    {
+      return xaeBBitsToF64(argVals, genv);
     }
     default:
     {

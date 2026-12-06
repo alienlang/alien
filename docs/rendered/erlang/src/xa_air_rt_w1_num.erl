@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1n_u64_bytes/3, xa_air_rt_w1n_u64s_bytes/2, xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_run_stmt/3, xa_air_rt_w1n_ryu_format_routine/2, xa_air_rt_w1n_ryu_mul_let/0, xa_air_rt_w1n_ryu_emit_routine/1, xa_air_rt_w1n_f64_binop/4, xa_air_rt_w1n_f64_binops/0, xa_air_rt_w1n_store_d8_stmt/4, xa_air_rt_w1n_store_d4_stmt/3, xa_air_rt_w1n_fmt_u64_d8_routine/0, xa_air_rt_w1n_fmt_u64_long_routine/0, xa_air_rt_w1n_fmt_u64_d16_routine/0, xa_air_rt_w1n_fmt_u64_d20_routine/0, xa_air_rt_w1n_fmt_d16_slow_routine/0, xa_air_rt_w1n_fmt_d20_slow_routine/0, xa_air_rt_w1n_f64v_red_routines/0, xa_air_rt_w1n_f64_ops/0, xa_air_rt_w1n_routines/0]).
 
@@ -278,6 +278,12 @@ xa_air_rt_w1n_data() ->
             "rt_d_msg_f64_int",
             "string",
             "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
+        ],
+        [
+            data,
+            "rt_d_msg_bits_f64",
+            "string",
+            "bits->f64 expects an integer from 0 to 18446744073709551615\n"
         ],
         [data, "rt_d_nan", "string", "nan"],
         [data, "rt_d_inf", "string", "inf"],
@@ -3195,11 +3201,115 @@ xa_air_rt_w1n_flt_part_10() ->
         ]
     ].
 
+%% Wave 1 IEEE-754 bit casts, both pure: `f64->bits` returns the unsigned 64-bit pattern of an f64 exactly (a fixnum
+%% below 2^60, else a two-limb BigInt) and `bits->f64` takes any exact integer in [0, 2^64 - 1] back to the f64 with that
+%% pattern, so every pattern (signed zeros, subnormals, infinities, NaN payloads) round-trips bit for bit.
+% local
+xa_air_rt_w1n_bits_routines() ->
+    [
+        [
+            routine,
+            "rt_b_f64_to_bits",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', x]]],
+                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_not_f64", w], [ret, [nil]]]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216],
+                    [progn, ['call-void', "rt_err_not_f64", w], [ret, [nil]]]
+                ],
+                [
+                    'let',
+                    [[u, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 8]]],
+                    ['if', ['==', [shr, u, 60], 0], [ret, ['fix-word', [shl, u, 3]]]],
+                    [tailcall, "rt_w1d_alloc_big2", 1, u]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bits_to_f64",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+                [
+                    'if',
+                    ['==', tg, 0],
+                    [
+                        progn,
+                        ['if', ['<', w, 0], [tailcall, "rt_w1n_err_bits_f64"]],
+                        [tailcall, "rt_f64_box", ['bits->f64', [sar, w, 3]]]
+                    ]
+                ],
+                ['if', ['==', tg, 6], [tailcall, "rt_w1n_bits_f64_big", x]],
+                ['call-void', "rt_err_not_num"],
+                [ret, [nil]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1n_bits_f64_big",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [obj, i64, ['-', ['val->i64', x], 6]],
+                    [sign, i64, [load, i64, ['i64->ptr', obj], 8]],
+                    [nl, i64, [load, i64, ['i64->ptr', obj], 16]],
+                    [lp, ptr, ['i64->ptr', ['+', obj, 24]]]
+                ],
+                [
+                    while,
+                    ['>', nl, 0],
+                    [
+                        'if',
+                        ['!=', [zext, i64, [load, i32, lp, ['*', ['-', nl, 1], 4]]], 0],
+                        [break],
+                        ['set!', nl, ['-', nl, 1]]
+                    ]
+                ],
+                ['if', ['>', nl, 2], [tailcall, "rt_w1n_err_bits_f64"]],
+                ['if', ['<', sign, 0], ['if', ['>', nl, 0], [tailcall, "rt_w1n_err_bits_f64"]]],
+                [
+                    'let*',
+                    [
+                        [lo, i64, ['if', ['>=', nl, 1], [zext, i64, [load, i32, lp, 0]], 0]],
+                        [hi, i64, ['if', ['>=', nl, 2], [zext, i64, [load, i32, lp, 4]], 0]]
+                    ],
+                    [tailcall, "rt_f64_box", ['bits->f64', ['or', lo, [shl, hi, 32]]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1n_err_bits_f64",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_fatal_str", [data, "rt_d_msg_bits_f64"]],
+            [ret, [nil]]
+        ]
+    ].
+
 %% Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
-%% the Eisel-Lemire and exact decimal parsers and raw struct field accessors, in their canonical runtime order.
+%% the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
+%% canonical runtime order.
 % local
 xa_air_rt_w1n_flt_routines() ->
-    _Th1 = xa_air_rt_w1n_flt_part_10(),
+    _Th1 = xa_append_fast(xa_air_rt_w1n_flt_part_10(), xa_air_rt_w1n_bits_routines()),
     _Th2 = xa_append_fast(xa_air_rt_w1n_flt_part_9(), _Th1),
     _Th3 = xa_append_fast(xa_air_rt_w1n_flt_part_8(), _Th2),
     _Th4 = xa_append_fast(xa_air_rt_w1n_flt_part_7(), _Th3),

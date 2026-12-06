@@ -1561,13 +1561,15 @@
                 ((fx>= (car tot) 200000) (xae-raise "Macro expansion count limit exceeded"))
                 (t
                  (bind (ex gm2) (xae-mac-apply (get mmap hn) args mid menv (cdr tot))
-                   (xae-mac-exp-expr ex mmap lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) gm2) menv)))))
+                   (xae-mac-exp-expr (xae-mres-out ex (get mmap hn) lex) mmap lex (fx+ step 1) (+ mid 1)
+                     (cons (fx+ (car tot) 1) gm2) menv)))))
              (t
               (bind (na m1 t1) (xae-mac-exp-list args mmap lex mid tot menv nil)
                 (values (cons hd na) m1 t1))))))))))
 
-;; Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits.
-(def xae-mac-exp-top-mac (f mmap step mid tot menv) (!io !fs !net !exec !actors !jit !try)
+;; Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits; each
+;; output of a macro of the module the call sits in resolves against `lex` (xae-mres-out).
+(def xae-mac-exp-top-mac (f mmap step mid tot menv lex) (!io !fs !net !exec !actors !jit !try)
   (if (and (pairp f) (symbolp (car f)) (has mmap (string-downcase (str (car f)))))
     (let ((hn (string-downcase (str (car f)))))
       (cond
@@ -1576,7 +1578,8 @@
         ((fx>= (car tot) 200000) (xae-raise "Macro expansion count limit exceeded"))
         (t
          (bind (ex gm2) (xae-mac-apply (get mmap hn) (cdr f) mid menv (cdr tot))
-           (xae-mac-exp-top-mac ex mmap (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) gm2) menv)))))
+           (xae-mac-exp-top-mac (xae-mres-out ex (get mmap hn) lex) mmap (fx+ step 1) (+ mid 1)
+             (cons (fx+ (car tot) 1) gm2) menv lex)))))
     (values f mid tot)))
 
 ;; Macro-expands inline refinement predicates on typed (name type pred) parameters.
@@ -1616,17 +1619,19 @@
 ;; Expands user macros inside every `def` member of an impl block (its parameters, return refinement and body),
 ;; leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
 ;; has lowered it to an ordinary definition.
-(def xae-mac-exp-impl-members (ms mmap mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+(def xae-mac-exp-impl-members (ms mmap mid tot menv acc own cmap) (!io !fs !net !exec !actors !jit !try)
   (if (not (pairp ms))
     (values (reverse acc) mid tot)
     (let ((m (car ms)))
       (if (and (pairp m) (xae-impl-def-head-p (car m)))
-        (bind (out m1 t1) (xae-mac-exp-top-loop (list m) mmap mid tot menv nil)
-          (xae-mac-exp-impl-members (cdr ms) mmap m1 t1 menv (xae-rev-append out acc)))
-        (xae-mac-exp-impl-members (cdr ms) mmap mid tot menv (cons m acc))))))
+        (bind (out m1 t1) (xae-mac-exp-top-loop (list m) mmap mid tot menv nil own cmap)
+          (xae-mac-exp-impl-members (cdr ms) mmap m1 t1 menv (xae-rev-append out acc) own cmap))
+        (xae-mac-exp-impl-members (cdr ms) mmap mid tot menv (cons m acc) own cmap)))))
 
 ;; Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
-(def xae-mac-exp-top-loop (todo mmap mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+;; `own` names the module whose `__xa_mod_top` form is being expanded (nil elsewhere) and `cmap` is the wave's
+;; resolution candidate map (xae-mres-cands): together they seed the module context of each definition and expression.
+(def xae-mac-exp-top-loop (todo mmap mid tot menv acc own cmap) (!io !fs !net !exec !actors !jit !try)
   (if (null todo)
     (values (reverse acc) mid tot)
     (let ((f (car todo))
@@ -1641,45 +1646,45 @@
             ((equal hn "defmacro")
              (cond
                ((and (pairp (cdr f)) (symbolp (cadr f)) (has mmap (string-downcase (str (cadr f)))))
-                (xae-mac-exp-top-loop rem mmap mid tot menv acc))
+                (xae-mac-exp-top-loop rem mmap mid tot menv acc own cmap))
                ((and (xae-mac-uses-any (list f) mmap) (fx>= (xae-proper-list-len-loop f 0) 4))
                 (let ((mlex (xae-mac-bind-ps (nth 2 f) (map))))
                   (bind (nb m1 t1) (xae-mac-exp-list (cdr (cddr f)) mmap mlex mid tot menv nil)
                     (xae-mac-exp-top-loop rem mmap m1 t1 menv
-                      (cons (cons (car f) (cons (cadr f) (cons (nth 2 f) nb))) acc)))))
-               (t (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc)))))
+                      (cons (cons (car f) (cons (cadr f) (cons (nth 2 f) nb))) acc) own cmap))))
+               (t (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap))))
             ((has mmap hn)
-             (bind (ef m1 t1) (xae-mac-exp-top-mac f mmap 0 mid tot menv)
+             (bind (ef m1 t1) (xae-mac-exp-top-mac f mmap 0 mid tot menv (xae-mres-ctx own cmap))
                (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) "progn") (xae-proper-list-p ef))
-                 (xae-mac-exp-top-loop (append (cdr ef) rem) mmap m1 t1 menv acc)
-                 (xae-mac-exp-top-loop (cons ef rem) mmap m1 t1 menv acc))))
+                 (xae-mac-exp-top-loop (append (cdr ef) rem) mmap m1 t1 menv acc own cmap)
+                 (xae-mac-exp-top-loop (cons ef rem) mmap m1 t1 menv acc own cmap))))
             ((and (equal hn "progn") (xae-proper-list-p f))
-             (xae-mac-exp-top-loop (append (cdr f) rem) mmap mid tot menv acc))
+             (xae-mac-exp-top-loop (append (cdr f) rem) mmap mid tot menv acc own cmap))
             ((and (or (equal hn "impl") (equal hn "trait")) (xae-proper-list-p f) (pairp (cdr f))
                   (xae-mac-uses-any (list f) mmap))
-             (bind (ms m1 t1) (xae-mac-exp-impl-members (cddr f) mmap mid tot menv nil)
-               (xae-mac-exp-top-loop rem mmap m1 t1 menv (cons (cons (car f) (cons (cadr f) ms)) acc))))
+             (bind (ms m1 t1) (xae-mac-exp-impl-members (cddr f) mmap mid tot menv nil own cmap)
+               (xae-mac-exp-top-loop rem mmap m1 t1 menv (cons (cons (car f) (cons (cadr f) ms)) acc) own cmap)))
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
                  (equal hn "trait") (equal hn "impl"))
-             (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc)))
+             (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap))
             ((not (xae-mac-uses-any (list f) mmap))
-             (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc)))
+             (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap))
             ((and (equal hn "__xa_mod_top") (fx= (xae-proper-list-len-loop f 0) 3))
-             (let ((own (cadr f))
+             (let ((own2 (cadr f))
                    (inn (nth 2 f)))
-               (bind (eout m1 t1) (xae-mac-exp-top-loop (list inn) mmap mid tot menv nil)
-                 (xae-mac-exp-top-loop rem mmap m1 t1 menv (xae-mac-wrap-mtop-onto own eout acc)))))
+               (bind (eout m1 t1) (xae-mac-exp-top-loop (list inn) mmap mid tot menv nil own2 cmap)
+                 (xae-mac-exp-top-loop rem mmap m1 t1 menv (xae-mac-wrap-mtop-onto own2 eout acc) own cmap))))
             ((and (or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
                   (fx= (xae-proper-list-len-loop f 0) 5))
-             (let ((lex (xae-mac-bind-ps (nth 2 f) (map))))
+             (let ((lex (xae-mac-bind-ps (nth 2 f) (xae-mres-ctx own cmap))))
                (bind (e1 m1 t1) (xae-mac-exp-expr (nth 3 f) mmap lex 0 mid tot menv)
                  (bind (e2 m2 t2) (xae-mac-exp-expr (nth 4 f) mmap lex 0 m1 t1 menv)
                    (xae-mac-exp-top-loop rem mmap m2 t2 menv
-                     (cons (list (car f) (cadr f) (nth 2 f) e1 e2) acc))))))
+                     (cons (list (car f) (cadr f) (nth 2 f) e1 e2) acc) own cmap)))))
             ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                   (pairp (cdr f)) (pairp (cddr f)) (pairp (cdr (cddr f))))
              (let* ((ps (nth 2 f))
-                    (lex (xae-mac-bind-ps ps (map)))
+                    (lex (xae-mac-bind-ps ps (xae-mres-ctx (xae-mres-def-mod own (cadr f)) cmap)))
                     (after (cdr (cddr f)))
                     (has-ret (and (pairp after) (symbolp (car after)) (equal (string-downcase (str (car after))) "->") (pairp (cdr after)) (pairp (cddr after))))
                     (after1 (if has-ret (cddr after) after))
@@ -1695,11 +1700,11 @@
                      (let* ((wcap (if has-cap (cons (car after1) nb) nb))
                             (wret (if has-ret (cons (car after) (cons nret wcap)) wcap))
                             (nf (cons (car f) (cons (cadr f) (cons nps wret)))))
-                       (xae-mac-exp-top-loop rem mmap m2 t2 menv (cons nf acc))))))))
+                       (xae-mac-exp-top-loop rem mmap m2 t2 menv (cons nf acc) own cmap)))))))
             (t
-             (bind (ef m1 t1) (xae-mac-exp-expr f mmap (map) 0 mid tot menv)
-               (xae-mac-exp-top-loop rem mmap m1 t1 menv (cons ef acc))))))
-        (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc))))))
+             (bind (ef m1 t1) (xae-mac-exp-expr f mmap (xae-mres-ctx own cmap) 0 mid tot menv)
+               (xae-mac-exp-top-loop rem mmap m1 t1 menv (cons ef acc) own cmap)))))
+        (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc) own cmap)))))
 
 ;; Checks whether a def/defun carries a capability annotation so impure helpers are excluded from the macro env.
 (def xae-mac-def-has-cap-p (f)
@@ -1822,7 +1827,8 @@
          (bind (menv mmap ac2) (xae-mac-prep-wave forms blocked menv1 (map) privmap hasauth authcounts)
            (if (fx= (len mmap) 0)
              (xae-raise "Macro dependency cycle: no defmacro can expand without another active defmacro")
-             (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil)
+             (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil
+                                       nil (xae-mres-cands forms))
                (xae-mac-run-waves-acc nforms nid (fx+ pass-num 1) seen2 unqual privmap hasauth ac2)))))))))
 
 ;; Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through

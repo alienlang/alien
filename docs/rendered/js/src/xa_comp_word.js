@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -77,6 +77,10 @@ function xaWordBuiltinInfo(name) {
     return [4n, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-open")) {
     return [4n, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
+  } else if (al_equal(name, "f64->bits")) {
+    return [1n, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
+  } else if (al_equal(name, "bits->f64")) {
+    return [1n, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
   } else {
     return null;
   }
@@ -140,7 +144,8 @@ function xaWordAead4P(hn) {
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
  * f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
- * XXH64 low word, an int for XXH64.
+ * XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
+ * f64 (`bits->f64`).
  */
 function xaWordRetType(hn, argc) {
   if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
@@ -162,6 +167,10 @@ function xaWordRetType(hn, argc) {
   } else if ((al_equal(argc, 4n) &&
     al_truthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
     return "str";
+  } else if ((al_equal(argc, 1n) && al_equal(hn, "f64->bits"))) {
+    return "int";
+  } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
+    return "f64";
   } else {
     return 0n;
   }
@@ -170,7 +179,8 @@ function xaWordRetType(hn, argc) {
 /**
  * Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
  * offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
- * and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
+ * and AEAD builtins take strings, the range hashes a string, two fixnum bounds and an exact integer seed, and
+ * `bits->f64` an exact integer (`f64->bits` is typed with the other unary f64 builtins in xa_comp_types.aln).
  */
 function xaWordArgType(hn, argc, idx) {
   if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
@@ -199,6 +209,8 @@ function xaWordArgType(hn, argc, idx) {
     }
   } else if ((al_equal(argc, 4n) && al_truthy(xaWordAead4P(hn)))) {
     return "str";
+  } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
+    return "int";
   } else {
     return 0n;
   }
@@ -209,12 +221,17 @@ function xaWordRtF64P(rtn) {
   return xaStrIn(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at");
 }
 
+/** Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64). */
+function xaWordRtBitsP(rtn) {
+  return xaStrIn(rtn, "rt_b_f64_to_bits", "rt_b_bits_to_f64");
+}
+
 /**
  * Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
- * (XXH32 and the XXH64 low word always return a fixnum or raise).
+ * (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
  */
 function xaWordRtKind(rtn) {
-  if (al_truthy(xaWordRtF64P(rtn))) {
+  if ((al_truthy(xaWordRtF64P(rtn)) || al_equal(rtn, "rt_b_bits_to_f64"))) {
     return "f64";
   } else if (al_equal(rtn, "rt_b_f64_vec_make")) {
     return "f64-vec";
@@ -310,22 +327,25 @@ function xaWordRtArity2P(rtn) {
 }
 
 /**
- * Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
- * FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
- * and the AEAD hardware leaf entrypoints.
+ * Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
+ * casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
+ * `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
  */
 function xaWordRtArity1P(rtn) {
-  return xaStrIn(
-    rtn,
-    "rt_b_bytes_ascii_upcase",
-    "rt_b_bytes_ascii_downcase",
-    "rt_w1d_strbuf_writable",
-    "rt_w1d_vec_writable",
-    "rt_w1d_in_nursery",
-    "rt_aead_hw_probe",
-    "rt_aead_aes128_ecb_hw",
-    "rt_aead_aes128_gcm_hw",
-    "rt_aead_chacha20_avx2"
+  return al_or(
+    xaWordRtBitsP(rtn),
+    () => xaStrIn(
+      rtn,
+      "rt_b_bytes_ascii_upcase",
+      "rt_b_bytes_ascii_downcase",
+      "rt_w1d_strbuf_writable",
+      "rt_w1d_vec_writable",
+      "rt_w1d_in_nursery",
+      "rt_aead_hw_probe",
+      "rt_aead_aes128_ecb_hw",
+      "rt_aead_aes128_gcm_hw",
+      "rt_aead_chacha20_avx2"
+    )
   );
 }
 
@@ -349,18 +369,20 @@ function xaWordAbiArityOkP(rtn, n) {
 }
 
 /**
- * Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4 and the float
- * appends arity 2; raises on any mismatch.
+ * Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
+ * appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
  */
 function xaWordAbiSelftest() {
   if ((al_truthy(xaWordAbiArityOkP("rt_b_bytes_xxh32", 4n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_xxh64", 4n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_xxh64_low", 4n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2n)) &&
-    al_truthy(xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2n)))) {
+    al_truthy(xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_f64_to_bits", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bits_to_f64", 1n)))) {
     return true;
   } else {
-    throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2)");
+    throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
   }
 }
 
@@ -1030,5 +1052,131 @@ function xaAirH2lWordEmitF64(cname, args, origArgs, ak1, ak2, kmap, valtbl, bloc
   const fvr = xaAirH2lFreshVal(st9);
   const st10 = xaAirH2lOpenBlk(jblk, [[head(fvr), "f64", null]], null, tail(fvr));
   return tail(xaAirH2lBoxF64To(head(fvr), dst, facts, attrs, st10));
+}
+
+/**
+ * Selects the `rt_b_f64_to_bits` sites lowered inline (one tagged argument and a destination). The H-to-L
+ * box-elision scan applies the same test, since such a site reads its operand from `f64-unbox-map` when the
+ * producer's box was elided.
+ */
+function xaAirH2lWordF2bP(cname, args, valtbl, dst) {
+  return (
+    al_equal(cname, "rt_b_f64_to_bits") &&
+    (
+      al_bool((xaListLen(args) === 2n)) &&
+      (al_bool((!(dst === null))) && al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))
+    )
+  );
+}
+
+/**
+ * Lowers `(f64->bits x)` inline: the unboxed f64 (an elided box's value, a proven f64's payload or a checked box),
+ * its raw bits by `l.bitcast`, tagged in place when the top four bits are clear. Anything but an f64 (the runtime
+ * raises) and a pattern from 2^60 up (the runtime returns the exact BigInt) join from a cold `rt_b_f64_to_bits`
+ * call, which re-boxes an elided operand.
+ */
+function xaAirH2lWordEmitF2b(xOp, kf, dst, st) {
+  const uv = xaAirH2lLookupUnboxedF64(xOp, st);
+  const src = xaAirH2lStSrc(st);
+  const brs = xaAirH2lFreshBlk(st);
+  const sblk = head(brs);
+  const brj = xaAirH2lFreshBlk(tail(brs));
+  const jblk = head(brj);
+  const fr = xaAirH2lUnboxF64Chk(xOp, kf, sblk, src, tail(brj));
+  const br = xaAirH2lEmitFresh("i64", "l.bitcast", [[sym("imm-type"), "i64"], [sym("var"), head(fr)]], tail(fr));
+  const st1 = xaAirH2lWordFixCheck("u64", head(br), null, sblk, src, tail(br));
+  const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(br)], [sym("imm-i"), 3n]], st1);
+  const fwr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+  const st2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr)], src), tail(fwr));
+  const st3 = xaAirH2lOpenBlk(sblk, null, ["cold"], st2);
+  const ar = (
+    (uv === null)
+      ? cons(xOp, st3)
+      : (() => {
+        const bx = xaAirH2lBoxF64To(uv, null, null, null, st3);
+        return cons([sym("var"), head(bx)], tail(bx));
+      })()
+  );
+  const cr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64_to_bits"], head(ar)], tail(ar));
+  const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cr)], src), tail(cr));
+  return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st4);
+}
+
+/**
+ * Selects the `rt_b_bits_to_f64` sites lowered inline (one tagged argument). The H-to-L box-elision scan uses the
+ * same test, since every such site joins an unboxed f64 under its (elidable) box.
+ */
+function xaAirH2lWordB2fP(cname, args, valtbl) {
+  return (
+    al_equal(cname, "rt_b_bits_to_f64") &&
+    (al_bool((xaListLen(args) === 2n)) && al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))
+  );
+}
+
+/**
+ * The BigInt half of the inline `bits->f64`, from its own block: a two-limb BigInt with a non-negative sign (the
+ * canonical form of every pattern from 2^60 up) is the pattern itself, one 64-bit load of its limbs; any other value
+ * branches to `sblk`. Returns `(f64-var . state)`.
+ */
+function xaAirH2lWordB2fBig(xOp, w, sblk, src, st) {
+  const tg = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7n]], st);
+  const st1 = xaAirH2lWordGuard("l.eq", [[sym("var"), head(tg)], [sym("imm-i"), 6n]], sblk, src, tail(tg));
+  const nl = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 10n]], st1);
+  const st2 = xaAirH2lWordGuard("l.eq", [[sym("var"), head(nl)], [sym("imm-i"), 2n]], sblk, src, tail(nl));
+  const sg = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 2n]], st2);
+  const sh = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(sg)], [sym("imm-i"), 63n]], tail(sg));
+  const st3 = xaAirH2lWordGuard("l.eq", [[sym("var"), head(sh)], [sym("imm-i"), 0n]], sblk, src, tail(sh));
+  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 18n]], st3);
+  return xaAirH2lEmitFresh("f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("var"), head(lr)]], tail(lr));
+}
+
+/**
+ * Lowers `(bits->f64 u)` inline: a non-negative fixnum (one test of its tag and sign bits; the sign alone when `kf`
+ * proves a fixnum) untags to the pattern, a canonical BigInt (xa-air-h2l-word-b2f-big) loads it, and either bitcasts
+ * to the unboxed f64 its box wraps (elided for an f64 consumer). A negative, oversized or non-integer value joins from
+ * the cold `rt_b_bits_to_f64` call, which owns the exact range check and the errors.
+ */
+function xaAirH2lWordEmitB2f(xOp, kf, dst, facts, attrs, st) {
+  const src = xaAirH2lStSrc(st);
+  const brs = xaAirH2lFreshBlk(st);
+  const sblk = head(brs);
+  const brb = (al_truthy(kf) ? cons(sblk, tail(brs)) : xaAirH2lFreshBlk(tail(brs)));
+  const bblk = head(brb);
+  const brj = xaAirH2lFreshBlk(tail(brb));
+  const jblk = head(brj);
+  const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], tail(brj));
+  const sg = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(wr)], [sym("imm-i"), 63n]], tail(wr));
+  const tr = (
+    al_truthy(kf)
+      ? cons(head(sg), tail(sg))
+      : (() => {
+        const tg = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(sg));
+        return xaAirH2lEmitFresh("i64", "l.or", [[sym("var"), head(tg)], [sym("var"), head(sg)]], tail(tg));
+      })()
+  );
+  const st1 = xaAirH2lWordGuard("l.eq", [[sym("var"), head(tr)], [sym("imm-i"), 0n]], bblk, src, tail(tr));
+  const rr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3n]], st1);
+  const fr = xaAirH2lEmitFresh("f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("var"), head(rr)]], tail(rr));
+  const st2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fr)], src), tail(fr));
+  const st3 = (
+    al_truthy(kf)
+      ? st2
+      : (() => {
+        const gr = xaAirH2lWordB2fBig(xOp, head(wr), sblk, src, xaAirH2lOpenBlk(bblk, null, null, st2));
+        return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(gr)], src), tail(gr));
+      })()
+  );
+  const st4 = xaAirH2lOpenBlk(sblk, null, ["cold"], st3);
+  const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_b_bits_to_f64"], xOp], st4);
+  const uvr = xaAirH2lEmitFresh(
+    "f64",
+    "call.rt",
+    [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(svr)]],
+    tail(svr)
+  );
+  const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(uvr)], src), tail(uvr));
+  const fvr = xaAirH2lFreshVal(st5);
+  const st6 = xaAirH2lOpenBlk(jblk, [[head(fvr), "f64", null]], null, tail(fvr));
+  return tail(xaAirH2lBoxF64To(head(fvr), dst, facts, attrs, st6));
 }
 

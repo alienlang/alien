@@ -144,6 +144,7 @@
 (def xa-air-rt-w1n-data ()
   (list
     '(data "rt_d_msg_f64_int" "string" "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n")
+    '(data "rt_d_msg_bits_f64" "string" "bits->f64 expects an integer from 0 to 18446744073709551615\n")
     '(data "rt_d_nan" "string" "nan")
     '(data "rt_d_inf" "string" "inf")
     '(data "rt_d_neg_inf" "string" "-inf")
@@ -1747,10 +1748,67 @@
             (let ((v i64 (load i64 (i64->ptr (- ws 5)) (+ 8 (* i 8)))))
               (tailcall "rt_i64_to_val" v))))))))
 
+;; Wave 1 IEEE-754 bit casts, both pure: `f64->bits` returns the unsigned 64-bit pattern of an f64 exactly (a fixnum
+;; below 2^60, else a two-limb BigInt) and `bits->f64` takes any exact integer in [0, 2^64 - 1] back to the f64 with that
+;; pattern, so every pattern (signed zeros, subnormals, infinities, NaN payloads) round-trips bit for bit.
+(def- xa-air-rt-w1n-bits-routines ()
+  '(
+    ;; f64->bits: anything but an f64 raises "expected an f64 value, got <type>".
+    (routine "rt_b_f64_to_bits" ((x val)) -> (val)
+      (attrs noguard)
+      (let ((w i64 (val->i64 x)))
+        (if (!= (and w 7) 5)
+          (progn (call-void "rt_err_not_f64" w) (ret (nil))))
+        (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216)
+          (progn (call-void "rt_err_not_f64" w) (ret (nil))))
+        (let ((u i64 (load i64 (i64->ptr (- w 5)) 8)))
+          (if (== (shr u 60) 0) (ret (fix-word (shl u 3))))
+          (tailcall "rt_w1d_alloc_big2" 1 u))))
+
+    ;; bits->f64: a non-negative fixnum is the pattern itself and a BigInt goes to rt_w1n_bits_f64_big; a negative
+    ;; fixnum raises the range error and any other value "Expected integer".
+    (routine "rt_b_bits_to_f64" ((x val)) -> (val)
+      (attrs noguard)
+      (let* ((w i64 (val->i64 x))
+             (tg i64 (and w 7)))
+        (if (== tg 0)
+          (progn
+            (if (< w 0) (tailcall "rt_w1n_err_bits_f64"))
+            (tailcall "rt_f64_box" (bits->f64 (sar w 3)))))
+        (if (== tg 6) (tailcall "rt_w1n_bits_f64_big" x))
+        (call-void "rt_err_not_num")
+        (ret (nil))))
+
+    ;; The BigInt half of bits->f64: zero limbs above the top one are ignored; a negative value or one wider than 64
+    ;; bits raises the range error.
+    (routine "rt_w1n_bits_f64_big" ((x val)) -> (val)
+      (attrs noguard)
+      (let* ((obj i64 (- (val->i64 x) 6))
+             (sign i64 (load i64 (i64->ptr obj) 8))
+             (nl i64 (load i64 (i64->ptr obj) 16))
+             (lp ptr (i64->ptr (+ obj 24))))
+        (while (> nl 0)
+          (if (!= (zext i64 (load i32 lp (* (- nl 1) 4))) 0)
+            (break)
+            (set! nl (- nl 1))))
+        (if (> nl 2) (tailcall "rt_w1n_err_bits_f64"))
+        (if (< sign 0)
+          (if (> nl 0) (tailcall "rt_w1n_err_bits_f64")))
+        (let* ((lo i64 (if (>= nl 1) (zext i64 (load i32 lp 0)) 0))
+               (hi i64 (if (>= nl 2) (zext i64 (load i32 lp 4)) 0)))
+          (tailcall "rt_f64_box" (bits->f64 (or lo (shl hi 32)))))))
+
+    ;; Range error of bits->f64 (below 0 or from 2^64 up).
+    (routine "rt_w1n_err_bits_f64" () -> (val)
+      (attrs noguard noreturn)
+      (call-void "rt_fatal_str" (data "rt_d_msg_bits_f64"))
+      (ret (nil)))))
+
 ;; Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
-;; the Eisel-Lemire and exact decimal parsers and raw struct field accessors, in their canonical runtime order.
+;; the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
+;; canonical runtime order.
 (def- xa-air-rt-w1n-flt-routines ()
-  (->> (xa-air-rt-w1n-flt-part-10)
+  (->> (xa-append-fast (xa-air-rt-w1n-flt-part-10) (xa-air-rt-w1n-bits-routines))
     (xa-append-fast (xa-air-rt-w1n-flt-part-9))
     (xa-append-fast (xa-air-rt-w1n-flt-part-8))
     (xa-append-fast (xa-air-rt-w1n-flt-part-7))

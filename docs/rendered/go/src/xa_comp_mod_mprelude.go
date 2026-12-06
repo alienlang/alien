@@ -762,7 +762,20 @@ func xaXaoRunBaseWaves(forms any, baseMset any, startId any, passNum any, allowP
 			hasauth := nth(2, pmInfo)
 			authcounts := func() any { if alTruthy(hasauth) { return nth(3, pmInfo) }; return nil }()
 			preMset := func() any { if alTruthy(allowPre) { return xaXaoBeforeSepMacs(forms, nil) }; return nil }()
-			crMacs := xaUmacCompileReady(ready, 0, nil, nil, nil, nil, privmap, hasauth, authcounts, preMset, nil)
+			crMacs := xaUmacCompileReady(
+				ready,
+				0,
+				nil,
+				nil,
+				nil,
+				nil,
+				privmap,
+				hasauth,
+				authcounts,
+				preMset,
+				nil,
+				xaUmacMresTable(forms, ready, preMset),
+			)
 			macFns := alHead(crMacs)
 			forms2 := func() any { if alTruthy(hasauth) { return xaModUpdatePrivmeta(forms, alTail(crMacs), nil) }; return forms }()
 			walker := xaStdParseLisp(xaUmacWalkerSrc())

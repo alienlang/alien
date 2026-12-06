@@ -665,7 +665,9 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["bytes_chacha20_poly1305_seal", 4],
         vec!["bytes_chacha20_poly1305_open", 4],
         vec!["strbuf_push_f64", 2],
-        vec!["strbuf_push_f32", 2]
+        vec!["strbuf_push_f32", 2],
+        vec!["f64_to_bits", 1],
+        vec!["bits_to_f64", 1]
     ], m3);
     m4
 }

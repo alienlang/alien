@@ -642,61 +642,20 @@ def xaire_f64_ldexp(x: float, k: int) -> float:
     else:
         return xaire_f64_ldexp(al_div(float(x), float(f64(2))), (k + 1))
 
-# Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
+# Decodes a raw 64-bit IEEE-754 bit pattern (wrapped to [0, 2^64 - 1]) into the f64 with exactly those bits, NaN
+# payloads included, as AIR-L `l.bitcast` does on hardware.
 def xaire_bits_to_f64(u64: Any) -> float:
-    u = xaire_uwrap(u64, 64)
-    sign = al_div(u, xaire_i64_half())
-    rem1 = (u % xaire_i64_half())
-    p52 = 4503599627370496
-    exp = al_div(rem1, p52)
-    frac = (rem1 % p52)
-    mag = ((xaire_f64_inf() if al_num_eq(frac, 0) else xaire_f64_nan()) if al_num_eq(exp, 2047) else ((f64(0) if al_num_eq(frac, 0) else xaire_f64_ldexp(f64(frac), -1074)) if al_num_eq(exp, 0) else xaire_f64_ldexp(f64((p52 + frac)), (exp - 1075))))
-    if al_truthy(xaire_f64_nan_p(mag)):
-        return mag
-    elif al_num_eq(sign, 1):
-        return (mag * f64(-1))
-    else:
-        return mag
+    return bits_to_f64(xaire_uwrap(u64, 64))
 
-# Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
-def xaire_f64_scale_step(ax: float, e: int, lo: float, hi: float) -> tuple[float, int]:
-    if (ax < lo):
-        return xaire_f64_scale_step((ax * f64(2)), (e - 1), lo, hi)
-    elif (not (ax < hi)):
-        return xaire_f64_scale_step(al_div(float(ax), float(f64(2))), (e + 1), lo, hi)
-    else:
-        return cons(ax, e)
+# Returns its argument with no static type, so the bit pattern below stays untyped like the field arithmetic its
+# callers do on it (each extracts fixnum-sized fields from the 64-bit word).
+# local
+def xaire_untyped(v):
+    return v
 
-# Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
+# Encodes an f64 into its exact unsigned 64-bit IEEE-754 bit pattern (signed zeros and NaN payloads included).
 def xaire_f64_to_bits(x: float):
-    if al_truthy(xaire_f64_nan_p(x)):
-        return 9221120237041090560
-    elif al_num_eq(x, xaire_f64_inf()):
-        return 9218868437227405312
-    elif al_num_eq(x, xaire_f64_ninf()):
-        return 18442240474082181120
-    elif al_num_eq(x, f64(0)):
-        if al_truthy(xaire_f64_neg_zero_p(x)):
-            return xaire_i64_half()
-        else:
-            return 0
-    else:
-        sign = (1 if (x < f64(0)) else 0)
-        ax = ((x * f64(-1)) if al_num_eq(sign, 1) else x)
-        p52 = 4503599627370496
-        min_norm = xaire_f64_ldexp(f64(1), -1022)
-        sign_bit = (sign * xaire_i64_half())
-        if (ax < min_norm):
-            frac = f64_to_int(xaire_f64_ldexp(ax, 1074))
-            return (sign_bit + frac)
-        else:
-            lo = f64(p52)
-            hi = f64((p52 * 2))
-            sc = xaire_f64_scale_step(ax, 1075, lo, hi)
-            mant = f64_to_int(head(sc))
-            exp = tail(sc)
-            frac = (mant - p52)
-            return (sign_bit + ((exp * p52) + frac))
+    return xaire_untyped(f64_to_bits(x))
 
 # Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.
 def xaire_bits32_to_f64(u32: Any) -> float:

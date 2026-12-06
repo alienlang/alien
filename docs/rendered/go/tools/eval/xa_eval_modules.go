@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -81,6 +81,28 @@ func alAt(v any, i int64) any {
 	default:
 		return nil
 	}
+}
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
 }
 func alLen(v any) int64 {
 	switch x := v.(type) {
@@ -3044,6 +3066,644 @@ func xaeModEnforcePrivsLoop(forms []any, privmap XaeStrMap, hasauth bool, authco
 		} else {
 			_ok := xaeModChkPrivStk([]any{f}, privmap, nil)
 			return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, authcounts, alCons(f, acc))
+		}
+	}
+}
+
+// True for an XAO prelude-mangled name `__xam_p<digit>...` (xa-mod-xam-mangled-p).
+func xaeMresXamMangledP(nm any) any {
+	return alAnd(
+		(alLen(nm) >= 8),
+		func() any {
+			return alAnd(
+				alEqual(alSub(nm, 0, 7), "__xam_p"),
+				func() any {
+					return func() any {
+						c := alAt(nm, 7)
+						return ((c >= 48) && (c <= 57))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// `(module . member)` of a lowercase `<mod>/<name>` definition name; nil for an unqualified name, a name with an empty
+// part or an XAO prelude mangling.
+func xaeMresSplit(nm any) any {
+	sl := xaeModLastSlash(nm, 0, -1)
+	if ((sl < 1) || (alWrap((sl + 1)) == alLen(nm)) || alTruthy(xaeMresXamMangledP(nm))) {
+		return nil
+	} else {
+		return alCons(alSub(nm, 0, sl), alSub(nm, alWrap((sl + 1)), alLen(nm)))
+	}
+}
+
+// Member part of a lowercase, possibly `<mod>/`-qualified, name.
+func xaeMresMember(nm any) any {
+	sl := xaeModLastSlash(nm, 0, -1)
+	if (sl < 0) {
+		return nm
+	} else {
+		return alSub(nm, alWrap((sl + 1)), alLen(nm))
+	}
+}
+
+// Name symbol of a struct or variant field spec (a bare symbol or `(name type ...)`).
+func xaeMresFieldSym(spec any) any {
+	if pairp(spec) {
+		return alHead(spec)
+	} else {
+		return spec
+	}
+}
+
+// The accessor and updater names `<s>-<field>` and `<s>-with-<field>` of a struct's fields, onto `acc`.
+func xaeMresFieldNames(s any, fields any, acc any) any {
+	if (!pairp(fields)) {
+		return acc
+	} else {
+		fs := xaeMresFieldSym(alHead(fields))
+		return xaeMresFieldNames(
+			s,
+			alTail(fields),
+			func() any {
+				if (symbolp(fs) && (!(fs == nil))) {
+					fnm := stringDowncase(alStr(fs))
+					return alCons(alCat(s, "-", fnm), alCons(alCat(s, "-with-", fnm), acc))
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// The accessor names `<v>-<field>` of a data variant's fields, onto `acc`.
+func xaeMresVfieldNames(v any, fields any, acc any) any {
+	if (!pairp(fields)) {
+		return acc
+	} else {
+		fs := xaeMresFieldSym(alHead(fields))
+		return xaeMresVfieldNames(
+			v,
+			alTail(fields),
+			func() any { if (symbolp(fs) && (!(fs == nil))) { return alCons(alCat(v, "-", stringDowncase(alStr(fs))), acc) }; return acc }(),
+		)
+	}
+}
+
+// The constructor, predicate and accessor names of data variants, onto `acc`.
+func xaeMresVariantNames(vars any, acc any) any {
+	if (!pairp(vars)) {
+		return acc
+	} else {
+		v := alHead(vars)
+		vs := func() any { if pairp(v) { return alHead(v) }; return v }()
+		vn := func() any { if (symbolp(vs) && (!(vs == nil))) { return xaeMresMember(stringDowncase(alStr(vs))) }; return nil }()
+		return xaeMresVariantNames(
+			alTail(vars),
+			func() any {
+				if (vn == nil) {
+					return acc
+				} else if pairp(v) {
+					return xaeMresVfieldNames(vn, alTail(v), alCons(vn, alCons(alCat(vn, "-p"), acc)))
+				} else {
+					return alCons(vn, alCons(alCat(vn, "-p"), acc))
+				}
+			}(),
+		)
+	}
+}
+
+// The function names a module definition form with head `hn` and member name `nm` binds: the name of a definition,
+// or the helpers a struct/defstruct or data declaration generates.
+func xaeMresFormNames(hn any, f any, nm any) any {
+	if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
+		return xaeMresFieldNames(nm, alTail(alTail(f)), []any{alCat("make-", nm), alCat(nm, "-p")})
+	} else if alEqual(hn, "data") {
+		return xaeMresVariantNames(alTail(alTail(f)), []any{alCat(nm, "-p")})
+	} else {
+		return []any{nm}
+	}
+}
+
+// Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+func xaeMresPutAll(names any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else if (((alLen(alHead(names)) >= 8) && alEqual(alSub(alHead(names), 0, 8), "__xa_mh_")) ||
+		(stringFind(alHead(names), "\n", 0) >= 0)) {
+		return xaeMresPutAll(alTail(names), acc)
+	} else {
+		return xaeMresPutAll(alTail(names), alPut(acc, alHead(names), true))
+	}
+}
+
+// Index the module function names of the top-level forms: each module maps to the names its own `<mod>/<name>`
+// definitions and struct/data declarations bind. Macro output in a `__xa_mod_top` wrapper defines global names and
+// belongs to no module (xa-mres-index).
+func xaeMresIndex(stk any, mods any) any {
+	if (stk == nil) {
+		return mods
+	} else {
+		f := alHead(stk)
+		rem := alTail(stk)
+		hn := func() any { if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)) && pairp(alTail(f))) { return stringDowncase(alStr(alHead(f))) }; return "" }()
+		decl := (alEqual(hn, "def") ||
+			alEqual(hn, "defun") ||
+			alEqual(hn, "def-") ||
+			alEqual(hn, "defun-local") ||
+			alEqual(hn, "struct") ||
+			alEqual(hn, "defstruct") ||
+			alEqual(hn, "data"))
+		hd := func() any { if alTruthy(decl) { return xaeDefHdrName(alHead(alTail(f))) }; return nil }()
+		sp := func() any { if (symbolp(hd) && (!(hd == nil))) { return xaeMresSplit(stringDowncase(alStr(hd))) }; return nil }()
+		if (alEqual(hn, "progn") && alTruthy(xaeProperListP(f))) {
+			return xaeMresIndex(xaeMacPushAny(alTail(f), rem), mods)
+		} else if (sp == nil) {
+			return xaeMresIndex(rem, mods)
+		} else {
+			m := alHead(sp)
+			return xaeMresIndex(
+				rem,
+				alPut(mods, m, xaeMresPutAll(xaeMresFormNames(hn, f, alTail(sp)), alMapGetOr(mods, m, map[any]any{}))),
+			)
+		}
+	}
+}
+
+// The candidate map of the program `forms` one macro wave expands: each module with at least one function name -> that
+// name set (xae-mres-index).
+func xaeMresCands(forms any) any {
+	return xaeMresIndex(forms, map[any]any{})
+}
+
+// Module context of a definition the top-level expander walks: `own` inside a module's top-level form, else the module
+// prefix of the definition's name; nil for a macro-time helper copy or an expander-internal name (__xam_def_ctx).
+func xaeMresDefMod(own any, hdr any) any {
+	if (!(own == nil)) {
+		return own
+	} else {
+		s := func() any { if pairp(hdr) { return alHead(hdr) }; return hdr }()
+		if ((s == nil) || (!symbolp(s))) {
+			return nil
+		} else {
+			nm := stringDowncase(alStr(s))
+			n := alLen(nm)
+			i := xaeModLastSlash(nm, 0, -1)
+			mb := func() any { if (i > 0) { return alSub(nm, alWrap((i + 1)), n) }; return "" }()
+			if ((i <= 0) ||
+				(alWrap((i + 1)) >= n) ||
+				((n >= 6) && alEqual(alSub(nm, 0, 6), "__xam_")) ||
+				((alLen(mb) >= 8) && alEqual(alSub(mb, 0, 8), "__xa_mh_"))) {
+				return nil
+			} else {
+				return alSub(nm, 0, i)
+			}
+		}
+	}
+}
+
+// Lexical seed of a top-level form expanded in module `m`: a map whose key 0 carries `(m . candidates)` when `m` has
+// resolvable names in `cmap` (the shadowing checks only read string keys), else an empty map.
+func xaeMresCtx(m any, cmap any) any {
+	if (stringp(m) && alHas(cmap, m)) {
+		return alPut(map[any]any{}, 0, alCons(m, alGet(cmap, m)))
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Output `ex` of the macro `mrec` expanded in lexical scope `lex`, resolved when the macro belongs to the module the
+// expansion site is in (__xam_mres_out).
+func xaeMresOut(ex any, mrec any, lex any) any {
+	ctx := alMapGetOr(lex, 0, nil)
+	if (pairp(ctx) && alEqual(alHead(ctx), alVecGetOr(mrec, 6, nil))) {
+		return xaeMresRun([]any{[]any{0, ex, lex}}, nil, alHead(ctx), alTail(ctx))
+	} else {
+		return ex
+	}
+}
+
+// A free name naming a candidate of module `m` that scope `sc` does not bind becomes `m/<name>`.
+func xaeMresSym(s any, sc any, m any, cands any) any {
+	if (s == nil) {
+		return s
+	} else {
+		nm := stringDowncase(alStr(s))
+		if ((!(alHas(sc, nm))) && alHas(cands, nm)) {
+			return alSym(alCat(m, "/", nm))
+		} else {
+			return s
+		}
+	}
+}
+
+// Heads of quoted data, declarations and metadata records, kept as written with all their subforms.
+func xaeMresOpqP(hn any) any {
+	return (alEqual(hn, "quote") ||
+		alEqual(hn, "__xa_vec_lit") ||
+		alEqual(hn, "unquote") ||
+		alEqual(hn, "unquote-splicing") ||
+		alEqual(hn, "struct") ||
+		alEqual(hn, "defstruct") ||
+		alEqual(hn, "data") ||
+		alEqual(hn, "type") ||
+		alEqual(hn, "trait") ||
+		alEqual(hn, "impl") ||
+		alEqual(hn, "defmacro") ||
+		alEqual(hn, "module") ||
+		alEqual(hn, "import") ||
+		alEqual(hn, "export") ||
+		alEqual(hn, "export-c") ||
+		alEqual(hn, "extern-c") ||
+		alEqual(hn, "law") ||
+		alEqual(hn, "bidi-law") ||
+		alEqual(hn, "verify-theorem") ||
+		((alLen(hn) > 5) && alEqual(alSub(hn, 0, 5), "__xa_") && (stringFind(hn, "meta", 0) >= 0)))
+}
+
+// Special forms whose head stays as written (a module function may share the name) while every argument resolves.
+func xaeMresSpfP(hn any) any {
+	return (alEqual(hn, "if") ||
+		alEqual(hn, "and") ||
+		alEqual(hn, "or") ||
+		alEqual(hn, "progn") ||
+		alEqual(hn, "values") ||
+		alEqual(hn, "with-arena") ||
+		alEqual(hn, "catch-return") ||
+		alEqual(hn, "return-val") ||
+		alEqual(hn, "future") ||
+		alEqual(hn, "->>") ||
+		alEqual(hn, "__xa_while") ||
+		alEqual(hn, "__xa_setq"))
+}
+
+// Contract clause heads recognized at the start of a definition body.
+func xaeMresCtrP(hn any) any {
+	return (alEqual(hn, "requires") || alEqual(hn, "ensures") || alEqual(hn, "decreases"))
+}
+
+// Capability annotation: a `!name` symbol or a list headed by one (__xam_cap_p).
+func xaeMresCapP(x any) any {
+	s := func() any { if pairp(x) { return alHead(x) }; return x }()
+	return (symbolp(s) && (!(s == nil)) && (alLen(alStr(s)) > 1) && (alAt(alStr(s), 0) == 33))
+}
+
+// Proper-list length, or -1 for an improper list.
+func xaeMresLen(x any) any {
+	return xaeProperListLenLoop(x, 0)
+}
+
+// Reverse the work items of `racc` onto `tl`.
+func xaeMresRevon(racc any, tl any) any {
+	if (racc == nil) {
+		return tl
+	} else {
+		return xaeMresRevon(alTail(racc), alCons(alHead(racc), tl))
+	}
+}
+
+// Push a resolve item for each of the reversed expressions `rxs` onto the work list.
+func xaeMresXr(rxs any, sc any, wk any) any {
+	if (rxs == nil) {
+		return wk
+	} else {
+		return xaeMresXr(alTail(rxs), sc, alCons([]any{0, alHead(rxs), sc}, wk))
+	}
+}
+
+// Work items resolving each expression of the proper list `xs` in order, on top of `wk`.
+func xaeMresXs(xs any, sc any, wk any) any {
+	return xaeMresXr(reverse(xs), sc, wk)
+}
+
+// Pop `n` values into a list ending in `acc`, keeping their push order; returns the new value stack (list . rest).
+func xaeMresPop(n any, vs any, acc any) any {
+	if (n <= 0) {
+		return alCons(acc, vs)
+	} else {
+		return xaeMresPop(alWrap((n - 1)), alTail(vs), alCons(alHead(vs), acc))
+	}
+}
+
+// Work items building a parameter list (reversed in `rps`) whose refinement predicates `(x T pred ...)` resolve in the
+// parameter scope `psc`; every other parameter stays as written.
+func xaeMresPr(rps any, psc any, wk any) any {
+	if (rps == nil) {
+		return wk
+	} else {
+		p := alHead(rps)
+		return xaeMresPr(
+			alTail(rps),
+			psc,
+			func() any { if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return alCons([]any{1, alHead(p)}, alCons([]any{1, alHead(alTail(p))}, alCons([]any{0, nth(2, p), psc}, alCons([]any{1, alTail(alTail(alTail(p)))}, alCons([]any{4}, alCons([]any{4}, alCons([]any{4}, wk))))))) }; return alCons([]any{1, p}, wk) }(),
+		)
+	}
+}
+
+// Work items building one parameter list value (an improper list stays as written).
+func xaeMresPs(ps any, psc any, wk any) any {
+	if (xaeMresLen(ps) < 0) {
+		return alCons([]any{1, ps}, wk)
+	} else {
+		return xaeMresPr(reverse(ps), psc, alCons([]any{2, xaeMresLen(ps), nil}, wk))
+	}
+}
+
+// Work items for a return type: a refinement `(T pred)` resolves `pred` with `result` in scope.
+func xaeMresRt(rt any, psc any, wk any) any {
+	if alTruthy(xaeMacRetRefinementP(rt)) {
+		return alCons([]any{1, alHead(rt)}, alCons([]any{0, alHead(alTail(rt)), alPut(psc, "result", true)}, alCons([]any{2, 2, nil}, wk)))
+	} else {
+		return alCons([]any{1, rt}, wk)
+	}
+}
+
+// Work items for a definition body: leading `requires`/`ensures`/`decreases` clauses followed by more forms keep their
+// head (`result` in scope for `ensures` only), then every remaining form resolves in the parameter scope.
+func xaeMresCb(xs any, psc any, racc any, wk any) any {
+	if (pairp(xs) &&
+		pairp(alTail(xs)) &&
+		pairp(alHead(xs)) &&
+		symbolp(caar(xs)) &&
+		(xaeMresLen(alHead(xs)) >= 1) &&
+		alTruthy(xaeMresCtrP(stringDowncase(alStr(caar(xs)))))) {
+		return xaeMresCb(
+			alTail(xs),
+			psc,
+			alCons([]any{
+				6,
+				alHead(xs),
+				func() any { if alEqual(stringDowncase(alStr(caar(xs))), "ensures") { return alPut(psc, "result", true) }; return psc }(),
+			}, racc),
+			wk,
+		)
+	} else {
+		return xaeMresRevon(racc, xaeMresXs(xs, psc, wk))
+	}
+}
+
+// Work items for a def-family form: its name, a `-> T` return type and capability annotations stay; parameter
+// refinements, a return refinement, contract clauses and the body resolve with the parameters in scope.
+func xaeMresDef(x any, sc any, wk any) any {
+	if (xaeMresLen(x) < 3) {
+		return alCons([]any{1, x}, wk)
+	} else {
+		ps := nth(2, x)
+		psc := xaeMacBindPs(ps, sc)
+		rest := alTail(alTail(alTail(x)))
+		hasr := (pairp(rest) &&
+			symbolp(alHead(rest)) &&
+			alEqual(alStr(alHead(rest)), "->") &&
+			pairp(alTail(rest)) &&
+			pairp(alTail(alTail(rest))))
+		aft := func() any { if alTruthy(hasr) { return alTail(alTail(rest)) }; return rest }()
+		hasc := alAnd(
+			pairp(aft),
+			func() any {
+				return alAnd(xaeMresCapP(alHead(aft)), func() any { return pairp(alTail(aft)) })
+			},
+		)
+		tl := xaeMresCb(
+			func() any { if alTruthy(hasc) { return alTail(aft) }; return aft }(),
+			psc,
+			nil,
+			alCons([]any{2, xaeMresLen(x), nil}, wk),
+		)
+		tl2 := func() any { if alTruthy(hasc) { return alCons([]any{1, alHead(aft)}, tl) }; return tl }()
+		tl3 := func() any { if alTruthy(hasr) { return alCons([]any{1, alHead(rest)}, xaeMresRt(alHead(alTail(rest)), psc, tl2)) }; return tl2 }()
+		return alCons([]any{1, alHead(x)}, alCons([]any{1, alHead(alTail(x))}, xaeMresPs(ps, psc, tl3)))
+	}
+}
+
+// Work items for `(lambda params [-> T] body...)`: the parameters scope the refinements and the body.
+func xaeMresLam(x any, sc any, wk any) any {
+	if (xaeMresLen(x) < 2) {
+		return alCons([]any{1, x}, wk)
+	} else {
+		ps := alHead(alTail(x))
+		psc := xaeMacBindPs(ps, sc)
+		aft := alTail(alTail(x))
+		hasr := (pairp(aft) && symbolp(alHead(aft)) && alEqual(alStr(alHead(aft)), "->") && pairp(alTail(aft)))
+		tl := xaeMresXs(
+			func() any { if alTruthy(hasr) { return alTail(alTail(aft)) }; return aft }(),
+			psc,
+			alCons([]any{2, xaeMresLen(x), nil}, wk),
+		)
+		tl2 := func() any { if alTruthy(hasr) { return alCons([]any{1, alHead(aft)}, alCons([]any{1, alHead(alTail(aft))}, tl)) }; return tl }()
+		return alCons([]any{1, alHead(x)}, xaeMresPs(ps, psc, tl2))
+	}
+}
+
+// Let-binding loop: a `(name init)` binding resolves `init` in the outer scope `osc` (the growing scope `nsc` for
+// `let*`) and binds `name`; any other shape stays and binds its name. Then the body resolves in the scope of every binder.
+func xaeMresBn(bs any, osc any, isstar any, nsc any, racc any, nb any, x any, wk any) any {
+	if (bs == nil) {
+		return xaeMresRevon(
+			racc,
+			alCons([]any{2, nb, nil}, xaeMresXs(alTail(alTail(x)), nsc, alCons([]any{2, xaeMresLen(x), nil}, wk))),
+		)
+	} else {
+		b := alHead(bs)
+		if (pairp(b) && (xaeMresLen(b) == 2)) {
+			return xaeMresBn(
+				alTail(bs),
+				osc,
+				isstar,
+				xaeMacBindOne(alHead(b), nsc),
+				alCons([]any{2, 2, nil}, alCons([]any{0, alHead(alTail(b)), func() any { if alTruthy(isstar) { return nsc }; return osc }()}, alCons([]any{1, alHead(b)}, racc))),
+				alWrap((nb + 1)),
+				x,
+				wk,
+			)
+		} else {
+			return xaeMresBn(
+				alTail(bs),
+				osc,
+				isstar,
+				xaeMacBindOne(b, nsc),
+				alCons([]any{1, b}, racc),
+				alWrap((nb + 1)),
+				x,
+				wk,
+			)
+		}
+	}
+}
+
+// Work items for `let`/`let*`/`par-let` (a malformed form stays as written).
+func xaeMresLet(x any, isstar any, sc any, wk any) any {
+	if ((xaeMresLen(x) < 2) || (xaeMresLen(alHead(alTail(x))) < 0)) {
+		return alCons([]any{1, x}, wk)
+	} else {
+		return xaeMresBn(alHead(alTail(x)), sc, isstar, sc, []any{[]any{1, alHead(x)}}, 0, x, wk)
+	}
+}
+
+// True for a `recv-match` timeout pattern `(:after ms ...)`.
+func xaeMresAftP(pat any) any {
+	return (pairp(pat) &&
+		symbolp(alHead(pat)) &&
+		(!(alHead(pat) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(pat))), ":after") &&
+		pairp(alTail(pat)))
+}
+
+// Work items for one clause (mode 0 `cond`: every element; 1 `case`: keys stay; 2 `match` and 3 `recv-match`: the
+// pattern stays and its names scope the arm, a `(:after ms)` timeout resolves in the outer scope).
+func xaeMresCl(cl any, sc any, mode any, wk any) any {
+	if (xaeMresLen(cl) < 1) {
+		return alCons([]any{1, cl}, wk)
+	} else if (mode == 0) {
+		return alCons([]any{5, cl, sc}, wk)
+	} else if (mode == 1) {
+		return alCons([]any{1, alHead(cl)}, xaeMresXs(alTail(cl), sc, alCons([]any{2, xaeMresLen(cl), nil}, wk)))
+	} else if ((mode == 3) && alTruthy(xaeMresAftP(alHead(cl)))) {
+		return alCons([]any{1, caar(cl)}, alCons([]any{0, alHead(alTail(alHead(cl))), sc}, alCons([]any{1, alTail(alTail(alHead(cl)))}, alCons([]any{4}, alCons([]any{4}, xaeMresXs(alTail(cl), sc, alCons([]any{2, xaeMresLen(cl), nil}, wk)))))))
+	} else {
+		return alCons([]any{1, alHead(cl)}, xaeMresXs(
+			alTail(cl),
+			xaeMacClausePatLex(alHead(cl), sc),
+			alCons([]any{2, xaeMresLen(cl), nil}, wk),
+		))
+	}
+}
+
+// Work items for the clauses (reversed in `rcls`), one value each, on top of `wk`.
+func xaeMresClr(rcls any, sc any, mode any, wk any) any {
+	if (rcls == nil) {
+		return wk
+	} else {
+		return xaeMresClr(alTail(rcls), sc, mode, xaeMresCl(alHead(rcls), sc, mode, wk))
+	}
+}
+
+// Work items resolving a proper list headed by the symbol named `hn`.
+func xaeMresForm(x any, hn any, sc any, wk any) any {
+	if alTruthy(xaeMresOpqP(hn)) {
+		return alCons([]any{1, x}, wk)
+	} else if alEqual(hn, "quasiquote") {
+		if (xaeMresLen(x) == 2) {
+			return alCons([]any{1, alHead(x)}, alCons([]any{3, alHead(alTail(x)), 0, sc}, alCons([]any{2, 2, nil}, wk)))
+		} else {
+			return alCons([]any{1, x}, wk)
+		}
+	} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
+		return xaeMresLet(x, alEqual(hn, "let*"), sc, wk)
+	} else if alEqual(hn, "lambda") {
+		return xaeMresLam(x, sc, wk)
+	} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
+		if (xaeMresLen(x) >= 3) {
+			return alCons([]any{1, alHead(x)}, alCons([]any{1, alHead(alTail(x))}, alCons([]any{0, nth(2, x), sc}, xaeMresXs(
+				alTail(alTail(alTail(x))),
+				xaeMacBindPs(alHead(alTail(x)), sc),
+				alCons([]any{2, xaeMresLen(x), nil}, wk),
+			))))
+		} else {
+			return alCons([]any{1, x}, wk)
+		}
+	} else if (alEqual(hn, "def") ||
+		alEqual(hn, "defun") ||
+		alEqual(hn, "def-") ||
+		alEqual(hn, "defun-local")) {
+		return xaeMresDef(x, sc, wk)
+	} else if alEqual(hn, "cond") {
+		return alCons([]any{1, alHead(x)}, xaeMresClr(reverse(alTail(x)), sc, 0, alCons([]any{2, xaeMresLen(x), nil}, wk)))
+	} else if (alEqual(hn, "case") || alEqual(hn, "match")) {
+		if (xaeMresLen(x) >= 2) {
+			return alCons([]any{1, alHead(x)}, alCons([]any{0, alHead(alTail(x)), sc}, xaeMresClr(
+				reverse(alTail(alTail(x))),
+				sc,
+				func() any { if alEqual(hn, "case") { return 1 }; return 2 }(),
+				alCons([]any{2, xaeMresLen(x), nil}, wk),
+			)))
+		} else {
+			return alCons([]any{1, x}, wk)
+		}
+	} else if alEqual(hn, "recv-match") {
+		return alCons([]any{1, alHead(x)}, xaeMresClr(reverse(alTail(x)), sc, 3, alCons([]any{2, xaeMresLen(x), nil}, wk)))
+	} else if alTruthy(xaeMresSpfP(hn)) {
+		return alCons([]any{6, x, sc}, wk)
+	} else {
+		return alCons([]any{5, x, sc}, wk)
+	}
+}
+
+// Work items resolving one expression `x` in scope `sc`.
+func xaeMresEx(x any, sc any, m any, cands any, wk any) any {
+	if symbolp(x) {
+		return alCons([]any{1, xaeMresSym(x, sc, m, cands)}, wk)
+	} else if ((!pairp(x)) || (xaeMresLen(x) < 0)) {
+		return alCons([]any{1, x}, wk)
+	} else if ((alHead(x) == nil) || (!symbolp(alHead(x)))) {
+		return alCons([]any{5, x, sc}, wk)
+	} else {
+		return xaeMresForm(x, stringDowncase(alStr(alHead(x))), sc, wk)
+	}
+}
+
+// Work items walking quasiquote template `q` at nesting depth `d`: only the expressions of depth-0 unquote holes resolve.
+func xaeMresQq(q any, d any, sc any, wk any) any {
+	if (!pairp(q)) {
+		return alCons([]any{1, q}, wk)
+	} else {
+		hd := alHead(q)
+		hn := func() any { if (symbolp(hd) && (!(hd == nil))) { return stringDowncase(alStr(hd)) }; return "" }()
+		one := (pairp(alTail(q)) && (alTail(alTail(q)) == nil))
+		if (alTruthy(one) && (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing"))) {
+			return alCons([]any{1, hd}, alCons(func() any { if (d == 0) { return []any{0, alHead(alTail(q)), sc} }; return []any{3, alHead(alTail(q)), alWrap((d - 1)), sc} }(), alCons([]any{2, 2, nil}, wk)))
+		} else if (alTruthy(one) && alEqual(hn, "quasiquote")) {
+			return alCons([]any{1, hd}, alCons([]any{3, alHead(alTail(q)), alWrap((d + 1)), sc}, alCons([]any{2, 2, nil}, wk)))
+		} else {
+			return alCons([]any{3, hd, d, sc}, alCons([]any{3, alTail(q), d, sc}, alCons([]any{4}, wk)))
+		}
+	}
+}
+
+// Work-stack resolver (no native recursion over the output): item kinds 0 resolve an expression, 1 push a value,
+// 2 build a list from the top n values, 3 walk a quasiquote template, 4 cons the top two values, 5 resolve every
+// element of a list, 6 keep a list's head and resolve the rest. Returns the last value left.
+func xaeMresRun(wk any, vs any, m any, cands any) any {
+	if (wk == nil) {
+		return alHead(vs)
+	} else {
+		it := alHead(wk)
+		rem := alTail(wk)
+		k := alHead(it)
+		if (k == 0) {
+			return xaeMresRun(xaeMresEx(alHead(alTail(it)), nth(2, it), m, cands, rem), vs, m, cands)
+		} else if (k == 1) {
+			return xaeMresRun(rem, alCons(alHead(alTail(it)), vs), m, cands)
+		} else if (k == 2) {
+			return xaeMresRun(rem, xaeMresPop(alHead(alTail(it)), vs, nth(2, it)), m, cands)
+		} else if (k == 3) {
+			return xaeMresRun(xaeMresQq(alHead(alTail(it)), nth(2, it), nth(3, it), rem), vs, m, cands)
+		} else if (k == 4) {
+			return xaeMresRun(rem, alCons(alCons(alHead(alTail(vs)), alHead(vs)), alTail(alTail(vs))), m, cands)
+		} else if (k == 5) {
+			return xaeMresRun(
+				xaeMresXs(
+					alHead(alTail(it)),
+					nth(2, it),
+					alCons([]any{2, xaeMresLen(alHead(alTail(it))), nil}, rem),
+				),
+				vs,
+				m,
+				cands,
+			)
+		} else {
+			return xaeMresRun(
+				alCons([]any{1, alHead(alHead(alTail(it)))}, xaeMresXs(
+					alTail(alHead(alTail(it))),
+					nth(2, it),
+					alCons([]any{2, xaeMresLen(alHead(alTail(it))), nil}, rem),
+				)),
+				vs,
+				m,
+				cands,
+			)
 		}
 	}
 }

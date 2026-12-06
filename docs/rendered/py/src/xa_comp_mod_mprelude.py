@@ -499,7 +499,8 @@ def xa_xao_run_base_waves(forms, base_mset, start_id, pass_num, allow_pre, left)
                 hasauth,
                 authcounts,
                 pre_mset,
-                None
+                None,
+                xa_umac_mres_table(forms, ready, pre_mset)
             )
             mac_fns = head(cr_macs)
             forms2 = (xa_mod_update_privmeta(forms, tail(cr_macs), None) if al_truthy(hasauth) else forms)

@@ -852,7 +852,7 @@
           ((or (fx< _ab 0) (fx>= _ab 32768))
            (cat "Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " (str _ab)))
           (t
-           (xat-check-cli-rejects-loop cli-bin comp td
+           (or (xat-check-cli-rejects-loop cli-bin comp td
              (list
                (list "p16a_rej_alias" "(def f ((v !vec)) (vec v v))\n" nil (list "Uniqueness error" "aliased/double use") "Phase16A-rej-double-use")
                (list "p16a_rej_uac" "(def f ((v !vec)) (let ((w (put v 0 9))) (at v 0)))\n" nil (list "Uniqueness error" "use after consume") "Phase16A-rej-use-after-consume")
@@ -863,7 +863,45 @@
                (list "p16a_rej_or" "(def f ((v !vec)) (let ((w (or v nil))) (put v 0 999)))\n" nil (list "Uniqueness error") "Phase16A-rej-or-borrow")
                (list "p16a_rej_funcall" "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (let ((s (vec 1 2)) (g mut-u)) (funcall g s)))\n" nil (list "Uniqueness error") "Phase16A-rej-funcall")
                (list "p16a_rej_apply" "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (apply mut-u (list (vec 1 2))))\n" nil (list "Uniqueness error") "Phase16A-rej-apply")
-               (list "p16a_rej_lam" "(def f () (lambda ((v !vec)) (at v 0)))\n" nil (list "not supported in lambda/bind") "Phase16A-rej-lambda-uniq")))))))))
+               (list "p16a_rej_lam" "(def f () (lambda ((v !vec)) (at v 0)))\n" nil (list "not supported in lambda/bind") "Phase16A-rej-lambda-uniq")))
+               (xat-check-p16a-mac cli-bin comp td))))))))
+
+;; Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the exp.flac_frame shape), a loop over
+;; the module's hand-written `-> !i64-vec` helper; resolved at its expansion site, the helper updates in place.
+(def xat-p16a-mac-src ()
+  (string-join
+    (list
+      "(module p16m"
+      "  (export p16m-bench)"
+      "  (def- p16m-bump ((v !i64-vec) (i i64)) -> !i64-vec (put v i (fx+ (at v i) 1)))"
+      "  (def- p16m-arms () -> (list any)"
+      "    (list '((fx>= i n) v) '(t (p16m-loop (p16m-bump v (fxand i 63)) (fx+ i 1) n))))"
+      "  (defmacro p16m-def-loop ()"
+      "    (list 'def- 'p16m-loop '((v !i64-vec) (i i64) (n i64)) '-> '!i64-vec (cons 'cond (p16m-arms))))"
+      "  (p16m-def-loop)"
+      "  (def p16m-bench () -> i64 (i64-vec-sum (p16m-loop (i64-vec-make 64 0) 0 1024))))"
+      "(import p16m :as pm)"
+      "(def p16m-run () -> i64 (pm/p16m-bench))")
+    "\n"))
+
+;; Phase 17A macro check: -O1/-O2 parity of the macro fixture, low ALLOC_BYTES (< 32 KiB over its 1024 in-place
+;; updates) and the static rejection of a macro-generated second use of a consumed unique vector.
+(def xat-check-p16a-mac (cli-bin comp td) (!io !fs !exec)
+  (xat-bind-err (ep gc)
+    (xat-p14-check-parity comp td "p16a_mac" (xat-p16a-mac-src) "p16m-run" "1024" t "Phase16A-macro-uniq")
+    (xat-bind-err (es _g ab out _err)
+      (xat-run-env-stats (xat-path-join td "p16a_mac_o2_elf") (list "--call" "p16m-run") "Phase16A macro FBIP alloc")
+      (if (or (fx< ab 0) (fx>= ab 32768))
+        (cat "Phase16A expected low macro-generated FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " (str ab))
+        (xat-check-cli-rejects-loop cli-bin comp td
+          (list
+            (list "p16a_rej_mac"
+                  (cat "(module p16r (export run)\n"
+                       "  (def- bump ((v !i64-vec) (i i64)) -> !i64-vec (put v i (fx+ (at v i) 1)))\n"
+                       "  (defmacro gen () (list 'def- 'twice '((v !i64-vec)) '-> '!i64-vec '(let ((w (bump v 0))) (bump v 1))))\n"
+                       "  (gen)\n"
+                       "  (def run () -> i64 (i64-vec-ref (twice (i64-vec-make 4 0)) 0)))\n")
+                  nil (list "Uniqueness error" "aliased/double use") "Phase16A-rej-macro-double-use")))))))
 
 ;; Return the Phase 17B `with-arena` fixture (200-iter bump reset, 280-round GC64K evacuation, depth 64/65, catch-return 1709/1710, weak-sym intern).
 (def xat-p16b-pure-src ()
@@ -1877,7 +1915,7 @@
                 (xat-check-p16d cli-bin comp td)
                 (xat-check-p16e cli-bin comp td)))
         (xat-pass t0 "Phase 17"
-          (cat "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+"
+          (cat "!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+"
                "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+"
                "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")))))
 

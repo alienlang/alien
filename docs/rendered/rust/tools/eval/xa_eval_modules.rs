@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2767,6 +2767,725 @@ pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, hasauth: 
         } else {
             let _ok = xae_mod_chk_priv_stk(vec![f], privmap, None);
             xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
+        }
+    }
+}
+
+/// True for an XAO prelude-mangled name `__xam_p<digit>...` (xa-mod-xam-mangled-p).
+pub fn xae_mres_xam_mangled_p(nm: Val) -> Val {
+    if (nm.len() >= 8) {
+        if ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_p") {
+            {
+                let c = al_at(nm, 7);
+                ((c >= 48) && (c <= 57))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// `(module . member)` of a lowercase `<mod>/<name>` definition name; nil for an unqualified name, a name with an empty
+/// part or an XAO prelude mangling.
+pub fn xae_mres_split(nm: Val) -> Val {
+    let sl = xae_mod_last_slash(nm, 0, -1);
+    if ((sl < 1) || (al_wrap((sl + 1)) == nm.len()) || al_truthy(&(xae_mres_xam_mangled_p(nm)))) {
+        None
+    } else {
+        cons(
+            (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+            (&nm[al_wrap((sl + 1))..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        )
+    }
+}
+
+/// Member part of a lowercase, possibly `<mod>/`-qualified, name.
+pub fn xae_mres_member(nm: Val) -> Val {
+    let sl = xae_mod_last_slash(nm, 0, -1);
+    if (sl < 0) {
+        nm
+    } else {
+        (&nm[al_wrap((sl + 1))..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Name symbol of a struct or variant field spec (a bare symbol or `(name type ...)`).
+pub fn xae_mres_field_sym(spec: Val) -> Val {
+    if pairp(spec) {
+        head(spec)
+    } else {
+        spec
+    }
+}
+
+/// The accessor and updater names `<s>-<field>` and `<s>-with-<field>` of a struct's fields, onto `acc`.
+pub fn xae_mres_field_names(s: Val, fields: Val, acc: Val) -> Val {
+    if (!pairp(fields)) {
+        acc
+    } else {
+        let fs = xae_mres_field_sym(head(fields));
+        xae_mres_field_names(s, tail(fields), if (symbolp(fs) && (!fs.is_none())) {
+            {
+                let fnm = string_downcase(fs.to_string());
+                cons(concat(s, "-", fnm), cons(concat(s, "-with-", fnm), acc))
+            }
+        } else {
+            acc
+        })
+    }
+}
+
+/// The accessor names `<v>-<field>` of a data variant's fields, onto `acc`.
+pub fn xae_mres_vfield_names(v: Val, fields: Val, acc: Val) -> Val {
+    if (!pairp(fields)) {
+        acc
+    } else {
+        let fs = xae_mres_field_sym(head(fields));
+        xae_mres_vfield_names(v, tail(fields), if (symbolp(fs) && (!fs.is_none())) {
+            cons(concat(v, "-", string_downcase(fs.to_string())), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// The constructor, predicate and accessor names of data variants, onto `acc`.
+pub fn xae_mres_variant_names(vars: Val, acc: Val) -> Val {
+    if (!pairp(vars)) {
+        acc
+    } else {
+        let v = head(vars);
+        let vs = (if pairp(v) { head(v) } else { v });
+        let vn = if (symbolp(vs) && (!vs.is_none())) {
+            xae_mres_member(string_downcase(vs.to_string()))
+        } else {
+            None
+        };
+        xae_mres_variant_names(tail(vars), (if vn.is_none() { acc } else { (if pairp(v) { xae_mres_vfield_names(vn, tail(v), cons(vn, cons(concat(vn, "-p"), acc))) } else { cons(vn, cons(concat(vn, "-p"), acc)) }) }))
+    }
+}
+
+/// The function names a module definition form with head `hn` and member name `nm` binds: the name of a definition,
+/// or the helpers a struct/defstruct or data declaration generates.
+pub fn xae_mres_form_names(hn: Val, f: Val, nm: Val) -> Val {
+    if ((hn == "struct") || (hn == "defstruct")) {
+        xae_mres_field_names(nm, tail(tail(f)), vec![concat("make-", nm), concat(nm, "-p")])
+    } else if (hn == "data") {
+        xae_mres_variant_names(tail(tail(f)), vec![concat(nm, "-p")])
+    } else {
+        vec![nm]
+    }
+}
+
+/// Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+pub fn xae_mres_put_all(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else if (((head(names).len() >= 8) &&
+            ((&head(names)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_mh_")) ||
+        (string_find(head(names), "\n", 0) >= 0)) {
+        xae_mres_put_all(tail(names), acc)
+    } else {
+        xae_mres_put_all(tail(names), map_put(acc, head(names), true))
+    }
+}
+
+/// Index the module function names of the top-level forms: each module maps to the names its own `<mod>/<name>`
+/// definitions and struct/data declarations bind. Macro output in a `__xa_mod_top` wrapper defines global names and
+/// belongs to no module (xa-mres-index).
+pub fn xae_mres_index(stk: Val, mods: Val) -> Val {
+    if stk.is_none() {
+        mods
+    } else {
+        let f = head(stk);
+        let rem = tail(stk);
+        let hn = if (pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && pairp(tail(f))) {
+            string_downcase(head(f).to_string())
+        } else {
+            ""
+        };
+        let decl = (
+            (hn == "def") ||
+            (
+                (hn == "defun") ||
+                (
+                    (hn == "def-") ||
+                    ((hn == "defun-local") || ((hn == "struct") || ((hn == "defstruct") || (hn == "data"))))
+                )
+            )
+        );
+        let hd = (if al_truthy(&(decl)) { xae_def_hdr_name(head(tail(f))) } else { None });
+        let sp = if (symbolp(hd) && (!hd.is_none())) {
+            xae_mres_split(string_downcase(hd.to_string()))
+        } else {
+            None
+        };
+        if ((hn == "progn") && al_truthy(&(xae_proper_list_p(f)))) {
+            xae_mres_index(xae_mac_push_any(tail(f), rem), mods)
+        } else if sp.is_none() {
+            xae_mres_index(rem, mods)
+        } else {
+            let m = head(sp);
+            xae_mres_index(rem, map_put(mods, m, xae_mres_put_all(xae_mres_form_names(hn, f, tail(sp)), al_map_get_or(mods, m, HashMap::new()))))
+        }
+    }
+}
+
+/// The candidate map of the program `forms` one macro wave expands: each module with at least one function name -> that
+/// name set (xae-mres-index).
+pub fn xae_mres_cands(forms: Val) -> Val {
+    xae_mres_index(forms, HashMap::new())
+}
+
+/// Module context of a definition the top-level expander walks: `own` inside a module's top-level form, else the module
+/// prefix of the definition's name; nil for a macro-time helper copy or an expander-internal name (__xam_def_ctx).
+pub fn xae_mres_def_mod(own: Val, hdr: Val) -> Val {
+    if (!own.is_none()) {
+        own
+    } else {
+        let s = (if pairp(hdr) { head(hdr) } else { hdr });
+        if (s.is_none() || (!symbolp(s))) {
+            None
+        } else {
+            let nm = string_downcase(s.to_string());
+            let n = nm.len();
+            let i = xae_mod_last_slash(nm, 0, -1);
+            let mb = if (i > 0) {
+                (&nm[al_wrap((i + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                ""
+            };
+            if ((i <= 0) ||
+                (al_wrap((i + 1)) >= n) ||
+                ((n >= 6) &&
+                    ((&nm[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")) ||
+                ((mb.len() >= 8) &&
+                    ((&mb[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_mh_"))) {
+                None
+            } else {
+                (&nm[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            }
+        }
+    }
+}
+
+/// Lexical seed of a top-level form expanded in module `m`: a map whose key 0 carries `(m . candidates)` when `m` has
+/// resolvable names in `cmap` (the shadowing checks only read string keys), else an empty map.
+pub fn xae_mres_ctx(m: Val, cmap: Val) -> Val {
+    if (stringp(m) && cmap.contains_key(m)) {
+        map_put(HashMap::new(), 0, cons(m, cmap.get(m)))
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Output `ex` of the macro `mrec` expanded in lexical scope `lex`, resolved when the macro belongs to the module the
+/// expansion site is in (__xam_mres_out).
+pub fn xae_mres_out(ex: Val, mrec: Val, lex: Val) -> Val {
+    let ctx = al_map_get_or(lex, 0, None);
+    if (pairp(ctx) && (head(ctx) == al_vec_get_or(mrec, 6, None))) {
+        xae_mres_run(vec![vec![0, ex, lex]], None, head(ctx), tail(ctx))
+    } else {
+        ex
+    }
+}
+
+/// A free name naming a candidate of module `m` that scope `sc` does not bind becomes `m/<name>`.
+pub fn xae_mres_sym(s: Val, sc: Val, m: Val, cands: Val) -> Val {
+    if s.is_none() {
+        s
+    } else {
+        let nm = string_downcase(s.to_string());
+        if ((!sc.contains_key(nm)) && cands.contains_key(nm)) {
+            string_to_symbol(concat(m, "/", nm))
+        } else {
+            s
+        }
+    }
+}
+
+/// Heads of quoted data, declarations and metadata records, kept as written with all their subforms.
+pub fn xae_mres_opq_p(hn: Val) -> Val {
+    (
+        (hn == "quote") ||
+        (
+            (hn == "__xa_vec_lit") ||
+            (
+                (hn == "unquote") ||
+                (
+                    (hn == "unquote-splicing") ||
+                    (
+                        (hn == "struct") ||
+                        (
+                            (hn == "defstruct") ||
+                            (
+                                (hn == "data") ||
+                                (
+                                    (hn == "type") ||
+                                    (
+                                        (hn == "trait") ||
+                                        (
+                                            (hn == "impl") ||
+                                            (
+                                                (hn == "defmacro") ||
+                                                (
+                                                    (hn == "module") ||
+                                                    (
+                                                        (hn == "import") ||
+                                                        (
+                                                            (hn == "export") ||
+                                                            (
+                                                                (hn == "export-c") ||
+                                                                (
+                                                                    (hn == "extern-c") ||
+                                                                    (
+                                                                        (hn == "law") ||
+                                                                        (
+                                                                            (hn == "bidi-law") ||
+                                                                            (
+                                                                                (hn == "verify-theorem") ||
+                                                                                (
+                                                                                    (hn.len() > 5) &&
+                                                                                    (
+                                                                                        ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_") &&
+                                                                                        (string_find(hn, "meta", 0) >= 0)
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Special forms whose head stays as written (a module function may share the name) while every argument resolves.
+pub fn xae_mres_spf_p(hn: Val) -> Val {
+    (
+        (hn == "if") ||
+        (
+            (hn == "and") ||
+            (
+                (hn == "or") ||
+                (
+                    (hn == "progn") ||
+                    (
+                        (hn == "values") ||
+                        (
+                            (hn == "with-arena") ||
+                            (
+                                (hn == "catch-return") ||
+                                (
+                                    (hn == "return-val") ||
+                                    ((hn == "future") || ((hn == "->>") || ((hn == "__xa_while") || (hn == "__xa_setq"))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Contract clause heads recognized at the start of a definition body.
+pub fn xae_mres_ctr_p(hn: Val) -> Val {
+    ((hn == "requires") || ((hn == "ensures") || (hn == "decreases")))
+}
+
+/// Capability annotation: a `!name` symbol or a list headed by one (__xam_cap_p).
+pub fn xae_mres_cap_p(x: Val) -> Val {
+    let s = (if pairp(x) { head(x) } else { x });
+    (
+        symbolp(s) &&
+        ((!s.is_none()) && ((s.to_string().len() > 1) && (al_at(s.to_string(), 0) == 33)))
+    )
+}
+
+/// Proper-list length, or -1 for an improper list.
+pub fn xae_mres_len(x: Val) -> Val {
+    xae_proper_list_len_loop(x, 0)
+}
+
+/// Reverse the work items of `racc` onto `tl`.
+pub fn xae_mres_revon(racc: Val, tl: Val) -> Val {
+    if racc.is_none() {
+        tl
+    } else {
+        xae_mres_revon(tail(racc), cons(head(racc), tl))
+    }
+}
+
+/// Push a resolve item for each of the reversed expressions `rxs` onto the work list.
+pub fn xae_mres_xr(rxs: Val, sc: Val, wk: Val) -> Val {
+    if rxs.is_none() {
+        wk
+    } else {
+        xae_mres_xr(tail(rxs), sc, cons(vec![0, head(rxs), sc], wk))
+    }
+}
+
+/// Work items resolving each expression of the proper list `xs` in order, on top of `wk`.
+pub fn xae_mres_xs(xs: Val, sc: Val, wk: Val) -> Val {
+    xae_mres_xr(reverse(xs), sc, wk)
+}
+
+/// Pop `n` values into a list ending in `acc`, keeping their push order; returns the new value stack (list . rest).
+pub fn xae_mres_pop(n: Val, vs: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        cons(acc, vs)
+    } else {
+        xae_mres_pop(al_wrap((n - 1)), tail(vs), cons(head(vs), acc))
+    }
+}
+
+/// Work items building a parameter list (reversed in `rps`) whose refinement predicates `(x T pred ...)` resolve in the
+/// parameter scope `psc`; every other parameter stays as written.
+pub fn xae_mres_pr(rps: Val, psc: Val, wk: Val) -> Val {
+    if rps.is_none() {
+        wk
+    } else {
+        let p = head(rps);
+        xae_mres_pr(tail(rps), psc, if (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) {
+            cons(
+                vec![1, head(p)],
+                cons(
+                    vec![1, head(tail(p))],
+                    cons(
+                        vec![0, nth(2, p), psc],
+                        cons(vec![1, tail(tail(tail(p)))], cons(vec![4], cons(vec![4], cons(vec![4], wk))))
+                    )
+                )
+            )
+        } else {
+            cons(vec![1, p], wk)
+        })
+    }
+}
+
+/// Work items building one parameter list value (an improper list stays as written).
+pub fn xae_mres_ps(ps: Val, psc: Val, wk: Val) -> Val {
+    if (xae_mres_len(ps) < 0) {
+        cons(vec![1, ps], wk)
+    } else {
+        xae_mres_pr(reverse(ps), psc, cons(vec![2, xae_mres_len(ps), None], wk))
+    }
+}
+
+/// Work items for a return type: a refinement `(T pred)` resolves `pred` with `result` in scope.
+pub fn xae_mres_rt(rt: Val, psc: Val, wk: Val) -> Val {
+    if al_truthy(&(xae_mac_ret_refinement_p(rt))) {
+        cons(
+            vec![1, head(rt)],
+            cons(vec![0, head(tail(rt)), map_put(psc, "result", true)], cons(vec![2, 2, None], wk))
+        )
+    } else {
+        cons(vec![1, rt], wk)
+    }
+}
+
+/// Work items for a definition body: leading `requires`/`ensures`/`decreases` clauses followed by more forms keep their
+/// head (`result` in scope for `ensures` only), then every remaining form resolves in the parameter scope.
+pub fn xae_mres_cb(xs: Val, psc: Val, racc: Val, wk: Val) -> Val {
+    if (pairp(xs) &&
+        pairp(tail(xs)) &&
+        pairp(head(xs)) &&
+        symbolp(caar(xs)) &&
+        (xae_mres_len(head(xs)) >= 1) &&
+        al_truthy(&(xae_mres_ctr_p(string_downcase(caar(xs).to_string()))))) {
+        xae_mres_cb(tail(xs), psc, cons(
+            vec![
+                6,
+                head(xs),
+                if (string_downcase(caar(xs).to_string()) == "ensures") {
+                    map_put(psc, "result", true)
+                } else {
+                    psc
+                }
+            ],
+            racc
+        ), wk)
+    } else {
+        xae_mres_revon(racc, xae_mres_xs(xs, psc, wk))
+    }
+}
+
+/// Work items for a def-family form: its name, a `-> T` return type and capability annotations stay; parameter
+/// refinements, a return refinement, contract clauses and the body resolve with the parameters in scope.
+pub fn xae_mres_def(x: Val, sc: Val, wk: Val) -> Val {
+    if (xae_mres_len(x) < 3) {
+        cons(vec![1, x], wk)
+    } else {
+        let ps = nth(2, x);
+        let psc = xae_mac_bind_ps(ps, sc);
+        let rest = tail(tail(tail(x)));
+        let hasr = (
+            pairp(rest) &&
+            (
+                symbolp(head(rest)) &&
+                ((head(rest).to_string() == "->") && (pairp(tail(rest)) && pairp(tail(tail(rest)))))
+            )
+        );
+        let aft = (if al_truthy(&(hasr)) { tail(tail(rest)) } else { rest });
+        let hasc = if pairp(aft) {
+            (if al_truthy(&(xae_mres_cap_p(head(aft)))) { pairp(tail(aft)) } else { None })
+        } else {
+            None
+        };
+        let tl = xae_mres_cb((if al_truthy(&(hasc)) { tail(aft) } else { aft }), psc, None, cons(vec![2, xae_mres_len(x), None], wk));
+        let tl2 = (if al_truthy(&(hasc)) { cons(vec![1, head(aft)], tl) } else { tl });
+        let tl3 = if al_truthy(&(hasr)) {
+            cons(vec![1, head(rest)], xae_mres_rt(head(tail(rest)), psc, tl2))
+        } else {
+            tl2
+        };
+        cons(vec![1, head(x)], cons(vec![1, head(tail(x))], xae_mres_ps(ps, psc, tl3)))
+    }
+}
+
+/// Work items for `(lambda params [-> T] body...)`: the parameters scope the refinements and the body.
+pub fn xae_mres_lam(x: Val, sc: Val, wk: Val) -> Val {
+    if (xae_mres_len(x) < 2) {
+        cons(vec![1, x], wk)
+    } else {
+        let ps = head(tail(x));
+        let psc = xae_mac_bind_ps(ps, sc);
+        let aft = tail(tail(x));
+        let hasr = (pairp(aft) && (symbolp(head(aft)) && ((head(aft).to_string() == "->") && pairp(tail(aft)))));
+        let tl = xae_mres_xs((if al_truthy(&(hasr)) { tail(tail(aft)) } else { aft }), psc, cons(vec![2, xae_mres_len(x), None], wk));
+        let tl2 = if al_truthy(&(hasr)) {
+            cons(vec![1, head(aft)], cons(vec![1, head(tail(aft))], tl))
+        } else {
+            tl
+        };
+        cons(vec![1, head(x)], xae_mres_ps(ps, psc, tl2))
+    }
+}
+
+/// Let-binding loop: a `(name init)` binding resolves `init` in the outer scope `osc` (the growing scope `nsc` for
+/// `let*`) and binds `name`; any other shape stays and binds its name. Then the body resolves in the scope of every binder.
+pub fn xae_mres_bn(bs: Val, osc: Val, isstar: Val, nsc: Val, racc: Val, nb: Val, x: Val, wk: Val) -> Val {
+    if bs.is_none() {
+        xae_mres_revon(racc, cons(vec![2, nb, None], xae_mres_xs(tail(tail(x)), nsc, cons(vec![2, xae_mres_len(x), None], wk))))
+    } else {
+        let b = head(bs);
+        if (pairp(b) && (xae_mres_len(b) == 2)) {
+            xae_mres_bn(tail(bs), osc, isstar, xae_mac_bind_one(head(b), nsc), cons(
+                vec![2, 2, None],
+                cons(
+                    vec![0, head(tail(b)), (if al_truthy(&(isstar)) { nsc } else { osc })],
+                    cons(vec![1, head(b)], racc)
+                )
+            ), al_wrap((nb + 1)), x, wk)
+        } else {
+            xae_mres_bn(tail(bs), osc, isstar, xae_mac_bind_one(b, nsc), cons(vec![1, b], racc), al_wrap((nb + 1)), x, wk)
+        }
+    }
+}
+
+/// Work items for `let`/`let*`/`par-let` (a malformed form stays as written).
+pub fn xae_mres_let(x: Val, isstar: Val, sc: Val, wk: Val) -> Val {
+    if ((xae_mres_len(x) < 2) || (xae_mres_len(head(tail(x))) < 0)) {
+        cons(vec![1, x], wk)
+    } else {
+        xae_mres_bn(head(tail(x)), sc, isstar, sc, vec![vec![1, head(x)]], 0, x, wk)
+    }
+}
+
+/// True for a `recv-match` timeout pattern `(:after ms ...)`.
+pub fn xae_mres_aft_p(pat: Val) -> Val {
+    (
+        pairp(pat) &&
+        (
+            symbolp(head(pat)) &&
+            (
+                (!head(pat).is_none()) &&
+                ((string_downcase(head(pat).to_string()) == ":after") && pairp(tail(pat)))
+            )
+        )
+    )
+}
+
+/// Work items for one clause (mode 0 `cond`: every element; 1 `case`: keys stay; 2 `match` and 3 `recv-match`: the
+/// pattern stays and its names scope the arm, a `(:after ms)` timeout resolves in the outer scope).
+pub fn xae_mres_cl(cl: Val, sc: Val, mode: Val, wk: Val) -> Val {
+    if (xae_mres_len(cl) < 1) {
+        cons(vec![1, cl], wk)
+    } else if (mode == 0) {
+        cons(vec![5, cl, sc], wk)
+    } else if (mode == 1) {
+        cons(vec![1, head(cl)], xae_mres_xs(tail(cl), sc, cons(vec![2, xae_mres_len(cl), None], wk)))
+    } else if ((mode == 3) && al_truthy(&(xae_mres_aft_p(head(cl))))) {
+        cons(
+            vec![1, caar(cl)],
+            cons(
+                vec![0, head(tail(head(cl))), sc],
+                cons(
+                    vec![1, tail(tail(head(cl)))],
+                    cons(vec![4], cons(vec![4], xae_mres_xs(tail(cl), sc, cons(vec![2, xae_mres_len(cl), None], wk))))
+                )
+            )
+        )
+    } else {
+        cons(
+            vec![1, head(cl)],
+            xae_mres_xs(tail(cl), xae_mac_clause_pat_lex(head(cl), sc), cons(vec![2, xae_mres_len(cl), None], wk))
+        )
+    }
+}
+
+/// Work items for the clauses (reversed in `rcls`), one value each, on top of `wk`.
+pub fn xae_mres_clr(rcls: Val, sc: Val, mode: Val, wk: Val) -> Val {
+    if rcls.is_none() {
+        wk
+    } else {
+        xae_mres_clr(tail(rcls), sc, mode, xae_mres_cl(head(rcls), sc, mode, wk))
+    }
+}
+
+/// Work items resolving a proper list headed by the symbol named `hn`.
+pub fn xae_mres_form(x: Val, hn: Val, sc: Val, wk: Val) -> Val {
+    if al_truthy(&(xae_mres_opq_p(hn))) {
+        cons(vec![1, x], wk)
+    } else if (hn == "quasiquote") {
+        if (xae_mres_len(x) == 2) {
+            cons(vec![1, head(x)], cons(vec![3, head(tail(x)), 0, sc], cons(vec![2, 2, None], wk)))
+        } else {
+            cons(vec![1, x], wk)
+        }
+    } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
+        xae_mres_let(x, (hn == "let*"), sc, wk)
+    } else if (hn == "lambda") {
+        xae_mres_lam(x, sc, wk)
+    } else if ((hn == "bind") || (hn == "mv-let")) {
+        if (xae_mres_len(x) >= 3) {
+            cons(
+                vec![1, head(x)],
+                cons(
+                    vec![1, head(tail(x))],
+                    cons(
+                        vec![0, nth(2, x), sc],
+                        xae_mres_xs(tail(tail(tail(x))), xae_mac_bind_ps(head(tail(x)), sc), cons(vec![2, xae_mres_len(x), None], wk))
+                    )
+                )
+            )
+        } else {
+            cons(vec![1, x], wk)
+        }
+    } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
+        xae_mres_def(x, sc, wk)
+    } else if (hn == "cond") {
+        cons(
+            vec![1, head(x)],
+            xae_mres_clr(reverse(tail(x)), sc, 0, cons(vec![2, xae_mres_len(x), None], wk))
+        )
+    } else if ((hn == "case") || (hn == "match")) {
+        if (xae_mres_len(x) >= 2) {
+            cons(
+                vec![1, head(x)],
+                cons(
+                    vec![0, head(tail(x)), sc],
+                    xae_mres_clr(reverse(tail(tail(x))), sc, (if (hn == "case") { 1 } else { 2 }), cons(vec![2, xae_mres_len(x), None], wk))
+                )
+            )
+        } else {
+            cons(vec![1, x], wk)
+        }
+    } else if (hn == "recv-match") {
+        cons(
+            vec![1, head(x)],
+            xae_mres_clr(reverse(tail(x)), sc, 3, cons(vec![2, xae_mres_len(x), None], wk))
+        )
+    } else if al_truthy(&(xae_mres_spf_p(hn))) {
+        cons(vec![6, x, sc], wk)
+    } else {
+        cons(vec![5, x, sc], wk)
+    }
+}
+
+/// Work items resolving one expression `x` in scope `sc`.
+pub fn xae_mres_ex(x: Val, sc: Val, m: Val, cands: Val, wk: Val) -> Val {
+    if symbolp(x) {
+        cons(vec![1, xae_mres_sym(x, sc, m, cands)], wk)
+    } else if ((!pairp(x)) || (xae_mres_len(x) < 0)) {
+        cons(vec![1, x], wk)
+    } else if (head(x).is_none() || (!symbolp(head(x)))) {
+        cons(vec![5, x, sc], wk)
+    } else {
+        xae_mres_form(x, string_downcase(head(x).to_string()), sc, wk)
+    }
+}
+
+/// Work items walking quasiquote template `q` at nesting depth `d`: only the expressions of depth-0 unquote holes resolve.
+pub fn xae_mres_qq(q: Val, d: Val, sc: Val, wk: Val) -> Val {
+    if (!pairp(q)) {
+        cons(vec![1, q], wk)
+    } else {
+        let hd = head(q);
+        let hn = (if (symbolp(hd) && (!hd.is_none())) { string_downcase(hd.to_string()) } else { "" });
+        let one = (pairp(tail(q)) && tail(tail(q)).is_none());
+        if (al_truthy(&(one)) && ((hn == "unquote") || (hn == "unquote-splicing"))) {
+            cons(
+                vec![1, hd],
+                cons(
+                    if (d == 0) {
+                        vec![0, head(tail(q)), sc]
+                    } else {
+                        vec![3, head(tail(q)), al_wrap((d - 1)), sc]
+                    },
+                    cons(vec![2, 2, None], wk)
+                )
+            )
+        } else if (al_truthy(&(one)) && (hn == "quasiquote")) {
+            cons(vec![1, hd], cons(vec![3, head(tail(q)), al_wrap((d + 1)), sc], cons(vec![2, 2, None], wk)))
+        } else {
+            cons(vec![3, hd, d, sc], cons(vec![3, tail(q), d, sc], cons(vec![4], wk)))
+        }
+    }
+}
+
+/// Work-stack resolver (no native recursion over the output): item kinds 0 resolve an expression, 1 push a value,
+/// 2 build a list from the top n values, 3 walk a quasiquote template, 4 cons the top two values, 5 resolve every
+/// element of a list, 6 keep a list's head and resolve the rest. Returns the last value left.
+pub fn xae_mres_run(wk: Val, vs: Val, m: Val, cands: Val) -> Val {
+    if wk.is_none() {
+        head(vs)
+    } else {
+        let it = head(wk);
+        let rem = tail(wk);
+        let k = head(it);
+        if (k == 0) {
+            xae_mres_run(xae_mres_ex(head(tail(it)), nth(2, it), m, cands, rem), vs, m, cands)
+        } else if (k == 1) {
+            xae_mres_run(rem, cons(head(tail(it)), vs), m, cands)
+        } else if (k == 2) {
+            xae_mres_run(rem, xae_mres_pop(head(tail(it)), vs, nth(2, it)), m, cands)
+        } else if (k == 3) {
+            xae_mres_run(xae_mres_qq(head(tail(it)), nth(2, it), nth(3, it), rem), vs, m, cands)
+        } else if (k == 4) {
+            xae_mres_run(rem, cons(cons(head(tail(vs)), head(vs)), tail(tail(vs))), m, cands)
+        } else if (k == 5) {
+            xae_mres_run(xae_mres_xs(head(tail(it)), nth(2, it), cons(vec![2, xae_mres_len(head(tail(it))), None], rem)), vs, m, cands)
+        } else {
+            xae_mres_run(cons(
+                vec![1, head(head(tail(it)))],
+                xae_mres_xs(tail(head(tail(it))), nth(2, it), cons(vec![2, xae_mres_len(head(tail(it))), None], rem))
+            ), vs, m, cands)
         }
     }
 }

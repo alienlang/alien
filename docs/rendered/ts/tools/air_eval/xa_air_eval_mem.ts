@@ -3209,6 +3209,14 @@ export function xairePackedRtSpec(rname: string): unknown {
     {
       return cons(1n, strbufClearBang);
     }
+    case "rt_b_f64_to_bits":
+    {
+      return cons(1n, f64ToBits);
+    }
+    case "rt_b_bits_to_f64":
+    {
+      return cons(1n, bitsToF64);
+    }
     default:
     {
       return null;
@@ -3379,9 +3387,15 @@ export function xairePackedApply(rname: string, f: unknown, args: XaaeAnyList, a
       (stringp(msg) &&
         (al_len(msg) >= 24n) &&
         al_equal(al_sub(msg, 0n, 24n), "Vector size out of range"))) ? "bounds" : (al_equal(msg, "Expected pair") ? "pair" : "type"));
-    const strbufOp = al_or(stringEqAt(rname, 0n, "rt_b_strbuf_"), () => stringEqAt(rname, 0n, "rt_fbip_strbuf_"));
-    const prefix = ((!(al_truthy(strbufOp) && stringp(msg))) ? null : (al_truthy(stringEqAt(msg, 0n, "strbuf: expected builder, got ")) ? "strbuf: expected builder, got " : ((al_truthy(stringEqAt(msg, 0n, "expected an f64 value, got ")) && pairp(tail(args))) ? "expected an f64 value, got " : (al_truthy(else_) ? null : null))));
-    const virtualType = ((prefix === null) ? null : (al_truthy(stringEqAt(prefix, 0n, "strbuf")) ? xaireVirtualTypeName(head(args), mem) : (al_truthy(else_) ? xaireVirtualTypeName(head(tail(args)), mem) : null)));
+    const bitsOp = (al_equal(rname, "rt_b_f64_to_bits") || al_equal(rname, "rt_b_bits_to_f64"));
+    const strbufOp = (
+      al_truthy(bitsOp)
+        ? bitsOp
+        : al_or(stringEqAt(rname, 0n, "rt_b_strbuf_"), () => stringEqAt(rname, 0n, "rt_fbip_strbuf_"))
+    );
+    const prefix = ((!(al_truthy(strbufOp) && stringp(msg))) ? null : (al_truthy(stringEqAt(msg, 0n, "strbuf: expected builder, got ")) ? "strbuf: expected builder, got " : ((al_truthy(stringEqAt(msg, 0n, "expected an f64 value, got ")) &&
+      (al_truthy(bitsOp) || pairp(tail(args)))) ? "expected an f64 value, got " : (al_truthy(else_) ? null : null))));
+    const virtualType = ((prefix === null) ? null : ((al_truthy(bitsOp) || al_truthy(stringEqAt(prefix, 0n, "strbuf"))) ? xaireVirtualTypeName(head(args), mem) : (al_truthy(else_) ? xaireVirtualTypeName(head(tail(args)), mem) : null)));
     return [null, [
       sym("trap"),
       kind,

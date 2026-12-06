@@ -70,7 +70,10 @@ def xa_air_h2l_f64_site_p(op, args):
                                 else (
                                     True
                                     if al_equal(callee, "rt_b_f32_vec_ref")
-                                    else al_or(string_eq_at(callee, 0, "rt_b_f64"), lambda: xa_word_rt_f64_p(callee))
+                                    else al_or(
+                                        string_eq_at(callee, 0, "rt_b_f64"),
+                                        lambda: (True if al_equal(callee, "rt_b_bits_to_f64") else xa_word_rt_f64_p(callee))
+                                    )
                                 )
                             )
                     )(str(xa_air_v_op_arg1(head(args))))
@@ -443,8 +446,9 @@ def xa_air_h2l_prop_multi_pred(blocks, nb, sc, kind_map):
         pk = xa_air_h2l_mp_fix(cands, kind_map, cset, {}, al_wrap((al_wrap((3 * al_len(cset))) + 3)))
         return xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
 
-# Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, `'f64-set`,
-# `'f64-push` (an inline float append) or `'bin`) that can read `f64-unbox-map` directly.
+# Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
+# `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
+# `f64-unbox-map` directly.
 def xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, attrs, valtbl):
     if (al_equal(op, "h.f64.unbox") and
         al_num_eq(xa_list_len(args), 1) and
@@ -479,6 +483,8 @@ def xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, attrs, valtbl):
             return sym("f64-set")
         elif al_truthy(xa_air_h2l_word_pushf_p(cname, args, valtbl, nth(0, head(dsts)))):
             return sym("f64-push")
+        elif al_truthy(xa_air_h2l_word_f2b_p(cname, args, valtbl, nth(0, head(dsts)))):
+            return sym("sqrt")
         elif (((not (xa_air_h2l_f64_bin_lop(cname) is None)) or
                 (not (xa_air_h2l_f64_cmp_pred(cname) is None))) and
             al_num_eq(xa_list_len(args), 3) and
@@ -540,6 +546,8 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
             elif al_truthy(xa_air_h2l_f64v_red_p(cname, args, nth(0, head(dsts)), valtbl)):
                 return True
             elif al_truthy(xa_air_h2l_word_f64_p(cname, args, valtbl)):
+                return True
+            elif al_truthy(xa_air_h2l_word_b2f_p(cname, args, valtbl)):
                 return True
             else:
                 return None

@@ -3058,6 +3058,8 @@ xaire_packed_rt_spec(Rname) ->
         AlCase_16 when AlCase_16 =:= "rt_b_strbuf_push_f64"; AlCase_16 =:= "rt_fbip_strbuf_push_f64" -> al_cons(2, 'strbuf-push-f64!');
         AlCase_17 when AlCase_17 =:= "rt_b_strbuf_push_f32"; AlCase_17 =:= "rt_fbip_strbuf_push_f32" -> al_cons(2, 'strbuf-push-f32!');
         AlCase_18 when AlCase_18 =:= "rt_b_strbuf_clear"; AlCase_18 =:= "rt_fbip_strbuf_clear" -> al_cons(1, 'strbuf-clear!');
+        "rt_b_f64_to_bits" -> al_cons(1, 'f64->bits');
+        "rt_b_bits_to_f64" -> al_cons(1, 'bits->f64');
         _ -> nil
     end.
 
@@ -3177,16 +3179,22 @@ xaire_packed_apply(Rname, F, Args, Astk, Mem) ->
                     false -> "type"
                 end
             end,
-            StrbufOp = case string_eq_at(Rname, 0, "rt_b_strbuf_") of
+            BitsOp = ((Rname =:= "rt_b_f64_to_bits") orelse (Rname =:= "rt_b_bits_to_f64")),
+            StrbufOp = case BitsOp of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    string_eq_at(Rname, 0, "rt_fbip_strbuf_")
+                    case string_eq_at(Rname, 0, "rt_b_strbuf_") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            string_eq_at(Rname, 0, "rt_fbip_strbuf_")
+                    end
             end,
             Prefix = case (not (al_truthy(StrbufOp) andalso is_list(Msg))) of
                 true -> nil;
                 false -> case al_truthy(string_eq_at(Msg, 0, "strbuf: expected builder, got ")) of
                     true -> "strbuf: expected builder, got ";
-                    false -> case (al_truthy(string_eq_at(Msg, 0, "expected an f64 value, got ")) andalso al_pairp(al_cdr(Args))) of
+                    false -> case (al_truthy(string_eq_at(Msg, 0, "expected an f64 value, got ")) andalso
+                        (al_truthy(BitsOp) orelse al_pairp(al_cdr(Args)))) of
                         true -> "expected an f64 value, got ";
                         false -> nil
                     end
@@ -3194,7 +3202,7 @@ xaire_packed_apply(Rname, F, Args, Astk, Mem) ->
             end,
             VirtualType = case (Prefix =:= nil orelse Prefix =:= []) of
                 true -> nil;
-                false -> case al_truthy(string_eq_at(Prefix, 0, "strbuf")) of
+                false -> case (al_truthy(BitsOp) orelse al_truthy(string_eq_at(Prefix, 0, "strbuf"))) of
                     true -> xaire_virtual_type_name(al_car(Args), Mem);
                     false -> xaire_virtual_type_name(al_car(al_cdr(Args)), Mem)
                 end

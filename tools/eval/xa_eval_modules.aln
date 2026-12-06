@@ -1721,6 +1721,366 @@
         (let ((_ok (xae-mod-chk-priv-stk (list f) privmap nil)))
           (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons f acc)))))))
 
+;;; ---- Expansion-site resolution of module macro output (mirrors xa-mres-* and the sandbox walker's __xam_mr in
+;;; src/xa_comp_mod_macro.aln) ----
+;;; When a module macro is expanded inside its own module, each free name of its output that names one of the module's
+;;; functions becomes `<mod>/<name>`, exactly as in code written there, whatever the importing program defines:
+;;; special-form heads, quoted data, binders and declarations stay. Hand-written code and the output of any other macro
+;;; are never rewritten.
+
+;; True for an XAO prelude-mangled name `__xam_p<digit>...` (xa-mod-xam-mangled-p).
+(def xae-mres-xam-mangled-p (nm)
+  (and (fx>= (len nm) 8) (equal (sub nm 0 7) "__xam_p") (let ((c (at nm 7))) (and (fx>= c 48) (fx<= c 57)))))
+
+;; `(module . member)` of a lowercase `<mod>/<name>` definition name; nil for an unqualified name, a name with an empty
+;; part or an XAO prelude mangling.
+(def xae-mres-split (nm)
+  (let ((sl (xae-mod-last-slash nm 0 -1)))
+    (if (or (fx< sl 1) (fx= (fx+ sl 1) (len nm)) (xae-mres-xam-mangled-p nm))
+      nil
+      (cons (sub nm 0 sl) (sub nm (fx+ sl 1) (len nm))))))
+
+;; Member part of a lowercase, possibly `<mod>/`-qualified, name.
+(def xae-mres-member (nm)
+  (let ((sl (xae-mod-last-slash nm 0 -1)))
+    (if (fx< sl 0) nm (sub nm (fx+ sl 1) (len nm)))))
+
+;; Name symbol of a struct or variant field spec (a bare symbol or `(name type ...)`).
+(def xae-mres-field-sym (spec)
+  (if (pairp spec) (car spec) spec))
+
+;; The accessor and updater names `<s>-<field>` and `<s>-with-<field>` of a struct's fields, onto `acc`.
+(def xae-mres-field-names (s fields acc)
+  (if (not (pairp fields))
+    acc
+    (let ((fs (xae-mres-field-sym (car fields))))
+      (xae-mres-field-names s (cdr fields)
+        (if (and (symbolp fs) (not (null fs)))
+          (let ((fnm (string-downcase (str fs))))
+            (cons (cat s "-" fnm) (cons (cat s "-with-" fnm) acc)))
+          acc)))))
+
+;; The accessor names `<v>-<field>` of a data variant's fields, onto `acc`.
+(def xae-mres-vfield-names (v fields acc)
+  (if (not (pairp fields))
+    acc
+    (let ((fs (xae-mres-field-sym (car fields))))
+      (xae-mres-vfield-names v (cdr fields)
+        (if (and (symbolp fs) (not (null fs))) (cons (cat v "-" (string-downcase (str fs))) acc) acc)))))
+
+;; The constructor, predicate and accessor names of data variants, onto `acc`.
+(def xae-mres-variant-names (vars acc)
+  (if (not (pairp vars))
+    acc
+    (let* ((v (car vars))
+           (vs (if (pairp v) (car v) v))
+           (vn (if (and (symbolp vs) (not (null vs))) (xae-mres-member (string-downcase (str vs))) nil)))
+      (xae-mres-variant-names (cdr vars)
+        (cond
+          ((null vn) acc)
+          ((pairp v) (xae-mres-vfield-names vn (cdr v) (cons vn (cons (cat vn "-p") acc))))
+          (t (cons vn (cons (cat vn "-p") acc))))))))
+
+;; The function names a module definition form with head `hn` and member name `nm` binds: the name of a definition,
+;; or the helpers a struct/defstruct or data declaration generates.
+(def xae-mres-form-names (hn f nm)
+  (cond
+    ((or (equal hn "struct") (equal hn "defstruct"))
+     (xae-mres-field-names nm (cddr f) (list (cat "make-" nm) (cat nm "-p"))))
+    ((equal hn "data") (xae-mres-variant-names (cddr f) (list (cat nm "-p"))))
+    (t (list nm))))
+
+;; Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+(def xae-mres-put-all (names acc)
+  (cond
+    ((null names) acc)
+    ((or (and (fx>= (len (car names)) 8) (equal (sub (car names) 0 8) "__xa_mh_"))
+         (fx>= (string-find (car names) "\n" 0) 0))
+     (xae-mres-put-all (cdr names) acc))
+    (t (xae-mres-put-all (cdr names) (put acc (car names) t)))))
+
+;; Index the module function names of the top-level forms: each module maps to the names its own `<mod>/<name>`
+;; definitions and struct/data declarations bind. Macro output in a `__xa_mod_top` wrapper defines global names and
+;; belongs to no module (xa-mres-index).
+(def xae-mres-index (stk mods)
+  (if (null stk)
+    mods
+    (let* ((f (car stk))
+           (rem (cdr stk))
+           (hn (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))) (string-downcase (str (car f))) ""))
+           (decl (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+                     (equal hn "struct") (equal hn "defstruct") (equal hn "data")))
+           (hd (if decl (xae-def-hdr-name (cadr f)) nil))
+           (sp (if (and (symbolp hd) (not (null hd))) (xae-mres-split (string-downcase (str hd))) nil)))
+      (cond
+        ((and (equal hn "progn") (xae-proper-list-p f)) (xae-mres-index (xae-mac-push-any (cdr f) rem) mods))
+        ((null sp) (xae-mres-index rem mods))
+        (t (let ((m (car sp)))
+             (xae-mres-index rem (put mods m (xae-mres-put-all (xae-mres-form-names hn f (cdr sp)) (get-or mods m (map)))))))))))
+
+;; The candidate map of the program `forms` one macro wave expands: each module with at least one function name -> that
+;; name set (xae-mres-index).
+(def xae-mres-cands (forms)
+  (xae-mres-index forms (map)))
+
+;; Module context of a definition the top-level expander walks: `own` inside a module's top-level form, else the module
+;; prefix of the definition's name; nil for a macro-time helper copy or an expander-internal name (__xam_def_ctx).
+(def xae-mres-def-mod (own hdr)
+  (if (not (null own))
+    own
+    (let ((s (if (pairp hdr) (car hdr) hdr)))
+      (if (or (null s) (not (symbolp s)))
+        nil
+        (let* ((nm (string-downcase (str s)))
+               (n (len nm))
+               (i (xae-mod-last-slash nm 0 -1))
+               (mb (if (fx> i 0) (sub nm (fx+ i 1) n) "")))
+          (if (or (fx<= i 0) (fx>= (fx+ i 1) n)
+                  (and (fx>= n 6) (equal (sub nm 0 6) "__xam_"))
+                  (and (fx>= (len mb) 8) (equal (sub mb 0 8) "__xa_mh_")))
+            nil
+            (sub nm 0 i)))))))
+
+;; Lexical seed of a top-level form expanded in module `m`: a map whose key 0 carries `(m . candidates)` when `m` has
+;; resolvable names in `cmap` (the shadowing checks only read string keys), else an empty map.
+(def xae-mres-ctx (m cmap)
+  (if (and (stringp m) (has cmap m)) (put (map) 0 (cons m (get cmap m))) (map)))
+
+;; Output `ex` of the macro `mrec` expanded in lexical scope `lex`, resolved when the macro belongs to the module the
+;; expansion site is in (__xam_mres_out).
+(def xae-mres-out (ex mrec lex)
+  (let ((ctx (get-or lex 0 nil)))
+    (if (and (pairp ctx) (equal (car ctx) (vec-get-or mrec 6 nil)))
+      (xae-mres-run (list (list 0 ex lex)) nil (car ctx) (cdr ctx))
+      ex)))
+
+;; A free name naming a candidate of module `m` that scope `sc` does not bind becomes `m/<name>`.
+(def xae-mres-sym (s sc m cands)
+  (if (null s)
+    s
+    (let ((nm (string-downcase (str s))))
+      (if (and (not (has sc nm)) (has cands nm)) (sym (cat m "/" nm)) s))))
+
+;; Heads of quoted data, declarations and metadata records, kept as written with all their subforms.
+(def xae-mres-opq-p (hn)
+  (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "unquote") (equal hn "unquote-splicing")
+      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "trait")
+      (equal hn "impl") (equal hn "defmacro") (equal hn "module") (equal hn "import") (equal hn "export")
+      (equal hn "export-c") (equal hn "extern-c") (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem")
+      (and (fx> (len hn) 5) (equal (sub hn 0 5) "__xa_") (fx>= (string-find hn "meta" 0) 0))))
+
+;; Special forms whose head stays as written (a module function may share the name) while every argument resolves.
+(def xae-mres-spf-p (hn)
+  (or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
+      (equal hn "with-arena") (equal hn "catch-return") (equal hn "return-val") (equal hn "future")
+      (equal hn "->>") (equal hn "__xa_while") (equal hn "__xa_setq")))
+
+;; Contract clause heads recognized at the start of a definition body.
+(def xae-mres-ctr-p (hn)
+  (or (equal hn "requires") (equal hn "ensures") (equal hn "decreases")))
+
+;; Capability annotation: a `!name` symbol or a list headed by one (__xam_cap_p).
+(def xae-mres-cap-p (x)
+  (let ((s (if (pairp x) (car x) x)))
+    (and (symbolp s) (not (null s)) (fx> (len (str s)) 1) (fx= (at (str s) 0) 33))))
+
+;; Proper-list length, or -1 for an improper list.
+(def xae-mres-len (x)
+  (xae-proper-list-len-loop x 0))
+
+;; Reverse the work items of `racc` onto `tl`.
+(def xae-mres-revon (racc tl)
+  (if (null racc) tl (xae-mres-revon (cdr racc) (cons (car racc) tl))))
+
+;; Push a resolve item for each of the reversed expressions `rxs` onto the work list.
+(def xae-mres-xr (rxs sc wk)
+  (if (null rxs) wk (xae-mres-xr (cdr rxs) sc (cons (list 0 (car rxs) sc) wk))))
+
+;; Work items resolving each expression of the proper list `xs` in order, on top of `wk`.
+(def xae-mres-xs (xs sc wk)
+  (xae-mres-xr (reverse xs) sc wk))
+
+;; Pop `n` values into a list ending in `acc`, keeping their push order; returns the new value stack (list . rest).
+(def xae-mres-pop (n vs acc)
+  (if (fx<= n 0) (cons acc vs) (xae-mres-pop (fx- n 1) (cdr vs) (cons (car vs) acc))))
+
+;; Work items building a parameter list (reversed in `rps`) whose refinement predicates `(x T pred ...)` resolve in the
+;; parameter scope `psc`; every other parameter stays as written.
+(def xae-mres-pr (rps psc wk)
+  (if (null rps)
+    wk
+    (let ((p (car rps)))
+      (xae-mres-pr (cdr rps) psc
+        (if (and (pairp p) (pairp (cdr p)) (pairp (cddr p)))
+          (cons (list 1 (car p))
+            (cons (list 1 (cadr p))
+              (cons (list 0 (nth 2 p) psc) (cons (list 1 (cdr (cddr p))) (cons (list 4) (cons (list 4) (cons (list 4) wk)))))))
+          (cons (list 1 p) wk))))))
+
+;; Work items building one parameter list value (an improper list stays as written).
+(def xae-mres-ps (ps psc wk)
+  (if (fx< (xae-mres-len ps) 0)
+    (cons (list 1 ps) wk)
+    (xae-mres-pr (reverse ps) psc (cons (list 2 (xae-mres-len ps) nil) wk))))
+
+;; Work items for a return type: a refinement `(T pred)` resolves `pred` with `result` in scope.
+(def xae-mres-rt (rt psc wk)
+  (if (xae-mac-ret-refinement-p rt)
+    (cons (list 1 (car rt)) (cons (list 0 (cadr rt) (put psc "result" t)) (cons (list 2 2 nil) wk)))
+    (cons (list 1 rt) wk)))
+
+;; Work items for a definition body: leading `requires`/`ensures`/`decreases` clauses followed by more forms keep their
+;; head (`result` in scope for `ensures` only), then every remaining form resolves in the parameter scope.
+(def xae-mres-cb (xs psc racc wk)
+  (if (and (pairp xs) (pairp (cdr xs)) (pairp (car xs)) (symbolp (caar xs)) (fx>= (xae-mres-len (car xs)) 1)
+           (xae-mres-ctr-p (string-downcase (str (caar xs)))))
+    (xae-mres-cb (cdr xs) psc
+      (cons (list 6 (car xs) (if (equal (string-downcase (str (caar xs))) "ensures") (put psc "result" t) psc)) racc)
+      wk)
+    (xae-mres-revon racc (xae-mres-xs xs psc wk))))
+
+;; Work items for a def-family form: its name, a `-> T` return type and capability annotations stay; parameter
+;; refinements, a return refinement, contract clauses and the body resolve with the parameters in scope.
+(def xae-mres-def (x sc wk)
+  (if (fx< (xae-mres-len x) 3)
+    (cons (list 1 x) wk)
+    (let* ((ps (nth 2 x))
+           (psc (xae-mac-bind-ps ps sc))
+           (rest (cdr (cddr x)))
+           (hasr (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)) (pairp (cddr rest))))
+           (aft (if hasr (cddr rest) rest))
+           (hasc (and (pairp aft) (xae-mres-cap-p (car aft)) (pairp (cdr aft))))
+           (tl (xae-mres-cb (if hasc (cdr aft) aft) psc nil (cons (list 2 (xae-mres-len x) nil) wk)))
+           (tl2 (if hasc (cons (list 1 (car aft)) tl) tl))
+           (tl3 (if hasr (cons (list 1 (car rest)) (xae-mres-rt (cadr rest) psc tl2)) tl2)))
+      (cons (list 1 (car x)) (cons (list 1 (cadr x)) (xae-mres-ps ps psc tl3))))))
+
+;; Work items for `(lambda params [-> T] body...)`: the parameters scope the refinements and the body.
+(def xae-mres-lam (x sc wk)
+  (if (fx< (xae-mres-len x) 2)
+    (cons (list 1 x) wk)
+    (let* ((ps (cadr x))
+           (psc (xae-mac-bind-ps ps sc))
+           (aft (cddr x))
+           (hasr (and (pairp aft) (symbolp (car aft)) (equal (str (car aft)) "->") (pairp (cdr aft))))
+           (tl (xae-mres-xs (if hasr (cddr aft) aft) psc (cons (list 2 (xae-mres-len x) nil) wk)))
+           (tl2 (if hasr (cons (list 1 (car aft)) (cons (list 1 (cadr aft)) tl)) tl)))
+      (cons (list 1 (car x)) (xae-mres-ps ps psc tl2)))))
+
+;; Let-binding loop: a `(name init)` binding resolves `init` in the outer scope `osc` (the growing scope `nsc` for
+;; `let*`) and binds `name`; any other shape stays and binds its name. Then the body resolves in the scope of every binder.
+(def xae-mres-bn (bs osc isstar nsc racc nb x wk)
+  (if (null bs)
+    (xae-mres-revon racc (cons (list 2 nb nil) (xae-mres-xs (cddr x) nsc (cons (list 2 (xae-mres-len x) nil) wk))))
+    (let ((b (car bs)))
+      (if (and (pairp b) (fx= (xae-mres-len b) 2))
+        (xae-mres-bn (cdr bs) osc isstar (xae-mac-bind-one (car b) nsc)
+          (cons (list 2 2 nil) (cons (list 0 (cadr b) (if isstar nsc osc)) (cons (list 1 (car b)) racc))) (fx+ nb 1) x wk)
+        (xae-mres-bn (cdr bs) osc isstar (xae-mac-bind-one b nsc) (cons (list 1 b) racc) (fx+ nb 1) x wk)))))
+
+;; Work items for `let`/`let*`/`par-let` (a malformed form stays as written).
+(def xae-mres-let (x isstar sc wk)
+  (if (or (fx< (xae-mres-len x) 2) (fx< (xae-mres-len (cadr x)) 0))
+    (cons (list 1 x) wk)
+    (xae-mres-bn (cadr x) sc isstar sc (list (list 1 (car x))) 0 x wk)))
+
+;; True for a `recv-match` timeout pattern `(:after ms ...)`.
+(def xae-mres-aft-p (pat)
+  (and (pairp pat) (symbolp (car pat)) (not (null (car pat))) (equal (string-downcase (str (car pat))) ":after")
+       (pairp (cdr pat))))
+
+;; Work items for one clause (mode 0 `cond`: every element; 1 `case`: keys stay; 2 `match` and 3 `recv-match`: the
+;; pattern stays and its names scope the arm, a `(:after ms)` timeout resolves in the outer scope).
+(def xae-mres-cl (cl sc mode wk)
+  (cond
+    ((fx< (xae-mres-len cl) 1) (cons (list 1 cl) wk))
+    ((fx= mode 0) (cons (list 5 cl sc) wk))
+    ((fx= mode 1) (cons (list 1 (car cl)) (xae-mres-xs (cdr cl) sc (cons (list 2 (xae-mres-len cl) nil) wk))))
+    ((and (fx= mode 3) (xae-mres-aft-p (car cl)))
+     (cons (list 1 (caar cl))
+       (cons (list 0 (cadr (car cl)) sc)
+         (cons (list 1 (cddr (car cl)))
+           (cons (list 4) (cons (list 4) (xae-mres-xs (cdr cl) sc (cons (list 2 (xae-mres-len cl) nil) wk))))))))
+    (t (cons (list 1 (car cl))
+         (xae-mres-xs (cdr cl) (xae-mac-clause-pat-lex (car cl) sc) (cons (list 2 (xae-mres-len cl) nil) wk))))))
+
+;; Work items for the clauses (reversed in `rcls`), one value each, on top of `wk`.
+(def xae-mres-clr (rcls sc mode wk)
+  (if (null rcls) wk (xae-mres-clr (cdr rcls) sc mode (xae-mres-cl (car rcls) sc mode wk))))
+
+;; Work items resolving a proper list headed by the symbol named `hn`.
+(def xae-mres-form (x hn sc wk)
+  (cond
+    ((xae-mres-opq-p hn) (cons (list 1 x) wk))
+    ((equal hn "quasiquote")
+     (if (fx= (xae-mres-len x) 2)
+       (cons (list 1 (car x)) (cons (list 3 (cadr x) 0 sc) (cons (list 2 2 nil) wk)))
+       (cons (list 1 x) wk)))
+    ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-mres-let x (equal hn "let*") sc wk))
+    ((equal hn "lambda") (xae-mres-lam x sc wk))
+    ((or (equal hn "bind") (equal hn "mv-let"))
+     (if (fx>= (xae-mres-len x) 3)
+       (cons (list 1 (car x))
+         (cons (list 1 (cadr x))
+           (cons (list 0 (nth 2 x) sc)
+             (xae-mres-xs (cdr (cddr x)) (xae-mac-bind-ps (cadr x) sc) (cons (list 2 (xae-mres-len x) nil) wk)))))
+       (cons (list 1 x) wk)))
+    ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")) (xae-mres-def x sc wk))
+    ((equal hn "cond") (cons (list 1 (car x)) (xae-mres-clr (reverse (cdr x)) sc 0 (cons (list 2 (xae-mres-len x) nil) wk))))
+    ((or (equal hn "case") (equal hn "match"))
+     (if (fx>= (xae-mres-len x) 2)
+       (cons (list 1 (car x))
+         (cons (list 0 (cadr x) sc)
+           (xae-mres-clr (reverse (cddr x)) sc (if (equal hn "case") 1 2) (cons (list 2 (xae-mres-len x) nil) wk))))
+       (cons (list 1 x) wk)))
+    ((equal hn "recv-match")
+     (cons (list 1 (car x)) (xae-mres-clr (reverse (cdr x)) sc 3 (cons (list 2 (xae-mres-len x) nil) wk))))
+    ((xae-mres-spf-p hn) (cons (list 6 x sc) wk))
+    (t (cons (list 5 x sc) wk))))
+
+;; Work items resolving one expression `x` in scope `sc`.
+(def xae-mres-ex (x sc m cands wk)
+  (cond
+    ((symbolp x) (cons (list 1 (xae-mres-sym x sc m cands)) wk))
+    ((or (not (pairp x)) (fx< (xae-mres-len x) 0)) (cons (list 1 x) wk))
+    ((or (null (car x)) (not (symbolp (car x)))) (cons (list 5 x sc) wk))
+    (t (xae-mres-form x (string-downcase (str (car x))) sc wk))))
+
+;; Work items walking quasiquote template `q` at nesting depth `d`: only the expressions of depth-0 unquote holes resolve.
+(def xae-mres-qq (q d sc wk)
+  (if (not (pairp q))
+    (cons (list 1 q) wk)
+    (let* ((hd (car q))
+           (hn (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) ""))
+           (one (and (pairp (cdr q)) (null (cddr q)))))
+      (cond
+        ((and one (or (equal hn "unquote") (equal hn "unquote-splicing")))
+         (cons (list 1 hd) (cons (if (fx= d 0) (list 0 (cadr q) sc) (list 3 (cadr q) (fx- d 1) sc)) (cons (list 2 2 nil) wk))))
+        ((and one (equal hn "quasiquote"))
+         (cons (list 1 hd) (cons (list 3 (cadr q) (fx+ d 1) sc) (cons (list 2 2 nil) wk))))
+        (t (cons (list 3 hd d sc) (cons (list 3 (cdr q) d sc) (cons (list 4) wk))))))))
+
+;; Work-stack resolver (no native recursion over the output): item kinds 0 resolve an expression, 1 push a value,
+;; 2 build a list from the top n values, 3 walk a quasiquote template, 4 cons the top two values, 5 resolve every
+;; element of a list, 6 keep a list's head and resolve the rest. Returns the last value left.
+(def xae-mres-run (wk vs m cands)
+  (if (null wk)
+    (car vs)
+    (let* ((it (car wk))
+           (rem (cdr wk))
+           (k (car it)))
+      (cond
+        ((fx= k 0) (xae-mres-run (xae-mres-ex (cadr it) (nth 2 it) m cands rem) vs m cands))
+        ((fx= k 1) (xae-mres-run rem (cons (cadr it) vs) m cands))
+        ((fx= k 2) (xae-mres-run rem (xae-mres-pop (cadr it) vs (nth 2 it)) m cands))
+        ((fx= k 3) (xae-mres-run (xae-mres-qq (cadr it) (nth 2 it) (nth 3 it) rem) vs m cands))
+        ((fx= k 4) (xae-mres-run rem (cons (cons (cadr vs) (car vs)) (cddr vs)) m cands))
+        ((fx= k 5)
+         (xae-mres-run (xae-mres-xs (cadr it) (nth 2 it) (cons (list 2 (xae-mres-len (cadr it)) nil) rem)) vs m cands))
+        (t (xae-mres-run (cons (list 1 (car (cadr it)))
+                           (xae-mres-xs (cdr (cadr it)) (nth 2 it) (cons (list 2 (xae-mres-len (cadr it)) nil) rem)))
+             vs m cands))))))
+
 ;; Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
 (def xae-mod-imp-only-set (syms acc)
   (cond

@@ -1905,8 +1905,19 @@ xal_st_native_prim_reject() ->
         "strbuf-push-f32!"
     ],
     Ops4 = ["bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"],
-    Calls = xal_st_native_prim_srcs(Ops, true, "a b", xal_st_native_prim_srcs(Ops4, true, "s a b k", nil)),
-    Values = xal_st_native_prim_srcs(Ops, nil, "", xal_st_native_prim_srcs(Ops4, nil, "", nil)),
+    Ops1 = ["f64->bits", "bits->f64"],
+    Calls = xal_st_native_prim_srcs(
+        Ops,
+        true,
+        "a b",
+        xal_st_native_prim_srcs(Ops4, true, "s a b k", xal_st_native_prim_srcs(Ops1, true, "a", nil))
+    ),
+    Values = xal_st_native_prim_srcs(
+        Ops,
+        nil,
+        "",
+        xal_st_native_prim_srcs(Ops4, nil, "", xal_st_native_prim_srcs(Ops1, nil, "", nil))
+    ),
     Alias = [
         "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
         "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
@@ -1928,7 +1939,7 @@ xal_st_native_prim_reject() ->
         "native-primitive-fail-closed",
         Pass,
         case al_truthy(Pass) of
-            true -> "13 unmodeled native primitives rejected in call and value position; bound locals with their names accepted";
+            true -> "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted";
             false ->
                 ("calls=" ++ case al_truthy(CallRej) of
             true -> "t";
