@@ -12,6 +12,7 @@
 
 (module exp.ml.safetensors
   (import exp.str :as s)
+  (import exp.json_scan :as js)
   (import exp.ml.runtime :as rt)
   (export st-pct-encode st-open! st-open-index! st-close! st-list! st-info! st-load! st-load-into!
           st-load-quant-w4! st-stat! st-save-begin! st-save-add! st-save-commit! st-save-abort! st-save!
@@ -306,24 +307,49 @@
   (def- data-go ((entries (list any)) (acc (list str))) -> str
     (if (null entries) (bytes-concat (reverse acc)) (data-go (cdr entries) (cons (nth 3 (car entries)) acc))))
 
-  ;; Checks dtype sizes against payload lengths and shapes.
-  (def- entries-ok ((entries (list any))) -> bool
+  ;; Byte cap of one tensor name in the native loader (RT_ST_MAX_NAME).
+  (def- max-name-bytes () -> i64 4096)
+
+  ;; Byte cap of the whole JSON header in the native loader (RT_ST_MAX_HEADER, 100 MiB).
+  (def- max-header-bytes () -> i64 104857600)
+
+  ;; True when a tensor name survives the loader: valid UTF-8 (escaped NUL is refused), at most 4096 bytes,
+  ;; not the reserved "__metadata__" member and not already used by an earlier entry.
+  (def- name-ok ((name any) (seen (map str bool))) -> bool
+    (and (stringp name) (fx<= (len name) (max-name-bytes)) (fx< (bytes-find-byte name 0 0) 0)
+         (js/valid-utf8-p name) (not (equal name "__metadata__")) (not (has seen name))))
+
+  ;; True when shape is a list of at most 8 nonnegative fixnum dims (the loader's rank limit).
+  (def- dims-ok ((xs any) (rank i64)) -> bool
+    (cond
+      ((null xs) t)
+      ((or (not (pairp xs)) (fx>= rank 8)) nil)
+      ((let ((d (car xs))) (and (fixnump d) (fx>= d 0))) (dims-ok (cdr xs) (fx+ rank 1)))
+      (t nil)))
+
+  ;; Checks names, dtype sizes, shapes and payload lengths of every entry (names unique across entries).
+  (def- entries-ok ((entries (list any)) (seen (map str bool))) -> bool
     (if (null entries)
       t
-      (let* ((e (car entries)) (es (st-dtype-size (nth 1 e))))
-        (and (fx> es 0) (fx= (len (nth 3 e)) (fx* es (prod (nth 2 e)))) (entries-ok (cdr entries))))))
+      (let* ((e (car entries)) (name (nth 0 e)) (raw (nth 3 e)) (es (st-dtype-size (nth 1 e))))
+        (and (fx> es 0) (name-ok name seen) (dims-ok (nth 2 e) 0) (stringp raw)
+             (= (len raw) (* es (prod (nth 2 e))))
+             (entries-ok (cdr entries) (put seen name t))))))
 
-  ;; Product of dims.
-  (def- prod ((xs (list i64))) -> i64
-    (if (null xs) 1 (fx* (car xs) (prod (cdr xs)))))
+  ;; Exact product of validated dims: generic multiplication cannot wrap at 61 bits.
+  (def- prod ((xs (list any))) -> int
+    (if (null xs) 1 (let ((d (car xs))) (if (fixnump d) (* d (prod (cdr xs))) 0))))
 
-  ;; Encodes (name dtype shape raw-bytes) entries as a valid safetensors image with an 8-byte aligned data start.
+  ;; Encodes (name dtype shape raw-bytes) entries as a valid safetensors image with an 8-byte aligned data start;
+  ;; any entry set the native loader would reject is an Err, never a malformed image.
   (def st-encode-raw ((entries (list any))) -> (pair sym any)
-    (if (not (entries-ok entries))
-      (cons 'err "st-encode-raw: payload length does not match dtype and shape")
+    (if (not (entries-ok entries (make-map)))
+      (cons 'err "st-encode-raw: invalid entry (dtype, shape, name, or payload length does not match dtype and shape)")
       (let* ((h (st-header-json entries))
              (pad (fxmod (fx- 8 (fxmod (fx+ 8 (len h)) 8)) 8)))
-        (cons 'ok (st-frame (cat h (s/repeat " " pad)) (data-go entries nil))))))
+        (if (fx> (fx+ (len h) pad) (max-header-bytes))
+          (cons 'err "st-encode-raw: header exceeds the 100 MiB loader limit")
+          (cons 'ok (st-frame (cat h (s/repeat " " pad)) (data-go entries nil)))))))
 
   ;; Writes a pure-Alien safetensors file atomically enough for tests (write-file).
   (def st-write-raw! ((path str) (entries (list any))) -> (pair sym any) (!fs !try)
