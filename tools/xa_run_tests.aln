@@ -1730,7 +1730,8 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/mini_alien.aln" "bench/workload_eval.aln"
+  (list "bench/prox_opt/alien_arm.aln" "bench/prox_opt/run.aln"
+        "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
                          "bench/run_bench.aln"
                          "bench/verify/verif_targets.aln"
@@ -1796,7 +1797,8 @@
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
-  (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
+  (list "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln"
+        "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
                         "tests/run_alien_s_s2_mmio_test.aln" "tests/alien_s_s2_mmio_test.aln"
@@ -2114,6 +2116,7 @@
 ;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list
+    (xrt-cmd-job "exp-prox-opt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prox_opt")) env-s wd nil)
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
     (xrt-cmd-job "exp-sig-stats-test" ""
