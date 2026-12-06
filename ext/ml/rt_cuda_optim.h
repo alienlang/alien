@@ -328,6 +328,1068 @@ enum { RT_OPTIM_KIND_G = 1, RT_OPTIM_KIND_ADAM = 2, RT_OPTIM_KIND_AMP = 3, RT_OP
     "  setp.ge.u64 %p1, %rd13, %rd12; @%p1 bra L_RED;\n" \
     "  add.u64 %rd14, %rd13, 4; setp.gt.u64 %p2, %rd14, %rd12; @%p2 bra L_TAIL;\n"
 
+/* -------------------------------------------------------------------------
+ * Training-step span kernels (OPTIM_TRAIN_*), a separate PTX module for flat-layout trainers that keep FP32
+ * master weights / Adam moments and FP32 or BF16 gradients:
+ *
+ *   OPTIM_TRAIN_SPANS_NEW <n> -> <id>; OPTIM_TRAIN_SPANS_FREE <id>
+ *       Mints / frees a span list in the private registry (its table is a private device allocation, never a slot).
+ *   OPTIM_TRAIN_SPANS <id> <first> <k> {<p> <g> <m> <v> <shadow|0> <count> <gkind> <mask|0> <rowlen>}*k
+ *       Sets spans [first, first + k) of list id (at most 27 per command; unpacks the list) (count % 4 == 0; gkind 0 = FP32 grads, 1 = BF16 grads, 2 = FP32 embedding grads whose rows
+ *       of rowlen elements are read only when their bit is set in the i32 row mask, all others being exactly 0;
+ *       optional BF16 copy of the updated weights).
+ *   OPTIM_TRAIN_SPANS_PACK <id>
+ *       Requires every span set and live and no written range (p, m, v, shadow) overlapping any other operand of
+ *       the list; uploads the table after a stream sync. Not during capture.
+ *   OPTIM_TRAIN_SPAN_SUMSQ <id> <state>
+ *       state[1] += sum over the gkind 0 / 1 spans of g^2 (the XFORM optimizer state f32[8] of XFORM_OPT_BEGIN).
+ *   OPTIM_TRAIN_EMBED_BWD <dout> <ids> <prev> <grad> <mask> <m> <d> <v>
+ *       Row-sparse embedding backward without a full zero fill: zeroes the grad rows (and mask bits) of the
+ *       previous call's tokens (prev, i64 [m]), then grad[ids[t]] += dout[t] (FP32 atomics, ids outside [0, v)
+ *       skipped, like XFORM_EMBED_BWD), sets the touched rows' mask bits and stores ids into prev. The grad and
+ *       mask start zeroed; prev starts with any valid ids.
+ *   OPTIM_TRAIN_EMBED_SUMSQ <grad> <ids> <m> <d> <v> <state>
+ *       state[1] += sum of grad[r]^2 over the distinct rows r in ids (the only nonzero embedding grad rows).
+ *   OPTIM_TRAIN_SPAN_ADAMW <id> <state> <lr> <b1> <b2> <eps> <wd> <max_norm>
+ *       XFORM_ADAMW over every span: identical element arithmetic and clip_coef = min(1, max_norm /
+ *       (sqrt(state[1]) + 1e-6)), step size state[2] and sqrt bias correction state[3]. Both span ops require a
+ *       packed list whose operands are still live and disjoint from the state; under capture they register every
+ *       operand with the graph (checked before each replay) and park the table while the graph lives.
+ *   OPTIM_TRAIN_SPLITK_REDUCE <parts> <nsplit> <n> <out>
+ *       out[i] = sum_s parts[s * n + i] (FP32 partial products of a split-K GEMM) into an FP32 or BF16 out.
+ *
+ * RT_TRAIN_OPT_SOURCE (nvcc 12.8 -arch=sm_80 -ptx -O3 -I<shim dir> with the shim cuda_runtime.h of
+ * rt_cuda_xform_ops.h, ".version" pinned to 7.0, module header, comment lines and blank lines dropped):
+
+typedef unsigned long long to_u64;
+typedef long long to_i64;
+struct __align__(16) to_f4 { float x, y, z, w; };
+
+__device__ __forceinline__ to_f4 to_ld4(const float *p) {
+    to_f4 r;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ void to_st4(float *p, to_f4 r) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(p), "f"(r.x), "f"(r.y), "f"(r.z), "f"(r.w)
+                 : "memory");
+}
+// Four BF16 values (8 bytes) widened to FP32.
+__device__ __forceinline__ to_f4 to_ldbf4(const unsigned short *p) {
+    unsigned a, b;
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(a), "=r"(b) : "l"(p));
+    to_f4 r;
+    r.x = __int_as_float(a << 16); r.y = __int_as_float(a & 0xffff0000u);
+    r.z = __int_as_float(b << 16); r.w = __int_as_float(b & 0xffff0000u);
+    return r;
+}
+__device__ __forceinline__ unsigned to_pack(float lo, float hi) {
+    unsigned r;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+}
+__device__ __forceinline__ void to_stbf4(unsigned short *p, to_f4 x) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(p), "r"(to_pack(x.x, x.y)), "r"(to_pack(x.z, x.w))
+                 : "memory");
+}
+__device__ __forceinline__ float to_shfl_down(float x, int d) {
+    float r;
+    asm volatile("shfl.sync.down.b32 %0, %1, %2, 31, -1;" : "=f"(r) : "f"(x), "r"(d));
+    return r;
+}
+
+// One AdamW element update in XFORM_ADAMW's (PyTorch foreach) operation order.
+__device__ __forceinline__ float to_adamw(float pi, float gi, float &mi, float &vi, float decay, float one_m_b1,
+                                          float b2, float one_m_b2, float eps, float step_size, float bc2s) {
+    pi = pi * decay;
+    mi = mi + one_m_b1 * (gi - mi);
+    vi = vi * b2;
+    vi = vi + (one_m_b2 * gi) * gi;
+    float denom = sqrtf(vi) / bc2s + eps;
+    return pi + (-step_size) * (mi / denom);
+}
+
+// Span table entry: p, g, m, v, shadow (0 = none), count, gkind | rowlen << 32 (0 FP32, 1 BF16, 2 row-masked
+// FP32), row mask (gkind 2).
+extern "C" __global__ void __launch_bounds__(256)
+alien_train_span_adamw(const to_u64 *table, int nspans, const float *state, float decay, float one_m_b1, float b2,
+                       float one_m_b2, float eps, float max_norm) {
+    float clip = 1.f;
+    if (max_norm > 0.f) {
+        float c = max_norm / (sqrtf(state[1]) + 1e-6f);
+        clip = c < 1.f ? c : 1.f;
+    }
+    const float step_size = state[2], bc2s = state[3];
+    const to_i64 tid = (to_i64)blockIdx.x * blockDim.x + threadIdx.x, stride = (to_i64)gridDim.x * blockDim.x;
+    for (int s = 0; s < nspans; ++s) {
+        const to_u64 *e = table + 8 * s;
+        float *p = (float *)e[0], *m = (float *)e[2], *v = (float *)e[3];
+        unsigned short *sh = (unsigned short *)e[4];
+        const to_i64 nv = (to_i64)(e[5] >> 2);
+        const unsigned kind = (unsigned)(e[6] & 0xffu), rowlen = (unsigned)(e[6] >> 32);
+        const unsigned *mask = (const unsigned *)e[7];
+        for (to_i64 i = tid; i < nv; i += stride) {
+            to_f4 P = to_ld4(p + 4 * i), M = to_ld4(m + 4 * i), V = to_ld4(v + 4 * i);
+            to_f4 G = {0.f, 0.f, 0.f, 0.f};
+            if (kind == 1) {
+                G = to_ldbf4((const unsigned short *)e[1] + 4 * i);
+            } else if (kind == 0) {
+                G = to_ld4((const float *)e[1] + 4 * i);
+            } else {
+                const unsigned row = (unsigned)(4 * i) / rowlen;  // count < 2^31 for gkind 2
+                if ((mask[row >> 5] >> (row & 31)) & 1u) G = to_ld4((const float *)e[1] + 4 * i);
+            }
+            P.x = to_adamw(P.x, G.x * clip, M.x, V.x, decay, one_m_b1, b2, one_m_b2, eps, step_size, bc2s);
+            P.y = to_adamw(P.y, G.y * clip, M.y, V.y, decay, one_m_b1, b2, one_m_b2, eps, step_size, bc2s);
+            P.z = to_adamw(P.z, G.z * clip, M.z, V.z, decay, one_m_b1, b2, one_m_b2, eps, step_size, bc2s);
+            P.w = to_adamw(P.w, G.w * clip, M.w, V.w, decay, one_m_b1, b2, one_m_b2, eps, step_size, bc2s);
+            to_st4(p + 4 * i, P);
+            to_st4(m + 4 * i, M);
+            to_st4(v + 4 * i, V);
+            if (sh) to_stbf4(sh + 4 * i, P);
+        }
+    }
+}
+
+// state[1] += sum of g^2 over every span (per-CTA partial, one FP32 atomic per CTA).
+extern "C" __global__ void __launch_bounds__(256)
+alien_train_span_sumsq(const to_u64 *table, int nspans, float *state) {
+    __shared__ float part[8];
+    float a = 0.f;
+    const to_i64 tid = (to_i64)blockIdx.x * blockDim.x + threadIdx.x, stride = (to_i64)gridDim.x * blockDim.x;
+    for (int s = 0; s < nspans; ++s) {
+        const to_u64 *e = table + 8 * s;
+        const to_i64 nv = (to_i64)(e[5] >> 2);
+        const unsigned kind = (unsigned)(e[6] & 0xffu);
+        if (kind == 2) continue;  // row-sparse embedding grads: OPTIM_TRAIN_EMBED_SUMSQ
+        const bool gb = kind == 1;
+        // Two independent 16-byte (or 8-byte) loads in flight per thread and iteration.
+        to_i64 i = tid;
+        for (; i + stride < nv; i += 2 * stride) {
+            to_f4 G = gb ? to_ldbf4((const unsigned short *)e[1] + 4 * i) : to_ld4((const float *)e[1] + 4 * i);
+            to_f4 H = gb ? to_ldbf4((const unsigned short *)e[1] + 4 * (i + stride))
+                         : to_ld4((const float *)e[1] + 4 * (i + stride));
+            a += G.x * G.x + G.y * G.y + G.z * G.z + G.w * G.w;
+            a += H.x * H.x + H.y * H.y + H.z * H.z + H.w * H.w;
+        }
+        if (i < nv) {
+            to_f4 G = gb ? to_ldbf4((const unsigned short *)e[1] + 4 * i) : to_ld4((const float *)e[1] + 4 * i);
+            a += G.x * G.x + G.y * G.y + G.z * G.z + G.w * G.w;
+        }
+    }
+    for (int d = 16; d > 0; d >>= 1) a += to_shfl_down(a, d);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = a;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.f;
+        for (int w = 0; w < (int)(blockDim.x >> 5); ++w) t += part[w];
+        atomicAdd(state + 1, t);
+    }
+}
+
+// Zeroes the grad rows of the previous tokens and clears their row-mask bits (one CTA per token, grid-stride).
+extern "C" __global__ void __launch_bounds__(256)
+alien_train_embed_clear(const to_i64 *prev, float *grad, unsigned *mask, int m, int d, int v) {
+    for (int t = blockIdx.x; t < m; t += gridDim.x) {
+        const to_i64 id = prev[t];
+        if (id < 0 || id >= v) continue;
+        float *row = grad + id * d;
+        const to_f4 z = {0.f, 0.f, 0.f, 0.f};
+        for (int j = 4 * threadIdx.x; j < d; j += 4 * blockDim.x) to_st4(row + j, z);
+        if (threadIdx.x == 0)
+            asm volatile("red.global.and.b32 [%0], %1;" :: "l"(mask + (id >> 5)), "r"(~(1u << (id & 31))) : "memory");
+    }
+}
+
+// grad[ids[t]] += dout[t] for ids in [0, v), sets the touched rows' mask bits and records ids in prev.
+extern "C" __global__ void __launch_bounds__(256)
+alien_train_embed_scatter(const float *dout, const to_i64 *ids, to_i64 *prev, float *grad, unsigned *mask, int m,
+                          int d, int v) {
+    for (int t = blockIdx.x; t < m; t += gridDim.x) {
+        const to_i64 id = ids[t];
+        if (threadIdx.x == 0) prev[t] = id;
+        if (id < 0 || id >= v) continue;
+        float *row = grad + id * d;
+        const float *src = dout + (to_i64)t * d;
+        for (int j = threadIdx.x; j < d; j += blockDim.x) atomicAdd(row + j, src[j]);
+        if (threadIdx.x == 0)
+            asm volatile("red.global.or.b32 [%0], %1;" :: "l"(mask + (id >> 5)), "r"(1u << (id & 31)) : "memory");
+    }
+}
+
+// state[1] += ||grad[r]||^2 over the distinct rows r = ids[t] (first occurrence of each id only).
+extern "C" __global__ void __launch_bounds__(256)
+alien_train_embed_sumsq(const float *grad, const to_i64 *ids, int m, int d, int v, float *state) {
+    __shared__ float part[8];
+    float a = 0.f;
+    for (int t = blockIdx.x; t < m; t += gridDim.x) {
+        const to_i64 id = ids[t];
+        unsigned hit = 0u;
+        for (int u = threadIdx.x; u < t; u += blockDim.x) hit |= ids[u] == id ? 1u : 0u;
+        // Block-wide OR of the per-thread hits (a barrier reduction, no shared flag).
+        unsigned dup;
+        asm volatile("{ .reg .pred p, q; setp.ne.u32 p, %1, 0; bar.red.or.pred q, 0, p; selp.u32 %0, 1, 0, q; }"
+                     : "=r"(dup) : "r"(hit) : "memory");
+        if (!dup && id >= 0 && id < v) {
+            const float *row = grad + id * d;
+            for (int j = threadIdx.x; j < d; j += blockDim.x) a += row[j] * row[j];
+        }
+    }
+    for (int k = 16; k > 0; k >>= 1) a += to_shfl_down(a, k);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = a;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.f;
+        for (int w = 0; w < (int)(blockDim.x >> 5); ++w) tot += part[w];
+        atomicAdd(state + 1, tot);
+    }
+}
+
+// out[i] = sum_s parts[s * n + i] (n % 4 == 0), FP32 or BF16 (RNE) output.
+extern "C" __global__ void __launch_bounds__(256)
+alien_train_splitk_reduce(const float *parts, int nsplit, to_i64 n, void *out, int out_bf16) {
+    const to_i64 nv = n >> 2, stride = (to_i64)gridDim.x * blockDim.x;
+    for (to_i64 i = (to_i64)blockIdx.x * blockDim.x + threadIdx.x; i < nv; i += stride) {
+        to_f4 a = to_ld4(parts + 4 * i);
+        for (int s = 1; s < nsplit; ++s) {
+            const to_f4 b = to_ld4(parts + (to_i64)s * n + 4 * i);
+            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+        }
+        if (out_bf16) to_stbf4((unsigned short *)out + 4 * i, a);
+        else to_st4((float *)out + 4 * i, a);
+    }
+}
+*/
+#define RT_TRAIN_OPT_PTX \
+    ".visible .entry alien_train_span_adamw(\n" \
+    " .param .u64 alien_train_span_adamw_param_0,\n" \
+    " .param .u32 alien_train_span_adamw_param_1,\n" \
+    " .param .u64 alien_train_span_adamw_param_2,\n" \
+    " .param .f32 alien_train_span_adamw_param_3,\n" \
+    " .param .f32 alien_train_span_adamw_param_4,\n" \
+    " .param .f32 alien_train_span_adamw_param_5,\n" \
+    " .param .f32 alien_train_span_adamw_param_6,\n" \
+    " .param .f32 alien_train_span_adamw_param_7,\n" \
+    " .param .f32 alien_train_span_adamw_param_8\n" \
+    ")\n" \
+    ".maxntid 256, 1, 1\n" \
+    "{\n" \
+    " .reg .pred  %p<10>;\n" \
+    " .reg .b16  %rs<3>;\n" \
+    " .reg .f32  %f<137>;\n" \
+    " .reg .b32  %r<42>;\n" \
+    " .reg .b64  %rd<47>;\n" \
+    " ld.param.u64  %rd17, [alien_train_span_adamw_param_0];\n" \
+    " ld.param.u32  %r4, [alien_train_span_adamw_param_1];\n" \
+    " ld.param.u64  %rd18, [alien_train_span_adamw_param_2];\n" \
+    " ld.param.f32  %f37, [alien_train_span_adamw_param_3];\n" \
+    " ld.param.f32  %f38, [alien_train_span_adamw_param_4];\n" \
+    " ld.param.f32  %f39, [alien_train_span_adamw_param_5];\n" \
+    " ld.param.f32  %f40, [alien_train_span_adamw_param_6];\n" \
+    " ld.param.f32  %f41, [alien_train_span_adamw_param_7];\n" \
+    " ld.param.f32  %f42, [alien_train_span_adamw_param_8];\n" \
+    " cvta.to.global.u64  %rd1, %rd18;\n" \
+    " setp.leu.f32  %p1, %f42, 0f00000000;\n" \
+    " mov.f32  %f132, 0f3F800000;\n" \
+    " @%p1 bra  $L__BB0_2;\n" \
+    " ld.global.f32  %f44, [%rd1+4];\n" \
+    " sqrt.rn.f32  %f45, %f44;\n" \
+    " add.f32  %f46, %f45, 0f358637BD;\n" \
+    " div.rn.f32  %f47, %f42, %f46;\n" \
+    " min.f32  %f132, %f47, 0f3F800000;\n" \
+    "$L__BB0_2:\n" \
+    " ld.global.f32  %f3, [%rd1+8];\n" \
+    " ld.global.f32  %f4, [%rd1+12];\n" \
+    " mov.u32 %r5, %ctaid.x;\n" \
+    " mov.u32 %r8, %ntid.x;\n" \
+    " mul.wide.u32  %rd19, %r8, %r5;\n" \
+    " mov.u32 %r11, %tid.x;\n" \
+    " cvt.u64.u32  %rd20, %r11;\n" \
+    " add.s64  %rd2, %rd19, %rd20;\n" \
+    " mov.u32 %r14, %nctaid.x;\n" \
+    " mov.u32 %r17, %ntid.x;\n" \
+    " mul.wide.u32  %rd3, %r17, %r14;\n" \
+    " setp.lt.s32  %p2, %r4, 1;\n" \
+    " @%p2 bra  $L__BB0_16;\n" \
+    " mov.u32  %r41, 0;\n" \
+    " cvta.to.global.u64  %rd21, %rd17;\n" \
+    "$L__BB0_4:\n" \
+    " shl.b32  %r21, %r41, 3;\n" \
+    " mul.wide.s32  %rd22, %r21, 8;\n" \
+    " add.s64  %rd4, %rd21, %rd22;\n" \
+    " ld.global.u64  %rd5, [%rd4+32];\n" \
+    " ld.global.u64  %rd23, [%rd4+40];\n" \
+    " shr.u64  %rd6, %rd23, 2;\n" \
+    " setp.ge.u64  %p3, %rd2, %rd6;\n" \
+    " @%p3 bra  $L__BB0_15;\n" \
+    " ld.global.u64  %rd7, [%rd4];\n" \
+    " ld.global.u64  %rd8, [%rd4+16];\n" \
+    " ld.global.u64  %rd9, [%rd4+24];\n" \
+    " ld.global.u64  %rd24, [%rd4+48];\n" \
+    " ld.global.u64  %rd10, [%rd4+56];\n" \
+    " cvt.u16.u64  %rs1, %rd24;\n" \
+    " shr.u64  %rd25, %rd24, 32;\n" \
+    " cvt.u32.u64  %r2, %rd25;\n" \
+    " mov.u64  %rd46, %rd2;\n" \
+    "$L__BB0_6:\n" \
+    " shl.b64  %rd12, %rd46, 2;\n" \
+    " shl.b64  %rd29, %rd46, 4;\n" \
+    " add.s64  %rd26, %rd7, %rd29;\n" \
+    " ld.global.cs.v4.f32 {%f48, %f49, %f50, %f51}, [%rd26];\n" \
+    " add.s64  %rd27, %rd8, %rd29;\n" \
+    " ld.global.cs.v4.f32 {%f52, %f53, %f54, %f55}, [%rd27];\n" \
+    " add.s64  %rd28, %rd9, %rd29;\n" \
+    " ld.global.cs.v4.f32 {%f56, %f57, %f58, %f59}, [%rd28];\n" \
+    " and.b16   %rs2, %rs1, 255;\n" \
+    " setp.eq.s16  %p4, %rs2, 1;\n" \
+    " @%p4 bra  $L__BB0_9;\n" \
+    " setp.ne.s16  %p5, %rs2, 0;\n" \
+    " @%p5 bra  $L__BB0_10;\n" \
+    " ld.global.u64  %rd31, [%rd4+8];\n" \
+    " shl.b64  %rd32, %rd12, 2;\n" \
+    " add.s64  %rd30, %rd31, %rd32;\n" \
+    " ld.global.cs.v4.f32 {%f136, %f135, %f134, %f133}, [%rd30];\n" \
+    " bra.uni  $L__BB0_12;\n" \
+    "$L__BB0_9:\n" \
+    " ld.global.u64  %rd34, [%rd4+8];\n" \
+    " shl.b64  %rd35, %rd12, 1;\n" \
+    " add.s64  %rd33, %rd34, %rd35;\n" \
+    " ld.global.cs.v2.u32 {%r22, %r23}, [%rd33];\n" \
+    " shl.b32  %r24, %r22, 16;\n" \
+    " mov.b32 %f136, %r24;\n" \
+    " and.b32   %r25, %r22, -65536;\n" \
+    " mov.b32 %f135, %r25;\n" \
+    " shl.b32  %r26, %r23, 16;\n" \
+    " mov.b32 %f134, %r26;\n" \
+    " and.b32   %r27, %r23, -65536;\n" \
+    " mov.b32 %f133, %r27;\n" \
+    " bra.uni  $L__BB0_12;\n" \
+    "$L__BB0_10:\n" \
+    " cvt.u32.u64  %r28, %rd46;\n" \
+    " shl.b32  %r29, %r28, 2;\n" \
+    " div.u32  %r30, %r29, %r2;\n" \
+    " shr.u32  %r31, %r30, 5;\n" \
+    " mul.wide.u32  %rd36, %r31, 4;\n" \
+    " add.s64  %rd37, %rd10, %rd36;\n" \
+    " and.b32   %r32, %r30, 31;\n" \
+    " mov.u32  %r33, 1;\n" \
+    " shl.b32  %r34, %r33, %r32;\n" \
+    " ld.u32  %r35, [%rd37];\n" \
+    " and.b32   %r36, %r34, %r35;\n" \
+    " setp.eq.s32  %p6, %r36, 0;\n" \
+    " mov.f32  %f133, 0f00000000;\n" \
+    " mov.f32  %f134, %f133;\n" \
+    " mov.f32  %f135, %f133;\n" \
+    " mov.f32  %f136, %f133;\n" \
+    " @%p6 bra  $L__BB0_12;\n" \
+    " ld.global.u64  %rd39, [%rd4+8];\n" \
+    " shl.b64  %rd40, %rd12, 2;\n" \
+    " add.s64  %rd38, %rd39, %rd40;\n" \
+    " ld.global.cs.v4.f32 {%f136, %f135, %f134, %f133}, [%rd38];\n" \
+    "$L__BB0_12:\n" \
+    " mul.f32  %f88, %f132, %f136;\n" \
+    " sub.f32  %f89, %f88, %f52;\n" \
+    " fma.rn.f32  %f80, %f89, %f38, %f52;\n" \
+    " mul.f32  %f90, %f88, %f40;\n" \
+    " mul.f32  %f91, %f88, %f90;\n" \
+    " fma.rn.f32  %f84, %f56, %f39, %f91;\n" \
+    " sqrt.rn.f32  %f92, %f84;\n" \
+    " div.rn.f32  %f93, %f92, %f4;\n" \
+    " add.f32  %f94, %f93, %f41;\n" \
+    " div.rn.f32  %f95, %f80, %f94;\n" \
+    " mul.f32  %f96, %f3, %f95;\n" \
+    " mul.f32  %f97, %f48, %f37;\n" \
+    " sub.f32  %f76, %f97, %f96;\n" \
+    " mul.f32  %f98, %f132, %f135;\n" \
+    " sub.f32  %f99, %f98, %f53;\n" \
+    " fma.rn.f32  %f81, %f99, %f38, %f53;\n" \
+    " mul.f32  %f100, %f98, %f40;\n" \
+    " mul.f32  %f101, %f98, %f100;\n" \
+    " fma.rn.f32  %f85, %f57, %f39, %f101;\n" \
+    " sqrt.rn.f32  %f102, %f85;\n" \
+    " div.rn.f32  %f103, %f102, %f4;\n" \
+    " add.f32  %f104, %f103, %f41;\n" \
+    " div.rn.f32  %f105, %f81, %f104;\n" \
+    " mul.f32  %f106, %f3, %f105;\n" \
+    " mul.f32  %f107, %f49, %f37;\n" \
+    " sub.f32  %f77, %f107, %f106;\n" \
+    " mul.f32  %f108, %f132, %f134;\n" \
+    " sub.f32  %f109, %f108, %f54;\n" \
+    " fma.rn.f32  %f82, %f109, %f38, %f54;\n" \
+    " mul.f32  %f110, %f108, %f40;\n" \
+    " mul.f32  %f111, %f108, %f110;\n" \
+    " fma.rn.f32  %f86, %f58, %f39, %f111;\n" \
+    " sqrt.rn.f32  %f112, %f86;\n" \
+    " div.rn.f32  %f113, %f112, %f4;\n" \
+    " add.f32  %f114, %f113, %f41;\n" \
+    " div.rn.f32  %f115, %f82, %f114;\n" \
+    " mul.f32  %f116, %f3, %f115;\n" \
+    " mul.f32  %f117, %f50, %f37;\n" \
+    " sub.f32  %f78, %f117, %f116;\n" \
+    " mul.f32  %f118, %f132, %f133;\n" \
+    " sub.f32  %f119, %f118, %f55;\n" \
+    " fma.rn.f32  %f83, %f119, %f38, %f55;\n" \
+    " mul.f32  %f120, %f118, %f40;\n" \
+    " mul.f32  %f121, %f118, %f120;\n" \
+    " fma.rn.f32  %f87, %f59, %f39, %f121;\n" \
+    " sqrt.rn.f32  %f122, %f87;\n" \
+    " div.rn.f32  %f123, %f122, %f4;\n" \
+    " add.f32  %f124, %f123, %f41;\n" \
+    " div.rn.f32  %f125, %f83, %f124;\n" \
+    " mul.f32  %f126, %f3, %f125;\n" \
+    " mul.f32  %f127, %f51, %f37;\n" \
+    " sub.f32  %f79, %f127, %f126;\n" \
+    " st.global.cs.v4.f32 [%rd26], {%f76, %f77, %f78, %f79};\n" \
+    " st.global.cs.v4.f32 [%rd27], {%f80, %f81, %f82, %f83};\n" \
+    " st.global.cs.v4.f32 [%rd28], {%f84, %f85, %f86, %f87};\n" \
+    " setp.eq.s64  %p7, %rd5, 0;\n" \
+    " @%p7 bra  $L__BB0_14;\n" \
+    " shl.b64  %rd45, %rd12, 1;\n" \
+    " add.s64  %rd44, %rd5, %rd45;\n" \
+    " cvt.rn.bf16x2.f32 %r37, %f77, %f76;\n" \
+    " cvt.rn.bf16x2.f32 %r38, %f79, %f78;\n" \
+    " st.global.cs.v2.u32 [%rd44], {%r37, %r38};\n" \
+    "$L__BB0_14:\n" \
+    " add.s64  %rd46, %rd46, %rd3;\n" \
+    " setp.lt.u64  %p8, %rd46, %rd6;\n" \
+    " @%p8 bra  $L__BB0_6;\n" \
+    "$L__BB0_15:\n" \
+    " add.s32  %r41, %r41, 1;\n" \
+    " setp.lt.s32  %p9, %r41, %r4;\n" \
+    " @%p9 bra  $L__BB0_4;\n" \
+    "$L__BB0_16:\n" \
+    " ret;\n" \
+    "}\n" \
+    ".visible .entry alien_train_span_sumsq(\n" \
+    " .param .u64 alien_train_span_sumsq_param_0,\n" \
+    " .param .u32 alien_train_span_sumsq_param_1,\n" \
+    " .param .u64 alien_train_span_sumsq_param_2\n" \
+    ")\n" \
+    ".maxntid 256, 1, 1\n" \
+    "{\n" \
+    " .reg .pred  %p<14>;\n" \
+    " .reg .f32  %f<121>;\n" \
+    " .reg .b32  %r<76>;\n" \
+    " .reg .b64  %rd<38>;\n" \
+    " .shared .align 4 .b8 _ZZ22alien_train_span_sumsqE4part[32];\n" \
+    " ld.param.u64  %rd15, [alien_train_span_sumsq_param_0];\n" \
+    " ld.param.u32  %r8, [alien_train_span_sumsq_param_1];\n" \
+    " ld.param.u64  %rd16, [alien_train_span_sumsq_param_2];\n" \
+    " mov.u32 %r9, %ctaid.x;\n" \
+    " mov.u32 %r12, %ntid.x;\n" \
+    " mul.wide.u32  %rd17, %r12, %r9;\n" \
+    " mov.u32 %r15, %tid.x;\n" \
+    " cvt.u64.u32  %rd18, %r15;\n" \
+    " add.s64  %rd1, %rd17, %rd18;\n" \
+    " mov.u32 %r18, %nctaid.x;\n" \
+    " mov.u32 %r21, %ntid.x;\n" \
+    " mul.wide.u32  %rd2, %r21, %r18;\n" \
+    " setp.lt.s32  %p1, %r8, 1;\n" \
+    " mov.f32  %f117, 0f00000000;\n" \
+    " @%p1 bra  $L__BB1_18;\n" \
+    " add.s64  %rd3, %rd1, %rd2;\n" \
+    " shl.b64  %rd4, %rd2, 1;\n" \
+    " mov.u32  %r73, 0;\n" \
+    " mov.f32  %f117, 0f00000000;\n" \
+    " cvta.to.global.u64  %rd19, %rd15;\n" \
+    "$L__BB1_2:\n" \
+    " shl.b32  %r25, %r73, 3;\n" \
+    " mul.wide.s32  %rd20, %r25, 8;\n" \
+    " add.s64  %rd5, %rd19, %rd20;\n" \
+    " ld.global.u64  %rd21, [%rd5+40];\n" \
+    " shr.u64  %rd6, %rd21, 2;\n" \
+    " ld.global.u8  %r2, [%rd5+48];\n" \
+    " setp.eq.s32  %p2, %r2, 2;\n" \
+    " @%p2 bra  $L__BB1_17;\n" \
+    " setp.ge.u64  %p3, %rd3, %rd6;\n" \
+    " mov.u64  %rd37, %rd1;\n" \
+    " @%p3 bra  $L__BB1_12;\n" \
+    " mov.u64  %rd35, %rd3;\n" \
+    " mov.u64  %rd37, %rd1;\n" \
+    "$L__BB1_5:\n" \
+    " ld.global.u64  %rd9, [%rd5+8];\n" \
+    " setp.eq.s32  %p4, %r2, 1;\n" \
+    " @%p4 bra  $L__BB1_7;\n" \
+    " bra.uni  $L__BB1_6;\n" \
+    "$L__BB1_7:\n" \
+    " shl.b64  %rd25, %rd37, 3;\n" \
+    " add.s64  %rd24, %rd9, %rd25;\n" \
+    " ld.global.cs.v2.u32 {%r26, %r27}, [%rd24];\n" \
+    " shl.b32  %r28, %r26, 16;\n" \
+    " mov.b32 %f104, %r28;\n" \
+    " and.b32   %r29, %r26, -65536;\n" \
+    " mov.b32 %f105, %r29;\n" \
+    " shl.b32  %r30, %r27, 16;\n" \
+    " mov.b32 %f106, %r30;\n" \
+    " and.b32   %r31, %r27, -65536;\n" \
+    " mov.b32 %f107, %r31;\n" \
+    " bra.uni  $L__BB1_8;\n" \
+    "$L__BB1_6:\n" \
+    " shl.b64  %rd23, %rd37, 4;\n" \
+    " add.s64  %rd22, %rd9, %rd23;\n" \
+    " ld.global.cs.v4.f32 {%f104, %f105, %f106, %f107}, [%rd22];\n" \
+    "$L__BB1_8:\n" \
+    " ld.global.u64  %rd10, [%rd5+8];\n" \
+    " @%p4 bra  $L__BB1_10;\n" \
+    " bra.uni  $L__BB1_9;\n" \
+    "$L__BB1_10:\n" \
+    " shl.b64  %rd29, %rd35, 3;\n" \
+    " add.s64  %rd28, %rd10, %rd29;\n" \
+    " ld.global.cs.v2.u32 {%r32, %r33}, [%rd28];\n" \
+    " shl.b32  %r34, %r32, 16;\n" \
+    " mov.b32 %f108, %r34;\n" \
+    " and.b32   %r35, %r32, -65536;\n" \
+    " mov.b32 %f109, %r35;\n" \
+    " shl.b32  %r36, %r33, 16;\n" \
+    " mov.b32 %f110, %r36;\n" \
+    " and.b32   %r37, %r33, -65536;\n" \
+    " mov.b32 %f111, %r37;\n" \
+    " bra.uni  $L__BB1_11;\n" \
+    "$L__BB1_9:\n" \
+    " shl.b64  %rd27, %rd35, 4;\n" \
+    " add.s64  %rd26, %rd10, %rd27;\n" \
+    " ld.global.cs.v4.f32 {%f108, %f109, %f110, %f111}, [%rd26];\n" \
+    "$L__BB1_11:\n" \
+    " mul.f32  %f66, %f105, %f105;\n" \
+    " fma.rn.f32  %f67, %f104, %f104, %f66;\n" \
+    " fma.rn.f32  %f68, %f106, %f106, %f67;\n" \
+    " fma.rn.f32  %f69, %f107, %f107, %f68;\n" \
+    " add.f32  %f70, %f117, %f69;\n" \
+    " mul.f32  %f71, %f109, %f109;\n" \
+    " fma.rn.f32  %f72, %f108, %f108, %f71;\n" \
+    " fma.rn.f32  %f73, %f110, %f110, %f72;\n" \
+    " fma.rn.f32  %f74, %f111, %f111, %f73;\n" \
+    " add.f32  %f117, %f70, %f74;\n" \
+    " add.s64  %rd37, %rd37, %rd4;\n" \
+    " add.s64  %rd35, %rd37, %rd2;\n" \
+    " setp.lt.u64  %p6, %rd35, %rd6;\n" \
+    " @%p6 bra  $L__BB1_5;\n" \
+    "$L__BB1_12:\n" \
+    " setp.ge.s64  %p7, %rd37, %rd6;\n" \
+    " @%p7 bra  $L__BB1_17;\n" \
+    " setp.eq.s32  %p8, %r2, 1;\n" \
+    " ld.global.u64  %rd14, [%rd5+8];\n" \
+    " @%p8 bra  $L__BB1_15;\n" \
+    " bra.uni  $L__BB1_14;\n" \
+    "$L__BB1_15:\n" \
+    " shl.b64  %rd33, %rd37, 3;\n" \
+    " add.s64  %rd32, %rd14, %rd33;\n" \
+    " ld.global.cs.v2.u32 {%r38, %r39}, [%rd32];\n" \
+    " shl.b32  %r40, %r38, 16;\n" \
+    " mov.b32 %f113, %r40;\n" \
+    " and.b32   %r41, %r38, -65536;\n" \
+    " mov.b32 %f114, %r41;\n" \
+    " shl.b32  %r42, %r39, 16;\n" \
+    " mov.b32 %f115, %r42;\n" \
+    " and.b32   %r43, %r39, -65536;\n" \
+    " mov.b32 %f116, %r43;\n" \
+    " bra.uni  $L__BB1_16;\n" \
+    "$L__BB1_14:\n" \
+    " shl.b64  %rd31, %rd37, 4;\n" \
+    " add.s64  %rd30, %rd14, %rd31;\n" \
+    " ld.global.cs.v4.f32 {%f113, %f114, %f115, %f116}, [%rd30];\n" \
+    "$L__BB1_16:\n" \
+    " mul.f32  %f83, %f114, %f114;\n" \
+    " fma.rn.f32  %f84, %f113, %f113, %f83;\n" \
+    " fma.rn.f32  %f85, %f115, %f115, %f84;\n" \
+    " fma.rn.f32  %f86, %f116, %f116, %f85;\n" \
+    " add.f32  %f117, %f117, %f86;\n" \
+    "$L__BB1_17:\n" \
+    " add.s32  %r73, %r73, 1;\n" \
+    " setp.lt.s32  %p9, %r73, %r8;\n" \
+    " @%p9 bra  $L__BB1_2;\n" \
+    "$L__BB1_18:\n" \
+    " mov.u32  %r44, 16;\n" \
+    " shfl.sync.down.b32 %f87, %f117, %r44, 31, -1;\n" \
+    " add.f32  %f90, %f117, %f87;\n" \
+    " mov.u32  %r45, 8;\n" \
+    " shfl.sync.down.b32 %f89, %f90, %r45, 31, -1;\n" \
+    " add.f32  %f92, %f90, %f89;\n" \
+    " mov.u32  %r46, 4;\n" \
+    " shfl.sync.down.b32 %f91, %f92, %r46, 31, -1;\n" \
+    " add.f32  %f94, %f92, %f91;\n" \
+    " mov.u32  %r47, 2;\n" \
+    " shfl.sync.down.b32 %f93, %f94, %r47, 31, -1;\n" \
+    " add.f32  %f96, %f94, %f93;\n" \
+    " mov.u32  %r48, 1;\n" \
+    " shfl.sync.down.b32 %f95, %f96, %r48, 31, -1;\n" \
+    " add.f32  %f44, %f96, %f95;\n" \
+    " mov.u32 %r49, %tid.x;\n" \
+    " and.b32   %r52, %r49, 31;\n" \
+    " setp.ne.s32  %p10, %r52, 0;\n" \
+    " @%p10 bra  $L__BB1_20;\n" \
+    " mov.u32 %r53, %tid.x;\n" \
+    " shr.u32  %r56, %r53, 3;\n" \
+    " and.b32   %r57, %r56, 536870908;\n" \
+    " mov.u32  %r58, _ZZ22alien_train_span_sumsqE4part;\n" \
+    " add.s32  %r59, %r58, %r57;\n" \
+    " st.shared.f32  [%r59], %f44;\n" \
+    "$L__BB1_20:\n" \
+    " bar.sync 0;\n" \
+    " mov.u32 %r60, %tid.x;\n" \
+    " setp.ne.s32  %p11, %r60, 0;\n" \
+    " @%p11 bra  $L__BB1_25;\n" \
+    " mov.u32 %r63, %ntid.x;\n" \
+    " and.b32   %r66, %r63, -32;\n" \
+    " setp.eq.s32  %p12, %r66, 0;\n" \
+    " mov.f32  %f120, 0f00000000;\n" \
+    " @%p12 bra  $L__BB1_24;\n" \
+    " mov.f32  %f120, 0f00000000;\n" \
+    " mov.u32  %r75, 0;\n" \
+    " mov.u32  %r74, _ZZ22alien_train_span_sumsqE4part;\n" \
+    " mov.u32 %r69, %ntid.x;\n" \
+    " shr.u32  %r72, %r69, 5;\n" \
+    "$L__BB1_23:\n" \
+    " ld.shared.f32  %f99, [%r74];\n" \
+    " add.f32  %f120, %f120, %f99;\n" \
+    " add.s32  %r74, %r74, 4;\n" \
+    " add.s32  %r75, %r75, 1;\n" \
+    " setp.lt.u32  %p13, %r75, %r72;\n" \
+    " @%p13 bra  $L__BB1_23;\n" \
+    "$L__BB1_24:\n" \
+    " add.s64  %rd34, %rd16, 4;\n" \
+    " atom.add.f32 %f100, [%rd34], %f120;\n" \
+    "$L__BB1_25:\n" \
+    " ret;\n" \
+    "}\n" \
+    ".visible .entry alien_train_embed_clear(\n" \
+    " .param .u64 alien_train_embed_clear_param_0,\n" \
+    " .param .u64 alien_train_embed_clear_param_1,\n" \
+    " .param .u64 alien_train_embed_clear_param_2,\n" \
+    " .param .u32 alien_train_embed_clear_param_3,\n" \
+    " .param .u32 alien_train_embed_clear_param_4,\n" \
+    " .param .u32 alien_train_embed_clear_param_5\n" \
+    ")\n" \
+    ".maxntid 256, 1, 1\n" \
+    "{\n" \
+    " .reg .pred  %p<9>;\n" \
+    " .reg .f32  %f<5>;\n" \
+    " .reg .b32  %r<32>;\n" \
+    " .reg .b64  %rd<18>;\n" \
+    " ld.param.u64  %rd3, [alien_train_embed_clear_param_0];\n" \
+    " ld.param.u64  %rd4, [alien_train_embed_clear_param_1];\n" \
+    " ld.param.u64  %rd5, [alien_train_embed_clear_param_2];\n" \
+    " ld.param.u32  %r7, [alien_train_embed_clear_param_3];\n" \
+    " ld.param.u32  %r8, [alien_train_embed_clear_param_4];\n" \
+    " ld.param.u32  %r9, [alien_train_embed_clear_param_5];\n" \
+    " mov.u32 %r30, %ctaid.x;\n" \
+    " setp.ge.s32  %p1, %r30, %r7;\n" \
+    " @%p1 bra  $L__BB2_9;\n" \
+    " cvta.to.global.u64  %rd6, %rd3;\n" \
+    " cvt.s64.s32  %rd9, %r9;\n" \
+    " mov.u32 %r13, %tid.x;\n" \
+    " shl.b32  %r3, %r13, 2;\n" \
+    " mov.u32 %r16, %ntid.x;\n" \
+    " shl.b32  %r19, %r16, 2;\n" \
+    " mov.u32 %r27, %nctaid.x;\n" \
+    "$L__BB2_2:\n" \
+    " mul.wide.s32  %rd7, %r30, 8;\n" \
+    " add.s64  %rd8, %rd6, %rd7;\n" \
+    " ld.global.u64  %rd1, [%rd8];\n" \
+    " setp.lt.s64  %p2, %rd1, 0;\n" \
+    " setp.ge.s64  %p3, %rd1, %rd9;\n" \
+    " or.pred   %p4, %p2, %p3;\n" \
+    " @%p4 bra  $L__BB2_8;\n" \
+    " setp.ge.s32  %p5, %r3, %r8;\n" \
+    " @%p5 bra  $L__BB2_6;\n" \
+    " cvt.s64.s32  %rd10, %r8;\n" \
+    " mul.lo.s64  %rd2, %rd1, %rd10;\n" \
+    " mov.u32  %r31, %r3;\n" \
+    "$L__BB2_5:\n" \
+    " cvt.s64.s32  %rd12, %r31;\n" \
+    " add.s64  %rd13, %rd2, %rd12;\n" \
+    " shl.b64  %rd14, %rd13, 2;\n" \
+    " add.s64  %rd11, %rd4, %rd14;\n" \
+    " mov.f32  %f4, 0f00000000;\n" \
+    " st.global.cs.v4.f32 [%rd11], {%f4, %f4, %f4, %f4};\n" \
+    " add.s32  %r31, %r19, %r31;\n" \
+    " setp.lt.s32  %p6, %r31, %r8;\n" \
+    " @%p6 bra  $L__BB2_5;\n" \
+    "$L__BB2_6:\n" \
+    " setp.ne.s32  %p7, %r13, 0;\n" \
+    " @%p7 bra  $L__BB2_8;\n" \
+    " shr.s64  %rd16, %rd1, 5;\n" \
+    " shl.b64  %rd17, %rd16, 2;\n" \
+    " add.s64  %rd15, %rd5, %rd17;\n" \
+    " cvt.u32.u64  %r24, %rd1;\n" \
+    " and.b32   %r25, %r24, 31;\n" \
+    " mov.u32  %r26, -2;\n" \
+    " shf.l.wrap.b32  %r23, %r26, %r26, %r25;\n" \
+    " red.global.and.b32 [%rd15], %r23;\n" \
+    "$L__BB2_8:\n" \
+    " add.s32  %r30, %r27, %r30;\n" \
+    " setp.lt.s32  %p8, %r30, %r7;\n" \
+    " @%p8 bra  $L__BB2_2;\n" \
+    "$L__BB2_9:\n" \
+    " ret;\n" \
+    "}\n" \
+    ".visible .entry alien_train_embed_scatter(\n" \
+    " .param .u64 alien_train_embed_scatter_param_0,\n" \
+    " .param .u64 alien_train_embed_scatter_param_1,\n" \
+    " .param .u64 alien_train_embed_scatter_param_2,\n" \
+    " .param .u64 alien_train_embed_scatter_param_3,\n" \
+    " .param .u64 alien_train_embed_scatter_param_4,\n" \
+    " .param .u32 alien_train_embed_scatter_param_5,\n" \
+    " .param .u32 alien_train_embed_scatter_param_6,\n" \
+    " .param .u32 alien_train_embed_scatter_param_7\n" \
+    ")\n" \
+    ".maxntid 256, 1, 1\n" \
+    "{\n" \
+    " .reg .pred  %p<10>;\n" \
+    " .reg .f32  %f<3>;\n" \
+    " .reg .b32  %r<35>;\n" \
+    " .reg .b64  %rd<29>;\n" \
+    " ld.param.u64  %rd8, [alien_train_embed_scatter_param_0];\n" \
+    " ld.param.u64  %rd9, [alien_train_embed_scatter_param_1];\n" \
+    " ld.param.u64  %rd10, [alien_train_embed_scatter_param_2];\n" \
+    " ld.param.u64  %rd11, [alien_train_embed_scatter_param_3];\n" \
+    " ld.param.u64  %rd12, [alien_train_embed_scatter_param_4];\n" \
+    " ld.param.u32  %r7, [alien_train_embed_scatter_param_5];\n" \
+    " ld.param.u32  %r8, [alien_train_embed_scatter_param_6];\n" \
+    " ld.param.u32  %r9, [alien_train_embed_scatter_param_7];\n" \
+    " mov.u32 %r33, %ctaid.x;\n" \
+    " setp.ge.s32  %p1, %r33, %r7;\n" \
+    " @%p1 bra  $L__BB3_11;\n" \
+    " cvt.s64.s32  %rd1, %r9;\n" \
+    " cvta.to.global.u64  %rd2, %rd9;\n" \
+    " cvta.to.global.u64  %rd3, %rd8;\n" \
+    " mov.u32 %r13, %tid.x;\n" \
+    " cvta.to.global.u64  %rd15, %rd10;\n" \
+    " mov.u32 %r19, %ntid.x;\n" \
+    " mov.u32 %r29, %nctaid.x;\n" \
+    "$L__BB3_2:\n" \
+    " cvt.s64.s32  %rd4, %r33;\n" \
+    " mul.wide.s32  %rd13, %r33, 8;\n" \
+    " add.s64  %rd14, %rd2, %rd13;\n" \
+    " ld.global.u64  %rd5, [%rd14];\n" \
+    " setp.ne.s32  %p2, %r13, 0;\n" \
+    " @%p2 bra  $L__BB3_4;\n" \
+    " shl.b64  %rd16, %rd4, 3;\n" \
+    " add.s64  %rd17, %rd15, %rd16;\n" \
+    " st.global.u64  [%rd17], %rd5;\n" \
+    "$L__BB3_4:\n" \
+    " setp.lt.s64  %p3, %rd5, 0;\n" \
+    " setp.ge.s64  %p4, %rd5, %rd1;\n" \
+    " or.pred   %p5, %p3, %p4;\n" \
+    " @%p5 bra  $L__BB3_10;\n" \
+    " setp.ge.s32  %p6, %r13, %r8;\n" \
+    " @%p6 bra  $L__BB3_8;\n" \
+    " cvt.s64.s32  %rd18, %r8;\n" \
+    " mul.lo.s64  %rd6, %rd4, %rd18;\n" \
+    " mul.lo.s64  %rd7, %rd5, %rd18;\n" \
+    " mov.u32  %r34, %r13;\n" \
+    "$L__BB3_7:\n" \
+    " cvt.s64.s32  %rd20, %r34;\n" \
+    " add.s64  %rd21, %rd7, %rd20;\n" \
+    " shl.b64  %rd22, %rd21, 2;\n" \
+    " add.s64  %rd19, %rd11, %rd22;\n" \
+    " add.s64  %rd23, %rd6, %rd20;\n" \
+    " shl.b64  %rd24, %rd23, 2;\n" \
+    " add.s64  %rd25, %rd3, %rd24;\n" \
+    " ld.global.f32  %f2, [%rd25];\n" \
+    " atom.add.f32 %f1, [%rd19], %f2;\n" \
+    " add.s32  %r34, %r19, %r34;\n" \
+    " setp.lt.s32  %p7, %r34, %r8;\n" \
+    " @%p7 bra  $L__BB3_7;\n" \
+    "$L__BB3_8:\n" \
+    " @%p2 bra  $L__BB3_10;\n" \
+    " shr.s64  %rd27, %rd5, 5;\n" \
+    " shl.b64  %rd28, %rd27, 2;\n" \
+    " add.s64  %rd26, %rd12, %rd28;\n" \
+    " cvt.u32.u64  %r26, %rd5;\n" \
+    " and.b32   %r27, %r26, 31;\n" \
+    " mov.u32  %r28, 1;\n" \
+    " shl.b32  %r25, %r28, %r27;\n" \
+    " red.global.or.b32 [%rd26], %r25;\n" \
+    "$L__BB3_10:\n" \
+    " cvt.u32.u64  %r32, %rd4;\n" \
+    " add.s32  %r33, %r29, %r32;\n" \
+    " setp.lt.s32  %p9, %r33, %r7;\n" \
+    " @%p9 bra  $L__BB3_2;\n" \
+    "$L__BB3_11:\n" \
+    " ret;\n" \
+    "}\n" \
+    ".visible .entry alien_train_embed_sumsq(\n" \
+    " .param .u64 alien_train_embed_sumsq_param_0,\n" \
+    " .param .u64 alien_train_embed_sumsq_param_1,\n" \
+    " .param .u32 alien_train_embed_sumsq_param_2,\n" \
+    " .param .u32 alien_train_embed_sumsq_param_3,\n" \
+    " .param .u32 alien_train_embed_sumsq_param_4,\n" \
+    " .param .u64 alien_train_embed_sumsq_param_5\n" \
+    ")\n" \
+    ".maxntid 256, 1, 1\n" \
+    "{\n" \
+    " .reg .pred  %p<17>;\n" \
+    " .reg .f32  %f<34>;\n" \
+    " .reg .b32  %r<79>;\n" \
+    " .reg .b64  %rd<20>;\n" \
+    " .shared .align 4 .b8 _ZZ23alien_train_embed_sumsqE4part[32];\n" \
+    " ld.param.u64  %rd6, [alien_train_embed_sumsq_param_0];\n" \
+    " ld.param.u64  %rd8, [alien_train_embed_sumsq_param_1];\n" \
+    " ld.param.u32  %r17, [alien_train_embed_sumsq_param_2];\n" \
+    " ld.param.u32  %r18, [alien_train_embed_sumsq_param_3];\n" \
+    " ld.param.u32  %r19, [alien_train_embed_sumsq_param_4];\n" \
+    " ld.param.u64  %rd7, [alien_train_embed_sumsq_param_5];\n" \
+    " cvta.to.global.u64  %rd1, %rd8;\n" \
+    " mov.u32 %r72, %ctaid.x;\n" \
+    " setp.ge.s32  %p1, %r72, %r17;\n" \
+    " mov.f32  %f30, 0f00000000;\n" \
+    " @%p1 bra  $L__BB4_10;\n" \
+    " cvt.s64.s32  %rd2, %r19;\n" \
+    " cvta.to.global.u64  %rd3, %rd6;\n" \
+    " mov.f32  %f30, 0f00000000;\n" \
+    " mov.u32 %r23, %tid.x;\n" \
+    " mov.u32 %r28, %ntid.x;\n" \
+    " mov.u32 %r40, %nctaid.x;\n" \
+    "$L__BB4_2:\n" \
+    " mul.wide.s32  %rd9, %r72, 8;\n" \
+    " add.s64  %rd10, %rd1, %rd9;\n" \
+    " ld.global.u64  %rd4, [%rd10];\n" \
+    " setp.ge.s32  %p2, %r23, %r72;\n" \
+    " mov.u32  %r75, 0;\n" \
+    " @%p2 bra  $L__BB4_5;\n" \
+    " mov.u32  %r75, 0;\n" \
+    " mov.u32  %r73, %r23;\n" \
+    "$L__BB4_4:\n" \
+    " mul.wide.s32  %rd11, %r73, 8;\n" \
+    " add.s64  %rd12, %rd1, %rd11;\n" \
+    " ld.global.u64  %rd13, [%rd12];\n" \
+    " setp.eq.s64  %p3, %rd13, %rd4;\n" \
+    " selp.u32  %r31, 1, 0, %p3;\n" \
+    " or.b32   %r75, %r75, %r31;\n" \
+    " add.s32  %r73, %r28, %r73;\n" \
+    " setp.lt.s32  %p4, %r73, %r72;\n" \
+    " @%p4 bra  $L__BB4_4;\n" \
+    "$L__BB4_5:\n" \
+    " { .reg .pred p, q; setp.ne.u32 p, %r75, 0; bar.red.or.pred q, 0, p; selp.u32 %r32, 1, 0, q; }\n" \
+    " setp.ne.s32  %p5, %r32, 0;\n" \
+    " setp.lt.s64  %p6, %rd4, 0;\n" \
+    " or.pred   %p7, %p6, %p5;\n" \
+    " setp.ge.s64  %p8, %rd4, %rd2;\n" \
+    " or.pred   %p9, %p8, %p7;\n" \
+    " @%p9 bra  $L__BB4_9;\n" \
+    " setp.ge.s32  %p10, %r23, %r18;\n" \
+    " @%p10 bra  $L__BB4_9;\n" \
+    " cvt.s64.s32  %rd14, %r18;\n" \
+    " mul.lo.s64  %rd5, %rd4, %rd14;\n" \
+    " mov.u32  %r76, %r23;\n" \
+    "$L__BB4_8:\n" \
+    " cvt.s64.s32  %rd15, %r76;\n" \
+    " add.s64  %rd16, %rd5, %rd15;\n" \
+    " shl.b64  %rd17, %rd16, 2;\n" \
+    " add.s64  %rd18, %rd3, %rd17;\n" \
+    " ld.global.f32  %f12, [%rd18];\n" \
+    " fma.rn.f32  %f30, %f12, %f12, %f30;\n" \
+    " add.s32  %r76, %r28, %r76;\n" \
+    " setp.lt.s32  %p11, %r76, %r18;\n" \
+    " @%p11 bra  $L__BB4_8;\n" \
+    "$L__BB4_9:\n" \
+    " add.s32  %r72, %r40, %r72;\n" \
+    " setp.lt.s32  %p12, %r72, %r17;\n" \
+    " @%p12 bra  $L__BB4_2;\n" \
+    "$L__BB4_10:\n" \
+    " mov.u32  %r43, 16;\n" \
+    " shfl.sync.down.b32 %f13, %f30, %r43, 31, -1;\n" \
+    " add.f32  %f16, %f30, %f13;\n" \
+    " mov.u32  %r44, 8;\n" \
+    " shfl.sync.down.b32 %f15, %f16, %r44, 31, -1;\n" \
+    " add.f32  %f18, %f16, %f15;\n" \
+    " mov.u32  %r45, 4;\n" \
+    " shfl.sync.down.b32 %f17, %f18, %r45, 31, -1;\n" \
+    " add.f32  %f20, %f18, %f17;\n" \
+    " mov.u32  %r46, 2;\n" \
+    " shfl.sync.down.b32 %f19, %f20, %r46, 31, -1;\n" \
+    " add.f32  %f22, %f20, %f19;\n" \
+    " mov.u32  %r47, 1;\n" \
+    " shfl.sync.down.b32 %f21, %f22, %r47, 31, -1;\n" \
+    " add.f32  %f6, %f22, %f21;\n" \
+    " mov.u32 %r48, %tid.x;\n" \
+    " and.b32   %r51, %r48, 31;\n" \
+    " setp.ne.s32  %p13, %r51, 0;\n" \
+    " @%p13 bra  $L__BB4_12;\n" \
+    " mov.u32 %r52, %tid.x;\n" \
+    " shr.u32  %r55, %r52, 3;\n" \
+    " and.b32   %r56, %r55, 536870908;\n" \
+    " mov.u32  %r57, _ZZ23alien_train_embed_sumsqE4part;\n" \
+    " add.s32  %r58, %r57, %r56;\n" \
+    " st.shared.f32  [%r58], %f6;\n" \
+    "$L__BB4_12:\n" \
+    " bar.sync 0;\n" \
+    " mov.u32 %r59, %tid.x;\n" \
+    " setp.ne.s32  %p14, %r59, 0;\n" \
+    " @%p14 bra  $L__BB4_17;\n" \
+    " mov.u32 %r62, %ntid.x;\n" \
+    " and.b32   %r65, %r62, -32;\n" \
+    " setp.eq.s32  %p15, %r65, 0;\n" \
+    " mov.f32  %f33, 0f00000000;\n" \
+    " @%p15 bra  $L__BB4_16;\n" \
+    " mov.f32  %f33, 0f00000000;\n" \
+    " mov.u32  %r78, 0;\n" \
+    " mov.u32  %r77, _ZZ23alien_train_embed_sumsqE4part;\n" \
+    " mov.u32 %r68, %ntid.x;\n" \
+    " shr.u32  %r71, %r68, 5;\n" \
+    "$L__BB4_15:\n" \
+    " ld.shared.f32  %f25, [%r77];\n" \
+    " add.f32  %f33, %f33, %f25;\n" \
+    " add.s32  %r77, %r77, 4;\n" \
+    " add.s32  %r78, %r78, 1;\n" \
+    " setp.lt.u32  %p16, %r78, %r71;\n" \
+    " @%p16 bra  $L__BB4_15;\n" \
+    "$L__BB4_16:\n" \
+    " add.s64  %rd19, %rd7, 4;\n" \
+    " atom.add.f32 %f26, [%rd19], %f33;\n" \
+    "$L__BB4_17:\n" \
+    " ret;\n" \
+    "}\n" \
+    ".visible .entry alien_train_splitk_reduce(\n" \
+    " .param .u64 alien_train_splitk_reduce_param_0,\n" \
+    " .param .u32 alien_train_splitk_reduce_param_1,\n" \
+    " .param .u64 alien_train_splitk_reduce_param_2,\n" \
+    " .param .u64 alien_train_splitk_reduce_param_3,\n" \
+    " .param .u32 alien_train_splitk_reduce_param_4\n" \
+    ")\n" \
+    ".maxntid 256, 1, 1\n" \
+    "{\n" \
+    " .reg .pred  %p<10>;\n" \
+    " .reg .f32  %f<106>;\n" \
+    " .reg .b32  %r<38>;\n" \
+    " .reg .b64  %rd<62>;\n" \
+    " ld.param.u64  %rd19, [alien_train_splitk_reduce_param_0];\n" \
+    " ld.param.u32  %r8, [alien_train_splitk_reduce_param_1];\n" \
+    " ld.param.u64  %rd20, [alien_train_splitk_reduce_param_2];\n" \
+    " ld.param.u64  %rd21, [alien_train_splitk_reduce_param_3];\n" \
+    " ld.param.u32  %r9, [alien_train_splitk_reduce_param_4];\n" \
+    " shr.s64  %rd1, %rd20, 2;\n" \
+    " mov.u32 %r10, %nctaid.x;\n" \
+    " mov.u32 %r13, %ntid.x;\n" \
+    " mul.wide.u32  %rd2, %r13, %r10;\n" \
+    " mov.u32 %r16, %ctaid.x;\n" \
+    " mov.u32 %r19, %ntid.x;\n" \
+    " mul.wide.u32  %rd22, %r19, %r16;\n" \
+    " mov.u32 %r22, %tid.x;\n" \
+    " cvt.u64.u32  %rd23, %r22;\n" \
+    " add.s64  %rd57, %rd22, %rd23;\n" \
+    " setp.ge.s64  %p1, %rd57, %rd1;\n" \
+    " @%p1 bra  $L__BB5_14;\n" \
+    " add.s32  %r25, %r8, -1;\n" \
+    " and.b32   %r1, %r25, 3;\n" \
+    " shl.b64  %rd24, %rd20, 2;\n" \
+    " add.s64  %rd4, %rd19, %rd24;\n" \
+    " shl.b64  %rd5, %rd20, 4;\n" \
+    " sub.s32  %r2, %r8, %r1;\n" \
+    "$L__BB5_2:\n" \
+    " shl.b64  %rd7, %rd57, 2;\n" \
+    " shl.b64  %rd26, %rd57, 4;\n" \
+    " add.s64  %rd25, %rd19, %rd26;\n" \
+    " ld.global.cs.v4.f32 {%f102, %f103, %f104, %f105}, [%rd25];\n" \
+    " setp.lt.s32  %p2, %r8, 2;\n" \
+    " @%p2 bra  $L__BB5_10;\n" \
+    " add.s32  %r27, %r8, -2;\n" \
+    " setp.lt.u32  %p3, %r27, 3;\n" \
+    " mov.u32  %r37, 1;\n" \
+    " @%p3 bra  $L__BB5_6;\n" \
+    " shl.b64  %rd30, %rd7, 2;\n" \
+    " add.s64  %rd59, %rd4, %rd30;\n" \
+    " mov.u32  %r37, 1;\n" \
+    " mov.u64  %rd61, 4;\n" \
+    " mov.u64  %rd60, 3;\n" \
+    " mov.u64  %rd58, 2;\n" \
+    " mov.u32  %r35, %r2;\n" \
+    "$L__BB5_5:\n" \
+    " ld.global.cs.v4.f32 {%f42, %f43, %f44, %f45}, [%rd59];\n" \
+    " add.f32  %f58, %f102, %f42;\n" \
+    " add.f32  %f59, %f103, %f43;\n" \
+    " add.f32  %f60, %f104, %f44;\n" \
+    " add.f32  %f61, %f105, %f45;\n" \
+    " mul.lo.s64  %rd35, %rd58, %rd20;\n" \
+    " shl.b64  %rd36, %rd35, 2;\n" \
+    " add.s64  %rd32, %rd25, %rd36;\n" \
+    " ld.global.cs.v4.f32 {%f46, %f47, %f48, %f49}, [%rd32];\n" \
+    " add.f32  %f62, %f58, %f46;\n" \
+    " add.f32  %f63, %f59, %f47;\n" \
+    " add.f32  %f64, %f60, %f48;\n" \
+    " add.f32  %f65, %f61, %f49;\n" \
+    " mul.lo.s64  %rd37, %rd60, %rd20;\n" \
+    " shl.b64  %rd38, %rd37, 2;\n" \
+    " add.s64  %rd33, %rd25, %rd38;\n" \
+    " ld.global.cs.v4.f32 {%f50, %f51, %f52, %f53}, [%rd33];\n" \
+    " add.f32  %f66, %f62, %f50;\n" \
+    " add.f32  %f67, %f63, %f51;\n" \
+    " add.f32  %f68, %f64, %f52;\n" \
+    " add.f32  %f69, %f65, %f53;\n" \
+    " mul.lo.s64  %rd39, %rd61, %rd20;\n" \
+    " shl.b64  %rd40, %rd39, 2;\n" \
+    " add.s64  %rd34, %rd25, %rd40;\n" \
+    " ld.global.cs.v4.f32 {%f54, %f55, %f56, %f57}, [%rd34];\n" \
+    " add.f32  %f102, %f66, %f54;\n" \
+    " add.f32  %f103, %f67, %f55;\n" \
+    " add.f32  %f104, %f68, %f56;\n" \
+    " add.f32  %f105, %f69, %f57;\n" \
+    " add.s32  %r37, %r37, 4;\n" \
+    " add.s64  %rd61, %rd61, 4;\n" \
+    " add.s64  %rd60, %rd60, 4;\n" \
+    " add.s64  %rd59, %rd59, %rd5;\n" \
+    " add.s64  %rd58, %rd58, 4;\n" \
+    " add.s32  %r35, %r35, -4;\n" \
+    " setp.ne.s32  %p4, %r35, 1;\n" \
+    " @%p4 bra  $L__BB5_5;\n" \
+    "$L__BB5_6:\n" \
+    " setp.eq.s32  %p5, %r1, 0;\n" \
+    " @%p5 bra  $L__BB5_10;\n" \
+    " setp.eq.s32  %p6, %r1, 1;\n" \
+    " cvt.s64.s32  %rd42, %r37;\n" \
+    " mul.lo.s64  %rd43, %rd42, %rd20;\n" \
+    " shl.b64  %rd44, %rd43, 2;\n" \
+    " add.s64  %rd41, %rd25, %rd44;\n" \
+    " ld.global.cs.v4.f32 {%f70, %f71, %f72, %f73}, [%rd41];\n" \
+    " add.f32  %f102, %f102, %f70;\n" \
+    " add.f32  %f103, %f103, %f71;\n" \
+    " add.f32  %f104, %f104, %f72;\n" \
+    " add.f32  %f105, %f105, %f73;\n" \
+    " @%p6 bra  $L__BB5_10;\n" \
+    " setp.eq.s32  %p7, %r1, 2;\n" \
+    " add.s32  %r29, %r37, 1;\n" \
+    " cvt.s64.s32  %rd46, %r29;\n" \
+    " mul.lo.s64  %rd47, %rd46, %rd20;\n" \
+    " shl.b64  %rd48, %rd47, 2;\n" \
+    " add.s64  %rd45, %rd25, %rd48;\n" \
+    " ld.global.cs.v4.f32 {%f74, %f75, %f76, %f77}, [%rd45];\n" \
+    " add.f32  %f102, %f102, %f74;\n" \
+    " add.f32  %f103, %f103, %f75;\n" \
+    " add.f32  %f104, %f104, %f76;\n" \
+    " add.f32  %f105, %f105, %f77;\n" \
+    " @%p7 bra  $L__BB5_10;\n" \
+    " add.s32  %r30, %r37, 2;\n" \
+    " cvt.s64.s32  %rd50, %r30;\n" \
+    " mul.lo.s64  %rd51, %rd50, %rd20;\n" \
+    " shl.b64  %rd52, %rd51, 2;\n" \
+    " add.s64  %rd49, %rd25, %rd52;\n" \
+    " ld.global.cs.v4.f32 {%f78, %f79, %f80, %f81}, [%rd49];\n" \
+    " add.f32  %f102, %f102, %f78;\n" \
+    " add.f32  %f103, %f103, %f79;\n" \
+    " add.f32  %f104, %f104, %f80;\n" \
+    " add.f32  %f105, %f105, %f81;\n" \
+    "$L__BB5_10:\n" \
+    " setp.eq.s32  %p8, %r9, 0;\n" \
+    " @%p8 bra  $L__BB5_12;\n" \
+    " shl.b64  %rd54, %rd7, 1;\n" \
+    " add.s64  %rd53, %rd21, %rd54;\n" \
+    " cvt.rn.bf16x2.f32 %r31, %f103, %f102;\n" \
+    " cvt.rn.bf16x2.f32 %r32, %f105, %f104;\n" \
+    " st.global.cs.v2.u32 [%rd53], {%r31, %r32};\n" \
+    " bra.uni  $L__BB5_13;\n" \
+    "$L__BB5_12:\n" \
+    " shl.b64  %rd56, %rd7, 2;\n" \
+    " add.s64  %rd55, %rd21, %rd56;\n" \
+    " st.global.cs.v4.f32 [%rd55], {%f102, %f103, %f104, %f105};\n" \
+    "$L__BB5_13:\n" \
+    " add.s64  %rd57, %rd57, %rd2;\n" \
+    " setp.lt.s64  %p9, %rd57, %rd1;\n" \
+    " @%p9 bra  $L__BB5_2;\n" \
+    "$L__BB5_14:\n" \
+    " ret;\n" \
+    "}\n"
+
 static const char RT_CUDA_OPTIM_PTX[] =
     ".version 7.0\n"
     ".target sm_80\n"
@@ -613,9 +1675,43 @@ typedef struct {
     uint64_t graph_mask;
 } RtOptimZombie;
 
+/* OPTIM_TRAIN_* module (RT_TRAIN_OPT_PTX), loaded on first use outside capture. */
+typedef struct {
+    CUmodule mod;
+    CUfunction adamw, sumsq, reduce, eclear, escatter, esumsq;
+} RtTrainOpt;
+
+/* One optimizer span of an OPTIM_TRAIN span list: operand handles (p, g, m, v, shadow, mask; 0 = absent), their
+ * element offsets, the device address and size each slot had when the span was set, count, gkind and rowlen. */
+enum { RT_TS_P, RT_TS_G, RT_TS_M, RT_TS_V, RT_TS_SHADOW, RT_TS_MASK, RT_TS_NOPS };
+typedef struct {
+    uint64_t h[RT_TS_NOPS];
+    int64_t off[RT_TS_NOPS];
+    CUdeviceptr base[RT_TS_NOPS];
+    int64_t numel[RT_TS_NOPS];
+    int64_t count, gkind, rowlen;
+    bool set;
+} RtTrainSpanRec;
+
+/* A span list minted by OPTIM_TRAIN_SPANS_NEW. Its packed table lives in a private device allocation (never a
+ * slot handle); a descriptor captured by a live CUDA Graph is parked until that graph is freed. */
+typedef struct {
+    bool in_use, packed;
+    int n;
+    RtTrainSpanRec *recs;
+    CUdeviceptr dev;
+    size_t alloc;
+    uint64_t bytes;
+    uint64_t graph_mask;
+} RtTrainSpanList;
+
+#define RT_TRAIN_MAX_LISTS 16
+
 typedef struct {
     RtState *st;
     RtTrainFused train;
+    RtTrainOpt topt;
+    RtTrainSpanList tspans[RT_TRAIN_MAX_LISTS];
     CUfunction fn_gnorm_f32;
     CUfunction fn_gnorm_bf16;
     CUfunction fn_adamw_f32;
@@ -715,6 +1811,11 @@ static void rt_cuda_optim_ctx_free(void *p) {
         if (cx->zombies[i].dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->zombies[i].dev);
     }
     if (cx->train.mod && st && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->train.mod);
+    if (cx->topt.mod && st && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->topt.mod);
+    for (int i = 0; i < RT_TRAIN_MAX_LISTS; ++i) {
+        if (cx->tspans[i].dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->tspans[i].dev);
+        free(cx->tspans[i].recs);
+    }
     free(cx->zombies);
     free(cx);
 }
@@ -1295,6 +2396,526 @@ static int rt_cuda_train_try_dispatch(RtState *st, const char *verb, char **toks
     return ok ? 1 : -1;
 }
 
+/* ---- OPTIM_TRAIN_* (training-step span kernels; see RT_TRAIN_OPT_SOURCE) ---- */
+
+static const char RT_TRAIN_OPT_MODULE[] = ".version 7.0\n.target sm_80\n.address_size 64\n" RT_TRAIN_OPT_PTX;
+#undef RT_TRAIN_OPT_PTX
+
+#define RT_TRAIN_SPAN_WORDS 8
+#define RT_TRAIN_MAX_SPANS 4096
+
+static bool rt_train_opt_ensure(RtState *st, RtOptimCtx *cx, char *errcode, char *errbuf, size_t errsz) {
+    if (cx->topt.mod) return true;
+    if (st->cu.is_capturing) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "OPTIM_TRAIN_* module not loaded yet: issue OPTIM_TRAIN_SPANS before CGRAPH_BEGIN");
+        return false;
+    }
+    CUmodule mod = NULL;
+    if (st->cu.cuModuleLoadDataEx(&mod, RT_TRAIN_OPT_MODULE, 0, NULL, NULL) != CUDA_SUCCESS || !mod) {
+        rt_optim_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(OPTIM_TRAIN) failed");
+        return false;
+    }
+    RtTrainOpt t = {.mod = mod};
+    if (st->cu.cuModuleGetFunction(&t.adamw, mod, "alien_train_span_adamw") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&t.sumsq, mod, "alien_train_span_sumsq") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&t.reduce, mod, "alien_train_splitk_reduce") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&t.eclear, mod, "alien_train_embed_clear") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&t.escatter, mod, "alien_train_embed_scatter") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&t.esumsq, mod, "alien_train_embed_sumsq") != CUDA_SUCCESS) {
+        st->cu.cuModuleUnload(mod);
+        rt_optim_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(OPTIM_TRAIN) failed");
+        return false;
+    }
+    cx->topt = t;
+    return true;
+}
+
+static bool rt_train_opt_launch(RtState *st, CUfunction fn, unsigned gx, void **params, const char *what,
+                                char *errcode, char *errbuf, size_t errsz) {
+    CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "%s launch failed: %d", what, r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_train_aligned(const XfArg *a, unsigned bytes) { return (a->ptr & (CUdeviceptr)(bytes - 1)) == 0; }
+
+/* Span list named by tok (1 .. RT_TRAIN_MAX_LISTS - 1, minted by OPTIM_TRAIN_SPANS_NEW), or NULL. */
+static RtTrainSpanList *rt_train_list(RtOptimCtx *cx, const char *tok, char *errcode, char *errbuf, size_t errsz) {
+    int64_t id = 0;
+    if (!rt_parse_i64(tok, &id) || id < 1 || id >= RT_TRAIN_MAX_LISTS || !cx->tspans[id].in_use) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "OPTIM_TRAIN: unknown span list id");
+        return NULL;
+    }
+    return &cx->tspans[id];
+}
+
+/* Releases a span list's device table: freed after a sync, or parked while a live CUDA Graph captured it. */
+static void rt_train_release_desc(RtState *st, RtOptimCtx *cx, RtTrainSpanList *l) {
+    if (!l->dev) return;
+    RtOptimList tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.desc_dev = l->dev;
+    tmp.desc_alloc = l->alloc;
+    tmp.desc_bytes = l->bytes;
+    tmp.graph_mask = l->graph_mask;
+    rt_optim_release_desc(st, cx, &tmp);
+    l->dev = 0;
+    l->alloc = 0;
+    l->bytes = 0;
+    l->graph_mask = 0;
+    l->packed = false;
+}
+
+/* Records operand i of span r from an XfArg (absent operands keep handle 0). */
+static void rt_train_note(RtTrainSpanRec *r, int i, const XfArg *a, uint64_t h) {
+    r->h[i] = a->present ? h : 0;
+    r->off[i] = a->present ? (int64_t)((a->ptr - a->slot->dev_ptr) / rt_dtype_size(a->dt)) : 0;
+    r->base[i] = a->present ? a->slot->dev_ptr : 0;
+    r->numel[i] = a->present ? a->slot->numel : 0;
+}
+
+/* Validates one span (p g m v shadow count gkind mask rowlen) and records it in r. */
+static bool rt_train_span(RtState *st, char **t, RtTrainSpanRec *r, char *errcode, char *errbuf, size_t errsz) {
+    XfArg a[RT_TS_NOPS];
+    const int tokidx[RT_TS_NOPS] = {0, 1, 2, 3, 4, 7};
+    uint64_t h[RT_TS_NOPS] = {0};
+    int64_t count = 0, gkind = -1, rowlen = 0;
+    for (int i = 0; i < RT_TS_NOPS; ++i) {
+        if (!rt_xf_arg(st, t[tokidx[i]], &a[i], errcode, errbuf, errsz)) return false;
+        if (a[i].present) {
+            char hb[32];
+            size_t hl = strcspn(t[tokidx[i]], "+");
+            if (hl >= sizeof(hb)) return false;
+            memcpy(hb, t[tokidx[i]], hl);
+            hb[hl] = '\0';
+            if (!rt_parse_u64(hb, &h[i])) return false;
+        }
+    }
+    const XfArg *mask = &a[RT_TS_MASK];
+    bool ok = rt_parse_i64(t[5], &count) && count > 0 && count % 4 == 0 && rt_parse_i64(t[6], &gkind) &&
+              gkind >= 0 && gkind <= 2 && rt_parse_i64(t[8], &rowlen);
+    /* gkind 2: FP32 rows of rowlen (% 4 == 0) gated by an i32/u32 row mask of ceil(rows / 32) words. */
+    ok = ok && (gkind == 2 ? rowlen > 0 && rowlen % 4 == 0 && count < INT64_C(2147483648) && count % rowlen == 0 &&
+                                 mask->present && (mask->dt == DT_I32 || mask->dt == DT_U32) &&
+                                 mask->avail >= (count / rowlen + 31) / 32
+                           : rowlen == 0 && !mask->present);
+    for (int i = 0; ok && i < 4; ++i) {
+        RtDtype want = (i == RT_TS_G && gkind == 1) ? DT_BF16 : DT_F32;  /* gkind 2 grads are FP32 */
+        ok = a[i].present && a[i].dt == want && a[i].avail >= count &&
+             rt_train_aligned(&a[i], want == DT_BF16 ? 8u : 16u);
+    }
+    const XfArg *sh = &a[RT_TS_SHADOW];
+    ok = ok && (!sh->present || (sh->dt == DT_BF16 && sh->avail >= count && rt_train_aligned(sh, 8u)));
+    if (!ok) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "OPTIM_TRAIN_SPANS: span needs f32 p/m/v (16-byte aligned), f32 or bf16 grad (gkind 0/1/2), "
+                     "optional bf16 shadow, count % 4 == 0 within every view, and for gkind 2 an i32 row mask with "
+                     "rowlen % 4 == 0 dividing count");
+        return false;
+    }
+    for (int i = 0; i < RT_TS_NOPS; ++i) rt_train_note(r, i, &a[i], h[i]);
+    r->count = count;
+    r->gkind = gkind;
+    r->rowlen = rowlen;
+    r->set = true;
+    return true;
+}
+
+/* Byte range [lo, hi) of operand i of span r (empty for absent operands). */
+static void rt_train_range(const RtTrainSpanRec *r, int i, uint64_t *lo, uint64_t *hi) {
+    if (!r->h[i]) { *lo = *hi = 0; return; }
+    uint64_t es = i == RT_TS_SHADOW || (i == RT_TS_G && r->gkind == 1) ? 2 : 4;
+    uint64_t n = i == RT_TS_MASK ? (uint64_t)((r->count / r->rowlen + 31) / 32) : (uint64_t)r->count;
+    *lo = (uint64_t)r->base[i] + (uint64_t)r->off[i] * es;
+    *hi = *lo + n * es;
+}
+
+/* True iff every written range (p, m, v, shadow of every span) is disjoint from every other operand range of the
+ * whole list and from the state slot. O(n^2) over at most 4096 spans, run only at pack and capture time. */
+static bool rt_train_disjoint(const RtTrainSpanList *l, CUdeviceptr state_lo, CUdeviceptr state_hi) {
+    const int outs[] = {RT_TS_P, RT_TS_M, RT_TS_V, RT_TS_SHADOW};
+    for (int x = 0; x < l->n; ++x) {
+        for (int oi = 0; oi < 4; ++oi) {
+            uint64_t a0, a1;
+            rt_train_range(&l->recs[x], outs[oi], &a0, &a1);
+            if (a0 == a1) continue;
+            if (state_hi > state_lo && a0 < (uint64_t)state_hi && (uint64_t)state_lo < a1) return false;
+            for (int y = 0; y < l->n; ++y) {
+                for (int j = 0; j < RT_TS_NOPS; ++j) {
+                    if (x == y && j == outs[oi]) continue;
+                    uint64_t b0, b1;
+                    rt_train_range(&l->recs[y], j, &b0, &b1);
+                    if (b0 < b1 && a0 < b1 && b0 < a1) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/* True iff the state range [lo, hi) is disjoint from every operand (read or written) of every span: the span kernels
+ * read grads and masks while SUMSQ atomically updates the state. O(n); cross-span disjointness is checked at pack. */
+static bool rt_train_state_disjoint(const RtTrainSpanList *l, CUdeviceptr lo, CUdeviceptr hi) {
+    for (int x = 0; x < l->n; ++x) {
+        for (int i = 0; i < RT_TS_NOPS; ++i) {
+            uint64_t a0, a1;
+            rt_train_range(&l->recs[x], i, &a0, &a1);
+            if (a0 < a1 && a0 < (uint64_t)hi && (uint64_t)lo < a1) return false;
+        }
+    }
+    return true;
+}
+
+/* True iff every operand slot of every span is still live at the device address and size it had when set. */
+static bool rt_train_live(RtState *st, const RtTrainSpanList *l) {
+    for (int x = 0; x < l->n; ++x) {
+        for (int i = 0; i < RT_TS_NOPS; ++i) {
+            if (!l->recs[x].h[i]) continue;
+            RtSlot *s = rt_lookup_handle(st, l->recs[x].h[i]);
+            if (!s || !s->is_cuda || s->dev_ptr != l->recs[x].base[i] || s->numel != l->recs[x].numel[i]) return false;
+        }
+    }
+    return true;
+}
+
+/* OPTIM_TRAIN_SPANS_NEW <n>: mints an empty span list of n (1..4096) spans and returns its id. */
+static int rt_train_spans_new(RtState *st, RtOptimCtx *cx, char **toks, int ntoks, char *payload, size_t payload_sz,
+                              char *errcode, char *errbuf, size_t errsz) {
+    int64_t n = 0;
+    if (ntoks != 4 || !rt_parse_i64(toks[3], &n) || n < 1 || n > RT_TRAIN_MAX_SPANS || st->cu.is_capturing) {
+        rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, "OPTIM_TRAIN_SPANS_NEW expects <n> (1..4096), outside capture");
+        return -1;
+    }
+    for (int id = 1; id < RT_TRAIN_MAX_LISTS; ++id) {
+        RtTrainSpanList *l = &cx->tspans[id];
+        if (l->in_use) continue;
+        if (l->dev) rt_train_release_desc(st, cx, l);
+        free(l->recs);
+        memset(l, 0, sizeof(*l));
+        l->recs = (RtTrainSpanRec *)calloc((size_t)n, sizeof(RtTrainSpanRec));
+        if (!l->recs) { rt_optim_err(errcode, "ERR_OOM", errbuf, errsz, "OPTIM_TRAIN_SPANS_NEW: host list"); return -1; }
+        l->n = (int)n;
+        l->in_use = true;
+        snprintf(payload, payload_sz, "%d", id);
+        return 1;
+    }
+    rt_optim_err(errcode, "ERR_OOM", errbuf, errsz, "OPTIM_TRAIN_SPANS_NEW: too many span lists");
+    return -1;
+}
+
+/* OPTIM_TRAIN_SPANS <id> <first> <k> {p g m v shadow count gkind mask rowlen}*k: sets spans [first, first + k) of
+ * list id (at most 27 per command); any change unpacks the list. */
+static int rt_train_spans_set(RtState *st, RtOptimCtx *cx, char **toks, int ntoks, char *errcode, char *errbuf,
+                              size_t errsz) {
+    int64_t first = -1, nn = 0;
+    RtTrainSpanList *l = ntoks >= 6 ? rt_train_list(cx, toks[3], errcode, errbuf, errsz) : NULL;
+    if (!l) {
+        if (ntoks < 6) rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, "OPTIM_TRAIN_SPANS expects <id> <first> <k> ...");
+        return -1;
+    }
+    if (!rt_parse_i64(toks[4], &first) || !rt_parse_i64(toks[5], &nn) || first < 0 || first >= l->n || nn < 1 ||
+        nn > l->n - first || ntoks != 6 + 9 * nn || st->cu.is_capturing) {
+        rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz,
+                     "OPTIM_TRAIN_SPANS expects <id> <first> <k> with [first, first + k) inside the list and 9 tokens "
+                     "per span, outside graph capture");
+        return -1;
+    }
+    l->packed = false;
+    for (int64_t i = 0; i < nn; ++i) {
+        RtTrainSpanRec r;
+        memset(&r, 0, sizeof(r));
+        if (!rt_train_span(st, toks + 6 + 9 * i, &r, errcode, errbuf, errsz)) return -1;
+        l->recs[first + i] = r;
+    }
+    return 1;
+}
+
+/* OPTIM_TRAIN_SPANS_PACK <id>: checks that every span is set, live and that no written range overlaps any other
+ * operand of the list, then uploads the table into a private device allocation (after a stream sync). */
+static int rt_train_spans_pack(RtState *st, RtOptimCtx *cx, char **toks, int ntoks, char *errcode, char *errbuf,
+                               size_t errsz) {
+    RtTrainSpanList *l = ntoks == 4 ? rt_train_list(cx, toks[3], errcode, errbuf, errsz) : NULL;
+    if (!l || st->cu.is_capturing) {
+        if (l || ntoks != 4) rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, "OPTIM_TRAIN_SPANS_PACK expects <id>, outside capture");
+        return -1;
+    }
+    for (int x = 0; x < l->n; ++x) {
+        if (!l->recs[x].set) { rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "OPTIM_TRAIN_SPANS_PACK: unset span"); return -1; }
+    }
+    if (!rt_train_live(st, l) || !rt_train_disjoint(l, 0, 0)) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "OPTIM_TRAIN_SPANS_PACK: a span operand was freed or reallocated, or a written range overlaps "
+                     "another operand of the list");
+        return -1;
+    }
+    uint64_t bytes = (uint64_t)l->n * RT_TRAIN_SPAN_WORDS * sizeof(uint64_t);
+    uint64_t *w = (uint64_t *)calloc((size_t)l->n * RT_TRAIN_SPAN_WORDS, sizeof(uint64_t));
+    if (!w) { rt_optim_err(errcode, "ERR_OOM", errbuf, errsz, "OPTIM_TRAIN_SPANS_PACK: host table"); return -1; }
+    for (int x = 0; x < l->n; ++x) {
+        const RtTrainSpanRec *r = &l->recs[x];
+        uint64_t *e = w + (size_t)x * RT_TRAIN_SPAN_WORDS;
+        for (int i = 0; i < RT_TS_NOPS; ++i) {
+            uint64_t lo, hi;
+            rt_train_range(r, i, &lo, &hi);
+            if (i < RT_TS_MASK) e[i] = lo;
+        }
+        uint64_t mlo, mhi;
+        rt_train_range(r, RT_TS_MASK, &mlo, &mhi);
+        e[5] = (uint64_t)r->count;
+        e[6] = (uint64_t)r->gkind | ((uint64_t)r->rowlen << 32);
+        e[7] = r->gkind == 2 ? mlo : 0;
+    }
+    rt_optim_reap_zombies(st, cx);
+    rt_train_release_desc(st, cx, l);
+    CUdeviceptr dev = 0;
+    size_t alloc = 0;
+    if (!rt_cuda_alloc_dev(st, (size_t)bytes, &dev, &alloc)) {
+        free(w);
+        rt_optim_err(errcode, "ERR_OOM", errbuf, errsz, "OPTIM_TRAIN_SPANS_PACK: device table allocation failed");
+        return -1;
+    }
+    CUresult r = rt_cuda_sync(st);
+    if (r == CUDA_SUCCESS && !st->poisoned) r = st->cu.cuMemcpyHtoD_v2(dev, w, (size_t)bytes);
+    else if (r == CUDA_SUCCESS) r = (CUresult)999; /* poisoned session: fail closed */
+    free(w);
+    if (r != CUDA_SUCCESS) {
+        rt_cuda_free_dev(st, dev, alloc);
+        rt_optim_err(errcode, "ERR_CUDA", errbuf, errsz, "OPTIM_TRAIN_SPANS_PACK: table upload failed");
+        return -1;
+    }
+    st->active_bytes += (size_t)bytes;
+    if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
+    l->dev = dev;
+    l->alloc = alloc;
+    l->bytes = bytes;
+    l->graph_mask = 0;
+    l->packed = true;
+    return 1;
+}
+
+/* OPTIM_TRAIN_SPANS_FREE <id> (outside capture; a table captured by a live graph is parked). */
+static int rt_train_spans_free(RtState *st, RtOptimCtx *cx, char **toks, int ntoks, char *errcode, char *errbuf,
+                               size_t errsz) {
+    RtTrainSpanList *l = ntoks == 4 ? rt_train_list(cx, toks[3], errcode, errbuf, errsz) : NULL;
+    if (!l || st->cu.is_capturing) {
+        if (l || ntoks != 4) rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, "OPTIM_TRAIN_SPANS_FREE expects <id>, outside capture");
+        return -1;
+    }
+    rt_train_release_desc(st, cx, l);
+    free(l->recs);
+    memset(l, 0, sizeof(*l));
+    rt_optim_reap_zombies(st, cx);
+    return 1;
+}
+
+/* Persistent grid for the span kernels: 16 CTAs of 256 threads per SM (8 resident per SM at a time). */
+static unsigned rt_train_grid(RtState *st) {
+    int sms = st->cu.xform_sm_count > 0 ? st->cu.xform_sm_count : 108;
+    return (unsigned)(16 * sms);
+}
+
+/* During capture, registers every operand handle of the list with the graph (validated before each replay) and
+ * marks the table as baked into that graph. */
+static bool rt_train_capture(RtState *st, RtTrainSpanList *l, uint64_t state_h, char *errcode, char *errbuf,
+                             size_t errsz) {
+    if (!st->cu.is_capturing) return true;
+    if (!rt_cuda_flash_capture_slots(st, &state_h, 1, errcode, errbuf, errsz)) return false;
+    for (int x = 0; x < l->n; ++x)
+        if (!rt_cuda_flash_capture_slots(st, l->recs[x].h, RT_TS_NOPS, errcode, errbuf, errsz)) return false;
+    if (st->cu.capturing_gid > 0 && st->cu.capturing_gid < 64) l->graph_mask |= 1ULL << st->cu.capturing_gid;
+    return true;
+}
+
+/* OPTIM_TRAIN_SPAN_SUMSQ <id> <state> and OPTIM_TRAIN_SPAN_ADAMW <id> <state> lr b1 b2 eps wd max_norm: the list
+ * must be packed, every operand still live and disjoint from the f32 state slot (>= 8 lanes). */
+static int rt_train_span_op(RtState *st, RtOptimCtx *cx, bool adamw, char **toks, int ntoks, char *errcode,
+                            char *errbuf, size_t errsz) {
+    XfArg state;
+    double lr = 0, b1 = 0, b2 = 0, eps = 0, wd = 0, mn = 0;
+    uint64_t state_h = 0;
+    if (ntoks != (adamw ? 11 : 5)) {
+        rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, adamw ? "OPTIM_TRAIN_SPAN_ADAMW expects <id> <state> "
+                     "<lr> <b1> <b2> <eps> <wd> <max_norm>" : "OPTIM_TRAIN_SPAN_SUMSQ expects <id> <state>");
+        return -1;
+    }
+    RtTrainSpanList *l = rt_train_list(cx, toks[3], errcode, errbuf, errsz);
+    if (!l || !rt_xf_arg(st, toks[4], &state, errcode, errbuf, errsz)) return -1;
+    if (adamw && (!rt_xf_f64(toks[5], &lr) || !rt_xf_f64(toks[6], &b1) || !rt_xf_f64(toks[7], &b2) ||
+                  !rt_xf_f64(toks[8], &eps) || !rt_xf_f64(toks[9], &wd) || !rt_xf_f64(toks[10], &mn))) {
+        rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, "OPTIM_TRAIN_SPAN_ADAMW: bad lr/b1/b2/eps/wd/max_norm");
+        return -1;
+    }
+    if (adamw && (!isfinite(lr) || lr < 0.0 || !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0) ||
+                  !isfinite(eps) || eps < 0.0 || !isfinite(wd) || wd < 0.0 || !isfinite(mn) || mn < 0.0)) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "OPTIM_TRAIN_SPAN_ADAMW: lr, eps, wd, max_norm must be finite and >= 0 and 0 <= b1, b2 < 1");
+        return -1;
+    }
+    if (!state.present || state.dt != DT_F32 || state.avail < 8 || !rt_parse_u64(toks[4], &state_h)) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "OPTIM_TRAIN: state must be a whole f32 slot of >= 8");
+        return -1;
+    }
+    if (!l->packed || !l->dev) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "OPTIM_TRAIN: span list is not packed (OPTIM_TRAIN_SPANS_PACK)");
+        return -1;
+    }
+    CUdeviceptr s_lo = state.ptr, s_hi = state.ptr + 8 * sizeof(float);
+    if (!rt_train_live(st, l) || !rt_train_state_disjoint(l, s_lo, s_hi)) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "OPTIM_TRAIN: a span operand was freed or reallocated since packing, or overlaps the state");
+        return -1;
+    }
+    if (!rt_train_opt_ensure(st, cx, errcode, errbuf, errsz) ||
+        !rt_train_capture(st, l, state_h, errcode, errbuf, errsz)) return -1;
+    CUdeviceptr tp = l->dev, sp = state.ptr;
+    int n = l->n;
+    if (!adamw) {
+        void *params[] = {&tp, &n, &sp};
+        return rt_train_opt_launch(st, cx->topt.sumsq, rt_train_grid(st) / 4, params, "OPTIM_TRAIN_SPAN_SUMSQ",
+                                   errcode, errbuf, errsz) ? 1 : -1;
+    }
+    float decay = (float)(1.0 - lr * wd), omb1 = (float)(1.0 - b1), fb2 = (float)b2, omb2 = (float)(1.0 - b2),
+          feps = (float)eps, fmn = (float)mn;
+    void *params[] = {&tp, &n, &sp, &decay, &omb1, &fb2, &omb2, &feps, &fmn};
+    return rt_train_opt_launch(st, cx->topt.adamw, rt_train_grid(st), params, "OPTIM_TRAIN_SPAN_ADAMW",
+                               errcode, errbuf, errsz) ? 1 : -1;
+}
+
+/* OPTIM_TRAIN_SPLITK_REDUCE <parts> <nsplit> <n> <out>: out = sum of nsplit f32 partials (n % 4 == 0). */
+static int rt_train_splitk_reduce(RtState *st, RtOptimCtx *cx, char **toks, int ntoks, char *errcode, char *errbuf,
+                                  size_t errsz) {
+    XfArg parts, out;
+    int64_t ns = 0, n = 0;
+    if (ntoks != 7 || !rt_parse_i64(toks[4], &ns) || !rt_parse_i64(toks[5], &n)) {
+        rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, "OPTIM_TRAIN_SPLITK_REDUCE expects <parts> <nsplit> <n> <out>");
+        return -1;
+    }
+    if (!rt_xf_arg(st, toks[3], &parts, errcode, errbuf, errsz) || !rt_xf_arg(st, toks[6], &out, errcode, errbuf, errsz))
+        return -1;
+    if (ns < 1 || ns > 64 || n < 4 || n % 4 != 0 || !parts.present || parts.dt != DT_F32 ||
+        parts.avail / ns < n || !rt_train_aligned(&parts, 16u) || !out.present ||
+        (out.dt != DT_F32 && out.dt != DT_BF16) || out.avail < n ||
+        !rt_train_aligned(&out, out.dt == DT_F32 ? 16u : 8u) || out.slot == parts.slot) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "OPTIM_TRAIN_SPLITK_REDUCE: f32 parts of nsplit (1..64) * n, f32/bf16 out of n (n % 4 == 0), "
+                     "aligned, distinct slots");
+        return -1;
+    }
+    if (!rt_train_opt_ensure(st, cx, errcode, errbuf, errsz)) return -1;
+    CUdeviceptr pp = parts.ptr, op = out.ptr;
+    int nsplit = (int)ns, obf = out.dt == DT_BF16;
+    void *params[] = {&pp, &nsplit, &n, &op, &obf};
+    int64_t want = (n / 4 + 255) / 256;
+    unsigned gx = (unsigned)(want < (int64_t)rt_train_grid(st) ? (want < 1 ? 1 : want) : rt_train_grid(st));
+    return rt_train_opt_launch(st, cx->topt.reduce, gx, params, "OPTIM_TRAIN_SPLITK_REDUCE", errcode, errbuf, errsz)
+               ? 1 : -1;
+}
+
+/* Parses <m> <d> <v> at toks[i..i+2]: 1 <= m, 4 <= d (d % 4 == 0), 1 <= v, all at most 2^31 - 4097 so the
+ * kernels' 32-bit grid-stride loops (stride <= 4096 CTAs or 1024 elements) cannot wrap. */
+#define RT_TRAIN_MDV_MAX (INT32_MAX - 4096)
+static bool rt_train_mdv(char **toks, int i, int *m, int *d, int *v) {
+    int64_t a = 0, b = 0, c = 0;
+    if (!rt_parse_i64(toks[i], &a) || !rt_parse_i64(toks[i + 1], &b) || !rt_parse_i64(toks[i + 2], &c)) return false;
+    if (a < 1 || b < 4 || b % 4 != 0 || c < 1 || a > RT_TRAIN_MDV_MAX || b > RT_TRAIN_MDV_MAX || c > RT_TRAIN_MDV_MAX)
+        return false;
+    *m = (int)a; *d = (int)b; *v = (int)c;
+    return true;
+}
+
+/* OPTIM_TRAIN_EMBED_BWD <dout> <ids> <prev> <grad> <mask> <m> <d> <v> and
+ * OPTIM_TRAIN_EMBED_SUMSQ <grad> <ids> <m> <d> <v> <state>. */
+static int rt_train_embed(RtState *st, RtOptimCtx *cx, bool bwd, char **toks, int ntoks, char *errcode, char *errbuf,
+                          size_t errsz) {
+    XfArg a[5];
+    int m = 0, d = 0, v = 0;
+    int nt = bwd ? 5 : 2;  /* tensor operands before m d v */
+    if (ntoks != (bwd ? 11 : 9) || !rt_train_mdv(toks, 3 + nt, &m, &d, &v)) {
+        rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz,
+                     bwd ? "OPTIM_TRAIN_EMBED_BWD expects <dout> <ids> <prev> <grad> <mask> <m> <d> <v>"
+                         : "OPTIM_TRAIN_EMBED_SUMSQ expects <grad> <ids> <m> <d> <v> <state>");
+        return -1;
+    }
+    for (int i = 0; i < nt; ++i)
+        if (!rt_xf_arg(st, toks[3 + i], &a[i], errcode, errbuf, errsz)) return -1;
+    if (!bwd && !rt_xf_arg(st, toks[8], &a[2], errcode, errbuf, errsz)) return -1;
+    const XfArg *grad = bwd ? &a[3] : &a[0], *ids = &a[1];
+    bool ok = grad->present && grad->dt == DT_F32 && grad->avail >= (int64_t)v * d && rt_train_aligned(grad, 16u) &&
+              ids->present && ids->dt == DT_I64 && ids->avail >= m && ids->slot != grad->slot;
+    if (bwd) {
+        ok = ok && a[0].present && a[0].dt == DT_F32 && a[0].avail >= (int64_t)m * d && a[2].present &&
+             a[2].dt == DT_I64 && a[2].avail >= m && a[4].present && (a[4].dt == DT_I32 || a[4].dt == DT_U32) &&
+             a[4].avail >= ((int64_t)v + 31) / 32;
+        /* Written operands: prev, grad, mask (distinct from each other and from dout / ids). */
+        for (int i = 2; ok && i < 5; ++i)
+            for (int j = 0; ok && j < 5; ++j) ok = i == j || a[i].slot != a[j].slot;
+    } else {
+        ok = ok && a[2].present && a[2].dt == DT_F32 && a[2].avail >= 8 && a[2].slot != grad->slot &&
+             a[2].slot != ids->slot;
+    }
+    if (!ok) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "OPTIM_TRAIN_EMBED: f32 dout [m, d] and grad [v, d] (16-byte aligned), i64 ids / prev [m], "
+                     "i32 mask [ceil(v / 32)], f32 state [8], distinct written slots");
+        return -1;
+    }
+    if (!rt_train_opt_ensure(st, cx, errcode, errbuf, errsz)) return -1;
+    unsigned gx = (unsigned)(m < 4096 ? m : 4096);
+    if (!bwd) {
+        CUdeviceptr gp = a[0].ptr, ip = a[1].ptr, sp = a[2].ptr;
+        void *params[] = {&gp, &ip, &m, &d, &v, &sp};
+        return rt_train_opt_launch(st, cx->topt.esumsq, gx, params, "OPTIM_TRAIN_EMBED_SUMSQ", errcode, errbuf,
+                                   errsz) ? 1 : -1;
+    }
+    CUdeviceptr dp = a[0].ptr, ip = a[1].ptr, pp = a[2].ptr, gp = a[3].ptr, mp = a[4].ptr;
+    void *clear[] = {&pp, &gp, &mp, &m, &d, &v};
+    void *scatter[] = {&dp, &ip, &pp, &gp, &mp, &m, &d, &v};
+    return rt_train_opt_launch(st, cx->topt.eclear, gx, clear, "OPTIM_TRAIN_EMBED_BWD clear", errcode, errbuf, errsz) &&
+                   rt_train_opt_launch(st, cx->topt.escatter, gx, scatter, "OPTIM_TRAIN_EMBED_BWD scatter", errcode,
+                                       errbuf, errsz)
+               ? 1 : -1;
+}
+
+static int rt_train_opt_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload,
+                                 size_t payload_sz, char *errcode, char *errbuf, size_t errsz) {
+    RtOptimCtx *cx = rt_optim_ctx(st, errcode, errbuf, errsz);
+    if (!cx) return -1;
+    if (!st->is_cuda || !st->cu.loaded) {
+        rt_optim_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "OPTIM_TRAIN_* requires a CUDA session");
+        return -1;
+    }
+    /* The module targets sm_80 PTX; mock drivers and older devices are rejected before any driver call. */
+    if (st->cu.is_mock || strncmp(st->sm_arch, "sm_", 3) != 0 || strtoul(st->sm_arch + 3, NULL, 10) < 80 ||
+        !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction || !st->cu.cuLaunchKernel ||
+        !st->cu.cuMemcpyHtoD_v2 || !st->cu.cuModuleUnload) {
+        rt_optim_err(errcode, "ERR_UNSUPPORTED", errbuf, errsz,
+                     "OPTIM_TRAIN_* requires a physical sm_80 or later device and a complete driver API");
+        return -1;
+    }
+    if (strcmp(verb, "OPTIM_TRAIN_SPANS_NEW") == 0)
+        return rt_train_opt_ensure(st, cx, errcode, errbuf, errsz)
+                   ? rt_train_spans_new(st, cx, toks, ntoks, payload, payload_sz, errcode, errbuf, errsz) : -1;
+    if (strcmp(verb, "OPTIM_TRAIN_SPANS") == 0) return rt_train_spans_set(st, cx, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(verb, "OPTIM_TRAIN_SPANS_PACK") == 0) return rt_train_spans_pack(st, cx, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(verb, "OPTIM_TRAIN_SPANS_FREE") == 0) return rt_train_spans_free(st, cx, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(verb, "OPTIM_TRAIN_SPAN_SUMSQ") == 0) return rt_train_span_op(st, cx, false, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(verb, "OPTIM_TRAIN_SPAN_ADAMW") == 0) return rt_train_span_op(st, cx, true, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(verb, "OPTIM_TRAIN_SPLITK_REDUCE") == 0)
+        return rt_train_splitk_reduce(st, cx, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(verb, "OPTIM_TRAIN_EMBED_BWD") == 0) return rt_train_embed(st, cx, true, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(verb, "OPTIM_TRAIN_EMBED_SUMSQ") == 0)
+        return rt_train_embed(st, cx, false, toks, ntoks, errcode, errbuf, errsz);
+    rt_optim_err(errcode, "ERR_PARSE", errbuf, errsz, "unknown OPTIM_TRAIN_* verb");
+    return -1;
+}
+
 static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                       char *payload, size_t payload_sz,
                                       char *errcode, char *errbuf, size_t errsz) {
@@ -1313,6 +2934,8 @@ static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks
         return 0;
     }
     payload[0] = '\0';
+    if (strncmp(verb, "OPTIM_TRAIN_", 12) == 0)
+        return rt_train_opt_dispatch(st, verb, toks, ntoks, payload, payload_sz, errcode, errbuf, errsz);
     if (!rt_cuda_ensure_optim_mod(st, errcode, errbuf, errsz)) return -1;
     RtOptimCtx *cx = (RtOptimCtx *)st->cu.optim_ctx;
 
