@@ -6552,7 +6552,7 @@ function xaAirRtW1dBytesCrcPvec() {
         [
           sym("if"),
           [sym("!="), [sym("and"), sym("wv0"), 7n], 5n],
-          [sym("tailcall"), "rt_w1d_err_len_type_val"]
+          [sym("tailcall"), "rt_w1d_err_len_type_val", sym("v")]
         ],
         [
           sym("let*"),
@@ -6575,7 +6575,7 @@ function xaAirRtW1dBytesCrcPvec() {
             [sym("set!"), sym("sh"), 2n]
           ],
           [sym("if"), [sym("=="), sym("sub"), 248n], [sym("set!"), sym("sh"), 0n]],
-          [sym("if"), [sym("<"), sym("sh"), 0n], [sym("tailcall"), "rt_w1d_err_len_type_val"]],
+          [sym("if"), [sym("<"), sym("sh"), 0n], [sym("tailcall"), "rt_w1d_err_len_type_val", sym("v")]],
           [
             sym("if"),
             [
@@ -7069,6 +7069,7 @@ function xaAirRtW1dPvecSel2() {
                 sym("let*"),
                 [
                   [sym("sbuf"), sym("ptr"), [sym("alloca"), 16388n]],
+                  [sym("sbuf_i"), sym("i64"), [sym("ptr->i64"), sym("sbuf")]],
                   [sym("vp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("v")], 11n]]],
                   [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("sel")], 11n]]],
                   [sym("j"), sym("i64"), 0n],
@@ -7132,7 +7133,12 @@ function xaAirRtW1dPvecSel2() {
                         0n,
                         0n
                       ],
-                      [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("p"), 16n]], sym("sbuf"), sym("nb")]
+                      [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
+                        [sym("i64->ptr"), sym("sbuf_i")],
+                        sym("nb")
+                      ]
                     ]
                   ],
                   [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
