@@ -1082,17 +1082,24 @@ to its base type, and every binder annotated with it gains the predicate as a co
   `(type E (i64 p (even-p p)))`, `(def (id E) ((x E)) -> E x)` gets no `even-p` contract, and a type parameter is
   never a refinement `Base` or binder. Under `(def (f E) ...)` the spec `(i64 E (> E 0))` is the type application it
   spells and is rejected for its arity wherever it is written: a return, a `list` / `fn` / `?` / `values` argument,
-  a field, an alias body or a typed `let` / `bind` binder alike. A generic struct's parameter is no type parameter of
-  a plain `def`, where the same spec is a refinement. A generic alias `(type (W a) ...)` carries no refinement, so
-  `(W i64)` is its plain expansion.
+  a field, an alias body or a typed `let` / `bind` binder alike, inside an inline spec's predicate too. A generic
+  struct's parameter is no type parameter of a plain `def`, where the same spec is a refinement. A generic alias
+  `(type (W a) ...)` carries no refinement, so `(W i64)` is its plain expansion. Only a declaration opens type
+  parameters: a top-level form or a member of an `impl` / `trait` body. In an expression, `(data (+ 0 E) ...)` or
+  `(type ...)` calls a local of that name, and its arguments are ordinary code with every guard and check.
 - **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined alias (it
   would re-enter the alias being expanded) are all rejected. Predicates are ordinary pure expressions, so an
-  effectful call inside one fails the capability check instead of smuggling an effect into a contract.
+  effectful call inside one fails the capability check instead of smuggling an effect into a contract. A predicate
+  reads only its binder and function names: any other free value name would read whatever the use site binds under
+  it, so it is rejected, inside the spec of a nested `lambda` parameter or return (through any `(? ...)`) and of a
+  typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder too.
 - **Use-site hygiene**: an alias predicate runs where its contract is checked, so no local binding there may share
   the name of a function it calls: a parameter, a field, a `lambda` binder, or a typed `let` / `let*` / `par-let` /
   `bind` / `mv-let` binder named `even-p` beside an `Even` annotation is rejected ("rename that local"). Each binder is
   checked under the names its check sees: a parallel `let` binder under the outer scope and itself, a `let*` binder
-  under the binders before it, and a `bind` variable under all of the variables.
+  under the binders before it, and a `bind` variable under all of the variables. An inline spec's predicate is code
+  checked the same way, through any `(? ...)`: a refined `lambda` or typed binder nested in it may not call a local
+  of the enclosing scope either.
 - **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns (including
   nullable `(? Port)` and multi-value returns `-> (values Port Port)`), `impl` method parameters and returns,
   `trait` method parameters and returns, `lambda` parameters and returns, typed `let` / `let*` / `bind` /
@@ -1106,8 +1113,10 @@ to its base type, and every binder annotated with it gains the predicate as a co
   whose signature is compared with the base types. The clause runs inside the impl, so an impl parameter may not
   share the name of a function a carried clause calls (`(even-p i64)` beside a trait parameter typed `Even` is
   rejected) or of any other free name it reads, a function passed by value as in `(funcall even-p y)` included; a
-  trait parameter's own name may, since the clause rebinds it to the impl argument in its slot. A plain two-element
-  `-> (T pred)` return is part of the signature, so an impl restates it exactly and may not add one.
+  trait parameter's own name may, since the clause rebinds it to the impl argument in its slot. A nullary ADT variant
+  in a carried `match` is a constructor, so the call `(F1)` in its arm is a name an impl parameter `F1` would
+  capture. A plain two-element `-> (T pred)` return is part of the signature, so an impl restates it exactly and may
+  not add one.
 - **Data is not code**: quoted data, vector literals and the template part of a `quasiquote` are data inside a
   predicate and inside the code a refinement guards, never a reference, a call or a `lambda`; only a quasiquote's
   `,` / `,@` holes are code, the holes of a vector template `` `#(a ,x) `` included.
@@ -1115,7 +1124,9 @@ to its base type, and every binder annotated with it gains the predicate as a co
   always zero cost. A `lambda` binder is the one exception: its refinement rides the lambda's always-on parameter
   type guard, so it is checked in every build.
 - **Modules**: a refined alias may be declared and exported inside a `(module ...)` block and used across
-  separately compiled units.
+  separately compiled units. Inside a module, a private helper a predicate calls names the module's helper wherever
+  the spec is written, behind `(? ...)` and in a `(values ...)` slot included, and a parameter or local of the same
+  name stays that local.
 
 ### Struct and ADT Field Invariants
 
@@ -1132,6 +1143,8 @@ predicate into contracts on the generated helpers:
 - The functional updater (`endpoint-with-port`, `interval-with-hi`) gets a `requires` for the updated field.
 - The accessor (`endpoint-port`, `interval-hi`) gets an `ensures` on its result, so a forged value is caught at
   the read.
+- A field invariant is ordinary code: a typed `let`, `bind`, `match` or `->>` in it is expanded in every generated
+  helper exactly as in a `def`'s contracts.
 - **Accessor and `match` binder are asymmetric in verification**: `alien-verify` and `alien-lean` carry a field's
   invariant, and a field's closed-symbol-union membership, through the generated **accessor**. An ADT **`match`
   binder** carries neither today, so a proof that depends on one fails closed in both tools:

@@ -762,9 +762,15 @@
 
 ;; `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
 ;; as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
-;; shares a module helper's name keeps reading that local instead of becoming the helper.
+;; shares a module helper's name keeps reading that local instead of becoming the helper. A spec is read through the
+;; nullable `(? T)` and multi-value `(values T ...)` wrappers the desugaring reads it through (`xa-mod-rw-wrap-types`):
+;; qualified there as a plain type, `(? (i64 p (pos-p p)))` left the module helper `pos-p` bare, unbound, or silently
+;; the top-level `pos-p` of the same name.
 (def xa-mod-rw-type-lex (texpr tpset env lex)
-  (if (xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env lex) (xa-mod-rw-type-eval texpr tpset env nil)))
+  (cond
+    ((xa-mod-wrap-type-p texpr) (cons (car texpr) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
+    ((xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env lex))
+    (t (xa-mod-rw-type-eval texpr tpset env nil))))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).

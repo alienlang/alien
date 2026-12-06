@@ -63,7 +63,7 @@
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))
              (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
-               (xa-mod-rw-type rawret fntps env)
+               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?") (xa-avl-put "result" t lex) nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
                        (and (not (null ar))
@@ -2461,9 +2461,40 @@
 
 ;; `xa-mtp-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder and
 ;; has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
-;; helper is qualified like any other template call instead of staying a bare, unbound name.
+;; helper is qualified like any other template call instead of staying a bare, unbound name. A spec is read through the
+;; `(? T)` and `(values T ...)` wrappers too, unless a hole stands for part of the wrapper's element list.
 (def xa-mtp-rtype (texpr tpset mlex env sc)
-  (if (and (xa-mod-rspec-shape-p texpr) (equal (xa-mod-rspec-kind texpr tpset env) 2))
-    (cons (xa-mtp-type (car texpr) tpset mlex env)
-      (cons (nth 1 texpr) (xa-mtp-list (cdr (cdr texpr)) (xa-mtp-bind (nth 1 texpr) sc) mlex env tpset)))
-    (xa-mtp-type texpr tpset mlex env)))
+  (cond
+    ((and (xa-mod-wrap-type-p texpr) (xa-mtp-no-hole-tail-p (cdr texpr)))
+     (cons (car texpr) (xa-mtp-wrap-types (cdr texpr) tpset mlex env sc nil)))
+    ((and (xa-mod-rspec-shape-p texpr) (equal (xa-mod-rspec-kind texpr tpset env) 2))
+     (cons (xa-mtp-type (car texpr) tpset mlex env)
+       (cons (nth 1 texpr) (xa-mtp-list (cdr (cdr texpr)) (xa-mtp-bind (nth 1 texpr) sc) mlex env tpset))))
+    (t (xa-mtp-type texpr tpset mlex env))))
+
+;; True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
+;; refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+(def xa-mod-wrap-type-p (texpr)
+  (and (pairp texpr) (xa-proper-list-p texpr) (pairp (cdr texpr))
+    (let ((hs (xa-ref-low2 (car texpr))))
+      (or (and (equal hs "?") (null (cdr (cdr texpr)))) (equal hs "values")))))
+
+;; `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
+(def xa-mod-rw-wrap-types (ts tpset env lex acc)
+  (if (null (pairp ts))
+    (reverse acc)
+    (xa-mod-rw-wrap-types (cdr ts) tpset env lex (cons (xa-mod-rw-type-lex (car ts) tpset env lex) acc))))
+
+;; `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
+(def xa-mtp-wrap-types (ts tpset mlex env sc acc)
+  (if (null (pairp ts))
+    (reverse acc)
+    (xa-mtp-wrap-types (cdr ts) tpset mlex env sc (cons (xa-mtp-rtype (car ts) tpset mlex env sc) acc))))
+
+;; True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
+;; `xa-mtp-type` rewrites as one hole.
+(def xa-mtp-no-hole-tail-p (xs)
+  (cond
+    ((null (pairp xs)) t)
+    ((xa-mtp-hole-p xs) nil)
+    (t (xa-mtp-no-hole-tail-p (cdr xs)))))
