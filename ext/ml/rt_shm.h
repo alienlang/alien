@@ -82,6 +82,11 @@ _Static_assert(offsetof(RtShmHeader, client_sleeping) == 52, "client_sleeping of
 /* rpc.shm fd whose flock(LOCK_EX) advertises server liveness; the daemon serves one ring per process. */
 static int rt_shm_lock_fd = -1;
 
+/* Defined in rt_bulk_io.h (later in this translation unit). The binary frames below bypass handle_line, so
+ * they call it themselves: like any non-continuation request they must abandon a staged in-place bulk update
+ * (poisoning the session) before reading or allocating, or a 0x02 download would return its torn targets. */
+static inline void rt_bulk_stage_guard(RtState *st, const char *verb);
+
 #if defined(__linux__)
 /* Cross-process futex wait (FUTEX_WAIT = 0, NEVER FUTEX_WAIT_PRIVATE). */
 static inline long rt_shm_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected,
@@ -268,6 +273,7 @@ static void rt_shm_cleanup(RtState *st) {
 static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *head, const uint8_t *req, uint32_t req_len,
                                          uint8_t *resp, uint32_t resp_cap) {
     ht_dense_invalidate(st);
+    rt_bulk_stage_guard(st, "SHM_BIN_UPLOAD");
     if (st->poisoned) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n");
     }
@@ -333,6 +339,7 @@ static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *head, const
 static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *head, uint32_t req_len,
                                            uint8_t *resp, uint32_t resp_cap) {
     const char *err_msg = NULL;
+    rt_bulk_stage_guard(st, "SHM_BIN_DOWNLOAD");
     if (st->poisoned) {
         err_msg = "ERR_SESSION_POISONED session is poisoned";
     } else if (st->cu.is_capturing) {
