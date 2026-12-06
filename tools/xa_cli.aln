@@ -98,6 +98,8 @@
     "xa_comp_traits.aln"
     "xa_comp_traits_mono.aln"
     "xa_comp_traits_prepass.aln"
+    "xa_comp_traits_mp.aln"
+    "xa_comp_traits_at.aln"
     "xa_comp_types.aln"
     "xa_comp_types_unify.aln"
     "xa_comp_types_join.aln"

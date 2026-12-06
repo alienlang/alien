@@ -1,0 +1,57 @@
+;; regress: modes=o1,noa64
+;; Wave-T15 live (Section 3.5): default methods are never instantiated across units. Unit A publishes a
+;; two-parameter trait with a defaulted method (the `meta2` defaulted slot); an impl in unit B that omits it is
+;; rejected with the cross-unit default diagnostic in both manifest orders, while unit C defining it builds.
+
+;; Unit A: the trait.
+(def- t15-lib () -> str
+  (cat "(module t15ov (export Render render twice)\n"
+    "  (trait (Render a b) (render ((x a) (fmt b)) -> str)\n"
+    "    (def twice ((x a) (fmt b)) -> str (cat (render x fmt) (render x fmt)))))\n"))
+
+;; Unit B: an impl omitting the defaulted method, and the entry point.
+(def- t15-b () -> str
+  (cat "(import t15ov)\n"
+    "(impl (Render i64 str) (def render ((x i64) (fmt str)) -> str fmt))\n"
+    "(def main () !io (progn (print (render 1 \"x\")) 0))\n"))
+
+;; Unit C: an impl defining every method.
+(def- t15-c () -> str
+  (cat "(import t15ov)\n"
+    "(impl (Render str i64) (def render ((x str) (fmt i64)) -> str x) (def twice ((x str) (fmt i64)) -> str x))\n"
+    "(def c-ready () -> i64 1)\n"))
+
+;; True when `needle` occurs in `hay`.
+(def- t15-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t15-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Manifest lines for one unit order, with a trailing empty line.
+(def- t15-paths ((dir str) (order (list str)) (acc (list str))) -> (list str)
+  (if (null order) (reverse (cons "" acc)) (t15-paths dir (cdr order) (cons (cat dir (cat "/" (car order))) acc))))
+
+;; Builds one manifest order in a fresh directory, returning the combined output.
+(def- t15-run ((tag str) (order (list str))) -> str (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t15a_dfl_" (cat tag (str (sys-time-ns)))))
+         (_md (t15-mkpriv dir))
+         (_w1 (write-file (cat dir "/a.aln") (t15-lib)))
+         (_w2 (write-file (cat dir "/b.aln") (t15-b)))
+         (_w3 (write-file (cat dir "/c.aln") (t15-c)))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (string-join (t15-paths dir order nil) "\n")))
+         (cache (cat dir "/cache"))
+         (_mc (t15-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    out))
+
+;; Both orders fail with the cross-unit default diagnostic.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let ((o1 (t15-run "abc" (list "a.aln" "b.aln" "c.aln")))
+        (o2 (t15-run "cba" (list "c.aln" "b.aln" "a.aln")))
+        (diag "is defined in another unit; define it in this impl"))
+    (list (t15-has o1 diag) (t15-has o2 diag))))
