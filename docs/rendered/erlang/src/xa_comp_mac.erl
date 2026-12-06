@@ -1041,7 +1041,19 @@ xa_builtin_info_f64(Name) ->
                                                                                                                         true -> [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
                                                                                                                         false -> case (Name =:= "f64-vec-mask-dot") of
                                                                                                                             true -> [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
-                                                                                                                            false -> xa_word_builtin_info(Name)
+                                                                                                                            false -> case (Name =:= "f64-beam-reset") of
+                                                                                                                                true -> [4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"];
+                                                                                                                                false -> case (Name =:= "f64-beam-merge") of
+                                                                                                                                    true -> [7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"];
+                                                                                                                                    false -> case (Name =:= "f64-beam-pop") of
+                                                                                                                                        true -> [2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"];
+                                                                                                                                        false -> case (Name =:= "f64-beam-sort") of
+                                                                                                                                            true -> [3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"];
+                                                                                                                                            false -> xa_word_builtin_info(Name)
+                                                                                                                                        end
+                                                                                                                                    end
+                                                                                                                                end
+                                                                                                                            end
                                                                                                                         end
                                                                                                                     end
                                                                                                                 end
@@ -1095,7 +1107,22 @@ xa_builtin_info_f32(Name) ->
                                         true -> [2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"];
                                         false -> case (Name =:= "f32-vec-sum") of
                                             true -> [1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"];
-                                            false -> nil
+                                            false -> case (Name =:= "f32-vec-dot-batch") of
+                                                true -> [8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"];
+                                                false -> case (Name =:= "f32-vec-dot-rows") of
+                                                    true -> [7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"];
+                                                    false -> case (Name =:= "f32-vec-dot-at") of
+                                                        true -> [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"];
+                                                        false -> case (Name =:= "f32-beam-step") of
+                                                            true -> [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"];
+                                                            false -> case (Name =:= "f32-vec-rng-select") of
+                                                                true -> [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
+                                                                false -> nil
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -3978,7 +4005,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                         ["f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"]
                                     ))) orelse
                                 ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["ffi-f64-dot-ptr", "f64-vec-dot-sel"]))) orelse
-                                ((Argc =:= 4) andalso (Hname =:= "f64-vec-mask-dot"))) of
+                                ((Argc =:= 4) andalso (Hname =:= "f64-vec-mask-dot")) orelse
+                                ((Argc =:= 5) andalso (Hname =:= "f32-vec-dot-at"))) of
                                 true -> "f64";
                                 false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
                                     ((Argc =:= 2) andalso
@@ -3989,7 +4017,13 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                             Hname,
                                             ["f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"]
                                         ))) orelse
-                                    ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add"))) of
+                                    ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add")) orelse
+                                    ((Argc =:= 8) andalso (Hname =:= "f32-vec-dot-batch")) orelse
+                                    ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["f32-vec-dot-rows", "f64-beam-merge"]))) orelse
+                                    ((Argc =:= 10) andalso (Hname =:= "f32-beam-step")) orelse
+                                    ((Argc =:= 4) andalso (Hname =:= "f64-beam-reset")) orelse
+                                    ((Argc =:= 2) andalso (Hname =:= "f64-beam-pop")) orelse
+                                    ((Argc =:= 3) andalso (Hname =:= "f64-beam-sort"))) of
                                     true -> "f64-vec";
                                     false -> case (((Argc =:= 1) andalso (Hname =:= "f32-vec-from-list")) orelse
                                         ((Argc =:= 2) andalso
@@ -4011,7 +4045,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                 ((Argc =:= 4) andalso (Hname =:= "i32-vec-filter-sel")) orelse
                                                 ((Argc =:= 5) andalso
                                                     al_truthy(xa_str_in(Hname, ["i32-vec-filter-range", "f64-vec-filter-sel"]))) orelse
-                                                ((Argc =:= 7) andalso (Hname =:= "i32-vec-pack-cond"))) of
+                                                ((Argc =:= 7) andalso (Hname =:= "i32-vec-pack-cond")) orelse
+                                                ((Argc =:= 10) andalso (Hname =:= "f32-vec-rng-select"))) of
                                                 true -> "i32-vec";
                                                 false -> case (((Argc =:= 1) andalso (Hname =:= "u8-vec-from-list")) orelse
                                                     ((Argc =:= 2) andalso

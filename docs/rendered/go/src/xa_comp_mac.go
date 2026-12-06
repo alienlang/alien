@@ -1215,6 +1215,14 @@ func xaBuiltinInfoF64(name any) any {
 		return []any{6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"}
 	} else if alEqual(name, "f64-vec-mask-dot") {
 		return []any{4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"}
+	} else if alEqual(name, "f64-beam-reset") {
+		return []any{4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"}
+	} else if alEqual(name, "f64-beam-merge") {
+		return []any{7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"}
+	} else if alEqual(name, "f64-beam-pop") {
+		return []any{2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"}
+	} else if alEqual(name, "f64-beam-sort") {
+		return []any{3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"}
 	} else {
 		return xaWordBuiltinInfo(name)
 	}
@@ -1242,6 +1250,16 @@ func xaBuiltinInfoF32(name any) any {
 		return []any{2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"}
 	} else if alEqual(name, "f32-vec-sum") {
 		return []any{1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"}
+	} else if alEqual(name, "f32-vec-dot-batch") {
+		return []any{8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"}
+	} else if alEqual(name, "f32-vec-dot-rows") {
+		return []any{7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"}
+	} else if alEqual(name, "f32-vec-dot-at") {
+		return []any{5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"}
+	} else if alEqual(name, "f32-beam-step") {
+		return []any{10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"}
+	} else if alEqual(name, "f32-vec-rng-select") {
+		return []any{10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"}
 	} else {
 		return nil
 	}
@@ -4063,7 +4081,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 						"ffi-read-f64",
 					))) ||
 				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) ||
-				(alEqual(argc, 4) && alEqual(hname, "f64-vec-mask-dot"))) {
+				(alEqual(argc, 4) && alEqual(hname, "f64-vec-mask-dot")) ||
+				(alEqual(argc, 5) && alEqual(hname, "f32-vec-dot-at"))) {
 				return "f64"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f64-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
@@ -4078,7 +4097,13 @@ func xaTypBuiltinRet(hname any, argc any) any {
 						"fd-mmap-read-f64-vec",
 						"bytes-to-f64-vec",
 					))) ||
-				(alEqual(argc, 5) && alEqual(hname, "f64-vec-scatter-add"))) {
+				(alEqual(argc, 5) && alEqual(hname, "f64-vec-scatter-add")) ||
+				(alEqual(argc, 8) && alEqual(hname, "f32-vec-dot-batch")) ||
+				(alEqual(argc, 7) && alTruthy(xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
+				(alEqual(argc, 10) && alEqual(hname, "f32-beam-step")) ||
+				(alEqual(argc, 4) && alEqual(hname, "f64-beam-reset")) ||
+				(alEqual(argc, 2) && alEqual(hname, "f64-beam-pop")) ||
+				(alEqual(argc, 3) && alEqual(hname, "f64-beam-sort"))) {
 				return "f64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f32-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) ||
@@ -4098,7 +4123,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 					alTruthy(xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) ||
 				(alEqual(argc, 4) && alEqual(hname, "i32-vec-filter-sel")) ||
 				(alEqual(argc, 5) && alTruthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
-				(alEqual(argc, 7) && alEqual(hname, "i32-vec-pack-cond"))) {
+				(alEqual(argc, 7) && alEqual(hname, "i32-vec-pack-cond")) ||
+				(alEqual(argc, 10) && alEqual(hname, "f32-vec-rng-select"))) {
 				return "i32-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
 				(alEqual(argc, 2) &&

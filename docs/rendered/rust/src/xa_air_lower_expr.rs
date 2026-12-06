@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 134 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -590,7 +590,9 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 );
                 xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
             } else if ((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
-                ((argc == 3) || al_truthy(&(string_eq_at(xa_bi_name(hn), 0, "strbuf-")))) &&
+                ((argc == 3) ||
+                    al_truthy(&(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) ||
+                    (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0)) &&
                 (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
                 xa_air_l_eval_args(
                     args,
@@ -771,12 +773,34 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
     }
 }
 
+/// Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
+/// gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
+/// diversity selection), else -1.
+pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
+    if ((argc == 8) && (bn == "f32-vec-dot-batch")) {
+        7
+    } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
+        6
+    } else if (((argc == 4) && (bn == "f64-beam-reset")) ||
+        ((argc == 7) && (bn == "f64-beam-merge")) ||
+        ((argc == 2) && (bn == "f64-beam-pop")) ||
+        ((argc == 3) && (bn == "f64-beam-sort")) ||
+        ((argc == 10) && (bn == "f32-vec-rng-select")) ||
+        ((argc == 10) && (bn == "f32-beam-step"))) {
+        0
+    } else {
+        -1
+    }
+}
+
 /// Argument index of the container an ownership-preserving update builtin returns, else -1.
 pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
     if (al_truthy(&(xa_strbuf_update_p(bn, argc))) || ((argc == 1) && (bn == "strbuf-clear!"))) {
         0
     } else if ((argc == 3) && (bn == "f64-vec-axpy")) {
         2
+    } else if (xa_air_l_ro_upd_idx(bn, argc) >= 0) {
+        xa_air_l_ro_upd_idx(bn, argc)
     } else if ((argc == 3) &&
         ((bn == "put") ||
             (bn == "vec-set") ||
@@ -893,6 +917,12 @@ pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
             None
         } else {
             "rt_fbip_f64_vec_axpy"
+        }
+    } else if (xa_air_l_ro_upd_idx(bn, xa_list_len(args)) >= 0) {
+        if (xa_air_l_uniq_expr_base(nth(xa_air_l_ro_upd_idx(bn, xa_list_len(args)), args), env, st) == (if (bn == "f32-vec-rng-select") { "i32-vec" } else { "f64-vec" })) {
+            concat("rt_fbip_", (&(nth(1, xa_builtin_info(bn)))[5..(nth(1, xa_builtin_info(bn))).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        } else {
+            None
         }
     } else if (bn == "u8-vec-copy-str") {
         if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {

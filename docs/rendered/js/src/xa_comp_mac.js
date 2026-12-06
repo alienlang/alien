@@ -1101,6 +1101,14 @@ function xaBuiltinInfoF64(name) {
     return [6n, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
   } else if (al_equal(name, "f64-vec-mask-dot")) {
     return [4n, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
+  } else if (al_equal(name, "f64-beam-reset")) {
+    return [4n, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"];
+  } else if (al_equal(name, "f64-beam-merge")) {
+    return [7n, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"];
+  } else if (al_equal(name, "f64-beam-pop")) {
+    return [2n, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"];
+  } else if (al_equal(name, "f64-beam-sort")) {
+    return [3n, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"];
   } else {
     return xaWordBuiltinInfo(name);
   }
@@ -1128,6 +1136,16 @@ function xaBuiltinInfoF32(name) {
     return [2n, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"];
   } else if (al_equal(name, "f32-vec-sum")) {
     return [1n, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"];
+  } else if (al_equal(name, "f32-vec-dot-batch")) {
+    return [8n, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"];
+  } else if (al_equal(name, "f32-vec-dot-rows")) {
+    return [7n, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"];
+  } else if (al_equal(name, "f32-vec-dot-at")) {
+    return [5n, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"];
+  } else if (al_equal(name, "f32-beam-step")) {
+    return [10n, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"];
+  } else if (al_equal(name, "f32-vec-rng-select")) {
+    return [10n, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
   } else {
     return null;
   }
@@ -3721,14 +3739,21 @@ function xaTypBuiltinRet(hname, argc) {
         (al_equal(argc, 2n) &&
           al_truthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) ||
         (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) ||
-        (al_equal(argc, 4n) && al_equal(hname, "f64-vec-mask-dot")))) {
+        (al_equal(argc, 4n) && al_equal(hname, "f64-vec-mask-dot")) ||
+        (al_equal(argc, 5n) && al_equal(hname, "f32-vec-dot-at")))) {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
         (al_equal(argc, 2n) && al_equal(hname, "ffi-read-f64-vec")) ||
         (al_equal(argc, 3n) &&
           al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"))) ||
-        (al_equal(argc, 5n) && al_equal(hname, "f64-vec-scatter-add")))) {
+        (al_equal(argc, 5n) && al_equal(hname, "f64-vec-scatter-add")) ||
+        (al_equal(argc, 8n) && al_equal(hname, "f32-vec-dot-batch")) ||
+        (al_equal(argc, 7n) && al_truthy(xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
+        (al_equal(argc, 10n) && al_equal(hname, "f32-beam-step")) ||
+        (al_equal(argc, 4n) && al_equal(hname, "f64-beam-reset")) ||
+        (al_equal(argc, 2n) && al_equal(hname, "f64-beam-pop")) ||
+        (al_equal(argc, 3n) && al_equal(hname, "f64-beam-sort")))) {
         return "f64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f32-vec-from-list")) ||
         (al_equal(argc, 2n) &&
@@ -3749,7 +3774,8 @@ function xaTypBuiltinRet(hname, argc) {
           al_truthy(xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) ||
         (al_equal(argc, 4n) && al_equal(hname, "i32-vec-filter-sel")) ||
         (al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
-        (al_equal(argc, 7n) && al_equal(hname, "i32-vec-pack-cond")))) {
+        (al_equal(argc, 7n) && al_equal(hname, "i32-vec-pack-cond")) ||
+        (al_equal(argc, 10n) && al_equal(hname, "f32-vec-rng-select")))) {
         return "i32-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
         (al_equal(argc, 2n) &&

@@ -358,7 +358,9 @@ export function xaAirOptHNoteCondSrc(condM: unknown, opstr: unknown, d0: unknown
 
 /** Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact. */
 export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
-  if ((al_equal(rtn, "rt_b_f64") ||
+  if ((!(xaAirRtSimdFact(rtn) === null))) {
+    return xaAirRtSimdFact(rtn);
+  } else if ((al_equal(rtn, "rt_b_f64") ||
     al_equal(rtn, "rt_b_f64_add") ||
     al_equal(rtn, "rt_b_f64_sub") ||
     al_equal(rtn, "rt_b_f64_mul") ||

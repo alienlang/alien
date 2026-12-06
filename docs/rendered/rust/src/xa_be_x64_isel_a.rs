@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1726,6 +1726,33 @@ pub fn xa_be_x64_sib_regs_ok_p(bg: Val, ig: Val) -> Val {
     ((bg >= 0) && ((!(bg == 11)) && ((ig >= 0) && ((!(ig == 11)) && (!((ig & 7) == 4))))))
 }
 
+/// Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled.
+pub fn xa_be_x64_lea_scale_p(sc: Val) -> Val {
+    ((sc == 1) || ((sc == 2) || ((sc == 4) || ((sc == 8) || (sc == 16)))))
+}
+
+/// r11 = bg + ig * sc for register-resident base and index (one lea-sib; scale 16 doubles the index first), so an
+/// indexed f64/f32 access needs no saved temporary.
+pub fn xa_be_x64_emit_lea_scaled(bg: Val, ig: Val, sc: Val, st: Val) -> Val {
+    if (sc == 16) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_emit(vec![148, 11, ig, ig, 0, 0], __th_1);
+        xa_be_x64_emit(vec![148, 11, bg, 11, 3, 0], __th_2)
+    } else {
+        xa_be_x64_emit(
+            vec![
+                148,
+                11,
+                bg,
+                ig,
+                (if (sc == 1) { 0 } else { (if (sc == 2) { 1 } else { (if (sc == 4) { 2 } else { 3 }) }) }),
+                0
+            ],
+            st
+        )
+    }
+}
+
 /// Lower indexed l.loadx using direct x86-64 SIB loads (scales 1/4/8) when legal, else clean address calc.
 pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
@@ -1834,6 +1861,11 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
         let __th_3 = xa_be_x64_emit(vec![28, dg, dg], __th_2);
         let __th_4 = xa_be_x64_emit(vec![140, "ne", dg], __th_3);
         xa_be_x64_emit(vec![141, dg], __th_4)
+    } else if (((mty == "f64") || (mty == "f32")) &&
+        al_truthy(&(sib_both)) &&
+        (!disp_val.is_none()) &&
+        al_truthy(&(xa_be_x64_lea_scale_p(sc_val)))) {
+        xa_be_x64_load_from_mem(dst_xloc, mty, 11, disp_val, fr, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     } else {
         let use_t0 = ((dg < 0) && ((!(mty == "f64")) && (!(mty == "f32"))));
         let areg = (if al_truthy(&(use_t0)) { xa_be_x64_pick_gpr_temp(None) } else { 11 });
@@ -1950,6 +1982,13 @@ pub fn xa_be_x64_emit_storex(args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr
                 __th_2
             )
         }
+    } else if (((mty == "f64") || (mty == "f32")) &&
+        al_truthy(&(v_var_p)) &&
+        (xa_be_x64_op_xmm_id(v_xloc) >= 0) &&
+        al_truthy(&(sib_both)) &&
+        (!disp_val.is_none()) &&
+        al_truthy(&(xa_be_x64_lea_scale_p(sc_val)))) {
+        xa_be_x64_store_to_mem(mty, 11, disp_val, op_val, None, loc_map, vmap, fr, data_map, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     } else if (((mty == "f64") || (mty == "f32")) &&
         al_truthy(&(v_var_p)) &&
         (xa_be_x64_op_xmm_id(v_xloc) >= 0)) {
