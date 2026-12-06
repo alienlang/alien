@@ -613,8 +613,8 @@ pub fn xa_uq_env_adepth(env: Val) -> Val {
     nth(2, env)
 }
 
-/// Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment to reject capturing outer
-/// `!T` variables.
+/// Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment: the first uid the innermost closure
+/// binds, so only an outer `!T` variable (uid below it) counts as captured.
 pub fn xa_uq_env_lamfloor(env: Val) -> Val {
     nth(3, env)
 }
@@ -948,7 +948,7 @@ pub fn xa_uq_sym_readable_ent(nm: Val, borrow_p: Val, env: Val, dead: Val) -> Va
 } else {
     "Uniqueness error: aliased/double use of unique variable "
 }, nm));
-            } else if (vuid <= xa_uq_env_lamfloor(env)) {
+            } else if (vuid < xa_uq_env_lamfloor(env)) {
                 panic!("{}", concat("Uniqueness error: cannot capture unique variable in closure: ", nm));
             } else if al_truthy(&(borrow_p)) {
                 sym("shared")
