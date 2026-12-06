@@ -1545,7 +1545,7 @@ func xaBeA64EmitJit(codeForms any, dataForms any, extTbl any, jitvbase any) any 
 	r1 := xaBeA64EncodeLoop(wcode, 0, jitvbase, tbl2, nil)
 	padlen := (dataoff - codeend)
 	r2 := xaPushZerosRaw(padlen, r1)
-	r3 := xaBeA64EncodeLoop(dataForms2, 0, datavaddr, tbl2, r2)
+	r3 := xaBeA64EncodeLoopEx(dataForms2, 0, datavaddr, tbl2, nil, r2)
 	chunks := reverse(r3)
 	totbytes := (dataoff + datasz)
 	return []any{totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks}
@@ -1908,8 +1908,19 @@ func xaBeA64EncDataXaoLoop(forms any, pos any, chs any, defs any, rel64s any) an
 				func() any { if stringp(nm) { return alCons(alCons(nm, pos), defs) }; return defs }(),
 				rel64s,
 			)
-		case alSym("align8"), alSym("align16"):
-			pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
+		case alSym("align8"), alSym("align16"), alSym("align32"):
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
 			return xaBeA64EncDataXaoLoop(rem, (pos + pad), xaPushZerosRaw(pad, chs), defs, rel64s)
 		case alSym("zeros"):
 			cnt := nth(1, form)

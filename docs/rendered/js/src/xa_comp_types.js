@@ -1841,7 +1841,8 @@ function xaTypBuiltinArgType(hn, argc, idx) {
               (al_equal(idx, 0n) && al_truthy(xaStrIn(hn, "map-get", "get", "map-has", "map-del", "del"))))) ||
           (al_equal(argc, 3n) &&
             al_equal(idx, 0n) &&
-            al_truthy(xaStrIn(hn, "map-put", "map-get-or", "get-or"))))) {
+            al_truthy(xaStrIn(hn, "map-put", "map-get-or", "get-or"))) ||
+          (al_equal(argc, 3n) && al_equal(idx, 2n) && al_equal(hn, "map-fold")))) {
           return "map";
         } else {
           return 0n;

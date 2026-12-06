@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -58,7 +58,8 @@ pub fn xa_be_a64_peep_blk_live_out(succ_lbls: Val, exit_live: Val, ft_p: Val, ne
         } else if al_truthy(&(xa_be_a64_peep_noreturn_trap_p(l))) {
             (m0 | trap_live)
         } else if ((!call_use_m.is_none()) && call_use_m.contains_key(l)) {
-            (m0 | (536346624 | call_use_m.get(l)))
+            let v = call_use_m.get(l);
+            (m0 | (536346624 | (if pairp(v) { head(v) } else { v })))
         } else {
             536870911
         }
@@ -110,7 +111,10 @@ fn xa_be_a64_peep_live_prep(rev_blks: Val, lbl_m: Val, trap_live: Val, call_use_
         let sl = (if succ_lbls.is_none() { None } else { head(succ_lbls) });
         let tbid0 = (if sl.is_none() { None } else { lbl_m.get(sl) });
         let tgt_bid = (if tbid0.is_none() { -1 } else { tbid0 });
-        let const_out = (if (sl.is_none() || (!tbid0.is_none())) { exit_live } else { (if al_truthy(&(xa_be_a64_peep_noreturn_trap_p(sl))) { (exit_live | trap_live) } else { (if ((!call_use_m.is_none()) && call_use_m.contains_key(sl)) { (exit_live | (536346624 | call_use_m.get(sl))) } else { 536870911 }) }) });
+        let const_out = (if (sl.is_none() || (!tbid0.is_none())) { exit_live } else { (if al_truthy(&(xa_be_a64_peep_noreturn_trap_p(sl))) { (exit_live | trap_live) } else { (if ((!call_use_m.is_none()) && call_use_m.contains_key(sl)) { {
+            let v = call_use_m.get(sl);
+            (exit_live | (536346624 | (if pairp(v) { head(v) } else { v })))
+        } } else { 536870911 }) }) });
         xa_be_a64_peep_live_prep(tail(rev_blks), lbl_m, trap_live, call_use_m, cons(vec![bid, bu, nkill, ft_bid, tgt_bid, const_out], acc))
     }
 }
@@ -2660,6 +2664,7 @@ pub fn xa_be_a64_peep_loop_latch(xs: Val, hdr: Val, exit_lbl: Val, fuel: Val, re
             cons(rev_body, rest)
         } else if (al_eq(op, sym("align8")) ||
             al_eq(op, sym("align16")) ||
+            al_eq(op, sym("align32")) ||
             al_eq(op, sym("zeros")) ||
             al_eq(op, sym("u64-lbl")) ||
             al_eq(op, sym("addr")) ||
@@ -3093,8 +3098,11 @@ fn xa_be_a64_fn_layout_loop_ext(forms: Val, pos: Val, vbase: Val, pending: Val, 
         let op = head(form);
         if al_eq(op, sym("lbl")) {
             xa_be_a64_fn_layout_loop_ext(tail(forms), pos, vbase, cons(head(tail(form)), pending), ltbl, fn_gtbl, sdefs, fn_str_lbls)
-        } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))) {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
+        } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32"))) {
+            let pad = xa_be_a64_align_pad(
+                pos,
+                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+            );
             xa_be_a64_fn_layout_loop_ext(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fn_gtbl, sdefs, fn_str_lbls)
         } else if al_eq(op, sym("zeros")) {
             let cnt = head(tail(form));
@@ -3151,8 +3159,11 @@ pub fn xa_be_a64_fn_layout_loop(forms: Val, pos: Val, vbase: Val, pending: Val, 
         let op = head(form);
         if al_eq(op, sym("lbl")) {
             xa_be_a64_fn_layout_loop(tail(forms), pos, vbase, cons(nth(1, form), pending), ltbl, fn_gtbl, sdefs)
-        } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))) {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
+        } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32"))) {
+            let pad = xa_be_a64_align_pad(
+                pos,
+                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+            );
             xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fn_gtbl, sdefs)
         } else if al_eq(op, sym("zeros")) {
             let cnt = nth(1, form);
@@ -3294,8 +3305,11 @@ fn xa_be_a64_fn_encode_loop_env(forms: Val, pos: Val, fenv: Val, acc: Val, rels:
         let __xar_case_k = op;
         if __xar_case_k == sym("lbl") {
             xa_be_a64_fn_encode_loop_env(tail(forms), pos, fenv, acc, rels, widx)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(
+                pos,
+                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+            );
             let nw = (pad >> 2);
             xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + pad)), fenv, xa_be_a64_push_nop_words(nw, acc), rels, al_wrap((widx + nw)))
         } else if __xar_case_k == sym("zeros") {
@@ -3472,11 +3486,11 @@ pub fn xa_be_a64_stream_add_fn_ir(forms: Val, vbase: Val, sst: Val) -> Val {
     }
 }
 
-/// Pad a streaming code chunk to 16-byte alignment with NOPs and pack its words into an `i64-vec`.
+/// Pad a streaming code chunk to 32-byte alignment with NOPs and pack its words into an `i64-vec`.
 pub fn xa_be_a64_stream_finish_chunk(sst: Val) -> Val {
     let cpos0 = nth(0, sst);
     let acc0 = nth(2, sst);
-    let cpad = xa_be_a64_align_pad(cpos0, 16);
+    let cpad = xa_be_a64_align_pad(cpos0, 32);
     let nw = al_div(cpad, 4);
     let cpos = (cpos0 + cpad);
     let acc1 = xa_be_a64_push_nop_words(nw, acc0);
@@ -3601,7 +3615,7 @@ fn xa_be_a64_par_merge_packed_bss(code_chunks: Val, data_forms: Val, bss_size: V
 /// jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
 pub fn xa_be_a64_par_merge_packed_parts(code_chunks: Val, data_forms: Val, bss_size: Val, jit_note_p: Val, rt_bss_size: Val, rt_bss_labels: Val) -> Val {
     let vbase = 4194304;
-    let code_off = (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { 176 });
+    let code_off = (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() });
     let sh = xa_be_a64_shift_chunks_loop(code_chunks, code_off, vbase, HashMap::new(), None);
     let code_end = nth(0, sh);
     let tbl1 = nth(1, sh);
@@ -3622,15 +3636,18 @@ pub fn xa_be_a64_par_merge_packed_parts(code_chunks: Val, data_forms: Val, bss_s
     let r0 = xa_be_a64_push_ehdr(entry, (if al_truthy(&(jit_note_p)) { 3 } else { 2 }), None);
     let r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0);
     let r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1);
-    let r2b = if al_truthy(&(jit_note_p)) {
-        xa_push_air_jit_note_raw(vbase, concat("A64_AIR_", "JIT_V01"), r2)
-    } else {
-        r2
-    };
+    let r2b = xa_push_zeros_raw(
+        xa_elf_hdr_pad(code_off, (if al_truthy(&(jit_note_p)) { 272 } else { 176 })),
+        if al_truthy(&(jit_note_p)) {
+            xa_push_air_jit_note_raw(vbase, concat("A64_AIR_", "JIT_V01"), r2)
+        } else {
+            r2
+        }
+    );
     let r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2b);
     let gap = (data_off - code_end);
     let r4 = xa_push_zeros_raw(gap, r3);
-    let r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4);
+    let r5 = xa_be_a64_encode_loop_ex(data_forms, 0, data_vaddr, tbl3, None, r4);
     let tot_bytes = (data_off + data_sz);
     vec![
         cons(tot_bytes, reverse(r5)),

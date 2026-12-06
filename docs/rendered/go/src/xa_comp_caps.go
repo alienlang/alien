@@ -1414,6 +1414,12 @@ func xaFncapHoKind(hn0 any) any {
 			} else {
 				return nil
 			}
+		case 109:
+			if alEqual(hn, "map-fold") {
+				return 3
+			} else {
+				return nil
+			}
 		case 112:
 			if alEqual(hn, "pmap") {
 				return 2

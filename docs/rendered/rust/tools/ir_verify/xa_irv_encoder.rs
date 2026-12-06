@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -940,12 +940,14 @@ pub fn xav_disasm_elf(objdump: String, elf_path: String) -> Val {
             {
                 let raw = read_file(elf_path);
                 let rlen = raw.len();
-                if (rlen < 176) {
-                    (None, None, "ELF binary smaller than 176 bytes")
+                if (rlen < 192) {
+                    (None, None, "ELF binary smaller than 192 bytes")
                 } else {
+                    let entry = bytes_u64_at(raw, 24);
+                    let code_off = (entry - 4194304);
                     let code_end = bytes_u64_at(raw, 96);
-                    if ((code_end < 176) || (code_end > rlen)) {
-                        (None, None, concat("invalid ELF PT_LOAD[0] filesz=", code_end.to_string()))
+                    if ((code_off < 176) || (!((code_off & 31) == 0)) || (code_end < code_off) || (code_end > rlen)) {
+                        (None, None, concat("invalid ELF entry/PT_LOAD[0] code-off=", code_off.to_string(), " filesz=", code_end.to_string()))
                     } else {
                         xav_bind_ok(
                             xav_fail3,
@@ -961,7 +963,7 @@ pub fn xav_disasm_elf(objdump: String, elf_path: String) -> Val {
                                         "-M",
                                         "intel",
                                         "--no-show-raw-insn",
-                                        "--start-address=176",
+                                        concat("--start-address=", code_off.to_string()),
                                         concat("--stop-address=", code_end.to_string()),
                                         elf_path
                                     ],
@@ -1033,12 +1035,14 @@ fn xav_check_compact_encoding(comp: String, td: String) -> (bool, String) {
         (None, msg)
     } else {
         let raw = read_file(path);
-        if ((raw.len() >= 738) &&
-            (bytes_u64_at(raw, 96) == 738) &&
-            al_truthy(&(xav_enc_hex_at_p(raw, 176, concat("4883f87f483d8000000049d1e531c0", "6548890425e0000000", "6548c70425e000000000000000eb7f"), 0))) &&
-            al_truthy(&(xav_enc_hex_at_p(raw, 342, "0f8480000000", 0))) &&
-            al_truthy(&(xav_enc_hex_at_p(raw, 602, "eb80", 0))) &&
-            al_truthy(&(xav_enc_hex_at_p(raw, 731, "0f857bffffffc3", 0)))) {
+        if ((raw.len() >= 754) &&
+            (bytes_u64_at(raw, 24) == 4194496) &&
+            (bytes_u64_at(raw, 96) == 754) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 176, "00000000000000000000000000000000", 0))) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 192, concat("4883f87f483d8000000049d1e531c0", "6548890425e0000000", "6548c70425e000000000000000eb7f"), 0))) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 358, "0f8480000000", 0))) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 618, "eb80", 0))) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 747, "0f857bffffffc3", 0)))) {
             (true, "compact_bytes=OK")
         } else {
             (None, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ")

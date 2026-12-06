@@ -1628,6 +1628,17 @@ def xa_be_a64_lower_fused_br(bid, last_ins, term, next_bid, air_fn, ctx, st):
             al_equal(xa_air_v_op_arg1(la1), 0)) else (cons(("ne" if al_equal(lop, "l.gt") else "eq"), la1) if ((al_equal(lop, "l.gt") or al_equal(lop, "l.le")) and
             al_eq(xa_air_v_op_tag(la0), sym("imm-i")) and
             al_equal(xa_air_v_op_arg1(la0), 0)) else None)))
+        uinfo = (None if ((not (zarg is None)) or (not (sinfo is None))) else ((
+            lambda k:
+                ([("ne" if al_equal(lop, "l.ugt") else "eq"), la0, 32] if al_equal(k, 4294967295) else ([("ne" if al_equal(lop, "l.ugt") else "eq"), la0, 16] if al_equal(k, 65535) else ([("ne" if al_equal(lop, "l.ugt") else "eq"), la0, 8] if al_equal(k, 255) else None)))
+        )(xa_air_v_op_arg1(la1)) if ((al_equal(lop, "l.ugt") or al_equal(lop, "l.ule")) and
+            al_eq(xa_air_v_op_tag(la1), sym("imm-i")) and
+            al_equal(str(xa_air_v_op_type(la0, valtbl)), "i64")) else ((
+            lambda k:
+                ([("ne" if al_equal(lop, "l.ult") else "eq"), la1, 32] if al_equal(k, 4294967295) else ([("ne" if al_equal(lop, "l.ult") else "eq"), la1, 16] if al_equal(k, 65535) else ([("ne" if al_equal(lop, "l.ult") else "eq"), la1, 8] if al_equal(k, 255) else None)))
+        )(xa_air_v_op_arg1(la0)) if ((al_equal(lop, "l.ult") or al_equal(lop, "l.uge")) and
+            al_eq(xa_air_v_op_tag(la0), sym("imm-i")) and
+            al_equal(str(xa_air_v_op_type(la1, valtbl)), "i64")) else None)))
         if (not (zarg is None)):
             zcc = head(zarg)
             zop = tail(zarg)
@@ -1649,6 +1660,21 @@ def xa_be_a64_lower_fused_br(bid, last_ins, term, next_bid, air_fn, ctx, st):
             sreg = (sg if (sg >= 0) else 16)
             st1 = (st if (sg >= 0) else xa_be_a64_load_op_gpr(sarg, 16, loc_map, vmap, fr, None, data_map, st))
             return xa_be_a64_emit_z_br(head(sinfo), cons(sreg, 63), bid, tbref, fbref, next_bid, air_fn, ctx, st1)
+        elif (not (uinfo is None)):
+            ucc = nth(0, uinfo)
+            uop = nth(1, uinfo)
+            ush = nth(2, uinfo)
+            ug = (
+                xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(uop), loc_map, vmap, fr))
+                if al_eq(xa_air_v_op_tag(uop), sym("var"))
+                else -1
+            )
+            ureg = (ug if (ug >= 0) else 16)
+            st1 = (
+                lambda __th_1:
+                    xa_be_a64_emit([sym("ubfm"), 16, ureg, ush, 63], __th_1)
+            )((st if (ug >= 0) else xa_be_a64_load_op_gpr(uop, 16, loc_map, vmap, fr, None, data_map, st)))
+            return xa_be_a64_emit_z_br(ucc, 16, bid, tbref, fbref, next_bid, air_fn, ctx, st1)
         else:
             cres = xa_be_a64_emit_cmp_flags_cc(
                 xa_be_a64_cmp_op_cc(lop),
@@ -3460,7 +3486,7 @@ def xa_be_a64_chk_one_inst_g2(ins, idx, errs, op):
             return errs
         else:
             return cons(("invalid single-reg operand at #" + str(idx)), errs)
-    elif al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("nop")) or al_equal(__xar_case_k, sym("dmb-oshld")) or al_equal(__xar_case_k, sym("dmb-osh")) or al_equal(__xar_case_k, sym("dmb-ishld")) or al_equal(__xar_case_k, sym("dmb-ish")) or al_equal(__xar_case_k, sym("dsb-ish")) or al_equal(__xar_case_k, sym("dsb-sy")) or al_equal(__xar_case_k, sym("isb")) or al_equal(__xar_case_k, sym("yield")) or al_equal(__xar_case_k, sym("clrex")):
+    elif al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("nop")) or al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")) or al_equal(__xar_case_k, sym("dmb-oshld")) or al_equal(__xar_case_k, sym("dmb-osh")) or al_equal(__xar_case_k, sym("dmb-ishld")) or al_equal(__xar_case_k, sym("dmb-ish")) or al_equal(__xar_case_k, sym("dsb-ish")) or al_equal(__xar_case_k, sym("dsb-sy")) or al_equal(__xar_case_k, sym("isb")) or al_equal(__xar_case_k, sym("yield")) or al_equal(__xar_case_k, sym("clrex")):
         return errs
     elif al_equal(__xar_case_k, sym("svc")) or al_equal(__xar_case_k, sym("brk")):
         if (al_truthy(xa_be_a64_chk_fx_p(nth(1, ins))) and (nth(1, ins) >= 0) and (nth(1, ins) <= 65535)):

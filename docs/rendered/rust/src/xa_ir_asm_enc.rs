@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2201,9 +2201,25 @@ pub fn xa_push_elf_ehdr_raw(entry: Val, acc: Val) -> Val {
     xa_push_elf_ehdr_phnum_raw(entry, 2, acc)
 }
 
-/// First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+/// First code byte offset of a standard 2-PHDR ELF64 image: 64B header + 2x56B PHDRs (176B) padded to 32B (192B = 0xc0).
+pub fn xa_elf_code_off() -> Val {
+    192
+}
+
+/// First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + 40-byte JIT note (272B)
+/// padded to a 32-byte boundary (288B = 0x120).
 pub fn xa_elf_air_jit_code_off() -> Val {
-    272
+    288
+}
+
+/// Validate that `code-off` is 32-byte aligned and >= `hdr-bytes`, returning the zero-pad byte count.
+pub fn xa_elf_hdr_pad(code_off: Val, hdr_bytes: Val) -> Val {
+    let pad = (code_off - hdr_bytes);
+    if ((!((code_off & 31) == 0)) || (pad < 0)) {
+        panic!("{}", concat("ELF code-off not 32-byte aligned or < headers: ", code_off.to_string()));
+    } else {
+        pad
+    }
 }
 
 /// Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
@@ -2402,7 +2418,7 @@ pub fn xa_relax_code_chunk(insts: Val, startpos: Val, vbase: Val, seedtbl: Val) 
 /// Assemble code/data/bss into a 2-segment (RX text + RW data/bss) static ELF64 image at vbase 0x400000.
 pub fn xa_emit_elf_core(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
     let vbase = 4194304;
-    let codeoff = 176;
+    let codeoff = xa_elf_code_off();
     let rel = xa_relax_code_chunk(codeinsts, codeoff, vbase, None);
     let codeend = head(rel);
     let tbl1 = nth(1, rel);
@@ -2421,7 +2437,8 @@ pub fn xa_emit_elf_core(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
     let r0 = xa_push_elf_ehdr_raw(entry, None);
     let r1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, r0);
     let r2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, r1);
-    let r3 = xa_pass2_raw_loop(rcode, codeoff, vbase, tbl3, r2);
+    let r2p = xa_push_zeros_raw(xa_elf_hdr_pad(codeoff, 176), r2);
+    let r3 = xa_pass2_raw_loop(rcode, codeoff, vbase, tbl3, r2p);
     let padlen = (dataoff - codeend);
     let r4 = xa_push_zeros_raw(padlen, r3);
     let r5 = xa_pass2_raw_loop(dnorm, 0, datavaddr, tbl3, r4);
@@ -3440,7 +3457,7 @@ pub fn xa_stream_finish_elf_parts(sst: Val, rtdata: Val, udata: Val, bsssize: Va
     let h0 = xa_push_elf_ehdr_phnum_raw(entry, (if al_truthy(&(note_p)) { 3 } else { 2 }), None);
     let h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0);
     let h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1);
-    let h3 = (if al_truthy(&(note_p)) { xa_push_air_jit_note_raw(vbase, note_desc, h2) } else { h2 });
+    let h3 = xa_push_zeros_raw(xa_elf_hdr_pad((if al_truthy(&(note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() }), (if al_truthy(&(note_p)) { 272 } else { 176 })), (if al_truthy(&(note_p)) { xa_push_air_jit_note_raw(vbase, note_desc, h2) } else { h2 }));
     let chunks = xa_rev_prepend(h3, bodychunks);
     let totbytes = (dataoff + datasz);
     vec![cons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, note_p]

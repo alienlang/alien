@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 172 fns, 0 structs | 90 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -6,7 +6,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2650,6 +2650,8 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/raster/run.aln",
         "bench/physics2d/scene.aln",
         "bench/physics2d/run.aln",
+        "bench/physics3d/scene.aln",
+        "bench/physics3d/run.aln",
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
         "bench/raft/run.aln",
@@ -2708,12 +2710,14 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/cheb/run.aln",
         "bench/ann/alien_arm.aln",
         "bench/ann/run.aln",
+        "bench/cone/alien_arm.aln",
+        "bench/cone/run.aln",
         "bench/ddg/alien_arm.aln",
         "bench/ddg/run.aln",
         "bench/slam/alien_arm.aln",
         "bench/slam/run.aln",
-        "bench/ann/alien_arm.aln",
-        "bench/ann/run.aln"
+        "bench/control/alien_arm.aln",
+        "bench/control/run.aln"
     ]
 }
 
@@ -2747,6 +2751,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_bio_test.aln",
         "tests/exp_bio_edge_test.aln",
+        "tests/exp_cone_test.aln",
+        "tests/exp_cone_edge_test.aln",
+        "tests/exp_cone_review_test.aln",
         "tests/exp_smt_test.aln",
         "tests/exp_smt_edge_test.aln",
         "tests/exp_cfd_test.aln",
@@ -2925,6 +2932,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_physics2d_test.aln",
         "tests/exp_physics2d_edge_test.aln",
         "tests/exp_physics2d_review_test.aln",
+        "tests/exp_physics3d_test.aln",
+        "tests/exp_physics3d_edge_test.aln",
+        "tests/exp_physics3d_review_test.aln",
         "tests/exp_x509_test.aln",
         "tests/exp_x509_hostile_test.aln",
         "tests/exp_x509_oracle_test.aln",
@@ -2982,7 +2992,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_jsonschema_hostile_test.aln",
         "tests/exp_jsonschema_regress_test.aln",
         "tests/exp_datalog_test.aln",
-        "tests/exp_datalog_hostile_test.aln"
+        "tests/exp_datalog_hostile_test.aln",
+        "tests/exp_control_test.aln",
+        "tests/exp_control_edge_test.aln"
     ]
 }
 
@@ -3087,9 +3099,9 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
     ]
 }
 
-/// Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+/// Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
 // local
-fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
+fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
         xrt_cmd_job("exp-pkg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pkg"]), env_s, wd, None),
         xrt_cmd_job("exp-fs-safe-test", "", xrt_aln_script(repo, "tests/run_exp_fs_safe_test.aln", None), env_s, wd, None),
@@ -3139,7 +3151,14 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-sqlite-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sqlite"]), env_s, wd, None),
         xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["git"]), env_s, wd, None),
         xrt_cmd_job("exp-flatbuffers-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["flatbuffers"]), env_s, wd, None),
-        xrt_cmd_job("exp-cheb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cheb"]), env_s, wd, None),
+        xrt_cmd_job("exp-cheb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cheb"]), env_s, wd, None)
+    ]
+}
+
+/// Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
+// local
+fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
+    vec![
         xrt_cmd_job("exp-stats-trees-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stats", "trees"]), env_s, wd, None),
         xrt_cmd_job("exp-cfd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cfd"]), env_s, wd, None),
         xrt_cmd_job("exp-combopt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["combopt"]), env_s, wd, None),
@@ -3151,6 +3170,7 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geom3d"]), env_s, wd, None),
         xrt_cmd_job("exp-delaunay-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["delaunay"]), env_s, wd, None),
         xrt_cmd_job("exp-nbody-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["nbody"]), env_s, wd, None),
+        xrt_cmd_job("exp-cone-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cone"]), env_s, wd, None),
         xrt_cmd_job("exp-ann-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ann"]), env_s, wd, None),
         xrt_cmd_job("exp-ddg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ddg"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["binfmt"]), env_s, wd, None),
@@ -3165,6 +3185,7 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xlsx"]), env_s, wd, None),
         xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raster"]), env_s, wd, None),
         xrt_cmd_job("exp-physics2d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["physics2d"]), env_s, wd, None),
+        xrt_cmd_job("exp-physics3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["physics3d"]), env_s, wd, None),
         xrt_cmd_job("exp-x509-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["x509"]), env_s, wd, None),
         xrt_cmd_job("exp-gif-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["gif"]), env_s, wd, None),
         xrt_cmd_job("exp-automata-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["automata"]), env_s, wd, None),
@@ -3186,12 +3207,17 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prob"]), env_s, wd, None),
         xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None),
         xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["html5"]), env_s, wd, None),
-        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prob"]), env_s, wd, None),
-        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None),
         xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["jsonschema"]), env_s, wd, None),
         xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["datalog"]), env_s, wd, None),
-        xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["slam"]), env_s, wd, None)
+        xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["slam"]), env_s, wd, None),
+        xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["control"]), env_s, wd, None)
     ]
+}
+
+/// Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+// local
+fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
+    append(xrt_wave1_exp_jobs_a(repo, env_s, wd), xrt_wave1_exp_jobs_b(repo, env_s, wd))
 }
 
 /// Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_lens_test_loop/2, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1]).
+-export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_lens_test_loop/2, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1, xa_air_rt_s_fold_cond/3, xa_air_rt_s_fold_or_loop/4, xa_air_rt_s_emit_if_fused/4, xa_air_rt_s_has_continue_p/1, xa_air_rt_s_sym_eq_p/3, xa_air_rt_s_try_invert_versioned/6, xa_air_rt_s_emit_versioned/6]).
 
 %% Returns true if form x is a proper list of exact length n.
 xa_air_rt_s_form_p(X, N) ->
@@ -1785,7 +1785,7 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
                                                         Brk
                                                     );
                                                     false -> case ((Op =:= 'if') andalso ((N =:= 3) orelse (N =:= 4))) of
-                                                        true -> C = xa_air_rt_s_expr(xa_air_rt_s_fold_and(al_nth(1, X), Env, Fs), bool, Env, Fs),
+                                                        true -> C = xa_air_rt_s_expr(xa_air_rt_s_fold_cond(al_nth(1, X), Env, Fs), bool, Env, Fs),
                                                         Rt = xa_air_rt_s_arm(al_nth(2, X), Env, xa_air_rt_s_cond_facts(al_nth(1, X), true, Env, Fs), Brk),
                                                         Fe = xa_air_rt_s_cond_facts(al_nth(1, X), nil, Env, Fs),
                                                         Re = case (N =:= 4) of
@@ -1795,10 +1795,7 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
                                                         Ext = al_nth(2, Rt),
                                                         Exe = al_nth(2, Re),
                                                         [
-                                                            case (N =:= 4) of
-                                                                true -> ['if', C, al_nth(0, Rt), al_nth(0, Re)];
-                                                                false -> ['if', C, al_nth(0, Rt)]
-                                                            end,
+                                                            xa_air_rt_s_emit_if_fused(C, al_nth(0, Rt), al_nth(0, Re), (N =:= 4)),
                                                             case (al_truthy(Ext) andalso al_truthy(Exe)) of
                                                                 true -> Fs;
                                                                 false -> case al_truthy(Ext) of
@@ -2257,12 +2254,7 @@ xa_air_rt_s_while(X, Env, Fs, Brk) ->
             case (xa_air_rt_s_guard_count([al_car(R2)], 0) < G1) of
                 true ->
                     [
-                        [
-                            'if',
-                            xa_air_rt_s_lens_test(Lens),
-                            xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth),
-                            xa_air_rt_s_hoist_while(al_car(R2), Assigned, Depth)
-                        ],
+                        xa_air_rt_s_emit_versioned(Lens, al_car(R1), al_car(R2), Fs, Depth, Assigned),
                         xa_air_rt_s_join(al_nth(1, R2), al_nth(1, R1)),
                         nil,
                         Brk
@@ -2759,6 +2751,217 @@ xa_air_rt_s_expand_mod(Forms) ->
     Names = al_nth(4, Sc),
     Syncs = xa_air_rt_s_check_dag(Names, Edges, #{}),
     xa_air_rt_s_expand_defs(Defs, Stbl, Ftbl, Syncs, nil).
+
+%% Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
+%% to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
+xa_air_rt_s_fold_cond(C, Env, Fs) ->
+    case ((is_list(C) andalso C =/= []) andalso (al_car(C) =:= 'and') andalso al_pairp(al_cdr(C))) of
+        true -> xa_air_rt_s_fold_and(C, Env, Fs);
+        false -> case ((is_list(C) andalso C =/= []) andalso (al_car(C) =:= 'or') andalso al_pairp(al_cdr(C))) of
+            true -> xa_air_rt_s_fold_or_loop(al_cdr(C), Env, Fs, nil);
+            false -> case (al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+                ((al_car(C) =:= '>=') orelse (al_car(C) =:= '<')) andalso
+                al_truthy(xa_air_rt_s_form_p(al_nth(2, C), 3)) andalso
+                (al_car(al_nth(2, C)) =:= '+') andalso
+                is_atom(al_nth(1, al_nth(2, C))) andalso
+                (al_nth(2, al_nth(2, C)) =:= 1) andalso
+                al_truthy(xa_air_rt_s_prove(Fs, al_str(al_nth(1, al_nth(2, C))), xa_air_rt_s_zero(), 4294967295))) of
+                true -> [
+                    case (al_car(C) =:= '>=') of
+                        true -> '>';
+                        false -> '<='
+                    end,
+                    al_nth(1, C),
+                    al_nth(1, al_nth(2, C))
+                ];
+                false -> C
+            end
+        end
+    end.
+
+%% Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
+xa_air_rt_s_fold_or_loop(Cs, Env, Fs, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> case al_null(al_cdr(Acc)) of
+            true -> al_car(Acc);
+            false -> al_cons('or', lists:reverse(Acc))
+        end;
+        false -> case (al_null(al_cdr(Cs)) andalso (Acc =:= nil orelse Acc =:= [])) of
+            true -> al_car(Cs);
+            false -> case al_truthy(xa_air_rt_s_proven_p(['not', al_car(Cs)], Env, Fs)) of
+                true -> xa_air_rt_s_fold_or_loop(al_cdr(Cs), Env, Fs, Acc);
+                false -> xa_air_rt_s_fold_or_loop(
+                    al_cdr(Cs),
+                    Env,
+                    xa_air_rt_s_cond_facts(al_car(Cs), nil, Env, Fs),
+                    al_cons(al_car(Cs), Acc)
+                )
+            end
+        end
+    end.
+
+%% Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
+%% `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
+%% Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
+xa_air_rt_s_emit_if_fused(C, ThenS, ElseS, HasElse) ->
+    case ((is_list(C) andalso C =/= []) andalso
+        (al_car(C) =:= 'or') andalso
+        al_pairp(al_cdr(C)) andalso
+        al_pairp(al_cdr(al_cdr(C)))) of
+        true -> C1 = al_nth(1, C),
+        C2 = al_nth(2, C),
+        Rest = al_cdr(al_cdr(al_cdr(C))),
+        case (al_truthy(xa_air_rt_s_form_p(C1, 3)) andalso
+            (al_car(C1) =:= '<') andalso
+            is_atom(al_nth(1, C1)) andalso
+            (al_nth(2, C1) =:= 0) andalso
+            al_truthy(xa_air_rt_s_form_p(C2, 3)) andalso
+            (al_car(C2) =:= '<') andalso
+            is_atom(al_nth(1, C2)) andalso
+            al_truthy(begin
+                K = al_nth(2, C2),
+                (is_number(K) andalso (not is_float(K)) andalso (K >= 1) andalso (K =< 4096))
+            end)) of
+            true -> A = al_nth(1, C1),
+            B = al_nth(1, C2),
+            K_1 = al_nth(2, C2),
+            case ((is_list(Rest) andalso Rest =/= []) andalso
+                al_null(al_cdr(Rest)) andalso
+                al_truthy(xa_air_rt_s_form_p(al_car(Rest), 3)) andalso
+                (al_car(al_car(Rest)) =:= '>') andalso
+                (al_nth(2, al_car(Rest)) =:= ['-', B, K_1])) of
+                true ->
+                    Lim = 'xa-s-lim-0',
+                    Nc = ['or', ['<', ['or', ['or', A, B], Lim], 0], ['>', al_nth(1, al_car(Rest)), Lim]],
+                    [
+                        'let',
+                        [[Lim, i64, ['-', B, K_1]]],
+                        case al_truthy(HasElse) of
+                            true -> ['if', Nc, ThenS, ElseS];
+                            false -> ['if', Nc, ThenS]
+                        end
+                    ];
+                false ->
+                    STest = ['<', ['or', ['or', A, B], ['-', B, K_1]], 0],
+                    Nc_1 = case (Rest =:= nil orelse Rest =:= []) of
+                        true -> STest;
+                        false -> ['or' | al_cons(STest, Rest)]
+                    end,
+                    case al_truthy(HasElse) of
+                        true -> ['if', Nc_1, ThenS, ElseS];
+                        false -> ['if', Nc_1, ThenS]
+                    end
+            end;
+            false -> case al_truthy(HasElse) of
+                true -> ['if', C, ThenS, ElseS];
+                false -> ['if', C, ThenS]
+            end
+        end;
+        false -> case al_truthy(HasElse) of
+            true -> ['if', C, ThenS, ElseS];
+            false -> ['if', C, ThenS]
+        end
+    end.
+
+%% True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
+xa_air_rt_s_has_continue_p(Wl) ->
+    case (not (is_list(Wl) andalso Wl =/= [])) of
+        true -> nil;
+        false -> F = al_car(Wl),
+        case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= continue)) of
+            true -> true;
+            false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= while)) of
+                true -> xa_air_rt_s_has_continue_p(al_cdr(Wl));
+                false -> case (is_list(F) andalso F =/= []) of
+                    true -> xa_air_rt_s_has_continue_p([al_car(F) | al_cons(al_cdr(F), al_cdr(Wl))]);
+                    false -> xa_air_rt_s_has_continue_p(al_cdr(Wl))
+                end
+            end
+        end
+    end.
+
+%% True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
+xa_air_rt_s_sym_eq_p(A, B, Fs) ->
+    case (A =:= B) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case is_atom(A) of
+                true ->
+                    case is_atom(B) of
+                        true ->
+                            begin
+                                An = al_str(A),
+                                Bn = al_str(B),
+                                case al_truthy(xa_air_rt_s_prove(Fs, An, Bn, 0)) of
+                                    true ->
+                                        xa_air_rt_s_prove(Fs, Bn, An, 0);
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
+%% `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
+%% whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
+xa_air_rt_s_try_invert_versioned(Lens, SlowHoisted, FastStmt, Fs, Depth, Assigned) ->
+    case ((Lens =:= nil orelse Lens =:= []) orelse
+        (not al_null(al_cdr(Lens))) orelse
+        (not (is_list(FastStmt) andalso FastStmt =/= [])) orelse
+        (not (al_car(FastStmt) =:= while))) of
+        true -> nil;
+        false ->
+            LenSym = al_car(Lens),
+            CondE = al_nth(1, FastStmt),
+            Body = al_cdr(al_cdr(FastStmt)),
+            case (al_truthy(xa_air_rt_s_form_p(CondE, 3)) andalso
+                (al_car(CondE) =:= '<=') andalso
+                is_atom(al_nth(1, CondE)) andalso
+                al_truthy(xa_air_rt_s_form_p(al_nth(2, CondE), 3)) andalso
+                (al_car(al_nth(2, CondE)) =:= '-') andalso
+                is_atom(al_nth(1, al_nth(2, CondE))) andalso
+                al_truthy(xa_air_rt_s_sym_eq_p(al_nth(1, al_nth(2, CondE)), LenSym, Fs)) andalso
+                (not al_truthy(xa_air_rt_in_list_p(al_str(al_nth(1, al_nth(2, CondE))), Assigned))) andalso
+                (not al_truthy(xa_air_rt_in_list_p(al_str(LenSym), Assigned))) andalso
+                al_truthy(begin
+                    K = al_nth(2, al_nth(2, CondE)),
+                    (is_number(K) andalso (not is_float(K)) andalso (K >= 1) andalso (K =< 4096))
+                end) andalso
+                al_truthy(begin
+                    Vn = al_str(al_nth(1, CondE)),
+                    case al_truthy(xa_air_rt_s_prove(Fs, xa_air_rt_s_zero(), Vn, 0)) of
+                        true ->
+                            xa_air_rt_s_prove(Fs, Vn, xa_air_rt_s_zero(), 0);
+                        false -> nil
+                    end
+                end) andalso
+                (not al_truthy(xa_air_rt_s_has_continue_p(Body)))) of
+                true ->
+                    VSym = al_nth(1, CondE),
+                    K_1 = al_nth(2, al_nth(2, CondE)),
+                    InvSym = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
+                    BotLoop = [while | al_cons(['==', 1, 1], (Body ++ [['if', ['>', VSym, InvSym], [break]]]))],
+                    [
+                        'if',
+                        ['<', LenSym, K_1],
+                        ['if', xa_air_rt_s_lens_test(Lens), SlowHoisted],
+                        ['let', [[InvSym, i64, ['-', LenSym, K_1]]], BotLoop]
+                    ];
+                false -> nil
+            end
+    end.
+
+%% Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
+xa_air_rt_s_emit_versioned(Lens, Slow, Fast, Fs, Depth, Assigned) ->
+    SlowH = xa_air_rt_s_hoist_while(Slow, Assigned, Depth),
+    Inv = xa_air_rt_s_try_invert_versioned(Lens, SlowH, Fast, Fs, Depth, Assigned),
+    case (not (Inv =:= nil orelse Inv =:= [])) of
+        true -> Inv;
+        false -> ['if', xa_air_rt_s_lens_test(Lens), SlowH, xa_air_rt_s_hoist_while(Fast, Assigned, Depth)]
+    end.
 
 %% Alien semantics helpers
 

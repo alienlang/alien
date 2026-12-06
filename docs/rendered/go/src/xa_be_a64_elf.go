@@ -198,7 +198,8 @@ func xaBeA64PeepBlkLiveOut(succLbls any, exitLive any, ftP any, nextBid any, lbl
 		} else if alTruthy(xaBeA64PeepNoreturnTrapP(l)) {
 			return (m0 | trapLive)
 		} else if ((!(callUseM == nil)) && alHas(callUseM, l)) {
-			return (m0 | (536346624 | alGet(callUseM, l)))
+			v := alGet(callUseM, l)
+			return (m0 | (536346624 | func() any { if pairp(v) { return alHead(v) }; return v }()))
 		} else {
 			return 536870911
 		}
@@ -265,7 +266,8 @@ func xaBeA64PeepLivePrep(revBlks any, lblM any, trapLive any, callUseM any, acc 
 			} else if alTruthy(xaBeA64PeepNoreturnTrapP(sl)) {
 				return (exitLive | trapLive)
 			} else if ((!(callUseM == nil)) && alHas(callUseM, sl)) {
-				return (exitLive | (536346624 | alGet(callUseM, sl)))
+				v := alGet(callUseM, sl)
+				return (exitLive | (536346624 | func() any { if pairp(v) { return alHead(v) }; return v }()))
 			} else {
 				return 536870911
 			}
@@ -3239,6 +3241,7 @@ func xaBeA64PeepLoopLatch(xs any, hdr any, exitLbl any, fuel any, revBody any) a
 			return alCons(revBody, rest)
 		} else if (alEq(op, alSym("align8")) ||
 			alEq(op, alSym("align16")) ||
+			alEq(op, alSym("align32")) ||
 			alEq(op, alSym("zeros")) ||
 			alEq(op, alSym("u64-lbl")) ||
 			alEq(op, alSym("addr")) ||
@@ -3745,8 +3748,19 @@ func xaBeA64FnLayoutLoopExt(forms any, pos any, vbase any, pending any, ltbl any
 				sdefs,
 				fnStrLbls,
 			)
-		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16"))) {
-			pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
+		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16")) || alEq(op, alSym("align32"))) {
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
 			return xaBeA64FnLayoutLoopExt(
 				alTail(forms),
 				alWrap((pos + pad)),
@@ -3848,8 +3862,19 @@ func xaBeA64FnLayoutLoop(forms any, pos any, vbase any, pending any, ltbl any, f
 				fnGtbl,
 				sdefs,
 			)
-		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16"))) {
-			pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
+		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16")) || alEq(op, alSym("align32"))) {
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
 			return xaBeA64FnLayoutLoop(alTail(forms), alWrap((pos + pad)), vbase, pending, ltbl, fnGtbl, sdefs)
 		} else if alEq(op, alSym("zeros")) {
 			cnt := nth(1, form)
@@ -4061,8 +4086,19 @@ func xaBeA64FnEncodeLoopEnv(forms any, pos any, fenv any, acc any, rels any, wid
 		switch __xar_case_k {
 		case alSym("lbl"):
 			return xaBeA64FnEncodeLoopEnv(alTail(forms), pos, fenv, acc, rels, widx)
-		case alSym("align8"), alSym("align16"):
-			pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
+		case alSym("align8"), alSym("align16"), alSym("align32"):
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
 			nw := alShr(pad, 2)
 			return xaBeA64FnEncodeLoopEnv(
 				alTail(forms),
@@ -4481,11 +4517,11 @@ func xaBeA64StreamAddFnIr(forms any, vbase any, sst any) any {
 	}
 }
 
-// Pad a streaming code chunk to 16-byte alignment with NOPs and pack its words into an `i64-vec`.
+// Pad a streaming code chunk to 32-byte alignment with NOPs and pack its words into an `i64-vec`.
 func xaBeA64StreamFinishChunk(sst any) any {
 	cpos0 := nth(0, sst)
 	acc0 := nth(2, sst)
-	cpad := xaBeA64AlignPad(cpos0, 16)
+	cpad := xaBeA64AlignPad(cpos0, 32)
 	nw := alDiv(cpad, 4)
 	cpos := (cpos0 + cpad)
 	acc1 := xaBeA64PushNopWords(nw, acc0)
@@ -4656,7 +4692,7 @@ func xaBeA64ParMergePackedBss(codeChunks any, dataForms any, bssSize any, jitNot
 // jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
 func xaBeA64ParMergePackedParts(codeChunks any, dataForms any, bssSize any, jitNoteP any, rtBssSize any, rtBssLabels any) any {
 	vbase := 4194304
-	codeOff := func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }()
+	codeOff := func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return xaElfCodeOff() }()
 	sh := xaBeA64ShiftChunksLoop(codeChunks, codeOff, vbase, map[any]any{}, nil)
 	codeEnd := nth(0, sh)
 	tbl1 := nth(1, sh)
@@ -4681,11 +4717,14 @@ func xaBeA64ParMergePackedParts(codeChunks any, dataForms any, bssSize any, jitN
 	r0 := xaBeA64PushEhdr(entry, func() any { if alTruthy(jitNoteP) { return 3 }; return 2 }(), nil)
 	r1 := xaBeA64PushPhdr(5, 0, vbase, codeEnd, codeEnd, 65536, r0)
 	r2 := xaBeA64PushPhdr(6, dataOff, dataVaddr, dataSz, dmemsz, 65536, r1)
-	r2b := func() any { if alTruthy(jitNoteP) { return xaPushAirJitNoteRaw(vbase, alCat("A64_AIR_", "JIT_V01"), r2) }; return r2 }()
+	r2b := xaPushZerosRaw(
+		xaElfHdrPad(codeOff, func() any { if alTruthy(jitNoteP) { return 272 }; return 176 }()),
+		func() any { if alTruthy(jitNoteP) { return xaPushAirJitNoteRaw(vbase, alCat("A64_AIR_", "JIT_V01"), r2) }; return r2 }(),
+	)
 	r3 := xaBeA64PushResolvedChunks(placed, tbl3, r2b)
 	gap := (dataOff - codeEnd)
 	r4 := xaPushZerosRaw(gap, r3)
-	r5 := xaBeA64EncodeLoop(dataForms, 0, dataVaddr, tbl3, r4)
+	r5 := xaBeA64EncodeLoopEx(dataForms, 0, dataVaddr, tbl3, nil, r4)
 	totBytes := (dataOff + dataSz)
 	return []any{
 		alCons(totBytes, reverse(r5)),

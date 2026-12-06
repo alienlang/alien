@@ -329,7 +329,11 @@ xa_scan_pre_ho_loop(Stk, Best) ->
                                             true -> 3;
                                             false -> xa_scan_pre_ho_loop(Rem, Best)
                                         end;
-                                        false -> case ((Hn =:= "funcall") orelse (Hn =:= "pfold") orelse (Hn =:= "pmap") orelse (Hn =:= "pmap-vec")) of
+                                        false -> case ((Hn =:= "funcall") orelse
+                                            (Hn =:= "pfold") orelse
+                                            (Hn =:= "pmap") orelse
+                                            (Hn =:= "pmap-vec") orelse
+                                            (Hn =:= "map-fold")) of
                                             true -> xa_scan_pre_ho_loop(
                                                 xa_scan_pre_push_lex(Args, Lex, Rem),
                                                 case (Best < 2) of

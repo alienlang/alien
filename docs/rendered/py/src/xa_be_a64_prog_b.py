@@ -1347,7 +1347,7 @@ def xa_be_a64_emit_jit(code_forms, data_forms, ext_tbl, jitvbase):
     r1 = xa_be_a64_encode_loop(wcode, 0, jitvbase, tbl2, None)
     padlen = (dataoff - codeend)
     r2 = xa_push_zeros_raw(padlen, r1)
-    r3 = xa_be_a64_encode_loop(data_forms2, 0, datavaddr, tbl2, r2)
+    r3 = xa_be_a64_encode_loop_ex(data_forms2, 0, datavaddr, tbl2, None, r2)
     chunks = reverse(r3)
     totbytes = (dataoff + datasz)
     return [totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
@@ -1632,8 +1632,11 @@ def xa_be_a64_enc_data_xao_loop(forms, pos, chs, defs, rel64s):
         if al_equal(__xar_case_k, sym("lbl")):
             nm = nth(1, form)
             return xa_be_a64_enc_data_xao_loop(rem, pos, chs, (cons(cons(nm, pos), defs) if stringp(nm) else defs), rel64s)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(
+                pos,
+                (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8))
+            )
             return xa_be_a64_enc_data_xao_loop(rem, (pos + pad), xa_push_zeros_raw(pad, chs), defs, rel64s)
         elif al_equal(__xar_case_k, sym("zeros")):
             cnt = nth(1, form)

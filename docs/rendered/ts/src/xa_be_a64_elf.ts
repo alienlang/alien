@@ -98,7 +98,8 @@ export function xaBeA64PeepBlkLiveOut(succLbls: unknown, exitLive: unknown, ftP:
     } else if (al_truthy(xaBeA64PeepNoreturnTrapP(l))) {
       return (m0 | trapLive);
     } else if (((!(callUseM === null)) && callUseM.has(l))) {
-      return (m0 | (536346624n | (callUseM.get(l) ?? null)));
+      const v = (callUseM.get(l) ?? null);
+      return (m0 | (536346624n | (pairp(v) ? head(v) : v)));
     } else {
       return 536870911n;
     }
@@ -150,7 +151,10 @@ function xaBeA64PeepLivePrep(revBlks: unknown, lblM: unknown, trapLive: unknown,
     const sl = ((succLbls === null) ? null : head(succLbls));
     const tbid0 = ((sl === null) ? null : (lblM.get(sl) ?? null));
     const tgtBid = ((tbid0 === null) ? -1n : tbid0);
-    const constOut = (((sl === null) || (!(tbid0 === null))) ? exitLive : (al_truthy(xaBeA64PeepNoreturnTrapP(sl)) ? (exitLive | trapLive) : (((!(callUseM === null)) && callUseM.has(sl)) ? (exitLive | (536346624n | (callUseM.get(sl) ?? null))) : 536870911n)));
+    const constOut = (((sl === null) || (!(tbid0 === null))) ? exitLive : (al_truthy(xaBeA64PeepNoreturnTrapP(sl)) ? (exitLive | trapLive) : (((!(callUseM === null)) && callUseM.has(sl)) ? (() => {
+      const v = (callUseM.get(sl) ?? null);
+      return (exitLive | (536346624n | (pairp(v) ? head(v) : v)));
+    })() : 536870911n)));
     return xaBeA64PeepLivePrep(tail(revBlks), lblM, trapLive, callUseM, cons([bid, bu, nkill, ftBid, tgtBid, constOut], acc));
   }
 }
@@ -3122,6 +3126,7 @@ export function xaBeA64PeepLoopLatch(xs: unknown, hdr: unknown, exitLbl: unknown
       return cons(revBody, rest);
     } else if ((al_eq(op, sym("align8")) ||
       al_eq(op, sym("align16")) ||
+      al_eq(op, sym("align32")) ||
       al_eq(op, sym("zeros")) ||
       al_eq(op, sym("u64-lbl")) ||
       al_eq(op, sym("addr")) ||
@@ -3594,8 +3599,8 @@ function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pe
     const op = head(form);
     if (al_eq(op, sym("lbl"))) {
       return xaBeA64FnLayoutLoopExt(tail(forms), pos, vbase, cons(head(tail(form)), pending), ltbl, fnGtbl, sdefs, fnStrLbls);
-    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")))) {
-      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
+    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32")))) {
+      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
       return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fnGtbl, sdefs, fnStrLbls);
     } else if (al_eq(op, sym("zeros"))) {
       const cnt = head(tail(form));
@@ -3671,8 +3676,8 @@ export function xaBeA64FnLayoutLoop(forms: unknown, pos: unknown, vbase: unknown
     const op = head(form);
     if (al_eq(op, sym("lbl"))) {
       return xaBeA64FnLayoutLoop(tail(forms), pos, vbase, cons(nth(1n, form), pending), ltbl, fnGtbl, sdefs);
-    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")))) {
-      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
+    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32")))) {
+      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
       return xaBeA64FnLayoutLoop(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fnGtbl, sdefs);
     } else if (al_eq(op, sym("zeros"))) {
       const cnt = nth(1n, form);
@@ -3835,8 +3840,9 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
+        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
         const nw = (pad >> 2n);
         return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + pad)), fenv, xaBeA64PushNopWords(nw, acc), rels, al_wrap((widx + nw)));
       }
@@ -4057,11 +4063,11 @@ export function xaBeA64StreamAddFnIr(forms: unknown, vbase: unknown, sst: unknow
   }
 }
 
-/** Pad a streaming code chunk to 16-byte alignment with NOPs and pack its words into an `i64-vec`. */
+/** Pad a streaming code chunk to 32-byte alignment with NOPs and pack its words into an `i64-vec`. */
 export function xaBeA64StreamFinishChunk(sst: unknown): unknown {
   const cpos0 = nth(0n, sst);
   const acc0 = nth(2n, sst);
-  const cpad = xaBeA64AlignPad(cpos0, 16n);
+  const cpad = xaBeA64AlignPad(cpos0, 32n);
   const nw = al_div(cpad, 4n);
   const cpos = (cpos0 + cpad);
   const acc1 = xaBeA64PushNopWords(nw, acc0);
@@ -4190,7 +4196,7 @@ function xaBeA64ParMergePackedBss(codeChunks: unknown, dataForms: unknown, bssSi
  */
 export function xaBeA64ParMergePackedParts(codeChunks: unknown, dataForms: unknown, bssSize: unknown, jitNoteP: unknown, rtBssSize: unknown, rtBssLabels: unknown): unknown {
   const vbase = 4194304n;
-  const codeOff = (al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n);
+  const codeOff = (al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : xaElfCodeOff());
   const sh = xaBeA64ShiftChunksLoop(codeChunks, codeOff, vbase, new Map(), null);
   const codeEnd = nth(0n, sh);
   const tbl1 = nth(1n, sh);
@@ -4211,11 +4217,14 @@ export function xaBeA64ParMergePackedParts(codeChunks: unknown, dataForms: unkno
   const r0 = xaBeA64PushEhdr(entry, (al_truthy(jitNoteP) ? 3n : 2n), null);
   const r1 = xaBeA64PushPhdr(5n, 0n, vbase, codeEnd, codeEnd, 65536n, r0);
   const r2 = xaBeA64PushPhdr(6n, dataOff, dataVaddr, dataSz, dmemsz, 65536n, r1);
-  const r2b = (al_truthy(jitNoteP) ? xaPushAirJitNoteRaw(vbase, ("A64_AIR_" + "JIT_V01"), r2) : r2);
+  const r2b = xaPushZerosRaw(
+    xaElfHdrPad(codeOff, (al_truthy(jitNoteP) ? 272n : 176n)),
+    (al_truthy(jitNoteP) ? xaPushAirJitNoteRaw(vbase, ("A64_AIR_" + "JIT_V01"), r2) : r2)
+  );
   const r3 = xaBeA64PushResolvedChunks(placed, tbl3, r2b);
   const gap = (dataOff - codeEnd);
   const r4 = xaPushZerosRaw(gap, r3);
-  const r5 = xaBeA64EncodeLoop(dataForms, 0n, dataVaddr, tbl3, r4);
+  const r5 = xaBeA64EncodeLoopEx(dataForms, 0n, dataVaddr, tbl3, null, r4);
   const totBytes = (dataOff + dataSz);
   return [cons(totBytes, reverse(r5)), tbl3, codeEnd, dataOff, dataSz, dmemsz, jitNoteP, dataVaddr];
 }

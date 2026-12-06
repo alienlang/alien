@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -759,10 +759,21 @@ def xa_air_l_ro_upd_idx(bn, argc):
         (al_num_eq(argc, 3) and al_equal(bn, "f64-beam-sort")) or
         (al_num_eq(argc, 10) and al_equal(bn, "f32-vec-rng-select")) or
         (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-step")) or
-        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-search"))):
+        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-search")) or
+        (al_num_eq(argc, 4) and al_equal(bn, "i64-vec-ntt"))):
         return 0
     else:
         return -1
+
+# Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
+# `i64-vec-ntt`, else f64-vec.
+def xa_air_l_ro_upd_base(bn):
+    if al_equal(bn, "f32-vec-rng-select"):
+        return "i32-vec"
+    elif al_equal(bn, "i64-vec-ntt"):
+        return "i64-vec"
+    else:
+        return "f64-vec"
 
 # Argument index of the container an ownership-preserving update builtin returns, else -1.
 def xa_air_l_uniq_upd_idx(bn, argc):
@@ -918,7 +929,7 @@ def xa_air_l_fbip_upd_lbl(hn, args, env, st):
         else:
             return "rt_fbip_f64_vec_axpy"
     elif (xa_air_l_ro_upd_idx(bn, xa_list_len(args)) >= 0):
-        if al_equal(xa_air_l_uniq_expr_base(nth(xa_air_l_ro_upd_idx(bn, xa_list_len(args)), args), env, st), ("i32-vec" if al_equal(bn, "f32-vec-rng-select") else "f64-vec")):
+        if al_equal(xa_air_l_uniq_expr_base(nth(xa_air_l_ro_upd_idx(bn, xa_list_len(args)), args), env, st), xa_air_l_ro_upd_base(bn)):
             return ("rt_fbip_" + al_sub((nth(1, xa_builtin_info(bn))), 5, al_len(nth(1, xa_builtin_info(bn)))))
         else:
             return None

@@ -994,12 +994,17 @@ xav_disasm_elf(Objdump, ElfPath) ->
             false ->
                 Raw = read_file(ElfPath),
                 Rlen = al_len(Raw),
-                case (Rlen < 176) of
-                    true -> {values, nil, nil, "ELF binary smaller than 176 bytes"};
+                case (Rlen < 192) of
+                    true -> {values, nil, nil, "ELF binary smaller than 192 bytes"};
                     false ->
+                        Entry = bytes_u64_at(Raw, 24),
+                        CodeOff = (Entry - 4194304),
                         CodeEnd = bytes_u64_at(Raw, 96),
-                        case ((CodeEnd < 176) orelse (CodeEnd > Rlen)) of
-                            true -> {values, nil, nil, ("invalid ELF PT_LOAD[0] filesz=" ++ al_str(CodeEnd))};
+                        case ((CodeOff < 176) orelse
+                            (not ((CodeOff band 31) =:= 0)) orelse
+                            (CodeEnd < CodeOff) orelse
+                            (CodeEnd > Rlen)) of
+                            true -> {values, nil, nil, ("invalid ELF entry/PT_LOAD[0] code-off=" ++ al_str(CodeOff) ++ " filesz=" ++ al_str(CodeEnd))};
                             false ->
                                 xav_bind_ok(
                                     'xav-fail3',
@@ -1014,7 +1019,7 @@ xav_disasm_elf(Objdump, ElfPath) ->
                                             "-M",
                                             "intel",
                                             "--no-show-raw-insn",
-                                            "--start-address=176",
+                                            ("--start-address=" ++ al_str(CodeOff)),
                                             ("--stop-address=" ++ al_str(CodeEnd)),
                                             ElfPath
                                         ],
@@ -1079,17 +1084,19 @@ xav_check_compact_encoding(Comp, Td) ->
         true -> {values, nil, Msg};
         false ->
             Raw = read_file(Path),
-            case ((al_len(Raw) >= 738) andalso
-                (bytes_u64_at(Raw, 96) == 738) andalso
+            case ((al_len(Raw) >= 754) andalso
+                (bytes_u64_at(Raw, 24) == 4194496) andalso
+                (bytes_u64_at(Raw, 96) == 754) andalso
+                al_truthy(xav_enc_hex_at_p(Raw, 176, "00000000000000000000000000000000", 0)) andalso
                 al_truthy(xav_enc_hex_at_p(
                     Raw,
-                    176,
+                    192,
                     ("4883f87f483d8000000049d1e531c0" ++ "6548890425e0000000" ++ "6548c70425e000000000000000eb7f"),
                     0
                 )) andalso
-                al_truthy(xav_enc_hex_at_p(Raw, 342, "0f8480000000", 0)) andalso
-                al_truthy(xav_enc_hex_at_p(Raw, 602, "eb80", 0)) andalso
-                al_truthy(xav_enc_hex_at_p(Raw, 731, "0f857bffffffc3", 0))) of
+                al_truthy(xav_enc_hex_at_p(Raw, 358, "0f8480000000", 0)) andalso
+                al_truthy(xav_enc_hex_at_p(Raw, 618, "eb80", 0)) andalso
+                al_truthy(xav_enc_hex_at_p(Raw, 747, "0f857bffffffc3", 0))) of
                 true -> {values, true, "compact_bytes=OK"};
                 false -> {values, nil, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ"}
             end

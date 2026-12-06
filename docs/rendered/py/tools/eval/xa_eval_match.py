@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 20 effectful]
+# [Alien pure view (python) | 218 fns, 0 structs | 23 effectful]
 # effects: sys-exec=1, io=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2446,6 +2446,46 @@ def xae_b_map_merge(args, genv):
         return xae_map_merge_entries(xae_nan_map_entries(b), acc1, plain)
     else:
         return acc1
+
+# Folds host-map entries `(fn acc k v)` over keys ks, threading updated global env.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_map_fold_keys(fn, m, ks, acc, genv):
+    if (ks is None):
+        return (acc, genv)
+    else:
+        k = head(ks)
+        nacc, ng = xae_apply_nt(fn, [acc, k, m.get(k)], genv)
+        return xae_map_fold_keys(fn, m, tail(ks), xae_single(nacc), ng)
+
+# Folds a list of NaN-key `(k . v)` entries `(fn acc k v)`, threading updated global env.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_map_fold_entries(fn, entries, acc, genv):
+    if (entries is None):
+        return (acc, genv)
+    else:
+        e = head(entries)
+        nacc, ng = xae_apply_nt(fn, [acc, head(e), tail(e)], genv)
+        return xae_map_fold_entries(fn, tail(entries), xae_single(nacc), ng)
+
+# Builtin handler for unordered `(map-fold fn init m)` validating callable fn and map m, including NaN-key entries.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_b_map_fold(args, genv):
+    xae_arity3(args, "map-fold")
+    fn = head(args)
+    init = head(tail(args))
+    m = nth(2, args)
+    if ((not al_truthy(functionp(fn))) or al_truthy(xae_futurep(fn))):
+        return xae_raise("Not callable")
+    else:
+        mv = xae_expect_map(m, "map-fold")
+        mbase = (xae_nan_map_base(mv) if al_truthy(xae_nan_map_p(mv)) else mv)
+        acc1, g1 = xae_map_fold_keys(fn, mbase, map_keys(mbase), init, genv)
+        if al_truthy(xae_nan_map_p(mv)):
+            return xae_map_fold_entries(fn, xae_nan_map_entries(mv), acc1, g1)
+        else:
+            return (acc1, g1)
 
 # Validates a proper list of f64 or integer values for f64-vec-from-list.
 def xae_check_f64num_list(xs, who):

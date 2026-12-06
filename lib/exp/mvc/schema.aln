@@ -1,6 +1,6 @@
 ;;; lib/exp/mvc/schema.aln -- AlienMVC pure defschema macro and its checked mvc__ runtime support
 ;;; 100% pure (--caps none --strict-types); imports ONLY result, exp.mvc.core, exp.mvc.changeset, exp.db.types and
-;;; exp.json (zero exp.web.* / acr_*), so schemas compile for native, AOT mobile and wasm32 targets. defschema expands
+;;; exp.json / exp.json_scan (zero exp.web.* / acr_*), so schemas compile for native, AOT mobile and wasm32 targets. defschema expands
 ;;; at compile time into a typed struct with an automatic row-ver CAS column, TableSchema metadata, DbRow codecs,
 ;;; mandatory opt-in :permit allowlists (separate create/update), Changeset builders running the declared validators,
 ;;; and mandatory opt-in :expose JSON serializers. Every emitted reference is fully qualified (no generated imports).
@@ -10,7 +10,7 @@
     defschema
     mvc__permit mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
-    mvc__jv-i64! mvc__jv-str! mvc__jv-bool! mvc__json-list
+    mvc__jv-i64! mvc__jv-str! mvc__jv-bool! mvc__json-list mvc__json-cap
     mvc__col-name-error mvc__schema-symbols mvc__collision-error)
 
   (import result :as res)
@@ -18,6 +18,7 @@
   (import exp.mvc.changeset :as chg)
   (import exp.db.types :as dbt)
   (import exp.json :as json)
+  (import exp.json_scan :as scan)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Runtime support referenced by expansions (exported with the mvc__ prefix)
@@ -110,9 +111,35 @@
   (def mvc__jv-i64! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
     (strbuf-push-i64! (strbuf-push-str! sb prefix) v))
 
-  ;; Append a pre-rendered JSON member prefix and an RFC 8259 quoted string value.
+  ;; Lowercase hex digit of nibble v.
+  (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Append the JSON escape of byte b exactly as json/quote-str writes it: the short escapes for quote, backslash,
+  ;; backspace, form feed, newline, return and tab, and a u00XX escape for any other control or invalid UTF-8 byte.
+  (def- push-json-esc! ((sb !strbuf) (b i64)) -> !strbuf
+    (case b
+      (34 (strbuf-push-str! sb "\\\""))
+      (92 (strbuf-push-str! sb "\\\\"))
+      (8 (strbuf-push-str! sb "\\b"))
+      (12 (strbuf-push-str! sb "\\f"))
+      (10 (strbuf-push-str! sb "\\n"))
+      (13 (strbuf-push-str! sb "\\r"))
+      (9 (strbuf-push-str! sb "\\t"))
+      (else (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (hex-digit (fxand (fxshr b 4) 15)))
+              (hex-digit (fxand b 15))))))
+
+  ;; Append s[i..n) JSON-escaped: plain runs (scan-plain, as json/quote-str uses) are copied in bulk.
+  (def- push-json-body! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let* ((j (scan/scan-plain s i n)) ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+      (if (fx>= j n) sb1 (push-json-body! (push-json-esc! sb1 (byte s j)) s (fx+ j 1) n))))
+
+  ;; Append a pre-rendered JSON member prefix and an RFC 8259 quoted string value (the bytes of json/quote-str v),
+  ;; streamed with no intermediate string.
   (def mvc__jv-str! ((sb !strbuf) (prefix str) (v str)) -> !strbuf
-    (strbuf-push-str! (strbuf-push-str! sb prefix) (json/quote-str v)))
+    (strbuf-push-byte! (push-json-body! (strbuf-push-byte! (strbuf-push-str! sb prefix) 34) v 0 (len v)) 34))
+
+  ;; Initial capacity for the JSON array of n serialized records, so typical pages are written without regrowth.
+  (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 4096) 1048576 (fx+ 64 (fx* 256 n))))
 
   ;; Append a pre-rendered JSON member prefix and a boolean value.
   (def mvc__jv-bool! ((sb !strbuf) (prefix str) (v bool)) -> !strbuf
@@ -168,7 +195,8 @@
     (append fs (struct-names n fs
                  (list (cat n "-table-id") (cat n "-schema") (cat n "-unique-cols") (cat n "->dbrow") (cat "dbrow->" n)
                        (cat n "-permit-create") (cat n "-permit-update") (cat n "-changeset-create")
-                       (cat n "-changeset-update") (cat n "->json") (cat n "s->json")))))
+                       (cat n "-changeset-update") (cat n "->json") (cat n "s->json") (cat n "->json!")
+                       (cat n "s->json!")))))
 
   ;; defschema collision rule ("" when allowed): no symbol of mvc__schema-symbols may repeat (catching, e.g., a
   ;; with-title column next to title, a schema column, or a user row-ver column).
@@ -579,19 +607,26 @@
               (w (cond ((eq ty 'i64) 'exp.mvc.schema/mvc__jv-i64!) ((eq ty 'str) 'exp.mvc.schema/mvc__jv-str!)
                        (t 'exp.mvc.schema/mvc__jv-bool!)))
               (prefix (cat (if first "{\"" ",\"") (col-str c) "\":"))
-              (prev (if first '(strbuf-new 128) (mksym "mvc_sb" (str i)))))
+              (prev (mksym "mvc_sb" (str i))))
          (json-binds n (cdr cols) x (+ i 1) nil
            (cons (list (list (mksym "mvc_sb" (str (+ i 1))) '!strbuf) (list w prev prefix (acc-call n c x))) acc))))))
 
-  ;; <n>->json and <n>s->json definitions (ONLY :expose t columns).
+  ;; <n>->json!, <n>->json, <n>s->json! and <n>s->json definitions (ONLY :expose t columns). The ! forms append
+  ;; to a caller buffer, so a list serializes into one pre-sized buffer with no per-record or per-field strings.
   (def- gen-json (name n cols)
     (let* ((jb (json-binds n cols 'mvc_x 0 t nil))
            (body (if (= (cdr jb) 0)
-                   "{}"
-                   `(let* ,(car jb) (strbuf-to-str (strbuf-push-byte! ,(mksym "mvc_sb" (str (cdr jb))) 125))))))
-      `((def ,(mksym n "->json") ((mvc_x ,name)) -> str ,body)
+                   '(strbuf-push-str! mvc_sb0 "{}")
+                   `(let* ,(car jb) (strbuf-push-byte! ,(mksym "mvc_sb" (str (cdr jb))) 125)))))
+      `((def ,(mksym n "->json!") ((mvc_sb0 !strbuf) (mvc_x ,name)) -> !strbuf ,body)
+        (def ,(mksym n "->json") ((mvc_x ,name)) -> str (strbuf-to-str (,(mksym n "->json!") (strbuf-new 128) mvc_x)))
+        (def ,(mksym n "s->json!") ((mvc_sb !strbuf) (mvc_xs (list ,name)) (mvc_first bool)) -> !strbuf
+          (if (null mvc_xs) mvc_sb
+            (,(mksym n "s->json!") (,(mksym n "->json!") (if mvc_first mvc_sb (strbuf-push-byte! mvc_sb 44)) (car mvc_xs))
+              (cdr mvc_xs) nil)))
         (def ,(mksym n "s->json") ((mvc_xs (list ,name))) -> str
-          (exp.mvc.schema/mvc__json-list mvc_xs (lambda ((mvc_e ,name)) -> str (,(mksym n "->json") mvc_e)))))))
+          (strbuf-to-str (strbuf-push-byte! (,(mksym n "s->json!")
+            (strbuf-push-byte! (strbuf-new (exp.mvc.schema/mvc__json-cap (len mvc_xs))) 91) mvc_xs t) 93))))))
 
   ;; Metadata, codec and permit definitions.
   (def- gen-meta (name n tid ver cols us)

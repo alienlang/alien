@@ -1216,7 +1216,8 @@ func xaBeA64RcsBlkLiveOut(succLbls any, exitLive any, ftP any, nextBid any, lblM
 		} else if alTruthy(xaBeA64PeepNoreturnTrapP(l)) {
 			return (m0 | 469762049)
 		} else if ((!(callUseM == nil)) && alHas(callUseM, l)) {
-			return (m0 | ((536346624 | alGet(callUseM, l)) & (536870911 ^ csMask)))
+			v := alGet(callUseM, l)
+			return (m0 | ((536346624 | func() any { if pairp(v) { return alHead(v) }; return v }()) & (536870911 ^ csMask)))
 		} else {
 			return (m0 | (536870911 & (536870911 ^ csMask)))
 		}

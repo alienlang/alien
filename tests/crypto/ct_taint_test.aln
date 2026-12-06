@@ -314,12 +314,13 @@
 (def- bundle ((repo str) (paths (list str))) -> str (!fs-ro)
   (if (null paths) "" (cat (read-file (cat repo "/" (car paths))) "\n" (bundle repo (cdr paths)))))
 
-;; Post-quantum and AES audit fixture: ML-KEM / ML-DSA NTT arithmetic, the bitsliced AES circuit and probes that
+;; Post-quantum and AES audit fixture: ML-KEM / ML-DSA NTT arithmetic, SHA-3 / SHAKE, the bitsliced AES circuit and probes that
 ;; build secret polynomials and round keys from secret bytes (public indices, fixnum-range secret contents).
 (def- pq-fixture ((repo str)) -> str (!fs-ro)
   (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_sha3.aln" "lib/exp/crypto_mlkem_ntt.aln"
                           "lib/exp/crypto_mldsa_ntt.aln" "lib/exp/crypto_aes_ct.aln"))
-       "(import exp.crypto_mlkem_ntt :as kn)\n(import exp.crypto_mldsa_ntt :as dn)\n(import exp.crypto_aes_ct :as aes)\n"
+       "(import exp.crypto_sha3 :as s3)\n(import exp.crypto_mlkem_ntt :as kn)\n(import exp.crypto_mldsa_ntt :as dn)\n"
+       "(import exp.crypto_aes_ct :as aes)\n"
        "(def- poly-from ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"
        "  (if (fx>= i 256) v (poly-from s (fx+ i 1) (put v i (byte s (fxand i 31))))))\n"
        "(def- ks-from ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"
@@ -327,6 +328,9 @@
        "(def- kem-ntt-probe ((s str)) -> i64 (at (kn/ntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
        "(def- kem-invntt-probe ((s str)) -> i64 (at (kn/invntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
        "(def- dsa-ntt-probe ((s str)) -> i64 (at (dn/ntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
+       "(def- ntt-secret-off-probe ((s str)) -> i64 (at (i64-vec-ntt (i64-vec-make 512 0) 2 (fxand (byte s 0) 1) 1) 5))\n"
+       "(def- ntt-dyn-at ((x any)) -> i64 (at x 0))\n"
+       "(def- ntt-launder-probe ((v i64-vec)) -> i64 (ntt-dyn-at (i64-vec-ntt v 2 0 0)))\n"
        "(def- aes-block-probe ((k str) (blk str)) -> str (aes/aes-ct-encrypt-block (ks-from k 0 (i64-vec-make 88 0)) blk))\n"
        "(def xa-cli-main () !io\n"
        "  (let ((key \"0123456789abcdef\"))\n"
@@ -335,7 +339,8 @@
        "           (print (kem-invntt-probe key)) (print (dn/montgomery-reduce 12345)) (print (dn/reduce32 12345))\n"
        "           (print (dn/caddq -5)) (print (dn/freeze 77)) (print (dn/high-bits 12345 95232)) (print (dn/low-bits 12345 95232))\n"
        "           (print (dn/parts-hi (dn/decompose 12345 95232))) (print (dn/make-hint 1 2 95232)) (print (dn/use-hint 1 12345 95232))\n"
-       "           (print (dsa-ntt-probe key)) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
+       "           (print (dsa-ntt-probe key)) (print (ntt-secret-off-probe key)) (print (ntt-launder-probe (i64-vec-make 4 0))) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
+       "           (print (byte (s3/sha3-256 key) 0)) (print (byte (s3/sha3-512 key) 0)) (print (byte (s3/shake128 key 64) 0))\n"
        "           (print (aes/aes128-ct-block key key)) 0)))\n"))
 
 ;; P-256 audit fixture: exp.x509_crypto with its import closure and a driver reaching the CT field/scalar code.
@@ -345,20 +350,25 @@
        "(import exp.x509_crypto :as xc)\n"
        "(def xa-cli-main () !io (progn (print (xc/p256-public-key \"01234567890123456789012345678901\")) 0))\n"))
 
-;; ML-KEM / ML-DSA / AES hot functions that must PASS both levels on both targets.
+;; ML-KEM / ML-DSA / SHA-3 / AES hot functions that must PASS both levels on both targets.
 (def- pq-pass-specs () -> (list str)
   (list "barrett-reduce:0x" "exp.crypto_mlkem_ntt/montgomery-reduce:0x" "fqmul:0x,1x" "compress-d:0x" "decompress-d:0x"
         "kem-ntt-probe:0s" "kem-invntt-probe:0s" "exp.crypto_mldsa_ntt/montgomery-reduce:0x" "reduce32:0x" "caddq:0x"
         "freeze:0x" "high-bits:0x" "low-bits:0x" "make-hint:0x,1x" "use-hint:0x,1x" "dsa-ntt-probe:0s"
+        "exp.crypto_sha3/sha3-256:0s" "exp.crypto_sha3/sha3-512:0s" "exp.crypto_sha3/shake128:0s"
         "aes-ct-sub-word:0x" "shift-rows:0" "rot-r1:0" "rot-r2:0" "mix-out:0x,1x,2x,3x" "gather:1,2,3,4" "spread:0"
         "word-of:1,2,3,4,5"))
 
 ;; Audit findings that still fail closed on both targets: (spec needle). ML-DSA decompose builds its Parts result
 ;; through an unaudited rt_alloc (and, unoptimized, a tag dispatch rt_val_to_raw_i64 on the secret fields); the
 ;; bitsliced AES rounds pass their 8 secret planes (11 arguments, 8 return values) through thread-control-block
-;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove.
+;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove; an
+;; `i64-vec-ntt` call whose polynomial offset is secret violates the builtin's public-argument summary; and a zero-count
+;; `i64-vec-ntt` copy must not launder the unproven fixnum range of its untransformed lanes.
 (def- pq-findings () -> (list (list str))
   (list (list "decompose:0x" "unaudited runtime helper rt_alloc")
+        (list "ntt-secret-off-probe:0s" "secret offset passed to")
+        (list "ntt-launder-probe:0v" "unproven fixnum range")
         (list "aes-block-probe:0s,1s" "secret store into the thread control block")
         (list "aes-ct-key-schedule:0s" "unproven fixnum range")))
 

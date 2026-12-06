@@ -777,7 +777,7 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
             al_equal(rt_name, "rt_b_member") or
             al_equal(rt_name, "rt_b_make_pid")):
             return 2
-        elif al_equal(rt_name, "rt_b_map_put"):
+        elif (al_equal(rt_name, "rt_b_map_put") or al_equal(rt_name, "rt_b_map_fold")):
             return 3
         elif (al_equal(rt_name, "rt_b_mapp") or
             al_equal(rt_name, "rt_b_map_len") or
@@ -957,6 +957,8 @@ def xa_be_x64_rt_fixed_arity_1(rt_name):
         return 1
     elif al_truthy(xa_word_rt_arity4_p(rt_name)):
         return 4
+    elif al_truthy(xa_word_rt_arity3_p(rt_name)):
+        return 3
     elif (al_num_eq(al_at(rt_name, 3), 98) and al_num_eq(al_at(rt_name, 4), 95)):
         return xa_be_x64_rt_fixed_arity_b(rt_name)
     else:

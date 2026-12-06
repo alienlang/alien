@@ -1772,6 +1772,7 @@ xar_go_prelude_runtime(Used) ->
         ("alList")("func alList(xs ...any) []any { return xs }\n"),
         ("alGet")("func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic(\"get: expected map[any]any\") }\n"),
         ("alMapGetOr")("func alMapGetOr(m any, k any, d any) any {\n", "\tmp, ok := m.(map[any]any)\n", "\tif !ok {\n", "\t\tpanic(\"map-get-or: expected map\")\n", "\t}\n", "\tif v, found := mp[k]; found {\n", "\t\treturn v\n", "\t}\n", "\treturn d\n", "}\n"),
+        ("alMapFold")("func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {\n", "\tacc := init\n", "\tfor k, v := range m {\n", "\t\tacc = fn(acc, k, v)\n", "\t}\n", "\treturn acc\n", "}\n"),
         ("alPut")("func alPut(m any, k, v any) any {\n", "\tif mp, ok := m.(map[any]any); ok {\n", "\t\tout := make(map[any]any, len(mp)+1)\n", "\t\tfor mk, mv := range mp { out[mk] = mv }\n", "\t\tout[k] = v\n", "\t\treturn out\n", "\t}\n", "\treturn m\n", "}\n"),
         ("alHas")("func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic(\"map-has: expected map\") }\n"),
         ("alDel")("func alDel(m any, k any) map[any]any {\n", "\tmp, ok := m.(map[any]any)\n", "\tif !ok { panic(\"map-del: expected map\") }\n", "\tout := make(map[any]any, len(mp))\n", "\tfor mk, mv := range mp { if mk != k { out[mk] = mv } }\n", "\treturn out\n", "}\n"),

@@ -57,6 +57,13 @@ function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values wh
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
+}
 function al_vec_get_or(v: any, i: any, d: any): any { // negative i counts from the end; out of range returns default
   if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
   const idx = al_idx(i);
@@ -946,6 +953,18 @@ function xarCppPreludeMaps(used: ReadonlyMap<unknown, unknown>): string {
       "    return out;\n",
       "  } else { (void)m; return std::vector<AlVal>{}; }\n",
       "}\n"
+    ),
+    "al_map_fold"(
+      "template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {\n",
+      "  using DM = std::decay_t<M>;\n",
+      "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n",
+      "    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);\n",
+      "    return acc;\n",
+      "  } else if constexpr (std::is_same_v<DM, AlVal>) {\n",
+      "    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);\n",
+      "    throw std::runtime_error(\"Expected map\");\n",
+      "  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error(\"Expected map\"); }\n",
+      "}\n"
     )
   );
 }
@@ -1380,78 +1399,81 @@ export function xarCppRenderPrelude(body: unknown): unknown {
                                                                         (
                                                                           al_bool(u7.has("al_map_get_or")) ||
                                                                           (
-                                                                            al_bool(u7.has("al_map_keys")) ||
+                                                                            al_bool(u7.has("al_map_fold")) ||
                                                                             (
-                                                                              al_bool(u7.has("al_map_vals")) ||
+                                                                              al_bool(u7.has("al_map_keys")) ||
                                                                               (
-                                                                                al_bool(u7.has("al_apply")) ||
+                                                                                al_bool(u7.has("al_map_vals")) ||
                                                                                 (
-                                                                                  al_bool(u7.has("al_error")) ||
+                                                                                  al_bool(u7.has("al_apply")) ||
                                                                                   (
-                                                                                    al_bool(u7.has("al_big_int")) ||
+                                                                                    al_bool(u7.has("al_error")) ||
                                                                                     (
-                                                                                      al_bool(u7.has("al_catch_return")) ||
+                                                                                      al_bool(u7.has("al_big_int")) ||
                                                                                       (
-                                                                                        al_bool(u7.has("al_return_val")) ||
+                                                                                        al_bool(u7.has("al_catch_return")) ||
                                                                                         (
-                                                                                          al_bool(u7.has("al_future")) ||
+                                                                                          al_bool(u7.has("al_return_val")) ||
                                                                                           (
-                                                                                            al_bool(u7.has("al_force")) ||
+                                                                                            al_bool(u7.has("al_future")) ||
                                                                                             (
-                                                                                              al_bool(u7.has("al_recv")) ||
+                                                                                              al_bool(u7.has("al_force")) ||
                                                                                               (
-                                                                                                al_bool(u7.has("al_recv_timeout")) ||
+                                                                                                al_bool(u7.has("al_recv")) ||
                                                                                                 (
-                                                                                                  al_bool(u7.has("al_quasiquote")) ||
+                                                                                                  al_bool(u7.has("al_recv_timeout")) ||
                                                                                                   (
-                                                                                                    al_bool(u7.has("al_unquote")) ||
+                                                                                                    al_bool(u7.has("al_quasiquote")) ||
                                                                                                     (
-                                                                                                      al_bool(u7.has("al_unquote_splice")) ||
+                                                                                                      al_bool(u7.has("al_unquote")) ||
                                                                                                       (
-                                                                                                        al_bool(u7.has("al_values")) ||
+                                                                                                        al_bool(u7.has("al_unquote_splice")) ||
                                                                                                         (
-                                                                                                          al_bool(u7.has("al_reverse")) ||
+                                                                                                          al_bool(u7.has("al_values")) ||
                                                                                                           (
-                                                                                                            al_bool(u7.has("al_format_sexp")) ||
+                                                                                                            al_bool(u7.has("al_reverse")) ||
                                                                                                             (
-                                                                                                              al_bool(u7.has("al_print")) ||
+                                                                                                              al_bool(u7.has("al_format_sexp")) ||
                                                                                                               (
-                                                                                                                al_bool(u7.has("al_print_err")) ||
+                                                                                                                al_bool(u7.has("al_print")) ||
                                                                                                                 (
-                                                                                                                  al_bool(u7.has("al_bytes_write_file")) ||
+                                                                                                                  al_bool(u7.has("al_print_err")) ||
                                                                                                                   (
-                                                                                                                    al_bool(u7.has("al_try")) ||
+                                                                                                                    al_bool(u7.has("al_bytes_write_file")) ||
                                                                                                                     (
-                                                                                                                      al_bool(u7.has("al_parse_lisp")) ||
+                                                                                                                      al_bool(u7.has("al_try")) ||
                                                                                                                       (
-                                                                                                                        al_bool(u7.has("al_try_parse_lisp")) ||
+                                                                                                                        al_bool(u7.has("al_parse_lisp")) ||
                                                                                                                         (
-                                                                                                                          al_bool(u7.has("al_write_file")) ||
+                                                                                                                          al_bool(u7.has("al_try_parse_lisp")) ||
                                                                                                                           (
-                                                                                                                            al_bool(u7.has("al_write_stdout")) ||
+                                                                                                                            al_bool(u7.has("al_write_file")) ||
                                                                                                                             (
-                                                                                                                              al_bool(u7.has("al_write_stderr")) ||
+                                                                                                                              al_bool(u7.has("al_write_stdout")) ||
                                                                                                                               (
-                                                                                                                                al_bool(u7.has("al_sys_exec")) ||
+                                                                                                                                al_bool(u7.has("al_write_stderr")) ||
                                                                                                                                 (
-                                                                                                                                  al_bool(u7.has("al_sys_stat")) ||
+                                                                                                                                  al_bool(u7.has("al_sys_exec")) ||
                                                                                                                                   (
-                                                                                                                                    al_bool(u7.has("al_sys_env")) ||
+                                                                                                                                    al_bool(u7.has("al_sys_stat")) ||
                                                                                                                                     (
-                                                                                                                                      al_bool(u7.has("al_sys_sleep_ms")) ||
+                                                                                                                                      al_bool(u7.has("al_sys_env")) ||
                                                                                                                                       (
-                                                                                                                                        al_bool(u7.has("al_send")) ||
+                                                                                                                                        al_bool(u7.has("al_sys_sleep_ms")) ||
                                                                                                                                         (
-                                                                                                                                          al_bool(u7.has("al_monitor")) ||
+                                                                                                                                          al_bool(u7.has("al_send")) ||
                                                                                                                                           (
-                                                                                                                                            al_bool(u7.has("al_node_listen")) ||
+                                                                                                                                            al_bool(u7.has("al_monitor")) ||
                                                                                                                                             (
-                                                                                                                                              al_bool(u7.has("al_node_connect")) ||
+                                                                                                                                              al_bool(u7.has("al_node_listen")) ||
                                                                                                                                               (
-                                                                                                                                                al_bool(u7.has("al_node_send")) ||
+                                                                                                                                                al_bool(u7.has("al_node_connect")) ||
                                                                                                                                                 (
-                                                                                                                                                  al_bool(u7.has("al_pmap")) ||
-                                                                                                                                                  (al_bool(u7.has("al_pfold")) || (al_bool(u7.has("al_jit_call")) || al_bool(u7.has("al_assoc"))))
+                                                                                                                                                  al_bool(u7.has("al_node_send")) ||
+                                                                                                                                                  (
+                                                                                                                                                    al_bool(u7.has("al_pmap")) ||
+                                                                                                                                                    (al_bool(u7.has("al_pfold")) || (al_bool(u7.has("al_jit_call")) || al_bool(u7.has("al_assoc"))))
+                                                                                                                                                  )
                                                                                                                                                 )
                                                                                                                                               )
                                                                                                                                             )

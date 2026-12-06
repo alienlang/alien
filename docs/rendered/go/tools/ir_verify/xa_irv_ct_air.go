@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -532,7 +532,8 @@ func xctXor(a any, b any) any {
 	)
 }
 
-// Addition or subtraction: low bits stay known up to the first unknown bit of either operand.
+// Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
+// values below 2^16 is non-negative.
 func xctAddsub(a any, b any, subP bool) any {
 	n := func() any { if (xctTknown(a, 0) < xctTknown(b, 0)) { return xctTknown(a, 0) }; return xctTknown(b, 0) }()
 	m := xctLomask(n)
@@ -560,6 +561,8 @@ func xctAddsub(a any, b any, subP bool) any {
 					rs2,
 					so,
 				)
+			} else if ((!alTruthy(subP)) && alTruthy(xctHz(a)) && alTruthy(xctHz(b))) {
+				return xctWithNn(xctMk(alOr(xctS(a), func() any { return xctS(b) }), ((r ^ m) & m), r, nil, nil, rs2, so))
 			} else {
 				return xctMk(alOr(xctS(a), func() any { return xctS(b) }), ((r ^ m) & m), r, nil, nil, rs2, so)
 			}
@@ -611,7 +614,8 @@ func xctShlK(a any, k int64) any {
 	}
 }
 
-// Arithmetic (arith-p) or logical right shift by the constant k.
+// Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
+// non-negative (the sign bit shifted in by sar is 0).
 func xctShrK(a any, k int64, arithP bool) any {
 	fx := alOr(
 		alAnd(arithP, func() any { return (k >= 3) }),
@@ -641,7 +645,7 @@ func xctShrK(a any, k int64, arithP bool) any {
 			rs,
 			nil,
 		)
-	} else if (alTruthy(arithP) || (!alTruthy(xctNn(a)))) {
+	} else if (!alTruthy(xctNn(a))) {
 		return xctMk(xctS(a), alShr(xctKz(a), k), alShr(xctKo(a), k), nil, fx, rs, nil)
 	} else {
 		return xctWithNn(xctMk(xctS(a), alShr(xctKz(a), k), alShr(xctKo(a), k), nil, fx, rs, nil))
@@ -1059,6 +1063,12 @@ func xctRtKind(name string) any {
 		return "vset"
 	} else if alEqual(name, "rt_b_i64_vec_make") {
 		return "vmake"
+	} else if (alEqual(name, "rt_b_i64_vec_ntt") || alEqual(name, "rt_fbip_i64_vec_ntt")) {
+		return "vntt"
+	} else if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
+		alEqual(name, "rt_b_bytes_keccak_absorb") ||
+		alEqual(name, "rt_b_bytes_keccak_sponge")) {
+		return "keccak"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
 	} else if (alEqual(name, "rt_fbip_strbuf_push_u56") ||
@@ -1158,6 +1168,10 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		)
 		c2 := xctNeedFixnum(c1, a2, name, where)
 		return alValues(xctRgWriteLoop(c2, xctBaseIds(a0), 16, xctStoreTaint(c2, a2), xctFixnumP(a2)), a0)
+	} else if alEqual(kind, "vntt") {
+		return xctRtNtt(c, name, args, site, where)
+	} else if alEqual(kind, "keccak") {
+		return xctRtKeccak(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
 		c1 := xctNeedFixnum(
 			xctNeedPub(c, a0, alCat("allocation length passed to ", name), where),
@@ -1196,6 +1210,74 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 			"str",
 		), xctPtrAv(site, "str"))
 	}
+}
+
+// CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
+// public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
+// input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+// raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
+func xctRtNtt(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	c1 := xctNeedPub(
+		xctNeedPub(c, a0, alCat("object pointer passed to ", name), where),
+		xctArg(args, 1),
+		alCat("mode passed to ", name),
+		where,
+	)
+	c2 := xctNeedPub(
+		xctNeedPub(c1, xctArg(args, 2), alCat("offset passed to ", name), where),
+		xctArg(args, 3),
+		alCat("polynomial count passed to ", name),
+		where,
+	)
+	ms, _ := xctRgReadLoop(c2, xctBaseIds(a0), 8, nil, true)
+	s, fx := xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
+	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret vector length passed to ", name)) }; return c2 }()
+	if alEqual(name, "rt_fbip_i64_vec_ntt") {
+		return xctRgWriteLoop(c3, xctBaseIds(a0), 16, s, fx), a0
+	} else {
+		return xctRgPut(c3, site, nil, s, fx, "i64vec"), xctPtrAv(site, "i64vec")
+	}
+}
+
+// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
+// rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
+// permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	na := func() any {
+		if alEqual(name, "rt_b_bytes_keccak_f1600") {
+			return 1
+		} else if alEqual(name, "rt_b_bytes_keccak_absorb") {
+			return 3
+		} else {
+			return 4
+		}
+	}()
+	c1 := xctNeedPub(c, a0, alCat("string pointer passed to ", name), where)
+	c2 := func() any {
+		if (na < 3) {
+			return c1
+		} else {
+			return xctNeedPub(
+				xctNeedPub(c1, xctArg(args, 1), alCat("rate passed to ", name), where),
+				xctArg(args, 2),
+				alCat("domain byte passed to ", name),
+				where,
+			)
+		}
+	}()
+	c3 := func() any { if (na < 4) { return c2 }; return xctNeedPub(c2, xctArg(args, 3), alCat("output length passed to ", name), where) }()
+	ms, _ := xctRgReadLoop(c3, xctBaseIds(a0), 8, nil, true)
+	cs, _ := xctRgReadLoop(c3, xctBaseIds(a0), 16, nil, true)
+	return xctRgPut(
+		func() any { if alTruthy(ms) { return xctViol(c3, alCat(where, ": secret message length passed to ", name)) }; return c3 }(),
+		site,
+		nil,
+		cs,
+		nil,
+		"str",
+	), xctPtrAv(site, "str")
 }
 
 // Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
@@ -1817,6 +1899,24 @@ func xctEvalShift(c XaiCfgMap, op string, dst string, args []any) any {
 	}
 }
 
+// Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
+// and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+func xctAddNn(c XaiCfgMap, xa any, a any, xb any, b any) any {
+	r := xctAddsub(a, b, nil)
+	ubP := func(x any, v any) bool {
+		return (alTruthy(xctNn(v)) &&
+			symbolp(x) &&
+			(!(x == nil)) &&
+			alHas(alGet(c, "facts"), alCat("ub:", alStr(x))))
+	}
+	if ((alTruthy(ubP(xa, a)) && alTruthy(xctKnownP(b)) && alTruthy(xctNn(b))) ||
+		(alTruthy(ubP(xb, b)) && alTruthy(xctKnownP(a)) && alTruthy(xctNn(a)))) {
+		return xctWithNn(r)
+	} else {
+		return r
+	}
+}
+
 // Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 func xctEvalBinop(c XaiCfgMap, op string, dst string, args []any) any {
 	a := xctOpnd(c, nth(0, args))
@@ -1824,7 +1924,7 @@ func xctEvalBinop(c XaiCfgMap, op string, dst string, args []any) any {
 	if (!(alTruthy(xctAllP([]any{a, b})))) {
 		return c
 	} else if (alEqual(op, "l.add") || alEqual(op, "l.ptr.add")) {
-		return xctDef(c, dst, xctAddsub(a, b, nil))
+		return xctDef(c, dst, xctAddNn(c, nth(0, args), a, nth(1, args), b))
 	} else if alEqual(op, "l.sub") {
 		return xctDef(c, dst, xctAddsub(a, b, true))
 	} else if alEqual(op, "l.mul") {
@@ -2375,8 +2475,9 @@ func xctEvalBr(c XaiCfgMap, args []any) XaiCfgMap {
 	}
 }
 
-// Non-negativity facts a br on an unsigned compare establishes: (then-names . else-names). x <u n or x <=u n with n
-// non-negative proves x non-negative on the edge where the comparison holds.
+// Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
+// non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
+// x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
 func xctBrFacts(c XaiCfgMap, condX any) struct{ Head []any; Tail []any } {
 	d := func() any { if (symbolp(condX) && (!(condX == nil)) && alHas(alGet(c, "bdefs"), alStr(condX))) { return alGet(alGet(c, "cdefs"), alStr(condX)) }; return nil }()
 	if (d == nil) {
@@ -2387,6 +2488,12 @@ func xctBrFacts(c XaiCfgMap, condX any) struct{ Head []any; Tail []any } {
 		return struct{ Head []any; Tail []any }{Head: []any{nth(1, d)}, Tail: nil}
 	} else if (alEqual(alHead(d), "uge") || alEqual(alHead(d), "ugt")) {
 		return struct{ Head []any; Tail []any }{Head: nil, Tail: []any{nth(1, d)}}
+	} else if (!(alTruthy(xctKnownP(nth(2, d))))) {
+		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
+	} else if (alEqual(alHead(d), "lt") || alEqual(alHead(d), "le")) {
+		return struct{ Head []any; Tail []any }{Head: []any{alCat("ub:", nth(1, d))}, Tail: nil}
+	} else if (alEqual(alHead(d), "ge") || alEqual(alHead(d), "gt")) {
+		return struct{ Head []any; Tail []any }{Head: nil, Tail: []any{alCat("ub:", nth(1, d))}}
 	} else {
 		return struct{ Head []any; Tail []any }{Head: nil, Tail: nil}
 	}
@@ -2502,8 +2609,9 @@ func xctRunBlock(c XaiCfgMap, b any) XaiCfgMap {
 	)
 	inf := alMapGetOr(alGet(c, "bfacts"), alAt(b, 0), map[any]any{})
 	facts := xavListFold(
-		func(acc XctAmap, k any) XctAmap {
-			if alHas(defs, k) {
+		func(acc XctAmap, k string) XctAmap {
+			if (alHas(defs, k) ||
+				(alTruthy(xavStrStartsWithP(k, "ub:")) && alHas(defs, alSub(k, 3, alLen(k))))) {
 				return acc
 			} else {
 				return alNarrow[XctAmap](alPut(acc, k, true))

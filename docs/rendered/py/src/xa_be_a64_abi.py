@@ -392,6 +392,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
         return 1
     elif al_truthy(xa_word_rt_arity4_p(rt_name)):
         return 4
+    elif al_truthy(xa_word_rt_arity3_p(rt_name)):
+        return 3
     else:
         __xar_case_k = al_len(rt_name)
         if al_equal(__xar_case_k, 6):
@@ -562,7 +564,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 al_equal(rt_name, "rt_b_sys_exec") or
                 al_equal(rt_name, "rt_equal_bool")):
                 return 2
-            elif al_equal(rt_name, "rt_ryu_format"):
+            elif (al_equal(rt_name, "rt_b_map_fold") or al_equal(rt_name, "rt_ryu_format")):
                 return 3
             else:
                 return -1
