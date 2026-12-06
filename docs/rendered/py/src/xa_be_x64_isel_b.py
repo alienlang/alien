@@ -2950,6 +2950,10 @@ def xa_be_x64_sys_num(sname):
         return 74
     elif al_equal(sname, "fdatasync"):
         return 75
+    elif al_equal(sname, "io_uring_setup"):
+        return 425
+    elif al_equal(sname, "io_uring_enter"):
+        return 426
     elif al_equal(sname, "ftruncate"):
         return 77
     elif al_equal(sname, "getcwd"):

@@ -1854,6 +1854,10 @@ def xa_be_a64_sys_num(sname):
         return 82
     elif al_equal(sname, "fdatasync"):
         return 83
+    elif al_equal(sname, "io_uring_setup"):
+        return 425
+    elif al_equal(sname, "io_uring_enter"):
+        return 426
     elif al_equal(sname, "exit"):
         return 93
     elif al_equal(sname, "exit_group"):

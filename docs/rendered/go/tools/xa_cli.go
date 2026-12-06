@@ -177,6 +177,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_air_rt_w1_sys_gc_b.aln",
 		"xa_air_rt_w1_sys_io.aln",
 		"xa_air_rt_w1_fd.aln",
+		"xa_air_rt_w1_uring.aln",
 		"xa_air_rt_w2_sb.aln",
 		"xa_air_rt_w2_sb_iso.aln",
 		"xa_air_rt_w2_par.aln",

@@ -3243,6 +3243,20 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{1, 1, "rt_b_fd_fsync_dir", "fs-rw"}
 	} else if alEqual(hn, "fd-flock") {
 		return []any{2, 2, "rt_b_fd_flock", "fs-rw"}
+	} else if alEqual(hn, "fd-mmap-ro") {
+		return []any{3, 3, "rt_b_fd_mmap_ro", "fs-ro"}
+	} else if alEqual(hn, "fd-munmap") {
+		return []any{1, 1, "rt_b_fd_munmap", "fs-ro"}
+	} else if alEqual(hn, "fd-mmap-len") {
+		return []any{1, 1, "rt_b_fd_mmap_len", "fs-ro"}
+	} else if alEqual(hn, "fd-mmap-read-u8") {
+		return []any{3, 3, "rt_b_fd_mmap_read_u8", "fs-ro"}
+	} else if alEqual(hn, "fd-mmap-read-i64") {
+		return []any{2, 2, "rt_b_fd_mmap_read_i64", "fs-ro"}
+	} else if alEqual(hn, "fd-mmap-read-i64-vec") {
+		return []any{3, 3, "rt_b_fd_mmap_read_i64_vec", "fs-ro"}
+	} else if alEqual(hn, "fd-mmap-read-f64-vec") {
+		return []any{3, 3, "rt_b_fd_mmap_read_f64_vec", "fs-ro"}
 	} else if alEqual(hn, "__xa_b_f64") {
 		return []any{1, 1, "rt_b_f64", nil}
 	} else if alEqual(hn, "__xa_slice_chk") {
@@ -3359,6 +3373,12 @@ func xaAirLRtBuiltinHi(hn any) any {
 		return []any{1, 1, "rt_b_write_stdout", "io"}
 	} else if alEqual(hn, "xa-try") {
 		return []any{1, 1, "rt_b_xa_try", "try"}
+	} else if alEqual(hn, "uring-probe") {
+		return []any{0, 0, "rt_b_uring_probe", "fs-ro"}
+	} else if alEqual(hn, "uring-batch-pwrite-sync") {
+		return []any{4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"}
+	} else if alEqual(hn, "uring-batch-pread-u8") {
+		return []any{3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"}
 	} else {
 		return nil
 	}
