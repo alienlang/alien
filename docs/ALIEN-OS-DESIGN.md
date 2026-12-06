@@ -8,7 +8,7 @@
 
 # AlienOS: Capability-Actor Microkernel Architecture, Typed Alien-S Evolution, MIR Verifier Hardening & Wasm32 Prototype Design
 
-- **Status**: Approved v2.1 (Iterated to unanimous convergence across Opus 5.5, Codex, and Neon 4)
+- **Status**: Approved v2.1 (Iterated to unanimous cross-model convergence)
 - **Scope**:
   - Architectural blueprint for a clean-slate operating system running on a full Alien stack (Layer 0 bare-metal `Alien-S` microkernel, Layer 1 hardware-isolated actor domains, Layer 2 optional verified-MIR Software-Isolated Processes).
   - Proposed Phase S1 **Typed Alien-S** compiler upgrades (`src/xa_air_rt_expand.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_a64_abi.aln`, `docs/ALIEN-S.md`, `tests/alien_s_*`) directly useful for Alien's own native runtime and low-level systems work.
