@@ -2,17 +2,8 @@
   (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))
   (max-waivers 0)
   (files
-    ("src/xa_acr_reactor.aln" 6764)
     ("src/xa_comp_mod.aln" 16116))
   (funcs
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-apple-routines" 226)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-core-routines" 1350)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-expected-sigs" 181)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-node-routines" 1358)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-tcp-routines" 809)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-unix-routines" 415)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-uring-routines" 1031)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-v6-udp-routines" 473)
     ("src/xa_comp_mod.aln" top "xa-air-m4b-tramp-cli-call-ir" 654)
     ("src/xa_comp_mod.aln" top "xa-air-m4b-tramp-cli-helpers-ir" 259)
     ("src/xa_comp_mod.aln" top "xa-air-m4b-tramp-clo-ir-opts" 180)

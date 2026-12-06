@@ -5,7 +5,7 @@
 ;;; Pure Stage-0 compliant compiler module (xa-acr-reactor-* prefix, zero
 ;;; non-tail direct self-recursion, no stock edits), split from
 ;;; src/xa_acr_reactor.aln, whose xa-acr-reactor-forms lists these routines.
-;;;   - rt_acr_tcp_read (src/xa_acr_reactor.aln) dispatches on the calling thread:
+;;;   - rt_acr_tcp_read (src/xa_acr_reactor_net.aln) dispatches on the calling thread:
 ;;;     a green actor runs rt_acr_tcp_read_core on its worker's 64 KiB scratch
 ;;;     region (rt_acr_tcp_rbuf), and a thread with no ACR worker (native main or
 ;;;     an --acr --lib host thread) runs it on a 4 KiB buffer in its own frame
