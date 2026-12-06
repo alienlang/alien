@@ -1145,14 +1145,14 @@
          (if (= n 7)
            (match (car args)
              ((MEInt k)
-              (if (and (>= k 0) (<= k 11))
+              (if (and (>= k 0) (<= k 12))
                 (ExOk (MEMkVNode k (nth 1 args) (nth 2 args) (nth 3 args)
                                  (nth 4 args) (nth 5 args) (nth 6 args)))
-                ;; Every engine rejects kinds outside 0..11 at construction
+                ;; Every engine rejects kinds outside 0..12 at construction
                 ;; time (am_vm.c MAKE_VNODE), so the checked frontend fails
                 ;; closed on the constant instead (R15 M-3).
-                (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..11")))
-             (_ (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..11")))
+                (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..12")))
+             (_ (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..12")))
            (ExErr (p/AM-ERR-INVALID) "v-node expects 7 args")))
         ((equal hd "v-box")
          (if (= n 3)
@@ -1233,6 +1233,14 @@
            (ExOk (MEMkVNode (p/AM-VIEW-SPACER) (nth 0 args) (MENil) (MENil)
                             (MENil) (nth 1 args) (MENil)))
            (ExErr (p/AM-ERR-INVALID) "v-spacer expects 2 args")))
+        ((equal hd "v-native")
+         (if (= n 4)
+           (ExOk (MEMkVNode (p/AM-VIEW-NATIVE) (nth 0 args)
+                            (MEPrim "vec"
+                                    (list (MEPrim "cons" (list (MEInt (p/AM-PROP-NATIVE-KIND)) (nth 2 args)))
+                                          (MEPrim "cons" (list (MEInt (p/AM-PROP-NATIVE-CONFIG)) (nth 3 args)))))
+                            (MENil) (MENil) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-native expects 4 args")))
         (t (ExErr (p/AM-ERR-INVALID) (cat "unknown ui constructor: " hd))))))
 
   ;; Lower a call to a constructor, accessor, predicate, or user function in env.
