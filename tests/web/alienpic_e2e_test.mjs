@@ -164,7 +164,7 @@ async function main() {
   console.log(`[PASS] Manifest & media integrity: gen=${gen}, ${Object.keys(manifest.files).length} core SHA-256 files + 240 photos + 12 avatars at ${assetsRel}`);
 
   // 2. Boot real built Wasm + AMBC + AlienPicHost!
-  const { createAlienPicHost } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
+  const { createAlienPicHost, installDeviceShell } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
   const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "am_web_measure.mjs")).href);
   // Grapheme segmenter stand-in avoids small-ICU Node crashes while preserving ZWJ clusters.
   const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
@@ -404,9 +404,32 @@ async function main() {
   host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
   await flushAll();
   assert.equal(host.rec.committed.stack.length, 0, "Second AM_EV_NAV_POP returned to Feed");
-  assert.equal(faults.length, 0, "Zero host faults across all 14 flows");
+  // Flow 15: Verify interactive iOS 26 / Android 15 Wasm device wrapper & native chrome hooks
+  assert.equal(env.mount.dataset.amSurface, "light", "Theme toggle updated mount data-am-surface to light");
+  const chromeEls = walkEls(env.mount).filter((e) => (e.getAttribute("role") || "").startsWith("chrome:"));
+  assert.ok(chromeEls.some((e) => e.getAttribute("role") === "chrome:nav"), "chrome:nav mounted");
+  assert.ok(chromeEls.some((e) => e.getAttribute("role") === "chrome:tabbar"), "chrome:tabbar mounted");
+  assert.ok(chromeEls.some((e) => e.getAttribute("role") === "chrome:card"), "chrome:card mounted");
+  assert.ok(walkEls(env.mount).some((e) => e.dataset.amIcon === "feed"), "icon:feed mounted");
+  let switches = 0;
+  const shell = installDeviceShell({ doc: env.doc, win: { innerWidth: 1024, location: { search: "" } }, mount: env.mount, onSwitch: () => switches++ });
+  assert.ok(shell, "installDeviceShell mounted device shell");
+  assert.equal(shell.stage.dataset.amPlatform, "ios", "desktop defaults to iOS 26 shell");
+  assert.equal(env.mount.dataset.amPlatform, "ios");
+  const andBtn = walkEls(shell.stage).find((e) => e.tagName === "BUTTON" && e.dataset.os === "android");
+  assert.ok(andBtn, "Android 15 toggle button present");
+  andBtn.dispatchEvent({ type: "click" });
+  assert.equal(shell.stage.dataset.amPlatform, "android", "toggle switched shell to Android 15");
+  assert.equal(env.mount.dataset.amPlatform, "android");
+  assert.equal(andBtn.getAttribute("aria-pressed"), "true");
+  shell.setMode("full");
+  assert.equal(shell.stage.dataset.amPlatform, "full", "toggle switched shell to Full");
+  assert.ok(switches >= 3, "device shell triggers viewport resize callback on platform switch");
+  console.log("[PASS] Wasm iOS 26 / Android 15 device wrapper toggle & semantic chrome/icon hooks verified");
+
+  assert.equal(faults.length, 0, "Zero host faults across all 15 flows");
   host.destroy();
-  console.log("[PASS] ALL 14 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 15 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
