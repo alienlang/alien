@@ -1138,10 +1138,10 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		rtLblMap,
 		trampIr,
 		rtIrs,
-		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), rtDataPal),
+		xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, nil, appleP), rtDataPal),
 	)
 	rtSplit := xaRtBssSplit(
-		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), rtDataPal),
+		xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, appleP), rtDataPal),
 		alSym("lbl"),
 		alSym("zeros"),
 	)

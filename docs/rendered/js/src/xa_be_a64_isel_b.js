@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 90 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 88 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1555,55 +1555,15 @@ function xaBeA64SimdLaneLoop(opstr, idx, lanes, tmp0, tmp1, tmp2, t0, st) {
   }
 }
 
-/** Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`. */
-// local
-function xaBeA64SimdCmpgtStep(ety, off, tmp0, tmp1, t0, st) {
-  const dA = al_wrap((tmp0 + off));
-  const dB = al_wrap((tmp1 + off));
-  if ((al_equal(ety, "f32") || al_equal(ety, "f64"))) {
-    const f32P = al_equal(ety, "f32");
-    const fk = (al_truthy(f32P) ? sym("s") : sym("d"));
-    const fc = (al_truthy(f32P) ? sym("fcmp-s") : sym("fcmp-d"));
-    const sk = (al_truthy(f32P) ? sym("w") : sym("x"));
-    const __th_1 = st;
-    const __th_2 = xaBeA64EmitLoadOff(fk, 30n, 29n, dA, 17n, __th_1);
-    const __th_3 = xaBeA64EmitLoadOff(fk, 31n, 29n, dB, 17n, __th_2);
-    const __th_4 = xaBeA64Emit([fc, 30n, 31n], __th_3);
-    const __th_5 = xaBeA64Emit([sym("csinv"), 16n, 31n, 31n, "le"], __th_4);
-    return xaBeA64EmitStoreOff(sk, 16n, 29n, dA, 17n, __th_5);
-  } else {
-    const lk = (al_equal(ety, "i8") ? sym("sb") : (al_equal(ety, "i16") ? sym("sh") : (al_equal(ety, "i32") ? sym("sw") : sym("x"))));
-    const sk = (al_equal(ety, "i8") ? sym("b") : (al_equal(ety, "i16") ? sym("h") : (al_equal(ety, "i32") ? sym("w") : sym("x"))));
-    const __th_1 = st;
-    const __th_2 = xaBeA64EmitLoadOff(lk, 16n, 29n, dA, 17n, __th_1);
-    const __th_3 = xaBeA64EmitLoadOff(lk, t0, 29n, dB, 17n, __th_2);
-    const __th_4 = xaBeA64Emit([sym("cmp-r"), 16n, t0], __th_3);
-    const __th_5 = xaBeA64Emit([sym("csinv"), 16n, 31n, 31n, "le"], __th_4);
-    return xaBeA64EmitStoreOff(sk, 16n, 29n, dA, 17n, __th_5);
-  }
-}
-
-/** Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`). */
-// local
-function xaBeA64SimdCmpgtLoop(ety, eb, idx, lanes, tmp0, tmp1, t0, st) {
-  if ((idx >= lanes)) {
-    return st;
-  } else {
-    return xaBeA64SimdCmpgtLoop(ety, eb, al_wrap((idx + 1n)), lanes, tmp0, tmp1, t0, xaBeA64SimdCmpgtStep(ety, al_wrap((idx * eb)), tmp0, tmp1, t0, st));
-  }
-}
-
 /**
- * Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
- * in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
+ * Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
+ * keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
  */
 function xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
   const vi = xaBeA64VecInfo(vty);
   const ety = nth(0n, vi);
-  const eb = nth(2n, vi);
-  const cmpgtP = al_equal(opstr, "v.cmpgt");
   const chk = (
-    (al_truthy(cmpgtP) || al_equal(ety, "i64"))
+    al_equal(ety, "i64")
       ? true
       : (() => { throw new Error(("xa_be_a64: no lane emulation for " + opstr + " on " + ety)); })()
   );
@@ -1629,11 +1589,7 @@ function xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, opC, locMap, vmap, fr,
       })()
   );
   const s2a = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp3, 17n, s1);
-  const s2b = (
-    al_truthy(cmpgtP)
-      ? xaBeA64SimdCmpgtLoop(ety, eb, 0n, nth(1n, vi), tmp0, tmp1, t0, s2a)
-      : xaBeA64SimdLaneLoop(opstr, 0n, nth(1n, vi), tmp0, tmp1, tmp2, t0, s2a)
-  );
+  const s2b = xaBeA64SimdLaneLoop(opstr, 0n, nth(1n, vi), tmp0, tmp1, tmp2, t0, s2a);
   const s2 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp3, 17n, s2b);
   const dx = xaBeA64OpFprId(d0Xloc);
   if ((dx >= 0n)) {
@@ -1708,7 +1664,11 @@ function xaBeA64VNeonMn(opstr, ety) {
       return sym("v-cmeq");
     }
   } else if (al_equal(opstr, "v.cmpgt")) {
-    return null;
+    if (al_truthy(fl)) {
+      return sym("v-fcmgt");
+    } else {
+      return sym("v-cmgt");
+    }
   } else if (al_equal(opstr, "v.fma")) {
     if (al_truthy(fl)) {
       return sym("v-fmla");
