@@ -2984,7 +2984,8 @@ func xaShakeModOpts(mod any, force any, includeStdRoots any) any {
 			}
 		}()
 		tfn := xaCmodTraceFn(mod)
-		stds := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds0) }; return stds0 }()
+		stds1 := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds0) }; return stds0 }()
+		stds := xaAppendFast(xaTgxKeep(mod), stds1)
 		r0 := xaShakeSeedNames(stds, funs, nil, nil)
 		roots := exps
 		if (roots == nil) {

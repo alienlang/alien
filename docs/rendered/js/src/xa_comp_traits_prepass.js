@@ -2885,7 +2885,8 @@ function xaShakeModOpts(mod, force_2, includeStdRoots) {
         : null
     );
     const tfn = xaCmodTraceFn(mod);
-    const stds = (((!(tfn === null)) && (al_len(tfn) > 0n)) ? cons("xa-std-json-str", stds0) : stds0);
+    const stds1 = (((!(tfn === null)) && (al_len(tfn) > 0n)) ? cons("xa-std-json-str", stds0) : stds0);
+    const stds = xaAppendFast(xaTgxKeep(mod), stds1);
     const r0 = xaShakeSeedNames(stds, funs, null, null);
     const roots = exps;
     if ((roots === null)) {
