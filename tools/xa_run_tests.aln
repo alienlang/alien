@@ -1780,7 +1780,8 @@
                          "bench/cone/alien_arm.aln" "bench/cone/run.aln"
                          "bench/ddg/alien_arm.aln" "bench/ddg/run.aln"
                          "bench/slam/alien_arm.aln" "bench/slam/run.aln"
-                         "bench/control/alien_arm.aln" "bench/control/run.aln"))
+                         "bench/control/alien_arm.aln" "bench/control/run.aln"
+                         "bench/wavelet/alien_arm.aln" "bench/wavelet/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1886,7 +1887,8 @@
                         "tests/exp_jsonschema_test.aln" "tests/exp_jsonschema_hostile_test.aln"
                         "tests/exp_jsonschema_regress_test.aln"
                         "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"
-                        "tests/exp_control_test.aln" "tests/exp_control_edge_test.aln"))
+                        "tests/exp_control_test.aln" "tests/exp_control_edge_test.aln"
+                        "tests/exp_wavelet_test.aln" "tests/exp_wavelet_edge_test.aln"))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
@@ -2146,7 +2148,8 @@
     (xrt-cmd-job "exp-jsonschema-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonschema")) env-s wd nil)
     (xrt-cmd-job "exp-datalog-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "datalog")) env-s wd nil)
     (xrt-cmd-job "exp-slam-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "slam")) env-s wd nil)
-    (xrt-cmd-job "exp-control-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "control")) env-s wd nil)))
+    (xrt-cmd-job "exp-control-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "control")) env-s wd nil)
+    (xrt-cmd-job "exp-wavelet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wavelet")) env-s wd nil)))
 
 ;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
 (def- xrt-wave1-exp-jobs (repo env-s wd)
