@@ -34,7 +34,7 @@ def execute(work, data, verify):
             raise ValueError("base64 roundtrip mismatch")
         return encoded, 0
     if work == "deflate":
-        compressor = zlib.compressobj(1, wbits=-15)
+        compressor = zlib.compressobj(6, wbits=-15)
         packed = compressor.compress(data) + compressor.flush()
         return zlib.decompress(packed, wbits=-15), len(packed)
     if work == "csv":

@@ -1,0 +1,83 @@
+;; Stable synthetic wire fixtures shared by the benchmark generator and the differential suite.
+(module corpus
+  (export be16 be32 frame dns-fixture http-request http-response repeat-bytes archive-fixture)
+
+  ;; Emit a network-order word without using a codec under test.
+  (def be16 ((x i64)) -> str
+    (cat (bytes-byte (fxshr x 8)) (bytes-byte x)))
+
+  ;; Emit a network-order double word.
+  (def be32 ((x i64)) -> str
+    (cat (be16 (fxshr x 16)) (be16 x)))
+
+  ;; Prefix a complete workload record with its little-endian size.
+  (def frame ((s str)) -> str
+    (cat (bytes-u32 (len s)) s))
+
+  ;; DNS wire label; callers supply a terminal root or compression pointer.
+  (def- label ((s str)) -> str
+    (cat (bytes-byte (len s)) s))
+
+  ;; Pack an RFC 1035 RR header with its exact RDATA size.
+  (def- rr ((owner str) (kind i64) (payload str)) -> str
+    (cat owner (be16 kind) (be16 1) (be32 3600) (be16 (len payload)) payload))
+
+  ;; A response with common records and EDNS; the uncompressed form is an independent expected serialization.
+  (def dns-fixture ((i i64) (compressed bool)) -> str
+    (let* ((host (cat (label (cat "edge" (str i))) (label "example") (label "test") (bytes-byte 0)))
+           (owner (if compressed (be16 49164) host))
+           (alias (cat (label "origin") owner))
+           (mail (cat (label "mail") owner))
+           (admin (cat (label "admin") owner))
+           (root (bytes-byte 0)))
+      (cat (be16 i) (be16 33152) (be16 1) (be16 6) (be16 1) (be16 1)
+           host (be16 255) (be16 1)
+           (rr owner 1 (cat (bytes-byte 192) (bytes-byte 0) (bytes-byte 2) (bytes-byte (fxand i 255))))
+           (rr owner 28 (cat (be32 536939960) (be32 0) (be32 0) (be32 i)))
+           (rr owner 5 alias)
+           (rr owner 15 (cat (be16 10) mail))
+           (rr owner 16 (cat (label "v=spf1 -all") (label (cat "trace=" (str i)))))
+           (rr owner 33 (cat (be16 0) (be16 20) (be16 443) (label "api") host))
+           (rr owner 6 (cat alias admin (be32 i) (be32 3600) (be32 600) (be32 604800) (be32 300)))
+           root (be16 41) (be16 1232) (be32 32768) (be16 8) (be16 65001) (be16 4) (be32 i))))
+
+  ;; A byte-identical canonical request with realistic ordered header fields and a varying target.
+  (def http-request ((i i64)) -> str
+    (cat "GET /v1/search?q=cedar%20trail&page=" (str i) " HTTP/1.1\r\n"
+         "Host: api.example.test\r\nConnection: keep-alive\r\nUser-Agent: NetArchiveBench/1.0\r\n"
+         "Accept: application/json\r\nCookie: session=fixture; language=en; theme=light\r\n"
+         "X-Trace: trace-" (str i) "\r\n\r\n"))
+
+  ;; Chunked counterpart. Inputs use two chunks; output uses the canonical one-chunk representation.
+  (def http-response ((i i64) (split bool)) -> str
+    (let* ((text (cat "id=" (str (fx+ i 10000))))
+           (head (cat "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: text/plain\r\n"
+                      "Transfer-Encoding: chunked\r\nX-Trace: trace-" (str i) "\r\n\r\n")))
+      (cat head (if split (cat "8\r\n" text "\r\n4\r\n;ok!\r\n") (cat "c\r\n" text ";ok!\r\n")) "0\r\n\r\n")))
+
+  ;; Reuse balanced doubling in fixtures whose data need not be independently random.
+  (def repeat-bytes ((unit str) (n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) unit)
+          ((fx= (fxand n 1) 0) (repeat-bytes (cat unit unit) (fxshr n 1)))
+          (else (cat unit (repeat-bytes unit (fx- n 1))))))
+
+  ;; Fill a reproducible binary tile with pseudorandom high bytes, not the low bits of the LCG.
+  (def- tile ((state i64) (left i64) (sb !strbuf)) -> !strbuf
+    (if (fx= left 0) sb
+      (let ((next (fxand (fx+ (fx* state 1664525) 1013904223) 4294967295)))
+        (tile next (fx- left 1) (strbuf-push-byte! sb (fxshr next 24))))))
+
+  ;; In-memory path/data pairs cover ordinary USTAR and long-path PAX, with mixed entropy payloads.
+  (def- archive-items ((i i64) (count i64) (sb !strbuf)) -> str
+    (if (fx= i count) (strbuf-to-str sb)
+      (let* ((path (cat (if (fx= (fxmod i 16) 0) (repeat-bytes "long-directory/" 19) "bundle/data/")
+                        "part-" (str i) ".bin"))
+             (text (repeat-bytes (cat "record=" (str i) " status=ok\n") 240))
+             (n (fx+ 18600 (fxmod (fx* i 937) 2900)))
+             ((a !strbuf) (strbuf-push-str! (strbuf-push-u32! sb (len path)) path))
+             ((b !strbuf) (strbuf-push-str! (strbuf-push-u32! a (fx+ n (len text))) text)))
+        (archive-items (fx+ i 1) count (tile (fx+ i 1) n b)))))
+
+  ;; Render exactly 500 file pairs, normally about 12 MiB of content.
+  (def archive-fixture () -> str
+    (archive-items 0 500 (strbuf-new 13631488))))

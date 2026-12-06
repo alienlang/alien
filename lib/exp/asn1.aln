@@ -19,7 +19,7 @@
 
   ;; Typed internal tree and encoding plan; no raw constructors are exported.
   (struct Der (class i64) (tag i64) (payload (or str (list Der))))
-  (struct Plan (head str) (body (or str (list Plan))) (size i64) (nodes i64) (key i64))
+  (struct Plan (content i64) (body (or str (list Plan))) (size i64) (nodes i64) (key i64))
 
   ;; Validated limits and wire views have fixed arities.
   (type Opts (tuple sym i64 i64 i64 sym))
@@ -386,9 +386,13 @@
       (let* ((b (byte s p)) (n (fx+ (fxshl acc 7) (fxand b 127))) (q (fx+ p 1)))
         (if (fx>= b 128) (read-tag s q end n) (values (if (fx>= n 31) n -1) q)))))
 
-  ;; Fold a bounded long-form length; at most four bytes fit the hard input cap.
-  (def- length-bytes ((s str) (p i64) (end i64) (acc i64)) -> i64
-    (if (fx= p end) acc (length-bytes s (fx+ p 1) end (fx+ (fxshl acc 8) (byte s p)))))
+  ;; Read one to four octets inside a range already checked against the enclosing TLV.
+  (def- length-bytes ((s str) (p i64) (width i64)) -> i64
+    (case width
+      (1 (byte s p))
+      (2 (bytes-u16be-at s p))
+      (3 (fxor (fxshl (bytes-u16be-at s p) 8) (byte s (fx+ p 2))))
+      (else (bytes-u32be-at s p))))
 
   ;; Return the content start and end, or a negative end for a malformed length.
   (def- read-length ((s str) (p i64) (end i64)) -> (values i64 i64)
@@ -398,7 +402,7 @@
           (values q (if (fx<= (fx+ q b) end) (fx+ q b) -1))
           (let* ((k (fxand b 127)) (start (fx+ q k)))
             (if (and (between? k 1 4) (fx<= start end) (not (fx= (byte s q) 0)))
-              (let ((n (length-bytes s q start 0)))
+              (let ((n (length-bytes s q k)))
                 (values start (if (and (fx>= n 128) (fx<= n (fx- end start))) (fx+ start n) -1)))
               (values p -1)))))))
 
@@ -477,30 +481,77 @@
         (if (null v) (r/None) (r/Some v)))
       (r/None)))
 
-  ;; Emit high-tag digits from low to high, prepending continuation bytes to the bounded result.
-  (def- tag-bytes ((n i64) (tail str)) -> str
-    (if (fx< n 128) (cat (bytes-byte (fx+ 128 n)) tail)
-      (tag-bytes (fxshr n 7) (cat (bytes-byte (fx+ 128 (fxand n 127))) tail))))
+  ;; Number of bits below the first base-128 digit of a nonnegative tag.
+  (def- tag-shift ((n i64)) -> i64
+    (if (fx< n 128) 0 (fx+ 7 (tag-shift (fxshr n 7)))))
 
-  ;; Pack two little-endian octets using the runtime's bounded 32-bit byte primitive.
-  (def- bytes-u16 ((n i64)) -> str
-    (sub (bytes-u32 n) 0 2))
+  ;; Build the first identifier octet; high tags use the reserved low bits 31.
+  (def- id-octet ((c i64) (tag i64) (constructed bool)) -> i64
+    (fx+ (fxshl c 6) (fx+ (if constructed 32 0) (if (fx< tag 31) tag 31))))
 
-  ;; Emit a minimal identifier and definite length for a validated size.
-  (def- header ((c i64) (tag i64) (cons? bool) (size i64)) -> str
-    (let ((prefix (fx+ (fxshl c 6) (if cons? 32 0))))
-      (if (and (fx< tag 31) (fx< size 128)) (bytes-u16 (fx+ prefix (fx+ tag (fxshl size 8))))
-        (let ((id (if (fx< tag 31) (bytes-byte (fx+ prefix tag))
-                    (cat (bytes-byte (fx+ prefix 31))
-                         (if (fx< tag 128) (bytes-byte tag)
-                           (tag-bytes (fxshr tag 7) (bytes-byte (fxand tag 127))))))))
-          (cond
-            ((fx< size 128) (cat id (bytes-byte size)))
-            ((fx< size 256) (cat id (bytes-u16 (fx+ 129 (fxshl size 8)))))
-            ((fx< size 65536) (cat id (bytes-byte 130) (bytes-byte (fxshr size 8)) (bytes-byte size)))
-            ((fx< size 16777216) (cat id (bytes-byte 131) (bytes-byte (fxshr size 16)) (bytes-byte (fxshr size 8)) (bytes-byte size)))
-            (else (cat id (bytes-byte 132) (bytes-byte (fxshr size 24)) (bytes-byte (fxshr size 16))
-                       (bytes-byte (fxshr size 8)) (bytes-byte size))))))))
+  ;; Count the definite-length octets without constructing them.
+  (def- length-width ((n i64)) -> i64
+    (cond ((fx< n 128) 1) ((fx< n 256) 2) ((fx< n 65536) 3) ((fx< n 16777216) 4) (else 5)))
+
+  ;; Count the identifier and length octets for the encoder's budget pass.
+  (def- header-width ((tag i64) (n i64)) -> i64
+    (if (and (fx< tag 31) (fx< n 128)) 2
+      (fx+ (length-width n) (if (fx< tag 31) 1 (fx+ 2 (fx/ (tag-shift tag) 7))))))
+
+  ;; Return one base-128 identifier digit including its continuation bit.
+  (def- tag-digit ((tag i64) (sh i64)) -> i64
+    (fxor (fxand (fxshr tag sh) 127) (if (fx= sh 0) 0 128)))
+
+  ;; Compare minimal high-tag encodings, whose wire order can differ from numeric order.
+  (def- high-tag-order ((a i64) (ash i64) (b i64) (bsh i64)) -> i64
+    (if (fx= ash bsh) (fx- a b)
+      (let ((d (fx- (tag-digit a ash) (tag-digit b bsh))))
+        (if (fx= d 0) (high-tag-order a (fx- ash 7) b (fx- bsh 7)) d))))
+
+  ;; Order the header the same way the DER octets compare, without storing header strings.
+  (def- plan-header-order ((a Plan) (b Plan) (a-cons bool) (b-cons bool)) -> i64
+    (let* ((ak (plan-key a)) (bk (plan-key b))
+           (at (fxand ak (tag-ceiling))) (bt (fxand bk (tag-ceiling)))
+           (d (fx- (id-octet (fxshr ak 52) at a-cons) (id-octet (fxshr bk 52) bt b-cons))))
+      (cond
+        ((not (fx= d 0)) d)
+        ((fx= at bt) (fx- (plan-content a) (plan-content b)))
+        (else (high-tag-order at (tag-shift at) bt (tag-shift bt))))))
+
+  ;; Pack a minimal definite length into little-endian append order.
+  (def- length-word ((n i64) (w i64)) -> i64
+    (case w
+      (1 n)
+      (2 (fxor 129 (fxshl n 8)))
+      (3 (fxor 130 (fxor (fxand n 65280) (fxshl (fxand n 255) 16))))
+      (4 (fxor 131 (fxor (fxand (fxshr n 8) 65280) (fxor (fxshl (fxand n 65280) 8) (fxshl (fxand n 255) 24)))))
+      (else (fxor 132 (fxor (fxand (fxshr n 16) 65280) (fxor (fxand n 16711680)
+                  (fxor (fxshl (fxand n 65280) 16) (fxshl (fxand n 255) 32))))))))
+
+  ;; Append the packed octets without a temporary string.
+  (def- push-head-word ((sb !strbuf) (x i64) (w i64)) -> !strbuf
+    (case w
+      (1 (strbuf-push-byte! sb x))
+      (2 (strbuf-push-u16! sb x))
+      (3 (strbuf-push-byte! (strbuf-push-u16! sb x) (fxshr x 16)))
+      (4 (strbuf-push-u32! sb x))
+      (5 (strbuf-push-byte! (strbuf-push-u32! sb x) (fxshr x 32)))
+      (else (strbuf-push-u16! (strbuf-push-u32! sb x) (fxshr x 32)))))
+
+  ;; Append high-tag digits directly in most-significant-first wire order.
+  (def- push-tag ((sb !strbuf) (tag i64) (sh i64)) -> !strbuf
+    (let (((next !strbuf) (strbuf-push-byte! sb (tag-digit tag sh))))
+      (if (fx= sh 0) next (push-tag next tag (fx- sh 7)))))
+
+  ;; Emit common short identifiers and lengths with one append, bypassing the general packing dispatch.
+  (def- emit-header ((p Plan) (constructed bool) (sb !strbuf)) -> !strbuf
+    (let* ((key (plan-key p)) (tag (fxand key (tag-ceiling)))
+           (id (id-octet (fxshr key 52) tag constructed)) (n (plan-content p)))
+      (if (and (fx< tag 31) (fx< n 128))
+        (strbuf-push-u16! sb (fxor id (fxshl n 8)))
+        (let* ((width (length-width n)) (word (length-word n width)))
+          (if (fx< tag 31) (push-head-word sb (fxor id (fxshl word 8)) (fx+ width 1))
+            (push-head-word (push-tag (strbuf-push-byte! sb id) tag (tag-shift tag)) word width))))))
 
   ;; Compare verified child streams without building serialized copies of nested sets.
   (def- plans-order ((a (list Plan)) (b (list Plan))) -> i64
@@ -515,10 +566,14 @@
     (cond
       ((eq a b) 0)
       (fields (fx- (plan-key a) (plan-key b)))
-      (t (let* ((ah (plan-head a)) (bh (plan-head b)) (d (byte-order ah 0 (len ah) bh 0 (len bh))))
-           (if (not (fx= d 0)) d
-             (let ((x (plan-body a)) (y (plan-body b)))
-               (if (stringp x) (byte-order x 0 (len x) (cast y) 0 (len (cast y))) (plans-order (cast x) (cast y)))))))))
+      (t
+       (let* ((x (plan-body a))
+              (y (plan-body b))
+              (d (plan-header-order a b (not (stringp x)) (not (stringp y)))))
+         (cond
+           ((not (fx= d 0)) d)
+           ((stringp x) (byte-order x 0 (len x) (cast y) 0 (len (cast y))))
+           (t (plans-order (cast x) (cast y))))))))
 
   ;; Merge sorted runs; duplicate tags are illegal in fields mode but repeated SET OF items are legal.
   (def- merge-plans ((a (list Plan)) (b (list Plan)) (fields bool) (acc (list Plan))) -> (list Plan)
@@ -562,31 +617,33 @@
         (if (stringp p)
           (let ((n (len p)))
             (if (fx> n (fx- bytes 2)) nil
-              (let* ((h (header c tag nil n)) (size (fx+ n (len h))))
+              (let ((size (fx+ n (header-width tag n))))
                 (if (and (fx<= size bytes) (primitive-ok? p 0 n c tag))
-                  (make-plan h p size 1 (field-key c tag)) nil))))
+                  (make-plan n p size 1 (field-key c tag)) nil))))
           (bind (xs (left-b i64) (left-n i64)) (plan-children p (fx- depth 1) (fx- bytes 2) (fx- nodes 1) fields nil nil nil)
             (if (or (fx< left-b 0) (not (constructed-ok? c tag (cast p)))) nil
-              (let* ((content (fx- (fx- bytes 2) left-b)) (h (header c tag t content)) (size (fx+ content (len h)))
+              (let* ((content (fx- (fx- bytes 2) left-b)) (size (fx+ content (header-width tag content)))
                      (sort? (and (not (null xs)) (fx= c 0) (fx= tag 17)))
                      (ordered (if sort? (merge-runs (singleton-runs xs nil) nil fields) (reverse xs))))
                 (if (or (fx> size bytes) (and sort? (null ordered))) nil
-                  (make-plan h ordered size (fx- nodes left-n) (field-key c tag))))))))
+                  (make-plan content ordered size (fx- nodes left-n) (field-key c tag))))))))
       nil))
 
-  ;; Flatten verified plans into reversed chunks, traversing output occurrences only after sizing succeeds.
-  (def- collect ((p Plan) (acc (list str))) -> (list str)
-    (let ((body (plan-body p)) (next (cons (plan-head p) acc)))
-      (if (stringp body) (if (fx= (len body) 0) next (cons body next)) (collect-children (cast body) next))))
+  ;; Append a verified plan without materializing intermediate header or child strings.
+  (def- emit-plan ((p Plan) (sb !strbuf)) -> !strbuf
+    (let* ((body (plan-body p))
+           ((next !strbuf) (emit-header p (not (stringp body)) sb)))
+      (if (stringp body) (strbuf-push-str! next body)
+        (emit-children (cast body) next))))
 
-  ;; Accumulate children without append or copying complete child encodings.
-  (def- collect-children ((xs (list Plan)) (acc (list str))) -> (list str)
-    (if (null xs) acc (collect-children (cdr xs) (collect (car xs) acc))))
+  ;; Drain ordered children into the same sized output buffer.
+  (def- emit-children ((xs (list Plan)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (emit-children (cdr xs) (emit-plan (car xs) sb))))
 
-  ;; Enforce expansion budgets before the one final output allocation.
+  ;; Enforce expansion budgets before allocating the output buffer.
   (def- (encode-bounded a) ((v a) (depth i64) (bytes i64) (nodes i64) (fields bool)) -> (r/Option str)
     (let ((p (plan-node v depth bytes nodes fields)))
-      (if (null p) (r/None) (r/Some (bytes-concat (reverse (collect p nil)))))))
+      (if (null p) (r/None) (r/Some (strbuf-to-str (emit-plan p (strbuf-new (plan-size p))))))))
 
   ;; Emit canonical DER using caller limits and SET ordering mode.
   (def (der-encode-opts a c) ((v a) (o c)) -> (r/Option str)
@@ -629,10 +686,21 @@
   (def- arc-limit () -> i64 64)
 
   ;; Fold a base-128 arc exactly, including values larger than a machine word.
-  (def- (read-arc a b) ((s str) (i i64) (end i64) (left i64) (acc a)) -> (values b i64)
+  (def- (read-long-arc a b) ((s str) (i i64) (end i64) (left i64) (acc a)) -> (values b i64)
     (if (or (fx= left 0) (fx= i end)) (values (cast nil) i)
       (let* ((b (byte s i)) (x (+ (* (int acc) 128) (fxand b 127))) (j (fx+ i 1)))
-        (if (fx< b 128) (values (cast x) j) (read-arc s j end (fx- left 1) x)))))
+        (if (fx< b 128) (values (cast x) j) (read-long-arc s j end (fx- left 1) x)))))
+
+  ;; Decode common one- and two-octet arcs without generic multiplication or overflow checks.
+  (def- (read-arc a) ((s str) (i i64) (end i64)) -> (values a i64)
+    (let* ((b (byte s i)) (j (fx+ i 1)))
+      (cond
+        ((fx< b 128) (values (cast b) j))
+        ((fx= j end) (values (cast nil) j))
+        (t (let ((w (bytes-u16be-at s i)))
+             (if (fx= (fxand w 128) 0)
+               (values (cast (fxor (fxand (fxshr w 1) 16256) (fxand w 127))) (fx+ j 1))
+               (read-long-arc s j end (fx- (arc-limit) 1) (fxand b 127))))))))
 
   ;; Format remaining arcs into chunks, bounding the input so decimal expansion stays below the string cap.
   (def- format-arcs ((s str) (i i64) (end i64) (acc (list str))) -> (? str)
@@ -640,13 +708,13 @@
       ((fx= i end) (bytes-concat (reverse acc)))
       ((fx= (byte s i) 128) nil)
       (t
-       (bind (arc (j i64)) (read-arc s i end (arc-limit) 0)
+       (bind (arc (j i64)) (read-arc s i end)
          (if (null arc) nil (format-arcs s j end (cons (str arc) (cons "." acc))))))))
 
   ;; Convert a canonical binary OID to dotted decimal, undoing the first-two-arc fusion.
   (def (oid-decode a) ((raw a)) -> (r/Option str)
     (if (and (stringp raw) (fx> (len raw) 0) (fx<= (len raw) 65536) (not (fx= (byte (str raw) 0) 128)))
-      (bind (x (j i64)) (read-arc (str raw) 0 (len raw) (arc-limit) 0)
+      (bind (x (j i64)) (read-arc (str raw) 0 (len raw))
         (if (null x) (r/None)
           (let* ((a (cond ((< (int x) 40) 0) ((< (int x) 80) 1) (else 2)))
                  (b (- (int x) (* a 40))) (s (format-arcs (str raw) j (len raw) (list (str b) "." (str a)))))
@@ -786,20 +854,22 @@
   (def (pem-bytes a) ((v a)) -> (r/Option str)
     (if (pem-block? v) (r/Some (slot v 2)) (r/None)))
 
-  ;; Collect canonical 64-column Base64 lines as chunks, then join once.
-  (def- pem-wrap ((s str) (i i64) (n i64) (last str) (acc (list str))) -> str
-    (if (fx= i n) (bytes-concat (reverse (cons last acc)))
+  ;; Append folded Base64 without allocating a substring or list cell per line.
+  (def- pem-wrap ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx= i n) sb
       (let ((j (if (fx< (fx+ i 64) n) (fx+ i 64) n)))
-        (pem-wrap s j n last (cons "\n" (cons (sub s i j) acc))))))
+        (pem-wrap s j n (strbuf-push-byte! (strbuf-push-slice! sb s i j) 10)))))
 
-  ;; Emit canonical LF-delimited, 64-column PEM, bounding the complete output before Base64 allocation.
+  ;; Canonically encode a strict PEM label and binary payload with 64-column Base64.
   (def (pem-encode a c) ((label a) (raw c)) -> (r/Option str)
-    (if (and (label-ok? label) (stringp raw))
+    (if (and (stringp label) (label-ok? (str label)) (stringp raw) (fx<= (len raw) 16777216))
       (let* ((chars (fx* 4 (fx/ (fx+ (len raw) 2) 3)))
              (total (fx+ (fx+ chars (fx/ (fx+ chars 63) 64)) (fx+ 32 (fx* 2 (len label))))))
         (if (fx> total 16777216) (r/None)
-          (r/Some (pem-wrap (crypto/base64-encode (str raw)) 0 chars (cat "-----END " (str label) "-----\n")
-                            (list (cat "-----BEGIN " (str label) "-----\n"))))))
+          (let* (((sb !strbuf) (strbuf-new total))
+                 ((head !strbuf) (strbuf-push-str! sb (cat "-----BEGIN " (str label) "-----\n")))
+                 ((body !strbuf) (pem-wrap (crypto/base64-encode (str raw)) 0 chars head)))
+            (r/Some (strbuf-to-str (strbuf-push-str! body (cat "-----END " (str label) "-----\n")))))))
       (r/None)))
 
   ;; Decode the implicit or explicit encoding alternative of EXTERNAL (X.690 8.18).
@@ -956,7 +1026,7 @@
   ;; Transcode BMPString or UniversalString, whose scalar widths were checked by the DER parser.
   (def- transcode ((s str) (i i64) (n i64) (width i64) (sb !strbuf)) -> str
     (if (fx= i n) (strbuf-to-str sb)
-      (transcode s (fx+ i width) n width (push-scalar sb (length-bytes s i (fx+ i width) 0)))))
+      (transcode s (fx+ i width) n width (push-scalar sb (length-bytes s i width)))))
 
   ;; Recognize DirectoryString alternatives and retain legacy TeletexString octets without guessing a charset.
   (def- directory-text ((v (? Der))) -> (? str)
@@ -1050,9 +1120,9 @@
   (def- ip-text ((s str)) -> (? str)
     (let ((n (len s)))
       (cond
-        ((fx= n 4) (match (ip/ipv4 (length-bytes s 0 4 0)) ((r/Ok a) (ip/ip-format a)) ((r/Err _) nil)))
+        ((fx= n 4) (match (ip/ipv4 (bytes-u32be-at s 0)) ((r/Ok a) (ip/ip-format a)) ((r/Err _) nil)))
         ((fx= n 16)
-         (match (ip/ipv6 (length-bytes s 0 4 0) (length-bytes s 4 8 0) (length-bytes s 8 12 0) (length-bytes s 12 16 0))
+         (match (ip/ipv6 (bytes-u32be-at s 0) (bytes-u32be-at s 4) (bytes-u32be-at s 8) (bytes-u32be-at s 12))
            ((r/Ok a) (ip/ip-format a)) ((r/Err _) nil)))
         (else nil))))
 
