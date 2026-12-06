@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 review: has narrowing makes an optional key readable as present, yet it may still be deleted.
+(def f ((r (record (:a i64) (:t :opt i64)))) -> (record (:a i64) (:t :opt i64)) (if (has r ':t) (del r ':t) r))
+(def main () (list (len (f (map ':a 1 ':t 2))) (len (f (map ':a 1)))))

@@ -200,6 +200,7 @@
        (let ((rem1 (cons (cons (nth 2 pr) t) rem)))
          (if (null (nth 1 pr)) rem1 (cons (cons (nth 1 pr) nil) rem1))))
       ((null (and (pairp typ) (xa-proper-list-p typ))) rem)
+      ((xa-rec-type-p typ) (xa-rec-roles-push (cdr typ) rem))
       ((and (symbolp (car typ)) (equal (string-downcase (str (car typ))) "fn") (pairp (cdr typ)))
        (xa-vecn-roles-push-args (xa-nth-safe 1 typ) (xa-vecn-roles-push-args (cdr (cdr typ)) rem)))
       ((symbolp (car typ)) (xa-vecn-roles-push-args (cdr typ) rem))
@@ -221,6 +222,9 @@
            (islen (cdr it))
            (rem (cdr stk)))
       (cond
+        ((and (eq islen 'row) (symbolp typ))
+         (let ((s (string-downcase (str typ))))
+           (xa-vecn-roles-loop rem tpset (if (xa-sb-has-p s tpset) (xa-avl-put (cat " row:" s) t lens) lens) vals)))
         ((and islen (symbolp typ))
          (let ((nm (xa-vecn-len-sym-name typ)))
            (if (and (not (null nm)) (not (null (xa-sb-has-p nm tpset))))
@@ -268,7 +272,8 @@
       (let* ((tpset (xa-str-list-to-avl tps nil))
              (stk (xa-vecn-sig-ret-types (cdr (cdr args)) (xa-vecn-sig-param-types (nth 1 args) nil)))
              (rr (xa-vecn-roles-loop stk tpset nil nil))
-             (bad (xa-vecn-roles-clash (xa-avl-keys-stk (list (car rr)) nil) (cdr rr))))
+             (bad (xa-vecn-roles-clash (xa-avl-keys-stk (list (car rr)) nil) (cdr rr)))
+             (_rw (xa-rec-chk-row-roles (xa-avl-keys-stk (list (car rr)) nil) (car rr) (cdr rr) (nth 0 hi))))
         (if (null bad)
           t
           (error
@@ -659,20 +664,54 @@
 ;; the leftmost peer when no nullable parameter takes part (the shape every non-nullable signature already
 ;; emitted), and the nil-tolerant pairwise conjunction otherwise.
 (def xa-vecn-len-guard-of (psym pt peers)
-  (let ((popt (xa-vecn-ptype-opt-p pt)))
-    (cond
-      ((null peers) nil)
-      ((xa-vecn-peers-any-opt-p popt peers) (xa-vecn-len-conj psym popt peers nil))
-      (t (xa-vecn-len-eq-guard psym (car (car peers)))))))
+  (xa-vecn-len-guard-opt psym (xa-vecn-ptype-opt-p pt) peers))
+
+;; `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
+;; the caller already knows.
+(def xa-vecn-len-guard-opt (psym popt peers)
+  (cond
+    ((null peers) nil)
+    ((xa-vecn-peers-any-opt-p popt peers) (xa-vecn-len-conj psym popt peers nil))
+    (t (xa-vecn-len-eq-guard psym (car (car peers))))))
+
+;; Symbolic-length occurrences `(expr name nullable)` of one parameter or result: the value itself when its type
+;; has a symbolic length, then every record field (Wave-T15) with one, read through `__xa_b_map-get`.
+(def xa-vecn-occs-of (psym pt)
+  (let ((nm (xa-vecn-ptype-sym pt))
+        (rs (xa-rec-len-occs psym pt)))
+    (if (null nm) rs (cons (list psym nm (xa-vecn-ptype-opt-p pt)) rs))))
+
+;; Every occurrence of the parameters of a reversed prefix, in source order.
+(def xa-vecn-prefix-occs (rparams rptypes acc)
+  (if (or (null rparams) (null rptypes))
+    acc
+    (xa-vecn-prefix-occs (cdr rparams) (cdr rptypes) (xa-append-fast (xa-vecn-occs-of (car rparams) (car rptypes)) acc))))
+
+;; Peer cells `(expr . nullable)` of the earlier occurrences sharing name `nm`, in source order, without `self`.
+(def xa-vecn-occ-peers (occs nm self acc)
+  (cond
+    ((null occs) (reverse acc))
+    ((and (equal (nth 1 (car occs)) nm) (not (equal (nth 0 (car occs)) self)))
+     (xa-vecn-occ-peers (cdr occs) nm self (cons (cons (nth 0 (car occs)) (nth 2 (car occs))) acc)))
+    (t (xa-vecn-occ-peers (cdr occs) nm self acc))))
+
+;; Conjoined length guards of the occurrences `own` against all earlier occurrences (`prior`, then the earlier
+;; ones of `own` itself).
+(def xa-vecn-occs-guards (own prior acc)
+  (if (null own)
+    (xa-vecn-conj-list (reverse acc))
+    (let* ((o (car own))
+           (g (xa-vecn-len-guard-opt (nth 0 o) (nth 2 o) (xa-vecn-occ-peers prior (nth 1 o) (nth 0 o) nil))))
+      (xa-vecn-occs-guards (cdr own) (xa-append-fast prior (list o)) (if (null g) acc (cons g acc))))))
 
 ;; Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
-;; walked before it, or `nil` when its length is literal, unshared, or it is the anchor itself.
+;; walked before it, or `nil` when no length of it is symbolic and shared. Record parameters contribute their
+;; fields' lengths (Wave-T15), nil-tolerant below an optional key.
 (def xa-vecn-param-len-guard (psym pt rparams rptypes)
-  (let ((nm (xa-vecn-ptype-sym pt)))
-    (if (null nm)
+  (let ((own (xa-vecn-occs-of psym pt)))
+    (if (null own)
       nil
-      (xa-vecn-len-guard-of psym pt
-        (xa-vecn-drop-self (xa-vecn-len-peers rparams rptypes nm nil) psym nil)))))
+      (xa-vecn-occs-guards own (xa-vecn-prefix-occs rparams rptypes nil) nil))))
 
 ;; Removes the parameter itself from its own peer group, so a repeated binder name never compares a value
 ;; against itself and the leftmost remaining peer stays the anchor.
@@ -703,18 +742,18 @@
   (if (null pts)
     (reverse acc)
     (xa-vecn-cw-drop-types (cdr pts) (if (pairp drops) (cdr drops) nil)
-      (cons (if (and (pairp drops) (car drops) (null (xa-vecn-ptype-sym (car pts)))) 0 (car pts)) acc))))
+      (cons (if (and (pairp drops) (car drops) (null (xa-vecn-occs-of 'x (car pts)))) 0 (car pts)) acc))))
 
 ;; Runtime guard asserting that a symbolic-length return is exactly as long as the parameters anchoring the
 ;; same length name. The declared length of a return such as `-> (f64-vec n)` is a promise every caller
 ;; reads as `n`, and without this check a body may return a vector of any length, which later indexes and
 ;; `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
 (def xa-vecn-ret-len-guard (rsym rtype params ptypes)
-  (let ((nm (xa-vecn-ptype-sym rtype)))
-    (if (null nm)
+  (let ((own (xa-vecn-occs-of rsym rtype)))
+    (if (null own)
       nil
       (let ((rp (xa-air-l-cmod-rev-param-types params ptypes nil nil)))
-        (xa-vecn-len-guard-of rsym rtype (xa-vecn-len-peers (car rp) (cdr rp) nm nil))))))
+        (xa-vecn-occs-guards own (xa-vecn-prefix-occs (car rp) (cdr rp) nil) nil)))))
 
 ;; Wraps a definition body in its symbolic-length return check, binding the result once so the body is
 ;; evaluated exactly as before and a failure traps with the same `Runtime type error` every other

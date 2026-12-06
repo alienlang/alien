@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 review: a let binder typed with a union holding a record rejects an unknown value too.
+(def forge (x) x)
+(def f () -> i64 (let (((x (or (record (:a i64)) str)) (forge (map ':a "NO")))) (if (stringp x) 0 (fx+ 1 (get x ':a)))))
+(def main () (f))

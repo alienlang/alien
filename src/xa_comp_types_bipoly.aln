@@ -1985,7 +1985,8 @@
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil)))
           (if (or (null declt) (equal st "__err__"))
             (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm declt env) state dyn)
-            (let ((ur (xa-gtyp-unify-one st declt dyn)))
+            (let* ((_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
+                   (ur (xa-gtyp-unify-one st declt dyn)))
               (if (car ur)
                 (let ((dyn1 (cdr ur)))
                   (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm (xa-gtyp-resolve-eval declt (car dyn1) nil) env) state dyn1))
@@ -2014,6 +2015,7 @@
         (let* ((rawt (nth 1 v))
                (_v (xa-gtyp-validate-binder-type rawt state))
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil))
+               (_rc (if (equal prod "__err__") t (xa-gtrec-chk-binder-cast nil declt (car dyn) "bind binder")))
                (_c (if (and (not (equal prod "__err__")) (xa-gtyp-eff-cast-bad-p declt (car dyn)))
                      (error
                        (cat "Type error in "

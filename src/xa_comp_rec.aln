@@ -1,0 +1,782 @@
+;;; ============================================================================
+;;; xa_comp_rec.aln -- Wave-T15 Feature B: typed structural record maps, front half.
+;;;
+;;; A record type `(record (:host str) (:port i64) (:timeout :opt i64) [&open [r]])` describes a persistent
+;;; HAMT `map` whose keys are interned keyword symbols. This module owns everything that reads the surface
+;;; syntax or produces runtime code; the checker half lives in `xa_comp_rec_ty.aln`.
+;;;
+;;; Section 1: surface parsing and validation (field grammar, keys, `&open`, nesting depth).
+;;; Section 2: canonical form, the mono code `"rec:<canon>"` and a reader for canonical strings.
+;;; Section 3: FNV-1a predicate naming.
+;;; Section 4: runtime guard ASTs and per-unit predicate synthesis for AIR lowering.
+;;; Section 5: surface-walker helpers (fast-path scan, reserved declaration names).
+;;; Section 6: refinement lowering of refined record fields into binder contracts.
+;;; ============================================================================
+
+;;; ---------------------------------------------------------------------------
+;;; Section 1: surface parsing and validation
+;;; ---------------------------------------------------------------------------
+
+;; Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+;; annotation without parsing it.
+(def xa-rec-head-name (typ)
+  (if (and (pairp typ) (symbolp (car typ)) (not (null (car typ))))
+    (let ((s (string-downcase (str (car typ)))))
+      (if (or (equal s "record") (equal s "!record")) s nil))
+    nil))
+
+;; True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+(def xa-rec-type-p (typ)
+  (not (null (xa-rec-head-name typ))))
+
+;; True when a raw type annotation is the unique (FBIP) record form `(!record ...)`.
+(def xa-rec-unique-p (typ)
+  (equal (xa-rec-head-name typ) "!record"))
+
+;; True for every byte a record key may carry: printable, and none of the reader's delimiters, so a key always
+;; survives the canonical `format-sexp` round trip unchanged.
+(def xa-rec-key-byte-ok-p (c)
+  (and (> c 32) (< c 127)
+    (not (equal c 40)) (not (equal c 41)) (not (equal c 124)) (not (equal c 34))
+    (not (equal c 39)) (not (equal c 59)) (not (equal c 96)) (not (equal c 92))))
+
+;; Scans the bytes of a key name from index `i`, failing on the first byte `xa-rec-key-byte-ok-p` rejects.
+(def xa-rec-key-chars-ok-p (s i)
+  (cond
+    ((>= i (len s)) t)
+    ((xa-rec-key-byte-ok-p (at s i)) (xa-rec-key-chars-ok-p s (+ i 1)))
+    (t nil)))
+
+;; Print name of a keyword symbol usable as a record key (`:host`), else nil. The reader already folded the
+;; case, so the name is the exact runtime key.
+(def xa-rec-kw-name (x)
+  (if (and (symbolp x) (not (null x)) (not (eq x t)))
+    (let ((s (str x)))
+      (if (and (>= (len s) 2) (equal (at s 0) 58) (xa-rec-key-chars-ok-p s 1)) s nil))
+    nil))
+
+;; True when symbol `x` is spelled `nm` (case-insensitively), used for the `&open` and `:opt` markers.
+(def xa-rec-sym-is-p (x nm)
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) nm)))
+
+;; Byte-wise lexicographic `<` on strings, the canonical field order (no string comparison builtin exists in
+;; Stage-0).
+(def xa-rec-str-lt (a b)
+  (xa-rec-str-lt-at a b 0))
+
+;; Worker of `xa-rec-str-lt` comparing from byte `i`.
+(def xa-rec-str-lt-at (a b i)
+  (cond
+    ((>= i (len b)) nil)
+    ((>= i (len a)) t)
+    ((< (at a i) (at b i)) t)
+    ((> (at a i) (at b i)) nil)
+    (t (xa-rec-str-lt-at a b (+ i 1)))))
+
+;; Inserts field `f` (`(key req rawT)`) into the key-sorted field list `xs`, rebuilding the prefix in `pre`.
+(def xa-rec-insert-field (f xs pre)
+  (cond
+    ((null xs) (xa-rev-prepend pre (list f)))
+    ((xa-rec-str-lt (car f) (car (car xs))) (xa-rev-prepend pre (cons f xs)))
+    (t (xa-rec-insert-field f (cdr xs) (cons (car xs) pre)))))
+
+;; Raises the malformed-field diagnostic of Section 4.8 for record field item `it`.
+(def xa-rec-malformed (it)
+  (error (cat "Type error: malformed record field " (cat (format-sexp it) ", expected (:key T) or (:key :opt T)"))))
+
+;; Parses one field item into `(key req rawT)`, rejecting malformed shapes and non-keyword keys.
+(def xa-rec-parse-field (it)
+  (if (or (null (pairp it)) (null (xa-proper-list-p it)))
+    (xa-rec-malformed it)
+    (let ((n (xa-list-len it))
+          (k (car it)))
+      (cond
+        ((and (not (equal n 2)) (not (and (equal n 3) (xa-rec-sym-is-p (nth 1 it) ":opt"))))
+         (xa-rec-malformed it))
+        ((null (xa-rec-kw-name k))
+         (error (cat "Type error: record key must be a keyword symbol, got " (format-sexp k))))
+        ((equal n 2) (list (xa-rec-kw-name k) t (nth 1 it)))
+        (t (list (xa-rec-kw-name k) nil (nth 2 it)))))))
+
+;; Validates the tail after `&open`: nothing, or one plain row-variable symbol, and nothing after it.
+(def xa-rec-parse-open-tail (rest)
+  (cond
+    ((null rest) nil)
+    ((and (null (cdr rest)) (symbolp (car rest)) (not (null (car rest)))
+          (not (eq (car rest) t)) (null (xa-rec-kw-name (car rest)))
+          (> (len (str (car rest))) 0)
+          (not (equal (at (str (car rest)) 0) 38)) (not (equal (at (str (car rest)) 0) 33)))
+     (string-downcase (str (car rest))))
+    (t (error "Type error: &open must end a record type"))))
+
+;; Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
+;; returns `(fields open-p rowvar)`.
+(def xa-rec-parse-items (items fields seen)
+  (cond
+    ((null items) (list fields nil nil))
+    ((null (pairp items)) (error "Type error: malformed record type"))
+    ((xa-rec-sym-is-p (car items) "&open")
+     (list fields t (xa-rec-parse-open-tail (cdr items))))
+    (t
+     (let* ((f (xa-rec-parse-field (car items)))
+            (k (car f)))
+       (if (not (null (xa-sb-has-p k seen)))
+         (error (cat "Type error: duplicate record key " k))
+         (xa-rec-parse-items (cdr items) (xa-rec-insert-field f fields nil) (xa-avl-put k t seen)))))))
+
+;; Parses a record type form into `(fields open-p rowvar unique-p)`; `fields` is sorted by key and each field is
+;; `(key required-p raw-type)`.
+(def xa-rec-parse (typ)
+  (let ((r (xa-rec-parse-items (cdr typ) nil nil)))
+    (list (nth 0 r) (nth 1 r) (nth 2 r) (xa-rec-unique-p typ))))
+
+;; Field list of a parsed record.
+(def xa-rec-p-fields (pr) (nth 0 pr))
+
+;; Open flag of a parsed record.
+(def xa-rec-p-open (pr) (nth 1 pr))
+
+;; Row variable name (lowercase) of a parsed record, or nil.
+(def xa-rec-p-row (pr) (nth 2 pr))
+
+;; Maximum record nesting depth (Section 4.1).
+(def xa-rec-depth-lim () 16)
+
+;; Raises the nesting-depth diagnostic once `depth` exceeds the limit.
+(def xa-rec-chk-depth (depth)
+  (if (> depth (xa-rec-depth-lim))
+    (error "Type error: record type nests deeper than 16 levels")
+    t))
+
+;; Key names of a field list, in order.
+(def xa-rec-field-keys (fields acc)
+  (if (null fields)
+    (reverse acc)
+    (xa-rec-field-keys (cdr fields) (cons (car (car fields)) acc))))
+
+;; Joins key names with `", "` for diagnostics (`:host, :port`).
+(def xa-rec-join-keys (ks acc)
+  (cond
+    ((null ks) acc)
+    ((equal acc "") (xa-rec-join-keys (cdr ks) (car ks)))
+    (t (xa-rec-join-keys (cdr ks) (cat acc (cat ", " (car ks)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 2: canonical form, mono codes and the canonical reader
+;;; ---------------------------------------------------------------------------
+
+;; Lowercased symbol of `x` (nil and `t` kept), the spelling every declaration table is keyed by.
+(def xa-rec-low-sym (x)
+  (cond
+    ((null x) nil)
+    ((eq x t) t)
+    (t (string-to-symbol (string-downcase (str x))))))
+
+;; True when a lowercase type name is a type parameter in the normalization context `tpctx`
+;; (`(stbl isstypes tpset allow_alltp)`), so the canonical form erases it to `any`.
+(def xa-rec-tparam-p (low tpctx)
+  (and (not (null tpctx))
+    (or (and (not (null (nth 2 tpctx))) (not (null (xa-sb-has-p low (nth 2 tpctx)))))
+      (and (nth 3 tpctx) (xa-all-tparams-has-p low (nth 0 tpctx) (nth 1 tpctx))))))
+
+;; Canonical form of a type symbol: lowercased, a type parameter erased to `any`.
+(def xa-rec-canon-sym (x tpctx)
+  (if (or (null x) (eq x t))
+    x
+    (let ((low (string-downcase (str x))))
+      (if (xa-rec-tparam-p low tpctx) 'any (string-to-symbol low)))))
+
+;; Canonical form of any type expression: records canonicalized (sorted fields, row erased to `&open`),
+;; symbols lowercased, `(struct X)` unwrapped, quoted singletons kept, other applications mapped.
+(def xa-rec-canon (typ tpctx depth)
+  (cond
+    ((xa-rec-type-p typ) (xa-rec-canon-rec typ tpctx (+ depth 1)))
+    ((symbolp typ) (xa-rec-canon-sym typ tpctx))
+    ((and (pairp typ) (symbolp (car typ)) (xa-rec-sym-is-p (car typ) "quote") (pairp (cdr typ)))
+     (list 'quote (xa-rec-low-sym (nth 1 typ))))
+    ((and (pairp typ) (xa-rec-sym-is-p (car typ) "struct") (pairp (cdr typ)) (symbolp (nth 1 typ)))
+     (xa-rec-canon-sym (nth 1 typ) tpctx))
+    ((not (null (xa-vecn-parse typ)))
+     (let ((pr (xa-vecn-parse typ)))
+       (if (equal (nth 0 pr) "vec")
+         (list (xa-rec-low-sym (car typ)) (car (xa-rec-canon-list (list (nth 1 pr)) tpctx depth nil)) (xa-rec-low-sym-or (nth 2 pr)))
+         (list (xa-rec-low-sym (car typ)) (xa-rec-low-sym-or (nth 2 pr))))))
+    ((and (pairp typ) (xa-proper-list-p typ)) (xa-rec-canon-list typ tpctx depth nil))
+    (t typ)))
+
+;; A length argument kept verbatim (lowercased when it is a symbolic length parameter, never erased: the shared
+;; length guard needs its name).
+(def xa-rec-low-sym-or (x)
+  (if (symbolp x) (xa-rec-low-sym x) x))
+
+;; Maps `xa-rec-canon` over the elements of a type application.
+(def xa-rec-canon-list (xs tpctx depth acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-rec-canon-list (cdr xs) tpctx depth (cons (xa-rec-canon (car xs) tpctx depth) acc))))
+
+;; Canonical field entries `(:k T)` / `(:k :opt T)` of a sorted field list.
+(def xa-rec-canon-fields (fields tpctx depth acc)
+  (if (null fields)
+    (reverse acc)
+    (let* ((f (car fields))
+           (k (string-to-symbol (car f)))
+           (ct (xa-rec-canon (nth 2 f) tpctx depth)))
+      (xa-rec-canon-fields (cdr fields) tpctx depth
+        (cons (if (nth 1 f) (list k ct) (list k ':opt ct)) acc)))))
+
+;; Canonical form of one record type at nesting `depth`: `(record <sorted fields> [&open])`, uniqueness dropped
+;; (ownership is tracked separately) and the row variable erased.
+(def xa-rec-canon-rec (typ tpctx depth)
+  (let* ((_d (xa-rec-chk-depth depth))
+         (pr (xa-rec-parse typ))
+         (fs (xa-rec-canon-fields (xa-rec-p-fields pr) tpctx depth nil)))
+    (cons 'record (if (xa-rec-p-open pr) (xa-append-fast fs (list '&open)) fs))))
+
+;; Mono code `"rec:<canon>"` of a record type under normalization context `tpctx`.
+(def xa-rec-code (typ tpctx)
+  (cat "rec:" (format-sexp (xa-rec-canon-rec typ tpctx 1))))
+
+;; True for a mono code naming a record (`"rec:<canon>"`).
+(def xa-typ-rec-code-p (c)
+  (and (stringp c) (>= (len c) 4) (string-eq-at c 0 "rec:")))
+
+;; True for mono codes every map operation accepts: plain `"map"` and any record code (records are maps).
+(def xa-typ-map-like-p (c)
+  (or (equal c "map") (xa-typ-rec-code-p c)))
+
+;; Canonical text of a record code (the part after `"rec:"`).
+(def xa-rec-code-canon (c)
+  (sub c 4 (len c)))
+
+;; True for a byte that ends a canonical token.
+(def xa-rec-rd-delim-p (c)
+  (or (equal c 32) (equal c 40) (equal c 41) (equal c 10) (equal c 9)))
+
+;; Index just past the token starting at `i` (a `|...|` token runs to its closing bar).
+(def xa-rec-rd-tok-end (s i n)
+  (cond
+    ((>= i n) n)
+    ((xa-rec-rd-delim-p (at s i)) i)
+    (t (xa-rec-rd-tok-end s (+ i 1) n))))
+
+;; Index just past the closing `|` of a barred symbol whose opening bar is at `i - 1`.
+(def xa-rec-rd-bar-end (s i n)
+  (cond
+    ((>= i n) n)
+    ((equal (at s i) 124) (+ i 1))
+    (t (xa-rec-rd-bar-end s (+ i 1) n))))
+
+;; True when token text is an optionally signed decimal integer.
+(def xa-rec-rd-int-p (tk i)
+  (cond
+    ((>= i (len tk)) (> i (if (equal (at tk 0) 45) 1 0)))
+    ((and (equal i 0) (equal (at tk 0) 45)) (xa-rec-rd-int-p tk 1))
+    ((and (>= (at tk i) 48) (<= (at tk i) 57)) (xa-rec-rd-int-p tk (+ i 1)))
+    (t nil)))
+
+;; Datum of one canonical token: an integer, `nil`, `t`, or a symbol.
+(def xa-rec-rd-atom (tk)
+  (cond
+    ((equal tk "nil") nil)
+    ((equal tk "t") t)
+    ((xa-rec-rd-int-p tk 0)
+     (if (equal (at tk 0) 45)
+       (- 0 (xa-parse-uint-str (sub tk 1 (len tk)) 0 0))
+       (xa-parse-uint-str tk 0 0)))
+    (t (string-to-symbol tk))))
+
+;; Reads the token at `i` into `(datum . next-index)`, handling `|...|` symbols.
+(def xa-rec-rd-token (s i n)
+  (if (equal (at s i) 124)
+    (let ((e (xa-rec-rd-bar-end s (+ i 1) n)))
+      (cons (string-to-symbol (sub s (+ i 1) (- e 1))) e))
+    (let ((e (xa-rec-rd-tok-end s i n)))
+      (cons (xa-rec-rd-atom (sub s i e)) e))))
+
+;; Explicit-stack reader of a canonical type string printed by `format-sexp` (lists, symbols, integers and
+;; `'sym` singletons): `cur` is the reversed current list and `stk` the enclosing ones.
+(def xa-rec-rd-loop (s i n cur stk)
+  (cond
+    ((>= i n) (car cur))
+    ((xa-rec-rd-delim-p (at s i))
+     (cond
+       ((equal (at s i) 40) (xa-rec-rd-loop s (+ i 1) n nil (cons cur stk)))
+       ((equal (at s i) 41)
+        (xa-rec-rd-loop s (+ i 1) n (cons (reverse cur) (car stk)) (cdr stk)))
+       (t (xa-rec-rd-loop s (+ i 1) n cur stk))))
+    ((equal (at s i) 39)
+     (let ((tr (xa-rec-rd-token s (+ i 1) n)))
+       (xa-rec-rd-loop s (cdr tr) n (cons (list 'quote (car tr)) cur) stk)))
+    (t
+     (let ((tr (xa-rec-rd-token s i n)))
+       (xa-rec-rd-loop s (cdr tr) n (cons (car tr) cur) stk)))))
+
+;; Canonical record tree `(record ...)` of a record mono code.
+(def xa-rec-code-tree (c)
+  (let ((s (xa-rec-code-canon c)))
+    (xa-rec-rd-loop s 0 (len s) nil nil)))
+
+;; Mono code of a canonical field type: records become their own `"rec:"` code, everything else normalizes
+;; through `xa-norm-type-in` without a declaration table (canonical types carry no aliases or parameters).
+(def xa-rec-field-code (ct)
+  (xa-norm-type-in ct nil nil (xa-rec-len-names (list ct) nil) nil))
+
+;; Set of the symbolic length names a canonical type mentions (every length slot of a length-indexed vector),
+;; declared for `xa-norm-type-in` so a field's `(f64-vec n)` keeps its shared-length descriptor.
+(def xa-rec-len-names (stk acc)
+  (cond
+    ((null stk) acc)
+    ((null (pairp (car stk))) (xa-rec-len-names (cdr stk) acc))
+    (t
+     (let* ((x (car stk))
+            (pr (xa-vecn-parse x))
+            (nm (if (null pr) nil (xa-vecn-len-sym-name (nth 2 pr)))))
+       (xa-rec-len-names (xa-rev-prepend-safe x (cdr stk)) (if (null nm) acc (xa-avl-put nm t acc)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 3: FNV-1a predicate naming
+;;; ---------------------------------------------------------------------------
+
+;; FNV-1a 32-bit hash of string `s` from byte `i`, in pure fixnum arithmetic (no runtime hash builtin is
+;; involved, so cold bootstrap is unaffected).
+(def xa-rec-fnv32-loop (s i h)
+  (if (>= i (len s))
+    h
+    (xa-rec-fnv32-loop s (+ i 1) (fxand (* (fxxor h (at s i)) 16777619) 4294967295))))
+
+;; FNV-1a 32 of `s`.
+(def xa-rec-fnv32 (s)
+  (xa-rec-fnv32-loop s 0 2166136261))
+
+;; Lowercase hex digit of nibble `d`.
+(def xa-rec-hex-digit (d)
+  (if (< d 10) (str d) (sub "abcdef" (- d 10) (- d 9))))
+
+;; Eight lowercase hex digits of a 32-bit value.
+(def xa-rec-hex8 (h i acc)
+  (if (>= i 8)
+    acc
+    (xa-rec-hex8 (fxshr h 4) (+ i 1) (cat (xa-rec-hex-digit (fxand h 15)) acc))))
+
+;; Default unit-local predicate name `__xa_recg_<8 hex FNV-1a of canon>` of a record code.
+(def xa-rec-default-pred-name (c)
+  (cat "__xa_recg_" (xa-rec-hex8 (xa-rec-fnv32 (xa-rec-code-canon c)) 0 "")))
+
+;; Predicate name of record code `c` in this unit: the collision-resolved name `xa-rec-cmod-add-preds` recorded in
+;; the struct-type table, else the default name.
+(def xa-rec-pred-name (c cmod)
+  (let* ((tt (if (null cmod) nil (xa-cmod-typtbl cmod)))
+         (st (if (null tt) nil (car (cdr tt))))
+         (hit (if (null st) nil (xa-sb-get-val (cat " ?recg:" c) st))))
+    (if (stringp hit) hit (xa-rec-default-pred-name c))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 4: runtime guard ASTs and predicate synthesis
+;;; ---------------------------------------------------------------------------
+
+;; Guard of one field value bound to `__air_rv`, or nil when the field type carries no runtime check. Mode
+;; `'inline` (lambda guards, built before module lowering) expands nested records inline; mode `'cmod` calls the
+;; unit's predicates for nested records.
+(def xa-rec-field-guard (fc mode ctx)
+  (cond
+    ((or (equal fc 0) (null fc) (equal fc "bool")) nil)
+    ((eq mode 'inline) (xa-inline-type-guard-core '__air_rv fc ctx))
+    (t (or (xa-air-l-cmod-struct-guard-expr '__air_rv fc ctx)
+           (xa-air-l-cmod-member-guard-expr '__air_rv fc ctx)))))
+
+;; `(let ((__air_rv (__xa_b_map-get v 'k))) g)`: reads field `k` once for its value guard.
+(def xa-rec-field-read (v qk g)
+  (list 'let (list (list '__air_rv (list '__xa_b_map-get v qk))) g))
+
+;; Builds the conjuncts of a record guard over `v` for the sorted canonical fields, then the closed-record
+;; exactness test; `nreq` counts required keys and `opts` collects optional quoted keys.
+(def xa-rec-guard-fields (fields v mode ctx acc nreq opts open-p)
+  (if (null fields)
+    (reverse (if open-p acc (cons (xa-rec-exact-guard v nreq opts) acc)))
+    (let* ((f (car fields))
+           (qk (list 'quote (string-to-symbol (car f))))
+           (req (nth 1 f))
+           (g (xa-rec-field-guard (xa-rec-field-code (nth 2 f)) mode ctx)))
+      (if req
+        (xa-rec-guard-fields (cdr fields) v mode ctx
+          (if (null g)
+            (cons (list '__xa_b_map-has v qk) acc)
+            (cons (xa-rec-field-read v qk g) (cons (list '__xa_b_map-has v qk) acc)))
+          (+ nreq 1) opts open-p)
+        (xa-rec-guard-fields (cdr fields) v mode ctx
+          (if (null g)
+            acc
+            (cons (list 'if (list '__xa_b_map-has v qk) (xa-rec-field-read v qk g) t) acc))
+          nreq (cons qk opts) open-p)))))
+
+;; Exactness conjunct of a closed record: the map holds exactly the required keys plus the present optional ones.
+(def xa-rec-exact-guard (v nreq opts)
+  (list '__xa_b_fx= (list '__xa_b_map-len v) (xa-rec-exact-count v nreq opts)))
+
+;; Expected `map-len` expression: `nreq` plus one for every present optional key.
+(def xa-rec-exact-count (v acc opts)
+  (if (null opts)
+    acc
+    (xa-rec-exact-count v (list '__xa_b_fx+ acc (list 'if (list '__xa_b_map-has v (car opts)) 1 0)) (cdr opts))))
+
+;; Mono-pass type of `(get r ':k)` on a record-coded `r`: the field's code when it is a required singleton symbol
+;; or closed symbol union (what Wave-T12 exhaustive `case` reads), else `0`. Other field codes are not trusted
+;; here, since `-O2` reads mono types and an unguarded binder could hold an unvalidated map under
+;; `--no-typecheck`; symbol types enable no unchecked operation.
+(def xa-rec-mono-get (c k)
+  (if (null (xa-typ-rec-code-p c))
+    0
+    (let ((f (xa-rec-field-of (xa-rec-code-fields c) k)))
+      (if (or (null f) (null (nth 1 f)))
+        0
+        (let ((fc (xa-rec-field-code (nth 2 f))))
+          (if (null (xa-sym-members-mono fc)) 0 fc))))))
+
+;; Field of key `k` in a parsed field list, or nil.
+(def xa-rec-field-of (fields k)
+  (cond
+    ((null fields) nil)
+    ((equal (car (car fields)) k) (car fields))
+    (t (xa-rec-field-of (cdr fields) k))))
+
+;; Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
+(def xa-rec-code-fields (c)
+  (xa-rec-p-fields (xa-rec-parse (xa-rec-code-tree c))))
+
+;; Open flag of a record code.
+(def xa-rec-code-open-p (c)
+  (xa-rec-p-open (xa-rec-parse (xa-rec-code-tree c))))
+
+;; Runtime guard AST of record code `c` over variable `v` (Section 4.6): `mapp`, each required key present with
+;; a valid value, each present optional key valid, and exactness for closed records. Only shadow-proof
+;; `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
+(def xa-rec-guard-ast (v c mode ctx)
+  (let ((pr (xa-rec-parse (xa-rec-code-tree c))))
+    (cons 'and
+      (cons (list '__xa_b_mapp v)
+        (xa-rec-guard-fields (xa-rec-p-fields pr) v mode ctx nil 0 nil (xa-rec-p-open pr))))))
+
+;; Parameter or field guard of record code `c` in a lowered unit: one call to the unit's predicate.
+(def xa-rec-pred-call (v c cmod)
+  (list (string-to-symbol (xa-rec-pred-name c cmod)) v))
+
+;; Pushes every record code reachable inside a mono code (`"rec:"`, `"opt:rec:"`, unions, nullable descriptors)
+;; onto worklist `stk`.
+(def xa-rec-codes-push (c stk)
+  (cond
+    ((xa-typ-rec-code-p c) (cons c stk))
+    ((and (stringp c) (>= (len c) 8) (string-eq-at c 0 "opt:rec:")) (cons (sub c 4 (len c)) stk))
+    ((and (pairp c) (or (eq (car c) 'or) (eq (car c) 'or-inf)))
+     (if (xa-proper-list-p (cdr c)) (xa-rec-codes-push-list (cdr c) stk) stk))
+    ((and (pairp c) (eq (car c) 'opt))
+     (let ((d (cdr c)))
+       (if (and (pairp d) (null (cdr d)) (not (symbolp (car d))))
+         (xa-rec-codes-push (car d) stk)
+         (xa-rec-codes-push d stk))))
+    (t stk)))
+
+;; `xa-rec-codes-push` over a list of mono codes.
+(def xa-rec-codes-push-list (cs stk)
+  (if (null cs)
+    stk
+    (xa-rec-codes-push-list (cdr cs) (xa-rec-codes-push (car cs) stk))))
+
+;; Pushes the record codes of every field type of record code `c`.
+(def xa-rec-codes-push-fields (fields stk)
+  (if (null fields)
+    stk
+    (xa-rec-codes-push-fields (cdr fields) (xa-rec-codes-push (xa-rec-field-code (nth 2 (car fields))) stk))))
+
+;; Closes a worklist of record codes under nested field records, returning the distinct codes in a set.
+(def xa-rec-codes-close (stk seen)
+  (cond
+    ((null stk) seen)
+    ((not (null (xa-sb-has-p (car stk) seen))) (xa-rec-codes-close (cdr stk) seen))
+    (t (xa-rec-codes-close (xa-rec-codes-push-fields (xa-rec-code-fields (car stk)) (cdr stk))
+         (xa-avl-put (car stk) t seen)))))
+
+;; Pushes the record codes of every signature `(ptypes . rtype)` of the named functions.
+(def xa-rec-sig-codes (names ft stk)
+  (if (null names)
+    stk
+    (let ((hit (xa-sb-get-val (car names) ft)))
+      (xa-rec-sig-codes (cdr names) ft
+        (if (pairp hit)
+          (xa-rec-codes-push (cdr hit) (if (xa-proper-list-p (car hit)) (xa-rec-codes-push-list (car hit) stk) stk))
+          stk)))))
+
+;; Inserts string `s` into sorted list `xs`.
+(def xa-rec-insert-str (s xs pre)
+  (cond
+    ((null xs) (xa-rev-prepend pre (list s)))
+    ((xa-rec-str-lt s (car xs)) (xa-rev-prepend pre (cons s xs)))
+    (t (xa-rec-insert-str s (cdr xs) (cons (car xs) pre)))))
+
+;; Sorts a list of strings.
+(def xa-rec-sort-strs (xs acc)
+  (if (null xs) acc (xa-rec-sort-strs (cdr xs) (xa-rec-insert-str (car xs) acc nil))))
+
+;; Assigns unit-local predicate names to sorted codes: the default FNV name, with a `_2`, `_3` ... suffix when an
+;; earlier code (in sorted order) already took it. Returns `(name-table . names-in-order)`.
+(def xa-rec-assign-names (codes used st acc)
+  (if (null codes)
+    (cons st (reverse acc))
+    (let* ((base (xa-rec-default-pred-name (car codes)))
+           (nm (xa-rec-unique-name base used 2)))
+      (xa-rec-assign-names (cdr codes) (xa-avl-put nm t used)
+        (xa-sb-put (cat " ?recg:" (car codes)) nm st) (cons nm acc)))))
+
+;; First of `base`, `base_2`, `base_3` ... not yet in `used`.
+(def xa-rec-unique-name (base used i)
+  (let ((nm (if (equal i 2) base (cat base (cat "_" (str (- i 1)))))))
+    (if (null (xa-sb-has-p nm used)) nm (xa-rec-unique-name base used (+ i 1)))))
+
+;; Builds the predicate function records `(id arity (v) (guard))` of the codes, keyed by name into `funs`.
+(def xa-rec-pred-frecs (codes names cmod funs locs)
+  (if (null codes)
+    (cons funs locs)
+    (let ((frec (list 0 1 (list 'v) (list (xa-rec-guard-ast 'v (car codes) 'cmod cmod)))))
+      (xa-rec-pred-frecs (cdr codes) (cdr names) cmod
+        (xa-sb-put (car names) frec funs) (xa-sb-put (car names) t locs)))))
+
+;; Adds one pure, unit-local predicate definition `__xa_recg_<h>` per distinct record code reachable from the
+;; unit's function signatures (struct constructors included), so record parameter, return and nested field
+;; guards are single calls. Predicates take one untyped parameter, carry no capability and are never exported.
+(def xa-rec-cmod-add-preds (cmod)
+  (let* ((tt (xa-cmod-typtbl cmod))
+         (ft (if (null tt) nil (car tt)))
+         (names (xa-cmod-xcmfunord cmod))
+         (stk (if (null ft) nil (xa-rec-sig-codes names ft nil))))
+    (if (null stk)
+      cmod
+      (let* ((set (xa-rec-codes-close stk nil))
+             (codes (xa-rec-sort-strs (map-keys set) nil))
+             (st0 (if (null tt) (map) (car (cdr tt))))
+             (an (xa-rec-assign-names codes nil (if (null st0) (map) st0) nil))
+             (cmod1 (xa-cmod-set-typtbl cmod (list ft (car an))))
+             (fr (xa-rec-pred-frecs codes (cdr an) cmod1 (xa-cmod-xcmfuns cmod1) (xa-cmod-xcmlocals cmod1)))
+             (v (cdr (cdr (cdr cmod1)))))
+        (xa-cmod-with-v cmod1
+          (put (put (put v 0 (car fr)) 1 (xa-append-fast names (cdr an))) 15 (cdr fr)))))))
+
+;; Symbolic-length occurrences `(expr name nullable)` of the fields of record code `pt` read from `base` (Wave-T12
+;; shared lengths across parameters and record fields). Nested records are walked with an explicit worklist; a
+;; field below an optional key or a nullable record is read nil-tolerantly and is itself nullable.
+(def xa-rec-len-occs (base pt)
+  (cond
+    ((xa-typ-rec-code-p pt) (xa-rec-len-occs-loop (list (list (xa-rec-code-fields pt) base nil)) nil))
+    ((and (stringp pt) (>= (len pt) 8) (string-eq-at pt 0 "opt:rec:"))
+     (xa-rec-len-occs-loop (list (list (xa-rec-code-fields (sub pt 4 (len pt))) base t)) nil))
+    (t nil)))
+
+;; Worker of `xa-rec-len-occs` over `(fields base ancestor-optional)` items.
+(def xa-rec-len-occs-loop (stk acc)
+  (cond
+    ((null stk) (reverse acc))
+    ((null (nth 0 (car stk))) (xa-rec-len-occs-loop (cdr stk) acc))
+    (t
+     (let* ((it (car stk))
+            (f (car (nth 0 it)))
+            (base (nth 1 it))
+            (anc (nth 2 it))
+            (qk (list 'quote (string-to-symbol (car f))))
+            (rd (if anc
+                  (list 'if (list '__xa_b_null base) nil (list '__xa_b_map-get base qk))
+                  (list '__xa_b_map-get base qk)))
+            (fc (xa-rec-field-code (nth 2 f)))
+            (opt (or anc (null (nth 1 f)) (and (stringp fc) (>= (len fc) 4) (string-eq-at fc 0 "opt:"))))
+            (rest (cons (list (cdr (nth 0 it)) base anc) (cdr stk)))
+            (nm (xa-vecn-ptype-sym fc)))
+       (cond
+         ((not (null nm)) (xa-rec-len-occs-loop rest (cons (list rd nm opt) acc)))
+         ((xa-typ-rec-code-p fc)
+          (xa-rec-len-occs-loop (cons (list (xa-rec-code-fields fc) rd opt) rest) acc))
+         ((and (stringp fc) (>= (len fc) 8) (string-eq-at fc 0 "opt:rec:"))
+          (xa-rec-len-occs-loop (cons (list (xa-rec-code-fields (sub fc 4 (len fc))) rd t) rest) acc))
+         (t (xa-rec-len-occs-loop rest acc)))))))
+
+;; Pushes a record form's items onto the vecn role-scan worklist: field types as value types, the row variable after
+;; `&open` tagged `'row`, so one signature cannot use a header name both as a row variable and as a type.
+(def xa-rec-roles-push (items rem)
+  (cond
+    ((null (pairp items)) rem)
+    ((and (symbolp (car items)) (not (null (car items))) (equal (string-downcase (str (car items))) "&open"))
+     (if (and (pairp (cdr items)) (symbolp (car (cdr items)))) (cons (cons (car (cdr items)) 'row) rem) rem))
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (pairp (cdr (car items))))
+     (xa-rec-roles-push (cdr items) (cons (cons (xa-rec-list-last (car items)) nil) rem)))
+    (t (xa-rec-roles-push (cdr items) rem))))
+
+;; Last element of a non-empty proper list.
+(def xa-rec-list-last (xs)
+  (if (null (cdr xs)) (car xs) (xa-rec-list-last (cdr xs))))
+
+;; Raises when a header name is used both as a row variable (`" row:<n>"` entries of the role scan) and as a value
+;; type or a vector length in one signature.
+(def xa-rec-chk-row-roles (keys lens vals fname)
+  (cond
+    ((null keys) t)
+    ((and (>= (len (car keys)) 5) (string-eq-at (car keys) 0 " row:"))
+     (let ((nm (sub (car keys) 5 (len (car keys)))))
+       (if (or (xa-sb-has-p nm vals) (xa-sb-has-p nm lens))
+         (error (cat "Type error in " (cat (str fname) (cat ": " (cat nm " cannot be both a row variable and a type")))))
+         (xa-rec-chk-row-roles (cdr keys) lens vals fname))))
+    (t (xa-rec-chk-row-roles (cdr keys) lens vals fname))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 5: surface-walker helpers
+;;; ---------------------------------------------------------------------------
+
+;; Bounded scan for a `record` / `!record` head anywhere in the forms, the fast-path gate of the record hooks
+;; (like `xa-ta-has-alias-p` for aliases); past the node budget it answers t, which only costs speed.
+(def xa-rec-forms-use-p (forms)
+  (xa-rec-forms-use-loop (list forms) 0))
+
+;; Worker of `xa-rec-forms-use-p`.
+(def xa-rec-forms-use-loop (stk n)
+  (cond
+    ((null stk) nil)
+    ((> n 2000000) t)
+    (t
+     (let ((x (car stk)))
+       (cond
+         ((and (symbolp x) (not (null x)))
+          (if (xa-str-in (string-downcase (str x)) "record" "!record") t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))
+         ((pairp x) (xa-rec-forms-use-loop (cons (car x) (cons (cdr x) (cdr stk))) (+ n 1)))
+         (t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))))))
+
+;; True for a quoted keyword literal `':k`, the only key spelling record literal inference accepts.
+(def xa-rec-kw-lit-p (x)
+  (and (pairp x) (xa-rec-sym-is-p (car x) "quote") (pairp (cdr x)) (null (cdr (cdr x)))
+    (not (null (xa-rec-kw-name (nth 1 x))))))
+
+;; True for an expanded keyword-key map literal step `(map-put m ':k v)` (the reader expands `(map ':k v ...)` into
+;; a `map-put` chain), so the pre-scans route the unit through the generic checker that infers literal records.
+(def xa-rec-kw-put-p (hn args)
+  (and (equal hn "map-put") (pairp args) (pairp (cdr args)) (xa-rec-kw-lit-p (nth 1 args))))
+
+;; Rejects a declared type name that starts with a space: `|...|` symbols can spell one, and names starting with
+;; `" rec"` are reserved for the checker's record encoding.
+(def xa-rec-chk-decl-name (nm)
+  (if (and (stringp nm) (> (len nm) 0) (equal (at nm 0) 32))
+    (error (cat "Type error: type name |" (cat nm "| is reserved: names may not start with a space")))
+    t))
+
+;; Raw field types of a record form, in canonical order (used by the surface walkers).
+(def xa-rec-raw-field-types (typ)
+  (xa-rec-raw-field-types-loop (xa-rec-p-fields (xa-rec-parse typ)) nil))
+
+;; Worker of `xa-rec-raw-field-types`.
+(def xa-rec-raw-field-types-loop (fields acc)
+  (if (null fields)
+    (reverse acc)
+    (xa-rec-raw-field-types-loop (cdr fields) (cons (nth 2 (car fields)) acc))))
+
+;; Interface spelling of a raw type: every record form inside it gets its fields sorted by key (row variable and
+;; field spellings kept), so reordering a record's fields in the source leaves the export interface text unchanged.
+(def xa-rec-sort-raw (typ)
+  (cond
+    ((xa-rec-type-p typ)
+     (let ((pr (xa-rec-parse typ)))
+       (cons (car typ)
+         (xa-append-fast (xa-rec-sort-raw-fields (xa-rec-p-fields pr) nil)
+           (cond
+             ((not (null (xa-rec-p-row pr))) (list '&open (string-to-symbol (xa-rec-p-row pr))))
+             ((xa-rec-p-open pr) (list '&open))
+             (t nil))))))
+    ((and (pairp typ) (xa-proper-list-p typ) (not (xa-rec-sym-is-p (car typ) "quote")))
+     (xa-rec-sort-raw-list typ nil))
+    (t typ)))
+
+;; Maps `xa-rec-sort-raw` over a type application.
+(def xa-rec-sort-raw-list (xs acc)
+  (if (null xs) (reverse acc) (xa-rec-sort-raw-list (cdr xs) (cons (xa-rec-sort-raw (car xs)) acc))))
+
+;; Sorted raw field entries of a parsed record.
+(def xa-rec-sort-raw-fields (fields acc)
+  (if (null fields)
+    (reverse acc)
+    (let* ((f (car fields))
+           (k (string-to-symbol (car f)))
+           (rt (xa-rec-sort-raw (nth 2 f))))
+      (xa-rec-sort-raw-fields (cdr fields) (cons (if (nth 1 f) (list k rt) (list k ':opt rt)) acc)))))
+
+;; Interface parameter list with record types in sorted spelling (`xa-rec-sort-raw`); markers kept verbatim.
+(def xa-rec-sort-raw-params (ps acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((null (pairp ps)) (xa-rev-prepend acc ps))
+    ((and (pairp (car ps)) (pairp (cdr (car ps))))
+     (xa-rec-sort-raw-params (cdr ps) (cons (cons (car (car ps)) (cons (xa-rec-sort-raw (nth 1 (car ps))) (cdr (cdr (car ps))))) acc)))
+    (t (xa-rec-sort-raw-params (cdr ps) (cons (car ps) acc)))))
+
+;; Feature marker metadata `(__xa_xif_feat "t15")` a unit whose interface uses records publishes (nil otherwise),
+;; so a linker that predates records rejects the unit instead of misreading its signatures.
+(def xa-rec-xif-feat-metas (xs)
+  (if (xa-rec-forms-use-p xs) (list (list '__xa_xif_feat "t15")) nil))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 6: refinement lowering of refined record fields
+;;; ---------------------------------------------------------------------------
+
+;; Collects the unit's record-valued aliases `(type Name (record ...))` (and plain aliases of them) into a table
+;; name -> record form, so the refinement desugar can read a parameter typed `Config` as its record.
+(def xa-rec-collect-aliases (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "type")
+               (xa-proper-list-p f) (equal (xa-list-len f) 3) (symbolp (nth 1 f))
+               (or (xa-rec-type-p (nth 2 f)) (and (symbolp (nth 2 f)) (not (null (nth 2 f))))))
+        (xa-rec-collect-aliases (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) (nth 2 f) acc))
+        (xa-rec-collect-aliases (cdr forms) acc)))))
+
+;; Record form a raw annotation denotes for refinement purposes: the form itself, or the target of a
+;; record-valued alias; nil otherwise.
+(def xa-rec-refine-target (rawt ratab)
+  (xa-rec-refine-target-loop rawt ratab 0))
+
+;; Follows plain alias chains (`(type Cfg2 Cfg1)`) up to 16 hops to the record form they name, else nil.
+(def xa-rec-refine-target-loop (x ratab n)
+  (cond
+    ((xa-rec-type-p x) x)
+    ((and (symbolp x) (not (null x)) (not (null ratab)) (< n 16))
+     (xa-rec-refine-target-loop (xa-sb-get-val (string-downcase (str x)) ratab) ratab (+ n 1)))
+    (t nil)))
+
+;; Conjoins the field predicates of a record over value expression `to`. Each field is read with the
+;; shadow-proof `__xa_b_map-get`; an optional field (or any field below an optional ancestor) only checks when
+;; its key is present (`(or (not (__xa_b_map-has ...)) pred)`), so an absent optional refined field never traps.
+(def xa-rec-refine-fields (fields to rtab tnames tpset ctx ratab depth acc)
+  (if (null fields)
+    acc
+    (let* ((f (car fields))
+           (qk (list 'quote (string-to-symbol (car f))))
+           (rd (list '__xa_b_map-get to qk))
+           (p (xa-rec-refine-one (nth 2 f) rd rtab tnames tpset ctx ratab depth))
+           (gp (cond
+                 ((null p) nil)
+                 ((nth 1 f) p)
+                 (t (list 'or (list '__xa_b_not (list '__xa_b_map-has to qk)) p)))))
+      (xa-rec-refine-fields (cdr fields) to rtab tnames tpset ctx ratab depth (xa-ref-conj acc gp)))))
+
+;; Predicate a field type contributes over `to`: a nested record recurses (bounded by the depth limit), any
+;; other type goes through the ordinary refinement split `xa-ref-type-pred`.
+(def xa-rec-refine-one (ftype to rtab tnames tpset ctx ratab depth)
+  (let ((rt (xa-rec-refine-target ftype ratab)))
+    (cond
+      ((not (null rt))
+       (let ((_d (xa-rec-chk-depth (+ depth 1))))
+         (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab (+ depth 1) nil)))
+      (t
+       (let ((r (xa-ref-type-pred ftype to rtab tnames tpset ctx)))
+         (if (null r) nil (cdr r)))))))
+
+;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+;; the base type is kept verbatim (alias expansion reduces refined field aliases to their base later).
+(def xa-rec-refine-pred (rawt to rtab tnames tpset ctx ratab)
+  (let ((rt (xa-rec-refine-target rawt ratab)))
+    (if (null rt)
+      nil
+      (let ((p (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab 1 nil)))
+        (if (null p) nil (cons rawt p))))))
