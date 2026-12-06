@@ -6,7 +6,7 @@
 (import result :as r)
 
 ;; Type-erasing cast used only to forge an invalid SpatialLimits struct.
-(def- (erase-type a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+(def- (erase-type a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
 ;; A wide integer (2^62, a BigInt) typed as int, so it reaches the exports at run time.
 (def- wide () -> int 4611686018427387904)

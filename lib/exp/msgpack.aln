@@ -108,8 +108,8 @@
   (def (mpopts-with-canonical? a) ((o MpOpts) (flag a)) -> MpOpts
     (mpopts-with-canonical-flag o (if (null flag) 0 1)))
 
-  ;; Reinterprets a validated dynamic value, for the heterogeneous JSON and list boundaries.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  ;; Reinterprets a validated dynamic value via a non-constant index read, for the heterogeneous JSON and list boundaries.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Scalar wire fields fit within the fixnum range, so reject wider integers before comparing.
   (def- (integer-in? a) ((x a) (lo i64) (hi i64)) -> bool

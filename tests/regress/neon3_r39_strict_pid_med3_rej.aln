@@ -1,0 +1,336 @@
+;; regress: modes=o1,noa64
+;; rev-1-r57 MED-3, `--strict-types` only (compiled via `./build/alien-compiler --strict-types`).
+;; Generic `(pid M)` protocol preservation must hold across `fn`, `tuple` (het/hom `vec`), `or`, `values`,
+;; constrained generics with `fn`, generic `struct`/`data` ctors & `-with-` updaters carrying `fn`/`tuple` fields,
+;; unannotated lambda bodies returning `(if t q p)`, and generic `(fn (a) a !pure)` closures instantiated on `(self)`
+;; (direct call, `funcall`, `apply`, contravariant HOF, `pmap`, container param). Conflicting protocols `(pid i64)` and
+;; `(pid str)` meeting through `(self)` via `tuple` or `fn` must also reject at the call.
+
+;; 97 laundering/conflict/refinement-erasure/apply programs compiled one per process; every one must reject under `--strict-types`.
+(def- med3-rej-srcs ()
+  (list
+    ;; 1. M01: fn return
+    "(def (call-both a) ((x a) (f (fn () a !pure))) -> a (f))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (call-both (self) (lambda () -> (pid i64) p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 2. M02: fn param+ret
+    "(def (apply-to a) ((x a) (f (fn (a) a !pure))) -> a (f x))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (apply-to (self) (lambda ((q (pid i64))) -> (pid i64) p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 3. M02b: unannotated lambda param whose body joins q with p
+    "(def (apply-to a) ((x a) (f (fn (a) a !pure))) -> a (f x))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (apply-to (self) (lambda (q) (if t q p))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 4. M03: tuple from het vec
+    "(def (from-tup a) ((x a) (t (tuple i64 a))) -> a (vec-ref t 1))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (from-tup (self) (vec 1 p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 5. M04: tuple from hom vec
+    "(def (snd-tup a) ((x a) (t (tuple a a))) -> a (vec-ref t 1))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (snd-tup (self) (vec p p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 6. M06: or union param
+    "(def (pick-or2 a) ((x a) (y (or a str))) -> a (if (stringp y) x y))\n(def bad ((p (pid i64))) -> i64 !actors (let ((u (if t p \"x\"))) (progn (send (pick-or2 (self) u) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 7. M06b: het list literal `(list (or a str))` after `(list (self) "x")`
+    "(def (pick-orl a) ((x (list (or a str))) (y (list (or a str)))) -> (list (or a str)) y)\n(def bad ((p (pid i64))) -> i64 !actors (let ((e (car (pick-orl (list (self) \"x\") (list p \"x\"))))) (if (pidp e) (progn (send e \"hi\") 0) 0)))\n(def main () -> i64 0)\n"
+    ;; 8. M11: constrained generic + fn
+    "(trait (Show a) (show ((x a)) -> str))\n(impl (Show i64) (def show ((x i64)) -> str (str x)))\n(def (tpickf (k Show) a) ((n k) (x a) (f (fn () a !pure))) -> a (f))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (tpickf 1 (self) (lambda () -> (pid i64) p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 9. M12/M40: generic closure instantiated on (self)
+    "(def (mk-id a) ((x a)) -> (fn (a) a !pure) (lambda ((y a)) -> a y))\n(def bad ((p (pid i64))) -> i64 !actors (let ((f (mk-id (self)))) (progn (send (f p) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 10. M12b: funcall on (mk-id (self))
+    "(def (mk-id a) ((x a)) -> (fn (a) a !pure) (lambda ((y a)) -> a y))\n(def bad ((p (pid i64))) -> i64 !actors (let ((f (mk-id (self)))) (progn (send (funcall f p) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 11. M12c: apply on (mk-id (self))
+    "(def (mk-id a) ((x a)) -> (fn (a) a !pure) (lambda ((y a)) -> a y))\n(def bad ((p (pid i64))) -> i64 !actors (let ((f (mk-id (self)))) (progn (send (apply f (list p)) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 12. M12d: contravariant HOF erasure via (ap-both f p) with f = (mk-id (self))
+    "(def (mk-id a) ((x a)) -> (fn (a) a !pure) (lambda ((y a)) -> a y))\n(def (ap-both a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (f x))\n(def bad ((p (pid i64))) -> i64 !actors (let ((f (mk-id (self)))) (progn (send (ap-both f p) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 13. M12e: pmap with (mk-id (self)) on (list p)
+    "(def (mk-id a) ((x a)) -> (fn (a) a !pure) (lambda ((y a)) -> a y))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (car (pmap (mk-id (self)) (list p))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 14. M12f: generic closure taking (list a) instantiated on (self)
+    "(def (mk-hd a) ((x a)) -> (fn ((list a)) a !pure) (lambda ((xs (list a))) -> a (if (pairp xs) (car xs) x)))\n(def bad ((p (pid i64))) -> i64 !actors (let ((f (mk-hd (self)))) (progn (send (f (list p)) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 15. M14: values in fn
+    "(def (pair-vals a) ((x a) (f (fn () (values i64 a) !pure))) -> a (bind (k v) (f) v))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (pair-vals (self) (lambda () -> (values i64 (pid i64)) (values 1 p))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 16. M20: (list (tuple i64 a))
+    "(def (from-ltup a) ((x a) (xs (list (tuple i64 a)))) -> a (if (pairp xs) (vec-ref (car xs) 1) x))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (from-ltup (self) (list (vec 1 p))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 17. M29: (fn () (? a) !pure)
+    "(def (call-opt a) ((x a) (f (fn () (? a) !pure))) -> a (let ((r (f))) (if (null r) x r)))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (call-opt (self) (lambda () -> (? (pid i64)) p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 18. M37: (list (fn () a !pure))
+    "(def (call-lfn a) ((x a) (fs (list (fn () a !pure)))) -> a (if (pairp fs) ((car fs)) x))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (call-lfn (self) (list (lambda () -> (pid i64) p))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 19. M30: generic struct ctor with fn field
+    "(struct (Wrap a) (seed a) (mk (fn () a !pure)))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send ((wrap-mk (make-wrap (self) (lambda () -> (pid i64) p)))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 20. M31: generic struct ctor with tuple field
+    "(struct (PairT a) (seed a) (tup (tuple i64 a)))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (vec-ref (pairt-tup (make-pairt (self) (vec 1 p))) 1) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 21. M32: generic ADT ctor with fn field
+    "(data (BoxF a) (BF (seed a) (mk (fn () a !pure))))\n(def bad ((p (pid i64))) -> i64 !actors (match (BF (self) (lambda () -> (pid i64) p)) ((BF s f) (progn (send (f) \"hi\") 0))))\n(def main () -> i64 0)\n"
+    ;; 22. M34b: generic struct -with- updater with fn field
+    "(struct (Wrap a) (seed a) (mk (fn () a !pure)))\n(def bad ((p (pid i64))) -> i64 !actors (let* ((s (self)) (w0 (make-wrap s (lambda () s))) (w1 (wrap-with-mk w0 (lambda () -> (pid i64) p)))) (progn (send ((wrap-mk w1)) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 23. M35: generic struct -with- updater with tuple field
+    "(struct (PairT a) (seed a) (tup (tuple i64 a)))\n(def bad ((p (pid i64))) -> i64 !actors (let* ((w0 (make-pairt (self) (vec 1 (self)))) (w1 (pairt-with-tup w0 (vec 1 p)))) (progn (send (vec-ref (pairt-tup w1) 1) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 24. M38: conflicting protocols (pid i64) and (pid str) via tuple
+    "(def (from-tup2 a) ((x a) (t1 (tuple i64 a)) (t2 (tuple i64 a))) -> a (vec-ref t2 1))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (from-tup2 (self) (vec 1 p) (vec 1 q)) 5) 0))\n(def main () -> i64 0)\n"
+    ;; 25. M39: conflicting protocols (pid i64) and (pid str) via fn
+    "(def (call-two a) ((x a) (f (fn () a !pure)) (g (fn () a !pure))) -> a (g))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (call-two (self) (lambda () -> (pid i64) p) (lambda () -> (pid str) q)) 5) 0))\n(def main () -> i64 0)\n"
+    ;; 26. M38b: conflicting protocols (pid i64) and (pid str) in one (tuple a a)
+    "(def (snd-tup a) ((x a) (t (tuple a a))) -> a (vec-ref t 1))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (snd-tup (self) (vec p q)) 5) 0))\n(def main () -> i64 0)\n"
+    ;; 27. M06c: branch joining (pid i64) with str keeps closed union under --strict-types (no narrowing to bare pid)
+    "(def bad ((p (pid i64)) (c bool)) -> i64 !actors (let ((u (if c p \"x\"))) (if (pidp u) (progn (send u \"hi\") 0) 0)))\n(def main () -> i64 0)\n"
+    ;; 28. LOW-1: apply of generic pick over literal (list nil (self) p) keeps (pid i64)
+    "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (apply pick (list nil (self) p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 29. LOW-1: apply of generic idg over (list p) keeps (pid i64)
+    "(def (idg a) ((x a)) -> a x)\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (apply idg (list p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 30. LOW-1: apply of generic two over (list (self) p) keeps (list (pid i64))
+    "(def (two a) ((x a) (y a)) -> (list a) (list x y))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (car (apply two (list (self) p))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 31. LOW-1: apply of let-bound generic idg keeps (pid i64)
+    "(def (idg a) ((x a)) -> a x)\n(def bad ((p (pid i64))) -> i64 !actors (let ((g idg)) (progn (send (apply g (list p)) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 32. LOW-1: constant-index vec-ref on heterogeneous (vec 1 p) keeps (pid i64)
+    "(def bad ((p (pid i64))) -> i64 !actors (let ((tv (vec 1 p))) (progn (send (vec-ref tv 1) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 33. LOW-1: constant-index at on heterogeneous (vec 1 p) keeps (pid i64)
+    "(def bad ((p (pid i64))) -> i64 !actors (let ((tv (vec 1 p))) (progn (send (at tv 1) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 34. LOW-1: constant-index vec-ref on heterogeneous (vec 1 "s") returns str, rejected by fx+
+    "(def bad () -> i64 (fx+ 1 (vec-ref (vec 1 \"s\") 1)))\n(def main () -> i64 0)\n"
+    ;; 35. S1: direct send on rigid type variable x : a
+    "(def (sneak a) ((x a)) -> i64 !actors (progn (send x \"hi\") 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak p))\n(def main () -> i64 0)\n"
+    ;; 36. S2: send on het-vec boxed rigid type variable (vec-ref (vec 0 x) 1)
+    "(def (sneak a) ((x a)) -> i64 !actors (let ((y (vec-ref (vec 0 x) 1))) (progn (send y \"hi\") 0)))\n(def bad ((p (pid i64))) -> i64 !actors (sneak p))\n(def main () -> i64 0)\n"
+    ;; 37. S3: pidp guard on het-vec boxed rigid type variable stays closed against send
+    "(def (sneak a) ((x a)) -> i64 !actors (let ((y (vec-ref (vec 0 x) 1))) (if (pidp y) (progn (send y \"hi\") 0) 0)))\n(def bad ((p (pid i64))) -> i64 !actors (sneak p))\n(def main () -> i64 0)\n"
+    ;; 38. S4: pidp guard on rigid type variable stays closed against send
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pidp x) (progn (send x \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak p))\n(def main () -> i64 0)\n"
+    ;; 39. S5: pairp-narrowed rigid type variable cannot upcast to typed-pid list (list (pid str))
+    "(def (sneak a) ((x a)) -> (list (pid str)) (if (pairp x) x (error \"no\")))\n(def bad ((p (pid i64))) -> i64 !actors (let ((xs (sneak (list p)))) (progn (send (car xs) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 40. S6: pairp-narrowed rigid type variable cannot upcast to effect-claiming (list (Router !pure))
+    "(struct (Router !e) (h (fn (i64) i64 !e)))\n(def (sneak a) ((x a)) -> (list (Router !pure)) (if (pairp x) x (error \"no\")))\n(def main () -> i64 0)\n"
+    ;; 41. S7: stringp-narrowed rigid type variable cannot forge a via (same x "evil")
+    "(def (same b) ((p b) (q b)) -> b q)\n(def (forge a) ((x a)) -> a (if (stringp x) (same x \"evil\") x))\n(def main () -> i64 0)\n"
+    ;; 42. X01/L01: pairp + car send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (progn (send (car x) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p)))\n(def main () -> i64 0)\n"
+    ;; 43. X02/Y07/M01: vecp + vec-ref send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (vecp x) (progn (send (vec-ref x 0) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (vec p)))\n(def main () -> i64 0)\n"
+    ;; 44. X03/L04: mapp + get send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (mapp x) (progn (send (get x \"k\") \"hi\") 0) 0))\n(def bad ((m (map str (pid i64)))) -> i64 !actors (sneak m))\n(def main () -> i64 0)\n"
+    ;; 45. X04/L02: futurep + force send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (futurep x) (progn (send (force x) \"hi\") 0) 0))\n(def bad ((f (future (pid i64)))) -> i64 !actors (sneak f))\n(def main () -> i64 0)\n"
+    ;; 46. X05/L03: functionp + direct call send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (functionp x) (progn (send (x) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (lambda () -> (pid i64) p)))\n(def main () -> i64 0)\n"
+    ;; 47. X06: functionp + funcall send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (functionp x) (progn (send (funcall x) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (lambda () -> (pid i64) p)))\n(def main () -> i64 0)\n"
+    ;; 48. X10: functionp + generic call0 send erasure
+    "(def (call0 b) ((g (fn () b))) -> b (funcall g))\n(def (sneak a) ((x a)) -> i64 !actors (if (functionp x) (progn (send (call0 x) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (lambda () -> (pid i64) p)))\n(def main () -> i64 0)\n"
+    ;; 49. X11/L05: pairp + generic hd send erasure
+    "(def (hd b) ((xs (list b))) -> b (car xs))\n(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (progn (send (hd x) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p)))\n(def main () -> i64 0)\n"
+    ;; 50. X12: pairp + apply hd send erasure
+    "(def (hd b) ((xs (list b))) -> b (car xs))\n(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (progn (send (apply hd (list x)) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p)))\n(def main () -> i64 0)\n"
+    ;; 51. X14: pairp + or-join with typed pid send erasure
+    "(def (sneak a) ((x a) (q (pid str)) (c bool)) -> i64 !actors (if (pairp x) (let ((y (if c (car x) q))) (progn (send y \"hi\") 0)) 0))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (sneak (list p) q t))\n(def main () -> i64 0)\n"
+    ;; 52. X15: pairp + car (cdr x) send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (progn (send (car (cdr x)) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p p)))\n(def main () -> i64 0)\n"
+    ;; 53. X16: pairp + at send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (progn (send (at x 0) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p)))\n(def main () -> i64 0)\n"
+    ;; 54. X17: vecp + at send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (vecp x) (progn (send (at x 0) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (vec p)))\n(def main () -> i64 0)\n"
+    ;; 55. X18: pvecp + pvec-ref send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pvecp x) (progn (send (pvec-ref x 0) \"hi\") 0) 0))\n(def bad ((v (pvec (pid i64)))) -> i64 !actors (sneak v))\n(def main () -> i64 0)\n"
+    ;; 56. X22/L06: pairp cannot forge (list Pt)
+    "(struct Pt (x i64))\n(def sum-pts ((ps (list Pt))) -> i64 (Pt-x (car ps)))\n(def (sneak a) ((x a)) -> i64 (if (pairp x) (sum-pts x) 0))\n(def main () -> i64 (sneak (list 1 2)))\n"
+    ;; 57. X29/L07: functionp cannot forge (fn () i64)
+    "(def (forge a) ((x a)) -> (fn () i64) (if (functionp x) x (lambda () -> i64 0)))\n(def main () -> i64 0)\n"
+    ;; 58. X33: futurep + generic fut-id + force send erasure
+    "(def (fut-id b) ((f (future b))) -> (future b) f)\n(def (sneak a) ((x a)) -> i64 !actors (if (futurep x) (progn (send (force (fut-id x)) \"hi\") 0) 0))\n(def bad ((f (future (pid i64)))) -> i64 !actors (sneak f))\n(def main () -> i64 0)\n"
+    ;; 59. X37: nested pairp car send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (if (pairp (car x)) (progn (send (car (car x)) \"hi\") 0) 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list (list p))))\n(def main () -> i64 0)\n"
+    ;; 60. X38: pairp closure capture send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (let ((k (lambda () (car x)))) (progn (send (funcall k) \"hi\") 0)) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p)))\n(def main () -> i64 0)\n"
+    ;; 61. X39: functionp + pmap send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (functionp x) (progn (send (car (pmap x (list 1))) \"hi\") 0) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (lambda ((n i64)) -> (pid i64) p)))\n(def main () -> i64 0)\n"
+    ;; 62. X40: mapp + put + get send erasure
+    "(def (sneak a) ((x a) (q (pid str))) -> i64 !actors (if (mapp x) (progn (send (get (put x \"k\" q) \"z\") \"hi\") 0) 0))\n(def bad ((m (map str (pid i64))) (q (pid str))) -> i64 !actors (sneak m q))\n(def main () -> i64 0)\n"
+    ;; 63. Y05: (not (pairp x)) else-branch car send erasure
+    "(def (sneak a) ((x a)) -> i64 !actors (if (not (pairp x)) 0 (progn (send (car x) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 64. Y06/M02: apply hd mismatch on unrefined rigid tp
+    "(def (hd b) ((xs (list b))) -> b (car xs))\n(def (sneak a) ((x a)) -> i64 !actors (progn (send (apply hd (list x)) \"hi\") 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p)))\n(def main () -> i64 0)\n"
+    ;; 65. Y10: pairp cannot forge (list i64)
+    "(def- total ((xs (list i64))) -> i64 (if (pairp xs) (fx+ (car xs) (total (cdr xs))) 0))\n(def (sneak a) ((x a)) -> i64 (if (pairp x) (total x) 0))\n(def main () -> i64 (sneak (list \"a\")))\n"
+    ;; 66. C01: het-vec box universal coerce rejected
+    "(def (coerce a b) ((x a)) -> b (vec-ref (vec 0 x) 1))\n(def- tostr ((p (pid i64))) -> (pid str) (coerce p))\n(def main () -> i64 0)\n"
+    ;; 67. E01: branch join of rigid tp with (self) stays closed
+    "(def (sneak a) ((x a) (c bool)) -> i64 !actors (let ((y (if c x (self)))) (progn (send y \"hi\") 0)))\n(def main () -> i64 0)\n"
+    ;; 68. E02: branch join of extracted opaque element with i64 stays closed even after pidp
+    "(def (sneak a) ((x a) (c bool)) -> i64 !actors (if (pairp x) (let ((y (if c (car x) 1))) (if (pidp y) (progn (send y \"hi\") 0) 0)) 0))\n(def main () -> i64 0)\n"
+    ;; 69. E07/E08: pairp + reverse / append stays opaque
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (progn (send (car (append (reverse x) nil)) \"hi\") 0) 0))\n(def main () -> i64 0)\n"
+    ;; 70. E13: pairp + apply spread list stays opaque
+    "(def (id b) ((v b)) -> b v)\n(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (progn (send (apply id x) \"hi\") 0) 0))\n(def main () -> i64 0)\n"
+    ;; 71. E15: functionp + apply stays opaque
+    "(def (sneak a) ((x a)) -> i64 !actors (if (functionp x) (progn (send (apply x (list)) \"hi\") 0) 0))\n(def main () -> i64 0)\n"
+    ;; 72. E17: vecp + vec-set + vec-ref stays opaque
+    "(def (sneak a) ((x a)) -> i64 !actors (if (vecp x) (progn (send (vec-ref (vec-set x 0 1) 0) \"hi\") 0) 0))\n(def main () -> i64 0)\n"
+    ;; 73. E29: struct predicate carrying (pid i64) never narrows rigid tp
+    "(struct Holder (h (pid i64)))\n(def (sneak a) ((x a)) -> i64 !actors (if (holder-p x) (progn (send (holder-h x) 1) 0) 0))\n(def main () -> i64 0)\n"
+    ;; 74. E30: generic struct predicate never narrows rigid tp
+    "(struct (GenBox x) (v x))\n(def (sneak a) ((x a)) -> i64 !actors (if (genbox-p x) (progn (send (genbox-v x) \"hi\") 0) 0))\n(def main () -> i64 0)\n"
+    ;; 75. E35: vecp joined with (vec i64) rejects vec-ref
+    "(def (sneak a) ((x a) (c bool)) -> i64 !actors (if (vecp x) (let ((y (if c x (vec 1)))) (progn (send (vec-ref y 0) \"hi\") 0)) 0))\n(def main () -> i64 0)\n"
+    ;; 76. r46 MED-1 F01: user tparam a#0 never collides with derived pairp/car opaque <a#0>
+    "(def (sneak a a#0) ((x a) (y a#0)) -> a#0 (if (pairp x) (car x) y))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (sneak (list p) q) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 77. r46 MED-1 F02: user tparam |a#e| never collides with derived pairp/at opaque <a#e>
+    "(def (sneak a |a#e|) ((x a) (y |a#e|)) -> |a#e| (if (pairp x) (at x 0) y))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (sneak (list p) q) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 78. r46 MED-1 F03: user tparam a#v never collides with derived mapp/get opaque <a#v>
+    "(def (sneak a a#v) ((x a) (y a#v)) -> a#v (if (mapp x) (get x \"k\") y))\n(def bad ((m (map str (pid i64))) (q (pid str))) -> i64 !actors (progn (send (sneak m q) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 79. r46 MED-1 F04: user tparam a#r never collides with derived functionp call opaque <a#r>
+    "(def (sneak a a#r) ((x a) (y a#r)) -> a#r (if (functionp x) (x) y))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (sneak (lambda () -> (pid i64) p) q) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 80. r46 MED-1 F05L: user tparam |#ap:2| never collides with apply opaque <#ap:2>
+    "(def (hd b) ((xs (list b))) -> b (car xs))\n(def (sneak a |#ap:2|) ((x a) (y |#ap:2|)) -> |#ap:2| (if (null y) (apply hd (list x)) y))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (sneak (list p) q) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 81. r46 MED-1 MOD01: module-exported generic hash tparam collision
+    "(module m (export sneak) (def (sneak a a#0) ((x a) (y a#0)) -> a#0 (if (pairp x) (car x) y)))\n(import m :as mm)\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (mm/sneak (list p) q) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 82. r46 MED-1 MOD02: module trait-constrained generic hash tparam collision
+    "(module m (export Shw sneak) (trait (Shw a) (shw ((x a)) -> str)) (impl (Shw i64) (def shw ((x i64)) -> str (str x))) (def (sneak (k Shw) a a#e) ((n k) (x a) (y a#e)) -> a#e (if (pairp x) (at x 0) y)))\n(import m :as mm)\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (mm/sneak 1 (list p) q) \"hi\") 0))\n(def main () -> i64 0)\n"
+    ;; 83. r46 MED-1 MOD03: contravariant callback collision with a#0
+    "(def (sneak a a#0) ((x a) (k (fn (a#0) i64 !actors))) -> i64 !actors (if (pairp x) (k (car x)) 0))\n(def bad ((p (pid i64))) -> i64 !actors (sneak (list p) (lambda ((q (pid str))) -> i64 (progn (send q \"hi\") 0))))\n(def main () -> i64 0)\n"
+    ;; 84. r46 MED-2 A01: apply rigid arg into (list (pid i64)) param
+    "(def- send-all ((ps (list (pid i64)))) -> i64 !actors (if (pairp ps) (progn (send (car ps) 42) 0) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply send-all (list x)))\n(def main () -> i64 0)\n"
+    ;; 85. r46 MED-2 A02: apply rigid spread tail into (pid i64) param
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply send1 x))\n(def main () -> i64 0)\n"
+    ;; 86. r46 MED-2 A04: apply derived pairp/car into (pid i64) param
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (apply send1 (list (car x))) 0))\n(def main () -> i64 0)\n"
+    ;; 87. r46 MED-2 A05: apply #ap opaque into (pid i64) param
+    "(def (hd b) ((xs (list b))) -> b (car xs))\n(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply send1 (list (apply hd (list x)))))\n(def main () -> i64 0)\n"
+    ;; 88. r46 MED-2 A06: apply vecp elem into (pid i64) param
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (vecp x) (apply send1 (list (vec-ref x 0))) 0))\n(def main () -> i64 0)\n"
+    ;; 89. r46 MED-2 A07: apply mapp/get into (pid i64) param
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (mapp x) (apply send1 (list (get x \"k\"))) 0))\n(def main () -> i64 0)\n"
+    ;; 90. r46 MED-2 A09: apply pairp-refined x into (list (pid i64)) param
+    "(def- send-all ((ps (list (pid i64)))) -> i64 !actors (if (pairp ps) (progn (send (car ps) 42) 0) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (apply send-all (list x)) 0))\n(def main () -> i64 0)\n"
+    ;; 91. r46 MED-2 P08: apply typed lambda with derived elem
+    "(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (apply (lambda ((p (pid i64))) -> i64 (progn (send p 42) 0)) (list (car x))) 0))\n(def main () -> i64 0)\n"
+    ;; 92. r46 MED-2 P11: apply with prefix arg + derived elem
+    "(def- send2 ((n i64) (p (pid i64))) -> i64 !actors (progn (send p n) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (apply send2 1 (list (car x))) 0))\n(def main () -> i64 0)\n"
+    ;; 93. r46 MED-2 P12: apply with typed pid + derived elem in literal list
+    "(def- send2 ((q (pid i64)) (p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a) (r (pid i64))) -> i64 !actors (if (pairp x) (apply send2 (list r (car x))) 0))\n(def main () -> i64 0)\n"
+    ;; 94. r46 MED-2 Q03: apply with typed pid + rigid elem in literal list
+    "(def- send2 ((q (pid i64)) (p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a) (r (pid i64))) -> i64 !actors (apply send2 (list r x)))\n(def main () -> i64 0)\n"
+    ;; 95. r46 MED-2 S1: apply with let-bound het (list r x) into typed-pid params
+    "(def- send2 ((q (pid i64)) (p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a) (r (pid i64))) -> i64 !actors (let ((xs (list r x))) (apply send2 xs)))\n(def main () -> i64 0)\n"
+    ;; 96. r46 MED-2 S2: apply generic first2 over let-bound het (list p 1) stays opaque
+    "(def (first2 b c) ((x b) (y c)) -> b x)\n(def- bad ((p (pid i64))) -> (pid str) (let ((xs (list p 1))) (apply first2 xs)))\n(def main () -> i64 0)\n"
+    ;; 97. r46 MED-2 S3: apply generic first2 over let-bound het (list p x) stays opaque
+    "(def (first2 b c) ((x b) (y c)) -> b x)\n(def (sneak a) ((x a) (p (pid i64))) -> (pid str) (let ((xs (list p x))) (apply first2 xs)))\n(def main () -> i64 0)\n"
+    ;; 98. r48 MED-1 NB01: apply rigid into generic struct with (pid m) field
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply use (list x)))\n(def main () -> i64 0)\n"
+    ;; 99. r48 MED-1 NB02: apply pairp/car opaque into generic struct with (pid m) field
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (pairp x) (apply use (list (car x))) 0))\n(def main () -> i64 0)\n"
+    ;; 100. r48 MED-1 NB03: apply rigid into generic data with (pid m) field
+    "(data (Ref m) (RR (h (pid m))))\n(def- use ((r (Ref i64))) -> i64 !actors (match r ((RR h) (progn (send h 42) 0))))\n(def (sneak a) ((x a)) -> i64 !actors (apply use (list x)))\n(def main () -> i64 0)\n"
+    ;; 101. r48 MED-1 NB04: apply rigid into generic struct with (list (pid m)) field
+    "(struct (Reg m) (hs (list (pid m))))\n(def- use ((r (Reg i64))) -> i64 !actors (let ((hs (reg-hs r))) (if (pairp hs) (progn (send (car hs) 42) 0) 0)))\n(def (sneak a) ((x a)) -> i64 !actors (apply use (list x)))\n(def main () -> i64 0)\n"
+    ;; 102. r48 MED-1 NB06: apply rigid spread tail into generic struct
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply use x))\n(def main () -> i64 0)\n"
+    ;; 103. r48 MED-1 NB07: apply let-bound het list into generic struct param (no generics)
+    "(struct (Box m) (h (pid m)))\n(def- use2 ((n i64) (b (Box i64))) -> i64 !actors (progn (send (box-h b) n) 0))\n(def- go ((q (pid str))) -> i64 !actors (let ((xs (list 42 (make-box q)))) (apply use2 xs)))\n(def main () -> i64 0)\n"
+    ;; 104. r48 MED-1 NB08: apply rigid into (list (Box i64))
+    "(struct (Box m) (h (pid m)))\n(def- use-all ((bs (list (Box i64)))) -> i64 !actors (if (pairp bs) (progn (send (box-h (car bs)) 42) 0) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply use-all (list x)))\n(def main () -> i64 0)\n"
+    ;; 105. r48 MED-1 NB09: apply generic conv binds tt := (Box i64) then unknown het tail
+    "(struct (Box m) (h (pid m)))\n(def (conv tt) ((proto tt) (v tt)) -> tt v)\n(def (sneak a) ((x a) (b0 (Box i64))) -> i64 !actors (let ((xs (list x 1))) (progn (send (box-h (apply conv b0 xs)) 42) 0)))\n(def main () -> i64 0)\n"
+    ;; 106. r48 MED-1 NB12: apply rigid into nested generic struct (Box2 m)
+    "(struct (Box m) (h (pid m)))\n(struct (Box2 m) (inner (Box m)))\n(def- use ((b (Box2 i64))) -> i64 !actors (progn (send (box-h (box2-inner b)) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply use (list x)))\n(def main () -> i64 0)\n"
+    ;; 107. r48 MED-1 NB13: apply vecp elem into generic struct
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (vecp x) (apply use (list (vec-ref x 0))) 0))\n(def main () -> i64 0)\n"
+    ;; 108. r48 MED-1 NB14: apply mapp/get into generic struct
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (mapp x) (apply use (list (get x \"k\"))) 0))\n(def main () -> i64 0)\n"
+    ;; 109. r48 MED-1 NB15: apply futurep/force into generic struct
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (futurep x) (apply use (list (force x))) 0))\n(def main () -> i64 0)\n"
+    ;; 110. r48 MED-1 NB16: apply functionp zero-arg result into generic struct
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (if (functionp x) (apply use (list (x))) 0))\n(def main () -> i64 0)\n"
+    ;; 111. r48 MED-1 NB17: apply concrete (Box str) into (Box i64) param
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def- go ((q (pid str))) -> i64 !actors (apply use (list (make-box q))))\n(def main () -> i64 0)\n"
+    ;; 112. r48 MED-1 NH05: apply effect-polymorphic callback over let-bound het list
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (call-with tt !e) ((v tt) (k (fn (tt) i64 !e))) -> i64 !e (k v))\n(def (sneak a) ((x a)) -> i64 (!actors !dyn) (let ((args (list x send1))) (apply call-with args)))\n(def main () -> i64 0)\n"
+    ;; 113. r48 MED-1 NH05-wrapfn: apply struct-wrapped effect-poly callback over let-bound het list
+    "(struct (WrapFn tt !e) (k (fn (tt) i64 !e)))\n(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (call-w tt !e) ((v tt) (w (WrapFn tt !e))) -> i64 (!e !dyn) (let ((k (wrapfn-k w))) (k v)))\n(def (sneak a) ((x a)) -> i64 (!actors !dyn) (let ((args (list x (make-wrapfn send1)))) (apply call-w args)))\n(def main () -> i64 0)\n"
+    ;; 114. r48 MED-1 non-generic data with (pid i64) field
+    "(data FixedRef (FR (h (pid i64))))\n(def- use ((r FixedRef)) -> i64 !actors (match r ((FR h) (progn (send h 42) 0))))\n(def (sneak a) ((x a)) -> i64 !actors (apply use (list x)))\n(def main () -> i64 0)\n"
+    ;; 115. r48 MED-1 non-generic struct with (pid i64) field
+    "(struct FixedBox (h (pid i64)))\n(def- use ((b FixedBox)) -> i64 !actors (progn (send (fixedbox-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply use (list x)))\n(def main () -> i64 0)\n"
+    ;; 116. r48 MED-1 recursive struct with (pid m) field (cycle-safe)
+    "(struct (PidNode m) (h (pid m)) (next (? (PidNode m))))\n(def- use ((n (PidNode i64))) -> i64 !actors (progn (send (pidnode-h n) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (apply use (list x)))\n(def main () -> i64 0)\n"
+    ;; 117. r48 MED-2 NF01: direct call of functionp-refined rigid with argument (!dyn)
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (progn (f y) 0) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 118. r48 MED-2 NF03: apply of functionp-refined rigid with argument (!dyn)
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (progn (apply f (list y)) 0) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 119. r48 MED-2 NF04: funcall of functionp-refined rigid with argument (!dyn)
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (progn (funcall f y) 0) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 120. r48 MED-2 NF05: pure direct call of functionp-refined rigid with argument
+    "(def- wrap ((p (pid i64))) -> (list (pid i64)) (list p))\n(def (sneak a b) ((f a) (y b)) -> i64 (if (functionp f) (progn (f y) 0) 0))\n(def- go ((q (pid str))) -> i64 (sneak wrap q))\n(def main () -> i64 0)\n"
+    ;; 121. r48 MED-2 MS01: pure def- struct param called via functionp-refined rigid with argument
+    "(struct Pt (x i64) (y i64))\n(def- gy ((p Pt)) -> i64 (Pt-y p))\n(def (sneak a b) ((f a) (y b)) -> i64 (if (functionp f) (progn (f y) 1) 0))\n(def main () -> i64 (sneak gy 7))\n"
+    ;; 122. r48 MED-2 apply of functionp-refined rigid with non-empty rigid spread tail
+    "(def (sneak a b) ((f a) (xs b)) -> i64 (if (functionp f) (progn (apply f xs) 0) 0))\n(def main () -> i64 0)\n"
+    ;; 123. r48 MED-2 untyped callable from recv called with typed (pid str) argument
+    "(def- go ((q (pid str))) -> i64 (!actors !dyn) (let ((f (recv))) (progn (funcall f q) 0)))\n(def main () -> i64 0)\n"
+    ;; 124. r50 MED-1 S11: first-class apply inside funcall rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (progn (funcall apply f (list y)) 0) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 125. r50 MED-1 S12: first-class funcall inside apply rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (progn (apply funcall (list f y)) 0) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 126. r50 MED-1 S13: first-class funcall inside funcall rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (progn (funcall funcall f y) 0) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 127. r50 MED-1 I01: let-bound funcall value rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (let ((g funcall)) (progn (g f y) 0)) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 128. r50 MED-1 I02: let-bound apply value rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (let ((g apply)) (progn (g f (list y)) 0)))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 129. r50 LOW-2 F04: boxed struct predicate does not narrow rigid parameter under --strict-types
+    "(struct St (s str))\n(def- uses ((p St)) -> i64 !io (progn (print (cat \"S \" (st-s p))) 0))\n(def (sneak a) ((x a)) -> i64 !io (if (st-p x) (uses x) 0))\n(def main () -> i64 !io (sneak (vec '__struct_st 1234)))\n"
+    ;; 130. r52 HIGH-1 e1: cons onto (list (self)) keeps typed pid protocol under --strict-types
+    "(def go ((p (pid i64))) -> i64 !actors (let ((xs (cons p (list (self))))) (progn (send (car xs) \"str\") 0)))\n(def main () -> i64 0)\n"
+    ;; 131. r52 LOW-1 S01: spawn of functionp-refined rigid with argument rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (if (functionp f) (progn (spawn f (list y)) 0) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 132. r52 LOW-1 S02: spawn of unrefined rigid callable rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a b) ((f a) (y b)) -> i64 (!actors !dyn) (progn (spawn f (list y)) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (sneak send1 q))\n(def main () -> i64 0)\n"
+    ;; 133. r52 LOW-1 S03: spawn known fn with wrong typed pid arg rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def- go ((q (pid str))) -> i64 !actors (progn (spawn send1 (list q)) 0))\n(def main () -> i64 0)\n"
+    ;; 134. r52 LOW-1 S04: spawn known fn with rigid arg rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (progn (spawn send1 (list x)) 0))\n(def- go ((q (pid str))) -> i64 !actors (sneak q))\n(def main () -> i64 0)\n"
+    ;; 135. r52 LOW-1 S05: spawn Box-param fn with rigid arg rejected under --strict-types
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def (sneak a) ((x a)) -> i64 !actors (progn (spawn use (list x)) 0))\n(def- go ((q (pid str))) -> i64 !actors (sneak (make-box q)))\n(def main () -> i64 0)\n"
+    ;; 136. r52 LOW-1 S06: spawn Box-param fn with concrete mismatch rejected under --strict-types
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def- go ((q (pid str))) -> i64 !actors (progn (spawn use (list (make-box q))) 0))\n(def main () -> i64 0)\n"
+    ;; 137. r52 LOW-1 S21: spawn lambda with typed pid param mismatch rejected under --strict-types
+    "(def- go ((q (pid str))) -> i64 !actors (progn (spawn (lambda ((p (pid i64))) -> i64 (progn (send p 42) 0)) (list q)) 0))\n(def main () -> i64 0)\n"
+    ;; 138. r52 LOW-1 S22: spawn with let-bound typed pid arg list rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def- go ((q (pid str))) -> i64 !actors (let ((args (list q))) (progn (spawn send1 args) 0)))\n(def main () -> i64 0)\n"
+    ;; 139. r52 LOW-1 first-class spawn rejected under --strict-types
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def- go ((q (pid str))) -> i64 (!actors !dyn) (let ((g spawn)) (progn (g send1 (list q)) 0)))\n(def main () -> i64 0)\n"
+    ;; 140. r54 LOW-1 SP01: spawn generic callee taking rigid type param a with rigid arg b
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch a b) ((f (fn (a) i64 !actors)) (y b)) -> i64 !actors (progn (spawn f (list y)) 0))\n(def- go ((q (pid str))) -> i64 !actors (launch send1 q))\n(def main () -> i64 0)\n"
+    ;; 141. r54 LOW-1 AP01: apply generic callee taking rigid type param a with rigid arg b
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch a b) ((f (fn (a) i64 !actors)) (y b)) -> i64 !actors (apply f (list y)))\n(def- go ((q (pid str))) -> i64 !actors (launch send1 q))\n(def main () -> i64 0)\n"
+    ;; 142. r54 LOW-1 SP30: spawn generic callee taking rigid type param a with (list b)
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch3 a b) ((f (fn (a) i64 !actors)) (ys (list b))) -> i64 !actors (progn (spawn f ys) 0))\n(def- go ((q (pid str))) -> i64 !actors (launch3 send1 (list q)))\n(def main () -> i64 0)\n"
+    ;; 143. r54 LOW-1 AP30: apply generic callee taking rigid type param a with (list b)
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch3 a b) ((f (fn (a) i64 !actors)) (ys (list b))) -> i64 !actors (apply f ys))\n(def- go ((q (pid str))) -> i64 !actors (launch3 send1 (list q)))\n(def main () -> i64 0)\n"
+    ;; 144. r54 LOW-1 PF01: apply generic callee taking rigid type param a with prefix rigid arg b and nil tail
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch a b) ((f (fn (a) i64 !actors)) (y b)) -> i64 !actors (apply f y nil))\n(def- go ((q (pid str))) -> i64 !actors (launch send1 q))\n(def main () -> i64 0)\n"
+    ;; 145. r54 LOW-1 TP01: apply generic callee taking rigid type param a with unrefined rigid spread tail b
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch a b) ((f (fn (a) i64 !actors)) (ys b)) -> i64 !actors (apply f ys))\n(def- go ((q (pid str))) -> i64 !actors (launch send1 (list q)))\n(def main () -> i64 0)\n"
+    ;; 146. r54 LOW-1 TP02: spawn generic callee taking rigid type param a with unrefined rigid spread tail b
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch a b) ((f (fn (a) i64 !actors)) (ys b)) -> i64 !actors (progn (spawn f ys) 0))\n(def- go ((q (pid str))) -> i64 !actors (launch send1 (list q)))\n(def main () -> i64 0)\n"))
+
+;; Extract `Type error in <fn>: ` message body or `ok` when compilation succeeds.
+(def- med3-verdict (out)
+  (let ((i (string-find out "Type error in " 0)))
+    (if (fx< i 0)
+      (if (fx< (string-find out "rror" 0) 0) "ok" "other-error")
+      (let* ((c (string-find out ": " i))
+             (nl (string-find out "\n" i)))
+        (sub out (fx+ c 2) (if (fx< nl 0) (len out) nl))))))
+
+;; Compile one program under `--strict-types`, returning its diagnostic or `ok`.
+(def- med3-run (src p b) (!fs !exec)
+  (let* ((_w (write-file p src))
+         (r (sys-exec (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                            "--aln-file-arg" p "--out-elf" b)
+                      ""))
+         (_u (sys-unlink p))
+         (_v (if (fx= (car r) 0) (sys-unlink b) nil)))
+    (if (fx= (car r) 0)
+      "ok"
+      (med3-verdict (cat (cadr r) (nth 2 r))))))
+
+;; Compile every program in order with unique temp files.
+(def- med3-loop (srcs i ts acc) (!fs !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let ((base (cat "/tmp/alien_neon3_r39_med3_rej_" ts "_" (str i))))
+      (med3-loop (cdr srcs) (fx+ i 1) ts
+        (cons (med3-run (car srcs) (cat base ".aln") (cat base ".bin")) acc)))))
+
+;; Collect strict verdicts for all 146 MED-3, LOW-1, r44/r46/r48/r50/r52/r54 MED-1/MED-2/HIGH-1/LOW-1/LOW-2, and rigid-tp rejection shapes.
+(def main () (!io !fs !exec)
+  (med3-loop (med3-rej-srcs) 0 (str (sys-time-ns)) nil))

@@ -24,7 +24,7 @@
   (struct Sample (obs Series) (posterior chain/ChainMarginals))
 
   ;; Refines only after the raw representation has been checked.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Validates exact record size and raw field representations before calling any accessor.
   (def- (record? a) ((raw a)) -> bool

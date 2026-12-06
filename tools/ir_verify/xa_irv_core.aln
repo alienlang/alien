@@ -422,25 +422,27 @@
 (def (xav-set-eq-p k) ((a (map k bool)) (b (map k bool))) -> bool
   (equal a b))
 
-;; Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
-;; or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
-;; spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
+;; Encode a live rslots tag (`nil`, `'fx`, `'nfx`, `'nfx-nil`, `'uninit`, `t`, `'clob`, `'adr`) into a 3-bit code
+;; `0..7`, or `-1` for any other tag (such as legacy `'alloc`, which routes to the overflow HAMT map losslessly).
+;; `'clob` (code 6) marks a frame spill of a call-clobbered dead register (top of the join lattice); `'adr` (code 7)
+;; marks an R2-03 address spill right below `'clob`.
 (def- xav-rs-enc (v) -> i64
   (cond
     ((null v) 0)
     ((eq v 'fx) 1)
     ((eq v 'nfx) 2)
-    ((eq v 'uninit) 3)
-    ((eq v t) 4)
-    ((eq v 'alloc) 5)
+    ((eq v 'nfx-nil) 3)
+    ((eq v 'uninit) 4)
+    ((eq v t) 5)
     ((eq v 'clob) 6)
+    ((eq v 'adr) 7)
     (t -1)))
 
-;; Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
+;; Decode a 3-bit rslots code `0..7` back to its symbolic/boolean tag.
 (def- xav-rs-dec ((c i64))
-  (case c (0 nil) (1 'fx) (2 'nfx) (3 'uninit) (5 'alloc) (6 'clob) (else t)))
+  (case c (0 nil) (1 'fx) (2 'nfx) (3 'nfx-nil) (4 'uninit) (6 'clob) (7 'adr) (else t)))
 
-;; Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
+;; Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..7`).
 (def- xav-rs-set-lane ((w i64) (slot i64) (c i64)) -> i64
   (let ((sh (fx* slot 3)))
     (fxor (fxand w (fxxor (fxshl 7 sh) -1)) (fxshl c sh))))
@@ -528,11 +530,11 @@
 (def- xav-rs-merge-code ((ca i64) (cb i64)) -> i64
   (cond
     ((or (fx= ca 6) (fx= cb 6)) 6)
+    ((or (fx= ca 7) (fx= cb 7)) 7)
+    ((or (fx= ca 5) (fx= cb 5)) 5)
     ((or (fx= ca 4) (fx= cb 4)) 4)
-    ((and (fx= ca 5) (fx= cb 5)) 5)
-    ((or (fx= ca 5) (fx= cb 5)) 4)
-    ((or (fx= ca 3) (fx= cb 3)) 3)
     ((or (fx= ca 2) (fx= cb 2)) 2)
+    ((or (fx= ca 3) (fx= cb 3)) 3)
     ((and (fx= ca 1) (fx= cb 1)) 1)
     (t 0)))
 
@@ -548,16 +550,18 @@
             (wa1 (if (fx= cm ca) wa (fxor (fxand wa (fxxor (fxshl 7 sh) -1)) (fxshl cm sh)))))
        (xav-rs-merge-word wa1 wb (fxshr diff 3) (fx+ sh 3))))))
 
-;; Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
-;; both paths agree.
+;; Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates `'adr`, which dominates plain raw taint;
+;; an allocation pointer survives only when both paths agree.
 (def xav-rslots-merge-val (va vb)
   (cond
     ((or (eq va 'clob) (eq vb 'clob)) 'clob)
+    ((or (eq va 'adr) (eq vb 'adr)) 'adr)
     ((or (eq va t) (eq vb t)) t)
     ((and (eq va 'alloc) (eq vb 'alloc)) 'alloc)
     ((or (eq va 'alloc) (eq vb 'alloc)) t)
     ((or (eq va 'uninit) (eq vb 'uninit)) 'uninit)
     ((or (eq va 'nfx) (eq vb 'nfx)) 'nfx)
+    ((or (eq va 'nfx-nil) (eq vb 'nfx-nil)) 'nfx-nil)
     ((and (eq va 'fx) (eq vb 'fx)) 'fx)
     (t nil)))
 
@@ -611,7 +615,22 @@
             (fx= (car (cdr a)) (car (cdr b)))
             (xav-rslots-ov-eq-p (cdr (cdr a)) (cdr (cdr b)))))))
 
-;; Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames.
+;; Fold overflow keys `ks` into `acc` using full `(xav-rs-get a k)` / `(xav-rs-get b k)` so mixed packed+overflow slots stay canonical.
+(def- xav-rslots-merge-ov-keys ((ks xai-int-list) (a xai-rslots-map) (b xai-rslots-map) (acc xai-rslots-map)) -> xai-rslots-map
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (v (xav-rslots-merge-val (xav-rs-get a k) (xav-rs-get b k))))
+      (xav-rslots-merge-ov-keys (cdr ks) a b (xav-rs-put acc k v)))))
+
+;; True when any overflow key in `ks` falls in the 38-slot packed range (`-312..-16`, 8-aligned; only synthetic legacy `'alloc` slots).
+(def- xav-rs-ov-has-packed-p ((ks xai-int-list)) -> bool
+  (cond
+    ((null ks) nil)
+    ((let ((k (car ks))) (and (fx<= k -16) (fx>= k -312) (fx= (fxand k 7) 0))) t)
+    (t (xav-rs-ov-has-packed-p (cdr ks)))))
+
+;; Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames and shared-HAMT fast paths.
 (def xav-rslots-merge ((a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
   (cond
     ((eq a b) a)
@@ -625,20 +644,35 @@
             (w1b (if (numberp b) 0 (car (cdr b))))
             (ovb (if (numberp b) (map) (cdr (cdr b))))
             (nw0 (if (fx= w0a w0b) w0a (xav-rs-merge-word w0a w0b (fxxor w0a w0b) 0)))
-            (nw1 (if (fx= w1a w1b) w1a (xav-rs-merge-word w1a w1b (fxxor w1a w1b) 0)))
-            (nov (xav-rslots-ov-merge ova ovb)))
+            (nw1 (if (fx= w1a w1b) w1a (xav-rs-merge-word w1a w1b (fxxor w1a w1b) 0))))
        (cond
-         ((and (fx= nw1 0) (fx= (map-len nov) 0)) nw0)
-         ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a) (eq nov ova)) a)
-         (t (cons nw0 (cons nw1 nov))))))))
+         ((or (eq ova ovb) (and (fx= (map-len ova) 0) (fx= (map-len ovb) 0)))
+          (cond
+            ((and (fx= nw1 0) (fx= (map-len ova) 0)) nw0)
+            ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a)) a)
+            (t (cons nw0 (cons nw1 ova)))))
+         (t
+          (let* ((ka (if (fx= (map-len ova) 0) nil (map-keys ova)))
+                 (kb (if (fx= (map-len ovb) 0) nil (map-keys ovb))))
+            (if (or (xav-rs-ov-has-packed-p ka) (xav-rs-ov-has-packed-p kb))
+              (let* ((base (if (fx= nw1 0) nw0 (cons nw0 (cons nw1 (map)))))
+                     (r1 (if (null ka) base (xav-rslots-merge-ov-keys ka a b base)))
+                     (r2 (if (null kb) r1 (xav-rslots-merge-ov-keys kb a b r1))))
+                (if (xav-rslots-eq-p a r2) a r2))
+              (let* ((nov0 (if (null ka) ova (xav-rslots-merge-left ka ova ovb)))
+                     (nov (if (null kb) nov0 (xav-rslots-merge-right kb ova nov0 ovb))))
+                (cond
+                  ((and (fx= nw1 0) (fx= (map-len nov) 0)) nw0)
+                  ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a) (eq nov ova)) a)
+                  (t (cons nw0 (cons nw1 nov)))))))))))))
 
-;; True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
+;; True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`5/6/7`) below `hi` or `'uninit` (`4`) below `lo`.
 (def xav-rs-word-bad-p ((w i64) (slot i64) (rem i64) (lo i64) (hi i64)) -> bool
   (cond
     ((or (fx= w 0) (fx<= rem 0) (fx>= slot hi)) nil)
     (t
      (let ((c (fxand w 7)))
-       (if (or (fx>= c 4) (and (fx= c 3) (fx< slot lo)))
+       (if (or (fx>= c 5) (and (fx= c 4) (fx< slot lo)))
          t
          (xav-rs-word-bad-p (fxshr w 3) (fx+ slot 1) (fx- rem 1) lo hi))))))
 
@@ -1313,15 +1347,31 @@
        (and (stringp tgt) (or (equal tgt "rt_call_clo") (xav-rt-variadic-name-p tgt)))))
     (t nil)))
 
-;; Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and `need-ubnd`
-;; directly without intermediate `bstarts`, `l2i`, `i2b`, or `(map-keys l2i)` sorting.
+;; True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
+;; (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+(def- xav-inst-needs-ptr60-p ((ins list) (op i64)) -> bool
+  (case op
+    ((17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 171) t)
+    (31 (and (pairp (cdr ins)) (not (equal (xav-i1 ins) 4)) (pairp (cdr (cdr ins)))
+             (let ((imm (xav-i2 ins))) (not (and (numberp imm) (>= imm 0) (<= imm 7))))))
+    (70 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (equal (xav-i2 ins) 0)))
+    (71 (and (pairp (cdr ins))
+             (let ((off (xav-i1 ins)))
+               (and (numberp off)
+                    (or (and (fx< off 232) (fx> (fx+ off 8) 216))
+                        (and (fx< off 336) (fx> (fx+ off 8) 328)))))))
+    (else nil)))
+
+;; Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
+;; packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
 (def xav-index-fn-loop ((insts list) (idx i64) (cur-start i64) (nb i64) (prev-term bool)
-                        (bacc list) (l2b xai-str-int-map) (llist list) (need-ubnd bool)) -> list
+                        (bacc list) (l2b xai-str-int-map) (llist list) (nf-bits i64)) -> list
   (if (null insts)
     (let* ((has-tail (fx< cur-start idx))
            (bacc2 (if has-tail (cons (cons cur-start idx) bacc) bacc))
            (nb2 (if has-tail (fx+ nb 1) nb)))
-      (list idx (apply vec (reverse bacc2)) nb2 l2b (reverse llist) need-ubnd))
+      (list idx (apply vec (reverse bacc2)) nb2 l2b (reverse llist)
+            (not (fx= (fxand nf-bits 1) 0)) (not (fx= (fxand nf-bits 2) 0))))
     (let* ((ins (car insts))
            (op (car ins))
            (is-lbl (and (fx= op 0) (pairp (cdr ins))))
@@ -1332,13 +1382,14 @@
            (l2b1 (if is-lbl (put l2b (xav-lbl-key (xav-i1 ins)) nb1) l2b))
            (llist1 (if is-lbl (cons (xav-i1 ins) llist) llist))
            (term-p (xav-is-term-inst-p ins))
-           (nu1 (or need-ubnd (xav-inst-needs-ubnd-p ins op))))
-      (xav-index-fn-loop (cdr insts) (fx+ idx 1) cs1 nb1 term-p bacc1 l2b1 llist1 nu1))))
+           (nf1 (if (and (fx= (fxand nf-bits 1) 0) (xav-inst-needs-ubnd-p ins op)) (fxor nf-bits 1) nf-bits))
+           (nf2 (if (and (fx= (fxand nf1 2) 0) (xav-inst-needs-ptr60-p ins op)) (fxor nf1 2) nf1)))
+      (xav-index-fn-loop (cdr insts) (fx+ idx 1) cs1 nb1 term-p bacc1 l2b1 llist1 nf2))))
 
-;; Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, and `need-ubnd` in one pass.
+;; Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
 (def xav-index-fn ((insts list)) -> list
-  (let ((res (xav-index-fn-loop insts 0 0 0 nil nil (map) nil nil)))
-    (list (nth 0 res) (apply vec insts) (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res) (nth 5 res))))
+  (let ((res (xav-index-fn-loop insts 0 0 0 nil nil (map) nil 0)))
+    (list (nth 0 res) (apply vec insts) (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res) (nth 5 res) (nth 6 res))))
 
 ;; Check if jmp-r at last-idx is a case jump-table dispatch:
 ;; Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)

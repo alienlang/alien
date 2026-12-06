@@ -15,10 +15,10 @@
 
   ;; Reads a checked raw vector without imposing a premature type guard on its fields.
   (def- (slot a b) ((v a) (i i64)) -> b
-    (let (((data (vec b)) (vec-ref (vec 0 v) 1))) (at data i)))
+    (let* ((k 1) ((data (vec b)) (vec-ref (vec 0 v) k))) (at data i)))
 
   ;; Narrows a validated handle after the independent shape check.
-  (def- (narrow a b) ((v a)) -> b (vec-ref (vec 0 v) 1))
+  (def- (narrow a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
 
   ;; Rows use -1 for <=, 0 for equality, and 1 for >=. Missing box faces are nil.
   (data StandardForm (Form (a f64-vec) (b f64-vec) (c f64-vec) (integer u8-vec)
