@@ -355,9 +355,10 @@ A long-lived owner, such as an actor that owns a database root, can avoid a roun
 | `lease-renew` | Extend the TTL of an active, unrevoked lease without dropping the MVCC pin or re-monitoring readers. One round trip. |
 | `lease-advance` | Move the pinned `snap-tx` forward (never backward) and refresh the TTL in one round trip. |
 | `lease-advance-async` | Fire-and-forget watermark advance that returns the updated `DbReadCap` at once. The older snapshot stays pinned until the authority processes the message in mailbox order; calls from non-owners are ignored. |
+| `lease-refresh` | Owner fence refresh in one authority turn and one round trip: advance the lease in place, or replace a revoked, expired or helper-pinned lease with a fresh one after dropping the owner from its readers. An error leaves the old cap untouched, including a request the authority reaches after the caller stopped waiting. |
 | `lease-cap-valid-local-p` | Zero-hop local check: true when the snapshot is at or after the cap's `snap-tx` and `now-ms + margin-ms` is within the deadline. |
 
-`lease-cap-valid-local-p` is sound **only** inside the monitored lease owner's own actor loop, with a fresh monotonic `now-ms` sample and a nonnegative margin; anywhere else, call `lease-check-read`. The [W6 benchmark](../bench/web/bench_w6_db.aln) shows the full pattern (local check per read, `lease-advance` near the deadline, `lease-advance-async` every 64 commits), and the [lease fast-path suite](../tests/web/data_perf_test.aln) checks the safety invariants.
+`lease-cap-valid-local-p` is sound **only** inside the monitored lease owner's own actor loop, with a fresh monotonic `now-ms` sample and a nonnegative margin; anywhere else, call `lease-check-read`. The [W6 benchmark](../bench/web/bench_w6_db.aln) shows the full pattern (local check per read, `lease-refresh` near the deadline, `lease-advance-async` every 64 commits), and the [lease fast-path suite](../tests/web/data_perf_test.aln) checks the safety invariants.
 
 Save as `snapshot.aln` to see an in-process read at a previous commit. This example needs no actor lease because the store is local and immutable. Compile with `--acr` because the module also imports the actor and lease machinery.
 
