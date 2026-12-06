@@ -706,7 +706,11 @@ def xa_air_m4b_nonjit_stubs_ir(rt_names):
         if (xa_sb_has_p("rt_w2s_jit_cli_cleanup", rt_names) is None)
         else a2
     )
-    return reverse(xa_air_m4b_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), rt_names, a3))
+    base = reverse(xa_air_m4b_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), rt_names, a3))
+    if al_truthy(xa_rt_aead_needed_p(rt_names)):
+        return xa_append_fast(base, xa_rt_aead_x64_ir())
+    else:
+        return base
 
 # Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
 def xa_air_m4b_jit_err_i64_stubs(i, acc):
@@ -715,31 +719,34 @@ def xa_air_m4b_jit_err_i64_stubs(i, acc):
     else:
         return xa_air_m4b_jit_err_i64_stubs((i + 1), xa_asm(acc, label(("rt_err_i64_r" + str(i))), jmp("rt_err_not_num")))
 
-# Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
+# Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b.
 def xa_air_m4b_jit_compat_ir():
-    return reverse(
-        xa_air_m4b_jit_err_i64_stubs(0, xa_asm(
-            None,
-            label("rt_bytes_notstr"),
-            jmp("rt_err_not_str"),
-            label("rt_f64_xmm0_to_int"),
-            movq_rx(1, 0),
-            shr_ri(1, 52),
-            and_ri(1, 2047),
-            cmp_ri(1, 2047),
-            jcc("e", "rt_err_type"),
-            cvttsd2si_rx(7, 0),
-            mov_ri(1, 1),
-            shl_ri(1, 63),
-            cmp_rr(7, 1),
-            jcc("ne", "rt_i64_to_val"),
-            movq_rx(1, 0),
-            mov_ri(2, 50144),
-            shl_ri(2, 48),
-            cmp_rr(1, 2),
-            jcc("ne", "rt_err_type"),
-            jmp("rt_i64_to_val")
-        ))
+    return xa_append_fast(
+        reverse(
+            xa_air_m4b_jit_err_i64_stubs(0, xa_asm(
+                None,
+                label("rt_bytes_notstr"),
+                jmp("rt_err_not_str"),
+                label("rt_f64_xmm0_to_int"),
+                movq_rx(1, 0),
+                shr_ri(1, 52),
+                and_ri(1, 2047),
+                cmp_ri(1, 2047),
+                jcc("e", "rt_err_type"),
+                cvttsd2si_rx(7, 0),
+                mov_ri(1, 1),
+                shl_ri(1, 63),
+                cmp_rr(7, 1),
+                jcc("ne", "rt_i64_to_val"),
+                movq_rx(1, 0),
+                mov_ri(2, 50144),
+                shl_ri(2, 48),
+                cmp_rr(1, 2),
+                jcc("ne", "rt_err_type"),
+                jmp("rt_i64_to_val")
+            ))
+        ),
+        xa_rt_aead_x64_ir()
     )
 
 # Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.

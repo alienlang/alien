@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 120 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_standalone_jit_alts/0, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
+-export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_standalone_jit_alts/0, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
 %% Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 xa_air_rt_variadic_rt_p(Nm) ->
@@ -123,40 +123,59 @@ xa_air_rt_add_tramp_lbls(M) ->
     _Th10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", nil, 1], _Th9),
     _Th11 = xa_sb_put("xa_init_program", ["xa_init_program", nil, 0], _Th10),
     _Th12 = xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11),
-    xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", nil, 3], _Th12).
+    _Th13 = xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", nil, 3], _Th12),
+    _Th14 = xa_sb_put("rt_aead_hw_probe", ["rt_aead_hw_probe", nil, 1], _Th13),
+    _Th15 = xa_sb_put("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", nil, 1], _Th14),
+    _Th16 = xa_sb_put("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", nil, 1], _Th15),
+    xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", nil, 1], _Th16).
 
-%% Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+%% True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+xa_air_rt_target_x64_sysv_p(Target) ->
+    case is_list(Target) of
+        true ->
+            case al_truthy(string_eq_at(Target, 0, "x86-64")) of
+                true ->
+                    (not al_truthy(xa_air_rt_target_windows_p(Target)));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
 xa_air_rt_full_merged_forms_for(Target) ->
     case al_truthy(xa_air_rt_target_windows_p(Target)) of
-        true ->
-            DataList = [
-                xa_air_rt_core_data(),
-                xa_air_rt_w1n_data(),
-                xa_air_rt_w1d_data(),
-                xa_air_rt_w1s_data(),
-                xa_air_rt_w1f_data(),
-                xa_air_rt_w1u_data(),
-                xa_air_rt_w2s_data(),
-                xa_air_rt_w2p_data(),
-                xa_air_rt_pal_data(),
-                xa_air_rt_pal_win_data()
-            ],
-            RoutineLists = [
-                xa_air_rt_core_routines(),
-                xa_air_rt_w1n_routines(),
-                xa_air_rt_w1d_routines(),
-                xa_air_rt_w1s_routines(),
-                xa_air_rt_w1f_routines(),
-                xa_air_rt_w1u_routines(),
-                xa_air_rt_w2s_routines(),
-                xa_air_rt_w2p_routines(),
-                xa_air_rt_pal_routines(),
-                xa_air_rt_pal_win_routines()
-            ],
-            Dlist = xa_air_rt_flatten_data(DataList, nil),
-            Routines = xa_air_rt_merge_routine_groups(RoutineLists, nil),
-            xa_append_fast(Dlist, Routines);
-        false -> xa_air_rt_full_merged_forms()
+        true -> DataList = [
+            xa_air_rt_core_data(),
+            xa_air_rt_w1n_data(),
+            xa_air_rt_w1d_data(),
+            xa_air_rt_w1s_data(),
+            xa_air_rt_w1f_data(),
+            xa_air_rt_w1u_data(),
+            xa_air_rt_w2s_data(),
+            xa_air_rt_w2p_data(),
+            xa_air_rt_pal_data(),
+            xa_air_rt_pal_win_data()
+        ],
+        RoutineLists = [
+            xa_air_rt_core_routines(),
+            xa_air_rt_w1n_routines(),
+            xa_air_rt_w1d_routines(),
+            xa_air_rt_w1d_aead_nonx64_stubs(),
+            xa_air_rt_w1s_routines(),
+            xa_air_rt_w1f_routines(),
+            xa_air_rt_w1u_routines(),
+            xa_air_rt_w2s_routines(),
+            xa_air_rt_w2p_routines(),
+            xa_air_rt_pal_routines(),
+            xa_air_rt_pal_win_routines()
+        ],
+        Dlist = xa_air_rt_flatten_data(DataList, nil),
+        Routines = xa_air_rt_merge_routine_groups(RoutineLists, nil),
+        xa_append_fast(Dlist, Routines);
+        false -> case (not al_truthy(xa_air_rt_target_x64_sysv_p(Target))) of
+            true -> xa_append_fast(xa_air_rt_full_merged_forms(), xa_air_rt_w1d_aead_nonx64_stubs());
+            false -> xa_air_rt_full_merged_forms()
+        end
     end.
 
 %% Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -602,6 +621,11 @@ xa_air_rt_bclo_table() ->
             ["bytes_xxh32", 4],
             ["bytes_xxh64", 4],
             ["bytes_xxh64_low", 4],
+            ["bytes_aes128_ecb_block", 2],
+            ["bytes_aes128_gcm_seal", 4],
+            ["bytes_aes128_gcm_open", 4],
+            ["bytes_chacha20_poly1305_seal", 4],
+            ["bytes_chacha20_poly1305_open", 4],
             ["strbuf_push_f64", 2],
             ["strbuf_push_f32", 2]
         ],
@@ -1626,13 +1650,16 @@ xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP) ->
     end,
     al_cons(xa_air_mk_mod("xa_rt_full", al_nth(0, Raw), Fns, ["privileged"]), al_nth(3, Raw)).
 
-%% Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
-%% lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
-xa_air_rt_full_raw_and_lbl_map() ->
-    Forms = xa_air_rt_full_merged_forms(),
+%% Split the target's complete runtime without lowering it, including its platform-specific stubs.
+xa_air_rt_full_raw_and_lbl_map_for(Target) ->
+    Forms = xa_air_rt_full_merged_forms_for(Target),
     Sigs = xa_air_rt_scan_mod_sigs(Forms, xa_air_rt_default_sigs()),
     Dr = xa_air_rt_split_mod_items(Forms, nil, nil),
     [al_car(Dr), al_cdr(Dr), Sigs, xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(Forms, #{}))].
+
+%% Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
+xa_air_rt_full_raw_and_lbl_map() ->
+    xa_air_rt_full_raw_and_lbl_map_for("x86-64").
 
 %% Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
 xa_air_rt_rform_names_map(Rforms, M) ->
@@ -2070,6 +2097,10 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_sb_longjmp",
         "rt_sha256_blocks_shani",
         "rt_crc32c_hw",
+        "rt_aead_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_chacha20_avx2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2401,21 +2432,7 @@ xa_air_rt_m4b_selftest() ->
         false -> al_cons(("a64 full verify failed: " ++ al_str(al_nth(1, Va64))), E0)
     end,
     Lmap = xa_air_rt_full_fn_lbl_map(),
-    LoweredLmap = begin
-        _Th1 = xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(MX64), #{}),
-        _Th2 = xa_sb_put("rt_gc_entry", ["rt_gc_entry", nil, 0], _Th1),
-        _Th3 = xa_sb_put("rt_call_clo", ["rt_call_clo", nil, 3], _Th2),
-        _Th4 = xa_sb_put("rt_call_clo_vec", ["rt_call_clo_vec", nil, 2], _Th3),
-        _Th5 = xa_sb_put("rt_b_xa_try", ["rt_b_xa_try", nil, 1], _Th4),
-        _Th6 = xa_sb_put("rt_unwind_return", ["rt_unwind_return", nil, 1], _Th5),
-        _Th7 = xa_sb_put("rt_clone_thread", ["rt_clone_thread", nil, 4], _Th6),
-        _Th8 = xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", nil, 7], _Th7),
-        _Th9 = xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", nil, 1], _Th8),
-        _Th10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", nil, 1], _Th9),
-        _Th11 = xa_sb_put("xa_init_program", ["xa_init_program", nil, 0], _Th10),
-        _Th12 = xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11),
-        xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", nil, 3], _Th12)
-    end,
+    LoweredLmap = xa_air_rt_add_tramp_lbls(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(MX64), #{})),
     E2 = case ((Lmap =:= LoweredLmap) andalso
         (al_cdr(xa_sb_get("rt_b_sha256", Lmap)) =:= ["rt_b_sha256", nil, 1]) andalso
         (al_cdr(xa_sb_get("rt_b_hmac_sha256", Lmap)) =:= ["rt_b_hmac_sha256", nil, 2]) andalso
@@ -2426,7 +2443,11 @@ xa_air_rt_m4b_selftest() ->
         (al_cdr(xa_sb_get("rt_jit_invoke_tramp", Lmap)) =:= ["rt_jit_invoke_tramp", nil, 7]) andalso
         (al_cdr(xa_sb_get("rt_call_clo_vec", Lmap)) =:= ["rt_call_clo_vec", nil, 2]) andalso
         (al_cdr(xa_sb_get("rt_lib_run_init_on_tc", Lmap)) =:= ["rt_lib_run_init_on_tc", nil, 1]) andalso
-        (al_cdr(xa_sb_get("xa_init_program", Lmap)) =:= ["xa_init_program", nil, 0])) of
+        (al_cdr(xa_sb_get("xa_init_program", Lmap)) =:= ["xa_init_program", nil, 0]) andalso
+        (al_cdr(xa_sb_get("rt_aead_hw_probe", Lmap)) =:= ["rt_aead_hw_probe", nil, 1]) andalso
+        (al_cdr(xa_sb_get("rt_aead_aes128_ecb_hw", Lmap)) =:= ["rt_aead_aes128_ecb_hw", nil, 1]) andalso
+        (al_cdr(xa_sb_get("rt_aead_aes128_gcm_hw", Lmap)) =:= ["rt_aead_aes128_gcm_hw", nil, 1]) andalso
+        (al_cdr(xa_sb_get("rt_aead_chacha20_avx2", Lmap)) =:= ["rt_aead_chacha20_avx2", nil, 1])) of
         true -> E1;
         false -> al_cons("full fn-lbl-map check failed", E1)
     end,

@@ -685,7 +685,12 @@ func xaAirRtParseRoutineHdr(form any) any {
 
 // Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 func xaAirRtNogcExtP(fnm any) any {
-	return (alEqual(fnm, "rt_sha256_blocks_shani") || alEqual(fnm, "rt_crc32c_hw"))
+	return (alEqual(fnm, "rt_sha256_blocks_shani") ||
+		alEqual(fnm, "rt_crc32c_hw") ||
+		alEqual(fnm, "rt_aead_hw_probe") ||
+		alEqual(fnm, "rt_aead_aes128_ecb_hw") ||
+		alEqual(fnm, "rt_aead_aes128_gcm_hw") ||
+		alEqual(fnm, "rt_aead_chacha20_avx2"))
 }
 
 // Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
@@ -701,12 +706,16 @@ func xaAirRtDefaultSigs() any {
 	m_9 := xaSbPut("rt_sb_longjmp", nil, m_8)
 	m_10 := xaSbPut("rt_sha256_blocks_shani", nil, m_9)
 	m_11 := xaSbPut("rt_crc32c_hw", []any{"i64"}, m_10)
-	m_12 := xaSbPut("rt_b_xa_try", []any{"val"}, m_11)
-	m_13 := xaSbPut("rt_unwind_return", nil, m_12)
-	m_14 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_13)
-	m_15 := xaSbPut("rt_restore_heap_regs", nil, m_14)
-	m_16 := xaSbPut("xa_init_program", nil, m_15)
-	return m_16
+	m_12 := xaSbPut("rt_aead_hw_probe", []any{"i64"}, m_11)
+	m_13 := xaSbPut("rt_aead_aes128_ecb_hw", []any{"i64"}, m_12)
+	m_14 := xaSbPut("rt_aead_aes128_gcm_hw", []any{"i64"}, m_13)
+	m_15 := xaSbPut("rt_aead_chacha20_avx2", []any{"i64"}, m_14)
+	m_16 := xaSbPut("rt_b_xa_try", []any{"val"}, m_15)
+	m_17 := xaSbPut("rt_unwind_return", nil, m_16)
+	m_18 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_17)
+	m_19 := xaSbPut("rt_restore_heap_regs", nil, m_18)
+	m_20 := xaSbPut("xa_init_program", nil, m_19)
+	return m_20
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1785,7 +1794,18 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 		rets := func() any { if (h == nil) { return nil }; return alTail(h) }()
 		rty := func() any { if pairp(rets) { return alHead(rets) }; return func() any { panic(alCat("xa-air-rt: void/unknown call in expr: ", fnm)) }() }()
 		ops := xaAirRtCollectOps(vals, nil)
-		return xaAirRtEmit1("cr_", rty, "call", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
+		if alTruthy(xaAirRtNogcExtP(fnm)) {
+			return xaAirRtEmit1Attrs(
+				"cr_",
+				rty,
+				"call.rt",
+				alCons([]any{alSym("imm-sym"), fnm}, ops),
+				[]any{[]any{"nogc", true}, []any{"eff", 3}},
+				st,
+			)
+		} else {
+			return xaAirRtEmit1("cr_", rty, "call", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
+		}
 	} else if alEqual(kind, alSym("call-clo-expr")) {
 		ops := xaAirRtCollectOps(vals, nil)
 		return xaAirRtEmit1("cc_", "val", "call.clo", ops, st)

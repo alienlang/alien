@@ -698,7 +698,7 @@
 ;; of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 (def- xa-be-a64-elf-rt-plan (uses-jit-p refs roots bclo-refs)
   (if uses-jit-p
-    (xa-air-rt-full-raw-and-lbl-map)
+    (xa-air-rt-full-raw-and-lbl-map-for "aarch64")
     (let* ((extra-roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t))
            (raw (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs extra-roots 'compact nil))
            (names (xa-air-rt-rform-names-map (nth 1 raw) (map)))

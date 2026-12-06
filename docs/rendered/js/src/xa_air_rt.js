@@ -612,7 +612,19 @@ function xaAirRtParseRoutineHdr(form) {
 
 /** Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only). */
 function xaAirRtNogcExtP(fnm) {
-  return (al_equal(fnm, "rt_sha256_blocks_shani") || al_equal(fnm, "rt_crc32c_hw"));
+  return (
+    al_equal(fnm, "rt_sha256_blocks_shani") ||
+    (
+      al_equal(fnm, "rt_crc32c_hw") ||
+      (
+        al_equal(fnm, "rt_aead_hw_probe") ||
+        (
+          al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
+          (al_equal(fnm, "rt_aead_aes128_gcm_hw") || al_equal(fnm, "rt_aead_chacha20_avx2"))
+        )
+      )
+    )
+  );
 }
 
 /** Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries. */
@@ -628,12 +640,16 @@ function xaAirRtDefaultSigs() {
   const m_9 = xaSbPut("rt_sb_longjmp", null, m_8);
   const m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9);
   const m_11 = xaSbPut("rt_crc32c_hw", ["i64"], m_10);
-  const m_12 = xaSbPut("rt_b_xa_try", ["val"], m_11);
-  const m_13 = xaSbPut("rt_unwind_return", null, m_12);
-  const m_14 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_13);
-  const m_15 = xaSbPut("rt_restore_heap_regs", null, m_14);
-  const m_16 = xaSbPut("xa_init_program", null, m_15);
-  return m_16;
+  const m_12 = xaSbPut("rt_aead_hw_probe", ["i64"], m_11);
+  const m_13 = xaSbPut("rt_aead_aes128_ecb_hw", ["i64"], m_12);
+  const m_14 = xaSbPut("rt_aead_aes128_gcm_hw", ["i64"], m_13);
+  const m_15 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_14);
+  const m_16 = xaSbPut("rt_b_xa_try", ["val"], m_15);
+  const m_17 = xaSbPut("rt_unwind_return", null, m_16);
+  const m_18 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_17);
+  const m_19 = xaSbPut("rt_restore_heap_regs", null, m_18);
+  const m_20 = xaSbPut("xa_init_program", null, m_19);
+  return m_20;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
@@ -1583,7 +1599,11 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
         : (() => { throw new Error(("xa-air-rt: void/unknown call in expr: " + fnm)); })()
     );
     const ops = xaAirRtCollectOps(vals, null);
-    return xaAirRtEmit1("cr_", rty, "call", cons([sym("imm-sym"), fnm], ops), st);
+    if (al_truthy(xaAirRtNogcExtP(fnm))) {
+      return xaAirRtEmit1Attrs("cr_", rty, "call.rt", cons([sym("imm-sym"), fnm], ops), [["nogc", true], ["eff", 3n]], st);
+    } else {
+      return xaAirRtEmit1("cr_", rty, "call", cons([sym("imm-sym"), fnm], ops), st);
+    }
   } else if (al_equal(kind, sym("call-clo-expr"))) {
     const ops = xaAirRtCollectOps(vals, null);
     return xaAirRtEmit1("cc_", "val", "call.clo", ops, st);

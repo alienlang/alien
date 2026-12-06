@@ -11,8 +11,9 @@
     tlsclientcfg-key-kind TLSHello TLSHandshake tls-header tls-write-record tls-seq-ok tls-seq-next
     tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-read-record tls-strip-inner
     tls-dummy-ccs tls-hs-type-ok tls-chunk-end tls-abort tls-alpn-csv-ok tls-alpn-csv tls-alpn-wire
-    tls-alpn-parse tls-alpn-select tls-build-client-hello tls-build-server-hello tls-ext-at tls-id-offered
-    i64-member tls-parse-client-hello tls-key-scheme tls-hrr-random tls-build-hrr tls-parse-server-hello
+    tls-alpn-parse tls-alpn-select tls-build-client-hello tls-build-server-hello tls-build-server-hello-psk
+    tls-ext-at tls-id-offered i64-member tls-parse-client-hello tls-ch-psk-info tls-key-scheme tls-hrr-random
+    tls-build-hrr tls-parse-server-hello tls-parse-server-hello-psk
     be-words tls-negotiation-self-check tls-cert-msg-self-check tls-build-ee tls-build-cert
     tls-build-cert-request tls-build-finished tls-client-cfg tls-opt-ms tls-client-suites tls-server-suite
     tls-client-identity tls-cv-context tls-ee-alpn tls-parse-cert-request tls-finished-ok tls-opt-flag
@@ -23,6 +24,7 @@
   (import acr_net)
   (import acr_tls_crypto)
   (import acr_tls_asn1)
+  (import acr_tls_psk)
 
   ;; ============================================================
   ;; 1. TLS 1.3 records, handshake messages and ALPN
@@ -222,16 +224,21 @@
                          (bytes-u16-be (len exts)) exts)))
       (cat (bytes-byte 1) (bytes-u24-be (len ch-body)) ch-body)))
 
-  ;; Build ServerHello selecting cipher.
-  (def tls-build-server-hello ((random str) (pub-key str) (session-id str) (cipher i64)) -> str
+  ;; Build ServerHello selecting cipher and optional pre_shared_key index (psk-idx < 0 omits extension 41).
+  (def tls-build-server-hello-psk ((random str) (pub-key str) (session-id str) (cipher i64) (psk-idx i64)) -> str
     (let* ((ext-ver (cat (bytes-u16-be 43) (bytes-u16-be 2) (bytes-byte 3) (bytes-byte 4)))
            (ext-ks (cat (bytes-u16-be 51) (bytes-u16-be 36) (bytes-u16-be 29) (bytes-u16-be 32) pub-key))
-           (exts (cat ext-ver ext-ks))
+           (ext-psk (if (fx< psk-idx 0) "" (cat (bytes-u16-be 41) (bytes-u16-be 2) (bytes-u16-be psk-idx))))
+           (exts (cat ext-ver ext-ks ext-psk))
            (sh-body (cat (bytes-byte 3) (bytes-byte 3)
                          random (bytes-byte (len session-id)) session-id
                          (bytes-u16-be cipher) (bytes-byte 0)
                          (bytes-u16-be (len exts)) exts)))
       (cat (bytes-byte 2) (bytes-u24-be (len sh-body)) sh-body)))
+
+  ;; Build ServerHello selecting cipher (full handshake without pre_shared_key).
+  (def tls-build-server-hello ((random str) (pub-key str) (session-id str) (cipher i64)) -> str
+    (tls-build-server-hello-psk random pub-key session-id cipher -1))
 
   ;; Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
   (def- tls-extensions ((s str) (off i64) (end i64) (out (map i64 str))) -> (? (map i64 str))
@@ -299,7 +306,7 @@
               (let ((ext (tls-ext-at ch (fx+ cm 2))))
                 (if (or (null ext) (not (tls-id-offered (get-or ext 43 "") 1 772))
                         (not (tls-id-offered (get-or ext 10 "") 2 29))
-                        (not (tls-sigalgs-ok (get-or ext 13 "")))) nil
+                        (not (tls-sigalgs-ok (get-or ext 13 ""))) (not (tls-ch-psk-valid ch ext))) nil
                   (let* ((shares (get-or ext 51 ""))
                          (pub (if (and (fx>= (len shares) 2) (fx= (u16-be-at shares 0) (fx- (len shares) 2)))
                                 (tls-ch-share shares 2 "" (map)) nil))
@@ -346,17 +353,55 @@
            (not (equal tail8 (cat "DOWNGRD" (bytes-byte 1))))
            (not (equal tail8 (cat "DOWNGRD" (bytes-byte 0)))))))
 
-  ;; Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-  ;; an empty legacy session ID. Returns (cons suite server-share).
-  (def tls-parse-server-hello ((sh str) (offered (list i64))) -> (? (pair i64 str))
+  ;; Reject malformed PSK offers even when resumption is disabled. A well-framed modes
+  ;; extension need not offer DHE; that only makes its PSKs ineligible for selection.
+  (def- tls-ch-psk-valid ((ch str) (ext (map i64 str))) -> bool
+    (or (not (has ext 41))
+      (let* ((modes (get-or ext 45 "")) (n (len modes)))
+        (and (fx>= n 2) (fx= (byte modes 0) (fx- n 1))
+             (tls-psk-check-last-ext ch) (not (null (tls-psk-parse-ch-ext ch (get ext 41))))))))
+
+  ;; Check whether a psk_key_exchange_modes (45) extension body offers mode 1 (psk_dhe_ke).
+  (def- tls-kex-mode-dhe-loop ((s str) (i i64) (end i64)) -> bool
+    (and (fx< i end) (or (fx= (byte s i) 1) (tls-kex-mode-dhe-loop s (fx+ i 1) end))))
+
+  ;; Extract (has-psk-dhe-ke . pre_shared_key-body) from a validated ClientHello; "" body means no PSK offered.
+  (def tls-ch-psk-info ((ch str)) -> (pair bool str)
+    (let* ((sid-len (byte ch 38))
+           (cs-off (fx+ 39 sid-len))
+           (comp-off (fx+ (fx+ cs-off 2) (u16-be-at ch cs-off)))
+           (ext-off (fx+ (fx+ comp-off 1) (byte ch comp-off)))
+           (ext (tls-ext-at ch ext-off)))
+      (if (or (null ext) (not (has ext 41)))
+        (cons nil "")
+        (let* ((modes (get-or ext 45 ""))
+               (mn (len modes))
+               (dhe-ok (and (fx>= mn 2) (fx= (byte modes 0) (fx- mn 1))
+                            (tls-kex-mode-dhe-loop modes 1 mn))))
+          (cons dhe-ok (get ext 41))))))
+
+  ;; Require the offered TLS version, one of the offered suites, group, and valid random; when psk-offered is
+  ;; true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite server-share psk-selected).
+  (def tls-parse-server-hello-psk ((sh str) (offered (list i64)) (psk-offered bool)) -> (? (tuple i64 str bool))
     (if (or (fx< (len sh) 44) (not (fx= (u16-be-at sh 4) 771)) (not (fx= (byte sh 38) 0))
             (not (i64-member (u16-be-at sh 39) offered)) (not (fx= (byte sh 41) 0))
             (not (tls-sh-random-ok sh))) nil
       (let ((ext (tls-ext-at sh 42)))
-        (if (or (null ext) (not (fx= (len ext) 2)) (not (equal (get-or ext 43 "") (bytes-u16-be 772)))) nil
-          (let ((share (get-or ext 51 "")))
-            (if (and (fx= (len share) 36) (fx= (u16-be-at share 0) 29) (fx= (u16-be-at share 2) 32))
-              (cons (u16-be-at sh 39) (sub share 4 36)) nil))))))
+        (if (or (null ext) (not (equal (get-or ext 43 "") (bytes-u16-be 772)))) nil
+          (let* ((n (len ext))
+                 (has-psk (has ext 41))
+                 (psk-ok (and psk-offered has-psk (fx= n 3) (equal (get ext 41) (bytes-u16-be 0))))
+                 (full-ok (and (not has-psk) (fx= n 2)))
+                 (share (get-or ext 51 "")))
+            (if (and (or psk-ok full-ok) (fx= (len share) 36)
+                     (fx= (u16-be-at share 0) 29) (fx= (u16-be-at share 2) 32))
+              (vec (u16-be-at sh 39) (sub share 4 36) psk-ok) nil))))))
+
+  ;; Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
+  ;; an empty legacy session ID. Returns (cons suite server-share).
+  (def tls-parse-server-hello ((sh str) (offered (list i64))) -> (? (pair i64 str))
+    (let ((r (tls-parse-server-hello-psk sh offered nil)))
+      (if (null r) nil (cons (at r 0) (at r 1)))))
 
   ;; Pack four big-endian 32-bit words, for fixed test vectors.
   (def be-words ((a i64) (b i64) (c i64) (d i64)) -> str

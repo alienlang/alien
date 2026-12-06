@@ -1034,7 +1034,7 @@ xa_be_a64_merge_top_fused(TopRes, Mpl, NewId) ->
 % local
 xa_be_a64_elf_rt_plan(UsesJitP, Refs, Roots, BcloRefs) ->
     case al_truthy(UsesJitP) of
-        true -> xa_air_rt_full_raw_and_lbl_map();
+        true -> xa_air_rt_full_raw_and_lbl_map_for("aarch64");
         false ->
             ExtraRoots = xa_air_m4b_unbacked_jit_roots(Refs, BcloRefs, Roots, true),
             Raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", Refs, ExtraRoots, compact, nil),

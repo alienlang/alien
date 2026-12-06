@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -75,6 +75,16 @@ def xa_word_builtin_info(name):
         return [2, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"]
     elif al_equal(name, "strbuf-push-f32!"):
         return [2, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"]
+    elif al_equal(name, "bytes-aes128-ecb-block"):
+        return [2, "rt_b_bytes_aes128_ecb_block", "rt_clo_bytes_aes128_ecb_block"]
+    elif al_equal(name, "bytes-aes128-gcm-seal"):
+        return [4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"]
+    elif al_equal(name, "bytes-aes128-gcm-open"):
+        return [4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"]
+    elif al_equal(name, "bytes-chacha20-poly1305-seal"):
+        return [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
+    elif al_equal(name, "bytes-chacha20-poly1305-open"):
+        return [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
     else:
         return None
 
@@ -112,8 +122,19 @@ def xa_word_case_p(hn):
 def xa_word_xxh_p(hn):
     return xa_str_in(hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low")
 
+# The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
+def xa_word_aead4_p(hn):
+    return xa_str_in(
+        hn,
+        "bytes-aes128-gcm-seal",
+        "bytes-aes128-gcm-open",
+        "bytes-chacha20-poly1305-seal",
+        "bytes-chacha20-poly1305-open"
+    )
+
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-# f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+# f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
+# XXH64 low word, an int for XXH64.
 def xa_word_ret_type(hn, argc):
     if (al_equal(argc, 2) and al_truthy(xa_word_f64load_p(hn))):
         return "f64"
@@ -121,6 +142,8 @@ def xa_word_ret_type(hn, argc):
         return "f64-vec"
     elif (al_equal(argc, 2) and al_equal(hn, "vec-make")):
         return "vec"
+    elif (al_equal(argc, 2) and al_equal(hn, "bytes-aes128-ecb-block")):
+        return "str"
     elif (al_equal(argc, 1) and al_truthy(xa_word_case_p(hn))):
         return "str"
     elif (al_equal(argc, 4) and al_truthy(xa_word_xxh_p(hn))):
@@ -128,12 +151,15 @@ def xa_word_ret_type(hn, argc):
             return "int"
         else:
             return 1
+    elif (al_equal(argc, 4) and
+        al_truthy(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))):
+        return "str"
     else:
         return 0
 
 # Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-# offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
-# two fixnum bounds and an exact integer seed.
+# offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
+# and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
 def xa_word_arg_type(hn, argc, idx):
     if (al_equal(argc, 2) and al_truthy(xa_word_f64load_p(hn))):
         if al_equal(idx, 0):
@@ -145,6 +171,8 @@ def xa_word_arg_type(hn, argc, idx):
             return 1
         else:
             return 0
+    elif (al_equal(argc, 2) and al_equal(hn, "bytes-aes128-ecb-block")):
+        return "str"
     elif (al_equal(argc, 1) and al_truthy(xa_word_case_p(hn))):
         return "str"
     elif (al_equal(argc, 4) and al_truthy(xa_word_xxh_p(hn))):
@@ -154,6 +182,8 @@ def xa_word_arg_type(hn, argc, idx):
             return "int"
         else:
             return 1
+    elif (al_equal(argc, 4) and al_truthy(xa_word_aead4_p(hn))):
+        return "str"
     else:
         return 0
 
@@ -170,7 +200,14 @@ def xa_word_rt_kind(rtn):
         return "f64-vec"
     elif al_equal(rtn, "rt_b_vec_make"):
         return "vec"
-    elif al_truthy(xa_str_in(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")):
+    elif al_truthy(xa_str_in(
+        rtn,
+        "rt_b_bytes_ascii_upcase",
+        "rt_b_bytes_ascii_downcase",
+        "rt_b_bytes_aes128_ecb_block",
+        "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_chacha20_poly1305_seal"
+    )):
         return "string"
     elif al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")):
         return "fix"
@@ -202,13 +239,23 @@ def xa_word_rt_fix_p(rtn):
 def xa_word_rt_fixres_p(rtn):
     return al_or(xa_word_rt_fix_p(rtn), lambda: al_equal(xa_word_rt_kind(rtn), "fix"))
 
-# Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
-# in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
+# Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
+# in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 def xa_word_rt_nogc_p(rtn):
-    return al_or(xa_word_rt_fix_p(rtn), lambda: al_equal(rtn, "rt_w1d_strbuf_writable"))
+    return al_or(
+        xa_word_rt_fix_p(rtn),
+        lambda: xa_str_in(
+            rtn,
+            "rt_w1d_strbuf_writable",
+            "rt_aead_hw_probe",
+            "rt_aead_aes128_ecb_hw",
+            "rt_aead_aes128_gcm_hw",
+            "rt_aead_chacha20_avx2"
+        )
+    )
 
-# Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
-# all of fixed arity two (backend ABI descriptors).
+# Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
+# AES-ECB, all of fixed arity two (backend ABI descriptors).
 def xa_word_rt_arity2_p(rtn):
     return al_or(
         xa_word_rt_fix_p(rtn),
@@ -220,15 +267,15 @@ def xa_word_rt_arity2_p(rtn):
                 if (xa_word_pushf_rt_width(rtn) > 0)
                 else al_or(
                     xa_word_rt_f64_p(rtn),
-                    lambda: (al_equal(rtn, "rt_b_f64_vec_make") or al_equal(rtn, "rt_b_vec_make"))
+                    lambda: xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
                 )
             )
         )
     )
 
-# Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
-# FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
-# x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+# Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
+# FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
+# and the AEAD hardware leaf entrypoints.
 def xa_word_rt_arity1_p(rtn):
     return xa_str_in(
         rtn,
@@ -236,13 +283,25 @@ def xa_word_rt_arity1_p(rtn):
         "rt_b_bytes_ascii_downcase",
         "rt_w1d_strbuf_writable",
         "rt_w1d_vec_writable",
-        "rt_w1d_in_nursery"
+        "rt_w1d_in_nursery",
+        "rt_aead_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_chacha20_avx2"
     )
 
-# Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, so call liveness
-# keeps only the first four argument registers.
+# Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 def xa_word_rt_arity4_p(rtn):
-    return xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64", "rt_b_bytes_xxh64_low")
+    return xa_str_in(
+        rtn,
+        "rt_b_bytes_xxh32",
+        "rt_b_bytes_xxh64",
+        "rt_b_bytes_xxh64_low",
+        "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_aes128_gcm_open",
+        "rt_b_bytes_chacha20_poly1305_seal",
+        "rt_b_bytes_chacha20_poly1305_open"
+    )
 
 # True when both backend kits give runtime label `rtn` the fixed arity `n`.
 def xa_word_abi_arity_ok_p(rtn, n):

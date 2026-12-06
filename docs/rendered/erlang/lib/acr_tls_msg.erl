@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 89 fns, 4 structs | 10 effectful]
+% [Alien pure view (erlang) | 94 fns, 4 structs | 10 effectful]
 -module(acr_tls_msg).
--export([number_to_string/1, tls_header/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello/4, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/2, tls_parse_server_hello/2, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
+-export([number_to_string/1, tls_header/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/5, tls_build_server_hello/4, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/2, tls_ch_psk_info/1, tls_parse_server_hello_psk/3, tls_parse_server_hello/2, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
 -export_type([tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0]).
 
 %% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
@@ -374,14 +374,23 @@ tls_build_client_hello(Random, PubKey, SniHost, CipherIds, Alpn) ->
     ChBody = (bytes_byte(3) ++ bytes_byte(3) ++ Random ++ bytes_byte(0) ++ Ciphers ++ Comp ++ bytes_u16_be(al_len(Exts)) ++ Exts),
     (bytes_byte(1) ++ bytes_u24_be(al_len(ChBody)) ++ ChBody).
 
-%% Build ServerHello selecting cipher.
-% -spec tls_build_server_hello(string(), string(), string(), integer()) -> string().
-tls_build_server_hello(Random, PubKey, SessionId, Cipher) ->
+%% Build ServerHello selecting cipher and optional pre_shared_key index (psk-idx < 0 omits extension 41).
+% -spec tls_build_server_hello_psk(string(), string(), string(), integer(), integer()) -> string().
+tls_build_server_hello_psk(Random, PubKey, SessionId, Cipher, PskIdx) ->
     ExtVer = (bytes_u16_be(43) ++ bytes_u16_be(2) ++ bytes_byte(3) ++ bytes_byte(4)),
     ExtKs = (bytes_u16_be(51) ++ bytes_u16_be(36) ++ bytes_u16_be(29) ++ bytes_u16_be(32) ++ PubKey),
-    Exts = (ExtVer ++ ExtKs),
+    ExtPsk = case (PskIdx < 0) of
+        true -> "";
+        false -> (bytes_u16_be(41) ++ bytes_u16_be(2) ++ bytes_u16_be(PskIdx))
+    end,
+    Exts = (ExtVer ++ ExtKs ++ ExtPsk),
     ShBody = (bytes_byte(3) ++ bytes_byte(3) ++ Random ++ bytes_byte(al_len(SessionId)) ++ SessionId ++ bytes_u16_be(Cipher) ++ bytes_byte(0) ++ bytes_u16_be(al_len(Exts)) ++ Exts),
     (bytes_byte(2) ++ bytes_u24_be(al_len(ShBody)) ++ ShBody).
+
+%% Build ServerHello selecting cipher (full handshake without pre_shared_key).
+% -spec tls_build_server_hello(string(), string(), string(), integer()) -> string().
+tls_build_server_hello(Random, PubKey, SessionId, Cipher) ->
+    tls_build_server_hello_psk(Random, PubKey, SessionId, Cipher, -1).
 
 %% Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
 % local
@@ -542,7 +551,8 @@ tls_parse_client_hello(Ch) ->
                             case ((Ext =:= nil orelse Ext =:= []) orelse
                                 (not al_truthy(tls_id_offered(al_map_get_or(Ext, 43, ""), 1, 772))) orelse
                                 (not al_truthy(tls_id_offered(al_map_get_or(Ext, 10, ""), 2, 29))) orelse
-                                (not al_truthy(tls_sigalgs_ok(al_map_get_or(Ext, 13, ""))))) of
+                                (not al_truthy(tls_sigalgs_ok(al_map_get_or(Ext, 13, "")))) orelse
+                                (not al_truthy(tls_ch_psk_valid(Ch, Ext)))) of
                                 true -> nil;
                                 false ->
                                     Shares = al_map_get_or(Ext, 51, ""),
@@ -638,10 +648,76 @@ tls_sh_random_ok(Sh) ->
         (not (Tail8 =:= ("DOWNGRD" ++ bytes_byte(1)))) andalso
         (not (Tail8 =:= ("DOWNGRD" ++ bytes_byte(0))))).
 
-%% Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-%% an empty legacy session ID. Returns (cons suite server-share).
-% -spec tls_parse_server_hello(string(), list(integer())) -> {integer(), string()} | nil.
-tls_parse_server_hello(Sh, Offered) ->
+%% Reject malformed PSK offers even when resumption is disabled. A well-framed modes
+%% extension need not offer DHE; that only makes its PSKs ineligible for selection.
+% local
+% -spec tls_ch_psk_valid(string(), #{integer() => string()}) -> boolean().
+tls_ch_psk_valid(Ch, Ext) ->
+    case (not maps:is_key(41, Ext)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Modes = al_map_get_or(Ext, 45, ""),
+                N = al_len(Modes),
+                case (N >= 2) of
+                    true ->
+                        case (al_at(Modes, 0) =:= al_wrap((N - 1))) of
+                            true ->
+                                case al_truthy(tls_psk_check_last_ext(Ch)) of
+                                    true ->
+                                        (not al_null(tls_psk_parse_ch_ext(Ch, maps:get(41, Ext, nil))));
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Check whether a psk_key_exchange_modes (45) extension body offers mode 1 (psk_dhe_ke).
+% local
+% -spec tls_kex_mode_dhe_loop(string(), integer(), integer()) -> boolean().
+tls_kex_mode_dhe_loop(S, I, End) ->
+    case (I < End) of
+        true ->
+            case (al_at(S, I) =:= 1) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    tls_kex_mode_dhe_loop(S, al_wrap((I + 1)), End)
+            end;
+        false -> nil
+    end.
+
+%% Extract (has-psk-dhe-ke . pre_shared_key-body) from a validated ClientHello; "" body means no PSK offered.
+% -spec tls_ch_psk_info(string()) -> {boolean(), string()}.
+tls_ch_psk_info(Ch) ->
+    SidLen = al_at(Ch, 38),
+    CsOff = al_wrap((39 + SidLen)),
+    CompOff = al_wrap((al_wrap((CsOff + 2)) + u16_be_at(Ch, CsOff))),
+    ExtOff = al_wrap((al_wrap((CompOff + 1)) + al_at(Ch, CompOff))),
+    Ext = tls_ext_at(Ch, ExtOff),
+    case ((Ext =:= nil orelse Ext =:= []) orelse (not maps:is_key(41, Ext))) of
+        true -> al_cons(nil, "");
+        false ->
+            Modes = al_map_get_or(Ext, 45, ""),
+            Mn = al_len(Modes),
+            DheOk = case (Mn >= 2) of
+                true ->
+                    case (al_at(Modes, 0) =:= al_wrap((Mn - 1))) of
+                        true ->
+                            tls_kex_mode_dhe_loop(Modes, 1, Mn);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            al_cons(DheOk, maps:get(41, Ext, nil))
+    end.
+
+%% Require the offered TLS version, one of the offered suites, group, and valid random; when psk-offered is
+%% true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite server-share psk-selected).
+% -spec tls_parse_server_hello_psk(string(), list(integer()), boolean()) -> {integer(), string(), boolean()} | nil.
+tls_parse_server_hello_psk(Sh, Offered, PskOffered) ->
     case ((al_len(Sh) < 44) orelse
         (not (u16_be_at(Sh, 4) =:= 771)) orelse
         (not (al_at(Sh, 38) =:= 0)) orelse
@@ -652,18 +728,40 @@ tls_parse_server_hello(Sh, Offered) ->
         false ->
             Ext = tls_ext_at(Sh, 42),
             case ((Ext =:= nil orelse Ext =:= []) orelse
-                (not (al_len(Ext) =:= 2)) orelse
                 (not (al_map_get_or(Ext, 43, "") =:= bytes_u16_be(772)))) of
                 true -> nil;
                 false ->
+                    N = al_len(Ext),
+                    HasPsk = maps:is_key(41, Ext),
+                    PskOk = case al_truthy(PskOffered) of
+                        true ->
+                            case al_truthy(HasPsk) of
+                                true ->
+                                    ((N =:= 3) andalso (maps:get(41, Ext, nil) =:= bytes_u16_be(0)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    FullOk = ((not al_truthy(HasPsk)) andalso (N =:= 2)),
                     Share = al_map_get_or(Ext, 51, ""),
-                    case ((al_len(Share) =:= 36) andalso
+                    case ((al_truthy(PskOk) orelse al_truthy(FullOk)) andalso
+                        (al_len(Share) =:= 36) andalso
                         (u16_be_at(Share, 0) =:= 29) andalso
                         (u16_be_at(Share, 2) =:= 32)) of
-                        true -> al_cons(u16_be_at(Sh, 39), al_sub(Share, 4, 36));
+                        true -> al_vec([u16_be_at(Sh, 39), al_sub(Share, 4, 36), PskOk]);
                         false -> nil
                     end
             end
+    end.
+
+%% Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
+%% an empty legacy session ID. Returns (cons suite server-share).
+% -spec tls_parse_server_hello(string(), list(integer())) -> {integer(), string()} | nil.
+tls_parse_server_hello(Sh, Offered) ->
+    R = tls_parse_server_hello_psk(Sh, Offered, nil),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false -> al_cons(al_at(R, 0), al_at(R, 1))
     end.
 
 %% Pack four big-endian 32-bit words, for fixed test vectors.

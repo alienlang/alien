@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 4 structs | 10 effectful]
+# [Alien pure view (python) | 94 fns, 4 structs | 10 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -57,13 +57,15 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_msg
 
-# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
+# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
 
 import acr_net
 
 import acr_tls_crypto
 
 import acr_tls_asn1
+
+import acr_tls_psk
 
 # Format a decimal length or HTTP status on the wire.
 def acr_tls_msg__number_to_string(n: int) -> str:
@@ -363,13 +365,18 @@ def acr_tls_msg__tls_build_client_hello(random: str, pub_key: str, sni_host: str
     ch_body = (bytes_byte(3) + bytes_byte(3) + random + bytes_byte(0) + ciphers + comp + bytes_u16_be(al_len(exts)) + exts)
     return (bytes_byte(1) + bytes_u24_be(al_len(ch_body)) + ch_body)
 
-# Build ServerHello selecting cipher.
-def acr_tls_msg__tls_build_server_hello(random: str, pub_key: str, session_id: str, cipher: int) -> str:
+# Build ServerHello selecting cipher and optional pre_shared_key index (psk-idx < 0 omits extension 41).
+def acr_tls_msg__tls_build_server_hello_psk(random: str, pub_key: str, session_id: str, cipher: int, psk_idx: int) -> str:
     ext_ver = (bytes_u16_be(43) + bytes_u16_be(2) + bytes_byte(3) + bytes_byte(4))
     ext_ks = (bytes_u16_be(51) + bytes_u16_be(36) + bytes_u16_be(29) + bytes_u16_be(32) + pub_key)
-    exts = (ext_ver + ext_ks)
+    ext_psk = ("" if (psk_idx < 0) else (bytes_u16_be(41) + bytes_u16_be(2) + bytes_u16_be(psk_idx)))
+    exts = (ext_ver + ext_ks + ext_psk)
     sh_body = (bytes_byte(3) + bytes_byte(3) + random + bytes_byte(al_len(session_id)) + session_id + bytes_u16_be(cipher) + bytes_byte(0) + bytes_u16_be(al_len(exts)) + exts)
     return (bytes_byte(2) + bytes_u24_be(al_len(sh_body)) + sh_body)
+
+# Build ServerHello selecting cipher (full handshake without pre_shared_key).
+def acr_tls_msg__tls_build_server_hello(random: str, pub_key: str, session_id: str, cipher: int) -> str:
+    return acr_tls_msg__tls_build_server_hello_psk(random, pub_key, session_id, cipher, -1)
 
 # Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
 # local
@@ -497,7 +504,8 @@ def acr_tls_msg__tls_parse_client_hello(ch: str) -> AcrTlsMsg__TLSHello | None:
                 if ((ext is None) or
                     (not al_truthy(acr_tls_msg__tls_id_offered(al_map_get_or(ext, 43, ""), 1, 772))) or
                     (not al_truthy(acr_tls_msg__tls_id_offered(al_map_get_or(ext, 10, ""), 2, 29))) or
-                    (not al_truthy(acr_tls_msg__tls_sigalgs_ok(al_map_get_or(ext, 13, ""))))):
+                    (not al_truthy(acr_tls_msg__tls_sigalgs_ok(al_map_get_or(ext, 13, "")))) or
+                    (not al_truthy(acr_tls_msg__tls_ch_psk_valid(ch, ext)))):
                     return None
                 else:
                     shares = al_map_get_or(ext, 51, "")
@@ -588,9 +596,73 @@ def acr_tls_msg__tls_sh_random_ok(sh: str) -> bool:
         )
     )
 
-# Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-# an empty legacy session ID. Returns (cons suite server-share).
-def acr_tls_msg__tls_parse_server_hello(sh: str, offered: list[int]) -> tuple[int, str] | None:
+# Reject malformed PSK offers even when resumption is disabled. A well-framed modes
+# extension need not offer DHE; that only makes its PSKs ineligible for selection.
+# local
+def acr_tls_msg__tls_ch_psk_valid(ch: str, ext: dict[int, str]) -> bool:
+    return (
+        True
+        if (not (41 in ext))
+        else (
+            lambda modes:
+                (
+                    lambda n:
+                        (
+                            (
+                                (
+                                    al_bool((not (tls_psk_parse_ch_ext(ch, ext.get(41)) is None)))
+                                    if al_truthy(tls_psk_check_last_ext(ch))
+                                    else None
+                                )
+                                if al_num_eq(al_at(modes, 0), al_wrap((n - 1)))
+                                else None
+                            )
+                            if (n >= 2)
+                            else None
+                        )
+                )(al_len(modes))
+        )(al_map_get_or(ext, 45, ""))
+    )
+
+# Check whether a psk_key_exchange_modes (45) extension body offers mode 1 (psk_dhe_ke).
+# local
+def acr_tls_msg__tls_kex_mode_dhe_loop(s: str, i: int, end: int) -> bool:
+    return (
+        (
+            True
+            if al_num_eq(al_at(s, i), 1)
+            else acr_tls_msg__tls_kex_mode_dhe_loop(s, al_wrap((i + 1)), end)
+        )
+        if (i < end)
+        else None
+    )
+
+# Extract (has-psk-dhe-ke . pre_shared_key-body) from a validated ClientHello; "" body means no PSK offered.
+def acr_tls_msg__tls_ch_psk_info(ch: str) -> tuple[bool, str]:
+    sid_len = al_at(ch, 38)
+    cs_off = al_wrap((39 + sid_len))
+    comp_off = al_wrap((al_wrap((cs_off + 2)) + u16_be_at(ch, cs_off)))
+    ext_off = al_wrap((al_wrap((comp_off + 1)) + al_at(ch, comp_off)))
+    ext = acr_tls_msg__tls_ext_at(ch, ext_off)
+    if ((ext is None) or (not (41 in ext))):
+        return cons(None, "")
+    else:
+        modes = al_map_get_or(ext, 45, "")
+        mn = al_len(modes)
+        dhe_ok = (
+            (
+                acr_tls_msg__tls_kex_mode_dhe_loop(modes, 1, mn)
+                if al_num_eq(al_at(modes, 0), al_wrap((mn - 1)))
+                else None
+            )
+            if (mn >= 2)
+            else None
+        )
+        return cons(dhe_ok, ext.get(41))
+
+# Require the offered TLS version, one of the offered suites, group, and valid random; when psk-offered is
+# true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite server-share psk-selected).
+def acr_tls_msg__tls_parse_server_hello_psk(sh: str, offered: list[int], psk_offered: bool) -> tuple[int, str, bool] | None:
     if ((al_len(sh) < 44) or
         (not al_num_eq(u16_be_at(sh, 4), 771)) or
         (not al_num_eq(al_at(sh, 38), 0)) or
@@ -600,18 +672,38 @@ def acr_tls_msg__tls_parse_server_hello(sh: str, offered: list[int]) -> tuple[in
         return None
     else:
         ext = acr_tls_msg__tls_ext_at(sh, 42)
-        if ((ext is None) or
-            (not al_num_eq(al_len(ext), 2)) or
-            (not al_equal(al_map_get_or(ext, 43, ""), bytes_u16_be(772)))):
+        if ((ext is None) or (not al_equal(al_map_get_or(ext, 43, ""), bytes_u16_be(772)))):
             return None
         else:
+            n = al_len(ext)
+            has_psk = al_bool((41 in ext))
+            psk_ok = (
+                (
+                    (al_bool(al_num_eq(n, 3)) and al_equal(ext.get(41), bytes_u16_be(0)))
+                    if al_truthy(has_psk)
+                    else None
+                )
+                if al_truthy(psk_offered)
+                else None
+            )
+            full_ok = (al_bool((not al_truthy(has_psk))) and al_bool(al_num_eq(n, 2)))
             share = al_map_get_or(ext, 51, "")
-            if (al_num_eq(al_len(share), 36) and
+            if ((al_truthy(psk_ok) or al_truthy(full_ok)) and
+                al_num_eq(al_len(share), 36) and
                 al_num_eq(u16_be_at(share, 0), 29) and
                 al_num_eq(u16_be_at(share, 2), 32)):
-                return cons(u16_be_at(sh, 39), al_sub(share, 4, 36))
+                return [u16_be_at(sh, 39), al_sub(share, 4, 36), psk_ok]
             else:
                 return None
+
+# Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
+# an empty legacy session ID. Returns (cons suite server-share).
+def acr_tls_msg__tls_parse_server_hello(sh: str, offered: list[int]) -> tuple[int, str] | None:
+    r = acr_tls_msg__tls_parse_server_hello_psk(sh, offered, None)
+    if (r is None):
+        return None
+    else:
+        return cons(al_at(r, 0), al_at(r, 1))
 
 # Pack four big-endian 32-bit words, for fixed test vectors.
 def acr_tls_msg__be_words(a: int, b: int, c: int, d: int) -> str:

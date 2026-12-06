@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 4 structs | 10 effectful]
+// [Alien pure view (rust) | 94 fns, 4 structs | 10 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,13 +16,15 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls_msg {
-    // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
+    // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
 
     use acr_net::*;
 
     use acr_tls_crypto::*;
 
     use acr_tls_asn1::*;
+
+    use acr_tls_psk::*;
 
     /// Format a decimal length or HTTP status on the wire.
     pub fn number_to_string(n: i64) -> String {
@@ -372,13 +374,23 @@ pub mod acr_tls_msg {
         concat(bytes_byte(1), bytes_u24_be(ch_body.len()), ch_body)
     }
 
-    /// Build ServerHello selecting cipher.
-    pub fn tls_build_server_hello(random: String, pub_key: String, session_id: String, cipher: i64) -> String {
+    /// Build ServerHello selecting cipher and optional pre_shared_key index (psk-idx < 0 omits extension 41).
+    pub fn tls_build_server_hello_psk(random: String, pub_key: String, session_id: String, cipher: i64, psk_idx: i64) -> String {
         let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(2), bytes_byte(3), bytes_byte(4));
         let ext_ks = concat(bytes_u16_be(51), bytes_u16_be(36), bytes_u16_be(29), bytes_u16_be(32), pub_key);
-        let exts = concat(ext_ver, ext_ks);
+        let ext_psk = if (psk_idx < 0) {
+            ""
+        } else {
+            concat(bytes_u16_be(41), bytes_u16_be(2), bytes_u16_be(psk_idx))
+        };
+        let exts = concat(ext_ver, ext_ks, ext_psk);
         let sh_body = concat(bytes_byte(3), bytes_byte(3), random, bytes_byte(session_id.len()), session_id, bytes_u16_be(cipher), bytes_byte(0), bytes_u16_be(exts.len()), exts);
         concat(bytes_byte(2), bytes_u24_be(sh_body.len()), sh_body)
+    }
+
+    /// Build ServerHello selecting cipher (full handshake without pre_shared_key).
+    pub fn tls_build_server_hello(random: String, pub_key: String, session_id: String, cipher: i64) -> String {
+        tls_build_server_hello_psk(random, pub_key, session_id, cipher, -1)
     }
 
     /// Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
@@ -520,7 +532,8 @@ pub mod acr_tls_msg {
                     if (ext.is_none() ||
                         (!(al_truthy(&(tls_id_offered(al_map_get_or(ext, 43, ""), 1, 772))))) ||
                         (!(al_truthy(&(tls_id_offered(al_map_get_or(ext, 10, ""), 2, 29))))) ||
-                        (!(al_truthy(&(tls_sigalgs_ok(al_map_get_or(ext, 13, ""))))))) {
+                        (!(al_truthy(&(tls_sigalgs_ok(al_map_get_or(ext, 13, "")))))) ||
+                        (!(al_truthy(&(tls_ch_psk_valid(ch, ext)))))) {
                         None
                     } else {
                         let shares = al_map_get_or(ext, 51, "");
@@ -626,9 +639,71 @@ pub mod acr_tls_msg {
         )
     }
 
-    /// Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-    /// an empty legacy session ID. Returns (cons suite server-share).
-    pub fn tls_parse_server_hello(sh: String, offered: Vec<i64>) -> Option<(i64, String)> {
+    /// Reject malformed PSK offers even when resumption is disabled. A well-framed modes
+    /// extension need not offer DHE; that only makes its PSKs ineligible for selection.
+    // local
+    fn tls_ch_psk_valid(ch: String, ext: HashMap<i64, String>) -> bool {
+        if (!ext.contains_key(41)) {
+            true
+        } else {
+            {
+                let modes = al_map_get_or(ext, 45, "");
+                let n = modes.len();
+                if (n >= 2) {
+                    if (al_at(modes, 0) == al_wrap((n - 1))) {
+                        if al_truthy(&(tls_psk_check_last_ext(ch))) {
+                            (!(tls_psk_parse_ch_ext(ch, ext.get(41))).is_none())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Check whether a psk_key_exchange_modes (45) extension body offers mode 1 (psk_dhe_ke).
+    // local
+    fn tls_kex_mode_dhe_loop(s: String, i: i64, end: i64) -> bool {
+        if (i < end) {
+            (if (al_at(s, i) == 1) { true } else { tls_kex_mode_dhe_loop(s, al_wrap((i + 1)), end) })
+        } else {
+            None
+        }
+    }
+
+    /// Extract (has-psk-dhe-ke . pre_shared_key-body) from a validated ClientHello; "" body means no PSK offered.
+    pub fn tls_ch_psk_info(ch: String) -> (bool, String) {
+        let sid_len = al_at(ch, 38);
+        let cs_off = al_wrap((39 + sid_len));
+        let comp_off = al_wrap((al_wrap((cs_off + 2)) + u16_be_at(ch, cs_off)));
+        let ext_off = al_wrap((al_wrap((comp_off + 1)) + al_at(ch, comp_off)));
+        let ext = tls_ext_at(ch, ext_off);
+        if (ext.is_none() || (!ext.contains_key(41))) {
+            cons(None, "")
+        } else {
+            let modes = al_map_get_or(ext, 45, "");
+            let mn = modes.len();
+            let dhe_ok = if (mn >= 2) {
+                if (al_at(modes, 0) == al_wrap((mn - 1))) {
+                    tls_kex_mode_dhe_loop(modes, 1, mn)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            cons(dhe_ok, ext.get(41))
+        }
+    }
+
+    /// Require the offered TLS version, one of the offered suites, group, and valid random; when psk-offered is
+    /// true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite server-share psk-selected).
+    pub fn tls_parse_server_hello_psk(sh: String, offered: Vec<i64>, psk_offered: bool) -> Option<(i64, String, bool)> {
         if ((sh.len() < 44) ||
             (!(u16_be_at(sh, 4) == 771)) ||
             (!(al_at(sh, 38) == 0)) ||
@@ -638,19 +713,42 @@ pub mod acr_tls_msg {
             None
         } else {
             let ext = tls_ext_at(sh, 42);
-            if (ext.is_none() || (!(ext.len() == 2)) || (!(al_map_get_or(ext, 43, "") == bytes_u16_be(772)))) {
+            if (ext.is_none() || (!(al_map_get_or(ext, 43, "") == bytes_u16_be(772)))) {
                 None
             } else {
+                let n = ext.len();
+                let has_psk = ext.contains_key(41);
+                let psk_ok = if al_truthy(&(psk_offered)) {
+                    (if al_truthy(&(has_psk)) { ((n == 3) && (ext.get(41) == bytes_u16_be(0))) } else { None })
+                } else {
+                    None
+                };
+                let full_ok = ((!al_truthy(&(has_psk))) && (n == 2));
                 let share = al_map_get_or(ext, 51, "");
-                if ((share.len() == 36) && (u16_be_at(share, 0) == 29) && (u16_be_at(share, 2) == 32)) {
-                    cons(
+                if ((al_truthy(&(psk_ok)) || al_truthy(&(full_ok))) &&
+                    (share.len() == 36) &&
+                    (u16_be_at(share, 0) == 29) &&
+                    (u16_be_at(share, 2) == 32)) {
+                    vec![
                         u16_be_at(sh, 39),
-                        (&share[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    )
+                        (&share[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        psk_ok
+                    ]
                 } else {
                     None
                 }
             }
+        }
+    }
+
+    /// Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
+    /// an empty legacy session ID. Returns (cons suite server-share).
+    pub fn tls_parse_server_hello(sh: String, offered: Vec<i64>) -> Option<(i64, String)> {
+        let r = tls_parse_server_hello_psk(sh, offered, None);
+        if r.is_none() {
+            None
+        } else {
+            cons(al_at(r, 0), al_at(r, 1))
         }
     }
 

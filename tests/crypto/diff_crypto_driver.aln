@@ -68,6 +68,18 @@
                 (int (nth 2 args)) (int (nth 3 args)))))
     (t nil)))
 
+;; Keep a nonconstant unboxed float live across each native AEAD entry.
+(def- rt-aead-case ((op str) (key str) (nonce str) (aad str) (input str)) -> str
+  (let* (((live f64) (f64+ (f64 (len aad)) 0.25))
+         (out (cond
+                ((equal op "rt_aes_seal") (bytes-aes128-gcm-seal key nonce aad input))
+                ((equal op "rt_aes_open") (bytes-aes128-gcm-open key nonce aad input))
+                ((equal op "rt_chacha_seal") (bytes-chacha20-poly1305-seal key nonce aad input))
+                (t (bytes-chacha20-poly1305-open key nonce aad input))))
+         (n (if (null out) 0 (len out))))
+    (if (f64= (f64+ live (f64 n)) (f64+ (f64 (fx+ n (len aad))) 0.25))
+      (fmt-opt out) "F64 CLOBBERED")))
+
 ;; Dispatch symmetric cipher, MAC, and AEAD operations.
 (def- dispatch-sym ((op str) (args (list str))) -> (? str)
   (cond
@@ -82,6 +94,10 @@
     ((equal op "chacha20_poly1305_open")
      (fmt-res (c/chacha20-poly1305-open (dec-hex (nth 0 args)) (dec-hex (nth 1 args))
                 (dec-hex (nth 2 args)) (dec-hex (nth 3 args)))))
+    ((or (equal op "rt_aes_seal") (equal op "rt_aes_open")
+         (equal op "rt_chacha_seal") (equal op "rt_chacha_open"))
+     (rt-aead-case op (dec-hex (nth 0 args)) (dec-hex (nth 1 args))
+       (dec-hex (nth 2 args)) (dec-hex (nth 3 args))))
     ((equal op "aes128_gcm_encrypt")
      (cat "OK " (enc-hex (tls/aes128-gcm-encrypt (dec-hex (nth 0 args)) (dec-hex (nth 1 args))
                            (dec-hex (nth 2 args)) (dec-hex (nth 3 args))))))

@@ -381,7 +381,9 @@
 
 ;; Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 (def xa-air-rt-nogc-ext-p (fnm)
-  (or (equal fnm "rt_sha256_blocks_shani") (equal fnm "rt_crc32c_hw")))
+  (or (equal fnm "rt_sha256_blocks_shani") (equal fnm "rt_crc32c_hw")
+      (equal fnm "rt_aead_hw_probe") (equal fnm "rt_aead_aes128_ecb_hw")
+      (equal fnm "rt_aead_aes128_gcm_hw") (equal fnm "rt_aead_chacha20_avx2")))
 
 ;; Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 (def xa-air-rt-default-sigs ()
@@ -396,6 +398,10 @@
          (m (xa-sb-put "rt_sb_longjmp" nil m))
          (m (xa-sb-put "rt_sha256_blocks_shani" nil m))
          (m (xa-sb-put "rt_crc32c_hw" (list "i64") m))
+         (m (xa-sb-put "rt_aead_hw_probe" (list "i64") m))
+         (m (xa-sb-put "rt_aead_aes128_ecb_hw" (list "i64") m))
+         (m (xa-sb-put "rt_aead_aes128_gcm_hw" (list "i64") m))
+         (m (xa-sb-put "rt_aead_chacha20_avx2" (list "i64") m))
          (m (xa-sb-put "rt_b_xa_try" (list "val") m))
          (m (xa-sb-put "rt_unwind_return" nil m))
          (m (xa-sb-put "rt_lib_run_init_on_tc" (list "i64") m))
@@ -1099,7 +1105,10 @@
             (rets (if (null h) nil (cdr h)))
             (rty (if (pairp rets) (car rets) (error (cat "xa-air-rt: void/unknown call in expr: " fnm))))
             (ops (xa-air-rt-collect-ops vals nil)))
-       (xa-air-rt-emit1 "cr_" rty "call" (cons (list 'imm-sym fnm) ops) st)))
+       (if (xa-air-rt-nogc-ext-p fnm)
+         (xa-air-rt-emit1-attrs "cr_" rty "call.rt" (cons (list 'imm-sym fnm) ops)
+           (list (list "nogc" t) (list "eff" 3)) st)
+         (xa-air-rt-emit1 "cr_" rty "call" (cons (list 'imm-sym fnm) ops) st))))
     ((equal kind 'call-clo-expr)
      (let ((ops (xa-air-rt-collect-ops vals nil)))
        (xa-air-rt-emit1 "cc_" "val" "call.clo" ops st)))
