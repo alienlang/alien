@@ -985,7 +985,11 @@
                (res/Err "git: object not found")
                (match (obj/parse-loose-object-with lraw oid20 lim)
                  ((res/Err m) (res/Err m))
-                 ((res/Ok o) (res/Ok (vec o store (pk/pack-cache-mark-base cache))))))))))))
+                 ((res/Ok o)
+                  (let ((c1 (if (fx> depth 0)
+                              (pk/pack-cache-mark-base-bytes cache (obj/gitobject-size o))
+                              (pk/pack-cache-mark-base cache))))
+                    (res/Ok (vec o store c1))))))))))))
 
   ;; Read raw 20-byte oid20 from a GitStoreState, returning the decoded object and updated cache state.
   (def store-read-object-cached ((st GitStoreState) (oid20 str)) -> (res/Result (pair obj/GitObject GitStoreState) str)

@@ -531,7 +531,8 @@
            (p (path-join (path-join (path-join (gitfsrepo-commondir repo) "objects") (sub hex 0 2))
                          (sub hex 2 40)))
            (lim (gitfsrepo-limits repo))
-           (cap (fx+ (obj/gitlimits-max-object-bytes lim) 4096)))
+           (max-obj (obj/gitlimits-max-object-bytes lim))
+           (cap (fx+ max-obj (fx+ (fxshr max-obj 8) 4096))))
       (match (try-stat p)
         ((res/Err m) (res/Err m))
         ((res/Ok st)
@@ -563,7 +564,11 @@
                                          active-ofs active-oids cache repo1 fs-resolve-rec)))))
              (match (read-loose-obj repo oid20)
                ((res/Err m) (res/Err m))
-               ((res/Ok o) (res/Ok (vec o repo (pk/pack-cache-mark-base cache)))))))))))
+               ((res/Ok o)
+                (let ((c1 (if (fx> depth 0)
+                            (pk/pack-cache-mark-base-bytes cache (obj/gitobject-size o))
+                            (pk/pack-cache-mark-base cache))))
+                  (res/Ok (vec o repo c1)))))))))))
 
   ;; Read raw 20-byte oid20 from repo, returning (object . updated-repo) with cached pack bytes and delta bases.
   (def git-fs-read-object-cached ((repo GitFsRepo) (oid20 str)) -> (res/Result (pair obj/GitObject GitFsRepo) str) (!fs-ro !try)
