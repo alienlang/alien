@@ -1396,14 +1396,14 @@ pub fn xa_air_rt_s_guarded(specs: Val, st: Val) -> Val {
     xa_air_rt_open_blk(head(r), None, None, __th_2)
 }
 
-/// Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-/// "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
-/// Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
-/// and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+/// Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
+/// len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
 pub fn xa_air_rt_s_idx_specs(mode: Val, len_2: Val, idx: Val, span: Val) -> Val {
     let neg = vec!["l.lt", idx, vec![sym("imm-i"), 0]];
     let has_end = ((mode == "both") || (mode == "end"));
-    if (!(al_truthy(&(has_end)) || (mode == "neg") || (mode == "none"))) {
+    if ((span > 1) && (mode == "range")) {
+        vec![vec!["subk", len_2, span], vec!["l.ugt", idx, sym("tmp")]]
+    } else if (!(al_truthy(&(has_end)) || (mode == "neg") || (mode == "none"))) {
         panic!("{}", concat("xa-air-rt: unknown typed Alien-S check mode ", mode.to_string()));
     } else if ((span > 1) && al_truthy(&(has_end))) {
         vec![
@@ -1464,10 +1464,12 @@ pub fn xa_air_rt_s_width_ty(w: Val) -> Val {
     }
 }
 
-/// Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+/// Adds the field offset after checking the base. A literal base index stays a single displacement.
 pub fn xa_air_rt_s_add_off(idx: Val, off: Val, st: Val) -> Val {
     if (off == 0) {
         cons(idx, st)
+    } else if al_eq(xa_air_v_op_tag(idx), sym("imm-i")) {
+        cons(vec![sym("imm-i"), xa_air_opt_i64_wrap((xa_air_v_op_arg1(idx) + off))], st)
     } else {
         let r = xa_air_rt_emit1("fo_", "i64", "l.add", vec![idx, vec![sym("imm-i"), off]], st);
         cons(head(head(r)), tail(r))
