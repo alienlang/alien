@@ -7,7 +7,7 @@
 ;;;   4. Exact plan construction (`fft-plan-create`) and inverse via conjugation (`conj(FFT(conj(x))) / N`).
 
 (module exp.fft_core
-  (export fft-plan-create fft-exec-fwd fft-exec-inv fft-exec-real-pairs
+  (export fft-plan-create fft-plan-create-for fft-exec-fwd fft-exec-inv fft-exec-real-pairs
           stockham-rows-fwd stockham-rows-fwd-worker split-rows-slice join-rows-into)
 
   (import result :as res)
@@ -56,19 +56,19 @@
   ;; Engine 1: In-place Radix-4 / Radix-2 Iterative Cooley-Tukey (affine !f64-vec)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fused bit-reversal load plus twiddle-free Radix-4 stage 1 (q = 1) for even log2(n).
+  ;; Fused bit-reversal load (strided for packed real inputs) plus twiddle-free Radix-4 stage 1 (q = 1) for even log2(n).
   (def- bitrev-r4-stage1 ((in-re f64-vec) (in-im f64-vec) (br i64-vec)
                           (re !f64-vec) (im !f64-vec) (i i64) (n i64)
-                          (wre f64-vec) (wim f64-vec)) -> fp/ComplexVec
+                          (wre f64-vec) (wim f64-vec) (shift i64)) -> fp/ComplexVec
     (if (fx>= i n)
       (r4-stages-loop re im wre wim n 4 (fxshr n 4) 0 0)
       (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
              (b0 (i64-vec-ref br i)) (b1 (i64-vec-ref br i2))
              (b2 (i64-vec-ref br i1)) (b3 (i64-vec-ref br i3))
-             (r0 (f64-vec-ref in-re b0)) (x0 (f64-vec-ref in-im b0))
-             (r1 (f64-vec-ref in-re b1)) (x1 (f64-vec-ref in-im b1))
-             (r2 (f64-vec-ref in-re b2)) (x2 (f64-vec-ref in-im b2))
-             (r3 (f64-vec-ref in-re b3)) (x3 (f64-vec-ref in-im b3))
+             (r0 (f64-vec-ref in-re (fxshl b0 shift))) (x0 (f64-vec-ref in-im (fx+ (fxshl b0 shift) shift)))
+             (r1 (f64-vec-ref in-re (fxshl b1 shift))) (x1 (f64-vec-ref in-im (fx+ (fxshl b1 shift) shift)))
+             (r2 (f64-vec-ref in-re (fxshl b2 shift))) (x2 (f64-vec-ref in-im (fx+ (fxshl b2 shift) shift)))
+             (r3 (f64-vec-ref in-re (fxshl b3 shift))) (x3 (f64-vec-ref in-im (fx+ (fxshl b3 shift) shift)))
              (t0r (f64+ r0 r2)) (t0i (f64+ x0 x2))
              (t1r (f64- r0 r2)) (t1i (f64- x0 x2))
              (t2r (f64+ r1 r3)) (t2i (f64+ x1 x3))
@@ -84,24 +84,24 @@
             i1 (f64- t1i t3r))
             i2 (f64- t0i t2i))
             i3 (f64+ t1i t3r))
-          (fx+ i 4) n wre wim))))
+          (fx+ i 4) n wre wim shift))))
 
-  ;; Fused bit-reversal load plus twiddle-free Radix-2 stage 1 (half = 1) for odd log2(n), then Radix-4 stages.
+  ;; Fused bit-reversal load (strided for packed real inputs) plus twiddle-free Radix-2 stage 1 (half = 1) for odd log2(n), then Radix-4 stages.
   (def- bitrev-r2-stage1 ((in-re f64-vec) (in-im f64-vec) (br i64-vec)
                           (re !f64-vec) (im !f64-vec) (i i64) (n i64)
-                          (wre f64-vec) (wim f64-vec)) -> fp/ComplexVec
+                          (wre f64-vec) (wim f64-vec) (shift i64)) -> fp/ComplexVec
     (if (fx>= i n)
       (if (fx> n 2)
         (r4-stages-loop re im wre wim n 2 (fxshr n 3) 0 0)
         (fp/make-complexvec re im))
       (let* ((i1 (fx+ i 1))
              (b0 (i64-vec-ref br i)) (b1 (i64-vec-ref br i1))
-             (r0 (f64-vec-ref in-re b0)) (x0 (f64-vec-ref in-im b0))
-             (r1 (f64-vec-ref in-re b1)) (x1 (f64-vec-ref in-im b1)))
+             (r0 (f64-vec-ref in-re (fxshl b0 shift))) (x0 (f64-vec-ref in-im (fx+ (fxshl b0 shift) shift)))
+             (r1 (f64-vec-ref in-re (fxshl b1 shift))) (x1 (f64-vec-ref in-im (fx+ (fxshl b1 shift) shift))))
         (bitrev-r2-stage1 in-re in-im br
           (f64-vec-set (f64-vec-set re i (f64+ r0 r1)) i1 (f64- r0 r1))
           (f64-vec-set (f64-vec-set im i (f64+ x0 x1)) i1 (f64- x0 x1))
-          (fx+ i 2) n wre wim))))
+          (fx+ i 2) n wre wim shift))))
 
   ;; Twiddle-free j = 0 butterfly step for one Radix-4 group starting at base, then continues with j = 1.
   (def- r4-group-j0 ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
@@ -181,13 +181,13 @@
 
   ;; Executes forward power-of-two FFT using in-place scalar Radix-4/2 Cooley-Tukey.
   (def- fft-pow2-scalar-fwd ((in-re f64-vec) (in-im f64-vec) (n i64)
-                              (wre f64-vec) (wim f64-vec) (br i64-vec)) -> fp/ComplexVec
+                              (wre f64-vec) (wim f64-vec) (br i64-vec) (shift i64)) -> fp/ComplexVec
     (cond
       ((fx= n 1) (fp/make-complexvec (f64-vec-scale in-re 1.0) (f64-vec-scale in-im 1.0)))
       ((fx= (fxand (fp/log2-exact n) 1) 0)
-       (bitrev-r4-stage1 in-re in-im br (f64-vec-scale in-re 0.0) (f64-vec-scale in-im 0.0) 0 n wre wim))
+       (bitrev-r4-stage1 in-re in-im br (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n wre wim shift))
       (t
-       (bitrev-r2-stage1 in-re in-im br (f64-vec-scale in-re 0.0) (f64-vec-scale in-im 0.0) 0 n wre wim))))
+       (bitrev-r2-stage1 in-re in-im br (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n wre wim shift))))
 
   ;; ---------------------------------------------------------------------------
   ;; Engine 2: AVX2-Vectorized Radix-4/2 Stockham Row-FFT & Tiled Four-Step FFT
@@ -527,7 +527,7 @@
                             (wre f64-vec) (wim f64-vec) (br i64-vec)) -> fp/ComplexVec
     (if (fx>= n 4096)
       (fft-pow2-avx-fwd re im n wre wim wre (f64-vec-make 0 0.0) nil)
-      (fft-pow2-scalar-fwd re im n wre wim br)))
+      (fft-pow2-scalar-fwd re im n wre wim br 0)))
 
   ;; Returns max(|re[i]|, |im[i]|) across 0..n-1 for overflow-safe Bluestein prescaling.
   (def- cvec-max-abs ((re f64-vec) (im f64-vec) (i i64) (n i64) (best f64)) -> f64
@@ -592,8 +592,8 @@
         (fxshl 1 (fourstep-log-rows n)) n 0 0 0 0)
       (cons empty empty)))
 
-  ;; Builds a reusable FftPlan for any valid length (pow2 up to fft-max-len; arbitrary up to fft-max-bluestein-len).
-  (def fft-plan-create ((n i64)) -> (res/Result fp/FftPlan str)
+  ;; Builds the requested real tables only for lengths that can be used in a half-length transform.
+  (def fft-plan-create-for ((n i64) (mode sym)) -> (res/Result fp/FftPlan str)
     (cond
       ((fx<= n 0) (res/Err "fft: plan length must be positive"))
       ((fx> n (fp/fft-max-len)) (res/Err "fft: plan length exceeds maximum limit"))
@@ -601,13 +601,17 @@
        (let* ((tw (fp/build-twiddles n))
               (br (if (fx>= n 4096) (i64-vec-make 0 0) (fp/make-bitrev-table n)))
               (emp (f64-vec-make 0 0.0))
-              ;; For pow2 plans up to 524288, precompute exact half-angle rfft twiddles W_(2n)^k in chirp-re/im.
-              (has-rfft (and (fx>= n 2) (fx<= n 524288)))
-              (rtw (if has-rfft (fp/build-twiddles (fxshl n 1)) (cons emp emp)))
-              (rw-re (if has-rfft (fp/copy-f64-into (car rtw) 0 (f64-vec-make n 0.0) 0 0 n) emp))
-              (rw-im (if has-rfft (fp/copy-f64-into (cdr rtw) 0 (f64-vec-make n 0.0) 0 0 n) emp))
+              (empty (cons emp emp))
+              (real-p (and (not (eq mode 'complex)) (fx>= n 2) (fx<= n (fxshr (fp/fft-max-len) 1))))
+              ;; Preserve the octant-symmetric table used by the vectorized forward unpack.
+              (avx-p (and real-p (not (eq mode 'inverse)) (fx<= n 524288)))
+              (rtw (if avx-p (fp/build-twiddles (fxshl n 1)) empty))
+              (rw-re (if avx-p (fp/copy-f64-range (car rtw) 0 n) emp))
+              (rw-im (if avx-p (fp/copy-f64-range (cdr rtw) 0 n) emp))
+              (rt (if (and real-p (or (not avx-p) (not (eq mode 'forward)))) (fp/build-real-twiddles n) empty))
               (packed (pack-fourstep tw n emp)))
-         (res/Ok (fp/make-fftplan n 'pow2 (car tw) (cdr tw) br 0 rw-re rw-im (car packed) (cdr packed)))))
+         (res/Ok (fp/make-fftplan n 'pow2 (car tw) (cdr tw) br 0 rw-re rw-im
+                   (car packed) (cdr packed) (car rt) (cdr rt)))))
       ((fx> n (fp/fft-max-bluestein-len))
        (res/Err "fft: non-power-of-two plan length exceeds maximum Bluestein limit"))
       (t
@@ -620,11 +624,17 @@
               (b (bluestein-fill-b (car ch) (cdr ch) (f64-vec-set bz 0 1.0) bz2 1 n m))
               (bf (fft-pow2-dispatch (car b) (cdr b) m (car tw) (cdr tw) br))
               ;; Fold 1/m scale into bfft at plan time (pocketfft style) so Bluestein avoids intermediate overflow.
-              (inv-m (f64/ 1.0 (f64 m))))
+              (inv-m (f64/ 1.0 (f64 m)))
+              (emp (f64-vec-make 0 0.0))
+              (rt (if (eq mode 'complex) (cons emp emp) (fp/build-real-twiddles n))))
          (res/Ok (fp/make-fftplan n 'bluestein (car tw) (cdr tw) br m
                    (car ch) (cdr ch)
                    (f64-vec-scale (fp/complexvec-re bf) inv-m)
-                   (f64-vec-scale (fp/complexvec-im bf) inv-m)))))))
+                   (f64-vec-scale (fp/complexvec-im bf) inv-m) (car rt) (cdr rt)))))))
+
+  ;; Builds a reusable plan for either complex or real transforms of the corresponding length.
+  (def fft-plan-create ((n i64)) -> (res/Result fp/FftPlan str)
+    (fft-plan-create-for n 'both))
 
   ;; Runs forward DFT on already-validated (re, im) of length plan.n.
   (def fft-exec-fwd ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
@@ -635,12 +645,14 @@
          (fft-pow2-avx-fwd re im n (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan)
            (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) nil))
         (t (fft-pow2-scalar-fwd re im n
-             (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan) (fp/fftplan-bitrev plan))))))
+             (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan) (fp/fftplan-bitrev plan) 0)))))
 
-  ;; Transforms pairs of real input lanes using the half-size four-step plan (power-of-two n >= 4096).
+  ;; Transforms adjacent real lanes by loading pairs directly into scalar butterflies or four-step tiles.
   (def fft-exec-real-pairs ((x f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
-    (fft-pow2-avx-fwd x x (fp/fftplan-n plan) (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan)
-      (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) t))
+    (let ((n (fp/fftplan-n plan)) (wr (fp/fftplan-tw-re plan)) (wi (fp/fftplan-tw-im plan)))
+      (if (fx>= n 4096)
+        (fft-pow2-avx-fwd x x n wr wi (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) t)
+        (fft-pow2-scalar-fwd x x n wr wi (fp/fftplan-bitrev plan) 1))))
 
   ;; Runs inverse DFT via conj(FFT(conj(x))) / N on already-validated (re, im) of length plan.n.
   (def fft-exec-inv ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
