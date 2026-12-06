@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 199 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 220 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -866,6 +866,20 @@ export function xaBeWasmRtOverrideRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_fatal_str",
+      [[sym("msg"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_restore_heap_regs"],
+      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]],
+      [sym("call-void"), "rt_write_cstr", 2n, sym("msg")],
+      [sym("call-void"), "rt_fatal_nl", sym("msg")],
+      [sym("sys-void"), sym("exit_group"), 1n],
+      [sym("ret")]
+    ],
+    [
+      sym("routine"),
       "rt_pal_init_fsgsbase",
       null,
       sym("->"),
@@ -1403,6 +1417,297 @@ export function xaBeWasmAssignNames(names: unknown, m: unknown, k: unknown): unk
     return xaBeWasmAssignNames(tail(names), m, k);
   } else {
     return xaBeWasmAssignNames(tail(names), mapPut(m, head(names), k), al_wrap((k + 1n)));
+  }
+}
+
+/** Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil. */
+export function xaBeWasmKconstWord(op: unknown): unknown {
+  const tag = xaAirVOpTag(op);
+  const a1 = xaAirVOpArg1(op);
+  if (al_eq(tag, sym("imm-nil"))) {
+    return 7n;
+  } else if ((al_eq(tag, sym("imm-i")) && numberp(a1) && (!f64p(a1)) && al_truthy(xaBeA64FixnumFits(a1)))) {
+    return (a1 * 8n);
+  } else {
+    return null;
+  }
+}
+
+/** Count every variable operand of instructions i..n-1 (and the block terminators) of blocks bi..nb-1. */
+export function xaBeWasmKconstUses(blks: unknown, bi: unknown, nb: unknown, m: unknown): unknown {
+  if ((bi >= nb)) {
+    return m;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const tm = xaAirBlkTerm(b);
+    const m1 = xaBeWasmKconstCount(((tm === null) ? null : xaBeWasmOpsVars(xaAirTermArgs(tm), null)), m);
+    return xaBeWasmKconstUses(blks, al_wrap((bi + 1n)), nb, xaBeWasmKconstUsesInsts(xaAirBlkInsts(b), 0n, xaAirVNinsts(xaAirBlkInsts(b)), m1));
+  }
+}
+
+/** Count the variable operands of instructions i..n-1 onto m. */
+export function xaBeWasmKconstUsesInsts(insts: unknown, i: unknown, n: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaBeWasmKconstUsesInsts(insts, al_wrap((i + 1n)), n, xaBeWasmKconstCount(xaBeWasmOpsVars(xaAirInstArgs(xaAirVInstAt(insts, i)), null), m));
+  }
+}
+
+/** Add one use for each name of the list. */
+export function xaBeWasmKconstCount(names: unknown, m: unknown): unknown {
+  if ((names === null)) {
+    return m;
+  } else {
+    return xaBeWasmKconstCount(tail(names), mapPut(m, head(names), al_wrap((1n + (() => {
+      const c = (m.get(head(names)) ?? null);
+      if ((c === null)) {
+        return 0n;
+      } else {
+        return c;
+      }
+    })()))));
+  }
+}
+
+/**
+ * True for an h.const operand lowered to the address of a static, pointer-free object (a non-empty string literal or a
+ * boxed f64): static data lies below the collected heap, so such a value never moves and needs no GC root.
+ */
+export function xaBeWasmStaticConstP(op: unknown, dm: unknown): unknown {
+  const tag = xaAirVOpTag(op);
+  const a1 = xaAirVOpArg1(op);
+  if (al_eq(tag, sym("imm-str"))) {
+    return (stringp(a1) && al_bool((al_len(a1) > 0n)));
+  } else if (al_eq(tag, sym("imm-f"))) {
+    return true;
+  } else if (al_eq(tag, sym("imm-data"))) {
+    const e = ((dm === null) ? null : (dm.get(a1) ?? null));
+    return (
+      al_bool((!(e === null))) &&
+      (al_equal(nth(0n, e), "string") && (stringp(nth(1n, e)) && al_bool((al_len(nth(1n, e)) > 0n))))
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Scan of the h.const destinations: (remat . nonptr), remat mapping each rematerialized name to its tagged word and
+ * nonptr holding every h.const destination that is never a heap pointer (fixnums, nil, static pointer-free objects).
+ */
+export function xaBeWasmKconstMap(blks: unknown, nb: unknown, lvt: unknown, dm: unknown): unknown {
+  if ((nb === 0n)) {
+    return cons(new Map(), new Map());
+  } else {
+    return xaBeWasmKconstBlks(blks, 0n, nb, lvt, dm, xaBeWasmKconstUses(blks, 0n, nb, new Map()), cons(new Map(), new Map()));
+  }
+}
+
+/** Scan blocks bi..nb-1 for xa-be-wasm-kconst-map. */
+export function xaBeWasmKconstBlks(blks: unknown, bi: unknown, nb: unknown, lvt: unknown, dm: unknown, uses: unknown, m: unknown): unknown {
+  if ((bi >= nb)) {
+    return m;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, bi));
+    return xaBeWasmKconstBlks(blks, al_wrap((bi + 1n)), nb, lvt, dm, uses, xaBeWasmKconstInsts(insts, 0n, xaAirVNinsts(insts), lvt, dm, uses, m));
+  }
+}
+
+/** Scan instructions i..n-1 for xa-be-wasm-kconst-blks. */
+export function xaBeWasmKconstInsts(insts: unknown, i: unknown, n: unknown, lvt: unknown, dm: unknown, uses: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const hc = (al_equal(al_str(xaAirInstOp(ins)), "h.const") && (pairp(ds) && al_bool((tail(ds) === null))));
+    const op = (al_truthy(hc) ? head(xaAirInstArgs(ins)) : null);
+    const w = (al_truthy(hc) ? xaBeWasmKconstWord(op) : null);
+    const nm = (al_truthy(hc) ? xaAirVDstName(head(ds)) : null);
+    const k = (
+      (nm === null)
+        ? 0n
+        : (() => {
+          const c = (uses.get(nm) ?? null);
+          if ((c === null)) {
+            return 0n;
+          } else {
+            return c;
+          }
+        })()
+    );
+    const rm = (
+      ((!(w === null)) &&
+        al_eq((lvt.get(nm) ?? null), 126n) &&
+        ((k <= 1n) || ((w >= -64n) && (w < 64n))))
+        ? mapPut(head(m), nm, w)
+        : head(m)
+    );
+    const np = (
+      (al_truthy(hc) && ((!(w === null)) || al_truthy(xaBeWasmStaticConstP(op, dm))))
+        ? mapPut(tail(m), nm, true)
+        : tail(m)
+    );
+    return xaBeWasmKconstInsts(insts, al_wrap((i + 1n)), n, lvt, dm, uses, cons(rm, np));
+  }
+}
+
+/** Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot. */
+export function xaBeWasmKconstValtbl(names: unknown, valtbl: unknown): unknown {
+  if ((names === null)) {
+    return valtbl;
+  } else {
+    return xaBeWasmKconstValtbl(tail(names), mapPut(((valtbl === null) ? new Map() : valtbl), head(names), [head(names), "i64", null]));
+  }
+}
+
+/** True when an l.alloc with size operand op-n takes the inline bump path, which spills only on its slow branch. */
+export function xaBeWasmAllocImmP(opN: unknown): unknown {
+  return (
+    al_eq(xaAirVOpTag(opN), sym("imm-i")) &&
+    (al_bool((xaAirVOpArg1(opN) > 0n)) && al_bool((xaAirVOpArg1(opN) <= 536870912n)))
+  );
+}
+
+/**
+ * Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
+ * alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
+ * instruction's destinations are redefined.
+ */
+export function xaBeWasmSsyncStep(ins: unknown, k: unknown, s: unknown, across: unknown): unknown {
+  const op = al_str(xaAirInstOp(ins));
+  const xs = (across.get(k) ?? null);
+  const s1 = (al_equal(op, "h.arena.exit") ? xaBeWasmSetAddList(xs, new Map()) : ((al_equal(op, "l.alloc") && al_truthy(xaBeWasmAllocImmP(head(xaAirInstArgs(ins))))) ? s : xaBeWasmSetAddList(xs, s)));
+  return xaBeWasmSetDelList(xaBeWasmDstNames(xaAirInstDsts(ins), null), s1);
+}
+
+/**
+ * Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
+ * each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
+ */
+export function xaBeWasmSsyncInsts(insts: unknown, i: unknown, n: unknown, bi: unknown, s: unknown, across: unknown, skip: unknown): unknown {
+  if ((i >= n)) {
+    return cons(s, skip);
+  } else {
+    const k = al_wrap((al_wrap((bi * 100000n)) + i));
+    const xs = (across.get(k) ?? null);
+    const skip1 = (
+      ((skip === null) || (xs === null))
+        ? skip
+        : mapPut(skip, k, xaBeWasmSsyncInter(xs, s, new Map()))
+    );
+    return xaBeWasmSsyncInsts(insts, al_wrap((i + 1n)), n, bi, xaBeWasmSsyncStep(xaAirVInstAt(insts, i), k, s, across), across, skip1);
+  }
+}
+
+/** Set of the names in list ks that set map b holds. */
+export function xaBeWasmSsyncInter(ks: unknown, b: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else if (((b.get(head(ks)) ?? null) === null)) {
+    return xaBeWasmSsyncInter(tail(ks), b, acc);
+  } else {
+    return xaBeWasmSsyncInter(tail(ks), b, mapPut(acc, head(ks), true));
+  }
+}
+
+/** Meet of the computed exit sets (outs entries are (set)) of predecessors ps: (found-p . intersection). */
+export function xaBeWasmSsyncMeet(ps: unknown, outs: unknown, found: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return cons(found, acc);
+  } else if (((outs.get(head(ps)) ?? null) === null)) {
+    return xaBeWasmSsyncMeet(tail(ps), outs, found, acc);
+  } else if ((!al_truthy(found))) {
+    return xaBeWasmSsyncMeet(tail(ps), outs, true, head((outs.get(head(ps)) ?? null)));
+  } else {
+    return xaBeWasmSsyncMeet(tail(ps), outs, true, xaBeWasmSsyncInter(mapKeys(acc), head((outs.get(head(ps)) ?? null)), new Map()));
+  }
+}
+
+/**
+ * Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
+ * entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
+ */
+export function xaBeWasmSsyncIn(bi: unknown, preds: unknown, outs: unknown, bparams: unknown): unknown {
+  const ps = xaBeWasmMgList(preds, bi);
+  if (((bi === 0n) || (ps === null))) {
+    return new Map();
+  } else {
+    const r = xaBeWasmSsyncMeet(ps, outs, null, null);
+    if (al_truthy(head(r))) {
+      return xaBeWasmSetDelList((bparams.get(bi) ?? null), tail(r));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Predecessor lists (block index -> list) from the per-block successor indices in infos. */
+export function xaBeWasmSsyncPreds(infos: unknown, i: unknown, n: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaBeWasmSsyncPreds(infos, al_wrap((i + 1n)), n, xaBeWasmGcAddCallers(nth(0n, (infos.get(i) ?? null)), i, m));
+  }
+}
+
+/**
+ * One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
+ * Sets only shrink once known, so an unchanged size means an unchanged set.
+ */
+export function xaBeWasmSsyncSweep(blks: unknown, i: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, outs: unknown, changed: unknown): unknown {
+  if ((i >= n)) {
+    return cons(changed, outs);
+  } else {
+    const s = xaBeWasmSsyncIn(i, preds, outs, bparams);
+    if ((s === null)) {
+      return xaBeWasmSsyncSweep(blks, al_wrap((i + 1n)), n, preds, bparams, across, outs, changed);
+    } else {
+      const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+      const out = head(xaBeWasmSsyncInsts(insts, 0n, xaAirVNinsts(insts), i, s, across, null));
+      const old = (outs.get(i) ?? null);
+      const same = (al_bool((!(old === null))) && al_bool((al_len(head(old)) === al_len(out))));
+      return xaBeWasmSsyncSweep(blks, al_wrap((i + 1n)), n, preds, bparams, across, (al_truthy(same) ? outs : mapPut(outs, i, [out])), (al_truthy(changed) ? changed : al_bool((!al_truthy(same)))));
+    }
+  }
+}
+
+/** Iterate sweeps to the greatest fixed point. */
+export function xaBeWasmSsyncFix(blks: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, outs: unknown): unknown {
+  const r = xaBeWasmSsyncSweep(blks, 0n, n, preds, bparams, across, outs, null);
+  if (al_truthy(head(r))) {
+    return xaBeWasmSsyncFix(blks, n, preds, bparams, across, tail(r));
+  } else {
+    return tail(r);
+  }
+}
+
+/** Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable). */
+export function xaBeWasmSsyncRecord(blks: unknown, i: unknown, n: unknown, preds: unknown, bparams: unknown, across: unknown, outs: unknown, skip: unknown): unknown {
+  if ((i >= n)) {
+    return skip;
+  } else {
+    const s = xaBeWasmSsyncIn(i, preds, outs, bparams);
+    return xaBeWasmSsyncRecord(blks, al_wrap((i + 1n)), n, preds, bparams, across, outs, (
+      (s === null)
+        ? skip
+        : (() => {
+          const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+          return tail(xaBeWasmSsyncInsts(insts, 0n, xaAirVNinsts(insts), i, s, across, skip));
+        })()
+    ));
+  }
+}
+
+/** Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed). */
+export function xaBeWasmSsyncSkip(blks: unknown, infos: unknown, n: unknown, across: unknown, bparams: unknown): unknown {
+  if ((al_len(across) === 0n)) {
+    return new Map();
+  } else {
+    const preds = xaBeWasmSsyncPreds(infos, 0n, n, new Map());
+    const outs = xaBeWasmSsyncFix(blks, n, preds, bparams, across, new Map());
+    return xaBeWasmSsyncRecord(blks, 0n, n, preds, bparams, across, outs, new Map());
   }
 }
 
@@ -3026,7 +3331,19 @@ export function xaBeWasmKeepNames(names: unknown, i: unknown, remap: unknown, ac
   } else if (((remap.get(i) ?? null) === null)) {
     return xaBeWasmKeepNames(tail(names), al_wrap((i + 1n)), remap, acc);
   } else {
-    return xaBeWasmKeepNames(tail(names), al_wrap((i + 1n)), remap, cons(head(names), acc));
+    return xaBeWasmKeepNames(tail(names), al_wrap((i + 1n)), remap, cons(xaBeWasmDebugName(head(names)), acc));
+  }
+}
+
+/**
+ * Name-section name of a function: closure-entry thunks (`__thunk_<f>`, one argument-unpacking trampoline per
+ * closure-callable function) stay unnamed, since the next stack frame already names their callee.
+ */
+export function xaBeWasmDebugName(nm: unknown): unknown {
+  if ((stringp(nm) && (al_len(nm) > 8n) && al_equal(al_sub(nm, 0n, 8n), "__thunk_"))) {
+    return null;
+  } else {
+    return nm;
   }
 }
 
