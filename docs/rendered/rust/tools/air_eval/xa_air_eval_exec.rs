@@ -280,6 +280,21 @@ fn xaire_call_rt_num_str(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val
                     )
                 )
             }
+            "rt_b_list_to_vec" => {
+                xaire_req_arity(
+                    1,
+                    "rt_b_list_to_vec",
+                    vals,
+                    xaire_ok_star_(
+                        (elems(xaire_flatten_apply_tail(nth(0, vals), dgen, mem, None)))(),
+                        if (xaire_list_len(elems) > 33554432) {
+                            xaire_trap("bounds", "rt_b_list_to_vec: vector size out of range")
+                        } else {
+                            (true, vec![xaire_wrap_arena(xaire_list_to_vec(elems), astk)])
+                        }
+                    )
+                )
+            }
             "rt_b_vec_len" | "rt_b_length" => {
                 xaire_req_arity(
                     1,

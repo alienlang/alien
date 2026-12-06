@@ -198,6 +198,18 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
         )
     ) if al_equal(__xar_k, "rt_b_vec_make") else (xaire_req_arity(
         1,
+        "rt_b_list_to_vec",
+        vals,
+        xaire_ok_star_(
+            (elems(xaire_flatten_apply_tail(nth(0, vals), dgen, mem, None)))(),
+            (
+                xaire_trap("bounds", "rt_b_list_to_vec: vector size out of range")
+                if (xaire_list_len(elems) > 33554432)
+                else (True, [xaire_wrap_arena(xaire_list_to_vec(elems), astk)])
+            )
+        )
+    ) if al_equal(__xar_k, "rt_b_list_to_vec") else (xaire_req_arity(
+        1,
         rname,
         vals,
         xaire_ok_star_(
@@ -371,7 +383,7 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
                 else xaire_trap("type", "rt_b_string_to_symbol expects string")
             )
         )
-    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st))))))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st)))))))))))))))))))))))))(rname))
 
 # Runtime routines for symbol/int/f64 conversions, list `nth`/`reverse`, string append and map
 # construction/length, falling through to `xaire-call-rt-map`.
