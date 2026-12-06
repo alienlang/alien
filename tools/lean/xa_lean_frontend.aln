@@ -1210,7 +1210,8 @@
           (equal s "vector") (equal s "pvec") (equal s "map")
           (equal s "pid") (equal s "any") (equal s "val") (equal s "strbuf")
           (equal s "list") (equal s "pair") (equal s "fn")
-          (equal s "function") (equal s "future")))))
+          (equal s "function") (equal s "future")
+          (string-eq-at s 0 "__xal_rec")))))
 
 ;; Typed runtime guards of the AVal model (see the SOUNDNESS POLICY): AOT enforces runtime parameter, return,
 ;; and struct/data constructor field guards across i64 (61-bit fixnum, 64-bit for raw all-i64 structs), nullable
