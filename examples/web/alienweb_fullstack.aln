@@ -92,13 +92,17 @@
       (send (car cs) msg)
       (hub-send-all (cdr cs) msg))))
 
-;; Actor loop maintaining bounded live WS and SSE subscribers.
+;; Actor loop maintaining bounded live WS and SSE subscribers with automatic DOWN cleanup.
 (def- hub-loop ((cs (list (pid ClientPush)))) -> bool !actors
   (recv-match
     ((HubJoin ref c reply)
-     (if (fx>= (len cs) (MAX-LIVE-CLIENTS))
-       (progn (send reply (HubJoinRep ref nil)) (hub-loop cs))
-       (progn (send reply (HubJoinRep ref t)) (hub-loop (cons c cs)))))
+     (let ((cs0 (hub-remove cs c nil)))
+       (if (fx>= (len cs0) (MAX-LIVE-CLIENTS))
+         (progn (send reply (HubJoinRep ref nil)) (hub-loop cs0))
+         (progn
+           (monitor c)
+           (send reply (HubJoinRep ref t))
+           (hub-loop (cons c cs0))))))
     ((HubLeave c)
      (hub-loop (hub-remove cs c nil)))
     ((HubBroadcast eid payload)
@@ -109,7 +113,9 @@
      (hub-loop cs))
     ((HubStop)
      (hub-send-all cs (PushClose))
-     t)))
+     t)
+    ((list 'down from _reason)
+     (hub-loop (hub-remove cs from nil)))))
 
 ;; Wait for a HubJoinRep matching ref within dl-ns.
 (def- wait-hub-join ((ref i64) (dl-ns i64)) -> bool (!io !actors)
@@ -125,7 +131,9 @@
   (let* ((ref (net/acr-monotonic-ns))
          ((me (pid HubReply)) (self)))
     (send hub (HubJoin ref c me))
-    (wait-hub-join ref (fx+ ref 2000000000))))
+    (if (wait-hub-join ref (fx+ ref 2000000000))
+      t
+      (progn (send hub (HubLeave c)) nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. MVCC Board Store Actor (Items + 61-bit Counter + CDC Publish)
@@ -472,22 +480,45 @@
       ((res/Ok s) s)
       ((res/Err e) (error e)))))
 
-;; Dispatch POST /rpc through pure ALNR v1 validation then evaluate against MVCC BoardStore.
-(def- handle-rpc-req ((svc (rpc/RpcService !pure)) (board (pid BoardCmd)) (req wt/WebReq) (env wt/ReqEnv))
-  -> wt/WebResp (!io !actors)
-  (let ((r0 (rpc/rpc-dispatch-alnr-http svc "eval" req env)))
-    (if (not (fx= (wt/webresp-status r0) 200))
-      r0
-      (let ((pl (match (wt/webresp-body r0) ((wt/RespBytes b) b) (_ ""))))
-        (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
-          ((res/Err e) (wt/resp-with-header (wt/resp-text 400 e) "x-alien-rpc-status" (str (wt/RPC-INVALID-ARGUMENT))))
-          ((res/Ok p1)
-           (match (board-eval-rpc board (car p1))
-             ((res/Err e) (wt/resp-with-header (wt/resp-text 500 e) "x-alien-rpc-status" (str (wt/RPC-INTERNAL))))
-             ((res/Ok v)
-              (let ((out (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) v))))
-                (wt/resp-with-header (wt/resp-bytes 200 "application/x-alien-rpc" out)
-                  "x-alien-rpc-status" "0"))))))))))
+;; True iff s appears in string list xs.
+(def- str-member-p ((s str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (str-member-p s (cdr xs)))))
+
+;; True iff Origin header is absent or matches one of the allowed loopback origins.
+(def- origin-valid-opt-p ((req wt/WebReq) (origins (list str))) -> bool
+  (let ((orig0 (wt/req-header-get req "origin")))
+    (or (null orig0) (str-member-p (wt/trim-ows orig0) origins))))
+
+;; True iff Content-Type header matches want (case-insensitive media type before optional ';').
+(def- req-ct-is-p ((req wt/WebReq) (want str)) -> bool
+  (let ((ct (wt/req-header-get req "content-type")))
+    (if (null ct)
+      nil
+      (let* ((semi (bytes-find-byte ct 0 59))
+             (ess (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
+        (equal ess want)))))
+
+;; Dispatch POST /rpc through Origin check and pure ALNR v1 validation then evaluate against MVCC BoardStore.
+(def- handle-rpc-req ((svc (rpc/RpcService !pure)) (board (pid BoardCmd)) (origins (list str))
+                      (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  (if (not (origin-valid-opt-p req origins))
+    (wt/resp-with-header (wt/resp-text 403 "Origin not permitted") "x-content-type-options" "nosniff")
+    (let ((r0 (rpc/rpc-dispatch-alnr-http svc "eval" req env)))
+      (if (not (fx= (wt/webresp-status r0) 200))
+        r0
+        (let ((pl (match (wt/webresp-body r0) ((wt/RespBytes b) b) (_ ""))))
+          (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+            ((res/Err e) (wt/resp-with-header (wt/resp-text 400 e) "x-alien-rpc-status" (str (wt/RPC-INVALID-ARGUMENT))))
+            ((res/Ok p1)
+             (match (board-eval-rpc board (car p1))
+               ((res/Err e) (wt/resp-with-header (wt/resp-text 500 e) "x-alien-rpc-status" (str (wt/RPC-INTERNAL))))
+               ((res/Ok v)
+                (let ((out (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) v))))
+                  (wt/resp-with-header (wt/resp-bytes 200 "application/x-alien-rpc" out)
+                    "x-alien-rpc-status" "0")))))))))))
 
 ;; Build the startup StaticBundle containing /app.js plus optional /wasm_bridge.mjs and /wasm_rpc.wasm.
 (def- build-static-bundle ((port i64) (wasm-bytes (? str)) (bridge-bytes (? str))) -> sb/StaticBundle
@@ -520,25 +551,32 @@
     ((res/Ok r) r)
     ((res/Err e) (error (wt/web-err-msg e)))))
 
-;; Handle POST /api/items validating JSON body and writing to MVCC + CDC broadcast.
-(def- handle-create-item ((board (pid BoardCmd)) (req wt/WebReq)) -> wt/WebResp (!io !actors)
-  (let* ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) "")))
-         (parsed (json/parse-unique body)))
-    (if (or (not (car parsed)) (not (mapp (cdr parsed))))
-      (wt/resp-with-header (wt/resp-json 400 "{\"error\":\"invalid JSON object\"}") "x-content-type-options" "nosniff")
-      (let ((title (json/json-get-str (cdr parsed) "title" "")))
-        (cond
-          ((or (fx= (len title) 0) (fx> (len title) 4096))
-           (wt/resp-with-header (wt/resp-json 400 "{\"error\":\"title must be 1..4096 bytes\"}")
-             "x-content-type-options" "nosniff"))
-          (t
-           (match (board-create-item board title)
-             ((res/Err e) (wt/resp-text 503 e))
-             ((res/Ok cr)
-              (let ((j (cat "{\"ok\":true,\"id\":" (str (boardcreated-id cr))
-                            ",\"tx\":" (str (boardcreated-tx cr))
-                            ",\"title\":" (json/quote-str (boardcreated-title cr)) "}")))
-                (wt/resp-with-header (wt/resp-json 201 j) "x-content-type-options" "nosniff"))))))))))
+;; Handle POST /api/items validating Origin, application/json Content-Type, and JSON body.
+(def- handle-create-item ((board (pid BoardCmd)) (origins (list str)) (req wt/WebReq)) -> wt/WebResp (!io !actors)
+  (cond
+    ((not (origin-valid-opt-p req origins))
+     (wt/resp-with-header (wt/resp-json 403 "{\"error\":\"Origin not permitted\"}") "x-content-type-options" "nosniff"))
+    ((not (req-ct-is-p req "application/json"))
+     (wt/resp-with-header (wt/resp-json 415 "{\"error\":\"Unsupported Media Type: expected application/json\"}")
+       "x-content-type-options" "nosniff"))
+    (t
+     (let* ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) "")))
+            (parsed (json/parse-unique body)))
+       (if (or (not (car parsed)) (not (mapp (cdr parsed))))
+         (wt/resp-with-header (wt/resp-json 400 "{\"error\":\"invalid JSON object\"}") "x-content-type-options" "nosniff")
+         (let ((title (json/json-get-str (cdr parsed) "title" "")))
+           (cond
+             ((or (fx= (len title) 0) (fx> (len title) 4096))
+              (wt/resp-with-header (wt/resp-json 400 "{\"error\":\"title must be 1..4096 bytes\"}")
+                "x-content-type-options" "nosniff"))
+             (t
+              (match (board-create-item board title)
+                ((res/Err e) (wt/resp-text 503 e))
+                ((res/Ok cr)
+                 (let ((j (cat "{\"ok\":true,\"id\":" (str (boardcreated-id cr))
+                               ",\"tx\":" (str (boardcreated-tx cr))
+                               ",\"title\":" (json/quote-str (boardcreated-title cr)) "}")))
+                   (wt/resp-with-header (wt/resp-json 201 j) "x-content-type-options" "nosniff"))))))))))))
 
 ;; Runtime context shared across all accepted HTTP/WS/SSE connection workers.
 (struct AppCtx
@@ -561,8 +599,8 @@
        (3 (wt/resp-with-header
             (wt/resp-json 200 (board-snap-json (board-snapshot (appctx-board ctx)) (appctx-schema-hash ctx)))
             "x-content-type-options" "nosniff"))
-       (4 (handle-create-item (appctx-board ctx) req))
-       (5 (handle-rpc-req (appctx-svc ctx) (appctx-board ctx) req env))
+       (4 (handle-create-item (appctx-board ctx) (appctx-origins ctx) req))
+       (5 (handle-rpc-req (appctx-svc ctx) (appctx-board ctx) (appctx-origins ctx) req env))
        (6 (sb/static-bundle-handle-req (appctx-bundle ctx) req env))
        (else (wt/resp-text 404 "Not Found"))))
     ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
@@ -608,13 +646,6 @@
           (if (or (null chunk) (fx= (len chunk) 0))
             (res/Err 400)
             (read-h1-body fd (cat buf chunk) need dl-ns)))))))
-
-;; True iff s appears in string list xs.
-(def- str-member-p ((s str) (xs (list str))) -> bool
-  (cond
-    ((null xs) nil)
-    ((equal (car xs) s) t)
-    (t (str-member-p s (cdr xs)))))
 
 ;; Drain pending LiveHub delta pushes onto an upgraded WebSocket fd.
 (def- drain-ws-pushes ((fd i64) (idle-ns i64)) -> bool (!io !actors)
@@ -704,10 +735,8 @@
 ;; Handle GET /events live streaming SSE with loopback Host and optional Origin check.
 (def- handle-sse-stream ((ctx AppCtx) (fd i64) (req wt/WebReq)) -> bool (!io !actors)
   (let* ((h0 (wt/req-header-get req "host"))
-         (host (if (null h0) (wt/webreq-authority req) h0))
-         (orig0 (wt/req-header-get req "origin"))
-         (orig-bad (and (not (null orig0)) (not (str-member-p (wt/trim-ows orig0) (appctx-origins ctx))))))
-    (if (or (not (dhost/dev-host-valid-host-p host)) orig-bad)
+         (host (if (null h0) (wt/webreq-authority req) h0)))
+    (if (or (not (dhost/dev-host-valid-host-p host)) (not (origin-valid-opt-p req (appctx-origins ctx))))
       (let ((w "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
         (write-all-tcp fd w 0 (len w) 2000))
       (let (((me (pid ClientPush)) (self)))
@@ -744,8 +773,11 @@
                      (cl (if (srv/h1head-has-cl h) (srv/h1head-content-len h) 0))
                      (base-req (wt/make-webreq (wt/ProtoH1) meth path (srv/h1head-raw-query h)
                                  (srv/h1head-authority h) (srv/h1head-headers h) (vec)
-                                 (wt/ReqEmpty) "127.0.0.1" "" 0 "")))
+                                 (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+                     (h0 (wt/req-header-get base-req "host"))
+                     (host (if (null h0) (wt/webreq-authority base-req) h0)))
                 (cond
+                  ((not (dhost/dev-host-valid-host-p host)) (write-h1-err fd 403))
                   ((and (equal path "/ws") (not (null (wt/req-header-get base-req "upgrade"))))
                    (handle-ws-upgrade ctx fd base-req extra))
                   ((and (equal path "/events") (equal meth "GET"))
