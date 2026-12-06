@@ -210,9 +210,41 @@
                 (equal (up/multipartpart-content-type (car ps)) "application/octet-stream")))
           (_ nil))))))
 
+;; The single part of a one-part parse result, or nil.
+(def- one-part ((r (res/Result (list up/MultipartPart) up/MultipartErr))) -> (? up/MultipartPart)
+  (match r
+    ((res/Ok ps) (if (fx= (len ps) 1) (car ps) nil))
+    (_ nil)))
+
+;; Opus-Rev1 R85: Content-Type and Content-Disposition parameters split at every ';', so a quoted value holding one
+;; (filename="a;b.txt", as browsers send for such a file) was cut mid-string and rejected with 400.
+(def- test-quoted-semicolons () -> bool
+  (let* ((cfg (up/multipart-default-cfg))
+         (pre "--B\r\nContent-Disposition: form-data; ")
+         (post "\r\n\r\nhello\r\n--B--\r\n")
+         (p-fn (one-part (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"a;b.txt\"" post))))
+         (p-name (one-part (up/multipart-parse cfg "B" (cat pre "name=\"x;y\"" post))))
+         (p-esc (one-part (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"q\\\";r.txt\"" post))))
+         (p-smug (one-part (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"x;filename=evil.exe\"" post))))
+         (r-open (up/multipart-parse cfg "B" (cat pre "name=\"f\"; filename=\"a;b.txt" post))))
+    (and
+      (chk "quoted-semicolon-filename"
+        (and (not (null p-fn)) (equal (up/multipartpart-filename p-fn) "ab.txt")
+             (equal (up/multipartpart-data p-fn) "hello")))
+      (chk "quoted-semicolon-name" (and (not (null p-name)) (equal (up/multipartpart-name p-name) "x;y")))
+      (chk "escaped-quote-then-semicolon"
+        (and (not (null p-esc)) (equal (up/multipartpart-filename p-esc) "qr.txt")))
+      (chk "quoted-semicolon-no-param-smuggling"
+        (and (not (null p-smug)) (equal (up/multipartpart-filename p-smug) "xfilename=evil.exe")))
+      (chk "unclosed-quote-still-400"
+        (match r-open ((res/Err e) (fx= (up/multiparterr-status e) 400)) (_ nil)))
+      (chk "boundary-after-quoted-semicolon"
+        (match (up/multipart-extract-boundary "multipart/form-data; note=\"a;b\"; boundary=XyZ")
+          ((res/Ok b) (equal b "XyZ")) (_ nil))))))
+
 ;; Run all exp.web.upload tests.
 (def main () -> i64
   (if (and (test-extract-boundary) (test-sanitize-filename)
-           (test-streaming-parity) (test-limits-and-errors))
+           (test-streaming-parity) (test-limits-and-errors) (test-quoted-semicolons))
     0
     1))
