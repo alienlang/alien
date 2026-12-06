@@ -918,15 +918,16 @@ end, 0, nil};
 end, 0, nil}
     end.
 
-%% An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
-%% TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+%% An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
+%% stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 % -spec xca_tc_region_join(xai_cfg_map(), any()) -> any().
 xca_tc_region_join(C, V) ->
     R = maps:get("tcb", maps:get("store", C, nil), nil),
-    case ((R =:= nil orelse R =:= []) orelse
-        al_null(case al_at(R, 0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_at(R, 1) end)) of
-        true -> V;
-        false -> xct_join(V, xct_mk(true, 0, 0, nil, nil, nil, nil))
+    case (al_truthy(maps:get("unkst", C, nil)) orelse
+        ((not (R =:= nil orelse R =:= [])) andalso
+            (not al_null(case al_at(R, 0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_at(R, 1) end)))) of
+        true -> xct_join(V, xct_mk(true, 0, 0, nil, nil, nil, nil));
+        false -> V
     end.
 
 %% True when base value b may point into the thread control block.
@@ -936,7 +937,7 @@ xca_tc_p(B) ->
     ((not (Rs =:= nil orelse Rs =:= [])) andalso maps:is_key("tcb", Rs)).
 
 %% Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-%% block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+%% block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
 % -spec xca_st(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
 xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
     Base = xcb_reg(St, B),
@@ -944,8 +945,12 @@ xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
         true -> xca_tc_off(Base, Disp);
         false -> nil
     end,
-    C1 = case (al_truthy(xca_tc_p(Base)) andalso
-        (al_truthy(xct_s(V)) orelse al_truthy(xct_store_taint(C, V)))) of
+    TcP = case xca_tc_p(Base) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Ix >= 0) of true -> xca_tc_p(xcb_reg(St, Ix)); false -> nil end
+    end,
+    C1 = case (al_truthy(TcP) andalso (al_truthy(xct_s(V)) orelse al_truthy(xct_store_taint(C, V)))) of
         true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
         false -> C
     end,
