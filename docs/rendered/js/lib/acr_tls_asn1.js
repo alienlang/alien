@@ -1912,8 +1912,9 @@ function acr_tls_asn1__decimalAt(s, off, v) {
 
 /**
  * Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
- * /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
- * 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
+ * /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
+ * 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
+ * unsynced or local-time hardware RTCs).
  */
 /** @caps !fs-ro @returns {bigint} */
 function acr_tls_asn1__x509NowSeconds() {
@@ -1931,7 +1932,8 @@ function acr_tls_asn1__x509NowSeconds() {
     const rtcS = readFile("/sys/class/rtc/rtc0/since_epoch");
     if (((al_len(rtcS) > 0n) && (al_at(rtcS, 0n) >= 48n) && (al_at(rtcS, 0n) <= 57n))) {
       const rtc = acr_tls_asn1__decimalAt(rtcS, 0n, 0n);
-      if (((rtc >= procNow) && (al_wrap((rtc - procNow)) <= 2n))) {
+      const diff = al_wrap((rtc - procNow));
+      if (((diff >= -1n) && (diff <= 3n))) {
         return rtc;
       } else {
         return procNow;

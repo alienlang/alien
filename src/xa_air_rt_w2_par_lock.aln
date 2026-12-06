@@ -870,6 +870,9 @@
                       (if (or (!= cgen gen) (u< cnt ab)) (break))
                       (let-mv ((old i64) (ok b1)) (cas i64 slot_p 0 cur (- cur ab))
                         (if ok (break))))))))))
+        ;; A pool output arena image (rt_w2p_poa_alloc: [msg] is its chunk) drops its reference to that chunk.
+        (if (== ab 1)
+          (tailcall "rt_w2p_poa_unref" (load i64 mp 0)))
         (if (== ab 256)
           (let ((sc i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
             (if (!= sc 0)

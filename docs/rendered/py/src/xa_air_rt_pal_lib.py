@@ -192,6 +192,7 @@ def xa_air_rt_pal_lib_lifecycle_state():
                     [sym("and"), [sym("!="), sym("rb"), 0], [sym(">"), sym("rcap"), 0]],
                     [sym("call-void"), "rt_pal_munmap_raw", sym("rb"), [sym("shl"), sym("rcap"), 3]]
                 ],
+                [sym("call-void"), "rt_w2p_poa_drop", [sym("+"), sym("sc"), 2672]],
                 [sym("if"), [sym("u>"), sym("nc"), 64], [sym("set!"), sym("nc"), 64]],
                 [
                     sym("let"),

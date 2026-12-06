@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k
+;; After 10,000 direct and 1,000 chunked pmap-vec rounds of 16 KiB results reach the heap's steady state, as many again
+;; leave the resident set and the mapping count flat: output arena chunks, transfer blocks, parallel-decode
+;; reservations and job buffers are all recycled.
+
+;; Fill lanes [i, n) of v with a deterministic function of the item seed s.
+(def- fill ((v !f64-vec) (i i64) (n i64) (s f64)) -> !f64-vec
+  (if (fx>= i n) v (fill (f64-vec-set v i (f64* (f64 (fx+ i 1)) s)) (fx+ i 1) n s)))
+
+;; Item indexes 0..n-1.
+(def- indexes ((i i64) (acc (list i64))) -> (vec i64)
+  (if (< i 0) (apply vec acc) (indexes (- i 1) (cons i acc))))
+
+;; Run r rounds of m items with 16 KiB retained results, summing the last lane of the last item each round.
+(def- rounds ((r i64) (xs (vec i64)) (acc i64)) -> i64 !actors
+  (if (fx= r 0) acc
+    (let ((out (pmap-vec (lambda ((k i64)) (fill (f64-vec-make 2048 0.0) 0 2048 (f64 (fx+ k 1)))) xs)))
+      (rounds (fx- r 1) xs (fx+ acc (f64->int (f64-vec-ref (at out (fx- (len out) 1)) 2047)))))))
+
+;; Offset just past "VmRSS:" in a /proc status text, or the text length.
+(def- find-rss ((s str) (i i64)) -> i64
+  (cond ((>= (+ i 6) (len s)) i) ((equal (sub s i (+ i 6)) "VmRSS:") (+ i 6)) (t (find-rss s (+ i 1)))))
+
+;; Decimal number at offset i of s, skipping leading blanks.
+(def- digits ((s str) (i i64) (acc i64)) -> i64
+  (if (>= i (len s)) acc
+    (let ((c (byte s i)))
+      (cond ((and (>= c 48) (<= c 57)) (digits s (+ i 1) (+ (* acc 10) (- c 48))))
+            ((and (= acc 0) (or (= c 32) (= c 9))) (digits s (+ i 1) acc))
+            (t acc)))))
+
+;; Resident set size of this process in KiB.
+(def- rss-kb () -> i64 !fs-ro
+  (let ((s (read-file "/proc/self/status"))) (digits s (find-rss s 0) 0)))
+
+;; Number of newline-terminated lines in s from offset i.
+(def- lines ((s str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find s "\n" i)))
+    (if (< j 0) acc (lines s (+ j 1) (+ acc 1)))))
+
+;; Number of memory mappings of this process.
+(def- map-count () -> i64 !fs-ro
+  (lines (read-file "/proc/self/maps") 0 0))
+
+;; One pass: 10,000 direct rounds of 24 items, then 1,000 chunked rounds of 200 items.
+(def- pass () -> i64 !actors
+  (fx+ (rounds 10000 (indexes 23 nil) 0) (rounds 1000 (indexes 199 nil) 0)))
+
+;; A warm-up pass reaches the collector's steady heap; the second pass must not grow the resident set or the mappings.
+(def main () (!actors !fs-ro)
+  (let* ((warm (pass))
+         (rss0 (rss-kb))
+         (maps0 (map-count))
+         (again (pass))
+         (rss1 (rss-kb))
+         (maps1 (map-count)))
+    (list warm again (< (- rss1 rss0) 8192) (< (- maps1 maps0) 16))))

@@ -3529,6 +3529,11 @@ func xaAirRtW2pLockPart10() any {
 				},
 				[]any{
 					alSym("if"),
+					[]any{alSym("=="), alSym("ab"), 1},
+					[]any{alSym("tailcall"), "rt_w2p_poa_unref", []any{alSym("load"), alSym("i64"), alSym("mp"), 0}},
+				},
+				[]any{
+					alSym("if"),
 					[]any{alSym("=="), alSym("ab"), 256},
 					[]any{
 						alSym("let"),
