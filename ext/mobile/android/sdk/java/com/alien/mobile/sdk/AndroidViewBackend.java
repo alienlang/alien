@@ -719,6 +719,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+
+    private static void tintM3Children(View v, int color) {
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View c = vg.getChildAt(i);
+                if (c instanceof TextView) {
+                    ((TextView) c).setTextColor(color);
+                } else if (c instanceof ImageView) {
+                    ((ImageView) c).setColorFilter(color);
+                }
+                tintM3Children(c, color);
+            }
+        }
+    }
+
     private void applyChromeRole(NodeRecord rec, String role) {
         rec.chromeRole = role;
         View v = rec.view;
@@ -749,6 +765,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.hasRadius = true;
             rec.radiusPx = 16f * density;
             applyBackground(rec);
+            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B);
         } else if ("chrome:chip".equals(role)) {
             /* Material 3 Outlined FilterChip (8dp M3 corners, 1dp outline) */
             rec.hasBgColor = true;
@@ -769,6 +786,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.hasBorderWidth = false;
             rec.borderWidthPx = 0;
             applyBackground(rec);
+            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B);
         } else if ("chrome:action_btn".equals(role)) {
             /* Material 3 Tonal IconButton */
             rec.hasBgColor = true;
@@ -1275,6 +1293,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     @Override
     public void onCommitPublished(final long codeEpoch, final long viewEpoch, final long frameSeq) {
+        for (int i = 0; i < nodes.capacity(); i++) {
+            if (!nodes.isSlotOccupied(i)) continue; NodeRecord r = nodes.valueAt(i);
+            if (r != null && ("chrome:chip_active".equals(r.chromeRole)
+                    || "chrome:tab_active".equals(r.chromeRole)
+                    || "chrome:action_btn".equals(r.chromeRole))) {
+                tintM3Children(r.view, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B);
+            }
+        }
         checkUiThread();
         this.liveCodeEpoch = codeEpoch;
         this.liveViewEpoch = viewEpoch;
