@@ -1739,9 +1739,19 @@
        nil)
       (t (setop-types-compat-p lr rr lt rt (fx+ i 1) n))))
 
+  ;; Rows of set operation op (union, intersect or except; all-p keeps duplicates) over operands already converted to
+  ;; their unified column types, so equal converted values compare equal.
+  (def- setop-combine ((op str) (all-p bool) (lr (list (pvec s/DwVal))) (rr (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((equal op "union") (let ((cat-r (append lr rr))) (if all-p cat-r (su/dedup-rows-lp cat-r (make-map) nil))))
+      ((equal op "intersect") (su/intersect-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
+      ((equal op "except") (su/except-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
+      (t nil)))
+
   ;; Evaluate left-associative precedence-respecting set-operation tree in toks[lo..hi) (no outer tail). Operands of one
   ;; flat chain are siblings, so each is evaluated one nesting level below the chain however long the chain is (the
-  ;; chain itself is bounded by the token cap).
+  ;; chain itself is bounded by the token cap). Both operands are converted to their unified column types before
+  ;; their rows are compared.
   (def- eval-setop-core ((cfg s/DwExecConfig) (tables (map str c/DwTable))
                          (toks (pvec sp/SqlTok)) (lo i64) (hi i64) (depth i64)) -> (res/Result DwSqlResult s/DwErr)
     (let ((sop-pos (find-split-setop-lp toks lo hi 0 -1 -1)))
@@ -1766,18 +1776,10 @@
                     ((not (setop-types-compat-p lr rr (dwsqlresult-col-types lqr) (dwsqlresult-col-types rqr) 0 ln))
                      (res/Err (s/DwErrTypeError "set operation operands have incompatible column types")))
                     (t
-                     (let ((combined
-                             (cond
-                               ((equal op "union")
-                                (let ((cat-r (append lr rr))) (if all-p cat-r (su/dedup-rows-lp cat-r (make-map) nil))))
-                               ((equal op "intersect")
-                                (su/intersect-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
-                               ((equal op "except")
-                                (su/except-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
-                               (t nil))))
-                       (match (su/unify-setop-rows lr rr combined ln)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok tr) (res/Ok (make-dwsqlresult (dwsqlresult-col-names lqr) (car tr) (cdr tr)))))))))))))))))
+                     (match (su/unify-setop-rows lr rr ln)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok u) (res/Ok (make-dwsqlresult (dwsqlresult-col-names lqr) (car u)
+                                                             (setop-combine op all-p (car (cdr u)) (cdr (cdr u))))))))))))))))))
 
   ;; Number of top-level (paren depth 0) UNION / INTERSECT / EXCEPT keywords in toks[i..hi).
   (def- count-setops-d0 ((toks (pvec sp/SqlTok)) (i i64) (hi i64) (d i64) (acc i64)) -> i64
