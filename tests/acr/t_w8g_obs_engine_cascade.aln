@@ -1,0 +1,68 @@
+;;; tests/acr/t_w8g_obs_engine_cascade.aln -- Regression: an observer engine crash or kill must not take
+;;; down the actors it observes. Before the fix the engine linked every registered local actor, so killing
+;;; the engine (or any engine crash) killed each non-trapping observed actor with reason error.
+;;; Run: build/alien --acr --strict-types --lib-dir lib --file tests/acr/t_w8g_obs_engine_cascade.aln --bin /tmp/t
+
+(import acr_supervisor :as sup)
+(import acr_observer :as obs)
+
+;; Messages accepted by the observed worker.
+(data WMsg
+  (WPing (reply-to (pid WReply)) (val i64))
+  (WStop))
+
+;; Replies sent by the observed worker.
+(data WReply
+  (WPong (val i64)))
+
+;; Abort immediately with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_w8g_obs_engine_cascade FAIL: " label))))
+
+;; Unwrap a nullable value or abort with label.
+(def- (require-some v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "FAIL (nil): " label)) val))
+
+;; Non-trapping worker answering pings until told to stop.
+(def- worker-loop () -> sym !actors
+  (recv-match
+    ((WPing to v) (send to (WPong (fx+ v 1))) (worker-loop))
+    ((WStop) 'done)))
+
+;; Ping worker w and return its reply value, or -1 after a 2 s timeout.
+(def- ping ((w (pid WMsg)) (v i64)) -> i64 !actors
+  (send w (WPing (self) v))
+  (recv-match ((WPong r) r) ((:after 2000) -1)))
+
+;; Poll until the observer reports target as dead, returning t on success.
+(def- (wait-dead m) ((o obs/Observer) (target (pid m)) (tries i64)) -> bool (!io !actors)
+  (let ((info (obs/observer-process-info o target)))
+    (cond
+      ((and (not (null info)) (eq (obs/obsprocess-status info) 'dead)) t)
+      ((fx<= tries 0) nil)
+      (t (progn (recv-match ((:after 20) t)) (wait-dead o target (fx- tries 1)))))))
+
+;; Re-arm a released watch without stacking, then kill the engine and check the observed worker survives.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
+  (let* ((o1 (require-some "observer-start" (obs/observer-start-opts 0 (obs/make-obsopts 64 nil "cascade-node" nil 5000))))
+         ((w (pid WMsg)) (spawn worker-loop nil))
+         ((w2 (pid WMsg)) (spawn worker-loop nil)))
+    ;; Release and re-arm one watch: the active watch count drops to 0 and comes back to 1 (no stacking).
+    (obs/observer-register o1 w2 "w2" "worker" nil)
+    (check "unreg-w2" (obs/observer-unregister o1 w2))
+    (check "released-watch-0" (fx= (obs/obsinternals-monitored-count (obs/observer-internals o1)) 0))
+    (obs/observer-register o1 w2 "w2" "worker" nil)
+    (check "rearmed-watch-1" (fx= (obs/obsinternals-monitored-count (obs/observer-internals o1)) 1))
+    (send w2 (WStop))
+    (check "rearmed-death-tracked" (wait-dead o1 w2 100))
+    ;; Kill the engine while w is registered: w must keep running.
+    (obs/observer-register o1 w "w" "worker" nil)
+    (monitor w)
+    (sup/exit-actor (obs/observer-pid o1) 'kill)
+    (let ((why (recv-match ((list 'down p r) :when (equal p w) r) ((:after 500) 'alive))))
+      (check "worker-survives-engine-kill" (eq why 'alive)))
+    (check "worker-still-responds" (fx= (ping w 41) 42))
+    (obs/observer-stop o1)
+    (send w (WStop))
+    (print "PASS t_w8g_obs_engine_cascade")
+    0))

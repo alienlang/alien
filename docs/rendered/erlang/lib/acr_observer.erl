@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 120 fns, 17 structs | 52 effectful]
+% [Alien pure view (erlang) | 122 fns, 17 structs | 52 effectful]
 % effects: spawn=1
 -module(acr_observer).
 -export([obs_json_escape/1, obs_html_escape/1, observer_default_opts/0, observer_port/1, observer_ws_port/1, observer_kill_token/1, observer_pid/1, observer_start_opts_with_token/3, observer_start_opts/2, observer_start/1, observer_stop/1, observer_register/5, observer_unregister/2, observer_record_metric/4, observer_record_event/6, observer_processes/1, observer_process_info/2, observer_summary/1, observer_internals/1, observer_register_supervisor/8, observer_unregister_supervisor/2, observer_record_restart/3, observer_tree/1, observer_events/1]).
@@ -565,6 +565,30 @@ allowed_origin_p(Origin, HttpPort) ->
                         (Origin =:= "http://[::1]"))))
         end
     end.
+
+%% Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
+%% DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
+% local
+% -spec loopback_host_p(string()) -> boolean().
+loopback_host_p(Host0) ->
+    Host = string:lowercase(Host0),
+    N = al_len(Host),
+    C = case al_truthy(string_eq_at(Host, 0, "127.0.0.1")) of
+        true -> 9;
+        false -> case al_truthy(string_eq_at(Host, 0, "localhost")) of
+            true -> 9;
+            false -> case al_truthy(string_eq_at(Host, 0, "[::1]")) of
+                true -> 5;
+                false -> -1
+            end
+        end
+    end,
+    ((N =:= 0) orelse
+        ((C >= 0) andalso
+            ((N =:= C) orelse
+                ((al_at(Host, C) =:= 58) andalso
+                    (parse_pos_i64(al_sub(Host, al_wrap((C + 1)), N)) =< 65535) andalso
+                    (parse_pos_i64(al_sub(Host, al_wrap((C + 1)), N)) > 0))))).
 
 %% Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
 % local
@@ -1285,41 +1309,45 @@ target_still_tracked_p(St, Target) ->
         maps:is_key(Target, obsstate_sup_pid_to_id(St)) orelse
         maps:is_key(as_ws_sub_key(Target), obsstate_ws_subs(St))).
 
-%% Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0).
+%% Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
+%% target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
+%% a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
 % local
 % !caps: !actors
 % -spec ensure_monitored(#{obstargetpid() => integer()}, obstargetpid(), integer()) -> #{obstargetpid() => integer()}.
 ensure_monitored(Mon, Target, MyNode) ->
     case maps:is_key(Target, Mon) of
-        true -> Mon;
+        true -> case (maps:get(Target, Mon, nil) < 0) of
+            true -> al_put(Mon, Target, 0);
+            false -> Mon
+        end;
         false -> case al_truthy(is_remote_pid_p(Target, MyNode)) of
             true -> Mref = erlang:monitor(process, Target),
             al_put(Mon, Target, case is_number(Mref) of
     true -> al_wrap((Mref + 0));
     false -> 0
 end);
-            false -> acr_supervisor:link(Target),
+            false -> erlang:monitor(process, Target),
             al_put(Mon, Target, 0)
         end
     end.
 
-%% Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote).
+%% Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
+%% it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
 % local
 % !caps: !actors
 % -spec unwatch_target(#{obstargetpid() => integer()}, obstargetpid()) -> #{obstargetpid() => integer()}.
 unwatch_target(Mon, Target) ->
     case (not maps:is_key(Target, Mon)) of
         true -> Mon;
-        false ->
-            Mref = maps:get(Target, Mon, nil),
-            case (Mref > 0) of
-                true -> a___acr_rt_demonitor(Mref);
-                false -> acr_supervisor:unlink(Target)
-            end,
+        false -> case (maps:get(Target, Mon, nil) =< 0) of
+            true -> al_put(Mon, Target, -1);
+            false -> a___acr_rt_demonitor(maps:get(Target, Mon, nil)),
             maps:remove(Target, Mon)
+        end
     end.
 
-%% Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices.
+%% Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
 % local
 % !caps: !actors
 % -spec unwatch_all_loop(list(obstargetpid()), #{obstargetpid() => integer()}) -> boolean().
@@ -1327,17 +1355,28 @@ unwatch_all_loop(Ks, Mon) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
         false ->
-            K = al_car(Ks),
-            case maps:is_key(K, Mon) of
-                true ->
-                    Mref = maps:get(K, Mon, nil),
-                    case (Mref > 0) of
-                        true -> a___acr_rt_demonitor(Mref);
-                        false -> acr_supervisor:unlink(K)
-                    end;
+            case (maps:is_key(al_car(Ks), Mon) andalso (maps:get(al_car(Ks), Mon, nil) > 0)) of
+                true -> a___acr_rt_demonitor(maps:get(al_car(Ks), Mon, nil));
                 false -> nil
             end,
             unwatch_all_loop(al_cdr(Ks), Mon)
+    end.
+
+%% Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
+% local
+% -spec active_watch_count(list(obstargetpid()), #{obstargetpid() => integer()}, integer()) -> integer().
+active_watch_count(Ks, Mon, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            active_watch_count(
+                al_cdr(Ks),
+                Mon,
+                case (maps:get(al_car(Ks), Mon, nil) >= 0) of
+                    true -> al_wrap((Acc + 1));
+                    false -> Acc
+                end
+            )
     end.
 
 %% Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
@@ -1350,7 +1389,7 @@ handle_down_notice(St, DeadPid, Reason) ->
     IsCrash = ((not (Reason =:= normal)) andalso (not (Reason =:= shutdown))),
     Mon0 = obsstate_monitored(St),
     Mon1 = case maps:is_key(DeadPid, Mon0) of
-        true -> unwatch_target(Mon0, DeadPid);
+        true -> maps:remove(DeadPid, Mon0);
         false -> Mon0
     end,
     Subs0 = obsstate_ws_subs(St),
@@ -2002,7 +2041,7 @@ obs_engine_loop(St) ->
                 obsstate_dead_q_len(St),
                 obsstate_sup_dead_count(St),
                 obsstate_sup_dead_q_len(St),
-                al_len(obsstate_monitored(St))
+                active_watch_count(maps:keys(obsstate_monitored(St)), obsstate_monitored(St), 0)
             )}
         ),
         obs_engine_loop(St);
@@ -2102,7 +2141,7 @@ obs_engine_loop(St) ->
         shutdown
     end.
 
-%% Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready.
+%% Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready.
 % local
 % !caps: (!io !actors !try)
 % -spec obs_engine_entry(pid(), integer(), obsopts()) -> atom().
@@ -2444,30 +2483,33 @@ obs_http_dispatch(Engine, Opts, KillToken, HtmlBody, Req) ->
     Method = req_str(Req, ':method'),
     Path = req_str(Req, ':path'),
     Query = req_str(Req, ':query'),
-    case ((Method =:= "GET") andalso (Path =:= "/")) of
-        true -> http_html_resp(200, HtmlBody);
-        false -> case ((Method =:= "GET") andalso (Path =:= "/api/summary")) of
-            true -> Ref = next_rpc_ref(),
-            http_json_rpc_resp(Engine, Ref, {obsgetsummaryjson, self(), Ref});
-            false -> case ((Method =:= "GET") andalso (Path =:= "/api/processes")) of
-                true -> Ref_1 = next_rpc_ref(),
-                http_json_rpc_resp(Engine, Ref_1, {obsgetprocessesjson, self(), Ref_1});
-                false -> case ((Method =:= "GET") andalso (Path =:= "/api/tree")) of
-                    true -> Ref_2 = next_rpc_ref(),
-                    http_json_rpc_resp(Engine, Ref_2, {obsgettreejson, self(), Ref_2});
-                    false -> case ((Method =:= "GET") andalso (Path =:= "/api/events")) of
-                        true -> Ref_3 = next_rpc_ref(),
-                        http_json_rpc_resp(Engine, Ref_3, {obsgeteventsjson, self(), Ref_3});
-                        false -> case ((Method =:= "POST") andalso (Path =:= "/api/kill")) of
-                            true -> handle_http_kill(
-                                Engine,
-                                Opts,
-                                KillToken,
-                                Query,
-                                req_header(Req, "origin"),
-                                req_header(Req, "x-observer-token")
-                            );
-                            false -> http_json_resp(404, "{\"error\":\"not_found\"}")
+    case (not al_truthy(loopback_host_p(req_header(Req, "host")))) of
+        true -> http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}");
+        false -> case ((Method =:= "GET") andalso (Path =:= "/")) of
+            true -> http_html_resp(200, HtmlBody);
+            false -> case ((Method =:= "GET") andalso (Path =:= "/api/summary")) of
+                true -> Ref = next_rpc_ref(),
+                http_json_rpc_resp(Engine, Ref, {obsgetsummaryjson, self(), Ref});
+                false -> case ((Method =:= "GET") andalso (Path =:= "/api/processes")) of
+                    true -> Ref_1 = next_rpc_ref(),
+                    http_json_rpc_resp(Engine, Ref_1, {obsgetprocessesjson, self(), Ref_1});
+                    false -> case ((Method =:= "GET") andalso (Path =:= "/api/tree")) of
+                        true -> Ref_2 = next_rpc_ref(),
+                        http_json_rpc_resp(Engine, Ref_2, {obsgettreejson, self(), Ref_2});
+                        false -> case ((Method =:= "GET") andalso (Path =:= "/api/events")) of
+                            true -> Ref_3 = next_rpc_ref(),
+                            http_json_rpc_resp(Engine, Ref_3, {obsgeteventsjson, self(), Ref_3});
+                            false -> case ((Method =:= "POST") andalso (Path =:= "/api/kill")) of
+                                true -> handle_http_kill(
+                                    Engine,
+                                    Opts,
+                                    KillToken,
+                                    Query,
+                                    req_header(Req, "origin"),
+                                    req_header(Req, "x-observer-token")
+                                );
+                                false -> http_json_resp(404, "{\"error\":\"not_found\"}")
+                            end
                         end
                     end
                 end

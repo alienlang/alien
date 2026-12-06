@@ -440,6 +440,14 @@
                      (run-a64-lib-case-flags t66 acr-comp alien-cli "t37_acr_observer" "4" 180 verbose
                        (list "--strict-types"))
                      t66))
+              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t67 acr-comp alien-cli "t_w8g_obs_dns_rebind" "4" 180 verbose
+                       (list "--strict-types"))
+                     t67))
+              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t67 acr-comp alien-cli "t_w8g_obs_engine_cascade" "4" 180 verbose
+                       (list "--strict-types"))
+                     t67))
               (t68 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t67 acr-comp alien-cli "t_hunt_acr_rt" "4" 120 verbose)
                      t67))

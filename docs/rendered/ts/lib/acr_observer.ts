@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 17 structs | 52 effectful]
+// [Alien pure view (ts) | 122 fns, 17 structs | 52 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -545,6 +545,33 @@ export namespace acr_observer {
         )
       );
     }
+  }
+
+  /**
+   * Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
+   * DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
+   */
+  // local
+  function loopbackHostP(host0: string): boolean {
+    const host = stringDowncase(host0);
+    const n = al_len(host);
+    const c = (al_truthy(stringEqAt(host, 0n, "127.0.0.1")) ? 9n : (al_truthy(stringEqAt(host, 0n, "localhost")) ? 9n : (al_truthy(stringEqAt(host, 0n, "[::1]")) ? 5n : -1n)));
+    return (
+      al_bool((n === 0n)) ||
+      (
+        al_bool((c >= 0n)) &&
+        (
+          al_bool((n === c)) ||
+          (
+            al_bool((al_at(host, c) === 58n)) &&
+            (
+              al_bool((parsePosI64(al_sub(host, al_wrap((c + 1n)), n)) <= 65535n)) &&
+              al_bool((parsePosI64(al_sub(host, al_wrap((c + 1n)), n)) > 0n))
+            )
+          )
+        )
+      )
+    );
   }
 
   /** Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format. */
@@ -1215,55 +1242,67 @@ export namespace acr_observer {
     );
   }
 
-  /** Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0). */
+  /**
+   * Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
+   * target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
+   * a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
+   */
   // local
   /** @caps !actors */
   function ensureMonitored(mon: ReadonlyMap<ObsTargetPid, bigint>, target: ObsTargetPid, myNode: bigint): ReadonlyMap<ObsTargetPid, bigint> {
     if (mon.has(target)) {
-      return mon;
+      if ((mon.get(target) < 0n)) {
+        return mapPut(mon, target, 0n);
+      } else {
+        return mon;
+      }
     } else if (al_truthy(isRemotePidP(target, myNode))) {
       const mref = monitor(target);
       return mapPut(mon, target, (numberp(mref) ? al_wrap((mref + 0n)) : 0n));
     } else {
-      sup.link(target);
+      monitor(target);
       return mapPut(mon, target, 0n);
     }
   }
 
-  /** Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote). */
+  /**
+   * Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
+   * it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
+   */
   // local
   /** @caps !actors */
   function unwatchTarget(mon: ReadonlyMap<ObsTargetPid, bigint>, target: ObsTargetPid): ReadonlyMap<ObsTargetPid, bigint> {
     if ((!mon.has(target))) {
       return mon;
+    } else if ((mon.get(target) <= 0n)) {
+      return mapPut(mon, target, -1n);
     } else {
-      const mref = mon.get(target);
-      if ((mref > 0n)) {
-        __acr_rt_demonitor(mref);
-      } else {
-        sup.unlink(target);
-      }
+      __acr_rt_demonitor(mon.get(target));
       return mapDel(mon, target);
     }
   }
 
-  /** Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices. */
+  /** Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself). */
   // local
   /** @caps !actors */
   function unwatchAllLoop(ks: readonly ObsTargetPid[], mon: ReadonlyMap<ObsTargetPid, bigint>): boolean {
     if ((ks === null)) {
       return true;
     } else {
-      const k = head(ks);
-      if (mon.has(k)) {
-        const mref = mon.get(k);
-        if ((mref > 0n)) {
-          __acr_rt_demonitor(mref);
-        } else {
-          sup.unlink(k);
-        }
+      if ((mon.has(head(ks)) && (mon.get(head(ks)) > 0n))) {
+        __acr_rt_demonitor(mon.get(head(ks)));
       }
       return unwatchAllLoop(tail(ks), mon);
+    }
+  }
+
+  /** Count active watches (ref >= 0), excluding retained released local monitors (ref -1). */
+  // local
+  function activeWatchCount(ks: readonly ObsTargetPid[], mon: ReadonlyMap<ObsTargetPid, bigint>, acc: bigint): bigint {
+    if ((ks === null)) {
+      return acc;
+    } else {
+      return activeWatchCount(tail(ks), mon, ((mon.get(head(ks)) >= 0n) ? al_wrap((acc + 1n)) : acc));
     }
   }
 
@@ -1275,7 +1314,7 @@ export namespace acr_observer {
     const rstr = reasonToStr(reason);
     const isCrash = (al_bool((!(al_eq(reason, sym("normal"))))) && al_bool((!(al_eq(reason, sym("shutdown"))))));
     const mon0 = obsstateMonitored(st);
-    const mon1 = (mon0.has(deadPid) ? unwatchTarget(mon0, deadPid) : mon0);
+    const mon1 = (mon0.has(deadPid) ? mapDel(mon0, deadPid) : mon0);
     const subs0 = obsstateWsSubs(st);
     const subKey = asWsSubKey(deadPid);
     const subs1 = (subs0.has(subKey) ? mapDel(subs0, subKey) : subs0);
@@ -1883,7 +1922,7 @@ export namespace acr_observer {
           obsstateDeadQLen(st),
           obsstateSupDeadCount(st),
           obsstateSupDeadQLen(st),
-          al_len(obsstateMonitored(st))
+          activeWatchCount(mapKeys(obsstateMonitored(st)), obsstateMonitored(st), 0n)
         )
       ));
       return obsEngineLoop(st);
@@ -2025,7 +2064,7 @@ export namespace acr_observer {
     return null;
   }
 
-  /** Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready. */
+  /** Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready. */
   // local
   /** @caps (!io !actors !try) */
   function obsEngineEntry(starter: Pid<ObsReadyMsg>, startNs: bigint, opts: ObsOpts): string {
@@ -2425,7 +2464,9 @@ export namespace acr_observer {
     const method = reqStr(req, sym(":method"));
     const path = reqStr(req, sym(":path"));
     const query = reqStr(req, sym(":query"));
-    if ((al_equal(method, "GET") && al_equal(path, "/"))) {
+    if ((!(al_truthy(loopbackHostP(reqHeader(req, "host")))))) {
+      return httpJsonResp(403n, "{\"ok\":false,\"error\":\"forbidden_host\"}");
+    } else if ((al_equal(method, "GET") && al_equal(path, "/"))) {
       return httpHtmlResp(200n, htmlBody);
     } else if ((al_equal(method, "GET") && al_equal(path, "/api/summary"))) {
       const ref = nextRpcRef();

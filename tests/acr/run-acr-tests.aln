@@ -742,6 +742,8 @@
                                     "t35_acr_raft_kv"
                                     "t36_acr_h2"
                                     "t37_acr_observer"
+                                    "t_w8g_obs_dns_rebind"
+                                    "t_w8g_obs_engine_cascade"
                                     "t38_acr_quic_h3"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"
