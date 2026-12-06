@@ -1,10 +1,18 @@
-// [Alien pure view (rust) | 97 fns, 22 structs | 72 effectful]
+// [Alien pure view (rust) | 99 fns, 23 structs | 73 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -183,16 +191,27 @@ pub mod acr_ws {
         WsFragState { op, total_len, parts, count }
     }
 
-    /// Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, and terminal flag.
+    /// One-slot auto-Pong credit window for ws:// reader (mirrors WssRd pong-out/pong-pend, RFC 6455 5.5.3).
+    pub struct WsPongWin {
+        pub out: bool,
+        pub pend: Option<String>,
+    }
+
+    pub fn make_wspongwin(out: bool, pend: Option<String>) -> WsPongWin {
+        WsPongWin { out, pend }
+    }
+
+    /// Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, pong window, and terminal flag.
     pub struct WsReadStep {
         pub msg: Option<WsMessage>,
         pub next_buf: String,
         pub frag: WsFragState,
+        pub pong: WsPongWin,
         pub terminal: bool,
     }
 
-    pub fn make_wsreadstep(msg: Option<WsMessage>, next_buf: String, frag: WsFragState, terminal: bool) -> WsReadStep {
-        WsReadStep { msg, next_buf, frag, terminal }
+    pub fn make_wsreadstep(msg: Option<WsMessage>, next_buf: String, frag: WsFragState, pong: WsPongWin, terminal: bool) -> WsReadStep {
+        WsReadStep { msg, next_buf, frag, pong, terminal }
     }
 
     /// Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
@@ -294,6 +313,59 @@ pub mod acr_ws {
         make_wsfragstate(0, 0, None, 0)
     }
 
+    /// Return an idle ws:// auto-Pong credit window with no Pong in flight.
+    // local
+    fn ws_empty_pong() -> WsPongWin {
+        make_wspongwin(None, None)
+    }
+
+    /// Retire one in-flight ws:// Pong on writer ack: dispatch the latest queued Ping payload if any, unless closed.
+    // local
+    // !caps: !actors
+    fn ws_pong_acked(pw: WsPongWin, writer: Pid<WsWriterCmd>, closed: bool) -> WsPongWin {
+        let pending = wspongwin_pend(pw);
+        if al_truthy(&(closed)) {
+            ws_empty_pong()
+        } else if pending.is_none() {
+            make_wspongwin(None, None)
+        } else {
+            wss_post_frame(writer, 10, pending);
+            make_wspongwin(true, None)
+        }
+    }
+
+    /// Non-blockingly drain ready writer acknowledgements in the ws:// reader mailbox to free Pong credit.
+    // local
+    // !caps: !actors
+    fn ws_pong_drain_acks(pw: WsPongWin, writer: Pid<WsWriterCmd>) -> WsPongWin {
+        let __xar_msg = recv_timeout(0); // recv-match
+        match __xar_msg {
+            None => {
+                pw
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_ws::WsWriterReply::WsWriteAck(_, _, _) => {
+                        ws_pong_drain_acks(ws_pong_acked(pw, writer, None), writer)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Answer a ws:// Ping with at most one in-flight Pong (RFC 6455 5.5.3), never blocking on writer backpressure.
+    // local
+    // !caps: !actors
+    fn ws_queue_pong(pw: WsPongWin, writer: Pid<WsWriterCmd>, payload: String) -> WsPongWin {
+        let pw1 = ws_pong_drain_acks(pw, writer);
+        if al_truthy(&(wspongwin_out(pw1))) {
+            make_wspongwin(true, payload)
+        } else {
+            wss_post_frame(writer, 10, payload);
+            make_wspongwin(true, None)
+        }
+    }
+
     /// Join a reversed chunk list into one contiguous byte string.
     // local
     fn ws_join_chunks(chunks: Vec<String>) -> String {
@@ -319,11 +391,11 @@ pub mod acr_ws {
         }
     }
 
-    /// True when a positive monotonic deadline-ns has elapsed.
+    /// True when a non-blocking poll (-2) has completed one step or a monotonic deadline-ns has elapsed.
     // local
     // !caps: !io
     fn ws_deadline_expired_p(deadline_ns: i64) -> bool {
-        ((deadline_ns >= 0) && (wss_ms_left(deadline_ns) == 0))
+        ((deadline_ns == -2) || ((deadline_ns >= 0) && (wss_ms_left(deadline_ns) == 0)))
     }
 
     /// Read from fd into reversed chunk list until at least want bytes are gathered, preserving all
@@ -440,40 +512,6 @@ pub mod acr_ws {
         }
     }
 
-    /// Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
-    // local
-    // !caps: !actors
-    fn writer_send_close_ack(writer: Pid<WsWriterCmd>, code: i64, reason: String, shutdown_fd: bool) -> WsWriterReply {
-        ws_flush_write_acks();
-        let me = self_();
-        send(writer, acr_ws::WsWriterCmd::WsWriteClose(me, code, reason, shutdown_fd));
-        let __xar_msg = recv_timeout(15000); // recv-match
-        match __xar_msg {
-            None => {
-                acr_ws::WsWriterReply::WsWriteAck(writer, None, true)
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_ws::WsWriterReply::WsWriteAck(from, ok, already) if (from == writer) => {
-                        acr_ws::WsWriterReply::WsWriteAck(from, ok, already)
-                    }
-                    _ => None
-                }
-            }
-        }
-    }
-
-    /// Synchronously request writer actor to send a Close frame (at most once), returning t on success.
-    // local
-    // !caps: !actors
-    fn writer_send_close(writer: Pid<WsWriterCmd>, code: i64, reason: String, shutdown_fd: bool) -> bool {
-        match writer_send_close_ack(writer, code, reason, shutdown_fd) {
-            acr_ws::WsWriterReply::WsWriteAck(_, ok, _) => {
-                ok
-            }
-        }
-    }
-
     /// Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
     // local
     // !caps: (!io !fs-ro !actors)
@@ -484,7 +522,7 @@ pub mod acr_ws {
             (|p, reason| ((!owner.is_none()) && (p == owner)))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_eq(reason, sym("normal")) && (!al_truthy(fd_closed))) {
+            if (al_eq(reason, sym("normal")) && (!al_truthy(&(fd_closed)))) {
                 net::acr_tcp_close(fd);
             }
             sym("owner-down")
@@ -493,11 +531,11 @@ pub mod acr_ws {
             let opcode = __xar_msg.opcode;
             let fin = __xar_msg.fin;
             let payload = __xar_msg.payload;
-            if (al_truthy(close_sent) || al_truthy(fd_closed)) {
+            if (al_truthy(&(close_sent)) || al_truthy(&(fd_closed))) {
                 send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, None, true));
                 ws_writer_loop(fd, is_client, write_tmo, close_sent, fd_closed, owner)
             } else {
-                let mask4 = (if al_truthy(is_client) { acr_ws_rand_bytes(4) } else { "" });
+                let mask4 = (if al_truthy(&(is_client)) { acr_ws_rand_bytes(4) } else { "" });
                 let wire_2 = wire::encode_ws_frame(opcode, fin, is_client, mask4, payload);
                 let ok = tcp_write_all(fd, wire_2, write_tmo);
                 send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, ok, None));
@@ -509,27 +547,27 @@ pub mod acr_ws {
             let reason = __xar_msg.reason;
             let shutdown_fd = __xar_msg.shutdown_fd;
             let already = close_sent;
-            let ok = if (al_truthy(close_sent) || al_truthy(fd_closed)) {
+            let ok = if (al_truthy(&(close_sent)) || al_truthy(&(fd_closed))) {
                 true
             } else {
                 {
                     let payload = wire::encode_close_payload(code, reason);
-                    let mask4 = (if al_truthy(is_client) { acr_ws_rand_bytes(4) } else { "" });
+                    let mask4 = (if al_truthy(&(is_client)) { acr_ws_rand_bytes(4) } else { "" });
                     let wire_2 = wire::encode_ws_frame(8, true, is_client, mask4, payload);
                     tcp_write_all(fd, wire_2, write_tmo)
                 }
             };
-            let _cl = if (al_truthy(shutdown_fd) && (!al_truthy(fd_closed))) {
+            let _cl = if (al_truthy(&(shutdown_fd)) && (!al_truthy(&(fd_closed)))) {
                 net::acr_tcp_close(fd)
             } else {
                 None
             };
-            let next_closed = (if al_truthy(fd_closed) { fd_closed } else { shutdown_fd });
+            let next_closed = (if al_truthy(&(fd_closed)) { fd_closed } else { shutdown_fd });
             send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, ok, already));
             ws_writer_loop(fd, is_client, write_tmo, true, next_closed, owner)
         } else if matches!(__xar_msg, acr_ws::WsWriterCmd::WsWriterStop(..)) {
             let reply_to = __xar_msg.reply_to;
-            if (!al_truthy(fd_closed)) {
+            if (!al_truthy(&(fd_closed))) {
                 net::acr_tcp_close(fd);
             }
             send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, true, true));
@@ -539,57 +577,70 @@ pub mod acr_ws {
         }
     }
 
-    /// Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply)
-    /// under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns) so Ping
-    /// floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial bytes
-    /// and fragment state across timeouts.
+    /// Read one complete WebSocket message (handling fragmentation, credit-bounded auto-Pong on Ping, and
+    /// Close reply) under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns)
+    /// so Ping floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial
+    /// bytes, fragment state, and in-flight Pong state across timeouts.
     // local
     // !caps: (!io !actors)
-    fn ws_read_message_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, deadline_ns: i64, writer: Pid<WsWriterCmd>, frag: WsFragState) -> WsReadStep {
+    fn ws_read_message_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, deadline_ns: i64, writer: Pid<WsWriterCmd>, frag: WsFragState, pong: WsPongWin) -> WsReadStep {
         let frag_op = wsfragstate_op(frag);
         let frag_len = wsfragstate_total_len(frag);
         let frag_parts = wsfragstate_parts(frag);
         let frag_count = wsfragstate_count(frag);
         match read_one_frame(fd, buf, is_client, max_frame_bytes, deadline_ns) {
             acr_ws::WsFrameRes::WsFrameTimeout(partial_buf) => {
-                make_wsreadstep(None, partial_buf, frag, None)
+                make_wsreadstep(None, partial_buf, frag, pong, None)
             }
             acr_ws::WsFrameRes::WsFrameEof => {
-                make_wsreadstep(None, "", ws_empty_frag(), true)
+                make_wsreadstep(None, "", ws_empty_frag(), ws_empty_pong(), true)
             }
             acr_ws::WsFrameRes::WsFrameProtoErr(code, detail, buf1) => {
-                writer_send_close(writer, code, detail, None);
-                make_wsreadstep(make_wsmessage(sym("error"), detail, code), buf1, ws_empty_frag(), true)
+                wss_post_close(writer, code, detail, None);
+                make_wsreadstep(
+                    make_wsmessage(sym("error"), detail, code),
+                    buf1,
+                    ws_empty_frag(),
+                    ws_empty_pong(),
+                    true
+                )
             }
             acr_ws::WsFrameRes::WsFrameOk(fin, _rsv, opcode, _masked, payload, buf1) => {
                 if (opcode == 9) {
-                    writer_send_frame(writer, 10, true, payload);
-                    if al_truthy(ws_deadline_expired_p(deadline_ns)) {
-                        make_wsreadstep(None, buf1, frag, None)
+                    let pong1 = ws_queue_pong(pong, writer, payload);
+                    if al_truthy(&(ws_deadline_expired_p(deadline_ns))) {
+                        make_wsreadstep(None, buf1, frag, pong1, None)
                     } else {
-                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag)
+                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag, pong1)
                     }
                 } else if (opcode == 10) {
                     if (frag_op > 0) {
-                        if al_truthy(ws_deadline_expired_p(deadline_ns)) {
-                            make_wsreadstep(None, buf1, frag, None)
+                        if al_truthy(&(ws_deadline_expired_p(deadline_ns))) {
+                            make_wsreadstep(None, buf1, frag, pong, None)
                         } else {
-                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag)
+                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag, pong)
                         }
                     } else {
-                        make_wsreadstep(make_wsmessage(sym("pong"), payload, 0), buf1, ws_empty_frag(), None)
+                        make_wsreadstep(make_wsmessage(sym("pong"), payload, 0), buf1, ws_empty_frag(), pong, None)
                     }
                 } else if (opcode == 8) {
                     let plen = payload.len();
                     if (plen == 0) {
-                        writer_send_close(writer, 0, "", None);
-                        make_wsreadstep(make_wsmessage(sym("close"), "", 1005), buf1, ws_empty_frag(), true)
+                        wss_post_close(writer, 0, "", None);
+                        make_wsreadstep(
+                            make_wsmessage(sym("close"), "", 1005),
+                            buf1,
+                            ws_empty_frag(),
+                            ws_empty_pong(),
+                            true
+                        )
                     } else if (plen == 1) {
-                        writer_send_close(writer, 1002, "invalid close payload length", None);
+                        wss_post_close(writer, 1002, "invalid close payload length", None);
                         make_wsreadstep(
                             make_wsmessage(sym("error"), "invalid close payload length", 1002),
                             buf1,
                             ws_empty_frag(),
+                            ws_empty_pong(),
                             true
                         )
                     } else {
@@ -599,96 +650,110 @@ pub mod acr_ws {
                         } else {
                             ""
                         };
-                        if (!al_truthy(wire::ws_valid_close_code_p(code))) {
-                            writer_send_close(writer, 1002, "invalid close status code", None);
+                        if (!al_truthy(&(wire::ws_valid_close_code_p(code)))) {
+                            wss_post_close(writer, 1002, "invalid close status code", None);
                             make_wsreadstep(
                                 make_wsmessage(sym("error"), "invalid close status code", 1002),
                                 buf1,
                                 ws_empty_frag(),
+                                ws_empty_pong(),
                                 true
                             )
-                        } else if (!al_truthy(wire::ws_valid_utf8_p(reason))) {
-                            writer_send_close(writer, 1007, "invalid UTF-8 in close reason", None);
+                        } else if (!al_truthy(&(wire::ws_valid_utf8_p(reason)))) {
+                            wss_post_close(writer, 1007, "invalid UTF-8 in close reason", None);
                             make_wsreadstep(
                                 make_wsmessage(sym("error"), "invalid UTF-8 in close reason", 1007),
                                 buf1,
                                 ws_empty_frag(),
+                                ws_empty_pong(),
                                 true
                             )
                         } else {
-                            writer_send_close(writer, code, reason, None);
-                            make_wsreadstep(make_wsmessage(sym("close"), reason, code), buf1, ws_empty_frag(), true)
+                            wss_post_close(writer, code, reason, None);
+                            make_wsreadstep(
+                                make_wsmessage(sym("close"), reason, code),
+                                buf1,
+                                ws_empty_frag(),
+                                ws_empty_pong(),
+                                true
+                            )
                         }
                     }
                 } else if (opcode == 0) {
                     if (frag_op == 0) {
-                        writer_send_close(writer, 1002, "unexpected continuation frame", None);
+                        wss_post_close(writer, 1002, "unexpected continuation frame", None);
                         make_wsreadstep(
                             make_wsmessage(sym("error"), "unexpected continuation frame", 1002),
                             buf1,
                             ws_empty_frag(),
+                            ws_empty_pong(),
                             true
                         )
                     } else if (payload.len() > al_wrap((max_frame_bytes - frag_len))) {
-                        writer_send_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None);
+                        wss_post_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None);
                         make_wsreadstep(
                             make_wsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009),
                             buf1,
                             ws_empty_frag(),
+                            ws_empty_pong(),
                             true
                         )
                     } else if (frag_count >= wss_max_fragments()) {
-                        writer_send_close(writer, 1009, "fragmented message has too many frames", None);
+                        wss_post_close(writer, 1009, "fragmented message has too many frames", None);
                         make_wsreadstep(
                             make_wsmessage(sym("error"), "fragmented message has too many frames", 1009),
                             buf1,
                             ws_empty_frag(),
+                            ws_empty_pong(),
                             true
                         )
                     } else {
                         let parts1 = (if (payload.len() == 0) { frag_parts } else { cons(payload, frag_parts) });
                         let frag1 = make_wsfragstate(frag_op, al_wrap((frag_len + payload.len())), parts1, al_wrap((frag_count + 1)));
-                        if al_truthy(fin) {
+                        if al_truthy(&(fin)) {
                             let full = bytes_concat(reverse(parts1));
-                            if ((frag_op == 1) && (!al_truthy(wire::ws_valid_utf8_p(full)))) {
-                                writer_send_close(writer, 1007, "invalid UTF-8 in text message", None);
+                            if ((frag_op == 1) && (!al_truthy(&(wire::ws_valid_utf8_p(full))))) {
+                                wss_post_close(writer, 1007, "invalid UTF-8 in text message", None);
                                 make_wsreadstep(
                                     make_wsmessage(sym("error"), "invalid UTF-8 in text message", 1007),
                                     buf1,
                                     ws_empty_frag(),
+                                    ws_empty_pong(),
                                     true
                                 )
                             } else {
                                 let kind = (if (frag_op == 1) { sym("text") } else { sym("binary") });
-                                make_wsreadstep(make_wsmessage(kind, full, 0), buf1, ws_empty_frag(), None)
+                                make_wsreadstep(make_wsmessage(kind, full, 0), buf1, ws_empty_frag(), pong, None)
                             }
-                        } else if al_truthy(ws_deadline_expired_p(deadline_ns)) {
-                            make_wsreadstep(None, buf1, frag1, None)
+                        } else if al_truthy(&(ws_deadline_expired_p(deadline_ns))) {
+                            make_wsreadstep(None, buf1, frag1, pong, None)
                         } else {
-                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag1)
+                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag1, pong)
                         }
                     }
                 } else {
                     if (frag_op > 0) {
-                        writer_send_close(writer, 1002, "data frame interleaved in fragmented message", None);
+                        wss_post_close(writer, 1002, "data frame interleaved in fragmented message", None);
                         make_wsreadstep(
                             make_wsmessage(sym("error"), "data frame interleaved in fragmented message", 1002),
                             buf1,
                             ws_empty_frag(),
+                            ws_empty_pong(),
                             true
                         )
-                    } else if al_truthy(fin) {
-                        if ((opcode == 1) && (!al_truthy(wire::ws_valid_utf8_p(payload)))) {
-                            writer_send_close(writer, 1007, "invalid UTF-8 in text frame", None);
+                    } else if al_truthy(&(fin)) {
+                        if ((opcode == 1) && (!al_truthy(&(wire::ws_valid_utf8_p(payload))))) {
+                            wss_post_close(writer, 1007, "invalid UTF-8 in text frame", None);
                             make_wsreadstep(
                                 make_wsmessage(sym("error"), "invalid UTF-8 in text frame", 1007),
                                 buf1,
                                 ws_empty_frag(),
+                                ws_empty_pong(),
                                 true
                             )
                         } else {
                             let kind = (if (opcode == 1) { sym("text") } else { sym("binary") });
-                            make_wsreadstep(make_wsmessage(kind, payload, 0), buf1, ws_empty_frag(), None)
+                            make_wsreadstep(make_wsmessage(kind, payload, 0), buf1, ws_empty_frag(), pong, None)
                         }
                     } else {
                         let frag1 = make_wsfragstate(
@@ -697,10 +762,10 @@ pub mod acr_ws {
                             (if (payload.len() == 0) { None } else { vec![payload] }),
                             1
                         );
-                        if al_truthy(ws_deadline_expired_p(deadline_ns)) {
-                            make_wsreadstep(None, buf1, frag1, None)
+                        if al_truthy(&(ws_deadline_expired_p(deadline_ns))) {
+                            make_wsreadstep(None, buf1, frag1, pong, None)
                         } else {
-                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag1)
+                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag1, pong)
                         }
                     }
                 }
@@ -712,56 +777,59 @@ pub mod acr_ws {
     /// peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
     // local
     // !caps: (!io !actors)
-    fn ws_drain_close_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, writer: Pid<WsWriterCmd>, frag: WsFragState, deadline_ns: i64) -> Option<WsMessage> {
+    fn ws_drain_close_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, writer: Pid<WsWriterCmd>, frag: WsFragState, pong: WsPongWin, deadline_ns: i64) -> Option<WsMessage> {
         if (ws_hdr_ms_left(deadline_ns) == 0) {
             None
         } else {
-            let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, deadline_ns, writer, frag);
+            let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, deadline_ns, writer, frag, pong);
             let msg = wsreadstep_msg(step);
-            if (msg.is_none() || al_truthy(wsreadstep_terminal(step))) {
+            if (msg.is_none() || al_truthy(&(wsreadstep_terminal(step)))) {
                 msg
             } else if (al_eq(wsmessage_kind(msg), sym("close")) || al_eq(wsmessage_kind(msg), sym("error"))) {
                 msg
             } else {
-                ws_drain_close_loop(fd, wsreadstep_next_buf(step), is_client, max_frame_bytes, writer, wsreadstep_frag(step), deadline_ns)
+                ws_drain_close_loop(fd, wsreadstep_next_buf(step), is_client, max_frame_bytes, writer, wsreadstep_frag(step), wsreadstep_pong(step), deadline_ns)
             }
         }
     }
 
-    /// Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
-    /// Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
+    /// Dedicated per-connection reader actor owning the leftover byte buffer, reassembly state, and Pong window.
+    /// Retires in-flight auto-Pong acknowledgements between reads so Pong bursts never backpressure the reader.
     // local
     // !caps: (!io !actors)
-    fn ws_reader_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, writer: Pid<WsWriterCmd>, frag: WsFragState, closed: bool, owner: Option<Pid<WsConnReply>>) -> Symbol {
+    fn ws_reader_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, writer: Pid<WsWriterCmd>, frag: WsFragState, pong: WsPongWin, closed: bool, owner: Option<Pid<WsConnReply>>) -> Symbol {
         let rself = self_();
         let __xar_msg = recv(); // recv-match
         if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|p| ((!owner.is_none()) && (p == owner)))(head(tail(__xar_msg)))) {
             let p = head(tail(__xar_msg));
             sym("owner-down")
+        } else if matches!(__xar_msg, acr_ws::WsWriterReply::WsWriteAck(..)) {
+            ws_reader_loop(fd, buf, is_client, max_frame_bytes, writer, frag, ws_pong_acked(pong, writer, closed), closed, owner)
         } else if matches!(__xar_msg, acr_ws::WsReaderCmd::WsReadMsg(..)) {
             let reply_to = __xar_msg.reply_to;
             let timeout_ms = __xar_msg.timeout_ms;
-            if al_truthy(closed) {
+            if al_truthy(&(closed)) {
                 send(reply_to, acr_ws::WsReaderReply::WsReadAns(rself, None));
-                ws_reader_loop(fd, "", is_client, max_frame_bytes, writer, ws_empty_frag(), true, owner)
+                ws_reader_loop(fd, "", is_client, max_frame_bytes, writer, ws_empty_frag(), ws_empty_pong(), true, owner)
             } else {
-                let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, ws_read_deadline(timeout_ms), writer, frag);
+                let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, ws_read_deadline(timeout_ms), writer, frag, pong);
                 let msg = wsreadstep_msg(step);
                 let buf1 = wsreadstep_next_buf(step);
                 let frag1 = wsreadstep_frag(step);
+                let pong1 = wsreadstep_pong(step);
                 let is_term = wsreadstep_terminal(step);
                 send(reply_to, acr_ws::WsReaderReply::WsReadAns(rself, msg));
-                ws_reader_loop(fd, (if al_truthy(is_term) { "" } else { buf1 }), is_client, max_frame_bytes, writer, (if al_truthy(is_term) { ws_empty_frag() } else { frag1 }), is_term, owner)
+                ws_reader_loop(fd, (if al_truthy(&(is_term)) { "" } else { buf1 }), is_client, max_frame_bytes, writer, (if al_truthy(&(is_term)) { ws_empty_frag() } else { frag1 }), (if al_truthy(&(is_term)) { ws_empty_pong() } else { pong1 }), is_term, owner)
             }
         } else if matches!(__xar_msg, acr_ws::WsReaderCmd::WsReaderDrainClose(..)) {
             let reply_to = __xar_msg.reply_to;
             let timeout_ms = __xar_msg.timeout_ms;
-            if al_truthy(closed) {
+            if al_truthy(&(closed)) {
                 send(reply_to, acr_ws::WsReaderReply::WsReadAns(rself, None));
                 sym("stopped")
             } else {
-                let msg = ws_drain_close_loop(fd, buf, is_client, max_frame_bytes, writer, frag, wss_deadline(timeout_ms));
+                let msg = ws_drain_close_loop(fd, buf, is_client, max_frame_bytes, writer, frag, pong, wss_deadline(timeout_ms));
                 send(reply_to, acr_ws::WsReaderReply::WsReadAns(rself, msg));
                 sym("stopped")
             }
@@ -770,7 +838,7 @@ pub mod acr_ws {
             send(reply_to, acr_ws::WsReaderReply::WsReadAns(rself, None));
             sym("stopped")
         } else {
-            ws_reader_loop(fd, buf, is_client, max_frame_bytes, writer, frag, closed, owner)
+            ws_reader_loop(fd, buf, is_client, max_frame_bytes, writer, frag, pong, closed, owner)
         }
     }
 
@@ -795,7 +863,7 @@ pub mod acr_ws {
                 if (!owner.is_none()) {
                     monitor(owner);
                 }
-                ws_reader_loop(fd, leftover, is_client, max_fb, writer, ws_empty_frag(), None, owner)
+                ws_reader_loop(fd, leftover, is_client, max_fb, writer, ws_empty_frag(), ws_empty_pong(), None, owner)
             }),
             None
         );
@@ -829,7 +897,7 @@ pub mod acr_ws {
                 let method = (&line[0..sp1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 let target = (&line[al_wrap((sp1 + 1))..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 let ver = (&line[al_wrap((sp2 + 1))..line.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                if ((method == "GET") && (ver == "HTTP/1.1") && al_truthy(wire::wire_atom_p(target))) {
+                if ((method == "GET") && (ver == "HTTP/1.1") && al_truthy(&(wire::wire_atom_p(target)))) {
                     target
                 } else {
                     None
@@ -903,7 +971,7 @@ pub mod acr_ws {
                 ws_with_req_head(block, path, hdrs, ws_upgrade_dispatch(path, hdrs, send_upgrade_reject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wr_tmo), send_upgrade_reject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wr_tmo), send_upgrade_reject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wr_tmo), {
                     let accept = acr_ws_accept_key(hdrs.get("sec-websocket-key"));
                     let resp = ws_101_wire(accept);
-                    if (!(al_truthy(tcp_write_all(fd, resp, wr_tmo)))) {
+                    if (!(al_truthy(&(tcp_write_all(fd, resp, wr_tmo))))) {
                         None
                     } else {
                         ws_make_conn(fd, None, opts, rest, path, hdrs, owner)
@@ -945,7 +1013,7 @@ pub mod acr_ws {
         let req_path = (if (path.len() > 0) { path } else { "/" });
         let rd_tmo = wsopts_read_timeout_ms(opts);
         let wr_tmo = wsopts_write_timeout_ms(opts);
-        if (!(al_truthy(wire::wire_atom_p(host)) && al_truthy(wire::wire_atom_p(req_path)))) {
+        if (!(al_truthy(&(wire::wire_atom_p(host))) && al_truthy(&(wire::wire_atom_p(req_path))))) {
             None
         } else {
             let fd = net::acr_tcp_connect_opt(host, port, rd_tmo);
@@ -956,7 +1024,7 @@ pub mod acr_ws {
                 let ws_key = acr_ws_base64_encode(nonce16);
                 let expected_accept = acr_ws_accept_key(ws_key);
                 let req = ws_client_req_wire(req_path, host, port, ws_key);
-                if (!(al_truthy(tcp_write_all(fd, req, wr_tmo)))) {
+                if (!(al_truthy(&(tcp_write_all(fd, req, wr_tmo))))) {
                     net::acr_tcp_close(fd);
                     None
                 } else {
@@ -966,7 +1034,7 @@ pub mod acr_ws {
                             None
                         }
                         acr_ws::WsHdrReadRes::WsHdrOk(block, rest) => {
-                            ws_with_resp_head(block, hdrs, if al_truthy(ws_client_resp_ok_p(hdrs, expected_accept)) {
+                            ws_with_resp_head(block, hdrs, if al_truthy(&(ws_client_resp_ok_p(hdrs, expected_accept))) {
                                 ws_make_conn(fd, true, opts, rest, req_path, hdrs, None)
                             } else {
                                 {
@@ -990,7 +1058,7 @@ pub mod acr_ws {
     /// Send a complete RFC 6455 text frame (opcode 0x1, FIN=1), rejecting invalid UTF-8 and returning t on success.
     // !caps: !actors
     pub fn acr_ws_send_text(conn: WsConn, text: String) -> bool {
-        if (!al_truthy(wire::ws_valid_utf8_p(text))) {
+        if (!al_truthy(&(wire::ws_valid_utf8_p(text)))) {
             None
         } else {
             writer_send_frame(wsconn_writer(conn), 1, true, text)
@@ -1008,7 +1076,7 @@ pub mod acr_ws {
     pub fn acr_ws_send_fragment(conn: WsConn, opcode: i64, fin: bool, payload: String) -> bool {
         if (!((opcode == 0) || (opcode == 1) || (opcode == 2))) {
             None
-        } else if ((opcode == 1) && al_truthy(fin) && (!al_truthy(wire::ws_valid_utf8_p(payload)))) {
+        } else if ((opcode == 1) && al_truthy(&(fin)) && (!al_truthy(&(wire::ws_valid_utf8_p(payload))))) {
             None
         } else {
             writer_send_frame(wsconn_writer(conn), opcode, fin, payload)
@@ -1070,8 +1138,8 @@ pub mod acr_ws {
     }
 
     /// Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-    /// Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
-    /// answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
+    /// Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
+    /// timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
     // !caps: !actors
     pub fn acr_ws_recv_timeout(conn: WsConn, timeout_ms: i64) -> Option<WsMessage> {
         let me = self_();
@@ -1144,9 +1212,9 @@ pub mod acr_ws {
     /// when the writer could not finish within 5 s (the connection is then torn down forcibly).
     // !caps: !actors
     pub fn acr_ws_close(conn: WsConn, code: i64, reason: String) -> bool {
-        if ((!al_truthy(wire::ws_valid_utf8_p(reason))) ||
+        if ((!al_truthy(&(wire::ws_valid_utf8_p(reason)))) ||
             ((code <= 0) && (reason.len() > 0)) ||
-            ((code > 0) && (!al_truthy(wire::ws_valid_close_code_p(code))))) {
+            ((code > 0) && (!al_truthy(&(wire::ws_valid_close_code_p(code)))))) {
             None
         } else {
             let me = self_();
@@ -1168,7 +1236,7 @@ pub mod acr_ws {
                             (|from, already| (from == writer))(__xar_m.from, __xar_m.already_closed)) {
                             let from = __xar_m.from;
                             let already = __xar_m.already_closed;
-                            if al_truthy(already) {
+                            if al_truthy(&(already)) {
                                 sym("already")
                             } else {
                                 sym("sent")
@@ -1231,7 +1299,7 @@ pub mod acr_ws {
                             }
                         }
                     };
-                    if al_truthy(answered) {
+                    if al_truthy(&(answered)) {
                         None;
                     } else {
                         sup::exit_actor(reader, sym("kill"));
@@ -1405,7 +1473,7 @@ pub mod acr_ws {
                     Some(__xar_m) => {
                         if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                             let p = head(tail(__xar_m));
-                            ws_reaper_await_downs(if al_truthy(pidp(p)) {
+                            ws_reaper_await_downs(if al_truthy(&(pidp(p))) {
                                 {
                                     let cm = wspendingdowns_conns(pending);
                                     let wm = wspendingdowns_writers(pending);
@@ -1452,7 +1520,7 @@ pub mod acr_ws {
         if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let cpid = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_truthy(pidp(cpid)) && active.contains_key(cpid)) {
+            if (al_truthy(&(pidp(cpid))) && active.contains_key(cpid)) {
                 if (!(al_eq(reason, sym("normal")))) {
                     ws_reaper_cleanup(active.get(cpid));
                 }
@@ -1652,7 +1720,7 @@ pub mod acr_ws {
     fn wss_peer_secret(conn: tls::Tlsconnection) -> String {
         let __xar_m = conn;
         if false {
-            if al_truthy(client) {
+            if al_truthy(&(client)) {
                 s_secret
             } else {
                 c_secret
@@ -1755,7 +1823,7 @@ pub mod acr_ws {
     /// Guard against 61-bit fixnum wraparound when plen approaches 2^60 - 1.
     // local
     fn wss_parse_body(buf: String, off: i64, n: i64, fin: bool, opcode: i64, masked: bool, hlen: i64, plen: i64) -> WssParse {
-        let hdr = al_wrap((hlen + (if al_truthy(masked) { 4 } else { 0 })));
+        let hdr = al_wrap((hlen + (if al_truthy(&(masked)) { 4 } else { 0 })));
         let fx_max = 1152921504606846975;
         if ((n < hdr) || (plen > al_wrap((n - hdr)))) {
             acr_ws::WssParse::WssParseNeed((if (plen > al_wrap((fx_max - hdr))) { fx_max } else { al_wrap((hdr + plen)) }))
@@ -1764,7 +1832,7 @@ pub mod acr_ws {
             acr_ws::WssParse::WssParseFrame(
                 fin,
                 opcode,
-                if al_truthy(masked) {
+                if al_truthy(&(masked)) {
                     wire::ws_unmask(buf, pstart, plen, al_wrap((off + hlen)))
                 } else {
                     (&buf[pstart..al_wrap((pstart + plen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -1793,15 +1861,15 @@ pub mod acr_ws {
             let hlen = (if (len7 == 126) { 4 } else { (if (len7 == 127) { 10 } else { 2 }) });
             if (!(rsv == 0)) {
                 acr_ws::WssParse::WssParseErr(1002, "non-zero RSV bits")
-            } else if (!al_truthy(wire::ws_valid_opcode_p(opcode))) {
+            } else if (!al_truthy(&(wire::ws_valid_opcode_p(opcode)))) {
                 acr_ws::WssParse::WssParseErr(1002, "unsupported opcode")
-            } else if (al_truthy(is_ctrl) && (!al_truthy(fin))) {
+            } else if (al_truthy(&(is_ctrl)) && (!al_truthy(&(fin)))) {
                 acr_ws::WssParse::WssParseErr(1002, "fragmented control frame")
-            } else if (al_truthy(is_ctrl) && (len7 > 125)) {
+            } else if (al_truthy(&(is_ctrl)) && (len7 > 125)) {
                 acr_ws::WssParse::WssParseErr(1002, "control frame payload > 125")
-            } else if ((!al_truthy(is_client)) && (!al_truthy(masked))) {
+            } else if ((!al_truthy(&(is_client))) && (!al_truthy(&(masked)))) {
                 acr_ws::WssParse::WssParseErr(1002, "unmasked client frame")
-            } else if (al_truthy(is_client) && al_truthy(masked)) {
+            } else if (al_truthy(&(is_client)) && al_truthy(&(masked))) {
                 acr_ws::WssParse::WssParseErr(1002, "masked server frame")
             } else if (len7 <= 125) {
                 if (len7 > max_frame_bytes) {
@@ -1949,7 +2017,7 @@ pub mod acr_ws {
     // local
     // !caps: !actors
     fn wss_rd_queue_pong(st: WssRd, writer: Pid<WsWriterCmd>, payload: String) -> WssRd {
-        if al_truthy(wssrd_pong_out(st)) {
+        if al_truthy(&(wssrd_pong_out(st))) {
             wss_rd_pong(st, true, payload)
         } else {
             wss_post_frame(writer, 10, payload);
@@ -1963,7 +2031,7 @@ pub mod acr_ws {
     // !caps: !actors
     fn wss_rd_pong_acked(st: WssRd, writer: Pid<WsWriterCmd>) -> WssRd {
         let pending = wssrd_pong_pend(st);
-        if al_truthy(wssrd_closed(st)) {
+        if al_truthy(&(wssrd_closed(st))) {
             st
         } else if pending.is_none() {
             wss_rd_pong(st, None, None)
@@ -2007,9 +2075,9 @@ pub mod acr_ws {
             } else {
                 ""
             };
-            if (!al_truthy(wire::ws_valid_close_code_p(code))) {
+            if (!al_truthy(&(wire::ws_valid_close_code_p(code)))) {
                 wss_rd_fail(writer, 1002, "invalid close status code")
-            } else if (!al_truthy(wire::ws_valid_utf8_p(reason))) {
+            } else if (!al_truthy(&(wire::ws_valid_utf8_p(reason)))) {
                 wss_rd_fail(writer, 1007, "invalid UTF-8 in close reason")
             } else {
                 wss_post_close(writer, code, reason, None);
@@ -2103,9 +2171,9 @@ pub mod acr_ws {
                 wss_rd_fail(writer, 1009, "fragmented message exceeds max-frame-bytes")
             } else if (fcount >= wss_max_fragments()) {
                 wss_rd_fail(writer, 1009, "fragmented message has too many frames")
-            } else if al_truthy(fin) {
+            } else if al_truthy(&(fin)) {
                 let full = bytes_concat(reverse((if (plen == 0) { parts } else { cons(payload, parts) })));
-                if ((frag_op == 1) && (!al_truthy(wire::ws_valid_utf8_p(full)))) {
+                if ((frag_op == 1) && (!al_truthy(&(wire::ws_valid_utf8_p(full))))) {
                     wss_rd_fail(writer, 1007, "invalid UTF-8 in text message")
                 } else {
                     make_wssrdout(
@@ -2118,8 +2186,8 @@ pub mod acr_ws {
             }
         } else if (frag_op > 0) {
             wss_rd_fail(writer, 1002, "data frame interleaved in fragmented message")
-        } else if al_truthy(fin) {
-            if ((opcode == 1) && (!al_truthy(wire::ws_valid_utf8_p(payload)))) {
+        } else if al_truthy(&(fin)) {
+            if ((opcode == 1) && (!al_truthy(&(wire::ws_valid_utf8_p(payload))))) {
                 wss_rd_fail(writer, 1007, "invalid UTF-8 in text frame")
             } else {
                 make_wssrdout(
@@ -2138,7 +2206,7 @@ pub mod acr_ws {
     // !caps: (!io !actors)
     fn wss_rd_next(st: WssRd, is_client: bool, max_frame_bytes: i64, writer: Pid<WsWriterCmd>, pump: Option<Pid<WssPumpCmd>>, deadline_ns: i64) -> WssRdOut {
         let avail = al_wrap((al_wrap((wssrd_buf(st).len() - wssrd_off(st))) + wssrd_pend_len(st)));
-        if al_truthy(wssrd_closed(st)) {
+        if al_truthy(&(wssrd_closed(st))) {
             make_wssrdout(st, None)
         } else if ((!wssrd_pend(st).is_none()) && (avail >= wssrd_need(st))) {
             wss_rd_next(wss_rd_compact(st), is_client, max_frame_bytes, writer, pump, deadline_ns)
@@ -2154,7 +2222,7 @@ pub mod acr_ws {
                     let st1 = wss_rd_with(st, wssrd_buf(st), wssrd_off(st), k, wssrd_frag_op(st), wssrd_frag_len(st), wssrd_frag_parts(st), wssrd_frag_count(st));
                     if ((!wssrd_pend(st).is_none()) && (avail >= k)) {
                         wss_rd_next(wss_rd_compact(st1), is_client, max_frame_bytes, writer, pump, deadline_ns)
-                    } else if al_truthy(wssrd_eof(st)) {
+                    } else if al_truthy(&(wssrd_eof(st))) {
                         make_wssrdout(wss_rd_closed(st), None)
                     } else {
                         wss_rd_wait(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
@@ -2172,7 +2240,7 @@ pub mod acr_ws {
         let out = wss_rd_next(st, is_client, max_frame_bytes, writer, pump, deadline_ns);
         let msg = wssrdout_msg(out);
         let st1 = wssrdout_st(out);
-        if (msg.is_none() || al_truthy(wssrd_closed(st1))) {
+        if (msg.is_none() || al_truthy(&(wssrd_closed(st1)))) {
             msg
         } else if (al_eq(wsmessage_kind(msg), sym("close")) || al_eq(wsmessage_kind(msg), sym("error"))) {
             msg
@@ -2228,7 +2296,7 @@ pub mod acr_ws {
             let c1 = head(rd);
             let chunk = tail(rd);
             let sec1 = wss_peer_secret(c1);
-            if (al_truthy(wss_update_owed_p(c1)) && (!(sec1 == peer_secret))) {
+            if (al_truthy(&(wss_update_owed_p(c1))) && (!(sec1 == peer_secret))) {
                 send(writer, acr_ws::WsWriterCmd::WsWriteKeyUpdate);
             }
             if (chunk.len() == 0) {
@@ -2251,7 +2319,7 @@ pub mod acr_ws {
             (|p, reason| ((!owner.is_none()) && (p == owner)))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_eq(reason, sym("normal")) && (!al_truthy(conn_closed)) && (!conn.is_none())) {
+            if (al_eq(reason, sym("normal")) && (!al_truthy(&(conn_closed))) && (!conn.is_none())) {
                 tls::acr_tls_close(conn);
             }
             sym("owner-down")
@@ -2260,19 +2328,19 @@ pub mod acr_ws {
             let opcode = __xar_msg.opcode;
             let fin = __xar_msg.fin;
             let payload = __xar_msg.payload;
-            if (al_truthy(close_sent) || al_truthy(conn_closed) || conn.is_none()) {
+            if (al_truthy(&(close_sent)) || al_truthy(&(conn_closed)) || conn.is_none()) {
                 send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, None, true));
                 wss_writer_loop(conn, is_client, close_sent, conn_closed, owner)
             } else {
-                let mask4 = (if al_truthy(is_client) { acr_ws_rand_bytes(4) } else { "" });
+                let mask4 = (if al_truthy(&(is_client)) { acr_ws_rand_bytes(4) } else { "" });
                 let wire_2 = wire::encode_ws_frame(opcode, fin, is_client, mask4, payload);
                 let c1 = wss_tls_write_all(conn, wire_2);
                 let ok = (!c1.is_none());
                 send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, ok, None));
-                wss_writer_loop((if al_truthy(ok) { c1 } else { conn }), is_client, close_sent, (!al_truthy(ok)), owner)
+                wss_writer_loop((if al_truthy(&(ok)) { c1 } else { conn }), is_client, close_sent, (!al_truthy(&(ok))), owner)
             }
         } else if matches!(__xar_msg, acr_ws::WsWriterCmd::WsWriteKeyUpdate) {
-            if (al_truthy(conn_closed) || conn.is_none()) {
+            if (al_truthy(&(conn_closed)) || conn.is_none()) {
                 wss_writer_loop(conn, is_client, close_sent, conn_closed, owner)
             } else {
                 let c1 = tls::acr_tls_key_update(conn, None);
@@ -2284,34 +2352,37 @@ pub mod acr_ws {
             let reason = __xar_msg.reason;
             let shutdown_fd = __xar_msg.shutdown_fd;
             let already = close_sent;
-            let c1 = if (al_truthy(close_sent) || al_truthy(conn_closed) || conn.is_none()) {
+            let c1 = if (al_truthy(&(close_sent)) || al_truthy(&(conn_closed)) || conn.is_none()) {
                 conn
             } else {
                 {
                     let payload = wire::encode_close_payload(code, reason);
-                    let mask4 = (if al_truthy(is_client) { acr_ws_rand_bytes(4) } else { "" });
+                    let mask4 = (if al_truthy(&(is_client)) { acr_ws_rand_bytes(4) } else { "" });
                     let wire_2 = wire::encode_ws_frame(8, true, is_client, mask4, payload);
                     wss_tls_write_all(conn, wire_2)
                 }
             };
-            let ok = if al_truthy(close_sent) {
+            let ok = if al_truthy(&(close_sent)) {
                 close_sent
             } else {
-                (if al_truthy(conn_closed) { conn_closed } else { (conn.is_none() || (!c1.is_none())) })
+                (if al_truthy(&(conn_closed)) { conn_closed } else { (conn.is_none() || (!c1.is_none())) })
             };
-            let write_failed = ((!al_truthy(close_sent)) && ((!al_truthy(conn_closed)) && ((!conn.is_none()) && c1.is_none())));
-            let already_closed = (if al_truthy(conn_closed) { conn_closed } else { write_failed });
-            let _cl = if (al_truthy(shutdown_fd) && (!al_truthy(already_closed)) && (!c1.is_none())) {
+            let write_failed = (
+                (!al_truthy(&(close_sent))) &&
+                ((!al_truthy(&(conn_closed))) && ((!conn.is_none()) && c1.is_none()))
+            );
+            let already_closed = (if al_truthy(&(conn_closed)) { conn_closed } else { write_failed });
+            let _cl = if (al_truthy(&(shutdown_fd)) && (!al_truthy(&(already_closed))) && (!c1.is_none())) {
                 tls::acr_tls_close(c1)
             } else {
                 None
             };
-            let next_closed = (if al_truthy(already_closed) { already_closed } else { shutdown_fd });
+            let next_closed = (if al_truthy(&(already_closed)) { already_closed } else { shutdown_fd });
             send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, ok, already));
             wss_writer_loop((if c1.is_none() { conn } else { c1 }), is_client, true, next_closed, owner)
         } else if matches!(__xar_msg, acr_ws::WsWriterCmd::WsWriterStop(..)) {
             let reply_to = __xar_msg.reply_to;
-            if ((!al_truthy(conn_closed)) && (!conn.is_none())) {
+            if ((!al_truthy(&(conn_closed))) && (!conn.is_none())) {
                 tls::acr_tls_close(conn);
             }
             send(reply_to, acr_ws::WsWriterReply::WsWriteAck(wself, true, true));
@@ -2356,7 +2427,7 @@ pub mod acr_ws {
     // !caps: !actors
     fn wss_rd_terminal(is_client: bool, writer: Pid<WsWriterCmd>, pump: Option<Pid<WssPumpCmd>>, owner: Option<Pid<WsConnReply>>) -> bool {
         wss_stop_pump(pump);
-        if (al_truthy(is_client) && owner.is_none()) {
+        if (al_truthy(&(is_client)) && owner.is_none()) {
             wss_post_close(writer, 0, "", true)
         } else {
             None
@@ -2380,16 +2451,16 @@ pub mod acr_ws {
             let timeout_ms = __xar_msg.timeout_ms;
             let out = wss_rd_next(st, is_client, max_frame_bytes, writer, pump, wss_deadline(timeout_ms));
             let st1 = wssrdout_st(out);
-            let now_closed = (if al_truthy(wssrd_closed(st1)) { (!al_truthy(wssrd_closed(st))) } else { None });
-            if al_truthy(now_closed) {
+            let now_closed = (if al_truthy(&(wssrd_closed(st1))) { (!al_truthy(&(wssrd_closed(st)))) } else { None });
+            if al_truthy(&(now_closed)) {
                 wss_rd_terminal(is_client, writer, pump, owner);
             }
             send(reply_to, acr_ws::WsReaderReply::WsReadAns(rself, wssrdout_msg(out)));
-            wss_reader_loop(st1, is_client, max_frame_bytes, writer, (if al_truthy(wssrd_closed(st1)) { None } else { pump }), owner)
+            wss_reader_loop(st1, is_client, max_frame_bytes, writer, (if al_truthy(&(wssrd_closed(st1))) { None } else { pump }), owner)
         } else if matches!(__xar_msg, acr_ws::WsReaderCmd::WsReaderDrainClose(..)) {
             let reply_to = __xar_msg.reply_to;
             let timeout_ms = __xar_msg.timeout_ms;
-            let msg = if al_truthy(wssrd_closed(st)) {
+            let msg = if al_truthy(&(wssrd_closed(st))) {
                 None
             } else {
                 wss_rd_drain(st, is_client, max_frame_bytes, writer, pump, wss_deadline(timeout_ms))
@@ -2507,7 +2578,7 @@ pub mod acr_ws {
                     None
                 }
                 acr_ws::WssTlsHdr::WssTlsHdrOk(c2, block, rest) => {
-                    ws_with_resp_head(block, hdrs, if al_truthy(ws_client_resp_ok_p(hdrs, expected_accept)) {
+                    ws_with_resp_head(block, hdrs, if al_truthy(&(ws_client_resp_ok_p(hdrs, expected_accept))) {
                         wss_make_conn(c2, true, opts, rest, req_path, hdrs, None)
                     } else {
                         {
@@ -2525,7 +2596,7 @@ pub mod acr_ws {
     pub fn acr_wss_connect_pinned(host: String, port: i64, path: String, expected_pub: String, opts: WsOpts) -> Option<WsConn> {
         let req_path = (if (path.len() > 0) { path } else { "/" });
         let rd_tmo = wsopts_read_timeout_ms(opts);
-        if (!(al_truthy(wire::wire_atom_p(host)) && al_truthy(wire::wire_atom_p(req_path)))) {
+        if (!(al_truthy(&(wire::wire_atom_p(host))) && al_truthy(&(wire::wire_atom_p(req_path))))) {
             None
         } else {
             let tls_conn = tls::acr_tls_connect_pinned(host, port, expected_pub, rd_tmo);
@@ -2541,7 +2612,7 @@ pub mod acr_ws {
     // !caps: (!io !fs-ro !actors)
     pub fn acr_wss_connect_ca(host: String, port: i64, sni: String, path: String, ca_pem_or_path: String, opts: WsOpts) -> Option<WsConn> {
         let req_path = (if (path.len() > 0) { path } else { "/" });
-        if (!(al_truthy(wire::wire_atom_p(host)) && al_truthy(wire::wire_atom_p(req_path)))) {
+        if (!(al_truthy(&(wire::wire_atom_p(host))) && al_truthy(&(wire::wire_atom_p(req_path))))) {
             None
         } else {
             let tls_conn = tls::acr_tls_connect_ca(host, port, sni, ca_pem_or_path);
@@ -2590,7 +2661,7 @@ pub mod acr_ws {
         if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let cpid = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_truthy(pidp(cpid)) && active.contains_key(cpid)) {
+            if (al_truthy(&(pidp(cpid))) && active.contains_key(cpid)) {
                 if (!(al_eq(reason, sym("normal")))) {
                     ws_reaper_cleanup(active.get(cpid));
                 }
