@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 10 structs | 28 effectful]
+# [Alien pure view (python) | 124 fns, 10 structs | 28 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -345,19 +345,43 @@ def acr_h3__st_find(ns: list[str], vs: list[str], name: str, value: str, want_va
     else:
         return acr_h3__st_find(ns, vs, name, value, want_value, al_wrap((i + 1)))
 
+# Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
+# local
+def acr_h3__enc_field_fast(name: str, value: str) -> str:
+    if (al_equal(name, ":method") and al_equal(value, "GET")):
+        return bytes_byte(209)
+    elif (al_equal(name, ":method") and al_equal(value, "POST")):
+        return bytes_byte(212)
+    elif (al_equal(name, ":scheme") and al_equal(value, "https")):
+        return bytes_byte(215)
+    elif (al_equal(name, ":status") and al_equal(value, "200")):
+        return bytes_byte(217)
+    elif (al_equal(name, ":path") and al_equal(value, "/")):
+        return bytes_byte(193)
+    elif al_equal(name, ":path"):
+        return (bytes_byte(81) + acr_h3__qstr(0, 7, value))
+    elif (al_equal(name, ":authority") and (al_len(value) > 0)):
+        return (bytes_byte(80) + acr_h3__qstr(0, 7, value))
+    else:
+        return ""
+
 # Encode one field line: indexed (static) when exact, else literal with static name reference,
 # else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
 # local
 def acr_h3__enc_field(ns: list[str], vs: list[str], name: str, value: str) -> str:
-    exact = acr_h3__st_find(ns, vs, name, value, True, 0)
-    if (exact >= 0):
-        return acr_h3__qpack_encode_int(192, 6, exact)
+    fast = acr_h3__enc_field_fast(name, value)
+    if (al_len(fast) > 0):
+        return fast
     else:
-        ni = acr_h3__st_find(ns, vs, name, "", None, 0)
-        if (ni >= 0):
-            return (acr_h3__qpack_encode_int(80, 4, ni) + acr_h3__qstr(0, 7, value))
+        exact = acr_h3__st_find(ns, vs, name, value, True, 0)
+        if (exact >= 0):
+            return acr_h3__qpack_encode_int(192, 6, exact)
         else:
-            return (acr_h3__qstr(32, 3, name) + acr_h3__qstr(0, 7, value))
+            ni = acr_h3__st_find(ns, vs, name, "", None, 0)
+            if (ni >= 0):
+                return (acr_h3__qpack_encode_int(80, 4, ni) + acr_h3__qstr(0, 7, value))
+            else:
+                return (acr_h3__qstr(32, 3, name) + acr_h3__qstr(0, 7, value))
 
 # Encode field lines in order.
 # local

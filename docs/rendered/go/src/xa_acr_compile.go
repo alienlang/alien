@@ -1880,6 +1880,39 @@ func xaAcrLibFreeRoutines() any {
 					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("rbufs"), 12451840},
 				},
 				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("ub"), alSym("i64"), []any{alSym("sym-addr"), "acr_udp_batch_cache"}},
+						[]any{alSym("us"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("us"), 4},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("up"),
+									alSym("i64"),
+									[]any{
+										alSym("xchg"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ub"), []any{alSym("shl"), alSym("us"), 3}}},
+										0,
+										0,
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("up"), 0},
+								[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("up"), 65536},
+							},
+						},
+						[]any{alSym("set!"), alSym("us"), []any{alSym("+"), alSym("us"), 1}},
+					},
+				},
+				[]any{
 					alSym("if"),
 					[]any{alSym("!="), alSym("tbl"), 0},
 					[]any{
