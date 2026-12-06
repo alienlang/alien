@@ -7,15 +7,15 @@
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
 ;;;      `#print axioms` per public theorem, 0 sorry), negative provenance check on a hand-edited copy of
 ;;;      `Field25519Extracted.lean`, and `bench/verify/crypto/check-mldsa-extraction.aln`. Fails closed without `lean`.
-;;;   2. `tests/run_exp_pkg_test.aln crypto`: 12 zero-capability module compiles, exp.crypto, codec memory/scale
-;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity and linked dudect
-;;;      smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
+;;;   2. `tests/run_exp_pkg_test.aln crypto`: 13 zero-capability module compiles, exp.crypto, codec memory/scale
+;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, Wycheproof/ACVP, SHA-256 HW parity and
+;;;      linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
 ;;;      with automatic `--qemu` discovery, plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
-;;;   5. All 4 OpenSSL 3.5+ differential fuzzers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
-;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`) under python3; fails closed if any required driver is
-;;;      missing, [SKIP] without python3.
+;;;   5. All 5 OpenSSL 3.5+ differential fuzzers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
+;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`) under python3; fails
+;;;      closed if any required driver is missing, [SKIP] without python3.
 ;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`,
 ;;;      fail-closed).
 ;;; Every [SKIP] line is collected; --strict (or VERIFY_CRYPTO_STRICT=1 via make) turns any skip into a failure.
@@ -43,14 +43,15 @@
         "bench/verify/crypto/Poly1305Proofs.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"))
 
-;; All 4 required OpenSSL differential fuzzers under tests/crypto/.
+;; All 5 required OpenSSL differential fuzzers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
-  (list "diff_mldsa_openssl.py" "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py"))
+  (list "diff_mldsa_openssl.py" "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py"
+        "diff_webauth_jwks_openssl.py"))
 
 ;; Suites already run by `tests/run_exp_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
-        "wycheproof_acvp_test.aln" "sha256_hw_parity_test.aln" "ct_taint_test.aln"))
+        "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "sha256_hw_parity_test.aln" "ct_taint_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
 (def- add-skip ((g Gate) (ln str)) -> Gate
@@ -244,6 +245,7 @@
     ((equal name "diff_pqc_openssl.py") "PQC_DIFF_OK")
     ((equal name "diff_mldsa_openssl.py") "ML-DSA-87: 63 OpenSSL")
     ((equal name "diff_slhdsa_openssl.py") "Summary: 50/50 passed, 0 failed")
+    ((equal name "diff_webauth_jwks_openssl.py") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
     (t "")))
 
 ;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.
