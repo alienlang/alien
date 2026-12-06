@@ -72,9 +72,10 @@
     (bytes-concat (reverse acc))
     (ref-pack-f32v fv (fx+ i 1) n (cons (bytes-u32 (bc/f32-rounded-to-bits (f32-vec-ref fv i))) acc))))
 
-;; Reference: f64 list to f32 bytes.
-(def- ref-pack-f64l ((xs (list f64)) (acc (list str))) -> str
-  (if (null xs) (bytes-concat (reverse acc)) (ref-pack-f64l (cdr xs) (cons (bytes-u32 (bc/f32-rounded-to-bits (car xs))) acc))))
+;; Reference wire narrowing uses the native f32 vector conversion as an independent rounding oracle.
+(def- ref-pack-f64l ((xs (list f64))) -> str
+  (let ((fv (f32-vec-from-list xs)))
+    (ref-pack-f32v fv 0 (f32-vec-len fv) nil)))
 
 ;; Reference: i64 list to bytes.
 (def- ref-pack-i64l ((xs (list i64)) (acc (list str))) -> str
@@ -111,7 +112,7 @@
 (def- ref-dense-chunks ((items (list rs/PredictItem)) (acc (list str))) -> (list str)
   (if (null items)
     (reverse acc)
-    (ref-dense-chunks (cdr items) (cons (ref-pack-f64l (rs/predictitem-dense (car items)) nil) acc))))
+    (ref-dense-chunks (cdr items) (cons (ref-pack-f64l (rs/predictitem-dense (car items))) acc))))
 
 ;; Reference CSR chunks for features f .. ns - 1.
 (def- ref-sparse-chunks ((items (list rs/PredictItem)) (f i64) (ns i64) (acc (list str))) -> (list str)
@@ -137,7 +138,7 @@
 ;; Reference binary response encoder.
 (def- ref-encode-response ((logits (list f64)) (probs (list f64)) (ver i64) (bs i64) (lat i64)) -> str
   (bytes-concat (list "ARES" (bytes-u32 1) (bytes-u32 (len logits)) (bytes-u32 bs) (bytes-u64 ver)
-                      (bytes-u64 (if (fx< lat 0) 0 lat)) (ref-pack-f64l logits nil) (ref-pack-f64l probs nil))))
+                      (bytes-u64 (if (fx< lat 0) 0 lat)) (ref-pack-f64l logits) (ref-pack-f64l probs))))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic generators

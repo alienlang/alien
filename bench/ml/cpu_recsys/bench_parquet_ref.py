@@ -363,6 +363,17 @@ def fixtures(root):
     assert src[pos : pos + 2] == bytes((2 * n, 1))
     src[pos] = 0  # an empty definition-level run
     (root / "bad-level.parquet").write_bytes(src)
+    # Change one PLAIN value without invalidating the page header or file footer.
+    path = root / "page-crc.parquet"
+    values = [787, 13, -7, 25]
+    pq.write_table(pa.table({"x": pa.array(values, type=pa.int32())}), path,
+                   compression="none", use_dictionary=False, write_page_checksum=True)
+    plain = struct.pack("<4i", *values)
+    (root / "want-page-crc").write_bytes(plain)
+    src = bytearray(path.read_bytes())
+    pos = src.index(plain, 4)
+    src[pos] ^= 1
+    (root / "bad-page-crc.parquet").write_bytes(src)
     src = bytearray((root / "file.arrow").read_bytes())
     needle = table["l64"].slice(0, 7).combine_chunks().offsets.to_numpy().astype("<i4").tobytes()
     pos = src.index(needle)

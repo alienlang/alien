@@ -765,7 +765,7 @@
   (def- sb-push-items-dense ((sb !strbuf) (items (list PredictItem))) -> !strbuf
     (if (null items)
       sb
-      (let (((s1 !strbuf) (sb-push-f64-list sb (predictitem-dense (car items)))))
+      (let (((s1 !strbuf) (sb-push-f64-rne-list sb (predictitem-dense (car items)))))
         (sb-push-items-dense s1 (cdr items)))))
 
   ;; Appends the running CSR offsets (after the leading 0) of feature tidx across items.
@@ -890,8 +890,8 @@
            ((s4 !strbuf) (strbuf-push-str! s3 (bytes-u32 batch-size)))
            ((s5 !strbuf) (strbuf-push-str! s4 (bytes-u64 bundle-version)))
            ((s6 !strbuf) (strbuf-push-str! s5 (bytes-u64 (if (fx< latency-us 0) 0 latency-us))))
-           ((s7 !strbuf) (sb-push-f64-list s6 logits))
-           ((s8 !strbuf) (sb-push-f64-list s7 probs)))
+           ((s7 !strbuf) (sb-push-f64-rne-list s6 logits))
+           ((s8 !strbuf) (sb-push-f64-rne-list s7 probs)))
       (strbuf-to-str s8)))
 
   ;; Decodes an application/x-alien-recsys binary response into (ok . (logits probs ver batch-size lat-us)).
