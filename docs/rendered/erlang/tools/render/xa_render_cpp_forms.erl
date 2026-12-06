@@ -2377,7 +2377,9 @@ xar_cpp_expr_values_arity(E) ->
 %% Render the prototype line for a C++20 function or macro, using concrete `std::tuple<AlVal, ...>` (never deduced `auto`) for inferred multi-return.
 xar_cpp_render_defun_proto(Form, KindTag, Env0, Stbl) ->
     {values, _FnSym, FnRaw, Tparams0} = xar_split_fn_hdr(al_car(al_cdr(Form))),
-    {values, Tparams, Evars} = xar_partition_tparams(Tparams0),
+    {values, TparamsAll, Evars} = xar_partition_tparams(Tparams0),
+    Lenvs = xar_t12_len_tparams(Form, TparamsAll),
+    Tparams = xar_t12_strip_len_tps(TparamsAll, Lenvs, nil),
     Params = al_car(al_cdr(al_cdr(Form))),
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_env_kw(Env0),
@@ -2389,7 +2391,8 @@ xar_cpp_render_defun_proto(Form, KindTag, Env0, Stbl) ->
         is_atom(Params))) of
         true -> "";
         false ->
-            {values, Tvars, Tpset} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
+            {values, Tvars, Tpset0} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
+            Tpset = xar_t12_tpset_with_lens(Tpset0, Lenvs),
             Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
             Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
                 true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil, nil);
@@ -2693,7 +2696,9 @@ end, FwdSet};
 %% Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
 xar_cpp_render_defun_env(Form, KindTag, Env0, Stbl) ->
     {values, _FnSym, FnRaw, Tparams0} = xar_split_fn_hdr(al_car(al_cdr(Form))),
-    {values, Tparams, Evars} = xar_partition_tparams(Tparams0),
+    {values, TparamsAll, Evars} = xar_partition_tparams(Tparams0),
+    Lenvs = xar_t12_len_tparams(Form, TparamsAll),
+    Tparams = xar_t12_strip_len_tps(TparamsAll, Lenvs, nil),
     Params = al_car(al_cdr(al_cdr(Form))),
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_env_kw(Env0),
@@ -2702,7 +2707,8 @@ xar_cpp_render_defun_env(Form, KindTag, Env0, Stbl) ->
     ModCtx = xar_env_to_mod_ctx(Env0),
     FwdFns = maps:get("__cpp_fwd_fns", Stbl, nil),
     WasFwd = ((not (FwdFns =:= nil orelse FwdFns =:= [])) andalso maps:is_key(FnName, FwdFns)),
-    {values, Tvars, Tpset} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
+    {values, Tvars, Tpset0} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
+    Tpset = xar_t12_tpset_with_lens(Tpset0, Lenvs),
     Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
     Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
         true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil, nil);

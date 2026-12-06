@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 137 fns, 19 structs | 81 effectful]
+// [Alien pure view (rust) | 138 fns, 19 structs | 81 effectful]
 // effects: spawn=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2382,14 +2382,38 @@ pub mod acr_h2 {
         }
     }
 
-    /// Register a PING waiter; a payload already outstanding (live or stale) or more than 64
-    /// outstanding pings are refused so ACKs always correlate with exactly one waiter.
+    /// Find the payload key of the oldest stale (timed-out, reply-to=nil) PING entry, or nil if none.
+    // local
+    fn cli_oldest_stale_ping(pings: HashMap<String, H2PingWait>, ks: Vec<String>, best_k: Option<String>, best_tok: i64) -> Option<String> {
+        if ks.is_none() {
+            best_k
+        } else {
+            let k = head(ks);
+            let w = pings.get(k);
+            let tok = h2pingwait_token(w);
+            if (h2pingwait_reply_to(w).is_none() && (best_k.is_none() || (tok < best_tok))) {
+                cli_oldest_stale_ping(pings, tail(ks), k, tok)
+            } else {
+                cli_oldest_stale_ping(pings, tail(ks), best_k, best_tok)
+            }
+        }
+    }
+
+    /// Register a PING waiter; refuses any payload already in the 64-slot table (live or stale) to
+    /// prevent ACK aliasing, and refuses when all 64 slots hold live waiters. When full for a distinct
+    /// fresh payload, evicts the oldest stale timed-out entry so transient timeouts cannot wedge PINGs.
     // local
     // !caps: !actors
     fn cli_on_ping_req(cs: H2CliState, reply_to: Pid<H2ClientReply>, opaque8: String) -> H2CliState {
-        let pings = h2clistate_pings(cs);
+        let pings0 = h2clistate_pings(cs);
         let cself = self_();
         let tok = h2clistate_ping_seq(cs);
+        let evict = if ((!pings0.contains_key(opaque8)) && (pings0.len() >= 64)) {
+            cli_oldest_stale_ping(pings0, map_keys(pings0), None, 0)
+        } else {
+            None
+        };
+        let pings = (if evict.is_none() { pings0 } else { map_del(pings0, evict) });
         if (pings.contains_key(opaque8) || (pings.len() >= 64)) {
             send(reply_to, acr_h2::H2ClientReply::H2PingStarted(cself, -1));
             cs
@@ -2717,8 +2741,9 @@ pub mod acr_h2 {
     }
 
     /// Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
-    /// nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
-    /// when 64 pings are already outstanding.
+    /// nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
+    /// table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
+    /// payloads when keepalives may time out.
     // !caps: !actors
     pub fn acr_h2_ping(client: H2Client, opaque8: String, timeout_ms: i64) -> Option<String> {
         if (!(opaque8.len() == 8)) {

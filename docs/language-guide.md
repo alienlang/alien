@@ -28,6 +28,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Fixed-Arity Heterogeneous Tuples (`tuple`)](#fixed-arity-heterogeneous-tuples-tuple)
    - [Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](#nullable-types--t--flow-sensitive-narrowing)
    - [Closed Unions (`or`)](#closed-unions-or)
+   - [Singleton Symbol Types (`'ok`) & Exhaustive `case`](#singleton-symbol-types-ok--exhaustive-case)
    - [Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`](#statically-checked-multiple-values-values--typed-bindmv-let)
    - [Optional Typed `lambda` Parameters & Return Types](#optional-typed-lambda-parameters--return-types)
    - [Explicit Function-Level Type Parameters](#explicit-function-level-type-parameters)
@@ -37,10 +38,14 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Typed Variadic Rest Parameters (`&rest`)](#typed-variadic-rest-parameters-rest)
    - [Effect-Parameterized `struct`, `data` & `type` (`!e`)](#effect-parameterized-struct-data--type-e)
    - [Length-Indexed Vectors (`(vec T N)`)](#length-indexed-vectors-vec-t-n)
+   - [Polymorphic Length Parameters (`(f64-vec N)`)](#polymorphic-length-parameters-f64-vec-n)
    - [Lightweight Traits & Constrained Generics (`trait`, `impl`)](#lightweight-traits--constrained-generics-trait-impl)
    - [Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)](#renderer-and-formatter-mapping-alien-render-alien-fmt)
    - [Opt-In Strict Typing (`--strict-types`)](#opt-in-strict-typing---strict-types)
    - [Type Aliases (`type`)](#type-aliases-type)
+   - [Refinement Type Aliases (`type` with a binder)](#refinement-type-aliases-type-with-a-binder)
+   - [Struct and ADT Field Invariants](#struct-and-adt-field-invariants)
+   - [Static Struct Encapsulation](#static-struct-encapsulation)
    - [Immutable Records (`struct`)](#immutable-records-struct)
    - [Algebraic Data Types (`data`) & Exhaustive `match`](#algebraic-data-types-data--exhaustive-match)
    - [Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields](#non-generic-structdata-with-generic-parameterized-or-fn-fields)
@@ -164,7 +169,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2359) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2363) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -197,7 +202,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2359) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2345)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2363) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2349)).
 
 ### One-Reader Parity Across the Toolchain
 
@@ -584,6 +589,39 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 - **Heterogeneous literals**: A `(list ...)`, `(vec ...)`, quoted list or `#(...)` literal whose elements are all union members fits `(list (or ...))` or `(vec (or ...))` where it is returned, passed as an argument (to a named function, through `funcall`, or to a local function or lambda), or bound by a typed `let`. A typed `bind`/`mv-let` slot does not apply this rule, and a variable bound to such a literal by an untyped `let` keeps the plain heterogeneous type, so bind it with a typed `let`.
 - **Container arguments & per-position variance**: A union or subtype inside a parameterized container follows per-position variance. Builtin `(list T)`, `(vec T)`, `(pvec T)`, and the value position of `(map K V)` are covariant (`(list i64)` passes as `(list (or i64 str))`, `(map str i64)` as `(map str (or i64 str))`); `(pid M)` is strictly invariant; and `(map K V)` keys, `pair`, `tuple`, and `future` keep closed unions invariant (`(map i64 V)` never passes as `(map (or i64 str) V)`). Generic `struct` and `data` declarations infer each parameter's variance (covariant, contravariant, or invariant) from its field uses via a cycle-safe fixpoint: covariant parameters widen into closed unions and `(? T)`, contravariant parameters (used only in function-parameter positions) narrow instead of widening, and invariant parameters (used in `(pid ...)`, mutable containers, or both covariant and contravariant positions, including polarity-flipping cycles) require exact matches and split differing branch joins into closed unions `(or (S A) (S B))` (1-argument generic accessors and functions distribute over such unions, returning `(or ...)`). In effect-polymorphic calls, invariant and contravariant type-argument positions (and function parameter positions) require exact effect equality so one `!e` never unifies differing effect instantiations. Gradual `any` is consistent with an effect-free union in both directions, exactly as with a single type: `(pair sym (or i64 str))` passes as `(pair sym any)` and `(list (or i64 str))` as `(list any)`. A union holding a function type (including bare `fn`), an effect argument, a type variable, or a `struct`/`data` type whose fields transitively reach one keeps the guard against `any`, independent of member order, so an effect cannot be relabeled through an untyped container slot.
 
+### Singleton Symbol Types (`'ok`) & Exhaustive `case`
+
+A quoted symbol in type position is a **singleton type**: `'ok` is inhabited by the symbol `ok` and by nothing else. `(or 'get 'post 'put 'delete)` is the closed union of four such singletons, which is how Alien spells a string-free enumeration without declaring a `data` type.
+
+```lisp
+(type Method (or 'get 'post 'put 'delete))
+
+(def idempotent ((m Method)) -> bool
+  (case m
+    ((get) t)
+    ((put) t)
+    ((post) nil)
+    ((delete) t)))
+
+(struct Request (method Method) (path str))
+
+(def ack () -> 'ok 'ok)
+```
+
+- **Every type position**: a singleton (or a union of them) is legal wherever a type is, including `def`/`def-`/`defun`/`defun-local` parameters and `-> R`, typed `lambda` and `bind` binders, `struct` fields, `data` variant fields, a `type` alias target, and nested inside `(? 'ok)`, `(list (or 'a 'b))`, `(vec T)`, `(pvec T)`, `(map K V)`, `(tuple ...)`, `(future T)`, `(fn (A ...) R)` and `(values ...)`.
+- **Verification coverage**: `alien-verify` and `alien-lean` prove membership only where the singleton or closed union is written **directly** as a parameter type, as a return type, or as a `struct` / `data` field type (which the generated accessor then carries into a proof). A singleton nested inside a container, as in `(? 'ok)`, `(list (or 'a 'b))` or `(map str 'ok)`, offers no boundary at which the membership fact could be discharged, so both tools **fail closed** on that definition (`Invalid type in f: (? 'ok)`, `invalid type annotation in defun f`) instead of verifying it vacuously. Compilation, the runtime guard and the type checker accept the nested spelling exactly as the bullet above describes; only the two proof tools decline it.
+- **Runtime guard**: membership is the symbol-equality test `(and (symbolp x) (eq x 'ok))`, applied at exactly the parameter, return, struct-field and accessor boundaries where every other type guard is applied. Symbols are interned, so `eq` is the right comparison and the test is O(1).
+- **Case-insensitive, like every symbol**: `'OK` and `'ok` name the same singleton, since the reader downcases symbols.
+- **Subtyping**: `'get <: (or 'get 'post) <: sym`. A singleton widens into any union that lists it and into `sym`; `sym` never narrows back to a singleton, and a union never narrows to one of its members without a test.
+- **Mixed unions**: members may be mixed, as in `(or 'ok str)`, and all the [closed union](#closed-unions-or) rules (flow-sensitive narrowing, nullable `nil` members, per-position variance) apply unchanged.
+- **Only plain symbols**: `'nil` and `'t` are rejected, because `nil` and `bool` already name those values, and so are `'(a b)`, `'"s"` and `'3`.
+- **Exhaustive `case`**: `case` clause keys are unevaluated datums, so a singleton union is dispatched with **bare symbol keys**, `((get) t)` and the multi-key `((get post) t)`, never the quoted `(('get) t)`, which would compare against the two-element list `(quote get)` and match nothing. A quoted key on a singleton-union scrutinee is rejected with a diagnostic naming the bare spelling. When a `case` scrutinee's static type is a singleton or a union of nothing but singletons, the arms are checked against the union:
+  - a key that is not a member is rejected as unreachable, so the typo `((geet) 1)` fails instead of silently never matching;
+  - a key repeated across arms (or inside one arm's key list) is rejected as a duplicate;
+  - with no `t` or `else` arm, the keys must cover every member, and a missing member is rejected.
+
+  A `t` or `else` arm satisfies coverage and is never reported as redundant, so a catch-all stays a legal way to write a partial dispatch. Coverage checking applies only to a **closed** union of nothing but singletons: a mixed union such as `(or 'ok str)`, and a plain `sym`, still need a `t` or `else` arm.
+
 ### Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`
 
 Functions returning multiple values can declare `-> (values T1 T2 ...)`, and callers can optionally annotate binders in `(bind ...)` (or `(mv-let ...)`):
@@ -809,11 +847,33 @@ A vector annotation may carry a literal, non-negative **length index** `N` after
 ```
 
 - **Representation**: A length index is an annotation, not a new value kind. `(f64-vec 4)` is the same packed `f64-vec` at runtime as a bare `f64-vec`, so no conversion, copy, or extra header is involved.
-- **Bounds-check elimination**: The declared length is recorded as the AIR [`(len-of V)`](AIR.md#42-facts) fact on the annotated value, which is what `-O2` bounds-check elimination (BCE) consumes to discharge constant indices and loop indices proven inside `0..N`. As with every AIR fact, it stays pinned to the annotation that justifies it.
+- **Redundant-check elimination**: the declared length is checked once in the function's entry block, and the backend's own guard chain is what removes the repeated kind test on later uses of the same parameter. There is no `(len-of V)` AIR fact today: nothing in the compiler produces one, and `-O2` emits the same bounds checks as `-O1` for a length-indexed parameter. Treat a length index as a static contract plus one entry check, not as an optimizer input.
 - **Unindexed forms stay valid**: Bare `vec`, `(vec T)`, and the packed vector names keep their gradual meanings; only a literal natural number in the length position turns an annotation into a length-indexed one.
-- **Literal lengths only**: The length position accepts a literal natural number and nothing else, so a symbolic `(vec T n)` is rejected (`Type vec expects 1 type argument, got 2`). Write `(vec i64 4)` or `(f64-vec 4)` when the length is known, and the unindexed form when it is not.
+- **Literal or polymorphic lengths**: The length position accepts a literal natural number or a length parameter declared in a generic header (see [Polymorphic Lengths](#polymorphic-length-parameters-f64-vec-n) below). A symbolic name that no header declares is rejected (`undeclared length parameter n`).
 - **Verification**: `alien-verify` reads a parameter length index as an implicit `requires` and a `def` return length index as an implicit `ensures`, so `(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))` discharges its bound with no handwritten contract. Float lanes carry no modelled length, so `(f64-vec N)` and `(f32-vec N)` fail closed under `alien-verify` (`Unmodelled float-lane length index`) even though the compiler accepts them; see [Verification & Security](verification-and-security.md#model-fidelity-policy).
 - **Nesting**: Length indexes compose, so `(vec (vec i64 2) 3)` is a 3-element vector of 2-element vectors.
+
+### Polymorphic Length Parameters (`(f64-vec N)`)
+
+A length does not have to be known when the function is written. Declare a name in the generic header and use it in any length position, and the function becomes polymorphic in the length the same way it is polymorphic in a type variable:
+
+```lisp
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+
+(def (scale N) ((v (f64-vec N)) (k f64)) -> (f64-vec N) (f64-vec-scale v k))
+
+;; Type variables, a length variable and an effect variable compose in one header.
+(def (appn a b N !e) ((xs (vec a N)) (f (fn (a) b !e))) -> b !e (funcall f (vec-ref xs 0)))
+```
+
+- **Where a length parameter may appear**: in the length slot of all six vector families (`(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)`, and their `!T` unique forms), in return types, and inside container types such as `(pair (f64-vec N) (f64-vec N))`, `(list (f64-vec N))` and `(fn ((f64-vec N)) f64)`.
+- **Verification coverage**: `alien-verify` and `alien-lean` carry a length parameter into their proofs when it is written **directly** at the top level of a parameter type, in every family including the `!T` unique forms, and in a return type for the packed integer lanes `(i64-vec N)`, `(i32-vec N)` and `(u8-vec N)`. Three spellings have no modelled obligation and both tools **fail closed** on them rather than assume a length they cannot justify: a length parameter nested inside a container type, as in `(pair (i64-vec N) (i64-vec N))` or `(list (i64-vec N))` (`Unchecked vector length index in k`, `a length index is only allowed at the top level of a parameter or return type`); a float-lane return `(f64-vec N)` or `(f32-vec N)`, whose element model carries no provable length obligation; and, for `alien-lean` only, a boxed `(vec T N)` return. The type checker, the runtime entry guard and the `.xao` linker accept all of these, as the bullets above and below describe.
+- **Call-site unification**: each call solves `N` from its arguments. `(dot v4 v4)` fixes `N = 4` and a `-> (f64-vec N)` return then reads as `(f64-vec 4)` at that call site, while `(dot v4 v8)` is a compile-time `vector length mismatch: expected 4, got 8`.
+- **Rigid inside the body**: while a generic body is checked, its own `N` is rigid, so `(dot a b)` inside `(def (outer N) ((a (f64-vec N)) (b (f64-vec N))) ...)` type-checks with no concrete length, and `(def (bad M N) ((a (f64-vec M)) (b (f64-vec N))) ...)` calling `(dot a b)` is rejected with `length mismatch: m vs n`. Returning a fixed `(f64-vec 4)` where the declared return is a rigid `(f64-vec N)` is rejected for the same reason.
+- **One role per parameter**: a declared parameter is either a value type variable or a length variable, never both; `(def (bad A) ((a (f64-vec A)) (b A)) ...)` is rejected.
+- **Unindexed arguments are rejected**: an unindexed `f64-vec` claims no length, and it is rejected against a `(f64-vec N)` parameter exactly as it already is against a literal `(f64-vec 4)`. Accepting it while leaving `N` open would let a later call in the same expression fix `N` to any literal, so the checker would statically believe a length-1 vector were `(f64-vec 4)`.
+- **Runtime entry guard**: when a `def` declares two or more vector parameters sharing one length parameter, the entry block checks `(len b) == (len a)` against the first such parameter and raises `Runtime type error` on a mismatch. The guard is part of the function's entry checks, so it holds under `-O1`, `-O2`, GC64K, `--no-typecheck`, `--sandbox`, `--safe-jit` and on AArch64. The exact count is not known until the call, so a symbolic-length parameter checks only its vector kind plus this equality, where a literal length checks the count directly.
+- **Across compilation units**: a length parameter survives the XIF1 interface signature and the XSG8 interface hash, so an exported `(def (dotn N) ...)` keeps its length polymorphism (and its mismatch rejections) through the incremental `.xao` linker.
 
 ### Lightweight Traits & Constrained Generics (`trait`, `impl`)
 
@@ -901,7 +961,7 @@ Supertraits, default methods, and parameterized impls build on that core:
 
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 
-`alien-render` maps closed unions, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors, the exact numeric types `int` and `num`, and the `trait` extensions (`:super` supertraits, default methods, parameterized impls) across all 8 targets as follows:
+`alien-render` maps closed unions, singleton symbol types and their exhaustive `case`, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors (literal and length-variable), refinement types and refined `struct`/`data` fields, the exact numeric types `int` and `num`, and the `trait` extensions (`:super` supertraits, default methods, parameterized impls) across all 8 targets as follows:
 
 | Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | C++20 | compact |
 |---|---|---|---|---|---|---|---|---|
@@ -912,6 +972,10 @@ Supertraits, default methods, and parameterized impls build on that core:
 | `(Route str i64 !io)` | `Route[str, int]` | `Route<string, bigint>` | `Route<string, bigint>` | `Route<String, i64>` | `Route[string, int64]` | `route(string(), integer())` | `Route<std::string, int64_t>` | `(Route str i64 !io)` preserved |
 | `(vec T N)` | `Annotated[list[T], N]` | `Array<T>` | `readonly T[] /* len=N */` | `[T; N]` | `[]T /* len=N */` | `list(T)` (lists carry no length) | `std::vector<T> /* len=N */` | `(vec T N)` preserved |
 | `(f64-vec N)` | `Annotated[list[float], N]` | `Float64Array` | `Float64Array /* len=N */` | `[f64; N]` | `[]float64 /* len=N */` | `list(float())` | `std::vector<double> /* len=N */` | `(f64-vec N)` preserved |
+| `'ok` | `Literal["ok"]` | `"ok"` | `"ok"` | `Symbol /* 'ok */` | `AlSym /* 'ok */` | `ok` | `AlSym /* 'ok */` | `'ok` preserved |
+| `(or 'get 'post 'put 'delete)` | `Literal["get", "post", "put", "delete"]` | `("get" \| "post" \| "put" \| "delete")` | `"get" \| "post" \| "put" \| "delete"` | `Symbol /* 'get \| 'post \| 'put \| 'delete */` | `AlSym /* 'get \| ... */` | `get \| post \| put \| delete` | `AlSym /* 'get \| ... */` | preserved verbatim |
+| `(f64-vec N)` with a header length variable | `Annotated[list[float], "N"]` | `Float64Array` | `Float64Array /* len=N */` | `Vec<f64> /* len=N */` | `[]float64 /* len=N */` | `list(float())` | `std::vector<double> /* len=N */` | `(f64-vec N)` preserved |
+| `(type Port (i64 p (and (>= p 1) (<= p 65535))))` | `type Port = Annotated[int, "refine p: ..."]` | `/** @typedef {bigint} Port */` | `export type Port = bigint /* refine p: ... */;` | `pub type Port = i64 /* refine p: ... */;` | `type Port = int64 /* refine p: ... */` | `% refine p: ...` line above `%% -type port() :: integer().` | `using Port = int64_t /* refine p: ... */;` | preserved verbatim |
 | `int` | `int` | `bigint` | `bigint` | `AlienInt` (`i128` alias) | `AlInt` (`int64` alias) | `integer()` | `AlInt` (`int64_t` alias) | `int` preserved |
 | `num` | `int \| float` | `(bigint \| number)` | `(bigint \| number)` | `AlienNum` (enum) | `any` | `number()` | `AlVal` | `num` preserved |
 | `(trait (Ord a) :super (Eq a) ...)` | `class Ord[A](Eq[A], Protocol)` | `@see Eq` supertrait lines | `interface Ord<A> extends Eq<A>` | `pub trait Ord: Eq` | supertrait impls embedded with type arguments | `% Supertraits:` note | `concept Ord = Eq<A> && requires ...` | `:super` preserved |
@@ -926,7 +990,15 @@ The Rust `AlienInt` alias and `AlienNum` enum, and the C++20 and Go `AlInt` alia
 
 Rust and Erlang have no variadic calls, so a call to a variadic function packs its trailing arguments into the single tail argument those views declare (`sum_all(1, vec![2, 3])`, `sum_all(1, [2, 3])`); Python, JS, TS, and Go call such functions natively.
 
-Effect arguments are erased in every target view because they have no value representation, while the `compact` view preserves the source spelling. Targets whose type system cannot carry a length (TypeScript, Go, C++20) keep it in a `/* len=N */` comment, Python uses `Annotated`, and Rust lowers a length-indexed vector to a native fixed-size array.
+Effect arguments are erased in every target view because they have no value representation, while the `compact` view preserves the source spelling. Targets whose type system cannot carry a length (TypeScript, Go, C++20) keep it in a `/* len=N */` comment, Python uses `Annotated`, and Rust lowers a **literal** length-indexed vector to a native fixed-size array.
+
+**Wave-T12 forms.** Three details are worth knowing when reading these views:
+
+- **A length variable is erased from the generic parameter list, not merely commented.** `(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 ...)` renders with `N` gone from the target's own type parameters, because leaving it would break every call site (Rust `E0282 type annotations needed`, Go `cannot infer N`); the length survives as `/* len=N */` or as Python's `Annotated[..., "N"]`. A header parameter counts as a length variable only when the signature uses it solely in length slots, so `(def (pick a N) ((xs (vec a N))) -> (vec a N) xs)` renders `func pick[A any](xs []A /* len=N */) []A /* len=N */` with the element parameter kept and `N` erased. Because an Alien `f64-vec` value renders as `Vec<f64>`, a symbolic length in Rust stays `Vec<f64> /* len=N */` rather than a `const N: usize` array, which no call site could satisfy.
+- **JavaScript carries no `/* len=N */` and no refinement comment.** JS types live only inside `/** ... */` JSDoc, where a nested `*/` would close the comment, so the JS view drops them exactly as it already drops a literal `len=4`.
+- **Erlang carries a refinement only above a `type` alias.** Erlang has no block comment and no inline comment, so a nested type position cannot hold one; an alias gets a `% refine ...` line, and a `struct` or `data` field refinement renders as the bare base type. Erlang is the one target whose own type language expresses singleton unions natively, as the atom union `get | post | put | delete`.
+
+Python, JS and TypeScript spell a singleton union as a string literal union because those views already spell the `sym` type as `str` / `string`, while symbol values are `_AlSym` and `Symbol.for(...)`. Rust, Go and C++20 keep `Symbol` / `AlSym` and carry the member list in a comment.
 
 `alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them, including `:super` clauses, default trait methods, and parameterized `impl` headers. For the 8-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
 
@@ -977,6 +1049,99 @@ export interface Player {
 - **Zero runtime cost & raw-struct preservation**: Aliases expand before `struct` and `data` lowering, so numeric aliases like `(type Score i64)` or `(type Coord f64)` preserve unboxed `RAW_I64_STRUCT` and `RAW_F64_STRUCT` storage.
 - **Static validation**: Expansion is capture-avoiding and statically rejects cyclic aliases, arity mismatches, and collisions with existing types or builtins.
 - **Modules & interfaces**: Type aliases can be defined in `(module ...)` blocks, listed in `(export ...)`, imported qualified or unqualified (e.g., `(mt/MTable mt/MScore)`), and serialized through `XIF1` interfaces.
+
+### Refinement Type Aliases (`type` with a binder)
+
+A type alias may carry a predicate over a binder, which makes it a **refinement alias**: the alias still compiles
+to its base type, and every binder annotated with it gains the predicate as a contract.
+
+```lisp
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type Port2 (i64 p (>= p 1) (<= p 65535)))   ; several predicates mean their conjunction
+(type NonNeg (i64 n (>= n 0)))
+(type NonEmptyStr (str s (> (len s) 0)))
+(type PrivPort (Port p (<= p 1023)))         ; chained: conjoins Port's predicate with its own
+```
+
+- **Desugaring**: `(def f ((x Port)) -> Port body)` keeps the base type `i64` on both sides and synthesizes
+  `(requires (and (>= x 1) (<= x 65535)))` for the parameter and `(ensures (and (>= result 1) (<= result 65535)))`
+  for the return, by capture-avoiding substitution of the binder. It runs before type-alias expansion, and so
+  before contract lowering, on `def`, `def-`, `defun`, `defun-local` and `lambda`.
+- **Stacking**: an inline refinement written on a refined alias conjoins both predicates, so
+  `(def f ((x Port (> x 1023))) ...)` requires the port range **and** the extra bound.
+- **Grammar**: `(Base binder pred ...)`, at least one predicate, each predicate a call form. `Base` is a symbol
+  naming an atomic type, a 0-arity declared type or another alias, never a type that takes arguments, so
+  `(map k (vec k))` and `(fn (a) bool)` stay ordinary type applications. The binder is a plain variable symbol
+  that is not a declared type name or type parameter.
+- **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined alias (it
+  would re-enter the alias being expanded) are all rejected. Predicates are ordinary pure expressions, so an
+  effectful call inside one fails the capability check instead of smuggling an effect into a contract.
+- **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns, `impl` and
+  trait default-method parameters, `lambda` parameters and returns, and `struct` / `data` fields. Other
+  positions keep the base type only; see
+  [Known Issues](internals.md#known-issues--open-work).
+- **Cost**: predicates are contracts, so they are erased unless `--check-contracts` is passed; the alias itself is
+  always zero cost. A `lambda` binder is the one exception: its refinement rides the lambda's always-on parameter
+  type guard, so it is checked in every build.
+- **Modules**: a refined alias may be declared and exported inside a `(module ...)` block and used across
+  separately compiled units.
+
+### Struct and ADT Field Invariants
+
+A `struct` or `data` field may name a refined alias or carry an inline refinement, which turns the field
+predicate into contracts on the generated helpers:
+
+```lisp
+(struct Endpoint (host NonEmptyStr) (port Port))
+(struct Interval (lo i64) (hi (i64 h (>= h 0))))
+(data Bounds (Range (lo NonNeg) (hi NonNeg)) (Empty))
+```
+
+- The constructor (`make-endpoint`, `make-interval`, `Range`) gets a `requires` for every refined field.
+- The functional updater (`endpoint-with-port`, `interval-with-hi`) gets a `requires` for the updated field.
+- The accessor (`endpoint-port`, `interval-hi`) gets an `ensures` on its result, so a forged value is caught at
+  the read.
+- **Accessor and `match` binder are asymmetric in verification**: `alien-verify` and `alien-lean` carry a field's
+  invariant, and a field's closed-symbol-union membership, through the generated **accessor**. An ADT **`match`
+  binder** carries neither today, so a proof that depends on one fails closed in both tools:
+
+  ```lisp
+  (type Port (i64 p (and (>= p 1) (<= p 65535))))
+  (struct Endpoint (host str) (port Port))
+  (data Span (Range (lo Port) (hi Port)))
+
+  (def pget ((e Endpoint)) -> i64 (ensures (>= result 1)) (endpoint-port e))   ; proved
+  (def mk ((a Port) (b Port)) -> Span (Range a b))                             ; proved
+  (def plo ((s Span)) -> i64 (ensures (>= result 1)) (match s ((Range lo hi) lo)))  ; fails closed
+  ```
+
+  `alien-verify` reports `Verification failed: could not prove ensures in plo`, and the obligation `alien-lean`
+  extracts for the same definition is refuted by the Lean kernel with `unsolved goals`. Every invariant is still
+  verified where the value is **built**, so `mk` above is proved and an out-of-range constructor argument is
+  refuted. Read the field through its accessor when a proof must see the invariant; see
+  [Known Issues](internals.md#known-issues--open-work).
+
+Under `--check-contracts`, `(make-endpoint "" 80)`, `(make-endpoint "ok" 0)` and
+`(endpoint-with-port ep 70000)` all trap with `Contract violation: requires in <helper>` at `-O1`, `-O2`, GC64K
+and on AArch64.
+
+### Static Struct Encapsulation
+
+`vec-set` and `put` may no longer write into a value whose static type is a declared `struct` or `data` type:
+
+```lisp
+(struct Pt (x i64) (y str))
+(def bump ((p Pt)) -> Pt (vec-set p 1 42))
+;; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use constructor or pt-with-<field>
+```
+
+Use the constructor or the generated `<T>-with-<field>` updater instead (the updater rebuilds the value with the
+type's constructor, so it needs no exemption). This closes the statically visible forgery route, where a raw
+store produced a tagged value that no constructor could build (a wrong field type, an out-of-range or dynamic
+index, an overwritten tag, or an ADT whose variant is not statically known) and, with field invariants, a value
+that skips the updater's `requires`. Real `vec` and `(vec T)` values are unaffected. A value first laundered
+through an `any`-typed or `vec`-typed parameter, a higher-order `(funcall vec-set ...)`, and `--no-typecheck`
+are outside the check; see [Known Issues](internals.md#known-issues--open-work).
 
 ### Immutable Records (`struct`)
 
@@ -1627,7 +1792,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1022) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
+Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1023) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.

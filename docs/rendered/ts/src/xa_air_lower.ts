@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 934 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 933 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2961,6 +2961,8 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
     return [6n, 6n, "rt_ffi_scan_copy_json_str", "ffi"];
   } else if (al_equal(hn, "ffi-parse-i64-to")) {
     return [5n, 5n, "rt_ffi_parse_i64_to", "ffi"];
+  } else if (al_equal(hn, "ffi-parse-f64-to")) {
+    return [5n, 5n, "rt_ffi_parse_f64_to", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec")) {
     return [2n, 2n, "rt_ffi_read_f64_vec", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec-into!")) {
@@ -3513,14 +3515,20 @@ export function xaAirLEmitTupRetguard(v: unknown, n: unknown, bok0: unknown, bfa
   const trr = xaAirLGuardFailBlk("tgtr_", bfail, tail(okr));
   const bok = head(okr);
   const btr = head(trr);
-  const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), btr, tail(trr));
-  const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
-  const vvr = xaAirLEmit1("tgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2);
-  const lnr = xaAirLEmit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], tail(vvr));
-  const lck = xaAirLEmit1("tglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr));
-  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), bok, btr), tail(lck));
-  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
-  return cons(head(vvr), __th_2);
+  if ((n === null)) {
+    const __th_1 = xaAirLEmitPlainVecGuardBr(v, bok, btr, tail(trr));
+    const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+    return cons(v, __th_2);
+  } else {
+    const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), btr, tail(trr));
+    const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
+    const vvr = xaAirLEmit1("tgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2);
+    const lnr = xaAirLEmit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], tail(vvr));
+    const lck = xaAirLEmit1("tglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr));
+    const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), bok, btr), tail(lck));
+    const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+    return cons(head(vvr), __th_2);
+  }
 }
 
 /**
@@ -10505,11 +10513,15 @@ export function xaAirLVnPfxP(s: unknown, p: unknown): unknown {
  * when the suffix is not a decimal count.
  */
 export function xaAirLVnMk(kind: unknown, ns: unknown): unknown {
-  const n = xaAirLParseUint(ns);
-  if ((n === null)) {
-    return null;
+  if (al_truthy(xaVecnSymSuffixP(ns))) {
+    return cons(kind, null);
   } else {
-    return cons(kind, n);
+    const n = xaAirLParseUint(ns);
+    if ((n === null)) {
+      return null;
+    } else {
+      return cons(kind, n);
+    }
   }
 }
 
@@ -10557,6 +10569,8 @@ export function xaAirLCmodPrimGuardExpr(varSym: unknown, pt: unknown): unknown {
     return [sym("__xa_b_stringp"), varSym];
   } else if (al_equal(pt, "sym")) {
     return [sym("__xa_b_symbolp"), varSym];
+  } else if (al_truthy(xaSymLitP(pt))) {
+    return xaSymGuardAst(varSym, xaSymLitName(pt));
   } else if (al_equal(pt, "pair")) {
     return [sym("__xa_b_pairp"), varSym];
   } else if (al_equal(pt, "list")) {
@@ -10598,20 +10612,14 @@ export function xaAirLCmodPrimGuardExpr(varSym: unknown, pt: unknown): unknown {
 export function xaAirLCmodStructGuardNonopt(varSym: unknown, pt: unknown, cmod: unknown): unknown {
   if ((!stringp(pt))) {
     return null;
+  } else if (al_truthy(xaSymLitP(pt))) {
+    return xaSymGuardAst(varSym, xaSymLitName(pt));
   } else if ((!(xaAirLVnSpec(pt) === null))) {
     const sp = xaAirLVnSpec(pt);
     if (al_equal(head(sp), "vec")) {
-      return [
-        sym("and"),
-        [sym("__xa_plain_vec_p"), varSym],
-        [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), varSym], tail(sp)]
-      ];
+      return xaVecnGuardAndLen([sym("__xa_plain_vec_p"), varSym], [sym("__xa_b_vec-len"), varSym], tail(sp));
     } else {
-      return [
-        sym("and"),
-        xaAirLCmodPrimGuardExpr(varSym, head(sp)),
-        [sym("__xa_b_fx="), [sym("__xa_b_len"), varSym], tail(sp)]
-      ];
+      return xaVecnGuardAndLen(xaAirLCmodPrimGuardExpr(varSym, head(sp)), [sym("__xa_b_len"), varSym], tail(sp));
     }
   } else if (((al_len(pt) >= 5n) && al_equal(al_sub(pt, 0n, 4n), "tup:"))) {
     const n = xaAirLParseUint(al_sub(pt, 4n, al_len(pt)));
@@ -10917,7 +10925,8 @@ export function xaAirLCmodWrapParamGuardsRev(rparams: readonly unknown[], rptype
   } else {
     const p = head(rparams);
     const pt = head(rptypes);
-    const g = xaAirLCmodStructGuardExpr(p, pt, cmod);
+    const g0 = xaAirLCmodStructGuardExpr(p, pt, cmod);
+    const g = xaVecnJoinGuard(g0, xaVecnParamLenGuard(p, pt, tail(rparams), tail(rptypes)));
     const nbody = (
       (g === null)
         ? body
@@ -11048,6 +11057,8 @@ export function xaAirLCmodTypeSymName(tc: unknown, allowbig: unknown): unknown {
     return "i64";
   } else if ((!(xaAirLVnSpec(tc) === null))) {
     return null;
+  } else if (al_truthy(xaSymLitP(tc))) {
+    return null;
   } else if (stringp(tc)) {
     if ((((al_len(tc) >= 7n) && al_equal(al_sub(tc, 0n, 7n), "struct:")) ||
       ((al_len(tc) >= 4n) && al_equal(al_sub(tc, 0n, 4n), "adt:")) ||
@@ -11129,6 +11140,8 @@ export function xaAirLCmodStructRetGuardNonopt(pt: unknown, cmod: unknown): unkn
     const sp = xaAirLVnSpec(pt);
     if (al_equal(head(sp), "vec")) {
       return [sym("tup"), tail(sp)];
+    } else if ((tail(sp) === null)) {
+      return xaAirLCmodGuardKindStr(head(sp));
     } else {
       return [sym("tvec"), head(sp), tail(sp)];
     }
@@ -11251,7 +11264,8 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
     const ptypes = ((fthit === null) ? null : head(tail(fthit)));
     const rtype = ((fthit === null) ? 0n : tail(tail(fthit)));
     const sguard = xaAirLCmodStructRetGuard(rtype, cmod);
-    const guardP = xaAirLCmodHasStructParamP(ptypes, cmod);
+    const symret = ((sguard === null) ? xaAirLCmodStructGuardExpr(sym("__air_ret"), rtype, cmod) : null);
+    const guardP = ((!(symret === null)) ? true : xaAirLCmodHasStructParamP(ptypes, cmod));
     const renameP = (al_truthy(guardP) ? xaAirLCmodAnyReservedParamP(oparams0) : null);
     const params0 = (al_truthy(renameP) ? xaAirLCmodGuardFreshParams(oparams0, 0n, null) : oparams0);
     const body1 = (
@@ -11263,12 +11277,13 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
     const tr = (al_truthy(tracedP) ? xaMaybeTraceFn(fname, params0, body1, cmod) : cons(params0, body1));
     const useParams = head(tr);
     const body3 = tail(tr);
+    const body3r = xaVecnWrapRetGuards(body3, rtype, symret, useParams, ptypes, cmod);
     const body4 = (
       (!al_truthy(guardP))
-        ? body3
+        ? body3r
         : (() => {
           const rp = xaAirLCmodRevParamTypes(useParams, ptypes, null, null);
-          return xaAirLCmodWrapParamGuardsRev(head(rp), tail(rp), body3, cmod);
+          return xaAirLCmodWrapParamGuardsRev(head(rp), tail(rp), body3r, cmod);
         })()
     );
     const body = xaAirLStripContracts(body4);
@@ -11318,7 +11333,7 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
         );
         const sgi = (
           (al_truthy(guardP) && (!al_truthy(tracedP)))
-            ? [body3, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, null)]
+            ? [body3r, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, null)]
             : null
         );
         return xaAirOk(
@@ -13351,7 +13366,7 @@ export function xaAirLCwHookNameP(nm: string): boolean {
 
 /**
  * A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
- * wraps the body (def field 12, `(body3 use-params ptypes sdescs)`, present only for struct-guarded definitions).
+ * wraps the body (def field 12, `(body3r use-params ptypes sdescs)`, present only for struct-guarded definitions).
  */
 export function xaAirLCwGuards(d: unknown): unknown {
   const sg = ((xaListLen(d) > 12n) ? nth(12n, d) : null);
@@ -13532,21 +13547,12 @@ export function xaAirLCwDroppedKst(rnames: unknown, cg: unknown, proofs: unknown
   }
 }
 
-/** Parameter types with each dropped struct parameter's type replaced by untyped `0`. */
-export function xaAirLCwDropTypes(pts: unknown, drops: unknown, acc: unknown): unknown {
-  if ((pts === null)) {
-    return reverse(acc);
-  } else {
-    return xaAirLCwDropTypes(tail(pts), (pairp(drops) ? tail(drops) : null), cons(((pairp(drops) && al_truthy(head(drops))) ? 0n : head(pts)), acc));
-  }
-}
-
 /**
- * Rebuild a body from struct guard info `(body3 use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
+ * Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
  * leaving out the struct guards of the dropped parameters.
  */
 export function xaAirLCwRewrapBody(sgi: unknown, drops: unknown, cmod: unknown): unknown {
-  const rp = xaAirLCmodRevParamTypes(nth(1n, sgi), xaAirLCwDropTypes(nth(2n, sgi), drops, null), null, null);
+  const rp = xaAirLCmodRevParamTypes(nth(1n, sgi), xaVecnCwDropTypes(nth(2n, sgi), drops, null), null, null);
   return xaAirLStripContracts(xaAirLCmodWrapParamGuardsRev(head(rp), tail(rp), nth(0n, sgi), cmod));
 }
 

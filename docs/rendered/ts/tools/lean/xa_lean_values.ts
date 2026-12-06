@@ -803,6 +803,8 @@ export function xalAvalTypePredFn(ty: unknown, tenv: unknown): unknown {
   const tps = (((!(tenv === null)) && (al_len(tenv) >= 5n)) ? al_at(tenv, 4n) : null);
   if ((ty === null)) {
     return null;
+  } else if ((!(xalT12SymlitName(ty) === null))) {
+    return ("(fun __xal_v => decide (__xal_v = AVal.sym " + xalLeanStr(xalT12SymlitName(ty)) + "))");
   } else if (symbolp(ty)) {
     if (((!(tps === null)) && (!(member(ty, tps) === null)))) {
       return null;
@@ -998,7 +1000,14 @@ export function xalAvalWrapValGuard(ty: unknown, valExpr: unknown, bodyExpr: unk
     const hd = head(inner);
     const args = tail(inner);
     const s = xalUnbangTypeStr(head(inner));
-    if ((al_equal(s, "values") || al_equal(s, "struct"))) {
+    if ((!(xalT12SymlitName(inner) === null))) {
+      const p = xalAvalTypePredFn(inner, tenv);
+      if (al_truthy(isOpt)) {
+        return ("(aGuardTy (aIsOpt " + p + " " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      } else {
+        return ("(aGuardTy (" + p + " " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      }
+    } else if ((al_equal(s, "values") || al_equal(s, "struct"))) {
       return bodyExpr;
     } else if (al_equal(s, "pid")) {
       if (al_truthy(isOpt)) {
@@ -2168,6 +2177,8 @@ export function xalScalarKind(ty: unknown): unknown {
       return sym("bool");
     } else if ((al_equal(s, "str") || al_equal(s, "string"))) {
       return sym("str");
+    } else if ((al_equal(s, "sym") || al_equal(s, "symbol"))) {
+      return sym("sym");
     } else {
       return null;
     }
@@ -2275,18 +2286,30 @@ export function xalTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, dmap: 
     const targs = tail(ty);
     const tlen = xalProperListLen(tail(ty));
     const hs = xalUnbangTypeStr(head(ty));
-    if ((al_equal(stringDowncase(al_str(hd)), "list") && (tlen === 1n))) {
+    if ((!(xalT12SymsetKind(ty) === null))) {
+      return xalT12SymsetKind(ty);
+    } else if ((al_equal(stringDowncase(al_str(hd)), "list") && (tlen === 1n))) {
       const ik = xalTypeKindIn(head(targs), tpEnv, smap, dmap, true);
       return [sym("list"), ((ik === null) ? sym("aval") : ik)];
-    } else if ((al_equal(hs, "i64-vec") && (tlen === 1n) && al_truthy(xalVecLenLitP(head(targs))))) {
+    } else if ((al_equal(hs, "i64-vec") &&
+      (tlen === 1n) &&
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return sym("i64vec");
-    } else if ((al_equal(hs, "f64-vec") && (tlen === 1n) && al_truthy(xalVecLenLitP(head(targs))))) {
+    } else if ((al_equal(hs, "f64-vec") &&
+      (tlen === 1n) &&
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return sym("f64vec");
-    } else if ((al_equal(hs, "f32-vec") && (tlen === 1n) && al_truthy(xalVecLenLitP(head(targs))))) {
+    } else if ((al_equal(hs, "f32-vec") &&
+      (tlen === 1n) &&
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return sym("f32vec");
-    } else if ((al_equal(hs, "i32-vec") && (tlen === 1n) && al_truthy(xalVecLenLitP(head(targs))))) {
+    } else if ((al_equal(hs, "i32-vec") &&
+      (tlen === 1n) &&
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return sym("i32vec");
-    } else if ((al_equal(hs, "u8-vec") && (tlen === 1n) && al_truthy(xalVecLenLitP(head(targs))))) {
+    } else if ((al_equal(hs, "u8-vec") &&
+      (tlen === 1n) &&
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return sym("u8vec");
     } else if (((al_equal(hs, "vec") && ((tlen === 1n) || (tlen === 2n))) ||
       ((al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "pid")) && (tlen === 1n)) ||
@@ -2528,7 +2551,7 @@ export function xalTypeToLeanInner(ty: unknown, tpset: unknown, smap: unknown, d
       }
     } else if (((al_equal(hs, "i64-vec") || al_equal(hs, "i32-vec") || al_equal(hs, "u8-vec")) &&
       (tlen === 1n) &&
-      al_truthy(xalVecLenLitP(head(targs))))) {
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       if (al_truthy(topP)) {
         return "List Int";
       } else {
@@ -2536,7 +2559,7 @@ export function xalTypeToLeanInner(ty: unknown, tpset: unknown, smap: unknown, d
       }
     } else if (((al_equal(hs, "f32-vec") || al_equal(hs, "f64-vec")) &&
       (tlen === 1n) &&
-      al_truthy(xalVecLenLitP(head(targs))))) {
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       if (al_truthy(topP)) {
         return "List Float";
       } else {
@@ -2632,11 +2655,11 @@ export function xalTypeDecidableEqMemo(ty: unknown, tpset: unknown, smap: unknow
       return xalTypeDecidableEqMemo(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)), memo);
     } else if (((al_equal(hs, "f32-vec") || al_equal(hs, "f64-vec")) &&
       (tlen === 1n) &&
-      al_truthy(xalVecLenLitP(head(targs))))) {
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return [null, memo];
     } else if (((al_equal(hs, "i64-vec") || al_equal(hs, "i32-vec") || al_equal(hs, "u8-vec")) &&
       (tlen === 1n) &&
-      al_truthy(xalVecLenLitP(head(targs))))) {
+      ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return [true, memo];
     } else if (((al_equal(hs, "vec") && ((tlen === 1n) || (tlen === 2n))) ||
       ((al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "pid")) && (tlen === 1n)) ||

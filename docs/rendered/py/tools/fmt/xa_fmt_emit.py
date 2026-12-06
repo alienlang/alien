@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -249,13 +249,24 @@ def xaf_emit_inline_args(src, items, col, acc):
         else:
             return xaf_emit_inline_args(src, tail(items), (col + 1 + al_len(s)), cons((" " + s), acc))
 
+# Compute the ending column of the final line of a rendered string that starts at `start-col`.
+# local
+def xaf_last_line_col(s: str, start_col: int) -> int:
+    nl = xaf_find_last_nl(s, al_wrap((al_len(s) - 1)))
+    if (nl < 0):
+        return al_wrap((start_col + al_len(s)))
+    else:
+        return al_wrap((al_wrap((al_len(s) - nl)) - 1))
+
 # Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline.
 def xaf_emit_defun_hdr(src, hdr, col, hdr_col):
     if (hdr is None):
         return ""
     else:
         hs = xaf_emit_inline_args(src, hdr, hdr_col, None)
-        if (not (hs is None)):
+        if ((not (hs is None)) and
+            ((al_wrap((hdr_col + al_len(hs))) <= 88) or
+                (not al_eq(al_vec_get_or(xaf_item_node(head(hdr)), 7, None), sym("t12-ret"))))):
             return hs
         else:
             hcol = al_wrap((col + 2))
@@ -399,11 +410,7 @@ def xaf_emit_list_defun(src, hd_s, hn, args, trail, col):
     ps_col = (al_wrap((col + 2)) if al_truthy(nm_ml) else al_wrap((al_wrap((nm_col + al_len(nm_s))) + 1)))
     ps_sep = (("\n" + xaf_spaces(ps_col)) if al_truthy(nm_ml) else " ")
     ps_s = xaf_emit_item_body(src, head(tail(args)), ps_col)
-    hdr_col = (
-        al_wrap((col + 2))
-        if al_truthy(xaf_has_nl(ps_s))
-        else al_wrap((al_wrap((ps_col + al_len(ps_s))) + 1))
-    )
+    hdr_col = al_wrap((xaf_last_line_col(ps_s, ps_col) + 1))
     hdr_s = xaf_emit_defun_hdr(src, hdr, col, hdr_col)
     b_s = xaf_emit_lines_loop(src, body, al_wrap((col + 2)), None)
     return xaf_emit_close(("(" + hd_s + " " + nm_s + ps_sep + ps_s + hdr_s + "\n" + b_s), trail, al_wrap((col + 2)))
@@ -424,15 +431,16 @@ def xaf_emit_list_mvlet(src, hd_s, hn, args, trail, col):
     )
     return xaf_emit_close((hdr + b_s), trail, al_wrap((col + 2)))
 
-# Pretty-print a general call list inline when <= 80 cols, else with one arg per line.
+# Pretty-print a general call list inline when within budget (88 cols for tagged type-position singleton unions, 80 otherwise), else one arg per line.
 # local
-def xaf_emit_list_default(src, hd_s, args, trail, col):
+def xaf_emit_list_default(src, nd, hd_s, args, trail, col):
+    budget = (88 if al_eq(al_vec_get_or(nd, 6, None), sym("type-or")) else 80)
     inl = (
         xaf_emit_inline_args(src, args, (col + 1 + al_len(hd_s)), None)
         if ((trail is None) and (not al_truthy(xaf_has_nl(hd_s))))
         else None
     )
-    if ((not (inl is None)) and ((col + 2 + al_len(hd_s) + al_len(inl)) <= 80)):
+    if ((not (inl is None)) and ((col + 2 + al_len(hd_s) + al_len(inl)) <= budget)):
         return ("(" + hd_s + inl + ")")
     elif (args is None):
         return xaf_emit_close(("(" + hd_s), trail, al_wrap((col + 2)))
@@ -511,11 +519,7 @@ def xaf_emit_list_node(src, nd, col):
             lhdr, lbody = xaf_skip_lambda_header(tail(args))
             ps_col = (col + al_len(hn) + 2)
             ps_s = xaf_emit_item_body(src, head(args), ps_col)
-            hdr_col = (
-                al_wrap((col + 2))
-                if al_truthy(xaf_has_nl(ps_s))
-                else al_wrap((al_wrap((ps_col + al_len(ps_s))) + 1))
-            )
+            hdr_col = al_wrap((xaf_last_line_col(ps_s, ps_col) + 1))
             hdr_s = xaf_emit_defun_hdr(src, lhdr, col, hdr_col)
             rest_s = ("" if (lbody is None) else ("\n" + xaf_emit_lines_loop(src, lbody, al_wrap((col + 2)), None)))
             return xaf_emit_close(("(" + hd_s + " " + ps_s + hdr_s + rest_s), trail, al_wrap((col + 2)))
@@ -561,7 +565,7 @@ def xaf_emit_list_node(src, nd, col):
             else:
                 return xaf_emit_close(("(" + hd_s + "\n" + xaf_emit_lines_loop(src, args, al_wrap((col + 2)), None)), trail, al_wrap((col + 2)))
         else:
-            return xaf_emit_list_default(src, hd_s, args, trail, col)
+            return xaf_emit_list_default(src, nd, hd_s, args, trail, col)
 
 # Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
 def xaf_emit_node(src, nd, col):
@@ -1014,7 +1018,10 @@ def xaf_stream_check_loop(src: str, pos: int, n: int, ls: int, b0: dict[Any, Any
             ([sym("eof"), next_pos, next_ls] if al_eq(st, sym("eof")) else ([sym("err"), 0, 0] if al_eq(st, sym("err")) else (
                 lambda nd:
                     (
-                        [sym("ok"), next_pos, next_ls]
+                        (
+                            lambda chg, _nd2:
+                                [(sym("changed") if al_truthy(chg) else sym("ok")), next_pos, next_ls]
+                        )(*(xaf_xform_type_decl_node(nd, b0, flags)))
                         if al_equal(xaf_list_head_low(nd), "type")
                         else (
                             lambda chg, _nd2:
@@ -1038,7 +1045,8 @@ def xaf_stream_check_loop(src: str, pos: int, n: int, ls: int, b0: dict[Any, Any
 def xaf_format_parsed(src: str, flags: list[Any], items, trail):
     sb_pfx = al_sub(src, 0, xaf_shebang_end(src))
     has_uq = xaf_items_have_uq_or_imp_loop(items, None)
-    init_b = (map_put({}, "__xaf_uq_file__", True) if al_truthy(has_uq) else {})
+    init_b0 = map_put({}, "__xaf_src__", src)
+    init_b = (map_put(init_b0, "__xaf_uq_file__", True) if al_truthy(has_uq) else init_b0)
     b0, mmods, mexports = xaf_collect_macros_with_mods(items, init_b)
     if al_truthy(al_vec_get_or(flags, 4, None)):
         fctx0 = xaf_build_fold_ctx_init(items, None, None)
@@ -1066,6 +1074,28 @@ def xaf_format_checked(src: str, flags: list[Any]):
     else:
         return xaf_format_parsed(src, flags, items, trail)
 
+# Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
+# by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
+# local
+def xaf_stabilize_out(orig: str, cur: str, flags: list[Any], rem: int):
+    if ((rem <= 0) or al_truthy(al_vec_get_or(flags, 5, None))):
+        return (True, al_bool((not al_equal(orig, cur))), cur)
+    else:
+        res = (
+            lambda ok, items, trail:
+                (
+                    [sym("err"), items, None]
+                    if (ok is None)
+                    else (lambda fok, chg, out: [fok, chg, out])(*(xaf_format_parsed(cur, flags, items, trail)))
+                )
+        )(*(xaf_parse_cst(cur)))
+        if (al_eq(al_at(res, 0), sym("err")) or (al_at(res, 0) is None)):
+            return (None, al_at(res, 1), None)
+        elif (al_at(res, 1) is None):
+            return (True, al_bool((not al_equal(orig, cur))), cur)
+        else:
+            return xaf_stabilize_out(orig, al_at(res, 2), flags, al_wrap((rem - 1)))
+
 # Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation.
 # local
 def xaf_format_full(src: str, flags: list[Any]):
@@ -1083,6 +1113,8 @@ def xaf_format_full(src: str, flags: list[Any]):
             return (None, ("internal reader disagreement (parse-lisp accepts this source): " + al_at(res, 1)), None)
         else:
             return (None, tail(ref), None)
+    elif (al_truthy(al_at(res, 0)) and al_truthy(al_at(res, 1))):
+        return xaf_stabilize_out(src, al_at(res, 2), flags, 3)
     else:
         return (al_at(res, 0), al_at(res, 1), al_at(res, 2))
 
@@ -1116,7 +1148,8 @@ def xaf_format_source(src: str, flags: list[Any]):
             return xaf_format_full(src, flags)
         else:
             has_uq = (has_uq0 if al_truthy(has_uq0) else xaf_items_have_uq_or_imp_loop(decls, None))
-            init_b0 = (map_put({}, "__xaf_uq_file__", True) if al_truthy(has_uq) else {})
+            init_b00 = map_put({}, "__xaf_src__", src)
+            init_b0 = (map_put(init_b00, "__xaf_uq_file__", True) if al_truthy(has_uq) else init_b00)
             init_b = (map_put(init_b0, "__xaf_ldef_set__", ldefs) if (al_len(ldefs) > 0) else init_b0)
             b0, _mm, _me = xaf_collect_macros_with_mods(decls, init_b)
             res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags)

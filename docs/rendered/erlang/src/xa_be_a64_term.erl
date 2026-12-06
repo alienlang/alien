@@ -3811,7 +3811,7 @@ xa_be_a64_chk_one_inst(Ins, Idx, Errs) ->
                     true -> Errs;
                     false -> al_cons(("invalid stlxr operand at #" ++ al_str(Idx)), Errs)
                 end;
-                AlCase_4 when AlCase_4 =:= 'add-r'; AlCase_4 =:= 'adds-r'; AlCase_4 =:= 'sub-r'; AlCase_4 =:= 'subs-r'; AlCase_4 =:= 'add-ext'; AlCase_4 =:= 'sub-ext'; AlCase_4 =:= 'and-r'; AlCase_4 =:= 'bic-r'; AlCase_4 =:= 'orr-r'; AlCase_4 =:= 'eor-r'; AlCase_4 =:= 'orn-r'; AlCase_4 =:= mul; AlCase_4 =:= smulh; AlCase_4 =:= umulh; AlCase_4 =:= sdiv; AlCase_4 =:= udiv; AlCase_4 =:= lslv; AlCase_4 =:= lsrv; AlCase_4 =:= asrv; AlCase_4 =:= rorv; AlCase_4 =:= rorv32; AlCase_4 =:= 'fadd-d'; AlCase_4 =:= 'fsub-d'; AlCase_4 =:= 'fmul-d'; AlCase_4 =:= 'fdiv-d'; AlCase_4 =:= 'fadd-s'; AlCase_4 =:= 'fsub-s'; AlCase_4 =:= 'fmul-s'; AlCase_4 =:= 'fdiv-s' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+                AlCase_4 when AlCase_4 =:= 'add-r'; AlCase_4 =:= 'adds-r'; AlCase_4 =:= 'sub-r'; AlCase_4 =:= 'subs-r'; AlCase_4 =:= 'add-ext'; AlCase_4 =:= 'sub-ext'; AlCase_4 =:= 'and-r'; AlCase_4 =:= 'bic-r'; AlCase_4 =:= 'orr-r'; AlCase_4 =:= 'eor-r'; AlCase_4 =:= 'orn-r'; AlCase_4 =:= mul; AlCase_4 =:= smulh; AlCase_4 =:= umulh; AlCase_4 =:= sdiv; AlCase_4 =:= udiv; AlCase_4 =:= lslv; AlCase_4 =:= lsrv; AlCase_4 =:= asrv; AlCase_4 =:= rorv; AlCase_4 =:= rorv32; AlCase_4 =:= 'fadd-d'; AlCase_4 =:= 'fsub-d'; AlCase_4 =:= 'fmul-d'; AlCase_4 =:= 'fdiv-d'; AlCase_4 =:= 'fadd-s'; AlCase_4 =:= 'fsub-s'; AlCase_4 =:= 'fmul-s'; AlCase_4 =:= 'fdiv-s'; AlCase_4 =:= 'casal-x'; AlCase_4 =:= 'casal-w'; AlCase_4 =:= 'casal-h'; AlCase_4 =:= 'casal-b'; AlCase_4 =:= 'ldaddal-x'; AlCase_4 =:= 'ldaddal-w'; AlCase_4 =:= 'ldaddal-h'; AlCase_4 =:= 'ldaddal-b'; AlCase_4 =:= 'swpal-x'; AlCase_4 =:= 'swpal-w'; AlCase_4 =:= 'swpal-h'; AlCase_4 =:= 'swpal-b'; AlCase_4 =:= 'ldsetal-x'; AlCase_4 =:= 'ldsetal-w'; AlCase_4 =:= 'ldclral-x'; AlCase_4 =:= 'ldclral-w' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins)))) of
                     true -> Errs;
@@ -3834,7 +3834,7 @@ xa_be_a64_chk_one_inst(Ins, Idx, Errs) ->
                     true -> Errs;
                     false -> al_cons(("invalid shifted cmp/tst operand at #" ++ al_str(Idx)), Errs)
                 end;
-                AlCase_7 when AlCase_7 =:= msub; AlCase_7 =:= madd; AlCase_7 =:= 'fmadd-d'; AlCase_7 =:= 'fmadd-s' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+                AlCase_7 when AlCase_7 =:= msub; AlCase_7 =:= madd; AlCase_7 =:= 'fmadd-d'; AlCase_7 =:= 'fmadd-s'; AlCase_7 =:= 'fmsub-d'; AlCase_7 =:= 'fmsub-s' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(4, Ins)))) of

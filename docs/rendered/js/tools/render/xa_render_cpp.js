@@ -972,7 +972,15 @@ function xarCppRenderTypeTp(ty0, kw, env, stbl, tpset) {
   const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
   const boxSet = ((stbl === null) ? null : stbl.get("__cpp_box_types"));
-  if (symbolp(ty)) {
+  if (al_truthy(xarT12SymLitP(ty))) {
+    return xarT12SymUnionAlsym([xarT12SymLitName(ty)]);
+  } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
+    return xarT12RefineDecorate(
+      xarCppRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset),
+      xarT12RefineNote(ty),
+      "cpp"
+    );
+  } else if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
     if (((!(effTp === null)) && effTp.has(nm))) {
@@ -1057,14 +1065,20 @@ function xarCppRenderTypeTp(ty0, kw, env, stbl, tpset) {
     } else if ((al_equal(hn, "list") || al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
       const elem = (pairp(args) ? xarCppRenderTypeTp(head(args), kw, env, stblNobox, tpset) : "AlVal");
       const vlen = (al_equal(hn, "list") ? -1n : xarVecTailLen(args));
-      if ((vlen < 0n)) {
+      const slen = xarT12LenIdent((al_equal(hn, "list") ? "" : xarT12VecTailLenSym(args, stbl, effTp)), kw);
+      if ((al_len(slen) > 0n)) {
+        return ("std::vector<" + elem + ">" + xarT12LenCmtS(slen));
+      } else if ((vlen < 0n)) {
         return ("std::vector<" + elem + ">");
       } else {
         return ("std::vector<" + elem + ">" + xarLenCmt(vlen));
       }
     } else if (al_truthy(xarPrimVecHeadP(hn))) {
       const vlen = xarPrimVecLen(args);
-      if ((vlen < 0n)) {
+      const slen = xarT12LenIdent(xarT12PrimVecLenSym(args, stbl, effTp), kw);
+      if ((al_len(slen) > 0n)) {
+        return ("std::vector<" + xarCppPrimVecElem(hn) + ">" + xarT12LenCmtS(slen));
+      } else if ((vlen < 0n)) {
         return xarCppRenderTypeTp(head(ty), kw, env, stbl, tpset);
       } else {
         return ("std::vector<" + xarCppPrimVecElem(hn) + ">" + xarLenCmt(vlen));
@@ -1113,13 +1127,18 @@ function xarCppRenderTypeTp(ty0, kw, env, stbl, tpset) {
         return "AlVal";
       }
     } else if (al_equal(hn, "or")) {
-      const ts = xarDedupStrs(xarStripBlkCmtsList(xarCppRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, null), null));
-      if ((ts === null)) {
-        return "AlVal";
-      } else if ((tail(ts) === null)) {
-        return head(ts);
+      const sn = xarT12SymUnionNames(xarFlattenOrArgs(args));
+      if ((!(sn === null))) {
+        return xarT12SymUnionAlsym(sn);
       } else {
-        return ("AlVal /* " + stringJoin(ts, " | ") + " */");
+        const ts = xarDedupStrs(xarStripBlkCmtsList(xarCppRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, null), null));
+        if ((ts === null)) {
+          return "AlVal";
+        } else if ((tail(ts) === null)) {
+          return head(ts);
+        } else {
+          return ("AlVal /* " + stringJoin(ts, " | ") + " */");
+        }
       }
     } else if (al_equal(hn, "pid")) {
       if (pairp(args)) {

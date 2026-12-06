@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: vec-set cannot mutate or forge struct/ADT value of type tok

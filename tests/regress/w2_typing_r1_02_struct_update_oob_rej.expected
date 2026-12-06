@@ -1,1 +1,1 @@
-COMPILE-ERROR: Type error in main: argument to take-row expected struct:row, got (vec any)
+COMPILE-ERROR: Type error: put cannot mutate or forge struct/ADT value of type row

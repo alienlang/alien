@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: symbolic lengths on the packed `u8-vec` family.
+(def (bsum N) ((a (u8-vec N)) (b (u8-vec N))) -> i64
+  (fx+ (u8-vec-ref a 0) (u8-vec-ref b 2)))
+(def main () -> i64 (bsum (u8-vec-from-list (list 10 20 30)) (u8-vec-from-list (list 1 2 3))))

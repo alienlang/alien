@@ -547,9 +547,9 @@ def xar_render_case_if(kvar, clauses, mode, lvl, env, stbl, lang, first, acc):
                 return bytes_concat(reverse(cons(tail_2, acc)))
             else:
                 tail_2 = (
-                    xar_emit_ret_str(xar_lit_nil(lang), mode, lvl, lang)
+                    xar_emit_ret_str(xar_t12_case_fallback(lang), mode, lvl, lang)
                     if al_truthy(first)
-                    else (pad + "} else {\n" + xar_emit_ret_str(xar_lit_nil(lang), mode, al_wrap((lvl + 1)), lang) + pad + "}\n")
+                    else (pad + "} else {\n" + xar_emit_ret_str(xar_t12_case_fallback(lang), mode, al_wrap((lvl + 1)), lang) + pad + "}\n")
                 )
                 return bytes_concat(reverse(cons(tail_2, acc)))
         elif (al_truthy(first) or al_equal(lang, "py")):
@@ -1409,7 +1409,9 @@ def xar_outer_tpset(otps, onames, kw, tpset):
 # scopes and bounds those enclosing type parameters without declaring them on this definition.
 def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
     _fn_sym, fn_raw, tparams0 = xar_split_fn_hdr(head(tail(form)))
-    tparams, evars = xar_partition_tparams(tparams0)
+    tparams_all, evars = xar_partition_tparams(tparams0)
+    lenvs = xar_t12_len_tparams(form, tparams_all)
+    tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None)
     params = head(tail(tail(form)))
     rest = tail(tail(tail(form)))
     kw = xar_env_kw(env0)
@@ -1428,7 +1430,7 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
     outer = (None if (stbl is None) else stbl.get("__outer_tparams"))
     otps = xar_tparam_strs(outer, None)
     onames = (None if (stbl is None) else stbl.get("__outer_tp_names"))
-    tpset = xar_outer_tpset(otps, onames, kw, tpset0)
+    tpset = xar_t12_tpset_with_lens(xar_outer_tpset(otps, onames, kw, tpset0), lenvs)
     stbl_in = (stbl if (outer is None) else map_del(map_del(stbl, "__outer_tparams"), "__outer_tp_names"))
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
     bounds = xar_tparam_bounds(tparams, cmap, None)

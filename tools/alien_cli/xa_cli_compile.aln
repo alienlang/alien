@@ -177,6 +177,14 @@
          (if (get opts "check-contracts") "t " "nil ")
          trace-enc ")")))
 
+;; Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
+(def- xac-a64-lse-flag ((opts xac-Opts)) -> any
+  (let ((v (get opts "a64-lse")))
+    (cond
+      ((equal v "on") "--a64-lse")
+      ((equal v "off") "--no-a64-lse")
+      (t nil))))
+
 ;; Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 ;; the `*-full-prof` entry with the flag argument list.
 (def xac-run-elf-compile ((opts xac-Opts) (compiler str) (bin-path str)) -> (list any) !exec
@@ -194,12 +202,14 @@
            (tail0 (if (xac-pos-uint-str gcsz-s)
                     (list "--out-elf" bin-path "--gc-size" gcsz-s)
                     (list "--out-elf" bin-path)))
-           (tail (cond
-                   ((get opts "no-typecheck")
-                    (append tail0 (list "--no-typecheck")))
-                   ((get opts "strict-types")
-                    (append tail0 (list "--strict-types")))
-                   (t tail0)))
+           (tail1 (cond
+                    ((get opts "no-typecheck")
+                     (append tail0 (list "--no-typecheck")))
+                    ((get opts "strict-types")
+                     (append tail0 (list "--strict-types")))
+                    (t tail0)))
+           (lse-f (if is-a64 (xac-a64-lse-flag opts) nil))
+           (tail (if (not (null lse-f)) (append tail1 (list "--" lse-f)) tail1))
            (cmd (cond
                   ((and (get opts "acr") (null (get opts "acr-fastpath")))
                    (let* ((coop (get opts "acr-coop"))
@@ -409,7 +419,9 @@
          (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
          (r2b (xac-push-opt-kv r2a "--emit-header" (get opts "emit-header")))
          (r2c (xac-push-opt-kv r2b "--emit-modulemap" (get opts "emit-modulemap")))
-         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2c))
+         (lse-f (if (xac-any-a64-target-p opts) (xac-a64-lse-flag opts) nil))
+         (r2d (if (not (null lse-f)) (cons lse-f r2c) r2c))
+         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2d))
          (r4 (xac-push-opt-kv r3 "--file" (get opts "file"))))
     (reverse r4)))
 
@@ -437,10 +449,12 @@
                (t r7)))
          (r9 (cons (if (get opts "no-shake") "--no-shake" "--shake") r8))
          (r10 (xac-push-opt-flag r9 "--check-contracts" (get opts "check-contracts")))
+         (lse-f (xac-a64-lse-flag opts))
+         (r10a (if (not (null lse-f)) (cons lse-f r10) r10))
          (man (get opts "manifest"))
          (r11 (if (not (null man))
-                (xac-push-opt-kv r10 "--aln-manifest" man)
-                (xac-push-opt-kv r10 "--file" (get opts "file")))))
+                (xac-push-opt-kv r10a "--aln-manifest" man)
+                (xac-push-opt-kv r10a "--file" (get opts "file")))))
     (reverse r11)))
 
 ;; Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").

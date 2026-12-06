@@ -1,1 +1,1 @@
-COMPILE-ERROR: Type error in poison: return expected struct:tok, got vec
+COMPILE-ERROR: Type error: vec-set cannot mutate or forge struct/ADT value of type tok

@@ -918,7 +918,7 @@
     ("l.bswap" 1 1 nil) ("l.cas" 5 5 nil) ("l.clz" 1 1 nil) ("l.ctz" 1 1 nil) ("l.cycles" 0 0 nil)
     ("l.clo.self" 0 0 nil) ("l.cpu.has" 1 1 nil) ("l.cvt.i64.f64" 1 1 nil) ("l.cvt.f64.i64" 1 1 nil) ("l.cvt.f32.f64" 1 1 nil)
     ("l.cvt.f64.f32" 1 1 nil) ("l.eq" 2 2 nil) ("l.fadd" 2 2 nil) ("l.fsub" 2 2 nil) ("l.fmul" 2 2 nil)
-    ("l.fdiv" 2 2 nil) ("l.fsqrt" 1 1 nil) ("l.fma" 3 3 nil) ("l.fcmp" 2 3 nil) ("l.fence" 0 1 nil)
+    ("l.fdiv" 2 2 nil) ("l.fsqrt" 1 1 nil) ("l.fma" 3 3 nil) ("l.fmsub" 3 3 nil) ("l.fcmp" 2 3 nil) ("l.fence" 0 1 nil)
     ("l.fp.get" 0 0 t) ("l.fix.word" 1 1 nil) ("l.ge" 2 2 nil) ("l.gt" 2 2 nil) ("l.hp.get" 0 0 t)
     ("l.hp.set" 1 1 t) ("l.hl.get" 0 0 t) ("l.hl.set" 1 1 t) ("l.i64.to.ptr" 1 1 t) ("l.icache.flush" 2 2 t)
     ("l.le" 2 2 nil) ("l.lt" 2 2 nil) ("l.load" 3 3 nil) ("l.load.imm" 3 3 nil) ("l.load.vol" 3 3 nil)
@@ -933,7 +933,7 @@
     ("l.ugt" 2 2 nil) ("l.ule" 2 2 nil) ("l.ult" 2 2 nil) ("l.umulh" 2 2 nil) ("l.urem" 2 2 nil)
     ("l.val.bits" 1 1 nil) ("l.val.from.i64" 1 1 t) ("l.xadd" 4 4 nil) ("l.xchg" 4 4 nil) ("l.xor" 2 2 nil)
     ("l.zext" 1 2 nil) ("v.load" 3 3 nil) ("v.store" 4 4 nil) ("v.add" 2 2 nil) ("v.mul" 2 2 nil)
-    ("v.or" 2 2 nil) ("v.fma" 3 3 nil) ("v.broadcast" 1 2 nil) ("v.cmpeq" 2 2 nil) ("v.movemask" 1 2 nil)
+    ("v.or" 2 2 nil) ("v.fma" 3 3 nil) ("v.broadcast" 1 2 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
     ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 -1 nil) ("call.ext.raw" 2 -1 nil)
     ("jump" 1 -1 nil) ("br" 3 3 nil)
@@ -990,7 +990,7 @@
     "f32-vec-from-list" "f32-vec-len" "f32-vec-make" "f32-vec-ref" "f32-vec-scale" "f32-vec-set" "f32-vec-sum"
     "f32-vecp" "f64" "f64*" "f64+" "f64-" "f64->int" "f64->str" "f64-vec-add" "f64-vec-axpy" "f64-vec-dot"
     "f64-vec-from-list" "f64-vec-len" "f64-vec-mul" "f64-vec-ref" "f64-vec-scale" "f64-vec-set" "f64-vec-sum"
-    "f64-vecp" "f64/" "f64<" "f64=" "f64>" "f64p" "f64sqrt" "ffi-alloc-buf" "ffi-copy-at" "ffi-find-json-special" "ffi-free-buf" "ffi-memcpy" "ffi-memset" "ffi-parse-i64-to" "ffi-scan-copy-json-str" "ffi-skip-json-ws" "ffi-span-eq"
+    "f64-vecp" "f64/" "f64<" "f64=" "f64>" "f64p" "f64sqrt" "ffi-alloc-buf" "ffi-copy-at" "ffi-find-json-special" "ffi-free-buf" "ffi-memcpy" "ffi-memset" "ffi-parse-f64-to" "ffi-parse-i64-to" "ffi-scan-copy-json-str" "ffi-skip-json-ws" "ffi-span-eq"
     "ffi-null-ptr" "ffi-ptr-add" "ffi-ptr-null?" "ffi-read-bytes" "ffi-read-cstr" "ffi-read-f64" "ffi-read-f64-vec"
     "ffi-read-f64-vec-into!" "ffi-read-i64" "ffi-read-i64-vec" "ffi-read-str" "ffi-read-u8" "ffi-write-bytes"
     "ffi-write-f64" "ffi-write-f64-vec" "ffi-write-i64" "ffi-write-i64-vec" "ffi-write-u8" "force" "format-program"
@@ -1402,7 +1402,7 @@
          (or (xav-air-dst1-err dsts "b1" op)
              (if (and (xav-air-ty-in-p t0 "float") (equal t0 t1)) nil "l.fcmp expects matching float operands"))))
       ((or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
-           (equal op "l.fma"))
+           (equal op "l.fma") (equal op "l.fmsub"))
        (or (xav-air-dst1-err dsts "float" op) (xav-air-opnds-in-err args d0 val-ty op 0)))
       ((equal op "l.cvt.i64.f64") (or (xav-air-dst1-err dsts "i64" op) (xav-air-opnds-in-err args "f64" val-ty op 0)))
       ((equal op "l.cvt.f64.i64") (or (xav-air-dst1-err dsts "f64" op) (xav-air-opnds-in-err args "i64" val-ty op 0)))
@@ -1533,7 +1533,7 @@
          (rem (xav-air-after-ty args))
          (d0 (if (pairp dsts) (cdr (car dsts)) nil)))
     (cond
-      ((or (equal op "v.add") (equal op "v.mul") (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.or"))
+      ((or (equal op "v.add") (equal op "v.mul") (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.or"))
        (or (xav-air-dst1-err dsts "vec" op) (xav-air-opnds-in-err args "vec" val-ty op 0)))
       ((equal op "v.broadcast")
        (or (xav-air-dst1-err dsts "vec" op) (xav-air-opnd-in-err (xav-air-nth-opnd rem 0) "scalar" val-ty "v.broadcast lane")))

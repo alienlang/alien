@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 684 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 669 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -155,7 +155,7 @@ export function xaTypQuoteType(qv: unknown): unknown {
   } else if (stringp(qv)) {
     return "str";
   } else if (symbolp(qv)) {
-    return "sym";
+    return xaSymMk(al_str(qv));
   } else if (pairp(qv)) {
     if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
       return "vec";
@@ -207,6 +207,8 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
       const args = tail(test);
       if (((al_truthy(truth) && al_equal(hn, "and")) || ((truth === null) && al_equal(hn, "or")))) {
         return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc);
+      } else if ((al_truthy(truth) && (!(xaSymMonoEqFact(hn, args, env, funs, mset) === null)))) {
+        return xaTypF64TestVars(rem, env, funs, mset, cons(xaSymMonoEqFact(hn, args, env, funs, mset), acc));
       } else if ((pairp(args) && (tail(args) === null))) {
         const name = xaBiName(hn);
         const isnot = al_equal(name, "not");
@@ -243,7 +245,13 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
  * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
  */
 export function xaTypPredRefineOne(tp: unknown, tgt: unknown): unknown {
-  if (al_equal(tgt, "f64")) {
+  if (al_truthy(xaSymLitP(tgt))) {
+    if (((tp === null) || al_equal(tp, 0n) || al_equal(tp, "sym") || al_equal(tp, "__err__"))) {
+      return tgt;
+    } else {
+      return tp;
+    }
+  } else if (al_equal(tgt, "f64")) {
     if ((al_equal(tp, 1n) ||
       (stringp(tp) &&
         (!(al_truthy(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num"))))))) {
@@ -555,7 +563,10 @@ export function xaTypNeverNilP(tp: unknown): unknown {
     return xaTypNeverNilAllP(tail(tp));
   } else if ((stringp(tp) === null)) {
     return null;
-  } else if ((al_truthy(xaTypIsStructP(tp)) || al_truthy(xaTypIsTupP(tp)) || al_truthy(xaTypIsVecnP(tp)))) {
+  } else if ((al_truthy(xaTypIsStructP(tp)) ||
+    al_truthy(xaTypIsTupP(tp)) ||
+    al_truthy(xaTypIsVecnP(tp)) ||
+    al_truthy(xaSymLitP(tp)))) {
     return true;
   } else {
     return xaStrIn(
@@ -840,8 +851,9 @@ export function xaTypStypesRec(sname: unknown, stypes: unknown): unknown {
  * Infers the result type of `vec-set`/`put` on a struct: preserves `"struct:<name>"` only if the updated
  * slot's value matches; an ADT target always widens to `"vec"` (its variant, hence field types, is unknown).
  */
-export function xaTypVecsetStruct(val: unknown, args: unknown, env: unknown, rem: unknown, state: unknown): unknown {
+export function xaTypVecsetStruct(hn: unknown, val: unknown, args: unknown, env: unknown, rem: unknown, state: unknown): unknown {
   const rec = xaTypStypesRec(val, nth(2n, state));
+  const _seal = ((rec === null) ? true : xaRefVecsetSeal(hn, xaRefTypeNm(val)));
   if ((rec === null)) {
     return xaTypCont(val, rem, state);
   } else if ((head(rec) < 0n)) {
@@ -1346,7 +1358,7 @@ export function xaTypCont(val: unknown, kstk: unknown, state: unknown): unknown 
       }
     } else if (al_equal(kind, 5n)) {
       if (al_truthy(xaTypIsStructP(val))) {
-        return xaTypVecsetStruct(val, nth(1n, fr), nth(2n, fr), rem, state);
+        return xaTypVecsetStruct("vec-set", val, nth(1n, fr), nth(2n, fr), rem, state);
       } else {
         return xaTypCont("vec", rem, state);
       }
@@ -1376,7 +1388,7 @@ export function xaTypCont(val: unknown, kstk: unknown, state: unknown): unknown 
         al_equal(val, "u8-vec"))) {
         return xaTypCont(val, rem, state);
       } else if (al_truthy(xaTypIsStructP(val))) {
-        return xaTypVecsetStruct(val, nth(1n, fr), nth(2n, fr), rem, state);
+        return xaTypVecsetStruct("put", val, nth(1n, fr), nth(2n, fr), rem, state);
       } else {
         return xaTypCont(0n, rem, state);
       }
@@ -2414,7 +2426,7 @@ export function xaTypChkLoop(stk: unknown, state: unknown): unknown {
           case sym("case"):
           {
             const s1 = (pairp(args) ? cons([head(args), env, 0n], rem) : rem);
-            const s2 = (pairp(tail(args)) ? xaTypChkCaseCls(tail(args), null, env, exp, s1) : (al_equal(exp, 0n) ? s1 : cons([null, env, exp], s1)));
+            const s2 = (pairp(tail(args)) ? xaTypChkCaseCls(tail(args), xaSymCaseExhMono(head(args), tail(args), env, state), env, exp, s1) : (al_equal(exp, 0n) ? s1 : cons([null, env, exp], s1)));
             return xaTypChkLoop(s2, state);
           }
           case sym("error"):
@@ -2494,7 +2506,11 @@ export function xaGtypNormBase(t0: unknown): unknown {
       return "fn";
     } else if (al_truthy(xaTypIsVecnP(t0))) {
       const vk = xaTypVecnKind(t0);
-      return xaGtypMkVn(vk, (al_equal(vk, "vec") ? null : xaVecnPackedElem(vk)), xaTypVecnLen(t0));
+      if ((xaVecnDescSymName(t0) === null)) {
+        return xaGtypMkVn(vk, (al_equal(vk, "vec") ? null : xaVecnPackedElem(vk)), xaTypVecnLen(t0));
+      } else {
+        return vk;
+      }
     } else if (al_truthy(xaTypIsTupP(t0))) {
       return "vec";
     } else if (al_truthy(xaTypIsOptP(t0))) {
@@ -2524,42 +2540,6 @@ export function xaGtypIntLitType(x: unknown): unknown {
     return null;
   } else {
     return "int";
-  }
-}
-
-/**
- * Exact-integer and numeric widening lattice shared by unification, container element positions and branch
- * joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
- * `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
- */
-export function xaGtypNumWidenOkP(t1: unknown, t2: unknown): unknown {
-  if (al_equal(t2, "num")) {
-    return xaStrIn(t1, "i64", "int", "f64", "num");
-  } else if (al_equal(t2, "int")) {
-    return xaStrIn(t1, "i64", "int");
-  } else {
-    return null;
-  }
-}
-
-/** Tests whether a normalized base name is one of the four numeric scalars. */
-export function xaGtypNumBaseP(s: unknown): unknown {
-  return xaStrIn(s, "i64", "int", "f64", "num");
-}
-
-/**
- * Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
- * legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
- */
-export function xaGtypNumJoinBase(s1: unknown, s2: unknown): unknown {
-  if (((al_truthy(xaGtypNumBaseP(s1)) ? xaGtypNumBaseP(s2) : null) === null)) {
-    return null;
-  } else if (((xaStrIn(s1, "int", "num") === null) && (xaStrIn(s2, "int", "num") === null))) {
-    return null;
-  } else if ((al_truthy(xaStrIn(s1, "i64", "int")) && al_truthy(xaStrIn(s2, "i64", "int")))) {
-    return "int";
-  } else {
-    return "num";
   }
 }
 
@@ -3058,7 +3038,7 @@ export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: 
     return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk);
   } else if ((!(xaVecnParse(rawt) === null))) {
     const pr = xaVecnParse(rawt);
-    const vn = xaVecnCheckLen(pr, rawt);
+    const vn = xaVecnRawLen(pr, rawt, tmap, st0);
     const vk = nth(0n, pr);
     if (al_equal(vk, "vec")) {
       return xaGtypRawEval(nth(1n, pr), tmap, st0, cons([10n, vk, vn], kstk));
@@ -3123,6 +3103,8 @@ export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: 
       } else {
         return xaGtypRawEval(head(args), tmap, st0, cons([5n, null, tail(args)], kstk));
       }
+    } else if (al_truthy(xaSymTypeQuoteP(rawt))) {
+      return xaGtypRawCont(xaSymTypeQuoteNorm(rawt), tmap, st0, kstk);
     } else if (al_equal(hs, "?")) {
       if (pairp(tail(rawt))) {
         return xaGtypRawEval(nth(1n, rawt), tmap, st0, cons([4n], kstk));
@@ -3479,7 +3461,7 @@ export function xaGtypResolveEv(tp: unknown, subst: unknown, kstk: unknown, n: u
   } else if ((pairp(d) && al_equal(head(d), "u"))) {
     return xaGtypResolveEv(nth(1n, d), subst, cons([3n, nth(2n, d)], kstk), (n + 1n));
   } else if (al_truthy(xaGtypVnP(d))) {
-    return xaGtypResolveEv(nth(2n, d), subst, cons([10n, nth(1n, d), nth(3n, d), xaNthSafe(4n, d)], kstk), (n + 1n));
+    return xaGtypResolveEv(nth(2n, d), subst, cons([10n, nth(1n, d), xaVecnResolveLen(nth(3n, d), subst), xaNthSafe(4n, d)], kstk), (n + 1n));
   } else {
     return xaGtypResolveCont(d, subst, kstk, (n + 1n));
   }
@@ -3592,7 +3574,7 @@ export function xaGtypFmtEvalN(tp: unknown, subst: unknown, kstk: unknown, n: un
     } else if (al_equal(d, "__err__")) {
       return xaGtypFmtContN("?", subst, kstk, n1);
     } else if (stringp(d)) {
-      return xaGtypFmtContN(d, subst, kstk, n1);
+      return xaGtypFmtContN((al_truthy(xaSymLitP(d)) ? xaSymDisp(d) : d), subst, kstk, n1);
     } else if ((pairp(d) && al_equal(head(d), "uv"))) {
       return xaGtypFmtContN("?", subst, kstk, n1);
     } else if ((pairp(d) && al_equal(head(d), "tp"))) {
@@ -3636,9 +3618,9 @@ export function xaGtypFmtEvalN(tp: unknown, subst: unknown, kstk: unknown, n: un
       return xaGtypFmtContN(xaGtypFmtEff(d), subst, kstk, n1);
     } else if (al_truthy(xaGtypVnP(d))) {
       if (al_equal(nth(1n, d), "vec")) {
-        return xaGtypFmtEvalN(nth(2n, d), subst, cons([6n, "vec", al_str(nth(3n, d))], kstk), n1);
+        return xaGtypFmtEvalN(nth(2n, d), subst, cons([6n, "vec", xaVecnFmtLen(nth(3n, d), subst)], kstk), n1);
       } else {
-        return xaGtypFmtContN(("(" + (nth(1n, d) + (" " + (al_str(nth(3n, d)) + ")")))), subst, kstk, n1);
+        return xaGtypFmtContN(("(" + (nth(1n, d) + (" " + (xaVecnFmtLen(nth(3n, d), subst) + ")")))), subst, kstk, n1);
       }
     } else {
       return xaGtypFmtContN("any", subst, kstk, n1);
@@ -3731,7 +3713,7 @@ export function xaGtypOccursN(uid: unknown, stk: unknown, subst: unknown, n: unk
     } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
       return xaGtypOccursN(uid, cons(nth(1n, t0), cons(nth(2n, t0), rem)), subst, n1);
     } else if (al_truthy(xaGtypVnP(t0))) {
-      return xaGtypOccursN(uid, cons(nth(2n, t0), rem), subst, n1);
+      return xaGtypOccursN(uid, cons(nth(2n, t0), cons(nth(3n, t0), rem)), subst, n1);
     } else {
       return xaGtypOccursN(uid, rem, subst, n1);
     }
@@ -5377,87 +5359,6 @@ export function xaGtypStripVecTp(tp: unknown): unknown {
 }
 
 /**
- * Unifies a length-indexed vector term against its partner, enforcing the one-way widening of the feature:
- * `(vec T N)` flows into `(vec T)` / `vec` / an N-element tuple (and a packed `(f64-vec N)` into `f64-vec`),
- * an exactly N-element vector literal flows into `(vec T N)`, and every other pairing (reverse widening or a
- * mismatched length) is rejected so a length index is never invented or silently dropped.
- */
-export function xaGtypUnifyVn(t1: unknown, t2: unknown, rem: unknown, subst: unknown, n: unknown): unknown {
-  if ((al_truthy(xaGtypVnP(t1)) && al_truthy(xaGtypVnP(t2)))) {
-    if ((al_equal(nth(1n, t1), nth(1n, t2)) && al_equal(nth(3n, t1), nth(3n, t2)))) {
-      if (al_truthy(xaGtypCovArgOkP(nth(2n, t1), nth(2n, t2), subst))) {
-        return xaGtypUnifyLoopN(cons(cons(nth(2n, t1), nth(2n, t2)), rem), subst, n);
-      } else {
-        return cons(null, subst);
-      }
-    } else {
-      return cons(null, subst);
-    }
-  } else if (al_truthy(xaGtypVnP(t1))) {
-    if (al_equal(t2, nth(1n, t1))) {
-      return xaGtypUnifyLoopN(rem, subst, n);
-    } else if ((al_equal(nth(1n, t1), "vec") &&
-      pairp(t2) &&
-      al_equal(head(t2), "g") &&
-      al_equal(nth(1n, t2), "vec") &&
-      al_equal(xaListLen(nth(2n, t2)), 1n))) {
-      if (al_truthy(xaGtypCovArgOkP(nth(2n, t1), head(nth(2n, t2)), subst))) {
-        return xaGtypUnifyLoopN(cons(cons(nth(2n, t1), head(nth(2n, t2))), rem), subst, n);
-      } else {
-        return cons(null, subst);
-      }
-    } else if ((al_equal(nth(1n, t1), "vec") &&
-      pairp(t2) &&
-      al_equal(head(t2), "g") &&
-      al_equal(nth(1n, t2), "tuple") &&
-      al_equal(xaListLen(nth(2n, t2)), nth(3n, t1)))) {
-      return xaGtypUnifyLoopN(xaGtypPushOneToAll(nth(2n, t1), nth(2n, t2), rem), subst, n);
-    } else {
-      return cons(null, subst);
-    }
-  } else if ((al_equal(nth(1n, t2), "vec") === null)) {
-    return cons(null, subst);
-  } else if ((pairp(t1) &&
-    al_equal(head(t1), "h") &&
-    al_equal(nth(1n, t1), "vec") &&
-    al_equal(xaListLen(xaNthSafe(2n, t1)), nth(3n, t2)))) {
-    return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2n, t1), nth(2n, t2), rem), subst, n);
-  } else if ((pairp(t1) &&
-    al_equal(head(t1), "g") &&
-    al_equal(nth(1n, t1), "tuple") &&
-    al_equal(xaListLen(nth(2n, t1)), nth(3n, t2)))) {
-    return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2n, t1), nth(2n, t2), rem), subst, n);
-  } else if ((pairp(t1) &&
-    al_equal(head(t1), "g") &&
-    al_equal(nth(1n, t1), "vec") &&
-    al_equal(xaListLen(nth(2n, t1)), 1n) &&
-    al_equal(xaGtypVecLitLen(t1), nth(3n, t2)))) {
-    if (al_truthy(xaGtypCovArgOkP(head(nth(2n, t1)), nth(2n, t2), subst))) {
-      return xaGtypUnifyLoopN(cons(cons(head(nth(2n, t1)), nth(2n, t2)), rem), subst, n);
-    } else {
-      return cons(null, subst);
-    }
-  } else {
-    return cons(null, subst);
-  }
-}
-
-/**
- * Statically known element count of an inferred `(vec ...)` literal term (`'empty` marks the zero-element
- * literal), or `nil` when the term carries no literal element list.
- */
-export function xaGtypVecLitLen(t0: unknown): unknown {
-  const lits = xaNthSafe(3n, t0);
-  if (pairp(lits)) {
-    return xaListLen(lits);
-  } else if (al_eq(lits, sym("empty"))) {
-    return 0n;
-  } else {
-    return null;
-  }
-}
-
-/**
  * Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
  * nullable `"?"`, `"values"`, `"tuple"`, `"future"`, `"fn"` sub-effecting, `"uv"`, `"tp"`, structs, and `"h"`.
  */
@@ -5544,7 +5445,7 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       } else if (al_truthy(xaGtypOccursP(nth(1n, t2), [t1], subst))) {
         return cons(null, subst);
       } else {
-        return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1n, t2)), xaGtypStripVecTp(t1), subst), n);
+        return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1n, t2)), xaSymWidenElem(xaGtypStripVecTp(t1)), subst), n);
       }
     } else if (al_equal(t1, "nil")) {
       if ((al_equal(t2, "nil") || al_equal(t2, "bool") || al_equal(t2, "list"))) {
@@ -5626,6 +5527,8 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       if (al_equal(t1, t2)) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else if (al_truthy(xaGtypNumWidenOkP(t1, t2))) {
+        return xaGtypUnifyLoopN(rem, subst, n);
+      } else if (al_truthy(xaSymWidenOkP(t1, t2))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else if ((al_equal(t1, "vec") && al_truthy(xaTypIsStructP(t2)) && al_truthy(xaGtypNomClaimP(t2, subst)))) {
         return cons(null, subst);
@@ -6054,10 +5957,13 @@ export function xaGtypSubstStrictP(subst: unknown): unknown {
  */
 export function xaGtypEffOpaqueAtomOkP(s: unknown): unknown {
   return al_or(
-    xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+    xaSymLitP(s),
     () => al_or(
-      xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
-      () => xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")
+      xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+      () => al_or(
+        xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
+        () => xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")
+      )
     )
   );
 }
@@ -7653,8 +7559,8 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     } else {
       throw new Error(("Type error: branches disagree on the invariant effect argument " + (xaGtypFmtEff(d1) + (" vs " + xaGtypFmtEff(d2)))));
     }
-  } else if ((al_truthy(xaGtypOrP(d1)) || al_truthy(xaGtypOrP(d2)))) {
-    return xaGtypJoinCont(xaGtypMkOr([d1, d2]), kstk, dyn, n1, strictP);
+  } else if ((al_truthy(xaGtypOrP(d1)) || al_truthy(xaGtypOrP(d2)) || (!(xaSymJoinGen(d1, d2) === null)))) {
+    return xaGtypJoinCont(xaSymJoinOr(d1, d2), kstk, dyn, n1, strictP);
   } else if ((al_truthy(xaGtypVnP(d1)) || al_truthy(xaGtypVnP(d2)))) {
     return xaGtypJoinCont(xaGtypJoinVn(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if ((stringp(d1) && stringp(d2))) {
@@ -8100,6 +8006,8 @@ export function xaGtypMemberKind(m: unknown): unknown {
   if (stringp(m)) {
     if (al_truthy(xaTypIsStructP(m))) {
       return "struct";
+    } else if (al_truthy(xaSymLitP(m))) {
+      return "sym";
     } else {
       return m;
     }
@@ -8967,6 +8875,13 @@ export function xaGtypNarrowEnvLoop(stk: unknown, env: unknown, state: unknown, 
                 }
               }
             }
+          } else if ((al_truthy(xaStrIn(bn, "eq", "equal")) &&
+            al_truthy(xaGtypUnshadowedBiP(rhn, env, state)) &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            (tail(tail(args)) === null) &&
+            (!(xaSymEqTestPair(args, al_vec_ref(state, 4n)) === null)))) {
+            return xaGtypNarrowEnvLoop(rem, xaSymNarrowEqEnv(args, env, state, dyn, truth), state, dyn);
           } else if ((al_equal(rhn, "__xa_raw_f64_struct_p") || al_equal(rhn, "__xa_raw_i64_struct_p"))) {
             const spr = xaStructMatchTestPair(c);
             if (((spr === null) || al_truthy(xaSbHasP(head(spr), mset)))) {
@@ -9164,7 +9079,7 @@ export function xaGtypChkArgPairsRaise(hn: unknown, args: unknown, exps: unknown
           (!(al_truthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk))))))) {
           throw new Error(("Capability error in " + (al_vec_ref(state, 0n) + (": function effect " + (xaGtypFmtEff(xaGtypFnEff(da)) + (" exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dk))))))));
         } else {
-          throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected " + (xaGtypFmtEval(tk, head(dyn), null) + (", got " + xaGtypFmtEval(ta, head(dyn), null)))))))));
+          throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected " + (xaGtypFmtEval(tk, head(dyn), null) + (", got " + (xaGtypFmtEval(ta, head(dyn), null) + xaVecnArgLenNote(da, dk, head(dyn)))))))))));
         }
       }
     }
@@ -9363,8 +9278,8 @@ export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, d
     return cons((al_truthy(hasany) ? null : acc), dyn);
   } else {
     const subst = head(dyn);
-    const d1 = xaGtypStripVecTp(xaGtypDeref(acc, subst));
-    const d2 = xaGtypStripVecTp(xaGtypDeref(head(xs), subst));
+    const d1 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)));
+    const d2 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(head(xs), subst)));
     if (al_equal(d2, "__err__")) {
       return xaGtypJoinListLoop(tail(xs), d1, hasany, dyn);
     } else if (al_equal(d1, "__err__")) {
@@ -9437,7 +9352,7 @@ export function xaGtypJoinList(xs: unknown, dyn: unknown): unknown {
   if ((xs === null)) {
     return cons(null, dyn);
   } else {
-    const d0 = xaGtypStripVecTp(xaGtypDeref(head(xs), head(dyn)));
+    const d0 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(head(xs), head(dyn))));
     const hasany = al_bool((d0 === null));
     return xaGtypJoinListLoop(tail(xs), d0, hasany, dyn);
   }
@@ -9685,7 +9600,9 @@ export function xaGtypEvalVecrefPrim(t0: unknown, dyn: unknown): unknown {
  * Widens an inferred map-literal builder `("m" "map" (K V))` on `put`/`map-put`, promoting `nil` + `T` to `(? T)`
  * and marking concrete mismatches as `"__het__"` so heterogeneous option maps remain valid as `map` / `(map K any)`.
  */
-export function xaGtypPutInferredMap(margs: unknown, tk: unknown, tv: unknown, dyn: unknown): unknown {
+export function xaGtypPutInferredMap(margs: unknown, tk0: unknown, tv0: unknown, dyn: unknown): unknown {
+  const tk = xaSymWidenDeep(xaGtypDeref(tk0, head(dyn)));
+  const tv = xaSymWidenDeep(xaGtypDeref(tv0, head(dyn)));
   const mk = nth(0n, margs);
   const mv = nth(1n, margs);
   const rk = (
@@ -9746,104 +9663,11 @@ export function xaGtypPackedVecStrP(t0: unknown): unknown {
 export function xaGtypScalarStrP(t0: unknown): unknown {
   return (
     stringp(t0)
-      ? xaStrIn(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
+      ? al_or(
+        xaSymLitP(t0),
+        () => xaStrIn(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
+      )
       : null
-  );
-}
-
-/**
- * Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
- * `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
- */
-export function xaGtypVecnDeclIdx(t0: unknown, args_orig: unknown): unknown {
-  if (al_truthy(xaGtypVnInferredP(t0))) {
-    return null;
-  } else {
-    return nth(1n, args_orig);
-  }
-}
-
-/**
- * Rejects a compile-time constant index that provably traps on a length-indexed vector, accepting the
- * negative-from-the-end form `-N .. -1` exactly as the runtime does.
- */
-export function xaGtypChkVecnIdx(hn: unknown, idx: unknown, n: unknown, state: unknown): unknown {
-  if ((numberp(idx) && (f64p(idx) === null) && ((idx < (0n - n)) || (idx >= n)))) {
-    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": index " + (al_str(idx) + (" out of bounds for " + (hn + (" on a length-" + al_str(n) + " vector"))))))));
-  } else {
-    return true;
-  }
-}
-
-/**
- * Names the length-indexed vector kind a packed builtin operates on (`"f64-vec-ref"` -> `"f64-vec"`), or
- * `nil` when `hn` is not one of the packed `*-ref` / `*-set` / `*-make` operations at that arity.
- */
-export function xaGtypPackedBiKind(hn: unknown, argc: unknown): unknown {
-  const n = al_len(hn);
-  if ((al_equal(argc, 2n) && (n > 4n) && al_equal(al_sub(hn, (n - 4n), n), "-ref"))) {
-    return xaGtypPackedKindOrNil(al_sub(hn, 0n, (n - 4n)));
-  } else if ((al_equal(argc, 3n) && (n > 4n) && al_equal(al_sub(hn, (n - 4n), n), "-set"))) {
-    return xaGtypPackedKindOrNil(al_sub(hn, 0n, (n - 4n)));
-  } else if ((al_equal(argc, 2n) && (n > 5n) && al_equal(al_sub(hn, (n - 5n), n), "-make"))) {
-    return xaGtypPackedKindOrNil(al_sub(hn, 0n, (n - 5n)));
-  } else {
-    return null;
-  }
-}
-
-/** Returns `k` when it names a packed flat vector kind, else `nil`. */
-export function xaGtypPackedKindOrNil(k: unknown): unknown {
-  if (al_truthy(xaVecnPackedKindP(k))) {
-    return k;
-  } else {
-    return null;
-  }
-}
-
-/**
- * Names the packed vector kind CONSTRUCTED by a 1-argument `*-from-list` builtin, which is the only way
- * `f64-vec` values are built, so `(f64-vec N)` stays an inhabitable type rather than a dead annotation.
- */
-export function xaGtypPackedFromlistKind(hn: unknown, argc: unknown): unknown {
-  const n = al_len(hn);
-  if ((al_equal(argc, 1n) && (n > 10n) && al_equal(al_sub(hn, (n - 10n), n), "-from-list"))) {
-    return xaGtypPackedKindOrNil(al_sub(hn, 0n, (n - 10n)));
-  } else {
-    return null;
-  }
-}
-
-/**
- * Names the packed vector kind of a LENGTH-PRESERVING elementwise builtin (`f64-vec-add`, `f64-vec-mul`,
- * `f64-vec-scale`, `f32-vec-add`, `f32-vec-scale`, `i32-vec-add`), whose result has exactly the length of
- * its first argument; `*-set` keeps its length through `xa-gtyp-eval-packed-vecn`'s 3-argument path.
- */
-export function xaGtypPackedKeeplenKind(hn: unknown, argc: unknown): unknown {
-  if ((!(al_equal(argc, 2n)))) {
-    return null;
-  } else if (al_truthy(xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) {
-    return "f64-vec";
-  } else if (al_truthy(xaStrIn(hn, "f32-vec-add", "f32-vec-scale"))) {
-    return "f32-vec";
-  } else if (al_equal(hn, "i32-vec-add")) {
-    return "i32-vec";
-  } else {
-    return null;
-  }
-}
-
-/**
- * Reports whether `hn` at arity `argc` is a packed vector operation whose length-indexed behavior
- * `xa-gtyp-eval-packed-vecn` refines (`*-ref` / `*-set` / `*-make`, `*-from-list`, length-preserving ops).
- */
-export function xaGtypPackedBiP(hn: unknown, argc: unknown): unknown {
-  return (
-    al_bool((!(xaGtypPackedBiKind(hn, argc) === null))) ||
-    (
-      al_bool((!(xaGtypPackedFromlistKind(hn, argc) === null))) ||
-      al_bool((!(xaGtypPackedKeeplenKind(hn, argc) === null)))
-    )
   );
 }
 
@@ -9872,75 +9696,6 @@ export function xaGtypLitListLen(x: unknown, env: unknown, state: unknown): unkn
     return xaListLen(tail(x));
   } else {
     return null;
-  }
-}
-
-/**
- * Refines a packed vector builtin on a length-indexed receiver: `*-make` and `*-from-list` with a literal
- * length infer `(f64-vec N)`, an elementwise op keeps its first argument's length, `*-ref` / `*-set` reject
- * a provably out-of-range constant index, and `*-set` keeps the length in its result. Returns `nil` when no
- * length index is involved so the generic path applies.
- */
-export function xaGtypEvalPackedVecn(hn: unknown, argc: unknown, args_orig: unknown, arg_vals: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
-  const vk = xaGtypPackedBiKind(hn, argc);
-  if ((vk === null)) {
-    return xaGtypEvalPackedVecnExt(hn, argc, args_orig, arg_vals, env, state, dyn);
-  } else if (al_equal(argc, 2n)) {
-    if (al_equal(al_sub(hn, (al_len(hn) - 5n), al_len(hn)), "-make")) {
-      const nlit = head(args_orig);
-      const dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0n, state, dyn);
-      if (al_truthy(xaVecnLenOkP(nlit))) {
-        return cons(xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlit, sym("inf")), dyn1);
-      } else {
-        return cons(vk, dyn1);
-      }
-    } else {
-      const t0 = xaGtypDeref(head(arg_vals), head(dyn));
-      if ((xaGtypVnP(t0) === null)) {
-        return null;
-      } else {
-        const dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0n, state, dyn);
-        const _b = xaGtypChkVecnIdx(hn, xaGtypVecnDeclIdx(t0, args_orig), nth(3n, t0), state);
-        return cons(xaVecnPackedElem(vk), dyn1);
-      }
-    }
-  } else {
-    const t0 = xaGtypDeref(head(arg_vals), head(dyn));
-    if ((xaGtypVnP(t0) === null)) {
-      return null;
-    } else {
-      const dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0n, state, dyn);
-      const _b = xaGtypChkVecnIdx(hn, xaGtypVecnDeclIdx(t0, args_orig), nth(3n, t0), state);
-      return cons(t0, dyn1);
-    }
-  }
-}
-
-/**
- * Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
- * `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the
- * length index of its first argument. Lengths inferred here stay marked `'inf`, so they type-check as
- * `(f64-vec N)` without ever turning a runtime bounds trap into a compile-time rejection.
- */
-export function xaGtypEvalPackedVecnExt(hn: unknown, argc: unknown, args_orig: unknown, arg_vals: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
-  const fk = xaGtypPackedFromlistKind(hn, argc);
-  if ((!(fk === null))) {
-    const nlit = xaGtypLitListLen(head(args_orig), env, state);
-    const dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0n, state, dyn);
-    if (((!(nlit === null)) && al_truthy(xaVecnLenOkP(nlit)))) {
-      return cons(xaGtypMkVnK(fk, xaVecnPackedElem(fk), nlit, sym("inf")), dyn1);
-    } else {
-      return cons(fk, dyn1);
-    }
-  } else {
-    const kk = xaGtypPackedKeeplenKind(hn, argc);
-    const t0 = xaGtypDeref(head(arg_vals), head(dyn));
-    if (((kk === null) || (xaGtypVnP(t0) === null) || (al_equal(nth(1n, t0), kk) === null))) {
-      return null;
-    } else {
-      const dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0n, state, dyn);
-      return cons(xaGtypMkVnK(kk, xaVecnPackedElem(kk), nth(3n, t0), sym("inf")), dyn1);
-    }
   }
 }
 
@@ -10211,6 +9966,7 @@ export function xaGtypEvalVecref(hn: unknown, args_orig: unknown, arg_vals: unkn
 export function xaGtypEvalVecsetStruct(hn: unknown, tp: unknown, name: unknown, targs: unknown, idx: unknown, tidx: unknown, tval: unknown, state: unknown, dyn: unknown): unknown {
   const st0 = al_vec_ref(state, 3n);
   const tm = xaSbGetVal((" ?typmeta:" + name), st0);
+  const _seal = ((tm === null) ? true : xaRefVecsetSeal(hn, name));
   const dyn1 = xaGtypChkArgPairs(hn, [tidx], ["i64"], state, dyn);
   const wide = ["g", "vec", [null]];
   if (((!(tm === null)) &&
@@ -10362,6 +10118,7 @@ export function xaGtypFitsAllSlots(ts: unknown, tval: unknown, dyn: unknown): un
  */
 export function xaGtypEvalVecset(hn: unknown, args_orig: unknown, arg_vals: unknown, state: unknown, dyn: unknown): unknown {
   const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
+  const _useal = xaRefVecsetOrSeal(hn, t0, al_vec_ref(state, 3n));
   const idx = nth(1n, args_orig);
   const t1 = nth(1n, arg_vals);
   const tval = nth(2n, arg_vals);
@@ -10582,7 +10339,7 @@ export function xaGtypQuoteAddHds(val: unknown, subst: unknown, hds: unknown, hn
 /** One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`. */
 export function xaGtypQuoteJoin1(acc: unknown, hasany: unknown, val: unknown, dyn: unknown): unknown {
   const subst = head(dyn);
-  const d2 = xaGtypStripVecTp(xaGtypDeref(val, subst));
+  const d2 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(val, subst)));
   if (al_eq(acc, sym("init"))) {
     return [d2, al_bool((d2 === null)), dyn];
   } else if (al_equal(acc, "__het__")) {
@@ -10596,7 +10353,7 @@ export function xaGtypQuoteJoin1(acc: unknown, hasany: unknown, val: unknown, dy
   } else if ((acc === null)) {
     return [d2, true, dyn];
   } else {
-    const d1 = xaGtypStripVecTp(xaGtypDeref(acc, subst));
+    const d1 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)));
     if ((al_equal(d1, "nil") && al_equal(d2, "nil"))) {
       return ["nil", hasany, dyn];
     } else if (al_equal(d1, "nil")) {
@@ -10648,7 +10405,7 @@ export function xaGtypQuoteEval(qv: unknown, kstk: unknown, dyn: unknown): unkno
   } else if (stringp(qv)) {
     return xaGtypQuoteCont("str", kstk, dyn);
   } else if (symbolp(qv)) {
-    return xaGtypQuoteCont("sym", kstk, dyn);
+    return xaGtypQuoteCont(xaSymMk(al_str(qv)), kstk, dyn);
   } else if (pairp(qv)) {
     if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
       const elems = tail(qv);
@@ -11992,7 +11749,8 @@ export function xaGtypFreshUvsEval(tp: unknown, tmap: unknown, uvmap: unknown, k
   } else if ((pairp(tp) && al_equal(head(tp), "u"))) {
     return xaGtypFreshUvsEval(nth(1n, tp), tmap, uvmap, cons([3n, nth(2n, tp)], kstk), gid);
   } else if (al_truthy(xaGtypVnP(tp))) {
-    return xaGtypFreshUvsEval(nth(2n, tp), tmap, uvmap, cons([10n, nth(1n, tp), nth(3n, tp), xaNthSafe(4n, tp)], kstk), gid);
+    const lr = xaVecnFreshLen(nth(3n, tp), tmap, uvmap, gid);
+    return xaGtypFreshUvsEval(nth(2n, tp), tmap, nth(1n, lr), cons([10n, nth(1n, tp), nth(0n, lr), xaNthSafe(4n, tp)], kstk), nth(2n, lr));
   } else {
     return xaGtypFreshUvsCont(tp, tmap, uvmap, kstk, gid);
   }
@@ -15841,26 +15599,29 @@ export function xaGtypNeverNilP(tp: unknown): unknown {
   if (stringp(tp)) {
     return al_or(
       xaTypIsStructP(tp),
-      () => xaStrIn(
-        tp,
-        "i64",
-        "f64",
-        "str",
-        "sym",
-        "slice",
-        "strbuf",
-        "pid",
-        "vec",
-        "pvec",
-        "map",
-        "pair",
-        "fn",
-        "future",
-        "i64-vec",
-        "f64-vec",
-        "f32-vec",
-        "i32-vec",
-        "u8-vec"
+      () => al_or(
+        xaSymLitP(tp),
+        () => xaStrIn(
+          tp,
+          "i64",
+          "f64",
+          "str",
+          "sym",
+          "slice",
+          "strbuf",
+          "pid",
+          "vec",
+          "pvec",
+          "map",
+          "pair",
+          "fn",
+          "future",
+          "i64-vec",
+          "f64-vec",
+          "f32-vec",
+          "i32-vec",
+          "u8-vec"
+        )
       )
     );
   } else if ((pairp(tp) === null)) {
@@ -16632,7 +16393,7 @@ export function xaGtypContAt(val: unknown, env: unknown, kstk: unknown, state: u
       {
         const scrut = al_vec_ref(fr, 1n);
         const cls = al_vec_ref(fr, 2n);
-        const hasdef = al_vec_ref(fr, 3n);
+        const hasdef = xaSymCaseChkEval(scrut, xaGtypDeref(val, head(dyn)), cls, al_vec_ref(fr, 3n), al_vec_ref(state, 6n));
         const oenv = al_vec_ref(fr, 4n);
         const arms = xaGtypPushCaseItems(scrut, cls, oenv, state, dyn, null);
         if ((arms === null)) {
@@ -17101,8 +16862,9 @@ export function xaGtypChkLoop(stk: unknown, state: unknown, dyn: unknown): unkno
           }
           case sym("case"):
           {
-            const dyn1 = (pairp(args) ? tail(xaGtypEval(head(args), env, null, state, dyn)) : dyn);
-            const s1 = (pairp(tail(args)) ? xaGtypChkCaseCls(head(args), tail(args), null, env, exp, state, dyn1, rem) : ((exp === null) ? rem : cons([null, env, exp], rem)));
+            const sr = (pairp(args) ? xaGtypEval(head(args), env, null, state, dyn) : cons(null, dyn));
+            const dyn1 = tail(sr);
+            const s1 = (pairp(tail(args)) ? xaGtypChkCaseCls(head(args), tail(args), xaSymCaseChkGen(head(args), xaGtypDeref(head(sr), head(dyn1)), tail(args), null), env, exp, state, dyn1, rem) : ((exp === null) ? rem : cons([null, env, exp], rem)));
             return xaGtypChkLoop(s1, state, dyn1);
           }
           case sym("or"):
@@ -17934,20 +17696,6 @@ export function xaTypTableEmptyP(tt: unknown): unknown {
   return ((tt === null) ? true : ((head(tt) === null) ? xaTypStHasOnlyHoP(head(tail(tt))) : null));
 }
 
-/** Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value. */
-export function xaParseUintStr(s: unknown, idx: unknown, acc: unknown): unknown {
-  if ((idx >= al_len(s))) {
-    return acc;
-  } else {
-    const c = (charCode(al_sub(s, idx, (idx + 1n))) - 48n);
-    if (((c >= 0n) && (c <= 9n))) {
-      return xaParseUintStr(s, (idx + 1n), ((acc * 10n) + c));
-    } else {
-      return acc;
-    }
-  }
-}
-
 /**
  * Builds a shadow-proof `__xa_b_*` boolean predicate AST validating non-nullable runtime value `vsym` against `pt`
  * (matching `defun` guards on 61-bit fixnum `i64`, `pvec` invariants, plain subtag-104 tuples/boxed structs/ADTs, and raw `f64`/`i64` structs).
@@ -17975,6 +17723,8 @@ export function xaInlineTypeGuardBase(vsym: unknown, pt: unknown, st0: unknown):
     return [sym("__xa_b_stringp"), vsym];
   } else if (al_equal(pt, "sym")) {
     return [sym("__xa_b_symbolp"), vsym];
+  } else if (al_truthy(xaSymLitP(pt))) {
+    return xaSymGuardAst(vsym, xaSymLitName(pt));
   } else if (al_equal(pt, "pair")) {
     return [sym("__xa_b_pairp"), vsym];
   } else if (al_equal(pt, "fn")) {
@@ -18047,37 +17797,17 @@ export function xaInlineTypeGuardBase(vsym: unknown, pt: unknown, st0: unknown):
     const k = xaTypVecnKind(pt);
     const n = xaTypVecnLen(pt);
     if (al_equal(k, "vec")) {
-      return [sym("and"), [sym("__xa_plain_vec_p"), vsym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), vsym], n]];
+      return xaVecnGuardAndLen([sym("__xa_plain_vec_p"), vsym], [sym("__xa_b_vec-len"), vsym], n);
     } else if (al_equal(k, "f64-vec")) {
-      return [
-        sym("and"),
-        [sym("__xa_b_f64-vecp"), vsym],
-        [sym("__xa_b_fx="), [sym("__xa_b_f64-vec-len"), vsym], n]
-      ];
+      return xaVecnGuardAndLen([sym("__xa_b_f64-vecp"), vsym], [sym("__xa_b_f64-vec-len"), vsym], n);
     } else if (al_equal(k, "i64-vec")) {
-      return [
-        sym("and"),
-        [sym("__xa_b_i64-vecp"), vsym],
-        [sym("__xa_b_fx="), [sym("__xa_b_i64-vec-len"), vsym], n]
-      ];
+      return xaVecnGuardAndLen([sym("__xa_b_i64-vecp"), vsym], [sym("__xa_b_i64-vec-len"), vsym], n);
     } else if (al_equal(k, "f32-vec")) {
-      return [
-        sym("and"),
-        [sym("__xa_b_f32-vecp"), vsym],
-        [sym("__xa_b_fx="), [sym("__xa_b_f32-vec-len"), vsym], n]
-      ];
+      return xaVecnGuardAndLen([sym("__xa_b_f32-vecp"), vsym], [sym("__xa_b_f32-vec-len"), vsym], n);
     } else if (al_equal(k, "i32-vec")) {
-      return [
-        sym("and"),
-        [sym("__xa_b_i32-vecp"), vsym],
-        [sym("__xa_b_fx="), [sym("__xa_b_i32-vec-len"), vsym], n]
-      ];
+      return xaVecnGuardAndLen([sym("__xa_b_i32-vecp"), vsym], [sym("__xa_b_i32-vec-len"), vsym], n);
     } else {
-      return [
-        sym("and"),
-        [sym("__xa_b_u8-vecp"), vsym],
-        [sym("__xa_b_fx="), [sym("__xa_b_u8-vec-len"), vsym], n]
-      ];
+      return xaVecnGuardAndLen([sym("__xa_b_u8-vecp"), vsym], [sym("__xa_b_u8-vec-len"), vsym], n);
     }
   } else if (al_truthy(xaTypIsTupP(pt))) {
     const n = xaParseUintStr(al_sub(pt, 4n, al_len(pt)), 0n, 0n);

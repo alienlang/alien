@@ -340,7 +340,7 @@ Memory:
 
 Atomics (§8): `l.load.acq`, `l.load.sc`, `l.store.rel`, `l.store.sc`, `l.cas`, `l.xchg`, `l.xadd` (each with an ordering: `rlx`, `acq`, `rel`, `acqrel`, `sc`), `l.fence`, `l.spin-hint`.
 
-Floats: `l.fadd`, `l.fsub`, `l.fmul`, `l.fdiv`, `l.fsqrt`, `l.fma`, `l.fcmp`, `l.cvt.i64.f64`, `l.cvt.f64.i64`, `l.cvt.f32.f64`, `l.cvt.f64.f32`, `l.bitcast`.
+Floats: `l.fadd`, `l.fsub`, `l.fmul`, `l.fdiv`, `l.fsqrt`, `l.fma`, `l.fmsub`, `l.fcmp`, `l.cvt.i64.f64`, `l.cvt.f64.i64`, `l.cvt.f32.f64`, `l.cvt.f64.f32`, `l.bitcast`.
 
 Bits and CPU: `l.popcnt`, `l.clz`, `l.ctz`, `l.bswap`, `l.rotr32`, `l.cycles`, `l.cpu.has FEATURE`, `l.icache.flush`, `l.sys NAME args`.
 
@@ -360,7 +360,8 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
 | `l.sdiv MIN -1` | MIN (`l.srem` 0) |
 | f64→i64 NaN/range | MIN |
 | `l.clz`/`l.ctz` of 0 | 64 |
-| `l.fma` | always fused |
+| `l.fma` | always fused (`a*b + c`) |
+| `l.fmsub` | `c - a*b`: hardware-fused on AArch64 and x86-64 FMA3; scalar SSE2 fallback (`mul` then `sub`, matching `l.fma`) on x86-64 hosts without FMA3 |
 | unaligned plain access | allowed |
 | unaligned atomic | forbidden |
 
@@ -370,11 +371,11 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
   - `h.div` (generic) promotes `-2^60 / -1` (`2^60`, which exceeds a 61-bit fixnum) to BigInt;
   - `h.fx.div` is floored 61-bit fixnum division and wraps at 61 bits (`-2^60 / -1` wraps to `-2^60`);
   - `l.sdiv` (raw `i64`) gives `MIN / -1 -> MIN` (`srem 0`). x86-64 must guard `MIN/-1` (`idiv` faults); AArch64 must guard `0` (`sdiv` returns 0). `nonzero` and range facts remove the guards.
-- f64→i64 `MIN` matches x86-64 `cvttsd2si`, which returns `INT64_MIN` for `NaN`, `±Inf`, `>= 2^63` and `< -2^63`. The runtime's [`rt_b_int`](../src/xa_air_rt_w1_num_big.aln#L1657) relies on `INT64_MIN` as the overflow sentinel to promote large floats to BigInt, so AArch64 (`fcvtzs` gives `0` on `NaN` and `INT64_MAX` on `>= 2^63`) remaps both cases to `INT64_MIN`. `clz/ctz 0 = 64` matches AArch64 `clz` and x86-64 `lzcnt`/`tzcnt`; x86-64 without them (`bsr`/`bsf`) gets a zero fixup. `l.fma` without FMA3 uses a correctly rounded software fallback.
+- f64→i64 `MIN` matches x86-64 `cvttsd2si`, which returns `INT64_MIN` for `NaN`, `±Inf`, `>= 2^63` and `< -2^63`. The runtime's [`rt_b_int`](../src/xa_air_rt_w1_num_big.aln#L1657) relies on `INT64_MIN` as the overflow sentinel to promote large floats to BigInt, so AArch64 (`fcvtzs` gives `0` on `NaN` and `INT64_MAX` on `>= 2^63`) remaps both cases to `INT64_MIN`. `clz/ctz 0 = 64` matches AArch64 `clz` and x86-64 `lzcnt`/`tzcnt`; x86-64 without them (`bsr`/`bsf`) gets a zero fixup. `l.fma` and `l.fmsub` without FMA3 use a scalar SSE2 fallback (`rt_wasm_fma` on wasm32).
 - Floats are IEEE-754, round-to-nearest. The sign of a default NaN differs by target and is observable only through `l.bitcast`. Printing canonicalises NaN, and bitcasts of computed NaNs are excluded from cross-target differential tests.
 - Atomics and shared words must be naturally aligned (AArch64 `ldar`/`cas` fault; x86-64 split locks raise `#AC`).
 - Loads and stores to `val` bases must stay within the object (the verifier checks constant offsets against known kinds).
-- The Lean model's [`aFxDiv`](../tools/lean/xa_lean_prelude.aln#L1507) returns 0 for `b = 0`, while AIR traps. This is consistent with Lean's partial-correctness policy (a trap produces no result) and is intentional.
+- The Lean model's [`aFxDiv`](../tools/lean/xa_lean_prelude.aln#L1511) returns 0 for `b = 0`, while AIR traps. This is consistent with Lean's partial-correctness policy (a trap produces no result) and is intentional.
 
 ### 5.4 Traps
 
@@ -599,8 +600,8 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
 | fence.sc | mfence | dmb ish |
 | spin-hint | pause | yield |
 
-- `load.sc` is never `ldapr`. An acq_rel RMW is **not** a StoreLoad fence on AArch64: where code relies on a `lock` op as a full fence (Dekker or futex-waiter patterns), the runtime writes RMW + `fence.sc`.
-- The AArch64 baseline is ARMv8.0 (LL/SC loops). LSE is chosen when `AT_HWCAP` (read from auxv at `_start`) reports it.
+- `load.sc` is never `ldapr`. An acq_rel RMW is **not** a StoreLoad fence on AArch64: where code relies on a `lock` op as a full fence (Dekker or futex-waiter patterns), the runtime writes RMW + `fence.sc`. On a failed compare-and-swap, `l.cas` follows C11/Linux `cmpxchg` acquire-on-failure semantics (`casal` performs an acquire load without a trailing release/full fence on mismatch); callers requiring a full StoreLoad fence after a CAS emit `fence.sc` explicitly.
+- **AArch64 LSE selection (compile-time)**: Baseline AArch64 (`aarch64-linux`, `aarch64-linux-android`, and `aarch64-apple-ios` with `--minos < 16`) defaults to ARMv8.0 LL/SC loops (`ldaxr`/`stlxr`). ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`) are auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` when `--minos >= 16` (default `17.0`). Pass `--a64-lse` (or `ALIEN_A64_LSE=1`) to force LSE on any AArch64 target, or `--no-a64-lse` (or `ALIEN_A64_LSE=0`) to force ARMv8.0 LL/SC on any target (CLI flags override `ALIEN_A64_LSE`).
 - **Ordering obligations the runtime makes explicit** (each is an ordered AIR op, never an x86-64 TSO assumption):
   1. spinlock unlock → `store.rel`
   2. mailbox push CAS → release; drain xchg → acquire
@@ -670,7 +671,7 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
 - **Diamond fusion**: AIR-L combines adjacent diamonds testing the same condition. It rejects unsafe join parameters (such as `ptr` or protected `unique`/`young` facts), arms that kill a carried value, and rewrites that would disturb a pinned `h.refine` prefix.
 - **Kind-contradicted guard folding**: legalization emits inline fast paths behind tag and header-subtag guards (`at`, `vec-ref`, `car`/`cdr`/`nth`, string, typed-vector, `f64` and symbol-key `get` paths) even when the operand's `kind` fact already rules the fast path out (`at` on a value known to be a map). AIR-L folds each guard whose tested tag or subtag no value of that kind can pass (the `h.is` representation test, so the `vec` family still admits raw structs; never a guard the fact satisfies) to its failing branch, so the dead fast path is pruned before the AIR-L verifier and the ACR pass, which verifies AIR-L, would see its out-of-bounds constant-offset loads.
 
-- **Portable O(1) `case` dispatch** ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L5128)): lowering tag-partitions the scrutinee into (1) multiplicative perfect-hash symbol dispatch (name length plus 0–3 sampled ASCII bytes, clamped offsets for mixed-length sets, a power-of-two table of up to 256 slots lowered to a dense `switch` with an exact `h.eq` slot check; symbols outside the hash fall through to a short chain), (2) unboxed fixnum dispatch through dense `switch` jump tables or `O(log n)` balanced binary search trees ([`xa-air-l-case-fx-emit-bst`](../src/xa_air_lower.aln#L5007)), and (3) a linear fallback chain for the remaining keys. On x86-64, a `switch` index proven masked into `[0, span)` by a preceding `l.and` that clears the sign bit skips the jump-table bounds check.
+- **Portable O(1) `case` dispatch** ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L5130)): lowering tag-partitions the scrutinee into (1) multiplicative perfect-hash symbol dispatch (name length plus 0–3 sampled ASCII bytes, clamped offsets for mixed-length sets, a power-of-two table of up to 256 slots lowered to a dense `switch` with an exact `h.eq` slot check; symbols outside the hash fall through to a short chain), (2) unboxed fixnum dispatch through dense `switch` jump tables or `O(log n)` balanced binary search trees ([`xa-air-l-case-fx-emit-bst`](../src/xa_air_lower.aln#L5009)), and (3) a linear fallback chain for the remaining keys. On x86-64, a `switch` index proven masked into `[0, span)` by a preceding `l.and` that clears the sign bit skips the jump-table bounds check.
 - Sandbox compiles skip the AIR-H/AIR-L optimization passes (§5.6).
 - Instrumented builds (`--profile*`, `--trace`, `--check-contracts`) skip inlining.
 - At `-O2` on x86-64 (outside sandbox, `--caps` and instrumented builds), small private helpers that pass the AST inline screen are also inlined at the AIR level; the compiler keeps the inlined image only if it is at most 1% larger than the baseline. Parallel workers otherwise specialize known closures but skip general inlining, to bound code size.

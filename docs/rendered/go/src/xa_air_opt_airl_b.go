@@ -187,6 +187,7 @@ func xaAirOptGvnNonbarrierFastP(op any) any {
 				alEqual(op, "l.fdiv") ||
 				alEqual(op, "l.fsqrt") ||
 				alEqual(op, "l.fma") ||
+				alEqual(op, "l.fmsub") ||
 				alEqual(op, "l.fcmp"))
 		} else if (c2 == 103) {
 			return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))

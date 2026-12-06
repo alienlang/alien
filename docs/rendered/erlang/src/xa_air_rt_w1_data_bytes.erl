@@ -1337,7 +1337,7 @@ xa_air_rt_w1d_bytes_part_06() ->
                             [
                                 'let',
                                 [
-                                    [bias, [vec, i8, 16], [vbcast, [vec, i8, 16], 96]],
+                                    [v32, [vec, i8, 16], [vbcast, [vec, i8, 16], 32]],
                                     [quote_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 34]],
                                     [slash_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 92]]
                                 ],
@@ -1348,8 +1348,7 @@ xa_air_rt_w1d_bytes_part_06() ->
                                         'let*',
                                         [
                                             [w, [vec, i8, 16], [vload, [vec, i8, 16], sp, pos]],
-                                            [marked, [vec, i8, 16], [vor, w, [vor, [veq, w, quote_v], [veq, w, slash_v]]]],
-                                            [hit, i64, ['or', [vmask, marked], ['xor', [vmask, [vadd, w, bias]], 65535]]]
+                                            [hit, i64, [vmask, [vor, [vgt, v32, w], [vor, [veq, w, quote_v], [veq, w, slash_v]]]]]
                                         ],
                                         ['if', ['!=', hit, 0], [ret, ['fix-word', [shl, ['+', pos, [ctz, hit]], 3]]]]
                                     ],
@@ -1610,11 +1609,10 @@ xa_air_rt_w1d_bytes_part_07() ->
                                     'let*',
                                     [
                                         [w, [vec, i8, 16], [vload, [vec, i8, 16], sp, lo]],
-                                        [bias, [vec, i8, 16], [vbcast, [vec, i8, 16], 96]],
+                                        [v32, [vec, i8, 16], [vbcast, [vec, i8, 16], 32]],
                                         [qv, [vec, i8, 16], [vbcast, [vec, i8, 16], 34]],
                                         [sv, [vec, i8, 16], [vbcast, [vec, i8, 16], 92]],
-                                        [mk, [vec, i8, 16], [vor, w, [vor, [veq, w, qv], [veq, w, sv]]]],
-                                        [hit, i64, ['or', [vmask, mk], ['xor', [vmask, [vadd, w, bias]], 65535]]]
+                                        [hit, i64, [vmask, [vor, [vgt, v32, w], [vor, [veq, w, qv], [veq, w, sv]]]]]
                                     ],
                                     ['if', ['!=', hit, 0], [ret, ['fix-word', [shl, ['+', lo, [ctz, hit]], 3]]]],
                                     ['set!', lo, ['+', lo, 16]],

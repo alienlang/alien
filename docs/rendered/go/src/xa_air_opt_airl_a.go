@@ -4391,7 +4391,8 @@ func xaAirOptLSbposRtGatedP(rtn any) any {
 		alEqual(rtn, "rt_ffi_read_i64") ||
 		alEqual(rtn, "rt_ffi_write_i64") ||
 		alEqual(rtn, "rt_ffi_read_f64") ||
-		alEqual(rtn, "rt_ffi_write_f64"))
+		alEqual(rtn, "rt_ffi_write_f64") ||
+		alEqual(rtn, "rt_ffi_parse_f64_to"))
 }
 
 // True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).

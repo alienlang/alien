@@ -11,17 +11,42 @@ AMUIKitOps am_uikit_host_ops(void);
 #endif
 #if defined(__APPLE__) && !defined(ALIEN_MOBILE_IOS_SHIM) && defined(__OBJC__)
 #import <UIKit/UIKit.h>
+
+typedef void (^AMNativeEventEmitBlock)(int32_t eventCode, uint32_t arg1,
+                                       int32_t arg2, NSString *payload);
+typedef UIView * (^AMNativeViewCreateBlock)(NSString *kind, NSString *config,
+                                            UIViewController *parentVC,
+                                            AMNativeEventEmitBlock emitEvent);
+typedef void (^AMNativeViewUpdateBlock)(UIView *view, NSString *config);
+typedef void (^AMNativeViewDestroyBlock)(UIView *view);
+typedef void (^AMNativeEffectCompleteBlock)(int32_t status, NSString *detail);
+typedef void (^AMNativeEffectHandlerBlock)(uint32_t effectId,
+                                           NSString *serviceId, NSString *body,
+                                           AMNativeEffectCompleteBlock complete);
+
+/* Normative T*R*S transform builder (ALIEN-UI-DESIGN §2.2.B). */
+CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
+                                           int32_t rotQ4, int32_t scaleQ8);
+
 @interface AMUIKitViewController : UIViewController
 @property(nonatomic, readonly) AmIosHost *alienHost;
 - (instancetype)initWithPolicyMask:(uint32_t)mask;
-/* feat-compact-slab: initialize the host with an explicit slab tier
- * (&AM_SLAB_COMPACT for counter/forms, &AM_SLAB_FEED for virtualized feeds,
- * &AM_SLAB_MAX for the historical ~114 MiB worst-case). A NULL cfg falls back
- * to AM_SLAB_MAX, keeping initWithPolicyMask: byte-for-byte backward compatible. */
 - (instancetype)initWithPolicyMask:(uint32_t)mask
                         slabConfig:(const AmSlabConfig *)cfg;
+- (instancetype)initWithProfile:(uint32_t)profile
+                     policyMask:(uint32_t)mask
+                     slabConfig:(const AmSlabConfig *)cfg;
 - (int)loadBytecodeData:(NSData *)data;
 - (UIScrollView *)primaryScrollView;
+/* Per-instance native escape hatches (default-deny; zero SwiftUI link dep). */
+- (void)registerNativeViewKind:(NSString *)kind
+                        create:(AMNativeViewCreateBlock)createBlock
+                        update:(AMNativeViewUpdateBlock)updateBlock
+                       destroy:(AMNativeViewDestroyBlock)destroyBlock;
+- (void)registerNativeEffectService:(NSString *)serviceId
+                            handler:(AMNativeEffectHandlerBlock)handler;
+- (void)registerStandardNativeEffects;
+- (void)dispatchCommittedEffects;
 @end
 #endif
 #endif

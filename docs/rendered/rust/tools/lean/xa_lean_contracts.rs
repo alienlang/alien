@@ -1086,6 +1086,8 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
         cons(sym("bool"), "false")
     } else if stringp(expr) {
         cons(sym("str"), xal_lean_str(expr))
+    } else if (!xal_t12_symlit_name(expr).is_none()) {
+        cons(xal_t12_symset_kind(expr), concat("(AVal.sym ", xal_lean_str(xal_t12_symlit_name(expr)), ")"))
     } else if symbolp(expr) {
         let k = vt.get(expr);
         if (!k.is_none()) {
@@ -1339,7 +1341,10 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     al_truthy(&(if (al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) {
-                        (if (head(r0) == head(r1)) { xal_comparison_kind_p(hd, head(r0), tenv) } else { None })
+                        al_or(
+                            xal_t12_sym_cmp_ok_p(head(r0), head(r1)),
+                            || (if (head(r0) == head(r1)) { xal_comparison_kind_p(hd, head(r0), tenv) } else { None })
+                        )
                     } else {
                         xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd))
                     }))) {
@@ -1644,7 +1649,7 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
                 let proof_tac = if al_truthy(&(is_rec)) {
                     concat("  fun_induction ", call_rhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
                 } else {
-                    concat("  ", xal_fmt_try_unfolds(unfold_callees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | grind (splits := 32)\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
+                    concat("  ", xal_fmt_try_unfolds(unfold_callees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n", "    | grind (splits := 32)\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
                 };
                 concat("set_option linter.unusedSimpArgs false in\n", "theorem ", lname, "_spec", sig_binders, " :\n", "    let ", let_binder, " := ", call_rhs, "\n", "    ", ens_prop, " := by\n", proof_tac, "#print axioms ", lname, "_spec\n\n")
             }

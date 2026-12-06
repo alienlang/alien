@@ -172,7 +172,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 | Mode | Mechanism | Writer Lock | Recovery |
 |---|---|---|---|
 | `DurableMemory` (Tier 0) | In-memory `DbEngine` only | None | Volatile |
-| `DurableWalBuffered` (Tier 1) | Persistent open `O_APPEND` WAL fd (`fd-write-append`) | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`) | Survives process crash; no per-txn `fdatasync` |
+| `DurableWalBuffered` (Tier 1) | Persistent open `O_APPEND` WAL fd (`fd-write-append`) | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`; kept unlocked where `flock` is `ENOSYS`, as on the Apple and Windows PAL) | Survives process crash; no per-txn `fdatasync` |
 | `DurableTier2Sync` (Tier 2) | Persistent open WAL fd + `fd-fdatasync` + `fd-fsync-dir` on epoch roll | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`) | Crash & power-loss durable |
 
 ### Opening, Transacting, Group Commit & Fencing
@@ -189,7 +189,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
    (match (stor/disk-db-exec-txn-checked ddb0
             (lambda ((tx st/DbTxn)) ...))
      ((stor/DiskTxnOk ddb1 ret)
-      ;; Group-commit N transactions into ONE write + ONE fdatasync
+      ;; Group-commit N transactions into ONE fdatasync (one write per 64 MiB chunk)
       (match (stor/disk-db-exec-batch-checked ddb1 txn-bodies)
         ((stor/DiskTxnOk ddb2 rets) (stor/disk-db-close ddb2))
         ((stor/DiskTxnErr ddb-fenced e) (stor/disk-db-close ddb-fenced))))
@@ -207,7 +207,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 ### Shared Low-Level `fd-*`, Read-Only `mmap`, and `io_uring` Builtins (Linux x86-64 & AArch64)
 
 Alien provides 22 portable storage I/O builtins shared across AlienDB and AlienDW:
-- **12 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**: `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock`.
+- **12 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**: `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock` (a descriptor outside `0..2^31-1` fails with `-9` (`-EBADF`) before reaching the kernel, or raises in `fd-pread`/`fd-pread-u8`, preventing 32-bit truncation aliasing).
 - **7 read-only `mmap` handle builtins (`src/xa_air_rt_w1_uring.aln`)**: `fd-mmap-ro` (fstat-guarded `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, `fd-mmap-read-i64`, and zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` (allocating genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes).
 - **3 `io_uring` batch I/O builtins (`src/xa_air_rt_w1_uring.aln`)**: `uring-probe`, `uring-batch-pwrite-sync`, and `uring-batch-pread-u8` submitting real Linux `io_uring` `IORING_OP_WRITE`/`IORING_OP_READ` SQEs (with transparent `pwrite64`/`pread64` fallback whenever `io_uring_setup` is unavailable). In `exp.db.storage`, `disk-db-read-ckpt-mmap` and `disk-db-exec-batch-uring` (returning `DiskTxnOut`) build directly on these primitives.
 
@@ -294,9 +294,9 @@ Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChan
 
 ### Live PostgreSQL v3.0 Wire Server (`exp.db.acr_pg_srv`)
 Bind a loopback `127.0.0.1` PostgreSQL v3.0 wire endpoint directly onto any `DbShard`:
-- **Auth & bounds**: constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap.
+- **Auth & bounds**: constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap (a larger result is an error with SQLSTATE `54000`).
 - **Simple & Extended Query**: `Query ('Q')`, `Parse ('P')`, `Bind ('B')` (full multi-digit `$1`..`$9999` + NULL parameters), `Describe ('D')`, `Execute ('E')`, `Close ('C')` (invalidates dependent portals), `Flush ('H')`, `Sync ('S')`.
-- **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`, returning PostgreSQL SQLSTATE `40001` on concurrent write-write conflict and entering failed-transaction (`'E'`) state until `ROLLBACK`.
+- **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`. Autocommit DML runs as a one-statement SI transaction that re-evaluates on a fresh snapshot after a write-write conflict (SQLSTATE `40001` once its retries run out). As in PostgreSQL, an error inside `BEGIN` leaves the block in the failed-transaction (`'E'`) state until `ROLLBACK` (a `COMMIT` there also rolls back), while a `COMMIT` that loses a write-write conflict returns `40001` and ends the block; every session exit releases the block's snapshot lease.
 
 ---
 

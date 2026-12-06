@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 110 fns, 0 structs | 57 effectful]
+% [Alien pure view (erlang) | 111 fns, 0 structs | 57 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
@@ -279,6 +279,19 @@ end ++ case al_truthy(maps:get("check-contracts", Opts, nil)) of
     false -> "nil "
 end ++ TraceEnc ++ ")").
 
+%% Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
+% local
+% -spec xac_a64_lse_flag(xac_opts()) -> any().
+xac_a64_lse_flag(Opts) ->
+    V = maps:get("a64-lse", Opts, nil),
+    case (V =:= "on") of
+        true -> "--a64-lse";
+        false -> case (V =:= "off") of
+            true -> "--no-a64-lse";
+            false -> nil
+        end
+    end.
+
 %% Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 %% the `*-full-prof` entry with the flag argument list.
 % !caps: !exec
@@ -312,12 +325,20 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                 true -> ["--out-elf", BinPath, "--gc-size", GcszS];
                 false -> ["--out-elf", BinPath]
             end,
-            Tail = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
+            Tail1 = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
                 true -> (Tail0 ++ ["--no-typecheck"]);
                 false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
                     true -> (Tail0 ++ ["--strict-types"]);
                     false -> Tail0
                 end
+            end,
+            LseF = case al_truthy(IsA64) of
+                true -> xac_a64_lse_flag(Opts);
+                false -> nil
+            end,
+            Tail = case (not (LseF =:= nil orelse LseF =:= [])) of
+                true -> (Tail1 ++ ["--", LseF]);
+                false -> Tail1
             end,
             Cmd = case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
                 true -> Coop = maps:get("acr-coop", Opts, nil),
@@ -715,10 +736,18 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
     R2a = xac_push_opt_kv(R2, "--gc-size", maps:get("gc-size", Opts, nil)),
     R2b = xac_push_opt_kv(R2a, "--emit-header", maps:get("emit-header", Opts, nil)),
     R2c = xac_push_opt_kv(R2b, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
+    LseF = case al_truthy(xac_any_a64_target_p(Opts)) of
+        true -> xac_a64_lse_flag(Opts);
+        false -> nil
+    end,
+    R2d = case (not (LseF =:= nil orelse LseF =:= [])) of
+        true -> al_cons(LseF, R2c);
+        false -> R2c
+    end,
     R3 = al_cons(case al_truthy(maps:get("o2", Opts, nil)) of
     true -> "-O2";
     false -> "-O1"
-end, R2c),
+end, R2d),
     R4 = xac_push_opt_kv(R3, "--file", maps:get("file", Opts, nil)),
     lists:reverse(R4).
 
@@ -767,10 +796,15 @@ end, R5a),
     false -> "--shake"
 end, R8),
     R10 = xac_push_opt_flag(R9, "--check-contracts", maps:get("check-contracts", Opts, nil)),
+    LseF = xac_a64_lse_flag(Opts),
+    R10a = case (not (LseF =:= nil orelse LseF =:= [])) of
+        true -> al_cons(LseF, R10);
+        false -> R10
+    end,
     Man = maps:get("manifest", Opts, nil),
     R11 = case (not (Man =:= nil orelse Man =:= [])) of
-        true -> xac_push_opt_kv(R10, "--aln-manifest", Man);
-        false -> xac_push_opt_kv(R10, "--file", maps:get("file", Opts, nil))
+        true -> xac_push_opt_kv(R10a, "--aln-manifest", Man);
+        false -> xac_push_opt_kv(R10a, "--file", maps:get("file", Opts, nil))
     end,
     lists:reverse(R11).
 

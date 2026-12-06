@@ -58,6 +58,7 @@
             (hs (string-downcase (str hd)))
             (n (xan-proper-list-len ty)))
        (cond
+         ((eq hd 'quote) ty)
          ((or (eq hd '__xan_nom) (equal hs "struct")) ty)
          ((and (equal hs "fn") (or (fx= n 3) (fx= n 4)) (xan-proper-list-p (cadr ty)))
           (let ((ps (xan-canon-prim-type-list (cadr ty) nil))
@@ -210,6 +211,11 @@
             (bs (xan-unbang-type-str hd))
             (n (xan-proper-list-len args)))
        (cond
+         ((and (eq hd 'quote) (fx= n 1))
+          (and (null intarg) (xan-t12-symlit-p expr)))
+         ((eq hd '__xan_ref)
+          (and allow-nom (fx>= n 3)
+               (xan-type-expr-p-in (car args) tmap tparams ep-set intarg allow-nom nil)))
          ((and allow-nom (eq hd '__xan_nom))
           (and (fx= n 1) (xan-name-sym-p (car args))
                (not (null tmap)) (has tmap (car args)) (fx= (xan-tmap-arity tmap (car args)) 0)))
@@ -217,22 +223,25 @@
           (cond
             ((not (null intarg)) nil)
             ((equal s "!vec")
-             (and (or (fx= n 1) (and (fx= n 2) (xan-tylen-lit-p (cadr args))))
+             (and (or (fx= n 1) (and (fx= n 2) (xan-t12-tylen-slot-p (cadr args) tparams)))
                   (xan-type-expr-p-in (car args) tmap tparams ep-set t allow-nom nil)))
             ((equal s "!map")
              (and (fx= n 2) (xan-type-expr-list-p args tmap tparams ep-set t allow-nom nil)))
             ((xan-packed-vec-base-p bs)
-             (and (fx= n 1) (xan-tylen-lit-p (car args))))
+             (and (fx= n 1) (xan-t12-tylen-slot-p (car args) tparams)))
             (t nil)))
          ((xan-packed-vec-base-p s)
-          (and (fx= n 1) (xan-tylen-lit-p (car args))))
+          (and (fx= n 1) (xan-t12-tylen-slot-p (car args) tparams)))
          ((equal s "vec")
-          (and (or (fx= n 1) (and (fx= n 2) (xan-tylen-lit-p (cadr args))))
+          (and (or (fx= n 1) (and (fx= n 2) (xan-t12-tylen-slot-p (cadr args) tparams)))
                (xan-type-expr-p-in (car args) tmap tparams ep-set t allow-nom nil)))
          ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future") (equal s "pid"))
           (and (fx= n 1) (xan-type-expr-p-in (car args) tmap tparams ep-set t allow-nom nil)))
          ((equal s "or")
-          (and (fx>= n 2) (xan-or-type-args-p args tmap tparams ep-set allow-nom nil)))
+          (and (fx>= n 2)
+               (xan-t12-or-symlits-ok-p args (null intarg))
+               (xan-or-type-args-p (xan-t12-drop-quoted args nil) tmap tparams ep-set allow-nom
+                 (xan-t12-any-quoted-p args))))
          ((or (equal s "map") (equal s "pair"))
           (and (fx= n 2) (xan-type-expr-list-p args tmap tparams ep-set t allow-nom nil)))
          ((equal s "tuple")
@@ -313,7 +322,7 @@
 (def xan-make-union-kind (ks)
   (let* ((fr (xan-flatten-union-kinds ks nil nil))
          (has-nil (car fr))
-         (ms (cdr fr)))
+         (ms (xan-t12-merge-symsets (cdr fr))))
     (cond
       ((null ms) (if has-nil 'null nil))
       ((null (cdr ms))
@@ -327,75 +336,90 @@
   (if (null xs)
     (cons t (reverse acc))
     (let ((x (car xs)))
-      (if (null x)
-        (xan-or-member-kinds-in (cdr xs) smap dmap tp-bind (cons 'null acc))
-        (let ((k (xan-type-kind-in x smap dmap tp-bind t)))
-          (if (null k)
-            (cons nil nil)
-            (xan-or-member-kinds-in (cdr xs) smap dmap tp-bind (cons k acc))))))))
+      (cond
+        ((null x)
+         (xan-or-member-kinds-in (cdr xs) smap dmap tp-bind (cons 'null acc)))
+        ((xan-t12-symlit-p x)
+         (xan-or-member-kinds-in (cdr xs) smap dmap tp-bind
+           (cons (cons 'symset (list (xan-t12-symlit-name x))) acc)))
+        (t
+         (let ((k (xan-type-kind-in x smap dmap tp-bind t)))
+           (if (null k)
+             (cons nil nil)
+             (xan-or-member-kinds-in (cdr xs) smap dmap tp-bind (cons k acc)))))))))
+
+;; Canonicalize a bare type NAME: a bound type parameter, a '!'-unique container, a builtin scalar or container,
+;; or a 0-arity declared struct or data type. A user declaration of `num`/`number` shadows the numeric builtin.
+(def- xan-type-kind-name (expr smap dmap)
+  (let ((s (string-downcase (str expr))))
+    (cond
+      ((and (or (equal s "num") (equal s "number"))
+            (not (null smap)) (has smap expr)
+            (fx= (xan-proper-list-len (at (get smap expr) 0)) 0))
+       (cons 'struct (cons expr nil)))
+      ((and (or (equal s "num") (equal s "number"))
+            (not (null dmap)) (has dmap expr)
+            (fx= (xan-proper-list-len (at (get dmap expr) 0)) 0))
+       (cons 'data (cons expr nil)))
+      ((or (equal s "i64") (equal s "fixnum")) 'int)
+      ((or (equal s "int") (equal s "integer")) 'exint)
+      ((or (equal s "num") (equal s "number")) 'num)
+      ((or (equal s "f64") (equal s "float")) 'float)
+      ((or (equal s "bool") (equal s "boolean")) 'bool)
+      ((or (equal s "str") (equal s "string")) 'str)
+      ((or (equal s "sym") (equal s "symbol")) 'sym)
+      ((equal s "slice") 'slice)
+      ((equal s "pid") 'pid)
+      ((equal s "i64-vec") 'i64vec)
+      ((equal s "i32-vec") 'i32vec)
+      ((equal s "u8-vec") 'u8vec)
+      ((equal s "f32-vec") 'f32vec)
+      ((equal s "f64-vec") 'f64vec)
+      ((or (equal s "vec") (equal s "vector")) 'vec)
+      ((equal s "pvec") 'pvec)
+      ((equal s "map") 'map)
+      ((equal s "list") 'list)
+      ((equal s "pair") 'pair)
+      ((or (equal s "fn") (equal s "function")) 'fn)
+      ((or (equal s "any") (equal s "val")) 'any)
+      ;; future is impure concurrency: fail closed in pure verification by returning nil
+      ((equal s "future") nil)
+      ((and (not (null smap)) (has smap expr) (fx= (xan-proper-list-len (at (get smap expr) 0)) 0))
+       (cons 'struct (cons expr nil)))
+      ((and (not (null dmap)) (has dmap expr) (fx= (xan-proper-list-len (at (get dmap expr) 0)) 0))
+       (cons 'data (cons expr nil)))
+      (t nil))))
+
+;; Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
+;; before falling back to the ordinary type-name table.
+(def- xan-type-kind-sym (expr smap dmap tp-bind intarg)
+  (cond
+    ((and (not (null tp-bind)) (has tp-bind expr)) (get tp-bind expr))
+    ((xan-sym-bang-p expr)
+     (if (or intarg (not (xan-valid-bang-type-p expr)))
+       nil
+       (let ((s (xan-unbang-type-str expr)))
+         (cond
+           ((equal s "vec") 'vec)
+           ((equal s "map") 'map)
+           (t (xan-packed-vec-kind s))))))
+    (t (xan-type-kind-name expr smap dmap))))
 
 ;; Canonicalize a validated type expression into internal kind representation while enforcing top-level-only '!'.
 (def xan-type-kind-in (expr smap dmap tp-bind intarg)
   (cond
     ((null expr) nil)
-    ((symbolp expr)
-     (cond
-       ((and (not (null tp-bind)) (has tp-bind expr)) (get tp-bind expr))
-       ((xan-sym-bang-p expr)
-        (if (or intarg (not (xan-valid-bang-type-p expr)))
-          nil
-          (let ((s (xan-unbang-type-str expr)))
-            (cond
-              ((equal s "vec") 'vec)
-              ((equal s "map") 'map)
-              (t (xan-packed-vec-kind s))))))
-       (t
-        (let ((s (string-downcase (str expr))))
-          (cond
-            ;; An explicit user declaration of `num` or `number` shadows the Wave-T11 numeric builtin,
-            ;; so the declared struct or data type is resolved before the builtin kind.
-            ((and (or (equal s "num") (equal s "number"))
-                  (not (null smap)) (has smap expr)
-                  (fx= (xan-proper-list-len (at (get smap expr) 0)) 0))
-             (cons 'struct (cons expr nil)))
-            ((and (or (equal s "num") (equal s "number"))
-                  (not (null dmap)) (has dmap expr)
-                  (fx= (xan-proper-list-len (at (get dmap expr) 0)) 0))
-             (cons 'data (cons expr nil)))
-            ((or (equal s "i64") (equal s "fixnum")) 'int)
-            ((or (equal s "int") (equal s "integer")) 'exint)
-            ((or (equal s "num") (equal s "number")) 'num)
-            ((or (equal s "f64") (equal s "float")) 'float)
-            ((or (equal s "bool") (equal s "boolean")) 'bool)
-            ((or (equal s "str") (equal s "string")) 'str)
-            ((or (equal s "sym") (equal s "symbol")) 'sym)
-            ((equal s "slice") 'slice)
-            ((equal s "pid") 'pid)
-            ((equal s "i64-vec") 'i64vec)
-            ((equal s "i32-vec") 'i32vec)
-            ((equal s "u8-vec") 'u8vec)
-            ((equal s "f32-vec") 'f32vec)
-            ((equal s "f64-vec") 'f64vec)
-            ((or (equal s "vec") (equal s "vector")) 'vec)
-            ((equal s "pvec") 'pvec)
-            ((equal s "map") 'map)
-            ((equal s "list") 'list)
-            ((equal s "pair") 'pair)
-            ((or (equal s "fn") (equal s "function")) 'fn)
-            ((or (equal s "any") (equal s "val")) 'any)
-            ;; future is impure concurrency: fail closed in pure verification by returning nil
-            ((equal s "future") nil)
-            ((and (not (null smap)) (has smap expr) (fx= (xan-proper-list-len (at (get smap expr) 0)) 0))
-             (cons 'struct (cons expr nil)))
-            ((and (not (null dmap)) (has dmap expr) (fx= (xan-proper-list-len (at (get dmap expr) 0)) 0))
-             (cons 'data (cons expr nil)))
-            (t nil))))))
+    ((symbolp expr) (xan-type-kind-sym expr smap dmap tp-bind intarg))
     ((and (pairp expr) (xan-proper-list-p expr) (symbolp (car expr)))
      (let* ((hd (car expr))
             (args (cdr expr))
             (s (string-downcase (str hd)))
             (n (xan-proper-list-len args)))
        (cond
+         ((and (eq hd 'quote) (fx= n 1) (null intarg) (xan-t12-symlit-p expr))
+          (cons 'symset (list (xan-t12-symlit-name expr))))
+         ((and (eq hd '__xan_ref) (fx>= n 3))
+          (xan-type-kind-in (car args) smap dmap tp-bind intarg))
          ((and (eq hd '__xan_nom) (fx= n 1) (symbolp (car args)))
           (let ((nm (car args)))
             (cond
@@ -407,17 +431,17 @@
          ((xan-sym-bang-p hd)
           (cond
             ((not (null intarg)) nil)
-            ((and (equal s "!vec") (or (fx= n 1) (and (fx= n 2) (xan-tylen-lit-p (cadr args)))))
+            ((and (equal s "!vec") (or (fx= n 1) (and (fx= n 2) (xan-t12-tylen-slot-k-p (cadr args)))))
              (let ((ek (xan-type-kind-in (car args) smap dmap tp-bind t)))
                (if (null ek) nil (cons 'vec ek))))
             ((and (equal s "!map") (fx= n 2))
              (let ((kk (xan-type-kind-in (nth 0 args) smap dmap tp-bind t))
                    (vk (xan-type-kind-in (nth 1 args) smap dmap tp-bind t)))
                (if (or (null kk) (null vk)) nil (cons 'map (cons kk vk)))))
-            ((and (xan-packed-vec-base-p (xan-unbang-type-str hd)) (fx= n 1) (xan-tylen-lit-p (car args)))
+            ((and (xan-packed-vec-base-p (xan-unbang-type-str hd)) (fx= n 1) (xan-t12-tylen-slot-k-p (car args)))
              (xan-packed-vec-kind (xan-unbang-type-str hd)))
             (t nil)))
-         ((and (xan-packed-vec-base-p s) (fx= n 1) (xan-tylen-lit-p (car args)))
+         ((and (xan-packed-vec-base-p s) (fx= n 1) (xan-t12-tylen-slot-k-p (car args)))
           (xan-packed-vec-kind s))
          ((and (equal s "?") (fx= n 1))
           (let ((ik (xan-type-kind-in (car args) smap dmap tp-bind t)))
@@ -444,7 +468,7 @@
          ((and (equal s "list") (fx= n 1))
           (let ((ek (xan-type-kind-in (car args) smap dmap tp-bind t)))
             (if (null ek) nil (cons 'list ek))))
-         ((and (equal s "vec") (or (fx= n 1) (and (fx= n 2) (xan-tylen-lit-p (cadr args)))))
+         ((and (equal s "vec") (or (fx= n 1) (and (fx= n 2) (xan-t12-tylen-slot-k-p (cadr args)))))
           (let ((ek (xan-type-kind-in (car args) smap dmap tp-bind t)))
             (if (null ek) nil (cons 'vec ek))))
          ((and (equal s "pvec") (fx= n 1))
@@ -670,6 +694,11 @@
     ;; an `int` reaching an `i64` boundary still discharges its fix61 range, and a `num` narrows nowhere.
     ((and (eq actual 'int) (eq expected 'exint)) t)
     ((and (eq expected 'num) (or (xan-int-k-p actual) (eq actual 'float))) t)
+    ;; Wave-T12 feature #4: a closed singleton symbol union is a subkind of sym, and one symset flows into
+    ;; another only when its member set is a subset. A plain sym never narrows back into a symset.
+    ((and (xan-t12-symset-k-p actual) (eq expected 'sym)) t)
+    ((and (xan-t12-symset-k-p actual) (xan-t12-symset-k-p expected))
+     (xan-t12-names-subset-p (cdr actual) (cdr expected)))
     ;; A union value is usable only where ALL of its members are compatible with expected.
     ((xan-union-kind-p actual)
      (xan-kind-all-compat-p (cdr actual) expected))
@@ -894,6 +923,7 @@
             (hs (string-downcase (str hd)))
             (n (xan-proper-list-len ty)))
        (cond
+         ((eq hd 'quote) ty)
          ((or (eq hd '__xan_nom) (equal hs "struct"))
           ty)
          ((and (xan-sym-bang-p hd)
@@ -965,6 +995,7 @@
             (args (cdr ty))
             (n (xan-proper-list-len ty)))
        (cond
+         ((eq hd 'quote) (cons t (cons ty norm-map)))
          ((and (equal hs "?") (fx= n 2))
           (xan-let-ok ((ir (xan-norm-type-expr (car args) tmap amap tp-set visiting norm-map)))
             (cons t (cons (xan-collapse-opt-type (car ir)) (cdr ir)))))
@@ -1064,6 +1095,8 @@
        (cond
          ((eq hd '__xan_nom)
           (cons t ty))
+         ((eq hd 'quote)
+          (cons t ty))
          ((and (equal hs "?") (fx= n 2))
           (xan-let-ok ((ir (xan-expand-type (car args) norm-amap tp-set)))
             (cons t (xan-collapse-opt-type ir))))
@@ -1087,63 +1120,67 @@
     (t (cons t ty))))
 
 ;; Return true if a type expression is a length-indexed vector form such as (i64-vec N), (!u8-vec N) or (vec T N).
-(def xan-tylen-indexed-p (ty)
+;; The index is today's literal or, since Wave-T12, a length VARIABLE bound by the enclosing generic header.
+(def xan-tylen-indexed-p (ty tp-set)
   (and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty))
        (let ((bs (xan-unbang-type-str (car ty)))
              (n (xan-proper-list-len (cdr ty))))
-         (or (and (equal bs "vec") (fx= n 2) (xan-tylen-lit-p (nth 2 ty)))
-             (and (xan-packed-vec-base-p bs) (fx= n 1) (xan-tylen-lit-p (cadr ty)))))))
+         (or (and (equal bs "vec") (fx= n 2) (xan-t12-tylen-slot-p (nth 2 ty) tp-set))
+             (and (xan-packed-vec-base-p bs) (fx= n 1) (xan-t12-tylen-slot-p (cadr ty) tp-set))))))
 
 ;; Walk every cons cell of a type expression looking for a length index the verifier would not discharge.
-(def xan-tylen-free-loop (stk)
+(def xan-tylen-free-loop (stk tp-set)
   (if (null stk)
     t
     (let ((e (car stk))
           (rem (cdr stk)))
       (cond
-        ((not (pairp e)) (xan-tylen-free-loop rem))
-        ((xan-tylen-indexed-p e) nil)
-        (t (xan-tylen-free-loop (cons (car e) (cons (cdr e) rem))))))))
+        ((not (pairp e)) (xan-tylen-free-loop rem tp-set))
+        ((xan-tylen-indexed-p e tp-set) nil)
+        (t (xan-tylen-free-loop (cons (car e) (cons (cdr e) rem)) tp-set))))))
 
 ;; Recognize a length index whose base carries no modelled length builtin, which today is exactly the float-lane
 ;; packed vectors (`(f64-vec N)`, `(f32-vec N)`, and their `!`-unique spellings). The verifier models no float lanes,
 ;; so such an index can never become a checked obligation and must fail closed instead of passing vacuously.
-(def xan-tylen-unmodelled-p (ty)
-  (and (xan-tylen-indexed-p ty)
+;; A SYMBOLIC index on a float lane is a well-formed annotation that simply contributes nothing (Wave-T12 #5),
+;; so only a LITERAL index on an unmodelled lane keeps today's hard rejection and its exact message.
+(def xan-tylen-unmodelled-p (ty tp-set)
+  (and (xan-tylen-indexed-p ty tp-set)
+       (xan-t12-tylen-literal-index-p ty)
        (null (xan-tylen-len-op (xan-unbang-type-str (car ty))))))
 
 ;; Walk every cons cell of a type expression looking for a length index on unmodelled float lanes, so the rejection
 ;; names its real cause instead of the generic unchecked-index message.
-(def xan-tylen-unmodelled-loop (stk)
+(def xan-tylen-unmodelled-loop (stk tp-set)
   (if (null stk)
     nil
     (let ((e (car stk))
           (rem (cdr stk)))
       (cond
-        ((not (pairp e)) (xan-tylen-unmodelled-loop rem))
-        ((xan-tylen-unmodelled-p e) t)
-        (t (xan-tylen-unmodelled-loop (cons (car e) (cons (cdr e) rem))))))))
+        ((not (pairp e)) (xan-tylen-unmodelled-loop rem tp-set))
+        ((xan-tylen-unmodelled-p e tp-set) t)
+        (t (xan-tylen-unmodelled-loop (cons (car e) (cons (cdr e) rem)) tp-set))))))
 
 ;; True when a type expression nowhere carries a length index the verifier cannot model.
-(def xan-tylen-modelled-ok-p (ty)
-  (null (xan-tylen-unmodelled-loop (list ty))))
+(def xan-tylen-modelled-ok-p (ty tp-set)
+  (null (xan-tylen-unmodelled-loop (list ty) tp-set)))
 
 ;; Enforce that a length index appears only where the verifier turns it into a checked obligation: the top level of
 ;; a parameter type (implicit requires) or of a def return type (implicit ensures), and only on a base whose length
 ;; the verifier models. Everywhere else it fails closed, so no field, variant, binder, nested annotation or
 ;; unmodelled float lane can assert a length nothing proves. In an effectful signature the index is inert:
 ;; effectful bodies raise no VCs and pure code cannot call them, so nothing assumes it.
-(def xan-tylen-pos-ok-p (ty allow-top)
-  (if (and allow-top (xan-tylen-indexed-p ty) (not (xan-tylen-unmodelled-p ty)))
-    (xan-tylen-free-loop (list (cdr ty)))
-    (xan-tylen-free-loop (list ty))))
+(def xan-tylen-pos-ok-p (ty allow-top tp-set)
+  (if (and allow-top (xan-tylen-indexed-p ty tp-set) (not (xan-tylen-unmodelled-p ty tp-set)))
+    (xan-tylen-free-loop (list (cdr ty)) tp-set)
+    (xan-tylen-free-loop (list ty) tp-set)))
 
 ;; Admit an expanded type only if every length index is on a modelled base and sits where the caller discharges it.
-(def- xan-check-tylen-exp (exp ctx allow-len)
+(def- xan-check-tylen-exp (exp ctx allow-len tp-set)
   (cond
-    ((not (xan-tylen-modelled-ok-p exp))
+    ((not (xan-tylen-modelled-ok-p exp tp-set))
      (cons nil (cat "Unmodelled float-lane length index in " ctx ": " (str exp))))
-    ((not (xan-tylen-pos-ok-p exp allow-len))
+    ((not (xan-tylen-pos-ok-p exp allow-len tp-set))
      (cons nil (cat "Unchecked vector length index in " ctx ": " (str exp))))
     (t (cons t exp))))
 
@@ -1152,10 +1189,11 @@
 (def xan-resolve-type-expr-in (ty tmap norm-amap tp-set ep-set ctx allow-len)
   (if (not (xan-type-expr-p ty tmap tp-set ep-set nil))
     (cons nil (cat "Invalid type in " ctx ": " (str ty)))
-    (xan-let-ok ((exp (xan-expand-type ty norm-amap tp-set)))
+    (xan-let-ok ((_rf (xan-t12-check-refine-pos ty norm-amap ctx allow-len))
+                 (exp (xan-expand-type ty norm-amap tp-set)))
       (if (not (xan-type-expr-expanded-p exp tmap tp-set ep-set nil))
         (cons nil (cat "Invalid expanded type in " ctx ": " (str exp)))
-        (xan-check-tylen-exp exp ctx allow-len)))))
+        (xan-check-tylen-exp exp ctx allow-len tp-set)))))
 
 ;; Validate a value-position type expression, rejecting every length index because nothing discharges it here.
 (def xan-resolve-type-expr (ty tmap norm-amap tp-set ep-set ctx)
@@ -1170,10 +1208,11 @@
 (def xan-resolve-ret-type-expr-in (ty tmap norm-amap tp-set ep-set ctx allow-len)
   (if (not (xan-type-expr-p ty tmap tp-set ep-set t))
     (cons nil (cat "Invalid return type in " ctx ": " (str ty)))
-    (xan-let-ok ((exp (xan-expand-type ty norm-amap tp-set)))
+    (xan-let-ok ((_rf (xan-t12-check-refine-pos ty norm-amap ctx allow-len))
+                 (exp (xan-expand-type ty norm-amap tp-set)))
       (if (not (xan-type-expr-expanded-p exp tmap tp-set ep-set t))
         (cons nil (cat "Invalid expanded return type in " ctx ": " (str exp)))
-        (xan-check-tylen-exp exp ctx allow-len)))))
+        (xan-check-tylen-exp exp ctx allow-len tp-set)))))
 
 ;; Validate a return-position type expression, rejecting every length index because nothing discharges it here.
 (def xan-resolve-ret-type-expr (ty tmap norm-amap tp-set ep-set ctx)
@@ -1208,7 +1247,7 @@
               (fty (cadr f)))
           (if (has seen fnm)
             (cons nil (cat "Duplicate field '" (str fnm) "' in " ctx))
-            (xan-let-ok ((ef (xan-resolve-type-expr fty tmap norm-amap tp-set tp-set ctx)))
+            (xan-let-ok ((ef (xan-t12-resolve-field-type fty tmap norm-amap tp-set ctx)))
               (xan-parse-field-specs (cdr fs) tmap norm-amap tp-set ctx (put seen fnm t)
                 (cons (cons fnm ef) acc)))))))))
 
@@ -1251,6 +1290,8 @@
     ((and (pairp ty) (xan-proper-list-p ty))
      (let ((hd (car ty)))
        (cond
+         ((eq hd '__xan_ref)
+          (xan-type-struct-refs (xan-t12-fty-base ty) smap tp-set acc))
          ((and (symbolp hd) (or (eq hd '__xan_nom) (equal (string-downcase (str hd)) "struct")))
           (xan-type-struct-refs-list (cdr ty) smap nil acc))
          ((and (symbolp hd) (equal (string-downcase (str hd)) "fn")
@@ -1599,10 +1640,14 @@
                             (cinfo (if has-cap (xan-parse-fn-cap-spec (car rest1) ep-set) (vec 'pure nil ""))))
                        (if (not (null (at cinfo 1)))
                          (cons nil (at cinfo 1))
-                         (let* ((rest2 (if has-cap (cdr rest1) rest1))
+                         (xan-let-ok ((vlr (xan-t12-vlen-sig-facts pnames ptypes ret-ty tps (str nm)))
+                                      (rfp (xan-t12-refine-param-facts ps norm-amap (str nm) nil))
+                                      (rfr (xan-t12-refine-ret-ens raw-ret-ty norm-amap (str nm))))
+                           (let* ((rest2 (if has-cap (cdr rest1) rest1))
                                 (pure-p (eq (at cinfo 0) 'pure))
-                                (lreqs (if pure-p (xan-tylen-param-facts pnames ptypes nil) nil))
-                                (lens (if pure-p (xan-tylen-ret-ens ret-ty) nil))
+                                (lreqs (if pure-p (xan-append-fast (xan-t12-implicit-param-facts pnames ptypes)
+                                                    (xan-append-fast (car vlr) rfp)) nil))
+                                (lens (xan-append-fast (if pure-p (xan-append-fast (xan-t12-implicit-ret-ens ret-ty) (cdr vlr)) nil) rfr))
                                 (clv (xan-parse-clauses rest2
                                        (reverse (xan-append-fast lreqs ireqs))
                                        (reverse (xan-append-fast iens lens)) nil))
@@ -1617,7 +1662,7 @@
                                           (decs1 (xan-norm-let-list decs tmap norm-amap tp-set ep-set (str nm) nil))
                                           (body1 (xan-norm-let-list body tmap norm-amap tp-set ep-set (str nm) nil)))
                                (cons t (vec nm pnames ptypes ret-ty (at cinfo 0) (at cinfo 2)
-                                            reqs1 ens1 decs1 body1 tps eps has-rest))))))))))))))))))
+                                            reqs1 ens1 decs1 body1 tps eps has-rest)))))))))))))))))))
 
 ;; Collect all declarations: structs, datas, defuns, laws
 ;; Returns (cons t (vec smap snames dmap vmap defuns dmap-fns laws effects allowed))

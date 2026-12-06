@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_peep_nop_p/1, xa_be_a64_peep_al_get/2, xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/3, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_local_lbl_p/1, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl_tail/1, xa_be_a64_peep_first_nonlbl/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_build_jmp_map/3, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps_ex/4, xa_be_a64_peep_rewrite_jmps/3, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_bump_ref/2, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_label_info/4, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add/2, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_fold_shift_alu/2, xa_be_a64_peep_al_has_ext_p/2, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop/2, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst/2, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2]).
+-export([xa_be_a64_peep_nop_p/1, xa_be_a64_peep_al_get/2, xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/3, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_local_lbl_p/1, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl_tail/1, xa_be_a64_peep_first_nonlbl/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_build_jmp_map/3, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps_ex/4, xa_be_a64_peep_rewrite_jmps/3, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_bump_ref/2, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_label_info/4, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add/2, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_sh_cmp_op/2, xa_be_a64_peep_fold_shift_alu_ex/3, xa_be_a64_peep_fold_shift_alu/2, xa_be_a64_peep_al_has_ext_p/2, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop/2, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst/2, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2]).
 
 %% Peephole pass on lowered AArch64 IR list (tail-recursive, O(n)):
 %% Prunes redundant mov-rr/add-i/sub-i/b->lbl, inverts branch-over-branch, folds cmp-i 0 + bcond -> cbz/cbnz,
@@ -1069,8 +1069,9 @@ xa_be_a64_peep_not_reads_gpr_p(Ins, D) ->
         _ -> nil
     end.
 
-%% Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching tailcall/bl/ret).
+%% Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or caller-saved temp x12..x17 reaching bl/ret/tail-b).
 xa_be_a64_peep_gpr_dead_in_p(Xs, D, Fuel) ->
+    TmpP = ((D >= 12) andalso (D =< 17)),
     case (Xs =:= nil orelse Xs =:= []) of
         true -> ((D =:= 16) orelse (D =:= 17));
         false -> case (Fuel =< 0) of
@@ -1079,7 +1080,7 @@ xa_be_a64_peep_gpr_dead_in_p(Xs, D, Fuel) ->
             Op = al_car(Ins),
             case al_truthy(xa_be_a64_peep_kills_gpr_p(Ins, D)) of
                 true -> true;
-                false -> case (((D =:= 16) orelse (D =:= 17)) andalso
+                false -> case (al_truthy(TmpP) andalso
                     ((Op =:= bl) orelse
                         (Op =:= ret) orelse
                         ((Op =:= b) andalso (not al_truthy(xa_be_a64_peep_local_lbl_p(al_nth(1, Ins))))))) of
@@ -1246,8 +1247,25 @@ xa_be_a64_peep_sh_op(Op1, Sk) ->
         _ -> nil
     end.
 
-%% Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction.
-xa_be_a64_peep_fold_shift_alu(Ins, Ins1) ->
+%% Map unshifted 2-reg compare/test op + shift kind (`lsl`/`lsr`/`asr`) to shifted-register mnemonic.
+xa_be_a64_peep_sh_cmp_op(Op1, Sk) ->
+    case Op1 of
+        'cmp-r' -> case Sk of
+            lsl -> 'cmp-r-lsl';
+            lsr -> 'cmp-r-lsr';
+            _ -> 'cmp-r-asr'
+        end;
+        'tst-r' -> case Sk of
+            lsl -> 'tst-r-lsl';
+            lsr -> 'tst-r-lsr';
+            _ -> 'tst-r-asr'
+        end;
+        _ -> nil
+    end.
+
+%% Fold constant shift (`ubfm`/`sbfm`) + 3-reg ALU/logical or `cmp-r`/`tst-r` into one shifted-register instruction
+%% when the shifted temp `d` is overwritten by `ins1` or proven dead in `rest`, respecting SP/XZR operand rules.
+xa_be_a64_peep_fold_shift_alu_ex(Ins, Ins1, Rest) ->
     Op0 = al_car(Ins),
     D = al_nth(1, Ins),
     Rn = al_nth(2, Ins),
@@ -1267,25 +1285,50 @@ xa_be_a64_peep_fold_shift_alu(Ins, Ins1) ->
     case ((ShInfo =:= nil orelse ShInfo =:= []) orelse
         (not (D < 31)) orelse
         (D =:= 29) orelse
-        (not (Rn < 31)) orelse
-        (not (al_nth(1, Ins1) =:= D))) of
+        (not (Rn < 31))) of
         true -> nil;
         false ->
             Mop = xa_be_a64_peep_sh_op(Op1, al_car(ShInfo)),
-            case (Mop =:= nil orelse Mop =:= []) of
-                true -> nil;
-                false ->
+            case (not (Mop =:= nil orelse Mop =:= [])) of
+                true ->
+                    Xd = al_nth(1, Ins1),
                     A = al_nth(2, Ins1),
                     B = al_nth(3, Ins1),
-                    case ((B =:= D) andalso (not (A =:= D)) andalso (A < 31)) of
-                        true -> [Mop, D, A, Rn, al_cdr(ShInfo)];
-                        false -> case ((not (Op1 =:= 'sub-r')) andalso (A =:= D) andalso (not (B =:= D)) andalso (B < 31)) of
-                            true -> [Mop, D, B, Rn, al_cdr(ShInfo)];
-                            false -> nil
-                        end
+                    case ((Xd < 31) andalso
+                        (not (Xd =:= 29)) andalso
+                        ((Xd =:= D) orelse al_truthy(xa_be_a64_peep_gpr_dead_in_p(Rest, D, 16)))) of
+                        true ->
+                            case ((B =:= D) andalso (not (A =:= D)) andalso (A < 31)) of
+                                true -> [Mop, Xd, A, Rn, al_cdr(ShInfo)];
+                                false -> case ((not (Op1 =:= 'sub-r')) andalso (A =:= D) andalso (not (B =:= D)) andalso (B < 31)) of
+                                    true -> [Mop, Xd, B, Rn, al_cdr(ShInfo)];
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false ->
+                    Cop = xa_be_a64_peep_sh_cmp_op(Op1, al_car(ShInfo)),
+                    case ((not (Cop =:= nil orelse Cop =:= [])) andalso
+                        al_truthy(xa_be_a64_peep_gpr_dead_in_p(Rest, D, 16))) of
+                        true ->
+                            A_1 = al_nth(1, Ins1),
+                            B_1 = al_nth(2, Ins1),
+                            case ((B_1 =:= D) andalso (not (A_1 =:= D)) andalso (A_1 < 31)) of
+                                true -> [Cop, A_1, Rn, al_cdr(ShInfo)];
+                                false -> case ((Op1 =:= 'tst-r') andalso (A_1 =:= D) andalso (not (B_1 =:= D)) andalso (B_1 < 31)) of
+                                    true -> [Cop, B_1, Rn, al_cdr(ShInfo)];
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
                     end
             end
     end.
+
+%% Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction.
+xa_be_a64_peep_fold_shift_alu(Ins, Ins1) ->
+    xa_be_a64_peep_fold_shift_alu_ex(Ins, Ins1, nil).
 
 %% Read-only presence check for register `r` in extension-knowledge alist.
 xa_be_a64_peep_al_has_ext_p(R, Al) ->
@@ -2123,14 +2166,15 @@ xa_be_a64_peep_fpd_step(Ins, Fpd, Env, Ssm) ->
         );
         AlCase_5 when AlCase_5 =:= movz; AlCase_5 =:= movn; AlCase_5 =:= 'adr-lbl'; AlCase_5 =:= 'adr-lbl-add'; AlCase_5 =:= cset; AlCase_5 =:= 'mrs-cntvct'; AlCase_5 =:= 'mrs-tpidr'; AlCase_5 =:= 'mrs-ctr-el0'; AlCase_5 =:= 'stlxr-x'; AlCase_5 =:= 'stlxr-w'; AlCase_5 =:= 'stlxr-h'; AlCase_5 =:= 'stlxr-b' -> xa_be_a64_peep_fpd_set(al_nth(1, Ins), nil, Fpd);
         'adr-str-x' -> xa_be_a64_peep_fpd_set(al_nth(2, Ins), nil, Fpd);
-        AlCase_6 when AlCase_6 =:= 'ldr-x'; AlCase_6 =:= 'ldur-x'; AlCase_6 =:= 'ldr-w'; AlCase_6 =:= 'ldur-w'; AlCase_6 =:= 'ldrsw-x'; AlCase_6 =:= 'ldursw-x'; AlCase_6 =:= 'ldr-h'; AlCase_6 =:= 'ldur-h'; AlCase_6 =:= 'ldrsh-x'; AlCase_6 =:= 'ldursh-x'; AlCase_6 =:= 'ldr-b'; AlCase_6 =:= 'ldur-b'; AlCase_6 =:= 'ldrsb-x'; AlCase_6 =:= 'ldursb-x'; AlCase_6 =:= 'ldar-x'; AlCase_6 =:= 'ldar-w'; AlCase_6 =:= 'ldar-h'; AlCase_6 =:= 'ldar-b'; AlCase_6 =:= 'ldaxr-x'; AlCase_6 =:= 'ldaxr-w'; AlCase_6 =:= 'ldaxr-h'; AlCase_6 =:= 'ldaxr-b'; AlCase_6 =:= 'ldr-rx'; AlCase_6 =:= 'ldr-rw'; AlCase_6 =:= 'ldrsw-rx'; AlCase_6 =:= 'ldr-rh'; AlCase_6 =:= 'ldrsh-rx'; AlCase_6 =:= 'ldr-rb'; AlCase_6 =:= 'ldrsb-rx'; AlCase_6 =:= 'adr-ldr-x'; AlCase_6 =:= 'fmov-xd'; AlCase_6 =:= 'fmov-xs'; AlCase_6 =:= 'fcvtzs-xd'; AlCase_6 =:= 'v-umov-b'; AlCase_6 =:= 'v-umov-h'; AlCase_6 =:= 'v-umov-s'; AlCase_6 =:= 'v-umov-d'; AlCase_6 =:= 'v-smov-b'; AlCase_6 =:= 'v-smov-h'; AlCase_6 =:= 'v-smov-s' -> xa_be_a64_peep_fpd_set(al_nth(1, Ins), Esc, Fpd);
-        AlCase_7 when AlCase_7 =:= 'ldp-off'; AlCase_7 =:= 'ldp-post' -> xa_be_a64_peep_fpd_set(al_nth(2, Ins), Esc, xa_be_a64_peep_fpd_set(al_nth(1, Ins), Esc, Fpd));
-        AlCase_8 when AlCase_8 =:= bl; AlCase_8 =:= blr -> case al_truthy(Esc) of
+        AlCase_6 when AlCase_6 =:= 'ldr-x'; AlCase_6 =:= 'ldur-x'; AlCase_6 =:= 'ldr-w'; AlCase_6 =:= 'ldur-w'; AlCase_6 =:= 'ldrsw-x'; AlCase_6 =:= 'ldursw-x'; AlCase_6 =:= 'ldr-h'; AlCase_6 =:= 'ldur-h'; AlCase_6 =:= 'ldrsh-x'; AlCase_6 =:= 'ldursh-x'; AlCase_6 =:= 'ldr-b'; AlCase_6 =:= 'ldur-b'; AlCase_6 =:= 'ldrsb-x'; AlCase_6 =:= 'ldursb-x'; AlCase_6 =:= 'ldar-x'; AlCase_6 =:= 'ldar-w'; AlCase_6 =:= 'ldar-h'; AlCase_6 =:= 'ldar-b'; AlCase_6 =:= 'ldaxr-x'; AlCase_6 =:= 'ldaxr-w'; AlCase_6 =:= 'ldaxr-h'; AlCase_6 =:= 'ldaxr-b'; AlCase_6 =:= 'casal-x'; AlCase_6 =:= 'casal-w'; AlCase_6 =:= 'casal-h'; AlCase_6 =:= 'casal-b'; AlCase_6 =:= 'ldr-rx'; AlCase_6 =:= 'ldr-rw'; AlCase_6 =:= 'ldrsw-rx'; AlCase_6 =:= 'ldr-rh'; AlCase_6 =:= 'ldrsh-rx'; AlCase_6 =:= 'ldr-rb'; AlCase_6 =:= 'ldrsb-rx'; AlCase_6 =:= 'adr-ldr-x'; AlCase_6 =:= 'fmov-xd'; AlCase_6 =:= 'fmov-xs'; AlCase_6 =:= 'fcvtzs-xd'; AlCase_6 =:= 'v-umov-b'; AlCase_6 =:= 'v-umov-h'; AlCase_6 =:= 'v-umov-s'; AlCase_6 =:= 'v-umov-d'; AlCase_6 =:= 'v-smov-b'; AlCase_6 =:= 'v-smov-h'; AlCase_6 =:= 'v-smov-s' -> xa_be_a64_peep_fpd_set(al_nth(1, Ins), Esc, Fpd);
+        AlCase_7 when AlCase_7 =:= 'ldaddal-x'; AlCase_7 =:= 'ldaddal-w'; AlCase_7 =:= 'ldaddal-h'; AlCase_7 =:= 'ldaddal-b'; AlCase_7 =:= 'swpal-x'; AlCase_7 =:= 'swpal-w'; AlCase_7 =:= 'swpal-h'; AlCase_7 =:= 'swpal-b'; AlCase_7 =:= 'ldsetal-x'; AlCase_7 =:= 'ldsetal-w'; AlCase_7 =:= 'ldclral-x'; AlCase_7 =:= 'ldclral-w' -> xa_be_a64_peep_fpd_set(al_nth(2, Ins), Esc, Fpd);
+        AlCase_8 when AlCase_8 =:= 'ldp-off'; AlCase_8 =:= 'ldp-post' -> xa_be_a64_peep_fpd_set(al_nth(2, Ins), Esc, xa_be_a64_peep_fpd_set(al_nth(1, Ins), Esc, Fpd));
+        AlCase_9 when AlCase_9 =:= bl; AlCase_9 =:= blr -> case al_truthy(Esc) of
             true -> (Fpd bor 262143);
             false -> (Fpd bxor (Fpd band 262143))
         end;
         svc -> xa_be_a64_peep_fpd_set(0, Esc, Fpd);
-        AlCase_9 when AlCase_9 =:= 'str-x'; AlCase_9 =:= 'stur-x'; AlCase_9 =:= 'str-w'; AlCase_9 =:= 'stur-w'; AlCase_9 =:= 'str-h'; AlCase_9 =:= 'stur-h'; AlCase_9 =:= 'str-b'; AlCase_9 =:= 'stur-b'; AlCase_9 =:= 'str-d'; AlCase_9 =:= 'stur-d'; AlCase_9 =:= 'str-s'; AlCase_9 =:= 'stur-s'; AlCase_9 =:= 'str-q'; AlCase_9 =:= 'stur-q'; AlCase_9 =:= 'stlr-x'; AlCase_9 =:= 'stlr-w'; AlCase_9 =:= 'stlr-h'; AlCase_9 =:= 'stlr-b'; AlCase_9 =:= 'str-rx'; AlCase_9 =:= 'str-rw'; AlCase_9 =:= 'str-rh'; AlCase_9 =:= 'str-rb'; AlCase_9 =:= 'str-rd'; AlCase_9 =:= 'str-rs'; AlCase_9 =:= 'str-rq'; AlCase_9 =:= 'stp-off'; AlCase_9 =:= 'stp-pre'; AlCase_9 =:= 'stp-d-off'; AlCase_9 =:= 'stp-q-off'; AlCase_9 =:= bcond; AlCase_9 =:= 'bcond-far'; AlCase_9 =:= cbz; AlCase_9 =:= 'cbz-far'; AlCase_9 =:= cbnz; AlCase_9 =:= 'cbnz-far'; AlCase_9 =:= tbz; AlCase_9 =:= 'tbz-far'; AlCase_9 =:= tbnz; AlCase_9 =:= 'tbnz-far'; AlCase_9 =:= nop; AlCase_9 =:= 'dmb-ish'; AlCase_9 =:= 'dsb-ish'; AlCase_9 =:= isb; AlCase_9 =:= yield; AlCase_9 =:= clrex; AlCase_9 =:= 'dc-cvau'; AlCase_9 =:= 'ic-ivau'; AlCase_9 =:= 'msr-tpidr'; AlCase_9 =:= 'cmp-r'; AlCase_9 =:= 'cmp-r-lsl'; AlCase_9 =:= 'cmp-r-lsr'; AlCase_9 =:= 'cmp-r-asr'; AlCase_9 =:= 'cmp-r-asr63'; AlCase_9 =:= 'cmp-i'; AlCase_9 =:= 'cmp-i12'; AlCase_9 =:= 'cmn-i'; AlCase_9 =:= 'cmn-i12'; AlCase_9 =:= 'ccmp-i'; AlCase_9 =:= 'cmp-sp'; AlCase_9 =:= 'tst-r'; AlCase_9 =:= 'tst-r-lsl'; AlCase_9 =:= 'tst-r-lsr'; AlCase_9 =:= 'tst-r-asr'; AlCase_9 =:= 'tst-bm'; AlCase_9 =:= 'tst-bm0'; AlCase_9 =:= 'fadd-d'; AlCase_9 =:= 'fsub-d'; AlCase_9 =:= 'fmul-d'; AlCase_9 =:= 'fdiv-d'; AlCase_9 =:= 'fsqrt-d'; AlCase_9 =:= 'fmadd-d'; AlCase_9 =:= 'fcmp-d'; AlCase_9 =:= 'fmov-dd'; AlCase_9 =:= 'fmov-dx'; AlCase_9 =:= 'scvtf-dx'; AlCase_9 =:= 'fadd-s'; AlCase_9 =:= 'fsub-s'; AlCase_9 =:= 'fmul-s'; AlCase_9 =:= 'fdiv-s'; AlCase_9 =:= 'fsqrt-s'; AlCase_9 =:= 'fmadd-s'; AlCase_9 =:= 'fcmp-s'; AlCase_9 =:= 'fmov-ss'; AlCase_9 =:= 'fmov-sx'; AlCase_9 =:= 'fcvt-ds'; AlCase_9 =:= 'fcvt-sd'; AlCase_9 =:= 'ldr-d'; AlCase_9 =:= 'ldur-d'; AlCase_9 =:= 'ldr-s'; AlCase_9 =:= 'ldur-s'; AlCase_9 =:= 'ldr-q'; AlCase_9 =:= 'ldur-q'; AlCase_9 =:= 'ldr-rd'; AlCase_9 =:= 'ldr-rs'; AlCase_9 =:= 'ldr-rq'; AlCase_9 =:= 'ldp-d-off'; AlCase_9 =:= 'ldp-q-off'; AlCase_9 =:= 'cnt-8b'; AlCase_9 =:= 'addv-8b'; AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-orr'; AlCase_9 =:= 'v-mov'; AlCase_9 =:= 'v-fcvtl'; AlCase_9 =:= 'v-fcvtl2'; AlCase_9 =:= 'v-sxtl'; AlCase_9 =:= 'v-ushr'; AlCase_9 =:= 'v-usra'; AlCase_9 =:= 'v-addv'; AlCase_9 =:= 'v-sminv'; AlCase_9 =:= 'v-smaxv'; AlCase_9 =:= 'v-addp-d'; AlCase_9 =:= 'v-faddp-d'; AlCase_9 =:= 'v-dup-gpr'; AlCase_9 =:= 'v-dup-elt'; AlCase_9 =:= 'v-dup-s'; AlCase_9 =:= 'v-dup-d'; AlCase_9 =:= 'v-movi0'; AlCase_9 =:= align8; AlCase_9 =:= align16; AlCase_9 =:= zeros; AlCase_9 =:= bytes; AlCase_9 =:= u64; AlCase_9 =:= 'u64-lbl'; AlCase_9 =:= addr -> Fpd;
+        AlCase_10 when AlCase_10 =:= 'str-x'; AlCase_10 =:= 'stur-x'; AlCase_10 =:= 'str-w'; AlCase_10 =:= 'stur-w'; AlCase_10 =:= 'str-h'; AlCase_10 =:= 'stur-h'; AlCase_10 =:= 'str-b'; AlCase_10 =:= 'stur-b'; AlCase_10 =:= 'str-d'; AlCase_10 =:= 'stur-d'; AlCase_10 =:= 'str-s'; AlCase_10 =:= 'stur-s'; AlCase_10 =:= 'str-q'; AlCase_10 =:= 'stur-q'; AlCase_10 =:= 'stlr-x'; AlCase_10 =:= 'stlr-w'; AlCase_10 =:= 'stlr-h'; AlCase_10 =:= 'stlr-b'; AlCase_10 =:= 'str-rx'; AlCase_10 =:= 'str-rw'; AlCase_10 =:= 'str-rh'; AlCase_10 =:= 'str-rb'; AlCase_10 =:= 'str-rd'; AlCase_10 =:= 'str-rs'; AlCase_10 =:= 'str-rq'; AlCase_10 =:= 'stp-off'; AlCase_10 =:= 'stp-pre'; AlCase_10 =:= 'stp-d-off'; AlCase_10 =:= 'stp-q-off'; AlCase_10 =:= bcond; AlCase_10 =:= 'bcond-far'; AlCase_10 =:= cbz; AlCase_10 =:= 'cbz-far'; AlCase_10 =:= cbnz; AlCase_10 =:= 'cbnz-far'; AlCase_10 =:= tbz; AlCase_10 =:= 'tbz-far'; AlCase_10 =:= tbnz; AlCase_10 =:= 'tbnz-far'; AlCase_10 =:= nop; AlCase_10 =:= 'dmb-ish'; AlCase_10 =:= 'dsb-ish'; AlCase_10 =:= isb; AlCase_10 =:= yield; AlCase_10 =:= clrex; AlCase_10 =:= 'dc-cvau'; AlCase_10 =:= 'ic-ivau'; AlCase_10 =:= 'msr-tpidr'; AlCase_10 =:= 'cmp-r'; AlCase_10 =:= 'cmp-r-lsl'; AlCase_10 =:= 'cmp-r-lsr'; AlCase_10 =:= 'cmp-r-asr'; AlCase_10 =:= 'cmp-r-asr63'; AlCase_10 =:= 'cmp-i'; AlCase_10 =:= 'cmp-i12'; AlCase_10 =:= 'cmn-i'; AlCase_10 =:= 'cmn-i12'; AlCase_10 =:= 'ccmp-i'; AlCase_10 =:= 'cmp-sp'; AlCase_10 =:= 'tst-r'; AlCase_10 =:= 'tst-r-lsl'; AlCase_10 =:= 'tst-r-lsr'; AlCase_10 =:= 'tst-r-asr'; AlCase_10 =:= 'tst-bm'; AlCase_10 =:= 'tst-bm0'; AlCase_10 =:= 'fadd-d'; AlCase_10 =:= 'fsub-d'; AlCase_10 =:= 'fmul-d'; AlCase_10 =:= 'fdiv-d'; AlCase_10 =:= 'fsqrt-d'; AlCase_10 =:= 'fmadd-d'; AlCase_10 =:= 'fmsub-d'; AlCase_10 =:= 'fcmp-d'; AlCase_10 =:= 'fmov-dd'; AlCase_10 =:= 'fmov-dx'; AlCase_10 =:= 'scvtf-dx'; AlCase_10 =:= 'fadd-s'; AlCase_10 =:= 'fsub-s'; AlCase_10 =:= 'fmul-s'; AlCase_10 =:= 'fdiv-s'; AlCase_10 =:= 'fsqrt-s'; AlCase_10 =:= 'fmadd-s'; AlCase_10 =:= 'fmsub-s'; AlCase_10 =:= 'fcmp-s'; AlCase_10 =:= 'fmov-ss'; AlCase_10 =:= 'fmov-sx'; AlCase_10 =:= 'fcvt-ds'; AlCase_10 =:= 'fcvt-sd'; AlCase_10 =:= 'ldr-d'; AlCase_10 =:= 'ldur-d'; AlCase_10 =:= 'ldr-s'; AlCase_10 =:= 'ldur-s'; AlCase_10 =:= 'ldr-q'; AlCase_10 =:= 'ldur-q'; AlCase_10 =:= 'ldr-rd'; AlCase_10 =:= 'ldr-rs'; AlCase_10 =:= 'ldr-rq'; AlCase_10 =:= 'ldp-d-off'; AlCase_10 =:= 'ldp-q-off'; AlCase_10 =:= 'cnt-8b'; AlCase_10 =:= 'addv-8b'; AlCase_10 =:= 'v-add'; AlCase_10 =:= 'v-mul'; AlCase_10 =:= 'v-mla'; AlCase_10 =:= 'v-cmeq'; AlCase_10 =:= 'v-fadd'; AlCase_10 =:= 'v-fmul'; AlCase_10 =:= 'v-fmla'; AlCase_10 =:= 'v-fcmeq'; AlCase_10 =:= 'v-orr'; AlCase_10 =:= 'v-mov'; AlCase_10 =:= 'v-fcvtl'; AlCase_10 =:= 'v-fcvtl2'; AlCase_10 =:= 'v-sxtl'; AlCase_10 =:= 'v-ushr'; AlCase_10 =:= 'v-usra'; AlCase_10 =:= 'v-addv'; AlCase_10 =:= 'v-sminv'; AlCase_10 =:= 'v-smaxv'; AlCase_10 =:= 'v-addp-d'; AlCase_10 =:= 'v-faddp-d'; AlCase_10 =:= 'v-dup-gpr'; AlCase_10 =:= 'v-dup-elt'; AlCase_10 =:= 'v-dup-s'; AlCase_10 =:= 'v-dup-d'; AlCase_10 =:= 'v-movi0'; AlCase_10 =:= align8; AlCase_10 =:= align16; AlCase_10 =:= zeros; AlCase_10 =:= bytes; AlCase_10 =:= u64; AlCase_10 =:= 'u64-lbl'; AlCase_10 =:= addr -> Fpd;
         _ -> 536870911
     end.
 
@@ -2139,7 +2183,7 @@ xa_be_a64_peep_fpd_store_hit_p(Ins, Fpd) ->
     case al_car(Ins) of
         AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> (not ((Fpd band xa_be_a64_peep_gbit(al_nth(2, Ins))) =:= 0));
         AlCase_2 when AlCase_2 =:= 'str-rx'; AlCase_2 =:= 'str-rw'; AlCase_2 =:= 'str-rh'; AlCase_2 =:= 'str-rb'; AlCase_2 =:= 'str-rd'; AlCase_2 =:= 'str-rs'; AlCase_2 =:= 'str-rq' -> (not ((Fpd band (xa_be_a64_peep_gbit(al_nth(2, Ins)) bor xa_be_a64_peep_gbit(al_nth(3, Ins)))) =:= 0));
-        AlCase_3 when AlCase_3 =:= 'stp-off'; AlCase_3 =:= 'stp-pre'; AlCase_3 =:= 'stp-d-off'; AlCase_3 =:= 'stp-q-off'; AlCase_3 =:= 'stlxr-x'; AlCase_3 =:= 'stlxr-w'; AlCase_3 =:= 'stlxr-h'; AlCase_3 =:= 'stlxr-b' -> (not ((Fpd band xa_be_a64_peep_gbit(al_nth(3, Ins))) =:= 0));
+        AlCase_3 when AlCase_3 =:= 'stp-off'; AlCase_3 =:= 'stp-pre'; AlCase_3 =:= 'stp-d-off'; AlCase_3 =:= 'stp-q-off'; AlCase_3 =:= 'stlxr-x'; AlCase_3 =:= 'stlxr-w'; AlCase_3 =:= 'stlxr-h'; AlCase_3 =:= 'stlxr-b'; AlCase_3 =:= 'casal-x'; AlCase_3 =:= 'casal-w'; AlCase_3 =:= 'casal-h'; AlCase_3 =:= 'casal-b'; AlCase_3 =:= 'ldaddal-x'; AlCase_3 =:= 'ldaddal-w'; AlCase_3 =:= 'ldaddal-h'; AlCase_3 =:= 'ldaddal-b'; AlCase_3 =:= 'swpal-x'; AlCase_3 =:= 'swpal-w'; AlCase_3 =:= 'swpal-h'; AlCase_3 =:= 'swpal-b'; AlCase_3 =:= 'ldsetal-x'; AlCase_3 =:= 'ldsetal-w'; AlCase_3 =:= 'ldclral-x'; AlCase_3 =:= 'ldclral-w' -> (not ((Fpd band xa_be_a64_peep_gbit(al_nth(3, Ins))) =:= 0));
         _ -> nil
     end.
 
@@ -2159,8 +2203,9 @@ xa_be_a64_peep_fpd_esc_data_p(R, B, Fpd) ->
 xa_be_a64_peep_fpd_escape_p(Ins, Fpd) ->
     case al_car(Ins) of
         AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb' -> xa_be_a64_peep_fpd_esc_data_p(al_nth(1, Ins), al_nth(2, Ins), Fpd);
-        AlCase_2 when AlCase_2 =:= 'stlxr-x'; AlCase_2 =:= 'stlxr-w'; AlCase_2 =:= 'stlxr-h'; AlCase_2 =:= 'stlxr-b' -> xa_be_a64_peep_fpd_esc_data_p(al_nth(2, Ins), al_nth(3, Ins), Fpd);
-        AlCase_3 when AlCase_3 =:= 'stp-off'; AlCase_3 =:= 'stp-pre' -> case (not ((al_nth(1, Ins) =:= 29) andalso (al_nth(2, Ins) =:= 30) andalso (al_nth(3, Ins) =:= 31))) of
+        AlCase_2 when AlCase_2 =:= 'stlxr-x'; AlCase_2 =:= 'stlxr-w'; AlCase_2 =:= 'stlxr-h'; AlCase_2 =:= 'stlxr-b'; AlCase_2 =:= 'casal-x'; AlCase_2 =:= 'casal-w'; AlCase_2 =:= 'casal-h'; AlCase_2 =:= 'casal-b' -> xa_be_a64_peep_fpd_esc_data_p(al_nth(2, Ins), al_nth(3, Ins), Fpd);
+        AlCase_3 when AlCase_3 =:= 'ldaddal-x'; AlCase_3 =:= 'ldaddal-w'; AlCase_3 =:= 'ldaddal-h'; AlCase_3 =:= 'ldaddal-b'; AlCase_3 =:= 'swpal-x'; AlCase_3 =:= 'swpal-w'; AlCase_3 =:= 'swpal-h'; AlCase_3 =:= 'swpal-b'; AlCase_3 =:= 'ldsetal-x'; AlCase_3 =:= 'ldsetal-w'; AlCase_3 =:= 'ldclral-x'; AlCase_3 =:= 'ldclral-w' -> xa_be_a64_peep_fpd_esc_data_p(al_nth(1, Ins), al_nth(3, Ins), Fpd);
+        AlCase_4 when AlCase_4 =:= 'stp-off'; AlCase_4 =:= 'stp-pre' -> case (not ((al_nth(1, Ins) =:= 29) andalso (al_nth(2, Ins) =:= 30) andalso (al_nth(3, Ins) =:= 31))) of
             true ->
                 case xa_be_a64_peep_fpd_esc_data_p(al_nth(1, Ins), al_nth(3, Ins), Fpd) of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2169,8 +2214,8 @@ xa_be_a64_peep_fpd_escape_p(Ins, Fpd) ->
                 end;
             false -> nil
         end;
-        AlCase_4 when AlCase_4 =:= 'adr-str-x'; AlCase_4 =:= 'msr-tpidr' -> xa_be_a64_peep_fpd_src_p(al_nth(1, Ins), Fpd);
-        AlCase_5 when AlCase_5 =:= 'fmov-dx'; AlCase_5 =:= 'fmov-sx'; AlCase_5 =:= 'scvtf-dx' -> xa_be_a64_peep_fpd_src_p(al_nth(2, Ins), Fpd);
+        AlCase_5 when AlCase_5 =:= 'adr-str-x'; AlCase_5 =:= 'msr-tpidr' -> xa_be_a64_peep_fpd_src_p(al_nth(1, Ins), Fpd);
+        AlCase_6 when AlCase_6 =:= 'fmov-dx'; AlCase_6 =:= 'fmov-sx'; AlCase_6 =:= 'scvtf-dx' -> xa_be_a64_peep_fpd_src_p(al_nth(2, Ins), Fpd);
         'v-dup-gpr' -> xa_be_a64_peep_fpd_src_p(al_nth(3, Ins), Fpd);
         _ -> nil
     end.
@@ -2268,7 +2313,7 @@ xa_be_a64_peep_fpd_may_derive_p(Xs, Ssm) ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
             case Op of
-                AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= br; AlCase_1 =:= ret; AlCase_1 =:= brk; AlCase_1 =:= movz; AlCase_1 =:= movn; AlCase_1 =:= movk; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= cset; AlCase_1 =:= 'mrs-cntvct'; AlCase_1 =:= 'mrs-tpidr'; AlCase_1 =:= 'mrs-ctr-el0'; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldar-w'; AlCase_1 =:= 'ldar-h'; AlCase_1 =:= 'ldar-b'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldaxr-w'; AlCase_1 =:= 'ldaxr-h'; AlCase_1 =:= 'ldaxr-b'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-xs'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'v-umov-b'; AlCase_1 =:= 'v-umov-h'; AlCase_1 =:= 'v-umov-s'; AlCase_1 =:= 'v-umov-d'; AlCase_1 =:= 'v-smov-b'; AlCase_1 =:= 'v-smov-h'; AlCase_1 =:= 'v-smov-s'; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-post'; AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= svc; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stp-d-off'; AlCase_1 =:= 'stp-q-off'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= nop; AlCase_1 =:= 'dmb-ish'; AlCase_1 =:= 'dsb-ish'; AlCase_1 =:= isb; AlCase_1 =:= yield; AlCase_1 =:= clrex; AlCase_1 =:= 'dc-cvau'; AlCase_1 =:= 'ic-ivau'; AlCase_1 =:= 'cmp-r'; AlCase_1 =:= 'cmp-r-lsl'; AlCase_1 =:= 'cmp-r-lsr'; AlCase_1 =:= 'cmp-r-asr'; AlCase_1 =:= 'cmp-r-asr63'; AlCase_1 =:= 'cmp-i'; AlCase_1 =:= 'cmp-i12'; AlCase_1 =:= 'cmn-i'; AlCase_1 =:= 'cmn-i12'; AlCase_1 =:= 'ccmp-i'; AlCase_1 =:= 'cmp-sp'; AlCase_1 =:= 'tst-r'; AlCase_1 =:= 'tst-r-lsl'; AlCase_1 =:= 'tst-r-lsr'; AlCase_1 =:= 'tst-r-asr'; AlCase_1 =:= 'tst-bm'; AlCase_1 =:= 'tst-bm0'; AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq'; AlCase_1 =:= 'ldp-d-off'; AlCase_1 =:= 'ldp-q-off'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-mla'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-ushr'; AlCase_1 =:= 'v-usra'; AlCase_1 =:= 'v-addv'; AlCase_1 =:= 'v-sminv'; AlCase_1 =:= 'v-smaxv'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-faddp-d'; AlCase_1 =:= 'v-dup-elt'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'v-movi0'; AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= zeros; AlCase_1 =:= bytes; AlCase_1 =:= u64; AlCase_1 =:= 'u64-lbl'; AlCase_1 =:= addr -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm);
+                AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= br; AlCase_1 =:= ret; AlCase_1 =:= brk; AlCase_1 =:= movz; AlCase_1 =:= movn; AlCase_1 =:= movk; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= cset; AlCase_1 =:= 'mrs-cntvct'; AlCase_1 =:= 'mrs-tpidr'; AlCase_1 =:= 'mrs-ctr-el0'; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldar-w'; AlCase_1 =:= 'ldar-h'; AlCase_1 =:= 'ldar-b'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldaxr-w'; AlCase_1 =:= 'ldaxr-h'; AlCase_1 =:= 'ldaxr-b'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-xs'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'v-umov-b'; AlCase_1 =:= 'v-umov-h'; AlCase_1 =:= 'v-umov-s'; AlCase_1 =:= 'v-umov-d'; AlCase_1 =:= 'v-smov-b'; AlCase_1 =:= 'v-smov-h'; AlCase_1 =:= 'v-smov-s'; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-post'; AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= svc; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stp-d-off'; AlCase_1 =:= 'stp-q-off'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= nop; AlCase_1 =:= 'dmb-ish'; AlCase_1 =:= 'dsb-ish'; AlCase_1 =:= isb; AlCase_1 =:= yield; AlCase_1 =:= clrex; AlCase_1 =:= 'dc-cvau'; AlCase_1 =:= 'ic-ivau'; AlCase_1 =:= 'cmp-r'; AlCase_1 =:= 'cmp-r-lsl'; AlCase_1 =:= 'cmp-r-lsr'; AlCase_1 =:= 'cmp-r-asr'; AlCase_1 =:= 'cmp-r-asr63'; AlCase_1 =:= 'cmp-i'; AlCase_1 =:= 'cmp-i12'; AlCase_1 =:= 'cmn-i'; AlCase_1 =:= 'cmn-i12'; AlCase_1 =:= 'ccmp-i'; AlCase_1 =:= 'cmp-sp'; AlCase_1 =:= 'tst-r'; AlCase_1 =:= 'tst-r-lsl'; AlCase_1 =:= 'tst-r-lsr'; AlCase_1 =:= 'tst-r-asr'; AlCase_1 =:= 'tst-bm'; AlCase_1 =:= 'tst-bm0'; AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq'; AlCase_1 =:= 'ldp-d-off'; AlCase_1 =:= 'ldp-q-off'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-mla'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-ushr'; AlCase_1 =:= 'v-usra'; AlCase_1 =:= 'v-addv'; AlCase_1 =:= 'v-sminv'; AlCase_1 =:= 'v-smaxv'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-faddp-d'; AlCase_1 =:= 'v-dup-elt'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'v-movi0'; AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= zeros; AlCase_1 =:= bytes; AlCase_1 =:= u64; AlCase_1 =:= 'u64-lbl'; AlCase_1 =:= addr -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm);
                 AlCase_2 when AlCase_2 =:= 'mov-rr'; AlCase_2 =:= 'mvn-r'; AlCase_2 =:= 'neg-r'; AlCase_2 =:= clz; AlCase_2 =:= rbit; AlCase_2 =:= rev; AlCase_2 =:= rev32; AlCase_2 =:= 'ror-i32'; AlCase_2 =:= 'add-i'; AlCase_2 =:= 'sub-i'; AlCase_2 =:= 'add-i12'; AlCase_2 =:= 'sub-i12'; AlCase_2 =:= 'adds-i'; AlCase_2 =:= 'subs-i'; AlCase_2 =:= 'adds-i12'; AlCase_2 =:= 'subs-i12'; AlCase_2 =:= 'and-bm'; AlCase_2 =:= 'and-bm0'; AlCase_2 =:= 'orr-bm'; AlCase_2 =:= 'orr-bm0'; AlCase_2 =:= 'eor-bm'; AlCase_2 =:= 'eor-bm0'; AlCase_2 =:= ubfm; AlCase_2 =:= sbfm -> case ((al_nth(2, Ins) =:= 29) andalso
                     (al_car(al_cdr(Ins)) < 29) andalso
                     al_truthy(xa_be_a64_peep_fpd_alu1_p(Ins, Op, 0, Ssm))) of
@@ -2288,21 +2333,25 @@ xa_be_a64_peep_fpd_may_derive_p(Xs, Ssm) ->
                     true -> true;
                     false -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm)
                 end;
-                AlCase_6 when AlCase_6 =:= 'stlxr-x'; AlCase_6 =:= 'stlxr-w'; AlCase_6 =:= 'stlxr-h'; AlCase_6 =:= 'stlxr-b' -> case ((al_nth(2, Ins) =:= 29) andalso ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) of
+                AlCase_6 when AlCase_6 =:= 'stlxr-x'; AlCase_6 =:= 'stlxr-w'; AlCase_6 =:= 'stlxr-h'; AlCase_6 =:= 'stlxr-b'; AlCase_6 =:= 'casal-x'; AlCase_6 =:= 'casal-w'; AlCase_6 =:= 'casal-h'; AlCase_6 =:= 'casal-b' -> case ((al_nth(2, Ins) =:= 29) andalso ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) of
                     true -> true;
                     false -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm)
                 end;
-                AlCase_7 when AlCase_7 =:= 'stp-off'; AlCase_7 =:= 'stp-pre' -> case ((not ((al_car(al_cdr(Ins)) =:= 29) andalso (al_nth(2, Ins) =:= 30) andalso (al_nth(3, Ins) =:= 31))) andalso
+                AlCase_7 when AlCase_7 =:= 'ldaddal-x'; AlCase_7 =:= 'ldaddal-w'; AlCase_7 =:= 'ldaddal-h'; AlCase_7 =:= 'ldaddal-b'; AlCase_7 =:= 'swpal-x'; AlCase_7 =:= 'swpal-w'; AlCase_7 =:= 'swpal-h'; AlCase_7 =:= 'swpal-b'; AlCase_7 =:= 'ldsetal-x'; AlCase_7 =:= 'ldsetal-w'; AlCase_7 =:= 'ldclral-x'; AlCase_7 =:= 'ldclral-w' -> case ((al_nth(1, Ins) =:= 29) andalso ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) of
+                    true -> true;
+                    false -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm)
+                end;
+                AlCase_8 when AlCase_8 =:= 'stp-off'; AlCase_8 =:= 'stp-pre' -> case ((not ((al_car(al_cdr(Ins)) =:= 29) andalso (al_nth(2, Ins) =:= 30) andalso (al_nth(3, Ins) =:= 31))) andalso
                     ((al_car(al_cdr(Ins)) =:= 29) orelse (al_nth(2, Ins) =:= 29)) andalso
                     ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) of
                     true -> true;
                     false -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm)
                 end;
-                AlCase_8 when AlCase_8 =:= 'adr-str-x'; AlCase_8 =:= 'msr-tpidr' -> case (al_car(al_cdr(Ins)) =:= 29) of
+                AlCase_9 when AlCase_9 =:= 'adr-str-x'; AlCase_9 =:= 'msr-tpidr' -> case (al_car(al_cdr(Ins)) =:= 29) of
                     true -> true;
                     false -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm)
                 end;
-                AlCase_9 when AlCase_9 =:= 'fmov-dx'; AlCase_9 =:= 'fmov-sx'; AlCase_9 =:= 'scvtf-dx' -> case (al_nth(2, Ins) =:= 29) of
+                AlCase_10 when AlCase_10 =:= 'fmov-dx'; AlCase_10 =:= 'fmov-sx'; AlCase_10 =:= 'scvtf-dx' -> case (al_nth(2, Ins) =:= 29) of
                     true -> true;
                     false -> xa_be_a64_peep_fpd_may_derive_p(al_cdr(Xs), Ssm)
                 end;

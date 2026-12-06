@@ -86,7 +86,10 @@ pub fn xa_air_opt_gvn_nonbarrier_fast_p(op: Val) -> Val {
                         (op == "l.fsub") ||
                         (
                             (op == "l.fmul") ||
-                            ((op == "l.fdiv") || ((op == "l.fsqrt") || ((op == "l.fma") || (op == "l.fcmp"))))
+                            (
+                                (op == "l.fdiv") ||
+                                ((op == "l.fsqrt") || ((op == "l.fma") || ((op == "l.fmsub") || (op == "l.fcmp"))))
+                            )
                         )
                     )
                 )

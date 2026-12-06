@@ -592,6 +592,10 @@
   (let ((ty (xar-canon-or-nil-ty ty0))
         (eff-tp (xar-eff-tpset tpset stbl)))
     (cond
+      ((xar-t12-sym-lit-p ty)
+       (xar-t12-sym-union-erl (list (xar-t12-sym-lit-name ty)) (xar-erl-env-kw env) nil))
+      ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
+       (xar-erl-render-type (xar-t12-refine-base ty) env stbl tpset))
       ((symbolp ty)
        (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
          (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
@@ -661,9 +665,12 @@
                 (xar-erl-render-type (car args) env stbl eff-tp)
                 "any()"))
              ((equal hn "or")
-              (let ((ts (xar-dedup-strs
-                          (xar-erl-render-type-list (xar-flatten-or-args args) env stbl eff-tp nil))))
-                (if (null ts) "any()" (string-join ts " | "))))
+              (let ((sn (xar-t12-sym-union-names (xar-flatten-or-args args))))
+                (if (not (null sn))
+                  (xar-t12-sym-union-erl sn (xar-erl-env-kw env) nil)
+                  (let ((ts (xar-dedup-strs
+                              (xar-erl-render-type-list (xar-flatten-or-args args) env stbl eff-tp nil))))
+                    (if (null ts) "any()" (string-join ts " | "))))))
              ((equal hn "pid") "pid()")
              (t
               (bind (tatom _rem) (xar-erl-resolve-type-atom raw-hd env stbl)

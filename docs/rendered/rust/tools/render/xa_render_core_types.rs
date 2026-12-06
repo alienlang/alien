@@ -1191,7 +1191,11 @@ pub fn xar_is_type_expr_list_ctx_p(xs: Val, stbl: Val, tpset: Val, mod_ctx: Val)
 /// Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 /// compound, or user type).
 pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> Val {
-    if symbolp(ty) {
+    if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+        true
+    } else if al_truthy(&(xar_t12_refine_p(ty, stbl, mod_ctx))) {
+        true
+    } else if symbolp(ty) {
         let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         if al_truthy(&(isb)) {
             al_or(
@@ -1221,7 +1225,19 @@ pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> V
         let args = tail(ty);
         let n = xar_proper_list_len(args);
         if (al_truthy(&(isb)) && (hn == "vec")) {
-            if ((n == 1) || ((n == 2) && (xar_vec_tail_len(args) >= 0))) {
+            if al_truthy(&(if (n == 1) {
+                    true
+                } else {
+                    if (n == 2) {
+                        if (xar_vec_tail_len(args) >= 0) {
+                            true
+                        } else {
+                            xar_t12_len_var_p(head(tail(args)), stbl, tpset)
+                        }
+                    } else {
+                        None
+                    }
+                })) {
                 xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx)
             } else {
                 None
@@ -1229,11 +1245,27 @@ pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> V
         } else if (al_truthy(&(isb)) && (hn == "map")) {
             (if (n == 2) { xar_is_type_expr_list_ctx_p(args, stbl, tpset, mod_ctx) } else { None })
         } else if al_truthy(&(xar_prim_vec_head_p(hn))) {
-            ((n == 1) && (xar_prim_vec_len(args) >= 0))
+            if (n == 1) {
+                (if (xar_prim_vec_len(args) >= 0) { true } else { xar_t12_len_var_p(head(args), stbl, tpset) })
+            } else {
+                None
+            }
         } else if al_truthy(&(isb)) {
             None
         } else if ((hn == "vec") || (hn == "pvec")) {
-            if ((n == 1) || ((n == 2) && (xar_vec_tail_len(args) >= 0))) {
+            if al_truthy(&(if (n == 1) {
+                    true
+                } else {
+                    if (n == 2) {
+                        if (xar_vec_tail_len(args) >= 0) {
+                            true
+                        } else {
+                            xar_t12_len_var_p(head(tail(args)), stbl, tpset)
+                        }
+                    } else {
+                        None
+                    }
+                })) {
                 xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx)
             } else {
                 None
@@ -1681,6 +1713,14 @@ fn xar_render_type_application(ty: Val, lang: String, kw: Val, env: Val, stbl: V
             xar_render_type_in(sym("any"), lang, kw, env, stbl_sub)
         };
         let vlen = (if (hn == "list") { -1 } else { xar_vec_tail_len(args) });
+        let slen = xar_t12_len_ident(
+            if (hn == "list") {
+                ""
+            } else {
+                xar_t12_vec_tail_len_sym(args, stbl, xar_eff_tpset(None, stbl))
+            },
+            kw
+        );
         let ts_arr = if ((al_truthy(&(xar_str_contains_p(elem, "=>"))) ||
                     al_truthy(&(xar_str_contains_p(elem, " | "))) ||
                     al_truthy(&(xar_str_contains_p(elem, "/*"))) ||
@@ -1691,7 +1731,9 @@ fn xar_render_type_application(ty: Val, lang: String, kw: Val, env: Val, stbl: V
         } else {
             concat("readonly ", elem, "[]")
         };
-        if (vlen < 0) {
+        if (slen.len() > 0) {
+            xar_t12_sym_len_str("", elem, ts_arr, slen, lang, None)
+        } else if (vlen < 0) {
             xar_lang_case(lang, concat("list[", elem, "]"), ts_arr, concat("Vec<", elem, ">"))
         } else if (lang == "py") {
             concat("Annotated[list[", elem, "], ", vlen.to_string(), "]")
@@ -1704,8 +1746,11 @@ fn xar_render_type_application(ty: Val, lang: String, kw: Val, env: Val, stbl: V
         }
     } else if al_truthy(&(xar_prim_vec_head_p(hn))) {
         let vlen = xar_prim_vec_len(args);
+        let slen = xar_t12_len_ident(xar_t12_prim_vec_len_sym(args, stbl, xar_eff_tpset(None, stbl)), kw);
         let base = xar_render_type_in(head(ty), lang, kw, env, stbl);
-        if (vlen < 0) {
+        if (slen.len() > 0) {
+            xar_t12_sym_len_str(base, "", "", slen, lang, true)
+        } else if (vlen < 0) {
             base
         } else if (lang == "py") {
             concat("Annotated[", base, ", ", vlen.to_string(), "]")
@@ -1791,20 +1836,7 @@ fn xar_render_type_application(ty: Val, lang: String, kw: Val, env: Val, stbl: V
             xar_render_type_in(sym("any"), lang, kw, env, stbl)
         }
     } else if (hn == "or") {
-        let ts = xar_dedup_strs(xar_render_type_list_in(xar_flatten_or_args(args), lang, kw, env, stbl_sub, None));
-        if ts.is_none() {
-            xar_render_type_in(sym("any"), lang, kw, env, stbl_sub)
-        } else if tail(ts).is_none() {
-            head(ts)
-        } else if (lang == "py") {
-            string_join(ts, " | ")
-        } else if (lang == "js") {
-            concat("(", string_join(ts, " | "), ")")
-        } else if (lang == "ts") {
-            string_join(ts, " | ")
-        } else {
-            concat("AlienVal<(", string_join(ts, ", "), ")>")
-        }
+        xar_t12_or_str(args, lang, kw, env, stbl_sub)
     } else if (hn == "pid") {
         if pairp(args) {
             let m = xar_render_type_in(head(args), lang, kw, env, stbl_sub);
@@ -1836,7 +1868,15 @@ fn xar_render_type_application(ty: Val, lang: String, kw: Val, env: Val, stbl: V
 /// Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 pub fn xar_render_type_in(ty0: Val, lang: Val, kw: Val, env: Val, stbl: Val) -> Val {
     let ty = xar_canon_or_nil_ty(ty0);
-    if symbolp(ty) {
+    if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+        xar_t12_sym_union_str(vec![xar_t12_sym_lit_name(ty)], lang)
+    } else if al_truthy(&(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env)))) {
+        xar_t12_refine_decorate(
+            xar_render_type_in(xar_t12_refine_base(ty), lang, kw, env, stbl),
+            xar_t12_refine_note(ty),
+            lang
+        )
+    } else if symbolp(ty) {
         xar_render_type_symbol(ty, lang, kw, env, stbl)
     } else if (pairp(ty) && symbolp(head(ty))) {
         xar_render_type_application(ty, lang, kw, env, stbl)
@@ -3830,9 +3870,9 @@ pub fn xar_sized_vec_form_p(f: Val, stbl: Val, tpset: Val) -> Val {
                             let (_isb, hn) = xar_strip_bang(string_downcase(head(f).to_string()));
                             let args = tail(f);
                             if al_truthy(&(xar_prim_vec_head_p(hn))) {
-                                (xar_prim_vec_len(args) >= 0)
+                                ((xar_prim_vec_len(args) >= 0) || ((xar_t12_prim_vec_len_sym(args, stbl, tpset)).len() > 0))
                             } else if ((hn == "vec") || (hn == "pvec")) {
-                                if (xar_vec_tail_len(args) >= 0) {
+                                if ((xar_vec_tail_len(args) >= 0) || ((xar_t12_vec_tail_len_sym(args, stbl, tpset)).len() > 0)) {
                                     xar_is_type_expr_ctx_p(head(args), stbl, (if tpset.is_none() { HashMap::new() } else { tpset }), None)
                                 } else {
                                     None
@@ -3887,7 +3927,8 @@ pub fn xar_prescan_top_loop(forms: Val, df: Val, st: Val, ef: Val, sx: Val, jt: 
     let s3 = xar_prescan_varfns_loop(forms, s2, None);
     let s4 = xar_prescan_lamvars_loop(forms, s3);
     let s5 = xar_prescan_sized_vec_loop(vec![cons(forms, None)], s4);
-    xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, HashMap::new(), None)
+    let s6 = xar_t12_prescan_flags(forms, s5);
+    xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s6, cases, HashMap::new(), None)
 }
 
 /// Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
@@ -3962,13 +4003,24 @@ pub fn xar_render_banner(stats: Val, lang: Val) -> Val {
     } else {
         ""
     };
-    let py_ann = if ((lang == "py") && (!stbl.is_none()) && stbl.contains_key("__has_sized_vec")) {
+    let py_ann = if ((lang == "py") &&
+            (!stbl.is_none()) &&
+            (stbl.contains_key("__has_sized_vec") || stbl.contains_key("__has_refine"))) {
         concat((if ((st > 0) || al_truthy(&(has_gen))) { "" } else { "from __future__ import annotations\n" }), "from typing import Annotated\n")
     } else {
         ""
     };
-    let py_tr = if ((lang == "py") && (!stbl.is_none()) && stbl.contains_key("__has_trait_decl")) {
+    let py_lit = if ((lang == "py") && (!stbl.is_none()) && stbl.contains_key("__has_sym_lit")) {
         concat(if ((st > 0) || al_truthy(&(has_gen)) || (py_ann.len() > 0)) {
+            ""
+        } else {
+            "from __future__ import annotations\n"
+        }, "from typing import Literal\n")
+    } else {
+        ""
+    };
+    let py_tr = if ((lang == "py") && (!stbl.is_none()) && stbl.contains_key("__has_trait_decl")) {
+        concat(if ((st > 0) || al_truthy(&(has_gen)) || (py_ann.len() > 0) || (py_lit.len() > 0)) {
             ""
         } else {
             "from __future__ import annotations\n"
@@ -3976,6 +4028,6 @@ pub fn xar_render_banner(stats: Val, lang: Val) -> Val {
     } else {
         ""
     };
-    concat(head_2, eff_line, int_line, py_dc, py_gen, py_ann, py_tr)
+    concat(head_2, eff_line, int_line, py_dc, py_gen, py_ann, py_lit, py_tr)
 }
 

@@ -3388,6 +3388,7 @@ function xaireExecLConv(inst: XaaeAnyList, st: XaaeState): unknown {
       case sym("l.fdiv"):
       case sym("l.fsqrt"):
       case sym("l.fma"):
+      case sym("l.fmsub"):
       case sym("l.cvt.i64.f64"):
       case sym("l.cvt.f64.i64"):
       case sym("l.cvt.f32.f64"):
@@ -3964,6 +3965,7 @@ function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     case sym("l.fdiv"):
     case sym("l.fsqrt"):
     case sym("l.fma"):
+    case sym("l.fmsub"):
     case sym("l.cvt.i64.f64"):
     case sym("l.cvt.f64.i64"):
     case sym("l.cvt.f32.f64"):
@@ -4028,6 +4030,7 @@ function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     case sym("v.fma"):
     case sym("v.broadcast"):
     case sym("v.cmpeq"):
+    case sym("v.cmpgt"):
     case sym("v.movemask"):
     case sym("v.reduce"):
     case sym("v.or"):

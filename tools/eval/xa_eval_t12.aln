@@ -1,0 +1,792 @@
+;;; xa_eval_t12.aln -- Wave-T12 surface features for the reference evaluator (alien-eval).
+;;; Singleton symbol literal types ('ok), polymorphic length-indexed vectors ((f64-vec N)) and
+;;; refinement type aliases / struct & ADT field invariants, plus the static `case` exhaustiveness
+;;; and `vec-set` struct audits.  Concatenated after tools/xa_eval_ext.aln into
+;;; build/xa_eval_all.aln, so every helper here may be referenced from the driver above it.
+
+;;; ============================================================================
+;;; T12.1 Singleton symbol literal types ('ok, (or 'get 'post ...))
+;;; ============================================================================
+
+;; Recognizes the reader's spelling of a singleton symbol literal type: `'ok` arrives as `(quote ok)`.
+(def xae-t12-quote-type-p (texpr) -> bool
+  (and (pairp texpr)
+       (symbolp (car texpr))
+       (not (null (car texpr)))
+       (equal (string-downcase (str (car texpr))) "quote")
+       (pairp (cdr texpr))
+       (null (cddr texpr))))
+
+;; Lowercase payload name of a singleton type, or nil when the quoted payload cannot inhabit one
+;; (a list, string, number, or the reserved nil/t/_ spellings).
+(def xae-t12-singleton-name (texpr)
+  (let ((p (cadr texpr)))
+    (if (and (symbolp p) (not (null p)))
+      (let ((low (string-downcase (str p))))
+        (if (or (equal low "nil") (equal low "t") (equal low "_")) nil low))
+      nil)))
+
+;; Validates a singleton symbol literal type, returning its lowercase name and rejecting every other payload.
+(def xae-t12-chk-singleton (texpr)
+  (let ((low (xae-t12-singleton-name texpr)))
+    (if (null low)
+      (xae-raise (cat "Type error: invalid singleton symbol literal type " (xae-format-sexp texpr)
+                      " (only a plain symbol inhabits a singleton)"))
+      low)))
+
+;; Runtime descriptor of a validated singleton symbol literal type.
+(def xae-t12-singleton-pt (texpr) -> str
+  (cat "sym:" (xae-t12-chk-singleton texpr)))
+
+;; Guard for a `sym:<name>` descriptor: only that one symbol inhabits it (symbols are case-insensitive).
+(def xae-t12-singleton-ok-p ((pt str) v) -> bool
+  (and (symbolp v)
+       (not (null v))
+       (equal (string-downcase (str v)) (sub pt 4 (len pt)))))
+
+;;; ============================================================================
+;;; T12.2 Length-indexed vectors with a header length variable
+;;; ============================================================================
+
+;; Recognizes a length-variable vector descriptor `xlen:<head>:<var>`, built for `(f64-vec N)` with a symbolic N.
+(def xae-t12-lenvar-pt-p (pt) -> bool
+  (and (stringp pt) (xae-str-pfx-p pt "xlen:")))
+
+;; Container head name of a length-variable descriptor (`vec`, `f64-vec`, `u8-vec`, ...).
+(def xae-t12-lenvar-head ((pt str)) -> str
+  (sub pt 5 (string-find pt ":" 5)))
+
+;; Length-variable name carried by a length-variable descriptor.
+(def xae-t12-lenvar-var ((pt str)) -> str
+  (sub pt (fx+ (string-find pt ":" 5) 1) (len pt)))
+
+;; Readable spelling of a length-indexed vector type for guard diagnostics.
+(def xae-t12-lenvar-name ((pt str)) -> str
+  (cat "(" (xae-t12-lenvar-head pt) " " (xae-t12-lenvar-var pt) ")"))
+
+;; Descriptor prefix a resolved concrete length uses, per length-indexed family.
+(def xae-t12-len-pfx ((hd str)) -> str
+  (if (equal hd "vec") "vecn:" (xae-typed-vec-pfx hd)))
+
+;; Builds the erased length-variable descriptor for one length-indexed container head.
+(def xae-t12-lenvar-pt ((hd str) x) -> str
+  (cat "xlen:" hd ":" (string-downcase (str x))))
+
+;; True for a length index spelled as a header type variable rather than an integer literal: a plain symbol that
+;; is not a builtin type name, so `(vec i64 str)` keeps reporting its own arity error.
+(def xae-t12-len-sym-p (x) -> bool
+  (and (symbolp x)
+       (not (null x))
+       (not (eq x t))
+       (not (xae-sym-bang-p x))
+       (not (xae-known-type-sym-p x))))
+
+;; Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
+(def xae-t12-chk-lenvar-scope (x tpset texpr)
+  (if (and (xae-t12-len-sym-p x) (not (has tpset (string-downcase (str x)))))
+    (xae-raise (cat "Type error: undeclared length variable " (string-downcase (str x))
+                    " in " (xae-format-sexp texpr)))
+    t))
+
+;; Element count of any length-indexed container value, or -1 when the value carries no length.
+(def xae-t12-val-len (v) -> i64
+  (cond
+    ((f64-vecp v) (f64-vec-len v))
+    ((i64-vecp v) (i64-vec-len v))
+    ((f32-vecp v) (f32-vec-len v))
+    ((i32-vecp v) (i32-vec-len v))
+    ((u8-vecp v) (u8-vec-len v))
+    ((xae-plain-vec-p v) (len v))
+    (t -1)))
+
+;; True when any parameter descriptor carries a length variable; the only case the entry equality check runs.
+(def xae-t12-any-lenvar-p (pts) -> bool
+  (and (pairp pts) (or (xae-t12-lenvar-pt-p (car pts)) (xae-t12-any-lenvar-p (cdr pts)))))
+
+;; Length bound to a length variable by the first parameter annotated with it, or -1 when none supplies one.
+(def xae-t12-lookup-lenvar ((var str) pts vals) -> i64
+  (cond
+    ((or (null pts) (null vals)) -1)
+    ((and (xae-t12-lenvar-pt-p (car pts)) (equal (xae-t12-lenvar-var (car pts)) var))
+     (xae-t12-val-len (car vals)))
+    (t (xae-t12-lookup-lenvar var (cdr pts) (cdr vals)))))
+
+;; Walks the parameter descriptors once, trapping as soon as two parameters sharing a length variable disagree.
+(def xae-t12-lenvar-loop (pts vals seen (cname str))
+  (cond
+    ((or (null pts) (null vals)) t)
+    ((not (xae-t12-lenvar-pt-p (car pts)))
+     (xae-t12-lenvar-loop (cdr pts) (cdr vals) seen cname))
+    (t
+     (let* ((var (xae-t12-lenvar-var (car pts)))
+            (l (xae-t12-val-len (car vals)))
+            (prev (get seen var)))
+       (cond
+         ((fx< l 0) (xae-t12-lenvar-loop (cdr pts) (cdr vals) seen cname))
+         ((null prev) (xae-t12-lenvar-loop (cdr pts) (cdr vals) (put seen var l) cname))
+         ((equal prev l) (xae-t12-lenvar-loop (cdr pts) (cdr vals) seen cname))
+         (t
+          (xae-raise (cat "Type error: length variable " var " in " cname
+                          ": expected " (str prev) ", got " (str l)))))))))
+
+;; Entry guard enforcing that every parameter annotated with one length variable has the same length.
+(def xae-t12-check-lenvars (pts vals (cname str))
+  (if (xae-t12-any-lenvar-p pts) (xae-t12-lenvar-loop pts vals (map) cname) t))
+
+;; Resolves a `-> (f64-vec N)` return descriptor against the call's actual argument lengths so the exit guard
+;; checks exactly the length the entry guard bound; every other return descriptor passes through untouched.
+(def xae-t12-rt-lenvar (rt pts vals)
+  (if (not (xae-t12-lenvar-pt-p rt))
+    rt
+    (let ((hd (xae-t12-lenvar-head rt))
+          (l (xae-t12-lookup-lenvar (xae-t12-lenvar-var rt) pts vals)))
+      (if (fx< l 0) hd (cat (xae-t12-len-pfx hd) (str l))))))
+
+;;; ============================================================================
+;;; T12.3 Refinement type expressions, aliases and field invariants
+;;; ============================================================================
+
+;; Heads that already spell a parameterized constructor or a quoted singleton, so they never base a refinement.
+(def xae-t12-refine-bad-head-p ((s str)) -> bool
+  (or (xae-builtin-type-ctor-p s) (xae-typed-vec-head-p s) (equal s "quote")))
+
+;; True when every element of a proper list is a pair, the shape each refinement predicate must have.
+(def xae-t12-all-pairs-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((not (pairp (car xs))) nil)
+    (t (xae-t12-all-pairs-p (cdr xs)))))
+
+;; True for a usable refinement binder: a non-nil symbol that is not the reserved nil/t/_ spelling.
+(def xae-t12-binder-p (b) -> bool
+  (and (symbolp b)
+       (not (null b))
+       (let ((s (string-downcase (str b))))
+         (and (not (equal s "t")) (not (equal s "_")) (not (equal s "nil"))))))
+
+;; Shape-only refinement test for the `!`-annotation pre-pass, which has no declaration scope to consult.
+(def xae-t12-refine-shape-p (texpr) -> bool
+  (and (pairp texpr)
+       (fx>= (xae-proper-list-len-loop texpr 0) 3)
+       (symbolp (car texpr))
+       (not (null (car texpr)))
+       (not (xae-sym-bang-p (car texpr)))
+       (not (xae-t12-refine-bad-head-p (string-downcase (str (car texpr)))))
+       (xae-t12-binder-p (cadr texpr))
+       (xae-t12-all-pairs-p (cddr texpr))))
+
+;; True when a refinement head names a non-parameterized type: an atomic builtin, a 0-arity user type, or
+;; another refinement alias.  This is what tells `(i64 p (>= p 0))` apart from `(Map2 k (list v))`.
+(def xae-t12-refine-base-p (hd smap tpset) -> bool
+  (let ((s (string-downcase (str hd))))
+    (and (not (has tpset s))
+         (or (xae-atomic-type-sym-p hd)
+             (let ((ar (xae-lookup-tdecl-arity s smap)))
+               (and (not (null ar)) (fx= ar 0)))))))
+
+;; Recognizes a Wave-T12 refinement type expression `(Base b p1 ...)` in a declaration scope.
+(def xae-t12-refine-p (texpr smap tpset) -> bool
+  (and (xae-t12-refine-shape-p texpr) (xae-t12-refine-base-p (car texpr) smap tpset)))
+
+;; Substitutes a refinement binder throughout a predicate expression, leaving quoted data untouched.
+(def xae-t12-subst-sym (e (from str) to)
+  (cond
+    ((and (symbolp e) (not (null e)) (equal (string-downcase (str e)) from)) to)
+    ((and (pairp e) (symbolp (car e)) (not (null (car e)))
+          (equal (string-downcase (str (car e))) "quote"))
+     e)
+    ((pairp e) (cons (xae-t12-subst-sym (car e) from to) (xae-t12-subst-sym (cdr e) from to)))
+    (t e)))
+
+;; Renames the binder of every predicate in a refinement's predicate list.
+(def xae-t12-subst-preds (ps (from str) to acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xae-t12-subst-preds (cdr ps) from to (cons (xae-t12-subst-sym (car ps) from to) acc))))
+
+;; Merges an expanded base into one refinement: a refined base contributes its own predicates first, renamed to
+;; this binder, so a chained alias reads as the conjunction of the whole chain with the outermost clause last.
+(def xae-t12-refine-merge (eb b preds smap tpset)
+  (if (xae-t12-refine-p eb smap tpset)
+    (cons (car eb)
+          (cons b (append (xae-t12-subst-preds (cddr eb) (string-downcase (str (cadr eb))) b nil) preds)))
+    (cons eb (cons b preds))))
+
+;; Validates a refinement in a type position: its base must be a legal non-parameterized type, and at least one
+;; predicate must be present (the shape test already requires each to be a pair).
+(def xae-t12-validate-refine (texpr smap tpset effset)
+  (progn
+    (xae-validate-type-expr (car texpr) smap tpset effset nil nil)
+    (if (pairp (cddr texpr))
+      t
+      (xae-raise (cat "Type error: refinement " (xae-format-sexp texpr) " needs at least one predicate")))))
+
+;; Module-pass check that a refinement head names a non-parameterized type, given the module rewriter's own
+;; arity maps.  It is what keeps `(Pair2 k (list v))` on a two-parameter type from reading as a refinement.
+(def xae-t12-mod-refine-base-arity-p (hd typs aliases modmap tpset) -> bool
+  (let ((s (string-downcase (str hd))))
+    (and (not (has tpset s))
+         (or (xae-atomic-type-sym-p hd)
+             (let ((ar (xae-mod-lookup-type-arity s typs aliases modmap)))
+               (and (not (null ar)) (fx= ar 0)))))))
+
+;; Same check against a module rewrite env, for the type and macro-template rewriters.  The caller gates this
+;; behind the cheap shape test, so the arity maps are only built for refinement-shaped nodes.
+(def xae-t12-mod-refine-base-p (hd tpset env) -> bool
+  (xae-t12-mod-refine-base-arity-p hd (xae-mod-all-types-map env) (at env 5) (at env 6) tpset))
+
+;; Cheap pre-test before any alias expansion: only a refinement expression itself, or a symbol naming a
+;; non-generic alias, can expand into a refinement.  Every other annotation is left alone so a malformed one
+;; keeps reporting its own diagnostic, in its own order.
+(def xae-t12-maybe-refined-p (texpr smap tpset) -> bool
+  (or (xae-t12-refine-p texpr smap tpset)
+      (and (symbolp texpr)
+           (not (null texpr))
+           (not (xae-sym-bang-p texpr))
+           (not (has tpset (string-downcase (str texpr))))
+           (let ((arec (xae-lookup-alias (string-downcase (str texpr)) smap)))
+             (and (not (null arec)) (null (at arec 0)))))))
+
+;; Expands a surface type and, when it refines a base type, reports (binder-name . predicates); nil otherwise.
+(def xae-t12-refine-of (texpr smap tpset)
+  (if (not (xae-t12-maybe-refined-p texpr smap tpset))
+    nil
+    (let ((et (xae-expand-type texpr smap tpset (map) (map))))
+      (if (xae-t12-refine-p et smap tpset)
+        (cons (string-downcase (str (cadr et))) (cddr et))
+        nil))))
+
+;; Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`.
+(def xae-t12-preds-for (texpr smap tpset to)
+  (let ((r (xae-t12-refine-of texpr smap tpset)))
+    (if (null r) nil (xae-t12-subst-preds (cdr r) (car r) to nil))))
+
+;; Conjoins a refinement's predicates into one expression (implicit conjunction), or nil when there are none.
+(def xae-t12-conj (ps)
+  (cond
+    ((null ps) nil)
+    ((null (cdr ps)) (car ps))
+    (t (cons 'and ps))))
+
+;; Splits a refinement return annotation (`-> Port`, `-> (i64 r (>= r 0))`) into its base type and the
+;; conjunction of its predicates over `result`; nil when the annotation carries no refinement at all.
+(def xae-t12-ret-refine (rawret smap tpset)
+  (let ((ps (xae-t12-preds-for rawret smap tpset 'result)))
+    (if (null ps)
+      nil
+      (cons (if (xae-t12-refine-p rawret smap tpset) (car rawret) rawret) (xae-t12-conj ps)))))
+
+;; Constructor `requires` clauses for a declaration's fields: each refined field's predicates rewritten onto that
+;; field's own constructor parameter, in field order.
+(def xae-t12-field-reqs (raw-fields fields smap tpset)
+  (if (or (not (pairp raw-fields)) (not (pairp fields)))
+    nil
+    (append (if (and (pairp (car raw-fields)) (pairp (cdr (car raw-fields))))
+              (xae-t12-preds-for (cadr (car raw-fields)) smap tpset (car fields))
+              nil)
+            (xae-t12-field-reqs (cdr raw-fields) (cdr fields) smap tpset))))
+
+;; Per-field `requires` clauses for the generated functional updaters, rewritten onto the updater's `nv` parameter.
+(def xae-t12-field-upd-reqs (raw-fields smap tpset)
+  (if (not (pairp raw-fields))
+    nil
+    (cons (if (and (pairp (car raw-fields)) (pairp (cdr (car raw-fields))))
+            (xae-t12-preds-for (cadr (car raw-fields)) smap tpset 'nv)
+            nil)
+          (xae-t12-field-upd-reqs (cdr raw-fields) smap tpset))))
+
+;;; ============================================================================
+;;; T12.4 Static audits: `case` exhaustiveness and `vec-set` on struct/ADT values
+;;; ============================================================================
+
+;; True when a lowercase name is one of a closed union's singleton members.
+(def xae-t12-mem-p ((s str) mems) -> bool
+  (and (pairp mems) (or (equal (car mems) s) (xae-t12-mem-p s (cdr mems)))))
+
+;; Members of a closed union that no `case` arm key covers, in declaration order.
+(def xae-t12-missing (mems keys acc)
+  (cond
+    ((not (pairp mems)) (reverse acc))
+    ((xae-t12-mem-p (car mems) keys) (xae-t12-missing (cdr mems) keys acc))
+    (t (xae-t12-missing (cdr mems) keys (cons (car mems) acc)))))
+
+;; Renders a singleton member list as the `'get | 'post` spelling used in every T12 case diagnostic.
+(def xae-t12-mems-name (mems (acc str)) -> str
+  (if (not (pairp mems))
+    acc
+    (xae-t12-mems-name (cdr mems)
+      (if (equal acc "") (cat "'" (car mems)) (cat acc " | '" (car mems))))))
+
+;; Collects the singleton member names of a closed union, or nil when any member is not a singleton (a mixed
+;; union such as `(or 'ok str)` is deliberately not exhaustiveness-checked).
+(def xae-t12-singleton-members (ms acc)
+  (cond
+    ((not (pairp ms)) (reverse acc))
+    ((not (xae-t12-quote-type-p (car ms))) nil)
+    (t
+     (let ((nm (xae-t12-singleton-name (car ms))))
+       (if (null nm) nil (xae-t12-singleton-members (cdr ms) (cons nm acc)))))))
+
+;; Static type of one annotation for the T12 audits: a closed singleton union, a declared struct/ADT, or nil.
+(def xae-t12-static-ty (texpr smap tpset noms)
+  (let ((et (xae-expand-type texpr smap tpset (map) (map))))
+    (cond
+      ((xae-t12-quote-type-p et)
+       (let ((nm (xae-t12-singleton-name et)))
+         (if (null nm) nil (cons 'syms (list nm)))))
+      ((and (pairp et) (symbolp (car et)) (not (null (car et)))
+            (equal (string-downcase (str (car et))) "or"))
+       (let ((ms (xae-t12-singleton-members (cdr et) nil)))
+         (if (null ms)
+           (let ((nm (xae-t12-union-nom (cdr et) noms)))
+             (if (null nm) nil (cons 'nom nm)))
+           (cons 'syms ms))))
+      ((and (symbolp et) (not (null et)) (has noms (string-downcase (str et))))
+       (cons 'nom (string-downcase (str et))))
+      (t nil))))
+
+;; First declared struct or ADT member of a closed union, so narrowing a union away is not a back door into a
+;; struct value: the store seal fires on `(or Pt1 Pt2)` exactly as it does on `Pt1`.
+(def xae-t12-union-nom (ms noms)
+  (cond
+    ((not (pairp ms)) nil)
+    ((and (symbolp (car ms)) (not (null (car ms))) (has noms (string-downcase (str (car ms)))))
+     (string-downcase (str (car ms))))
+    (t (xae-t12-union-nom (cdr ms) noms))))
+(def xae-t12-case-keys (cls acc dflt)
+  (if (not (pairp cls))
+    (values (reverse acc) dflt)
+    (let ((cl (car cls)))
+      (if (not (pairp cl))
+        (xae-t12-case-keys (cdr cls) acc dflt)
+        (let ((chd (car cl)))
+          (cond
+            ((and (symbolp chd) (not (null chd))
+                  (let ((s (string-downcase (str chd)))) (or (equal s "else") (equal s "t"))))
+             (xae-t12-case-keys (cdr cls) acc t))
+            ((pairp chd) (xae-t12-case-keys (cdr cls) (xae-rev-append chd acc) dflt))
+            ((null chd) (xae-t12-case-keys (cdr cls) acc dflt))
+            (t (xae-t12-case-keys (cdr cls) (cons chd acc) dflt))))))))
+
+;; Rejects the `(quote s)` key spelling: `case` datums are unevaluated, so it compares against a two-element
+;; list and can never match the symbol the scrutinee holds.
+(def xae-t12-reject-quoted-key (k)
+  (let ((nm (xae-t12-singleton-name k)))
+    (xae-raise (cat "Type error: case key " (xae-format-sexp k)
+                    " never matches a symbol (case keys are unevaluated datums); write the bare key ("
+                    (if (null nm) "sym" nm) ")"))))
+
+;; Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
+;; duplicates, whether they repeat across arms or inside one arm's key list.
+(def xae-t12-chk-case-keys (keys mems seen)
+  (if (not (pairp keys))
+    t
+    (let ((k (car keys)))
+      (cond
+        ((xae-t12-quote-type-p k) (xae-t12-reject-quoted-key k))
+        ((not (and (symbolp k) (not (null k))))
+         (xae-raise (cat "Type error: unreachable case arm key " (xae-format-sexp k)
+                         ": not a member of " (xae-t12-mems-name mems ""))))
+        ((not (xae-t12-mem-p (string-downcase (str k)) mems))
+         (xae-raise (cat "Type error: unreachable case arm key '" (string-downcase (str k))
+                         ": not a member of " (xae-t12-mems-name mems ""))))
+        ((has seen (string-downcase (str k)))
+         (xae-raise (cat "Type error: duplicate case arm key '" (string-downcase (str k)))))
+        (t (xae-t12-chk-case-keys (cdr keys) mems (put seen (string-downcase (str k)) t)))))))
+
+;; Lowercase names of the collected `case` keys, for the coverage comparison against the union's members.
+(def xae-t12-key-names (keys acc)
+  (if (not (pairp keys))
+    (reverse acc)
+    (xae-t12-key-names (cdr keys) (cons (string-downcase (str (car keys))) acc))))
+
+;; Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
+;; absorbs the remaining members.
+(def xae-t12-chk-case-arms (mems cls)
+  (bind (keys dflt) (xae-t12-case-keys cls nil nil)
+    (progn
+      (xae-t12-chk-case-keys keys mems (map))
+      (if dflt
+        t
+        (let ((miss (xae-t12-missing mems (xae-t12-key-names keys nil) nil)))
+          (if (null miss)
+            t
+            (xae-raise (cat "Type error: non-exhaustive case over " (xae-t12-mems-name mems "")
+                            ": missing " (xae-t12-mems-name miss "")))))))))
+
+;; Looks up the audited static type a name carries in the current scope, or nil for anything untracked.
+(def xae-t12-env-ty (x env)
+  (if (and (symbolp x) (not (null x))) (get env (string-downcase (str x))) nil))
+
+;;; ---- the static walker ----
+
+;; Walks a list of expressions for the T12 static audits.
+(def xae-t12-walk-list (xs env noms smap)
+  (cond
+    ((pairp xs)
+     (progn
+       (xae-t12-walk (car xs) env noms smap)
+       (xae-t12-walk-list (cdr xs) env noms smap)))
+    (t t)))
+
+;; Records one typed binder's audited static type, forgetting any outer name it shadows.
+(def xae-t12-bind-one (p env noms smap tpset)
+  (cond
+    ((and (symbolp p) (not (null p))) (put env (string-downcase (str p)) nil))
+    ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)))
+     (put env (string-downcase (str (car p))) (xae-t12-static-ty (cadr p) smap tpset noms)))
+    (t env)))
+
+;; Extends a scope with every binder of a parameter or binder list, typed entries included.
+(def xae-t12-bind-params (ps env noms smap tpset)
+  (if (not (pairp ps))
+    env
+    (xae-t12-bind-params (cdr ps) (xae-t12-bind-one (car ps) env noms smap tpset) noms smap tpset)))
+
+;; Audits a `def`/`def-`/`defun`/`defun-local` body under a scope built from its typed parameters.
+(def xae-t12-walk-def (args env noms smap)
+  (if (or (not (pairp args)) (not (pairp (cdr args))))
+    t
+    (let* ((hinfo (xae-parse-fn-hdr (car args)))
+           (tpset (at hinfo 2)))
+      (xae-t12-walk-list (cddr args) (xae-t12-bind-params (cadr args) env noms smap tpset) noms smap))))
+
+;; Audits a `lambda` body under a scope extended with its own binders.
+(def xae-t12-walk-lambda (args env noms smap)
+  (if (not (pairp args))
+    t
+    (xae-t12-walk-list (cdr args) (xae-t12-bind-params (car args) env noms smap (map)) noms smap)))
+
+;; Audits `let` / `let*` / `par-let`: initializers in the outer scope, the body under the extended one.
+(def xae-t12-walk-let (args env noms smap)
+  (if (not (pairp args))
+    t
+    (progn
+      (xae-t12-walk-bnd-inits (car args) env noms smap)
+      (xae-t12-walk-list (cdr args) (xae-t12-bind-bnds (car args) env noms smap) noms smap))))
+
+;; Walks the initializer expressions of a binding list.
+(def xae-t12-walk-bnd-inits (bnds env noms smap)
+  (if (not (pairp bnds))
+    t
+    (progn
+      (if (pairp (car bnds)) (xae-t12-walk-list (cdr (car bnds)) env noms smap) t)
+      (xae-t12-walk-bnd-inits (cdr bnds) env noms smap))))
+
+;; Extends a scope with every binding-list left-hand side, typed `(x T)` forms included.
+(def xae-t12-bind-bnds (bnds env noms smap)
+  (if (not (pairp bnds))
+    env
+    (xae-t12-bind-bnds (cdr bnds)
+      (if (pairp (car bnds)) (xae-t12-bind-one (car (car bnds)) env noms smap (map)) env)
+      noms smap)))
+
+;; Audits `bind` / `mv-let`: the producer in the outer scope, the body under the extended one.
+(def xae-t12-walk-bind (args env noms smap)
+  (if (or (not (pairp args)) (not (pairp (cdr args))))
+    t
+    (progn
+      (xae-t12-walk (cadr args) env noms smap)
+      (xae-t12-walk-list (cddr args) (xae-t12-bind-params (car args) env noms smap (map)) noms smap))))
+
+;; Walks only the bodies of clause lists whose binders this audit does not model, with a cleared scope so a
+;; pattern variable can never be mistaken for an outer binding.
+(def xae-t12-walk-cl-bodies (cls env noms smap (clear bool))
+  (if (not (pairp cls))
+    t
+    (progn
+      (if (pairp (car cls))
+        (xae-t12-walk-list (cdr (car cls)) (if clear (map) env) noms smap)
+        t)
+      (xae-t12-walk-cl-bodies (cdr cls) env noms smap clear))))
+
+;; Audits one `case`: its scrutinee, the arm keys when the scrutinee has a closed singleton-union type, and
+;; every arm body.
+(def xae-t12-walk-case (args env noms smap)
+  (if (not (pairp args))
+    t
+    (let ((ty (xae-t12-env-ty (car args) env)))
+      (progn
+        (xae-t12-walk (car args) env noms smap)
+        (if (and (pairp ty) (eq (car ty) 'syms)) (xae-t12-chk-case-arms (cdr ty) (cdr args)) t)
+        (xae-t12-walk-cl-bodies (cdr args) env noms smap nil)))))
+
+;; Statically rejects `(vec-set s i v)` / `(put s i v)` on a value whose static type is a declared struct or
+;; ADT (a closed union with such a member included): structs are vectors at run time, so the write would reach
+;; a field slot past its declared type and its invariant.  The seal is unconditional, matching the compiler,
+;; `alien-verify` and `alien-lean`.
+(def xae-t12-walk-store (op args env noms smap)
+  (let ((ty (if (pairp args) (xae-t12-env-ty (car args) env) nil)))
+    (progn
+      (if (and (pairp ty) (eq (car ty) 'nom))
+        (xae-raise (cat "Type error: " (cat op (cat " on a value of struct or ADT type " (cat (cdr ty)
+                        " is not allowed (it would bypass that type's declared field invariants)")))))
+        t)
+      (xae-t12-walk-list args env noms smap))))
+
+;; Walks one expression for the Wave-T12 static audits, threading the scope of names whose static type is a
+;; closed singleton union or a declared struct/ADT.
+(def xae-t12-walk (e env noms smap)
+  (cond
+    ((not (pairp e)) t)
+    ((not (and (symbolp (car e)) (not (null (car e))))) (xae-t12-walk-list e env noms smap))
+    (t
+     (let ((hn (string-downcase (str (car e))))
+           (args (cdr e)))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "quasiquote")) t)
+         ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+          (xae-t12-walk-def args env noms smap))
+         ((equal hn "lambda") (xae-t12-walk-lambda args env noms smap))
+         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-t12-walk-let args env noms smap))
+         ((or (equal hn "bind") (equal hn "mv-let")) (xae-t12-walk-bind args env noms smap))
+         ((equal hn "case") (xae-t12-walk-case args env noms smap))
+         ((equal hn "vec-set") (xae-t12-walk-store "vec-set" args env noms smap))
+         ((equal hn "put") (xae-t12-walk-store "put" args env noms smap))
+         ((equal hn "match")
+          (progn
+            (if (pairp args) (xae-t12-walk (car args) env noms smap) t)
+            (xae-t12-walk-cl-bodies (cdr args) env noms smap t)))
+         ((equal hn "recv-match") (xae-t12-walk-cl-bodies args env noms smap t))
+         ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
+              (equal hn "trait") (equal hn "export") (equal hn "import") (equal hn "defmacro"))
+          t)
+         (t (xae-t12-walk-list args env noms smap)))))))
+
+;;; ---- declaration collection and the program entry point ----
+
+;; True when one field spec declares a refinement invariant, descending through grouped field lists and `data`
+;; variant specs.
+(def xae-t12-field-refined-p (sp smap)
+  (cond
+    ((not (pairp sp)) nil)
+    ((and (symbolp (car sp)) (not (null (car sp))) (pairp (cdr sp)) (null (cddr sp)))
+     (not (null (xae-t12-refine-of (cadr sp) smap (map)))))
+    (t (xae-t12-any-refined-field-p sp smap))))
+
+;; True when any element of a field or variant list declares a refinement invariant.
+(def xae-t12-any-refined-field-p (xs smap) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xae-t12-field-refined-p (car xs) smap) t)
+    (t (xae-t12-any-refined-field-p (cdr xs) smap))))
+
+;; Collects the lowercase names of every declared struct and ADT: the Wave-T12 struct-write seal is
+;; unconditional, so a `vec-set` into any value whose static type is a declared `struct` or `data` type is
+;; rejected here exactly as the compiler, `alien-verify` and `alien-lean` reject it, whether or not the
+;; declaration carries a refinement field invariant.
+(def xae-t12-collect-noms (forms acc smap)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
+        (xae-t12-collect-noms (cdr forms) acc smap)
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (or (equal hn "progn") (equal hn "module")) (xae-proper-list-p f))
+             (xae-t12-collect-noms (cdr forms) (xae-t12-collect-noms (cdr f) acc smap) smap))
+            ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
+             (xae-t12-collect-noms (cdr forms) (xae-t12-collect-noms (list (nth 2 f)) acc smap) smap))
+            ((and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
+                  (pairp (cdr f)))
+             (xae-t12-collect-noms (cdr forms) (xae-t12-add-nom (cadr f) acc) smap))
+            (t (xae-t12-collect-noms (cdr forms) acc smap))))))))
+
+;; Records one declaration header's lowercase type name, accepting both plain and generic `(Name T ...)` headers.
+(def xae-t12-add-nom (hdr acc)
+  (cond
+    ((and (symbolp hdr) (not (null hdr))) (put acc (string-downcase (str hdr)) t))
+    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
+     (put acc (string-downcase (str (car hdr))) t))
+    (t acc)))
+
+;;; ---- refinement-alias free-variable (capture) check ----
+
+;; Node budget of the free-variable scan of an alias predicate; a predicate past the budget is accepted, so
+;; the check never turns a pathological but legal predicate into an evaluation error.  Mirrors
+;; `xa-ref-fv-lim` in `src/xa_comp_refine.aln`.
+(def xae-t12-fv-lim () 2048)
+
+;; Binding special forms the free-variable scan models exactly.
+(def xae-t12-fv-binder-head-p ((s str)) -> bool
+  (or (equal s "let") (equal s "let*") (equal s "lambda")))
+
+;; Binding forms the scan does not model; meeting one makes the whole predicate pass unchecked rather than
+;; risk rejecting a name those forms bind.
+(def xae-t12-fv-opaque-head-p ((s str)) -> bool
+  (or (equal s "bind") (equal s "mv-let") (equal s "match") (equal s "recv-match") (equal s "par-let")
+      (equal s "with-arena") (equal s "case") (equal s "quote") (equal s "for")))
+
+;; Names that are values in their own right rather than references: `t`, `nil`, `_`, a keyword, an effect token.
+(def xae-t12-fv-literal-sym-p (x) -> bool
+  (or (null x) (eq x t)
+      (let ((s (string-downcase (str x))))
+        (or (equal s "t") (equal s "nil") (equal s "_")
+            (and (fx> (len s) 0) (or (fx= (byte s 0) 58) (fx= (byte s 0) 33)))))))
+
+;; Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`).
+(def xae-t12-fv-bnd-name (b)
+  (cond
+    ((symbolp b) b)
+    ((not (pairp b)) nil)
+    ((symbolp (car b)) (car b))
+    ((and (pairp (car b)) (symbolp (car (car b)))) (car (car b)))
+    (t nil)))
+
+;; Adds every name a binding or parameter list introduces to the scope map.
+(def xae-t12-fv-add-names (bs sc)
+  (if (not (pairp bs))
+    sc
+    (let ((nm (xae-t12-fv-bnd-name (car bs))))
+      (xae-t12-fv-add-names (cdr bs)
+        (if (and (symbolp nm) (not (null nm))) (put sc (string-downcase (str nm)) t) sc)))))
+
+;; Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`.
+(def xae-t12-fv-push-inits (bs sc stk)
+  (if (not (pairp bs))
+    stk
+    (let ((b (car bs)))
+      (xae-t12-fv-push-inits (cdr bs) sc
+        (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) sc) stk) stk)))))
+
+;; Pushes every form of a body list onto the scan worklist under scope `sc`.
+(def xae-t12-fv-push-body (es sc stk)
+  (if (not (pairp es))
+    stk
+    (xae-t12-fv-push-body (cdr es) sc (cons (cons (car es) sc) stk))))
+
+;; Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
+;; tokens are types rather than expressions.
+(def xae-t12-fv-lam-body (e)
+  (let ((rest (cddr e)))
+    (if (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
+             (equal (string-downcase (str (car rest))) "->"))
+      (cddr rest)
+      rest)))
+
+;; Worklist scan of an alias predicate rejecting any free value name: only the alias binder, a name bound
+;; inside the predicate and a call head (a function name) may appear.  A refined alias is expanded at every
+;; use site, so a free name would silently capture whatever the use site happens to bind under that name
+;; (`(type EqY (i64 p (= p y)))` used on `(def f ((x EqY) (y i64)) ...)` would read the caller's `y`).
+(def xae-t12-fv-scan (stk bsym (ctx str) (n i64))
+  (cond
+    ((not (pairp stk)) t)
+    ((fx> n (xae-t12-fv-lim)) t)
+    (t
+     (let* ((it (car stk))
+            (e (car it))
+            (sc (cdr it))
+            (rem (cdr stk)))
+       (cond
+         ((xae-t12-fv-literal-sym-p e) (xae-t12-fv-scan rem bsym ctx (fx+ n 1)))
+         ((symbolp e)
+          (if (or (equal (string-downcase (str e)) (string-downcase (str bsym)))
+                  (has sc (string-downcase (str e))))
+            (xae-t12-fv-scan rem bsym ctx (fx+ n 1))
+            (xae-raise
+              (cat "Type error: refinement predicate in " (cat ctx
+                (cat " references free variable " (cat (str e)
+                  (cat "; only the binder " (cat (str bsym) " and function names may appear")))))))))
+         ((not (pairp e)) (xae-t12-fv-scan rem bsym ctx (fx+ n 1)))
+         ((not (xae-proper-list-p e)) (xae-t12-fv-scan rem bsym ctx (fx+ n 1)))
+         ((not (symbolp (car e))) (xae-t12-fv-scan (xae-t12-fv-push-body e sc rem) bsym ctx (fx+ n 1)))
+         ((xae-t12-fv-opaque-head-p (string-downcase (str (car e)))) t)
+         ((xae-t12-fv-binder-head-p (string-downcase (str (car e))))
+          (let* ((hs (string-downcase (str (car e))))
+                 (bs (nth 1 e))
+                 (nsc (xae-t12-fv-add-names bs sc)))
+            (if (equal hs "lambda")
+              (xae-t12-fv-scan (xae-t12-fv-push-body (xae-t12-fv-lam-body e) nsc rem) bsym ctx (fx+ n 1))
+              (xae-t12-fv-scan
+                (xae-t12-fv-push-inits bs (if (equal hs "let") sc nsc)
+                  (xae-t12-fv-push-body (cddr e) nsc rem))
+                bsym ctx (fx+ n 1)))))
+         (t (xae-t12-fv-scan (xae-t12-fv-push-body (cdr e) sc rem) bsym ctx (fx+ n 1))))))))
+
+;; Runs the free-variable check over every predicate of one refined alias.
+(def xae-t12-fv-chk-preds (ps bsym (ctx str))
+  (if (not (pairp ps))
+    t
+    (let ((_r (xae-t12-fv-scan (list (cons (car ps) (map))) bsym ctx 0)))
+      (xae-t12-fv-chk-preds (cdr ps) bsym ctx))))
+
+;; Checks one `(type Name Target)` form: a refined target may only constrain its own binder, so a predicate
+;; naming anything else is rejected before the alias can capture it at a use site, and a predicate that names
+;; a refined alias (its own or another's) is refused rather than re-entering the alias being expanded.
+(def xae-t12-chk-alias-fv (f smap rtab)
+  (if (not (and (pairp f) (fx= (xae-proper-list-len-loop f 0) 3) (xae-t12-refine-shape-p (nth 2 f))))
+    t
+    (let* ((tgt (nth 2 f))
+           (hdr (nth 1 f))
+           (nm (cond
+                 ((and (symbolp hdr) (not (null hdr))) (string-downcase (str hdr)))
+                 ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
+                  (string-downcase (str (car hdr))))
+                 (t "")))
+           (tpset (if (and (pairp hdr) (xae-proper-list-p hdr)) (xae-tparam-set (cdr hdr) (map)) (map))))
+      (if (not (xae-t12-refine-base-p (car tgt) smap tpset))
+        t
+        (let ((hit (xae-t12-names-alias (cddr tgt) rtab (string-downcase (str (cadr tgt))))))
+          (if (null hit)
+            (xae-t12-fv-chk-preds (cddr tgt) (cadr tgt) (cat "type " nm))
+            (xae-raise (cat "Type error: refinement predicate of " (cat nm
+                            (cat " may not name the refined type alias " hit))))))))))
+
+;; First refined-alias name mentioned anywhere inside a predicate, in a value or a type position alike; such a
+;; predicate would re-enter the alias being expanded, so it fails closed instead of growing without bound.
+;; The refinement's own binder is exempt: it is a local binding that may legally share an alias's spelling.
+(def xae-t12-names-alias (e rtab (bnd str))
+  (cond
+    ((and (symbolp e) (not (null e)) (not (equal (string-downcase (str e)) bnd))
+          (has rtab (string-downcase (str e))))
+     (string-downcase (str e)))
+    ((not (pairp e)) nil)
+    (t (let ((hd (xae-t12-names-alias (car e) rtab bnd)))
+         (if (null hd) (xae-t12-names-alias (cdr e) rtab bnd) hd)))))
+
+;; Collects the lowercase name of every refined `(type Name (Base b pred ...))` alias in a program, so the
+;; self-reference check knows which names re-enter a refinement.
+(def xae-t12-collect-ref-aliases (forms smap acc)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
+        (xae-t12-collect-ref-aliases (cdr forms) smap acc)
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (or (equal hn "progn") (equal hn "module")) (xae-proper-list-p f))
+             (xae-t12-collect-ref-aliases (cdr forms) smap (xae-t12-collect-ref-aliases (cdr f) smap acc)))
+            ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
+             (xae-t12-collect-ref-aliases (cdr forms) smap
+               (xae-t12-collect-ref-aliases (list (nth 2 f)) smap acc)))
+            ((and (equal hn "type") (fx= (xae-proper-list-len-loop f 0) 3)
+                  (xae-t12-refine-shape-p (nth 2 f)))
+             (xae-t12-collect-ref-aliases (cdr forms) smap (xae-t12-add-nom (nth 1 f) acc)))
+            (t (xae-t12-collect-ref-aliases (cdr forms) smap acc))))))))
+
+;; Walks a whole expanded program applying the alias capture check to every `(type ...)` declaration, inside
+;; `progn`, `module` and rewritten `__xa_mod_top` wrappers alike.
+(def xae-t12-chk-aliases (forms smap rtab)
+  (if (not (pairp forms))
+    t
+    (let ((f (car forms)))
+      (progn
+        (if (and (pairp f) (symbolp (car f)) (not (null (car f))))
+          (let ((hn (string-downcase (str (car f)))))
+            (cond
+              ((and (or (equal hn "progn") (equal hn "module")) (xae-proper-list-p f))
+               (xae-t12-chk-aliases (cdr f) smap rtab))
+              ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
+               (xae-t12-chk-aliases (list (nth 2 f)) smap rtab))
+              ((equal hn "type") (xae-t12-chk-alias-fv f smap rtab))
+              (t t)))
+          t)
+        (xae-t12-chk-aliases (cdr forms) smap rtab)))))
+
+;; Runs the Wave-T12 static audits over a whole expanded program, after type declarations are prescanned and
+;; every annotation has already been validated.
+(def xae-t12-static-program (forms smap)
+  (progn
+    (xae-t12-chk-aliases forms smap (xae-t12-collect-ref-aliases forms smap (map)))
+    (xae-t12-walk-list forms (map) (xae-t12-collect-noms forms (map) smap) smap)))

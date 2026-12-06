@@ -638,21 +638,20 @@
           (set! pos (+ pos 1)))
         (ret (fix-word (shl slen 3)))))
 
-    ;; First JSON special in a bounded range. SIMD shifts the sign bit of ASCII 32..127 into place;
-    ;; the original sign marks non-ASCII independently. SWAR borrow cannot affect the first special lane.
+    ;; First JSON special in a bounded range. Signed `(vgt 32 w)` flags bytes < 32 and >= 128 in one `pcmpgtb`,
+    ;; ORed with quote/slash matches for a single `pmovmskb` per 16-byte chunk.
     (routine "rt_w1d_json_special" ((sp_i i64) (pos i64) (lim i64)) -> (val)
       (attrs noguard)
       (let ((sp ptr (i64->ptr sp_i)))
       (impl
         (x86-64
           (if (<= (+ pos 16) lim)
-            (let ((bias (vec i8 16) (vbcast (vec i8 16) 96))
+            (let ((v32 (vec i8 16) (vbcast (vec i8 16) 32))
                   (quote_v (vec i8 16) (vbcast (vec i8 16) 34))
                   (slash_v (vec i8 16) (vbcast (vec i8 16) 92)))
               (while (<= (+ pos 16) lim)
                 (let* ((w (vec i8 16) (vload (vec i8 16) sp pos))
-                       (marked (vec i8 16) (vor w (vor (veq w quote_v) (veq w slash_v))))
-                       (hit i64 (or (vmask marked) (xor (vmask (vadd w bias)) 65535))))
+                       (hit i64 (vmask (vor (vgt v32 w) (vor (veq w quote_v) (veq w slash_v))))))
                   (if (!= hit 0) (ret (fix-word (shl (+ pos (ctz hit)) 3)))))
                 (set! pos (+ pos 16))))))
         (portable
@@ -775,11 +774,10 @@
             (impl
               (x86-64
                 (let* ((w (vec i8 16) (vload (vec i8 16) sp lo))
-                       (bias (vec i8 16) (vbcast (vec i8 16) 96))
+                       (v32 (vec i8 16) (vbcast (vec i8 16) 32))
                        (qv (vec i8 16) (vbcast (vec i8 16) 34))
                        (sv (vec i8 16) (vbcast (vec i8 16) 92))
-                       (mk (vec i8 16) (vor w (vor (veq w qv) (veq w sv))))
-                       (hit i64 (or (vmask mk) (xor (vmask (vadd w bias)) 65535))))
+                       (hit i64 (vmask (vor (vgt v32 w) (vor (veq w qv) (veq w sv))))))
                   (if (!= hit 0) (ret (fix-word (shl (+ lo (ctz hit)) 3))))
                   (set! lo (+ lo 16))
                   (if (== lo hi) (ret (fix-word (shl hi 3))))

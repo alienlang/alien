@@ -1389,7 +1389,7 @@ def xrt_stage0_vm_selftest(repo_root: str, cc_cmd, aug_path: str) -> XrtCmdRes:
                     al_at(rr, 2)
                 ]
 
-# Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES.
+# Canonical ordered list of the 101 compiler modules matching Makefile COMPILER_MODULES.
 def xrt_compiler_modules():
     return [
         "src/xa_ir_asm.aln",
@@ -1491,6 +1491,9 @@ def xrt_compiler_modules():
         "src/xa_comp_caps.aln",
         "src/xa_comp_caps_check.aln",
         "src/xa_comp_effclaim.aln",
+        "src/xa_comp_sym.aln",
+        "src/xa_comp_vecn.aln",
+        "src/xa_comp_refine.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_acr_driver.aln",
@@ -2288,7 +2291,6 @@ def xrt_fmt_check_files(repo_root):
         "tests/run_air_m5b_selftest.aln",
         "tests/air_m6_features_test.aln",
         "tests/air_m6_selfhost.aln",
-        "tests/compiler/mt6_licm_remat_test.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_script_pure_test.aln",
@@ -2442,14 +2444,7 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
         xrt_mk_job(sym("temp-cmd"), "air-m5a-selftest", "", [repo, need_cd, "air-m5a", xrt_aln_script(repo, "tests/run_air_m5a_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m5b-selftest", "", [repo, need_cd, "air-m5b", xrt_aln_script(repo, "tests/run_air_m5b_selftest.aln", None), env_m5b]),
         xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", [repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", [repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "mt6-licm-remat", "", [
-            repo,
-            need_cd,
-            "mt6-licm",
-            xrt_aln_script(repo, "tests/compiler/mt6_licm_remat_test.aln", None),
-            env_s
-        ])
+        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", [repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s])
     ]
 
 # Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.

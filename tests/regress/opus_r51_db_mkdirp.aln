@@ -58,13 +58,13 @@
                   "--caps" "io,fs,fs-ro,try" "--lib-dir" (cat root "/lib")
                   "--file" (cat work "/probe.aln") "--run" "main") ""))
 
-;; Checks that every epoch 1 artifact of a created database is present under dir and that its LOCK file is gone,
-;; which disk-db-close removes when it releases the handle.
+;; Checks that every epoch 1 artifact of a created database is present under dir and that its LOCK file is kept:
+;; disk-db-close only releases the flock, because unlinking LOCK would let two openers lock different inodes.
 (def- r51-files-ok-p ((dir str)) -> bool !fs-ro
   (and (not (null (sys-stat (cat dir "/MANIFEST"))))
        (not (null (sys-stat (cat dir "/ckpt.1.adbc"))))
        (not (null (sys-stat (cat dir "/wal.1.adbw"))))
-       (null (sys-stat (cat dir "/LOCK")))))
+       (not (null (sys-stat (cat dir "/LOCK"))))))
 
 ;; Asserts one tier's outcomes: nested create with its epoch 1 files, a conflict on recreate, and a reopen that only
 ;; succeeds when the create handle was closed (an open handle keeps the exclusive flock and fails it as locked).
@@ -76,7 +76,7 @@
   (r51-assert (r51-line-p out (cat tier "-reopen OK\n")) (cat tier " reopen after close")
     (cat "closing the created database must release its lock so a reopen succeeds: " (r51-cut out)))
   (r51-assert (r51-files-ok-p dir) (cat tier " epoch 1 files")
-    "MANIFEST, ckpt.1.adbc and wal.1.adbw must exist after a successful create, and no LOCK after close"))
+    "MANIFEST, ckpt.1.adbc and wal.1.adbw must exist after a successful create, and LOCK must survive close"))
 
 ;; Asserts the probe outcomes for both tiers, a database path that is a regular file, and an empty path.
 (def- r51-check ((out str) (work str)) -> bool (!fs-ro)

@@ -738,9 +738,15 @@
                    (put acc tname (vec (xaf-type-hdr-tparams hdr-nd) (xaf-item-node (nth 2 xs)) owner tname))))))
             ((and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
                   (pairp (cdr xs)))
-             (let ((sname (xaf-type-hdr-name (xaf-item-node (cadr xs)))))
+             (let* ((hdr-nd (xaf-item-node (cadr xs)))
+                    (sname (xaf-type-hdr-name hdr-nd))
+                    (tag (if (and (eq (at hdr-nd 0) 'list)
+                                  (pairp (at hdr-nd 1))
+                                  (pairp (cdr (at hdr-nd 1))))
+                           'nominal-param
+                           'nominal)))
                (xaf-collect-scope-types (cdr items) owner
-                 (if (or (null sname) (has acc sname)) acc (put acc sname 'nominal)))))
+                 (if (or (null sname) (has acc sname)) acc (put acc sname tag)))))
             (t (xaf-collect-scope-types (cdr items) owner acc))))
         (xaf-collect-scope-types (cdr items) owner acc)))))
 
@@ -1189,6 +1195,110 @@
     (xaf-push-type-items (cdr items) tmap tps top-p
       (cons (vec (xaf-item-node (car items)) tmap tps top-p) stk))))
 
+;; Recognize nominal `struct`/`data` entries (0-arity or parameterized) in a scope type table.
+(def xaf-nominal-entry-p (ent)
+  (or (eq ent 'nominal) (eq ent 'nominal-param)))
+
+;; Recognize a singleton symbol literal type (`'ok` or `(quote ok)`).
+(def xaf-is-singleton-type-p (nd)
+  (let ((k (at nd 0)))
+    (cond
+      ((eq k 'quote)
+       (and (equal (at nd 1) "'")
+            (xaf-is-sym-node (xaf-item-node (at nd 2)))))
+      ((eq k 'list)
+       (let ((items (at nd 1)))
+         (and (pairp items)
+              (pairp (cdr items))
+              (null (cddr items))
+              (equal (xaf-sym-low (xaf-item-node (car items))) "quote")
+              (xaf-is-sym-node (xaf-item-node (cadr items))))))
+      (t nil))))
+
+;; Check whether any item in a union type arm list is a singleton symbol literal type.
+(def xaf-items-have-singleton-type-p ((items (list vec))) -> bool
+  (xaf-any-p items (lambda (it) (xaf-is-singleton-type-p (xaf-item-node it)))))
+
+;; Recognize built-in non-parameterized atomic base types valid as refinement bases.
+(def xaf-is-atomic-base-type-p (s)
+  (or (equal s "i64") (equal s "int") (equal s "fixnum")
+      (equal s "f64") (equal s "float") (equal s "num") (equal s "number")
+      (equal s "str") (equal s "string") (equal s "bool") (equal s "boolean")
+      (equal s "sym") (equal s "symbol") (equal s "bytes") (equal s "slice")
+      (equal s "any")))
+
+;; Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments).
+(def xaf-is-type-ctor-head-p (s)
+  (or (equal s "?") (equal s "list") (equal s "vec") (equal s "vector")
+      (equal s "pvec") (equal s "map") (equal s "pair") (equal s "tuple")
+      (equal s "future") (equal s "fn") (equal s "function") (equal s "values")
+      (equal s "pid") (equal s "chan")
+      (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
+      (equal s "i32-vec") (equal s "u8-vec")))
+
+;; Reject parameterized type constructors, keywords, and parameterized user types as refinement bases.
+(def xaf-is-refinement-base-sym-p (s tmap)
+  (and (not (null s))
+       (fx> (len s) 0)
+       (not (fx= (byte s 0) 58))
+       (not (fx= (byte s 0) 33))
+       (not (or (equal s "or") (xaf-is-type-ctor-head-p s)
+                (equal s "quote") (equal s "quasiquote")
+                (equal s "unquote") (equal s "unquote-splicing")
+                (equal s "struct") (equal s "defstruct") (equal s "data")
+                (equal s "type") (equal s "module") (equal s "import")
+                (equal s "trait") (equal s "impl") (equal s "->")
+                (equal s "nil") (equal s "t") (equal s "_")))
+       (if (and (not (null tmap)) (has tmap s))
+         (let ((ent (get tmap s)))
+           (cond
+             ((eq ent 'nominal) t)
+             ((eq ent 'nominal-param) nil)
+             (t (fx= (map-len (at ent 0)) 0))))
+         t)))
+
+;; Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
+;; non-nil symbol binder, and all predicate elements are non-empty pair expressions; unknown imported
+;; heads additionally require the binder to occur in the predicates and reject type-constructor arms.
+(def xaf-is-refinement-type-p (nd tmap)
+  (and (eq (at nd 0) 'list)
+       (let ((items (at nd 1)))
+         (and (pairp items)
+              (pairp (cdr items))
+              (pairp (cddr items))
+              (let ((base (xaf-item-node (car items)))
+                    (binder (xaf-item-node (cadr items)))
+                    (preds (cddr items)))
+                (and (xaf-is-sym-node base)
+                     (let ((bs (at base 2)))
+                       (and (xaf-is-refinement-base-sym-p bs tmap)
+                            (xaf-is-sym-node binder)
+                            (let ((bnm (at binder 2)))
+                              (and (not (equal bnm "nil"))
+                                   (not (xaf-is-kw-sym-p binder))
+                                   (xaf-all-p preds
+                                     (lambda (it)
+                                       (let ((pnd (xaf-item-node it)))
+                                         (and (eq (at pnd 0) 'list) (pairp (at pnd 1))))))
+                                   (or (xaf-is-atomic-base-type-p bs)
+                                       (and (not (null tmap)) (has tmap bs))
+                                       (and (xaf-items-mention-sym preds bnm)
+                                            (xaf-all-p preds
+                                              (lambda (it)
+                                                (let ((ph (xaf-list-head-low (xaf-item-node it))))
+                                                  (or (null ph) (not (xaf-is-type-ctor-head-p ph))))))))))))))))))
+
+;; Check whether an untouched single-line CST node extends past the given column budget.
+(def xaf-node-over-col-p (nd src limit)
+  (let ((st (xaf-node-start nd)))
+    (and (fx>= st 0)
+         (not (null src))
+         (let* ((en (xaf-node-end nd))
+                (col (xaf-node-col nd))
+                (nl (bytes-find-byte src st 10)))
+           (and (or (fx< nl 0) (fx>= nl en))
+                (fx> (fx+ col (fx- en st)) limit))))))
+
 ;; Return true when a parameterized type alias body can expose a type argument at top-level position.
 (def xaf-type-alias-arg-top-p (ebody etps ntmap)
   (cond
@@ -1200,7 +1310,7 @@
          (let ((hs (at hd 2)))
            (or (equal hs "or")
                (and (not (xaf-is-builtin-type-name-p hs))
-                    (not (and (not (null ntmap)) (eq (get ntmap hs) 'nominal)))))))))
+                    (not (and (not (null ntmap)) (xaf-nominal-entry-p (get ntmap hs))))))))))
     (t nil)))
 
 ;; True when a `!`-prefixed type argument names an effect variable declared by a header in this file
@@ -1232,7 +1342,7 @@
               (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))
              ((and (not (null tmap)) (has tmap s))
               (let ((ent (get tmap s)))
-                (if (or (eq ent 'nominal) (fx> (map-len (at ent 0)) 0))
+                (if (or (xaf-nominal-entry-p ent) (fx> (map-len (at ent 0)) 0))
                   (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
                   (let* ((eowner (at ent 2))
                          (ckey (cat (str (len eowner)) ":" eowner ":" (at ent 3))))
@@ -1257,12 +1367,16 @@
                  (let ((hs (at hd-nd 2)))
                    (cond
                      ((xaf-bang-type-sym-p hs) t)
-                     ((or (equal hs "struct") (equal hs "fn") (equal hs "function"))
+                     ((or (equal hs "struct") (equal hs "fn") (equal hs "function") (equal hs "quote"))
                       (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))
+                     ((xaf-is-refinement-type-p nd tmap)
+                      (xaf-node-has-bang-type-loop
+                        (cons (vec hd-nd tmap tps top-p) rem)
+                        all-tmaps has-ext-imp evars seen))
                      ((and (not (and (not (null tps)) (has tps hs)))
                            (not (null tmap)) (has tmap hs))
                       (let ((ent (get tmap hs)))
-                        (if (eq ent 'nominal)
+                        (if (xaf-nominal-entry-p ent)
                           (xaf-node-has-bang-type-loop
                             (xaf-push-type-items args tmap tps nil rem)
                             all-tmaps has-ext-imp evars seen)
@@ -1388,6 +1502,10 @@
 ;; Create a synthetic list CST node (start=-1) that will be formatted by the emitter.
 (def xaf-mk-list-node (items trail)
   (vec 'list items trail -1 -1 -1))
+
+;; Create a synthetic type-position singleton `(or ...)` list node tagged for 88-column layout.
+(def xaf-mk-type-or-node (items trail)
+  (vec 'list items trail -1 -1 -1 'type-or))
 
 ;;; ============================================================================
 ;;; Section 4: Semantics-Preserving AST Flattening Transforms

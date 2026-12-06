@@ -453,8 +453,8 @@
                          (cat pad "else:\n" (xar-emit-ret-str "None" mode (fx+ lvl 1) lang)))))
              (bytes-concat (reverse (cons tail acc))))
            (let ((tail (if first
-                         (xar-emit-ret-str (xar-lit-nil lang) mode lvl lang)
-                         (cat pad "} else {\n" (xar-emit-ret-str (xar-lit-nil lang) mode (fx+ lvl 1) lang) pad "}\n"))))
+                         (xar-emit-ret-str (xar-t12-case-fallback lang) mode lvl lang)
+                         (cat pad "} else {\n" (xar-emit-ret-str (xar-t12-case-fallback lang) mode (fx+ lvl 1) lang) pad "}\n"))))
              (bytes-concat (reverse (cons tail acc)))))))
       ((or first (equal lang "py")) (bytes-concat (reverse acc)))
       (t
@@ -1286,8 +1286,10 @@
 ;; scopes and bounds those enclosing type parameters without declaring them on this definition.
 (def xar-render-defun-env-ex (form is-local is-macro env0 stbl lang)
   (bind (_fn-sym fn-raw tparams0) (xar-split-fn-hdr (cadr form))
-    (bind (tparams evars) (xar-partition-tparams tparams0)
-      (let* ((params (car (cddr form)))
+    (bind (tparams-all evars) (xar-partition-tparams tparams0)
+      (let* ((lenvs (xar-t12-len-tparams form tparams-all))
+             (tparams (xar-t12-strip-len-tps tparams-all lenvs nil))
+             (params (car (cddr form)))
              (rest (cdr (cddr form)))
              (kw (xar-env-kw env0))
              (cm (xar-env-curmod env0))
@@ -1304,7 +1306,7 @@
           (let* ((outer (if (null stbl) nil (get stbl "__outer_tparams")))
                  (otps (xar-tparam-strs outer nil))
                  (onames (if (null stbl) nil (get stbl "__outer_tp_names")))
-                 (tpset (xar-outer-tpset otps onames kw tpset0))
+                 (tpset (xar-t12-tpset-with-lens (xar-outer-tpset otps onames kw tpset0) lenvs))
                  (stbl-in (if (null outer) stbl (del (del stbl "__outer_tparams") "__outer_tp_names")))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                  (bounds (xar-tparam-bounds tparams cmap nil))

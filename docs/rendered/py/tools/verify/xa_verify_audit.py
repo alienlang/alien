@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -112,7 +112,9 @@ def xan_canon_prim_type_expr(ty):
         hd = head(ty)
         hs = string_downcase(str(hd))
         n = xan_proper_list_len(ty)
-        if (al_eq(hd, sym("__xan_nom")) or al_equal(hs, "struct")):
+        if al_eq(hd, sym("quote")):
+            return ty
+        elif (al_eq(hd, sym("__xan_nom")) or al_equal(hs, "struct")):
             return ty
         elif (al_equal(hs, "fn") and
             (al_num_eq(n, 3) or al_num_eq(n, 4)) and
@@ -312,7 +314,19 @@ def xan_type_expr_p_in(expr, tmap, tparams, ep_set, intarg, allow_nom, allow_val
         s = string_downcase(str(hd))
         bs = xan_unbang_type_str(hd)
         n = xan_proper_list_len(args)
-        if (al_truthy(allow_nom) and al_eq(hd, sym("__xan_nom"))):
+        if (al_eq(hd, sym("quote")) and al_num_eq(n, 1)):
+            return (xan_t12_symlit_p(expr) if (intarg is None) else None)
+        elif al_eq(hd, sym("__xan_ref")):
+            return (
+                (
+                    xan_type_expr_p_in(head(args), tmap, tparams, ep_set, intarg, allow_nom, None)
+                    if (n >= 3)
+                    else None
+                )
+                if al_truthy(allow_nom)
+                else None
+            )
+        elif (al_truthy(allow_nom) and al_eq(hd, sym("__xan_nom"))):
             return (
                 (
                     (
@@ -331,7 +345,11 @@ def xan_type_expr_p_in(expr, tmap, tparams, ep_set, intarg, allow_nom, allow_val
             elif al_equal(s, "!vec"):
                 return (
                     xan_type_expr_p_in(head(args), tmap, tparams, ep_set, True, allow_nom, None)
-                    if al_truthy((True if al_num_eq(n, 1) else (xan_tylen_lit_p(head(tail(args))) if al_num_eq(n, 2) else None)))
+                    if al_truthy((
+                        True
+                        if al_num_eq(n, 1)
+                        else (xan_t12_tylen_slot_p(head(tail(args)), tparams) if al_num_eq(n, 2) else None)
+                    ))
                     else None
                 )
             elif al_equal(s, "!map"):
@@ -341,15 +359,19 @@ def xan_type_expr_p_in(expr, tmap, tparams, ep_set, intarg, allow_nom, allow_val
                     else None
                 )
             elif al_truthy(xan_packed_vec_base_p(bs)):
-                return (xan_tylen_lit_p(head(args)) if al_num_eq(n, 1) else None)
+                return (xan_t12_tylen_slot_p(head(args), tparams) if al_num_eq(n, 1) else None)
             else:
                 return None
         elif al_truthy(xan_packed_vec_base_p(s)):
-            return (xan_tylen_lit_p(head(args)) if al_num_eq(n, 1) else None)
+            return (xan_t12_tylen_slot_p(head(args), tparams) if al_num_eq(n, 1) else None)
         elif al_equal(s, "vec"):
             return (
                 xan_type_expr_p_in(head(args), tmap, tparams, ep_set, True, allow_nom, None)
-                if al_truthy((True if al_num_eq(n, 1) else (xan_tylen_lit_p(head(tail(args))) if al_num_eq(n, 2) else None)))
+                if al_truthy((
+                    True
+                    if al_num_eq(n, 1)
+                    else (xan_t12_tylen_slot_p(head(tail(args)), tparams) if al_num_eq(n, 2) else None)
+                ))
                 else None
             )
         elif (al_equal(s, "list") or
@@ -363,7 +385,15 @@ def xan_type_expr_p_in(expr, tmap, tparams, ep_set, intarg, allow_nom, allow_val
                 else None
             )
         elif al_equal(s, "or"):
-            return (xan_or_type_args_p(args, tmap, tparams, ep_set, allow_nom, None) if (n >= 2) else None)
+            return (
+                (
+                    xan_or_type_args_p(xan_t12_drop_quoted(args, None), tmap, tparams, ep_set, allow_nom, xan_t12_any_quoted_p(args))
+                    if al_truthy(xan_t12_or_symlits_ok_p(args, al_bool((intarg is None))))
+                    else None
+                )
+                if (n >= 2)
+                else None
+            )
         elif (al_equal(s, "map") or al_equal(s, "pair")):
             return (
                 xan_type_expr_list_p(args, tmap, tparams, ep_set, True, allow_nom, None)
@@ -491,7 +521,7 @@ def xan_flatten_union_kinds(ks, has_nil, acc):
 def xan_make_union_kind(ks):
     fr = xan_flatten_union_kinds(ks, None, None)
     has_nil = head(fr)
-    ms = tail(fr)
+    ms = xan_t12_merge_symsets(tail(fr))
     if (ms is None):
         if al_truthy(has_nil):
             return sym("null")
@@ -517,6 +547,8 @@ def xan_or_member_kinds_in(xs, smap, dmap, tp_bind, acc):
         x = head(xs)
         if (x is None):
             return xan_or_member_kinds_in(tail(xs), smap, dmap, tp_bind, cons(sym("null"), acc))
+        elif al_truthy(xan_t12_symlit_p(x)):
+            return xan_or_member_kinds_in(tail(xs), smap, dmap, tp_bind, cons(cons(sym("symset"), [xan_t12_symlit_name(x)]), acc))
         else:
             k = xan_type_kind_in(x, smap, dmap, tp_bind, True)
             if (k is None):
@@ -524,96 +556,115 @@ def xan_or_member_kinds_in(xs, smap, dmap, tp_bind, acc):
             else:
                 return xan_or_member_kinds_in(tail(xs), smap, dmap, tp_bind, cons(k, acc))
 
+# Canonicalize a bare type NAME: a bound type parameter, a '!'-unique container, a builtin scalar or container,
+# or a 0-arity declared struct or data type. A user declaration of `num`/`number` shadows the numeric builtin.
+# local
+def xan_type_kind_name(expr, smap, dmap):
+    s = string_downcase(str(expr))
+    if ((al_equal(s, "num") or al_equal(s, "number")) and
+        (not (smap is None)) and
+        (expr in smap) and
+        al_num_eq(xan_proper_list_len(al_at(smap.get(expr), 0)), 0)):
+        return cons(sym("struct"), cons(expr, None))
+    elif ((al_equal(s, "num") or al_equal(s, "number")) and
+        (not (dmap is None)) and
+        (expr in dmap) and
+        al_num_eq(xan_proper_list_len(al_at(dmap.get(expr), 0)), 0)):
+        return cons(sym("data"), cons(expr, None))
+    elif (al_equal(s, "i64") or al_equal(s, "fixnum")):
+        return sym("int")
+    elif (al_equal(s, "int") or al_equal(s, "integer")):
+        return sym("exint")
+    elif (al_equal(s, "num") or al_equal(s, "number")):
+        return sym("num")
+    elif (al_equal(s, "f64") or al_equal(s, "float")):
+        return sym("float")
+    elif (al_equal(s, "bool") or al_equal(s, "boolean")):
+        return sym("bool")
+    elif (al_equal(s, "str") or al_equal(s, "string")):
+        return sym("str")
+    elif (al_equal(s, "sym") or al_equal(s, "symbol")):
+        return sym("sym")
+    elif al_equal(s, "slice"):
+        return sym("slice")
+    elif al_equal(s, "pid"):
+        return sym("pid")
+    elif al_equal(s, "i64-vec"):
+        return sym("i64vec")
+    elif al_equal(s, "i32-vec"):
+        return sym("i32vec")
+    elif al_equal(s, "u8-vec"):
+        return sym("u8vec")
+    elif al_equal(s, "f32-vec"):
+        return sym("f32vec")
+    elif al_equal(s, "f64-vec"):
+        return sym("f64vec")
+    elif (al_equal(s, "vec") or al_equal(s, "vector")):
+        return sym("vec")
+    elif al_equal(s, "pvec"):
+        return sym("pvec")
+    elif al_equal(s, "map"):
+        return sym("map")
+    elif al_equal(s, "list"):
+        return sym("list")
+    elif al_equal(s, "pair"):
+        return sym("pair")
+    elif (al_equal(s, "fn") or al_equal(s, "function")):
+        return sym("fn")
+    elif (al_equal(s, "any") or al_equal(s, "val")):
+        return sym("any")
+    elif al_equal(s, "future"):
+        return None
+    elif ((not (smap is None)) and
+        (expr in smap) and
+        al_num_eq(xan_proper_list_len(al_at(smap.get(expr), 0)), 0)):
+        return cons(sym("struct"), cons(expr, None))
+    elif ((not (dmap is None)) and
+        (expr in dmap) and
+        al_num_eq(xan_proper_list_len(al_at(dmap.get(expr), 0)), 0)):
+        return cons(sym("data"), cons(expr, None))
+    else:
+        return None
+
+# Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
+# before falling back to the ordinary type-name table.
+# local
+def xan_type_kind_sym(expr, smap, dmap, tp_bind, intarg):
+    if ((not (tp_bind is None)) and (expr in tp_bind)):
+        return tp_bind.get(expr)
+    elif al_truthy(xan_sym_bang_p(expr)):
+        if (al_truthy(intarg) or (not al_truthy(xan_valid_bang_type_p(expr)))):
+            return None
+        else:
+            s = xan_unbang_type_str(expr)
+            if al_equal(s, "vec"):
+                return sym("vec")
+            elif al_equal(s, "map"):
+                return sym("map")
+            else:
+                return xan_packed_vec_kind(s)
+    else:
+        return xan_type_kind_name(expr, smap, dmap)
+
 # Canonicalize a validated type expression into internal kind representation while enforcing top-level-only '!'.
 def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
     if (expr is None):
         return None
     elif symbolp(expr):
-        if ((not (tp_bind is None)) and (expr in tp_bind)):
-            return tp_bind.get(expr)
-        elif al_truthy(xan_sym_bang_p(expr)):
-            if (al_truthy(intarg) or (not al_truthy(xan_valid_bang_type_p(expr)))):
-                return None
-            else:
-                s = xan_unbang_type_str(expr)
-                if al_equal(s, "vec"):
-                    return sym("vec")
-                elif al_equal(s, "map"):
-                    return sym("map")
-                else:
-                    return xan_packed_vec_kind(s)
-        else:
-            s = string_downcase(str(expr))
-            if ((al_equal(s, "num") or al_equal(s, "number")) and
-                (not (smap is None)) and
-                (expr in smap) and
-                al_num_eq(xan_proper_list_len(al_at(smap.get(expr), 0)), 0)):
-                return cons(sym("struct"), cons(expr, None))
-            elif ((al_equal(s, "num") or al_equal(s, "number")) and
-                (not (dmap is None)) and
-                (expr in dmap) and
-                al_num_eq(xan_proper_list_len(al_at(dmap.get(expr), 0)), 0)):
-                return cons(sym("data"), cons(expr, None))
-            elif (al_equal(s, "i64") or al_equal(s, "fixnum")):
-                return sym("int")
-            elif (al_equal(s, "int") or al_equal(s, "integer")):
-                return sym("exint")
-            elif (al_equal(s, "num") or al_equal(s, "number")):
-                return sym("num")
-            elif (al_equal(s, "f64") or al_equal(s, "float")):
-                return sym("float")
-            elif (al_equal(s, "bool") or al_equal(s, "boolean")):
-                return sym("bool")
-            elif (al_equal(s, "str") or al_equal(s, "string")):
-                return sym("str")
-            elif (al_equal(s, "sym") or al_equal(s, "symbol")):
-                return sym("sym")
-            elif al_equal(s, "slice"):
-                return sym("slice")
-            elif al_equal(s, "pid"):
-                return sym("pid")
-            elif al_equal(s, "i64-vec"):
-                return sym("i64vec")
-            elif al_equal(s, "i32-vec"):
-                return sym("i32vec")
-            elif al_equal(s, "u8-vec"):
-                return sym("u8vec")
-            elif al_equal(s, "f32-vec"):
-                return sym("f32vec")
-            elif al_equal(s, "f64-vec"):
-                return sym("f64vec")
-            elif (al_equal(s, "vec") or al_equal(s, "vector")):
-                return sym("vec")
-            elif al_equal(s, "pvec"):
-                return sym("pvec")
-            elif al_equal(s, "map"):
-                return sym("map")
-            elif al_equal(s, "list"):
-                return sym("list")
-            elif al_equal(s, "pair"):
-                return sym("pair")
-            elif (al_equal(s, "fn") or al_equal(s, "function")):
-                return sym("fn")
-            elif (al_equal(s, "any") or al_equal(s, "val")):
-                return sym("any")
-            elif al_equal(s, "future"):
-                return None
-            elif ((not (smap is None)) and
-                (expr in smap) and
-                al_num_eq(xan_proper_list_len(al_at(smap.get(expr), 0)), 0)):
-                return cons(sym("struct"), cons(expr, None))
-            elif ((not (dmap is None)) and
-                (expr in dmap) and
-                al_num_eq(xan_proper_list_len(al_at(dmap.get(expr), 0)), 0)):
-                return cons(sym("data"), cons(expr, None))
-            else:
-                return None
+        return xan_type_kind_sym(expr, smap, dmap, tp_bind, intarg)
     elif (pairp(expr) and al_truthy(xan_proper_list_p(expr)) and symbolp(head(expr))):
         hd = head(expr)
         args = tail(expr)
         s = string_downcase(str(hd))
         n = xan_proper_list_len(args)
-        if (al_eq(hd, sym("__xan_nom")) and al_num_eq(n, 1) and symbolp(head(args))):
+        if (al_eq(hd, sym("quote")) and
+            al_num_eq(n, 1) and
+            (intarg is None) and
+            al_truthy(xan_t12_symlit_p(expr))):
+            return cons(sym("symset"), [xan_t12_symlit_name(expr)])
+        elif (al_eq(hd, sym("__xan_ref")) and (n >= 3)):
+            return xan_type_kind_in(head(args), smap, dmap, tp_bind, intarg)
+        elif (al_eq(hd, sym("__xan_nom")) and al_num_eq(n, 1) and symbolp(head(args))):
             nm = head(args)
             if ((not (smap is None)) and
                 (nm in smap) and
@@ -629,7 +680,7 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
             if (not (intarg is None)):
                 return None
             elif (al_equal(s, "!vec") and
-                (al_num_eq(n, 1) or (al_num_eq(n, 2) and al_truthy(xan_tylen_lit_p(head(tail(args))))))):
+                (al_num_eq(n, 1) or (al_num_eq(n, 2) and al_truthy(xan_t12_tylen_slot_k_p(head(tail(args))))))):
                 ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
                 if (ek is None):
                     return None
@@ -644,13 +695,13 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
                     return cons(sym("map"), cons(kk, vk))
             elif (al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(hd))) and
                 al_num_eq(n, 1) and
-                al_truthy(xan_tylen_lit_p(head(args)))):
+                al_truthy(xan_t12_tylen_slot_k_p(head(args)))):
                 return xan_packed_vec_kind(xan_unbang_type_str(hd))
             else:
                 return None
         elif (al_truthy(xan_packed_vec_base_p(s)) and
             al_num_eq(n, 1) and
-            al_truthy(xan_tylen_lit_p(head(args)))):
+            al_truthy(xan_t12_tylen_slot_k_p(head(args)))):
             return xan_packed_vec_kind(s)
         elif (al_equal(s, "?") and al_num_eq(n, 1)):
             ik = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
@@ -697,7 +748,7 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
             else:
                 return cons(sym("list"), ek)
         elif (al_equal(s, "vec") and
-            (al_num_eq(n, 1) or (al_num_eq(n, 2) and al_truthy(xan_tylen_lit_p(head(tail(args))))))):
+            (al_num_eq(n, 1) or (al_num_eq(n, 2) and al_truthy(xan_t12_tylen_slot_k_p(head(tail(args))))))):
             ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
             if (ek is None):
                 return None
@@ -990,6 +1041,10 @@ def xan_kind_compat_p(actual, expected):
     elif (al_eq(expected, sym("num")) and
         (al_truthy(xan_int_k_p(actual)) or al_eq(actual, sym("float")))):
         return True
+    elif (al_truthy(xan_t12_symset_k_p(actual)) and al_eq(expected, sym("sym"))):
+        return True
+    elif (al_truthy(xan_t12_symset_k_p(actual)) and al_truthy(xan_t12_symset_k_p(expected))):
+        return xan_t12_names_subset_p(tail(actual), tail(expected))
     elif al_truthy(xan_union_kind_p(actual)):
         return xan_kind_all_compat_p(tail(actual), expected)
     elif (al_truthy(xan_opt_kind_p(actual)) and al_truthy(xan_union_kind_p(expected))):
@@ -1274,7 +1329,9 @@ def xan_subst_type(ty, subst):
         hd = head(ty)
         hs = string_downcase(str(hd))
         n = xan_proper_list_len(ty)
-        if (al_eq(hd, sym("__xan_nom")) or al_equal(hs, "struct")):
+        if al_eq(hd, sym("quote")):
+            return ty
+        elif (al_eq(hd, sym("__xan_nom")) or al_equal(hs, "struct")):
             return ty
         elif (al_truthy(xan_sym_bang_p(hd)) and
             (not al_equal(hs, "!vec")) and
@@ -1367,7 +1424,9 @@ def xan_norm_type_expr(ty, tmap, amap, tp_set, visiting, norm_map):
         hs = string_downcase(str(hd))
         args = tail(ty)
         n = xan_proper_list_len(ty)
-        if (al_equal(hs, "?") and al_num_eq(n, 2)):
+        if al_eq(hd, sym("quote")):
+            return cons(True, cons(ty, norm_map))
+        elif (al_equal(hs, "?") and al_num_eq(n, 2)):
             return xan_let_ok(
                 (ir(xan_norm_type_expr(head(args), tmap, amap, tp_set, visiting, norm_map)))(),
                 cons(True, cons(xan_collapse_opt_type(head(ir)), tail(ir)))
@@ -1495,6 +1554,8 @@ def xan_expand_type(ty, norm_amap, tp_set):
         n = xan_proper_list_len(ty)
         if al_eq(hd, sym("__xan_nom")):
             return cons(True, ty)
+        elif al_eq(hd, sym("quote")):
+            return cons(True, ty)
         elif (al_equal(hs, "?") and al_num_eq(n, 2)):
             return xan_let_ok(
                 (ir(xan_expand_type(head(args), norm_amap, tp_set)))(),
@@ -1531,16 +1592,21 @@ def xan_expand_type(ty, norm_amap, tp_set):
         return cons(True, ty)
 
 # Return true if a type expression is a length-indexed vector form such as (i64-vec N), (!u8-vec N) or (vec T N).
-def xan_tylen_indexed_p(ty):
+# The index is today's literal or, since Wave-T12, a length VARIABLE bound by the enclosing generic header.
+def xan_tylen_indexed_p(ty, tp_set):
     return (
         (
             (
                 (
                     lambda bs, n:
                         al_or(
-                            ((xan_tylen_lit_p(nth(2, ty)) if al_num_eq(n, 2) else None) if al_equal(bs, "vec") else None),
+                            (
+                                (xan_t12_tylen_slot_p(nth(2, ty), tp_set) if al_num_eq(n, 2) else None)
+                                if al_equal(bs, "vec")
+                                else None
+                            ),
                             lambda: (
-                                (xan_tylen_lit_p(head(tail(ty))) if al_num_eq(n, 1) else None)
+                                (xan_t12_tylen_slot_p(head(tail(ty)), tp_set) if al_num_eq(n, 1) else None)
                                 if al_truthy(xan_packed_vec_base_p(bs))
                                 else None
                             )
@@ -1557,67 +1623,73 @@ def xan_tylen_indexed_p(ty):
     )
 
 # Walk every cons cell of a type expression looking for a length index the verifier would not discharge.
-def xan_tylen_free_loop(stk):
+def xan_tylen_free_loop(stk, tp_set):
     if (stk is None):
         return True
     else:
         e = head(stk)
         rem = tail(stk)
         if (not pairp(e)):
-            return xan_tylen_free_loop(rem)
-        elif al_truthy(xan_tylen_indexed_p(e)):
+            return xan_tylen_free_loop(rem, tp_set)
+        elif al_truthy(xan_tylen_indexed_p(e, tp_set)):
             return None
         else:
-            return xan_tylen_free_loop(cons(head(e), cons(tail(e), rem)))
+            return xan_tylen_free_loop(cons(head(e), cons(tail(e), rem)), tp_set)
 
 # Recognize a length index whose base carries no modelled length builtin, which today is exactly the float-lane
 # packed vectors (`(f64-vec N)`, `(f32-vec N)`, and their `!`-unique spellings). The verifier models no float lanes,
 # so such an index can never become a checked obligation and must fail closed instead of passing vacuously.
-def xan_tylen_unmodelled_p(ty):
+# A SYMBOLIC index on a float lane is a well-formed annotation that simply contributes nothing (Wave-T12 #5),
+# so only a LITERAL index on an unmodelled lane keeps today's hard rejection and its exact message.
+def xan_tylen_unmodelled_p(ty, tp_set):
     return (
-        al_bool((xan_tylen_len_op(xan_unbang_type_str(head(ty))) is None))
-        if al_truthy(xan_tylen_indexed_p(ty))
+        (
+            al_bool((xan_tylen_len_op(xan_unbang_type_str(head(ty))) is None))
+            if al_truthy(xan_t12_tylen_literal_index_p(ty))
+            else None
+        )
+        if al_truthy(xan_tylen_indexed_p(ty, tp_set))
         else None
     )
 
 # Walk every cons cell of a type expression looking for a length index on unmodelled float lanes, so the rejection
 # names its real cause instead of the generic unchecked-index message.
-def xan_tylen_unmodelled_loop(stk):
+def xan_tylen_unmodelled_loop(stk, tp_set):
     if (stk is None):
         return None
     else:
         e = head(stk)
         rem = tail(stk)
         if (not pairp(e)):
-            return xan_tylen_unmodelled_loop(rem)
-        elif al_truthy(xan_tylen_unmodelled_p(e)):
+            return xan_tylen_unmodelled_loop(rem, tp_set)
+        elif al_truthy(xan_tylen_unmodelled_p(e, tp_set)):
             return True
         else:
-            return xan_tylen_unmodelled_loop(cons(head(e), cons(tail(e), rem)))
+            return xan_tylen_unmodelled_loop(cons(head(e), cons(tail(e), rem)), tp_set)
 
 # True when a type expression nowhere carries a length index the verifier cannot model.
-def xan_tylen_modelled_ok_p(ty):
-    return al_bool((xan_tylen_unmodelled_loop([ty]) is None))
+def xan_tylen_modelled_ok_p(ty, tp_set):
+    return al_bool((xan_tylen_unmodelled_loop([ty], tp_set) is None))
 
 # Enforce that a length index appears only where the verifier turns it into a checked obligation: the top level of
 # a parameter type (implicit requires) or of a def return type (implicit ensures), and only on a base whose length
 # the verifier models. Everywhere else it fails closed, so no field, variant, binder, nested annotation or
 # unmodelled float lane can assert a length nothing proves. In an effectful signature the index is inert:
 # effectful bodies raise no VCs and pure code cannot call them, so nothing assumes it.
-def xan_tylen_pos_ok_p(ty, allow_top):
+def xan_tylen_pos_ok_p(ty, allow_top, tp_set):
     if (al_truthy(allow_top) and
-        al_truthy(xan_tylen_indexed_p(ty)) and
-        (not al_truthy(xan_tylen_unmodelled_p(ty)))):
-        return xan_tylen_free_loop([tail(ty)])
+        al_truthy(xan_tylen_indexed_p(ty, tp_set)) and
+        (not al_truthy(xan_tylen_unmodelled_p(ty, tp_set)))):
+        return xan_tylen_free_loop([tail(ty)], tp_set)
     else:
-        return xan_tylen_free_loop([ty])
+        return xan_tylen_free_loop([ty], tp_set)
 
 # Admit an expanded type only if every length index is on a modelled base and sits where the caller discharges it.
 # local
-def xan_check_tylen_exp(exp, ctx, allow_len):
-    if (not al_truthy(xan_tylen_modelled_ok_p(exp))):
+def xan_check_tylen_exp(exp, ctx, allow_len, tp_set):
+    if (not al_truthy(xan_tylen_modelled_ok_p(exp, tp_set))):
         return cons(None, ("Unmodelled float-lane length index in " + ctx + ": " + str(exp)))
-    elif (not al_truthy(xan_tylen_pos_ok_p(exp, allow_len))):
+    elif (not al_truthy(xan_tylen_pos_ok_p(exp, allow_len, tp_set))):
         return cons(None, ("Unchecked vector length index in " + ctx + ": " + str(exp)))
     else:
         return cons(True, exp)
@@ -1629,11 +1701,11 @@ def xan_resolve_type_expr_in(ty, tmap, norm_amap, tp_set, ep_set, ctx, allow_len
         return cons(None, ("Invalid type in " + ctx + ": " + str(ty)))
     else:
         return xan_let_ok(
-            (exp(xan_expand_type(ty, norm_amap, tp_set)))(),
+            (_rf(xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_len)))(exp(xan_expand_type(ty, norm_amap, tp_set))),
             (
                 cons(None, ("Invalid expanded type in " + ctx + ": " + str(exp)))
                 if (not al_truthy(xan_type_expr_expanded_p(exp, tmap, tp_set, ep_set, None)))
-                else xan_check_tylen_exp(exp, ctx, allow_len)
+                else xan_check_tylen_exp(exp, ctx, allow_len, tp_set)
             )
         )
 
@@ -1652,11 +1724,11 @@ def xan_resolve_ret_type_expr_in(ty, tmap, norm_amap, tp_set, ep_set, ctx, allow
         return cons(None, ("Invalid return type in " + ctx + ": " + str(ty)))
     else:
         return xan_let_ok(
-            (exp(xan_expand_type(ty, norm_amap, tp_set)))(),
+            (_rf(xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_len)))(exp(xan_expand_type(ty, norm_amap, tp_set))),
             (
                 cons(None, ("Invalid expanded return type in " + ctx + ": " + str(exp)))
                 if (not al_truthy(xan_type_expr_expanded_p(exp, tmap, tp_set, ep_set, True)))
-                else xan_check_tylen_exp(exp, ctx, allow_len)
+                else xan_check_tylen_exp(exp, ctx, allow_len, tp_set)
             )
         )
 
@@ -1696,7 +1768,7 @@ def xan_parse_field_specs(fs, tmap, norm_amap, tp_set, ctx, seen, acc):
                 return cons(None, ("Duplicate field '" + str(fnm) + "' in " + ctx))
             else:
                 return xan_let_ok(
-                    (ef(xan_resolve_type_expr(fty, tmap, norm_amap, tp_set, tp_set, ctx)))(),
+                    (ef(xan_t12_resolve_field_type(fty, tmap, norm_amap, tp_set, ctx)))(),
                     xan_parse_field_specs(tail(fs), tmap, norm_amap, tp_set, ctx, map_put(seen, fnm, True), cons(cons(fnm, ef), acc))
                 )
 
@@ -1744,7 +1816,9 @@ def xan_type_struct_refs(ty, smap, tp_set, acc):
             return acc
     elif (pairp(ty) and al_truthy(xan_proper_list_p(ty))):
         hd = head(ty)
-        if (symbolp(hd) and (al_eq(hd, sym("__xan_nom")) or al_equal(string_downcase(str(hd)), "struct"))):
+        if al_eq(hd, sym("__xan_ref")):
+            return xan_type_struct_refs(xan_t12_fty_base(ty), smap, tp_set, acc)
+        elif (symbolp(hd) and (al_eq(hd, sym("__xan_nom")) or al_equal(string_downcase(str(hd)), "struct"))):
             return xan_type_struct_refs_list(tail(ty), smap, None, acc)
         elif (symbolp(hd) and
             al_equal(string_downcase(str(hd)), "fn") and
@@ -2305,62 +2379,75 @@ def xan_parse_defun(f, tmap, norm_amap):
                                                                                                                                                                 (
                                                                                                                                                                     cons(None, al_at(cinfo, 1))
                                                                                                                                                                     if (not (al_at(cinfo, 1) is None))
-                                                                                                                                                                    else (
-                                                                                                                                                                        lambda rest2:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda pure_p:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda lreqs:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda lens:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda clv:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda reqs:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda ens:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda decs:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda body:
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                cons(None, ("Empty function body in " + str(nm)))
-                                                                                                                                                                                                                                                if (body is None)
-                                                                                                                                                                                                                                                else xan_let_ok(
-                                                                                                                                                                                                                                                    (reqs1(xan_norm_let_list(reqs, tmap, norm_amap, tp_set, ep_set, str(nm), None)))(
-                                                                                                                                                                                                                                                        ens1(xan_norm_let_list(ens, tmap, norm_amap, tp_set, ep_set, str(nm), None)),
-                                                                                                                                                                                                                                                        decs1(xan_norm_let_list(decs, tmap, norm_amap, tp_set, ep_set, str(nm), None)),
-                                                                                                                                                                                                                                                        body1(xan_norm_let_list(body, tmap, norm_amap, tp_set, ep_set, str(nm), None))
-                                                                                                                                                                                                                                                    ),
-                                                                                                                                                                                                                                                    cons(
-                                                                                                                                                                                                                                                        True,
-                                                                                                                                                                                                                                                        [
-                                                                                                                                                                                                                                                            nm,
-                                                                                                                                                                                                                                                            pnames,
-                                                                                                                                                                                                                                                            ptypes,
-                                                                                                                                                                                                                                                            ret_ty,
-                                                                                                                                                                                                                                                            al_at(cinfo, 0),
-                                                                                                                                                                                                                                                            al_at(cinfo, 2),
-                                                                                                                                                                                                                                                            reqs1,
-                                                                                                                                                                                                                                                            ens1,
-                                                                                                                                                                                                                                                            decs1,
-                                                                                                                                                                                                                                                            body1,
-                                                                                                                                                                                                                                                            tps,
-                                                                                                                                                                                                                                                            eps,
-                                                                                                                                                                                                                                                            has_rest
-                                                                                                                                                                                                                                                        ]
+                                                                                                                                                                    else xan_let_ok(
+                                                                                                                                                                        (vlr(xan_t12_vlen_sig_facts(pnames, ptypes, ret_ty, tps, str(nm))))(
+                                                                                                                                                                            rfp(xan_t12_refine_param_facts(ps, norm_amap, str(nm), None)),
+                                                                                                                                                                            rfr(xan_t12_refine_ret_ens(raw_ret_ty, norm_amap, str(nm)))
+                                                                                                                                                                        ),
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda rest2:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda pure_p:
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda lreqs:
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    lambda lens:
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            lambda clv:
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    lambda reqs:
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            lambda ens:
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    lambda decs:
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            lambda body:
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    cons(None, ("Empty function body in " + str(nm)))
+                                                                                                                                                                                                                                                    if (body is None)
+                                                                                                                                                                                                                                                    else xan_let_ok(
+                                                                                                                                                                                                                                                        (reqs1(xan_norm_let_list(reqs, tmap, norm_amap, tp_set, ep_set, str(nm), None)))(
+                                                                                                                                                                                                                                                            ens1(xan_norm_let_list(ens, tmap, norm_amap, tp_set, ep_set, str(nm), None)),
+                                                                                                                                                                                                                                                            decs1(xan_norm_let_list(decs, tmap, norm_amap, tp_set, ep_set, str(nm), None)),
+                                                                                                                                                                                                                                                            body1(xan_norm_let_list(body, tmap, norm_amap, tp_set, ep_set, str(nm), None))
+                                                                                                                                                                                                                                                        ),
+                                                                                                                                                                                                                                                        cons(
+                                                                                                                                                                                                                                                            True,
+                                                                                                                                                                                                                                                            [
+                                                                                                                                                                                                                                                                nm,
+                                                                                                                                                                                                                                                                pnames,
+                                                                                                                                                                                                                                                                ptypes,
+                                                                                                                                                                                                                                                                ret_ty,
+                                                                                                                                                                                                                                                                al_at(cinfo, 0),
+                                                                                                                                                                                                                                                                al_at(cinfo, 2),
+                                                                                                                                                                                                                                                                reqs1,
+                                                                                                                                                                                                                                                                ens1,
+                                                                                                                                                                                                                                                                decs1,
+                                                                                                                                                                                                                                                                body1,
+                                                                                                                                                                                                                                                                tps,
+                                                                                                                                                                                                                                                                eps,
+                                                                                                                                                                                                                                                                has_rest
+                                                                                                                                                                                                                                                            ]
+                                                                                                                                                                                                                                                        )
                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                                 )
-                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                    )(al_at(clv, 3))
-                                                                                                                                                                                                                            )(al_at(clv, 2))
-                                                                                                                                                                                                                    )(al_at(clv, 1))
-                                                                                                                                                                                                            )(al_at(clv, 0))
-                                                                                                                                                                                                    )(xan_parse_clauses(rest2, reverse(xan_append_fast(lreqs, ireqs)), reverse(xan_append_fast(iens, lens)), None))
-                                                                                                                                                                                            )((xan_tylen_ret_ens(ret_ty) if al_truthy(pure_p) else None))
-                                                                                                                                                                                    )((xan_tylen_param_facts(pnames, ptypes, None) if al_truthy(pure_p) else None))
-                                                                                                                                                                            )(al_eq(al_at(cinfo, 0), sym("pure")))
-                                                                                                                                                                    )((tail(rest1) if al_truthy(has_cap) else rest1))
+                                                                                                                                                                                                                                        )(al_at(clv, 3))
+                                                                                                                                                                                                                                )(al_at(clv, 2))
+                                                                                                                                                                                                                        )(al_at(clv, 1))
+                                                                                                                                                                                                                )(al_at(clv, 0))
+                                                                                                                                                                                                        )(xan_parse_clauses(rest2, reverse(xan_append_fast(lreqs, ireqs)), reverse(xan_append_fast(iens, lens)), None))
+                                                                                                                                                                                                )(xan_append_fast(
+                                                                                                                                                                                                        (xan_append_fast(xan_t12_implicit_ret_ens(ret_ty), tail(vlr)) if al_truthy(pure_p) else None),
+                                                                                                                                                                                                        rfr
+                                                                                                                                                                                                    ))
+                                                                                                                                                                                        )((
+                                                                                                                                                                                                xan_append_fast(xan_t12_implicit_param_facts(pnames, ptypes), xan_append_fast(head(vlr), rfp))
+                                                                                                                                                                                                if al_truthy(pure_p)
+                                                                                                                                                                                                else None
+                                                                                                                                                                                            ))
+                                                                                                                                                                                )(al_eq(al_at(cinfo, 0), sym("pure")))
+                                                                                                                                                                        )((tail(rest1) if al_truthy(has_cap) else rest1))
+                                                                                                                                                                    )
                                                                                                                                                                 )
                                                                                                                                                         )((xan_parse_fn_cap_spec(head(rest1), ep_set) if al_truthy(has_cap) else [sym("pure"), None, ""]))
                                                                                                                                                 )((

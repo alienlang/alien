@@ -5,14 +5,16 @@
 (struct Rf2 (x f64) (y f64))
 ;; Raw i64 struct (subtag 152), a member of the `vec` family.
 (struct Ri2 (a i64) (b i64))
+;; Hides a struct value's static type: Wave-T12 seals `vec-set` writes into a statically typed struct value.
+(def- vf-dyn ((x any)) -> any x)
 ;; Private `vec` parameter: closed-world guard elision leaves only the kind fact.
 (def- vf-probe ((v vec)) -> any (list (Rf2-p v) (Ri2-p v) (vec-len v)))
 ;; Raw structs, raw structs kept by `vec-set`, widened ones and plain vectors through the same `vec` paths.
 (def main () -> any
   (let* ((rf (make-Rf2 1.5 2.5))
          (ri (make-Ri2 1 2))
-         (kept-rf (vec-set rf 1 9.5))
-         (kept-ri (vec-set ri 1 30))
-         (wide-rf (vec-set rf 1 "w")))
+         (kept-rf (vec-set (vf-dyn rf) 1 9.5))
+         (kept-ri (vec-set (vf-dyn ri) 1 30))
+         (wide-rf (vec-set (vf-dyn rf) 1 "w")))
     (list (vf-probe rf) (vf-probe ri) (Rf2-p kept-rf) (Ri2-p kept-ri) (vf-probe kept-rf) (vf-probe kept-ri)
           (Rf2-p wide-rf) (vf-probe wide-rf) (vf-probe (vec 1 2)))))

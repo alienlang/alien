@@ -136,7 +136,10 @@ export function xaAirOptGvnNonbarrierFastP(op: unknown): unknown {
               al_equal(op, "l.fmul") ||
               (
                 al_equal(op, "l.fdiv") ||
-                (al_equal(op, "l.fsqrt") || (al_equal(op, "l.fma") || al_equal(op, "l.fcmp")))
+                (
+                  al_equal(op, "l.fsqrt") ||
+                  (al_equal(op, "l.fma") || (al_equal(op, "l.fmsub") || al_equal(op, "l.fcmp")))
+                )
               )
             )
           )

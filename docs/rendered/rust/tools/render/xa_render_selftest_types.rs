@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 0 structs | 31 effectful]
+// [Alien pure view (rust) | 97 fns, 0 structs | 33 effectful]
 // effects: sys-exec=12, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2740,7 +2740,297 @@ pub fn xar_st_t11_fix_or_defaults(td: Val) -> Val {
     )
 }
 
-/// Dispatch one numbered self-test case (1..48) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Wave-T12 executable fixture: a closed singleton-symbol union with an exhaustive bare-key `case`,
+/// a length-indexed `(f64-vec N)` kernel, and refinement aliases on parameters, struct fields and a
+/// `data` variant field, all exercised by `run`, `tag` and `dot-ok`.
+pub fn xar_st_t12_src() -> Val {
+    concat("(type Port (i64 p (and (>= p 1) (<= p 65535))))\n", "(type PrivPort (Port p (<= p 1023)))\n", "(type Even (i64 n (>= n 0) (= (mod n 2) 0)))\n", "(type NonEmptyStr (str s (> (len s) 0)))\n", "(type Method (or 'get 'post 'put 'delete))\n", "(type Status 'ok)\n", "(struct Endpoint (host NonEmptyStr) (port Port))\n", "(struct Interval (lo i64) (hi (i64 h (>= h 0))))\n", "(data Reply (Done (st Status) (num (i64 c (>= c 100)))) (Fail (msg NonEmptyStr)))\n", "(def code ((m Method)) -> i64\n", "  (case m ((get) 200) ((post) 201) ((put) 200) ((delete) 204)))\n", "(def tag ((s Status)) -> i64 (case s ((ok) 1) (else 0)))\n", "(def cells ((c (f64-vec 4))) -> (f64-vec 4) c)\n", "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64\n", "  (f64+ (f64* (f64-vec-ref a 0) (f64-vec-ref b 0)) (f64* (f64-vec-ref a 1) (f64-vec-ref b 1))))\n", "(def (dot-ok N) ((a (f64-vec N)) (b (f64-vec N))) -> i64\n", "  (if (f64= (dot a b) 7.0) 1 0))\n", "(def ep-port ((e Endpoint)) -> Port (Endpoint-port e))\n", "(def hi-of ((iv Interval)) -> i64 (Interval-hi iv))\n", "(def drive ((e Endpoint) (iv Interval)) -> i64\n", "  (+ (+ (code 'get) (code 'delete)) (+ (ep-port e) (hi-of iv))))\n", "(def run ((h NonEmptyStr)) -> i64 (drive (make-Endpoint h 8080) (make-Interval 3 10)))\n")
+}
+
+/// Wave-T12 fixture for the Go view, whose `at` helper and struct field readers are untyped: the
+/// same three features live in the signatures, with bodies `go build` and `go vet` accept, and
+/// `(pick T N)` proves only the length variable is erased from a target's generic parameter list.
+pub fn xar_st_t12_go_src() -> Val {
+    concat("(type Port (i64 p (and (>= p 1) (<= p 65535))))\n", "(type NonEmptyStr (str s (> (len s) 0)))\n", "(type Method (or 'get 'post 'put 'delete))\n", "(type Status 'ok)\n", "(struct Endpoint (host NonEmptyStr) (port Port))\n", "(struct Interval (lo i64) (hi (i64 h (>= h 0))))\n", "(def code ((m Method)) -> i64\n", "  (case m ((get) 200) ((post) 201) ((put) 200) ((delete) 204)))\n", "(def tag ((s Status)) -> i64 (case s ((ok) 1) (else 0)))\n", "(def cells ((c (f64-vec 4))) -> (f64-vec 4) c)\n", "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> (f64-vec N) a)\n", "(def (pick T N) ((xs (vec T N))) -> (vec T N) xs)\n", "(def mk-ep () -> Endpoint (make-Endpoint \"h\" 8080))\n", "(def mk-iv () -> Interval (make-Interval 3 10))\n", "(def drive2 () -> i64 (+ (code 'get) (tag 'ok)))\n")
+}
+
+/// Rust driver for the Wave-T12 fixture: the Rust view ships no prelude, so the harness supplies the
+/// symbol type and the struct field readers it calls, then prints every result.
+pub fn xar_st_t12_rs_tail() -> Val {
+    concat("#[derive(Clone, PartialEq, Eq, Debug)]\n", "pub struct Symbol(String);\n", "fn sym(s: &str) -> Symbol { Symbol(s.to_string()) }\n", "fn endpoint_port(e: Endpoint) -> Port { e.port }\n", "fn interval_hi(i: Interval) -> i64 { i.hi }\n", "fn main() {\n", "    println!(\"{}|{}|{}\", run(\"h\".to_string()), tag(sym(\"ok\")), dot_ok(vec![1.5, 2.0], vec![4.0, 0.5]));\n", "}\n")
+}
+
+/// C++20 driver for the Wave-T12 fixture.
+pub fn xar_st_t12_cpp_tail() -> Val {
+    concat("#include <iostream>\n", "int main() {\n", "  std::cout << run(\"h\") << \"|\" << tag(al_sym(\"ok\")) << \"|\" << dot_ok({1.5, 2.0}, {4.0, 0.5}) << \"\\n\";\n", "  return 0;\n", "}\n")
+}
+
+/// Assert the Python view: `Literal` and `Annotated` imports, singleton unions as `Literal[...]`,
+/// refinements as `Annotated` tags (chained alias included), and a length variable that annotates
+/// the vector without ever becoming a PEP 695 type parameter.
+pub fn xar_st_t12_py_ok(py: Val) -> Val {
+    xar_st_m_chk(
+        py,
+        _has(
+            "from typing import Annotated",
+            "from typing import Literal",
+            "type Port = Annotated[int, \"refine p: (and (>= p 1) (<= p 65535))\"]",
+            "type PrivPort = Annotated[Port, \"refine p: (<= p 1023)\"]",
+            "type Even = Annotated[int, \"refine n: (>= n 0), (= (mod n 2) 0)\"]",
+            "type Method = Literal[\"get\", \"post\", \"put\", \"delete\"]",
+            "type Status = Literal[\"ok\"]",
+            "    hi: Annotated[int, \"refine h: (>= h 0)\"]",
+            "def dot(a: Annotated[list[float], \"N\"], b: Annotated[list[float], \"N\"]) -> float:",
+            "def cells(c: Annotated[list[float], 4]) -> Annotated[list[float], 4]:"
+        ),
+        _no("def dot[N]", "def dot_ok[N]")
+    )
+}
+
+/// Assert the JavaScript view: singleton unions as JSDoc literal unions, and no block comment inside
+/// a JSDoc type (a nested `*/` would close the doc comment and break the file).
+pub fn xar_st_t12_js_ok(js: Val) -> Val {
+    xar_st_m_chk(
+        js,
+        _has(
+            "/** @typedef {(\"get\" | \"post\" | \"put\" | \"delete\")} Method */",
+            "/** @typedef {\"ok\"} Status */",
+            "/** @typedef {bigint} Port */",
+            "/** @param {Float64Array} a @param {Float64Array} b @returns {number} */"
+        ),
+        _no("refine ", "len=", "@template N")
+    )
+}
+
+/// Assert the TypeScript view: literal-union singleton types, refinement block comments on aliases
+/// and fields, `/* len=N */` on the packed vectors, and no erased length type parameter.
+pub fn xar_st_t12_ts_ok(ts: Val) -> Val {
+    xar_st_m_chk(
+        ts,
+        _has(
+            "export type Method = \"get\" | \"post\" | \"put\" | \"delete\";",
+            "export type Status = \"ok\";",
+            "export type Port = bigint /* refine p: (and (>= p 1) (<= p 65535)) */;",
+            "export type PrivPort = Port /* refine p: (<= p 1023) */;",
+            "readonly hi: bigint /* refine h: (>= h 0) */;",
+            "export function dot(a: Float64Array /* len=N */, b: Float64Array /* len=N */): number {",
+            "export function cells(c: Float64Array /* len=4 */): Float64Array /* len=4 */ {"
+        ),
+        _no("export function dot<N>", "export function dotOk<N>")
+    )
+}
+
+/// Assert the Rust view: `Symbol` plus the closed member list for singleton unions, refinement
+/// comments on aliases, struct and ADT fields, the literal-length array path preserved beside the
+/// symbolic `Vec<f64> /* len=N */` one, and a diverging arm closing the exhaustive `case`.
+pub fn xar_st_t12_rs_ok(rs: Val) -> Val {
+    xar_st_m_chk(
+        rs,
+        _has(
+            "pub type Method = Symbol /* 'get | 'post | 'put | 'delete */;",
+            "pub type Status = Symbol /* 'ok */;",
+            "pub type Port = i64 /* refine p: (and (>= p 1) (<= p 65535)) */;",
+            "pub hi: i64 /* refine h: (>= h 0) */,",
+            "    Done(Status, i64 /* refine c: (>= c 100) */),",
+            "pub fn dot(a: Vec<f64> /* len=N */, b: Vec<f64> /* len=N */) -> f64 {",
+            "pub fn cells(c: [f64; 4]) -> [f64; 4] {",
+            "        unreachable!(\"non-exhaustive case\")"
+        ),
+        _no("pub fn dot<N>", "pub fn dot_ok<N>")
+    )
+}
+
+/// Assert the Go view: `AlSym` plus the member comment for singleton unions, refinement comments,
+/// `/* len=N */` on both the parameter and the return type, and `(pick T N)` keeping `T` as a Go
+/// type parameter while the length variable is gone.
+pub fn xar_st_t12_go_ok(go: Val) -> Val {
+    xar_st_m_chk(
+        go,
+        _has(
+            "type Method = AlSym /* 'get | 'post | 'put | 'delete */",
+            "type Status = AlSym /* 'ok */",
+            "type Port = int64 /* refine p: (and (>= p 1) (<= p 65535)) */",
+            "\tHi int64 /* refine h: (>= h 0) */",
+            "func dot(a []float64 /* len=N */, b []float64 /* len=N */) []float64 /* len=N */ {",
+            "func pick[T any](xs []T /* len=N */) []T /* len=N */ {",
+            "\tcase alSym(\"get\"):"
+        ),
+        _no("func dot[N any]", "func pick[T any, N any]")
+    )
+}
+
+/// Assert the Erlang view: atom unions carry singletons natively, a refinement alias states its
+/// predicate on its own `%` line (Erlang has no block comment), and the `case` is a native one.
+pub fn xar_st_t12_erl_ok(erl: Val) -> Val {
+    xar_st_m_chk(
+        erl,
+        _has(
+            "%% -type method() :: get | post | put | delete.",
+            "%% -type status() :: ok.",
+            "% refine p: (and (>= p 1) (<= p 65535))\n%% -type port() :: integer().",
+            "% refine p: (<= p 1023)\n%% -type privport() :: port().",
+            "% refine n: (>= n 0), (= (mod n 2) 0)\n%% -type even() :: integer().",
+            "        get -> 200;"
+        ),
+        _no("/*", "*/")
+    )
+}
+
+/// Assert the C++20 view: `AlSym` singleton unions, refinement comments on aliases, struct fields and
+/// parameters, and `/* len=N */` beside the literal-length vectors.
+pub fn xar_st_t12_cpp_ok(cpp: Val) -> Val {
+    xar_st_m_chk(
+        cpp,
+        _has(
+            "using Method = AlSym /* 'get | 'post | 'put | 'delete */;",
+            "using Status = AlSym /* 'ok */;",
+            "using Port = int64_t /* refine p: (and (>= p 1) (<= p 65535)) */;",
+            "  int64_t /* refine h: (>= h 0) */ hi;",
+            "[[nodiscard]] double dot(std::vector<double> /* len=N */ a, std::vector<double> /* len=N */ b) {",
+            "[[nodiscard]] std::vector<double> /* len=4 */ cells(std::vector<double> /* len=4 */ c) {"
+        ),
+        _no("template <typename N", "typename N = AlVal")
+    )
+}
+
+/// Assert that both compact paths keep every Wave-T12 spelling verbatim: quoted singletons, the
+/// symbolic vector length and the refinement binder with its predicates.
+pub fn xar_st_t12_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
+    if al_truthy(&(xar_has_all(
+            cmp_src,
+            "(type Port (i64 p (and (>= p 1) (<= p 65535))))",
+            "(type PrivPort (Port p (<= p 1023)))",
+            "(type Even (i64 n (>= n 0) (= (mod n 2) 0)))",
+            "(type Method (or 'get 'post 'put 'delete))",
+            "(type Status 'ok)",
+            "(struct Interval (lo i64) (hi (i64 h (>= h 0))))",
+            "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64"
+        ))) {
+        xar_has_all(
+            cmp_ast,
+            "(type port (i64 p (and (>= p 1) (<= p 65535))))",
+            "(type method (or 'get 'post 'put 'delete))",
+            "(type status 'ok)",
+            "(def (dot n) ((a (f64-vec n)) (b (f64-vec n))) -> f64"
+        )
+    } else {
+        None
+    }
+}
+
+/// Run the Wave-T12 fixture on Python, JavaScript, TypeScript, Erlang, C++20 and Rust: every view
+/// must answer `8494|1|1` (the exhaustive singleton dispatch, the refined struct field, and the
+/// length-indexed kernel) with no toolchain skipped.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t12_run_check(td: Val) -> Val {
+    let src = xar_st_t12_src();
+    let want = "8494|1|1";
+    let py = xar_st_t11_r(src, "py");
+    let js = xar_st_t11_r(src, "js");
+    let ts = xar_st_t11_r(src, "ts");
+    let rs = xar_st_t11_r(src, "rust");
+    let erl = xar_st_t11_r(src, "erl");
+    let cpp = xar_st_t11_r(src, "cpp");
+    let shim_py = concat("make_endpoint = Endpoint\nmake_interval = Interval\n", "endpoint_port = lambda e: e.port\ninterval_hi = lambda i: i.hi\n", "print(str(run(\"h\")) + \"|\" + str(tag(sym(\"ok\"))) + \"|\" + str(dot_ok([1.5, 2.0], [4.0, 0.5])))");
+    let shim_js = concat("const makeEndpoint = (h, p) => new Endpoint(h, p), makeInterval = (a, b) => new Interval(a, b);\n", "const endpointPort = (e) => e.port, intervalHi = (i) => i.hi;\n", "console.log(String(run(\"h\")) + \"|\" + String(tag(sym(\"ok\"))) + \"|\" + String(dotOk(new Float64Array([1.5, 2.0]), new Float64Array([4.0, 0.5]))));");
+    let shim_ts = concat("const makeEndpoint = (h: NonEmptyStr, p: Port): Endpoint => ({ host: h, port: p }), makeInterval = (a: bigint, b: bigint): Interval => ({ lo: a, hi: b });\n", "const endpointPort = (e: Endpoint) => e.port, intervalHi = (i: Interval) => i.hi;\n", "console.log(String(run(\"h\")) + \"|\" + String(tag(sym(\"ok\"))) + \"|\" + String(dotOk(new Float64Array([1.5, 2.0]), new Float64Array([4.0, 0.5]))));");
+    let ok_py = xar_st_run_py(td, "t12-py", py, shim_py, want);
+    let ok_js = xar_st_run_js(td, "t12-js", js, shim_js, want);
+    let ok_ts = xar_st_run_ts(td, "t12-ts", ts, shim_ts, want);
+    let ok_erl = xar_st_run_erl(
+        td,
+        "t12-erl",
+        erl,
+        "{alien_mod:run(\"h\"), alien_mod:tag(ok), alien_mod:dot_ok([1.5, 2.0], [4.0, 0.5])}",
+        "{8494,1,1}"
+    );
+    let ok_cpp = xar_st_run_cpp_one(td, "t12_cpp", cpp, xar_st_t12_cpp_tail(), want);
+    let ok_rs = xar_st_run_rust(td, "t12_rust", rs, xar_st_t12_rs_tail(), want);
+    let txt = if al_truthy(&(xar_st_t12_py_ok(py))) {
+        if al_truthy(&(xar_st_t12_js_ok(js))) {
+            if al_truthy(&(xar_st_t12_ts_ok(ts))) {
+                if al_truthy(&(xar_st_t12_rs_ok(rs))) {
+                    (if al_truthy(&(xar_st_t12_erl_ok(erl))) { xar_st_t12_cpp_ok(cpp) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ok = if al_truthy(&(ok_py)) {
+        if al_truthy(&(ok_js)) {
+            if al_truthy(&(ok_ts)) {
+                if al_truthy(&(ok_erl)) {
+                    (if al_truthy(&(ok_cpp)) { (if al_truthy(&(ok_rs)) { txt } else { None }) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    vec![
+        ok,
+        concat("run:", xar_st_m_flags(
+            "py"(ok_py),
+            "js"(ok_js),
+            "ts"(ok_ts),
+            "erl"(ok_erl),
+            "cpp"(ok_cpp),
+            "rs"(ok_rs),
+            "txt"(txt)
+        ))
+    ]
+}
+
+/// Self-test case 49 (check 53): Wave-T12 singleton symbol literal types, polymorphic length-indexed
+/// vectors and refinement types across all 8 targets. Six views run to `8494|1|1` under python3,
+/// node, Node TS stripping, erl, g++ -std=c++20 and rustc; the Go view passes `go build` and `go vet`
+/// with its length variable erased and its ordinary type parameter kept; both compact paths keep the
+/// source spelling.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t12_sym_vecn_refine(td: Val) -> Val {
+    let r1 = xar_st_t12_run_check(td);
+    let gsrc = xar_st_t12_go_src();
+    let go = xar_st_t11_r(gsrc, "go");
+    let ok_go = xar_st_go_build(td, "t12go", go);
+    let go_txt = xar_st_t12_go_ok(go);
+    let src = xar_st_t12_src();
+    let forms = tail(xar_parse_lisp(src));
+    let cmp_ok = xar_st_m_render_src(
+        src,
+        forms,
+        cmp_src(_cmp_src)(cmp_ast(_cmp)),
+        xar_st_t12_cmp_ok(cmp_src, cmp_ast)
+    );
+    let ok = if al_truthy(&(al_at(r1, 0))) {
+        (if al_truthy(&(ok_go)) { (if al_truthy(&(go_txt)) { cmp_ok } else { None }) } else { None })
+    } else {
+        None
+    };
+    xar_st_report(
+        "t12-sym-vecn-refine",
+        ok,
+        if al_truthy(&(ok)) {
+            "singleton symbol literal types, (f64-vec N) length variables and refinement types render on py/js/ts/rust/go/erlang/c++20/compact: six views run=8494|1|1, go build+vet with N erased and T kept, compact round-trips"
+        } else {
+            concat(al_at(r1, 1), xar_st_m_flags("go"(ok_go), "go-txt"(go_txt), "cmp"(cmp_ok)))
+        }
+    )
+}
+
+/// Dispatch one numbered self-test case (1..49) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -2888,6 +3178,9 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         48 => {
             xar_st_t11_fix_or_defaults(td)
         }
+        49 => {
+            xar_st_t12_sym_vecn_refine(td)
+        }
         _ => {
             None
         }
@@ -3018,7 +3311,7 @@ pub fn xar_st_collect(i: Val, n: Val, td: Val, rmap: Val, all_ok: Val, nskip: Va
     }
 }
 
-/// Orchestrate all 48 built-in `--self-test` cases (51 reported checks), report optional-tool skip counts and elapsed
+/// Orchestrate all 49 built-in `--self-test` cases (53 reported checks), report optional-tool skip counts and elapsed
 /// time, clean up the temp dir, and return exit code 0 or 1.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xar_run_self_test() -> Val {
@@ -3035,6 +3328,7 @@ pub fn xar_run_self_test() -> Val {
         let order = vec![
             15,
             46,
+            49,
             45,
             41,
             40,
@@ -3085,7 +3379,7 @@ pub fn xar_run_self_test() -> Val {
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 48, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 49, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
         print(concat("SUMMARY: ", (if al_truthy(&(all_ok)) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);

@@ -935,7 +935,15 @@ pub fn xar_cpp_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val
     let ty = xar_canon_or_nil_ty(ty0);
     let eff_tp = xar_eff_tpset(tpset, stbl);
     let box_set = (if stbl.is_none() { None } else { stbl.get("__cpp_box_types") });
-    if symbolp(ty) {
+    if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+        xar_t12_sym_union_alsym(vec![xar_t12_sym_lit_name(ty)])
+    } else if al_truthy(&(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env)))) {
+        xar_t12_refine_decorate(
+            xar_cpp_render_type_tp(xar_t12_refine_base(ty), kw, env, stbl, tpset),
+            xar_t12_refine_note(ty),
+            "cpp"
+        )
+    } else if symbolp(ty) {
         let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         let raw_sym = if al_truthy(&(isb)) {
             (&ty.to_string()[1..ty.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -1028,14 +1036,23 @@ pub fn xar_cpp_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val
                 "AlVal"
             };
             let vlen = (if (hn == "list") { -1 } else { xar_vec_tail_len(args) });
-            if (vlen < 0) {
+            let slen = xar_t12_len_ident(
+                (if (hn == "list") { "" } else { xar_t12_vec_tail_len_sym(args, stbl, eff_tp) }),
+                kw
+            );
+            if (slen.len() > 0) {
+                concat("std::vector<", elem, ">", xar_t12_len_cmt_s(slen))
+            } else if (vlen < 0) {
                 concat("std::vector<", elem, ">")
             } else {
                 concat("std::vector<", elem, ">", xar_len_cmt(vlen))
             }
         } else if al_truthy(&(xar_prim_vec_head_p(hn))) {
             let vlen = xar_prim_vec_len(args);
-            if (vlen < 0) {
+            let slen = xar_t12_len_ident(xar_t12_prim_vec_len_sym(args, stbl, eff_tp), kw);
+            if (slen.len() > 0) {
+                concat("std::vector<", xar_cpp_prim_vec_elem(hn), ">", xar_t12_len_cmt_s(slen))
+            } else if (vlen < 0) {
                 xar_cpp_render_type_tp(head(ty), kw, env, stbl, tpset)
             } else {
                 concat("std::vector<", xar_cpp_prim_vec_elem(hn), ">", xar_len_cmt(vlen))
@@ -1088,18 +1105,23 @@ pub fn xar_cpp_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val
                 "AlVal"
             }
         } else if (hn == "or") {
-            let ts = xar_dedup_strs(
-                xar_strip_blk_cmts_list(
-                    xar_cpp_render_type_list(xar_flatten_or_args(args), kw, env, stbl, tpset, None),
-                    None
-                )
-            );
-            if ts.is_none() {
-                "AlVal"
-            } else if tail(ts).is_none() {
-                head(ts)
+            let sn = xar_t12_sym_union_names(xar_flatten_or_args(args));
+            if (!sn.is_none()) {
+                xar_t12_sym_union_alsym(sn)
             } else {
-                concat("AlVal /* ", string_join(ts, " | "), " */")
+                let ts = xar_dedup_strs(
+                    xar_strip_blk_cmts_list(
+                        xar_cpp_render_type_list(xar_flatten_or_args(args), kw, env, stbl, tpset, None),
+                        None
+                    )
+                );
+                if ts.is_none() {
+                    "AlVal"
+                } else if tail(ts).is_none() {
+                    head(ts)
+                } else {
+                    concat("AlVal /* ", string_join(ts, " | "), " */")
+                }
             }
         } else if (hn == "pid") {
             if pairp(args) {

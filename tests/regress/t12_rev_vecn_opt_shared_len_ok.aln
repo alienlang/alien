@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T12 merge review Core-H3: a shared symbolic length across NULLABLE `(? (f64-vec N))` parameters used
+;; to compare `(len p)` against the leftmost parameter unconditionally, so a legitimate `nil` trapped. Each
+;; present value is now compared against every earlier present one: `(f3 v2 nil nil)` passes, and
+;; `(f3 nil v2 v5)` still traps even though the leftmost parameter of the group is `nil`.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def hide (x) x)
+(def (f3 N) ((a (? (f64-vec N))) (b (? (f64-vec N))) (c (? (f64-vec N)))) -> i64 7)
+(def (same-opt N) ((a (f64-vec N)) (b (? (f64-vec N)))) -> (? (f64-vec N)) b)
+(def main () !try
+  (let ((v2 (hide (f64-vec-from-list (list 1.0 2.0))))
+        (v5 (hide (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0)))))
+    (list (f3 v2 nil nil)
+          (f3 nil nil v5)
+          (rt-msg (xa-try (lambda () (f3 nil v2 v5))))
+          (same-opt v2 nil)
+          (len (same-opt v2 v2)))))

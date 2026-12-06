@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 684 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 669 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -223,7 +223,7 @@ func xaTypQuoteType(qv any) any {
 	} else if stringp(qv) {
 		return "str"
 	} else if symbolp(qv) {
-		return "sym"
+		return xaSymMk(alStr(qv))
 	} else if pairp(qv) {
 		if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
 			return "vec"
@@ -273,6 +273,8 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 			args := alTail(test)
 			if ((alTruthy(truth) && alEqual(hn, "and")) || ((truth == nil) && alEqual(hn, "or"))) {
 				return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc)
+			} else if (alTruthy(truth) && (!(xaSymMonoEqFact(hn, args, env, funs, mset) == nil))) {
+				return xaTypF64TestVars(rem, env, funs, mset, alCons(xaSymMonoEqFact(hn, args, env, funs, mset), acc))
 			} else if (pairp(args) && (alTail(args) == nil)) {
 				name := xaBiName(hn)
 				isnot := alEqual(name, "not")
@@ -308,7 +310,13 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 // A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 // narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 func xaTypPredRefineOne(tp any, tgt any) any {
-	if alEqual(tgt, "f64") {
+	if alTruthy(xaSymLitP(tgt)) {
+		if ((tp == nil) || alEqual(tp, 0) || alEqual(tp, "sym") || alEqual(tp, "__err__")) {
+			return tgt
+		} else {
+			return tp
+		}
+	} else if alEqual(tgt, "f64") {
 		if (alEqual(tp, 1) ||
 			(stringp(tp) &&
 				(!(alTruthy(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num")))))) {
@@ -632,7 +640,10 @@ func xaTypNeverNilP(tp any) any {
 		return xaTypNeverNilAllP(alTail(tp))
 	} else if (stringp(tp) == nil) {
 		return nil
-	} else if (alTruthy(xaTypIsStructP(tp)) || alTruthy(xaTypIsTupP(tp)) || alTruthy(xaTypIsVecnP(tp))) {
+	} else if (alTruthy(xaTypIsStructP(tp)) ||
+		alTruthy(xaTypIsTupP(tp)) ||
+		alTruthy(xaTypIsVecnP(tp)) ||
+		alTruthy(xaSymLitP(tp))) {
 		return true
 	} else {
 		return xaStrIn(
@@ -937,8 +948,9 @@ func xaTypStypesRec(sname any, stypes any) any {
 
 // Infers the result type of `vec-set`/`put` on a struct: preserves `"struct:<name>"` only if the updated
 // slot's value matches; an ADT target always widens to `"vec"` (its variant, hence field types, is unknown).
-func xaTypVecsetStruct(val any, args any, env any, rem any, state any) any {
+func xaTypVecsetStruct(hn any, val any, args any, env any, rem any, state any) any {
 	rec := xaTypStypesRec(val, nth(2, state))
+	_seal := func() any { if (rec == nil) { return true }; return xaRefVecsetSeal(hn, xaRefTypeNm(val)) }()
 	if (rec == nil) {
 		return xaTypCont(val, rem, state)
 	} else if (alHead(rec) < 0) {
@@ -1478,7 +1490,7 @@ func xaTypCont(val any, kstk any, state any) any {
 			}
 		} else if alEqual(kind, 5) {
 			if alTruthy(xaTypIsStructP(val)) {
-				return xaTypVecsetStruct(val, nth(1, fr), nth(2, fr), rem, state)
+				return xaTypVecsetStruct("vec-set", val, nth(1, fr), nth(2, fr), rem, state)
 			} else {
 				return xaTypCont("vec", rem, state)
 			}
@@ -1508,7 +1520,7 @@ func xaTypCont(val any, kstk any, state any) any {
 				alEqual(val, "u8-vec")) {
 				return xaTypCont(val, rem, state)
 			} else if alTruthy(xaTypIsStructP(val)) {
-				return xaTypVecsetStruct(val, nth(1, fr), nth(2, fr), rem, state)
+				return xaTypVecsetStruct("put", val, nth(1, fr), nth(2, fr), rem, state)
 			} else {
 				return xaTypCont(0, rem, state)
 			}
@@ -2554,7 +2566,13 @@ func xaTypChkLoop(stk any, state any) any {
 					s1 := func() any { if pairp(args) { return alCons([]any{alHead(args), env, 0}, rem) }; return rem }()
 					s2 := func() any {
 						if pairp(alTail(args)) {
-							return xaTypChkCaseCls(alTail(args), nil, env, exp, s1)
+							return xaTypChkCaseCls(
+								alTail(args),
+								xaSymCaseExhMono(alHead(args), alTail(args), env, state),
+								env,
+								exp,
+								s1,
+							)
 						} else if alEqual(exp, 0) {
 							return s1
 						} else {
@@ -2633,11 +2651,15 @@ func xaGtypNormBase(t0 any) any {
 			return "fn"
 		} else if alTruthy(xaTypIsVecnP(t0)) {
 			vk := xaTypVecnKind(t0)
-			return xaGtypMkVn(
-				vk,
-				func() any { if alEqual(vk, "vec") { return nil }; return xaVecnPackedElem(vk) }(),
-				xaTypVecnLen(t0),
-			)
+			if (xaVecnDescSymName(t0) == nil) {
+				return xaGtypMkVn(
+					vk,
+					func() any { if alEqual(vk, "vec") { return nil }; return xaVecnPackedElem(vk) }(),
+					xaTypVecnLen(t0),
+				)
+			} else {
+				return vk
+			}
 		} else if alTruthy(xaTypIsTupP(t0)) {
 			return "vec"
 		} else if alTruthy(xaTypIsOptP(t0)) {
@@ -2665,38 +2687,6 @@ func xaGtypIntLitType(x any) any {
 		return nil
 	} else {
 		return "int"
-	}
-}
-
-// Exact-integer and numeric widening lattice shared by unification, container element positions and branch
-// joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
-// `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
-func xaGtypNumWidenOkP(t1 any, t2 any) any {
-	if alEqual(t2, "num") {
-		return xaStrIn(t1, "i64", "int", "f64", "num")
-	} else if alEqual(t2, "int") {
-		return xaStrIn(t1, "i64", "int")
-	} else {
-		return nil
-	}
-}
-
-// Tests whether a normalized base name is one of the four numeric scalars.
-func xaGtypNumBaseP(s any) any {
-	return xaStrIn(s, "i64", "int", "f64", "num")
-}
-
-// Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
-// legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
-func xaGtypNumJoinBase(s1 any, s2 any) any {
-	if (alAnd(xaGtypNumBaseP(s1), func() any { return xaGtypNumBaseP(s2) }) == nil) {
-		return nil
-	} else if ((xaStrIn(s1, "int", "num") == nil) && (xaStrIn(s2, "int", "num") == nil)) {
-		return nil
-	} else if (alTruthy(xaStrIn(s1, "i64", "int")) && alTruthy(xaStrIn(s2, "i64", "int"))) {
-		return "int"
-	} else {
-		return "num"
 	}
 }
 
@@ -3186,7 +3176,7 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 		return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk)
 	} else if (!(xaVecnParse(rawt) == nil)) {
 		pr := xaVecnParse(rawt)
-		vn := xaVecnCheckLen(pr, rawt)
+		vn := xaVecnRawLen(pr, rawt, tmap, st0)
 		vk := nth(0, pr)
 		if alEqual(vk, "vec") {
 			return xaGtypRawEval(nth(1, pr), tmap, st0, alCons([]any{10, vk, vn}, kstk))
@@ -3251,6 +3241,8 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 			} else {
 				return xaGtypRawEval(alHead(args), tmap, st0, alCons([]any{5, nil, alTail(args)}, kstk))
 			}
+		} else if alTruthy(xaSymTypeQuoteP(rawt)) {
+			return xaGtypRawCont(xaSymTypeQuoteNorm(rawt), tmap, st0, kstk)
 		} else if alEqual(hs, "?") {
 			if pairp(alTail(rawt)) {
 				return xaGtypRawEval(nth(1, rawt), tmap, st0, alCons([]any{4}, kstk))
@@ -3635,7 +3627,7 @@ func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
 		return xaGtypResolveEv(
 			nth(2, d),
 			subst,
-			alCons([]any{10, nth(1, d), nth(3, d), xaNthSafe(4, d)}, kstk),
+			alCons([]any{10, nth(1, d), xaVecnResolveLen(nth(3, d), subst), xaNthSafe(4, d)}, kstk),
 			(n + 1),
 		)
 	} else {
@@ -3775,7 +3767,12 @@ func xaGtypFmtEvalN(tp any, subst any, kstk any, n any) any {
 		} else if alEqual(d, "__err__") {
 			return xaGtypFmtContN("?", subst, kstk, n1)
 		} else if stringp(d) {
-			return xaGtypFmtContN(d, subst, kstk, n1)
+			return xaGtypFmtContN(
+				func() any { if alTruthy(xaSymLitP(d)) { return xaSymDisp(d) }; return d }(),
+				subst,
+				kstk,
+				n1,
+			)
 		} else if (pairp(d) && alEqual(alHead(d), "uv")) {
 			return xaGtypFmtContN("?", subst, kstk, n1)
 		} else if (pairp(d) && alEqual(alHead(d), "tp")) {
@@ -3819,10 +3816,15 @@ func xaGtypFmtEvalN(tp any, subst any, kstk any, n any) any {
 			return xaGtypFmtContN(xaGtypFmtEff(d), subst, kstk, n1)
 		} else if alTruthy(xaGtypVnP(d)) {
 			if alEqual(nth(1, d), "vec") {
-				return xaGtypFmtEvalN(nth(2, d), subst, alCons([]any{6, "vec", alStr(nth(3, d))}, kstk), n1)
+				return xaGtypFmtEvalN(
+					nth(2, d),
+					subst,
+					alCons([]any{6, "vec", xaVecnFmtLen(nth(3, d), subst)}, kstk),
+					n1,
+				)
 			} else {
 				return xaGtypFmtContN(
-					alCat("(", alCat(nth(1, d), alCat(" ", alCat(alStr(nth(3, d)), ")")))),
+					alCat("(", alCat(nth(1, d), alCat(" ", alCat(xaVecnFmtLen(nth(3, d), subst), ")")))),
 					subst,
 					kstk,
 					n1,
@@ -3939,7 +3941,7 @@ func xaGtypOccursN(uid any, stk any, subst any, n any) any {
 		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
 			return xaGtypOccursN(uid, alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst, n1)
 		} else if alTruthy(xaGtypVnP(t0)) {
-			return xaGtypOccursN(uid, alCons(nth(2, t0), rem), subst, n1)
+			return xaGtypOccursN(uid, alCons(nth(2, t0), alCons(nth(3, t0), rem)), subst, n1)
 		} else {
 			return xaGtypOccursN(uid, rem, subst, n1)
 		}
@@ -5718,83 +5720,6 @@ func xaGtypStripVecTp(tp any) any {
 	}
 }
 
-// Unifies a length-indexed vector term against its partner, enforcing the one-way widening of the feature:
-// `(vec T N)` flows into `(vec T)` / `vec` / an N-element tuple (and a packed `(f64-vec N)` into `f64-vec`),
-// an exactly N-element vector literal flows into `(vec T N)`, and every other pairing (reverse widening or a
-// mismatched length) is rejected so a length index is never invented or silently dropped.
-func xaGtypUnifyVn(t1 any, t2 any, rem any, subst any, n any) any {
-	if (alTruthy(xaGtypVnP(t1)) && alTruthy(xaGtypVnP(t2))) {
-		if (alEqual(nth(1, t1), nth(1, t2)) && alEqual(nth(3, t1), nth(3, t2))) {
-			if alTruthy(xaGtypCovArgOkP(nth(2, t1), nth(2, t2), subst)) {
-				return xaGtypUnifyLoopN(alCons(alCons(nth(2, t1), nth(2, t2)), rem), subst, n)
-			} else {
-				return alCons(nil, subst)
-			}
-		} else {
-			return alCons(nil, subst)
-		}
-	} else if alTruthy(xaGtypVnP(t1)) {
-		if alEqual(t2, nth(1, t1)) {
-			return xaGtypUnifyLoopN(rem, subst, n)
-		} else if (alEqual(nth(1, t1), "vec") &&
-			pairp(t2) &&
-			alEqual(alHead(t2), "g") &&
-			alEqual(nth(1, t2), "vec") &&
-			alEqual(xaListLen(nth(2, t2)), 1)) {
-			if alTruthy(xaGtypCovArgOkP(nth(2, t1), alHead(nth(2, t2)), subst)) {
-				return xaGtypUnifyLoopN(alCons(alCons(nth(2, t1), alHead(nth(2, t2))), rem), subst, n)
-			} else {
-				return alCons(nil, subst)
-			}
-		} else if (alEqual(nth(1, t1), "vec") &&
-			pairp(t2) &&
-			alEqual(alHead(t2), "g") &&
-			alEqual(nth(1, t2), "tuple") &&
-			alEqual(xaListLen(nth(2, t2)), nth(3, t1))) {
-			return xaGtypUnifyLoopN(xaGtypPushOneToAll(nth(2, t1), nth(2, t2), rem), subst, n)
-		} else {
-			return alCons(nil, subst)
-		}
-	} else if (alEqual(nth(1, t2), "vec") == nil) {
-		return alCons(nil, subst)
-	} else if (pairp(t1) &&
-		alEqual(alHead(t1), "h") &&
-		alEqual(nth(1, t1), "vec") &&
-		alEqual(xaListLen(xaNthSafe(2, t1)), nth(3, t2))) {
-		return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2, t1), nth(2, t2), rem), subst, n)
-	} else if (pairp(t1) &&
-		alEqual(alHead(t1), "g") &&
-		alEqual(nth(1, t1), "tuple") &&
-		alEqual(xaListLen(nth(2, t1)), nth(3, t2))) {
-		return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2, t1), nth(2, t2), rem), subst, n)
-	} else if (pairp(t1) &&
-		alEqual(alHead(t1), "g") &&
-		alEqual(nth(1, t1), "vec") &&
-		alEqual(xaListLen(nth(2, t1)), 1) &&
-		alEqual(xaGtypVecLitLen(t1), nth(3, t2))) {
-		if alTruthy(xaGtypCovArgOkP(alHead(nth(2, t1)), nth(2, t2), subst)) {
-			return xaGtypUnifyLoopN(alCons(alCons(alHead(nth(2, t1)), nth(2, t2)), rem), subst, n)
-		} else {
-			return alCons(nil, subst)
-		}
-	} else {
-		return alCons(nil, subst)
-	}
-}
-
-// Statically known element count of an inferred `(vec ...)` literal term (`'empty` marks the zero-element
-// literal), or `nil` when the term carries no literal element list.
-func xaGtypVecLitLen(t0 any) any {
-	lits := xaNthSafe(3, t0)
-	if pairp(lits) {
-		return xaListLen(lits)
-	} else if alEq(lits, alSym("empty")) {
-		return 0
-	} else {
-		return nil
-	}
-}
-
 // Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
 // nullable `"?"`, `"values"`, `"tuple"`, `"future"`, `"fn"` sub-effecting, `"uv"`, `"tp"`, structs, and `"h"`.
 func xaGtypUnifyLoop(stk any, subst any) any {
@@ -5886,7 +5811,11 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			} else if alTruthy(xaGtypOccursP(nth(1, t2), []any{t1}, subst)) {
 				return alCons(nil, subst)
 			} else {
-				return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1, t2)), xaGtypStripVecTp(t1), subst), n)
+				return xaGtypUnifyLoopN(
+					rem,
+					xaAvlPut(xaGtypUvKey(nth(1, t2)), xaSymWidenElem(xaGtypStripVecTp(t1)), subst),
+					n,
+				)
 			}
 		} else if alEqual(t1, "nil") {
 			if (alEqual(t2, "nil") || alEqual(t2, "bool") || alEqual(t2, "list")) {
@@ -5968,6 +5897,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			if alEqual(t1, t2) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else if alTruthy(xaGtypNumWidenOkP(t1, t2)) {
+				return xaGtypUnifyLoopN(rem, subst, n)
+			} else if alTruthy(xaSymWidenOkP(t1, t2)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else if (alEqual(t1, "vec") && alTruthy(xaTypIsStructP(t2)) && alTruthy(xaGtypNomClaimP(t2, subst))) {
 				return alCons(nil, subst)
@@ -6426,12 +6357,17 @@ func xaGtypSubstStrictP(subst any) any {
 // function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
 func xaGtypEffOpaqueAtomOkP(s any) any {
 	return alOr(
-		xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+		xaSymLitP(s),
 		func() any {
 			return alOr(
-				xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
+				xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
 				func() any {
-					return xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")
+					return alOr(
+						xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
+						func() any {
+							return xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")
+						},
+					)
 				},
 			)
 		},
@@ -8132,8 +8068,8 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		} else {
 			panic(alCat("Type error: branches disagree on the invariant effect argument ", alCat(xaGtypFmtEff(d1), alCat(" vs ", xaGtypFmtEff(d2)))))
 		}
-	} else if (alTruthy(xaGtypOrP(d1)) || alTruthy(xaGtypOrP(d2))) {
-		return xaGtypJoinCont(xaGtypMkOr([]any{d1, d2}), kstk, dyn, n1, strictP)
+	} else if (alTruthy(xaGtypOrP(d1)) || alTruthy(xaGtypOrP(d2)) || (!(xaSymJoinGen(d1, d2) == nil))) {
+		return xaGtypJoinCont(xaSymJoinOr(d1, d2), kstk, dyn, n1, strictP)
 	} else if (alTruthy(xaGtypVnP(d1)) || alTruthy(xaGtypVnP(d2))) {
 		return xaGtypJoinCont(xaGtypJoinVn(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (stringp(d1) && stringp(d2)) {
@@ -8678,6 +8614,8 @@ func xaGtypMemberKind(m any) any {
 	if stringp(m) {
 		if alTruthy(xaTypIsStructP(m)) {
 			return "struct"
+		} else if alTruthy(xaSymLitP(m)) {
+			return "sym"
 		} else {
 			return m
 		}
@@ -9514,6 +9452,13 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 							}
 						}
 					}
+				} else if (alTruthy(xaStrIn(bn, "eq", "equal")) &&
+					alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) &&
+					pairp(args) &&
+					pairp(alTail(args)) &&
+					(alTail(alTail(args)) == nil) &&
+					(!(xaSymEqTestPair(args, alVecRef(state, 4)) == nil))) {
+					return xaGtypNarrowEnvLoop(rem, xaSymNarrowEqEnv(args, env, state, dyn, truth), state, dyn)
 				} else if (alEqual(rhn, "__xa_raw_f64_struct_p") || alEqual(rhn, "__xa_raw_i64_struct_p")) {
 					spr := xaStructMatchTestPair(c)
 					if ((spr == nil) || alTruthy(xaSbHasP(alHead(spr), mset))) {
@@ -9705,7 +9650,7 @@ func xaGtypChkArgPairsRaise(hn any, args any, exps any, state any, dyn any) any 
 					(!(alTruthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk)))))) {
 					panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": function effect ", alCat(xaGtypFmtEff(xaGtypFnEff(da)), alCat(" exceeds expected ", xaGtypFmtEff(xaGtypFnEff(dk))))))))
 				} else {
-					panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected ", alCat(xaGtypFmtEval(tk, alHead(dyn), nil), alCat(", got ", xaGtypFmtEval(ta, alHead(dyn), nil)))))))))
+					panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected ", alCat(xaGtypFmtEval(tk, alHead(dyn), nil), alCat(", got ", alCat(xaGtypFmtEval(ta, alHead(dyn), nil), xaVecnArgLenNote(da, dk, alHead(dyn)))))))))))
 				}
 			}
 		}
@@ -9907,8 +9852,8 @@ func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any) any {
 		return alCons(func() any { if alTruthy(hasany) { return nil }; return acc }(), dyn)
 	} else {
 		subst := alHead(dyn)
-		d1 := xaGtypStripVecTp(xaGtypDeref(acc, subst))
-		d2 := xaGtypStripVecTp(xaGtypDeref(alHead(xs), subst))
+		d1 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)))
+		d2 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(alHead(xs), subst)))
 		if alEqual(d2, "__err__") {
 			return xaGtypJoinListLoop(alTail(xs), d1, hasany, dyn)
 		} else if alEqual(d1, "__err__") {
@@ -9979,7 +9924,7 @@ func xaGtypJoinList(xs any, dyn any) any {
 	if (xs == nil) {
 		return alCons(nil, dyn)
 	} else {
-		d0 := xaGtypStripVecTp(xaGtypDeref(alHead(xs), alHead(dyn)))
+		d0 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(alHead(xs), alHead(dyn))))
 		hasany := (d0 == nil)
 		return xaGtypJoinListLoop(alTail(xs), d0, hasany, dyn)
 	}
@@ -10236,7 +10181,9 @@ func xaGtypEvalVecrefPrim(t0 any, dyn any) any {
 
 // Widens an inferred map-literal builder `("m" "map" (K V))` on `put`/`map-put`, promoting `nil` + `T` to `(? T)`
 // and marking concrete mismatches as `"__het__"` so heterogeneous option maps remain valid as `map` / `(map K any)`.
-func xaGtypPutInferredMap(margs any, tk any, tv any, dyn any) any {
+func xaGtypPutInferredMap(margs any, tk0 any, tv0 any, dyn any) any {
+	tk := xaSymWidenDeep(xaGtypDeref(tk0, alHead(dyn)))
+	tv := xaSymWidenDeep(xaGtypDeref(tv0, alHead(dyn)))
 	mk := nth(0, margs)
 	mv := nth(1, margs)
 	rk := func() any {
@@ -10300,89 +10247,14 @@ func xaGtypScalarStrP(t0 any) any {
 	return alAnd(
 		stringp(t0),
 		func() any {
-			return xaStrIn(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
+			return alOr(
+				xaSymLitP(t0),
+				func() any {
+					return xaStrIn(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
+				},
+			)
 		},
 	)
-}
-
-// Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
-// `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
-func xaGtypVecnDeclIdx(t0 any, args_orig any) any {
-	if alTruthy(xaGtypVnInferredP(t0)) {
-		return nil
-	} else {
-		return nth(1, args_orig)
-	}
-}
-
-// Rejects a compile-time constant index that provably traps on a length-indexed vector, accepting the
-// negative-from-the-end form `-N .. -1` exactly as the runtime does.
-func xaGtypChkVecnIdx(hn any, idx any, n any, state any) any {
-	if (numberp(idx) && (f64p(idx) == nil) && ((idx < (0 - n)) || (idx >= n))) {
-		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": index ", alCat(alStr(idx), alCat(" out of bounds for ", alCat(hn, alCat(" on a length-", alStr(n), " vector"))))))))
-	} else {
-		return true
-	}
-}
-
-// Names the length-indexed vector kind a packed builtin operates on (`"f64-vec-ref"` -> `"f64-vec"`), or
-// `nil` when `hn` is not one of the packed `*-ref` / `*-set` / `*-make` operations at that arity.
-func xaGtypPackedBiKind(hn any, argc any) any {
-	n := alLen(hn)
-	if (alEqual(argc, 2) && (n > 4) && alEqual(alSub(hn, (n - 4), n), "-ref")) {
-		return xaGtypPackedKindOrNil(alSub(hn, 0, (n - 4)))
-	} else if (alEqual(argc, 3) && (n > 4) && alEqual(alSub(hn, (n - 4), n), "-set")) {
-		return xaGtypPackedKindOrNil(alSub(hn, 0, (n - 4)))
-	} else if (alEqual(argc, 2) && (n > 5) && alEqual(alSub(hn, (n - 5), n), "-make")) {
-		return xaGtypPackedKindOrNil(alSub(hn, 0, (n - 5)))
-	} else {
-		return nil
-	}
-}
-
-// Returns `k` when it names a packed flat vector kind, else `nil`.
-func xaGtypPackedKindOrNil(k any) any {
-	if alTruthy(xaVecnPackedKindP(k)) {
-		return k
-	} else {
-		return nil
-	}
-}
-
-// Names the packed vector kind CONSTRUCTED by a 1-argument `*-from-list` builtin, which is the only way
-// `f64-vec` values are built, so `(f64-vec N)` stays an inhabitable type rather than a dead annotation.
-func xaGtypPackedFromlistKind(hn any, argc any) any {
-	n := alLen(hn)
-	if (alEqual(argc, 1) && (n > 10) && alEqual(alSub(hn, (n - 10), n), "-from-list")) {
-		return xaGtypPackedKindOrNil(alSub(hn, 0, (n - 10)))
-	} else {
-		return nil
-	}
-}
-
-// Names the packed vector kind of a LENGTH-PRESERVING elementwise builtin (`f64-vec-add`, `f64-vec-mul`,
-// `f64-vec-scale`, `f32-vec-add`, `f32-vec-scale`, `i32-vec-add`), whose result has exactly the length of
-// its first argument; `*-set` keeps its length through `xa-gtyp-eval-packed-vecn`'s 3-argument path.
-func xaGtypPackedKeeplenKind(hn any, argc any) any {
-	if (!(alEqual(argc, 2))) {
-		return nil
-	} else if alTruthy(xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")) {
-		return "f64-vec"
-	} else if alTruthy(xaStrIn(hn, "f32-vec-add", "f32-vec-scale")) {
-		return "f32-vec"
-	} else if alEqual(hn, "i32-vec-add") {
-		return "i32-vec"
-	} else {
-		return nil
-	}
-}
-
-// Reports whether `hn` at arity `argc` is a packed vector operation whose length-indexed behavior
-// `xa-gtyp-eval-packed-vecn` refines (`*-ref` / `*-set` / `*-make`, `*-from-list`, length-preserving ops).
-func xaGtypPackedBiP(hn any, argc any) any {
-	return ((!(xaGtypPackedBiKind(hn, argc) == nil)) ||
-		(!(xaGtypPackedFromlistKind(hn, argc) == nil)) ||
-		(!(xaGtypPackedKeeplenKind(hn, argc) == nil)))
 }
 
 // Length of a literal list argument (`(list e ...)`, `'(e ...)`, `nil`) written at a call site, or `nil`
@@ -10408,71 +10280,6 @@ func xaGtypLitListLen(x any, env any, state any) any {
 		return xaListLen(alTail(x))
 	} else {
 		return nil
-	}
-}
-
-// Refines a packed vector builtin on a length-indexed receiver: `*-make` and `*-from-list` with a literal
-// length infer `(f64-vec N)`, an elementwise op keeps its first argument's length, `*-ref` / `*-set` reject
-// a provably out-of-range constant index, and `*-set` keeps the length in its result. Returns `nil` when no
-// length index is involved so the generic path applies.
-func xaGtypEvalPackedVecn(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
-	vk := xaGtypPackedBiKind(hn, argc)
-	if (vk == nil) {
-		return xaGtypEvalPackedVecnExt(hn, argc, args_orig, arg_vals, env, state, dyn)
-	} else if alEqual(argc, 2) {
-		if alEqual(alSub(hn, (alLen(hn) - 5), alLen(hn)), "-make") {
-			nlit := alHead(args_orig)
-			dyn1 := xaGtypChkBiArgs(hn, argc, arg_vals, 0, state, dyn)
-			if alTruthy(xaVecnLenOkP(nlit)) {
-				return alCons(xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlit, alSym("inf")), dyn1)
-			} else {
-				return alCons(vk, dyn1)
-			}
-		} else {
-			t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
-			if (xaGtypVnP(t0) == nil) {
-				return nil
-			} else {
-				dyn1 := xaGtypChkBiArgs(hn, argc, arg_vals, 0, state, dyn)
-				_b := xaGtypChkVecnIdx(hn, xaGtypVecnDeclIdx(t0, args_orig), nth(3, t0), state)
-				return alCons(xaVecnPackedElem(vk), dyn1)
-			}
-		}
-	} else {
-		t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
-		if (xaGtypVnP(t0) == nil) {
-			return nil
-		} else {
-			dyn1 := xaGtypChkBiArgs(hn, argc, arg_vals, 0, state, dyn)
-			_b := xaGtypChkVecnIdx(hn, xaGtypVecnDeclIdx(t0, args_orig), nth(3, t0), state)
-			return alCons(t0, dyn1)
-		}
-	}
-}
-
-// Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
-// `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the
-// length index of its first argument. Lengths inferred here stay marked `'inf`, so they type-check as
-// `(f64-vec N)` without ever turning a runtime bounds trap into a compile-time rejection.
-func xaGtypEvalPackedVecnExt(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
-	fk := xaGtypPackedFromlistKind(hn, argc)
-	if (!(fk == nil)) {
-		nlit := xaGtypLitListLen(alHead(args_orig), env, state)
-		dyn1 := xaGtypChkBiArgs(hn, argc, arg_vals, 0, state, dyn)
-		if ((!(nlit == nil)) && alTruthy(xaVecnLenOkP(nlit))) {
-			return alCons(xaGtypMkVnK(fk, xaVecnPackedElem(fk), nlit, alSym("inf")), dyn1)
-		} else {
-			return alCons(fk, dyn1)
-		}
-	} else {
-		kk := xaGtypPackedKeeplenKind(hn, argc)
-		t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
-		if ((kk == nil) || (xaGtypVnP(t0) == nil) || (alEqual(nth(1, t0), kk) == nil)) {
-			return nil
-		} else {
-			dyn1 := xaGtypChkBiArgs(hn, argc, arg_vals, 0, state, dyn)
-			return alCons(xaGtypMkVnK(kk, xaVecnPackedElem(kk), nth(3, t0), alSym("inf")), dyn1)
-		}
 	}
 }
 
@@ -10734,6 +10541,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 func xaGtypEvalVecsetStruct(hn any, tp any, name any, targs any, idx any, tidx any, tval any, state any, dyn any) any {
 	st0 := alVecRef(state, 3)
 	tm := xaSbGetVal(alCat(" ?typmeta:", name), st0)
+	_seal := func() any { if (tm == nil) { return true }; return xaRefVecsetSeal(hn, name) }()
 	dyn1 := xaGtypChkArgPairs(hn, []any{tidx}, []any{"i64"}, state, dyn)
 	wide := []any{"g", "vec", []any{nil}}
 	if ((!(tm == nil)) &&
@@ -10883,6 +10691,7 @@ func xaGtypFitsAllSlots(ts any, tval any, dyn any) any {
 // element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) any {
 	t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
+	_useal := xaRefVecsetOrSeal(hn, t0, alVecRef(state, 3))
 	idx := nth(1, args_orig)
 	t1 := nth(1, arg_vals)
 	tval := nth(2, arg_vals)
@@ -11140,7 +10949,7 @@ func xaGtypQuoteAddHds(val any, subst any, hds any, hn any) any {
 // One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`.
 func xaGtypQuoteJoin1(acc any, hasany any, val any, dyn any) any {
 	subst := alHead(dyn)
-	d2 := xaGtypStripVecTp(xaGtypDeref(val, subst))
+	d2 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(val, subst)))
 	if alEq(acc, alSym("init")) {
 		return []any{d2, (d2 == nil), dyn}
 	} else if alEqual(acc, "__het__") {
@@ -11154,7 +10963,7 @@ func xaGtypQuoteJoin1(acc any, hasany any, val any, dyn any) any {
 	} else if (acc == nil) {
 		return []any{d2, true, dyn}
 	} else {
-		d1 := xaGtypStripVecTp(xaGtypDeref(acc, subst))
+		d1 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)))
 		if (alEqual(d1, "nil") && alEqual(d2, "nil")) {
 			return []any{"nil", hasany, dyn}
 		} else if alEqual(d1, "nil") {
@@ -11204,7 +11013,7 @@ func xaGtypQuoteEval(qv any, kstk any, dyn any) any {
 	} else if stringp(qv) {
 		return xaGtypQuoteCont("str", kstk, dyn)
 	} else if symbolp(qv) {
-		return xaGtypQuoteCont("sym", kstk, dyn)
+		return xaGtypQuoteCont(xaSymMk(alStr(qv)), kstk, dyn)
 	} else if pairp(qv) {
 		if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
 			elems := alTail(qv)
@@ -12614,12 +12423,13 @@ func xaGtypFreshUvsEval(tp any, tmap any, uvmap any, kstk any, gid any) any {
 	} else if (pairp(tp) && alEqual(alHead(tp), "u")) {
 		return xaGtypFreshUvsEval(nth(1, tp), tmap, uvmap, alCons([]any{3, nth(2, tp)}, kstk), gid)
 	} else if alTruthy(xaGtypVnP(tp)) {
+		lr := xaVecnFreshLen(nth(3, tp), tmap, uvmap, gid)
 		return xaGtypFreshUvsEval(
 			nth(2, tp),
 			tmap,
-			uvmap,
-			alCons([]any{10, nth(1, tp), nth(3, tp), xaNthSafe(4, tp)}, kstk),
-			gid,
+			nth(1, lr),
+			alCons([]any{10, nth(1, tp), nth(0, lr), xaNthSafe(4, tp)}, kstk),
+			nth(2, lr),
 		)
 	} else {
 		return xaGtypFreshUvsCont(tp, tmap, uvmap, kstk, gid)
@@ -17144,26 +16954,31 @@ func xaGtypNeverNilP(tp any) any {
 		return alOr(
 			xaTypIsStructP(tp),
 			func() any {
-				return xaStrIn(
-					tp,
-					"i64",
-					"f64",
-					"str",
-					"sym",
-					"slice",
-					"strbuf",
-					"pid",
-					"vec",
-					"pvec",
-					"map",
-					"pair",
-					"fn",
-					"future",
-					"i64-vec",
-					"f64-vec",
-					"f32-vec",
-					"i32-vec",
-					"u8-vec",
+				return alOr(
+					xaSymLitP(tp),
+					func() any {
+						return xaStrIn(
+							tp,
+							"i64",
+							"f64",
+							"str",
+							"sym",
+							"slice",
+							"strbuf",
+							"pid",
+							"vec",
+							"pvec",
+							"map",
+							"pair",
+							"fn",
+							"future",
+							"i64-vec",
+							"f64-vec",
+							"f32-vec",
+							"i32-vec",
+							"u8-vec",
+						)
+					},
 				)
 			},
 		)
@@ -18012,7 +17827,7 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 		case 8:
 			scrut := alVecRef(fr, 1)
 			cls := alVecRef(fr, 2)
-			hasdef := alVecRef(fr, 3)
+			hasdef := xaSymCaseChkEval(scrut, xaGtypDeref(val, alHead(dyn)), cls, alVecRef(fr, 3), alVecRef(state, 6))
 			oenv := alVecRef(fr, 4)
 			arms := xaGtypPushCaseItems(scrut, cls, oenv, state, dyn, nil)
 			if (arms == nil) {
@@ -18506,10 +18321,20 @@ func xaGtypChkLoop(stk any, state any, dyn any) any {
 					cr := xaGtypChkCondCls(args, env, exp, state, dyn, rem, nil)
 					return xaGtypChkLoop(alTail(cr), state, alHead(cr))
 				case alSym("case"):
-					dyn1 := func() any { if pairp(args) { return alTail(xaGtypEval(alHead(args), env, nil, state, dyn)) }; return dyn }()
+					sr := func() any { if pairp(args) { return xaGtypEval(alHead(args), env, nil, state, dyn) }; return alCons(nil, dyn) }()
+					dyn1 := alTail(sr)
 					s1 := func() any {
 						if pairp(alTail(args)) {
-							return xaGtypChkCaseCls(alHead(args), alTail(args), nil, env, exp, state, dyn1, rem)
+							return xaGtypChkCaseCls(
+								alHead(args),
+								alTail(args),
+								xaSymCaseChkGen(alHead(args), xaGtypDeref(alHead(sr), alHead(dyn1)), alTail(args), nil),
+								env,
+								exp,
+								state,
+								dyn1,
+								rem,
+							)
 						} else if (exp == nil) {
 							return rem
 						} else {
@@ -19690,20 +19515,6 @@ func xaTypTableEmptyP(tt any) any {
 	)
 }
 
-// Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
-func xaParseUintStr(s any, idx any, acc any) any {
-	if (idx >= alLen(s)) {
-		return acc
-	} else {
-		c := (charCode(alSub(s, idx, (idx + 1))) - 48)
-		if ((c >= 0) && (c <= 9)) {
-			return xaParseUintStr(s, (idx + 1), ((acc * 10) + c))
-		} else {
-			return acc
-		}
-	}
-}
-
 // Builds a shadow-proof `__xa_b_*` boolean predicate AST validating non-nullable runtime value `vsym` against `pt`
 // (matching `defun` guards on 61-bit fixnum `i64`, `pvec` invariants, plain subtag-104 tuples/boxed structs/ADTs, and raw `f64`/`i64` structs).
 func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
@@ -19733,6 +19544,8 @@ func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 		return []any{alSym("__xa_b_stringp"), vsym}
 	} else if alEqual(pt, "sym") {
 		return []any{alSym("__xa_b_symbolp"), vsym}
+	} else if alTruthy(xaSymLitP(pt)) {
+		return xaSymGuardAst(vsym, xaSymLitName(pt))
 	} else if alEqual(pt, "pair") {
 		return []any{alSym("__xa_b_pairp"), vsym}
 	} else if alEqual(pt, "fn") {
@@ -19809,41 +19622,41 @@ func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 		k := xaTypVecnKind(pt)
 		n := xaTypVecnLen(pt)
 		if alEqual(k, "vec") {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				[]any{alSym("__xa_plain_vec_p"), vsym},
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), vsym}, n},
-			}
+				[]any{alSym("__xa_b_vec-len"), vsym},
+				n,
+			)
 		} else if alEqual(k, "f64-vec") {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				[]any{alSym("__xa_b_f64-vecp"), vsym},
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_f64-vec-len"), vsym}, n},
-			}
+				[]any{alSym("__xa_b_f64-vec-len"), vsym},
+				n,
+			)
 		} else if alEqual(k, "i64-vec") {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				[]any{alSym("__xa_b_i64-vecp"), vsym},
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_i64-vec-len"), vsym}, n},
-			}
+				[]any{alSym("__xa_b_i64-vec-len"), vsym},
+				n,
+			)
 		} else if alEqual(k, "f32-vec") {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				[]any{alSym("__xa_b_f32-vecp"), vsym},
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_f32-vec-len"), vsym}, n},
-			}
+				[]any{alSym("__xa_b_f32-vec-len"), vsym},
+				n,
+			)
 		} else if alEqual(k, "i32-vec") {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				[]any{alSym("__xa_b_i32-vecp"), vsym},
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_i32-vec-len"), vsym}, n},
-			}
+				[]any{alSym("__xa_b_i32-vec-len"), vsym},
+				n,
+			)
 		} else {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				[]any{alSym("__xa_b_u8-vecp"), vsym},
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_u8-vec-len"), vsym}, n},
-			}
+				[]any{alSym("__xa_b_u8-vec-len"), vsym},
+				n,
+			)
 		}
 	} else if alTruthy(xaTypIsTupP(pt)) {
 		n := xaParseUintStr(alSub(pt, 4, alLen(pt)), 0, 0)

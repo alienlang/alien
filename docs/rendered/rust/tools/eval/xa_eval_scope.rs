@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -130,7 +130,7 @@ pub fn xae_uses_loop(stk: Vec<Val>, acc: XaeStrSet) -> XaeStrSet {
         } else if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             xae_uses_loop(rem, acc)
         } else if (hn == "quasiquote") {
-            xae_uses_loop(xae_uses_unquotes(vec![x], bnd, rem), acc)
+            xae_uses_loop(xae_uses_unquotes(vec![cons(xae_list_nth(x, 1), 0)], bnd, rem), acc)
         } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
             xae_uses_loop(xae_uses_let(x, hn, bnd, rem), acc)
         } else if ((hn == "lambda") || (hn == "bind") || (hn == "mv-let")) {
@@ -169,22 +169,47 @@ pub fn xae_uses_let_inits(bs: Val, seq: bool, bnd: XaeStrSet, stk: Vec<Val>) -> 
     }
 }
 
-/// Pushes the unquoted expressions of a quasiquote template: only they become code.
+/// Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+pub fn xae_uses_qq_elems(xs: Val, depth: i64, stk: Vec<Val>) -> Vec<Val> {
+    if xs.is_none() {
+        stk
+    } else if pairp(xs) {
+        xae_uses_qq_elems(tail(xs), depth, cons(cons(head(xs), depth), stk))
+    } else {
+        cons(cons(xs, depth), stk)
+    }
+}
+
+/// Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
 pub fn xae_uses_unquotes(stk: Vec<Val>, bnd: XaeStrSet, acc: Vec<Val>) -> Vec<Val> {
     if stk.is_none() {
         acc
     } else {
-        let x = head(stk);
+        let it = head(stk);
+        let x = head(it);
+        let depth = tail(it);
         let rem = tail(stk);
-        let hn = (if pairp(x) { xae_top_head(x) } else { "" });
         if vecp(x) {
-            xae_uses_unquotes(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), bnd, acc)
+            xae_uses_unquotes(xae_mfl_push_vec(x, al_wrap((x.len() - 1)), depth, rem), bnd, acc)
         } else if (!pairp(x)) {
             xae_uses_unquotes(rem, bnd, acc)
-        } else if ((hn == "unquote") || (hn == "unquote-splicing")) {
-            xae_uses_unquotes(rem, bnd, xae_uses_push(xae_list_tail(x, 1), bnd, acc))
         } else {
-            xae_uses_unquotes(cons(head(x), cons(tail(x), rem)), bnd, acc)
+            let hn = xae_top_head(x);
+            let args = tail(x);
+            let unary = (pairp(args) && tail(args).is_none());
+            if (hn == "__xa_vec_lit") {
+                xae_uses_unquotes(xae_uses_qq_elems(args, depth, rem), bnd, acc)
+            } else if (al_truthy(&(unary)) && (hn == "quasiquote")) {
+                xae_uses_unquotes(cons(cons(head(args), al_wrap((depth + 1))), rem), bnd, acc)
+            } else if (al_truthy(&(unary)) && ((hn == "unquote") || (hn == "unquote-splicing"))) {
+                if (depth == 0) {
+                    xae_uses_unquotes(rem, bnd, cons(cons(head(args), bnd), acc))
+                } else {
+                    xae_uses_unquotes(cons(cons(head(args), al_wrap((depth - 1))), rem), bnd, acc)
+                }
+            } else {
+                xae_uses_unquotes(cons(cons(head(x), depth), cons(cons(args, depth), rem)), bnd, acc)
+            }
         }
     }
 }

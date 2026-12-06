@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 merge review Core-H5: a `case` in EXPRESSION position is checked by `xa-gtyp-eval` frame 8,
+;; which ran the non-raising exhaustiveness probe instead of the full check. Behind a generic call the mono
+;; pass cannot see the scrutinee type either, so an unreachable arm compiled silently. Frame 8 now runs the
+;; raising check whenever it is not in a speculative inference round.
+(def (idg a) ((x a)) -> a x)
+(def route ((m (or 'get 'post))) -> i64 (+ 1 (case (idg m) ((get) 1) (bogus 4))))
+(def main () -> i64 (route 'get))
