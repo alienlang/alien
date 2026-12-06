@@ -25,16 +25,35 @@
   (def frame-offset ((page-size i64) (i i64)) -> i64
     (fx+ 32 (fx* i (fx+ 24 page-size))))
 
-  ;; 32-bit checksum word at p in the WAL's byte order.
-  (def- word ((s str) (p i64) (big bool)) -> i64
-    (if big (h/be32 s p) (bytes-u32-at s p)))
+  ;; Reducing modulo 2^32 commutes with each addition. Four pairs fit in a fixnum without reduction.
+  ;; Specialize by byte order outside the loop so every word load can lower directly.
+  (defmacro checksum-run (s p end s0 s1 word loop)
+    `(cond ((fx>= ,p ,end) (values ,s0 ,s1))
+           ((fx<= (fx+ ,p 32) ,end)
+            (let* ((a# (fx+ (fx+ ,s0 ,s1) (,word ,s ,p)))
+                   (b# (fx+ (fx+ ,s1 a#) (,word ,s (fx+ ,p 4))))
+                   (c# (fx+ (fx+ a# b#) (,word ,s (fx+ ,p 8))))
+                   (d# (fx+ (fx+ b# c#) (,word ,s (fx+ ,p 12))))
+                   (e# (fx+ (fx+ c# d#) (,word ,s (fx+ ,p 16))))
+                   (f# (fx+ (fx+ d# e#) (,word ,s (fx+ ,p 20))))
+                   (g# (fx+ (fx+ e# f#) (,word ,s (fx+ ,p 24))))
+                   (h# (fx+ (fx+ f# g#) (,word ,s (fx+ ,p 28)))))
+              (,loop ,s (fx+ ,p 32) ,end (fxand g# 4294967295) (fxand h# 4294967295))))
+           (t (let* ((a# (fx+ (fx+ ,s0 ,s1) (,word ,s ,p)))
+                     (b# (fx+ (fx+ ,s1 a#) (,word ,s (fx+ ,p 4)))))
+                (,loop ,s (fx+ ,p 8) ,end (fxand a# 4294967295) (fxand b# 4294967295))))))
+
+  ;; Native little-endian checksum words.
+  (def- checksum-le ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
+    (checksum-run s p end s0 s1 bytes-u32-at checksum-le))
+
+  ;; Byte-swapped big-endian checksum words.
+  (def- checksum-be ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
+    (checksum-run s p end s0 s1 bytes-u32be-at checksum-be))
 
   ;; Continues SQLite's walChecksumBytes over [p, end) (a multiple of 8 bytes) from (s0, s1).
   (def- checksum ((s str) (p i64) (end i64) (big bool) (s0 i64) (s1 i64)) -> (values i64 i64)
-    (if (fx>= p end) (values s0 s1)
-      (let* ((a (fxand (fx+ (fx+ s0 (word s p big)) s1) 4294967295))
-             (b (fxand (fx+ (fx+ s1 (word s (fx+ p 4) big)) a) 4294967295)))
-        (checksum s (fx+ p 8) end big a b))))
+    (if big (checksum-be s p end s0 s1) (checksum-le s p end s0 s1)))
 
   ;; Walks frames from index i with the running checksum (s0, s1); last is the index after the newest
   ;; commit frame and pages the database size it recorded. Stops at the first frame that is truncated,
