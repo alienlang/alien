@@ -377,7 +377,7 @@ xal_unit_needs_mexp_p(Src, Pmset) ->
 xal_xme_path(CacheDir, CompKey, Idx, SrcSha, PreSha) ->
     xal_path_join(
         CacheDir,
-        ("xme_" ++ xal_sha256_multi_hex([CompKey, "xme3", al_str(Idx), SrcSha, PreSha]) ++ ".xme")
+        ("xme_" ++ xal_sha256_multi_hex([CompKey, "xme4", al_str(Idx), SrcSha, PreSha]) ++ ".xme")
     ).
 
 %% Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.

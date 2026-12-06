@@ -3302,9 +3302,9 @@
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 (def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (uforms (if xme-p (car (xa-mod-xao-privmeta forms0)) forms0))
-         (mforms (xa-expand-program-if uforms ifm))
-         (privmap (xa-mod-unit-privmap forms0 ifm xme-p))
+         (unit (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
+         (mforms (xa-expand-program-if (car unit) ifm))
+         (privmap (xa-mod-unit-privmap (car unit) ifm (cdr unit)))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -3595,9 +3595,9 @@
 ;; x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 (def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (uforms (if xme-p (car (xa-mod-xao-privmeta forms0)) forms0))
-         (mforms (xa-expand-program-if uforms ifm))
-         (privmap (xa-mod-unit-privmap forms0 ifm xme-p))
+         (unit (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
+         (mforms (xa-expand-program-if (car unit) ifm))
+         (privmap (xa-mod-unit-privmap (car unit) ifm (cdr unit)))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -8429,17 +8429,6 @@
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
   (nth 0 (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str)))
 
-;; Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
-;; wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
-;; a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
-(def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
-  (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
-         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
-         (pmf (xa-mod-privmeta-src (nth 3 res)))
-         (out (if (null pmf) (nth 0 res) (xa-append-fast (nth 0 res) (list pmf))))
-         (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
-    (cat hdr body)))
-
 ;; ============================================================================
 ;; Milestone 2 AIR Compiler Driver (Stage-0 Pure)
 ;; ============================================================================
@@ -10199,7 +10188,7 @@
       (zero-bytes 32768)
       (label "rt_shm_tab")
       (zero-bytes 2048)
-      (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8200)
+      (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208)
       (align8)
       (label "m4b_shani_shuf")
       (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
@@ -16103,6 +16092,9 @@
                 (exps (xa-mpm-export-set hdrs nil))
                 (_k (xa-mpm-chk-exports-kept (xa-avl-keys-stk (list exps) nil)
                       (xa-mpm-def-names body nil) (xa-mpm-def-names ebody nil)))
+                (_sv (if (or (xa-esq-loop ebody (map)) (xa-esq-loop ref (map)))
+                       (xa-mpm-reject "macro expansion shares a vector literal")
+                       t))
                 (out (cons 'module (cons mname (xa-append-fast hdrs ebody))))
                 (txt (xa-mpm-unwrap "format"
                        (xa-try (lambda () (xa-fmt-src-prog-loop (list out) nil (xa-std-lparen) (xa-std-rparen))))))
