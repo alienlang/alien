@@ -5,7 +5,7 @@
 ;;;   (arc/zip-unpack raw-zip-bytes)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
-;;; 100% pure (`--caps none --strict-types`), importing only `result` and `exp.deflate`.
+;;; 100% pure (`--caps none --strict-types`).
 ;;; Security-first design: validates every path on both encode and decode against Zip-Slip
 ;;; traversal, enforces entry count / entry size / total size budgets before allocation,
 ;;; verifies tar octal/base-256 fields and unsigned/signed checksums, and cross-checks
@@ -29,6 +29,7 @@
 
   (import result :as res)
   (import exp.deflate :as z)
+  (import exp.archive_crc :as crc)
 
   ;; ---------------------------------------------------------------------------
   ;; Public data types and defaults
@@ -108,29 +109,15 @@
   (def- clamp-nonneg ((x i64)) -> i64
     (if (< x 0) 0 x))
 
-  ;; Builds a string of k zero bytes by repeated doubling.
+  ;; Build one read-only 1024-byte zero block at macro expansion.
+  (defmacro tar-zero-block ()
+    (let ((double (lambda (self block left)
+                    (if (= left 0) block (self self (cat block block) (- left 1))))))
+      (double double (bytes-u64 0) 7)))
+
+  ;; All TAR padding spans are within the two standard 512-byte end blocks.
   (def- zeros ((k i64)) -> str
-    (cond
-      ((fx<= k 0) "")
-      ((fx= k 1) (bytes-byte 0))
-      ((fx= (fxand k 1) 1) (cat (bytes-byte 0) (zeros (fx- k 1))))
-      (t (let ((h (zeros (fxshr k 1)))) (cat h h)))))
-
-  ;; Encodes the low 16 bits of v as a 2-byte little-endian string.
-  (def- u16-le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
-
-  ;; Reads an unsigned 16-bit little-endian integer at byte offset p (caller checks bounds).
-  (def- u16-at ((s str) (p i64)) -> i64
-    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
-
-  ;; Reads an unsigned 32-bit little-endian integer at byte offset p (caller checks bounds).
-  (def- u32-at ((s str) (p i64)) -> i64
-    (bytes-u32-at s p))
-
-  ;; Encodes the low 32 bits of v as a 4-byte little-endian string.
-  (def- u32-le ((v i64)) -> str
-    (bytes-u32 (fxand v 4294967295)))
+    (if (fx= k 1024) (tar-zero-block) (sub (tar-zero-block) 0 k)))
 
   ;; Returns t when every byte in s[i .. end) is zero, checking 4-byte words when aligned.
   (def- all-zero-loop ((s str) (i i64) (end i64)) -> bool
@@ -150,16 +137,9 @@
       ((fx= (byte s i) target) i)
       (t (find-byte-in s (fx+ i 1) end target))))
 
-  ;; Scans s[i .. n) for any byte with the high bit set (>= 128).
-  (def- has-non-ascii-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx>= (byte s i) 128) t)
-      (t (has-non-ascii-loop s (fx+ i 1) n))))
-
-  ;; Returns t when any byte in s has the high bit set (non-ASCII UTF-8).
+  ;; Tests the complete string for a high bit before setting ZIP's UTF-8 flag.
   (def- has-non-ascii? ((s str)) -> bool
-    (has-non-ascii-loop s 0 (len s)))
+    (fx< (bytes-find-non-ascii s 0) (len s)))
 
   ;; Emit nested Result match chain binding each (var expr) on Ok and propagating Err early.
   (defmacro bind-ok (bnds body)
@@ -175,21 +155,19 @@
                       (list (list 'res/Ok var) (self self (cdr bs)))))))))
       (go go bnds)))
 
-  ;; Emit a bytes-concat of typed little-endian fields: (u32 x), (u16 x), (u8 x), or (raw x).
-  (defmacro pack-le (&rest specs)
+  ;; Emit a sized buffer of typed little-endian fields, without per-field strings or list cells.
+  (defmacro pack-le (size &rest specs)
     (let ((go (lambda (self xs acc)
                 (if (null xs)
-                  (list 'bytes-concat (cons 'list (reverse acc)))
-                  (let* ((sp (car xs))
-                         (tag (car sp))
-                         (val (car (cdr sp)))
-                         (form (cond
-                                 ((eq tag 'u32) (list 'u32-le val))
-                                 ((eq tag 'u16) (list 'u16-le val))
-                                 ((eq tag 'u8) (list 'bytes-byte val))
-                                 (t val))))
-                    (self self (cdr xs) (cons form acc)))))))
-      (go go specs nil)))
+                  (list 'strbuf-to-str acc)
+                  (let* ((sp (car xs)) (tag (car sp)) (val (car (cdr sp)))
+                         (push (case tag
+                                 (u32 'strbuf-push-u32!)
+                                 (u16 'strbuf-push-u16!)
+                                 (u8 'strbuf-push-byte!)
+                                 (else 'strbuf-push-str!))))
+                    (self self (cdr xs) (list push acc val)))))))
+      (go go specs (list 'strbuf-new size))))
 
   ;; Bind fixed-offset little-endian u16/u32 header fields from raw at base pos around body.
   (defmacro with-le-fields (raw pos specs body)
@@ -200,7 +178,7 @@
                          (nm (car sp))
                          (ty (car (cdr sp)))
                          (off (car (cdr (cdr sp))))
-                         (rd (if (eq ty 'u32) 'u32-at 'u16-at))
+                         (rd (if (eq ty 'u32) 'bytes-u32-at 'bytes-u16-at))
                          (at-off (if (= off 0) pos (list 'fx+ pos off))))
                     (self self (cdr xs) (cons (list nm (list rd raw at-off)) acc)))))))
       (go go specs nil)))
@@ -271,7 +249,7 @@
   (def- contains-eocd-sig-loop ((s str) (i i64) (lim i64)) -> bool
     (cond
       ((fx> i lim) nil)
-      ((and (fx= (byte s i) 80) (fx= (u32-at s i) 101010256)) t)
+      ((and (fx= (byte s i) 80) (fx= (bytes-u32-at s i) 101010256)) t)
       (t (contains-eocd-sig-loop s (fx+ i 1) lim))))
 
   ;; Returns t when s contains the 4-byte PKZIP End of Central Directory signature 0x06054b50.
@@ -404,9 +382,19 @@
     (let ((n (len s)))
       (if (fx>= n w) (sub s 0 w) (cat s (zeros (fx- w n))))))
 
+  ;; Sum seven unsigned bytes with pairs in 16-bit lanes, then fold the lanes into the low 16 bits.
+  (def- sum-word7 ((x i64)) -> i64
+    (let* ((mask 71777214294589695)
+           (p (fx+ (fxand x mask) (fxand (fxshr x 8) mask)))
+           (q (fx+ p (fxshr p 32))))
+      (fxand (fx+ q (fxshr q 16)) 65535)))
+
   ;; Unsigned byte sum over s[i .. n) for TAR header checksum computation.
   (def- sum-u8-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (sum-u8-loop s (fx+ i 1) n (fx+ acc (byte s i)))))
+    (cond
+      ((fx<= (fx+ i 7) n) (sum-u8-loop s (fx+ i 7) n (fx+ acc (sum-word7 (bytes-u56-at s i)))))
+      ((fx>= i n) acc)
+      (else (sum-u8-loop s (fx+ i 1) n (fx+ acc (byte s i))))))
 
   ;; Signed byte sum over s[i .. n) (bytes >= 128 treated as b - 256) for legacy TAR checksum verification.
   (def- sum-i8-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -578,6 +566,23 @@
              (res/Err "archive: tar trailing garbage in octal field")))
           (t (res/Err "archive: tar invalid octal digit"))))))
 
+  ;; Collapse seven low three-bit digits, in wire order, into one 21-bit value.
+  (def- octal-word7 ((w i64)) -> i64
+    (let* ((x (fxand w 1978051601041159))
+           (a (fxor (fxand x 7) (fxand (fxshr x 5) 56)))
+           (b (fxor (fxand (fxshr x 16) 7) (fxand (fxshr x 21) 56)))
+           (c (fxor (fxand (fxshr x 32) 7) (fxand (fxshr x 37) 56))))
+      (fxor (fxor (fxshl (fxor (fxshl (fxand a 7) 3) (fxshr a 3)) 15)
+                  (fxshl (fxor (fxshl (fxand b 7) 3) (fxshr b 3)) 9))
+            (fxor (fxshl (fxor (fxshl (fxand c 7) 3) (fxshr c 3)) 3) (fxshr x 48)))))
+
+  ;; Accept a seven-digit prefix only when each lane is ASCII '0'..'7'.
+  (def- tar-octal-start ((s str) (i i64) (end i64)) -> (res/Result i64 str)
+    (let ((w (if (fx<= (fx+ i 7) end) (bytes-u56-at s i) 0)))
+      (if (fx= (fxand w 70079542436886776) 13563782407139376)
+        (tar-octal-digits s (fx+ i 7) end (octal-word7 w) 7)
+        (tar-octal-digits s i end 0 0))))
+
   ;; Skips leading spaces in a TAR octal field before parsing digits.
   (def- tar-octal-skip ((s str) (i i64) (end i64) (allow-empty bool)) -> (res/Result i64 str)
     (if (fx>= i end)
@@ -589,7 +594,7 @@
            (if (and allow-empty (tar-octal-tail-ok? s (fx+ i 1) end))
              (res/Ok 0)
              (res/Err "archive: tar invalid octal field")))
-          (t (tar-octal-digits s i end 0 0))))))
+          (t (tar-octal-start s i end))))))
 
   ;; Accumulates unsigned base-256 bytes s[i .. end) into acc (caller ensured high bytes fit in 56 bits).
   (def- tar-b256-pos ((s str) (i i64) (end i64) (acc i64)) -> i64
@@ -629,11 +634,10 @@
       ((res/Ok stored)
        (let* ((u1 (sum-u8-loop raw pos (fx+ pos 148) 0))
               (u2 (sum-u8-loop raw (fx+ pos 156) (fx+ pos 512) 0))
-              (usum (fx+ (fx+ u1 256) u2))
-              (s1 (sum-i8-loop raw pos (fx+ pos 148) 0))
-              (s2 (sum-i8-loop raw (fx+ pos 156) (fx+ pos 512) 0))
-              (ssum (fx+ (fx+ s1 256) s2)))
-         (if (or (fx= stored usum) (fx= stored ssum))
+              (usum (fx+ (fx+ u1 256) u2)))
+         (if (or (fx= stored usum)
+                 (fx= stored (fx+ 256 (fx+ (sum-i8-loop raw pos (fx+ pos 148) 0)
+                                           (sum-i8-loop raw (fx+ pos 156) (fx+ pos 512) 0)))))
            (res/Ok t)
            (res/Err "archive: tar header checksum mismatch"))))))
 
@@ -991,7 +995,7 @@
   ;; Note: pre-1970 negative timestamps round-trip cleanly here per Info-ZIP signed time_t, though unsigned-UT readers (e.g. bsdtar) map them past 2038.
   (def- zip-ut-extra ((mtime i64)) -> str
     (if (and (>= mtime -2147483648) (<= mtime 2147483647))
-      (pack-le (u16 21589) (u16 5) (u8 1) (u32 mtime))
+      (pack-le 9 (u16 21589) (u16 5) (u8 1) (u32 mtime))
       ""))
 
   ;; Validates ZIP extra field TLV structure (tolerating 1-3 byte zipalign zero padding), rejecting OOB records, ZIP64 (0x0001),
@@ -1002,8 +1006,8 @@
       ((fx> (fx+ i 4) end)
        (if (all-zero-loop raw i end) (res/Ok t) (res/Err "archive: zip malformed extra field")))
       (t
-       (let* ((hid (u16-at raw i))
-              (dsz (u16-at raw (fx+ i 2)))
+       (let* ((hid (bytes-u16-at raw i))
+              (dsz (bytes-u16-at raw (fx+ i 2)))
               (dstart (fx+ i 4))
               (dend (fx+ dstart dsz)))
          (cond
@@ -1013,7 +1017,7 @@
             (cond
               ((or (fx< dsz 5) (not (fx= (byte raw dstart) 1)))
                (res/Err "archive: zip malformed unicode path extra field"))
-              ((or (not (fx= (u32-at raw (fx+ dstart 1)) (z/crc32 raw-name)))
+              ((or (not (fx= (bytes-u32-at raw (fx+ dstart 1)) (crc/crc32 raw-name)))
                    (not (equal (sub raw (fx+ dstart 5) dend) raw-name)))
                (res/Err "archive: zip unicode path extra field mismatch"))
               (t (validate-zip-extra raw dend end raw-name))))
@@ -1023,14 +1027,14 @@
   (def- zip-find-ut-mtime ((raw str) (i i64) (end i64) (fallback i64)) -> i64
     (if (fx> (fx+ i 4) end)
       fallback
-      (let* ((hid (u16-at raw i))
-             (dsz (u16-at raw (fx+ i 2)))
+      (let* ((hid (bytes-u16-at raw i))
+             (dsz (bytes-u16-at raw (fx+ i 2)))
              (dstart (fx+ i 4))
              (dend (fx+ dstart dsz)))
         (cond
           ((fx> dend end) fallback)
           ((and (fx= hid 21589) (fx>= dsz 5) (fx= (fxand (byte raw dstart) 1) 1))
-           (let ((u (u32-at raw (fx+ dstart 1))))
+           (let ((u (bytes-u32-at raw (fx+ dstart 1))))
              (if (fx>= u 2147483648) (fx- u 4294967296) u)))
           (t (zip-find-ut-mtime raw dend end fallback))))))
 
@@ -1043,7 +1047,7 @@
                        (off i64) (cd-sz i64) (cnt i64) (loc-acc (list str)) (cd-acc (list str))) -> (res/Result str str)
     (cond
       ((null es)
-       (let ((eocd (pack-le (u32 101010256) (u16 0) (u16 0) (u16 cnt) (u16 cnt)
+       (let ((eocd (pack-le (fx+ 22 (len comment)) (u32 101010256) (u16 0) (u16 0) (u16 cnt) (u16 cnt)
                             (u32 cd-sz) (u32 off) (u16 (len comment)) (raw comment))))
          (res/Ok (bytes-concat (append (reverse loc-acc) (append (reverse cd-acc) (list eocd)))))))
       ((fx>= cnt 65534) (res/Err "archive: zip entry count exceeds 65534"))
@@ -1063,7 +1067,7 @@
                (t
                 (let* ((comp (if (fx= used-method 8) (z/deflate-compress-level data level) data))
                        (clen (len comp))
-                       (crc (if is-dir 0 (z/crc32 data)))
+                       (crc (if is-dir 0 (crc/crc32 data)))
                        (flags (if (has-non-ascii? wire-name) 2048 0))
                        (mtime (archiveentry-mtime e))
                        (dos (unix-to-dos mtime))
@@ -1075,10 +1079,10 @@
                        (ext-attr (if is-dir
                                    (fxor (fxshl (fxor 16384 pmode) 16) 16)
                                    (fxshl (fxor 32768 pmode) 16)))
-                       (lfh (pack-le (u32 67324752) (u16 20) (u16 flags) (u16 used-method)
+                       (lfh (pack-le (fx+ 30 (fx+ nlen elen)) (u32 67324752) (u16 20) (u16 flags) (u16 used-method)
                                      (u16 dtime) (u16 ddate) (u32 crc) (u32 clen) (u32 ulen)
                                      (u16 nlen) (u16 elen) (raw wire-name) (raw extra)))
-                       (cdh (pack-le (u32 33639248) (u16 788) (u16 20) (u16 flags) (u16 used-method)
+                       (cdh (pack-le (fx+ 46 (fx+ nlen elen)) (u32 33639248) (u16 788) (u16 20) (u16 flags) (u16 used-method)
                                      (u16 dtime) (u16 ddate) (u32 crc) (u32 clen) (u32 ulen)
                                      (u16 nlen) (u16 elen) (u16 0) (u16 0) (u16 0)
                                      (u32 ext-attr) (u32 off) (raw wire-name) (raw extra)))
@@ -1133,8 +1137,8 @@
     (cond
       ((fx< p lo) -1)
       ((and (fx= (byte raw p) 80)
-            (fx= (u32-at raw p) 101010256)
-            (fx= (fx+ (fx+ p 22) (u16-at raw (fx+ p 20))) n))
+            (fx= (bytes-u32-at raw p) 101010256)
+            (fx= (fx+ (fx+ p 22) (bytes-u16-at raw (fx+ p 20))) n))
        p)
       (t (find-eocd-loop raw (fx- p 1) lo n))))
 
@@ -1181,7 +1185,7 @@
          (res/Ok (reverse acc))
          (res/Err "archive: zip trailing bytes inside central directory")))
       ((fx> (fx+ pos 46) cd-end) (res/Err "archive: zip truncated central directory header"))
-      ((not (fx= (u32-at raw pos) 33639248)) (res/Err "archive: zip bad central directory signature"))
+      ((not (fx= (bytes-u32-at raw pos) 33639248)) (res/Err "archive: zip bad central directory signature"))
       (t
        (with-le-fields raw pos
          ((vmade u16 4) (flags u16 8) (method u16 10) (dtime u16 12) (ddate u16 14)
@@ -1246,15 +1250,15 @@
   (def- match-data-descriptor ((raw str) (data-end i64) (cd-off i64) (crc i64) (comp i64) (uncomp i64)) -> i64
     (cond
       ((and (fx<= (fx+ data-end 16) cd-off)
-            (fx= (u32-at raw data-end) 134695760)
-            (fx= (u32-at raw (fx+ data-end 4)) crc)
-            (fx= (u32-at raw (fx+ data-end 8)) comp)
-            (fx= (u32-at raw (fx+ data-end 12)) uncomp))
+            (fx= (bytes-u32-at raw data-end) 134695760)
+            (fx= (bytes-u32-at raw (fx+ data-end 4)) crc)
+            (fx= (bytes-u32-at raw (fx+ data-end 8)) comp)
+            (fx= (bytes-u32-at raw (fx+ data-end 12)) uncomp))
        16)
       ((and (fx<= (fx+ data-end 12) cd-off)
-            (fx= (u32-at raw data-end) crc)
-            (fx= (u32-at raw (fx+ data-end 4)) comp)
-            (fx= (u32-at raw (fx+ data-end 8)) uncomp))
+            (fx= (bytes-u32-at raw data-end) crc)
+            (fx= (bytes-u32-at raw (fx+ data-end 4)) comp)
+            (fx= (bytes-u32-at raw (fx+ data-end 8)) uncomp))
        12)
       (t -1)))
 
@@ -1267,7 +1271,7 @@
              (lo (zipcdrec-local-off cd)))
         (cond
           ((fx> (fx+ lo 30) cd-off) (res/Err "archive: zip local header out of bounds"))
-          ((not (fx= (u32-at raw lo) 67324752)) (res/Err "archive: zip bad local header signature"))
+          ((not (fx= (bytes-u32-at raw lo) 67324752)) (res/Err "archive: zip bad local header signature"))
           (t
            (with-le-fields raw lo
              ((lh-flags u16 6) (lh-method u16 8) (lh-crc u32 14) (lh-comp u32 18)
@@ -1379,7 +1383,7 @@
            (cond
              ((not (fx= (len payload) uncomp))
               (res/Err "archive: zip uncompressed size mismatch"))
-             ((not (fx= (z/crc32 payload) (zipcdrec-crc cd)))
+             ((not (fx= (crc/crc32 payload) (zipcdrec-crc cd)))
               (res/Err "archive: zip crc-32 mismatch"))
              ((and (eq (zipcdrec-kind cd) 'dir) (not (fx= (len payload) 0)))
               (res/Err "archive: directory entry must have empty payload"))

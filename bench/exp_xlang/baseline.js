@@ -27,7 +27,7 @@ function execute(work, input) {
       return [Buffer.from(text, 'ascii'), 0];
     }
     case 'deflate': {
-      const packed = zlib.deflateRawSync(input, {level: 1});
+      const packed = zlib.deflateRawSync(input, {level: 6});
       return [zlib.inflateRawSync(packed), packed.length];
     }
     case 'url': {

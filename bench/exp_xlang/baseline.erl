@@ -31,7 +31,7 @@ execute("base64", Input) ->
 execute("deflate", Input) ->
     Z = zlib:open(),
     try
-        ok = zlib:deflateInit(Z, 1, deflated, -15, 8, default),
+        ok = zlib:deflateInit(Z, 6, deflated, -15, 8, default),
         Packed = zlib:deflate(Z, Input, finish),
         ok = zlib:deflateEnd(Z),
         ok = zlib:inflateInit(Z, -15),
