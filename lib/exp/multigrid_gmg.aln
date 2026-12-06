@@ -1,0 +1,381 @@
+;;; Structured multigrid for the node-centered Dirichlet diffusion/reaction equation.
+(module exp.multigrid_gmg
+  (export MultigridLimits multigridlimits-max-nodes multigridlimits-max-nnz multigridlimits-max-levels
+          mg-limits mg-default-limits mg-limits-valid-p mg-grid-size mg-iteration-valid-p
+          GmgResult gmgresult-x gmgresult-iterations gmgresult-residual gmgresult-factor gmgresult-complexity gmgresult-converged
+          mg-gmg-apply mg-gmg-solve mg-gmg-fmg)
+  (import result :as res)
+  (import exp.sparse_core :as sc)
+
+  ;; Independent lane, matrix entry, and hierarchy depth budgets.
+  (struct MultigridLimits (max-nodes int) (max-nnz int) (max-levels int))
+
+  ;; Convergence diagnostics use the explicitly recomputed finest-level residual.
+  (struct GmgResult (x f64-vec) (iterations int) (residual f64) (factor f64) (complexity f64) (converged bool))
+
+  ;; The finest and rediscretized coarse operators share these positive face weights.
+  (struct Grid (nx i64) (ny i64) (nz i64) (a f64-vec) (c f64-vec)
+               (wx f64-vec) (wy f64-vec) (wz f64-vec) (diag f64-vec))
+
+  ;; A transfer axis stores one bracket and one upper-node weight per source coordinate.
+  (struct Axis (lo i32-vec) (frac f64-vec))
+
+  ;; Each fine level stores its interpolation into the next coarser grid.
+  (struct Transfer (x Axis) (y Axis) (z Axis) (scale f64))
+
+  ;; Aligned stacks of grids and transfers; the terminal grid has no outgoing transfer.
+  (struct Pyramid (grids (list Grid)) (transfers (list Transfer)))
+
+  ;; Narrows guarded public integers before fixed-width arithmetic.
+  (def- narrow ((x int)) -> i64
+    (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Guard one limits field at a time so arithmetic never sees a boxed integer.
+  (def- bounded ((x int) (cap i64)) -> bool
+    (let ((v (narrow x))) (and (fx>= v 1) (fx<= v cap))))
+
+  ;; Validates even an explicitly forged limits record before using its lane counts.
+  (def mg-limits-valid-p ((lim MultigridLimits)) -> bool
+    (let ((n (multigridlimits-max-nodes lim)) (s (multigridlimits-max-nnz lim)) (l (multigridlimits-max-levels lim)))
+      (and (bounded n 33554431) (bounded s 33554432) (bounded l 64))))
+
+  ;; Constructs budgets without allowing broad integer arguments to hit a narrow type guard.
+  (def mg-limits ((n int) (nnz int) (levels int)) -> (res/Result MultigridLimits str)
+    (let ((lim (make-multigridlimits n nnz levels)))
+      (if (mg-limits-valid-p lim) (res/Ok lim) (res/Err "multigrid: invalid limits"))))
+
+  ;; Default budgets fit every runtime packed vector, including CSR row pointers.
+  (def mg-default-limits () -> MultigridLimits
+    (make-multigridlimits 33554431 33554432 32))
+
+  ;; Bounds the product by staged division before multiplying user-provided dimensions.
+  (def mg-grid-size ((nx int) (ny int) (nz int) (lim MultigridLimits)) -> (res/Result i64 str)
+    (let ((x (narrow nx)) (y (narrow ny)) (z (narrow nz)))
+      (if (and (mg-limits-valid-p lim) (fx>= x 3) (fx>= y 3) (or (fx= z 1) (fx>= z 3)))
+        (let ((n (narrow (multigridlimits-max-nodes lim))))
+          (if (fx<= x (fx/ (fx/ n z) y))
+            (res/Ok (fx* (fx* x y) z))
+            (res/Err "multigrid: grid exceeds node budget")))
+        (res/Err "multigrid: invalid grid dimensions or limits"))))
+
+  ;; Common validation for dimensionless tolerance and cycle/iteration count.
+  (def mg-iteration-valid-p ((tol f64) (cap int)) -> bool
+    (and (sc/finite-p tol) (f64> tol 0.0) (bounded cap 33554432)))
+
+  ;; Tests the endpoint constraints; nz=1 denotes a two-dimensional grid.
+  (def- boundary ((x i64) (y i64) (z i64) (nx i64) (ny i64) (nz i64)) -> bool
+    (or (fx= x 0) (fx= y 0) (fx= x (fx- nx 1)) (fx= y (fx- ny 1))
+        (and (fx> nz 1) (or (fx= z 0) (fx= z (fx- nz 1))))))
+
+  ;; Harmonic averaging without multiplying the input coefficients or taking reciprocals.
+  (def- harmonic ((a f64) (b f64)) -> f64
+    (if (f64> a b)
+      (f64/ b (f64+ 0.5 (f64* 0.5 (f64/ b a))))
+      (f64/ a (f64+ 0.5 (f64* 0.5 (f64/ a b))))))
+
+  ;; Fills forward face weights; upper endpoint lanes carry zero and are never read by a stencil.
+  (def- faces ((a f64-vec) (w !f64-vec) (dim i64) (stride i64) (h2 f64) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) w
+      (let ((v (if (fx= (fxmod (fx/ i stride) dim) (fx- dim 1)) 0.0
+                 (f64* h2 (harmonic (f64-vec-ref a i) (f64-vec-ref a (fx+ i stride)))))))
+        (faces a (f64-vec-set w i v) dim stride h2 (fx+ i 1) n))))
+
+  ;; A packed diagonal makes every subsequent smoothing or residual pass linear and matrix-free.
+  (def- diagonals ((nx i64) (ny i64) (nz i64) (c f64-vec) (wx f64-vec) (wy f64-vec) (wz f64-vec)
+                   (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((xy (fx* nx ny))
+             (v (if (boundary (fxmod i nx) (fxmod (fx/ i nx) ny) (fx/ i xy) nx ny nz) 1.0
+                  (let ((dx (f64+ (f64-vec-ref wx (fx- i 1)) (f64-vec-ref wx i)))
+                        (dy (f64+ (f64-vec-ref wy (fx- i nx)) (f64-vec-ref wy i)))
+                        (dz (if (fx= nz 1) 0.0 (f64+ (f64-vec-ref wz (fx- i xy)) (f64-vec-ref wz i)))))
+                    (f64+ (f64+ (f64+ dx dy) dz) (f64-vec-ref c i))))))
+        (diagonals nx ny nz c wx wy wz (f64-vec-set out i v) (fx+ i 1) n))))
+
+  ;; Validates positivity before a stencil is formed, including unused Dirichlet nodes.
+  (def- coefficients-p ((a f64-vec) (c f64-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (let ((av (f64-vec-ref a i)) (cv (f64-vec-ref c i)))
+        (and (sc/finite-p av) (f64> av 0.0) (sc/finite-p cv) (not (f64< cv 0.0))
+             (coefficients-p a c (fx+ i 1) n)))))
+
+  ;; Builds a finite stencil on a unit square/cube (a=1 and c=0 give the standard Laplacian).
+  (def- grid ((nx i64) (ny i64) (nz i64) (a f64-vec) (c f64-vec)) -> (res/Result Grid str)
+    (let* ((xy (fx* nx ny)) (n (fx* xy nz))
+           (hx (f64 (fx- nx 1))) (hy (f64 (fx- ny 1))) (hz (f64 (fx- nz 1)))
+           (wx (faces a (f64-vec-make n 0.0) nx 1 (f64* hx hx) 0 n))
+           (wy (faces a (f64-vec-make n 0.0) ny nx (f64* hy hy) 0 n))
+           (wz (if (fx= nz 1) (f64-vec-make 0 0.0) (faces a (f64-vec-make n 0.0) nz xy (f64* hz hz) 0 n)))
+           (d (diagonals nx ny nz c wx wy wz (f64-vec-make n 0.0) 0 n)))
+      (if (sc/vec-finite-p d) (res/Ok (make-grid nx ny nz a c wx wy wz d))
+        (res/Err "multigrid: stencil overflow"))))
+
+  ;; Inline the stencil so reading a unique sweep buffer only borrows its lanes.
+  (defmacro neighbors (g u i nx xy)
+    `(let* ((wx (grid-wx ,g)) (wy (grid-wy ,g)) (wz (grid-wz ,g))
+            (l (fx- ,i 1)) (r (fx+ ,i 1)) (s (fx- ,i ,nx)) (n (fx+ ,i ,nx))
+            (ax (f64+ (f64* (f64-vec-ref wx l) (f64-vec-ref ,u l)) (f64* (f64-vec-ref wx ,i) (f64-vec-ref ,u r))))
+            (ay (f64+ (f64* (f64-vec-ref wy s) (f64-vec-ref ,u s)) (f64* (f64-vec-ref wy ,i) (f64-vec-ref ,u n))))
+            (az (if (fx= (grid-nz ,g) 1) 0.0
+                  (let ((d (fx- ,i ,xy)) (up (fx+ ,i ,xy)))
+                    (f64+ (f64* (f64-vec-ref wz d) (f64-vec-ref ,u d)) (f64* (f64-vec-ref wz ,i) (f64-vec-ref ,u up)))))))
+       (f64+ (f64+ ax ay) az)))
+
+  ;; Applies A, computes b-Ax, or performs one damped Jacobi sweep into a distinct output buffer.
+  (def- field ((g Grid) (u f64-vec) (b f64-vec) (out !f64-vec) (kind i64) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)) (xy (fx* nx ny))
+             (edge (boundary (fxmod i nx) (fxmod (fx/ i nx) ny) (fx/ i xy) nx ny nz))
+             (ui (f64-vec-ref u i)) (d (f64-vec-ref (grid-diag g) i))
+             (au (if edge ui (f64- (f64* d ui) (neighbors g u i nx xy))))
+             (v (cond ((fx= kind 0) au)
+                      ((fx= kind 1) (f64- (f64-vec-ref b i) au))
+                      (edge (f64-vec-ref b i))
+                      (t (f64+ ui (f64* 0.6666666666666666 (f64/ (f64- (f64-vec-ref b i) au) d)))))))
+        (field g u b (f64-vec-set out i v) kind (fx+ i 1) n))))
+
+  ;; Visits interior checkerboard lanes directly; boundary or opposite-color lanes are never scanned.
+  (def- color-rows ((g Grid) (b f64-vec) (u !f64-vec) (color i64) (y i64) (z i64)
+                    (nx i64) (ny i64) (nz i64) (xy i64)) -> !f64-vec
+    (cond
+      ((and (fx> nz 1) (fx>= z (fx- nz 1))) u)
+      ((fx>= y (fx- ny 1))
+       (if (fx= nz 1) u (color-rows g b u color 1 (fx+ z 1) nx ny nz xy)))
+      (t (let* ((x (fx+ 1 (fxand (fx+ (fx+ (fx+ y z) color) 1) 1)))
+                (base (fx+ (fx* y nx) (fx* z xy)))
+                ((v !f64-vec) (color-row g b u (fx+ base x) (fx+ base (fx- nx 1)) nx xy)))
+           (color-rows g b v color (fx+ y 1) z nx ny nz xy)))))
+
+  ;; Inner smoother loop updates adjacent lanes of the same color with stride two.
+  (def- color-row ((g Grid) (b f64-vec) (u !f64-vec) (i i64) (end i64) (nx i64) (xy i64)) -> !f64-vec
+    (if (fx>= i end) u
+      (let ((v (f64/ (f64+ (f64-vec-ref b i) (neighbors g u i nx xy)) (f64-vec-ref (grid-diag g) i))))
+        (color-row g b (f64-vec-set u i v) (fx+ i 2) end nx xy))))
+
+  ;; Seeds a color pass at the first interior row of the first interior plane.
+  (def- color-sweep ((g Grid) (b f64-vec) (u !f64-vec) (color i64)) -> !f64-vec
+    (let ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)))
+      (color-rows g b u color 1 (if (fx= nz 1) 0 1) nx ny nz (fx* nx ny))))
+
+  ;; Performs two sweeps; on the way up, reverses the red/black order.
+  (def- smooth ((g Grid) (b f64-vec) (u f64-vec) (method sym) (first i64)) -> f64-vec
+    (let ((n (f64-vec-len b)) (second (fx- 1 first)))
+      (if (eq method 'jacobi)
+        (field g (field g u b (f64-vec-make n 0.0) 2 0 n) b (f64-vec-make n 0.0) 2 0 n)
+        (color-sweep g b (color-sweep g b (color-sweep g b (color-sweep g b (f64-vec-scale u 1.0) first) second) first)
+          second))))
+
+  ;; Ceil-halve the number of intervals, preserving each endpoint and never removing the last interior node.
+  (def- coarse-dim ((n i64)) -> i64
+    (if (fx<= n 3) n (fx+ 1 (fx/ n 2))))
+
+  ;; Fills axis brackets by exact integer arithmetic so nested grids never acquire rounding-dependent neighbors.
+  (def- axis-fill ((src i64) (dst i64) (i i64) (lo !i32-vec) (frac !f64-vec)) -> Axis
+    (if (fx= i src) (make-axis lo frac)
+      (let* ((den (if (fx= src 1) 1 (fx- src 1))) (p (fx* i (fx- dst 1)))
+             (j (fx/ p den)) (w (f64/ (f64 (fxmod p den)) (f64 den))))
+        (axis-fill src dst (fx+ i 1) (i32-vec-set lo i j) (f64-vec-set frac i w)))))
+
+  ;; Precomputes one-dimensional linear interpolation from a destination lattice.
+  (def- axis ((src i64) (dst i64)) -> Axis
+    (axis-fill src dst 0 (i32-vec-make src 0) (f64-vec-make src 0.0)))
+
+  ;; Converts coordinate brackets to an adjacent lane only when the fraction is nonzero.
+  (def- upper ((lo i64) (w f64) (stride i64)) -> i64
+    (if (f64= w 0.0) lo (fx+ lo stride)))
+
+  ;; Linear interpolation does not subtract potentially opposite extreme input values.
+  (def- lerp ((a f64) (b f64) (w f64)) -> f64
+    (f64+ (f64* (f64- 1.0 w) a) (f64* w b)))
+
+  ;; Tensor interpolation (also used to resample the coefficients for rediscretization).
+  (def- sample ((p Transfer) (u f64-vec) (nx i64) (ny i64) (x i64) (y i64) (z i64)) -> f64
+    (let* ((ax (transfer-x p))
+           (ay (transfer-y p))
+           (az (transfer-z p))
+           (xy (fx* nx ny))
+           (x0 (i32-vec-ref (axis-lo ax) x))
+           (y0 (fx* nx (i32-vec-ref (axis-lo ay) y)))
+           (z0 (fx* xy (i32-vec-ref (axis-lo az) z)))
+           (wx (f64-vec-ref (axis-frac ax) x))
+           (wy (f64-vec-ref (axis-frac ay) y))
+           (wz (f64-vec-ref (axis-frac az) z))
+           (x1 (upper x0 wx 1))
+           (y1 (upper y0 wy nx))
+           (z1 (upper z0 wz xy))
+           (lo (sample-plane u x0 x1 y0 y1 z0 wx wy)))
+      (if (f64= wz 0.0) lo (lerp lo (sample-plane u x0 x1 y0 y1 z1 wx wy) wz))))
+
+  ;; Interpolates the four corners of a bracket in one plane.
+  (def- sample-plane ((u f64-vec) (x0 i64) (x1 i64) (y0 i64) (y1 i64) (z i64) (wx f64) (wy f64)) -> f64
+    (let ((r0 (fx+ y0 z)) (r1 (fx+ y1 z)))
+      (lerp (lerp (f64-vec-ref u (fx+ r0 x0)) (f64-vec-ref u (fx+ r0 x1)) wx)
+            (lerp (f64-vec-ref u (fx+ r1 x0)) (f64-vec-ref u (fx+ r1 x1)) wx) wy)))
+
+  ;; Adds interpolated coarse values to fine nodes, or resamples a coefficient into a zero vector.
+  (def- interpolate ((p Transfer) (u f64-vec) (out !f64-vec) (nx i64) (ny i64) (sx i64) (sy i64) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let ((v (sample p u sx sy (fxmod i nx) (fxmod (fx/ i nx) ny) (fx/ i (fx* nx ny)))))
+        (interpolate p u (f64-vec-set out i (f64+ (f64-vec-ref out i) v)) nx ny sx sy (fx+ i 1) n))))
+
+  ;; Accumulates one nonzero interpolation weight into an interior coarse equation.
+  (def- deposit ((out !f64-vec) (x i64) (y i64) (z i64) (g Grid) (v f64)) -> !f64-vec
+    (let ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)))
+      (if (or (f64= v 0.0) (fx>= x nx) (fx>= y ny) (fx>= z nz) (boundary x y z nx ny nz)) out
+        (let ((j (fx+ x (fx* nx (fx+ y (fx* ny z))))))
+          (f64-vec-set out j (f64+ (f64-vec-ref out j) v))))))
+
+  ;; Scatters a bilinear plane of the transpose interpolation stencil.
+  (def- deposit-plane ((out !f64-vec) (g Grid) (x i64) (y i64) (z i64) (wx f64) (wy f64) (v f64)) -> !f64-vec
+    (if (f64= v 0.0) out
+      (let* ((l (f64* v (f64- 1.0 wy))) (h (f64* v wy))
+             ((a !f64-vec) (deposit out x y z g (f64* l (f64- 1.0 wx))))
+             ((b !f64-vec) (deposit a (fx+ x 1) y z g (f64* l wx)))
+             ((c !f64-vec) (deposit b x (fx+ y 1) z g (f64* h (f64- 1.0 wx)))))
+        (deposit c (fx+ x 1) (fx+ y 1) z g (f64* h wx)))))
+
+  ;; Full weighting is the volume-scaled transpose of the bilinear/trilinear prolongation.
+  (def- restrict-field ((p Transfer) (f Grid) (g Grid) (r f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((nx (grid-nx f)) (ny (grid-ny f)) (x (fxmod i nx)) (y (fxmod (fx/ i nx) ny)) (z (fx/ i (fx* nx ny)))
+             (ax (transfer-x p)) (ay (transfer-y p)) (az (transfer-z p))
+             (cx (i32-vec-ref (axis-lo ax) x)) (cy (i32-vec-ref (axis-lo ay) y)) (cz (i32-vec-ref (axis-lo az) z))
+             (wx (f64-vec-ref (axis-frac ax) x)) (wy (f64-vec-ref (axis-frac ay) y)) (wz (f64-vec-ref (axis-frac az) z))
+             (v (f64* (transfer-scale p) (f64-vec-ref r i)))
+             ((lo !f64-vec) (deposit-plane out g cx cy cz wx wy (f64* v (f64- 1.0 wz))))
+             ((hi !f64-vec) (deposit-plane lo g cx cy (fx+ cz 1) wx wy (f64* v wz))))
+        (restrict-field p f g r hi (fx+ i 1) n))))
+
+  ;; Scales the transpose by the physical volume ratio, exactly 1/2 per nested axis.
+  (def- ratio ((c i64) (f i64)) -> f64
+    (if (fx= f 1) 1.0 (f64/ (f64 (fx- c 1)) (f64 (fx- f 1)))))
+
+  ;; Builds a strictly shrinking hierarchy; the last level has exactly one free node.
+  (def- hierarchy ((g Grid) (left i64)) -> (res/Result Pyramid str)
+    (let* ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g))
+           (cx (coarse-dim nx)) (cy (coarse-dim ny)) (cz (coarse-dim nz)))
+      (cond
+        ((and (fx= nx cx) (fx= ny cy) (fx= nz cz)) (res/Ok (make-pyramid (list g) (list))))
+        ((fx<= left 1) (res/Err "multigrid: geometric depth limit"))
+        (t (let* ((n (fx* (fx* cx cy) cz))
+                  (up (make-transfer (axis nx cx) (axis ny cy) (axis nz cz)
+                                     (f64* (f64* (ratio cx nx) (ratio cy ny)) (ratio cz nz))))
+                  (down (make-transfer (axis cx nx) (axis cy ny) (axis cz nz) 1.0))
+                  (a (interpolate down (grid-a g) (f64-vec-make n 0.0) cx cy nx ny 0 n))
+                  (c (interpolate down (grid-c g) (f64-vec-make n 0.0) cx cy nx ny 0 n)))
+             (match (grid cx cy cz a c)
+               ((res/Err e) (res/Err e))
+               ((res/Ok next)
+                (match (hierarchy next (fx- left 1))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok levels) (res/Ok (make-pyramid (cons g (pyramid-grids levels)) (cons up (pyramid-transfers levels)))))))))))))
+
+  ;; The last grid has only its central free node; divide its equation by its diagonal.
+  (def- one-node ((g Grid) (b f64-vec)) -> f64-vec
+    (let* ((n (f64-vec-len b)) (i (fx/ n 2)))
+      (f64-vec-set (f64-vec-make n 0.0) i (f64/ (f64-vec-ref b i) (f64-vec-ref (grid-diag g) i)))))
+
+  ;; Solves the homogeneous-boundary error equation using a V(2,2) or W(2,2) traversal.
+  (def- cycle ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (u f64-vec) (kind sym) (method sym)) -> f64-vec
+    (let ((g (car gs)))
+      (if (null ts) (one-node g b)
+        (let* ((h (car (cdr gs))) (p (car ts)) (n (f64-vec-len b)) (m (f64-vec-len (grid-diag h)))
+               (v (smooth g b u method 0))
+               (r (field g v b (f64-vec-make n 0.0) 1 0 n))
+               (bc (restrict-field p g h r (f64-vec-make m 0.0) 0 n))
+               (e (cycle (cdr gs) (cdr ts) bc (f64-vec-make m 0.0) kind method))
+               (ec (if (eq kind 'w) (cycle (cdr gs) (cdr ts) bc e kind method) e))
+               (w (interpolate p ec (f64-vec-scale v 1.0) (grid-nx g) (grid-ny g) (grid-nx h) (grid-ny h) 0 n)))
+          (smooth g b w method 1)))))
+
+  ;; Full multigrid: nested iteration, with one V-cycle on each interpolated level.
+  (def- nested ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (method sym)) -> f64-vec
+    (let ((g (car gs)))
+      (if (null ts) (one-node g b)
+        (let* ((h (car (cdr gs))) (p (car ts)) (n (f64-vec-len b)) (m (f64-vec-len (grid-diag h)))
+               (bc (restrict-field p g h b (f64-vec-make m 0.0) 0 n))
+               (xc (nested (cdr gs) (cdr ts) bc method))
+               (xf (interpolate p xc (f64-vec-make n 0.0) (grid-nx g) (grid-ny g) (grid-nx h) (grid-ny h) 0 n)))
+          (cycle gs ts b xf 'v method)))))
+
+  ;; Returns the lift with the prescribed endpoint values and zero interior values.
+  (def- lift ((g Grid) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)))
+        (if (boundary (fxmod i nx) (fxmod (fx/ i nx) ny) (fx/ i (fx* nx ny)) nx ny nz)
+          (lift g b (f64-vec-set out i (f64-vec-ref b i)) (fx+ i 1) n)
+          (lift g b out (fx+ i 1) n)))))
+
+  ;; Certifies the residual of the returned, lifted solution, not a recurrence residual.
+  (def- iterate ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (rhs f64-vec) (bc f64-vec) (u f64-vec)
+                 (kind sym) (method sym) (tol f64) (cap i64) (i i64) (den f64) (prev f64) (complexity f64)) -> (res/Result GmgResult str)
+    (let* ((n (f64-vec-len b)) (x (f64-vec-add u bc))
+           (r (sc/vec-norm2 (field (car gs) x b (f64-vec-make n 0.0) 1 0 n)))
+           (rel (f64/ r den)))
+      (cond
+        ((or (not (sc/finite-p rel)) (not (sc/vec-finite-p x))) (res/Err "multigrid: non-finite geometric iterate"))
+        ((or (not (f64> rel tol)) (fx= i cap))
+         (let ((factor (if (or (fx= i 0) (f64= prev 0.0)) 0.0 (f64/ rel prev))))
+           (if (sc/finite-p factor) (res/Ok (make-gmgresult x i rel factor complexity (not (f64> rel tol))))
+             (res/Err "multigrid: non-finite convergence factor"))))
+        (t (iterate gs ts b rhs bc (cycle gs ts rhs u kind method) kind method tol cap (fx+ i 1) den rel complexity)))))
+
+  ;; Validates vector sizes and coefficients shared by the manufactured operator and solvers.
+  (def- checked-grid ((nx int) (ny int) (nz int) (a f64-vec) (c f64-vec) (v f64-vec) (lim MultigridLimits)) -> (res/Result Grid str)
+    (match (mg-grid-size nx ny nz lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (if (and (fx= (f64-vec-len a) n) (fx= (f64-vec-len c) n) (fx= (f64-vec-len v) n)
+                (coefficients-p a c 0 n) (sc/vec-finite-p v))
+         (grid (narrow nx) (narrow ny) (narrow nz) a c)
+         (res/Err "multigrid: invalid geometric coefficients or vector")))))
+
+  ;; Applies the exact finest-grid operator. Boundary rows are identity.
+  (def mg-gmg-apply ((nx int) (ny int) (nz int) (a f64-vec) (c f64-vec) (u f64-vec) (lim MultigridLimits)) -> (res/Result f64-vec str)
+    (match (checked-grid nx ny nz a c u lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok g) (let* ((n (f64-vec-len u)) (v (field g u u (f64-vec-make n 0.0) 0 0 n)))
+                    (if (sc/vec-finite-p v) (res/Ok v) (res/Err "multigrid: operator overflow"))))))
+
+  ;; Counts identity rows and stencil couplings; no CSR storage is needed for operator complexity.
+  (def- stencil-entries ((g Grid)) -> i64
+    (let* ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g))
+           (area (fx* (fx- nx 2) (fx- ny 2))))
+      (if (fx= nz 1) (fx+ (fx* nx ny) (fx* 4 area))
+        (fx+ (fx* (fx* nx ny) nz) (fx* (fx* 6 area) (fx- nz 2))))))
+
+  ;; Computes the total explicit stencil footprint of the geometric hierarchy.
+  (def- stencil-total ((gs (list Grid)) (sum i64)) -> i64
+    (if (null gs) sum (stencil-total (cdr gs) (fx+ sum (stencil-entries (car gs))))))
+
+  ;; Separates inhomogeneous boundary values from the interior correction solve.
+  (def- start ((g Grid) (b f64-vec) (kind sym) (method sym) (tol f64) (cap i64) (levels i64) (fmg bool)) -> (res/Result GmgResult str)
+    (match (hierarchy g levels)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ht)
+       (let* ((gs (pyramid-grids ht)) (ts (pyramid-transfers ht)) (n (f64-vec-len b))
+              (bc (lift g b (f64-vec-make n 0.0) 0 n))
+              (r (field g bc b (f64-vec-make n 0.0) 1 0 n)) (rn0 (sc/vec-norm2 r))
+              (den (if (f64= rn0 0.0) 1.0 rn0)))
+         (if (or (not (sc/finite-p rn0)) (not (sc/vec-finite-p r))) (res/Err "multigrid: right-hand side overflow")
+           (let ((x (if fmg (nested gs ts r method) (f64-vec-make n 0.0))))
+             (iterate gs ts b r bc x kind method tol cap (if fmg 1 0) den (f64/ rn0 den)
+               (f64/ (f64 (stencil-total gs 0)) (f64 (stencil-entries g))))))))))
+
+  ;; Solves a unit-square or unit-cube problem by V or W cycles. The RHS supplies Dirichlet values at endpoints.
+  (def mg-gmg-solve ((nx int) (ny int) (nz int) (a f64-vec) (c f64-vec) (b f64-vec) (kind sym) (method sym)
+                    (tol f64) (cap int) (lim MultigridLimits)) -> (res/Result GmgResult str)
+    (if (and (mg-iteration-valid-p tol cap) (or (eq kind 'v) (eq kind 'w)) (or (eq method 'rbgs) (eq method 'jacobi)))
+      (match (checked-grid nx ny nz a c b lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok g) (start g b kind method tol (narrow cap) (narrow (multigridlimits-max-levels lim)) nil)))
+      (res/Err "multigrid: invalid geometric solver options")))
+
+  ;; Starts with nested iteration, then applies up to cap-1 additional finest-grid V-cycles.
+  (def mg-gmg-fmg ((nx int) (ny int) (nz int) (a f64-vec) (c f64-vec) (b f64-vec) (method sym)
+                  (tol f64) (cap int) (lim MultigridLimits)) -> (res/Result GmgResult str)
+    (if (and (mg-iteration-valid-p tol cap) (or (eq method 'rbgs) (eq method 'jacobi)))
+      (match (checked-grid nx ny nz a c b lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok g) (start g b 'v method tol (narrow cap) (narrow (multigridlimits-max-levels lim)) t)))
+      (res/Err "multigrid: invalid full multigrid solver options"))))
