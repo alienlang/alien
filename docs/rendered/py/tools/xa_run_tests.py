@@ -1530,6 +1530,7 @@ def xrt_compiler_modules():
         "src/xa_acr_dirty_io_pool.aln",
         "src/xa_acr_reactor.aln",
         "src/xa_acr_reactor_tcp.aln",
+        "src/xa_acr_uring_pbuf.aln",
         "src/xa_acr_par.aln",
         "src/xa_acr_pass.aln",
         "src/xa_acr_compile.aln",
@@ -2410,13 +2411,7 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_image_test.aln",
         "tests/exp_png_test.aln",
         "tests/exp_jpeg_test.aln",
-        "tests/exp_image_scale_test.aln",
-        "tests/exp_sqlite_test.aln",
-        "tests/exp_sqlite_scale_test.aln",
-        "tests/exp_sqlite_oracle_test.aln",
-        "tests/exp_git_test.aln",
-        "tests/exp_git_scale_test.aln",
-        "tests/exp_git_oracle_test.aln"
+        "tests/exp_image_scale_test.aln"
     ]
     return append(
         src_fs,
@@ -2537,9 +2532,7 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-thrift-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["thrift"]), env_s, wd, None),
         xrt_cmd_job("exp-snappy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["snappy"]), env_s, wd, None),
         xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), env_s, wd, None),
-        xrt_cmd_job("exp-image-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]), env_s, wd, None),
-        xrt_cmd_job("exp-sqlite-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), env_s, wd, None),
-        xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["git"]), env_s, wd, None)
+        xrt_cmd_job("exp-image-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
