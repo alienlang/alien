@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 120 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1081,7 +1081,10 @@ func xaBeA64ElfRtPlan(usesJitP any, lmod any, extraRoots any) any {
 // honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 func xaBeA64BuildElfFromAirOpts(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any) any {
-	cmod0 := xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true)
+	cmod0 := xaBeA64CmodWithLse(
+		xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+		xaBeA64CliLseP(),
+	)
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
@@ -2188,29 +2191,39 @@ func xaBeA64TrampSaTcOnto(cSym any, failLbl any, acc any) any {
 	return alCons([]any{alSym("lbl"), okLbl}, __th_14)
 }
 
-// Clear the TC's pending error and release-decrement the aggregate only on
-// its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
-func xaBeA64TrampClearErrOnto(libP any, done any, retry any, acc any) any {
+// Clear the TC's pending error and release-decrement the aggregate only on its 1 -> 0 transition.
+// Uses ARMv8.1-A `ldaddal-x` when `lse-p` is set, else baseline ARMv8.0 exclusives.
+func xaBeA64TrampClearErrOnto(libP any, lseP any, done any, retry any, acc any) any {
 	if (!alTruthy(libP)) {
 		return xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70048, 17, acc)
 	} else {
-		__th_1 := acc
-		__th_2 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 70048, 17, __th_1)
-		__th_3 := alCons([]any{alSym("cbz"), 16, done}, __th_2)
-		__th_4 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70048, 17, __th_3)
-		__th_5 := alCons([]any{alSym("adr-lbl"), 17, "rt_lib_err_active"}, __th_4)
-		__th_6 := alCons([]any{alSym("lbl"), retry}, __th_5)
-		__th_7 := alCons([]any{alSym("ldaxr-x"), 16, 17}, __th_6)
-		__th_8 := alCons([]any{alSym("sub-i"), 16, 16, 1}, __th_7)
-		__th_9 := alCons([]any{alSym("stlxr-x"), 9, 16, 17}, __th_8)
-		__th_10 := alCons([]any{alSym("cbnz"), 9, retry}, __th_9)
-		return alCons([]any{alSym("lbl"), done}, __th_10)
+		a0 := func() any {
+			__th_1 := acc
+			__th_2 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 70048, 17, __th_1)
+			__th_3 := alCons([]any{alSym("cbz"), 16, done}, __th_2)
+			__th_4 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70048, 17, __th_3)
+			return alCons([]any{alSym("adr-lbl"), 17, "rt_lib_err_active"}, __th_4)
+		}()
+		if alTruthy(lseP) {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("movn"), 16, 0, 0}, __th_1)
+			__th_3 := alCons([]any{alSym("ldaddal-x"), 16, 31, 17}, __th_2)
+			return alCons([]any{alSym("lbl"), done}, __th_3)
+		} else {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("lbl"), retry}, __th_1)
+			__th_3 := alCons([]any{alSym("ldaxr-x"), 16, 17}, __th_2)
+			__th_4 := alCons([]any{alSym("sub-i"), 16, 16, 1}, __th_3)
+			__th_5 := alCons([]any{alSym("stlxr-x"), 9, 16, 17}, __th_4)
+			__th_6 := alCons([]any{alSym("cbnz"), 9, retry}, __th_5)
+			return alCons([]any{alSym("lbl"), done}, __th_6)
+		}
 	}
 }
 
-// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
-// Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
-func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any) any {
+// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
+// with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
+func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any, lseP any) any {
 	m := xaListLen(params)
 	clsList := xaBeA64ClassifyArgs(params, tgtDesc, 0)
 	gcBytes := xaBeA64AlignUp(alWrap((alWrap((m + 3)) * 8)), 16)
@@ -2251,6 +2264,7 @@ func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP an
 		__th_2 := xaBeA64TrampSaveTcLoop(tcSpecs, base, __th_1)
 		__th_3 := xaBeA64TrampClearErrOnto(
 			libP,
+			lseP,
 			alCat(".Ltramp_clre_", cSym),
 			alCat(".Ltramp_retre_", cSym),
 			__th_2,
@@ -2321,6 +2335,7 @@ func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP an
 		__th_4 := xaBeA64TrampRestoreTcLoop(tcSpecs, base, __th_3)
 		__th_5 := xaBeA64TrampClearErrOnto(
 			libP,
+			lseP,
 			alCat(".Ltramp_clrx_", cSym),
 			alCat(".Ltramp_retrx_", cSym),
 			__th_4,
@@ -3344,13 +3359,27 @@ func xaBeA64LeafSelftest() any {
 	return alCat("OK ", alStr(alWrap((nm + na))))
 }
 
-// Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
-func xaBeA64EmitExportCTrampLblOpts(exportDecl any, libPfx any, tgtDesc any, alienFnLbl any, libP any) any {
+// Emit an AArch64 C-ABI entry trampoline using target-default LSE (Darwin/iOS-sim on, else LL/SC).
+func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any) any {
+	lseP := ((!(tgtDesc == nil)) &&
+		(alEqual(xaTgtOs(tgtDesc), "darwin") || alEqual(xaTgtOs(tgtDesc), "ios-sim")))
+	return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP)
+}
+
+// Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+func xaBeA64EmitExportCTrampLblOptsLse(exportDecl any, libPfx any, tgtDesc any, alienFnLbl any, libP any, lseP any) any {
 	cSym := xaFfiExpCSym(exportDecl)
 	alienFn := func() any { if stringp(alienFnLbl) { return alienFnLbl }; return alStr(xaFfiExpAlienFn(exportDecl)) }()
 	params := xaFfiExpParams(exportDecl)
 	retTy := xaFfiExpRet(exportDecl)
-	return xaBeA64EmitCTrampCore(cSym, alienFn, params, retTy, libP, tgtDesc)
+	return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP)
+}
+
+// Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
+func xaBeA64EmitExportCTrampLblOpts(exportDecl any, libPfx any, tgtDesc any, alienFnLbl any, libP any) any {
+	lseP := ((!(tgtDesc == nil)) &&
+		(alEqual(xaTgtOs(tgtDesc), "darwin") || alEqual(xaTgtOs(tgtDesc), "ios-sim")))
+	return xaBeA64EmitExportCTrampLblOptsLse(exportDecl, libPfx, tgtDesc, alienFnLbl, libP, lseP)
 }
 
 // Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode).
@@ -3359,7 +3388,7 @@ func xaBeA64EmitExportCTrampLbl(exportDecl any, libPfx any, tgtDesc any, alienFn
 }
 
 // Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors.
-func xaBeA64EmitCallbackTrampsLoop(cbs any, libP any, tgtDesc any, fnLblMap any, acc any) any {
+func xaBeA64EmitCallbackTrampsLoop(cbs any, libP any, tgtDesc any, fnLblMap any, lseP any, acc any) any {
 	if (cbs == nil) {
 		return reverse(acc)
 	} else {
@@ -3371,14 +3400,28 @@ func xaBeA64EmitCallbackTrampsLoop(cbs any, libP any, tgtDesc any, fnLblMap any,
 		k := stringDowncase(alStr(afn))
 		hit := func() any { if (fnLblMap == nil) { return nil }; return xaSbGet(k, fnLblMap) }()
 		flbl := func() any { if (hit == nil) { return xaBeA64FnLbl(k, fnLblMap) }; return alHead(alTail(hit)) }()
-		tir := xaBeA64EmitCTrampCore(cbLbl, flbl, params, retTy, libP, tgtDesc)
-		return xaBeA64EmitCallbackTrampsLoop(alTail(cbs), libP, tgtDesc, fnLblMap, xaRevPrepend(tir, acc))
+		tir := xaBeA64EmitCTrampCoreLse(cbLbl, flbl, params, retTy, libP, tgtDesc, lseP)
+		return xaBeA64EmitCallbackTrampsLoop(
+			alTail(cbs),
+			libP,
+			tgtDesc,
+			fnLblMap,
+			lseP,
+			xaRevPrepend(tir, acc),
+		)
 	}
+}
+
+// Emit AArch64 static internal-linkage C-ABI callback trampolines with explicit LSE toggle.
+func xaBeA64EmitCallbackTrampsLse(cbs any, libP any, tgtDesc any, fnLblMap any, lseP any) any {
+	return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, lseP, nil)
 }
 
 // Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors.
 func xaBeA64EmitCallbackTramps(cbs any, libP any, tgtDesc any, fnLblMap any) any {
-	return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, nil)
+	lseP := ((!(tgtDesc == nil)) &&
+		(alEqual(xaTgtOs(tgtDesc), "darwin") || alEqual(xaTgtOs(tgtDesc), "ios-sim")))
+	return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, lseP, nil)
 }
 
 // Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.

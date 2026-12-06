@@ -70,24 +70,27 @@ public final class AlienMobileHost implements AutoCloseable {
     private final AmProtocol.LongObjMap<Boolean> committedCheckedByNode = new AmProtocol.LongObjMap<Boolean>(8);
 
     public AlienMobileHost(int hostPolicyMask, AlienViewBackend backend) {
-        this(hostPolicyMask, backend, AlienJniBridge.SLAB_TIER_MAX);
+        this(hostPolicyMask, backend, AlienJniBridge.SLAB_TIER_MAX, AmProtocol.PROFILE_LEGACY_V1);
     }
 
-    /**
-     * feat-compact-slab: create a host with an explicit AmSlabConfig tier.
-     * {@code slabTier} is one of {@link AlienJniBridge#SLAB_TIER_MAX}
-     * (~114 MiB, backward-compatible default), {@link AlienJniBridge#SLAB_TIER_COMPACT}
-     * (&lt;4 MiB; counter/forms), or {@link AlienJniBridge#SLAB_TIER_FEED}
-     * (&lt;8 MiB; virtualized feeds). Unknown values fall back to SLAB_TIER_MAX.
-     */
     public AlienMobileHost(int hostPolicyMask, AlienViewBackend backend, int slabTier) {
+        this(hostPolicyMask, backend, slabTier, AmProtocol.PROFILE_LEGACY_V1);
+    }
+
+    /** Create a host with explicit AmSlabConfig tier and AmProfile (0=LEGACY, 1=WAVE3, 2=UI_V1). */
+    public AlienMobileHost(int hostPolicyMask, AlienViewBackend backend, int slabTier, int profile) {
         if (backend == null) {
             throw new IllegalArgumentException("backend must not be null");
         }
+        if (!AmProtocol.isValidProfile(profile)) {
+            throw new IllegalArgumentException("Invalid profile: " + profile);
+        }
         this.ownerThread = Thread.currentThread();
         this.backend = backend;
-        this.reconciler = new AlienViewReconciler();
-        this.handle = AlienJniBridge.nativeCreateWithTier(hostPolicyMask, slabTier);
+        this.reconciler = new AlienViewReconciler(profile);
+        this.handle = (profile == AmProtocol.PROFILE_LEGACY_V1)
+            ? AlienJniBridge.nativeCreateWithTier(hostPolicyMask, slabTier)
+            : AlienJniBridge.nativeCreateWithTierProfile(hostPolicyMask, slabTier, profile);
         if (this.handle == 0L) {
             throw new IllegalStateException("am_app_create failed (handle == 0)");
         }
@@ -101,6 +104,10 @@ public final class AlienMobileHost implements AutoCloseable {
             }
             throw e;
         }
+    }
+
+    public int getProfile() {
+        return reconciler.getProfile();
     }
 
     /* The UI loop cannot deliver new user input during a synchronous turn.
@@ -511,6 +518,72 @@ public final class AlienMobileHost implements AutoCloseable {
         long inc = (track != null) ? track.bindIncarnation : backend.getScrollBindIncarnation(nodeId);
         return sendScroll(nodeId, handlerId, scrollYQ4, viewportHQ4, velocityQ4,
             reconciler.getCommittedViewEpoch(), scrollGen, inc);
+    }
+
+    /** Dispatch UI v1 AM_EV_PINCH event. */
+    public int sendPinch(long nodeId, long handlerId, int scaleQ8, int focalXQ4, int focalYQ4,
+                         int phase, long originViewEpoch) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (originViewEpoch != reconciler.getCommittedViewEpoch()) return AmProtocol.AM_ERR_STALE_EVENT;
+        int amevLen = encodeSingleEventScratch(
+            reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_PINCH, nodeId, handlerId, 0L,
+            (long) scaleQ8, focalXQ4, focalYQ4, (int) originViewEpoch, phase, 0L, null);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+    }
+
+    /** Dispatch UI v1 AM_EV_PAN event (velocities in logical pt/dp per sec). */
+    public int sendPan(long nodeId, long handlerId, int dxQ4, int dyQ4,
+                       short vxPtS, short vyPtS, int phase, long originViewEpoch) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (originViewEpoch != reconciler.getCommittedViewEpoch()) return AmProtocol.AM_ERR_STALE_EVENT;
+        int velPacked = (phase == AmProtocol.GEST_PHASE_BEGIN || phase == AmProtocol.GEST_PHASE_CANCEL)
+            ? 0 : (((vxPtS & 0xFFFF) << 16) | (vyPtS & 0xFFFF));
+        int amevLen = encodeSingleEventScratch(
+            reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_PAN, nodeId, handlerId, 0L,
+            (long) dxQ4, velPacked, dyQ4, (int) originViewEpoch, phase, 0L, null);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+    }
+
+    /** Dispatch UI v1 AM_EV_DOUBLE_TAP event. */
+    public int sendDoubleTap(long nodeId, long handlerId, int xQ4, int yQ4, long originViewEpoch) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (originViewEpoch != reconciler.getCommittedViewEpoch()) return AmProtocol.AM_ERR_STALE_EVENT;
+        int amevLen = encodeSingleEventScratch(
+            reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_DOUBLE_TAP, nodeId, handlerId, 0L,
+            (long) xQ4, 0, yQ4, (int) originViewEpoch, 0, 0L, null);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+    }
+
+    /** Dispatch UI v1 AM_EV_NATIVE_EVENT from a mounted AM_VIEW_NATIVE widget. */
+    public int sendNativeEvent(long nodeId, long handlerId, int eventCode, int arg1U, int arg2,
+                               String payload, long originViewEpoch) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (originViewEpoch != reconciler.getCommittedViewEpoch()) return AmProtocol.AM_ERR_STALE_EVENT;
+        String text = (payload != null) ? payload : "";
+        int amevLen = encodeSingleEventScratch(
+            reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_NATIVE_EVENT, nodeId, handlerId, 0L,
+            (long) eventCode, arg1U, arg2, (int) originViewEpoch, 0, 0L, text);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+    }
+
+    /** Dispatch AM_EV_EFFECT_RESULT completion for an accepted tracked effect. */
+    public int sendEffectResult(long effectId, int status, long originCodeEpoch, String detail) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        String text = (detail != null) ? detail : "";
+        int amevLen = encodeSingleEventScratch(
+            reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_EFFECT_RESULT, 0L, 0L, 0L,
+            0L, (int) effectId, status, (int) originCodeEpoch, 0, 0L, text);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
     }
 
     /** Dispatch EV_TEXT_CHANGE with monotonic even host revision and divergence recovery. */

@@ -856,7 +856,6 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-copy-at") ||
 			alEqual(s, "ffi-scan-copy-json-str") ||
 			alEqual(s, "ffi-parse-i64-to") ||
-			alEqual(s, "ffi-parse-f64-to") ||
 			alEqual(s, "ffi-read-f64-vec") ||
 			alEqual(s, "ffi-read-f64-vec-into!") ||
 			alEqual(s, "ffi-write-f64-vec") ||
@@ -2743,15 +2742,22 @@ func xalTypeExprListP(xs any, tmap any, allowBang any) any {
 }
 
 // Validates union `(or T1 T2 ...)` members: forbids `!unique`, rejects all-nil unions, allows `nil` beside non-nil types.
-func xalOrMemberListEffP(xs any, tmap any, epset any, hasNonNil any) any {
+func xalOrMemberListEffP(xs any, tmap any, epset any, hasNonNil any, inArg any) any {
 	if (xs == nil) {
 		return hasNonNil
 	} else if (!pairp(xs)) {
 		return nil
 	} else if (alHead(xs) == nil) {
-		return xalOrMemberListEffP(alTail(xs), tmap, epset, hasNonNil)
+		return xalOrMemberListEffP(alTail(xs), tmap, epset, hasNonNil, inArg)
+	} else if (!(xalT12SymlitName(alHead(xs)) == nil)) {
+		return alAnd(
+			(inArg == nil),
+			func() any {
+				return xalOrMemberListEffP(alTail(xs), tmap, epset, true, inArg)
+			},
+		)
 	} else if alTruthy(xalTypeExprPWithEff(alHead(xs), tmap, epset, nil, true)) {
-		return xalOrMemberListEffP(alTail(xs), tmap, epset, true)
+		return xalOrMemberListEffP(alTail(xs), tmap, epset, true, inArg)
 	} else {
 		return nil
 	}
@@ -2878,7 +2884,9 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 		hasBang := xalSymBangP(hd)
 		s := xalUnbangTypeStr(hd)
 		n := xalProperListLen(args)
-		if alTruthy(hasBang) {
+		if alEq(hd, alSym("quote")) {
+			return ((inArg == nil) && (!(xalT12SymlitName(expr) == nil)))
+		} else if alTruthy(hasBang) {
 			return alAnd(
 				allowBang,
 				func() any {
@@ -2890,14 +2898,14 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 								return alAnd(
 									xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true),
 									func() any {
-										return xalVecLenLitP(alHead(alTail(args)))
+										return xalT12VlenSlotOkP(alHead(alTail(args)), tmap)
 									},
 								)
 							} else {
 								return nil
 							}
 						} else if alTruthy(xalPackedVecBaseP(s)) {
-							return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
+							return alAnd((n == 1), func() any { return xalT12VlenSlotOkP(alHead(args), tmap) })
 						} else if alEqual(s, "map") {
 							return alAnd((n == 2), func() any { return xalTypeExprListEffP(args, tmap, epset, nil) })
 						} else {
@@ -2913,14 +2921,14 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 				return alAnd(
 					xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true),
 					func() any {
-						return xalVecLenLitP(alHead(alTail(args)))
+						return xalT12VlenSlotOkP(alHead(alTail(args)), tmap)
 					},
 				)
 			} else {
 				return nil
 			}
 		} else if alTruthy(xalPackedVecBaseP(s)) {
-			return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
+			return alAnd((n == 1), func() any { return xalT12VlenSlotOkP(alHead(args), tmap) })
 		} else if (alEqual(s, "list") ||
 			alEqual(s, "pvec") ||
 			alEqual(s, "?") ||
@@ -2928,7 +2936,7 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 			alEqual(s, "pid")) {
 			return alAnd((n == 1), func() any { return xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true) })
 		} else if alEqual(s, "or") {
-			return alAnd((n >= 2), func() any { return xalOrMemberListEffP(args, tmap, epset, nil) })
+			return alAnd((n >= 2), func() any { return xalOrMemberListEffP(args, tmap, epset, nil, inArg) })
 		} else if (alEqual(s, "map") || alEqual(s, "pair")) {
 			return alAnd((n == 2), func() any { return xalTypeExprListEffP(args, tmap, epset, nil) })
 		} else if alEqual(s, "tuple") {

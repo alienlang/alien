@@ -1492,7 +1492,7 @@ func xanVcEvalLambda(expr any, env any, st any, genv any, expK any) any {
 								fnK := alCons(alSym("fn"), alCons(pkinds, finalRk))
 								stCnt := xanStWithCounts(st, alWrap((baseVc + alAt(chk, 1))), alWrap((baseCert + alAt(chk, 2))))
 								lamDesc := []any{pnames, pkinds, pguards, hasRet, finalRk, body, env}
-								ar := xanStAllocFresh(stCnt, []any{alSym("var"), "__lambda", fnK, lamDesc})
+								ar := xanStAllocFresh(stCnt, []any{alSym("var"), "__lambda", xanT12TermKindView(fnK), lamDesc})
 								return alCons(true, []any{[]any{alHead(ar), fnK, alTail(ar)}})
 							}(),
 						)
@@ -1711,11 +1711,15 @@ func xanVcEvalApp(hd any, args any, alen any, expr any, env any, st any, genv an
 		return alCons(nil, alCat("Hygiene violation: cannot call local variable '", alStr(hd), "'"))
 	} else if alEq(hd, alSym("__xan_float")) {
 		return alCons(nil, "Unsupported float literal syntax in Alien")
+	} else if ((alEq(hd, alSym("vec-set")) || alEq(hd, alSym("pvec-set")) || alEq(hd, alSym("put"))) &&
+		(alen >= 1) &&
+		alTruthy(xanT12StructValuedP(alHead(args), env, xanGeSmap(genv), xanGeDmap(genv)))) {
+		return alCons(nil, alCat("Raw positional write (", alStr(hd), ") on a declared struct/ADT value is rejected: ", "it could install a field violating that type's declared invariant"))
 	} else if (alEq(hd, alSym("quote")) && (alen == 1)) {
 		qv := alHead(args)
 		if symbolp(qv) {
 			ar := xanStLit(st, qv, alSym("sym"))
-			return alCons(true, []any{[]any{alHead(ar), alSym("sym"), alTail(ar)}})
+			return alCons(true, []any{[]any{alHead(ar), xanT12SymLitKind(qv), alTail(ar)}})
 		} else if (qv == nil) {
 			lk := func() any { if ((!(expK == nil)) && alTruthy(xanListKindP(expK))) { return expK }; return alSym("empty-list") }()
 			ar := xanStLit(st, nil, lk)
@@ -2148,7 +2152,7 @@ func xanVcCaseOneKey(k any, sv any, sk any, sts any, macc any, facc any) any {
 				alCons(xanStAddEqInt(st, xanLinAdd(xanLinVar(sv), xanLinConst((0 - k)))), macc),
 				alCons(xanStAddLe(st, xanLinAdd(xanLinVarC(sv, -1), xanLinConst((k + 1)))), alCons(xanStAddLe(st, xanLinAdd(xanLinVar(sv), xanLinConst((1 + (0 - k))))), facc)),
 			)
-		} else if (symbolp(k) && alEq(sk, alSym("sym"))) {
+		} else if (symbolp(k) && alEq(xanT12SymView(sk), alSym("sym"))) {
 			lr := xanStLit(st, k, alSym("sym"))
 			return xanVcCaseOneKey(
 				k,
@@ -2218,6 +2222,11 @@ func xanVcCaseSplitSts(keys any, sv any, sk any, sts any, macc any, facc any) an
 }
 
 // Dispatch symbolic case evaluation across every branch returned by evaluating the scrutinee.
+// The Wave-T12 arm audit (closed-union membership and exhaustiveness) belongs to the scrutinee's DECLARED
+// type, so it runs only at inline depth 0, on the function's own specification. Inside an inlined callee the
+// scrutinee kind is narrowed by the call site (a literal `(idem 'get)` argument makes it the singleton
+// `'get`), under which every arm for another member would read as unreachable; each callee is audited on its
+// own spec pass instead, so nothing is lost by skipping it here.
 func xanVcEvalCaseBrs(cls any, sbrs any, env any, genv any, expK any, acc any) any {
 	if (sbrs == nil) {
 		return alCons(true, reverse(acc))
@@ -2227,7 +2236,7 @@ func xanVcEvalCaseBrs(cls any, sbrs any, env any, genv any, expK any, acc any) a
 			return alCons(nil, "Multi-value (values ...) cannot be used as case scrutinee")
 		} else {
 			return xanLetOk(
-				(r(xanVcEvalCaseClauses(cls, alAt(b, 0), alAt(b, 1), env, []any{alAt(b, 2)}, genv, expK, nil)))(),
+				(_ex(func() any { if (xanGeIdepth(genv) == 0) { return xanT12CaseSymsetCheck(cls, alAt(b, 1)) }; return alCons(true, nil) }()))(r(xanVcEvalCaseClauses(cls, alAt(b, 0), alAt(b, 1), env, []any{alAt(b, 2)}, genv, expK, nil))),
 				xanVcEvalCaseBrs(cls, alTail(sbrs), env, genv, expK, xanRevAppend(r, acc)),
 			)
 		}
@@ -2339,7 +2348,8 @@ func xanVcEvalConsBrs(brs any, expK any, acc any) any {
 // constructor's parameter and the updater's new value)? Mirrors `xa-norm-type-in`: only a type parameter of the
 // declaration, `any`/`val`, `bool` and their `(? T)` forms erase to an unchecked code; every other field type is checked,
 // in generic declarations too (a concrete `i64`, `str`, `(list a)`, `(? i64)` or `(tuple ...)` field of `(G a)`).
-func xanFieldTypeGuardedP(ty any, tps any) any {
+func xanFieldTypeGuardedP(ty0 any, tps any) any {
+	ty := xanT12FtyBase(ty0)
 	if symbolp(ty) {
 		s := stringDowncase(alStr(ty))
 		return (!((!(member(ty, tps) == nil)) ||
@@ -2429,9 +2439,10 @@ func xanVcEvalAdtCtor(cname any, brs any, genv any, expK any, acc any) any {
 										alCat("ADT ", alStr(cname), " i64 field fix61"),
 									),
 								),
+								finv(xanT12ProveFieldInvs(fspecs, aids, aks, brng, genv, alStr(cname))),
 							),
 							func() any {
-								sr := xanStSizeof(brng, cid)
+								sr := xanStSizeof(finv, cid)
 								s2 := xanVcAddAdtSizeofEq(
 									alHead(sr),
 									aids,
@@ -2578,8 +2589,9 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 											alCat("make-", alStr(sn), func() any { if alTruthy(isRaw) { return " i64 raw64" }; return " i64 fix61" }()),
 										),
 									),
+									finv(xanT12ProveFieldInvs(fspecs, aids, aks, brng, genv, alCat("make-", alStr(sn)))),
 								),
-								xanVcEvalStructOp(sinfo, alTail(brs), genv, expK, alCons([]any{alHead(ar), rk, brng}, acc)),
+								xanVcEvalStructOp(sinfo, alTail(brs), genv, expK, alCons([]any{alHead(ar), rk, finv}, acc)),
 							)
 						}
 					}
@@ -2639,7 +2651,24 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 										return s1b
 									}
 								}()
-								return xanVcEvalStructOp(sinfo, alTail(brs), genv, expK, alCons([]any{gid, rk, s2}, acc))
+								return xanLetOk(
+									(asts(
+										xanT12AccessorSts(
+											func() any { if alTruthy(xanUtdP(nth(0, aks))) { return nil }; return fty }(),
+											gid,
+											rk,
+											s2,
+											genv,
+										),
+									))(),
+									xanVcEvalStructOp(
+										sinfo,
+										alTail(brs),
+										genv,
+										expK,
+										xanRevAppend(xanVcStsToBrs(asts, gid, rk, nil), acc),
+									),
+								)
 							}(),
 						)
 					}
@@ -2692,18 +2721,29 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 										alCat(alStr(sn), "-with i64", func() any { if alTruthy(isRaw) { return " raw64" }; return " fix61" }()),
 									),
 								),
-								fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0, brng, genv, nil)),
+								finv(
+									xanT12ProveFieldInvs(
+										[]any{nth(fidx, fspecs)},
+										[]any{vid},
+										[]any{vk},
+										brng,
+										genv,
+										alCat(stringDowncase(alStr(sn)), "-with-", alStr(alHead(nth(fidx, fspecs)))),
+									),
+								),
+								fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0, finv, genv, nil)),
 							),
 							func() any {
 								fids := alHead(fr)
 								s1 := alTail(fr)
+								rk2 := func() any { if alTruthy(xanUtdP(nth(0, aks))) { return xanUtdKind(sk) }; return sk }()
 								ar := xanStApp(s1, alCat("smake:", alStr(sn)), alCons(alSym("smake"), sn), fids, sk)
 								return xanVcEvalStructOp(
 									sinfo,
 									alTail(brs),
 									genv,
 									expK,
-									alCons([]any{alHead(ar), sk, alTail(ar)}, acc),
+									alCons([]any{alHead(ar), rk2, alTail(ar)}, acc),
 								)
 							}(),
 						)
@@ -2778,7 +2818,7 @@ func xanVcInstFnSig(sig any, aks any, expK any, smap any, dmap any, fname any) a
 			if (alHead(ur1) == nil) {
 				return xanErrCat("Return type mismatch in polymorphic call to ", alStr(fname))
 			} else {
-				tr := xanResolveTpArgs(fnTps, alTail(ur1), nil)
+				tr := xanResolveTpArgs(fnTps, xanT12BindLengthTps(ptypes, retTy, fnTps, alTail(ur1)), nil)
 				if (alHead(tr) == nil) {
 					return xanErrCat("Cannot infer type parameters in call to ", alStr(fname))
 				} else {
@@ -3002,7 +3042,7 @@ func xanVcAllocParamsG(pnames any, pkinds any, pguards any, idx any, st any, env
 		pk := alHead(pkinds)
 		pg := func() any { if pairp(pguards) { return alHead(pguards) }; return true }()
 		nextPgs := func() any { if pairp(pguards) { return alTail(pguards) }; return nil }()
-		ar := xanStAllocFresh(st, []any{alSym("var"), alStr(pn), xanStripUtd(pk)})
+		ar := xanStAllocFresh(st, []any{alSym("var"), alStr(pn), xanT12TermKindView(xanStripUtd(pk))})
 		vid := alHead(ar)
 		s1 := func() any {
 			if (alTruthy(pg) && alTruthy(boundI64P) && alEq(pk, alSym("int"))) {

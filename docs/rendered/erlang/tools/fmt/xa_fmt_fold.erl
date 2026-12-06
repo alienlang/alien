@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 0 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xaf_valid_macro_binder_p/1, xaf_has_trailing_hash_p/1, xaf_has_trailing_hash_node_p/1, xaf_is_gs_sym_p/1, xaf_is_gs_node_p/1, xaf_param_lhs_sym/1, xaf_qq_inner/1, xaf_unq_inner/1, xaf_is_unq_splice_p/1, xaf_is_any_qq_p/1, xaf_ast_node_count_items/2, xaf_ast_node_count/1, xaf_cst_cmts_append_triv/2, xaf_cst_item_cmts/2, xaf_cst_items_cmts/2, xaf_cst_node_cmts_acc/2, xaf_triv_has_cmt_p/1, xaf_cst_item_has_cmts_p/1, xaf_cst_items_has_cmts_p/1, xaf_cst_has_cmts_p/1, xaf_cst_node_cmts/1, xaf_core_unshadowed_p/3, xaf_pure_op_p/1, xaf_is_core_sym_p/1, xaf_tmpl_sym_mod_unsafe_p/2, xaf_binder_mod_unsafe_p/2, xaf_pat_binders_mod_ok_items/2, xaf_pat_binders_mod_ok_p/2, xaf_expr_pure_items_p/3, xaf_expr_pure_p/3, xaf_bind_pat_vars_items/2, xaf_bind_pat_vars/2, xaf_type_hdr_name/1, xaf_bind_tparams_map/2, xaf_type_hdr_tparams/1, xaf_is_builtin_type_node_p/2, xaf_add_struct_field/3, xaf_add_struct_topdefs/3, xaf_add_struct_form_defs/4, xaf_add_data_var_fields/3, xaf_add_data_topdefs/2, xaf_collect_scope_defs/3, xaf_put_str_list/2, xaf_macros_exports_list/0, xaf_valid_alias_sym_p/1, xaf_parse_only_syms/3, xaf_parse_macros_imp_opts/5, xaf_find_imp_alias/1, xaf_collect_alias_conflicts/3, xaf_t1_put_if_allowed/7, xaf_apply_import_to_fctx/5, xaf_t1_uses_name_p/2, xaf_is_t1_active_head_p/2, xaf_t1_target/3, xaf_list_mem_str/2, xaf_t2_reserved_name_p/1, xaf_t2_parse_params/3, xaf_t2_quote_literal_ok_items/1, xaf_t2_quote_literal_ok_p/1, xaf_t2_validate_let_bnds/8, xaf_t2_static_type_items_ok_p/2, xaf_t2_static_type_ok_p/2, xaf_t2_validate_sym_binders/8, xaf_t2_validate_case_cls/5, xaf_t2_validate_match_cls/6, xaf_t2_validate_items/5, xaf_t2_validate_tmpl/5, xaf_t2_all_params_used_p/2, xaf_t2_bad_tmpl_head_p/1, xaf_collect_t2_macros/5, xaf_build_fold_ctx_init/3, xaf_progn_unwrap_ok_p/4, xaf_try_fold_if_t1/2, xaf_try_fold_let_t1/3, xaf_gs_scope_collides_sym_p/3, xaf_gs_scope_captured_by_arg_p/3, xaf_match_gs_binder/5, xaf_match_literal_binder_node/4, xaf_match_let_bnds/8, xaf_match_sym_binders/8, xaf_match_case_cls/4, xaf_match_match_cls/5, xaf_match_tmpl_items/4, xaf_match_tmpl/5, xaf_inst_tmpl_items/4, xaf_inst_tmpl/3, xaf_build_t2_args/3, xaf_try_one_t2_core/8, xaf_try_one_t2/4, xaf_try_fold_t2_loop/7, xaf_try_fold_t2/3, xaf_finish_list_node/6, xaf_xform_thread_steps/5, xaf_defun_head_p/1, xaf_xform_decl_items/5, xaf_xform_scope_items/8, xaf_xform_let_bnds/7, xaf_bind_pat_specials/2, xaf_xform_match_cls/5, xaf_xform_let_form/4, xaf_xform_if_form/3, xaf_skip_defun_header/1, xaf_skip_lambda_header/1, xaf_skip_defun_contracts/2, xaf_xform_node/3, xaf_xform_node_inner/3, xaf_flatten_andor_items/6]).
+-export([xaf_valid_macro_binder_p/1, xaf_has_trailing_hash_p/1, xaf_has_trailing_hash_node_p/1, xaf_is_gs_sym_p/1, xaf_is_gs_node_p/1, xaf_param_lhs_sym/1, xaf_qq_inner/1, xaf_unq_inner/1, xaf_is_unq_splice_p/1, xaf_is_any_qq_p/1, xaf_ast_node_count_items/2, xaf_ast_node_count/1, xaf_cst_cmts_append_triv/2, xaf_cst_item_cmts/2, xaf_cst_items_cmts/2, xaf_cst_node_cmts_acc/2, xaf_triv_has_cmt_p/1, xaf_cst_item_has_cmts_p/1, xaf_cst_items_has_cmts_p/1, xaf_cst_has_cmts_p/1, xaf_cst_node_cmts/1, xaf_core_unshadowed_p/3, xaf_pure_op_p/1, xaf_is_core_sym_p/1, xaf_tmpl_sym_mod_unsafe_p/2, xaf_binder_mod_unsafe_p/2, xaf_pat_binders_mod_ok_items/2, xaf_pat_binders_mod_ok_p/2, xaf_expr_pure_items_p/3, xaf_expr_pure_p/3, xaf_bind_pat_vars_items/2, xaf_bind_pat_vars/2, xaf_type_hdr_name/1, xaf_bind_tparams_map/2, xaf_type_hdr_tparams/1, xaf_is_builtin_type_node_p/2, xaf_add_struct_field/3, xaf_add_struct_topdefs/3, xaf_add_struct_form_defs/4, xaf_add_data_var_fields/3, xaf_add_data_topdefs/2, xaf_collect_scope_defs/3, xaf_put_str_list/2, xaf_macros_exports_list/0, xaf_valid_alias_sym_p/1, xaf_parse_only_syms/3, xaf_parse_macros_imp_opts/5, xaf_find_imp_alias/1, xaf_collect_alias_conflicts/3, xaf_t1_put_if_allowed/7, xaf_apply_import_to_fctx/5, xaf_t1_uses_name_p/2, xaf_is_t1_active_head_p/2, xaf_t1_target/3, xaf_list_mem_str/2, xaf_t2_reserved_name_p/1, xaf_t2_parse_params/3, xaf_t2_quote_literal_ok_items/1, xaf_t2_quote_literal_ok_p/1, xaf_t2_validate_let_bnds/8, xaf_t2_static_type_items_ok_p/2, xaf_t2_static_type_ok_p/2, xaf_t2_validate_sym_binders/8, xaf_t2_validate_case_cls/5, xaf_t2_validate_match_cls/6, xaf_t2_validate_items/5, xaf_t2_validate_tmpl/5, xaf_t2_all_params_used_p/2, xaf_t2_bad_tmpl_head_p/1, xaf_collect_t2_macros/5, xaf_build_fold_ctx_init/3, xaf_progn_unwrap_ok_p/4, xaf_try_fold_if_t1/2, xaf_try_fold_let_t1/3, xaf_gs_scope_collides_sym_p/3, xaf_gs_scope_captured_by_arg_p/3, xaf_match_gs_binder/5, xaf_match_literal_binder_node/4, xaf_match_let_bnds/8, xaf_match_sym_binders/8, xaf_match_case_cls/4, xaf_match_match_cls/5, xaf_match_tmpl_items/4, xaf_match_tmpl/5, xaf_inst_tmpl_items/4, xaf_inst_tmpl/3, xaf_build_t2_args/3, xaf_try_one_t2_core/8, xaf_try_one_t2/4, xaf_try_fold_t2_loop/7, xaf_try_fold_t2/3, xaf_finish_list_node/6, xaf_xform_thread_steps/5, xaf_defun_head_p/1, xaf_xform_type_decl_node/3, xaf_xform_decl_items/5, xaf_xform_scope_items/8, xaf_xform_let_bnds/7, xaf_bind_pat_specials/2, xaf_xform_match_cls/5, xaf_xform_let_form/4, xaf_xform_if_form/3, xaf_skip_defun_header/1, xaf_skip_lambda_header/1, xaf_skip_defun_contracts/2, xaf_xform_node/3, xaf_xform_node_inner/3, xaf_flatten_andor_items/6]).
 
 %% Exact match with lib/macros.aln valid-binder-p on lowercased symbol name.
 xaf_valid_macro_binder_p(Low) ->
@@ -689,42 +689,45 @@ xaf_type_hdr_tparams(Nd) ->
         false -> #{}
     end.
 
-%% Recognize built-in, `!Type`, compound, or type-parameter annotations in struct field specs.
+%% Recognize built-in, `!Type`, singleton, compound, or type-parameter annotations in struct field specs.
 xaf_is_builtin_type_node_p(Nd, Tparams) ->
     case (al_at(Nd, 0) =:= list) of
         true -> true;
-        false -> case al_truthy(xaf_is_sym_node(Nd)) of
-            true -> S = al_at(Nd, 2),
-            (maps:is_key(S, Tparams) orelse
-                ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33)) orelse
-                (S =:= "int") orelse
-                (S =:= "i64") orelse
-                (S =:= "f64") orelse
-                (S =:= "num") orelse
-                (S =:= "number") orelse
-                (S =:= "str") orelse
-                (S =:= "string") orelse
-                (S =:= "bool") orelse
-                (S =:= "any") orelse
-                (S =:= "list") orelse
-                (S =:= "vec") orelse
-                (S =:= "pvec") orelse
-                (S =:= "map") orelse
-                (S =:= "pair") orelse
-                (S =:= "tuple") orelse
-                (S =:= "future") orelse
-                (S =:= "f64-vec") orelse
-                (S =:= "i64-vec") orelse
-                (S =:= "f32-vec") orelse
-                (S =:= "i32-vec") orelse
-                (S =:= "u8-vec") orelse
-                (S =:= "bytes") orelse
-                (S =:= "chan") orelse
-                (S =:= "pid") orelse
-                (S =:= "symbol") orelse
-                (S =:= "sym") orelse
-                (S =:= "fn"));
-            false -> nil
+        false -> case al_truthy(xaf_is_singleton_type_p(Nd)) of
+            true -> true;
+            false -> case al_truthy(xaf_is_sym_node(Nd)) of
+                true -> S = al_at(Nd, 2),
+                (maps:is_key(S, Tparams) orelse
+                    ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33)) orelse
+                    (S =:= "int") orelse
+                    (S =:= "i64") orelse
+                    (S =:= "f64") orelse
+                    (S =:= "num") orelse
+                    (S =:= "number") orelse
+                    (S =:= "str") orelse
+                    (S =:= "string") orelse
+                    (S =:= "bool") orelse
+                    (S =:= "any") orelse
+                    (S =:= "list") orelse
+                    (S =:= "vec") orelse
+                    (S =:= "pvec") orelse
+                    (S =:= "map") orelse
+                    (S =:= "pair") orelse
+                    (S =:= "tuple") orelse
+                    (S =:= "future") orelse
+                    (S =:= "f64-vec") orelse
+                    (S =:= "i64-vec") orelse
+                    (S =:= "f32-vec") orelse
+                    (S =:= "i32-vec") orelse
+                    (S =:= "u8-vec") orelse
+                    (S =:= "bytes") orelse
+                    (S =:= "chan") orelse
+                    (S =:= "pid") orelse
+                    (S =:= "symbol") orelse
+                    (S =:= "sym") orelse
+                    (S =:= "fn"));
+                false -> nil
+            end
         end
     end.
 
@@ -1301,7 +1304,7 @@ xaf_t2_static_type_items_ok_p(Items, Fctx) ->
     end.
 
 %% Verify that a Tier-2 template static type CST node (lambda return type or typed binder annotation)
-%% is purely static (no `,`, `,@`, `` ` ``, `'`, `(quote ...)`, or `x#`) and has no module-unsafe symbols.
+%% is purely static (allowing singleton `'sym` types, rejecting `,`, `,@`, `` ` ``, or `x#`) and module-safe.
 xaf_t2_static_type_ok_p(Nd, Fctx) ->
     case (not al_null(xaf_unq_inner(Nd))) of
         true -> nil;
@@ -1312,7 +1315,18 @@ xaf_t2_static_type_ok_p(Nd, Fctx) ->
                 false -> case al_truthy(xaf_has_trailing_hash_node_p(Nd)) of
                     true -> nil;
                     false -> case (al_at(Nd, 0) =:= quote) of
-                        true -> nil;
+                        true -> case (al_at(Nd, 1) =:= "'") of
+                            true ->
+                                begin
+                                    Inner = xaf_item_node(al_at(Nd, 2)),
+                                    case al_truthy(xaf_is_sym_node(Inner)) of
+                                        true ->
+                                            (not al_truthy(xaf_has_trailing_hash_node_p(Inner)));
+                                        false -> nil
+                                    end
+                                end;
+                            false -> nil
+                        end;
                         false -> case (al_at(Nd, 0) =:= atom) of
                             true -> case al_truthy(xaf_is_sym_node(Nd)) of
                                 true -> (not al_truthy(xaf_tmpl_sym_mod_unsafe_p(al_at(Nd, 2), Fctx)));
@@ -1320,7 +1334,24 @@ xaf_t2_static_type_ok_p(Nd, Fctx) ->
                             end;
                             false -> case (al_at(Nd, 0) =:= list) of
                                 true -> case (xaf_list_head_low(Nd) =:= "quote") of
-                                    true -> nil;
+                                    true ->
+                                        Xs = al_at(Nd, 1),
+                                        case al_pairp(al_cdr(Xs)) of
+                                            true ->
+                                                case al_null(al_cdr(al_cdr(Xs))) of
+                                                    true ->
+                                                        begin
+                                                            Inner_1 = xaf_item_node(al_car(al_cdr(Xs))),
+                                                            case al_truthy(xaf_is_sym_node(Inner_1)) of
+                                                                true ->
+                                                                    (not al_truthy(xaf_has_trailing_hash_node_p(Inner_1)));
+                                                                false -> nil
+                                                            end
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
                                     false -> xaf_t2_static_type_items_ok_p(al_at(Nd, 1), Fctx)
                                 end;
                                 false -> case (al_at(Nd, 0) =:= vec) of
@@ -3150,7 +3181,422 @@ xaf_defun_head_p(Name) ->
         (Name =:= "def-") orelse
         (Name =:= "defun-local")).
 
-%% Transform top-level or direct `(module ...)` declaration items, preserving `(type ...)` aliases untouched.
+%% Mark single-line predicate list items that exceed the column budget as synthetic so the emitter wraps them.
+% local
+xaf_mark_over_col_items(Items, Src, Limit, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            It = al_car(Items),
+            Nd = xaf_item_node(It),
+            It2 = case ((al_at(Nd, 0) =:= list) andalso
+                al_pairp(al_at(Nd, 1)) andalso
+                al_pairp(al_cdr(al_at(Nd, 1))) andalso
+                al_truthy(xaf_node_over_col_p(Nd, Src, Limit))) of
+                true -> xaf_item_with_node(It, xaf_mk_list_node(al_at(Nd, 1), al_at(Nd, 2)));
+                false -> It
+            end,
+            xaf_mark_over_col_items(al_cdr(Items), Src, Limit, al_cons(It2, Acc))
+    end.
+
+%% Transform predicate expressions inside a refinement type `(Base b p1 p2 ...)` using ordinary expression rules.
+% local
+xaf_xform_refinement_type(Nd, Items, Bound, Flags, Src) ->
+    BaseIt = al_car(Items),
+    BIt = al_car(al_cdr(Items)),
+    Preds = al_cdr(al_cdr(Items)),
+    Bnm = al_at(xaf_item_node(BIt), 2),
+    Pbound = al_put(Bound, Bnm, true),
+    Pflags = al_vec([al_at(Flags, 0), al_at(Flags, 1), al_at(Flags, 2), al_at(Flags, 3), nil, nil]),
+    {values, Pchg, Preds2} = xaf_xform_items(Preds, Pbound, Pflags),
+    Over = case (not al_truthy(Pchg)) of true -> xaf_node_over_col_p(Nd, Src, 88); false -> nil end,
+    case (al_truthy(Pchg) orelse al_truthy(Over)) of
+        true ->
+            Preds3 = case al_truthy(Over) of
+                true -> xaf_mark_over_col_items(Preds2, Src, 88, nil);
+                false -> Preds2
+            end,
+            {values, true, xaf_mk_list_node([BaseIt | al_cons(BIt, Preds3)], al_at(Nd, 2))};
+        false -> {values, nil, Nd}
+    end.
+
+%% Transform a list of sibling type-expression items, preserving unchanged items verbatim.
+% local
+xaf_xform_type_items(Items, Bound, Flags, Acc, AnyChg) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> {values, AnyChg, lists:reverse(Acc)};
+        false ->
+            It = al_car(Items),
+            Nd = xaf_item_node(It),
+            case (al_at(Nd, 0) =:= list) of
+                true ->
+                    {values, Chg, Nd2} = xaf_xform_type_node(Nd, Bound, Flags),
+                    It2 = case al_truthy(Chg) of
+                        true -> xaf_item_with_node(It, Nd2);
+                        false -> It
+                    end,
+                    xaf_xform_type_items(
+                        al_cdr(Items),
+                        Bound,
+                        Flags,
+                        al_cons(It2, Acc),
+                        case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+                    );
+                false -> xaf_xform_type_items(al_cdr(Items), Bound, Flags, al_cons(It, Acc), AnyChg)
+            end
+    end.
+
+%% Transform parameter and return types inside a `(fn (A ...) R [eff])` function type.
+% local
+xaf_xform_fn_type(Nd, Items, Bound, Flags) ->
+    PIt = al_car(al_cdr(Items)),
+    PNd = xaf_item_node(PIt),
+    Rest = al_cdr(al_cdr(Items)),
+    {values, Pchg, PIt2} = case (al_at(PNd, 0) =:= list) of
+        true ->
+            {values, C, Ps2} = xaf_xform_type_items(al_at(PNd, 1), Bound, Flags, nil, nil),
+            case al_truthy(C) of
+                true -> {values, true, xaf_item_with_node(PIt, xaf_mk_list_node(Ps2, al_at(PNd, 2)))};
+                false -> {values, nil, PIt}
+            end;
+        false -> {values, nil, PIt}
+    end,
+    {values, Rchg, Rest2} = case (is_list(Rest) andalso Rest =/= []) of
+        true ->
+            {values, C_1, R2} = xaf_xform_type_node(xaf_item_node(al_car(Rest)), Bound, Flags),
+            case al_truthy(C_1) of
+                true -> {values, true, al_cons(xaf_item_with_node(al_car(Rest), R2), al_cdr(Rest))};
+                false -> {values, nil, Rest}
+            end;
+        false -> {values, nil, Rest}
+    end,
+    xaf_ret_list_if(
+        case Pchg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Rchg end,
+        [al_car(Items) | al_cons(PIt2, Rest2)],
+        al_at(Nd, 2),
+        Nd
+    ).
+
+%% Transform a type expression: format refinement predicates and wrap over-wide singleton unions at 88 cols.
+% local
+xaf_xform_type_node(Nd, Bound, Flags) ->
+    case (al_truthy(al_at(Flags, 5)) orelse (not (al_at(Nd, 0) =:= list))) of
+        true -> {values, nil, Nd};
+        false ->
+            Items = al_at(Nd, 1),
+            case (Items =:= nil orelse Items =:= []) of
+                true -> {values, nil, Nd};
+                false ->
+                    Tmap = maps:get("__xaf_types__", Bound, nil),
+                    Src = maps:get("__xaf_src__", Bound, nil),
+                    HdIt = al_car(Items),
+                    Hn = xaf_sym_low(xaf_item_node(HdIt)),
+                    case al_truthy(xaf_is_refinement_type_p(Nd, Tmap)) of
+                        true -> xaf_xform_refinement_type(Nd, Items, Bound, Flags, Src);
+                        false -> case ((Hn =:= "or") andalso al_pairp(al_cdr(Items))) of
+                            true -> {values, Chg, Args2} = xaf_xform_type_items(al_cdr(Items), Bound, Flags, nil, nil),
+                            NewArgs = case al_truthy(Chg) of
+                                true -> Args2;
+                                false -> al_cdr(Items)
+                            end,
+                            HasSing = xaf_items_have_singleton_type_p(NewArgs),
+                            WrapP = case (not al_truthy(Chg)) of
+                                true ->
+                                    case al_pairp(al_cdr(al_cdr(Items))) of
+                                        true ->
+                                            case al_truthy(HasSing) of true -> xaf_node_over_col_p(Nd, Src, 88); false -> nil end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end,
+                            case (al_truthy(Chg) orelse al_truthy(WrapP)) of
+                                true ->
+                                    {values, true, case al_truthy(HasSing) of
+    true -> xaf_mk_type_or_node(al_cons(HdIt, NewArgs), al_at(Nd, 2));
+    false -> xaf_mk_list_node(al_cons(HdIt, NewArgs), al_at(Nd, 2))
+end};
+                                false -> {values, nil, Nd}
+                            end;
+                            false -> case (((Hn =:= "fn") orelse (Hn =:= "function")) andalso al_pairp(al_cdr(Items))) of
+                                true -> xaf_xform_fn_type(Nd, Items, Bound, Flags);
+                                false -> case (Hn =:= "quote") of
+                                    true -> {values, nil, Nd};
+                                    false -> {values, Chg_1, Args2_1} = xaf_xform_type_items(al_cdr(Items), Bound, Flags, nil, nil),
+                                    xaf_ret_list_if(Chg_1, al_cons(HdIt, Args2_1), al_at(Nd, 2), Nd)
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Transform the RHS type of a top-level or module `(type Name RHS)` alias declaration.
+xaf_xform_type_decl_node(Nd, Bound, Flags) ->
+    case (al_truthy(al_at(Flags, 5)) orelse
+        (not (al_at(Nd, 0) =:= list)) orelse
+        (not (xaf_list_len(al_at(Nd, 1)) =:= 3))) of
+        true -> {values, nil, Nd};
+        false ->
+            Items = al_at(Nd, 1),
+            HdrNd = xaf_item_node(al_car(al_cdr(Items))),
+            RhsIt = al_nth(2, Items),
+            B1 = case ((al_at(HdrNd, 0) =:= list) andalso
+                al_pairp(al_at(HdrNd, 1)) andalso
+                al_pairp(al_cdr(al_at(HdrNd, 1)))) of
+                true -> al_put(Bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_cdr(al_at(HdrNd, 1)), al_map_get_or(Bound, "__xaf_fn_tparams__", #{})));
+                false -> Bound
+            end,
+            {values, Chg, Rhs2} = xaf_xform_type_node(xaf_item_node(RhsIt), B1, Flags),
+            xaf_ret_list_if(
+                Chg,
+                [al_car(Items), al_car(al_cdr(Items)), xaf_item_with_node(RhsIt, Rhs2)],
+                al_at(Nd, 2),
+                Nd
+            )
+    end.
+
+%% Transform the type annotation inside a single `(var Type)` binder item when present.
+% local
+xaf_xform_typed_binder_item(It, Bound, Flags) ->
+    Nd = xaf_item_node(It),
+    case ((al_at(Nd, 0) =:= list) andalso
+        al_truthy(begin
+            Xs = al_at(Nd, 1),
+            case (is_list(Xs) andalso Xs =/= []) of
+                true ->
+                    case al_pairp(al_cdr(Xs)) of
+                        true ->
+                            case al_null(al_cdr(al_cdr(Xs))) of
+                                true ->
+                                    xaf_is_sym_node(xaf_item_node(al_car(Xs)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end)) of
+        true ->
+            Xs_1 = al_at(Nd, 1),
+            TyIt = al_car(al_cdr(Xs_1)),
+            {values, Chg, Ty2} = xaf_xform_type_node(xaf_item_node(TyIt), Bound, Flags),
+            case al_truthy(Chg) of
+                true ->
+                    {values, true, xaf_item_with_node(
+    It,
+    xaf_mk_list_node([al_car(Xs_1), xaf_item_with_node(TyIt, Ty2)], al_at(Nd, 2))
+)};
+                false -> {values, nil, It}
+            end;
+        false -> {values, nil, It}
+    end.
+
+%% Transform type annotations across a list of parameter or `bind` binder items.
+% local
+xaf_xform_typed_binders_loop(Items, Bound, Flags, Acc, AnyChg) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> {values, AnyChg, lists:reverse(Acc)};
+        false ->
+            {values, Chg, It2} = xaf_xform_typed_binder_item(al_car(Items), Bound, Flags),
+            xaf_xform_typed_binders_loop(
+                al_cdr(Items),
+                Bound,
+                Flags,
+                al_cons(It2, Acc),
+                case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+            )
+    end.
+
+%% Transform type annotations inside a parenthesized parameter or `bind` binder list node.
+% local
+xaf_xform_typed_binders_node(Nd, Bound, Flags) ->
+    case (not (al_at(Nd, 0) =:= list)) of
+        true -> {values, nil, Nd};
+        false ->
+            {values, Chg, Xs2} = xaf_xform_typed_binders_loop(al_at(Nd, 1), Bound, Flags, nil, nil),
+            xaf_ret_list_if(Chg, Xs2, al_at(Nd, 2), Nd)
+    end.
+
+%% Detect whether a return-type CST node contains a singleton union or refinement under the active scope `tmap`.
+% local
+xaf_type_has_wrap_p(Nd, Tmap) ->
+    case (not (al_at(Nd, 0) =:= list)) of
+        true -> nil;
+        false ->
+            Items = al_at(Nd, 1),
+            case (Items =:= nil orelse Items =:= []) of
+                true -> nil;
+                false ->
+                    Hn = xaf_sym_low(xaf_item_node(al_car(Items))),
+                    case ((Hn =:= "or") andalso
+                        al_pairp(al_cdr(Items)) andalso
+                        al_truthy(xaf_items_have_singleton_type_p(al_cdr(Items)))) of
+                        true -> true;
+                        false -> case al_truthy(xaf_is_refinement_type_p(Nd, Tmap)) of
+                            true -> true;
+                            false -> xaf_any_p(al_cdr(Items), fun(It) -> xaf_type_has_wrap_p(xaf_item_node(It), Tmap) end)
+                        end
+                    end
+            end
+    end.
+
+%% Tag the `->` atom of a rebuilt `def`/`lambda` return header when its return type follows the 88-col budget.
+% local
+xaf_tag_t12_ret_hdr(Hdr, Tmap) ->
+    case ((is_list(Hdr) andalso Hdr =/= []) andalso
+        al_pairp(al_cdr(Hdr)) andalso
+        (xaf_sym_low(xaf_item_node(al_car(Hdr))) =:= "->") andalso
+        al_truthy(xaf_type_has_wrap_p(xaf_item_node(al_car(al_cdr(Hdr))), Tmap))) of
+        true ->
+            AIt = al_car(Hdr),
+            ANd = xaf_item_node(AIt),
+            Tagged = al_vec([
+                atom,
+                al_at(ANd, 1),
+                al_at(ANd, 2),
+                al_at(ANd, 3),
+                al_at(ANd, 4),
+                al_at(ANd, 5),
+                al_at(ANd, 6),
+                't12-ret'
+            ]),
+            al_cons(xaf_item_with_node(AIt, Tagged), al_cdr(Hdr));
+        false -> Hdr
+    end.
+
+%% Test whether a declaration head (`struct`/`defstruct`/`data`) is shadowed by a local binder or top-level def.
+% local
+% -spec xaf_decl_shadowed_p(string(), map()) -> boolean().
+xaf_decl_shadowed_p(Hn, Bound) ->
+    case (not al_null(maps:get(Hn, Bound, nil))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Ls = maps:get("__xaf_ldef_set__", Bound, nil),
+                ((not (Ls =:= nil orelse Ls =:= [])) andalso maps:is_key(Hn, Ls))
+            end
+    end.
+
+%% Transform the return type inside an optional `(-> RetType [!caps])` header list.
+% local
+xaf_xform_ret_hdr(Hdr, Bound, Flags) ->
+    case ((is_list(Hdr) andalso Hdr =/= []) andalso
+        al_pairp(al_cdr(Hdr)) andalso
+        (xaf_sym_low(xaf_item_node(al_car(Hdr))) =:= "->")) of
+        true ->
+            RIt = al_car(al_cdr(Hdr)),
+            {values, Chg, R2} = xaf_xform_type_node(xaf_item_node(RIt), Bound, Flags),
+            case al_truthy(Chg) of
+                true -> {values, true, [al_car(Hdr) | al_cons(xaf_item_with_node(RIt, R2), al_cdr(al_cdr(Hdr)))]};
+                false -> {values, nil, Hdr}
+            end;
+        false -> {values, nil, Hdr}
+    end.
+
+%% Transform field type annotations inside a `struct` or `data` variant field list.
+% local
+xaf_xform_struct_fields(Fields, Bound, Flags, Acc, AnyChg) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> {values, AnyChg, lists:reverse(Acc)};
+        false ->
+            {values, Chg, It2} = xaf_xform_typed_binder_item(al_car(Fields), Bound, Flags),
+            xaf_xform_struct_fields(
+                al_cdr(Fields),
+                Bound,
+                Flags,
+                al_cons(It2, Acc),
+                case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+            )
+    end.
+
+%% Transform field type annotations inside a `struct`/`defstruct` declaration without touching field names.
+% local
+xaf_xform_struct_form(Nd, Items, Bound, Flags) ->
+    case (al_null(al_cdr(Items)) orelse al_null(al_cdr(al_cdr(Items)))) of
+        true -> {values, nil, Nd};
+        false ->
+            HdrNd = xaf_item_node(al_car(al_cdr(Items))),
+            Fields = al_cdr(al_cdr(Items)),
+            B1 = case ((al_at(HdrNd, 0) =:= list) andalso
+                al_pairp(al_at(HdrNd, 1)) andalso
+                al_pairp(al_cdr(al_at(HdrNd, 1)))) of
+                true -> al_put(Bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_cdr(al_at(HdrNd, 1)), al_map_get_or(Bound, "__xaf_fn_tparams__", #{})));
+                false -> Bound
+            end,
+            case (al_null(al_cdr(Fields)) andalso
+                al_truthy(begin
+                    F0 = xaf_item_node(al_car(Fields)),
+                    ((al_at(F0, 0) =:= list) andalso
+                        al_pairp(al_at(F0, 1)) andalso
+                        (al_at(xaf_item_node(al_car(al_at(F0, 1))), 0) =:= list))
+                end)) of
+                true ->
+                    F0It = al_car(Fields),
+                    F0Nd = xaf_item_node(al_car(Fields)),
+                    {values, Chg, Fs2} = xaf_xform_struct_fields(al_at(F0Nd, 1), B1, Flags, nil, nil),
+                    xaf_ret_list_if(
+                        Chg,
+                        [
+                            al_car(Items),
+                            al_car(al_cdr(Items)),
+                            xaf_item_with_node(F0It, xaf_mk_list_node(Fs2, al_at(F0Nd, 2)))
+                        ],
+                        al_at(Nd, 2),
+                        Nd
+                    );
+                false ->
+                    {values, Chg_1, Fs2_1} = xaf_xform_struct_fields(Fields, B1, Flags, nil, nil),
+                    xaf_ret_list_if(Chg_1, [al_car(Items) | al_cons(al_car(al_cdr(Items)), Fs2_1)], al_at(Nd, 2), Nd)
+            end
+    end.
+
+%% Transform payload field types across all variants of a `data` declaration.
+% local
+xaf_xform_data_variants(Vars, Bound, Flags, Acc, AnyChg) ->
+    case (Vars =:= nil orelse Vars =:= []) of
+        true -> {values, AnyChg, lists:reverse(Acc)};
+        false ->
+            It = al_car(Vars),
+            Vnd = xaf_item_node(It),
+            case ((al_at(Vnd, 0) =:= list) andalso
+                al_pairp(al_at(Vnd, 1)) andalso
+                al_pairp(al_cdr(al_at(Vnd, 1)))) of
+                true ->
+                    Xs = al_at(Vnd, 1),
+                    {values, Chg, Fs2} = xaf_xform_struct_fields(al_cdr(Xs), Bound, Flags, nil, nil),
+                    It2 = case al_truthy(Chg) of
+                        true -> xaf_item_with_node(It, xaf_mk_list_node(al_cons(al_car(Xs), Fs2), al_at(Vnd, 2)));
+                        false -> It
+                    end,
+                    xaf_xform_data_variants(
+                        al_cdr(Vars),
+                        Bound,
+                        Flags,
+                        al_cons(It2, Acc),
+                        case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+                    );
+                false -> xaf_xform_data_variants(al_cdr(Vars), Bound, Flags, al_cons(It, Acc), AnyChg)
+            end
+    end.
+
+%% Transform variant field type annotations inside a `data` ADT declaration.
+% local
+xaf_xform_data_form(Nd, Items, Bound, Flags) ->
+    case (al_null(al_cdr(Items)) orelse al_null(al_cdr(al_cdr(Items)))) of
+        true -> {values, nil, Nd};
+        false ->
+            HdrNd = xaf_item_node(al_car(al_cdr(Items))),
+            B1 = case ((al_at(HdrNd, 0) =:= list) andalso
+                al_pairp(al_at(HdrNd, 1)) andalso
+                al_pairp(al_cdr(al_at(HdrNd, 1)))) of
+                true -> al_put(Bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_cdr(al_at(HdrNd, 1)), al_map_get_or(Bound, "__xaf_fn_tparams__", #{})));
+                false -> Bound
+            end,
+            {values, Chg, Vs2} = xaf_xform_data_variants(al_cdr(al_cdr(Items)), B1, Flags, nil, nil),
+            xaf_ret_list_if(Chg, [al_car(Items) | al_cons(al_car(al_cdr(Items)), Vs2)], al_at(Nd, 2), Nd)
+    end.
+
+%% Transform top-level or direct `(module ...)` declaration items, formatting `(type ...)` RHS refinements and unions.
 xaf_xform_decl_items(Items, Bound, Flags, Acc, AnyChg) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> {values, AnyChg, lists:reverse(Acc)};
@@ -3158,9 +3604,8 @@ xaf_xform_decl_items(Items, Bound, Flags, Acc, AnyChg) ->
             It = al_car(Items),
             Nd = xaf_item_node(It),
             case (xaf_list_head_low(Nd) =:= "type") of
-                true -> xaf_xform_decl_items(al_cdr(Items), Bound, Flags, al_cons(It, Acc), AnyChg);
-                false ->
-                    {values, Chg, Nd2} = xaf_xform_node(Nd, Bound, Flags),
+                true ->
+                    {values, Chg, Nd2} = xaf_xform_type_decl_node(Nd, Bound, Flags),
                     It2 = case al_truthy(Chg) of
                         true -> xaf_item_with_node(It, Nd2);
                         false -> It
@@ -3171,6 +3616,19 @@ xaf_xform_decl_items(Items, Bound, Flags, Acc, AnyChg) ->
                         Flags,
                         al_cons(It2, Acc),
                         case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+                    );
+                false ->
+                    {values, Chg_1, Nd2_1} = xaf_xform_node(Nd, Bound, Flags),
+                    It2_1 = case al_truthy(Chg_1) of
+                        true -> xaf_item_with_node(It, Nd2_1);
+                        false -> It
+                    end,
+                    xaf_xform_decl_items(
+                        al_cdr(Items),
+                        Bound,
+                        Flags,
+                        al_cons(It2_1, Acc),
+                        case AnyChg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg_1 end
                     )
             end
     end.
@@ -3188,12 +3646,30 @@ xaf_xform_scope_items(Items, Bound, Flags, Mmods, Mexports, Aconf, Acc, AnyChg) 
                 B2 = al_put(Bound, "__xaf_fold_ctx__", Fctx2),
                 xaf_xform_scope_items(al_cdr(Items), B2, Flags, Mmods, Mexports, Aconf, al_cons(It, Acc), AnyChg);
                 false -> case (Name =:= "type") of
-                    true -> xaf_xform_scope_items(al_cdr(Items), Bound, Flags, Mmods, Mexports, Aconf, al_cons(It, Acc), AnyChg);
+                    true -> case al_truthy(al_at(Flags, 5)) of
+                        true -> xaf_xform_scope_items(al_cdr(Items), Bound, Flags, Mmods, Mexports, Aconf, al_cons(It, Acc), AnyChg);
+                        false ->
+                            {values, Chg, Nd2} = xaf_xform_type_decl_node(Nd, Bound, Flags),
+                            It2 = case al_truthy(Chg) of
+                                true -> xaf_item_with_node(It, Nd2);
+                                false -> It
+                            end,
+                            xaf_xform_scope_items(
+                                al_cdr(Items),
+                                Bound,
+                                Flags,
+                                Mmods,
+                                Mexports,
+                                Aconf,
+                                al_cons(It2, Acc),
+                                case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+                            )
+                    end;
                     false -> case (al_truthy(al_at(Flags, 5)) andalso (not al_truthy(xaf_defun_head_p(Name)))) of
                         true -> xaf_xform_scope_items(al_cdr(Items), Bound, Flags, Mmods, Mexports, Aconf, al_cons(It, Acc), AnyChg);
-                        false -> {values, Chg, Nd2} = xaf_xform_node(Nd, Bound, Flags),
-                        It2 = case al_truthy(Chg) of
-                            true -> xaf_item_with_node(It, Nd2);
+                        false -> {values, Chg_1, Nd2_1} = xaf_xform_node(Nd, Bound, Flags),
+                        It2_1 = case al_truthy(Chg_1) of
+                            true -> xaf_item_with_node(It, Nd2_1);
                             false -> It
                         end,
                         xaf_xform_scope_items(
@@ -3203,15 +3679,15 @@ xaf_xform_scope_items(Items, Bound, Flags, Mmods, Mexports, Aconf, Acc, AnyChg) 
                             Mmods,
                             Mexports,
                             Aconf,
-                            al_cons(It2, Acc),
-                            case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+                            al_cons(It2_1, Acc),
+                            case AnyChg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg_1 end
                         )
                     end
                 end
             end
     end.
 
-%% Transform RHS expressions of `let`/`let*`/`par-let` bindings under the appropriate parallel or sequential scope.
+%% Transform typed LHS annotations and RHS expressions of `let`/`let*`/`par-let` bindings under lexical scope.
 xaf_xform_let_bnds(Bitems, EvalBound, CurBound, SeqP, Flags, Acc, AnyChg) ->
     case (Bitems =:= nil orelse Bitems =:= []) of
         true -> {values, AnyChg, lists:reverse(Acc), CurBound};
@@ -3252,24 +3728,38 @@ xaf_xform_let_bnds(Bitems, EvalBound, CurBound, SeqP, Flags, Acc, AnyChg) ->
                         true -> CurBound;
                         false -> al_put(CurBound, Nm, Tag)
                     end,
-                    case (al_at(RhsNd, 0) =:= list) of
+                    {values, Lchg, LhsIt2} = xaf_xform_typed_binder_item(LhsIt, Eb, Flags),
+                    {values, Rchg, Rhs2} = case (al_at(RhsNd, 0) =:= list) of
+                        true -> xaf_xform_node(RhsNd, Eb, Flags);
+                        false -> {values, nil, RhsNd}
+                    end,
+                    Chg = case Lchg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Rchg end,
+                    Bi2 = case al_truthy(Chg) of
                         true ->
-                            {values, Chg, Rhs2} = xaf_xform_node(RhsNd, Eb, Flags),
-                            Bi2 = case al_truthy(Chg) of
-                                true -> xaf_item_with_node(Bi, xaf_mk_list_node([LhsIt, xaf_item_with_node(RhsIt, Rhs2)], al_at(Bnd, 2)));
-                                false -> Bi
-                            end,
-                            xaf_xform_let_bnds(
-                                al_cdr(Bitems),
-                                EvalBound,
-                                Nb,
-                                SeqP,
-                                Flags,
-                                al_cons(Bi2, Acc),
-                                case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+                            xaf_item_with_node(
+                                Bi,
+                                xaf_mk_list_node(
+                                    [
+                                        LhsIt2,
+                                        case al_truthy(Rchg) of
+                                            true -> xaf_item_with_node(RhsIt, Rhs2);
+                                            false -> RhsIt
+                                        end
+                                    ],
+                                    al_at(Bnd, 2)
+                                )
                             );
-                        false -> xaf_xform_let_bnds(al_cdr(Bitems), EvalBound, Nb, SeqP, Flags, al_cons(Bi, Acc), AnyChg)
-                    end;
+                        false -> Bi
+                    end,
+                    xaf_xform_let_bnds(
+                        al_cdr(Bitems),
+                        EvalBound,
+                        Nb,
+                        SeqP,
+                        Flags,
+                        al_cons(Bi2, Acc),
+                        case AnyChg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg end
+                    );
                 false -> xaf_xform_let_bnds(al_cdr(Bitems), EvalBound, CurBound, SeqP, Flags, al_cons(Bi, Acc), AnyChg)
             end
     end.
@@ -3614,10 +4104,30 @@ xaf_skip_defun_contracts(Rest, Acc) ->
         false -> {values, lists:reverse(Acc), Rest}
     end.
 
-%% Transform only the member definitions (`def`, `def-`, `defun`, `defun-local` with a body, fixed-arity or
-%% rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
+%% Transform parameter and return type annotations inside a bodyless trait method declaration.
 % local
-xaf_xform_trait_members(Items, Bound, Flags, Acc, AnyChg) ->
+xaf_xform_trait_method_decl(Nd, Bound, Flags) ->
+    Xs = al_at(Nd, 1),
+    case (al_null(al_cdr(Xs)) orelse (not (al_at(xaf_item_node(al_car(al_cdr(Xs))), 0) =:= list))) of
+        true -> {values, nil, Nd};
+        false ->
+            {values, Pchg, Ps2} = xaf_xform_typed_binders_node(xaf_item_node(al_car(al_cdr(Xs))), Bound, Flags),
+            {values, Hchg, Rest2} = xaf_xform_ret_hdr(al_cdr(al_cdr(Xs)), Bound, Flags),
+            xaf_ret_list_if(
+                case Pchg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Hchg end,
+                [al_car(Xs) | al_cons(case al_truthy(Pchg) of
+                    true -> xaf_item_with_node(al_car(al_cdr(Xs)), Ps2);
+                    false -> al_car(al_cdr(Xs))
+                end, Rest2)],
+                al_at(Nd, 2),
+                Nd
+            )
+    end.
+
+%% Transform member definitions (`def`, `def-`, `defun`, `defun-local`) and bodyless `trait` method type
+%% signatures while leaving `impl` non-def forms untouched.
+% local
+xaf_xform_trait_members(Items, IsTrait, Bound, Flags, Acc, AnyChg) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> {values, AnyChg, lists:reverse(Acc)};
         false ->
@@ -3640,21 +4150,36 @@ xaf_xform_trait_members(Items, Bound, Flags, Acc, AnyChg) ->
                     end;
                 false -> nil
             end,
-            case (Defp =:= nil orelse Defp =:= []) of
-                true -> xaf_xform_trait_members(al_cdr(Items), Bound, Flags, al_cons(It, Acc), AnyChg);
-                false ->
-                    {values, Chg, Nd2} = xaf_xform_node(Nd, Bound, Flags),
-                    It2 = case al_truthy(Chg) of
-                        true -> xaf_item_with_node(It, Nd2);
+            case al_truthy(Defp) of
+                true -> {values, Chg, Nd2} = xaf_xform_node(Nd, Bound, Flags),
+                It2 = case al_truthy(Chg) of
+                    true -> xaf_item_with_node(It, Nd2);
+                    false -> It
+                end,
+                xaf_xform_trait_members(
+                    al_cdr(Items),
+                    IsTrait,
+                    Bound,
+                    Flags,
+                    al_cons(It2, Acc),
+                    case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
+                );
+                false -> case (al_truthy(IsTrait) andalso (not (Xs =:= nil orelse Xs =:= []))) of
+                    true -> {values, Chg_1, Nd2_1} = xaf_xform_trait_method_decl(Nd, Bound, Flags),
+                    It2_1 = case al_truthy(Chg_1) of
+                        true -> xaf_item_with_node(It, Nd2_1);
                         false -> It
                     end,
                     xaf_xform_trait_members(
                         al_cdr(Items),
+                        IsTrait,
                         Bound,
                         Flags,
-                        al_cons(It2, Acc),
-                        case AnyChg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg end
-                    )
+                        al_cons(It2_1, Acc),
+                        case AnyChg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg_1 end
+                    );
+                    false -> xaf_xform_trait_members(al_cdr(Items), IsTrait, Bound, Flags, al_cons(It, Acc), AnyChg)
+                end
             end
     end.
 
@@ -3677,7 +4202,7 @@ xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags) ->
             false -> Bound
         end
     end,
-    {values, Chg, Ms} = xaf_xform_trait_members(Members, B0, Flags, nil, nil),
+    {values, Chg, Ms} = xaf_xform_trait_members(Members, (Hn =:= "trait"), B0, Flags, nil, nil),
     xaf_ret_list_if(Chg, al_cons(al_car(Items), xaf_append(Hdr, Ms)), al_at(Nd, 2), Nd).
 
 %% Top-level CST node transformer; folds discovered templates in preorder before descending.
@@ -3707,9 +4232,8 @@ xaf_skip_head_p(Hn, C0) ->
     case C0 of
         113 -> ((Hn =:= "quote") orelse (Hn =:= "quasiquote"));
         117 -> ((Hn =:= "unquote") orelse (Hn =:= "unquote-splicing"));
-        100 -> ((Hn =:= "defmacro") orelse (Hn =:= "defstruct") orelse (Hn =:= "data"));
+        100 -> (Hn =:= "defmacro");
         95 -> (Hn =:= "__xa_vec_lit");
-        115 -> (Hn =:= "struct");
         101 -> ((Hn =:= "export") orelse (Hn =:= "extern-c") orelse (Hn =:= "export-c"));
         105 -> (Hn =:= "import");
         108 -> (Hn =:= "law");
@@ -3758,11 +4282,12 @@ xaf_bind_param_spec(Nd, Bmap) ->
         end
     end.
 
-%% Transform a `def`/`def-`/`defun`/`defun-local` body after binding its type parameters and params.
+%% Transform a `def`/`def-`/`defun`/`defun-local` parameter types, return type, and body after binding tparams/params.
 % local
 xaf_xform_defun_form(Nd, Items, Bound, Flags) ->
     HdrNd = xaf_item_node(al_car(al_cdr(Items))),
-    PNd = xaf_item_node(al_nth(2, Items)),
+    PIt = al_nth(2, Items),
+    PNd = xaf_item_node(PIt),
     B1 = case ((al_at(HdrNd, 0) =:= list) andalso
         al_pairp(al_at(HdrNd, 1)) andalso
         al_pairp(al_cdr(al_at(HdrNd, 1)))) of
@@ -3770,12 +4295,21 @@ xaf_xform_defun_form(Nd, Items, Bound, Flags) ->
         false -> Bound
     end,
     B2 = xaf_bind_param_spec(PNd, B1),
+    {values, Pchg, PNd2} = xaf_xform_typed_binders_node(PNd, B1, Flags),
     {values, Hdr, Rest1} = xaf_skip_defun_header(al_cdr(al_cdr(al_cdr(Items)))),
+    {values, Hchg, Hdr2} = xaf_xform_ret_hdr(Hdr, B1, Flags),
     {values, Ctrs, Body} = xaf_skip_defun_contracts(Rest1, nil),
-    {values, Chg, Body2} = xaf_xform_items(Body, B2, Flags),
+    {values, Bchg, Body2} = xaf_xform_items(Body, B2, Flags),
     xaf_ret_list_if(
-        Chg,
-        [al_car(Items) | [al_car(al_cdr(Items)) | al_cons(al_nth(2, Items), xaf_append(Hdr, xaf_append(Ctrs, Body2)))]],
+        case Pchg of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                case Hchg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Bchg end
+        end,
+        [al_car(Items) | [al_car(al_cdr(Items)) | al_cons(case al_truthy(Pchg) of
+            true -> xaf_item_with_node(PIt, PNd2);
+            false -> PIt
+        end, xaf_append(xaf_tag_t12_ret_hdr(Hdr2, maps:get("__xaf_types__", B1, nil)), xaf_append(Ctrs, Body2)))]],
         al_at(Nd, 2),
         Nd
     ).
@@ -3808,16 +4342,28 @@ xaf_xform_module_form(Nd, Items, Bound, Flags) ->
             xaf_ret_list_if(Chg_1, [al_car(Items) | al_cons(al_car(al_cdr(Items)), B2_1)], al_at(Nd, 2), Nd)
     end.
 
-%% Transform a `(mv-let ...)` or `(bind ...)` form, extending bound with its value binders for the body.
+%% Transform a `(mv-let ...)` or `(bind ...)` form, formatting typed binders and extending bound for the body.
 % local
 xaf_xform_mvlet_form(Nd, Items, Bound, Flags) ->
-    Vitems = al_at(xaf_item_node(al_car(al_cdr(Items))), 1),
-    B2 = xaf_bind_params_map(Vitems, Bound),
+    VIt = al_car(al_cdr(Items)),
+    VNd = xaf_item_node(VIt),
+    B2 = xaf_bind_params_map(al_at(VNd, 1), Bound),
+    {values, Vchg, VNd2} = xaf_xform_typed_binders_node(VNd, Bound, Flags),
     {values, Chg1, P2} = xaf_xform_node(xaf_item_node(al_nth(2, Items)), Bound, Flags),
     {values, Chg2, Bd2} = xaf_xform_items(al_cdr(al_cdr(al_cdr(Items))), B2, Flags),
     xaf_finish_list_node(
-        case Chg1 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg2 end,
-        [al_car(Items) | [al_car(al_cdr(Items)) | al_cons(xaf_item_with_node(al_nth(2, Items), P2), Bd2)]],
+        case Vchg of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                case Chg1 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg2 end
+        end,
+        [al_car(Items) | [case al_truthy(Vchg) of
+            true -> xaf_item_with_node(VIt, VNd2);
+            false -> VIt
+        end | al_cons(case al_truthy(Chg1) of
+            true -> xaf_item_with_node(al_nth(2, Items), P2);
+            false -> al_nth(2, Items)
+        end, Bd2)]],
         al_at(Nd, 2),
         Nd,
         Bound,
@@ -3853,6 +4399,26 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                         (xaf_list_len(Items) >= 4) andalso
                                         al_truthy(xaf_param_spec_node_p(xaf_item_node(al_nth(2, Items))))) of
                                         true -> xaf_xform_defun_form(Nd, Items, Bound, Flags);
+                                        false -> case (Hn =:= "defstruct") of
+                                            true -> case al_truthy(xaf_decl_shadowed_p(Hn, Bound)) of
+                                                true -> {values, nil, Nd};
+                                                false -> xaf_xform_struct_form(Nd, Items, Bound, Flags)
+                                            end;
+                                            false -> case (Hn =:= "data") of
+                                                true -> case al_truthy(xaf_decl_shadowed_p(Hn, Bound)) of
+                                                    true -> {values, nil, Nd};
+                                                    false -> xaf_xform_data_form(Nd, Items, Bound, Flags)
+                                                end;
+                                                false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
+                                            end
+                                        end
+                                    end;
+                                    115 -> case (Hn =:= "struct") of
+                                        true ->
+                                            case al_truthy(xaf_decl_shadowed_p(Hn, Bound)) of
+                                                true -> {values, nil, Nd};
+                                                false -> xaf_xform_struct_form(Nd, Items, Bound, Flags)
+                                            end;
                                         false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
                                     end;
                                     109 -> case ((Hn =:= "module") andalso (xaf_list_len(Items) >= 3)) of
@@ -3881,12 +4447,30 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                         false -> case ((Hn =:= "lambda") andalso
                                             (xaf_list_len(Items) >= 3) andalso
                                             al_truthy(xaf_param_spec_node_p(xaf_item_node(al_car(al_cdr(Items)))))) of
-                                            true -> B2 = xaf_bind_param_spec(xaf_item_node(al_car(al_cdr(Items))), Bound),
+                                            true -> PIt = al_car(al_cdr(Items)),
+                                            PNd = xaf_item_node(PIt),
+                                            B2 = xaf_bind_param_spec(PNd, Bound),
+                                            {values, Pchg, PNd2} = xaf_xform_typed_binders_node(PNd, Bound, Flags),
                                             {values, Lhdr, Lbody} = xaf_skip_lambda_header(al_cdr(al_cdr(Items))),
+                                            {values, Hchg, Lhdr2} = xaf_xform_ret_hdr(Lhdr, Bound, Flags),
                                             {values, Chg, Bd2} = xaf_xform_items(Lbody, B2, Flags),
+                                            Any = case Pchg of
+                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                _ ->
+                                                    case Hchg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Chg end
+                                            end,
                                             xaf_finish_list_node(
-                                                Chg,
-                                                [al_car(Items) | al_cons(al_car(al_cdr(Items)), xaf_append(Lhdr, Bd2))],
+                                                Any,
+                                                [al_car(Items) | al_cons(case al_truthy(Pchg) of
+                                                    true -> xaf_item_with_node(PIt, PNd2);
+                                                    false -> PIt
+                                                end, xaf_append(
+                                                    case al_truthy(Any) of
+                                                        true -> xaf_tag_t12_ret_hdr(Lhdr2, maps:get("__xaf_types__", Bound, nil));
+                                                        false -> Lhdr2
+                                                    end,
+                                                    Bd2
+                                                ))],
                                                 al_at(Nd, 2),
                                                 Nd,
                                                 Bound,
@@ -3923,7 +4507,7 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                             true -> {values, Chg1_1, K2} = xaf_xform_node(xaf_item_node(al_car(al_cdr(Items))), Bound, Flags),
                                             {values, Chg2_1, C2_1} = xaf_xform_clauses(true, al_cdr(al_cdr(Items)), Bound, Flags, nil, nil),
                                             xaf_finish_list_node(
-                                                case Chg1_1 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg2_1 end,
+                                                case Chg1_1 of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> Chg2_1 end,
                                                 [al_car(Items) | al_cons(xaf_item_with_node(al_car(al_cdr(Items)), K2), C2_1)],
                                                 al_at(Nd, 2),
                                                 Nd,
@@ -3944,7 +4528,7 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                             {values, Chg1_2, Init2} = xaf_xform_node(xaf_item_node(al_car(al_cdr(Items))), Bound, Flags),
                                             {values, Chg2_2, Steps2} = xaf_xform_thread_steps(al_cdr(al_cdr(Items)), Bound, Flags, nil, nil),
                                             xaf_finish_list_node(
-                                                case Chg1_2 of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Chg2_2 end,
+                                                case Chg1_2 of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> Chg2_2 end,
                                                 [al_car(Items) | al_cons(case al_truthy(Chg1_2) of
                                                     true -> xaf_item_with_node(al_car(al_cdr(Items)), Init2);
                                                     false -> al_car(al_cdr(Items))
@@ -3964,7 +4548,7 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                             {values, Achg, A2} = xaf_xform_items(al_cdr(Items), Bound, Flags),
                                             {values, Fchg, FlatA, Ftrail} = xaf_flatten_andor_items(A2, Hn, nil, nil, al_at(Nd, 2), nil),
                                             xaf_finish_list_node(
-                                                case Achg of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> Fchg end,
+                                                case Achg of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> Fchg end,
                                                 al_cons(al_car(Items), FlatA),
                                                 Ftrail,
                                                 Nd,

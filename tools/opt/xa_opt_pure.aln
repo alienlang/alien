@@ -129,14 +129,66 @@
 (def xao-int-type-p (ty)
   (or (xao-i64-type-p ty) (xao-exact-int-type-p ty)))
 
+;; Unwrap a Wave-T12 refinement type `(Base binder pred ...)` to its base, bounded so a malformed or cyclic
+;; annotation cannot loop; any other annotation is returned unchanged.
+(def- xao-decl-type-base (ty (depth i64))
+  (if (and (fx< depth 32) (xao-refine-type-form-p ty nil nil))
+    (xao-decl-type-base (car ty) (fx+ depth 1))
+    ty))
+
 ;; Map a declared binder or parameter annotation to the type-environment kind it forces, or nil when the annotation
 ;; decides nothing: `int` binds the exact-integer kind (no fix61 facts) and `num` the fail-closed numeric kind, so
-;; neither can ever be refined into a fixnum fact by the surrounding RHS or call-site inference.
+;; neither can ever be refined into a fixnum fact by the surrounding RHS or call-site inference. A Wave-T12
+;; refinement is classified by its base, so `(int p (>= p 0))` keeps the exact-integer kind of `int`.
 (def xao-declared-type-kind (ty)
-  (cond
-    ((xao-exact-int-type-p ty) 'exact-int)
-    ((xao-num-type-p ty) 'num)
-    (t nil)))
+  (let ((base (xao-decl-type-base ty 0)))
+    (cond
+      ((xao-exact-int-type-p base) 'exact-int)
+      ((xao-num-type-p base) 'num)
+      (t nil))))
+
+;; Resolve a declared annotation to the fail-closed kind it forces, following `(type ...)` aliases (0-parameter and
+;; generic, substituting the arguments at the use site) and unwrapping Wave-T12 refinements, with the usual cycle
+;; and depth guards, so `(type PosInt (int p (>= p 0)))`, a plain `(type MyInt int)` and `(type (Id a) a)` applied
+;; as `(Id num)` all keep the fail-closed kind of their base instead of looking like an unknown type.
+(def- xao-decl-kind-resolve (ty subst aliases visiting (depth i64))
+  (let ((base (xao-decl-type-base ty 0)))
+    (cond
+      ((xao-exact-int-type-p base) 'exact-int)
+      ((xao-num-type-p base) 'num)
+      ((fx>= depth 24) nil)
+      ((xao-non-nil-sym-p base)
+       (let ((s (string-downcase (str base))))
+         (cond
+           ((and (not (null subst)) (has subst s))
+            (xao-decl-kind-resolve (get subst s) nil aliases visiting (fx+ depth 1)))
+           ((or (null aliases) (has visiting s) (not (has aliases s))) nil)
+           (t
+            (let ((entry (get aliases s)))
+              (if (and (eq (at entry 0) 'alias) (null (at entry 1)))
+                (let ((eal (if (and (fx> (len entry) 3) (not (null (at entry 3)))) (at entry 3) aliases)))
+                  (xao-decl-kind-resolve (at entry 2) nil eal (put visiting s t) (fx+ depth 1)))
+                nil))))))
+      ((and (pairp base) (xao-proper-list-p base) (xao-non-nil-sym-p (car base)) (not (null aliases)))
+       (let ((s (string-downcase (str (car base))))
+             (args (cdr base)))
+         (if (or (has visiting s) (not (has aliases s)))
+           nil
+           (let ((entry (get aliases s)))
+             (if (and (eq (at entry 0) 'alias) (not (null (at entry 1)))
+                      (fx= (xao-proper-list-len args) (xao-proper-list-len (at entry 1))))
+               (let ((eal (if (and (fx> (len entry) 3) (not (null (at entry 3)))) (at entry 3) aliases)))
+                 (xao-decl-kind-resolve (at entry 2) (xao-tyuse-bind (at entry 1) args subst (map))
+                                        eal (put visiting s t) (fx+ depth 1)))
+               nil)))))
+      (t nil))))
+
+;; Alias-aware declared kind: same contract as xao-declared-type-kind, but an annotation naming a declared alias is
+;; followed to its target first, so an `int` or `num` reached through an alias still fails closed.
+(def xao-declared-type-kind-al (ty aliases)
+  (if (null aliases)
+    (xao-declared-type-kind ty)
+    (xao-decl-kind-resolve ty nil aliases (map) 0)))
 
 ;; Check whether a type annotation names a list type (bare list or parameterized (list T)).
 (def xao-list-type-p (ty)
@@ -254,28 +306,33 @@
 
 ;; Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 ;; a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
-(def xao-intvars-update-binder-params-loop ((params (list any)) (iv xao-sym-any-map) (after-rest bool)) -> xao-sym-any-map
+(def xao-intvars-update-binder-params-loop ((params (list any)) (iv xao-sym-any-map) (after-rest bool) aliases) -> xao-sym-any-map
   (if (null params)
     iv
     (let ((p (car params)))
       (if (xao-rest-kw-p p)
-        (xao-intvars-update-binder-params-loop (cdr params) iv t)
+        (xao-intvars-update-binder-params-loop (cdr params) iv t aliases)
         (let* ((ps (xao-param-sym p))
                (pt (xao-param-type p))
-               (dk (xao-declared-type-kind pt)))
+               (dk (xao-declared-type-kind-al pt aliases)))
           (if (null ps)
-            (xao-intvars-update-binder-params-loop (cdr params) iv after-rest)
+            (xao-intvars-update-binder-params-loop (cdr params) iv after-rest aliases)
             (xao-intvars-update-binder-params-loop (cdr params)
               (cond
                 (after-rest (put iv ps 'non-int))
                 ((not (null dk)) (put iv ps dk))
                 ((xao-non-int-type-p pt) (put iv ps 'non-int))
                 (t (del iv ps)))
-              after-rest)))))))
+              after-rest aliases)))))))
 
 ;; Update the type environment on lambda or bind/mv-let entry: drop outer facts and mark rest or non-int binders as `'non-int`.
 (def xao-intvars-update-binder-params ((params (list any)) (iv xao-sym-any-map)) -> xao-sym-any-map
-  (xao-intvars-update-binder-params-loop params iv nil))
+  (xao-intvars-update-binder-params-loop params iv nil nil))
+
+;; Alias-aware lambda binder environment update: a binder annotated with a declared alias of `int` or `num` keeps
+;; that fail-closed kind instead of reading as an unknown, non-integer type.
+(def xao-intvars-update-binder-params-al ((params (list any)) (iv xao-sym-any-map) aliases) -> xao-sym-any-map
+  (xao-intvars-update-binder-params-loop params iv nil aliases))
 
 ;; Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
 ;; top-level `else` clause head is the catch-all and binds nothing; an `else` nested in a pattern is a variable.
@@ -373,6 +430,259 @@
 ;; Return true if a form is an exact non-negative integer literal within the length-indexed vector bound (0..1048576).
 (def- xao-valid-vec-len-p (x) -> bool
   (and (numberp x) (not (f64p x)) (>= x 0) (<= x 1048576)))
+
+;; Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
+;; enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+(def- xao-vec-len-ctx-p (x tpset subst (depth i64)) -> bool
+  (cond
+    ((xao-valid-vec-len-p x) t)
+    ((or (fx>= depth 32) (not (xao-non-nil-sym-p x))) nil)
+    (t
+     (let ((s (string-downcase (str x))))
+       (cond
+         ((and (not (null subst)) (has subst s))
+          (let ((bnd (get subst s)))
+            (xao-vec-len-ctx-p (at bnd 0) tpset (at bnd 1) (fx+ depth 1))))
+         ((and (not (null tpset)) (has tpset s)) t)
+         (t nil))))))
+
+;; A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
+;; generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+(def- xao-vec-len-pos-ok-p (x intarg) -> bool
+  (or (null intarg) (xao-valid-vec-len-p x)))
+
+;; One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
+;; malformed and the def carrying it is kept verbatim.
+(def- xao-vec-elem-len-clash-p (elem lenx) -> bool
+  (and (xao-non-nil-sym-p elem) (xao-non-nil-sym-p lenx)
+       (equal (string-downcase (str elem)) (string-downcase (str lenx)))))
+
+;; Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
+;; is rejected elsewhere.
+(def- xao-tyuse-note ((s str) tpset acc)
+  (if (and (not (null tpset)) (has tpset s)) (put acc s t) acc))
+
+;; Follow a symbol through the alias-argument substitution so a binder passed into a generic alias is scored in the
+;; position the alias actually uses it in, not the position it was written in.
+(def- xao-tyuse-resolve (ty subst (depth i64))
+  (if (and (fx< depth 16) (xao-non-nil-sym-p ty) (not (null subst))
+           (has subst (string-downcase (str ty))))
+    (xao-tyuse-resolve (get subst (string-downcase (str ty))) subst (fx+ depth 1))
+    ty))
+
+;; Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
+;; counts `n` as a length use.
+(def- xao-tyuse-len-note (x subst tpset lset)
+  (let ((r (xao-tyuse-resolve x subst 0)))
+    (if (xao-non-nil-sym-p r)
+      (xao-tyuse-note (string-downcase (str r)) tpset lset)
+      lset)))
+
+;; Queue every argument of an applied type for scanning in the enclosing substitution scope.
+(def- xao-tyuse-push (args subst (depth i64) stk)
+  (if (not (pairp args))
+    stk
+    (xao-tyuse-push (cdr args) subst depth (cons (vec (car args) subst depth) stk))))
+
+;; Bind a generic alias's parameters to the concrete arguments at this use site, resolving each argument in the
+;; caller's own substitution so nested alias applications stay accurate.
+(def- xao-tyuse-bind (aparams args subst acc)
+  (if (or (not (pairp aparams)) (not (pairp args)))
+    acc
+    (xao-tyuse-bind (cdr aparams) (cdr args) subst
+      (put acc (car aparams) (xao-tyuse-resolve (car args) subst 0)))))
+
+;; Explicit-stack scan of a signature's surface types collecting, per header binder, whether it is used as a vector
+;; LENGTH index and whether it is used as an element or ordinary type, expanding declared generic aliases on the
+;; way. Returns `(lset . eset)`, or nil when the fuel runs out so the caller can fail safe.
+(def- xao-tyuse-loop (stk tpset aliases (fuel i64) lset eset)
+  (cond
+    ((fx<= fuel 0) nil)
+    ((null stk) (cons lset eset))
+    (t
+     (let* ((it (car stk))
+            (ty (at it 0))
+            (subst (at it 1))
+            (depth (at it 2))
+            (rem (cdr stk)))
+       (cond
+         ((xao-non-nil-sym-p ty)
+          (let ((s (string-downcase (str ty))))
+            (if (and (not (null subst)) (has subst s) (fx< depth 24))
+              (xao-tyuse-loop (cons (vec (get subst s) nil (fx+ depth 1)) rem) tpset aliases (fx- fuel 1) lset eset)
+              (xao-tyuse-loop rem tpset aliases (fx- fuel 1) lset (xao-tyuse-note s tpset eset)))))
+         ((and (pairp ty) (xao-proper-list-p ty) (xao-non-nil-sym-p (car ty)))
+          (let* ((s (string-downcase (str (car ty))))
+                 (args (cdr ty))
+                 (argc (xao-proper-list-len args))
+                 (entry (if (and (not (null aliases)) (has aliases s)) (get aliases s) nil)))
+            (cond
+              ((equal s "quote") (xao-tyuse-loop rem tpset aliases (fx- fuel 1) lset eset))
+              ((and (or (equal s "vec") (equal s "!vec")) (fx= argc 2))
+               (xao-tyuse-loop (cons (vec (car args) subst depth) rem) tpset aliases (fx- fuel 1)
+                 (xao-tyuse-len-note (cadr args) subst tpset lset) eset))
+              ((and (or (xao-typed-vec-ctor-p s) (xao-uniq-typed-vec-ctor-p s)) (fx= argc 1))
+               (xao-tyuse-loop rem tpset aliases (fx- fuel 1)
+                 (xao-tyuse-len-note (car args) subst tpset lset) eset))
+              ((and (not (null entry)) (eq (at entry 0) 'alias) (fx< depth 24)
+                    (fx= argc (xao-proper-list-len (at entry 1))))
+               (xao-tyuse-loop
+                 (cons (vec (at entry 2) (xao-tyuse-bind (at entry 1) args subst (map)) (fx+ depth 1)) rem)
+                 tpset aliases (fx- fuel 1) lset eset))
+              (t (xao-tyuse-loop (xao-tyuse-push args subst depth rem) tpset aliases (fx- fuel 1)
+                   lset (xao-tyuse-note s tpset eset))))))
+         (t (xao-tyuse-loop rem tpset aliases (fx- fuel 1) lset eset)))))))
+
+;; Return true when any scanned binder is used both ways.
+(def- xao-tyuse-clash-loop ((ks (list str)) eset) -> bool
+  (cond
+    ((null ks) nil)
+    ((has eset (car ks)) t)
+    (t (xao-tyuse-clash-loop (cdr ks) eset))))
+
+;; Collect the declared type of every parameter spec (bare, typed or refined) for the signature scan.
+(def- xao-tyuse-param-types (params acc)
+  (if (not (pairp params))
+    acc
+    (let ((pt (xao-param-type (car params))))
+      (xao-tyuse-param-types (cdr params) (if (null pt) acc (cons pt acc))))))
+
+;; A header binder that is both a vector length index and an element or ordinary type makes the whole signature
+;; unclassifiable (`alien-verify` rejects it), so alien-opt must keep such a def verbatim rather than optimize
+;; around an annotation it cannot read. Fails safe: an exhausted scan budget also reports a clash.
+(def xao-def-length-clash-p (params rawret tpset aliases) -> bool
+  (if (or (null tpset) (null (map-keys tpset)))
+    nil
+    (let* ((tys (xao-tyuse-param-types params (if (null rawret) nil (list rawret))))
+           (r (xao-tyuse-loop (xao-tyuse-push tys nil 0 nil) tpset aliases 4096 (map) (map))))
+      (if (null r)
+        t
+        (xao-tyuse-clash-loop (map-keys (car r)) (cdr r))))))
+
+;; Wave-T12 #4: a singleton symbol literal type `'ok` reads as `(quote ok)`; only a real symbol qualifies, so
+;; `'nil`, `'t`, `'3`, `'"s"` and `'(a b)` are not singleton symbol types.
+(def- xao-sym-lit-type-p (x) -> bool
+  (and (pairp x) (xao-list-len-eq x 2) (eq (car x) 'quote)
+       (xao-non-nil-sym-p (cadr x)) (not (eq (cadr x) t))
+       (fx> (len (str (cadr x))) 0)))
+
+;; A singleton symbol type declares one exact symbol value, so it is legal only in parameter, return, union member
+;; and struct or ADT field positions, never nested inside a container type argument.
+(def- xao-sym-lit-type-pos-p (intarg) -> bool
+  (or (null intarg) (eq intarg 'or) (eq intarg 'field)))
+
+;; Membership test for one quoted symbol among the remaining members of a union type.
+(def- xao-sym-lit-member-p (s rest) -> bool
+  (cond
+    ((not (pairp rest)) nil)
+    ((and (xao-sym-lit-type-p (car rest)) (eq (cadr (car rest)) s)) t)
+    (t (xao-sym-lit-member-p s (cdr rest)))))
+
+;; Does this union member tree contain a singleton symbol literal? A nested union carrying one cannot be checked
+;; for coverage or duplicates by a flat scan, so a union mixing nesting with singletons is treated as malformed.
+(def- xao-union-has-sym-lit-p (args (depth i64)) -> bool
+  (cond
+    ((or (not (pairp args)) (fx>= depth 16)) nil)
+    ((xao-sym-lit-type-p (car args)) t)
+    ((and (pairp (car args)) (xao-proper-list-p (car args)) (xao-non-nil-sym-p (car (car args)))
+          (equal (string-downcase (str (car (car args)))) "or")
+          (xao-union-has-sym-lit-p (cdr (car args)) (fx+ depth 1)))
+     t)
+    (t (xao-union-has-sym-lit-p (cdr args) depth))))
+
+;; A nested union inside a union whose members include singleton symbol literals is rejected, matching the
+;; verifier, which only reads a FLAT closed union of singleton symbols.
+(def- xao-union-nested-sym-p (args) -> bool
+  (cond
+    ((not (pairp args)) nil)
+    ((and (pairp (car args)) (xao-proper-list-p (car args)) (xao-non-nil-sym-p (car (car args)))
+          (equal (string-downcase (str (car (car args)))) "or")
+          (xao-union-has-sym-lit-p (cdr (car args)) 0))
+     t)
+    (t (xao-union-nested-sym-p (cdr args)))))
+
+;; A union repeating one singleton symbol literal is rejected by the Wave-T12 grammar, so alien-opt treats it as
+;; malformed and keeps the declaration verbatim rather than optimizing around it.
+(def- xao-or-dup-sym-lit-p (args) -> bool
+  (cond
+    ((not (pairp args)) nil)
+    ((and (xao-sym-lit-type-p (car args)) (xao-sym-lit-member-p (cadr (car args)) (cdr args))) t)
+    (t (xao-or-dup-sym-lit-p (cdr args)))))
+
+;; Wave-T12 #6: every predicate of a refinement type is a contract form, so a non-pair in the predicate tail means
+;; the form is an ordinary applied type rather than a refinement.
+(def- xao-refine-preds-p (ps) -> bool
+  (cond
+    ((null ps) t)
+    ((not (pairp ps)) nil)
+    ((and (pairp (car ps)) (not (xao-fl-form-p (car ps)))) (xao-refine-preds-p (cdr ps)))
+    (t nil)))
+
+;; A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
+;; qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
+;; shadow only the declaration whose own target is being read right now, which `visiting` carries: in
+;; `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
+;; refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
+(def- xao-refine-binder-p (b cur-al visiting) -> bool
+  (and (xao-non-nil-sym-p b) (not (eq b t)) (not (xao-sym-bang-p b))
+       (let ((s (string-downcase (str b))))
+         (and (fx> (len s) 0) (not (xao-str-has-slash s)) (not (equal s "_"))
+              (not (xao-builtin-type-name-p s)) (not (xao-builtin-type-ctor-p s))
+              (or (null cur-al) (not (has cur-al s))
+                  (and (not (null visiting)) (has visiting s)))))))
+
+;; A refinement type expression is `(Base binder pred ...)` of length >= 3; alien-opt recognizes the shape only to
+;; accept it, keeps every predicate verbatim and never reasons about any of them.
+(def- xao-refine-type-form-p (expr cur-al visiting) -> bool
+  (and (pairp expr) (xao-proper-list-p expr) (fx>= (xao-proper-list-len expr) 3)
+       (fx<= (xao-proper-list-len (cddr expr)) 64)
+       (xao-non-nil-sym-p (car expr))
+       (xao-refine-binder-p (cadr expr) cur-al visiting)
+       (xao-refine-preds-p (cddr expr))))
+
+;; A refinement TYPE is confined to an alias target and to struct or ADT fields. Written directly as a parameter
+;; or return type it is shape-identical to a parameterized type application, so alien-verify and alien-lean reject
+;; it and alien-opt must treat the def carrying one as unclassifiable and keep it verbatim. No declaration target
+;; is being read at a parameter or return position, so no binder is exempt from the shadowing rule here.
+(def xao-inline-refine-type-p (ty tpset tctx) -> bool
+  (let ((al (xao-tctx-aliases tctx)))
+    (and (pairp ty) (xao-proper-list-p ty) (xao-non-nil-sym-p (car ty))
+         (xao-refine-type-form-p ty al nil)
+         (let ((s (string-downcase (str (car ty)))))
+           (and (not (xao-decl-generic-head-p s al))
+                (or (xao-refine-base-known-p s tpset al) (xao-builtin-type-ctor-p s)))))))
+
+;; A refinement rides on a parameter, return or field declaration; a nested container position cannot discharge the
+;; predicate, so refinements stay rejected there exactly as a length index is.
+(def- xao-refine-type-pos-p (intarg) -> bool
+  (or (null intarg) (eq intarg 'field)))
+
+;; A head naming a declared generic alias or nominal type is an ordinary type application with arguments, never a
+;; refinement over a 0-arity base.
+(def- xao-decl-generic-head-p ((s str) cur-al) -> bool
+  (and (not (null cur-al)) (has cur-al s) (not (null (at (get cur-al s) 1)))))
+
+;; A refinement base is 0-arity: a builtin type name, an in-scope type parameter, or a declared 0-arity alias or
+;; nominal type. Anything else is only a base when the file may name user types at all.
+(def- xao-refine-base-known-p ((s str) tpset cur-al) -> bool
+  (or (xao-builtin-type-name-p s)
+      (and (not (null tpset)) (has tpset s))
+      (and (not (null cur-al)) (has cur-al s) (null (at (get cur-al s) 1)))))
+
+;; Every predicate heads with a comparison, boolean or type-test operator. Required only of a refinement over an
+;; UNDECLARED user base, where the shape is otherwise indistinguishable from a malformed applied type, so a
+;; previously rejected form such as `(MyType a (!vec i64))` keeps failing closed.
+(def- xao-refine-preds-strict-p (ps) -> bool
+  (cond
+    ((null ps) t)
+    ((not (pairp ps)) nil)
+    ((xao-ret-pred-head-p (car ps)) (xao-refine-preds-strict-p (cdr ps)))
+    (t nil)))
+
+;; Guard the refinement reading of an applied form: a known 0-arity base accepts any contract predicate, while an
+;; undeclared user base must neither be an expression, effect or definition head nor carry non-predicate arguments.
+(def- xao-refine-head-ok-p ((s str) tpset cur-al) -> bool
+  (xao-refine-base-known-p s tpset cur-al))
 
 ;; Recognize built-in parameterized type constructors including length-indexed typed vectors.
 (def xao-builtin-type-ctor-p (s)
@@ -659,7 +969,7 @@
       (cond
         ((xao-fl-form-p expr) nil)
         ((null expr)
-         (if (or (eq intarg 'or) (eq intarg 'uarg) (eq intarg 'field))
+         (if (or (eq intarg 'or) (eq intarg 'or-nested) (eq intarg 'uarg) (eq intarg 'field))
            (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
            nil))
         ((and (symbolp expr) (not (null expr)))
@@ -735,11 +1045,21 @@
        (if (xao-valid-fn-eff-spec-ctx-p expr epset subst depth)
          (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
          nil))
+      ((equal s "quote")
+       (if (and (xao-sym-lit-type-pos-p intarg) (xao-sym-lit-type-p expr))
+         (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
+         nil))
+      ((and (xao-refine-type-pos-p intarg)
+            (xao-builtin-type-ctor-p s)
+            (xao-refine-type-form-p expr cur-al visiting)
+            (xao-refine-preds-strict-p (cddr expr)))
+       (xao-type-expr-loop-eff-ctx (cons (vec hd intarg subst visiting depth cur-al) rem) tpset epset allow-user aliases))
       ((equal s "!vec")
        (cond
          ((and (null intarg) (fx= argc 1))
           (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) t subst visiting depth cur-al rem) tpset epset allow-user aliases))
-         ((and (null intarg) (fx= argc 2) (xao-valid-vec-len-p (cadr args)))
+         ((and (null intarg) (fx= argc 2) (xao-vec-len-ctx-p (cadr args) tpset subst 0)
+               (not (xao-vec-elem-len-clash-p (car args) (cadr args))))
           (xao-type-expr-loop-eff-ctx (cons (vec (car args) t subst visiting depth cur-al) rem) tpset epset allow-user aliases))
          (t nil)))
       ((equal s "!map")
@@ -747,18 +1067,21 @@
          (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) t subst visiting depth cur-al rem) tpset epset allow-user aliases)
          nil))
       ((xao-uniq-typed-vec-ctor-p s)
-       (if (and (null intarg) (fx= argc 1) (xao-valid-vec-len-p (car args)))
+       (if (and (null intarg) (fx= argc 1) (xao-vec-len-ctx-p (car args) tpset subst 0))
          (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
          nil))
       ((equal s "vec")
        (cond
          ((fx= argc 1)
           (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) t subst visiting depth cur-al rem) tpset epset allow-user aliases))
-         ((and (fx= argc 2) (xao-valid-vec-len-p (cadr args)))
+         ((and (fx= argc 2) (xao-vec-len-ctx-p (cadr args) tpset subst 0)
+               (xao-vec-len-pos-ok-p (cadr args) intarg)
+               (not (xao-vec-elem-len-clash-p (car args) (cadr args))))
           (xao-type-expr-loop-eff-ctx (cons (vec (car args) t subst visiting depth cur-al) rem) tpset epset allow-user aliases))
          (t nil)))
       ((xao-typed-vec-ctor-p s)
-       (if (and (fx= argc 1) (xao-valid-vec-len-p (car args)))
+       (if (and (fx= argc 1) (xao-vec-len-ctx-p (car args) tpset subst 0)
+                (xao-vec-len-pos-ok-p (car args) intarg))
          (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
          nil))
       ((or (equal s "list") (equal s "pvec")
@@ -767,8 +1090,11 @@
          (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) t subst visiting depth cur-al rem) tpset epset allow-user aliases)
          nil))
       ((equal s "or")
-       (if (and (fx>= argc 2) (xao-or-has-non-nil-ctx-p args subst visiting depth cur-al))
-         (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) 'or subst visiting depth cur-al rem) tpset epset allow-user aliases)
+       (if (and (fx>= argc 2)
+                (or (fx<= argc 512) (not (xao-union-has-sym-lit-p args 0)))
+                (not (xao-or-dup-sym-lit-p args)) (not (xao-union-nested-sym-p args))
+                (xao-or-has-non-nil-ctx-p args subst visiting depth cur-al))
+         (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) (if (xao-sym-lit-type-pos-p intarg) 'or 'or-nested) subst visiting depth cur-al rem) tpset epset allow-user aliases)
          nil))
       ((or (equal s "map") (equal s "pair"))
        (if (fx= argc 2)
@@ -802,6 +1128,11 @@
               (cons (vec (cadr args) t subst visiting depth cur-al) rem))
             tpset epset allow-user aliases))
          (t nil)))
+      ((and (xao-refine-type-pos-p intarg)
+            (xao-refine-type-form-p expr cur-al visiting)
+            (not (xao-decl-generic-head-p s cur-al))
+            (xao-refine-head-ok-p s tpset cur-al))
+       (xao-type-expr-loop-eff-ctx (cons (vec hd intarg subst visiting depth cur-al) rem) tpset epset allow-user aliases))
       ((and (not (null cur-al)) (has cur-al s))
        (let* ((entry (get cur-al s))
               (aparams (at entry 1)))
@@ -1208,6 +1539,8 @@
              ((and (or (equal hs "vec") (equal hs "!vec"))
                    (xao-list-len-eq (cdr e) 2) (xao-valid-vec-len-p (nth 2 e)))
               (xao-or-looks-like-pred-loop (cons (cadr e) rem) val-env))
+             ((xao-sym-lit-type-p e)
+              (xao-or-looks-like-pred-loop rem val-env))
              ((or (xao-ret-pred-head-p e) (xao-pure-op-p hd)
                   (xao-special-opaque-head-p hd) (xao-defun-head-p hd) (eq hd 'if))
               t)
@@ -1304,6 +1637,7 @@
     (let ((t0 (car rawret))
           (p0 (cadr rawret)))
       (cond
+        ((xao-sym-lit-type-p p0) (cons rawret nil))
         ((and (symbolp t0) (not (null t0)))
          (let ((ts (string-downcase (str t0))))
            (cond
@@ -1412,17 +1746,17 @@
 
 ;; Tail-recursive parameter info collector tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 ;; `int` parameters bind the exact-integer kind and `num` parameters the fail-closed numeric kind, never a fixnum fact.
-(def xao-split-param-info-loop (params shadow iv allow-big (after-rest bool))
+(def xao-split-param-info-loop (params shadow iv allow-big (after-rest bool) aliases)
   (if (null params)
     (values shadow iv)
     (let ((p (car params)))
       (if (xao-rest-kw-p p)
-        (xao-split-param-info-loop (cdr params) shadow iv allow-big t)
+        (xao-split-param-info-loop (cdr params) shadow iv allow-big t aliases)
         (let* ((ps (xao-param-sym p))
                (pt (xao-param-type p))
-               (dk (xao-declared-type-kind pt)))
+               (dk (xao-declared-type-kind-al pt aliases)))
           (if (null ps)
-            (xao-split-param-info-loop (cdr params) shadow iv allow-big after-rest)
+            (xao-split-param-info-loop (cdr params) shadow iv allow-big after-rest aliases)
             (let ((sh1 (put shadow ps t))
                   (iv1 (cond
                          (after-rest (put iv ps 'non-int))
@@ -1430,11 +1764,16 @@
                          ((xao-i64-type-p pt) (put iv ps (if allow-big 'int 'fix)))
                          ((xao-non-int-type-p pt) (put iv ps 'non-int))
                          (t (del iv ps)))))
-              (xao-split-param-info-loop (cdr params) sh1 iv1 allow-big after-rest))))))))
+              (xao-split-param-info-loop (cdr params) sh1 iv1 allow-big after-rest aliases))))))))
+
+;; Extend lexical shadow and known integer/non-int type maps from a defun's parameter list, following declared
+;; `(type ...)` aliases so an `int` or `num` parameter spelled through an alias keeps its fail-closed kind.
+(def xao-split-param-info-al (params shadow iv allow-big aliases)
+  (xao-split-param-info-loop params shadow iv allow-big nil aliases))
 
 ;; Extend lexical shadow and known integer/non-int type maps from a defun's parameter list (skipping `&rest`).
 (def xao-split-param-info (params shadow iv allow-big)
-  (xao-split-param-info-loop params shadow iv allow-big nil))
+  (xao-split-param-info-loop params shadow iv allow-big nil nil))
 
 ;; Return true if a form head introduces a top-level function definition (defun, defun-local, def, def-).
 (def xao-defun-head-p (sym)
@@ -1609,6 +1948,7 @@
           (or (null (car p)) (and (symbolp (car p)) (not (xao-rest-kw-p (car p))))))
      (let ((n (xao-proper-list-len p)))
        (and (or (fx= n 2) (fx= n 3))
+            (not (xao-inline-refine-type-p (cadr p) tpset epset))
             (xao-type-expr-p-with-eff (cadr p) tpset epset t))))
     (t nil)))
 

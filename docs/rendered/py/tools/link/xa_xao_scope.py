@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 52 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 53 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -173,7 +173,7 @@ def xal_uses_loop(stk: list[Any], acc: XalStrset) -> XalStrset:
         elif al_truthy(xal_head2_p(hn, "quote", "__xa_vec_lit")):
             return xal_uses_loop(rem, acc)
         elif al_equal(hn, "quasiquote"):
-            return xal_uses_loop(xal_uses_unquotes([x], bnd, rem), acc)
+            return xal_uses_loop(xal_uses_unquotes([cons(xal_list_nth(x, 1), 0)], bnd, rem), acc)
         elif (al_truthy(xal_head2_p(hn, "let", "let*")) or al_equal(hn, "par-let")):
             return xal_uses_loop(xal_uses_let(x, hn, bnd, rem), acc)
         elif (al_truthy(xal_head2_p(hn, "lambda", "bind")) or al_equal(hn, "mv-let")):
@@ -206,20 +206,43 @@ def xal_uses_let_inits(bs, seq: bool, bnd: XalStrset, stk: list[Any]) -> list[An
     else:
         return xal_uses_let_inits(tail(bs), seq, (xal_bind_one(xal_bind_name(head(bs)), bnd) if al_truthy(seq) else bnd), xal_uses_push(xal_list_tail(head(bs), 1), bnd, stk))
 
-# Pushes the unquoted expressions of a quasiquote template: only they become code.
+# Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+def xal_uses_qq_elems(xs, depth: int, stk: list[Any]) -> list[Any]:
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xal_uses_qq_elems(tail(xs), depth, cons(cons(head(xs), depth), stk))
+    else:
+        return cons(cons(xs, depth), stk)
+
+# Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
 def xal_uses_unquotes(stk: list[Any], bnd: XalStrset, acc: list[Any]) -> list[Any]:
     if (stk is None):
         return acc
     else:
-        x = head(stk)
+        it = head(stk)
+        x = head(it)
+        depth = tail(it)
         rem = tail(stk)
-        hn = (xal_form_head(x) if pairp(x) else "")
-        if (not pairp(x)):
+        if vecp(x):
+            return xal_uses_unquotes(xal_uses_qq_elems(xal_vec_onto(x, al_wrap((al_len(x) - 1)), None), depth, rem), bnd, acc)
+        elif (not pairp(x)):
             return xal_uses_unquotes(rem, bnd, acc)
-        elif al_truthy(xal_head2_p(hn, "unquote", "unquote-splicing")):
-            return xal_uses_unquotes(rem, bnd, xal_uses_push(xal_list_tail(x, 1), bnd, acc))
         else:
-            return xal_uses_unquotes(cons(head(x), cons(tail(x), rem)), bnd, acc)
+            hn = xal_form_head(x)
+            args = tail(x)
+            unary = (pairp(args) and al_bool((tail(args) is None)))
+            if al_equal(hn, "__xa_vec_lit"):
+                return xal_uses_unquotes(xal_uses_qq_elems(args, depth, rem), bnd, acc)
+            elif (al_truthy(unary) and al_equal(hn, "quasiquote")):
+                return xal_uses_unquotes(cons(cons(head(args), al_wrap((depth + 1))), rem), bnd, acc)
+            elif (al_truthy(unary) and al_truthy(xal_head2_p(hn, "unquote", "unquote-splicing"))):
+                if al_num_eq(depth, 0):
+                    return xal_uses_unquotes(rem, bnd, cons(cons(head(args), bnd), acc))
+                else:
+                    return xal_uses_unquotes(cons(cons(head(args), al_wrap((depth - 1))), rem), bnd, acc)
+            else:
+                return xal_uses_unquotes(cons(cons(head(x), depth), cons(cons(args, depth), rem)), bnd, acc)
 
 # Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
 def xal_uses_steps(xs, bnd: XalStrset, stk: list[Any]) -> list[Any]:

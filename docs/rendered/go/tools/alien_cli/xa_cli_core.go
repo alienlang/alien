@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 50 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 50 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1872,6 +1872,8 @@ func xacPrintHelp() int64 {
 	print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
 	print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
 	print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+	print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
+	print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
 	print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
 	print("                            default: temp file cleaned up after run)")
 	print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
@@ -2063,6 +2065,11 @@ func xacTargetName(opts XacOpts) string {
 // Check whether the parsed CLI options target aarch64-linux.
 func xacA64TargetP(opts XacOpts) bool {
 	return alEqual(alGet(opts, "target"), "aarch64-linux")
+}
+
+// Check whether the parsed CLI options target any AArch64 platform (Linux, Android, Darwin, iOS, or iOS Simulator).
+func xacAnyA64TargetP(opts XacOpts) bool {
+	return xacStartsWithP(xacTargetName(opts), "aarch64-")
 }
 
 // Check whether the parsed CLI options target aarch64-apple-darwin.
@@ -2658,6 +2665,10 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacSetAcrWorkers(alSub(a, 14, alLen(a)), rest, opts)
 		} else if alEqual(a, "--target") {
 			return xacTakeTarget(rest, opts)
+		} else if alEqual(a, "--a64-lse") {
+			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", "on"))
+		} else if alEqual(a, "--no-a64-lse") {
+			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", "off"))
 		} else if alEqual(a, "--lib-prefix") {
 			return xacTakeLibPrefix(rest, opts)
 		} else if alEqual(a, "--android-api") {

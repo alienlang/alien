@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1900,8 +1900,8 @@ pub fn xa_be_wasm_emit_select(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     cons(xa_be_wasm_set(dn, vt, fx, xa_obj_wasm_select(head(r2))), tail(r2))
 }
 
-/// Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
-pub fn xa_be_wasm_emit_fma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+/// Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`.
+pub fn xa_be_wasm_emit_fma_ex(ins: Val, neg_b_p: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
     let d = head(xa_air_inst_dsts(ins));
     let f32p = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) == "f32");
@@ -1909,7 +1909,8 @@ pub fn xa_be_wasm_emit_fma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let r0 = xa_be_wasm_op(nth(0, args), vt, None, fx, mc, acc);
     let a0 = (if al_truthy(&(f32p)) { cons(187, head(r0)) } else { head(r0) });
     let r1 = xa_be_wasm_op(nth(1, args), vt, None, fx, tail(r0), a0);
-    let a1 = (if al_truthy(&(f32p)) { cons(187, head(r1)) } else { head(r1) });
+    let a1a = (if al_truthy(&(f32p)) { cons(187, head(r1)) } else { head(r1) });
+    let a1 = (if al_truthy(&(neg_b_p)) { cons(154, a1a) } else { a1a });
     let r2 = xa_be_wasm_op(nth(2, args), vt, None, fx, tail(r1), a1);
     let a2 = (if al_truthy(&(f32p)) { cons(187, head(r2)) } else { head(r2) });
     let a3 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_fma", mc)), a2);
@@ -1917,6 +1918,11 @@ pub fn xa_be_wasm_emit_fma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
         xa_be_wasm_set(xa_air_v_dst_name(d), vt, fx, (if al_truthy(&(f32p)) { cons(182, a3) } else { a3 })),
         tail(r2)
     )
+}
+
+/// Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
+pub fn xa_be_wasm_emit_fma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    xa_be_wasm_emit_fma_ex(ins, None, fx, mc, acc)
 }
 
 /// Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address.
@@ -2072,6 +2078,7 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
         "l.fmul"(xa_be_wasm_fbin(ins, 162, 148, fx, mc, acc)),
         "l.fdiv"(xa_be_wasm_fbin(ins, 163, 149, fx, mc, acc)),
         "l.fma"(xa_be_wasm_emit_fma(ins, fx, mc, acc)),
+        "l.fmsub"(xa_be_wasm_emit_fma_ex(ins, true, fx, mc, acc)),
         "l.fcmp"(xa_be_wasm_fcmp(ins, fx, mc, acc)),
         ("l.zext"(
             "l.sext",

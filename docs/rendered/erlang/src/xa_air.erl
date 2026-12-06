@@ -1932,47 +1932,50 @@ xa_air_op_info_l_fl(Op) ->
                         true -> ["l", "op", 1, 1, 0, 0];
                         false -> case (Op =:= "l.fma") of
                             true -> ["l", "op", 3, 3, 0, 0];
-                            false -> case (Op =:= "l.fcmp") of
-                                true -> ["l", "op", 2, 3, 0, 0];
-                                false -> case (Op =:= "l.fence") of
-                                    true -> ["l", "op", 0, 1, 128, 24];
-                                    false -> case (Op =:= "l.fp.get") of
-                                        true -> ["l", "op", 0, 0, 1, 1040];
-                                        false -> case (Op =:= "l.fix.word") of
-                                            true -> ["l", "op", 1, 1, 0, 0];
-                                            false -> case (Op =:= "l.ge") of
-                                                true -> ["l", "op", 2, 2, 0, 0];
-                                                false -> case (Op =:= "l.gt") of
+                            false -> case (Op =:= "l.fmsub") of
+                                true -> ["l", "op", 3, 3, 0, 0];
+                                false -> case (Op =:= "l.fcmp") of
+                                    true -> ["l", "op", 2, 3, 0, 0];
+                                    false -> case (Op =:= "l.fence") of
+                                        true -> ["l", "op", 0, 1, 128, 24];
+                                        false -> case (Op =:= "l.fp.get") of
+                                            true -> ["l", "op", 0, 0, 1, 1040];
+                                            false -> case (Op =:= "l.fix.word") of
+                                                true -> ["l", "op", 1, 1, 0, 0];
+                                                false -> case (Op =:= "l.ge") of
                                                     true -> ["l", "op", 2, 2, 0, 0];
-                                                    false -> case (Op =:= "l.hp.get") of
-                                                        true -> ["l", "op", 0, 0, 1, 1040];
-                                                        false -> case (Op =:= "l.hp.set") of
-                                                            true -> ["l", "op", 1, 1, 16, 1040];
-                                                            false -> case (Op =:= "l.hl.get") of
-                                                                true -> ["l", "op", 0, 0, 1, 1040];
-                                                                false -> case (Op =:= "l.hl.set") of
-                                                                    true -> ["l", "op", 1, 1, 16, 1040];
-                                                                    false -> case (Op =:= "l.i64.to.ptr") of
-                                                                        true -> ["l", "op", 1, 1, 0, 1024];
-                                                                        false -> case (Op =:= "l.icache.flush") of
-                                                                            true -> ["l", "op", 2, 2, 128, 1024];
-                                                                            false -> case (Op =:= "l.le") of
-                                                                                true -> ["l", "op", 2, 2, 0, 0];
-                                                                                false -> case (Op =:= "l.lt") of
+                                                    false -> case (Op =:= "l.gt") of
+                                                        true -> ["l", "op", 2, 2, 0, 0];
+                                                        false -> case (Op =:= "l.hp.get") of
+                                                            true -> ["l", "op", 0, 0, 1, 1040];
+                                                            false -> case (Op =:= "l.hp.set") of
+                                                                true -> ["l", "op", 1, 1, 16, 1040];
+                                                                false -> case (Op =:= "l.hl.get") of
+                                                                    true -> ["l", "op", 0, 0, 1, 1040];
+                                                                    false -> case (Op =:= "l.hl.set") of
+                                                                        true -> ["l", "op", 1, 1, 16, 1040];
+                                                                        false -> case (Op =:= "l.i64.to.ptr") of
+                                                                            true -> ["l", "op", 1, 1, 0, 1024];
+                                                                            false -> case (Op =:= "l.icache.flush") of
+                                                                                true -> ["l", "op", 2, 2, 128, 1024];
+                                                                                false -> case (Op =:= "l.le") of
                                                                                     true -> ["l", "op", 2, 2, 0, 0];
-                                                                                    false -> case (Op =:= "l.load") of
-                                                                                        true -> ["l", "op", 3, 3, 1, 16];
-                                                                                        false -> case (Op =:= "l.load.imm") of
-                                                                                            true -> ["l", "op", 3, 3, 0, 0];
-                                                                                            false -> case (Op =:= "l.load.vol") of
-                                                                                                true -> ["l", "op", 3, 3, 129, 528];
-                                                                                                false -> case (Op =:= "l.loadx") of
-                                                                                                    true -> ["l", "op", 4, 5, 1, 16];
-                                                                                                    false -> case (Op =:= "l.load.acq") of
-                                                                                                        true -> ["l", "op", 3, 3, 129, 24];
-                                                                                                        false -> case (Op =:= "l.load.sc") of
+                                                                                    false -> case (Op =:= "l.lt") of
+                                                                                        true -> ["l", "op", 2, 2, 0, 0];
+                                                                                        false -> case (Op =:= "l.load") of
+                                                                                            true -> ["l", "op", 3, 3, 1, 16];
+                                                                                            false -> case (Op =:= "l.load.imm") of
+                                                                                                true -> ["l", "op", 3, 3, 0, 0];
+                                                                                                false -> case (Op =:= "l.load.vol") of
+                                                                                                    true -> ["l", "op", 3, 3, 129, 528];
+                                                                                                    false -> case (Op =:= "l.loadx") of
+                                                                                                        true -> ["l", "op", 4, 5, 1, 16];
+                                                                                                        false -> case (Op =:= "l.load.acq") of
                                                                                                             true -> ["l", "op", 3, 3, 129, 24];
-                                                                                                            false -> nil
+                                                                                                            false -> case (Op =:= "l.load.sc") of
+                                                                                                                true -> ["l", "op", 3, 3, 129, 24];
+                                                                                                                false -> nil
+                                                                                                            end
                                                                                                         end
                                                                                                     end
                                                                                                 end
@@ -2197,20 +2200,17 @@ xa_air_op_info_v(Op) ->
                                 true -> ["l", "op", 1, 2, 0, 0];
                                 false -> case (Op =:= "v.cmpeq") of
                                     true -> ["l", "op", 2, 2, 0, 0];
-                                    false -> case (Op =:= "v.cmpgt") of
-                                        true -> ["l", "op", 2, 2, 0, 0];
-                                        false -> case (Op =:= "v.movemask") of
-                                            true -> ["l", "op", 1, 2, 0, 0];
-                                            false -> case (Op =:= "v.reduce") of
-                                                true -> ["l", "op", 1, 3, 0, 0];
-                                                false -> case (Op =:= "v.widen") of
-                                                    true -> ["l", "op", 1, 2, 0, 0];
-                                                    false -> case (Op =:= "v.extract") of
-                                                        true -> ["l", "op", 3, 3, 0, 0];
-                                                        false -> case (Op =:= "v.zeroupper") of
-                                                            true -> ["l", "op", 0, 0, 128, 0];
-                                                            false -> nil
-                                                        end
+                                    false -> case (Op =:= "v.movemask") of
+                                        true -> ["l", "op", 1, 2, 0, 0];
+                                        false -> case (Op =:= "v.reduce") of
+                                            true -> ["l", "op", 1, 3, 0, 0];
+                                            false -> case (Op =:= "v.widen") of
+                                                true -> ["l", "op", 1, 2, 0, 0];
+                                                false -> case (Op =:= "v.extract") of
+                                                    true -> ["l", "op", 3, 3, 0, 0];
+                                                    false -> case (Op =:= "v.zeroupper") of
+                                                        true -> ["l", "op", 0, 0, 128, 0];
+                                                        false -> nil
                                                     end
                                                 end
                                             end

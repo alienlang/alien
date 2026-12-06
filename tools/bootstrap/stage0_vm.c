@@ -11859,6 +11859,34 @@ static int run_self_test(bool gc_stress) {
             vm_trap_pop(&tvm3, &ttf3);
             vm_destroy(&tvm3);
         }
+        /* Wave-T12: literal (singleton) symbol types `(quote <sym>)` must parse in every Stage-0 annotation
+           position (parameter, return, `type` alias, `(or ...)`, `(? ...)`, containers, `fn` types, typed
+           `let`/`let*`/`par-let`/`bind` binders, `lambda` params and returns, and `&rest` element types). */
+        {
+            static const char *const t12_src =
+                "(type T12Method (or 'get 'post))\n"
+                "(def t12-one ((m 'get)) -> 'ok 'ok)\n"
+                "(def t12-many ((m T12Method) (n (? 'ok)) (l (list (or 'a 'b)))\n"
+                "               (mm (map (or 'get 'post) str)) (f (fn ((or 'get 'post)) i64))) -> i64 1)\n"
+                "(def (t12-eff !e) ((m 'get) (f (fn () i64 !e))) -> 'get !e m)\n"
+                "(def t12-rest ((h 'get) &rest (xs (list 'post))) -> 'get h)\n"
+                "(def t12-binders ((m 'get)) -> i64\n"
+                "  (let (((x 'get) m))\n"
+                "    (let* (((y (? 'ok)) nil))\n"
+                "      (par-let (((z (or 'get nil)) x))\n"
+                "        (bind ((w 'get)) (values z)\n"
+                "          ((lambda ((q 'get)) -> (? 'ok) nil) w))))))\n"
+                "(len (list (t12-one 'get) (t12-many 'get nil nil nil (lambda ((a 'get)) 1))\n"
+                "           (t12-eff 'get (lambda () 1)) (t12-rest 'get 'post) (t12-binders 'get)))\n";
+            VM tvm4;
+            vm_init(&tvm4, gc_stress);
+            Val t12r = vm_run_source(&tvm4, t12_src, strlen(t12_src), NULL);
+            if (!(is_fix(t12r) && unbox_fix(t12r) == 5)) {
+                fprintf(stderr, "[stage0_vm --self-test] T12 singleton symbol type annotation block FAILED\n");
+                ok3 = false;
+            }
+            vm_destroy(&tvm4);
+        }
         /* Wave-T9C: malformed trait declarations, impl declarations and constrained generic headers must fail
            closed with a precise message instead of compiling into a call of an undefined global. */
         static const struct { const char *src; const char *want; } t9c_rej[] = {

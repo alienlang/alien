@@ -653,8 +653,8 @@ function xarRenderCaseIf(kvar, clauses, mode, lvl, env, stbl, lang, first, acc) 
       } else {
         const tail_2 = (
           al_truthy(first)
-            ? xarEmitRetStr(xarLitNil(lang), mode, lvl, lang)
-            : (pad + "} else {\n" + xarEmitRetStr(xarLitNil(lang), mode, al_wrap((lvl + 1n)), lang) + pad + "}\n")
+            ? xarEmitRetStr(xarT12CaseFallback(lang), mode, lvl, lang)
+            : (pad + "} else {\n" + xarEmitRetStr(xarT12CaseFallback(lang), mode, al_wrap((lvl + 1n)), lang) + pad + "}\n")
         );
         return bytesConcat(reverse(cons(tail_2, acc)));
       }
@@ -1666,7 +1666,9 @@ function xarOuterTpset(otps, onames, kw, tpset) {
  */
 function xarRenderDefunEnvEx(form, isLocal, isMacro, env0, stbl, lang) {
   const [_fnSym, fnRaw, tparams0] = xarSplitFnHdr(head(tail(form)));
-  const [tparams, evars] = xarPartitionTparams(tparams0);
+  const [tparamsAll, evars] = xarPartitionTparams(tparams0);
+  const lenvs = xarT12LenTparams(form, tparamsAll);
+  const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
   const params = head(tail(tail(form)));
   const rest = tail(tail(tail(form)));
   const kw = xarEnvKw(env0);
@@ -1685,7 +1687,7 @@ function xarRenderDefunEnvEx(form, isLocal, isMacro, env0, stbl, lang) {
   const outer = ((stbl === null) ? null : stbl.get("__outer_tparams"));
   const otps = xarTparamStrs(outer, null);
   const onames = ((stbl === null) ? null : stbl.get("__outer_tp_names"));
-  const tpset = xarOuterTpset(otps, onames, kw, tpset0);
+  const tpset = xarT12TpsetWithLens(xarOuterTpset(otps, onames, kw, tpset0), lenvs);
   const stblIn = ((outer === null) ? stbl : mapDel(mapDel(stbl, "__outer_tparams"), "__outer_tp_names"));
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
   const bounds = xarTparamBounds(tparams, cmap, null);

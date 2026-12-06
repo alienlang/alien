@@ -1,10 +1,11 @@
 ;; regress: modes=o1,o2,gc64k,eval
-;; Regression: self-referential struct updater + valid struct vec-set (kind=13 in xa-typ-cont, no collision with cond kind=11).
+;; Regression: self-referential struct updater + the generated `<T>-with-<field>` struct update (kind=13 in
+;; xa-typ-cont, no collision with cond kind=11); Wave-T12 seals a direct `vec-set` into a typed struct value.
 (struct Node (val i64) (next Node))
 (struct Acct (bal i64) (own str))
 
 (def bump-acct ((a Acct)) -> i64
-  (let ((b (vec-set a 1 (fx+ (acct-bal a) 10))))
+  (let ((b (acct-with-bal a (fx+ (acct-bal a) 10))))
     (acct-bal b)))
 
 (def main ()

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 105 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1744,8 +1744,9 @@ function xaBeA64PeepNotReadsGprP(ins, d) {
   }
 }
 
-/** Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching tailcall/bl/ret). */
+/** Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or caller-saved temp x12..x17 reaching bl/ret/tail-b). */
 function xaBeA64PeepGprDeadInP(xs, d, fuel) {
+  const tmpP = (al_bool((d >= 12n)) && al_bool((d <= 17n)));
   if ((xs === null)) {
     return (al_bool((d === 16n)) || al_bool((d === 17n)));
   } else if ((fuel <= 0n)) {
@@ -1755,7 +1756,7 @@ function xaBeA64PeepGprDeadInP(xs, d, fuel) {
     const op = head(ins);
     if (al_truthy(xaBeA64PeepKillsGprP(ins, d))) {
       return true;
-    } else if ((((d === 16n) || (d === 17n)) &&
+    } else if ((al_truthy(tmpP) &&
       (al_eq(op, sym("bl")) ||
         al_eq(op, sym("ret")) ||
         (al_eq(op, sym("b")) && (!(al_truthy(xaBeA64PeepLocalLblP(nth(1n, ins))))))))) {
@@ -2018,8 +2019,55 @@ function xaBeA64PeepShOp(op1, sk) {
   }
 }
 
-/** Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction. */
-function xaBeA64PeepFoldShiftAlu(ins, ins1) {
+/** Map unshifted 2-reg compare/test op + shift kind (`lsl`/`lsr`/`asr`) to shifted-register mnemonic. */
+function xaBeA64PeepShCmpOp(op1, sk) {
+  switch (op1) {
+    case sym("cmp-r"):
+    {
+      switch (sk) {
+        case sym("lsl"):
+        {
+          return sym("cmp-r-lsl");
+        }
+        case sym("lsr"):
+        {
+          return sym("cmp-r-lsr");
+        }
+        default:
+        {
+          return sym("cmp-r-asr");
+        }
+      }
+    }
+    case sym("tst-r"):
+    {
+      switch (sk) {
+        case sym("lsl"):
+        {
+          return sym("tst-r-lsl");
+        }
+        case sym("lsr"):
+        {
+          return sym("tst-r-lsr");
+        }
+        default:
+        {
+          return sym("tst-r-asr");
+        }
+      }
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Fold constant shift (`ubfm`/`sbfm`) + 3-reg ALU/logical or `cmp-r`/`tst-r` into one shifted-register instruction
+ * when the shifted temp `d` is overwritten by `ins1` or proven dead in `rest`, respecting SP/XZR operand rules.
+ */
+function xaBeA64PeepFoldShiftAluEx(ins, ins1, rest) {
   const op0 = head(ins);
   const d = nth(1n, ins);
   const rn = nth(2n, ins);
@@ -2027,28 +2075,49 @@ function xaBeA64PeepFoldShiftAlu(ins, ins1) {
   const imms = nth(4n, ins);
   const op1 = head(ins1);
   const shInfo = ((al_eq(op0, sym("ubfm")) && (imms === 63n)) ? cons(sym("lsr"), immr) : ((al_eq(op0, sym("sbfm")) && (imms === 63n)) ? cons(sym("asr"), immr) : ((al_eq(op0, sym("ubfm")) && (immr >= 1n) && (imms === al_wrap((immr - 1n)))) ? cons(sym("lsl"), al_wrap((64n - immr))) : null)));
-  if (((shInfo === null) ||
-    (!(d < 31n)) ||
-    (d === 29n) ||
-    (!(rn < 31n)) ||
-    (!(al_equal(nth(1n, ins1), d))))) {
+  if (((shInfo === null) || (!(d < 31n)) || (d === 29n) || (!(rn < 31n)))) {
     return null;
   } else {
     const mop = xaBeA64PeepShOp(op1, head(shInfo));
-    if ((mop === null)) {
-      return null;
-    } else {
+    if ((!(mop === null))) {
+      const xd = nth(1n, ins1);
       const a = nth(2n, ins1);
       const b = nth(3n, ins1);
-      if ((al_equal(b, d) && (!(al_equal(a, d))) && (a < 31n))) {
-        return [mop, d, a, rn, tail(shInfo)];
-      } else if (((!(al_eq(op1, sym("sub-r")))) && al_equal(a, d) && (!(al_equal(b, d))) && (b < 31n))) {
-        return [mop, d, b, rn, tail(shInfo)];
+      if (((xd < 31n) &&
+        (!(xd === 29n)) &&
+        (al_equal(xd, d) || al_truthy(xaBeA64PeepGprDeadInP(rest, d, 16n))))) {
+        if ((al_equal(b, d) && (!(al_equal(a, d))) && (a < 31n))) {
+          return [mop, xd, a, rn, tail(shInfo)];
+        } else if (((!(al_eq(op1, sym("sub-r")))) && al_equal(a, d) && (!(al_equal(b, d))) && (b < 31n))) {
+          return [mop, xd, b, rn, tail(shInfo)];
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else {
+      const cop = xaBeA64PeepShCmpOp(op1, head(shInfo));
+      if (((!(cop === null)) && al_truthy(xaBeA64PeepGprDeadInP(rest, d, 16n)))) {
+        const a = nth(1n, ins1);
+        const b = nth(2n, ins1);
+        if ((al_equal(b, d) && (!(al_equal(a, d))) && (a < 31n))) {
+          return [cop, a, rn, tail(shInfo)];
+        } else if ((al_eq(op1, sym("tst-r")) && al_equal(a, d) && (!(al_equal(b, d))) && (b < 31n))) {
+          return [cop, b, rn, tail(shInfo)];
+        } else {
+          return null;
+        }
       } else {
         return null;
       }
     }
   }
+}
+
+/** Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction. */
+function xaBeA64PeepFoldShiftAlu(ins, ins1) {
+  return xaBeA64PeepFoldShiftAluEx(ins, ins1, null);
 }
 
 /** Read-only presence check for register `r` in extension-knowledge alist. */
@@ -3601,6 +3670,10 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("ldaxr-w"):
     case sym("ldaxr-h"):
     case sym("ldaxr-b"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
     case sym("ldr-rx"):
     case sym("ldr-rw"):
     case sym("ldrsw-rx"):
@@ -3621,6 +3694,21 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("v-smov-s"):
     {
       return xaBeA64PeepFpdSet(nth(1n, ins), esc, fpd);
+    }
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
+    {
+      return xaBeA64PeepFpdSet(nth(2n, ins), esc, fpd);
     }
     case sym("ldp-off"):
     case sym("ldp-post"):
@@ -3711,6 +3799,7 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("fdiv-d"):
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
+    case sym("fmsub-d"):
     case sym("fcmp-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
@@ -3721,6 +3810,7 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("fdiv-s"):
     case sym("fsqrt-s"):
     case sym("fmadd-s"):
+    case sym("fmsub-s"):
     case sym("fcmp-s"):
     case sym("fmov-ss"):
     case sym("fmov-sx"):
@@ -3823,6 +3913,22 @@ function xaBeA64PeepFpdStoreHitP(ins, fpd) {
     case sym("stlxr-w"):
     case sym("stlxr-h"):
     case sym("stlxr-b"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
     {
       return al_bool((!((fpd & xaBeA64PeepGbit(nth(3n, ins))) === 0n)));
     }
@@ -3879,8 +3985,27 @@ function xaBeA64PeepFpdEscapeP(ins, fpd) {
     case sym("stlxr-w"):
     case sym("stlxr-h"):
     case sym("stlxr-b"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
     {
       return xaBeA64PeepFpdEscDataP(nth(2n, ins), nth(3n, ins), fpd);
+    }
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
+    {
+      return xaBeA64PeepFpdEscDataP(nth(1n, ins), nth(3n, ins), fpd);
     }
     case sym("stp-off"):
     case sym("stp-pre"):
@@ -4165,6 +4290,7 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("fdiv-d"):
       case sym("fsqrt-d"):
       case sym("fmadd-d"):
+      case sym("fmsub-d"):
       case sym("fcmp-d"):
       case sym("fmov-dd"):
       case sym("fadd-s"):
@@ -4173,6 +4299,7 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("fdiv-s"):
       case sym("fsqrt-s"):
       case sym("fmadd-s"):
+      case sym("fmsub-s"):
       case sym("fcmp-s"):
       case sym("fmov-ss"):
       case sym("fcvt-ds"):
@@ -4341,8 +4468,31 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("stlxr-w"):
       case sym("stlxr-h"):
       case sym("stlxr-b"):
+      case sym("casal-x"):
+      case sym("casal-w"):
+      case sym("casal-h"):
+      case sym("casal-b"):
       {
         if (((nth(2n, ins) === 29n) && ((nth(3n, ins) === 29n) || (nth(3n, ins) === 31n)))) {
+          return true;
+        } else {
+          return xaBeA64PeepFpdMayDeriveP(tail(xs), ssm);
+        }
+      }
+      case sym("ldaddal-x"):
+      case sym("ldaddal-w"):
+      case sym("ldaddal-h"):
+      case sym("ldaddal-b"):
+      case sym("swpal-x"):
+      case sym("swpal-w"):
+      case sym("swpal-h"):
+      case sym("swpal-b"):
+      case sym("ldsetal-x"):
+      case sym("ldsetal-w"):
+      case sym("ldclral-x"):
+      case sym("ldclral-w"):
+      {
+        if (((nth(1n, ins) === 29n) && ((nth(3n, ins) === 29n) || (nth(3n, ins) === 31n)))) {
           return true;
         } else {
           return xaBeA64PeepFpdMayDeriveP(tail(xs), ssm);

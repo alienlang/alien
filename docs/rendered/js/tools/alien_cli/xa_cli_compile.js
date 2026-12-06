@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 110 fns, 0 structs | 57 effectful]
+// [Alien pure view (js) | 111 fns, 0 structs | 57 effectful]
 // effects: sys-exec=14
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -265,6 +265,20 @@ function xacAirFullProfArgs(opts) {
   return ("(" + xacLispStr(al_map_get_or(opts, "caps", "all")) + " " + (al_truthy(opts.get("no-shake")) ? "nil " : "t ") + (al_truthy(opts.get("profile")) ? "t " : "nil ") + "t " + (al_truthy(opts.get("o2")) ? "t " : "nil ") + (al_truthy(opts.get("check-contracts")) ? "t " : "nil ") + traceEnc + ")");
 }
 
+/** Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`. */
+// local
+/** @param {XacOpts} opts @returns {unknown} */
+function xacA64LseFlag(opts) {
+  const v = opts.get("a64-lse");
+  if (al_equal(v, "on")) {
+    return "--a64-lse";
+  } else if (al_equal(v, "off")) {
+    return "--no-a64-lse";
+  } else {
+    return null;
+  }
+}
+
 /**
  * Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
  * the `*-full-prof` entry with the flag argument list.
@@ -294,7 +308,9 @@ function xacRunElfCompile(opts, compiler, binPath) {
         ? ["--out-elf", binPath, "--gc-size", gcszS]
         : ["--out-elf", binPath]
     );
-    const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : (al_truthy(opts.get("strict-types")) ? append(tail0, ["--strict-types"]) : tail0));
+    const tail1 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : (al_truthy(opts.get("strict-types")) ? append(tail0, ["--strict-types"]) : tail0));
+    const lseF = (al_truthy(isA64) ? xacA64LseFlag(opts) : null);
+    const tail_2 = ((!(lseF === null)) ? append(tail1, ["--", lseF]) : tail1);
     const cmd = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
       const coop = opts.get("acr-coop");
       const o2 = opts.get("o2");
@@ -634,7 +650,9 @@ function xacAppleAcrObjArgv(opts, compiler, objPath) {
   const r2a = xacPushOptKv(r2, "--gc-size", opts.get("gc-size"));
   const r2b = xacPushOptKv(r2a, "--emit-header", opts.get("emit-header"));
   const r2c = xacPushOptKv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
-  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2c);
+  const lseF = (al_truthy(xacAnyA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
+  const r2d = ((!(lseF === null)) ? cons(lseF, r2c) : r2c);
+  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2d);
   const r4 = xacPushOptKv(r3, "--file", opts.get("file"));
   return reverse(r4);
 }
@@ -676,11 +694,13 @@ function xacStockObjCompileArgv(opts, compiler, objPath) {
   const r8 = (al_truthy(opts.get("no-typecheck")) ? cons("--no-typecheck", r7) : (al_truthy(opts.get("strict-types")) ? cons("--strict-types", r7) : r7));
   const r9 = cons((al_truthy(opts.get("no-shake")) ? "--no-shake" : "--shake"), r8);
   const r10 = xacPushOptFlag(r9, "--check-contracts", opts.get("check-contracts"));
+  const lseF = xacA64LseFlag(opts);
+  const r10a = ((!(lseF === null)) ? cons(lseF, r10) : r10);
   const man = opts.get("manifest");
   const r11 = (
     (!(man === null))
-      ? xacPushOptKv(r10, "--aln-manifest", man)
-      : xacPushOptKv(r10, "--file", opts.get("file"))
+      ? xacPushOptKv(r10a, "--aln-manifest", man)
+      : xacPushOptKv(r10a, "--file", opts.get("file"))
   );
   return reverse(r11);
 }
