@@ -8,14 +8,22 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">AlienBrowser <span class="badge">Wasm + AlienOS</span></div>
+    <div class="brand">AlienBrowser <span class="badge">V3 Wasm + AlienOS</span></div>
+    <button id="btn-back" type="button" title="Back">&lt;</button>
+    <button id="btn-fwd" type="button" title="Forward">&gt;</button>
     <input id="url-input" type="text" value="https://playground.alien.dev/" aria-label="URL bar" />
     <button id="btn-audit-url" type="button">Audit URL</button>
     <select id="mode-select" aria-label="Mode">
-      <option value="aml">Tier-1 AML (S-expr)</option>
+      <option value="aml">Tier-1 AML (Interactive)</option>
       <option value="reader">Safe Reader (HTML -> Tier 0)</option>
       <option value="html">Tier-2 Legacy HTML5+CSS4</option>
     </select>
+    <label style="font-size:12px;display:flex;align-items:center;gap:4px">
+      <input id="chk-heatmap" type="checkbox" checked /> Dirty Tiles
+    </label>
+    <label style="font-size:12px;display:flex;align-items:center;gap:4px">
+      <input id="chk-dark" type="checkbox" checked /> Dark
+    </label>
     <button id="btn-render" class="primary" type="button">Audit &amp; Render</button>
   </header>
 

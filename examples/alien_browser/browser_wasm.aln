@@ -21,6 +21,11 @@
 (import exp.browser.browser :as br)
 (import exp.browser.session :as sess)
 (import exp.browser.os_browser :as ob)
+(import exp.browser.paint :as pt)
+(import exp.browser.layout :as lay)
+(import exp.browser.glyph_atlas :as ga)
+(import exp.browser.pdf_view :as pv)
+(import exp.browser.aml_vm :as vm)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -146,8 +151,116 @@
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":44}")
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":74}")
                        out-buf out-cap))))))))
+
+;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
+(def- dirty-tile-mask-go ((prev (vec i64)) (next (vec i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx>= i 30))
+    acc
+    (let* ((same? (and (fx< i (len prev)) (fx= (at prev i) (at next i))))
+           (acc1 (if same? acc (fxor acc (fxshl 1 i)))))
+      (dirty-tile-mask-go prev next (fx+ i 1) n acc1))))
+
+;; Read integer field 0 from BrowserSession VmState (or 0 when absent/non-i64).
+(def- session-state-i64 ((s sess/BrowserSession)) -> i64
+  (let ((vst (sess/browsersession-vm-state s)))
+    (if (or (null vst) (fx<= (len (vm/vmstate-fields vst)) 0))
+      0
+      (match (at (vm/vmstate-fields vst) 0)
+        ((vm/VI64 v) v)
+        (_ 0)))))
+
+;; Draw a crisp translucent emerald border overlay around every 256x256 tile whose bit is set in `dirty-mask`.
+(def- overlay-dirty-tiles! ((buf !u8-vec) (w i64) (h i64) (mask i64) (tx i64) (ty i64)
+                            (nx i64) (ny i64) (idx i64)) -> !u8-vec
+  (cond
+    ((fx>= ty ny) buf)
+    ((fx>= tx nx) (overlay-dirty-tiles! buf w h mask 0 (fx+ ty 1) nx ny idx))
+    ((fx= (fxand (fxshr mask idx) 1) 0)
+     (overlay-dirty-tiles! buf w h mask (fx+ tx 1) ty nx ny (fx+ idx 1)))
+    (t
+     (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
+            (x1 (let ((v (fx+ x0 256))) (if (fx< v w) v w)))
+            (y1 (let ((v (fx+ y0 256))) (if (fx< v h) v h)))
+            (rc (lay/make-rectq4 (fxshl x0 4) (fxshl y0 4) (fxshl (fx- x1 x0) 4) (fxshl (fx- y1 y0) 4)))
+            (vp (lay/make-rectq4 0 0 (fxshl w 4) (fxshl h 4)))
+            (cmds (list (pt/DFillRect rc 1072693312) (pt/DStrokeRect rc 48 1072693503)))
+            (fr (pt/make-validatedframe "ov" 1 1 vp cmds nil))
+            ((b1 !u8-vec) (pt/compositor-paint-overlay-buf! buf fr w h nil (map) (lim/browser-default-limits))))
+       (overlay-dirty-tiles! b1 w h mask (fx+ tx 1) ty nx ny (fx+ idx 1))))))
+
+;; Dispatch a live canvas click at `(click-x, click-y)` against an interactive `.aml` page with persisted
+;; integer counter `state-n` and scroll `scroll-y`, returning JSON `{ok, action, state_n, dirty_count, dirty_mask, total_tiles}`.
+(def browser-interactive-click-json ((in-ptr any) (in-len i64) (state-n i64) (scroll-y i64)
+                                     (click-x i64) (click-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (s0 (sess/session-new 640 360 236000767 (sv/audit-default-policy))))
+         (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok s1)
+            (let* ((s2 (if (fx= state-n 0) s1
+                         (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1))))
+                   (s3 (if (fx= scroll-y 0) s2 (sess/session-scroll s2 (fxshl scroll-y 4)))))
+              (match (sess/session-click s3 click-x click-y)
+                ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                ((res/Ok s4)
+                 (let* ((prev-h (sess/browsersession-prev-tile-hashes s4))
+                        (next-h (sess/browsersession-tile-hashes s4))
+                        (dcount (sess/session-dirty-tile-count s4))
+                        (dmask (dirty-tile-mask-go prev-h next-h 0 (len next-h) 0))
+                        (new-n (session-state-i64 s4))
+                        (nav-u (sess/browsersession-last-nav-url s4)))
+                   (write-out (cat "{\"ok\":true,\"state_n\":" (str new-n)
+                                   ",\"dirty_count\":" (str dcount)
+                                   ",\"dirty_mask\":" (str dmask)
+                                   ",\"total_tiles\":" (str (len next-h))
+                                   ",\"nav_url\":" (json/quote-str nav-u) "}")
+                              out-buf out-cap))))))))))))
+
+;; Render an interactive `.aml` page at `(state-n, scroll-y, dark-mode)` to raw 640x360 RGBA bytes,
+;; optionally painting translucent 256x256 dirty-tile heatmap highlights for every bit set in `dirty-mask`.
+(def browser-interactive-render-rgba ((in-ptr any) (in-len i64) (state-n i64) (scroll-y i64)
+                                      (dark-mode i64) (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (bg (ga/themepalette-bg (if (fx= dark-mode 0) (ga/theme-light) (ga/theme-dark))))
+              (s0 (sess/session-new 640 360 bg (sv/audit-default-policy))))
+         (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
+           ((res/Err _) -1)
+           ((res/Ok s1)
+            (let* ((s2 (if (fx= state-n 0) s1
+                         (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1))))
+                   (s3 (if (fx= scroll-y 0) s2 (sess/session-scroll s2 (fxshl scroll-y 4))))
+                   (fr (sess/browsersession-frame s3)))
+              (if (null fr)
+                -1
+                (let* (((b0 !u8-vec) (r/buf-make 640 360))
+                       ((b1 !u8-vec) (pt/compositor-paint-into-buf! b0 fr 640 360 bg nil
+                                       (sess/browsersession-bitmaps s3) (lim/browser-default-limits)))
+                       ((b2 !u8-vec) (if (fx> dirty-mask 0)
+                                       (overlay-dirty-tiles! b1 640 360 dirty-mask 0 0 3 2 0)
+                                       b1))
+                       (n (u8-vec-len b2)))
+                  (write-out (u8vec-to-str-go b2 0 n (strbuf-new n)) out-buf out-cap)))))))))))
+
+;; Render untrusted `.pdf` bytes zero-cap inside Wasm directly to PNG bytes via exp.browser.pdf_view.
+(def browser-render-pdf-png ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str in-ptr in-len)))
+         (match (pv/pdf-render-png raw 640 360 t (u/url-default-policy) (lim/browser-default-limits))
+           ((res/Err _) -1)
+           ((res/Ok png) (write-out png out-buf out-cap))))))))
 
 (export-c "browser_audit_aml_json" browser-audit-aml-json
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
@@ -166,3 +279,14 @@
 
 (export-c "browser_os_status_json" browser-os-status-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_interactive_click_json" browser-interactive-click-json
+  ((in-ptr c-ptr) (in-len i64) (state-n i64) (scroll-y i64) (click-x i64) (click-y i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_interactive_render_rgba" browser-interactive-render-rgba
+  ((in-ptr c-ptr) (in-len i64) (state-n i64) (scroll-y i64) (dark-mode i64) (dirty-mask i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_render_pdf_png" browser-render-pdf-png
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

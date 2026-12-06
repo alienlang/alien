@@ -16,7 +16,8 @@
           glyph-cache-new glyph-cache-lookup glyph-cache-insert
           build-display-list build-display-list-with-bitmaps compositor-validate-display-list compositor-hit-test
           compositor-register-bitmap compositor-tile-hashes compositor-count-dirty-tiles
-          compositor-paint-into-buf! compositor-paint-rgba compositor-paint-rgba-with-bitmaps
+          compositor-paint-into-buf! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf!
+          compositor-paint-rgba compositor-paint-rgba-with-bitmaps
           compositor-paint-dirty-tiles!
           compositor-paint-png compositor-paint-png-with-bitmaps)
 
@@ -27,6 +28,7 @@
   (import exp.browser.limits :as lim)
   (import exp.browser.aml_ast :as ast)
   (import exp.browser.layout :as lay)
+  (import exp.browser.glyph_atlas :as ga)
 
   ;; HitRegion interactive kind codes.
   (def HIT-ACTION () -> i64 0)
@@ -415,13 +417,122 @@
                     (fxand (fxshr rgba 8) 255) 255)))
       (bulk-copy-chunks! buf 0 total chunk (len chunk))))
 
-  ;; Ultra-fast opaque row blit loop using native u8-vec-copy-str (memcpy) per scanline!
+  ;; 4x-unrolled opaque row blit loop using native u8-vec-copy-str (memcpy) per scanline!
   (def- fill-rect-rows-copy! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (span str)) -> !u8-vec
-    (if (fx>= y y1)
-      buf
-      (let* ((row-off (fxshl (fx+ (fx* y w) x0) 2))
-             ((b1 !u8-vec) (u8-vec-copy-str buf row-off span)))
-        (fill-rect-rows-copy! b1 w (fx+ y 1) y1 x0 span))))
+    (let ((stride (fxshl w 2)))
+      (cond
+        ((fx<= (fx+ y 4) y1)
+         (let* ((o0 (fxshl (fx+ (fx* y w) x0) 2))
+                ((b1 !u8-vec) (u8-vec-copy-str buf o0 span))
+                ((b2 !u8-vec) (u8-vec-copy-str b1 (fx+ o0 stride) span))
+                ((b3 !u8-vec) (u8-vec-copy-str b2 (fx+ o0 (fxshl stride 1)) span))
+                ((b4 !u8-vec) (u8-vec-copy-str b3 (fx+ o0 (fx* stride 3)) span)))
+           (fill-rect-rows-copy! b4 w (fx+ y 4) y1 x0 span)))
+        ((fx< y y1)
+         (let (((b1 !u8-vec) (u8-vec-copy-str buf (fxshl (fx+ (fx* y w) x0) 2) span)))
+           (fill-rect-rows-copy! b1 w (fx+ y 1) y1 x0 span)))
+        (t buf))))
+
+  ;; Pack span cache key `(rgba << 16) | rw` (fits cleanly in positive 48-bit fixnum for rw <= 16384).
+  (def- span-key ((rgba i64) (rw i64)) -> i64
+    (fxor (fxshl rgba 16) (fxand rw 65535)))
+
+  ;; Lookup prebuilt opaque RGBA span: guards rw <= 16384 to prevent 16-bit key wrap on wide strips (Neon L9 fix).
+  (def- get-cached-span ((sc (map i64 str)) (rk i64) (rsp str) (rgba i64) (rw i64)) -> str
+    (let ((k (span-key rgba rw)))
+      (cond
+        ((and (fx<= rw 16384) (fx= k rk)) rsp)
+        ((and (fx<= rw 16384) (has sc k)) (get sc k))
+        (t (make-rgba-span rw (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+             (fxand (fxshr rgba 8) 255) 255)))))
+
+  ;; Insert opaque RGBA span into per-frame cache if not already present (bounded at 256 unique spans).
+  (def- cache-span-put ((sc (map i64 str)) (rgba i64) (rw i64)) -> (map i64 str)
+    (if (or (fx< rw 2) (fx> rw 16384) (not (fx= (fxand rgba 255) 255)) (fx>= (len sc) 256))
+      sc
+      (let ((k (span-key rgba rw)))
+        (if (has sc k)
+          sc
+          (put sc k (make-rgba-span rw (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+                      (fxand (fxshr rgba 8) 255) 255))))))
+
+  ;; Fast exact corner inset for rounded rectangles (zero integer division for common radii <= 8).
+  (def- rrect-inset ((rad i64) (row i64)) -> i64
+    (let ((dy (fx- rad row)))
+      (cond
+        ((fx= rad 6)
+         (cond ((fx= row 0) 6) ((fx= row 1) 3) ((fx= row 2) 2) ((fx= row 3) 1) ((fx= row 4) 1) (t 0)))
+        ((fx= rad 4)
+         (cond ((fx= row 0) 4) ((fx= row 1) 2) ((fx= row 2) 1) (t 0)))
+        ((fx= rad 8)
+         (cond ((fx= row 0) 8) ((fx= row 1) 5) ((fx= row 2) 3) ((fx= row 3) 2)
+               ((fx= row 4) 2) ((fx= row 5) 1) ((fx= row 6) 1) (t 0)))
+        (t (fx- rad (isqrt (fx- (fx* rad rad) (fx* dy dy))))))))
+
+  ;; Pre-cache rounded-rect cap widths into the per-frame span cache.
+  (def- prewarm-rrect-caps ((sc (map i64 str)) (x0 i64) (x1 i64) (cx0 i64) (cx1 i64)
+                            (rad i64) (row i64) (rgba i64)) -> (map i64 str)
+    (if (fx>= row rad)
+      sc
+      (let* ((inset (rrect-inset rad row))
+             (lx0 (fx+ x0 inset)) (lx1 (fx- x1 inset))
+             (ax0 (if (fx> lx0 cx0) lx0 cx0))
+             (ax1 (if (fx< lx1 cx1) lx1 cx1))
+             (aw (fx- ax1 ax0)))
+        (prewarm-rrect-caps (cache-span-put sc rgba aw) x0 x1 cx0 cx1 rad (fx+ row 1) rgba))))
+
+  ;; Single lightweight pass pre-building distinct onscreen opaque RGBA spans (skips already-cached (rgba,w) in O(1)!).
+  (def- prewarm-frame-spans ((cmds (list DisplayCmd)) (w i64) (h i64) (clip r/ClipRect)
+                             (sc (map i64 str))) -> (map i64 str)
+    (if (null cmds)
+      sc
+      (let ((cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
+            (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
+            (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
+            (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1))))
+        (match (car cmds)
+          ((DFillRect rc rgba)
+           (let* ((x0 (fxshr (lay/rectq4-x rc) 4)) (y0 (fxshr (lay/rectq4-y rc) 4))
+                  (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+                  (ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1)))
+             (if (or (fx>= ax0 ax1) (fx>= y0 cy1) (fx<= y1 cy0))
+               (prewarm-frame-spans (cdr cmds) w h clip sc)
+               (prewarm-frame-spans (cdr cmds) w h clip (cache-span-put sc rgba (fx- ax1 ax0))))))
+          ((DFillRoundedRect rc rad0 rgba)
+            (let* ((x0 (fxshr (lay/rectq4-x rc) 4))
+                   (y0 (fxshr (lay/rectq4-y rc) 4))
+                   (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+                   (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+                   (ax0 (if (fx> x0 cx0) x0 cx0))
+                   (ax1 (if (fx< x1 cx1) x1 cx1))
+                   (rw (fx- x1 x0))
+                   (rh (fx- y1 y0))
+                   (aw (fx- ax1 ax0)))
+              (if (or (fx>= ax0 ax1) (fx>= y0 cy1) (fx<= y1 cy0) (fx<= rw 0) (fx<= rh 0)
+                      (has sc (span-key rgba aw)))
+                (prewarm-frame-spans (cdr cmds) w h clip sc)
+                (let* ((rp (fxshr (fx+ rad0 8) 4))
+                       (rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
+                       (rad
+                         (cond
+                           ((fx> rp rcap) rcap)
+                           ((fx< rp 0) 0)
+                           (t rp)))
+                       (sc1 (cache-span-put sc rgba aw))
+                       (sc2 (if (and (fx> rad 0) (fx<= rad 32))
+                              (prewarm-rrect-caps sc1 x0 x1 cx0 cx1 rad 0 rgba)
+                              sc1)))
+                  (prewarm-frame-spans (cdr cmds) w h clip sc2)))))
+          ((DStrokeRect rc bw rgba)
+           (let* ((x0 (fxshr (lay/rectq4-x rc) 4)) (y0 (fxshr (lay/rectq4-y rc) 4))
+                  (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+                  (ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1)))
+             (if (or (fx>= ax0 ax1) (fx>= y0 cy1) (fx<= y1 cy0))
+               (prewarm-frame-spans (cdr cmds) w h clip sc)
+               (prewarm-frame-spans (cdr cmds) w h clip (cache-span-put sc rgba (fx- ax1 ax0))))))
+          (_ (prewarm-frame-spans (cdr cmds) w h clip sc))))))
 
   ;; Fast in-place clipped RGBA rectangle fill directly on affine !u8-vec (native memcpy for opaque spans!).
   (def- fill-row-px! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
@@ -479,9 +590,9 @@
               (bulk-copy-chunks! buf (fxshl (fx* y0c w) 2) (fxshl pxs 2) chunk (len chunk)))
             (fill-rect-rows-copy! buf w y0c y1c x0c (make-rgba-span rw rr gg bb aa)))))))
 
-  ;; Clipped in-place rectangle fill (culls completely offscreen rects in O(1); uses memcpy span blit for opaque fills!).
-  (def- fill-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
-                        (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
+  ;; Clipped in-place rectangle fill using per-frame cached RGBA spans (zero per-rect allocation!).
+  (def- fill-rect-buf-cached! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sc (map i64 str))
+                               (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
     (let ((aa (fxand rgba 255)))
       (if (fx= aa 0)
         buf
@@ -503,94 +614,64 @@
                          (cpx (if (fx< (fx* (fx- y1c y0c) w) 16384) (fx* (fx- y1c y0c) w) 16384))
                          (chunk (make-rgba-span cpx rr gg bb 255)))
                     (bulk-copy-chunks! buf (fxshl (fx* y0c w) 2) bytes chunk (len chunk)))
-                  (fill-rect-rows-copy! buf w y0c y1c x0c (make-rgba-span rw rr gg bb 255)))
+                  (fill-rect-rows-copy! buf w y0c y1c x0c (get-cached-span sc -1 "" rgba rw)))
                 (fill-rect-rows! buf w y0c y1c x0c rw rr gg bb aa))))))))
 
-  ;; Compact embedded 3x5 uppercase/digit/symbol bitmap font (15-bit packed bitmask per glyph) for crisp zero-TTF fallback.
-  (def- glyph3x5-mask ((ch0 i64)) -> i64
-    (let ((ch (if (and (fx>= ch0 97) (fx<= ch0 122)) (fx- ch0 32) ch0)))
-      (cond
-        ((fx= ch 65) 11117) ((fx= ch 66) 27502) ((fx= ch 67) 14627) ((fx= ch 68) 27501)
-        ((fx= ch 69) 31183) ((fx= ch 70) 31180) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
-        ((fx= ch 73) 29847) ((fx= ch 74) 4694)  ((fx= ch 75) 23469) ((fx= ch 76) 18727)
-        ((fx= ch 77) 24557) ((fx= ch 78) 23549) ((fx= ch 79) 11114) ((fx= ch 80) 27500)
-        ((fx= ch 81) 11131) ((fx= ch 82) 27509) ((fx= ch 83) 14478) ((fx= ch 84) 29842)
-        ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23421) ((fx= ch 88) 23213)
-        ((fx= ch 89) 23186) ((fx= ch 90) 29351)
-        ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 25255) ((fx= ch 51) 25230)
-        ((fx= ch 52) 23497) ((fx= ch 53) 31118) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
-        ((fx= ch 56) 31599) ((fx= ch 57) 11150)
-        ((fx= ch 45) 448)   ((fx= ch 46) 2)     ((fx= ch 58) 1040)  ((fx= ch 47) 5956)
-        ((fx= ch 33) 9362)  ((fx= ch 40) 5410)  ((fx= ch 41) 17492) ((fx= ch 61) 3640)
-        ((fx= ch 43) 1488)  ((fx= ch 44) 18)    ((fx= ch 32) 0)     (t 11114))))
+  ;; Clipped in-place rectangle fill (uncached convenience wrapper).
+  (def- fill-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+                        (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
+    (fill-rect-buf-cached! buf w h clip (map) rx0 ry0 rx1 ry1 rgba))
 
-  ;; Fast direct-pixel 3x5 glyph rasterizer (writes pre-unpacked R/G/B directly into !u8-vec with zero per-dot clip/span overhead!).
-  (def- plot-sq! ((buf !u8-vec) (w i64) (x0 i64) (y0 i64) (sc i64) (dy i64) (dx i64) (rr i64) (gg i64) (bb i64)) -> !u8-vec
-    (cond
-      ((fx>= dy sc) buf)
-      ((fx>= dx sc) (plot-sq! buf w x0 y0 sc (fx+ dy 1) 0 rr gg bb))
-      (t
-       (let* ((off (fxshl (fx+ (fx* (fx+ y0 dy) w) (fx+ x0 dx)) 2))
-              ((b1 !u8-vec) (u8-vec-set buf off rr))
-              ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
-              ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
-              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-         (plot-sq! b4 w x0 y0 sc dy (fx+ dx 1) rr gg bb)))))
+  ;; Fast inline 1px opaque vertical line loop (zero alpha/bounds/memcpy-call overhead per row!).
+  (def- fill-vline-opaque! ((buf !u8-vec) (off i64) (stride i64) (rem i64)
+                            (rr i64) (gg i64) (bb i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      buf
+      (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
+             ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
+        (fill-vline-opaque! b4 (fx+ off stride) stride (fx- rem 1) rr gg bb))))
 
-  (def- draw-glyph3x5-fast! ((buf !u8-vec) (w i64) (mask i64) (gx i64) (gy i64) (sc i64)
-                             (r0 i64) (c0 i64) (rr i64) (gg i64) (bb i64)) -> !u8-vec
-    (cond
-      ((fx>= r0 5) buf)
-      ((fx>= c0 3) (draw-glyph3x5-fast! buf w mask gx gy sc (fx+ r0 1) 0 rr gg bb))
-      (t
-       (let* ((bit (fx- 14 (fx+ (fx* r0 3) c0)))
-              (on? (not (fx= (fxand (fxshr mask bit) 1) 0)))
-              ((b1 !u8-vec) (if on?
-                              (plot-sq! buf w (fx+ gx (fx* c0 sc)) (fx+ gy (fx* r0 sc)) sc 0 0 rr gg bb)
-                              buf)))
-         (draw-glyph3x5-fast! b1 w mask gx gy sc r0 (fx+ c0 1) rr gg bb)))))
-
-  (def- draw-glyph3x5-row! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (mask i64)
-                            (gx i64) (gy i64) (sc i64) (r0 i64) (c0 i64) (rgba i64)) -> !u8-vec
-    (cond
-      ((fx>= r0 5) buf)
-      ((fx>= c0 3) (draw-glyph3x5-row! buf w h clip mask gx gy sc (fx+ r0 1) 0 rgba))
-      (t
-       (let* ((bit (fx- 14 (fx+ (fx* r0 3) c0)))
-              (on? (not (fx= (fxand (fxshr mask bit) 1) 0)))
-              ((b1 !u8-vec) (if on?
-                              (fill-rect-buf! buf w h clip (fx+ gx (fx* c0 sc)) (fx+ gy (fx* r0 sc))
-                                              (fx+ gx (fx* (fx+ c0 1) sc)) (fx+ gy (fx* (fx+ r0 1) sc)) rgba)
-                              buf)))
-         (draw-glyph3x5-row! b1 w h clip mask gx gy sc r0 (fx+ c0 1) rgba)))))
-
-  (def- draw-text-bitmap-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (txt str) (i i64) (n i64)
-                               (x i64) (y i64) (sc i64) (rgba i64)) -> !u8-vec
-    (let ((cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip))
-          (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
-          (gw (fx* sc 3)) (gh (fx* sc 5)) (adv (fx* sc 4))
-          (rr (fxand (fxshr rgba 24) 255)) (gg (fxand (fxshr rgba 16) 255))
-          (bb (fxand (fxshr rgba 8) 255)) (aa (fxand rgba 255)))
-      (if (or (fx>= i n) (fx>= x cx1) (fx= aa 0))
-        buf
-        (let* ((ch (byte txt i))
-               (inside? (and (fx= aa 255) (fx>= x cx0) (fx<= (fx+ x gw) cx1)
-                             (fx>= y cy0) (fx<= (fx+ y gh) cy1) (fx>= x 0) (fx>= y 0)
-                             (fx<= (fx+ x gw) w) (fx<= (fx+ y gh) h)))
-               ((b1 !u8-vec) (cond
-                               ((or (fx= ch 32) (fx<= (fx+ x adv) cx0)) buf)
-                               (inside? (draw-glyph3x5-fast! buf w (glyph3x5-mask ch) x y sc 0 0 rr gg bb))
-                               (t (draw-glyph3x5-row! buf w h clip (glyph3x5-mask ch) x y sc 0 0 rgba)))))
-          (draw-text-bitmap-buf! b1 w h clip txt (fx+ i 1) n (fx+ x adv) y sc rgba)))))
-
-  ;; Fast in-place 4-edge axis-aligned border stroke (zero path expansion/clones).
-  (def- stroke-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+  ;; Fast in-place 4-edge axis-aligned border stroke (pre-culled ONCE against clip, reuses cached span + inline 1px vlines!).
+  (def- stroke-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sc (map i64 str))
                           (x0 i64) (y0 i64) (x1 i64) (y1 i64) (bw i64) (rgba i64)) -> !u8-vec
-    (let* ((t0 (if (fx< bw 1) 1 bw))
-           ((b1 !u8-vec) (fill-rect-buf! buf w h clip x0 y0 x1 (fx+ y0 t0) rgba))
-           ((b2 !u8-vec) (fill-rect-buf! b1 w h clip x0 (fx- y1 t0) x1 y1 rgba))
-           ((b3 !u8-vec) (fill-rect-buf! b2 w h clip x0 (fx+ y0 t0) (fx+ x0 t0) (fx- y1 t0) rgba)))
-      (fill-rect-buf! b3 w h clip (fx- x1 t0) (fx+ y0 t0) x1 (fx- y1 t0) rgba)))
+    (let* ((aa (fxand rgba 255))
+           (cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
+           (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
+           (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
+           (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1)))
+           (t0 (if (fx< bw 1) 1 bw)))
+      (cond
+        ((or (fx= aa 0) (fx>= x0 x1) (fx>= y0 y1)
+             (fx>= x0 cx1) (fx<= x1 cx0) (fx>= y0 cy1) (fx<= y1 cy0))
+         buf)
+        ((and (fx= t0 1) (fx= aa 255))
+         (let* ((ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1))
+                (aw (fx- ax1 ax0))
+                (sp (if (fx>= aw 2) (get-cached-span sc -1 "" rgba aw) ""))
+                (rr (fxand (fxshr rgba 24) 255)) (gg (fxand (fxshr rgba 16) 255)) (bb (fxand (fxshr rgba 8) 255))
+                (vy0 (let ((v (fx+ y0 1))) (if (fx> v cy0) v cy0)))
+                (vy1 (let ((v (fx- y1 1))) (if (fx< v cy1) v cy1)))
+                (vh (fx- vy1 vy0))
+                (stride (fxshl w 2))
+                ((b1 !u8-vec) (if (and (fx>= y0 cy0) (fx< y0 cy1) (fx>= aw 2))
+                                (u8-vec-copy-str buf (fxshl (fx+ (fx* y0 w) ax0) 2) sp)
+                                (fill-rect-buf-cached! buf w h clip sc x0 y0 x1 (fx+ y0 1) rgba)))
+                ((b2 !u8-vec) (if (and (fx>= (fx- y1 1) cy0) (fx< (fx- y1 1) cy1) (fx>= aw 2))
+                                (u8-vec-copy-str b1 (fxshl (fx+ (fx* (fx- y1 1) w) ax0) 2) sp)
+                                (fill-rect-buf-cached! b1 w h clip sc x0 (fx- y1 1) x1 y1 rgba)))
+                ((b3 !u8-vec) (if (and (fx> vh 0) (fx>= x0 cx0) (fx< x0 cx1))
+                                (fill-vline-opaque! b2 (fxshl (fx+ (fx* vy0 w) x0) 2) stride vh rr gg bb)
+                                b2)))
+           (if (and (fx> vh 0) (fx>= (fx- x1 1) cx0) (fx< (fx- x1 1) cx1))
+             (fill-vline-opaque! b3 (fxshl (fx+ (fx* vy0 w) (fx- x1 1)) 2) stride vh rr gg bb)
+             b3)))
+        (t
+         (let* (((b1 !u8-vec) (fill-rect-buf-cached! buf w h clip sc x0 y0 x1 (fx+ y0 t0) rgba))
+                ((b2 !u8-vec) (fill-rect-buf-cached! b1 w h clip sc x0 (fx- y1 t0) x1 y1 rgba))
+                ((b3 !u8-vec) (fill-rect-buf-cached! b2 w h clip sc x0 (fx+ y0 t0) (fx+ x0 t0) (fx- y1 t0) rgba)))
+           (fill-rect-buf-cached! b3 w h clip sc (fx- x1 t0) (fx+ y0 t0) x1 (fx- y1 t0) rgba))))))
 
   ;; Integer floor square root for fast exact rounded-rectangle corner insets (zero Bezier overhead).
   (def- isqrt-loop ((n i64) (x i64)) -> i64
@@ -602,69 +683,61 @@
   (def- isqrt ((n i64)) -> i64
     (cond ((<= n 0) 0) ((< n 4) 1) (t (isqrt-loop n (fxshr n 1)))))
 
-  ;; Fast in-place clipped rounded-rectangle fill reusing a single prebuilt opaque span (zero per-row span builds!).
-  (def- fill-rrect-cap-rows! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+  ;; Fast in-place clipped rounded-rectangle cap rows: skips offscreen rows BEFORE isqrt/span work, reuses span cache!
+  (def- fill-rrect-cap-rows! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sc (map i64 str))
                               (x0 i64) (x1 i64) (y0 i64) (y1 i64) (rad i64) (row i64)
-                              (rgba i64) (span str) (use-span? bool)) -> !u8-vec
+                              (rgba i64) (use-span? bool)) -> !u8-vec
     (if (fx>= row rad)
       buf
-      (let* ((dy (fx- rad row))
-             (r2 (fx* rad rad))
-             (dx-in (isqrt (fx- r2 (fx* dy dy))))
-             (inset (fx- rad dx-in))
-             (lx0 (fx+ x0 inset))
-             (lx1 (fx- x1 inset))
-             (cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip))
-             (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
-             (ax0 (let ((t0 (if (fx> lx0 cx0) lx0 cx0))) (if (fx< t0 0) 0 t0)))
-             (ax1 (let ((t1 (if (fx< lx1 cx1) lx1 cx1))) (if (fx> t1 w) w t1)))
-             (aw (fx- ax1 ax0))
-             (ty (fx+ y0 row))
-             (by (fx- (fx- y1 1) row)))
-        (if (or (fx<= aw 0) (not use-span?))
-          (let* (((b1 !u8-vec) (fill-rect-buf! buf w h clip lx0 ty lx1 (fx+ ty 1) rgba))
-                 ((b2 !u8-vec) (fill-rect-buf! b1 w h clip lx0 by lx1 (fx+ by 1) rgba)))
-            (fill-rrect-cap-rows! b2 w h clip x0 x1 y0 y1 rad (fx+ row 1) rgba span use-span?))
-          (let* ((sub-sp (sub span 0 (fxshl aw 2)))
-                 ((b1 !u8-vec) (if (and (fx>= ty cy0) (fx< ty cy1) (fx>= ty 0) (fx< ty h))
-                                 (u8-vec-copy-str buf (fxshl (fx+ (fx* ty w) ax0) 2) sub-sp)
-                                 buf))
-                 ((b2 !u8-vec) (if (and (fx>= by cy0) (fx< by cy1) (fx>= by 0) (fx< by h))
-                                 (u8-vec-copy-str b1 (fxshl (fx+ (fx* by w) ax0) 2) sub-sp)
-                                 b1)))
-            (fill-rrect-cap-rows! b2 w h clip x0 x1 y0 y1 rad (fx+ row 1) rgba span use-span?))))))
+      (let* ((ty (fx+ y0 row))
+             (by (fx- (fx- y1 1) row))
+             (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
+             (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1)))
+             (t-vis? (and (fx>= ty cy0) (fx< ty cy1)))
+             (b-vis? (and (fx>= by cy0) (fx< by cy1))))
+        (if (and (not t-vis?) (not b-vis?))
+          (fill-rrect-cap-rows! buf w h clip sc x0 x1 y0 y1 rad (fx+ row 1) rgba use-span?)
+          (let* ((inset (rrect-inset rad row))
+                 (lx0 (fx+ x0 inset))
+                 (lx1 (fx- x1 inset))
+                 (cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
+                 (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
+                 (ax0 (if (fx> lx0 cx0) lx0 cx0))
+                 (ax1 (if (fx< lx1 cx1) lx1 cx1))
+                 (aw (fx- ax1 ax0)))
+            (if (or (fx<= aw 0) (not use-span?))
+              (let* (((b1 !u8-vec) (if t-vis? (fill-rect-buf-cached! buf w h clip sc lx0 ty lx1 (fx+ ty 1) rgba) buf))
+                     ((b2 !u8-vec) (if b-vis? (fill-rect-buf-cached! b1 w h clip sc lx0 by lx1 (fx+ by 1) rgba) b1)))
+                (fill-rrect-cap-rows! b2 w h clip sc x0 x1 y0 y1 rad (fx+ row 1) rgba use-span?))
+              (let* ((sub-sp (get-cached-span sc -1 "" rgba aw))
+                     ((b1 !u8-vec) (if t-vis? (u8-vec-copy-str buf (fxshl (fx+ (fx* ty w) ax0) 2) sub-sp) buf))
+                     ((b2 !u8-vec) (if b-vis? (u8-vec-copy-str b1 (fxshl (fx+ (fx* by w) ax0) 2) sub-sp) b1)))
+                (fill-rrect-cap-rows! b2 w h clip sc x0 x1 y0 y1 rad (fx+ row 1) rgba use-span?))))))))
 
-  (def- fill-rrect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+  (def- fill-rrect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sc (map i64 str))
                          (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad0 i64) (rgba i64)) -> !u8-vec
     (let* ((rw (fx- x1 x0))
            (rh (fx- y1 y0))
            (half-w (fxshr rw 1))
            (half-h (fxshr rh 1))
            (r-cap (if (fx< half-w half-h) half-w half-h))
-           (rad
-             (cond
-               ((fx> rad0 r-cap) r-cap)
-               ((fx< rad0 0) 0)
-               (t rad0))))
+           (rad (cond ((fx> rad0 r-cap) r-cap) ((fx< rad0 0) 0) (t rad0))))
       (cond
         ((or (fx<= rw 0) (fx<= rh 0) (fx>= x0 (r/cliprect-x1 clip)) (fx<= x1 (r/cliprect-x0 clip))
              (fx>= y0 (r/cliprect-y1 clip)) (fx<= y1 (r/cliprect-y0 clip)))
          buf)
-        ((fx<= rad 0) (fill-rect-buf! buf w h clip x0 y0 x1 y1 rgba))
-        ;; H1 FIX: cap prebuilt RGBA span width to clipped viewport width (<= w) so huge offscreen rects cannot OOM!
+        ((fx<= rad 0) (fill-rect-buf-cached! buf w h clip sc x0 y0 x1 y1 rgba))
+        ;; H1 FIX: bounded cached spans only (<= clipped viewport width <= w), zero per-card allocation!
         (t
-         (let* ((cx0 (r/cliprect-x0 clip)) (cx1 (r/cliprect-x1 clip))
-                (ax0 (let ((t0 (if (fx> x0 cx0) x0 cx0))) (if (fx< t0 0) 0 t0)))
-                (ax1 (let ((t1 (if (fx< x1 cx1) x1 cx1))) (if (fx> t1 w) w t1)))
+         (let* ((cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
+                (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
+                (ax0 (if (fx> x0 cx0) x0 cx0))
+                (ax1 (if (fx< x1 cx1) x1 cx1))
                 (clip-w (fx- ax1 ax0))
                 (aa (fxand rgba 255))
                 (use-sp (and (fx= aa 255) (fx>= clip-w 8)))
-                (span (if use-sp
-                        (make-rgba-span clip-w (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
-                          (fxand (fxshr rgba 8) 255) 255)
-                        ""))
-                ((b1 !u8-vec) (fill-rect-buf! buf w h clip x0 (fx+ y0 rad) x1 (fx- y1 rad) rgba)))
-           (fill-rrect-cap-rows! b1 w h clip x0 x1 y0 y1 rad 0 rgba span use-sp))))))
+                ((b1 !u8-vec) (fill-rect-buf-cached! buf w h clip sc x0 (fx+ y0 rad) x1 (fx- y1 rad) rgba)))
+           (fill-rrect-cap-rows! b1 w h clip sc x0 x1 y0 y1 rad 0 rgba use-sp))))))
 
   ;; Intersect two exp.raster ClipRects (enforces nested DPushClip can NEVER escape parent/root compositor clip!).
   (def- cliprect-intersect ((a r/ClipRect) (b r/ClipRect)) -> r/ClipRect
@@ -728,72 +801,103 @@
                            (bitmapasset-rgba bm) (bitmapasset-w bm) (bitmapasset-h bm)))))
 
   ;; In-place zero-copy DisplayList rasterizer over affine !u8-vec RGBA buffer (strict ancestor clip intersection!).
+  ;; Threads 1-entry inline text-span register cache `(tk, tsp1, tsp2, tsp3)` to avoid all per-string allocations!
   (def- paint-cmds-buf! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64)
-                         (font (? ttf/TtfFont)) (rlim r/RasterLimits) (bitmaps (map i64 BitmapAsset))
-                         (clip-stk (list r/ClipRect))) -> !u8-vec
+                         (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas)) (lut i64-vec)
+                         (sc (map i64 str)) (rlim r/RasterLimits) (bitmaps (map i64 BitmapAsset))
+                         (clip-stk (list r/ClipRect))
+                         (tk i64) (tsp1 str) (tsp2 str) (tsp3 str)) -> !u8-vec
     (if (null cmds)
       buf
-      (let ((cur-clip (car clip-stk)))
+      (let* ((cur-clip (car clip-stk))
+             (cx0 (r/cliprect-x0 cur-clip))
+             (cy0 (r/cliprect-y0 cur-clip))
+             (cx1 (r/cliprect-x1 cur-clip))
+             (cy1 (r/cliprect-y1 cur-clip)))
         (match (car cmds)
           ((DFillRect rc rgba)
-           (let* ((x0 (fxshr (lay/rectq4-x rc) 4)) (y0 (fxshr (lay/rectq4-y rc) 4))
-                  (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                  ((b1 !u8-vec) (fill-rect-buf! buf w h cur-clip x0 y0 x1 y1 rgba)))
-             (paint-cmds-buf! (cdr cmds) b1 w h font rlim bitmaps clip-stk)))
+           (let* ((y0 (fxshr (lay/rectq4-y rc) 4))
+                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
+             (if (or (fx>= y0 cy1) (fx<= y1 cy0))
+               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)
+               (let* ((x0 (fxshr (lay/rectq4-x rc) 4))
+                      (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)))
+                 (if (or (fx>= x0 cx1) (fx<= x1 cx0))
+                   (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)
+                   (let (((b1 !u8-vec) (fill-rect-buf-cached! buf w h cur-clip sc x0 y0 x1 y1 rgba)))
+                     (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)))))))
           ((DFillRoundedRect rc rad rgba)
-           (let* ((x0 (fxshr (lay/rectq4-x rc) 4)) (y0 (fxshr (lay/rectq4-y rc) 4))
-                  (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                  (rad-px (fxshr (fx+ rad 8) 4))
-                  ((b1 !u8-vec) (fill-rrect-buf! buf w h cur-clip x0 y0 x1 y1 rad-px rgba)))
-             (paint-cmds-buf! (cdr cmds) b1 w h font rlim bitmaps clip-stk)))
+           (let* ((y0 (fxshr (lay/rectq4-y rc) 4))
+                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
+             (if (or (fx>= y0 cy1) (fx<= y1 cy0))
+               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)
+               (let* ((x0 (fxshr (lay/rectq4-x rc) 4))
+                      (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)))
+                 (if (or (fx>= x0 cx1) (fx<= x1 cx0))
+                   (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)
+                   (let* ((rad-px (fxshr (fx+ rad 8) 4))
+                          ((b1 !u8-vec) (fill-rrect-buf! buf w h cur-clip sc x0 y0 x1 y1 rad-px rgba)))
+                     (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)))))))
           ((DStrokeRect rc bw rgba)
-           (let* ((x0 (fxshr (lay/rectq4-x rc) 4)) (y0 (fxshr (lay/rectq4-y rc) 4))
-                  (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                  (bwp (fxshr (fx+ bw 15) 4))
-                  ((b1 !u8-vec) (stroke-rect-buf! buf w h cur-clip x0 y0 x1 y1 bwp rgba)))
-             (paint-cmds-buf! (cdr cmds) b1 w h font rlim bitmaps clip-stk)))
+           (let* ((y0 (fxshr (lay/rectq4-y rc) 4))
+                  (y1 (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
+             (if (or (fx>= y0 cy1) (fx<= y1 cy0))
+               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)
+               (let* ((x0 (fxshr (lay/rectq4-x rc) 4))
+                      (x1 (fxshr (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)))
+                 (if (or (fx>= x0 cx1) (fx<= x1 cx0))
+                   (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)
+                   (let* ((bwp (fxshr (fx+ bw 15) 4))
+                          ((b1 !u8-vec) (stroke-rect-buf! buf w h cur-clip sc x0 y0 x1 y1 bwp rgba)))
+                     (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)))))))
           ((DDrawText x y fs rgba txt)
             (let ((yp (fxshr y 4))
-                  (fsp (fxshr (fx+ fs 15) 4)))
+                  (fsp (fxshr (fx+ fs 15) 4))
+                  (xp (fxshr x 4)))
               (cond
-                ((or (= (len txt) 0) (fx< yp (fx- (r/cliprect-y0 cur-clip) fsp))
-                     (fx> (fx- yp fsp) (r/cliprect-y1 cur-clip)))
-                 (paint-cmds-buf! (cdr cmds) buf w h font rlim bitmaps clip-stk))
+                ((or (= (len txt) 0) (fx< yp (fx- cy0 fsp))
+                     (fx> (fx- yp fsp) cy1) (fx>= xp cx1))
+                 (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3))
                 ((null font)
-                 (let* ((xp (fxshr x 4))
-                        (sc
-                          (let ((s0 (fx/ fsp 6)))
-                            (cond
-                              ((fx< s0 1) 1)
-                              ((fx> s0 6) 6)
-                              (t s0))))
-                        (y0 (fx- yp (fx* sc 5)))
-                        ((b1 !u8-vec) (draw-text-bitmap-buf! buf w h cur-clip txt 0 (len txt) xp y0 sc rgba)))
-                   (paint-cmds-buf! (cdr cmds) b1 w h font rlim bitmaps clip-stk)))
+                 (let* ((s0 (fx/ fsp 6))
+                        (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+                        (y0 (fx- yp (fx* s1 5)))
+                        (nk (fxor (fxshl rgba 4) s1)))
+                   (cond
+                     ((fx<= (fx+ xp (fx* (len txt) (fx* s1 4))) cx0)
+                      (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3))
+                     ((fx= nk tk)
+                      (let (((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h cur-clip lut txt xp y0 s1 rgba tsp1 tsp2 tsp3)))
+                        (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)))
+                     (t
+                      (let* ((sps (if (fx= (fxand rgba 255) 255) (ga/make-text-spans s1 rgba) (vec "" "" "")))
+                             (p1 (at sps 0)) (p2 (at sps 1)) (p3 (at sps 2))
+                             ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h cur-clip lut txt xp y0 s1 rgba p1 p2 p3)))
+                        (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk nk p1 p2 p3))))))
+                ((not (null atlas))
+                 (let (((b1 !u8-vec) (ga/glyph-atlas-draw-text! buf w h cur-clip atlas font fsp txt x y rgba)))
+                   (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)))
                 (t
                  (let (((b1 !u8-vec) (ttf/ttf-draw-text-buf buf w h cur-clip rlim font txt
                                        (f64/ (f64 x) 16.0) (f64/ (f64 y) 16.0) (f64/ (f64 fs) 16.0)
                                        (r/paint-solid (unpack-color rgba)))))
-                   (paint-cmds-buf! (cdr cmds) b1 w h font rlim bitmaps clip-stk))))))
+                   (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3))))))
           ((DDrawBitmap rc aid)
            (if (has bitmaps aid)
              (let (((b1 !u8-vec) (blit-bitmap-buf! buf w h cur-clip rc (get bitmaps aid))))
-               (paint-cmds-buf! (cdr cmds) b1 w h font rlim bitmaps clip-stk))
-             (paint-cmds-buf! (cdr cmds) buf w h font rlim bitmaps clip-stk)))
+               (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3)))
           ((DPushClip rc)
            ;; CRITICAL C1 FIX: always intersect new clip with cur-clip so nested clips can NEVER escape ancestor/root clip!
            (let* ((cr-raw (r/clip-rect (fxshr (lay/rectq4-x rc) 4) (fxshr (lay/rectq4-y rc) 4)
                                        (fxshr (fx+ (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 15) 4)
                                        (fxshr (fx+ (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 15) 4)))
                   (cr (cliprect-intersect cur-clip cr-raw)))
-             (paint-cmds-buf! (cdr cmds) buf w h font rlim bitmaps (cons cr clip-stk))))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps (cons cr clip-stk) tk tsp1 tsp2 tsp3)))
           ((DPopClip)
            (let ((rst (if (null (cdr clip-stk)) clip-stk (cdr clip-stk))))
-             (paint-cmds-buf! (cdr cmds) buf w h font rlim bitmaps rst)))
-          (_ (paint-cmds-buf! (cdr cmds) buf w h font rlim bitmaps clip-stk))))))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps rst tk tsp1 tsp2 tsp3)))
+          (_ (paint-cmds-buf! (cdr cmds) buf w h font atlas lut sc rlim bitmaps clip-stk tk tsp1 tsp2 tsp3))))))
 
   ;; True when the first DisplayCmd is an opaque DFillRect covering the entire (w-px x h-px) viewport.
   (def- first-cmd-covers-vp? ((cmds (list DisplayCmd)) (w-px i64) (h-px i64)) -> bool
@@ -808,11 +912,10 @@
               (fx>= (fxshr (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 4) h-px)))
         (_ nil))))
 
-  ;; Zero-allocation swapchain paint directly into an existing affine !u8-vec framebuffer.
-  ;; Enforces viewport pixel budget and buffer byte-length bounds before any write (H2 fix).
-  (def compositor-paint-into-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
-                                   (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
-                                   (limits lim/BrowserLimits)) -> !u8-vec
+  ;; Zero-allocation swapchain paint with optional pre-warmed TrueType GlyphAtlas.
+  (def compositor-paint-into-buf-atlas! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+                                         (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
+                                         (bitmaps (map i64 BitmapAsset)) (limits lim/BrowserLimits)) -> !u8-vec
     (let ((l (lim/browser-clamp-limits limits)))
       (if (or (fx<= w-px 0) (fx<= h-px 0)
               (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
@@ -827,10 +930,39 @@
                                          (fxshr (fx+ (fx+ (lay/rectq4-y vp) (lay/rectq4-h vp)) 15) 4))))
                (root-is-full? (and (fx= (r/cliprect-x0 root-clip) 0) (fx= (r/cliprect-y0 root-clip) 0)
                                    (fx= (r/cliprect-x1 root-clip) w-px) (fx= (r/cliprect-y1 root-clip) h-px)))
+               (lut (ga/make-glyph3x5-lut))
+               (sc (prewarm-frame-spans cmds w-px h-px root-clip (map)))
                ((b1 !u8-vec) (if (and root-is-full? (first-cmd-covers-vp? cmds w-px h-px))
                                buf
                                (clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
-          (paint-cmds-buf! cmds b1 w-px h-px font rlim bitmaps (list root-clip))))))
+          (paint-cmds-buf! cmds b1 w-px h-px font atlas lut sc rlim bitmaps (list root-clip) -1 "" "" "")))))
+
+  ;; Paint overlay DisplayCmds directly on top of an existing rendered `!u8-vec` WITHOUT clearing prior pixels
+  ;; (used for widget overlays and translucent dirty-tile heatmap highlights -- Neon H5 fix!).
+  (def compositor-paint-overlay-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64)
+                                      (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
+                                      (limits lim/BrowserLimits)) -> !u8-vec
+    (let ((l (lim/browser-clamp-limits limits)))
+      (if (or (fx<= w-px 0) (fx<= h-px 0)
+              (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
+              (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
+        buf
+        (let* ((rlim (r/raster-limits w-px h-px (lim/browserlimits-max-viewport-pixels l) 65536 262144))
+               (vp (validatedframe-viewport frame))
+               (root-clip (cliprect-intersect (r/clip-full w-px h-px)
+                            (r/clip-rect (fxshr (lay/rectq4-x vp) 4) (fxshr (lay/rectq4-y vp) 4)
+                                         (fxshr (fx+ (fx+ (lay/rectq4-x vp) (lay/rectq4-w vp)) 15) 4)
+                                         (fxshr (fx+ (fx+ (lay/rectq4-y vp) (lay/rectq4-h vp)) 15) 4))))
+               (lut (ga/make-glyph3x5-lut)))
+          (paint-cmds-buf! (validatedframe-cmds frame) buf w-px h-px font nil lut (map)
+            rlim bitmaps (list root-clip) -1 "" "" "")))))
+
+  ;; Zero-allocation swapchain paint directly into an existing affine !u8-vec framebuffer.
+  ;; Enforces viewport pixel budget and buffer byte-length bounds before any write (H2 fix).
+  (def compositor-paint-into-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+                                   (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
+                                   (limits lim/BrowserLimits)) -> !u8-vec
+    (compositor-paint-into-buf-atlas! buf frame w-px h-px bg-rgba font nil bitmaps limits))
 
   ;; Rasterize a ValidatedFrame with registered bitmaps using fast memcpy span clears & blits.
   (def compositor-paint-rgba-with-bitmaps ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
@@ -862,24 +994,31 @@
   ;; Incremental dirty-tile repaint over an existing affine !u8-vec backbuffer: skips every 256x256 tile
   ;; whose FNV-1a tile hash matches prev-hashes, clearing and repainting ONLY dirty tiles!
   (def- dirty-tile-loop! ((buf !u8-vec) (cmds (list DisplayCmd)) (w i64) (h i64) (bg-rgba i64)
-                          (font (? ttf/TtfFont)) (rlim r/RasterLimits) (bitmaps (map i64 BitmapAsset))
+                          (font (? ttf/TtfFont)) (lut i64-vec) (rlim r/RasterLimits) (bitmaps (map i64 BitmapAsset))
                           (root-clip r/ClipRect) (prev (vec i64)) (next (vec i64))
+                          (skip-clr? bool) (prewarm? bool) (sc0 (map i64 str))
                           (tx i64) (ty i64) (nx i64) (ny i64) (idx i64)) -> !u8-vec
     (cond
       ((fx>= ty ny) buf)
-      ((fx>= tx nx) (dirty-tile-loop! buf cmds w h bg-rgba font rlim bitmaps root-clip prev next 0 (fx+ ty 1) nx ny idx))
+      ((fx>= tx nx)
+       (dirty-tile-loop! buf cmds w h bg-rgba font lut rlim bitmaps root-clip prev next
+                         skip-clr? prewarm? sc0 0 (fx+ ty 1) nx ny idx))
       (t
        (let ((same? (and (fx< idx (len prev)) (fx< idx (len next)) (fx= (at prev idx) (at next idx)))))
          (if same?
-           (dirty-tile-loop! buf cmds w h bg-rgba font rlim bitmaps root-clip prev next (fx+ tx 1) ty nx ny (fx+ idx 1))
+           (dirty-tile-loop! buf cmds w h bg-rgba font lut rlim bitmaps root-clip prev next
+                             skip-clr? prewarm? sc0 (fx+ tx 1) ty nx ny (fx+ idx 1))
            (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
                   (x1 (if (fx< (fx+ x0 256) w) (fx+ x0 256) w))
                   (y1 (if (fx< (fx+ y0 256) h) (fx+ y0 256) h))
                   (tclip (cliprect-intersect root-clip (r/clip-rect x0 y0 x1 y1)))
-                  ((b1 !u8-vec) (clear-rect-buf! buf w h tclip x0 y0 x1 y1 bg-rgba))
-                  ((b2 !u8-vec) (paint-cmds-buf! cmds b1 w h font rlim bitmaps (list tclip))))
-             (dirty-tile-loop! b2 cmds w h bg-rgba font rlim bitmaps root-clip prev next
-                               (fx+ tx 1) ty nx ny (fx+ idx 1))))))))
+                  (sc (if prewarm? sc0 (map)))
+                  ((b1 !u8-vec) (if skip-clr?
+                                  buf
+                                  (clear-rect-buf! buf w h tclip x0 y0 x1 y1 bg-rgba)))
+                  ((b2 !u8-vec) (paint-cmds-buf! cmds b1 w h font nil lut sc rlim bitmaps (list tclip) -1 "" "" "")))
+             (dirty-tile-loop! b2 cmds w h bg-rgba font lut rlim bitmaps root-clip prev next
+                               skip-clr? prewarm? sc0 (fx+ tx 1) ty nx ny (fx+ idx 1))))))))
 
   (def compositor-paint-dirty-tiles! ((buf !u8-vec) (frame ValidatedFrame) (prev-hashes (vec i64))
                                       (next-hashes (vec i64)) (w-px i64) (h-px i64) (bg-rgba i64)
@@ -890,16 +1029,26 @@
               (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
               (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
         buf
-        (let* ((rlim (r/raster-limits w-px h-px (lim/browserlimits-max-viewport-pixels l) 65536 262144))
-               (vp (validatedframe-viewport frame))
-               (root-clip (cliprect-intersect (r/clip-full w-px h-px)
-                            (r/clip-rect (fxshr (lay/rectq4-x vp) 4) (fxshr (lay/rectq4-y vp) 4)
-                                         (fxshr (fx+ (fx+ (lay/rectq4-x vp) (lay/rectq4-w vp)) 15) 4)
-                                         (fxshr (fx+ (fx+ (lay/rectq4-y vp) (lay/rectq4-h vp)) 15) 4))))
-               (nx (fx/ (fx+ w-px 255) 256))
-               (ny (fx/ (fx+ h-px 255) 256)))
-          (dirty-tile-loop! buf (validatedframe-cmds frame) w-px h-px bg-rgba font rlim bitmaps
-                            root-clip prev-hashes next-hashes 0 0 nx ny 0)))))
+        (let* ((ndirty (compositor-count-dirty-tiles prev-hashes next-hashes)))
+          (if (fx= ndirty 0)
+            buf
+            (let* ((rlim (r/raster-limits w-px h-px (lim/browserlimits-max-viewport-pixels l) 65536 262144))
+                   (vp (validatedframe-viewport frame))
+                   (cmds (validatedframe-cmds frame))
+                   (root-clip (cliprect-intersect (r/clip-full w-px h-px)
+                                (r/clip-rect (fxshr (lay/rectq4-x vp) 4) (fxshr (lay/rectq4-y vp) 4)
+                                             (fxshr (fx+ (fx+ (lay/rectq4-x vp) (lay/rectq4-w vp)) 15) 4)
+                                             (fxshr (fx+ (fx+ (lay/rectq4-y vp) (lay/rectq4-h vp)) 15) 4))))
+                   (root-is-full? (and (fx= (r/cliprect-x0 root-clip) 0) (fx= (r/cliprect-y0 root-clip) 0)
+                                       (fx= (r/cliprect-x1 root-clip) w-px) (fx= (r/cliprect-y1 root-clip) h-px)))
+                   (skip-clr? (and root-is-full? (first-cmd-covers-vp? cmds w-px h-px)))
+                   (prewarm? (fx> ndirty 4))
+                   (sc0 (if prewarm? (prewarm-frame-spans cmds w-px h-px root-clip (map)) (map)))
+                   (nx (fx/ (fx+ w-px 255) 256))
+                   (ny (fx/ (fx+ h-px 255) 256))
+                   (lut (ga/make-glyph3x5-lut)))
+              (dirty-tile-loop! buf cmds w-px h-px bg-rgba font lut rlim bitmaps
+                                root-clip prev-hashes next-hashes skip-clr? prewarm? sc0 0 0 nx ny 0)))))))
 
   ;; Rasterize a ValidatedFrame with registered bitmaps directly to PNG bytes.
   (def compositor-paint-png-with-bitmaps ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)

@@ -1,0 +1,81 @@
+;;; lib/exp/browser/wasm_plugin.aln -- Capability-Gated Zero-Ambient-Authority In-Tab Wasm Sandbox
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+;;; Executes untrusted `.wasm` applets via `exp.wasm` strictly inside an isolated tab under:
+;;;   1. Explicit `CAP_WASM` (bit 11 / 2048) capability check (unconditionally denied when absent).
+;;;   2. ZERO host imports enforced before instantiation (`wasm-import-names` MUST be empty!).
+;;;   3. Bounded linear memory (<= 16 pages = 1 MiB), call depth (<= 32), value slots (<= 4096),
+;;;      and strict instruction fuel (<= `browserlimits-max-vm-fuel`).
+
+(module exp.browser.wasm_plugin
+  (export WasmPluginResult make-wasmpluginresult wasmpluginresult-p
+          wasmpluginresult-ok wasmpluginresult-val-i64 wasmpluginresult-fuel-used
+          wasmpluginresult-mem-bytes wasmpluginresult-exports
+          wasm-plugin-allowed? wasm-plugin-run-i32)
+
+  (import result :as res)
+  (import exp.wasm :as w)
+  (import exp.browser.limits :as lim)
+  (import exp.browser.net_cache :as nc)
+
+  ;; Result of a bounded zero-ambient-authority in-tab Wasm applet invocation.
+  (struct WasmPluginResult
+    (ok bool)
+    (val-i64 i64)
+    (fuel-used i64)
+    (mem-bytes i64)
+    (exports (list str)))
+
+  ;; True strictly when tab `cap-mask` carries `CAP-WASM` (2048).
+  (def wasm-plugin-allowed? ((cap-mask i64)) -> bool
+    (not (fx= (fxand cap-mask (nc/CAP-WASM)) 0)))
+
+  ;; Build strict WasmConfig bounded by BrowserLimits (max 16 pages = 1 MiB, depth 32, fuel <= max-vm-fuel).
+  (def- plugin-wasm-config ((lims lim/BrowserLimits)) -> w/WasmConfig
+    (let* ((l (lim/browser-clamp-limits lims))
+           (fuel (let ((f (lim/browserlimits-max-vm-fuel l))) (if (fx> f 500000) 500000 f))))
+      (w/wasmconfig-with-fuel
+        (w/wasmconfig-with-max-slots
+          (w/wasmconfig-with-max-depth
+            (w/wasmconfig-with-max-pages (w/wasm-mvp-config) 16)
+            32)
+          4096)
+        fuel)))
+
+  ;; Convert `(list i64)` args into `(list WasmVal)` of `WI32`.
+  (def- i64s-to-wi32 ((xs (list i64)) (acc (list w/WasmVal))) -> (list w/WasmVal)
+    (if (null xs) (reverse acc) (i64s-to-wi32 (cdr xs) (cons (w/wasm-i32 (car xs)) acc))))
+
+  ;; Decode, validate, enforce ZERO host imports, instantiate, and invoke exported function `fn-name`
+  ;; with `i32` arguments under strict `CAP_WASM` + `BrowserLimits` fuel & memory caps.
+  (def wasm-plugin-run-i32 ((cap-mask i64) (wasm-bytes str) (fn-name str) (args (list i64))
+                            (limits lim/BrowserLimits)) -> (res/Result WasmPluginResult str)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (cond
+        ((not (wasm-plugin-allowed? cap-mask))
+         (res/Err "ERR_CAP_WASM: tab lacks CAP_WASM capability"))
+        ((or (fx< (len wasm-bytes) 8) (fx> (len wasm-bytes) (lim/browserlimits-max-doc-bytes l)))
+         (res/Err "ERR_LIMIT: wasm module size invalid or exceeds max_doc_bytes"))
+        (t
+         (let ((cfg (plugin-wasm-config l)))
+           (match (w/wasm-decode-with cfg wasm-bytes)
+             ((res/Err e) (res/Err (cat "ERR_WASM_DECODE: " e)))
+             ((res/Ok m0)
+              (if (not (null (w/wasm-import-names m0)))
+                (res/Err "ERR_WASM_SANDBOX: untrusted in-tab Wasm modules may not request ambient host imports")
+                (match (w/wasm-validate m0)
+                  ((res/Err e) (res/Err (cat "ERR_WASM_VERIFY: " e)))
+                  ((res/Ok mc)
+                   (match (w/wasm-instantiate mc (map))
+                     ((res/Err e) (res/Err (cat "ERR_WASM_INIT: " e)))
+                     ((res/Ok inst)
+                      (let ((fuel0 (w/wasmconfig-fuel cfg))
+                            (exps (w/wasm-export-names mc)))
+                        (match (w/wasm-invoke-fuel inst fn-name (i64s-to-wi32 args nil) fuel0)
+                          ((res/Err e) (res/Err (cat "ERR_WASM_EXEC: " e)))
+                          ((res/Ok out)
+                           (let* ((vs (w/wasmoutcome-vals out))
+                                  (v0 (if (null vs) nil (w/wasm-val-i64 (car vs))))
+                                  (v (if (null v0) 0 v0))
+                                  (used (fx- fuel0 (w/wasmoutcome-fuel out)))
+                                  (mbs (w/wasm-memory-size (w/wasmoutcome-inst out))))
+                             (res/Ok (make-wasmpluginresult t v used mbs exps)))))))))))))))))))
