@@ -1,0 +1,2131 @@
+// [Alien pure view (ts) | 90 fns, 2 structs | 21 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+import * as net from "./acr_net";
+
+import * as tls from "./acr_tls";
+
+import * as acr_http_tls_buf from "./acr_http_tls_buf";
+
+export namespace acr_http_parse {
+  // export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-parse-headers, http-read-exact-body, http-read-chunked
+
+  /**
+   * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
+   * detail), and rest the bytes already buffered past them.
+   */
+  export type RdRes = [string, string, string];
+
+  /** Parsed request line #(tag method path query version); an 'err result carries its detail as method. */
+  export type ReqLine = [string, string, string, string, string];
+
+  /** Parsed status line #(tag version status reason); an 'err result carries its detail as version. */
+  export type StatusLine = [string, string, bigint, string];
+
+  /** Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host). */
+  export type HdrState = [readonly string[], boolean, boolean, boolean, boolean];
+
+  /** Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection). */
+  export type TlsHdrRes = { _tag: "TlsHdrOk"; conn: tls.Tlsconnection; block: string; rest: string } | { _tag: "TlsHdrErr"; conn: tls.Tlsconnection; tag: string; detail: string };
+  export function TlsHdrOk(conn: tls.Tlsconnection, block: string, rest: string): TlsHdrRes { return { _tag: "TlsHdrOk", conn, block, rest }; }
+  export function TlsHdrErr(conn: tls.Tlsconnection, tag: string, detail: string): TlsHdrRes { return { _tag: "TlsHdrErr", conn, tag, detail }; }
+
+  /** Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection). */
+  export type TlsBufRes = { tag: "TlsBufOk"; conn: tls.Tlsconnection; data: string; rest: string } | { tag: "TlsBufTooLarge"; conn: tls.Tlsconnection; detail: string } | { tag: "TlsBufErr"; conn: tls.Tlsconnection; detail: string };
+  export function TlsBufOk(conn: tls.Tlsconnection, data: string, rest: string): TlsBufRes { return { tag: "TlsBufOk", conn, data, rest }; }
+  export function TlsBufTooLarge(conn: tls.Tlsconnection, detail: string): TlsBufRes { return { tag: "TlsBufTooLarge", conn, detail }; }
+  export function TlsBufErr(conn: tls.Tlsconnection, detail: string): TlsBufRes { return { tag: "TlsBufErr", conn, detail }; }
+
+  /** Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF). */
+  // local
+  function owsByteP(b: bigint): boolean {
+    return (
+      al_bool((b === 32n)) ||
+      (al_bool((b === 9n)) || (al_bool((b === 13n)) || al_bool((b === 10n))))
+    );
+  }
+
+  /** Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n. */
+  // local
+  function findUpperLoop(s: string, i: bigint, n: bigint): bigint {
+    if ((i >= n)) {
+      return n;
+    } else if (al_truthy((() => {
+      const b = al_at(s, i);
+      return (al_bool((b >= 65n)) && al_bool((b <= 90n)));
+    })())) {
+      return i;
+    } else {
+      return findUpperLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+
+  /** Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices. */
+  // local
+  function lowerChunksLoop(s: string, i: bigint, n: bigint, acc: readonly string[]): string {
+    if ((i >= n)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      const u = findUpperLoop(s, i, n);
+      if ((u >= n)) {
+        return bytesConcat(reverse(((n > i) ? cons(al_sub(s, i, n), acc) : acc)));
+      } else {
+        const acc1 = ((u > i) ? cons(al_sub(s, i, u), acc) : acc);
+        const lb = bytesByte(al_wrap((al_at(s, u) + 32n)));
+        return lowerChunksLoop(s, al_wrap((u + 1n)), n, cons(lb, acc1));
+      }
+    }
+  }
+
+  /** Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase. */
+  // local
+  function asciiLower(s: string): string {
+    const n = al_len(s);
+    const u = findUpperLoop(s, 0n, n);
+    if ((u >= n)) {
+      return s;
+    } else {
+      return lowerChunksLoop(s, 0n, n, null);
+    }
+  }
+
+  /** Advances index i past leading HTTP optional whitespace. */
+  // local
+  function trimLeftIdx(s: string, i: bigint, n: bigint): bigint {
+    if (((i >= n) || (!(al_truthy(owsByteP(al_at(s, i))))))) {
+      return i;
+    } else {
+      return trimLeftIdx(s, al_wrap((i + 1n)), n);
+    }
+  }
+
+  /** Retreats index hi past trailing HTTP optional whitespace. */
+  // local
+  function trimRightIdx(s: string, lo: bigint, hi: bigint): bigint {
+    if (((hi <= lo) || (!(al_truthy(owsByteP(al_at(s, al_wrap((hi - 1n))))))))) {
+      return hi;
+    } else {
+      return trimRightIdx(s, lo, al_wrap((hi - 1n)));
+    }
+  }
+
+  /** Trims leading and trailing HTTP optional whitespace from s. */
+  // local
+  function trimOws(s: string): string {
+    const n = al_len(s);
+    const lo = trimLeftIdx(s, 0n, n);
+    const hi = trimRightIdx(s, lo, n);
+    if (((lo === 0n) && (hi === n))) {
+      return s;
+    } else {
+      return al_sub(s, lo, hi);
+    }
+  }
+
+  /**
+   * Parses non-empty ASCII decimal digits into a non-negative i64, or returns -1 on error.
+   * Rejects any value above the 61-bit fixnum maximum 1152921504606846975 instead of wrapping.
+   */
+  // local
+  function parseUintLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint {
+    if ((i >= n)) {
+      return acc;
+    } else {
+      const b = al_at(s, i);
+      if (((b < 48n) || (b > 57n))) {
+        return -1n;
+      } else {
+        const d = al_wrap((b - 48n));
+        if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+          return -1n;
+        } else {
+          return parseUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+        }
+      }
+    }
+  }
+
+  /** Parses a trimmed non-negative decimal integer string, returning -1 on invalid input. */
+  // local
+  function parseNonnegInt(raw: string): bigint {
+    const s = trimOws(raw);
+    const n = al_len(s);
+    if ((n === 0n)) {
+      return -1n;
+    } else {
+      return parseUintLoop(s, 0n, n, 0n);
+    }
+  }
+
+  /** Converts an ASCII hex digit byte to 0..15, or returns -1 if not a hex digit. */
+  // local
+  function hexDigitVal(b: bigint): bigint {
+    if (((b >= 48n) && (b <= 57n))) {
+      return al_wrap((b - 48n));
+    } else if (((b >= 97n) && (b <= 102n))) {
+      return al_wrap((b - 87n));
+    } else if (((b >= 65n) && (b <= 70n))) {
+      return al_wrap((b - 55n));
+    } else {
+      return -1n;
+    }
+  }
+
+  /** Returns t if byte b is a control byte other than HTAB (never valid in field values or chunk extensions). */
+  // local
+  function ctlByteP(b: bigint): boolean {
+    return ((al_bool((b < 32n)) && al_bool((!(b === 9n)))) || al_bool((b === 127n)));
+  }
+
+  /**
+   * Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+   * With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+   * adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+   */
+  // local
+  function visibleAsciiWordP(w: bigint): boolean {
+    const high = 2155905152n;
+    return (
+      al_bool(((w & high) === 0n)) &&
+      (
+        al_bool(((al_wrap(((w | high) - 538976288n)) & high) === high)) &&
+        al_bool(((al_wrap((w + 16843009n)) & high) === 0n))
+      )
+    );
+  }
+
+  /** Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). */
+  // local
+  function noCtlLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else if (((al_wrap((i + 4n)) <= n) && al_truthy(visibleAsciiWordP(bytesU32At(s, i))))) {
+      return noCtlLoop(s, al_wrap((i + 4n)), n);
+    } else if (al_truthy(ctlByteP(al_at(s, i)))) {
+      return null;
+    } else {
+      return noCtlLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+
+  /**
+   * Validates the text after chunk-size digits: end of line, or optional SP/HTAB then a ';' extension.
+   * Trailing whitespace without an extension and any junk byte are rejected (RFC 9112 7.1).
+   */
+  // local
+  function chunkExtOkP(s: string, i: bigint, n: bigint, sawWs: boolean): boolean {
+    if ((i >= n)) {
+      return al_bool((!al_truthy(sawWs)));
+    } else {
+      const b = al_at(s, i);
+      if (((b === 32n) || (b === 9n))) {
+        return chunkExtOkP(s, al_wrap((i + 1n)), n, true);
+      } else if ((b === 59n)) {
+        return noCtlLoop(s, al_wrap((i + 1n)), n);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /**
+   * Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
+   * above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+   */
+  // local
+  function parseHexLoop(s: string, i: bigint, n: bigint, acc: bigint, digits: bigint): bigint {
+    if ((i >= n)) {
+      if ((digits > 0n)) {
+        return acc;
+      } else {
+        return -1n;
+      }
+    } else {
+      const v = hexDigitVal(al_at(s, i));
+      if ((v >= 0n)) {
+        if ((acc > 72057594037927935n)) {
+          return -1n;
+        } else {
+          return parseHexLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 16n)) + v)), al_wrap((digits + 1n)));
+        }
+      } else if (((digits > 0n) && al_truthy(chunkExtOkP(s, i, n, null)))) {
+        return acc;
+      } else {
+        return -1n;
+      }
+    }
+  }
+
+  /** Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error. */
+  // local
+  function parseHexInt(s: string): bigint {
+    const n = al_len(s);
+    if ((n === 0n)) {
+      return -1n;
+    } else {
+      return parseHexLoop(s, 0n, n, 0n, 0n);
+    }
+  }
+
+  /** Encodes a single 0..15 nibble into its lowercase ASCII hex byte string. */
+  // local
+  function nibbleToHex(d: bigint): string {
+    return bytesByte(((d < 10n) ? al_wrap((48n + d)) : al_wrap((87n + d))));
+  }
+
+  /** Builds reversed lowercase hex digit chunks for positive integer n. */
+  // local
+  function intToHexLoop(n: bigint, acc: readonly string[]): string {
+    if ((n === 0n)) {
+      return bytesConcat(acc);
+    } else {
+      return intToHexLoop(al_div(n, 16n), cons(nibbleToHex(al_mod(n, 16n)), acc));
+    }
+  }
+
+  /** Formats a non-negative integer as a lowercase hexadecimal string. */
+  export function intToHex(n: bigint): string {
+    if ((n <= 0n)) {
+      return "0";
+    } else {
+      return intToHexLoop(n, null);
+    }
+  }
+
+  /** Returns t if string s begins with prefix. */
+  export function startsWithP(s: string, prefix: string): boolean {
+    const ns = al_len(s);
+    const np = al_len(prefix);
+    return ((np <= ns) ? stringEqAt(s, 0n, prefix) : null);
+  }
+
+  /** Returns the standard HTTP/1.1 reason phrase for status code. */
+  // local
+  function statusReason(code: bigint): string {
+    switch (code) {
+      case 200n:
+      {
+        return "OK";
+      }
+      case 201n:
+      {
+        return "Created";
+      }
+      case 202n:
+      {
+        return "Accepted";
+      }
+      case 204n:
+      {
+        return "No Content";
+      }
+      case 301n:
+      {
+        return "Moved Permanently";
+      }
+      case 302n:
+      {
+        return "Found";
+      }
+      case 304n:
+      {
+        return "Not Modified";
+      }
+      case 307n:
+      {
+        return "Temporary Redirect";
+      }
+      case 308n:
+      {
+        return "Permanent Redirect";
+      }
+      case 400n:
+      {
+        return "Bad Request";
+      }
+      case 401n:
+      {
+        return "Unauthorized";
+      }
+      case 403n:
+      {
+        return "Forbidden";
+      }
+      case 404n:
+      {
+        return "Not Found";
+      }
+      case 405n:
+      {
+        return "Method Not Allowed";
+      }
+      case 408n:
+      {
+        return "Request Timeout";
+      }
+      case 409n:
+      {
+        return "Conflict";
+      }
+      case 413n:
+      {
+        return "Content Too Large";
+      }
+      case 422n:
+      {
+        return "Unprocessable Content";
+      }
+      case 429n:
+      {
+        return "Too Many Requests";
+      }
+      case 431n:
+      {
+        return "Request Header Fields Too Large";
+      }
+      case 500n:
+      {
+        return "Internal Server Error";
+      }
+      case 501n:
+      {
+        return "Not Implemented";
+      }
+      case 502n:
+      {
+        return "Bad Gateway";
+      }
+      case 503n:
+      {
+        return "Service Unavailable";
+      }
+      case 504n:
+      {
+        return "Gateway Timeout";
+      }
+      default:
+      {
+        return "OK";
+      }
+    }
+  }
+
+  /** Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand. */
+  export function formatStatusLine(code: bigint): string {
+    switch (code) {
+      case 200n:
+      {
+        return "HTTP/1.1 200 OK\r\n";
+      }
+      case 201n:
+      {
+        return "HTTP/1.1 201 Created\r\n";
+      }
+      case 202n:
+      {
+        return "HTTP/1.1 202 Accepted\r\n";
+      }
+      case 204n:
+      {
+        return "HTTP/1.1 204 No Content\r\n";
+      }
+      case 301n:
+      {
+        return "HTTP/1.1 301 Moved Permanently\r\n";
+      }
+      case 302n:
+      {
+        return "HTTP/1.1 302 Found\r\n";
+      }
+      case 304n:
+      {
+        return "HTTP/1.1 304 Not Modified\r\n";
+      }
+      case 400n:
+      {
+        return "HTTP/1.1 400 Bad Request\r\n";
+      }
+      case 401n:
+      {
+        return "HTTP/1.1 401 Unauthorized\r\n";
+      }
+      case 403n:
+      {
+        return "HTTP/1.1 403 Forbidden\r\n";
+      }
+      case 404n:
+      {
+        return "HTTP/1.1 404 Not Found\r\n";
+      }
+      case 405n:
+      {
+        return "HTTP/1.1 405 Method Not Allowed\r\n";
+      }
+      case 413n:
+      {
+        return "HTTP/1.1 413 Content Too Large\r\n";
+      }
+      case 431n:
+      {
+        return "HTTP/1.1 431 Request Header Fields Too Large\r\n";
+      }
+      case 500n:
+      {
+        return "HTTP/1.1 500 Internal Server Error\r\n";
+      }
+      case 503n:
+      {
+        return "HTTP/1.1 503 Service Unavailable\r\n";
+      }
+      default:
+      {
+        return ("HTTP/1.1 " + al_str(code) + " " + statusReason(code) + "\r\n");
+      }
+    }
+  }
+
+  /** Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target. */
+  // local
+  function eqCiSliceLoop(raw: string, lo: bigint, target: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      const b0 = al_at(raw, al_wrap((lo + i)));
+      const b = (((b0 >= 65n) && (b0 <= 90n)) ? al_wrap((b0 + 32n)) : b0);
+      if ((b === al_at(target, i))) {
+        return eqCiSliceLoop(raw, lo, target, al_wrap((i + 1n)), n);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively. */
+  // local
+  function eqCiSliceP(raw: string, lo: bigint, hi: bigint, target: string): boolean {
+    const n = al_len(target);
+    return (
+      (al_wrap((hi - lo)) === n)
+        ? al_or(stringEqAt(raw, lo, target), () => eqCiSliceLoop(raw, lo, target, 0n, n))
+        : null
+    );
+  }
+
+  /** Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies. */
+  // local
+  function internHeaderName(raw: string, lo: bigint, hi: bigint): string {
+    const n = al_wrap((hi - lo));
+    if ((n === 4n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "host"))) {
+        return "host";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 6n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "accept"))) {
+        return "accept";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 10n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "connection"))) {
+        return "connection";
+      } else if (al_truthy(eqCiSliceP(raw, lo, hi, "user-agent"))) {
+        return "user-agent";
+      } else if (al_truthy(eqCiSliceP(raw, lo, hi, "set-cookie"))) {
+        return "set-cookie";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 12n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "content-type"))) {
+        return "content-type";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 14n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "content-length"))) {
+        return "content-length";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 15n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "accept-encoding"))) {
+        return "accept-encoding";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else if ((n === 17n)) {
+      if (al_truthy(eqCiSliceP(raw, lo, hi, "transfer-encoding"))) {
+        return "transfer-encoding";
+      } else {
+        return asciiLower(al_sub(raw, lo, hi));
+      }
+    } else {
+      return asciiLower(al_sub(raw, lo, hi));
+    }
+  }
+
+  /** Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent). */
+  // local
+  function tcharP(b: bigint): boolean {
+    return (
+      (al_bool((b >= 97n)) && al_bool((b <= 122n))) ||
+      (
+        (al_bool((b >= 65n)) && al_bool((b <= 90n))) ||
+        (
+          (al_bool((b >= 48n)) && al_bool((b <= 57n))) ||
+          (
+            al_bool((b === 45n)) ||
+            (
+              al_bool((b === 95n)) ||
+              (
+                al_bool((b === 46n)) ||
+                (
+                  al_bool((b === 33n)) ||
+                  (
+                    al_bool((b === 35n)) ||
+                    (
+                      al_bool((b === 36n)) ||
+                      (
+                        al_bool((b === 37n)) ||
+                        (
+                          al_bool((b === 38n)) ||
+                          (
+                            al_bool((b === 39n)) ||
+                            (
+                              al_bool((b === 42n)) ||
+                              (
+                                al_bool((b === 43n)) ||
+                                (
+                                  al_bool((b === 94n)) ||
+                                  (al_bool((b === 96n)) || (al_bool((b === 124n)) || al_bool((b === 126n))))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+
+  /** Returns t if every byte of s[i..n) is a tchar. */
+  // local
+  function tokenLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else if (al_truthy(tcharP(al_at(s, i)))) {
+      return tokenLoop(s, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+
+  /** Returns t if s[lo..hi) is a non-empty RFC 9110 token. */
+  // local
+  function tokenRangeP(s: string, lo: bigint, hi: bigint): boolean {
+    return ((lo < hi) ? tokenLoop(s, lo, hi) : null);
+  }
+
+  /** Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL). */
+  // local
+  function atomLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else if (al_truthy((() => {
+      const b = al_at(s, i);
+      return (al_bool((b <= 32n)) || al_bool((b === 127n)));
+    })())) {
+      return null;
+    } else {
+      return atomLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+
+  /** Returns t if s is non-empty and safe to place between spaces of an HTTP request line or in Host. */
+  export function wireAtomP(s: string): boolean {
+    return (stringp(s) ? ((al_len(s) > 0n) ? atomLoop(s, 0n, al_len(s)) : null) : null);
+  }
+
+  /** Returns t if every LF found in s at or after pos is directly preceded by CR. */
+  // local
+  function lfPairedLoop(s: string, pos: bigint): boolean {
+    const i = bytesFindByte(s, pos, 10n);
+    if ((i < 0n)) {
+      return true;
+    } else if (((i === 0n) || (!(al_at(s, al_wrap((i - 1n))) === 13n)))) {
+      return null;
+    } else {
+      return lfPairedLoop(s, al_wrap((i + 1n)));
+    }
+  }
+
+  /** Returns t if every CR found in s[pos..n) is directly followed by LF. */
+  // local
+  function crPairedLoop(s: string, pos: bigint, n: bigint): boolean {
+    const i = bytesFindByte(s, pos, 13n);
+    if ((i < 0n)) {
+      return true;
+    } else if (((al_wrap((i + 1n)) >= n) || (!(al_at(s, al_wrap((i + 1n))) === 10n)))) {
+      return null;
+    } else {
+      return crPairedLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+
+  /**
+   * Returns t if a request head has no NUL byte and no bare CR or bare LF, so every recipient that
+   * honors bare LF line ends or NUL truncation sees exactly the same field lines as this parser.
+   */
+  // local
+  function headFramingOkP(blk: string): boolean {
+    return (
+      (bytesFindByte(blk, 0n, 0n) < 0n)
+        ? (al_truthy(crPairedLoop(blk, 0n, al_len(blk))) ? lfPairedLoop(blk, 0n) : null)
+        : null
+    );
+  }
+
+  /** Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order. */
+  // local
+  function dupChunksLoop(revExtras: readonly string[], acc: readonly string[]): readonly string[] {
+    if ((revExtras === null)) {
+      return acc;
+    } else {
+      return dupChunksLoop(tail(revExtras), cons(", ", cons(head(revExtras), acc)));
+    }
+  }
+
+  /**
+   * Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
+   * a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
+   */
+  // local
+  function mergeDupsLoop<V>(acc0: ReadonlyMap<string, V>, dups: ReadonlyMap<string, readonly string[]>, keys: readonly string[]): ReadonlyMap<string, V> {
+    const acc = ((0n === 1n) ? sym("acc") : acc0);
+    if ((keys === null)) {
+      return acc;
+    } else {
+      const k = head(keys);
+      const nv = (
+        al_equal(k, "set-cookie")
+          ? cons(acc.get(k), reverse(dups.get(k)))
+          : bytesConcat(cons(acc.get(k), dupChunksLoop(dups.get(k), null)))
+      );
+      return mergeDupsLoop(mapPut(acc, k, nv), dups, tail(keys));
+    }
+  }
+
+  /**
+   * Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
+   * fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
+   * Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
+   * whitespace before the colon), a control byte in a value, or duplicate Host; lenient mode
+   * (client responses) skips lines without a colon and trims whitespace around names.
+   */
+  // local
+  function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>, dups: ReadonlyMap<string, readonly string[]>, ndups: bigint, strict: boolean): ReadonlyMap<string, string> | null {
+    if ((pos >= n)) {
+      if ((ndups === 0n)) {
+        return acc;
+      } else {
+        return mergeDupsLoop(acc, dups, mapKeys(dups));
+      }
+    } else {
+      const crlf = stringFind(raw, "\r\n", pos);
+      const eol = ((crlf >= 0n) ? crlf : n);
+      const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
+      if ((eol === pos)) {
+        return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
+      } else {
+        const colon = bytesFindByte(raw, pos, 58n);
+        if ((al_truthy(strict) &&
+          ((colon < 0n) ||
+            (colon >= eol) ||
+            (!(al_truthy(tokenRangeP(raw, pos, colon)))) ||
+            (!(al_truthy(noCtlLoop(raw, al_wrap((colon + 1n)), eol))))))) {
+          return null;
+        } else if (((colon < 0n) || (colon >= eol))) {
+          return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
+        } else {
+          const klo = (al_truthy(strict) ? pos : trimLeftIdx(raw, pos, colon));
+          const khi = (al_truthy(strict) ? colon : trimRightIdx(raw, klo, colon));
+          if ((khi <= klo)) {
+            return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
+          } else {
+            const k = internHeaderName(raw, klo, khi);
+            const vlo = trimLeftIdx(raw, al_wrap((colon + 1n)), eol);
+            const vhi = trimRightIdx(raw, vlo, eol);
+            const v = ((vlo < vhi) ? al_sub(raw, vlo, vhi) : "");
+            if (acc.has(k)) {
+              if ((al_truthy(strict) && al_equal(k, "host"))) {
+                return null;
+              } else {
+                return parseHeadersLoop(raw, nextPos, n, acc, mapPut(dups, k, cons(v, (dups.has(k) ? dups.get(k) : null))), al_wrap((ndups + 1n)), strict);
+              }
+            } else {
+              return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, ndups, strict);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Returns a canonical static method string when raw[lo..hi) matches a common HTTP method. */
+  // local
+  function internMethod(raw: string, lo: bigint, hi: bigint): string {
+    const n = al_wrap((hi - lo));
+    if (((n === 3n) && al_truthy(stringEqAt(raw, lo, "GET")))) {
+      return "GET";
+    } else if (((n === 4n) && al_truthy(stringEqAt(raw, lo, "POST")))) {
+      return "POST";
+    } else if (((n === 4n) && al_truthy(stringEqAt(raw, lo, "HEAD")))) {
+      return "HEAD";
+    } else if (((n === 3n) && al_truthy(stringEqAt(raw, lo, "PUT")))) {
+      return "PUT";
+    } else if (((n === 6n) && al_truthy(stringEqAt(raw, lo, "DELETE")))) {
+      return "DELETE";
+    } else {
+      return al_sub(raw, lo, hi);
+    }
+  }
+
+  /** Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0. */
+  // local
+  function internVersion(raw: string, lo: bigint, hi: bigint): string {
+    const n = al_wrap((hi - lo));
+    if (((n === 8n) && al_truthy(stringEqAt(raw, lo, "HTTP/1.1")))) {
+      return "HTTP/1.1";
+    } else if (((n === 8n) && al_truthy(stringEqAt(raw, lo, "HTTP/1.0")))) {
+      return "HTTP/1.0";
+    } else {
+      return al_sub(raw, lo, hi);
+    }
+  }
+
+  /** Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit. */
+  // local
+  function http1VersionRangeP(raw: string, lo: bigint, hi: bigint): boolean {
+    return (
+      (al_wrap((hi - lo)) === 8n)
+        ? (
+          al_truthy(stringEqAt(raw, lo, "HTTP/1."))
+            ? (() => {
+              const d = al_at(raw, al_wrap((lo + 7n)));
+              return (al_bool((d >= 48n)) && al_bool((d <= 57n)));
+            })()
+            : null
+        )
+        : null
+    );
+  }
+
+  /**
+   * Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
+   * Other methods still require a token, and all targets and versions receive the same checks.
+   */
+  // local
+  function parseRequestLineRange(raw: string, start: bigint, n: bigint): ReqLine {
+    const known = (al_truthy(stringEqAt(raw, start, "GET ")) ? "GET" : (al_truthy(stringEqAt(raw, start, "HEAD ")) ? "HEAD" : null));
+    const sp1 = ((known === null) ? bytesFindByte(raw, start, 32n) : al_wrap((start + al_len(known))));
+    if (((sp1 <= start) || (sp1 >= n))) {
+      return [sym("err"), "bad request line", "", "", ""];
+    } else {
+      const sp2 = bytesFindByte(raw, al_wrap((sp1 + 1n)), 32n);
+      if (((sp2 <= al_wrap((sp1 + 1n))) || (al_wrap((sp2 + 1n)) >= n))) {
+        return [sym("err"), "bad request line", "", "", ""];
+      } else {
+        const tlo = al_wrap((sp1 + 1n));
+        if ((!(((!(known === null)) || al_truthy(tokenRangeP(raw, start, sp1))) &&
+          al_truthy(atomLoop(raw, tlo, sp2)) &&
+          al_truthy(http1VersionRangeP(raw, al_wrap((sp2 + 1n)), n))))) {
+          return [sym("err"), "bad request line", "", "", ""];
+        } else {
+          const method = ((known === null) ? internMethod(raw, start, sp1) : known);
+          const qidx = bytesFindByte(raw, tlo, 63n);
+          const hasQ = (al_bool((qidx >= tlo)) && al_bool((qidx < sp2)));
+          const path = (al_truthy(hasQ) ? al_sub(raw, tlo, qidx) : al_sub(raw, tlo, sp2));
+          const query = (al_truthy(hasQ) ? al_sub(raw, al_wrap((qidx + 1n)), sp2) : "");
+          const version = internVersion(raw, al_wrap((sp2 + 1n)), n);
+          return [sym("ok"), method, path, query, version];
+        }
+      }
+    }
+  }
+
+  /** Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 ""). */
+  export function parseStatusLine(line: string): StatusLine {
+    const n = al_len(line);
+    const sp1 = bytesFindByte(line, 0n, 32n);
+    if ((sp1 <= 0n)) {
+      return [sym("err"), "bad status line", 0n, ""];
+    } else {
+      const version = al_sub(line, 0n, sp1);
+      const sp2 = bytesFindByte(line, al_wrap((sp1 + 1n)), 32n);
+      const codeStr = ((sp2 >= 0n) ? al_sub(line, al_wrap((sp1 + 1n)), sp2) : al_sub(line, al_wrap((sp1 + 1n)), n));
+      const reason = (((sp2 >= 0n) && (al_wrap((sp2 + 1n)) < n)) ? al_sub(line, al_wrap((sp2 + 1n)), n) : "");
+      const code = parseNonnegInt(codeStr);
+      if (((code < 100n) || (code > 999n))) {
+        return [sym("err"), "invalid status code", 0n, ""];
+      } else {
+        return [sym("ok"), version, code, reason];
+      }
+    }
+  }
+
+  /** Scans comma-separated HTTP header tokens in val[pos..n) for an exact case-insensitive match to target-lower. */
+  // local
+  function headerHasTokenCiLoop(val: string, pos: bigint, n: bigint, targetLower: string): boolean {
+    if ((pos >= n)) {
+      return null;
+    } else {
+      const comma = bytesFindByte(val, pos, 44n);
+      const segEnd = ((comma >= 0n) ? comma : n);
+      const lo = trimLeftIdx(val, pos, segEnd);
+      const hi = trimRightIdx(val, lo, segEnd);
+      if (al_truthy(eqCiSliceP(val, lo, hi, targetLower))) {
+        return true;
+      } else if ((comma < 0n)) {
+        return null;
+      } else {
+        return headerHasTokenCiLoop(val, al_wrap((comma + 1n)), n, targetLower);
+      }
+    }
+  }
+
+  /** Returns t if comma-separated HTTP header value val contains exact token target-lower (case-insensitive). */
+  // local
+  function headerHasTokenCiP(val: string, targetLower: string): boolean {
+    return headerHasTokenCiLoop(val, 0n, al_len(val), targetLower);
+  }
+
+  /** Determines whether an HTTP connection should be kept alive given version and lowercased headers. */
+  // local
+  function shouldKeepAliveP(version: string, headers: ReadonlyMap<string, string>): boolean {
+    const conn = (headers.has("connection") ? headers.get("connection") : "");
+    if ((al_len(conn) === 0n)) {
+      return al_bool((!(al_equal(version, "HTTP/1.0"))));
+    } else if ((al_equal(conn, "keep-alive") || al_equal(conn, "Keep-Alive"))) {
+      return true;
+    } else if ((al_equal(conn, "close") || al_equal(conn, "Close"))) {
+      return null;
+    } else if (al_truthy(headerHasTokenCiP(conn, "close"))) {
+      return null;
+    } else if (al_equal(version, "HTTP/1.0")) {
+      return headerHasTokenCiP(conn, "keep-alive");
+    } else {
+      return true;
+    }
+  }
+
+  /** Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately. */
+  // local
+  function hostNameByteP(b: bigint): boolean {
+    return (
+      (al_bool((b >= 65n)) && al_bool((b <= 90n))) ||
+      (
+        (al_bool((b >= 97n)) && al_bool((b <= 122n))) ||
+        (
+          (al_bool((b >= 48n)) && al_bool((b <= 57n))) ||
+          (
+            al_bool((b === 45n)) ||
+            (
+              al_bool((b === 46n)) ||
+              (
+                al_bool((b === 95n)) ||
+                (
+                  al_bool((b === 126n)) ||
+                  (
+                    al_bool((b === 33n)) ||
+                    (
+                      al_bool((b === 36n)) ||
+                      (
+                        al_bool((b === 38n)) ||
+                        (
+                          al_bool((b === 39n)) ||
+                          (
+                            al_bool((b === 40n)) ||
+                            (
+                              al_bool((b === 41n)) ||
+                              (
+                                al_bool((b === 42n)) ||
+                                (
+                                  al_bool((b === 43n)) ||
+                                  (al_bool((b === 44n)) || (al_bool((b === 59n)) || al_bool((b === 61n))))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+
+  /** Validates a URI registered name in place, including well-formed percent escapes. */
+  // local
+  function hostNameLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      const b = al_at(s, i);
+      if (al_truthy(hostNameByteP(b))) {
+        return hostNameLoop(s, al_wrap((i + 1n)), n);
+      } else if ((b === 37n)) {
+        return (
+          (al_wrap((i + 2n)) < n)
+            ? (
+              (hexDigitVal(al_at(s, al_wrap((i + 1n)))) >= 0n)
+                ? (
+                  (hexDigitVal(al_at(s, al_wrap((i + 2n)))) >= 0n)
+                    ? hostNameLoop(s, al_wrap((i + 3n)), n)
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Checks a URI port's decimal syntax without imposing a machine-integer limit on the grammar. */
+  // local
+  function hostPortLoop(s: string, i: bigint, n: bigint): boolean {
+    return (
+      (i >= n)
+        ? true
+        : (() => {
+          const b = al_at(s, i);
+          return ((b >= 48n) ? ((b <= 57n) ? hostPortLoop(s, al_wrap((i + 1n)), n) : null) : null);
+        })()
+    );
+  }
+
+  /** Checks the nonempty address suffix of an IPvFuture literal. */
+  // local
+  function hostFutureAddressLoop(s: string, i: bigint, end: bigint): boolean {
+    return (
+      (i >= end)
+        ? true
+        : (() => {
+          const b = al_at(s, i);
+          return (
+            al_truthy(al_or(hostNameByteP(b), () => al_bool((b === 58n))))
+              ? hostFutureAddressLoop(s, al_wrap((i + 1n)), end)
+              : null
+          );
+        })()
+    );
+  }
+
+  /** Checks the hex version before the separating dot in a bracketed IPvFuture literal. */
+  // local
+  function hostFutureVersionLoop(s: string, i: bigint, end: bigint): boolean {
+    return (
+      (i < end)
+        ? (() => {
+          const b = al_at(s, i);
+          if ((hexDigitVal(b) >= 0n)) {
+            return hostFutureVersionLoop(s, al_wrap((i + 1n)), end);
+          } else if ((b === 46n)) {
+            return (
+              (i > 2n)
+                ? ((al_wrap((i + 1n)) < end) ? hostFutureAddressLoop(s, al_wrap((i + 1n)), end) : null)
+                : null
+            );
+          } else {
+            return null;
+          }
+        })()
+        : null
+    );
+  }
+
+  /** Reuses TLS's IPv6 parser via exact IP identity matching rather than accepting malformed literals. */
+  // local
+  function hostIpLiteralP(s: string, end: bigint): boolean {
+    const first = al_at(s, 1n);
+    if (((first === 86n) || (first === 118n))) {
+      return hostFutureVersionLoop(s, 2n, end);
+    } else {
+      const literal = al_sub(s, 0n, al_wrap((end + 1n)));
+      return (
+        (bytesFindByte(literal, 1n, 58n) >= 0n)
+          ? tls.acrTlsHostnameMatch(literal, [literal], "", true)
+          : null
+      );
+    }
+  }
+
+  /** Detects an explicit target authority, for which an empty Host field is not valid. */
+  // local
+  function targetAuthorityP(method: string, path: string): boolean {
+    return (
+      al_equal(method, "CONNECT")
+        ? true
+        : (
+          (!(al_truthy(startsWithP(path, "/"))))
+            ? (() => {
+              const colon = bytesFindByte(path, 0n, 58n);
+              const first = al_wrap((colon + 3n));
+              return (
+                (colon > 0n)
+                  ? (
+                    al_truthy(stringEqAt(path, colon, "://"))
+                      ? (al_bool((first < al_len(path))) && al_bool((!(al_at(path, first) === 47n))))
+                      : null
+                  )
+                  : null
+              );
+            })()
+            : null
+        )
+    );
+  }
+
+  /**
+   * Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
+   * may carry an explicitly empty value. The header parser has already removed outer OWS.
+   */
+  // local
+  function requestHostOkP(version: string, method: string, path: string, headers: ReadonlyMap<string, string>): boolean {
+    const host = headers.get("host");
+    if ((host === null)) {
+      return al_equal(version, "HTTP/1.0");
+    } else {
+      const n = al_len(host);
+      if ((n === 0n)) {
+        return al_bool((!(al_truthy(targetAuthorityP(method, path)))));
+      } else if ((al_at(host, 0n) === 91n)) {
+        const end = bytesFindByte(host, 1n, 93n);
+        const after = al_wrap((end + 1n));
+        return (
+          (end > 1n)
+            ? (
+              al_truthy(hostIpLiteralP(host, end))
+                ? (
+                  (after === n)
+                    ? true
+                    : ((al_at(host, after) === 58n) ? hostPortLoop(host, al_wrap((after + 1n)), n) : null)
+                )
+                : null
+            )
+            : null
+        );
+      } else {
+        const colon = bytesFindByte(host, 0n, 58n);
+        const end = ((colon < 0n) ? n : colon);
+        return (
+          (end > 0n)
+            ? (
+              al_truthy(hostNameLoop(host, 0n, end))
+                ? ((end === n) ? true : hostPortLoop(host, al_wrap((end + 1n)), n))
+                : null
+            )
+            : null
+        );
+      }
+    }
+  }
+
+  /**
+   * Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
+   * to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+   */
+  // local
+  /** @caps !io */
+  function readHeaderRange(fd: bigint, buf: string, start: bigint, maxBytes: bigint, timeoutMs: bigint, scanFrom: bigint): [string, string, bigint, bigint] {
+    const blen = al_len(buf);
+    const pending = al_wrap((blen - start));
+    const idx = ((pending === 0n) ? -1n : stringFind(buf, "\r\n\r\n", scanFrom));
+    if ((idx >= 0n)) {
+      if ((al_wrap((idx - start)) > maxBytes)) {
+        return [sym("too-large"), "header too large", 0n, 0n];
+      } else {
+        return [sym("ok"), buf, idx, start];
+      }
+    } else if ((pending >= al_wrap((maxBytes + 4n)))) {
+      return [sym("too-large"), "header too large", 0n, 0n];
+    } else {
+      const rem = al_wrap((al_wrap((maxBytes + 4n)) - pending));
+      const want = ((rem < 4096n) ? rem : 4096n);
+      const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+      if ((chunk === null)) {
+        return [sym("timeout"), "header read timeout", 0n, 0n];
+      } else if ((al_len(chunk) === 0n)) {
+        if ((pending === 0n)) {
+          return [sym("eof"), "clean eof", 0n, 0n];
+        } else {
+          return [sym("eof-partial"), "unexpected eof in headers", 0n, 0n];
+        }
+      } else if ((pending === 0n)) {
+        return readHeaderRange(fd, chunk, 0n, maxBytes, timeoutMs, 0n);
+      } else {
+        const nextBuf = (((start === 0n) ? buf : al_sub(buf, start, blen)) + chunk);
+        const nextScan = ((pending > 3n) ? al_wrap((pending - 3n)) : 0n);
+        return readHeaderRange(fd, nextBuf, 0n, maxBytes, timeoutMs, nextScan);
+      }
+    }
+  }
+
+  /** Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible. */
+  // local
+  function afterHeader(buf: string, idx: bigint): string {
+    const start = al_wrap((idx + 4n));
+    const n = al_len(buf);
+    if ((start === n)) {
+      return "";
+    } else {
+      return al_sub(buf, start, n);
+    }
+  }
+
+  /** Materializes both parts for consumers that need an independent header string. */
+  /** @caps !io */
+  export function readHeaderBlock(fd: bigint, buf: string, maxBytes: bigint, timeoutMs: bigint, scanFrom: bigint): RdRes {
+    const hr = readHeaderRange(fd, buf, 0n, maxBytes, timeoutMs, scanFrom);
+    if (al_eq(al_at(hr, 0n), sym("ok"))) {
+      return [sym("ok"), al_sub((al_at(hr, 1n)), 0n, al_at(hr, 2n)), afterHeader(al_at(hr, 1n), al_at(hr, 2n))];
+    } else {
+      return [al_at(hr, 0n), al_at(hr, 1n), ""];
+    }
+  }
+
+  /** Reads remaining bytes into reversed chunk list until exactly want bytes are collected. */
+  // local
+  /** @caps !io */
+  function readExactLoop(fd: bigint, want: bigint, got: bigint, timeoutMs: bigint, chunks: readonly string[]): RdRes {
+    if ((got >= want)) {
+      return [sym("ok"), bytesConcat(reverse(chunks)), ""];
+    } else {
+      const rem = al_wrap((want - got));
+      const ask = ((rem < 16384n) ? rem : 16384n);
+      const chunk = net.acrTcpReadOpt(fd, ask, timeoutMs);
+      if (((chunk === null) || (al_len(chunk) === 0n))) {
+        return [sym("err"), "unexpected eof or timeout reading body", ""];
+      } else {
+        return readExactLoop(fd, want, al_wrap((got + al_len(chunk))), timeoutMs, cons(chunk, chunks));
+      }
+    }
+  }
+
+  /** Reads exactly want bytes starting from buf then fd, returning #('ok body rest-buf) or #('err detail ""). */
+  // local
+  /** @caps !io */
+  function readExactBody(fd: bigint, buf: string, want: bigint, timeoutMs: bigint): RdRes {
+    const blen = al_len(buf);
+    if ((want <= 0n)) {
+      return [sym("ok"), "", buf];
+    } else if ((blen >= want)) {
+      return [sym("ok"), al_sub(buf, 0n, want), al_sub(buf, want, blen)];
+    } else if ((blen === 0n)) {
+      return readExactLoop(fd, want, 0n, timeoutMs, null);
+    } else {
+      return readExactLoop(fd, want, blen, timeoutMs, [buf]);
+    }
+  }
+
+  /** Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail ""). */
+  // local
+  /** @caps !io */
+  function readLineCrlf(fd: bigint, buf: string, maxLine: bigint, timeoutMs: bigint, scanFrom: bigint): RdRes {
+    const idx = stringFind(buf, "\r\n", scanFrom);
+    if ((idx >= 0n)) {
+      if ((idx > maxLine)) {
+        return [sym("err"), "line too long", ""];
+      } else {
+        return [sym("ok"), al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf))];
+      }
+    } else {
+      const blen = al_len(buf);
+      if ((blen >= al_wrap((maxLine + 2n)))) {
+        return [sym("err"), "line too long", ""];
+      } else {
+        const rem = al_wrap((al_wrap((maxLine + 2n)) - blen));
+        const want = ((rem < 1024n) ? rem : 1024n);
+        const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+        if (((chunk === null) || (al_len(chunk) === 0n))) {
+          return [sym("err"), "unexpected eof or timeout reading line", ""];
+        } else {
+          const nextBuf = ((blen === 0n) ? chunk : (buf + chunk));
+          const nextScan = ((blen > 1n) ? al_wrap((blen - 1n)) : 0n);
+          return readLineCrlf(fd, nextBuf, maxLine, timeoutMs, nextScan);
+        }
+      }
+    }
+  }
+
+  /**
+   * Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
+   * Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
+   * cannot end at a different offset for a recipient that honors bare LF.
+   */
+  // local
+  /** @caps !io */
+  function consumeTrailers(fd: bigint, buf: string, timeoutMs: bigint, maxLines: bigint): RdRes {
+    if ((maxLines <= 0n)) {
+      return [sym("err"), "too many trailer lines", ""];
+    } else {
+      const lr = readLineCrlf(fd, buf, 8192n, timeoutMs, 0n);
+      if ((!(al_eq(al_at(lr, 0n), sym("ok"))))) {
+        return lr;
+      } else {
+        const line = al_at(lr, 1n);
+        const rest = al_at(lr, 2n);
+        if ((al_len(line) === 0n)) {
+          return [sym("ok"), "", rest];
+        } else if ((!(al_truthy(noCtlLoop(line, 0n, al_len(line)))))) {
+          return [sym("err"), "invalid trailer line", ""];
+        } else {
+          return consumeTrailers(fd, rest, timeoutMs, al_wrap((maxLines - 1n)));
+        }
+      }
+    }
+  }
+
+  /**
+   * Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+   * #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+   */
+  // local
+  /** @caps !io */
+  function readChunkedLoop(fd: bigint, buf: string, maxBody: bigint, timeoutMs: bigint, total: bigint, parts: readonly string[]): RdRes {
+    const lr = readLineCrlf(fd, buf, 1024n, timeoutMs, 0n);
+    if ((!(al_eq(al_at(lr, 0n), sym("ok"))))) {
+      return lr;
+    } else {
+      const szLine = al_at(lr, 1n);
+      const buf1 = al_at(lr, 2n);
+      const sz = parseHexInt(szLine);
+      if ((sz < 0n)) {
+        return [sym("err"), "invalid chunk size", ""];
+      } else if ((sz === 0n)) {
+        const tr = consumeTrailers(fd, buf1, timeoutMs, 64n);
+        if ((!(al_eq(al_at(tr, 0n), sym("ok"))))) {
+          return tr;
+        } else {
+          return [sym("ok"), bytesConcat(reverse(parts)), al_at(tr, 2n)];
+        }
+      } else if ((sz > al_wrap((1152921504606846975n - total)))) {
+        return [sym("err"), "chunk size overflow", ""];
+      } else if ((sz > al_wrap((maxBody - total)))) {
+        return [sym("body-too-large"), "chunked body too large", ""];
+      } else {
+        const br = readExactBody(fd, buf1, sz, timeoutMs);
+        if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
+          return br;
+        } else {
+          const chunkData = al_at(br, 1n);
+          const buf2 = al_at(br, 2n);
+          const cr = readExactBody(fd, buf2, 2n, timeoutMs);
+          if ((!(al_eq(al_at(cr, 0n), sym("ok"))))) {
+            return cr;
+          } else if ((!(al_equal(al_at(cr, 1n), "\r\n")))) {
+            return [sym("err"), "missing chunk CRLF", ""];
+          } else {
+            return readChunkedLoop(fd, al_at(cr, 2n), maxBody, timeoutMs, al_wrap((total + sz)), cons(chunkData, parts));
+          }
+        }
+      }
+    }
+  }
+
+  /** Reads all remaining bytes from fd until clean EOF, bounded by max-body. */
+  /** @caps !io */
+  export function readUntilEofLoop(fd: bigint, maxBody: bigint, timeoutMs: bigint, total: bigint, chunks: readonly string[]): RdRes {
+    if ((total >= maxBody)) {
+      return [sym("err"), "body too large", ""];
+    } else {
+      const rem = al_wrap((maxBody - total));
+      const ask = ((rem < 16384n) ? rem : 16384n);
+      const chunk = net.acrTcpReadOpt(fd, ask, timeoutMs);
+      if ((chunk === null)) {
+        return [sym("err"), "timeout reading body", ""];
+      } else if ((al_len(chunk) === 0n)) {
+        return [sym("ok"), bytesConcat(reverse(chunks)), ""];
+      } else {
+        return readUntilEofLoop(fd, maxBody, timeoutMs, al_wrap((total + al_len(chunk))), cons(chunk, chunks));
+      }
+    }
+  }
+
+  /** Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes. */
+  // local
+  function tlsHeaderSplit(conn: tls.Tlsconnection, buf: string, idx: bigint, maxBytes: bigint): TlsHdrRes {
+    if ((idx > maxBytes)) {
+      return TlsHdrErr(conn, sym("too-large"), "header too large");
+    } else {
+      const after = al_wrap((idx + 4n));
+      const blen = al_len(buf);
+      return TlsHdrOk(conn, al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
+    }
+  }
+
+  /** Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes. */
+  /** @caps !io */
+  export function tlsReadHeaderBlock(conn: tls.Tlsconnection, buf: string, maxBytes: bigint, timeoutMs: bigint, scanFrom: bigint): TlsHdrRes {
+    const blen = al_len(buf);
+    const idx = ((blen === 0n) ? -1n : stringFind(buf, "\r\n\r\n", scanFrom));
+    if ((idx >= 0n)) {
+      return tlsHeaderSplit(conn, buf, idx, maxBytes);
+    } else if ((blen >= al_wrap((maxBytes + 4n)))) {
+      return TlsHdrErr(conn, sym("too-large"), "header too large");
+    } else {
+      const g = tlsGatherDelim(
+        conn,
+        ((blen === 0n) ? null : [buf]),
+        blen,
+        tlsTail(buf, 3n),
+        "\r\n\r\n",
+        al_wrap((maxBytes + 4n)),
+        timeoutMs
+      );
+      const tag = al_at(g, 0n);
+      const c1 = al_at(g, 1n);
+      if (al_eq(tag, sym("ok"))) {
+        return tlsHeaderSplit(c1, al_at(g, 2n), al_at(g, 3n), maxBytes);
+      } else if (al_eq(tag, sym("cap"))) {
+        return TlsHdrErr(c1, sym("too-large"), "header too large");
+      } else if (al_eq(tag, sym("timeout"))) {
+        return TlsHdrErr(c1, sym("timeout"), "header read timeout");
+      } else if ((al_at(g, 3n) === 0n)) {
+        return TlsHdrErr(c1, sym("eof"), "clean eof");
+      } else {
+        return TlsHdrErr(c1, sym("eof-partial"), "unexpected eof in headers");
+      }
+    }
+  }
+
+  /** Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected. */
+  // local
+  /** @caps !io */
+  function tlsReadExactLoop(conn: tls.Tlsconnection, want: bigint, got: bigint, timeoutMs: bigint, chunks: readonly string[]): TlsBufRes {
+    if ((got >= want)) {
+      const joined = bytesConcat(reverse(chunks));
+      const jlen = al_len(joined);
+      return TlsBufOk(conn, al_sub(joined, 0n, want), ((jlen === want) ? "" : al_sub(joined, want, jlen)));
+    } else {
+      const rd = tlsReadChunk(conn, timeoutMs);
+      if ((rd === null)) {
+        return TlsBufErr(conn, "unexpected eof or timeout reading body");
+      } else if ((al_len(tail(rd)) === 0n)) {
+        return TlsBufErr(head(rd), "unexpected eof reading body");
+      } else {
+        return tlsReadExactLoop(head(rd), want, al_wrap((got + al_len(tail(rd)))), timeoutMs, cons(tail(rd), chunks));
+      }
+    }
+  }
+
+  /** Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes. */
+  /** @caps !io */
+  export function tlsReadExactBody(conn: tls.Tlsconnection, buf: string, want: bigint, timeoutMs: bigint): TlsBufRes {
+    const blen = al_len(buf);
+    if ((want <= 0n)) {
+      return TlsBufOk(conn, "", buf);
+    } else if ((blen >= want)) {
+      return TlsBufOk(conn, al_sub(buf, 0n, want), al_sub(buf, want, blen));
+    } else if ((blen === 0n)) {
+      return tlsReadExactLoop(conn, want, 0n, timeoutMs, null);
+    } else {
+      return tlsReadExactLoop(conn, want, blen, timeoutMs, [buf]);
+    }
+  }
+
+  /** Splits buf at the CRLF offset idx, refusing a line longer than max-line. */
+  // local
+  function tlsLineSplit(conn: tls.Tlsconnection, buf: string, idx: bigint, maxLine: bigint): TlsBufRes {
+    if ((idx > maxLine)) {
+      return TlsBufErr(conn, "line too long");
+    } else {
+      return TlsBufOk(conn, al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf)));
+    }
+  }
+
+  /** Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes. */
+  // local
+  /** @caps !io */
+  function tlsReadLineCrlf(conn: tls.Tlsconnection, buf: string, maxLine: bigint, timeoutMs: bigint, scanFrom: bigint): TlsBufRes {
+    const idx = stringFind(buf, "\r\n", scanFrom);
+    const blen = al_len(buf);
+    if ((idx >= 0n)) {
+      return tlsLineSplit(conn, buf, idx, maxLine);
+    } else if ((blen >= al_wrap((maxLine + 2n)))) {
+      return TlsBufErr(conn, "line too long");
+    } else {
+      const g = tlsGatherDelim(
+        conn,
+        ((blen === 0n) ? null : [buf]),
+        blen,
+        tlsTail(buf, 1n),
+        "\r\n",
+        al_wrap((maxLine + 2n)),
+        timeoutMs
+      );
+      const tag = al_at(g, 0n);
+      const c1 = al_at(g, 1n);
+      if (al_eq(tag, sym("ok"))) {
+        return tlsLineSplit(c1, al_at(g, 2n), al_at(g, 3n), maxLine);
+      } else if (al_eq(tag, sym("cap"))) {
+        return TlsBufErr(c1, "line too long");
+      } else if (al_eq(tag, sym("timeout"))) {
+        return TlsBufErr(c1, "unexpected eof or timeout reading line");
+      } else {
+        return TlsBufErr(c1, "unexpected eof reading line");
+      }
+    }
+  }
+
+  /** Consumes trailing chunked headers over TLS until an empty CRLF line. */
+  // local
+  /** @caps !io */
+  function tlsConsumeTrailers(conn: tls.Tlsconnection, buf: string, timeoutMs: bigint, maxLines: bigint): TlsBufRes {
+    if ((maxLines <= 0n)) {
+      return TlsBufErr(conn, "too many trailer lines");
+    } else {
+      const __xar_m = tlsReadLineCrlf(conn, buf, 8192n, timeoutMs, 0n);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufErr")) {
+        const c1 = __xar_m.conn;
+        const msg = __xar_m.detail;
+        return TlsBufErr(c1, msg);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufTooLarge")) {
+        const c1 = __xar_m.conn;
+        const msg = __xar_m.detail;
+        return TlsBufTooLarge(c1, msg);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufOk")) {
+        const c1 = __xar_m.conn;
+        const line = __xar_m.data;
+        const rest = __xar_m.rest;
+        if ((al_len(line) === 0n)) {
+          return TlsBufOk(c1, "", rest);
+        } else if ((!(al_truthy(noCtlLoop(line, 0n, al_len(line)))))) {
+          return TlsBufErr(c1, "invalid trailer line");
+        } else {
+          return tlsConsumeTrailers(c1, rest, timeoutMs, al_wrap((maxLines - 1n)));
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+   * Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+   */
+  /** @caps !io */
+  export function tlsReadChunkedLoop(conn: tls.Tlsconnection, buf: string, maxBody: bigint, timeoutMs: bigint, total: bigint, parts: readonly string[]): TlsBufRes {
+    const __xar_m = tlsReadLineCrlf(conn, buf, 1024n, timeoutMs, 0n);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufErr")) {
+      const c1 = __xar_m.conn;
+      const msg = __xar_m.detail;
+      return TlsBufErr(c1, msg);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufTooLarge")) {
+      const c1 = __xar_m.conn;
+      const msg = __xar_m.detail;
+      return TlsBufTooLarge(c1, msg);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsBufOk")) {
+      const c1 = __xar_m.conn;
+      const szLine = __xar_m.data;
+      const buf1 = __xar_m.rest;
+      const sz = parseHexInt(szLine);
+      if ((sz < 0n)) {
+        return TlsBufErr(c1, "invalid chunk size");
+      } else if ((sz === 0n)) {
+        const __xar_m_2 = tlsConsumeTrailers(c1, buf1, timeoutMs, 64n);
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufErr(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufTooLarge(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+          const c2 = __xar_m_2.conn;
+          const rest = __xar_m_2.rest;
+          return TlsBufOk(c2, bytesConcat(reverse(parts)), rest);
+        }
+        return null;
+      } else if ((sz > al_wrap((1152921504606846975n - total)))) {
+        return TlsBufErr(c1, "chunk size overflow");
+      } else if ((sz > al_wrap((maxBody - total)))) {
+        return TlsBufTooLarge(c1, "chunked body too large");
+      } else {
+        const __xar_m_2 = tlsReadExactBody(c1, buf1, sz, timeoutMs);
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufErr(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+          const c2 = __xar_m_2.conn;
+          const msg = __xar_m_2.detail;
+          return TlsBufTooLarge(c2, msg);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+          const c2 = __xar_m_2.conn;
+          const chunkData = __xar_m_2.data;
+          const buf2 = __xar_m_2.rest;
+          const __xar_m_3 = tlsReadExactBody(c2, buf2, 2n, timeoutMs);
+          if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "TlsBufErr")) {
+            const c3 = __xar_m_3.conn;
+            const msg = __xar_m_3.detail;
+            return TlsBufErr(c3, msg);
+          }
+          if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "TlsBufTooLarge")) {
+            const c3 = __xar_m_3.conn;
+            const msg = __xar_m_3.detail;
+            return TlsBufTooLarge(c3, msg);
+          }
+          if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "TlsBufOk")) {
+            const c3 = __xar_m_3.conn;
+            const crlf = __xar_m_3.data;
+            const buf3 = __xar_m_3.rest;
+            if ((!(al_equal(crlf, "\r\n")))) {
+              return TlsBufErr(c3, "missing chunk CRLF");
+            } else {
+              return tlsReadChunkedLoop(c3, buf3, maxBody, timeoutMs, al_wrap((total + sz)), cons(chunkData, parts));
+            }
+          }
+          return null;
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /** Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body. */
+  /** @caps !io */
+  export function tlsReadUntilEofLoop(conn: tls.Tlsconnection, maxBody: bigint, timeoutMs: bigint, total: bigint, chunks: readonly string[]): TlsBufRes {
+    if ((total >= maxBody)) {
+      return TlsBufTooLarge(conn, "body too large");
+    } else {
+      const rd = tlsReadChunk(conn, timeoutMs);
+      if ((rd === null)) {
+        return TlsBufErr(conn, "timeout reading body");
+      } else if ((al_len(tail(rd)) === 0n)) {
+        return TlsBufOk(head(rd), bytesConcat(reverse(chunks)), "");
+      } else {
+        const c1 = head(rd);
+        const d1 = tail(rd);
+        if ((al_wrap((total + al_len(d1))) > maxBody)) {
+          return TlsBufTooLarge(c1, "body too large");
+        } else {
+          return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, al_wrap((total + al_len(d1))), cons(d1, chunks));
+        }
+      }
+    }
+  }
+
+  /** Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection. */
+  // local
+  function stripCrlfLoop(s: string, i: bigint, n: bigint, acc: readonly string[]): string {
+    if ((i >= n)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      const c = al_at(s, i);
+      if (((c === 13n) || (c === 10n) || (c === 0n))) {
+        return stripCrlfLoop(s, al_wrap((i + 1n)), n, acc);
+      } else {
+        return stripCrlfLoop(s, al_wrap((i + 1n)), n, cons(bytesByte(c), acc));
+      }
+    }
+  }
+
+  /**
+   * Sanitize a header token or value string by removing any CR, LF, or NUL bytes (zero-copy when clean).
+   * bytes-find-byte takes (s start byte): each probe scans the whole string from index 0.
+   */
+  export function sanitizeHdrStr(s: string): string {
+    if (((bytesFindByte(s, 0n, 13n) < 0n) &&
+      (bytesFindByte(s, 0n, 10n) < 0n) &&
+      (bytesFindByte(s, 0n, 0n) < 0n))) {
+      return s;
+    } else {
+      return stripCrlfLoop(s, 0n, al_len(s), null);
+    }
+  }
+
+  /**
+   * Serializes one reversed "Name: cookie" line per element of cookies (none for an empty list), because a
+   * cookie's Expires attribute holds a comma and repeated Set-Cookie fields cannot be joined.
+   */
+  // local
+  function formatCookiesLoop<C>(ks: string, cookies0: C, acc: readonly string[]): readonly string[] {
+    const cookies = ((0n === 1n) ? sym("cs") : cookies0);
+    if (pairp(cookies)) {
+      return formatCookiesLoop(ks, tail(cookies), cons((ks + ": " + sanitizeHdrStr(al_str(head(cookies))) + "\r\n"), acc));
+    } else {
+      return acc;
+    }
+  }
+
+  /**
+   * Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+   * Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
+   */
+  export function formatHeadersTracked<K, U>(hdrs: ReadonlyMap<K, U>, keys: readonly K[], acc: readonly string[], hasCl: boolean, hasConn: boolean, hasTe: boolean, hasHost: boolean, dropCl: boolean, dropTe: boolean): HdrState {
+    if ((keys === null)) {
+      return [acc, hasCl, hasConn, hasTe, hasHost];
+    } else {
+      const k0 = head(keys);
+      const name = trimOws(al_str(k0));
+      const n = al_len(name);
+      const cl = ((n === 14n) ? eqCiSliceP(name, 0n, 14n, "content-length") : null);
+      const te = ((n === 17n) ? eqCiSliceP(name, 0n, 17n, "transfer-encoding") : null);
+      if (((al_truthy(cl) && (al_truthy(dropCl) || al_truthy(hasCl))) ||
+        (al_truthy(te) && al_truthy(dropTe)) ||
+        (!(al_truthy(tokenRangeP(name, 0n, n)))))) {
+        return formatHeadersTracked(hdrs, tail(keys), acc, hasCl, hasConn, hasTe, hasHost, dropCl, dropTe);
+      } else {
+        const v = ((0n === 1n) ? sym("v") : hdrs.get(k0));
+        const lines = (
+          ((n === 10n) &&
+            al_truthy(eqCiSliceP(name, 0n, 10n, "set-cookie")) &&
+            ((v === null) || pairp(v)))
+            ? formatCookiesLoop(name, v, acc)
+            : cons((name + ": " + sanitizeHdrStr(al_str(v)) + "\r\n"), acc)
+        );
+        return formatHeadersTracked(hdrs, tail(keys), lines, (al_truthy(hasCl) ? hasCl : cl), (al_truthy(hasConn) ? hasConn : ((n === 10n) ? eqCiSliceP(name, 0n, 10n, "connection") : null)), (al_truthy(hasTe) ? hasTe : te), (al_truthy(hasHost) ? hasHost : ((n === 4n) ? eqCiSliceP(name, 0n, 4n, "host") : null)), dropCl, dropTe);
+      }
+    }
+  }
+
+  /** Lowercases ASCII letters of s (exported ascii-lower). */
+  export function httpAsciiLower(s: string): string {
+    return asciiLower(s);
+  }
+
+  /** Trims HTTP optional whitespace from both ends of s (exported trim-ows). */
+  export function httpTrimOws(s: string): string {
+    return trimOws(s);
+  }
+
+  /** Parses an OWS-trimmed non-negative decimal integer, returning -1 on invalid input (exported parse-nonneg-int). */
+  export function httpParseNonnegInt(raw: string): bigint {
+    return parseNonnegInt(raw);
+  }
+
+  /** Case-insensitive ASCII equality of raw[lo..hi) and lowercase target (exported eq-ci-slice-p). */
+  export function httpEqCiSliceP(raw: string, lo: bigint, hi: bigint, target: string): boolean {
+    return eqCiSliceP(raw, lo, hi, target);
+  }
+
+  /** True when s[lo..hi) is a non-empty RFC 9110 token (exported token-range-p). */
+  export function httpTokenRangeP(s: string, lo: bigint, hi: bigint): boolean {
+    return tokenRangeP(s, lo, hi);
+  }
+
+  /** True when comma-separated header value val lists target-lower case-insensitively (exported header-has-token-ci-p). */
+  export function httpHeaderHasTokenCiP(val: string, targetLower: string): boolean {
+    return headerHasTokenCiP(val, targetLower);
+  }
+
+  /** Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p). */
+  export function httpShouldKeepAliveP(version: string, headers: ReadonlyMap<string, string>): boolean {
+    return shouldKeepAliveP(version, headers);
+  }
+
+  /** Parses the response header fields of raw[pos..n) in lenient (client) mode, returning nil when parsing fails. */
+  export function httpParseHeaders(raw: string, pos: bigint, n: bigint): ReadonlyMap<string, string> | null {
+    return parseHeadersLoop(raw, pos, n, new Map(), new Map(), 0n, null);
+  }
+
+  /** Reads exactly want body bytes starting from buf then fd (exported read-exact-body). */
+  /** @caps !io */
+  export function httpReadExactBody(fd: bigint, buf: string, want: bigint, timeoutMs: bigint): RdRes {
+    return readExactBody(fd, buf, want, timeoutMs);
+  }
+
+  /** Reads a chunked body of at most max-body bytes from buf then fd (exported read-chunked-loop from a fresh total). */
+  /** @caps !io */
+  export function httpReadChunked(fd: bigint, buf: string, maxBody: bigint, timeoutMs: bigint): RdRes {
+    return readChunkedLoop(fd, buf, maxBody, timeoutMs, 0n, null);
+  }
+
+  /**
+   * Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
+   * to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
+   */
+  // local
+  function hrec<U, V>(m: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
+    const e = ((0n === 1n) ? sym("hrec") : m);
+    return e;
+  }
+
+  /** Request result carries a cursor into the unread buffer and whether the complete head can be reused. */
+  export type TcpReq<V> = [string, string, ReadonlyMap<string, V> | null, string, bigint, boolean];
+
+  /** Reports a framing failure without retaining the rejected input. */
+  // local
+  function tcpReqError<V>(tag: string, detail: string): TcpReq<V> {
+    return [tag, detail, null, "", 0n, null];
+  }
+
+  /** Resolves framing before reading a request body. An empty field still counts as present. */
+  // local
+  /** @caps !io */
+  function readTcpRequestBody(fd: bigint, rest: string, te: string | null, cl: string | null, maxBody: bigint, timeoutMs: bigint): RdRes {
+    if (((!(te === null)) && (!(cl === null)))) {
+      return [sym("bad-request"), "conflicting transfer-encoding and content-length", ""];
+    } else if ((!(te === null))) {
+      if (al_equal(asciiLower(trimOws(te)), "chunked")) {
+        return readChunkedLoop(fd, rest, maxBody, timeoutMs, 0n, null);
+      } else {
+        return [sym("bad-request"), "unsupported transfer-encoding", ""];
+      }
+    } else if ((!(cl === null))) {
+      const size = parseNonnegInt(cl);
+      if ((size < 0n)) {
+        return [sym("bad-request"), "invalid content-length", ""];
+      } else if ((size > maxBody)) {
+        return [sym("body-too-large"), "body too large", ""];
+      } else {
+        return readExactBody(fd, rest, size, timeoutMs);
+      }
+    } else {
+      return [sym("ok"), "", rest];
+    }
+  }
+
+  /** Validates a delimited head and copies the unread suffix only for a framed body. */
+  // local
+  /** @caps !io */
+  function parseTcpRequest<V>(fd: bigint, raw: string, base: bigint, end: bigint, rdTmo: bigint, cfg: ReadonlyMap<string, bigint>): TcpReq<V> {
+    const rlineEnd = stringFind(raw, "\r\n", base);
+    const rl = parseRequestLineRange(raw, base, rlineEnd);
+    const headers = (
+      al_eq(al_at(rl, 0n), sym("ok"))
+        ? parseHeadersLoop(raw, al_wrap((rlineEnd + 2n)), end, new Map(), new Map(), 0n, true)
+        : null
+    );
+    if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
+      return tcpReqError(sym("bad-request"), al_at(rl, 1n));
+    } else if ((headers === null)) {
+      return tcpReqError(sym("bad-request"), "invalid header field");
+    } else if ((!(al_truthy(requestHostOkP(al_at(rl, 4n), al_at(rl, 1n), al_at(rl, 2n), headers))))) {
+      return tcpReqError(sym("bad-request"), "missing or invalid Host");
+    } else {
+      const method = al_at(rl, 1n);
+      const version = al_at(rl, 4n);
+      const te = headers.get("transfer-encoding");
+      const hasTe = al_bool((!(te === null)));
+      const ka = (
+        (al_truthy(hasTe) && al_equal(version, "HTTP/1.0"))
+          ? null
+          : shouldKeepAliveP(version, headers)
+      );
+      const cl = headers.get("content-length");
+      const framed = (al_truthy(hasTe) ? hasTe : al_bool((!(cl === null))));
+      const next = al_wrap((end + 4n));
+      const br = (
+        al_truthy(framed)
+          ? readTcpRequestBody(fd, afterHeader(raw, end), te, cl, cfg.get(sym(":max-body-bytes")), rdTmo)
+          : null
+      );
+      if (((!(br === null)) && (!(al_eq(al_at(br, 0n), sym("ok")))))) {
+        return tcpReqError((al_eq(al_at(br, 0n), sym("body-too-large")) ? sym("body-too-large") : sym("bad-request")), al_at(br, 1n));
+      } else {
+        return [
+          sym("ok"),
+          "",
+          hrec(new Map([
+            [sym(":method"), method],
+            [sym(":path"), al_at(rl, 2n)],
+            [sym(":query"), al_at(rl, 3n)],
+            [sym(":version"), version],
+            [sym(":headers"), headers],
+            [sym(":body"), ((br === null) ? "" : al_at(br, 1n))],
+            [sym(":fd"), fd],
+            [sym(":keep-alive"), ka],
+            [sym(":write-timeout-ms"), cfg.get(sym(":write-timeout-ms"))]
+          ])),
+          ((br === null) ? raw : al_at(br, 2n)),
+          ((br === null) ? next : 0n),
+          (
+            (!al_truthy(framed))
+              ? (
+                al_truthy(ka)
+                  ? (
+                    al_bool((base === 0n)) &&
+                    (
+                      al_bool((next <= 256n)) &&
+                      (
+                        al_bool((next === al_len(raw))) &&
+                        (al_equal(version, "HTTP/1.1") && (al_equal(method, "GET") || al_equal(method, "HEAD")))
+                      )
+                    )
+                  )
+                  : null
+              )
+              : null
+          )
+        ];
+      }
+    }
+  }
+
+  /** Delimits the current request and dispatches it to the strict parser without copying the head. */
+  /** @caps !io */
+  export function readHttpRequest<V>(fd: bigint, buf: string, start: bigint, cfg: ReadonlyMap<string, bigint>): TcpReq<V> {
+    const rdTmo = cfg.get(sym(":read-timeout-ms"));
+    const hr = readHeaderRange(fd, buf, start, cfg.get(sym(":max-header-bytes")), rdTmo, start);
+    if (al_eq(al_at(hr, 0n), sym("ok"))) {
+      return parseTcpRequest(fd, al_at(hr, 1n), al_at(hr, 3n), al_at(hr, 2n), rdTmo, cfg);
+    } else {
+      return tcpReqError(al_at(hr, 0n), al_at(hr, 1n));
+    }
+  }
+
+  /**
+   * Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
+   * or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
+   */
+  /** @caps !io */
+  export function tlsReadHttpRequest<V>(conn: tls.Tlsconnection, buf: string, cfg: ReadonlyMap<string, bigint>): [string, string, ReadonlyMap<string, V> | null, string, tls.Tlsconnection] {
+    const maxHdr = cfg.get(sym(":max-header-bytes"));
+    const maxBody = cfg.get(sym(":max-body-bytes"));
+    const rdTmo = cfg.get(sym(":read-timeout-ms"));
+    const wrTmo = cfg.get(sym(":write-timeout-ms"));
+    const __xar_m = tlsReadHeaderBlock(conn, buf, maxHdr, rdTmo, 0n);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrErr")) {
+      const c1 = __xar_m.conn;
+      const tag = __xar_m.tag;
+      const detail = __xar_m.detail;
+      return [tag, detail, null, "", c1];
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrOk")) {
+      const c1 = __xar_m.conn;
+      const hdrBlock = __xar_m.block;
+      const rest0 = __xar_m.rest;
+      const hblen = al_len(hdrBlock);
+      const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
+      const rlineEnd = ((firstCrlf >= 0n) ? firstCrlf : hblen);
+      const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
+      const rl = (
+        al_truthy(headFramingOkP(hdrBlock))
+          ? parseRequestLineRange(hdrBlock, 0n, rlineEnd)
+          : [sym("err"), "invalid header framing", "", "", ""]
+      );
+      const headers = (
+        al_eq(al_at(rl, 0n), sym("ok"))
+          ? parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, true)
+          : null
+      );
+      if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
+        return [sym("bad-request"), al_at(rl, 1n), null, "", c1];
+      } else if ((headers === null)) {
+        return [sym("bad-request"), "invalid header field", null, "", c1];
+      } else if ((!(al_truthy(requestHostOkP(al_at(rl, 4n), al_at(rl, 1n), al_at(rl, 2n), headers))))) {
+        return [sym("bad-request"), "missing or invalid Host", null, "", c1];
+      } else {
+        const method = al_at(rl, 1n);
+        const path = al_at(rl, 2n);
+        const query = al_at(rl, 3n);
+        const version = al_at(rl, 4n);
+        const hasTe = al_bool(headers.has("transfer-encoding"));
+        const ka = (
+          (al_truthy(hasTe) && al_equal(version, "HTTP/1.0"))
+            ? null
+            : shouldKeepAliveP(version, headers)
+        );
+        const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
+        const hasCl = al_bool(headers.has("content-length"));
+        if ((al_truthy(hasTe) && al_truthy(hasCl))) {
+          return [sym("bad-request"), "conflicting transfer-encoding and content-length", null, "", c1];
+        } else if (al_truthy(hasTe)) {
+          if ((!(al_equal(asciiLower(trimOws(te)), "chunked")))) {
+            return [sym("bad-request"), "unsupported transfer-encoding", null, "", c1];
+          } else {
+            const __xar_m_2 = tlsReadChunkedLoop(c1, rest0, maxBody, rdTmo, 0n, null);
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("body-too-large"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("bad-request"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+              const c2 = __xar_m_2.conn;
+              const body = __xar_m_2.data;
+              const rest1 = __xar_m_2.rest;
+              return [
+                sym("ok"),
+                "",
+                hrec(new Map([
+                  [sym(":method"), method],
+                  [sym(":path"), path],
+                  [sym(":query"), query],
+                  [sym(":version"), version],
+                  [sym(":headers"), headers],
+                  [sym(":body"), body],
+                  [sym(":fd"), -1n],
+                  [sym(":tls-conn"), c2],
+                  [sym(":keep-alive"), ka],
+                  [sym(":write-timeout-ms"), wrTmo]
+                ])),
+                rest1,
+                c2
+              ];
+            }
+            return null;
+          }
+        } else if (al_truthy(hasCl)) {
+          const cl = parseNonnegInt(headers.get("content-length"));
+          if ((cl < 0n)) {
+            return [sym("bad-request"), "invalid content-length", null, "", c1];
+          } else if ((cl > maxBody)) {
+            return [sym("body-too-large"), "body too large", null, "", c1];
+          } else {
+            const __xar_m_2 = tlsReadExactBody(c1, rest0, cl, rdTmo);
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufTooLarge")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("body-too-large"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufErr")) {
+              const c2 = __xar_m_2.conn;
+              const msg = __xar_m_2.detail;
+              return [sym("bad-request"), msg, null, "", c2];
+            }
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "TlsBufOk")) {
+              const c2 = __xar_m_2.conn;
+              const body = __xar_m_2.data;
+              const rest1 = __xar_m_2.rest;
+              return [
+                sym("ok"),
+                "",
+                hrec(new Map([
+                  [sym(":method"), method],
+                  [sym(":path"), path],
+                  [sym(":query"), query],
+                  [sym(":version"), version],
+                  [sym(":headers"), headers],
+                  [sym(":body"), body],
+                  [sym(":fd"), -1n],
+                  [sym(":tls-conn"), c2],
+                  [sym(":keep-alive"), ka],
+                  [sym(":write-timeout-ms"), wrTmo]
+                ])),
+                rest1,
+                c2
+              ];
+            }
+            return null;
+          }
+        } else {
+          return [
+            sym("ok"),
+            "",
+            hrec(new Map([
+              [sym(":method"), method],
+              [sym(":path"), path],
+              [sym(":query"), query],
+              [sym(":version"), version],
+              [sym(":headers"), headers],
+              [sym(":body"), ""],
+              [sym(":fd"), -1n],
+              [sym(":tls-conn"), c1],
+              [sym(":keep-alive"), ka],
+              [sym(":write-timeout-ms"), wrTmo]
+            ])),
+            rest0,
+            c1
+          ];
+        }
+      }
+    }
+    return null;
+  }
+
+}
+
