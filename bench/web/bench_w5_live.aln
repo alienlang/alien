@@ -6,11 +6,11 @@
 ;;; independently built expected JSON string and monotonic tx order. Each subscriber
 ;;; times its own verified delivery from the producer's monotonic start timestamp.
 ;;; The CdcBroker caps subscribers at 1024 per broker, and one broker actor fans out serially, so
-;;; subscribers are split evenly over max(ceil(n/1024), W) brokers, W being the scheduler worker
-;;; count (ALIEN_ACR_WORKERS, default 4): 4 brokers of 250 for 1000 and 5 of 1000 for 5000 at W=4.
-;;; Every subscriber is still its own actor with its own cdc-subscribe call. Disclosure: bench_w5_live.go still
-;;; splits at 1024 per broker (one broker for 1000), so W5-1000 topologies differ until the Go arm splits the
-;;; same way (W5-5000 uses 5 brokers in both). Like the Go arm, acks are bare
+;;; subscribers are split evenly over max(ceil(n/1024), min(n, W)) brokers, W being the scheduler worker
+;;; count (ALIEN_ACR_WORKERS, default 4; GOMAXPROCS in the Go arm), both clamped to 1..16: 4 brokers of 250
+;;; for 1000 and 5 of 1000 for 5000 at W=4. bench_w5_live.go uses the identical partition (per = ceil(n / k),
+;;; ceil(n / per) brokers, global sid = shard * per + local + 1), so both arms run the same topology.
+;;; Every subscriber is still its own actor with its own cdc-subscribe call. Like the Go arm, acks are bare
 ;;; integers, the digest input and timings are appended in place (presized buffers), and each
 ;;; subscriber churns a little scratch heap during setup so its first minor GC (old-generation
 ;;; creation) happens before timing; after its stream it stays subscribed and idle until exit.
@@ -194,13 +194,15 @@
         ((fx< nul 0) -1)
         (t (environ-find txt (fx+ nul 1) key))))))
 
-;; Scheduler worker count W from ALIEN_ACR_WORKERS in /proc/self/environ (clamped to 1..16), else 4.
+;; Scheduler worker count W from ALIEN_ACR_WORKERS in /proc/self/environ (strict digits, clamped to 1..16), else 4
+;; (absent, empty, zero, negative or malformed values all fall back to 4).
 (def- sched-workers () -> i64 (!io !fs-ro !try)
   (let* ((tr (xa-try (lambda () -> str (read-file "/proc/self/environ"))))
          (txt (if (eq (at tr 0) 'ok) (at tr 1) ""))
          (v (environ-find txt 0 "ALIEN_ACR_WORKERS="))
          (end (if (fx< v 0) -1 (bytes-find-byte txt v 0)))
-         (w (if (fx< v 0) -1 (parse-first-int txt v (if (fx< end 0) (len txt) end) 0 nil))))
+         (p (if (fx< v 0) nil (wt/parse-nonneg-i64-strict (sub txt v (if (fx< end 0) (len txt) end)))))
+         (w (if (null p) 0 p)))
     (cond ((fx< w 1) 4) ((fx> w 16) 16) (t w))))
 
 ;; Broker count: enough for the real broker's 1024-subscriber cap, and at least one per scheduler worker so the
