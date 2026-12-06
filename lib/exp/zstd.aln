@@ -22,7 +22,7 @@
              (a (bytes-u32-at s p)) (c (bytes-u32-at s (fx+ p 4))) (d (bytes-u32-at s (fx+ p 8))))
         (if (or (fx= id 0) (fx= a 0) (fx= c 0) (fx= d 0) (fx> a n) (fx> c n) (fx> d n))
           (res/Err "zstd: invalid dictionary ID or repeat offset")
-          (res/Ok (make-dictionary id (sub s start (len s)) (seq/make-entropy tree (seq/prepare-table ll 0) of (seq/prepare-table ml 2) a c d)))))))
+          (res/Ok (make-dictionary id (sub s start (len s)) (seq/make-entropy tree ll of ml a c d)))))))
 
   ;; Parses entropy tables in formatted dictionary wire order (Huffman, OF, ML, LL).
   (def- formatted-dictionary ((s str)) -> (res/Result Dictionary str)
@@ -31,9 +31,9 @@
         (if (fx< p 0) (res/Err "zstd: invalid dictionary Huffman tree")
           (bind ((of f/Fse) (q i64)) (f/read-fse s p end 32 8)
             (if (fx< q 0) (res/Err "zstd: invalid dictionary offset table")
-              (bind ((ml f/Fse) (r i64)) (f/read-fse s q end 53 9)
+              (bind ((ml f/Fse) (r i64)) (f/read-coded-fse s q end 53 9 2)
                 (if (fx< r 0) (res/Err "zstd: invalid dictionary match-length table")
-                  (bind ((ll f/Fse) (start i64)) (f/read-fse s r end 36 9)
+                  (bind ((ll f/Fse) (start i64)) (f/read-coded-fse s r end 36 9 0)
                     (if (fx< start 0) (res/Err "zstd: invalid dictionary literal-length table")
                       (dictionary-tail s start tree of ml ll)))))))))))
 
