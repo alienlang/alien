@@ -1220,6 +1220,8 @@
                               (xal-xif-typ-list-p (nth 3 f))
                               (xal-xif-str-list-p (nth 4 f))
                               (xal-xif-str-list-p (nth 5 f))))
+                        ((xal-t15-member-p h (list "__xa_trait_meta2" "__xa_impl_meta2" "__xa_xif_feat"))
+                         (xal-xif-valid-meta2-p h m f))
                         (t nil))))))))))
 
 ;; Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params).
@@ -2041,7 +2043,13 @@
 ;; Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
 ;; name, or a (trait, type) impl pair, which two units must never both provide.
 (def xal-xif-meta-dup-key ((m str))
-  (if (string-eq-at m 0 "(__xa_impl_meta")
+  (if (xal-t15-member-p (xal-t15-meta-head m) (list "__xa_impl_meta2" "__xa_xif_feat"))
+    nil
+    (xal-xif-meta-dup-key-1 m)))
+
+;; Duplicate key of a Wave-T11 record (`xal-xif-meta-dup-key`; a meta2 impl is covered by the overlap pass).
+(def xal-xif-meta-dup-key-1 ((m str))
+  (if (equal (xal-t15-meta-head m) "__xa_impl_meta")
     (let ((r (try-parse-lisp m)))
       (if (not (eq (at r 0) 'ok))
         nil
@@ -2089,12 +2097,14 @@
   (if (null ms)
     acc
     (let* ((m (car ms))
-           (r (if (string-eq-at m 0 "(__xa_trait_meta") (try-parse-lisp m) nil))
+           (h (xal-t15-meta-head m))
+           (r (if (xal-t15-member-p h (list "__xa_trait_meta" "__xa_trait_meta2")) (try-parse-lisp m) nil))
            (f (if (and (not (null r)) (eq (at r 0) 'ok) (pairp (at r 1))) (car (at r 1)) nil)))
       (xal-xif-trait-methods-of (cdr ms)
-        (if (and (pairp f) (fx= (xal-list-len f) 5) (stringp (nth 1 f)))
-          (xal-xif-trait-meth-names (nth 4 f) (nth 1 f) acc)
-          acc)))))
+        (cond
+          ((equal h "__xa_trait_meta2") (xal-t15-trait2-members f acc))
+          ((and (pairp f) (fx= (xal-list-len f) 5) (stringp (nth 1 f))) (xal-xif-trait-meth-names (nth 4 f) (nth 1 f) acc))
+          (t acc))))))
 
 ;; Pairs each method name of one trait record's method list with the trait name.
 (def xal-xif-trait-meth-names (ms (tname str) (acc (list any))) -> (list any)
@@ -2367,7 +2377,7 @@
 ;; Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 (def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen xal-IntMap))
   (if (fx>= i n)
-    nil
+    (xal-t15-overlap-check 0 n imap paths nil)
     (let ((r (xal-xif-dup-metas (at (get imap i) 1) i paths seen)))
       (if (car r)
         (car r)
