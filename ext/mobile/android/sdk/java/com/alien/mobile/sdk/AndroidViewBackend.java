@@ -687,7 +687,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return "chrome:nav".equals(role)
             || "chrome:tabbar".equals(role)
             || "chrome:tab_active".equals(role)
-            || "chrome:glass_pill".equals(role);
+            || "chrome:glass_pill".equals(role)
+            || "chrome:chip".equals(role)
+            || "chrome:chip_active".equals(role)
+            || "chrome:action_btn".equals(role)
+            || "chrome:fab".equals(role);
     }
 
     private void syncSystemBarsForTheme(boolean dark) {
@@ -720,27 +724,76 @@ public final class AndroidViewBackend implements AlienViewBackend {
         View v = rec.view;
         if ("chrome:root".equals(role)) {
             if (rec.hasBgColor) {
-                syncSystemBarsForTheme(argbIsDark(rec.bgColor));
+                boolean dark = argbIsDark(rec.bgColor);
+                syncSystemBarsForTheme(dark);
+                /* Native Material 3 Surface canvas (#FEF7FF light / #141218 dark). */
+                rec.bgColor = dark ? 0xFF141218 : 0xFFFEF7FF;
+                applyBackground(rec);
             }
         } else if ("chrome:nav".equals(role)) {
+            /* Material 3 TopAppBar tonal surface */
             rec.hasBgColor = true;
-            rec.bgColor = isDarkSurface ? 0xFF1D1B20 : 0xFFF3EDF7;
+            rec.bgColor = isDarkSurface ? 0xFF141218 : 0xFFFEF7FF;
             applyBackground(rec);
-            v.setElevation(2f * density);
+            v.setElevation(0f);
         } else if ("chrome:tabbar".equals(role)) {
+            /* Material 3 NavigationBar SurfaceContainer */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF211F26 : 0xFFF3EDF7;
             applyBackground(rec);
-            v.setElevation(4f * density);
+            v.setElevation(3f * density);
         } else if ("chrome:tab_active".equals(role)) {
-            /* Material 3 Active Indicator Stadium Pill */
+            /* Material 3 Active Indicator Stadium Pill (64x32dp lavender container) */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF4A4458 : 0xFFE8DEF8;
             rec.hasRadius = true;
             rec.radiusPx = 16f * density;
             applyBackground(rec);
+        } else if ("chrome:chip".equals(role)) {
+            /* Material 3 Outlined FilterChip (8dp M3 corners, 1dp outline) */
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF141218 : 0xFFFEF7FF;
+            rec.hasRadius = true;
+            rec.radiusPx = 8f * density;
+            rec.hasBorderWidth = true;
+            rec.borderWidthPx = Math.max(1, (int) Math.round(1.0 * density));
+            rec.hasBorderColor = true;
+            rec.borderColor = isDarkSurface ? 0xFF938F99 : 0xFF79747E;
+            applyBackground(rec);
+        } else if ("chrome:chip_active".equals(role)) {
+            /* Material 3 Selected FilterChip (Secondary Container tonal fill, 8dp corners) */
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF4A4458 : 0xFFE8DEF8;
+            rec.hasRadius = true;
+            rec.radiusPx = 8f * density;
+            rec.hasBorderWidth = false;
+            rec.borderWidthPx = 0;
+            applyBackground(rec);
+        } else if ("chrome:action_btn".equals(role)) {
+            /* Material 3 Tonal IconButton */
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF332D41 : 0xFFE8DEF8;
+            applyBackground(rec);
+        } else if ("chrome:fab".equals(role)) {
+            /* Material 3 Primary Container Floating Action Button (16dp squircle) */
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF4F378B : 0xFFEADDFF;
+            rec.hasRadius = true;
+            rec.radiusPx = 16f * density;
+            applyBackground(rec);
+            v.setElevation(6f * density);
         } else if ("chrome:card".equals(role)) {
-            v.setElevation(2f * density);
+            /* Material 3 Elevated / Outlined Card (SurfaceContainerLow + 16dp corners) */
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF211F26 : 0xFFF7F2FA;
+            rec.hasRadius = true;
+            rec.radiusPx = 16f * density;
+            rec.hasBorderWidth = true;
+            rec.borderWidthPx = Math.max(1, (int) Math.round(0.75 * density));
+            rec.hasBorderColor = true;
+            rec.borderColor = isDarkSurface ? 0xFF49454F : 0xFFCAC4D0;
+            applyBackground(rec);
+            v.setElevation(1.5f * density);
             applyRoundedClip(rec);
         } else if ("chrome:glass_pill".equals(role)) {
             rec.hasBgColor = true;
