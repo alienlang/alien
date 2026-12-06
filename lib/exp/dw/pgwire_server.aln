@@ -29,6 +29,12 @@
     (PgConnDone (wpid pid))
     (PgWorkerStop))
 
+  ;; Tagged replies to the actor that started or stopped the server; it receives them selectively, so messages of
+  ;; its own that arrive meanwhile stay in its mailbox.
+  (data PgReply
+    (PgBooted (tag i64) (port i64))
+    (PgStopped (tag i64)))
+
   ;; Bound portal state storing either a command tag, empty query, or remaining rows to stream.
   (data PgPortal
     (PortalEmpty)
@@ -357,7 +363,7 @@
           ((PgStop tag reply)
            (let* ((_c (net/acr-tcp-close lfd))
                   (_sw (stop-workers-lp workers)))
-             (send reply (cons tag 'stopped))
+             (send reply (PgStopped tag))
              (cons t workers)))
           ((PgConnDone wp) (poll-ctrl-lp lfd (remove-pid workers wp nil)))
           (_ (poll-ctrl-lp lfd workers)))
@@ -394,24 +400,19 @@
   (def- pg-server-boot ((sc PgSrvCfg)) -> i64 (!io !net !actors !try)
     (let ((fp (net/acr-tcp-listen-opt (pgsrvcfg-port sc))))
       (if (or (null fp) (fx< (car fp) 0))
-        (progn (send (pgsrvcfg-coord sc) (cons (pgsrvcfg-tag sc) -1)) 1)
+        (progn (send (pgsrvcfg-coord sc) (PgBooted (pgsrvcfg-tag sc) -1)) 1)
         (progn
-          (send (pgsrvcfg-coord sc) (cons (pgsrvcfg-tag sc) (cdr fp)))
+          (send (pgsrvcfg-coord sc) (PgBooted (pgsrvcfg-tag sc) (cdr fp)))
           (pg-accept-loop (car fp) (pgsrvcfg-cfg sc) (pgsrvcfg-tables sc) nil)))))
 
-  ;; Wait for server boot reply matching unique `tag`, ignoring unrelated mailbox messages.
+  ;; Wait for the boot reply carrying unique `tag`; the caller's other messages are left in its mailbox.
   (def- recv-pg-boot ((tag i64) (deadline-ns i64)) -> (res/Result i64 s/DwErr) (!io !actors)
     (let ((rem (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
       (if (fx<= rem 0)
         (res/Err (s/DwErrTimeout "pgwire server failed to bind loopback port"))
-        (let ((m (recv-timeout rem)))
-          (if (and (pairp m) (eq (car m) 'ok))
-            (let ((pl (cdr m)))
-              (if (and (pairp pl) (fx= (car pl) tag))
-                (let ((p (int (cdr pl))))
-                  (if (fx> p 0) (res/Ok p) (res/Err (s/DwErrIo "pgwire tcp-listen failed"))))
-                (recv-pg-boot tag deadline-ns)))
-            (recv-pg-boot tag deadline-ns))))))
+        (recv-match
+          ((PgBooted tg p) :when (fx= tg tag) (if (fx> p 0) (res/Ok p) (res/Err (s/DwErrIo "pgwire tcp-listen failed"))))
+          ((:after rem) (res/Err (s/DwErrTimeout "pgwire server failed to bind loopback port")))))))
 
   ;; Start a loopback-only (127.0.0.1) PostgreSQL v3.0 TCP server on `port` (`0` = ephemeral OS port).
   (def dw-pg-server-start ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (port i64))
@@ -425,18 +426,10 @@
           ((res/Err e) (res/Err e))
           ((res/Ok bound-port) (res/Ok (make-dwpgserver p bound-port)))))))
 
-  ;; Wait for tagged stop acknowledgement within deadline.
+  ;; Wait for the tagged stop acknowledgement within the deadline, leaving the caller's other messages queued.
   (def- recv-pg-stop ((tag i64) (deadline-ns i64)) -> bool (!io !actors)
     (let ((rem (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
-      (if (fx<= rem 0)
-        nil
-        (let ((m (recv-timeout rem)))
-          (if (and (pairp m) (eq (car m) 'ok))
-            (let ((pl (cdr m)))
-              (if (and (pairp pl) (fx= (car pl) tag) (eq (cdr pl) 'stopped))
-                t
-                (recv-pg-stop tag deadline-ns)))
-            (recv-pg-stop tag deadline-ns))))))
+      (and (fx> rem 0) (recv-match ((PgStopped tg) :when (fx= tg tag) t) ((:after rem) nil)))))
 
   ;; Stop the PostgreSQL v3.0 wire server cleanly (even while client connections are open!).
   (def dw-pg-server-stop ((srv DwPgServer)) -> bool (!io !actors)

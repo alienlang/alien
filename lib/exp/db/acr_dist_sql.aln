@@ -35,8 +35,9 @@
   ;; One published range: the shard actor with stable id owning primary keys in [lo, hi).
   (struct Route (id i64) (lo i64) (hi i64) (pid (pid ShardMsg)))
 
-  ;; Table metadata every shard holds identically: primary-key column, column names and storage types.
-  (struct TInfo (pk str) (cols (list str)) (types (list sym)))
+  ;; Table metadata every shard holds identically: lowercased primary-key column, declared and lowercased column names
+  ;; and storage types (the shard engine resolves table and column names case-insensitively).
+  (struct TInfo (pk str) (cols (list str)) (lcols (list str)) (types (list sym)))
 
   ;; Routing snapshot cached by sessions; epoch increases at every split cutover.
   (struct Topo (epoch i64) (routes (list Route)) (schema (map str TInfo)) (mirror bool))
@@ -81,12 +82,13 @@
   (data DMsg
     (DRes (ref i64) (out (list sqlc/SqlCompatResult)))
     (DErr (ref i64) (msg str))
-    (DVote (ref i64) (id i64) (yes bool) (changes i64) (msg str))
+    (DVote (ref i64) (id i64) (yes bool) (changes i64) (msg str) (out (list sqlc/SqlCompatResult)))
     (DAck (ref i64) (id i64))
     (DTopo (ref i64) (topo Topo))
     (DSchema (ref i64) (ver i64) (schema (map str TInfo)))
     (DStat (ref i64) (id i64) (hits i64))
-    (DTxn (ref i64) (r (res/Result i64 str))))
+    (DTxn (ref i64) (r (res/Result i64 str)))
+    (DCommit (ref i64) (r (res/Result (pair i64 (list sqlc/SqlCompatResult)) str))))
 
   ;; Router protocol: topology reads, sequenced scatter/decide/DDL fan-out and split control.
   (data RouterMsg
@@ -126,6 +128,10 @@
 
   ;; Error text every shard returns when a request was routed with a stale topology.
   (def- wrong-epoch () -> str "WrongEpoch")
+
+  ;; Ownership-fence error of a current-epoch request whose statement writes a key the shard does not own (an UPSERT
+  ;; moving the partition key): re-routing can never help, so it must not be retried as WrongEpoch.
+  (def- foreign-write () -> str "unsupported distributed write: a row cannot move to a partition key owned by another shard")
 
   ;; ===== 2. SQL token analysis (pure) =====
 
@@ -272,17 +278,17 @@
 
   ;; ===== 4. Write planning: INSERT / UPDATE / DELETE to routable units (pure) =====
 
-  ;; Table metadata from the cached schema.
-  (def- tinfo ((topo Topo) (name str)) -> (? TInfo) (get-or (topo-schema topo) name nil))
+  ;; Table metadata from the cached schema (keys are lowercased, so "Mixed", mixed and MIXED name one table).
+  (def- tinfo ((topo Topo) (name str)) -> (? TInfo) (get-or (topo-schema topo) (string-downcase name) nil))
 
   ;; Position of name in xs, or -1.
   (def- index-of ((xs (list str)) (name str) (i i64)) -> i64
     (cond ((null xs) -1) ((equal (car xs) name) i) (t (index-of (cdr xs) name (fx+ i 1)))))
 
-  ;; Column names listed in an INSERT column list [a, b).
+  ;; Lowercased column names listed in an INSERT column list [a, b).
   (def- ident-list ((ts (vec se/WTok)) (a i64) (b i64) (acc (list str))) -> (list str)
     (cond ((fx>= a b) (reverse acc))
-          ((or (fx= (tk ts a) 1) (fx= (tk ts a) 2)) (ident-list ts (fx+ a 1) b (cons (tt ts a) acc)))
+          ((or (fx= (tk ts a) 1) (fx= (tk ts a) 2)) (ident-list ts (fx+ a 1) b (cons (string-downcase (tt ts a)) acc)))
           (t (ident-list ts (fx+ a 1) b acc))))
 
   ;; Split every VALUES tuple into a unit keyed by its partition-key literal.
@@ -311,7 +317,7 @@
       (cond
         ((null ti) (res/Err (cat "relation \"" table "\" does not exist")))
         ((or (fx< cend 0) (not (kw ts vpos "values"))) (res/Err "distributed INSERT requires VALUES"))
-        (t (let* ((cols (if has-cols (ident-list ts 4 cend nil) (tinfo-cols ti)))
+        (t (let* ((cols (if has-cols (ident-list ts 4 cend nil) (tinfo-lcols ti)))
                   (pos (index-of cols (tinfo-pk ti) 0)))
              (if (fx< pos 0) (res/Err "INSERT must supply the partition key column")
                (tuple-units sql ts (fx+ vpos 1) pos (cat (span sql ts 0 (fx+ vpos 1)) " ") nil)))))))
@@ -319,7 +325,7 @@
   ;; True when an UPDATE SET list [a, b) assigns the partition key.
   (def- sets-pk ((ts (vec se/WTok)) (a i64) (b i64) (pk str)) -> bool
     (cond ((fx>= a b) nil)
-          ((and (equal (tt ts a) pk) (pu ts (fx+ a 1) "=") (or (kw ts (fx- a 1) "set") (pu ts (fx- a 1) ","))) t)
+          ((and (equal (string-downcase (tt ts a)) pk) (pu ts (fx+ a 1) "=") (or (kw ts (fx- a 1) "set") (pu ts (fx- a 1) ","))) t)
           (t (sets-pk ts (fx+ a 1) b pk))))
 
   ;; Plan UPDATE/DELETE: a point unit when WHERE pins the key, otherwise one broadcast unit.
@@ -383,9 +389,10 @@
 
   ;; ===== 5. SELECT planning (pure) =====
 
-  ;; One select-list item: source text, normalized text, aggregate kind ('none, 'count, 'sum, 'min, 'max, 'avg,
-  ;; 'star, or 'bad for shapes the coordinator cannot reduce), aggregate argument and output name.
-  (struct Item (text str) (norm str) (agg sym) (arg str) (name str))
+  ;; One select-list item: expression text, normalized text, aggregate kind ('none, 'count, 'sum, 'min, 'max, 'avg,
+  ;; 'total, 'star, or 'bad for shapes the coordinator cannot reduce), aggregate argument, output name and the full
+  ;; source item (alias included) that shard projections repeat so ORDER BY resolves aliases exactly like one shard.
+  (struct Item (text str) (norm str) (agg sym) (arg str) (name str) (full str))
 
   ;; One ORDER BY key: normalized expression, source text and direction.
   (struct OKey (norm str) (text str) (desc bool))
@@ -399,8 +406,11 @@
   (def- clause-words () -> (list str)
     (list "where" "group" "having" "order" "limit" "offset" "fetch" "for" "union" "intersect" "except" "window"))
 
-  ;; Aggregate function names the coordinator can reduce from shard partials.
-  (def- agg-words () -> (list str) (list "count" "sum" "min" "max" "avg"))
+  ;; Aggregate function names the shard engine evaluates; group_concat is recognized only to refuse it on a scatter.
+  (def- agg-words () -> (list str) (list "count" "sum" "min" "max" "avg" "total" "group_concat"))
+
+  ;; True when token i can name a function: an identifier, or a quoted one ("count"(*) is the same aggregate).
+  (def- fn-tok-p ((ts (vec se/WTok)) (i i64)) -> bool (or (fx= (tk ts i) 1) (fx= (tk ts i) 2)))
 
   ;; Index where a select item's expression ends, stripping an AS alias or a bare trailing alias.
   (def- item-expr-end ((ts (vec se/WTok)) (a i64) (b i64)) -> i64
@@ -411,38 +421,47 @@
            (fx- b 1))
           (t b)))
 
-  ;; Parse one select-list item over tokens [a, b).
-  (def- parse-item ((sql str) (ts (vec se/WTok)) (a i64) (b i64)) -> Item
-    (let* ((e (item-expr-end ts a b)) (alias (if (fx< e b) (tt ts (fx- b 1)) ""))
-           (fn (tt ts a))
-           (agg (and (fx= (tk ts a) 1) (member fn (agg-words)) (pu ts (fx+ a 1) "(") (fx= (close-paren ts (fx+ a 1) 0) (fx- e 1))))
-           (kind (cond ((and (fx= (fx- b a) 1) (pu ts a "*")) 'star)
-                       ((and agg (kw ts (fx+ a 2) "distinct")) 'bad)
+  ;; Declared name of the column a reference names case-insensitively, or "" (also when the table is unknown).
+  (def- declared-col ((ti (? TInfo)) (name str)) -> str
+    (if (null ti) "" (let ((i (index-of (tinfo-lcols ti) (string-downcase name) 0))) (if (fx< i 0) "" (nth i (tinfo-cols ti))))))
+
+  ;; Parse one select-list item over tokens [a, b). Output names follow the shard engine (an alias as written, a bare
+  ;; column's declared name, else the source text); MIN/MAX with several arguments are row-wise scalar functions.
+  (def- parse-item ((sql str) (ts (vec se/WTok)) (a i64) (b i64) (ti (? TInfo))) -> Item
+    (let* ((e (item-expr-end ts a b))
+           (alias (cond ((fx= e b) "") ((fx= (tk ts (fx- b 1)) 2) (tt ts (fx- b 1))) (t (span sql ts (fx- b 1) b))))
+           (fn (string-downcase (tt ts a)))
+           (agg (and (fn-tok-p ts a) (member fn (agg-words)) (pu ts (fx+ a 1) "(") (fx= (close-paren ts (fx+ a 1) 0) (fx- e 1))))
+           (scalar (and agg (member fn (list "min" "max")) (fx> (len (split-commas ts (fx+ a 2) (fx- e 1) (fx+ a 2) 0 nil)) 1)))
+           (kind (cond ((or (and (fx= (fx- b a) 1) (pu ts a "*")) (and (fx= (fx- b a) 3) (pu ts (fx+ a 1) ".") (pu ts (fx+ a 2) "*"))) 'star)
+                       (scalar 'none)
+                       ((and agg (or (kw ts (fx+ a 2) "distinct") (equal fn "group_concat"))) 'bad)
                        (agg (sym fn))
                        ((agg-call-p ts a e) 'bad)
                        (t 'none)))
-           (name (cond ((not (equal alias "")) alias)
-                       (agg fn)
-                       ((fx= (fx- e a) 1) (tt ts a))
-                       ((and (fx= (fx- e a) 3) (pu ts (fx+ a 1) ".")) (tt ts (fx+ a 2)))
-                       (t (span sql ts a e)))))
-      (make-item (span sql ts a e) (norm ts a e nil) kind (if agg (span sql ts (fx+ a 2) (fx- e 1)) "") name)))
+           (col (cond ((fx= (fx- e a) 1) a) ((and (fx= (fx- e a) 3) (pu ts (fx+ a 1) ".")) (fx+ a 2)) (t -1)))
+           (decl (if (and (fx>= col 0) (fn-tok-p ts col)) (declared-col ti (tt ts col)) ""))
+           (name (cond ((not (equal alias "")) alias) ((not (equal decl "")) decl) ((fx= col (fx+ a 2)) (tt ts col)) (t (span sql ts a e)))))
+      (make-item (span sql ts a e) (norm ts a e nil) kind (if (and agg (not scalar)) (span sql ts (fx+ a 2) (fx- e 1)) "") name
+                 (span sql ts a b))))
 
   ;; True when [i, e) calls an aggregate inside a larger expression (COUNT(*) + 1), which shards cannot partial.
   (def- agg-call-p ((ts (vec se/WTok)) (i i64) (e i64)) -> bool
-    (and (fx< i e) (or (and (fx= (tk ts i) 1) (member (tt ts i) (agg-words)) (pu ts (fx+ i 1) "(")) (agg-call-p ts (fx+ i 1) e))))
+    (and (fx< i e)
+         (or (and (fn-tok-p ts i) (member (string-downcase (tt ts i)) (agg-words)) (pu ts (fx+ i 1) "(")) (agg-call-p ts (fx+ i 1) e))))
 
-  ;; Replace a bare * with the table's columns so ORDER BY can resolve names.
+  ;; Replace a bare * (or t.*) with the table's columns so ORDER BY can resolve names.
   (def- expand-star ((items (list Item)) (ti (? TInfo)) (acc (list Item))) -> (list Item)
     (cond ((null items) (reverse acc))
           ((and (eq (item-agg (car items)) 'star) (not (null ti)))
            (expand-star (cdr items) ti (append (reverse (cols-items (tinfo-cols ti) nil)) acc)))
           (t (expand-star (cdr items) ti (cons (car items) acc)))))
 
-  ;; Plain column items for a column list.
+  ;; Plain column items for declared column names, quoted for the shard projection.
   (def- cols-items ((cols (list str)) (acc (list Item))) -> (list Item)
     (if (null cols) (reverse acc)
-      (cols-items (cdr cols) (cons (make-item (car cols) (car cols) 'none "" (car cols)) acc))))
+      (let ((q (cat "\"" (se/sql-w7-replace (car cols) "\"" "\"\"") "\"")))
+        (cols-items (cdr cols) (cons (make-item q (string-downcase (car cols)) 'none "" (car cols) q) acc)))))
 
   ;; Parse ORDER BY keys; nil marks an unsupported NULLS clause.
   (def- parse-order ((sql str) (ts (vec se/WTok)) (spans (list (pair i64 i64))) (acc (list OKey))) -> (? (list OKey))
@@ -461,9 +480,9 @@
           (cons (if (and (fx>= i 0) (fx< i (len items))) (item-text (nth i items)) (span sql ts a b)) acc)))))
 
   ;; Parse the select-list items over [a, b).
-  (def- parse-items ((sql str) (ts (vec se/WTok)) (spans (list (pair i64 i64))) (acc (list Item))) -> (list Item)
+  (def- parse-items ((sql str) (ts (vec se/WTok)) (spans (list (pair i64 i64))) (ti (? TInfo)) (acc (list Item))) -> (list Item)
     (if (null spans) (reverse acc)
-      (parse-items sql ts (cdr spans) (cons (parse-item sql ts (car (car spans)) (cdr (car spans))) acc))))
+      (parse-items sql ts (cdr spans) ti (cons (parse-item sql ts (car (car spans)) (cdr (car spans)) ti) acc))))
 
   ;; True when the FROM region [a, b) names exactly one table with an optional alias.
   (def- single-from ((ts (vec se/WTok)) (a i64) (b i64)) -> bool
@@ -493,7 +512,7 @@
   (def- parse-select ((topo Topo) (sql str) (ts (vec se/WTok))) -> Sel
     (let* ((n (len ts)) (dist (kw ts 1 "distinct")) (i0 (if dist 2 1))
            (f (find-kw ts i0 n (list "from") 0)) (fe (find-kw ts (fx+ f 1) n (clause-words) 0))
-           (table (tt ts (fx+ f 1))) (ti (tinfo topo table)) (pk (if (null ti) "" (tinfo-pk ti)))
+           (table (string-downcase (tt ts (fx+ f 1)))) (ti (tinfo topo table)) (pk (if (null ti) "" (tinfo-pk ti)))
            (has-w (kw ts fe "where")) (we (if has-w (find-kw ts (fx+ fe 1) n (clause-words) 0) fe))
            (has-g (and (kw ts we "group") (kw ts (fx+ we 1) "by")))
            (ge (if has-g (find-kw ts (fx+ we 2) n (clause-words) 0) we))
@@ -502,7 +521,7 @@
            (oe (if has-o (find-kw ts (fx+ he 2) n (clause-words) 0) he))
            (lim (parse-limit ts oe nil nil))
            (order (if has-o (parse-order sql ts (split-commas ts (fx+ he 2) oe (fx+ he 2) 0 nil) nil) nil))
-           (items (expand-star (parse-items sql ts (split-commas ts i0 f i0 0 nil) nil) ti nil))
+           (items (expand-star (parse-items sql ts (split-commas ts i0 f i0 0 nil) ti nil) ti nil))
            (local (and (not (any-kw ts 1 (list "select" "join" "union" "intersect" "except"))) (single-from ts (fx+ f 1) fe))))
       (make-sel (and (fx< f n) (not (null ti)) local (fx= (at lim 2) n) (not (any-kw ts 1 (list "over")))
                      (or (not has-o) (not (null order))) (items-ok items)) local
@@ -527,6 +546,7 @@
             ((or (eq k 'sum) (eq k 'avg)) (list (cons 'sum (cat "SUM(" a ")")) (cons 'cnt (cat "COUNT(" a ")"))))
             ((eq k 'min) (list (cons 'min (cat "MIN(" a ")"))))
             ((eq k 'max) (list (cons 'max (cat "MAX(" a ")"))))
+            ((eq k 'total) (list (cons 'tot (cat "TOTAL(" a ")"))))
             (t nil))))
 
   ;; All partials of the plan in item order.
@@ -552,7 +572,7 @@
   ;; Resolve one ORDER BY key to an output column: ordinal, output name or identical expression.
   (def- find-item ((items (list Item)) (k OKey) (i i64)) -> i64
     (cond ((null items) -1)
-          ((or (equal (string-downcase (item-name (car items))) (okey-norm k)) (equal (item-norm (car items)) (okey-norm k))) i)
+          ((or (equal (string-downcase (item-name (car items))) (string-downcase (okey-norm k))) (equal (item-norm (car items)) (okey-norm k))) i)
           (t (find-item (cdr items) k (fx+ i 1)))))
 
   ;; Resolve ORDER BY keys to (column . desc) pairs, appending hidden extra columns when allowed.
@@ -567,23 +587,20 @@
           (extra (resolve-order (cdr ks) items extra (cons (cons (fx+ n (len xs)) (okey-desc k)) acc) (cons (okey-text k) xs)))
           (t (res/Err (cat "distributed ORDER BY must name an output column: " (okey-text k))))))))
 
-  ;; Shard query for a non-aggregate scatter: items plus hidden order columns, ORDER BY and pushed-down LIMIT.
+  ;; Shard query for a non-aggregate scatter: the original items (aliases kept, so ORDER BY and LIMIT pick the same rows
+  ;; a single shard would) plus hidden order columns, ORDER BY and pushed-down LIMIT.
   (def- plain-shard-sql ((s Sel) (extras (list str))) -> str
     (cat "SELECT " (if (sel-distinct s) "DISTINCT " "")
-         (string-join (append (item-strs (sel-items s) item-text nil nil) extras) ", ") (from-where s)
+         (string-join (append (item-strs (sel-items s) item-full nil nil) extras) ", ") (from-where s)
          (if (equal (sel-order-text s) "") "" (cat " ORDER BY " (sel-order-text s)))
          (if (and (fx>= (sel-limit s) 0) (not (sel-distinct s)) (fx<= (sel-limit s) (fx- (KMAX) (sel-offset s))))
            (cat " LIMIT " (str (fx+ (sel-limit s) (sel-offset s)))) "")))
 
   ;; ===== 6. Coordinator-side reduction: partial aggregates, merge sort, DISTINCT, LIMIT (pure) =====
 
-  ;; Numeric view of an int or real value.
+  ;; Numeric view of an int, real or bool value.
   (def- to-f64 ((v dbt/DbVal)) -> f64
-    (match v ((dbt/DbInt n) (f64 n)) ((dbt/DbReal r) r) (_ 0.0)))
-
-  ;; True for int and real values.
-  (def- numeric-p ((v dbt/DbVal)) -> bool
-    (match v ((dbt/DbInt _) t) ((dbt/DbReal _) t) (_ nil)))
+    (match v ((dbt/DbInt n) (f64 n)) ((dbt/DbReal r) r) ((dbt/DbBool b) (if b 1.0 0.0)) (_ 0.0)))
 
   ;; True for int values.
   (def- int-p ((v dbt/DbVal)) -> bool (match v ((dbt/DbInt _) t) (_ nil)))
@@ -603,15 +620,18 @@
   (def- fx-add-ok ((x i64) (y i64)) -> bool
     (if (fx>= y 0) (fx<= x (fx- 1152921504606846975 y)) (fx>= x (fx- -1152921504606846976 y))))
 
-  ;; Total order with numeric cross-type comparison and NULL greater than every value (PostgreSQL default).
+  ;; Comparison class in the shard engine's order (exp.sql BINARY collation): NULL, numbers, text, blobs.
+  (def- vclass ((v dbt/DbVal)) -> i64
+    (match v (dbt/DbNull 0) ((dbt/DbText _) 2) ((dbt/DbBytes _) 3) (_ 1)))
+
+  ;; Total order of the shard engine: NULL before every value (so pushed-down ORDER BY ... LIMIT runs merge exactly),
+  ;; int/real/bool by numeric value, text and blobs bytewise.
   (def- vcmp ((a dbt/DbVal) (b dbt/DbVal)) -> i64
-    (match a
-      (dbt/DbNull (match b (dbt/DbNull 0) (_ 1)))
-      (_ (match b
-           (dbt/DbNull -1)
-           (_ (if (and (numeric-p a) (numeric-p b) (not (and (int-p a) (int-p b))))
-                (let ((x (to-f64 a)) (y (to-f64 b))) (cond ((f64< x y) -1) ((f64> x y) 1) (t 0)))
-                (dbt/dbval-compare a b)))))))
+    (let ((ca (vclass a)) (cb (vclass b)))
+      (cond ((fx< ca cb) -1)
+            ((fx> ca cb) 1)
+            ((or (not (fx= ca 1)) (and (int-p a) (int-p b))) (dbt/dbval-compare a b))
+            (t (let ((x (to-f64 a)) (y (to-f64 b))) (cond ((f64< x y) -1) ((f64> x y) 1) (t 0)))))))
 
   ;; Keep the smaller (want -1) or larger (want 1) non-NULL value.
   (def- pick ((a dbt/DbVal) (b dbt/DbVal) (want i64)) -> dbt/DbVal
@@ -621,7 +641,7 @@
   (def- combine ((kinds (list sym)) (xs (list dbt/DbVal)) (ys (list dbt/DbVal)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
     (if (null kinds) (reverse acc)
       (let* ((k (car kinds)) (x (car xs)) (y (car ys))
-             (v (cond ((or (eq k 'cnt) (eq k 'sum)) (num-add x y)) ((eq k 'min) (pick x y -1)) (t (pick x y 1)))))
+             (v (cond ((or (eq k 'cnt) (eq k 'sum) (eq k 'tot)) (num-add x y)) ((eq k 'min) (pick x y -1)) (t (pick x y 1)))))
         (combine (cdr kinds) (cdr xs) (cdr ys) (cons v acc)))))
 
   ;; First n elements of xs.
@@ -641,9 +661,10 @@
         (fold-groups (cdr rows) ng np kinds
           (put acc key (if (null old) (cons plain parts) (cons (car old) (combine kinds (cdr old) parts nil))))))))
 
-  ;; Identity partials for an aggregate over zero rows.
+  ;; Identity partials for an aggregate over zero rows (TOTAL of nothing is 0.0, unlike SUM).
   (def- empty-parts ((kinds (list sym)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
-    (if (null kinds) (reverse acc) (empty-parts (cdr kinds) (cons (if (eq (car kinds) 'cnt) (dbt/DbInt 0) (dbt/DbNull)) acc))))
+    (if (null kinds) (reverse acc)
+      (empty-parts (cdr kinds) (cons (cond ((eq (car kinds) 'cnt) (dbt/DbInt 0)) ((eq (car kinds) 'tot) (dbt/DbReal 0.0)) (t (dbt/DbNull))) acc))))
 
   ;; n NULLs.
   (def- nulls ((n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
@@ -836,14 +857,15 @@
   ;; True when the sender's view of this shard's range is current.
   (def- range-ok ((s Shard) (lo i64) (hi i64)) -> bool (and (fx= lo (shard-lo s)) (fx= hi (shard-hi s))))
 
-  ;; Autocommit a batch atomically on this shard after both ownership fences.
+  ;; Autocommit a batch atomically on this shard after both ownership fences (a stale range is WrongEpoch, a staged
+  ;; write outside a current range is the non-retryable foreign-write refusal).
   (def- on-exec ((s Shard) (lo i64) (hi i64) (stmts (list str)) (to (pid DMsg)) (ref i64)) -> Shard !actors
     (let ((s1 (shard-with-hits s (fx+ 1 (shard-hits s)))))
       (if (not (range-ok s1 lo hi)) (let ((_ (send to (DErr ref (wrong-epoch))))) s1)
         (match (run-batch (shard-eng s1) stmts)
           ((res/Err e) (let ((_ (send to (DErr ref (dbt/db-err-msg e))))) s1))
           ((res/Ok r)
-           (if (not (ops-owned (st/dbengine-snap (at r 0)) lo hi (at r 2))) (let ((_ (send to (DErr ref (wrong-epoch))))) s1)
+           (if (not (ops-owned (st/dbengine-snap (at r 0)) lo hi (at r 2))) (let ((_ (send to (DErr ref (foreign-write))))) s1)
              (let* ((s2 (adopt s1 (at r 0) (at r 2))) (_ (send to (DRes ref (at r 1))))) s2)))))))
 
   ;; Stage pre-statements (an open transaction's buffered writes) and statements without committing anything.
@@ -859,13 +881,23 @@
   (def- snap-schema ((snap st/DbSnap)) -> (map str TInfo)
     (let ((tabs (st/dbsnap-tables snap))) (schema-loop tabs (map-keys tabs) (map))))
 
-  ;; Fold of snap-schema.
+  ;; Fold of snap-schema: keys and the pk are lowercased for case-insensitive planning, declared names are kept.
   (def- schema-loop ((tabs (map i64 st/TableData)) (ids (list i64)) (acc (map str TInfo))) -> (map str TInfo)
     (if (null ids) acc
-      (let* ((sc (st/tabledata-schema (get tabs (car ids)))) (cs (dbt/tableschema-cols sc)) (name (dbt/tableschema-name sc)))
+      (let* ((sc (st/tabledata-schema (get tabs (car ids)))) (cs (dbt/tableschema-cols sc)) (name (dbt/tableschema-name sc))
+             (cols (coldef-names cs nil)))
         (schema-loop tabs (cdr ids)
           (if (hidden-p name) acc
-            (put acc name (make-tinfo (dbt/tableschema-pk-col sc) (coldef-names cs nil) (coldef-types cs nil))))))))
+            (put acc (string-downcase name)
+                 (make-tinfo (string-downcase (dbt/tableschema-pk-col sc)) cols (lower-cols cols nil) (coldef-types cs nil))))))))
+
+  ;; Lowercased copies of column names.
+  (def- lower-cols ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (lower-cols (cdr xs) (cons (string-downcase (car xs)) acc))))
+
+  ;; Stored name of the table a statement names case-insensitively, or "" when absent.
+  (def- stored-name ((ks (list str)) (name str)) -> str
+    (cond ((null ks) "") ((equal (string-downcase (car ks)) (string-downcase name)) (car ks)) (t (stored-name (cdr ks) name))))
 
   ;; Delete rows with pk in [lo, hi] (inclusive) from every user table.
   (def- delete-range ((snap st/DbSnap) (lo i64) (hi i64)) -> st/DbSnap
@@ -885,7 +917,8 @@
 
   ;; DROP TABLE [IF EXISTS] t: remove the table and its index-registry rows from the snapshot.
   (def- drop-table ((snap st/DbSnap) (ts (vec se/WTok))) -> (res/Result st/DbSnap str)
-    (let* ((ife (and (kw ts 2 "if") (kw ts 3 "exists"))) (name (tt ts (if ife 4 2)))
+    (let* ((ife (and (kw ts 2 "if") (kw ts 3 "exists"))) (named (tt ts (if ife 4 2)))
+           (stored (stored-name (map-keys (st/dbsnap-name-to-id snap)) named)) (name (if (equal stored "") named stored))
            (tid (get-or (st/dbsnap-name-to-id snap) name -1)))
       (cond
         ((and (fx< tid 0) ife) (res/Ok snap))
@@ -899,11 +932,12 @@
     (let ((itid (get-or (st/dbsnap-name-to-id snap) "__aliendb_sql_indexes" -1)))
       (if (fx< itid 0) snap (delete-rows snap itid (index-rows-for (st/db-snap-all-rows snap itid) name nil)))))
 
-  ;; Registry rows whose target column (position 2) names the table.
+  ;; Registry rows whose target column (position 2) names the table (case-insensitively, like the engine).
   (def- index-rows-for ((rows (list dbt/DbRow)) (name str) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
     (if (null rows) acc
       (index-rows-for (cdr rows) name
-        (match (at (dbt/dbrow-vals (car rows)) 2) ((dbt/DbText t2) (if (equal t2 name) (cons (car rows) acc) acc)) (_ acc)))))
+        (match (at (dbt/dbrow-vals (car rows)) 2)
+          ((dbt/DbText t2) (if (equal (string-downcase t2) (string-downcase name)) (cons (car rows) acc) acc)) (_ acc)))))
 
   ;; Apply a broadcast DDL statement and report the resulting schema with its version.
   (def- on-ddl ((s Shard) (sql str) (to (pid DMsg)) (ref i64)) -> Shard !actors
@@ -924,16 +958,16 @@
     (let* ((s1 (shard-with-hits s (fx+ 1 (shard-hits s)))) (id (shard-id s1)) (f (shard-fault s1)))
       (cond
         ((eq f 'crash) (shard-with-fault s1 'none))
-        ((eq f 'veto) (let ((_ (send to (DVote ref id nil 0 "participant veto (injected)")))) (shard-with-fault s1 'none)))
-        ((member tx (shard-tombs s1)) (let ((_ (send to (DVote ref id nil 0 "transaction already aborted")))) s1))
-        ((not (null (shard-prep s1))) (let ((_ (send to (DVote ref id nil 0 "shard busy with an in-doubt transaction")))) s1))
-        ((not (range-ok s1 lo hi)) (let ((_ (send to (DVote ref id nil 0 (wrong-epoch))))) s1))
+        ((eq f 'veto) (let ((_ (send to (DVote ref id nil 0 "participant veto (injected)" nil)))) (shard-with-fault s1 'none)))
+        ((member tx (shard-tombs s1)) (let ((_ (send to (DVote ref id nil 0 "transaction already aborted" nil)))) s1))
+        ((not (null (shard-prep s1))) (let ((_ (send to (DVote ref id nil 0 "shard busy with an in-doubt transaction" nil)))) s1))
+        ((not (range-ok s1 lo hi)) (let ((_ (send to (DVote ref id nil 0 (wrong-epoch) nil)))) s1))
         (t (match (run-batch (shard-eng s1) stmts)
-             ((res/Err e) (let ((_ (send to (DVote ref id nil 0 (dbt/db-err-msg e))))) s1))
+             ((res/Err e) (let ((_ (send to (DVote ref id nil 0 (dbt/db-err-msg e) nil)))) s1))
              ((res/Ok r)
               (if (not (ops-owned (st/dbengine-snap (at r 0)) lo hi (at r 2)))
-                (let ((_ (send to (DVote ref id nil 0 (wrong-epoch))))) s1)
-                (let ((_ (send to (DVote ref id t (sum-changes (at r 1) 0) "")))) (shard-with-prep s1 (make-prep tx (at r 0) (at r 2)))))))))))
+                (let ((_ (send to (DVote ref id nil 0 (foreign-write) nil)))) s1)
+                (let ((_ (send to (DVote ref id t (sum-changes (at r 1) 0) "" (at r 1))))) (shard-with-prep s1 (make-prep tx (at r 0) (at r 2)))))))))))
 
   ;; Apply the coordinator's decision; unknown transactions leave a tombstone so a late PREPARE votes NO.
   (def- on-decide ((s Shard) (tx i64) (commit bool) (to (pid DMsg)) (ref i64)) -> Shard !actors
@@ -1137,10 +1171,15 @@
   (def- router-entry ((n i64) (lo i64) (hi i64) (m (? Mirror)) (gs (list raft/RaftCluster))) -> bool (!actors !io)
     (router-loop (make-rstate 1 (spawn-shards 0 n lo hi m nil) (map) 0 n nil m t gs)))
 
+  ;; Width of each of n ranges tiling [lo, hi); a span past the fixnum range (hi - lo above 2^60 - 1) is divided
+  ;; piecewise instead of wrapping.
+  (def- range-width ((lo i64) (hi i64) (n i64)) -> i64
+    (if (and (fx< lo 0) (fx> hi (fx+ (KMAX) lo))) (fx- (fx/ hi n) (fx/ lo n)) (fx/ (fx- hi lo) n)))
+
   ;; Spawn shard i of n.
   (def- spawn-shards ((i i64) (n i64) (lo i64) (hi i64) (m (? Mirror)) (acc (list Route))) -> (list Route) (!actors !io)
     (if (fx= i n) (reverse acc)
-      (let* ((w (fx/ (fx- hi lo) n)) (a (fx+ lo (fx* i w))) (b (if (fx= i (fx- n 1)) hi (fx+ a w)))
+      (let* ((w (range-width lo hi n)) (a (fx+ lo (fx* i w))) (b (if (fx= i (fx- n 1)) hi (fx+ a w)))
              (p (spawn shard-entry (list (new-shard i a b m (self))))))
         (spawn-shards (fx+ i 1) n lo hi m (cons (make-route i a b p) acc)))))
 
@@ -1248,28 +1287,37 @@
         (let* ((p (car ps)) (_ (send (part-pid p) (SPrepare (part-lo p) (part-hi p) tx (part-stmts p) to ref))))
           (send-prepares (cdr ps) tx to ref))))
 
-  ;; Collect n votes: (all-yes changes first-no-reason); a missing vote counts as NO.
-  (def- collect-votes ((ref i64) (n i64) (deadline i64) (yes bool) (ch i64) (why str)) -> (tuple bool i64 str) (!actors !io)
-    (if (fx<= n 0) (vec yes ch why)
+  ;; Collect n votes: (all-yes changes first-no-reason statement-results); a missing vote counts as NO. The staged
+  ;; results (RETURNING rows) are exactly what a commit applies, kept by shard id.
+  (def- collect-votes ((ref i64) (n i64) (deadline i64) (yes bool) (ch i64) (why str) (outs (map i64 (list sqlc/SqlCompatResult))))
+      -> (tuple bool i64 str (map i64 (list sqlc/SqlCompatResult))) (!actors !io)
+    (if (fx<= n 0) (vec yes ch why outs)
       (let ((ms (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
-        (if (fx<= ms 0) (vec nil ch (if (equal why "") "participant did not vote (timeout)" why))
+        (if (fx<= ms 0) (vec nil ch (if (equal why "") "participant did not vote (timeout)" why) outs)
           (recv-match
-            ((DVote r _ y c2 msg) :when (fx= r ref)
-             (collect-votes ref (fx- n 1) deadline (and yes y) (fx+ ch c2) (if (or y (not (equal why ""))) why msg)))
-            ((:after ms) (vec nil ch (if (equal why "") "participant did not vote (timeout)" why))))))))
+            ((DVote r id y c2 msg o) :when (fx= r ref)
+             (collect-votes ref (fx- n 1) deadline (and yes y) (fx+ ch c2) (if (or y (not (equal why ""))) why msg) (put outs id o)))
+            ((:after ms) (vec nil ch (if (equal why "") "participant did not vote (timeout)" why) outs)))))))
+
+  ;; Statement results of the participants in shard-key order.
+  (def- outs-in-order ((ids (list i64)) (outs (map i64 (list sqlc/SqlCompatResult))) (acc (list sqlc/SqlCompatResult)))
+      -> (list sqlc/SqlCompatResult)
+    (if (null ids) acc (outs-in-order (cdr ids) outs (append acc (get-or outs (car ids) nil)))))
 
   ;; Shard ids of the participants.
   (def- part-ids ((ps (list Part)) (acc (list i64))) -> (list i64)
     (if (null ps) (reverse acc) (part-ids (cdr ps) (cons (part-id (car ps)) acc))))
 
-  ;; Phase one and the logged decision for transaction tx; injected coordinator crashes stop here in doubt.
-  (def- run-tx ((c CState) (parts (list Part)) (tx i64)) -> (pair CState (res/Result i64 str)) (!actors !io !fs !fs-ro !try)
+  ;; Phase one and the logged decision for transaction tx (committed: changes and the participants' statement results);
+  ;; injected coordinator crashes stop here in doubt.
+  (def- run-tx ((c CState) (parts (list Part)) (tx i64)) -> (pair CState (res/Result (pair i64 (list sqlc/SqlCompatResult)) str))
+      (!actors !io !fs !fs-ro !try)
     (let ((ids (part-ids parts nil)))
       (match (c-log c (pc/LogPrepareStart tx ids))
         ((res/Err e) (cons c (res/Err (cat "aborted: journal " e))))
         ((res/Ok c1)
          (let* ((vref (fresh-ref)) (_ (send-prepares parts tx (self) vref))
-                (v (collect-votes vref (len parts) (fx+ (net/acr-monotonic-ns) 3000000000) t 0 ""))
+                (v (collect-votes vref (len parts) (fx+ (net/acr-monotonic-ns) 3000000000) t 0 "" (map)))
                 (commit (at v 0)) (f (cstate-fault c1)) (c2 (cstate-with-fault c1 'none)))
            (if (eq f 'coord-crash-prepared) (cons c2 (res/Err "in doubt: coordinator crashed after PREPARE; run recovery"))
              (match (c-log c2 (if commit (pc/LogCommitDecision tx ids) (pc/LogAbortDecision tx ids)))
@@ -1278,15 +1326,16 @@
                 (if (eq f 'coord-crash-decided) (cons c3 (res/Err "in doubt: coordinator crashed after the decision; run recovery"))
                   (match (finish c3 tx ids commit)
                     ((res/Err e) (cons c3 (res/Err e)))
-                    ((res/Ok c4) (cons c4 (if commit (res/Ok (at v 1)) (res/Err (cat "aborted: " (at v 2))))))))))))))))
+                    ((res/Ok c4)
+                     (cons c4 (if commit (res/Ok (cons (at v 1) (outs-in-order ids (at v 3) nil))) (res/Err (cat "aborted: " (at v 2))))))))))))))))
 
   ;; Run one cross-shard transaction after resolving any earlier in-doubt one.
   (def- coord-run ((c CState) (parts (list Part)) (to (pid DMsg)) (ref i64)) -> CState (!actors !io !fs !fs-ro !try)
     (let ((rc (recover-pending c)))
       (match (cdr rc)
-        ((res/Err e) (let ((_ (send to (DTxn ref (res/Err e))))) (car rc)))
+        ((res/Err e) (let ((_ (send to (DCommit ref (res/Err e))))) (car rc)))
         (_ (let* ((c1 (car rc)) (tx (cstate-next c1)) (r (run-tx (cstate-with-next c1 (fx+ tx 1)) parts tx))
-                  (_ (send to (DTxn ref (cdr r)))))
+                  (_ (send to (DCommit ref (cdr r)))))
              (car r))))))
 
   ;; Coordinator main loop; stale votes and acknowledgements are dropped here.
@@ -1316,6 +1365,10 @@
   ;; Await a transaction or split outcome.
   (def- await-txn ((ref i64) (ms i64)) -> (res/Result i64 str) !actors
     (recv-match ((DTxn r x) :when (fx= r ref) x) ((:after ms) (res/Err "in doubt: coordinator RPC timed out"))))
+
+  ;; Await a 2PC outcome: changes and the committed statement results (RETURNING rows of every participant).
+  (def- await-commit ((ref i64) (ms i64)) -> (res/Result (pair i64 (list sqlc/SqlCompatResult)) str) !actors
+    (recv-match ((DCommit r x) :when (fx= r ref) x) ((:after ms) (res/Err "in doubt: coordinator RPC timed out"))))
 
   ;; Current topology from the router.
   (def- fetch-topo ((cl DistSqlCluster)) -> (res/Result Topo str) (!actors !io)
@@ -1362,7 +1415,7 @@
          (let* ((p (car parts)) (ref (fresh-ref)) (_ (send (part-pid p) (SExec (part-lo p) (part-hi p) (part-stmts p) (self) ref))))
            (match (await-res ref 60000) ((res/Ok out) (res/Ok (cons (sum-changes out 0) out))) ((res/Err e) (res/Err e)))))
         (t (let* ((ref (fresh-ref)) (_ (send (distsqlcluster-coord (distsession-cl s)) (CRun parts (self) ref))))
-             (match (await-txn ref 120000) ((res/Ok n) (res/Ok (cons n nil))) ((res/Err e) (res/Err e))))))))
+             (await-commit ref 120000))))))
 
   ;; Dry-run units on top of the open transaction's buffer, shard by shard (read-your-writes, counts, errors).
   (def- stage-units ((s DistSession) (units (list Unit))) -> (res/Result (list sqlc/SqlCompatResult) str) (!actors !io)
@@ -1448,7 +1501,7 @@
       -> (list (list (list dbt/DbVal)))
     (if (null runs) (reverse acc) (sort-runs ks (cdr runs) (cons (sort-rows ks (car runs)) acc))))
 
-  ;; Distributed aggregate: shard partials, coordinator merge, ORDER BY / OFFSET / LIMIT.
+  ;; Distributed aggregate: shard partials, coordinator merge, DISTINCT over the groups, ORDER BY / OFFSET / LIMIT.
   (def- scatter-agg ((s DistSession) (sel Sel)) -> (res/Result Out str) (!actors !io)
     (match (resolve-order (sel-order sel) (sel-items sel) nil nil nil)
       ((res/Err e) (res/Err e))
@@ -1456,7 +1509,8 @@
        (match (scatter s (car (sel-krange sel)) (cdr (sel-krange sel)) (agg-shard-sql sel))
          ((res/Err e) (res/Err e))
          ((res/Ok got)
-          (let* ((rows (reduce-agg sel (concat-runs (cdr got) nil)))
+          (let* ((groups (reduce-agg sel (concat-runs (cdr got) nil)))
+                 (rows (if (sel-distinct sel) (distinct-rows groups (map) nil) groups))
                  (out (window-rows (if (null (car ko)) rows (sort-rows (car ko) rows)) (sel-offset sel) (sel-limit sel))))
             (res/Ok (select-out (distsession-topo s) (sel-table sel) (item-strs (sel-items sel) item-name nil nil)
                       (item-hints (distsession-topo s) (sel-table sel) (sel-items sel) nil) out (car got) 'scatter))))))))
@@ -1507,11 +1561,11 @@
   (def- mirror-point-p ((s DistSession) (m (? Mirror)) (sel Sel)) -> bool
     (let ((ti (tinfo (distsession-topo s) (sel-table sel))))
       (and (not (null m)) (not (null ti)) (not (distsession-txn s)) (not (eq (distsession-mode s) 'leader))
-           (topo-mirror (distsession-topo s)) (sel-ok sel) (equal (sel-table sel) (mirror-table m))
+           (topo-mirror (distsession-topo s)) (sel-ok sel) (equal (sel-table sel) (string-downcase (mirror-table m)))
            (pk-eq-only-p (sel-where sel) (tinfo-pk ti)) (null (sel-group sel)) (not (sel-having sel))
            (fx< (sel-limit sel) 0) (fx= (sel-offset sel) 0) (not (sel-distinct sel))
            (fx= (len (sel-items sel)) 1) (eq (item-agg (car (sel-items sel))) 'none)
-           (equal (item-norm (car (sel-items sel))) (mirror-col m)))))
+           (equal (item-norm (car (sel-items sel))) (string-downcase (mirror-col m))))))
 
   ;; Route a SELECT: follower read, single-shard pass-through (point or range pruned), or scatter-gather.
   (def- exec-select ((s DistSession) (sql str) (ts (vec se/WTok))) -> (pair DistSession (res/Result Out str)) (!actors !io)
@@ -1542,7 +1596,7 @@
   ;; Storage OID of a column of table (0 when unknown).
   (def- col-oid ((topo Topo) (table str) (name str)) -> i64
     (let ((ti (tinfo topo table)))
-      (if (null ti) 0 (let ((i (index-of (tinfo-cols ti) name 0))) (if (fx< i 0) 0 (type-oid (nth i (tinfo-types ti))))))))
+      (if (null ti) 0 (let ((i (index-of (tinfo-lcols ti) (string-downcase name) 0))) (if (fx< i 0) 0 (type-oid (nth i (tinfo-types ti))))))))
 
   ;; OID of the first non-NULL value in column i.
   (def- first-oid ((rows (list (list dbt/DbVal))) (i i64)) -> i64
@@ -1554,7 +1608,7 @@
   (def- name-oid ((topo Topo) (table str) (name str)) -> i64
     (let ((ln (string-downcase name)))
       (cond ((or (equal ln "count") (fx= (string-find ln "count(" 0) 0)) 20)
-            ((or (equal ln "avg") (fx= (string-find ln "avg(" 0) 0)) 701)
+            ((or (equal ln "avg") (fx= (string-find ln "avg(" 0) 0) (fx= (string-find ln "total(" 0) 0)) 701)
             (t (col-oid topo table name)))))
 
   ;; Column OIDs: observed values first, then plan hints, then the schema, then text.
@@ -1574,7 +1628,7 @@
   (def- item-hints ((topo Topo) (table str) (items (list Item)) (acc (list i64))) -> (list i64)
     (if (null items) (reverse acc)
       (let* ((it (car items)) (k (item-agg it))
-             (h (cond ((eq k 'count) 20) ((eq k 'avg) 701) ((eq k 'none) (col-oid topo table (item-norm it)))
+             (h (cond ((eq k 'count) 20) ((or (eq k 'avg) (eq k 'total)) 701) ((eq k 'none) (col-oid topo table (item-norm it)))
                       (t (col-oid topo table (string-downcase (item-arg it)))))))
         (item-hints topo table (cdr items) (cons h acc)))))
 
@@ -1717,7 +1771,7 @@
     (let* ((n (distsqlconfig-shards cfg)) (lo (distsqlconfig-lo cfg)) (hi (distsqlconfig-hi cfg)) (dir (distsqlconfig-journal-dir cfg))
            (cs (if (equal dir "") nil (pc/coord-open dir))))
       (cond
-        ((or (fx< n 1) (fx> n 256) (fx>= lo hi) (fx< (fx- hi lo) n) (fx< lo (KMIN)) (fx> hi (KMAX))) (res/Err "invalid shard count or key range"))
+        ((or (fx< n 1) (fx> n 256) (fx< lo (KMIN)) (fx> hi (KMAX)) (fx> lo (fx- hi n))) (res/Err "invalid shard count or key range"))
         ((and (not (null cs)) (fx< (pc/coordstate-log-fd cs) 0)) (res/Err "2PC journal is corrupt or cannot be opened"))
         (t (let* ((g (if (equal (distsqlconfig-mirror-table cfg) "") nil (raft/raft-cluster-start 3)))
                   (ec (if (null g) nil (el/elastic-start lo hi g))))

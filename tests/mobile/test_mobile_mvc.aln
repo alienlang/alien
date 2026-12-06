@@ -11,6 +11,7 @@
 (import exp.mobile.dsl :as dsl)
 (import exp.mobile.layout :as lay)
 (import exp.mobile.mvc :as mvc)
+(import exp.mobile.codec :as cod)
 (import exp.mvc.core :as mvcc)
 (import exp.mvc.changeset :as mvcs)
 (import exp.mvc.schema :as schema)
@@ -142,11 +143,59 @@
                ((res/Ok _) 0))))
     (+ f1 (+ f2 f3))))
 
+;; i64 parameter of a matched deep link, -2 when the path does not match.
+(def- link-id ((routes (list mvc/MobileRoute)) (path str)) -> i64
+  (match (mvc/match-mobile-route routes path)
+    ((res/None) -2)
+    ((res/Some rm) (mvc/route-param-i64 rm "id" -1))))
+
+;; Bytes of a list of byte values.
+(def- raw-bytes ((bs (list i64)) (acc str)) -> str
+  (if (null bs) acc (raw-bytes (cdr bs) (cat acc (bytes-byte (car bs))))))
+
+;; True iff no byte of s is a control byte below 0x20.
+(def- no-ctl-p ((s str) (i i64)) -> bool
+  (or (>= i (len s)) (and (>= (byte s i) 32) (no-ctl-p s (+ i 1)))))
+
+;; Sol-2 R111 regressions: :i64 overflow in hostile deep links, path-builder segment injection, Unicode-blank
+;; required fields and well-formed JSON for hostile error text.
+(def- test-r111-audit () -> i64 !io
+  (let* ((routes (list (mvc/make-mobileroute "photo" "/photo/:id:i64" 1 1 2 "Photo")
+                       (mvc/make-mobileroute "settings" "/profile/:uid/settings" 3 1 2 "Settings")
+                       (mvc/make-mobileroute "profile" "/profile/:uid" 2 1 2 "Profile")))
+         (f1 (check (= (link-id routes "/photo/1152921504606846975") 1152921504606846975) "largest 61-bit :i64 segment parses"))
+         (f2 (check (and (= (link-id routes "/photo/1152921504606846976") -2) (= (link-id routes "/photo/2305843009213693953") -2)
+                         (= (link-id routes "/photo/9000000000000000009") -2) (= (link-id routes "/photo/99999999999999999999") -2))
+                    "an :i64 segment past 2^60 - 1 is rejected (None) instead of raising i64 overflow"))
+         (f3 (check (equal (mvc/build-route-path "/profile/:uid" (list (cons "uid" "7/settings"))) "")
+                    "build-route-path refuses a parameter that would add a /settings segment"))
+         (f4 (check (and (equal (mvc/build-route-path "/photo/:id:i64" (list (cons "id" "abc"))) "")
+                         (equal (mvc/build-route-path "/photo/:id:i64" nil) "")
+                         (equal (mvc/build-route-path "/profile/:uid" (list (cons "uid" ".."))) "")
+                         (equal (mvc/build-route-path "/profile/:uid" (list (cons "uid" ""))) "")
+                         (equal (mvc/build-route-path "/photo/:id:i64" (list (cons "id" "1152921504606846976"))) ""))
+                    "build-route-path fails closed on a non-integer, missing, dot, empty or out-of-range parameter"))
+         (built (mvc/build-route-path "/profile/:uid/settings" (list (cons "uid" "alice_1-x"))))
+         (f5 (check (and (equal built "/profile/alice_1-x/settings")
+                         (match (mvc/match-mobile-route routes built)
+                           ((res/None) nil)
+                           ((res/Some rm) (and (equal (mvc/mobileroute-name (mvc/routematch-route rm)) "settings")
+                                               (equal (mvc/route-param-str rm "uid" "") "alice_1-x")))))
+                    "a canonical parameter round-trips through build-route-path and match-mobile-route"))
+         (blank (lambda ((v str)) -> bool (not (mvc/cs-valid-p (mvc/validate-required (mvc/cs-new 0) "f" v)))))
+         (f6 (check (and (blank (raw-bytes (list 194 160) "")) (blank (raw-bytes (list 227 128 128 32 226 128 168) ""))
+                         (blank (raw-bytes (list 11 12) "")) (not (blank (raw-bytes (list 194 160 97) ""))))
+                    "validate-required treats NBSP, U+3000, U+2028, VT and FF as blank"))
+         (cs (mvc/cs-add-error (mvc/cs-new 1) (raw-bytes (list 97 8 0 31) "") "c" (raw-bytes (list 98 255 226 130 32 237 160 128) "")))
+         (js (mvc/cs-errors->json cs))
+         (f7 (check (and (cod/utf8-valid? js) (no-ctl-p js 0)) "cs-errors->json of hostile field and message bytes is valid UTF-8 with no raw control bytes")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 f7))))))))
+
 ;; Entry point invoked by run_mobile_tests.aln --call main.
 (def main () -> i64 !io
   (let ((fails (+ (test-shared-schema-and-changeset)
                  (+ (test-before-actions)
-                   (+ (test-routes) (test-view-macro))))))
+                   (+ (test-routes) (+ (test-view-macro) (test-r111-audit)))))))
     (if (= fails 0)
       (progn (print "[PASS] test_mobile_mvc: unified exp.mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_mobile_mvc: " (cat (str fails) " failure(s)"))))))

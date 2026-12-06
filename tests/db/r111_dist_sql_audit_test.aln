@@ -1,0 +1,322 @@
+#!/usr/bin/env alien-run
+;;; tests/db/r111_dist_sql_audit_test.aln -- Sol-2 R111 adversarial regressions for exp.db.acr_dist_sql and acr_dist_pg
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/r111_dist_sql_audit_test.aln --run xa-cli-main
+;;;      and: build/alien --acr --gc-size 65536 --lib-dir lib --file tests/db/r111_dist_sql_audit_test.aln --run xa-cli-main
+;;; Router: every scatter-gather answer must equal a 1-shard cluster, whose single shard runs the statement with the
+;;; engine's exact semantics (NULL ordering under pushed-down LIMIT, aliases that shadow columns, DISTINCT over GROUP BY,
+;;; total(), scalar MIN/MAX, t.*, engine column names, mixed-case tables, RETURNING rows of a 2PC INSERT); group_concat
+;;; is refused, a write that moves a row to another shard fails fast and the full 61-bit key range can be partitioned.
+;;; PG frontend (raw v3 wire client): binary Bind parameters decode by type OID or fail with an error, malformed text
+;;; parameters fail like PostgreSQL, binary result formats are refused, a finished write portal never re-runs, a
+;;; multi-statement Simple Query is atomic, the startup handshake has a deadline and connections are capped with FATAL
+;;; 53300 while the listener stays alive.
+
+(import result :as res)
+(import acr_net :as net)
+(import exp.db.types :as dbt)
+(import exp.db.acr_dist_sql :as ds)
+(import exp.db.acr_dist_pg :as dpg)
+
+;; Print one verdict line and return it.
+(def- check ((label str) (ok bool)) -> bool !io
+  (let ((_ (print (cat (if ok "[PASS] " "[FAIL] ") label)))) ok))
+
+;; Start an n-shard cluster over [-1000, 1000) without a journal or mirror, or raise.
+(def- start ((n i64)) -> ds/DistSqlCluster (!actors !io !fs !fs-ro !try)
+  (match (ds/dist-sql-start (ds/make-distsqlconfig n -1000 1000 "" "" "")) ((res/Ok c) c) ((res/Err e) (error e))))
+
+;; Columns, rows and tag of a one-shot statement, or "ERR <text>".
+(def- show ((cl ds/DistSqlCluster) (q str)) -> str (!actors !io)
+  (match (ds/dist-sql-run cl q)
+    ((res/Ok r) (cat (str (ds/distresult-cols r)) " " (str (ds/distresult-rows r)) " " (ds/distresult-tag r)))
+    ((res/Err e) (cat "ERR " e))))
+
+;; Run a statement that must succeed (raises with the SQL on failure).
+(def- must ((cl ds/DistSqlCluster) (q str)) -> bool (!actors !io)
+  (match (ds/dist-sql-run cl q) ((res/Ok _) t) ((res/Err e) (error (cat q " => " e)))))
+
+;; Rows of a one-shot statement (nil on error).
+(def- rows-of ((cl ds/DistSqlCluster) (q str)) -> (list (list dbt/DbVal)) (!actors !io)
+  (match (ds/dist-sql-run cl q) ((res/Ok r) (ds/distresult-rows r)) (_ nil)))
+
+;; Error text of a one-shot statement ("" on success).
+(def- err-of ((cl ds/DistSqlCluster) (q str)) -> str (!actors !io)
+  (match (ds/dist-sql-run cl q) ((res/Ok _) "") ((res/Err e) e)))
+
+;; Seed rows spread over all four shards of [-1000, 1000): shard 0 holds three NULL v (and the only v = 1), the largest
+;; v sits at the smallest id of shard 2, and -0.0 / 0.0 live on different shards.
+(def- seed ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((_ (must cl "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, w REAL, s TEXT)"))
+         (_ (must cl "INSERT INTO t (id, g, v, w, s) VALUES (-900, 1, NULL, -0.0, NULL), (-800, 2, NULL, 1.5, 'b')"))
+         (_ (must cl "INSERT INTO t (id, g, v, w, s) VALUES (-700, 1, NULL, 2.0, 'a'), (-600, 3, 1, 0.5, 'B')"))
+         (_ (must cl "INSERT INTO t (id, g, v, w, s) VALUES (-400, 2, 9, NULL, 'c'), (-10, 1, -7, 3.0, 'a')"))
+         (_ (must cl "INSERT INTO t (id, g, v, w, s) VALUES (10, 3, 100, 0.0, 'z'), (20, 2, 6, 1.5, NULL), (30, 1, 7, -1.0, 'A')"))
+         (_ (must cl "INSERT INTO t (id, g, v, w, s) VALUES (600, 2, 3, NULL, 'b'), (999, 3, 8, 2.0, 'c')"))
+         (_ (must cl "CREATE TABLE Mixed (ID INTEGER PRIMARY KEY, Val INTEGER)"))
+         (_ (must cl "INSERT INTO Mixed (ID, Val) VALUES (-900, 4), (5, 1)"))
+         (_ (must cl "INSERT INTO mixed (id, val) VALUES (700, 3)"))
+         (_ (must cl "INSERT INTO MIXED VALUES (-100, 2)"))
+         (_ (must cl "UPDATE Mixed SET Val = Val + 10 WHERE ID = 700")))
+    (must cl "DELETE FROM mixed WHERE id = -100")))
+
+;; Statements whose 4-shard answer (columns and rows) must equal the 1-shard answer exactly.
+(def- diff-queries () -> (list str)
+  (list "SELECT v FROM t ORDER BY v LIMIT 3" "SELECT v FROM t ORDER BY v DESC LIMIT 3"
+        "SELECT id, v FROM t ORDER BY v, id" "SELECT id, v FROM t ORDER BY v DESC, id DESC LIMIT 4 OFFSET 1"
+        "SELECT id, s FROM t ORDER BY s, id LIMIT 5" "SELECT id, w FROM t ORDER BY w DESC, id LIMIT 4"
+        "SELECT v AS id FROM t ORDER BY id DESC LIMIT 2" "SELECT lower(s) AS ls, id FROM t ORDER BY ls, id"
+        "SELECT DISTINCT g FROM t GROUP BY g, v ORDER BY g" "SELECT total(v) FROM t" "SELECT g, total(v) FROM t GROUP BY g ORDER BY g"
+        "SELECT MIN(v, g) AS m, id FROM t ORDER BY id" "SELECT COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v), Count(s) FROM t"
+        "SELECT \"count\"(*) FROM t" "SELECT s, COUNT(*) FROM t GROUP BY s ORDER BY s" "SELECT w, COUNT(*) FROM t GROUP BY w ORDER BY w"
+        "SELECT DISTINCT w FROM t ORDER BY w" "SELECT MIN(s), MAX(s), MIN(w), MAX(w) FROM t"
+        "SELECT g, MIN(v), MAX(v) FROM t GROUP BY g ORDER BY g" "SELECT SUM(v) AS Total, g FROM t GROUP BY g ORDER BY Total"
+        "SELECT * FROM Mixed ORDER BY ID" "SELECT VAL FROM Mixed WHERE id = 5" "SELECT SUM(Val) AS Tot, COUNT(*) FROM Mixed"
+        "SELECT Val, ID FROM Mixed ORDER BY Val DESC, id" "SELECT t.* FROM t ORDER BY id DESC LIMIT 3"
+        "SELECT * FROM t ORDER BY v, id LIMIT 4" "SELECT DISTINCT s FROM t ORDER BY s LIMIT 3"
+        "INSERT INTO t (id, g, v, w, s) VALUES (15, 1, 2, 0.25, 'q'), (950, 2, 4, 0.75, 'r') RETURNING id, v, s"
+        "SELECT COUNT(*), SUM(v) FROM t"))
+
+;; Number of statements whose two answers differ (each mismatch printed).
+(def- diff-loop ((a ds/DistSqlCluster) (b ds/DistSqlCluster) (qs (list str)) (bad i64)) -> i64 (!actors !io)
+  (if (null qs) bad
+    (let* ((x (show a (car qs))) (y (show b (car qs))) (same (and (equal x y) (fx< (string-find y "ERR " 0) 0))))
+      (diff-loop a b (cdr qs)
+        (if same bad (let ((_ (print (cat "  [diff] " (car qs) "\n    1-shard: " x "\n    4-shard: " y)))) (fx+ bad 1)))))))
+
+;; Wall-clock milliseconds a one-shot statement takes, with its error text.
+(def- timed-err ((cl ds/DistSqlCluster) (q str)) -> (pair i64 str) (!actors !io)
+  (let* ((t0 (net/acr-monotonic-ns)) (e (err-of cl q))) (cons (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000) e)))
+
+;; Router regressions: differential answers, refused group_concat and fail-fast cross-shard key moves.
+(def- t-router () -> bool (!actors !io !fs !fs-ro !try)
+  (let* ((one (start 1)) (four (start 4)) (_ (seed one)) (_ (seed four))
+         (nd (diff-loop one four (diff-queries) 0))
+         (a (check (cat "4-shard scatter-gather equals the 1-shard engine on " (str (len (diff-queries))) " statements ("
+                        (str nd) " differ)") (fx= nd 0)))
+         (gc (err-of four "SELECT group_concat(s) FROM t"))
+         (b (check "group_concat over several shards is refused as unsupported instead of one row per shard"
+                   (and (fx>= (string-find gc "unsupported" 0) 0)
+                        (equal (show four "SELECT group_concat(s) FROM t WHERE id = 10") (show one "SELECT group_concat(s) FROM t WHERE id = 10")))))
+         (mv (timed-err four "INSERT INTO t (id, g) VALUES (10, 0) ON CONFLICT (id) DO UPDATE SET id = 900"))
+         (c (check (cat "a write moving a row to another shard fails fast, non-retryable (" (str (car mv)) " ms: " (cdr mv) ")")
+                   (and (fx< (car mv) 1000) (fx>= (string-find (cdr mv) "unsupported" 0) 0)
+                        (equal (show four "SELECT id, v FROM t WHERE id = 10 OR id = 900 ORDER BY id")
+                               (show one "SELECT id, v FROM t WHERE id = 10 OR id = 900 ORDER BY id")))))
+         (mv2 (timed-err four "UPDATE t SET v = 1 WHERE id = 20"))
+         (d (check "in-shard writes still succeed after the refused move" (equal (cdr mv2) "")))
+         (_ (ds/dist-sql-stop one)) (_ (ds/dist-sql-stop four)))
+    (and a b c d)))
+
+;; True when routes tile [lo, hi) contiguously in key order.
+(def- tiles-p ((bs (list (pair i64 i64))) (lo i64) (hi i64)) -> bool
+  (cond ((null bs) nil)
+        ((not (fx= (car (car bs)) lo)) nil)
+        ((null (cdr bs)) (fx= (cdr (car bs)) hi))
+        (t (and (fx< (car (car bs)) (cdr (car bs))) (tiles-p (cdr bs) (cdr (car bs)) hi)))))
+
+;; A cluster over the widest key range [-(2^60 - 1), 2^60 - 1) starts (hi - lo no longer wraps) and routes the extreme
+;; 18-digit keys of both signs.
+(def- t-wide () -> bool (!actors !io !fs !fs-ro !try)
+  (let ((r (ds/dist-sql-start (ds/make-distsqlconfig 4 -1152921504606846975 1152921504606846975 "" "" ""))))
+    (match r
+      ((res/Err e) (check (cat "4-shard cluster over the full 61-bit key range starts (" e ")") nil))
+      ((res/Ok cl)
+       (let* ((_ (must cl "CREATE TABLE k (id INTEGER PRIMARY KEY, v INTEGER)"))
+              (_ (must cl "INSERT INTO k (id, v) VALUES (-999999999999999999, 1), (-1, 2), (0, 3), (999999999999999999, 4)"))
+              (ok (and (tiles-p (ds/dist-sql-shard-bounds cl) -1152921504606846975 1152921504606846975)
+                       (equal (rows-of cl "SELECT COUNT(*), SUM(v) FROM k") (list (list (dbt/DbInt 4) (dbt/DbInt 10))))
+                       (equal (rows-of cl "SELECT v FROM k WHERE id = -999999999999999999") (list (list (dbt/DbInt 1))))
+                       (equal (rows-of cl "SELECT v FROM k WHERE id = 999999999999999999") (list (list (dbt/DbInt 4))))))
+              (_ (ds/dist-sql-stop cl)))
+         (check "4-shard cluster over the full 61-bit key range tiles it and routes extreme keys of both signs" ok))))))
+
+;; ===== PG v3 frontend through a raw wire client =====
+
+;; Big-endian 16-bit field.
+(def- be16 ((v i64)) -> str (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Big-endian 32-bit field (two's complement for negatives).
+(def- be32 ((v i64)) -> str (cat (be16 (fxand (fxshr v 16) 65535)) (be16 (fxand v 65535))))
+
+;; NUL-terminated string.
+(def- cz ((s str)) -> str (cat s (bytes-byte 0)))
+
+;; One frontend message.
+(def- fe ((tag str) (body str)) -> str (cat tag (be32 (fx+ 4 (len body))) body))
+
+;; Concatenated big-endian fields of width 2 or 4.
+(def- bes ((xs (list i64)) (w i64) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bes (cdr xs) w (cons (if (fx= w 2) (be16 (car xs)) (be32 (car xs))) acc))))
+
+;; Length-prefixed Bind values (nil is SQL NULL).
+(def- bind-vals ((vs (list (? str))) (acc (list str))) -> str
+  (if (null vs) (bytes-concat (reverse acc))
+    (let ((v (car vs))) (bind-vals (cdr vs) (cons (if (null v) (be32 -1) (cat (be32 (len v)) v)) acc)))))
+
+;; Messages up to and including ReadyForQuery (or EOF / a 10 s silence), as (tag . body) pairs.
+(def- recv-z ((fd i64) (buf str) (acc (list (pair i64 str)))) -> (list (pair i64 str)) !io
+  (if (and (fx>= (len buf) 5) (fx>= (len buf) (fx+ 1 (bytes-u32be-at buf 1))))
+    (let* ((n (fx+ 1 (bytes-u32be-at buf 1))) (m (cons (byte buf 0) (sub buf 5 n))))
+      (if (fx= (car m) 90) (reverse (cons m acc)) (recv-z fd (sub buf n (len buf)) (cons m acc))))
+    (let ((ch (net/acr-tcp-read-opt fd 65536 10000)))
+      (if (or (null ch) (fx= (len ch) 0)) (reverse acc) (recv-z fd (cat buf ch) acc)))))
+
+;; True when some message has tag tg.
+(def- has-tag ((ms (list (pair i64 str))) (tg i64)) -> bool (and (not (null ms)) (or (fx= (car (car ms)) tg) (has-tag (cdr ms) tg))))
+
+;; Connect and finish the trust startup handshake: the fd, or -1.
+(def- pg-open ((port i64)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd) -1
+      (let* ((sp (cat (cz "user") (cz "r111") (cz "database") (cz "dist") (bytes-byte 0)))
+             (_ (net/acr-tcp-write-opt fd (cat (be32 (fx+ 8 (len sp))) (be32 196608) sp) 5000)))
+        (if (has-tag (recv-z fd "" nil) 90) fd (let ((_ (net/acr-tcp-close fd))) -1))))))
+
+;; Send bytes and collect the replies up to ReadyForQuery.
+(def- pg-rt ((fd i64) (bs str)) -> (list (pair i64 str)) !io
+  (let ((_ (net/acr-tcp-write-opt fd bs 5000))) (recv-z fd "" nil)))
+
+;; Simple Query round trip.
+(def- pg-q ((fd i64) (sql str)) -> (list (pair i64 str)) !io (pg-rt fd (fe "Q" (cz sql))))
+
+;; Parse + Bind + Execute (count times) + Sync of an unnamed statement with typed parameters and result formats.
+(def- pg-ext ((fd i64) (sql str) (oids (list i64)) (fmts (list i64)) (vals (list (? str))) (rfmts (list i64)) (count i64))
+    -> (list (pair i64 str)) !io
+  (pg-rt fd (cat (fe "P" (cat (cz "") (cz sql) (be16 (len oids)) (bes oids 4 nil)))
+                 (fe "B" (cat (cz "") (cz "") (be16 (len fmts)) (bes fmts 2 nil) (be16 (len vals)) (bind-vals vals nil)
+                              (be16 (len rfmts)) (bes rfmts 2 nil)))
+                 (if (fx> count 1) (fe "E" (cat (cz "") (be32 0))) "") (fe "E" (cat (cz "") (be32 0))) (fe "S" ""))))
+
+;; Text cells of one DataRow body.
+(def- row-cells ((b str) (pos i64) (n i64) (acc (list (? str)))) -> (list (? str))
+  (if (fx<= n 0) (reverse acc)
+    (let ((l (bytes-u32be-at b pos)))
+      (if (fx= l 4294967295) (row-cells b (fx+ pos 4) (fx- n 1) (cons nil acc))
+        (row-cells b (fx+ (fx+ pos 4) l) (fx- n 1) (cons (sub b (fx+ pos 4) (fx+ (fx+ pos 4) l)) acc))))))
+
+;; Cells of every DataRow.
+(def- data-rows ((ms (list (pair i64 str))) (acc (list (list (? str))))) -> (list (list (? str)))
+  (cond ((null ms) (reverse acc))
+        ((fx= (car (car ms)) 68) (data-rows (cdr ms) (cons (row-cells (cdr (car ms)) 2 (bytes-u16be-at (cdr (car ms)) 0) nil) acc)))
+        (t (data-rows (cdr ms) acc))))
+
+;; SQLSTATE field of an ErrorResponse body from pos.
+(def- err-field ((b str) (pos i64)) -> str
+  (if (or (fx>= pos (len b)) (fx= (byte b pos) 0)) ""
+    (let ((z (bytes-find-byte b (fx+ pos 1) 0)))
+      (cond ((fx< z 0) "") ((fx= (byte b pos) 67) (sub b (fx+ pos 1) z)) (t (err-field b (fx+ z 1)))))))
+
+;; SQLSTATEs of every ErrorResponse.
+(def- err-codes ((ms (list (pair i64 str))) (acc (list str))) -> (list str)
+  (cond ((null ms) (reverse acc)) ((fx= (car (car ms)) 69) (err-codes (cdr ms) (cons (err-field (cdr (car ms)) 0) acc))) (t (err-codes (cdr ms) acc))))
+
+;; Raw bytes of a list of byte values.
+(def- raw ((bs (list i64))) -> str (bytes-concat (raw-loop bs nil)))
+
+;; Fold of raw.
+(def- raw-loop ((bs (list i64)) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc) (raw-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Binary parameters decode by OID (int8, float8, bool, int2, text); unsupported types and out-of-range int8 fail.
+(def- t-pg-binary ((fd i64)) -> bool !io
+  (let* ((_ (pg-q fd "CREATE TABLE p (id INTEGER PRIMARY KEY, r REAL, b INTEGER, n INTEGER, s TEXT)"))
+         (ins (pg-ext fd "INSERT INTO p (id, r, b, n, s) VALUES ($1, $2, $3, $4, $5)" (list 20 701 16 21 25) (list 1)
+                      (list (raw (list 0 0 0 0 0 0 0 5)) (raw (list 63 248 0 0 0 0 0 0)) (raw (list 1)) (raw (list 1 44)) "x'y") nil 1))
+         (got (data-rows (pg-q fd "SELECT r, b, n, s FROM p WHERE id = 5") nil))
+         (a (check (cat "binary float8 / bool / int2 / text Bind parameters decode by type OID (" (str got) ")")
+                   (and (null (err-codes ins nil)) (fx= (len got) 1) (equal (nth 0 (car got)) "1.5")
+                        (member (nth 1 (car got)) (list "1" "t")) (equal (nth 2 (car got)) "300") (equal (nth 3 (car got)) "x'y"))))
+         (big (pg-ext fd "INSERT INTO p (id, n) VALUES ($1, $2)" (list 20 20) (list 1)
+                      (list (raw (list 0 0 0 0 0 0 0 6)) (raw (list 16 0 0 0 0 0 0 0))) nil 1))
+         (b (check "binary int8 2^60 is refused (22003) instead of wrapping to -2^60"
+                   (and (equal (err-codes big nil) (list "22003")) (null (data-rows (pg-q fd "SELECT n FROM p WHERE id = 6") nil)))))
+         (dt (pg-ext fd "SELECT id FROM p WHERE id = $1" (list 1082) (list 1) (list (raw (list 0 0 0 5))) nil 1))
+         (rf (pg-ext fd "SELECT id FROM p WHERE id = $1" (list 23) (list 0) (list "5") (list 1) 1))
+         (c (check "binary parameters of an unsupported type and binary result formats fail with 0A000, no rows"
+                   (and (equal (err-codes dt nil) (list "0A000")) (equal (err-codes rf nil) (list "0A000")) (null (data-rows rf nil))))))
+    (and a b c)))
+
+;; Text parameters PostgreSQL rejects (float "abc", bool "maybe", float 1e999) fail instead of storing 0.0 / FALSE / NULL.
+(def- t-pg-text ((fd i64)) -> bool !io
+  (let* ((q "INSERT INTO p (id, r, b) VALUES ($1, $2, $3)")
+         (bad-f (pg-ext fd q (list 23 701 16) nil (list "9" "abc" "true") nil 1))
+         (bad-b (pg-ext fd q (list 23 701 16) nil (list "9" "1.0" "maybe") nil 1))
+         (inf (pg-ext fd q (list 23 701 16) nil (list "9" "1e999" "true") nil 1))
+         (ok (pg-ext fd q (list 23 701 16) nil (list "10" " 2.5 " " off") nil 1))
+         (got (data-rows (pg-q fd "SELECT id, r, b FROM p WHERE id = 9 OR id = 10 ORDER BY id") nil)))
+    (check (cat "malformed float / bool and non-finite float text parameters fail (22P02, 22003); valid ones decode ("
+                (str got) ")")
+           (and (equal (err-codes bad-f nil) (list "22P02")) (equal (err-codes bad-b nil) (list "22P02"))
+                (equal (err-codes inf nil) (list "22003")) (null (err-codes ok nil))
+                (fx= (len got) 1) (equal (nth 0 (car got)) "10") (equal (nth 1 (car got)) "2.5") (member (nth 2 (car got)) (list "0" "f"))))))
+
+;; A multi-statement Simple Query is one implicit transaction: a failing third statement leaves nothing applied, a
+;; successful batch commits every statement across shards and reads its own writes.
+(def- t-pg-implicit ((fd i64)) -> bool !io
+  (let* ((_ (pg-q fd "CREATE TABLE ib (id INTEGER PRIMARY KEY, v INTEGER)"))
+         (bad (pg-q fd "INSERT INTO ib (id, v) VALUES (-900, 1); INSERT INTO ib (id, v) VALUES (900, 2); INSERT INTO nosuch (id) VALUES (3)"))
+         (n0 (data-rows (pg-q fd "SELECT COUNT(*) FROM ib") nil))
+         (good (pg-q fd "INSERT INTO ib (id, v) VALUES (-900, 1); INSERT INTO ib (id, v) VALUES (900, 2); SELECT SUM(v) FROM ib"))
+         (n1 (data-rows (pg-q fd "SELECT COUNT(*), SUM(v) FROM ib") nil)))
+    (check (cat "a failing multi-statement Simple Query rolls back its earlier statements (" (str n0) " then " (str n1) ")")
+           (and (equal (err-codes bad nil) (list "42P01")) (equal n0 (list (list "0"))) (null (err-codes good nil))
+                (equal (data-rows good nil) (list (list "3"))) (equal n1 (list (list "2" "3")))))))
+
+;; A finished portal never re-runs: a second Execute of an UPDATE fails (55000), of a SELECT returns no rows.
+(def- t-pg-portal ((fd i64)) -> bool !io
+  (let* ((up (pg-ext fd "UPDATE p SET n = n + 1 WHERE id = $1" (list 23) nil (list "5") nil 2))
+         (n (data-rows (pg-q fd "SELECT n FROM p WHERE id = 5") nil))
+         (sel (pg-ext fd "SELECT n FROM p WHERE id = $1" (list 23) nil (list "5") nil 2)))
+    (check (cat "a second Execute of a finished portal applies nothing (n = " (str n) ", " (str (err-codes up nil)) ")")
+           (and (equal n (list (list "301"))) (equal (err-codes up nil) (list "55000")) (equal (data-rows sel nil) (list (list "301")))))))
+
+;; Open count connections through the handshake (fds; -1 for a refused one).
+(def- open-many ((port i64) (count i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= count 0) acc (open-many port (fx- count 1) (cons (pg-open port) acc))))
+
+;; Close every fd.
+(def- close-all ((fds (list i64))) -> bool !io
+  (or (null fds) (let ((_ (if (fx>= (car fds) 0) (net/acr-tcp-close (car fds)) nil))) (close-all (cdr fds)))))
+
+;; Poll until a fresh connection completes the handshake (the accept loop survived and released its slots).
+(def- reopen ((port i64) (tries i64)) -> bool (!actors !io)
+  (let ((fd (pg-open port)))
+    (cond ((fx>= fd 0) (net/acr-tcp-close fd)) ((fx<= tries 0) nil) (t (let ((_ (recv-match ((:after 100) t)))) (reopen port (fx- tries 1)))))))
+
+;; 64 live connections are admitted, the 65th gets FATAL 53300; a silent client is dropped by the startup deadline.
+(def- t-pg-limits ((port i64)) -> bool (!actors !io)
+  (let* ((fds (open-many port 64 nil)) (ok64 (fx= (len (filter-ok fds nil)) 64))
+         (fd65 (net/acr-tcp-connect-opt "127.0.0.1" port 5000))
+         (m65 (if (null fd65) nil (pg-rt fd65 (cat (be32 8) (be32 196608)))))
+         (a (check "64 connections are admitted and the 65th is refused with FATAL 53300"
+                   (and ok64 (equal (err-codes m65 nil) (list "53300")))))
+         (_ (if (null fd65) nil (net/acr-tcp-close fd65))) (_ (close-all fds))
+         (b (check "the listener keeps serving once connections close" (reopen port 50)))
+         (idle (net/acr-tcp-connect-opt "127.0.0.1" port 5000)) (t0 (net/acr-monotonic-ns))
+         (eof (if (null idle) nil (net/acr-tcp-read-opt idle 64 20000))) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (_ (if (null idle) nil (net/acr-tcp-close idle)))
+         (c (check (cat "a client that never sends its startup packet is dropped by the 10 s deadline (" (str ms) " ms)")
+                   (and (equal eof "") (fx< ms 15000)))))
+    (and a b c)))
+
+;; Fds that completed the handshake.
+(def- filter-ok ((fds (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null fds) acc) ((fx>= (car fds) 0) (filter-ok (cdr fds) (cons (car fds) acc))) (t (filter-ok (cdr fds) acc))))
+
+;; PG frontend regressions on a fresh 4-shard cluster.
+(def- t-pg () -> bool (!actors !io !fs !fs-ro !try)
+  (let ((cl (start 4)))
+    (match (dpg/dist-sql-pg-serve cl 0)
+      ((res/Err e) (check (cat "PG listener: " e) nil))
+      ((res/Ok srv)
+       (let* ((port (dpg/distpgserver-port srv)) (fd (pg-open port))
+              (a (and (check "raw client completes the v3.0 handshake" (fx>= fd 0)) (t-pg-binary fd) (t-pg-text fd) (t-pg-portal fd) (t-pg-implicit fd)))
+              (_ (if (fx>= fd 0) (net/acr-tcp-close fd) nil)) (b (t-pg-limits port))
+              (_ (dpg/dist-sql-pg-stop srv)) (_ (ds/dist-sql-stop cl)))
+         (and a b))))))
+
+;; Entry: router and PG frontend sections; a raised error fails the suite.
+(def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !try)
+  (let* ((r (xa-try (lambda () (let* ((a (t-router)) (w (t-wide)) (b (t-pg))) (and a w b))))) (ok (and (eq (at r 0) 'ok) (at r 1))))
+    (progn (if (eq (at r 0) 'ok) nil (print (at r 1)))
+           (print (if ok "[PASS] r111_dist_sql_audit_test" "[FAIL] r111_dist_sql_audit_test")) (if ok 0 1))))
