@@ -194599,7 +194599,6 @@ uE U2 ^ !uE0 xA8w
                  (and (equal bn "f64p") (equal inner "f64"))
                  (and (equal bn "numberp") (or (equal inner "i64") (equal inner "int")))
                  (and (equal bn "integerp") (or (equal inner "i64") (equal inner "int")))
-                 (and (equal bn "fixnump") (equal inner "i64"))
                  (and (equal bn "symbolp") (equal inner "sym"))
                  (and (equal bn "slicep") (equal inner "slice"))
                  (and (equal bn "strbufp") (equal inner "strbuf"))
