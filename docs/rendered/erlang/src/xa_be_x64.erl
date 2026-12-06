@@ -548,6 +548,7 @@ xa_be_x64_rt_fixed_arity_b_lo(RtName, C5) ->
             (RtName =:= "rt_b_f64_eq") orelse
             (RtName =:= "rt_b_f64_vec_ref") orelse
             (RtName =:= "rt_b_f64_vec_dot") orelse
+            (RtName =:= "rt_b_f64_vec_dot_u") orelse
             (RtName =:= "rt_b_f64_vec_add") orelse
             (RtName =:= "rt_b_f64_vec_mul") orelse
             (RtName =:= "rt_b_f64_vec_scale") orelse
@@ -573,6 +574,7 @@ xa_be_x64_rt_fixed_arity_b_lo(RtName, C5) ->
                 (RtName =:= "rt_b_f64_vec_from_list") orelse
                 (RtName =:= "rt_b_f64_vec_len") orelse
                 (RtName =:= "rt_b_f64_vec_sum") orelse
+                (RtName =:= "rt_b_f64_vec_sum_u") orelse
                 (RtName =:= "rt_b_f32_vec_from_list") orelse
                 (RtName =:= "rt_b_f32_vec_len") orelse
                 (RtName =:= "rt_b_f32_vec_sum")) of

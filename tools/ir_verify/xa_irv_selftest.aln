@@ -274,7 +274,7 @@
       (list 0 "xfn_r28_pos_1") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5)
       (list 15 11 "xfn_r28_pos_1") (list 4 0 8) (list 7 "rt_tail_guard"))))
 
-;; Positive MIR fixtures 03, entries 32-45 of xav-air-mir-positive-tests, in original suite order.
+;; Positive MIR fixtures 03, entries 32-46 of xav-air-mir-positive-tests, in original suite order.
 (def- xav-air-mir-pos-group-03 () -> list
   (list
     ;; a handler that overwrites r11 before storing it
@@ -357,6 +357,10 @@
     (xav-amir-pos "air-mir-pos-o2r37-entries-named-like-data" "xfn_o2r37_pos_4" 0 t
       (list 0 "xfn_o2r37_pos_4") (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 "xfn:foo_xjtbl_1") (list 59 11)
       (list 15 11 "std_xfn:foo_xclo_1") (list 59 11) (list 1 4 5) (list 19 5) (list 21))
+    ;; Neon 98cef53d HIGH-1: the 64-bit rotate `ror r64, imm8` the AIR-L rotate idiom selects (op 183) passes the
+    ;; MIR shape pre-check (xav-amir-shape-err) and every later pass (negatives 675, 676)
+    (xav-amir-pos "air-mir-pos-r16-ror64-op183" "xfn_r16r_pos_1" 0 t
+      (list 0 "xfn_r16r_pos_1") (list 1 0 7) (list 183 0 33) (list 1 1 6) (list 183 1 1) (list 183 1 63) (list 21))
     ;; opus-2 R36 LOW-2: a quad-label data word control never reaches may name a static object or a function entry,
     ;; the label classes lea-rip takes (negatives 669 to 672)
     (xav-amir-pos "air-mir-pos-o2r37-quad-label-lrip-classes" "xfn_o2r37_pos_5" 0 t
@@ -1106,7 +1110,9 @@
     (cons "air-mir-neg-o2r37-l2-quad-acr-global" "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global")
     (cons "air-mir-neg-o2r37-l2-quad-undefined-numeric" "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999")
     (cons "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")))
+    (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183")
+    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..183: 182")))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.

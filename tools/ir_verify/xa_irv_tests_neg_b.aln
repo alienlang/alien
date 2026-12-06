@@ -2330,7 +2330,14 @@
     ;; 674. ... as is rt_w1d_in_nursery's
     (xav-amir-neg "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674" 1 t
       (list 0 "xfn_r16w_674") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
-      (list 9 "rt_w1d_in_nursery") (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))))
+      (list 9 "rt_w1d_in_nursery") (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    ;; 675. Neon 98cef53d HIGH-1: a 64-bit rotate `(183 r k)` takes counts 0..63 only
+    (xav-amir-neg "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675" 0 t
+      (list 0 "xfn_r16r_675") (list 1 0 7) (list 183 0 64) (list 21))
+    ;; 676. Neon 98cef53d CRITICAL-1: op 182 is the Win64 page-probe pseudo-op the COFF emitter inserts after MIR, so
+    ;;      it is never a MIR instruction (as op 182 a rotate encoded as `test [rsp+d], rsp` on Win64)
+    (xav-amir-neg "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676" 0 t
+      (list 0 "xfn_r16r_676") (list 1 0 7) (list 182 0 33) (list 21))))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -151,6 +151,10 @@ function xaInstSize(ins, pos) {
       } else {
         return 3n;
       }
+    }
+    case 183n:
+    {
+      return 4n;
     }
     case 138n:
     {
@@ -1301,6 +1305,14 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       return xaEncRor32Raw(nth(1n, ins), nth(2n, ins), acc);
     }
+    case 183n:
+    {
+      return xaEncRor64Raw(nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 182n:
+    {
+      throw new Error("xa-enc-inst-raw: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object");
+    }
     case 138n:
     {
       return xaEncBswap32Raw(nth(1n, ins), acc);
@@ -1603,6 +1615,17 @@ function xaEncRor32Raw(dst, cnt, acc) {
     return cons(xaPk4(65n, 193n, mrm, c), acc);
   } else {
     return cons(xaPk3(193n, mrm, c), acc);
+  }
+}
+
+/** Encode the 64-bit rotate `ror r64, imm8` (REX.W 0xC1 /1 ib, always 4 bytes) emitted for the AIR-L rotate idiom. */
+function xaEncRor64Raw(dst, cnt, acc) {
+  const d = xaChkReg16(dst, "ror-ri64");
+  const mrm = xaModrm(3n, 1n, xaRegLo(d));
+  if (((cnt >= 0n) && (cnt <= 63n))) {
+    return cons(xaPk4(xaRex(1n, 0n, 0n, xaRegHi(d)), 193n, mrm, cnt), acc);
+  } else {
+    throw new Error(("ror-ri64: rotate count out of range 0..63: " + al_str(cnt)));
   }
 }
 
@@ -4723,6 +4746,7 @@ function xaObjX64UnwPreOkP(ins) {
     case 120n:
     case 132n:
     case 135n:
+    case 137n:
     case 138n:
     case 139n:
     case 141n:
@@ -4730,6 +4754,7 @@ function xaObjX64UnwPreOkP(ins) {
     case 145n:
     case 148n:
     case 163n:
+    case 183n:
     {
       const d = nth(1n, ins);
       return al_bool((!(al_equal(d, 4n) || al_equal(d, 5n))));

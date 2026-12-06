@@ -112,6 +112,13 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     xaire_ok_star_((fv(xaire_rt_unbox_f64(nth(0, vals), dgen, mem)))(), (true, vec![xaire_mk_f64(fv)]))
                 )
             }
+            "rt_b_f64_vec_sum_u" | "rt_b_f64_vec_dot_u" => {
+                let bname = (if (rname == "rt_b_f64_vec_sum_u") { "rt_b_f64_vec_sum" } else { "rt_b_f64_vec_dot" });
+                xaire_ok_star_(
+                    (rs(xaire_call_packed_rt(bname, xaire_packed_rt_spec(bname), vals, st)))(),
+                    xaire_ok_star_((fv(xaire_rt_unbox_f64(head(rs), dgen, mem)))(), (true, vec![xaire_mk_f64(fv)]))
+                )
+            }
             "rt_val_to_i64" | "rt_val_to_raw_i64" => {
                 xaire_req_arity(
                     1,
