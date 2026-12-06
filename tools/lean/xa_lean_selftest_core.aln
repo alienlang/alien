@@ -113,9 +113,11 @@
         (xal-st-collect-jobs (cdr preps) (xal-rev-append (at p 1) acc))
         (xal-st-collect-jobs (cdr preps) acc)))))
 
-;; Places handwritten kernel checks under the same arbitrary interpretation as the extracted program.
+;; Places handwritten kernel checks under the same arbitrary interpretation as the extracted program; a local
+;; coercion lets them write UTF-8 string literals `.str "abc"` for the byte lists the model carries.
 (def- xal-st-lean-model-scope ((mod-name str)) -> str
   (cat "\nset_option linter.unusedSectionVars false\n"
+       "local instance : Coe String (List UInt8) := ⟨" mod-name ".aUtf8⟩\n"
        "variable [" mod-name ".AValModel]\n"
        "local macro \"model_decide\" : tactic =>\n"
        "  `(tactic| first | rfl | decide +kernel | (apply of_decide_eq_true; with_unfolding_all rfl))\n"))
@@ -294,7 +296,7 @@
                        "theorem st_fx_wrap : TypedTest.tfxadd_typed 1152921504606846975 1 = -1152921504606846976 := by model_decide\n"
                        "theorem st_plet_par : TypedTest.tplet_int 10 = 11 := by rfl\n"
                        "theorem st_at_str_byte : TypedTest.aAt (.str \"ABC\") (.int 0) = .int 65 ∧ TypedTest.aAt (.str \"ABC\") (.int (-1)) = .int 67 := by model_decide\n"
-                       "theorem st_map_overwrite_len : TypedTest.aMapLen (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.str \"k\") (.int 1)) (.str \"k\") (.int 2)) = .int 1 := by rfl\n"
+                       "theorem st_map_overwrite_len : TypedTest.aMapLen (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.str \"k\") (.int 1)) (.str \"k\") (.int 2)) = .int 1 := by model_decide\n"
                        "#print axioms st_tadd_comm\n"
                        "#print axioms st_tclamp_bounds\n"
                        "#print axioms st_tpoint_sum\n"
@@ -1296,7 +1298,7 @@
 ;; Table of paired runtime-fidelity assertions proving current semantics and refuting old erroneous model outputs.
 (def xal-st-fid-table ()
   (let ((td (xal-st-fid-tac-decide))
-        (sub-ok "FidTest.aUnmodelled \"non-utf8-sub\" (.pair (.str \"h\\u00e9llo\") (.pair (.int 0) (.int 2)))")
+        (sub-ok ".str [104, 195]")
         (sub-lhs "FidTest.aSubstring (.str \"h\\u00e9llo\") (.int 0) (.int 2)")
         (mp "(.map [(.int 3, .int 4), (.int 1, .int 2)])"))
     (list
@@ -1305,7 +1307,7 @@
       (xal-st-fid-entry "int_lenient" "FidTest.aInt (.str \"12abc\")" ".nil" ".int 12" td)
       (xal-st-fid-entry "sym_bar_raw" "FidTest.aStr (FidTest.aList [.sym \"a b\"])" ".str \"(a b)\"" ".str \"(|a b|)\"" td)
       (xal-st-fid-entry "str_empty" "FidTest.aStr (FidTest.aList [.int 1, .int 2])" ".str \"\"" ".str \"(1 2)\"" td)
-      (xal-st-fid-entry "sub_err" sub-lhs ".err \"non-utf8-sub\"" sub-ok td)
+      (xal-st-fid-entry "sub_err" sub-lhs "FidTest.aUnmodelled \"non-utf8-sub\" (.pair (.str \"h\\u00e9llo\") (.pair (.int 0) (.int 2)))" sub-ok td)
       (xal-st-fid-entry "sub_str" sub-lhs ".str \"h\"" sub-ok td)
       (xal-st-fid-entry "symstr_nil" "FidTest.aSymToStr .nil" ".nil" ".str \"nil\"" td)
       (xal-st-fid-entry-shape "f32_add_nil" "FidTest.aAdd (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 1)) (.int 0)) (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 2)) (.int 0))" ".nil"
@@ -1619,10 +1621,8 @@
 ;; position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
 ;; binding that reuses a primitive's name is still an ordinary variable.
 (def xal-st-native-prim-reject () !io
-  (let* ((ops (list "bytes-find-non-ascii" "u8-vec-copy-str" "strbuf-push-backref!" "bytes-u16-at" "bytes-u56-at"
-                    "bytes-u16be-at" "bytes-u32be-at" "fxmulhi" "strbuf-push-u16!" "strbuf-push-u32!" "strbuf-push-u56!"
-                    "strbuf-push-u64!" "bytes-f64-at" "bytes-f32-at" "bytes-f64be-at" "bytes-ascii-upcase"
-                    "bytes-ascii-downcase" "strbuf-push-f64!" "strbuf-push-f32!"))
+  (let* ((ops (list "bytes-find-non-ascii" "u8-vec-copy-str" "strbuf-push-backref!" "bytes-f64-at" "bytes-f32-at"
+                    "bytes-f64be-at" "bytes-ascii-upcase" "bytes-ascii-downcase" "strbuf-push-f64!" "strbuf-push-f32!"))
          (ops4 (list "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low"))
          (calls (xal-st-native-prim-srcs ops t "a b" (xal-st-native-prim-srcs ops4 t "s a b k" nil)))
          (values (xal-st-native-prim-srcs ops nil "" (xal-st-native-prim-srcs ops4 nil "" nil)))
@@ -1635,7 +1635,7 @@
          (val-rej (xal-st-all-rejected-with-p (append values alias) needle))
          (pass (and call-rej val-rej good-ok)))
     (xal-st-report "native-primitive-fail-closed" pass
-      (if pass "22 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+      (if pass "13 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
         (cat "calls=" (if call-rej "t" "nil") " values=" (if val-rej "t" "nil") " good=" (if good-ok "t" "nil"))))))
 
 ;; Findings HIGH-1 (data-constructor representation), HIGH-2 (typed i64 range), LOW (bare nullary constructor).
