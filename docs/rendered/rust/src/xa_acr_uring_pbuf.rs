@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 18 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 20 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Return the environment key read once when the DEFER ring mode is chosen.
 // local
@@ -7,7 +9,8 @@ fn xa_acr_upb_data_forms() -> Val {
         vec![sym("data"), "acr_d_env_uring_pbuf", "raw", "ALIEN_ACR_URING_PBUF="],
         vec![sym("data"), "acr_d_env_uring_send_all", "raw", "ALIEN_ACR_URING_SEND_ALL="],
         vec![sym("data"), "acr_d_env_uring_accept", "raw", "ALIEN_ACR_URING_ACCEPT="],
-        vec![sym("data"), "acr_d_env_uring_batch", "raw", "ALIEN_ACR_URING_BATCH="]
+        vec![sym("data"), "acr_d_env_uring_batch", "raw", "ALIEN_ACR_URING_BATCH="],
+        vec![sym("data"), "acr_d_env_uring_send_pool_cap", "raw", "ALIEN_ACR_URING_SEND_POOL_CAP="]
     ]
 }
 
@@ -124,6 +127,31 @@ fn xa_acr_upb_ring_routines() -> Val {
                         vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_uring_accept_ok"]],
                         0,
                         sym("accept")
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("pc"),
+                            sym("i64"),
+                            vec![
+                                sym("call"),
+                                "rt_acr_parse_env_u64",
+                                vec![sym("val->i64"), vec![sym("data"), "acr_d_env_uring_send_pool_cap"]],
+                                30,
+                                4194304,
+                                0,
+                                8388608
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("store-rel"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_cap"]],
+                        0,
+                        vec![sym("+"), vec![sym("shr"), sym("pc"), 16], 1]
                     ]
                 ],
                 vec![sym("ret"), 12801]
@@ -368,6 +396,7 @@ fn xa_acr_upb_ring_routines() -> Val {
                         vec![sym("sys-void"), sym("munmap"), sym("m"), 524288]
                     ]
                 ],
+                vec![sym("call-void"), "rt_acr_upb_stg_drain"],
                 vec![sym("sys-void"), sym("munmap"), sym("r"), 8192]
             ]
         ],
@@ -4131,6 +4160,28 @@ fn xa_acr_upb_cancel_routines() -> Val {
                     ]
                 ]
             ],
+            vec![sym("if"), vec![sym("=="), sym("which"), 40], vec![sym("tailcall"), "rt_acr_upb_stg_cached"]],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("which"), 41],
+                vec![
+                    sym("ret"),
+                    vec![
+                        sym("load-acq"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_miss"]],
+                        0
+                    ]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("which"), 42],
+                vec![
+                    sym("ret"),
+                    vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_msg_cnt"]], 0]
+                ]
+            ],
             vec![
                 sym("if"),
                 vec![
@@ -4881,7 +4932,7 @@ fn xa_acr_upb_read_routines() -> Val {
                     ],
                     vec![
                         sym("let"),
-                        vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                        vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 144, 0],
                         vec![
                             sym("store"),
@@ -5116,10 +5167,10 @@ fn xa_acr_upb_read_routines() -> Val {
                         ],
                         vec![
                             sym("let"),
-                            vec![vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0]]],
+                            vec![vec![sym("m"), sym("i64"), vec![sym("call"), "rt_acr_upb_stg_get"]]],
                             vec![
                                 sym("if"),
-                                vec![sym("and"), vec![sym(">"), sym("m"), 0], vec![sym("u<="), sym("m"), -4096]],
+                                vec![sym("!="), sym("m"), 0],
                                 vec![
                                     sym("let"),
                                     vec![
@@ -5137,7 +5188,7 @@ fn xa_acr_upb_read_routines() -> Val {
                                             ]
                                         ]
                                     ],
-                                    vec![sym("sys-void"), sym("munmap"), sym("m"), 65536],
+                                    vec![sym("call-void"), "rt_acr_upb_stg_put", sym("m")],
                                     vec![sym("ret"), sym("v")]
                                 ]
                             ]
@@ -6158,6 +6209,202 @@ fn xa_acr_upb_splice_routines() -> Val {
     ]
 }
 
+/// Return the staging slab pool: a lock-free array of up to 128 cached 64 KiB mappings (default 4 MiB, set by
+/// ALIEN_ACR_URING_SEND_POOL_CAP in bytes, 0 disables) so > 4 KiB io_uring writes and large reads map nothing per call.
+// local
+fn xa_acr_upb_stg_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_acr_upb_stg_get",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("n"),
+                        sym("i64"),
+                        vec![
+                            sym("-"),
+                            vec![
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_cap"]],
+                                0
+                            ],
+                            1
+                        ]
+                    ],
+                    vec![sym("base"), sym("i64"), vec![sym("sym-addr"), "acr_upb_stg_slots"]],
+                    vec![sym("i"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), sym("n")],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sp"), sym("i64"), vec![sym("+"), sym("base"), vec![sym("shl"), sym("i"), 3]]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 0], 0],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("p"), sym("i64"), vec![sym("xchg"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 0, 0]]],
+                                vec![sym("if"), vec![sym("!="), sym("p"), 0], vec![sym("ret"), sym("p")]]
+                            ]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                ],
+                vec![
+                    sym("xadd"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_miss"]],
+                    0,
+                    1
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
+                        vec![sym("ret"), 0]
+                    ],
+                    vec![sym("ret"), sym("m")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_upb_stg_put",
+            vec![vec![sym("p"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("if"), vec![sym("=="), sym("p"), 0], vec![sym("ret")]],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("n"),
+                        sym("i64"),
+                        vec![
+                            sym("-"),
+                            vec![
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_cap"]],
+                                0
+                            ],
+                            1
+                        ]
+                    ],
+                    vec![sym("base"), sym("i64"), vec![sym("sym-addr"), "acr_upb_stg_slots"]],
+                    vec![sym("i"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), sym("n")],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sp"), sym("i64"), vec![sym("+"), sym("base"), vec![sym("shl"), sym("i"), 3]]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 0], 0],
+                            vec![
+                                sym("let-mv"),
+                                vec![vec![sym("_old"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                                vec![sym("cas"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 0, 0, sym("p")],
+                                vec![sym("if"), sym("ok"), vec![sym("ret")]]
+                            ]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                ],
+                vec![sym("sys-void"), sym("munmap"), sym("p"), 65536]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_upb_stg_drain",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("base"), sym("i64"), vec![sym("sym-addr"), "acr_upb_stg_slots"]],
+                    vec![sym("i"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), 128],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("p"),
+                                sym("i64"),
+                                vec![
+                                    sym("xchg"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("base"), vec![sym("shl"), sym("i"), 3]]],
+                                    0,
+                                    0
+                                ]
+                            ]
+                        ],
+                        vec![sym("if"), vec![sym("!="), sym("p"), 0], vec![sym("sys-void"), sym("munmap"), sym("p"), 65536]]
+                    ],
+                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                ],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_upb_stg_cached",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("base"), sym("i64"), vec![sym("sym-addr"), "acr_upb_stg_slots"]],
+                    vec![sym("i"), sym("i64"), 0],
+                    vec![sym("c"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), 128],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("!="),
+                            vec![
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("base"), vec![sym("shl"), sym("i"), 3]]],
+                                0
+                            ],
+                            0
+                        ],
+                        vec![sym("set!"), sym("c"), vec![sym("+"), sym("c"), 1]]
+                    ],
+                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                ],
+                vec![sym("ret"), sym("c")]
+            ]
+        ]
+    ]
+}
+
 /// Return the SEND routines: staged chunk loop, the write hook and the synchronous tail
 /// that finishes a write whose ring retired mid-transfer without resending any byte.
 // local
@@ -6540,14 +6787,14 @@ fn xa_acr_upb_send_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), sym("big"), 0],
-                            vec![sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0],
+                            vec![sym("call"), "rt_acr_upb_stg_get"],
                             sym("sbuf")
                         ]
                     ]
                 ],
                 vec![
                     sym("if"),
-                    vec![sym("or"), vec![sym("<="), sym("stg"), 0], vec![sym("u>"), sym("stg"), -4096]],
+                    vec![sym("=="), sym("stg"), 0],
                     vec![
                         sym("tailcall"),
                         "rt_acr_upb_write_sync",
@@ -6606,7 +6853,7 @@ fn xa_acr_upb_send_routines() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("!="), sym("big"), 0],
-                                vec![sym("sys-void"), sym("munmap"), sym("stg"), 65536]
+                                vec![sym("call-void"), "rt_acr_upb_stg_put", sym("stg")]
                             ],
                             vec![
                                 sym("tailcall"),
@@ -6638,7 +6885,7 @@ fn xa_acr_upb_send_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), sym("big"), 0],
-                            vec![sym("sys-void"), sym("munmap"), sym("stg"), 65536]
+                            vec![sym("call-void"), "rt_acr_upb_stg_put", sym("stg")]
                         ],
                         vec![
                             sym("let"),
@@ -6860,6 +7107,7 @@ pub fn xa_acr_upb_routines() -> Val {
             xa_acr_upb_read_routines(),
             xa_acr_upb_spill_routines(),
             xa_acr_upb_splice_routines(),
+            xa_acr_upb_stg_routines(),
             xa_acr_upb_send_routines()
         ]
     )
@@ -6946,6 +7194,10 @@ pub fn xa_acr_upb_expected_sigs() -> Val {
         vec!["rt_acr_upb_splice_pre", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
         vec!["rt_acr_tcp_splice_impl", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_upb_splice_pipe", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_upb_stg_get", None, vec!["i64"]],
+        vec!["rt_acr_upb_stg_put", vec!["i64"], None],
+        vec!["rt_acr_upb_stg_drain", None, None],
+        vec!["rt_acr_upb_stg_cached", None, vec!["i64"]],
         vec![
             "rt_acr_upb_send_loop",
             vec!["i64", "i64", "i64", "val", "i64", "i64", "i64"],
@@ -6959,11 +7211,22 @@ pub fn xa_acr_upb_expected_sigs() -> Val {
     ]
 }
 
-/// Return the trailing uring-only .data IR: the issuer-rejection counter and the requested
-/// buffer count. Emitters place it after all other data so no epoll offset moves.
+/// Prepend n zero quads to the reversed data IR acc (the staging slab pool slots).
+// local
+fn xa_acr_upb_zero_quads(acc: Val, n: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_acr_upb_zero_quads(xa_asm(acc, quad_data(0)), al_wrap((n - 1)))
+    }
+}
+
+/// Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the
+/// staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
+/// offset moves.
 pub fn xa_acr_upb_uring_data_ir() -> Val {
     reverse(
-        xa_asm(
+        xa_acr_upb_zero_quads(xa_asm(
             None,
             label("acr_uring_eexist"),
             quad_data(0),
@@ -6972,8 +7235,13 @@ pub fn xa_acr_upb_uring_data_ir() -> Val {
             label("acr_uring_batch_on"),
             quad_data(0),
             label("acr_uring_accept_ok"),
-            quad_data(0)
-        )
+            quad_data(0),
+            label("acr_upb_stg_cap"),
+            quad_data(0),
+            label("acr_upb_stg_miss"),
+            quad_data(0),
+            label("acr_upb_stg_slots")
+        ), 128)
     )
 }
 

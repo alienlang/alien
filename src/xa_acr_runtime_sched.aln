@@ -876,7 +876,10 @@
                 (progn
                   (if (and (== short 0) (== watch 0))
                     (call-void "rt_acr_cap_reclaim_idle" w wseq_s min_dl))
-                  (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl)))
+                  (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl)
+                  ;; A message-pool trim deferred by its idle hysteresis still runs: wake once it is due.
+                  (let ((td i64 (call "rt_acr_msg_trim_due")))
+                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
               (set! ran 0)
               (if (== smode 2)
                 (progn
@@ -2039,7 +2042,13 @@
                                                  (i64->val ts_i)))))
                 (if (== (and rc 4294967295) 0)
                   (ret (+ (* (load i64 (i64->ptr ts_i) 0) 1000000000) (load i64 (i64->ptr ts_i) 8))))))
-            (tailcall "rt_w1s_now_ns")))))))
+            (tailcall "rt_w1s_now_ns")))))
+
+    ;; sys-time-ns under --acr (the ACR pass rewrites rt_b_sys_time_ns here): CLOCK_MONOTONIC through the vDSO
+    ;; reader rt_acr_now_ns, so library deadlines and timestamps cost no clock_gettime syscall once vDSO is probed.
+    (routine "rt_acr_sys_time_ns" () -> (val)
+      (let ((now i64 (call "rt_acr_now_ns")))
+        (ret (fix-word (shl (if (< now 0) 0 now) 3)))))))
 
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.

@@ -229,6 +229,14 @@ fn xa_acr_rt_data_shared_ir(acc: Val) -> Val {
         quad_data(0),
         label("acr_msg_cap"),
         quad_data(0),
+        label("acr_msg_batches"),
+        quad_data(0),
+        label("acr_msg_gact"),
+        quad_data(0),
+        label("acr_msg_trim_act"),
+        quad_data(0),
+        label("acr_msg_trim_ns"),
+        quad_data(0),
         label("acr_sim_seed"),
         quad_data(0),
         label("acr_sim_rng"),
@@ -437,6 +445,10 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_msg_head",
         "acr_msg_cnt",
         "acr_msg_cap",
+        "acr_msg_batches",
+        "acr_msg_gact",
+        "acr_msg_trim_act",
+        "acr_msg_trim_ns",
         "acr_sim_seed",
         "acr_sim_rng",
         "acr_sim_started",
@@ -4184,6 +4196,64 @@ fn xa_acr_rt_abi_recv_timeout() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_acr_recv_deadline",
+            vec![vec![sym("ms"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![sym("=="), vec![sym("and"), vec![sym("tc-load"), sym("caps-mask")], 32], 0]
+                ],
+                vec![sym("tailcall"), "rt_w2p_sb_cap_err_val"]
+            ],
+            vec![
+                sym("let"),
+                vec![vec![sym("wm"), sym("i64"), vec![sym("val->i64"), sym("ms")]]],
+                vec![sym("if"), vec![sym("=="), sym("wm"), 7], vec![sym("ret"), vec![sym("i64->val"), -8]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("wm"), 7], 0],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("m"), sym("i64"), vec![sym("sar"), sym("wm"), 3]]],
+                    vec![sym("if"), vec![sym("<="), sym("m"), 0], vec![sym("ret"), vec![sym("i64->val"), 0]]],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("mc"),
+                                sym("i64"),
+                                vec![sym("if"), vec![sym(">"), sym("m"), 1000000000], 1000000000, sym("m")]
+                            ],
+                            vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]
+                        ],
+                        vec![sym("if"), vec![sym("<"), sym("now"), 0], vec![sym("ret"), vec![sym("i64->val"), 0]]],
+                        vec![
+                            sym("let*"),
+                            vec![
+                                vec![sym("dl"), sym("i64"), vec![sym("+"), sym("now"), vec![sym("*"), sym("mc"), 1000000]]],
+                                vec![sym("mx"), sym("i64"), 1152921504606846975]
+                            ],
+                            vec![
+                                sym("ret"),
+                                vec![
+                                    sym("fix-word"),
+                                    vec![sym("shl"), vec![sym("if"), vec![sym("u>"), sym("dl"), sym("mx")], sym("mx"), sym("dl")], 3]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_acr_recv_mbox_raw",
             vec![vec![sym("dl"), sym("val")]],
             sym("->"),
@@ -4605,7 +4675,8 @@ fn xa_acr_rt_expected_sigs_w9b() -> Val {
         vec!["rt_acr_vdso_gnu_nsyms", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_vdso_lookup", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_vdso_init", None, None],
-        vec!["rt_acr_now_ns", None, vec!["i64"]]
+        vec!["rt_acr_now_ns", None, vec!["i64"]],
+        vec!["rt_acr_sys_time_ns", None, vec!["val"]]
     ]
 }
 
@@ -4644,9 +4715,17 @@ pub fn xa_acr_rt_expected_sigs() -> Val {
                 vec!["rt_acr_cblk_pop_free", vec!["i64"], vec!["i64"]],
                 vec!["rt_acr_cblk_shrink", vec!["i64", "i64", "i64", "i64"], None],
                 vec!["rt_acr_cblk_free", vec!["i64"], None],
+                vec!["rt_acr_msg_mag", vec!["i64"], vec!["i64"]],
+                vec!["rt_acr_msg_node_init", vec!["i64", "i64"], vec!["i64"]],
+                vec!["rt_acr_msg_refill", vec!["i64", "i64"], vec!["i64"]],
+                vec!["rt_acr_msg_spill", vec!["i64", "i64", "i64"], None],
                 vec!["rt_acr_msg_alloc", None, vec!["i64"]],
+                vec!["rt_acr_msg_alloc_fresh", vec!["i64", "i64", "i64"], vec!["i64"]],
                 vec!["rt_acr_msg_free", vec!["i64"], None],
                 vec!["rt_acr_msg_pool_drain", None, None],
+                vec!["rt_acr_msg_trim_ready", None, vec!["i64"]],
+                vec!["rt_acr_msg_trim_due", None, vec!["i64"]],
+                vec!["rt_acr_msg_trim_detach", vec!["i64"], vec!["i64"]],
                 vec!["rt_acr_msg_pool_trim_idle", vec!["i64", "i64", "i64", "i64"], None],
                 vec!["rt_acr_wire_encode", vec!["val", "i64"], vec!["i64"]],
                 vec!["rt_acr_nz_range", vec!["i64", "i64"], vec!["i64"]],
@@ -4748,6 +4827,7 @@ pub fn xa_acr_rt_expected_sigs() -> Val {
                 vec!["rt_acr_recv", None, vec!["val"]],
                 vec!["rt_acr_recv_timeout", vec!["val"], vec!["val"]],
                 vec!["rt_acr_ok_cons", vec!["val"], vec!["val"]],
+                vec!["rt_acr_recv_deadline", vec!["val"], vec!["val"]],
                 vec!["rt_acr_recv_mbox_raw", vec!["val"], vec!["val"]],
                 vec!["rt_acr_monitor", vec!["val"], vec!["val"]]
             ]
