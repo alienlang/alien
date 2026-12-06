@@ -33,7 +33,11 @@
 (import exp.dw.codec_arrow)
 (import exp.dw.codec_parquet)
 (import exp.dw.ml_bridge)
+(import exp.dw.multimodal)
 (import exp.dw.db_bridge)
+(import exp.search)
+(import exp.tsdb)
+(import exp.tsdb_index)
 (import exp.dw.lakehouse)
 (import exp.dw.dist_exec)
 (import exp.dw.db_cdc_actor)
@@ -1318,7 +1322,84 @@
     (check "w5b-codecs-windows-sketches-cbo"
            (and sn-ok lz-ok zs-rej win-ok sk-ok cbo-ok cbo-disc-rej inf-mavg-ok vh-ok hll-bad-rej bs-wrap-ok ulen-cap-rej))))
 
-;; Run all M1a..M3 + Wave 5B verification suites and exit 0 iff every suite passes.
+;; ---------------------------------------------------------------------------
+;; Suite 15: Wave 5C Unified Multimodal Lakehouse (BM25+HNSW + Gorilla TSDB/ASOF)
+;; ---------------------------------------------------------------------------
+(def- test-w5c-multimodal-search-tsdb-asof () -> i64 !io
+  (let* (;; 1. Structured + BM25 + HNSW Hybrid Search & Category Rollup
+         (docs (vec "columnar warehouse lakehouse avx2"
+                    "neural vector hnsw hybrid search"
+                    "gorilla timeseries asof telemetry"
+                    "raft consensus distributed lakehouse"))
+         (vecs (vec (f32-vec-from-list (list 0.9 0.1 0.1 0.0))
+                    (f32-vec-from-list (list 0.8 0.5 0.1 0.0))
+                    (f32-vec-from-list (list 0.1 0.1 0.9 0.0))
+                    (f32-vec-from-list (list 0.85 0.15 0.1 0.0))))
+         (ids (i64-vec-from-list (list 100 200 300 400)))
+         (cats (i32-vec-from-list (list 1 2 3 1)))
+         (prices (f64-vec-from-list (list 50.0 120.0 80.0 200.0)))
+         (tss (i64-vec-from-list (list 1000 2000 3000 4000)))
+         (ht (match (exp.dw.multimodal/dw-hybrid-table-build docs vecs ids cats prices tss)
+               ((result/Ok h) h) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (qv (f32-vec-from-list (list 0.9 0.1 0.1 0.0)))
+         (opts (exp.search/default-hybrid-opts))
+         (q-ok (match (exp.dw.multimodal/dw-hybrid-query-structured ht "lakehouse" qv 5 1 1 0.0 150.0 0 5000 opts)
+                 ((result/Err _) nil)
+                 ((result/Ok rows)
+                  (and (fx= (length rows) 1) (fx= (exp.dw.multimodal/dwhybridrow-ext-id (car rows)) 100)))))
+         (agg-ok (match (exp.dw.multimodal/dw-hybrid-agg-by-cat ht "lakehouse" qv 5 1 2 0.0 500.0 0 5000 opts)
+                   ((result/Err _) nil)
+                   ((result/Ok aggs) (fx>= (length aggs) 1))))
+         (nan-rej (result/err-p (exp.dw.multimodal/dw-hybrid-query-structured ht "lakehouse" qv 5
+                                  1 2 (f64/ 0.0 0.0) 100.0 0 5000 opts)))
+         ;; 2. Gorilla TSDB ingest + chunk-pruned downsample + causal backward ASOF + anomaly detection + Round 1 regressions
+         (qts (i64-vec-from-list (list 100 200 300 400 500 600 700 800)))
+         (qvs (f64-vec-from-list (list 9.0 11.0 10.0 9.5 10.5 10.0 10.2 500.0)))
+         (db (match (exp.dw.multimodal/dw-tsdb-ingest-cols (exp.tsdb/tsdb-new)
+                      (list (cons "__name__" "px") (cons "sym" "A")) qts qvs)
+               ((result/Ok d) d) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (db-two (match (exp.dw.multimodal/dw-tsdb-ingest-cols db
+                          (list (cons "__name__" "px") (cons "sym" "B")) qts qvs)
+                   ((result/Ok d) d) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (ms (list (exp.tsdb_index/matcher-eq "__name__" "px")))
+         (ds-ok (match (exp.dw.multimodal/dw-tsdb-downsample-cols db ms 100 800 200 'avg)
+                  ((result/Err _) nil)
+                  ((result/Ok pr) (fx>= (i64-vec-len (car pr)) 2))))
+         (multi-rej (and (result/err-p (exp.dw.multimodal/dw-tsdb-downsample-cols db-two ms 100 800 200 'avg))
+                         (result/err-p (exp.dw.multimodal/dw-tsdb-asof-join-backward db-two ms (i64-vec-from-list (list 150)) 50))))
+         (evts (i64-vec-from-list (list 50 150 320 850)))
+         ;; tol=50: 50->miss, 150->100(9.0), 320->300(10.0), 850->800(500.0) => 3 hits, sum=519.0!
+         (asof-ok (match (exp.dw.multimodal/dw-tsdb-asof-join-backward db ms evts 50)
+                    ((result/Err _) nil)
+                    ((result/Ok ar)
+                     (and (fx= (exp.dw.multimodal/dwasofresult-match-cnt ar) 3)
+                          (fx= (u8-vec-ref (exp.dw.multimodal/dwasofresult-matched ar) 0) 0)
+                          (fx= (i64-vec-ref (exp.dw.multimodal/dwasofresult-q-ts ar) 1) 100)
+                          (f64= (f64-vec-ref (exp.dw.multimodal/dwasofresult-q-val ar) 3) 500.0)))))
+         (rng-ok (match (exp.dw.multimodal/dw-tsdb-asof-agg-range evts qts qvs 0 4 50)
+                   ((result/Err _) nil)
+                   ((result/Ok pr) (and (fx= (car pr) 3) (f64= (cdr pr) 519.0)))))
+         ;; Odd tolerance & negative timestamp regression (et=-1, qt=-2, tol=1 and et=2, qt=1, tol=1 -> BOTH match!)
+         (odd-tol-ok (match (exp.dw.multimodal/dw-tsdb-asof-join-vecs
+                              (i64-vec-from-list (list -1 2)) (i64-vec-from-list (list -2 1))
+                              (f64-vec-from-list (list 7.0 8.0)) 1)
+                       ((result/Err _) nil)
+                       ((result/Ok ar) (fx= (exp.dw.multimodal/dwasofresult-match-cnt ar) 2))))
+         (unsort-rej (and (result/err-p (exp.dw.multimodal/dw-tsdb-asof-join-vecs
+                                          (i64-vec-from-list (list 200 100)) qts qvs 50))
+                          (result/err-p (exp.dw.multimodal/dw-tsdb-asof-agg-range
+                                          (i64-vec-from-list (list 200 100)) qts qvs 0 2 50))))
+         (emb-nan-rej (result/err-p (exp.dw.multimodal/dw-hybrid-table-build
+                                      (vec "a") (vec (f32-vec-from-list (list (f64/ 0.0 0.0))))
+                                      (i64-vec-from-list (list 1)) (i32-vec-from-list (list 1))
+                                      (f64-vec-from-list (list 1.0)) (i64-vec-from-list (list 1)))))
+         (anom-ok (match (exp.dw.multimodal/dw-tsdb-anomaly-count db ms 100 800 5 3.0)
+                    ((result/Err _) nil)
+                    ((result/Ok c) (fx>= c 1)))))
+    (check "w5c-multimodal-search-tsdb-asof"
+           (and q-ok agg-ok nan-rej ds-ok multi-rej asof-ok rng-ok odd-tol-ok unsort-rej emb-nan-rej anom-ok))))
+
+;; Run all M1a..M3 + Wave 5B + Wave 5C verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1334,6 +1415,7 @@
          (p12 (test-m2b-codecs-ann-udf))
          (p13 (test-m3-lakehouse-and-dst))
          (p14 (test-w5b-codecs-windows-sketches-cbo))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 p14)))))))))))))))
-    (print "ALIEN-DW M1a-M3+W5B TEST SUITE:" tot "/ 14 PASS")
-    (if (fx= tot 14) 0 1)))
+         (p15 (test-w5c-multimodal-search-tsdb-asof))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 p15))))))))))))))))
+    (print "ALIEN-DW M1a-W5C TEST SUITE:" tot "/ 15 PASS")
+    (if (fx= tot 15) 0 1)))
