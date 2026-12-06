@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
@@ -16,6 +16,28 @@ fn xa_aead_bytes_loop(bs: Val, acc: Val) -> Val {
 // local
 fn xa_aead_emit_bytes(acc: Val, bs: Val) -> Val {
     xa_asm(acc, ascii(xa_aead_bytes_loop(bs, None)))
+}
+
+/// Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
+// local
+fn xa_aead_store_u32s(acc: Val, tmp: Val, off: Val, ws: Val) -> Val {
+    if ws.is_none() {
+        acc
+    } else {
+        xa_aead_store_u32s(xa_asm(acc, mov_ri(tmp, head(ws)), mov_mr32(4, off, tmp)), tmp, (off + 4), tail(ws))
+    }
+}
+
+/// Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
+// local
+fn xa_aead_load_xmm128(acc: Val, xmm: Val, tmp: Val, off: Val, ws: Val) -> Val {
+    xa_asm(xa_aead_store_u32s(acc, tmp, off, ws), movdqu_xm(xmm, 4, off))
+}
+
+/// Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`).
+// local
+fn xa_aead_load_ymm256(acc: Val, ymm: Val, tmp: Val, off: Val, ws: Val) -> Val {
+    xa_asm(xa_aead_store_u32s(acc, tmp, off, ws), vmovdqu_ym(ymm, 4, off))
 }
 
 /// Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm).
@@ -201,12 +223,23 @@ fn xa_rt_aead_probe_onto(acc: Val) -> Val {
         mov_rrip(8, "rt_cli_envp"),
         cmp_ri(8, 0),
         jcc("e", ".Laead_probe_cpuid"),
+        sub_ri(4, 24),
+        mov_ri(0, 1162431553),
+        mov_mr32(4, 0, 0),
+        mov_ri(0, 1330536270),
+        mov_mr32(4, 4, 0),
+        mov_ri(0, 1599555679),
+        mov_mr32(4, 8, 0),
+        mov_ri(0, 1145128257),
+        mov_mr32(4, 12, 0),
+        mov_ri(0, 61),
+        mov_mr8(4, 16, 0),
         label(".Laead_env_lp"),
         mov_rm(9, 8, 0),
         cmp_ri(9, 0),
-        jcc("e", ".Laead_probe_cpuid"),
+        jcc("e", ".Laead_env_none"),
         add_ri(8, 8),
-        lea_rip(10, ".Laead_env_key"),
+        mov_rr(10, 4),
         mov_ri(11, 17),
         label(".Laead_env_cmp"),
         cmp_ri(11, 0),
@@ -226,8 +259,11 @@ fn xa_rt_aead_probe_onto(acc: Val) -> Val {
         movzx_rm8(0, 9, 1),
         cmp_ri(0, 0),
         jcc("ne", ".Laead_env_lp"),
+        add_ri(4, 24),
         mov_ri(0, 1),
         ret(),
+        label(".Laead_env_none"),
+        add_ri(4, 24),
         label(".Laead_probe_cpuid"),
         push(3),
         mov_ri(8, 1),
@@ -263,9 +299,7 @@ fn xa_rt_aead_probe_onto(acc: Val) -> Val {
         label(".Laead_probe_done"),
         pop(3),
         mov_rr(0, 8),
-        ret(),
-        label(".Laead_env_key"),
-        ascii("ALIEN_NO_HW_AEAD=")
+        ret()
     )
 }
 
@@ -379,7 +413,7 @@ fn xa_aead_ghash_init_h(acc: Val) -> Val {
     let a4 = xa_aead_psrlq(a3, 14, 63);
     let a5 = xa_aead_pslldq(a4, 14, 8);
     let a6 = xa_aead_por(a5, 13, 14);
-    let a7 = xa_asm(a6, movdqu_xrip(14, ".Laead_ghash_pr"));
+    let a7 = xa_aead_load_xmm128(a6, 14, 0, 192, vec![1, 0, 0, 3254779904]);
     let a8 = xa_aead_pand(a7, 12, 14);
     xa_asm(a8, movdqa_xx(8, 13), pxor_xx(8, 12), pshufd_xxi(9, 8, 78), pxor_xx(9, 8))
 }
@@ -421,7 +455,7 @@ fn xa_aead_gcm_bulk4_onto(acc: Val) -> Val {
         label(".Lgcm_bulk4"),
         cmp_ri(1, 64),
         jcc("b", ".Lgcm_bulk1"),
-        movdqu_xrip(12, ".Laead_ctr1"),
+        movdqu_xm(12, 4, 232),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
         pshufb_xx(0, 6),
@@ -475,7 +509,7 @@ fn xa_aead_gcm_tail_onto(acc: Val) -> Val {
         label(".Lgcm_bulk1"),
         cmp_ri(1, 16),
         jcc("b", ".Lgcm_rem"),
-        movdqu_xrip(12, ".Laead_ctr1"),
+        movdqu_xm(12, 4, 232),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
         pshufb_xx(0, 6)
@@ -500,7 +534,7 @@ fn xa_aead_gcm_tail_onto(acc: Val) -> Val {
         label(".Lgcm_rem"),
         cmp_ri(1, 0),
         jcc("e", ".Lgcm_payload_done"),
-        movdqu_xrip(12, ".Laead_ctr1"),
+        movdqu_xm(12, 4, 232),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
         pshufb_xx(0, 6)
@@ -572,7 +606,10 @@ fn xa_aead_gcm_auth_onto(acc: Val) -> Val {
 fn xa_rt_aead_gcm_onto(acc: Val) -> Val {
     let a0 = xa_asm(acc, label("rt_aead_aes128_gcm_hw"), sub_ri(4, 248), mov_mr(4, 208, 7), mov_rm(7, 7, 0));
     let a1 = xa_aead_aes128_expand_onto(a0);
-    let a2 = xa_asm(a1, movdqu_xrip(6, ".Laead_bswap"), movdqu_xrip(7, ".Laead_ghash_poly"), pxor_xx(8, 8));
+    let a1b = xa_aead_store_u32s(a1, 0, 232, vec![1, 0, 0, 0]);
+    let a1c = xa_aead_load_xmm128(a1b, 6, 0, 192, vec![202182159, 134810123, 67438087, 66051]);
+    let a1d = xa_aead_load_xmm128(a1c, 7, 0, 192, vec![0, 3254779904, 0, 0]);
+    let a2 = xa_asm(a1d, pxor_xx(8, 8));
     let a3 = xa_aead_aes128_enc1(a2, 8);
     let a4 = xa_aead_ghash_init_h(xa_asm(a3, pshufb_xx(8, 6)));
     let a5 = xa_asm(
@@ -798,8 +835,16 @@ fn xa_rt_aead_chacha20_onto(acc: Val) -> Val {
         shl_ri(8, 6),
         cmp_rr(1, 8),
         jcc("a", ".Lcc_zero"),
-        sub_ri(4, 56),
-        movdqu_xrip(8, ".Laead_cc_sigma"),
+        sub_ri(4, 88),
+        mov_ri(0, 1634760805),
+        mov_mr32(4, 16, 0),
+        mov_ri(0, 857760878),
+        mov_mr32(4, 20, 0),
+        mov_ri(0, 2036477234),
+        mov_mr32(4, 24, 0),
+        mov_ri(0, 1797285236),
+        mov_mr32(4, 28, 0),
+        movdqu_xm(8, 4, 16),
         mov_rm(6, 7, 0),
         movdqu_xm(9, 6, 0),
         movdqu_xm(10, 6, 16),
@@ -818,18 +863,13 @@ fn xa_rt_aead_chacha20_onto(acc: Val) -> Val {
     let a2 = xa_aead_vinserti128(a1, 9, 9, 9, 1);
     let a3 = xa_aead_vinserti128(a2, 10, 10, 10, 1);
     let a4 = xa_aead_vinserti128(a3, 11, 11, 11, 1);
+    let a4a = xa_aead_load_ymm256(a4, 15, 0, 16, vec![0, 0, 0, 0, 1, 0, 0, 0]);
+    let a4b = xa_aead_load_ymm256(xa_asm(a4a, vpaddd_yyy(11, 11, 15)), 15, 0, 16, vec![2, 0, 0, 0, 2, 0, 0, 0]);
+    let a4c = xa_aead_load_ymm256(xa_asm(a4b, vpaddd_yyy(12, 11, 15)), 13, 0, 16, vec![16777986, 84150022, 151522058, 218894094, 16777986, 84150022, 151522058, 218894094]);
+    let a4d = xa_aead_load_ymm256(a4c, 14, 0, 16, vec![33619971, 100992007, 168364043, 235736079, 33619971, 100992007, 168364043, 235736079]);
+    let a4e = xa_aead_store_u32s(a4d, 0, 48, vec![4, 0, 0, 0, 4, 0, 0, 0]);
     let a5 = xa_asm(
-        a4,
-        lea_rip(8, ".Laead_cc_inc01"),
-        vmovdqu_ym(15, 8, 0),
-        vpaddd_yyy(11, 11, 15),
-        lea_rip(8, ".Laead_cc_inc22"),
-        vmovdqu_ym(15, 8, 0),
-        vpaddd_yyy(12, 11, 15),
-        lea_rip(8, ".Laead_cc_rot16"),
-        vmovdqu_ym(13, 8, 0),
-        lea_rip(8, ".Laead_cc_rot8"),
-        vmovdqu_ym(14, 8, 0),
+        a4e,
         mov_rm(6, 7, 24),
         mov_rm(2, 7, 40),
         xor_rr(9, 9),
@@ -868,8 +908,7 @@ fn xa_rt_aead_chacha20_onto(acc: Val) -> Val {
     let a11 = xa_aead_cc_xor_hi(a10, 4, 5, 6, 7, 192);
     xa_asm(
         a11,
-        lea_rip(8, ".Laead_cc_inc44"),
-        vmovdqu_ym(15, 8, 0),
+        vmovdqu_ym(15, 4, 48),
         vpaddd_yyy(11, 11, 15),
         vpaddd_yyy(12, 12, 15),
         add_ri(6, 256),
@@ -879,103 +918,13 @@ fn xa_rt_aead_chacha20_onto(acc: Val) -> Val {
         jmp(".Lcc_lp"),
         label(".Lcc_done"),
         vzeroupper(),
-        add_ri(4, 56),
+        add_ri(4, 88),
         mov_rr(0, 9),
         ret(),
         label(".Lcc_zero"),
         xor_rr(0, 0),
         ret()
     )
-}
-
-/// Emit 16-byte / 32-byte aligned constant tables shared by AES-GCM and AVX2 ChaCha20.
-// local
-fn xa_rt_aead_consts_onto(acc: Val) -> Val {
-    let a0 = xa_asm(acc, align16(), label(".Laead_bswap"));
-    let a1 = xa_aead_emit_bytes(a0, vec![15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
-    let a2 = xa_asm(a1, label(".Laead_ghash_poly"));
-    let a3 = xa_aead_emit_bytes(a2, vec![0, 0, 0, 0, 0, 0, 0, 194, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let a4 = xa_asm(a3, label(".Laead_ghash_pr"));
-    let a5 = xa_aead_emit_bytes(a4, vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 194]);
-    let a6 = xa_asm(a5, label(".Laead_ctr1"));
-    let a7 = xa_aead_emit_bytes(a6, vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let a8 = xa_asm(a7, label(".Laead_cc_sigma"), ascii("expand 32-byte k"));
-    let a9 = xa_asm(a8, label(".Laead_cc_inc01"));
-    let a10 = xa_aead_emit_bytes(a9, vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let a11 = xa_asm(a10, label(".Laead_cc_inc22"));
-    let a12 = xa_aead_emit_bytes(a11, vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let a13 = xa_asm(a12, label(".Laead_cc_inc44"));
-    let a14 = xa_aead_emit_bytes(a13, vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let a15 = xa_asm(a14, label(".Laead_cc_rot16"));
-    let a16 = xa_aead_emit_bytes(a15, vec![
-        2,
-        3,
-        0,
-        1,
-        6,
-        7,
-        4,
-        5,
-        10,
-        11,
-        8,
-        9,
-        14,
-        15,
-        12,
-        13,
-        2,
-        3,
-        0,
-        1,
-        6,
-        7,
-        4,
-        5,
-        10,
-        11,
-        8,
-        9,
-        14,
-        15,
-        12,
-        13
-    ]);
-    let a17 = xa_asm(a16, label(".Laead_cc_rot8"));
-    xa_aead_emit_bytes(a17, vec![
-        3,
-        0,
-        1,
-        2,
-        7,
-        4,
-        5,
-        6,
-        11,
-        8,
-        9,
-        10,
-        15,
-        12,
-        13,
-        14,
-        3,
-        0,
-        1,
-        2,
-        7,
-        4,
-        5,
-        6,
-        11,
-        8,
-        9,
-        10,
-        15,
-        12,
-        13,
-        14
-    ])
 }
 
 /// True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
@@ -995,7 +944,7 @@ pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
     )
 }
 
-/// Emit all x86-64 hardware AEAD leaves and their aligned constants as an xa-asm IR list.
+/// Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 pub fn xa_rt_aead_x64_ir() -> Val {
     reverse(
         {
@@ -1003,8 +952,7 @@ pub fn xa_rt_aead_x64_ir() -> Val {
             let __th_2 = xa_rt_aead_probe_onto(__th_1);
             let __th_3 = xa_rt_aead_ecb_onto(__th_2);
             let __th_4 = xa_rt_aead_gcm_onto(__th_3);
-            let __th_5 = xa_rt_aead_chacha20_onto(__th_4);
-            xa_rt_aead_consts_onto(__th_5)
+            xa_rt_aead_chacha20_onto(__th_4)
         }
     )
 }
