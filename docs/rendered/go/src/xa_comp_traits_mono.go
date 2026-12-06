@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 217 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3126,7 +3126,11 @@ func xaPrepRenameSubLoop(txt any, pat any, rep any, pos any, acc any) any {
 
 // Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin.
 func xaPrepStdForms(expanded any) any {
-	names := xaPrepShadowNames(expanded, nil)
+	return xaPrepStdFormsSn(xaPrepShadowNames(expanded, nil))
+}
+
+// Embedded-stdlib forms (xa-prep-std-forms) for the builtin names `names` user code shadows (xa-prep-shadow-names).
+func xaPrepStdFormsSn(names any) any {
 	std0 := func() any {
 		if (names == nil) {
 			return xaStdEmbeddedForms()

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 217 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2914,7 +2914,11 @@ function xaPrepRenameSubLoop(txt, pat, rep, pos, acc) {
 
 /** Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin. */
 function xaPrepStdForms(expanded) {
-  const names = xaPrepShadowNames(expanded, null);
+  return xaPrepStdFormsSn(xaPrepShadowNames(expanded, null));
+}
+
+/** Embedded-stdlib forms (xa-prep-std-forms) for the builtin names `names` user code shadows (xa-prep-shadow-names). */
+function xaPrepStdFormsSn(names) {
   const std0 = (
     (names === null)
       ? xaStdEmbeddedForms()

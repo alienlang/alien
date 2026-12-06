@@ -2973,12 +2973,11 @@ function xaeMresFormNames(hn, f, nm) {
   }
 }
 
-/** Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline. */
+/** Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`). */
 function xaeMresPutAll(names, acc) {
   if ((names === null)) {
     return acc;
-  } else if ((((al_len(head(names)) >= 8n) && al_equal(al_sub(head(names), 0n, 8n), "__xa_mh_")) ||
-    (stringFind(head(names), "\n", 0n) >= 0n))) {
+  } else if (((al_len(head(names)) >= 8n) && al_equal(al_sub(head(names), 0n, 8n), "__xa_mh_"))) {
     return xaeMresPutAll(tail(names), acc);
   } else {
     return xaeMresPutAll(tail(names), mapPut(acc, head(names), true));

@@ -5340,7 +5340,8 @@ func xaBeX64CompileJit(forms any, symalist any, jitvbase any) any {
 // compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 // budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
 // `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
-// user macros reach (`xa-umac-scratch-shake`).
+// user macros reach (`xa-umac-scratch-shake`), and when its helpers shadow builtins its generated code calls them by
+// their `__xa_b_` aliases (`xa-umac-shield-forms`).
 // !caps: !io
 func xaBeX64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 	forms := xaNormVecLits(forms0)
@@ -5355,15 +5356,17 @@ func xaBeX64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	expanded := xaExpandMacrosLim(mforms, func() any { if alTruthy(mscratch) { return 0 }; return 20000 }())
 	_dchk2 := func() any { if alTruthy(mscratch) { return true }; return xaSbxCheckDepth(expanded) }()
 	_nstd := xaSbCheckNoStdRedef(expanded)
-	stdforms := xaPrepStdForms(expanded)
-	pforms := xaAppendFast(stdforms, expanded)
+	snames := xaPrepShadowNames(expanded, nil)
+	uforms := func() any { if (alTruthy(mscratch) && (!(snames == nil))) { return xaUmacShieldForms(expanded, snames) }; return expanded }()
+	stdforms := xaPrepStdFormsSn(snames)
+	pforms := xaAppendFast(stdforms, uforms)
 	cspec := xaSandboxCapsSpec(caps)
 	cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 	mod0a := xaCmodNew()
 	mod0 := xaBeX64CmodSetPureO2(mod0a, []any{nil, nil, nil, cf})
 	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
-	mod1s := func() any { if alTruthy(mscratch) { return xaUmacScratchShake(mod1u, expanded, stdforms) }; return xaShakeMod(mod1u, nil) }()
+	mod1s := func() any { if alTruthy(mscratch) { return xaUmacScratchShake(mod1u, uforms, stdforms) }; return xaShakeMod(mod1u, nil) }()
 	mod1c := xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true))
 	mod1f := xaInferFixparams(mod1c)
 	mod1ty := xaInferTypesMod(mod1f)
