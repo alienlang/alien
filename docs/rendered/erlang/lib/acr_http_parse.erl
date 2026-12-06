@@ -1,7 +1,16 @@
-% [Alien pure view (erlang) | 93 fns, 2 structs | 21 effectful]
+% [Alien pure view (erlang) | 92 fns, 2 structs | 21 effectful]
 -module(acr_http_parse).
 -export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, read_http_request/4, tls_read_http_request/3]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, tcpreq/1]).
+-export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0]).
+
+%% Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
+-type httpheaders() :: #{string() => string() | list(string())}.
+
+%% Per-server HTTP/1.1 connection and framing configuration.
+-type httpcfg() :: #{':max-body-bytes' := integer(), ':max-header-bytes' := integer(), ':max-keep-alive-requests' := integer(), ':read-timeout-ms' := integer(), ':write-timeout-ms' := integer()}.
+
+%% Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers.
+%% -type httpparsereq() :: #{':body' := string(), ':fd' := integer(), ':headers' := httpheaders(), ':keep-alive' := boolean(), ':method' := string(), ':path' := string(), ':query' := string(), ':tls-conn' => acr_tls:tlsconnection(), ':version' := string(), ':write-timeout-ms' := integer()}.
 
 %% Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
 %% detail), and rest the bytes already buffered past them.
@@ -23,7 +32,7 @@
 %% -type tlsbufres() :: {tlsbufok, acr_tls:tlsconnection(), string(), string()} | {tlsbuftoolarge, acr_tls:tlsconnection(), string()} | {tlsbuferr, acr_tls:tlsconnection(), string()}.
 
 %% Request result carries a cursor into the unread buffer and whether the complete head can be reused.
--type tcpreq(V) :: {atom(), string(), #{atom() => V} | nil, string(), integer(), boolean()}.
+%% -type tcpreq() :: {atom(), string(), httpparsereq() | nil, string(), integer(), boolean()}.
 
 % module acr_http_parse
 
@@ -543,19 +552,20 @@ dup_chunks_loop(RevExtras, Acc) ->
 %% Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
 %% a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
 % local
-% -spec merge_dups_loop(#{string() => V}, #{string() => list(string())}, list(string())) -> #{string() => V}.
-merge_dups_loop(Acc0, Dups, Keys) ->
-    Acc = case (0 =:= 1) of
-        true -> acc;
-        false -> Acc0
-    end,
+% -spec merge_dups_loop(httpheaders(), #{string() => list(string())}, list(string())) -> httpheaders().
+merge_dups_loop(Acc, Dups, Keys) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Acc;
         false ->
             K = al_car(Keys),
+            Cur = maps:get(K, Acc, nil),
+            First = case is_list(Cur) of
+                true -> Cur;
+                false -> ""
+            end,
             Nv = case (K =:= "set-cookie") of
-                true -> al_cons(maps:get(K, Acc, nil), lists:reverse(maps:get(K, Dups, nil)));
-                false -> bytes_concat(al_cons(maps:get(K, Acc, nil), dup_chunks_loop(maps:get(K, Dups, nil), nil)))
+                true -> al_cons(First, lists:reverse(maps:get(K, Dups, nil)));
+                false -> bytes_concat(al_cons(First, dup_chunks_loop(maps:get(K, Dups, nil), nil)))
             end,
             merge_dups_loop(al_put(Acc, K, Nv), Dups, al_cdr(Keys))
     end.
@@ -566,7 +576,7 @@ merge_dups_loop(Acc0, Dups, Keys) ->
 %% non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
 %% rejects duplicate Host fields on requests.
 % local
-% -spec parse_headers_loop(string(), integer(), integer(), #{string() => string()}, #{string() => list(string())}, integer(), boolean()) -> #{string() => string()} | nil.
+% -spec parse_headers_loop(string(), integer(), integer(), httpheaders(), #{string() => list(string())}, integer(), boolean()) -> httpheaders() | nil.
 parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, RejectDupHost) ->
     case (Pos >= N) of
         true ->
@@ -812,10 +822,14 @@ header_has_token_ci_p(Val, TargetLower) ->
 
 %% Determines whether an HTTP connection should be kept alive given version and lowercased headers.
 % local
-% -spec should_keep_alive_p(string(), #{string() => string()}) -> boolean().
+% -spec should_keep_alive_p(string(), httpheaders()) -> boolean().
 should_keep_alive_p(Version, Headers) ->
-    Conn = case maps:is_key("connection", Headers) of
+    Conn0 = case maps:is_key("connection", Headers) of
         true -> maps:get("connection", Headers, nil);
+        false -> ""
+    end,
+    Conn = case is_list(Conn0) of
+        true -> Conn0;
         false -> ""
     end,
     case (al_len(Conn) =:= 0) of
@@ -993,11 +1007,15 @@ target_authority_p(Method, Path) ->
 %% Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
 %% may carry an explicitly empty value. The header parser has already removed outer OWS.
 % local
-% -spec request_host_ok_p(string(), string(), string(), #{string() => string()}) -> boolean().
+% -spec request_host_ok_p(string(), string(), string(), httpheaders()) -> boolean().
 request_host_ok_p(Version, Method, Path, Headers) ->
     Host = maps:get("host", Headers, nil),
-    case (Host =:= nil orelse Host =:= []) of
-        true -> (Version =:= "HTTP/1.0");
+    case (not is_list(Host)) of
+        true ->
+            case (Host =:= nil orelse Host =:= []) of
+                true -> (Version =:= "HTTP/1.0");
+                false -> nil
+            end;
         false ->
             N = al_len(Host),
             case (N =:= 0) of
@@ -1692,7 +1710,7 @@ http_header_has_token_ci_p(Val, TargetLower) ->
     header_has_token_ci_p(Val, TargetLower).
 
 %% Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p).
-% -spec http_should_keep_alive_p(string(), #{string() => string()}) -> boolean().
+% -spec http_should_keep_alive_p(string(), httpheaders()) -> boolean().
 http_should_keep_alive_p(Version, Headers) ->
     should_keep_alive_p(Version, Headers).
 
@@ -1702,7 +1720,7 @@ http_head_framing_ok_p(Blk) ->
     head_framing_ok_p(Blk).
 
 %% Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
-% -spec http_parse_headers(string(), integer(), integer()) -> #{string() => string()} | nil.
+% -spec http_parse_headers(string(), integer(), integer()) -> httpheaders() | nil.
 http_parse_headers(Raw, Pos, N) ->
     parse_headers_loop(Raw, Pos, N, #{}, #{}, 0, nil).
 
@@ -1718,20 +1736,9 @@ http_read_exact_body(Fd, Buf, Want, TimeoutMs) ->
 http_read_chunked(Fd, Buf, MaxBody, TimeoutMs) ->
     read_chunked_loop(Fd, Buf, MaxBody, TimeoutMs, 0, nil).
 
-%% Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-%% to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-% local
-% -spec hrec(#{atom() => U}) -> #{atom() => V}.
-hrec(M) ->
-    E = case (0 =:= 1) of
-        true -> hrec;
-        false -> M
-    end,
-    E.
-
 %% Reports a framing failure without retaining the rejected input.
 % local
-% -spec tcp_req_error(atom(), string()) -> tcpreq(V).
+% -spec tcp_req_error(atom(), string()) -> tcpreq().
 tcp_req_error(Tag, Detail) ->
     al_vec([Tag, Detail, nil, "", 0, nil]).
 
@@ -1764,7 +1771,7 @@ read_tcp_request_body(Fd, Rest, Te, Cl, MaxBody, TimeoutMs) ->
 %% Validates a delimited head and copies the unread suffix only for a framed body.
 % local
 % !caps: !io
-% -spec parse_tcp_request(integer(), string(), integer(), integer(), integer(), #{atom() => integer()}) -> tcpreq(V).
+% -spec parse_tcp_request(integer(), string(), integer(), integer(), integer(), httpcfg()) -> tcpreq().
 parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
     RlineEnd = string_find(Raw, "\r\n", Base),
     Rl = parse_request_line_range(Raw, Base, RlineEnd),
@@ -1780,13 +1787,21 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
                 true -> tcp_req_error('bad-request', "missing or invalid Host");
                 false -> Method = al_at(Rl, 1),
                 Version = al_at(Rl, 4),
-                Te = maps:get("transfer-encoding", Headers, nil),
+                Te0 = maps:get("transfer-encoding", Headers, nil),
+                Te = case is_list(Te0) of
+                    true -> Te0;
+                    false -> nil
+                end,
                 HasTe = (not (Te =:= nil orelse Te =:= [])),
                 Ka = case (al_truthy(HasTe) andalso (Version =:= "HTTP/1.0")) of
                     true -> nil;
                     false -> should_keep_alive_p(Version, Headers)
                 end,
-                Cl = maps:get("content-length", Headers, nil),
+                Cl0 = maps:get("content-length", Headers, nil),
+                Cl = case is_list(Cl0) of
+                    true -> Cl0;
+                    false -> nil
+                end,
                 Framed = case HasTe of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
@@ -1818,12 +1833,10 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
                         al_vec([
                             ok,
                             "",
-                            hrec(
-                                #{':method' => Method, ':path' => al_at(Rl, 2), ':query' => al_at(Rl, 3), ':version' => Version, ':headers' => Headers, ':body' => case (Br =:= nil orelse Br =:= []) of
-                                    true -> "";
-                                    false -> al_at(Br, 1)
-                                end, ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => maps:get(':write-timeout-ms', Cfg, nil)}
-                            ),
+                            #{':method' => Method, ':path' => al_at(Rl, 2), ':query' => al_at(Rl, 3), ':version' => Version, ':headers' => Headers, ':body' => case (Br =:= nil orelse Br =:= []) of
+                                true -> "";
+                                false -> al_at(Br, 1)
+                            end, ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => maps:get(':write-timeout-ms', Cfg, nil)},
                             case (Br =:= nil orelse Br =:= []) of
                                 true -> Raw;
                                 false -> al_at(Br, 2)
@@ -1853,7 +1866,7 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
 
 %% Delimits the current request and dispatches it to the strict parser without copying the head.
 % !caps: !io
-% -spec read_http_request(integer(), string(), integer(), #{atom() => integer()}) -> tcpreq(V).
+% -spec read_http_request(integer(), string(), integer(), httpcfg()) -> tcpreq().
 read_http_request(Fd, Buf, Start, Cfg) ->
     RdTmo = maps:get(':read-timeout-ms', Cfg, nil),
     Hr = read_header_range(Fd, Buf, Start, maps:get(':max-header-bytes', Cfg, nil), RdTmo, Start),
@@ -1865,7 +1878,7 @@ read_http_request(Fd, Buf, Start, Cfg) ->
 %% Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
 %% or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
 % !caps: !io
-% -spec tls_read_http_request(acr_tls:tlsconnection(), string(), #{atom() => integer()}) -> {atom(), string(), #{atom() => V} | nil, string(), acr_tls:tlsconnection()}.
+% -spec tls_read_http_request(acr_tls:tlsconnection(), string(), httpcfg()) -> {atom(), string(), httpparsereq() | nil, string(), acr_tls:tlsconnection()}.
 tls_read_http_request(Conn, Buf, Cfg) ->
     MaxHdr = maps:get(':max-header-bytes', Cfg, nil),
     MaxBody = maps:get(':max-body-bytes', Cfg, nil),
@@ -1906,8 +1919,12 @@ tls_read_http_request(Conn, Buf, Cfg) ->
                         true -> nil;
                         false -> should_keep_alive_p(Version, Headers)
                     end,
-                    Te = case al_truthy(HasTe) of
+                    Te0 = case al_truthy(HasTe) of
                         true -> maps:get("transfer-encoding", Headers, nil);
+                        false -> ""
+                    end,
+                    Te = case is_list(Te0) of
+                        true -> Te0;
                         false -> ""
                     end,
                     HasCl = maps:is_key("content-length", Headers),
@@ -1923,7 +1940,7 @@ tls_read_http_request(Conn, Buf, Cfg) ->
                                         {tlsbufok, C2_2, Body, Rest1} -> al_vec([
                                             ok,
                                             "",
-                                            hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body, ':fd' => -1, ':tls-conn' => C2_2, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
+                                            #{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body, ':fd' => -1, ':tls-conn' => C2_2, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo},
                                             Rest1,
                                             C2_2
                                         ]);
@@ -1931,7 +1948,11 @@ tls_read_http_request(Conn, Buf, Cfg) ->
                                     end
                             end;
                             false -> case al_truthy(HasCl) of
-                                true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
+                                true -> Cl0 = maps:get("content-length", Headers, nil),
+                                Cl = case is_list(Cl0) of
+                                    true -> parse_nonneg_int(Cl0);
+                                    false -> -1
+                                end,
                                 case (Cl < 0) of
                                     true -> al_vec(['bad-request', "invalid content-length", nil, "", C1_1]);
                                     false -> case (Cl > MaxBody) of
@@ -1942,7 +1963,7 @@ tls_read_http_request(Conn, Buf, Cfg) ->
                                             {tlsbufok, C2_5, Body_1, Rest1_1} -> al_vec([
                                                 ok,
                                                 "",
-                                                hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body_1, ':fd' => -1, ':tls-conn' => C2_5, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
+                                                #{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body_1, ':fd' => -1, ':tls-conn' => C2_5, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo},
                                                 Rest1_1,
                                                 C2_5
                                             ]);
@@ -1953,7 +1974,7 @@ tls_read_http_request(Conn, Buf, Cfg) ->
                                 false -> al_vec([
                                     ok,
                                     "",
-                                    hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => "", ':fd' => -1, ':tls-conn' => C1_1, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
+                                    #{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => "", ':fd' => -1, ':tls-conn' => C1_1, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo},
                                     Rest0,
                                     C1_1
                                 ])

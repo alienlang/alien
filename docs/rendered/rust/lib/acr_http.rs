@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 7 structs | 77 effectful]
+// [Alien pure view (rust) | 110 fns, 7 structs | 80 effectful]
 // effects: spawn=7
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -20,7 +20,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http {
-    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+    // export: httpreq, httpsendfilereq, httpresp, httpstreamhandle, httpstreamdone, httphandlerout, httpserverhandle, httpstartopts, httpclientresp, tlsgatecmd, acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
     use acr_net as net;
 
@@ -30,7 +30,7 @@ pub mod acr_http {
 
     use acr_http_parse::*;
 
-    use acr_http_client::*;
+    use acr_http_client as hc;
 
     /// Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
     /// request's TLSConnection and head for one epoch, Write sends a chunk (or the terminator) of stream sid, Close
@@ -82,8 +82,38 @@ pub mod acr_http {
         HttpPoolStop(Pid<HttpPoolReply>, i64),
     }
 
-    /// A client response has textual fields, a numeric status, and normalized response headers.
-    pub type HttpResponseValue = AlienVal<(String, i64, HashMap<String, AlienVal<(String, Vec<String>)>>)>;
+    /// Re-export parsed client response record from acr_http_client.
+    pub type HttpClientResp = hc::Httpclientresp;
+
+    /// Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+    pub type HttpRespHeaders = HashMap<String, Option<AlienVal<(String, Vec<String>)>>>;
+
+    /// HTTP/1.1 request record passed to server handlers (HTTPS adds optional :tls-conn and gate bindings).
+    pub type HttpReq = HashMap<Val, Val> /* record {:body: String, :fd: i64, :headers: Httpheaders, :keep-alive: bool, :method: String, :path: String, :query: String, :tls-conn?: tls::Tlsconnection, :tls-epoch?: i64, :tls-gate?: Pid<TlsGateCmd>, :tls-owner?: Pid<TlsGateAns>, :version: String, :write-timeout-ms: i64} */;
+
+    /// Minimal request record accepted by acr-http-stream-start (satisfied by HttpReq, extended maps, and bare map).
+    pub type HttpStreamReq = HashMap<Val, Val> /* record {:fd: i64, :keep-alive: bool, :method: String, :tls-conn?: tls::Tlsconnection, :tls-epoch?: i64, :tls-gate?: Pid<TlsGateCmd>, :tls-owner?: Pid<TlsGateAns>, :version: String, :write-timeout-ms: i64} open */;
+
+    /// Minimal request record accepted by acr-http-send-file (satisfied by HttpReq and lightweight test maps).
+    pub type HttpSendFileReq = HashMap<Val, Val> /* record {:fd?: i64, :keep-alive?: bool, :method: String, :tls-conn?: tls::Tlsconnection, :write-timeout-ms?: i64} open */;
+
+    /// Buffered HTTP/1.1 response record built by acr-http-response / acr-http-json / acr-http-text.
+    pub type HttpResp = HashMap<Val, Val> /* record {:body: String, :headers: HttpRespHeaders, :status: i64} */;
+
+    /// Active chunked/SSE stream handle returned by acr-http-stream-start.
+    pub type HttpStreamHandle = HashMap<Val, Val> /* record {:fd: i64, :keep-alive: bool, :no-body: bool, :ok: bool, :raw: bool, :timeout-ms: i64, :tls-fd?: i64, :tls-gate?: Pid<TlsGateCmd>, :tls-sid?: i64, :tls-starter?: Pid<TlsGateAns>} */;
+
+    /// Stream completion marker returned by acr-http-stream-end and zero-copy acr-http-send-file.
+    pub type HttpStreamDone = HashMap<Val, Val> /* record {:keep-alive: bool, :ok: bool, :streamed: bool} */;
+
+    /// Handler return union: either a buffered HttpResp or an HttpStreamDone completion marker.
+    pub type HttpHandlerOut = AlienVal<(HttpResp, HttpStreamDone)>;
+
+    /// Running HTTP/HTTPS server handle returned by acr-http-start and acr-https-serve*.
+    pub type HttpServerHandle = HashMap<Val, Val> /* record {:acceptors?: i64, :lfd: i64, :listeners?: Vec<i64>, :port: i64, :reaper: AlienVal<(Pid<HttpReaperMsg>, Pid<HttpsReaperMsg>)>, :sup: Pid<sup::Supctl>} */;
+
+    /// Optional server startup configuration record accepted by acr-http-start and acr-https-serve-opts.
+    pub type HttpStartOpts = HashMap<Val, Val> /* record {:accept-poll-ms?: i64, :acceptors?: i64, :handshake-timeout-ms?: i64, :max-body-bytes?: i64, :max-header-bytes?: i64, :max-keep-alive-requests?: i64, :read-timeout-ms?: i64, :reuseport?: bool, :write-timeout-ms?: i64} open */;
 
     /// Replies are correlated with the pool PID so independent pools can share a caller mailbox.
     #[derive(Debug, Clone, PartialEq)]
@@ -118,61 +148,45 @@ pub mod acr_http {
         }
     }
 
-    /// Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
-    /// --strict-types their value type is a type parameter: a record is built as a mixed literal, then
-    /// widened here at zero cost (the constant-false join only steers the type checker).
+    /// Extracts an integer option from opts (or default-val when absent or nil).
     // local
-    fn hrec<U, V>(m: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
-        let e = (if (0 == 1) { sym("hrec") } else { m });
-        e
-    }
-
-    /// Extracts an integer option from opts map or returns default-val (non-integer values fall back too).
-    // local
-    fn opt_i64<U>(opts: Option<HashMap<Symbol, U>>, key: Symbol, default_val: i64) -> i64 {
-        if (mapp(opts) && opts.contains_key(key)) {
-            let v = (if (0 == 1) { sym("opt") } else { opts.get(key) });
-            if (numberp(v) && (!f64p(v))) {
-                v
-            } else {
-                default_val
-            }
-        } else {
+    fn opt_i64(val: Option<i64>, default_val: i64) -> i64 {
+        if val.is_none() {
             default_val
+        } else {
+            val
         }
     }
 
-    /// Builds an HTTP response map with :status, :headers, and :body fields.
-    pub fn acr_http_response<K, U, V>(status: i64, headers: Option<HashMap<K, U>>, body: String) -> HashMap<Symbol, V> {
-        hrec(HashMap::from([
+    /// Builds an HTTP response record with :status, :headers, and :body fields.
+    pub fn acr_http_response(status: i64, headers: Option<HttpRespHeaders>, body: String) -> HttpResp {
+        HashMap::from([
             (sym(":status"), status),
-            (sym(":headers"), (if mapp(headers) { headers } else { HashMap::new() })),
+            (sym(":headers"), (if headers.is_none() { HashMap::new() } else { headers })),
             (sym(":body"), (if stringp(body) { body } else { "" }))
-        ]))
+        ])
     }
 
     /// Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8.
-    pub fn acr_http_json<V>(status: i64, body: String) -> HashMap<Symbol, V> {
+    pub fn acr_http_json(status: i64, body: String) -> HttpResp {
         acr_http_response(status, HashMap::from([("content-type", "application/json; charset=utf-8")]), body)
     }
 
     /// Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8.
-    pub fn acr_http_text<V>(status: i64, body: String) -> HashMap<Symbol, V> {
+    pub fn acr_http_text(status: i64, body: String) -> HttpResp {
         acr_http_response(status, HashMap::from([("content-type", "text/plain; charset=utf-8")]), body)
     }
 
     /// Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
     // local
-    fn status_no_body_p<A>(status: A) -> bool {
-        let s = (if (0 == 1) { sym("status") } else { status });
-        (numberp(s) && ((!f64p(s)) && (((s >= 100) && (s < 200)) || ((s == 204) || (s == 304)))))
+    fn status_no_body_p(status: i64) -> bool {
+        (((status >= 100) && (status < 200)) || ((status == 204) || (status == 304)))
     }
 
     /// Returns t if status is informational (1xx), which a client never takes as the final response to a request.
     // local
-    fn status_interim_p<A>(status: A) -> bool {
-        let s = (if (0 == 1) { sym("status") } else { status });
-        (numberp(s) && ((!f64p(s)) && ((s >= 100) && (s < 200))))
+    fn status_interim_p(status: i64) -> bool {
+        ((status >= 100) && (status < 200))
     }
 
     /// Returns t if any header entry in hdrs specifies Connection containing exact token "close".
@@ -199,18 +213,12 @@ pub mod acr_http {
         headers_close_loop(hdrs, map_keys(hdrs))
     }
 
-    /// Returns t if response map resp explicitly sets a Connection header with exact token "close".
+    /// Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
     // local
-    fn resp_closes_conn_p<V>(resp0: HashMap<Symbol, V>) -> bool {
-        let resp = (if (0 == 1) { sym("resp") } else { resp0 });
-        let hdrs = resp.get(sym(":headers"));
-        if mapp(hdrs) {
-            if (hdrs.len() > 0) {
-                if (!((hdrs.len() == 1) && hdrs.contains_key("content-type"))) {
-                    headers_closes_conn_p(hdrs)
-                } else {
-                    None
-                }
+    fn hdrs_closes_conn_p(hdrs: HttpRespHeaders) -> bool {
+        if (hdrs.len() > 0) {
+            if (!((hdrs.len() == 1) && hdrs.contains_key("content-type"))) {
+                headers_closes_conn_p(hdrs)
             } else {
                 None
             }
@@ -251,22 +259,16 @@ pub mod acr_http {
         }
     }
 
-    /// Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
+    /// Serializes a complete non-chunked HTTP/1.1 response into a single wire string. For HEAD
     /// requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
     /// carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
     /// response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
     // local
-    fn format_http_response_wire<V>(resp0: HashMap<Symbol, V>, keep_alive: bool, head_p: bool) -> String {
-        let resp = (if (0 == 1) { sym("resp") } else { resp0 });
-        let status0 = resp.get(sym(":status"));
-        let status = (if (status0.is_none() && (!resp.contains_key(sym(":status")))) { 200 } else { status0 });
-        let hdrs = resp.get(sym(":headers"));
-        let raw_body = resp.get(sym(":body"));
-        let body0 = (if stringp(raw_body) { raw_body } else { "" });
+    fn format_http_response_parts(status: i64, hdrs: HttpRespHeaders, body0: String, keep_alive: bool, head_p: bool) -> String {
         let no_body = status_no_body_p(status);
         let body = (if (al_truthy(&(head_p)) || al_truthy(&(no_body))) { "" } else { body0 });
         let status_line = format_status_line(status);
-        let hlen = (if mapp(hdrs) { hdrs.len() } else { 0 });
+        let hlen = hdrs.len();
         let conn_hdr = if al_truthy(&(keep_alive)) {
             "connection: keep-alive\r\n\r\n"
         } else {
@@ -283,10 +285,7 @@ pub mod acr_http {
                 line
             }, conn_hdr, body, body0.len(), no_body)
         } else {
-            let keep_cl = al_or(
-                (if al_truthy(&(head_p)) { (!al_truthy(&(no_body))) } else { None }),
-                || (numberp(status) && ((!f64p(status)) && (status == 304)))
-            );
+            let keep_cl = al_or((if al_truthy(&(head_p)) { (!al_truthy(&(no_body))) } else { None }), || (status == 304));
             let ft = format_headers_tracked(
                 hdrs,
                 map_keys(hdrs),
@@ -328,19 +327,33 @@ pub mod acr_http {
         ((!nw.is_none()) && (nw == wire.len()))
     }
 
+    /// Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
+    // local
+    // !caps: !io
+    fn write_http_response_parts(fd: i64, status: i64, hdrs: HttpRespHeaders, body: String, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
+        write_http_wire(fd, format_http_response_parts(status, hdrs, body, keep_alive, head_p), timeout_ms)
+    }
+
     /// Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
     // local
     // !caps: !io
-    fn write_http_response<V>(fd: i64, resp0: HashMap<Symbol, V>, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
-        write_http_wire(fd, format_http_response_wire(resp0, keep_alive, head_p), timeout_ms)
+    fn write_http_response(fd: i64, resp: HttpResp, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
+        write_http_response_parts(fd, resp.get(sym(":status")), resp.get(sym(":headers")), resp.get(sym(":body")), keep_alive, timeout_ms, head_p)
+    }
+
+    /// Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
+    // local
+    // !caps: !io
+    fn tls_write_http_response_parts(conn: tls::Tlsconnection, status: i64, hdrs: HttpRespHeaders, body: String, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
+        let wire = format_http_response_parts(status, hdrs, body, keep_alive, head_p);
+        tls::acr_tls_write(conn, wire)
     }
 
     /// Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
     // local
     // !caps: !io
-    fn tls_write_http_response<V>(conn: tls::Tlsconnection, resp0: HashMap<Symbol, V>, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
-        let wire = format_http_response_wire(resp0, keep_alive, head_p);
-        tls::acr_tls_write(conn, wire)
+    fn tls_write_http_response(conn: tls::Tlsconnection, resp: HttpResp, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
+        tls_write_http_response_parts(conn, resp.get(sym(":status")), resp.get(sym(":headers")), resp.get(sym(":body")), keep_alive, head_p)
     }
 
     /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
@@ -586,53 +599,24 @@ pub mod acr_http {
     /// connection actor or any other actor, returning whether the gate encrypted and sent it.
     // local
     // !caps: (!io !actors)
-    fn tls_gate_call<V>(st: HashMap<Symbol, V>, wire: String, finish: bool) -> bool {
-        let me: Pid<TlsGateAns> = self_();
-        let sid = st.get(sym(":tls-sid"));
-        let tmo = st.get(sym(":timeout-ms"));
-        let nonce = sys_time_ns();
-        let res = tls_gate_request(st.get(sym(":tls-gate")), acr_http::TlsGateCmd::TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (if (tmo > 0) { tmo } else { 15000 }), st.get(sym(":tls-fd")));
-        al_eq(al_at(res, 0), sym("ok"))
+    fn tls_gate_call(st: HttpStreamHandle, wire: String, finish: bool) -> bool {
+        if (st.contains_key(sym(":tls-gate")) &&
+            st.contains_key(sym(":tls-sid")) &&
+            st.contains_key(sym(":tls-fd"))) {
+            let me: Pid<TlsGateAns> = self_();
+            let sid = st.get(sym(":tls-sid"));
+            let tmo = st.get(sym(":timeout-ms"));
+            let nonce = sys_time_ns();
+            let res = tls_gate_request(st.get(sym(":tls-gate")), acr_http::TlsGateCmd::TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (if (tmo > 0) { tmo } else { 15000 }), st.get(sym(":tls-fd")));
+            al_eq(al_at(res, 0), sym("ok"))
+        } else {
+            None
+        }
     }
 
-    /// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-    /// Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
-    /// only the connection actor may start, with the unmodified current request map (anything else is refused
-    /// without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
-    /// RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
-    /// connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
-    // !caps: (!io !actors)
-    pub fn acr_http_stream_start<A, K, U, V>(req_or_fd: A, status: i64, headers: Option<HashMap<K, U>>) -> HashMap<Symbol, V> {
-        let rq = (if (0 == 1) { sym("req") } else { req_or_fd });
-        let is_req = mapp(rq);
-        let fd = (if al_truthy(&(is_req)) { rq.get(sym(":fd")) } else { rq });
-        let no_body = al_or(
-            status_no_body_p(status),
-            || (if al_truthy(&(is_req)) { (rq.get(sym(":method")) == "HEAD") } else { None })
-        );
-        let raw = if al_truthy(&(is_req)) {
-            ((!al_truthy(&(no_body))) && (rq.get(sym(":version")) == "HTTP/1.0"))
-        } else {
-            None
-        };
-        let ka = if (al_truthy(&(is_req)) &&
-                rq.contains_key(sym(":keep-alive")) &&
-                (!al_truthy(&(status_interim_p(status))))) {
-            rq.get(sym(":keep-alive"))
-        } else {
-            None
-        };
-        let tmo = if (al_truthy(&(is_req)) && rq.contains_key(sym(":write-timeout-ms"))) {
-            rq.get(sym(":write-timeout-ms"))
-        } else {
-            15000
-        };
-        let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
-        let ka_eff = if al_truthy(&(ka)) {
-            ((!al_truthy(&(raw))) && (!al_truthy(&(headers_closes_conn_p(hdrs)))))
-        } else {
-            None
-        };
+    /// Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+    // local
+    fn stream_head_wire<K, U>(status: i64, hdrs: HashMap<K, U>, no_body: bool, raw: bool, ka_eff: bool) -> String {
         let status_line = format_status_line(status);
         let hdrs_out = (if al_truthy(&(raw)) { strip_framing_loop(hdrs, map_keys(hdrs)) } else { hdrs });
         let ft = format_headers_tracked(
@@ -661,29 +645,42 @@ pub mod acr_http {
                 h2
             )
         };
-        let wire = bytes_concat(reverse(cons("\r\n", h3)));
-        if (al_truthy(&(is_req)) && rq.contains_key(sym(":tls-conn"))) {
+        bytes_concat(reverse(cons("\r\n", h3)))
+    }
+
+    /// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+    /// Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
+    /// only the connection actor may start, with the unmodified current request record (anything else is refused
+    /// without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
+    /// RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+    /// connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
+    // !caps: (!io !actors)
+    pub fn acr_http_stream_start<K, U>(rq: HttpStreamReq, status: i64, headers: Option<HashMap<K, U>>) -> HttpStreamHandle {
+        let fd = rq.get(sym(":fd"));
+        let no_body = al_or(status_no_body_p(status), || (rq.get(sym(":method")) == "HEAD"));
+        let raw = ((!al_truthy(&(no_body))) && (rq.get(sym(":version")) == "HTTP/1.0"));
+        let ka = (if al_truthy(&(status_interim_p(status))) { None } else { rq.get(sym(":keep-alive")) });
+        let tmo = rq.get(sym(":write-timeout-ms"));
+        let hdrs = (if headers.is_none() { HashMap::new() } else { headers });
+        let ka_eff = if al_truthy(&(ka)) {
+            ((!al_truthy(&(raw))) && (!al_truthy(&(headers_closes_conn_p(hdrs)))))
+        } else {
+            None
+        };
+        let wire = stream_head_wire(status, hdrs, no_body, raw, ka_eff);
+        if rq.contains_key(sym(":tls-conn")) {
             let me: Pid<TlsGateAns> = self_();
-            if ((!rq.contains_key(sym(":tls-owner"))) ||
-                (!(me == rq.get(sym(":tls-owner")))) ||
-                (!al_truthy(&(pidp(rq.get(sym(":tls-gate")))))) ||
-                (!numberp(rq.get(sym(":tls-epoch")))) ||
-                f64p(rq.get(sym(":tls-epoch")))) {
-                hrec(HashMap::from([
-                    (sym(":fd"), fd),
-                    (sym(":keep-alive"), None),
-                    (sym(":timeout-ms"), tmo),
-                    (sym(":ok"), None),
-                    (sym(":no-body"), no_body)
-                ]))
-            } else {
+            if (rq.contains_key(sym(":tls-owner")) &&
+                (me == rq.get(sym(":tls-owner"))) &&
+                rq.contains_key(sym(":tls-gate")) &&
+                rq.contains_key(sym(":tls-epoch"))) {
                 let gate = rq.get(sym(":tls-gate"));
                 let epoch = rq.get(sym(":tls-epoch"));
                 let tls_conn = rq.get(sym(":tls-conn"));
                 let raw_fd = tls_conn_fd(tls_conn);
                 let nonce = sys_time_ns();
                 let res = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateClaim(me, epoch, nonce, tls_conn, wire, ka_eff), epoch, nonce, (if (tmo > 0) { tmo } else { 15000 }), raw_fd);
-                hrec(HashMap::from([
+                HashMap::from([
                     (sym(":fd"), fd),
                     (sym(":keep-alive"), ka_eff),
                     (sym(":timeout-ms"), tmo),
@@ -694,27 +691,35 @@ pub mod acr_http {
                     (sym(":tls-sid"), epoch),
                     (sym(":tls-fd"), raw_fd),
                     (sym(":tls-starter"), me)
-                ]))
+                ])
+            } else {
+                HashMap::from([
+                    (sym(":fd"), fd),
+                    (sym(":keep-alive"), None),
+                    (sym(":timeout-ms"), tmo),
+                    (sym(":ok"), None),
+                    (sym(":no-body"), no_body),
+                    (sym(":raw"), None)
+                ])
             }
         } else {
             let nw = net::acr_tcp_write_opt(fd, wire, tmo);
             let ok = ((!nw.is_none()) && (nw == wire.len()));
-            hrec(HashMap::from([
+            HashMap::from([
                 (sym(":fd"), fd),
                 (sym(":keep-alive"), ka_eff),
                 (sym(":timeout-ms"), tmo),
                 (sym(":ok"), ok),
                 (sym(":no-body"), no_body),
                 (sym(":raw"), raw)
-            ]))
+            ])
         }
     }
 
     /// Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
     /// handle st (HTTP or HTTPS), returning t on success.
     // !caps: (!io !actors)
-    pub fn acr_http_stream_chunk<V>(st0: HashMap<Symbol, V>, data: String) -> bool {
-        let st = (if (0 == 1) { sym("stream") } else { st0 });
+    pub fn acr_http_stream_chunk(st: HttpStreamHandle, data: String) -> bool {
         if (!al_truthy(&(st.get(sym(":ok"))))) {
             None
         } else {
@@ -740,39 +745,38 @@ pub mod acr_http {
     }
 
     /// Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
-    /// returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
+    /// returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
     // !caps: (!io !actors)
-    pub fn acr_http_stream_end<U, V>(st0: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
-        let st = (if (0 == 1) { sym("stream") } else { st0 });
+    pub fn acr_http_stream_end(st: HttpStreamHandle) -> HttpStreamDone {
         if (!al_truthy(&(st.get(sym(":ok"))))) {
-            hrec(HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)]))
+            HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)])
         } else if st.contains_key(sym(":tls-gate")) {
             let ok = tls_gate_call(st, if (al_truthy(&(st.get(sym(":no-body")))) || al_truthy(&(st.get(sym(":raw"))))) {
                 ""
             } else {
                 "0\r\n\r\n"
             }, true);
-            hrec(HashMap::from([
+            HashMap::from([
                 (sym(":streamed"), true),
                 (sym(":keep-alive"), (if al_truthy(&(ok)) { st.get(sym(":keep-alive")) } else { None })),
                 (sym(":ok"), ok)
-            ]))
+            ])
         } else if (al_truthy(&(st.get(sym(":no-body")))) || al_truthy(&(st.get(sym(":raw"))))) {
-            hrec(HashMap::from([
+            HashMap::from([
                 (sym(":streamed"), true),
                 (sym(":keep-alive"), st.get(sym(":keep-alive"))),
                 (sym(":ok"), true)
-            ]))
+            ])
         } else {
             let fd = st.get(sym(":fd"));
             let tmo = st.get(sym(":timeout-ms"));
             let nw = net::acr_tcp_write_opt(fd, "0\r\n\r\n", tmo);
             let ok = ((!nw.is_none()) && (nw == 5));
-            hrec(HashMap::from([
+            HashMap::from([
                 (sym(":streamed"), true),
                 (sym(":keep-alive"), (if al_truthy(&(ok)) { st.get(sym(":keep-alive")) } else { None })),
                 (sym(":ok"), ok)
-            ]))
+            ])
         }
     }
 
@@ -813,12 +817,11 @@ pub mod acr_http {
     /// if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
     /// non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
     /// HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
-    /// path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+    /// path (directory, FIFO, socket, device) yields a 404 response; a size beyond the fixnum range yields 500.
     // !caps: (!io !actors !fs-ro !try)
-    pub fn acr_http_send_file<K, U, V>(req: HashMap<Symbol, V>, status: i64, headers: Option<HashMap<K, U>>, path: String) -> HashMap<Symbol, V> {
-        let rq = (if (0 == 1) { sym("req") } else { req });
+    pub fn acr_http_send_file<K, U>(rq: HttpSendFileReq, status: i64, headers: Option<HashMap<K, U>>, path: String) -> HttpHandlerOut {
         let st = sys_stat(path);
-        let hdrs0 = (if mapp(headers) { headers } else { HashMap::new() });
+        let hdrs0 = (if headers.is_none() { HashMap::new() } else { headers });
         let closes = headers_closes_conn_p(hdrs0);
         let hdrs = strip_framing_loop(hdrs0, map_keys(hdrs0));
         if (st.is_none() || (!((nth(2, st) & 61440) == 32768))) {
@@ -883,11 +886,11 @@ pub mod acr_http {
                     acr_http_text(404, "Not Found")
                 } else {
                     let ok = ((!nw.is_none()) && (nw == al_wrap((wire.len() + body_cnt))));
-                    hrec(HashMap::from([
+                    HashMap::from([
                         (sym(":streamed"), true),
                         (sym(":keep-alive"), (if al_truthy(&(ok)) { ka_eff } else { None })),
                         (sym(":ok"), ok)
-                    ]))
+                    ])
                 }
             }
         }
@@ -901,26 +904,26 @@ pub mod acr_http {
 
     /// One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
     /// The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
-    pub struct Route<V, W> {
+    pub struct Route {
         pub method: String,
         pub path: String,
         pub prefix: bool,
-        pub handler: Box<dyn Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>>,
+        pub handler: Box<dyn Fn(HttpReq) -> HttpHandlerOut>,
     }
 
-    pub fn make_route<V, W>(method: String, path: String, prefix: bool, handler: Box<dyn Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>>) -> Route<V, W> {
+    pub fn make_route(method: String, path: String, prefix: bool, handler: Box<dyn Fn(HttpReq) -> HttpHandlerOut>) -> Route {
         Route { method, path, prefix, handler }
     }
 
     /// Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
     // !caps: !e
-    pub fn acr_http_route<V, W>(method: String, path: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> Route<V, W> {
+    pub fn acr_http_route(method: String, path: String, handler: impl Fn(HttpReq) -> HttpHandlerOut) -> Route {
         make_route(method, path, None, handler)
     }
 
     /// Builds a prefix route matching every request path that starts with path.
     // !caps: !e
-    pub fn acr_http_route_prefix<V, W>(method: String, path: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> Route<V, W> {
+    pub fn acr_http_route_prefix(method: String, path: String, handler: impl Fn(HttpReq) -> HttpHandlerOut) -> Route {
         make_route(method, path, true, handler)
     }
 
@@ -931,7 +934,7 @@ pub mod acr_http {
     /// Two map levels avoid allocating a composite string at dispatch or conflating keys with spaces.
     // local
     // !caps: !e
-    fn index_routes<V, W>(routes: Vec<Route<V, W>>, rank: i64, exact: ExactRoutes, dynamic: Vec<i64>) -> (ExactRoutes, Vec<i64>) {
+    fn index_routes(routes: Vec<Route>, rank: i64, exact: ExactRoutes, dynamic: Vec<i64>) -> (ExactRoutes, Vec<i64>) {
         if routes.is_none() {
             cons(exact, reverse(dynamic))
         } else {
@@ -955,7 +958,7 @@ pub mod acr_http {
     /// Only prefix or wildcard routes declared before an exact match can override it.
     // local
     // !caps: (!io !actors !e)
-    fn route_dispatch_loop<V, W>(routes: Vec<Route<V, W>>, dynamic: Vec<i64>, req: HashMap<Symbol, V>, method: String, path: String, exact: Option<i64>) -> HashMap<Symbol, W> {
+    fn route_dispatch_loop(routes: Vec<Route>, dynamic: Vec<i64>, req: HttpReq, method: String, path: String, exact: Option<i64>) -> HttpHandlerOut {
         if (dynamic.is_none() || ((!exact.is_none()) && (head(dynamic) >= exact))) {
             if exact.is_none() {
                 acr_http_text(404, "Not Found")
@@ -979,17 +982,16 @@ pub mod acr_http {
 
     /// Builds a typed handler with constant-time exact lookup and declaration-order fallback.
     // !caps: (!io !actors !e)
-    pub fn acr_http_router_typed<V, W>(routes: Vec<Route<V, W>>) -> impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W> {
+    pub fn acr_http_router_typed(routes: Vec<Route>) -> impl Fn(HttpReq) -> HttpHandlerOut {
         if ((!routes.is_none()) && tail(routes).is_none() && (!al_truthy(&(route_prefix(head(routes)))))) {
             let r = head(routes);
             let method = route_method(r);
             let path = route_path(r);
             let action = route_handler(r);
             let any_method = (method == "*");
-            (|req: HashMap<Symbol, V>| -> HashMap<Symbol, W> {
-                let rq = (if (0 == 1) { sym("req") } else { req });
-                if ((al_truthy(&(any_method)) || (method == rq.get(sym(":method")))) &&
-                    (path == rq.get(sym(":path")))) {
+            (|req: HttpReq| -> HttpHandlerOut {
+                if ((al_truthy(&(any_method)) || (method == req.get(sym(":method")))) &&
+                    (path == req.get(sym(":path")))) {
                     action(req)
                 } else {
                     acr_http_text(404, "Not Found")
@@ -999,11 +1001,10 @@ pub mod acr_http {
             let table = index_routes(routes, 0, HashMap::new(), None);
             let exact = head(table);
             let dynamic = tail(table);
-            let entries: Vec<Route<V, W>> = apply(vec, routes);
-            (|req: HashMap<Symbol, V>| -> HashMap<Symbol, W> {
-                let rq = (if (0 == 1) { sym("req") } else { req });
-                let method = rq.get(sym(":method"));
-                let path = rq.get(sym(":path"));
+            let entries: Vec<Route> = apply(vec, routes);
+            (|req: HttpReq| -> HttpHandlerOut {
+                let method = req.get(sym(":method"));
+                let path = req.get(sym(":path"));
                 let by_path = exact.get(method);
                 let hit = (if by_path.is_none() { None } else { by_path.get(path) });
                 route_dispatch_loop(entries, dynamic, req, method, path, hit)
@@ -1013,29 +1014,75 @@ pub mod acr_http {
 
     /// Route table built from a legacy untyped route list: its handlers publish no effects, so the
     /// table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
-    pub type LegacyRoute<V, W> = Route<V, W>;
+    pub type LegacyRoute = Route;
 
     /// Keeps a legacy route's method/path typed: a non-string field can never match a request.
     // local
-    fn route_field_str<A>(field0: A) -> String {
-        let field = (if (0 == 1) { sym("field") } else { field0 });
+    fn route_field_str<A>(field: A) -> String {
         if stringp(field) {
-            field
+            field.to_string()
         } else {
             ""
         }
+    }
+
+    /// Coerce a runtime-checked map into HttpRespHeaders at the shallow container guard boundary.
+    // local
+    fn coerce_resp_hdrs(h: HttpRespHeaders) -> HttpRespHeaders {
+        h
+    }
+
+    /// Normalize any map returned by an untyped/legacy handler into HttpHandlerOut (defaulting missing
+    /// :headers to an empty map, dropping unknown extra keys, and ignoring a falsy :streamed nil).
+    // local
+    fn normalize_handler_map<V>(res: HashMap<Symbol, V>) -> HttpHandlerOut {
+        if (res.contains_key(sym(":streamed")) && (!res.get(sym(":streamed")).is_none())) {
+            HashMap::from([
+                (sym(":streamed"), true),
+                (sym(":keep-alive"), (res.contains_key(sym(":keep-alive")) && (!res.get(sym(":keep-alive")).is_none()))),
+                (sym(":ok"), (if res.contains_key(sym(":ok")) { (!res.get(sym(":ok")).is_none()) } else { true }))
+            ])
+        } else {
+            let s0 = (if res.contains_key(sym(":status")) { res.get(sym(":status")) } else { 200 });
+            let status = (if (numberp(s0) && (!f64p(s0))) { (s0 as i64) } else { 200 });
+            let h0 = (if res.contains_key(sym(":headers")) { res.get(sym(":headers")) } else { None });
+            let hdrs = (if mapp(h0) { coerce_resp_hdrs(h0) } else { HashMap::new() });
+            let b0 = (if res.contains_key(sym(":body")) { res.get(sym(":body")) } else { "" });
+            let body = (if stringp(b0) { b0 } else { "" });
+            HashMap::from([(sym(":status"), status), (sym(":headers"), hdrs), (sym(":body"), body)])
+        }
+    }
+
+    /// Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut.
+    // local
+    // !caps: !dyn
+    fn wrap_legacy_handler<H>(handler: H) -> impl Fn(HttpReq) -> HttpHandlerOut {
+        let fn0 = (if (0 == 1) { sym("handler") } else { handler });
+        (|req: HttpReq| -> HttpHandlerOut {
+            let res = fn0(req);
+            if (!mapp(res)) {
+                acr_http_text(500, "Invalid Handler Response")
+            } else {
+                normalize_handler_map(res)
+            }
+        })
     }
 
     /// Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
     /// normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
     // local
     // !caps: !dyn
-    fn legacy_route<R, V, W>(route0: R) -> Option<LegacyRoute<V, W>> {
+    fn legacy_route<R>(route0: R) -> Option<LegacyRoute> {
         let route = (if (0 == 1) { sym("route") } else { route0 });
         if (!pairp(route)) {
             None
         } else if al_eq(head(route), sym("prefix")) {
-            make_route(route_field_str(nth(1, route)), route_field_str(nth(2, route)), true, nth(3, route))
+            make_route(
+                route_field_str(nth(1, route)),
+                route_field_str(nth(2, route)),
+                true,
+                wrap_legacy_handler(nth(3, route))
+            )
         } else {
             let pattern = route_field_str(nth(1, route));
             let n = pattern.len();
@@ -1044,10 +1091,10 @@ pub mod acr_http {
                     route_field_str(nth(0, route)),
                     (&pattern[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                     true,
-                    nth(2, route)
+                    wrap_legacy_handler(nth(2, route))
                 )
             } else {
-                make_route(route_field_str(nth(0, route)), pattern, None, nth(2, route))
+                make_route(route_field_str(nth(0, route)), pattern, None, wrap_legacy_handler(nth(2, route)))
             }
         }
     }
@@ -1056,7 +1103,7 @@ pub mod acr_http {
     /// skipping malformed entries exactly as the untyped dispatcher used to skip them.
     // local
     // !caps: !dyn
-    fn legacy_routes<R, V, W>(routes: Vec<R>, acc: Vec<LegacyRoute<V, W>>) -> Vec<LegacyRoute<V, W>> {
+    fn legacy_routes<R>(routes: Vec<R>, acc: Vec<LegacyRoute>) -> Vec<LegacyRoute> {
         if routes.is_none() {
             reverse(acc)
         } else {
@@ -1069,54 +1116,59 @@ pub mod acr_http {
     /// Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
     /// takes the same tables statically.
     // !caps: (!io !actors !dyn)
-    pub fn acr_http_router<R, V, W>(routes: Vec<R>) -> impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W> {
+    pub fn acr_http_router<R>(routes: Vec<R>) -> impl Fn(HttpReq) -> HttpHandlerOut {
         acr_http_router_typed(legacy_routes(routes, None))
     }
 
     /// Invokes the handler on every request, including cache hits, and reports whether to read again.
     // local
     // !caps: (!io !actors !e)
-    fn serve_tcp_request<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, req: HashMap<Symbol, V>, ka: bool, head_p: bool, wr_tmo: i64) -> bool {
-        serve_response(fd, (if (0 == 1) { sym("resp") } else { handler(req) }), ka, head_p, wr_tmo)
+    fn serve_tcp_request<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, req: HttpReq, ka: bool, head_p: bool, wr_tmo: i64) -> bool {
+        serve_response(fd, handler(req), ka, head_p, wr_tmo)
     }
 
     /// Writes one handler response and reports whether to read again.
     /// An informational response ends the connection: it cannot be followed by another final response.
     // local
     // !caps: !io
-    fn serve_response<W>(fd: i64, resp0: HashMap<Symbol, W>, ka: bool, head_p: bool, wr_tmo: i64) -> bool {
-        let resp = (if (0 == 1) { sym("resp") } else { resp0 });
+    fn serve_response<V>(fd: i64, resp: HashMap<Symbol, V>, ka: bool, head_p: bool, wr_tmo: i64) -> bool {
         if (!mapp(resp)) {
             write_http_response(fd, acr_http_text(500, "Invalid Handler Response"), None, wr_tmo, None);
             None
-        } else if al_truthy(&(resp.get(sym(":streamed")))) {
-            if (al_truthy(&(ka)) && al_truthy(&(resp.get(sym(":keep-alive"))))) {
-                true
+        } else if (resp.contains_key(sym(":streamed")) && (!resp.get(sym(":streamed")).is_none())) {
+            if al_truthy(&(ka)) {
+                (resp.contains_key(sym(":keep-alive")) && (!resp.get(sym(":keep-alive")).is_none()))
             } else {
                 None
             }
         } else {
-            let status = resp.get(sym(":status"));
-            let line = (if al_eq(status, 200) { "HTTP/1.1 200 OK\r\n" } else { (if al_eq(status, 404) { "HTTP/1.1 404 Not Found\r\n" } else { None }) });
-            let hdrs = resp.get(sym(":headers"));
-            let type_line = if ((!line.is_none()) && mapp(hdrs) && (hdrs.len() == 1)) {
+            let s0 = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
+            let status = (if (numberp(s0) && (!f64p(s0))) { (s0 as i64) } else { 200 });
+            let line = (if (status == 200) { "HTTP/1.1 200 OK\r\n" } else { (if (status == 404) { "HTTP/1.1 404 Not Found\r\n" } else { None }) });
+            let h0 = (if resp.contains_key(sym(":headers")) { resp.get(sym(":headers")) } else { None });
+            let hdrs = (if mapp(h0) { coerce_resp_hdrs(h0) } else { HashMap::new() });
+            let type_line = if ((!line.is_none()) && (hdrs.len() == 1)) {
                 canonical_content_type_line(hdrs.get("content-type"))
             } else {
                 None
             };
+            let b0 = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
+            let body = (if stringp(b0) { b0 } else { "" });
             if ((!type_line.is_none()) && (!line.is_none())) {
-                let body0 = resp.get(sym(":body"));
-                let body = (if stringp(body0) { body0 } else { "" });
                 let conn = (if al_truthy(&(ka)) { "connection: keep-alive\r\n\r\n" } else { "connection: close\r\n\r\n" });
                 let wire = format_simple_response(line, type_line, conn, (if al_truthy(&(head_p)) { "" } else { body }), body.len(), None);
                 (if al_truthy(&(write_http_wire(fd, wire, wr_tmo))) { ka } else { None })
             } else {
                 let keep = if al_truthy(&(ka)) {
-                    ((!al_truthy(&(status_interim_p(status)))) && (!al_truthy(&(resp_closes_conn_p(resp)))))
+                    ((!al_truthy(&(status_interim_p(status)))) && (!al_truthy(&(hdrs_closes_conn_p(hdrs)))))
                 } else {
                     None
                 };
-                (if al_truthy(&(write_http_response(fd, resp, keep, wr_tmo, head_p))) { keep } else { None })
+                if al_truthy(&(write_http_response_parts(fd, status, hdrs, body, keep, wr_tmo, head_p))) {
+                    keep
+                } else {
+                    None
+                }
             }
         }
     }
@@ -1136,21 +1188,25 @@ pub mod acr_http {
     /// bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
     // local
     // !caps: (!io !actors !e)
-    fn serve_repeat_request<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, req: HashMap<Symbol, V>, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
-        let resp = (if (0 == 1) { sym("resp") } else { handler(req) });
-        if ((!mapp(resp)) || al_truthy(&(resp.get(sym(":streamed"))))) {
+    fn serve_repeat_request<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, req: HttpReq, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
+        let resp = handler(req);
+        if ((!mapp(resp)) ||
+            (resp.contains_key(sym(":streamed")) && (!resp.get(sym(":streamed")).is_none()))) {
             if al_truthy(&(serve_response(fd, resp, true, head_p, wr_tmo))) {
                 cache
             } else {
                 None
             }
         } else {
-            let status = resp.get(sym(":status"));
-            let hdrs = resp.get(sym(":headers"));
-            let body0 = resp.get(sym(":body"));
-            let ct = (if (mapp(hdrs) && (hdrs.len() == 1)) { hdrs.get("content-type") } else { None });
+            let s0 = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
+            let status = (if (numberp(s0) && (!f64p(s0))) { (s0 as i64) } else { 200 });
+            let h0 = (if resp.contains_key(sym(":headers")) { resp.get(sym(":headers")) } else { None });
+            let hdrs = (if mapp(h0) { coerce_resp_hdrs(h0) } else { HashMap::new() });
+            let b0 = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
+            let body0 = (if stringp(b0) { b0 } else { "" });
+            let ct = (if (hdrs.len() == 1) { hdrs.get("content-type") } else { None });
             if (((al_at(cache, 3)).len() > 0) &&
-                al_eq(status, al_at(cache, 0)) &&
+                (status == al_at(cache, 0)) &&
                 al_eq(body0, al_at(cache, 1)) &&
                 al_eq(ct, al_at(cache, 2))) {
                 if al_truthy(&(write_http_wire(fd, al_at(cache, 3), wr_tmo))) {
@@ -1159,12 +1215,12 @@ pub mod acr_http {
                     None
                 }
             } else {
-                let line = (if al_eq(status, 200) { "HTTP/1.1 200 OK\r\n" } else { (if al_eq(status, 404) { "HTTP/1.1 404 Not Found\r\n" } else { None }) });
+                let line = (if (status == 200) { "HTTP/1.1 200 OK\r\n" } else { (if (status == 404) { "HTTP/1.1 404 Not Found\r\n" } else { None }) });
                 let type_line = (if ((!line.is_none()) && (!ct.is_none())) { canonical_content_type_line(ct) } else { None });
-                if ((!line.is_none()) && (!type_line.is_none()) && stringp(body0) && stringp(ct)) {
+                if ((!line.is_none()) && (!type_line.is_none()) && stringp(ct)) {
                     let wire = format_simple_response(line, type_line, "connection: keep-alive\r\n\r\n", (if al_truthy(&(head_p)) { "" } else { body0 }), body0.len(), None);
                     if al_truthy(&(write_http_wire(fd, wire, wr_tmo))) {
-                        vec![(if al_eq(status, 200) { 200 } else { 404 }), body0, ct, wire]
+                        vec![(if (status == 200) { 200 } else { 404 }), body0, ct, wire]
                     } else {
                         None
                     }
@@ -1181,7 +1237,7 @@ pub mod acr_http {
     /// back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
     // local
     // !caps: (!io !actors !e)
-    fn conn_serve_repeated<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, wire: String, req: HashMap<Symbol, V>, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache) -> Symbol {
+    fn conn_serve_repeated<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, wire: String, req: HttpReq, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache) -> Symbol {
         let chunk = net::acr_tcp_read_opt(fd, want, rd_tmo);
         if chunk.is_none() {
             sym("timeout")
@@ -1202,7 +1258,7 @@ pub mod acr_http {
     /// Serves sequential requests, retaining an unread pipeline suffix via its cursor.
     // local
     // !caps: (!io !actors !e)
-    fn conn_serve_loop<V, W>(fd: i64, buf: String, start: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64) -> Symbol {
+    fn conn_serve_loop<V>(fd: i64, buf: String, start: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64) -> Symbol {
         if (rem_reqs <= 0) {
             sym("max-requests")
         } else {
@@ -1222,12 +1278,11 @@ pub mod acr_http {
                 }
                 tag
             } else {
-                let req1 = (if (0 == 1) { sym("req") } else { req0 });
                 let next_buf = al_at(rr, 3);
                 let next_start = al_at(rr, 4);
-                let req_ka = req1.get(sym(":keep-alive"));
+                let req_ka = req0.get(sym(":keep-alive"));
                 let ka = (if al_truthy(&(req_ka)) { (rem_reqs > 1) } else { None });
-                let req = (if al_eq(req_ka, ka) { req1 } else { map_put(req1, sym(":keep-alive"), ka) });
+                let req = (if al_eq(req_ka, ka) { req0 } else { map_put(req0, sym(":keep-alive"), ka) });
                 let wr_tmo = cfg.get(sym(":write-timeout-ms"));
                 let head_p = (req.get(sym(":method")) == "HEAD");
                 if (!(al_truthy(&(serve_tcp_request(fd, handler, req, ka, head_p, wr_tmo))))) {
@@ -1278,7 +1333,7 @@ pub mod acr_http {
     /// answer unless the client already closed), and notifies reaper before exiting.
     // local
     // !caps: (!io !actors !e)
-    fn conn_actor<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpReaperMsg>) -> Symbol {
+    fn conn_actor<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, reaper: Pid<HttpReaperMsg>) -> Symbol {
         {
             let tag = conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
             if (al_eq(tag, sym("eof")) || al_eq(tag, sym("eof-partial"))) {
@@ -1421,7 +1476,7 @@ pub mod acr_http {
     /// and immediately closes any client fd whose connection actor crashed before normal cleanup.
     // local
     // !caps: (!io !actors !e)
-    fn conn_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
+    fn conn_reaper_loop<V>(handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, reaper_self: Pid<HttpReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
         let msg = recv();
         if (numberp(msg) && (!f64p(msg))) {
             let cfd = msg;
@@ -1568,10 +1623,32 @@ pub mod acr_http {
         result
     }
 
+    /// Build an HttpCfg record from optional startup options.
+    // local
+    fn build_http_cfg(opts: Option<HttpStartOpts>) -> Httpcfg {
+        if opts.is_none() {
+            HashMap::from([
+                (sym(":read-timeout-ms"), 15000),
+                (sym(":write-timeout-ms"), 15000),
+                (sym(":max-header-bytes"), 65536),
+                (sym(":max-body-bytes"), 16777216),
+                (sym(":max-keep-alive-requests"), 1000)
+            ])
+        } else {
+            HashMap::from([
+                (sym(":read-timeout-ms"), opt_i64(opts.get(sym(":read-timeout-ms")), 15000)),
+                (sym(":write-timeout-ms"), opt_i64(opts.get(sym(":write-timeout-ms")), 15000)),
+                (sym(":max-header-bytes"), opt_i64(opts.get(sym(":max-header-bytes")), 65536)),
+                (sym(":max-body-bytes"), opt_i64(opts.get(sym(":max-body-bytes")), 16777216)),
+                (sym(":max-keep-alive-requests"), opt_i64(opts.get(sym(":max-keep-alive-requests")), 1000))
+            ])
+        }
+    }
+
     /// Acquires all listeners before starting actors, returning nil if any bind fails.
     // local
     // !caps: (!io !actors !e)
-    fn http_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>, n: i64, reuseport: bool) -> Option<HashMap<Symbol, X>> {
+    fn http_start_impl<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, opts: Option<HttpStartOpts>, n: i64, reuseport: bool) -> Option<HttpServerHandle> {
         let lp = if al_truthy(&(reuseport)) {
             net::acr_tcp_listen_reuseport_opt(port)
         } else {
@@ -1591,15 +1668,9 @@ pub mod acr_http {
             if listeners.is_none() {
                 None
             } else {
-                let cfg = HashMap::from([
-                    (sym(":read-timeout-ms"), opt_i64(opts, sym(":read-timeout-ms"), 15000)),
-                    (sym(":write-timeout-ms"), opt_i64(opts, sym(":write-timeout-ms"), 15000)),
-                    (sym(":max-header-bytes"), opt_i64(opts, sym(":max-header-bytes"), 65536)),
-                    (sym(":max-body-bytes"), opt_i64(opts, sym(":max-body-bytes"), 16777216)),
-                    (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000))
-                ]);
-                let poll_ms = opt_i64(opts, sym(":accept-poll-ms"), 200);
-                let reaper = spawn(
+                let cfg = build_http_cfg(opts);
+                let poll_ms = (if opts.is_none() { 200 } else { opt_i64(opts.get(sym(":accept-poll-ms")), 200) });
+                let reaper: Pid<HttpReaperMsg> = spawn(
                     (|| {
                         conn_reaper_loop(handler, cfg, self_(), HashMap::new())
                     }),
@@ -1607,14 +1678,14 @@ pub mod acr_http {
                 );
                 let specs = http_listener_specs(accept_listeners, reaper, poll_ms, 0);
                 let sup_pid = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
-                let handle = hrec(HashMap::from([
+                let handle = HashMap::from([
                     (sym(":lfd"), lfd),
                     (sym(":listeners"), listeners),
                     (sym(":port"), bound_port),
                     (sym(":sup"), sup_pid),
                     (sym(":reaper"), reaper),
                     (sym(":acceptors"), accept_listeners.len())
-                ]));
+                ]);
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
                     None => {
@@ -1638,36 +1709,36 @@ pub mod acr_http {
     /// Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
     /// :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
     // !caps: (!io !actors !e)
-    pub fn acr_http_start<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>) -> R {
-        let n = opt_i64(opts, sym(":acceptors"), (if (port < 0) { 1 } else { 4 }));
-        let reuseport = (
-            mapp(opts) &&
-            (opts.contains_key(sym(":reuseport")) && (!opts.get(sym(":reuseport")).is_none()))
-        );
-        let srv = if (0 == 1) {
-            sym("server")
+    pub fn acr_http_start<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
+        let def_n = (if (port < 0) { 1 } else { 4 });
+        let n = (if opts.is_none() { def_n } else { opt_i64(opts.get(sym(":acceptors")), def_n) });
+        let reuseport = if (!opts.is_none()) {
+            (if opts.contains_key(sym(":reuseport")) { opts.get(sym(":reuseport")) } else { None })
         } else {
-            http_start_impl(port, handler, opts, (if (n < 1) { 1 } else { (if (n > 16) { 16 } else { n }) }), reuseport)
+            None
         };
-        srv
+        http_start_impl(port, handler, opts, (if (n < 1) { 1 } else { (if (n > 16) { 16 } else { n }) }), reuseport)
     }
 
-    /// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
+    /// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle record.
     // !caps: (!io !actors !e)
-    pub fn acr_http_listen<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
+    pub fn acr_http_listen<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>) -> Option<HttpServerHandle> {
         acr_http_start(port, handler, HashMap::new())
     }
 
     /// Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
     // !caps: (!io !actors !e)
-    pub fn acr_http_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
+    pub fn acr_http_serve<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>) -> Option<HttpServerHandle> {
         acr_http_start(port, handler, HashMap::new())
     }
 
     /// Returns the bound TCP port number of a running HTTP server handle.
-    pub fn acr_http_port<V>(handle: HashMap<Symbol, V>) -> i64 {
-        let h = (if (0 == 1) { sym("handle") } else { handle });
-        h.get(sym(":port"))
+    pub fn acr_http_port(handle: Option<HttpServerHandle>) -> i64 {
+        if handle.is_none() {
+            panic!("{}", "acr-http-port: nil server handle");
+        } else {
+            handle.get(sym(":port"))
+        }
     }
 
     /// Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
@@ -1675,77 +1746,93 @@ pub mod acr_http {
     /// learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
     /// accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
     // !caps: (!io !actors)
-    pub fn acr_http_stop<V>(handle0: HashMap<Symbol, V>) -> bool {
-        let handle = (if (0 == 1) { sym("handle") } else { handle0 });
-        let sup_pid = handle.get(sym(":sup"));
-        let lfd = handle.get(sym(":lfd"));
-        let reaper = handle.get(sym(":reaper"));
-        let me = self_();
-        send(
-            reaper,
-            vec![
-                sym("drain"),
-                (if handle.contains_key(sym(":acceptors")) { handle.get(sym(":acceptors")) } else { 1 }),
-                me
-            ]
-        );
-        if handle.contains_key(sym(":listeners")) {
-            close_http_listeners(handle.get(sym(":listeners")));
+    pub fn acr_http_stop(handle: Option<HttpServerHandle>) -> bool {
+        if handle.is_none() {
+            None
         } else {
-            net::acr_tcp_close(lfd);
-        }
-        {
-            let __xar_msg = recv_timeout(5000); // recv-match
-            match __xar_msg {
-                None => {
-                    None;
-                }
-                Some(__xar_m) => {
-                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-drained")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-                        (|p| (p == reaper))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        true;
+            let sup_pid = handle.get(sym(":sup"));
+            let lfd = handle.get(sym(":lfd"));
+            let reaper = handle.get(sym(":reaper"));
+            let me: Pid<sup::Supnotice> = self_();
+            send(
+                reaper,
+                cons(
+                    sym("drain"),
+                    cons(
+                        (if handle.contains_key(sym(":acceptors")) { handle.get(sym(":acceptors")) } else { 1 }),
+                        cons(me, None)
+                    )
+                )
+            );
+            if handle.contains_key(sym(":listeners")) {
+                close_http_listeners(handle.get(sym(":listeners")));
+            } else {
+                net::acr_tcp_close(lfd);
+            }
+            {
+                let __xar_msg = recv_timeout(5000); // recv-match
+                match __xar_msg {
+                    None => {
+                        None;
+                    }
+                    Some(__xar_m) => {
+                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-drained")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                            (|p| (p == reaper))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            true;
+                        }
                     }
                 }
             }
-        }
-        send(sup_pid, vec![sym("stop"), me]);
-        let acceptors_stopped = {
-            let __xar_msg = recv_timeout(5000); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-                        (|p| (p == sup_pid))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        true
-                    } else {
+            send(sup_pid, cons(sym("stop"), cons(me, None)));
+            let acceptors_stopped = {
+                let __xar_msg = recv_timeout(5000); // recv-match
+                match __xar_msg {
+                    None => {
                         None
                     }
-                }
-            }
-        };
-        send(reaper, vec![sym("stop"), me]);
-        let reaper_stopped = {
-            let __xar_msg = recv_timeout(5000); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-                        (|p| (p == reaper))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        true
-                    } else {
-                        None
+                    Some(__xar_m) => {
+                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                            (|p| (p == sup_pid))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            true
+                        } else {
+                            None
+                        }
                     }
                 }
-            }
+            };
+            send(reaper, cons(sym("stop"), cons(me, None)));
+            let reaper_stopped = {
+                let __xar_msg = recv_timeout(5000); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                            (|p| (p == reaper))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            true
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            true
+        }
+    }
+
+    /// Upgrade a parsed HTTPS request into HttpReq with its effective keep-alive flag and TLS gate binding.
+    // local
+    fn https_bind_req(req: HttpReq, ka: bool, owner: Pid<TlsGateAns>, gate: Pid<TlsGateCmd>, epoch: i64) -> HttpReq {
+        let r1 = if al_eq(req.get(sym(":keep-alive")), ka) {
+            req
+        } else {
+            map_put(req, sym(":keep-alive"), ka)
         };
-        true
+        map_put(map_put(map_put(r1, sym(":tls-owner"), owner), sym(":tls-gate"), gate), sym(":tls-epoch"), epoch)
     }
 
     /// Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
@@ -1753,7 +1840,7 @@ pub mod acr_http {
     /// gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
     // local
     // !caps: (!io !actors !e)
-    fn https_conn_serve_loop<V, W>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, gate0: Option<Pid<TlsGateCmd>>, epoch: i64) -> Option<tls::Tlsconnection> {
+    fn https_conn_serve_loop<V>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, gate0: Option<Pid<TlsGateCmd>>, epoch: i64) -> Option<tls::Tlsconnection> {
         if (rem_reqs <= 0) {
             conn
         } else {
@@ -1774,17 +1861,11 @@ pub mod acr_http {
             } else {
                 let me: Pid<TlsGateAns> = self_();
                 let gate = (if gate0.is_none() { tls_gate_spawn(me) } else { gate0 });
-                let req1 = (if (0 == 1) { sym("req") } else { req0 });
                 let next_buf = al_at(rr, 3);
-                let ka = (if al_truthy(&(req1.get(sym(":keep-alive")))) { (rem_reqs > 1) } else { None });
-                let req2 = if al_eq(req1.get(sym(":keep-alive")), ka) {
-                    req1
-                } else {
-                    map_put(req1, sym(":keep-alive"), ka)
-                };
-                let req = map_put(map_put(map_put(req2, sym(":tls-owner"), me), sym(":tls-gate"), gate), sym(":tls-epoch"), epoch);
+                let ka = (if al_truthy(&(req0.get(sym(":keep-alive")))) { (rem_reqs > 1) } else { None });
+                let req = https_bind_req(req0, ka, me, gate, epoch);
                 let head_p = (req.get(sym(":method")) == "HEAD");
-                let resp = (if (0 == 1) { sym("resp") } else { handler(req) });
+                let resp = handler(req);
                 let tmo = cfg.get(sym(":write-timeout-ms"));
                 let nonce = sys_time_ns();
                 let closed = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateClose(me, epoch, nonce), epoch, nonce, (if (tmo > 0) { tmo } else { 15000 }), tls_conn_fd(c1));
@@ -1796,26 +1877,33 @@ pub mod acr_http {
                     } else if (al_truthy(&(ka)) &&
                         al_truthy(&(al_at(closed, 2))) &&
                         mapp(resp) &&
-                        al_truthy(&(resp.get(sym(":streamed")))) &&
-                        al_truthy(&(resp.get(sym(":keep-alive"))))) {
+                        resp.contains_key(sym(":streamed")) &&
+                        (!resp.get(sym(":streamed")).is_none()) &&
+                        resp.contains_key(sym(":keep-alive")) &&
+                        (!resp.get(sym(":keep-alive")).is_none())) {
                         https_conn_serve_loop(cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
                     } else {
                         cf
                     }
                 } else if (!(al_eq(outcome, sym("free")))) {
                     None
-                } else if (mapp(resp) && al_truthy(&(resp.get(sym(":streamed"))))) {
+                } else if (!mapp(resp)) {
+                    tls_write_http_response(c1, acr_http_text(500, "Invalid Handler Response"), None, None)
+                } else if (resp.contains_key(sym(":streamed")) && (!resp.get(sym(":streamed")).is_none())) {
                     None
-                } else if mapp(resp) {
+                } else {
+                    let s0 = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
+                    let status = (if (numberp(s0) && (!f64p(s0))) { (s0 as i64) } else { 200 });
+                    let h0 = (if resp.contains_key(sym(":headers")) { resp.get(sym(":headers")) } else { None });
+                    let hdrs = (if mapp(h0) { coerce_resp_hdrs(h0) } else { HashMap::new() });
+                    let b0 = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
+                    let body = (if stringp(b0) { b0 } else { "" });
                     let ka2 = if al_truthy(&(ka)) {
-                        (
-                            (!al_truthy(&(status_interim_p(resp.get(sym(":status")))))) &&
-                            (!al_truthy(&(resp_closes_conn_p(resp))))
-                        )
+                        ((!al_truthy(&(status_interim_p(status)))) && (!al_truthy(&(hdrs_closes_conn_p(hdrs)))))
                     } else {
                         None
                     };
-                    let c2 = tls_write_http_response(c1, resp, ka2, head_p);
+                    let c2 = tls_write_http_response_parts(c1, status, hdrs, body, ka2, head_p);
                     if c2.is_none() {
                         None
                     } else if al_truthy(&(ka2)) {
@@ -1823,8 +1911,6 @@ pub mod acr_http {
                     } else {
                         c2
                     }
-                } else {
-                    tls_write_http_response(c1, acr_http_text(500, "Invalid Handler Response"), None, None)
                 }
             }
         }
@@ -1835,12 +1921,8 @@ pub mod acr_http {
     /// keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_conn_actor<V, W>(cfd: i64, tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
-        let conn = if tcfg.is_none() {
-            None
-        } else {
-            tls::acr_tls_accept_fd_opts(cfd, tcfg, cfg.get(sym(":handshake-timeout-ms")))
-        };
+    fn https_conn_actor<V>(cfd: i64, tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, hs_tmo: i64, reaper: Pid<HttpsReaperMsg>) -> Symbol {
+        let conn = (if tcfg.is_none() { None } else { tls::acr_tls_accept_fd_opts(cfd, tcfg, hs_tmo) });
         if conn.is_none() {
             net::acr_tcp_close(cfd);
             send(reaper, cons(sym("closed"), cons(self_(), None)));
@@ -1895,22 +1977,22 @@ pub mod acr_http {
     /// so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_reaper_loop<V, W>(tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
+    fn https_reaper_loop<V>(tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, hs_tmo: i64, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
         let msg = recv();
         if (pairp(msg) && al_eq(head(msg), sym("accept-fd"))) {
             let cfd = nth(1, msg);
             let cpid = spawn(
                 (|| {
-                    https_conn_actor(cfd, tcfg, handler, cfg, reaper_self)
+                    https_conn_actor(cfd, tcfg, handler, cfg, hs_tmo, reaper_self)
                 }),
                 None
             );
             monitor(cpid);
-            https_reaper_loop(tcfg, handler, cfg, reaper_self, map_put(active, cpid, cfd))
+            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, map_put(active, cpid, cfd))
         } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
             let cpid = nth(1, msg);
             let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
-            https_reaper_loop(tcfg, handler, cfg, reaper_self, next_active)
+            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, next_active)
         } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
             let cpid = nth(1, msg);
             let reason = nth(2, msg);
@@ -1918,21 +2000,21 @@ pub mod acr_http {
                 if (!(al_eq(reason, sym("normal")))) {
                     net::acr_tcp_close(active.get(cpid));
                 }
-                https_reaper_loop(tcfg, handler, cfg, reaper_self, map_del(active, cpid))
+                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, map_del(active, cpid))
             } else {
-                https_reaper_loop(tcfg, handler, cfg, reaper_self, active)
+                https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, active)
             }
         } else if (pairp(msg) && al_eq(head(msg), sym("drain"))) {
             let next_active = reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None);
             send(nth(2, msg), vec![sym("reaper-drained"), reaper_self]);
-            https_reaper_loop(tcfg, handler, cfg, reaper_self, next_active)
+            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, next_active)
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
             reaper_kill_all(active, map_keys(active));
             https_reaper_await_downs(active, (sys_time_ns() + 2000000000));
             send(nth(1, msg), vec![sym("reaper-stopped"), reaper_self]);
             sym("stopped")
         } else {
-            https_reaper_loop(tcfg, handler, cfg, reaper_self, active)
+            https_reaper_loop(tcfg, handler, cfg, hs_tmo, reaper_self, active)
         }
     }
 
@@ -1954,30 +2036,24 @@ pub mod acr_http {
         }
     }
 
-    /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
+    /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle record or nil.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> Option<HashMap<Symbol, X>> {
+    fn https_start_impl<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cert_der: String, priv_seed: String, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
         let lp = net::acr_tcp_listen_opt(port);
         if lp.is_none() {
             None
         } else {
             let lfd = head(lp);
             let bound_port = tail(lp);
-            let rd_tmo = opt_i64(opts, sym(":read-timeout-ms"), 15000);
-            let cfg = HashMap::from([
-                (sym(":read-timeout-ms"), rd_tmo),
-                (sym(":write-timeout-ms"), opt_i64(opts, sym(":write-timeout-ms"), 15000)),
-                (sym(":max-header-bytes"), opt_i64(opts, sym(":max-header-bytes"), 65536)),
-                (sym(":max-body-bytes"), opt_i64(opts, sym(":max-body-bytes"), 16777216)),
-                (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000)),
-                (sym(":handshake-timeout-ms"), opt_i64(opts, sym(":handshake-timeout-ms"), rd_tmo))
-            ]);
-            let poll_ms = opt_i64(opts, sym(":accept-poll-ms"), 200);
+            let cfg = build_http_cfg(opts);
+            let rd_tmo = cfg.get(sym(":read-timeout-ms"));
+            let hs_tmo = (if opts.is_none() { rd_tmo } else { opt_i64(opts.get(sym(":handshake-timeout-ms")), rd_tmo) });
+            let poll_ms = (if opts.is_none() { 200 } else { opt_i64(opts.get(sym(":accept-poll-ms")), 200) });
             let tcfg = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, HashMap::new());
-            let reaper = spawn(
+            let reaper: Pid<HttpsReaperMsg> = spawn(
                 (|| {
-                    https_reaper_loop(tcfg, handler, cfg, self_(), HashMap::new())
+                    https_reaper_loop(tcfg, handler, cfg, hs_tmo, self_(), HashMap::new())
                 }),
                 None
             );
@@ -2007,83 +2083,67 @@ pub mod acr_http {
                     }
                 }
             };
-            hrec(HashMap::from([
+            HashMap::from([
                 (sym(":lfd"), lfd),
                 (sym(":port"), bound_port),
                 (sym(":sup"), sup_pid),
                 (sym(":reaper"), reaper),
                 (sym(":acceptors"), 1)
-            ]))
+            ])
         }
     }
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
     /// Returned server handle works with acr-http-port and acr-http-stop.
     // !caps: (!io !fs-ro !actors !e)
-    pub fn acr_https_serve_opts<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> R {
-        let srv = if (0 == 1) {
-            sym("server")
-        } else {
-            https_start_impl(port, handler, cert_der, priv_seed, opts)
-        };
-        srv
+    pub fn acr_https_serve_opts<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cert_der: String, priv_seed: String, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
+        https_start_impl(port, handler, cert_der, priv_seed, opts)
     }
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
     // !caps: (!io !fs-ro !actors !e)
-    pub fn acr_https_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String) -> R {
+    pub fn acr_https_serve<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cert_der: String, priv_seed: String) -> Option<HttpServerHandle> {
         acr_https_serve_opts(port, handler, cert_der, priv_seed, HashMap::new())
     }
 
     /// Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
     // !caps: (!io !fs-ro !actors !dyn)
-    pub fn acr_https_serve_routes_opts<E, U, R>(port: i64, routes: Vec<E>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> R {
+    pub fn acr_https_serve_routes_opts<E>(port: i64, routes: Vec<E>, cert_der: String, priv_seed: String, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
         acr_https_serve_opts(port, acr_http_router(routes), cert_der, priv_seed, opts)
     }
 
     /// Starts a supervised HTTPS server dispatching routes via acr-http-router with default options.
     // !caps: (!io !fs-ro !actors !dyn)
-    pub fn acr_https_serve_routes<E, R>(port: i64, routes: Vec<E>, cert_der: String, priv_seed: String) -> R {
+    pub fn acr_https_serve_routes<E>(port: i64, routes: Vec<E>, cert_der: String, priv_seed: String) -> Option<HttpServerHandle> {
         acr_https_serve_opts(port, acr_http_router(routes), cert_der, priv_seed, HashMap::new())
     }
 
     /// Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
-    /// Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil
-    /// (a gradual result, like acr_net's compat API, so callers keep using it without a nil check).
+    /// Supports Content-Length and Transfer-Encoding: chunked responses; returns HttpClientResp or nil.
     /// Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
     /// so caller-supplied strings can never inject extra header lines or a second pipelined request.
     // !caps: !io
-    pub fn acr_http_request<K, U, R>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> R {
-        let resp = if (0 == 1) {
-            sym("resp")
-        } else {
-            http_request_impl(host, port, method, path, headers, body, timeout_ms)
-        };
-        resp
+    pub fn acr_http_request<K, U>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HttpClientResp> {
+        hc::http_request_impl(host, port, method, path, headers, body, timeout_ms)
     }
 
-    /// Convenience HTTP/1.1 GET client returning response map or nil on error.
+    /// Convenience HTTP/1.1 GET client returning response record or nil on error.
     // !caps: !io
-    pub fn acr_http_get<R>(host: String, port: i64, path: String) -> R {
+    pub fn acr_http_get(host: String, port: i64, path: String) -> Option<HttpClientResp> {
         acr_http_request(host, port, "GET", path, HashMap::new(), "", 10000)
     }
 
-    /// Convenience HTTP/1.1 POST client returning response map or nil on error.
+    /// Convenience HTTP/1.1 POST client returning response record or nil on error.
     // !caps: !io
-    pub fn acr_http_post<K, U, R>(host: String, port: i64, path: String, headers: Option<HashMap<K, U>>, body: String) -> R {
+    pub fn acr_http_post<K, U>(host: String, port: i64, path: String, headers: Option<HashMap<K, U>>, body: String) -> Option<HttpClientResp> {
         acr_http_request(host, port, "POST", path, headers, body, 10000)
     }
 
-    /// Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+    /// Performs a one-shot pinned HTTPS/1.1 request returning the full HttpClientResp or nil.
     /// Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
     // !caps: (!io !fs-ro)
-    pub fn acr_https_fetch_pinned<K, U, R>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, expected_pub: String, timeout_ms: i64) -> R {
-        let resp = if (0 == 1) {
-            sym("resp")
-        } else {
-            https_fetch_pinned_impl(host, port, method, path, headers, body, expected_pub, timeout_ms)
-        };
-        resp
+    pub fn acr_https_fetch_pinned<K, U>(host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, expected_pub: String, timeout_ms: i64) -> Option<HttpClientResp> {
+        hc::https_fetch_pinned_impl(host, port, method, path, headers, body, expected_pub, timeout_ms)
     }
 
     /// Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port.
@@ -2101,11 +2161,11 @@ pub mod acr_http {
         }
     }
 
-    /// Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+    /// Internal implementation of acr-https-session-request returning (? (pair HttpsSession HttpClientResp)).
     /// Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
     // local
     // !caps: !io
-    fn https_session_request_impl<K, U, V>(sess: HttpsSession, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<(HttpsSession, HashMap<Symbol, V>)> {
+    fn https_session_request_impl<K, U>(sess: HttpsSession, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<(HttpsSession, HttpClientResp)> {
         let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
         if (!(stringp(method) &&
             al_truthy(&(http_token_range_p(method, 0, method.len()))) &&
@@ -2117,12 +2177,12 @@ pub mod acr_http {
             let host = httpssession_host(sess);
             let port = httpssession_port(sess);
             let buf = httpssession_buf(sess);
-            let wire = format_http_request_wire(host, port, method, req_path, headers, body, true);
+            let wire = hc::format_http_request_wire(host, port, method, req_path, headers, body, true);
             let c2 = tls::acr_tls_write(conn, wire);
             if c2.is_none() {
                 None
             } else {
-                let rr = tls_read_http_response_loop(c2, buf, method, timeout_ms, 16);
+                let rr = hc::tls_read_http_response_loop(c2, buf, method, timeout_ms, 16);
                 let resp = al_at(rr, 1);
                 if (al_eq(al_at(rr, 0), sym("ok")) && (!resp.is_none())) {
                     cons(make_httpssession(al_at(rr, 3), host, port, al_at(rr, 2)), resp)
@@ -2135,15 +2195,10 @@ pub mod acr_http {
     }
 
     /// Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
-    /// Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+    /// Returns (cons updated-session response-record) on success, or nil on error (closing the session socket).
     // !caps: !io
-    pub fn acr_https_session_request<K, U, R>(sess: HttpsSession, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> R {
-        let res = if (0 == 1) {
-            sym("res")
-        } else {
-            https_session_request_impl(sess, method, path, headers, body, timeout_ms)
-        };
-        res
+    pub fn acr_https_session_request<K, U>(sess: HttpsSession, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<(HttpsSession, HttpClientResp)> {
+        https_session_request_impl(sess, method, path, headers, body, timeout_ms)
     }
 
     /// Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify.
@@ -2154,13 +2209,8 @@ pub mod acr_http {
 
     /// Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
     // !caps: (!io !actors !e)
-    pub fn acr_http_serve_multi<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, n_acceptors: i64, opts: Option<HashMap<Symbol, U>>) -> R {
-        let srv = if (0 == 1) {
-            sym("server")
-        } else {
-            http_start_impl(port, handler, opts, (if (n_acceptors < 1) { 1 } else { (if (n_acceptors > 16) { 16 } else { n_acceptors }) }), true)
-        };
-        srv
+    pub fn acr_http_serve_multi<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, n_acceptors: i64, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
+        http_start_impl(port, handler, opts, (if (n_acceptors < 1) { 1 } else { (if (n_acceptors > 16) { 16 } else { n_acceptors }) }), true)
     }
 
     /// Each origin has a bounded list of truly idle sockets with monotonic expiries.
@@ -2228,14 +2278,10 @@ pub mod acr_http {
     /// Reports write completion separately so stale-cache failures are not counted as hits.
     // local
     // !caps: !io
-    fn pool_exchange(fd: i64, wire: String, method: String, timeout_ms: i64) -> (Option<HashMap<Symbol, HttpResponseValue>>, bool, bool) {
+    fn pool_exchange(fd: i64, wire: String, method: String, timeout_ms: i64) -> (Option<HttpClientResp>, bool, bool) {
         let nw = net::acr_tcp_write_opt(fd, wire, timeout_ms);
         if ((!nw.is_none()) && (nw == wire.len())) {
-            let result = if (0 == 1) {
-                sym("response")
-            } else {
-                read_http_response_loop(fd, "", method, timeout_ms, 16)
-            };
+            let result = hc::read_http_response_loop(fd, "", method, timeout_ms, 16);
             vec![head(result), tail(result), true]
         } else {
             vec![None, None, None]
@@ -2404,7 +2450,7 @@ pub mod acr_http {
     /// Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS.
     // local
     // !caps: (!io !actors)
-    fn pool_caller_exchange(pool: Pid<HttpPoolCmd>, key: String, cached: Option<i64>, host: String, port: i64, method: String, wire: String, timeout_ms: i64) -> Option<HashMap<Symbol, HttpResponseValue>> {
+    fn pool_caller_exchange(pool: Pid<HttpPoolCmd>, key: String, cached: Option<i64>, host: String, port: i64, method: String, wire: String, timeout_ms: i64) -> Option<HttpClientResp> {
         let clean = ((!cached.is_none()) && (net::acr_tcp_read_opt(cached, 1, 0)).is_none());
         let fd = if al_truthy(&(clean)) {
             cached
@@ -2506,7 +2552,7 @@ pub mod acr_http {
     /// Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
     // local
     // !caps: (!io !actors)
-    fn pool_request_impl<K, U>(pool: Pid<HttpPoolCmd>, host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HashMap<Symbol, HttpResponseValue>> {
+    fn pool_request_impl<K, U>(pool: Pid<HttpPoolCmd>, host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HttpClientResp> {
         let req_path = (if (path.len() > 0) { path } else { "/" });
         if (!(al_truthy(&(http_token_range_p(method, 0, method.len()))) &&
             al_truthy(&(wire_atom_p(req_path))) &&
@@ -2514,7 +2560,7 @@ pub mod acr_http {
             (headers.is_none() || al_truthy(&(pool_headers_safe_p(headers, map_keys(headers))))))) {
             None
         } else {
-            let wire = format_http_request_wire(host, port, method, req_path, headers, body, true);
+            let wire = hc::format_http_request_wire(host, port, method, req_path, headers, body, true);
             let nonce = net::acr_monotonic_ns();
             let key = concat(host, ":", port.to_string());
             let io_ms = (if (timeout_ms < 0) { 15000 } else { (if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) });
@@ -2549,13 +2595,8 @@ pub mod acr_http {
 
     /// Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers.
     // !caps: (!io !actors)
-    pub fn acr_http_pool_request<K, U, R>(pool: Pid<HttpPoolCmd>, host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> R {
-        let response = if (0 == 1) {
-            sym("response")
-        } else {
-            pool_request_impl(pool, host, port, method, path, headers, body, timeout_ms)
-        };
-        response
+    pub fn acr_http_pool_request<K, U>(pool: Pid<HttpPoolCmd>, host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HttpClientResp> {
+        pool_request_impl(pool, host, port, method, path, headers, body, timeout_ms)
     }
 
     /// Returns counts of reused, newly opened, and currently cached sockets.
