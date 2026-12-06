@@ -70,12 +70,14 @@
 
   ;; pow2-scale factor for a validated series: 1.0 without a scalar pass when one SIMD sum of squares q puts max |x|
   ;; in (2^-357, 2^450) (q in (2^-690, 2^900), as max^2 <= q <= 2^25 max^2), where squared deviations are normal
-  ;; and finite; otherwise from the exact spread (spread? set, rolling windows) or largest magnitude.
+  ;; and finite; otherwise from the exact spread (spread? set, rolling windows) or largest magnitude. A spread past the
+  ;; f64 range (lanes near both -max and +max) falls back to the largest magnitude, which then exceeds half of it.
   (def data-scale ((x f64-vec) (spread? bool)) -> f64
     (let ((q (f64-vec-dot x x)))
       (cond ((and (f64> q 1.9467177638862437e-208) (f64< q 8.452712498170644e+270)) 1.0)
             ((fx= (f64-vec-len x) 0) 1.0)
-            (spread? (pow2-scale (spread x 0 (f64-vec-ref x 0) (f64-vec-ref x 0))))
+            (spread? (let ((sp (spread x 0 (f64-vec-ref x 0) (f64-vec-ref x 0))))
+                       (pow2-scale (if (num/finite? sp) sp (max-mag x)))))
             (t (pow2-scale (max-mag x))))))
 
   ;; Anchors the running mean so large common offsets do not consume the precision of small updates.
