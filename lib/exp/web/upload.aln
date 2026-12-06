@@ -73,16 +73,22 @@
   ;; 2. Strict Boundary Validation & Content-Type Extraction
   ;; ---------------------------------------------------------------------------
 
-  ;; Validate that every byte of boundary is printable ASCII without CR, LF, NUL, or control bytes.
-  (def- valid-boundary-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (fx<= b 31) (fx>= b 127))
-          nil
-          (valid-boundary-loop s (fx+ i 1) n)))))
+  ;; True iff byte b is an RFC 2046 bchar: ALPHA / DIGIT / '()+_,-./:=? / SPACE.
+  (def- rfc2046-bchar-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 32) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 43) (fx= b 44)
+        (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 58) (fx= b 61) (fx= b 63) (fx= b 95)))
 
-  ;; True iff boundary is 1..70 bytes of safe non-control ASCII (RFC 2046 ceiling) with no trailing space.
+  ;; Validate that every byte of boundary is an RFC 2046 bchar.
+  (def- valid-boundary-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (rfc2046-bchar-p (byte s i))) nil)
+      (t (valid-boundary-loop s (fx+ i 1) n))))
+
+  ;; True iff boundary is 1..70 bytes of RFC 2046 bchars with no trailing space.
   (def- valid-boundary-p ((b str)) -> bool
     (let ((n (len b)))
       (and (fx>= n 1) (fx<= n 70)
@@ -167,23 +173,41 @@
           (last-sep-next s (fx+ i 1) n (fx+ i 1))
           (last-sep-next s (fx+ i 1) n best)))))
 
-  ;; Copy safe filename bytes, stripping NUL/control/quotes/angle-brackets and collapsing ".." to "_".
+  ;; Return byte length (2 or 3) of a UTF-8 Unicode bidi control sequence at s[i..), or 0 if not bidi.
+  (def- bidi-seq-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (byte s i)))
+      (cond
+        ((and (fx= b0 216) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 156)) 2)
+        ((and (fx= b0 226) (fx< (fx+ i 2) n))
+         (let ((b1 (byte s (fx+ i 1)))
+               (b2 (byte s (fx+ i 2))))
+           (cond
+             ((and (fx= b1 128) (or (fx= b2 142) (fx= b2 143) (and (fx>= b2 170) (fx<= b2 174)))) 3)
+             ((and (fx= b1 129) (fx>= b2 166) (fx<= b2 169)) 3)
+             (t 0))))
+        (t 0))))
+
+  ;; Copy safe filename bytes, stripping controls, ':', wildcards, quotes, bidi overrides, and collapsing "..".
   (def- sanitize-fn-loop ((s str) (i i64) (n i64) (prev-dot bool) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx<= b 31) (fx= b 127) (fx= b 34) (fx= b 60) (fx= b 62) (fx= b 59))
-           (sanitize-fn-loop s (fx+ i 1) n nil sb))
-          ((fx= b 46)
-           (if prev-dot
-             (sanitize-fn-loop s (fx+ i 1) n t sb)
-             (sanitize-fn-loop s (fx+ i 1) n t (strbuf-push-byte! sb 46))))
-          (t (sanitize-fn-loop s (fx+ i 1) n nil (strbuf-push-byte! sb b)))))))
+      (let ((bidi (bidi-seq-len s i n)))
+        (if (fx> bidi 0)
+          (sanitize-fn-loop s (fx+ i bidi) n prev-dot sb)
+          (let ((b (byte s i)))
+            (cond
+              ((or (fx<= b 31) (fx= b 127) (fx= b 34) (fx= b 42) (fx= b 58)
+                   (fx= b 59) (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 124))
+               (sanitize-fn-loop s (fx+ i 1) n nil sb))
+              ((fx= b 46)
+               (if prev-dot
+                 (sanitize-fn-loop s (fx+ i 1) n t sb)
+                 (sanitize-fn-loop s (fx+ i 1) n t (strbuf-push-byte! sb 46))))
+              (t (sanitize-fn-loop s (fx+ i 1) n nil (strbuf-push-byte! sb b)))))))))
 
-  ;; Strip leading dots and spaces from a sanitized filename candidate.
+  ;; Strip leading dots, spaces, and dashes from a sanitized filename candidate.
   (def- strip-leading-dots ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (fx= (byte s i) 46) (fx= (byte s i) 32)))
+    (if (and (fx< i n) (or (fx= (byte s i) 46) (fx= (byte s i) 32) (fx= (byte s i) 45)))
       (strip-leading-dots s (fx+ i 1) n)
       i))
 
@@ -193,7 +217,24 @@
       (strip-trailing-sp s (fx- j 1))
       j))
 
-  ;; Sanitize an uploaded filename: strip path components, '..', NUL/control bytes, leading dots, and clamp length.
+  ;; Walk backwards across UTF-8 continuation bytes (10xxxxxx) before dropping a split lead byte.
+  (def- utf8-rewind-cont ((s str) (k i64)) -> i64
+    (cond
+      ((and (fx> k 0) (fx= (fxand (byte s (fx- k 1)) 192) 128))
+       (utf8-rewind-cont s (fx- k 1)))
+      ((fx> k 0) (fx- k 1))
+      (t 0)))
+
+  ;; Return the largest index <= lim that does not split a multi-byte UTF-8 sequence in s.
+  (def- utf8-safe-cut ((s str) (lim i64)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx>= lim n) n)
+        ((fx<= lim 0) 0)
+        ((fx= (fxand (byte s lim) 192) 128) (utf8-rewind-cont s lim))
+        (t lim))))
+
+  ;; Sanitize an uploaded filename: strip paths, ':', bidi, leading dots/dashes, and clamp UTF-8 safely without trailing dots/spaces.
   (def upload-sanitize-filename ((raw str) (max-len i64)) -> str
     (if (fx<= max-len 0)
       ""
@@ -206,10 +247,10 @@
              (b (strip-trailing-sp cleaned cn)))
         (if (fx>= a b)
           ""
-          (let ((trimmed (sub cleaned a b)))
-            (if (fx> (len trimmed) max-len)
-              (sub trimmed 0 max-len)
-              trimmed))))))
+          (let* ((trimmed (sub cleaned a b))
+                 (cut-end (utf8-safe-cut trimmed max-len))
+                 (final-end (strip-trailing-sp trimmed cut-end)))
+            (if (fx<= final-end 0) "" (sub trimmed 0 final-end)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Part Header Parsing (Content-Disposition & Content-Type)
@@ -234,12 +275,12 @@
         t
         (ct-allowed-loop (base-media-type ct) allow))))
 
-  ;; Parse Content-Disposition parameters returning (pair name filename) or error.
-  (def- scan-disp-params ((s str) (pos i64) (n i64) (nm (? str)) (fn str)) -> (res/Result (pair str str) MultipartErr)
+  ;; Parse Content-Disposition parameters returning (pair name filename), rejecting duplicate name/filename parameters.
+  (def- scan-disp-params ((s str) (pos i64) (n i64) (nm (? str)) (fn (? str))) -> (res/Result (pair str str) MultipartErr)
     (if (fx>= pos n)
       (if (or (null nm) (fx= (len nm) 0))
         (err-400 "multipart: Content-Disposition missing name parameter")
-        (res/Ok (cons nm fn)))
+        (res/Ok (cons nm (if (null fn) "" fn))))
       (let* ((semi0 (bytes-find-byte s pos 59))
              (end (if (fx< semi0 0) n semi0))
              (seg (wt/trim-ows (sub s pos end))))
@@ -252,15 +293,21 @@
                     (vr (sub seg (fx+ eq0 1) (len seg))))
                 (cond
                   ((equal k "name")
-                   (let ((v (parse-param-val vr)))
-                     (if (null v)
-                       (err-400 "multipart: invalid Content-Disposition name")
-                       (scan-disp-params s (fx+ end 1) n v fn))))
+                   (if (not (null nm))
+                     (err-400 "multipart: duplicate Content-Disposition name parameter")
+                     (let ((v (parse-param-val vr)))
+                       (if (null v)
+                         (err-400 "multipart: invalid Content-Disposition name")
+                         (scan-disp-params s (fx+ end 1) n v fn)))))
                   ((equal k "filename")
-                   (let ((v (parse-param-val vr)))
-                     (if (null v)
-                       (err-400 "multipart: invalid Content-Disposition filename")
-                       (scan-disp-params s (fx+ end 1) n nm (upload-sanitize-filename v 128)))))
+                   (if (not (null fn))
+                     (err-400 "multipart: duplicate Content-Disposition filename parameter")
+                     (let ((v (parse-param-val vr)))
+                       (if (null v)
+                         (err-400 "multipart: invalid Content-Disposition filename")
+                         (let* ((san (upload-sanitize-filename v 128))
+                                (eff-fn (if (and (fx> (len v) 0) (fx= (len san) 0)) "unnamed" san)))
+                           (scan-disp-params s (fx+ end 1) n nm eff-fn))))))
                   (t (scan-disp-params s (fx+ end 1) n nm fn))))))))))
 
   ;; Parse Content-Disposition header value requiring form-data disposition and a non-empty name.
@@ -274,9 +321,9 @@
          (err-400 "multipart: Content-Disposition must be form-data"))
         ((fx< semi0 0)
          (err-400 "multipart: Content-Disposition missing name"))
-        (t (scan-disp-params val (fx+ semi0 1) n nil "")))))
+        (t (scan-disp-params val (fx+ semi0 1) n nil nil)))))
 
-  ;; Parse CRLF-separated part headers into (name, filename, content-type).
+  ;; Parse CRLF-separated part headers into (name, filename, content-type), rejecting invalid names and duplicates.
   (def- parse-part-hdrs-loop ((block str) (pos i64) (n i64) (disp (? str)) (ct (? str))) -> (res/Result (pair (pair str str) str) MultipartErr)
     (if (fx>= pos n)
       (if (null disp)
@@ -297,12 +344,21 @@
              (col (bytes-find-byte line 0 58)))
         (if (fx<= col 0)
           (err-400 "multipart: malformed part header line")
-          (let ((hk (wt/ascii-lower (wt/trim-ows (sub line 0 col))))
-                (hv (wt/trim-ows (sub line (fx+ col 1) (len line)))))
-            (cond
-              ((equal hk "content-disposition") (parse-part-hdrs-loop block next-pos n hv ct))
-              ((equal hk "content-type") (parse-part-hdrs-loop block next-pos n disp hv))
-              (t (parse-part-hdrs-loop block next-pos n disp ct))))))))
+          (let ((raw-hk (sub line 0 col)))
+            (if (not (wt/valid-header-name-p raw-hk))
+              (err-400 "multipart: invalid part header name")
+              (let ((hk (wt/ascii-lower raw-hk))
+                    (hv (wt/trim-ows (sub line (fx+ col 1) (len line)))))
+                (cond
+                  ((equal hk "content-disposition")
+                   (if (not (null disp))
+                     (err-400 "multipart: duplicate Content-Disposition header")
+                     (parse-part-hdrs-loop block next-pos n hv ct)))
+                  ((equal hk "content-type")
+                   (if (not (null ct))
+                     (err-400 "multipart: duplicate Content-Type header")
+                     (parse-part-hdrs-loop block next-pos n disp hv)))
+                  (t (parse-part-hdrs-loop block next-pos n disp ct))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Incremental Streaming Parser (Split-Chunk Safe)
@@ -381,7 +437,7 @@
             (let* ((nf (car parsed))
                    (ct (cdr parsed)))
               (if (not (part-ct-allowed-p cfg ct))
-                (err-400 (cat "multipart: disallowed part Content-Type: " ct))
+                (err-400 "multipart: disallowed part Content-Type")
                 (res/Ok (cons t (make-multipartstream cfg (multipartstream-boundary st) 2
                                   (sub buf (fx+ sep 4) (len buf)) (multipartstream-total-bytes st)
                                   (multipartstream-part-count st) (car nf) (cdr nf) ct nil 0
