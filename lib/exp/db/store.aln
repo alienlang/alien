@@ -351,9 +351,11 @@
   ;; (dropping any ColSegment), sharing every secondary index and the PK order tree.
   (def- snap-put-hot ((snap DbSnap) (tables (map i64 TableData)) (td TableData) (tid i64) (pk i64) (row dbt/DbRow)
                       (ntx i64) (nlsn i64)) -> DbSnap
-    (let* ((td1 (tabledata-with-rows td (put (tabledata-rows td) pk row)))
-           (td2 (if (fx= (len (tabledata-col-segs td)) 0) td1 (tabledata-with-col-segs td1 (map)))))
-      (make-dbsnap (dbsnap-db-uuid snap) ntx nlsn (put tables tid td2) (dbsnap-name-to-id snap))))
+    (let* ((cols (tabledata-col-segs td))
+           (td1 (make-tabledata (tabledata-schema td) (put (tabledata-rows td) pk row)
+                  (tabledata-hash-idxs td) (tabledata-ord-idxs td) (tabledata-pk-ord td)
+                  (if (fx= (len cols) 0) cols (map)) (tabledata-ncols td) (tabledata-idx-cols td))))
+      (make-dbsnap (dbsnap-db-uuid snap) ntx nlsn (put tables tid td1) (dbsnap-name-to-id snap))))
 
   ;; Build the snapshot for a validated put of row (values vs) at pk into table td, stamped ntx/nlsn. An overwrite
   ;; whose indexed columns are all unchanged (HOT) keeps every secondary index and the PK order tree as they are.
