@@ -1,5 +1,6 @@
 ;;; Zstandard framing, entropy and resource-bound regressions. Runs with --caps none.
 (import exp.zstd :as z)
+(import exp.compress_bytes :as b)
 (import result :as res)
 
 ;; Converts a trusted lowercase hex fixture without importing another experimental package.
@@ -91,12 +92,45 @@
          (expect "per-frame sequence allowance" (z/decompress-budgets (cat wire wire) "" 48 1024 2) (cat want want))
          (expect "raw does not spend sequences" (z/decompress-budgets raw "" 3 1024 0) "abc"))))
 
+;; Depth three with lengths 3, 3, 2, 1 packs pairs into exactly half the prefixes.
+(def- paired-literals () -> bool
+  (let* ((head (hex "28b52ffd00008d010006500b821120090009000900"))
+         (odd-head (hex "28b52ffd0000850100f60f0b821120090009000900"))
+         (stream (hex "ffffffffffffffff01"))
+         (wire (cat head stream stream stream stream (bytes-byte 0)))
+         (odd (cat odd-head stream stream stream (hex "ffffffffffffffff00")))
+         (cut (cat head stream stream stream (hex "ffffffffffffffff0000"))))
+    (and (expect "paired four-stream literals" (z/decompress wire) (b/repeat-byte 3 256))
+         (expect "paired odd last stream" (z/decompress odd) (b/repeat-byte 3 255))
+         (reject "paired final stream needs its own marker" (z/decompress cut) "zstd: invalid Huffman literals")
+         (reject "paired compressed block respects its input margin" (z/decompress (sub wire 0 (fx- (len wire) 1))) ""))))
+
+;; Four fixed two-bit streams force the grouped path without a pair-table hit.
+(def- grouped-literals () -> bool
+  (let* ((regular (hex "28b52ffd00008d0200065013821110110011001100"))
+         (shorter (hex "28b52ffd0000850200f60f13821110110011001100"))
+         (split (hex "28b52ffd00008d0200065013821110100011001100"))
+         (extra-bit (hex "28b52ffd0000850200e60f13821110110011001100"))
+         (full (cat (b/repeat-byte 255 16) (bytes-byte 1)))
+         (odd (cat (b/repeat-byte 255 15) (bytes-byte 127)))
+         (wire (cat regular full full full full (bytes-byte 0)))
+         (partial (cat shorter full full full odd (bytes-byte 0))))
+    (and (expect "grouped exact streams" (z/decompress wire) (b/repeat-byte 3 256))
+         (expect "grouped unequal final lane" (z/decompress partial) (b/repeat-byte 3 255))
+         (reject "grouped first lane cannot borrow from the next lane"
+                 (z/decompress (cat split full full full full (bytes-byte 0))) "zstd: invalid Huffman literals")
+         (reject "grouped final lane must reach its own floor" (z/decompress (cat extra-bit full full full odd (bytes-byte 0)))
+                 "zstd: invalid Huffman literals"))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (paired-literals) (grouped-literals)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
-           (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167))
+           (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
+           (= (z/xxh64 "abcdefghijklmnopqrstuvwxyz01234") 1586828906118095159)
+           (= (z/xxh64 "abcdefghijklmnopqrstuvwxyz012345") 13775620903542209408)
+           (= (z/xxh64 "abcdefghijklmnopqrstuvwxyz0123456") 5731362724551325299))
     "ALL_TESTS_PASSED zstd" "FAIL zstd"))
 
 ;; Invoked with the CLI-produced multiblock literal/FSE fixture and the original bytes.

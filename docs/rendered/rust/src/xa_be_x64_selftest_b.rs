@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 36 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1526,5 +1526,175 @@ pub fn xa_be_x64_tramp_clear_err_onto(l_skip: Val, acc: Val) -> Val {
     let __th_7 = cons(vec![4, 10, -1], __th_6);
     let __th_8 = cons(vec![72, 11, 0, 10], __th_7);
     cons(vec![0, l_skip], __th_8)
+}
+
+/// Helper: true if any instruction in `ir` has opcode `op`.
+// local
+fn xa_be_x64_st_has_op_p(ir: Val, op: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else if (head(head(ir)) == op) {
+        true
+    } else {
+        xa_be_x64_st_has_op_p(tail(ir), op)
+    }
+}
+
+/// Unit tests (positive and negative) for generalized dead in-place `movs{b,w,l}q` before equal/narrower stores.
+pub fn xa_be_x64_peep_sext_selftest() -> Val {
+    let p1 = xa_be_x64_liveness_opt(
+        vec![
+            vec![135, 2, 0, 0],
+            vec![145, 32, 2, 2],
+            vec![14, 6, 1, -4],
+            vec![148, 11, 0, 6, 1, 0],
+            vec![135, 0, 11, 0],
+            vec![136, 7, 0, 2],
+            vec![21]
+        ]
+    );
+    let p2 = xa_be_x64_liveness_opt(vec![vec![143, 2, 0, 0], vec![145, 16, 2, 2], vec![144, 7, 0, 2], vec![21]]);
+    let p3 = xa_be_x64_liveness_opt(vec![vec![135, 2, 0, 0], vec![145, 32, 2, 2], vec![43, 7, 6, 2], vec![21]]);
+    let n1 = xa_be_x64_liveness_opt(vec![vec![135, 2, 0, 0], vec![145, 32, 2, 2], vec![136, 7, 0, 2], vec![23, 0, 2], vec![21]]);
+    let n2 = xa_be_x64_liveness_opt(vec![vec![135, 2, 0, 0], vec![145, 32, 2, 2], vec![136, 2, 0, 2], vec![21]]);
+    let n3 = xa_be_x64_liveness_opt(vec![vec![135, 2, 0, 0], vec![145, 32, 2, 2], vec![3, 7, 0, 2], vec![21]]);
+    let n4 = xa_be_x64_liveness_opt(vec![vec![143, 2, 0, 0], vec![145, 16, 2, 2], vec![136, 7, 0, 2], vec![21]]);
+    let n5 = xa_be_x64_liveness_opt(vec![vec![135, 2, 0, 0], vec![145, 32, 2, 2], vec![43, 7, 2, 2], vec![21]]);
+    if ((!(al_truthy(&(xa_be_x64_st_has_op_p(p1, 145))))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(p2, 145))))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(p3, 145))))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n1, 145))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n2, 145))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n3, 145))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n4, 145))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n5, 145)))) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: dead movs{b,w,l}q peephole regression");
+    }
+}
+
+/// Unit tests (positive and negative) for non-zero guarded `bsf`/`bsr` `mov $imm, r11; cmove` elimination.
+pub fn xa_be_x64_peep_ctz_selftest() -> Val {
+    let p1 = xa_be_x64_liveness_opt(
+        vec![
+            vec![28, 2, 2],
+            vec![5, "e", ".Lz"],
+            vec![4, 11, 64],
+            vec![78, 0, 2],
+            vec![76, "e", 0, 11],
+            vec![21],
+            vec![0, ".Lz"],
+            vec![4, 0, 0],
+            vec![21]
+        ]
+    );
+    let p2 = xa_be_x64_liveness_opt(
+        vec![
+            vec![10, 2, 0],
+            vec![5, "e", ".Lz"],
+            vec![4, 11, 127],
+            vec![139, 0, 2],
+            vec![76, "e", 0, 11],
+            vec![33, 0, 63],
+            vec![21],
+            vec![0, ".Lz"],
+            vec![4, 0, 64],
+            vec![21]
+        ]
+    );
+    let p3 = xa_be_x64_liveness_opt(
+        vec![
+            vec![28, 1, 1],
+            vec![5, "ne", ".Lhit"],
+            vec![4, 0, 0],
+            vec![21],
+            vec![0, ".Lhit"],
+            vec![4, 11, 64],
+            vec![78, 0, 1],
+            vec![76, "e", 0, 11],
+            vec![21]
+        ]
+    );
+    let n1 = xa_be_x64_liveness_opt(
+        vec![
+            vec![28, 2, 2],
+            vec![5, "ne", ".Lz"],
+            vec![4, 11, 64],
+            vec![78, 0, 2],
+            vec![76, "e", 0, 11],
+            vec![21],
+            vec![0, ".Lz"],
+            vec![4, 0, 0],
+            vec![21]
+        ]
+    );
+    let n2 = xa_be_x64_liveness_opt(
+        vec![
+            vec![28, 6, 6],
+            vec![5, "e", ".Lmid"],
+            vec![28, 2, 2],
+            vec![5, "e", ".Lz"],
+            vec![0, ".Lmid"],
+            vec![4, 11, 64],
+            vec![78, 0, 2],
+            vec![76, "e", 0, 11],
+            vec![21],
+            vec![0, ".Lz"],
+            vec![4, 0, 0],
+            vec![21]
+        ]
+    );
+    let n3 = xa_be_x64_liveness_opt(
+        vec![
+            vec![28, 6, 6],
+            vec![5, "e", ".Lz"],
+            vec![4, 11, 64],
+            vec![78, 0, 2],
+            vec![76, "e", 0, 11],
+            vec![21],
+            vec![0, ".Lz"],
+            vec![4, 0, 0],
+            vec![21]
+        ]
+    );
+    let n4 = xa_be_x64_liveness_opt(
+        vec![
+            vec![28, 2, 2],
+            vec![5, "e", ".Lz"],
+            vec![4, 11, 64],
+            vec![78, 0, 2],
+            vec![76, "e", 0, 11],
+            vec![23, 0, 11],
+            vec![21],
+            vec![0, ".Lz"],
+            vec![4, 0, 0],
+            vec![21]
+        ]
+    );
+    let n5 = xa_be_x64_liveness_opt(
+        vec![
+            vec![28, 1, 1],
+            vec![5, "ne", ".Lhit"],
+            vec![7, ".Lhit"],
+            vec![0, ".Lhit"],
+            vec![4, 11, 64],
+            vec![78, 0, 1],
+            vec![76, "e", 0, 11],
+            vec![21]
+        ]
+    );
+    if ((!(al_truthy(&(xa_be_x64_st_has_op_p(p1, 76))))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(p2, 76))))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(p3, 76))))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n1, 76))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n2, 76))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n3, 76))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n4, 76))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(n5, 76)))) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: non-zero bsf/bsr cmove peephole regression");
+    }
 }
 

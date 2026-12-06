@@ -1291,7 +1291,8 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
         rfact = (("fix" if al_equal(rg0, "fix") else (None if al_truthy(xa_air_l_gk_int_p(rg0)) else (["kind", rg0] if (not (xa_air_kind_info(rg0) is None)) else None))) if stringp(rg0) else ((["kind", "vec"] if (al_eq(head(rg0), sym("tup")) or
             al_eq(head(rg0), sym("struct")) or
             al_eq(head(rg0), sym("adt")) or
-            al_eq(head(rg0), sym("pvec"))) else (["kind", nth(1, rg0)] if al_eq(head(rg0), sym("tvec")) else (["kind", "raw-f64-struct"] if al_eq(head(rg0), sym("raw-f64-struct")) else (["kind", "raw-i64-struct"] if al_eq(head(rg0), sym("raw-i64-struct")) else None)))) if pairp(rg0) else None))
+            al_eq(head(rg0), sym("pvec"))) else (["kind", nth(1, rg0)] if al_eq(head(rg0), sym("tvec")) else (["kind", "raw-f64-struct"] if al_eq(head(rg0), sym("raw-f64-struct")) else (["kind", "raw-i64-struct"] if al_eq(head(rg0), sym("raw-i64-struct")) else (["kind", "symbol"] if (al_truthy(xa_air_l_gk_symlit_p(rg0)) or
+            (al_truthy(xa_air_l_gk_or_p(rg0)) and al_truthy(xa_air_l_cw_all_symlit_p(tail(rg0))))) else None))))) if pairp(rg0) else None))
         r = (
             xa_air_l_emit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0)
             if (rfact is None)

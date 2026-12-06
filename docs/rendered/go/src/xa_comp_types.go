@@ -273,7 +273,7 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 			} else if (pairp(args) && (alTail(args) == nil)) {
 				name := xaBiName(hn)
 				isnot := alEqual(name, "not")
-				tgt := func() any { if (alTruthy(truth) && symbolp(alHead(args))) { return xaTypScalarPredTarget(name) }; return nil }()
+				tgt := func() any { if symbolp(alHead(args)) { return xaTypScalarPredFact(name, truth) }; return nil }()
 				if (!(alTruthy(isnot) || alTruthy(tgt))) {
 					return xaTypF64TestVars(rem, env, funs, mset, acc)
 				} else if ((!alTruthy(xaBiAliasP(hn))) && (alTruthy(xaSbHasP(hn, env)) || alTruthy(xaSbHasP(hn, funs)))) {
@@ -301,7 +301,7 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 
 // Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
 // or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
-// `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+// `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 // A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 // narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 func xaTypPredRefineOne(tp any, tgt any) any {
@@ -320,7 +320,7 @@ func xaTypPredRefineOne(tp any, tgt any) any {
 			return "f64"
 		}
 	} else if alEqual(tgt, "int") {
-		if alEqual(tp, 1) {
+		if (alEqual(tp, 1) || alEqual(tp, "opt:i64")) {
 			return 1
 		} else if ((tp == nil) || alEqual(tp, 0)) {
 			return "int"
@@ -332,7 +332,7 @@ func xaTypPredRefineOne(tp any, tgt any) any {
 			return alSym("dead")
 		}
 	} else {
-		if alEqual(tp, 1) {
+		if (alEqual(tp, 1) || alEqual(tp, "opt:i64")) {
 			return 1
 		} else if ((tp == nil) || alEqual(tp, 0)) {
 			return 1
@@ -354,7 +354,7 @@ func xaTypF64Refine(vars any, env any) any {
 	} else {
 		vn := alHead(alHead(vars))
 		tgt := alTail(alHead(vars))
-		nt := xaTypPredRefineOne(xaSbGetVal(vn, env), tgt)
+		nt := xaTypPredRefineFact(xaSbGetVal(vn, env), tgt)
 		if alEq(nt, alSym("dead")) {
 			return nil
 		} else {
@@ -480,43 +480,20 @@ func xaTypEnvBindParams(params any, ptypes any, env any) any {
 	}
 }
 
-// Refines dynamic locals without replacing type parameters or unresolved unification variables.
+// Refines dynamic locals through held-`f64p` facts as `xa-gtyp-f64p-kind` classifies them, returning nil only when
+// one makes the path unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
 func xaGtypF64Refine(vars any, env any, subst any) any {
 	if (vars == nil) {
 		return alCons(true, env)
 	} else {
 		vn := alHead(alHead(vars))
-		tgt := alTail(alHead(vars))
-		tp := xaGtypDeref(xaSbGetVal(vn, alHead(env)), subst)
-		if (!(alEqual(tgt, "f64"))) {
-			return xaGtypF64Refine(alTail(vars), env, subst)
-		} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
-			in := xaGtypDeref(nth(1, tp), subst)
-			if (pairp(in) && alEqual(alHead(in), "tp")) {
-				return xaGtypF64Refine(alTail(vars), env, subst)
-			} else if ((in == nil) ||
-				alEqual(in, "f64") ||
-				alEqual(in, "float") ||
-				(pairp(in) && alEqual(alHead(in), "uv"))) {
-				return xaGtypF64Refine(alTail(vars), xaGtypEnvPut(vn, "f64", env), subst)
-			} else {
-				return nil
-			}
-		} else if pairp(tp) {
-			if (alEqual(alHead(tp), "g") ||
-				alEqual(alHead(tp), "fn") ||
-				alEqual(alHead(tp), "h") ||
-				alEqual(alHead(tp), "values")) {
-				return nil
-			} else {
-				return xaGtypF64Refine(alTail(vars), env, subst)
-			}
-		} else if ((tp == nil) ||
-			alEqual(tp, 0) ||
-			alTruthy(xaStrIn(tp, "f64", "float", "any", "__err__", "num"))) {
+		k := func() any { if alEqual(alTail(alHead(vars)), "f64") { return xaGtypF64pKind(xaSbGetVal(vn, alHead(env)), subst) }; return alSym("keep") }()
+		if alEq(k, alSym("dead")) {
+			return nil
+		} else if alEq(k, alSym("f64")) {
 			return xaGtypF64Refine(alTail(vars), xaGtypEnvPut(vn, "f64", env), subst)
 		} else {
-			return nil
+			return xaGtypF64Refine(alTail(vars), env, subst)
 		}
 	}
 }

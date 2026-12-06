@@ -1,0 +1,392 @@
+% [Alien pure view (erlang) | 8 fns, 0 structs | 6 effectful]
+-module(acr_http_client).
+-export([format_http_request_wire/7, read_http_response_loop/5, http_request_impl/7, tls_read_http_response_loop/5, https_fetch_pinned_impl/8]).
+
+% module acr_http_client
+
+%% Response maps are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
+%% to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
+% local
+% -spec hrec(#{atom() => U}) -> #{atom() => V}.
+hrec(M) ->
+    E = case (0 =:= 1) of
+        true -> hrec;
+        false -> M
+    end,
+    E.
+
+%% Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
+%% Suppresses Content-Length when Transfer-Encoding is already supplied.
+% -spec format_http_request_wire(string(), integer(), string(), string(), #{K => U} | nil, string(), boolean()) -> string().
+format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, KeepAlive) ->
+    Hdrs = case is_map(Headers) of
+        true -> Headers;
+        false -> #{}
+    end,
+    ReqBody = case is_list(Body) of
+        true -> Body;
+        false -> ""
+    end,
+    ReqLine = (Method ++ " " ++ ReqPath ++ " HTTP/1.1\r\n"),
+    Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [ReqLine], nil, nil, nil, nil, true, nil),
+    H1 = al_at(Ft, 0),
+    HasCl = al_at(Ft, 1),
+    HasConn = al_at(Ft, 2),
+    HasTe = al_at(Ft, 3),
+    HasHost = al_at(Ft, 4),
+    H2 = case al_truthy(HasHost) of
+        true -> H1;
+        false -> al_cons(("Host: " ++ Host ++ ":" ++ al_str(Port) ++ "\r\n"), H1)
+    end,
+    H3 = case al_truthy(HasConn) of
+        true -> H2;
+        false ->
+            al_cons(case al_truthy(KeepAlive) of
+    true -> "Connection: keep-alive\r\n";
+    false -> "Connection: close\r\n"
+end, H2)
+    end,
+    H4 = case (al_truthy(HasCl) orelse
+        al_truthy(HasTe) orelse
+        ((al_len(ReqBody) =:= 0) andalso ((Method =:= "GET") orelse (Method =:= "HEAD")))) of
+        true -> H3;
+        false -> al_cons(("Content-Length: " ++ al_str(al_len(ReqBody)) ++ "\r\n"), H3)
+    end,
+    Parts = case (al_len(ReqBody) > 0) of
+        true -> [ReqBody | al_cons("\r\n", H4)];
+        false -> al_cons("\r\n", H4)
+    end,
+    bytes_concat(lists:reverse(Parts)).
+
+%% Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+%% responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+% !caps: !io
+% -spec read_http_response_loop(integer(), string(), string(), integer(), integer()) -> {#{atom() => V} | nil, boolean()}.
+read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
+    Hr = read_header_block(Fd, Buf, 65536, TimeoutMs, 0),
+    case (not (al_at(Hr, 0) =:= ok)) of
+        true -> [nil];
+        false ->
+            HdrBlock = al_at(Hr, 1),
+            Rest0 = al_at(Hr, 2),
+            Hblen = al_len(HdrBlock),
+            FirstCrlf = string_find(HdrBlock, "\r\n", 0),
+            Sline = case (FirstCrlf >= 0) of
+                true -> al_sub(HdrBlock, 0, FirstCrlf);
+                false -> HdrBlock
+            end,
+            HdrStart = case (FirstCrlf >= 0) of
+                true -> al_wrap((FirstCrlf + 2));
+                false -> Hblen
+            end,
+            Sl = parse_status_line(Sline),
+            case (not (al_at(Sl, 0) =:= ok)) of
+                true -> [nil];
+                false ->
+                    Version = al_at(Sl, 1),
+                    Status = al_at(Sl, 2),
+                    Reason = al_at(Sl, 3),
+                    Headers0 = http_parse_headers(HdrBlock, HdrStart, Hblen),
+                    Headers = case (Headers0 =:= nil orelse Headers0 =:= []) of
+                        true -> #{};
+                        false -> Headers0
+                    end,
+                    HasTe = maps:is_key("transfer-encoding", Headers),
+                    Te = case al_truthy(HasTe) of
+                        true -> maps:get("transfer-encoding", Headers, nil);
+                        false -> ""
+                    end,
+                    HasCl = maps:is_key("content-length", Headers),
+                    IsInterim = ((Status >= 100) andalso (Status < 200) andalso (not (Status =:= 101))),
+                    Upgrade = ((Status =:= 101) orelse
+                        ((Method =:= "CONNECT") andalso (Status >= 200) andalso (Status < 300))),
+                    NoBody = case Upgrade of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            ((Method =:= "HEAD") orelse (Status =:= 204) orelse (Status =:= 304))
+                    end,
+                    case al_truthy(IsInterim) of
+                        true -> case (Rem1xx =< 0) of
+                            true -> [nil];
+                            false -> read_http_response_loop(Fd, Rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)))
+                        end;
+                        false -> case (Headers0 =:= nil orelse Headers0 =:= []) of
+                            true -> [nil];
+                            false -> case al_truthy(NoBody) of
+                                true -> [hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""})];
+                                false -> case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
+                                    true -> [nil];
+                                    false -> Cl = case al_truthy(HasCl) of
+                                        true -> http_parse_nonneg_int(maps:get("content-length", Headers, nil));
+                                        false -> -1
+                                    end,
+                                    Br = case al_truthy(HasTe) of
+                                        true -> case (http_ascii_lower(http_trim_ows(Te)) =:= "chunked") of
+                                            true -> http_read_chunked(Fd, Rest0, 16777216, TimeoutMs);
+                                            false -> al_vec([err, "unsupported transfer encoding", ""])
+                                        end;
+                                        false -> case al_truthy(HasCl) of
+                                            true -> case ((Cl >= 0) andalso (Cl =< 16777216)) of
+                                                true -> http_read_exact_body(Fd, Rest0, Cl, TimeoutMs);
+                                                false -> al_vec([err, "invalid content length", ""])
+                                            end;
+                                            false -> case (al_len(Rest0) > 0) of
+                                                true -> read_until_eof_loop(Fd, 16777216, TimeoutMs, al_len(Rest0), [Rest0]);
+                                                false -> read_until_eof_loop(Fd, 16777216, TimeoutMs, 0, nil)
+                                            end
+                                        end
+                                    end,
+                                    case (not (al_at(Br, 0) =:= ok)) of
+                                        true -> [nil];
+                                        false ->
+                                            al_cons(hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)}), case (al_truthy(HasTe) orelse al_truthy(HasCl)) of
+    true ->
+        case (al_len(al_at(Br, 2)) =:= 0) of
+            true ->
+                case (not (al_truthy(HasTe) andalso (Version =:= "HTTP/1.0"))) of
+                    true ->
+                        http_should_keep_alive_p(Version, Headers);
+                    false -> nil
+                end;
+            false -> nil
+        end;
+    false -> nil
+end)
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+% local
+% !caps: !io
+% -spec read_http_response(integer(), string(), integer()) -> #{atom() => V} | nil.
+read_http_response(Fd, Method, TimeoutMs) ->
+    al_car(read_http_response_loop(Fd, "", Method, TimeoutMs, 16)).
+
+%% Validates the request target and performs the request for acr-http-request, returning the response or nil.
+% !caps: !io
+% -spec http_request_impl(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> #{atom() => V} | nil.
+http_request_impl(Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
+    ReqPath = case (is_list(Path) andalso (al_len(Path) > 0)) of
+        true -> Path;
+        false -> "/"
+    end,
+    case (not (is_list(Method) andalso
+        al_truthy(http_token_range_p(Method, 0, al_len(Method))) andalso
+        al_truthy(wire_atom_p(ReqPath)) andalso
+        al_truthy(wire_atom_p(Host)))) of
+        true -> nil;
+        false -> acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs)
+    end.
+
+%% Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
+% local
+% !caps: !io
+% -spec acr_http_send_request(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> #{atom() => V} | nil.
+acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs) ->
+    Fd = acr_net:acr_tcp_connect_opt(Host, Port, TimeoutMs),
+    case (Fd =:= nil orelse Fd =:= []) of
+        true -> nil;
+        false ->
+            Wire = format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, nil),
+            Nw = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
+            case ((Nw =:= nil orelse Nw =:= []) orelse (not (Nw =:= al_len(Wire)))) of
+                true ->
+                    acr_net:acr_tcp_close(Fd),
+                    nil;
+                false ->
+                    Resp = read_http_response(Fd, Method, TimeoutMs),
+                    acr_net:acr_tcp_close(Fd),
+                    Resp
+            end
+    end.
+
+%% Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+%% (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+%% or #('err nil "" conn1).
+% !caps: !io
+% -spec tls_read_http_response_loop(acr_tls:tlsconnection(), string(), string(), integer(), integer()) -> {atom(), #{atom() => V} | nil, string(), acr_tls:tlsconnection()}.
+tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
+    case tls_read_header_block(Conn, Buf, 65536, TimeoutMs, 0) of
+        _ -> al_vec([err, nil, "", c1]);
+        _ -> Hblen = al_len('hdr-block'),
+        FirstCrlf = string_find('hdr-block', "\r\n", 0),
+        Sline = case (FirstCrlf >= 0) of
+            true -> al_sub('hdr-block', 0, FirstCrlf);
+            false -> 'hdr-block'
+        end,
+        HdrStart = case (FirstCrlf >= 0) of
+            true -> al_wrap((FirstCrlf + 2));
+            false -> Hblen
+        end,
+        Sl = parse_status_line(Sline),
+        case (not (al_at(Sl, 0) =:= ok)) of
+            true -> al_vec([err, nil, "", c1]);
+            false ->
+                Version = al_at(Sl, 1),
+                Status = al_at(Sl, 2),
+                Reason = al_at(Sl, 3),
+                Headers0 = http_parse_headers('hdr-block', HdrStart, Hblen),
+                Headers = case (Headers0 =:= nil orelse Headers0 =:= []) of
+                    true -> #{};
+                    false -> Headers0
+                end,
+                HasTe = maps:is_key("transfer-encoding", Headers),
+                Te = case al_truthy(HasTe) of
+                    true -> maps:get("transfer-encoding", Headers, nil);
+                    false -> ""
+                end,
+                HasCl = maps:is_key("content-length", Headers),
+                IsInterim = ((Status >= 100) andalso (Status < 200) andalso (not (Status =:= 101))),
+                NoBody = ((Method =:= "HEAD") orelse (Status =:= 101) orelse (Status =:= 204) orelse (Status =:= 304)),
+                case al_truthy(IsInterim) of
+                    true -> case (Rem1xx =< 0) of
+                        true -> al_vec([err, nil, "", c1]);
+                        false -> tls_read_http_response_loop(c1, rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)))
+                    end;
+                    false -> case al_truthy(NoBody) of
+                        true -> al_vec([
+                            ok,
+                            hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""}),
+                            rest0,
+                            c1
+                        ]);
+                        false -> case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
+                            true -> al_vec([err, nil, "", c1]);
+                            false -> case al_truthy(HasTe) of
+                                true -> case (not (http_ascii_lower(http_trim_ows(Te)) =:= "chunked")) of
+                                    true -> al_vec([err, nil, "", c1]);
+                                    false ->
+                                        case tls_read_chunked_loop(c1, rest0, 16777216, TimeoutMs, 0, nil) of
+                                            _ -> al_vec([err, nil, "", c2]);
+                                            _ -> al_vec([err, nil, "", c2]);
+                                            _ -> al_vec([
+                                                ok,
+                                                hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body}),
+                                                rest1,
+                                                c2
+                                            ]);
+                                            _ -> nil
+                                        end
+                                end;
+                                false -> case al_truthy(HasCl) of
+                                    true -> Cl = http_parse_nonneg_int(maps:get("content-length", Headers, nil)),
+                                    case ((Cl < 0) orelse (Cl > 16777216)) of
+                                        true -> al_vec([err, nil, "", c1]);
+                                        false ->
+                                            case tls_read_exact_body(c1, rest0, Cl, TimeoutMs) of
+                                                _ -> al_vec([err, nil, "", c2]);
+                                                _ -> al_vec([err, nil, "", c2]);
+                                                _ -> al_vec([
+                                                    ok,
+                                                    hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body}),
+                                                    rest1,
+                                                    c2
+                                                ]);
+                                                _ -> nil
+                                            end
+                                    end;
+                                    false -> Br = case (al_len(rest0) > 0) of
+                                        true -> tls_read_until_eof_loop(c1, 16777216, TimeoutMs, al_len(rest0), [rest0]);
+                                        false -> tls_read_until_eof_loop(c1, 16777216, TimeoutMs, 0, nil)
+                                    end,
+                                    case Br of
+                                        _ -> al_vec([err, nil, "", c2]);
+                                        _ -> al_vec([err, nil, "", c2]);
+                                        _ -> al_vec([
+                                            ok,
+                                            hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body}),
+                                            rest1,
+                                            c2
+                                        ]);
+                                        _ -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+        end;
+        _ -> nil
+    end.
+
+%% Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+% !caps: (!io !fs-ro)
+% -spec https_fetch_pinned_impl(string(), integer(), string(), string(), #{K => U} | nil, string(), string(), integer()) -> #{atom() => V} | nil.
+https_fetch_pinned_impl(Host, Port, Method, Path, Headers, Body, ExpectedPub, TimeoutMs) ->
+    ReqPath = case (is_list(Path) andalso (al_len(Path) > 0)) of
+        true -> Path;
+        false -> "/"
+    end,
+    case (not (is_list(Method) andalso
+        al_truthy(http_token_range_p(Method, 0, al_len(Method))) andalso
+        al_truthy(wire_atom_p(ReqPath)) andalso
+        al_truthy(wire_atom_p(Host)) andalso
+        (al_len(ExpectedPub) =:= 32))) of
+        true -> nil;
+        false ->
+            Conn = acr_tls:acr_tls_connect_pinned(Host, Port, ExpectedPub, TimeoutMs),
+            case (Conn =:= nil orelse Conn =:= []) of
+                true -> nil;
+                false ->
+                    Wire = format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, nil),
+                    C2 = acr_tls:acr_tls_write(Conn, Wire),
+                    case (C2 =:= nil orelse C2 =:= []) of
+                        true -> nil;
+                        false ->
+                            Rr = tls_read_http_response_loop(C2, "", Method, TimeoutMs, 16),
+                            acr_tls:acr_tls_close(al_at(Rr, 3)),
+                            case (al_at(Rr, 0) =:= ok) of
+                                true -> al_at(Rr, 1);
+                                false -> nil
+                            end
+                    end
+            end
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+

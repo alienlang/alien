@@ -1653,10 +1653,54 @@
       (attrs noguard)
       (tailcall "rt_w1d_strbuf_push_backref" sb distance length 0))
 
-    ;; Affine callers may reuse a locally writable buffer with enough capacity.
+    ;; Complete a short, already checked match without a bulk copy call. For overlap,
+    ;; each trailing load follows the head store, and the source is initialized when read.
+    (routine "rt_w1d_strbuf_backref_short" ((p ptr) (dist i64) (count i64) (n i64)) -> ()
+      (attrs noguard)
+      (let* ((dst ptr (ptr+ p (+ n 19))) (src ptr (ptr+ dst (- 0 dist))))
+        (if (and (>= dist 8) (>= count 8))
+          (progn (store i64 dst 0 (load i64 src 0))
+                 (store i64 dst (- count 8) (load i64 src (- count 8))))
+          (progn (store i32 dst 0 (load i32 src 0))
+                 (store i32 dst (- count 4) (load i32 src (- count 4)))))
+        (store i64 p 3 (+ n count))
+        (ret)))
+
+    ;; A 16-byte step only reads initialized history when the match distance is at least 16.
+    ;; Only the logical length becomes visible, even when the last step writes into spare capacity.
+    (routine "rt_w1d_strbuf_backref_wide" ((p ptr) (dist i64) (count i64) (n i64)) -> ()
+      (attrs noguard)
+      (let* ((dst ptr (ptr+ p (+ n 19))) (src ptr (ptr+ dst (- 0 dist))))
+        (store i64 dst 0 (load i64 src 0))
+        (store i64 dst 8 (load i64 src 8))
+        (if (> count 16)
+          (progn (store i64 dst 16 (load i64 src 16))
+                 (store i64 dst 24 (load i64 src 24))))
+        (store i64 p 3 (+ n count))
+        (ret)))
+
+    ;; Locally writable short matches avoid generic reservation and geometric growth dispatch.
     (routine "rt_fbip_strbuf_push_backref" ((sb val) (distance val) (length val)) -> (val)
       (attrs noguard)
-      (tailcall "rt_w1d_strbuf_push_backref" sb distance length 1))
+      (let* ((w i64 (val->i64 sb)) (d i64 (val->i64 distance)) (k i64 (val->i64 length))
+             (dist i64 (sar d 3)) (count i64 (sar k 3)) (obj i64 (- w 5)))
+        (if (and (u<= (- count 4) 28) (>= dist 4) (== (and w 7) 5) (== (and (or d k) 7) 0)
+                 (!= (tc-load sandbox) 2)
+                 (or (and (u>= obj (tc-load nursery-start)) (u>= obj (tc-load arena-base)) (u< obj (tc-load nursery-end)))
+                     (and (== (tc-load arena-base) 0) (== (tc-load arena-depth) 0)
+                          (or (== (tc-load sandbox) 0) (== (tc-load sandbox) 3))
+                          (u>= obj (tc-load old-start)) (u< obj (tc-load old-bump)))))
+          (let ((p ptr (i64->ptr w)))
+            (if (== (and (load i64 p -5) 248) 208)
+              (let* ((n i64 (load i64 p 3)) (cap i64 (load i64 p 11))
+                     (wide i64 (if (<= count 16) 16 32)))
+                (if (u<= dist n)
+                  (progn
+                    (if (and (>= dist 16) (u<= (+ n wide) cap))
+                      (progn (call-void "rt_w1d_strbuf_backref_wide" p dist count n) (ret sb)))
+                    (if (and (<= count 16) (or (>= dist 8) (<= count 8)) (u<= (+ n count) cap))
+                      (progn (call-void "rt_w1d_strbuf_backref_short" p dist count n) (ret sb)))))))))
+        (tailcall "rt_w1d_strbuf_push_backref" sb distance length 1)))
    ))
 
 ;; Returns Wave 1 Data raw byte-buffer routines for little-endian integer packing/patching,

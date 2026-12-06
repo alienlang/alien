@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 89 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1815,6 +1815,112 @@ func xaAirOptStW8aSbposParamFoldP() any {
 	)
 }
 
+// W9A: `l.store` + gated `call.rt` preserves both `sb-not2` and `nz`, folding second guards.
+// local
+func xaAirOptStW9aStorePreservesSbP() any {
+	return xaAirOptStFfiSandboxP(
+		"l.gt",
+		"(l.store (type i64) ptr0 (i 0) x) (= (q val) (call.rt (sym rt_ffi_write_i64) x x x))",
+		1,
+	)
+}
+
+// W9A negative: `l.tc.store` STILL kills `sb-not2` (delegates to existing ffi-guard-tc-store-diamond).
+// local
+func xaAirOptStW9aTcStoreKillsSbP() any {
+	return xaAirOptStFfiSandboxP("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2)
+}
+
+// W9A: `rt_ffi_write_i64` with non-zero offset unconditionally marks `p1` as `nz`.
+// local
+func xaAirOptStW9aNzUnconditionalP() any {
+	args := []any{
+		[]any{alSym("imm-sym"), "rt_ffi_write_i64"},
+		[]any{alSym("var"), "p"},
+		[]any{alSym("var"), "off"},
+		[]any{alSym("var"), "v"},
+	}
+	m := xaAirOptLSbposRtNzArgs("rt_ffi_write_i64", args, map[any]any{}, map[any]any{})
+	args2 := []any{
+		[]any{alSym("imm-sym"), "rt_ffi_ptr_add"},
+		[]any{alSym("var"), "q"},
+		[]any{alSym("var"), "d"},
+	}
+	m2 := xaAirOptLSbposRtNzArgs("rt_ffi_ptr_add", args2, map[any]any{}, map[any]any{})
+	return (alHas(m, "p") && (alLen(m) == 1) && alHas(m2, "q") && (alLen(m2) == 1))
+}
+
+// W9A positive: `(facts fix)` param and `rt_ffi_scan_copy_json_str` return fold `(l.eq (l.and (l.val.bits v) 7) 0)` to true.
+// local
+func xaAirOptStW9aFixTagFoldP() any {
+	src := "(air-module w9a_fixtag (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (vb i64) (l.val.bits p)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))) (func g ((a val) (b val) (c val) (d val) (e val) (h val)) -> (i64) (attrs (effects read write trap)) (block entry ((a val) (b val) (c val) (d val) (e val) (h val)) (= (rv val) (call.rt (sym rt_ffi_scan_copy_json_str) a b c d e h)) (jump (join rv))) (block join ((jv val fix)) (= (rb i64) (l.val.bits jv)) (= (a7 i64) (l.and rb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))))"
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	gn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "g") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				gn,
+				func() any {
+					return alAnd(
+						(xaAirOptStCountOp(fn, "l.and") == 0),
+						func() any {
+							return alAnd(
+								(xaAirOptStCountOp(gn, "l.and") == 0),
+								func() any {
+									return alHead(xaAirVerifyModOpts(alTail(r), true))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// W9A: `(l.ne (l.and (l.val.bits v) 7) 0)` folds to false when v is known fix.
+// local
+func xaAirOptStW9aNfixTagFoldP() any {
+	src := "(air-module w9a_nfix (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (pb i64) (l.val.bits p)) (= (a7 i64) (l.and pb (i 7))) (= (tg b1) (l.ne a7 (i 0))) (br tg cold done)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))"
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.ne") == 0),
+				func() any {
+					return alHead(xaAirVerifyModOpts(alTail(r), true))
+				},
+			)
+		},
+	)
+}
+
+// W9A negative: an unknown `val` param does NOT fold fixnum tag checks.
+// local
+func xaAirOptStW9aUnknownNoFoldP() any {
+	src := "(air-module w9a_unk (func f ((v val)) -> (i64) (attrs (effects read trap)) (block entry ((v val)) (= (vb i64) (l.val.bits v)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg done cold)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))"
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.eq") == 1),
+				func() any {
+					return alHead(xaAirVerifyModOpts(alTail(r), true))
+				},
+			)
+		},
+	)
+}
+
 // Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 // local
 func xaAirOptStFfiMvChecks() any {
@@ -1851,7 +1957,7 @@ func xaAirOptStFfiMvChecks() any {
 			"h-inline-leaf-rt-not-non-ffi",
 		),
 		xaAirOptStCheck(
-			xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2),
+			xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 1),
 			"ffi-guard-store-diamond",
 		),
 		xaAirOptStCheck(
@@ -1877,6 +1983,12 @@ func xaAirOptStFfiMvChecks() any {
 		xaAirOptStCheck(xaAirOptStW8aInitFixVP(), "w8a-init-fix-v-params"),
 		xaAirOptStCheck(xaAirOptStW8aRtNzArgsP(), "w8a-rt-nz-args-new-ffi"),
 		xaAirOptStCheck(xaAirOptStW8aSbposParamFoldP(), "w8a-sbpos-param-fix-fold"),
+		xaAirOptStCheck(xaAirOptStW9aStorePreservesSbP(), "w9a-store-preserves-sb"),
+		xaAirOptStCheck(xaAirOptStW9aTcStoreKillsSbP(), "w9a-tc-store-kills-sb"),
+		xaAirOptStCheck(xaAirOptStW9aNzUnconditionalP(), "w9a-nz-unconditional"),
+		xaAirOptStCheck(xaAirOptStW9aFixTagFoldP(), "w9a-fix-tag-fold"),
+		xaAirOptStCheck(xaAirOptStW9aNfixTagFoldP(), "w9a-nfix-tag-fold"),
+		xaAirOptStCheck(xaAirOptStW9aUnknownNoFoldP(), "w9a-unknown-no-fold"),
 	}
 }
 

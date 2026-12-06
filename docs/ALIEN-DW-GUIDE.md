@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-warehouse-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-warehouse-icon.svg">
+    <img src="assets/alien-warehouse-icon.svg" alt="AlienDW icon" width="44">
+  </picture>
+</p>
+
 # AlienDW User Guide (`exp.dw`)
 
 **AlienDW (`exp.dw`)** is an opt-in, pure-by-default, formally verified columnar analytical engine and lakehouse (`lib/exp/dw/`, 17 modules) built directly on Alien. It unifies:

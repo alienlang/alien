@@ -1880,6 +1880,9 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 					return []any{"kind", "raw-f64-struct"}
 				} else if alEq(alHead(rg0), alSym("raw-i64-struct")) {
 					return []any{"kind", "raw-i64-struct"}
+				} else if (alTruthy(xaAirLGkSymlitP(rg0)) ||
+					(alTruthy(xaAirLGkOrP(rg0)) && alTruthy(xaAirLCwAllSymlitP(alTail(rg0))))) {
+					return []any{"kind", "symbol"}
 				} else {
 					return nil
 				}
