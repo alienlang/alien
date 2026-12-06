@@ -1717,17 +1717,15 @@ func h2SrvReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2s
 	}
 }
 
-// Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
-// worker is free, so a stream's handler slot is released only once its response is queued.
+// Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
+// worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
 // local
 // !caps: (!io !actors !e)
 func srvWorkerRun(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd], coord AlPid[H2srvcoordmsg], sid int64, req H2ReqMap) bool {
 	resp := handler(req)
-	send(
-		writer,
-		h2wsendresp(sid, acrH2RespStatus(resp), acrH2RespHeaders(resp), acrH2RespBody(resp)),
-	)
-	send(coord, h2srvworkerdone(sid, self()))
+	body := acrH2RespBody(resp)
+	send(writer, h2wsendresp(sid, acrH2RespStatus(resp), acrH2RespHeaders(resp), body))
+	send(coord, h2srvworkerdone(sid, self(), srvSmallJobP(acrH2ReqBody(req), body)))
 	return true
 }
 
@@ -2145,7 +2143,7 @@ func h2SrvCoordLoop(ss H2srvstate, handler func(H2ReqMap) H2RespMap) AlSym {
 		)
 	}
 	if false {
-		return h2SrvCoordLoop(srvWorkerDone(ss, sid, w), handler)
+		return h2SrvCoordLoop(srvWorkerDone(ss, sid, w, reuse), handler)
 	}
 	if (alIsPair(__xar_msg) &&
 		(alHead(__xar_msg) == alSym("down")) &&

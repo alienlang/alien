@@ -1210,15 +1210,16 @@ h2_srv_reader_loop(Tr, Buf, MaxFrame, Coord, Credits) ->
             end
     end.
 
-%% Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
-%% worker is free, so a stream's handler slot is released only once its response is queued.
+%% Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
+%% worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
 % local
 % !caps: (!io !actors !e)
 % -spec srv_worker_run(fun((h2reqmap()) -> h2respmap()), pid(), pid(), integer(), h2reqmap()) -> boolean().
 srv_worker_run(Handler, Writer, Coord, Sid, Req) ->
     Resp = Handler(Req),
-    (Writer ! h2wsendresp(Sid, acr_h2_resp_status(Resp), acr_h2_resp_headers(Resp), acr_h2_resp_body(Resp))),
-    (Coord ! h2srvworkerdone(Sid, self())),
+    Body = acr_h2_resp_body(Resp),
+    (Writer ! h2wsendresp(Sid, acr_h2_resp_status(Resp), acr_h2_resp_headers(Resp), Body)),
+    (Coord ! h2srvworkerdone(Sid, self(), srv_small_job_p(acr_h2_req_body(Req), Body))),
     true.
 
 %% Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
@@ -1637,7 +1638,7 @@ h2_srv_coord_loop(Ss, Handler) ->
             h2srvstate_with_ctl_pending(Ss, acr_h2_hpack:fx_max(0, al_wrap((h2srvstate_ctl_pending(Ss) - 1)))),
             Handler
         );
-        _ -> h2_srv_coord_loop(srv_worker_done(Ss, sid, w), Handler);
+        _ -> h2_srv_coord_loop(srv_worker_done(Ss, sid, w, reuse), Handler);
         [down, P, _] ->
             case maps:is_key(P, h2srvstate_workers(Ss)) of
                 true -> h2_srv_coord_loop(srv_worker_down(Ss, P), Handler);
