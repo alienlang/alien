@@ -2731,6 +2731,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/pdf/run_pdf_bench.aln",
         "bench/linalg_fft/alien_arm.aln",
         "bench/linalg_fft/run_bench.aln",
+        "bench/bzip2_xz/run.aln",
+        "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
         "bench/audio/bench_audio.aln",
         "bench/tsdb/run.aln",
@@ -2766,6 +2768,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/air_m6_selfhost.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
+        "tests/exp_bzip2_xz_test.aln",
+        "tests/exp_bzip2_xz_edge_test.aln",
+        "tests/run_exp_bzip2_xz_oracle.aln",
         "tests/exp_script_pure_test.aln",
         "tests/exp_script_os_test.aln",
         "tests/exp_script_raises_test.aln",
@@ -3184,6 +3189,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-deflate-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["deflate"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-bzip2-xz-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["bzip2xz"]),
             EnvS,
             Wd,
             nil
