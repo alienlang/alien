@@ -3265,7 +3265,7 @@ def xa_air_rt_pal_win_init_and_attach():
                                     [
                                         sym("progn"),
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                                        [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                                        [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                                     ]
                                 ]
                             ],
@@ -3307,7 +3307,7 @@ def xa_air_rt_pal_win_init_and_attach():
                                 [
                                     sym("progn"),
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                                    [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                                    [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                                 ]
                             ]
                         ],
@@ -3644,7 +3644,7 @@ def xa_air_rt_pal_win_shutdown_and_error():
                         [
                             sym("progn"),
                             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                            [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                            [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                         ]
                     ]
                 ],

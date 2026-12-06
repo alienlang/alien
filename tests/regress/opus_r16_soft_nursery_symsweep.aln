@@ -1,0 +1,70 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Soft main nursery + young-symbol bitmap sweep: tens of thousands of fresh symbols interned across many small minor
+;; collections (a kept subset must stay eq to a re-intern of its name; a dropped one re-interns with its own name),
+;; a multi-MiB young string that only fits once the soft young space lifts to the whole nursery, and a with-arena
+;; scope that grows past the soft end.
+
+;; Intern "zq_<i>" for i in [i, n), keeping every 7th symbol (with its index) and churning a short-lived list per step.
+(def- churn-syms ((i i64) (n i64) kept)
+  (if (fx>= i n)
+    kept
+    (let* ((s (sym (cat "zq_" (str i))))
+           (junk (list i (fx+ i 1) (fx+ i 2) (cat "j" (str i)))))
+      (churn-syms (fx+ i 1)
+        n
+        (cond
+          ((fx= (fxmod i 7) 0) (cons (cons i s) kept))
+          ((null junk) nil)
+          (t kept))))))
+
+;; Count kept (index . symbol) pairs whose symbol is still eq to a fresh intern of its name.
+(def- count-eq ((kept (list any)) (acc i64)) -> i64
+  (if (null kept)
+    acc
+    (let ((p (car kept)))
+      (count-eq (cdr kept) (if (eq (cdr p) (sym (cat "zq_" (str (car p))))) (fx+ acc 1) acc)))))
+
+;; Re-intern dropped names (indices not divisible by 7) and count the ones whose name round-trips.
+(def- count-dropped ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-dropped (fx+ i 1) n
+      (if (and (not (fx= (fxmod i 7) 0)) (equal (symbol-to-string (sym (cat "zq_" (str i)))) (cat "zq_" (str i))))
+        (fx+ acc 1)
+        acc))))
+
+;; A string of 2^d copies of "x" (repeated doubling).
+(def- dbl-str ((s str) (d i64)) -> str
+  (if (fx<= d 0) s (dbl-str (cat s s) (fx- d 1))))
+
+;; A list of k copies of x.
+(def- copies ((k i64) x acc)
+  (if (fx<= k 0) acc (copies (fx- k 1) x (cons x acc))))
+
+;; Length of one young string of k * 4096 bytes joined from k copies of a 4096-byte chunk in a single allocation.
+(def- big-string ((k i64)) -> i64
+  (len (string-join (copies k (dbl-str "x" 12) nil) "")))
+
+;; The list [i, n) built in reverse.
+(def- iota-rev ((i i64) (n i64) acc)
+  (if (fx>= i n) acc (iota-rev (fx+ i 1) n (cons i acc))))
+
+;; Sum of the integers in xs.
+(def- sum-list (xs (acc i64)) -> i64
+  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Sum of a 300000-element list built and walked inside one with-arena scope.
+(def- arena-sum () -> i64
+  (with-arena
+    (sum-list (iota-rev 0 300000 nil) 0)))
+
+(def main ()
+  (let* ((kept (churn-syms 0 40000 nil))
+         (n-kept (length kept))
+         (eq-ok (count-eq kept 0))
+         (big (big-string 768))
+         (asum (arena-sum))
+         (kept2 (churn-syms 40000 60000 nil))
+         (eq-ok2 (count-eq kept2 0))
+         (dropped (count-dropped 0 2000 0)))
+    (list n-kept eq-ok big asum (length kept2) eq-ok2 dropped (count-eq kept 0))))

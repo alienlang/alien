@@ -1242,7 +1242,11 @@ function xaAirRtW2sGuardPart05(): unknown {
                 ],
                 [
                   sym("if"),
-                  [sym("not"), [sym("and"), [sym("u>="), sym("n1"), sym("c1")], [sym("u<="), sym("n1"), sym("l1")]]],
+                  [
+                    sym("and"),
+                    [sym("not"), [sym("and"), [sym("u>="), sym("n1"), sym("c1")], [sym("u<="), sym("n1"), sym("l1")]]],
+                    [sym("=="), [sym("call"), "rt_w1s_nursery_lift", sym("n1")], 0n]
+                  ],
                   [
                     sym("progn"),
                     [sym("call-void"), "rt_gc_grow_for", sym("sz")],
@@ -4866,7 +4870,10 @@ function xaAirRtW2sSbPart04(): unknown {
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n, sym("init_fn")],
                 [
                   sym("let"),
-                  [[sym("cur_hp"), sym("i64"), [sym("hp-get")]], [sym("cur_hl"), sym("i64"), [sym("hl-get")]]],
+                  [
+                    [sym("cur_hp"), sym("i64"), [sym("hp-get")]],
+                    [sym("cur_hl"), sym("i64"), [sym("call"), "rt_w1s_nursery_unsoft"]]
+                  ],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 328n]], 0n, sym("max_steps")],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 336n]], 0n, sym("mem_bytes")],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n, sym("cur_hl")],

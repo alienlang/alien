@@ -315,7 +315,7 @@
                (sys-void munmap alt_s (- alt_e alt_s)))
              (tc-store old-alt-start 0)
              (tc-store old-alt-end 0)))
-         (set! ne (call "rt_w1s_nursery_soft_end" ns ne))
+         (set! ne (call "rt_w1s_nursery_next_end" ns ne (- new_ob scan_s)))
          (tc-store nursery-end ne)
          (hp-set ns)
          (hl-set ne)
@@ -1128,9 +1128,9 @@
           (let ((dirty i64 (tc-load weak-sym-dirty)))
             (if (or (!= (and dirty 1) 0) (and (!= is_maj 0) (!= (and dirty 2) 0)))
               (let* ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
-                     (bend i64 (+ bkts 131072))
+                     (bend i64 (if (!= is_maj 0) (+ bkts 131072) bkts))
                      (bp i64 bkts)
-                     (any_surv i64 0))
+                     (any_surv i64 (call "rt_w2p_sym_sweep_table" ns nsz os osz is_maj)))
                 (while (u< bp bend)
                   (let ((scur i64 (load i64 (i64->ptr bp) 0)))
                     (if (!= scur 0)
@@ -1802,10 +1802,10 @@
     ;; Zero-copy const freeze for rt_freeze_const_globals: while nothing has been collected yet on the main thread, every
     ;; object built so far (quoted constants, interned symbols, CLI lists) lies in [nursery-start, hp) at the base of the
     ;; with-arena reservation. Retire that prefix from the young space instead of deep-copying the constant graph into
-    ;; perm: the nursery restarts at the next page above hp with the same size, still inside the reservation (whose
-    ;; recorded base moves with it, so a later nursery swap never unmaps the prefix). The prefix then lies outside every
-    ;; heap, so no collector scans or moves it, exactly like perm, and the FBIP floor check never reuses its objects in
-    ;; place. ALLOC_BYTES keeps counting the prefix. Returns 1 when applied, 0 (nothing changed) otherwise.
+    ;; perm: the nursery restarts at the next page above hp, same size, with a soft end (rt_w2s_nursery_soft_init)
+    ;; inside the reservation (whose recorded base moves with it, so a later nursery swap never unmaps the prefix). The
+    ;; prefix lies outside every heap, so no collector scans or moves it (like perm), and the FBIP floor check never
+    ;; reuses its objects in place. ALLOC_BYTES keeps counting the prefix. Returns 1 when applied, else 0 (no change).
     (routine "rt_w1s_promote_init_prefix" () -> (i64)
       (attrs noguard)
       (let* ((ns i64 (tc-load nursery-start))
@@ -1830,11 +1830,11 @@
         (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) (- cur ns)))
         (store-rel i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0 nb)
         (tc-store nursery-start nb)
-        (tc-store nursery-end (+ nb nsz))
+        (tc-store nursery-end (call "rt_w2s_nursery_soft_init" ns nb nsz))
         (hp-set nb)
-        (hl-set (+ nb nsz))
+        (hl-set (tc-load nursery-end))
         ;; No symbol is left inside a heap range, which is what the copying path proves before clearing this flag.
-        (tc-store weak-sym-dirty 0)
+        (call-void "rt_w2p_sym_young_clear")
         (ret 1)))
    ))
 
@@ -1965,7 +1965,7 @@
                           (set! sc snxt))))))
                 (set! bp (+ bp 8)))
               (if (== has_heap_sym 0)
-                (tc-store weak-sym-dirty 0)))))
+                (call-void "rt_w2p_sym_young_clear")))))
         (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)))
    ))
 

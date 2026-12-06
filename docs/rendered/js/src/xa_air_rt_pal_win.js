@@ -3331,7 +3331,7 @@ function xaAirRtPalWinInitAndAttach() {
                   [
                     sym("progn"),
                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n, 0n],
-                    [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072n]
+                    [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168n]
                   ]
                 ]
               ],
@@ -3373,7 +3373,7 @@ function xaAirRtPalWinInitAndAttach() {
                 [
                   sym("progn"),
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n, 0n],
-                  [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072n]
+                  [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168n]
                 ]
               ]
             ],
@@ -3711,7 +3711,7 @@ function xaAirRtPalWinShutdownAndError() {
             [
               sym("progn"),
               [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n, 0n],
-              [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072n]
+              [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168n]
             ]
           ]
         ],

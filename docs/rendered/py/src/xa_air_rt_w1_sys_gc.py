@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 16 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 17 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1164,7 +1164,7 @@ def xa_air_rt_w1s_gc_arena_routines_part_02():
             ],
             [
                 sym("let"),
-                [[sym("tab"), sym("i64"), [sym("sys"), sym("mmap"), 0, 131072, 3, 34, -1, 0]]],
+                [[sym("tab"), sym("i64"), [sym("sys"), sym("mmap"), 0, 135168, 3, 34, -1, 0]]],
                 [sym("if"), [sym("<="), sym("tab"), 0], [sym("ret"), sym("tab")]],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0, sym("tab")],
                 [
@@ -4194,4 +4194,260 @@ def xa_air_rt_w1s_gc_arena_routines():
         xa_air_rt_w1s_gc_arena_routines_part_12(),
         xa_air_rt_w1s_gc_arena_routines_b()
     )
+
+# Returns the adaptive main-nursery routines: once the init prefix retires (rt_w1s_promote_init_prefix) the main
+# thread allocates in a soft prefix [ns, ns + soft) of its nursery that minor collections grow toward nursery-size
+# when they find enough survivors or stack roots, so a program that allocates little keeps a small resident set.
+def xa_air_rt_w1s_nursery_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_w1s_nursery_soft0",
+            [[sym("nsz"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("or"), [sym("u<"), sym("nsz"), 1048576], [sym("!="), [sym("call"), "rt_w1s_compile_run_p"], 0]],
+                [sym("ret"), sym("nsz")]
+            ],
+            [sym("ret"), 1048576]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_next_end",
+            [[sym("ns"), sym("i64")], [sym("ne"), sym("i64")], [sym("surv"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("rb"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
+                    ],
+                    [sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [sym("cur"), sym("i64"), [sym("-"), sym("ne"), sym("ns")]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("rb"), 0],
+                        [sym("!="), sym("ns"), sym("rb")],
+                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                        [sym("u>="), sym("cur"), sym("nsz")]
+                    ],
+                    [sym("tailcall"), "rt_w1s_nursery_soft_end", sym("ns"), sym("ne")]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [
+                            sym("top"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0]
+                        ],
+                        [sym("fp"), sym("i64"), [sym("fp-get")]],
+                        [sym("s0"), sym("i64"), [sym("if"), [sym("u<"), sym("nsz"), 1048576], sym("nsz"), 1048576]],
+                        [
+                            sym("work"),
+                            sym("i64"),
+                            [
+                                sym("+"),
+                                sym("surv"),
+                                [
+                                    sym("if"),
+                                    [sym("u>"), sym("top"), sym("fp")],
+                                    [sym("shr"), [sym("-"), sym("top"), sym("fp")], 3],
+                                    0
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("nxt"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("u>="), [sym("*"), sym("work"), 6], sym("cur")],
+                                sym("nsz"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("u>="), [sym("shl"), sym("work"), 4], sym("cur")],
+                                        [sym("u>="), [sym("tc-load"), sym("gc-bytes-live")], sym("cur")]
+                                    ],
+                                    [sym("shl"), sym("cur"), 1],
+                                    sym("cur")
+                                ]
+                            ]
+                        ]
+                    ],
+                    [sym("if"), [sym("u>"), sym("nxt"), sym("nsz")], [sym("set!"), sym("nxt"), sym("nsz")]],
+                    [
+                        sym("if"),
+                        [sym("and"), [sym("u<"), sym("cur"), sym("s0")], [sym("u<"), sym("nxt"), sym("nsz")]],
+                        [
+                            sym("progn"),
+                            [
+                                sym("call-void"),
+                                "rt_w2s_thp_advise",
+                                [sym("+"), sym("ns"), sym("cur")],
+                                [sym("and"), [sym("+"), [sym("+"), sym("ns"), sym("s0")], 2097151], -2097152],
+                                15
+                            ],
+                            [sym("ret"), [sym("+"), sym("ns"), sym("s0")]]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("nxt"), sym("cur")],
+                        [
+                            sym("call-void"),
+                            "rt_w1s_nursery_grow_pf",
+                            [sym("+"), sym("ns"), sym("cur")],
+                            [sym("+"), sym("ns"), sym("nxt")]
+                        ]
+                    ],
+                    [sym("ret"), [sym("+"), sym("ns"), sym("nxt")]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_lift",
+            [[sym("need"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
+                    [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
+                    [sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [sym("full"), sym("i64"), [sym("+"), sym("ns"), sym("nsz")]],
+                    [
+                        sym("rb"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
+                    ],
+                    [sym("tgt"), sym("i64"), [sym("-"), sym("ne"), sym("ns")]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("rb"), 0],
+                        [sym("!="), sym("ns"), sym("rb")],
+                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                        [sym("!="), [sym("hl-get")], sym("ne")],
+                        [sym("u>="), sym("ne"), sym("full")],
+                        [sym("u<="), sym("need"), sym("ne")],
+                        [sym("u>"), sym("need"), sym("full")],
+                        [sym("=="), sym("tgt"), 0]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("while"),
+                    [sym("u<"), [sym("+"), sym("ns"), sym("tgt")], sym("need")],
+                    [sym("set!"), sym("tgt"), [sym("shl"), sym("tgt"), 1]]
+                ],
+                [sym("if"), [sym("u>"), sym("tgt"), sym("nsz")], [sym("set!"), sym("tgt"), sym("nsz")]],
+                [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("ns"), sym("tgt")]],
+                [sym("hl-set"), [sym("+"), sym("ns"), sym("tgt")]],
+                [sym("ret"), 1]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_unsoft",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
+                    [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
+                    [sym("full"), sym("i64"), [sym("+"), sym("ns"), [sym("tc-load"), sym("nursery-size")]]],
+                    [
+                        sym("rb"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("!="), sym("rb"), 0],
+                        [sym("=="), sym("ns"), sym("rb")],
+                        [sym("!="), [sym("tc-load"), sym("sandbox")], 2],
+                        [sym("=="), [sym("hl-get")], sym("ne")],
+                        [sym("u<"), sym("ne"), sym("full")]
+                    ],
+                    [sym("progn"), [sym("tc-store"), sym("nursery-end"), sym("full")], [sym("hl-set"), sym("full")]]
+                ],
+                [sym("ret"), [sym("hl-get")]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_grow_pf",
+            [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("tcb"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("u<"), sym("hi"), [sym("+"), sym("lo"), 4194304]],
+                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcb"), 176]], 0], 0],
+                        [
+                            sym("!="),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_opt_sbworker"]], 0],
+                            0
+                        ],
+                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                        [sym("!="), [sym("tc-load"), sym("non-main")], 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcb"), 123000]], 0], 0]
+                    ],
+                    [sym("ret")]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_w1s_env_flag1", [sym("data"), "rt_d_w1s_env_noprefault"], 18], 0],
+                [sym("ret")]
+            ],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("end"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("u<"), [sym("+"), sym("lo"), 67108864], sym("hi")],
+                            [sym("+"), sym("lo"), 67108864],
+                            sym("hi")
+                        ]
+                    ],
+                    [sym("_pid"), sym("i64"), [sym("call"), "rt_w1s_helper_spawn", 1, sym("lo"), sym("end")]]
+                ],
+                [sym("ret")]
+            ]
+        ]
+    ]
 

@@ -3701,7 +3701,7 @@ fn xa_air_rt_pal_win_init_and_attach() -> Val {
                                     vec![
                                         sym("progn"),
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                                        vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                                        vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                                     ]
                                 ]
                             ],
@@ -3753,7 +3753,7 @@ fn xa_air_rt_pal_win_init_and_attach() -> Val {
                                 vec![
                                     sym("progn"),
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                                 ]
                             ]
                         ],
@@ -4183,7 +4183,7 @@ fn xa_air_rt_pal_win_shutdown_and_error() -> Val {
                         vec![
                             sym("progn"),
                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                            vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                            vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                         ]
                     ]
                 ],
