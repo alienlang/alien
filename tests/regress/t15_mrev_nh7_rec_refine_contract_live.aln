@@ -1,0 +1,102 @@
+;; regress: modes=o1,noa64
+;; Wave-T15 merge review NH7 live: the regress harness cannot pass `--check-contracts` to a case, so this case drives
+;; `./build/alien` itself. Refined record fields lower to synthesized `requires` / `ensures` contracts. The contract
+;; read a nested field through a `map-get` expression, which `null` / `has` narrowing never narrows, so valid
+;; programs with a nested `(? Endpoint)` or a nested optional refined field failed to compile under
+;; `--check-contracts`; parameterized record aliases `(type (Cfg a) (record ...))` dropped their refinements; and an
+;; inline refinement on a record field crashed the type expander. Valid programs must now run, invalid ones trap.
+
+;; Shared prelude: the refined `Port` alias and a record alias holding it.
+(def- nh7-pre () -> str
+  (cat "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(type Endpoint (record (:host str) (:port Port)))\n"))
+
+;; Source of a program from its lines, each ended by a newline, after the shared prelude.
+(def- nh7-src ((lines (list str))) -> str
+  (if (null lines) (nh7-pre) (cat (nh7-src (cdr lines)) (cat (car lines) "\n"))))
+
+;; Every case as `(tag want lines)`: `want` is an exact stdout result line, or a contract-violation substring
+;; (starting with `Contract`) of the combined output. Lines are listed last first.
+(def- nh7-cases () -> (list any)
+  (list
+    (list "c4" "42"
+      (list "(def main () -> i64 (f (map ':sub (map ':host \"h\" ':port 80))))"
+        "(def f ((r (record (:sub (? Endpoint))))) -> i64 42)"))
+    (list "c4nil" "42"
+      (list "(def main () -> i64 (f (map ':sub nil)))" "(def f ((r (record (:sub (? Endpoint))))) -> i64 42)"))
+    (list "c5" "(42 42)"
+      (list "(def main () -> (list i64) (list (f (make-map)) (f (map ':sub (map ':host \"h\" ':port 80)))))"
+        "(def f ((r (record (:sub :opt Endpoint)))) -> i64 42)"))
+    (list "t13a" "(42 42)"
+      (list "(def main () -> (list i64) (list (f (map ':a (map ':p 80))) (f (map ':a (make-map)))))"
+        "(def f ((r (record (:a (record (:p :opt Port)))))) -> i64 42)"))
+    (list "c" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':sub (map ':host \"h\" ':port 999999))))"
+        "  (let ((s (get r ':sub))) (if (null s) 0 (get s ':port))))"
+        "(def f ((r (record (:sub (? Endpoint))))) -> i64"))
+    (list "c2" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':sub (map ':host \"h\" ':port 999999))))"
+        "(def f ((r (record (:sub (? Endpoint))))) -> i64 42)"))
+    (list "c6" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':sub (map ':host \"h\" ':port 999999))))"
+        "(def f ((r (record (:sub :opt Endpoint)))) -> i64 42)"))
+    (list "t13a-bad" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':a (map ':p 0))))" "(def f ((r (record (:a (record (:p :opt Port)))))) -> i64 42)"))
+    (list "t11b" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':port 999999 ':val \"x\")))" "(def f ((c (Cfg str))) -> i64 (get c ':port))"
+        "(type (Cfg a) (record (:port Port) (:val a)))"))
+    (list "palias-ok" "(80 80 80)"
+      (list "(def main () -> (list i64) (list (f (map ':port 80 ':val \"x\")) (f (map ':port 80 ':val \"x\" ':n 3)) (g (map ':port 80 ':val 5))))"
+        "(def g ((c (Cfg Port))) -> i64 (get c ':port))" "(def f ((c (Cfg str))) -> i64 (get c ':port))"
+        "(type (Cfg a) (record (:port Port) (:val a) (:n :opt (i64 n (> n 0)))))"))
+    (list "palias-arg" "Contract violation: requires"
+      (list "(def main () -> i64 (g (map ':port 80 ':val 0)))" "(def g ((c (Cfg Port))) -> i64 (get c ':port))"
+        "(type (Cfg a) (record (:port i64) (:val a)))"))
+    (list "palias-inline" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':port 80 ':val \"x\" ':n 0)))" "(def f ((c (Cfg str))) -> i64 (get c ':port))"
+        "(type (Cfg a) (record (:port i64) (:val a) (:n :opt (i64 n (> n 0)))))"))
+    (list "t11a" "80"
+      (list "(def main () -> i64 (f (map ':port 80)))" "(def f ((r (record (:port (i64 p (> p 0)))))) -> i64 (get r ':port))"))
+    (list "t11a-bad" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':port 0)))" "(def f ((r (record (:port (i64 p (> p 0)))))) -> i64 (get r ':port))"))
+    (list "alias-inline" "Contract violation: requires"
+      (list "(def main () -> i64 (f (map ':host \"h\" ':port 0)))" "(def f ((e E)) -> i64 (get e ':port))"
+        "(type E (record (:host str) (:port (i64 p (> p 0)))))"))
+    (list "ret-inline" "Contract violation: ensures"
+      (list "(def main () -> i64 (get (mk 0) ':port))" "(def mk ((x i64)) -> (record (:port (i64 p (> p 0)))) (map ':port x))"))
+    (list "struct-inline" "Contract violation: requires"
+      (list "(def main () -> i64 (get (S-ep (make-S (map ':port 0))) ':port))" "(struct S (ep (record (:port (i64 p (> p 0))))))"))))
+
+;; True when `needle` occurs in `hay`.
+(def- nh7-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when one case's build at the given tier prints its expected result line or traps on its contract.
+(def- nh7-case-ok ((c (list any)) (path str) (extra (list str))) -> bool (!io !fs !exec)
+  (let* ((_w (write-file path (nh7-src (nth 2 c))))
+         (r (sys-exec (append (list "./build/alien" "--file" path "--check-contracts") (append extra (list "--run" "main"))) ""))
+         (want (nth 1 c))
+         (ok (if (nh7-has want "Contract")
+               (nh7-has (cat (cadr r) (nth 2 r)) want)
+               (nh7-has (cadr r) (cat "\n" (cat want "\n"))))))
+    (if ok t (progn (print (cat "nh7 case " (cat (nth 0 c) (cat " failed: " (cat (cadr r) (nth 2 r)))))) nil))))
+
+;; Runs every case at the tier, collecting the tags that fail.
+(def- nh7-run-all ((cs (list any)) (path str) (extra (list str)) (acc (list str))) -> (list str) (!io !fs !exec)
+  (if (null cs)
+    acc
+    (nh7-run-all (cdr cs) path extra (if (nh7-case-ok (car cs) path extra) acc (cons (nth 0 (car cs)) acc)))))
+
+;; True when the nested nullable violation still compiles and runs clean without `--check-contracts`.
+(def- nh7-unchecked-p ((path str)) -> bool (!io !fs !exec)
+  (let* ((_w (write-file path (nh7-src (list "(def main () -> i64 (f (map ':sub (map ':host \"h\" ':port 999999))))"
+                                         "(def f ((r (record (:sub (? Endpoint))))) -> i64 42)"))))
+         (r (sys-exec (list "./build/alien" "--file" path "--run" "main") "")))
+    (and (fx= (car r) 0) (nh7-has (cadr r) "\n42\n"))))
+
+;; Checks every case at -O1 and -O2, then the unchecked build; prints `(nil nil t)` when all hold.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_t15_nh7_" (cat (str (sys-time-ns)) ".aln")))
+         (res (list (nh7-run-all (nh7-cases) path nil nil) (nh7-run-all (nh7-cases) path (list "-O2") nil)
+                (nh7-unchecked-p path)))
+         (_r (xa-try (lambda () (sys-unlink path)))))
+    res))
