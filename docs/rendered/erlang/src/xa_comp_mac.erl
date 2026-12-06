@@ -1694,7 +1694,7 @@ xa_builtin_info_v(Name) ->
                     true -> [1, "rt_b_vec_len", "rt_clo_vec_len"];
                     false -> case (Name =:= "vecp") of
                         true -> [1, "rt_b_vecp", "rt_clo_vecp"];
-                        false -> nil
+                        false -> xa_word_builtin_info(Name)
                     end
                 end
             end

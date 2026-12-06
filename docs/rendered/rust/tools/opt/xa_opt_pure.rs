@@ -91,6 +91,8 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("vec") {
         true
+    } else if __xar_case_k == sym("vec-make") {
+        true
     } else if __xar_case_k == sym("car") {
         true
     } else if __xar_case_k == sym("cdr") {
@@ -132,6 +134,8 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
     } else if __xar_case_k == sym("f64>") {
         true
     } else if __xar_case_k == sym("f64=") {
+        true
+    } else if __xar_case_k == sym("f64-vec-make") {
         true
     } else if __xar_case_k == sym("f32-vec-make") {
         true

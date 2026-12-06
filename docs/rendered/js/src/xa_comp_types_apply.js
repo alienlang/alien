@@ -1239,10 +1239,9 @@ function xaGtypApcvBi(hn, args_orig, arg_vals, env, state, dyn, argc) {
       dyn
     );
     return xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn);
-  } else if ((al_equal(hn_2, "vec-make") && al_equal(argc, 2n) && al_truthy(xaVecnLenOkP(head(args_orig))))) {
+  } else if ((al_equal(hn_2, "vec-make") && al_equal(argc, 2n))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
-    const dyn1 = xaGtypChkBiArgs(hn_2, argc, arg_vals, 0n, state, dyn);
-    return cons(xaGtypMkVnK("vec", null, head(args_orig), sym("inf")), dyn1);
+    return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn);
   } else if (al_truthy(xaGtypPackedBiP(hn_2, argc))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
     const pres = xaGtypEvalPackedVecn(hn_2, argc, args_orig, arg_vals, env, state, dyn);

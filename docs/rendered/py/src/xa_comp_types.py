@@ -1517,7 +1517,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                 else:
                     return 0
             else:
-                return 0
+                return xa_word_arg_type(hn, argc, idx)
         elif al_equal(__xar_case_k, 97):
             if (al_equal(argc, 2) and al_equal(idx, 1) and al_equal(hn, "at")):
                 return 1

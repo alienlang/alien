@@ -441,7 +441,13 @@ pub fn xa_air_v_unique_alloc_rt_p(cname: Val) -> Val {
             (cname == "rt_b_vec_set") ||
             (
                 (cname == "rt_b_vec") ||
-                ((cname == "rt_str_append2") || ((cname == "rt_b_string_append") || (cname == "rt_f64_box")))
+                (
+                    (cname == "rt_b_vec_make") ||
+                    (
+                        (cname == "rt_b_f64_vec_make") ||
+                        ((cname == "rt_str_append2") || ((cname == "rt_b_string_append") || (cname == "rt_f64_box")))
+                    )
+                )
             )
         )
     )

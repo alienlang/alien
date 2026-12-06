@@ -1971,7 +1971,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 					return 0
 				}
 			} else {
-				return 0
+				return xaWordArgType(hn, argc, idx)
 			}
 		case 97:
 			if (alEqual(argc, 2) && alEqual(idx, 1) && alEqual(hn, "at")) {

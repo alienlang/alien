@@ -1119,12 +1119,9 @@ def xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn, argc):
             dyn
         )
         return xa_gtyp_eval_vecset(hn_2, args_orig, arg_vals, state, dyn)
-    elif (al_equal(hn_2, "vec-make") and
-        al_equal(argc, 2) and
-        al_truthy(xa_vecn_len_ok_p(head(args_orig)))):
+    elif (al_equal(hn_2, "vec-make") and al_equal(argc, 2)):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
-        dyn1 = xa_gtyp_chk_bi_args(hn_2, argc, arg_vals, 0, state, dyn)
-        return cons(xa_gtyp_mk_vn_k("vec", None, head(args_orig), sym("inf")), dyn1)
+        return xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn)
     elif al_truthy(xa_gtyp_packed_bi_p(hn_2, argc)):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
         pres = xa_gtyp_eval_packed_vecn(hn_2, argc, args_orig, arg_vals, env, state, dyn)
