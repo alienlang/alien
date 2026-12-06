@@ -914,11 +914,11 @@
       (attrs noguard)
       (tailcall "rt_w1d_bounded_scan" s start end 2 0))
 
-    ;; A strbuf is a pointer-free tag-5 box (subtag 208): byte length at +8, capacity at +16,
-    ;; payload at +24. Unread tail bytes are only zeroed in sandbox mode 2 (strbuf-to-str zero-pads output).
+    ;; A strbuf is a pointer-free tag-5 box (subtag 208): byte length at +8, capacity at +16, payload at +24 and at
+    ;; least one spare byte past cap (the NUL of an in-place strbuf-to-str). Only sandbox mode 2 zeroes the tail.
     (routine "rt_w1d_strbuf_alloc" ((cap i64) (n i64)) -> (val)
       (attrs noguard)
-      (let* ((size i64 (and (+ cap 31) -8))
+      (let* ((size i64 (and (+ cap 32) -8))
              (p i64 (call "rt_alloc" size))
              (pp ptr (i64->ptr p)))
         (store i64 pp 0 (or (shl size 8) 208))

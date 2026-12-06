@@ -117,7 +117,8 @@
   (xa-str-in rtn "rt_b_f64_to_bits" "rt_b_bits_to_f64"))
 
 ;; Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
-;; (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
+;; (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises; a builder
+;; routine returns a builder or raises).
 (def xa-word-rt-kind (rtn)
   (cond
     ((or (xa-word-rt-f64-p rtn) (equal rtn "rt_b_bits_to_f64")) "f64")
@@ -125,14 +126,23 @@
     ((equal rtn "rt_b_vec_make") "vec")
     ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase"
                     "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal"
-                    "rt_b_bytes_chacha20_poly1305_seal") "string")
+                    "rt_b_bytes_chacha20_poly1305_seal" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str") "string")
     ((xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low") "fix")
+    ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
 
+;; Runtime labels whose every normal return is a string builder: `strbuf-new` and the shared and affine appends and
+;; clears, each of which validates its builder (or allocates a fresh one) before returning it and raises otherwise.
+(def xa-word-strbuf-rt-p (rtn)
+  (and (stringp rtn)
+       (or (string-eq-at rtn 0 "rt_b_strbuf_push_") (string-eq-at rtn 0 "rt_fbip_strbuf_push_")
+           (xa-str-in rtn "rt_b_strbuf_new" "rt_b_strbuf_clear" "rt_fbip_strbuf_clear"))))
+
 ;; AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-;; fresh boxed vector), else nil.
+;; fresh boxed vector, a string builder), else nil.
 (def xa-word-rt-kind-fact (rtn)
-  (if (equal (xa-word-rt-kind rtn) "vec") (list "kind" "vec") nil))
+  (let ((k (xa-word-rt-kind rtn)))
+    (if (or (equal k "vec") (equal k "strbuf")) (list "kind" k) nil)))
 
 ;; Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
 (def xa-word-rt-fix-p (rtn)
@@ -263,8 +273,9 @@
            (or (not (null c2)) kf2) c1 c2 dst st)))
       ((fx> (xa-word-pushf-rt-width cname) 0)
        (xa-air-h2l-word-emit-push args (xa-word-pushf-rt-width cname) (xa-air-h2l-arg-kind-p 2 ak2 orig-args args kmap "f64")
-         t dst st))
-      (t (xa-air-h2l-word-emit-push args (xa-word-push-rt-width cname) kf2 nil dst st)))))
+         t (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "strbuf") dst st))
+      (t (xa-air-h2l-word-emit-push args (xa-word-push-rt-width cname) kf2 nil
+           (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "strbuf") dst st)))))
 
 ;; `fxmulhi`: the signed high word of the tagged product is floor(a * b / 2^58); doubling it and clearing the low
 ;; three bits gives the tagged floor(a * b / 2^60), wrapping only for a = b = -2^60. The final `and -8` (not the
@@ -312,19 +323,21 @@
 ;; inline): length and capacity loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short
 ;; builder and a value outside the inline case (a non-fixnum for the integer appends, BigInts included; anything but
 ;; an f64 for the float appends, integers included) branch to the cold `rt_fbip_strbuf_push_*` routine, which owns
-;; those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`).
-(def xa-air-h2l-word-emit-push (args k kf float dst st)
+;; those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`), and `ksb` the builder (its tag and
+;; subtag guards are skipped). The value check comes first, so the sandbox check heads the checks the writable-flag
+;; pass (xa-air-opt-pwf-fn) elides.
+(def xa-air-h2l-word-emit-push (args k kf float ksb dst st)
   (let* ((sb-op (nth 1 args)) (x-op (nth 2 args))
          (uv (if float (xa-air-h2l-lookup-unboxed-f64 x-op st) nil))
          (src (xa-air-h2l-st-src st))
          (slow (xa-air-h2l-fresh-blk st))
          (fail (car slow))
          (join (xa-air-h2l-fresh-blk (cdr slow)))
-         (sbm (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (xr (xa-air-h2l-word-push-val x-op float kf fail src (cdr join)))
+         (sbm (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr xr)))
          (s0 (xa-air-h2l-word-guard "l.ne" (list (list 'var (car sbm)) (list 'imm-i 2)) fail src (cdr sbm)))
-         (s1 (xa-air-h2l-emit-subtag-guard sb-op 208 fail src s0))
-         (xr (xa-air-h2l-word-push-val x-op float kf fail src s1))
-         (s3 (xa-air-h2l-word-owner-guard sb-op fail src (cdr xr)))
+         (s1 (if ksb s0 (xa-air-h2l-emit-subtag-guard sb-op 208 fail src s0)))
+         (s3 (xa-air-h2l-word-owner-guard sb-op fail src s1))
          (nr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sb-op (list 'imm-i 3)) s3))
          (capr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sb-op (list 'imm-i 11)) (cdr nr)))
          (endr (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car nr)) (list 'imm-i (if (fx= k 7) 8 k))) (cdr capr)))

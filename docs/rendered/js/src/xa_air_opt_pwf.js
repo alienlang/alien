@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 131 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -34,6 +34,10 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -848,15 +852,24 @@ function xaAirPwfAnyProbeP(blocks, b, nb) {
 
 /**
  * Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
- * ever added on edges, so the walk can stop there).
+ * ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
  */
 function xaAirPwfXfer(insts, i, n, st) {
   if ((i >= n)) {
     return st;
   } else if (al_truthy(xaAirPwfSafeInstP(xaAirVInstAt(insts, i)))) {
-    return xaAirPwfXfer(insts, al_wrap((i + 1n)), n, st);
+    return xaAirPwfXfer(insts, al_wrap((i + 1n)), n, xaAirPwfKill(st, xaAirPwfDst(xaAirVInstAt(insts, i))));
   } else {
     return new Map();
+  }
+}
+
+/** Proofs `st` without any proof of the SSA name `k` (a name being bound anew). */
+function xaAirPwfKill(st, k) {
+  if (((!(k === null)) && st.has(k))) {
+    return mapDel(st, k);
+  } else {
+    return st;
   }
 }
 
@@ -974,12 +987,12 @@ function xaAirPwfEkey(p, arm) {
 }
 
 /**
- * Fresh name `pfx<n>` unused by the function's value table and block index; `fl` is `(n flags valtbl blkidx)`.
+ * Fresh name `pfx<n>` unused by the function's value table and block index; `fl` is `(n flags valtbl blkidx memo)`.
  * Returns `(name . fl)`.
  */
 function xaAirPwfFresh(pfx, fl) {
   const nm = (pfx + al_str(nth(0n, fl)));
-  const fl1 = [al_wrap((nth(0n, fl) + 1n)), nth(1n, fl), nth(2n, fl), nth(3n, fl)];
+  const fl1 = cons(al_wrap((nth(0n, fl) + 1n)), tail(fl));
   if (((!(((nth(2n, fl)).get(nm) ?? null) === null)) || (!(((nth(3n, fl)).get(nm) ?? null) === null)))) {
     return xaAirPwfFresh(pfx, fl1);
   } else {
@@ -987,50 +1000,80 @@ function xaAirPwfFresh(pfx, fl) {
   }
 }
 
-/** Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`. */
-function xaAirPwfJoinParams(b, params, j, es, sts, st, fl) {
+/**
+ * Mode `mode` of a join value at a cycle header (`hdr`), where every proof becomes a flag: `(yes kind)` turns into
+ * `(flag kind)`, so xa-air-pwf-uncarry-fn can always revoke it.
+ */
+function xaAirPwfHdrMode(mode, hdr) {
+  if ((al_truthy(hdr) && pairp(mode) && al_eq(head(mode), sym("yes")))) {
+    return [sym("flag"), nth(1n, mode)];
+  } else {
+    return mode;
+  }
+}
+
+/**
+ * Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
+ * A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+ */
+function xaAirPwfJoinParams(b, params, j, es, sts, st, fl, hdr) {
   if ((params === null)) {
     return cons(st, fl);
   } else {
     const q = head(params);
     const mode = (
       al_equal(al_str(xaAirVParamType(q)), "val")
-        ? xaAirPwfParamMode(es, sts, j, null, true, null)
+        ? xaAirPwfHdrMode(xaAirPwfParamMode(es, sts, j, null, true, null), hdr)
         : null
     );
     if ((mode === null)) {
-      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, st, fl);
+      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, xaAirPwfKill(st, xaAirVParamName(q)), fl, hdr);
     } else if (al_eq(head(mode), sym("yes"))) {
-      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, xaAirVParamName(q), cons(nth(1n, mode), true)), fl);
+      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, xaAirVParamName(q), cons(nth(1n, mode), true)), fl, hdr);
     } else {
       const nf = xaAirPwfNewFlag(b, j, mode, es, sts, fl);
-      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, xaAirVParamName(q), cons(nth(1n, mode), head(nf))), tail(nf));
+      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, xaAirVParamName(q), cons(nth(1n, mode), head(nf))), tail(nf), hdr);
     }
   }
 }
 
-/** New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. */
+/**
+ * New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
+ * memoized by block and join value, so both walks name the flag of one join alike.
+ */
 function xaAirPwfNewFlag(b, j, mode, es, sts, fl) {
-  const nr = xaAirPwfFresh("pwf_", fl);
+  const key = (al_str(b) + (stringp(j) ? (" v" + j) : (" p" + al_str(j))));
+  const old = ((nth(4n, fl)).get(key) ?? null);
+  const nr = ((old === null) ? xaAirPwfFresh("pwf_", fl) : cons(old, fl));
   const fl1 = tail(nr);
   const rec = [head(nr), b, nth(1n, mode), xaAirPwfFlagArgs(es, sts, j, nth(1n, mode), null)];
-  return cons(head(nr), [nth(0n, fl1), cons(rec, nth(1n, fl1)), nth(2n, fl1), nth(3n, fl1)]);
+  return cons(
+    head(nr),
+    [
+      nth(0n, fl1),
+      cons(rec, nth(1n, fl1)),
+      nth(2n, fl1),
+      nth(3n, fl1),
+      mapPut(nth(4n, fl1), key, head(nr))
+    ]
+  );
 }
 
 /**
- * Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges, added to `st`: a
- * value proven or flagged with one kind on some edges gets a fresh flag. Returns `(st . fl)`.
+ * Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges (any proof at a
+ * cycle header `hdr`), added to `st`: a value proven or flagged with one kind on some edges gets a fresh flag.
+ * Returns `(st . fl)`.
  */
-function xaAirPwfJoinVals(b, ks, es, sts, st, fl) {
+function xaAirPwfJoinVals(b, ks, es, sts, st, fl, hdr) {
   if ((ks === null)) {
     return cons(st, fl);
   } else {
-    const mode = xaAirPwfParamMode(es, sts, head(ks), null, true, null);
+    const mode = xaAirPwfHdrMode(xaAirPwfParamMode(es, sts, head(ks), null, true, null), hdr);
     if ((pairp(mode) && al_eq(head(mode), sym("flag")))) {
       const nf = xaAirPwfNewFlag(b, head(ks), mode, es, sts, fl);
-      return xaAirPwfJoinVals(b, tail(ks), es, sts, mapPut(st, head(ks), cons(nth(1n, mode), head(nf))), tail(nf));
+      return xaAirPwfJoinVals(b, tail(ks), es, sts, mapPut(st, head(ks), cons(nth(1n, mode), head(nf))), tail(nf), hdr);
     } else {
-      return xaAirPwfJoinVals(b, tail(ks), es, sts, st, fl);
+      return xaAirPwfJoinVals(b, tail(ks), es, sts, st, fl, hdr);
     }
   }
 }
@@ -1058,14 +1101,95 @@ function xaAirPwfCandAdd(ks, base, acc) {
 /**
  * Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
  * identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
- * parameter with a proof on some edge, gets a flag instead.
+ * parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
+ * data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
+ * a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
+ * a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
  */
-function xaAirPwfJoin(b, params, es, exits, wsite, fl) {
+function xaAirPwfJoin(b, params, es, exits, wsite, fl, hdr) {
   const sts = xaAirPwfEdgeSts(es, exits, wsite, null);
   const st0 = head(sts);
-  const base = xaAirPwfMeetKeys(mapKeys(st0), st0, tail(sts), new Map());
-  const vr = xaAirPwfJoinVals(b, mapKeys(xaAirPwfCandKeys(sts, base, new Map())), es, sts, base, fl);
-  return xaAirPwfJoinParams(b, params, 0n, es, sts, head(vr), tail(vr));
+  const base = (al_truthy(hdr) ? new Map() : xaAirPwfMeetKeys(mapKeys(st0), st0, tail(sts), new Map()));
+  const ks = mapKeys(xaAirPwfCandKeys(sts, base, new Map()));
+  const vr = xaAirPwfJoinVals(b, (al_truthy(hdr) ? xaAirPwfOuterKeys(ks, b, hdr, null) : ks), es, sts, base, fl, hdr);
+  return xaAirPwfJoinParams(b, params, 0n, es, sts, head(vr), tail(vr), hdr);
+}
+
+/**
+ * The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
+ * `acc`.
+ */
+function xaAirPwfOuterKeys(ks, b, dom, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else if (al_truthy((() => {
+    const db = (head(dom).get(head(ks)) ?? null);
+    return ((!(db === null)) ? ((!(db === b)) ? xaAirVDomP(db, b, tail(dom)) : null) : null);
+  })())) {
+    return xaAirPwfOuterKeys(tail(ks), b, dom, cons(head(ks), acc));
+  } else {
+    return xaAirPwfOuterKeys(tail(ks), b, dom, acc);
+  }
+}
+
+/** Map from every SSA name of the blocks `b..nb-1` (block parameters and instruction destinations) to its block. */
+function xaAirPwfDefBlks(blocks, b, nb, m) {
+  if ((b >= nb)) {
+    return m;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    return xaAirPwfDefBlks(blocks, al_wrap((b + 1n)), nb, xaAirPwfDefInsts(xaAirBlkInsts(blk), 0n, b, xaAirPwfDefParams(xaAirBlkParams(blk), b, m)));
+  }
+}
+
+/** Map `m` with each parameter name of `ps` mapped to block `b`. */
+function xaAirPwfDefParams(ps, b, m) {
+  if ((ps === null)) {
+    return m;
+  } else {
+    return xaAirPwfDefParams(tail(ps), b, mapPut(m, xaAirVParamName(head(ps)), b));
+  }
+}
+
+/** Map `m` with the destination of each instruction of `insts` (from index `i`) mapped to block `b`. */
+function xaAirPwfDefInsts(insts, i, b, m) {
+  if ((i >= xaAirVNinsts(insts))) {
+    return m;
+  } else {
+    const d = xaAirPwfDst(xaAirVInstAt(insts, i));
+    return xaAirPwfDefInsts(insts, al_wrap((i + 1n)), b, ((d === null) ? m : mapPut(m, d, b)));
+  }
+}
+
+/** Map from block index to the list of its predecessor blocks, from the in-edge map `preds` over the blocks `ks`. */
+function xaAirPwfPredBlks(ks, preds, m) {
+  if ((ks === null)) {
+    return m;
+  } else {
+    return xaAirPwfPredBlks(tail(ks), preds, mapPut(m, head(ks), xaAirPwfEdgeSrcs((preds.get(head(ks)) ?? null), null)));
+  }
+}
+
+/** Source blocks of the in-edges `es`, consed onto `acc`. */
+function xaAirPwfEdgeSrcs(es, acc) {
+  if ((es === null)) {
+    return acc;
+  } else {
+    return xaAirPwfEdgeSrcs(tail(es), cons(nth(0n, head(es)), acc));
+  }
+}
+
+/** Dominance data of the second walk: `(def-blocks . idom)` over the reverse post-order `rr` (`(rpo . ranks)`). */
+function xaAirPwfDomInfo(rr, blocks, nb, preds) {
+  return cons(
+    xaAirPwfDefBlks(blocks, 0n, nb, new Map()),
+    xaAirVComputeIdomLoop(
+      head(rr),
+      xaAirPwfPredBlks(mapKeys(preds), preds, new Map()),
+      mapPut(new Map(), 0n, 0n),
+      xaAirOptRnMap(head(rr), tail(rr))
+    )
+  );
 }
 
 /**
@@ -1085,9 +1209,20 @@ function xaAirPwfRetreatP(es, rb, rn) {
   }
 }
 
+/** True when some in-edge of `es` comes from a block with no reverse post-order rank (unreachable from the entry). */
+function xaAirPwfUnreachP(es, rn) {
+  if ((es === null)) {
+    return null;
+  } else if ((xaAirOptRnGet(rn, nth(0n, head(es))) === null)) {
+    return true;
+  } else {
+    return xaAirPwfUnreachP(tail(es), rn);
+  }
+}
+
 /**
- * Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and cycle
- * headers (where the ACR preemption pass later inserts its GC-safepoint poll).
+ * Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and blocks
+ * with an unreachable predecessor (cycle headers only in the first walk, see xa-air-pwf-walk).
  */
 function xaAirPwfBarrierP(b, blk, es, irr, rn) {
   return (
@@ -1099,34 +1234,46 @@ function xaAirPwfBarrierP(b, blk, es, irr, rn) {
           : (
             irr.has(b)
               ? true
-              : al_or(
-                xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
-                () => xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn)
-              )
+              : al_or(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"), () => xaAirPwfUnreachP(es, rn))
           )
       )
   );
 }
 
 /**
- * Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits . fl)`, `exits` mapping each walked
- * block to the proofs at the end of its instructions.
+ * True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
+ * live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
+ * whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
  */
-function xaAirPwfWalk(rpo, blocks, preds, irr, rn, wsite, exits, fl) {
+function xaAirPwfCarryOkP(blk) {
+  return al_bool((xaListLen(xaAirBlkParams(blk)) <= 6n));
+}
+
+/**
+ * Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
+ * block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
+ * walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
+ * xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
+ * (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
+ */
+function xaAirPwfWalk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs) {
   if ((rpo === null)) {
-    return cons(exits, fl);
+    return [exits, fl, hdrs];
   } else {
     const b = head(rpo);
     const blk = al_vec_ref(blocks, b);
     const es = (preds.get(b) ?? null);
+    const hard = xaAirPwfBarrierP(b, blk, es, irr, rn);
+    const cyc = ((!al_truthy(hard)) ? xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn) : null);
+    const carry = (al_truthy(cyc) ? xaAirPwfCarryOkP(blk) : null);
     const jr = (
-      al_truthy(xaAirPwfBarrierP(b, blk, es, irr, rn))
+      (al_truthy(hard) || (al_truthy(cyc) && (!(al_truthy(pass2) && al_truthy(carry)))))
         ? cons(new Map(), fl)
-        : xaAirPwfJoin(b, xaAirBlkParams(blk), es, exits, wsite, fl)
+        : xaAirPwfJoin(b, xaAirBlkParams(blk), es, exits, wsite, fl, (al_truthy(cyc) ? pass2 : null))
     );
     const insts = xaAirBlkInsts(blk);
     const st = xaAirPwfXfer(insts, 0n, xaAirVNinsts(insts), head(jr));
-    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr));
+    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr), pass2, (al_truthy(carry) ? mapPut(hdrs, b, true) : hdrs));
   }
 }
 
@@ -1244,8 +1391,12 @@ function xaAirPwfRefArgs(ref, p, arm, blkidx, bflags) {
   }
 }
 
-/** Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. */
-function xaAirPwfRwBlock(blk, p, blkidx, bflags) {
+/**
+ * Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. A cycle
+ * header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
+ * xa-air-pwf-uncarry-fn.
+ */
+function xaAirPwfRwBlock(blk, p, blkidx, bflags, hdrs) {
   const term = xaAirBlkTerm(blk);
   const targs = ((term === null) ? null : xaAirTermArgs(term));
   const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
@@ -1274,8 +1425,17 @@ function xaAirPwfRwBlock(blk, p, blkidx, bflags) {
           ? xaAirMkTerm(xaAirTermOp(term), nargs, xaAirTermSrc(term), xaAirTermAttrs(term))
           : term
       ),
-      xaAirBlkAttrs(blk)
+      (hdrs.has(p) ? xaAirPwfCarryAttrs(recs, xaAirBlkAttrs(blk)) : xaAirBlkAttrs(blk))
     );
+  }
+}
+
+/** Block attributes `attrs` with a `pwfc-<flag>` entry for each flag record of `recs`. */
+function xaAirPwfCarryAttrs(recs, attrs) {
+  if ((recs === null)) {
+    return attrs;
+  } else {
+    return xaAirPwfCarryAttrs(tail(recs), cons(("pwfc-" + nth(0n, head(recs))), attrs));
   }
 }
 
@@ -1289,11 +1449,11 @@ function xaAirPwfFlagParams(recs, acc) {
 }
 
 /** Rewrite the blocks `b..nb-1` (`xa-air-pwf-rw-block`) into a list. */
-function xaAirPwfRwBlocks(blocks, b, nb, blkidx, bflags, acc) {
+function xaAirPwfRwBlocks(blocks, b, nb, blkidx, bflags, hdrs, acc) {
   if ((b >= nb)) {
     return reverse(acc);
   } else {
-    return xaAirPwfRwBlocks(blocks, al_wrap((b + 1n)), nb, blkidx, bflags, cons(xaAirPwfRwBlock(al_vec_ref(blocks, b), b, blkidx, bflags), acc));
+    return xaAirPwfRwBlocks(blocks, al_wrap((b + 1n)), nb, blkidx, bflags, hdrs, cons(xaAirPwfRwBlock(al_vec_ref(blocks, b), b, blkidx, bflags, hdrs), acc));
   }
 }
 
@@ -1414,7 +1574,52 @@ function xaAirPwfAssemble(bv, i, nb, hmap, extra, acc) {
 }
 
 /**
- * Run the pass on a function that has at least one ownership probe: sites, proof walk, decisions, needed flags and
+ * Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
+ * the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
+ * dominance data its header joins need. Returns `(exits fl hdrs)`.
+ */
+function xaAirPwfWalks(rr, blocks, preds, irr, wsite, fl0) {
+  const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map());
+  if ((al_len(nth(2n, w1)) === 0n)) {
+    return w1;
+  } else {
+    const fl1 = nth(1n, w1);
+    return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], xaAirPwfDomInfo(rr, blocks, al_len(blocks), preds), new Map());
+  }
+}
+
+/**
+ * Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
+ * first-walk flag that the second walk did not recreate; a 0 always runs the checks).
+ */
+function xaAirPwfSanitize(recs, names, acc) {
+  if ((recs === null)) {
+    return reverse(acc);
+  } else {
+    const r = head(recs);
+    return xaAirPwfSanitize(tail(recs), names, cons([nth(0n, r), nth(1n, r), nth(2n, r), xaAirPwfSanitizeArgs(nth(3n, r), names, null)], acc));
+  }
+}
+
+/** Edge arguments `args` of one flag record with undefined incoming flags replaced by 0. */
+function xaAirPwfSanitizeArgs(args, names, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else {
+    const o = tail(head(args));
+    return xaAirPwfSanitizeArgs(tail(args), names, cons(
+      (
+        (al_eq(xaAirVOpTag(o), sym("var")) && (!names.has(xaAirVOpArg1(o))))
+          ? cons(head(head(args)), [sym("imm-i"), 0n])
+          : head(args)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
  * the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
  */
 function xaAirPwfRun(fn, blocks, nb) {
@@ -1428,15 +1633,17 @@ function xaAirPwfRun(fn, blocks, nb) {
   const wr = (
     (sites === null)
       ? null
-      : xaAirPwfWalk(head(rr), blocks, preds, tail(cfg), tail(rr), xaAirPwfWsite(sites, new Map()), new Map(), [0n, null, xaAirFnValtbl(fn), blkidx])
+      : xaAirPwfWalks(rr, blocks, preds, tail(cfg), xaAirPwfWsite(sites, new Map()), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()])
   );
-  const decs = ((wr === null) ? null : xaAirPwfDecide(sites, head(wr), null));
+  const decs = ((wr === null) ? null : xaAirPwfDecide(sites, nth(0n, wr), null));
   if ((decs === null)) {
     return fn;
   } else {
-    const fl = tail(wr);
-    const need = xaAirPwfNeed(xaAirPwfDecFlags(decs, null), xaAirPwfFlagMap(nth(1n, fl), new Map()), new Map());
-    const bv = xaAirListToVec(xaAirPwfRwBlocks(blocks, 0n, nb, blkidx, xaAirPwfBflags(nth(1n, fl), need, new Map()), null));
+    const fl = nth(1n, wr);
+    const fm = xaAirPwfFlagMap(nth(1n, fl), new Map());
+    const recs = xaAirPwfSanitize(nth(1n, fl), fm, null);
+    const need = xaAirPwfNeed(xaAirPwfDecFlags(decs, null), xaAirPwfFlagMap(recs, new Map()), new Map());
+    const bv = xaAirListToVec(xaAirPwfRwBlocks(blocks, 0n, nb, blkidx, xaAirPwfBflags(recs, need, new Map()), nth(2n, wr), null));
     const sr = xaAirPwfRwSites(decs, bv, uses, fl, new Map(), null, nb);
     const fn1 = xaAirOptRebuildFn(fn, xaAirPwfAssemble(bv, 0n, nb, nth(1n, sr), nth(2n, sr), null));
     if (al_truthy(xaAirPwfAnyElimP(decs))) {
@@ -1460,15 +1667,716 @@ function xaAirPwfAnyElimP(decs) {
 
 /**
  * Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
- * header). A function without an ownership probe is returned unchanged after one cheap scan.
+ * header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
+ * heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
+ * parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
+ * the copy is kept only when the pass rewrote something.
  */
 function xaAirOptPwfFn(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = (vecp(blocks) ? al_len(blocks) : 0n);
   if (((nb < 4n) || (!(al_truthy(xaAirPwfAnyProbeP(blocks, 0n, nb)))))) {
     return fn;
-  } else {
+  } else if ((!(al_truthy(xaAirPwfEntryLoopP(blocks, 0n, nb, xaAirBlkName(al_vec_ref(blocks, 0n))))))) {
     return xaAirPwfRun(fn, blocks, nb);
+  } else {
+    const fn1 = xaAirOptRebuildFn(
+      fn,
+      xaAirListToVec(
+        xaAirOptLicmEntryPre(
+          xaAirOptLicmVecToList(blocks, al_wrap((nb - 1n)), null),
+          null,
+          xaAirFnBlkidx(fn),
+          xaAirFnValtbl(fn)
+        )
+      )
+    );
+    const b1 = xaAirFnBlocks(fn1);
+    const fn2 = xaAirPwfRun(fn1, b1, al_len(b1));
+    if (al_eq(fn2, fn1)) {
+      return fn;
+    } else {
+      return fn2;
+    }
+  }
+}
+
+/** True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry). */
+function xaAirPwfEntryLoopP(blocks, b, nb, ename) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const term = xaAirBlkTerm(al_vec_ref(blocks, b));
+    return ((!(term === null)) ? xaAirPwfNamesBlkP(xaAirTermArgs(term), ename) : null);
+  })())) {
+    return true;
+  } else {
+    return xaAirPwfEntryLoopP(blocks, al_wrap((b + 1n)), nb, ename);
+  }
+}
+
+/** True when some `blk-ref` operand of `ops` names the block `bname`. */
+function xaAirPwfNamesBlkP(ops, bname) {
+  if ((ops === null)) {
+    return null;
+  } else if ((pairp(head(ops)) &&
+    al_eq(xaAirVOpTag(head(ops)), sym("blk-ref")) &&
+    al_equal(xaAirVOpArg1(head(ops)), bname))) {
+    return true;
+  } else {
+    return xaAirPwfNamesBlkP(tail(ops), bname);
+  }
+}
+
+/**
+ * `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
+ * indices, `dead` is the set of those flag names.
+ */
+function xaAirPwfCarryMap(blocks, b, nb, cm, dead) {
+  if ((b >= nb)) {
+    return cons(cm, dead);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const names = xaAirPwfCarryNames(xaAirBlkAttrs(blk), new Map());
+    if ((al_len(names) === 0n)) {
+      return xaAirPwfCarryMap(blocks, al_wrap((b + 1n)), nb, cm, dead);
+    } else {
+      return xaAirPwfCarryMap(blocks, al_wrap((b + 1n)), nb, mapPut(cm, xaAirBlkName(blk), xaAirPwfCarryIdx(xaAirBlkParams(blk), 0n, names, new Map())), xaAirPwfCarryAdd(mapKeys(names), dead));
+    }
+  }
+}
+
+/** Set `dead` with the names of `ns` added. */
+function xaAirPwfCarryAdd(ns, dead) {
+  if ((ns === null)) {
+    return dead;
+  } else {
+    return xaAirPwfCarryAdd(tail(ns), mapPut(dead, head(ns), true));
+  }
+}
+
+/** Set of the flag names that the `pwfc-` attributes of `attrs` name. */
+function xaAirPwfCarryNames(attrs, acc) {
+  if ((attrs === null)) {
+    return acc;
+  } else if ((stringp(head(attrs)) && al_truthy(stringEqAt(head(attrs), 0n, "pwfc-")))) {
+    return xaAirPwfCarryNames(tail(attrs), mapPut(acc, al_sub(head(attrs), 5n, al_len(head(attrs))), true));
+  } else {
+    return xaAirPwfCarryNames(tail(attrs), acc);
+  }
+}
+
+/** Set of the indices (from `j`) of the parameters of `params` named in `names`. */
+function xaAirPwfCarryIdx(params, j, names, acc) {
+  if ((params === null)) {
+    return acc;
+  } else {
+    return xaAirPwfCarryIdx(tail(params), al_wrap((j + 1n)), names, (names.has(xaAirVParamName(head(params))) ? mapPut(acc, j, true) : acc));
+  }
+}
+
+/** The elements of `xs` (from index `j`) whose indices are not in the set `ix`. */
+function xaAirPwfDropIdx(xs, j, ix, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirPwfDropIdx(tail(xs), al_wrap((j + 1n)), ix, (ix.has(j) ? acc : cons(head(xs), acc)));
+  }
+}
+
+/** Terminator operands `targs` with the flag arguments of every edge into a flagged header (`cm`) dropped. */
+function xaAirPwfUncarryTargs(targs, cm, acc) {
+  if ((targs === null)) {
+    return reverse(acc);
+  } else {
+    const o = head(targs);
+    const ix = ((pairp(o) && al_eq(xaAirVOpTag(o), sym("blk-ref"))) ? (cm.get(xaAirVOpArg1(o)) ?? null) : null);
+    return xaAirPwfUncarryTargs(tail(targs), cm, cons(
+      (
+        (ix === null)
+          ? o
+          : [sym("blk-ref"), xaAirVOpArg1(o), xaAirPwfDropIdx(xaAirVOpArg2(o), 0n, ix, null)]
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
+ * test's definition dropped when it is `c`'s only use, else unchanged (`(insts . jump-p)`).
+ */
+function xaAirPwfUncarryTest(insts, term, uses) {
+  const n = xaAirVNinsts(insts);
+  const last = ((n > 0n) ? xaAirVInstAt(insts, al_wrap((n - 1n))) : null);
+  const targs = ((term === null) ? null : xaAirTermArgs(term));
+  const c = (
+    ((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "br") && (xaListLen(targs) === 3n))
+      ? xaAirPwfVar(head(targs))
+      : null
+  );
+  const largs = ((last === null) ? null : xaAirInstArgs(last));
+  if (((!(c === null)) &&
+    al_equal(xaAirPwfDst(last), c) &&
+    al_equal(xaAirPwfOp(last), "l.eq") &&
+    al_equal((uses.get(c) ?? null), 1n) &&
+    (xaListLen(largs) === 2n) &&
+    al_truthy(xaAirPwfImmP(nth(0n, largs), 0n)) &&
+    al_truthy(xaAirPwfImmP(nth(1n, largs), 0n)))) {
+    return cons(xaAirPwfTake(insts, 0n, al_wrap((n - 1n)), null, null), true);
+  } else {
+    return cons(insts, null);
+  }
+}
+
+/**
+ * The blocks `b..nb-1` of `bv` (flag substitution already applied) without the flag parameters of the headers in
+ * `cm`, without their in-edge flag arguments, and with each site test on a revoked flag folded to a jump to its
+ * check block, as a list.
+ */
+function xaAirPwfUncarryBlocks(bv, b, nb, cm, uses, acc) {
+  if ((b >= nb)) {
+    return reverse(acc);
+  } else {
+    const blk = al_vec_ref(bv, b);
+    const term = xaAirBlkTerm(blk);
+    const ix = (cm.get(xaAirBlkName(blk)) ?? null);
+    const tr = xaAirPwfUncarryTest(xaAirBlkInsts(blk), term, uses);
+    const nterm = ((term === null) ? term : (al_truthy(tail(tr)) ? xaAirMkTerm("jump", [nth(1n, xaAirTermArgs(term))], xaAirTermSrc(term), null) : xaAirMkTerm(
+      xaAirTermOp(term),
+      xaAirPwfUncarryTargs(xaAirTermArgs(term), cm, null),
+      xaAirTermSrc(term),
+      xaAirTermAttrs(term)
+    )));
+    return xaAirPwfUncarryBlocks(bv, al_wrap((b + 1n)), nb, cm, uses, cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        ((ix === null) ? xaAirBlkParams(blk) : xaAirPwfDropIdx(xaAirBlkParams(blk), 0n, ix, null)),
+        head(tr),
+        nterm,
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Substitution map that replaces each flag name of `ns` by the immediate 0. */
+function xaAirPwfZeroSubst(ns, m) {
+  if ((ns === null)) {
+    return m;
+  } else {
+    return xaAirPwfZeroSubst(tail(ns), mapPut(m, head(ns), [sym("imm-i"), 0n]));
+  }
+}
+
+/**
+ * Revoke every loop-carried writable flag of AIR-L function `fn`: the `pwfc-` flag parameters of each cycle header
+ * are removed with their edge arguments, every use becomes 0 and each site test on one jumps to its full checks,
+ * which then run on every iteration. The ACR pass calls this before it puts a preemption poll, a GC safepoint that
+ * may move or retire a container, at every cycle header.
+ */
+function xaAirPwfUncarryFn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = (vecp(blocks) ? al_len(blocks) : 0n);
+  const cd = xaAirPwfCarryMap(blocks, 0n, nb, new Map(), new Map());
+  if ((al_len(head(cd)) === 0n)) {
+    return fn;
+  } else {
+    const bv = xaAirOptApplySubstBlks(blocks, 0n, nb, xaAirPwfZeroSubst(mapKeys(tail(cd)), new Map()), null);
+    const uses = xaAirPwfUses(bv, 0n, nb, new Map());
+    return xaAirOptRebuildFn(fn, xaAirListToVec(xaAirPwfUncarryBlocks(bv, 0n, nb, head(cd), uses, null)));
+  }
+}
+
+/** True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable). */
+function xaAirSbfSiteP(ins) {
+  const args = xaAirInstArgs(ins);
+  return (
+    al_equal(xaAirPwfOp(ins), "call.rt") &&
+    (
+      al_bool((xaListLen(args) === 2n)) &&
+      (
+        al_equal(xaAirVCalleeName(args), "rt_fbip_strbuf_to_str") &&
+        al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))
+      )
+    )
+  );
+}
+
+/** True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site. */
+function xaAirSbfAnyP(blocks, b, nb, i) {
+  if ((b >= nb)) {
+    return null;
+  } else if ((i >= xaAirVNinsts(xaAirBlkInsts(al_vec_ref(blocks, b))))) {
+    return xaAirSbfAnyP(blocks, al_wrap((b + 1n)), nb, 0n);
+  } else if (al_truthy(xaAirSbfSiteP(xaAirVInstAt(xaAirBlkInsts(al_vec_ref(blocks, b)), i)))) {
+    return true;
+  } else {
+    return xaAirSbfAnyP(blocks, b, nb, al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Operands whose value instruction `ins` may return: the operand of a check, a refinement or a copy, both arms of a
+ * select, and the builder of a builder routine (an append or clear returns its builder when it reuses it in place;
+ * `strbuf-new` takes a capacity, not a builder, and always returns a fresh one).
+ */
+function xaAirSbfAliasOps(ins) {
+  const op = xaAirPwfOp(ins);
+  const args = xaAirInstArgs(ins);
+  const rtn = ((al_equal(op, "call.rt") && pairp(tail(args))) ? xaAirVCalleeName(args) : null);
+  if ((al_equal(op, "h.check") || al_equal(op, "h.refine") || al_equal(op, "l.copy"))) {
+    return args;
+  } else if ((al_equal(op, "h.select") || al_equal(op, "l.select"))) {
+    return tail(args);
+  } else if (((!(rtn === null)) && (!(al_equal(rtn, "rt_b_strbuf_new"))) && al_truthy(xaWordStrbufRtP(rtn)))) {
+    return [nth(1n, args)];
+  } else {
+    return null;
+  }
+}
+
+/** True when the SSA name `m` is a variable operand of `ops` (at any depth). */
+function xaAirSbfNamesP(m, ops) {
+  return xaAirSbfInP(m, xaAirSbfVars(ops, null));
+}
+
+/** True when `m` is an element of the list `xs`. */
+function xaAirSbfInP(m, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(head(xs), m)) {
+    return true;
+  } else {
+    return xaAirSbfInP(m, tail(xs));
+  }
+}
+
+/** Key of parameter `j` of block `b` in the incoming-argument map. */
+function xaAirSbfPkey(b, j) {
+  return (al_str(b) + (" " + al_str(j)));
+}
+
+/** Map `m` with use record `u` added to the list of SSA name `n`. */
+function xaAirSbfAdd(m, n, u) {
+  const old = (m.get(n) ?? null);
+  return mapPut(m, n, cons(u, ((old === null) ? null : old)));
+}
+
+/** True when operand worklist `stk` contains a block reference at any depth. */
+function xaAirSbfBlkrefP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else if ((!pairp(head(stk)))) {
+    return xaAirSbfBlkrefP(tail(stk));
+  } else if (al_eq(head(head(stk)), sym("blk-ref"))) {
+    return true;
+  } else {
+    return xaAirSbfBlkrefP(xaAppendFast(head(stk), tail(stk)));
+  }
+}
+
+/** Use records `(b pos kind x)` of every `var` (at any depth) of operand worklist `stk` into map `m`. */
+function xaAirSbfUseStk(stk, b, pos, kind, x, m) {
+  if ((stk === null)) {
+    return m;
+  } else {
+    const o = head(stk);
+    if ((!pairp(o))) {
+      return xaAirSbfUseStk(tail(stk), b, pos, kind, x, m);
+    } else if ((al_eq(head(o), sym("var")) && pairp(tail(o)))) {
+      return xaAirSbfUseStk(tail(stk), b, pos, kind, x, xaAirSbfAdd(m, nth(1n, o), [b, pos, kind, x]));
+    } else {
+      return xaAirSbfUseStk(xaAppendFast(o, tail(stk)), b, pos, kind, x, m);
+    }
+  }
+}
+
+/** Variable names (at any depth) of operand worklist `stk`, consed onto `acc`. */
+function xaAirSbfVars(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const o = head(stk);
+    if ((!pairp(o))) {
+      return xaAirSbfVars(tail(stk), acc);
+    } else if ((al_eq(head(o), sym("var")) && pairp(tail(o)))) {
+      return xaAirSbfVars(tail(stk), cons(nth(1n, o), acc));
+    } else {
+      return xaAirSbfVars(xaAppendFast(o, tail(stk)), acc);
+    }
+  }
+}
+
+/**
+ * Scan state `(defs uses pin)` with the arguments `args` (from index `j`) of an edge into block index `tg`: each
+ * variable gets an 'arg use `(tg . j)` and joins the incoming list of that parameter.
+ */
+function xaAirSbfArgUses(args, j, tg, b, pos, sc) {
+  if ((args === null)) {
+    return sc;
+  } else {
+    const a = head(args);
+    return xaAirSbfArgUses(tail(args), al_wrap((j + 1n)), tg, b, pos, (
+      al_eq(xaAirVOpTag(a), sym("var"))
+        ? [
+          nth(0n, sc),
+          xaAirSbfAdd(nth(1n, sc), xaAirVOpArg1(a), [b, pos, sym("arg"), cons(tg, j)]),
+          xaAirSbfAdd(nth(2n, sc), xaAirSbfPkey(tg, j), xaAirVOpArg1(a))
+        ]
+        : sc
+    ));
+  }
+}
+
+/**
+ * Scan state with the terminator operands `targs` of block `b`: jump and br targets bind arguments, and any other
+ * operand is an opaque use.
+ */
+function xaAirSbfTermUses(targs, b, pos, blkidx, sc) {
+  if ((targs === null)) {
+    return sc;
+  } else {
+    const o = head(targs);
+    const tg = (
+      (pairp(o) && al_eq(xaAirVOpTag(o), sym("blk-ref")))
+        ? (blkidx.get(xaAirVOpArg1(o)) ?? null)
+        : null
+    );
+    return xaAirSbfTermUses(tail(targs), b, pos, blkidx, (
+      (tg === null)
+        ? [nth(0n, sc), xaAirSbfUseStk([o], b, pos, sym("opaque"), null, nth(1n, sc)), nth(2n, sc)]
+        : xaAirSbfArgUses(xaAirVOpArg2(o), 0n, tg, b, pos, sc)
+    ));
+  }
+}
+
+/** Definition records `(b -1 nil j)` of the parameters `ps` (from index `j`) of block `b` into map `m`. */
+function xaAirSbfParamDefs(ps, j, b, m) {
+  if ((ps === null)) {
+    return m;
+  } else {
+    return xaAirSbfParamDefs(tail(ps), al_wrap((j + 1n)), b, mapPut(m, xaAirVParamName(head(ps)), [b, -1n, null, j]));
+  }
+}
+
+/**
+ * Scan state with the instructions `i..n-1` of block `b`: definitions `(b i ins)` and their operand uses ('inst,
+ * or 'opaque for an instruction that names a block).
+ */
+function xaAirSbfScanInsts(insts, i, n, b, sc) {
+  if ((i >= n)) {
+    return sc;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const args = xaAirInstArgs(ins);
+    const d = xaAirPwfDst(ins);
+    return xaAirSbfScanInsts(insts, al_wrap((i + 1n)), n, b, [
+      ((d === null) ? nth(0n, sc) : mapPut(nth(0n, sc), d, [b, i, ins])),
+      xaAirSbfUseStk(args, b, i, (al_truthy(xaAirSbfBlkrefP(args)) ? sym("opaque") : sym("inst")), ins, nth(1n, sc)),
+      nth(2n, sc)
+    ]);
+  }
+}
+
+/** Scan state `(defs uses pin)` of the blocks `b..nb-1`; terminator uses sit at position `ninsts`. */
+function xaAirSbfScan(blocks, b, nb, blkidx, sc) {
+  if ((b >= nb)) {
+    return sc;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const n = xaAirVNinsts(insts);
+    const sc1 = xaAirSbfScanInsts(insts, 0n, n, b, [xaAirSbfParamDefs(xaAirBlkParams(blk), 0n, b, nth(0n, sc)), nth(1n, sc), nth(2n, sc)]);
+    const term = xaAirBlkTerm(blk);
+    return xaAirSbfScan(blocks, al_wrap((b + 1n)), nb, blkidx, ((term === null) ? sc1 : xaAirSbfTermUses(xaAirTermArgs(term), b, n, blkidx, sc1)));
+  }
+}
+
+/**
+ * Names the definition record `d` aliases: the alias operands of its instruction (xa-air-sbf-alias-ops), or every
+ * argument passed to a block parameter.
+ */
+function xaAirSbfDefLinks(d, pin) {
+  if ((d === null)) {
+    return null;
+  } else if ((nth(1n, d) === -1n)) {
+    return (pin.get(xaAirSbfPkey(nth(0n, d), nth(3n, d))) ?? null);
+  } else {
+    return xaAirSbfVars(xaAirSbfAliasOps(nth(2n, d)), null);
+  }
+}
+
+/**
+ * Names the use records `us` of the SSA name `m` alias (the destination of an instruction that may return `m`, the
+ * parameter a block argument binds), consed onto `acc`.
+ */
+function xaAirSbfUseLinks(m, us, blocks, acc) {
+  if ((us === null)) {
+    return acc;
+  } else {
+    const u = head(us);
+    const k = nth(2n, u);
+    const p = (
+      al_eq(k, sym("arg"))
+        ? nth(tail(nth(3n, u)), xaAirBlkParams(al_vec_ref(blocks, head(nth(3n, u)))))
+        : null
+    );
+    const nm = (al_eq(k, sym("arg")) ? ((p === null) ? null : xaAirVParamName(p)) : ((al_eq(k, sym("inst")) && al_truthy(xaAirSbfNamesP(m, xaAirSbfAliasOps(nth(3n, u))))) ? xaAirPwfDst(nth(3n, u)) : null));
+    return xaAirSbfUseLinks(m, tail(us), blocks, ((nm === null) ? acc : cons(nm, acc)));
+  }
+}
+
+/** Class `cls` (name -> t) closed over the worklist `wl` (see xa-air-sbf-def-links and xa-air-sbf-use-links). */
+function xaAirSbfClass(wl, cls, defs, uses, pin, blocks) {
+  if ((wl === null)) {
+    return cls;
+  } else if (cls.has(head(wl))) {
+    return xaAirSbfClass(tail(wl), cls, defs, uses, pin, blocks);
+  } else {
+    const m = head(wl);
+    return xaAirSbfClass(xaAppendFast(
+      xaAirSbfDefLinks((defs.get(m) ?? null), pin),
+      xaAirSbfUseLinks(m, (uses.get(m) ?? null), blocks, tail(wl))
+    ), mapPut(cls, m, true), defs, uses, pin, blocks);
+  }
+}
+
+/**
+ * True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
+ * operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+ */
+function xaAirSbfEscapeP(m, u) {
+  const k = nth(2n, u);
+  if (al_eq(k, sym("arg"))) {
+    return null;
+  } else if ((!(al_eq(k, sym("inst"))))) {
+    return true;
+  } else {
+    const ins = nth(3n, u);
+    const op = xaAirPwfOp(ins);
+    const rtn = (al_equal(op, "call.rt") ? xaAirVCalleeName(xaAirInstArgs(ins)) : null);
+    return al_bool((!(al_truthy(xaAirSbfNamesP(m, xaAirSbfAliasOps(ins))) ||
+      al_equal(op, "h.is") ||
+      al_equal(op, "h.eq") ||
+      al_equal(op, "h.null") ||
+      al_equal(rtn, "rt_b_strbuf_len") ||
+      al_equal(rtn, "rt_b_strbufp") ||
+      al_equal(rtn, "rt_b_strbuf_to_str") ||
+      al_equal(rtn, "rt_fbip_strbuf_to_str"))));
+  }
+}
+
+/** True when some use record of `us` (the uses of class member `m`) escapes. */
+function xaAirSbfAnyEscapeP(m, us) {
+  if ((us === null)) {
+    return null;
+  } else if (al_truthy(xaAirSbfEscapeP(m, head(us)))) {
+    return true;
+  } else {
+    return xaAirSbfAnyEscapeP(m, tail(us));
+  }
+}
+
+/** True when some use record of `us` lies in block `x` after position `pos` (-2: anywhere in the block). */
+function xaAirSbfUseInP(us, x, pos) {
+  if ((us === null)) {
+    return null;
+  } else if (((nth(0n, head(us)) === x) && (nth(1n, head(us)) > pos))) {
+    return true;
+  } else {
+    return xaAirSbfUseInP(tail(us), x, pos);
+  }
+}
+
+/** Block indices of `xs` not in the set `seen`, consed onto `acc`. */
+function xaAirSbfUnseen(xs, seen, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if (seen.has(head(xs))) {
+    return xaAirSbfUnseen(tail(xs), seen, acc);
+  } else {
+    return xaAirSbfUnseen(tail(xs), mapPut(seen, head(xs), true), cons(head(xs), acc));
+  }
+}
+
+/** Set `seen` with the block indices of `xs` added. */
+function xaAirSbfMark(xs, seen) {
+  if ((xs === null)) {
+    return seen;
+  } else {
+    return xaAirSbfMark(tail(xs), mapPut(seen, head(xs), true));
+  }
+}
+
+/**
+ * True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
+ * value's definition block, nil when unknown); `seen` holds the blocks already queued.
+ */
+function xaAirSbfReachP(wl, db, us, succ, seen) {
+  if ((wl === null)) {
+    return null;
+  } else {
+    const x = head(wl);
+    if (((!(db === null)) && (x === db))) {
+      return xaAirSbfReachP(tail(wl), db, us, succ, seen);
+    } else if (al_truthy(xaAirSbfUseInP(us, x, -2n))) {
+      return true;
+    } else {
+      const nx = xaAirSbfUnseen((succ.get(x) ?? null), seen, null);
+      return xaAirSbfReachP(xaAppendFast(nx, tail(wl)), db, us, succ, xaAirSbfMark(nx, seen));
+    }
+  }
+}
+
+/**
+ * True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
+ * that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
+ */
+function xaAirSbfLiveAfterP(m, sb, si, defs, uses, succ) {
+  const d = (defs.get(m) ?? null);
+  const db = ((d === null) ? null : nth(0n, d));
+  const us = (uses.get(m) ?? null);
+  if (((!(db === null)) && (db === sb) && (nth(1n, d) > si))) {
+    return null;
+  } else if (al_truthy(xaAirSbfUseInP(us, sb, si))) {
+    return true;
+  } else {
+    const s0 = (succ.get(sb) ?? null);
+    return xaAirSbfReachP(s0, db, us, succ, xaAirSbfMark(s0, new Map()));
+  }
+}
+
+/** True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`. */
+function xaAirSbfMembersOkP(ms, b, i, defs, uses, succ) {
+  if ((ms === null)) {
+    return true;
+  } else if (al_truthy(xaAirSbfAnyEscapeP(head(ms), (uses.get(head(ms)) ?? null)))) {
+    return null;
+  } else if (al_truthy(xaAirSbfLiveAfterP(head(ms), b, i, defs, uses, succ))) {
+    return null;
+  } else {
+    return xaAirSbfMembersOkP(tail(ms), b, i, defs, uses, succ);
+  }
+}
+
+/**
+ * Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
+ * plus each handler block of `hl` (an exception may reach a handler from anywhere).
+ */
+function xaAirSbfSucc(blocks, b, nb, blkidx, hl, m) {
+  if ((b >= nb)) {
+    return m;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    const r0 = xaAirPwfIrrInsts(insts, 0n, xaAirVNinsts(insts), blkidx, new Map());
+    const r1 = ((term === null) ? r0 : xaAirPwfIrrStk(xaAirTermArgs(term), blkidx, r0));
+    return xaAirSbfSucc(blocks, al_wrap((b + 1n)), nb, blkidx, hl, mapPut(m, b, xaAppendFast(hl, mapKeys(r1))));
+  }
+}
+
+/** Indices of the handler blocks of `b..nb-1`, consed onto `acc`. */
+function xaAirSbfHandlers(blocks, b, nb, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else if (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, b)), "handler"))) {
+    return xaAirSbfHandlers(blocks, al_wrap((b + 1n)), nb, cons(b, acc));
+  } else {
+    return xaAirSbfHandlers(blocks, al_wrap((b + 1n)), nb, acc);
+  }
+}
+
+/**
+ * Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
+ * instruction `i`) that fail xa-air-sbf-members-ok-p.
+ */
+function xaAirSbfDemote(blocks, b, nb, i, sc, succ, dem) {
+  if ((b >= nb)) {
+    return dem;
+  } else if ((i >= xaAirVNinsts(xaAirBlkInsts(al_vec_ref(blocks, b))))) {
+    return xaAirSbfDemote(blocks, al_wrap((b + 1n)), nb, 0n, sc, succ, dem);
+  } else {
+    const ins = xaAirVInstAt(xaAirBlkInsts(al_vec_ref(blocks, b)), i);
+    return xaAirSbfDemote(blocks, b, nb, al_wrap((i + 1n)), sc, succ, (
+      (al_truthy(xaAirSbfSiteP(ins)) &&
+        (!(al_truthy(xaAirSbfMembersOkP(mapKeys(xaAirSbfClass([xaAirVOpArg1(nth(1n, xaAirInstArgs(ins)))], new Map(), nth(0n, sc), nth(1n, sc), nth(2n, sc), blocks)), b, i, nth(0n, sc), nth(1n, sc), succ)))))
+        ? mapPut(dem, xaAirSbfPkey(b, i), true)
+        : dem
+    ));
+  }
+}
+
+/**
+ * The instructions `i..n-1` of block `b` (list `acc` reversed in front) with every demoted site calling the copying
+ * `rt_b_strbuf_to_str`, as a vector.
+ */
+function xaAirSbfRwInsts(insts, i, n, b, dem, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    return xaAirSbfRwInsts(insts, al_wrap((i + 1n)), n, b, dem, cons(
+      (
+        dem.has(xaAirSbfPkey(b, i))
+          ? xaAirMkInst(
+            xaAirInstDsts(ins),
+            xaAirInstOp(ins),
+            cons([sym("imm-sym"), "rt_b_strbuf_to_str"], tail(xaAirInstArgs(ins))),
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          )
+          : ins
+      ),
+      acc
+    ));
+  }
+}
+
+/** The blocks `b..nb-1` with their demoted sites rewritten (xa-air-sbf-rw-insts), as a list. */
+function xaAirSbfRwBlocks(blocks, b, nb, dem, acc) {
+  if ((b >= nb)) {
+    return reverse(acc);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    return xaAirSbfRwBlocks(blocks, al_wrap((b + 1n)), nb, dem, cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        xaAirSbfRwInsts(insts, 0n, xaAirVNinsts(insts), b, dem, null),
+        xaAirBlkTerm(blk),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Check every freeze site of AIR-H function `fn` (see the section header): a site that fails calls the copying
+ * `rt_b_strbuf_to_str` instead. A function without a site is returned unchanged after one scan.
+ */
+function xaAirSbfFn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = (vecp(blocks) ? al_len(blocks) : 0n);
+  if ((!(al_truthy(xaAirSbfAnyP(blocks, 0n, nb, 0n))))) {
+    return fn;
+  } else {
+    const blkidx = xaAirFnBlkidx(fn);
+    const sc = xaAirSbfScan(blocks, 0n, nb, blkidx, [new Map(), new Map(), new Map()]);
+    const succ = xaAirSbfSucc(blocks, 0n, nb, blkidx, xaAirSbfHandlers(blocks, 0n, nb, null), new Map());
+    const dem = xaAirSbfDemote(blocks, 0n, nb, 0n, sc, succ, new Map());
+    if ((al_len(dem) === 0n)) {
+      return fn;
+    } else {
+      return xaAirOptRebuildFn(fn, xaAirListToVec(xaAirSbfRwBlocks(blocks, 0n, nb, dem, null)));
+    }
   }
 }
 
