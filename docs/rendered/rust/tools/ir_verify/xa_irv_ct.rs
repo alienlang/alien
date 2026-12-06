@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -327,15 +327,49 @@ pub fn xcb_load(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, signe
     let base = xcb_reg(st, b);
     let so = xct_so(base);
     if ((!so.is_none()) && (ix < 0)) {
-        let off = al_wrap((so + disp));
-        (c1, (if ((off & 7) == 0) { xcb_narrow(xcb_slot(st, off), w, signed_p) } else { xct_top() }))
+        (c1, xcb_stack_load(st, al_wrap((so + disp)), w, signed_p))
     } else if (!so.is_none()) {
         (c1, xct_top())
     } else {
-        let orel = xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix));
+        let orel = xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w);
         let (s, fx) = xct_rg_read_loop(c1, xct_base_ids(base), orel, None, true);
         let v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base));
         (c1, (if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) { xct_with_nn(v) } else { v }))
+    }
+}
+
+/// The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
+pub fn xcb_span(off: i64, w: i64) -> Vec<Val> {
+    xcb_span_loop(al_wrap((off - (off & 7))), al_wrap((off + w)), None)
+}
+
+/// Aligned slot offsets from a below end (accumulated in reverse, returned in order).
+pub fn xcb_span_loop(a: i64, end: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (a >= end) {
+        reverse(acc)
+    } else {
+        xcb_span_loop(al_wrap((a + 8)), end, cons(a, acc))
+    }
+}
+
+/// Value of a w-byte stack load at frame offset off: an aligned load within one slot narrows that slot; any other
+/// access joins the taint of every overlapped slot (caller-frame slots read as top).
+pub fn xcb_stack_load(st: Val, off: i64, w: i64, signed_p: bool) -> Val {
+    let sp = xcb_span(off, w);
+    if (((off & 7) == 0) && (w <= 8)) {
+        xcb_narrow(xcb_slot(st, off), w, signed_p)
+    } else {
+        let s = xav_list_any_p(
+            (|a: i64| -> bool {
+                (!(xct_s(xcb_slot(st, a))).is_none())
+            }),
+            sp
+        );
+        if (w == 8) {
+            xct_mk(s, 0, 0, None, None, xct_unk_rs(), None)
+        } else {
+            xcb_narrow(xct_mk(s, 0, 0, None, None, None, None), w, signed_p)
+        }
     }
 }
 
@@ -376,13 +410,10 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
     let so = xct_so(base);
     if ((!so.is_none()) && (ix < 0)) {
         let off = al_wrap((so + disp));
-        if (off >= 0) {
+        if (al_wrap((off + w)) > 0) {
             (xct_viol(c1, concat(xcb_where(c, idx), ": store into the caller frame (unmodeled, fail closed)")), st)
-        } else if ((w == 8) && ((off & 7) == 0)) {
-            (c1, xcb_set_slot(st, off, v))
         } else {
-            let a = al_wrap((off - (off & 7)));
-            (c1, xcb_set_slot(st, a, xct_join(xcb_slot(st, a), xct_with_rs(xct_with_s(v, xct_s(v)), None, None))))
+            (c1, xcb_stack_store(st, off, w, v))
         }
     } else if (!so.is_none()) {
         (xct_viol(c1, concat(xcb_where(c, idx), ": indexed stack store (unmodeled, fail closed)")), st)
@@ -390,10 +421,31 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
         (xct_rg_write_loop(
             c1,
             xct_base_ids(base),
-            xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)),
+            xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w),
             xct_store_taint(c1, v),
             (if (w == 8) { xct_fx(v) } else { None })
         ), st)
+    }
+}
+
+/// Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
+/// wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
+pub fn xcb_stack_store(st: Val, off: i64, w: i64, v: Val) -> Val {
+    let d = xct_mk(xct_s(v), 0, 0, None, None, xct_rs(v), None);
+    if ((w == 8) && ((off & 7) == 0)) {
+        xcb_set_slot(st, off, v)
+    } else {
+        xav_list_fold(
+            (|acc, a: i64| {
+                if ((a >= off) && (al_wrap((a + 8)) <= al_wrap((off + w)))) {
+                    xcb_set_slot(acc, a, d)
+                } else {
+                    xcb_set_slot(acc, a, xct_join(xcb_slot(acc, a), d))
+                }
+            }),
+            st,
+            xcb_span(off, w)
+        )
     }
 }
 
@@ -562,7 +614,11 @@ pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             xct_const(0)
         } else {
             xct_zext(xct_xor(xcb_reg(st, nth(1, ins)), xcb_reg(st, nth(2, ins))), 32)
-        }), (if (!(nth(1, ins) == nth(2, ins))) { xct_s(xcb_reg(st, nth(2, ins))) } else { None }), None), 0, None)
+        }), if (!(nth(1, ins) == nth(2, ins))) {
+            al_or(xct_s(xcb_reg(st, nth(1, ins))), || xct_s(xcb_reg(st, nth(2, ins))))
+        } else {
+            None
+        }, None), 0, None)
     } else if (op == 14) {
         (c, xcb_set_vn(st, nth(1, ins), xct_addsub(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)), None), xcb_fresh(idx)), 0, None)
     } else if (op == 148) {
@@ -609,12 +665,32 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (c, xcb_set(st, 2, xct_mk(xct_s(xcb_reg(st, 0)), 0, 0, None, true, None, None)), 0, None)
     } else if (op == 77) {
         (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), xct_s(xcb_reg(st, nth(2, ins))), None), 0, None)
-    } else if ((op == 69) || (op == 78) || (op == 139)) {
+    } else if (op == 69) {
         let a = xcb_reg(st, nth(2, ins));
         (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, true, true, None, None)), xct_s(a), None), 0, None)
+    } else if ((op == 78) || (op == 139)) {
+        let a = xcb_reg(st, nth(2, ins));
+        let old = xcb_reg(st, nth(1, ins));
+        let r = if (xct_ko(a) == 0) {
+            xct_join(old, xct_mk(xct_s(a), 65408, 0, true, true, None, None))
+        } else {
+            xct_mk(xct_s(a), 65408, 0, true, true, None, None)
+        };
+        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_with_s(r, al_or(xct_s(r), || xct_s(a)))), xct_s(a), None), 0, None)
     } else {
-        let a = xcb_reg(st, nth(1, ins));
-        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, true, None, None)), xct_s(a), None), 0, None)
+        xcb_step_rot(c, st, ins, idx)
+    }
+}
+
+/// ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+pub fn xcb_step_rot(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    let op = nth(0, ins);
+    let a = xcb_reg(st, nth(1, ins));
+    let st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, true, None, None));
+    if ((op == 138) || ((nth(2, ins) & 31) == 0)) {
+        (c, st1, 0, None)
+    } else {
+        (c, xcb_set_flags(st1, al_or(al_at(xcb_flags(st), 0), || xct_s(a)), None), 0, None)
     }
 }
 
@@ -637,18 +713,8 @@ pub fn xcb_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
     } else if (op == 120) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, true)
-    } else if ((op == 81) ||
-        (op == 95) ||
-        (op == 97) ||
-        (op == 114) ||
-        (op == 106) ||
-        (op == 121) ||
-        (op == 127) ||
-        (op == 111) ||
-        (op == 126) ||
-        (op == 134) ||
-        (op == 171)) {
-        xcb_ld(c, st, idx, al_wrap((16 + nth(1, ins))), nth(2, ins), -1, nth(3, ins), 8, None)
+    } else if al_truthy(&(xcb_xmm_load_w(op))) {
+        xcb_ld_x(c, st, ins, idx)
     } else if (op == 3) {
         xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), 8, xcb_reg(st, nth(3, ins)))
     } else if (op == 39) {
@@ -665,16 +731,50 @@ pub fn xcb_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 4, xcb_reg(st, nth(3, ins)))
     } else if (op == 45) {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 8, xcb_reg(st, nth(3, ins)))
-    } else if ((op == 96) ||
-        (op == 98) ||
-        (op == 115) ||
-        (op == 151) ||
-        (op == 107) ||
-        (op == 122) ||
-        (op == 128)) {
-        xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), 8, xcb_reg(st, al_wrap((16 + nth(3, ins)))))
+    } else if al_truthy(&(xcb_xmm_store_w(op))) {
+        xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), xcb_xmm_store_w(op), xcb_reg(st, al_wrap((16 + nth(3, ins)))))
     } else {
         xcb_step_stack(c, st, ins, idx)
+    }
+}
+
+/// Byte width of an XMM/YMM load opcode, or nil when op is not one.
+pub fn xcb_xmm_load_w(op: i64) -> Val {
+    if ((op == 81) || (op == 97) || (op == 134) || (op == 171)) {
+        16
+    } else if ((op == 106) || (op == 121) || (op == 127)) {
+        32
+    } else if ((op == 114) || (op == 126)) {
+        4
+    } else if ((op == 95) || (op == 111)) {
+        8
+    } else {
+        None
+    }
+}
+
+/// Byte width of an XMM/YMM store opcode, or nil when op is not one.
+pub fn xcb_xmm_store_w(op: i64) -> Val {
+    if (op == 96) {
+        8
+    } else if (op == 115) {
+        4
+    } else if ((op == 98) || (op == 151)) {
+        16
+    } else if ((op == 107) || (op == 122) || (op == 128)) {
+        32
+    } else {
+        None
+    }
+}
+
+/// XMM/YMM load (dst xmm, base, disp) with its true width; vcvtps2pd from memory is a floating-point sink.
+pub fn xcb_ld_x(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    let (c2, st2, ctl, tgt) = xcb_ld(c, st, idx, al_wrap((16 + nth(1, ins))), nth(2, ins), -1, nth(3, ins), xcb_xmm_load_w(nth(0, ins)), None);
+    if ((nth(0, ins) == 134) && al_truthy(&(xct_s(xcb_reg(st2, al_wrap((16 + nth(1, ins)))))))) {
+        (xct_viol(c2, concat(xcb_where(c, idx), ": secret operand to floating-point MIR opcode 134")), st2, ctl, tgt)
+    } else {
+        (c2, st2, ctl, tgt)
     }
 }
 
@@ -702,11 +802,11 @@ pub fn xcb_step_stack(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (c, xcb_set_slot(xcb_set_sp(st, al_wrap((sp - 8))), al_wrap((sp - 8)), xct_const(nth(1, ins))), 0, None)
     } else if (op == 19) {
         let v = xcb_slot(st, sp);
-        (c, if (nth(1, ins) == 4) {
-            xcb_set_sp(st, al_wrap((sp + 8)))
+        if (nth(1, ins) == 4) {
+            (xct_viol(c, concat(xcb_where(c, idx), ": pop rsp (unmodeled, fail closed)")), st, 3, None)
         } else {
-            xcb_set(xcb_set_sp(st, al_wrap((sp + 8))), nth(1, ins), v)
-        }, 0, None)
+            (c, xcb_set(xcb_set_sp(st, al_wrap((sp + 8))), nth(1, ins), v), 0, None)
+        }
     } else {
         (xct_viol(c, concat(xcb_where(c, idx), ": unmodeled MIR opcode ", op.to_string(), " (fail closed)")), st, 3, None)
     }
@@ -718,7 +818,12 @@ pub fn xcb_step_global(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     if (op == 70) {
         (c, xcb_set_vn(st, nth(1, ins), al_map_get_or(c.get("gs"), nth(2, ins), xct_pub()), xcb_fresh(idx)), 0, None)
     } else if (op == 71) {
-        (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xcb_reg(st, nth(2, ins))))), st, 0, None)
+        let c1 = if al_truthy(&(xct_s(xcb_reg(st, nth(2, ins))))) {
+            xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
+        } else {
+            c
+        };
+        (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), xcb_reg(st, nth(2, ins))))), st, 0, None)
     } else if (op == 150) {
         (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), st, 0, None)
     } else if (op == 15) {
@@ -743,15 +848,18 @@ pub fn xcb_step_simd(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let fl = xcb_simd_float_p(op);
     let three = xcb_simd_three_p(op);
     let d = al_wrap((16 + nth(1, ins)));
-    let avs = (if (op == 79) { vec![xcb_reg(st, nth(2, ins))] } else { (if ((op == 80) || (op == 84) || (op == 132) || (op == 93)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if (op == 92) { vec![xcb_reg(st, nth(2, ins))] } else { (if ((op == 94) ||
-        (op == 152) ||
+    let avs = (if (op == 79) { vec![xcb_reg(st, nth(2, ins))] } else { (if ((op == 80) || (op == 84) || (op == 132) || (op == 93)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if (op == 92) { vec![xcb_reg(st, d), xcb_reg(st, nth(2, ins))] } else { (if (op == 94) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, d)] } else { (if ((op == 152) ||
         (op == 164) ||
         (op == 165) ||
         (op == 166) ||
         (op == 167) ||
         (op == 173) ||
         (op == 112) ||
-        (op == 133)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if al_truthy(&(three)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] } else { (if (op == 158) { vec![d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] } else { vec![xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))] }) }) }) }) }) });
+        (op == 133)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if al_truthy(&(xcb_fma_p(op))) { vec![
+        xcb_reg(st, d),
+        xcb_reg(st, al_wrap((16 + nth(2, ins)))),
+        xcb_reg(st, al_wrap((16 + nth(3, ins))))
+    ] } else { (if al_truthy(&(three)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] } else { (if (op == 158) { vec![d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] } else { vec![xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))] }) }) }) }) }) }) }) });
     let avs2 = xav_list_fold(
         (|acc: Vec<Val>, v| -> Vec<Val> {
             if numberp(v) {
@@ -775,7 +883,9 @@ pub fn xcb_step_simd(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let dst = (if ((op == 80) || (op == 84) || (op == 132) || (op == 93)) { nth(1, ins) } else { d });
     if (op == 91) {
         (c1, xcb_set_flags(st, xct_s(r), None), 0, None)
-    } else if ((op == 79) || (op == 80) || (op == 94) || (op == 152) || (op == 164)) {
+    } else if (op == 94) {
+        (c1, xcb_set(st, dst, xct_join(head(avs2), nth(1, avs2))), 0, None)
+    } else if ((op == 79) || (op == 80) || (op == 152) || (op == 164)) {
         (c1, xcb_set(st, dst, head(avs2)), 0, None)
     } else {
         (c1, xcb_set(st, dst, r), 0, None)
@@ -817,6 +927,16 @@ pub fn xcb_simd_float_p(op: i64) -> bool {
             175,
             176
         ]
+    )
+}
+
+/// Fused multiply-add forms, which also read their destination.
+pub fn xcb_fma_p(op: i64) -> bool {
+    xav_list_any_p(
+        (|x: i64| -> bool {
+            (x == op)
+        }),
+        vec![110, 125, 161, 162, 175, 176]
     )
 }
 
@@ -935,7 +1055,7 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
     let cregs = xcb_rebase(al_at(st, 0), al_wrap((0 - entry_off)), None);
     let cst = vec![
         map_put(cregs, 4, xct_mk(None, 0, 0, None, None, None, 0)),
-        vec![true, None],
+        vec![true, None, None],
         HashMap::new(),
         HashMap::new()
     ];
@@ -944,12 +1064,8 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
         (c2, None)
     } else {
         let back = xcb_rebase(al_at(ex, 0), entry_off, (if al_truthy(&(tail_p)) { None } else { xcb_sp(st) }));
-        let regs = if al_truthy(&(tail_p)) {
-            back
-        } else {
-            map_put(map_put(back, 4, xcb_reg(st, 4)), 5, xcb_reg(st, 5))
-        };
-        (c2, vec![regs, vec![true, None], al_at(st, 2), HashMap::new()])
+        let regs = (if al_truthy(&(tail_p)) { back } else { map_put(back, 4, xcb_reg(st, 4)) });
+        (c2, vec![regs, vec![true, None, None], al_at(st, 2), HashMap::new()])
     }
 }
 
@@ -1489,7 +1605,7 @@ pub fn xcb_entry_state(avs: Vec<Val>) -> Val {
     let regs2 = xcb_bind_arg_regs(regs, argr, avs);
     vec![
         map_put(regs2, 4, xct_mk(None, 0, 0, None, None, None, 0)),
-        vec![None, None],
+        vec![None, None, None],
         HashMap::new(),
         HashMap::new()
     ]
@@ -1556,6 +1672,8 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
     };
     if lbl.is_none() {
         (None, (if rerr.is_none() { concat("MIR function not found: ", want) } else { rerr }), None)
+    } else if ((!by_air.is_none()) && (!(xav_list_len(labels) == xav_list_len(lnames)))) {
+        (None, concat("AIR-L/MIR function count mismatch (", xav_list_len(lnames).to_string(), " vs ", xav_list_len(labels).to_string(), "): cannot map ", want, " to its MIR label"), None)
     } else if al_truthy(&(xav_list_any_p(
         (|i| -> bool {
             (i >= 6)
@@ -1663,6 +1781,8 @@ pub fn xcb_check_form(form: Val, spec: String, tag: String, level: String, decla
         (None, vec![serr])
     } else if okd.is_none() {
         (None, vec![derr])
+    } else if al_truthy(&(xcb_level_missing(level, lmod, mir))) {
+        (None, vec![concat("CT-CHECK FAIL [", tag, "] ", spec, " ", xcb_level_missing(level, lmod, mir))])
     } else {
         let (oka, msga, va, namea) = if ((!(level == "b")) && (!lmod.is_none())) {
     xct_check_air(lmod, fname, idxs, ovr, declass)
@@ -1691,6 +1811,19 @@ pub fn xcb_check_form(form: Val, spec: String, tag: String, level: String, decla
                 }
             )
         ))
+    }
+}
+
+/// Fail-closed level guard: the error text when a requested level has no input in the dump (zero levels would run), else nil.
+pub fn xcb_level_missing(level: String, lmod: Val, mir: Val) -> Val {
+    if ((level == "a") && lmod.is_none()) {
+        "error: --ct-level a requested but the dump has no AIR-L module"
+    } else if ((level == "b") && mir.is_none()) {
+        "error: --ct-level b requested but the dump has no MIR"
+    } else if (lmod.is_none() && mir.is_none()) {
+        "error: the dump has neither AIR-L nor MIR, so no CT level can run"
+    } else {
+        None
     }
 }
 

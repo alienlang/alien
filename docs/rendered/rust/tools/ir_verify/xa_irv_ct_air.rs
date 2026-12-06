@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -609,6 +609,19 @@ pub fn xct_objrel(base: Val, disp: Val, idx_p: bool, idx_nn: bool) -> Val {
     }
 }
 
+/// Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
+/// strings and i64 vectors, 24 for strbufs) to the lower bound (lb), so it touches both header and content.
+pub fn xct_orel_w(objrel: Val, w: i64) -> Val {
+    if (!numberp(objrel)) {
+        objrel
+    } else if (((objrel < 16) && (al_wrap((objrel + w)) > 16)) ||
+        ((objrel < 24) && (al_wrap((objrel + w)) > 24))) {
+        vec![objrel]
+    } else {
+        objrel
+    }
+}
+
 /// True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 pub fn xct_meta_load_p(c: XaiCfgMap, base: Val, objrel: Val) -> bool {
     if numberp(objrel) {
@@ -862,7 +875,7 @@ pub fn xct_rt_apply(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wh
     } else if (kind == "meta0") {
         (xct_need_pub(c, xct_arg(args, 0), concat("pointer passed to ", name), where_), xct_mk(None, 65534, 0, true, true, None, None), true)
     } else if (kind == "mulhi") {
-        (c, xct_fixnum_av(al_or(xct_s(xct_arg(args, 0)), || xct_s(xct_arg(args, 1)))), true)
+        (xct_need_fixnum(xct_need_fixnum(c, xct_arg(args, 0), name, where_), xct_arg(args, 1), name, where_), xct_fixnum_av(al_or(xct_s(xct_arg(args, 0)), || xct_s(xct_arg(args, 1)))), true)
     } else {
         let (c2, r) = xct_rt_write(c, kind, name, args, site, where_);
         (c2, r, true)
@@ -1313,27 +1326,80 @@ pub fn xct_loaded(ty: String, s: Val, fx: Val) -> Val {
     }
 }
 
+/// Operand forms of a memory op as (base idx scale disp val) following xa_irv_air.aln: l.load* / l.store* are
+/// ((type T) base off [val]) with off an immediate or a dynamic SSA offset, l.loadx is ((type T) base idx scale
+/// [disp]), l.storex is ((type T) base idx scale [disp] val) and l.store.wb is ([(type val)] base off val).
+pub fn xct_mem_shape(op: String, args: Vec<Val>) -> Vec<Val> {
+    let typed = (pairp(head(args)) && (xav_air_id(head(head(args))) == "type"));
+    let rem = (if ((op == "l.store.wb") && (!al_truthy(&(typed)))) { args } else { tail(args) });
+    let n = xav_list_len(rem);
+    if (op == "l.loadx") {
+        vec![nth(0, rem), nth(1, rem), nth(2, rem), nth(3, rem), None]
+    } else if (op == "l.storex") {
+        vec![
+            nth(0, rem),
+            nth(1, rem),
+            nth(2, rem),
+            (if (n > 4) { nth(3, rem) } else { None }),
+            nth(al_wrap((n - 1)), rem)
+        ]
+    } else {
+        vec![nth(0, rem), None, None, nth(1, rem), nth(2, rem)]
+    }
+}
+
+/// Displacement of a memory operand: 0 when absent, the immediate, or nil for a dynamic offset (unknown position).
+pub fn xct_disp_of(x: Val) -> Val {
+    if x.is_none() {
+        0
+    } else if al_truthy(&(xct_imm(x))) {
+        xct_imm(x)
+    } else {
+        None
+    }
+}
+
+/// Abstract value of a memory op's dynamic offset/displacement operand (public constant when absent or immediate).
+pub fn xct_disp_av(c: XaiCfgMap, x: Val) -> Val {
+    if (x.is_none() || al_truthy(&(xct_imm(x)))) {
+        xct_const(0)
+    } else {
+        xct_opnd(c, x)
+    }
+}
+
+/// Address sink checks shared by loads and stores: secret base, index or dynamic offset leak the address.
+pub fn xct_addr_check(c: XaiCfgMap, op: String, base: Val, idx: Val, dav: Val) -> XaiCfgMap {
+    let c1 = if al_truthy(&(xct_s(base))) {
+        xct_viol(c, concat(xct_where(c), ": secret base address in ", op))
+    } else {
+        c
+    };
+    let c2 = if al_truthy(&(xct_s(idx))) {
+        xct_viol(c1, concat(xct_where(c), ": secret index in ", op, " (secret table lookup)"))
+    } else {
+        c1
+    };
+    if al_truthy(&(xct_s(dav))) {
+        xct_viol(c2, concat(xct_where(c), ": secret address offset in ", op, " (secret table lookup)"))
+    } else {
+        c2
+    }
+}
+
 /// Transfer and sink checks for l.load / l.loadx and their ordered variants.
 pub fn xct_eval_load(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) -> Val {
+    let sh = xct_mem_shape(op, args);
     let indexed = (op == "l.loadx");
     let ty = xct_type_of(nth(0, args));
-    let base = xct_opnd(c, nth(1, args));
-    let idx = (if al_truthy(&(indexed)) { xct_opnd(c, nth(2, args)) } else { xct_const(0) });
-    let disp = (if al_truthy(&(indexed)) { xct_imm(nth(4, args)) } else { xct_imm(nth(2, args)) });
-    if (!(al_truthy(&(xct_all_p(vec![base, idx]))))) {
+    let base = xct_opnd(c, nth(0, sh));
+    let idx = (if al_truthy(&(indexed)) { xct_opnd(c, nth(1, sh)) } else { xct_const(0) });
+    let dav = xct_disp_av(c, nth(3, sh));
+    if (!(al_truthy(&(xct_all_p(vec![base, idx, dav]))))) {
         c
     } else {
-        let c1 = if al_truthy(&(xct_s(base))) {
-            xct_viol(c, concat(xct_where(c), ": secret base address in ", op))
-        } else {
-            c
-        };
-        let c2 = if al_truthy(&(xct_s(idx))) {
-            xct_viol(c1, concat(xct_where(c), ": secret index in ", op, " (secret table lookup)"))
-        } else {
-            c1
-        };
-        let orel = xct_objrel(base, (if disp.is_none() { 0 } else { disp }), indexed, xct_idx_nn_p(c, nth(2, args), idx));
+        let c2 = xct_addr_check(c, op, base, idx, dav);
+        let orel = xct_orel_w(xct_objrel(base, xct_disp_of(nth(3, sh)), indexed, xct_idx_nn_p(c, nth(1, sh), idx)), (al_wrap((xct_ty_width(ty) + 7)) >> 3));
         let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(base), orel, None, true);
         let v = xct_loaded(ty, s, fx);
         xct_def_dsts(c2, dsts, if ((!al_truthy(&(indexed))) && al_truthy(&(xct_meta_load_p(c2, base, orel)))) {
@@ -1354,28 +1420,21 @@ pub fn xct_idx_nn_p(c: XaiCfgMap, x: Val, idx: Val) -> bool {
 
 /// Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
 pub fn xct_eval_store(c: XaiCfgMap, op: String, args: Vec<Val>) -> Val {
+    let sh = xct_mem_shape(op, args);
     let indexed = (op == "l.storex");
-    let wb = (op == "l.store.wb");
-    let ty = (if al_truthy(&(wb)) { "val" } else { xct_type_of(nth(0, args)) });
-    let base = xct_opnd(c, nth((if al_truthy(&(wb)) { 0 } else { 1 }), args));
-    let idx = (if al_truthy(&(indexed)) { xct_opnd(c, nth(2, args)) } else { xct_const(0) });
-    let disp = (if al_truthy(&(indexed)) { xct_imm(nth(4, args)) } else { (if al_truthy(&(wb)) { xct_imm(nth(1, args)) } else { xct_imm(nth(2, args)) }) });
-    let val = xct_opnd(c, (if al_truthy(&(indexed)) { nth(5, args) } else { (if al_truthy(&(wb)) { nth(al_wrap((xav_list_len(args) - 1)), args) } else { nth(3, args) }) }));
-    if (!(al_truthy(&(xct_all_p(vec![base, idx, val]))))) {
+    let ty = (if (op == "l.store.wb") { "val" } else { xct_type_of(nth(0, args)) });
+    let base = xct_opnd(c, nth(0, sh));
+    let idx = (if al_truthy(&(indexed)) { xct_opnd(c, nth(1, sh)) } else { xct_const(0) });
+    let dav = xct_disp_av(c, nth(3, sh));
+    let val = (if (nth(4, sh)).is_none() { None } else { xct_opnd(c, nth(4, sh)) });
+    if (nth(4, sh)).is_none() {
+        xct_viol(c, concat(xct_where(c), ": malformed ", op, " (no stored value)"))
+    } else if (!(al_truthy(&(xct_all_p(vec![base, idx, dav, val]))))) {
         c
     } else {
-        let c1 = if al_truthy(&(xct_s(base))) {
-            xct_viol(c, concat(xct_where(c), ": secret base address in ", op))
-        } else {
-            c
-        };
-        let c2 = if al_truthy(&(xct_s(idx))) {
-            xct_viol(c1, concat(xct_where(c), ": secret index in ", op, " (secret table store)"))
-        } else {
-            c1
-        };
+        let c2 = xct_addr_check(c, op, base, idx, dav);
         let fx = (if (ty == "i64") { xct_fx(val) } else { None });
-        xct_rg_write_loop(c2, xct_base_ids(base), xct_objrel(base, (if disp.is_none() { 0 } else { disp }), indexed, (if al_truthy(&(indexed)) { xct_idx_nn_p(c, nth(2, args), idx) } else { None })), xct_store_taint(c2, val), fx)
+        xct_rg_write_loop(c2, xct_base_ids(base), xct_orel_w(xct_objrel(base, xct_disp_of(nth(3, sh)), indexed, (if al_truthy(&(indexed)) { xct_idx_nn_p(c, nth(1, sh), idx) } else { None })), (al_wrap((xct_ty_width(ty) + 7)) >> 3)), xct_store_taint(c2, val), fx)
     }
 }
 
@@ -1421,7 +1480,7 @@ pub fn xct_eval_shift(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
     }
 }
 
-/// Binary arithmetic/logic transfer (add, sub, mul, and, or, xor and the divisions, which are sinks on secrets).
+/// Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 pub fn xct_eval_binop(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> Val {
     let a = xct_opnd(c, nth(0, args));
     let b = xct_opnd(c, nth(1, args));
@@ -1439,6 +1498,8 @@ pub fn xct_eval_binop(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
         xct_def(c, dst, xct_or(a, b))
     } else if (op == "l.xor") {
         xct_def(c, dst, xct_xor(a, b))
+    } else if ((op == "l.rotr32") && (xct_imm(nth(1, args))).is_none() && al_truthy(&(xct_s(b)))) {
+        xct_def(xct_viol(c, concat(xct_where(c), ": secret variable shift count in ", op)), dst, xct_data(vec![a, b]))
     } else if ((op == "l.sdiv") || (op == "l.udiv") || (op == "l.srem") || (op == "l.urem")) {
         xct_def(if (al_truthy(&(xct_s(a))) || al_truthy(&(xct_s(b)))) {
             xct_viol(c, concat(xct_where(c), ": secret operand to variable-latency ", op))
@@ -1531,7 +1592,22 @@ pub fn xct_eval_alloc(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
         } else {
             c
         };
-        xct_def(xct_rg_put(c1, site, None, None, None, "obj"), dst, xct_with_po(xct_mk(None, 7, 0, None, None, map_put(HashMap::new(), site, true), None), 0))
+        if (op == "l.alloc.fill") {
+            xct_eval_alloc_fill(c1, dst, site, args)
+        } else {
+            xct_def(xct_rg_put(c1, site, None, None, None, "obj"), dst, xct_with_po(xct_mk(None, 7, 0, None, None, map_put(HashMap::new(), site, true), None), 0))
+        }
+    }
+}
+
+/// l.alloc.fill N HDR v: the header word carries HDR's taint and every content word holds v.
+pub fn xct_eval_alloc_fill(c: XaiCfgMap, dst: String, site: String, args: Vec<Val>) -> XaiCfgMap {
+    let hdr = xct_opnd(c, nth(1, args));
+    let v = xct_opnd(c, nth(2, args));
+    if (!(al_truthy(&(xct_all_p(vec![hdr, v]))))) {
+        c
+    } else {
+        xct_def(xct_rg_put(c, site, xct_s(hdr), xct_store_taint(c, v), None, "obj"), dst, xct_with_po(xct_mk(None, 7, 0, None, None, map_put(HashMap::new(), site, true), None), 0))
     }
 }
 
@@ -2285,7 +2361,7 @@ pub fn xct_call_fn(c: XaiCfgMap, name: String, avs0: Vec<Val>) -> Val {
     } else {
         let (c1, pf) = xct_get_parsed(map_put(map_put(c, "nctx", map_put(c.get("nctx"), name, al_wrap((n + 1)))), "inprog", map_put(c.get("inprog"), key, true)), name);
         if stringp(pf) {
-            (xct_viol(map_put(c1, "check", true), concat("[A] unparsable AIR-L function ", pf)), xct_top())
+            (map_put(xct_viol(map_put(c1, "check", true), concat("[A] unparsable AIR-L function ", pf)), "check", c1.get("check")), xct_top())
         } else {
             let (c2, r) = xct_run_fn(c1, pf, avs);
             let old = c2.get("memo").get(key);

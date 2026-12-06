@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -520,6 +520,17 @@ def xct_objrel(base, disp, idx_p: bool, idx_nn: bool):
     else:
         return xct_po_add(p, disp)
 
+# Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
+# strings and i64 vectors, 24 for strbufs) to the lower bound (lb), so it touches both header and content.
+def xct_orel_w(objrel, w: int):
+    if (not numberp(objrel)):
+        return objrel
+    elif (((objrel < 16) and (al_wrap((objrel + w)) > 16)) or
+        ((objrel < 24) and (al_wrap((objrel + w)) > 24))):
+        return [objrel]
+    else:
+        return objrel
+
 # True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 def xct_meta_load_p(c: XaiCfgMap, base, objrel) -> bool:
     return (
@@ -738,7 +749,7 @@ def xct_rt_apply(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str
     elif al_equal(kind, "meta0"):
         return (xct_need_pub(c, xct_arg(args, 0), ("pointer passed to " + name), where), xct_mk(None, 65534, 0, True, True, None, None), True)
     elif al_equal(kind, "mulhi"):
-        return (c, xct_fixnum_av(al_or(xct_s(xct_arg(args, 0)), lambda: xct_s(xct_arg(args, 1)))), True)
+        return (xct_need_fixnum(xct_need_fixnum(c, xct_arg(args, 0), name, where), xct_arg(args, 1), name, where), xct_fixnum_av(al_or(xct_s(xct_arg(args, 0)), lambda: xct_s(xct_arg(args, 1)))), True)
     else:
         c2, r = xct_rt_write(c, kind, name, args, site, where)
         return (c2, r, True)
@@ -1076,27 +1087,72 @@ def xct_loaded(ty: str, s, fx):
     else:
         return xct_mk(s, 0, 0, None, fx, None, None)
 
+# Operand forms of a memory op as (base idx scale disp val) following xa_irv_air.aln: l.load* / l.store* are
+# ((type T) base off [val]) with off an immediate or a dynamic SSA offset, l.loadx is ((type T) base idx scale
+# [disp]), l.storex is ((type T) base idx scale [disp] val) and l.store.wb is ([(type val)] base off val).
+def xct_mem_shape(op: str, args: list[Any]) -> list[Any]:
+    typed = (pairp(head(args)) and al_equal(xav_air_id(head(head(args))), "type"))
+    rem = (args if (al_equal(op, "l.store.wb") and (not al_truthy(typed))) else tail(args))
+    n = xav_list_len(rem)
+    if al_equal(op, "l.loadx"):
+        return [nth(0, rem), nth(1, rem), nth(2, rem), nth(3, rem), None]
+    elif al_equal(op, "l.storex"):
+        return [
+            nth(0, rem),
+            nth(1, rem),
+            nth(2, rem),
+            (nth(3, rem) if (n > 4) else None),
+            nth(al_wrap((n - 1)), rem)
+        ]
+    else:
+        return [nth(0, rem), None, None, nth(1, rem), nth(2, rem)]
+
+# Displacement of a memory operand: 0 when absent, the immediate, or nil for a dynamic offset (unknown position).
+def xct_disp_of(x):
+    if (x is None):
+        return 0
+    elif al_truthy(xct_imm(x)):
+        return xct_imm(x)
+    else:
+        return None
+
+# Abstract value of a memory op's dynamic offset/displacement operand (public constant when absent or immediate).
+def xct_disp_av(c: XaiCfgMap, x):
+    if ((x is None) or al_truthy(xct_imm(x))):
+        return xct_const(0)
+    else:
+        return xct_opnd(c, x)
+
+# Address sink checks shared by loads and stores: secret base, index or dynamic offset leak the address.
+def xct_addr_check(c: XaiCfgMap, op: str, base, idx, dav) -> XaiCfgMap:
+    c1 = (
+        xct_viol(c, (xct_where(c) + ": secret base address in " + op))
+        if al_truthy(xct_s(base))
+        else c
+    )
+    c2 = (
+        xct_viol(c1, (xct_where(c) + ": secret index in " + op + " (secret table lookup)"))
+        if al_truthy(xct_s(idx))
+        else c1
+    )
+    if al_truthy(xct_s(dav)):
+        return xct_viol(c2, (xct_where(c) + ": secret address offset in " + op + " (secret table lookup)"))
+    else:
+        return c2
+
 # Transfer and sink checks for l.load / l.loadx and their ordered variants.
 def xct_eval_load(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
+    sh = xct_mem_shape(op, args)
     indexed = al_equal(op, "l.loadx")
     ty = xct_type_of(nth(0, args))
-    base = xct_opnd(c, nth(1, args))
-    idx = (xct_opnd(c, nth(2, args)) if al_truthy(indexed) else xct_const(0))
-    disp = (xct_imm(nth(4, args)) if al_truthy(indexed) else xct_imm(nth(2, args)))
-    if (not al_truthy(xct_all_p([base, idx]))):
+    base = xct_opnd(c, nth(0, sh))
+    idx = (xct_opnd(c, nth(1, sh)) if al_truthy(indexed) else xct_const(0))
+    dav = xct_disp_av(c, nth(3, sh))
+    if (not al_truthy(xct_all_p([base, idx, dav]))):
         return c
     else:
-        c1 = (
-            xct_viol(c, (xct_where(c) + ": secret base address in " + op))
-            if al_truthy(xct_s(base))
-            else c
-        )
-        c2 = (
-            xct_viol(c1, (xct_where(c) + ": secret index in " + op + " (secret table lookup)"))
-            if al_truthy(xct_s(idx))
-            else c1
-        )
-        orel = xct_objrel(base, (0 if (disp is None) else disp), indexed, xct_idx_nn_p(c, nth(2, args), idx))
+        c2 = xct_addr_check(c, op, base, idx, dav)
+        orel = xct_orel_w(xct_objrel(base, xct_disp_of(nth(3, sh)), indexed, xct_idx_nn_p(c, nth(1, sh), idx)), (al_wrap((xct_ty_width(ty) + 7)) >> 3))
         s, fx = xct_rg_read_loop(c2, xct_base_ids(base), orel, None, True)
         v = xct_loaded(ty, s, fx)
         return xct_def_dsts(c2, dsts, (
@@ -1114,28 +1170,21 @@ def xct_idx_nn_p(c: XaiCfgMap, x, idx) -> bool:
 
 # Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
 def xct_eval_store(c: XaiCfgMap, op: str, args: list[Any]):
+    sh = xct_mem_shape(op, args)
     indexed = al_equal(op, "l.storex")
-    wb = al_equal(op, "l.store.wb")
-    ty = ("val" if al_truthy(wb) else xct_type_of(nth(0, args)))
-    base = xct_opnd(c, nth((0 if al_truthy(wb) else 1), args))
-    idx = (xct_opnd(c, nth(2, args)) if al_truthy(indexed) else xct_const(0))
-    disp = (xct_imm(nth(4, args)) if al_truthy(indexed) else (xct_imm(nth(1, args)) if al_truthy(wb) else xct_imm(nth(2, args))))
-    val = xct_opnd(c, (nth(5, args) if al_truthy(indexed) else (nth(al_wrap((xav_list_len(args) - 1)), args) if al_truthy(wb) else nth(3, args))))
-    if (not al_truthy(xct_all_p([base, idx, val]))):
+    ty = ("val" if al_equal(op, "l.store.wb") else xct_type_of(nth(0, args)))
+    base = xct_opnd(c, nth(0, sh))
+    idx = (xct_opnd(c, nth(1, sh)) if al_truthy(indexed) else xct_const(0))
+    dav = xct_disp_av(c, nth(3, sh))
+    val = (None if (nth(4, sh) is None) else xct_opnd(c, nth(4, sh)))
+    if (nth(4, sh) is None):
+        return xct_viol(c, (xct_where(c) + ": malformed " + op + " (no stored value)"))
+    elif (not al_truthy(xct_all_p([base, idx, dav, val]))):
         return c
     else:
-        c1 = (
-            xct_viol(c, (xct_where(c) + ": secret base address in " + op))
-            if al_truthy(xct_s(base))
-            else c
-        )
-        c2 = (
-            xct_viol(c1, (xct_where(c) + ": secret index in " + op + " (secret table store)"))
-            if al_truthy(xct_s(idx))
-            else c1
-        )
+        c2 = xct_addr_check(c, op, base, idx, dav)
         fx = (xct_fx(val) if al_equal(ty, "i64") else None)
-        return xct_rg_write_loop(c2, xct_base_ids(base), xct_objrel(base, (0 if (disp is None) else disp), indexed, (xct_idx_nn_p(c, nth(2, args), idx) if al_truthy(indexed) else None)), xct_store_taint(c2, val), fx)
+        return xct_rg_write_loop(c2, xct_base_ids(base), xct_orel_w(xct_objrel(base, xct_disp_of(nth(3, sh)), indexed, (xct_idx_nn_p(c, nth(1, sh), idx) if al_truthy(indexed) else None)), (al_wrap((xct_ty_width(ty) + 7)) >> 3)), xct_store_taint(c2, val), fx)
 
 # Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
 # secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
@@ -1176,7 +1225,7 @@ def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         c1 = (c if (orig is None) else xct_loc_alias(c, dst, orig))
         return xct_def(c1, dst, xct_shr_k(a, k, al_equal(op, "l.sar")))
 
-# Binary arithmetic/logic transfer (add, sub, mul, and, or, xor and the divisions, which are sinks on secrets).
+# Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     a = xct_opnd(c, nth(0, args))
     b = xct_opnd(c, nth(1, args))
@@ -1194,6 +1243,8 @@ def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         return xct_def(c, dst, xct_or(a, b))
     elif al_equal(op, "l.xor"):
         return xct_def(c, dst, xct_xor(a, b))
+    elif (al_equal(op, "l.rotr32") and (xct_imm(nth(1, args)) is None) and al_truthy(xct_s(b))):
+        return xct_def(xct_viol(c, (xct_where(c) + ": secret variable shift count in " + op)), dst, xct_data([a, b]))
     elif (al_equal(op, "l.sdiv") or
         al_equal(op, "l.udiv") or
         al_equal(op, "l.srem") or
@@ -1277,7 +1328,19 @@ def xct_eval_alloc(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
             if al_truthy(xct_s(sz))
             else c
         )
-        return xct_def(xct_rg_put(c1, site, None, None, None, "obj"), dst, xct_with_po(xct_mk(None, 7, 0, None, None, map_put({}, site, True), None), 0))
+        if al_equal(op, "l.alloc.fill"):
+            return xct_eval_alloc_fill(c1, dst, site, args)
+        else:
+            return xct_def(xct_rg_put(c1, site, None, None, None, "obj"), dst, xct_with_po(xct_mk(None, 7, 0, None, None, map_put({}, site, True), None), 0))
+
+# l.alloc.fill N HDR v: the header word carries HDR's taint and every content word holds v.
+def xct_eval_alloc_fill(c: XaiCfgMap, dst: str, site: str, args: list[Any]) -> XaiCfgMap:
+    hdr = xct_opnd(c, nth(1, args))
+    v = xct_opnd(c, nth(2, args))
+    if (not al_truthy(xct_all_p([hdr, v]))):
+        return c
+    else:
+        return xct_def(xct_rg_put(c, site, xct_s(hdr), xct_store_taint(c, v), None, "obj"), dst, xct_with_po(xct_mk(None, 7, 0, None, None, map_put({}, site, True), None), 0))
 
 # Floating-point and conversion ops: data flow on public operands, a sink on secret ones (variable latency).
 def xct_eval_float(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
@@ -1871,7 +1934,7 @@ def xct_call_fn(c: XaiCfgMap, name: str, avs0: list[Any]):
     else:
         c1, pf = xct_get_parsed(map_put(map_put(c, "nctx", map_put(c.get("nctx"), name, al_wrap((n + 1)))), "inprog", map_put(c.get("inprog"), key, True)), name)
         if stringp(pf):
-            return (xct_viol(map_put(c1, "check", True), ("[A] unparsable AIR-L function " + pf)), xct_top())
+            return (map_put(xct_viol(map_put(c1, "check", True), ("[A] unparsable AIR-L function " + pf)), "check", c1.get("check")), xct_top())
         else:
             c2, r = xct_run_fn(c1, pf, avs)
             old = c2.get("memo").get(key)

@@ -146,6 +146,10 @@
           "secret branch condition")
     (list "mulhi-unproven" "(air-module m (func f ((k val) (a val)) -> (val) (block entry ((k val) (a val)) (= (r val) (call.rt (sym rt_b_fxmulhi) a k)) (ret r))))"
           "secret value of unproven type passed to rt_b_fxmulhi")
+    (list "secret-rotr32-count" "(air-module m (func f ((k i64) (x i64)) -> (i64) (block entry ((k i64) (x i64)) (= (r i64) (l.rotr32 x k)) (ret r))))"
+          "secret variable shift count in l.rotr32")
+    (list "public-rotr32-count" "(air-module m (func f ((k i64) (x i64)) -> (i64) (block entry ((k i64) (x i64)) (= (r i64) (l.rotr32 k x)) (ret r))))"
+          nil)
     (list "air-select" "(air-module m (func f ((k i64) (a i64) (b i64)) -> (i64) (block entry ((k i64) (a i64) (b i64)) (= (c b1) (l.ne k (i 0))) (= (r i64) (l.select c a b)) (ret r))))"
           nil)))
 
@@ -261,6 +265,27 @@
               (cli-chk (not (fx= (cdr r4) 0)) "bad --ct-level is rejected"))))
     (cons f 4)))
 
+;; Fail-closed level checks: a requested level absent from the dump, or a dump with no level, exits 1: (pair fails count).
+(def- check-levels ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((pa (cat dir "/lv_air.airdump"))
+         (pm (cat dir "/lv_mir.airdump"))
+         (pe (cat dir "/lv_empty.airdump"))
+         (_a (write-file pa "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (ret k))))\n"))
+         (_m (write-file pm (mir-dump "(21)")))
+         (_e (write-file pe "(xa-air-mir-dump \"air\" nil nil nil)\n"))
+         (r1 (run-verify ivf (list "--air-file" pa "--ct-level" "b" "--ct-check" "f:0")))
+         (r2 (run-verify ivf (list "--air-file" pm "--ct-level" "a" "--ct-check" "xfn_t:0")))
+         (r3 (run-verify ivf (list "--air-file" pe "--ct-check" "f:0")))
+         (r4 (run-verify ivf (list "--air-file" pa "--ct-level" "a" "--ct-check" "f:0")))
+         (r5 (run-verify ivf (list "--air-file" pm "--ct-level" "b" "--ct-check" "xfn_t:0")))
+         (f (->> nil
+              (cli-chk (and (fx= (cdr r1) 1) (s/contains (car r1) "no MIR")) "--ct-level b on an AIR-only dump fails closed")
+              (cli-chk (and (fx= (cdr r2) 1) (s/contains (car r2) "no AIR-L")) "--ct-level a on a MIR-only dump fails closed")
+              (cli-chk (and (fx= (cdr r3) 1) (s/contains (car r3) "neither AIR-L nor MIR")) "empty dump fails closed")
+              (cli-chk (and (fx= (cdr r4) 0) (s/contains (car r4) "levelA=pass")) "--ct-level a on an AIR-only dump passes")
+              (cli-chk (and (fx= (cdr r5) 0) (s/contains (car r5) "levelB=pass")) "--ct-level b on a MIR-only dump passes"))))
+    (cons f 5)))
+
 ;; Add label to fails unless ok.
 (def- cli-chk (ok (label str) (fails (list str))) -> (list str)
   (if ok fails (cons label fails)))
@@ -273,9 +298,10 @@
              (b (check-neg ivf comp dir))
              (m (check-synth ivf dir (mir-cases) "xfn_t:0" t nil 0))
              (l (check-synth ivf dir (air-cases) "f:0" nil nil 0))
-             (u (check-cli ivf)))
-        (cons (append (car a) (append (car b) (append (car m) (append (car l) (car u)))))
-              (fx+ (cdr a) (fx+ (cdr b) (fx+ (cdr m) (fx+ (cdr l) (cdr u))))))))))
+             (u (check-cli ivf))
+             (v (check-levels ivf dir)))
+        (cons (append (car a) (append (car b) (append (car m) (append (car l) (append (car u) (car v))))))
+              (fx+ (cdr a) (fx+ (cdr b) (fx+ (cdr m) (fx+ (cdr l) (fx+ (cdr u) (cdr v)))))))))))
 
 ;; Entry point: preflight the verifier and compiler, then run all groups from the repository root.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
