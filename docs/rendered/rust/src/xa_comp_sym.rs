@@ -113,11 +113,15 @@ pub fn xa_sym_wd_ctor_p(c: Val) -> Val {
 /// trailing per-slot literal metadata are copied verbatim, so no name slot can be mistaken for a type.
 pub fn xa_sym_wd_cont_node_p(tp: Val) -> Val {
     if pairp(tp) {
-        if al_truthy(&(xa_proper_list_p(tp))) {
-            if (xa_list_len(tp) >= 3) {
-                if ((head(tp) == "g") || (head(tp) == "m")) {
-                    if stringp(nth(1, tp)) {
-                        (if al_truthy(&(xa_sym_wd_ctor_p(nth(1, tp)))) { pairp(nth(2, tp)) } else { None })
+        if ((head(tp) == "g") || (head(tp) == "m")) {
+            if pairp(tail(tp)) {
+                if pairp(tail(tail(tp))) {
+                    if al_truthy(&(xa_proper_list_p(tp))) {
+                        if stringp(nth(1, tp)) {
+                            (if al_truthy(&(xa_sym_wd_ctor_p(nth(1, tp)))) { pairp(nth(2, tp)) } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -138,8 +142,8 @@ pub fn xa_sym_wd_cont_node_p(tp: Val) -> Val {
 /// Tests whether a type term is a nullable `("?" T ...)` node, whose inner type is a covariant position.
 pub fn xa_sym_wd_opt_node_p(tp: Val) -> Val {
     if pairp(tp) {
-        if al_truthy(&(xa_proper_list_p(tp))) {
-            ((xa_list_len(tp) >= 2) && (head(tp) == "?"))
+        if (head(tp) == "?") {
+            (if pairp(tail(tp)) { xa_proper_list_p(tp) } else { None })
         } else {
             None
         }
@@ -151,8 +155,12 @@ pub fn xa_sym_wd_opt_node_p(tp: Val) -> Val {
 /// Tests whether a type term is a multi-value `("values" (T ...) ...)` node, whose slots are covariant.
 pub fn xa_sym_wd_values_node_p(tp: Val) -> Val {
     if pairp(tp) {
-        if al_truthy(&(xa_proper_list_p(tp))) {
-            ((xa_list_len(tp) >= 2) && ((head(tp) == "values") && pairp(nth(1, tp))))
+        if (head(tp) == "values") {
+            if pairp(tail(tp)) {
+                (if al_truthy(&(xa_proper_list_p(tp))) { pairp(nth(1, tp)) } else { None })
+            } else {
+                None
+            }
         } else {
             None
         }

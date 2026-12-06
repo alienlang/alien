@@ -3442,33 +3442,38 @@ function xaAirOptLSbposMapInterLoop(ks, other, acc) {
   }
 }
 
-/** Computes the key intersection of two boolean fact maps, iterating over the smaller map. */
+/** True when every key of the boolean fact map `m1` is in `m2`: one native unsorted merge, no sorted `map-keys`. */
+function xaAirOptLSbposSubP(m1, m2) {
+  return (al_eq(m1, m2) || al_bool((al_len(mapMerge(m2, m1)) === al_len(m2))));
+}
+
+/**
+ * Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
+ * the result as is; otherwise the smaller map's keys are scanned.
+ */
 function xaAirOptLSbposMapInter(m1, m2) {
   const n1 = al_len(m1);
   const n2 = al_len(m2);
-  if (((n1 === 0n) || (n2 === 0n))) {
+  if (al_eq(m1, m2)) {
+    return m1;
+  } else if (((n1 === 0n) || (n2 === 0n))) {
     return new Map();
   } else if ((n1 <= n2)) {
-    return xaAirOptLSbposMapInterLoop(mapKeys(m1), m2, new Map());
+    if (al_truthy(xaAirOptLSbposSubP(m1, m2))) {
+      return m1;
+    } else {
+      return xaAirOptLSbposMapInterLoop(mapKeys(m1), m2, new Map());
+    }
+  } else if (al_truthy(xaAirOptLSbposSubP(m2, m1))) {
+    return m2;
   } else {
     return xaAirOptLSbposMapInterLoop(mapKeys(m2), m1, new Map());
   }
 }
 
-/** True when every key in `ks` is present in `other`. */
-function xaAirOptLSbposKeysInP(ks, other) {
-  if ((ks === null)) {
-    return true;
-  } else if ((!other.has(head(ks)))) {
-    return null;
-  } else {
-    return xaAirOptLSbposKeysInP(tail(ks), other);
-  }
-}
-
 /** True when two boolean fact maps contain the exact same key set. */
 function xaAirOptLSbposMapEqP(m1, m2) {
-  return ((al_len(m1) === al_len(m2)) ? xaAirOptLSbposKeysInP(mapKeys(m1), m2) : null);
+  return ((al_len(m1) === al_len(m2)) ? xaAirOptLSbposSubP(m1, m2) : null);
 }
 
 /** Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values. */
@@ -3478,7 +3483,7 @@ function xaAirOptLSbposBot() {
 
 /** Lattice meet of two dataflow states (`'top` is the identity element). */
 function xaAirOptLSbposMeet(s1, s2) {
-  if (al_eq(s1, sym("top"))) {
+  if ((al_eq(s1, sym("top")) || al_eq(s1, s2))) {
     return s2;
   } else if (al_eq(s2, sym("top"))) {
     return s1;

@@ -602,7 +602,8 @@ function xaXaoRunBaseWaves(forms, baseMset, startId, passNum, allowPre, left) {
         authcounts,
         preMset,
         null,
-        xaUmacMresTable(forms, ready, preMset)
+        xaUmacMresTable(forms, ready, preMset),
+        xaUmacTblFastP(helpers)
       );
       const macFns = head(crMacs);
       const forms2 = (al_truthy(hasauth) ? xaModUpdatePrivmeta(forms, tail(crMacs), null) : forms);

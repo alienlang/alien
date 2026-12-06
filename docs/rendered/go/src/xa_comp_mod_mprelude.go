@@ -799,6 +799,7 @@ func xaXaoRunBaseWaves(forms any, baseMset any, startId any, passNum any, allowP
 				preMset,
 				nil,
 				xaUmacMresTable(forms, ready, preMset),
+				xaUmacTblFastP(helpers),
 			)
 			macFns := alHead(crMacs)
 			forms2 := func() any { if alTruthy(hasauth) { return xaModUpdatePrivmeta(forms, alTail(crMacs), nil) }; return forms }()

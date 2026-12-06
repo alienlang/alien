@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1992,46 +1992,24 @@ def xa_air_v_set_del_dsts(dsts, m):
     else:
         return xa_air_v_set_del_dsts(tail(dsts), xa_air_v_set_del(xa_air_v_dst_name(head(dsts)), m))
 
-# Merges keys from the first map into an accumulator map during verifier set union.
-def xa_air_v_set_union_loop(keys, m1, acc):
-    if (keys is None):
-        return acc
-    else:
-        k = head(keys)
-        h = xa_sb_get(k, m1)
-        if (h is None):
-            return xa_air_v_set_union_loop(tail(keys), m1, acc)
-        else:
-            return xa_air_v_set_union_loop(tail(keys), m1, xa_sb_put(k, tail(h), acc))
-
-# Inserts only keys absent from the accumulator map so first-map values win on union.
-def xa_air_v_set_union_missing_loop(keys, m2, acc):
-    if (keys is None):
-        return acc
-    else:
-        k = head(keys)
-        if al_truthy(xa_sb_has_p(k, acc)):
-            return xa_air_v_set_union_missing_loop(tail(keys), m2, acc)
-        else:
-            h = xa_sb_get(k, m2)
-            if (h is None):
-                return xa_air_v_set_union_missing_loop(tail(keys), m2, acc)
-            else:
-                return xa_air_v_set_union_missing_loop(tail(keys), m2, xa_sb_put(k, tail(h), acc))
-
-# Computes the union of two map-backed verifier sets, scanning the smaller map for speed.
+# Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
+# (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
 def xa_air_v_set_union(m1, m2, ordered_keys):
     if ((m1 is None) or al_num_eq(al_len(m1), 0)):
         if (m2 is None):
             return {}
         else:
             return m2
-    elif ((m2 is None) or al_num_eq(al_len(m2), 0)):
+    elif ((m2 is None) or al_num_eq(al_len(m2), 0) or al_eq(m1, m2)):
         return m1
-    elif (al_len(m1) <= al_len(m2)):
-        return xa_air_v_set_union_loop(map_keys(m1), m1, m2)
+    elif ((al_len(m1) >= al_len(m2)) and al_truthy(xa_air_v_set_keys_sub_p(m2, m1))):
+        return m1
     else:
-        return xa_air_v_set_union_missing_loop(map_keys(m2), m2, m1)
+        return map_merge(m2, m1)
+
+# True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+def xa_air_v_set_keys_sub_p(m1, m2):
+    return (al_eq(m1, m2) or al_bool(al_num_eq(al_len(map_merge(m2, m1)), al_len(m2))))
 
 # Retains keys present in both maps while keeping values from the first map.
 def xa_air_v_set_inter_loop(keys, m1, m2, acc):
@@ -2045,27 +2023,20 @@ def xa_air_v_set_inter_loop(keys, m1, m2, acc):
         else:
             return xa_air_v_set_inter_loop(tail(keys), m1, m2, acc)
 
-# Computes the intersection of two map-backed verifier sets by scanning the smaller map.
+# Computes the intersection of two map-backed verifier sets (values from the first map): `m1` itself when its keys
+# all lie in `m2`, else a scan of the smaller map's keys.
 def xa_air_v_set_inter(m1, m2, ordered_keys):
     if ((m1 is None) or al_num_eq(al_len(m1), 0)):
         return {}
     elif ((m2 is None) or al_num_eq(al_len(m2), 0)):
         return {}
     elif (al_len(m1) <= al_len(m2)):
-        return xa_air_v_set_inter_loop(map_keys(m1), m1, m2, {})
+        if al_truthy(xa_air_v_set_keys_sub_p(m1, m2)):
+            return m1
+        else:
+            return xa_air_v_set_inter_loop(map_keys(m1), m1, m2, {})
     else:
         return xa_air_v_set_inter_loop(map_keys(m2), m1, m2, {})
-
-# Checks whether every key present in the first map also exists in the second.
-def xa_air_v_set_subset_loop(keys, m1, m2):
-    if (keys is None):
-        return True
-    else:
-        k = head(keys)
-        if (al_truthy(xa_sb_has_p(k, m1)) and (not al_truthy(xa_sb_has_p(k, m2)))):
-            return None
-        else:
-            return xa_air_v_set_subset_loop(tail(keys), m1, m2)
 
 # Tests set equality between two map-backed sets via cardinality and key containment.
 def xa_air_v_set_eq_p(m1, m2, ordered_keys):
@@ -2076,7 +2047,7 @@ def xa_air_v_set_eq_p(m1, m2, ordered_keys):
     elif al_num_eq(n1, 0):
         return True
     else:
-        return xa_air_v_set_subset_loop(map_keys(m1), m1, m2)
+        return xa_air_v_set_keys_sub_p(m1, m2)
 
 # True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
 # `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
