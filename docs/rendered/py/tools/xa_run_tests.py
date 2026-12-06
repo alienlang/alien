@@ -2354,7 +2354,15 @@ def xrt_fmt_check_files(repo_root):
         "bench/peg/peg_alien.aln",
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
-        "bench/scicomp/bench_scicomp.aln"
+        "bench/scicomp/bench_scicomp.aln",
+        "bench/raytrace/run.aln",
+        "bench/raytrace/raytrace_alien.aln",
+        "bench/vision/vision_alien.aln",
+        "bench/vision/run.aln",
+        "bench/pathfind/driver.aln",
+        "bench/pathfind/run.aln",
+        "bench/cas/run.aln",
+        "bench/cas/bench_cas.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2551,7 +2559,20 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_scicomp_test.aln",
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
-        "tests/exp_scicomp_regress_test.aln"
+        "tests/exp_scicomp_regress_test.aln",
+        "tests/exp_raytrace_test.aln",
+        "tests/exp_raytrace_hostile_test.aln",
+        "tests/exp_raytrace_regress_test.aln",
+        "tests/exp_vision_test.aln",
+        "tests/exp_vision_regress_test.aln",
+        "tests/exp_vision_hostile_test.aln",
+        "tests/exp_vision_oracle_test.aln",
+        "tests/exp_pathfind_test.aln",
+        "tests/exp_pathfind_hostile_test.aln",
+        "tests/exp_cas_test.aln",
+        "tests/exp_cas_hostile_test.aln",
+        "tests/exp_cas_oracle_test.aln",
+        "tests/exp_cas_regress_test.aln"
     ]
     return append(
         src_fs,
@@ -2687,6 +2708,7 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["audio"]), env_s, wd, None),
         xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), env_s, wd, None),
+        xrt_cmd_job("exp-cp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cp"]), env_s, wd, None),
         xrt_cmd_job("exp-timeseries-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["timeseries"]), env_s, wd, None),
         xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["search"]), env_s, wd, None),
         xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geo"]), env_s, wd, None),
@@ -2702,7 +2724,11 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-ropecrdt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ropecrdt"]), env_s, wd, None),
         xrt_cmd_job("exp-http2-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["http2"]), env_s, wd, None),
         xrt_cmd_job("exp-peg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["peg"]), env_s, wd, None),
-        xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), env_s, wd, None)
+        xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), env_s, wd, None),
+        xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), env_s, wd, None),
+        xrt_cmd_job("exp-vision-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["vision"]), env_s, wd, None),
+        xrt_cmd_job("exp-pathfind-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), env_s, wd, None),
+        xrt_cmd_job("exp-cas-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cas"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
@@ -2736,7 +2762,8 @@ def xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, ir
         xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], env_s, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [fmt_files, env_s, wd]),
-        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), env_s, wd, None)
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), env_s, wd, None),
+        xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), env_s, wd, None)
     ]
 
 # Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
@@ -2812,7 +2839,8 @@ def xrt_darwin_test_body(st: XrtState, cfg) -> XrtState:
     return xrt_run_serial_list(st, [
         xrt_cmd_job("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [xrt_fmt_check_files(repo), envp, wd]),
-        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, None)
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, None),
+        xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), envp, wd, None)
     ])
 
 # Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.

@@ -7358,13 +7358,25 @@ fn xa_air_rt_w2p_lock_part_15() -> Val {
                     vec![sym("plen"), sym("i64"), vec![sym("and"), sym("fl"), 4294967295]],
                     vec![sym("beg"), sym("i64"), vec![sym("+"), sym("msg"), 24]],
                     vec![sym("end"), sym("i64"), vec![sym("+"), sym("beg"), sym("plen")]],
-                    vec![sym("cst"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 32]]],
-                    vec![sym("cp"), sym("ptr"), vec![sym("i64->ptr"), sym("cst")]]
+                    vec![sym("cst"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 32]]]
                 ],
-                vec![sym("store"), sym("i64"), sym("cp"), 0, sym("beg")],
-                vec![sym("store"), sym("i64"), sym("cp"), 8, sym("end")],
-                vec![sym("store"), sym("i64"), sym("cp"), 16, 1],
-                vec![sym("store"), sym("i64"), sym("cp"), 24, sym("is_rem")],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("=="), sym("is_rem"), 0],
+                        vec![sym("!="), vec![sym("and"), sym("fl"), vec![sym("shl"), 1, 60]], 0]
+                    ],
+                    vec![sym("call-void"), "rt_w2p_hold_gc_pressure"]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("cp"), sym("ptr"), vec![sym("i64->ptr"), sym("cst")]]],
+                    vec![sym("store"), sym("i64"), sym("cp"), 0, sym("beg")],
+                    vec![sym("store"), sym("i64"), sym("cp"), 8, sym("end")],
+                    vec![sym("store"), sym("i64"), sym("cp"), 16, 1],
+                    vec![sym("store"), sym("i64"), sym("cp"), 24, sym("is_rem")]
+                ],
                 vec![
                     sym("let*"),
                     vec![

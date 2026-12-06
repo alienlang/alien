@@ -620,7 +620,7 @@ xa_dwo_add_checked(B, Hs, Dbg, A64) ->
         xa_dw_lam_owners(xa_dwo_sym_names(Syms, nil), #{}),
         al_at(Sc, 0),
         al_at(Sc, 1),
-        xa_dw_scan_rt_sources(Rsrcs, 1, #{}),
+        xa_dw_scan_rt_sources(Rsrcs, 1, #{}, A64),
         al_wrap((al_len(Rsrcs) + 1))
     ]),
     Fs = xa_dw_fill_lines(

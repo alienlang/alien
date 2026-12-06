@@ -672,7 +672,7 @@ fn xa_acr_reactor_unix_read_routines() -> Val {
                             vec![sym(">="), sym("tmo_ms"), 0],
                             vec![
                                 sym("let"),
-                                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                                 vec![
                                     sym("if"),
                                     vec![sym("<"), sym("now"), 0],
@@ -739,7 +739,7 @@ fn xa_acr_reactor_unix_read_routines() -> Val {
                                         vec![sym(">="), sym("deadline"), 0],
                                         vec![
                                             sym("let"),
-                                            vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_w1s_now_ns"]]]],
+                                            vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]]]],
                                             vec![
                                                 sym("if"),
                                                 vec![sym("<="), sym("left"), 0],
@@ -779,7 +779,7 @@ fn xa_acr_reactor_unix_read_routines() -> Val {
                                                     vec![sym(">="), sym("deadline"), 0],
                                                     vec![
                                                         sym("let"),
-                                                        vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_w1s_now_ns"]]]],
+                                                        vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]]]],
                                                         vec![
                                                             sym("if"),
                                                             vec![sym("<="), sym("left"), 0],
@@ -888,7 +888,7 @@ fn xa_acr_reactor_unix_read_routines() -> Val {
                                                                     vec![
                                                                         sym("and"),
                                                                         vec![sym(">="), sym("deadline"), 0],
-                                                                        vec![sym("<="), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_w1s_now_ns"]], 0]
+                                                                        vec![sym("<="), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]], 0]
                                                                     ],
                                                                     vec![sym("progn"), vec![sym("set!"), sym("c_err"), 1], vec![sym("break")]]
                                                                 ],
@@ -906,7 +906,7 @@ fn xa_acr_reactor_unix_read_routines() -> Val {
                                                                     vec![sym(">="), sym("deadline"), 0],
                                                                     vec![
                                                                         sym("let"),
-                                                                        vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_w1s_now_ns"]]]],
+                                                                        vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]]]],
                                                                         vec![
                                                                             sym("if"),
                                                                             vec![sym("<="), sym("left"), 0],
@@ -1113,7 +1113,7 @@ fn xa_acr_reactor_unix_write_routines() -> Val {
                             vec![sym(">="), sym("tmo_ms"), 0],
                             vec![
                                 sym("let"),
-                                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                                 vec![
                                     sym("if"),
                                     vec![sym("<"), sym("now"), 0],
@@ -1156,7 +1156,7 @@ fn xa_acr_reactor_unix_write_routines() -> Val {
                                     vec![sym(">="), sym("deadline"), 0],
                                     vec![
                                         sym("if"),
-                                        vec![sym("<="), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_w1s_now_ns"]], 0],
+                                        vec![sym("<="), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]], 0],
                                         vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]]
                                     ]
                                 ],
@@ -1195,7 +1195,7 @@ fn xa_acr_reactor_unix_write_routines() -> Val {
                                                 vec![sym(">="), sym("deadline"), 0],
                                                 vec![
                                                     sym("let"),
-                                                    vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_w1s_now_ns"]]]],
+                                                    vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]]]],
                                                     vec![
                                                         sym("if"),
                                                         vec![sym("<="), sym("left"), 0],
@@ -1443,11 +1443,11 @@ fn xa_acr_reactor_tcp_table_routines() -> Val {
                                         ],
                                         vec![sym("if"), vec![sym("=="), sym("gen"), 0], vec![sym("set!"), sym("gen"), 1]],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 0, sym("gen")],
+                                        vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 16, 0],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 24, sym("kind")],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 48, 0],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 56, 0],
-                                        vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         vec![
                                             sym("store-rel"),
                                             sym("i64"),
@@ -1913,7 +1913,7 @@ fn xa_acr_reactor_tcp_ref_routines() -> Val {
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
-                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                 vec![sym("if"), vec![sym("<"), sym("now"), 0], vec![sym("ret"), -1, -1]],
                 vec![
                     sym("let"),
@@ -2121,7 +2121,7 @@ fn xa_acr_reactor_tcp_listen_routines() -> Val {
                             vec![sym(">"), sym("tmo_ms"), 0],
                             vec![
                                 sym("let"),
-                                vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_w1s_now_ns"]]]],
+                                vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]]]],
                                 vec![sym("if"), vec![sym("<="), sym("left"), 0], vec![sym("ret"), 0]],
                                 vec![sym("set!"), sym("wms"), vec![sym("sdiv"), vec![sym("+"), sym("left"), 999999], 1000000]],
                                 vec![sym("if"), vec![sym("<"), sym("wms"), 1], vec![sym("set!"), sym("wms"), 1]]
@@ -2909,7 +2909,7 @@ fn xa_acr_reactor_tcp_accept_routines() -> Val {
                                     vec![sym(">"), sym("tmo_ms"), 0],
                                     vec![
                                         sym("let"),
-                                        vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                                        vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                                         vec![
                                             sym("if"),
                                             vec![sym("<"), sym("now"), 0],
@@ -3226,7 +3226,7 @@ fn xa_acr_reactor_tcp_write_routines() -> Val {
             vec![sym("if"), vec![sym("<"), sym("deadline"), 0], vec![sym("ret"), 1]],
             vec![
                 sym("let"),
-                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                 vec![
                     sym("ret"),
                     vec![
@@ -3248,7 +3248,7 @@ fn xa_acr_reactor_tcp_write_routines() -> Val {
             vec![sym("if"), vec![sym("<="), sym("tmo_ms"), 0], vec![sym("ret"), -1]],
             vec![
                 sym("let"),
-                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                 vec![sym("if"), vec![sym("<"), sym("now"), 0], vec![sym("ret"), 0]],
                 vec![
                     sym("ret"),
@@ -4876,7 +4876,7 @@ fn xa_acr_reactor_v6_udp_bind_routines() -> Val {
                                     vec![sym(">"), sym("tmo_ms"), 0],
                                     vec![
                                         sym("let"),
-                                        vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                                        vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                                         vec![
                                             sym("if"),
                                             vec![sym("<"), sym("now"), 0],

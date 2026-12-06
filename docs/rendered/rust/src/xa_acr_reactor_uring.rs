@@ -4018,7 +4018,7 @@ fn xa_acr_reactor_uring_entry_routines() -> Val {
                                     vec![
                                         sym("let*"),
                                         vec![
-                                            vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]],
+                                            vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]],
                                             vec![
                                                 sym("sample"),
                                                 sym("i64"),
@@ -4134,7 +4134,7 @@ fn xa_acr_reactor_uring_entry_routines() -> Val {
                                     vec![sym("and"), vec![sym("!="), sym("minc"), 0], vec![sym("!="), sym("next"), 0]],
                                     vec![
                                         sym("let"),
-                                        vec![vec![sym("ns"), sym("i64"), vec![sym("-"), sym("next"), vec![sym("call"), "rt_w1s_now_ns"]]]],
+                                        vec![vec![sym("ns"), sym("i64"), vec![sym("-"), sym("next"), vec![sym("call"), "rt_acr_now_ns"]]]],
                                         vec![
                                             sym("if"),
                                             vec![sym("<="), sym("ns"), 0],
@@ -4597,7 +4597,7 @@ pub fn xa_acr_reactor_close_routines() -> Val {
                         vec![sym(">="), sym("i"), 64],
                         vec![
                             sym("progn"),
-                            vec![sym("set!"), sym("now"), vec![sym("call"), "rt_w1s_now_ns"]],
+                            vec![sym("set!"), sym("now"), vec![sym("call"), "rt_acr_now_ns"]],
                             vec![sym("if"), vec![sym("=="), sym("t0"), 0], vec![sym("set!"), sym("t0"), sym("now")]]
                         ]
                     ],

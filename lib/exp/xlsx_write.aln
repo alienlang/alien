@@ -486,12 +486,12 @@
             (t 7)))
         (_ (if (and (fx>= s 0) (fx<= s 8)) s 0)))))
 
-  ;; Push opening <c r="REF"[ s="S"][ t="T"]> tag into out with zero integer string allocations.
-  (def- push-cell-open ((out !strbuf) (col-str str) (row-str str) (sty i64) (t-attr str)) -> !strbuf
+  ;; Emit the cell reference and optional s/t attributes, then append the caller's combined tag suffix.
+  (def- push-cell-open ((out !strbuf) (col-str str) (row-str str) (sty i64) (t-attr str) (suffix str)) -> !strbuf
     (let* (((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<c r=\"") col-str) row-str))
            ((o2 !strbuf) (if (fx> sty 0) (strbuf-push-i64! (strbuf-push-str! o1 "\" s=\"") sty) o1))
            ((o3 !strbuf) (if (fx> (len t-attr) 0) (strbuf-push-str! (strbuf-push-str! o2 "\" t=\"") t-attr) o2)))
-      (strbuf-push-str! o3 "\">")))
+      (strbuf-push-str! o3 suffix)))
 
   ;; Push a finite f64 into out using zero-alloc strbuf-push-i64! for exact integers and f64->str otherwise.
   (def- push-f64-val ((out !strbuf) (x f64)) -> !strbuf
@@ -558,9 +558,8 @@
   (def- emit-formula-cell ((out !strbuf) (col-str str) (row-str str) (sty i64) (form str) (v t/XlsxCellVal)) -> !strbuf
     (let* ((cf (clean-formula form))
            (t-attr (match v ((t/XStr _) "str") ((t/XBool _) "b") ((t/XErr _) "e") (_ "")))
-           ((o1 !strbuf) (push-cell-open out col-str row-str sty t-attr))
-           ((o1a !strbuf) (strbuf-push-str! o1 "<f>"))
-           ((o1b !strbuf) (push-xml-escaped o1a cf nil))
+           ((o1 !strbuf) (push-cell-open out col-str row-str sty t-attr "\"><f>"))
+           ((o1b !strbuf) (push-xml-escaped o1 cf nil))
            ((o2 !strbuf) (strbuf-push-str! o1b "</f>")))
       (match v
         ((t/XEmpty) (strbuf-push-str! o2 "</c>"))
@@ -589,30 +588,20 @@
     (match v
       ((t/XEmpty) out)
       ((t/XNum x)
-       (let* (((o1 !strbuf) (push-cell-open out col-str row-str sty ""))
-              ((o2 !strbuf) (strbuf-push-str! o1 "<v>"))
-              ((o3 !strbuf) (push-f64-val o2 x)))
-         (strbuf-push-str! o3 "</v></c>")))
+       (strbuf-push-str! (push-f64-val (push-cell-open out col-str row-str sty "" "\"><v>") x) "</v></c>"))
       ((t/XDate x)
-       (let* (((o1 !strbuf) (push-cell-open out col-str row-str sty ""))
-              ((o2 !strbuf) (strbuf-push-str! o1 "<v>"))
-              ((o3 !strbuf) (push-f64-val o2 x)))
-         (strbuf-push-str! o3 "</v></c>")))
+       (strbuf-push-str! (push-f64-val (push-cell-open out col-str row-str sty "" "\"><v>") x) "</v></c>"))
       ((t/XBool b)
-       (let (((o1 !strbuf) (push-cell-open out col-str row-str sty "b")))
-         (strbuf-push-str! o1 (if b "<v>1</v></c>" "<v>0</v></c>"))))
+       (push-cell-open out col-str row-str sty "b" (if b "\"><v>1</v></c>" "\"><v>0</v></c>")))
       ((t/XErr ec)
-       (let* (((o1 !strbuf) (push-cell-open out col-str row-str sty "e"))
-              ((o2 !strbuf) (strbuf-push-str! o1 "<v>"))
-              ((o3 !strbuf) (push-xml-escaped o2 ec nil)))
-         (strbuf-push-str! o3 "</v></c>")))
+       (let (((o1 !strbuf) (push-cell-open out col-str row-str sty "e" "\"><v>")))
+         (strbuf-push-str! (push-xml-escaped o1 ec nil) "</v></c>")))
       ((t/XStr sv)
        (if use-sst
          (let ((idx (match (r/map-get-opt sst-map sv) ((r/Some k) k) ((r/None) 0)))
-               ((o1 !strbuf) (push-cell-open out col-str row-str sty "s")))
-           (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! o1 "<v>") idx) "</v></c>"))
-         (let* (((o1 !strbuf) (push-cell-open out col-str row-str sty "inlineStr"))
-                ((o2 !strbuf) (strbuf-push-str! o1 "<is>"))
+               ((o1 !strbuf) (push-cell-open out col-str row-str sty "s" "\"><v>")))
+           (strbuf-push-str! (strbuf-push-i64! o1 idx) "</v></c>"))
+         (let* (((o2 !strbuf) (push-cell-open out col-str row-str sty "inlineStr" "\"><is>"))
                 ((o3 !strbuf) (push-t-elem o2 sv)))
            (strbuf-push-str! o3 "</is></c>"))))))
 

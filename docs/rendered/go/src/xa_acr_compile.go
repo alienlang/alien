@@ -1747,6 +1747,30 @@ func xaAcrLibStopRoutines() any {
 										8,
 										0,
 									},
+									[]any{
+										alSym("call-void"),
+										"rt_acr_lib_drain_cap_list",
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 127600}},
+											0,
+										},
+									},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 127600}},
+										0,
+										0,
+									},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 127600}},
+										8,
+										0,
+									},
 									[]any{alSym("call-void"), "rt_acr_lib_drain_old_mags", alSym("tc")},
 									[]any{alSym("call-void"), "rt_lib_tc_free", alSym("tc")},
 									[]any{
@@ -2026,6 +2050,21 @@ func xaAcrLibFreeRoutines() any {
 						},
 						[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tbl"), 262144},
 					},
+				},
+				[]any{alSym("call-void"), "rt_acr_upb_stg_drain"},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_cap"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_miss"}},
+					0,
+					0,
 				},
 				[]any{
 					alSym("store-rel"),
@@ -3434,7 +3473,10 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			t0 := xaAirM4bTrampCloIrOpts(nil, true)
 			t1 := xaAirM4bTrampTryUnwindIrTd(t0, true, alOr(libP, func() any { return hasFfi }))
 			t2 := xaAirM4bTrampParSbIrTd(t1, true, true)
-			trampIr := xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), nil, nil), alTail(pswap))
+			trampIr := xaRtFfiBmi2MaybeAppend(
+				xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), nil, nil), alTail(pswap)),
+				rtMod,
+			)
 			expIr := xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
 			cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), td1, fnLblMap)
 			saP := xaObjSaAnchorP(libP, exps, cbs)

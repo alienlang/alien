@@ -4576,7 +4576,7 @@ def xa_acr_dio_dispatch_ring_and_streams():
                     [
                         sym("let*"),
                         [
-                            [sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]],
+                            [sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]],
                             [
                                 sym("slice_dl"),
                                 sym("i64"),
@@ -4597,7 +4597,7 @@ def xa_acr_dio_dispatch_ring_and_streams():
                         [sym("if"), [sym("!="), sym("wst"), 0], [sym("break")]],
                         [
                             sym("let"),
-                            [[sym("now2"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                            [[sym("now2"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                             [
                                 sym("if"),
                                 [sym("or"), [sym("<"), sym("now2"), 0], [sym(">="), sym("now2"), sym("arg1")]],

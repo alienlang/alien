@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -27,10 +27,10 @@ pub fn xav_fp_base_ea(base: i64, rsp: i64, framed: bool, fpm: XaiFpMap) -> Val {
         } else {
             sym("raw")
         }
-    } else if fpm.contains_key(base) {
-        fpm.get(base)
-    } else {
+    } else if (fpm.len() == 0) {
         None
+    } else {
+        al_map_get_or(fpm, base, None)
     }
 }
 
@@ -49,21 +49,35 @@ pub fn xav_fp_mask_loop(fpm: XaiFpMap, r: i64, acc: i64) -> i64 {
     if (r >= 16) {
         acc
     } else {
-        xav_fp_mask_loop(fpm, al_wrap((r + 1)), (if fpm.contains_key(r) { (acc | xav_bit(r)) } else { acc }))
+        xav_fp_mask_loop(fpm, al_wrap((r + 1)), (if fpm.contains_key(r) { (acc | xav_bitm(r)) } else { acc }))
+    }
+}
+
+/// Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
+pub fn xav_fpm_del_reg(fpm: XaiFpMap, r: i64) -> XaiFpMap {
+    if (fpm.len() == 0) {
+        fpm
+    } else {
+        let f1 = (if fpm.contains_key(r) { map_del(fpm, r) } else { fpm });
+        if f1.contains_key(al_wrap((r + 16))) {
+            map_del(f1, al_wrap((r + 16)))
+        } else {
+            f1
+        }
     }
 }
 
 /// Delete every register whose bit is set in `mask` from `fpm`, both its frame provenance (key r) and its
-/// catch-record provenance (key r + 16), skipping the scan when `fpm` is empty.
+/// catch-record provenance (key r + 16), terminating as soon as `mask` or `fpm` becomes empty.
 pub fn xav_fpm_del_mask_loop(fpm: XaiFpMap, mask: i64, r: i64) -> XaiFpMap {
-    if ((r >= 16) || (fpm.len() == 0)) {
+    if ((mask == 0) || (r >= 16) || (fpm.len() == 0)) {
         fpm
-    } else if ((mask & xav_bit(r)) == 0) {
-        xav_fpm_del_mask_loop(fpm, mask, al_wrap((r + 1)))
+    } else if ((mask & 1) == 0) {
+        xav_fpm_del_mask_loop(fpm, (mask >> 1), al_wrap((r + 1)))
     } else {
         let f1 = (if fpm.contains_key(r) { map_del(fpm, r) } else { fpm });
         let f2 = (if f1.contains_key(al_wrap((r + 16))) { map_del(f1, al_wrap((r + 16))) } else { f1 });
-        xav_fpm_del_mask_loop(f2, mask, al_wrap((r + 1)))
+        xav_fpm_del_mask_loop(f2, (mask >> 1), al_wrap((r + 1)))
     }
 }
 
@@ -81,7 +95,7 @@ pub fn xav_fpm_del_mask(fpm: XaiFpMap, mask: i64) -> XaiFpMap {
 pub fn xav_fpm_taint_mask(fpm: XaiFpMap, mask: i64, r: i64) -> XaiFpMap {
     if (r >= 16) {
         fpm
-    } else if (((mask & xav_bit(r)) == 0) || (r == 4) || (r == 5)) {
+    } else if (((mask & xav_bitm(r)) == 0) || (r == 4) || (r == 5)) {
         xav_fpm_taint_mask(fpm, mask, al_wrap((r + 1)))
     } else {
         xav_fpm_taint_mask(map_put((if fpm.contains_key(al_wrap((r + 16))) { map_del(fpm, al_wrap((r + 16))) } else { fpm }), r, sym("raw")), mask, al_wrap((r + 1)))
@@ -93,18 +107,26 @@ pub fn xav_fpm_taint_mask(fpm: XaiFpMap, mask: i64, r: i64) -> XaiFpMap {
 /// offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
 /// record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 pub fn xav_fpm_tc_prov(fpm: XaiFpMap, r: i64) -> Val {
-    al_map_get_or(fpm, al_wrap((r + 16)), None)
+    if (fpm.len() == 0) {
+        None
+    } else {
+        al_map_get_or(fpm, al_wrap((r + 16)), None)
+    }
 }
 
 /// Exact catch-record kind of register `r`: the kind of a TC pointer at offset 0 from its base, else nil ('raw and
 /// offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
 /// exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 pub fn xav_fpm_tc_kind(fpm: XaiFpMap, r: i64) -> Val {
-    let p = al_map_get_or(fpm, al_wrap((r + 16)), None);
-    if (pairp(p) && (tail(p) == 0)) {
-        head(p)
-    } else {
+    if (fpm.len() == 0) {
         None
+    } else {
+        let p = al_map_get_or(fpm, al_wrap((r + 16)), None);
+        if (pairp(p) && (tail(p) == 0)) {
+            head(p)
+        } else {
+            None
+        }
     }
 }
 
@@ -369,14 +391,14 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             fpm
         }
         1 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
             if ((d == 4) || (d == 5)) {
                 xav_fpm_del_mask(fpm, wmask)
             } else {
                 let src = xav_fp_base_ea(s, rsp, framed, fpm);
                 let tp = xav_fpm_tc_prov(fpm, s);
-                let f0 = xav_fpm_del_mask(fpm, xav_bit(d));
+                let f0 = xav_fpm_del_reg(fpm, d);
                 let f1 = (if src.is_none() { f0 } else { map_put(f0, d, src) });
                 if tp.is_none() {
                     f1
@@ -386,15 +408,15 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         14 => {
-            let d = nth(1, ins);
-            let base = nth(2, ins);
-            let disp = nth(3, ins);
+            let d = xav_i1(ins);
+            let base = xav_i2(ins);
+            let disp = xav_i3(ins);
             if ((d == 4) || (d == 5)) {
                 xav_fpm_del_mask(fpm, wmask)
             } else {
                 let be = xav_fp_base_ea(base, rsp, framed, fpm);
                 let tp = xav_tc_canon_fpm(fpm, xav_tc_prov_add(xav_fpm_tc_prov(fpm, base), disp));
-                let f0 = xav_fpm_del_mask(fpm, xav_bit(d));
+                let f0 = xav_fpm_del_reg(fpm, d);
                 let f1 = (if be.is_none() { f0 } else { map_put(f0, d, xav_fpm_add_off(be, disp)) });
                 if tp.is_none() {
                     f1
@@ -404,14 +426,14 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         11 | 12 => {
-            let d = nth(1, ins);
-            let imm = nth(2, ins);
+            let d = xav_i1(ins);
+            let imm = xav_i2(ins);
             let delta = (if (op == 11) { imm } else { (if (numberp(imm) && (imm >= -1000000000) && (imm <= 1000000000)) { al_wrap((0 - imm)) } else { sym("raw") }) });
             if ((d == 4) || (d == 5)) {
                 xav_fpm_del_mask(fpm, wmask)
             } else {
                 let tp = xav_tc_canon_fpm(fpm, xav_tc_prov_add(xav_fpm_tc_prov(fpm, d), delta));
-                let f0 = xav_fpm_del_mask(fpm, xav_bit(d));
+                let f0 = xav_fpm_del_reg(fpm, d);
                 let f1 = (if fpm.contains_key(d) { map_put(f0, d, xav_fpm_add_off(fpm.get(d), delta)) } else { f0 });
                 if tp.is_none() {
                     f1
@@ -421,15 +443,15 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         76 => {
-            let d = nth(2, ins);
-            let s = nth(3, ins);
+            let d = xav_i2(ins);
+            let s = xav_i3(ins);
             if ((d == 4) || (d == 5)) {
                 xav_fpm_del_mask(fpm, wmask)
             } else {
                 let da = (if fpm.contains_key(d) { fpm.get(d) } else { None });
                 let sa = xav_fp_base_ea(s, rsp, framed, fpm);
                 let tp = xav_tc_join(xav_fpm_tc_prov(fpm, d), xav_fpm_tc_prov(fpm, s));
-                let f0 = xav_fpm_del_mask(fpm, xav_bit(d));
+                let f0 = xav_fpm_del_reg(fpm, d);
                 let f1 = (if (da.is_none() && sa.is_none()) { f0 } else { (if (da == sa) { map_put(f0, d, da) } else { map_put(f0, d, sym("raw")) }) });
                 if tp.is_none() {
                     f1
@@ -439,19 +461,19 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         148 => {
-            let d = nth(1, ins);
+            let d = xav_i1(ins);
             if ((d == 4) || (d == 5)) {
                 xav_fpm_del_mask(fpm, wmask)
             } else {
-                let f0 = xav_fpm_del_mask(fpm, xav_bit(d));
-                let f1 = if ((!(xav_fp_base_ea(nth(2, ins), rsp, framed, fpm)).is_none()) ||
-                        (!(xav_fp_base_ea(nth(3, ins), rsp, framed, fpm)).is_none())) {
+                let f0 = xav_fpm_del_reg(fpm, d);
+                let f1 = if ((!(xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm)).is_none()) ||
+                        (!(xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none())) {
                     map_put(f0, d, sym("raw"))
                 } else {
                     f0
                 };
-                if ((!(xav_fpm_tc_prov(fpm, nth(2, ins))).is_none()) ||
-                    (!(xav_fpm_tc_prov(fpm, nth(3, ins))).is_none())) {
+                if ((!(xav_fpm_tc_prov(fpm, xav_i2(ins))).is_none()) ||
+                    (!(xav_fpm_tc_prov(fpm, xav_i3(ins))).is_none())) {
                     map_put(f1, al_wrap((d + 16)), sym("raw"))
                 } else {
                     f1
@@ -459,9 +481,9 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         70 => {
-            let d = nth(1, ins);
-            let off = nth(2, ins);
-            let f0 = xav_fpm_del_mask(fpm, wmask);
+            let d = xav_i1(ins);
+            let off = xav_i2(ins);
+            let f0 = xav_fpm_del_reg(fpm, xav_i1(ins));
             if ((d == 4) || (d == 5)) {
                 f0
             } else {
@@ -475,10 +497,10 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         2 => {
-            let d = nth(1, ins);
-            let base = nth(2, ins);
-            let disp = nth(3, ins);
-            let f0 = xav_fpm_del_mask(fpm, wmask);
+            let d = xav_i1(ins);
+            let base = xav_i2(ins);
+            let disp = xav_i3(ins);
+            let f0 = xav_fpm_del_reg(fpm, xav_i1(ins));
             if ((d == 4) || (d == 5)) {
                 f0
             } else if (al_eq(xav_fpm_tc_kind(fpm, base), sym("ctop")) && (disp == 0)) {
@@ -488,7 +510,7 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         38 | 135 | 143 => {
-            let d = nth(1, ins);
+            let d = xav_i1(ins);
             let w = {
                 match op {
                     38 => {
@@ -502,36 +524,36 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
                     }
                 }
             };
-            let f0 = xav_fpm_del_mask(fpm, wmask);
+            let f0 = xav_fpm_del_reg(fpm, xav_i1(ins));
             if ((d == 4) || (d == 5)) {
                 f0
             } else {
-                xav_fpm_load_dst(f0, fpm, d, nth(2, ins), nth(3, ins), w)
+                xav_fpm_load_dst(f0, fpm, d, xav_i2(ins), xav_i3(ins), w)
             }
         }
         40 | 42 | 44 | 120 => {
-            let d = nth(1, ins);
-            let f0 = xav_fpm_del_mask(fpm, wmask);
+            let d = xav_i1(ins);
+            let f0 = xav_fpm_del_reg(fpm, xav_i1(ins));
             if ((d == 4) ||
                 (d == 5) ||
-                ((xav_fpm_tc_prov(fpm, nth(2, ins))).is_none() && (xav_fpm_tc_prov(fpm, nth(3, ins))).is_none())) {
+                ((xav_fpm_tc_prov(fpm, xav_i2(ins))).is_none() && (xav_fpm_tc_prov(fpm, xav_i3(ins))).is_none())) {
                 f0
             } else {
                 map_put(map_put(f0, d, sym("raw")), al_wrap((d + 16)), sym("raw"))
             }
         }
         72 | 73 => {
-            let d = nth(3, ins);
-            let f0 = xav_fpm_del_mask(fpm, wmask);
+            let d = xav_i3(ins);
+            let f0 = xav_fpm_del_reg(fpm, xav_i3(ins));
             if ((d == 4) || (d == 5)) {
                 f0
             } else {
-                xav_fpm_load_dst(f0, fpm, d, nth(1, ins), nth(2, ins), 8)
+                xav_fpm_load_dst(f0, fpm, d, xav_i1(ins), xav_i2(ins), 8)
             }
         }
         74 => {
-            let f0 = xav_fpm_del_mask(fpm, wmask);
-            let tm = xav_tc_load_taint(xav_fpm_tc_prov(fpm, nth(1, ins)), nth(2, ins), 8);
+            let f0 = xav_fpm_del_reg(fpm, 0);
+            let tm = xav_tc_load_taint(xav_fpm_tc_prov(fpm, xav_i1(ins)), xav_i2(ins), 8);
             let f1 = (if (fpm.contains_key(0) || (!((tm & 2) == 0))) { map_put(f0, 0, sym("raw")) } else { f0 });
             if (fpm.contains_key(16) || (!((tm & 1) == 0))) {
                 map_put(f1, 16, sym("raw"))
@@ -540,13 +562,13 @@ pub fn xav_step_fpm_core(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, r
             }
         }
         4 | 15 | 16 | 80 | 93 => {
-            xav_fpm_del_mask(fpm, wmask)
+            xav_fpm_del_reg(fpm, xav_i1(ins))
         }
         _ => {
             if (wmask == 0) {
                 fpm
             } else {
-                let zero_p = (((op == 24) || ((op == 27) || (op == 163))) && (nth(1, ins) == nth(2, ins)));
+                let zero_p = (((op == 24) || ((op == 27) || (op == 163))) && (xav_i1(ins) == xav_i2(ins)));
                 let f0 = if ((!al_truthy(&(zero_p))) && (!((rmask & xav_fp_mask(fpm)) == 0))) {
                     xav_fpm_taint_mask(fpm, wmask, 0)
                 } else {
@@ -605,41 +627,99 @@ pub fn xav_fpm_catch_changed_loop(fpm: XaiFpMap, r: i64) -> XaiFpMap {
     }
 }
 
-/// Join two rbp/rsp- and TC-derived pointer maps at a CFG merge: identical values survive, and any disagreement, a key
-/// present on one side only included, widens to `'raw` (a frame address or TC pointer of unknown offset, fail closed);
-/// the catch-chain facts (keys 32..34, xav-fpm-drop-catch-facts) survive only when both sides carry the same one, and
-/// the local-code-label and exact-label-address masks (keys 36, 37) are unioned, a register marked on either side.
-pub fn xav_fpm_merge_keys(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap, acc: XaiFpMap) -> XaiFpMap {
+/// Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
+// local
+fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
+    if ks.is_none() {
+        a
+    } else {
+        let k = head(ks);
+        let va = a.get(k);
+        let a1 = (if ((k == 36) || (k == 37) || (k == 39)) { {
+            let m = (va | al_map_get_or(b, k, 0));
+            if (m == va) {
+                a
+            } else if (m == 0) {
+                map_del(a, k)
+            } else {
+                map_put(a, k, m)
+            }
+        } } else { (if (b.contains_key(k) && (va == b.get(k))) { a } else { (if (k >= 32) { map_del(a, k) } else { (if al_eq(va, sym("raw")) { a } else { map_put(a, k, sym("raw")) }) }) }) });
+        xav_fpm_merge_left(tail(ks), a1, b)
+    }
+}
+
+/// Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
+// local
+fn xav_fpm_merge_right(ks: XaiIntList, orig_a: XaiFpMap, b: XaiFpMap, acc: XaiFpMap) -> XaiFpMap {
     if ks.is_none() {
         acc
     } else {
         let k = head(ks);
-        let same = (a.contains_key(k) && (b.contains_key(k) && (a.get(k) == b.get(k))));
-        xav_fpm_merge_keys(tail(ks), a, b, (if ((k == 36) || (k == 37) || (k == 39)) { {
-            let m = (al_map_get_or(a, k, 0) | al_map_get_or(b, k, 0));
-            if (m == 0) {
-                acc
-            } else {
-                map_put(acc, k, m)
-            }
-        } } else { (if ((k >= 40) && (k <= 55)) { if (a.contains_key(k) && b.contains_key(k)) {
-            {
-                let va = a.get(k);
-                let vb = b.get(k);
-                map_put(acc, k, (if (va > vb) { va } else { vb }))
-            }
+        if orig_a.contains_key(k) {
+            xav_fpm_merge_right(tail(ks), orig_a, b, acc)
         } else {
-            acc
-        } } else { (if al_truthy(&(same)) { map_put(acc, k, a.get(k)) } else { (if (k >= 32) { acc } else { map_put(acc, k, sym("raw")) }) }) }) }))
+            let acc1 = (if ((k == 36) || (k == 37) || (k == 39)) { {
+                let vb = b.get(k);
+                if (vb == 0) {
+                    acc
+                } else {
+                    map_put(acc, k, vb)
+                }
+            } } else { (if (k >= 32) { acc } else { map_put(acc, k, sym("raw")) }) });
+            xav_fpm_merge_right(tail(ks), orig_a, b, acc1)
+        }
     }
 }
 
-/// Merge two `fp-map` instances monotonically across a CFG join (lattice height 2 per register: absent < offset < `'raw`).
+/// Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
 pub fn xav_fpm_merge(a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
-    if ((a.len() == 0) && (b.len() == 0)) {
+    if al_eq(a, b) {
         a
+    } else if ((a.len() == 0) && (b.len() == 0)) {
+        a
+    } else if (a.len() == 0) {
+        xav_fpm_merge_right(map_keys(b), a, b, a)
+    } else if (b.len() == 0) {
+        xav_fpm_merge_left(map_keys(a), a, b)
     } else {
-        xav_fpm_merge_keys(map_keys(b), a, b, xav_fpm_merge_keys(map_keys(a), a, b, HashMap::new()))
+        xav_fpm_merge_right(map_keys(b), a, b, xav_fpm_merge_left(map_keys(a), a, b))
+    }
+}
+
+/// Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans.
+// local
+fn xav_fpm_eq_loop(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> bool {
+    if ks.is_none() {
+        true
+    } else if al_truthy(&({
+        let k = head(ks);
+        if b.contains_key(k) {
+            {
+                let va = a.get(k);
+                let vb = b.get(k);
+                (al_eq(va, vb) || (va == vb))
+            }
+        } else {
+            None
+        }
+    })) {
+        xav_fpm_eq_loop(tail(ks), a, b)
+    } else {
+        None
+    }
+}
+
+/// Fast pointer-first equality for `fp-map` instances.
+pub fn xav_fpm_eq_p(a: XaiFpMap, b: XaiFpMap) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (!(a.len() == b.len())) {
+        None
+    } else if (a.len() == 0) {
+        true
+    } else {
+        xav_fpm_eq_loop(map_keys(a), a, b)
     }
 }
 
@@ -719,61 +799,61 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
             (0, 0, 0, 0)
         }
         1 => {
-            (xav_bit(nth(2, ins)), xav_bit(nth(1, ins)), 0, 0)
+            (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
         }
         2 | 14 | 38 | 135 => {
-            (xav_bit(nth(2, ins)), xav_bit(nth(1, ins)), 0, 0)
+            (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
         }
         3 | 39 | 136 => {
-            ((xav_bit(nth(1, ins)) | xav_bit(nth(3, ins))), 0, 0, 0)
+            ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i3(ins))), 0, 0, 0)
         }
         142 => {
-            (xav_bit(nth(1, ins)), 0, 0, 0)
+            (xav_bitm(xav_i1(ins)), 0, 0, 0)
         }
         4 | 15 | 16 | 70 => {
-            (0, xav_bit(nth(1, ins)), 0, 0)
+            (0, xav_bitm(xav_i1(ins)), 0, 0)
         }
         9 => {
             (0, 0, 0, 0)
         }
         10 | 13 => {
-            (xav_bit(nth(1, ins)), 0, 0, 0)
+            (xav_bitm(xav_i1(ins)), 0, 0, 0)
         }
         11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 138 | 183 => {
-            let b = xav_bit(nth(1, ins));
+            let b = xav_bitm(xav_i1(ins));
             (b, b, 0, 0)
         }
         17 | 71 => {
-            (xav_bit(nth(2, ins)), 0, 0, 0)
+            (xav_bitm(xav_i2(ins)), 0, 0, 0)
         }
         18 => {
-            (xav_bit(nth(1, ins)), 0, 0, 0)
+            (xav_bitm(xav_i1(ins)), 0, 0, 0)
         }
         19 => {
-            (0, xav_bit(nth(1, ins)), 0, 0)
+            (0, xav_bitm(xav_i1(ins)), 0, 0)
         }
         22 | 28 => {
-            ((xav_bit(nth(1, ins)) | xav_bit(nth(2, ins))), 0, 0, 0)
+            ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), 0, 0, 0)
         }
         24 | 27 | 163 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
             if (d == s) {
-                (0, xav_bit(d), 0, 0)
+                (0, xav_bitm(d), 0, 0)
             } else {
-                ((xav_bit(d) | xav_bit(s)), xav_bit(d), 0, 0)
+                ((xav_bitm(d) | xav_bitm(s)), xav_bitm(d), 0, 0)
             }
         }
         23 | 25 | 26 | 29 | 30 | 37 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
-            ((xav_bit(d) | xav_bit(s)), xav_bit(d), 0, 0)
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
+            ((xav_bitm(d) | xav_bitm(s)), xav_bitm(d), 0, 0)
         }
         40 | 42 | 44 | 120 => {
-            ((xav_bit(nth(2, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(1, ins)), 0, 0)
+            ((xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)), 0, 0)
         }
         41 | 43 | 45 => {
-            ((xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), 0, 0, 0)
+            ((xav_bitm(xav_i1(ins)) | (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins)))), 0, 0, 0)
         }
         52 => {
             (1, 4, 0, 0)
@@ -785,70 +865,70 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
             (194, 194, 0, 0)
         }
         56 | 69 => {
-            (xav_bit(nth(2, ins)), xav_bit(nth(1, ins)), 0, 0)
+            (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
         }
         78 | 139 => {
-            ((xav_bit(nth(1, ins)) | xav_bit(nth(2, ins))), xav_bit(nth(1, ins)), 0, 0)
+            ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), xav_bitm(xav_i1(ins)), 0, 0)
         }
         57 | 58 | 67 => {
-            ((xav_bit(nth(1, ins)) | 2), xav_bit(nth(1, ins)), 0, 0)
+            ((xav_bitm(xav_i1(ins)) | 2), xav_bitm(xav_i1(ins)), 0, 0)
         }
         59 | 60 => {
-            (xav_bit(nth(1, ins)), 0, 0, 0)
+            (xav_bitm(xav_i1(ins)), 0, 0, 0)
         }
         63 | 64 => {
-            ((1 | xav_bit(nth(1, ins))), 5, 0, 0)
+            ((1 | xav_bitm(xav_i1(ins))), 5, 0, 0)
         }
         65 | 66 => {
-            ((5 | xav_bit(nth(1, ins))), 5, 0, 0)
+            ((5 | xav_bitm(xav_i1(ins))), 5, 0, 0)
         }
         68 => {
             (0, 5, 0, 0)
         }
         72 | 73 => {
-            ((xav_bit(nth(1, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(3, ins)), 0, 0)
+            ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i3(ins)), 0, 0)
         }
         74 => {
-            ((1 | (xav_bit(nth(1, ins)) | xav_bit(nth(3, ins)))), 1, 0, 0)
+            ((1 | (xav_bitm(xav_i1(ins)) | xav_bitm(xav_i3(ins)))), 1, 0, 0)
         }
         76 => {
-            let d = nth(2, ins);
-            let s = nth(3, ins);
-            ((xav_bit(d) | xav_bit(s)), xav_bit(d), 0, 0)
+            let d = xav_i2(ins);
+            let s = xav_i3(ins);
+            ((xav_bitm(d) | xav_bitm(s)), xav_bitm(d), 0, 0)
         }
         77 => {
-            (xav_bit(nth(2, ins)), xav_bit(nth(1, ins)), 0, 0)
+            (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
         }
         79 | 92 => {
-            (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
+            (xav_bitm(xav_i2(ins)), 0, 0, xav_bitm(xav_i1(ins)))
         }
         80 | 84 | 93 | 132 => {
-            (0, xav_bit(nth(1, ins)), xav_bit(nth(2, ins)), 0)
+            (0, xav_bitm(xav_i1(ins)), xav_bitm(xav_i2(ins)), 0)
         }
         81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 => {
-            (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
+            (xav_bitm(xav_i2(ins)), 0, 0, xav_bitm(xav_i1(ins)))
         }
         180 => {
-            (0, 0, 0, xav_bit(nth(1, ins)))
+            (0, 0, 0, xav_bitm(xav_i1(ins)))
         }
         82 | 83 | 85 | 86 | 87 | 88 | 89 | 99 | 100 | 101 | 102 | 118 | 119 | 153 | 154 | 156 | 157 | 159 | 160 | 179 | 181 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
-            (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
+            (0, 0, (xav_bitm(d) | xav_bitm(s)), xav_bitm(d))
         }
         90 | 94 | 116 | 117 | 133 | 152 | 155 => {
-            (0, 0, xav_bit(nth(2, ins)), xav_bit(nth(1, ins)))
+            (0, 0, xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)))
         }
         158 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
-            (0, 0, (1 | (xav_bit(d) | xav_bit(s))), xav_bit(d))
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
+            (0, 0, (1 | (xav_bitm(d) | xav_bitm(s))), xav_bitm(d))
         }
         91 => {
-            (0, 0, (xav_bit(nth(1, ins)) | xav_bit(nth(2, ins))), 0)
+            (0, 0, (xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), 0)
         }
         96 | 98 | 107 | 115 | 122 | 128 | 151 => {
-            (xav_bit(nth(1, ins)), 0, xav_bit(nth(3, ins)), 0)
+            (xav_bitm(xav_i1(ins)), 0, xav_bitm(xav_i3(ins)), 0)
         }
         103 => {
             (3, 15, 0, 0)
@@ -857,55 +937,55 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
             (2, 5, 0, 0)
         }
         108 | 109 | 123 | 124 | 129 | 130 | 131 => {
-            (0, 0, (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(1, ins)))
+            (0, 0, (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)))
         }
         110 | 125 | 161 | 162 => {
-            (0, 0, (xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), xav_bit(nth(1, ins)))
+            (0, 0, (xav_bitm(xav_i1(ins)) | (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins)))), xav_bitm(xav_i1(ins)))
         }
         112 => {
-            (0, 0, xav_bit(nth(2, ins)), xav_bit(nth(1, ins)))
+            (0, 0, xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)))
         }
         113 => {
-            let d = nth(1, ins);
-            let s1 = nth(2, ins);
-            let s2 = nth(3, ins);
+            let d = xav_i1(ins);
+            let s1 = xav_i2(ins);
+            let s2 = xav_i3(ins);
             if (s1 == s2) {
-                (0, 0, 0, xav_bit(d))
+                (0, 0, 0, xav_bitm(d))
             } else {
-                (0, 0, (xav_bit(s1) | xav_bit(s2)), xav_bit(d))
+                (0, 0, (xav_bitm(s1) | xav_bitm(s2)), xav_bitm(d))
             }
         }
         164 | 165 | 166 | 167 | 173 => {
-            (0, 0, xav_bit(nth(2, ins)), xav_bit(nth(1, ins)))
+            (0, 0, xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)))
         }
         168 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
             if (d == s) {
-                (0, 0, 0, xav_bit(d))
+                (0, 0, 0, xav_bitm(d))
             } else {
-                (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
+                (0, 0, (xav_bitm(d) | xav_bitm(s)), xav_bitm(d))
             }
         }
         169 | 170 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
-            (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
+            (0, 0, (xav_bitm(d) | xav_bitm(s)), xav_bitm(d))
         }
         171 => {
-            (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
+            (xav_bitm(xav_i2(ins)), 0, 0, xav_bitm(xav_i1(ins)))
         }
         172 | 174 => {
-            (0, 0, (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(1, ins)))
+            (0, 0, (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)))
         }
         175 | 176 => {
-            (0, 0, (xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), xav_bit(nth(1, ins)))
+            (0, 0, (xav_bitm(xav_i1(ins)) | (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins)))), xav_bitm(xav_i1(ins)))
         }
         177 => {
-            (0, xav_bit(nth(1, ins)), 0, 0)
+            (0, xav_bitm(xav_i1(ins)), 0, 0)
         }
         178 => {
-            (xav_bit(nth(1, ins)), 0, 0, 0)
+            (xav_bitm(xav_i1(ins)), 0, 0, 0)
         }
         _ => {
             (0, 0, 0, 0)
@@ -943,7 +1023,7 @@ pub fn xav_taint_gc_loop(slot: i64, end_slot: i64, rslots: XaiRslotsMap) -> XaiR
     if (slot > end_slot) {
         rslots
     } else {
-        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, map_put(rslots, slot, true))
+        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, xav_rs_put(rslots, slot, true))
     }
 }
 
@@ -953,10 +1033,10 @@ pub fn xav_taint_store_loop(slot: i64, end_slot: i64, lo: i64, hi: i64, rslots: 
     if (slot > end_slot) {
         rslots
     } else {
-        xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, if (((slot < lo) || (al_wrap((slot + 8)) > hi)) && al_eq(rslots.get(slot), sym("uninit"))) {
+        xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, if (((slot < lo) || (al_wrap((slot + 8)) > hi)) && al_eq(xav_rs_get(rslots, slot), sym("uninit"))) {
             rslots
         } else {
-            map_put(rslots, slot, true)
+            xav_rs_put(rslots, slot, true)
         })
     }
 }
@@ -978,10 +1058,10 @@ pub fn xav_uninit_range_loop(off: Val, end: Val, rslots: Val, keep_raw: Val) -> 
     if (off < end) {
         rslots
     } else {
-        xav_uninit_range_loop(al_wrap((off - 8)), end, if (al_truthy(&(keep_raw)) && al_eq(rslots.get(off), true)) {
+        xav_uninit_range_loop(al_wrap((off - 8)), end, if (al_truthy(&(keep_raw)) && al_eq(xav_rs_get(rslots, off), true)) {
             rslots
         } else {
-            map_put(rslots, off, sym("uninit"))
+            xav_rs_put(rslots, off, sym("uninit"))
         }, keep_raw)
     }
 }
@@ -1003,7 +1083,7 @@ pub fn xav_frame_load_kind(roff: i64, top: i64, rslots: XaiRslotsMap, gc_p: bool
             3
         }
     } else {
-        let rtag = rslots.get(roff);
+        let rtag = xav_rs_get(rslots, roff);
         if (al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("fx"))) {
             1
         } else if al_eq(rtag, sym("uninit")) {
@@ -1040,103 +1120,103 @@ pub fn xav_mem_access_info(ins: Val) -> Val {
     let op = head(ins);
     match op {
         2 => {
-            (1, nth(2, ins), nth(3, ins), 8)
+            (1, xav_i2(ins), xav_i3(ins), 8)
         }
         135 => {
-            (1, nth(2, ins), nth(3, ins), 4)
+            (1, xav_i2(ins), xav_i3(ins), 4)
         }
         136 => {
-            (4, nth(1, ins), nth(2, ins), 4)
+            (4, xav_i1(ins), xav_i2(ins), 4)
         }
         38 => {
-            (1, nth(2, ins), nth(3, ins), 1)
+            (1, xav_i2(ins), xav_i3(ins), 1)
         }
         81 => {
-            (2, nth(2, ins), nth(3, ins), 16)
+            (2, xav_i2(ins), xav_i3(ins), 16)
         }
         95 => {
-            (2, nth(2, ins), nth(3, ins), 8)
+            (2, xav_i2(ins), xav_i3(ins), 8)
         }
         97 => {
-            (2, nth(2, ins), nth(3, ins), 16)
+            (2, xav_i2(ins), xav_i3(ins), 16)
         }
         106 => {
-            (2, nth(2, ins), nth(3, ins), 32)
+            (2, xav_i2(ins), xav_i3(ins), 32)
         }
         111 => {
-            (2, nth(2, ins), nth(3, ins), 8)
+            (2, xav_i2(ins), xav_i3(ins), 8)
         }
         114 => {
-            (2, nth(2, ins), nth(3, ins), 4)
+            (2, xav_i2(ins), xav_i3(ins), 4)
         }
         121 => {
-            (2, nth(2, ins), nth(3, ins), 32)
+            (2, xav_i2(ins), xav_i3(ins), 32)
         }
         134 => {
-            (2, nth(2, ins), nth(3, ins), 16)
+            (2, xav_i2(ins), xav_i3(ins), 16)
         }
         171 => {
-            (2, nth(2, ins), nth(3, ins), 16)
+            (2, xav_i2(ins), xav_i3(ins), 16)
         }
         126 => {
-            (2, nth(2, ins), nth(3, ins), 4)
+            (2, xav_i2(ins), xav_i3(ins), 4)
         }
         127 => {
-            (2, nth(2, ins), nth(3, ins), 32)
+            (2, xav_i2(ins), xav_i3(ins), 32)
         }
         3 => {
-            (3, nth(1, ins), nth(2, ins), 8)
+            (3, xav_i1(ins), xav_i2(ins), 8)
         }
         142 => {
-            (3, nth(1, ins), nth(2, ins), 8)
+            (3, xav_i1(ins), xav_i2(ins), 8)
         }
         39 => {
-            (4, nth(1, ins), nth(2, ins), 1)
+            (4, xav_i1(ins), xav_i2(ins), 1)
         }
         72 | 73 | 74 => {
-            (4, nth(1, ins), nth(2, ins), 8)
+            (4, xav_i1(ins), xav_i2(ins), 8)
         }
         96 => {
-            (5, nth(1, ins), nth(2, ins), 8)
+            (5, xav_i1(ins), xav_i2(ins), 8)
         }
         98 => {
-            (5, nth(1, ins), nth(2, ins), 16)
+            (5, xav_i1(ins), xav_i2(ins), 16)
         }
         151 => {
-            (5, nth(1, ins), nth(2, ins), 16)
+            (5, xav_i1(ins), xav_i2(ins), 16)
         }
         107 => {
-            (5, nth(1, ins), nth(2, ins), 32)
+            (5, xav_i1(ins), xav_i2(ins), 32)
         }
         115 => {
-            (5, nth(1, ins), nth(2, ins), 4)
+            (5, xav_i1(ins), xav_i2(ins), 4)
         }
         122 => {
-            (5, nth(1, ins), nth(2, ins), 32)
+            (5, xav_i1(ins), xav_i2(ins), 32)
         }
         128 => {
-            (5, nth(1, ins), nth(2, ins), 32)
+            (5, xav_i1(ins), xav_i2(ins), 32)
         }
         40 => {
-            (6, nth(2, ins), 0, 1)
+            (6, xav_i2(ins), 0, 1)
         }
         42 => {
-            (6, nth(2, ins), 0, 4)
+            (6, xav_i2(ins), 0, 4)
         }
         44 => {
-            (6, nth(2, ins), 0, 8)
+            (6, xav_i2(ins), 0, 8)
         }
         120 => {
-            (6, nth(2, ins), 0, 4)
+            (6, xav_i2(ins), 0, 4)
         }
         41 => {
-            (7, nth(1, ins), 0, 1)
+            (7, xav_i1(ins), 0, 1)
         }
         43 => {
-            (7, nth(1, ins), 0, 4)
+            (7, xav_i1(ins), 0, 4)
         }
         45 => {
-            (7, nth(1, ins), 0, 8)
+            (7, xav_i1(ins), 0, 8)
         }
         _ => {
             (0, 0, 0, 0)
@@ -1232,15 +1312,15 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
     let op = head(ins);
     match op {
         38 | 40 | 42 | 56 | 69 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 183 => {
-            let d = nth(1, ins);
+            let d = xav_i1(ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         53 => {
             (xav_vk_set(vk, 0, 2), rslots, xav_nfx_clr(nfx, 0))
         }
         35 | 36 => {
-            let dst = nth(1, ins);
-            let cnt = nth(2, ins);
+            let dst = xav_i1(ins);
+            let cnt = xav_i2(ins);
             let is_pow2_mod = (
                 (op == 35) &&
                 (
@@ -1248,9 +1328,9 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
                     (
                         (head(prev_ins) == 34) &&
                         (
-                            (nth(1, prev_ins) == dst) &&
+                            (xav_i1(prev_ins) == dst) &&
                             (
-                                (nth(2, prev_ins) == cnt) &&
+                                (xav_i2(prev_ins) == cnt) &&
                                 ((xav_vk_get(prev_vk, dst) == 1) && (!(al_truthy(&(xav_nfx_p(prev_nfx, dst))))))
                             )
                         )
@@ -1266,12 +1346,12 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             }
         }
         58 | 67 => {
-            let d = nth(1, ins);
+            let d = xav_i1(ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         34 => {
-            let dst = nth(1, ins);
-            let cnt = (nth(2, ins) & 63);
+            let dst = xav_i1(ins);
+            let cnt = (xav_i2(ins) & 63);
             let cur = xav_vk_get(vk, dst);
             let k = (if (cnt == 0) { cur } else { (if (cnt >= 3) { 1 } else { (if ((cur == 2) || al_truthy(&(xav_nfx_p(nfx, dst)))) { 2 } else { (if (cur == 1) { 1 } else { 3 }) }) }) });
             let nnfx = (if (cnt == 0) { nfx } else { xav_nfx_clr(nfx, dst) });
@@ -1284,40 +1364,40 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
         }
         77 => {
-            let dst = nth(1, ins);
-            let src = nth(2, ins);
-            let imm = nth(3, ins);
+            let dst = xav_i1(ins);
+            let src = xav_i2(ins);
+            let imm = xav_i3(ins);
             let sk = xav_vk_get(vk, src);
             let k = (if ((imm & 7) == 0) { 1 } else { (if ((sk == 2) || al_truthy(&(xav_nfx_p(nfx, src)))) { 2 } else { (if (sk == 1) { 1 } else { 3 }) }) });
             (xav_vk_set(vk, dst, k), rslots, xav_nfx_clr(nfx, dst))
         }
         4 => {
-            let dst = nth(1, ins);
-            let imm = nth(2, ins);
+            let dst = xav_i1(ins);
+            let imm = xav_i2(ins);
             let is_nil = (imm == 7);
             let k = (if (al_truthy(&(is_nil)) || (al_mod(imm, 8) == 0)) { 1 } else { 2 });
             (xav_vk_set(vk, dst, k), rslots, xav_nfx_put(nfx, dst, is_nil))
         }
         16 => {
-            let dst = nth(1, ins);
-            let lbl = nth(2, ins);
+            let dst = xav_i1(ins);
+            let lbl = xav_i2(ins);
             (xav_vk_set(vk, dst, 1), rslots, xav_nfx_put(nfx, dst, xav_rrip_nonfx_lbl_p(lbl)))
         }
         15 => {
-            let dst = nth(1, ins);
+            let dst = xav_i1(ins);
             (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
         }
         14 => {
-            let dst = nth(1, ins);
-            let base = nth(2, ins);
-            let disp = nth(3, ins);
+            let dst = xav_i1(ins);
+            let base = xav_i2(ins);
+            let disp = xav_i3(ins);
             let lo = (disp & 7);
             let bk = xav_vk_get(vk, base);
             let bnfx = xav_nfx_p(nfx, base);
             let is_static_tag = if (!prev_ins.is_none()) {
                 if (head(prev_ins) == 15) {
-                    if (nth(1, prev_ins) == base) {
-                        xav_static_data_tag_p(nth(2, prev_ins), disp, code_lbls)
+                    if (xav_i1(prev_ins) == base) {
+                        xav_static_data_tag_p(xav_i2(prev_ins), disp, code_lbls)
                     } else {
                         None
                     }
@@ -1345,20 +1425,20 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             (xav_vk_set(vk, dst, k), rslots, xav_nfx_put(nfx, dst, dnfx))
         }
         1 => {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
             (xav_vk_set(vk, d, xav_vk_get(vk, s)), rslots, xav_nfx_put(nfx, d, xav_nfx_p(nfx, s)))
         }
         2 => {
-            let dst = nth(1, ins);
-            let base = nth(2, ins);
-            let off = nth(3, ins);
+            let dst = xav_i1(ins);
+            let base = xav_i2(ins);
+            let off = xav_i3(ins);
             let be = xav_fp_base_ea(base, rsp, framed, fpm);
             if al_eq(be, sym("raw")) {
                 (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
             } else if (al_truthy(&(framed)) && numberp(be)) {
                 let roff = al_wrap((al_wrap((be + off)) + 8));
-                (xav_vk_set(vk, dst, xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff))), rslots, xav_nfx_put(nfx, dst, (((roff & 7) == 0) && al_eq(rslots.get(roff), sym("nfx")))))
+                (xav_vk_set(vk, dst, xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff))), rslots, xav_nfx_put(nfx, dst, (((roff & 7) == 0) && al_eq(xav_rs_get(rslots, roff), sym("nfx")))))
             } else if numberp(be) {
                 (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
             } else {
@@ -1386,11 +1466,11 @@ fn xav_update_vkind_mem(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
                 if (((roff & 7) == 0) && (roff <= -40)) {
                     let sk = xav_vk_get(vk, src);
                     if ((sk == 2) || (sk == 0)) {
-                        (vk, map_put(rslots, roff, true), nfx)
+                        (vk, xav_rs_put(rslots, roff, true), nfx)
                     } else if al_truthy(&(xav_nfx_p(nfx, src))) {
-                        (vk, map_put(rslots, roff, sym("nfx")), nfx)
+                        (vk, xav_rs_put(rslots, roff, sym("nfx")), nfx)
                     } else {
-                        (vk, (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }), nfx)
+                        (vk, xav_rs_del(rslots, roff), nfx)
                     }
                 } else {
                     (vk, xav_taint_store_range(roff, al_wrap((roff + 8)), rslots), nfx)
@@ -1407,7 +1487,7 @@ fn xav_update_vkind_mem(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             if (al_truthy(&(framed)) && numberp(be)) {
                 let roff = al_wrap((al_wrap((be + off)) + 8));
                 if (((roff & 7) == 0) && (roff <= -40)) {
-                    (vk, (if (imm == 7) { map_put(rslots, roff, sym("nfx")) } else { (if ((imm & 7) == 0) { (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }) } else { map_put(rslots, roff, true) }) }), nfx)
+                    (vk, (if (imm == 7) { xav_rs_put(rslots, roff, sym("nfx")) } else { (if ((imm & 7) == 0) { xav_rs_del(rslots, roff) } else { xav_rs_put(rslots, roff, true) }) }), nfx)
                 } else {
                     (vk, xav_taint_store_range(roff, al_wrap((roff + 8)), rslots), nfx)
                 }
@@ -1437,7 +1517,7 @@ fn xav_update_vkind_mem(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             let lk = (if al_eq(be, sym("raw")) { 2 } else { (if al_truthy(&(fp)) { xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff)) } else { (if numberp(be) { 2 } else { 3 }) }) });
             let dk = (if (op == 74) { xav_vk_join1(lk, xav_vk_get(vk, 0)) } else { lk });
             let ln = if al_truthy(&(fp)) {
-                (((roff & 7) == 0) && al_eq(rslots.get(roff), sym("nfx")))
+                (((roff & 7) == 0) && al_eq(xav_rs_get(rslots, roff), sym("nfx")))
             } else {
                 None
             };
@@ -1691,7 +1771,7 @@ pub fn xav_gpr_write_superset(ins: Vec<Val>) -> i64 {
             16
         }
         19 => {
-            (xav_bit(nth(1, ins)) | 16)
+            (xav_bitm(xav_i1(ins)) | 16)
         }
         0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 => {
             0
@@ -1709,12 +1789,12 @@ pub fn xav_gpr_write_superset(ins: Vec<Val>) -> i64 {
 
 /// Assign fresh distinct value IDs to every GPR bit set in `wmask`, returning `(values new-vids new-nid)`.
 pub fn xav_vid_kill_mask(vids: XaiIntIntMap, wmask: i64, r: i64, nid: i64) -> Val {
-    if (r >= 16) {
+    if ((wmask == 0) || (r >= 16)) {
         (vids, nid)
-    } else if (!((wmask & xav_bit(r)) == 0)) {
-        xav_vid_kill_mask(map_put(vids, r, nid), wmask, al_wrap((r + 1)), al_wrap((nid + 1)))
+    } else if ((wmask & 1) == 0) {
+        xav_vid_kill_mask(vids, (wmask >> 1), al_wrap((r + 1)), nid)
     } else {
-        xav_vid_kill_mask(vids, wmask, al_wrap((r + 1)), nid)
+        xav_vid_kill_mask(map_put(vids, r, nid), (wmask >> 1), al_wrap((r + 1)), al_wrap((nid + 1)))
     }
 }
 
@@ -1726,9 +1806,11 @@ pub fn xav_vid_sim_loop(imap: XaiInstVec, idx: i64, limit: i64, vids: XaiIntIntM
         let ins = al_at(imap, idx);
         let op = head(ins);
         if (op == 1) {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
-            xav_vid_sim_loop(imap, al_wrap((idx + 1)), limit, map_put(vids, d, al_map_get_or(vids, s, s)), nid)
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
+            xav_vid_sim_loop(imap, al_wrap((idx + 1)), limit, (if (d == s) { vids } else { map_put(vids, d, al_map_get_or(vids, s, s)) }), nid)
+        } else if (vids.len() == 0) {
+            xav_vid_sim_loop(imap, al_wrap((idx + 1)), limit, vids, nid)
         } else {
             let wm = xav_gpr_write_superset(ins);
             if (wm == 0) {
@@ -1894,9 +1976,11 @@ pub fn xav_eqi_sim_loop(imap: XaiInstVec, lo: i64, idx: i64, limit: i64, vids: X
         let ins = al_at(imap, idx);
         let op = head(ins);
         if (op == 1) {
-            let d = nth(1, ins);
-            let s = nth(2, ins);
-            xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, map_put(vids, d, al_map_get_or(vids, s, s)), nid, (if impl_.is_none() { impl_ } else { xav_impl_kill(impl_, xav_bit(d), None) }))
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
+            xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, (if (d == s) { vids } else { map_put(vids, d, al_map_get_or(vids, s, s)) }), nid, (if impl_.is_none() { impl_ } else { xav_impl_kill(impl_, xav_bitm(d), None) }))
+        } else if ((vids.len() == 0) && impl_.is_none() && (!(op == 141))) {
+            xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, None)
         } else {
             let wm = xav_gpr_write_superset(ins);
             if (wm == 0) {
@@ -1904,14 +1988,14 @@ pub fn xav_eqi_sim_loop(imap: XaiInstVec, lo: i64, idx: i64, limit: i64, vids: X
             } else if (wm == 65535) {
                 xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, HashMap::new(), 16, None)
             } else {
-                let (v2, nid2) = xav_vid_kill_mask(vids, wm, 0, nid);
+                let (v2, nid2) = (if (vids.len() == 0) { (vids, nid) } else { xav_vid_kill_mask(vids, wm, 0, nid) });
                 let k = (if impl_.is_none() { impl_ } else { xav_impl_kill(impl_, wm, None) });
-                let w = if ((op == 141) && numberp(nth(1, ins))) {
-                    xav_impl_idiom_w(imap, lo, idx, nth(1, ins))
+                let w = if ((op == 141) && numberp(xav_i1(ins))) {
+                    xav_impl_idiom_w(imap, lo, idx, xav_i1(ins))
                 } else {
                     -1
                 };
-                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, v2, nid2, (if (w < 0) { k } else { xav_impl_add(k, nth(1, ins), w, None) }))
+                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, v2, nid2, (if (w < 0) { k } else { xav_impl_add(k, xav_i1(ins), w, None) }))
             }
         }
     }
@@ -2031,15 +2115,15 @@ pub fn xav_eq_prop(succs: XaiIntList, out: Vec<Val>, addr: XaiIntSet, in_m: Hash
 }
 
 /// Worklist for the must pre-pass; on a step-budget overrun it returns an empty map (every block identity).
-pub fn xav_eq_wl(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, has_jtbl_meta: bool, jtbl_map: XaiJtblMap, addr: XaiIntSet, in_m: HashMap<Val, Val>, steps: i64) -> Val {
+pub fn xav_eq_wl(wl: XaiIntList, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, has_jtbl_meta: bool, jtbl_map: XaiJtblMap, addr: XaiIntSet, in_m: HashMap<Val, Val>, steps: i64) -> Val {
     if wl.is_none() {
         in_m
     } else if (steps <= 0) {
         HashMap::new()
     } else {
         let b = head(wl);
-        let br = bmap.get(b);
-        let out = xav_eqi_transfer(imap, nth(0, br), nth(1, br), in_m.get(b));
+        let br = al_at(bmap, b);
+        let out = xav_eqi_transfer(imap, head(br), tail(br), in_m.get(b));
         let (succs, _is_jtbl, err, _disp) = xav_amir_block_succs(b, nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map);
         if (!err.is_none()) {
             xav_eq_wl(tail(wl), nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map, addr, in_m, al_wrap((steps - 1)))
@@ -2063,7 +2147,7 @@ pub fn xav_eq_seed_roots(bs: XaiIntList, in_m: HashMap<Val, Val>) -> HashMap<Val
 /// fixnum-test flags valid on every path into the block (meet = intersection). The entry and every address-taken block
 /// (catch handlers, entered by unwinding rather than by a CFG edge) are roots with identity facts, so a handler's
 /// successors meet the handler path too. Only fixnum-guard edges consume the result.
-pub fn xav_amir_copy_eq(n: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, has_jtbl_meta: bool, jtbl_map: XaiJtblMap) -> HashMap<Val, Val> {
+pub fn xav_amir_copy_eq(n: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, has_jtbl_meta: bool, jtbl_map: XaiJtblMap) -> HashMap<Val, Val> {
     if (!(al_truthy(&(xav_eq_has_fx_test_p(imap, 0, n))))) {
         HashMap::new()
     } else {

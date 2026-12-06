@@ -1,5 +1,6 @@
 ;;; bench/db/bench_aliendb.aln -- AlienDB head-to-head native & SQL-compat benchmark suite
 ;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_aliendb.aln --run main
+;;; Each disk phase runs in its own mktemp -d directory under /tmp, removed (rm -rf --) once the phase closes.
 ;;; Runs the exact same deterministic datasets and checksums as bench/db/bench_c_baselines.c.
 
 (import result :as res)
@@ -171,8 +172,16 @@
                (_ 0))))
       (bench-w6-sql-loop snap (fx+ i 1) n (fx+ acc v)))))
 
+;; Create a unique mktemp -d scratch directory under /tmp for one disk phase, or "" on failure.
+(def- scratch-dir ((label str)) -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" (cat "/tmp/aliendb_bench_" label ".XXXXXXXX")) ""))
+         (raw (nth 1 mk))
+         (n (len raw))
+         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed (error "mktemp -d failed"))))
+
 ;; Run full AlienDB embedded benchmark suite and print exact latencies + verified checksums.
-(def main () -> i64 (!io !fs !fs-ro !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((N 50000)
          ;; W4a: Bulk insert 50,000 typed rows + secondary index
          (t0 (sys-time-ns))
@@ -206,7 +215,8 @@
          (_tbl2 (bench-w4b-mem-loop tbl 0 2000))
          (t-w4b-mem (fx- (sys-time-ns) t4m))
          ;; W4b (WAL-buffered): 2,000 single-row ADBW v1 binary WAL commits on disk
-         (wdir (cat "/tmp/alndb_wal_bench_" (str (sys-time-ns))))
+         (wroot (scratch-dir "wal"))
+         (wdir (cat wroot "/db"))
          (ddb0 (res/result-unwrap-or (stor/disk-db-create wdir "0123456789abcdef" (stor/DurableWalBuffered) 100000 67108864)
                                      (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0)))
          (ddb1 (match (stor/disk-db-exec-txn ddb0
@@ -227,8 +237,10 @@
          (ddb2gc (bench-w4b-t2-group-loop ddb2 0 2000 100))
          (t-w4b-gc1 (fx- (sys-time-ns) t4gc1))
          (_cl (stor/disk-db-close ddb2gc))
+         (_rm1 (sys-exec (list "rm" "-rf" "--" wroot) ""))
          ;; W4b Tier 2 fdatasync: 2,000 single-row commits with real fdatasync
-         (wdir2 (cat "/tmp/alndb_t2_bench_" (str (sys-time-ns))))
+         (wroot2 (scratch-dir "t2"))
+         (wdir2 (cat wroot2 "/db"))
          (ddb0t2 (res/result-unwrap-or (stor/disk-db-create wdir2 "0123456789abcdef" (stor/DurableTier2Sync) 100000 67108864)
                                        (stor/make-diskdb wdir2 (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0)))
          (ddb1t2 (match (stor/disk-db-exec-txn ddb0t2
@@ -249,6 +261,7 @@
          (ddb3t2 (bench-w4b-t2-group-loop ddb2t2 0 2000 50))
          (t-w4b-gc (fx- (sys-time-ns) t4gc))
          (_cl2 (stor/disk-db-close ddb3t2))
+         (_rm2 (sys-exec (list "rm" "-rf" "--" wroot2) ""))
          ;; W6: Native vs SQL-Compat (50 queries over 500 rows)
          (s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") (acct-schema)) (st/db-empty-snap "0123456789abcdef")))
          (s500 (fill-w6-snap s0 0 500))

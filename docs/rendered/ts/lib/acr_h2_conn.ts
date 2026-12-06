@@ -1151,14 +1151,15 @@ export namespace acr_h2_conn {
    * After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
    * stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
    * swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+   * rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
+   * stray message costs another clock read.
    */
   /** @caps (!io !actors) */
-  export function srvWorkerVerdict(coord: Pid<H2SrvCoordMsg>, deadlineNs: bigint): boolean {
-    const rem = al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n));
-    if ((rem <= 0n)) {
+  export function srvWorkerVerdict(coord: Pid<H2SrvCoordMsg>, deadlineNs: bigint, remMs: bigint): boolean {
+    if ((remMs <= 0n)) {
       return null;
     } else {
-      const __xar_msg = recvTimeout(rem); // recv-match
+      const __xar_msg = recvTimeout(remMs); // recv-match
       if (__xar_msg === null) {
         return null;
       } else {
@@ -1175,7 +1176,7 @@ export namespace acr_h2_conn {
             return null;
           }
         }
-        return srvWorkerVerdict(coord, deadlineNs);
+        return srvWorkerVerdict(coord, deadlineNs, al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n)));
       }
     }
   }

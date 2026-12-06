@@ -113,13 +113,22 @@
     (xa-sb-put "rt_aead_hw_probe" (list "rt_aead_hw_probe" nil 1))
     (xa-sb-put "rt_aead_aes128_ecb_hw" (list "rt_aead_aes128_ecb_hw" nil 1))
     (xa-sb-put "rt_aead_aes128_gcm_hw" (list "rt_aead_aes128_gcm_hw" nil 1))
-    (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))))
+    (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))
+    (xa-sb-put "rt_ffi_bmi2_probe" (list "rt_ffi_bmi2_probe" nil 1))
+    (xa-sb-put "rt_ffi_leb128_dec_bmi2" (list "rt_ffi_leb128_dec_bmi2" nil 5))
+    (xa-sb-put "rt_ffi_leb128_enc_bmi2" (list "rt_ffi_leb128_enc_bmi2" nil 5))))
 
 ;; True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 (def xa-air-rt-target-x64-sysv-p (target)
   (and (stringp target) (string-eq-at target 0 "x86-64") (not (xa-air-rt-target-windows-p target))))
 
-;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
+;; True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
+(def xa-air-rt-target-x64-sysv-bmi2-p (target)
+  (let ((ch (xa-air-rt-target-chain target)))
+    (and (not (null (xa-air-rt-in-list-p "x86-64" ch)))
+         (null (xa-air-rt-in-list-p "windows" ch)))))
+
+;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
 (def xa-air-rt-full-merged-forms-for (target)
   (cond
     ((xa-air-rt-target-windows-p target)
@@ -143,13 +152,15 @@
                                  (xa-air-rt-w2s-routines)
                                  (xa-air-rt-w2p-routines)
                                  (xa-air-rt-pal-routines)
+                                 (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)
                                  (xa-air-rt-pal-win-routines)))
             (dlist (xa-air-rt-flatten-data data-list nil))
             (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
        (xa-append-fast dlist routines)))
-    ((not (xa-air-rt-target-x64-sysv-p target))
-     (xa-append-fast (xa-air-rt-full-merged-forms) (xa-air-rt-w1d-aead-nonx64-stubs)))
-    (t (xa-air-rt-full-merged-forms))))
+    (t
+     (let* ((f0 (xa-air-rt-full-merged-forms))
+            (f1 (if (xa-air-rt-target-x64-sysv-p target) f0 (xa-append-fast f0 (xa-air-rt-w1d-aead-nonx64-stubs)))))
+       (if (xa-air-rt-target-x64-sysv-bmi2-p target) f1 (xa-append-fast f1 (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)))))))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
@@ -293,6 +304,8 @@
                  ("ffi_f64_dot_norm_ptr" 3 "rt_ffi_f64_dot_norm_ptr")
                  ("ffi_alloc_buf" 1 "rt_ffi_alloc_buf")
                  ("ffi_free_buf" 2 "rt_ffi_free_buf")
+                 ("ffi_state_get" 0 "rt_ffi_state_get")
+                 ("ffi_state_set" 1 "rt_ffi_state_set")
                  ("ffi_secret_alloc" 1 "rt_ffi_secret_alloc")
                  ("ffi_zeroize" 2 "rt_ffi_zeroize")
                  ("sys_fd_read_ptr" 3)
@@ -1239,13 +1252,14 @@
                        "rt_sha256_blocks_shani" "rt_crc32c_hw"
                        "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                        "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2"
+                       "rt_ffi_bmi2_probe" "rt_ffi_leb128_dec_bmi2" "rt_ffi_leb128_enc_bmi2"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
                        "rt_err_i64_r8" "rt_err_i64_r9" "rt_err_i64_r10" "rt_err_i64_r11"
                        "rt_err_i64_r12" "rt_err_i64_r13" "rt_err_i64_r14" "rt_err_i64_r15"))
          (globals (list "xa_bss_base" "rt_static_roots_start" "rt_val_t" "rt_val_empty_str"
-                        "rt_user_cli_list" "rt_cli_call_args" "rt_static_roots_end"
+                        "rt_user_cli_list" "rt_cli_call_args" "rt_ffi_state_root" "rt_static_roots_end"
                         "rt_str_empty" "rt_jit_symtab" "rt_opt_sbworker"
                         "rt_dyn_roots_head" "rt_mut_roots_head" "rt_const_roots_head"
                         "rt_arena_stack" "rt_rem_head"

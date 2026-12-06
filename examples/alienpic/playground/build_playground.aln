@@ -81,13 +81,15 @@
          (play-web (list "index.html" "playground.css" "playground_packs.mjs"
                          "playground_wh_worker.mjs" "playground_ml_worker.mjs" "playground_llm_worker.mjs"
                          "playground_wh_client.mjs" "playground_engine.mjs"
-                         "playground_editor.mjs" "playground_app.mjs"))
+                         "playground_editor.mjs" "playground_app.mjs"
+                         "playground_os_host.mjs" "playground_os_ui.mjs"))
          (brand-svgs (list "alien-lockup-dark.svg" "alien-lockup-light.svg"
                            "alien-web-icon.svg" "alien-web-icon-dark.svg"
                            "alien-db-icon.svg" "alien-db-icon-dark.svg"
                            "alien-warehouse-icon.svg" "alien-warehouse-icon-dark.svg"
                            "alien-ml-icon.svg" "alien-ml-icon-dark.svg"
-                           "alien-mobile-icon.svg" "alien-mobile-icon-dark.svg"))
+                           "alien-mobile-icon.svg" "alien-mobile-icon-dark.svg"
+                           "alien-os-icon.svg" "alien-os-icon-dark.svg"))
          (photos (photo-names 23 nil)))
     (need (and (sh/mkdir-p out-dir) (sh/mkdir-p out-assets) (sh/mkdir-p out-brand) (sh/mkdir-p out-packs))
       "mkdir out-dir failed")
@@ -129,6 +131,11 @@
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/llm_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_llm.wasm")))
+    ;; 6b. Build stateful AlienOS microkernel binary (alien_os.wasm from examples/alien_os/os_wasm_live.aln)
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--lib" "--no-macro-cache" "-O2"
+                   "--lib-dir" (cat root "/lib")
+                   "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
+                   "--out-obj" (cat out-dir "/alien_os.wasm")))
     ;; 7. Compile initial alienpic_live.aln -> alienpic_live.ambc
     (let* ((ui-src (read-file (cat play-dir "/alienpic_live.aln")))
            (ambc (match (bc/bc-compile-src ui-src)
@@ -149,10 +156,11 @@
            (wh-gz (gz-bytes (cat out-dir "/alienpic_warehouse.wasm")))
            (ml-gz (gz-bytes (cat out-dir "/alienpic_ml.wasm")))
            (llm-gz (gz-bytes (cat out-dir "/alienpic_llm.wasm")))
+           (os-gz (gz-bytes (cat out-dir "/alien_os.wasm")))
            (ambc-gz (gz-bytes (cat out-dir "/alienpic_live.ambc"))))
-      (print (cat "AlienPic Full-Stack Playground v2 built: out=" out-dir))
+      (print (cat "AlienPic Full-Stack Playground on AlienOS built: out=" out-dir))
       (print (cat "  vm-dev=" (str vm-gz) "B gz  compiler=" (str cmp-gz) "B gz  backend=" (str be-gz) "B gz"))
-      (print (cat "  warehouse=" (str wh-gz) "B gz  ml=" (str ml-gz) "B gz  llm=" (str llm-gz) "B gz  ambc=" (str ambc-gz) "B gz"))
+      (print (cat "  warehouse=" (str wh-gz) "B gz  ml=" (str ml-gz) "B gz  llm=" (str llm-gz) "B gz  os=" (str os-gz) "B gz  ambc=" (str ambc-gz) "B gz"))
       0)))
 
 ;; Parse optional [--out-dir DIR] and [--retrain] flags.

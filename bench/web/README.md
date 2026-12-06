@@ -4,6 +4,10 @@ Reproducible head-to-head server benchmarks comparing **AlienWeb (`exp.web`, pur
 
 All numbers below come from verified runs on commit `944d1f30` (Wave 4) on a Linux x86-64, AMD EPYC Genoa 192-vCPU shared host, except the two Ruby stack rows (commit `57b7f135`, see below). The core suite reports the median of 5 runs; the 14-stack suite and the extended suite report the median of 3 runs. The suites are separate runs under different host load, so the shared arms differ by run-to-run noise (for example AlienWeb W1 is 475k req/s in the core run and 571k req/s in the stacks run).
 
+See also:
+- **TechEmpower-style 5-endpoint HTTP + AlienDB suite**: [`bench/web/techempower/README.md`](techempower/README.md) (`/json`, `/db`, `/queries?queries=20`, `/fortunes`, `/updates?queries=20`), visualized in [`docs/assets/alienweb-benchmarks.svg`](../../docs/assets/alienweb-benchmarks.svg), with the companion strict-typed starter service [`examples/web/starter_api.aln`](../../examples/web/starter_api.aln).
+- **Consolidated AlienWeb test gate**: `make test-web` or `build/alien-runner web` ([`tests/web/run_web_tests.aln`](../../tests/web/run_web_tests.aln): 25 fast / 28 `--full` suites).
+
 ## Workloads
 
 ### Core suite (`run_web_bench.sh`) and 14-stack suite (`run_stacks_bench.sh`)

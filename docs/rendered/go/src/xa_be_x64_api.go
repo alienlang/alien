@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 212 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2781,10 +2781,53 @@ func xaBeX64RtNhrP(callee any) any {
 	)
 }
 
+// Names of the raw-ABI module leaves (`no-tc`, such as Alien-S `call-leaf` targets) among the functions being compiled.
+func xaBeX64LeafFns(funcs any, m any) any {
+	if (funcs == nil) {
+		return m
+	} else if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "no-tc")) {
+		return xaBeX64LeafFns(alTail(funcs), alPut(m, xaAirFnName(alHead(funcs)), true))
+	} else {
+		return xaBeX64LeafFns(alTail(funcs), m)
+	}
+}
+
+// A non-safepoint `call.rt` (site `nogc` hint, no GC/alloc/io effects) to a `no-tc` leaf compiled in the same module:
+// the callee runs without an Alien thread context, so it cannot reach the collector, and the caller's analysis may
+// treat the site as an ordinary call-graph edge whose callee body is then checked transitively.
+func xaBeX64LeafCallP(op any, callee any, attrs any, leafM any) any {
+	return alAnd(
+		(!(leafM == nil)),
+		func() any {
+			return alAnd(
+				alEqual(op, "call.rt"),
+				func() any {
+					return alAnd(
+						alHas(leafM, callee),
+						func() any {
+							return alAnd(
+								pairp(attrs),
+								func() any {
+									return func() any {
+										ng := xaAirVGetAttr(attrs, "nogc")
+										return ((!(ng == nil)) &&
+											(!(alTail(ng) == nil)) &&
+											((alTail(xaAirVAttrEffMask(attrs, 0, nil)) & 28) == 0))
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
 // and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
 // local
-func xaBeX64NhrCallDeps(op any, args any, attrs any, deps any) any {
+func xaBeX64NhrCallDeps(op any, args any, attrs any, deps any, leafM any) any {
 	callee := xaAirVCalleeName(args)
 	if ((callee == nil) || alTruthy(xaAirVHasAttrP(attrs, "safepoint"))) {
 		return nil
@@ -2792,6 +2835,8 @@ func xaBeX64NhrCallDeps(op any, args any, attrs any, deps any) any {
 		return alCons(callee, func() any { if alEq(deps, true) { return nil }; return deps }())
 	} else if alTruthy(xaBeX64RtNhrP(callee)) {
 		return deps
+	} else if alTruthy(xaBeX64LeafCallP(op, callee, attrs, leafM)) {
+		return alCons(callee, func() any { if alEq(deps, true) { return nil }; return deps }())
 	} else {
 		return nil
 	}
@@ -2799,7 +2844,7 @@ func xaBeX64NhrCallDeps(op any, args any, attrs any, deps any) any {
 
 // Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get).
 // local
-func xaBeX64NhrInstDeps(insts any, i any, n any, deps any) any {
+func xaBeX64NhrInstDeps(insts any, i any, n any, deps any, leafM any) any {
 	if ((deps == nil) || (i >= n)) {
 		return deps
 	} else {
@@ -2807,7 +2852,7 @@ func xaBeX64NhrInstDeps(insts any, i any, n any, deps any) any {
 		op := alStr(xaAirInstOp(ins))
 		d1 := func() any {
 			if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "call.rt")) {
-				return xaBeX64NhrCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps)
+				return xaBeX64NhrCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps, leafM)
 			} else if (alEqual(op, "h.const") || alEqual(op, "h.refine")) {
 				return deps
 			} else if alTruthy(stringEqAt(op, 0, "v.")) {
@@ -2830,13 +2875,13 @@ func xaBeX64NhrInstDeps(insts any, i any, n any, deps any) any {
 				return nil
 			}
 		}()
-		return xaBeX64NhrInstDeps(insts, alWrap((i + 1)), n, d1)
+		return xaBeX64NhrInstDeps(insts, alWrap((i + 1)), n, d1, leafM)
 	}
 }
 
 // Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls).
 // local
-func xaBeX64NhrBlkDeps(blocks any, i any, n any, deps any) any {
+func xaBeX64NhrBlkDeps(blocks any, i any, n any, deps any, leafM any) any {
 	if ((deps == nil) || (i >= n)) {
 		return deps
 	} else {
@@ -2849,7 +2894,7 @@ func xaBeX64NhrBlkDeps(blocks any, i any, n any, deps any) any {
 			if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) {
 				return nil
 			} else if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "tailcall.rt")) {
-				return xaBeX64NhrCallDeps(op, args, xaAirTermAttrs(tm), deps)
+				return xaBeX64NhrCallDeps(op, args, xaAirTermAttrs(tm), deps, leafM)
 			} else if (alEqual(op, "ret") ||
 				alEqual(op, "jump") ||
 				alEqual(op, "br") ||
@@ -2862,24 +2907,31 @@ func xaBeX64NhrBlkDeps(blocks any, i any, n any, deps any) any {
 				return nil
 			}
 		}()
-		return xaBeX64NhrBlkDeps(blocks, alWrap((i + 1)), n, xaBeX64NhrInstDeps(ins, 0, xaAirVNinsts(ins), d1))
+		return xaBeX64NhrBlkDeps(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			xaBeX64NhrInstDeps(ins, 0, xaAirVNinsts(ins), d1, leafM),
+			leafM,
+		)
 	}
 }
 
 // Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning.
 // local
-func xaBeX64NhrInit(funcs any, candidates any, edges any) any {
+func xaBeX64NhrInit(funcs any, candidates any, edges any, leafM any) any {
 	if (funcs == nil) {
 		return alCons(candidates, edges)
 	} else {
 		fn := alHead(funcs)
 		nm := xaAirFnName(fn)
 		blocks := xaAirFnBlocks(fn)
-		deps := xaBeX64NhrBlkDeps(blocks, 0, xaAirVNblks(blocks), true)
+		deps := xaBeX64NhrBlkDeps(blocks, 0, xaAirVNblks(blocks), true, leafM)
 		return xaBeX64NhrInit(
 			alTail(funcs),
 			func() any { if alTruthy(deps) { return alPut(candidates, nm, true) }; return candidates }(),
 			func() any { if pairp(deps) { return alCons(alCons(nm, deps), edges) }; return edges }(),
+			leafM,
 		)
 	}
 }
@@ -2887,7 +2939,7 @@ func xaBeX64NhrInit(funcs any, candidates any, edges any) any {
 // Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
 // directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
 func xaBeX64ComputeNhrFns(funcs any) any {
-	init := xaBeX64NhrInit(funcs, map[any]any{}, nil)
+	init := xaBeX64NhrInit(funcs, map[any]any{}, nil, xaBeX64LeafFns(funcs, map[any]any{}))
 	return xaBeX64MapOrNil(xaBeX64SvFixpoint(alTail(init), alHead(init)))
 }
 
@@ -2921,7 +2973,7 @@ func xaBeX64NhrAllSelfP(deps any, selfNm any) any {
 // or purely self-recursive functions.
 func xaBeX64FnLocalNhrP(airFn any) any {
 	blocks := xaAirFnBlocks(airFn)
-	deps := xaBeX64NhrBlkDeps(blocks, 0, xaAirVNblks(blocks), true)
+	deps := xaBeX64NhrBlkDeps(blocks, 0, xaAirVNblks(blocks), true, nil)
 	if (deps == nil) {
 		return nil
 	} else if alEq(deps, true) {
@@ -2931,11 +2983,434 @@ func xaBeX64FnLocalNhrP(airFn any) any {
 	}
 }
 
+// Initial IPRA state `(vec leaf-m name-m lbl-m callee-m)` (no-tc no-heap-regs leaves; callee name and label -> mask;
+// leaves called from inside the module), or nil.
+func xaBeX64IpraInit(funcs any, nhrCtx any) any {
+	nhr := func() any { if pairp(nhrCtx) { return alHead(nhrCtx) }; return nil }()
+	if (!alTruthy(xaCmodMapP(nhr))) {
+		return nil
+	} else {
+		leafM := xaBeX64IpraLeafSet(funcs, nhr, map[any]any{})
+		if (alLen(leafM) == 0) {
+			return nil
+		} else {
+			return []any{leafM, map[any]any{}, map[any]any{}, xaBeX64IpraCallees(funcs, leafM, map[any]any{})}
+		}
+	}
+}
+
+// Leaves in `leaf-m` that some function in `funcs` reaches through a raw leaf call (xa-be-x64-leaf-call-p).
+func xaBeX64IpraCallees(funcs any, leafM any, m any) any {
+	if (funcs == nil) {
+		return m
+	} else {
+		blocks := xaAirFnBlocks(alHead(funcs))
+		return xaBeX64IpraCallees(
+			alTail(funcs),
+			leafM,
+			xaBeX64IpraCalleesBlks(blocks, 0, xaAirVNblks(blocks), leafM, m),
+		)
+	}
+}
+
+// Block walk of xa-be-x64-ipra-callees.
+func xaBeX64IpraCalleesBlks(blocks any, i any, n any, leafM any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blocks, i))
+		return xaBeX64IpraCalleesBlks(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			leafM,
+			xaBeX64IpraCalleesInsts(insts, 0, xaAirVNinsts(insts), leafM, m),
+		)
+	}
+}
+
+// Instruction walk of xa-be-x64-ipra-callees.
+func xaBeX64IpraCalleesInsts(insts any, j any, n any, leafM any, m any) any {
+	if (j >= n) {
+		return m
+	} else {
+		ins := xaAirVInstAt(insts, j)
+		args := xaAirInstArgs(ins)
+		callee := func() any { if pairp(args) { return xaAirVCalleeName(args) }; return nil }()
+		return xaBeX64IpraCalleesInsts(
+			insts,
+			alWrap((j + 1)),
+			n,
+			leafM,
+			func() any {
+				if (stringp(callee) &&
+					alTruthy(xaBeX64LeafCallP(alStr(xaAirInstOp(ins)), callee, xaAirInstAttrs(ins), leafM))) {
+					return alPut(m, callee, true)
+				} else {
+					return m
+				}
+			}(),
+		)
+	}
+}
+
+// True when `m` is a non-empty map (a module-wide fact set rather than a tag like 'local).
+func xaCmodMapP(m any) any {
+	return ((!(m == nil)) && (!symbolp(m)) && (!pairp(m)) && (alLen(m) > 0))
+}
+
+// Names of the `no-tc` functions in `funcs` that the no-heap-regs analysis proved (their r12/r13 are saved) and
+// whose parameters and results are all integers or raw pointers (an FP/SIMD value crosses the call in XMM registers,
+// which the narrowed clobbers never list).
+func xaBeX64IpraLeafSet(funcs any, nhr any, m any) any {
+	if (funcs == nil) {
+		return m
+	} else if (alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "no-tc")) &&
+		alHas(nhr, xaAirFnName(alHead(funcs))) &&
+		alTruthy(xaBeX64IpraIntParamsP(xaAirFnParams(alHead(funcs)))) &&
+		alTruthy(xaBeX64IpraIntTysP(xaAirFnRets(alHead(funcs))))) {
+		return xaBeX64IpraLeafSet(alTail(funcs), nhr, alPut(m, xaAirFnName(alHead(funcs)), true))
+	} else {
+		return xaBeX64IpraLeafSet(alTail(funcs), nhr, m)
+	}
+}
+
+// True for the integer and raw-pointer AIR types that travel in GPRs only.
+func xaBeX64IpraIntTyP(ty any) any {
+	t0 := func() any { if stringp(ty) { return ty }; return alStr(ty) }()
+	return (alEqual(t0, "i64") ||
+		alEqual(t0, "i32") ||
+		alEqual(t0, "i16") ||
+		alEqual(t0, "i8") ||
+		alEqual(t0, "b1") ||
+		alEqual(t0, "ptr"))
+}
+
+// True when every type in the list is an integer or raw pointer type.
+func xaBeX64IpraIntTysP(tys any) any {
+	if (tys == nil) {
+		return true
+	} else if alTruthy(xaBeX64IpraIntTyP(alHead(tys))) {
+		return xaBeX64IpraIntTysP(alTail(tys))
+	} else {
+		return nil
+	}
+}
+
+// True when every `(name type)` parameter has an integer or raw pointer type.
+func xaBeX64IpraIntParamsP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if (pairp(alHead(ps)) &&
+		pairp(alTail(alHead(ps))) &&
+		alTruthy(xaBeX64IpraIntTyP(nth(1, alHead(ps))))) {
+		return xaBeX64IpraIntParamsP(alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+// True when every call argument is an integer literal or an integer/pointer variable.
+func xaBeX64IpraIntArgsP(args any, valtbl any) any {
+	if (args == nil) {
+		return true
+	} else if alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")) {
+		return xaBeX64IpraIntArgsP(alTail(args), valtbl)
+	} else if (alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+		alTruthy(xaBeX64IpraIntTyP(xaAirVOpType(alHead(args), valtbl)))) {
+		return xaBeX64IpraIntArgsP(alTail(args), valtbl)
+	} else {
+		return nil
+	}
+}
+
+// True when every `(name type)` destination has an integer or raw pointer type.
+func xaBeX64IpraIntDstsP(ds any) any {
+	if (ds == nil) {
+		return true
+	} else if alTruthy(xaBeX64IpraIntTyP(xaAirVDstType(alHead(ds)))) {
+		return xaBeX64IpraIntDstsP(alTail(ds))
+	} else {
+		return nil
+	}
+}
+
+// Records the clobber mask of a just-compiled leaf under its name and every entry label of its IR.
+func xaBeX64IpraRecord(ipra any, fn any, ir any) any {
+	if ((ipra == nil) || (!(alHas(alVecRef(ipra, 0), xaAirFnName(fn))))) {
+		return ipra
+	} else {
+		mask := xaBeX64IpraIrMask(ir, xaBeX64IpraOwnLbls(ir, map[any]any{}), alVecRef(ipra, 2), 0)
+		if (mask < 0) {
+			return ipra
+		} else {
+			return []any{
+				alVecRef(ipra, 0),
+				alPut(alVecRef(ipra, 1), xaAirFnName(fn), mask),
+				xaBeX64IpraPutLbls(ir, mask, alVecRef(ipra, 2)),
+				alVecRef(ipra, 3),
+			}
+		}
+	}
+}
+
+// String labels defined in a function's IR (its entry label and aliases).
+func xaBeX64IpraOwnLbls(ir any, m any) any {
+	if (ir == nil) {
+		return m
+	} else if ((alHead(alHead(ir)) == 0) && stringp(nth(1, alHead(ir)))) {
+		return xaBeX64IpraOwnLbls(alTail(ir), alPut(m, nth(1, alHead(ir)), true))
+	} else {
+		return xaBeX64IpraOwnLbls(alTail(ir), m)
+	}
+}
+
+// Maps every string label defined in `ir` to `mask`.
+func xaBeX64IpraPutLbls(ir any, mask any, m any) any {
+	if (ir == nil) {
+		return m
+	} else if ((alHead(alHead(ir)) == 0) && stringp(nth(1, alHead(ir)))) {
+		return xaBeX64IpraPutLbls(alTail(ir), mask, alPut(m, nth(1, alHead(ir)), mask))
+	} else {
+		return xaBeX64IpraPutLbls(alTail(ir), mask, m)
+	}
+}
+
+// Mask contribution of a call or jump target: local numeric labels and the function's own labels add nothing, a
+// no-return runtime error entry never comes back, a recorded leaf adds its mask, anything else is unknown (-1).
+func xaBeX64IpraTgtMask(tgt any, own any, lblM any) any {
+	if numberp(tgt) {
+		return 0
+	} else if (!stringp(tgt)) {
+		return -1
+	} else if alHas(own, tgt) {
+		return 0
+	} else if alTruthy(xaBeX64NoreturnRtP(tgt)) {
+		return 0
+	} else if alHas(lblM, tgt) {
+		return alGet(lblM, tgt)
+	} else {
+		return -1
+	}
+}
+
+// GPRs (read or) written by one final IR instruction for IPRA, or -1 when it is outside the audited set or writes
+// an FP/SIMD register.
+func xaBeX64IpraInsMask(ins any, own any, lblM any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 9:
+		return xaBeX64IpraTgtMask(nth(1, ins), own, lblM)
+	case 5, 6:
+		return xaBeX64IpraTgtMask(nth(2, ins), own, lblM)
+	case 7, 8:
+		return xaBeX64IpraTgtMask(nth(1, ins), own, lblM)
+	case 20, 21, 75:
+		return 0
+	case 18, 19, 57:
+		return alWrap(alShl(1, nth(1, ins)))
+	case 79, 92:
+		return -1
+	default:
+		return xaBeX64CcwInsGprMask(ins)
+	}
+}
+
+// Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
+// every function's own frame), or -1 as soon as one instruction is unknown.
+func xaBeX64IpraIrMask(ir any, own any, lblM any, acc any) any {
+	if (ir == nil) {
+		return (acc & 4039)
+	} else {
+		m := xaBeX64IpraInsMask(alHead(ir), own, lblM)
+		if (m < 0) {
+			return -1
+		} else {
+			return xaBeX64IpraIrMask(alTail(ir), own, lblM, (acc | m))
+		}
+	}
+}
+
+// Caller-saved allocatable GPR names by register number (r11 is the reserved scratch and never allocated).
+func xaBeX64IpraGprName(r any) any {
+	__xar_case_k := r
+	switch __xar_case_k {
+	case 0:
+		return "rax"
+	case 1:
+		return "rcx"
+	case 2:
+		return "rdx"
+	case 6:
+		return "rsi"
+	case 7:
+		return "rdi"
+	case 8:
+		return "r8"
+	case 9:
+		return "r9"
+	case 10:
+		return "r10"
+	default:
+		return nil
+	}
+}
+
+// Register names for the bits of `mask` among `regs`.
+func xaBeX64IpraMaskNames(regs any, mask any, acc any) any {
+	if (regs == nil) {
+		return reverse(acc)
+	} else if ((mask & alWrap(alShl(1, alHead(regs)))) == 0) {
+		return xaBeX64IpraMaskNames(alTail(regs), mask, acc)
+	} else {
+		return xaBeX64IpraMaskNames(alTail(regs), mask, alCons(xaBeX64IpraGprName(alHead(regs)), acc))
+	}
+}
+
+// Mask of the first `n` SysV integer argument registers (rdi rsi rdx rcx r8 r9), written by the call setup.
+func xaBeX64IpraArgMask(n any) any {
+	__xar_case_k := n
+	switch __xar_case_k {
+	case 0:
+		return 0
+	case 1:
+		return 128
+	case 2:
+		return 192
+	case 3:
+		return 196
+	case 4:
+		return 198
+	case 5:
+		return 454
+	default:
+		return 966
+	}
+}
+
+// Narrow the MIR clobbers of every eligible raw leaf call (see xa-be-x64-ipra-site-mask) in `mir` (the
+// xa-be-x64-build-mir-nogc result). MIR block i and instruction j mirror AIR block i, instruction j.
+func xaBeX64IpraApply(mir any, airFn any, ipraM any) any {
+	blocks := xaAirFnBlocks(airFn)
+	if ((ipraM == nil) ||
+		(alLen(ipraM) == 0) ||
+		alTruthy(xaAirRaBlocksHaveHandlerP(blocks, 0, xaAirVNblks(blocks)))) {
+		return mir
+	} else {
+		mfn := nth(0, mir)
+		return alCons(vecSet(
+			mfn,
+			3,
+			xaBeX64IpraApplyBlks(
+				blocks,
+				0,
+				xaAirVNblks(blocks),
+				xaAirRaMfnBlks(mfn),
+				ipraM,
+				xaAirFnValtbl(airFn),
+			),
+		), alTail(mir))
+	}
+}
+
+// Rewrites the MIR blocks for xa-be-x64-ipra-apply, returning the updated block vector.
+func xaBeX64IpraApplyBlks(blocks any, i any, n any, mblks any, ipraM any, valtbl any) any {
+	if (i >= n) {
+		return mblks
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blocks, i))
+		mb := alVecRef(mblks, i)
+		ms := xaAirRaMblkMinsts(mb)
+		ms1 := xaBeX64IpraApplyInsts(insts, 0, xaAirVNinsts(insts), ms, ipraM, valtbl)
+		return xaBeX64IpraApplyBlks(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			func() any { if alEq(ms1, ms) { return mblks }; return vecSet(mblks, i, vecSet(mb, 4, ms1)) }(),
+			ipraM,
+			valtbl,
+		)
+	}
+}
+
+// Replaces each eligible call minst by a plain (non-call) instruction with the narrowed explicit clobbers, returning
+// the updated instruction vector.
+func xaBeX64IpraApplyInsts(insts any, j any, n any, minsts any, ipraM any, valtbl any) any {
+	if (j >= n) {
+		return minsts
+	} else {
+		mi := alVecRef(minsts, j)
+		mask := xaBeX64IpraSiteMask(xaAirVInstAt(insts, j), mi, ipraM, valtbl)
+		return xaBeX64IpraApplyInsts(
+			insts,
+			alWrap((j + 1)),
+			n,
+			func() any {
+				if (mask >= 0) {
+					return vecSet(
+						minsts,
+						j,
+						xaAirRaMkMinst(
+							alVecRef(mi, 0),
+							alVecRef(mi, 1),
+							alVecRef(mi, 2),
+							alCons("flags", xaBeX64IpraMaskNames([]any{0, 1, 2, 6, 7, 8, 9, 10}, mask, nil)),
+							0,
+						),
+					)
+				} else {
+					return minsts
+				}
+			}(),
+			ipraM,
+			valtbl,
+		)
+	}
+}
+
+// Clobbered GPR mask of an eligible site, or -1: a `nogc` call.rt (no GC/alloc/io effects) with at most six
+// integer/pointer arguments and results to a recorded leaf, whose MIR is a plain call (flag 2 only: no safepoint,
+// cold-call or other bits). Clearing that flag only changes the allocator's crossing and clobber sets: frame layout,
+// stack alignment and frameless decisions come from the AIR scan (xa-be-x64-scan-fn-frame), which still sees the call.
+func xaBeX64IpraSiteMask(ins any, mi any, ipraM any, valtbl any) any {
+	args := xaAirInstArgs(ins)
+	callee := func() any { if pairp(args) { return xaAirVCalleeName(args) }; return nil }()
+	if (stringp(callee) &&
+		alHas(ipraM, callee) &&
+		(alVecRef(mi, 4) == 2) &&
+		(xaListLen(alTail(args)) <= 6) &&
+		alTruthy(xaBeX64IpraIntArgsP(alTail(args), valtbl)) &&
+		alTruthy(xaBeX64IpraIntDstsP(xaAirInstDsts(ins))) &&
+		alTruthy(xaBeX64LeafCallP(alStr(xaAirInstOp(ins)), callee, xaAirInstAttrs(ins), ipraM))) {
+		return (alGet(ipraM, callee) | (1 | xaBeX64IpraArgMask(xaListLen(alTail(args)))))
+	} else {
+		return -1
+	}
+}
+
 // Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts.
 func xaBeX64CompileFnWithFactsNhr(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any) any {
+	return xaBeX64CompileFnWithFactsIpra(
+		airLFn,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target,
+		svM,
+		nogcFns,
+		nhrCtx,
+		nil,
+	)
+}
+
+// As xa-be-x64-compile-fn-with-facts-nhr, also narrowing the clobbers of raw leaf calls to the callee masks in `ipra-m`.
+func xaBeX64CompileFnWithFactsIpra(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, ipraM any) any {
 	wideSite := xaBeX64WideAbiSite(airLFn)
 	if (wideSite == nil) {
-		return xaBeX64CompileFnRaSvTdNhr(
+		return xaBeX64CompileFnRaSvTdIpra(
 			airLFn,
 			fnLblMap,
 			dataMap,
@@ -2947,6 +3422,7 @@ func xaBeX64CompileFnWithFactsNhr(airLFn any, fnLblMap any, dataMap any, cmod an
 			nil,
 			nogcFns,
 			nhrCtx,
+			ipraM,
 		)
 	} else {
 		return xaAirErr(alCat("x64 SIMD: 256-bit vector crosses a function boundary as ", alCat(wideSite, alCat(" in ", alStr(xaAirFnName(airLFn))))))
@@ -2990,14 +3466,19 @@ func xaBeX64MapOrNil(m any) any {
 // is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
 // larger. The O(N) fast allocator does neither.
 func xaBeX64RaRemat(airFn0 any, fastRaP any, checkP any, target any, nogcFns any) any {
+	return xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, nil)
+}
+
+// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
+func xaBeX64RaRematIpra(airFn0 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
-	mir0 := xaBeX64BuildMirNogc(airFn, target, nogcFns)
+	mir0 := xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()
 	fn1 := func() any { if alTruthy(fastRaP) { return nil }; return xaAirRaRematFn(airFn, nth(0, mir0), ra0, target) }()
 	if (fn1 == nil) {
 		return []any{airFn, mir0, ra0}
 	} else {
-		mir1 := xaBeX64BuildMirNogc(fn1, target, nogcFns)
+		mir1 := xaBeX64IpraApply(xaBeX64BuildMirNogc(fn1, target, nogcFns), fn1, ipraM)
 		ra1 := xaAirRaAllocateOpts(nth(0, mir1), target, checkP)
 		if alTruthy(xaAirRaRematBetterP(ra0, ra1)) {
 			return []any{fn1, mir1, ra1}
@@ -3010,6 +3491,24 @@ func xaBeX64RaRemat(airFn0 any, fastRaP any, checkP any, target any, nogcFns any
 // Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
 // `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
 func xaBeX64CompileFnRaSvTdNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any) any {
+	return xaBeX64CompileFnRaSvTdIpra(
+		airLFn0,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target0,
+		svM,
+		td,
+		nogcFns,
+		nhrCtx,
+		nil,
+	)
+}
+
+// xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+func xaBeX64CompileFnRaSvTdIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any, ipraM any) any {
 	fn0Name := xaAirFnName(airLFn0)
 	nhrTag := func() any { if pairp(nhrCtx) { return alHead(nhrCtx) }; return nhrCtx }()
 	nhrTgt := func() any { if pairp(nhrCtx) { return alTail(nhrCtx) }; return nil }()
@@ -3049,7 +3548,7 @@ func xaBeX64CompileFnRaSvTdNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			return alPut(nogcFns, fn0Name, true)
 		}
 	}()
-	rm := xaBeX64RaRemat(airLFn0, fastRaP, checkP, target, effNogc)
+	rm := xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM)
 	airLFn := nth(0, rm)
 	mirRes := nth(1, rm)
 	mfn := nth(0, mirRes)
@@ -3224,13 +3723,14 @@ func xaBeX64DataQuote(kind any, lbl any, payload any, cm any) any {
 	}
 }
 
-// Compile each function with the same module facts, while threading updated intern tables.
+// Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
+// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
 // local
-func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, acc any) any {
+func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, ipra any, acc any) any {
 	if (funcs == nil) {
 		return xaAirOk([]any{reverse(acc), cmod})
 	} else {
-		res := xaBeX64CompileFnWithFactsNhr(
+		res := xaBeX64CompileFnWithFactsIpra(
 			alHead(funcs),
 			fnLblMap,
 			dataMap,
@@ -3241,6 +3741,7 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 			svM,
 			nogcFns,
 			nhrCtx,
+			func() any { if (ipra == nil) { return nil }; return alVecRef(ipra, 1) }(),
 		)
 		if alTruthy(xaAirErrP(res)) {
 			return res
@@ -3259,14 +3760,26 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 				svM,
 				nogcFns,
 				nhrCtx,
-				alCons(fnIr, acc),
+				xaBeX64IpraRecord(ipra, alHead(funcs), fnIr),
+				alCons(xaBeX64IpraAlign(ipra, alHead(funcs), fnIr), acc),
 			)
 		}
 	}
 }
 
+// Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
+// function entries; entry points called only from outside the module keep the packed layout.
+func xaBeX64IpraAlign(ipra any, fn any, ir any) any {
+	if ((ipra == nil) || (!(alHas(alVecRef(ipra, 3), xaAirFnName(fn))))) {
+		return ir
+	} else {
+		return alCons([]any{51}, ir)
+	}
+}
+
 // Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, acc any) any {
+	nhrCtx := xaBeX64MkNhrCtx(funcs, target)
 	return xaBeX64CompileModLoopFacts(
 		funcs,
 		fnLblMap,
@@ -3277,7 +3790,8 @@ func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, 
 		target,
 		svM,
 		xaBeX64ComputeNogcFns(funcs),
-		xaBeX64MkNhrCtx(funcs, target),
+		nhrCtx,
+		func() any { if alTruthy(fastRaP) { return nil }; return xaBeX64IpraInit(funcs, nhrCtx) }(),
 		acc,
 	)
 }

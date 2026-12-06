@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 18 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 20 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6,6 +6,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Return the environment key read once when the DEFER ring mode is chosen.
 # local
@@ -14,7 +15,8 @@ def xa_acr_upb_data_forms():
         [sym("data"), "acr_d_env_uring_pbuf", "raw", "ALIEN_ACR_URING_PBUF="],
         [sym("data"), "acr_d_env_uring_send_all", "raw", "ALIEN_ACR_URING_SEND_ALL="],
         [sym("data"), "acr_d_env_uring_accept", "raw", "ALIEN_ACR_URING_ACCEPT="],
-        [sym("data"), "acr_d_env_uring_batch", "raw", "ALIEN_ACR_URING_BATCH="]
+        [sym("data"), "acr_d_env_uring_batch", "raw", "ALIEN_ACR_URING_BATCH="],
+        [sym("data"), "acr_d_env_uring_send_pool_cap", "raw", "ALIEN_ACR_URING_SEND_POOL_CAP="]
     ]
 
 # Return the provided-buffer-ring lifecycle routines: mode choice, setup, teardown and
@@ -125,6 +127,31 @@ def xa_acr_upb_ring_routines():
                         [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_accept_ok"]],
                         0,
                         sym("accept")
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("pc"),
+                            sym("i64"),
+                            [
+                                sym("call"),
+                                "rt_acr_parse_env_u64",
+                                [sym("val->i64"), [sym("data"), "acr_d_env_uring_send_pool_cap"]],
+                                30,
+                                4194304,
+                                0,
+                                8388608
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("store-rel"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_cap"]],
+                        0,
+                        [sym("+"), [sym("shr"), sym("pc"), 16], 1]
                     ]
                 ],
                 [sym("ret"), 12801]
@@ -313,6 +340,7 @@ def xa_acr_upb_ring_routines():
                     [[sym("m"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 4096]]],
                     [sym("if"), [sym("!="), sym("m"), 0], [sym("sys-void"), sym("munmap"), sym("m"), 524288]]
                 ],
+                [sym("call-void"), "rt_acr_upb_stg_drain"],
                 [sym("sys-void"), sym("munmap"), sym("r"), 8192]
             ]
         ],
@@ -1708,7 +1736,7 @@ def xa_acr_upb_accept_actor_routines():
                     [sym("=="), 1, 1],
                     [
                         sym("if"),
-                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 48], 0],
+                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 32], 0],
                         [sym("ret"), -1000]
                     ],
                     [
@@ -1727,7 +1755,7 @@ def xa_acr_upb_accept_actor_routines():
                             [
                                 sym("or"),
                                 [sym("=="), sym("r"), 0],
-                                [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 48], 0]
+                                [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 32], 0]
                             ],
                             [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("sb")], [sym("ret"), -1000]]
                         ],
@@ -2071,7 +2099,7 @@ def xa_acr_upb_accept_actor_routines():
                 ],
                 [
                     sym("if"),
-                    [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48], 0],
+                    [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32], 0],
                     [sym("ret"), -1]
                 ],
                 [
@@ -2080,13 +2108,14 @@ def xa_acr_upb_accept_actor_routines():
                     [sym("call-void"), "rt_spin_lock", sym("lk")],
                     [
                         sym("let"),
-                        [[sym("a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48]]],
+                        [[sym("a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]],
                         [
                             sym("if"),
                             [
                                 sym("and"),
                                 [sym("!="), sym("a"), 0],
-                                [sym("!="), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")], 0]
+                                [sym("!="), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")], 0],
+                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24], 0]
                             ],
                             [
                                 sym("if"),
@@ -2099,7 +2128,7 @@ def xa_acr_upb_accept_actor_routines():
                                         [sym("<"), sym("out"), 0],
                                         [
                                             sym("progn"),
-                                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, 0],
+                                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32, 0],
                                             [sym("sys-void"), sym("munmap"), sym("a"), 266240]
                                         ]
                                     ]
@@ -2433,17 +2462,21 @@ def xa_acr_upb_accept_close_routines():
                     [[sym("ep"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")]]],
                     [
                         sym("if"),
-                        [sym("!="), sym("ep"), 0],
+                        [
+                            sym("and"),
+                            [sym("!="), sym("ep"), 0],
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24], 0]
+                        ],
                         [
                             sym("progn"),
                             [sym("call-void"), "rt_acr_upb_accept_detach_locked", sym("r"), sym("a")],
                             [
                                 sym("let"),
-                                [[sym("old"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48]]],
+                                [[sym("old"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]],
                                 [
                                     sym("if"),
                                     [sym("=="), sym("old"), 0],
-                                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, sym("a")],
+                                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32, sym("a")],
                                     [
                                         sym("progn"),
                                         [
@@ -3751,6 +3784,20 @@ def xa_acr_upb_cancel_routines():
                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_accept_ok"]], 0]
                 ]
             ],
+            [sym("if"), [sym("=="), sym("which"), 40], [sym("tailcall"), "rt_acr_upb_stg_cached"]],
+            [
+                sym("if"),
+                [sym("=="), sym("which"), 41],
+                [
+                    sym("ret"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("=="), sym("which"), 42],
+                [sym("ret"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_cnt"]], 0]]
+            ],
             [
                 sym("if"),
                 [
@@ -4436,7 +4483,7 @@ def xa_acr_upb_read_routines():
                     [sym("and"), [sym("=="), [sym("and"), sym("sbl"), 1], 0], [sym("!="), sym("rel"), 0]],
                     [
                         sym("let"),
-                        [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                        [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 144, 0],
                         [
                             sym("store"),
@@ -4652,10 +4699,10 @@ def xa_acr_upb_read_routines():
                         ],
                         [
                             sym("let"),
-                            [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0]]],
+                            [[sym("m"), sym("i64"), [sym("call"), "rt_acr_upb_stg_get"]]],
                             [
                                 sym("if"),
-                                [sym("and"), [sym(">"), sym("m"), 0], [sym("u<="), sym("m"), -4096]],
+                                [sym("!="), sym("m"), 0],
                                 [
                                     sym("let"),
                                     [
@@ -4665,7 +4712,7 @@ def xa_acr_upb_read_routines():
                                             [sym("call"), "rt_acr_upb_read_staged", sym("th"), sym("fd"), sym("m"), sym("limit"), sym("tmo_ms")]
                                         ]
                                     ],
-                                    [sym("sys-void"), sym("munmap"), sym("m"), 65536],
+                                    [sym("call-void"), "rt_acr_upb_stg_put", sym("m")],
                                     [sym("ret"), sym("v")]
                                 ]
                             ]
@@ -4831,9 +4878,13 @@ def xa_acr_upb_spill_routines():
                 [
                     sym("if"),
                     [
-                        sym("!="),
-                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 131071],
-                        [sym("+"), sym("fd"), 1]
+                        sym("or"),
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 131071],
+                            [sym("+"), sym("fd"), 1]
+                        ],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24], 1]
                     ],
                     [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret")]]
                 ],
@@ -5044,30 +5095,32 @@ def xa_acr_upb_spill_routines():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("let"),
-                [[sym("p"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]],
+                [
+                    [sym("kind"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24]],
+                    [sym("p"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]
+                ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32, 0],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 40, 0],
                 [
                     sym("if"),
-                    [sym("u>"), sym("p"), 1],
-                    [
-                        sym("sys-void"),
-                        sym("munmap"),
-                        sym("p"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0]
-                    ]
-                ],
-                [
-                    sym("let"),
-                    [[sym("a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48]]],
+                    [sym("=="), sym("kind"), 0],
                     [
                         sym("if"),
-                        [sym("!="), sym("a"), 0],
+                        [sym("!="), sym("p"), 0],
                         [
                             sym("progn"),
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, 0],
-                            [sym("call-void"), "rt_acr_upb_accept_clear_locked", 0, sym("a")],
-                            [sym("sys-void"), sym("munmap"), sym("a"), 266240]
+                            [sym("call-void"), "rt_acr_upb_accept_clear_locked", 0, sym("p")],
+                            [sym("sys-void"), sym("munmap"), sym("p"), 266240]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("p"), 1],
+                        [
+                            sym("sys-void"),
+                            sym("munmap"),
+                            sym("p"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0]
                         ]
                     ]
                 ]
@@ -5600,6 +5653,178 @@ def xa_acr_upb_splice_routines():
         ]
     ]
 
+# Return the staging slab pool: a lock-free array of up to 128 cached 64 KiB mappings (default 4 MiB, set by
+# ALIEN_ACR_URING_SEND_POOL_CAP in bytes, 0 disables) so > 4 KiB io_uring writes and large reads map nothing per call.
+# local
+def xa_acr_upb_stg_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_upb_stg_get",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("n"),
+                        sym("i64"),
+                        [
+                            sym("-"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_cap"]], 0],
+                            1
+                        ]
+                    ],
+                    [sym("base"), sym("i64"), [sym("sym-addr"), "acr_upb_stg_slots"]],
+                    [sym("i"), sym("i64"), 0]
+                ],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("n")],
+                    [
+                        sym("let"),
+                        [[sym("sp"), sym("i64"), [sym("+"), sym("base"), [sym("shl"), sym("i"), 3]]]],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 0], 0],
+                            [
+                                sym("let"),
+                                [[sym("p"), sym("i64"), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("sp")], 0, 0]]],
+                                [sym("if"), [sym("!="), sym("p"), 0], [sym("ret"), sym("p")]]
+                            ]
+                        ]
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ],
+                [
+                    sym("let"),
+                    [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0]]],
+                    [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
+                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0, 1],
+                    [sym("ret"), sym("m")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_upb_stg_put",
+            [[sym("p"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("=="), sym("p"), 0], [sym("ret")]],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("n"),
+                        sym("i64"),
+                        [
+                            sym("-"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_cap"]], 0],
+                            1
+                        ]
+                    ],
+                    [sym("base"), sym("i64"), [sym("sym-addr"), "acr_upb_stg_slots"]],
+                    [sym("i"), sym("i64"), 0]
+                ],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("n")],
+                    [
+                        sym("let"),
+                        [[sym("sp"), sym("i64"), [sym("+"), sym("base"), [sym("shl"), sym("i"), 3]]]],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 0], 0],
+                            [
+                                sym("let-mv"),
+                                [[sym("_old"), sym("i64")], [sym("ok"), sym("b1")]],
+                                [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("sp")], 0, 0, sym("p")],
+                                [sym("if"), sym("ok"), [sym("ret")]]
+                            ]
+                        ]
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ],
+                [sym("sys-void"), sym("munmap"), sym("p"), 65536]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_upb_stg_drain",
+            None,
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let"),
+                [[sym("base"), sym("i64"), [sym("sym-addr"), "acr_upb_stg_slots"]], [sym("i"), sym("i64"), 0]],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), 128],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("p"),
+                                sym("i64"),
+                                [
+                                    sym("xchg"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("+"), sym("base"), [sym("shl"), sym("i"), 3]]],
+                                    0,
+                                    0
+                                ]
+                            ]
+                        ],
+                        [sym("if"), [sym("!="), sym("p"), 0], [sym("sys-void"), sym("munmap"), sym("p"), 65536]]
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ],
+                [sym("ret")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_upb_stg_cached",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("base"), sym("i64"), [sym("sym-addr"), "acr_upb_stg_slots"]],
+                    [sym("i"), sym("i64"), 0],
+                    [sym("c"), sym("i64"), 0]
+                ],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), 128],
+                    [
+                        sym("if"),
+                        [
+                            sym("!="),
+                            [
+                                sym("load-acq"),
+                                sym("i64"),
+                                [sym("i64->ptr"), [sym("+"), sym("base"), [sym("shl"), sym("i"), 3]]],
+                                0
+                            ],
+                            0
+                        ],
+                        [sym("set!"), sym("c"), [sym("+"), sym("c"), 1]]
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ],
+                [sym("ret"), sym("c")]
+            ]
+        ]
+    ]
+
 # Return the SEND routines: staged chunk loop, the write hook and the synchronous tail
 # that finishes a write whose ring retired mid-transfer without resending any byte.
 # local
@@ -5887,17 +6112,12 @@ def xa_acr_upb_send_routines():
                     [
                         sym("stg"),
                         sym("i64"),
-                        [
-                            sym("if"),
-                            [sym("!="), sym("big"), 0],
-                            [sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0],
-                            sym("sbuf")
-                        ]
+                        [sym("if"), [sym("!="), sym("big"), 0], [sym("call"), "rt_acr_upb_stg_get"], sym("sbuf")]
                     ]
                 ],
                 [
                     sym("if"),
-                    [sym("or"), [sym("<="), sym("stg"), 0], [sym("u>"), sym("stg"), -4096]],
+                    [sym("=="), sym("stg"), 0],
                     [
                         sym("tailcall"),
                         "rt_acr_upb_write_sync",
@@ -5945,7 +6165,7 @@ def xa_acr_upb_send_routines():
                         [
                             sym("progn"),
                             [sym("if"), [sym("!="), sym("sbl"), 0], [sym("call-void"), "rt_spin_unlock", sym("sbl")]],
-                            [sym("if"), [sym("!="), sym("big"), 0], [sym("sys-void"), sym("munmap"), sym("stg"), 65536]],
+                            [sym("if"), [sym("!="), sym("big"), 0], [sym("call-void"), "rt_acr_upb_stg_put", sym("stg")]],
                             [
                                 sym("tailcall"),
                                 "rt_acr_upb_write_sync",
@@ -5973,7 +6193,16 @@ def xa_acr_upb_send_routines():
                             sym("off0")
                         ],
                         [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 40, -1],
-                        [sym("if"), [sym("!="), sym("big"), 0], [sym("sys-void"), sym("munmap"), sym("stg"), 65536]],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("big"), 0],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("status"), 0],
+                                [sym("call-void"), "rt_acr_upb_stg_put", sym("stg")],
+                                [sym("sys-void"), sym("munmap"), sym("stg"), 65536]
+                            ]
+                        ],
                         [
                             sym("let"),
                             [
@@ -6156,6 +6385,7 @@ def xa_acr_upb_routines():
             xa_acr_upb_read_routines(),
             xa_acr_upb_spill_routines(),
             xa_acr_upb_splice_routines(),
+            xa_acr_upb_stg_routines(),
             xa_acr_upb_send_routines()
         ]
     )
@@ -6237,6 +6467,10 @@ def xa_acr_upb_expected_sigs():
         ["rt_acr_upb_splice_pre", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
         ["rt_acr_tcp_splice_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_splice_pipe", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_upb_stg_get", None, ["i64"]],
+        ["rt_acr_upb_stg_put", ["i64"], None],
+        ["rt_acr_upb_stg_drain", None, None],
+        ["rt_acr_upb_stg_cached", None, ["i64"]],
         ["rt_acr_upb_send_loop", ["i64", "i64", "i64", "val", "i64", "i64", "i64"], ["i64", "i64"]],
         ["rt_acr_upb_send_sync", ["i64", "i64", "val", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_write_sync", ["i64", "i64", "val", "i64", "i64"], ["val"]],
@@ -6245,11 +6479,20 @@ def xa_acr_upb_expected_sigs():
         ["rt_acr_upb_write", ["i64", "i64", "val", "i64"], ["val"]]
     ]
 
-# Return the trailing uring-only .data IR: the issuer-rejection counter and the requested
-# buffer count. Emitters place it after all other data so no epoll offset moves.
+# Prepend n zero quads to the reversed data IR acc (the staging slab pool slots).
+# local
+def xa_acr_upb_zero_quads(acc, n):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_acr_upb_zero_quads(xa_asm(acc, quad_data(0)), al_wrap((n - 1)))
+
+# Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the
+# staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
+# offset moves.
 def xa_acr_upb_uring_data_ir():
     return reverse(
-        xa_asm(
+        xa_acr_upb_zero_quads(xa_asm(
             None,
             label("acr_uring_eexist"),
             quad_data(0),
@@ -6258,7 +6501,12 @@ def xa_acr_upb_uring_data_ir():
             label("acr_uring_batch_on"),
             quad_data(0),
             label("acr_uring_accept_ok"),
-            quad_data(0)
-        )
+            quad_data(0),
+            label("acr_upb_stg_cap"),
+            quad_data(0),
+            label("acr_upb_stg_miss"),
+            quad_data(0),
+            label("acr_upb_stg_slots")
+        ), 128)
     )
 

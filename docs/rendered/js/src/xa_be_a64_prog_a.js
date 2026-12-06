@@ -354,6 +354,8 @@ function xaBeA64RtDataGlobalsBaseCore() {
     [sym("u64"), 7n],
     [sym("lbl"), "rt_cli_call_args"],
     [sym("u64"), 7n],
+    [sym("lbl"), "rt_ffi_state_root"],
+    [sym("u64"), 7n],
     [sym("lbl"), "rt_static_roots_end"],
     [sym("lbl"), "rt_cli_argc"],
     [sym("u64"), 0n],

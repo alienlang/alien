@@ -1303,6 +1303,10 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"}
 	} else if alEqual(name, "ffi-free-buf") {
 		return []any{2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"}
+	} else if alEqual(name, "ffi-state-get") {
+		return []any{0, "rt_ffi_state_get", "rt_clo_ffi_state_get"}
+	} else if alEqual(name, "ffi-state-set") {
+		return []any{1, "rt_ffi_state_set", "rt_clo_ffi_state_set"}
 	} else if alEqual(name, "ffi-secret-alloc") {
 		return []any{1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"}
 	} else if alEqual(name, "ffi-zeroize!") {

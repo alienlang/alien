@@ -5271,7 +5271,7 @@ func xaAcrReactorUringEntryRoutines() any {
 									[]any{
 										alSym("let*"),
 										[]any{
-											[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}},
+											[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}},
 											[]any{
 												alSym("sample"),
 												alSym("i64"),
@@ -5417,7 +5417,7 @@ func xaAcrReactorUringEntryRoutines() any {
 											[]any{
 												alSym("ns"),
 												alSym("i64"),
-												[]any{alSym("-"), alSym("next"), []any{alSym("call"), "rt_w1s_now_ns"}},
+												[]any{alSym("-"), alSym("next"), []any{alSym("call"), "rt_acr_now_ns"}},
 											},
 										},
 										[]any{
@@ -5949,7 +5949,7 @@ func xaAcrReactorCloseRoutines() any {
 						[]any{alSym(">="), alSym("i"), 64},
 						[]any{
 							alSym("progn"),
-							[]any{alSym("set!"), alSym("now"), []any{alSym("call"), "rt_w1s_now_ns"}},
+							[]any{alSym("set!"), alSym("now"), []any{alSym("call"), "rt_acr_now_ns"}},
 							[]any{
 								alSym("if"),
 								[]any{alSym("=="), alSym("t0"), 0},

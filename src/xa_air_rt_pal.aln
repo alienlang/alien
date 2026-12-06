@@ -76,6 +76,8 @@
     (list 'data "rt_d_ffi_oob" "string" "FFI: length or capacity out of bounds\n")
     (list 'data "rt_d_ffi_not_u8v_or_str" "string" "FFI: expected u8-vec or str\n")
     (list 'data "rt_d_ffi_ptr_ovf" "string" "FFI: pointer arithmetic overflow\n")
+    (list 'data "rt_d_ffi_state_thread" "string" "FFI: ffi-state-get/set requires main thread\n")
+    (list 'data "rt_d_ffi_bmi2_flags" "raw" '(0 0 0 0 0 0 0 0))
     (list 'data "rt_d_pow10_16" "raw"
       (xa-air-rt-pal-u64s-bytes
         '(4607182418800017408 4621819117588971520 4636737291354636288 4652007308841189376
