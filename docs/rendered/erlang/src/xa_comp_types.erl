@@ -1907,7 +1907,7 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                             false -> case ((Argc =:= 1) andalso (Hn =:= "symbol-to-string")) of
                                                 true -> "sym";
                                                 false -> case ((Argc =:= 1) andalso (Hn =:= "number-to-string")) of
-                                                    true -> "num";
+                                                    true -> "int";
                                                     false -> case ((Argc =:= 2) andalso (Idx =:= 0) andalso (Hn =:= "send")) of
                                                         true -> "pid";
                                                         false -> case ((Argc =:= 2) andalso (Idx =:= 0) andalso (Hn =:= "has")) of
@@ -2331,13 +2331,13 @@ xa_typ_pairp_env_loop(Stk, Env, State) ->
             end
     end.
 
-%% Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+%% Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 %% `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 xa_typ_chk_bi_args(Hn, Argc, Args, Idx, Env, State) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> true;
         false ->
-            Tk = xa_typ_builtin_arg_type(Hn, Argc, Idx),
+            Tk = xa_typ_bi_argk(Hn, Argc, Args, Idx, Env, State),
             case (not (Tk =:= 0)) of
                 true -> Ta = xa_typ_infer_val(al_car(Args), Env, State),
                 Ok = case ((Hn =:= "symbol-to-string") andalso (Argc =:= 1)) of
@@ -7219,37 +7219,40 @@ xa_gtyp_ev_scan(Stk, Tbl, Bad, N) ->
                 );
                 false -> case (al_null((is_list(X) andalso X =/= [])) orelse al_null(xa_proper_list_p(X))) of
                     true -> xa_gtyp_ev_scan(Rem, Tbl, Bad, N1);
-                    false -> case al_null(is_atom(al_car(X))) of
-                        true -> xa_gtyp_ev_scan(xa_gtyp_ev_push(X, inv, Rem), Tbl, Bad, N1);
-                        false -> Hs = string:lowercase(al_str(al_car(X))),
-                        Hit = xa_avl_get(string:lowercase(al_str(al_car(X))), Tbl),
-                        case (Hs =:= "fn") of
-                            true -> Ps = xa_nth_safe(1, X),
-                            xa_gtyp_ev_scan(
-                                xa_gtyp_ev_push(
-                                    al_cdr(al_cdr(X)),
-                                    Pol,
-                                    case al_truthy(xa_proper_list_p(Ps)) of
-                                        true -> xa_gtyp_ev_push(Ps, xa_gtyp_ev_flip(Pol), Rem);
-                                        false -> Rem
-                                    end
-                                ),
-                                Tbl,
-                                Bad,
-                                N1
-                            );
-                            false -> case al_truthy(xa_str_in(Hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future")) of
-                                true -> xa_gtyp_ev_scan(xa_gtyp_ev_push(al_cdr(X), Pol, Rem), Tbl, Bad, N1);
-                                false -> case (Hs =:= "map") of
-                                    true -> xa_gtyp_ev_scan(
-                                        xa_gtyp_ev_push(al_cdr(al_cdr(X)), Pol, xa_gtyp_ev_push([xa_nth_safe(1, X)], inv, Rem)),
-                                        Tbl,
-                                        Bad,
-                                        N1
-                                    );
-                                    false -> case (not (Hit =:= nil orelse Hit =:= [])) of
-                                        true -> xa_gtyp_ev_scan(xa_gtyp_ev_push_nom(al_cdr(X), al_cdr(Hit), Pol, Rem), Tbl, Bad, N1);
-                                        false -> xa_gtyp_ev_scan(xa_gtyp_ev_push(al_cdr(X), inv, Rem), Tbl, Bad, N1)
+                    false -> case al_truthy(xa_eff_list_targ_p(X)) of
+                        true -> xa_gtyp_ev_scan(xa_gtyp_ev_push(X, Pol, Rem), Tbl, Bad, N1);
+                        false -> case al_null(is_atom(al_car(X))) of
+                            true -> xa_gtyp_ev_scan(xa_gtyp_ev_push(X, inv, Rem), Tbl, Bad, N1);
+                            false -> Hs = string:lowercase(al_str(al_car(X))),
+                            Hit = xa_avl_get(string:lowercase(al_str(al_car(X))), Tbl),
+                            case (Hs =:= "fn") of
+                                true -> Ps = xa_nth_safe(1, X),
+                                xa_gtyp_ev_scan(
+                                    xa_gtyp_ev_push(
+                                        al_cdr(al_cdr(X)),
+                                        Pol,
+                                        case al_truthy(xa_proper_list_p(Ps)) of
+                                            true -> xa_gtyp_ev_push(Ps, xa_gtyp_ev_flip(Pol), Rem);
+                                            false -> Rem
+                                        end
+                                    ),
+                                    Tbl,
+                                    Bad,
+                                    N1
+                                );
+                                false -> case al_truthy(xa_str_in(Hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future")) of
+                                    true -> xa_gtyp_ev_scan(xa_gtyp_ev_push(al_cdr(X), Pol, Rem), Tbl, Bad, N1);
+                                    false -> case (Hs =:= "map") of
+                                        true -> xa_gtyp_ev_scan(
+                                            xa_gtyp_ev_push(al_cdr(al_cdr(X)), Pol, xa_gtyp_ev_push([xa_nth_safe(1, X)], inv, Rem)),
+                                            Tbl,
+                                            Bad,
+                                            N1
+                                        );
+                                        false -> case (not (Hit =:= nil orelse Hit =:= [])) of
+                                            true -> xa_gtyp_ev_scan(xa_gtyp_ev_push_nom(al_cdr(X), al_cdr(Hit), Pol, Rem), Tbl, Bad, N1);
+                                            false -> xa_gtyp_ev_scan(xa_gtyp_ev_push(al_cdr(X), inv, Rem), Tbl, Bad, N1)
+                                        end
                                     end
                                 end
                             end
@@ -7294,11 +7297,11 @@ xa_gtyp_ev_pass(Decls, Tbl, Changed) ->
             end
     end.
 
-%% Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
-%% reaches a stable table.
+%% Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+%% (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
 xa_gtyp_ev_fix(Decls, Tbl, Rounds) ->
     case (Rounds =< 0) of
-        true -> Tbl;
+        true -> nil;
         false ->
             R = xa_gtyp_ev_pass(Decls, Tbl, nil),
             case al_truthy(al_car(R)) of
@@ -7327,7 +7330,7 @@ xa_gtyp_effvar_tbl(Keys, St0) ->
             Decls = xa_gtyp_effvar_decls(Keys, St0, nil),
             case (Decls =:= nil orelse Decls =:= []) of
                 true -> nil;
-                false -> xa_gtyp_ev_fix(Decls, xa_gtyp_ev_seed(Decls, nil), (xa_list_len(Decls) + 1))
+                false -> xa_gtyp_ev_fix(Decls, xa_gtyp_ev_seed(Decls, nil), (xa_gtyp_ev_nparams(Decls, 0) + 1))
             end
     end.
 
@@ -9209,9 +9212,9 @@ xa_gtyp_member_kind(M) ->
     end.
 
 %% Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
-%% conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
-%% empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
-%% union narrowing sound.
+%% conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+%% vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+%% are what keeps false-branch union narrowing sound.
 xa_gtyp_pred_kind_must_p(Bn, K) ->
     case (K =:= nil orelse K =:= []) of
         true -> nil;
@@ -9223,34 +9226,31 @@ xa_gtyp_pred_kind_must_p(Bn, K) ->
                     true -> ((K =:= "i64") orelse (K =:= "int"));
                     false -> case (Bn =:= "integerp") of
                         true -> ((K =:= "i64") orelse (K =:= "int"));
-                        false -> case (Bn =:= "fixnump") of
-                            true -> (K =:= "i64");
-                            false -> case (Bn =:= "symbolp") of
-                                true -> (K =:= "sym");
-                                false -> case (Bn =:= "slicep") of
-                                    true -> (K =:= "slice");
-                                    false -> case (Bn =:= "strbufp") of
-                                        true -> (K =:= "strbuf");
-                                        false -> case (Bn =:= "pidp") of
-                                            true -> (K =:= "pid");
-                                            false -> case (Bn =:= "pairp") of
-                                                true -> nil;
-                                                false -> case (Bn =:= "mapp") of
-                                                    true -> (K =:= "map");
-                                                    false -> case (Bn =:= "pvecp") of
-                                                        true -> (K =:= "pvec");
-                                                        false -> case (Bn =:= "functionp") of
-                                                            true -> (K =:= "fn");
-                                                            false -> case (Bn =:= "futurep") of
-                                                                true -> (K =:= "future");
-                                                                false -> case (Bn =:= "vecp") of
-                                                                    true -> xa_str_in(K, "vec", "tuple", "struct");
-                                                                    false -> case (Bn =:= "__xa_plain_vec_p") of
-                                                                        true -> xa_str_in(K, "vec", "tuple");
-                                                                        false -> case al_truthy(xa_str_in(Bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) of
-                                                                            true -> (K =:= al_sub(Bn, 0, (al_len(Bn) - 1)));
-                                                                            false -> nil
-                                                                        end
+                        false -> case (Bn =:= "symbolp") of
+                            true -> (K =:= "sym");
+                            false -> case (Bn =:= "slicep") of
+                                true -> (K =:= "slice");
+                                false -> case (Bn =:= "strbufp") of
+                                    true -> (K =:= "strbuf");
+                                    false -> case (Bn =:= "pidp") of
+                                        true -> (K =:= "pid");
+                                        false -> case (Bn =:= "pairp") of
+                                            true -> nil;
+                                            false -> case (Bn =:= "mapp") of
+                                                true -> (K =:= "map");
+                                                false -> case (Bn =:= "pvecp") of
+                                                    true -> (K =:= "pvec");
+                                                    false -> case (Bn =:= "functionp") of
+                                                        true -> (K =:= "fn");
+                                                        false -> case (Bn =:= "futurep") of
+                                                            true -> (K =:= "future");
+                                                            false -> case (Bn =:= "vecp") of
+                                                                true -> xa_str_in(K, "vec", "tuple", "struct");
+                                                                false -> case (Bn =:= "__xa_plain_vec_p") of
+                                                                    true -> xa_str_in(K, "vec", "tuple");
+                                                                    false -> case al_truthy(xa_str_in(Bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) of
+                                                                        true -> (K =:= al_sub(Bn, 0, (al_len(Bn) - 1)));
+                                                                        false -> nil
                                                                     end
                                                                 end
                                                             end
@@ -18406,13 +18406,13 @@ end, Dyn);
     end
 end, Dyn1_5);
                                                                                                 false -> case al_truthy(xa_str_in(Hn_1, "+", "-", "*", "/")) of
-                                                                                                    true -> Dyn2_2 = xa_gtyp_chk_num_args(Hn_1, ArgVals, State, Dyn1_5),
+                                                                                                    true -> Dyn2_2 = xa_gtyp_chk_num_ops(Hn_1, ArgVals, State, Dyn1_5),
                                                                                                     al_cons(case (Argc > 0) of
     true -> xa_gtyp_num_res_type(ArgVals, al_car(Dyn2_2), "i64");
     false -> "i64"
 end, Dyn2_2);
-                                                                                                    false -> case al_truthy(xa_str_in(Hn_1, "<", "<=", ">", ">=")) of
-                                                                                                        true -> Dyn2_3 = xa_gtyp_chk_num_args(Hn_1, ArgVals, State, Dyn1_5),
+                                                                                                    false -> case al_truthy(xa_str_in(Hn_1, "<", "<=", ">", ">=", "=")) of
+                                                                                                        true -> Dyn2_3 = xa_gtyp_chk_num_ops(Hn_1, ArgVals, State, Dyn1_5),
                                                                                                         al_cons("bool", Dyn2_3);
                                                                                                         false -> al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn_1, Argc)), Dyn1_5)
                                                                                                     end

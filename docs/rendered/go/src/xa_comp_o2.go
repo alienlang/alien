@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4461,6 +4461,34 @@ func xaO2TrySinkSlice(vname any, rhs any, scope any, mset any, globs any, rhsSha
 				return nil
 			}
 		}
+	}
+}
+
+// Lowercase constructor name of a parameterized impl's target `(C a ...)`, or nil when the target is not one.
+func xaTrBimplChead(ty any) any {
+	if (pairp(ty) && alTruthy(xaProperListP(ty)) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+		return stringDowncase(alStr(alHead(ty)))
+	} else {
+		return nil
+	}
+}
+
+// Metadata record of one `(impl ...)` form for the unit's XIF1 interface: a concrete impl keys its record by the
+// target type, a parameterized one by the target constructor plus its own constraint slot, which is what lets the
+// linker reject two units implementing one trait for one whole constructor.
+func xaTrImplAnyMeta(f any, hdr any) any {
+	if alTruthy(xaTrPimplFormP(f)) {
+		th := nth(2, f)
+		return xaTrImplMeta(
+			f,
+			stringDowncase(alStr(alHead(th))),
+			xaTrBimplChead(func() any { if pairp(alTail(th)) { return nth(1, th) }; return nil }()),
+			nth(1, f),
+		)
+	} else if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil)) && pairp(alTail(hdr))) {
+		return xaTrImplMeta(f, stringDowncase(alStr(alHead(hdr))), xaTrTyname(nth(1, hdr)), nil)
+	} else {
+		return nil
 	}
 }
 

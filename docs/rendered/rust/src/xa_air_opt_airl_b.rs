@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -497,6 +497,132 @@ pub fn xa_air_opt_gvn_prefix(insts: Val, i: Val, end: Val, acc: Val) -> Val {
     }
 }
 
+/// True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
+/// `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
+/// classified by their underlying expression key so complementary branch facts stay consistent.
+pub fn xa_air_opt_gvn_key_mem_p(key: String) -> Val {
+    if (!stringp(key)) {
+        None
+    } else {
+        let n = key.len();
+        let off = (if ((n > 0) && (al_at(key, 0) == 63)) { 1 } else { 0 });
+        if (n >= al_wrap((off + 7))) {
+            if (al_at(key, off) == 108) {
+                if (al_at(key, al_wrap((off + 1))) == 46) {
+                    al_or(
+                        if (al_at(key, al_wrap((off + 2))) == 108) {
+                            if (al_at(key, al_wrap((off + 3))) == 111) {
+                                if (al_at(key, al_wrap((off + 4))) == 97) {
+                                    if (al_at(key, al_wrap((off + 5))) == 100) {
+                                        {
+                                            let c6 = al_at(key, al_wrap((off + 6)));
+                                            (
+                                                (c6 == 58) ||
+                                                ((c6 == 120) && ((n >= al_wrap((off + 8))) && (al_at(key, al_wrap((off + 7))) == 58)))
+                                            )
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        },
+                        || (
+                            (n >= al_wrap((off + 10))) &&
+                            (
+                                (al_at(key, al_wrap((off + 2))) == 116) &&
+                                (
+                                    (al_at(key, al_wrap((off + 3))) == 99) &&
+                                    (
+                                        (al_at(key, al_wrap((off + 4))) == 46) &&
+                                        (
+                                            (al_at(key, al_wrap((off + 5))) == 108) &&
+                                            (
+                                                (al_at(key, al_wrap((off + 6))) == 111) &&
+                                                (
+                                                    (al_at(key, al_wrap((off + 7))) == 97) &&
+                                                    ((al_at(key, al_wrap((off + 8))) == 100) && (al_at(key, al_wrap((off + 9))) == 58))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when a stored pmap entry's dst type is safe to live across a call-level barrier without triggering
+/// AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
+/// are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
+/// dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+pub fn xa_air_opt_gvn_entry_safe_across_call_p(ent: Val) -> Val {
+    if pairp(ent) {
+        if pairp(tail(ent)) {
+            {
+                let ty = nth(1, ent);
+                ((ty == "val") || (ty == "b1"))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
+/// whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
+/// are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
+pub fn xa_air_opt_gvn_filter_keys(keys: Val, src: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        let k = head(keys);
+        let h = xa_sb_get(k, src);
+        let ent = (if h.is_none() { None } else { tail(h) });
+        let keep = if (!ent.is_none()) {
+            if (!al_truthy(&(xa_air_opt_gvn_key_mem_p(k)))) {
+                xa_air_opt_gvn_entry_safe_across_call_p(ent)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_air_opt_gvn_filter_keys(tail(keys), src, (if al_truthy(&(keep)) { xa_air_opt_pmap_put(acc, k, ent) } else { acc }))
+    }
+}
+
+/// Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
+/// (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
+/// survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
+/// Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+pub fn xa_air_opt_gvn_filter_pure(pm: Val) -> Val {
+    let m = pm[0];
+    if (m.len() == 0) {
+        pm
+    } else {
+        xa_air_opt_gvn_filter_keys(map_keys(m), m, xa_air_opt_pmap_empty())
+    }
+}
+
 /// Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 /// invalidate it (including raw stores that may alias TC), and joins require a common definition.
 pub fn xa_air_opt_gvn_sandbox_key(args: Val, attrs: Val) -> Val {
@@ -572,7 +698,7 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
         let sub_chg = (if al_truthy(&(chg)) { chg } else { (!(al_eq(orig, ins))) });
         if key.is_none() {
             let next = if (al_truthy(&(av_nonempty)) && al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs)))) {
-                xa_air_opt_pmap_empty()
+                xa_air_opt_gvn_filter_pure(av)
             } else {
                 av
             };

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 315 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 326 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6788,6 +6788,147 @@ pub fn xa_chk_trait_args(args: Val, rem: Val) -> Val {
             let _dok = xa_chk_decl_loop(vec![it]);
             xa_chk_trait_args(tail(args), rem)
         }
+    }
+}
+
+/// Counts the `!`-prefixed effect parameters of one declaration's type-parameter list.
+pub fn xa_gtyp_ev_neff(tps: Val, n: Val) -> Val {
+    if pairp(tps).is_none() {
+        n
+    } else {
+        xa_gtyp_ev_neff(tail(tps), if (stringp(head(tps)) && (head(tps).len() > 1) && (al_at(head(tps), 0) == 33)) {
+            (n + 1)
+        } else {
+            n
+        })
+    }
+}
+
+/// Total effect parameters across every variance declaration: each changing fixpoint pass demotes at least one of
+/// them, so this count plus one bounds `xa-gtyp-ev-fix` without ever truncating a converging iteration.
+pub fn xa_gtyp_ev_nparams(decls: Val, n: Val) -> Val {
+    if decls.is_none() {
+        n
+    } else {
+        xa_gtyp_ev_nparams(tail(decls), xa_gtyp_ev_neff(nth(1, head(decls)), n))
+    }
+}
+
+/// Folds one normalized operand base into the exactness class of an arithmetic or comparison call: `exact` while
+/// every known operand is `i64`/`int`, `f64` while every one is `f64`, nil while none is known, and `bad` on a
+/// `num` operand or an exact-with-float mix, both of which the runtime, `alien-verify` and Lean 4 reject.
+pub fn xa_num_exact_join(acc: Val, t0: Val) -> Val {
+    if al_eq(acc, sym("bad")) {
+        sym("bad")
+    } else if (t0 == "num") {
+        sym("bad")
+    } else if ((t0 == "i64") || (t0 == "int")) {
+        if (acc.is_none() || al_eq(acc, sym("exact"))) {
+            sym("exact")
+        } else {
+            sym("bad")
+        }
+    } else if (t0 == "f64") {
+        if (acc.is_none() || al_eq(acc, sym("f64"))) {
+            sym("f64")
+        } else {
+            sym("bad")
+        }
+    } else {
+        acc
+    }
+}
+
+/// The one diagnostic both passes raise when an arithmetic or comparison call mixes exactness.
+pub fn xa_num_exact_err(fname: Val, hn: Val) -> Val {
+    panic!("{}", concat("Type error in ", concat(fname, concat(": operands of ", concat(hn, " must be all exact integers or all f64")))));
+}
+
+/// Exactness class of a generic-pass builtin call's already-inferred argument types.
+pub fn xa_gtyp_num_fold(args: Val, subst: Val, acc: Val) -> Val {
+    if args.is_none() {
+        acc
+    } else {
+        xa_gtyp_num_fold(tail(args), subst, xa_num_exact_join(acc, xa_gtyp_deref(head(args), subst)))
+    }
+}
+
+/// Argument gate of the generic arithmetic and comparison builtins: the exactness rule, then the known-non-numeric
+/// check (`=` keeps its gradual argument contract and is held only to exactness).
+pub fn xa_gtyp_chk_num_ops(hn: Val, args: Val, state: Val, dyn_: Val) -> Val {
+    let _x = if al_eq(xa_gtyp_num_fold(args, head(dyn_), None), sym("bad")) {
+        xa_num_exact_err(state[0], hn)
+    } else {
+        true
+    };
+    if (hn == "=") {
+        dyn_
+    } else {
+        xa_gtyp_chk_num_args(hn, args, state, dyn_)
+    }
+}
+
+/// Exactness class of a Pass A builtin call's operands, read through the generic checker's base normalization.
+pub fn xa_typ_num_fold(args: Val, env: Val, state: Val, acc: Val) -> Val {
+    if pairp(args).is_none() {
+        acc
+    } else {
+        xa_typ_num_fold(tail(args), env, state, xa_num_exact_join(acc, xa_gtyp_norm_base(xa_typ_infer_val(head(args), env, state))))
+    }
+}
+
+/// Expected argument type at position `idx` of a builtin call, gated by the all-operand exactness rule of the
+/// arithmetic and comparison builtins: at position 0 a `num` operand or an exact-with-float mix is rejected
+/// before any single position is checked, because the runtime traps on both.
+pub fn xa_typ_bi_argk(hn: Val, argc: Val, args: Val, idx: Val, env: Val, state: Val) -> Val {
+    let _x = if ((idx == 0) &&
+            al_truthy(&(xa_str_in(hn, "+", "-", "*", "/", "<", "<=", ">", ">=", "="))) &&
+            al_eq(xa_typ_num_fold(args, env, state, None), sym("bad"))) {
+        xa_num_exact_err(head(state), hn)
+    } else {
+        true
+    };
+    xa_typ_builtin_arg_type(hn, argc, idx)
+}
+
+/// Lowercase names of a symbol list, dropping every element that is not a symbol.
+pub fn xa_tr_lows(xs: Val, acc: Val) -> Val {
+    if pairp(xs).is_none() {
+        reverse(acc)
+    } else {
+        xa_tr_lows(tail(xs), (if symbolp(head(xs)) { cons(string_downcase(head(xs).to_string()), acc) } else { acc }))
+    }
+}
+
+/// Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
+/// parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+pub fn xa_tr_bimpl_cons(xs: Val, acc: Val) -> Val {
+    if pairp(xs).is_none() {
+        reverse(acc)
+    } else {
+        let e = if (pairp(head(xs)) && al_truthy(&(xa_proper_list_p(head(xs))))) {
+            xa_tr_lows(head(xs), None)
+        } else {
+            None
+        };
+        xa_tr_bimpl_cons(tail(xs), (if (xa_list_len(e) >= 2) { cons(e, acc) } else { acc }))
+    }
+}
+
+/// Validates the optional constraint slot of a seeded `__xa_impl_meta` record, mirroring
+/// `xal-xif-impl-constraints-p` in `tools/xa_xao_linker.aln` so both ends accept the same records.
+pub fn xa_tr_valid_impl_cons_p(cs: Val) -> Val {
+    if cs.is_none() {
+        true
+    } else if pairp(cs).is_none() {
+        None
+    } else if (pairp(head(cs)) &&
+        al_truthy(&(xa_proper_list_p(head(cs)))) &&
+        (xa_list_len(head(cs)) >= 2) &&
+        al_truthy(&(xa_tr_valid_supers_p(head(cs))))) {
+        xa_tr_valid_impl_cons_p(tail(cs))
+    } else {
+        None
     }
 }
 

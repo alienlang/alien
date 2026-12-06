@@ -11004,7 +11004,7 @@ func xatPrivateGroupP(linker any, td any) any {
 				[]any{
 					"set -eu; export PATH=/usr/bin:/bin",
 					"lkb=$1; d=$(mktemp -d -- \"$2/o.XXXXXX\") || { echo unknown; exit 0; }",
-					"lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln",
+					"lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln",
 					"[ -f \"$lk\" ] || { echo unknown; exit 0; }",
 					"ext() { sed -n \"s/^ *\\\"\\($2() .*\\)\\\"\\$/\\1/p\" \"$1\" | sed 's/\\\\\\([\"\\\\]\\)/\\1/g'; }",
 					"ext \"$lk\" pgdecide > \"$d/odec\"; ext \"$lk\" pgsafe > \"$d/osafe\"",
@@ -11061,7 +11061,7 @@ func xatCheckXaoAncestorsShared(linker any, comp any, td any, key any, manifest 
 		return "XAO test could not create shared primary-group directory"
 	} else if alEqual(private, "unknown") {
 		xatSkip(
-			"tools/xa_xao_linker.aln source",
+			"tools/xao_linker/xa_xao_objects.aln source",
 			"XAO group-writable ancestor accept/reject expectation",
 			td,
 		)
@@ -15290,7 +15290,7 @@ func xatPgFixturesScript() any {
 	return stringJoin(
 		[]any{
 			"lkb=$1; clb=$2; d=$3",
-			"lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/xa_cli.aln",
+			"lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
 			"[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77",
 			"set -eu",
 			"export PATH=/usr/bin:/bin",
@@ -15355,7 +15355,7 @@ func xatSecPgFixtures(linker any, cli any, td any) any {
 		return "pgsafe fixtures: cannot create temp dir"
 	} else if (alHead(res) == 77) {
 		xatSkip(
-			"tools/xa_xao_linker.aln and tools/xa_cli.aln sources",
+			"tools/xao_linker/xa_xao_objects.aln and tools/alien_cli/xa_cli_compile.aln sources",
 			"XAO private-group pgsafe fixture tests",
 			td,
 		)
@@ -15398,7 +15398,7 @@ func xatSecToolchainA15(cli any, comp any, td any, linker any) any {
 	res := sysExec([]any{"/bin/sh", "-c", script, "_", cli, comp, td, priv}, "")
 	if alEqual(priv, "unknown") {
 		xatSkip(
-			"tools/xa_xao_linker.aln source (private-group oracle returned unknown)",
+			"tools/xao_linker/xa_xao_objects.aln source (private-group oracle returned unknown)",
 			"XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)",
 			td,
 		)
@@ -22767,7 +22767,7 @@ func xatP19Src() any {
 			"        (xa-try (lambda () (+ (p19-id 2) (p19-id (f64 \"1.5\")))))",
 			"        (xa-try (lambda () (< (p19-id (f64 \"1.5\")) (p19-id 2))))",
 			"        (xa-try (lambda () (/ (p19-id 3) (p19-id (f64 \"1.5\")))))",
-			"        (xa-try (lambda () (* (f64 \"1.5\") 2)))))",
+			"        (xa-try (lambda () (* (f64 \"1.5\") (p19-id 2))))))",
 			"(def p19-f64-unsup () !try (let ((a (f64 \"1.5\")) (b (f64 \"2.5\")) (da (p19-id (f64 \"1.5\"))) (db (p19-id (f64 \"2.5\")))) (list (xa-try (lambda () (<= a b))) (xa-try (lambda () (>= a b))) (xa-try (lambda () (- a))) (xa-try (lambda () (<= da db))) (xa-try (lambda () (>= da db))) (xa-try (lambda () (- da))) (xa-try (lambda () (if (<= da db) 1 2))) (xa-try (lambda () (if (>= da db) 1 2))))))",
 			"(def p19-ap1 (n) (if (= n 0) 0 (apply p19-ap1 (list (- n 1)))))",
 			"(def p19-ap2 (n acc) (if (= n 0) acc (apply p19-ap2 (- n 1) (list (+ acc 1)))))",
