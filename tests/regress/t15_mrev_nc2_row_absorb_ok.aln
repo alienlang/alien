@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 merge review NC2: a row variable still absorbs plain extra fields.
+(def (f r) ((x (record (:a i64) &open r))) -> i64 (get x ':a))
+(def main () -> i64 (f (map ':a 1 ':b 2)))
