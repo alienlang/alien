@@ -1,4 +1,4 @@
-;;; tests/db/verify_txns.aln -- Pure AlienDB transaction, SI, WAL FSM, TAO fence & sharding contracts
+;;; tests/db/verify_txns.aln -- Pure AlienDB transaction, SI, WAL FSM, AlienGraph fence & sharding contracts
 ;;; Verified mechanically by BOTH `build/alien --verify-native` AND `build/alien --verify` (Lean 4, 0 sorry).
 
 ;; Pure account debit transition proving non-negative balance and monotonic non-increase.
@@ -59,16 +59,16 @@
     ((= op 4) (if (and (= in-txn 1) (= frame-tx cur-tx)) 0 -1))
     (t -1)))
 
-;; Pure TAO follower refill-version fence: accepts cache refill (1) iff refill-ver >= inv-ver, rejecting stale refills (0).
-(def tao-refill-fence ((refill-ver i64 (>= refill-ver 0)) (inv-ver i64 (>= inv-ver 0)))
+;; Pure AlienGraph follower refill-version fence: accepts cache refill (1) iff refill-ver >= inv-ver, rejecting stale refills (0).
+(def graph-refill-fence ((refill-ver i64 (>= refill-ver 0)) (inv-ver i64 (>= inv-ver 0)))
     -> (i64 (and (or (= result 0) (= result 1))
                  (or (= result 0) (>= refill-ver inv-ver))
                  (or (= result 1) (< refill-ver inv-ver))))
   (if (>= refill-ver inv-ver) 1 0))
 
-;; Pure TAO association count transition proving O(1) assoc_count stays non-negative without fix61 overflow.
-(def tao-assoc-count-step ((cnt i64 (and (>= cnt 0) (<= cnt 1000000000000000000)))
-                           (is-add i64) (already-present i64)) -> (i64 (and (>= result 0) (<= result (+ cnt 1))))
+;; Pure AlienGraph edge count transition proving O(1) edge_count stays non-negative without fix61 overflow.
+(def graph-edge-count-step ((cnt i64 (and (>= cnt 0) (<= cnt 1000000000000000000)))
+                            (is-add i64) (already-present i64)) -> (i64 (and (>= result 0) (<= result (+ cnt 1))))
   (cond
     ((= is-add 1) (if (= already-present 1) cnt (+ cnt 1)))
     ((and (= already-present 1) (> cnt 0)) (- cnt 1))
@@ -88,6 +88,6 @@
            (+ (schema-clamp-tier 9)
               (+ (si-commit-guard-ok 1 2 2 10 12 0)
                  (+ (if (>= (wal-fsm-step 0 0 1 1) 0) 1 0)
-                    (+ (tao-refill-fence 7 5)
-                       (+ (tao-assoc-count-step 3 1 0)
+                    (+ (graph-refill-fence 7 5)
+                       (+ (graph-edge-count-step 3 1 0)
                           (shard-normalize-mod 8 -3))))))))))

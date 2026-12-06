@@ -1,5 +1,5 @@
 ;;; tests/db/fuzz_db_test.aln -- Deterministic differential and corruption fuzzing for AlienDB
-;;; Exercises persistent indexes, binary recovery, SI schedules, SQL validation, and TAO graph invariants.
+;;; Exercises persistent indexes, binary recovery, SI schedules, SQL validation, and AlienGraph invariants.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -8,7 +8,7 @@
 (import exp.db.wal :as wal)
 (import exp.db.sql_render :as sr)
 (import exp.db.sql_compat :as sc)
-(import exp.db.tao :as tao)
+(import exp.db.graph :as gr)
 
 ;; Report one failed invariant without aborting the remaining fuzz phases.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -665,76 +665,76 @@
     (let ((s1 (res/result-unwrap-or (st/db-snap-put snap 1 (fuzz-row i (fx- (fxmod (fx* i 7) 11) 5))) snap)))
       (sql-snap-loop s1 (fx+ i 1) n))))
 
-;; Compare TAO count/range and inverse symmetry for one adjacency list.
-(def- tao-invariant-p ((s tao/TaoStore) (a i64) (ty sym) (inv sym)) -> bool
-  (let ((edges (tao/tao-assoc-range s a ty 0 1000)))
-    (and (fx= (tao/tao-assoc-count s a ty) (len edges))
+;; Compare AlienGraph count/range and inverse symmetry for one adjacency list.
+(def- graph-invariant-p ((s gr/GraphStore) (a i64) (ty sym) (inv sym)) -> bool
+  (let ((edges (gr/graph-edge-range s a ty 0 1000)))
+    (and (fx= (gr/graph-edge-count s a ty) (len edges))
          (inverse-edges-p s edges inv))))
 
 ;; Verify every edge has its exact registered inverse with matching time and payload.
-(def- inverse-edges-p ((s tao/TaoStore) (edges (list tao/TaoAssoc)) (inv sym)) -> bool
+(def- inverse-edges-p ((s gr/GraphStore) (edges (list gr/GraphEdge)) (inv sym)) -> bool
   (if (null edges)
     t
     (let* ((e (car edges))
-           (back (tao/tao-assoc-get s (tao/taoassoc-id2 e) inv (list (tao/taoassoc-id1 e)))))
+           (back (gr/graph-edge-get s (gr/graphedge-id2 e) inv (list (gr/graphedge-id1 e)))))
       (and (fx= (len back) 1)
-           (fx= (tao/taoassoc-time (car back)) (tao/taoassoc-time e))
-           (equal (tao/taoassoc-data (car back)) (tao/taoassoc-data e))
+           (fx= (gr/graphedge-time (car back)) (gr/graphedge-time e))
+           (equal (gr/graphedge-data (car back)) (gr/graphedge-data e))
            (inverse-edges-p s (cdr edges) inv)))))
 
 ;; Run random add, overwrite, and delete operations over distinct and self-inverse types.
-(def- tao-loop ((s tao/TaoStore) (seed i64) (left i64)) -> bool
+(def- graph-loop ((s gr/GraphStore) (seed i64) (left i64)) -> bool
   (if (fx<= left 0)
     t
     (let* ((s1 (rng-next seed))
            (a (fxmod s1 9))
            (b (fxmod (rng-next s1) 9))
            (selfp (fx= (fxmod s1 2) 0))
-           (ty (if selfp 'friend 'follows))
-           (inv (if selfp 'friend 'followed_by))
+           (ty (if selfp 'peer 'links_to))
+           (inv (if selfp 'peer 'linked_from))
            (delp (fx= (fxmod s1 4) 0))
-           (s2 (if delp (tao/tao-assoc-delete s a ty b)
-                 (tao/tao-assoc-add s a ty b (fxmod (rng-next (rng-next s1)) 1000) (cat "e" (str s1))))))
-      (and (tao-invariant-p s2 a ty inv)
-           (tao-invariant-p s2 b inv ty)
-           (tao-loop s2 s1 (fx- left 1))))))
+           (s2 (if delp (gr/graph-edge-del s a ty b)
+                 (gr/graph-edge-add s a ty b (fxmod (rng-next (rng-next s1)) 1000) (cat "e" (str s1))))))
+      (and (graph-invariant-p s2 a ty inv)
+           (graph-invariant-p s2 b inv ty)
+           (graph-loop s2 s1 (fx- left 1))))))
 
 ;; A self-inverse self-loop is one physical edge and consumes one version per mutation.
-(def- tao-self-loop-p ((base tao/TaoStore)) -> bool
+(def- graph-self-loop-p ((base gr/GraphStore)) -> bool
   (let* ((id (dbt/DB-I61-MIN))
-         (added (tao/tao-assoc-add base id 'friend id (dbt/DB-I61-MAX) "first"))
-         (updated (tao/tao-assoc-add added id 'friend id (dbt/DB-I61-MIN) "updated"))
-         (removed (tao/tao-assoc-delete updated id 'friend id))
-         (tomb (tao/tao-edge-state removed id 'friend id))
-         (replay (tao/tao-assoc-apply-versioned removed id 'friend id 2 nil 0 "stale"))
-         (two-kinds (tao/tao-assoc-add base id 'follows id 0 "pair")))
-    (and (fx= (tao/taostore-op-seq added) 1)
-         (fx= (tao/tao-list-version added id 'friend) 1)
-         (fx= (tao/tao-list-version updated id 'friend) 2)
-         (fx= (tao/tao-list-version removed id 'friend) 3)
-         (not (null tomb)) (tao/taoedgestate-tombstone tomb) (fx= (tao/taoedgestate-ver tomb) 3)
-         (fx= (tao/tao-assoc-count updated id 'friend) 1)
-         (null (tao/tao-assoc-time-range updated id 'friend (dbt/DB-I61-MAX) (dbt/DB-I61-MAX) 1))
-         (fx= (len (tao/tao-assoc-time-range updated id 'friend (dbt/DB-I61-MIN) (dbt/DB-I61-MIN) 1)) 1)
-         (null (tao/tao-assoc-range updated id 'friend (dbt/DB-I61-MAX) (dbt/DB-I61-MAX)))
-         (fx= (tao/tao-assoc-count replay id 'friend) 0)
-         (fx= (tao/tao-assoc-count two-kinds id 'follows) 1)
-         (fx= (tao/tao-assoc-count two-kinds id 'followed_by) 1))))
+         (added (gr/graph-edge-add base id 'peer id (dbt/DB-I61-MAX) "first"))
+         (updated (gr/graph-edge-add added id 'peer id (dbt/DB-I61-MIN) "updated"))
+         (removed (gr/graph-edge-del updated id 'peer id))
+         (tomb (gr/graph-edge-state removed id 'peer id))
+         (replay (gr/graph-edge-apply-versioned removed id 'peer id 2 nil 0 "stale"))
+         (two-kinds (gr/graph-edge-add base id 'links_to id 0 "pair")))
+    (and (fx= (gr/graphstore-op-seq added) 1)
+         (fx= (gr/graph-list-version added id 'peer) 1)
+         (fx= (gr/graph-list-version updated id 'peer) 2)
+         (fx= (gr/graph-list-version removed id 'peer) 3)
+         (not (null tomb)) (gr/graphedgestate-tombstone tomb) (fx= (gr/graphedgestate-ver tomb) 3)
+         (fx= (gr/graph-edge-count updated id 'peer) 1)
+         (null (gr/graph-edge-time-range updated id 'peer (dbt/DB-I61-MAX) (dbt/DB-I61-MAX) 1))
+         (fx= (len (gr/graph-edge-time-range updated id 'peer (dbt/DB-I61-MIN) (dbt/DB-I61-MIN) 1)) 1)
+         (null (gr/graph-edge-range updated id 'peer (dbt/DB-I61-MAX) (dbt/DB-I61-MAX)))
+         (fx= (gr/graph-edge-count replay id 'peer) 0)
+         (fx= (gr/graph-edge-count two-kinds id 'links_to) 1)
+         (fx= (gr/graph-edge-count two-kinds id 'linked_from) 1))))
 
 ;; Exercise monotonic refill fences and stale replicated edge rejection.
-(def- fuzz-tao () -> bool
-  (let* ((s0 (tao/tao-register-inverse (tao/tao-register-inverse (tao/tao-empty) 'friend 'friend)
-                                        'follows 'followed_by))
-         (s1 (tao/tao-assoc-apply-versioned s0 1 'follows 2 7 nil 70 "new"))
-         (s2 (tao/tao-assoc-apply-versioned s1 1 'follows 2 6 t 0 ""))
-         (s3 (tao/tao-assoc-apply-versioned s2 1 'follows 2 7 t 0 "")))
-    (and (tao-loop s0 31337 200)
-         (tao-self-loop-p s0)
-         (tao/tao-refill-fence-accept 7 7)
-         (tao/tao-refill-fence-accept 8 7)
-         (not (tao/tao-refill-fence-accept 6 7))
-         (fx= (tao/tao-assoc-count s2 1 'follows) 1)
-         (fx= (tao/tao-assoc-count s3 1 'follows) 0))))
+(def- fuzz-graph () -> bool
+  (let* ((s0 (gr/graph-register-inverse (gr/graph-register-inverse (gr/graph-empty) 'peer 'peer)
+                                        'links_to 'linked_from))
+         (s1 (gr/graph-edge-apply-versioned s0 1 'links_to 2 7 nil 70 "new"))
+         (s2 (gr/graph-edge-apply-versioned s1 1 'links_to 2 6 t 0 ""))
+         (s3 (gr/graph-edge-apply-versioned s2 1 'links_to 2 7 t 0 "")))
+    (and (graph-loop s0 31337 200)
+         (graph-self-loop-p s0)
+         (gr/graph-refill-fence-accept 7 7)
+         (gr/graph-refill-fence-accept 8 7)
+         (not (gr/graph-refill-fence-accept 6 7))
+         (fx= (gr/graph-edge-count s2 1 'links_to) 1)
+         (fx= (gr/graph-edge-count s3 1 'links_to) 0))))
 
 ;; Execute every deterministic fuzz phase and return zero only when all invariants hold.
 (def main () -> i64 (!io !try)
@@ -747,7 +747,7 @@
          (sql-snap (sql-snap-loop (base-snap) 0 25))
          (sql-ok (check "SQL renderer and compatibility validation" (fuzz-sql-loop sql-snap 0 200)))
          (quote-ok (check "SQL dialect quoting and bind ordering" (fuzz-quoting 27183 200)))
-         (tao-ok (check "TAO graph and refill fence differential" (fuzz-tao))))
-    (if (and bt-ok bulk-ok bin-ok si-ok multi-ok sql-ok quote-ok tao-ok)
+         (graph-ok (check "AlienGraph and refill fence differential" (fuzz-graph))))
+    (if (and bt-ok bulk-ok bin-ok si-ok multi-ok sql-ok quote-ok graph-ok)
       (progn (print "[OK] db-fuzz: all deterministic invariants") 0)
       1)))

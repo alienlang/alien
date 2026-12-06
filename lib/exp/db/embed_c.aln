@@ -7,7 +7,7 @@
 
 (module exp.db.embed_c
   (export
-    alndb-bench-pk-500k alndb-bench-idx-50k alndb-bench-tao-200k
+    alndb-bench-pk-500k alndb-bench-idx-50k alndb-bench-graph-200k
     alndb-wal-crc32c alndb-validate-transfer alndb-query-sum-ge
     alndb-bench-agg-ge)
 
@@ -42,18 +42,18 @@
   (def- gen-code ((id i64)) -> i64
     (fxmod (fx+ (fx* id 31337) 7) 50000))
 
-  ;; Largest row (or TAO user) count any export accepts, the column builders' bound. A larger request returns 0 at
+  ;; Largest row (or AlienGraph entity) count any export accepts, the column builders' bound. A larger request returns 0 at
   ;; once; unchecked, it grew the heap for about 20 s before failing out of memory (a request near the bound can
   ;; still exceed the default 4 GiB heap and fail with that error).
   (def- EMBED-MAX-ROWS () -> i64 33554432)
 
-  ;; True when n is a buildable row or user count in [1, EMBED-MAX-ROWS].
+  ;; True when n is a buildable row or entity count in [1, EMBED-MAX-ROWS].
   (def- rows-ok-p ((n i64)) -> bool
     (and (fx> n 0) (fx<= n (EMBED-MAX-ROWS))))
 
   ;; Probe key (i * mul) mod n computed as (im * cm) mod n from im = i mod n and cm = mul mod n. Both factors stay
   ;; below n <= 2^25, so the product never wraps the 61-bit fixnum range (i * 2654435761 wraps from
-  ;; i = 434,337,693 on, which sent the PK and TAO probes to other keys than the C baseline's).
+  ;; i = 434,337,693 on, which sent the PK and AlienGraph probes to other keys than the C baseline's).
   (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
     (fxmod (fx* im cm) n))
 
@@ -137,67 +137,67 @@
   (export-c "alndb_bench_idx_50k" alndb-bench-idx-50k ((n_rows i64) (n_queries i64)) -> i64)
 
   ;; ---------------------------------------------------------------------------
-  ;; 5. TAO Social Graph Benchmark (W7)
+  ;; 5. AlienGraph Entity-Link Benchmark (W7)
   ;; ---------------------------------------------------------------------------
 
-  ;; Build one user's 20 edges into an IntOrdTree.
-  (def- build-edges ((tr bt/IntOrdTree) (u i64) (d i64) (n-users i64)) -> bt/IntOrdTree
+  ;; Build one entity's 20 edges into an IntOrdTree.
+  (def- build-edges ((tr bt/IntOrdTree) (u i64) (d i64) (n-nodes i64)) -> bt/IntOrdTree
     (if (fx>= d 20)
       tr
-      (let ((v (fxmod (fx+ (fx+ u 1) (fx* d 37)) n-users))
+      (let ((v (fxmod (fx+ (fx+ u 1) (fx* d 37)) n-nodes))
             (ts (fx+ 1000000 (fx+ (fx* u 31) (fx* d 17)))))
-        (build-edges (bt/iord-insert tr ts v) u (fx+ d 1) n-users))))
+        (build-edges (bt/iord-insert tr ts v) u (fx+ d 1) n-nodes))))
 
-  ;; Populate n_users objects and adjacency lists.
-  (def- load-tao ((objs (!map i64 i64)) (adj (!map i64 bt/IntOrdTree))
-                  (u i64) (n i64))
+  ;; Populate n_nodes objects and adjacency lists.
+  (def- load-graph ((objs (!map i64 i64)) (adj (!map i64 bt/IntOrdTree))
+                    (u i64) (n i64))
       -> (pair (map i64 i64) (map i64 bt/IntOrdTree))
     (if (fx>= u n)
       (cons objs adj)
       (let ((sc (fxmod (fx+ (fx* u 7919) 13) 100000))
             (tr (build-edges (bt/iord-empty) u 0 n)))
-        (load-tao (put objs u sc) (put adj u tr) (fx+ u 1) n))))
+        (load-graph (put objs u sc) (put adj u tr) (fx+ u 1) n))))
 
   ;; Sum a list of integer id2s.
   (def- sum-ids ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (sum-ids (cdr xs) (fx+ acc (car xs)))))
 
-  ;; T1: rem more obj_get lookups of users (i * 2654435761) mod n_users for consecutive i, carried as
-  ;; im = i mod n_users with cm = 2654435761 mod n_users.
-  (def- tao-t1 ((objs (map i64 i64)) (n-users i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+  ;; G1: rem more obj_get lookups of nodes (i * 2654435761) mod n_nodes for consecutive i, carried as
+  ;; im = i mod n_nodes with cm = 2654435761 mod n_nodes.
+  (def- graph-g1 ((objs (map i64 i64)) (n-nodes i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
-      (tao-t1 objs n-users cm (next-mod im n-users) (fx- rem 1)
-              (fx+ acc (get objs (probe-key im cm n-users))))))
+      (graph-g1 objs n-nodes cm (next-mod im n-nodes) (fx- rem 1)
+                (fx+ acc (get objs (probe-key im cm n-nodes))))))
 
-  ;; T2: rem more assoc_range top-10 descending lookups of users (i * 7919) mod n_users for consecutive i,
-  ;; carried as im = i mod n_users with cm = 7919 mod n_users.
-  (def- tao-t2 ((adj (map i64 bt/IntOrdTree)) (n-users i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+  ;; G2: rem more edge_range top-10 descending lookups of nodes (i * 7919) mod n_nodes for consecutive i,
+  ;; carried as im = i mod n_nodes with cm = 7919 mod n_nodes.
+  (def- graph-g2 ((adj (map i64 bt/IntOrdTree)) (n-nodes i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
-      (let ((ids (bt/iord-top-desc (get adj (probe-key im cm n-users)) 10)))
-        (tao-t2 adj n-users cm (next-mod im n-users) (fx- rem 1) (sum-ids ids acc)))))
+      (let ((ids (bt/iord-top-desc (get adj (probe-key im cm n-nodes)) 10)))
+        (graph-g2 adj n-nodes cm (next-mod im n-nodes) (fx- rem 1) (sum-ids ids acc)))))
 
-  ;; T3: rem more O(1) assoc_count lookups of the same user sequence as T2.
-  (def- tao-t3 ((adj (map i64 bt/IntOrdTree)) (n-users i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+  ;; G3: rem more O(1) edge_count lookups of the same node sequence as G2.
+  (def- graph-g3 ((adj (map i64 bt/IntOrdTree)) (n-nodes i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
-      (tao-t3 adj n-users cm (next-mod im n-users) (fx- rem 1)
-              (fx+ acc (bt/iord-size (get adj (probe-key im cm n-users)))))))
+      (graph-g3 adj n-nodes cm (next-mod im n-nodes) (fx- rem 1)
+                (fx+ acc (bt/iord-size (get adj (probe-key im cm n-nodes)))))))
 
-  ;; Stateless TAO benchmark: load graph, run T1+T2+T3, return combined checksum (0 for invalid sizes).
-  (def alndb-bench-tao-200k ((n-users i64) (n-edges i64)) -> i64
-    (if (or (not (rows-ok-p n-users)) (fx<= n-edges 0)) 0
-      (let* ((pr (load-tao (map) (map) 0 n-users))
+  ;; Stateless AlienGraph benchmark: load graph, run G1+G2+G3, return combined checksum (0 for invalid sizes).
+  (def alndb-bench-graph-200k ((n-nodes i64) (n-edges i64)) -> i64
+    (if (or (not (rows-ok-p n-nodes)) (fx<= n-edges 0)) 0
+      (let* ((pr (load-graph (map) (map) 0 n-nodes))
              (objs (car pr))
              (adj (cdr pr))
-             (c7919 (fxmod 7919 n-users))
-             (c1 (tao-t1 objs n-users (fxmod 2654435761 n-users) 0 n-edges 0))
-             (c2 (tao-t2 adj n-users c7919 0 (fx/ n-edges 4) 0))
-             (c3 (tao-t3 adj n-users c7919 0 n-edges 0)))
+             (c7919 (fxmod 7919 n-nodes))
+             (c1 (graph-g1 objs n-nodes (fxmod 2654435761 n-nodes) 0 n-edges 0))
+             (c2 (graph-g2 adj n-nodes c7919 0 (fx/ n-edges 4) 0))
+             (c3 (graph-g3 adj n-nodes c7919 0 n-edges 0)))
         (fx+ c1 (fx+ c2 c3)))))
 
-  (export-c "alndb_bench_tao_200k" alndb-bench-tao-200k ((n_users i64) (n_edges i64)) -> i64)
+  (export-c "alndb_bench_graph_200k" alndb-bench-graph-200k ((n_nodes i64) (n_edges i64)) -> i64)
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Single-Call C-ABI Utility Helpers
