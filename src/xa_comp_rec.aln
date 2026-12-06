@@ -397,18 +397,38 @@
     (let* ((f (car fields))
            (qk (list 'quote (string-to-symbol (car f))))
            (req (nth 1 f))
-           (g (xa-rec-field-guard (xa-rec-field-code (nth 2 f)) mode ctx)))
+           (fc (xa-rec-field-code (nth 2 f)))
+           (g (xa-rec-field-guard fc mode ctx)))
       (if req
         (xa-rec-guard-fields (cdr fields) v mode ctx
-          (if (null g)
-            (cons (list '__xa_b_map-has v qk) acc)
-            (cons (xa-rec-field-read v qk g) (cons (list '__xa_b_map-has v qk) acc)))
+          (cond
+            ((null g) (cons (list '__xa_b_map-has v qk) acc))
+            ;; A guard that rejects `nil` proves presence too: an absent key reads as `nil`, so one lookup suffices.
+            ((xa-rec-nonnil-code-p fc) (cons (xa-rec-field-read v qk g) acc))
+            (t (cons (xa-rec-field-read v qk g) (cons (list '__xa_b_map-has v qk) acc))))
           (+ nreq 1) opts open-p)
         (xa-rec-guard-fields (cdr fields) v mode ctx
           (if (null g)
             acc
             (cons (list 'if (list '__xa_b_map-has v qk) (xa-rec-field-read v qk g) t) acc))
           nreq (cons qk opts) open-p)))))
+
+;; True for a field type code whose runtime guard rejects `nil` (so a missing key, which `map-get` reads as `nil`, fails
+;; it): the non-nullable primitive kinds, records, and the plain-vector shapes (structs, tuples, `pvec`, length-indexed
+;; vectors), each of whose checks starts with a kind test `nil` never passes. `sym`, `list`, `bool`, `any`, symbol
+;; literals, `opt:` codes and unions may accept `nil` and keep their separate `map-has` presence test.
+(def xa-rec-nonnil-code-p (fc)
+  (cond
+    ((equal fc 1) t)
+    ((not (stringp fc)) nil)
+    ((xa-typ-rec-code-p fc) t)
+    ((or (and (>= (len fc) 7) (string-eq-at fc 0 "struct:")) (and (>= (len fc) 4) (string-eq-at fc 0 "tup:"))
+         (equal fc "pvec"))
+     t)
+    ((not (null (xa-air-l-vn-spec fc))) t)
+    (t (xa-air-l-cmod-in-str-list-p fc
+         (list "i64" "int" "integer" "num" "number" "f64" "str" "pair" "fn" "vec" "map" "slice" "strbuf" "pid"
+           "future" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")))))
 
 ;; Exactness conjunct of a closed record: the map holds exactly the required keys plus the present optional ones.
 (def xa-rec-exact-guard (v nreq opts)
@@ -893,3 +913,225 @@
     ((and (pairp (car items)) (xa-proper-list-p (car items)) (>= (xa-list-len (car items)) 2))
      (xa-rec-ref-scan-items (cdr items) (cons (car (reverse (car items))) stk)))
     (t (xa-rec-ref-scan-items (cdr items) stk))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 7: Wave-T17 record guard facts and closed-world record kinds
+;;; ---------------------------------------------------------------------------
+
+;; Body-wrapping guard `g` of record-typed parameter `p` prefixed by an inline `mapp` test: the predicate call proves
+;; nothing to AIR lowering, while the `mapp` conjunct refines `p` to kind `map` for the whole guarded body, so every
+;; `get`/`put` on the parameter takes the inline HAMT path. Any other guard is returned unchanged.
+(def xa-rec-param-guard-refine (p pt g)
+  (if (and (not (null g)) (xa-typ-rec-code-p pt))
+    (list 'and (list '__xa_b_mapp p) g)
+    g))
+
+;; True for a closed-world record kind (see `xa-air-l-cw-*`): `(M "<canon>")` for a value that passed, or provably
+;; satisfies, the record predicate of canonical text `canon`, or `(L (key . kind) ...)` for a map built by a literal
+;; `(map)` / keyword `map-put` chain holding exactly those distinct keys. Both are maps; a guard is never `L`.
+(def xa-rec-cw-k-p (k)
+  (and (pairp k) (or (eq (car k) 'M) (eq (car k) 'L))))
+
+;; Closed-world kind every value passing the record field guard of field type code `fc` has (mirroring
+;; `xa-rec-field-guard`): `'any` when the field has no guard, the AIR kind of a primitive guard, `(M canon)` for a
+;; nested record, `(O . k)` for a nullable one, and `'none` (never provable) for every other code. `num`/`number` stay
+;; `'none`: a user `Num`/`Number` struct, ADT or alias may shadow them, and the field guard then checks that type.
+(def xa-rec-cw-fkind (fc)
+  (if (and (stringp fc) (>= (len fc) 5) (string-eq-at fc 0 "opt:"))
+    (let ((ik (xa-rec-cw-fkind-nonopt (xa-air-l-strip-opt-pfx fc))))
+      (if (or (eq ik 'any) (eq ik 'none) (equal ik "list")) ik (cons 'O ik)))
+    (xa-rec-cw-fkind-nonopt fc)))
+
+;; `xa-rec-cw-fkind` of a code without an `opt:` prefix.
+(def xa-rec-cw-fkind-nonopt (fc)
+  (cond
+    ((or (equal fc 0) (null fc) (equal fc "bool")) 'any)
+    ((equal fc 1) "fix")
+    ((xa-typ-rec-code-p fc) (list 'M (xa-rec-code-canon fc)))
+    ((not (stringp fc)) 'none)
+    ((xa-air-l-cmod-in-str-list-p fc
+       (list "i64" "int" "integer" "f64" "str" "sym" "pair" "list" "map" "fn" "i64-vec" "f64-vec" "f32-vec" "i32-vec"
+         "u8-vec"))
+     (xa-air-l-guard-kind-sym fc))
+    (t 'none)))
+
+;; Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
+(def xa-rec-cw-fields (canon)
+  (let ((pr (xa-rec-parse (xa-rec-code-tree (cat "rec:" canon)))))
+    (cons (xa-rec-p-open pr) (xa-rec-cw-fields-loop (xa-rec-p-fields pr) nil))))
+
+;; Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
+(def xa-rec-cw-fields-loop (fs acc)
+  (if (null fs)
+    (reverse acc)
+    (let ((f (car fs)))
+      (xa-rec-cw-fields-loop (cdr fs) (cons (list (car f) (nth 1 f) (xa-rec-cw-fkind (xa-rec-field-code (nth 2 f)))) acc)))))
+
+;; True when a value of kind `vk` passes a field guard of closed-world kind `fk`.
+(def xa-rec-cw-val-ok-p (vk fk)
+  (cond
+    ((eq fk 'any) t)
+    ((eq fk 'none) nil)
+    (t (xa-air-l-cw-sat-p vk fk))))
+
+;; Entry `(key . kind)` of key `k` in a literal kind's entry list, else nil.
+(def xa-rec-cw-ent (k ents)
+  (cond
+    ((null ents) nil)
+    ((equal (car (car ents)) k) (car ents))
+    (t (xa-rec-cw-ent k (cdr ents)))))
+
+;; Field `(key req fkind)` of key `k` in a closed-world field list, else nil.
+(def xa-rec-cw-field (k fs)
+  (cond
+    ((null fs) nil)
+    ((equal (car (car fs)) k) (car fs))
+    (t (xa-rec-cw-field k (cdr fs)))))
+
+;; True when the literal entries `ents` satisfy every field of `fs`: a required field present, and each present field's
+;; value kind passing its guard.
+(def xa-rec-cw-lit-fields-ok-p (fs ents)
+  (if (null fs)
+    t
+    (let* ((f (car fs))
+           (hit (xa-rec-cw-ent (car f) ents)))
+      (cond
+        ((null hit) (if (nth 1 f) nil (xa-rec-cw-lit-fields-ok-p (cdr fs) ents)))
+        ((xa-rec-cw-val-ok-p (cdr hit) (nth 2 f)) (xa-rec-cw-lit-fields-ok-p (cdr fs) ents))
+        (t nil)))))
+
+;; True when every literal key is a declared field (the exactness a closed record's predicate checks).
+(def xa-rec-cw-lit-keys-in-p (ents fs)
+  (cond
+    ((null ents) t)
+    ((null (xa-rec-cw-field (car (car ents)) fs)) nil)
+    (t (xa-rec-cw-lit-keys-in-p (cdr ents) fs))))
+
+;; True when every map of literal kind `lk` passes the record predicate of `canon`.
+(def xa-rec-cw-lit-sat-p (lk canon)
+  (let ((tb (xa-rec-cw-fields canon)))
+    (and (xa-rec-cw-lit-fields-ok-p (cdr tb) (cdr lk))
+         (or (car tb) (xa-rec-cw-lit-keys-in-p (cdr lk) (cdr tb))))))
+
+;; True when every value of kind `k` passes record guard kind `g` (`(M canon)`): the same canonical record, or a literal
+;; satisfying it. Distinct canonical texts are never related, so any other shape keeps its guard.
+(def xa-rec-cw-sat-p (k g)
+  (cond
+    ((equal k g) t)
+    ((not (eq (car g) 'M)) nil)
+    ((and (pairp k) (eq (car k) 'L)) (xa-rec-cw-lit-sat-p k (nth 1 g)))
+    (t nil)))
+
+;; Upper bound of two closed-world kinds at least one of which is a record kind: a literal joins the record it
+;; satisfies, and every other mix widens to plain `map` (joined on with the other side).
+(def xa-rec-cw-join-any (a b)
+  (cond
+    ((not (xa-rec-cw-k-p b)) (xa-air-l-cw-join-nonopt "map" b))
+    ((not (xa-rec-cw-k-p a)) (xa-air-l-cw-join-nonopt a "map"))
+    ((equal a b) a)
+    ((and (eq (car a) 'M) (eq (car b) 'L) (xa-rec-cw-lit-sat-p b (nth 1 a))) a)
+    ((and (eq (car b) 'M) (eq (car a) 'L) (xa-rec-cw-lit-sat-p a (nth 1 b))) b)
+    (t "map")))
+
+;; Keyword name of a quoted keyword literal argument AST (`':k` -> `":k"`), else nil.
+(def xa-rec-cw-qkey (x)
+  (if (xa-rec-kw-lit-p x) (xa-rec-kw-name (nth 1 x)) nil))
+
+;; Closed-world frame of a builtin call: `(rput key bn)` for `put`/`map-put` with a quoted keyword key, `(rget key bn)`
+;; for a 2-argument `get`/`map-get` with one, `(rlit keys)` for a keyword-keyed `map` literal (or the empty
+;; `(make-map)` its sugar expands from), else `(bi bn argc)`.
+(def xa-rec-cw-bi-frame (bn args argc)
+  (cond
+    ((and (equal argc 3) (or (equal bn "put") (equal bn "map-put")) (not (null (xa-rec-cw-qkey (nth 1 args)))))
+     (list 'rput (xa-rec-cw-qkey (nth 1 args)) bn))
+    ((and (equal argc 2) (or (equal bn "get") (equal bn "map-get")) (not (null (xa-rec-cw-qkey (nth 1 args)))))
+     (list 'rget (xa-rec-cw-qkey (nth 1 args)) bn))
+    ((and (equal argc 0) (equal bn "make-map")) (list 'rlit nil))
+    ((and (equal bn "map") (not (eq (xa-rec-cw-lit-keys args nil) 'bad))) (list 'rlit (xa-rec-cw-lit-keys args nil)))
+    (t (list 'bi bn argc))))
+
+;; Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
+;; the arguments pair up.
+(def xa-rec-cw-lit-keys (args acc)
+  (cond
+    ((null args) (reverse acc))
+    ((or (not (pairp args)) (not (pairp (cdr args))) (null (xa-rec-cw-qkey (car args)))) 'bad)
+    (t (xa-rec-cw-lit-keys (cdr (cdr args)) (cons (xa-rec-cw-qkey (car args)) acc)))))
+
+;; Literal kind of the entries `keys` with value kinds at the odd positions of `kinds` (push order), inserted in order
+;; like the `map-put` chain the literal lowers to, so a repeated key keeps its last value.
+(def xa-rec-cw-lit-kind (keys kinds ents)
+  (if (or (null keys) (not (pairp kinds)) (not (pairp (cdr kinds))))
+    (cons 'L ents)
+    (xa-rec-cw-lit-kind (cdr keys) (cdr (cdr kinds))
+      (xa-append-fast (xa-rec-cw-drop-ent (car keys) ents nil) (list (cons (car keys) (xa-air-l-cw-k1 (nth 1 kinds))))))))
+
+;; Kind of a keyword `put` of a value of kind `kv` under key `k` into a map of kind `k0`: a record stays itself when the
+;; value passes the field's guard (or the key is an extra key of an open record), a literal records the entry, and
+;; anything else takes the builtin's own result kind.
+(def xa-rec-cw-put-kind (k bn ks ctx)
+  (let ((k0 (car ks))
+        (kv (nth 2 ks)))
+    (cond
+      ((eq k0 'bot) 'bot)
+      ((and (pairp k0) (eq (car k0) 'M))
+       (let* ((tb (xa-rec-cw-fields-memo (nth 1 k0) ctx))
+              (f (xa-rec-cw-field k (cdr tb))))
+         (cond
+           ((null f) (if (car tb) k0 "map"))
+           ((xa-rec-cw-val-ok-p kv (nth 2 f)) k0)
+           (t "map"))))
+      ((and (pairp k0) (eq (car k0) 'L))
+       (cons 'L (xa-append-fast (xa-rec-cw-drop-ent k (cdr k0) nil) (list (cons k kv)))))
+      (t (xa-air-l-cw-bi-kind bn 3 ks)))))
+
+;; Literal entries without key `k`.
+(def xa-rec-cw-drop-ent (k ents acc)
+  (cond
+    ((null ents) (reverse acc))
+    ((equal (car (car ents)) k) (xa-rec-cw-drop-ent k (cdr ents) acc))
+    (t (xa-rec-cw-drop-ent k (cdr ents) (cons (car ents) acc)))))
+
+;; Kind of a keyword `get` of key `k` from a map of kind `k0`: a required record field's guard kind (nullable for an
+;; optional field), a literal entry's kind (`nil` when absent), else the builtin's own result kind.
+(def xa-rec-cw-get-kind (k bn ks ctx)
+  (let ((k0 (car ks)))
+    (cond
+      ((eq k0 'bot) 'bot)
+      ((and (pairp k0) (eq (car k0) 'M))
+       (let ((f (xa-rec-cw-field k (cdr (xa-rec-cw-fields-memo (nth 1 k0) ctx)))))
+         (cond
+           ((or (null f) (eq (nth 2 f) 'any) (eq (nth 2 f) 'none)) 'none)
+           ((nth 1 f) (nth 2 f))
+           (t (xa-air-l-cw-join "nil" (nth 2 f))))))
+      ((and (pairp k0) (eq (car k0) 'L))
+       (let ((e (xa-rec-cw-ent k (cdr k0)))) (if (null e) "nil" (cdr e))))
+      (t (xa-air-l-cw-bi-kind bn 2 ks)))))
+
+;; Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
+;; context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
+(def xa-rec-cw-step (fr vs ctx)
+  (cond
+    ((eq (car fr) 'rlit)
+     (let ((pr (xa-air-l-cw-take vs (fx* 2 (xa-list-len (nth 1 fr))) nil)))
+       (cons (cons (xa-rec-cw-lit-kind (nth 1 fr) (car pr) nil) (cdr pr)) ctx)))
+    (t
+     (let* ((put-p (eq (car fr) 'rput))
+            (pr (xa-air-l-cw-take vs (if put-p 3 2) nil))
+            (ks (xa-air-l-cw-k1-all (car pr) nil))
+            (k0 (car ks))
+            (ctx1 (if (and (pairp k0) (eq (car k0) 'M)) (xa-rec-cw-memo-fill (nth 1 k0) ctx) ctx)))
+       (cons (cons (if put-p (xa-rec-cw-put-kind (nth 1 fr) (nth 2 fr) ks ctx1) (xa-rec-cw-get-kind (nth 1 fr) (nth 2 fr) ks ctx1))
+               (cdr pr))
+         ctx1)))))
+
+;; Closed-world field table of `canon` from the context memo (slot 9), parsing it when absent.
+(def xa-rec-cw-fields-memo (canon ctx)
+  (let ((hit (xa-sb-get-val canon (vec-ref ctx 9))))
+    (if (null hit) (xa-rec-cw-fields canon) hit)))
+
+;; Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil).
+(def xa-rec-cw-memo-fill (canon ctx)
+  (if (xa-sb-has-p canon (vec-ref ctx 9))
+    ctx
+    (xa-air-l-cw-ctx-set ctx 9 (xa-sb-put canon (xa-rec-cw-fields canon) (vec-ref ctx 9)))))

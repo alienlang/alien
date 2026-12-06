@@ -21321,8 +21321,17 @@
 (def xa-air-l-st-fncaps (st) (vec-ref (vec-ref st 4) 13))
 ;; Read the per-slot return type guard kinds enforced before returning from the current function.
 (def xa-air-l-st-retguards (st) (vec-ref (vec-ref st 4) 14))
-;; Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
-(def xa-air-l-st-selftgt (st) (car (vec-ref (vec-ref st 4) 15)))
+;; Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards); slot 15's head is
+;; `(label . self1-plan)` while a guard-bypass plan is installed (see `xa-air-l-s1-plan`).
+(def xa-air-l-st-selftgt (st)
+  (let ((x (car (vec-ref (vec-ref st 4) 15)))) (if (pairp x) (car x) x)))
+;; Read the current function's self-tail guard-bypass plan (`xa-air-l-s1-plan`), or nil.
+(def xa-air-l-st-self1 (st)
+  (let ((x (car (vec-ref (vec-ref st 4) 15)))) (if (pairp x) (cdr x) nil)))
+;; Install or replace the current function's self-tail guard-bypass plan.
+(def xa-air-l-st-set-self1 (st plan)
+  (xa-air-l-st-with-cold st
+    (vec-set (vec-ref st 4) 15 (cons (cons (xa-air-l-st-selftgt st) plan) (xa-air-l-st-pguards st)))))
 ;; Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
 (def xa-air-l-st-pguards (st) (cdr (vec-ref (vec-ref st 4) 15)))
 ;; Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls).
@@ -23344,7 +23353,7 @@
            (kind (nth 3 ref-info))
            (rr (xa-air-l-emit1 (cat sym "_r") "val" "h.refine"
                  (list (list 'var orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind)))) st)))
-      (cons (xa-sb-put sym (car rr) env) (xa-air-l-sacc-copy orig-v (car rr) (cdr rr))))
+      (cons (xa-sb-put sym (car rr) env) (xa-air-l-refine-own-copy sym orig-v (car rr) (xa-air-l-sacc-copy orig-v (car rr) (cdr rr)))))
     (cons env st)))
 
 ;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
@@ -24786,11 +24795,7 @@
              (sr (if (null rcc) (cons (xa-air-l-map-vars (car pgr) nil) (cdr pgr))
                      (xa-air-l-rcc-conv-args (car pgr) (car rcc) (cdr pgr) nil)))
              (cvargs (car sr)))
-        (->> (cdr sr)
-          xa-air-l-st-set-loophdr
-          (xa-air-l-close-blk
-            (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil))
-          (xa-air-l-cont (list 'term) kstk))))
+        (xa-air-l-cont (list 'term) kstk (xa-air-l-s1-self-jump vnames cvargs self-tgt (cdr sr)))))
      ;; -O2 struct field accessor: inline field load with a cold call to the accessor on any check failure.
      ((and (pairp (xa-air-l-nth-or-nil data 8)) (fx= retcnt 1) (null rcc) (fx= (xa-list-len vnames) 1))
       (let ((r (xa-air-l-emit-sacc-inline fname (xa-air-l-nth-or-nil data 8) (car vnames) st0)))
@@ -26788,6 +26793,8 @@
               (eval-list (if (null ci) args (list (car args)))))
          (xa-air-l-eval-args eval-list env 'raw-i64-ref
            (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
+    ((and (fx= c0 95) (equal hn "__xa_self_hdr") (fx= argc 1))
+     (xa-air-l-s1-open (car args) env in-tail want-mv kstk st))
     ((and (fx= c0 95) (equal hn "__xa_lam_ret"))
      (let ((nr (xa-air-l-emit-nil st)))
        (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
@@ -27177,6 +27184,21 @@
       ((and (not (null um)) (xa-sb-has-p (xa-air-l-uniq-key nm v) um))
        (xa-air-l-st-set-fbip-at st 3 (del um (xa-air-l-uniq-key nm v))))
       (t st))))
+
+;; Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
+;; branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
+;; so a guarded record parameter refined to kind `map` still updates in place.
+(def xa-air-l-refine-own-copy (sym v nv st)
+  (let* ((fb (xa-air-l-st-fbip st))
+         (rm (xa-air-l-nth-or-nil fb 0))
+         (mm (xa-air-l-nth-or-nil fb 1))
+         (um (xa-air-l-nth-or-nil fb 3))
+         (uk (xa-air-l-uniq-key sym v))
+         (st1 (if (and (not (null rm)) (xa-sb-has-p v rm)) (xa-air-l-st-set-fbip-at st 0 (xa-sb-put nv t rm)) st))
+         (st2 (if (and (not (null mm)) (xa-sb-has-p v mm)) (xa-air-l-st-set-fbip-at st1 1 (xa-sb-put nv t mm)) st1)))
+    (if (and (not (null um)) (xa-sb-has-p uk um))
+      (xa-air-l-st-set-fbip-at st2 3 (xa-sb-put (xa-air-l-uniq-key sym nv) (xa-sb-get-val uk um) um))
+      st2)))
 
 ;; Container kind owned by the immutable variable `e` names in `env`, when it was created at the current arena depth.
 (def xa-air-l-uniq-sym-base (e env st)
@@ -28796,6 +28818,7 @@
               (use-body0 (or has-pguards raw-p (xa-air-l-params-have-facts-p params)))
               (self-tgt (if use-body0 "body_0" "entry"))
               (sq (xa-air-l-scan-setq-names body))
+              (s1 (xa-air-l-s1-plan fname body params raw-pnames ptys sq is-main))
               (eu0 (xa-air-l-seed-param-env params (map) (map)))
               (used0 (cdr eu0))
               (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
@@ -28832,12 +28855,13 @@
                                 (um (if (null kst) nil (xa-air-l-uniq-param-map kst env0 (map)))))
                            (xa-air-l-st-set-fbip (cdr prep)
                              (list rm mm km um nil (xa-air-l-nth-or-nil fbip-pnames 2))))))
-              (res (xa-air-l-eval-seq body (car prep) t (xa-air-l-retcnt-capacity retcnt) nil st-body))
+              (res (xa-air-l-eval-seq (if (null s1) body (car s1)) (car prep) t (xa-air-l-retcnt-capacity retcnt) nil
+                     (if (null s1) st-body (xa-air-l-st-set-self1 st-body (cdr s1)))))
               (vres (car res))
               (st2 (cdr res)))
          (if (eq (car vres) 'err)
            (cons (xa-air-err (nth 1 vres)) st2)
-           (let* ((raw-blks (reverse (xa-air-l-st-fblks st2)))
+           (let* ((raw-blks (xa-air-l-s1-mark-hdr (reverse (xa-air-l-st-fblks st2)) (xa-air-l-st-self1 st2)))
                   (bi (xa-air-l-build-blks-loop raw-blks 0 (xa-air-l-st-loophdr st2) self-tgt nil (map) nil 0 (map)))
                   (rets (if (and (not (null rcc)) (equal (cdr rcc) "f64"))
                           (list "f64")
@@ -28870,6 +28894,219 @@
       (if (xa-air-err-p fres)
         fres
         (xa-air-l-lower-defs-loop (cdr defs) st1 (cons (cdr fres) acc))))))
+
+;;; ----------------------------------------------------------------------------
+;;; 5b. Wave-T17 Self-Tail Guard Bypass (xa-air-l-s1-*)
+;;; ----------------------------------------------------------------------------
+;;; A typed definition's struct, record and length-indexed vector parameter guards wrap its whole body as nested
+;;; `(if G body (__xa_b_error "Runtime type error\n"))` forms, so every self tail call into `body_0` re-runs all of them.
+;;; When the guarded body makes a self call, lowering opens a second loop header `s1_*` right after the innermost guard:
+;;; its block parameters are only the parameters no guard mentions, and the guarded ones stay the flow-refined SSA values
+;;; that passed the guards. A self tail call passing exactly those SSA values at every guarded position (the parameter
+;;; forwarded verbatim: kind, header subtag, vector length, struct tag and record contents are immutable or owned
+;;; affinely, so every guard would give the same answer) jumps there; any other self call re-enters `body_0` and all its
+;;; guards. The first call still runs every guard, so traps are unchanged and the loop keeps constant stack.
+
+;; True for the failure arm every synthesized parameter guard ends in.
+(def xa-air-l-s1-err-p (e)
+  (equal e (list '__xa_b_error "Runtime type error\n")))
+
+;; Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`.
+(def xa-air-l-s1-push-binds (bs stk)
+  (cond
+    ((not (pairp bs)) stk)
+    ((and (pairp (car bs)) (pairp (cdr (car bs)))) (xa-air-l-s1-push-binds (cdr bs) (cons (nth 1 (car bs)) stk)))
+    (t (xa-air-l-s1-push-binds (cdr bs) stk))))
+
+;; True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
+;; `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
+;; guards are pure tests of their operands that may be skipped for unchanged operands.
+(def xa-air-l-s1-pure-p (stk)
+  (cond
+    ((null stk) t)
+    ((not (pairp (car stk))) (xa-air-l-s1-pure-p (cdr stk)))
+    (t
+     (let* ((e (car stk))
+            (hd (car e))
+            (hn (if (and (symbolp hd) (not (null hd))) (symbol-to-string hd) "")))
+       (cond
+         ((not (xa-air-proper-list-p e)) nil)
+         ((equal hn "quote") (xa-air-l-s1-pure-p (cdr stk)))
+         ((equal hn "let")
+          (if (pairp (cdr e))
+            (xa-air-l-s1-pure-p (xa-air-l-s1-push-binds (nth 1 e) (xa-append-fast (cdr (cdr e)) (cdr stk))))
+            nil))
+         ((or (equal hn "") (equal hn "__xa_b_error")) nil)
+         ((or (xa-air-l-cmod-in-str-list-p hn (xa-air-l-cmod-guard-reserved-names))
+              (and (fx> (len hn) 10) (equal (sub hn 0 10) "__xa_recg_")))
+          (xa-air-l-s1-pure-p (xa-append-fast (cdr e) (cdr stk))))
+         (t nil))))))
+
+;; True when symbol `sym` occurs anywhere in the trees of worklist `stk`.
+(def xa-air-l-s1-mentions-p (stk sym)
+  (cond
+    ((null stk) nil)
+    ((eq (car stk) sym) t)
+    ((pairp (car stk)) (xa-air-l-s1-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) sym))
+    (t (xa-air-l-s1-mentions-p (cdr stk) sym))))
+
+;; Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`.
+(def xa-air-l-s1-peel (e acc)
+  (if (and (pairp e) (xa-air-proper-list-p e) (fx= (xa-list-len e) 4) (eq (car e) 'if) (xa-air-l-s1-err-p (nth 3 e)))
+    (xa-air-l-s1-peel (nth 2 e) (cons (nth 1 e) acc))
+    (cons (reverse acc) e)))
+
+;; Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them.
+(def xa-air-l-s1-wrap (rgs core)
+  (if (null rgs)
+    core
+    (xa-air-l-s1-wrap (cdr rgs) (list 'if (car rgs) core (list '__xa_b_error "Runtime type error\n")))))
+
+;; Per-parameter flags: the parameter's name occurs in some guard.
+(def xa-air-l-s1-mask (names gs acc)
+  (if (null names)
+    (reverse acc)
+    (xa-air-l-s1-mask (cdr names) gs (cons (xa-air-l-s1-mentions-p gs (string-to-symbol (car names))) acc))))
+
+;; Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil).
+(def xa-air-l-s1-pick (xs mask acc)
+  (cond
+    ((null mask) (reverse acc))
+    ((car mask) (xa-air-l-s1-pick (if (pairp xs) (cdr xs) nil) (cdr mask) acc))
+    (t (xa-air-l-s1-pick (if (pairp xs) (cdr xs) nil) (cdr mask) (cons (if (pairp xs) (car xs) nil) acc)))))
+
+;; Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names.
+(def xa-air-l-s1-names (params raw-pnames)
+  (if (and (pairp raw-pnames) (fx= (xa-list-len raw-pnames) (xa-list-len params)))
+    raw-pnames
+    (xa-air-l-s1-col params 0 nil)))
+
+;; Column `i` of a list of parameter specs `(name type facts)` (nil where absent).
+(def xa-air-l-s1-col (ps i acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-air-l-s1-col (cdr ps) i (cons (xa-air-l-nth-or-nil (car ps) i) acc))))
+
+;; Self-tail guard-bypass plan of a definition, or nil: `(new-body . plan)`, where the new body is the guard chain around
+;; `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
+;; guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
+;; definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
+(def xa-air-l-s1-plan (fname body params raw-pnames ptys sq is-main)
+  (if (or is-main (not (or (null sq) (fx= (map-len sq) 0))) (not (pairp body)) (not (null (cdr body))))
+    nil
+    (let* ((pc (xa-air-l-s1-peel (car body) nil))
+           (gs (car pc))
+           (names (xa-air-l-s1-names params raw-pnames))
+           (gmask (if (null gs) nil (xa-air-l-s1-mask names gs nil))))
+      (if (or (null gs) (not (xa-air-l-has-nonnil-p gmask)) (not (xa-air-l-s1-pure-p gs))
+              (not (xa-air-l-s1-mentions-p (list (cdr pc)) (string-to-symbol fname))))
+        nil
+        (cons (list (xa-air-l-s1-wrap (reverse gs) (list '__xa_self_hdr (cdr pc))))
+              (list 'self1 gmask names ptys (xa-air-l-s1-col params 2 nil) nil nil nil))))))
+
+;; SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
+(def xa-air-l-s1-env-vals (names env acc)
+  (if (null names)
+    (reverse acc)
+    (let ((v (xa-sb-get-val (car names) env)))
+      (if (stringp v) (xa-air-l-s1-env-vals (cdr names) env (cons v acc)) 'bad))))
+
+;; `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts.
+(def xa-air-l-s1-specs (names ptys facts acc)
+  (if (null names)
+    (reverse acc)
+    (xa-air-l-s1-specs (cdr names) (if (pairp ptys) (cdr ptys) nil) (if (pairp facts) (cdr facts) nil)
+      (cons (if (and (pairp ptys) (equal (car ptys) "f64"))
+              (list (car names) "f64" nil)
+              (list (car names) "val" (if (pairp facts) (car facts) nil)))
+        acc))))
+
+;; Carry the known-struct entries of SSA value `v` (`xa-air-l-known-struct-map`) onto `nv`.
+(def xa-air-l-s1-km-copy (v nv st)
+  (let* ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+         (hit (if (null km) nil (xa-sb-get-val v km))))
+    (xa-air-l-sacc-copy v nv (if (null hit) st (xa-air-l-st-set-fbip-at st 2 (xa-sb-put nv hit km))))))
+
+;; Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
+;; the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
+(def xa-air-l-s1-own-copy (names olds news st)
+  (if (or (null names) (null olds) (null news))
+    st
+    (xa-air-l-s1-own-copy (cdr names) (cdr olds) (cdr news)
+      (xa-air-l-s1-km-copy (car olds) (car news) (xa-air-l-refine-own-copy (car names) (car olds) (car news) st)))))
+
+;; Environment with each name rebound to its new SSA value.
+(def xa-air-l-s1-rebind (names news env)
+  (if (or (null names) (null news))
+    env
+    (xa-air-l-s1-rebind (cdr names) (cdr news) (xa-sb-put (car names) (car news) env))))
+
+;; Lower the `(__xa_self_hdr core)` marker: jump to a fresh `s1_*` header taking the unguarded parameters (raw `f64` ones
+;; unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
+;; in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
+;; `core` lowers in place.
+(def xa-air-l-s1-open (x env in-tail want-mv kstk st)
+  (let* ((plan (xa-air-l-st-self1 st))
+         (vals (if (null plan) 'bad (xa-air-l-s1-env-vals (nth 2 plan) env nil))))
+    (if (or (eq vals 'bad) (not in-tail) (fx> (xa-air-l-st-adepth st) 0) (not (null (xa-air-l-st-cstack st)))
+            (not (null (nth 5 plan))))
+      (xa-air-l-eval x env in-tail want-mv kstk st)
+      (let* ((gm (nth 1 plan))
+             (ngv (xa-air-l-s1-pick vals gm nil))
+             (ngt (xa-air-l-s1-pick (nth 3 plan) gm nil))
+             (ngn (xa-air-l-s1-pick (nth 2 plan) gm nil))
+             (cr (xa-air-l-rcc-conv-args ngv ngt st nil))
+             (br (xa-air-l-fresh-blk "s1_" (cdr cr)))
+             (st1 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car br) (car cr))) nil nil) (cdr br)))
+             (pr (xa-air-l-fresh-vals-loop "s1p_" (xa-list-len ngv) st1 nil))
+             (bxr (xa-air-l-rcc-box-names (car pr) ngt (cdr pr) nil))
+             (st2 (xa-air-l-open-blk (car br) (xa-air-l-s1-specs (car pr) ngt (xa-air-l-s1-pick (nth 4 plan) gm nil) nil)
+                    nil (cdr bxr)))
+             (st3 (xa-air-l-s1-own-copy ngn ngv (car bxr) (xa-air-l-rcc-emit-boxes (car pr) (car bxr) ngt st2)))
+             (gvals (xa-air-l-s1-pick-set vals gm nil)))
+        (xa-air-l-eval x (xa-air-l-s1-rebind ngn (car bxr) env) in-tail want-mv kstk
+          (xa-air-l-st-set-self1 st3 (list 'self1 gm (nth 2 plan) (nth 3 plan) (nth 4 plan) (car br) gvals nil)))))))
+
+;; Elements of `xs` at the positions `mask` sets, nil at the others.
+(def xa-air-l-s1-pick-set (xs mask acc)
+  (if (null mask)
+    (reverse acc)
+    (xa-air-l-s1-pick-set (if (pairp xs) (cdr xs) nil) (cdr mask) (cons (if (and (car mask) (pairp xs)) (car xs) nil) acc))))
+
+;; True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position.
+(def xa-air-l-s1-verbatim-p (vnames gvals mask)
+  (cond
+    ((null mask) t)
+    ((not (pairp vnames)) nil)
+    ((and (car mask) (not (and (stringp (car vnames)) (equal (car vnames) (car gvals))))) nil)
+    (t (xa-air-l-s1-verbatim-p (cdr vnames) (if (pairp gvals) (cdr gvals) nil) (cdr mask)))))
+
+;; Close a self tail call: a jump to the plan's `s1_*` header with only the unguarded (converted) arguments when every
+;; guarded argument is the value that passed the guards, else the ordinary back edge to `self-tgt` with all arguments.
+(def xa-air-l-s1-self-jump (vnames cvargs self-tgt st)
+  (let ((plan (xa-air-l-st-self1 st)))
+    (if (and (not (null plan)) (stringp (nth 5 plan)) (xa-air-l-s1-verbatim-p vnames (nth 6 plan) (nth 1 plan)))
+      (xa-air-l-close-blk
+        (xa-air-mk-term "jump" (list (list 'blk-ref (nth 5 plan) (xa-air-l-s1-pick cvargs (nth 1 plan) nil))) nil nil)
+        (xa-air-l-st-set-self1 st (xa-append-fast (xa-air-l-cw-first-n plan 7 nil) (list t))))
+      (xa-air-l-close-blk
+        (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil)
+        (xa-air-l-st-set-loophdr st)))))
+
+;; Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
+(def xa-air-l-s1-mark-hdr (raw-blks plan)
+  (if (or (null plan) (not (nth 7 plan)))
+    raw-blks
+    (xa-air-l-s1-mark-loop raw-blks (nth 5 plan) nil)))
+
+;; Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks.
+(def xa-air-l-s1-mark-loop (bs nm acc)
+  (if (null bs)
+    (reverse acc)
+    (let ((b (car bs)))
+      (xa-air-l-s1-mark-loop (cdr bs) nm
+        (cons (if (equal (nth 0 b) nm) (list (nth 0 b) (nth 1 b) (nth 2 b) (nth 3 b) (cons "loop-header" (nth 4 b))) b)
+          acc)))))
 
 ;;; ============================================================================
 ;;; 6. Interprocedural Effect Summary Fixpoint
@@ -29668,7 +29905,7 @@
     body
     (let* ((p (car rparams))
            (pt (car rptypes))
-           (g0 (xa-air-l-cmod-struct-guard-expr p pt cmod))
+           (g0 (xa-rec-param-guard-refine p pt (xa-air-l-cmod-struct-guard-expr p pt cmod)))
            (g (xa-vecn-join-guard g0 (xa-vecn-param-len-guard p pt (cdr rparams) (cdr rptypes))))
            (nbody (if (null g)
                     body
@@ -30116,6 +30353,7 @@
 ;; own subtag kind, the others are plain vectors.
 (def xa-air-l-cw-st-base (k)
   (cond
+    ((or (eq (car k) 'M) (eq (car k) 'L)) "map")
     ((and (eq (car k) 'S) (eq (nth 1 k) 'raw-f64-struct)) "raw-f64-struct")
     ((and (eq (car k) 'S) (eq (nth 1 k) 'raw-i64-struct)) "raw-i64-struct")
     ((and (eq (car k) 'S) (eq (nth 1 k) 'tvec)) (nth 2 k))
@@ -30128,6 +30366,7 @@
   (cond
     ((stringp d) d)
     ((xa-air-l-gk-or-p d) 'none)
+    ((xa-air-l-gk-rec-p d) (list 'M (nth 1 d)))
     ((and (pairp d)
           (or (eq (car d) 'raw-f64-struct) (eq (car d) 'raw-i64-struct) (eq (car d) 'struct) (eq (car d) 'adt)
               (eq (car d) 'pvec) (eq (car d) 'tup) (eq (car d) 'tvec)))
@@ -30225,6 +30464,7 @@
     ((eq b 'bot) a)
     ((or (eq a 'none) (eq b 'none)) 'none)
     ((equal a b) a)
+    ((or (xa-rec-cw-k-p a) (xa-rec-cw-k-p b)) (xa-rec-cw-join-any a b))
     ((and (xa-air-l-cw-st-p a) (xa-air-l-cw-st-p b)) (xa-air-l-cw-st-join a b))
     ((xa-air-l-cw-st-p a) (if (stringp b) (xa-air-l-cw-join-nonopt (xa-air-l-cw-st-base a) b) 'none))
     ((xa-air-l-cw-st-p b) (if (stringp a) (xa-air-l-cw-join-nonopt a (xa-air-l-cw-st-base b)) 'none))
@@ -30264,6 +30504,8 @@
        (t (xa-air-l-cw-sat-p k (cdr g)))))
     ((xa-air-l-cw-opt-p k)
      (and (equal g "list") (xa-air-l-cw-sat-p (cdr k) "list")))
+    ((xa-rec-cw-k-p g) (xa-rec-cw-sat-p k g))
+    ((xa-rec-cw-k-p k) (xa-air-l-cw-sat-p "map" g))
     ((xa-air-l-cw-st-p g) (xa-air-l-cw-st-sat-p k g))
     ((and (xa-air-l-cw-st-p k) (stringp g)) (xa-air-l-cw-sat-p (xa-air-l-cw-st-base k) g))
     ((or (not (stringp k)) (not (stringp g))) nil)
@@ -30330,6 +30572,7 @@
        (let ((k0 (if (pairp kinds) (car kinds) 'none)))
          (cond
            ((eq k0 'bot) 'bot)
+           ((xa-rec-cw-k-p k0) "map")
            ((numberp (xa-air-l-cw-st-plain-len k0)) (list 'S 'tup (xa-air-l-cw-st-plain-len k0)))
            ;; A functional `put` on a length-indexed typed vector keeps both its element kind and its length.
            ((and (xa-air-l-cw-st-p k0) (eq (car k0) 'S) (eq (nth 1 k0) 'tvec)) k0)
@@ -30381,7 +30624,6 @@
 (def xa-air-l-cw-ret-desc-kind (d)
   (cond
     ((xa-air-l-gk-symlit-p d) "symbol")
-    ((xa-air-l-gk-rec-p d) "map")
     ((and (xa-air-l-gk-or-p d) (xa-air-l-cw-all-symlit-p (cdr d))) "symbol")
     (t (xa-air-l-cw-desc-kind d))))
 
@@ -30408,20 +30650,22 @@
       ((null rk) 'none)
       (t rk))))
 
-;; Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+;; Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
+;; rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
 ;; where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
 ;; `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 (def xa-air-l-cw-ctx-set (ctx i v)
   (vec (if (fx= i 0) v (vec-ref ctx 0)) (if (fx= i 1) v (vec-ref ctx 1)) (if (fx= i 2) v (vec-ref ctx 2))
        (if (fx= i 3) v (vec-ref ctx 3)) (if (fx= i 4) v (vec-ref ctx 4)) (if (fx= i 5) v (vec-ref ctx 5))
-       (if (fx= i 6) v (vec-ref ctx 6)) (if (fx= i 7) v (vec-ref ctx 7)) (if (fx= i 8) v (vec-ref ctx 8))))
+       (if (fx= i 6) v (vec-ref ctx 6)) (if (fx= i 7) v (vec-ref ctx 7)) (if (fx= i 8) v (vec-ref ctx 8))
+       (if (fx= i 9) v (vec-ref ctx 9))))
 
 ;; Replace slot `i` (2 or 3) of the closed-world context with `v`, appending event `ev` to its event log when one is
 ;; being recorded.
 (def xa-air-l-cw-ctx-set-logged (ctx i v ev)
   (let ((lg (vec-ref ctx 7)))
     (vec (vec-ref ctx 0) (vec-ref ctx 1) (if (fx= i 2) v (vec-ref ctx 2)) (if (fx= i 3) v (vec-ref ctx 3)) (vec-ref ctx 4)
-         (vec-ref ctx 5) (vec-ref ctx 6) (if (null lg) nil (cons 'log (cons ev (cdr lg)))) (vec-ref ctx 8))))
+         (vec-ref ctx 5) (vec-ref ctx 6) (if (null lg) nil (cons 'log (cons ev (cdr lg)))) (vec-ref ctx 8) (vec-ref ctx 9))))
 
 ;; Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
 (def xa-air-l-cw-escape (nm ctx)
@@ -30760,7 +31004,7 @@
      (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc (xa-air-l-cw-vec-lit-kind args argc)) ks)) vs
        ctx))
     ((xa-bi-alias-p hn)
-     (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'bi (xa-bi-name hn) argc) ks)) vs ctx))
+     (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (xa-rec-cw-bi-frame (xa-bi-name hn) args argc) ks)) vs ctx))
     ((xa-sb-has-p hn (car env))
      (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
     (t
@@ -30768,7 +31012,7 @@
      (let ((sig (xa-sb-get-val hn (vec-ref ctx 1))))
        (cond
          ((null sig)
-          (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'bi hn argc) ks)) vs ctx))
+          (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (xa-rec-cw-bi-frame hn args argc) ks)) vs ctx))
          ((fx= argc (nth 0 sig))
           (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'call hn argc sig) ks)) vs ctx))
          (t
@@ -31057,6 +31301,8 @@
          (let ((br (xa-air-l-cw-bind-mv (nth 1 fr) (car vs) (nth 3 fr) ctx)))
            (xa-air-l-cw-run (xa-air-l-cw-push-seq (nth 2 fr) (car br) rem) (cdr vs) (cdr br))))
         ((eq tag 'thread) (xa-air-l-cw-thread (nth 1 fr) (nth 2 fr) rem vs ctx))
+        ((or (eq tag 'rput) (eq tag 'rget) (eq tag 'rlit))
+         (let ((r (xa-rec-cw-step fr vs ctx))) (xa-air-l-cw-run rem (car r) (cdr r))))
         (t (xa-air-l-cw-run rem vs ctx))))))
 
 ;; Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
@@ -31389,7 +31635,9 @@
   (if (null cg)
     (reverse acc)
     (xa-air-l-cw-st-drops (cdr cg) (if (pairp proofs) (cdr proofs) nil)
-      (cons (and (or (xa-air-l-cw-st-p (car cg)) (xa-air-l-cw-opt-p (car cg))) (pairp proofs) (car proofs) t) acc))))
+      (cons (and (or (xa-air-l-cw-st-p (car cg)) (xa-air-l-cw-opt-p (car cg)) (xa-rec-cw-k-p (car cg))) (pairp proofs)
+                 (car proofs) t)
+        acc))))
 
 ;; AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 ;; (the `int` union included: no single kind covers both a fixnum and a BigInt).
@@ -31398,7 +31646,7 @@
     ((equal inner "fix") "fix")
     ((xa-air-l-gk-int-p inner) nil)
     ((stringp inner) (if (not (null (xa-air-kind-info inner))) inner nil))
-    ((xa-air-l-cw-st-p inner) (xa-air-l-cw-st-base inner))
+    ((or (xa-air-l-cw-st-p inner) (xa-rec-cw-k-p inner)) (xa-air-l-cw-st-base inner))
     (t nil)))
 
 ;; Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
@@ -31961,12 +32209,12 @@
                  (ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
                  (names (cdr ir))
                  (bottoms (xa-air-l-cw-bot-kinds names (map)))
-                 (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map)))
+                 (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map) (map)))
                  (fx (xa-air-l-cw-fix names bottoms (car ir) ctx0
                        (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
                  (ctx1 (car fx))
                  (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
-                            (map) nil nil (vec-ref ctx1 8)))
+                            (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9)))
                  (sr (if (null (cdr fx))
                        (xa-air-l-cw-scan-defs defs sqs sctx (map))
                        (xa-air-l-cw-scan-logged defs sqs (car ir) (cdr fx) sctx (map)))))
@@ -37670,6 +37918,23 @@
 (def xa-air-h2l-bce-deny-add (ks deny)
   (if (null ks) deny (xa-air-h2l-bce-deny-add (cdr ks) (xa-sb-put (car ks) t deny))))
 
+;; True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
+(def xa-air-h2l-vs-dom-by-p (x b idom n)
+  (cond
+    ((fx= x b) t)
+    ((fx<= n 0) nil)
+    (t (let ((d (xa-sb-get-val x idom))) (if (null d) nil (xa-air-h2l-vs-dom-by-p d b idom (fx- n 1)))))))
+
+;; True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
+;; blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
+;; before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+(def xa-air-h2l-vs-fwd-edge-p (ps d b idom seen-d)
+  (cond
+    ((null ps) seen-d)
+    ((fx= (car ps) d) (if seen-d nil (xa-air-h2l-vs-fwd-edge-p (cdr ps) d b idom t)))
+    ((xa-air-h2l-vs-dom-by-p (car ps) b idom 100000) (xa-air-h2l-vs-fwd-edge-p (cdr ps) d b idom seen-d))
+    (t nil)))
+
 ;; Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 ;; plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
 ;; `(acc obligations ends)`.
@@ -37683,7 +37948,7 @@
            (ml0 (if (null base) (map) (nth 1 base)))
            (plain0 (if (null base) (map) (nth 2 base)))
            (ps (if (null base) nil (xa-sb-get-val b preds-m)))
-           (single-p (and (pairp ps) (null (cdr ps)) (fx= (car ps) d)))
+           (single-p (and (pairp ps) (xa-air-h2l-vs-fwd-edge-p ps d b idom nil)))
            (ml1 (if single-p (xa-air-h2l-vs-edge-fact d b blocks subst valtbl (vec-ref acc 2) ml0) ml0))
            (mlp (xa-air-h2l-bce-param-facts (xa-air-blk-params (vec-ref blocks b)) nil ml1))
            (ir (if (fx= b 0) (cons mlp obl) (xa-air-h2l-bce-induct b blocks preds-m subst valtbl ends deny mlp obl)))
@@ -244779,18 +245044,38 @@ oF U2 ^ !oF0 xA8w
     (let* ((f (car fields))
            (qk (list 'quote (string-to-symbol (car f))))
            (req (nth 1 f))
-           (g (xa-rec-field-guard (xa-rec-field-code (nth 2 f)) mode ctx)))
+           (fc (xa-rec-field-code (nth 2 f)))
+           (g (xa-rec-field-guard fc mode ctx)))
       (if req
         (xa-rec-guard-fields (cdr fields) v mode ctx
-          (if (null g)
-            (cons (list '__xa_b_map-has v qk) acc)
-            (cons (xa-rec-field-read v qk g) (cons (list '__xa_b_map-has v qk) acc)))
+          (cond
+            ((null g) (cons (list '__xa_b_map-has v qk) acc))
+            ;; A guard that rejects `nil` proves presence too: an absent key reads as `nil`, so one lookup suffices.
+            ((xa-rec-nonnil-code-p fc) (cons (xa-rec-field-read v qk g) acc))
+            (t (cons (xa-rec-field-read v qk g) (cons (list '__xa_b_map-has v qk) acc))))
           (+ nreq 1) opts open-p)
         (xa-rec-guard-fields (cdr fields) v mode ctx
           (if (null g)
             acc
             (cons (list 'if (list '__xa_b_map-has v qk) (xa-rec-field-read v qk g) t) acc))
           nreq (cons qk opts) open-p)))))
+
+;; True for a field type code whose runtime guard rejects `nil` (so a missing key, which `map-get` reads as `nil`, fails
+;; it): the non-nullable primitive kinds, records, and the plain-vector shapes (structs, tuples, `pvec`, length-indexed
+;; vectors), each of whose checks starts with a kind test `nil` never passes. `sym`, `list`, `bool`, `any`, symbol
+;; literals, `opt:` codes and unions may accept `nil` and keep their separate `map-has` presence test.
+(def xa-rec-nonnil-code-p (fc)
+  (cond
+    ((equal fc 1) t)
+    ((not (stringp fc)) nil)
+    ((xa-typ-rec-code-p fc) t)
+    ((or (and (>= (len fc) 7) (string-eq-at fc 0 "struct:")) (and (>= (len fc) 4) (string-eq-at fc 0 "tup:"))
+         (equal fc "pvec"))
+     t)
+    ((not (null (xa-air-l-vn-spec fc))) t)
+    (t (xa-air-l-cmod-in-str-list-p fc
+         (list "i64" "int" "integer" "num" "number" "f64" "str" "pair" "fn" "vec" "map" "slice" "strbuf" "pid"
+           "future" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")))))
 
 ;; Exactness conjunct of a closed record: the map holds exactly the required keys plus the present optional ones.
 (def xa-rec-exact-guard (v nreq opts)
@@ -245275,6 +245560,228 @@ oF U2 ^ !oF0 xA8w
     ((and (pairp (car items)) (xa-proper-list-p (car items)) (>= (xa-list-len (car items)) 2))
      (xa-rec-ref-scan-items (cdr items) (cons (car (reverse (car items))) stk)))
     (t (xa-rec-ref-scan-items (cdr items) stk))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 7: Wave-T17 record guard facts and closed-world record kinds
+;;; ---------------------------------------------------------------------------
+
+;; Body-wrapping guard `g` of record-typed parameter `p` prefixed by an inline `mapp` test: the predicate call proves
+;; nothing to AIR lowering, while the `mapp` conjunct refines `p` to kind `map` for the whole guarded body, so every
+;; `get`/`put` on the parameter takes the inline HAMT path. Any other guard is returned unchanged.
+(def xa-rec-param-guard-refine (p pt g)
+  (if (and (not (null g)) (xa-typ-rec-code-p pt))
+    (list 'and (list '__xa_b_mapp p) g)
+    g))
+
+;; True for a closed-world record kind (see `xa-air-l-cw-*`): `(M "<canon>")` for a value that passed, or provably
+;; satisfies, the record predicate of canonical text `canon`, or `(L (key . kind) ...)` for a map built by a literal
+;; `(map)` / keyword `map-put` chain holding exactly those distinct keys. Both are maps; a guard is never `L`.
+(def xa-rec-cw-k-p (k)
+  (and (pairp k) (or (eq (car k) 'M) (eq (car k) 'L))))
+
+;; Closed-world kind every value passing the record field guard of field type code `fc` has (mirroring
+;; `xa-rec-field-guard`): `'any` when the field has no guard, the AIR kind of a primitive guard, `(M canon)` for a
+;; nested record, `(O . k)` for a nullable one, and `'none` (never provable) for every other code. `num`/`number` stay
+;; `'none`: a user `Num`/`Number` struct, ADT or alias may shadow them, and the field guard then checks that type.
+(def xa-rec-cw-fkind (fc)
+  (if (and (stringp fc) (>= (len fc) 5) (string-eq-at fc 0 "opt:"))
+    (let ((ik (xa-rec-cw-fkind-nonopt (xa-air-l-strip-opt-pfx fc))))
+      (if (or (eq ik 'any) (eq ik 'none) (equal ik "list")) ik (cons 'O ik)))
+    (xa-rec-cw-fkind-nonopt fc)))
+
+;; `xa-rec-cw-fkind` of a code without an `opt:` prefix.
+(def xa-rec-cw-fkind-nonopt (fc)
+  (cond
+    ((or (equal fc 0) (null fc) (equal fc "bool")) 'any)
+    ((equal fc 1) "fix")
+    ((xa-typ-rec-code-p fc) (list 'M (xa-rec-code-canon fc)))
+    ((not (stringp fc)) 'none)
+    ((xa-air-l-cmod-in-str-list-p fc
+       (list "i64" "int" "integer" "f64" "str" "sym" "pair" "list" "map" "fn" "i64-vec" "f64-vec" "f32-vec" "i32-vec"
+         "u8-vec"))
+     (xa-air-l-guard-kind-sym fc))
+    (t 'none)))
+
+;; Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
+(def xa-rec-cw-fields (canon)
+  (let ((pr (xa-rec-parse (xa-rec-code-tree (cat "rec:" canon)))))
+    (cons (xa-rec-p-open pr) (xa-rec-cw-fields-loop (xa-rec-p-fields pr) nil))))
+
+;; Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
+(def xa-rec-cw-fields-loop (fs acc)
+  (if (null fs)
+    (reverse acc)
+    (let ((f (car fs)))
+      (xa-rec-cw-fields-loop (cdr fs) (cons (list (car f) (nth 1 f) (xa-rec-cw-fkind (xa-rec-field-code (nth 2 f)))) acc)))))
+
+;; True when a value of kind `vk` passes a field guard of closed-world kind `fk`.
+(def xa-rec-cw-val-ok-p (vk fk)
+  (cond
+    ((eq fk 'any) t)
+    ((eq fk 'none) nil)
+    (t (xa-air-l-cw-sat-p vk fk))))
+
+;; Entry `(key . kind)` of key `k` in a literal kind's entry list, else nil.
+(def xa-rec-cw-ent (k ents)
+  (cond
+    ((null ents) nil)
+    ((equal (car (car ents)) k) (car ents))
+    (t (xa-rec-cw-ent k (cdr ents)))))
+
+;; Field `(key req fkind)` of key `k` in a closed-world field list, else nil.
+(def xa-rec-cw-field (k fs)
+  (cond
+    ((null fs) nil)
+    ((equal (car (car fs)) k) (car fs))
+    (t (xa-rec-cw-field k (cdr fs)))))
+
+;; True when the literal entries `ents` satisfy every field of `fs`: a required field present, and each present field's
+;; value kind passing its guard.
+(def xa-rec-cw-lit-fields-ok-p (fs ents)
+  (if (null fs)
+    t
+    (let* ((f (car fs))
+           (hit (xa-rec-cw-ent (car f) ents)))
+      (cond
+        ((null hit) (if (nth 1 f) nil (xa-rec-cw-lit-fields-ok-p (cdr fs) ents)))
+        ((xa-rec-cw-val-ok-p (cdr hit) (nth 2 f)) (xa-rec-cw-lit-fields-ok-p (cdr fs) ents))
+        (t nil)))))
+
+;; True when every literal key is a declared field (the exactness a closed record's predicate checks).
+(def xa-rec-cw-lit-keys-in-p (ents fs)
+  (cond
+    ((null ents) t)
+    ((null (xa-rec-cw-field (car (car ents)) fs)) nil)
+    (t (xa-rec-cw-lit-keys-in-p (cdr ents) fs))))
+
+;; True when every map of literal kind `lk` passes the record predicate of `canon`.
+(def xa-rec-cw-lit-sat-p (lk canon)
+  (let ((tb (xa-rec-cw-fields canon)))
+    (and (xa-rec-cw-lit-fields-ok-p (cdr tb) (cdr lk))
+         (or (car tb) (xa-rec-cw-lit-keys-in-p (cdr lk) (cdr tb))))))
+
+;; True when every value of kind `k` passes record guard kind `g` (`(M canon)`): the same canonical record, or a literal
+;; satisfying it. Distinct canonical texts are never related, so any other shape keeps its guard.
+(def xa-rec-cw-sat-p (k g)
+  (cond
+    ((equal k g) t)
+    ((not (eq (car g) 'M)) nil)
+    ((and (pairp k) (eq (car k) 'L)) (xa-rec-cw-lit-sat-p k (nth 1 g)))
+    (t nil)))
+
+;; Upper bound of two closed-world kinds at least one of which is a record kind: a literal joins the record it
+;; satisfies, and every other mix widens to plain `map` (joined on with the other side).
+(def xa-rec-cw-join-any (a b)
+  (cond
+    ((not (xa-rec-cw-k-p b)) (xa-air-l-cw-join-nonopt "map" b))
+    ((not (xa-rec-cw-k-p a)) (xa-air-l-cw-join-nonopt a "map"))
+    ((equal a b) a)
+    ((and (eq (car a) 'M) (eq (car b) 'L) (xa-rec-cw-lit-sat-p b (nth 1 a))) a)
+    ((and (eq (car b) 'M) (eq (car a) 'L) (xa-rec-cw-lit-sat-p a (nth 1 b))) b)
+    (t "map")))
+
+;; Keyword name of a quoted keyword literal argument AST (`':k` -> `":k"`), else nil.
+(def xa-rec-cw-qkey (x)
+  (if (xa-rec-kw-lit-p x) (xa-rec-kw-name (nth 1 x)) nil))
+
+;; Closed-world frame of a builtin call: `(rput key bn)` for `put`/`map-put` with a quoted keyword key, `(rget key bn)`
+;; for a 2-argument `get`/`map-get` with one, `(rlit keys)` for a keyword-keyed `map` literal (or the empty
+;; `(make-map)` its sugar expands from), else `(bi bn argc)`.
+(def xa-rec-cw-bi-frame (bn args argc)
+  (cond
+    ((and (equal argc 3) (or (equal bn "put") (equal bn "map-put")) (not (null (xa-rec-cw-qkey (nth 1 args)))))
+     (list 'rput (xa-rec-cw-qkey (nth 1 args)) bn))
+    ((and (equal argc 2) (or (equal bn "get") (equal bn "map-get")) (not (null (xa-rec-cw-qkey (nth 1 args)))))
+     (list 'rget (xa-rec-cw-qkey (nth 1 args)) bn))
+    ((and (equal argc 0) (equal bn "make-map")) (list 'rlit nil))
+    ((and (equal bn "map") (not (eq (xa-rec-cw-lit-keys args nil) 'bad))) (list 'rlit (xa-rec-cw-lit-keys args nil)))
+    (t (list 'bi bn argc))))
+
+;; Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
+;; the arguments pair up.
+(def xa-rec-cw-lit-keys (args acc)
+  (cond
+    ((null args) (reverse acc))
+    ((or (not (pairp args)) (not (pairp (cdr args))) (null (xa-rec-cw-qkey (car args)))) 'bad)
+    (t (xa-rec-cw-lit-keys (cdr (cdr args)) (cons (xa-rec-cw-qkey (car args)) acc)))))
+
+;; Literal kind of the entries `keys` with value kinds at the odd positions of `kinds` (push order), inserted in order
+;; like the `map-put` chain the literal lowers to, so a repeated key keeps its last value.
+(def xa-rec-cw-lit-kind (keys kinds ents)
+  (if (or (null keys) (not (pairp kinds)) (not (pairp (cdr kinds))))
+    (cons 'L ents)
+    (xa-rec-cw-lit-kind (cdr keys) (cdr (cdr kinds))
+      (xa-append-fast (xa-rec-cw-drop-ent (car keys) ents nil) (list (cons (car keys) (xa-air-l-cw-k1 (nth 1 kinds))))))))
+
+;; Kind of a keyword `put` of a value of kind `kv` under key `k` into a map of kind `k0`: a record stays itself when the
+;; value passes the field's guard (or the key is an extra key of an open record), a literal records the entry, and
+;; anything else takes the builtin's own result kind.
+(def xa-rec-cw-put-kind (k bn ks ctx)
+  (let ((k0 (car ks))
+        (kv (nth 2 ks)))
+    (cond
+      ((eq k0 'bot) 'bot)
+      ((and (pairp k0) (eq (car k0) 'M))
+       (let* ((tb (xa-rec-cw-fields-memo (nth 1 k0) ctx))
+              (f (xa-rec-cw-field k (cdr tb))))
+         (cond
+           ((null f) (if (car tb) k0 "map"))
+           ((xa-rec-cw-val-ok-p kv (nth 2 f)) k0)
+           (t "map"))))
+      ((and (pairp k0) (eq (car k0) 'L))
+       (cons 'L (xa-append-fast (xa-rec-cw-drop-ent k (cdr k0) nil) (list (cons k kv)))))
+      (t (xa-air-l-cw-bi-kind bn 3 ks)))))
+
+;; Literal entries without key `k`.
+(def xa-rec-cw-drop-ent (k ents acc)
+  (cond
+    ((null ents) (reverse acc))
+    ((equal (car (car ents)) k) (xa-rec-cw-drop-ent k (cdr ents) acc))
+    (t (xa-rec-cw-drop-ent k (cdr ents) (cons (car ents) acc)))))
+
+;; Kind of a keyword `get` of key `k` from a map of kind `k0`: a required record field's guard kind (nullable for an
+;; optional field), a literal entry's kind (`nil` when absent), else the builtin's own result kind.
+(def xa-rec-cw-get-kind (k bn ks ctx)
+  (let ((k0 (car ks)))
+    (cond
+      ((eq k0 'bot) 'bot)
+      ((and (pairp k0) (eq (car k0) 'M))
+       (let ((f (xa-rec-cw-field k (cdr (xa-rec-cw-fields-memo (nth 1 k0) ctx)))))
+         (cond
+           ((or (null f) (eq (nth 2 f) 'any) (eq (nth 2 f) 'none)) 'none)
+           ((nth 1 f) (nth 2 f))
+           (t (xa-air-l-cw-join "nil" (nth 2 f))))))
+      ((and (pairp k0) (eq (car k0) 'L))
+       (let ((e (xa-rec-cw-ent k (cdr k0)))) (if (null e) "nil" (cdr e))))
+      (t (xa-air-l-cw-bi-kind bn 2 ks)))))
+
+;; Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
+;; context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
+(def xa-rec-cw-step (fr vs ctx)
+  (cond
+    ((eq (car fr) 'rlit)
+     (let ((pr (xa-air-l-cw-take vs (fx* 2 (xa-list-len (nth 1 fr))) nil)))
+       (cons (cons (xa-rec-cw-lit-kind (nth 1 fr) (car pr) nil) (cdr pr)) ctx)))
+    (t
+     (let* ((put-p (eq (car fr) 'rput))
+            (pr (xa-air-l-cw-take vs (if put-p 3 2) nil))
+            (ks (xa-air-l-cw-k1-all (car pr) nil))
+            (k0 (car ks))
+            (ctx1 (if (and (pairp k0) (eq (car k0) 'M)) (xa-rec-cw-memo-fill (nth 1 k0) ctx) ctx)))
+       (cons (cons (if put-p (xa-rec-cw-put-kind (nth 1 fr) (nth 2 fr) ks ctx1) (xa-rec-cw-get-kind (nth 1 fr) (nth 2 fr) ks ctx1))
+               (cdr pr))
+         ctx1)))))
+
+;; Closed-world field table of `canon` from the context memo (slot 9), parsing it when absent.
+(def xa-rec-cw-fields-memo (canon ctx)
+  (let ((hit (xa-sb-get-val canon (vec-ref ctx 9))))
+    (if (null hit) (xa-rec-cw-fields canon) hit)))
+
+;; Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil).
+(def xa-rec-cw-memo-fill (canon ctx)
+  (if (xa-sb-has-p canon (vec-ref ctx 9))
+    ctx
+    (xa-air-l-cw-ctx-set ctx 9 (xa-sb-put canon (xa-rec-cw-fields canon) (vec-ref ctx 9)))))
 
 ;;; ============================================================================
 ;;; xa_comp_rec_ty.aln -- Wave-T15 Feature B: typed structural record maps, checker half.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3037,6 +3037,35 @@ def xa_air_h2l_bce_deny_add(ks, deny):
     else:
         return xa_air_h2l_bce_deny_add(tail(ks), xa_sb_put(head(ks), True, deny))
 
+# True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
+def xa_air_h2l_vs_dom_by_p(x, b, idom, n):
+    if al_num_eq(x, b):
+        return True
+    elif (n <= 0):
+        return None
+    else:
+        d = xa_sb_get_val(x, idom)
+        if (d is None):
+            return None
+        else:
+            return xa_air_h2l_vs_dom_by_p(d, b, idom, al_wrap((n - 1)))
+
+# True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
+# blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
+# before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+def xa_air_h2l_vs_fwd_edge_p(ps, d, b, idom, seen_d):
+    if (ps is None):
+        return seen_d
+    elif al_num_eq(head(ps), d):
+        if al_truthy(seen_d):
+            return None
+        else:
+            return xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, True)
+    elif al_truthy(xa_air_h2l_vs_dom_by_p(head(ps), b, idom, 100000)):
+        return xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, seen_d)
+    else:
+        return None
+
 # Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 # plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
 # `(acc obligations ends)`.
@@ -3051,7 +3080,7 @@ def xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_
         ml0 = ({} if (base is None) else nth(1, base))
         plain0 = ({} if (base is None) else nth(2, base))
         ps = (None if (base is None) else xa_sb_get_val(b, preds_m))
-        single_p = (pairp(ps) and (al_bool((tail(ps) is None)) and al_bool(al_num_eq(head(ps), d))))
+        single_p = (xa_air_h2l_vs_fwd_edge_p(ps, d, b, idom, None) if pairp(ps) else None)
         ml1 = (
             xa_air_h2l_vs_edge_fact(d, b, blocks, subst, valtbl, acc[2], ml0)
             if al_truthy(single_p)

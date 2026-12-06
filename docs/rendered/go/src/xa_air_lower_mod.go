@@ -648,7 +648,7 @@ func xaAirLCmodWrapParamGuardsRev(rparams []any, rptypes []any, body []any, cmod
 	} else {
 		p := alHead(rparams)
 		pt := alHead(rptypes)
-		g0 := xaAirLCmodStructGuardExpr(p, pt, cmod)
+		g0 := xaRecParamGuardRefine(p, pt, xaAirLCmodStructGuardExpr(p, pt, cmod))
 		g := xaVecnJoinGuard(g0, xaVecnParamLenGuard(p, pt, alTail(rparams), alTail(rptypes)))
 		nbody := func() any {
 			if (g == nil) {
@@ -1349,7 +1349,9 @@ func xaAirLCwStPlainLen(k any) any {
 // AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 // own subtag kind, the others are plain vectors.
 func xaAirLCwStBase(k any) any {
-	if (alEq(alHead(k), alSym("s")) && alEq(nth(1, k), alSym("raw-f64-struct"))) {
+	if (alEq(alHead(k), alSym("m")) || alEq(alHead(k), alSym("l"))) {
+		return "map"
+	} else if (alEq(alHead(k), alSym("s")) && alEq(nth(1, k), alSym("raw-f64-struct"))) {
 		return "raw-f64-struct"
 	} else if (alEq(alHead(k), alSym("s")) && alEq(nth(1, k), alSym("raw-i64-struct"))) {
 		return "raw-i64-struct"
@@ -1368,6 +1370,8 @@ func xaAirLCwDescKindNonopt(d any) any {
 		return d
 	} else if alTruthy(xaAirLGkOrP(d)) {
 		return alSym("none")
+	} else if alTruthy(xaAirLGkRecP(d)) {
+		return []any{alSym("m"), nth(1, d)}
 	} else if (pairp(d) &&
 		(alEq(alHead(d), alSym("raw-f64-struct")) ||
 			alEq(alHead(d), alSym("raw-i64-struct")) ||
@@ -1542,6 +1546,8 @@ func xaAirLCwJoinNonopt(a any, b any) any {
 		return alSym("none")
 	} else if alEqual(a, b) {
 		return a
+	} else if (alTruthy(xaRecCwKP(a)) || alTruthy(xaRecCwKP(b))) {
+		return xaRecCwJoinAny(a, b)
 	} else if (alTruthy(xaAirLCwStP(a)) && alTruthy(xaAirLCwStP(b))) {
 		return xaAirLCwStJoin(a, b)
 	} else if alTruthy(xaAirLCwStP(a)) {
@@ -1617,6 +1623,10 @@ func xaAirLCwSatP(k any, g any) any {
 		}
 	} else if alTruthy(xaAirLCwOptP(k)) {
 		return alAnd(alEqual(g, "list"), func() any { return xaAirLCwSatP(alTail(k), "list") })
+	} else if alTruthy(xaRecCwKP(g)) {
+		return xaRecCwSatP(k, g)
+	} else if alTruthy(xaRecCwKP(k)) {
+		return xaAirLCwSatP("map", g)
 	} else if alTruthy(xaAirLCwStP(g)) {
 		return xaAirLCwStSatP(k, g)
 	} else if (alTruthy(xaAirLCwStP(k)) && stringp(g)) {
@@ -1735,6 +1745,8 @@ func xaAirLCwBiKind(bn any, argc any, kinds any) any {
 		k0 := func() any { if pairp(kinds) { return alHead(kinds) }; return alSym("none") }()
 		if alEq(k0, alSym("bot")) {
 			return alSym("bot")
+		} else if alTruthy(xaRecCwKP(k0)) {
+			return "map"
 		} else if numberp(xaAirLCwStPlainLen(k0)) {
 			return []any{alSym("s"), alSym("tup"), xaAirLCwStPlainLen(k0)}
 		} else if (alTruthy(xaAirLCwStP(k0)) && alEq(alHead(k0), alSym("s")) && alEq(nth(1, k0), alSym("tvec"))) {
@@ -1821,8 +1833,6 @@ func xaAirLCwRetKind(nm any, ctx any) any {
 func xaAirLCwRetDescKind(d any) any {
 	if alTruthy(xaAirLGkSymlitP(d)) {
 		return "symbol"
-	} else if alTruthy(xaAirLGkRecP(d)) {
-		return "map"
 	} else if (alTruthy(xaAirLGkOrP(d)) && alTruthy(xaAirLCwAllSymlitP(alTail(d)))) {
 		return "symbol"
 	} else {
@@ -1871,7 +1881,8 @@ func xaAirLCwRetKindRk(sig any, rk any) any {
 	}
 }
 
-// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
+// rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
 // where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
 // `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 func xaAirLCwCtxSet(ctx any, i any, v any) any {
@@ -1885,6 +1896,7 @@ func xaAirLCwCtxSet(ctx any, i any, v any) any {
 		func() any { if (i == 6) { return v }; return alVecRef(ctx, 6) }(),
 		func() any { if (i == 7) { return v }; return alVecRef(ctx, 7) }(),
 		func() any { if (i == 8) { return v }; return alVecRef(ctx, 8) }(),
+		func() any { if (i == 9) { return v }; return alVecRef(ctx, 9) }(),
 	}
 }
 
@@ -1902,6 +1914,7 @@ func xaAirLCwCtxSetLogged(ctx any, i any, v any, ev any) any {
 		alVecRef(ctx, 6),
 		func() any { if (lg == nil) { return nil }; return alCons(alSym("log"), alCons(ev, alTail(lg))) }(),
 		alVecRef(ctx, 8),
+		alVecRef(ctx, 9),
 	}
 }
 
@@ -2502,7 +2515,7 @@ func xaAirLCwEvCall(hn any, args any, argc any, env any, ks any, vs any, ctx any
 		)
 	} else if alTruthy(xaBiAliasP(hn)) {
 		return xaAirLCwRun(
-			xaAirLCwPushArgs(args, env, alCons([]any{alSym("bi"), xaBiName(hn), argc}, ks)),
+			xaAirLCwPushArgs(args, env, alCons(xaRecCwBiFrame(xaBiName(hn), args, argc), ks)),
 			vs,
 			ctx,
 		)
@@ -2515,7 +2528,7 @@ func xaAirLCwEvCall(hn any, args any, argc any, env any, ks any, vs any, ctx any
 	} else {
 		sig := xaSbGetVal(hn, alVecRef(ctx, 1))
 		if (sig == nil) {
-			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("bi"), hn, argc}, ks)), vs, ctx)
+			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons(xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx)
 		} else if (argc == nth(0, sig)) {
 			return xaAirLCwRun(
 				xaAirLCwPushArgs(args, env, alCons([]any{alSym("call"), hn, argc, sig}, ks)),
@@ -3014,6 +3027,9 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 			return xaAirLCwRun(xaAirLCwPushSeq(nth(2, fr), alHead(br), rem), alTail(vs), alTail(br))
 		} else if alEq(tag, alSym("thread")) {
 			return xaAirLCwThread(nth(1, fr), nth(2, fr), rem, vs, ctx)
+		} else if (alEq(tag, alSym("rput")) || alEq(tag, alSym("rget")) || alEq(tag, alSym("rlit"))) {
+			r := xaRecCwStep(fr, vs, ctx)
+			return xaAirLCwRun(rem, alHead(r), alTail(r))
 		} else {
 			return xaAirLCwRun(rem, vs, ctx)
 		}
@@ -3585,7 +3601,12 @@ func xaAirLCwStDrops(cg any, proofs any, acc any) any {
 			alTail(cg),
 			func() any { if pairp(proofs) { return alTail(proofs) }; return nil }(),
 			alCons(alAnd(
-				alOr(xaAirLCwStP(alHead(cg)), func() any { return xaAirLCwOptP(alHead(cg)) }),
+				alOr(
+					xaAirLCwStP(alHead(cg)),
+					func() any {
+						return alOr(xaAirLCwOptP(alHead(cg)), func() any { return xaRecCwKP(alHead(cg)) })
+					},
+				),
 				func() any {
 					return alAnd(pairp(proofs), func() any { return alAnd(alHead(proofs), func() any { return true }) })
 				},
@@ -3607,7 +3628,7 @@ func xaAirLCwOptRefineKind(inner any) any {
 		} else {
 			return nil
 		}
-	} else if alTruthy(xaAirLCwStP(inner)) {
+	} else if (alTruthy(xaAirLCwStP(inner)) || alTruthy(xaRecCwKP(inner))) {
 		return xaAirLCwStBase(inner)
 	} else {
 		return nil
@@ -4672,6 +4693,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 				nil,
 				nil,
 				map[any]any{},
+				map[any]any{},
 			}
 			fx_2 := xaAirLCwFix(
 				names,
@@ -4692,6 +4714,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 				nil,
 				nil,
 				alVecRef(ctx1, 8),
+				alVecRef(ctx1, 9),
 			}
 			sr := func() any { if (alTail(fx_2) == nil) { return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{}) }; return xaAirLCwScanLogged(defs, sqs, alHead(ir), alTail(fx_2), sctx, map[any]any{}) }()
 			return []any{

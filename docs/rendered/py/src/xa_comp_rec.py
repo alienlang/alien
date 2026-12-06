@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -35,6 +35,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
 # annotation without parsing it.
@@ -519,19 +520,60 @@ def xa_rec_guard_fields(fields, v, mode, ctx, acc, nreq, opts, open_p):
         f = head(fields)
         qk = [sym("quote"), string_to_symbol(head(f))]
         req = nth(1, f)
-        g = xa_rec_field_guard(xa_rec_field_code(nth(2, f)), mode, ctx)
+        fc = xa_rec_field_code(nth(2, f))
+        g = xa_rec_field_guard(fc, mode, ctx)
         if al_truthy(req):
-            return xa_rec_guard_fields(tail(fields), v, mode, ctx, (
-                cons([sym("__xa_b_map-has"), v, qk], acc)
-                if (g is None)
-                else cons(xa_rec_field_read(v, qk, g), cons([sym("__xa_b_map-has"), v, qk], acc))
-            ), (nreq + 1), opts, open_p)
+            return xa_rec_guard_fields(tail(fields), v, mode, ctx, (cons([sym("__xa_b_map-has"), v, qk], acc) if (g is None) else (cons(xa_rec_field_read(v, qk, g), acc) if al_truthy(xa_rec_nonnil_code_p(fc)) else cons(xa_rec_field_read(v, qk, g), cons([sym("__xa_b_map-has"), v, qk], acc)))), (nreq + 1), opts, open_p)
         else:
             return xa_rec_guard_fields(tail(fields), v, mode, ctx, (
                 acc
                 if (g is None)
                 else cons([sym("if"), [sym("__xa_b_map-has"), v, qk], xa_rec_field_read(v, qk, g), True], acc)
             ), nreq, cons(qk, opts), open_p)
+
+# True for a field type code whose runtime guard rejects `nil` (so a missing key, which `map-get` reads as `nil`, fails
+# it): the non-nullable primitive kinds, records, and the plain-vector shapes (structs, tuples, `pvec`, length-indexed
+# vectors), each of whose checks starts with a kind test `nil` never passes. `sym`, `list`, `bool`, `any`, symbol
+# literals, `opt:` codes and unions may accept `nil` and keep their separate `map-has` presence test.
+def xa_rec_nonnil_code_p(fc):
+    if al_equal(fc, 1):
+        return True
+    elif (not stringp(fc)):
+        return None
+    elif al_truthy(xa_typ_rec_code_p(fc)):
+        return True
+    elif (((al_len(fc) >= 7) and al_truthy(string_eq_at(fc, 0, "struct:"))) or
+        ((al_len(fc) >= 4) and al_truthy(string_eq_at(fc, 0, "tup:"))) or
+        al_equal(fc, "pvec")):
+        return True
+    elif (not (xa_air_l_vn_spec(fc) is None)):
+        return True
+    else:
+        return xa_air_l_cmod_in_str_list_p(
+            fc,
+            [
+                "i64",
+                "int",
+                "integer",
+                "num",
+                "number",
+                "f64",
+                "str",
+                "pair",
+                "fn",
+                "vec",
+                "map",
+                "slice",
+                "strbuf",
+                "pid",
+                "future",
+                "i64-vec",
+                "f64-vec",
+                "f32-vec",
+                "i32-vec",
+                "u8-vec"
+            ]
+        )
 
 # Exactness conjunct of a closed record: the map holds exactly the required keys plus the present optional ones.
 def xa_rec_exact_guard(v, nreq, opts):
@@ -1155,4 +1197,318 @@ def xa_rec_ref_scan_items(items, stk):
         return xa_rec_ref_scan_items(tail(items), cons(head(reverse(head(items))), stk))
     else:
         return xa_rec_ref_scan_items(tail(items), stk)
+
+# Body-wrapping guard `g` of record-typed parameter `p` prefixed by an inline `mapp` test: the predicate call proves
+# nothing to AIR lowering, while the `mapp` conjunct refines `p` to kind `map` for the whole guarded body, so every
+# `get`/`put` on the parameter takes the inline HAMT path. Any other guard is returned unchanged.
+def xa_rec_param_guard_refine(p, pt, g):
+    if ((not (g is None)) and al_truthy(xa_typ_rec_code_p(pt))):
+        return [sym("and"), [sym("__xa_b_mapp"), p], g]
+    else:
+        return g
+
+# True for a closed-world record kind (see `xa-air-l-cw-*`): `(M "<canon>")` for a value that passed, or provably
+# satisfies, the record predicate of canonical text `canon`, or `(L (key . kind) ...)` for a map built by a literal
+# `(map)` / keyword `map-put` chain holding exactly those distinct keys. Both are maps; a guard is never `L`.
+def xa_rec_cw_k_p(k):
+    return (pairp(k) and (al_eq(head(k), sym("m")) or al_eq(head(k), sym("l"))))
+
+# Closed-world kind every value passing the record field guard of field type code `fc` has (mirroring
+# `xa-rec-field-guard`): `'any` when the field has no guard, the AIR kind of a primitive guard, `(M canon)` for a
+# nested record, `(O . k)` for a nullable one, and `'none` (never provable) for every other code. `num`/`number` stay
+# `'none`: a user `Num`/`Number` struct, ADT or alias may shadow them, and the field guard then checks that type.
+def xa_rec_cw_fkind(fc):
+    if (stringp(fc) and (al_len(fc) >= 5) and al_truthy(string_eq_at(fc, 0, "opt:"))):
+        ik = xa_rec_cw_fkind_nonopt(xa_air_l_strip_opt_pfx(fc))
+        if (al_eq(ik, sym("any")) or al_eq(ik, sym("none")) or al_equal(ik, "list")):
+            return ik
+        else:
+            return cons(sym("o"), ik)
+    else:
+        return xa_rec_cw_fkind_nonopt(fc)
+
+# `xa-rec-cw-fkind` of a code without an `opt:` prefix.
+def xa_rec_cw_fkind_nonopt(fc):
+    if (al_equal(fc, 0) or (fc is None) or al_equal(fc, "bool")):
+        return sym("any")
+    elif al_equal(fc, 1):
+        return "fix"
+    elif al_truthy(xa_typ_rec_code_p(fc)):
+        return [sym("m"), xa_rec_code_canon(fc)]
+    elif (not stringp(fc)):
+        return sym("none")
+    elif al_truthy(xa_air_l_cmod_in_str_list_p(
+        fc,
+        [
+            "i64",
+            "int",
+            "integer",
+            "f64",
+            "str",
+            "sym",
+            "pair",
+            "list",
+            "map",
+            "fn",
+            "i64-vec",
+            "f64-vec",
+            "f32-vec",
+            "i32-vec",
+            "u8-vec"
+        ]
+    )):
+        return xa_air_l_guard_kind_sym(fc)
+    else:
+        return sym("none")
+
+# Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
+def xa_rec_cw_fields(canon):
+    pr = xa_rec_parse(xa_rec_code_tree(("rec:" + canon)))
+    return cons(xa_rec_p_open(pr), xa_rec_cw_fields_loop(xa_rec_p_fields(pr), None))
+
+# Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
+def xa_rec_cw_fields_loop(fs, acc):
+    if (fs is None):
+        return reverse(acc)
+    else:
+        f = head(fs)
+        return xa_rec_cw_fields_loop(tail(fs), cons([head(f), nth(1, f), xa_rec_cw_fkind(xa_rec_field_code(nth(2, f)))], acc))
+
+# True when a value of kind `vk` passes a field guard of closed-world kind `fk`.
+def xa_rec_cw_val_ok_p(vk, fk):
+    if al_eq(fk, sym("any")):
+        return True
+    elif al_eq(fk, sym("none")):
+        return None
+    else:
+        return xa_air_l_cw_sat_p(vk, fk)
+
+# Entry `(key . kind)` of key `k` in a literal kind's entry list, else nil.
+def xa_rec_cw_ent(k, ents):
+    if (ents is None):
+        return None
+    elif al_equal(head(head(ents)), k):
+        return head(ents)
+    else:
+        return xa_rec_cw_ent(k, tail(ents))
+
+# Field `(key req fkind)` of key `k` in a closed-world field list, else nil.
+def xa_rec_cw_field(k, fs):
+    if (fs is None):
+        return None
+    elif al_equal(head(head(fs)), k):
+        return head(fs)
+    else:
+        return xa_rec_cw_field(k, tail(fs))
+
+# True when the literal entries `ents` satisfy every field of `fs`: a required field present, and each present field's
+# value kind passing its guard.
+def xa_rec_cw_lit_fields_ok_p(fs, ents):
+    if (fs is None):
+        return True
+    else:
+        f = head(fs)
+        hit = xa_rec_cw_ent(head(f), ents)
+        if (hit is None):
+            if al_truthy(nth(1, f)):
+                return None
+            else:
+                return xa_rec_cw_lit_fields_ok_p(tail(fs), ents)
+        elif al_truthy(xa_rec_cw_val_ok_p(tail(hit), nth(2, f))):
+            return xa_rec_cw_lit_fields_ok_p(tail(fs), ents)
+        else:
+            return None
+
+# True when every literal key is a declared field (the exactness a closed record's predicate checks).
+def xa_rec_cw_lit_keys_in_p(ents, fs):
+    if (ents is None):
+        return True
+    elif (xa_rec_cw_field(head(head(ents)), fs) is None):
+        return None
+    else:
+        return xa_rec_cw_lit_keys_in_p(tail(ents), fs)
+
+# True when every map of literal kind `lk` passes the record predicate of `canon`.
+def xa_rec_cw_lit_sat_p(lk, canon):
+    tb = xa_rec_cw_fields(canon)
+    return (
+        al_or(head(tb), lambda: xa_rec_cw_lit_keys_in_p(tail(lk), tail(tb)))
+        if al_truthy(xa_rec_cw_lit_fields_ok_p(tail(tb), tail(lk)))
+        else None
+    )
+
+# True when every value of kind `k` passes record guard kind `g` (`(M canon)`): the same canonical record, or a literal
+# satisfying it. Distinct canonical texts are never related, so any other shape keeps its guard.
+def xa_rec_cw_sat_p(k, g):
+    if al_equal(k, g):
+        return True
+    elif (not al_eq(head(g), sym("m"))):
+        return None
+    elif (pairp(k) and al_eq(head(k), sym("l"))):
+        return xa_rec_cw_lit_sat_p(k, nth(1, g))
+    else:
+        return None
+
+# Upper bound of two closed-world kinds at least one of which is a record kind: a literal joins the record it
+# satisfies, and every other mix widens to plain `map` (joined on with the other side).
+def xa_rec_cw_join_any(a, b):
+    if (not al_truthy(xa_rec_cw_k_p(b))):
+        return xa_air_l_cw_join_nonopt("map", b)
+    elif (not al_truthy(xa_rec_cw_k_p(a))):
+        return xa_air_l_cw_join_nonopt(a, "map")
+    elif al_equal(a, b):
+        return a
+    elif (al_eq(head(a), sym("m")) and
+        al_eq(head(b), sym("l")) and
+        al_truthy(xa_rec_cw_lit_sat_p(b, nth(1, a)))):
+        return a
+    elif (al_eq(head(b), sym("m")) and
+        al_eq(head(a), sym("l")) and
+        al_truthy(xa_rec_cw_lit_sat_p(a, nth(1, b)))):
+        return b
+    else:
+        return "map"
+
+# Keyword name of a quoted keyword literal argument AST (`':k` -> `":k"`), else nil.
+def xa_rec_cw_qkey(x):
+    if al_truthy(xa_rec_kw_lit_p(x)):
+        return xa_rec_kw_name(nth(1, x))
+    else:
+        return None
+
+# Closed-world frame of a builtin call: `(rput key bn)` for `put`/`map-put` with a quoted keyword key, `(rget key bn)`
+# for a 2-argument `get`/`map-get` with one, `(rlit keys)` for a keyword-keyed `map` literal (or the empty
+# `(make-map)` its sugar expands from), else `(bi bn argc)`.
+def xa_rec_cw_bi_frame(bn, args, argc):
+    if (al_equal(argc, 3) and
+        (al_equal(bn, "put") or al_equal(bn, "map-put")) and
+        (not (xa_rec_cw_qkey(nth(1, args)) is None))):
+        return [sym("rput"), xa_rec_cw_qkey(nth(1, args)), bn]
+    elif (al_equal(argc, 2) and
+        (al_equal(bn, "get") or al_equal(bn, "map-get")) and
+        (not (xa_rec_cw_qkey(nth(1, args)) is None))):
+        return [sym("rget"), xa_rec_cw_qkey(nth(1, args)), bn]
+    elif (al_equal(argc, 0) and al_equal(bn, "make-map")):
+        return [sym("rlit"), None]
+    elif (al_equal(bn, "map") and (not al_eq(xa_rec_cw_lit_keys(args, None), sym("bad")))):
+        return [sym("rlit"), xa_rec_cw_lit_keys(args, None)]
+    else:
+        return [sym("bi"), bn, argc]
+
+# Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
+# the arguments pair up.
+def xa_rec_cw_lit_keys(args, acc):
+    if (args is None):
+        return reverse(acc)
+    elif ((not pairp(args)) or (not pairp(tail(args))) or (xa_rec_cw_qkey(head(args)) is None)):
+        return sym("bad")
+    else:
+        return xa_rec_cw_lit_keys(tail(tail(args)), cons(xa_rec_cw_qkey(head(args)), acc))
+
+# Literal kind of the entries `keys` with value kinds at the odd positions of `kinds` (push order), inserted in order
+# like the `map-put` chain the literal lowers to, so a repeated key keeps its last value.
+def xa_rec_cw_lit_kind(keys, kinds, ents):
+    if ((keys is None) or (not pairp(kinds)) or (not pairp(tail(kinds)))):
+        return cons(sym("l"), ents)
+    else:
+        return xa_rec_cw_lit_kind(tail(keys), tail(tail(kinds)), xa_append_fast(
+            xa_rec_cw_drop_ent(head(keys), ents, None),
+            [cons(head(keys), xa_air_l_cw_k1(nth(1, kinds)))]
+        ))
+
+# Kind of a keyword `put` of a value of kind `kv` under key `k` into a map of kind `k0`: a record stays itself when the
+# value passes the field's guard (or the key is an extra key of an open record), a literal records the entry, and
+# anything else takes the builtin's own result kind.
+def xa_rec_cw_put_kind(k, bn, ks, ctx):
+    k0 = head(ks)
+    kv = nth(2, ks)
+    if al_eq(k0, sym("bot")):
+        return sym("bot")
+    elif (pairp(k0) and al_eq(head(k0), sym("m"))):
+        tb = xa_rec_cw_fields_memo(nth(1, k0), ctx)
+        f = xa_rec_cw_field(k, tail(tb))
+        if (f is None):
+            if al_truthy(head(tb)):
+                return k0
+            else:
+                return "map"
+        elif al_truthy(xa_rec_cw_val_ok_p(kv, nth(2, f))):
+            return k0
+        else:
+            return "map"
+    elif (pairp(k0) and al_eq(head(k0), sym("l"))):
+        return cons(sym("l"), xa_append_fast(xa_rec_cw_drop_ent(k, tail(k0), None), [cons(k, kv)]))
+    else:
+        return xa_air_l_cw_bi_kind(bn, 3, ks)
+
+# Literal entries without key `k`.
+def xa_rec_cw_drop_ent(k, ents, acc):
+    if (ents is None):
+        return reverse(acc)
+    elif al_equal(head(head(ents)), k):
+        return xa_rec_cw_drop_ent(k, tail(ents), acc)
+    else:
+        return xa_rec_cw_drop_ent(k, tail(ents), cons(head(ents), acc))
+
+# Kind of a keyword `get` of key `k` from a map of kind `k0`: a required record field's guard kind (nullable for an
+# optional field), a literal entry's kind (`nil` when absent), else the builtin's own result kind.
+def xa_rec_cw_get_kind(k, bn, ks, ctx):
+    k0 = head(ks)
+    if al_eq(k0, sym("bot")):
+        return sym("bot")
+    elif (pairp(k0) and al_eq(head(k0), sym("m"))):
+        f = xa_rec_cw_field(k, tail(xa_rec_cw_fields_memo(nth(1, k0), ctx)))
+        if ((f is None) or al_eq(nth(2, f), sym("any")) or al_eq(nth(2, f), sym("none"))):
+            return sym("none")
+        elif al_truthy(nth(1, f)):
+            return nth(2, f)
+        else:
+            return xa_air_l_cw_join("nil", nth(2, f))
+    elif (pairp(k0) and al_eq(head(k0), sym("l"))):
+        e = xa_rec_cw_ent(k, tail(k0))
+        if (e is None):
+            return "nil"
+        else:
+            return tail(e)
+    else:
+        return xa_air_l_cw_bi_kind(bn, 2, ks)
+
+# Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
+# context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
+def xa_rec_cw_step(fr, vs, ctx):
+    if al_eq(head(fr), sym("rlit")):
+        pr = xa_air_l_cw_take(vs, al_wrap((2 * xa_list_len(nth(1, fr)))), None)
+        return cons(cons(xa_rec_cw_lit_kind(nth(1, fr), head(pr), None), tail(pr)), ctx)
+    else:
+        put_p = al_eq(head(fr), sym("rput"))
+        pr = xa_air_l_cw_take(vs, (3 if al_truthy(put_p) else 2), None)
+        ks = xa_air_l_cw_k1_all(head(pr), None)
+        k0 = head(ks)
+        ctx1 = (xa_rec_cw_memo_fill(nth(1, k0), ctx) if (pairp(k0) and al_eq(head(k0), sym("m"))) else ctx)
+        return cons(
+            cons(
+                (
+                    xa_rec_cw_put_kind(nth(1, fr), nth(2, fr), ks, ctx1)
+                    if al_truthy(put_p)
+                    else xa_rec_cw_get_kind(nth(1, fr), nth(2, fr), ks, ctx1)
+                ),
+                tail(pr)
+            ),
+            ctx1
+        )
+
+# Closed-world field table of `canon` from the context memo (slot 9), parsing it when absent.
+def xa_rec_cw_fields_memo(canon, ctx):
+    hit = xa_sb_get_val(canon, ctx[9])
+    if (hit is None):
+        return xa_rec_cw_fields(canon)
+    else:
+        return hit
+
+# Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil).
+def xa_rec_cw_memo_fill(canon, ctx):
+    if al_truthy(xa_sb_has_p(canon, ctx[9])):
+        return ctx
+    else:
+        return xa_air_l_cw_ctx_set(ctx, 9, xa_sb_put(canon, xa_rec_cw_fields(canon), ctx[9]))
 

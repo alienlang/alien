@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -335,9 +335,32 @@ function xaAirLStRetguards(st) {
   return al_vec_ref(al_vec_ref(st, 4n), 14n);
 }
 
-/** Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards). */
+/**
+ * Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards); slot 15's head is
+ * `(label . self1-plan)` while a guard-bypass plan is installed (see `xa-air-l-s1-plan`).
+ */
 function xaAirLStSelftgt(st) {
-  return head(al_vec_ref(al_vec_ref(st, 4n), 15n));
+  const x = head(al_vec_ref(al_vec_ref(st, 4n), 15n));
+  if (pairp(x)) {
+    return head(x);
+  } else {
+    return x;
+  }
+}
+
+/** Read the current function's self-tail guard-bypass plan (`xa-air-l-s1-plan`), or nil. */
+function xaAirLStSelf1(st) {
+  const x = head(al_vec_ref(al_vec_ref(st, 4n), 15n));
+  if (pairp(x)) {
+    return tail(x);
+  } else {
+    return null;
+  }
+}
+
+/** Install or replace the current function's self-tail guard-bypass plan. */
+function xaAirLStSetSelf1(st, plan) {
+  return xaAirLStWithCold(st, vecSet(al_vec_ref(st, 4n), 15n, cons(cons(xaAirLStSelftgt(st), plan), xaAirLStPguards(st))));
 }
 
 /** Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist. */
@@ -3594,7 +3617,10 @@ function xaAirLApplyRefine(bname, refInfo, env, st) {
     const origV = nth(2n, refInfo);
     const kind = nth(3n, refInfo);
     const rr = xaAirLEmit1((sym_2 + "_r"), "val", "h.refine", [[sym("var"), origV], [sym("imm-fact"), (al_equal(kind, "fix") ? "fix" : ["kind", kind])]], st);
-    return cons(xaSbPut(sym_2, head(rr), env), xaAirLSaccCopy(origV, head(rr), tail(rr)));
+    return cons(
+      xaSbPut(sym_2, head(rr), env),
+      xaAirLRefineOwnCopy(sym_2, origV, head(rr), xaAirLSaccCopy(origV, head(rr), tail(rr)))
+    );
   } else {
     return cons(env, st);
   }

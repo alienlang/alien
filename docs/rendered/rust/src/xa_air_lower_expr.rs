@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -189,6 +189,8 @@ pub fn xa_air_l_eval_call_literal(expr: Val, hd: Val, hn: Val, argc: Val, c0: Va
                 st
             )
         }
+    } else if ((c0 == 95) && (hn == "__xa_self_hdr") && (argc == 1)) {
+        xa_air_l_s1_open(head(args), env, in_tail, want_mv, kstk, st)
     } else if ((c0 == 95) && (hn == "__xa_lam_ret")) {
         let nr = xa_air_l_emit_nil(st);
         xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
@@ -733,6 +735,32 @@ pub fn xa_air_l_uniq_bind(st: Val, nm: Val, v: Val) -> Val {
         xa_air_l_st_set_fbip_at(st, 3, map_del(um, xa_air_l_uniq_key(nm, v)))
     } else {
         st
+    }
+}
+
+/// Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
+/// branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
+/// so a guarded record parameter refined to kind `map` still updates in place.
+pub fn xa_air_l_refine_own_copy(sym_2: Val, v: Val, nv: Val, st: Val) -> Val {
+    let fb = xa_air_l_st_fbip(st);
+    let rm = xa_air_l_nth_or_nil(fb, 0);
+    let mm = xa_air_l_nth_or_nil(fb, 1);
+    let um = xa_air_l_nth_or_nil(fb, 3);
+    let uk = xa_air_l_uniq_key(sym_2, v);
+    let st1 = if ((!rm.is_none()) && al_truthy(&(xa_sb_has_p(v, rm)))) {
+        xa_air_l_st_set_fbip_at(st, 0, xa_sb_put(nv, true, rm))
+    } else {
+        st
+    };
+    let st2 = if ((!mm.is_none()) && al_truthy(&(xa_sb_has_p(v, mm)))) {
+        xa_air_l_st_set_fbip_at(st1, 1, xa_sb_put(nv, true, mm))
+    } else {
+        st1
+    };
+    if ((!um.is_none()) && al_truthy(&(xa_sb_has_p(uk, um)))) {
+        xa_air_l_st_set_fbip_at(st2, 3, xa_sb_put(xa_air_l_uniq_key(sym_2, nv), xa_sb_get_val(uk, um), um))
+    } else {
+        st2
     }
 }
 
@@ -3142,6 +3170,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
         };
         let self_tgt = (if al_truthy(&(use_body0)) { "body_0" } else { "entry" });
         let sq = xa_air_l_scan_setq_names(body);
+        let s1 = xa_air_l_s1_plan(fname, body, params, raw_pnames, ptys, sq, is_main);
         let eu0 = xa_air_l_seed_param_env(params, HashMap::new(), HashMap::new());
         let used0 = tail(eu0);
         let st0 = xa_air_l_st_reset_fn(
@@ -3220,13 +3249,20 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
                 xa_air_l_st_set_fbip(tail(prep), vec![rm, mm, km, um, None, xa_air_l_nth_or_nil(fbip_pnames, 2)])
             }
         };
-        let res = xa_air_l_eval_seq(body, head(prep), true, xa_air_l_retcnt_capacity(retcnt), None, st_body);
+        let res = xa_air_l_eval_seq(
+            (if s1.is_none() { body } else { head(s1) }),
+            head(prep),
+            true,
+            xa_air_l_retcnt_capacity(retcnt),
+            None,
+            (if s1.is_none() { st_body } else { xa_air_l_st_set_self1(st_body, tail(s1)) })
+        );
         let vres = head(res);
         let st2 = tail(res);
         if al_eq(head(vres), sym("err")) {
             cons(xa_air_err(nth(1, vres)), st2)
         } else {
-            let raw_blks = reverse(xa_air_l_st_fblks(st2));
+            let raw_blks = xa_air_l_s1_mark_hdr(reverse(xa_air_l_st_fblks(st2)), xa_air_l_st_self1(st2));
             let bi = xa_air_l_build_blks_loop(raw_blks, 0, xa_air_l_st_loophdr(st2), self_tgt, None, HashMap::new(), None, 0, HashMap::new());
             let rets = if ((!rcc.is_none()) && (tail(rcc) == "f64")) {
                 vec!["f64"]
@@ -3284,6 +3320,331 @@ pub fn xa_air_l_lower_defs_loop(defs: Val, st: Val, acc: Val) -> Val {
         } else {
             xa_air_l_lower_defs_loop(tail(defs), st1, cons(tail(fres), acc))
         }
+    }
+}
+
+/// True for the failure arm every synthesized parameter guard ends in.
+pub fn xa_air_l_s1_err_p(e: Val) -> Val {
+    (e == vec![sym("__xa_b_error"), "Runtime type error\n"])
+}
+
+/// Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`.
+pub fn xa_air_l_s1_push_binds(bs: Val, stk: Val) -> Val {
+    if (!pairp(bs)) {
+        stk
+    } else if (pairp(head(bs)) && pairp(tail(head(bs)))) {
+        xa_air_l_s1_push_binds(tail(bs), cons(nth(1, head(bs)), stk))
+    } else {
+        xa_air_l_s1_push_binds(tail(bs), stk)
+    }
+}
+
+/// True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
+/// `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
+/// guards are pure tests of their operands that may be skipped for unchanged operands.
+pub fn xa_air_l_s1_pure_p(stk: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else if (!pairp(head(stk))) {
+        xa_air_l_s1_pure_p(tail(stk))
+    } else {
+        let e = head(stk);
+        let hd = head(e);
+        let hn = (if (symbolp(hd) && (!hd.is_none())) { symbol_to_string(hd) } else { "" });
+        if (!al_truthy(&(xa_air_proper_list_p(e)))) {
+            None
+        } else if (hn == "quote") {
+            xa_air_l_s1_pure_p(tail(stk))
+        } else if (hn == "let") {
+            if pairp(tail(e)) {
+                xa_air_l_s1_pure_p(xa_air_l_s1_push_binds(nth(1, e), xa_append_fast(tail(tail(e)), tail(stk))))
+            } else {
+                None
+            }
+        } else if ((hn == "") || (hn == "__xa_b_error")) {
+            None
+        } else if (al_truthy(&(xa_air_l_cmod_in_str_list_p(hn, xa_air_l_cmod_guard_reserved_names()))) ||
+            ((hn.len() > 10) &&
+                ((&hn[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_recg_"))) {
+            xa_air_l_s1_pure_p(xa_append_fast(tail(e), tail(stk)))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when symbol `sym` occurs anywhere in the trees of worklist `stk`.
+pub fn xa_air_l_s1_mentions_p(stk: Val, sym_2: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if al_eq(head(stk), sym_2) {
+        true
+    } else if pairp(head(stk)) {
+        xa_air_l_s1_mentions_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), sym_2)
+    } else {
+        xa_air_l_s1_mentions_p(tail(stk), sym_2)
+    }
+}
+
+/// Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`.
+pub fn xa_air_l_s1_peel(e: Val, acc: Val) -> Val {
+    if (pairp(e) &&
+        al_truthy(&(xa_air_proper_list_p(e))) &&
+        (xa_list_len(e) == 4) &&
+        al_eq(head(e), sym("if")) &&
+        al_truthy(&(xa_air_l_s1_err_p(nth(3, e))))) {
+        xa_air_l_s1_peel(nth(2, e), cons(nth(1, e), acc))
+    } else {
+        cons(reverse(acc), e)
+    }
+}
+
+/// Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them.
+pub fn xa_air_l_s1_wrap(rgs: Val, core: Val) -> Val {
+    if rgs.is_none() {
+        core
+    } else {
+        xa_air_l_s1_wrap(tail(rgs), vec![sym("if"), head(rgs), core, vec![sym("__xa_b_error"), "Runtime type error\n"]])
+    }
+}
+
+/// Per-parameter flags: the parameter's name occurs in some guard.
+pub fn xa_air_l_s1_mask(names: Val, gs: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_l_s1_mask(tail(names), gs, cons(xa_air_l_s1_mentions_p(gs, string_to_symbol(head(names))), acc))
+    }
+}
+
+/// Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil).
+pub fn xa_air_l_s1_pick(xs: Val, mask: Val, acc: Val) -> Val {
+    if mask.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(head(mask))) {
+        xa_air_l_s1_pick((if pairp(xs) { tail(xs) } else { None }), tail(mask), acc)
+    } else {
+        xa_air_l_s1_pick((if pairp(xs) { tail(xs) } else { None }), tail(mask), cons((if pairp(xs) { head(xs) } else { None }), acc))
+    }
+}
+
+/// Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names.
+pub fn xa_air_l_s1_names(params: Val, raw_pnames: Val) -> Val {
+    if (pairp(raw_pnames) && (xa_list_len(raw_pnames) == xa_list_len(params))) {
+        raw_pnames
+    } else {
+        xa_air_l_s1_col(params, 0, None)
+    }
+}
+
+/// Column `i` of a list of parameter specs `(name type facts)` (nil where absent).
+pub fn xa_air_l_s1_col(ps: Val, i: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_l_s1_col(tail(ps), i, cons(xa_air_l_nth_or_nil(head(ps), i), acc))
+    }
+}
+
+/// Self-tail guard-bypass plan of a definition, or nil: `(new-body . plan)`, where the new body is the guard chain around
+/// `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
+/// guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
+/// definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
+pub fn xa_air_l_s1_plan(fname: Val, body: Val, params: Val, raw_pnames: Val, ptys: Val, sq: Val, is_main: Val) -> Val {
+    if (al_truthy(&(is_main)) ||
+        (!(sq.is_none() || (sq.len() == 0))) ||
+        (!pairp(body)) ||
+        (!tail(body).is_none())) {
+        None
+    } else {
+        let pc = xa_air_l_s1_peel(head(body), None);
+        let gs = head(pc);
+        let names = xa_air_l_s1_names(params, raw_pnames);
+        let gmask = (if gs.is_none() { None } else { xa_air_l_s1_mask(names, gs, None) });
+        if (gs.is_none() ||
+            (!al_truthy(&(xa_air_l_has_nonnil_p(gmask)))) ||
+            (!al_truthy(&(xa_air_l_s1_pure_p(gs)))) ||
+            (!(al_truthy(&(xa_air_l_s1_mentions_p(vec![tail(pc)], string_to_symbol(fname))))))) {
+            None
+        } else {
+            cons(
+                vec![xa_air_l_s1_wrap(reverse(gs), vec![sym("__xa_self_hdr"), tail(pc)])],
+                vec![sym("self1"), gmask, names, ptys, xa_air_l_s1_col(params, 2, None), None, None, None]
+            )
+        }
+    }
+}
+
+/// SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
+pub fn xa_air_l_s1_env_vals(names: Val, env: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let v = xa_sb_get_val(head(names), env);
+        if stringp(v) {
+            xa_air_l_s1_env_vals(tail(names), env, cons(v, acc))
+        } else {
+            sym("bad")
+        }
+    }
+}
+
+/// `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts.
+pub fn xa_air_l_s1_specs(names: Val, ptys: Val, facts: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_l_s1_specs(tail(names), (if pairp(ptys) { tail(ptys) } else { None }), (if pairp(facts) { tail(facts) } else { None }), cons(
+            if (pairp(ptys) && (head(ptys) == "f64")) {
+                vec![head(names), "f64", None]
+            } else {
+                vec![head(names), "val", (if pairp(facts) { head(facts) } else { None })]
+            },
+            acc
+        ))
+    }
+}
+
+/// Carry the known-struct entries of SSA value `v` (`xa-air-l-known-struct-map`) onto `nv`.
+pub fn xa_air_l_s1_km_copy(v: Val, nv: Val, st: Val) -> Val {
+    let km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2);
+    let hit = (if km.is_none() { None } else { xa_sb_get_val(v, km) });
+    xa_air_l_sacc_copy(
+        v,
+        nv,
+        (if hit.is_none() { st } else { xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)) })
+    )
+}
+
+/// Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
+/// the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
+pub fn xa_air_l_s1_own_copy(names: Val, olds: Val, news: Val, st: Val) -> Val {
+    if (names.is_none() || olds.is_none() || news.is_none()) {
+        st
+    } else {
+        xa_air_l_s1_own_copy(tail(names), tail(olds), tail(news), xa_air_l_s1_km_copy(head(olds), head(news), xa_air_l_refine_own_copy(head(names), head(olds), head(news), st)))
+    }
+}
+
+/// Environment with each name rebound to its new SSA value.
+pub fn xa_air_l_s1_rebind(names: Val, news: Val, env: Val) -> Val {
+    if (names.is_none() || news.is_none()) {
+        env
+    } else {
+        xa_air_l_s1_rebind(tail(names), tail(news), xa_sb_put(head(names), head(news), env))
+    }
+}
+
+/// Lower the `(__xa_self_hdr core)` marker: jump to a fresh `s1_*` header taking the unguarded parameters (raw `f64` ones
+/// unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
+/// in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
+/// `core` lowers in place.
+pub fn xa_air_l_s1_open(x: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
+    let plan = xa_air_l_st_self1(st);
+    let vals = (if plan.is_none() { sym("bad") } else { xa_air_l_s1_env_vals(nth(2, plan), env, None) });
+    if (al_eq(vals, sym("bad")) ||
+        (!al_truthy(&(in_tail))) ||
+        (xa_air_l_st_adepth(st) > 0) ||
+        (!xa_air_l_st_cstack(st).is_none()) ||
+        (!(nth(5, plan)).is_none())) {
+        xa_air_l_eval(x, env, in_tail, want_mv, kstk, st)
+    } else {
+        let gm = nth(1, plan);
+        let ngv = xa_air_l_s1_pick(vals, gm, None);
+        let ngt = xa_air_l_s1_pick(nth(3, plan), gm, None);
+        let ngn = xa_air_l_s1_pick(nth(2, plan), gm, None);
+        let cr = xa_air_l_rcc_conv_args(ngv, ngt, st, None);
+        let br = xa_air_l_fresh_blk("s1_", tail(cr));
+        let st1 = xa_air_l_close_blk(
+            xa_air_mk_term("jump", vec![vec![sym("blk-ref"), head(br), head(cr)]], None, None),
+            tail(br)
+        );
+        let pr = xa_air_l_fresh_vals_loop("s1p_", xa_list_len(ngv), st1, None);
+        let bxr = xa_air_l_rcc_box_names(head(pr), ngt, tail(pr), None);
+        let st2 = xa_air_l_open_blk(
+            head(br),
+            xa_air_l_s1_specs(head(pr), ngt, xa_air_l_s1_pick(nth(4, plan), gm, None), None),
+            None,
+            tail(bxr)
+        );
+        let st3 = xa_air_l_s1_own_copy(ngn, ngv, head(bxr), xa_air_l_rcc_emit_boxes(head(pr), head(bxr), ngt, st2));
+        let gvals = xa_air_l_s1_pick_set(vals, gm, None);
+        xa_air_l_eval(x, xa_air_l_s1_rebind(ngn, head(bxr), env), in_tail, want_mv, kstk, xa_air_l_st_set_self1(
+            st3,
+            vec![sym("self1"), gm, nth(2, plan), nth(3, plan), nth(4, plan), head(br), gvals, None]
+        ))
+    }
+}
+
+/// Elements of `xs` at the positions `mask` sets, nil at the others.
+pub fn xa_air_l_s1_pick_set(xs: Val, mask: Val, acc: Val) -> Val {
+    if mask.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_l_s1_pick_set((if pairp(xs) { tail(xs) } else { None }), tail(mask), cons((if (al_truthy(&(head(mask))) && pairp(xs)) { head(xs) } else { None }), acc))
+    }
+}
+
+/// True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position.
+pub fn xa_air_l_s1_verbatim_p(vnames: Val, gvals: Val, mask: Val) -> Val {
+    if mask.is_none() {
+        true
+    } else if (!pairp(vnames)) {
+        None
+    } else if (al_truthy(&(head(mask))) && (!(stringp(head(vnames)) && (head(vnames) == head(gvals))))) {
+        None
+    } else {
+        xa_air_l_s1_verbatim_p(tail(vnames), (if pairp(gvals) { tail(gvals) } else { None }), tail(mask))
+    }
+}
+
+/// Close a self tail call: a jump to the plan's `s1_*` header with only the unguarded (converted) arguments when every
+/// guarded argument is the value that passed the guards, else the ordinary back edge to `self-tgt` with all arguments.
+pub fn xa_air_l_s1_self_jump(vnames: Val, cvargs: Val, self_tgt: Val, st: Val) -> Val {
+    let plan = xa_air_l_st_self1(st);
+    if ((!plan.is_none()) &&
+        stringp(nth(5, plan)) &&
+        al_truthy(&(xa_air_l_s1_verbatim_p(vnames, nth(6, plan), nth(1, plan))))) {
+        xa_air_l_close_blk(
+            xa_air_mk_term(
+                "jump",
+                vec![vec![sym("blk-ref"), nth(5, plan), xa_air_l_s1_pick(cvargs, nth(1, plan), None)]],
+                None,
+                None
+            ),
+            xa_air_l_st_set_self1(st, xa_append_fast(xa_air_l_cw_first_n(plan, 7, None), vec![true]))
+        )
+    } else {
+        xa_air_l_close_blk(
+            xa_air_mk_term("jump", vec![vec![sym("blk-ref"), self_tgt, cvargs]], None, None),
+            xa_air_l_st_set_loophdr(st)
+        )
+    }
+}
+
+/// Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
+pub fn xa_air_l_s1_mark_hdr(raw_blks: Val, plan: Val) -> Val {
+    if (plan.is_none() || (!(al_truthy(&(nth(7, plan)))))) {
+        raw_blks
+    } else {
+        xa_air_l_s1_mark_loop(raw_blks, nth(5, plan), None)
+    }
+}
+
+/// Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks.
+pub fn xa_air_l_s1_mark_loop(bs: Val, nm: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(bs);
+        xa_air_l_s1_mark_loop(tail(bs), nm, cons(
+            if (nth(0, b) == nm) {
+                vec![nth(0, b), nth(1, b), nth(2, b), nth(3, b), cons("loop-header", nth(4, b))]
+            } else {
+                b
+            },
+            acc
+        ))
     }
 }
 

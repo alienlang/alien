@@ -146,8 +146,17 @@
 (def xa-air-l-st-fncaps (st) (vec-ref (vec-ref st 4) 13))
 ;; Read the per-slot return type guard kinds enforced before returning from the current function.
 (def xa-air-l-st-retguards (st) (vec-ref (vec-ref st 4) 14))
-;; Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
-(def xa-air-l-st-selftgt (st) (car (vec-ref (vec-ref st 4) 15)))
+;; Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards); slot 15's head is
+;; `(label . self1-plan)` while a guard-bypass plan is installed (see `xa-air-l-s1-plan`).
+(def xa-air-l-st-selftgt (st)
+  (let ((x (car (vec-ref (vec-ref st 4) 15)))) (if (pairp x) (car x) x)))
+;; Read the current function's self-tail guard-bypass plan (`xa-air-l-s1-plan`), or nil.
+(def xa-air-l-st-self1 (st)
+  (let ((x (car (vec-ref (vec-ref st 4) 15)))) (if (pairp x) (cdr x) nil)))
+;; Install or replace the current function's self-tail guard-bypass plan.
+(def xa-air-l-st-set-self1 (st plan)
+  (xa-air-l-st-with-cold st
+    (vec-set (vec-ref st 4) 15 (cons (cons (xa-air-l-st-selftgt st) plan) (xa-air-l-st-pguards st)))))
 ;; Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
 (def xa-air-l-st-pguards (st) (cdr (vec-ref (vec-ref st 4) 15)))
 ;; Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls).
@@ -2169,7 +2178,7 @@
            (kind (nth 3 ref-info))
            (rr (xa-air-l-emit1 (cat sym "_r") "val" "h.refine"
                  (list (list 'var orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind)))) st)))
-      (cons (xa-sb-put sym (car rr) env) (xa-air-l-sacc-copy orig-v (car rr) (cdr rr))))
+      (cons (xa-sb-put sym (car rr) env) (xa-air-l-refine-own-copy sym orig-v (car rr) (xa-air-l-sacc-copy orig-v (car rr) (cdr rr)))))
     (cons env st)))
 
 ;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so

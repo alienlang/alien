@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3499,6 +3499,41 @@ pub fn xa_air_h2l_bce_deny_add(ks: Val, deny: Val) -> Val {
     }
 }
 
+/// True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
+pub fn xa_air_h2l_vs_dom_by_p(x: Val, b: Val, idom: Val, n: Val) -> Val {
+    if (x == b) {
+        true
+    } else if (n <= 0) {
+        None
+    } else {
+        let d = xa_sb_get_val(x, idom);
+        if d.is_none() {
+            None
+        } else {
+            xa_air_h2l_vs_dom_by_p(d, b, idom, al_wrap((n - 1)))
+        }
+    }
+}
+
+/// True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
+/// blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
+/// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+pub fn xa_air_h2l_vs_fwd_edge_p(ps: Val, d: Val, b: Val, idom: Val, seen_d: Val) -> Val {
+    if ps.is_none() {
+        seen_d
+    } else if (head(ps) == d) {
+        if al_truthy(&(seen_d)) {
+            None
+        } else {
+            xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, true)
+        }
+    } else if al_truthy(&(xa_air_h2l_vs_dom_by_p(head(ps), b, idom, 100000))) {
+        xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, seen_d)
+    } else {
+        None
+    }
+}
+
 /// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 /// plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
 /// `(acc obligations ends)`.
@@ -3513,7 +3548,7 @@ pub fn xa_air_h2l_vs_walk(rpo: Val, blocks: Val, idom: Val, preds_m: Val, subst:
         let ml0 = (if base.is_none() { HashMap::new() } else { nth(1, base) });
         let plain0 = (if base.is_none() { HashMap::new() } else { nth(2, base) });
         let ps = (if base.is_none() { None } else { xa_sb_get_val(b, preds_m) });
-        let single_p = (pairp(ps) && (tail(ps).is_none() && (head(ps) == d)));
+        let single_p = (if pairp(ps) { xa_air_h2l_vs_fwd_edge_p(ps, d, b, idom, None) } else { None });
         let ml1 = if al_truthy(&(single_p)) {
             xa_air_h2l_vs_edge_fact(d, b, blocks, subst, valtbl, acc[2], ml0)
         } else {
