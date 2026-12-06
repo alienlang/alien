@@ -632,22 +632,25 @@ static inline void rt_spv_body_elementwise(RtSpvB *b, bool swiglu) {
     rt_spv_for_end(b, &L);
 }
 
-/* Sum of squares of x[base + j] * scale over the row, reduced across the workgroup. */
+/* Sum of squares of (x[base + j] * pre) * scale over the row (0 skips a factor), workgroup-reduced. */
 static inline uint32_t rt_spv_row_sumsq(RtSpvB *b, uint32_t vx, uint32_t base, uint32_t tid, uint32_t D,
-                                        uint32_t arr, uint32_t scale) {
+                                        uint32_t arr, uint32_t pre, uint32_t scale) {
     uint32_t acc = rt_spv_facc(b, rt_spv_cf(b, 0.0f));
     RtSpvFor L;
     uint32_t j = rt_spv_lane_loop(b, &L, rt_spv_local(b, b->t_u32), tid, D);
     uint32_t v = rt_spv_ldf(b, vx, rt_spv_op2(b, SpvOpIAdd, b->t_u32, base, j));
+    if (pre) v = rt_spv_op2(b, SpvOpFMul, b->t_f32, v, pre);
     if (scale) v = rt_spv_op2(b, SpvOpFMul, b->t_f32, v, scale);
     rt_spv_st(b, acc, rt_spv_fma(b, v, v, rt_spv_ld(b, b->t_f32, acc)));
     rt_spv_for_end(b, &L);
     return rt_spv_wg_reduce(b, tid, arr, rt_spv_ld(b, b->t_f32, acc), RT_SPV_RED_SUM);
 }
 
-/* Overflow fallback: when sum(x^2) is +Inf, rescale by max|x| and recompute 1/rms into inv_v. */
+/* Overflow fallback: when sum(x^2) is +Inf, rescale by max|x| and store 1/rms into inv_v, k_pre into pre_v.
+ * A 2^-64 pre-scale keeps rs = 1 / (amax * 2^-64) in (2^-64, 2^16), strictly normal up to FLT_MAX, since
+ * 1/amax alone is subnormal once amax > 2^126 and Adreno/Mali FP32 flushes subnormals (FTZ + DAZ). */
 static inline void rt_spv_rms_rescale(RtSpvB *b, uint32_t vx, uint32_t base, uint32_t tid, uint32_t D,
-                                      uint32_t arr, uint32_t fD, uint32_t eps, uint32_t inv_v) {
+                                      uint32_t arr, uint32_t fD, uint32_t eps, uint32_t inv_v, uint32_t pre_v) {
     uint32_t f = b->t_f32;
     uint32_t am = rt_spv_facc(b, rt_spv_cf(b, 0.0f));
     RtSpvFor L;
@@ -661,11 +664,15 @@ static inline void rt_spv_rms_rescale(RtSpvB *b, uint32_t vx, uint32_t base, uin
                              rt_spv_op2(b, SpvOpFOrdGreaterThan, b->t_bool, amax, rt_spv_cf(b, 0.0f)));
     RtSpvIf I;
     rt_spv_if(b, &I, ok, false);
-    uint32_t rs = rt_spv_op2(b, SpvOpFDiv, f, rt_spv_cf(b, 1.0f), amax);
-    uint32_t sc = rt_spv_row_sumsq(b, vx, base, tid, D, arr, rs);
-    uint32_t ers = rt_spv_op2(b, SpvOpFMul, f, rt_spv_op2(b, SpvOpFMul, f, eps, rs), rs);
+    uint32_t k_pre = rt_spv_cf(b, 5.42101086242752217e-20f); /* exactly 2^-64 */
+    uint32_t rs = rt_spv_op2(b, SpvOpFDiv, f, rt_spv_cf(b, 1.0f), rt_spv_op2(b, SpvOpFMul, f, amax, k_pre));
+    uint32_t sc = rt_spv_row_sumsq(b, vx, base, tid, D, arr, k_pre, rs);
+    /* eps / amax^2 with ia = 1/amax: a flushed ia only drops a term negligible next to sc >= 1. */
+    uint32_t ia = rt_spv_op2(b, SpvOpFMul, f, rs, k_pre);
+    uint32_t ers = rt_spv_op2(b, SpvOpFMul, f, rt_spv_op2(b, SpvOpFMul, f, eps, ia), ia);
     uint32_t ms = rt_spv_op2(b, SpvOpFAdd, f, rt_spv_op2(b, SpvOpFDiv, f, sc, fD), ers);
     rt_spv_st(b, inv_v, rt_spv_op2(b, SpvOpFMul, f, rs, rt_spv_ext1(b, SpvGlslInverseSqrt, ms)));
+    rt_spv_st(b, pre_v, k_pre);
     rt_spv_endif(b, &I);
 }
 
@@ -680,22 +687,23 @@ static inline void rt_spv_body_rmsnorm(RtSpvB *b) {
     uint32_t has_w = rt_spv_op2(b, SpvOpINotEqual, b->t_bool, rt_spv_pc(b, 3), rt_spv_cu(b, 0u));
     uint32_t tid = rt_spv_bi(b, 3, SpvBILocalInvocationId, 0u);
     uint32_t fD = rt_spv_op1(b, SpvOpConvertUToF, f, D);
-    uint32_t inv_v = rt_spv_local(b, f);
+    uint32_t inv_v = rt_spv_local(b, f), pre_v = rt_spv_local(b, f);
     RtSpvFor R;
     uint32_t r = rt_spv_group_loop(b, &R, rows);
     uint32_t base = rt_spv_op2(b, SpvOpIMul, u, r, D);
-    uint32_t tot = rt_spv_row_sumsq(b, vx, base, tid, D, arr, 0u);
+    uint32_t tot = rt_spv_row_sumsq(b, vx, base, tid, D, arr, 0u, 0u);
     uint32_t ms = rt_spv_op2(b, SpvOpFAdd, f, rt_spv_op2(b, SpvOpFDiv, f, tot, fD), eps);
     rt_spv_st(b, inv_v, rt_spv_ext1(b, SpvGlslInverseSqrt, ms));
+    rt_spv_st(b, pre_v, rt_spv_cf(b, 1.0f));
     RtSpvIf I;
     rt_spv_if(b, &I, rt_spv_op1(b, SpvOpIsInf, b->t_bool, tot), false);
-    rt_spv_rms_rescale(b, vx, base, tid, D, arr, fD, eps, inv_v);
+    rt_spv_rms_rescale(b, vx, base, tid, D, arr, fD, eps, inv_v, pre_v);
     rt_spv_endif(b, &I);
-    uint32_t inv = rt_spv_ld(b, f, inv_v);
+    uint32_t inv = rt_spv_ld(b, f, inv_v), pre = rt_spv_ld(b, f, pre_v);
     RtSpvFor L;
     uint32_t j = rt_spv_lane_loop(b, &L, rt_spv_local(b, u), tid, D);
     uint32_t idx = rt_spv_op2(b, SpvOpIAdd, u, base, j);
-    uint32_t v = rt_spv_op2(b, SpvOpFMul, f, rt_spv_ldf(b, vx, idx), inv);
+    uint32_t v = rt_spv_op2(b, SpvOpFMul, f, rt_spv_op2(b, SpvOpFMul, f, rt_spv_ldf(b, vx, idx), pre), inv);
     RtSpvIf W;
     rt_spv_if(b, &W, has_w, true);
     rt_spv_stf(b, vy, idx, rt_spv_op2(b, SpvOpFMul, f, v, rt_spv_ldf(b, vw, j)));
