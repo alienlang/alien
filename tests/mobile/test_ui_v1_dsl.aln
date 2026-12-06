@@ -255,6 +255,80 @@
                   "overcounted AMEV batch is INVALID before the record's UTF-8 check")
            0))))))
 
+;; Build n BOX children (keys 101..100+n) that each carry pad as AM_PROP_TEST_ID.
+(def- padded-boxes ((n i64) (st ui/Style) (pad str) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (= n 0)
+    acc
+    (padded-boxes (- n 1) st pad (cons (ui/vnode-set-str (ui/v-box (+ 100 n) st nil) (p/AM-PROP-TEST-ID) pad) acc))))
+
+;; AppSpec rendering small until the first event updates the state, then big (TAP target: root node 1, handler 5).
+(def- grow-spec ((small ui/VNode) (big ui/VNode)) -> (app/AppSpec i64)
+  (app/make-appspec
+    (lambda () -> i64 0)
+    (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+      (res/Ok (cons (+ s 1) nil)))
+    (lambda ((s i64)) -> ui/ViewTree (ui/make-view-tree (res/Some (if (= s 0) small big)) nil))
+    (res/None)
+    (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
+
+;; A FULL_RESET over the 4 MiB patch buffer within AM_MAX_PATCH_OPS (70 boxes x 60,000 B TEST_ID, ~283 ops) is
+;; AM_ERR_OOM under UI_V1 (am_reconcile.c §3.1 guard 2), on mount and when an incremental frame outgrows it;
+;; LEGACY_V1 keeps AM_ERR_FRAME_LIMIT.
+(def- check-reset-over-patch-buf () -> i64
+  (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+         (big (ui/vnode-bind (ui/v-vstack 1 (d/st-default) (padded-boxes 70 st (xs 60000) nil)) (p/AM-EV-TAP) 5))
+         (small (ui/vnode-bind (ui/v-vstack 1 (d/st-default) nil) (p/AM-EV-TAP) 5))
+         (big-spec (tap-spec nil big nil))
+         (grow (grow-spec small big)))
+    (progn
+      (check (= (rc-of (mount 2 big-spec)) (p/AM-ERR-OOM)) "UI_V1 FULL_RESET over 4 MiB -> AM_ERR_OOM")
+      (check (= (rc-of (mount 0 big-spec)) (p/AM-ERR-FRAME-LIMIT)) "LEGACY FULL_RESET over 4 MiB -> FRAME_LIMIT")
+      (check (= (rc-of (mount-then-tap 2 grow)) (p/AM-ERR-OOM)) "UI_V1 frame outgrowing 4 MiB -> AM_ERR_OOM")
+      (check (= (rc-of (mount-then-tap 0 grow)) (p/AM-ERR-FRAME-LIMIT)) "LEGACY frame outgrowing 4 MiB -> FRAME_LIMIT")
+      0)))
+
+;; Build n AM_VIEW_NATIVE leaves (keys 301..300+n), each with an 8,192 B NATIVE_CONFIG.
+(def- big-natives ((n i64) (st ui/Style) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (= n 0) acc (big-natives (- n 1) st (cons (d/ui-native (+ 300 n) st "map.view" (xs 8192)) acc))))
+
+;; Mount status under profile of a VSTACK (key 1) holding kids, presenting screens.
+(def- mount-kids-rc ((profile i64) (kids (list ui/VNode)) (screens (list ui/PresentEntry))) -> i64
+  (rc-of (mount profile (tap-spec nil (ui/v-vstack 1 (d/st-default) kids) screens))))
+
+;; Admission follows am_rt_mk_str / am_rt_mk_vnode: a non-UTF-8 string prop or screen title is AM_ERR_UTF8 ahead
+;; of the node's INVALID props, the aggregate NATIVE_CONFIG OOM and sibling DUP_KEY; app-set TEXT_REV,
+;; SCROLL_CONTENT_H off a SCROLL_VIEW, FIELD_ID off a TEXT_FIELD and a zero or missing FIELD_ID are INVALID.
+(def- check-admission-precedence () -> i64
+  (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
+         (bad (cat "ok" (bytes-byte 255)))
+         (bad-text (ui/v-text 2 st bad))
+         (agg (big-natives 9 st nil))
+         (dup (list (ui/v-box 7 st nil) (ui/v-box 7 st nil)))
+         (sheet (ui/make-present-entry 10 (ui/v-box 99 st nil) (p/AM-PRES-SHEET) bad))
+         (tf-none (ui/make-vnode (p/AM-VIEW-TEXT-FIELD) 3 st nil (list (ui/make-propstr (p/AM-PROP-TEXT) "x"))
+                                 nil nil (res/None) (res/None))))
+    (progn
+      (check (= (mount-kids-rc 2 (cons bad-text agg) nil) (p/AM-ERR-UTF8)) "TEXT UTF-8 precedes aggregate OOM")
+      (check (= (mount-kids-rc 2 (cons bad-text dup) nil) (p/AM-ERR-UTF8)) "TEXT UTF-8 precedes sibling DUP_KEY")
+      (check (= (mount-kids-rc 2 (list (ui/vnode-set-i32 bad-text (p/AM-PROP-FONT-SIZE-Q4) 5)) nil) (p/AM-ERR-UTF8))
+             "TEXT UTF-8 precedes the node's INVALID scalar")
+      (check (= (mount-kids-rc 2 agg (list sheet)) (p/AM-ERR-UTF8)) "screen title UTF-8 precedes aggregate OOM")
+      (check (= (mount-kids-rc 2 (cons (ui/v-text-field 3 st 0 "x" 0) agg) nil) (p/AM-ERR-INVALID))
+             "zero FIELD_ID precedes aggregate OOM")
+      (check (= (mount-kids-rc 2 (cons tf-none agg) nil) (p/AM-ERR-INVALID)) "missing FIELD_ID precedes aggregate OOM")
+      (check (= (mount-kids-rc 0 (list (ui/vnode-set-i32 (ui/v-box 4 st nil) (p/AM-PROP-TEXT-REV) 1)) nil)
+                (p/AM-ERR-INVALID))
+             "app-set TEXT_REV is INVALID")
+      (check (= (mount-kids-rc 2 (list (ui/vnode-set-i32 (ui/v-box 5 st nil) (p/AM-PROP-SCROLL-CONTENT-H) 160)) nil)
+                (p/AM-ERR-INVALID))
+             "SCROLL_CONTENT_H off a SCROLL_VIEW is INVALID")
+      (check (= (mount-kids-rc 0 (list (ui/vnode-set-i32 (ui/v-box 6 st nil) (p/AM-PROP-FIELD-ID) 9)) nil)
+                (p/AM-ERR-INVALID))
+             "FIELD_ID off a TEXT_FIELD is INVALID")
+      (check (= (mount-kids-rc 2 (list (ui/v-scroll-view 8 st (list (ui/v-text 9 st "in")))) nil) 0)
+             "SCROLL_VIEW with its layout-injected extent still mounts")
+      0)))
+
 ;; Run all 13 frozen pinch_translate_delta_vectors plus basic DSL checks.
 (def main () -> i64 !io
   (progn
@@ -263,6 +337,8 @@
     (check-native-effects)
     (check-amef-caps)
     (check-amev-overcount)
+    (check-reset-over-patch-buf)
+    (check-admission-precedence)
     (check-pinch "feed_identity_stationary_offcenter"
                  0 0 256 0 512 256 1024 2400 1200 0 0 3200 1600
                  512 -800 -400 -800 -400 65536 0)
@@ -304,4 +380,5 @@
                  512 -663 -476 -663 -476 65525 1215)
     (print "[PASS] lib/exp/mobile/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
+    (print "[PASS] pure engine §3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")
     0))
