@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 116 fns, 0 structs | 10 effectful]
+// [Alien pure view (js) | 120 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -916,8 +916,11 @@ function xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, rtData0) {
   }
 }
 
-/** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
-function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, sdk, exps, exts, tgtDesc, nurseryBytes) {
+/**
+ * Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
+ * so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
+ */
+function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes) {
   const appleP = xaTgtAppleP(tgtDesc);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0);
@@ -988,16 +991,27 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const watch = xaObjStrSetLoop(gdefs, new Map());
   const _dup = xaObjA64CheckDupLabels(dataAll, watch, xaObjA64CheckDupLabels(codeAll, watch, new Map()));
   const _xcol = xaObjCheckExternCollisions(exts, xaObjA64LabelSet(dataAll, xaObjA64LabelSet(codeAll, xaObjPairKeySet(tail(tail(rtSplit)), new Map()))));
+  return [codeAll, dataAll, head(tail(rtSplit)), gdefs, tail(tail(rtSplit))];
+}
+
+/** Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization. */
+function xaObjA64BuildBundle(ir, libP, libPfx, minos, sdk, exts, tgtDesc) {
   const opts = [
     cons(sym("lib-p"), libP),
     cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
     cons(sym("minos"), xaObjParseVer(minos)),
     cons(sym("sdk"), xaObjParseVer(sdk)),
-    cons(sym("bss-lbls"), tail(tail(rtSplit)))
+    cons(sym("bss-lbls"), nth(4n, ir))
   ];
-  const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, tgtDesc, opts);
+  const bundle = xaBeA64EmitObjBundle(nth(0n, ir), nth(1n, ir), nth(2n, ir), nth(3n, ir), null, tgtDesc, opts);
   const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc));
-  if (al_truthy(appleP)) {
+  return bundle;
+}
+
+/** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
+function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, sdk, exps, exts, tgtDesc, nurseryBytes) {
+  const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes), libP, libPfx, minos, sdk, exts, tgtDesc);
+  if (al_truthy(xaTgtAppleP(tgtDesc))) {
     return xaObjMachoEmit(bundle);
   } else {
     return xaObjElfEmit(bundle);
@@ -1183,30 +1197,13 @@ function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, 
 }
 
 /**
- * `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
- * evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+ * Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
+ * `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
  */
 /** @caps (!io !fs !try !jit) */
-function xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash) {
-  const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
-  const _tchk = (
-    (td === null)
-      ? (() => { throw new Error(("Target error: unknown target: " + al_str(tgtDesc))); })()
-      : true
-  );
-  const _ichk = (
-    (al_truthy(xaTgtIosP(td)) && (!al_truthy(libP)))
-      ? (() => { throw new Error(("Target error: " + (xaTgtName(td) + " requires --lib (iOS targets are library-only)"))); })()
-      : true
-  );
+function xaObjPrepLmod(forms, td, libP, pfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash) {
   const hasHdr = (stringp(hdrPath) && al_bool((al_len(hdrPath) > 0n)));
   const hasMm = (stringp(modmapPath) && al_bool((al_len(modmapPath) > 0n)));
-  const _mchk = (
-    (al_truthy(hasMm) && (!al_truthy(hasHdr)))
-      ? (() => { throw new Error("Target error: --emit-modulemap requires --emit-header <path>"); })()
-      : true
-  );
-  const pfx = (stringp(libPfx) ? libPfx : "");
   const mtOpts = xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP());
   const cmod0 = xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash);
   const ffi = xaCmodFfi(cmod0);
@@ -1236,8 +1233,61 @@ function xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrP
   const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
+  return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
+}
+
+/** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
+function xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes) {
   const isa = xaTgtIsa(td);
-  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td, nurseryBytes) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + al_str(isa))); })())));
+  if (al_equal(isa, "x86-64")) {
+    return xaObjFinishX64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, nth(5n, prep), nth(6n, prep), td, nurseryBytes);
+  } else if (al_equal(isa, "aarch64")) {
+    return xaObjFinishA64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, minos, sdk, nth(5n, prep), nth(6n, prep), td, nurseryBytes);
+  } else if (al_equal(isa, "wasm32")) {
+    return xaBeWasmCompileMod(
+      nth(0n, prep),
+      nth(1n, prep),
+      nth(2n, prep),
+      nth(3n, prep),
+      nth(4n, prep),
+      libP,
+      pfx,
+      nth(5n, prep),
+      nth(6n, prep),
+      td,
+      nurseryBytes
+    );
+  } else {
+    throw new Error(("xa-compile-air-obj: unsupported target ISA: " + al_str(isa)));
+  }
+}
+
+/**
+ * `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+ * evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+ */
+/** @caps (!io !fs !try !jit) */
+function xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash) {
+  const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
+  const _tchk = (
+    (td === null)
+      ? (() => { throw new Error(("Target error: unknown target: " + al_str(tgtDesc))); })()
+      : true
+  );
+  const _ichk = (
+    (al_truthy(xaTgtIosP(td)) && (!al_truthy(libP)))
+      ? (() => { throw new Error(("Target error: " + (xaTgtName(td) + " requires --lib (iOS targets are library-only)"))); })()
+      : true
+  );
+  const hasHdr = (stringp(hdrPath) && al_bool((al_len(hdrPath) > 0n)));
+  const hasMm = (stringp(modmapPath) && al_bool((al_len(modmapPath) > 0n)));
+  const _mchk = (
+    (al_truthy(hasMm) && (!al_truthy(hasHdr)))
+      ? (() => { throw new Error("Target error: --emit-modulemap requires --emit-header <path>"); })()
+      : true
+  );
+  const pfx = (stringp(libPfx) ? libPfx : "");
+  const objBytes = xaObjFinishIsa(xaObjPrepLmod(forms, td, libP, pfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash), td, libP, pfx, minos, sdk, nurseryBytes);
   xaObjWriteFile(outObjPath, objBytes);
   return outObjPath;
 }
@@ -1390,7 +1440,6 @@ function xaCompileAirObjCli() {
   const man = opts.get("manifest");
   const fpath = opts.get("file");
   const paths = ((stringp(man) && (al_len(man) > 0n)) ? xaObjSplitLinesLoop(readFile(man), 0n, al_len(readFile(man)), "", null) : ((stringp(fpath) && (al_len(fpath) > 0n)) ? [fpath] : (() => { throw new Error("xa-compile-air-obj-cli: missing --file or --aln-manifest"); })()));
-  const forms = xaObjReadFormsLoop(paths, null);
   const td = xaTgtLookup(opts.get("target"));
   const libP = al_bool((!(opts.get("lib") === null)));
   const libPfx = opts.get("lib-prefix");
@@ -1404,7 +1453,7 @@ function xaCompileAirObjCli() {
   const contracts = al_bool((!(opts.get("contracts") === null)));
   const tcMode = opts.get("tc");
   const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), td);
-  xaCompileAirObjOptsStash(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!(opts.get("eval-host") === null))));
+  xaCompileAirObjOptsStash(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!(opts.get("eval-host") === null))));
   return xaDwarfObjCliPost(opts, outObj);
 }
 

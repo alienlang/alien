@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 120 fns, 0 structs | 11 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -907,8 +907,9 @@ pub fn xa_obj_a64_jit_syms(uses_jit_p: Val, rt_lbl_map: Val, tramp_ir: Val, rt_i
     }
 }
 
-/// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
+/// Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
+/// so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
+pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let apple_p = xa_tgt_apple_p(tgt_desc);
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
@@ -983,16 +984,27 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let watch = xa_obj_str_set_loop(gdefs, HashMap::new());
     let _dup = xa_obj_a64_check_dup_labels(data_all, watch, xa_obj_a64_check_dup_labels(code_all, watch, HashMap::new()));
     let _xcol = xa_obj_check_extern_collisions(exts, xa_obj_a64_label_set(data_all, xa_obj_a64_label_set(code_all, xa_obj_pair_key_set(tail(tail(rt_split)), HashMap::new()))));
+    vec![code_all, data_all, head(tail(rt_split)), gdefs, tail(tail(rt_split))]
+}
+
+/// Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
+pub fn xa_obj_a64_build_bundle(ir: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exts: Val, tgt_desc: Val) -> Val {
     let opts = vec![
         cons(sym("lib-p"), lib_p),
         cons(sym("lib-pfx"), (if stringp(lib_pfx) { lib_pfx } else { "" })),
         cons(sym("minos"), xa_obj_parse_ver(minos)),
         cons(sym("sdk"), xa_obj_parse_ver(sdk)),
-        cons(sym("bss-lbls"), tail(tail(rt_split)))
+        cons(sym("bss-lbls"), nth(4, ir))
     ];
-    let bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, tgt_desc, opts);
+    let bundle = xa_be_a64_emit_obj_bundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), None, tgt_desc, opts);
     let _xchk = xa_obj_check_exts(xa_obj_b_exts(bundle), xa_obj_allowed_exts_td(exts, tgt_desc));
-    if al_truthy(&(apple_p)) {
+    bundle
+}
+
+/// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
+    let bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes), lib_p, lib_pfx, minos, sdk, exts, tgt_desc);
+    if al_truthy(&(xa_tgt_apple_p(tgt_desc))) {
         xa_obj_macho_emit(bundle)
     } else {
         xa_obj_elf_emit(bundle)
@@ -1172,29 +1184,12 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
     xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, None)
 }
 
-/// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-/// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+/// Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
+/// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // !caps: (!io !fs !try !jit)
-pub fn xa_compile_air_obj_opts_stash(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val) -> Val {
-    let td = (if stringp(tgt_desc) { xa_tgt_lookup(tgt_desc) } else { tgt_desc });
-    let _tchk = if td.is_none() {
-        panic!("{}", concat("Target error: unknown target: ", tgt_desc.to_string()))
-    } else {
-        true
-    };
-    let _ichk = if (al_truthy(&(xa_tgt_ios_p(td))) && (!al_truthy(&(lib_p)))) {
-        panic!("{}", concat("Target error: ", concat(xa_tgt_name(td), " requires --lib (iOS targets are library-only)")))
-    } else {
-        true
-    };
+pub fn xa_obj_prep_lmod(forms: Val, td: Val, lib_p: Val, pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val) -> Val {
     let has_hdr = (stringp(hdr_path) && (hdr_path.len() > 0));
     let has_mm = (stringp(modmap_path) && (modmap_path.len() > 0));
-    let _mchk = if (al_truthy(&(has_mm)) && (!al_truthy(&(has_hdr)))) {
-        panic!("{}", "Target error: --emit-modulemap requires --emit-header <path>")
-    } else {
-        true
-    };
-    let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     let mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, true, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p());
     let cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash);
     let ffi = xa_cmod_ffi(cmod0);
@@ -1234,20 +1229,59 @@ pub fn xa_compile_air_obj_opts_stash(forms: Val, tgt_desc: Val, out_obj_path: Va
     let cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod_opts(None, hmod, None);
+    vec![cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
+}
+
+/// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+pub fn xa_obj_finish_isa(prep: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, nursery_bytes: Val) -> Val {
     let isa = xa_tgt_isa(td);
-    let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td, nursery_bytes) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td, nursery_bytes) } else { (if (isa == "wasm32") { xa_be_wasm_compile_mod(
-        cmod0p,
-        lmod,
-        top_fn,
-        fn_lbl_map,
-        data_map,
-        lib_p,
-        pfx,
-        exps,
-        exts,
-        td,
-        nursery_bytes
-    ) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) }) });
+    if (isa == "x86-64") {
+        xa_obj_finish_x64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, nth(5, prep), nth(6, prep), td, nursery_bytes)
+    } else if (isa == "aarch64") {
+        xa_obj_finish_a64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, minos, sdk, nth(5, prep), nth(6, prep), td, nursery_bytes)
+    } else if (isa == "wasm32") {
+        xa_be_wasm_compile_mod(
+            nth(0, prep),
+            nth(1, prep),
+            nth(2, prep),
+            nth(3, prep),
+            nth(4, prep),
+            lib_p,
+            pfx,
+            nth(5, prep),
+            nth(6, prep),
+            td,
+            nursery_bytes
+        )
+    } else {
+        panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string()));
+    }
+}
+
+/// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+/// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+// !caps: (!io !fs !try !jit)
+pub fn xa_compile_air_obj_opts_stash(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val) -> Val {
+    let td = (if stringp(tgt_desc) { xa_tgt_lookup(tgt_desc) } else { tgt_desc });
+    let _tchk = if td.is_none() {
+        panic!("{}", concat("Target error: unknown target: ", tgt_desc.to_string()))
+    } else {
+        true
+    };
+    let _ichk = if (al_truthy(&(xa_tgt_ios_p(td))) && (!al_truthy(&(lib_p)))) {
+        panic!("{}", concat("Target error: ", concat(xa_tgt_name(td), " requires --lib (iOS targets are library-only)")))
+    } else {
+        true
+    };
+    let has_hdr = (stringp(hdr_path) && (hdr_path.len() > 0));
+    let has_mm = (stringp(modmap_path) && (modmap_path.len() > 0));
+    let _mchk = if (al_truthy(&(has_mm)) && (!al_truthy(&(has_hdr)))) {
+        panic!("{}", "Target error: --emit-modulemap requires --emit-header <path>")
+    } else {
+        true
+    };
+    let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
+    let obj_bytes = xa_obj_finish_isa(xa_obj_prep_lmod(forms, td, lib_p, pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash), td, lib_p, pfx, minos, sdk, nursery_bytes);
     xa_obj_write_file(out_obj_path, obj_bytes);
     out_obj_path
 }
@@ -1398,7 +1432,6 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let man = opts.get("manifest");
     let fpath = opts.get("file");
     let paths = (if (stringp(man) && (man.len() > 0)) { xa_obj_split_lines_loop(read_file(man), 0, read_file(man).len(), "", None) } else { (if (stringp(fpath) && (fpath.len() > 0)) { vec![fpath] } else { panic!("{}", "xa-compile-air-obj-cli: missing --file or --aln-manifest") }) });
-    let forms = xa_obj_read_forms_loop(paths, None);
     let td = xa_tgt_lookup(opts.get("target"));
     let lib_p = (!opts.get("lib").is_none());
     let lib_pfx = opts.get("lib-prefix");
@@ -1412,7 +1445,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let contracts = (!opts.get("contracts").is_none());
     let tc_mode = opts.get("tc");
     let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td);
-    xa_compile_air_obj_opts_stash(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, (!opts.get("eval-host").is_none()));
+    xa_compile_air_obj_opts_stash(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, (!opts.get("eval-host").is_none()));
     xa_dwarf_obj_cli_post(opts, out_obj)
 }
 

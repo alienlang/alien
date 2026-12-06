@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -297,10 +297,47 @@ def xa_macho_sort_reloc_runs(runs):
     else:
         return xa_macho_sort_reloc_runs(xa_macho_merge_reloc_runs(runs, None))
 
+# Return true when relocation pairs (r_address . r_word1) are already in non-increasing r_address order.
+def xa_macho_relocs_desc_p(xs, prev_k):
+    if (xs is None):
+        return True
+    elif (head(head(xs)) > prev_k):
+        return None
+    else:
+        return xa_macho_relocs_desc_p(tail(xs), head(head(xs)))
+
+# Take all leading relocation entries whose r_address equals k, preserving their original relative order.
+def xa_macho_take_eq_relocs(xs, k, acc):
+    if ((not (xs is None)) and al_num_eq(head(head(xs)), k)):
+        return xa_macho_take_eq_relocs(tail(xs), k, cons(head(xs), acc))
+    else:
+        return cons(reverse(acc), xs)
+
+# Split relocation entries into maximal stable descending runs (one linear pass on ascending compiler output).
+def xa_macho_reloc_runs_loop(xs, prev_k, cur_run, runs):
+    if (xs is None):
+        return reverse((runs if (cur_run is None) else cons(cur_run, runs)))
+    else:
+        k = head(head(xs))
+        gr = xa_macho_take_eq_relocs(xs, k, None)
+        grp = head(gr)
+        rest = tail(gr)
+        if (cur_run is None):
+            return xa_macho_reloc_runs_loop(rest, k, grp, runs)
+        elif (k > prev_k):
+            return xa_macho_reloc_runs_loop(rest, k, xa_append_fast(grp, cur_run), runs)
+        else:
+            return xa_macho_reloc_runs_loop(rest, k, grp, cons(cur_run, runs))
+
 # Sort relocation entries (list of (r_address . r_word1)) in descending r_address order,
 # preserving ADDEND-before-target ordering at identical r_address.
 def xa_macho_sort_relocs_desc(rels):
-    return xa_macho_sort_reloc_runs(xa_macho_wrap_runs(rels, None))
+    if ((rels is None) or (tail(rels) is None)):
+        return rels
+    elif al_truthy(xa_macho_relocs_desc_p(tail(rels), head(head(rels)))):
+        return rels
+    else:
+        return xa_macho_sort_reloc_runs(xa_macho_reloc_runs_loop(rels, 0, None, None))
 
 # Merge two ascending integer lists, dropping duplicates.
 def xa_macho_merge_ints_asc(a, b, acc):

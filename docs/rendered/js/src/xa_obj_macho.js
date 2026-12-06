@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 82 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -377,12 +377,57 @@ function xaMachoSortRelocRuns(runs) {
   }
 }
 
+/** Return true when relocation pairs (r_address . r_word1) are already in non-increasing r_address order. */
+function xaMachoRelocsDescP(xs, prevK) {
+  if ((xs === null)) {
+    return true;
+  } else if ((head(head(xs)) > prevK)) {
+    return null;
+  } else {
+    return xaMachoRelocsDescP(tail(xs), head(head(xs)));
+  }
+}
+
+/** Take all leading relocation entries whose r_address equals k, preserving their original relative order. */
+function xaMachoTakeEqRelocs(xs, k, acc) {
+  if (((!(xs === null)) && (head(head(xs)) === k))) {
+    return xaMachoTakeEqRelocs(tail(xs), k, cons(head(xs), acc));
+  } else {
+    return cons(reverse(acc), xs);
+  }
+}
+
+/** Split relocation entries into maximal stable descending runs (one linear pass on ascending compiler output). */
+function xaMachoRelocRunsLoop(xs, prevK, curRun, runs) {
+  if ((xs === null)) {
+    return reverse(((curRun === null) ? runs : cons(curRun, runs)));
+  } else {
+    const k = head(head(xs));
+    const gr = xaMachoTakeEqRelocs(xs, k, null);
+    const grp = head(gr);
+    const rest = tail(gr);
+    if ((curRun === null)) {
+      return xaMachoRelocRunsLoop(rest, k, grp, runs);
+    } else if ((k > prevK)) {
+      return xaMachoRelocRunsLoop(rest, k, xaAppendFast(grp, curRun), runs);
+    } else {
+      return xaMachoRelocRunsLoop(rest, k, grp, cons(curRun, runs));
+    }
+  }
+}
+
 /**
  * Sort relocation entries (list of (r_address . r_word1)) in descending r_address order,
  * preserving ADDEND-before-target ordering at identical r_address.
  */
 function xaMachoSortRelocsDesc(rels) {
-  return xaMachoSortRelocRuns(xaMachoWrapRuns(rels, null));
+  if (((rels === null) || (tail(rels) === null))) {
+    return rels;
+  } else if (al_truthy(xaMachoRelocsDescP(tail(rels), head(head(rels))))) {
+    return rels;
+  } else {
+    return xaMachoSortRelocRuns(xaMachoRelocRunsLoop(rels, 0n, null, null));
+  }
 }
 
 /** Merge two ascending integer lists, dropping duplicates. */
