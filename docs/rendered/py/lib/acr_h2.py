@@ -1252,7 +1252,7 @@ def acr_h2__h2_srv_worker_loop(handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2Res
         __xar_m = __xar_msg[1]
         if False:
             acr_h2__srv_worker_run(handler, writer, coord, sid, acr_h2__make_req_map(method, path, scheme, authority, headers, trailers, body))
-            if al_truthy(srv_worker_verdict(coord, al_wrap((sys_time_ns() + 10000000000)))):
+            if al_truthy(srv_worker_verdict(coord, al_wrap((sys_time_ns() + 10000000000)), 10000)):
                 return acr_h2__h2_srv_worker_loop(handler, writer, coord, None)
             else:
                 return sym("stopped")

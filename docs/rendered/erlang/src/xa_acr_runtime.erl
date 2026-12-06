@@ -211,6 +211,14 @@ xa_acr_rt_data_shared_ir(Acc) ->
         quad_data(0),
         label("acr_msg_cap"),
         quad_data(0),
+        label("acr_msg_batches"),
+        quad_data(0),
+        label("acr_msg_gact"),
+        quad_data(0),
+        label("acr_msg_trim_act"),
+        quad_data(0),
+        label("acr_msg_trim_ns"),
+        quad_data(0),
         label("acr_sim_seed"),
         quad_data(0),
         label("acr_sim_rng"),
@@ -415,6 +423,10 @@ xa_acr_rt_data_labels() ->
         "acr_msg_head",
         "acr_msg_cnt",
         "acr_msg_cap",
+        "acr_msg_batches",
+        "acr_msg_gact",
+        "acr_msg_trim_act",
+        "acr_msg_trim_ns",
         "acr_sim_seed",
         "acr_sim_rng",
         "acr_sim_started",
@@ -2695,6 +2707,40 @@ xa_acr_rt_abi_recv_timeout() ->
         ],
         [
             routine,
+            "rt_acr_recv_deadline",
+            [[ms, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['and', ['==', ['tc-load', sandbox], 2], ['==', ['and', ['tc-load', 'caps-mask'], 32], 0]],
+                [tailcall, "rt_w2p_sb_cap_err_val"]
+            ],
+            [
+                'let',
+                [[wm, i64, ['val->i64', ms]]],
+                ['if', ['==', wm, 7], [ret, ['i64->val', -8]]],
+                ['if', ['!=', ['and', wm, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                [
+                    'let',
+                    [[m, i64, [sar, wm, 3]]],
+                    ['if', ['<=', m, 0], [ret, ['i64->val', 0]]],
+                    [
+                        'let',
+                        [[mc, i64, ['if', ['>', m, 1000000000], 1000000000, m]], [now, i64, [call, "rt_acr_now_ns"]]],
+                        ['if', ['<', now, 0], [ret, ['i64->val', 0]]],
+                        [
+                            'let*',
+                            [[dl, i64, ['+', now, ['*', mc, 1000000]]], [mx, i64, 1152921504606846975]],
+                            [ret, ['fix-word', [shl, ['if', ['u>', dl, mx], mx, dl], 3]]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_recv_mbox_raw",
             [[dl, val]],
             '->',
@@ -2939,7 +2985,8 @@ xa_acr_rt_expected_sigs_w9b() ->
         ["rt_acr_vdso_gnu_nsyms", ["i64"], ["i64"]],
         ["rt_acr_vdso_lookup", ["i64", "i64"], ["i64"]],
         ["rt_acr_vdso_init", nil, nil],
-        ["rt_acr_now_ns", nil, ["i64"]]
+        ["rt_acr_now_ns", nil, ["i64"]],
+        ["rt_acr_sys_time_ns", nil, ["val"]]
     ].
 
 %% Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
@@ -2977,9 +3024,17 @@ xa_acr_rt_expected_sigs() ->
                 ["rt_acr_cblk_pop_free", ["i64"], ["i64"]],
                 ["rt_acr_cblk_shrink", ["i64", "i64", "i64", "i64"], nil],
                 ["rt_acr_cblk_free", ["i64"], nil],
+                ["rt_acr_msg_mag", ["i64"], ["i64"]],
+                ["rt_acr_msg_node_init", ["i64", "i64"], ["i64"]],
+                ["rt_acr_msg_refill", ["i64", "i64"], ["i64"]],
+                ["rt_acr_msg_spill", ["i64", "i64", "i64"], nil],
                 ["rt_acr_msg_alloc", nil, ["i64"]],
+                ["rt_acr_msg_alloc_fresh", ["i64", "i64", "i64"], ["i64"]],
                 ["rt_acr_msg_free", ["i64"], nil],
                 ["rt_acr_msg_pool_drain", nil, nil],
+                ["rt_acr_msg_trim_ready", nil, ["i64"]],
+                ["rt_acr_msg_trim_due", nil, ["i64"]],
+                ["rt_acr_msg_trim_detach", ["i64"], ["i64"]],
                 ["rt_acr_msg_pool_trim_idle", ["i64", "i64", "i64", "i64"], nil],
                 ["rt_acr_wire_encode", ["val", "i64"], ["i64"]],
                 ["rt_acr_nz_range", ["i64", "i64"], ["i64"]],
@@ -3077,6 +3132,7 @@ xa_acr_rt_expected_sigs() ->
                 ["rt_acr_recv", nil, ["val"]],
                 ["rt_acr_recv_timeout", ["val"], ["val"]],
                 ["rt_acr_ok_cons", ["val"], ["val"]],
+                ["rt_acr_recv_deadline", ["val"], ["val"]],
                 ["rt_acr_recv_mbox_raw", ["val"], ["val"]],
                 ["rt_acr_monitor", ["val"], ["val"]]
             ]

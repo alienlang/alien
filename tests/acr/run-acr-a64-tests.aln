@@ -810,10 +810,24 @@
                       (record-skip t131 "t_r52_acr_fut_reclaim [aarch64]: build/alien CLI not found")))
               (t133 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t132 acr-comp alien-cli qemu "t_r52_acr_fut_reclaim" "1" 180 verbose)
-                      (record-skip t132 "t_r52_acr_fut_reclaim W=1 [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t133 0))
-                     " FAIL=" (str (at t133 1)) " SKIP=" (str (at t133 2)) " ==="))
-         (if (fx= (at t133 1) 0) 0 1))))))
+                      (record-skip t132 "t_r52_acr_fut_reclaim W=1 [aarch64]: build/alien CLI not found")))
+              ;; Wave 10G: message-node magazines + idle-trim hysteresis, pooled io_uring staging, vDSO clock;
+              ;; io_uring=1 SEND_ALL=1 (staging checks [SKIP] without a ring) and the both-caps-0 fallback.
+              (t134 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags-env t133 acr-comp alien-cli qemu "t67_acr_msg_mag_uring_send" "4" 240
+                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1"))
+                        " io_uring=1")
+                      (record-skip t133 "t67_acr_msg_mag_uring_send [aarch64]: build/alien CLI not found")))
+              (t135 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags-env t134 acr-comp alien-cli qemu "t67_acr_msg_mag_uring_send" "1" 240
+                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1")
+                                          (cons "ALIEN_ACR_URING_SEND_POOL_CAP" "0") (cons "ALIEN_ACR_MSG_POOL_CAP" "0")
+                                          (cons "T67_POOL0" "1"))
+                        " pool=0")
+                      (record-skip t134 "t67_acr_msg_mag_uring_send pool=0 [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t135 0))
+                     " FAIL=" (str (at t135 1)) " SKIP=" (str (at t135 2)) " ==="))
+         (if (fx= (at t135 1) 0) 0 1))))))
 
 ;; This script's arguments: argv after the program name, minus one leading `--`. The `cli-args` builtin sees only the
 ;; arguments after a `--`, so under alien-run (and `make test-acr-a64`, which passes --qemu) it dropped every option.

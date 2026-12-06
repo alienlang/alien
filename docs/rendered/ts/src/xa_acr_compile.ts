@@ -1391,6 +1391,13 @@ function xaAcrLibStopRoutines(): unknown {
                   ],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 0n, 0n],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 8n, 0n],
+                  [
+                    sym("call-void"),
+                    "rt_acr_lib_drain_cap_list",
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 0n]
+                  ],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 0n, 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 8n, 0n],
                   [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                   [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                   [
@@ -1578,6 +1585,9 @@ function xaAcrLibFreeRoutines(): unknown {
             [sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 262144n]
           ]
         ],
+        [sym("call-void"), "rt_acr_upb_stg_drain"],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_cap"]], 0n, 0n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0n, 0n],
         [
           sym("store-rel"),
           sym("i64"),

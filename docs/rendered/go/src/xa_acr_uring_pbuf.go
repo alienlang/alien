@@ -1,10 +1,11 @@
-// [Alien pure view (go) | 18 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
 
 func alSym(s string) AlSym { return AlSym(s) }
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 
 // Return the environment key read once when the DEFER ring mode is chosen.
 // local
@@ -14,6 +15,7 @@ func xaAcrUpbDataForms() any {
 		[]any{alSym("data"), "acr_d_env_uring_send_all", "raw", "ALIEN_ACR_URING_SEND_ALL="},
 		[]any{alSym("data"), "acr_d_env_uring_accept", "raw", "ALIEN_ACR_URING_ACCEPT="},
 		[]any{alSym("data"), "acr_d_env_uring_batch", "raw", "ALIEN_ACR_URING_BATCH="},
+		[]any{alSym("data"), "acr_d_env_uring_send_pool_cap", "raw", "ALIEN_ACR_URING_SEND_POOL_CAP="},
 	}
 }
 
@@ -130,6 +132,31 @@ func xaAcrUpbRingRoutines() any {
 						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_uring_accept_ok"}},
 						0,
 						alSym("accept"),
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("pc"),
+							alSym("i64"),
+							[]any{
+								alSym("call"),
+								"rt_acr_parse_env_u64",
+								[]any{alSym("val->i64"), []any{alSym("data"), "acr_d_env_uring_send_pool_cap"}},
+								30,
+								4194304,
+								0,
+								8388608,
+							},
+						},
+					},
+					[]any{
+						alSym("store-rel"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_cap"}},
+						0,
+						[]any{alSym("+"), []any{alSym("shr"), alSym("pc"), 16}, 1},
 					},
 				},
 				[]any{alSym("ret"), 12801},
@@ -418,6 +445,7 @@ func xaAcrUpbRingRoutines() any {
 						[]any{alSym("sys-void"), alSym("munmap"), alSym("m"), 524288},
 					},
 				},
+				[]any{alSym("call-void"), "rt_acr_upb_stg_drain"},
 				[]any{alSym("sys-void"), alSym("munmap"), alSym("r"), 8192},
 			},
 		},
@@ -5288,6 +5316,37 @@ func xaAcrUpbCancelRoutines() any {
 			},
 			[]any{
 				alSym("if"),
+				[]any{alSym("=="), alSym("which"), 40},
+				[]any{alSym("tailcall"), "rt_acr_upb_stg_cached"},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("which"), 41},
+				[]any{
+					alSym("ret"),
+					[]any{
+						alSym("load-acq"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_miss"}},
+						0,
+					},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("which"), 42},
+				[]any{
+					alSym("ret"),
+					[]any{
+						alSym("load-acq"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_msg_cnt"}},
+						0,
+					},
+				},
+			},
+			[]any{
+				alSym("if"),
 				[]any{
 					alSym("or"),
 					[]any{alSym("u>"), alSym("which"), 39},
@@ -6257,7 +6316,7 @@ func xaAcrUpbReadRoutines() any {
 					},
 					[]any{
 						alSym("let"),
-						[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+						[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 144, 0},
 						[]any{
 							alSym("store"),
@@ -6532,10 +6591,10 @@ func xaAcrUpbReadRoutines() any {
 						},
 						[]any{
 							alSym("let"),
-							[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("sys"), alSym("mmap"), 0, 65536, 3, 34, -1, 0}}},
+							[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("call"), "rt_acr_upb_stg_get"}}},
 							[]any{
 								alSym("if"),
-								[]any{alSym("and"), []any{alSym(">"), alSym("m"), 0}, []any{alSym("u<="), alSym("m"), -4096}},
+								[]any{alSym("!="), alSym("m"), 0},
 								[]any{
 									alSym("let"),
 									[]any{
@@ -6553,7 +6612,7 @@ func xaAcrUpbReadRoutines() any {
 											},
 										},
 									},
-									[]any{alSym("sys-void"), alSym("munmap"), alSym("m"), 65536},
+									[]any{alSym("call-void"), "rt_acr_upb_stg_put", alSym("m")},
 									[]any{alSym("ret"), alSym("v")},
 								},
 							},
@@ -7735,6 +7794,232 @@ func xaAcrUpbSpliceRoutines() any {
 	}
 }
 
+// Return the staging slab pool: a lock-free array of up to 128 cached 64 KiB mappings (default 4 MiB, set by
+// ALIEN_ACR_URING_SEND_POOL_CAP in bytes, 0 disables) so > 4 KiB io_uring writes and large reads map nothing per call.
+// local
+func xaAcrUpbStgRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_acr_upb_stg_get",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("n"),
+						alSym("i64"),
+						[]any{
+							alSym("-"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_cap"}},
+								0,
+							},
+							1,
+						},
+					},
+					[]any{alSym("base"), alSym("i64"), []any{alSym("sym-addr"), "acr_upb_stg_slots"}},
+					[]any{alSym("i"), alSym("i64"), 0},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("i"), alSym("n")},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("sp"),
+								alSym("i64"),
+								[]any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 3}},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("!="),
+								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 0},
+								0,
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("p"),
+										alSym("i64"),
+										[]any{alSym("xchg"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 0, 0},
+									},
+								},
+								[]any{alSym("if"), []any{alSym("!="), alSym("p"), 0}, []any{alSym("ret"), alSym("p")}},
+							},
+						},
+					},
+					[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("sys"), alSym("mmap"), 0, 65536, 3, 34, -1, 0}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
+						[]any{alSym("ret"), 0},
+					},
+					[]any{
+						alSym("xadd"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_miss"}},
+						0,
+						1,
+					},
+					[]any{alSym("ret"), alSym("m")},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_upb_stg_put",
+			[]any{[]any{alSym("p"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("if"), []any{alSym("=="), alSym("p"), 0}, []any{alSym("ret")}},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("n"),
+						alSym("i64"),
+						[]any{
+							alSym("-"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_cap"}},
+								0,
+							},
+							1,
+						},
+					},
+					[]any{alSym("base"), alSym("i64"), []any{alSym("sym-addr"), "acr_upb_stg_slots"}},
+					[]any{alSym("i"), alSym("i64"), 0},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("i"), alSym("n")},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("sp"),
+								alSym("i64"),
+								[]any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 3}},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("=="),
+								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 0},
+								0,
+							},
+							[]any{
+								alSym("let-mv"),
+								[]any{[]any{alSym("_old"), alSym("i64")}, []any{alSym("ok"), alSym("b1")}},
+								[]any{alSym("cas"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 0, 0, alSym("p")},
+								[]any{alSym("if"), alSym("ok"), []any{alSym("ret")}},
+							},
+						},
+					},
+					[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+				},
+				[]any{alSym("sys-void"), alSym("munmap"), alSym("p"), 65536},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_upb_stg_drain",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("base"), alSym("i64"), []any{alSym("sym-addr"), "acr_upb_stg_slots"}},
+					[]any{alSym("i"), alSym("i64"), 0},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("i"), 128},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("p"),
+								alSym("i64"),
+								[]any{
+									alSym("xchg"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 3}}},
+									0,
+									0,
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), alSym("p"), 0},
+							[]any{alSym("sys-void"), alSym("munmap"), alSym("p"), 65536},
+						},
+					},
+					[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+				},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_upb_stg_cached",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("base"), alSym("i64"), []any{alSym("sym-addr"), "acr_upb_stg_slots"}},
+					[]any{alSym("i"), alSym("i64"), 0},
+					[]any{alSym("c"), alSym("i64"), 0},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("i"), 128},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 3}}},
+								0,
+							},
+							0,
+						},
+						[]any{alSym("set!"), alSym("c"), []any{alSym("+"), alSym("c"), 1}},
+					},
+					[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+				},
+				[]any{alSym("ret"), alSym("c")},
+			},
+		},
+	}
+}
+
 // Return the SEND routines: staged chunk loop, the write hook and the synchronous tail
 // that finishes a write whose ring retired mid-transfer without resending any byte.
 // local
@@ -8159,14 +8444,14 @@ func xaAcrUpbSendRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("!="), alSym("big"), 0},
-							[]any{alSym("sys"), alSym("mmap"), 0, 65536, 3, 34, -1, 0},
+							[]any{alSym("call"), "rt_acr_upb_stg_get"},
 							alSym("sbuf"),
 						},
 					},
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("or"), []any{alSym("<="), alSym("stg"), 0}, []any{alSym("u>"), alSym("stg"), -4096}},
+					[]any{alSym("=="), alSym("stg"), 0},
 					[]any{
 						alSym("tailcall"),
 						"rt_acr_upb_write_sync",
@@ -8225,7 +8510,7 @@ func xaAcrUpbSendRoutines() any {
 							[]any{
 								alSym("if"),
 								[]any{alSym("!="), alSym("big"), 0},
-								[]any{alSym("sys-void"), alSym("munmap"), alSym("stg"), 65536},
+								[]any{alSym("call-void"), "rt_acr_upb_stg_put", alSym("stg")},
 							},
 							[]any{
 								alSym("tailcall"),
@@ -8257,7 +8542,12 @@ func xaAcrUpbSendRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("!="), alSym("big"), 0},
-							[]any{alSym("sys-void"), alSym("munmap"), alSym("stg"), 65536},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), alSym("status"), 0},
+								[]any{alSym("call-void"), "rt_acr_upb_stg_put", alSym("stg")},
+								[]any{alSym("sys-void"), alSym("munmap"), alSym("stg"), 65536},
+							},
 						},
 						[]any{
 							alSym("let"),
@@ -8520,6 +8810,7 @@ func xaAcrUpbRoutines() any {
 			xaAcrUpbReadRoutines(),
 			xaAcrUpbSpillRoutines(),
 			xaAcrUpbSpliceRoutines(),
+			xaAcrUpbStgRoutines(),
 			xaAcrUpbSendRoutines(),
 		},
 	)
@@ -8622,6 +8913,10 @@ func xaAcrUpbExpectedSigs() any {
 		},
 		[]any{"rt_acr_tcp_splice_impl", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_upb_splice_pipe", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_upb_stg_get", nil, []any{"i64"}},
+		[]any{"rt_acr_upb_stg_put", []any{"i64"}, nil},
+		[]any{"rt_acr_upb_stg_drain", nil, nil},
+		[]any{"rt_acr_upb_stg_cached", nil, []any{"i64"}},
 		[]any{
 			"rt_acr_upb_send_loop",
 			[]any{"i64", "i64", "i64", "val", "i64", "i64", "i64"},
@@ -8635,20 +8930,39 @@ func xaAcrUpbExpectedSigs() any {
 	}
 }
 
-// Return the trailing uring-only .data IR: the issuer-rejection counter and the requested
-// buffer count. Emitters place it after all other data so no epoll offset moves.
+// Prepend n zero quads to the reversed data IR acc (the staging slab pool slots).
+// local
+func xaAcrUpbZeroQuads(acc any, n any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaAcrUpbZeroQuads(xaAsm(acc, quadData(0)), alWrap((n - 1)))
+	}
+}
+
+// Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the
+// staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
+// offset moves.
 func xaAcrUpbUringDataIr() any {
 	return reverse(
-		xaAsm(
-			nil,
-			label("acr_uring_eexist"),
-			quadData(0),
-			label("acr_uring_pbuf_on"),
-			quadData(0),
-			label("acr_uring_batch_on"),
-			quadData(0),
-			label("acr_uring_accept_ok"),
-			quadData(0),
+		xaAcrUpbZeroQuads(
+			xaAsm(
+				nil,
+				label("acr_uring_eexist"),
+				quadData(0),
+				label("acr_uring_pbuf_on"),
+				quadData(0),
+				label("acr_uring_batch_on"),
+				quadData(0),
+				label("acr_uring_accept_ok"),
+				quadData(0),
+				label("acr_upb_stg_cap"),
+				quadData(0),
+				label("acr_upb_stg_miss"),
+				quadData(0),
+				label("acr_upb_stg_slots"),
+			),
+			128,
 		),
 	)
 }

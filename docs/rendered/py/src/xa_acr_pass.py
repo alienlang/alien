@@ -322,7 +322,7 @@ def xa_acr_p_forbidden_sym_p(nm):
         else None
     )
 
-# Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+# Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 # local
 def xa_acr_p_rewrite_actor_rt(nm):
     if al_equal(nm, "rt_b_self"):
@@ -335,6 +335,8 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_recv"
     elif al_equal(nm, "rt_b_recv_timeout"):
         return "rt_acr_recv_timeout"
+    elif al_equal(nm, "rt_b_recv_deadline"):
+        return "rt_acr_recv_deadline"
     elif al_equal(nm, "rt_b_recv_mbox_raw"):
         return "rt_acr_recv_mbox_raw"
     elif al_equal(nm, "rt_b_monitor"):
@@ -409,6 +411,8 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_node_connect"
     elif al_equal(nm, "rt_b_shm_ring_call"):
         return "rt_acr_io_shm_ring_call"
+    elif al_equal(nm, "rt_b_sys_time_ns"):
+        return "rt_acr_sys_time_ns"
     else:
         return None
 
