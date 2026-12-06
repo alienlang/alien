@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h2 {
@@ -460,7 +468,7 @@ pub mod acr_h2 {
             acr_h2::H2TransportCmd::H2TrClose(reply_to) => {
                 send(
                     reply_to,
-                    acr_h2::H2TransportReply::H2TrCloseRes(tself, (if al_truthy(owns_close) { cfn() } else { true }))
+                    acr_h2::H2TransportReply::H2TrCloseRes(tself, (if al_truthy(&(owns_close)) { cfn() } else { true }))
                 );
                 sym("closed")
             }
@@ -819,13 +827,13 @@ pub mod acr_h2 {
         let take = hp::fx_min(rem, max_frame);
         let is_last = (al_wrap((off + take)) >= hlen);
         let chunk = (&hblock[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let ftype = (if al_truthy(first) { 1 } else { 9 });
-        let f_es = (if (al_truthy(first) && al_truthy(end_stream)) { 1 } else { 0 });
-        let f_eh = (if al_truthy(is_last) { 4 } else { 0 });
+        let ftype = (if al_truthy(&(first)) { 1 } else { 9 });
+        let f_es = (if (al_truthy(&(first)) && al_truthy(&(end_stream))) { 1 } else { 0 });
+        let f_eh = (if al_truthy(&(is_last)) { 4 } else { 0 });
         let wire = acr_h2_encode_frame(ftype, (f_es | f_eh), sid, chunk);
-        if (!(al_truthy(transport_write_all(tr, wire, 15000)))) {
+        if (!(al_truthy(&(transport_write_all(tr, wire, 15000))))) {
             None
-        } else if al_truthy(is_last) {
+        } else if al_truthy(&(is_last)) {
             true
         } else {
             write_header_block(tr, sid, hblock, al_wrap((off + take)), max_frame, end_stream, None)
@@ -866,7 +874,7 @@ pub mod acr_h2 {
     // local
     // !caps: (!io !actors)
     fn writer_fail(ws: H2WState) -> H2WState {
-        if al_truthy(h2wstate_closed(ws)) {
+        if al_truthy(&(h2wstate_closed(ws))) {
             ws
         } else {
             transport_close(h2wstate_tr(ws));
@@ -889,9 +897,9 @@ pub mod acr_h2 {
     // local
     // !caps: (!io !actors)
     fn writer_write(ws: H2WState, wire: String, tmo: i64) -> H2WState {
-        if al_truthy(h2wstate_closed(ws)) {
+        if al_truthy(&(h2wstate_closed(ws))) {
             ws
-        } else if al_truthy(transport_write_all(h2wstate_tr(ws), wire, tmo)) {
+        } else if al_truthy(&(transport_write_all(h2wstate_tr(ws), wire, tmo))) {
             ws
         } else {
             writer_fail(ws)
@@ -911,7 +919,7 @@ pub mod acr_h2 {
     // local
     // !caps: (!io !actors)
     fn drain_pending_pass(ws: H2WState, items: Vec<H2pendingdata>, kept: Vec<H2pendingdata>, progressed: bool) -> DrainPassRes {
-        if al_truthy(h2wstate_closed(ws)) {
+        if al_truthy(&(h2wstate_closed(ws))) {
             make_drainpassres(ws, None)
         } else if items.is_none() {
             make_drainpassres(h2wstate_with_pending(ws, reverse(kept)), progressed)
@@ -934,23 +942,23 @@ pub mod acr_h2 {
                 } else {
                     let noff = al_wrap((off + avail));
                     let done = (noff >= data.len());
-                    let fin = (if al_truthy(done) { es } else { None });
-                    let wire = acr_h2_encode_frame(0, (if al_truthy(fin) { 1 } else { 0 }), sid, (&data[off..noff] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                    let fin = (if al_truthy(&(done)) { es } else { None });
+                    let wire = acr_h2_encode_frame(0, (if al_truthy(&(fin)) { 1 } else { 0 }), sid, (&data[off..noff] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                     let ws1 = writer_write(ws, wire, 15000);
-                    if al_truthy(h2wstate_closed(ws1)) {
+                    if al_truthy(&(h2wstate_closed(ws1))) {
                         make_drainpassres(ws1, None)
                     } else {
                         let ws2 = h2wstate_with_conn_win(ws1, al_wrap((cwin - avail)));
                         let ws3 = h2wstate_with_swins(
                             ws2,
-                            if al_truthy(fin) {
+                            if al_truthy(&(fin)) {
                                 map_del(swins, sid)
                             } else {
                                 map_put(swins, sid, al_wrap((swin - avail)))
                             }
                         );
-                        let kept1 = (if al_truthy(done) { kept } else { cons(make_h2pendingdata(sid, data, noff, es), kept) });
-                        if al_truthy(fin) {
+                        let kept1 = (if al_truthy(&(done)) { kept } else { cons(make_h2pendingdata(sid, data, noff, es), kept) });
+                        if al_truthy(&(fin)) {
                             writer_notify(ws3, sid, 0);
                         }
                         drain_pending_pass(ws3, tail(items), kept1, true)
@@ -964,13 +972,13 @@ pub mod acr_h2 {
     // local
     // !caps: (!io !actors)
     fn drain_pending_all(ws: H2WState) -> H2WState {
-        if (al_truthy(h2wstate_closed(ws)) ||
+        if (al_truthy(&(h2wstate_closed(ws))) ||
             h2wstate_pending(ws).is_none() ||
             (h2wstate_conn_win(ws) <= 0)) {
             ws
         } else {
             let r = drain_pending_pass(ws, h2wstate_pending(ws), None, None);
-            if al_truthy(drainpassres_progressed(r)) {
+            if al_truthy(&(drainpassres_progressed(r))) {
                 drain_pending_all(drainpassres_ws(r))
             } else {
                 drainpassres_ws(r)
@@ -988,9 +996,9 @@ pub mod acr_h2 {
         let ws1 = h2wstate_with_hpack(ws, tail(enc));
         let no_body = (body.len() == 0);
         let ok = write_header_block(h2wstate_tr(ws1), sid, head(enc), 0, h2wstate_max_frame(ws1), no_body, true);
-        if (!al_truthy(ok)) {
+        if (!al_truthy(&(ok))) {
             writer_fail(ws1)
-        } else if al_truthy(no_body) {
+        } else if al_truthy(&(no_body)) {
             writer_notify(ws1, sid, 0);
             h2wstate_with_swins(ws1, map_del(h2wstate_swins(ws1), sid))
         } else {
@@ -1007,7 +1015,7 @@ pub mod acr_h2 {
     // !caps: (!io !actors)
     fn writer_window_update(ws: H2WState, sid: i64, inc: i64) -> H2WState {
         let swins = h2wstate_swins(ws);
-        if al_truthy(h2wstate_closed(ws)) {
+        if al_truthy(&(h2wstate_closed(ws))) {
             ws
         } else if (sid == 0) {
             let nw = al_wrap((h2wstate_conn_win(ws) + inc));
@@ -1035,7 +1043,7 @@ pub mod acr_h2 {
     // local
     // !caps: (!io !actors)
     fn writer_peer_settings(ws: H2WState, mf: i64, iw: i64, ht: i64) -> H2WState {
-        if al_truthy(h2wstate_closed(ws)) {
+        if al_truthy(&(h2wstate_closed(ws))) {
             ws
         } else {
             let delta = al_wrap((iw - h2wstate_peer_init_win(ws)));
@@ -1053,7 +1061,7 @@ pub mod acr_h2 {
                 h2wstate_srv_owner(ws),
                 h2wstate_cli_owner(ws)
             );
-            if al_truthy(stream_wins_overflow_p(sw1, map_keys(sw1))) {
+            if al_truthy(&(stream_wins_overflow_p(sw1, map_keys(sw1)))) {
                 writer_fail(writer_write(ws1, acr_h2_frame_goaway(0, 3, "initial window size overflow"), 5000))
             } else {
                 drain_pending_all(ws1)
@@ -1074,13 +1082,13 @@ pub mod acr_h2 {
             writer_ctl_ack(ws1);
             h2_writer_loop(ws1)
         } else if false {
-            if al_truthy(h2wstate_closed(ws)) {
+            if al_truthy(&(h2wstate_closed(ws))) {
                 h2_writer_loop(ws)
             } else {
                 h2_writer_loop(h2wstate_with_swins(ws, map_put(h2wstate_swins(ws), sid, h2wstate_peer_init_win(ws))))
             }
         } else if false {
-            if al_truthy(h2wstate_closed(ws)) {
+            if al_truthy(&(h2wstate_closed(ws))) {
                 h2_writer_loop(ws)
             } else {
                 h2_writer_loop(writer_send_headers(ws, sid, if (method == "CONNECT") {
@@ -1095,7 +1103,7 @@ pub mod acr_h2 {
                 }, headers, body))
             }
         } else if false {
-            if (al_truthy(h2wstate_closed(ws)) || (!h2wstate_swins(ws).contains_key(sid))) {
+            if (al_truthy(&(h2wstate_closed(ws))) || (!h2wstate_swins(ws).contains_key(sid))) {
                 h2_writer_loop(ws)
             } else {
                 let st = (if ((status >= 200) && (status <= 599)) { status } else { 500 });
@@ -1284,9 +1292,9 @@ pub mod acr_h2 {
         } else {
             send(writer, h2wopenstream(sid));
             let ss1 = h2srvstate_with_active(ss_2, active_set(h2srvstate_active(ss_2), sid, 1));
-            if (al_truthy(es) && (h2parsedheaders_clen(ph) > 0)) {
+            if (al_truthy(&(es)) && (h2parsedheaders_clen(ph) > 0)) {
                 srv_reset_stream(ss1, sid, 1)
-            } else if al_truthy(es) {
+            } else if al_truthy(&(es)) {
                 srv_dispatch(ss1, sid, h2parsedheaders_method(ph), h2parsedheaders_path(ph), h2parsedheaders_scheme(ph), h2parsedheaders_authority(ph), h2parsedheaders_headers(ph), HashMap::new(), "", handler)
             } else {
                 h2srvstate_with_streams(
@@ -1315,7 +1323,7 @@ pub mod acr_h2 {
     fn srv_on_trailers(ss: H2srvstate, sid: i64, pairs: Vec<(String, String)>, es: bool, handler: impl Fn(H2ReqMap) -> H2RespMap) -> H2srvstate {
         let st = h2srvstate_streams(ss).get(sid);
         let ph = parse_header_block(pairs, 2);
-        if ((!al_truthy(es)) || (!(h2parsedheaders_err(ph) == ""))) {
+        if ((!al_truthy(&(es))) || (!(h2parsedheaders_err(ph) == ""))) {
             srv_reset_stream(ss, sid, 1)
         } else if ((h2srvstream_clen(st) >= 0) && (!(h2srvstream_clen(st) == h2srvstream_recv_bytes(st)))) {
             srv_reset_stream(ss, sid, 1)
@@ -1353,9 +1361,9 @@ pub mod acr_h2 {
         } else {
             let chunks1 = cons(h2frame_payload(frame), h2srvstate_cont_chunks(ss));
             let eh = (!((h2frame_flags(frame) & 4) == 0));
-            if al_truthy(header_block_too_big(chunks1)) {
+            if al_truthy(&(header_block_too_big(chunks1))) {
                 srv_goaway(ss, 11, "header block too large")
-            } else if (!al_truthy(eh)) {
+            } else if (!al_truthy(&(eh))) {
                 h2srvstate_with_cont_chunks(ss, chunks1)
             } else {
                 srv_finish_headers(srv_clear_cont(ss), cont_sid, bytes_concat(reverse(chunks1)), h2srvstate_cont_es(ss), handler)
@@ -1377,7 +1385,7 @@ pub mod acr_h2 {
             let es = (!((flags & 1) == 0));
             let eh = (!((flags & 4) == 0));
             let ss1 = h2srvstate_with_last_sid(ss, hp::fx_max(sid, h2srvstate_last_sid(ss)));
-            if (!al_truthy(eh)) {
+            if (!al_truthy(&(eh))) {
                 h2srvstate_with_cont_es(
                     h2srvstate_with_cont_chunks(h2srvstate_with_cont_sid(ss1, sid), vec![frag]),
                     es
@@ -1406,13 +1414,13 @@ pub mod acr_h2 {
             let ccons1 = al_wrap((h2srvstate_conn_consumed(ss) + flen));
             let upd_c = (ccons1 >= 16384);
             let ss1 = h2srvstate_with_conn_consumed(
-                h2srvstate_with_conn_win(ss, (if al_truthy(upd_c) { al_wrap((cwin1 + ccons1)) } else { cwin1 })),
-                (if al_truthy(upd_c) { 0 } else { ccons1 })
+                h2srvstate_with_conn_win(ss, (if al_truthy(&(upd_c)) { al_wrap((cwin1 + ccons1)) } else { cwin1 })),
+                (if al_truthy(&(upd_c)) { 0 } else { ccons1 })
             );
-            if al_truthy(upd_c) {
+            if al_truthy(&(upd_c)) {
                 send(writer, h2wsendraw(acr_h2_frame_window_update(0, ccons1)));
             }
-            if al_truthy(srv_idle_p(ss1, sid)) {
+            if al_truthy(&(srv_idle_p(ss1, sid))) {
                 srv_goaway(ss1, 1, "DATA on idle stream")
             } else if (!h2srvstate_streams(ss1).contains_key(sid)) {
                 srv_reset_stream(ss1, sid, 5)
@@ -1435,9 +1443,9 @@ pub mod acr_h2 {
                     srv_reset_stream(ss1, sid, 8)
                 } else if ((clen >= 0) && (nbytes > clen)) {
                     srv_reset_stream(ss1, sid, 1)
-                } else if (al_truthy(es) && (clen >= 0) && (!(nbytes == clen))) {
+                } else if (al_truthy(&(es)) && (clen >= 0) && (!(nbytes == clen))) {
                     srv_reset_stream(ss1, sid, 1)
-                } else if al_truthy(es) {
+                } else if al_truthy(&(es)) {
                     srv_dispatch(ss1, sid, h2srvstream_method(st), h2srvstream_path(st), h2srvstream_scheme(st), h2srvstream_authority(st), h2srvstream_headers(st), HashMap::new(), bytes_concat(reverse(chunks1)), handler)
                 } else if (nbuffered > h2srvstate_buf_max(ss1)) {
                     srv_reset_stream(ss1, sid, 11)
@@ -1454,10 +1462,10 @@ pub mod acr_h2 {
                         chunks1,
                         nbytes,
                         clen,
-                        (if al_truthy(upd_s) { al_wrap((swin1 + scons1)) } else { swin1 }),
-                        (if al_truthy(upd_s) { 0 } else { scons1 })
+                        (if al_truthy(&(upd_s)) { al_wrap((swin1 + scons1)) } else { swin1 }),
+                        (if al_truthy(&(upd_s)) { 0 } else { scons1 })
                     );
-                    if al_truthy(upd_s) {
+                    if al_truthy(&(upd_s)) {
                         send(writer, h2wsendraw(acr_h2_frame_window_update(sid, scons1)));
                     }
                     h2srvstate_with_buffered(
@@ -1480,7 +1488,7 @@ pub mod acr_h2 {
         let writer = h2srvstate_writer(ss);
         if (h2srvstate_cont_sid(ss) > 0) {
             srv_on_continuation(ss, frame, handler)
-        } else if ((!al_truthy(h2srvstate_got_settings(ss))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
+        } else if ((!al_truthy(&(h2srvstate_got_settings(ss)))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
             srv_goaway(ss, 1, "first frame must be SETTINGS")
         } else if (ftype == 9) {
             srv_goaway(ss, 1, "unexpected CONTINUATION frame")
@@ -1500,7 +1508,7 @@ pub mod acr_h2 {
             if (sid == 0) {
                 send(writer, h2wwindowupdate(0, hp::read_u31_be(payload, 0)));
                 ss
-            } else if al_truthy(srv_idle_p(ss, sid)) {
+            } else if al_truthy(&(srv_idle_p(ss, sid))) {
                 srv_goaway(ss, 1, "WINDOW_UPDATE on idle stream")
             } else if h2srvstate_active(ss).contains_key(sid) {
                 send(writer, h2wwindowupdate(sid, hp::read_u31_be(payload, 0)));
@@ -1509,7 +1517,7 @@ pub mod acr_h2 {
                 ss
             }
         } else if (ftype == 3) {
-            if al_truthy(srv_idle_p(ss, sid)) {
+            if al_truthy(&(srv_idle_p(ss, sid))) {
                 srv_goaway(ss, 1, "RST_STREAM on idle stream")
             } else {
                 send(writer, h2wcancelstream(sid));
@@ -1580,7 +1588,7 @@ pub mod acr_h2 {
             } else {
                 let init_settings = acr_h2_frame_settings(vec![cons(3, max_streams), cons(4, 65535), cons(5, 16384), cons(6, acr_h2_max_header_list())]);
                 let ok_w = transport_write_all(tr, init_settings, 10000);
-                if (!al_truthy(ok_w)) {
+                if (!al_truthy(&(ok_w))) {
                     transport_close(tr);
                     sym("write-err")
                 } else {
@@ -1878,7 +1886,7 @@ pub mod acr_h2 {
         let q = h2clistate_queue(cs);
         let streams = h2clistate_streams(cs);
         if (q.is_none() ||
-            al_truthy(h2clistate_goaway_recvd(cs)) ||
+            al_truthy(&(h2clistate_goaway_recvd(cs))) ||
             (streams.len() >= h2clistate_peer_max_streams(cs))) {
             cs
         } else {
@@ -1956,7 +1964,7 @@ pub mod acr_h2 {
     // local
     // !caps: !actors
     fn cli_complete(cs: H2CliState, sid: i64, st: H2CliStream, trailers: HashMap<String, String>) -> H2CliState {
-        if (al_truthy(cli_clen_enforced(st)) && (!(h2clistream_clen(st) == h2clistream_recv_bytes(st)))) {
+        if (al_truthy(&(cli_clen_enforced(st))) && (!(h2clistream_clen(st) == h2clistream_recv_bytes(st)))) {
             cli_stream_error(cs, sid, 1, "content-length mismatch")
         } else {
             send(h2clistate_writer(cs), h2wresetifopen(sid, 8));
@@ -1979,7 +1987,7 @@ pub mod acr_h2 {
         if (!(h2parsedheaders_err(ph) == "")) {
             cli_stream_error(cs, sid, 1, concat("malformed response headers: ", h2parsedheaders_err(ph)))
         } else if (status < 200) {
-            if (al_truthy(es) || (status == 101)) {
+            if (al_truthy(&(es)) || (status == 101)) {
                 cli_stream_error(cs, sid, 1, "invalid interim response")
             } else {
                 cs
@@ -1997,7 +2005,7 @@ pub mod acr_h2 {
                 h2clistream_recv_consumed(st),
                 true
             );
-            if al_truthy(es) {
+            if al_truthy(&(es)) {
                 cli_complete(cs, sid, st1, HashMap::new())
             } else {
                 h2clistate_with_streams(cs, map_put(h2clistate_streams(cs), sid, st1))
@@ -2010,7 +2018,7 @@ pub mod acr_h2 {
     // !caps: !actors
     fn cli_on_trailers(cs: H2CliState, sid: i64, st: H2CliStream, pairs: Vec<(String, String)>, es: bool) -> H2CliState {
         let ph = parse_header_block(pairs, 2);
-        if (!al_truthy(es)) {
+        if (!al_truthy(&(es))) {
             cli_stream_error(cs, sid, 1, "trailers without END_STREAM")
         } else if (!(h2parsedheaders_err(ph) == "")) {
             cli_stream_error(cs, sid, 1, concat("malformed trailers: ", h2parsedheaders_err(ph)))
@@ -2032,7 +2040,7 @@ pub mod acr_h2 {
                 cs1
             } else {
                 let st = h2clistate_streams(cs1).get(sid);
-                if al_truthy(h2clistream_headers_done(st)) {
+                if al_truthy(&(h2clistream_headers_done(st))) {
                     cli_on_trailers(cs1, sid, st, pairs, es)
                 } else {
                     cli_on_response_headers(cs1, sid, st, pairs, es)
@@ -2059,9 +2067,9 @@ pub mod acr_h2 {
         } else {
             let chunks1 = cons(h2frame_payload(frame), h2clistate_cont_chunks(cs));
             let eh = (!((h2frame_flags(frame) & 4) == 0));
-            if al_truthy(header_block_too_big(chunks1)) {
+            if al_truthy(&(header_block_too_big(chunks1))) {
                 cli_fatal(cs, 11, "header block too large")
-            } else if (!al_truthy(eh)) {
+            } else if (!al_truthy(&(eh))) {
                 h2clistate_with_cont_chunks(cs, chunks1)
             } else {
                 cli_finish_headers(cli_clear_cont(cs), cont_sid, bytes_concat(reverse(chunks1)), h2clistate_cont_es(cs))
@@ -2087,13 +2095,13 @@ pub mod acr_h2 {
             let ccons1 = al_wrap((h2clistate_conn_consumed(cs) + flen));
             let upd_c = (ccons1 >= 16384);
             let cs1 = h2clistate_with_conn_consumed(
-                h2clistate_with_conn_win(cs, (if al_truthy(upd_c) { al_wrap((cwin1 + ccons1)) } else { cwin1 })),
-                (if al_truthy(upd_c) { 0 } else { ccons1 })
+                h2clistate_with_conn_win(cs, (if al_truthy(&(upd_c)) { al_wrap((cwin1 + ccons1)) } else { cwin1 })),
+                (if al_truthy(&(upd_c)) { 0 } else { ccons1 })
             );
-            if al_truthy(upd_c) {
+            if al_truthy(&(upd_c)) {
                 send(writer, h2wsendraw(acr_h2_frame_window_update(0, ccons1)));
             }
-            if al_truthy(cli_idle_p(cs1, sid)) {
+            if al_truthy(&(cli_idle_p(cs1, sid))) {
                 cli_fatal(cs1, 1, "DATA on idle stream")
             } else if (!h2clistate_streams(cs1).contains_key(sid)) {
                 cs1
@@ -2109,7 +2117,7 @@ pub mod acr_h2 {
                 };
                 let swin1 = al_wrap((h2clistream_recv_win(st) - flen));
                 let scons1 = al_wrap((h2clistream_recv_consumed(st) + flen));
-                let upd_s = ((!al_truthy(es)) && (scons1 >= 16384));
+                let upd_s = ((!al_truthy(&(es))) && (scons1 >= 16384));
                 let st1 = make_h2clistream(
                     h2clistream_reply_to(st),
                     h2clistream_method(st),
@@ -2118,22 +2126,22 @@ pub mod acr_h2 {
                     chunks1,
                     nbytes,
                     h2clistream_clen(st),
-                    (if al_truthy(upd_s) { al_wrap((swin1 + scons1)) } else { swin1 }),
-                    (if al_truthy(upd_s) { 0 } else { scons1 }),
+                    (if al_truthy(&(upd_s)) { al_wrap((swin1 + scons1)) } else { swin1 }),
+                    (if al_truthy(&(upd_s)) { 0 } else { scons1 }),
                     true
                 );
-                if (!al_truthy(h2clistream_headers_done(st))) {
+                if (!al_truthy(&(h2clistream_headers_done(st)))) {
                     cli_stream_error(cs1, sid, 1, "DATA before response HEADERS")
                 } else if (flen > h2clistream_recv_win(st)) {
                     cli_stream_error(cs1, sid, 3, "stream flow control error")
                 } else if (nbytes > h2clistate_max_body(cs1)) {
                     cli_stream_error(cs1, sid, 8, "response body exceeds max-body")
-                } else if (al_truthy(cli_clen_enforced(st)) && (nbytes > h2clistream_clen(st))) {
+                } else if (al_truthy(&(cli_clen_enforced(st))) && (nbytes > h2clistream_clen(st))) {
                     cli_stream_error(cs1, sid, 1, "content-length mismatch")
-                } else if al_truthy(es) {
+                } else if al_truthy(&(es)) {
                     cli_complete(cs1, sid, st1, HashMap::new())
                 } else {
-                    if al_truthy(upd_s) {
+                    if al_truthy(&(upd_s)) {
                         send(writer, h2wsendraw(acr_h2_frame_window_update(sid, scons1)));
                     }
                     h2clistate_with_streams(cs1, map_put(h2clistate_streams(cs1), sid, st1))
@@ -2159,7 +2167,7 @@ pub mod acr_h2 {
                 h2clistate_peer_max_streams(cs)
             )
         );
-        if (!al_truthy(hp::h2settingsvals_ok(sv))) {
+        if (!al_truthy(&(hp::h2settingsvals_ok(sv)))) {
             cli_fatal(cs, hp::h2settingsvals_err_code(sv), "invalid peer SETTINGS")
         } else {
             let acked = cli_ctl_reserve(cs);
@@ -2260,7 +2268,7 @@ pub mod acr_h2 {
         let writer = h2clistate_writer(cs);
         if (h2clistate_cont_sid(cs) > 0) {
             cli_on_continuation(cs, frame)
-        } else if ((!al_truthy(h2clistate_got_settings(cs))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
+        } else if ((!al_truthy(&(h2clistate_got_settings(cs)))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
             cli_fatal(cs, 1, "first server frame must be SETTINGS")
         } else if (ftype == 9) {
             cli_fatal(cs, 1, "unexpected CONTINUATION frame")
@@ -2273,14 +2281,14 @@ pub mod acr_h2 {
         } else if (ftype == 6) {
             cli_on_ping(cs, flags, payload)
         } else if (ftype == 8) {
-            if ((!(sid == 0)) && al_truthy(cli_idle_p(cs, sid))) {
+            if ((!(sid == 0)) && al_truthy(&(cli_idle_p(cs, sid)))) {
                 cli_fatal(cs, 1, "WINDOW_UPDATE on idle stream")
             } else {
                 send(writer, h2wwindowupdate(sid, hp::read_u31_be(payload, 0)));
                 cs
             }
         } else if (ftype == 3) {
-            if al_truthy(cli_idle_p(cs, sid)) {
+            if al_truthy(&(cli_idle_p(cs, sid))) {
                 cli_fatal(cs, 1, "RST_STREAM on idle stream")
             } else if h2clistate_streams(cs).contains_key(sid) {
                 send(writer, h2wcancelstream(sid));
@@ -2293,13 +2301,13 @@ pub mod acr_h2 {
         } else if (ftype == 5) {
             cli_fatal(cs, 1, "PUSH_PROMISE received with ENABLE_PUSH=0")
         } else if (ftype == 1) {
-            if al_truthy(cli_idle_p(cs, sid)) {
+            if al_truthy(&(cli_idle_p(cs, sid))) {
                 cli_fatal(cs, 1, "HEADERS on idle stream")
             } else {
                 let frag = hp::strip_headers_envelope(flags, payload);
                 let es = (!((flags & 1) == 0));
                 let eh = (!((flags & 4) == 0));
-                if (!al_truthy(eh)) {
+                if (!al_truthy(&(eh))) {
                     h2clistate_with_cont_es(
                         h2clistate_with_cont_chunks(h2clistate_with_cont_sid(cs, sid), vec![frag]),
                         es
@@ -2321,7 +2329,7 @@ pub mod acr_h2 {
     fn cli_on_req(cs: H2CliState, reply_to: Pid<H2ClientReply>, method: String, path: String, headers: HashMap<String, String>, body: String) -> H2CliState {
         let sid = h2clistate_next_sid(cs);
         let cself = self_();
-        if (al_truthy(h2clistate_goaway_recvd(cs)) ||
+        if (al_truthy(&(h2clistate_goaway_recvd(cs))) ||
             (sid > 2147483647) ||
             (h2clistate_queue(cs).len() >= 4096)) {
             send(reply_to, acr_h2::H2ClientReply::H2StreamStarted(cself, -1));
@@ -2528,7 +2536,7 @@ pub mod acr_h2 {
     pub fn acr_h2_connect_transport_opts(tr: H2Transport, authority: String, scheme: String, max_body: i64) -> Option<H2Client> {
         let init_wire = concat(acr_h2_preface(), acr_h2_frame_settings(vec![cons(2, 0), cons(4, 65535), cons(5, 16384), cons(6, acr_h2_max_header_list())]));
         let ok = transport_write_all(tr, init_wire, 10000);
-        if (!al_truthy(ok)) {
+        if (!al_truthy(&(ok))) {
             transport_close(tr);
             None
         } else {
