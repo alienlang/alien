@@ -3615,9 +3615,9 @@ xa_be_x64_selftest_c7(S) ->
                                                                                                                         true ->
                                                                                                                             case al_truthy(xa_be_x64_ir_has_op_p(SxRsp, 34)) of
                                                                                                                                 true ->
-                                                                                                                                    case (not al_truthy(xa_be_x64_ir_has_op_p(SxR12, 44))) of
+                                                                                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(SxR12, [44, 2, 0, 12])) of
                                                                                                                                         true ->
-                                                                                                                                            case al_truthy(xa_be_x64_ir_has_op_p(SxR12, 34)) of
+                                                                                                                                            case (xa_list_len(SxR12) =:= 1) of
                                                                                                                                                 true ->
                                                                                                                                                     case al_truthy(xa_be_x64_ir_has_exact_op_p(SxD16, [44, 2, 0, 1, 16])) of
                                                                                                                                                         true ->
@@ -9937,7 +9937,7 @@ xa_be_x64_selftest_c19(S) ->
                         rsp,
                         [(not al_truthy(xa_be_x64_ir_has_op_p(SxRsp, 44))), xa_be_x64_ir_has_op_p(SxRsp, 34)],
                         r12,
-                        [(not al_truthy(xa_be_x64_ir_has_op_p(SxR12, 44))), xa_be_x64_ir_has_op_p(SxR12, 34)],
+                        [xa_be_x64_ir_has_exact_op_p(SxR12, [44, 2, 0, 12]), xa_list_len(SxR12)],
                         d16,
                         xa_be_x64_ir_has_exact_op_p(SxD16, [44, 2, 0, 1, 16]),
                         sd16,

@@ -406,13 +406,13 @@ def xa_be_x64_leaf_mins_ok_p(ins, lm):
     op = (head(ins) if pairp(ins) else None)
     if (not numberp(op)):
         return None
-    elif (al_num_eq(op, 0) or al_num_eq(op, 21) or al_num_eq(op, 51)):
+    elif (al_num_eq(op, 0) or al_num_eq(op, 21) or al_num_eq(op, 51) or al_num_eq(op, 191)):
         return True
     elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
         return (stringp(nth(1, ins)) and al_bool((nth(2, ins) in lm)))
     elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
         return al_bool((nth(1, ins) in lm))
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163])):
         return (
             xa_be_x64_leaf_reg_ok_p(nth(2, ins))
             if al_truthy(xa_be_x64_leaf_reg_ok_p(nth(1, ins)))
@@ -556,6 +556,7 @@ def xa_be_x64_leaf_flags_dead_p(xs, live, tails, seen):
         36,
         37,
         51,
+        191,
         56,
         57,
         58,
@@ -565,6 +566,7 @@ def xa_be_x64_leaf_flags_dead_p(xs, live, tails, seen):
         69,
         77,
         78,
+        189,
         137,
         183,
         138,
@@ -582,7 +584,7 @@ def xa_be_x64_leaf_flags_dead_p(xs, live, tails, seen):
 # of read-modify-write ALU ops, cmov and setcc; rcx for shifts by cl. Unmodelled ops count as reading every operand.
 def xa_be_x64_leaf_reads_reg_p(ins, r):
     op = head(ins)
-    if al_truthy(xa_be_x64_leaf_in_p(op, [0, 4, 5, 6, 7, 8, 16, 21, 51])):
+    if al_truthy(xa_be_x64_leaf_in_p(op, [0, 4, 5, 6, 7, 8, 16, 21, 51, 191])):
         return None
     elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 14, 56, 77])):
         return al_equal(nth(2, ins), r)
@@ -811,7 +813,7 @@ def xa_be_x64_leaf_emit_insts(xs, lm, conv, dead, acc):
         ins = head(xs)
         op = (head(ins) if pairp(ins) else None)
         if al_truthy(dead):
-            return xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, True, (cons(ins, acc) if al_equal(ins, [51]) else acc))
+            return xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, True, (cons(ins, acc) if (al_equal(ins, [51]) or al_equal(ins, [191])) else acc))
         elif (not al_truthy(xa_be_x64_leaf_mins_ok_p(ins, lm))):
             return sym("fail")
         elif al_equal(op, 21):
@@ -842,7 +844,7 @@ def xa_be_x64_leaf_emit_blks(blks, seen, lm, conv, acc):
 def xa_be_x64_leaf_ends_p(racc):
     if (racc is None):
         return None
-    elif al_equal(head(racc), [51]):
+    elif (al_equal(head(racc), [51]) or al_equal(head(racc), [191])):
         return xa_be_x64_leaf_ends_p(tail(racc))
     else:
         return (pairp(head(racc)) and (al_equal(head(head(racc)), 21) or al_equal(head(head(racc)), 7)))

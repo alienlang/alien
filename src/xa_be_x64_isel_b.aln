@@ -2317,9 +2317,12 @@
                     (ldn-r (xa-be-x64-new-lbl ".Lctzd_" (cdr lzero-r)))
                     (ldn (car ldn-r))
                     (st0 (if (fx= src-r ag) (cdr ldn-r) (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map (cdr ldn-r)))))
-               ;; Branch-free when a free register can hold 64: bsf sets ZF for a zero source, so cmovz/cmovnz
-               ;; selects 64 instead of bsf's undefined result.
+               ;; A proven-nonzero source needs only tzcnt (bsf before BMI1, equal for nonzero). Otherwise branch-free
+               ;; when a free register can hold 64: bsf sets ZF for a zero source, so cmovz/cmovnz selects 64.
                (cond
+                 ((xa-be-x64-nz-ctz-p ctx d0)
+                  (->> (if (fx= r-d src-r) st0 (xa-be-x64-emit (list 163 r-d r-d) st0))
+                    (xa-be-x64-emit (list 189 r-d src-r)) (xa-be-x64-store-gpr d0-xloc r-d)))
                  ((and (not (fx= r-d 11)) (not (fx= src-r 11)))
                   (->> st0
                     (xa-be-x64-emit (list 4 11 64))

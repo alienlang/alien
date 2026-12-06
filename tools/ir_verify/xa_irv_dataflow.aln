@@ -342,7 +342,7 @@
          (if (or (fx= d 4) (fx= d 5))
            f0
            (xav-fpm-load-dst f0 fpm d (xav-i2 ins) (xav-i3 ins) w))))
-      ((40 42 44 120)
+      ((40 42 44 187 120)
        (let ((d (xav-i1 ins))
              (f0 (xav-fpm-del-reg fpm (xav-i1 ins))))
          (if (or (fx= d 4) (fx= d 5)
@@ -505,7 +505,7 @@
 (def xav-inst-rw-masks (ins)
   (let ((op (car ins)))
     (case op
-      ((0 5 6 7 8 20 21 46 47 48 49 50 51 75 105 186)
+      ((0 5 6 7 8 20 21 46 47 48 49 50 51 191 75 105 186)
        (values 0 0 0 0))
       (1 (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
       ((2 14 38 135) (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
@@ -529,16 +529,16 @@
       ((23 25 26 29 30 37)
        (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
          (values (fxor (xav-bitm d) (xav-bitm s)) (xav-bitm d) 0 0)))
-      ((40 42 44 120)
+      ((40 42 44 187 120)
        (values (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i1 ins)) 0 0))
-      ((41 43 45)
+      ((41 43 45 188 190)
        (values (fxor (xav-bitm (xav-i1 ins)) (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins)))) 0 0 0))
       (52 (values 1 4 0 0))                 ;; cqo: reads rax, writes rdx
       (53 (values 1 2051 0 0))              ;; syscall: reads rax, writes rax/rcx/r11
       ((54 55) (values 194 194 0 0))        ;; rep movs: rcx(1), rsi(6), rdi(7) = 2+64+128=194
       ((56 69) (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
       ;; bsf/bsr leave the destination unchanged for a zero source (ZF=1), so they read it too
-      ((78 139) (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i2 ins))) (xav-bitm (xav-i1 ins)) 0 0))
+      ((78 189 139) (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i2 ins))) (xav-bitm (xav-i1 ins)) 0 0))
       ((57 58 67) (values (fxor (xav-bitm (xav-i1 ins)) 2) (xav-bitm (xav-i1 ins)) 0 0))
       ((59 60) (values (xav-bitm (xav-i1 ins)) 0 0 0))
       ((63 64) (values (fxor 1 (xav-bitm (xav-i1 ins))) 5 0 0))
@@ -718,10 +718,13 @@
       (40  (values 6 (xav-i2 ins) 0 1))
       (42  (values 6 (xav-i2 ins) 0 4))
       (44  (values 6 (xav-i2 ins) 0 8))
+      (187 (values 6 (xav-i2 ins) 0 8))
       (120 (values 6 (xav-i2 ins) 0 4))
       (41  (values 7 (xav-i1 ins) 0 1))
       (43  (values 7 (xav-i1 ins) 0 4))
       (45  (values 7 (xav-i1 ins) 0 8))
+      (188 (values 7 (xav-i1 ins) 0 8))
+      (190 (values 7 (xav-i1 ins) 0 8))
       (else (values 0 0 0 0)))))
 
 ;; Static .rodata object labels that may be tagged immediately after (15 dst lbl) via (11 dst tag), each only by its
@@ -773,7 +776,7 @@
   (let ((op (car ins)))
     (case op
       ;; Unconditional raw producers -> 2 ('raw)
-      ((38 40 42 56 69 78 80 84 93 120 132 135 137 138 139 183)
+      ((38 40 42 56 69 78 189 80 84 93 120 132 135 137 138 139 183)
        (let ((d (xav-i1 ins)))
          (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       (53
@@ -1076,7 +1079,7 @@
        ;; not-r: bitwise complement flips low 3 tag bits (e.g. ~0 = -1, ~1 = -2) -> ALWAYS 'raw (2)!
        (let ((d (nth 1 ins)))
          (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
-      (44
+      ((44 187)
        (let ((d (nth 1 ins))
              (be (xav-fp-base-ea (nth 2 ins) rsp framed fpm)))
          (values (xav-vk-set vk d (if (not (null be)) 2 3)) rslots (xav-nfx-clr nfx d))))
@@ -1136,7 +1139,7 @@
       ((9 59) 65535)
       ((18 20) 16)
       (19 (fxor (xav-bitm (xav-i1 ins)) 16))
-      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 46 47 48 49 50 51 60 71 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 186)
+      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 188 190 46 47 48 49 50 51 191 60 71 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 186)
        0)
       (else
        (bind (_r wm _xr _xw) (xav-amir-rw-masks ins)

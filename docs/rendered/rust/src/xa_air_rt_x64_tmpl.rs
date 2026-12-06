@@ -305,10 +305,13 @@ pub fn xa_air_m4b_tmpl_align_op_p(op: Val) -> Val {
 }
 
 /// Test whether a routine's IR contains alignment directives, whose padding depends on the routine's entry address.
-/// Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk.
+/// Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk;
+/// an align32 (191) would need a 32-byte start, so a runtime routine holding one fails closed.
 pub fn xa_air_m4b_tmpl_align_p(ir: Val) -> Val {
     if ir.is_none() {
         None
+    } else if (numberp(head(head(ir))) && (head(head(ir)) == 191)) {
+        panic!("{}", "xa-air-m4b-tmpl-align-p: align32 (191) is unsupported in runtime routines");
     } else if al_truthy(&(xa_air_m4b_tmpl_align_op_p(head(head(ir))))) {
         true
     } else {

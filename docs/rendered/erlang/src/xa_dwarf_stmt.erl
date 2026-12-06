@@ -765,16 +765,23 @@ xa_dws_dbg_label_p(Ins) ->
         false -> nil
     end.
 
-%% True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label).
+%% True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
+%% may follow an entry align16/align32).
 xa_dws_ir_marked_p(Insts) ->
-    case (is_list(Insts) andalso Insts =/= []) of
-        true ->
-            case al_pairp(al_cdr(Insts)) of
+    case ((is_list(Insts) andalso Insts =/= []) andalso
+        al_pairp(al_car(Insts)) andalso
+        ((al_car(Insts) =:= [51]) orelse (al_car(Insts) =:= [191]))) of
+        true -> xa_dws_ir_marked_p(al_cdr(Insts));
+        false ->
+            case (is_list(Insts) andalso Insts =/= []) of
                 true ->
-                    xa_dws_dbg_label_p(al_car(al_cdr(Insts)));
+                    case al_pairp(al_cdr(Insts)) of
+                        true ->
+                            xa_dws_dbg_label_p(al_car(al_cdr(Insts)));
+                        false -> nil
+                    end;
                 false -> nil
-            end;
-        false -> nil
+            end
     end.
 
 %% Remove the statement labels of `xs`: `(stripped . anchors)`, anchors mapping instruction content to the

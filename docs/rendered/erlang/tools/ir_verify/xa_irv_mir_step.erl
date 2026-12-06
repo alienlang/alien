@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 67 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 68 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_amir_step_inst/13, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_bounds_loop/4, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_lbl_insts/3, xav_amir_dup_jtbl_fns/2, xav_amir_dup_lbl_fns/2, xav_amir_dup_lbl_err/1, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_ir_shape_err/4, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_shape_err/1, xav_amir_dump_shape_err/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
 
@@ -2297,6 +2297,21 @@ xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, Jinfo, NextTailK,
         end
     end.
 
+%% True when register r still holds a same-block `lea-rip` of a jump table (an `xjtbl_` label).
+% local
+% -spec xav_amir_jtbl_lrip_p(list(), integer()) -> boolean().
+xav_amir_jtbl_lrip_p(Lrip, R) ->
+    Ent = xav_amir_lrip_ent(Lrip, R),
+    case (is_list(Ent) andalso Ent =/= []) of
+        true ->
+            case is_list(al_nth(1, Ent)) of
+                true ->
+                    xav_amir_user_ns_p(al_nth(1, Ent), "xjtbl_");
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 %% still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
 %% transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
@@ -2316,11 +2331,17 @@ xav_amir_pre_step_err(Ins, Op, St, Imap, Lrip, JspanMap, RtTbls, FnName, Idx) ->
                 end;
             false -> ""
         end;
-        false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
-            (xav_i1(Ins) =:= "rt_tail_guard") andalso
-            (not (xav_cd_dead(al_at(St, 13)) =:= 0))) of
-            true -> xav_amir_tg_clob_err(St, Imap, RtTbls, FnName, Idx);
-            false -> ""
+        false -> case ((Op =:= 187) andalso
+            (not (Lrip =:= nil orelse Lrip =:= [])) andalso
+            (al_truthy(xav_amir_jtbl_lrip_p(Lrip, xav_i2(Ins))) orelse
+                al_truthy(xav_amir_jtbl_lrip_p(Lrip, xav_i3(Ins))))) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unscaled SIB load from a jump table");
+            false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
+                (xav_i1(Ins) =:= "rt_tail_guard") andalso
+                (not (xav_cd_dead(al_at(St, 13)) =:= 0))) of
+                true -> xav_amir_tg_clob_err(St, Imap, RtTbls, FnName, Idx);
+                false -> ""
+            end
         end
     end.
 
@@ -3445,7 +3466,7 @@ xav_amir_jtbls_shape_err(Jtbls, FnName) ->
 
 %% AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 %% nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-%% instruction (opcodes in 0..186), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+%% instruction (opcodes in 0..191), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 xav_amir_shape_err(Fents) ->
     case (not (is_list(Fents) andalso Fents =/= [])) of
         true -> nil;
@@ -3464,7 +3485,7 @@ xav_amir_shape_err(Fents) ->
                 true -> nil;
                 false -> case (not (is_number(Ngc) andalso (Ngc >= 0) andalso (Ngc =< 2147483647))) of
                     true -> (al_str(al_nth(0, Fe)) ++ ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " ++ al_str(Ngc));
-                    false -> Ie = xav_ir_shape_err(al_nth(4, Fe), 0, al_str(al_nth(0, Fe)), 186),
+                    false -> Ie = xav_ir_shape_err(al_nth(4, Fe), 0, al_str(al_nth(0, Fe)), 191),
                     case (not (Ie =:= nil orelse Ie =:= [])) of
                         true -> Ie;
                         false -> case (Flen =:= 6) of

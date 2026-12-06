@@ -2506,6 +2506,18 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
         0 | 21 | 46 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 => {
             acc
         }
+        191 => {
+            if (tail(ins).is_none() ||
+                (tail(tail(ins)).is_none() &&
+                    numberp(nth(1, ins)) &&
+                    (!(f64p(nth(1, ins)))) &&
+                    (nth(1, ins) >= 0) &&
+                    (nth(1, ins) <= 31))) {
+                acc
+            } else {
+                xa_lean_push_invalid(191, acc)
+            }
+        }
         47 => {
             if (!(al_truthy(&(xa_sb_has_p(nth(1, ins), tbl))))) {
                 xa_lean_push_invalid(47, acc)
@@ -2513,7 +2525,7 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
                 acc
             }
         }
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 139 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 152 | 153 | 154 | 156 | 158 | 159 | 160 | 163 | 168 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 189 | 139 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 152 | 153 | 154 | 156 | 158 | 159 | 160 | 163 | 168 => {
             xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
         }
         2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 => {
@@ -2584,6 +2596,19 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
         45 => {
             xa_lean_push_sib(45, nth(3, ins), nth(1, ins), nth(2, ins), 3, xa_idx_disp(ins), acc)
         }
+        187 => {
+            xa_lean_push_sib(187, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
+        }
+        188 => {
+            xa_lean_push_sib(188, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
+        }
+        190 => {
+            if al_truthy(&(xa_be_x64_rmw_alu_p(nth(5, ins)))) {
+                xa_lean_push_sib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
+            } else {
+                xa_lean_push_invalid(190, acc)
+            }
+        }
         71 => {
             xa_lean_push_aluimm(71, nth(2, ins), nth(1, ins), acc)
         }
@@ -2645,7 +2670,10 @@ pub fn xa_lean_collect_rt_vex_loop(insts: Val, pos: Val, vbase: Val, tbl: Val, a
         if (((op >= 106) && (op <= 135)) ||
             (op == 142) ||
             ((op >= 151) && (op <= 163)) ||
-            ((op >= 40) && (op <= 45))) {
+            ((op >= 40) && (op <= 45)) ||
+            (op == 187) ||
+            (op == 188) ||
+            (op == 190)) {
             let va = al_wrap((vbase + pos));
             let nacc = xa_lean_inst_checks(ins, va, tbl, acc);
             xa_lean_collect_rt_vex_loop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc)

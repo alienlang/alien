@@ -902,14 +902,21 @@ func xaDwsDbgLabelP(ins any) any {
 	)
 }
 
-// True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label).
+// True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
+// may follow an entry align16/align32).
 func xaDwsIrMarkedP(insts any) any {
-	return alAnd(
-		pairp(insts),
-		func() any {
-			return alAnd(pairp(alTail(insts)), func() any { return xaDwsDbgLabelP(alHead(alTail(insts))) })
-		},
-	)
+	if (pairp(insts) &&
+		pairp(alHead(insts)) &&
+		(alEqual(alHead(insts), []any{51}) || alEqual(alHead(insts), []any{191}))) {
+		return xaDwsIrMarkedP(alTail(insts))
+	} else {
+		return alAnd(
+			pairp(insts),
+			func() any {
+				return alAnd(pairp(alTail(insts)), func() any { return xaDwsDbgLabelP(alHead(alTail(insts))) })
+			},
+		)
+	}
 }
 
 // Remove the statement labels of `xs`: `(stripped . anchors)`, anchors mapping instruction content to the

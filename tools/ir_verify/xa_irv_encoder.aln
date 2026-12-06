@@ -105,9 +105,15 @@
         (cons (list 44 13 base idx))
         (cons (list 45 base idx 2))
         (cons (list 45 base idx 15))
+        (cons (list 187 0 base idx))
+        (cons (list 187 13 base idx))
+        (cons (list 188 base idx 2))
+        (cons (list 188 base idx 15))
+        (cons (list 190 base idx 3 0 26))
+        (cons (list 190 base idx 14 0 23))
         (xav-gen-sib-for-base base (cdr idxs))))))
 
-;; Sweep all SIB indexed load/store opcodes (40..45) across tricky bases and non-rsp indices.
+;; Sweep all SIB indexed load/store opcodes (40..45, 187, 188) across tricky bases and non-rsp indices.
 (def xav-gen-sib-all ((bases xai-int-list) (idxs xai-int-list) (acc list)) -> list
   (if (null bases)
     acc
@@ -195,6 +201,15 @@
 (def xav-gen-align16-shifts ((acc list)) -> list
   (xav-gen-align16-shifts-loop 1 (cons (list 51) acc)))
 
+;; Exercise all 31 32-byte alignment residues of align32 (191), covering pads of 1..31 bytes.
+(def xav-gen-align32-shifts-loop ((k i64) (acc list)) -> list
+  (if (fx> k 31)
+    acc
+    (->> acc
+      (xav-push-rax-n k)
+      (cons (list 191))
+      (xav-gen-align32-shifts-loop (fx+ k 1)))))
+
 ;; Cross product helpers for the R5 opcodes 140..150 and indexed-with-displacement forms:
 ;; (xav-gen-cross op (list vals1 vals2 ...) acc) conses (op v1 v2 ...) for every combination.
 ;; Extend every accumulated operand prefix tuple with each candidate value for Cartesian test generation.
@@ -243,13 +258,16 @@
       (xav-gen-cross 148 (list dst (list 0 3 4 5 12 13) ti (list 0 1 2 3) ids))
       (xav-gen-cross 150
         (list (list 0 8 4096 65496 63424 2147483647) (list -1 -2147483648 0 2147483647 7)))
-      ;; indexed ops with explicit displacement (5th operand): 40..45 and 120
+      ;; indexed ops with explicit displacement (5th operand): 40..45, 120, 187 and 188
       (xav-gen-cross 40 (list dst (list 0 4 5 12 13) (list 1 5 12 15) ids))
       (xav-gen-cross 41 (list (list 0 4 5 12 13) (list 1 5 12 15) dst ids))
       (xav-gen-cross 42 (list dst (list 0 4 5 12 13) (list 1 5 12 15) ids))
       (xav-gen-cross 43 (list (list 0 4 5 12 13) (list 1 5 12 15) dst ids))
       (xav-gen-cross 44 (list dst (list 0 4 5 12 13) (list 1 5 12 15) ids))
       (xav-gen-cross 45 (list (list 0 4 5 12 13) (list 1 5 12 15) dst ids))
+      (xav-gen-cross 187 (list dst (list 0 4 5 12 13) (list 1 5 12 15) ids))
+      (xav-gen-cross 188 (list (list 0 4 5 12 13) (list 1 5 12 15) dst ids))
+      (xav-gen-cross 190 (list (list 0 4 5 12 13) (list 1 5 12 15) dst ids (list 23 24 25 26 27)))
       (xav-gen-cross 120 (list dst (list 0 4 5 12 13) (list 1 5 12 15) ids))
       ;; SHA-NI & SSE/SSSE3 opcodes 151..160 + paddb-xx (179) + pcmpgtb-xx (181)
       (xav-gen-sse-mem 151 (list 0 7 8 12 15) (list 0 4 5 12 13) (list 0 16 -16 256))
@@ -331,6 +349,8 @@
          (a (xav-gen-sib-all (list 0 4 5 12 13) tricky-idxs a))
          ;; 51: align16 across all 15 shifts (exercises all 7 multi-byte NOP lengths 1..7!)
          (a (xav-gen-align16-shifts a))
+         ;; 191: align32 across all 31 shifts
+         (a (xav-gen-align32-shifts-loop 1 (cons (list 191) a)))
          ;; 52..56, 59..66, 68..78
          (a (xav-push-insts a (52) (53) (54) (55)))
          (a (xav-gen-rr-pairs 56 rr-pairs a))
@@ -338,7 +358,7 @@
          (a (xav-push-insts a (61 0) (61 12) (62 3) (62 15) (63 1) (63 13)
                               (64 2) (64 14) (65 6) (65 11) (66 7) (66 15)))
          (a (xav-push-insts a (68) (75)))
-         (a (xav-gen-rr-ops (list 69 78 139) rr-pairs a))
+         (a (xav-gen-rr-ops (list 69 78 139 189) rr-pairs a))
          (a (xav-push-insts a (70 0 0) (70 9 224) (70 15 65496) (71 0 0) (71 216 9) (71 65496 15)))
          (a (xav-push-insts a (72 3 0 0) (72 4 8 12) (72 13 0 15)
                               (73 0 0 1) (73 12 16 14) (73 5 0 9)
