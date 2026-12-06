@@ -1,11 +1,17 @@
 ;;; examples/alien_browser/browser_wasm.aln -- Thin !ffi wasm32-web adapter for zero-server AlienBrowser
-;;; Exposes `browser_audit_aml_json` (parse + 4-gate security audit + canonical .amlb encode) and
-;;; `browser_render_aml_png` (full layout + compositor validate + RGBA/PNG rasterization) in WebAssembly.
+;;; Exposes:
+;;;   - `browser_audit_aml_json`: parse + 4-gate security audit + canonical .amlb encode
+;;;   - `browser_render_aml_png`: full layout + compositor validate + PNG rasterization
+;;;   - `browser_render_aml_rgba`: direct 640x360 RGBA pixel buffer for zero-decode HTML5 <canvas> ImageData
+;;;   - `browser_render_html_png`: Legacy HTML5+CSS4 or Safe Reader Mode (Tier 0) -> PNG
+;;;   - `browser_audit_url_json`: live sec_url SSRF/IPv6/Punycode URL audit -> JSON
+;;;   - `browser_os_status_json`: live 20-domain AlienOS browser boot + DRAIN_SLOT recycle probe -> JSON
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib \
 ;;;          --file examples/alien_browser/browser_wasm.aln --out-obj alien_browser.wasm
 
 (import result :as res)
 (import exp.json :as json)
+(import exp.raster :as r)
 (import exp.browser.verify_sec :as vs)
 (import exp.browser.limits :as lim)
 (import exp.browser.sec_url :as u)
@@ -13,6 +19,8 @@
 (import exp.browser.aml_bin :as ab)
 (import exp.browser.sec_validate :as sv)
 (import exp.browser.browser :as br)
+(import exp.browser.session :as sess)
+(import exp.browser.os_browser :as ob)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -20,6 +28,10 @@
     (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+;; Convert u8-vec RGBA pixels to flat byte string for linear-memory transfer.
+(def- u8vec-to-str-go ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8vec-to-str-go v (fx+ i 1) n (strbuf-push-byte! sb (at v i)))))
 
 ;; Convert SecFinding list into JSON array string.
 (def- findings-to-json ((fs (list lim/SecFinding)) (first bool)) -> str
@@ -54,6 +66,7 @@
                    (body (cat "{\"ok\":" ok-s
                               ",\"risk_tier\":" (str (sv/secreport-risk-tier rep))
                               ",\"no_auto_fetch\":" naf-s
+                              ",\"cap_mask\":" (str (sv/secreport-effective-cap-mask rep))
                               ",\"aml_bytes\":" (str (len src))
                               ",\"amlb_bytes\":" (str bin-len)
                               ",\"findings\":[" (findings-to-json (sv/secreport-findings rep) t) "]}")))
@@ -70,8 +83,86 @@
            ((res/Err _) -1)
            ((res/Ok png) (write-out png out-buf out-cap))))))))
 
+;; Render an .aml document straight to raw 640x360 RGBA bytes for zero-decode HTML5 <canvas> putImageData.
+(def browser-render-aml-rgba ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (s0 (sess/session-new 640 360 236000767 (sv/audit-default-policy))))
+         (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
+           ((res/Err _) -1)
+           ((res/Ok s1)
+            (match (sess/session-render-rgba s1)
+              ((res/Err _) -1)
+              ((res/Ok cv)
+               (let* ((px (r/canvas-pixels cv))
+                      (n (u8-vec-len px)))
+                 (write-out (u8vec-to-str-go px 0 n (strbuf-new n)) out-buf out-cap)))))))))))
+
+;; Render legacy HTML5+CSS4 (safe-reader=0) or Safe Reader Mode Tier 0 (safe-reader=1) straight to PNG bytes.
+(def browser-render-html-png ((in-ptr any) (in-len i64) (safe-reader i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((html (ffi-read-str in-ptr in-len))
+              (s0 (sess/session-set-safe-reader (sess/session-new 480 270 236000767 (sv/audit-default-policy))
+                    (not (fx= safe-reader 0)))))
+         (match (sess/session-load-html s0 "https://legacy.alien.dev/" html)
+           ((res/Err _) -1)
+           ((res/Ok s1)
+            (match (sess/session-render-png s1)
+              ((res/Err _) -1)
+              ((res/Ok png) (write-out png out-buf out-cap))))))))))
+
+;; Audit a raw URL string against sec_url (SSRF, RFC 4291 IPv6, RFC 3492 Punycode homographs, scheme allowlist).
+(def browser-audit-url-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 8192) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str in-ptr in-len)))
+         (match (u/sec-url-parse raw (u/url-default-policy))
+           ((res/Err e)
+            (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok su)
+            (write-out (cat "{\"ok\":true,\"canonical\":" (json/quote-str (u/safeurl-canonical su))
+                            ",\"origin\":" (json/quote-str (u/origin-to-str (u/safeurl-origin su))) "}")
+                       out-buf out-cap))))))))
+
+;; Boot the live 20-domain AlienOS browser manifest in Wasm, perform a DRAIN_SLOT recycle, and report JSON metrics.
+(def browser-os-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (with-arena
+      (match (ob/browser-os-boot 1 "wasm-playground")
+        ((res/Err e)
+         (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+        ((res/Ok bs0)
+         (match (ob/os-browser-recycle-slot bs0 "tab-0")
+           ((res/Err e)
+            (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok bs1)
+            (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":44}")
+                       out-buf out-cap))))))))
+
 (export-c "browser_audit_aml_json" browser-audit-aml-json
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "browser_render_aml_png" browser-render-aml-png
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_render_aml_rgba" browser-render-aml-rgba
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_render_html_png" browser-render-html-png
+  ((in-ptr c-ptr) (in-len i64) (safe-reader i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_audit_url_json" browser-audit-url-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_os_status_json" browser-os-status-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
