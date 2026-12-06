@@ -64,6 +64,28 @@
         (neg (fx- 0 mag))
         (t mag))))
 
+  ;; Scans unsigned digits from i until whitespace or end of s, returning (values end val) or (values end -1).
+  (def- scan-digits ((s str) (i i64) (n i64) (acc i64) (cap i64)) -> (values i64 i64)
+    (if (fx>= i n) (values i acc)
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13))
+          (values i acc)
+          (let* ((d (fx- b 48)) (next (fx+ (fx* acc 10) d)))
+            (if (or (fx< d 0) (fx> d 9) (fx> next cap)) (values i -1)
+              (scan-digits s (fx+ i 1) n next cap)))))))
+
+  ;; Scans one signed literal token starting at j without a separate tok-end pass; bad-lit on malformed input.
+  (def- scan-lit ((s str) (j i64) (n i64) (nv i64)) -> (values i64 i64)
+    (let* ((neg (fx= (byte s j) 45)) (st (if neg (fx+ j 1) j)))
+      (if (or (fx>= st n) (let ((b (byte s st))) (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13))))
+        (values st (bad-lit))
+        (bind ((e i64) (mag i64)) (scan-digits s st n 0 nv)
+          (cond
+            ((fx< mag 0) (values e (bad-lit)))
+            ((fx= mag 0) (if (and (not neg) (fx= e (fx+ j 1))) (values e 0) (values e (bad-lit))))
+            (neg (values e (fx- 0 mag)))
+            (t (values e mag)))))))
+
   ;; Validates the clause body from i and counts its words; returns the word count or -1 (bad literal),
   ;; -2 (clauses incomplete), -3 (data after the last clause) or -4 (too many words).
   (def- count-body ((s str) (i i64) (n i64) (nv i64) (left i64) (words i64) (open bool)) -> i64
@@ -72,7 +94,7 @@
         ((fx>= j n) (if (and (fx= left 0) (not open)) words -2))
         ((fx= left 0) -3)
         ((fx>= words (flat-max-words)) -4)
-        (t (let* ((e (tok-end s j n)) (x (tok-lit s j e nv)))
+        (t (bind ((e i64) (x i64)) (scan-lit s j n nv)
              (cond
                ((fx= x (bad-lit)) -1)
                ((fx= x 0) (count-body s e n nv (fx- left 1) (fx+ words 1) nil))
@@ -81,8 +103,9 @@
   ;; Fills out[k..] from the validated body at i.
   (def- fill-body ((s str) (i i64) (n i64) (out !i32-vec) (k i64)) -> !i32-vec
     (if (fx>= k (len out)) out
-      (let* ((j (next-tok s i n nil)) (e (tok-end s j n)) (x (tok-lit s j e (flat-max-vars))))
-        (fill-body s e n (put out k x) (fx+ k 1)))))
+      (let ((j (next-tok s i n nil)))
+        (bind ((e i64) (x i64)) (scan-lit s j n (flat-max-vars))
+          (fill-body s e n (put out k x) (fx+ k 1))))))
 
   ;; Error text for a count-body code.
   (def- body-error ((code i64)) -> str
