@@ -2726,6 +2726,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/prox_opt/alien_arm.aln",
+        "bench/prox_opt/run.aln",
         "bench/mini_alien.aln",
         "bench/workload_eval.aln",
         "bench/f64_bench_run.aln",
@@ -2849,6 +2851,8 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_prox_opt_test.aln",
+        "tests/exp_prox_opt_edge_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -3786,6 +3790,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 % local
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
+        xrt_cmd_job(
+            "exp-prox-opt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prox_opt"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "exp-stats-trees-test",
             "",
