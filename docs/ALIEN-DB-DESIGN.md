@@ -283,6 +283,7 @@ Every durable database directory uses **immutable epoch-named files selected by 
 4. Write `MANIFEST.tmp` pointing to `(db_uuid, epoch=E+1, ckpt_lsn=C, ckpt_tx_id=T)`, `fdatasync` (Tier 2), atomically `sys-rename("MANIFEST.tmp", "MANIFEST")`, `fsync(dir)` (Tier 2).
 5. Resume writer appending to `wal.<E+1>.adbw` (starting at LSN `C + 1`).
 6. Only *after* Step 4 succeeds, garbage-collect `ckpt.<E>.adbc` and `wal.<E>.adbw`.
+7. A failed `sys-rename` (reported as `nil`, never as a raise) is resolved by reading `MANIFEST` back: epoch `E` with `MANIFEST.tmp` still present is a definite abort (the writer keeps appending to `wal.<E>.adbw`), epoch `E+1` means the rename landed and Step 4 continues with `fsync(dir)`, and anything else, like any failure after the rename, leaves the writer `FENCED` with every epoch file kept, so recovery uses whichever epoch `MANIFEST` durably names. A `FENCED` writer refuses checkpoints like every other write, and a torn-tail rollover that ends `FENCED` fails the open rather than returning the fenced handle.
 
 **Post-Torn-Tail Recovery Rollover Rule (CRITICAL for Tier 1)**:
 - Whenever recovery recovers cleanly at `last_valid_offset < file_size` (discarding an uncommitted torn EOF tail), the engine **MUST NOT append new frames after those torn bytes**. Before opening the writer:
