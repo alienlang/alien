@@ -1,0 +1,602 @@
+;;; Pure straight-sided P1/P2 scalar FEM and internal assembly shared with elasticity.
+
+(module exp.fem
+  (export FemBC Dirichlet Neumann Robin FemTimeField fem-zero fem-one
+          fem-solve-poisson fem-solve-elliptic fem-solve-heat
+          FemAssembly femassembly-matrix femassembly-rhs fem-assemble
+          FemConstraints femconstraints-mask femconstraints-value fem-constraints
+          fem-solve-assembled fem-layout-valid-p fem-edge-length fem-edge-x fem-edge-y fem-edge-shape)
+
+  (import result :as r)
+  (import exp.fem_mesh :as m)
+  (import exp.sparse :as sp)
+
+  (type FemTimeField (fn (f64 f64 f64) f64))
+  (type CellForm (fn (m/FemGeom) (r/Result f64-vec str)))
+  (type EdgeForm (fn (i64 f64 f64 f64 f64) (r/Result f64-vec str)))
+  (type ClampField (fn (i64 f64 f64 i64) (r/Option f64)))
+
+  ;; Tags select a prescribed trace, outward flux, or Robin coefficient and load.
+  (data FemBC
+    (Dirichlet (tag int) (value m/FemField))
+    (Neumann (tag int) (flux m/FemField))
+    (Robin (tag int) (alpha m/FemField) (load m/FemField)))
+
+  ;; Keeps the assembled unconstrained system and component coercivity markers together.
+  (struct FemAssembly (matrix sp/CsrMatrix) (rhs f64-vec) (anchors i32-vec))
+
+  ;; Separates the set of prescribed freedoms from their possibly zero values.
+  (struct FemConstraints (mask i32-vec) (value f64-vec))
+
+  ;; Homogeneous load, reaction or Dirichlet trace.
+  (def fem-zero ((_x f64) (_y f64)) -> f64 0.0)
+
+  ;; Unit isotropic diffusion.
+  (def fem-one ((_x f64) (_y f64)) -> f64 1.0)
+
+  ;; Narrows a previously validated integer limit to i64 without risking a runtime fixnum trap.
+  (def- lim-i64 ((n int)) -> i64
+    (if (fixnump n) (fx+ n 0) 0))
+
+  ;; All size products have bounded factors (width <= 6, dofs <= 2).
+  ;; Includes RHS, CSR row pointers, and the larger pre-compression COO buffers.
+  (def fem-layout-valid-p ((mesh m/FemMesh) (lim m/FemLimits) (dofs int)) -> bool
+    (if (not (and (m/fem-limits-valid-p lim) (fixnump dofs))) nil
+      (let ((d (fx+ dofs 0)))
+        (and (or (fx= d 1) (fx= d 2))
+             (fx<= (m/fem-node-count mesh) (lim-i64 (m/femlimits-nodes lim)))
+             (fx<= (m/fem-triangle-count mesh) (lim-i64 (m/femlimits-tris lim)))
+             (fx< (fx* d (m/fem-node-count mesh)) (sp/sparse-max-dim))
+             (fx<= (entry-count mesh d) (lim-i64 (m/femlimits-entries lim)))))))
+
+  ;; Covers both volume and boundary contributions before COO compression.
+  (def- entry-count ((mesh m/FemMesh) (dofs i64)) -> i64
+    (let ((w (fx* dofs (m/fem-width mesh))) (b (fx* dofs (fx+ 1 (m/femmesh-order mesh)))))
+      (fx+ (fx* (fx* w w) (m/fem-triangle-count mesh)) (fx* (fx* b b) (m/fem-boundary-count mesh)))))
+
+  ;; Maps a volume or edge coefficient to an interleaved global freedom.
+  (def- global-dof ((mesh m/FemMesh) (e i64) (side i64) (dofs i64) (i i64)) -> i64
+    (let* ((j (fx/ i dofs))
+           (slot (cond ((fx< side 0) j) ((fx= j 0) side) ((fx= j 1) (fxmod (fx+ side 1) 3)) (t (fx+ 3 side))))
+           (v (i32-vec-ref (m/femmesh-tris mesh) (fx+ (fx* e (m/fem-width mesh)) slot))))
+      (fx+ (fx* v dofs) (fxmod i dofs))))
+
+  ;; Computes edge length without squaring an unscaled large or tiny displacement.
+  (def fem-edge-length ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let* ((dx (absf (f64- bx ax))) (dy (absf (f64- by ay)))
+           (hi (if (f64> dx dy) dx dy)) (lo (if (f64> dx dy) dy dx)))
+      (cond
+        ((or (not (f64= dx dx)) (not (f64= dy dy))) (f64/ 0.0 0.0))
+        ((not (m/fem-finite-p hi))
+         (if (and (m/fem-finite-p ax) (m/fem-finite-p ay) (m/fem-finite-p bx) (m/fem-finite-p by))
+           (let* ((mx0 (if (f64> (absf ax) (absf bx)) (absf ax) (absf bx)))
+                  (my0 (if (f64> (absf ay) (absf by)) (absf ay) (absf by)))
+                  (sc (if (f64> mx0 my0) mx0 my0))
+                  (sx (absf (f64- (f64/ bx sc) (f64/ ax sc))))
+                  (sy (absf (f64- (f64/ by sc) (f64/ ay sc))))
+                  (sh (if (f64> sx sy) sx sy)) (sl (if (f64> sx sy) sy sx))
+                  (r (f64/ sl sh)))
+             (f64* sc (f64* sh (f64sqrt (f64+ 1.0 (f64* r r))))))
+           hi))
+        ((f64= hi 0.0) 0.0)
+        (t (let ((s (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* s s)))))))))
+
+  ;; Interpolates along an oriented edge at a Gauss point.
+  (def fem-edge-x ((a f64) (b f64) (s f64)) -> f64
+    (f64+ a (f64* s (f64- b a))))
+
+  ;; Uses the affine edge map in the second coordinate as well.
+  (def fem-edge-y ((a f64) (b f64) (s f64)) -> f64 (fem-edge-x a b s))
+
+  ;; Gives edge endpoints in the orientation of the incident cell.
+  (def- edge-xy ((mesh m/FemMesh) (e i64) (s i64)) -> (tuple f64 f64 f64 f64)
+    (let* ((a (global-dof mesh e s 1 0)) (b (global-dof mesh e s 1 1))
+           (x (m/femmesh-x mesh)) (y (m/femmesh-y mesh)))
+      (vec (f64-vec-ref x a) (f64-vec-ref y a) (f64-vec-ref x b) (f64-vec-ref y b))))
+
+  ;; Bounds-checks the local form contract, including all values before scatter.
+  (def- local-valid-p ((local f64-vec) (w i64)) -> bool
+    (and (fx= (f64-vec-len local) (fx+ (fx* w w) (fx+ w 1))) (m/fem-finite-vector-p local)))
+
+  ;; Computes each scatter index once per local basis, rather than once per pair.
+  (def- element-dofs ((tris i32-vec) (offset i64) (side i64) (dofs i64) (i i64) (out !i64-vec)) -> i64-vec
+    (if (fx= i (i64-vec-len out)) out
+      (let* ((j (fx/ i dofs))
+             (slot (cond ((fx< side 0) j) ((fx= j 0) side) ((fx= j 1) (fxmod (fx+ side 1) 3)) (t (fx+ 3 side))))
+             (node (i32-vec-ref tris (fx+ offset slot))))
+        (element-dofs tris offset side dofs (fx+ i 1) (i64-vec-set out i (fx+ (fx* node dofs) (fxmod i dofs)))))))
+
+  ;; Sets up per-element numbering and enters the linear COO scatter loop.
+  (def- scatter-local ((mesh m/FemMesh) (cell CellForm) (edge EdgeForm) (dofs i64) (scan i64) (on-edge bool)
+                       (e i64) (s i64) (w i64) (local f64-vec) (k i64)
+                       (rows !i64-vec) (cols !i64-vec) (data !f64-vec) (rhs !f64-vec) (marks !i32-vec))
+      -> (r/Result FemAssembly str)
+    (let ((ids (element-dofs (m/femmesh-tris mesh) (fx* e (m/fem-width mesh)) s dofs 0 (i64-vec-make w 0))))
+      (scatter mesh cell edge dofs scan on-edge ids w (fx* w w) local 0 0 k rows cols data rhs marks)))
+
+  ;; Streams a local dense block and its load into the linear COO contribution buffers.
+  ;; One trailing lane marks a component with a nonzero zero-order contribution.
+  (def- scatter ((mesh m/FemMesh) (cell CellForm) (edge EdgeForm) (dofs i64) (scan i64) (on-edge bool)
+                 (ids i64-vec) (w i64) (mat i64) (local f64-vec) (i i64) (j i64) (k i64)
+                 (rows !i64-vec) (cols !i64-vec) (data !f64-vec) (rhs !f64-vec) (marks !i32-vec))
+      -> (r/Result FemAssembly str)
+    (cond
+      ((fx= i w)
+       (let* ((node (fx/ (i64-vec-ref ids 0) dofs)) (comp (i32-vec-ref (m/femmesh-component mesh) node))
+              ((next !i32-vec) (if (f64= (f64-vec-ref local (fx+ mat w)) 0.0) marks (i32-vec-set marks comp 1))))
+         (assemble-next mesh cell edge dofs (fx+ scan 1) on-edge k rows cols data rhs next)))
+      (t
+       (let ((a (i64-vec-ref ids i)))
+         (if (fx= j w)
+           (scatter mesh cell edge dofs scan on-edge ids w mat local (fx+ i 1) 0 k rows cols data
+             (f64-vec-set rhs a (f64+ (f64-vec-ref rhs a) (f64-vec-ref local (fx+ mat i)))) marks)
+           (scatter mesh cell edge dofs scan on-edge ids w mat local i (fx+ j 1) (fx+ k 1)
+             (i64-vec-set rows k a) (i64-vec-set cols k (i64-vec-ref ids j))
+             (f64-vec-set data k (f64-vec-ref local (fx+ (fx* i w) j))) rhs marks))))))
+
+  ;; Validates accumulated loads before handing the consumed COO storage to sparse.
+  (def- finish-coo ((rows i64-vec) (cols i64-vec) (data f64-vec) (rhs f64-vec) (marks i32-vec)) -> (r/Result FemAssembly str)
+    (if (not (m/fem-finite-vector-p rhs)) (r/Err "fem: assembled load overflow")
+      (match (sp/csr-from-coo (f64-vec-len rhs) (f64-vec-len rhs) rows cols data)
+        ((r/Err why) (r/Err why))
+        ((r/Ok a) (r/Ok (make-femassembly a rhs marks))))))
+
+  ;; Dispatches to the volume or boundary form while retaining linear ownership of COO.
+  (def- assemble-next ((mesh m/FemMesh) (cell CellForm) (edge EdgeForm) (dofs i64) (scan i64) (on-edge bool) (k i64)
+                       (rows !i64-vec) (cols !i64-vec) (data !f64-vec) (rhs !f64-vec) (marks !i32-vec))
+      -> (r/Result FemAssembly str)
+    (cond
+      ((and on-edge (fx= scan (m/fem-boundary-count mesh))) (finish-coo rows cols data rhs marks))
+      (on-edge
+       (let* ((h (i32-vec-ref (m/femmesh-boundary mesh) scan)) (e (fx/ h 3)) (s (fxmod h 3))
+              (tag (i32-vec-ref (m/femmesh-tags mesh) scan)) (xy (edge-xy mesh e s))
+              (w (fx* dofs (fx+ 1 (m/femmesh-order mesh)))))
+         (match (funcall edge tag (at xy 0) (at xy 1) (at xy 2) (at xy 3))
+           ((r/Err why) (r/Err why))
+           ((r/Ok local)
+            (let ((block (if (fx= (f64-vec-len local) 0) (f64-vec-make (fx+ (fx* w w) (fx+ w 1)) 0.0) local)))
+              (if (local-valid-p block w)
+                (scatter-local mesh cell edge dofs scan t e s w block k rows cols data rhs marks)
+                (r/Err "fem: invalid edge form")))))))
+      ((fx= scan (m/fem-triangle-count mesh)) (assemble-next mesh cell edge dofs 0 t k rows cols data rhs marks))
+      (t
+       (let ((w (fx* dofs (m/fem-width mesh))))
+         (match (m/fem-geometry mesh scan)
+           ((r/None) (r/Err "fem: invalid element"))
+           ((r/Some g)
+            (match (funcall cell g)
+              ((r/Err why) (r/Err why))
+              ((r/Ok local)
+               (if (local-valid-p local w)
+                 (scatter-local mesh cell edge dofs scan nil scan -1 w local k rows cols data rhs marks)
+                 (r/Err "fem: invalid element form"))))))))))
+
+  ;; Internal shared assembler: local blocks are [row-major matrix, load, anchor flag].
+  ;; An empty edge block means no contribution. The matrix retains a diagonal per DOF.
+  (def fem-assemble ((mesh m/FemMesh) (lim m/FemLimits) (dofs int) (cell CellForm) (edge EdgeForm)) -> (r/Result FemAssembly str)
+    (if (not (and (fixnump dofs) (fem-layout-valid-p mesh lim dofs))) (r/Err "fem: assembly exceeds limits")
+      (let* ((d (fx+ dofs 0)) (n (entry-count mesh d)))
+        (assemble-next mesh cell edge d 0 nil 0 (i64-vec-make n 0) (i64-vec-make n 0) (f64-vec-make n 0.0)
+          (f64-vec-make (fx* d (m/fem-node-count mesh)) 0.0) (i32-vec-make (m/fem-triangle-count mesh) 0)))))
+
+  ;; Used for corner-consistency checks and to normalize small roundoff differences.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Compares traces on adjacent boundary tags without accepting non-finite data.
+  (def- same-trace-p ((a f64) (b f64)) -> bool
+    (let* ((aa (absf a)) (bb (absf b)) (max0 (if (f64> aa bb) aa bb)) (scale (if (f64> max0 1.0) max0 1.0)))
+      (not (f64> (absf (f64- a b)) (f64* 1.0e-13 scale)))))
+
+  ;; Visits each boundary node and component; repeated corner constraints must agree.
+  (def- clamp-loop ((mesh m/FemMesh) (dofs i64) (f ClampField) (k i64) (i i64) (w i64)
+                    (mask !i32-vec) (val !f64-vec)) -> (r/Result FemConstraints str)
+    (cond
+      ((fx= k (m/fem-boundary-count mesh)) (r/Ok (make-femconstraints mask val)))
+      ((fx= i w) (clamp-loop mesh dofs f (fx+ k 1) 0 w mask val))
+      (t
+       (let* ((s (i32-vec-ref (m/femmesh-boundary mesh) k)) (a (global-dof mesh (fx/ s 3) (fxmod s 3) dofs i))
+              (n (fx/ a dofs)) (tag (i32-vec-ref (m/femmesh-tags mesh) k))
+              (x (f64-vec-ref (m/femmesh-x mesh) n)) (y (f64-vec-ref (m/femmesh-y mesh) n)))
+         (match (funcall f tag x y (fxmod a dofs))
+           ((r/None) (clamp-loop mesh dofs f k (fx+ i 1) w mask val))
+           ((r/Some p)
+            (cond
+              ((not (m/fem-finite-p p)) (r/Err "fem: non-finite Dirichlet value"))
+              ((fx= (i32-vec-ref mask a) 0)
+               (clamp-loop mesh dofs f k (fx+ i 1) w (i32-vec-set mask a 1) (f64-vec-set val a p)))
+              ((same-trace-p p (f64-vec-ref val a)) (clamp-loop mesh dofs f k (fx+ i 1) w mask val))
+              (t (r/Err "fem: conflicting corner Dirichlet values")))))))))
+
+  ;; Internal shared boundary constraint builder with the same preflight as assembly.
+  (def fem-constraints ((mesh m/FemMesh) (lim m/FemLimits) (dofs int) (f ClampField)) -> (r/Result FemConstraints str)
+    (if (not (and (fixnump dofs) (fem-layout-valid-p mesh lim dofs))) (r/Err "fem: constraint layout exceeds limits")
+      (let* ((d (fx+ dofs 0)) (n (fx* d (m/fem-node-count mesh))))
+        (clamp-loop mesh d f 0 0 (fx* d (fx+ 1 (m/femmesh-order mesh))) (i32-vec-make n 0) (f64-vec-make n 0.0)))))
+
+  ;; Counts retained positions so the final CSR drops stored zeros without growing
+  ;; past the checked COO cap. Keep every diagonal, even for an indefinite form.
+  (def- count-eliminated ((p i32-vec) (cols i32-vec) (vals f64-vec) (mask i32-vec)
+                         (n i64) (i i64) (k i64) (w i64)) -> i64
+    (cond
+      ((fx= i n) w)
+      ((fx= k (i32-vec-ref p (fx+ i 1))) (count-eliminated p cols vals mask n (fx+ i 1) k w))
+      (t
+       (let* ((j (i32-vec-ref cols k)) (d (f64-vec-ref vals k))
+              (keep (or (fx= i j) (and (not (f64= d 0.0)) (fx= (i32-vec-ref mask i) 0) (fx= (i32-vec-ref mask j) 0)))))
+         (count-eliminated p cols vals mask n i (fx+ k 1) (if keep (fx+ w 1) w))))))
+
+  ;; Fetches packed lanes once; the prepass sizes an exactly compact CSR matrix.
+  (def- eliminate ((a sp/CsrMatrix) (bc FemConstraints)) -> (r/Result (pair sp/CsrMatrix f64-vec) str)
+    (let* ((n (sp/csrmatrix-nrows a)) (p (sp/csrmatrix-indptr a)) (cols (sp/csrmatrix-indices a))
+           (vals (sp/csrmatrix-data a)) (mask (femconstraints-mask bc)) (v (femconstraints-value bc))
+           (nz (count-eliminated p cols vals mask n 0 0 0)))
+      (eliminate-loop p cols vals mask v n 0 0 0 0.0 nil
+        (i32-vec-make (fx+ n 1) 0) (i32-vec-make nz 0) (f64-vec-make nz 0.0) (f64-vec-make n 0.0))))
+
+  ;; Removes the row and column of each constrained freedom, inserts a unit
+  ;; diagonal, and moves the dropped column contributions into the load lift.
+  (def- eliminate-loop ((p i32-vec) (cols i32-vec) (vals f64-vec) (mask i32-vec) (v f64-vec)
+                        (n i64) (i i64) (k i64) (w i64) (lift f64) (diag bool)
+                        (ptr !i32-vec) (idx !i32-vec) (data !f64-vec) (out !f64-vec))
+      -> (r/Result (pair sp/CsrMatrix f64-vec) str)
+    (cond
+      ((fx= i n) (r/Ok (cons (sp/make-csrmatrix n n ptr idx data) out)))
+      ((fx= k (i32-vec-ref p (fx+ i 1)))
+       (if (not (and diag (m/fem-finite-p lift))) (r/Err "fem: missing diagonal or non-finite Dirichlet lift")
+         (eliminate-loop p cols vals mask v n (fx+ i 1) k w 0.0 nil (i32-vec-set ptr (fx+ i 1) w) idx data
+           (f64-vec-set out i (if (fx= (i32-vec-ref mask i) 0) (f64- 0.0 lift) (f64-vec-ref v i))))))
+      (t
+       (let* ((j (i32-vec-ref cols k)) (d (f64-vec-ref vals k))
+              (fi (fx= (i32-vec-ref mask i) 0)) (fj (fx= (i32-vec-ref mask j) 0)) (same (fx= i j)))
+         (cond
+           ((or same (and fi fj (not (f64= d 0.0))))
+            (eliminate-loop p cols vals mask v n i (fx+ k 1) (fx+ w 1) lift (or diag same)
+              ptr (i32-vec-set idx w j) (f64-vec-set data w (if fi d 1.0)) out))
+           (t
+            (eliminate-loop p cols vals mask v n i (fx+ k 1) w
+              (if (and fi (not fj)) (f64+ lift (f64* d (f64-vec-ref v j))) lift) diag ptr idx data out)))))))
+
+  ;; Applies the precomputed lift and sets prescribed entries independently of volume load.
+  (def- lifted-rhs ((b f64-vec) (lift f64-vec) (bc FemConstraints) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len b)) out
+      (let ((v (f64-vec-ref lift i)))
+        (lifted-rhs b lift bc (fx+ i 1)
+          (f64-vec-set out i (if (fx= (i32-vec-ref (femconstraints-mask bc) i) 0) (f64+ (f64-vec-ref b i) v) v))))))
+
+  ;; Converts nonconvergence and numeric breakdown into Err instead of a partial solution.
+  (def- checked-solve ((a sp/CsrMatrix) (b f64-vec) (x0 f64-vec) (solver sym) (opts sp/SolveOpts)) -> (r/Result sp/SolveResult str)
+    (let ((solution (if (eq solver 'pcg) (sp/sparse-pcg a b x0 'jacobi opts) (sp/sparse-bicgstab a b x0 'none opts))))
+      (match solution
+        ((r/Err why) (r/Err why))
+        ((r/Ok x)
+         (if (fx= (sp/solveresult-status x) 0) (r/Ok x)
+           (r/Err (cat "fem: " (sp/solve-status-name (sp/solveresult-status x)))))))))
+
+  ;; Internal checked entry point for assembly/clamps on identical meshes and layouts.
+  (def fem-solve-assembled ((a FemAssembly) (bc FemConstraints) (solver sym) (opts sp/SolveOpts)) -> (r/Result sp/SolveResult str)
+    (let* ((mat (femassembly-matrix a)) (b (femassembly-rhs a)) (n (f64-vec-len b)))
+      (cond
+        ((not (or (eq solver 'pcg) (eq solver 'bicgstab))) (r/Err "fem: unknown solver"))
+        ((not (fx= (i32-vec-len (femconstraints-mask bc)) n)) (r/Err "fem: constraint size differs from assembly"))
+        (t
+         (match (eliminate mat bc)
+           ((r/Err why) (r/Err why))
+           ((r/Ok p) (checked-solve (car p) (lifted-rhs b (cdr p) bc 0 (f64-vec-make n 0.0))
+                       (f64-vec-make 0 0.0) solver opts)))))))
+
+  ;; Reads a boundary variant's dispatch key without sampling any callbacks.
+  (def- bc-tag ((b FemBC)) -> int
+    (match b ((Dirichlet tag _v) tag) ((Neumann tag _v) tag) ((Robin tag _a _v) tag)))
+
+  ;; Rejects ambiguous conditions and caps tag-table growth before insertion.
+  (def- bc-table ((bcs (list FemBC)) (table (!map i64 FemBC)) (n i64) (cap i64)) -> (r/Result (map i64 FemBC) str)
+    (if (null bcs) (r/Ok table)
+      (let* ((b (car bcs)) (raw (bc-tag b)))
+        (if (not (fixnump raw)) (r/Err "fem: invalid, duplicate or excess boundary tag")
+          (let ((tag (fx+ raw 0)))
+            (if (or (fx< tag 0) (fx> tag 2147483647) (fx= n cap) (has table tag))
+              (r/Err "fem: invalid, duplicate or excess boundary tag")
+              (bc-table (cdr bcs) (put table tag b) (fx+ n 1) cap)))))))
+
+  ;; Looks up a trace only for tags carrying Dirichlet data.
+  (def- scalar-clamp ((table (map i64 FemBC)) (tag i64) (x f64) (y f64)) -> (r/Option f64)
+    (match (get-or table tag (Neumann 0 fem-zero))
+      ((Dirichlet _t f) (r/Some (funcall f x y)))
+      (_ (r/None))))
+
+  ;; Performs one symmetric local scalar quadrature update. Ordering the basis indices
+  ;; identically on both sides gives bit-identical off-diagonal entries after summation.
+  (def- scalar-point ((w i64) (basis (tuple f64-vec f64-vec f64-vec)) (k f64) (c f64) (f f64) (weight f64)
+                     (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= i w) (if (f64= c 0.0) out (f64-vec-set out (fx+ (fx* w w) w) 1.0)))
+      ((fx= j w)
+       (let* ((pos (fx+ (fx* w w) i)) (v (f64* weight (f64* f (f64-vec-ref (at basis 0) i)))))
+         (scalar-point w basis k c f weight (fx+ i 1) 0 (f64-vec-set out pos (f64+ (f64-vec-ref out pos) v)))))
+      (t
+       (let* ((p (if (fx< i j) i j)) (q (if (fx< i j) j i))
+              (dx (at basis 1)) (dy (at basis 2)) (v (at basis 0))
+              (kr (if (f64= k 0.0) 0.0 (f64* k (f64+ (f64* (f64-vec-ref dx p) (f64-vec-ref dx q))
+                                                       (f64* (f64-vec-ref dy p) (f64-vec-ref dy q))))))
+              (cr (f64* c (f64* (f64-vec-ref v p) (f64-vec-ref v q)))) (pos (fx+ (fx* w i) j)))
+         (scalar-point w basis k c f weight i (fx+ j 1)
+           (f64-vec-set out pos (f64+ (f64-vec-ref out pos) (f64* weight (f64+ kr cr)))))))))
+
+  ;; Integrates k grad(phi_i).grad(phi_j) + c phi_i phi_j and f phi_i.
+  ;; Mode mass uses the same integrator without sampling diffusion/reaction.
+  (def- scalar-points ((g m/FemGeom) (w i64) (k m/FemField) (c m/FemField) (f m/FemField) (mode sym) (spd bool)
+                      (q (vec (tuple f64 f64 f64))) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len q)) (r/Ok out)
+      (let* ((p (at q i)) (u (at p 0)) (v (at p 1)) (x (m/fem-point-x g u v)) (y (m/fem-point-y g u v))
+             (kv (if (eq mode 'mass) 0.0 (funcall k x y))) (cv (if (eq mode 'mass) 1.0 (funcall c x y)))
+             (fv (funcall f x y)))
+        (if (not (and (m/fem-finite-p kv) (or (eq mode 'mass) (f64> kv 0.0)) (m/fem-finite-p cv)
+                      (or (not spd) (not (f64< cv 0.0))) (m/fem-finite-p fv)))
+          (r/Err "fem: invalid diffusion, reaction or source sample")
+          (scalar-points g w k c f mode spd q (fx+ i 1)
+            (scalar-point w (m/fem-shape g (if (fx= w 3) 1 2) u v) kv cv fv (f64* (m/femgeom-det g) (at p 2)) 0 0 out))))))
+
+  ;; Updates only P1 load entries when the stiffness or reaction term needs no pointwise update.
+  (def- p1-load ((basis f64-vec) (f f64) (weight f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i 3) out
+      (let* ((p (fx+ 9 i)) (v (f64* weight (f64* f (f64-vec-ref basis i)))))
+        (p1-load basis f weight (fx+ i 1) (f64-vec-set out p (f64+ (f64-vec-ref out p) v))))))
+
+  ;; Constant P1 gradients factor out of the quadrature sum even for variable diffusion.
+  ;; Only nonzero reaction needs a pointwise dense matrix update.
+  (def- p1-points ((g m/FemGeom) (k m/FemField) (c m/FemField) (f m/FemField) (spd bool)
+                  (q (vec (tuple f64 f64 f64))) (i i64) (kw f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len q))
+      (r/Ok (scalar-point 3 (vec (m/femgeom-dx g) (m/femgeom-dx g) (m/femgeom-dy g)) kw 0.0 0.0 1.0 0 0 out))
+      (let* ((p (at q i)) (u (at p 0)) (v (at p 1)) (x (m/fem-point-x g u v)) (y (m/fem-point-y g u v))
+             (kv (funcall k x y)) (cv (funcall c x y)) (fv (funcall f x y)) (weight (f64* (m/femgeom-det g) (at p 2))))
+        (if (not (and (m/fem-finite-p kv) (f64> kv 0.0) (m/fem-finite-p cv) (or (not spd) (not (f64< cv 0.0)))
+                      (m/fem-finite-p fv)))
+          (r/Err "fem: invalid diffusion, reaction or source sample")
+          (let* ((next-k (f64+ kw (f64* weight kv)))
+                 ((next !f64-vec)
+                  (cond
+                    ((not (f64= cv 0.0)) (scalar-point 3 (m/fem-shape g 1 u v) 0.0 cv fv weight 0 0 out))
+                    ((not (f64= fv 0.0)) (p1-load (at (m/fem-shape g 1 u v) 0) fv weight 0 out))
+                    (t out))))
+            (p1-points g k c f spd q (fx+ i 1) next-k next))))))
+
+  ;; Returns the P1 (w=2) or P2 (w=3) edge traces in endpoint/endpoint/midpoint order, or empty otherwise.
+  (def fem-edge-shape ((w int) (s f64)) -> f64-vec
+    (if (not (fixnump w)) (f64-vec-make 0 0.0)
+      (let ((n (fx+ w 0)) (a (f64- 1.0 s)))
+        (cond
+          ((fx= n 2) (f64-vec-from-list (list a s)))
+          ((fx= n 3)
+           (f64-vec-from-list (list (f64* a (f64- (f64* 2.0 a) 1.0))
+             (f64* s (f64- (f64* 2.0 s) 1.0)) (f64* 4.0 (f64* a s)))))
+          (t (f64-vec-make 0 0.0))))))
+
+  ;; Adds the natural load and optional Robin edge stiffness using three Gauss points.
+  (def- scalar-edge-points ((w i64) (xy (tuple f64 f64 f64 f64)) (length f64) (alpha m/FemField) (load m/FemField)
+                           (spd bool) (q (vec (pair f64 f64))) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len q)) (r/Ok out)
+      (let* ((p (at q i)) (s (car p)) (x (fem-edge-x (at xy 0) (at xy 2) s)) (y (fem-edge-y (at xy 1) (at xy 3) s))
+             (c (funcall alpha x y)) (f (funcall load x y)) (phi (fem-edge-shape w s)))
+        (if (not (and (m/fem-finite-p c) (m/fem-finite-p f) (or (not spd) (not (f64< c 0.0)))))
+          (r/Err "fem: invalid Robin coefficient or boundary load")
+          (scalar-edge-points w xy length alpha load spd q (fx+ i 1)
+            (scalar-point w (vec phi phi phi) 0.0 c f (f64* length (cdr p)) 0 0 out))))))
+
+  ;; Skips integration on essential or homogeneous-natural edges.
+  (def- scalar-edge ((bc FemBC) (w i64) (xy (tuple f64 f64 f64 f64)) (spd bool) (q (vec (pair f64 f64)))) -> (r/Result f64-vec str)
+    (let ((length (fem-edge-length (at xy 0) (at xy 1) (at xy 2) (at xy 3))))
+      (match bc
+        ((Dirichlet _t _v) (r/Ok (f64-vec-make 0 0.0)))
+        ((Neumann _t f) (scalar-edge-points w xy length fem-zero f spd q 0 (f64-vec-make (fx+ (fx* w w) (fx+ w 1)) 0.0)))
+        ((Robin _t a f) (scalar-edge-points w xy length a f spd q 0 (f64-vec-make (fx+ (fx* w w) (fx+ w 1)) 0.0))))))
+
+  ;; Assembles a scalar form with the same deterministic COO ordering at every optimization level.
+  (def- scalar-assembly ((mesh m/FemMesh) (lim m/FemLimits) (k m/FemField) (c m/FemField) (f m/FemField)
+                         (table (map i64 FemBC)) (spd bool)) -> (r/Result FemAssembly str)
+    (let ((w (m/fem-width mesh)) (ew (fx+ 1 (m/femmesh-order mesh))) (q (m/fem-quadrature)) (qe (m/fem-edge-quadrature)))
+      (fem-assemble mesh lim 1
+        (lambda ((g m/FemGeom)) -> (r/Result f64-vec str)
+          (if (fx= w 3) (p1-points g k c f spd q 0 0.0 (f64-vec-make 13 0.0))
+            (scalar-points g w k c f 'stiffness spd q 0 (f64-vec-make (fx+ (fx* w w) (fx+ w 1)) 0.0))))
+        (lambda ((tag i64) (ax f64) (ay f64) (bx f64) (by f64)) -> (r/Result f64-vec str)
+          (if (has table tag) (scalar-edge (get-or table tag (Neumann 0 fem-zero)) ew (vec ax ay bx by) spd qe)
+            (r/Ok (f64-vec-make 0 0.0)))))))
+
+  ;; Marks every component possessing an essential scalar degree of freedom.
+  (def- dirichlet-marks ((comp i32-vec) (mask i32-vec) (i i64) (out !i32-vec)) -> i32-vec
+    (cond ((fx= i (i32-vec-len comp)) out)
+      ((fx= (i32-vec-ref mask i) 0) (dirichlet-marks comp mask (fx+ i 1) out))
+      (t (dirichlet-marks comp mask (fx+ i 1) (i32-vec-set out (i32-vec-ref comp i) 1)))))
+
+  ;; Rejects constant null modes before a zero RHS can falsely count as convergence.
+  (def- anchored-p ((comp i32-vec) (essential i32-vec) (mass i32-vec) (i i64)) -> bool
+    (if (fx= i (i32-vec-len comp)) t
+      (let ((k (i32-vec-ref comp i)))
+        (and (or (fx= (i32-vec-ref essential k) 1) (fx= (i32-vec-ref mass k) 1))
+             (anchored-p comp essential mass (fx+ i 1))))))
+
+  ;; Solves -div(k grad u)+c u=f. PCG requires positive k and nonnegative c and alpha;
+  ;; select BiCGSTAB for Helmholtz or other sign-indefinite zero-order terms.
+  (def fem-solve-elliptic ((mesh m/FemMesh) (lim m/FemLimits) (k m/FemField) (c m/FemField) (f m/FemField)
+                          (bcs (list FemBC)) (solver sym) (opts sp/SolveOpts)) -> (r/Result sp/SolveResult str)
+    (cond
+      ((not (fem-layout-valid-p mesh lim 1)) (r/Err "fem: assembly exceeds limits"))
+      ((not (or (eq solver 'pcg) (eq solver 'bicgstab))) (r/Err "fem: unknown solver"))
+      (t
+       (match (bc-table bcs (map) (fx+ 0 0) (lim-i64 (m/femlimits-nodes lim)))
+         ((r/Err why) (r/Err why))
+         ((r/Ok table)
+          (match (fem-constraints mesh lim 1 (lambda ((tag i64) (x f64) (y f64) (_i i64)) -> (r/Option f64)
+                                                 (scalar-clamp table tag x y)))
+            ((r/Err why) (r/Err why))
+            ((r/Ok bc)
+             (match (scalar-assembly mesh lim k c f table (eq solver 'pcg))
+               ((r/Err why) (r/Err why))
+               ((r/Ok a)
+                (let* ((comp (m/femmesh-component mesh))
+                       (ess (dirichlet-marks comp (femconstraints-mask bc) 0 (i32-vec-make (m/fem-triangle-count mesh) 0))))
+                  (if (anchored-p comp ess (femassembly-anchors a) 0) (fem-solve-assembled a bc solver opts)
+                    (r/Err "fem: unconstrained scalar component"))))))))))))
+
+  ;; Poisson convenience wrapper with unit diffusion and zero reaction.
+  (def fem-solve-poisson ((mesh m/FemMesh) (lim m/FemLimits) (f m/FemField) (bcs (list FemBC)) (opts sp/SolveOpts))
+      -> (r/Result sp/SolveResult str)
+    (if (null bcs) (r/Err "fem: Poisson requires a Dirichlet or Robin anchor")
+      (fem-solve-elliptic mesh lim fem-one fem-zero f bcs 'pcg opts)))
+
+  ;; Sums the positive consistent diagonal used by the HRZ lumping rule.
+  (def- diagonal-sum ((a f64-vec) (w i64) (i i64) (sum f64)) -> f64
+    (if (fx= i w) sum (diagonal-sum a w (fx+ i 1) (f64+ sum (f64-vec-ref a (fx* i (fx+ w 1)))))))
+
+  ;; Scales the consistent diagonal to the exact element area. Unlike P2 row-sum
+  ;; lumping, this gives strictly positive mass at both vertices and edges.
+  (def- lump-local ((a f64-vec) (w i64) (scale f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i w) out
+      (let ((j (fx* i (fx+ w 1))))
+        (lump-local a w scale (fx+ i 1) (f64-vec-set out j (f64* scale (f64-vec-ref a j)))))))
+
+  ;; P1 mass is exact in closed form; the diagonal-scaled variant has area/3 per node.
+  (def- p1-mass ((det f64) (lumped bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 9) out
+      (let ((v (cond
+                 ((fx= (fxmod i 4) 0) (f64/ det (if lumped 6.0 12.0)))
+                 (lumped 0.0)
+                 (t (f64/ det 24.0)))))
+        (p1-mass det lumped (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Chooses exact P1 mass or degree-five integration for P2 mass.
+  (def- mass-local ((g m/FemGeom) (w i64) (lumped bool) (q (vec (tuple f64 f64 f64)))) -> (r/Result f64-vec str)
+    (if (fx= w 3) (r/Ok (p1-mass (m/femgeom-det g) lumped 0 (f64-vec-make 13 0.0)))
+      (let ((n (fx+ (fx* w w) (fx+ w 1))))
+        (match (scalar-points g w fem-zero fem-one fem-zero 'mass t q 0 (f64-vec-make n 0.0))
+          ((r/Err why) (r/Err why))
+          ((r/Ok a)
+           (if lumped (r/Ok (lump-local a w (f64/ (f64* 0.5 (m/femgeom-det g)) (diagonal-sum a w 0 0.0)) 0
+                               (f64-vec-make n 0.0)))
+             (r/Ok a)))))))
+
+  ;; Assembles mass, using exact polynomial integration and optional positive lumping.
+  (def- mass-matrix ((mesh m/FemMesh) (lim m/FemLimits) (lumped bool)) -> (r/Result FemAssembly str)
+    (let ((w (m/fem-width mesh)) (q (m/fem-quadrature)))
+      (fem-assemble mesh lim 1
+        (lambda ((g m/FemGeom)) -> (r/Result f64-vec str) (mass-local g w lumped q))
+        (lambda ((_tag i64) (_ax f64) (_ay f64) (_bx f64) (_by f64)) -> (r/Result f64-vec str)
+          (r/Ok (f64-vec-make 0 0.0))))))
+
+  ;; Accumulates one volume heat source point directly into the step's global load.
+  (def- heat-load-point ((mesh m/FemMesh) (e i64) (v f64-vec) (weight f64) (i i64) (b !f64-vec)) -> !f64-vec
+    (if (fx= i (f64-vec-len v)) b
+      (let* ((a (global-dof mesh e -1 1 i)) (s (f64+ (f64-vec-ref b a) (f64* weight (f64-vec-ref v i)))))
+        (heat-load-point mesh e v weight (fx+ i 1) (f64-vec-set b a s)))))
+
+  ;; Holds time-invariant data for a run and shares it across time steps.
+  (struct HeatRun (mesh m/FemMesh) (left sp/CsrMatrix) (right sp/CsrMatrix) (lift f64-vec) (boundary f64-vec)
+    (clamp FemConstraints) (source (r/Option FemTimeField)) (dt f64) (theta f64) (steps i64) (opts sp/SolveOpts)
+    (quad (vec (tuple f64 f64 f64))))
+
+  ;; Integrates the theta-weighted source at both ends of the step (only new for BE).
+  (def- heat-load-points ((h HeatRun) (f FemTimeField) (g m/FemGeom) (e i64) (i i64) (t0 f64) (t1 f64) (b !f64-vec))
+      -> (r/Result f64-vec str)
+    (let ((mesh (heatrun-mesh h)) (q (heatrun-quad h)))
+      (if (fx= i (len q)) (heat-load-cells h f (fx+ e 1) t0 t1 b)
+        (let* ((p (at q i)) (u (at p 0)) (v (at p 1)) (x (m/fem-point-x g u v)) (y (m/fem-point-y g u v))
+               (theta (heatrun-theta h))
+               (now (funcall f x y t1)) (old (if (f64= theta 1.0) 0.0 (funcall f x y t0)))
+               (val (f64+ (f64* theta now) (f64* (f64- 1.0 theta) old)))
+               (w (f64* (f64* (heatrun-dt h) (m/femgeom-det g)) (at p 2))))
+          (if (not (and (m/fem-finite-p val) (m/fem-finite-p w))) (r/Err "fem: non-finite transient source or weight")
+            (heat-load-points h f g e (fx+ i 1) t0 t1
+              (heat-load-point mesh e (at (m/fem-shape g (m/femmesh-order mesh) u v) 0) (f64* w val) 0 b)))))))
+
+  ;; Visits cells for a single step without rebuilding either sparse matrix.
+  (def- heat-load-cells ((h HeatRun) (f FemTimeField) (e i64) (t0 f64) (t1 f64) (b !f64-vec)) -> (r/Result f64-vec str)
+    (let ((mesh (heatrun-mesh h)))
+      (if (fx= e (m/fem-triangle-count mesh)) (r/Ok b)
+        (match (m/fem-geometry mesh e)
+          ((r/None) (r/Err "fem: invalid heat element"))
+          ((r/Some g) (heat-load-points h f g e 0 t0 t1 b))))))
+
+  ;; Solves the same constrained left matrix at each step, warm-started from u^n.
+  (def- heat-step ((h HeatRun) (i i64) (u f64-vec)) -> (r/Result sp/SolveResult str)
+    (let* ((dt (heatrun-dt h)) (t0 (f64* dt (f64 i))) (t1 (f64* dt (f64 (fx+ i 1)))))
+      (match (sp/csr-spmv (heatrun-right h) u)
+        ((r/Err why) (r/Err why))
+        ((r/Ok bu)
+         (let (((b !f64-vec) (f64-vec-axpy dt (heatrun-boundary h) bu)))
+           (match (heatrun-source h)
+             ((r/None) (heat-solve-step h i u (r/Ok b)))
+             ((r/Some f) (heat-solve-step h i u (heat-load-cells h f 0 t0 t1 b)))))))))
+
+  ;; Applies the essential trace and checks the sparse solve before advancing time.
+  (def- heat-solve-step ((h HeatRun) (i i64) (u f64-vec) (load (r/Result f64-vec str))) -> (r/Result sp/SolveResult str)
+    (match load
+      ((r/Err why) (r/Err why))
+      ((r/Ok b)
+       (match (checked-solve (heatrun-left h)
+                (lifted-rhs b (heatrun-lift h) (heatrun-clamp h) 0 (f64-vec-make (len u) 0.0)) u 'pcg (heatrun-opts h))
+         ((r/Err why) (r/Err why))
+         ((r/Ok result)
+          (if (fx= (fx+ i 1) (heatrun-steps h)) (r/Ok result)
+            (heat-step h (fx+ i 1) (sp/solveresult-x result))))))))
+
+  ;; Imposes the fixed trace on the initial field before the first matrix product.
+  (def- initial-trace ((u f64-vec) (bc FemConstraints) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len u)) out
+      (initial-trace u bc (fx+ i 1)
+        (f64-vec-set out i (if (fx= (i32-vec-ref (femconstraints-mask bc) i) 0) (f64-vec-ref u i)
+                             (f64-vec-ref (femconstraints-value bc) i))))))
+
+  ;; Forms M+theta*dt*K, M-(1-theta)*dt*K and the essential load lift once.
+  (def- heat-matrices ((mesh m/FemMesh) (mass sp/CsrMatrix) (k FemAssembly) (bc FemConstraints) (source (r/Option FemTimeField))
+                      (u f64-vec) (dt f64) (theta f64) (steps i64) (opts sp/SolveOpts)) -> (r/Result sp/SolveResult str)
+    (let ((stiff (femassembly-matrix k)) (n (len u)))
+      (match (sp/csr-axpby 1.0 mass (f64* theta dt) stiff)
+        ((r/Err why) (r/Err why))
+        ((r/Ok a)
+         (match (sp/csr-axpby 1.0 mass (f64* (f64- theta 1.0) dt) stiff)
+           ((r/Err why) (r/Err why))
+           ((r/Ok b)
+            (match (eliminate a bc)
+              ((r/Err why) (r/Err why))
+              ((r/Ok p)
+               (heat-step (make-heatrun mesh (car p) b (cdr p) (femassembly-rhs k) bc source dt theta steps opts (m/fem-quadrature))
+                 0 (initial-trace u bc 0 (f64-vec-make n 0.0)))))))))))
+
+  ;; Builds fixed boundary data and both spatial forms after time/layout preflight.
+  (def- heat-setup ((mesh m/FemMesh) (lim m/FemLimits) (k m/FemField) (c m/FemField) (table (map i64 FemBC))
+                   (source (r/Option FemTimeField)) (u f64-vec) (dt f64) (theta f64) (steps i64) (lumped bool) (opts sp/SolveOpts))
+      -> (r/Result sp/SolveResult str)
+    (match (fem-constraints mesh lim 1 (lambda ((tag i64) (x f64) (y f64) (_i i64)) -> (r/Option f64)
+                                           (scalar-clamp table tag x y)))
+      ((r/Err why) (r/Err why))
+      ((r/Ok bc)
+       (match (scalar-assembly mesh lim k c fem-zero table t)
+         ((r/Err why) (r/Err why))
+         ((r/Ok stiff)
+          (match (mass-matrix mesh lim lumped)
+            ((r/Err why) (r/Err why))
+            ((r/Ok mass) (heat-matrices mesh (femassembly-matrix mass) stiff bc source u dt theta steps opts))))))))
+
+  ;; Advances u_t-div(k grad u)+c u=f via 'cn or 'be, with fixed spatial BCs,
+  ;; 'consistent or 'lumped mass, and a time-dependent volume source. Returns the last solve.
+  (def fem-solve-heat ((mesh m/FemMesh) (lim m/FemLimits) (k m/FemField) (c m/FemField) (bcs (list FemBC))
+                     (source (r/Option FemTimeField)) (initial f64-vec) (dt f64) (steps int) (scheme sym) (mass sym) (opts sp/SolveOpts))
+      -> (r/Result sp/SolveResult str)
+    (cond
+      ((not (fem-layout-valid-p mesh lim 1)) (r/Err "fem: assembly exceeds limits"))
+      ((or (not (fixnump steps)) (not (f64> dt 0.0))) (r/Err "fem: invalid time interval or step count"))
+      (t
+       (let ((nsteps (fx+ steps 0)))
+         (cond
+           ((not (and (fx> nsteps 0) (fx<= nsteps 1000000) (m/fem-finite-p (f64* dt (f64 nsteps)))))
+            (r/Err "fem: invalid time interval or step count"))
+           ((not (and (or (eq scheme 'cn) (eq scheme 'be)) (or (eq mass 'consistent) (eq mass 'lumped))))
+            (r/Err "fem: unknown time scheme or mass mode"))
+           ((not (and (fx= (len initial) (m/fem-node-count mesh)) (m/fem-finite-vector-p initial)))
+            (r/Err "fem: invalid initial coefficients"))
+           (t
+            (match (bc-table bcs (map) 0 (lim-i64 (m/femlimits-nodes lim)))
+              ((r/Err why) (r/Err why))
+              ((r/Ok table)
+               (heat-setup mesh lim k c table source initial dt (if (eq scheme 'cn) 0.5 1.0) nsteps (eq mass 'lumped) opts))))))))))
