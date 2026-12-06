@@ -342,7 +342,10 @@ static void rt_mtl_cpu_rmsnorm(const float *x, const float *w, float *y, uint32_
     for (uint64_t r = 0; r < rows; ++r) {
         double ss = 0.0;
         for (uint64_t j = 0; j < D; ++j) ss += (double)x[r * D + j] * (double)x[r * D + j];
-        double inv = 1.0 / sqrt(ss / (double)D + (double)eps);
+        /* An all-zero row with eps == 0 has den == 0: take the Metal kernel's rsqrt(0) = +Inf (so every
+         * output is 0 * Inf = NaN, as on the GPU) instead of dividing by zero, which traps under UBSan. */
+        double den = sqrt(ss / (double)D + (double)eps);
+        double inv = den == 0.0 ? INFINITY : 1.0 / den;
         for (uint64_t j = 0; j < D; ++j) {
             float v = (float)((double)x[r * D + j] * inv);
             y[r * D + j] = w ? v * w[j] : v;
