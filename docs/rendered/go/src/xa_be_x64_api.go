@@ -1941,10 +1941,11 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 		jtblBlkM,
 		td,
 	}
-	st0 := []any{nil, nil, cmod2}
+	st0 := []any{nil, nil, xaDwsX64Reset(cmod2)}
 	st1 := xaBeX64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0)
 	st2 := xaBeX64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1)
 	st3 := xaBeX64LowerBlksLoop(alHead(layout), airLFn, ctx, st2)
+	dbgM := xaDwsX64Map(st3)
 	coldIr := reverse(nth(1, st3))
 	irRaw := xaRevPrepend(nth(0, st3), coldIr)
 	coldFirst := func() any { if (coldIr == nil) { return nil }; return alHead(coldIr) }()
@@ -1967,7 +1968,11 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	)
 	swRes := xaBeX64ShrinkWrapEx(alHead(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, alTail(ccwRes))
 	fxRes := xaBeX64FixExtJcc(alHead(swRes), fr, alTail(swRes), (!(alEq(irRcs, irPeep))))
-	return alCons(xaBeX64GuardSink(xaBeX64DropDeadBlks(alHead(fxRes), nil), alTail(fxRes)), alTail(fxRes))
+	return alCons(xaDwsX64Label(
+		xaBeX64GuardSink(xaBeX64DropDeadBlks(alHead(fxRes), nil), alTail(fxRes)),
+		dbgM,
+		fnLbl,
+	), xaDwsX64Reset(alTail(fxRes)))
 }
 
 // Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

@@ -137,9 +137,15 @@
              (hit (if (and (stringp vh) (not (null km))) (xa-sb-get-val vh km) nil)))
         (if (and (pairp hit) (eq (car hit) 'opt)) (cdr hit) nil)))))
 
+;; Lower a boolean condition directly into control-flow branches; under `-g` at the condition's own source line.
+(def xa-air-l-eval-cond (test env true-blk false-blk allow-t allow-f kstk st)
+  (if (null (xa-air-l-st-dbg st))
+    (xa-air-l-eval-cond-at test env true-blk false-blk allow-t allow-f kstk st)
+    (xa-dws-l-eval-cond test env true-blk false-blk allow-t allow-f kstk st)))
+
 ;; Lower a boolean condition directly into control-flow branches
 ;; (`and`/`or`/`not`/`null`/comparisons/`h.is`/plain-vec/raw-struct) with type-refinement propagation.
-(def xa-air-l-eval-cond (test env true-blk false-blk allow-t allow-f kstk st)
+(def xa-air-l-eval-cond-at (test env true-blk false-blk allow-t allow-f kstk st)
   (if (not (and (pairp test) (xa-air-proper-list-p test) (symbolp (car test))))
     (let* ((okind (if allow-t (xa-air-l-known-opt-kind test env st) nil))
            (rsym (if (null okind) nil (xa-air-l-cond-ref-sym allow-t test env))))

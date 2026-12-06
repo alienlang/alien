@@ -299,7 +299,7 @@ xac_air_dbg_args(Opts, Spec) ->
     Full = xac_air_full_prof_args(Opts),
     (al_sub(Full, 0, al_wrap((al_len(Full) - 1))) ++ " " ++ Spec ++ ")").
 
-%% Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+%% Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
 %% was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
 % -spec xac_debug_info_err(xac_opts()) -> any().
 xac_debug_info_err(Opts) ->
@@ -311,8 +311,8 @@ xac_debug_info_err(Opts) ->
             true -> ("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: " ++ BadMap);
             false -> case al_null(maps:get("debug-info", Opts, nil)) of
                 true -> nil;
-                false -> case al_truthy(xac_non_x64_target_p(Opts)) of
-                    true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)");
+                false -> case (al_truthy(xac_non_x64_target_p(Opts)) andalso (not al_truthy(xac_a64_target_p(Opts)))) of
+                    true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)");
                     false -> case al_truthy(maps:get("acr", Opts, nil)) of
                         true -> "-g is not supported with --acr yet";
                         false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
@@ -648,7 +648,14 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                 append([Compiler, "--call", Entry], InFlags, Tail);
                 false -> case al_truthy(maps:get("debug-spec", Opts, nil)) of
                     true -> append(
-                        [Compiler, "--call", "xa-compile-air-m4b-elf-dbg"],
+                        [
+                            Compiler,
+                            "--call",
+                            case al_truthy(IsA64) of
+                                true -> "xa-compile-air-a64-elf-dbg";
+                                false -> "xa-compile-air-m4b-elf-dbg"
+                            end
+                        ],
                         InFlags,
                         ["--args", xac_air_dbg_args(Opts, maps:get("debug-spec", Opts, nil))],
                         Tail

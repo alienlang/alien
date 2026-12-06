@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 131 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -281,11 +281,20 @@ export function xaAirLKnownOptKind(e: unknown, env: unknown, st: unknown): unkno
   }
 }
 
+/** Lower a boolean condition directly into control-flow branches; under `-g` at the condition's own source line. */
+export function xaAirLEvalCond(test: unknown, env: unknown, trueBlk: unknown, falseBlk: unknown, allowT: unknown, allowF: unknown, kstk: unknown, st: unknown): unknown {
+  if ((xaAirLStDbg(st) === null)) {
+    return xaAirLEvalCondAt(test, env, trueBlk, falseBlk, allowT, allowF, kstk, st);
+  } else {
+    return xaDwsLEvalCond(test, env, trueBlk, falseBlk, allowT, allowF, kstk, st);
+  }
+}
+
 /**
  * Lower a boolean condition directly into control-flow branches
  * (`and`/`or`/`not`/`null`/comparisons/`h.is`/plain-vec/raw-struct) with type-refinement propagation.
  */
-export function xaAirLEvalCond(test: unknown, env: unknown, trueBlk: unknown, falseBlk: unknown, allowT: unknown, allowF: unknown, kstk: unknown, st: unknown): unknown {
+export function xaAirLEvalCondAt(test: unknown, env: unknown, trueBlk: unknown, falseBlk: unknown, allowT: unknown, allowF: unknown, kstk: unknown, st: unknown): unknown {
   if ((!(pairp(test) && al_truthy(xaAirProperListP(test)) && symbolp(head(test))))) {
     const okind = (al_truthy(allowT) ? xaAirLKnownOptKind(test, env, st) : null);
     const rsym = ((okind === null) ? null : xaAirLCondRefSym(allowT, test, env));

@@ -13410,7 +13410,7 @@
   (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
     nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
     nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
-    (xa-cmod-o2-p mod) (xa-cmod-xcmqlbls mod) nil))
+    (xa-cmod-o2-p mod) (xa-cmod-xcmqlbls mod) (xa-cmod-xcmdbg mod)))
 
 ;; Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
 ;; registers lifted lambdas, and compiles each function into a packed x86-64 chunk.

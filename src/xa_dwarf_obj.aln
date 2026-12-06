@@ -1,4 +1,4 @@
-;;; src/xa_dwarf_obj.aln -- `alien -g` for x86-64 ELF Relocatable Objects (`--out-obj`, `--link-*`)
+;;; src/xa_dwarf_obj.aln -- `alien -g` for x86-64 and AArch64 ELF Relocatable Objects (`--out-obj`, `--link-*`)
 ;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
 ;;;
 ;;; A post-pass over the finished `.o` that `xa-obj-elf-emit` wrote (its fixed ten-section layout): it names and lines
@@ -45,12 +45,13 @@
 (def xa-dwo-sec-names (b hs stroff acc)
   (if (null hs) (reverse acc) (xa-dwo-sec-names b (cdr hs) stroff (cons (xa-dwo-cstr-at b (fx+ stroff (at (car hs) 0))) acc))))
 
-;; True when the object has exactly the ten-section layout `xa-obj-elf-emit` writes for x86-64.
+;; True when the object has exactly the ten-section layout the Alien object writer emits for x86-64 (EM_X86_64) and
+;; AArch64 (EM_AARCH64).
 (def xa-dwo-layout-ok-p (b names)
   (and (fx>= (string-length b) 64)
        (string-eq-at b 0 (cat (bytes-byte 127) "ELF"))
        (fx= (xa-dwo-rd b 16 2) 1)
-       (fx= (xa-dwo-rd b 18 2) 62)
+       (or (fx= (xa-dwo-rd b 18 2) 62) (fx= (xa-dwo-rd b 18 2) 183))
        (equal names (list "" ".text" ".data" ".bss" ".rela.text" ".rela.data" ".symtab" ".strtab" ".shstrtab"
                           ".note.GNU-stack"))))
 
@@ -232,15 +233,18 @@
 (def xa-dwo-target-sym (k)
   (cond ((eq k 'text) 2) ((eq k 'abbrev) 5) ((eq k 'info) 6) ((eq k 'line) 7) ((eq k 'ranges) 8) (t 9)))
 
-;; `.rela` bytes of relocations `(offset type target addend)`.
-(def xa-dwo-rela (rels acc)
+;; `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
+;; written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+(def xa-dwo-rela (rels acc a64)
   (if (null rels)
     (xa-dw-join (reverse acc))
-    (let ((r (car rels)))
+    (let* ((r (car rels))
+           (ty (if a64 (if (fx= (nth 1 r) 1) 257 258) (nth 1 r))))
       (xa-dwo-rela (cdr rels)
-        (cons (xa-dw-join (list (xa-dw-u64 (nth 0 r)) (xa-dw-u32 (nth 1 r)) (xa-dw-u32 (xa-dwo-target-sym (nth 2 r)))
+        (cons (xa-dw-join (list (xa-dw-u64 (nth 0 r)) (xa-dw-u32 ty) (xa-dw-u32 (xa-dwo-target-sym (nth 2 r)))
                                 (xa-dw-u64 (nth 3 r))))
-              acc)))))
+              acc)
+        a64))))
 
 ;; Existing `.rela` bytes with every symbol index renumbered by `xa-dwo-sym-index`.
 (def xa-dwo-shift-rela (r off acc)
@@ -293,7 +297,7 @@
   (xa-dw-sec nm (at h 1) (at h 2) (at h 3) 0 (at h 5) (at h 6) (at h 7) (at h 8) (at h 9) d))
 
 ;; Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-(def xa-dwo-sections (b hs names dw frames frel symtab)
+(def xa-dwo-sections (b hs names dw frames frel symtab a64)
   (let ((h (lambda (i) (nth i hs)))
         (d (lambda (i) (xa-dwo-sec-data b (nth i hs)))))
     (list
@@ -309,14 +313,14 @@
       (xa-dwo-keep (funcall h 9) ".note.GNU-stack" "")
       (xa-dw-sec ".debug_abbrev" 1 0 0 0 0 0 0 1 0 (xa-dw-abbrev))
       (xa-dw-sec ".debug_info" 1 0 0 0 0 0 0 1 0 (at dw 0))
-      (xa-dw-sec ".rela.debug_info" 4 64 0 0 0 6 11 8 24 (xa-dwo-rela (at dw 1) nil))
+      (xa-dw-sec ".rela.debug_info" 4 64 0 0 0 6 11 8 24 (xa-dwo-rela (at dw 1) nil a64))
       (xa-dw-sec ".debug_line" 1 0 0 0 0 0 0 1 0 (at dw 2))
-      (xa-dw-sec ".rela.debug_line" 4 64 0 0 0 6 13 8 24 (xa-dwo-rela (at dw 3) nil))
+      (xa-dw-sec ".rela.debug_line" 4 64 0 0 0 6 13 8 24 (xa-dwo-rela (at dw 3) nil a64))
       (xa-dw-sec ".debug_ranges" 1 0 0 0 0 0 0 1 0 (at dw 4))
       (xa-dw-sec ".debug_aranges" 1 0 0 0 0 0 0 1 0 (at dw 5))
-      (xa-dw-sec ".rela.debug_aranges" 4 64 0 0 0 6 16 8 24 (xa-dwo-rela (at dw 6) nil))
+      (xa-dw-sec ".rela.debug_aranges" 4 64 0 0 0 6 16 8 24 (xa-dwo-rela (at dw 6) nil a64))
       (xa-dw-sec ".debug_frame" 1 0 0 0 0 0 0 8 0 frames)
-      (xa-dw-sec ".rela.debug_frame" 4 64 0 0 0 6 18 8 24 (xa-dwo-rela frel nil)))))
+      (xa-dw-sec ".rela.debug_frame" 4 64 0 0 0 6 18 8 24 (xa-dwo-rela frel nil a64)))))
 
 ;; Lay the sections out after the original ELF header `ehdr`, put `.bss` right after `.data`, append the section
 ;; header table and point the header at it.
@@ -343,18 +347,19 @@
 (def xa-dw-patch-ehdr-n (h shoff shnum shstrndx)
   (xa-dw-join (list (substring h 0 40) (xa-dw-u64 shoff) (substring h 48 60) (xa-dw-u16 shnum) (xa-dw-u16 shstrndx))))
 
-;; Add DWARF debug info, CFI and source-named symbols to the x86-64 ELF object `b`. `dbg` is the source description
-;; of `xa-dwarf-elf-from-capture`.
+;; Add DWARF debug info, CFI and source-named symbols to the x86-64 or AArch64 ELF object `b`. `dbg` is the source
+;; description of `xa-dwarf-elf-from-capture`.
 (def xa-dwarf-obj-add (b dbg) (!fs-ro !try)
   (let* ((shoff (xa-dwo-rd b 40 8))
          (hs (xa-dwo-shdrs b shoff 0 (xa-dwo-rd b 60 2) nil))
          (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil)))
     (if (not (xa-dwo-layout-ok-p b names))
-      (error "-g: debug info supports the x86-64 ELF objects of the Alien object writer only")
-      (xa-dwo-add-checked b hs dbg))))
+      (error "-g: debug info supports the x86-64 and AArch64 ELF objects of the Alien object writer only")
+      (xa-dwo-add-checked b hs dbg (fx= (xa-dwo-rd b 18 2) 183)))))
 
-;; `xa-dwarf-obj-add` once the layout is known: function model, CFI, DWARF, symbol table and the rewritten object.
-(def xa-dwo-add-checked (b hs dbg) (!fs-ro !try)
+;; `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object): function model, CFI, DWARF, symbol
+;; table and the rewritten object.
+(def xa-dwo-add-checked (b hs dbg a64) (!fs-ro !try)
   (let* ((text (xa-dwo-sec-data b (nth 1 hs)))
          (data (xa-dwo-sec-data b (nth 2 hs)))
          (st (xa-dwo-sec-data b (nth 6 hs)))
@@ -367,14 +372,15 @@
          (ctx (vec lmap (xa-dwo-fid-names syms data (map)) (xa-dw-lam-owners (xa-dwo-sym-names syms nil) (map)) (at sc 0)
                    (at sc 1) (xa-dw-scan-rt-sources rsrcs 1 (map)) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (string-length text) ctx nil) (at sc 2)))
-         (fr (xa-dwc-debug-frame text 0 (xa-dw-cfi-funcs fs 0 nil)))
+         (fr (xa-dwc-debug-frame text 0 (xa-dw-cfi-funcs fs 0 nil) a64))
          (frel (xa-dwo-frame-rel (at fr 3) nil))
          (disp (xa-dw-display dbg))
          (dw (xa-dwo-debug-sections (xa-dw-filter-user fs t nil) (at disp 1) (xa-dw-filter-user fs nil nil)
                (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2))))
     (xa-dwo-assemble (substring b 0 64)
       (xa-dwo-sections b hs nil dw (xa-dwo-zero (at fr 0) frel) frel
-        (xa-dwo-symtab st strs syms (xa-dwo-rec-map fs (map)) (if (null (at disp 1)) "<unknown>" (car (at disp 1))))))))
+        (xa-dwo-symtab st strs syms (xa-dwo-rec-map fs (map)) (if (null (at disp 1)) "<unknown>" (car (at disp 1))))
+        a64))))
 
 ;; ---------------------------------------------------------------------------
 ;; `xa-compile-air-obj-cli` hooks
@@ -400,11 +406,11 @@
     (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))
 
 ;; After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
-;; info (x86-64 Linux targets only). Returns the CLI exit status 0.
+;; info (x86-64 and AArch64 Linux targets only). Returns the CLI exit status 0.
 (def xa-dwarf-obj-cli-post (opts out-obj) (!fs !try)
   (cond
     ((null (get opts "debug-comp-dir")) 0)
-    ((not (equal (get opts "target") "x86-64-linux"))
+    ((not (or (equal (get opts "target") "x86-64-linux") (equal (get opts "target") "aarch64-linux")))
      (error (cat "-g: debug info is not supported for --target " (str (get opts "target")) " yet")))
     (t
      (let ((obj (xa-dwarf-obj-add (read-file out-obj)

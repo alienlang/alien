@@ -980,21 +980,25 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
             : null
         );
         return xaAirOk(
-          [
+          xaDwsDefWithInfo(
+            [
+              fname,
+              nth(0n, pinfo),
+              1n,
+              tail(cr),
+              body,
+              null,
+              nth(1n, pinfo),
+              rguards,
+              hasRet,
+              nth(2n, pinfo),
+              fbipPn,
+              kst,
+              sgi
+            ],
             fname,
-            nth(0n, pinfo),
-            1n,
-            tail(cr),
-            body,
-            null,
-            nth(1n, pinfo),
-            rguards,
-            hasRet,
-            nth(2n, pinfo),
-            fbipPn,
-            kst,
-            sgi
-          ]
+            cmod
+          )
         );
       }
     }
@@ -2737,7 +2741,7 @@ export function xaAirLCwStripDefs(defs: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return reverse(acc);
   } else {
-    return xaAirLCwStripDefs(tail(defs), cons(xaAirLCwFirstN(head(defs), 12n, null), acc));
+    return xaAirLCwStripDefs(tail(defs), cons(xaDwsDefKeep(head(defs), xaAirLCwFirstN(head(defs), 12n, null)), acc));
   }
 }
 
@@ -3338,7 +3342,7 @@ export function xaAirLCwRewriteDefs(defs: unknown, ctx: unknown, bks: unknown, c
       ],
       xaAirLDefTail(d12, 10n)
     ) : d12));
-    return xaAirLCwRewriteDefs(tail(defs), ctx, bks, cmod, tfn, cons(nd, acc));
+    return xaAirLCwRewriteDefs(tail(defs), ctx, bks, cmod, tfn, cons(xaDwsDefKeep(d, nd), acc));
   }
 }
 

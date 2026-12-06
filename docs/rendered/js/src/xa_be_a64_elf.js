@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4177,6 +4177,14 @@ function xaBeA64BindBssLabels(labels, base, tbl) {
  */
 // local
 function xaBeA64ParMergePackedBss(codeChunks, dataForms, bssSize, jitNoteP, rtBssSize, rtBssLabels) {
+  return al_at(xaBeA64ParMergePackedParts(codeChunks, dataForms, bssSize, jitNoteP, rtBssSize, rtBssLabels), 0n);
+}
+
+/**
+ * Linker body of `xa-be-a64-par-merge-packed-bss`: `#(elf labels code-end data-off data-size data-memsize
+ * jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
+ */
+function xaBeA64ParMergePackedParts(codeChunks, dataForms, bssSize, jitNoteP, rtBssSize, rtBssLabels) {
   const vbase = 4194304n;
   const codeOff = (al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n);
   const sh = xaBeA64ShiftChunksLoop(codeChunks, codeOff, vbase, new Map(), null);
@@ -4205,7 +4213,7 @@ function xaBeA64ParMergePackedBss(codeChunks, dataForms, bssSize, jitNoteP, rtBs
   const r4 = xaPushZerosRaw(gap, r3);
   const r5 = xaBeA64EncodeLoop(dataForms, 0n, dataVaddr, tbl3, r4);
   const totBytes = (dataOff + dataSz);
-  return cons(totBytes, reverse(r5));
+  return [cons(totBytes, reverse(r5)), tbl3, codeEnd, dataOff, dataSz, dmemsz, jitNoteP, dataVaddr];
 }
 
 /** Link parallel-assembled AArch64 packed chunks into a static ELF64 image, optionally with the AIR JIT note. */
@@ -4217,6 +4225,12 @@ function xaBeA64ParMergePackedOpts(codeChunks, dataForms, bssSize, jitNoteP) {
 function xaBeA64LinkRuntimePacked(codeChunks, rtData, userData, jitNoteP) {
   const split = xaRtBssSplit(rtData, sym("lbl"), sym("zeros"));
   return xaBeA64ParMergePackedBss(codeChunks, xaAppendFast(head(split), userData), 0n, jitNoteP, head(tail(split)), tail(tail(split)));
+}
+
+/** `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds). */
+function xaBeA64LinkRuntimeParts(codeChunks, rtData, userData, jitNoteP) {
+  const split = xaRtBssSplit(rtData, sym("lbl"), sym("zeros"));
+  return xaBeA64ParMergePackedParts(codeChunks, xaAppendFast(head(split), userData), 0n, jitNoteP, head(tail(split)), tail(tail(split)));
 }
 
 /** Apply the same runtime-buffer layout to ACR, leaving its extra data untouched. */

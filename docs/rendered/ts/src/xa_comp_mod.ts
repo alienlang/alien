@@ -18785,7 +18785,7 @@ export function xaAirM4bWorkerCmod(mod: unknown, prof: unknown): unknown {
     xaCmodXcmpure(mod),
     xaCmodO2P(mod),
     xaCmodXcmqlbls(mod),
-    null
+    xaCmodXcmdbg(mod)
   );
 }
 

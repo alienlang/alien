@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -240,9 +240,16 @@ def xa_air_l_known_opt_kind(e, env, st):
         else:
             return None
 
+# Lower a boolean condition directly into control-flow branches; under `-g` at the condition's own source line.
+def xa_air_l_eval_cond(test, env, true_blk, false_blk, allow_t, allow_f, kstk, st):
+    if (xa_air_l_st_dbg(st) is None):
+        return xa_air_l_eval_cond_at(test, env, true_blk, false_blk, allow_t, allow_f, kstk, st)
+    else:
+        return xa_dws_l_eval_cond(test, env, true_blk, false_blk, allow_t, allow_f, kstk, st)
+
 # Lower a boolean condition directly into control-flow branches
 # (`and`/`or`/`not`/`null`/comparisons/`h.is`/plain-vec/raw-struct) with type-refinement propagation.
-def xa_air_l_eval_cond(test, env, true_blk, false_blk, allow_t, allow_f, kstk, st):
+def xa_air_l_eval_cond_at(test, env, true_blk, false_blk, allow_t, allow_f, kstk, st):
     if (not (pairp(test) and al_truthy(xa_air_proper_list_p(test)) and symbolp(head(test)))):
         okind = (xa_air_l_known_opt_kind(test, env, st) if al_truthy(allow_t) else None)
         rsym = (None if (okind is None) else xa_air_l_cond_ref_sym(allow_t, test, env))

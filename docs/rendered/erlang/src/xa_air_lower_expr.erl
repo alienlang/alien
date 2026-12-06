@@ -1333,7 +1333,10 @@ xa_air_l_eval(Expr, Env, InTail, WantMv, Kstk, St) ->
                                     end
                                 end;
                                 false -> case (is_list(Expr) andalso Expr =/= []) of
-                                    true -> xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St);
+                                    true -> case al_null(xa_air_l_st_dbg(St)) of
+                                        true -> xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St);
+                                        false -> xa_dws_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St)
+                                    end;
                                     false -> xa_air_l_cont([err, "air-lower: unsupported expression form"], Kstk, St)
                                 end
                             end
@@ -2719,138 +2722,141 @@ xa_air_l_cont(Vres, Kstk, St) ->
             false -> Fr = al_car(Kstk),
             Rem = al_cdr(Kstk),
             Tag = al_car(Fr),
-            case ((al_car(Vres) =:= term) andalso al_truthy(xa_air_l_cont_term_pass_p(Tag))) of
-                true -> xa_air_l_cont(Vres, Rem, St);
-                false -> case (Tag =:= 'restore-mkeys') of
-                    true -> St1 = xa_air_l_st_set_mut(St, al_nth(1, Fr), xa_air_l_st_mutvals(St), xa_air_l_st_mutid(St)),
-                    xa_air_l_cont(Vres, Rem, St1);
-                    false -> case (Tag =:= 'uniq-mark') of
-                        true -> xa_air_l_cont(
-                            Vres,
-                            Rem,
-                            case ((al_car(Vres) =:= ok) andalso is_list(al_nth(1, Vres))) of
-                                true -> xa_air_l_uniq_pend(St, al_nth(1, Vres), al_nth(1, Fr));
-                                false -> St
-                            end
-                        );
-                        false -> case (Tag =:= seq) of
-                            true -> xa_air_l_eval_seq(al_nth(1, Fr), al_nth(2, Fr), al_nth(3, Fr), al_nth(4, Fr), Rem, St);
-                            false -> case (Tag =:= 'args-next') of
-                                true -> xa_air_l_cont_args_next(Vres, Fr, Rem, St);
-                                false -> case (Tag =:= 'thread-step') of
-                                    true -> xa_air_l_cont_thread_step(Vres, Fr, Rem, St);
-                                    false -> case (Tag =:= 'let-rhs') of
-                                        true -> xa_air_l_cont_let_rhs(Vres, Fr, Rem, St);
-                                        false -> case (Tag =:= 'letstar-rhs') of
-                                            true -> xa_air_l_cont_letstar_rhs(Vres, Fr, Rem, St);
-                                            false -> case (Tag =:= 'mvlet-prod') of
-                                                true -> xa_air_l_cont_mvlet_prod(Vres, Fr, Rem, St);
-                                                false -> case (Tag =:= 'setq-val') of
-                                                    true -> xa_air_l_cont_setq_val(Vres, Fr, Rem, St);
-                                                    false -> case (Tag =:= 'while-after-cond') of
-                                                        true -> xa_air_l_cont_while_after_cond(Vres, Fr, Rem, St);
-                                                        false -> case (Tag =:= 'while-after-body') of
-                                                            true -> xa_air_l_cont_while_after_body(Vres, Fr, Rem, St);
-                                                            false -> case (Tag =:= 'cond-swap') of
-                                                                true -> case (al_car(Vres) =:= term) of
-                                                                    true -> xa_air_l_cont(Vres, Rem, St);
-                                                                    false ->
-                                                                        xa_air_l_cont(
-                                                                            ['cond-done', al_nth(1, Vres), al_nth(3, Vres), al_nth(2, Vres), al_nth(5, Vres), al_nth(4, Vres)],
-                                                                            Rem,
-                                                                            St
-                                                                        )
-                                                                end;
-                                                                false -> case (Tag =:= 'cond-val') of
-                                                                    true -> xa_air_l_cont_cond_val(Vres, Fr, Rem, St);
-                                                                    false -> case (Tag =:= 'cond-null') of
-                                                                        true -> xa_air_l_cont_cond_null(Vres, Fr, Rem, St);
-                                                                        false -> case (Tag =:= 'cond-plain-vec-p') of
-                                                                            true -> xa_air_l_cont_cond_plain_vec_p(Vres, Fr, Rem, St);
-                                                                            false -> case (Tag =:= 'cond-raw-struct-p') of
-                                                                                true -> xa_air_l_cont_cond_raw_struct_p(Vres, Fr, Rem, St);
-                                                                                false -> case (Tag =:= 'cond-cmp-l') of
-                                                                                    true -> xa_air_l_cont_cond_cmp_l(Vres, Fr, Rem, St);
-                                                                                    false -> case (Tag =:= 'cond-cmp-r') of
-                                                                                        true -> xa_air_l_cont_cond_cmp_r(Vres, Fr, Rem, St);
-                                                                                        false -> case (Tag =:= 'cond-is') of
-                                                                                            true -> xa_air_l_cont_cond_is(Vres, Fr, Rem, St);
-                                                                                            false -> case (Tag =:= 'cond-and-next') of
-                                                                                                true -> xa_air_l_cont_cond_and_next(Vres, Fr, Rem, St);
-                                                                                                false -> case (Tag =:= 'cond-or-next') of
-                                                                                                    true -> xa_air_l_cont_cond_or_next(Vres, Fr, Rem, St);
-                                                                                                    false -> case (Tag =:= 'cond-join-hf') of
-                                                                                                        true -> xa_air_l_cont_cond_join_hf(Vres, Fr, Rem, St);
-                                                                                                        false -> case (Tag =:= 'cond-join-ht') of
-                                                                                                            true -> xa_air_l_cont_cond_join_ht(Vres, Fr, Rem, St);
-                                                                                                            false -> case (Tag =:= 'cond-seq') of
-                                                                                                                true -> xa_air_l_eval_cond_body(
-                                                                                                                    al_nth(1, Fr),
-                                                                                                                    al_nth(2, Fr),
-                                                                                                                    al_nth(3, Fr),
-                                                                                                                    al_nth(4, Fr),
-                                                                                                                    al_nth(5, Fr),
-                                                                                                                    al_nth(6, Fr),
-                                                                                                                    al_nth(7, Fr),
-                                                                                                                    Rem,
-                                                                                                                    St
-                                                                                                                );
-                                                                                                                false -> case (Tag =:= 'cond-env-exit') of
-                                                                                                                    true -> xa_air_l_cont(
-                                                                                                                        ['cond-done', nil, al_nth(2, Vres), al_nth(3, Vres), al_nth(1, Fr), al_nth(1, Fr)],
+            case (Tag =:= 'dbg-src') of
+                true -> xa_air_l_cont(Vres, Rem, xa_dws_l_restore(St, al_nth(1, Fr)));
+                false -> case ((al_car(Vres) =:= term) andalso al_truthy(xa_air_l_cont_term_pass_p(Tag))) of
+                    true -> xa_air_l_cont(Vres, Rem, St);
+                    false -> case (Tag =:= 'restore-mkeys') of
+                        true -> St1 = xa_air_l_st_set_mut(St, al_nth(1, Fr), xa_air_l_st_mutvals(St), xa_air_l_st_mutid(St)),
+                        xa_air_l_cont(Vres, Rem, St1);
+                        false -> case (Tag =:= 'uniq-mark') of
+                            true -> xa_air_l_cont(
+                                Vres,
+                                Rem,
+                                case ((al_car(Vres) =:= ok) andalso is_list(al_nth(1, Vres))) of
+                                    true -> xa_air_l_uniq_pend(St, al_nth(1, Vres), al_nth(1, Fr));
+                                    false -> St
+                                end
+                            );
+                            false -> case (Tag =:= seq) of
+                                true -> xa_air_l_eval_seq(al_nth(1, Fr), al_nth(2, Fr), al_nth(3, Fr), al_nth(4, Fr), Rem, St);
+                                false -> case (Tag =:= 'args-next') of
+                                    true -> xa_air_l_cont_args_next(Vres, Fr, Rem, St);
+                                    false -> case (Tag =:= 'thread-step') of
+                                        true -> xa_air_l_cont_thread_step(Vres, Fr, Rem, St);
+                                        false -> case (Tag =:= 'let-rhs') of
+                                            true -> xa_air_l_cont_let_rhs(Vres, Fr, Rem, St);
+                                            false -> case (Tag =:= 'letstar-rhs') of
+                                                true -> xa_air_l_cont_letstar_rhs(Vres, Fr, Rem, St);
+                                                false -> case (Tag =:= 'mvlet-prod') of
+                                                    true -> xa_air_l_cont_mvlet_prod(Vres, Fr, Rem, St);
+                                                    false -> case (Tag =:= 'setq-val') of
+                                                        true -> xa_air_l_cont_setq_val(Vres, Fr, Rem, St);
+                                                        false -> case (Tag =:= 'while-after-cond') of
+                                                            true -> xa_air_l_cont_while_after_cond(Vres, Fr, Rem, St);
+                                                            false -> case (Tag =:= 'while-after-body') of
+                                                                true -> xa_air_l_cont_while_after_body(Vres, Fr, Rem, St);
+                                                                false -> case (Tag =:= 'cond-swap') of
+                                                                    true -> case (al_car(Vres) =:= term) of
+                                                                        true -> xa_air_l_cont(Vres, Rem, St);
+                                                                        false ->
+                                                                            xa_air_l_cont(
+                                                                                ['cond-done', al_nth(1, Vres), al_nth(3, Vres), al_nth(2, Vres), al_nth(5, Vres), al_nth(4, Vres)],
+                                                                                Rem,
+                                                                                St
+                                                                            )
+                                                                    end;
+                                                                    false -> case (Tag =:= 'cond-val') of
+                                                                        true -> xa_air_l_cont_cond_val(Vres, Fr, Rem, St);
+                                                                        false -> case (Tag =:= 'cond-null') of
+                                                                            true -> xa_air_l_cont_cond_null(Vres, Fr, Rem, St);
+                                                                            false -> case (Tag =:= 'cond-plain-vec-p') of
+                                                                                true -> xa_air_l_cont_cond_plain_vec_p(Vres, Fr, Rem, St);
+                                                                                false -> case (Tag =:= 'cond-raw-struct-p') of
+                                                                                    true -> xa_air_l_cont_cond_raw_struct_p(Vres, Fr, Rem, St);
+                                                                                    false -> case (Tag =:= 'cond-cmp-l') of
+                                                                                        true -> xa_air_l_cont_cond_cmp_l(Vres, Fr, Rem, St);
+                                                                                        false -> case (Tag =:= 'cond-cmp-r') of
+                                                                                            true -> xa_air_l_cont_cond_cmp_r(Vres, Fr, Rem, St);
+                                                                                            false -> case (Tag =:= 'cond-is') of
+                                                                                                true -> xa_air_l_cont_cond_is(Vres, Fr, Rem, St);
+                                                                                                false -> case (Tag =:= 'cond-and-next') of
+                                                                                                    true -> xa_air_l_cont_cond_and_next(Vres, Fr, Rem, St);
+                                                                                                    false -> case (Tag =:= 'cond-or-next') of
+                                                                                                        true -> xa_air_l_cont_cond_or_next(Vres, Fr, Rem, St);
+                                                                                                        false -> case (Tag =:= 'cond-join-hf') of
+                                                                                                            true -> xa_air_l_cont_cond_join_hf(Vres, Fr, Rem, St);
+                                                                                                            false -> case (Tag =:= 'cond-join-ht') of
+                                                                                                                true -> xa_air_l_cont_cond_join_ht(Vres, Fr, Rem, St);
+                                                                                                                false -> case (Tag =:= 'cond-seq') of
+                                                                                                                    true -> xa_air_l_eval_cond_body(
+                                                                                                                        al_nth(1, Fr),
+                                                                                                                        al_nth(2, Fr),
+                                                                                                                        al_nth(3, Fr),
+                                                                                                                        al_nth(4, Fr),
+                                                                                                                        al_nth(5, Fr),
+                                                                                                                        al_nth(6, Fr),
+                                                                                                                        al_nth(7, Fr),
                                                                                                                         Rem,
                                                                                                                         St
                                                                                                                     );
-                                                                                                                    false -> case (Tag =:= 'cond-let-rhs') of
-                                                                                                                        true -> xa_air_l_cont_cond_let_rhs(Vres, Fr, Rem, St);
-                                                                                                                        false -> case (Tag =:= 'cond-letstar-rhs') of
-                                                                                                                            true -> xa_air_l_cont_cond_letstar_rhs(Vres, Fr, Rem, St);
-                                                                                                                            false -> case (Tag =:= 'if-after-test') of
-                                                                                                                                true -> xa_air_l_cont_if_after_test(Vres, Fr, Rem, St);
-                                                                                                                                false -> case (Tag =:= 'if-after-then') of
-                                                                                                                                    true -> xa_air_l_cont_if_after_then(Vres, Fr, Rem, St);
-                                                                                                                                    false -> case (Tag =:= 'if-after-else') of
-                                                                                                                                        true -> xa_air_l_cont_if_after_else(Vres, Fr, Rem, St);
-                                                                                                                                        false -> case (Tag =:= 'cond-after-test') of
-                                                                                                                                            true -> xa_air_l_cont_cond_after_test(Vres, Fr, Rem, St);
-                                                                                                                                            false -> case (Tag =:= 'cond-after-body') of
-                                                                                                                                                true -> xa_air_l_cont_cond_after_body(Vres, Fr, Rem, St);
-                                                                                                                                                false -> case (Tag =:= 'cond-1test') of
-                                                                                                                                                    true -> xa_air_l_cont_cond_1test(Vres, Fr, Rem, St);
-                                                                                                                                                    false -> case ((Tag =:= 'cond-arm-end') orelse (Tag =:= 'cond-def-end') orelse (Tag =:= 'case-arm-end')) of
-                                                                                                                                                        true -> xa_air_l_cont_arm_end(Tag, Vres, Fr, Rem, St);
-                                                                                                                                                        false -> case (Tag =:= 'case-subj') of
-                                                                                                                                                            true -> xa_air_l_cont_case_subj(Vres, Fr, Rem, St);
-                                                                                                                                                            false -> case (Tag =:= 'switch-after-arm') of
-                                                                                                                                                                true -> xa_air_l_cont_switch_after_arm(Vres, Fr, Rem, St);
-                                                                                                                                                                false -> case (Tag =:= 'case-after-keys') of
-                                                                                                                                                                    true -> xa_air_l_cont_case_after_keys(Fr, Rem, St);
-                                                                                                                                                                    false -> case (Tag =:= 'case-after-body') of
-                                                                                                                                                                        true -> xa_air_l_cont_case_after_body(Vres, Fr, Rem, St);
-                                                                                                                                                                        false -> case (Tag =:= 'and-next') of
-                                                                                                                                                                            true -> xa_air_l_cont_and_next(Vres, Fr, Rem, St);
-                                                                                                                                                                            false -> case (Tag =:= 'or-next') of
-                                                                                                                                                                                true -> xa_air_l_cont_or_next(Vres, Fr, Rem, St);
-                                                                                                                                                                                false -> case (Tag =:= 'arena-end') of
-                                                                                                                                                                                    true -> xa_air_l_cont_arena_end(Vres, Fr, Rem, St);
-                                                                                                                                                                                    false -> case (Tag =:= 'catch-end') of
-                                                                                                                                                                                        true -> xa_air_l_cont_catch_end(Vres, Fr, Rem, St);
-                                                                                                                                                                                        false -> case (Tag =:= 'ret-val-done') of
-                                                                                                                                                                                            true -> xa_air_l_cont_ret_val_done(Vres, Rem, St);
-                                                                                                                                                                                            false -> case (Tag =:= 'plain-vec-p') of
-                                                                                                                                                                                                true -> xa_air_l_emit_plain_vec_p(al_nth(1, Vres), al_nth(1, Fr), al_nth(2, Fr), Rem, St);
-                                                                                                                                                                                                false -> case (Tag =:= 'raw-struct-p') of
-                                                                                                                                                                                                    true -> xa_air_l_emit_raw_struct_p(
-                                                                                                                                                                                                        al_nth(1, Vres),
-                                                                                                                                                                                                        al_nth(1, Fr),
-                                                                                                                                                                                                        al_nth(2, Fr),
-                                                                                                                                                                                                        al_nth(3, Fr),
-                                                                                                                                                                                                        al_nth(4, Fr),
-                                                                                                                                                                                                        al_nth(5, Fr),
-                                                                                                                                                                                                        Rem,
-                                                                                                                                                                                                        St
-                                                                                                                                                                                                    );
-                                                                                                                                                                                                    false -> xa_air_l_cont([err, "air-lower: unknown continuation frame"], Rem, St)
+                                                                                                                    false -> case (Tag =:= 'cond-env-exit') of
+                                                                                                                        true -> xa_air_l_cont(
+                                                                                                                            ['cond-done', nil, al_nth(2, Vres), al_nth(3, Vres), al_nth(1, Fr), al_nth(1, Fr)],
+                                                                                                                            Rem,
+                                                                                                                            St
+                                                                                                                        );
+                                                                                                                        false -> case (Tag =:= 'cond-let-rhs') of
+                                                                                                                            true -> xa_air_l_cont_cond_let_rhs(Vres, Fr, Rem, St);
+                                                                                                                            false -> case (Tag =:= 'cond-letstar-rhs') of
+                                                                                                                                true -> xa_air_l_cont_cond_letstar_rhs(Vres, Fr, Rem, St);
+                                                                                                                                false -> case (Tag =:= 'if-after-test') of
+                                                                                                                                    true -> xa_air_l_cont_if_after_test(Vres, Fr, Rem, St);
+                                                                                                                                    false -> case (Tag =:= 'if-after-then') of
+                                                                                                                                        true -> xa_air_l_cont_if_after_then(Vres, Fr, Rem, St);
+                                                                                                                                        false -> case (Tag =:= 'if-after-else') of
+                                                                                                                                            true -> xa_air_l_cont_if_after_else(Vres, Fr, Rem, St);
+                                                                                                                                            false -> case (Tag =:= 'cond-after-test') of
+                                                                                                                                                true -> xa_air_l_cont_cond_after_test(Vres, Fr, Rem, St);
+                                                                                                                                                false -> case (Tag =:= 'cond-after-body') of
+                                                                                                                                                    true -> xa_air_l_cont_cond_after_body(Vres, Fr, Rem, St);
+                                                                                                                                                    false -> case (Tag =:= 'cond-1test') of
+                                                                                                                                                        true -> xa_air_l_cont_cond_1test(Vres, Fr, Rem, St);
+                                                                                                                                                        false -> case ((Tag =:= 'cond-arm-end') orelse (Tag =:= 'cond-def-end') orelse (Tag =:= 'case-arm-end')) of
+                                                                                                                                                            true -> xa_air_l_cont_arm_end(Tag, Vres, Fr, Rem, St);
+                                                                                                                                                            false -> case (Tag =:= 'case-subj') of
+                                                                                                                                                                true -> xa_air_l_cont_case_subj(Vres, Fr, Rem, St);
+                                                                                                                                                                false -> case (Tag =:= 'switch-after-arm') of
+                                                                                                                                                                    true -> xa_air_l_cont_switch_after_arm(Vres, Fr, Rem, St);
+                                                                                                                                                                    false -> case (Tag =:= 'case-after-keys') of
+                                                                                                                                                                        true -> xa_air_l_cont_case_after_keys(Fr, Rem, St);
+                                                                                                                                                                        false -> case (Tag =:= 'case-after-body') of
+                                                                                                                                                                            true -> xa_air_l_cont_case_after_body(Vres, Fr, Rem, St);
+                                                                                                                                                                            false -> case (Tag =:= 'and-next') of
+                                                                                                                                                                                true -> xa_air_l_cont_and_next(Vres, Fr, Rem, St);
+                                                                                                                                                                                false -> case (Tag =:= 'or-next') of
+                                                                                                                                                                                    true -> xa_air_l_cont_or_next(Vres, Fr, Rem, St);
+                                                                                                                                                                                    false -> case (Tag =:= 'arena-end') of
+                                                                                                                                                                                        true -> xa_air_l_cont_arena_end(Vres, Fr, Rem, St);
+                                                                                                                                                                                        false -> case (Tag =:= 'catch-end') of
+                                                                                                                                                                                            true -> xa_air_l_cont_catch_end(Vres, Fr, Rem, St);
+                                                                                                                                                                                            false -> case (Tag =:= 'ret-val-done') of
+                                                                                                                                                                                                true -> xa_air_l_cont_ret_val_done(Vres, Rem, St);
+                                                                                                                                                                                                false -> case (Tag =:= 'plain-vec-p') of
+                                                                                                                                                                                                    true -> xa_air_l_emit_plain_vec_p(al_nth(1, Vres), al_nth(1, Fr), al_nth(2, Fr), Rem, St);
+                                                                                                                                                                                                    false -> case (Tag =:= 'raw-struct-p') of
+                                                                                                                                                                                                        true -> xa_air_l_emit_raw_struct_p(
+                                                                                                                                                                                                            al_nth(1, Vres),
+                                                                                                                                                                                                            al_nth(1, Fr),
+                                                                                                                                                                                                            al_nth(2, Fr),
+                                                                                                                                                                                                            al_nth(3, Fr),
+                                                                                                                                                                                                            al_nth(4, Fr),
+                                                                                                                                                                                                            al_nth(5, Fr),
+                                                                                                                                                                                                            Rem,
+                                                                                                                                                                                                            St
+                                                                                                                                                                                                        );
+                                                                                                                                                                                                        false -> xa_air_l_cont([err, "air-lower: unknown continuation frame"], Rem, St)
+                                                                                                                                                                                                    end
                                                                                                                                                                                                 end
                                                                                                                                                                                             end
                                                                                                                                                                                         end
@@ -3367,7 +3373,11 @@ xa_air_l_lower_def(DefItem, St) ->
                     false -> nil
                 end
             ),
-            St0a = xa_air_l_st_set_opts(St0, xa_air_l_st_pureclop(St0), IsMain, Sq, Fname),
+            St0b = xa_air_l_st_set_opts(St0, xa_air_l_st_pureclop(St0), IsMain, Sq, Fname),
+            St0a = case (xa_list_len(DefItem) > 13) of
+                true -> xa_air_l_st_set_dbg(St0b, al_nth(13, DefItem));
+                false -> St0b
+            end,
             StEnt = xa_air_l_open_blk("entry", Eparams, nil, St0a),
             Prep = case (not al_truthy(UseBody0)) of
                 true ->

@@ -1682,10 +1682,11 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         jtbl_blk_m,
         td
     ];
-    let st0 = vec![None, None, cmod2];
+    let st0 = vec![None, None, xa_dws_x64_reset(cmod2)];
     let st1 = xa_be_x64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0);
     let st2 = xa_be_x64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1);
     let st3 = xa_be_x64_lower_blks_loop(head(layout), air_l_fn, ctx, st2);
+    let dbg_m = xa_dws_x64_map(st3);
     let cold_ir = reverse(nth(1, st3));
     let ir_raw = xa_rev_prepend(nth(0, st3), cold_ir);
     let cold_first = (if cold_ir.is_none() { None } else { head(cold_ir) });
@@ -1735,7 +1736,14 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         tail(ccw_res)
     );
     let fx_res = xa_be_x64_fix_ext_jcc(head(sw_res), fr, tail(sw_res), (!(al_eq(ir_rcs, ir_peep))));
-    cons(xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(head(fx_res), None), tail(fx_res)), tail(fx_res))
+    cons(
+        xa_dws_x64_label(
+            xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(head(fx_res), None), tail(fx_res)),
+            dbg_m,
+            fn_lbl
+        ),
+        xa_dws_x64_reset(tail(fx_res))
+    )
 }
 
 /// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

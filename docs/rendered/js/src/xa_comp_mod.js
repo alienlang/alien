@@ -18812,7 +18812,7 @@ function xaAirM4bWorkerCmod(mod, prof) {
     xaCmodXcmpure(mod),
     xaCmodO2P(mod),
     xaCmodXcmqlbls(mod),
-    null
+    xaCmodXcmdbg(mod)
   );
 }
 

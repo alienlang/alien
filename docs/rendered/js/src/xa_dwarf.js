@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 119 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -240,12 +240,12 @@ function xaDwSkipDatum(s, i, n, depth) {
   }
 }
 
-/** Drop the backslashes of a bar-symbol body (each escapes the byte after it). */
+/** Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself). */
 function xaDwUnbar(s, i, n, acc) {
   if ((i >= n)) {
     return xaDwJoin(reverse(acc));
   } else if (((al_at(s, i) === 92n) && (al_wrap((i + 1n)) < n))) {
-    return xaDwUnbar(s, al_wrap((i + 2n)), n, cons(al_sub(s, al_wrap((i + 1n)), al_wrap((i + 2n))), acc));
+    return xaDwUnbar(s, al_wrap((i + 2n)), n, cons(xaStdUnesc(al_sub(s, al_wrap((i + 1n)), al_wrap((i + 2n)))), acc));
   } else {
     return xaDwUnbar(s, al_wrap((i + 1n)), n, cons(al_sub(s, i, al_wrap((i + 1n))), acc));
   }
@@ -610,7 +610,7 @@ function xaDwOffLineMap(offs, lines, m) {
   }
 }
 
-/** True for a code label that starts a function (not a local block or jump-table landing label). */
+/** True for a code label that starts a function (not a local block, jump-table landing or `-g` statement label). */
 function xaDwFnLabelP(lbl) {
   return (
     stringp(lbl) &&
@@ -620,11 +620,23 @@ function xaDwFnLabelP(lbl) {
         al_bool((!(al_at(lbl, 0n) === 46n))) &&
         (
           al_bool((!(al_truthy(xaDwPrefixP(lbl, "xjta_"))))) &&
-          al_bool((!(al_truthy(xaDwPrefixP(lbl, "xjtd_")))))
+          (
+            al_bool((!(al_truthy(xaDwPrefixP(lbl, "xjtd_"))))) &&
+            al_bool((!(al_truthy(xaDwPrefixP(lbl, "xdbg_")))))
+          )
         )
       )
     )
   );
+}
+
+/** Address of a label-table value: a number (x86-64) or `(address . code-p)` (AArch64). */
+function xaDwLblAddr(v) {
+  if (pairp(v)) {
+    return head(v);
+  } else {
+    return v;
+  }
 }
 
 /** Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map. */
@@ -633,7 +645,7 @@ function xaDwCodeLabels(lbls, tbl, lo, hi, m) {
     return m;
   } else {
     const l = head(lbls);
-    const a = (stringp(l) ? tbl.get(l) : null);
+    const a = (stringp(l) ? xaDwLblAddr(tbl.get(l)) : null);
     if ((numberp(a) && (a >= lo) && (a < hi) && al_truthy(xaDwFnLabelP(l)))) {
       return xaDwCodeLabels(tail(lbls), tbl, lo, hi, mapPut(m, a, cons(l, m.get(a))));
     } else {
@@ -653,38 +665,63 @@ function xaDwFidNames(names, funs, m) {
 }
 
 /**
- * Lambda index -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` / `xclo_lam_t_<idx>`
- * closure labels of the label table.
+ * `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
+ * definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
+ */
+function xaDwChunkSplit(l) {
+  if ((al_truthy(xaDwPrefixP(l, "_c")) && (al_len(l) > 3n))) {
+    const us = stringFind(l, "_", 2n);
+    if (((us > 2n) && (!(xaDwDigits(al_sub(l, 0n, us), 2n) === null)))) {
+      return cons(al_sub(l, 0n, al_wrap((us + 1n))), al_sub(l, al_wrap((us + 1n)), al_len(l)));
+    } else {
+      return cons("", l);
+    }
+  } else {
+    return cons("", l);
+  }
+}
+
+/**
+ * Lambda key (chunk prefix and index) -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` /
+ * `xclo_lam_t_<idx>` closure labels of the label table, chunk-prefixed or not.
  */
 function xaDwLamOwners(lbls, m) {
   if ((lbls === null)) {
     return m;
   } else {
     const l = head(lbls);
-    if ((stringp(l) && al_truthy(xaDwPrefixP(l, "xclo_lam_t_")))) {
-      const idx = xaDwDigits(l, 11n);
-      return xaDwLamOwners(tail(lbls), ((idx === null) ? m : mapPut(m, idx, -1n)));
-    } else if ((stringp(l) && al_truthy(xaDwPrefixP(l, "xclo_lam_f")))) {
-      const us = stringFind(l, "_", 10n);
-      const fid = ((us < 0n) ? null : xaDwDigits(al_sub(l, 0n, us), 10n));
-      const idx = ((us < 0n) ? null : xaDwDigits(l, al_wrap((us + 1n))));
-      return xaDwLamOwners(tail(lbls), (((fid === null) || (idx === null)) ? m : mapPut(m, idx, fid)));
+    const cs = (stringp(l) ? xaDwChunkSplit(l) : cons("", ""));
+    const r = tail(cs);
+    if (al_truthy(xaDwPrefixP(r, "xclo_lam_t_"))) {
+      const idx = xaDwDigits(r, 11n);
+      return xaDwLamOwners(tail(lbls), ((idx === null) ? m : mapPut(m, xaDwLamKey(head(cs), idx), -1n)));
+    } else if (al_truthy(xaDwPrefixP(r, "xclo_lam_f"))) {
+      const us = stringFind(r, "_", 10n);
+      const fid = ((us < 0n) ? null : xaDwDigits(al_sub(r, 0n, us), 10n));
+      const idx = ((us < 0n) ? null : xaDwDigits(r, al_wrap((us + 1n))));
+      return xaDwLamOwners(tail(lbls), (((fid === null) || (idx === null)) ? m : mapPut(m, xaDwLamKey(head(cs), idx), fid)));
     } else {
       return xaDwLamOwners(tail(lbls), m);
     }
   }
 }
 
+/** Key of lambda `idx` of the lowering chunk with label prefix `pfx`. */
+function xaDwLamKey(pfx, idx) {
+  return (pfx + numberToString(idx));
+}
+
 /**
- * Source name of a user-code label (`xfn_<fid>`, `xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil for any
- * other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
+ * Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
+ * for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
  */
 function xaDwUserName(lbl, fidn, lamo) {
   if (al_equal(lbl, "xfn___air_top_init")) {
     return "__air_top_init";
-  } else if (al_truthy(xaDwPrefixP(lbl, "xfn_lam_"))) {
-    const idx = xaDwDigits(lbl, 8n);
-    const ofid = ((idx === null) ? null : lamo.get(idx));
+  } else if (al_truthy(xaDwPrefixP(tail(xaDwChunkSplit(lbl)), "xfn_lam_"))) {
+    const cs = xaDwChunkSplit(lbl);
+    const idx = xaDwDigits(tail(cs), 8n);
+    const ofid = ((idx === null) ? null : lamo.get(xaDwLamKey(head(cs), idx)));
     const owner = ((ofid === null) ? null : ((ofid < 0n) ? "toplevel" : fidn.get(ofid)));
     if ((idx === null)) {
       return null;
@@ -880,11 +917,11 @@ function xaDwFallbackLine(u, km, ks, fm) {
   const hif = ((hi < 0n) ? null : km.get(hi));
   const file = (al_truthy(lof) ? head(lof) : (al_truthy(hif) ? head(hif) : 1n));
   const lol = ((al_truthy(lof) && (head(lof) === file)) ? tail(lof) : 0n);
-  const hil = ((al_truthy(hif) && (head(hif) === file)) ? tail(hif) : 4611686018427387903n);
+  const hil = ((al_truthy(hif) && (head(hif) === file)) ? tail(hif) : 1073741823n);
   const between = xaDwFormBetween(fm.get(file), lol, hil);
   return cons(
     file,
-    ((between > 0n) ? between : ((lol > 0n) ? lol : ((hil < 4611686018427387903n) ? hil : (() => {
+    ((between > 0n) ? between : ((lol > 0n) ? lol : ((hil < 1073741823n) ? hil : (() => {
       const fs = fm.get(file);
       if ((fs === null)) {
         return 1n;
@@ -1201,7 +1238,7 @@ function xaDwDisplay(dbg) {
 
 /** Producer string of the compile units. */
 function xaDwProducer() {
-  return "Alien compiler (alien -g, DWARF 4 function-level lines)";
+  return "Alien compiler (alien -g, DWARF 4 statement lines)";
 }
 
 /**
@@ -1212,7 +1249,11 @@ function xaDwLang() {
   return 32768n;
 }
 
-/** The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without. */
+/**
+ * The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
+ * subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
+ * location, 7 base type.
+ */
 function xaDwAbbrev() {
   return xaDwcBytes(
     reverse(
@@ -1262,10 +1303,81 @@ function xaDwAbbrev() {
         6n,
         0n,
         0n,
+        4n,
+        46n,
+        1n,
+        3n,
+        8n,
+        58n,
+        15n,
+        59n,
+        15n,
+        17n,
+        1n,
+        18n,
+        6n,
+        0n,
+        0n,
+        5n,
+        5n,
+        0n,
+        3n,
+        8n,
+        73n,
+        19n,
+        2n,
+        23n,
+        0n,
+        0n,
+        6n,
+        5n,
+        0n,
+        3n,
+        8n,
+        73n,
+        19n,
+        0n,
+        0n,
+        7n,
+        36n,
+        0n,
+        3n,
+        8n,
+        62n,
+        11n,
+        11n,
+        11n,
+        0n,
+        0n,
         0n
       ]
     )
   );
+}
+
+/**
+ * DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
+ * fixnums).
+ */
+function xaDwBaseTypeDie() {
+  return xaDwJoin([xaDwU8(7n), xaDwCstr("aln_value"), xaDwU8(5n), xaDwU8(8n)]);
+}
+
+/** DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`. */
+function xaDwParamDies(ps, ty, acc) {
+  if ((ps === null)) {
+    return xaDwJoin(reverse(acc));
+  } else {
+    const p = head(ps);
+    return xaDwParamDies(tail(ps), ty, cons(
+      (
+        (tail(p) === null)
+          ? xaDwJoin([xaDwU8(6n), xaDwCstr(head(p)), xaDwU32(ty)])
+          : xaDwJoin([xaDwU8(5n), xaDwCstr(head(p)), xaDwU32(ty), xaDwU32(tail(p))])
+      ),
+      acc
+    ));
+  }
 }
 
 /** DIE bytes of one function record. */
@@ -1289,20 +1401,40 @@ function xaDwSubprogramDie(f) {
   }
 }
 
-/** DIE byte strings of the function records, in order. */
-function xaDwSubprogramDies(fs, acc) {
+/** DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`. */
+function xaDwSubprogramDieParams(f, ps, ty) {
+  return xaDwJoin([
+    xaDwU8(4n),
+    xaDwCstr(al_at(f, 2n)),
+    xaDwUleb(al_at(f, 4n)),
+    xaDwUleb(al_at(f, 5n)),
+    xaDwU64(al_at(f, 0n)),
+    xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n)))),
+    xaDwParamDies(ps, ty, null),
+    xaDwU8(0n)
+  ]);
+}
+
+/**
+ * DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
+ * the CU has no parameter information).
+ */
+function xaDwSubprogramDies(fs, pm, ty, acc) {
   if ((fs === null)) {
     return reverse(acc);
   } else {
-    return xaDwSubprogramDies(tail(fs), cons(xaDwSubprogramDie(head(fs)), acc));
+    const f = head(fs);
+    const ps = ((al_truthy(pm) && (al_at(f, 5n) > 0n)) ? pm.get(al_at(f, 0n)) : null);
+    return xaDwSubprogramDies(tail(fs), pm, ty, cons(((ps === null) ? xaDwSubprogramDie(f) : xaDwSubprogramDieParams(f, ps, ty)), acc));
   }
 }
 
 /**
  * One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
- * list at `ranges-off`, its line program at `line-off`) and the subprograms of `fs`.
+ * list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
+ * and the subprograms of `fs`.
  */
-function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff) {
+function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, pm) {
   const cu = xaDwJoin([
     xaDwU8(1n),
     xaDwCstr(xaDwProducer()),
@@ -1313,7 +1445,9 @@ function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff) {
     xaDwU32(rangesOff),
     xaDwU32(lineOff)
   ]);
-  const body = xaDwJoin(cons(cu, append(xaDwSubprogramDies(fs, null), [xaDwU8(0n)])));
+  const ty = al_wrap((11n + al_len(cu)));
+  const bt = ((pm === null) ? null : [xaDwBaseTypeDie()]);
+  const body = xaDwJoin(cons(cu, append(bt, append(xaDwSubprogramDies(fs, pm, ty, null), [xaDwU8(0n)]))));
   const hdr = xaDwJoin([xaDwU16(4n), xaDwU32(0n), xaDwU8(8n)]);
   return xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]);
 }
@@ -1367,40 +1501,76 @@ function xaDwLineClose(st) {
   return xaDwJoin([xaDwU8(2n), xaDwUleb(al_wrap((nth(3n, st) - head(st)))), xaDwU8(0n), xaDwUleb(1n), xaDwU8(1n)]);
 }
 
-/** Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`). */
-function xaDwLineRow(f, st) {
+/** Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there). */
+function xaDwLineRowAt(addr, file, line, st) {
   const file0 = ((st === null) ? 1n : nth(1n, st));
   const line0 = ((st === null) ? 1n : nth(2n, st));
   return xaDwJoin([
     (
       (st === null)
-        ? xaDwJoin([xaDwU8(0n), xaDwUleb(9n), xaDwU8(2n), xaDwU64(al_at(f, 0n))])
-        : (xaDwU8(2n) + xaDwUleb(al_wrap((al_at(f, 0n) - head(st)))))
+        ? xaDwJoin([xaDwU8(0n), xaDwUleb(9n), xaDwU8(2n), xaDwU64(addr)])
+        : (xaDwU8(2n) + xaDwUleb(al_wrap((addr - head(st)))))
     ),
-    ((file0 === al_at(f, 4n)) ? "" : (xaDwU8(4n) + xaDwUleb(al_at(f, 4n)))),
-    ((line0 === al_at(f, 5n)) ? "" : (xaDwU8(3n) + xaDwSleb(al_wrap((al_at(f, 5n) - line0))))),
+    ((file0 === file) ? "" : (xaDwU8(4n) + xaDwUleb(file))),
+    ((line0 === line) ? "" : (xaDwU8(3n) + xaDwSleb(al_wrap((line - line0))))),
     xaDwU8(1n)
   ]);
 }
 
+/** Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`). */
+function xaDwLineRow(f, st) {
+  return xaDwLineRowAt(al_at(f, 0n), al_at(f, 4n), al_at(f, 5n), st);
+}
+
+/** Statement rows `ss` (ascending `(addr . src)`) from the first one at or after `lo`. */
+function xaDwRowsFrom(ss, lo) {
+  if ((pairp(ss) && (head(head(ss)) < lo))) {
+    return xaDwRowsFrom(tail(ss), lo);
+  } else {
+    return ss;
+  }
+}
+
 /**
- * Line-program rows for the records `fs` (ascending): one sequence per contiguous run of records with a known
- * line. `st` is nil outside a sequence, else `(addr file line end)`; returns the reversed list of byte strings.
+ * Emit the statement rows of `ss` below `end` into the open sequence `st` (one row wherever the position moves to
+ * another line); returns `(remaining-rows st acc)`.
  */
-function xaDwLineRows(fs, st, acc) {
+function xaDwStmtRows(ss, end, st, acc) {
+  if (((ss === null) || (head(head(ss)) >= end))) {
+    return [ss, st, acc];
+  } else {
+    const a = head(head(ss));
+    const file = xaDwsSrcFile(tail(head(ss)));
+    const line = xaDwsSrcLine(tail(head(ss)));
+    if (((a <= head(st)) || ((file === nth(1n, st)) && (line === nth(2n, st))))) {
+      return xaDwStmtRows(tail(ss), end, st, acc);
+    } else {
+      return xaDwStmtRows(tail(ss), end, [a, file, line, nth(3n, st)], cons(xaDwLineRowAt(a, file, line, st), acc));
+    }
+  }
+}
+
+/**
+ * Line-program rows for the records `fs` (ascending) and statement rows `ss`: one sequence per contiguous run of
+ * records with a known line, each record's definition row followed by its statement rows. `st` is nil outside a
+ * sequence, else `(addr file line end)`; returns the reversed list of byte strings.
+ */
+function xaDwLineRows(fs, ss, st, acc) {
   if (((fs === null) && (st === null))) {
     return acc;
   } else if (((fs === null) ||
     (al_at(head(fs), 5n) === 0n) ||
     (pairp(st) && (!(nth(3n, st) === al_at(head(fs), 0n)))))) {
     if ((st === null)) {
-      return xaDwLineRows(tail(fs), null, acc);
+      return xaDwLineRows(tail(fs), ss, null, acc);
     } else {
-      return xaDwLineRows(fs, null, cons(xaDwLineClose(st), acc));
+      return xaDwLineRows(fs, ss, null, cons(xaDwLineClose(st), acc));
     }
   } else {
     const f = head(fs);
-    return xaDwLineRows(tail(fs), [al_at(f, 0n), al_at(f, 4n), al_at(f, 5n), al_at(f, 1n)], cons(xaDwLineRow(f, st), acc));
+    const st1 = [al_at(f, 0n), al_at(f, 4n), al_at(f, 5n), al_at(f, 1n)];
+    const r = xaDwStmtRows(xaDwRowsFrom(ss, al_wrap((al_at(f, 0n) + 1n))), al_at(f, 1n), st1, cons(xaDwLineRow(f, st), acc));
+    return xaDwLineRows(tail(fs), head(r), head(tail(r)), nth(2n, r));
   }
 }
 
@@ -1415,33 +1585,35 @@ function xaDwLineFiles(paths, acc) {
 
 /**
  * One `.debug_line` program (version 4): header with line base -5, line range 14, opcode base 13, no include
- * directories and the source files `paths`, then the rows of `fs`.
+ * directories and the source files `paths`, then the rows of `fs` and the statement rows `ss`.
  */
-function xaDwLine(fs, paths) {
+function xaDwLine(fs, paths, ss) {
   const fixed = xaDwcBytes(reverse([1n, 1n, 1n, 251n, 14n, 13n, 0n, 1n, 1n, 1n, 1n, 0n, 0n, 0n, 1n, 0n, 0n, 1n, 0n]));
   const hrest = (fixed + xaDwLineFiles(paths, null));
-  const prog = xaDwJoin(reverse(xaDwLineRows(fs, null, null)));
+  const prog = xaDwJoin(reverse(xaDwLineRows(fs, ss, null, null)));
   const afterLen = xaDwJoin([xaDwU16(4n), xaDwU32(al_len(hrest)), hrest, prog]);
   return (xaDwU32(al_len(afterLen)) + afterLen);
 }
 
 /**
- * The four DWARF sections for the program CU (records `ufs`, displayed sources `usrcs`, directory `comp-dir`) and
- * the runtime CU (records `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges)`.
+ * The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
+ * `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
+ * `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
  */
-function xaDwDebugSections(ufs, usrcs, rfs, rsrcs, compDir, rtCompDir) {
-  const l1 = xaDwLine(ufs, usrcs);
-  const l2 = xaDwLine(rfs, rsrcs);
+function xaDwDebugSections(ufs, uss, upar, usrcs, rfs, rsrcs, compDir, rtCompDir) {
+  const l1 = xaDwLine(ufs, usrcs, uss);
+  const l2 = xaDwLine(rfs, rsrcs, null);
   const uRuns = xaDwRuns(ufs, 0n, null, null);
   const rRuns = xaDwRuns(rfs, 0n, null, null);
   const rg1 = xaDwRanges(uRuns, null);
-  const i1 = xaDwCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n);
-  const i2 = xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1));
+  const i1 = xaDwCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, ((upar === null) ? null : head(upar)));
+  const i2 = xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1), null);
   return [
     (i1 + i2),
     (l1 + l2),
     (rg1 + xaDwRanges(rRuns, null)),
-    (xaDwAranges(uRuns, 0n) + xaDwAranges(rRuns, al_len(i1)))
+    (xaDwAranges(uRuns, 0n) + xaDwAranges(rRuns, al_len(i1))),
+    ((upar === null) ? "" : tail(upar))
   ];
 }
 
@@ -1649,7 +1821,15 @@ function xaDwarfFinishElf(cmod, sst, rtdata, udata, noteDesc) {
     return [
       sym("xa-dwarf-capture"),
       xaStreamFinishElfParts(sst, rtdata, udata, 0n, noteDesc),
-      xaCmodXcmfuns(cmod)
+      xaCmodXcmfuns(cmod),
+      (() => {
+        const tt = xaCmodTyptbl(cmod);
+        if (pairp(tt)) {
+          return head(tt);
+        } else {
+          return null;
+        }
+      })()
     ];
   }
 }
@@ -1676,27 +1856,29 @@ function xaDwCfiFuncs(fs, lo, acc) {
 /**
  * Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
  * (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
- * `lay` is `#(code-off code-end data-off data-size data-memsize)`, vbase 0x400000.
+ * `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
  */
 function xaDwElfSections(lay, dw, fs, frames) {
   const codeoff = al_at(lay, 0n);
   const dataoff = al_at(lay, 2n);
   const datasz = al_at(lay, 3n);
+  const dva = al_at(lay, 5n);
   const vb = 4194304n;
   const syms = xaDwFnSyms(fs, null);
   const st = xaDwSymtab(syms, 1n, 1n, [xaDwZeros(24n)], [xaDwU8(0n)]);
   return [
     xaDwSec("", 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, null),
     xaDwSec(".text", 1n, 6n, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1n) - codeoff)), 0n, 0n, 16n, 0n, null),
-    xaDwSec(".data", 1n, 3n, al_wrap((vb + dataoff)), dataoff, datasz, 0n, 0n, 16n, 0n, null),
-    xaDwSec(".bss", 8n, 3n, al_wrap((al_wrap((vb + dataoff)) + datasz)), al_wrap((dataoff + datasz)), al_wrap((al_at(lay, 4n) - datasz)), 0n, 0n, 16n, 0n, null),
+    xaDwSec(".data", 1n, 3n, dva, dataoff, datasz, 0n, 0n, 16n, 0n, null),
+    xaDwSec(".bss", 8n, 3n, al_wrap((dva + datasz)), al_wrap((dataoff + datasz)), al_wrap((al_at(lay, 4n) - datasz)), 0n, 0n, 16n, 0n, null),
     xaDwSec(".debug_abbrev", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, xaDwAbbrev()),
     xaDwSec(".debug_info", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 0n)),
     xaDwSec(".debug_line", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 1n)),
     xaDwSec(".debug_ranges", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 2n)),
     xaDwSec(".debug_aranges", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 3n)),
     xaDwSec(".debug_frame", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 8n, 0n, frames),
-    xaDwSec(".symtab", 2n, 0n, 0n, 0n, 0n, 11n, al_wrap((al_len(syms) + 1n)), 8n, 24n, head(st)),
+    xaDwSec(".debug_loc", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 4n)),
+    xaDwSec(".symtab", 2n, 0n, 0n, 0n, 0n, 12n, al_wrap((al_len(syms) + 1n)), 8n, 24n, head(st)),
     xaDwSec(".strtab", 3n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, tail(st)),
     xaDwSec(".shstrtab", 3n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, "")
   ];
@@ -1705,10 +1887,10 @@ function xaDwElfSections(lay, dw, fs, frames) {
 /**
  * Build the `-g` ELF from a capture: the unchanged image (its header's section-table fields aside) followed by the
  * debug sections. `dbg` is `(comp-dir (program-sources ...) (runtime-sources ...) ((old . new) ...) runtime-root)`,
- * main program source first (see `xa-dw-display`).
+ * main program source first (see `xa-dw-display`); `a64` selects AArch64 code (CFI decoder and registers).
  */
 /** @caps (!fs-ro !try) */
-function xaDwarfElfFromCapture(cap, dbg) {
+function xaDwarfElfFromCapture(cap, dbg, a64) {
   const parts = al_at(cap, 1n);
   const funs = al_at(cap, 2n);
   const usrcs = nth(1n, dbg);
@@ -1730,10 +1912,31 @@ function xaDwarfElfFromCapture(cap, dbg) {
     al_wrap((al_len(rsrcs) + 1n))
   ];
   const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), hi, ctx, null), al_at(sc, 2n));
-  const frames = xaDwcDebugFrame(al_sub(img, codeoff, al_at(parts, 2n)), lo, xaDwCfiFuncs(fs, lo, null));
+  const frames = xaDwcDebugFrame(al_sub(img, codeoff, al_at(parts, 2n)), lo, xaDwCfiFuncs(fs, lo, null), a64);
   const disp = xaDwDisplay(dbg);
-  const dw = xaDwDebugSections(xaDwFilterUser(fs, true, null), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
-  const lay = [codeoff, al_at(parts, 2n), al_at(parts, 3n), al_at(parts, 4n), al_at(parts, 5n)];
+  const ufs = xaDwFilterUser(fs, true, null);
+  const dw = xaDwDebugSections(ufs, xaDwsLabelRows(tbl, lo, hi), (
+    al_truthy(a64)
+      ? null
+      : xaDwlCuParams(
+        ufs,
+        funs,
+        ((al_len(cap) > 3n) ? al_at(cap, 3n) : null),
+        img,
+        4194304n,
+        new Map(),
+        0n,
+        null
+      )
+  ), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
+  const lay = [
+    codeoff,
+    al_at(parts, 2n),
+    al_at(parts, 3n),
+    al_at(parts, 4n),
+    al_at(parts, 5n),
+    ((al_len(parts) > 7n) ? al_at(parts, 7n) : al_wrap((4194304n + al_at(parts, 3n))))
+  ];
   return xaDwAssemble(img, xaDwElfSections(lay, dw, fs, al_at(frames, 0n)));
 }
 
@@ -1759,7 +1962,7 @@ function xaCompileAirM4bElfDbg(forms, capsStr, shk, prof, pure, o2, contracts, t
     null,
     null
   );
-  const mod1c = xaCmodUpd(al_at(hd, 0n), _dbg, true);
+  const mod1c = xaCmodUpd(al_at(hd, 0n), _dbg, xaDwsCtx(nth(1n, dbg)));
   const mres0 = al_at(hd, 1n);
   const r = xaTry(
     (() => {
@@ -1772,7 +1975,7 @@ function xaCompileAirM4bElfDbg(forms, capsStr, shk, prof, pure, o2, contracts, t
       : xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof)
   );
   if ((vecp(cap) && al_eq(al_at(cap, 0n), sym("xa-dwarf-capture")))) {
-    return xaDwarfElfFromCapture(cap, dbg);
+    return xaDwarfElfFromCapture(cap, dbg, null);
   } else {
     throw new Error("-g: internal error: the M4b pipeline dropped the debug-info request");
   }

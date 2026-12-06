@@ -290,7 +290,7 @@ function xacAirDbgArgs(opts, spec) {
 }
 
 /**
- * Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+ * Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
  * was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
  */
 /** @param {XacOpts} opts @returns {unknown} */
@@ -302,8 +302,8 @@ function xacDebugInfoErr(opts) {
     return ("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: " + badMap);
   } else if ((opts.get("debug-info") === null)) {
     return null;
-  } else if (al_truthy(xacNonX64TargetP(opts))) {
-    return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)");
+  } else if ((al_truthy(xacNonX64TargetP(opts)) && (!al_truthy(xacA64TargetP(opts))))) {
+    return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)");
   } else if (al_truthy(opts.get("acr"))) {
     return "-g is not supported with --acr yet";
   } else if ((al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao")))) {
@@ -592,7 +592,11 @@ function xacRunElfCompile(opts, compiler, binPath) {
       const entry = (al_truthy(opts.get("acr-rt-qos")) ? xacAcrRtQosEntry(base) : base);
       return append([compiler, "--call", entry], inFlags, tail_2);
     })() : (al_truthy(opts.get("debug-spec")) ? append(
-      [compiler, "--call", "xa-compile-air-m4b-elf-dbg"],
+      [
+        compiler,
+        "--call",
+        (al_truthy(isA64) ? "xa-compile-air-a64-elf-dbg" : "xa-compile-air-m4b-elf-dbg")
+      ],
       inFlags,
       ["--args", xacAirDbgArgs(opts, opts.get("debug-spec"))],
       tail_2
