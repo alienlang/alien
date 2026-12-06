@@ -28028,7 +28028,7 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 	case alSym("ffi-ptr-null?"):
 		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
 		return (p == 0)
-	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-copy-at"), alSym("ffi-scan-copy-json-str"), alSym("ffi-parse-i64-to"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-copy-at"), alSym("ffi-scan-copy-json-str"), alSym("ffi-parse-i64-to"), alSym("ffi-parse-f64-to"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
 		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	case alSym("sys-fd-read-ptr"), alSym("sys-fd-read-exact-ptr"), alSym("sys-fd-write-ptr"), alSym("sys-fd-read-bytes"), alSym("sys-fd-write-bytes"):
 		return xaeRaise(alCat("IO error: cannot execute raw-fd I/O builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -28678,6 +28678,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("ffi-copy-at"),
 			alSym("ffi-scan-copy-json-str"),
 			alSym("ffi-parse-i64-to"),
+			alSym("ffi-parse-f64-to"),
 			alSym("ffi-read-u8"),
 			alSym("ffi-write-u8"),
 			alSym("ffi-memcpy"),
@@ -28786,6 +28787,7 @@ func xaeMakePureEnv() []any {
 			alSym("ffi-copy-at"),
 			alSym("ffi-scan-copy-json-str"),
 			alSym("ffi-parse-i64-to"),
+			alSym("ffi-parse-f64-to"),
 			alSym("ffi-read-u8"),
 			alSym("ffi-write-u8"),
 			alSym("ffi-memcpy"),

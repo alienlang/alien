@@ -563,6 +563,7 @@ export function xaAirRtBcloTable(): unknown {
     ["ffi_copy_at", 5n, "rt_ffi_copy_at"],
     ["ffi_scan_copy_json_str", 6n, "rt_ffi_scan_copy_json_str"],
     ["ffi_parse_i64_to", 5n, "rt_ffi_parse_i64_to"],
+    ["ffi_parse_f64_to", 5n, "rt_ffi_parse_f64_to"],
     ["ffi_read_f64_vec", 2n, "rt_ffi_read_f64_vec"],
     ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
     ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],

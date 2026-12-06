@@ -702,6 +702,7 @@
     ((equal name "ffi-memset")      (list 3 "rt_ffi_memset" "rt_clo_ffi_memset")) ((equal name "ffi-span-eq") (list 3 "rt_ffi_span_eq" "rt_clo_ffi_span_eq")) ((equal name "ffi-copy-at") (list 5 "rt_ffi_copy_at" "rt_clo_ffi_copy_at"))
     ((equal name "ffi-scan-copy-json-str") (list 6 "rt_ffi_scan_copy_json_str" "rt_clo_ffi_scan_copy_json_str"))
     ((equal name "ffi-parse-i64-to") (list 5 "rt_ffi_parse_i64_to" "rt_clo_ffi_parse_i64_to"))
+    ((equal name "ffi-parse-f64-to") (list 5 "rt_ffi_parse_f64_to" "rt_clo_ffi_parse_f64_to"))
     ((equal name "ffi-read-f64-vec")       (list 2 "rt_ffi_read_f64_vec" "rt_clo_ffi_read_f64_vec"))
     ((equal name "ffi-read-f64-vec-into!") (list 3 "rt_ffi_read_f64_vec_into" "rt_clo_ffi_read_f64_vec_into"))
     ((equal name "ffi-write-f64-vec")      (list 3 "rt_ffi_write_f64_vec" "rt_clo_ffi_write_f64_vec"))
@@ -2368,7 +2369,7 @@
                    "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr"
                    "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
     ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes") 1 0))
-    ((and (equal argc 5) (xa-str-in hname "ffi-copy-at" "ffi-parse-i64-to")) 1)
+    ((and (equal argc 5) (xa-str-in hname "ffi-copy-at" "ffi-parse-i64-to" "ffi-parse-f64-to")) 1)
     ((and (equal argc 6) (equal hname "ffi-scan-copy-json-str")) 1)
     (t 0)))
 

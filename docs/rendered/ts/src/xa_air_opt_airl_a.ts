@@ -2780,7 +2780,10 @@ export function xaAirOptLSbposRtGatedP(rtn: unknown): unknown {
                     al_equal(rtn, "rt_ffi_read_i64") ||
                     (
                       al_equal(rtn, "rt_ffi_write_i64") ||
-                      (al_equal(rtn, "rt_ffi_read_f64") || al_equal(rtn, "rt_ffi_write_f64"))
+                      (
+                        al_equal(rtn, "rt_ffi_read_f64") ||
+                        (al_equal(rtn, "rt_ffi_write_f64") || al_equal(rtn, "rt_ffi_parse_f64_to"))
+                      )
                     )
                   )
                 )

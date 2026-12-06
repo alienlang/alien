@@ -1847,6 +1847,8 @@ pub fn xa_air_op_info_v(op: Val) -> Val {
         vec!["l", "op", 1, 2, 0, 0]
     } else if (op == "v.cmpeq") {
         vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.cmpgt") {
+        vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.movemask") {
         vec!["l", "op", 1, 2, 0, 0]
     } else if (op == "v.reduce") {
