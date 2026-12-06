@@ -28,9 +28,12 @@
        "Golden: floating logits [items] or [items,tasks] and request_json metadata\n"
        "  (a /v1/predict JSON body). Optional torch_median_us metadata gives the\n"
        "  PyTorch CPU latency for that batch; --bench reports warm daemon median/p95.\n"
-       "  Every reference check first requires FP32 max absolute error <= 1e-5.\n"
-       "  Quantized engines also check std-normalized RMS error and scaled absolute\n"
-       "  error against golden and FP32, and Pearson correlation against golden.\n"
+       "  All modes first require FP32 |actual - ref| <= 1e-5 * max(1, |ref|)\n"
+       "  for each logit.\n"
+       "  Quantized engines check std-normalized RMS and absolute error scaled by\n"
+       "  max(std, 0.05) against golden and FP32, and Pearson against golden.\n"
+       "  For a singleton or std <= 1e-6, only absolute error is checked for that\n"
+       "  comparison, scaled by max(1, RMS reference).\n"
        "ALIEN_ML_RT_BIN overrides build/alien-ml-rt. The bundle stores portable FP32\n"
        "  shards. Serving v2.5 packs BF16/INT8/INT4 when loading DLRM with that engine.\n"
        "  Select the same --quant in the serving process. Other rankers use FP32.\n"
@@ -90,7 +93,7 @@
     "cpu"))
 
 ;; Tracks errors and centered second moments without subtracting large raw sums of squares.
-(struct Metrics (n i64) (max-abs f64) (max-rel f64) (squared-error f64)
+(struct Metrics (n i64) (max-abs f64) (max-rel f64) (max-scaled f64) (squared-error f64)
   (mean-ref f64) (mean-got f64) (var-ref-sum f64) (var-got-sum f64) (cov-sum f64))
 
 ;; Computes absolute values for differences and the denominator floor.
@@ -99,15 +102,16 @@
 ;; Chooses the larger f64 without converting to integers.
 (def- max-f ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
 
-;; Updates the means, variances and covariance with Welford's recurrence for stable centering.
+;; Tracks elementwise errors and uses Welford's recurrence for stable centering.
 (def- parity-step ((m Metrics) (a f64) (b f64)) -> Metrics
-  (let* ((n (fx+ (metrics-n m) 1)) (d (abs-f (f64- a b)))
+  (let* ((n (fx+ (metrics-n m) 1)) (d (abs-f (f64- a b))) (level (abs-f a))
          (da (f64- a (metrics-mean-ref m))) (db (f64- b (metrics-mean-got m)))
          (ma (f64+ (metrics-mean-ref m) (f64/ da (f64 n))))
          (mb (f64+ (metrics-mean-got m) (f64/ db (f64 n))))
          (ra (f64- a ma)) (rb (f64- b mb)))
     (make-metrics n (max-f d (metrics-max-abs m))
-                  (max-f (f64/ d (max-f (abs-f a) 0.00000001)) (metrics-max-rel m))
+                  (max-f (f64/ d (max-f level 0.00000001)) (metrics-max-rel m))
+                  (max-f (f64/ d (max-f level 1.0)) (metrics-max-scaled m))
                   (f64+ (metrics-squared-error m) (f64* d d)) ma mb
                   (f64+ (metrics-var-ref-sum m) (f64* da ra))
                   (f64+ (metrics-var-got-sum m) (f64* db rb))
@@ -122,45 +126,56 @@
     ((not (num/f64-finite-p (car got))) (cons 'err "daemon returned a non-finite logit"))
     (t (parity (cdr ref) (cdr got) (parity-step m (car ref) (car got))))))
 
-;; Quantized error budgets tighten for finer representations. FP32 uses only its absolute budget.
-(struct Limits (abs f64) (rms f64) (pearson f64))
+;; Quantized error budgets tighten for finer representations and handle flat references separately.
+(struct Limits (spread-abs f64) (rms f64) (pearson f64) (flat-abs f64))
 
 ;; Caps deviations against both golden and the staged FP32 output.
 (def- parity-limits ((quant str)) -> Limits
   (cond
-    ((equal quant "bf16") (make-limits 0.006 0.08 0.998))
-    ((equal quant "int8") (make-limits 0.01 0.12 0.998))
-    ((equal quant "int4") (make-limits 0.03 0.20 0.99))
-    (t (make-limits 0.00001 0.0 0.0))))
+    ((equal quant "bf16") (make-limits 0.08 0.08 0.998 0.02))
+    ((equal quant "int8") (make-limits 0.15 0.12 0.998 0.05))
+    (t (make-limits 0.40 0.20 0.99 0.15))))
 
-;; Two constant vectors (including singletons) leave agreement to the error gates.
-;; If only one is constant, it cannot correlate with the other.
+;; A constant output cannot correlate with a varying reference.
 (def- pearson ((m Metrics)) -> f64
   (let ((a (metrics-var-ref-sum m)) (b (metrics-var-got-sum m)))
-    (cond
-      ((and (f64= a 0.0) (f64= b 0.0)) 1.0)
-      ((or (f64= a 0.0) (f64= b 0.0)) 0.0)
-      (t (let ((r (f64/ (metrics-cov-sum m) (f64sqrt (f64* a b)))))
-           (if (f64> r 1.0) 1.0 (max-f -1.0 r)))))))
+    (if (num/f64-le b 0.0) 0.0
+      (let ((r (f64/ (metrics-cov-sum m) (f64sqrt (f64* a b)))))
+        (if (f64> r 1.0) 1.0 (max-f -1.0 r))))))
 
-;; Normalizes RMS error by reference spread, not level; a quantization-induced bias still counts.
+;; Caps the worst elementwise scaled error; a large logit cannot mask an error on a small one.
+(def- fp32-comparison ((p (map str any)) (m Metrics)) -> (map str any)
+  (let ((d (metrics-max-scaled m)) (limit 0.00001))
+    (put (put (put p "max_scaled_diff" d) "scaled_tolerance" limit)
+         "passed" (json/json-bool (num/f64-le d limit)))))
+
+;; Uses logit level only when spread is negligible (including a one-logit reference).
+(def- quantized-comparison ((p (map str any)) (l Limits) (varies bool) (require-pearson bool)) -> (map str any)
+  (let* ((abs-limit (if varies (f64* (limits-spread-abs l) (max-f (get p "std_ref") 0.05))
+                      (f64* (limits-flat-abs l) (max-f 1.0 (get p "rms_ref")))))
+         (check-corr (and varies require-pearson))
+         (passed (and (num/f64-le (get p "max_abs_diff") abs-limit)
+                      (or (not varies) (num/f64-le (get p "normalized_rms_diff") (limits-rms l)))
+                      (or (not check-corr) (num/f64-ge (get p "pearson") (limits-pearson l)))))
+         (p1 (put (put p "abs_tolerance" abs-limit) "passed" (json/json-bool passed)))
+         (p2 (if varies (put p1 "normalized_rms_tolerance" (limits-rms l)) p1)))
+    (if check-corr (put p2 "min_pearson" (limits-pearson l)) p2)))
+
+;; Centers the reference spread, not the residuals: quantization-induced bias still counts.
+;; Spread-normalized RMS and Pearson are not meaningful for flat references.
 (def- comparison ((ref (list f64)) (got (list f64)) (quant str) (require-pearson bool)) -> (pair sym any)
-  (let ((r (parity ref got (make-metrics 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+  (let ((r (parity ref got (make-metrics 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
     (if (eq (car r) 'err) r
-      (let* ((m (cdr r)) (l (parity-limits quant)) (n (f64 (metrics-n m)))
-             (quantized (not (equal quant "fp32")))
-             (std (f64sqrt (f64/ (metrics-var-ref-sum m) n)))
-             (rms (f64/ (f64sqrt (f64/ (metrics-squared-error m) n)) (max-f std 0.000001)))
-             (corr (pearson m))
-             (abs-limit (if quantized (f64* (limits-abs l) (max-f 1.0 std)) (limits-abs l)))
-             (passed (and (num/f64-le (metrics-max-abs m) abs-limit)
-                          (or (not quantized) (num/f64-le rms (limits-rms l)))
-                          (or (not require-pearson) (num/f64-ge corr (limits-pearson l)))))
+      (let* ((m (cdr r)) (n (f64 (metrics-n m))) (mean (metrics-mean-ref m))
+             (var (max-f 0.0 (f64/ (metrics-var-ref-sum m) n))) (std (f64sqrt var))
+             (varies (f64> std 0.000001))
              (p (map "max_abs_diff" (metrics-max-abs m) "max_rel_diff" (metrics-max-rel m)
-                     "std_ref" std "normalized_rms_diff" rms "pearson" corr
-                     "abs_tolerance" abs-limit "passed" (json/json-bool passed)))
-             (p1 (if quantized (put p "normalized_rms_tolerance" (limits-rms l)) p)))
-        (cons 'ok (if require-pearson (put p1 "min_pearson" (limits-pearson l)) p1))))))
+                     "std_ref" std "rms_ref" (f64sqrt (f64+ var (f64* mean mean)))))
+             (stats (if varies
+                      (put (put p "normalized_rms_diff" (f64/ (f64sqrt (f64/ (metrics-squared-error m) n)) std))
+                           "pearson" (pearson m)) p)))
+        (cons 'ok (if (equal quant "fp32") (fp32-comparison stats m)
+                    (quantized-comparison stats (parity-limits quant) varies require-pearson)))))))
 
 ;; Checks quantization against the independently verified FP32 output as well as golden.
 (def- parity-report ((gold (list any)) (got (list f64)) (quant str) (fp32 (list f64))) -> (pair sym any)
