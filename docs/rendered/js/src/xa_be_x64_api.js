@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 182 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 212 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2683,12 +2683,57 @@ function xaBeX64RtNhrP(callee) {
   );
 }
 
+/** Names of the raw-ABI module leaves (`no-tc`, such as Alien-S `call-leaf` targets) among the functions being compiled. */
+function xaBeX64LeafFns(funcs, m) {
+  if ((funcs === null)) {
+    return m;
+  } else if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(funcs)), "no-tc"))) {
+    return xaBeX64LeafFns(tail(funcs), mapPut(m, xaAirFnName(head(funcs)), true));
+  } else {
+    return xaBeX64LeafFns(tail(funcs), m);
+  }
+}
+
+/**
+ * A non-safepoint `call.rt` (site `nogc` hint, no GC/alloc/io effects) to a `no-tc` leaf compiled in the same module:
+ * the callee runs without an Alien thread context, so it cannot reach the collector, and the caller's analysis may
+ * treat the site as an ordinary call-graph edge whose callee body is then checked transitively.
+ */
+function xaBeX64LeafCallP(op, callee, attrs, leafM) {
+  return (
+    (!(leafM === null))
+      ? (
+        al_equal(op, "call.rt")
+          ? (
+            leafM.has(callee)
+              ? (
+                pairp(attrs)
+                  ? (() => {
+                    const ng = xaAirVGetAttr(attrs, "nogc");
+                    return (
+                      al_bool((!(ng === null))) &&
+                      (
+                        al_bool((!(tail(ng) === null))) &&
+                        al_bool(((tail(xaAirVAttrEffMask(attrs, 0n, null)) & 28n) === 0n))
+                      )
+                    );
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /**
  * Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
  * and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
  */
 // local
-function xaBeX64NhrCallDeps(op, args, attrs, deps) {
+function xaBeX64NhrCallDeps(op, args, attrs, deps, leafM) {
   const callee = xaAirVCalleeName(args);
   if (((callee === null) || al_truthy(xaAirVHasAttrP(attrs, "safepoint")))) {
     return null;
@@ -2696,6 +2741,8 @@ function xaBeX64NhrCallDeps(op, args, attrs, deps) {
     return cons(callee, (al_eq(deps, true) ? null : deps));
   } else if (al_truthy(xaBeX64RtNhrP(callee))) {
     return deps;
+  } else if (al_truthy(xaBeX64LeafCallP(op, callee, attrs, leafM))) {
+    return cons(callee, (al_eq(deps, true) ? null : deps));
   } else {
     return null;
   }
@@ -2703,13 +2750,13 @@ function xaBeX64NhrCallDeps(op, args, attrs, deps) {
 
 /** Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get). */
 // local
-function xaBeX64NhrInstDeps(insts, i, n, deps) {
+function xaBeX64NhrInstDeps(insts, i, n, deps, leafM) {
   if (((deps === null) || (i >= n))) {
     return deps;
   } else {
     const ins = xaAirVInstAt(insts, i);
     const op = al_str(xaAirInstOp(ins));
-    const d1 = ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "call.rt")) ? xaBeX64NhrCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps) : ((al_equal(op, "h.const") || al_equal(op, "h.refine")) ? deps : (al_truthy(stringEqAt(op, 0n, "v.")) ? deps : ((al_truthy(stringEqAt(op, 0n, "l.")) &&
+    const d1 = ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "call.rt")) ? xaBeX64NhrCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps, leafM) : ((al_equal(op, "h.const") || al_equal(op, "h.refine")) ? deps : (al_truthy(stringEqAt(op, 0n, "v.")) ? deps : ((al_truthy(stringEqAt(op, 0n, "l.")) &&
       (!(al_equal(op, "l.alloc") ||
         al_equal(op, "l.alloc.fill") ||
         al_equal(op, "l.gc.poll") ||
@@ -2722,13 +2769,13 @@ function xaBeX64NhrInstDeps(insts, i, n, deps) {
         al_equal(op, "l.hp.set") ||
         al_equal(op, "l.hl.get") ||
         al_equal(op, "l.hl.set")))) ? deps : null))));
-    return xaBeX64NhrInstDeps(insts, al_wrap((i + 1n)), n, d1);
+    return xaBeX64NhrInstDeps(insts, al_wrap((i + 1n)), n, d1, leafM);
   }
 }
 
 /** Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls). */
 // local
-function xaBeX64NhrBlkDeps(blocks, i, n, deps) {
+function xaBeX64NhrBlkDeps(blocks, i, n, deps, leafM) {
   if (((deps === null) || (i >= n))) {
     return deps;
   } else {
@@ -2737,26 +2784,26 @@ function xaBeX64NhrBlkDeps(blocks, i, n, deps) {
     const tm = xaAirBlkTerm(blk);
     const op = al_str(xaAirTermOp(tm));
     const args = xaAirTermArgs(tm);
-    const d1 = (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) ? null : ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "tailcall.rt")) ? xaBeX64NhrCallDeps(op, args, xaAirTermAttrs(tm), deps) : ((al_equal(op, "ret") ||
+    const d1 = (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) ? null : ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "tailcall.rt")) ? xaBeX64NhrCallDeps(op, args, xaAirTermAttrs(tm), deps, leafM) : ((al_equal(op, "ret") ||
       al_equal(op, "jump") ||
       al_equal(op, "br") ||
       al_equal(op, "switch") ||
       al_equal(op, "unreachable")) ? deps : ((al_equal(op, "trap") && (!(al_equal(al_str(xaAirVOpArg1(head(args))), "user")))) ? deps : null))));
-    return xaBeX64NhrBlkDeps(blocks, al_wrap((i + 1n)), n, xaBeX64NhrInstDeps(ins, 0n, xaAirVNinsts(ins), d1));
+    return xaBeX64NhrBlkDeps(blocks, al_wrap((i + 1n)), n, xaBeX64NhrInstDeps(ins, 0n, xaAirVNinsts(ins), d1, leafM), leafM);
   }
 }
 
 /** Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning. */
 // local
-function xaBeX64NhrInit(funcs, candidates, edges) {
+function xaBeX64NhrInit(funcs, candidates, edges, leafM) {
   if ((funcs === null)) {
     return cons(candidates, edges);
   } else {
     const fn = head(funcs);
     const nm = xaAirFnName(fn);
     const blocks = xaAirFnBlocks(fn);
-    const deps = xaBeX64NhrBlkDeps(blocks, 0n, xaAirVNblks(blocks), true);
-    return xaBeX64NhrInit(tail(funcs), (al_truthy(deps) ? mapPut(candidates, nm, true) : candidates), (pairp(deps) ? cons(cons(nm, deps), edges) : edges));
+    const deps = xaBeX64NhrBlkDeps(blocks, 0n, xaAirVNblks(blocks), true, leafM);
+    return xaBeX64NhrInit(tail(funcs), (al_truthy(deps) ? mapPut(candidates, nm, true) : candidates), (pairp(deps) ? cons(cons(nm, deps), edges) : edges), leafM);
   }
 }
 
@@ -2765,7 +2812,7 @@ function xaBeX64NhrInit(funcs, candidates, edges) {
  * directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
  */
 function xaBeX64ComputeNhrFns(funcs) {
-  const init = xaBeX64NhrInit(funcs, new Map(), null);
+  const init = xaBeX64NhrInit(funcs, new Map(), null, xaBeX64LeafFns(funcs, new Map()));
   return xaBeX64MapOrNil(xaBeX64SvFixpoint(tail(init), head(init)));
 }
 
@@ -2801,7 +2848,7 @@ function xaBeX64NhrAllSelfP(deps, selfNm) {
  */
 function xaBeX64FnLocalNhrP(airFn) {
   const blocks = xaAirFnBlocks(airFn);
-  const deps = xaBeX64NhrBlkDeps(blocks, 0n, xaAirVNblks(blocks), true);
+  const deps = xaBeX64NhrBlkDeps(blocks, 0n, xaAirVNblks(blocks), true, null);
   if ((deps === null)) {
     return null;
   } else if (al_eq(deps, true)) {
@@ -2811,11 +2858,452 @@ function xaBeX64FnLocalNhrP(airFn) {
   }
 }
 
+/**
+ * Initial IPRA state `(vec leaf-m name-m lbl-m callee-m)` (no-tc no-heap-regs leaves; callee name and label -> mask;
+ * leaves called from inside the module), or nil.
+ */
+function xaBeX64IpraInit(funcs, nhrCtx) {
+  const nhr = (pairp(nhrCtx) ? head(nhrCtx) : null);
+  if ((!al_truthy(xaCmodMapP(nhr)))) {
+    return null;
+  } else {
+    const leafM = xaBeX64IpraLeafSet(funcs, nhr, new Map());
+    if ((al_len(leafM) === 0n)) {
+      return null;
+    } else {
+      return [leafM, new Map(), new Map(), xaBeX64IpraCallees(funcs, leafM, new Map())];
+    }
+  }
+}
+
+/** Leaves in `leaf-m` that some function in `funcs` reaches through a raw leaf call (xa-be-x64-leaf-call-p). */
+function xaBeX64IpraCallees(funcs, leafM, m) {
+  if ((funcs === null)) {
+    return m;
+  } else {
+    const blocks = xaAirFnBlocks(head(funcs));
+    return xaBeX64IpraCallees(tail(funcs), leafM, xaBeX64IpraCalleesBlks(blocks, 0n, xaAirVNblks(blocks), leafM, m));
+  }
+}
+
+/** Block walk of xa-be-x64-ipra-callees. */
+function xaBeX64IpraCalleesBlks(blocks, i, n, leafM, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blocks, i));
+    return xaBeX64IpraCalleesBlks(blocks, al_wrap((i + 1n)), n, leafM, xaBeX64IpraCalleesInsts(insts, 0n, xaAirVNinsts(insts), leafM, m));
+  }
+}
+
+/** Instruction walk of xa-be-x64-ipra-callees. */
+function xaBeX64IpraCalleesInsts(insts, j, n, leafM, m) {
+  if ((j >= n)) {
+    return m;
+  } else {
+    const ins = xaAirVInstAt(insts, j);
+    const args = xaAirInstArgs(ins);
+    const callee = (pairp(args) ? xaAirVCalleeName(args) : null);
+    return xaBeX64IpraCalleesInsts(insts, al_wrap((j + 1n)), n, leafM, (
+      (stringp(callee) &&
+        al_truthy(xaBeX64LeafCallP(al_str(xaAirInstOp(ins)), callee, xaAirInstAttrs(ins), leafM)))
+        ? mapPut(m, callee, true)
+        : m
+    ));
+  }
+}
+
+/** True when `m` is a non-empty map (a module-wide fact set rather than a tag like 'local). */
+function xaCmodMapP(m) {
+  return (
+    al_bool((!(m === null))) &&
+    (al_bool((!symbolp(m))) && (al_bool((!pairp(m))) && al_bool((al_len(m) > 0n))))
+  );
+}
+
+/**
+ * Names of the `no-tc` functions in `funcs` that the no-heap-regs analysis proved (their r12/r13 are saved) and
+ * whose parameters and results are all integers or raw pointers (an FP/SIMD value crosses the call in XMM registers,
+ * which the narrowed clobbers never list).
+ */
+function xaBeX64IpraLeafSet(funcs, nhr, m) {
+  if ((funcs === null)) {
+    return m;
+  } else if ((al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(funcs)), "no-tc")) &&
+    nhr.has(xaAirFnName(head(funcs))) &&
+    al_truthy(xaBeX64IpraIntParamsP(xaAirFnParams(head(funcs)))) &&
+    al_truthy(xaBeX64IpraIntTysP(xaAirFnRets(head(funcs)))))) {
+    return xaBeX64IpraLeafSet(tail(funcs), nhr, mapPut(m, xaAirFnName(head(funcs)), true));
+  } else {
+    return xaBeX64IpraLeafSet(tail(funcs), nhr, m);
+  }
+}
+
+/** True for the integer and raw-pointer AIR types that travel in GPRs only. */
+function xaBeX64IpraIntTyP(ty) {
+  const t0 = (stringp(ty) ? ty : al_str(ty));
+  return (
+    al_equal(t0, "i64") ||
+    (
+      al_equal(t0, "i32") ||
+      (al_equal(t0, "i16") || (al_equal(t0, "i8") || (al_equal(t0, "b1") || al_equal(t0, "ptr"))))
+    )
+  );
+}
+
+/** True when every type in the list is an integer or raw pointer type. */
+function xaBeX64IpraIntTysP(tys) {
+  if ((tys === null)) {
+    return true;
+  } else if (al_truthy(xaBeX64IpraIntTyP(head(tys)))) {
+    return xaBeX64IpraIntTysP(tail(tys));
+  } else {
+    return null;
+  }
+}
+
+/** True when every `(name type)` parameter has an integer or raw pointer type. */
+function xaBeX64IpraIntParamsP(ps) {
+  if ((ps === null)) {
+    return true;
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && al_truthy(xaBeX64IpraIntTyP(nth(1n, head(ps)))))) {
+    return xaBeX64IpraIntParamsP(tail(ps));
+  } else {
+    return null;
+  }
+}
+
+/** True when every call argument is an integer literal or an integer/pointer variable. */
+function xaBeX64IpraIntArgsP(args, valtbl) {
+  if ((args === null)) {
+    return true;
+  } else if (al_eq(xaAirVOpTag(head(args)), sym("imm-i"))) {
+    return xaBeX64IpraIntArgsP(tail(args), valtbl);
+  } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    al_truthy(xaBeX64IpraIntTyP(xaAirVOpType(head(args), valtbl))))) {
+    return xaBeX64IpraIntArgsP(tail(args), valtbl);
+  } else {
+    return null;
+  }
+}
+
+/** True when every `(name type)` destination has an integer or raw pointer type. */
+function xaBeX64IpraIntDstsP(ds) {
+  if ((ds === null)) {
+    return true;
+  } else if (al_truthy(xaBeX64IpraIntTyP(xaAirVDstType(head(ds))))) {
+    return xaBeX64IpraIntDstsP(tail(ds));
+  } else {
+    return null;
+  }
+}
+
+/** Records the clobber mask of a just-compiled leaf under its name and every entry label of its IR. */
+function xaBeX64IpraRecord(ipra, fn, ir) {
+  if (((ipra === null) || (!(al_vec_ref(ipra, 0n)).has(xaAirFnName(fn))))) {
+    return ipra;
+  } else {
+    const mask = xaBeX64IpraIrMask(ir, xaBeX64IpraOwnLbls(ir, new Map()), al_vec_ref(ipra, 2n), 0n);
+    if ((mask < 0n)) {
+      return ipra;
+    } else {
+      return [
+        al_vec_ref(ipra, 0n),
+        mapPut(al_vec_ref(ipra, 1n), xaAirFnName(fn), mask),
+        xaBeX64IpraPutLbls(ir, mask, al_vec_ref(ipra, 2n)),
+        al_vec_ref(ipra, 3n)
+      ];
+    }
+  }
+}
+
+/** String labels defined in a function's IR (its entry label and aliases). */
+function xaBeX64IpraOwnLbls(ir, m) {
+  if ((ir === null)) {
+    return m;
+  } else if (((head(head(ir)) === 0n) && stringp(nth(1n, head(ir))))) {
+    return xaBeX64IpraOwnLbls(tail(ir), mapPut(m, nth(1n, head(ir)), true));
+  } else {
+    return xaBeX64IpraOwnLbls(tail(ir), m);
+  }
+}
+
+/** Maps every string label defined in `ir` to `mask`. */
+function xaBeX64IpraPutLbls(ir, mask, m) {
+  if ((ir === null)) {
+    return m;
+  } else if (((head(head(ir)) === 0n) && stringp(nth(1n, head(ir))))) {
+    return xaBeX64IpraPutLbls(tail(ir), mask, mapPut(m, nth(1n, head(ir)), mask));
+  } else {
+    return xaBeX64IpraPutLbls(tail(ir), mask, m);
+  }
+}
+
+/**
+ * Mask contribution of a call or jump target: local numeric labels and the function's own labels add nothing, a
+ * no-return runtime error entry never comes back, a recorded leaf adds its mask, anything else is unknown (-1).
+ */
+function xaBeX64IpraTgtMask(tgt, own, lblM) {
+  if (numberp(tgt)) {
+    return 0n;
+  } else if ((!stringp(tgt))) {
+    return -1n;
+  } else if (own.has(tgt)) {
+    return 0n;
+  } else if (al_truthy(xaBeX64NoreturnRtP(tgt))) {
+    return 0n;
+  } else if (lblM.has(tgt)) {
+    return lblM.get(tgt);
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * GPRs (read or) written by one final IR instruction for IPRA, or -1 when it is outside the audited set or writes
+ * an FP/SIMD register.
+ */
+function xaBeX64IpraInsMask(ins, own, lblM) {
+  const op = head(ins);
+  switch (op) {
+    case 9n:
+    {
+      return xaBeX64IpraTgtMask(nth(1n, ins), own, lblM);
+    }
+    case 5n:
+    case 6n:
+    {
+      return xaBeX64IpraTgtMask(nth(2n, ins), own, lblM);
+    }
+    case 7n:
+    case 8n:
+    {
+      return xaBeX64IpraTgtMask(nth(1n, ins), own, lblM);
+    }
+    case 20n:
+    case 21n:
+    case 75n:
+    {
+      return 0n;
+    }
+    case 18n:
+    case 19n:
+    case 57n:
+    {
+      return al_wrap((1n << (nth(1n, ins) & 63n)));
+    }
+    case 79n:
+    case 92n:
+    {
+      return -1n;
+    }
+    default:
+    {
+      return xaBeX64CcwInsGprMask(ins);
+    }
+  }
+}
+
+/**
+ * Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
+ * every function's own frame), or -1 as soon as one instruction is unknown.
+ */
+function xaBeX64IpraIrMask(ir, own, lblM, acc) {
+  if ((ir === null)) {
+    return (acc & 4039n);
+  } else {
+    const m = xaBeX64IpraInsMask(head(ir), own, lblM);
+    if ((m < 0n)) {
+      return -1n;
+    } else {
+      return xaBeX64IpraIrMask(tail(ir), own, lblM, (acc | m));
+    }
+  }
+}
+
+/** Caller-saved allocatable GPR names by register number (r11 is the reserved scratch and never allocated). */
+function xaBeX64IpraGprName(r) {
+  switch (r) {
+    case 0n:
+    {
+      return "rax";
+    }
+    case 1n:
+    {
+      return "rcx";
+    }
+    case 2n:
+    {
+      return "rdx";
+    }
+    case 6n:
+    {
+      return "rsi";
+    }
+    case 7n:
+    {
+      return "rdi";
+    }
+    case 8n:
+    {
+      return "r8";
+    }
+    case 9n:
+    {
+      return "r9";
+    }
+    case 10n:
+    {
+      return "r10";
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Register names for the bits of `mask` among `regs`. */
+function xaBeX64IpraMaskNames(regs, mask, acc) {
+  if ((regs === null)) {
+    return reverse(acc);
+  } else if (((mask & al_wrap((1n << (head(regs) & 63n)))) === 0n)) {
+    return xaBeX64IpraMaskNames(tail(regs), mask, acc);
+  } else {
+    return xaBeX64IpraMaskNames(tail(regs), mask, cons(xaBeX64IpraGprName(head(regs)), acc));
+  }
+}
+
+/** Mask of the first `n` SysV integer argument registers (rdi rsi rdx rcx r8 r9), written by the call setup. */
+function xaBeX64IpraArgMask(n) {
+  switch (n) {
+    case 0n:
+    {
+      return 0n;
+    }
+    case 1n:
+    {
+      return 128n;
+    }
+    case 2n:
+    {
+      return 192n;
+    }
+    case 3n:
+    {
+      return 196n;
+    }
+    case 4n:
+    {
+      return 198n;
+    }
+    case 5n:
+    {
+      return 454n;
+    }
+    default:
+    {
+      return 966n;
+    }
+  }
+}
+
+/**
+ * Narrow the MIR clobbers of every eligible raw leaf call (see xa-be-x64-ipra-site-mask) in `mir` (the
+ * xa-be-x64-build-mir-nogc result). MIR block i and instruction j mirror AIR block i, instruction j.
+ */
+function xaBeX64IpraApply(mir, airFn, ipraM) {
+  const blocks = xaAirFnBlocks(airFn);
+  if (((ipraM === null) ||
+    (al_len(ipraM) === 0n) ||
+    al_truthy(xaAirRaBlocksHaveHandlerP(blocks, 0n, xaAirVNblks(blocks))))) {
+    return mir;
+  } else {
+    const mfn = nth(0n, mir);
+    return cons(
+      vecSet(
+        mfn,
+        3n,
+        xaBeX64IpraApplyBlks(blocks, 0n, xaAirVNblks(blocks), xaAirRaMfnBlks(mfn), ipraM, xaAirFnValtbl(airFn))
+      ),
+      tail(mir)
+    );
+  }
+}
+
+/** Rewrites the MIR blocks for xa-be-x64-ipra-apply, returning the updated block vector. */
+function xaBeX64IpraApplyBlks(blocks, i, n, mblks, ipraM, valtbl) {
+  if ((i >= n)) {
+    return mblks;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blocks, i));
+    const mb = al_vec_ref(mblks, i);
+    const ms = xaAirRaMblkMinsts(mb);
+    const ms1 = xaBeX64IpraApplyInsts(insts, 0n, xaAirVNinsts(insts), ms, ipraM, valtbl);
+    return xaBeX64IpraApplyBlks(blocks, al_wrap((i + 1n)), n, (al_eq(ms1, ms) ? mblks : vecSet(mblks, i, vecSet(mb, 4n, ms1))), ipraM, valtbl);
+  }
+}
+
+/**
+ * Replaces each eligible call minst by a plain (non-call) instruction with the narrowed explicit clobbers, returning
+ * the updated instruction vector.
+ */
+function xaBeX64IpraApplyInsts(insts, j, n, minsts, ipraM, valtbl) {
+  if ((j >= n)) {
+    return minsts;
+  } else {
+    const mi = al_vec_ref(minsts, j);
+    const mask = xaBeX64IpraSiteMask(xaAirVInstAt(insts, j), mi, ipraM, valtbl);
+    return xaBeX64IpraApplyInsts(insts, al_wrap((j + 1n)), n, (
+      (mask >= 0n)
+        ? vecSet(
+          minsts,
+          j,
+          xaAirRaMkMinst(
+            al_vec_ref(mi, 0n),
+            al_vec_ref(mi, 1n),
+            al_vec_ref(mi, 2n),
+            cons("flags", xaBeX64IpraMaskNames([0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n], mask, null)),
+            0n
+          )
+        )
+        : minsts
+    ), ipraM, valtbl);
+  }
+}
+
+/**
+ * Clobbered GPR mask of an eligible site, or -1: a `nogc` call.rt (no GC/alloc/io effects) with at most six
+ * integer/pointer arguments and results to a recorded leaf, whose MIR is a plain call (flag 2 only: no safepoint,
+ * cold-call or other bits). Clearing that flag only changes the allocator's crossing and clobber sets: frame layout,
+ * stack alignment and frameless decisions come from the AIR scan (xa-be-x64-scan-fn-frame), which still sees the call.
+ */
+function xaBeX64IpraSiteMask(ins, mi, ipraM, valtbl) {
+  const args = xaAirInstArgs(ins);
+  const callee = (pairp(args) ? xaAirVCalleeName(args) : null);
+  if ((stringp(callee) &&
+    ipraM.has(callee) &&
+    (al_vec_ref(mi, 4n) === 2n) &&
+    (xaListLen(tail(args)) <= 6n) &&
+    al_truthy(xaBeX64IpraIntArgsP(tail(args), valtbl)) &&
+    al_truthy(xaBeX64IpraIntDstsP(xaAirInstDsts(ins))) &&
+    al_truthy(xaBeX64LeafCallP(al_str(xaAirInstOp(ins)), callee, xaAirInstAttrs(ins), ipraM)))) {
+    return (ipraM.get(callee) | (1n | xaBeX64IpraArgMask(xaListLen(tail(args)))));
+  } else {
+    return -1n;
+  }
+}
+
 /** Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts. */
 function xaBeX64CompileFnWithFactsNhr(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx) {
+  return xaBeX64CompileFnWithFactsIpra(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, null);
+}
+
+/** As xa-be-x64-compile-fn-with-facts-nhr, also narrowing the clobbers of raw leaf calls to the callee masks in `ipra-m`. */
+function xaBeX64CompileFnWithFactsIpra(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, ipraM) {
   const wideSite = xaBeX64WideAbiSite(airLFn);
   if ((wideSite === null)) {
-    return xaBeX64CompileFnRaSvTdNhr(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, null, nogcFns, nhrCtx);
+    return xaBeX64CompileFnRaSvTdIpra(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, null, nogcFns, nhrCtx, ipraM);
   } else {
     return xaAirErr(("x64 SIMD: 256-bit vector crosses a function boundary as " + (wideSite + (" in " + al_str(xaAirFnName(airLFn))))));
   }
@@ -2851,8 +3339,13 @@ function xaBeX64MapOrNil(m) {
  * larger. The O(N) fast allocator does neither.
  */
 function xaBeX64RaRemat(airFn0, fastRaP, checkP, target, nogcFns) {
+  return xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, null);
+}
+
+/** xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). */
+function xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, ipraM) {
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
-  const mir0 = xaBeX64BuildMirNogc(airFn, target, nogcFns);
+  const mir0 = xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM);
   const ra0 = (
     al_truthy(fastRaP)
       ? xaAirRaAllocateFastOpts(nth(0n, mir0), target, checkP)
@@ -2862,7 +3355,7 @@ function xaBeX64RaRemat(airFn0, fastRaP, checkP, target, nogcFns) {
   if ((fn1 === null)) {
     return [airFn, mir0, ra0];
   } else {
-    const mir1 = xaBeX64BuildMirNogc(fn1, target, nogcFns);
+    const mir1 = xaBeX64IpraApply(xaBeX64BuildMirNogc(fn1, target, nogcFns), fn1, ipraM);
     const ra1 = xaAirRaAllocateOpts(nth(0n, mir1), target, checkP);
     if (al_truthy(xaAirRaRematBetterP(ra0, ra1))) {
       return [fn1, mir1, ra1];
@@ -2877,6 +3370,11 @@ function xaBeX64RaRemat(airFn0, fastRaP, checkP, target, nogcFns) {
  * `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
  */
 function xaBeX64CompileFnRaSvTdNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx) {
+  return xaBeX64CompileFnRaSvTdIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx, null);
+}
+
+/** xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil). */
+function xaBeX64CompileFnRaSvTdIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx, ipraM) {
   const fn0Name = xaAirFnName(airLFn0);
   const nhrTag = (pairp(nhrCtx) ? head(nhrCtx) : nhrCtx);
   const nhrTgt = (pairp(nhrCtx) ? tail(nhrCtx) : null);
@@ -2895,7 +3393,7 @@ function xaBeX64CompileFnRaSvTdNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
   );
   const target = (al_truthy(isNhr) ? ((nhrTgt === null) ? xaAirRaTargetX64ForNhr(target0) : nhrTgt) : target0);
   const effNogc = ((!al_truthy(isNhr)) ? nogcFns : ((nogcFns === null) ? mapPut(new Map(), fn0Name, true) : (nogcFns.has(fn0Name) ? nogcFns : mapPut(nogcFns, fn0Name, true))));
-  const rm = xaBeX64RaRemat(airLFn0, fastRaP, checkP, target, effNogc);
+  const rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM);
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);
@@ -3015,27 +3513,43 @@ function xaBeX64DataQuote(kind, lbl, payload, cm) {
   }
 }
 
-/** Compile each function with the same module facts, while threading updated intern tables. */
+/**
+ * Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
+ * the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+ */
 // local
-function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, acc) {
+function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, ipra, acc) {
   if ((funcs === null)) {
     return xaAirOk([reverse(acc), cmod]);
   } else {
-    const res = xaBeX64CompileFnWithFactsNhr(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx);
+    const res = xaBeX64CompileFnWithFactsIpra(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, ((ipra === null) ? null : al_vec_ref(ipra, 1n)));
     if (al_truthy(xaAirErrP(res))) {
       return res;
     } else {
       const payload = tail(res);
       const fnIr = nth(0n, payload);
       const cmod1 = nth(1n, payload);
-      return xaBeX64CompileModLoopFacts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, nhrCtx, cons(fnIr, acc));
+      return xaBeX64CompileModLoopFacts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, nhrCtx, xaBeX64IpraRecord(ipra, head(funcs), fnIr), cons(xaBeX64IpraAlign(ipra, head(funcs), fnIr), acc));
     }
+  }
+}
+
+/**
+ * Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
+ * function entries; entry points called only from outside the module keep the packed layout.
+ */
+function xaBeX64IpraAlign(ipra, fn, ir) {
+  if (((ipra === null) || (!(al_vec_ref(ipra, 3n)).has(xaAirFnName(fn))))) {
+    return ir;
+  } else {
+    return cons([51n], ir);
   }
 }
 
 /** Compute the GC and no-heap-regs facts once for all functions supplied to the module backend. */
 function xaBeX64CompileModLoopTgtSv(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, acc) {
-  return xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, target), acc);
+  const nhrCtx = xaBeX64MkNhrCtx(funcs, target);
+  return xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, xaBeX64ComputeNogcFns(funcs), nhrCtx, (al_truthy(fastRaP) ? null : xaBeX64IpraInit(funcs, nhrCtx)), acc);
 }
 
 /** Compile every function in an AIR-L module sequentially using a hoisted target descriptor. */

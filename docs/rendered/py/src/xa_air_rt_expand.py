@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -932,10 +932,18 @@ def xa_air_rt_s_check_mode(idx, sl, w, env, fs):
         return sym("neg")
     elif ((w > 1) and al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), n, (0 - w)))):
         return sym("range")
+    elif (al_truthy(lo) and (w > 1) and al_truthy(xa_air_rt_s_small_top_p(fs, l, w))):
+        return sym("bounded")
     elif al_truthy(lo):
         return sym("end")
     else:
         return sym("both")
+
+# True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
+# guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
+def xa_air_rt_s_small_top_p(fs, l, w):
+    u = xa_air_rt_s_bound(fs, head(l), xa_air_rt_s_zero())
+    return (al_bool((not (u is None))) and al_bool(((u + (tail(l) + w)) <= 4611686018427387904)))
 
 # Keeps the facts of cands that still follow from fs.
 def xa_air_rt_s_provable(fs, cands, acc):

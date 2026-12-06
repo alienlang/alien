@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -82,6 +83,28 @@ func alAt(v any, i int64) any {
 	}
 }
 func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
@@ -287,6 +310,35 @@ func xaAirRtStRets(st any) any {
 // Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 func xaAirRtStAsids(st any) any {
 	return alVecRef(alVecRef(st, 3), 8)
+}
+
+// Returns the open block's typed Alien-S address cache (alist of `"ptr idx"` keys to `l.ptr.add` results), or nil.
+// Each entry was computed in this block or in a block that dominates it (see xa-air-rt-s-guarded).
+func xaAirRtStPcache(st any) any {
+	b := alVecRef(st, 6)
+	if ((b == nil) || (alLen(b) < 4)) {
+		return nil
+	} else {
+		return alVecRef(b, 3)
+	}
+}
+
+// Replaces the open block's address cache; a closed block keeps no cache.
+func xaAirRtStSetPcache(st any, c any) any {
+	b := alVecRef(st, 6)
+	if (b == nil) {
+		return st
+	} else {
+		return []any{
+			alVecRef(st, 0),
+			alVecRef(st, 1),
+			alVecRef(st, 2),
+			alVecRef(st, 3),
+			alVecRef(st, 4),
+			alVecRef(st, 5),
+			[]any{alVecRef(b, 0), alVecRef(b, 1), alVecRef(b, 2), c},
+		}
+	}
 }
 
 // Functionally replaces the 9-slot cold state vector while keeping all hot slots.
@@ -1569,7 +1621,8 @@ func xaAirRtSGuard(opc any, a any, b any, errRef any, st any) any {
 	return alCons(alHead(nx), xaAirRtCloseBlk(br, alTail(nx)))
 }
 
-// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
+// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k and
+// `("addk" x k)` sets tmp = x + k.
 // Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 func xaAirRtSGuardsLoop(specs any, tmp any, errRef any, nxt any, st any) any {
 	if (specs == nil) {
@@ -1577,8 +1630,14 @@ func xaAirRtSGuardsLoop(specs any, tmp any, errRef any, nxt any, st any) any {
 	} else {
 		st1 := func() any { if (nxt == nil) { return st }; return xaAirRtOpenBlk(nxt, nil, nil, st) }()
 		sp := alHead(specs)
-		if alEqual(alHead(sp), "subk") {
-			r := xaAirRtEmit1("lm_", "i64", "l.sub", []any{nth(1, sp), []any{alSym("imm-i"), nth(2, sp)}}, st1)
+		if (alEqual(alHead(sp), "subk") || alEqual(alHead(sp), "addk")) {
+			r := xaAirRtEmit1(
+				"lm_",
+				"i64",
+				func() any { if alEqual(alHead(sp), "subk") { return "l.sub" }; return "l.add" }(),
+				[]any{nth(1, sp), []any{alSym("imm-i"), nth(2, sp)}},
+				st1,
+			)
 			return xaAirRtSGuardsLoop(alTail(specs), alHead(alHead(r)), errRef, nil, alTail(r))
 		} else {
 			g := xaAirRtSGuard(
@@ -1598,19 +1657,31 @@ func xaAirRtSGuardsLoop(specs any, tmp any, errRef any, nxt any, st any) any {
 func xaAirRtSGuarded(specs any, st any) any {
 	chk := func() any { if (specs == nil) { return func() any { panic("xa-air-rt: checked access without guards") }() }; return true }()
 	err := xaAirRtFreshBlk("soob_", st)
+	pc := xaAirRtStPcache(st)
 	r := xaAirRtSGuardsLoop(specs, nil, []any{alSym("blk-ref"), alHead(err), nil}, nil, alTail(err))
 	__th_1 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, alTail(r))
 	__th_2 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), __th_1)
-	return xaAirRtOpenBlk(alHead(r), nil, nil, __th_2)
+	__th_3 := xaAirRtOpenBlk(alHead(r), nil, nil, __th_2)
+	return xaAirRtStSetPcacheTo(pc, __th_3)
+}
+
+// Argument-order adapter of xa-air-rt-st-set-pcache for `->>` pipelines.
+func xaAirRtStSetPcacheTo(c any, st any) any {
+	return xaAirRtStSetPcache(st, c)
 }
 
 // Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
 // len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
+// "bounded" (index proven in a small nonnegative range) needs only `len < idx + span`, which cannot wrap.
 func xaAirRtSIdxSpecs(mode any, len_2 any, idx any, span any) any {
 	neg := []any{"l.lt", idx, []any{alSym("imm-i"), 0}}
 	hasEnd := (alEqual(mode, "both") || alEqual(mode, "end"))
 	if ((span > 1) && alEqual(mode, "range")) {
 		return []any{[]any{"subk", len_2, span}, []any{"l.ugt", idx, alSym("tmp")}}
+	} else if ((span > 1) && alEqual(mode, "bounded") && alEq(xaAirVOpTag(idx), alSym("imm-i"))) {
+		return []any{[]any{"l.lt", len_2, []any{alSym("imm-i"), (xaAirVOpArg1(idx) + span)}}}
+	} else if ((span > 1) && alEqual(mode, "bounded")) {
+		return []any{[]any{"addk", idx, span}, []any{"l.lt", len_2, alSym("tmp")}}
 	} else if (!(alTruthy(hasEnd) || alEqual(mode, "neg") || alEqual(mode, "none"))) {
 		panic(alCat("xa-air-rt: unknown typed Alien-S check mode ", alStr(mode)))
 	} else if ((span > 1) && alTruthy(hasEnd)) {
@@ -1682,15 +1753,24 @@ func xaAirRtSWidthTy(w any) any {
 	}
 }
 
-// Adds the field offset after checking the base. A literal base index stays a single displacement.
-func xaAirRtSAddOff(idx any, off any, st any) any {
+// Forms the `(base . offset)` address of a checked access once the base index is validated. A literal base index
+// stays a single displacement; a variable one with a field offset becomes `ptr + idx` plus an immediate offset, so
+// the backend folds the field offset into the memory operand instead of materializing `idx + off` and `ptr + that`.
+func xaAirRtSAddr(ptr any, idx any, off any, st any) any {
 	if (off == 0) {
-		return alCons(idx, st)
+		return alCons(alCons(ptr, idx), st)
 	} else if alEq(xaAirVOpTag(idx), alSym("imm-i")) {
-		return alCons([]any{alSym("imm-i"), xaAirOptI64Wrap((xaAirVOpArg1(idx) + off))}, st)
+		return alCons(alCons(ptr, []any{alSym("imm-i"), xaAirOptI64Wrap((xaAirVOpArg1(idx) + off))}), st)
 	} else {
-		r := xaAirRtEmit1("fo_", "i64", "l.add", []any{idx, []any{alSym("imm-i"), off}}, st)
-		return alCons(alHead(alHead(r)), alTail(r))
+		key := alCat(alStr(ptr), alCat(" ", alStr(idx)))
+		pc := xaAirRtStPcache(st)
+		hit := func() any { if (alEq(xaAirVOpTag(ptr), alSym("var")) && alEq(xaAirVOpTag(idx), alSym("var"))) { return assoc(key, pc) }; return nil }()
+		if (!(hit == nil)) {
+			return alCons(alCons(alTail(hit), []any{alSym("imm-i"), off}), st)
+		} else {
+			r := xaAirRtEmit1("pa_", "ptr", "l.ptr.add", []any{ptr, idx}, st)
+			return alCons(alCons(alHead(alHead(r)), []any{alSym("imm-i"), off}), xaAirRtStSetPcache(alTail(r), alCons(alCons(key, alHead(alHead(r))), pc)))
+		}
 	}
 }
 
@@ -1701,14 +1781,14 @@ func xaAirRtSLoadW(w any, off any, mode any, ptr any, len_2 any, idx any, st any
 	okOff := func() any { if (numberp(off) && (off >= 0) && ((off + w) <= 65544)) { return true }; return func() any { panic(alCat("xa-air-rt: invalid Alien-S field offset ", alStr(off))) }() }()
 	specs := xaAirRtSIdxSpecs(mode, len_2, idx, (off + w))
 	st1 := func() any { if (specs == nil) { return st }; return xaAirRtSGuarded(specs, st) }()
-	aoff := xaAirRtSAddOff(idx, off, st1)
+	ad := xaAirRtSAddr(ptr, idx, off, st1)
 	mty := xaAirRtSWidthTy(w)
 	ld := xaAirRtEmit1(
 		"ld_",
 		mty,
 		"l.load",
-		[]any{[]any{alSym("imm-type"), mty}, ptr, alHead(aoff)},
-		alTail(aoff),
+		[]any{[]any{alSym("imm-type"), mty}, alHead(alHead(ad)), alTail(alHead(ad))},
+		alTail(ad),
 	)
 	if (w == 8) {
 		return ld
@@ -1723,8 +1803,16 @@ func xaAirRtSLoadW(w any, off any, mode any, ptr any, len_2 any, idx any, st any
 	}
 }
 
+// True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
+func xaAirRtSImmFitsP(val any, vmax any) any {
+	return (alEq(xaAirVOpTag(val), alSym("imm-i")) &&
+		(xaAirVOpArg1(val) >= 0) &&
+		(xaAirVOpArg1(val) <= vmax))
+}
+
 // Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
-// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before
+// storing; an in-range literal needs no value guard.
 func xaAirRtSPutW(w any, off any, mode any, ptr any, len_2 any, idx any, val any, st any) any {
 	okOff := func() any { if (numberp(off) && (off >= 0) && ((off + w) <= 65544)) { return true }; return func() any { panic(alCat("xa-air-rt: invalid Alien-S field offset ", alStr(off))) }() }()
 	ispecs := xaAirRtSIdxSpecs(mode, len_2, idx, (off + w))
@@ -1739,21 +1827,27 @@ func xaAirRtSPutW(w any, off any, mode any, ptr any, len_2 any, idx any, val any
 			return -1
 		}
 	}()
-	specs := func() any { if (vmax >= 0) { return xaAppendFast(ispecs, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), vmax}}}) }; return ispecs }()
+	litP := alAnd((vmax >= 0), func() any { return xaAirRtSImmFitsP(val, vmax) })
+	specs := func() any { if ((vmax >= 0) && (!alTruthy(litP))) { return xaAppendFast(ispecs, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), vmax}}}) }; return ispecs }()
 	st1 := func() any { if (specs == nil) { return st }; return xaAirRtSGuarded(specs, st) }()
-	aoff := xaAirRtSAddOff(idx, off, st1)
+	ad := xaAirRtSAddr(ptr, idx, off, st1)
 	mty := xaAirRtSWidthTy(w)
 	if (w == 8) {
 		return xaAirRtEmit0(
 			"l.store",
-			[]any{[]any{alSym("imm-type"), "i64"}, ptr, alHead(aoff), val},
-			alTail(aoff),
+			[]any{[]any{alSym("imm-type"), mty}, alHead(alHead(ad)), alTail(alHead(ad)), val},
+			alTail(ad),
 		)
 	} else {
-		tval := xaAirRtEmit1("cv_", mty, "l.trunc", []any{[]any{alSym("imm-type"), mty}, val}, alTail(aoff))
+		tval := xaAirRtEmit1("cv_", mty, "l.trunc", []any{[]any{alSym("imm-type"), mty}, val}, alTail(ad))
 		return xaAirRtEmit0(
 			"l.store",
-			[]any{[]any{alSym("imm-type"), mty}, ptr, alHead(aoff), alHead(alHead(tval))},
+			[]any{
+				[]any{alSym("imm-type"), mty},
+				alHead(alHead(ad)),
+				alTail(alHead(ad)),
+				alHead(alHead(tval)),
+			},
 			alTail(tval),
 		)
 	}

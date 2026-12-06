@@ -334,6 +334,16 @@
             (field-put! IpcRingHdr head ring 0 (+ head 1))
             (return fid)))))
 
+    ;; Keeps eight values live across three leaf calls (x86-64 IPRA keeps them in the scratch registers the leaves
+    ;; leave untouched); returns 114701 for (8192, 12288).
+    (def os_ipra_mix ((a i64) (b i64)) -> i64
+      (let* ((c i64 (+ a 1)) (d i64 (+ b 2)) (e i64 (* a 3)) (f i64 (* b 5))
+             (g i64 (bit-xor a b)) (h i64 (- b a))
+             (p i64 (call-leaf pte_phys (+ a 4096)))
+             (q i64 (call-leaf pte_encode b 7 a))
+             (r i64 (call-leaf pte_check q 1)))
+        (return (+ (+ (+ c d) (+ e f)) (+ (+ g h) (+ (shr p 12) (+ (bit-and q 4095) r)))))))
+
     ;; Master end-to-end kernel primitives driver returning 42 on full pass (unique error code on failure).
     (def os_kernel_e2e ((buf (slice u8 mut)) (objs (slice u8 mut)) (caps (slice u8 mut))) -> i64
       ;; 1. Verify ALU ops
@@ -366,7 +376,8 @@
         (if (!= (call-leaf pte_phys p_rw) 1048576) (return 32))
         (if (!= (call-leaf pte_check p_rw 0) 1) (return 33))
         (if (!= (call-leaf pte_check p_rw 1) 0) (return 34))
-        (if (!= (call-leaf pte_check p_rwx 1) 1) (return 35)))
+        (if (!= (call-leaf pte_check p_rwx 1) 1) (return 35))
+        (if (!= (call-leaf os_ipra_mix 8192 12288) 114701) (return 59)))
       ;; 5. Verify bitmap frame allocator (use buf[0..16] cleared to 0)
       (put-u64! buf 0 0)
       (put-u64! buf 8 0)
@@ -495,6 +506,30 @@
                         '((bl "write32_and_read") (movz 8 93 0) (svc 0))))))
     (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
 
+;; Routines for the "bounded" check-mode probe: a masked, scaled (hence small nonnegative) index guarded only by
+;; `len < idx + 8`.
+(def xa-os-s-bounded-src ()
+  '((def read_masked ((buf (slice u8)) (i i64)) -> i64
+      (let* ((off i64 (* (bit-and i 7) 8)))
+        (return (load-u64 buf off))))))
+
+;; Emits a probe ELF reading slot `i & 7` of a 16-byte slice: i = 1 reads the last full word (exit 42), i = 2 is
+;; one word past the end and must trap (exit 99).
+(def xa-os-s-emit-bounded-probe (target i out) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-os-s-bounded-src)))
+         (m (xa-os-s-lower-and-verify routines target))
+         (labels (xa-os-s-build-labels routines (map)))
+         (data (list (list 0 "probe_buf") (list 49 16) (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (lea-rip 7 "probe_buf") (mov-ri 6 16) (mov-ri 2 i)
+                               (call "read_masked")
+                               (mov-ri 7 42) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "probe_buf") (movz 1 16 0))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 i nil))
+                        '((bl "read_masked") (movz 0 42 0) (movz 8 93 0) (svc 0))))))
+    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
+
 ;; Verifies one negative expansion case raises an error containing substring `want-sub`.
 (def xa-os-s-assert-reject (label forms want-sub) !try
   (let ((r (xa-try (lambda () (xa-air-rt-s-expand-mod forms)))))
@@ -530,9 +565,106 @@
        (error (cat "Alien-S S1 shaker missed rt_prim_oob for checked load-u16: " (str refs-chk))))
       (t t))))
 
+;; Counts AIR instructions with opcode `op` across the blocks of `fn`.
+(def xa-os-s-count-op (fn op)
+  (let ((blks (xa-air-fn-blocks fn)))
+    (xa-os-s-count-op-blks blks 0 (xa-air-v-nblks blks) op 0)))
+
+;; Block walk of xa-os-s-count-op.
+(def xa-os-s-count-op-blks (blks i n op acc)
+  (if (fx>= i n)
+    acc
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (xa-os-s-count-op-blks blks (fx+ i 1) n op (xa-os-s-count-op-insts insts 0 (xa-air-v-ninsts insts) op acc)))))
+
+;; Instruction walk of xa-os-s-count-op.
+(def xa-os-s-count-op-insts (insts j n op acc)
+  (if (fx>= j n)
+    acc
+    (xa-os-s-count-op-insts insts (fx+ j 1) n op
+      (if (equal (str (xa-air-inst-op (xa-air-v-inst-at insts j))) op) (fx+ acc 1) acc))))
+
+;; Finds the function named `nm` in a lowered module function list.
+(def xa-os-s-find-fn (fns nm)
+  (cond ((null fns) (error (cat "Alien-S S1: missing function " nm)))
+        ((equal (xa-air-fn-name (car fns)) nm) (car fns))
+        (t (xa-os-s-find-fn (cdr fns) nm))))
+
+;; Counts the call.rt MIR instructions still lowered as plain calls (flag 2, full clobbers) in a MIR block vector.
+(def xa-os-s-mir-count-calls (mblks i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((ms (xa-air-ra-mblk-minsts (vec-ref mblks i))))
+      (xa-os-s-mir-count-calls mblks (fx+ i 1) n (xa-os-s-minsts-count-calls ms 0 (vec-len ms) acc)))))
+
+;; Instruction walk of xa-os-s-mir-count-calls.
+(def xa-os-s-minsts-count-calls (ms j n acc)
+  (cond ((fx>= j n) acc)
+        ((and (equal (vec-ref (vec-ref ms j) 0) "call.rt") (fx= (vec-ref (vec-ref ms j) 4) 2))
+         (xa-os-s-minsts-count-calls ms (fx+ j 1) n (fx+ acc 1)))
+        (t (xa-os-s-minsts-count-calls ms (fx+ j 1) n acc))))
+
+;; Leaf-call code generation facts on the Layer-0 module: callers of raw leaves are no-heap-regs, the IPRA mask of
+;; a recorded leaf excludes the scratch registers it never touches and narrows its call sites, FP-writing or unknown
+;; instructions fall back to full clobbers, field stores of in-range literals keep no value guard, and one struct
+;; slot address is formed once per dominating block chain.
+(def xa-os-s-check-leaf-codegen ()
+  (let* ((m (xa-os-s-lower-and-verify (xa-air-rt-s-expand-mod (xa-os-s-kernel-mod-src)) "x86-64"))
+         (fns (xa-air-mod-funcs m))
+         (tgt (xa-air-ra-target-x64))
+         (nhr-ctx (xa-be-x64-mk-nhr-ctx fns tgt))
+         (ipra0 (xa-be-x64-ipra-init fns nhr-ctx))
+         (phys (xa-os-s-find-fn fns "pte_phys"))
+         (phys-ir (nth 0 (cdr (xa-be-x64-compile-fn-ra-sv-td-nhr phys (map) (map) (xa-cmod-new) nil t tgt nil nil nil nhr-ctx))))
+         (ipra1 (xa-be-x64-ipra-record ipra0 phys phys-ir))
+         (mask (if (or (null ipra1) (not (has (vec-ref ipra1 1) "pte_phys"))) -1 (get (vec-ref ipra1 1) "pte_phys")))
+         (mix (xa-os-s-find-fn fns "os_ipra_mix"))
+         (mix-only (put (map) "pte_phys" mask))
+         (mir (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc mix (xa-air-ra-target-x64-nhr) nil) mix mix-only))
+         (mblks (xa-air-ra-mfn-blks (nth 0 mir)))
+         (mint (xa-os-s-find-fn fns "cap_mint")))
+    (cond
+      ((not (has (car nhr-ctx) "cap_mint")) (error "Alien-S S1: leaf caller cap_mint is not no-heap-regs"))
+      ((not (has (car nhr-ctx) "os_kernel_e2e")) (error "Alien-S S1: leaf caller os_kernel_e2e is not no-heap-regs"))
+      ((or (fx< mask 0) (not (fx= (fxand mask 1794) 0)))
+       (error (cat "Alien-S S1: pte_phys IPRA mask should exclude rcx/r8/r9/r10, got " (str mask))))
+      ;; Two leaf calls in os_ipra_mix stay full calls, the pte_phys one becomes a plain clobbering instruction.
+      ((not (fx= (xa-os-s-count-op mix "call.rt") 3)) (error "Alien-S S1: os_ipra_mix should make three leaf calls"))
+      ((not (fx= (xa-os-s-mir-count-calls mblks 0 (vec-len mblks) 0) 2))
+       (error "Alien-S S1: IPRA should narrow exactly the recorded pte_phys call"))
+      ((not (fx= (xa-be-x64-ipra-ins-mask '(79 3 1) (map) (map)) -1)) (error "Alien-S S1: IPRA missed an XMM write"))
+      ((not (fx= (xa-be-x64-ipra-ins-mask '(9 "not_a_leaf") (map) (map)) -1)) (error "Alien-S S1: IPRA unknown call"))
+      ((not (fx= (xa-be-x64-ipra-ins-mask '(9 "rt_prim_oob") (map) (map)) 0)) (error "Alien-S S1: IPRA noreturn trap"))
+      ;; FP/SIMD values cross calls in XMM registers, which narrowed clobbers never list: such leaves and sites keep
+      ;; full clobbers, while the same site with integer operands narrows.
+      ((or (xa-be-x64-ipra-int-params-p '((a i64) (x f64))) (xa-be-x64-ipra-int-tys-p '("f64"))
+           (not (xa-be-x64-ipra-int-params-p '((a i64) (p ptr)))))
+       (error "Alien-S S1: IPRA leaf signature filter"))
+      ((let* ((mi (xa-air-ra-mk-minst "call.rt" nil nil nil 2))
+              (site (lambda (arg dty)
+                     (xa-be-x64-ipra-site-mask
+                       (xa-air-mk-inst (list (list "r" dty)) "call.rt" (list (list 'imm-sym "pte_phys") arg) nil nil
+                         (list (list "nogc" t) (list "eff" 99)))
+                       mi mix-only (map)))))
+         (or (fx>= (funcall site (list 'imm-f "1.5") "i64") 0) (fx>= (funcall site (list 'imm-i 3) "f64") 0)
+             (fx< (funcall site (list 'imm-i 3) "i64") 0)))
+       (error "Alien-S S1: IPRA must keep full clobbers for FP/SIMD call operands or results"))
+      ((not (fx= (xa-os-s-count-op mint "l.ptr.add") 1))
+       (error (cat "Alien-S S1: cap_mint should form its slot address once, got "
+                   (str (xa-os-s-count-op mint "l.ptr.add")))))
+      ;; A proven small nonnegative index needs one guard (`len < idx + 8`) and no `len - 8`.
+      ((let ((rm (car (xa-air-mod-funcs (xa-os-s-lower-and-verify (xa-air-rt-s-expand-mod (xa-os-s-bounded-src)) "x86-64")))))
+         (not (and (fx= (xa-os-s-count-op rm "l.sub") 0) (fx= (xa-os-s-count-op rm "l.lt") 1))))
+       (error "Alien-S S1: masked index should use the single bounded guard"))
+      ;; cap_mint guards only the variable `rights` value; the literal kind/flags/slot-epoch stores need none.
+      ((not (fx= (xa-os-s-count-traps (xa-air-fn-blocks mint) 0 (xa-air-v-nblks (xa-air-fn-blocks mint)) 0) 1))
+       (error "Alien-S S1: cap_mint should keep exactly one value guard"))
+      (t t))))
+
 ;; Runs all S1 static negative tests, BCE checks, shaker checks, and AArch64 + x86-64 AIR/MIR checks.
 (def xa-os-s-check-static () !try
   (xa-os-s-check-bce-and-shaker)
+  (xa-os-s-check-leaf-codegen)
   (xa-os-s-assert-reject "direct-cycle"
     '((def rec ((x i64)) -> i64 (return (call-leaf rec x)))) "recursive call-leaf cycle")
   (xa-os-s-assert-reject "mutual-cycle"
