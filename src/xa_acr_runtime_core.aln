@@ -1162,18 +1162,24 @@
         (ret q)))
 
     ;; Inverse of rt_acr_spk_pack: store the next stream value into each of the n qwords at p whose bitmap bit is set
-    ;; (the caller cleared the TC ranges first). Returns the advanced stream pointer.
+    ;; (the caller cleared the TC ranges first). Visits only set bits (ctz per bitmap word chunk, n <= 64), so a
+    ;; restore costs one step per live word instead of one per qword. Returns the advanced stream pointer.
     (routine "rt_acr_spk_unpack" ((p i64) (n i64) (bm i64) (bit0 i64) (q0 i64)) -> (i64)
       (attrs noguard)
       (let ((i i64 0)
             (q i64 q0))
         (while (< i n)
-          (let ((bit i64 (+ bit0 i)))
-            (if (!= (and (load i64 (i64->ptr (+ bm (shl (shr bit 6) 3))) 0) (shl 1 (and bit 63))) 0)
-              (progn
-                (storex i64 (i64->ptr p) i 8 0 (load i64 (i64->ptr q) 0))
-                (set! q (+ q 8)))))
-          (set! i (+ i 1)))
+          (let* ((bit i64 (+ bit0 i))
+                 (sh i64 (and bit 63))
+                 (room i64 (- 64 sh))
+                 (take i64 (if (< (- n i) room) (- n i) room))
+                 (wv0 i64 (shr (load i64 (i64->ptr (+ bm (shl (shr bit 6) 3))) 0) sh))
+                 (wv i64 (if (< take 64) (and wv0 (- (shl 1 take) 1)) wv0)))
+            (while (!= wv 0)
+              (storex i64 (i64->ptr p) (+ i (ctz wv)) 8 0 (load i64 (i64->ptr q) 0))
+              (set! q (+ q 8))
+              (set! wv (and wv (- wv 1))))
+            (set! i (+ i take))))
         (ret q)))
 
     ;; Sparse TC snapshot at s: a 2-qword bitmap over the 110 qwords of the rt_acr_tc_snapshot ranges, then the
@@ -1277,9 +1283,18 @@
     ;; releasing everything on OOM (including ALIEN_ACR_SIM_TC_OOM); the caller then reaps the actor as an error exit.
     (routine "rt_acr_stk_attach" ((act i64)) -> (i64)
       (attrs noguard)
-      (let ((blk i64 (load i64 (i64->ptr act) 248))
-            (ntc i64 0)
-            (nfresh i64 0))
+      (let* ((blk i64 (load i64 (i64->ptr act) 248))
+             (bend i64 (+ blk (shl (+ (load i64 (i64->ptr blk) 0) 1) 6)))
+             (tp i64 (+ blk 64))
+             (tch i64 0)
+             (ntc i64 0)
+             (nfresh i64 0))
+        ;; Touch every remaining line of the cold block up front so its misses overlap each other and the TC and slot
+        ;; pops below instead of stalling the snapshot unpack and stack copy one line at a time.
+        (while (u< tp bend)
+          (set! tch (xor tch (load i64 (i64->ptr tp) 0)))
+          (set! tp (+ tp 64)))
+        (if (== tch 1) (spin-hint))
         (if (== (load i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0) 0)
           (let-mv ((tc0 i64) (fr0 i64)) (call "rt_acr_tc_alloc_ex")
             (set! ntc tc0)
@@ -1322,10 +1337,16 @@
             (store i64 (i64->ptr (+ ntc 120)) 0 rb)
             (store i64 (i64->ptr (+ ntc 504)) 0
               (+ stk (load-acq i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0)))
-            ;; Saved hp/hl: x86-64 r12/r13 at +24/+16, AArch64 x27/x26 at +80/+72.
-            (store i64 (i64->ptr (+ srsp (if (!= x64 0) 24 80))) 0 ns)
-            (store i64 (i64->ptr (+ srsp (if (!= x64 0) 16 72))) 0 (+ ns nsz))
-            (store i64 (i64->ptr blk) 24 0)
+            ;; Saved hp/hl: x86-64 r12/r13 at +24/+16, AArch64 x27/x26 at +80/+72. A pid/pair-only heap image restored
+            ;; here (no rt_acr_park_restore GC) leaves hp past its hlen bytes and the block freed.
+            (let ((hd i64 (call "rt_acr_park_heap_direct" ntc blk srsp ns)))
+              (store i64 (i64->ptr (+ srsp (if (!= x64 0) 24 80))) 0 (+ ns (if (!= hd 0) (load i64 (i64->ptr blk) 16) 0)))
+              (store i64 (i64->ptr (+ srsp (if (!= x64 0) 16 72))) 0 (+ ns nsz))
+              (store i64 (i64->ptr blk) 24 0)
+              (if (!= hd 0)
+                (progn
+                  (store i64 (i64->ptr act) 248 0)
+                  (call-void "rt_acr_cblk_free" blk))))
             (store i64 (i64->ptr act) 24 srsp)
             (store i64 (i64->ptr act) 40 stk)
             (store-rel i64 (i64->ptr act) 32 ntc)
@@ -1615,6 +1636,9 @@
             (while (!= cur 0)
               (if (== (load i64 (i64->ptr cur) 0) lid)
                 (progn
+                  ;; Load the mailbox line (+64..127) before the pin's locked RMW so a cold descriptor's two misses
+                  ;; overlap instead of serializing ahead of the sender's mailbox lock.
+                  (if (== (load i64 (i64->ptr cur) 88) 2) (spin-hint))
                   (xadd i64 (i64->ptr cur) 208 1)
                   (call-void "rt_spin_unlock" lk)
                   (ret cur)))
@@ -2623,12 +2647,23 @@
             (let-mv ((_old i64) (ok b1)) (cas i64 bp 0 cur (+ cur sz))
               (if ok (ret 1)))))))
 
+    ;; Decoded old-gen pool byte cap. An unset cap (0, e.g. a main-thread GC before the first spawn) is probed once from
+    ;; ALIEN_ACR_OLD_POOL_CAP (default 64 MiB) and published by CAS; the -1 --lib shutdown sentinel stays 0 (disabled).
+    (routine "rt_acr_old_pool_cap" () -> (i64)
+      (attrs noguard)
+      (let* ((cp i64 (sym-addr "acr_old_pool_cap"))
+             (raw i64 (load-acq i64 (i64->ptr cp) 0)))
+        (if (== raw 0)
+          (let ((ocap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 67108864 0 1073741824)))
+            (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr cp) 0 0 (+ ocap 1))
+              (set! raw (if ok (+ ocap 1) old)))))
+        (ret (if (> raw 0) (- raw 1) 0))))
+
     ;; Allocate a zero-filled old-gen slab of sz bytes from the worker magazine or global bucket pool, else mmap.
     (routine "rt_acr_old_alloc" ((sz i64)) -> (i64)
       (attrs noguard)
       (let* ((b i64 (call "rt_acr_old_bucket" sz))
-             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+             (cap i64 (if (>= b 0) (call "rt_acr_old_pool_cap") 0)))
         (if (and (>= b 0) (> cap 0))
           (progn
             (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127536 (shl b 4)))))
@@ -2672,8 +2707,7 @@
       (if (== sz (call "rt_acr_cap_pgz"))
         (tailcall "rt_acr_cap_release" p sz))
       (let* ((b i64 (call "rt_acr_old_bucket" sz))
-             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+             (cap i64 (if (>= b 0) (call "rt_acr_old_pool_cap") 0)))
         (if (and (>= b 0) (> cap 0))
           (if (!= (call "rt_acr_old_pool_reserve" sz cap) 0)
             (progn
@@ -2712,8 +2746,7 @@
     (routine "rt_acr_old_pool_trim_idle" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> ()
       (attrs noguard)
       (let* ((pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
-             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864)))
+             (cap i64 (call "rt_acr_old_pool_cap"))
              (keep_b i64 (if (<= pcap 16) 0 (if (<= cap 1048576) 0 (if (< cap 4194304) 1048576 4194304))))
              (ba i64 (sym-addr "acr_old_pool_bytes"))
              (lk i64 (sym-addr "acr_old_pool_lock"))

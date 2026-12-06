@@ -1478,6 +1478,27 @@ xaire_eval_l_float(Op, Args, D0ty) ->
                 end
             )
         );
+        AlCase_2 when AlCase_2 =:= "l.fmin"; AlCase_2 =:= "l.fmax" -> xaire_req_min_arity(
+            2,
+            Op,
+            Args,
+            xaire_ok_star_(
+                (a(xaire_req_f64(al_nth(0, Args), Op)))(b(xaire_req_f64(al_nth(1, Args), Op))),
+                {values, true, xaire_mk_f64(
+                    case al_truthy(xaire_fcmp(
+                        case (Op =:= "l.fmin") of
+                            true -> "olt";
+                            false -> "ogt"
+                        end,
+                        a,
+                        b
+                    )) of
+                        true -> a;
+                        false -> b
+                    end
+                )}
+            )
+        );
         "l.fsqrt" -> xaire_req_min_arity(
             1,
             "l.fsqrt",

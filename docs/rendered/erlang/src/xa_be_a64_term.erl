@@ -3977,7 +3977,7 @@ xa_be_a64_chk_one_inst(Ins, Idx, Errs) ->
                     true -> Errs;
                     false -> al_cons(("invalid tst-bm operand at #" ++ al_str(Idx)), Errs)
                 end;
-                AlCase_12 when AlCase_12 =:= csel; AlCase_12 =:= csinc; AlCase_12 =:= csinv; AlCase_12 =:= csneg -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+                AlCase_12 when AlCase_12 =:= csel; AlCase_12 =:= csinc; AlCase_12 =:= csinv; AlCase_12 =:= csneg; AlCase_12 =:= 'fcsel-d' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
                     al_truthy(xa_be_a64_chk_cc_p(al_nth(4, Ins)))) of
@@ -4164,6 +4164,13 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
         'v-movi0' -> case al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) of
             true -> Errs;
             false -> al_cons(("invalid NEON movi operand at #" ++ al_str(Idx)), Errs)
+        end;
+        'fmov-di' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+            al_truthy(xa_be_a64_chk_fx_p(al_nth(2, Ins))) andalso
+            (al_nth(2, Ins) >= 0) andalso
+            (al_nth(2, Ins) =< 255)) of
+            true -> Errs;
+            false -> al_cons(("invalid fmov immediate operand at #" ++ al_str(Idx)), Errs)
         end;
         _ -> al_cons(("unknown A64 mnemonic at #" ++ al_str(Idx) ++ ": " ++ al_str(Op)), Errs)
     end.

@@ -39,6 +39,8 @@
     ((equal name "bytes-aes128-ecb-block") (list 2 "rt_b_bytes_aes128_ecb_block" "rt_clo_bytes_aes128_ecb_block"))
     ((equal name "bytes-aes128-gcm-seal") (list 4 "rt_b_bytes_aes128_gcm_seal" "rt_clo_bytes_aes128_gcm_seal"))
     ((equal name "bytes-aes128-gcm-open") (list 4 "rt_b_bytes_aes128_gcm_open" "rt_clo_bytes_aes128_gcm_open"))
+    ((equal name "bytes-aes256-gcm-seal") (list 4 "rt_b_bytes_aes256_gcm_seal" "rt_clo_bytes_aes256_gcm_seal"))
+    ((equal name "bytes-aes256-gcm-open") (list 4 "rt_b_bytes_aes256_gcm_open" "rt_clo_bytes_aes256_gcm_open"))
     ((equal name "bytes-chacha20-poly1305-seal") (list 4 "rt_b_bytes_chacha20_poly1305_seal" "rt_clo_bytes_chacha20_poly1305_seal"))
     ((equal name "bytes-chacha20-poly1305-open") (list 4 "rt_b_bytes_chacha20_poly1305_open" "rt_clo_bytes_chacha20_poly1305_open"))
     ((equal name "f64->bits") (list 1 "rt_b_f64_to_bits" "rt_clo_f64_to_bits"))
@@ -73,7 +75,7 @@
 
 ;; The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
 (def xa-word-aead4-p (hn)
-  (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes128-gcm-open"
+  (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes128-gcm-open" "bytes-aes256-gcm-seal" "bytes-aes256-gcm-open"
                 "bytes-chacha20-poly1305-seal" "bytes-chacha20-poly1305-open"))
 
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
@@ -88,7 +90,8 @@
     ((and (equal argc 2) (equal hn "bytes-aes128-ecb-block")) "str")
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
-    ((and (equal argc 4) (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-chacha20-poly1305-seal")) "str")
+    ((and (equal argc 4) (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes256-gcm-seal" "bytes-chacha20-poly1305-seal"))
+     "str")
     ((and (equal argc 1) (equal hn "f64->bits")) "int")
     ((and (equal argc 1) (equal hn "bits->f64")) "f64")
     (t 0)))
@@ -125,7 +128,7 @@
     ((equal rtn "rt_b_f64_vec_make") "f64-vec")
     ((or (equal rtn "rt_b_vec_make") (equal rtn "rt_b_list_to_vec")) "vec")
     ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase"
-                    "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal"
+                    "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes256_gcm_seal"
                     "rt_b_bytes_chacha20_poly1305_seal" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str") "string")
     ((xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low") "fix")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
@@ -159,7 +162,7 @@
 (def xa-word-rt-nogc-p (rtn)
   (or (xa-word-rt-fix-p rtn)
       (xa-str-in rtn "rt_w1d_strbuf_writable" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-                     "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2")))
+                     "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2")))
 
 ;; Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
 ;; AES-ECB, all of fixed arity two (backend ABI descriptors).
@@ -174,12 +177,13 @@
   (or (xa-word-rt-bits-p rtn)
       (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_b_list_to_vec" "rt_w1d_strbuf_writable"
                  "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-                 "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2")))
+                 "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2")))
 
 ;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 (def xa-word-rt-arity4-p (rtn)
   (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"
              "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
+             "rt_b_bytes_aes256_gcm_seal" "rt_b_bytes_aes256_gcm_open"
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.

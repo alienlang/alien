@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 219 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3387,7 +3387,7 @@ def xal_t9c_psigs(forms: Any, mts: dict[str, bool], acc: dict[str, Any]) -> dict
         elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
             fs = xal_t9c_flat_fields(tail(tail(f)), None)
             self = cons(nstr, nm)
-            return xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_sfields(nstr, self, fs, mts, map_put(acc, ("make-" + nstr), xal_t9c_psig_params(fs, mts, None))))
+            return xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_sfields(nstr, self, fs, mts, map_put(map_put(acc, ("make-" + nstr), xal_t9c_psig_params(fs, mts, None)), string_downcase(str(xal_struct_op_sym_make(nm))), xal_t9c_psig_params(fs, mts, None))))
         elif al_equal(hn, "data"):
             return xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_vars(cons(nstr, nm), tail(tail(f)), mts, acc))
         else:
@@ -3577,13 +3577,20 @@ def xal_t9c_all_i64_tys_p(tys: list[Any]) -> bool:
 
 # Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
 # `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
-# a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
-# may hold a caller type variable the compiler would reject there.
+# a generic body (`'check` mode), operand-typed builtins (`fx*`, `<`/`>`/`<=`/`>=`, `cat`/`string-append`) and plain
+# defs or struct/data ops with non-`any` parameters stay unknown if any required operand has unknown type, since that
+# operand may hide a caller type variable (for example `(car (list x))`) that the compiler rejects there.
 # local
 def xal_t9c_plain_ret_ty(hn: str, atys: list[Any], ctx: list[Any]) -> Any:
     dr = al_map_get_or(al_at(ctx, 4), hn, None)
+    chk = al_eq(al_at(ctx, 6), sym("check"))
     if (not (dr is None)):
-        return dr
+        if (al_truthy(chk) and
+            (hn in al_at(ctx, 8)) and
+            (not al_truthy(xal_t9c_psig_all_known_p((al_at(ctx, 8)).get(hn), atys)))):
+            return None
+        else:
+            return dr
     elif (al_equal(hn, "car") and al_num_eq(xal_proper_list_len(atys), 1)):
         return xal_t9c_car_ty(head(atys))
     elif (al_equal(hn, "cdr") and al_num_eq(xal_proper_list_len(atys), 1)):
@@ -3599,7 +3606,7 @@ def xal_t9c_plain_ret_ty(hn: str, atys: list[Any], ctx: list[Any]) -> Any:
         al_equal(hn, "fxshl") or
         al_equal(hn, "fxshr") or
         al_equal(hn, "fxmulhi")):
-        if (al_eq(al_at(ctx, 6), sym("check")) and (not al_truthy(xal_t9c_all_known_p(atys)))):
+        if (al_truthy(chk) and (not al_truthy(xal_t9c_all_known_p(atys)))):
             return None
         else:
             return "i64"
@@ -3612,7 +3619,10 @@ def xal_t9c_plain_ret_ty(hn: str, atys: list[Any], ctx: list[Any]) -> Any:
     elif (al_equal(hn, "not") or
         al_equal(hn, "null") or
         al_equal(hn, "=") or
-        al_equal(hn, "<") or
+        al_equal(hn, "equal") or
+        al_equal(hn, "eq")):
+        return "bool"
+    elif (al_equal(hn, "<") or
         al_equal(hn, ">") or
         al_equal(hn, "<=") or
         al_equal(hn, ">=") or
@@ -3620,12 +3630,18 @@ def xal_t9c_plain_ret_ty(hn: str, atys: list[Any], ctx: list[Any]) -> Any:
         al_equal(hn, "fx<") or
         al_equal(hn, "fx>") or
         al_equal(hn, "fx<=") or
-        al_equal(hn, "fx>=") or
-        al_equal(hn, "equal") or
-        al_equal(hn, "eq")):
-        return "bool"
-    elif (al_equal(hn, "cat") or al_equal(hn, "str") or al_equal(hn, "string-append")):
+        al_equal(hn, "fx>=")):
+        if (al_truthy(chk) and (not al_truthy(xal_t9c_all_known_p(atys)))):
+            return None
+        else:
+            return "bool"
+    elif al_equal(hn, "str"):
         return "str"
+    elif (al_equal(hn, "cat") or al_equal(hn, "string-append")):
+        if (al_truthy(chk) and (not al_truthy(xal_t9c_all_known_p(atys)))):
+            return None
+        else:
+            return "str"
     elif (al_equal(hn, "if") and al_num_eq(xal_proper_list_len(atys), 3)):
         return xal_t9c_join_ty(nth(1, atys), nth(2, atys))
     elif (al_equal(hn, "progn") and pairp(atys)):
@@ -3756,6 +3772,132 @@ def xal_t9c_cons_lit_ty(ety: Any, lty: Any) -> Any:
     else:
         return ["pair-lit", ety, lty]
 
+# Collects def parameters whose static type is a runtime-guarded non-callable scalar (`i64` or `str`; never `bool`,
+# container elements, or local bindings), used solely to restrict `xal-t9c-fold-functionp-p` to sound cases.
+# local
+def xal_t9c_guarded_params(ps: Any, tvmap: dict[str, Any], mts: dict[str, bool], acc: dict[str, bool]) -> dict[str, bool]:
+    if (not pairp(ps)):
+        return acc
+    else:
+        p = head(ps)
+        if (pairp(p) and
+            al_truthy(xal_proper_list_p(p)) and
+            al_truthy((lambda n: (al_bool(al_num_eq(n, 2)) or al_bool(al_num_eq(n, 3))))(xal_proper_list_len(p))) and
+            symbolp(head(p)) and
+            (not (head(p) is None))):
+            ty = xal_t9c_ty_of(nth(1, p), tvmap, mts)
+            return xal_t9c_guarded_params(tail(ps), tvmap, mts, (
+                map_put(acc, string_downcase(str(head(p))), True)
+                if (al_equal(ty, "i64") or al_equal(ty, "str"))
+                else acc
+            ))
+        else:
+            return xal_t9c_guarded_params(tail(ps), tvmap, mts, acc)
+
+# True when any top-level, module, or progn declaration introduces a macro or name matching `target`.
+# local
+def xal_t9c_macro_or_progn_defines_p(forms: Any, target: str) -> bool:
+    if (not pairp(forms)):
+        return None
+    else:
+        f = head(forms)
+        hn = xal_t9c_head(f)
+        hdr = (head(tail(f)) if (pairp(f) and pairp(tail(f))) else None)
+        nm = (hdr if (symbolp(hdr) and (not (hdr is None)) and (not al_eq(hdr, True))) else (head(hdr) if (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None))) else None))
+        if (al_equal(hn, "defmacro") and (not (nm is None)) and al_equal(string_downcase(str(nm)), target)):
+            return True
+        elif al_equal(hn, "module"):
+            return al_or(
+                xal_t9c_macro_or_progn_defines_p(tail(tail(f)), target),
+                lambda: xal_t9c_macro_or_progn_defines_p(tail(forms), target)
+            )
+        elif al_equal(hn, "progn"):
+            pr = xal_t9c_decl_names(tail(f), {})
+            return (
+                True
+                if (head(pr) is None)
+                else (
+                    True
+                    if (target in tail(pr))
+                    else al_or(
+                        xal_t9c_macro_or_progn_defines_p(tail(f), target),
+                        lambda: xal_t9c_macro_or_progn_defines_p(tail(forms), target)
+                    )
+                )
+            )
+        else:
+            return xal_t9c_macro_or_progn_defines_p(tail(forms), target)
+
+# Replaces slot 10 (the runtime-guarded scalar parameter set) in T9C rewrite context `ctx`.
+# local
+def xal_t9c_with_guarded(ctx: list[Any], gp: dict[str, bool]) -> list[Any]:
+    return [
+        al_at(ctx, 0),
+        al_at(ctx, 1),
+        al_at(ctx, 2),
+        al_at(ctx, 3),
+        al_at(ctx, 4),
+        al_at(ctx, 5),
+        al_at(ctx, 6),
+        al_at(ctx, 7),
+        al_at(ctx, 8),
+        al_at(ctx, 9),
+        gp,
+        al_at(ctx, 11)
+    ]
+
+# Deletes every symbol name in `names` from guarded-parameter map `gp`.
+# local
+def xal_t9c_del_guarded(names: list[Any], gp: dict[str, bool]) -> dict[str, bool]:
+    if ((names is None) or al_num_eq(al_len(gp), 0)):
+        return gp
+    else:
+        nm = head(names)
+        return xal_t9c_del_guarded(tail(names), (map_del(gp, string_downcase(str(nm))) if (symbolp(nm) and (not (nm is None))) else gp))
+
+# Drops shadowed binder names from slot 10 of `ctx`, returning `ctx` unchanged in O(1) when no guarded params remain.
+# local
+def xal_t9c_drop_guarded(names: list[Any], ctx: list[Any]) -> list[Any]:
+    gp = al_at(ctx, 10)
+    if ((names is None) or al_num_eq(al_len(gp), 0)):
+        return ctx
+    else:
+        return xal_t9c_with_guarded(ctx, xal_t9c_del_guarded(names, gp))
+
+# Folds functionp only when unshadowed globally and locally on a runtime-guarded scalar def parameter (`i64` or `str`).
+# local
+def xal_t9c_fold_functionp_p(hn: str, args: Any, arg_types: list[Any], env: dict[str, Any], ctx: list[Any]) -> bool:
+    return (
+        (
+            (
+                al_equal(hn, "functionp") and
+                (
+                    al_bool((not (hn in env))) and
+                    (
+                        al_bool((not (hn in al_at(ctx, 8)))) and
+                        (
+                            pairp(args) and
+                            (
+                                al_bool((tail(args) is None)) and
+                                (
+                                    symbolp(head(args)) and
+                                    (
+                                        al_bool((not (head(args) is None))) and
+                                        al_bool((string_downcase(str(head(args))) in al_at(ctx, 10)))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            if al_truthy(al_at(ctx, 11))
+            else None
+        )
+        if al_eq(al_at(ctx, 6), sym("rw"))
+        else None
+    )
+
 # Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
 # Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
 # local
@@ -3771,6 +3913,10 @@ def xal_t9c_rw_plain(e: Any, hn: str, env: dict[str, Any], ctx: list[Any]) -> Xa
                 )
             )
         ),
-        cons(True, [cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(hn, al_at(ar, 1), ctx)])
+        (
+            cons(True, [None, "bool"])
+            if al_truthy(xal_t9c_fold_functionp_p(hn, al_at(ar, 0), al_at(ar, 1), env, ctx))
+            else cons(True, [cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(hn, al_at(ar, 1), ctx)])
+        )
     )
 

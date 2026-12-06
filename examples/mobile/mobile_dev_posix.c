@@ -238,7 +238,7 @@ static void serve(int fd, AmIosHost *host, AmReloadAuth *auth, uint8_t *req) {
         const uint8_t *ambc;
         uint64_t seq;
         if (am_reload_verify_request(auth, req, AM_RELOAD_REQ_HDR + n, &ambc, &n, &seq, nonce_c) != AM_OK) break;
-        int status = am_ios_host_hot_reload(host, ambc, n, NULL, 0);
+        int status = am_ios_host_hot_reload_diff(host, ambc, n, NULL, 0);
         if (status == AM_OK) status = am_ios_host_ack_effects(host);
         uint8_t reply[REPLY_BYTES];
         am_wr_i32(reply, status);

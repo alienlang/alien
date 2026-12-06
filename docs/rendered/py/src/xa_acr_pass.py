@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 14 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 15 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1241,11 +1241,12 @@ def xa_acr_p_proc_blks(blocks, i, nb, fn_name, user_fns, valtbl, rets, preempt_p
         return xa_acr_p_proc_blks(blocks, al_wrap((i + 1)), nb, fn_name, user_fns, valtbl, rets, preempt_p, headers, poll_inst, cons(nblk, acc), al_wrap((n_rw + al_wrap((rw_i + rw_t)))), al_wrap((n_polls + (1 if al_truthy(need_poll) else 0))))
 
 # Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-# Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-# safepoint, so no in-place proof may cross it.
+# Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+# writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+# ownership proof made before it.
 # local
 def xa_acr_p_proc_fn(fn0, user_fns, preempt_p, poll_inst):
-    fn = (xa_air_pwf_uncarry_fn(fn0) if al_truthy(preempt_p) else fn0)
+    fn = (xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0)) if al_truthy(preempt_p) else fn0)
     fname = xa_air_fn_name(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
@@ -1821,13 +1822,8 @@ def xa_acr_cfg_step_jtbl(op, ins, jst):
             return [sym("loaded"), dst, nth(2, jst)]
         else:
             return None
-    elif al_num_eq(op, 2):
-        dst = nth(1, ins)
-        base = nth(2, ins)
-        if (pairp(jst) and
-            al_eq(head(jst), sym("loaded")) and
-            al_num_eq(base, 5) and
-            (not al_num_eq(nth(1, jst), dst))):
+    elif (al_num_eq(op, 1) or (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5))):
+        if (pairp(jst) and al_eq(head(jst), sym("loaded")) and (not al_num_eq(nth(1, jst), nth(1, ins)))):
             return jst
         else:
             return None
@@ -3423,6 +3419,22 @@ def xa_acr_st_cfg_cases():
     xa_acr_st_expect_cfg_err_jt("jtbl-missing-table", "jt_missing", jt_ok_ir, xa_sb_put("xjtbl_9", ["xjta_b_3"], {}))
     return xa_acr_st_assert(al_eq(head(jt_ok), True), "exact jump-table wiring rejected a valid dispatch")
 
+# In the load-to-jump window, only the whitelisted non-clobbering moves preserve the exact table edge.
+# local
+# !caps: !try
+def xa_acr_st_jtbl_move_cases():
+    prefix = [[0, "xfn_jt_move"], [9, "rt_acr_poll"], [15, 11, "xjtbl_8"], [44, 11, 11, 0]]
+    suffix = [[60, 11], [0, "xjta_b_3"], [21]]
+    tables = xa_sb_put("xjtbl_8", ["xjta_b_3"], {})
+    valid = xa_append_fast(prefix, cons([1, 0, 3], cons([1, 1, 11], cons([2, 10, 5, -16], suffix))))
+    clobber = xa_append_fast(prefix, cons([1, 0, 3], cons([1, 11, 3], suffix)))
+    clobber_mem = xa_append_fast(prefix, cons([2, 11, 5, -16], suffix))
+    non_frame = xa_append_fast(prefix, cons([2, 0, 11, 0], suffix))
+    xa_acr_st_assert(head(xa_acr_verify_post_ra_cfg_opts("jt_move", valid, tables)), "unrelated moves invalidated a loaded jump table")
+    xa_acr_st_expect_cfg_err_jt("jtbl-loaded-target-clobbered", "jt_move", clobber, tables)
+    xa_acr_st_expect_cfg_err_jt("jtbl-restore-clobbers-target", "jt_move", clobber_mem, tables)
+    return xa_acr_st_expect_cfg_err_jt("jtbl-non-frame-load", "jt_move", non_frame, tables)
+
 # Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
 # local
 # !caps: !try
@@ -3575,6 +3587,7 @@ def xa_acr_selftest_pass():
     cv = head(r)
     stats = tail(r)
     xa_acr_st_cfg_cases()
+    xa_acr_st_jtbl_move_cases()
     xa_acr_st_inline_poll_cases()
     xa_acr_st_front_fast_path()
     return ("acr-pass-selftest ok: funcs=" + str(head(cv)) + " rewrites=" + str(nth(1, stats)) + " polls=" + str(nth(2, stats)) + " max_nonpoll=" + str(tail(cv)))

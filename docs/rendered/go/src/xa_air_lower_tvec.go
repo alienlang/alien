@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -204,7 +204,14 @@ func xaAirH2lTvecRefKind(cname any, args any, origArgs any, dsts any, attrs any,
 	}
 }
 
-// Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read.
+// True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
+// lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+func xaAirH2lTvecBitsIdxP(ek any) any {
+	return (xaAirH2lTvecScale(ek) == 8)
+}
+
+// Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read; an 8-byte lane takes
+// `ui-op` as the tagged index bits (byte offset, scale 1), narrower lanes the untagged index.
 // local
 func xaAirH2lTvecLoadRaw(ek any, xOp any, uiOp any, constK any, st any) any {
 	ety := xaAirH2lTvecEty(ek)
@@ -228,7 +235,7 @@ func xaAirH2lTvecLoadRaw(ek any, xOp any, uiOp any, constK any, st any) any {
 				[]any{alSym("imm-type"), ety},
 				xOp,
 				uiOp,
-				[]any{alSym("imm-i"), sc},
+				[]any{alSym("imm-i"), func() any { if (sc == 8) { return 1 }; return sc }()},
 				[]any{alSym("imm-i"), 11},
 			},
 			st,
@@ -321,34 +328,25 @@ func xaAirH2lTvecRefFinish(ek any, rtn any, xOp any, iOp any, er any, sblk any, 
 		st7 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr))
 		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st7)
 	} else {
-		sxr := xaAirH2lEmitFresh(
-			"i64",
-			"l.shl",
-			[]any{[]any{alSym("var"), alHead(er)}, []any{alSym("imm-i"), 3}},
-			st,
+		sxv := xaAirH2lFreshVal(st)
+		ovv := xaAirH2lFreshVal(alTail(sxv))
+		s1 := xaAirH2lEmit(
+			[]any{[]any{alHead(sxv), "i64"}, []any{alHead(ovv), "b1"}},
+			"l.mul.ovf",
+			[]any{[]any{alSym("var"), alHead(er)}, []any{alSym("imm-i"), 8}},
+			nil,
+			alTail(ovv),
 		)
-		bxr := xaAirH2lEmitFresh(
-			"i64",
-			"l.sar",
-			[]any{[]any{alSym("var"), alHead(sxr)}, []any{alSym("imm-i"), 3}},
-			alTail(sxr),
-		)
-		okr := xaAirH2lEmitFresh(
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), alHead(bxr)}, []any{alSym("var"), alHead(er)}},
-			alTail(bxr),
-		)
-		bro := xaAirH2lFreshBlk(alTail(okr))
+		bro := xaAirH2lFreshBlk(s1)
 		st4 := func() any {
 			__th_1 := alTail(bro)
-			__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(okr), alHead(bro), nil, sblk, nil, src), __th_1)
+			__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(ovv), sblk, nil, alHead(bro), nil, src), __th_1)
 			return xaAirH2lOpenBlk(alHead(bro), nil, nil, __th_2)
 		}()
 		fwr := xaAirH2lEmitFreshAttrs(
 			"val",
 			"l.fix.word",
-			[]any{[]any{alSym("var"), alHead(sxr)}},
+			[]any{[]any{alSym("var"), alHead(sxv)}},
 			[]any{[]any{"tag0", true}},
 			st4,
 		)
@@ -402,9 +400,9 @@ func xaAirH2lEmitTvecRefTrap(ek any, rtn any, xOp any, iOp any, known any, const
 	st2 := func() any { if ((!(constK == nil)) || alTruthy(knownFix)) { return st1 }; return xaAirH2lEmitFixGuard(iOp, tblk, src, st1) }()
 	cr := func() any {
 		if ((constK == nil) && alEq(inb, alSym("var"))) {
-			return xaAirH2lTvecVidxInb(iOp, src, st2)
+			return xaAirH2lTvecVidxInb(ek, iOp, src, st2)
 		} else if (constK == nil) {
-			return xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st2)
+			return xaAirH2lTvecVidxChk(ek, xOp, iOp, tblk, src, st2)
 		} else if (!alTruthy(inb)) {
 			return xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2)
 		} else if alTruthy(known) {
@@ -434,27 +432,47 @@ func xaAirH2lEmitTvecRefTrap(ek any, rtn any, xOp any, iOp any, known any, const
 }
 
 // Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
-// enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+// enters the load block, else the `bounds` trap `tblk`. An 8-byte lane compares the tagged bits against `n << 3` and
+// passes them on as the byte offset. Leaves no block open; returns `(load-blk index-param . st)`.
 // local
-func xaAirH2lTvecVidxChk(xOp any, iOp any, tblk any, src any, st any) any {
+func xaAirH2lTvecVidxChk(ek any, xOp any, iOp any, tblk any, src any, st any) any {
+	bitsP := xaAirH2lTvecBitsIdxP(ek)
 	wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{iOp}, st)
-	sr := xaAirH2lEmitFresh(
-		"i64",
-		"l.sar",
-		[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
-		alTail(wir),
-	)
+	sr := func() any {
+		if alTruthy(bitsP) {
+			return wir
+		} else {
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.sar",
+				[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
+				alTail(wir),
+			)
+		}
+	}()
 	lr := xaAirH2lEmitFresh(
 		"i64",
 		"l.load",
 		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 3}},
 		alTail(sr),
 	)
+	l8r := func() any {
+		if alTruthy(bitsP) {
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.shl",
+				[]any{[]any{alSym("var"), alHead(lr)}, []any{alSym("imm-i"), 3}},
+				alTail(lr),
+			)
+		} else {
+			return lr
+		}
+	}()
 	cr := xaAirH2lEmitFresh(
 		"b1",
 		"l.ult",
-		[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("var"), alHead(lr)}},
-		alTail(lr),
+		[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("var"), alHead(l8r)}},
+		alTail(l8r),
 	)
 	brl := xaAirH2lFreshBlk(alTail(cr))
 	brn := xaAirH2lFreshBlk(alTail(brl))
@@ -466,11 +484,23 @@ func xaAirH2lTvecVidxChk(xOp any, iOp any, tblk any, src any, st any) any {
 		)
 		return xaAirH2lOpenBlk(alHead(brn), nil, []any{"cold"}, __th_2)
 	}()
+	ur := func() any {
+		if alTruthy(bitsP) {
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.sar",
+				[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
+				st1,
+			)
+		} else {
+			return alCons(alHead(sr), st1)
+		}
+	}()
 	ar := xaAirH2lEmitFresh(
 		"i64",
 		"l.add",
-		[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("var"), alHead(lr)}},
-		st1,
+		[]any{[]any{alSym("var"), alHead(ur)}, []any{alSym("var"), alHead(lr)}},
+		alTail(ur),
 	)
 	c2r := xaAirH2lEmitFresh(
 		"b1",
@@ -478,25 +508,44 @@ func xaAirH2lTvecVidxChk(xOp any, iOp any, tblk any, src any, st any) any {
 		[]any{[]any{alSym("var"), alHead(ar)}, []any{alSym("var"), alHead(lr)}},
 		alTail(ar),
 	)
+	pxr := func() any {
+		if alTruthy(bitsP) {
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.shl",
+				[]any{[]any{alSym("var"), alHead(ar)}, []any{alSym("imm-i"), 3}},
+				alTail(c2r),
+			)
+		} else {
+			return alCons(alHead(ar), alTail(c2r))
+		}
+	}()
 	st2 := xaAirH2lCloseBlk(
-		xaAirH2lBrTerm(alHead(c2r), alHead(brl), []any{alHead(ar)}, tblk, nil, src),
-		alTail(c2r),
+		xaAirH2lBrTerm(alHead(c2r), alHead(brl), []any{alHead(pxr)}, tblk, nil, src),
+		alTail(pxr),
 	)
 	pr := xaAirH2lFreshVal(st2)
 	return alCons(alHead(brl), alCons(alHead(pr), alTail(pr)))
 }
 
-// Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
-// block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+// Variable fixnum index proven within `[0, count)`: enter the load block with no comparison, passing the tagged bits
+// for an 8-byte lane (already the byte offset) or the untagged index otherwise. Leaves no block open; returns
+// `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
 // local
-func xaAirH2lTvecVidxInb(iOp any, src any, st any) any {
+func xaAirH2lTvecVidxInb(ek any, iOp any, src any, st any) any {
 	wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{iOp}, st)
-	sr := xaAirH2lEmitFresh(
-		"i64",
-		"l.sar",
-		[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
-		alTail(wir),
-	)
+	sr := func() any {
+		if alTruthy(xaAirH2lTvecBitsIdxP(ek)) {
+			return wir
+		} else {
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.sar",
+				[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
+				alTail(wir),
+			)
+		}
+	}()
 	brl := xaAirH2lFreshBlk(alTail(sr))
 	st1 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(brl), []any{alHead(sr)}, src), alTail(brl))
 	pr := xaAirH2lFreshVal(st1)
@@ -579,17 +628,24 @@ func xaAirH2lEmitTvecRefJoin(ek any, rtn any, xOp any, iOp any, known any, const
 	jblk := alHead(brj)
 	st1 := func() any { if alTruthy(known) { return alTail(brj) }; return xaAirH2lEmitSubtagGuard(xOp, xaAirH2lTvecSubtag(ek), sblk, src, alTail(brj)) }()
 	st2 := func() any { if ((!(constK == nil)) || alTruthy(knownFix)) { return st1 }; return xaAirH2lEmitFixGuard(iOp, sblk, src, st1) }()
+	bitsP := alAnd((constK == nil), func() any { return xaAirH2lTvecBitsIdxP(ek) })
 	uir := func() any {
 		if (!(constK == nil)) {
 			return alCons([]any{alSym("imm-i"), constK}, st2)
 		} else {
 			wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{iOp}, st2)
-			sr := xaAirH2lEmitFresh(
-				"i64",
-				"l.sar",
-				[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
-				alTail(wir),
-			)
+			sr := func() any {
+				if alTruthy(bitsP) {
+					return wir
+				} else {
+					return xaAirH2lEmitFresh(
+						"i64",
+						"l.sar",
+						[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
+						alTail(wir),
+					)
+				}
+			}()
 			return alCons([]any{alSym("var"), alHead(sr)}, alTail(sr))
 		}
 	}()
@@ -604,12 +660,24 @@ func xaAirH2lEmitTvecRefJoin(ek any, rtn any, xOp any, iOp any, known any, const
 		if alTruthy(bce) {
 			return alTail(uir)
 		} else {
-			lr := xaAirH2lEmitFresh(
+			lr0 := xaAirH2lEmitFresh(
 				"i64",
 				"l.load",
 				[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 3}},
 				alTail(uir),
 			)
+			lr := func() any {
+				if alTruthy(bitsP) {
+					return xaAirH2lEmitFresh(
+						"i64",
+						"l.shl",
+						[]any{[]any{alSym("var"), alHead(lr0)}, []any{alSym("imm-i"), 3}},
+						alTail(lr0),
+					)
+				} else {
+					return lr0
+				}
+			}()
 			bndr := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
 			brf := xaAirH2lFreshBlk(alTail(bndr))
 			__th_1 := alTail(brf)

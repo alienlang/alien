@@ -248,7 +248,7 @@
 (def- pval ((k i64)) -> i64 (fx+ (fx* k 3) 1))
 
 ;; Puts keys [i, n) in a scattered order, committing every 256 puts.
-(def- pager-load ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- pager-load ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i n)
     (pg/pager-commit s)
     (let* ((k (fxmod (fx* i 7919) n))
@@ -256,7 +256,7 @@
       (pager-load (if (fx= (fxmod i 256) 255) (pg/pager-commit s1) s1) (fx+ i 1) n))))
 
 ;; Counts keys [k, n) whose lookup disagrees with pval into the scan-n register.
-(def- pager-verify ((s !i64-vec) (k i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- pager-verify ((s !i64-vec) (k i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k n)
     (i64-vec-set s (pg/pager-ix-scan-n) bad)
     (let* (((s1 !i64-vec) (pg/pager-get s k))

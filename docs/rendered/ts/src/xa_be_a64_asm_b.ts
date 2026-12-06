@@ -1769,6 +1769,7 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
     case sym("fmsub-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("scvtf-dx"):
@@ -1794,6 +1795,7 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -2768,6 +2770,7 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
     case sym("fsub-s"):
@@ -2791,6 +2794,7 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-sub"):
     case sym("v-mul"):

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -870,7 +870,10 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 0,
                 vec!["aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
             ]
-        } else if ((s == "aarch64-apple-darwin") || (s == "arm64-apple-darwin") || (s == "arm64-macos")) {
+        } else if ((s == "aarch64-apple-darwin") ||
+            (s == "arm64-apple-darwin") ||
+            (s == "arm64-macos") ||
+            (s == "aarch64-darwin")) {
             vec![
                 "aarch64-apple-darwin",
                 "aarch64",
@@ -903,7 +906,10 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 xa_tgt_cap_deny_ios(),
                 vec!["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
             ]
-        } else if ((s == "aarch64-linux-android") || (s == "arm64-android") || (s == "android-arm64")) {
+        } else if ((s == "aarch64-linux-android") ||
+            (s == "aarch64-android") ||
+            (s == "arm64-android") ||
+            (s == "android-arm64")) {
             vec![
                 "aarch64-linux-android",
                 "aarch64",
@@ -1674,6 +1680,10 @@ pub fn xa_air_op_info_l_fl(op: Val) -> Val {
         vec!["l", "op", 3, 3, 0, 0]
     } else if (op == "l.fcmp") {
         vec!["l", "op", 2, 3, 0, 0]
+    } else if (op == "l.fmin") {
+        vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "l.fmax") {
+        vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "l.fence") {
         vec!["l", "op", 0, 1, 128, 24]
     } else if (op == "l.fp.get") {
@@ -3615,5 +3625,80 @@ pub fn xa_air_l_ident_data(pfx: Val, kind: Val, src: Val, payload: Val, st: Val)
         let st1 = xa_air_l_st_set_data(st, ntbl, ndata, al_wrap((did + 1)));
         cons(lbl, st1)
     }
+}
+
+/// Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
+/// omit safepoint flags and avoid forcing counted GC frames.
+pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
+    (
+        (nm == "rt_ffi_find_json_special") ||
+        (
+            (nm == "rt_ffi_skip_json_ws") ||
+            (
+                (nm == "rt_ffi_span_eq") ||
+                (
+                    (nm == "rt_ffi_memeq") ||
+                    (
+                        (nm == "rt_ffi_copy_at") ||
+                        (
+                            (nm == "rt_ffi_memcpy") ||
+                            (
+                                (nm == "rt_ffi_memset") ||
+                                (
+                                    (nm == "rt_ffi_read_u8") ||
+                                    (
+                                        (nm == "rt_ffi_write_u8") ||
+                                        (
+                                            (nm == "rt_ffi_read_i64_fx") ||
+                                            (
+                                                (nm == "rt_ffi_read_i32") ||
+                                                (
+                                                    (nm == "rt_ffi_read_u32") ||
+                                                    (
+                                                        (nm == "rt_ffi_write_i32") ||
+                                                        (
+                                                            (nm == "rt_ffi_write_i64") ||
+                                                            (
+                                                                (nm == "rt_ffi_write_f64") ||
+                                                                (
+                                                                    (nm == "rt_ffi_scan_copy_json_str") ||
+                                                                    (
+                                                                        (nm == "rt_ffi_parse_i64_to") ||
+                                                                        (
+                                                                            (nm == "rt_ffi_parse_f64_to") ||
+                                                                            (
+                                                                                (nm == "rt_ffi_read_leb128_to") ||
+                                                                                (
+                                                                                    (nm == "rt_ffi_read_zigzag_to") ||
+                                                                                    (
+                                                                                        (nm == "rt_ffi_read_zigzag_array") ||
+                                                                                        (
+                                                                                            (nm == "rt_ffi_write_leb128") ||
+                                                                                            (
+                                                                                                (nm == "rt_ffi_write_zigzag") ||
+                                                                                                ((nm == "rt_ffi_write_zigzag_from") || (nm == "rt_ffi_write_zigzag_array"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 

@@ -1724,9 +1724,9 @@
 ;; Prepares the Wave-T9C trait parity self-test: the monomorphized positive file, the fail-closed rejections,
 ;; and the buggy programs the live kernel must refute.
 (def- xal-st-prep-t9c-traits (lean-bin tmp-dir use-pre) !fs
-  (let* ((negs (xal-st-t9c-extract-negs))
+  (let* ((negs (xal-append-fast (xal-st-t9c-extract-negs) (xal-st-t9c-r55-negs)))
          (all-rej (xal-st-all-rejected-p negs))
-         (all-ext (xal-st-all-extracted-p (xal-st-t9c-extract-poss)))
+         (all-ext (xal-st-all-extracted-p (xal-append-fast (xal-st-t9c-extract-poss) (xal-st-t9c-r55-poss))))
          (rej-cnt (xal-proper-list-len negs))
          (pres (xal-parse-lisp (xal-st-t9c-pos-src))))
     (cond

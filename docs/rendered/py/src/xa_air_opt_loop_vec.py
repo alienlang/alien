@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 53 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -34,8 +34,24 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`:
+# either untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
+def xa_air_opt_lv_idx_ok_p(idx, isc, sc: int, iv, fx):
+    return al_or(
+        (xa_air_opt_loop_u_p(idx, iv[1], iv[2], fx) if al_equal(isc, sc) else None),
+        lambda: (
+            (
+                (xa_air_opt_loop_x_p(idx, iv[1], True, fx) if al_equal(isc, 1) else None)
+                if al_truthy(iv[2])
+                else None
+            )
+            if al_num_eq(sc, 8)
+            else None
+        )
+    )
+
 # True when `op` is a `l.loadx` reading a contiguous unit-indexed element of type `ety`, scale `sc`, offset `off`
-# from an invariant vector/string with kind `kind`, using the loop's untagged IV. Returns the base operand or nil.
+# from an invariant vector/string with kind `kind`, using the loop's IV. Returns the base operand or nil.
 def xa_air_opt_lv_loadx_base(ins, ety, sc: int, off: int, kind, lp, iv, fx):
     op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
@@ -44,9 +60,8 @@ def xa_air_opt_lv_loadx_base(ins, ety, sc: int, off: int, kind, lp, iv, fx):
         pairp(nth(0, args)) and
         al_eq(head(nth(0, args)), sym("imm-type")) and
         al_equal(str(nth(1, nth(0, args))), ety) and
-        al_equal(xa_air_opt_loop_imm(nth(3, args)), sc) and
         al_equal(xa_air_opt_loop_imm(nth(4, args)), off) and
-        al_truthy(xa_air_opt_loop_u_p(nth(2, args), iv[1], iv[2], fx)) and
+        al_truthy(xa_air_opt_lv_idx_ok_p(nth(2, args), xa_air_opt_loop_imm(nth(3, args)), sc, iv, fx)) and
         al_truthy(xa_air_opt_licm_var_p(nth(1, args))) and
         al_truthy(xa_air_opt_loop_kind_p(xa_air_opt_licm_facts_of(nth(1, nth(1, args)), fx[2]), kind)) and
         al_truthy(xa_air_opt_loop_inv_p(nth(1, args), lp, fx))):
@@ -156,7 +171,8 @@ def xa_air_opt_lv_pure_insts_p(insts, i: int, n: int):
         if (al_eq(xa_air_opt_licm_op_class(op), sym("pure")) or
             al_truthy(xa_air_opt_lv_cmp_op_p(op)) or
             al_equal(op, "l.load") or
-            al_equal(op, "l.loadx")):
+            al_equal(op, "l.loadx") or
+            al_equal(op, "l.mul.ovf")):
             return xa_air_opt_lv_pure_insts_p(insts, al_wrap((i + 1)), n)
         else:
             return None
@@ -563,25 +579,41 @@ def xa_air_opt_lv_fix_tag_cond_p(cond_op, rvar, fx):
             )
         )
 
-# Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
-# returns `#(src rop acc-idx t t)` or nil.
-def xa_air_opt_lv_match_red_chk61(lp, iv, fx):
-    blocks = fx[0]
+# Parses the 61-bit fixnum range branch `targs` of an `i64-vec-ref` load block: either the `l.mul.ovf ld 8` form
+# (`(br ov cold ok)`) or the `l.eq (l.sar (l.shl ld 3) 3) ld` form (`(br ok ok cold)`). Returns `(src sh-op okb slb)`
+# or nil.
+def xa_air_opt_lv_chk61_branch(targs, lp, iv, fx):
     blkidx = fx[1]
-    tbid = blkidx.get(nth(1, iv[6]))
-    tblk = (al_vec_ref(blocks, tbid) if numberp(tbid) else None)
-    tterm = (None if (tblk is None) else xa_air_blk_term(tblk))
-    targs = (None if (tterm is None) else xa_air_term_args(tterm))
-    if (not (al_num_eq(xa_list_len(lp[2]), 6) and
-        (not (tblk is None)) and
-        al_truthy(xa_air_opt_lv_noncold_pure_p(lp[2], blocks)) and
-        al_equal(xa_air_opt_lv_mem_counts(xa_air_blk_insts(tblk), 0, al_len(xa_air_blk_insts(tblk)), 0, 0), cons(1, 0)) and
-        (not (tterm is None)) and
-        al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tterm)), "br") and
-        al_equal(xa_air_opt_loop_def_op(nth(0, targs), fx), "l.eq"))):
-        return None
-    else:
-        eqa = xa_air_opt_loop_def_args(nth(0, targs), fx)
+    c = nth(0, targs)
+    cop = xa_air_opt_loop_def_op(c, fx)
+    if al_equal(cop, "l.mul.ovf"):
+        cins = xa_air_opt_loop_def(nth(1, c), fx)
+        ca = (None if (cins is None) else xa_air_inst_args(cins))
+        ds = (None if (cins is None) else xa_air_inst_dsts(cins))
+        ld_op = (
+            nth(0, ca)
+            if (al_num_eq(xa_list_len(ca), 2) and
+                al_num_eq(xa_list_len(ds), 2) and
+                al_equal(nth(0, nth(1, ds)), nth(1, c)) and
+                al_equal(xa_air_opt_loop_imm(nth(1, ca)), 8))
+            else None
+        )
+        src = (
+            None
+            if (ld_op is None)
+            else xa_air_opt_lv_loadx_op(ld_op, "i64", 8, 11, "i64-vec", lp, iv, fx)
+        )
+        if (src is None):
+            return None
+        else:
+            return [
+                src,
+                [sym("var"), nth(0, nth(0, ds))],
+                blkidx.get(nth(1, nth(2, targs))),
+                blkidx.get(nth(1, nth(1, targs)))
+            ]
+    elif al_equal(cop, "l.eq"):
+        eqa = xa_air_opt_loop_def_args(c, fx)
         sar_op = nth(0, eqa)
         ld_op = nth(1, eqa)
         sh_op = (
@@ -598,8 +630,39 @@ def xa_air_opt_lv_match_red_chk61(lp, iv, fx):
                 al_equal(nth(0, xa_air_opt_loop_def_args(sh_op, fx)), ld_op))
             else None
         )
-        okb = blkidx.get(nth(1, nth(1, targs)))
-        slb = blkidx.get(nth(1, nth(2, targs)))
+        if (src is None):
+            return None
+        else:
+            return [src, sh_op, blkidx.get(nth(1, nth(1, targs))), blkidx.get(nth(1, nth(2, targs)))]
+    else:
+        return None
+
+# Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
+# returns `#(src rop acc-idx t t)` or nil.
+def xa_air_opt_lv_match_red_chk61(lp, iv, fx):
+    blocks = fx[0]
+    blkidx = fx[1]
+    tbid = blkidx.get(nth(1, iv[6]))
+    tblk = (al_vec_ref(blocks, tbid) if numberp(tbid) else None)
+    tterm = (None if (tblk is None) else xa_air_blk_term(tblk))
+    targs = (None if (tterm is None) else xa_air_term_args(tterm))
+    br61 = (
+        xa_air_opt_lv_chk61_branch(targs, lp, iv, fx)
+        if (al_num_eq(xa_list_len(lp[2]), 6) and
+            (not (tblk is None)) and
+            al_truthy(xa_air_opt_lv_noncold_pure_p(lp[2], blocks)) and
+            al_equal(xa_air_opt_lv_mem_counts(xa_air_blk_insts(tblk), 0, al_len(xa_air_blk_insts(tblk)), 0, 0), cons(1, 0)) and
+            (not (tterm is None)) and
+            al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tterm)), "br"))
+        else None
+    )
+    if (br61 is None):
+        return None
+    else:
+        src = nth(0, br61)
+        sh_op = nth(1, br61)
+        okb = nth(2, br61)
+        slb = nth(3, br61)
         lbid = lp[3]
         lblk = al_vec_ref(blocks, lbid)
         if (not ((not (src is None)) and
@@ -1079,9 +1142,8 @@ def xa_air_opt_lv_match_map(lp, iv, fx):
         dstop = (nth(1, sargs) if (sc > 0) else None)
         hps = xa_air_blk_params(al_vec_ref(blocks, lp[0]))
         if (not ((sc > 0) and
-            al_equal(xa_air_opt_loop_imm(nth(3, sargs)), sc) and
             al_equal(xa_air_opt_loop_imm(nth(4, sargs)), 11) and
-            al_truthy(xa_air_opt_loop_u_p(nth(2, sargs), iv[1], iv[2], fx)) and
+            al_truthy(xa_air_opt_lv_idx_ok_p(nth(2, sargs), xa_air_opt_loop_imm(nth(3, sargs)), sc, iv, fx)) and
             al_truthy(xa_air_opt_licm_var_p(dstop)) and
             al_truthy(xa_air_opt_loop_kind_p(xa_air_opt_licm_facts_of(nth(1, dstop), fx[2]), kind)))):
             return None
@@ -1091,12 +1153,8 @@ def xa_air_opt_lv_match_map(lp, iv, fx):
             ok_idxs = ([didx, pwf_idx] if ((didx >= 0) and (pwf_idx >= 0)) else ([didx] if (didx >= 0) else None))
             dst_ok = al_or(
                 (
-                    (
-                        (xa_air_opt_lv_body_safe_map_p(bids, blocks) if al_num_eq(xa_list_len(bids), 2) else None)
-                        if al_truthy(xa_air_opt_loop_inv_p(dstop, lp, fx))
-                        else None
-                    )
-                    if (didx < 0)
+                    (xa_air_opt_lv_body_safe_map_p(bids, blocks) if al_num_eq(xa_list_len(bids), 2) else None)
+                    if al_truthy(xa_air_opt_loop_inv_p(dstop, lp, fx))
                     else None
                 ),
                 lambda: (xa_air_opt_lv_pwf_store_ok_p(head(st), nth(1, dstop), lp, fx) if (didx >= 0) else None)

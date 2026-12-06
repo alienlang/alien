@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 3 structs | 67 effectful]
+// [Alien pure view (rust) | 178 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -114,7 +114,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls {
-    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
     use acr_net::*;
 
@@ -129,6 +129,8 @@ pub mod acr_tls {
     use acr_tls_msg::*;
 
     use acr_tls_psk::*;
+
+    use acr_tls_pqc::*;
 
     /// Match a host against SAN identities, falling back to CN only when SAN is absent.
     pub fn acr_tls_hostname_match(host: String, san_names: Vec<String>, common_name: String, san_present: bool) -> bool {
@@ -505,24 +507,17 @@ pub mod acr_tls {
         }
     }
 
-    /// Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305.
+    /// Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305 and
+    /// 33-byte (suite-tagged) keys AES-256-GCM.
     // local
     fn tls_aead_encrypt(key: String, nonce: String, aad: String, plaintext: String) -> String {
-        if (key.len() == 16) {
-            aes128_gcm_encrypt(key, nonce, aad, plaintext)
-        } else {
-            aead_encrypt(key, nonce, aad, plaintext)
-        }
+        tls_record_seal(key, nonce, aad, plaintext)
     }
 
     /// Record deprotection by key length, mirroring tls-aead-encrypt; nil on any authentication failure.
     // local
     fn tls_aead_decrypt(key: String, nonce: String, aad: String, ct: String) -> Option<String> {
-        if (key.len() == 16) {
-            aes128_gcm_decrypt(key, nonce, aad, ct)
-        } else {
-            aead_decrypt(key, nonce, aad, ct)
-        }
+        tls_record_open(key, nonce, aad, ct)
     }
 
     /// HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
@@ -967,8 +962,10 @@ pub mod acr_tls {
     /// server preference order, client trust anchors (non-empty requests a client certificate), whether a
     /// client certificate is mandatory, optional single permitted suite, enabled key exchange groups
     /// (X25519MLKEM768 then X25519 by default), and optional session ticket key/lifetime.
+    /// The private constructor pre-encodes the Certificate (the only stored chain representation)
+    /// and ALPN messages. Callers cannot install or mutate individual cache entries.
     pub struct TLSServerCfg {
-        pub chain: Vec<String>,
+        pub cert_msg: String,
         pub key: String,
         pub key_kind: Symbol,
         pub alpn: Vec<String>,
@@ -978,10 +975,12 @@ pub mod acr_tls {
         pub groups: Vec<i64>,
         pub ticket_key: String,
         pub ticket_lifetime: i64,
+        pub cert_request_msg: String,
+        pub ee_cache: Vec<(String, String)>,
     }
 
-    pub fn make_tlsservercfg(chain: Vec<String>, key: String, key_kind: Symbol, alpn: Vec<String>, client_roots: Vec<X509certificate>, require_client: bool, cipher_pref: i64, groups: Vec<i64>, ticket_key: String, ticket_lifetime: i64) -> TLSServerCfg {
-        TLSServerCfg { chain, key, key_kind, alpn, client_roots, require_client, cipher_pref, groups, ticket_key, ticket_lifetime }
+    pub fn make_tlsservercfg(cert_msg: String, key: String, key_kind: Symbol, alpn: Vec<String>, client_roots: Vec<X509certificate>, require_client: bool, cipher_pref: i64, groups: Vec<i64>, ticket_key: String, ticket_lifetime: i64, cert_request_msg: String, ee_cache: Vec<(String, String)>) -> TLSServerCfg {
+        TLSServerCfg { cert_msg, key, key_kind, alpn, client_roots, require_client, cipher_pref, groups, ticket_key, ticket_lifetime, cert_request_msg, ee_cache }
     }
 
     /// Seal one bounded TLSInnerPlaintext under (key, iv XOR seq), authenticating the exact outer header; nil once seq
@@ -1127,6 +1126,64 @@ pub mod acr_tls {
         }
     }
 
+    /// Seal a handshake suffix into 16 KiB records, newest first, advancing the sequence once per record.
+    /// Start before transcript end so nil means sealing failed, never an empty flight.
+    // local
+    fn tls_seal_hs_chunks(key: String, iv: String, seq: Word64, tr: String, off: i64, acc: Vec<String>) -> Vec<String> {
+        let end = tls_chunk_end(tr, off);
+        let rec = tls_seal(key, iv, seq, 22, (&tr[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if rec.is_none() {
+            None
+        } else if (end == tr.len()) {
+            cons(rec, acc)
+        } else {
+            tls_seal_hs_chunks(key, iv, tls_seq_next(seq), tr, end, cons(rec, acc))
+        }
+    }
+
+    /// RFC 8446 §5.1 allows consecutive handshake messages under the same key to share a record.
+    /// Seal only the suffix after ServerHello, ending at Finished (the key change remains on a record boundary).
+    /// Nil means an empty flight or failed sealing; callers must abort rather than writing a partial flight.
+    // local
+    fn tls_seal_server_flight(hk: HashMap<Symbol, String>, tr: String, start: i64) -> Option<String> {
+        if (start >= tr.len()) {
+            None
+        } else {
+            let rev = tls_seal_hs_chunks(hk.get(sym("s-key")), hk.get(sym("s-iv")), tls_seq_zero(), tr, start, None);
+            if rev.is_none() {
+                None
+            } else if tail(rev).is_none() {
+                head(rev)
+            } else {
+                bytes_concat(reverse(rev))
+            }
+        }
+    }
+
+    /// Send preframed handshake bytes within the remaining deadline (10 s if none is set).
+    /// A short write must abort; resending an already transmitted prefix corrupts the stream.
+    // local
+    // !caps: !io
+    fn tls_write_server_flight(fd: i64, deadline: i64, wire: String) -> bool {
+        let left = tls_ms_left(deadline);
+        (
+            (!(left == 0)) &&
+            (acr_tcp_write_opt(fd, wire, (if (left < 0) { 10000 } else { left })) == wire.len())
+        )
+    }
+
+    /// Send a checked ServerHello or HelloRetryRequest with the optional compatibility CCS in one write.
+    // local
+    // !caps: !io
+    fn tls_write_server_plain(fd: i64, deadline: i64, hello: String, send_ccs: bool) -> bool {
+        let sh = tls_plain_record(22, hello);
+        if (!sh.is_none()) {
+            tls_write_server_flight(fd, deadline, (if al_truthy(&(send_ccs)) { concat(sh, tls_header(20, 1), bytes_byte(1)) } else { sh }))
+        } else {
+            None
+        }
+    }
+
     /// Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes.
     // local
     fn tls_shared_secret(priv_: String, peer: String) -> Option<String> {
@@ -1136,6 +1193,49 @@ pub mod acr_tls {
         } else {
             shared
         }
+    }
+
+    /// Check coalescing across a record boundary: exclude the prefix and use consecutive nonces.
+    // local
+    fn tls_server_flight_self_check() -> bool {
+        let key = zero_key();
+        let iv = zero_bytes(12);
+        let hk = HashMap::from([(sym("s-key"), key), (sym("s-iv"), iv)]);
+        let first = zero_bytes(16384);
+        let tr = concat("prefix", first, "end");
+        let wire = tls_seal_server_flight(hk, tr, 6);
+        let split = 16406;
+        let seq = tls_seq_zero();
+        (
+            (tls_plain_record(22, "")).is_none() &&
+            (
+                (tls_plain_record(22, concat(first, "x"))).is_none() &&
+                (
+                    (tls_plain_record(22, first) == concat(tls_header(22, 16384), first)) &&
+                    (
+                        (tls_seal_server_flight(hk, tr, tr.len())).is_none() &&
+                        (
+                            (!wire.is_none()) &&
+                            (
+                                (wire.len() == al_wrap((split + 25))) &&
+                                (
+                                    (tls_decrypt_record(vec![
+                                        23,
+                                        (&wire[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                        (&wire[5..split] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                                    ], key, iv, seq) == cons(22, first)) &&
+                                    (tls_decrypt_record(vec![
+                                        23,
+                                        (&wire[split..al_wrap((split + 5))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                        (&wire[al_wrap((split + 5))..wire.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                                    ], key, iv, tls_seq_next(seq)) == cons(22, "end"))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     }
 
     /// Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
@@ -1177,7 +1277,15 @@ pub mod acr_tls {
                                                                                                         if al_truthy(&(tls_cert_msg_self_check())) {
                                                                                                             if al_truthy(&(tls_aes_alpn_self_check())) {
                                                                                                                 if al_truthy(&(x509_self_check())) {
-                                                                                                                    (if al_truthy(&(tls_kex_self_check())) { tls_limit_self_check() } else { None })
+                                                                                                                    if al_truthy(&(tls_kex_self_check())) {
+                                                                                                                        if al_truthy(&(tls_limit_self_check())) {
+                                                                                                                            (if al_truthy(&(tls_server_flight_self_check())) { tls_pqc_self_check() } else { None })
+                                                                                                                        } else {
+                                                                                                                            None
+                                                                                                                        }
+                                                                                                                    } else {
+                                                                                                                        None
+                                                                                                                    }
                                                                                                                 } else {
                                                                                                                     None
                                                                                                                 }
@@ -1341,12 +1449,12 @@ pub mod acr_tls {
         }
     }
 
-    /// Build CertificateVerify with the server or client RFC 8446 context, signing with Ed25519 or
-    /// ECDSA-P256-SHA256; nil when the signing key is unusable.
+    /// Build CertificateVerify with the server or client RFC 8446 context, signing with Ed25519, ECDSA-P256-SHA256
+    /// or hedged ML-DSA (32-byte seed, fresh rnd, empty context); nil when the signing key is unusable.
     // local
-    fn tls_build_cv(key: String, kind: Symbol, th: String, client: bool) -> Option<String> {
+    fn tls_build_cv(key: String, kind: Symbol, th: String, client: bool, rnd: String) -> Option<String> {
         let ctx = tls_cv_context(th, client);
-        let sig = (if al_eq(kind, sym("p256")) { ecdsa_p256_sign(key, ctx) } else { (if (key.len() == 32) { ed25519_sign(key, ctx) } else { (if (key.len() == 64) { ed_sign_core((&key[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&key[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ctx) } else { None }) }) });
+        let sig = (if al_eq(kind, sym("p256")) { ecdsa_p256_sign(key, ctx) } else { (if (tls_mldsa_level(kind) > 0) { tls_mldsa_sign(kind, key, ctx, rnd) } else { (if (key.len() == 32) { ed25519_sign(key, ctx) } else { (if (key.len() == 64) { ed_sign_core((&key[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&key[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ctx) } else { None }) }) }) });
         if sig.is_none() {
             None
         } else {
@@ -1471,15 +1579,15 @@ pub mod acr_tls {
                         let cipher = al_at(parsed, 0);
                         let resumed = (if al_truthy(&(al_at(parsed, 3))) { (!tkt.is_none()) } else { None });
                         let tkt_cipher = (if tkt.is_none() { 0 } else { tlsclientticket_cipher(tkt) });
-                        let tkt_psk = (if tkt.is_none() { zero_key() } else { tlsclientticket_psk(tkt) });
+                        let tkt_psk = (if tkt.is_none() { "" } else { tlsclientticket_psk(tkt) });
                         let tkt_peer = (if tkt.is_none() { "" } else { tlsclientticket_peer_cert(tkt) });
                         let tkt_alpn = (if tkt.is_none() { "" } else { tlsclientticket_alpn(tkt) });
                         if (al_truthy(&(resumed)) && (!(cipher == tkt_cipher))) {
                             tls_abort(fd)
                         } else {
                             let tr = concat(ch, sh);
-                            let psk = (if al_truthy(&(resumed)) { tkt_psk } else { zero_key() });
-                            let hk = tls_psk_derive_hs_secrets(psk, shared, sha256(tr), tls_cipher_key_len(cipher));
+                            let psk = (if al_truthy(&(resumed)) { tkt_psk } else { "" });
+                            let hk = tls_psk_derive_hs_secrets(psk, shared, tls_th(cipher, tr), cipher);
                             let peer0 = (if al_truthy(&(resumed)) { tkt_peer } else { "" });
                             let conn = tls_client_process_hs(fd, hk, tr, cfg, deadline, cipher, resumed, peer0, tkt_alpn);
                             if conn.is_none() {
@@ -1544,8 +1652,8 @@ pub mod acr_tls {
 
     /// Connect with an options map (all values strings): 'ca-pem (PEM or path; the server chain must then reach it
     /// and match the RFC 6125 identity sni, or host when sni is ""), 'pin (32-byte Ed25519 key), 'alpn
-    /// ("h2,http/1.1"), 'cipher-pref ("aes128gcm" or "chacha20"), 'groups ("x25519" default, "x25519mlkem768",
-    /// or both in preference order), 'timeout-ms, the client identity options of tls-client-identity, and
+    /// ("h2,http/1.1"), 'cipher-pref ("aes128gcm", "aes256gcm" or "chacha20"), 'groups ("x25519mlkem768,x25519"
+    /// default, sending both shares; "x25519" or "x25519mlkem768" alone), 'timeout-ms, the client identity options of tls-client-identity, and
     /// 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set).
     /// Without 'ca-pem, 'pin or that opt-in, and for any invalid option, it returns nil before connecting.
     // !caps: (!io !fs-ro)
@@ -1554,7 +1662,7 @@ pub mod acr_tls {
         let pin = al_map_get_or(opts, sym("pin"), "");
         let alpn_s = al_map_get_or(opts, sym("alpn"), "");
         let suites = tls_client_suites(al_map_get_or(opts, sym("cipher-pref"), ""));
-        let groups = tls_groups_opt(al_map_get_or(opts, sym("groups"), ""), vec![tls_group_x25519()]);
+        let groups = tls_groups_opt(al_map_get_or(opts, sym("groups"), ""), tls_client_groups_default());
         let timeout = tls_opt_ms(opts, sym("timeout-ms"), 15000);
         let verify_opt = al_map_get_or(opts, sym("insecure-skip-verify"), "false");
         let insecure = (verify_opt == "true");
@@ -1628,6 +1736,8 @@ pub mod acr_tls {
             rsa_pkcs1_sha256_verify(x509publickey_key(key), x509publickey_exponent(key), msg, sig)
         } else if (al_eq(kind, sym("rsa-pss-sha256")) && al_eq(x509publickey_kind(key), sym("rsa"))) {
             rsa_pss_sha256_verify(x509publickey_key(key), x509publickey_exponent(key), msg, sig)
+        } else if ((tls_mldsa_level(kind) > 0) && al_eq(x509publickey_kind(key), kind)) {
+            tls_mldsa_verify(kind, x509publickey_key(key), msg, sig)
         } else {
             None
         }
@@ -1779,10 +1889,11 @@ pub mod acr_tls {
         }
     }
 
-    /// Parse and verify a supported TLS 1.3 CertificateVerify signature over the transcript, using the client
-    /// context when client is true (mTLS) and the server context otherwise.
+    /// Parse and verify a supported TLS 1.3 CertificateVerify signature over the cipher's transcript hash, using
+    /// the client context when client is true (mTLS) and the server context otherwise. An ML-DSA scheme must match
+    /// the certificate's parameter set exactly.
     // local
-    fn tls_verify_cv(msg: String, cert_pub: X509publickey, transcript: String, client: bool) -> bool {
+    fn tls_verify_cv(msg: String, cert_pub: X509publickey, transcript: String, client: bool, cipher: i64) -> bool {
         if (msg.len() < 8) {
             None
         } else {
@@ -1792,8 +1903,15 @@ pub mod acr_tls {
                 None
             } else {
                 let sig = (&msg[8..al_wrap((8 + sig_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let ctx = tls_cv_context(sha256(transcript), client);
-                if ((scheme == 2055) && al_eq(x509publickey_kind(cert_pub), sym("ed25519")) && (sig_len == 64)) {
+                let ctx = tls_cv_context(tls_th(cipher, transcript), client);
+                let mk = tls_mldsa_scheme_kind(scheme);
+                if (!(al_eq(mk, sym("none")))) {
+                    if al_eq(x509publickey_kind(cert_pub), mk) {
+                        tls_mldsa_verify(mk, x509publickey_key(cert_pub), ctx, sig)
+                    } else {
+                        None
+                    }
+                } else if ((scheme == 2055) && al_eq(x509publickey_kind(cert_pub), sym("ed25519")) && (sig_len == 64)) {
                     ed25519_verify(x509publickey_key(cert_pub), ctx, sig)
                 } else if ((scheme == 1027) && al_eq(x509publickey_kind(cert_pub), sym("p256"))) {
                     ecdsa_p256_verify(x509publickey_key(cert_pub), ctx, sig)
@@ -1889,13 +2007,13 @@ pub mod acr_tls {
                     tls_client_flight(fd, hk, concat(tr, msg), cfg, deadline, 15, next, rest, key, cipher, alpn, creq, head(ders), resumed)
                 }
             } else if (expected == 15) {
-                if al_truthy(&(tls_verify_cv(msg, pub_, tr, None))) {
+                if al_truthy(&(tls_verify_cv(msg, pub_, tr, None, cipher))) {
                     tls_client_flight(fd, hk, concat(tr, msg), cfg, deadline, 20, next, rest, pub_, cipher, alpn, creq, peer, resumed)
                 } else {
                     tls_abort(fd)
                 }
             } else if (expected == 20) {
-                if ((rest == "") && al_truthy(&(tls_finished_ok(msg, hk.get(sym("s-hs")), sha256(tr))))) {
+                if ((rest == "") && al_truthy(&(tls_finished_ok(msg, hk.get(sym("s-hs")), tls_th(cipher, tr))))) {
                     tls_client_send_finished(fd, hk, cfg, concat(tr, msg), cipher, alpn, creq, peer, resumed)
                 } else {
                     tls_abort(fd)
@@ -1934,7 +2052,7 @@ pub mod acr_tls {
     /// Send the client's second flight, then install application keys derived from the transcript through
     /// server Finished (tr) and resumption_master_secret through client Finished.
     // local
-    // !caps: !io
+    // !caps: (!io !fs-ro)
     fn tls_client_send_finished(fd: i64, hk: HashMap<Symbol, String>, cfg: Tlsclientcfg, tr: String, cipher: i64, alpn: String, creq: String, peer: String, resumed: bool) -> Option<TLSConnection> {
         let kind = tlsclientcfg_key_kind(cfg);
         let asked = (!(creq == ""));
@@ -1950,7 +2068,7 @@ pub mod acr_tls {
         let cert_msg = (if (!al_truthy(&(asked))) { "" } else { (if al_truthy(&(use_cert)) { tls_build_cert(tlsclientcfg_cert_chain(cfg)) } else { tls_build_cert(None) }) });
         let tr2 = concat(tr, cert_msg);
         let cv = if al_truthy(&(use_cert)) {
-            tls_build_cv(tlsclientcfg_key(cfg), kind, sha256(tr2), true)
+            tls_build_cv(tlsclientcfg_key(cfg), kind, tls_th(cipher, tr2), true, sys_random_bytes(32))
         } else {
             ""
         };
@@ -1959,7 +2077,7 @@ pub mod acr_tls {
         } else {
             let ck = hk.get(sym("c-key"));
             let civ = hk.get(sym("c-iv"));
-            let fin = tls_build_finished(hk.get(sym("c-hs")), sha256(concat(tr2, cv)));
+            let fin = tls_build_finished(hk.get(sym("c-hs")), tls_th(cipher, concat(tr2, cv)));
             let s1 = tls_write_hs(fd, ck, civ, tls_seq_zero(), cert_msg, 0);
             let s2 = (if s1.is_none() { None } else { tls_write_hs(fd, ck, civ, s1, cv, 0) });
             let s3 = (if s2.is_none() { None } else { tls_write_hs(fd, ck, civ, s2, fin, 0) });
@@ -1967,8 +2085,8 @@ pub mod acr_tls {
                 tls_abort(fd)
             } else {
                 let hs = hk.get(sym("hs-secret"));
-                let ak = tls13_derive_app_secrets(hs, sha256(tr), tls_cipher_key_len(cipher));
-                let rms = tls_psk_resumption_master(hs, sha256(concat(concat(tr2, cv), fin)));
+                let ak = tls13_derive_app_secrets(hs, tls_th(cipher, tr), cipher);
+                let rms = tls_psk_resumption_master(hs, tls_th(cipher, concat(concat(tr2, cv), fin)));
                 tls_app_connection(fd, ak, true, cipher, alpn, peer, resumed, rms)
             }
         }
@@ -1978,7 +2096,7 @@ pub mod acr_tls {
     // local
     fn tls_server_cfg(cert_der: String, seed: String) -> TLSServerCfg {
         make_tlsservercfg(
-            vec![cert_der],
+            tls_build_cert(vec![cert_der]),
             seed,
             sym("ed25519"),
             None,
@@ -1987,7 +2105,9 @@ pub mod acr_tls {
             0,
             tls_server_groups_default(),
             "",
-            0
+            0,
+            "",
+            tls_ee_cache(None)
         )
     }
 
@@ -2009,9 +2129,10 @@ pub mod acr_tls {
         }
     }
 
-    /// Accept with an options map (all values strings): 'key-kind ("ed25519" default, or "p256" with a
-    /// 32-byte scalar from acr-tls-parse-ec-key), 'alpn (server preference, "h2,http/1.1"), 'cipher-pref
-    /// ("aes128gcm" or "chacha20" to permit only that suite), 'timeout-ms, 'client-ca-pem (PEM or path; sends
+    /// Accept with an options map (all values strings): 'key-kind ("ed25519" default, "p256" with a 32-byte
+    /// scalar, or "mldsa44"/"mldsa65"/"mldsa87" with a 32-byte ML-DSA seed, as acr-tls-parse-ec-key returns them),
+    /// 'alpn (server preference, "h2,http/1.1"), 'cipher-pref ("aes128gcm", "aes256gcm" or "chacha20" to permit
+    /// only that suite), 'timeout-ms, 'client-ca-pem (PEM or path; sends
     /// CertificateRequest and verifies any client chain for clientAuth) and 'require-client-cert (reject
     /// clients without a certificate; needs 'client-ca-pem) and 'groups (enabled key exchange groups in preference
     /// order, default "x25519mlkem768,x25519"). Invalid options return nil without accepting.
@@ -2036,8 +2157,7 @@ pub mod acr_tls {
     /// for reuse across many acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
     // !caps: (!io !fs-ro)
     pub fn acr_tls_server_cfg_opts(cert_der: String, key: String, opts: HashMap<Symbol, String>) -> Option<TLSServerCfg> {
-        let kind_s = al_map_get_or(opts, sym("key-kind"), "ed25519");
-        let kind = (if (kind_s == "p256") { sym("p256") } else { (if (kind_s == "ed25519") { sym("ed25519") } else { sym("none") }) });
+        let kind = tls_key_kind_opt(al_map_get_or(opts, sym("key-kind"), "ed25519"));
         let alpn_s = al_map_get_or(opts, sym("alpn"), "");
         let ca_arg = al_map_get_or(opts, sym("client-ca-pem"), "");
         let roots = if (ca_arg == "") {
@@ -2069,17 +2189,20 @@ pub mod acr_tls {
                 tls_psk_ticket_key_32(tk_raw),
                 concat("alien-tls13-server-scope-v1", bytes_u32_be(tlife), cert_der)
             ) } else { sys_random_bytes(32) }) });
+            let alpn_list = tls_alpn_csv(alpn_s, 0, None);
             make_tlsservercfg(
-                vec![cert_der],
+                tls_build_cert(vec![cert_der]),
                 (if al_eq(kind, sym("ed25519")) { concat(key, ed25519_pubkey(key)) } else { key }),
                 kind,
-                tls_alpn_csv(alpn_s, 0, None),
+                alpn_list,
                 roots,
                 required,
                 pref,
                 groups,
                 tkey,
-                tlife
+                tlife,
+                (if roots.is_none() { "" } else { tls_build_cert_request() }),
+                tls_ee_cache(alpn_list)
             )
         }
     }
@@ -2094,7 +2217,9 @@ pub mod acr_tls {
 
     /// Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
     /// accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
-    /// timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+    /// A nonnegative timeout-ms is shared by handshake reads and the ServerHello and encrypted flight writes.
+    /// With no handshake deadline (negative timeout-ms), each of those writes uses a 10 s timeout.
+    /// On failure the socket is closed and nil returned.
     // !caps: (!io !fs-ro)
     pub fn acr_tls_accept_fd_opts(fd: i64, cfg: TLSServerCfg, timeout_ms: i64) -> Option<TLSConnection> {
         tls_server_hs(fd, cfg, tls_deadline(timeout_ms))
@@ -2136,7 +2261,7 @@ pub mod acr_tls {
         let rec = tls_read_hs(fd, deadline, "", "", tls_seq_zero(), "", 1, None);
         if (rec.is_none() ||
             (!(al_at(rec, 1) == "")) ||
-            (tls_build_cert(tlsservercfg_chain(cfg)).len() > 262144) ||
+            (tlsservercfg_cert_msg(cfg).len() > 262144) ||
             (!al_truthy(&(tls_server_key_ok(cfg))))) {
             tls_abort(fd)
         } else {
@@ -2166,10 +2291,7 @@ pub mod acr_tls {
     fn tls_server_retry(fd: i64, cfg: TLSServerCfg, deadline: i64, ch1: String, hello1: Tlshello, cipher: i64, group: i64) -> Option<TLSConnection> {
         let sid = al_at(hello1, 1);
         let hrr = tls_build_hrr(sid, cipher, group);
-        let sent = (
-            (!(tls_write_record(fd, 22, hrr)).is_none()) &&
-            ((sid == "") || (!(tls_write_record(fd, 20, bytes_byte(1))).is_none()))
-        );
+        let sent = tls_write_server_plain(fd, deadline, hrr, (!(sid == "")));
         let rec = if al_truthy(&(sent)) {
             tls_read_hs(fd, deadline, "", "", tls_seq_zero(), "", 1, true)
         } else {
@@ -2188,7 +2310,7 @@ pub mod acr_tls {
                 (!(al_truthy(&(i64_member(cipher, al_at(hello, 2))))))) {
                 tls_abort(fd)
             } else {
-                tls_server_hello(fd, cfg, deadline, concat(bytes_byte(254), bytes_u24_be(32), sha256(ch1), hrr), ch2, hello, cipher, true, cons(group, tls_hello_share(hello, group)))
+                tls_server_hello(fd, cfg, deadline, concat(bytes_byte(254), bytes_u24_be(tls_cipher_hash_len(cipher)), tls_th(cipher, ch1), hrr), ch2, hello, cipher, true, cons(group, tls_hello_share(hello, group)))
             }
         }
     }
@@ -2247,7 +2369,27 @@ pub mod acr_tls {
         result
     }
 
-    /// Answer with ServerHello (X25519 or X25519MLKEM768, with optional psk_dhe_ke resumption), then encrypted flight.
+    /// Extend the transcript through EncryptedExtensions and the server identity messages, when not resuming.
+    /// Certificate and other static messages are cached in the profile. Nil when signing fails.
+    // local
+    // !caps: !fs-ro
+    fn tls_server_auth_transcript(cfg: TLSServerCfg, tr: String, cipher: i64, alpn: String, resumed: bool) -> Option<String> {
+        let ee = tls_ee_cache_get(tlsservercfg_ee_cache(cfg), alpn);
+        if al_truthy(&(resumed)) {
+            concat(tr, ee)
+        } else {
+            let tr1 = concat(tr, ee, tlsservercfg_cert_request_msg(cfg), tlsservercfg_cert_msg(cfg));
+            let cv = tls_build_cv(tlsservercfg_key(cfg), tlsservercfg_key_kind(cfg), tls_th(cipher, tr1), None, sys_random_bytes(32));
+            if cv.is_none() {
+                None
+            } else {
+                concat(tr1, cv)
+            }
+        }
+    }
+
+    /// Validate the PSK binder before sending ServerHello (+ CCS, unless already sent after HRR).
+    /// Write it before deriving handshake keys and signing so the client can do its key exchange in parallel.
     // local
     // !caps: (!io !fs-ro)
     fn tls_server_hello(fd: i64, cfg: TLSServerCfg, deadline: i64, hrr_pfx: String, ch: String, hello: Tlshello, cipher: i64, ccs_sent: bool, kx: (i64, String)) -> Option<TLSConnection> {
@@ -2258,76 +2400,40 @@ pub mod acr_tls {
             tls_abort(fd)
         } else {
             let alpn = tls_alpn_select(tlsservercfg_alpn(cfg), al_at(hello, 3));
-            let psk_sel0 = tls_server_try_psk(cfg, hrr_pfx, ch, cipher, alpn);
-            let bad_binder = ((!psk_sel0.is_none()) && (head(psk_sel0) < 0));
-            let psk_sel = (if al_truthy(&(bad_binder)) { None } else { psk_sel0 });
+            let psk_sel = tls_server_try_psk(cfg, hrr_pfx, ch, cipher, alpn);
             let psk_idx = (if psk_sel.is_none() { -1 } else { head(psk_sel) });
-            let psk = (if psk_sel.is_none() { zero_key() } else { tlsserverticket_psk(tail(psk_sel)) });
-            let resumed = (!psk_sel.is_none());
-            let peer0 = (if psk_sel.is_none() { "" } else { tlsserverticket_peer_cert(tail(psk_sel)) });
-            let sh = tls_build_server_hello_psk(al_at(rnd, 1), kx.0, head(ks), sid, cipher, psk_idx);
-            let tr = concat(concat(hrr_pfx, ch), sh);
-            let hk = tls_psk_derive_hs_secrets(psk, tail(ks), sha256(tr), tls_cipher_key_len(cipher));
-            if al_truthy(&(bad_binder)) {
+            if ((!psk_sel.is_none()) && (psk_idx < 0)) {
                 tls_abort(fd)
-            } else if ((tls_write_record(fd, 22, sh)).is_none() ||
-                ((!al_truthy(&(ccs_sent))) &&
-                    (!(sid == "")) &&
-                    (tls_write_record(fd, 20, bytes_byte(1))).is_none())) {
-                tls_abort(fd)
-            } else if al_truthy(&(resumed)) {
-                tls_server_send_resumed_flight(fd, cfg, hk, tr, deadline, cipher, alpn, peer0)
             } else {
-                tls_server_send_flight(fd, cfg, hk, tr, deadline, cipher, alpn)
+                let sh = tls_build_server_hello_psk(al_at(rnd, 1), kx.0, head(ks), sid, cipher, psk_idx);
+                if (!(al_truthy(&(tls_write_server_plain(fd, deadline, sh, ((!al_truthy(&(ccs_sent))) && (!(sid == "")))))))) {
+                    tls_abort(fd)
+                } else {
+                    tls_server_encrypted_flight(fd, cfg, deadline, concat(hrr_pfx, ch, sh), tail(ks), cipher, alpn, psk_sel)
+                }
             }
         }
     }
 
-    /// Write resumed server flight (EncryptedExtensions + Finished only, skipping Certificate/CV).
+    /// Seal the full or resumed flight before the second write, then read the peer's handshake flight.
+    /// Signing, sealing or a short write fails closed without retrying any encrypted sequence number.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_server_send_resumed_flight(fd: i64, cfg: TLSServerCfg, hk: HashMap<Symbol, String>, tr: String, deadline: i64, cipher: i64, alpn: String, peer: String) -> Option<TLSConnection> {
-        let sk = hk.get(sym("s-key"));
-        let iv = hk.get(sym("s-iv"));
-        let ee = tls_build_ee(alpn);
-        let tr1 = concat(tr, ee);
-        let fin = tls_build_finished(hk.get(sym("s-hs")), sha256(tr1));
-        let s1 = tls_write_hs(fd, sk, iv, tls_seq_zero(), ee, 0);
-        let s2 = (if s1.is_none() { None } else { tls_write_hs(fd, sk, iv, s1, fin, 0) });
-        if s2.is_none() {
+    fn tls_server_encrypted_flight(fd: i64, cfg: TLSServerCfg, deadline: i64, tr: String, shared: String, cipher: i64, alpn: String, psk_sel: Option<(i64, Tlsserverticket)>) -> Option<TLSConnection> {
+        let psk = (if psk_sel.is_none() { "" } else { tlsserverticket_psk(tail(psk_sel)) });
+        let hk = tls_psk_derive_hs_secrets(psk, shared, tls_th(cipher, tr), cipher);
+        let auth = tls_server_auth_transcript(cfg, tr, cipher, alpn, (!psk_sel.is_none()));
+        if auth.is_none() {
             tls_abort(fd)
         } else {
-            let tr2 = concat(tr1, fin);
-            tls_server_client_fin(fd, cfg, hk, tr2, tr2, deadline, tls_seq_zero(), "", true, cipher, alpn, peer, true)
-        }
-    }
-
-    /// Write EncryptedExtensions, CertificateRequest (when client roots are configured), Certificate,
-    /// CertificateVerify and Finished, splitting large messages without resetting their sequence number.
-    // local
-    // !caps: (!io !fs-ro)
-    fn tls_server_send_flight(fd: i64, cfg: TLSServerCfg, hk: HashMap<Symbol, String>, tr: String, deadline: i64, cipher: i64, alpn: String) -> Option<TLSConnection> {
-        let sk = hk.get(sym("s-key"));
-        let iv = hk.get(sym("s-iv"));
-        let ee = tls_build_ee(alpn);
-        let cr = (if tlsservercfg_client_roots(cfg).is_none() { "" } else { tls_build_cert_request() });
-        let cert = tls_build_cert(tlsservercfg_chain(cfg));
-        let tr_2 = concat(tr, ee, cr, cert);
-        let cv = tls_build_cv(tlsservercfg_key(cfg), tlsservercfg_key_kind(cfg), sha256(tr_2), None);
-        if cv.is_none() {
-            tls_abort(fd)
-        } else {
-            let tr_3 = concat(tr_2, cv);
-            let fin = tls_build_finished(hk.get(sym("s-hs")), sha256(tr_3));
-            let seq = tls_write_hs(fd, sk, iv, tls_seq_zero(), ee, 0);
-            let seq_2 = (if seq.is_none() { None } else { tls_write_hs(fd, sk, iv, seq, cr, 0) });
-            let seq_3 = (if seq_2.is_none() { None } else { tls_write_hs(fd, sk, iv, seq_2, cert, 0) });
-            let seq_4 = (if seq_3.is_none() { None } else { tls_write_hs(fd, sk, iv, seq_3, cv, 0) });
-            let seq_5 = (if seq_4.is_none() { None } else { tls_write_hs(fd, sk, iv, seq_4, fin, 0) });
-            if seq_5.is_none() {
+            let tr_fin = concat(auth, tls_build_finished(hk.get(sym("s-hs")), tls_th(cipher, auth)));
+            let wire = tls_seal_server_flight(hk, tr_fin, tr.len());
+            if (wire.is_none() || (!(al_truthy(&(tls_write_server_flight(fd, deadline, wire)))))) {
                 tls_abort(fd)
+            } else if psk_sel.is_none() {
+                tls_server_read_fin(fd, cfg, hk, tr_fin, deadline, cipher, alpn)
             } else {
-                tls_server_read_fin(fd, cfg, hk, concat(tr_3, fin), deadline, cipher, alpn)
+                tls_server_client_fin(fd, cfg, hk, tr_fin, tr_fin, deadline, tls_seq_zero(), "", true, cipher, alpn, tlsserverticket_peer_cert(tail(psk_sel)), true)
             }
         }
     }
@@ -2379,7 +2485,7 @@ pub mod acr_tls {
             let tr2 = concat(tr, msg);
             let cv = tls_read_hs(fd, deadline, hk.get(sym("c-key")), hk.get(sym("c-iv")), al_at(cm, 2), al_at(cm, 1), 15, None);
             if (cv.is_none() ||
-                (!(al_truthy(&(tls_verify_cv(al_at(cv, 0), x509certificate_public_key(head(chain)), tr2, true)))))) {
+                (!(al_truthy(&(tls_verify_cv(al_at(cv, 0), x509certificate_public_key(head(chain)), tr2, true, cipher)))))) {
                 tls_abort(fd)
             } else {
                 tls_server_client_fin(fd, cfg, hk, tr, concat(tr2, al_at(cv, 0)), deadline, al_at(cv, 2), al_at(cv, 1), None, cipher, alpn, head(ders), None)
@@ -2419,16 +2525,20 @@ pub mod acr_tls {
     // !caps: (!io !fs-ro)
     fn tls_server_client_fin(fd: i64, cfg: TLSServerCfg, hk: HashMap<Symbol, String>, tr: String, ftr: String, deadline: i64, seq: Word64, buf: String, allow_ccs: bool, cipher: i64, alpn: String, peer: String, resumed: bool) -> Option<TLSConnection> {
         let fin = tls_read_hs(fd, deadline, hk.get(sym("c-key")), hk.get(sym("c-iv")), seq, buf, 20, allow_ccs);
-        if ((!fin.is_none()) &&
-            (al_at(fin, 1) == "") &&
-            al_truthy(&(tls_finished_ok(al_at(fin, 0), hk.get(sym("c-hs")), sha256(ftr))))) {
-            let hs = hk.get(sym("hs-secret"));
-            let ak = tls13_derive_app_secrets(hs, sha256(tr), tls_cipher_key_len(cipher));
-            let rms = tls_psk_resumption_master(hs, sha256(concat(ftr, al_at(fin, 0))));
-            let conn = tls_app_connection(fd, ak, None, cipher, alpn, peer, resumed, rms);
-            tls_server_emit_ticket(conn, cfg, rms, cipher, alpn, peer)
-        } else {
+        if (fin.is_none() || (!(al_at(fin, 1) == ""))) {
             tls_abort(fd)
+        } else {
+            let fin_hash = tls_th(cipher, ftr);
+            if (!(al_truthy(&(tls_finished_ok(al_at(fin, 0), hk.get(sym("c-hs")), fin_hash))))) {
+                tls_abort(fd)
+            } else {
+                let hs = hk.get(sym("hs-secret"));
+                let app_hash = (if al_eq(tr, ftr) { fin_hash } else { tls_th(cipher, tr) });
+                let ak = tls13_derive_app_secrets(hs, app_hash, cipher);
+                let rms = tls_psk_resumption_master(hs, tls_th(cipher, concat(ftr, al_at(fin, 0))));
+                let conn = tls_app_connection(fd, ak, None, cipher, alpn, peer, resumed, rms);
+                tls_server_emit_ticket(conn, cfg, rms, cipher, alpn, peer)
+            }
         }
     }
 
@@ -2462,12 +2572,15 @@ pub mod acr_tls {
         tls_set_dir(c, client_dir, (if al_truthy(&(client_dir)) { tlsconnection_c_secret(c) } else { tlsconnection_s_secret(c) }), (if al_truthy(&(client_dir)) { tlsconnection_c_key(c) } else { tlsconnection_s_key(c) }), (if al_truthy(&(client_dir)) { tlsconnection_c_iv(c) } else { tlsconnection_s_iv(c) }), seq, tls_update_owed(c))
     }
 
-    /// RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor, restart its
-    /// sequence at zero, and record whether this side now owes the peer a KeyUpdate.
+    /// RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor under the suite hash,
+    /// restart its sequence at zero, and record whether this side now owes the peer a KeyUpdate.
     // local
     fn tls_rotate(c: TLSConnection, client_dir: bool, owed: bool) -> TLSConnection {
-        let next = hkdf_expand_label((if al_truthy(&(client_dir)) { tlsconnection_c_secret(c) } else { tlsconnection_s_secret(c) }), "traffic upd", "", 32);
-        tls_set_dir(c, client_dir, next, hkdf_expand_label(next, "key", "", tls_cipher_key_len(acr_tls_cipher(c))), hkdf_expand_label(next, "iv", "", 12), tls_seq_zero(), owed)
+        let nx = tls_next_traffic(
+            (if al_truthy(&(client_dir)) { tlsconnection_c_secret(c) } else { tlsconnection_s_secret(c) }),
+            (if al_truthy(&(client_dir)) { tlsconnection_c_key(c) } else { tlsconnection_s_key(c) })
+        );
+        tls_set_dir(c, client_dir, al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), tls_seq_zero(), owed)
     }
 
     /// This endpoint's write sequence (the client direction for a client).
@@ -2709,13 +2822,17 @@ pub mod acr_tls {
                         if (word64_be(tlsconnection_c_seq(al_at(b, 0))) == word64_be(make_word64(0, 1))) {
                             if (!b2.is_none()) {
                                 if ((al_at(b2, 2)).len() == 1) {
-                                    if (!al_truthy(&(tls_tx_at_limit(cc)))) {
-                                        if al_truthy(&(tls_tx_at_limit(tls_update_seq(cc, true, make_word64(15, 4294967295))))) {
-                                            if al_truthy(&(tls_rx_budget_ok(make_word64(0, al_wrap((tls_record_limit(16, true) - 1))), k))) {
-                                                (
-                                                    (!(al_truthy(&(tls_rx_budget_ok(make_word64(0, tls_record_limit(16, true)), k))))) &&
-                                                    (!(al_truthy(&(tls_rx_budget_ok(make_word64(16, 0), ck)))))
-                                                )
+                                    if al_truthy(&(tls_scrubbed_p(acr_tls_scrub(conn)))) {
+                                        if (!al_truthy(&(tls_tx_at_limit(cc)))) {
+                                            if al_truthy(&(tls_tx_at_limit(tls_update_seq(cc, true, make_word64(15, 4294967295))))) {
+                                                if al_truthy(&(tls_rx_budget_ok(make_word64(0, al_wrap((tls_record_limit(16, true) - 1))), k))) {
+                                                    (
+                                                        (!(al_truthy(&(tls_rx_budget_ok(make_word64(0, tls_record_limit(16, true)), k))))) &&
+                                                        (!(al_truthy(&(tls_rx_budget_ok(make_word64(16, 0), ck)))))
+                                                    )
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             }
@@ -3211,7 +3328,62 @@ pub mod acr_tls {
         }
     }
 
-    /// Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
+    /// Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
+    /// fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+    pub fn acr_tls_scrub(conn: TLSConnection) -> TLSConnection {
+        let m = tlsconnection_meta(conn);
+        make_tlsconnection(
+            -1,
+            tlsconnection_client(conn),
+            "",
+            "",
+            "",
+            "",
+            tls_seq_zero(),
+            tls_seq_zero(),
+            "",
+            "",
+            make_tlsconnmeta(
+                None,
+                tlsconnmeta_cipher(m),
+                tlsconnmeta_alpn(m),
+                tlsconnmeta_peer_cert(m),
+                "",
+                0,
+                -1,
+                0,
+                tlsconnmeta_resumed(m),
+                "",
+                "",
+                "",
+                0,
+                0
+            )
+        )
+    }
+
+    /// True when an acr-tls-scrub result holds no key, IV, secret, ticket or read-ahead and a retired fd and epoch.
+    // local
+    fn tls_scrubbed_p(c: TLSConnection) -> bool {
+        let m = tlsconnection_meta(c);
+        (
+            (tlsconnection_fd(c) == -1) &&
+            (
+                (tlsconnmeta_epoch(m) == -1) &&
+                (concat(tlsconnection_c_key(c), tlsconnection_c_iv(c), tlsconnection_s_key(c), tlsconnection_s_iv(c), tlsconnection_c_secret(c), tlsconnection_s_secret(c), tlsconnmeta_res_secret(m), tlsconnmeta_ticket(m), tlsconnmeta_rbuf(m)) == "")
+            )
+        )
+    }
+
+    /// acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).
+    // !caps: !io
+    pub fn acr_tls_close_scrub(conn: TLSConnection) -> TLSConnection {
+        let _c = acr_tls_close(conn);
+        acr_tls_scrub(conn)
+    }
+
+    /// Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256), 4866 (TLS_AES_256_GCM_SHA384) or
+    /// 4867 (TLS_CHACHA20_POLY1305_SHA256).
     pub fn acr_tls_cipher(conn: TLSConnection) -> i64 {
         tlsconnmeta_cipher(tlsconnection_meta(conn))
     }

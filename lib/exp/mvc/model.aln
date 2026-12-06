@@ -28,7 +28,7 @@
     MvcRepoCfg make-mvcrepocfg mvcrepocfg-p mvcrepocfg-num-readers mvcrepocfg-stream-revoke
     mvcrepocfg-fk-checks mvcrepocfg-wall-base-ms mvcrepocfg-test-clock-enabled mvcrepocfg-test-clock-ms
     mvc-repo-default-cfg
-    MvcRepo mvcrepo-p mvcrepo-num-readers mvc-repo-start mvc-repo-start-cfg mvc-repo-stop
+    MvcRepo mvcrepo-p mvcrepo-num-readers mvc-repo-start mvc-repo-start-cfg mvc-repo-stop mvc-repo-stopped-p
     repo-get repo-get-at repo-batch-get repo-pk-scan-asc repo-index-eq repo-index-range-asc repo-index-range-desc
     repo-count repo-compound-read repo-compound-read-at repo-write-batch repo-write-batch-sync
     repo-revoke-sid! repo-bump-user-epoch! repo-set-user-role! repo-check-session-auth repo-prune-revoked-sids!
@@ -101,15 +101,13 @@
 
   (struct RevokeWmSnap (min-tx i64) (degraded bool))
 
-  (data RevokeWmReply
-    (WmRepSnap (ref i64) (snap RevokeWmSnap))
-    (WmRepStopped (ref i64)))
+  (data RevokeWmReply (WmRepSnap (ref i64) (snap RevokeWmSnap)))
 
   (data RevokeWmCmd
     (WmBump (tx-id i64) (degraded bool))
     (WmClearDegraded (tx-id i64))
     (WmGet (ref i64) (reply-to (pid RevokeWmReply)))
-    (WmStop (ref i64) (reply-to (pid RevokeWmReply))))
+    (WmStop))
 
   (struct MvcRepoCfg
     (num-readers i64)
@@ -139,7 +137,7 @@
     (ReaderExecCompound (ref i64) (min-tx i64) (ops (list ReadSubOp)) (reply-to (pid RepoReply)))
     (ReaderCheckAuth (ref i64) (min-tx i64) (uid i64) (cookie-ep i64) (sid str) (now-unix i64) (reply-to (pid RepoReply)))
     (ReaderGetStat (ref i64) (reply-to (pid RepoReply)))
-    (ReaderStop (ref i64) (ack-to (pid ReaderAck))))
+    (ReaderStop (ref i64) (ack-to (? (pid ReaderAck)))))
 
   (data WriterCmd
     (WriterWriteBatch (ref i64) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))
@@ -744,9 +742,9 @@
                                   (wdata/amortizedlease-refreshes al))))
          (reader-loop rs1)))
       ((ReaderStop ref ack-to)
-       (let ((_ (wdata/amortized-lease-release (readerstate-al rs))))
-         (send ack-to (make-readerack ref t))
-         t))
+       (wdata/amortized-lease-release (readerstate-al rs))
+       (if (null ack-to) nil (send ack-to (make-readerack ref t)))
+       t)
       ((:after 200)
        (let* ((rs1 (wake-waiters rs (readerstate-waiters rs) (fx/ (net/acr-monotonic-ns) 1000000) nil))
               (rs2 (reader-keepalive rs1)))
@@ -768,9 +766,7 @@
       ((WmGet ref rto)
        (send rto (WmRepSnap ref (make-revokewmsnap min-tx degraded)))
        (revoke-wm-loop min-tx degraded))
-      ((WmStop ref rto)
-       (send rto (WmRepStopped ref))
-       t)))
+      ((WmStop) t)))
 
   (struct WriterState
     (ddb mig/DiskDb) (fenced bool) (metas (map i64 ResolvedMeta))
@@ -811,7 +807,8 @@
             ((:after left)
              (cons (and r-ok (fx<= rem-r 0)) (and s-ok (not need-s)))))))))
 
-  (def- stop-readers ((rs (vec (pid ReaderCmd))) (i i64) (n i64) (ref i64) (ack (pid ReaderAck))) -> bool !actors
+  ;; Request reader exit; the Writer may request acknowledgements before closing its database.
+  (def- stop-readers ((rs (vec (pid ReaderCmd))) (i i64) (n i64) (ref i64) (ack (? (pid ReaderAck)))) -> bool !actors
     (if (fx>= i n) t (progn (send (at rs i) (ReaderStop ref ack)) (stop-readers rs (fx+ i 1) n ref ack))))
 
   ;; Rebuild WriterState with updated DiskDb and fence flag.
@@ -1006,29 +1003,47 @@
         nil
         (recv-match
           ((WmRepSnap r sn) (if (fx= r ref) sn (await-wm-reply ref dl-ms)))
-          ((WmRepStopped _) (await-wm-reply ref dl-ms))
           ((:after left) nil)))))
 
-  (def- await-wm-stop ((ref i64) (dl-ms i64)) -> bool (!io !actors)
-    (let ((left (fx- dl-ms (fx/ (net/acr-monotonic-ns) 1000000))))
-      (if (fx<= left 0)
-        nil
-        (recv-match
-          ((WmRepStopped r) (if (fx= r ref) t (await-wm-stop ref dl-ms)))
-          ((WmRepSnap _ _) (await-wm-stop ref dl-ms))
-          ((:after left) nil)))))
+  ;; ACR replaces this hook with a liveness check, including for already-reaped PIDs.
+  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors
+    (if (eq p (self)) t (pidp p)))
 
-  ;; Stop Writer, all Readers, RevokeWm actor, and LeaseAuthority cleanly (zero leaked actors).
+  ;; Check the readers as well as their lease owner; the lease owner may already have exited.
+  (def- readers-stopped-p ((ps (vec (pid ReaderCmd))) (n i64)) -> bool !actors
+    (or (fx= n 0) (and (not (__acr_rt_pid_alive (at ps (fx- n 1)))) (readers-stopped-p ps (fx- n 1)))))
+
+  ;; Check whether every actor owned by this repository has exited.
+  (def mvc-repo-stopped-p ((repo MvcRepo)) -> bool !actors
+    (let ((auth (mvcrepo-lease-auth repo)))
+      (and (not (__acr_rt_pid_alive (mvcrepo-writer repo)))
+           (not (__acr_rt_pid_alive (mvcrepo-revoke-wm repo)))
+           (or (null auth) (not (__acr_rt_pid_alive auth)))
+           (readers-stopped-p (mvcrepo-readers repo) (mvcrepo-num-readers repo)))))
+
+  ;; A stop acknowledgement can arrive before the actor's actual exit.
+  (def- await-repo-stop ((repo MvcRepo) (until i64)) -> bool (!io !actors)
+    (cond ((mvc-repo-stopped-p repo) t)
+          ((fx>= (net/acr-monotonic-ns) until) nil)
+          (t (recv-match ((:after 10) nil)) (await-repo-stop repo until))))
+
+  ;; Only the live Writer can safely close the current WAL and DB lock; retries never wait on a dead Writer.
+  (def- stop-writer ((p (pid WriterCmd))) -> bool (!io !actors)
+    (if (not (__acr_rt_pid_alive p)) t
+      (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+        (send p (WriterStop ref rep))
+        (match (await-repo-reply ref 5000) ((RepBool _ b) b) (_ (not (__acr_rt_pid_alive p)))))))
+
+  ;; Stop repository helpers even after a Writer timeout or crash. Keep its own stop queued to close the DB.
   (def mvc-repo-stop ((repo MvcRepo)) -> bool (!io !actors)
-    (let* ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
-      (send (mvcrepo-writer repo) (WriterStop ref rep))
-      (let* ((ok (match (await-repo-reply ref 5000) ((RepBool _ b) b) (_ nil)))
-             (wref (net/acr-monotonic-ns)) ((wrep (pid RevokeWmReply)) (self))
-             (_ws (send (mvcrepo-revoke-wm repo) (WmStop wref wrep)))
-             (_wa (await-wm-stop wref (fx+ (fx/ wref 1000000) 2000)))
-             (auth (mvcrepo-lease-auth repo)))
-        (if (not (null auth)) (wdata/lease-stop auth) nil)
-        ok)))
+    (let* ((writer-ok (stop-writer (mvcrepo-writer repo)))
+           (wm (mvcrepo-revoke-wm repo)) (auth (mvcrepo-lease-auth repo)))
+      (if (readers-stopped-p (mvcrepo-readers repo) (mvcrepo-num-readers repo)) nil
+        (stop-readers (mvcrepo-readers repo) 0 (mvcrepo-num-readers repo) 0 nil))
+      (if (__acr_rt_pid_alive wm) (send wm (WmStop)) nil)
+      (if (and (not (null auth)) (__acr_rt_pid_alive auth)) (wdata/lease-stop auth) nil)
+      (let ((stopped (await-repo-stop repo (fx+ (net/acr-monotonic-ns) 2000000000))))
+        (and stopped writer-ok))))
 
   ;; Await matching RepoReply while draining and discarding any late timed-out replies.
   (def- await-repo-reply-loop ((ref i64) (dl-ms i64)) -> RepoReply (!io !actors)

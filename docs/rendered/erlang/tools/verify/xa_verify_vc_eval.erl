@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 137 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xan_vc_eval_measures/5, xan_vc_prove_all_nonneg/3, xan_vc_prove_entry_measures/5, xan_st_with_counts/3, xan_vc_prove_lex_dec/3, xan_vc_collect_adt_sizes/5, xan_vc_prove_adt_dec/3, xan_type_list_has_tparam_p/2, xan_type_has_tparam_p/2, xan_mark_poly_ret_list/4, xan_kind_list_has_tparam_p/1, xan_kind_has_tparam_p/1, xan_mark_poly_ret_kind/3, xan_vc_bind_call_env/6, xan_sig_param_guards/1, xan_sig_param_guarded_p/1, xan_sig_ret_bare_tparam_p/1, xan_ev_guard_kind/1, xan_vc_guard_ret_brs/4, xan_vc_check_arg_kinds/3, xan_vc_eval_vec_lit/2, xan_vc_eval_vec_lit_datum/3, xan_vc_eval_tuple_lit_elems/4, xan_vc_eval_vec_lit_typed/3, xan_vc_check_vec_homog_elems/4, xan_vc_infer_tuple_kinds/3, xan_vc_prove_tuple_slot_ranges/4, xan_any_utd_p/1, xan_vc_eval_vec_ctor_brs/4, xan_vc_eval_vec_ctor/5, xan_vc_narrow_root_vid/2, xan_vc_narrow_var_pred_in_ests/5, xan_vc_narrow_fixnum_in_ests/4, xan_vc_narrow_nonnull_and/2, xan_vc_narrow_nonnull_or_false/2, xan_vc_narrow_nonnull_ests/3, xan_vc_has_values_kind_p/1, xan_vc_check_single_value_brs/1, xan_vc_eval_values_brs/2, xan_vc_resolve_bind_specs/4, xan_vc_all_nonnull_p/1, xan_vc_project_val_slots/6, xan_vc_bind_one_slot_list/7, xan_vc_bind_from_arg_brs/6, xan_vc_bind_from_prod_brs/6, xan_vc_eval_bind/6, xan_vc_resolve_lambda_params/5, xan_vc_lambda_param_guards/2, xan_vc_check_ret_value/6, xan_vc_check_lambda_brs/6, xan_vc_eval_lambda/5, xan_vc_eval_or_split_brs/3, xan_vc_eval_or_on_ests/5, xan_vc_eval_or/5, xan_vc_eval_and_on_ests/5, xan_vc_eval_and/5, xan_vc_eval/5, xan_vc_eval_if/6, xan_vc_eval_app/8, xan_vc_eval_app_b/8, xan_vc_sts_to_brs/4, xan_vc_eval_on_sts/6, xan_vc_cond_map_ests/5, xan_vc_ests_to_false_brs/2, xan_vc_eval_cond_clauses/5, xan_case_validate_clauses/3, xan_case_key_tag/1, xan_case_add_keys/2, xan_vc_case_match_keys/4, xan_vc_case_match_key_list/5, xan_vc_case_one_key/6, xan_vc_eval_case_clauses/8, xan_vc_case_split_sts/6, xan_vc_eval_case_brs/6, xan_vc_eval_match_brs/6, xan_vc_eval_cons_brs/3, xan_field_type_guarded_p/2, xan_field_guards/3, xan_vc_eval_adt_ctor/5, xan_build_sopmap_fields/6, xan_put_sym_list/3, xan_build_sopmap/3, xan_struct_fields_all_int_p/3, xan_struct_is_raw_i64_p/3, xan_vc_eval_struct_op/5, xan_vc_eval_struct_with/14, xan_vc_build_updated_fields/10, xan_vc_inst_fn_sig/6, xan_vc_contract_guard_check/4, xan_vc_eval_fn_call/5, xan_vc_alloc_params_g/9, xan_vc_alloc_params/8, xan_vc_check_values_ret_ranges/6, xan_vc_check_ensures_on_brs/8, xan_vc_assume_preds_ests/3, xan_vc_assume_requires_ests/4, xan_vc_verify_typed_defun/11, xan_has_adt_kind_p/1, xan_vc_verify_defun_on_req_sts/10, xan_del_syms/2, xan_untyped_f64_lit_p/1, xan_untyped_elem_const_ok_p/2, xan_untyped_elem_list_ok_p/2, xan_untyped_is_fx_lit/1, xan_untyped_int_const_list_p/1, xan_untyped_int_const_expr_p/1, xan_untyped_fx_const_ok_p/2, xan_is_typed_vec_op_p/1, xan_untyped_const_vec_info/2, xan_untyped_match_has_catchall_p/2, xan_untyped_safety_list/8, xan_untyped_safety_binds/11, xan_untyped_safety_expr/8, xan_untyped_safety_ops/11, xan_untyped_safety_cond/8, xan_untyped_safety_case/8, xan_untyped_safety_match/8, xan_vc_verify_law/10, xan_repeat_kind/3, xan_has_any_nonnull_p/1, xan_bind_fn_tparams/2, xan_typed_param_kinds_in/5, xan_try_build_tsig_core/5, xan_try_build_tsig/4, xan_build_tsigs/5, xan_audit_all_defuns/8, xan_audit_all_laws/9, xan_verify_all_defuns/14, xan_verify_all_laws/13, xan_norm_struct_form/1, xan_norm_struct_forms/2, xan_mnorm_clauses/2, xan_mnorm_match_form/1, xan_mnorm_eval/2, xan_mnorm_cont/2]).
 
@@ -1709,6 +1709,30 @@ xan_vc_eval_app(Hd, Args, Alen, Expr, Env, St, Genv, ExpK) ->
         end
     end.
 
+%% Map membership is an opaque boolean over already-validated map and key terms. It never reads a value slot.
+% local
+% -spec xan_vc_map_membership(any(), list(any())) -> xan_respair().
+xan_vc_map_membership(Brs, Acc) ->
+    case (Brs =:= nil orelse Brs =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            Br = al_car(Brs),
+            Ids = al_at(Br, 0),
+            Ks = al_at(Br, 1),
+            Mk = al_car(Ks),
+            Kk = al_car(al_cdr(Ks)),
+            case ((is_list(Mk) andalso Mk =/= []) andalso
+                (al_car(Mk) =:= map) andalso
+                al_pairp(al_cdr(Mk)) andalso
+                ((Kk =:= str) orelse (Kk =:= sym) orelse (Kk =:= int)) andalso
+                (Kk =:= al_car(al_cdr(Mk)))) of
+                true ->
+                    Ar = xan_st_app(al_at(Br, 2), "map-has", 'map-has', Ids, bool),
+                    xan_vc_map_membership(al_cdr(Brs), al_cons(al_vec([al_car(Ar), bool, al_cdr(Ar)]), Acc));
+                false -> al_cons(nil, "map-has requires a typed map and a validated scalar key")
+            end
+    end.
+
 %% Evaluate bindings, values, lambdas, constructors, vector/stdlib ops and user calls, rejecting unmodeled ops.
 xan_vc_eval_app_b(Hd, Args, Alen, Expr, Env, St, Genv, ExpK) ->
     case ((Hd =:= 'let') orelse (Hd =:= 'par-let') orelse (Hd =:= 'let*')) of
@@ -1814,45 +1838,48 @@ xan_vc_eval_app_b(Hd, Args, Alen, Expr, Env, St, Genv, ExpK) ->
                                         (Hd =:= len) orelse
                                         (Hd =:= length)) of
                                         true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_eval_vec_op(Hd, ar, nil));
-                                        false -> case ((Hd =:= 'map-get-or') orelse
-                                            (Hd =:= 'get-or') orelse
-                                            (Hd =:= 'vec-get-or') orelse
-                                            (Hd =:= 'pvec-get-or')) of
-                                            true -> xan_let_ok(
-                                                (ar(xan_vc_eval_args_typed(Args, [nil, nil, ExpK], Env, St, Genv)))(),
-                                                xan_vc_eval_safe_stdlib(Hd, ar, nil)
-                                            );
-                                            false -> case (Hd =:= 'list-head-or') of
+                                        false -> case (((Hd =:= has) orelse (Hd =:= 'map-has')) andalso (Alen =:= 2)) of
+                                            true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_map_membership(ar, nil));
+                                            false -> case ((Hd =:= 'map-get-or') orelse
+                                                (Hd =:= 'get-or') orelse
+                                                (Hd =:= 'vec-get-or') orelse
+                                                (Hd =:= 'pvec-get-or')) of
                                                 true -> xan_let_ok(
-                                                    (ar(xan_vc_eval_args_typed(Args, ['empty-list', ExpK], Env, St, Genv)))(),
+                                                    (ar(xan_vc_eval_args_typed(Args, [nil, nil, ExpK], Env, St, Genv)))(),
                                                     xan_vc_eval_safe_stdlib(Hd, ar, nil)
                                                 );
-                                                false -> case (Hd =:= 'try-parse-lisp') of
-                                                    true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_eval_safe_stdlib(Hd, ar, nil));
-                                                    false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
-                                                        true -> Eks = xan_vc_expected_adt_arg_ks(Hd, Genv, ExpK),
-                                                        xan_let_ok(
-                                                            (ar(xan_vc_eval_args_typed(Args, Eks, Env, St, Genv)))(),
-                                                            xan_vc_eval_adt_ctor(Hd, ar, Genv, ExpK, nil)
-                                                        );
-                                                        false -> case maps:is_key(Hd, xan_ge_sopmap(Genv)) of
-                                                            true -> Sinfo = maps:get(Hd, xan_ge_sopmap(Genv), nil),
-                                                            Eks_1 = xan_vc_expected_struct_arg_ks(Sinfo, Genv, ExpK),
+                                                false -> case (Hd =:= 'list-head-or') of
+                                                    true -> xan_let_ok(
+                                                        (ar(xan_vc_eval_args_typed(Args, ['empty-list', ExpK], Env, St, Genv)))(),
+                                                        xan_vc_eval_safe_stdlib(Hd, ar, nil)
+                                                    );
+                                                    false -> case (Hd =:= 'try-parse-lisp') of
+                                                        true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_eval_safe_stdlib(Hd, ar, nil));
+                                                        false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
+                                                            true -> Eks = xan_vc_expected_adt_arg_ks(Hd, Genv, ExpK),
                                                             xan_let_ok(
-                                                                (ar(xan_vc_eval_args_typed(Args, Eks_1, Env, St, Genv)))(),
-                                                                xan_vc_eval_struct_op(Sinfo, ar, Genv, ExpK, nil)
+                                                                (ar(xan_vc_eval_args_typed(Args, Eks, Env, St, Genv)))(),
+                                                                xan_vc_eval_adt_ctor(Hd, ar, Genv, ExpK, nil)
                                                             );
-                                                            false -> case maps:is_key(Hd, xan_ge_tsigs(Genv)) of
-                                                                true -> Sig = maps:get(Hd, xan_ge_tsigs(Genv), nil),
-                                                                Pkinds = case al_null(al_at(Sig, 8)) of
-                                                                    true -> al_at(Sig, 1);
-                                                                    false -> nil
-                                                                end,
+                                                            false -> case maps:is_key(Hd, xan_ge_sopmap(Genv)) of
+                                                                true -> Sinfo = maps:get(Hd, xan_ge_sopmap(Genv), nil),
+                                                                Eks_1 = xan_vc_expected_struct_arg_ks(Sinfo, Genv, ExpK),
                                                                 xan_let_ok(
-                                                                    (ar(xan_vc_eval_args_typed(Args, Pkinds, Env, St, Genv)))(),
-                                                                    xan_vc_eval_fn_call(Hd, ar, Genv, ExpK, nil)
+                                                                    (ar(xan_vc_eval_args_typed(Args, Eks_1, Env, St, Genv)))(),
+                                                                    xan_vc_eval_struct_op(Sinfo, ar, Genv, ExpK, nil)
                                                                 );
-                                                                false -> al_cons(nil, ("Unsupported or unmodeled op in verified contract/body: (" ++ al_str(Hd) ++ " ...)"))
+                                                                false -> case maps:is_key(Hd, xan_ge_tsigs(Genv)) of
+                                                                    true -> Sig = maps:get(Hd, xan_ge_tsigs(Genv), nil),
+                                                                    Pkinds = case al_null(al_at(Sig, 8)) of
+                                                                        true -> al_at(Sig, 1);
+                                                                        false -> nil
+                                                                    end,
+                                                                    xan_let_ok(
+                                                                        (ar(xan_vc_eval_args_typed(Args, Pkinds, Env, St, Genv)))(),
+                                                                        xan_vc_eval_fn_call(Hd, ar, Genv, ExpK, nil)
+                                                                    );
+                                                                    false -> al_cons(nil, ("Unsupported or unmodeled op in verified contract/body: (" ++ al_str(Hd) ++ " ...)"))
+                                                                end
                                                             end
                                                         end
                                                     end

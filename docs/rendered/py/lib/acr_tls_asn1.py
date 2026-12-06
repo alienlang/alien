@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 4 structs | 3 effectful]
+# [Alien pure view (python) | 88 fns, 4 structs | 3 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -60,6 +60,10 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 import acr_net
 
 import acr_tls_crypto
+
+import result as r
+
+import exp.x509_pqc as pqc
 
 # Compare ASCII DNS names case-insensitively without allocating normalized copies.
 # local
@@ -646,6 +650,8 @@ def acr_tls_asn1__parse_pkcs8_key(der: str) -> tuple[str, str] | None:
     key = (None if (oid is None) else acr_tls_asn1__der_read_tlv(der, nth(3, alg), nth(2, seq)))
     if ((key is None) or (not al_num_eq(nth(0, key), 4))):
         return None
+    elif (acr_tls_asn1__x509_mldsa_alg_level(der, alg) > 0):
+        return acr_tls_asn1__parse_pkcs8_mldsa(der)
     elif (al_truthy(acr_tls_asn1__der_tlv_oid_is(der, oid, (bytes_byte(43) + bytes_byte(101) + bytes_byte(112)))) and
         al_num_eq(nth(3, oid), nth(2, alg))):
         inner = acr_tls_asn1__der_read_tlv(der, nth(1, key), nth(2, key))
@@ -674,6 +680,21 @@ def acr_tls_asn1__parse_pkcs8_key(der: str) -> tuple[str, str] | None:
     else:
         return None
 
+# Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+# nil for an expanded-only key, since TLS signing needs the 32-byte seed.
+# local
+def acr_tls_asn1__parse_pkcs8_mldsa(der: str) -> tuple[str, str] | None:
+    __xar_m = pqc.mldsa_pkcs8_decode(der)
+    if False:
+        if al_num_eq(al_len(pqc.mldsaprivkey_seed(k)), 32):
+            return cons(pqc.mldsa_kind(pqc.mldsaprivkey_level(k)), pqc.mldsaprivkey_seed(k))
+        else:
+            return None
+    elif False:
+        return None
+    else:
+        return None
+
 # Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed.
 # local
 def acr_tls_asn1__pem_block(pem: str, label: str) -> str | None:
@@ -691,7 +712,8 @@ def acr_tls_asn1__pem_block(pem: str, label: str) -> str | None:
             return acr_tls_asn1__base64_decode_loop(al_sub(pem, body, stop), 0, 0, 0, None, None)
 
 # Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
-# (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+# (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+# (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
 def acr_tls_asn1__pem_parse_ec_key(pem: str) -> tuple[str, str] | None:
     sec1 = acr_tls_asn1__pem_block(pem, "EC PRIVATE KEY")
     if (not (sec1 is None)):
@@ -989,15 +1011,34 @@ class AcrTlsAsn1__X509Certificate:
 def acr_tls_asn1__der_oid_equal(buf: str, tlv: list[int], value: str) -> bool:
     return (al_bool(al_num_eq(nth(0, tlv), 6)) and al_equal(al_sub(buf, nth(1, tlv), nth(2, tlv)), value))
 
-# Map supported X.509 signature OIDs to internal names.
+# ML-DSA level (44, 65 or 87) of an AlgorithmIdentifier TLV holding exactly an id-ml-dsa-* OID with absent
+# parameters, else 0.
+# local
+def acr_tls_asn1__x509_mldsa_alg_level(buf: str, alg: list[int]) -> int:
+    v = al_sub(buf, nth(1, alg), nth(2, alg))
+    if (not al_num_eq(al_len(v), 11)):
+        return 0
+    elif al_equal(v, al_sub(pqc.mldsa_alg_id_der(44), 2, 13)):
+        return 44
+    elif al_equal(v, al_sub(pqc.mldsa_alg_id_der(65), 2, 13)):
+        return 65
+    elif al_equal(v, al_sub(pqc.mldsa_alg_id_der(87), 2, 13)):
+        return 87
+    else:
+        return 0
+
+# Map supported X.509 signature OIDs to internal names ('mldsa44/'mldsa65/'mldsa87 for pure ML-DSA).
 # local
 def acr_tls_asn1__x509_signature_kind(buf: str, alg: list[int]) -> str | None:
     oid = acr_tls_asn1__der_read_tlv(buf, nth(1, alg), nth(2, alg))
+    lvl = acr_tls_asn1__x509_mldsa_alg_level(buf, alg)
     if (oid is None):
         return None
     else:
         v = al_sub(buf, nth(1, oid), nth(2, oid))
-        if al_equal(v, (bytes_byte(43) + bytes_byte(101) + bytes_byte(112))):
+        if (lvl > 0):
+            return pqc.mldsa_kind(lvl)
+        elif al_equal(v, (bytes_byte(43) + bytes_byte(101) + bytes_byte(112))):
             return sym("ed25519")
         elif al_equal(v, (bytes_byte(42) + bytes_byte(134) + bytes_byte(72) + bytes_byte(206) + bytes_byte(61) + bytes_byte(4) + bytes_byte(3) + bytes_byte(2))):
             return sym("ecdsa-sha256")
@@ -1034,7 +1075,7 @@ def acr_tls_asn1__der_unsigned_value(buf: str, tlv: list[int]) -> int | None:
     else:
         return acr_tls_asn1__der_small_uint_loop(buf, start, end, 0)
 
-# Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo.
+# Decode Ed25519, P-256, RSA or exact-length ML-DSA-44/65/87 SubjectPublicKeyInfo.
 # local
 def acr_tls_asn1__x509_parse_spki(buf: str, spki: list[int]) -> AcrTlsAsn1__X509PublicKey | None:
     alg = acr_tls_asn1__der_read_tlv(buf, nth(1, spki), nth(2, spki))
@@ -1050,11 +1091,17 @@ def acr_tls_asn1__x509_parse_spki(buf: str, spki: list[int]) -> AcrTlsAsn1__X509
     else:
         oid = acr_tls_asn1__der_read_tlv(buf, nth(1, alg), nth(2, alg))
         key = al_sub(buf, al_wrap((nth(1, bits) + 1)), nth(2, bits))
+        lvl = acr_tls_asn1__x509_mldsa_alg_level(buf, alg)
         if (oid is None):
             return None
         else:
             ov = al_sub(buf, nth(1, oid), nth(2, oid))
-            if al_equal(ov, (bytes_byte(43) + bytes_byte(101) + bytes_byte(112))):
+            if (lvl > 0):
+                if al_num_eq(al_len(key), pqc.mldsa_pk_len(lvl)):
+                    return acr_tls_asn1__make_x509publickey(pqc.mldsa_kind(lvl), key, 0)
+                else:
+                    return None
+            elif al_equal(ov, (bytes_byte(43) + bytes_byte(101) + bytes_byte(112))):
                 if (al_num_eq(al_len(key), 32) and al_num_eq(nth(3, oid), nth(2, alg))):
                     return acr_tls_asn1__make_x509publickey(sym("ed25519"), key, 0)
                 else:

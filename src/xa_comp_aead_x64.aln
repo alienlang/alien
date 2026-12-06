@@ -1,4 +1,4 @@
-;;; xa_comp_aead_x64.aln -- x86-64 hardware AEAD leaves (AES-NI + PCLMULQDQ + AVX2 ChaCha20)
+;;; xa_comp_aead_x64.aln -- x86-64 hardware AEAD leaves (AES-NI + PCLMULQDQ AES-128/256-GCM + AVX2 ChaCha20)
 ;;; Emitted only when AEAD builtins are reachable (or in JIT mode), keeping stock hello_pure at exact 0 B diff.
 ;;; Stage-0 compliant: def, def-, let/let*, cond, ->>; zero non-tail direct self-recursion; xa- namespace.
 
@@ -225,30 +225,29 @@
     (ret)))
 
 ;;; ----------------------------------------------------------------------------
-;;; 3. AES-128 Key Expansion & Single-Block ECB (rt_aead_aes128_ecb_hw)
+;;; 3. AES-128/256 Key Expansion, N-Round Encryption & Single-Block ECB (rt_aead_aes128_ecb_hw)
 ;;; ----------------------------------------------------------------------------
 
-;; Expand one AES-128 round key from xmm0 -> xmm0 (clobbers xmm1, xmm2) and store to `[rsp + off]`.
-(def- xa-aead-aes128-rk-step (acc rcon off)
-  (let* ((a1 (xa-aead-aeskeygen acc 1 0 rcon))
-         (a2 (xa-asm a1
-               (pshufd-xxi 1 1 255)
-               (movdqa-xx 2 0)))
+;; Expand one AES round key into xmm `dst` from lane `shuf` of aeskeygenassist(`src`, rcon) and store it to
+;; `[rsp + off]` (clobbers xmm1, xmm2). AES-128 uses dst = src = xmm0 with lane 0xFF.
+(def- xa-aead-rk-step (acc dst src rcon shuf off)
+  (let* ((a1 (xa-aead-aeskeygen acc 1 src rcon))
+         (a2 (xa-asm a1 (pshufd-xxi 1 1 shuf) (movdqa-xx 2 dst)))
          (a3 (xa-aead-pslldq a2 2 4))
-         (a4 (xa-asm a3 (pxor-xx 0 2)))
+         (a4 (xa-asm a3 (pxor-xx dst 2)))
          (a5 (xa-aead-pslldq a4 2 4))
-         (a6 (xa-asm a5 (pxor-xx 0 2)))
+         (a6 (xa-asm a5 (pxor-xx dst 2)))
          (a7 (xa-aead-pslldq a6 2 4)))
     (xa-asm a7
-      (pxor-xx 0 2)
-      (pxor-xx 0 1)
-      (movdqu-mx 4 off 0))))
+      (pxor-xx dst 2)
+      (pxor-xx dst 1)
+      (movdqu-mx 4 off dst))))
 
-;; Expand all 11 AES-128 round keys from `xmm0` (key) into `[rsp + 0..175]`.
+;; Expand AES-128 round keys 1..10 from `xmm0` (key) into `[rsp + 16..175]`.
 (def- xa-aead-aes128-expand-loop (acc rcons off)
   (if (null rcons)
     acc
-    (xa-aead-aes128-expand-loop (xa-aead-aes128-rk-step acc (car rcons) off) (cdr rcons) (+ off 16))))
+    (xa-aead-aes128-expand-loop (xa-aead-rk-step acc 0 0 (car rcons) 255 off) (cdr rcons) (+ off 16))))
 
 ;; Emit AES-128 key expansion from `[rdi]` (key_ptr) into `[rsp + 0..175]`.
 (def- xa-aead-aes128-expand-onto (acc)
@@ -257,26 +256,47 @@
     '(1 2 4 8 16 32 64 128 27 54)
     16))
 
-;; Apply 10 AES-128 rounds to `xmm_blk` using round keys at `[rsp + 0..175]` (clobbers xmm15).
-(def- xa-aead-aes128-enc1-loop (acc blk rk-off)
-  (if (= rk-off 160)
-    (xa-aead-aesenclast (xa-asm acc (movdqu-xm 15 4 160)) blk 15)
-    (xa-aead-aes128-enc1-loop
+;; Expand AES-256 round-key pairs into `[rsp + off]`: even keys take SubWord(RotWord) + rcon of xmm3's last word,
+;; odd keys take SubWord of xmm0's last word (FIPS 197 section 5.2, Nk = 8).
+(def- xa-aead-aes256-expand-loop (acc rcons off)
+  (let ((a1 (xa-aead-rk-step acc 0 3 (car rcons) 255 off)))
+    (if (null (cdr rcons))
+      a1
+      (xa-aead-aes256-expand-loop (xa-aead-rk-step a1 3 0 0 170 (+ off 16)) (cdr rcons) (+ off 32)))))
+
+;; Emit AES-256 key expansion from `[rdi]` (32-byte key_ptr) into `[rsp + 0..239]`.
+(def- xa-aead-aes256-expand-onto (acc)
+  (xa-aead-aes256-expand-loop
+    (xa-asm acc (movdqu-xm 0 7 0) (movdqu-xm 3 7 16) (movdqu-mx 4 0 0) (movdqu-mx 4 16 3))
+    '(1 2 4 8 16 32 64)
+    32))
+
+;; Emit the AES-128 (`nr` = 10) or AES-256 (`nr` = 14) key schedule from `[rdi]` into `[rsp + 0 .. 16 * nr + 15]`.
+(def- xa-aead-expand-onto (acc nr)
+  (if (= nr 14) (xa-aead-aes256-expand-onto acc) (xa-aead-aes128-expand-onto acc)))
+
+;; Apply the remaining AES rounds to `xmm_blk` using round keys at `[rsp + rk-off .. last]` (clobbers xmm15).
+(def- xa-aead-enc1-loop (acc blk rk-off last)
+  (if (= rk-off last)
+    (xa-aead-aesenclast (xa-asm acc (movdqu-xm 15 4 last)) blk 15)
+    (xa-aead-enc1-loop
       (xa-aead-aesenc (xa-asm acc (movdqu-xm 15 4 rk-off)) blk 15)
       blk
-      (+ rk-off 16))))
+      (+ rk-off 16)
+      last)))
 
-;; Encrypt 1 block in `xmm_blk` with round keys at `[rsp + 0..175]`.
-(def- xa-aead-aes128-enc1 (acc blk)
-  (xa-aead-aes128-enc1-loop
+;; Encrypt 1 block in `xmm_blk` with `nr` rounds using round keys at `[rsp + 0..]`.
+(def- xa-aead-enc1 (acc blk nr)
+  (xa-aead-enc1-loop
     (xa-asm acc (movdqu-xm 15 4 0) (pxor-xx blk 15))
     blk
-    16))
+    16
+    (* nr 16)))
 
-;; Apply 10 AES-128 rounds in parallel to 4 blocks in `xmm0..xmm3` using `[rsp + 0..175]` (clobbers xmm15).
-(def- xa-aead-aes128-enc4-loop (acc rk-off)
-  (if (= rk-off 160)
-    (let* ((a0 (xa-asm acc (movdqu-xm 15 4 160)))
+;; Apply the remaining AES rounds to 4 independent blocks in `xmm0..xmm3` (4 aesenc chains in flight, clobbers xmm15).
+(def- xa-aead-enc4-loop (acc rk-off last)
+  (if (= rk-off last)
+    (let* ((a0 (xa-asm acc (movdqu-xm 15 4 last)))
            (a1 (xa-aead-aesenclast a0 0 15))
            (a2 (xa-aead-aesenclast a1 1 15))
            (a3 (xa-aead-aesenclast a2 2 15)))
@@ -286,15 +306,16 @@
            (a2 (xa-aead-aesenc a1 1 15))
            (a3 (xa-aead-aesenc a2 2 15))
            (a4 (xa-aead-aesenc a3 3 15)))
-      (xa-aead-aes128-enc4-loop a4 (+ rk-off 16)))))
+      (xa-aead-enc4-loop a4 (+ rk-off 16) last))))
 
-;; Encrypt 4 blocks in `xmm0..xmm3` with round keys at `[rsp + 0..175]`.
-(def- xa-aead-aes128-enc4 (acc)
-  (xa-aead-aes128-enc4-loop
+;; Encrypt 4 blocks in `xmm0..xmm3` with `nr` rounds using round keys at `[rsp + 0..]`.
+(def- xa-aead-enc4 (acc nr)
+  (xa-aead-enc4-loop
     (xa-asm acc
       (movdqu-xm 15 4 0)
       (pxor-xx 0 15) (pxor-xx 1 15) (pxor-xx 2 15) (pxor-xx 3 15))
-    16))
+    16
+    (* nr 16)))
 
 ;; Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr}.
 (def- xa-rt-aead-ecb-onto (acc)
@@ -307,7 +328,7 @@
          (a2 (xa-asm a1
                (mov-rm 6 8 8)
                (movdqu-xm 3 6 0)))
-         (a3 (xa-aead-aes128-enc1 a2 3)))
+         (a3 (xa-aead-enc1 a2 3 10)))
     (xa-asm a3
       (mov-rm 2 8 16)
       (movdqu-mx 2 0 3)
@@ -316,45 +337,27 @@
       (ret))))
 
 ;;; ----------------------------------------------------------------------------
-;;; 4. PCLMULQDQ GHASH + 4-block AES-128-GCM (rt_aead_aes128_gcm_hw)
+;;; 4. Karatsuba PCLMULQDQ GHASH + 4-block pipelined AES-GCM (rt_aead_aes128_gcm_hw, rt_aead_aes256_gcm_hw)
 ;;; ----------------------------------------------------------------------------
-;;; Register plan in rt_aead_aes128_gcm_hw (stack = 248 bytes, 16-byte aligned):
-;;;   [rsp +   0..175] : AES-128 round keys rk[0..10]
-;;;   [rsp + 176..191] : E(K, J0)
-;;;   [rsp + 192..207] : partial block scratch (16 bytes)
-;;;   [rsp + 208..215] : saved ctx pointer (rdi)
+;;; Frame plan shared by both key sizes (stack = 448 bytes):
+;;;   [rsp +   0..239] : AES round keys rk[0..nr] (176 B for AES-128, 240 B for AES-256)
+;;;   [rsp + 240..255] : E(K, J0)
+;;;   [rsp + 256..271] : partial-block, J0 and constant scratch (16 bytes)
+;;;   [rsp + 272..279] : saved ctx pointer (rdi)
+;;;   [rsp + 288..303] : zero-padded final ciphertext block for seal's GHASH
+;;;   [rsp + 304..319] : counter increment (1, 0, 0, 0)
+;;;   [rsp + 320..383] : H^1'..H^4' (16 B each) with H^k' = H^k * x mod P_r (reflected, shifted)
+;;;   [rsp + 384..447] : Karatsuba middles pshufd(H^k', 0x4E) ^ H^k' for k = 1..4
 ;;;   xmm6  : bswap_mask (15,14,...,0)
-;;;   xmm7  : ghash_poly (lo=0, hi=0xC200000000000000) -> actually lo=0xC200000000000000 for imm=0x00!
-;;;   xmm8  : H1 = (bswap(AES(K,0)) << 1) mod P_r
-;;;   xmm9  : H_mid = pshufd(H1, 0x4E) ^ H1
+;;;   xmm7  : reduction constant (low 64 bits = 0xC200000000000000)
+;;;   xmm8  : H^1', xmm9 : its Karatsuba middle
 ;;;   xmm10 : GHASH state X (in reflected bit order)
-;;;   xmm11 : CTR state (in byte-swapped order so low 32-bit lane is counter)
+;;;   xmm11 : CTR state (byte-swapped so the low 32-bit lane is the block counter)
 
-;; Emit reflected GF(2^128) multiply-reduce: xmm10 = GHASH_mul(xmm10, xmm8=H1, xmm9=H_mid, xmm7=poly).
-;; Clobbers xmm12, xmm13, xmm14, xmm15.
-(def- xa-aead-ghash-mul (acc)
-  (let* ((a0 (xa-asm acc
-               (movdqa-xx 12 10)
-               (movdqa-xx 13 10)
-               (pshufd-xxi 14 10 78)
-               (pxor-xx 14 10)))
-         ;; T_lo = xmm12 = pclmul(X_lo, H1_lo, 0x00); T_hi = xmm13 = pclmul(X_hi, H1_hi, 0x11)
-         (a1 (xa-aead-pclmul a0 12 8 0))
-         (a2 (xa-aead-pclmul a1 13 8 17))
-         ;; T_mid = xmm14 = pclmul(X_mid, H_mid, 0x00) ^ T_lo ^ T_hi
-         (a3 (xa-aead-pclmul a2 14 9 0))
-         (a4 (xa-asm a3
-               (pxor-xx 14 12)
-               (pxor-xx 14 13)
-               (movdqa-xx 15 14)))
-         ;; Combine Karatsuba middle term into [T_hi : T_lo]
-         (a5 (xa-aead-pslldq a4 15 8))
-         (a6 (xa-aead-psrldq a5 14 8))
-         (a7 (xa-asm a6
-               (pxor-xx 12 15)
-               (pxor-xx 13 14)))
-         ;; Two-step Montgomery reduction using xmm7[63:0] = 0xC200000000000000
-         (a8 (xa-asm a7 (movdqa-xx 14 12)))
+;; Reduce the 256-bit product [xmm13 : xmm12] modulo the reflected GCM polynomial (xmm7) into xmm10
+;; with two PCLMULQDQ folds (clobbers xmm12, xmm14).
+(def- xa-aead-ghash-reduce (acc)
+  (let* ((a8 (xa-asm acc (movdqa-xx 14 12)))
          (a9 (xa-aead-pclmul a8 14 7 0))
          (a10 (xa-asm a9 (pshufd-xxi 12 12 78) (pxor-xx 12 14) (movdqa-xx 14 12)))
          (a11 (xa-aead-pclmul a10 14 7 0)))
@@ -364,8 +367,32 @@
       (movdqa-xx 10 13)
       (pxor-xx 10 12))))
 
+;; Fold the accumulated Karatsuba middle (xmm14, before the lo/hi correction) into [xmm13 : xmm12], then reduce
+;; into xmm10 (clobbers xmm12..xmm15). Reduction is linear, so 4 accumulated products need only one fold.
+(def- xa-aead-ghash-fold (acc)
+  (let* ((a4 (xa-asm acc
+               (pxor-xx 14 12)
+               (pxor-xx 14 13)
+               (movdqa-xx 15 14)))
+         (a5 (xa-aead-pslldq a4 15 8))
+         (a6 (xa-aead-psrldq a5 14 8)))
+    (xa-aead-ghash-reduce (xa-asm a6 (pxor-xx 12 15) (pxor-xx 13 14)))))
+
+;; Emit reflected GF(2^128) multiply-reduce: xmm10 = GHASH_mul(xmm10, xmm8=H1, xmm9=H_mid, xmm7=poly).
+;; Clobbers xmm12, xmm13, xmm14, xmm15.
+(def- xa-aead-ghash-mul (acc)
+  (let* ((a0 (xa-asm acc
+               (movdqa-xx 12 10)
+               (movdqa-xx 13 10)
+               (pshufd-xxi 14 10 78)
+               (pxor-xx 14 10)))
+         (a1 (xa-aead-pclmul a0 12 8 0))
+         (a2 (xa-aead-pclmul a1 13 8 17))
+         (a3 (xa-aead-pclmul a2 14 9 0)))
+    (xa-aead-ghash-fold a3)))
+
 ;; Emit `H1 = (H_ref << 1) mod P_r` from `xmm8 = H_ref`, and `xmm9 = pshufd(H1, 0x4E) ^ H1`.
-;; Clobbers xmm12, xmm13, xmm14.
+;; Clobbers xmm12, xmm13, xmm14 and the `[rsp + 256]` scratch.
 (def- xa-aead-ghash-init-h (acc)
   (let* ((a0 (xa-asm acc
                ;; Broadcast bit 127 (sign of lane 3) to all 4 dwords in xmm12 as mask.
@@ -378,7 +405,7 @@
          (a5 (xa-aead-pslldq a4 14 8))
          (a6 (xa-aead-por a5 13 14))
          ;; If MSB was 1, XOR with P_r_low = (hi=0xC200000000000000, lo=1), materialized on stack.
-         (a7 (xa-aead-load-xmm128 a6 14 0 192 '(1 0 0 3254779904)))
+         (a7 (xa-aead-load-xmm128 a6 14 0 256 '(1 0 0 3254779904)))
          (a8 (xa-aead-pand a7 12 14)))
     (xa-asm a8
       (movdqa-xx 8 13)
@@ -386,44 +413,80 @@
       (pshufd-xxi 9 8 78)
       (pxor-xx 9 8))))
 
+;; Store xmm10 as H^k' at `[rsp + hoff]` and its Karatsuba middle at `[rsp + hoff + 64]` (clobbers xmm12).
+(def- xa-aead-store-hpow (acc hoff)
+  (xa-asm acc
+    (movdqu-mx 4 hoff 10)
+    (pshufd-xxi 12 10 78)
+    (pxor-xx 12 10)
+    (movdqu-mx 4 (+ hoff 64) 12)))
+
+;; Precompute H^1'..H^4' (H^(k+1)' = GHASH_mul(H^k', H)) and their Karatsuba middles into `[rsp + 320..447]`.
+(def- xa-aead-gcm-hpowers-onto (acc)
+  (let* ((a0 (xa-asm acc (movdqu-mx 4 320 8) (movdqu-mx 4 384 9) (movdqa-xx 10 8)))
+         (a1 (xa-aead-store-hpow (xa-aead-ghash-mul a0) 336))
+         (a2 (xa-aead-store-hpow (xa-aead-ghash-mul a1) 352)))
+    (xa-aead-store-hpow (xa-aead-ghash-mul a2) 368)))
+
 ;; Emit GHASH feed of a single 16-byte big-endian block in `xmm_blk` into `xmm10` (clobbers xmm_blk, xmm12..15).
 (def- xa-aead-ghash-block (acc blk)
   (xa-aead-ghash-mul (xa-asm acc (pshufb-xx blk 6) (pxor-xx 10 blk))))
 
-;; Emit a zero-padded partial-block copy (rsi=src, rcx=rem in 1..15) into `[rsp+192..207]`, load to `xmm0`, and GHASH.
+;; Accumulate the Karatsuba partial products of byte-swapped `xmm_blk` times H^k' (`[rsp + hoff]`, middle at
+;; `[rsp + moff]`) into lo/hi/mid xmm12/xmm13/xmm14; `first` initializes them (clobbers xmm_blk, xmm4, xmm5, xmm15).
+(def- xa-aead-ghash-acc (acc blk hoff moff first)
+  (let* ((a0 (xa-asm acc (movdqu-xm 15 4 hoff) (movdqa-xx 4 blk) (movdqa-xx 5 blk)))
+         (a1 (xa-aead-pclmul (xa-aead-pclmul a0 4 15 0) 5 15 17))
+         (a2 (xa-asm a1 (pshufd-xxi 15 blk 78) (pxor-xx 15 blk) (movdqu-xm blk 4 moff)))
+         (a3 (xa-aead-pclmul a2 15 blk 0)))
+    (if first
+      (xa-asm a3 (movdqa-xx 12 4) (movdqa-xx 13 5) (movdqa-xx 14 15))
+      (xa-asm a3 (pxor-xx 12 4) (pxor-xx 13 5) (pxor-xx 14 15)))))
+
+;; Emit aggregated 4-block GHASH of big-endian blocks in `xmm0..xmm3`:
+;; X = (X ^ C0) * H^4 ^ C1 * H^3 ^ C2 * H^2 ^ C3 * H with a single reduction (clobbers xmm0..xmm5, xmm12..xmm15).
+(def- xa-aead-ghash4 (acc)
+  (let* ((a0 (xa-asm acc (pshufb-xx 0 6) (pshufb-xx 1 6) (pshufb-xx 2 6) (pshufb-xx 3 6) (pxor-xx 0 10)))
+         (a1 (xa-aead-ghash-acc a0 0 368 432 t))
+         (a2 (xa-aead-ghash-acc a1 1 352 416 nil))
+         (a3 (xa-aead-ghash-acc a2 2 336 400 nil))
+         (a4 (xa-aead-ghash-acc a3 3 320 384 nil)))
+    (xa-aead-ghash-fold a4)))
+
+;; Emit a zero-padded partial-block copy (rsi=src, rcx=rem in 1..15) into `[rsp+256..271]`, load to `xmm0`, and GHASH.
 (def- xa-aead-ghash-partial (acc lbl-pfx)
   (xa-aead-ghash-block
     (xa-asm acc
       (pxor-xx 0 0)
-      (movdqu-mx 4 192 0)
+      (movdqu-mx 4 256 0)
       (xor-rr 2 2)
       (label (cat lbl-pfx "_cp"))
       (movzx-rm8 0 6 0)
       (mov-rr 10 4)
-      (add-ri 10 192)
+      (add-ri 10 256)
       (add-rr 10 2)
       (mov-mr8 10 0 0)
       (add-ri 6 1)
       (add-ri 2 1)
       (cmp-rr 2 1)
       (jcc "b" (cat lbl-pfx "_cp"))
-      (movdqu-xm 0 4 192))
+      (movdqu-xm 0 4 256))
     0))
 
-;; Emit the 4-block AES-CTR + GHASH bulk loop for `rt_aead_aes128_gcm_hw`.
+;; Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
 ;; On entry: rsi=in_ptr, rdx=out_ptr, rcx=rem_len, r9=is_decrypt.
-(def- xa-aead-gcm-bulk4-onto (acc)
+(def- xa-aead-gcm-bulk4-onto (acc nr p)
   (let* ((a0 (xa-asm acc
-               (label ".Lgcm_bulk4")
+               (label (cat p "_bulk4"))
                (cmp-ri 1 64)
-               (jcc "b" ".Lgcm_bulk1")
+               (jcc "b" (cat p "_bulk1"))
                ;; Prepare 4 big-endian counter blocks in xmm0..xmm3.
-               (movdqu-xm 12 4 232)
+               (movdqu-xm 12 4 304)
                (paddd-xx 11 12) (movdqa-xx 0 11) (pshufb-xx 0 6)
                (paddd-xx 11 12) (movdqa-xx 1 11) (pshufb-xx 1 6)
                (paddd-xx 11 12) (movdqa-xx 2 11) (pshufb-xx 2 6)
                (paddd-xx 11 12) (movdqa-xx 3 11) (pshufb-xx 3 6)))
-         (a1 (xa-aead-aes128-enc4 a0))
+         (a1 (xa-aead-enc4 a0 nr))
          (a2 (xa-asm a1
                ;; Load 4 input blocks into xmm4, xmm5, xmm12, xmm13; XOR with keystream.
                (movdqu-xm 4 6 0) (movdqu-xm 5 6 16)
@@ -434,207 +497,223 @@
                (movdqu-mx 2 32 2) (movdqu-mx 2 48 3)
                ;; Open authenticates ciphertext before entering this CTR loop.
                (cmp-ri 9 0)
-               (jcc "ne" ".Lgcm_bulk4_next")))
-         (a3 (xa-aead-ghash-block a2 0))
-         (a4 (xa-aead-ghash-block a3 1))
-         (a5 (xa-aead-ghash-block a4 2))
-         (a6 (xa-aead-ghash-block a5 3)))
-    (xa-asm a6
-      (label ".Lgcm_bulk4_next")
+               (jcc "ne" (cat p "_bulk4_next"))))
+         (a3 (xa-aead-ghash4 a2)))
+    (xa-asm a3
+      (label (cat p "_bulk4_next"))
       (add-ri 6 64)
       (add-ri 2 64)
       (sub-ri 1 64)
-      (jmp ".Lgcm_bulk4"))))
+      (jmp (cat p "_bulk4")))))
 
-;; Emit the 1-block + partial-tail AES-CTR + GHASH epilogue for `rt_aead_aes128_gcm_hw`.
-(def- xa-aead-gcm-tail-onto (acc)
+;; Emit the 1-block + partial-tail AES-CTR + GHASH epilogue with `nr` rounds and label prefix `p`.
+(def- xa-aead-gcm-tail-onto (acc nr p)
   (let* ((a0 (xa-asm acc
-               (label ".Lgcm_bulk1")
+               (label (cat p "_bulk1"))
                (cmp-ri 1 16)
-               (jcc "b" ".Lgcm_rem")
-               (movdqu-xm 12 4 232)
+               (jcc "b" (cat p "_rem"))
+               (movdqu-xm 12 4 304)
                (paddd-xx 11 12)
                (movdqa-xx 0 11)
                (pshufb-xx 0 6)))
-         (a1 (xa-aead-aes128-enc1 a0 0))
+         (a1 (xa-aead-enc1 a0 0 nr))
          (a2 (xa-asm a1
                (movdqu-xm 4 6 0)
                (pxor-xx 0 4)
                (movdqu-mx 2 0 0)
                (cmp-ri 9 0)
-               (jcc "ne" ".Lgcm_bulk1_next")))
+               (jcc "ne" (cat p "_bulk1_next"))))
          (a3 (xa-aead-ghash-block a2 0))
          (a4 (xa-asm a3
-               (label ".Lgcm_bulk1_next")
+               (label (cat p "_bulk1_next"))
                (add-ri 6 16)
                (add-ri 2 16)
                (sub-ri 1 16)
-               (jmp ".Lgcm_bulk1")
+               (jmp (cat p "_bulk1"))
                ;; Partial final block (1..15 bytes).
-               (label ".Lgcm_rem")
+               (label (cat p "_rem"))
                (cmp-ri 1 0)
-               (jcc "e" ".Lgcm_payload_done")
-               (movdqu-xm 12 4 232)
+               (jcc "e" (cat p "_payload_done"))
+               (movdqu-xm 12 4 304)
                (paddd-xx 11 12)
                (movdqa-xx 0 11)
                (pshufb-xx 0 6)))
-         (a5 (xa-aead-aes128-enc1 a4 0))
+         (a5 (xa-aead-enc1 a4 0 nr))
          (a6 (xa-asm a5
-               ;; Keystream in [rsp+192..207]; zero-pad output in [rsp+216..231] for seal's GHASH.
-               (movdqu-mx 4 192 0)
+               ;; Keystream in [rsp+256..271]; zero-pad output in [rsp+288..303] for seal's GHASH.
+               (movdqu-mx 4 256 0)
                (pxor-xx 1 1)
-               (movdqu-mx 4 216 1)
+               (movdqu-mx 4 288 1)
                (xor-rr 10 10)
-               (label ".Lgcm_rem_lp")
+               (label (cat p "_rem_lp"))
                (movzx-rm8 0 6 0)
                (mov-rr 11 4)
-               (add-ri 11 192)
+               (add-ri 11 256)
                (add-rr 11 10)
                (movzx-rm8 8 11 0)
                (xor-rr 8 0)
                (mov-mr8 2 0 8)
                (cmp-ri 9 0)
-               (jcc "ne" ".Lgcm_rem_next")
+               (jcc "ne" (cat p "_rem_next"))
                (mov-rr 11 4)
-               (add-ri 11 216)
+               (add-ri 11 288)
                (add-rr 11 10)
                (mov-mr8 11 0 8)
-               (label ".Lgcm_rem_next")
+               (label (cat p "_rem_next"))
                (add-ri 6 1)
                (add-ri 2 1)
                (add-ri 10 1)
                (cmp-rr 10 1)
-               (jcc "b" ".Lgcm_rem_lp")
+               (jcc "b" (cat p "_rem_lp"))
                (cmp-ri 9 0)
-               (jcc "ne" ".Lgcm_success")
-               (movdqu-xm 0 4 216))))
+               (jcc "ne" (cat p "_success"))
+               (movdqu-xm 0 4 288))))
     (xa-aead-ghash-block a6 0)))
 
-;; Hash the ciphertext before entering the AES-CTR loop on open. Seal jumps straight to CTR.
-(def- xa-aead-gcm-auth-onto (acc)
+;; Hash the ciphertext (4-block aggregated, then 1-block and partial) before entering the AES-CTR loop on open.
+;; Seal jumps straight to CTR.
+(def- xa-aead-gcm-auth-onto (acc p)
   (let* ((a0 (xa-asm acc
                (mov-rm 9 8 64)
                (cmp-ri 9 0)
-               (jcc "e" ".Lgcm_ctr_setup")
+               (jcc "e" (cat p "_ctr_setup"))
                (mov-rm 6 8 32)
                (mov-rm 1 8 40)
-               (label ".Lgcm_auth_lp")
-               (cmp-ri 1 16)
-               (jcc "b" ".Lgcm_auth_rem")
-               (movdqu-xm 0 6 0)))
-         (a1 (xa-aead-ghash-block a0 0))
+               (label (cat p "_auth4"))
+               (cmp-ri 1 64)
+               (jcc "b" (cat p "_auth_lp"))
+               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)))
+         (a1 (xa-aead-ghash4 a0))
          (a2 (xa-asm a1
+               (add-ri 6 64)
+               (sub-ri 1 64)
+               (jmp (cat p "_auth4"))
+               (label (cat p "_auth_lp"))
+               (cmp-ri 1 16)
+               (jcc "b" (cat p "_auth_rem"))
+               (movdqu-xm 0 6 0)))
+         (a3 (xa-aead-ghash-block a2 0))
+         (a4 (xa-asm a3
                (add-ri 6 16)
                (sub-ri 1 16)
-               (jmp ".Lgcm_auth_lp")
-               (label ".Lgcm_auth_rem")
+               (jmp (cat p "_auth_lp"))
+               (label (cat p "_auth_rem"))
                (cmp-ri 1 0)
-               (jcc "e" ".Lgcm_lenblk"))))
-    (xa-asm (xa-aead-ghash-partial a2 ".Lgcm_auth") (jmp ".Lgcm_lenblk"))))
+               (jcc "e" (cat p "_lenblk")))))
+    (xa-asm (xa-aead-ghash-partial a4 (cat p "_auth")) (jmp (cat p "_lenblk")))))
 
-;; Emit AES-NI/PCLMULQDQ GCM. Seal writes the tag; open verifies it before CTR. Return 1 on success.
-(def- xa-rt-aead-gcm-onto (acc)
-  (let* ((a0 (xa-asm acc
-               (label "rt_aead_aes128_gcm_hw")
-               (sub-ri 4 248)
-               (mov-mr 4 208 7)
-               (mov-rm 7 7 0)))
-         ;; Expand AES-128 round keys into [rsp+0..175].
-         (a1 (xa-aead-aes128-expand-onto a0))
-         ;; Materialize constants on stack: [rsp+232]=ctr1, xmm6=bswap_mask, xmm7=poly.
-         (a1b (xa-aead-store-u32s a1 0 232 '(1 0 0 0)))
-         (a1c (xa-aead-load-xmm128 a1b 6 0 192 '(202182159 134810123 67438087 66051)))
-         (a1d (xa-aead-load-xmm128 a1c 7 0 192 '(0 3254779904 0 0)))
-         (a2 (xa-asm a1d
-               ;; H = AES(K, 0), byte-swap into xmm8, then compute H1 and H_mid.
-               (pxor-xx 8 8)))
-         (a3 (xa-aead-aes128-enc1 a2 8))
-         (a4 (xa-aead-ghash-init-h (xa-asm a3 (pshufb-xx 8 6))))
-         ;; Build J0 = nonce(12) || 0x00000001 in [rsp+192..207], compute E(K, J0) -> [rsp+176..191].
+;; Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+;; Leaves r8 = ctx.
+(def- xa-aead-gcm-setup-onto (acc nr p)
+  (let* ((a1 (xa-aead-expand-onto acc nr))
+         ;; Materialize constants on stack: [rsp+304]=ctr1, xmm6=bswap_mask, xmm7=poly.
+         (a1b (xa-aead-store-u32s a1 0 304 '(1 0 0 0)))
+         (a1c (xa-aead-load-xmm128 a1b 6 0 256 '(202182159 134810123 67438087 66051)))
+         (a1d (xa-aead-load-xmm128 a1c 7 0 256 '(0 3254779904 0 0)))
+         ;; H = AES(K, 0), byte-swap into xmm8, then compute H1, H_mid and the stored powers H^1..H^4.
+         (a3 (xa-aead-enc1 (xa-asm a1d (pxor-xx 8 8)) 8 nr))
+         (a4 (xa-aead-gcm-hpowers-onto (xa-aead-ghash-init-h (xa-asm a3 (pshufb-xx 8 6)))))
+         ;; Build J0 = nonce(12) || 0x00000001 in [rsp+256..271], compute E(K, J0) -> [rsp+240..255].
          (a5 (xa-asm a4
-               (mov-rm 8 4 208)
+               (mov-rm 8 4 272)
                (mov-rm 6 8 8)
                (mov-rm 0 6 0)
-               (mov-mr 4 192 0)
+               (mov-mr 4 256 0)
                (mov-rm32 0 6 8)
-               (mov-mr32 4 200 0)
+               (mov-mr32 4 264 0)
                (mov-ri 0 16777216)
-               (mov-mr32 4 204 0)
-               (movdqu-xm 11 4 192)
+               (mov-mr32 4 268 0)
+               (movdqu-xm 11 4 256)
                (movdqa-xx 0 11)))
-         (a6 (xa-aead-aes128-enc1 a5 0))
+         (a6 (xa-aead-enc1 a5 0 nr))
          (a7 (xa-asm a6
-               (movdqu-mx 4 176 0)
+               (movdqu-mx 4 240 0)
                ;; Keep xmm11 byte-swapped so low 32-bit lane is counter (= 1).
                (pshufb-xx 11 6)
                ;; Zero GHASH accumulator xmm10, then GHASH AAD.
                (pxor-xx 10 10)
                (mov-rm 6 8 16)
                (mov-rm 1 8 24)
-               (label ".Lgcm_aad_lp")
+               (label (cat p "_aad_lp"))
                (cmp-ri 1 16)
-               (jcc "b" ".Lgcm_aad_rem")
+               (jcc "b" (cat p "_aad_rem"))
                (movdqu-xm 0 6 0)))
          (a8 (xa-aead-ghash-block a7 0))
          (a9 (xa-asm a8
                (add-ri 6 16)
                (sub-ri 1 16)
-               (jmp ".Lgcm_aad_lp")
-               (label ".Lgcm_aad_rem")
+               (jmp (cat p "_aad_lp"))
+               (label (cat p "_aad_rem"))
                (cmp-ri 1 0)
-               (jcc "e" ".Lgcm_aad_done")))
-         (a10 (xa-aead-ghash-partial a9 ".Lgcm_aad"))
-         (auth (xa-aead-gcm-auth-onto (xa-asm a10 (label ".Lgcm_aad_done") (mov-rm 8 4 208))))
+               (jcc "e" (cat p "_aad_done")))))
+    (xa-asm (xa-aead-ghash-partial a9 (cat p "_aad")) (label (cat p "_aad_done")) (mov-rm 8 4 272))))
+
+;; Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`. Seal writes the tag; open
+;; verifies it before CTR. Return 1 on success, 0 on tag mismatch.
+(def- xa-rt-aead-gcm-onto (acc nr name p)
+  (let* ((a0 (xa-asm acc
+               (label name)
+               (sub-ri 4 448)
+               (mov-mr 4 272 7)
+               (mov-rm 7 7 0)))
+         (auth (xa-aead-gcm-auth-onto (xa-aead-gcm-setup-onto a0 nr p) p))
          ;; Process plaintext/ciphertext: rsi=in_ptr, rdx=out_ptr, rcx=in_len, r9=is_decrypt.
          (a11 (xa-asm auth
-                (label ".Lgcm_ctr_setup")
-                (mov-rm 8 4 208)
+                (label (cat p "_ctr_setup"))
+                (mov-rm 8 4 272)
                 (mov-rm 6 8 32)
                 (mov-rm 1 8 40)
                 (mov-rm 2 8 48)
                 (mov-rm 9 8 64)))
-         (a12 (xa-aead-gcm-bulk4-onto a11))
-         (a13 (xa-aead-gcm-tail-onto a12))
+         (a13 (xa-aead-gcm-tail-onto (xa-aead-gcm-bulk4-onto a11 nr p) nr p))
          ;; Final length block: [aad_bits_be64 | ct_bits_be64] -> in reflected order: lo64=ct_bits, hi64=aad_bits!
          (a14 (xa-asm a13
-                (label ".Lgcm_payload_done")
+                (label (cat p "_payload_done"))
                 (cmp-ri 9 0)
-                (jcc "ne" ".Lgcm_success")
-                (label ".Lgcm_lenblk")
-                (mov-rm 8 4 208)
+                (jcc "ne" (cat p "_success"))
+                (label (cat p "_lenblk"))
+                (mov-rm 8 4 272)
                 (mov-rm 0 8 40)
                 (shl-ri 0 3)
-                (mov-mr 4 192 0)
+                (mov-mr 4 256 0)
                 (mov-rm 0 8 24)
                 (shl-ri 0 3)
-                (mov-mr 4 200 0)
-                (movdqu-xm 0 4 192)
+                (mov-mr 4 264 0)
+                (movdqu-xm 0 4 256)
                 (pxor-xx 10 0)))
          (a15 (xa-aead-ghash-mul a14)))
     (xa-asm a15
       ;; Byte-swap GHASH and XOR E(K,J0); compare both words before branching on validity.
       (pshufb-xx 10 6)
-      (movdqu-xm 0 4 176)
+      (movdqu-xm 0 4 240)
       (pxor-xx 10 0)
       (mov-rm 2 8 56)
       (cmp-ri 9 0)
-      (jcc "e" ".Lgcm_store_tag")
+      (jcc "e" (cat p "_store_tag"))
       (movdqu-xm 0 2 0)
       (pxor-xx 10 0)
-      (movdqu-mx 4 192 10)
-      (mov-rm 0 4 192)
-      (mov-rm 2 4 200)
+      (movdqu-mx 4 256 10)
+      (mov-rm 0 4 256)
+      (mov-rm 2 4 264)
       (or-rr 0 2)
-      (jcc "e" ".Lgcm_ctr_setup")
+      (jcc "e" (cat p "_ctr_setup"))
       (xor-rr 0 0)
-      (add-ri 4 248)
+      (add-ri 4 448)
       (ret)
-      (label ".Lgcm_store_tag")
+      (label (cat p "_store_tag"))
       (movdqu-mx 2 0 10)
-      (label ".Lgcm_success")
+      (label (cat p "_success"))
       (mov-ri 0 1)
-      (add-ri 4 248)
+      (add-ri 4 448)
       (ret))))
+
+;; Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds).
+(def- xa-rt-aead-gcm128-onto (acc)
+  (xa-rt-aead-gcm-onto acc 10 "rt_aead_aes128_gcm_hw" ".Lgcm"))
+
+;; Emit the AES-256-GCM leaf `rt_aead_aes256_gcm_hw` (14 rounds).
+(def- xa-rt-aead-gcm256-onto (acc)
+  (xa-rt-aead-gcm-onto acc 14 "rt_aead_aes256_gcm_hw" ".Lg256"))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 5. AVX2 4-block ChaCha20 keystream+XOR (rt_aead_chacha20_avx2)
@@ -813,6 +892,8 @@
   (or (not (null (xa-sb-has-p "rt_b_bytes_aes128_ecb_block" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes128_gcm_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes128_gcm_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_seal" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_open" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_open" rt-names)))))
 
@@ -822,5 +903,6 @@
     (->> nil
       xa-rt-aead-probe-onto
       xa-rt-aead-ecb-onto
-      xa-rt-aead-gcm-onto
+      xa-rt-aead-gcm128-onto
+      xa-rt-aead-gcm256-onto
       xa-rt-aead-chacha20-onto)))

@@ -3503,9 +3503,11 @@
     (t (rv-first-meta-import-comp (cdr comps)))))
 
 ;; Exact full-module allowlist of the project-local crypto bridge modules under bench/verify/crypto that a proof
-;; file may import, each #(module kind repo-path source roots). An 'extracted module is regenerated from its .aln
-;; source by `alien --expand-macros` + `alien-lean --roots` and must equal the checked-in file byte for byte; a
-;; 'proof module is a hand-written proof file that passes the same gate and axiom audit as the importing file.
+;; file may import, each #(module kind repo-path source roots [heads]). An 'extracted module is regenerated from its
+;; .aln source by `alien --expand-macros` + `alien-lean --roots` and must equal the checked-in file byte for byte;
+;; when heads is given, only the source declaration blocks starting with those lines are extracted (a module whose
+;; other code the extractor cannot parse). A 'proof module is a hand-written proof file that passes the same gate
+;; and axiom audit as the importing file.
 (def rv-crypto-modules ()
   (list
     (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/exp/crypto_field25519.aln"
@@ -3516,7 +3518,45 @@
     (vec "Ed25519Proofs" 'proof "bench/verify/crypto/Ed25519Proofs.lean" nil nil)
     (vec "MlKemNttExtracted" 'extracted "bench/verify/crypto/MlKemNttExtracted.lean" "lib/exp/crypto_mlkem_ntt.aln"
          "montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")
-    (vec "MlKemProofs" 'proof "bench/verify/crypto/MlKemProofs.lean" nil nil)))
+    (vec "MlKemProofs" 'proof "bench/verify/crypto/MlKemProofs.lean" nil nil)
+    (vec "AesCtExtracted" 'extracted "bench/verify/crypto/AesCtExtracted.lean" "lib/exp/crypto_aes_ct.aln"
+         "aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out,rcon-next")
+    (vec "ChaChaGhashAesProofs" 'proof "bench/verify/crypto/ChaChaGhashAesProofs.lean" nil nil)
+    (vec "Poly1305Extracted" 'extracted "bench/verify/crypto/Poly1305Extracted.lean" "lib/exp/crypto.aln"
+         "poly1305-clamp-limb,poly1305-mulred-limb,poly1305-freeze-limb"
+         (list "  (def- poly1305-clamp-limb " "  (defmacro poly1305-mulred " "  (def- poly1305-mulred-limb "
+               "  (def- poly1305-freeze-limb "))
+    (vec "Poly1305Proofs" 'proof "bench/verify/crypto/Poly1305Proofs.lean" nil nil)))
+
+;; True when line starts with one of the declaration heads.
+(def rv-crypto-head-p (line heads)
+  (and (not (null heads))
+       (or (s/starts-with line (car heads)) (rv-crypto-head-p line (cdr heads)))))
+
+;; Copies, in source order, the declaration blocks that start at a head line and continue over blank and
+;; four-space indented lines (the module body convention), dropping every other line.
+(def rv-crypto-slice (lines heads active acc)
+  (if (null lines)
+    (string-join (reverse acc) "")
+    (let* ((line (car lines))
+           (keep (or (rv-crypto-head-p line heads)
+                     (and active (or (equal line "") (s/starts-with line "    "))))))
+      (rv-crypto-slice (cdr lines) heads keep (if keep (cons (cat line "\n") acc) acc)))))
+
+;; The source file alien --expand-macros reads for entry: the module itself, or its sliced declarations written
+;; to work-dir. Returns ('ok . path) or ('err . msg).
+(def rv-crypto-source (root entry work-dir) (!fs !exec !try)
+  (let ((src (sh/path-join root (at entry 3))))
+    (if (not (fx> (len entry) 5))
+      (cons 'ok src)
+      (let* ((rd (rv-read-nonlink-file src))
+             (body (if (car rd) (rv-crypto-slice (s/split-lines (cdr rd)) (at entry 5) nil nil) ""))
+             (out (sh/path-join work-dir (cat (at entry 0) ".slice.aln"))))
+        (cond
+          ((not (car rd)) (cons 'err (cat (at entry 0) ": cannot read " (at entry 3) ": " (cdr rd))))
+          ((fx= (len body) 0) (cons 'err (cat (at entry 0) ": no declarations to extract in " (at entry 3))))
+          (t (let ((w (rv-try-write-file out body)))
+               (if (car w) (cons 'ok out) (cons 'err (cat (at entry 0) ": " (cdr w)))))))))))
 
 ;; The crypto bridge entry named exactly nm, or nil.
 (def rv-crypto-module-entry (nm)
@@ -7894,15 +7934,16 @@
   (let* ((mod (at entry 0))
          (alien (sh/path-join root "build/alien"))
          (alien-lean (sh/path-join root "build/alien-lean"))
-         (src (sh/path-join root (at entry 3)))
+         (src (rv-crypto-source root entry work-dir))
          (expanded (sh/path-join work-dir (cat mod ".expanded.aln")))
          (regen (sh/path-join work-dir (cat mod ".regen.lean")))
          (tsecs (rv-detect-acr-timeout)))
     (cond
       ((not (sh/file-p alien)) (cons 'err (cat mod ": build/alien is missing (run make all) for the provenance check")))
       ((not (sh/file-p alien-lean)) (cons 'err (cat mod ": build/alien-lean is missing for the provenance check")))
+      ((not (eq (car src) 'ok)) src)
       (t
-       (let ((r1 (sh/exec-timeout tsecs nil (list alien "--expand-macros" "--file" src "--lib-dir"
+       (let ((r1 (sh/exec-timeout tsecs nil (list alien "--expand-macros" "--file" (cdr src) "--lib-dir"
                                                   (sh/path-join root "lib") "--out" expanded) "")))
          (if (not (fx= (at r1 0) 0))
            (cons 'err (cat mod ": alien --expand-macros failed on " (at entry 3) ": " (at r1 1) (at r1 2)))

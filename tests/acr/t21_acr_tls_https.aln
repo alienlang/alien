@@ -355,11 +355,28 @@
     (assert-ok "openssl-s_server-exit" (fx= (proc-wait srv) 0))
     (print "  openssl s_server (fragmented Certificate): PASS") t))
 
+;; Generate a valid leaf too large for one TLSPlaintext record, using the existing Ed25519
+;; test key. An unknown noncritical extension pads the DER without affecting verification.
+(def- openssl-large-leaf ((dir str)) -> (pair str str) (!fs-ro !exec)
+  (let* ((key (cat dir "/test.key"))
+         (crt (cat dir "/large.der"))
+         (pk8 (cat dir "/test.der"))
+         (req (sys-exec (list "/usr/bin/openssl" "req" "-new" "-x509" "-key" key "-outform" "DER" "-out" crt
+                           "-days" "1" "-subj" "/CN=alien" "-addext" "subjectAltName=DNS:alien" "-addext"
+                           (cat "1.2.3.4=ASN1:UTF8String:" (test-repeat "certificate-pad!" 11))) ""))
+         (raw (sys-exec (list "/usr/bin/openssl" "pkey" "-in" key "-outform" "DER" "-out" pk8) "")))
+    (if (or (not (fx= (car req) 0)) (not (fx= (car raw) 0)))
+      (error "t21: failed to generate multi-record leaf")
+      (let ((der (read-file crt)) (seed-der (read-file pk8)))
+        (if (and (fx> (len der) 16384) (fx= (len seed-der) 48)
+                 (string-eq-at seed-der 0 (hex-to-bytes "302e020100300506032b657004220420")))
+          (cons der (sub seed-der 16 48))
+          (error "t21: unexpected multi-record leaf or PKCS#8 fixture"))))))
+
 ;; The Alien server must complete TLS 1.3 with OpenSSL and deliver an application record. With
 ;; "P-256:X25519" OpenSSL sends only a P-256 share, so the server must use HelloRetryRequest.
-(def- test-openssl-client ((dir str) (groups str)) -> bool (!io !fs-ro !exec)
-  (let* ((cert (tls/acr-tls-self-signed-cert))
-         (pem (cat dir "/alien.pem"))
+(def- test-openssl-client ((dir str) (groups str) (cert (pair str str))) -> bool (!io !fs-ro !exec)
+  (let* ((pem (cat dir "/alien.pem"))
          (convert (sys-exec (list "/usr/bin/openssl" "x509" "-inform" "DER" "-out" pem) (car cert)))
          (lr (net/acr-tcp-listen 0))
          (peer (proc-spawn (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_client" "-quiet" "-ign_eof"
@@ -458,11 +475,12 @@
       (assert-ok "openssl-private-fixture-directory" (and (fx= (car mk) 0) (fx> (len dir) 18)))
       (assert-ok "openssl-certgen" (openssl-long-cert dir))
       (test-openssl-server dir)
-      (test-openssl-client dir "X25519")
-      (test-openssl-client dir "P-256:X25519")
+      (test-openssl-client dir "X25519" (openssl-large-leaf dir))
+      (test-openssl-client dir "P-256:X25519" (tls/acr-tls-self-signed-cert))
       (test-openssl-key-update-client dir)
       (test-openssl-key-update-server dir)
-      (sys-exec (list "/bin/rm" "-f" (cat dir "/test.key") (cat dir "/test.crt") (cat dir "/alien.pem")) "")
+      (sys-exec (list "/bin/rm" "-f" (cat dir "/test.key") (cat dir "/test.crt") (cat dir "/alien.pem")
+                     (cat dir "/large.der") (cat dir "/test.der")) "")
       (sys-exec (list "/bin/rm" "-d" dir) "")))
   t)
 

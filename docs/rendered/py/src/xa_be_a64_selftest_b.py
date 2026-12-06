@@ -1690,6 +1690,7 @@ def xa_be_a64_selftest_encoder_bit_pattern_spot():
         else raise_err("a64 mixed GPR/FP parcopy selftest failed")
     )
     _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest()
+    _p9_peep_check = xa_be_a64_p9_peep_selftest()
     _rotate_check = xa_be_a64_rotate_selftest()
     _mmio_check = xa_be_a64_mmio_selftest()
     _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest()
@@ -2959,17 +2960,25 @@ def xa_be_a64_selftest_r4_perf_codegen_checks(lmod, cmod0, fmap, irs, ir_arith, 
                                                                                                                                 (
                                                                                                                                     (
                                                                                                                                         (
-                                                                                                                                            al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_int")))) and
                                                                                                                                             (
-                                                                                                                                                al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_f64_to_int")))) and
                                                                                                                                                 (
-                                                                                                                                                    al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_to_number")))) and
+                                                                                                                                                    al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_int")))) and
                                                                                                                                                     (
-                                                                                                                                                        al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_ref")))) and
-                                                                                                                                                        al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_elt"))))
+                                                                                                                                                        al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_f64_to_int")))) and
+                                                                                                                                                        (
+                                                                                                                                                            al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_to_number")))) and
+                                                                                                                                                            (
+                                                                                                                                                                al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_ref")))) and
+                                                                                                                                                                al_bool((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_elt"))))
+                                                                                                                                                            )
+                                                                                                                                                        )
                                                                                                                                                     )
                                                                                                                                                 )
+                                                                                                                                                if al_truthy(xa_be_a64_rt_nogc_p("rt_ffi_read_leb128_to"))
+                                                                                                                                                else None
                                                                                                                                             )
+                                                                                                                                            if al_truthy(xa_be_a64_rt_nogc_p("rt_ffi_read_i64_fx"))
+                                                                                                                                            else None
                                                                                                                                         )
                                                                                                                                         if al_truthy(xa_be_a64_rt_nogc_p("rt_ryu_ent_mv"))
                                                                                                                                         else None

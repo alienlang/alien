@@ -236,7 +236,7 @@
       (if (or (null fs) (fx< rb 0))
         (vec nil (y/os-err "ERR_ARG" "invalid manifest VFS or quotas"))
         (let* ((ro (or (not (fx= (fxand flags 1) 0)) (ref-truthy-p (get-or man "framed_ro" nil))))
-               (st0 (map "boot_id" boot-id "tick" 1 "ro" ro "next_cap" 1 "next_frame" 1 "next_ipc" 1 "next_eff" 1
+               (st0 (map "boot_id" boot-id "tick" 1 "ro" ro "next_cap" 1 "next_frame" 1 "next_ipc" 1 "next_eff" 1 "evq" (list 0)
                          "doms" doms "objs" objs "caps" (map) "frames" (map) "queues" (map) "xfers" (map) "irqs" (map)
                          "vfs" fs "effects" (vec) "audit" (vec) "dcaps" crows "op_revoked_slots" (map)
                          "restart_budget" rb

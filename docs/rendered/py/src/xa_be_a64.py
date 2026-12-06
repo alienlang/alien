@@ -1130,6 +1130,8 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc3_word(524288000, a1, a2, a3, a4)
     elif al_equal(__xar_case_k, sym("fcmp-d")):
         return xa_be_a64_dproc2_word(509616128, 0, a1, a2)
+    elif al_equal(__xar_case_k, sym("fcsel-d")):
+        return xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, a1, a2, a3) | al_wrap((xa_be_a64_cc_code(a4) << 12))))
     elif al_equal(__xar_case_k, sym("fmov-dd")):
         return xa_be_a64_dproc2_word(509624320, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("fmov-dx")):
@@ -1205,7 +1207,10 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
     elif al_equal(__xar_case_k, sym("v-and")):
         return xa_be_a64_dproc2_word((236985344 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON and arrangement"))))(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-eor")):
-        return xa_be_a64_dproc2_word((773856256 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON eor arrangement"))))(a1)), a2, a3, a4)
+        if numberp(a1):
+            return xa_be_a64_dproc2_word(1847598080, a1, a2, a3)
+        else:
+            return xa_be_a64_dproc2_word((773856256 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON eor arrangement"))))(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mov")):
         return xa_be_a64_dproc2_word(1319115776, a1, a2, a2)
     elif al_equal(__xar_case_k, sym("v-fcvtl")):
@@ -1254,6 +1259,8 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_v_copy_word(1308634112, 32, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("v-movi0")):
         return xa_be_a64_u32((1862329344 | xa_be_a64_chk_reg31(a1, "rd")))
+    elif al_equal(__xar_case_k, sym("fmov-di")):
+        return xa_be_a64_u32((509612032 | (al_wrap((xa_be_a64_chk_u(a2, 255, "fmov imm8") << 13)) | xa_be_a64_chk_reg31(a1, "rd"))))
     elif al_equal(__xar_case_k, sym("ldr-rq")):
         return xa_be_a64_ldst_reg_word(1021339648, a1, a2, a3, a4)
     elif al_equal(__xar_case_k, sym("str-rq")):
@@ -1312,6 +1319,22 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(1579689984, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-sha256su1")):
         return xa_be_a64_dproc2_word(1577082880, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-aese")):
+        return xa_be_a64_dproc2_word(1311262720, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-aesmc")):
+        return xa_be_a64_dproc2_word(1311270912, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-pmull")):
+        return xa_be_a64_dproc2_word(249618432, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-pmull2")):
+        return xa_be_a64_dproc2_word(1323360256, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-ext")):
+        return xa_be_a64_dproc2_word((1845493760 | al_wrap((xa_be_a64_chk_u(a4, 15, "ext imm4") << 11))), a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-rbit")):
+        return xa_be_a64_dproc2_word(1851807744, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-zip1-d")):
+        return xa_be_a64_dproc2_word(1321220096, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-ins-s")):
+        return xa_be_a64_v_copy_word(1308630016, 32, a1, a2, a3)
     else:
         raise RuntimeError(("Unknown AArch64 opcode: " + str(op)))
 

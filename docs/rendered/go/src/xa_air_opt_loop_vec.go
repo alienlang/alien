@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 53 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -146,8 +146,34 @@ func alPut(m any, k, v any) any {
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
+// True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`:
+// either untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
+func xaAirOptLvIdxOkP(idx any, isc any, sc int64, iv any, fx any) any {
+	return alOr(
+		alAnd(
+			alEqual(isc, sc),
+			func() any {
+				return xaAirOptLoopUP(idx, alVecRef(iv, 1), alVecRef(iv, 2), fx)
+			},
+		),
+		func() any {
+			return alAnd(
+				(sc == 8),
+				func() any {
+					return alAnd(
+						alVecRef(iv, 2),
+						func() any {
+							return alAnd(alEqual(isc, 1), func() any { return xaAirOptLoopXP(idx, alVecRef(iv, 1), true, fx) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // True when `op` is a `l.loadx` reading a contiguous unit-indexed element of type `ety`, scale `sc`, offset `off`
-// from an invariant vector/string with kind `kind`, using the loop's untagged IV. Returns the base operand or nil.
+// from an invariant vector/string with kind `kind`, using the loop's IV. Returns the base operand or nil.
 func xaAirOptLvLoadxBase(ins any, ety any, sc int64, off int64, kind any, lp any, iv any, fx any) any {
 	op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
@@ -156,9 +182,8 @@ func xaAirOptLvLoadxBase(ins any, ety any, sc int64, off int64, kind any, lp any
 		pairp(nth(0, args)) &&
 		alEq(alHead(nth(0, args)), alSym("imm-type")) &&
 		alEqual(alStr(nth(1, nth(0, args))), ety) &&
-		alEqual(xaAirOptLoopImm(nth(3, args)), sc) &&
 		alEqual(xaAirOptLoopImm(nth(4, args)), off) &&
-		alTruthy(xaAirOptLoopUP(nth(2, args), alVecRef(iv, 1), alVecRef(iv, 2), fx)) &&
+		alTruthy(xaAirOptLvIdxOkP(nth(2, args), xaAirOptLoopImm(nth(3, args)), sc, iv, fx)) &&
 		alTruthy(xaAirOptLicmVarP(nth(1, args))) &&
 		alTruthy(xaAirOptLoopKindP(xaAirOptLicmFactsOf(nth(1, nth(1, args)), alVecRef(fx, 2)), kind)) &&
 		alTruthy(xaAirOptLoopInvP(nth(1, args), lp, fx))) {
@@ -272,7 +297,8 @@ func xaAirOptLvPureInstsP(insts any, i int64, n int64) any {
 		if (alEq(xaAirOptLicmOpClass(op), alSym("pure")) ||
 			alTruthy(xaAirOptLvCmpOpP(op)) ||
 			alEqual(op, "l.load") ||
-			alEqual(op, "l.loadx")) {
+			alEqual(op, "l.loadx") ||
+			alEqual(op, "l.mul.ovf")) {
 			return xaAirOptLvPureInstsP(insts, alWrap((i + 1)), n)
 		} else {
 			return nil
@@ -852,25 +878,40 @@ func xaAirOptLvFixTagCondP(condOp any, rvar any, fx any) any {
 	}
 }
 
-// Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
-// returns `#(src rop acc-idx t t)` or nil.
-func xaAirOptLvMatchRedChk61(lp any, iv any, fx any) any {
-	blocks := alVecRef(fx, 0)
+// Parses the 61-bit fixnum range branch `targs` of an `i64-vec-ref` load block: either the `l.mul.ovf ld 8` form
+// (`(br ov cold ok)`) or the `l.eq (l.sar (l.shl ld 3) 3) ld` form (`(br ok ok cold)`). Returns `(src sh-op okb slb)`
+// or nil.
+func xaAirOptLvChk61Branch(targs any, lp any, iv any, fx any) any {
 	blkidx := alVecRef(fx, 1)
-	tbid := alGet(blkidx, nth(1, alVecRef(iv, 6)))
-	tblk := func() any { if numberp(tbid) { return alVecRef(blocks, tbid) }; return nil }()
-	tterm := func() any { if (tblk == nil) { return nil }; return xaAirBlkTerm(tblk) }()
-	targs := func() any { if (tterm == nil) { return nil }; return xaAirTermArgs(tterm) }()
-	if (!((xaListLen(alVecRef(lp, 2)) == 6) &&
-		(!(tblk == nil)) &&
-		alTruthy(xaAirOptLvNoncoldPureP(alVecRef(lp, 2), blocks)) &&
-		alEqual(xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0, alLen(xaAirBlkInsts(tblk)), 0, 0), alCons(1, 0)) &&
-		(!(tterm == nil)) &&
-		alEqual(xaAirOptLicmOpstr(xaAirTermOp(tterm)), "br") &&
-		alEqual(xaAirOptLoopDefOp(nth(0, targs), fx), "l.eq"))) {
-		return nil
-	} else {
-		eqa := xaAirOptLoopDefArgs(nth(0, targs), fx)
+	c := nth(0, targs)
+	cop := xaAirOptLoopDefOp(c, fx)
+	if alEqual(cop, "l.mul.ovf") {
+		cins := xaAirOptLoopDef(nth(1, c), fx)
+		ca := func() any { if (cins == nil) { return nil }; return xaAirInstArgs(cins) }()
+		ds := func() any { if (cins == nil) { return nil }; return xaAirInstDsts(cins) }()
+		ldOp := func() any {
+			if ((xaListLen(ca) == 2) &&
+				(xaListLen(ds) == 2) &&
+				alEqual(nth(0, nth(1, ds)), nth(1, c)) &&
+				alEqual(xaAirOptLoopImm(nth(1, ca)), 8)) {
+				return nth(0, ca)
+			} else {
+				return nil
+			}
+		}()
+		src := func() any { if (ldOp == nil) { return nil }; return xaAirOptLvLoadxOp(ldOp, "i64", 8, 11, "i64-vec", lp, iv, fx) }()
+		if (src == nil) {
+			return nil
+		} else {
+			return []any{
+				src,
+				[]any{alSym("var"), nth(0, nth(0, ds))},
+				alGet(blkidx, nth(1, nth(2, targs))),
+				alGet(blkidx, nth(1, nth(1, targs))),
+			}
+		}
+	} else if alEqual(cop, "l.eq") {
+		eqa := xaAirOptLoopDefArgs(c, fx)
 		sarOp := nth(0, eqa)
 		ldOp := nth(1, eqa)
 		shOp := func() any {
@@ -891,8 +932,44 @@ func xaAirOptLvMatchRedChk61(lp any, iv any, fx any) any {
 				return nil
 			}
 		}()
-		okb := alGet(blkidx, nth(1, nth(1, targs)))
-		slb := alGet(blkidx, nth(1, nth(2, targs)))
+		if (src == nil) {
+			return nil
+		} else {
+			return []any{src, shOp, alGet(blkidx, nth(1, nth(1, targs))), alGet(blkidx, nth(1, nth(2, targs)))}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
+// returns `#(src rop acc-idx t t)` or nil.
+func xaAirOptLvMatchRedChk61(lp any, iv any, fx any) any {
+	blocks := alVecRef(fx, 0)
+	blkidx := alVecRef(fx, 1)
+	tbid := alGet(blkidx, nth(1, alVecRef(iv, 6)))
+	tblk := func() any { if numberp(tbid) { return alVecRef(blocks, tbid) }; return nil }()
+	tterm := func() any { if (tblk == nil) { return nil }; return xaAirBlkTerm(tblk) }()
+	targs := func() any { if (tterm == nil) { return nil }; return xaAirTermArgs(tterm) }()
+	br61 := func() any {
+		if ((xaListLen(alVecRef(lp, 2)) == 6) &&
+			(!(tblk == nil)) &&
+			alTruthy(xaAirOptLvNoncoldPureP(alVecRef(lp, 2), blocks)) &&
+			alEqual(xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0, alLen(xaAirBlkInsts(tblk)), 0, 0), alCons(1, 0)) &&
+			(!(tterm == nil)) &&
+			alEqual(xaAirOptLicmOpstr(xaAirTermOp(tterm)), "br")) {
+			return xaAirOptLvChk61Branch(targs, lp, iv, fx)
+		} else {
+			return nil
+		}
+	}()
+	if (br61 == nil) {
+		return nil
+	} else {
+		src := nth(0, br61)
+		shOp := nth(1, br61)
+		okb := nth(2, br61)
+		slb := nth(3, br61)
 		lbid := alVecRef(lp, 3)
 		lblk := alVecRef(blocks, lbid)
 		if (!((!(src == nil)) &&
@@ -1479,9 +1556,8 @@ func xaAirOptLvMatchMap(lp any, iv any, fx any) any {
 		dstop := func() any { if (sc > 0) { return nth(1, sargs) }; return nil }()
 		hps := xaAirBlkParams(alVecRef(blocks, alVecRef(lp, 0)))
 		if (!((sc > 0) &&
-			alEqual(xaAirOptLoopImm(nth(3, sargs)), sc) &&
 			alEqual(xaAirOptLoopImm(nth(4, sargs)), 11) &&
-			alTruthy(xaAirOptLoopUP(nth(2, sargs), alVecRef(iv, 1), alVecRef(iv, 2), fx)) &&
+			alTruthy(xaAirOptLvIdxOkP(nth(2, sargs), xaAirOptLoopImm(nth(3, sargs)), sc, iv, fx)) &&
 			alTruthy(xaAirOptLicmVarP(dstop)) &&
 			alTruthy(xaAirOptLoopKindP(xaAirOptLicmFactsOf(nth(1, dstop), alVecRef(fx, 2)), kind)))) {
 			return nil
@@ -1499,14 +1575,9 @@ func xaAirOptLvMatchMap(lp any, iv any, fx any) any {
 			}()
 			dstOk := alOr(
 				alAnd(
-					(didx < 0),
+					xaAirOptLoopInvP(dstop, lp, fx),
 					func() any {
-						return alAnd(
-							xaAirOptLoopInvP(dstop, lp, fx),
-							func() any {
-								return alAnd((xaListLen(bids) == 2), func() any { return xaAirOptLvBodySafeMapP(bids, blocks) })
-							},
-						)
+						return alAnd((xaListLen(bids) == 2), func() any { return xaAirOptLvBodySafeMapP(bids, blocks) })
 					},
 				),
 				func() any {
