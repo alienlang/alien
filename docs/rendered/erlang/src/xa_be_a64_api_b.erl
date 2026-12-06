@@ -3825,10 +3825,14 @@ xa_be_a64_par_fused_chunk_loop(Hfuncs, DataKinds, Funs, TopFn, Prof, SvM, FnLblM
                     case xa_air_rt_jit_fn_name_p(xa_air_fn_name(Afn4)) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case xa_air_rt_any_jit_ref_p(FnRefs) of
+                            case xa_air_m4b_any_full_runtime_ref_p(FnRefs) of
                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                 _ ->
-                                    case (not (NbAcc =:= BcloAcc)) of true -> xa_air_rt_any_jit_ref_p(NbAcc); false -> nil end
+                                    case (not (NbAcc =:= BcloAcc)) of
+                                        true ->
+                                            xa_air_m4b_any_full_runtime_ref_p(NbAcc);
+                                        false -> nil
+                                    end
                             end
                     end
             end,
@@ -3946,7 +3950,7 @@ xa_be_a64_par_fused_chunk(Task) ->
             UsesJitP = case Jit0 of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    xa_air_rt_any_jit_ref_p(BcloRefs)
+                    xa_air_m4b_any_full_runtime_ref_p(BcloRefs)
             end,
             URefs = case al_truthy(UsesJitP) of
                 true -> nil;

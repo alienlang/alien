@@ -541,7 +541,7 @@ def xa_acr_compile_user_forms(forms, o2_p, preempt_p):
             u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0)
             asm_refs = xa_acr_rt_stock_asm_refs()
             u_refs = (u_refs1 if (asm_refs is None) else xa_append_fast(asm_refs, u_refs1))
-            s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None)
+            s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None, None)
             cmod0d = nth(0, s2)
             sst2 = nth(1, s2)
             bclo_refs = nth(2, s2)

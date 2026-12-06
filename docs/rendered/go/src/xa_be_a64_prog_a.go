@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -558,25 +558,39 @@ func xaBeA64RtData() any {
 // Emit the Linux AArch64 `_start` entrypoint and raw CLI helpers: parses `--gc-size`/`--sandbox-worker`,
 // mmaps TC (`x28`/TPIDR_EL0) and 4 MiB nursery, runs `xa_init_program`, and dispatches `xa-cli-main` or `--call`/`--jit-aln`/`--bench`/`--gc-stats`.
 func xaBeA64TrampStartIr() any {
+	return xaBeA64TrampStartIrOpts(nil)
+}
+
+// Omit generic dispatch when the export table is known to contain the custom CLI entry.
+func xaBeA64TrampStartIrOpts(cliMainP any) any {
 	return xaAppendFast(
 		xaBeA64TrampStartIrP1(),
 		xaAppendFast(
 			xaBeA64TrampStartIrP2(),
 			xaAppendFast(
-				xaBeA64TrampStartIrP3(),
-				xaAppendFast(
-					xaBeA64TrampStartIrP4(),
-					xaAppendFast(
-						xaBeA64TrampStartIrP5(),
-						xaAppendFast(
-							xaBeA64TrampStartIrP6(),
+				xaBeA64TrampStartIrP3(cliMainP),
+				func() any {
+					if alTruthy(cliMainP) {
+						return xaBeA64TrampStartExitIr()
+					} else {
+						return xaAppendFast(
+							xaBeA64TrampStartCliScanIr(),
 							xaAppendFast(
-								xaBeA64TrampStartIrP7(),
-								xaAppendFast(xaBeA64TrampStartIrP8(), xaBeA64TrampStartIrP9()),
+								xaBeA64TrampStartIrP4(),
+								xaAppendFast(
+									xaBeA64TrampStartIrP5(),
+									xaAppendFast(
+										xaBeA64TrampStartIrP6(),
+										xaAppendFast(
+											xaBeA64TrampStartIrP7(),
+											xaAppendFast(xaBeA64TrampStartIrP8(), xaBeA64TrampStartIrP9()),
+										),
+									),
+								),
 							),
-						),
-					),
-				),
+						)
+					}
+				}(),
 			),
 		),
 	)
@@ -813,9 +827,9 @@ func xaBeA64TrampStartIrP2() any {
 	}
 }
 
-// Part 3 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Runtime init: SIGPIPE, main stack guard, env telemetry, symbol 't, us...
+// Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 // local
-func xaBeA64TrampStartIrP3() any {
+func xaBeA64TrampStartIrP3(cliMainP any) any {
 	return []any{
 		[]any{alSym("bl"), "rt_sigaction_ign_pipe"},
 		[]any{alSym("bl"), "rt_init_main_stk"},
@@ -885,12 +899,23 @@ func xaBeA64TrampStartIrP3() any {
 		[]any{alSym("adr-lbl"), 1, "a64_cstr_xa_cli_main"},
 		[]any{alSym("bl"), "rt_find_export"},
 		[]any{alSym("cmp-i"), 0, 0},
-		[]any{alSym("bcond"), "eq", ".La_cli_nocli"},
+		[]any{
+			alSym("bcond"),
+			"eq",
+			func() any { if alTruthy(cliMainP) { return ".La_cli_exit0" }; return ".La_cli_nocli" }(),
+		},
 		[]any{alSym("movz"), 1, 0, 0},
 		[]any{alSym("mov-rr"), 2, 31},
 		[]any{alSym("bl"), "rt_call_clo"},
 		[]any{alSym("mov-rr"), 25, 0},
 		[]any{alSym("b"), ".La_cli_after_call"},
+	}
+}
+
+// Without a custom CLI, validate and scan the native runtime options.
+// local
+func xaBeA64TrampStartCliScanIr() any {
+	return []any{
 		[]any{alSym("lbl"), ".La_cli_nocli"},
 		[]any{alSym("bl"), "rt_cli_validate_flags"},
 		[]any{alSym("movz"), 23, 1, 0},
@@ -1487,9 +1512,15 @@ func xaBeA64TrampStartIrP8() any {
 	}
 }
 
-// Part 9 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Emit/print result via portable helper and clean up CLI JIT buffer if any.
+// Emit/print the generic call result, clean up any JIT buffer, then emit the common epilogue.
 // local
 func xaBeA64TrampStartIrP9() any {
+	return xaAppendFast(xaBeA64TrampStartResultIr(), xaBeA64TrampStartExitIr())
+}
+
+// Emit the generic dispatcher's result and release any CLI-owned JIT buffer.
+// local
+func xaBeA64TrampStartResultIr() any {
 	return []any{
 		[]any{alSym("lbl"), ".La_cli_print_res"},
 		[]any{alSym("ldur-x"), 0, 29, -24},
@@ -1511,6 +1542,13 @@ func xaBeA64TrampStartIrP9() any {
 		[]any{alSym("ldr-x"), 4, 16, 0},
 		[]any{alSym("bl"), "rt_cli_emit_result"},
 		[]any{alSym("bl"), "rt_w2s_jit_cli_cleanup"},
+	}
+}
+
+// Share profile/GC reports, process exit, and startup failure handling across CLI layouts.
+// local
+func xaBeA64TrampStartExitIr() any {
+	return []any{
 		[]any{alSym("lbl"), ".La_cli_after_call"},
 		[]any{alSym("adr-lbl"), 16, "a64_opt_profile"},
 		[]any{alSym("ldr-x"), 0, 16, 0},

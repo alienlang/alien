@@ -394,6 +394,8 @@ Standalone ELF64 executables produced by Alien (for programs that do not define 
 
 **Flag error behavior:** A flag missing its required value, a malformed or out-of-range numeric argument, or an unknown option prints a single-line `error: ...` message to `stderr` and exits with status **`2`**.
 
+**Standalone ELF size budget:** The CLI regression suite caps a stock `main` that prints `hello, world` at 200,000 bytes on x86-64 `-O1`, 208,000 bytes on x86-64 `-O2`, and 171,000 bytes at either tier on AArch64. This includes the generic dispatcher, `--call`, and runtime telemetry. An exported `xa-cli-main` owns its command line and does not need the generic dispatcher. When a standalone program mentions `xa-jit-call` but has no embedded compiler, the linker retains the usual argument checks and missing-compiler diagnostic, not the implementation for running compiled JIT units. x86-64 `-O2` retains the existing runtime layout to avoid a measured instruction-cache regression from removing those routines. The opt-in ACR linker also retains its existing layout.
+
 ### `read-file` Input Limits
 
 - [`read-file`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) supports regular files as well as pipes, devices, and `/proc` files (reading until EOF).

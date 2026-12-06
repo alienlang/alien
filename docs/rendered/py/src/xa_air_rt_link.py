@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1232,9 +1232,27 @@ def xa_air_rt_shake_core_roots():
         "rt_alloc_clo"
     ]
 
-# Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-# data on static targets), keeping complete signatures and function label map for lowering and lookup.
-def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, index):
+# A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
+# to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
+def xa_air_rt_standalone_jit_alts():
+    return [
+        cons("rt_b_xa_jit_call", "rt_aot_jit_call"),
+        cons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
+        cons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind")
+    ]
+
+# Override old entry names for the runtime dependency walk. When using template records,
+# hide the old canonical record so the existing alias lookup takes precedence.
+def xa_air_rt_standalone_jit_aliases(alts, recs, aliases):
+    if (alts is None):
+        return cons(recs, aliases)
+    else:
+        edge = head(alts)
+        return xa_air_rt_standalone_jit_aliases(tail(alts), (None if (recs is None) else map_del(recs, head(edge))), xa_sb_put(head(edge), tail(edge), aliases))
+
+# Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
+# selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, link_mode, index):
     forms = xa_air_rt_full_merged_forms_for(target)
     maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
     body_m = nth(0, maps)
@@ -1248,8 +1266,12 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     bclo_tbl = xa_air_rt_bclo_table()
     visited = (
-        xa_air_rt_raw_worklist_indexed(wl0, {}, alias_m, body_m, target, bclo_tbl, index)
-        if al_truthy(trim_data)
+        xa_air_rt_raw_worklist_indexed(wl0, {}, (
+            tail(xa_air_rt_standalone_jit_aliases(xa_air_rt_standalone_jit_alts(), None, alias_m))
+            if al_eq(link_mode, sym("compact"))
+            else alias_m
+        ), body_m, target, bclo_tbl, index)
+        if al_truthy(link_mode)
         else xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl)
     )
     kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
@@ -1260,7 +1282,7 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     dr = xa_air_rt_split_mod_items(kept_forms, None, None)
     return [
-        (xa_air_rt_raw_live_data(head(dr), visited, None) if al_truthy(trim_data) else head(dr)),
+        (xa_air_rt_raw_live_data(head(dr), visited, None) if al_truthy(link_mode) else head(dr)),
         tail(dr),
         sigs,
         lbl_map

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0]).
+-export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_start_ir_opts/1, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0]).
 
 %% Update cmod :data slot (index 16) cleanly without forward macro xa-cmod-upd
 xa_be_a64_cmod_set_data(Mod, Dacc) ->
@@ -465,25 +465,36 @@ xa_be_a64_rt_data() ->
 %% Emit the Linux AArch64 `_start` entrypoint and raw CLI helpers: parses `--gc-size`/`--sandbox-worker`,
 %% mmaps TC (`x28`/TPIDR_EL0) and 4 MiB nursery, runs `xa_init_program`, and dispatches `xa-cli-main` or `--call`/`--jit-aln`/`--bench`/`--gc-stats`.
 xa_be_a64_tramp_start_ir() ->
+    xa_be_a64_tramp_start_ir_opts(nil).
+
+%% Omit generic dispatch when the export table is known to contain the custom CLI entry.
+xa_be_a64_tramp_start_ir_opts(CliMainP) ->
     xa_append_fast(
         xa_be_a64_tramp_start_ir_p1(),
         xa_append_fast(
             xa_be_a64_tramp_start_ir_p2(),
             xa_append_fast(
-                xa_be_a64_tramp_start_ir_p3(),
-                xa_append_fast(
-                    xa_be_a64_tramp_start_ir_p4(),
-                    xa_append_fast(
-                        xa_be_a64_tramp_start_ir_p5(),
+                xa_be_a64_tramp_start_ir_p3(CliMainP),
+                case al_truthy(CliMainP) of
+                    true -> xa_be_a64_tramp_start_exit_ir();
+                    false ->
                         xa_append_fast(
-                            xa_be_a64_tramp_start_ir_p6(),
+                            xa_be_a64_tramp_start_cli_scan_ir(),
                             xa_append_fast(
-                                xa_be_a64_tramp_start_ir_p7(),
-                                xa_append_fast(xa_be_a64_tramp_start_ir_p8(), xa_be_a64_tramp_start_ir_p9())
+                                xa_be_a64_tramp_start_ir_p4(),
+                                xa_append_fast(
+                                    xa_be_a64_tramp_start_ir_p5(),
+                                    xa_append_fast(
+                                        xa_be_a64_tramp_start_ir_p6(),
+                                        xa_append_fast(
+                                            xa_be_a64_tramp_start_ir_p7(),
+                                            xa_append_fast(xa_be_a64_tramp_start_ir_p8(), xa_be_a64_tramp_start_ir_p9())
+                                        )
+                                    )
+                                )
                             )
                         )
-                    )
-                )
+                end
             )
         )
     ).
@@ -717,9 +728,9 @@ xa_be_a64_tramp_start_ir_p2() ->
         [movz, 22, 7, 0]
     ].
 
-%% Part 3 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Runtime init: SIGPIPE, main stack guard, env telemetry, symbol 't, us...
+%% Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 % local
-xa_be_a64_tramp_start_ir_p3() ->
+xa_be_a64_tramp_start_ir_p3(CliMainP) ->
     [
         [bl, "rt_sigaction_ign_pipe"],
         [bl, "rt_init_main_stk"],
@@ -789,12 +800,25 @@ xa_be_a64_tramp_start_ir_p3() ->
         ['adr-lbl', 1, "a64_cstr_xa_cli_main"],
         [bl, "rt_find_export"],
         ['cmp-i', 0, 0],
-        [bcond, "eq", ".La_cli_nocli"],
+        [
+            bcond,
+            "eq",
+            case al_truthy(CliMainP) of
+                true -> ".La_cli_exit0";
+                false -> ".La_cli_nocli"
+            end
+        ],
         [movz, 1, 0, 0],
         ['mov-rr', 2, 31],
         [bl, "rt_call_clo"],
         ['mov-rr', 25, 0],
-        [b, ".La_cli_after_call"],
+        [b, ".La_cli_after_call"]
+    ].
+
+%% Without a custom CLI, validate and scan the native runtime options.
+% local
+xa_be_a64_tramp_start_cli_scan_ir() ->
+    [
         [lbl, ".La_cli_nocli"],
         [bl, "rt_cli_validate_flags"],
         [movz, 23, 1, 0],
@@ -1385,9 +1409,14 @@ xa_be_a64_tramp_start_ir_p8() ->
         [bl, "a64_write_cstr_raw"]
     ].
 
-%% Part 9 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Emit/print result via portable helper and clean up CLI JIT buffer if any.
+%% Emit/print the generic call result, clean up any JIT buffer, then emit the common epilogue.
 % local
 xa_be_a64_tramp_start_ir_p9() ->
+    xa_append_fast(xa_be_a64_tramp_start_result_ir(), xa_be_a64_tramp_start_exit_ir()).
+
+%% Emit the generic dispatcher's result and release any CLI-owned JIT buffer.
+% local
+xa_be_a64_tramp_start_result_ir() ->
     [
         [lbl, ".La_cli_print_res"],
         ['ldur-x', 0, 29, -24],
@@ -1408,7 +1437,13 @@ xa_be_a64_tramp_start_ir_p9() ->
         ['adr-lbl', 16, "a64_opt_outelfhex_cstr"],
         ['ldr-x', 4, 16, 0],
         [bl, "rt_cli_emit_result"],
-        [bl, "rt_w2s_jit_cli_cleanup"],
+        [bl, "rt_w2s_jit_cli_cleanup"]
+    ].
+
+%% Share profile/GC reports, process exit, and startup failure handling across CLI layouts.
+% local
+xa_be_a64_tramp_start_exit_ir() ->
+    [
         [lbl, ".La_cli_after_call"],
         ['adr-lbl', 16, "a64_opt_profile"],
         ['ldr-x', 0, 16, 0],
