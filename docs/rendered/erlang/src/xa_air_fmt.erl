@@ -598,6 +598,7 @@ xa_air_op_takes_type0_p(Op) ->
         (Op =:= "l.load.imm") orelse
         (Op =:= "l.load.vol") orelse
         (Op =:= "l.store") orelse
+        (Op =:= "l.store.vol") orelse
         (Op =:= "l.loadx") orelse
         (Op =:= "l.storex") orelse
         (Op =:= "l.load.acq") orelse

@@ -966,7 +966,7 @@
            (xa-be-x64-store-gpr dst-xloc t0)
            (xa-be-x64-emit (list 2 t0 5 tmp1))))))))
 
-;; Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc / l.load.vol)
+;; Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
 (def xa-be-x64-load-i16-atomic (dst-xloc op-base op-off loc-map vmap fr data-map st)
   (let* ((dg (xa-be-x64-op-gpr-id dst-xloc))
          (need-save-rcx (not (fx= dg 1)))
@@ -1076,6 +1076,23 @@
   (->> st
     (xa-be-x64-emit (list 4 11 0))
     (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11))))
+
+;; Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
+;; preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+(def xa-be-x64-emit-fence (ins args fr st)
+  (let ((io-ord (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))))
+    (cond
+      ((equal io-ord "io-acq") (xa-be-x64-emit (list 186 0) st))
+      ((equal io-ord "io-rel") (xa-be-x64-emit (list 186 1) st))
+      ((equal io-ord "io-seq") (xa-be-x64-emit (list 186 2) st))
+      (t
+       (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
+                    (if (null h) "sc" (str (cdr h))))))
+         (if (or (equal ord "sc") (equal ord "acqrel"))
+           (->> st
+             (xa-be-x64-emit (list 4 11 0))
+             (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11)))
+           st))))))
 
 ;; Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
 ;; trailing SC fence when sequential consistency is required.
@@ -1207,7 +1224,7 @@
       (xa-be-x64-emit-sc-fence fr st1)
       st1)))
 
-;; Lower l.store / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
+;; Lower l.store / l.store.vol / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
 (def xa-be-x64-emit-store (args sc-p loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args))

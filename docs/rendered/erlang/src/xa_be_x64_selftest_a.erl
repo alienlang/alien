@@ -1907,6 +1907,7 @@ xa_be_x64_selftest() ->
     _PeepSextCheck = xa_be_x64_peep_sext_selftest(),
     _PeepCtzCheck = xa_be_x64_peep_ctz_selftest(),
     _RotateCheck = xa_be_x64_rotate_selftest(),
+    _MmioCheck = xa_be_x64_mmio_selftest(),
     _NhrHardenCheck = xa_be_x64_nhr_harden_selftest(),
     _WordAbiCheck = xa_word_abi_selftest(),
     AbiVec = xa_be_x64_rt_abi("rt_b_vec"),

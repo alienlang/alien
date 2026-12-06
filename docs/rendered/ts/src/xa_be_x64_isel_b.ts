@@ -3564,21 +3564,7 @@ export function xaBeX64LowerInstOpLf(ins: unknown, ipos: unknown, airFn: unknown
   } else if (al_equal(opstr, "l.fcmp")) {
     return xaBeX64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "l.fence")) {
-    const ord = (() => {
-      const h = xaAirVGetAttr(xaAirInstAttrs(ins), "ord");
-      if ((h === null)) {
-        return "sc";
-      } else {
-        return al_str(tail(h));
-      }
-    })();
-    if ((al_equal(ord, "sc") || al_equal(ord, "acqrel"))) {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit([4n, 11n, 0n], __th_1);
-      return xaBeX64Emit([73n, 5n, xaBeX64FrTmp2(fr), 11n], __th_2);
-    } else {
-      return st;
-    }
+    return xaBeX64EmitFence(ins, args, fr, st);
   } else {
     throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));
   }
@@ -3918,7 +3904,7 @@ export function xaBeX64LowerInstOpLt(ins: unknown, ipos: unknown, airFn: unknown
 
 /** `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap. */
 export function xaBeX64LowerInstOpLs(ins: unknown, ipos: unknown, airFn: unknown, ctx: unknown, st: unknown, opstr: unknown, c0: unknown, c2: unknown, args: unknown, dsts: unknown, dataMap: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, hasD0: unknown, d0: unknown, d0Ty: unknown, d0Xloc: unknown): unknown {
-  if (al_equal(opstr, "l.store")) {
+  if ((al_equal(opstr, "l.store") || al_equal(opstr, "l.store.vol"))) {
     return xaBeX64EmitStore(args, null, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "l.sub")) {
     return xaBeX64EmitAluGpr(

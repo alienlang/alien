@@ -717,8 +717,8 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
         )
 
 # Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
-# Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183;
-# rejects Win64 page probe 182); label-bearing ops route to `xav-amir-check-inst-labels`, others straight to `xav-check-inst-bounds`.
+# Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
+# I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
 def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": MIR instruction is not a list")
@@ -727,12 +727,14 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 183) or
+            (op > 186) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
-            al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..183: " + str(op))
+            al_num_eq(op, 182) or
+            al_num_eq(op, 184) or
+            al_num_eq(op, 185)):
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..186: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -909,6 +911,14 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": rotate immediate out of 0..63 in op 183")
+            elif al_equal(__xar_case_k, 186):
+                if (al_num_eq(alen, 2) and
+                    al_truthy(fixnump(xav_i1(ins))) and
+                    (xav_i1(ins) >= 0) and
+                    (xav_i1(ins) <= 2)):
+                    return None
+                else:
+                    return (fn_name + "@" + str(idx) + ": fence kind out of 0..2 in op 186")
             else:
                 return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
 
@@ -1067,7 +1077,7 @@ def xav_amir_rw_masks(ins):
         return (xav_bitm(xav_i3(ins)), xav_bitm(xav_i2(ins)), 0, 0)
     elif al_equal(__xar_case_k, 148):
         return ((xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)), 0, 0)
-    elif al_equal(__xar_case_k, 150):
+    elif al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 186):
         return (0, 0, 0, 0)
     else:
         return xav_inst_rw_masks(ins)

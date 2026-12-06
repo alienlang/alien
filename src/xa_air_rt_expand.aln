@@ -756,6 +756,8 @@
                  (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
                  (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
             (cons 'i64 (list 'xa-s-load-w w 0 mode (car sl) (nth 1 sl) idx))))
+         ((and (or (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)) (xa-air-rt-s-form-p x 3))
+          (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)))
          ((and (eq op 'sizeof) (xa-air-rt-s-form-p x 2))
           (cons 'i64 (nth 0 (xa-air-rt-s-lookup-struct (nth 1 x) env))))
          ((and (eq op 'offsetof) (xa-air-rt-s-form-p x 3))
@@ -944,6 +946,18 @@
             nil
             brk))))
 
+;; Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer.
+(def xa-air-rt-s-mmio-form (x env fs write-p)
+  (let* ((op (car x))
+         (w (if (or (eq op 'mmio-load-u32) (eq op 'mmio-put-u32!)) 4 8))
+         (sl (if write-p (xa-air-rt-s-mut-slice (nth 1 x) env)
+               (xa-air-rt-s-slice (nth 1 x) env)))
+         (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+         (args (list w (car sl) (nth 1 sl) (nth 3 sl) idx)))
+    (if write-p
+      (cons 'xa-s-mmio-put (append args (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs))))
+      (cons 'xa-s-mmio-load args))))
+
 ;; Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 ;; of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
 (def xa-air-rt-s-stmt (x env fs brk)
@@ -974,6 +988,12 @@
                 (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
            (list (list 'xa-s-put-w w 0 mode (car sl) (nth 1 sl) idx val)
                  (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs) nil brk)))
+        ((and (or (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)) (fx= n 4))
+         (list (xa-air-rt-s-mmio-form x env fs t) fs nil brk))
+        ((and (fx= n 1) (xa-air-rt-in-list-p op '(fence-acq fence-rel fence-seq)))
+         (list (list 'fence (cond ((eq op 'fence-acq) 'io-acq)
+                                  ((eq op 'fence-rel) 'io-rel)
+                                  (t 'io-seq))) fs nil brk))
         ((and (eq op 'field-put!) (fx= n 6))
          (let* ((fld (xa-air-rt-s-lookup-field (nth 1 x) (nth 2 x) env))
                 (off (nth 0 fld))
@@ -1132,55 +1152,89 @@
               (cons (nth 1 sl) (cons (nth 3 sl) acc)))))
          (t (error "Alien-S: internal invalid call-leaf parameter kind")))))))
 
-;; Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`.
+;; Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 (def xa-air-rt-s-expand-call-leaf (callee args env fs)
   (let* ((cnm (xa-air-rt-s-name callee))
          (ftbl (xa-sb-get-val "xa-s-fns" env))
          (e (if (null ftbl) nil (xa-sb-get cnm ftbl))))
     (if (null e)
       (error (cat "Alien-S: unknown call-leaf callee " cnm))
-      (cons 'xa-s-call-leaf (cons cnm (xa-air-rt-s-call-args args (cdr e) env fs (map) nil))))))
+      (let* ((syncs (xa-sb-get-val "xa-s-syncs" env))
+             (op (if (eq (xa-sb-get-val cnm syncs) 'sync) 'xa-s-call-leaf-sync 'xa-s-call-leaf)))
+        (cons op (cons cnm (xa-air-rt-s-call-args args (cdr e) env fs (map) nil)))))))
 
-;; Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`.
-(def xa-air-rt-s-collect-calls (stk acc)
+;; Identifies the Typed Alien-S operations that introduce hardware I/O synchronization.
+(def xa-air-rt-s-io-op-p (op)
+  (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq)
+      (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)
+      (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)))
+
+;; Pushes let initializers, not bindings themselves: a variable name is not an operator.
+(def xa-air-rt-s-push-inits (bindings stk)
+  (if (not (pairp bindings))
+    stk
+    (let ((b (car bindings)))
+      (xa-air-rt-s-push-inits (cdr bindings)
+        (if (and (pairp b) (xa-air-proper-list-p b) (fx= (xa-list-len b) 3))
+          (cons (nth 2 b) stk) stk)))))
+
+;; Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes.
+(def xa-air-rt-s-collect-deps (stk callees sync)
+  (if (null stk)
+    (cons callees sync)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (if (not (and (pairp x) (xa-air-proper-list-p x)))
+        (xa-air-rt-s-collect-deps rest callees sync)
+        (let ((op (car x)) (args (cdr x)))
+          (cond
+            ((and (or (eq op 'let) (eq op 'let*)) (pairp args))
+             (xa-air-rt-s-collect-deps (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees sync))
+            ((and (eq op 'call-leaf) (pairp args) (symbolp (car args)))
+             (let* ((nm (symbol-to-string (car args)))
+                    (cs (if (xa-air-rt-in-list-p nm callees) callees (cons nm callees))))
+               (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) cs sync)))
+            (t
+             (let* ((tail (xa-append-fast args rest))
+                    (todo (if (pairp op) (cons op tail) tail)))
+               (xa-air-rt-s-collect-deps todo callees (or sync (xa-air-rt-s-io-op-p op)))))))))))
+
+;; Queries already-completed callees in dependency order to propagate synchronization transitively.
+(def xa-air-rt-s-sync-callee-p (callees state)
   (cond
-    ((null stk) acc)
-    ((not (pairp (car stk))) (xa-air-rt-s-collect-calls (cdr stk) acc))
-    ((and (xa-air-proper-list-p (car stk)) (fx>= (xa-list-len (car stk)) 2)
-          (eq (car (car stk)) 'call-leaf) (symbolp (nth 1 (car stk))))
-     (let* ((cnm (symbol-to-string (nth 1 (car stk))))
-            (acc1 (if (xa-air-rt-in-list-p cnm acc) acc (cons cnm acc))))
-       (xa-air-rt-s-collect-calls (xa-append-fast (cdr (cdr (car stk))) (cdr stk)) acc1)))
-    (t (xa-air-rt-s-collect-calls (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))))
+    ((null callees) nil)
+    ((eq (xa-sb-get-val (car callees) state) 'sync) t)
+    (t (xa-air-rt-s-sync-callee-p (cdr callees) state))))
 
-;; Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS.
+;; Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
 (def xa-air-rt-s-dag-dfs (stk edges state)
   (if (null stk)
     state
     (let* ((top (car stk))
            (kind (car top))
-           (nm (cdr top)))
+           (nm (cdr top))
+           (mark (xa-sb-get-val nm state)))
       (cond
         ((eq kind 'done)
-         (xa-air-rt-s-dag-dfs (cdr stk) edges (xa-sb-put nm 'black state)))
-        ((eq (xa-sb-get-val nm state) 'gray)
+         (let* ((dep (xa-sb-get-val nm edges))
+                (sync (and (pairp dep) (or (cdr dep) (xa-air-rt-s-sync-callee-p (car dep) state)))))
+           (xa-air-rt-s-dag-dfs (cdr stk) edges (xa-sb-put nm (if sync 'sync 'nosync) state))))
+        ((eq mark 'gray)
          (error (cat "Alien-S: recursive call-leaf cycle involving " nm)))
-        ((eq (xa-sb-get-val nm state) 'black)
-         (xa-air-rt-s-dag-dfs (cdr stk) edges state))
+        ((not (null mark)) (xa-air-rt-s-dag-dfs (cdr stk) edges state))
         (t
-         (let ((callees (xa-sb-get-val nm edges)))
+         (let ((dep (xa-sb-get-val nm edges)))
            (xa-air-rt-s-dag-dfs
-             (xa-air-rt-s-push-visits callees (cons (cons 'done nm) (cdr stk)))
+             (xa-air-rt-s-push-visits (if (pairp dep) (car dep) nil) (cons (cons 'done nm) (cdr stk)))
              edges (xa-sb-put nm 'gray state))))))))
 
 ;; Pushes `(visit . callee)` entries onto the DFS worklist.
 (def xa-air-rt-s-push-visits (cs stk)
   (if (null cs) stk (xa-air-rt-s-push-visits (cdr cs) (cons (cons 'visit (car cs)) stk))))
 
-;; Checks every leaf in `names` for acyclicity in `edges`.
+;; Checks every leaf and returns the finalized name-to-sync-mark map.
 (def xa-air-rt-s-check-dag (names edges state)
   (if (null names)
-    t
+    state
     (xa-air-rt-s-check-dag (cdr names) edges
       (xa-air-rt-s-dag-dfs (list (cons 'visit (car names))) edges state))))
 
@@ -1200,13 +1254,13 @@
                 (dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def " nm))))
                 (kinds (xa-air-rt-s-param-kinds (nth 2 f) nil 0))
                 (src (cdr (cdr (cdr (cdr (cdr f))))))
-                (cs (xa-air-rt-s-collect-calls src nil)))
+                (dep (xa-air-rt-s-collect-deps src nil nil)))
            (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm kinds ftbl)
-             (xa-sb-put nm cs edges) (cons f defs) (cons nm names))))
+             (xa-sb-put nm dep edges) (cons f defs) (cons nm names))))
         (t (error "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module"))))))
 
 ;; Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
-(def xa-air-rt-s-expand-in (form stbl ftbl)
+(def xa-air-rt-s-expand-in (form stbl ftbl syncs)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (eq (car form) 'def) (xa-air-proper-list-p (nth 2 form))
                 (eq (nth 3 form) '->) (eq (nth 4 form) 'i64)))
@@ -1216,7 +1270,7 @@
            (src (cdr (cdr (cdr (cdr (cdr form))))))
            (env0 (xa-sb-put "xa-s-rel" (xa-air-rt-s-relevant src (xa-air-rt-s-slice-syms (nth 2 form) nil)) (nth 0 p)))
            (env1 (if (null stbl) env0 (xa-sb-put "xa-s-structs" stbl env0)))
-           (env (if (null ftbl) env1 (xa-sb-put "xa-s-fns" ftbl env1)))
+           (env (if (null ftbl) env1 (xa-sb-put "xa-s-syncs" syncs (xa-sb-put "xa-s-fns" ftbl env1))))
            (body (nth 0 (xa-air-rt-s-stmts src env nil 'none nil nil)))
            (ptrs (nth 2 p))
            (stmts (if (null ptrs) body (list (cons 'let (cons ptrs body))))))
@@ -1226,13 +1280,14 @@
 
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
 (def xa-air-rt-s-expand (form)
-  (xa-air-rt-s-expand-in form nil nil))
+  (xa-air-rt-s-expand-in form nil nil nil))
 
 ;; Expands all def forms in a scanned module into routine ASTs in declaration order.
-(def xa-air-rt-s-expand-defs (defs stbl ftbl acc)
+(def xa-air-rt-s-expand-defs (defs stbl ftbl syncs acc)
   (if (null defs)
     (reverse acc)
-    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl) acc))))
+    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs
+      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs) acc))))
 
 ;; Expands a typed Alien-S module containing `(struct-layout ...)` and `(def ...)` leaves into noguard routines.
 (def xa-air-rt-s-expand-mod (forms)
@@ -1242,5 +1297,5 @@
          (edges (nth 2 sc))
          (defs (nth 3 sc))
          (names (nth 4 sc))
-         (dag-ok (xa-air-rt-s-check-dag names edges (map))))
-    (xa-air-rt-s-expand-defs defs stbl ftbl nil)))
+         (syncs (xa-air-rt-s-check-dag names edges (map))))
+    (xa-air-rt-s-expand-defs defs stbl ftbl syncs nil)))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 120 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2571,6 +2571,39 @@ function xaBeA64PeepFinalReloadsLoop(xs, safeSlotMin, acc) {
   }
 }
 
+/** Check whether one block contains any volatile memory op (`l.load.vol` or `l.store.vol`). */
+// local
+function xaBeA64BlkHasVolP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const op = xaAirInstOp(xaAirVInstAt(insts, i));
+    return (
+      al_eq(op, sym("l.load.vol")) ||
+      (al_equal(op, "l.load.vol") || (al_eq(op, sym("l.store.vol")) || al_equal(op, "l.store.vol")))
+    );
+  })())) {
+    return true;
+  } else {
+    return xaBeA64BlkHasVolP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Check whether any block in `blks` contains a volatile load or store, so post-peephole LDP/STP pairing stays frame-only. */
+// local
+function xaBeA64FnHasVolP(blks, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+    if (al_truthy(xaBeA64BlkHasVolP(insts, 0n, xaAirVNinsts(insts)))) {
+      return true;
+    } else {
+      return xaBeA64FnHasVolP(blks, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
 /**
  * MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
  * their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
@@ -2683,7 +2716,8 @@ function xaBeA64CompileFnWithTgtSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
     const swRes = xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em));
     const irScm = xaBeA64PeepSinkColdMov(head(swRes));
     const irThr = xaBeA64PeepThreadJmpsLate(irScm);
-    const irPair = xaBeA64PeepPairLdst(irThr, null);
+    const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
+    const irPair = xaBeA64PeepPairLdstEx(irThr, null, hasVol);
     const irList = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null);
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);

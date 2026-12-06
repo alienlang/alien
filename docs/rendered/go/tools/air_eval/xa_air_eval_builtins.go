@@ -3638,7 +3638,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		return xaireExecLWord(inst, st)
 	case alSym("l.hp.get"), alSym("l.hp.set"), alSym("l.hl.get"), alSym("l.hl.set"), alSym("l.fp.get"), alSym("l.sym.addr"), alSym("l.alloca"), alSym("l.icache.flush"), alSym("l.fence"), alSym("l.spin-hint"), alSym("l.sys"):
 		return xaireExecLRt(inst, st)
-	case alSym("l.alloc"), alSym("l.alloc.fill"), alSym("l.tag"), alSym("l.addr"), alSym("l.load"), alSym("l.load.imm"), alSym("l.load.vol"), alSym("l.store"), alSym("l.loadx"), alSym("l.storex"), alSym("l.store.wb"), alSym("l.memcpy"), alSym("l.memset"), alSym("l.tc.load"), alSym("l.tc.store"), alSym("l.load.acq"), alSym("l.load.sc"), alSym("l.store.rel"), alSym("l.store.sc"), alSym("l.cas"), alSym("l.xchg"), alSym("l.xadd"):
+	case alSym("l.alloc"), alSym("l.alloc.fill"), alSym("l.tag"), alSym("l.addr"), alSym("l.load"), alSym("l.load.imm"), alSym("l.load.vol"), alSym("l.store"), alSym("l.store.vol"), alSym("l.loadx"), alSym("l.storex"), alSym("l.store.wb"), alSym("l.memcpy"), alSym("l.memset"), alSym("l.tc.load"), alSym("l.tc.store"), alSym("l.load.acq"), alSym("l.load.sc"), alSym("l.store.rel"), alSym("l.store.sc"), alSym("l.cas"), alSym("l.xchg"), alSym("l.xadd"):
 		return xaireEvalLMem(inst, st)
 	case alSym("v.load"), alSym("v.store"), alSym("v.add"), alSym("v.mul"), alSym("v.fma"), alSym("v.broadcast"), alSym("v.cmpeq"), alSym("v.cmpgt"), alSym("v.movemask"), alSym("v.reduce"), alSym("v.or"), alSym("v.widen"), alSym("v.extract"), alSym("v.zeroupper"):
 		return xaireEvalSimd(inst, st)

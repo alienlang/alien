@@ -1073,7 +1073,8 @@ def xa_be_x64_peep_feeds_fx_guard_p(d: int, xs, fuel: int):
             al_num_eq(op, 8) or
             al_num_eq(op, 9) or
             al_num_eq(op, 21) or
-            al_num_eq(op, 75)):
+            al_num_eq(op, 75) or
+            al_num_eq(op, 186)):
             return None
         elif al_truthy(xa_be_x64_peep_overwrites_gpr_p(ins, d)):
             return None

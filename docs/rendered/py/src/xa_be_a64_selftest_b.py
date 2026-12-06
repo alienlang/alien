@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 42 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1691,6 +1691,7 @@ def xa_be_a64_selftest_encoder_bit_pattern_spot():
     )
     _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest()
     _rotate_check = xa_be_a64_rotate_selftest()
+    _mmio_check = xa_be_a64_mmio_selftest()
     _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest()
     _r11_peep_check = (
         True
@@ -3656,4 +3657,91 @@ def xa_be_a64_rotate_selftest():
         return True
     else:
         raise RuntimeError("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression")
+
+# Count non-x29/non-x28 64-bit loads (`ldr-x`/`ldur-x`) or stores (`str-x`/`stur-x`) in an AArch64 IR list.
+# local
+def xa_be_a64_st_nonfp_mem_cnt(ir, store_p, n):
+    if (ir is None):
+        return n
+    else:
+        ins = head(ir)
+        op = head(ins)
+        rn = (nth(2, ins) if (pairp(tail(ins)) and pairp(tail(tail(ins)))) else -1)
+        hit = (
+            (al_bool((not al_equal(rn, 29))) and al_bool((not al_equal(rn, 28))))
+            if al_truthy((
+                (al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x")))
+                if al_truthy(store_p)
+                else (al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldur-x")))
+            ))
+            else None
+        )
+        return xa_be_a64_st_nonfp_mem_cnt(tail(ir), store_p, (al_wrap((n + 1)) if al_truthy(hit) else n))
+
+# Verify AArch64 lowering, non-pairing volatile guard, and barrier encodings for MMIO ops and hardware I/O fences.
+def xa_be_a64_mmio_selftest():
+    pr = xa_air_parse_str(xa_be_x64_mmio_selftest_src())
+    full = (
+        xa_be_a64_compile_mod_opts(tail(pr), {}, xa_cmod_new(), None, True)
+        if al_truthy(head(pr))
+        else xa_air_err("mmio parse")
+    )
+    fast = (
+        xa_be_a64_compile_mod_opts(tail(pr), {}, xa_cmod_new(), True, True)
+        if al_truthy(head(pr))
+        else xa_air_err("mmio parse")
+    )
+    fi = (None if al_truthy(xa_air_err_p(full)) else nth(0, tail(full)))
+    ai = (None if al_truthy(xa_air_err_p(fast)) else nth(0, tail(fast)))
+    rw32 = (None if (fi is None) else nth(0, fi))
+    rw64 = (None if (fi is None) else nth(1, fi))
+    pair64 = (None if (fi is None) else nth(2, fi))
+    leg = (None if (fi is None) else nth(3, fi))
+    rw32_f = (None if (ai is None) else nth(0, ai))
+    rw64_f = (None if (ai is None) else nth(1, ai))
+    if ((not al_truthy(xa_air_err_p(full))) and
+        (not al_truthy(xa_air_err_p(fast))) and
+        (al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("str-w"))) or
+            al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("stur-w")))) and
+        (al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("ldr-w"))) or
+            al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("ldur-w")))) and
+        al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("dmb-osh"))) and
+        al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("dmb-oshld"))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("dmb-ish")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("dmb-ishld")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw32, sym("dsb-sy")))) and
+        al_truthy(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-osh"))) and
+        al_truthy(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-oshld"))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-ish")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-ishld")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw32_f, sym("dsb-sy")))) and
+        al_truthy(xa_be_a64_ir_has_op_p(rw64, sym("dsb-sy"))) and
+        al_truthy(xa_be_a64_ir_has_op_p(rw64_f, sym("dsb-sy"))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw64, sym("dmb-osh")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw64, sym("dmb-oshld")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw64, sym("dmb-ish")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw64, sym("dmb-ishld")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(rw64, sym("stp-off")))) and
+        al_num_eq(xa_be_a64_st_nonfp_mem_cnt(rw64, True, 0), 2) and
+        al_num_eq(xa_be_a64_st_nonfp_mem_cnt(rw64, None, 0), 2) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(pair64, sym("ldp-off")))) and
+        al_num_eq(xa_be_a64_st_nonfp_mem_cnt(pair64, None, 0), 2) and
+        al_truthy(xa_be_a64_ir_has_op_p(leg, sym("dmb-ish"))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(leg, sym("dmb-osh")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(leg, sym("dmb-oshld")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(leg, sym("dmb-ishld")))) and
+        (not al_truthy(xa_be_a64_ir_has_op_p(leg, sym("dsb-sy")))) and
+        al_truthy(xa_be_a64_rcs_known_op_p(sym("dmb-oshld"))) and
+        al_truthy(xa_be_a64_rcs_known_op_p(sym("dmb-osh"))) and
+        (xa_be_a64_chk_one_inst([sym("dmb-oshld")], 0, None) is None) and
+        (xa_be_a64_chk_one_inst([sym("dmb-osh")], 0, None) is None) and
+        (xa_be_a64_chk_one_inst([sym("dsb-sy")], 0, None) is None) and
+        al_num_eq(xa_be_a64_inst_word([sym("dmb-oshld")], 0, None), 3573756351) and
+        al_num_eq(xa_be_a64_inst_word([sym("dmb-osh")], 0, None), 3573756863) and
+        al_num_eq(xa_be_a64_inst_word([sym("dmb-ishld")], 0, None), 3573758399) and
+        al_num_eq(xa_be_a64_inst_word([sym("dmb-ish")], 0, None), 3573758911) and
+        al_num_eq(xa_be_a64_inst_word([sym("dsb-sy")], 0, None), 3573759903)):
+        return True
+    else:
+        raise RuntimeError("a64 selftest: MMIO volatile load/store and hardware I/O fence regression")
 
