@@ -2722,6 +2722,34 @@
     (assert-eq "binary probability nearest f32" 1036831949 (bytes-u32-at reply 40))
     (assert-eq "binary probability rounds to a subnormal" 1 (bytes-u32-at reply 44))))
 
+;; Captures the HSTU executor's first upload, stopping before sparse uploads or plan execution.
+(def- hstu-dense-upload ((mdl sq/ServeModel) (req rs/PredictRequest)) -> str
+  (let ((link (sq/make-rtlink
+                (lambda ((cmd str) (tmo i64)) -> (pair sym any) (error "unexpected HSTU RPC"))
+                (lambda ((dtype str) (numel i64) (raw str)) -> (pair sym any)
+                  (assert-eq "HSTU dense dtype" "f32" dtype)
+                  (assert-eq "HSTU dense lane count" 4 numel)
+                  (cons 'err raw))
+                (lambda ((h i64)) -> (pair sym any) (error "unexpected HSTU download"))
+                "cpu")))
+    (assert-err "capture HSTU dense upload" (sq/eval-batch-with! link mdl (list req) 1))))
+
+;; Verifies JSON and binary requests upload the same RNE bits, including ties in both directions.
+(def- test-hstu-dense-rounding! () -> bool
+  (let* ((schema (rs/make-serveschema 'hstu 4 (list "hist" "cand") (list 32 32) 16 1 8))
+         (mdl (sq/make-servemodel 1 "" 'hstu nil schema 'fused 0 0 nil nil nil 0 nil nil (map)))
+         (json (assert-ok "parse HSTU JSON rounding fixture"
+                          (rs/parse-predict-request-schema
+                            "{\"dense\":[0.1,-0.1,16777217.0,16777219.0],\"sparse\":[[1],[2]]}" schema 1)))
+         (wire (rs/encode-predict-binary json 4 2))
+         (binary (assert-ok "decode HSTU binary rounding fixture" (rs/decode-predict-binary-schema wire schema 1)))
+         ;; ±0.1, 16777216 (tie down to even), 16777220 (tie up to even).
+         (expected (cat (bytes-u32 1036831949) (bytes-u32 3184315597) (bytes-u32 1266679808) (bytes-u32 1266679810)))
+         (json-raw (hstu-dense-upload mdl json))
+         (binary-raw (hstu-dense-upload mdl binary)))
+    (assert-eq "HSTU JSON vs binary dense upload bytes" (strx/bytes-to-hex binary-raw) (strx/bytes-to-hex json-raw))
+    (assert-eq "HSTU dense upload RNE bits" (strx/bytes-to-hex expected) (strx/bytes-to-hex json-raw))))
+
 ;; Runs all M11 RecSys Serving v2.5 verification gates and prints M11_SERVE_V2_ALL_PASSED.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (print "=== M11 RecSys Serving v2.5 Test Suite ===")
@@ -2729,6 +2757,7 @@
          (res (xa-try
                 (lambda ()
                   (test-wire-rounding!)
+                  (test-hstu-dense-rounding!)
                   (test-gate1-pure! tmpdir)
                   (test-gate1b-plans!)
                   (let* ((rt-bin (resolve-test-rt-bin! tmpdir))
