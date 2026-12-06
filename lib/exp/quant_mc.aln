@@ -1,0 +1,389 @@
+;;; Pure deterministic multi-core quasi-Monte Carlo option pricers on Sobol points.
+;;;
+;;; qmc-european (terminal sampling), qmc-asian (arithmetic-average fixed strike, Brownian-bridge path construction
+;;; over up to 21 monitoring dates) and qmc-basket (correlated terminal prices through a Cholesky factor, up to 21
+;;; assets) use the first N Sobol points, each coordinate moved to the centre of its 2^-m cell (m = ceil(log2 N), so
+;;; for N = 2^m the points are a centred digital net and never touch 0 or 1), mapped through norm-inv-cdf; the centred
+;;; net removes the tail truncation bias of skipping the origin. With antithetic = t every point also
+;;; prices its mirrored path (z -> -z) and contributes the pair average. Paths are split into a fixed number of index
+;;; slices that depends only on N; pmap-vec prices the slices in parallel, each worker jumping to its first point with
+;;; sobol-state-at, and the slice sums are added in slice order, so the result is bit-identical on 1 core, 8 cores,
+;;; -O1, -O2, any GC heap and both backends. Sizes are validated before any allocation and nothing raises.
+(module exp.quant_mc
+  (import result :as res)
+  (import exp.quant_math :as qm)
+  (import exp.sobol :as sb)
+  (import exp.quant_bs :as bs)
+  (export McResult mcresult-price mcresult-stderr mcresult-paths AverageKind qmc-max-paths qmc-slices qmc-european qmc-asian
+    qmc-basket Bridge bridge-n bridge-ints bridge-reals bridge-plan)
+
+  ;; Discounted mean payoff, its sample standard error (a conservative QMC indicator) and the Sobol points used.
+  (struct McResult (price f64) (stderr f64) (paths i64))
+
+  ;; Asian averaging of the monitored prices.
+  (type AverageKind (or 'arithmetic 'geometric))
+
+  ;; Largest accepted path count (2^25, also Alien's packed-vector cap).
+  (def qmc-max-paths () -> i64
+    33554432)
+
+  ;; Number of index slices for n paths: 64, or n when fewer (depends on n only, never on the core count).
+  (def qmc-slices ((n i64)) -> i64
+    (if (fx< n 64) (if (fx< n 1) 1 n) 64))
+
+  ;; First path of slice c when n paths are split into nc slices: floor(c n / nc) without overflow.
+  (def- slice-start ((c i64) (nc i64) (n i64)) -> i64
+    (fx+ (fx* (fx/ n nc) c) (fx/ (fx* (fxmod n nc) c) nc)))
+
+  ;; Builds the generic vector #(0 1 ... n-1) of slice ids.
+  (def- ids ((v (!vec i64)) (i i64) (n i64)) -> (vec i64)
+    (if (fx>= i n) v (ids (put v i i) (fx+ i 1) n)))
+
+  ;; Adds the slice partial sums (sum . sum of squares) strictly in slice order.
+  (def- fold-slices ((parts (vec (pair f64 f64))) (i i64) (s f64) (s2 f64)) -> (pair f64 f64)
+    (if (fx>= i (len parts)) (cons s s2)
+      (let ((p (at parts i))) (fold-slices parts (fx+ i 1) (f64+ s (car p)) (f64+ s2 (cdr p))))))
+
+  ;; Turns the payoff sums of n paths into a discounted price and standard error, rejecting non-finite figures.
+  (def- finish ((sums (pair f64 f64)) (n i64) (disc f64)) -> (res/Result McResult str)
+    (let* ((nf (f64 n))
+           (mean (f64/ (car sums) nf))
+           (var (if (fx> n 1) (qm/max-f 0.0 (f64/ (f64- (cdr sums) (f64* (car sums) mean)) (f64 (fx- n 1)))) 0.0))
+           (price (f64* disc mean))
+           (se (f64* disc (f64sqrt (f64/ var nf)))))
+      (if (and (qm/finite? price) (qm/finite? se)) (res/Ok (make-mcresult price se n))
+        (res/Err "qmc: non-finite payoff average"))))
+
+  ;; Prices the slices of a small run one after another, adding each in slice order (same sums as the parallel path).
+  (def- seq-slices ((n i64) (nc i64) (c i64) (work (fn (i64 i64) (pair f64 f64))) (s f64) (s2 f64)) -> (pair f64 f64)
+    (if (fx>= c nc) (cons s s2)
+      (let ((p (work (slice-start c nc n) (slice-start (fx+ c 1) nc n))))
+        (seq-slices n nc (fx+ c 1) work (f64+ s (car p)) (f64+ s2 (cdr p))))))
+
+  ;; Prices every slice (worker c owns paths [start_c, start_{c+1})) and folds them in slice order: pmap-vec from 4,096
+  ;; paths up, a sequential loop below (pool start-up would dominate); both give bit-identical sums.
+  (def- run-slices ((n i64) (work (fn (i64 i64) (pair f64 f64)))) -> (pair f64 f64)
+    (let ((nc (qmc-slices n)))
+      (if (fx< n 4096) (seq-slices n nc 0 work 0.0 0.0)
+        (fold-slices (pmap-vec (lambda ((c i64)) -> (pair f64 f64) (work (slice-start c nc n) (slice-start (fx+ c 1) nc n)))
+                       (ids (vec-make nc 0) 0 nc))
+                     0 0.0 0.0))))
+
+  ;; Shared contract and size validation; "" when usable.
+  (def- mc-error ((s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (paths i64)) -> str
+    (let ((e (bs/bs-input-error s k tau r q sigma)))
+      (cond ((fx> (len e) 0) e)
+            ((not (and (fx>= paths 1) (fx<= paths 33554432))) "qmc: paths must be in [1, 33554432]")
+            (t ""))))
+
+  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; European: one Sobol dimension (van der Corput), exact terminal sampling
+  ;; ---------------------------------------------------------------------------------------------------------------
+
+  ;; Integer offset of half a 2^-m cell for N points, m = ceil(log2 N) (2^31 for N = 1).
+  (def- half-cell ((n i64) (m i64) (p i64)) -> i64
+    (if (fx>= p n) (fxshl 1 (fx- 31 m)) (half-cell n (fx+ m 1) (fx* 2 p))))
+
+  ;; Maps a Sobol integer coordinate to the centre of its cell: (x + half) / 2^32, never 0 or 1.
+  (def- centred ((x i64) (half i64)) -> f64
+    (f64* (f64 (fx+ x half)) 2.3283064365386963e-10))
+
+  ;; Payoff of one terminal draw.
+  (def- pay ((call bool) (x f64) (k f64)) -> f64
+    (if call (qm/max-f (f64- x k) 0.0) (qm/max-f (f64- k x) 0.0)))
+
+  ;; Sums European payoffs for Sobol indices idx..end-1 starting from the integer state x of index idx.
+  (def- euro-loop ((dirs i64-vec) (call bool) (anti bool) (s f64) (k f64) (m f64) (v f64) (half i64) (x i64) (idx i64) (end i64)
+                   (sum f64) (sq f64)) -> (pair f64 f64)
+    (if (fx>= idx end) (cons sum sq)
+      (let* ((z (sb/norm-inv-cdf (centred x half)))
+             (p1 (pay call (f64* s (qm/exp (f64+ m (f64* v z)))) k))
+             (val (if anti (f64* 0.5 (f64+ p1 (pay call (f64* s (qm/exp (f64- m (f64* v z)))) k))) p1))
+             (nx (fxxor x (at dirs (sb/sobol-gray-bit idx)))))
+        (euro-loop dirs call anti s k m v half nx (fx+ idx 1) end (f64+ sum val) (f64+ sq (f64* val val))))))
+
+  ;; European price by Sobol QMC with exact lognormal terminal sampling (T = 0 gives the intrinsic value).
+  (def qmc-european ((kind bs/OptionKind) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (paths i64) (antithetic bool)) -> (res/Result McResult str)
+    (let ((e (mc-error s k tau r q sigma paths)))
+      (if (fx> (len e) 0) (res/Err e)
+        (match (sb/sobol-directions 1)
+          ((res/Ok dirs)
+           (let* ((call (eq kind 'call))
+                  (m (f64* (f64- (f64- r q) (f64* 0.5 (f64* sigma sigma))) tau))
+                  (v (f64* sigma (f64sqrt tau)))
+                  (half (half-cell paths 0 1))
+                  (sums (run-slices paths
+                          (lambda ((a i64) (b i64)) -> (pair f64 f64)
+                            (euro-loop dirs call antithetic s k m v half
+                              (at (sb/sobol-state-at dirs 1 a (i64-vec-make 1 0)) 0) a b 0.0 0.0)))))
+             (finish sums paths (qm/exp (f64- 0.0 (f64* r tau))))))
+          ((res/Err m) (res/Err m))))))
+
+  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; Brownian bridge (equally spaced dates t_j = j T / n)
+  ;; ---------------------------------------------------------------------------------------------------------------
+
+  ;; Bridge construction tables: ints = [bridge, left, right] index triples, reals = [left w, right w, std dev].
+  (struct Bridge (n i64) (ints i64-vec) (reals f64-vec))
+
+  ;; Finds the first unconstructed point at or after j (the map has a constructed point at n - 1).
+  (def- next-free ((mp i64-vec) (j i64)) -> i64
+    (if (fx= (at mp j) 0) j (next-free mp (fx+ j 1))))
+
+  ;; Finds the first constructed point at or after k.
+  (def- next-built ((mp i64-vec) (k i64)) -> i64
+    (if (fx= (at mp k) 0) (next-built mp (fx+ k 1)) k))
+
+  ;; Fills bridge step i (QuantLib's BrownianBridge order): point l = j + (k - 1 - j) / 2 between the built
+  ;; neighbours j - 1 and k, with conditional mean weights and standard deviation on unit-spaced times (the n <= 21
+  ;; entry construction map is updated functionally).
+  (def- plan-loop ((mp i64-vec) (ints !i64-vec) (reals !f64-vec) (i i64) (j0 i64) (n i64)) -> Bridge
+    (if (fx>= i n) (make-bridge n ints reals)
+      (let* ((j (next-free mp j0))
+             (k (next-built mp j))
+             (l (fx+ j (fxshr (fx- (fx- k 1) j) 1)))
+             (tl (f64 (fx+ l 1))) (tk (f64 (fx+ k 1))) (tj (f64 j))
+             (lw (f64/ (f64- tk tl) (f64- tk tj)))
+             (rw (f64/ (f64- tl tj) (f64- tk tj)))
+             (sd (f64sqrt (f64/ (f64* (f64- tl tj) (f64- tk tl)) (f64- tk tj))))
+             (nj (if (fx>= (fx+ k 1) n) 0 (fx+ k 1))))
+        (plan-loop (put mp l i)
+          (put (put (put ints (fx* 3 i) l) (fx+ (fx* 3 i) 1) j) (fx+ (fx* 3 i) 2) k)
+          (put (put (put reals (fx* 3 i) lw) (fx+ (fx* 3 i) 1) rw) (fx+ (fx* 3 i) 2) sd)
+          (fx+ i 1) nj n))))
+
+  ;; Brownian-bridge plan for n equally spaced dates on a unit time grid (scale the draws by sqrt(dt)); step 0 sets
+  ;; the terminal point with standard deviation sqrt(n). Requires 1 <= n <= 21.
+  (def bridge-plan ((n i64)) -> (res/Result Bridge str)
+    (if (not (and (fx>= n 1) (fx<= n 21))) (res/Err "bridge-plan: steps must be in [1, 21]")
+      (let* ((mp (put (i64-vec-make n 0) (fx- n 1) 1))
+             ((ints !i64-vec) (put (i64-vec-make (fx* 3 n) 0) 0 (fx- n 1)))
+             ((reals !f64-vec) (put (f64-vec-make (fx* 3 n) 0.0) 2 (f64sqrt (f64 n)))))
+        (res/Ok (plan-loop mp ints reals 1 0 n)))))
+
+  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; Asian: n-dimensional Sobol points, bridge construction, arithmetic average of the n monitored prices
+  ;; ---------------------------------------------------------------------------------------------------------------
+
+  ;; Per-call constants: payoff side, antithetic flag, dates, spot, strike, drift per step, sigma sqrt(dt) and tables.
+  (struct AsianCtx (call bool) (anti bool) (geo bool) (n i64) (s f64) (k f64) (mdt f64) (vdt f64) (half i64) (dirs i64-vec) (plan Bridge))
+
+  ;; Phase A of one path: ws[j] = norm-inv-cdf(u_j) for the n coordinates of the current Sobol point.
+  (def- asian-normals ((st !i64-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (sum f64) (sq f64) (j i64)) -> (pair f64 f64)
+    (if (fx>= j (asianctx-n cx)) (asian-bridge st ws cx idx end sum sq 0)
+      (let ((z (sb/norm-inv-cdf (centred (at st j) (asianctx-half cx)))))
+        (asian-normals st (put ws j z) cx idx end sum sq (fx+ j 1)))))
+
+  ;; Phase B: bridge step i writes the unit-time Brownian value of point l into ws[n + l].
+  (def- asian-bridge ((st !i64-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (sum f64) (sq f64) (i i64)) -> (pair f64 f64)
+    (let ((n (asianctx-n cx)))
+      (if (fx>= i n)
+        (if (asianctx-geo cx) (asian-geo st ws cx idx end sum sq 0 0.0 0.0 0.0 0.0 0.0)
+          (asian-path st ws cx idx end sum sq 0 (asianctx-s cx) (asianctx-s cx) 0.0 0.0 0.0))
+        (let* ((pl (asianctx-plan cx)) (ints (bridge-ints pl)) (reals (bridge-reals pl))
+               (l (at ints (fx* 3 i))) (j (at ints (fx+ (fx* 3 i) 1))) (k (at ints (fx+ (fx* 3 i) 2)))
+               (zi (f64* (at reals (fx+ (fx* 3 i) 2)) (at ws i)))
+               (w (cond ((fx= i 0) zi)
+                        ((fx= j 0) (f64+ (f64* (at reals (fx+ (fx* 3 i) 1)) (at ws (fx+ n k))) zi))
+                        (t (f64+ (f64+ (f64* (at reals (fx* 3 i)) (at ws (fx+ n (fx- j 1))))
+                                       (f64* (at reals (fx+ (fx* 3 i) 1)) (at ws (fx+ n k)))) zi)))))
+          (asian-bridge st (put ws (fx+ n l) w) cx idx end sum sq (fx+ i 1))))))
+
+  ;; Phase C: walks the n dates multiplying x (and the mirrored y) by exp(mdt +/- vdt dW), sums the prices, then
+  ;; books the payoff and advances the Sobol state to the next point.
+  (def- asian-path ((st !i64-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (sum f64) (sq f64) (j i64)
+                    (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> (pair f64 f64)
+    (let ((n (asianctx-n cx)))
+      (if (fx< j n)
+        (let* ((w (at ws (fx+ n j)))
+               (dw (f64* (asianctx-vdt cx) (f64- w wprev)))
+               (nx (f64* x (qm/exp (f64+ (asianctx-mdt cx) dw))))
+               (ny (if (asianctx-anti cx) (f64* y (qm/exp (f64- (asianctx-mdt cx) dw))) y)))
+          (asian-path st ws cx idx end sum sq (fx+ j 1) nx ny (f64+ ax nx) (f64+ ay ny) w))
+        (let* ((nf (f64 n)) (k (asianctx-k cx))
+               (p1 (pay (asianctx-call cx) (f64/ ax nf) k))
+               (val (if (asianctx-anti cx) (f64* 0.5 (f64+ p1 (pay (asianctx-call cx) (f64/ ay nf) k))) p1))
+               (nidx (fx+ idx 1)))
+          (if (fx>= nidx end) (cons (f64+ sum val) (f64+ sq (f64* val val)))
+            (asian-normals (sb/sobol-advance (asianctx-dirs cx) n idx st) ws cx nidx end (f64+ sum val) (f64+ sq (f64* val val)) 0))))))
+
+  ;; Phase C for geometric averaging: x and y are cumulative log returns and ax, ay their sums, so the average price
+  ;; is S exp(ax / n) and only the payoff needs an exponential.
+  (def- asian-geo ((st !i64-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (sum f64) (sq f64) (j i64)
+                   (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> (pair f64 f64)
+    (let ((n (asianctx-n cx)))
+      (if (fx< j n)
+        (let* ((w (at ws (fx+ n j)))
+               (dw (f64* (asianctx-vdt cx) (f64- w wprev)))
+               (nx (f64+ x (f64+ (asianctx-mdt cx) dw)))
+               (ny (f64+ y (f64- (asianctx-mdt cx) dw))))
+          (asian-geo st ws cx idx end sum sq (fx+ j 1) nx ny (f64+ ax nx) (f64+ ay ny) w))
+        (let* ((nf (f64 n)) (k (asianctx-k cx)) (s0 (asianctx-s cx))
+               (p1 (pay (asianctx-call cx) (f64* s0 (qm/exp (f64/ ax nf))) k))
+               (val (if (asianctx-anti cx) (f64* 0.5 (f64+ p1 (pay (asianctx-call cx) (f64* s0 (qm/exp (f64/ ay nf))) k))) p1))
+               (nidx (fx+ idx 1)))
+          (if (fx>= nidx end) (cons (f64+ sum val) (f64+ sq (f64* val val)))
+            (asian-normals (sb/sobol-advance (asianctx-dirs cx) n idx st) ws cx nidx end (f64+ sum val) (f64+ sq (f64* val val)) 0))))))
+
+  ;; Prices paths [a, b) of the Asian: jumps to Sobol index a and runs the three phases per path.
+  (def- asian-slice ((cx AsianCtx) (a i64) (b i64)) -> (pair f64 f64)
+    (let ((n (asianctx-n cx)))
+      (if (fx>= a b) (cons 0.0 0.0)
+        (asian-normals (sb/sobol-state-at (asianctx-dirs cx) n a (i64-vec-make n 0)) (f64-vec-make (fx* 2 n) 0.0)
+          cx a b 0.0 0.0 0))))
+
+  ;; Fixed-strike Asian price (arithmetic or geometric average) by Sobol QMC: `steps` equally spaced monitoring dates
+  ;; up to T (the average excludes S0), Brownian-bridge construction, optional antithetic mirror; steps in [1, 21].
+  (def qmc-asian ((kind bs/OptionKind) (avg AverageKind) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64) (paths i64)
+                  (antithetic bool)) -> (res/Result McResult str)
+    (let ((e (mc-error s k tau r q sigma paths)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (and (fx>= steps 1) (fx<= steps 21))) (res/Err "qmc-asian: steps must be in [1, 21]"))
+        (t (match (sb/sobol-directions steps)
+             ((res/Ok dirs)
+              (match (bridge-plan steps)
+                ((res/Ok plan)
+                 (let* ((dt (f64/ tau (f64 steps)))
+                        (cx (make-asianctx (eq kind 'call) antithetic (eq avg 'geometric) steps s k
+                              (f64* (f64- (f64- r q) (f64* 0.5 (f64* sigma sigma))) dt) (f64* sigma (f64sqrt dt))
+                              (half-cell paths 0 1) dirs plan)))
+                   (finish (run-slices paths (lambda ((a i64) (b i64)) -> (pair f64 f64) (asian-slice cx a b)))
+                     paths (qm/exp (f64- 0.0 (f64* r tau))))))
+                ((res/Err m) (res/Err m))))
+             ((res/Err m) (res/Err m)))))))
+
+  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; Basket: d-dimensional Sobol points, Cholesky-correlated terminal prices
+  ;; ---------------------------------------------------------------------------------------------------------------
+
+  ;; Per-call constants: lower Cholesky factor (row-major d x d), per-asset drifts m_i = (r - q_i - sigma_i^2/2) T,
+  ;; deviations v_i = sigma_i sqrt(T), spots and weights.
+  (struct BasketCtx (call bool) (anti bool) (d i64) (k f64) (chol f64-vec) (ms f64-vec) (vs f64-vec) (spots f64-vec)
+                    (weights f64-vec) (half i64) (dirs i64-vec))
+
+  ;; Phase A of one basket path: ws[j] = norm-inv-cdf(u_j) for the d coordinates of the current Sobol point.
+  (def- basket-path ((st !i64-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (sum f64) (sq f64) (j i64)) -> (pair f64 f64)
+    (let ((d (basketctx-d cx)))
+      (if (fx< j d)
+        (let ((z (sb/norm-inv-cdf (centred (at st j) (basketctx-half cx)))))
+          (basket-path st (put ws j z) cx idx end sum sq (fx+ j 1)))
+        (basket-corr st ws cx idx end sum sq 0 0 0.0))))
+
+  ;; Phase B: ws[d + i] = sum_{j <= i} L_ij z_j, accumulated in ascending j for each row i.
+  (def- basket-corr ((st !i64-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (sum f64) (sq f64) (i i64) (j i64) (acc f64)) -> (pair f64 f64)
+    (let ((d (basketctx-d cx)))
+      (cond
+        ((fx>= i d) (basket-assets st ws cx idx end sum sq 0 0.0 0.0))
+        ((fx> j i) (basket-corr st (put ws (fx+ d i) acc) cx idx end sum sq (fx+ i 1) 0 0.0))
+        (t (let ((acc2 (f64+ acc (f64* (at (basketctx-chol cx) (fx+ (fx* i d) j)) (at ws j)))))
+             (basket-corr st ws cx idx end sum sq i (fx+ j 1) acc2))))))
+
+  ;; Phase C: adds asset i's weighted terminal price to the basket values bx (and mirrored by), then books the payoff
+  ;; and advances the Sobol state.
+  (def- basket-assets ((st !i64-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (sum f64) (sq f64) (i i64) (bx f64) (by f64)) -> (pair f64 f64)
+    (let ((d (basketctx-d cx)))
+      (if (fx< i d)
+        (let* ((ms (at (basketctx-ms cx) i))
+               (w (at (basketctx-weights cx) i))
+               (s0 (at (basketctx-spots cx) i))
+               (y (f64* (at (basketctx-vs cx) i) (at ws (fx+ d i))))
+               (nbx (f64+ bx (f64* w (f64* s0 (qm/exp (f64+ ms y))))))
+               (nby (if (basketctx-anti cx) (f64+ by (f64* w (f64* s0 (qm/exp (f64- ms y))))) by)))
+          (basket-assets st ws cx idx end sum sq (fx+ i 1) nbx nby))
+        (let* ((k (basketctx-k cx))
+               (p1 (pay (basketctx-call cx) bx k))
+               (val (if (basketctx-anti cx) (f64* 0.5 (f64+ p1 (pay (basketctx-call cx) by k))) p1))
+               (nidx (fx+ idx 1)))
+          (if (fx>= nidx end) (cons (f64+ sum val) (f64+ sq (f64* val val)))
+            (basket-path (sb/sobol-advance (basketctx-dirs cx) d idx st) ws cx nidx end (f64+ sum val) (f64+ sq (f64* val val)) 0))))))
+
+  ;; Prices basket paths [a, b).
+  (def- basket-slice ((cx BasketCtx) (a i64) (b i64)) -> (pair f64 f64)
+    (let ((d (basketctx-d cx)))
+      (if (fx>= a b) (cons 0.0 0.0)
+        (basket-path (sb/sobol-state-at (basketctx-dirs cx) d a (i64-vec-make d 0)) (f64-vec-make (fx* 2 d) 0.0) cx a b 0.0 0.0 0))))
+
+  ;; Cholesky step for entry (i, j), j <= i, of a correlation matrix; NaN when it is not positive semi-definite: a
+  ;; negative pivot, or a zero pivot whose column of the Schur complement is not zero (a negative 2 x 2 minor).
+  (def- chol-entry ((c f64-vec) (l f64-vec) (d i64) (i i64) (j i64)) -> f64
+    (let ((acc (chol-sub l d i j 0 (at c (fx+ (fx* i d) j)))))
+      (if (fx= i j)
+        (if (f64< acc 1e-14) (if (f64< acc -1e-10) (qm/nan) 0.0) (f64sqrt acc))
+        (let ((djj (at l (fx+ (fx* j d) j))))
+          (cond
+            ((not (f64= djj 0.0)) (f64/ acc djj))
+            ((f64> (qm/abs-f acc) 1e-10) (qm/nan))
+            (t 0.0))))))
+
+  ;; Subtracts sum_{m < j} L_im L_jm from acc.
+  (def- chol-sub ((l f64-vec) (d i64) (i i64) (j i64) (m i64) (acc f64)) -> f64
+    (if (fx>= m j) acc (chol-sub l d i j (fx+ m 1) (f64- acc (f64* (at l (fx+ (fx* i d) m)) (at l (fx+ (fx* j d) m)))))))
+
+  ;; Builds the lower Cholesky factor row by row (semi-definite pivots below 1e-14 become 0); the d <= 21 factor is
+  ;; updated functionally because each entry reads the rows built so far.
+  (def- chol-loop ((c f64-vec) (l f64-vec) (d i64) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= i d) l)
+      ((fx> j i) (chol-loop c l d (fx+ i 1) 0))
+      (t (let ((v (chol-entry c l d i j))) (chol-loop c (put l (fx+ (fx* i d) j) v) d i (fx+ j 1))))))
+
+  ;; Checks a correlation matrix: d x d, finite, symmetric within 1e-12, unit diagonal and entries in [-1, 1].
+  (def- corr-ok? ((c f64-vec) (d i64) (i i64)) -> bool
+    (or (fx>= i (fx* d d))
+        (let* ((r (fx/ i d)) (cc (fxmod i d)) (x (at c i)))
+          (and (qm/finite? x) (not (f64> (qm/abs-f x) 1.0))
+               (not (f64> (qm/abs-f (f64- x (at c (fx+ (fx* cc d) r)))) 1e-12))
+               (or (not (fx= r cc)) (f64= x 1.0))
+               (corr-ok? c d (fx+ i 1))))))
+
+  ;; Checks the per-asset vectors (positive finite spots, finite non-negative vols, finite weights and yields).
+  (def- assets-ok? ((w f64-vec) (s f64-vec) (v f64-vec) (q f64-vec) (i i64)) -> bool
+    (or (fx>= i (len w))
+        (and (qm/finite? (at w i)) (qm/finite? (at s i)) (f64> (at s i) 0.0) (qm/finite? (at v i)) (not (f64< (at v i) 0.0))
+             (qm/finite? (at q i)) (assets-ok? w s v q (fx+ i 1)))))
+
+  ;; Fills per-asset drift (offset 0) and deviation (offset d) terms.
+  (def- fill-drifts ((out !f64-vec) (v f64-vec) (q f64-vec) (r f64) (tau f64) (d i64) (i i64)) -> f64-vec
+    (if (fx>= i d) out
+      (let ((si (at v i)))
+        (fill-drifts (put (put out i (f64* (f64- (f64- r (at q i)) (f64* 0.5 (f64* si si))) tau)) (fx+ d i) (f64* si (f64sqrt tau)))
+          v q r tau d (fx+ i 1)))))
+
+  ;; Copies lanes [off, off + n) into a fresh vector.
+  (def- lanes ((src f64-vec) (off i64) (n i64)) -> f64-vec
+    (lane-loop (f64-vec-make n 0.0) src off 0 n))
+
+  ;; Copy loop for lanes.
+  (def- lane-loop ((out !f64-vec) (src f64-vec) (off i64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out (lane-loop (put out i (at src (fx+ off i))) src off (fx+ i 1) n)))
+
+  ;; Validates a basket request; "" when usable.
+  (def- basket-error ((weights f64-vec) (spots f64-vec) (vols f64-vec) (divs f64-vec) (corr f64-vec) (k f64) (tau f64) (r f64) (paths i64)) -> str
+    (let ((d (len weights)))
+      (cond
+        ((not (and (fx>= d 1) (fx<= d 21))) "qmc-basket: 1 to 21 assets")
+        ((not (and (fx= (len spots) d) (fx= (len vols) d) (fx= (len divs) d) (fx= (len corr) (fx* d d)))) "qmc-basket: vector lengths do not match")
+        ((not (and (qm/finite? k) (qm/finite? tau) (not (f64< tau 0.0)) (qm/finite? r))) "qmc-basket: strike, maturity or rate invalid")
+        ((not (assets-ok? weights spots vols divs 0)) "qmc-basket: invalid weight, spot, volatility or yield")
+        ((not (corr-ok? corr d 0)) "qmc-basket: correlation must be symmetric with unit diagonal and entries in [-1, 1]")
+        ((not (and (fx>= paths 1) (fx<= paths 33554432))) "qmc: paths must be in [1, 33554432]")
+        (t ""))))
+
+  ;; European basket option on sum_i w_i S_i(T) by Sobol QMC: lognormal assets with yields q_i, volatilities
+  ;; sigma_i and correlation matrix corr (row-major d x d, positive semi-definite), d <= 21.
+  (def qmc-basket ((kind bs/OptionKind) (weights f64-vec) (spots f64-vec) (vols f64-vec) (divs f64-vec) (corr f64-vec)
+                   (k f64) (tau f64) (r f64) (paths i64) (antithetic bool)) -> (res/Result McResult str)
+    (let ((e (basket-error weights spots vols divs corr k tau r paths)))
+      (if (fx> (len e) 0) (res/Err e)
+        (let* ((d (len weights))
+               (chol (chol-loop corr (f64-vec-make (fx* d d) 0.0) d 0 0)))
+          (if (not (qm/finite? (f64-vec-sum chol))) (res/Err "qmc-basket: correlation matrix is not positive semi-definite")
+            (match (sb/sobol-directions d)
+              ((res/Ok dirs)
+               (let* ((mv (fill-drifts (f64-vec-make (fx* 2 d) 0.0) vols divs r tau d 0))
+                      (cx (make-basketctx (eq kind 'call) antithetic d k chol (lanes mv 0 d) (lanes mv d d) spots weights
+                            (half-cell paths 0 1) dirs)))
+                 (finish (run-slices paths (lambda ((a i64) (b i64)) -> (pair f64 f64) (basket-slice cx a b)))
+                   paths (qm/exp (f64- 0.0 (f64* r tau))))))
+              ((res/Err m) (res/Err m)))))))))

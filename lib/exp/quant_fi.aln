@@ -1,0 +1,259 @@
+;;; Pure fixed-income analytics: bullet bond price, yield to maturity, Macaulay and modified duration, convexity, and
+;;; par-curve bootstrapping with log-linear discount-factor interpolation.
+;;;
+;;; Bonds pay face * coupon / freq at each of n periods plus the face at maturity and are priced on a coupon date
+;;; with per-period compounding at ytm / freq. bond-ytm inverts the price with safeguarded Newton steps inside a
+;;; bracket. curve-bootstrap solves one par instrument (a deposit for a single period, else a par coupon bond or swap
+;;; with the same frequency) per pillar for its log discount factor (the par residual has exactly one root, also for
+;;; negative rates; it is bracketed, solved and accepted only if it reprices the instrument to 1e-10); between pillars
+;;; ln D(t) is linear (piecewise constant forwards) and past the last pillar the last forward is extended. Every entry
+;;; validates its inputs, bounds its loops before allocating and returns Err rather than raising.
+(module exp.quant_fi
+  (import result :as res)
+  (import exp.quant_math :as qm)
+  (export BondMetrics bondmetrics-price bondmetrics-macaulay bondmetrics-modified bondmetrics-convexity
+    Curve curve-times curve-log-dfs fi-max-periods fi-max-pillars bond-price bond-metrics bond-ytm curve-bootstrap
+    curve-discount curve-zero-rate curve-forward-rate)
+
+  ;; Price, Macaulay duration and modified duration (years) and convexity (years squared) at one yield.
+  (struct BondMetrics (price f64) (macaulay f64) (modified f64) (convexity f64))
+
+  ;; Bootstrapped curve: pillar times (starting with 0) and log discount factors (starting with 0).
+  (struct Curve (times f64-vec) (log-dfs f64-vec))
+
+  ;; Cash-flow moment sums: present value, sum of t PV and sum of t (t + 1/f) PV.
+  (struct Flows (pv f64) (t1 f64) (t2 f64))
+
+  ;; Largest number of coupon periods a bond may have (100 years of weekly coupons).
+  (def fi-max-periods () -> i64
+    5200)
+
+  ;; Largest number of curve instruments.
+  (def fi-max-pillars () -> i64
+    10000)
+
+  ;; Validates a bond's terms; "" when usable.
+  (def- bond-error ((face f64) (coupon f64) (n i64) (freq i64)) -> str
+    (cond
+      ((not (and (qm/finite? face) (f64> face 0.0))) "bond: face must be finite and > 0")
+      ((not (and (qm/finite? coupon) (not (f64< coupon 0.0)))) "bond: coupon rate must be finite and >= 0")
+      ((not (and (fx>= n 1) (fx<= n 5200))) "bond: periods must be in [1, 5200]")
+      ((not (and (fx>= freq 1) (fx<= freq 366))) "bond: frequency must be in [1, 366] payments per year")
+      (t "")))
+
+  ;; Moment sums over the cash flows: (price, sum t PV, sum t (t + 1/f) PV) with discount factors exp(-k ln(1+y/f)).
+  (def- flows ((c f64) (face f64) (lg f64) (freq f64) (k i64) (n i64) (pv f64) (t1 f64) (t2 f64)) -> Flows
+    (if (fx> k n) (make-flows pv t1 t2)
+      (let* ((cf (if (fx= k n) (f64+ c face) c))
+             (tk (f64/ (f64 k) freq))
+             (v (f64* cf (qm/exp (f64- 0.0 (f64* (f64 k) lg))))))
+        (flows c face lg freq (fx+ k 1) n (f64+ pv v) (f64+ t1 (f64* tk v)) (f64+ t2 (f64* (f64* tk (f64+ tk (f64/ 1.0 freq))) v))))))
+
+  ;; Raw price at a per-period log growth lg = ln(1 + ytm/freq).
+  (def- price-at ((face f64) (coupon f64) (lg f64) (n i64) (freq i64)) -> f64
+    (flows-pv (flows (f64/ (f64* face coupon) (f64 freq)) face lg (f64 freq) 1 n 0.0 0.0 0.0)))
+
+  ;; Dirty price on a coupon date of a bond with n remaining periods at yield ytm (per-period compounding).
+  (def bond-price ((face f64) (coupon f64) (ytm f64) (n i64) (freq i64)) -> (res/Result f64 str)
+    (let ((e (bond-error face coupon n freq)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (and (qm/finite? ytm) (f64> ytm (f64 (fx- 0 freq))))) (res/Err "bond: yield must be finite and > -freq"))
+        (t (let ((p (price-at face coupon (qm/log1p (f64/ ytm (f64 freq))) n freq)))
+             (if (qm/finite? p) (res/Ok p) (res/Err "bond: non-finite price")))))))
+
+  ;; Price, Macaulay duration, modified duration (Macaulay / (1 + y/f)) and convexity at yield ytm.
+  (def bond-metrics ((face f64) (coupon f64) (ytm f64) (n i64) (freq i64)) -> (res/Result BondMetrics str)
+    (let ((e (bond-error face coupon n freq)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (and (qm/finite? ytm) (f64> ytm (f64 (fx- 0 freq))))) (res/Err "bond: yield must be finite and > -freq"))
+        (t (let* ((g (f64+ 1.0 (f64/ ytm (f64 freq))))
+                  (m (flows (f64/ (f64* face coupon) (f64 freq)) face (qm/log1p (f64/ ytm (f64 freq))) (f64 freq) 1 n 0.0 0.0 0.0))
+                  (p (flows-pv m))
+                  (mac (f64/ (flows-t1 m) p))
+                  (out (make-bondmetrics p mac (f64/ mac g) (f64/ (flows-t2 m) (f64* p (f64* g g))))))
+             (if (and (qm/finite? p) (f64> p 0.0) (qm/finite? (bondmetrics-macaulay out)) (qm/finite? (bondmetrics-convexity out)))
+               (res/Ok out) (res/Err "bond: non-finite metrics")))))))
+
+  ;; Newton steps on lg = ln(1 + y/f) inside [lo, hi] (price decreasing in lg), bisecting when a step leaves it.
+  (def- ytm-loop ((face f64) (coupon f64) (target f64) (n i64) (freq i64) (lg f64) (lo f64) (hi f64) (i i64)) -> f64
+    (let* ((m (flows (f64/ (f64* face coupon) (f64 freq)) face lg (f64 freq) 1 n 0.0 0.0 0.0))
+           (f (f64- (flows-pv m) target))
+           (dp (f64- 0.0 (f64* (f64 freq) (flows-t1 m))))
+           (lo2 (if (f64> f 0.0) lg lo))
+           (hi2 (if (f64< f 0.0) lg hi))
+           (cand (f64- lg (f64/ f dp)))
+           (next (if (and (f64> cand lo2) (f64< cand hi2)) cand (f64* 0.5 (f64+ lo2 hi2)))))
+      (cond
+        ((or (f64= f 0.0) (fx>= i 200)) lg)
+        ((not (f64> (qm/abs-f (f64- next lg)) (f64* 1e-16 (qm/max-f 1.0 (qm/abs-f next))))) next)
+        (t (ytm-loop face coupon target n freq next lo2 hi2 (fx+ i 1))))))
+
+  ;; Yield to maturity reproducing `price`; the per-period log growth is bracketed in [-30, 30].
+  (def bond-ytm ((price f64) (face f64) (coupon f64) (n i64) (freq i64)) -> (res/Result f64 str)
+    (let ((e (bond-error face coupon n freq)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (and (qm/finite? price) (f64> price 0.0))) (res/Err "bond-ytm: price must be finite and > 0"))
+        ((not (and (f64< price (price-at face coupon -30.0 n freq)) (f64> price (price-at face coupon 30.0 n freq))))
+         (res/Err "bond-ytm: price outside the yield bracket"))
+        (t (let* ((lg (ytm-loop face coupon price n freq (qm/log1p (f64/ coupon (f64 freq))) -30.0 30.0 0))
+                  (y (f64* (f64 freq) (f64- (qm/exp lg) 1.0))))
+             (if (qm/finite? y) (res/Ok y) (res/Err "bond-ytm: no convergence")))))))
+
+  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; Par curve bootstrap
+  ;; ---------------------------------------------------------------------------------------------------------------
+
+  ;; Finds the segment index i with times[i] <= t < times[i + 1] by binary search (last segment past the end).
+  (def- segment ((times f64-vec) (t f64) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1) lo
+      (let ((mid (fx/ (fx+ lo hi) 2)))
+        (if (f64< t (at times mid)) (segment times t lo mid) (segment times t mid hi)))))
+
+  ;; Log discount factor at t >= 0 from the first n pillars by log-linear interpolation, extending the last forward
+  ;; past the last pillar.
+  (def- log-df ((times f64-vec) (lds f64-vec) (n i64) (t f64)) -> f64
+    (let* ((i (if (fx< n 2) 0 (segment times t 0 (fx- n 1))))
+           (j (if (fx< n 2) 0 (fx+ i 1)))
+           (t0 (at times i)) (t1 (at times j)))
+      (if (f64= t1 t0) (at lds i)
+        (f64+ (at lds i) (f64* (f64/ (f64- t t0) (f64- t1 t0)) (f64- (at lds j) (at lds i)))))))
+
+  ;; One bootstrap step: the curve so far (np pillars, last at tp with log DF lp), the new pillar tn with n coupon
+  ;; periods of length 1/freq, and its par rate.
+  (struct Pillar (times f64-vec) (lds f64-vec) (np i64) (tp f64) (lp f64) (tn f64) (rate f64) (freq f64) (n i64))
+
+  ;; Sums D(t_k) and w_k D(t_k) over coupon dates k..n for a trial log DF x at the new pillar; dates past tp
+  ;; interpolate log-linearly towards x (weight w_k), earlier ones read the curve built so far.
+  (def- par-sums ((p Pillar) (x f64) (k i64) (s f64) (ds f64)) -> (pair f64 f64)
+    (if (fx> k (pillar-n p)) (cons s ds)
+      (let* ((tp (pillar-tp p)) (lp (pillar-lp p))
+             (tk (f64/ (f64 k) (pillar-freq p)))
+             (w (if (f64> tk tp) (f64/ (f64- tk tp) (f64- (pillar-tn p) tp)) 0.0))
+             (ld (if (f64> tk tp) (f64+ lp (f64* w (f64- x lp))) (log-df (pillar-times p) (pillar-lds p) (pillar-np p) tk)))
+             (d (qm/exp ld)))
+        (par-sums p x (fx+ k 1) (f64+ s d) (f64+ ds (f64* w d))))))
+
+  ;; Par residual f(x) = rate tau sum D(t_k) + D(t_n) - 1 and its derivative. f is a sum of exponentials in x with a
+  ;; single sign change in its coefficients, so it has exactly one root, below which it is negative.
+  (def- par-eval ((p Pillar) (x f64)) -> (pair f64 f64)
+    (let* ((sums (par-sums p x 1 0.0 0.0))
+           (c (f64* (pillar-rate p) (f64/ 1.0 (pillar-freq p))))
+           (dn (qm/exp x)))
+      (cons (f64- (f64+ (f64* c (car sums)) dn) 1.0) (f64+ (f64* c (cdr sums)) dn))))
+
+  ;; Moves hi up by a doubling step (capped at x = 700) until f(hi) > 0, lo keeping the last point with f < 0; nil
+  ;; when even x = 700 is below the root.
+  (def- bracket-up ((p Pillar) (lo f64) (step f64)) -> (? (pair f64 f64))
+    (let ((hi (qm/min-f (f64+ lo step) 700.0)))
+      (cond
+        ((f64> (car (par-eval p hi)) 0.0) (cons lo hi))
+        ((not (f64< hi 700.0)) nil)
+        (t (bracket-up p hi (f64* 2.0 step))))))
+
+  ;; Moves lo down by a doubling step (capped at x = -700) until f(lo) < 0; nil when even x = -700 is above the root.
+  (def- bracket-down ((p Pillar) (hi f64) (step f64)) -> (? (pair f64 f64))
+    (let ((lo (qm/max-f (f64- hi step) -700.0)))
+      (cond
+        ((f64< (car (par-eval p lo)) 0.0) (cons lo hi))
+        ((not (f64> lo -700.0)) nil)
+        (t (bracket-down p lo (f64* 2.0 step))))))
+
+  ;; Safeguarded Newton inside [lo, hi] with f(lo) < 0 < f(hi): a step that leaves the bracket (including every step
+  ;; from the decreasing part of f) bisects instead; stops after 400 iterations or at a 1e-16 step.
+  (def- pillar-solve ((p Pillar) (x f64) (lo f64) (hi f64) (i i64)) -> f64
+    (let* ((fd (par-eval p x))
+           (f (car fd))
+           (lo2 (if (f64< f 0.0) x lo))
+           (hi2 (if (f64> f 0.0) x hi))
+           (cand (f64- x (f64/ f (cdr fd))))
+           (next (if (and (f64> cand lo2) (f64< cand hi2)) cand (f64* 0.5 (f64+ lo2 hi2)))))
+      (cond
+        ((or (f64= f 0.0) (fx>= i 400)) x)
+        ((not (f64> (qm/abs-f (f64- next x)) 1e-16)) next)
+        (t (pillar-solve p next lo2 hi2 (fx+ i 1))))))
+
+  ;; Solves one pillar: brackets the unique root from a start near the previous log DF (clamped to [-700, 700], so the
+  ;; doubling search needs at most a dozen steps), solves, and accepts the root only if it reprices the instrument to
+  ;; 1e-10 (plus the rounding of an n-term sum); NaN otherwise.
+  (def- pillar-root ((p Pillar) (start f64)) -> f64
+    (let* ((x0 (qm/clamp-f start -700.0 700.0))
+           (f0 (car (par-eval p x0)))
+           (br (cond ((f64< f0 0.0) (bracket-up p x0 0.25)) ((f64> f0 0.0) (bracket-down p x0 0.25)) (t (cons x0 x0)))))
+      (if (null br) (qm/nan)
+        (let* ((x (if (f64= f0 0.0) x0 (pillar-solve p (f64* 0.5 (f64+ (car br) (cdr br))) (car br) (cdr br) 0)))
+               (f (car (par-eval p x)))
+               (scale (f64+ (f64+ (qm/abs-f (f64* (f64/ (pillar-rate p) (pillar-freq p)) (car (par-sums p x 1 0.0 0.0)))) (qm/exp x)) 1.0))
+               (tol (f64+ 1e-10 (f64* (f64* 2.220446049250313e-16 (f64 (fx+ (pillar-n p) 2))) scale))))
+          (if (and (qm/finite? x) (not (f64> (qm/abs-f f) tol))) x (qm/nan))))))
+
+  ;; Appends pillars one at a time, re-reading the curve built so far for earlier coupon dates; nil when a pillar has
+  ;; no accurate root.
+  (def- boot-loop ((mats f64-vec) (rates f64-vec) (freq i64) (times f64-vec) (lds f64-vec) (i i64)) -> (? Curve)
+    (if (fx>= i (len mats)) (make-curve times lds)
+      (let* ((tn (at mats i))
+             (n (qm/trunc-int (f64+ (f64* tn (f64 freq)) 0.5) 0 1000001 0))
+             (tp (at times i))
+             (lp (at lds i))
+             (x (pillar-root (make-pillar times lds (fx+ i 1) tp lp tn (at rates i) (f64 freq) n) (f64- lp (f64* (f64- tn tp) (at rates i))))))
+        (if (and (qm/finite? x) (f64> x -699.0) (f64< x 699.0))
+          (boot-loop mats rates freq (put times (fx+ i 1) tn) (put lds (fx+ i 1) x) (fx+ i 1))
+          nil))))
+
+  ;; Checks pillar times: strictly increasing, positive, each a whole number of periods, finite rates above -freq.
+  (def- pillars-ok? ((mats f64-vec) (rates f64-vec) (freq i64) (i i64) (prev f64)) -> bool
+    (or (fx>= i (len mats))
+        (let* ((tn (at mats i)) (x (f64* tn (f64 freq)))
+               (nk (qm/trunc-int (f64+ x 0.5) 0 1000001 0)))
+          (and (qm/finite? tn) (f64> tn prev) (fx>= nk 1) (not (f64> (qm/abs-f (f64- x (f64 nk))) 1e-9))
+               (qm/finite? (at rates i)) (f64> (at rates i) (f64 (fx- 0 freq)))
+               (pillars-ok? mats rates freq (fx+ i 1) tn)))))
+
+  ;; Bootstraps discount factors from par instruments with coupon frequency freq: maturities in years (strictly
+  ;; increasing whole numbers of periods, at most 1,000,000 periods) and par rates (one period = a simple deposit).
+  (def curve-bootstrap ((maturities f64-vec) (rates f64-vec) (freq i64)) -> (res/Result Curve str)
+    (let ((n (len maturities)))
+      (cond
+        ((not (and (fx>= n 1) (fx<= n 10000) (fx= (len rates) n))) (res/Err "curve-bootstrap: 1 to 10,000 matching maturities and rates"))
+        ((not (and (fx>= freq 1) (fx<= freq 366))) (res/Err "curve-bootstrap: frequency must be in [1, 366]"))
+        ((not (pillars-ok? maturities rates freq 0 0.0)) (res/Err "curve-bootstrap: maturities must be increasing whole periods with finite rates > -freq"))
+        ((fx> (fx* (qm/trunc-int (f64* (at maturities (fx- n 1)) (f64 freq)) 0 1000001 1000001) n) 268435456)
+         (res/Err "curve-bootstrap: periods x instruments exceeds the work limit"))
+        (t (let ((c (boot-loop maturities rates freq (f64-vec-make (fx+ n 1) 0.0) (f64-vec-make (fx+ n 1) 0.0) 0)))
+             (if (null c) (res/Err "curve-bootstrap: no positive discount factor reprices an instrument") (res/Ok c)))))))
+
+  ;; Checks a curve built by curve-bootstrap (or by hand): matching lengths, t_0 = 0, increasing finite times.
+  (def- curve-ok? ((c Curve)) -> bool
+    (let ((ts (curve-times c)) (ls (curve-log-dfs c)))
+      (and (fx>= (len ts) 1) (fx= (len ts) (len ls)) (f64= (at ts 0) 0.0) (qm/finite? (f64-vec-sum ls)) (times-ok? ts 1))))
+
+  ;; Strictly increasing finite times.
+  (def- times-ok? ((ts f64-vec) (i i64)) -> bool
+    (or (fx>= i (len ts)) (and (qm/finite? (at ts i)) (f64> (at ts i) (at ts (fx- i 1))) (times-ok? ts (fx+ i 1)))))
+
+  ;; Accepts a finite curve read (a far extrapolation can overflow).
+  (def- curve-ok ((x f64)) -> (res/Result f64 str)
+    (if (qm/finite? x) (res/Ok x) (res/Err "curve: non-finite value (extrapolated too far)")))
+
+  ;; Discount factor D(t) for t >= 0.
+  (def curve-discount ((c Curve) (t f64)) -> (res/Result f64 str)
+    (if (and (curve-ok? c) (qm/finite? t) (not (f64< t 0.0)))
+      (curve-ok (qm/exp (log-df (curve-times c) (curve-log-dfs c) (len (curve-times c)) t)))
+      (res/Err "curve-discount: invalid curve or time")))
+
+  ;; Continuously compounded zero rate -ln D(t) / t (the first forward at t = 0).
+  (def curve-zero-rate ((c Curve) (t f64)) -> (res/Result f64 str)
+    (cond
+      ((not (and (curve-ok? c) (qm/finite? t) (not (f64< t 0.0)))) (res/Err "curve-zero-rate: invalid curve or time"))
+      ((fx< (len (curve-times c)) 2) (res/Ok 0.0))
+      ((f64= t 0.0) (curve-ok (f64/ (f64- 0.0 (at (curve-log-dfs c) 1)) (at (curve-times c) 1))))
+      (t (curve-ok (f64/ (f64- 0.0 (log-df (curve-times c) (curve-log-dfs c) (len (curve-times c)) t)) t)))))
+
+  ;; Continuously compounded forward rate between t1 < t2.
+  (def curve-forward-rate ((c Curve) (t1 f64) (t2 f64)) -> (res/Result f64 str)
+    (if (and (curve-ok? c) (qm/finite? t1) (qm/finite? t2) (not (f64< t1 0.0)) (f64> t2 t1))
+      (let ((ts (curve-times c)) (ls (curve-log-dfs c)))
+        (curve-ok (f64/ (f64- (log-df ts ls (len ts) t1) (log-df ts ls (len ts) t2)) (f64- t2 t1))))
+      (res/Err "curve-forward-rate: invalid curve or times"))))
