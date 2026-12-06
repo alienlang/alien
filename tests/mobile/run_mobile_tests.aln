@@ -24,11 +24,11 @@
     "ext/mobile/android/src/main/java/com/alien/mobile/AmProtocol.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/HeadlessAndroidBackend.java"))
 
-;; All eleven lib/exp/mobile modules are capability-free and are compiled
+;; All thirteen lib/exp/mobile modules are capability-free and are compiled
 ;; independently under strict types.
 (def- pure-mobile-modules () -> (list str)
-  (list "proto_ids" "ui" "layout" "reconcile" "codec" "app" "fe"
-        "bc_emit" "aot_c11" "verify_mobile" "dev_server"))
+  (list "proto_ids" "ui" "layout" "reconcile" "codec" "app" "fe_sexpr"
+        "fe_builtins" "fe" "bc_emit" "aot_c11" "verify_mobile" "dev_server"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)

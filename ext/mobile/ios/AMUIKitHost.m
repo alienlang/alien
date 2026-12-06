@@ -47,7 +47,12 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint32_t nodeId;
 @property(nonatomic) AmViewKind kind;
 @property(nonatomic, strong) UIView *view;
-@property(nonatomic, strong) NSMutableArray<UIView *> *children;
+@property(nonatomic, strong) NSMutableArray<AMUIKitNode *> *children;
+@property(nonatomic, weak) AMUIKitNode *parent;
+@property(nonatomic) NSUInteger nonzeroChildZCount;
+@property(nonatomic) int32_t zIndex;
+@property(nonatomic, weak) UIScrollView *presentationContent;
+@property(nonatomic) CGRect layoutFrame;
 @property(nonatomic) BOOL enabled;
 @property(nonatomic) int32_t fontSize;
 @property(nonatomic) int32_t fontWeight;
@@ -61,6 +66,8 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint32_t listId;
 @property(nonatomic) uint32_t scrollGen;
 @property(nonatomic) uint32_t jumpSeq;
+@property(nonatomic) uint32_t windowJumpSeq;
+@property(nonatomic) BOOL scrollParked;
 @property(nonatomic) int64_t logicalBase;
 @property(nonatomic) int64_t contentHeight;
 @property(nonatomic, copy) NSString *committedText;
@@ -216,6 +223,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   AMUIKitNode *n = [AMUIKitNode new];
   n.nodeId = id;
   n.kind = k;
+  n.scrollParked = k == AM_VIEW_LAZY_LIST;
   n.view = v;
   n.enabled = YES;
   n.fontSize = 224;
@@ -236,6 +244,24 @@ static int ui_destroy(void *c, uint32_t id) {
   [v.nodes removeObjectForKey:@(id)];
   return AM_OK;
 }
+/* Presented roots are laid out in the main safe-area coordinates by the
+ * engine. Their clipped content container supplies a new local origin. */
+static void applyFrame(AMUIKitViewController *vc, AMUIKitNode *n) {
+  CGRect frame = n.layoutFrame;
+  UIScrollView *body = n.presentationContent;
+  BOOL presented = body && n.view.superview == body;
+  if (presented)
+    frame.origin.y -= pt(q4(vc.view.safeAreaInsets.top));
+  if (!CGRectEqualToRect(n.view.frame, frame))
+    n.view.frame = frame;
+  if (presented) {
+    CGSize extent = CGSizeMake(MAX(0, CGRectGetMaxX(frame)),
+                               MAX(0, CGRectGetMaxY(frame)));
+    if (!CGSizeEqualToSize(body.contentSize, extent))
+      body.contentSize = extent;
+  }
+}
+
 static int ui_root(void *c, uint32_t id) {
   AMUIKitViewController *v = VC(c);
   [v.rootNodeView removeFromSuperview];
@@ -247,19 +273,38 @@ static int ui_root(void *c, uint32_t id) {
     return AM_ERR_INVALID;
   v.rootNodeView = n.view;
   [v.view insertSubview:n.view atIndex:0];
+  applyFrame(v, n);
   return AM_OK;
 }
 
-/* Native controls and scroll views can have internal subviews. Alien's
- * child indices count only Alien siblings, not UIKit-owned decoration. */
-static void ui_place(AMUIKitNode *p, UIView *child, uint32_t at) {
-  if (at < p.children.count)
-    [p.view insertSubview:child belowSubview:p.children[at]];
-  else if (child.superview == p.view)
-    [p.view bringSubviewToFront:child];
-  else
-    [p.view addSubview:child];
-  [p.children insertObject:child atIndex:at];
+/* Keep logical indexing separate from UIKit's drawing and hit-test order.
+ * Move only the affected view, relative to Alien siblings, never decoration. */
+static void ui_place(AMUIKitNode *p, AMUIKitNode *child, NSUInteger at) {
+  AMUIKitNode *before = nil, *after = nil;
+  if (p.nonzeroChildZCount == 0) {
+    if (at > 0)
+      before = p.children[at - 1];
+    if (at + 1 < p.children.count)
+      after = p.children[at + 1];
+  }
+  for (NSUInteger i = 0; p.nonzeroChildZCount && i < p.children.count; ++i) {
+    AMUIKitNode *sibling = p.children[i];
+    if (i == at)
+      continue;
+    int32_t z = sibling.zIndex;
+    if (z < child.zIndex || (z == child.zIndex && i < at)) {
+      if (!before || z >= before.zIndex)
+        before = sibling;
+    } else if (!after || z < after.zIndex) {
+      after = sibling;
+    }
+  }
+  if (after)
+    [p.view insertSubview:child.view belowSubview:after.view];
+  else if (before)
+    [p.view insertSubview:child.view aboveSubview:before.view];
+  else if (child.view.superview != p.view)
+    [p.view addSubview:child.view];
 }
 static int ui_insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
   AMUIKitViewController *v = VC(c);
@@ -268,7 +313,13 @@ static int ui_insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
     return AM_ERR_INVALID;
   if (!a.children)
     a.children = [NSMutableArray new];
-  ui_place(a, b.view, at);
+  [a.children insertObject:b atIndex:at];
+  b.parent = a;
+  if (b.zIndex != 0)
+    ++a.nonzeroChildZCount;
+  ui_place(a, b, at);
+  if (b.presentationContent)
+    applyFrame(v, b);
   return AM_OK;
 }
 static int ui_remove(void *c, uint32_t p, uint32_t id) {
@@ -276,7 +327,10 @@ static int ui_remove(void *c, uint32_t p, uint32_t id) {
   AMUIKitNode *a = N(v, p), *b = N(v, id);
   if (!a || !b || b.view.superview != a.view)
     return AM_ERR_INVALID;
-  [a.children removeObjectIdenticalTo:b.view];
+  [a.children removeObjectIdenticalTo:b];
+  if (b.zIndex != 0)
+    --a.nonzeroChildZCount;
+  b.parent = nil;
   [b.view removeFromSuperview];
   return AM_OK;
 }
@@ -285,9 +339,10 @@ static int ui_move(void *c, uint32_t p, uint32_t id, uint32_t at) {
   AMUIKitNode *a = N(vc, p), *b = N(vc, id);
   if (!a || !b || b.view.superview != a.view || at >= a.children.count)
     return AM_ERR_INVALID;
-  if (a.children[at] != b.view) {
-    [a.children removeObjectIdenticalTo:b.view];
-    ui_place(a, b.view, at);
+  if (a.children[at] != b) {
+    [a.children removeObjectIdenticalTo:b];
+    [a.children insertObject:b atIndex:at];
+    ui_place(a, b, at);
   }
   return AM_OK;
 }
@@ -299,7 +354,8 @@ static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w,
     return AM_ERR_INVALID;
   BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
-  n.view.frame = CGRectMake(pt(x), pt(y), pt(w), pt(h));
+  n.layoutFrame = CGRectMake(pt(x), pt(y), pt(w), pt(h));
+  applyFrame(vc, n);
   if (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST) {
     UIScrollView *s = (UIScrollView *)n.view;
     if (s.contentSize.width != s.bounds.size.width)
@@ -346,7 +402,18 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     v.alpha = (CGFloat)x / 255.0;
     break;
   case AM_PROP_Z_INDEX:
-    v.layer.zPosition = x;
+    if (n.zIndex != x) {
+      AMUIKitNode *parent = n.parent;
+      if (parent) {
+        if (x == 0)
+          --parent.nonzeroChildZCount;
+        else if (n.zIndex == 0)
+          ++parent.nonzeroChildZCount;
+      }
+      n.zIndex = x;
+      if (parent)
+        ui_place(parent, n, [parent.children indexOfObjectIdenticalTo:n]);
+    }
     break;
   case AM_PROP_CHECKED:
     if (n.kind == AM_VIEW_TOGGLE) {
@@ -505,6 +572,24 @@ static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc,
   return button;
 }
 
+/* Keep chrome outside the clipped body. The outer scroll view exposes
+ * overflow without changing the engine's viewport for any nested list. */
+static void attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode *n,
+                                UIView *card, CGFloat top, CGFloat bottom) {
+  CGRect bounds = card.bounds;
+  UIScrollView *body = [[UIScrollView alloc] initWithFrame:CGRectMake(
+      0, top, bounds.size.width, MAX(0, bounds.size.height - top - bottom))];
+  body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+  body.scrollsToTop = NO;
+  body.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                          UIViewAutoresizingFlexibleHeight;
+  body.clipsToBounds = YES;
+  [card addSubview:body];
+  n.presentationContent = body;
+  [body addSubview:n.view];
+  applyFrame(vc, n);
+}
+
 static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
                       uint32_t ep) {
   AMUIKitViewController *vc = VC(c);
@@ -528,6 +613,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     if (es[i].pres_kind == AM_PRES_NAV) {
       overlay.backgroundColor = UIColor.systemBackgroundColor;
       [overlay addSubview:n.view];
+      applyFrame(vc, n);
       UIView *bar = [[UIView alloc]
           initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
       bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -565,7 +651,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       label.text = title;
       dismiss.frame = CGRectMake(MAX(0, card.bounds.size.width - 80), 8, 72, 44);
       dismiss.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-      [card addSubview:n.view];
+      attachPresentedBody(vc, n, card, 56, 0);
       [card addSubview:label];
       [card addSubview:dismiss];
       [overlay addSubview:card];
@@ -594,7 +680,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       label.textAlignment = NSTextAlignmentCenter;
       label.text = title;
       dismiss.frame = CGRectMake(20, 188, width - 40, 40);
-      [card addSubview:n.view];
+      attachPresentedBody(vc, n, card, 56, 52);
       [card addSubview:label];
       [card addSubview:dismiss];
       [overlay addSubview:card];
@@ -607,30 +693,73 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
   }
   return AM_OK;
 }
+/* Only discontinuities may stop native motion. Cancel while delegate
+ * callbacks are suppressed, then change the physical projection. */
+static void stopNativeScroll(UIScrollView *s) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 170400
+  if (@available(iOS 17.4, *)) {
+    [s stopScrollingAndZooming];
+    return;
+  }
+#endif
+  if (s.scrollEnabled) {
+    s.scrollEnabled = NO;
+    s.scrollEnabled = YES;
+  }
+}
+
+static CGPoint physicalOffset(AMUIKitNode *n, UIScrollView *s, int64_t y) {
+  CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
+  CGFloat offset = n.scrollParked ? 0 : (CGFloat)(y - n.logicalBase) / 16.0;
+  return CGPointMake(0, MIN(maxY, MAX(0, offset)));
+}
+
+static BOOL windowCoversNativeOffset(UIScrollView *s, const AmIosListWindow *w,
+                                     int64_t surface, int32_t viewport) {
+  int64_t y = am_clamp_i64(w->logical_base_y_q4 + q4(s.contentOffset.y),
+      0, MAX(INT64_C(0), w->content_h_q4 - viewport));
+  int64_t span = (int64_t)(w->end_idx - w->first_idx) * w->item_h_q4;
+  return am_lazy_is_viewport_covered(y, w->content_h_q4, viewport,
+      w->logical_base_y_q4, surface, w->window_origin_y_q4, span);
+}
+
 static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
   if (!n || n.kind != AM_VIEW_LAZY_LIST)
     return AM_ERR_INVALID;
   UIScrollView *s = (UIScrollView *)n.view;
+  int32_t viewport = q4(s.bounds.size.height);
+  BOOL parked = viewport <= 0;
+  /* Use the same scale as validation, even for detached presentation roots. */
+  int64_t surface = am_lazy_phys_surface_q4(vc.displayScaleQ4);
+  CGSize size = CGSizeMake(s.bounds.size.width,
+      pt((int32_t)MIN(surface, w->content_h_q4)));
+  BOOL reanchor = n.scrollParked != parked ||
+      n.logicalBase != w->logical_base_y_q4 || n.windowJumpSeq != w->jump_seq ||
+      !CGSizeEqualToSize(s.contentSize, size) ||
+      (parked ? !CGPointEqualToPoint(s.contentOffset, CGPointZero)
+              : !windowCoversNativeOffset(s, w, surface, viewport));
+  n.scrollParked = parked;
   n.logicalBase = w->logical_base_y_q4;
   n.contentHeight = w->content_h_q4;
   n.listId = w->list_id;
   n.bindIncarnation = w->bind_incarnation;
   n.scrollGen = w->scroll_gen;
   n.jumpSeq = w->jump_seq;
+  n.windowJumpSeq = w->jump_seq;
   n.committedScrollY = w->restore_scroll_y_q4;
-  /* The view may still be detached (e.g. a modal root); use the negotiated
-   * viewport scale that was used to validate the window in Pass 1. */
-  int64_t surface = am_lazy_phys_surface_q4(vc.displayScaleQ4);
-  BOOL wasSuppressed = vc.suppressCallbacks;
-  vc.suppressCallbacks = YES;
-  [s setContentOffset:s.contentOffset animated:NO];
-  s.contentSize = CGSizeMake(s.bounds.size.width,
-      pt((int32_t)MIN(surface, w->content_h_q4)));
-  s.contentOffset = CGPointMake(
-      0, pt((int32_t)(w->restore_scroll_y_q4 - w->logical_base_y_q4)));
-  vc.suppressCallbacks = wasSuppressed;
+  if (reanchor) {
+    BOOL wasSuppressed = vc.suppressCallbacks;
+    vc.suppressCallbacks = YES;
+    stopNativeScroll(s);
+    if (!CGSizeEqualToSize(s.contentSize, size))
+      s.contentSize = size;
+    [s setContentOffset:physicalOffset(n, s, n.committedScrollY) animated:NO];
+    vc.suppressCallbacks = wasSuppressed;
+  }
+  if (parked)
+    return AM_OK;
   __weak AMUIKitViewController *weakVC = vc;
   __weak AMUIKitNode *weakNode = n;
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -648,13 +777,14 @@ static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
   UIScrollView *s = (UIScrollView *)n.view;
   BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
-  [s setContentOffset:s.contentOffset animated:NO];
-  [s setContentOffset:CGPointMake(0, pt((int32_t)(y - n.logicalBase)))
-              animated:NO];
-  vc.suppressCallbacks = wasSuppressed;
   n.committedScrollY = y;
   n.jumpSeq = seq;
   n.bindIncarnation = incarnation;
+  if (n.kind == AM_VIEW_LAZY_LIST && q4(s.bounds.size.height) <= 0)
+    n.scrollParked = YES;
+  stopNativeScroll(s);
+  [s setContentOffset:physicalOffset(n, s, y) animated:NO];
+  vc.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
 static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
@@ -737,11 +867,11 @@ AMUIKitOps am_uikit_host_ops(void) {
 }
 - (int)sendViewportRequestReset:(BOOL)reset {
   NSCAssert([NSThread isMainThread], @"Alien viewport off main thread");
-  if (!_alienHost || self.view.bounds.size.width <= 0)
+  UIView *view = self.viewIfLoaded;
+  if (!_alienHost || !view.window || view.bounds.size.width <= 0)
     return AM_ERR_INVALID;
-  CGFloat sc = self.view.window.screen.scale ?: UIScreen.mainScreen.scale;
-  _displayScaleQ4 = q4(sc);
-  UIEdgeInsets x = self.view.safeAreaInsets;
+  _displayScaleQ4 = MAX(AM_SCALE_Q4_MIN, q4(view.traitCollection.displayScale));
+  UIEdgeInsets x = view.safeAreaInsets;
   if (reset)
     return am_ios_host_send_viewport_reset(
         _alienHost, q4(self.view.bounds.size.width),
@@ -842,6 +972,9 @@ AMUIKitOps am_uikit_host_ops(void) {
 }
 - (void)sendScrollForNode:(AMUIKitNode *)n logicalY:(int64_t)y {
   UIScrollView *s = (UIScrollView *)n.view;
+  int32_t h = q4(s.bounds.size.height);
+  if (n.kind == AM_VIEW_LAZY_LIST && (n.scrollParked || h <= 0))
+    return;
   uint32_t epoch = am_ios_host_view_epoch(_alienHost);
   if (_scrollSampleEpoch != epoch) {
     _scrollSampleEpoch = epoch;
@@ -851,7 +984,6 @@ AMUIKitOps am_uikit_host_ops(void) {
     (void)[self sendViewportRequestReset:YES];
     return;
   }
-  int32_t h = q4(s.bounds.size.height);
   y = am_clamp_i64(y, 0, MAX(INT64_C(0), n.contentHeight - h));
   /* Lazy windows still need scroll samples when there is no app handler. */
   int rc = am_ios_host_send_scroll_provenance(
@@ -863,15 +995,15 @@ AMUIKitOps am_uikit_host_ops(void) {
     bool pending = false;
     (void)am_ios_host_get_scroll_state(_alienHost, n.nodeId, NULL, NULL, NULL,
                                        NULL, &pending);
-    if (!pending)  /* A window or jump may have corrected the native offset. */
+    if (!pending && !n.scrollParked) /* A window or jump may have re-anchored. */
       n.committedScrollY = am_clamp_i64(n.logicalBase + q4(s.contentOffset.y), 0,
           MAX(INT64_C(0), n.contentHeight - q4(s.bounds.size.height)));
   } else {
+    BOOL wasSuppressed = _suppressCallbacks;
     _suppressCallbacks = YES;
-    CGFloat physical = (CGFloat)(n.committedScrollY - n.logicalBase) / 16.0;
-    CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
-    [s setContentOffset:CGPointMake(0, MIN(maxY, MAX(0, physical))) animated:NO];
-    _suppressCallbacks = NO;
+    stopNativeScroll(s);
+    [s setContentOffset:physicalOffset(n, s, n.committedScrollY) animated:NO];
+    _suppressCallbacks = wasSuppressed;
   }
 }
 - (void)scrollViewDidScroll:(UIScrollView *)s {
