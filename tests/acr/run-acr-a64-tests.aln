@@ -848,10 +848,17 @@
               (t138 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t137 acr-comp alien-cli qemu "t_w11e_raft_wal_membership" "4" 180 verbose
                         (list "--strict-types"))
-                      (record-skip t137 "t_w11e_raft_wal_membership [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t138 0))
-                     " FAIL=" (str (at t138 1)) " SKIP=" (str (at t138 2)) " ==="))
-         (if (fx= (at t138 1) 0) 0 1))))))
+                      (record-skip t137 "t_w11e_raft_wal_membership [aarch64]: build/alien CLI not found")))
+              ;; Wave 11B: pre-spawn old-gen pool cap (N4) and the zero-GC stack-detached barrier wake restore.
+              (t139 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t138 acr-comp alien-cli qemu "t_w11b_scale_wake_n4" "4" 240 verbose)
+                      (record-skip t138 "t_w11b_scale_wake_n4 [aarch64]: build/alien CLI not found")))
+              (t140 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t139 acr-comp alien-cli qemu "t_w11b_scale_wake_n4" "1" 240 verbose)
+                      (record-skip t139 "t_w11b_scale_wake_n4 W=1 [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t140 0))
+                     " FAIL=" (str (at t140 1)) " SKIP=" (str (at t140 2)) " ==="))
+         (if (fx= (at t140 1) 0) 0 1))))))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
 (def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
