@@ -30,9 +30,9 @@
   (let ((r (ac-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
     (s/trim (nth 1 r))))
 
-;; Find a qemu-aarch64 binary on PATH or /home/yariv/bin, or return "".
+;; Find a qemu-aarch64 binary in $HOME/bin, $HOME/.local/bin, or PATH, or return "".
 (def- ac-find-qemu () -> str !exec
-  (let ((r (ac-sh "for b in /home/yariv/bin/qemu-aarch64 /home/yariv/.local/bin/qemu-aarch64 qemu-aarch64; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; if command -v \"$b\" >/dev/null 2>&1; then command -v \"$b\"; exit 0; fi; done")))
+  (let ((r (ac-sh "for b in \"$HOME/bin/qemu-aarch64\" \"$HOME/.local/bin/qemu-aarch64\" qemu-aarch64; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; if command -v \"$b\" >/dev/null 2>&1; then command -v \"$b\"; exit 0; fi; done")))
     (s/trim (nth 1 r))))
 
 ;; Count occurrences of an AArch64 mnemonic token in objdump -d output of path.

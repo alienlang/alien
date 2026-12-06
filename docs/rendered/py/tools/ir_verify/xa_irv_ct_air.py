@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -291,7 +291,8 @@ def xct_xor(a, b):
     ko = ((xct_kz(a) & xct_ko(b)) | (xct_ko(a) & xct_kz(b)))
     return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), kz, ko, (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_rs(a), xct_rs(b)), None)
 
-# Addition or subtraction: low bits stay known up to the first unknown bit of either operand.
+# Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
+# values below 2^16 is non-negative.
 def xct_addsub(a, b, sub_p: bool):
     n = (xct_tknown(a, 0) if (xct_tknown(a, 0) < xct_tknown(b, 0)) else xct_tknown(b, 0))
     m = xct_lomask(n)
@@ -303,11 +304,7 @@ def xct_addsub(a, b, sub_p: bool):
         if ((so is None) and ((not (xct_so(a) is None)) or (not (xct_so(b) is None))))
         else rs
     )
-    return xct_with_po((
-        xct_with_rs(xct_const(((xct_ko(a) - xct_ko(b)) if al_truthy(sub_p) else (xct_ko(a) + xct_ko(b)))), rs2, so)
-        if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b)))
-        else xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)
-    ), xct_po_addsub(a, b, sub_p))
+    return xct_with_po((xct_with_rs(xct_const(((xct_ko(a) - xct_ko(b)) if al_truthy(sub_p) else (xct_ko(a) + xct_ko(b)))), rs2, so) if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b))) else (xct_with_nn(xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)) if ((not al_truthy(sub_p)) and al_truthy(xct_hz(a)) and al_truthy(xct_hz(b))) else xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so))), xct_po_addsub(a, b, sub_p))
 
 # Multiplication: trailing known-zero bits add up.
 def xct_mul(a, b):
@@ -338,7 +335,8 @@ def xct_shl_k(a, k: int):
     else:
         return xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, None, xct_rs(a), None)
 
-# Arithmetic (arith-p) or logical right shift by the constant k.
+# Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
+# non-negative (the sign bit shifted in by sar is 0).
 def xct_shr_k(a, k: int, arith_p: bool):
     fx = al_or(
         (al_bool((k >= 3)) if al_truthy(arith_p) else None),
@@ -353,7 +351,7 @@ def xct_shr_k(a, k: int, arith_p: bool):
         return xct_mk(xct_s(a), 0, 0, None, fx, rs, None)
     elif al_truthy(xct_hz(a)):
         return xct_mk(xct_s(a), ((xct_kz(a) >> (k & 63)) | (65535 ^ (65535 >> (k & 63)))), (xct_ko(a) >> (k & 63)), True, True, rs, None)
-    elif (al_truthy(arith_p) or (not al_truthy(xct_nn(a)))):
+    elif (not al_truthy(xct_nn(a))):
         return xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None)
     else:
         return xct_with_nn(xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None))
@@ -654,6 +652,12 @@ def xct_rt_kind(name: str):
         return "vset"
     elif al_equal(name, "rt_b_i64_vec_make"):
         return "vmake"
+    elif (al_equal(name, "rt_b_i64_vec_ntt") or al_equal(name, "rt_fbip_i64_vec_ntt")):
+        return "vntt"
+    elif (al_equal(name, "rt_b_bytes_keccak_f1600") or
+        al_equal(name, "rt_b_bytes_keccak_absorb") or
+        al_equal(name, "rt_b_bytes_keccak_sponge")):
+        return "keccak"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif (al_equal(name, "rt_fbip_strbuf_push_u56") or
@@ -661,7 +665,7 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_fbip_strbuf_push_u16") or
         al_equal(name, "rt_fbip_strbuf_push_byte")):
         return "sbpush"
-    elif al_equal(name, "rt_b_strbuf_to_str"):
+    elif (al_equal(name, "rt_b_strbuf_to_str") or al_equal(name, "rt_fbip_strbuf_to_str")):
         return "sbstr"
     elif (al_equal(name, "rt_w1d_vec_writable") or
         al_equal(name, "rt_w1d_strbuf_writable") or
@@ -672,6 +676,7 @@ def xct_rt_kind(name: str):
     elif (al_equal(name, "rt_prim_oob") or
         al_equal(name, "rt_b_error") or
         al_equal(name, "rt_sb_stack_err") or
+        al_equal(name, "rt_div_zero") or
         al_truthy(xav_str_starts_with_p(name, "rt_err_"))):
         return "abort"
     else:
@@ -725,6 +730,10 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), a1, ("index passed to " + name), where)
         c2 = xct_need_fixnum(c1, a2, name, where)
         return (xct_rg_write_loop(c2, xct_base_ids(a0), 16, xct_store_taint(c2, a2), xct_fixnum_p(a2)), a0)
+    elif al_equal(kind, "vntt"):
+        return xct_rt_ntt(c, name, args, site, where)
+    elif al_equal(kind, "keccak"):
+        return xct_rt_keccak(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
         c1 = xct_need_fixnum(xct_need_pub(c, a0, ("allocation length passed to " + name), where), a1, name, where)
         return (xct_rg_put(c1, site, None, xct_s(a1), xct_fixnum_p(a1), "i64vec"), xct_ptr_av(site, "i64vec"))
@@ -737,7 +746,48 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         c1 = xct_need_pub(c, a0, ("buffer pointer passed to " + name), where)
         ms, mfx = xct_rg_read_loop(c1, xct_base_ids(a0), 8, None, True)
         cs, cfx = xct_rg_read_loop(c1, xct_base_ids(a0), 24, None, True)
-        return (xct_rg_put(c1, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+        return (xct_rg_put((
+            xct_viol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
+            if al_truthy(ms)
+            else c1
+        ), site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+
+# CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
+# public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
+# input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+# raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
+def xct_rt_ntt(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), xct_arg(args, 1), ("mode passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), ("offset passed to " + name), where), xct_arg(args, 3), ("polynomial count passed to " + name), where)
+    ms, mfx = xct_rg_read_loop(c2, xct_base_ids(a0), 8, None, True)
+    s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
+    c3 = (xct_viol(c2, (where + ": secret vector length passed to " + name)) if al_truthy(ms) else c2)
+    if al_equal(name, "rt_fbip_i64_vec_ntt"):
+        return (xct_rg_write_loop(c3, xct_base_ids(a0), 16, s, fx), a0)
+    else:
+        return (xct_rg_put(c3, site, None, s, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
+
+# CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
+# rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
+# permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    na = (1 if al_equal(name, "rt_b_bytes_keccak_f1600") else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
+    c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
+    c2 = (
+        c1
+        if (na < 3)
+        else xct_need_pub(xct_need_pub(c1, xct_arg(args, 1), ("rate passed to " + name), where), xct_arg(args, 2), ("domain byte passed to " + name), where)
+    )
+    c3 = (
+        c2
+        if (na < 4)
+        else xct_need_pub(c2, xct_arg(args, 3), ("output length passed to " + name), where)
+    )
+    ms, mfx = xct_rg_read_loop(c3, xct_base_ids(a0), 8, None, True)
+    cs, cfx = xct_rg_read_loop(c3, xct_base_ids(a0), 16, None, True)
+    return (xct_rg_put((xct_viol(c3, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c3), site, None, cs, None, "str"), xct_ptr_av(site, "str"))
 
 # Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
 # Helpers without a summary fail closed when any input (or anything it points to) is secret.
@@ -1229,6 +1279,21 @@ def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         c1 = (c if (orig is None) else xct_loc_alias(c, dst, orig))
         return xct_def(c1, dst, xct_shr_k(a, k, al_equal(op, "l.sar")))
 
+# Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
+# and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+def xct_add_nn(c: XaiCfgMap, xa, a, xb, b):
+    r = xct_addsub(a, b, None)
+    ub_p = (lambda x, v: (
+        (symbolp(x) and (al_bool((not (x is None))) and al_bool((("ub:" + str(x)) in c.get("facts")))))
+        if al_truthy(xct_nn(v))
+        else None
+    ))
+    if ((al_truthy(ub_p(xa, a)) and al_truthy(xct_known_p(b)) and al_truthy(xct_nn(b))) or
+        (al_truthy(ub_p(xb, b)) and al_truthy(xct_known_p(a)) and al_truthy(xct_nn(a)))):
+        return xct_with_nn(r)
+    else:
+        return r
+
 # Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     a = xct_opnd(c, nth(0, args))
@@ -1236,7 +1301,7 @@ def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     if (not al_truthy(xct_all_p([a, b]))):
         return c
     elif (al_equal(op, "l.add") or al_equal(op, "l.ptr.add")):
-        return xct_def(c, dst, xct_addsub(a, b, None))
+        return xct_def(c, dst, xct_add_nn(c, nth(0, args), a, nth(1, args), b))
     elif al_equal(op, "l.sub"):
         return xct_def(c, dst, xct_addsub(a, b, True))
     elif al_equal(op, "l.mul"):
@@ -1428,12 +1493,18 @@ def xct_float_op_p(op: str) -> bool:
                             (
                                 al_equal(op, "l.fmsub") or
                                 (
-                                    al_equal(op, "l.fcmp") or
+                                    al_equal(op, "l.fmin") or
                                     (
-                                        al_equal(op, "l.cvt.i64.f64") or
+                                        al_equal(op, "l.fmax") or
                                         (
-                                            al_equal(op, "l.cvt.f64.i64") or
-                                            (al_equal(op, "l.cvt.f32.f64") or al_equal(op, "l.cvt.f64.f32"))
+                                            al_equal(op, "l.fcmp") or
+                                            (
+                                                al_equal(op, "l.cvt.i64.f64") or
+                                                (
+                                                    al_equal(op, "l.cvt.f64.i64") or
+                                                    (al_equal(op, "l.cvt.f32.f64") or al_equal(op, "l.cvt.f64.f32"))
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -1591,13 +1662,36 @@ def xct_eval_inst(c: XaiCfgMap, ins) -> XaiCfgMap:
     else:
         return xct_viol(c_2, (xct_where(c_2) + ": unmodeled AIR-L opcode " + op + " (fail closed)"))
 
-# Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+# True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+def xct_fix_mul_no_ovf_p(a, b) -> bool:
+    return (
+        (
+            (al_bool((xct_ko(b) >= 0)) and al_bool((xct_ko(b) <= 8)))
+            if al_truthy(xct_known_p(b))
+            else None
+        )
+        if al_truthy(xct_fx(a))
+        else None
+    )
+
+# Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+# (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 def xct_eval_multi(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
     avs = xct_opnds(c, args)
-    if al_truthy(xct_all_p(avs)):
-        return xct_def_dsts(c, dsts, xct_data(avs))
-    else:
+    if (not al_truthy(xct_all_p(avs))):
         return c
+    elif (al_equal(op, "l.mul.ovf") and
+        al_num_eq(xav_list_len(dsts), 2) and
+        al_num_eq(xav_list_len(avs), 2) and
+        (al_truthy(xct_fix_mul_no_ovf_p(nth(0, avs), nth(1, avs))) or
+            al_truthy(xct_fix_mul_no_ovf_p(nth(1, avs), nth(0, avs))))):
+        a = nth(0, avs)
+        b = nth(1, avs)
+        prod = (xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b)))
+        c1 = xct_def(c, head(nth(0, dsts)), prod)
+        return xct_def(c1, head(nth(1, dsts)), xct_const(0))
+    else:
+        return xct_def_dsts(c, dsts, xct_data(avs))
 
 # A secret store into the thread control block would make later runtime decisions secret: fail closed.
 def xct_eval_tcstore(c: XaiCfgMap, args: list[Any]):
@@ -1751,8 +1845,9 @@ def xct_eval_br(c: XaiCfgMap, args: list[Any]) -> XaiCfgMap:
         else:
             return xct_edge(c2, head(r2), tail(r2), tail(fs))
 
-# Non-negativity facts a br on an unsigned compare establishes: (then-names . else-names). x <u n or x <=u n with n
-# non-negative proves x non-negative on the edge where the comparison holds.
+# Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
+# non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
+# x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
 def xct_br_facts(c: XaiCfgMap, cond_x) -> tuple[list[Any], list[Any]]:
     d = (
         c.get("cdefs").get(str(cond_x))
@@ -1767,6 +1862,12 @@ def xct_br_facts(c: XaiCfgMap, cond_x) -> tuple[list[Any], list[Any]]:
         return cons([nth(1, d)], None)
     elif (al_equal(head(d), "uge") or al_equal(head(d), "ugt")):
         return cons(None, [nth(1, d)])
+    elif (not al_truthy(xct_known_p(nth(2, d)))):
+        return cons(None, None)
+    elif (al_equal(head(d), "lt") or al_equal(head(d), "le")):
+        return cons([("ub:" + nth(1, d))], None)
+    elif (al_equal(head(d), "ge") or al_equal(head(d), "gt")):
+        return cons(None, [("ub:" + nth(1, d))])
     else:
         return cons(None, None)
 
@@ -1839,7 +1940,16 @@ def xct_run_block(c: XaiCfgMap, b) -> XaiCfgMap:
         al_at(b, 2)
     )
     inf = al_map_get_or(c.get("bfacts"), al_at(b, 0), {})
-    facts = xav_list_fold((lambda acc, k: (acc if (k in defs) else map_put(acc, k, True))), {}, map_keys(inf))
+    facts = xav_list_fold(
+        (lambda acc, k: (
+            acc
+            if ((k in defs) or
+                (al_truthy(xav_str_starts_with_p(k, "ub:")) and (al_sub(k, 3, al_len(k)) in defs)))
+            else map_put(acc, k, True)
+        )),
+        {},
+        map_keys(inf)
+    )
     c1 = map_put(map_put(map_put(map_put(map_put(c, "blk", al_at(b, 0)), "loc", {}), "bdefs", defs), "facts", facts), "cdefs", {})
     return xct_eval_term(xav_list_fold((lambda acc, ins: xct_eval_inst(acc, ins)), c1, al_at(b, 2)), al_at(b, 3))
 
@@ -1915,9 +2025,11 @@ def xct_get_parsed(c: XaiCfgMap, name: str):
         pf = xct_parse_func(c.get("fns").get(name))
         return (map_put(c, "pfs", map_put(c.get("pfs"), name, pf)), pf)
 
-# Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+# Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+# once a function has many contexts, bounding recursion: the widened values range over a finite set.
 def xct_widen(v):
-    return xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v))
+    p = xct_po(v)
+    return xct_with_po(xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v)), (p if (numberp(p) and (p >= 0) and (p < 8)) else None))
 
 # Serialize an argument list into a context key suffix.
 def xct_ser_list(avs: list[Any]) -> str:

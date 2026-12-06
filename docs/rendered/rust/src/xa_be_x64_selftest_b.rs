@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1911,8 +1911,10 @@ pub fn xa_be_x64_mmio_selftest() -> Val {
         (xa_be_x64_chk_one_inst(vec![186, 1], 0, None)).is_none() &&
         (xa_be_x64_chk_one_inst(vec![186, 2], 0, None)).is_none() &&
         (!(xa_be_x64_chk_one_inst(vec![186, 3], 0, None)).is_none()) &&
-        (!(xa_be_x64_chk_one_inst(vec![184, 0, 1], 0, None)).is_none()) &&
-        (!(xa_be_x64_chk_one_inst(vec![185, 0, 1], 0, None)).is_none())) {
+        (xa_be_x64_chk_one_inst(vec![184, 0, 1], 0, None)).is_none() &&
+        (xa_be_x64_chk_one_inst(vec![185, 8, 1], 0, None)).is_none() &&
+        (xa_inst_size(vec![184, 0, 1], 0) == 4) &&
+        (xa_inst_size(vec![185, 8, 1], 0) == 5)) {
         true
     } else {
         panic!("{}", "x64 selftest: MMIO volatile load/store and op 186 fence regression");

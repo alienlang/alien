@@ -1,6 +1,9 @@
-# [Alien pure view (python) | 93 fns, 2 structs | 21 effectful]
+# [Alien pure view (python) | 92 fns, 2 structs | 21 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Annotated, Any
+def map_put(m, k, v): return {**m, k: v}
+def cons(a, b): return (a, b)
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -50,13 +53,22 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_parse
 
-# export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 import acr_net as net
 
 import acr_tls as tls
 
 import acr_http_tls_buf
+
+# Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
+type AcrHttpParse__HttpHeaders = dict[str, str | list[str]]
+
+# Per-server HTTP/1.1 connection and framing configuration.
+type AcrHttpParse__HttpCfg = Annotated[dict[_AlSym, Any], "record :max-body-bytes i64, :max-header-bytes i64, :max-keep-alive-requests i64, :read-timeout-ms i64, :write-timeout-ms i64"]
+
+# Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers.
+type AcrHttpParse__HttpParseReq = Annotated[dict[_AlSym, Any], "record :body str, :fd i64, :headers httpheaders, :keep-alive bool, :method str, :path str, :query str, \":tls-conn\"?: tls.Tlsconnection, :version str, :write-timeout-ms i64"]
 
 # Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
 # detail), and rest the bytes already buffered past them.
@@ -113,39 +125,10 @@ def acr_http_parse__ows_byte_p(b: int) -> bool:
         (al_bool(al_num_eq(b, 9)) or (al_bool(al_num_eq(b, 13)) or al_bool(al_num_eq(b, 10))))
     )
 
-# Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n.
-# local
-def acr_http_parse__find_upper_loop(s: str, i: int, n: int) -> int:
-    if (i >= n):
-        return n
-    elif al_truthy((lambda b: (al_bool((b >= 65)) and al_bool((b <= 90))))(al_at(s, i))):
-        return i
-    else:
-        return acr_http_parse__find_upper_loop(s, al_wrap((i + 1)), n)
-
-# Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
-# local
-def acr_http_parse__lower_chunks_loop(s: str, i: int, n: int, acc: list[str]) -> str:
-    if (i >= n):
-        return bytes_concat(reverse(acc))
-    else:
-        u = acr_http_parse__find_upper_loop(s, i, n)
-        if (u >= n):
-            return bytes_concat(reverse((cons(al_sub(s, i, n), acc) if (n > i) else acc)))
-        else:
-            acc1 = (cons(al_sub(s, i, u), acc) if (u > i) else acc)
-            lb = bytes_byte(al_wrap((al_at(s, u) + 32)))
-            return acr_http_parse__lower_chunks_loop(s, al_wrap((u + 1)), n, cons(lb, acc1))
-
-# Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase.
+# Lowercase field bytes without building and concatenating intermediate lists of chunks.
 # local
 def acr_http_parse__ascii_lower(s: str) -> str:
-    n = al_len(s)
-    u = acr_http_parse__find_upper_loop(s, 0, n)
-    if (u >= n):
-        return s
-    else:
-        return acr_http_parse__lower_chunks_loop(s, 0, n, None)
+    return bytes_ascii_downcase(s)
 
 # Advances index i past leading HTTP optional whitespace.
 # local
@@ -437,51 +420,51 @@ def acr_http_parse__eq_ci_slice_p(raw: str, lo: int, hi: int, target: str) -> bo
         else None
     )
 
-# Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
+# Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy.
 # local
-def acr_http_parse__intern_header_name(raw: str, lo: int, hi: int) -> str:
-    n = al_wrap((hi - lo))
-    if al_num_eq(n, 4):
+def acr_http_parse__common_header_name(raw: str, lo: int, hi: int) -> str | None:
+    __xar_case_k = al_wrap((hi - lo))
+    if al_equal(__xar_case_k, 4):
         if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "host")):
             return "host"
         else:
-            return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
-    elif al_num_eq(n, 6):
+            return None
+    elif al_equal(__xar_case_k, 6):
         if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "accept")):
             return "accept"
         else:
-            return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
-    elif al_num_eq(n, 10):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "connection")):
-            return "connection"
-        elif al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "user-agent")):
+            return None
+    elif al_equal(__xar_case_k, 10):
+        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "user-agent")):
             return "user-agent"
+        elif al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "connection")):
+            return "connection"
         elif al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "set-cookie")):
             return "set-cookie"
         else:
-            return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
-    elif al_num_eq(n, 12):
+            return None
+    elif al_equal(__xar_case_k, 12):
         if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "content-type")):
             return "content-type"
         else:
-            return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
-    elif al_num_eq(n, 14):
+            return None
+    elif al_equal(__xar_case_k, 14):
         if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "content-length")):
             return "content-length"
         else:
-            return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
-    elif al_num_eq(n, 15):
+            return None
+    elif al_equal(__xar_case_k, 15):
         if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "accept-encoding")):
             return "accept-encoding"
         else:
-            return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
-    elif al_num_eq(n, 17):
+            return None
+    elif al_equal(__xar_case_k, 17):
         if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "transfer-encoding")):
             return "transfer-encoding"
         else:
-            return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
+            return None
     else:
-        return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
+        return None
 
 # Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
 # local
@@ -548,6 +531,17 @@ def acr_http_parse__token_loop(s: str, i: int, n: int) -> bool:
 def acr_http_parse__token_range_p(s: str, lo: int, hi: int) -> bool:
     return (acr_http_parse__token_loop(s, lo, hi) if (lo < hi) else None)
 
+# Validate unknown field names before normalizing; a known name already proves token syntax.
+# local
+def acr_http_parse__parse_header_name(raw: str, lo: int, hi: int) -> str | None:
+    known = acr_http_parse__common_header_name(raw, lo, hi)
+    if al_truthy(known):
+        return known
+    elif al_truthy(acr_http_parse__token_range_p(raw, lo, hi)):
+        return acr_http_parse__ascii_lower(al_sub(raw, lo, hi))
+    else:
+        return None
+
 # Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL).
 # local
 def acr_http_parse__atom_loop(s: str, i: int, n: int) -> bool:
@@ -613,56 +607,60 @@ def acr_http_parse__dup_chunks_loop(rev_extras: list[str], acc: list[str]) -> li
 # Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
 # a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
 # local
-def acr_http_parse__merge_dups_loop[V](acc0: dict[str, V], dups: dict[str, list[str]], keys: list[str]) -> dict[str, V]:
-    acc = (sym("acc") if al_num_eq(0, 1) else acc0)
+def acr_http_parse__merge_dups_loop(acc: AcrHttpParse__HttpHeaders, dups: dict[str, list[str]], keys: list[str]) -> AcrHttpParse__HttpHeaders:
     if (keys is None):
         return acc
     else:
         k = head(keys)
+        cur = acc.get(k)
+        first = (cur if stringp(cur) else "")
         nv = (
-            cons(acc.get(k), reverse(dups.get(k)))
+            cons(first, reverse(dups.get(k)))
             if al_equal(k, "set-cookie")
-            else bytes_concat(cons(acc.get(k), acr_http_parse__dup_chunks_loop(dups.get(k), None)))
+            else bytes_concat(cons(first, acr_http_parse__dup_chunks_loop(dups.get(k), None)))
         )
         return acr_http_parse__merge_dups_loop(map_put(acc, k, nv), dups, tail(keys))
 
 # Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-# fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
-# Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
-# non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
-# rejects duplicate Host fields on requests.
+# fields as merge-dups-loop does. Allocate the duplicate buffer only when a field repeats.
+# The first CR must be followed by LF within the range; token and value checks reject bare LF and
+# obs-fold. The final field line ends at n because the caller has already found the head delimiter.
 # local
-def acr_http_parse__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str], dups: dict[str, list[str]], ndups: int, reject_dup_host: bool) -> dict[str, str] | None:
+def acr_http_parse__parse_headers_loop(raw: str, pos: int, n: int, acc: AcrHttpParse__HttpHeaders, dups: dict[str, list[str]] | None, reject_dup_host: bool) -> AcrHttpParse__HttpHeaders | None:
     if (pos >= n):
-        if al_num_eq(ndups, 0):
+        if (dups is None):
             return acc
         else:
             return acr_http_parse__merge_dups_loop(acc, dups, map_keys(dups))
     else:
-        crlf = string_find(raw, "\r\n", pos)
-        eol = (crlf if (crlf >= 0) else n)
-        next_pos = (al_wrap((crlf + 2)) if (crlf >= 0) else n)
-        if al_num_eq(eol, pos):
-            return acr_http_parse__parse_headers_loop(raw, next_pos, n, acc, dups, ndups, reject_dup_host)
+        cr = bytes_find_byte(raw, pos, 13)
+        eol = (cr if ((cr >= 0) and (cr < n)) else n)
+        next_pos = al_wrap((eol + 2))
+        if ((eol < n) and
+            ((al_wrap((eol + 1)) >= n) or (not al_num_eq(al_at(raw, al_wrap((eol + 1))), 10)))):
+            return None
+        elif al_num_eq(eol, pos):
+            return acr_http_parse__parse_headers_loop(raw, next_pos, n, acc, dups, reject_dup_host)
         else:
             colon = bytes_find_byte(raw, pos, 58)
-            if ((colon < 0) or
-                (colon >= eol) or
-                (not al_truthy(acr_http_parse__token_range_p(raw, pos, colon))) or
-                (not al_truthy(acr_http_parse__no_ctl_loop(raw, al_wrap((colon + 1)), eol)))):
+            k = (
+                acr_http_parse__parse_header_name(raw, pos, colon)
+                if ((colon > pos) and (colon < eol))
+                else None
+            )
+            if ((k is None) or (not al_truthy(acr_http_parse__no_ctl_loop(raw, al_wrap((colon + 1)), eol)))):
                 return None
             else:
-                k = acr_http_parse__intern_header_name(raw, pos, colon)
                 vlo = acr_http_parse__trim_left_idx(raw, al_wrap((colon + 1)), eol)
                 vhi = acr_http_parse__trim_right_idx(raw, vlo, eol)
                 v = (al_sub(raw, vlo, vhi) if (vlo < vhi) else "")
-                if (k in acc):
-                    if (al_truthy(reject_dup_host) and al_equal(k, "host")):
-                        return None
-                    else:
-                        return acr_http_parse__parse_headers_loop(raw, next_pos, n, acc, map_put(dups, k, cons(v, (dups.get(k) if (k in dups) else None))), al_wrap((ndups + 1)), reject_dup_host)
+                if (acc.get(k) is None):
+                    return acr_http_parse__parse_headers_loop(raw, next_pos, n, map_put(acc, k, v), dups, reject_dup_host)
+                elif (al_truthy(reject_dup_host) and al_equal(k, "host")):
+                    return None
                 else:
-                    return acr_http_parse__parse_headers_loop(raw, next_pos, n, map_put(acc, k, v), dups, ndups, reject_dup_host)
+                    extras = ({} if (dups is None) else dups)
+                    return acr_http_parse__parse_headers_loop(raw, next_pos, n, acc, map_put(extras, k, cons(v, extras.get(k))), reject_dup_host)
 
 # Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
 # local
@@ -705,32 +703,49 @@ def acr_http_parse__http1_version_range_p(raw: str, lo: int, hi: int) -> bool:
         else None
     )
 
-# Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
-# Other methods still require a token, and all targets and versions receive the same checks.
+# Validate the bounded request target while finding its first '?'. Return end when there is no query.
+# local
+def acr_http_parse__request_query_offset(raw: str, pos: int, end: int) -> int:
+    if (pos >= end):
+        return end
+    else:
+        b = al_at(raw, pos)
+        if ((b <= 32) or al_num_eq(b, 127)):
+            return -1
+        elif al_num_eq(b, 63):
+            if al_truthy(acr_http_parse__atom_loop(raw, al_wrap((pos + 1)), end)):
+                return pos
+            else:
+                return -1
+        else:
+            return acr_http_parse__request_query_offset(raw, al_wrap((pos + 1)), end)
+
+# The fixed-width HTTP version places the second space without scanning the target twice.
+# GET/HEAD prove their method token by matching the literal; other methods still need validation.
 # local
 def acr_http_parse__parse_request_line_range(raw: str, start: int, n: int) -> AcrHttpParse__ReqLine:
     known = ("GET" if al_truthy(string_eq_at(raw, start, "GET ")) else ("HEAD" if al_truthy(string_eq_at(raw, start, "HEAD ")) else None))
     sp1 = (bytes_find_byte(raw, start, 32) if (known is None) else al_wrap((start + al_len(known))))
-    if ((sp1 <= start) or (sp1 >= n)):
+    tlo = al_wrap((sp1 + 1))
+    sp2 = al_wrap((n - 9))
+    if (not ((sp1 > start) and
+        (tlo < sp2) and
+        al_num_eq(al_at(raw, sp2), 32) and
+        (al_truthy(known) or al_truthy(acr_http_parse__token_range_p(raw, start, sp1))) and
+        al_truthy(acr_http_parse__http1_version_range_p(raw, al_wrap((sp2 + 1)), n)))):
         return [sym("err"), "bad request line", "", "", ""]
     else:
-        sp2 = bytes_find_byte(raw, al_wrap((sp1 + 1)), 32)
-        if ((sp2 <= al_wrap((sp1 + 1))) or (al_wrap((sp2 + 1)) >= n)):
+        qidx = acr_http_parse__request_query_offset(raw, tlo, sp2)
+        if (qidx < 0):
             return [sym("err"), "bad request line", "", "", ""]
         else:
-            tlo = al_wrap((sp1 + 1))
-            if (not (((not (known is None)) or al_truthy(acr_http_parse__token_range_p(raw, start, sp1))) and
-                al_truthy(acr_http_parse__atom_loop(raw, tlo, sp2)) and
-                al_truthy(acr_http_parse__http1_version_range_p(raw, al_wrap((sp2 + 1)), n)))):
-                return [sym("err"), "bad request line", "", "", ""]
-            else:
-                method = (acr_http_parse__intern_method(raw, start, sp1) if (known is None) else known)
-                qidx = bytes_find_byte(raw, tlo, 63)
-                has_q = (al_bool((qidx >= tlo)) and al_bool((qidx < sp2)))
-                path = (al_sub(raw, tlo, qidx) if al_truthy(has_q) else al_sub(raw, tlo, sp2))
-                query = (al_sub(raw, al_wrap((qidx + 1)), sp2) if al_truthy(has_q) else "")
-                version = acr_http_parse__intern_version(raw, al_wrap((sp2 + 1)), n)
-                return [sym("ok"), method, path, query, version]
+            return [
+                sym("ok"),
+                (acr_http_parse__intern_method(raw, start, sp1) if (known is None) else known),
+                al_sub(raw, tlo, qidx),
+                ("" if al_num_eq(qidx, sp2) else al_sub(raw, al_wrap((qidx + 1)), sp2)),
+                acr_http_parse__intern_version(raw, al_wrap((sp2 + 1)), n)
+            ]
 
 # Returns t if s[lo..hi) is an exact 3-digit HTTP status code in 100..999.
 # local
@@ -800,9 +815,10 @@ def acr_http_parse__header_has_token_ci_p(val: str, target_lower: str) -> bool:
 
 # Determines whether an HTTP connection should be kept alive given version and lowercased headers.
 # local
-def acr_http_parse__should_keep_alive_p(version: str, headers: dict[str, str]) -> bool:
-    conn = (headers.get("connection") if ("connection" in headers) else "")
-    if al_num_eq(al_len(conn), 0):
+def acr_http_parse__should_keep_alive_p(version: str, headers: AcrHttpParse__HttpHeaders) -> bool:
+    conn0 = headers.get("connection")
+    conn = (conn0 if stringp(conn0) else "")
+    if ((conn is None) or al_num_eq(al_len(conn), 0)):
         return al_bool((not al_equal(version, "HTTP/1.0")))
     elif (al_equal(conn, "keep-alive") or al_equal(conn, "Keep-Alive")):
         return True
@@ -987,10 +1003,13 @@ def acr_http_parse__target_authority_p(method: str, path: str) -> bool:
 # Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
 # may carry an explicitly empty value. The header parser has already removed outer OWS.
 # local
-def acr_http_parse__request_host_ok_p(version: str, method: str, path: str, headers: dict[str, str]) -> bool:
+def acr_http_parse__request_host_ok_p(version: str, method: str, path: str, headers: AcrHttpParse__HttpHeaders) -> bool:
     host = headers.get("host")
-    if (host is None):
-        return al_equal(version, "HTTP/1.0")
+    if (not stringp(host)):
+        if (host is None):
+            return al_equal(version, "HTTP/1.0")
+        else:
+            return None
     else:
         n = al_len(host)
         if al_num_eq(n, 0):
@@ -1534,7 +1553,7 @@ def acr_http_parse__http_header_has_token_ci_p(val: str, target_lower: str) -> b
     return acr_http_parse__header_has_token_ci_p(val, target_lower)
 
 # Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p).
-def acr_http_parse__http_should_keep_alive_p(version: str, headers: dict[str, str]) -> bool:
+def acr_http_parse__http_should_keep_alive_p(version: str, headers: AcrHttpParse__HttpHeaders) -> bool:
     return acr_http_parse__should_keep_alive_p(version, headers)
 
 # True when an HTTP head block has no NUL byte and no bare CR or bare LF (exported head-framing-ok-p).
@@ -1542,8 +1561,8 @@ def acr_http_parse__http_head_framing_ok_p(blk: str) -> bool:
     return acr_http_parse__head_framing_ok_p(blk)
 
 # Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
-def acr_http_parse__http_parse_headers(raw: str, pos: int, n: int) -> dict[str, str] | None:
-    return acr_http_parse__parse_headers_loop(raw, pos, n, {}, {}, 0, None)
+def acr_http_parse__http_parse_headers(raw: str, pos: int, n: int) -> AcrHttpParse__HttpHeaders | None:
+    return acr_http_parse__parse_headers_loop(raw, pos, n, {}, None, None)
 
 # Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
 # !caps: !io
@@ -1555,19 +1574,12 @@ def acr_http_parse__http_read_exact_body(fd: int, buf: str, want: int, timeout_m
 def acr_http_parse__http_read_chunked(fd: int, buf: str, max_body: int, timeout_ms: int) -> AcrHttpParse__RdRes:
     return acr_http_parse__read_chunked_loop(fd, buf, max_body, timeout_ms, 0, None)
 
-# Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-# to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-# local
-def acr_http_parse__hrec[U, V](m: dict[str, U]) -> dict[str, V]:
-    e = (sym("hrec") if al_num_eq(0, 1) else m)
-    return e
-
 # Request result carries a cursor into the unread buffer and whether the complete head can be reused.
-type AcrHttpParse__TcpReq[V] = tuple[str, str, dict[str, V] | None, str, int, bool]
+type AcrHttpParse__TcpReq = tuple[str, str, AcrHttpParse__HttpParseReq | None, str, int, bool]
 
 # Reports a framing failure without retaining the rejected input.
 # local
-def acr_http_parse__tcp_req_error[V](tag: str, detail: str) -> AcrHttpParse__TcpReq[V]:
+def acr_http_parse__tcp_req_error(tag: str, detail: str) -> AcrHttpParse__TcpReq:
     return [tag, detail, None, "", 0, None]
 
 # Resolves framing before reading a request body. An empty field still counts as present.
@@ -1595,11 +1607,11 @@ def acr_http_parse__read_tcp_request_body(fd: int, rest: str, te: str | None, cl
 # Validates a delimited head and copies the unread suffix only for a framed body.
 # local
 # !caps: !io
-def acr_http_parse__parse_tcp_request[V](fd: int, raw: str, base: int, end: int, rd_tmo: int, cfg: dict[str, int]) -> AcrHttpParse__TcpReq[V]:
+def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd_tmo: int, cfg: AcrHttpParse__HttpCfg) -> AcrHttpParse__TcpReq:
     rline_end = string_find(raw, "\r\n", base)
     rl = acr_http_parse__parse_request_line_range(raw, base, rline_end)
     headers = (
-        acr_http_parse__parse_headers_loop(raw, al_wrap((rline_end + 2)), end, {}, {}, 0, True)
+        acr_http_parse__parse_headers_loop(raw, al_wrap((rline_end + 2)), end, {}, None, True)
         if al_eq(al_at(rl, 0), sym("ok"))
         else None
     )
@@ -1612,14 +1624,16 @@ def acr_http_parse__parse_tcp_request[V](fd: int, raw: str, base: int, end: int,
     else:
         method = al_at(rl, 1)
         version = al_at(rl, 4)
-        te = headers.get("transfer-encoding")
+        te0 = headers.get("transfer-encoding")
+        te = (te0 if stringp(te0) else None)
         has_te = al_bool((not (te is None)))
         ka = (
             None
             if (al_truthy(has_te) and al_equal(version, "HTTP/1.0"))
             else acr_http_parse__should_keep_alive_p(version, headers)
         )
-        cl = headers.get("content-length")
+        cl0 = headers.get("content-length")
+        cl = (cl0 if stringp(cl0) else None)
         framed = (has_te if al_truthy(has_te) else al_bool((not (cl is None))))
         next = al_wrap((end + 4))
         br = (
@@ -1633,7 +1647,7 @@ def acr_http_parse__parse_tcp_request[V](fd: int, raw: str, base: int, end: int,
             return [
                 sym("ok"),
                 "",
-                acr_http_parse__hrec({
+                {
                     sym(":method"): method,
                     sym(":path"): al_at(rl, 2),
                     sym(":query"): al_at(rl, 3),
@@ -1643,7 +1657,7 @@ def acr_http_parse__parse_tcp_request[V](fd: int, raw: str, base: int, end: int,
                     sym(":fd"): fd,
                     sym(":keep-alive"): ka,
                     sym(":write-timeout-ms"): cfg.get(sym(":write-timeout-ms"))
-                }),
+                },
                 (raw if (br is None) else al_at(br, 2)),
                 (next if (br is None) else 0),
                 (
@@ -1668,7 +1682,7 @@ def acr_http_parse__parse_tcp_request[V](fd: int, raw: str, base: int, end: int,
 
 # Delimits the current request and dispatches it to the strict parser without copying the head.
 # !caps: !io
-def acr_http_parse__read_http_request[V](fd: int, buf: str, start: int, cfg: dict[str, int]) -> AcrHttpParse__TcpReq[V]:
+def acr_http_parse__read_http_request(fd: int, buf: str, start: int, cfg: AcrHttpParse__HttpCfg) -> AcrHttpParse__TcpReq:
     rd_tmo = cfg.get(sym(":read-timeout-ms"))
     hr = acr_http_parse__read_header_range(fd, buf, start, cfg.get(sym(":max-header-bytes")), rd_tmo, start)
     if al_eq(al_at(hr, 0), sym("ok")):
@@ -1679,7 +1693,7 @@ def acr_http_parse__read_http_request[V](fd: int, buf: str, start: int, cfg: dic
 # Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
 # or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
 # !caps: !io
-def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, cfg: dict[str, int]) -> tuple[str, str, dict[str, V] | None, str, tls.Tlsconnection]:
+def acr_http_parse__tls_read_http_request(conn: tls.Tlsconnection, buf: str, cfg: AcrHttpParse__HttpCfg) -> tuple[str, str, AcrHttpParse__HttpParseReq | None, str, tls.Tlsconnection]:
     max_hdr = cfg.get(sym(":max-header-bytes"))
     max_body = cfg.get(sym(":max-body-bytes"))
     rd_tmo = cfg.get(sym(":read-timeout-ms"))
@@ -1698,7 +1712,7 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                 else [sym("err"), "invalid header framing", "", "", ""]
             )
             headers = (
-                acr_http_parse__parse_headers_loop(hdr_block, hdr_start, hblen, {}, {}, 0, True)
+                acr_http_parse__parse_headers_loop(hdr_block, hdr_start, hblen, {}, None, True)
                 if al_eq(al_at(rl, 0), sym("ok"))
                 else None
             )
@@ -1719,7 +1733,8 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                     if (al_truthy(has_te) and al_equal(version, "HTTP/1.0"))
                     else acr_http_parse__should_keep_alive_p(version, headers)
                 )
-                te = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
+                te0 = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
+                te = (te0 if stringp(te0) else "")
                 has_cl = al_bool(("content-length" in headers))
                 if (al_truthy(has_te) and al_truthy(has_cl)):
                     return [sym("bad-request"), "conflicting transfer-encoding and content-length", None, "", c1]
@@ -1736,7 +1751,7 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                                 return [
                                     sym("ok"),
                                     "",
-                                    acr_http_parse__hrec({
+                                    {
                                         sym(":method"): method,
                                         sym(":path"): path,
                                         sym(":query"): query,
@@ -1747,12 +1762,13 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                                         sym(":tls-conn"): c2,
                                         sym(":keep-alive"): ka,
                                         sym(":write-timeout-ms"): wr_tmo
-                                    }),
+                                    },
                                     rest1,
                                     c2
                                 ]
                 elif al_truthy(has_cl):
-                    cl = acr_http_parse__parse_nonneg_int(headers.get("content-length"))
+                    cl0 = headers.get("content-length")
+                    cl = (acr_http_parse__parse_nonneg_int(cl0) if stringp(cl0) else -1)
                     if (cl < 0):
                         return [sym("bad-request"), "invalid content-length", None, "", c1]
                     elif (cl > max_body):
@@ -1767,7 +1783,7 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                                 return [
                                     sym("ok"),
                                     "",
-                                    acr_http_parse__hrec({
+                                    {
                                         sym(":method"): method,
                                         sym(":path"): path,
                                         sym(":query"): query,
@@ -1778,7 +1794,7 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                                         sym(":tls-conn"): c2,
                                         sym(":keep-alive"): ka,
                                         sym(":write-timeout-ms"): wr_tmo
-                                    }),
+                                    },
                                     rest1,
                                     c2
                                 ]
@@ -1786,7 +1802,7 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                     return [
                         sym("ok"),
                         "",
-                        acr_http_parse__hrec({
+                        {
                             sym(":method"): method,
                             sym(":path"): path,
                             sym(":query"): query,
@@ -1797,7 +1813,7 @@ def acr_http_parse__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, 
                             sym(":tls-conn"): c1,
                             sym(":keep-alive"): ka,
                             sym(":write-timeout-ms"): wr_tmo
-                        }),
+                        },
                         rest0,
                         c1
                     ]

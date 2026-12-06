@@ -15,6 +15,7 @@
 
 (import acr_net :as net)
 (import acr_http :as http)
+(import acr_tls :as tls)
 (import acr_supervisor :as sup)
 
 ;; Abort with a clear label when cond-ok is false.
@@ -369,7 +370,7 @@
                 (map ':acceptors n ':reuseport reuseport ':max-keep-alive-requests 50 ':max-header-bytes 1024)))
          (_up (assert-ok "multi start" (mapp srv)))
          (port (http/acr-http-port srv))
-         (lfds (get srv ':listeners))
+         (lfds (if (and (mapp srv) (has srv ':listeners)) (get srv ':listeners) nil))
          (accs (acceptor-pids srv))
          (me (self)))
     (assert-ok "multi ephemeral port" (and (> port 0) (< port 65536)))
@@ -397,7 +398,8 @@
         (assert-ok "stop closes live connection" (and (not (null rd)) (= (len rd) 0))))
       (net/acr-tcp-close idle))
     (assert-ok "acceptors exited" (all-down accs))
-    (assert-ok "supervisor and reaper exited" (all-down (list (get srv ':sup) (get srv ':reaper))))
+    (assert-ok "supervisor and reaper exited"
+      (and (mapp srv) (all-down (list (get srv ':sup) (get srv ':reaper)))))
     (assert-ok "stopped server refuses" (null (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
     ;; An exclusive bind succeeds only once every listener of the group is closed.
     (let ((again (net/acr-tcp-listen port)))
@@ -469,7 +471,8 @@
     (let ((made (await-floods 6 0)))
       (assert-ok "stop-race flood connected" (> made 0)))
     (assert-ok "stop-race acceptors exited" (all-down accs))
-    (assert-ok "stop-race supervisor and reaper exited" (all-down (list (get srv ':sup) (get srv ':reaper))))
+    (assert-ok "stop-race supervisor and reaper exited"
+      (and (mapp srv) (all-down (list (get srv ':sup) (get srv ':reaper)))))
     (let ((fds1 (open-fd-count)))
       (assert-ok (cat "stop-race descriptor leak: " (str fds0) " -> " (str fds1)) (<= fds1 fds0)))
     t))
@@ -481,6 +484,104 @@
     (progn
       (stop-race-round (+ 1 (mod n 8)) (= (mod n 2) 0))
       (stop-race-rounds (- n 1)))))
+
+;; Assert no stale stop-protocol notices remain in the caller's mailbox after acr-http-stop returns.
+(def- assert-no-stale-stop-msgs (label) (!io !actors)
+  (let ((stale (recv-match
+                 ((list 'reaper-drained _) 'reaper-drained)
+                 ((list 'sup-stopped _) 'sup-stopped)
+                 ((list 'reaper-stopped _) 'reaper-stopped)
+                 ((list 'down _ _) 'down)
+                 ((:after 0) nil))))
+    (assert-ok (cat label ": stale stop notice " (str stale)) (null stale))))
+
+;; Spawn n concurrent stoppers on srv and wait for all n to complete with zero stale notices.
+(def- spawn-stoppers (srv me n) (!io !actors !dyn)
+  (if (<= n 0)
+    t
+    (progn
+      (spawn (lambda ()
+               (assert-ok "peer stop ok" (http/acr-http-stop srv))
+               (assert-no-stale-stop-msgs "peer stop")
+               (send me (list 'peer-stop-done)))
+             nil)
+      (spawn-stoppers srv me (- n 1)))))
+
+;; Collect n peer-stop-done completions within timeout-ms.
+(def- await-stoppers (n timeout-ms) (!io !actors)
+  (if (<= n 0)
+    t
+    (progn
+      (assert-ok "concurrent stopper finished"
+        (recv-match
+          ((list 'peer-stop-done) t)
+          ((:after timeout-ms) nil)))
+      (await-stoppers (- n 1) timeout-ms))))
+
+;; Concurrent and sequential double acr-http-stop (HTTP and HTTPS) must complete promptly (no 10s-15s hang),
+;; leave zero stale mailbox messages, and leak zero descriptors.
+(def- check-double-stop () (!io !actors !dyn !fs-ro)
+  ;; 1. HTTP sequential double stop
+  (let* ((fds0 (open-fd-count))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/ds" (lambda (req) (http/acr-http-text 200 "ds")))))
+                (map ':acceptors 2)))
+         (_up (assert-ok "seq double-stop start" (mapp srv))))
+    (assert-ok "seq double-stop first" (http/acr-http-stop srv))
+    (assert-no-stale-stop-msgs "seq double-stop first")
+    (let ((t0 (sys-time-ns)))
+      (assert-ok "seq double-stop second" (http/acr-http-stop srv))
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "seq double-stop fast (" (str ms) " ms)") (< ms 250))))
+    (assert-no-stale-stop-msgs "seq double-stop second")
+    (assert-ok "seq double-stop no fd leak" (<= (open-fd-count) fds0)))
+  ;; 2. HTTP 8-way concurrent stop under active connect flood
+  (let* ((fds0 (open-fd-count))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/ds" (lambda (req) (http/acr-http-text 200 "ds")))))
+                (map ':acceptors 4)))
+         (_up (assert-ok "conc double-stop start" (mapp srv)))
+         (port (http/acr-http-port srv))
+         (me (self))
+         (dl (+ (sys-time-ns) 5000000000)))
+    (spawn (lambda () (flood-client me port dl 0)) nil)
+    (spawn (lambda () (flood-client me port dl 0)) nil)
+    (await-flood-up 2)
+    (nap-ms 2)
+    (let ((t0 (sys-time-ns)))
+      (spawn-stoppers srv me 7)
+      (assert-ok "conc double-stop self" (http/acr-http-stop srv))
+      (await-stoppers 7 2000)
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "conc 8-way double-stop fast (" (str ms) " ms)") (< ms 1000))))
+    (assert-no-stale-stop-msgs "conc double-stop self")
+    (assert-ok "conc double-stop flood connected" (> (await-floods 2 0) 0))
+    (assert-ok "conc double-stop no fd leak" (<= (open-fd-count) fds0)))
+  ;; 3. HTTPS sequential double stop and 4-way concurrent stop
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (routes (list (list "GET" "/ds" (lambda (req) (http/acr-http-text 200 "ds")))))
+         (fds0 (open-fd-count))
+         (srv1 (http/acr-https-serve-routes 0 routes (car cp) (cdr cp)))
+         (_u1 (assert-ok "https seq double-stop start" (mapp srv1))))
+    (assert-ok "https seq double-stop first" (http/acr-http-stop srv1))
+    (assert-no-stale-stop-msgs "https seq double-stop first")
+    (let ((t0 (sys-time-ns)))
+      (assert-ok "https seq double-stop second" (http/acr-http-stop srv1))
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "https seq double-stop fast (" (str ms) " ms)") (< ms 250))))
+    (assert-no-stale-stop-msgs "https seq double-stop second")
+    (assert-ok "https seq double-stop no fd leak" (<= (open-fd-count) fds0))
+    (let* ((fds1 (open-fd-count))
+           (srv2 (http/acr-https-serve-routes 0 routes (car cp) (cdr cp)))
+           (_u2 (assert-ok "https conc stop start" (mapp srv2)))
+           (me (self))
+           (t0 (sys-time-ns)))
+      (spawn-stoppers srv2 me 3)
+      (assert-ok "https conc stop self" (http/acr-http-stop srv2))
+      (await-stoppers 3 2000)
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "https conc 4-way stop fast (" (str ms) " ms)") (< ms 1000)))
+      (assert-no-stale-stop-msgs "https conc stop self")
+      (assert-ok "https conc stop no fd leak" (<= (open-fd-count) fds1))
+      t)))
 
 ;; Run every regression phase.
 (def xa-cli-main () (!io !actors !dyn !fs-ro)
@@ -502,6 +603,7 @@
     (check-multi-acceptor 4 nil)
     (check-multi-acceptor 1 t)
     (stop-race-rounds 24)
+    (check-double-stop)
     (net/acr-tcp-close lfd)
     (print "PASS t58_acr_http_crown")
     0))

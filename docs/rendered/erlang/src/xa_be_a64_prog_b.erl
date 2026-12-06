@@ -1201,7 +1201,8 @@ xa_be_a64_build_elf_from_cmod(Cmod0, Prof) ->
                 false -> xa_air_attach_prof_fids_loop(Lfuncs0, xa_cmod_xcmfuns(Cmod0p), TopFn, nil)
             end,
             FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0p), nil, nil),
-            URes = xa_be_a64_compile_mod_packed_par(al_car(FSp), FnLblMap, DataMap, Cmod0p, nil, nil),
+            UNhr = xa_be_a64_user_nhr_fns(al_car(FSp), Cmod0p),
+            URes = xa_be_a64_compile_mod_packed_par_nhr(al_car(FSp), FnLblMap, DataMap, Cmod0p, nil, nil, UNhr),
             UPl = case al_truthy(xa_air_err_p(URes)) of
                 true -> error(al_cdr(URes));
                 false -> al_cdr(URes)
@@ -1210,7 +1211,7 @@ xa_be_a64_build_elf_from_cmod(Cmod0, Prof) ->
             Cmod0c1 = al_nth(1, UPl),
             TRes = case al_null(al_cdr(FSp)) of
                 true -> xa_air_ok([nil, Cmod0c1]);
-                false -> xa_be_a64_compile_mod_packed_par(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, nil)
+                false -> xa_be_a64_compile_mod_packed_par_nhr(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, nil, UNhr)
             end,
             TPl = case al_truthy(xa_air_err_p(TRes)) of
                 true -> error(al_cdr(TRes));
@@ -1435,7 +1436,7 @@ xa_be_a64_emit_jit(CodeForms, DataForms, ExtTbl, Jitvbase) ->
     R1 = xa_be_a64_encode_loop(Wcode, 0, Jitvbase, Tbl2, nil),
     Padlen = (Dataoff - Codeend),
     R2 = xa_push_zeros_raw(Padlen, R1),
-    R3 = xa_be_a64_encode_loop(DataForms2, 0, Datavaddr, Tbl2, R2),
+    R3 = xa_be_a64_encode_loop_ex(DataForms2, 0, Datavaddr, Tbl2, nil, R2),
     Chunks = lists:reverse(R3),
     Totbytes = (Dataoff + Datasz),
     [Totbytes, Dataoff, Initaddr, Expaddr, Gsaddr, Geaddr, Chunks].
@@ -1847,11 +1848,14 @@ xa_be_a64_enc_data_xao_loop(Forms, Pos, Chs, Defs, Rel64s) ->
                     end,
                     Rel64s
                 );
-                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16 -> Pad = xa_be_a64_align_pad(
+                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
                     Pos,
-                    case (Op =:= align16) of
-                        true -> 16;
-                        false -> 8
+                    case (Op =:= align32) of
+                        true -> 32;
+                        false -> case (Op =:= align16) of
+                            true -> 16;
+                            false -> 8
+                        end
                     end
                 ),
                 xa_be_a64_enc_data_xao_loop(Rem, (Pos + Pad), xa_push_zeros_raw(Pad, Chs), Defs, Rel64s);

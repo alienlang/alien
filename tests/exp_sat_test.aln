@@ -466,12 +466,20 @@
 ;; Caps lo, lo + step, ... below hi.
 (def- caps ((lo i64) (hi i64) (step i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (caps (fx+ lo step) hi step))))
 
+;; Builds n/2 disjoint binary clauses (1 2), (3 4), ..., (n-1 n) over n distinct variables.
+(def- pair-clauses ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx> i n) v
+    (let ((p (fx* 3 (fxshr (fx- i 1) 1))))
+      (pair-clauses (put (put (put v p i) (fx+ p 1) (fx+ i 1)) (fx+ p 2) 0) (fx+ i 2) n))))
+
 ;; HIGH-1: no input raises or allocates far beyond its distinct variables; arenas honor the word cap.
 (def- resource-tests () -> (list str)
   (let* ((dup (sat/sat-solve-flat (d/make-flatcnf 1900000 950001 (padded 950000 1 1900000)) (full)))
          (dupm (sat/sat-run-model dup))
          (emp-cnf (d/make-flatcnf 1890390 950001 (padded 950000 0 1890390)))
          (emp (sat/sat-solve-flat emp-cnf (full)))
+         (tight-cnf (d/make-flatcnf 1000 500 (pair-clauses (i32-vec-make 1500 0) 1 1000)))
+         (tight-run (sat/sat-solve-flat tight-cnf (capped 65000 nil)))
          (php6 (flat 42 (pigeon 6))) (sweep (caps 2000 60000 1000)))
     (list (test (not (sat/sat-check-drat (parsed "p cnf 4000000 1\n1 0\n") "0\n")) "drat: declared 4M variables, one used")
           (test (sat/sat-check-drat (parsed "p cnf 4000000 2\n4000000 0\n-4000000 0\n") "0\n") "drat: sparse formula variables")
@@ -481,6 +489,8 @@
           (test (sat/sat-check-drat (parsed "p cnf 4000000 2\n5 0\n-5 0\n") "3999000 0\n0\n") "drat: fresh proof variable")
           (test (and (fx= (sat/satrun-status dup) 10) (fx= (car dupm) 1) (fx= (nth 1899999 dupm) 1900000)) "flat: duplicate clauses do not inflate")
           (test (and (fx= (sat/satrun-status emp) 20) (sat/sat-run-proof-ok emp-cnf emp)) "flat: empty clauses refute before allocation")
+          (test (and (fx= (sat/satrun-status tight-run) 10) (sat/sat-run-model-ok tight-cnf tight-run))
+                "flat: n=1000 binary clauses fit tight 65000-word budget")
           (test (flat-unknown php6 (capped 1000 t) "memory-limit") "flat: arena over the word cap")
           (test (flat-unknown php6 (capped -5 nil) "memory-limit") "flat: negative word cap")
           (test (fx> (cap-sweep php6 sweep t 0) 0) "flat: growth over the cap mid-search (logged)")

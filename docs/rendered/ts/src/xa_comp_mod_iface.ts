@@ -2646,6 +2646,8 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 160n:
     case 163n:
     case 168n:
+    case 184n:
+    case 185n:
     {
       return xaLeanPushRegreg(op, nth(1n, ins), nth(2n, ins), acc);
     }
@@ -3130,10 +3132,11 @@ export function xaCheckEncSizesLoop(insts: unknown, pos: unknown, codeend: unkno
 /** Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence. */
 export function xaCheckEncSizes(codeinsts: unknown): unknown {
   const ninsts = xaNormInsts(codeinsts);
-  const rel = xaRelaxCodeChunk(ninsts, 176n, 4194304n, null);
+  const codeoff = xaElfCodeOff();
+  const rel = xaRelaxCodeChunk(ninsts, codeoff, 4194304n, null);
   const codeend = head(rel);
   const tbl1 = nth(1n, rel);
   const rcode = nth(2n, rel);
-  return xaCheckEncSizesLoop(rcode, 176n, codeend, tbl1, 0n);
+  return xaCheckEncSizesLoop(rcode, codeoff, codeend, tbl1, 0n);
 }
 

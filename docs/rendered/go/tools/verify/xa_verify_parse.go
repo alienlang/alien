@@ -1167,6 +1167,7 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "catch-return") ||
 			alEqual(s, "apply") ||
 			alEqual(s, "funcall") ||
+			alEqual(s, "map-fold") ||
 			alEqual(s, "sys-argv") ||
 			alEqual(s, "sys-stat") ||
 			alEqual(s, "sys-lstat") ||

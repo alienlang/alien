@@ -461,6 +461,7 @@ xar_helper_names() ->
         "al_at",
         "al_vec_ref",
         "al_map_get_or",
+        "al_map_fold",
         "al_vec_get_or",
         "al_list_head_or",
         "al_div",
@@ -496,7 +497,7 @@ xar_helpers_used_loop(Hs, Body, Acc) ->
 xar_prelude_py(Used) ->
     xar_pjtr_m_prelude(
         Used,
-        [("sym")(("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n" ++ "    __slots__ = (\"name\",)\n" ++ "    def __init__(self, name): self.name = name\n" ++ "    def __repr__(self): return self.name\n" ++ "_al_syms = {}\n" ++ "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), ("al_truthy")("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), ("al_bool")("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), ("al_num_eq")("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), ("al_or")("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), ("al_eq")(("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), ("al_equal")(("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    if type(a) is not type(b): return None\n" ++ "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n" ++ "    if isinstance(a, dict):\n" ++ "        if len(a) != len(b): return None\n" ++ "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n" ++ "        for k, v in a.items():\n" ++ "            hit = bm.get((type(k), k))\n" ++ "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n" ++ "        return True\n" ++ "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n" ++ "    return True if a == b else None\n")), ("al_div")(("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n" ++ "    if type(a) is int and type(b) is int: return a // b\n" ++ "    if type(a) is float and type(b) is float:\n" ++ "        if b == 0.0:\n" ++ "            if a == 0.0 or a != a: return float(\"nan\")\n" ++ "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n" ++ "        return a / b\n" ++ "    raise TypeError(\"Cannot mix integer and float operands\")\n")), ("al_int")(("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" ++ "    if type(x) is int: return x\n" ++ "    if type(x) is float:\n" ++ "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n" ++ "        return int(x)\n" ++ "    if type(x) is str:\n" ++ "        i, n = 0, len(x)\n" ++ "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n" ++ "        j = i + 1 if i < n and x[i] in \"+-\" else i\n" ++ "        k = j\n" ++ "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n" ++ "        return int(x[i:k]) if k > j else 0\n" ++ "    raise TypeError(\"int: unsupported operand\")\n")), ("al_at")(("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" ++ "    if v is None: return None\n" ++ "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), ("al_len")(("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n" ++ "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), ("al_sub")(("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n" ++ "    if not isinstance(s, str): return s[i:j]\n" ++ "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), ("al_vec_ref")("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), ("al_map_get_or")(("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n" ++ "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n" ++ "    return m[k] if k in m else d\n")), ("al_vec_get_or")(("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n" ++ "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n" ++ "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n" ++ "    k = i + len(v) if i < 0 else i\n" ++ "    return v[k] if 0 <= k < len(v) else d\n")), ("al_list_head_or")(("def al_list_head_or(xs, d):  # head of list or default when empty\n" ++ "    if xs is None: return d\n" ++ "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n" ++ "    return d if len(xs) == 0 else xs[0]\n")), ("al_wrap")("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n")]
+        [("sym")(("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n" ++ "    __slots__ = (\"name\",)\n" ++ "    def __init__(self, name): self.name = name\n" ++ "    def __repr__(self): return self.name\n" ++ "_al_syms = {}\n" ++ "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), ("al_truthy")("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), ("al_bool")("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), ("al_num_eq")("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), ("al_or")("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), ("al_eq")(("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), ("al_equal")(("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    if type(a) is not type(b): return None\n" ++ "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n" ++ "    if isinstance(a, dict):\n" ++ "        if len(a) != len(b): return None\n" ++ "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n" ++ "        for k, v in a.items():\n" ++ "            hit = bm.get((type(k), k))\n" ++ "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n" ++ "        return True\n" ++ "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n" ++ "    return True if a == b else None\n")), ("al_div")(("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n" ++ "    if type(a) is int and type(b) is int: return a // b\n" ++ "    if type(a) is float and type(b) is float:\n" ++ "        if b == 0.0:\n" ++ "            if a == 0.0 or a != a: return float(\"nan\")\n" ++ "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n" ++ "        return a / b\n" ++ "    raise TypeError(\"Cannot mix integer and float operands\")\n")), ("al_int")(("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" ++ "    if type(x) is int: return x\n" ++ "    if type(x) is float:\n" ++ "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n" ++ "        return int(x)\n" ++ "    if type(x) is str:\n" ++ "        i, n = 0, len(x)\n" ++ "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n" ++ "        j = i + 1 if i < n and x[i] in \"+-\" else i\n" ++ "        k = j\n" ++ "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n" ++ "        return int(x[i:k]) if k > j else 0\n" ++ "    raise TypeError(\"int: unsupported operand\")\n")), ("al_at")(("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" ++ "    if v is None: return None\n" ++ "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), ("al_len")(("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n" ++ "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), ("al_sub")(("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n" ++ "    if not isinstance(s, str): return s[i:j]\n" ++ "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), ("al_vec_ref")("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), ("al_map_get_or")(("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n" ++ "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n" ++ "    return m[k] if k in m else d\n")), ("al_map_fold")(("def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry\n" ++ "    if not callable(fn): raise TypeError(\"map-fold: expected function\")\n" ++ "    if not isinstance(m, dict): raise TypeError(\"map-fold: expected map\")\n" ++ "    acc = init\n" ++ "    for k, v in m.items(): acc = fn(acc, k, v)\n" ++ "    return acc\n")), ("al_vec_get_or")(("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n" ++ "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n" ++ "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n" ++ "    k = i + len(v) if i < 0 else i\n" ++ "    return v[k] if 0 <= k < len(v) else d\n")), ("al_list_head_or")(("def al_list_head_or(xs, d):  # head of list or default when empty\n" ++ "    if xs is None: return d\n" ++ "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n" ++ "    return d if len(xs) == 0 else xs[0]\n")), ("al_wrap")("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n")]
     ).
 
 %% Emit JS or TypeScript implementations of the referenced `al_*` and `sym` helpers (BigInt
@@ -580,6 +581,9 @@ end ++ case maps:is_key("al_vec_ref", Used) of
 end ++ case maps:is_key("al_map_get_or", Used) of
     true -> ("function al_map_get_or(m" ++ A ++ ", k" ++ A ++ ", d" ++ A ++ ")" ++ R ++ " { // preserves nil values when key is present\n" ++ "  if (!(m instanceof Map)) throw new TypeError(\"map-get-or: expected map\");\n" ++ "  return m.has(k) ? m.get(k) : d;\n" ++ "}\n");
     false -> ""
+end ++ case maps:is_key("al_map_fold", Used) of
+    true -> ("function al_map_fold(fn" ++ A ++ ", init" ++ A ++ ", m" ++ A ++ ")" ++ R ++ " { // unordered fold calling fn(acc, k, v) for each entry\n" ++ "  if (typeof fn !== \"function\") throw new TypeError(\"map-fold: expected function\");\n" ++ "  if (!(m instanceof Map)) throw new TypeError(\"map-fold: expected map\");\n" ++ "  let acc = init;\n" ++ "  for (const [k, v] of m.entries()) acc = fn(acc, k, v);\n" ++ "  return acc;\n" ++ "}\n");
+    false -> ""
 end ++ case maps:is_key("al_vec_get_or", Used) of
     true -> ("function al_vec_get_or(v" ++ A ++ ", i" ++ A ++ ", d" ++ A ++ ")" ++ R ++ " { // negative i counts from the end; out of range returns default\n" ++ "  if (!Array.isArray(v)) throw new TypeError(\"vec-get-or: expected vec\");\n" ++ "  const idx = al_idx(i);\n" ++ "  const k = idx < 0 ? v.length + idx : idx;\n" ++ "  return (k >= 0 && k < v.length) ? v[k] : d;\n" ++ "}\n");
     false -> ""
@@ -610,9 +614,10 @@ xar_prelude_rust(Used) ->
     maps:is_key("al_at", Used) orelse
     maps:is_key("al_vec_ref", Used) orelse
     maps:is_key("al_map_get_or", Used) orelse
+    maps:is_key("al_map_fold", Used) orelse
     maps:is_key("al_vec_get_or", Used) orelse
     maps:is_key("al_list_head_or", Used)) of
-    true -> ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" ++ "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" ++ "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" ++ "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n");
+    true -> ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" ++ "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" ++ "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" ++ "// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n");
     false -> ""
 end ++ case maps:is_key("al_truthy", Used) of
     true -> ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" ++ "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" ++ "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" ++ "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" ++ "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" ++ "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" ++ "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" ++ "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n");
@@ -1772,63 +1777,66 @@ xar_render_primitive_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang) ->
                         true -> xar_t15_pjtr_render_get(Args, Env, Stbl, Lang);
                         false -> case (al_truthy(xar_str_eq2(Hn, "map-get-or", "get-or")) andalso (N =:= 3)) of
                             true -> xar_pjtr_m_call_list("al_map_get_or", Args, Env, Stbl, Lang);
-                            false -> case (al_truthy(xar_str_eq2(Hn, "vec-get-or", "pvec-get-or")) andalso (N =:= 3)) of
-                                true -> xar_pjtr_m_call_list("al_vec_get_or", Args, Env, Stbl, Lang);
-                                false -> case ((Hn =:= "list-head-or") andalso (N =:= 2)) of
-                                    true -> xar_pjtr_m_call_list("al_list_head_or", Args, Env, Stbl, Lang);
-                                    false -> case (al_truthy(xar_str_eq2(Hn, "map-put", "put")) andalso (N =:= 3)) of
-                                        true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-put", Env, Lang), Args, Env, Stbl, Lang);
-                                        false -> case (al_truthy(xar_str_eq2(Hn, "map-del", "del")) andalso (N =:= 2)) of
-                                            true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-del", Env, Lang), Args, Env, Stbl, Lang);
-                                            false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["slice", "substring", "sub"])) andalso (N =:= 3)) of
-                                                true -> S = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
-                                                I_1 = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
-                                                J = xar_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl, Lang),
-                                                case (Lang =:= "rust") of
-                                                    true -> ("(&" ++ S ++ "[" ++ I_1 ++ ".." ++ J ++ "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)");
-                                                    false -> ("al_sub(" ++ S ++ ", " ++ I_1 ++ ", " ++ J ++ ")")
-                                                end;
-                                                false -> case (al_truthy(xar_str_eq2(Hn, "char-code-at", "byte")) andalso (N =:= 2)) of
-                                                    true -> ("al_at(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ", " ++ xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang) ++ ")");
-                                                    false -> case (al_truthy(xar_pjtr_m_str_in(
-                                                            Hn,
-                                                            ["string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"]
-                                                        )) andalso
-                                                        (N =:= 1)) of
-                                                        true -> X = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                        case (Lang =:= "rust") of
-                                                            true -> (xar_wrap_recv(X) ++ ".len()");
-                                                            false -> ("al_len(" ++ X ++ ")")
-                                                        end;
-                                                        false -> case al_truthy(xar_str_eq2(Hn, "string-append", "cat")) of
-                                                            true -> Vals = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                            false -> case ((Hn =:= "map-fold") andalso (N =:= 3)) of
+                                true -> xar_pjtr_m_call_list("al_map_fold", Args, Env, Stbl, Lang);
+                                false -> case (al_truthy(xar_str_eq2(Hn, "vec-get-or", "pvec-get-or")) andalso (N =:= 3)) of
+                                    true -> xar_pjtr_m_call_list("al_vec_get_or", Args, Env, Stbl, Lang);
+                                    false -> case ((Hn =:= "list-head-or") andalso (N =:= 2)) of
+                                        true -> xar_pjtr_m_call_list("al_list_head_or", Args, Env, Stbl, Lang);
+                                        false -> case (al_truthy(xar_str_eq2(Hn, "map-put", "put")) andalso (N =:= 3)) of
+                                            true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-put", Env, Lang), Args, Env, Stbl, Lang);
+                                            false -> case (al_truthy(xar_str_eq2(Hn, "map-del", "del")) andalso (N =:= 2)) of
+                                                true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-del", Env, Lang), Args, Env, Stbl, Lang);
+                                                false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["slice", "substring", "sub"])) andalso (N =:= 3)) of
+                                                    true -> S = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
+                                                    I_1 = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
+                                                    J = xar_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl, Lang),
+                                                    case (Lang =:= "rust") of
+                                                        true -> ("(&" ++ S ++ "[" ++ I_1 ++ ".." ++ J ++ "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)");
+                                                        false -> ("al_sub(" ++ S ++ ", " ++ I_1 ++ ", " ++ J ++ ")")
+                                                    end;
+                                                    false -> case (al_truthy(xar_str_eq2(Hn, "char-code-at", "byte")) andalso (N =:= 2)) of
+                                                        true -> ("al_at(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ", " ++ xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang) ++ ")");
+                                                        false -> case (al_truthy(xar_pjtr_m_str_in(
+                                                                Hn,
+                                                                ["string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"]
+                                                            )) andalso
+                                                            (N =:= 1)) of
+                                                            true -> X = xar_render_expr(al_car(Args), Env, Stbl, Lang),
                                                             case (Lang =:= "rust") of
-                                                                true -> ("concat(" ++ string_join(Vals, ", ") ++ ")");
-                                                                false -> case (Vals =:= nil orelse Vals =:= []) of
-                                                                    true -> "\"\"";
-                                                                    false -> case al_null(al_cdr(Vals)) of
-                                                                        true -> al_car(Vals);
-                                                                        false -> ("(" ++ string_join(Vals, " + ") ++ ")")
-                                                                    end
-                                                                end
+                                                                true -> (xar_wrap_recv(X) ++ ".len()");
+                                                                false -> ("al_len(" ++ X ++ ")")
                                                             end;
-                                                            false -> case ((Hn =:= "str") andalso (N =:= 1)) of
-                                                                true -> X_1 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                xar_lang_case(
-                                                                    Lang,
-                                                                    ("str(" ++ X_1 ++ ")"),
-                                                                    ("al_str(" ++ X_1 ++ ")"),
-                                                                    (xar_wrap_recv(X_1) ++ ".to_string()")
-                                                                );
-                                                                false -> case (al_truthy(xar_str_eq2(Hn, "string-to-symbol", "sym")) andalso (N =:= 1)) of
-                                                                    true -> (xar_env_lookup_str("string-to-symbol", Env, Lang) ++ "(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
-                                                                    false -> case ((Hn =:= "int") andalso (N =:= 1)) of
-                                                                        true -> X_2 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                        case (Lang =:= "rust") of
-                                                                            true -> ("(" ++ xar_wrap_recv(X_2) ++ " as i64)");
-                                                                            false -> ("al_int(" ++ X_2 ++ ")")
-                                                                        end;
-                                                                        false -> xar_render_compound_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang)
+                                                            false -> case al_truthy(xar_str_eq2(Hn, "string-append", "cat")) of
+                                                                true -> Vals = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                                case (Lang =:= "rust") of
+                                                                    true -> ("concat(" ++ string_join(Vals, ", ") ++ ")");
+                                                                    false -> case (Vals =:= nil orelse Vals =:= []) of
+                                                                        true -> "\"\"";
+                                                                        false -> case al_null(al_cdr(Vals)) of
+                                                                            true -> al_car(Vals);
+                                                                            false -> ("(" ++ string_join(Vals, " + ") ++ ")")
+                                                                        end
+                                                                    end
+                                                                end;
+                                                                false -> case ((Hn =:= "str") andalso (N =:= 1)) of
+                                                                    true -> X_1 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+                                                                    xar_lang_case(
+                                                                        Lang,
+                                                                        ("str(" ++ X_1 ++ ")"),
+                                                                        ("al_str(" ++ X_1 ++ ")"),
+                                                                        (xar_wrap_recv(X_1) ++ ".to_string()")
+                                                                    );
+                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "string-to-symbol", "sym")) andalso (N =:= 1)) of
+                                                                        true -> (xar_env_lookup_str("string-to-symbol", Env, Lang) ++ "(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
+                                                                        false -> case ((Hn =:= "int") andalso (N =:= 1)) of
+                                                                            true -> X_2 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+                                                                            case (Lang =:= "rust") of
+                                                                                true -> ("(" ++ xar_wrap_recv(X_2) ++ " as i64)");
+                                                                                false -> ("al_int(" ++ X_2 ++ ")")
+                                                                            end;
+                                                                            false -> xar_render_compound_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang)
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -4544,6 +4552,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
     Len = length(L),

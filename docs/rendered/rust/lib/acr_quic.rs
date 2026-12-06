@@ -4,7 +4,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1052,9 +1052,9 @@ pub mod acr_quic {
     // local
     fn client_start(c: QConn) -> QConn {
         let hs = qconn_hs(c);
-        let ch = qc::tls_build_ch(
+        let ch = qc::quic_build_ch(
             qhs_random(hs),
-            qhs_pub(hs),
+            qhs_priv(hs),
             quicconfig_alpn(qconn_cfg(c)),
             encode_tp(c),
             qhs_cipher_pref(hs)
@@ -1062,7 +1062,7 @@ pub mod acr_quic {
         queue_crypto(qconn_with_hs(c, qhs_with_transcript(hs, ch)), 0, ch)
     }
 
-    /// Client: ServerHello -> cipher suite, X25519 secret, handshake keys.
+    /// Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys.
     // local
     fn cli_on_sh(c: QConn, body: String, raw: String) -> QConn {
         let hs = qconn_hs(c);
@@ -1071,9 +1071,9 @@ pub mod acr_quic {
             fail(c, 306, "bad ServerHello")
         } else {
             let cipher = head(sh);
-            let shared = tls::x25519_scalarmult(qhs_priv(hs), tail(sh));
-            if (shared == zeros(32)) {
-                fail(c, 303, "degenerate X25519 share")
+            let shared = qc::quic_cli_kex(qhs_priv(hs), tail(sh));
+            if (shared.len() == 0) {
+                fail(c, 303, "degenerate key share")
             } else {
                 let tr = concat(qhs_transcript(hs), raw);
                 let sec = hs_secrets(shared, sha256(tr));
@@ -1178,13 +1178,13 @@ pub mod acr_quic {
             fail(c, qc::tlschparsed_err(ch), "bad ClientHello")
         } else {
             let tpm = decode_tp(qc::tlschparsed_tp(ch), 0, HashMap::new());
-            let shared = tls::x25519_scalarmult(qhs_priv(hs), qc::tlschparsed_peer_pub(ch));
+            let kx = qc::quic_srv_kex(qhs_priv(hs), qc::tlschparsed_peer_pub(ch));
             if tpm.is_none() {
                 fail(c, 8, "malformed transport parameters")
-            } else if (shared == zeros(32)) {
-                fail(c, 303, "degenerate X25519 share")
+            } else if (tail(kx).len() == 0) {
+                fail(c, 303, "degenerate key share")
             } else {
-                srv_flight(apply_peer_tp(c, tpm), hs, shared, ch, raw)
+                srv_flight(apply_peer_tp(c, tpm), hs, kx, ch, raw)
             }
         }
     }
@@ -1192,15 +1192,15 @@ pub mod acr_quic {
     /// Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
     /// CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
     // local
-    fn srv_flight(c0: QConn, hs: Qhs, shared: String, ch: qc::Tlschparsed, raw: String) -> QConn {
+    fn srv_flight(c0: QConn, hs: Qhs, kx: (String, String), ch: qc::Tlschparsed, raw: String) -> QConn {
         if al_truthy(&(conn_done(c0))) {
             c0
         } else {
             let cfg = qconn_cfg(c0);
             let cipher = qc::tlschparsed_cipher(ch);
-            let sh = qc::tls_build_sh(qhs_random(hs), qc::tlschparsed_session_id(ch), cipher, qhs_pub(hs));
+            let sh = qc::tls_build_sh(qhs_random(hs), qc::tlschparsed_session_id(ch), cipher, kx.0);
             let tr1 = concat(raw, sh);
-            let sec = hs_secrets(shared, sha256(tr1));
+            let sec = hs_secrets(kx.1, sha256(tr1));
             let ee = qc::tls_build_ee(qc::tlschparsed_alpn(ch), encode_tp(c0));
             let cert = qc::tls_build_cert(qc::quic_ed25519_cert(quicconfig_seed(cfg), quicconfig_pub(cfg)));
             let tr2 = concat(tr1, ee, cert);
@@ -3656,7 +3656,7 @@ pub mod acr_quic {
         }
     }
 
-    /// Bind a UDP socket on host:port and start a QUIC listener with an optional TLS 1.3 cipher preference.
+    /// Bind a UDP socket on host:port and start a QUIC listener with an optional cipher preference OR qc/kex-* bits.
     // !caps: (!io !actors !fs-ro)
     pub fn quic_listen_cipher(host: String, port: i64, cfg: QuicConfig, cipher_pref: i64) -> Option<QuicListener> {
         listen_opts(host, port, cfg, cipher_pref, None)
@@ -3717,7 +3717,7 @@ pub mod acr_quic {
         quic_await(tag, 60000, acr_quic::QReply::QRBool(tg, ok), ok, None)
     }
 
-    /// Connect to host:port with an optional TLS 1.3 cipher preference (0 default, 0x1301 AES-128-GCM, 0x1303 ChaCha20).
+    /// Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
     // !caps: (!io !actors !fs-ro)
     pub fn quic_connect_cipher(host: String, port: i64, cfg: QuicConfig, tmo: i64, cipher_pref: i64) -> Option<QuicConn> {
         let ip = (if (host == "localhost") { "127.0.0.1" } else { host });

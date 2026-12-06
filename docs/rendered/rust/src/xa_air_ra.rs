@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1715,7 +1715,13 @@ pub fn xa_air_ra_bridge_is_x64_2addr_p(opstr: Val) -> Val {
                                                             (opstr == "h.fx.or") ||
                                                             (
                                                                 (opstr == "h.fx.xor") ||
-                                                                ((opstr == "l.fadd") || ((opstr == "l.fsub") || ((opstr == "l.fmul") || (opstr == "l.fdiv"))))
+                                                                (
+                                                                    (opstr == "l.fadd") ||
+                                                                    (
+                                                                        (opstr == "l.fsub") ||
+                                                                        ((opstr == "l.fmul") || ((opstr == "l.fdiv") || ((opstr == "l.fmin") || (opstr == "l.fmax"))))
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -1878,7 +1884,7 @@ pub fn xa_air_ra_bridge_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val) -> V
             }
         }
     );
-    let flag_def_p = (if al_truthy(&(in_nurs_p)) { in_nurs_p } else { xa_air_ra_bridge_is_flag_def_op_p(opstr) });
+    let flag_def_p = xa_air_ra_bridge_is_flag_def_op_p(opstr);
     let flag_use_p = (opstr == "l.select");
     let f0 = (if al_truthy(&(safepoint_p)) { 1 } else { 0 });
     let f1 = (if al_truthy(&(call_p)) { (f0 | 2) } else { f0 });
@@ -1900,7 +1906,7 @@ pub fn xa_air_ra_bridge_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val) -> V
     let clobbers = (if al_truthy(&(ext_call_p)) { append(xa_air_ra_tgt_all_caller(target), xa_air_ra_tgt_root(target)) } else { (if (al_truthy(&(call_p)) ||
         al_truthy(&(arena_exit_p)) ||
         al_truthy(&(safepoint_p)) ||
-        al_truthy(&(arena_enter_p))) { xa_air_ra_tgt_all_caller(target) } else { (if al_truthy(&(in_nurs_p)) { vec!["r10"] } else { (if (al_truthy(&(x64_p)) && al_truthy(&(sys_p))) { vec!["rax", "rcx", "r11"] } else { (if al_truthy(&(sys_p)) { xa_air_ra_tgt_scratch(target) } else { (if (al_truthy(&(x64_p)) && (al_truthy(&(sdiv_p)) || al_truthy(&(mul_clob_p)))) { vec!["rax", "rdx"] } else { None }) }) }) }) }) });
+        al_truthy(&(arena_enter_p))) { xa_air_ra_tgt_all_caller(target) } else { (if al_truthy(&(in_nurs_p)) { vec!["r10", "flags"] } else { (if (al_truthy(&(x64_p)) && al_truthy(&(sys_p))) { vec!["rax", "rcx", "r11"] } else { (if al_truthy(&(sys_p)) { xa_air_ra_tgt_scratch(target) } else { (if (al_truthy(&(x64_p)) && (al_truthy(&(sdiv_p)) || al_truthy(&(mul_clob_p)))) { vec!["rax", "rdx"] } else { None }) }) }) }) }) });
     let uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None);
     let tied0_ok = if al_truthy(&(x64_p)) {
         if al_truthy(&(xa_air_ra_bridge_is_x64_2addr_p(opstr))) {

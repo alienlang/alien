@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 24 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -167,7 +167,18 @@ export function xaAirH2lTvecRefKind(cname: unknown, args: unknown, origArgs: unk
   }
 }
 
-/** Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read. */
+/**
+ * True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
+ * lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+ */
+export function xaAirH2lTvecBitsIdxP(ek: unknown): unknown {
+  return al_bool((xaAirH2lTvecScale(ek) === 8n));
+}
+
+/**
+ * Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read; an 8-byte lane takes
+ * `ui-op` as the tagged index bits (byte offset, scale 1), narrower lanes the untagged index.
+ */
 // local
 function xaAirH2lTvecLoadRaw(ek: unknown, xOp: unknown, uiOp: unknown, constK: unknown, st: unknown): unknown {
   const ety = xaAirH2lTvecEty(ek);
@@ -183,7 +194,7 @@ function xaAirH2lTvecLoadRaw(ek: unknown, xOp: unknown, uiOp: unknown, constK: u
     return xaAirH2lEmitFresh(
       ety,
       "l.loadx",
-      [[sym("imm-type"), ety], xOp, uiOp, [sym("imm-i"), sc], [sym("imm-i"), 11n]],
+      [[sym("imm-type"), ety], xOp, uiOp, [sym("imm-i"), ((sc === 8n) ? 1n : sc)], [sym("imm-i"), 11n]],
       st
     );
   }
@@ -247,16 +258,22 @@ function xaAirH2lTvecRefFinish(ek: unknown, rtn: unknown, xOp: unknown, iOp: unk
     const st7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
     return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st7);
   } else {
-    const sxr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(er)], [sym("imm-i"), 3n]], st);
-    const bxr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(sxr)], [sym("imm-i"), 3n]], tail(sxr));
-    const okr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(bxr)], [sym("var"), head(er)]], tail(bxr));
-    const bro = xaAirH2lFreshBlk(tail(okr));
+    const sxv = xaAirH2lFreshVal(st);
+    const ovv = xaAirH2lFreshVal(tail(sxv));
+    const s1 = xaAirH2lEmit(
+      [[head(sxv), "i64"], [head(ovv), "b1"]],
+      "l.mul.ovf",
+      [[sym("var"), head(er)], [sym("imm-i"), 8n]],
+      null,
+      tail(ovv)
+    );
+    const bro = xaAirH2lFreshBlk(s1);
     const st4 = (() => {
       const __th_1 = tail(bro);
-      const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(okr), head(bro), null, sblk, null, src), __th_1);
+      const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(ovv), sblk, null, head(bro), null, src), __th_1);
       return xaAirH2lOpenBlk(head(bro), null, null, __th_2);
     })();
-    const fwr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(sxr)]], [["tag0", true]], st4);
+    const fwr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(sxv)]], [["tag0", true]], st4);
     const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr)], src), tail(fwr));
     const st6 = xaAirH2lOpenBlk(sblk, null, ["cold"], st5);
     const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtn], xOp, iOp], st6);
@@ -316,7 +333,7 @@ export function xaAirH2lEmitTvecRefTrap(ek: unknown, rtn: unknown, xOp: unknown,
       ? st1
       : xaAirH2lEmitFixGuard(iOp, tblk, src, st1)
   );
-  const cr = (((constK === null) && al_eq(inb, sym("var"))) ? xaAirH2lTvecVidxInb(iOp, src, st2) : ((constK === null) ? xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st2) : ((!al_truthy(inb)) ? xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2) : (al_truthy(known) ? null : (() => {
+  const cr = (((constK === null) && al_eq(inb, sym("var"))) ? xaAirH2lTvecVidxInb(ek, iOp, src, st2) : ((constK === null) ? xaAirH2lTvecVidxChk(ek, xOp, iOp, tblk, src, st2) : ((!al_truthy(inb)) ? xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2) : (al_truthy(known) ? null : (() => {
     const brl = xaAirH2lFreshBlk(st2);
     return cons(head(brl), cons(null, xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(brl), null, src), tail(brl))));
   })()))));
@@ -340,14 +357,25 @@ export function xaAirH2lEmitTvecRefTrap(ek: unknown, rtn: unknown, xOp: unknown,
 
 /**
  * Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
- * enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+ * enters the load block, else the `bounds` trap `tblk`. An 8-byte lane compares the tagged bits against `n << 3` and
+ * passes them on as the byte offset. Leaves no block open; returns `(load-blk index-param . st)`.
  */
 // local
-function xaAirH2lTvecVidxChk(xOp: unknown, iOp: unknown, tblk: unknown, src: unknown, st: unknown): unknown {
+function xaAirH2lTvecVidxChk(ek: unknown, xOp: unknown, iOp: unknown, tblk: unknown, src: unknown, st: unknown): unknown {
+  const bitsP = xaAirH2lTvecBitsIdxP(ek);
   const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [iOp], st);
-  const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
+  const sr = (
+    al_truthy(bitsP)
+      ? wir
+      : xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir))
+  );
   const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], tail(sr));
-  const cr = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(sr)], [sym("var"), head(lr)]], tail(lr));
+  const l8r = (
+    al_truthy(bitsP)
+      ? xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(lr)], [sym("imm-i"), 3n]], tail(lr))
+      : lr
+  );
+  const cr = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(sr)], [sym("var"), head(l8r)]], tail(l8r));
   const brl = xaAirH2lFreshBlk(tail(cr));
   const brn = xaAirH2lFreshBlk(tail(brl));
   const st1 = (() => {
@@ -355,21 +383,36 @@ function xaAirH2lTvecVidxChk(xOp: unknown, iOp: unknown, tblk: unknown, src: unk
     const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(cr), head(brl), [head(sr)], head(brn), null, src), __th_1);
     return xaAirH2lOpenBlk(head(brn), null, ["cold"], __th_2);
   })();
-  const ar = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(sr)], [sym("var"), head(lr)]], st1);
+  const ur = (
+    al_truthy(bitsP)
+      ? xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], st1)
+      : cons(head(sr), st1)
+  );
+  const ar = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(ur)], [sym("var"), head(lr)]], tail(ur));
   const c2r = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), head(lr)]], tail(ar));
-  const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c2r), head(brl), [head(ar)], tblk, null, src), tail(c2r));
+  const pxr = (
+    al_truthy(bitsP)
+      ? xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(ar)], [sym("imm-i"), 3n]], tail(c2r))
+      : cons(head(ar), tail(c2r))
+  );
+  const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c2r), head(brl), [head(pxr)], tblk, null, src), tail(pxr));
   const pr = xaAirH2lFreshVal(st2);
   return cons(head(brl), cons(head(pr), tail(pr)));
 }
 
 /**
- * Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
- * block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+ * Variable fixnum index proven within `[0, count)`: enter the load block with no comparison, passing the tagged bits
+ * for an 8-byte lane (already the byte offset) or the untagged index otherwise. Leaves no block open; returns
+ * `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
  */
 // local
-function xaAirH2lTvecVidxInb(iOp: unknown, src: unknown, st: unknown): unknown {
+function xaAirH2lTvecVidxInb(ek: unknown, iOp: unknown, src: unknown, st: unknown): unknown {
   const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [iOp], st);
-  const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
+  const sr = (
+    al_truthy(xaAirH2lTvecBitsIdxP(ek))
+      ? wir
+      : xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir))
+  );
   const brl = xaAirH2lFreshBlk(tail(sr));
   const st1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(brl), [head(sr)], src), tail(brl));
   const pr = xaAirH2lFreshVal(st1);
@@ -449,12 +492,17 @@ export function xaAirH2lEmitTvecRefJoin(ek: unknown, rtn: unknown, xOp: unknown,
       ? st1
       : xaAirH2lEmitFixGuard(iOp, sblk, src, st1)
   );
+  const bitsP = ((constK === null) ? xaAirH2lTvecBitsIdxP(ek) : null);
   const uir = (
     (!(constK === null))
       ? cons([sym("imm-i"), constK], st2)
       : (() => {
         const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [iOp], st2);
-        const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
+        const sr = (
+          al_truthy(bitsP)
+            ? wir
+            : xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir))
+        );
         return cons([sym("var"), head(sr)], tail(sr));
       })()
   );
@@ -464,7 +512,12 @@ export function xaAirH2lEmitTvecRefJoin(ek: unknown, rtn: unknown, xOp: unknown,
     al_truthy(bce)
       ? tail(uir)
       : (() => {
-        const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], tail(uir));
+        const lr0 = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], tail(uir));
+        const lr = (
+          al_truthy(bitsP)
+            ? xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(lr0)], [sym("imm-i"), 3n]], tail(lr0))
+            : lr0
+        );
         const bndr = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr));
         const brf = xaAirH2lFreshBlk(tail(bndr));
         const __th_1 = tail(brf);

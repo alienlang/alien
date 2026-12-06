@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1728,9 +1728,9 @@ fn xal_st_t9c_kernel_negs() -> Val {
 // local
 // !caps: !fs
 fn xal_st_prep_t9c_traits(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
-    let negs = xal_st_t9c_extract_negs();
+    let negs = xal_append_fast(xal_st_t9c_extract_negs(), xal_st_t9c_r55_negs());
     let all_rej = xal_st_all_rejected_p(negs);
-    let all_ext = xal_st_all_extracted_p(xal_st_t9c_extract_poss());
+    let all_ext = xal_st_all_extracted_p(xal_append_fast(xal_st_t9c_extract_poss(), xal_st_t9c_r55_poss()));
     let rej_cnt = xal_proper_list_len(negs);
     let pres = xal_parse_lisp(xal_st_t9c_pos_src());
     if all_rej.is_none() {

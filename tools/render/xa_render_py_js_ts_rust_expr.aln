@@ -328,7 +328,7 @@
 ;; and identifier reservation.
 (def xar-helper-names ()
   (list "al_truthy" "al_bool" "al_num_eq" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
-        "al_map_get_or" "al_vec_get_or" "al_list_head_or"
+        "al_map_get_or" "al_map_fold" "al_vec_get_or" "al_list_head_or"
         "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "al_str" "sym"))
 
 ;; Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
@@ -404,6 +404,12 @@
     ("al_map_get_or" (cat "def al_map_get_or(m, k, d):  # preserves nil values when key is present\n"
                           "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n"
                           "    return m[k] if k in m else d\n"))
+    ("al_map_fold" (cat "def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry\n"
+                        "    if not callable(fn): raise TypeError(\"map-fold: expected function\")\n"
+                        "    if not isinstance(m, dict): raise TypeError(\"map-fold: expected map\")\n"
+                        "    acc = init\n"
+                        "    for k, v in m.items(): acc = fn(acc, k, v)\n"
+                        "    return acc\n"))
     ("al_vec_get_or" (cat "def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n"
                           "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n"
                           "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n"
@@ -488,6 +494,14 @@
              "  if (!(m instanceof Map)) throw new TypeError(\"map-get-or: expected map\");\n"
              "  return m.has(k) ? m.get(k) : d;\n"
              "}\n") "")
+      (if (has used "al_map_fold")
+        (cat "function al_map_fold(fn" a ", init" a ", m" a ")" r " { // unordered fold calling fn(acc, k, v) for each entry\n"
+             "  if (typeof fn !== \"function\") throw new TypeError(\"map-fold: expected function\");\n"
+             "  if (!(m instanceof Map)) throw new TypeError(\"map-fold: expected map\");\n"
+             "  let acc = init;\n"
+             "  for (const [k, v] of m.entries()) acc = fn(acc, k, v);\n"
+             "  return acc;\n"
+             "}\n") "")
       (if (has used "al_vec_get_or")
         (cat "function al_vec_get_or(v" a ", i" a ", d" a ")" r " { // negative i counts from the end; out of range returns default\n"
              "  if (!Array.isArray(v)) throw new TypeError(\"vec-get-or: expected vec\");\n"
@@ -533,11 +547,11 @@
   (cat
     (if (or (has used "al_truthy") (has used "al_or") (has used "al_eq")
             (has used "al_equal") (has used "al_at") (has used "al_vec_ref")
-            (has used "al_map_get_or") (has used "al_vec_get_or") (has used "al_list_head_or"))
+            (has used "al_map_get_or") (has used "al_map_fold") (has used "al_vec_get_or") (has used "al_list_head_or"))
       (cat "// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n"
            "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n"
            "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n"
-           "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n") "")
+           "// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n") "")
     (if (has used "al_truthy")
       (cat "pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n"
            "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n"
@@ -1321,6 +1335,7 @@
     ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
      (xar-t15-pjtr-render-get args env stbl lang))
     ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_map_get_or" args env stbl lang))
+    ((and (equal hn "map-fold") (fx= n 3)) (xar-pjtr-m-call-list "al_map_fold" args env stbl lang))
     ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_vec_get_or" args env stbl lang))
     ((and (equal hn "list-head-or") (fx= n 2)) (xar-pjtr-m-call-list "al_list_head_or" args env stbl lang))
     ((and (xar-str-eq2 hn "map-put" "put") (fx= n 3)) (xar-pjtr-m-call-list (xar-env-lookup-str "map-put" env lang) args env stbl lang))

@@ -87,259 +87,17 @@
   ;; 2. Number-theoretic transform (FIPS 203 Algorithms 9-12)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fused forward pass 1 (layers 128 + 64, literal zetas -758, -359, -1517): 3 register args.
-  (def- ntt-pass1 ((v !i64-vec) (j i64) (end i64)) -> !i64-vec
-    (if (fx>= j end)
-      v
-      (let* ((j1 (fx+ j 64))
-             (j2 (fx+ j 128))
-             (j3 (fx+ j 192))
-             (a0 (i64-vec-ref v j))
-             (a1 (i64-vec-ref v j1))
-             (a2 (i64-vec-ref v j2))
-             (a3 (i64-vec-ref v j3))
-             (t0 (mont-red (fx* -758 a2)))
-             (t1 (mont-red (fx* -758 a3)))
-             (u0 (fx+ a0 t0))
-             (u2 (fx- a0 t0))
-             (u1 (fx+ a1 t1))
-             (u3 (fx- a1 t1))
-             (t2 (mont-red (fx* -359 u1)))
-             (t3 (mont-red (fx* -1517 u3)))
-             ((v !i64-vec) (put v j (fx+ u0 t2)))
-             ((v !i64-vec) (put v j1 (fx- u0 t2)))
-             ((v !i64-vec) (put v j2 (fx+ u2 t3)))
-             ((v !i64-vec) (put v j3 (fx- u2 t3))))
-        (ntt-pass1 v (fx+ j 1) end))))
-
-  ;; Fused radix-4 Cooley-Tukey butterfly over stride 16 (layers 32 + 16): 6 register args, zero TLS spills.
-  (def- ntt-r4-16 ((v !i64-vec) (j i64) (end i64) (z1 i64) (z2 i64) (z3 i64)) -> !i64-vec
-    (if (fx>= j end)
-      v
-      (let* ((j1 (fx+ j 16))
-             (j2 (fx+ j 32))
-             (j3 (fx+ j 48))
-             (a0 (i64-vec-ref v j))
-             (a1 (i64-vec-ref v j1))
-             (a2 (i64-vec-ref v j2))
-             (a3 (i64-vec-ref v j3))
-             (t0 (mont-red (fx* z1 a2)))
-             (t1 (mont-red (fx* z1 a3)))
-             (u0 (fx+ a0 t0))
-             (u2 (fx- a0 t0))
-             (u1 (fx+ a1 t1))
-             (u3 (fx- a1 t1))
-             (t2 (mont-red (fx* z2 u1)))
-             (t3 (mont-red (fx* z3 u3)))
-             ((v !i64-vec) (put v j (fx+ u0 t2)))
-             ((v !i64-vec) (put v j1 (fx- u0 t2)))
-             ((v !i64-vec) (put v j2 (fx+ u2 t3)))
-             ((v !i64-vec) (put v j3 (fx- u2 t3))))
-        (ntt-r4-16 v (fx+ j 1) end z1 z2 z3))))
-
-  ;; Run the 4 radix-4 blocks of forward layers 32 + 16.
-  (def- ntt-pass2 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
-    (if (fx>= b 4)
-      v
-      (let* ((s (fx+ o (fxshl b 6)))
-             (z1 (zeta (fx+ 4 b)))
-             (z2 (zeta (fx+ 8 (fxshl b 1))))
-             (z3 (zeta (fx+ 9 (fxshl b 1)))))
-        (ntt-pass2 (ntt-r4-16 v s (fx+ s 16) z1 z2 z3) o (fx+ b 1)))))
-
-  ;; Inline radix-8 forward butterfly (layers 8, 4, 2 + Barrett reduction) at lane offset j with twiddles z1..z3d.
-  (defmacro ntt-r8-body (v j z1 z2a z2b z3a z3b z3c z3d)
-    `(let* ((jj# ,j)
-            (a0# (i64-vec-ref ,v jj#))
-            (a1# (i64-vec-ref ,v (fx+ jj# 2)))
-            (a2# (i64-vec-ref ,v (fx+ jj# 4)))
-            (a3# (i64-vec-ref ,v (fx+ jj# 6)))
-            (a4# (i64-vec-ref ,v (fx+ jj# 8)))
-            (a5# (i64-vec-ref ,v (fx+ jj# 10)))
-            (a6# (i64-vec-ref ,v (fx+ jj# 12)))
-            (a7# (i64-vec-ref ,v (fx+ jj# 14)))
-            (t0# (mont-red (fx* ,z1 a4#)))
-            (t1# (mont-red (fx* ,z1 a5#)))
-            (t2# (mont-red (fx* ,z1 a6#)))
-            (t3# (mont-red (fx* ,z1 a7#)))
-            (u0# (fx+ a0# t0#))
-            (u4# (fx- a0# t0#))
-            (u1# (fx+ a1# t1#))
-            (u5# (fx- a1# t1#))
-            (u2# (fx+ a2# t2#))
-            (u6# (fx- a2# t2#))
-            (u3# (fx+ a3# t3#))
-            (u7# (fx- a3# t3#))
-            (s0# (mont-red (fx* ,z2a u2#)))
-            (s1# (mont-red (fx* ,z2a u3#)))
-            (s2# (mont-red (fx* ,z2b u6#)))
-            (s3# (mont-red (fx* ,z2b u7#)))
-            (w0# (fx+ u0# s0#))
-            (w2# (fx- u0# s0#))
-            (w1# (fx+ u1# s1#))
-            (w3# (fx- u1# s1#))
-            (w4# (fx+ u4# s2#))
-            (w6# (fx- u4# s2#))
-            (w5# (fx+ u5# s3#))
-            (w7# (fx- u5# s3#))
-            (r0# (mont-red (fx* ,z3a w1#)))
-            (r1# (mont-red (fx* ,z3b w3#)))
-            (r2# (mont-red (fx* ,z3c w5#)))
-            (r3# (mont-red (fx* ,z3d w7#)))
-            ((,v !i64-vec) (put ,v jj# (barrett-red (fx+ w0# r0#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 2) (barrett-red (fx- w0# r0#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 4) (barrett-red (fx+ w2# r1#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 6) (barrett-red (fx- w2# r1#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 8) (barrett-red (fx+ w4# r2#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 10) (barrett-red (fx- w4# r2#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 12) (barrett-red (fx+ w6# r3#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 14) (barrett-red (fx- w6# r3#)))))
-       ,v))
-
-  ;; Run the 16 radix-8 blocks of forward layers 8 + 4 + 2 + Barrett reduction (3 register args, zero TLS spills).
-  (def- ntt-pass3 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
-    (if (fx>= b 16)
-      v
-      (let* ((s (fx+ o (fxshl b 4)))
-             (z1 (zeta (fx+ 16 b)))
-             (b2 (fxshl b 1))
-             (z2a (zeta (fx+ 32 b2)))
-             (z2b (zeta (fx+ 33 b2)))
-             (b4 (fxshl b 2))
-             (z3a (zeta (fx+ 64 b4)))
-             (z3b (zeta (fx+ 65 b4)))
-             (z3c (zeta (fx+ 66 b4)))
-             (z3d (zeta (fx+ 67 b4)))
-             ((v !i64-vec) (ntt-r8-body v s z1 z2a z2b z3a z3b z3c z3d))
-             ((v !i64-vec) (ntt-r8-body v (fx+ s 1) z1 z2a z2b z3a z3b z3c z3d)))
-        (ntt-pass3 v o (fx+ b 1)))))
-
-  ;; Forward NTT of the polynomial at v[o..o+256) in place, Barrett-reduced (coefficients in (-q, q)).
-  ;; 3 fused passes (128+64, 32+16, 8+4+2+reduce) instead of 8 separate passes.
+  ;; Forward NTT of the polynomial at v[o..o+256) in place, Barrett-reduced (coefficients in (-q, q)). The
+  ;; constant-time runtime builtin `i64-vec-ntt` (mode 2) runs the Cooley-Tukey layers 128..2 with the zeta
+  ;; twiddles and Montgomery products, then Barrett-reduces every coefficient.
   (def ntt-at ((v !i64-vec) (o i64)) -> !i64-vec
-    (let* (((v !i64-vec) (ntt-pass1 v o (fx+ o 64)))
-           ((v !i64-vec) (ntt-pass2 v o 0)))
-      (ntt-pass3 v o 0)))
-
-  ;; Inline radix-8 Gentleman-Sande butterfly (layers 2, 4, 8) at lane offset j with twiddles z1..z3d.
-  (defmacro invntt-r8-body (v j z1 z2a z2b z3a z3b z3c z3d)
-    `(let* ((jj# ,j)
-            (a0# (i64-vec-ref ,v jj#))
-            (a1# (i64-vec-ref ,v (fx+ jj# 2)))
-            (a2# (i64-vec-ref ,v (fx+ jj# 4)))
-            (a3# (i64-vec-ref ,v (fx+ jj# 6)))
-            (a4# (i64-vec-ref ,v (fx+ jj# 8)))
-            (a5# (i64-vec-ref ,v (fx+ jj# 10)))
-            (a6# (i64-vec-ref ,v (fx+ jj# 12)))
-            (a7# (i64-vec-ref ,v (fx+ jj# 14)))
-            (u0# (fx+ a0# a1#))
-            (u1# (mont-red (fx* ,z3a (fx- a1# a0#))))
-            (u2# (fx+ a2# a3#))
-            (u3# (mont-red (fx* ,z3b (fx- a3# a2#))))
-            (u4# (fx+ a4# a5#))
-            (u5# (mont-red (fx* ,z3c (fx- a5# a4#))))
-            (u6# (fx+ a6# a7#))
-            (u7# (mont-red (fx* ,z3d (fx- a7# a6#))))
-            (w0# (fx+ u0# u2#))
-            (w2# (mont-red (fx* ,z2a (fx- u2# u0#))))
-            (w1# (fx+ u1# u3#))
-            (w3# (mont-red (fx* ,z2a (fx- u3# u1#))))
-            (w4# (fx+ u4# u6#))
-            (w6# (mont-red (fx* ,z2b (fx- u6# u4#))))
-            (w5# (fx+ u5# u7#))
-            (w7# (mont-red (fx* ,z2b (fx- u7# u5#))))
-            ((,v !i64-vec) (put ,v jj# (barrett-red (fx+ w0# w4#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 2) (barrett-red (fx+ w1# w5#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 4) (barrett-red (fx+ w2# w6#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 6) (barrett-red (fx+ w3# w7#))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 8) (mont-red (fx* ,z1 (fx- w4# w0#)))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 10) (mont-red (fx* ,z1 (fx- w5# w1#)))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 12) (mont-red (fx* ,z1 (fx- w6# w2#)))))
-            ((,v !i64-vec) (put ,v (fx+ jj# 14) (mont-red (fx* ,z1 (fx- w7# w3#))))))
-       ,v))
-
-  ;; Run the 16 radix-8 blocks of inverse layers 2 + 4 + 8 (3 register args, zero TLS spills).
-  (def- invntt-pass1 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
-    (if (fx>= b 16)
-      v
-      (let* ((s (fx+ o (fxshl b 4)))
-             (z1 (zeta (fx- 31 b)))
-             (b2 (fxshl b 1))
-             (z2a (zeta (fx- 63 b2)))
-             (z2b (zeta (fx- 62 b2)))
-             (b4 (fxshl b 2))
-             (z3a (zeta (fx- 127 b4)))
-             (z3b (zeta (fx- 126 b4)))
-             (z3c (zeta (fx- 125 b4)))
-             (z3d (zeta (fx- 124 b4)))
-             ((v !i64-vec) (invntt-r8-body v s z1 z2a z2b z3a z3b z3c z3d))
-             ((v !i64-vec) (invntt-r8-body v (fx+ s 1) z1 z2a z2b z3a z3b z3c z3d)))
-        (invntt-pass1 v o (fx+ b 1)))))
-
-  ;; Fused radix-4 Gentleman-Sande butterfly (layers 16 + 32) over stride 16.
-  (def- invntt-r4 ((v !i64-vec) (j i64) (end i64) (z1 i64) (z2a i64) (z2b i64)) -> !i64-vec
-    (if (fx>= j end)
-      v
-      (let* ((j1 (fx+ j 16))
-             (j2 (fx+ j 32))
-             (j3 (fx+ j 48))
-             (a0 (i64-vec-ref v j))
-             (a1 (i64-vec-ref v j1))
-             (a2 (i64-vec-ref v j2))
-             (a3 (i64-vec-ref v j3))
-             (u0 (fx+ a0 a1))
-             (u1 (mont-red (fx* z2a (fx- a1 a0))))
-             (u2 (fx+ a2 a3))
-             (u3 (mont-red (fx* z2b (fx- a3 a2))))
-             ((v !i64-vec) (put v j (barrett-red (fx+ u0 u2))))
-             ((v !i64-vec) (put v j1 (barrett-red (fx+ u1 u3))))
-             ((v !i64-vec) (put v j2 (mont-red (fx* z1 (fx- u2 u0)))))
-             ((v !i64-vec) (put v j3 (mont-red (fx* z1 (fx- u3 u1))))))
-        (invntt-r4 v (fx+ j 1) end z1 z2a z2b))))
-
-  ;; Run the 4 radix-4 blocks of inverse layers 16 + 32.
-  (def- invntt-pass2 ((v !i64-vec) (o i64) (b i64)) -> !i64-vec
-    (if (fx>= b 4)
-      v
-      (let* ((s (fx+ o (fxshl b 6)))
-             (z1 (zeta (fx- 7 b)))
-             (z2a (zeta (fx- 15 (fxshl b 1))))
-             (z2b (zeta (fx- 14 (fxshl b 1)))))
-        (invntt-pass2 (invntt-r4 v s (fx+ s 16) z1 z2a z2b) o (fx+ b 1)))))
-
-  ;; Fused inverse layers 64 + 128 + Montgomery scale f = 1441 (1397 = mont-red(1441 * -758)).
-  (def- invntt-pass3 ((v !i64-vec) (j i64) (end i64)) -> !i64-vec
-    (if (fx>= j end)
-      v
-      (let* ((j1 (fx+ j 64))
-             (j2 (fx+ j 128))
-             (j3 (fx+ j 192))
-             (a0 (i64-vec-ref v j))
-             (a1 (i64-vec-ref v j1))
-             (a2 (i64-vec-ref v j2))
-             (a3 (i64-vec-ref v j3))
-             (u0 (fx+ a0 a1))
-             (u1 (mont-red (fx* -1517 (fx- a1 a0))))
-             (u2 (fx+ a2 a3))
-             (u3 (mont-red (fx* -359 (fx- a3 a2))))
-             ((v !i64-vec) (put v j (mont-red (fx* 1441 (fx+ u0 u2)))))
-             ((v !i64-vec) (put v j1 (mont-red (fx* 1441 (fx+ u1 u3)))))
-             ((v !i64-vec) (put v j2 (mont-red (fx* 1397 (fx- u2 u0)))))
-             ((v !i64-vec) (put v j3 (mont-red (fx* 1397 (fx- u3 u1))))))
-        (invntt-pass3 v (fx+ j 1) end))))
-
-  ;; Multiply coefficients v[i..end) by the Montgomery constant c (each becomes c * x * 2^-16 mod q).
-  (def- scale-mont ((v !i64-vec) (i i64) (end i64) (c i64)) -> !i64-vec
-    (if (fx>= i end)
-      v
-      (scale-mont (put v i (mont-red (fx* c (i64-vec-ref v i)))) (fx+ i 1) end c)))
+    (i64-vec-ntt v 2 o 1))
 
   ;; Inverse NTT of v[o..o+256) in place, including the 2^16 / 128 Montgomery factor f = 1441 that also cancels
-  ;; the 2^-16 left by basemul-acc-at (output in (-q, q)). 3 fused passes instead of 8.
+  ;; the 2^-16 left by basemul-acc-at (output in (-q, q)): `i64-vec-ntt` mode 3 runs the Gentleman-Sande layers
+  ;; 2..64 (Barrett on the sums of layers 8 and 32), then layer 128 fused with the scale (1441 and 1397).
   (def invntt-at ((v !i64-vec) (o i64)) -> !i64-vec
-    (let* (((v !i64-vec) (invntt-pass1 v o 0))
-           ((v !i64-vec) (invntt-pass2 v o 0)))
-      (invntt-pass3 v o (fx+ o 64))))
+    (i64-vec-ntt v 3 o 1))
 
   ;; Inline one k = 3 BaseCaseMultiply coefficient pair at offset i with stride as and twiddle z.
   (defmacro bm-k3-one (dst o a ao as b i z)
@@ -522,6 +280,12 @@
       ((fx= k 4) (bm-pairs-k4 dst o a ao as b bo 0))
       ((fx= k 1) (bm-pairs-k1 dst o a ao b bo 0))
       (t (bm-gen-loop dst o a ao as b bo 0 k))))
+
+  ;; Multiply coefficients v[i..end) by the Montgomery constant c (each becomes c * x * 2^-16 mod q).
+  (def- scale-mont ((v !i64-vec) (i i64) (end i64) (c i64)) -> !i64-vec
+    (if (fx>= i end)
+      v
+      (scale-mont (put v i (mont-red (fx* c (i64-vec-ref v i)))) (fx+ i 1) end c)))
 
   ;; Convert v[o..o+n) to Montgomery form (multiply by 2^16 via fqmul with 2^32 mod q = 1353).
   (def tomont-at ((v !i64-vec) (o i64) (n i64)) -> !i64-vec

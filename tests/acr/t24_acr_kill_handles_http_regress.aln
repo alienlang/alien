@@ -262,16 +262,18 @@
       (and (mapp resp)
            (equal (get (get resp ':headers) "set-cookie")
                   '("a=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT" "b=2; Path=/")))))
-  (let ((pr (via-upstream "GET" (map) ""
-              (cat "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: s=1; Expires=Thu, 10 Jun 2027 10:18:14 GMT\r\n"
-                   "sEt-CoOkIe: t=2\r\nset-cookie: u=3\r\nConnection: close\r\n\r\n"))))
+  (let* ((pr (via-upstream "GET" (map) ""
+               (cat "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: s=1; Expires=Thu, 10 Jun 2027 10:18:14 GMT\r\n"
+                    "sEt-CoOkIe: t=2\r\nset-cookie: u=3\r\nConnection: close\r\n\r\n")))
+         (r1 (car pr)))
     (assert-ok "cookies: three upstream fields stay a list in wire order"
-      (and (mapp (car pr))
-           (equal (get (get (car pr) ':headers) "set-cookie")
+      (and (mapp r1)
+           (equal (get (get r1 ':headers) "set-cookie")
                   '("s=1; Expires=Thu, 10 Jun 2027 10:18:14 GMT" "t=2" "u=3")))))
-  (let ((pr (via-upstream "GET" (map) "" "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: only=1\r\n\r\n")))
+  (let* ((pr (via-upstream "GET" (map) "" "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: only=1\r\n\r\n"))
+         (r2 (car pr)))
     (assert-ok "cookies: a single field stays a string"
-      (and (mapp (car pr)) (equal (get (get (car pr) ':headers) "set-cookie") "only=1"))))
+      (and (mapp r2) (equal (get (get r2 ':headers) "set-cookie") "only=1"))))
   t)
 
 ;; Phase 4: interim responses are skipped by the client and never precede a pipelined answer.
@@ -283,7 +285,7 @@
          (resp (car pr)))
     (assert-ok "1xx: client returns the final response"
       (and (mapp resp) (fx= (get resp ':status) 200) (equal (get resp ':body) "hello")))
-    (assert-ok "1xx: interim headers not returned" (not (has (get resp ':headers) "link"))))
+    (assert-ok "1xx: interim headers not returned" (and (mapp resp) (not (has (get resp ':headers) "link")))))
   (let ((resp (car (via-upstream "GET" (map) "" "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n"))))
     (assert-ok "1xx: 101 is final with no body" (and (mapp resp) (fx= (get resp ':status) 101) (equal (get resp ':body) ""))))
   (let ((r (raw-exchange port

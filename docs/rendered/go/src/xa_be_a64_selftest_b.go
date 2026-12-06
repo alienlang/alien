@@ -2000,6 +2000,7 @@ func xaBeA64SelftestEncoderBitPatternSpot() any {
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()
 	_pcMixedCheck := func() any { if alTruthy(xaBeA64ParcopyMixedSelftest()) { return true }; return func() any { panic("a64 mixed GPR/FP parcopy selftest failed") }() }()
 	_cmp0TstCheck := xaBeA64Cmp0TstSelftest()
+	_p9PeepCheck := xaBeA64P9PeepSelftest()
 	_rotateCheck := xaBeA64RotateSelftest()
 	_mmioCheck := xaBeA64MmioSelftest()
 	_r11PeepFail := xaBeA64R11PeepEdgeSelftest()
@@ -3475,11 +3476,21 @@ func xaBeA64SelftestR4PerfCodegenChecks(lmod any, cmod0 any, fmap any, irs any, 
 																																																																	return alAnd(
 																																																																		xaBeA64RtNogcP("rt_ryu_ent_mv"),
 																																																																		func() any {
-																																																																			return ((!alTruthy(xaBeA64RtNogcP("rt_b_int"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_f64_to_int"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_string_to_number"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_string_ref"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_elt"))))
+																																																																			return alAnd(
+																																																																				xaBeA64RtNogcP("rt_ffi_read_i64_fx"),
+																																																																				func() any {
+																																																																					return alAnd(
+																																																																						xaBeA64RtNogcP("rt_ffi_read_leb128_to"),
+																																																																						func() any {
+																																																																							return ((!alTruthy(xaBeA64RtNogcP("rt_b_int"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_f64_to_int"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_string_to_number"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_string_ref"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_elt"))))
+																																																																						},
+																																																																					)
+																																																																				},
+																																																																			)
 																																																																		},
 																																																																	)
 																																																																},

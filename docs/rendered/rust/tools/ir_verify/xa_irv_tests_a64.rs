@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 14 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 17 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -882,7 +882,7 @@ fn xav_a64_neg_round2_cases() -> Vec<Val> {
                 vec![sym("str-x"), 0, 2, 0],
                 vec![sym("ret")]
             ]),
-            "store through unknown-offset frame/TC pointer x2"
+            "unverified catch record field store at [x28 + 8704]"
         ],
         vec![
             "a64-neg-a2-adr-str-escape-x28",
@@ -944,7 +944,750 @@ fn xav_a64_neg_round2_cases() -> Vec<Val> {
                 vec![sym("lbl"), ".Lbh2_z"],
                 vec![sym("ret")]
             ]),
-            "catch unwind tail without verified non-null catch-top in x9"
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ]
+    ]
+}
+
+/// Negative AArch64 MIR fixtures group 6 (B4 red-team, part 1): the B4-1 ldp-post x29/x30 reload and B4-3 catch
+/// record head fixes, then LSE/exclusive/indexed stores, TC span edges, sp arithmetic and frame pairing shapes.
+// local
+fn xav_a64_neg_b4_cases_a() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-b4-ldp-post-x30",
+            None,
+            xav_a64_dump("xfn_b4n1", vec![
+                vec![sym("lbl"), "xfn_b4n1"],
+                vec![sym("stp-pre"), 0, 1, 31, -2],
+                vec![sym("ldp-post"), 1, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ],
+        vec![
+            "a64-neg-b4-ldp-post-x29",
+            None,
+            xav_a64_dump("xfn_b4n2", vec![
+                vec![sym("lbl"), "xfn_b4n2"],
+                vec![sym("stp-pre"), 0, 1, 31, -2],
+                vec![sym("ldp-post"), 29, 2, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ],
+        vec![
+            "a64-neg-b4-ldp-post-9-30-unverified",
+            None,
+            xav_a64_dump("xfn_b4n3", vec![
+                vec![sym("lbl"), "xfn_b4n3"],
+                vec![sym("stp-pre"), 9, 0, 31, -2],
+                vec![sym("ldp-post"), 9, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ],
+        vec![
+            "a64-neg-b4-fps-unframed-clobber-lr",
+            true,
+            xav_a64_dump("xfn_b4r1", vec![
+                vec![sym("lbl"), "xfn_b4r1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("str-x"), 0, 31, 8],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "store overwrites saved x29/x30 or caller frame"
+        ],
+        vec![
+            "a64-neg-b4-forge-initial-frame-handler",
+            true,
+            xav_a64_dump("xfn_b4r2", vec![
+                vec![sym("lbl"), "xfn_b4r2"],
+                vec![sym("add-i12"), 1, 28, 2],
+                vec![sym("add-i"), 1, 1, 512],
+                vec![sym("str-x"), 0, 1, 24],
+                vec![sym("str-x"), 1, 28, 208],
+                vec![sym("ldr-x"), 9, 28, 208],
+                vec![sym("cbz"), 9, ".Lb4r2"],
+                vec![sym("ldr-x"), 29, 9, 8],
+                vec![sym("ldr-x"), 16, 9, 16],
+                vec![sym("mov-rr"), 31, 16],
+                vec![sym("ldr-x"), 16, 9, 24],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lb4r2"],
+                vec![sym("ret")]
+            ]),
+            "unverified catch record field store at [x28 + 8728]"
+        ],
+        vec![
+            "a64-neg-b4-catch-top-integer",
+            true,
+            xav_a64_dump("xfn_b4r3", vec![
+                vec![sym("lbl"), "xfn_b4r3"],
+                vec![sym("movz"), 0, 4660, 0],
+                vec![sym("str-x"), 0, 28, 208],
+                vec![sym("ret")]
+            ]),
+            "catch top [x28 + 208] set to an unverified catch record"
+        ],
+        vec![
+            "a64-neg-b4-catch-top-str-w-212",
+            true,
+            xav_a64_dump("xfn_b4r6", vec![
+                vec![sym("lbl"), "xfn_b4r6"],
+                vec![sym("movz"), 0, 4660, 0],
+                vec![sym("str-w"), 0, 28, 212],
+                vec![sym("ret")]
+            ]),
+            "forbidden write to private TC slot [x28 + 212]"
+        ],
+        vec![
+            "a64-neg-b4-catch-top-str-b-209",
+            true,
+            xav_a64_dump("xfn_b4r7", vec![
+                vec![sym("lbl"), "xfn_b4r7"],
+                vec![sym("movz"), 0, 52, 0],
+                vec![sym("str-b"), 0, 28, 209],
+                vec![sym("ret")]
+            ]),
+            "forbidden write to private TC slot [x28 + 209]"
+        ],
+        vec![
+            "a64-neg-b4-catch-top-stur-204",
+            true,
+            xav_a64_dump("xfn_b4r8", vec![
+                vec![sym("lbl"), "xfn_b4r8"],
+                vec![sym("movz"), 0, 52, 0],
+                vec![sym("stur-x"), 0, 28, 204],
+                vec![sym("ret")]
+            ]),
+            "forbidden write to private TC slot [x28 + 204]"
+        ],
+        vec![
+            "a64-neg-b4-crec-handler-integer",
+            true,
+            xav_a64_dump("xfn_b4r4", vec![
+                vec![sym("lbl"), "xfn_b4r4"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("ldr-x"), 9, 28, 208],
+                vec![sym("add-i"), 10, 9, 32],
+                vec![sym("movz"), 12, 63392, 0],
+                vec![sym("add-r"), 11, 28, 12],
+                vec![sym("cmp-r"), 10, 11],
+                vec![sym("bcond"), "cs", ".Lb4r4"],
+                vec![sym("movz"), 0, 4660, 0],
+                vec![sym("str-x"), 9, 10, 0],
+                vec![sym("str-x"), 29, 10, 8],
+                vec![sym("mov-rr"), 12, 31],
+                vec![sym("str-x"), 12, 10, 16],
+                vec![sym("str-x"), 0, 10, 24],
+                vec![sym("str-x"), 10, 28, 208],
+                vec![sym("lbl"), ".Lb4r4"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unverified catch record field store at offset 24"
+        ],
+        vec![
+            "a64-neg-b4-stp-head-wrong-field",
+            true,
+            xav_a64_dump("xfn_b4r5", vec![
+                vec![sym("lbl"), "xfn_b4r5"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i12"), 2, 28, 2],
+                vec![sym("add-i"), 2, 2, 528],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unverified catch record field store at [x28 + 8720]"
+        ],
+        vec![
+            "a64-neg-b4-crec-stp-head-plain",
+            true,
+            xav_a64_dump("xfn_b4n4", vec![
+                vec![sym("lbl"), "xfn_b4n4"],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("movz"), 12, 63392, 0],
+                vec![sym("add-r"), 11, 28, 12],
+                vec![sym("cmp-r"), 2, 11],
+                vec![sym("bcond"), "cs", ".Lf"],
+                vec![sym("movz"), 0, 5, 0],
+                vec![sym("stp-off"), 0, 29, 2, 0],
+                vec![sym("lbl"), ".Lf"],
+                vec![sym("ret")]
+            ]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        vec![
+            "a64-neg-b4-crec-stp-head-not-fp",
+            true,
+            xav_a64_dump("xfn_b4n5", vec![
+                vec![sym("lbl"), "xfn_b4n5"],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("movz"), 12, 63392, 0],
+                vec![sym("add-r"), 11, 28, 12],
+                vec![sym("cmp-r"), 2, 11],
+                vec![sym("bcond"), "cs", ".Lf"],
+                vec![sym("stp-off"), 1, 29, 2, 1],
+                vec![sym("lbl"), ".Lf"],
+                vec![sym("ret")]
+            ]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        vec![
+            "a64-neg-b4-stlxr-x28",
+            None,
+            xav_a64_dump("xfn_b4n6", vec![vec![sym("lbl"), "xfn_b4n6"], vec![sym("stlxr-x"), 1, 0, 28], vec![sym("ret")]]),
+            "forbidden indexed/atomic store through frame/stack/TC base x28"
+        ],
+        vec![
+            "a64-neg-b4-ldaddal-sp",
+            None,
+            xav_a64_dump("xfn_b4n7", vec![vec![sym("lbl"), "xfn_b4n7"], vec![sym("ldaddal-x"), 0, 1, 31], vec![sym("ret")]]),
+            "forbidden indexed/atomic store through frame/stack/TC base x31"
+        ],
+        vec![
+            "a64-neg-b4-swpal-x29",
+            None,
+            xav_a64_dump("xfn_b4n8", vec![
+                vec![sym("lbl"), "xfn_b4n8"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("swpal-x"), 0, 1, 29],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden indexed/atomic store through frame/stack/TC base x29"
+        ],
+        vec![
+            "a64-neg-b4-str-rx-sp",
+            None,
+            xav_a64_dump("xfn_b4n9", vec![vec![sym("lbl"), "xfn_b4n9"], vec![sym("str-rx"), 0, 31, 1, 0], vec![sym("ret")]]),
+            "forbidden indexed/atomic store through frame/stack/TC base x31"
+        ],
+        vec![
+            "a64-neg-b4-stur-neg-tc",
+            None,
+            xav_a64_dump("xfn_b4n10", vec![vec![sym("lbl"), "xfn_b4n10"], vec![sym("stur-x"), 0, 28, -8], vec![sym("ret")]]),
+            "forbidden write to private TC slot [x28 + -8]"
+        ],
+        vec![
+            "a64-neg-b4-tc-pair-span",
+            None,
+            xav_a64_dump("xfn_b4n11", vec![vec![sym("lbl"), "xfn_b4n11"], vec![sym("stp-off"), 0, 1, 28, 32], vec![sym("ret")]]),
+            "forbidden write to private TC slot [x28 + 256]"
+        ],
+        vec![
+            "a64-neg-b4-sp-add-ext-dyn",
+            None,
+            xav_a64_dump("xfn_b4n12", vec![vec![sym("lbl"), "xfn_b4n12"], vec![sym("add-ext"), 31, 31, 0], vec![sym("ret")]]),
+            "unknown dynamic sp adjustment"
+        ],
+        vec![
+            "a64-neg-b4-sp-mov-rr",
+            None,
+            xav_a64_dump("xfn_b4n13", vec![vec![sym("lbl"), "xfn_b4n13"], vec![sym("mov-rr"), 31, 0], vec![sym("ret")]]),
+            "untracked modification of sp"
+        ],
+        vec![
+            "a64-neg-b4-sp-from-gpr",
+            None,
+            xav_a64_dump("xfn_b4n14", vec![vec![sym("lbl"), "xfn_b4n14"], vec![sym("add-i"), 31, 0, 16], vec![sym("ret")]]),
+            "sp set from non-sp base register"
+        ],
+        vec![
+            "a64-neg-b4-sp-unaligned-sub12",
+            None,
+            xav_a64_dump("xfn_b4n15", vec![vec![sym("lbl"), "xfn_b4n15"], vec![sym("sub-i"), 31, 31, 24], vec![sym("ret")]]),
+            "unaligned stack pointer sp (-24)"
+        ],
+        vec![
+            "a64-neg-b4-sp-raise-unframed",
+            None,
+            xav_a64_dump("xfn_b4n16", vec![vec![sym("lbl"), "xfn_b4n16"], vec![sym("add-i"), 31, 31, 16], vec![sym("ret")]]),
+            "stack pointer sp raised above frame base"
+        ],
+        vec![
+            "a64-neg-b4-stp-pre-positive",
+            None,
+            xav_a64_dump("xfn_b4n17", vec![vec![sym("lbl"), "xfn_b4n17"], vec![sym("stp-pre"), 0, 1, 31, 2], vec![sym("ret")]]),
+            "unbalanced or out-of-frame stp-pre on sp"
+        ],
+        vec![
+            "a64-neg-b4-ldp-post-above-entry",
+            None,
+            xav_a64_dump("xfn_b4n18", vec![vec![sym("lbl"), "xfn_b4n18"], vec![sym("ldp-post"), 0, 1, 31, 2], vec![sym("ret")]]),
+            "unbalanced ldp-post on sp"
+        ],
+        vec![
+            "a64-neg-b4-x30-adr",
+            None,
+            xav_a64_dump("xfn_b4n19", vec![
+                vec![sym("lbl"), "xfn_b4n19"],
+                vec![sym("adr-lbl"), 30, ".Lx"],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "corrupted link register x30"
+        ],
+        vec![
+            "a64-neg-b4-x29-ldp-off",
+            None,
+            xav_a64_dump("xfn_b4n20", vec![
+                vec![sym("lbl"), "xfn_b4n20"],
+                vec![sym("stp-pre"), 0, 1, 31, -2],
+                vec![sym("ldp-off"), 29, 0, 31, 0],
+                vec![sym("ldp-post"), 2, 3, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "corrupted frame pointer x29"
+        ],
+        vec![
+            "a64-neg-b4-x25-ldp-post",
+            None,
+            xav_a64_dump("xfn_b4n21", vec![
+                vec![sym("lbl"), "xfn_b4n21"],
+                vec![sym("stp-pre"), 0, 1, 31, -2],
+                vec![sym("ldp-post"), 25, 0, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register"
+        ],
+        vec![
+            "a64-neg-b4-cs-wrong-slot",
+            None,
+            xav_a64_dump("xfn_b4n22", vec![
+                vec![sym("lbl"), "xfn_b4n22"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stur-x"), 19, 29, -16],
+                vec![sym("movz"), 19, 1, 0],
+                vec![sym("ldur-x"), 19, 29, -8],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register"
+        ],
+        vec![
+            "a64-neg-b4-blr-frameless",
+            None,
+            xav_a64_dump("xfn_b4n23", vec![
+                vec![sym("lbl"), "xfn_b4n23"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "call clobbers unsaved link register x30"
+        ],
+        vec![
+            "a64-neg-b4-x18-ldp-off",
+            None,
+            xav_a64_dump("xfn_b4n24", vec![
+                vec![sym("lbl"), "xfn_b4n24"],
+                vec![sym("stp-pre"), 0, 1, 31, -2],
+                vec![sym("ldp-off"), 18, 0, 31, 0],
+                vec![sym("ldp-post"), 2, 3, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden write to platform register x18"
+        ]
+    ]
+}
+
+/// Negative AArch64 MIR fixtures group 7 (B4 red-team, part 2): reserved registers, provenance laundering into FP and
+/// global stores, call/branch policy, operand shapes, and the B4-2 and-bm0 jump-table bound fix with table edges.
+// local
+fn xav_a64_neg_b4_cases_b() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-b4-x28-ldaddal-rt",
+            None,
+            xav_a64_dump("xfn_b4n25", vec![vec![sym("lbl"), "xfn_b4n25"], vec![sym("ldaddal-x"), 0, 28, 1], vec![sym("ret")]]),
+            "forbidden modification of TC register x28"
+        ],
+        vec![
+            "a64-neg-b4-x26-csel",
+            None,
+            xav_a64_dump("xfn_b4n26", vec![vec![sym("lbl"), "xfn_b4n26"], vec![sym("csel"), 26, 0, 1, "eq"], vec![sym("ret")]]),
+            "forbidden modification of heap-limit register x26"
+        ],
+        vec![
+            "a64-neg-b4-x27-bump-12",
+            None,
+            xav_a64_dump("xfn_b4n27", vec![
+                vec![sym("lbl"), "xfn_b4n27"],
+                vec![sym("movz"), 1, 12, 0],
+                vec![sym("add-r"), 27, 27, 1],
+                vec![sym("ret")]
+            ]),
+            "unchecked heap pointer bump on x27 without x26 limit proof"
+        ],
+        vec![
+            "a64-neg-b4-x27-ld-wrong-tc",
+            None,
+            xav_a64_dump("xfn_b4n28", vec![vec![sym("lbl"), "xfn_b4n28"], vec![sym("ldr-x"), 27, 28, 8], vec![sym("ret")]]),
+            "corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-b4-adr-str-code",
+            None,
+            xav_a64_dump("xfn_b4n29", vec![vec![sym("lbl"), "xfn_b4n29"], vec![sym("adr-str-x"), 0, 17, "xfn_b4n29"], vec![sym("ret")]]),
+            "forbidden adr-str-x to non-global/counter label: xfn_b4n"
+        ],
+        vec![
+            "a64-neg-b4-tc-add-r-unk",
+            None,
+            xav_a64_dump("xfn_b4n30", vec![
+                vec![sym("lbl"), "xfn_b4n30"],
+                vec![sym("add-r"), 0, 28, 1],
+                vec![sym("str-x"), 2, 0, 504],
+                vec![sym("ret")]
+            ]),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        vec![
+            "a64-neg-b4-fmov-sx-x28",
+            None,
+            xav_a64_dump("xfn_b4n31", vec![vec![sym("lbl"), "xfn_b4n31"], vec![sym("fmov-sx"), 0, 28], vec![sym("ret")]]),
+            "forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ],
+        vec![
+            "a64-neg-b4-scvtf-x29",
+            None,
+            xav_a64_dump("xfn_b4n32", vec![
+                vec![sym("lbl"), "xfn_b4n32"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("scvtf-dx"), 0, 29],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ],
+        vec![
+            "a64-neg-b4-vdup-x28",
+            None,
+            xav_a64_dump("xfn_b4n33", vec![vec![sym("lbl"), "xfn_b4n33"], vec![sym("v-dup-gpr"), sym("d2"), 0, 28], vec![sym("ret")]]),
+            "forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ],
+        vec![
+            "a64-neg-b4-bl-data",
+            None,
+            xav_a64_dump("xfn_b4n34", vec![
+                vec![sym("lbl"), "xfn_b4n34"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("bl"), "xstr_1"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden transfer to data/closure label: xstr_1"
+        ],
+        vec![
+            "a64-neg-b4-b-rt-gc",
+            None,
+            xav_a64_dump("xfn_b4n35", vec![vec![sym("lbl"), "xfn_b4n35"], vec![sym("b"), "rt_gc_run"]]),
+            "non-user-callable runtime routine: rt_gc_run"
+        ],
+        vec![
+            "a64-neg-b4-tail-framed",
+            None,
+            xav_a64_dump("xfn_b4n36", vec![
+                vec![sym("lbl"), "xfn_b4n36"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("b"), "xfn_other"]
+            ]),
+            "tail branch to xfn_other with unbalanced x29/x30 frame still active"
+        ],
+        vec![
+            "a64-neg-b4-nested-frame",
+            None,
+            xav_a64_dump("xfn_b4n37", vec![
+                vec![sym("lbl"), "xfn_b4n37"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("ret")]
+            ]),
+            "nested stp-pre x29/x30 while frame is active"
+        ],
+        vec![
+            "a64-neg-b4-cond-fall-off",
+            None,
+            xav_a64_dump("xfn_b4n38", vec![
+                vec![sym("lbl"), "xfn_b4n38"],
+                vec![sym("cbz"), 0, ".Lx"],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("cbz"), 1, ".Lx"]
+            ]),
+            "conditional branch falls off end of function"
+        ],
+        vec![
+            "a64-neg-b4-unknown-op",
+            None,
+            xav_a64_dump("xfn_b4n39", vec![vec![sym("lbl"), "xfn_b4n39"], vec![sym("frobnicate"), 1, 2], vec![sym("ret")]]),
+            "unknown or disallowed AArch64 opcode: frobnicate"
+        ],
+        vec![
+            "a64-neg-b4-ldp-post-same-reg",
+            None,
+            xav_a64_dump("xfn_b4n40", vec![
+                vec![sym("lbl"), "xfn_b4n40"],
+                vec![sym("stp-pre"), 0, 1, 31, -2],
+                vec![sym("ldp-post"), 0, 0, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "invalid ldp-post operand"
+        ],
+        vec![
+            "a64-neg-b4-stlxr-status-alias",
+            None,
+            xav_a64_dump("xfn_b4n41", vec![vec![sym("lbl"), "xfn_b4n41"], vec![sym("stlxr-x"), 1, 1, 0], vec![sym("ret")]]),
+            "invalid stlxr operand"
+        ],
+        vec![
+            "a64-neg-b4-orr-bm0-sp",
+            None,
+            xav_a64_dump("xfn_b4n42", vec![vec![sym("lbl"), "xfn_b4n42"], vec![sym("orr-bm0"), 31, 0, 0, 3], vec![sym("ret")]]),
+            "invalid logical bitmask operand (rd=31 writes sp)"
+        ],
+        vec![
+            "a64-neg-b4-cbz-xzr",
+            None,
+            xav_a64_dump("xfn_b4n43", vec![
+                vec![sym("lbl"), "xfn_b4n43"],
+                vec![sym("cbz"), 31, ".Lx"],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "invalid cbz/cbnz operand"
+        ],
+        vec![
+            "a64-neg-b4-no-entry-label",
+            None,
+            xav_a64_dump("xfn_b4n44", vec![vec![sym("lbl"), "xfn_other"], vec![sym("ret")]]),
+            "AArch64 function must start with (lbl"
+        ],
+        vec![
+            "a64-neg-b4-add-ext-sp-unaligned",
+            None,
+            xav_a64_dump("xfn_b4n45", vec![
+                vec![sym("lbl"), "xfn_b4n45"],
+                vec![sym("movz"), 1, 24, 0],
+                vec![sym("sub-ext"), 31, 31, 1],
+                vec![sym("ret")]
+            ]),
+            "unaligned or out-of-range sp ext adjustment"
+        ],
+        vec![
+            "a64-neg-b4-stp-pre-out-of-frame",
+            None,
+            xav_a64_dump("xfn_b4n46", vec![
+                vec![sym("lbl"), "xfn_b4n46"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("stp-pre"), 0, 1, 31, 0],
+                vec![sym("ret")]
+            ]),
+            "unbalanced or out-of-frame stp-pre on sp"
+        ],
+        vec![
+            "a64-neg-b4-tc-ffi-slot-strict",
+            true,
+            xav_a64_dump("xfn_b4n47", vec![
+                vec![sym("lbl"), "xfn_b4n47"],
+                vec![sym("add-i12"), 17, 28, 17],
+                vec![sym("str-x"), 0, 17, 384],
+                vec![sym("ret")]
+            ]),
+            "forbidden write to private TC slot [x28 + 70016]"
+        ],
+        vec![
+            "a64-neg-b4-x27-ld-ffi-strict",
+            true,
+            xav_a64_dump("xfn_b4n48", vec![
+                vec![sym("lbl"), "xfn_b4n48"],
+                vec![sym("add-i12"), 17, 28, 17],
+                vec![sym("ldr-x"), 27, 17, 384],
+                vec![sym("ret")]
+            ]),
+            "corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-b4-jtbl-and-bm0",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j1", vec![
+                vec![sym("lbl"), "xfn_b4j1"],
+                vec![sym("and-bm0"), 1, 0, 0, 1],
+                vec![sym("adr-lbl"), 16, "xjtbl_b4j1"],
+                vec![sym("ldr-rx"), 16, 16, 1, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), "xjta_b4j1"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), "xjtd_b4j1"],
+                vec![sym("movz"), 0, 15, 0],
+                vec![sym("ret")]
+            ], vec![vec!["xjtbl_b4j1", "xjta_b4j1", "xjtd_b4j1", "xjtd_b4j1", "xjtd_b4j1"]]),
+            "index x1 not proven in [0, 4)"
+        ],
+        vec![
+            "a64-neg-b4-jtbl-hi-span",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j2", vec![
+                vec![sym("lbl"), "xfn_b4j2"],
+                vec![sym("cmp-i"), 0, 3],
+                vec![sym("bcond"), "hi", "xjtd_b4j2"],
+                vec![sym("adr-lbl"), 16, "xjtbl_b4j2"],
+                vec![sym("ldr-rx"), 16, 16, 0, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), "xjta_b4j2"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), "xjtd_b4j2"],
+                vec![sym("movz"), 0, 15, 0],
+                vec![sym("ret")]
+            ], vec![vec!["xjtbl_b4j2", "xjta_b4j2", "xjtd_b4j2", "xjtd_b4j2"]]),
+            "bound 4 exceeds table span 3"
+        ],
+        vec![
+            "a64-neg-b4-jtbl-idx-is-base",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j3", vec![
+                vec![sym("lbl"), "xfn_b4j3"],
+                vec![sym("and-bm"), 16, 0, 0, 1],
+                vec![sym("adr-lbl"), 16, "xjtbl_b4j3"],
+                vec![sym("ldr-rx"), 16, 16, 16, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), "xjta_b4j3"],
+                vec![sym("ret")]
+            ], vec![vec!["xjtbl_b4j3", "xjta_b4j3", "xjta_b4j3", "xjta_b4j3", "xjta_b4j3"]]),
+            "unvalidated indirect branch br x16"
+        ],
+        vec![
+            "a64-neg-b4-jtbl-unscaled",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j4", vec![
+                vec![sym("lbl"), "xfn_b4j4"],
+                vec![sym("and-bm"), 1, 0, 0, 1],
+                vec![sym("adr-lbl"), 16, "xjtbl_b4j4"],
+                vec![sym("ldr-rx"), 16, 16, 1, 0],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), "xjta_b4j4"],
+                vec![sym("ret")]
+            ], vec![vec!["xjtbl_b4j4", "xjta_b4j4", "xjta_b4j4", "xjta_b4j4", "xjta_b4j4"]]),
+            "unvalidated indirect branch br x16"
+        ],
+        vec![
+            "a64-neg-b4-jtbl-nonlocal-slot",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j5", vec![
+                vec![sym("lbl"), "xfn_b4j5"],
+                vec![sym("and-bm"), 1, 0, 0, 0],
+                vec![sym("adr-lbl"), 16, "xjtbl_b4j5"],
+                vec![sym("ldr-rx"), 16, 16, 1, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), "xjta_b4j5"],
+                vec![sym("ret")]
+            ], vec![vec!["xjtbl_b4j5", "xjta_b4j5", "xfn_other"]]),
+            "target xfn_other is not a local label"
+        ],
+        vec![
+            "a64-neg-b4-jtbl-cbz-other-reg",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j6", vec![
+                vec![sym("lbl"), "xfn_b4j6"],
+                vec![sym("cbz"), 1, ".Lb4j6"],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lb4j6"],
+                vec![sym("adr-lbl"), 16, "xjtbl_b4j6"],
+                vec![sym("ldr-rx"), 16, 16, 0, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), "xjta_b4j6"],
+                vec![sym("ret")]
+            ], vec![vec!["xjtbl_b4j6", "xjta_b4j6"]]),
+            "index x0 not proven in [0, 1)"
+        ]
+    ]
+}
+
+/// B4 positive fixtures: the real h.catch.enter record head written as one {previous top, x29} pair (rejected as a
+/// pointer escape before B4-3) and the verified catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
+// local
+fn xav_a64_b4_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-b4-catch-enter-pair",
+            true,
+            xav_a64_dump("xfn_b4p1", vec![
+                vec![sym("lbl"), "xfn_b4p1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("cbz"), 1, ".Lb4p1i"],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("add-i12"), 0, 28, 15],
+                vec![sym("add-i"), 0, 0, 1952],
+                vec![sym("cmp-r"), 2, 0],
+                vec![sym("bcond"), "cs", ".Lb4p1f"],
+                vec![sym("b"), ".Lb4p1g"],
+                vec![sym("lbl"), ".Lb4p1i"],
+                vec![sym("add-i12"), 2, 28, 2],
+                vec![sym("add-i"), 2, 2, 512],
+                vec![sym("lbl"), ".Lb4p1g"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lb4p1h"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("ldr-x"), 16, 28, 208],
+                vec![sym("ldr-x"), 16, 16, 0],
+                vec![sym("str-x"), 16, 28, 208],
+                vec![sym("lbl"), ".Lb4p1h"],
+                vec![sym("lbl"), ".Lb4p1f"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-b4-catch-top-spill",
+            true,
+            xav_a64_dump("xfn_b4p2", vec![
+                vec![sym("lbl"), "xfn_b4p2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldr-x"), 9, 28, 208],
+                vec![sym("cbz"), 9, "rt_unwind_return"],
+                vec![sym("stp-pre"), 9, 30, 31, -2],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldp-post"), 9, 30, 31, 2],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
         ]
     ]
 }
@@ -1105,7 +1848,7 @@ fn xav_a64_run_real_dumps(comp: String, td: String, rt_a: Vec<Val>, rt_b: Vec<Va
     }
 }
 
-/// Run the complete AArch64 MIR verifier self-test suite (positives + 73 negatives + real compiled dumps).
+/// Run the complete AArch64 MIR verifier self-test suite (positives + 136 negatives + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
 pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: Val) -> Vec<Val> {
@@ -1116,11 +1859,14 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
             xav_a64_neg_frame_cases(),
             append(
                 xav_a64_neg_policy_cases(),
-                append(xav_a64_neg_hardening_cases(), xav_a64_neg_round2_cases())
+                append(
+                    xav_a64_neg_hardening_cases(),
+                    append(xav_a64_neg_round2_cases(), append(xav_a64_neg_b4_cases_a(), xav_a64_neg_b4_cases_b()))
+                )
             )
         )
     );
-    let (okp, np, errp) = xav_a64_run_pos_loop(xav_a64_pos_cases(), rt_a, rt_b, 0);
+    let (okp, np, errp) = xav_a64_run_pos_loop(append(xav_a64_pos_cases(), xav_a64_b4_pos_cases()), rt_a, rt_b, 0);
     if okp.is_none() {
         vec![None, 0, np, None, errp]
     } else {

@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1726,6 +1726,19 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
         rcc.is_none() &&
         (xa_list_len(vnames) == 1)) {
         let r = xa_air_l_emit_sacc_inline(fname, xa_air_l_nth_or_nil(data, 8), head(vnames), st0);
+        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+    } else if ((retcnt == 1) &&
+        rcc.is_none() &&
+        (xa_list_len(vnames) == 3) &&
+        al_truthy(&(xa_air_l_std_getor_call_p(fname, xa_air_l_st_fnsigs(st0))))) {
+        let r = xa_air_l_emit1_attrs(
+            "r",
+            "val",
+            "call",
+            cons(vec![sym("imm-sym"), fname], vargs),
+            vec![vec!["std-getor", true]],
+            st0
+        );
         xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     } else if (al_truthy(&(eff_tail)) &&
         (!al_truthy(&(has_rg))) &&

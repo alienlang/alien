@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -351,6 +351,12 @@ fn xa_acr_rt_data_shared_ir(acc: Val) -> Val {
         quad_data(0),
         label("acr_old_pool_misses"),
         quad_data(0),
+        label("acr_wake_stats"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
         label("acr_vdso_clock_fn"),
         quad_data(0),
         label("acr_vdso_clock_clo"),
@@ -483,6 +489,7 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_old_pool_bytes",
         "acr_old_pool_hits",
         "acr_old_pool_misses",
+        "acr_wake_stats",
         "acr_vdso_clock_fn",
         "acr_vdso_clock_clo",
         "acr_apply_list_clo",
@@ -685,6 +692,13 @@ fn xa_acr_rt_data_forms() -> Val {
         vec![sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="],
         vec![sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="],
         vec![sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="],
+        vec![sym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="],
+        vec![
+            sym("data"),
+            "acr_d_wake_stat_names",
+            "raw",
+            "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n"
+        ],
         vec![sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"],
         vec![sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"],
         vec![sym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"],
@@ -4665,6 +4679,7 @@ fn xa_acr_rt_expected_sigs_w9b() -> Val {
         vec!["rt_acr_copy_capture", vec!["val", "i64"], vec!["val", "i64", "i64", "i64"]],
         vec!["rt_acr_old_bucket", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_old_pool_reserve", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_old_pool_cap", None, vec!["i64"]],
         vec!["rt_acr_old_alloc", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_old_free", vec!["i64", "i64", "i64"], None],
         vec!["rt_acr_old_pool_trim_idle", vec!["i64", "i64", "i64", "i64"], None],
@@ -4680,11 +4695,26 @@ fn xa_acr_rt_expected_sigs_w9b() -> Val {
     ]
 }
 
+/// Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
+// local
+fn xa_acr_rt_expected_sigs_wake() -> Val {
+    vec![
+        vec!["rt_acr_rebase_range", vec!["i64", "i64", "i64", "i64", "i64"], None],
+        vec!["rt_acr_count_range", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_rebase_pairs", vec!["i64", "i64", "i64", "i64", "i64"], None],
+        vec!["rt_acr_park_heap_direct", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_wake_stats_probe", None, vec!["i64"]],
+        vec!["rt_acr_wake_stat", vec!["i64"], None],
+        vec!["rt_acr_wake_stat_fb", None, None],
+        vec!["rt_acr_wake_stat_ok", vec!["i64", "i64", "i64", "i64", "i64"], None]
+    ]
+}
+
 /// Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 pub fn xa_acr_rt_expected_sigs() -> Val {
     xa_append_fast(
         xa_append_fast(
-            xa_acr_rt_expected_sigs_w9b(),
+            xa_append_fast(xa_acr_rt_expected_sigs_w9b(), xa_acr_rt_expected_sigs_wake()),
             vec![
                 vec!["rt_acr_parse_env_u64", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
                 vec!["rt_acr_parse_sim_seed", None, vec!["i64"]],

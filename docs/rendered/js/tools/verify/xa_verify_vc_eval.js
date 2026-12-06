@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 138 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1576,6 +1576,31 @@ function xanVcEvalApp(hd, args, alen, expr, env, st, genv, expK) {
   }
 }
 
+/** Map membership is an opaque boolean over already-validated map and key terms. It never reads a value slot. */
+// local
+/** @param {unknown} brs @param {readonly unknown[]} acc @returns {XanRespair} */
+function xanVcMapMembership(brs, acc) {
+  if ((brs === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const br = head(brs);
+    const ids = al_at(br, 0n);
+    const ks = al_at(br, 1n);
+    const mk = head(ks);
+    const kk = head(tail(ks));
+    if ((pairp(mk) &&
+      al_eq(head(mk), sym("map")) &&
+      pairp(tail(mk)) &&
+      (al_eq(kk, sym("str")) || al_eq(kk, sym("sym")) || al_eq(kk, sym("int"))) &&
+      al_equal(kk, head(tail(mk))))) {
+      const ar = xanStApp(al_at(br, 2n), "map-has", sym("map-has"), ids, sym("bool"));
+      return xanVcMapMembership(tail(brs), cons([head(ar), sym("bool"), tail(ar)], acc));
+    } else {
+      return cons(null, "map-has requires a typed map and a validated scalar key");
+    }
+  }
+}
+
 /** Evaluate bindings, values, lambdas, constructors, vector/stdlib ops and user calls, rejecting unmodeled ops. */
 function xanVcEvalAppB(hd, args, alen, expr, env, st, genv, expK) {
   if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*")))) {
@@ -1659,6 +1684,8 @@ function xanVcEvalAppB(hd, args, alen, expr, env, st, genv, expK) {
     al_eq(hd, sym("len")) ||
     al_eq(hd, sym("length")))) {
     return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalVecOp(hd, ar, null));
+  } else if (((al_eq(hd, sym("has")) || al_eq(hd, sym("map-has"))) && (alen === 2n))) {
+    return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcMapMembership(ar, null));
   } else if ((al_eq(hd, sym("map-get-or")) ||
     al_eq(hd, sym("get-or")) ||
     al_eq(hd, sym("vec-get-or")) ||

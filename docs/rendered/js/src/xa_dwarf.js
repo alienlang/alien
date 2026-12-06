@@ -1924,7 +1924,7 @@ function xaDwElfSections(lay, dw, fs, frames) {
   const st = xaDwSymtab(syms, 1n, 1n, [xaDwZeros(24n)], [xaDwU8(0n)]);
   return [
     xaDwSec("", 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, null),
-    xaDwSec(".text", 1n, 6n, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1n) - codeoff)), 0n, 0n, 16n, 0n, null),
+    xaDwSec(".text", 1n, 6n, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1n) - codeoff)), 0n, 0n, 32n, 0n, null),
     xaDwSec(".data", 1n, 3n, dva, dataoff, datasz, 0n, 0n, 16n, 0n, null),
     xaDwSec(".bss", 8n, 3n, al_wrap((dva + datasz)), al_wrap((dataoff + datasz)), al_wrap((al_at(lay, 4n) - datasz)), 0n, 0n, 16n, 0n, null),
     xaDwSec(".debug_abbrev", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, xaDwAbbrev()),
@@ -1953,7 +1953,7 @@ function xaDwarfElfFromCapture(cap, dbg, a64) {
   const rsrcs = nth(2n, dbg);
   const img = xaDwFlatten(tail(al_at(parts, 0n)), null, 0n, null);
   const tbl = al_at(parts, 1n);
-  const codeoff = (al_truthy(al_at(parts, 6n)) ? xaElfAirJitCodeOff() : 176n);
+  const codeoff = (al_truthy(al_at(parts, 6n)) ? xaElfAirJitCodeOff() : xaElfCodeOff());
   const lo = al_wrap((4194304n + codeoff));
   const hi = al_wrap((4194304n + al_at(parts, 2n)));
   const lmap = xaDwCodeLabels(mapKeys(tbl), tbl, lo, hi, new Map());

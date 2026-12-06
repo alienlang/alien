@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -476,6 +476,7 @@ pub fn xar_cpp_helper_names() -> XarStrlist {
         "al_cat",
         "al_get",
         "al_map_get_or",
+        "al_map_fold",
         "al_put",
         "al_has",
         "al_del",
@@ -3315,6 +3316,7 @@ fn xar_cpp_render_primitive_call(expr: Val, hn: String, args: Val, n: i64, env: 
         "al_u8_vec_find"(3, "u8-vec-find"),
         "al_get"(2, "map-get", "get"),
         "al_map_get_or"(3, "map-get-or", "get-or"),
+        "al_map_fold"(3, "map-fold"),
         "al_vec_get_or"(3, "vec-get-or", "pvec-get-or"),
         "al_list_head_or"(2, "list-head-or"),
         "al_has"(2, "map-has", "has"),

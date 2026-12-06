@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 199 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 220 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -865,6 +865,20 @@ pub fn xa_be_wasm_rt_override_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_fatal_str",
+            vec![vec![sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
+            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
+            vec![sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            vec![sym("call-void"), "rt_fatal_nl", sym("msg")],
+            vec![sym("sys-void"), sym("exit_group"), 1],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
             "rt_pal_init_fsgsbase",
             None,
             sym("->"),
@@ -1403,6 +1417,283 @@ pub fn xa_be_wasm_assign_names(names: Val, m: Val, k: Val) -> Val {
         xa_be_wasm_assign_names(tail(names), m, k)
     } else {
         xa_be_wasm_assign_names(tail(names), map_put(m, head(names), k), al_wrap((k + 1)))
+    }
+}
+
+/// Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil.
+pub fn xa_be_wasm_kconst_word(op: Val) -> Val {
+    let tag = xa_air_v_op_tag(op);
+    let a1 = xa_air_v_op_arg1(op);
+    if al_eq(tag, sym("imm-nil")) {
+        7
+    } else if (al_eq(tag, sym("imm-i")) &&
+        numberp(a1) &&
+        (!f64p(a1)) &&
+        al_truthy(&(xa_be_a64_fixnum_fits(a1)))) {
+        (a1 * 8)
+    } else {
+        None
+    }
+}
+
+/// Count every variable operand of instructions i..n-1 (and the block terminators) of blocks bi..nb-1.
+pub fn xa_be_wasm_kconst_uses(blks: Val, bi: Val, nb: Val, m: Val) -> Val {
+    if (bi >= nb) {
+        m
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let tm = xa_air_blk_term(b);
+        let m1 = xa_be_wasm_kconst_count((if tm.is_none() { None } else { xa_be_wasm_ops_vars(xa_air_term_args(tm), None) }), m);
+        xa_be_wasm_kconst_uses(blks, al_wrap((bi + 1)), nb, xa_be_wasm_kconst_uses_insts(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)), m1))
+    }
+}
+
+/// Count the variable operands of instructions i..n-1 onto m.
+pub fn xa_be_wasm_kconst_uses_insts(insts: Val, i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        xa_be_wasm_kconst_uses_insts(insts, al_wrap((i + 1)), n, xa_be_wasm_kconst_count(xa_be_wasm_ops_vars(xa_air_inst_args(xa_air_v_inst_at(insts, i)), None), m))
+    }
+}
+
+/// Add one use for each name of the list.
+pub fn xa_be_wasm_kconst_count(names: Val, m: Val) -> Val {
+    if names.is_none() {
+        m
+    } else {
+        xa_be_wasm_kconst_count(tail(names), map_put(m, head(names), al_wrap((1 + {
+            let c = m.get(head(names));
+            if c.is_none() {
+                0
+            } else {
+                c
+            }
+        }))))
+    }
+}
+
+/// True for an h.const operand lowered to the address of a static, pointer-free object (a non-empty string literal or a
+/// boxed f64): static data lies below the collected heap, so such a value never moves and needs no GC root.
+pub fn xa_be_wasm_static_const_p(op: Val, dm: Val) -> Val {
+    let tag = xa_air_v_op_tag(op);
+    let a1 = xa_air_v_op_arg1(op);
+    if al_eq(tag, sym("imm-str")) {
+        (stringp(a1) && (a1.len() > 0))
+    } else if al_eq(tag, sym("imm-f")) {
+        true
+    } else if al_eq(tag, sym("imm-data")) {
+        let e = (if dm.is_none() { None } else { dm.get(a1) });
+        ((!e.is_none()) && ((nth(0, e) == "string") && (stringp(nth(1, e)) && ((nth(1, e)).len() > 0))))
+    } else {
+        None
+    }
+}
+
+/// Scan of the h.const destinations: (remat . nonptr), remat mapping each rematerialized name to its tagged word and
+/// nonptr holding every h.const destination that is never a heap pointer (fixnums, nil, static pointer-free objects).
+pub fn xa_be_wasm_kconst_map(blks: Val, nb: Val, lvt: Val, dm: Val) -> Val {
+    if (nb == 0) {
+        cons(HashMap::new(), HashMap::new())
+    } else {
+        xa_be_wasm_kconst_blks(blks, 0, nb, lvt, dm, xa_be_wasm_kconst_uses(blks, 0, nb, HashMap::new()), cons(HashMap::new(), HashMap::new()))
+    }
+}
+
+/// Scan blocks bi..nb-1 for xa-be-wasm-kconst-map.
+pub fn xa_be_wasm_kconst_blks(blks: Val, bi: Val, nb: Val, lvt: Val, dm: Val, uses: Val, m: Val) -> Val {
+    if (bi >= nb) {
+        m
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
+        xa_be_wasm_kconst_blks(blks, al_wrap((bi + 1)), nb, lvt, dm, uses, xa_be_wasm_kconst_insts(insts, 0, xa_air_v_ninsts(insts), lvt, dm, uses, m))
+    }
+}
+
+/// Scan instructions i..n-1 for xa-be-wasm-kconst-blks.
+pub fn xa_be_wasm_kconst_insts(insts: Val, i: Val, n: Val, lvt: Val, dm: Val, uses: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        let hc = ((xa_air_inst_op(ins).to_string() == "h.const") && (pairp(ds) && tail(ds).is_none()));
+        let op = (if al_truthy(&(hc)) { head(xa_air_inst_args(ins)) } else { None });
+        let w = (if al_truthy(&(hc)) { xa_be_wasm_kconst_word(op) } else { None });
+        let nm = (if al_truthy(&(hc)) { xa_air_v_dst_name(head(ds)) } else { None });
+        let k = if nm.is_none() {
+            0
+        } else {
+            {
+                let c = uses.get(nm);
+                if c.is_none() {
+                    0
+                } else {
+                    c
+                }
+            }
+        };
+        let rm = if ((!w.is_none()) && al_eq(lvt.get(nm), 126) && ((k <= 1) || ((w >= -64) && (w < 64)))) {
+            map_put(head(m), nm, w)
+        } else {
+            head(m)
+        };
+        let np = if (al_truthy(&(hc)) && ((!w.is_none()) || al_truthy(&(xa_be_wasm_static_const_p(op, dm))))) {
+            map_put(tail(m), nm, true)
+        } else {
+            tail(m)
+        };
+        xa_be_wasm_kconst_insts(insts, al_wrap((i + 1)), n, lvt, dm, uses, cons(rm, np))
+    }
+}
+
+/// Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot.
+pub fn xa_be_wasm_kconst_valtbl(names: Val, valtbl: Val) -> Val {
+    if names.is_none() {
+        valtbl
+    } else {
+        xa_be_wasm_kconst_valtbl(tail(names), map_put((if valtbl.is_none() { HashMap::new() } else { valtbl }), head(names), vec![head(names), "i64", None]))
+    }
+}
+
+/// True when an l.alloc with size operand op-n takes the inline bump path, which spills only on its slow branch.
+pub fn xa_be_wasm_alloc_imm_p(op_n: Val) -> Val {
+    (
+        al_eq(xa_air_v_op_tag(op_n), sym("imm-i")) &&
+        ((xa_air_v_op_arg1(op_n) > 0) && (xa_air_v_op_arg1(op_n) <= 536870912))
+    )
+}
+
+/// Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
+/// alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
+/// instruction's destinations are redefined.
+pub fn xa_be_wasm_ssync_step(ins: Val, k: Val, s: Val, across: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let xs = across.get(k);
+    let s1 = (if (op == "h.arena.exit") { xa_be_wasm_set_add_list(xs, HashMap::new()) } else { (if ((op == "l.alloc") && al_truthy(&(xa_be_wasm_alloc_imm_p(head(xa_air_inst_args(ins)))))) { s } else { xa_be_wasm_set_add_list(xs, s) }) });
+    xa_be_wasm_set_del_list(xa_be_wasm_dst_names(xa_air_inst_dsts(ins), None), s1)
+}
+
+/// Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
+/// each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
+pub fn xa_be_wasm_ssync_insts(insts: Val, i: Val, n: Val, bi: Val, s: Val, across: Val, skip: Val) -> Val {
+    if (i >= n) {
+        cons(s, skip)
+    } else {
+        let k = al_wrap((al_wrap((bi * 100000)) + i));
+        let xs = across.get(k);
+        let skip1 = if (skip.is_none() || xs.is_none()) {
+            skip
+        } else {
+            map_put(skip, k, xa_be_wasm_ssync_inter(xs, s, HashMap::new()))
+        };
+        xa_be_wasm_ssync_insts(insts, al_wrap((i + 1)), n, bi, xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across), across, skip1)
+    }
+}
+
+/// Set of the names in list ks that set map b holds.
+pub fn xa_be_wasm_ssync_inter(ks: Val, b: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else if b.get(head(ks)).is_none() {
+        xa_be_wasm_ssync_inter(tail(ks), b, acc)
+    } else {
+        xa_be_wasm_ssync_inter(tail(ks), b, map_put(acc, head(ks), true))
+    }
+}
+
+/// Meet of the computed exit sets (outs entries are (set)) of predecessors ps: (found-p . intersection).
+pub fn xa_be_wasm_ssync_meet(ps: Val, outs: Val, found: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        cons(found, acc)
+    } else if outs.get(head(ps)).is_none() {
+        xa_be_wasm_ssync_meet(tail(ps), outs, found, acc)
+    } else if (!al_truthy(&(found))) {
+        xa_be_wasm_ssync_meet(tail(ps), outs, true, head(outs.get(head(ps))))
+    } else {
+        xa_be_wasm_ssync_meet(tail(ps), outs, true, xa_be_wasm_ssync_inter(map_keys(acc), head(outs.get(head(ps))), HashMap::new()))
+    }
+}
+
+/// Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
+/// entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
+pub fn xa_be_wasm_ssync_in(bi: Val, preds: Val, outs: Val, bparams: Val) -> Val {
+    let ps = xa_be_wasm_mg_list(preds, bi);
+    if ((bi == 0) || ps.is_none()) {
+        HashMap::new()
+    } else {
+        let r = xa_be_wasm_ssync_meet(ps, outs, None, None);
+        if al_truthy(&(head(r))) {
+            xa_be_wasm_set_del_list(bparams.get(bi), tail(r))
+        } else {
+            None
+        }
+    }
+}
+
+/// Predecessor lists (block index -> list) from the per-block successor indices in infos.
+pub fn xa_be_wasm_ssync_preds(infos: Val, i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        xa_be_wasm_ssync_preds(infos, al_wrap((i + 1)), n, xa_be_wasm_gc_add_callers(nth(0, infos.get(i)), i, m))
+    }
+}
+
+/// One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
+/// Sets only shrink once known, so an unchanged size means an unchanged set.
+pub fn xa_be_wasm_ssync_sweep(blks: Val, i: Val, n: Val, preds: Val, bparams: Val, across: Val, outs: Val, changed: Val) -> Val {
+    if (i >= n) {
+        cons(changed, outs)
+    } else {
+        let s = xa_be_wasm_ssync_in(i, preds, outs, bparams);
+        if s.is_none() {
+            xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, changed)
+        } else {
+            let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
+            let out = head(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, None));
+            let old = outs.get(i);
+            let same = ((!old.is_none()) && (head(old).len() == out.len()));
+            xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, (if al_truthy(&(same)) { outs } else { map_put(outs, i, vec![out]) }), (if al_truthy(&(changed)) { changed } else { (!al_truthy(&(same))) }))
+        }
+    }
+}
+
+/// Iterate sweeps to the greatest fixed point.
+pub fn xa_be_wasm_ssync_fix(blks: Val, n: Val, preds: Val, bparams: Val, across: Val, outs: Val) -> Val {
+    let r = xa_be_wasm_ssync_sweep(blks, 0, n, preds, bparams, across, outs, None);
+    if al_truthy(&(head(r))) {
+        xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, tail(r))
+    } else {
+        tail(r)
+    }
+}
+
+/// Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
+pub fn xa_be_wasm_ssync_record(blks: Val, i: Val, n: Val, preds: Val, bparams: Val, across: Val, outs: Val, skip: Val) -> Val {
+    if (i >= n) {
+        skip
+    } else {
+        let s = xa_be_wasm_ssync_in(i, preds, outs, bparams);
+        xa_be_wasm_ssync_record(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, if s.is_none() {
+            skip
+        } else {
+            {
+                let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
+                tail(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, skip))
+            }
+        })
+    }
+}
+
+/// Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
+pub fn xa_be_wasm_ssync_skip(blks: Val, infos: Val, n: Val, across: Val, bparams: Val) -> Val {
+    if (across.len() == 0) {
+        HashMap::new()
+    } else {
+        let preds = xa_be_wasm_ssync_preds(infos, 0, n, HashMap::new());
+        let outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, HashMap::new());
+        xa_be_wasm_ssync_record(blks, 0, n, preds, bparams, across, outs, HashMap::new())
     }
 }
 
@@ -3073,7 +3364,19 @@ pub fn xa_be_wasm_keep_names(names: Val, i: Val, remap: Val, acc: Val) -> Val {
     } else if remap.get(i).is_none() {
         xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, acc)
     } else {
-        xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, cons(head(names), acc))
+        xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, cons(xa_be_wasm_debug_name(head(names)), acc))
+    }
+}
+
+/// Name-section name of a function: closure-entry thunks (`__thunk_<f>`, one argument-unpacking trampoline per
+/// closure-callable function) stay unnamed, since the next stack frame already names their callee.
+pub fn xa_be_wasm_debug_name(nm: Val) -> Val {
+    if (stringp(nm) &&
+        (nm.len() > 8) &&
+        ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__thunk_")) {
+        None
+    } else {
+        nm
     }
 }
 

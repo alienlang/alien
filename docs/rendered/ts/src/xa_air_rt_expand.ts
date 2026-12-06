@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1659,14 +1659,14 @@ export function xaAirRtSStmt(x: unknown, env: unknown, fs: unknown, brk: unknown
     } else if ((al_eq(op, sym("let*")) && (n >= 3n) && al_truthy(xaAirProperListP(nth(1n, x))))) {
       return xaAirRtSScope(sym("let*"), xaAirRtSBindings(nth(1n, x), env, fs, null, null), tail(tail(x)), brk);
     } else if ((al_eq(op, sym("if")) && ((n === 3n) || (n === 4n)))) {
-      const c = xaAirRtSExpr(xaAirRtSFoldAnd(nth(1n, x), env, fs), sym("bool"), env, fs);
+      const c = xaAirRtSExpr(xaAirRtSFoldCond(nth(1n, x), env, fs), sym("bool"), env, fs);
       const rt = xaAirRtSArm(nth(2n, x), env, xaAirRtSCondFacts(nth(1n, x), true, env, fs), brk);
       const fe = xaAirRtSCondFacts(nth(1n, x), null, env, fs);
       const re = ((n === 4n) ? xaAirRtSArm(nth(3n, x), env, fe, nth(3n, rt)) : [null, fe, null, nth(3n, rt)]);
       const ext = nth(2n, rt);
       const exe = nth(2n, re);
       return [
-        ((n === 4n) ? [sym("if"), c, nth(0n, rt), nth(0n, re)] : [sym("if"), c, nth(0n, rt)]),
+        xaAirRtSEmitIfFused(c, nth(0n, rt), nth(0n, re), al_bool((n === 4n))),
         ((al_truthy(ext) && al_truthy(exe)) ? fs : (al_truthy(ext) ? nth(1n, re) : (al_truthy(exe) ? nth(1n, rt) : xaAirRtSJoin(nth(1n, rt), nth(1n, re))))),
         (al_truthy(ext) ? exe : null),
         nth(3n, re)
@@ -2089,12 +2089,7 @@ export function xaAirRtSWhile(x: unknown, env: unknown, fs: unknown, brk: unknow
     const r2 = xaAirRtSWhileFix(x, env2, xaAirRtSElimAll(fs2, assigned), xaAirRtSLoopCands(assigned, fs2, assigned, null), brk);
     if ((xaAirRtSGuardCount([head(r2)], 0n) < g1)) {
       return [
-        [
-          sym("if"),
-          xaAirRtSLensTest(lens),
-          xaAirRtSHoistWhile(head(r1), assigned, depth),
-          xaAirRtSHoistWhile(head(r2), assigned, depth)
-        ],
+        xaAirRtSEmitVersioned(lens, head(r1), head(r2), fs, depth, assigned),
         xaAirRtSJoin(nth(1n, r2), nth(1n, r1)),
         null,
         brk
@@ -2508,5 +2503,211 @@ export function xaAirRtSExpandMod(forms: unknown): unknown {
   const names = nth(4n, sc);
   const syncs = xaAirRtSCheckDag(names, edges, new Map());
   return xaAirRtSExpandDefs(defs, stbl, ftbl, syncs, null);
+}
+
+/**
+ * Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
+ * to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
+ */
+export function xaAirRtSFoldCond(c: unknown, env: unknown, fs: unknown): unknown {
+  if ((pairp(c) && al_eq(head(c), sym("and")) && pairp(tail(c)))) {
+    return xaAirRtSFoldAnd(c, env, fs);
+  } else if ((pairp(c) && al_eq(head(c), sym("or")) && pairp(tail(c)))) {
+    return xaAirRtSFoldOrLoop(tail(c), env, fs, null);
+  } else if ((al_truthy(xaAirRtSFormP(c, 3n)) &&
+    (al_eq(head(c), sym(">=")) || al_eq(head(c), sym("<"))) &&
+    al_truthy(xaAirRtSFormP(nth(2n, c), 3n)) &&
+    al_eq(head(nth(2n, c)), sym("+")) &&
+    symbolp(nth(1n, nth(2n, c))) &&
+    al_equal(nth(2n, nth(2n, c)), 1n) &&
+    al_truthy(xaAirRtSProve(fs, symbolToString(nth(1n, nth(2n, c))), xaAirRtSZero(), 4294967295n)))) {
+    return [(al_eq(head(c), sym(">=")) ? sym(">") : sym("<=")), nth(1n, c), nth(1n, nth(2n, c))];
+  } else {
+    return c;
+  }
+}
+
+/** Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest. */
+export function xaAirRtSFoldOrLoop(cs: unknown, env: unknown, fs: unknown, acc: unknown): unknown {
+  if ((cs === null)) {
+    if ((tail(acc) === null)) {
+      return head(acc);
+    } else {
+      return cons(sym("or"), reverse(acc));
+    }
+  } else if (((tail(cs) === null) && (acc === null))) {
+    return head(cs);
+  } else if (al_truthy(xaAirRtSProvenP([sym("not"), head(cs)], env, fs))) {
+    return xaAirRtSFoldOrLoop(tail(cs), env, fs, acc);
+  } else {
+    return xaAirRtSFoldOrLoop(tail(cs), env, xaAirRtSCondFacts(head(cs), null, env, fs), cons(head(cs), acc));
+  }
+}
+
+/**
+ * Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
+ * `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
+ * Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
+ */
+export function xaAirRtSEmitIfFused(c: unknown, thenS: unknown, elseS: unknown, hasElse: unknown): unknown {
+  if ((pairp(c) && al_eq(head(c), sym("or")) && pairp(tail(c)) && pairp(tail(tail(c))))) {
+    const c1 = nth(1n, c);
+    const c2 = nth(2n, c);
+    const rest = tail(tail(tail(c)));
+    if ((al_truthy(xaAirRtSFormP(c1, 3n)) &&
+      al_eq(head(c1), sym("<")) &&
+      symbolp(nth(1n, c1)) &&
+      al_equal(nth(2n, c1), 0n) &&
+      al_truthy(xaAirRtSFormP(c2, 3n)) &&
+      al_eq(head(c2), sym("<")) &&
+      symbolp(nth(1n, c2)) &&
+      al_truthy((() => {
+        const k = nth(2n, c2);
+        return (numberp(k) && (al_bool((!f64p(k))) && (al_bool((k >= 1n)) && al_bool((k <= 4096n)))));
+      })()))) {
+      const a = nth(1n, c1);
+      const b = nth(1n, c2);
+      const k = nth(2n, c2);
+      if ((pairp(rest) &&
+        (tail(rest) === null) &&
+        al_truthy(xaAirRtSFormP(head(rest), 3n)) &&
+        al_eq(head(head(rest)), sym(">")) &&
+        al_equal(nth(2n, head(rest)), [sym("-"), b, k]))) {
+        const lim = sym("xa-s-lim-0");
+        const nc = [
+          sym("or"),
+          [sym("<"), [sym("or"), [sym("or"), a, b], lim], 0n],
+          [sym(">"), nth(1n, head(rest)), lim]
+        ];
+        return [
+          sym("let"),
+          [[lim, sym("i64"), [sym("-"), b, k]]],
+          (al_truthy(hasElse) ? [sym("if"), nc, thenS, elseS] : [sym("if"), nc, thenS])
+        ];
+      } else {
+        const sTest = [sym("<"), [sym("or"), [sym("or"), a, b], [sym("-"), b, k]], 0n];
+        const nc = ((rest === null) ? sTest : cons(sym("or"), cons(sTest, rest)));
+        if (al_truthy(hasElse)) {
+          return [sym("if"), nc, thenS, elseS];
+        } else {
+          return [sym("if"), nc, thenS];
+        }
+      }
+    } else if (al_truthy(hasElse)) {
+      return [sym("if"), c, thenS, elseS];
+    } else {
+      return [sym("if"), c, thenS];
+    }
+  } else if (al_truthy(hasElse)) {
+    return [sym("if"), c, thenS, elseS];
+  } else {
+    return [sym("if"), c, thenS];
+  }
+}
+
+/** True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0). */
+export function xaAirRtSHasContinueP(wl: unknown): unknown {
+  if ((!pairp(wl))) {
+    return null;
+  } else {
+    const f = head(wl);
+    if ((pairp(f) && al_eq(head(f), sym("continue")))) {
+      return true;
+    } else if ((pairp(f) && al_eq(head(f), sym("while")))) {
+      return xaAirRtSHasContinueP(tail(wl));
+    } else if (pairp(f)) {
+      return xaAirRtSHasContinueP(cons(head(f), cons(tail(f), tail(wl))));
+    } else {
+      return xaAirRtSHasContinueP(tail(wl));
+    }
+  }
+}
+
+/** True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical). */
+export function xaAirRtSSymEqP(a: unknown, b: unknown, fs: unknown): unknown {
+  return (
+    al_eq(a, b)
+      ? true
+      : (
+        symbolp(a)
+          ? (
+            symbolp(b)
+              ? (() => {
+                const an = symbolToString(a);
+                const bn = symbolToString(b);
+                return (al_truthy(xaAirRtSProve(fs, an, bn, 0n)) ? xaAirRtSProve(fs, bn, an, 0n) : null);
+              })()
+              : null
+          )
+          : null
+      )
+  );
+}
+
+/**
+ * Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
+ * `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
+ * whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
+ */
+export function xaAirRtSTryInvertVersioned(lens: unknown, slowHoisted: unknown, fastStmt: unknown, fs: unknown, depth: unknown, assigned: unknown): unknown {
+  if (((lens === null) ||
+    (!(tail(lens) === null)) ||
+    (!pairp(fastStmt)) ||
+    (!(al_eq(head(fastStmt), sym("while")))))) {
+    return null;
+  } else {
+    const lenSym = head(lens);
+    const condE = nth(1n, fastStmt);
+    const body = tail(tail(fastStmt));
+    if ((al_truthy(xaAirRtSFormP(condE, 3n)) &&
+      al_eq(head(condE), sym("<=")) &&
+      symbolp(nth(1n, condE)) &&
+      al_truthy(xaAirRtSFormP(nth(2n, condE), 3n)) &&
+      al_eq(head(nth(2n, condE)), sym("-")) &&
+      symbolp(nth(1n, nth(2n, condE))) &&
+      al_truthy(xaAirRtSSymEqP(nth(1n, nth(2n, condE)), lenSym, fs)) &&
+      (!(al_truthy(xaAirRtInListP(symbolToString(nth(1n, nth(2n, condE))), assigned)))) &&
+      (!(al_truthy(xaAirRtInListP(symbolToString(lenSym), assigned)))) &&
+      al_truthy((() => {
+        const k = nth(2n, nth(2n, condE));
+        return (numberp(k) && (al_bool((!f64p(k))) && (al_bool((k >= 1n)) && al_bool((k <= 4096n)))));
+      })()) &&
+      al_truthy((() => {
+        const vn = symbolToString(nth(1n, condE));
+        return (
+          al_truthy(xaAirRtSProve(fs, xaAirRtSZero(), vn, 0n))
+            ? xaAirRtSProve(fs, vn, xaAirRtSZero(), 0n)
+            : null
+        );
+      })()) &&
+      (!al_truthy(xaAirRtSHasContinueP(body))))) {
+      const vSym = nth(1n, condE);
+      const k = nth(2n, nth(2n, condE));
+      const invSym = stringToSymbol(("xa-s-inv-" + al_str(depth) + "-0"));
+      const botLoop = cons(
+        sym("while"),
+        cons([sym("=="), 1n, 1n], append(body, [[sym("if"), [sym(">"), vSym, invSym], [sym("break")]]]))
+      );
+      return [
+        sym("if"),
+        [sym("<"), lenSym, k],
+        [sym("if"), xaAirRtSLensTest(lens), slowHoisted],
+        [sym("let"), [[invSym, sym("i64"), [sym("-"), lenSym, k]]], botLoop]
+      ];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible. */
+export function xaAirRtSEmitVersioned(lens: unknown, slow: unknown, fast: unknown, fs: unknown, depth: unknown, assigned: unknown): unknown {
+  const slowH = xaAirRtSHoistWhile(slow, assigned, depth);
+  const inv = xaAirRtSTryInvertVersioned(lens, slowH, fast, fs, depth, assigned);
+  if ((!(inv === null))) {
+    return inv;
+  } else {
+    return [sym("if"), xaAirRtSLensTest(lens), slowH, xaAirRtSHoistWhile(fast, assigned, depth)];
+  }
 }
 

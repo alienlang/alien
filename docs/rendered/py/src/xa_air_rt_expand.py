@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1419,7 +1419,7 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
         elif (al_eq(op, sym("let*")) and (n >= 3) and al_truthy(xa_air_proper_list_p(nth(1, x)))):
             return xa_air_rt_s_scope(sym("let*"), xa_air_rt_s_bindings(nth(1, x), env, fs, None, None), tail(tail(x)), brk)
         elif (al_eq(op, sym("if")) and (al_num_eq(n, 3) or al_num_eq(n, 4))):
-            c = xa_air_rt_s_expr(xa_air_rt_s_fold_and(nth(1, x), env, fs), sym("bool"), env, fs)
+            c = xa_air_rt_s_expr(xa_air_rt_s_fold_cond(nth(1, x), env, fs), sym("bool"), env, fs)
             rt = xa_air_rt_s_arm(nth(2, x), env, xa_air_rt_s_cond_facts(nth(1, x), True, env, fs), brk)
             fe = xa_air_rt_s_cond_facts(nth(1, x), None, env, fs)
             re = (
@@ -1430,7 +1430,7 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             ext = nth(2, rt)
             exe = nth(2, re)
             return [
-                ([sym("if"), c, nth(0, rt), nth(0, re)] if al_num_eq(n, 4) else [sym("if"), c, nth(0, rt)]),
+                xa_air_rt_s_emit_if_fused(c, nth(0, rt), nth(0, re), al_bool(al_num_eq(n, 4))),
                 (fs if (al_truthy(ext) and al_truthy(exe)) else (nth(1, re) if al_truthy(ext) else (nth(1, rt) if al_truthy(exe) else xa_air_rt_s_join(nth(1, rt), nth(1, re))))),
                 (exe if al_truthy(ext) else None),
                 nth(3, re)
@@ -1790,12 +1790,7 @@ def xa_air_rt_s_while(x, env, fs, brk):
         r2 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs2, assigned), xa_air_rt_s_loop_cands(assigned, fs2, assigned, None), brk)
         if (xa_air_rt_s_guard_count([head(r2)], 0) < g1):
             return [
-                [
-                    sym("if"),
-                    xa_air_rt_s_lens_test(lens),
-                    xa_air_rt_s_hoist_while(head(r1), assigned, depth),
-                    xa_air_rt_s_hoist_while(head(r2), assigned, depth)
-                ],
+                xa_air_rt_s_emit_versioned(lens, head(r1), head(r2), fs, depth, assigned),
                 xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
                 None,
                 brk
@@ -2161,4 +2156,180 @@ def xa_air_rt_s_expand_mod(forms):
     names = nth(4, sc)
     syncs = xa_air_rt_s_check_dag(names, edges, {})
     return xa_air_rt_s_expand_defs(defs, stbl, ftbl, syncs, None)
+
+# Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
+# to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
+def xa_air_rt_s_fold_cond(c, env, fs):
+    if (pairp(c) and al_eq(head(c), sym("and")) and pairp(tail(c))):
+        return xa_air_rt_s_fold_and(c, env, fs)
+    elif (pairp(c) and al_eq(head(c), sym("or")) and pairp(tail(c))):
+        return xa_air_rt_s_fold_or_loop(tail(c), env, fs, None)
+    elif (al_truthy(xa_air_rt_s_form_p(c, 3)) and
+        (al_eq(head(c), sym(">=")) or al_eq(head(c), sym("<"))) and
+        al_truthy(xa_air_rt_s_form_p(nth(2, c), 3)) and
+        al_eq(head(nth(2, c)), sym("+")) and
+        symbolp(nth(1, nth(2, c))) and
+        al_equal(nth(2, nth(2, c)), 1) and
+        al_truthy(xa_air_rt_s_prove(fs, symbol_to_string(nth(1, nth(2, c))), xa_air_rt_s_zero(), 4294967295))):
+        return [(sym(">") if al_eq(head(c), sym(">=")) else sym("<=")), nth(1, c), nth(1, nth(2, c))]
+    else:
+        return c
+
+# Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
+def xa_air_rt_s_fold_or_loop(cs, env, fs, acc):
+    if (cs is None):
+        if (tail(acc) is None):
+            return head(acc)
+        else:
+            return cons(sym("or"), reverse(acc))
+    elif ((tail(cs) is None) and (acc is None)):
+        return head(cs)
+    elif al_truthy(xa_air_rt_s_proven_p([sym("not"), head(cs)], env, fs)):
+        return xa_air_rt_s_fold_or_loop(tail(cs), env, fs, acc)
+    else:
+        return xa_air_rt_s_fold_or_loop(tail(cs), env, xa_air_rt_s_cond_facts(head(cs), None, env, fs), cons(head(cs), acc))
+
+# Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
+# `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
+# Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
+def xa_air_rt_s_emit_if_fused(c, then_s, else_s, has_else):
+    if (pairp(c) and al_eq(head(c), sym("or")) and pairp(tail(c)) and pairp(tail(tail(c)))):
+        c1 = nth(1, c)
+        c2 = nth(2, c)
+        rest = tail(tail(tail(c)))
+        if (al_truthy(xa_air_rt_s_form_p(c1, 3)) and
+            al_eq(head(c1), sym("<")) and
+            symbolp(nth(1, c1)) and
+            al_equal(nth(2, c1), 0) and
+            al_truthy(xa_air_rt_s_form_p(c2, 3)) and
+            al_eq(head(c2), sym("<")) and
+            symbolp(nth(1, c2)) and
+            al_truthy((
+                lambda k:
+                    (numberp(k) and (al_bool((not f64p(k))) and (al_bool((k >= 1)) and al_bool((k <= 4096)))))
+            )(nth(2, c2)))):
+            a = nth(1, c1)
+            b = nth(1, c2)
+            k = nth(2, c2)
+            if (pairp(rest) and
+                (tail(rest) is None) and
+                al_truthy(xa_air_rt_s_form_p(head(rest), 3)) and
+                al_eq(head(head(rest)), sym(">")) and
+                al_equal(nth(2, head(rest)), [sym("-"), b, k])):
+                lim = sym("xa-s-lim-0")
+                nc = [sym("or"), [sym("<"), [sym("or"), [sym("or"), a, b], lim], 0], [sym(">"), nth(1, head(rest)), lim]]
+                return [
+                    sym("let"),
+                    [[lim, sym("i64"), [sym("-"), b, k]]],
+                    ([sym("if"), nc, then_s, else_s] if al_truthy(has_else) else [sym("if"), nc, then_s])
+                ]
+            else:
+                s_test = [sym("<"), [sym("or"), [sym("or"), a, b], [sym("-"), b, k]], 0]
+                nc = (s_test if (rest is None) else cons(sym("or"), cons(s_test, rest)))
+                if al_truthy(has_else):
+                    return [sym("if"), nc, then_s, else_s]
+                else:
+                    return [sym("if"), nc, then_s]
+        elif al_truthy(has_else):
+            return [sym("if"), c, then_s, else_s]
+        else:
+            return [sym("if"), c, then_s]
+    elif al_truthy(has_else):
+        return [sym("if"), c, then_s, else_s]
+    else:
+        return [sym("if"), c, then_s]
+
+# True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
+def xa_air_rt_s_has_continue_p(wl):
+    if (not pairp(wl)):
+        return None
+    else:
+        f = head(wl)
+        if (pairp(f) and al_eq(head(f), sym("continue"))):
+            return True
+        elif (pairp(f) and al_eq(head(f), sym("while"))):
+            return xa_air_rt_s_has_continue_p(tail(wl))
+        elif pairp(f):
+            return xa_air_rt_s_has_continue_p(cons(head(f), cons(tail(f), tail(wl))))
+        else:
+            return xa_air_rt_s_has_continue_p(tail(wl))
+
+# True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
+def xa_air_rt_s_sym_eq_p(a, b, fs):
+    return (
+        True
+        if al_eq(a, b)
+        else (
+            (
+                (
+                    lambda an, bn:
+                        (xa_air_rt_s_prove(fs, bn, an, 0) if al_truthy(xa_air_rt_s_prove(fs, an, bn, 0)) else None)
+                )(symbol_to_string(a), symbol_to_string(b))
+                if symbolp(b)
+                else None
+            )
+            if symbolp(a)
+            else None
+        )
+    )
+
+# Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
+# `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
+# whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
+def xa_air_rt_s_try_invert_versioned(lens, slow_hoisted, fast_stmt, fs, depth, assigned):
+    if ((lens is None) or
+        (not (tail(lens) is None)) or
+        (not pairp(fast_stmt)) or
+        (not al_eq(head(fast_stmt), sym("while")))):
+        return None
+    else:
+        len_sym = head(lens)
+        cond_e = nth(1, fast_stmt)
+        body = tail(tail(fast_stmt))
+        if (al_truthy(xa_air_rt_s_form_p(cond_e, 3)) and
+            al_eq(head(cond_e), sym("<=")) and
+            symbolp(nth(1, cond_e)) and
+            al_truthy(xa_air_rt_s_form_p(nth(2, cond_e), 3)) and
+            al_eq(head(nth(2, cond_e)), sym("-")) and
+            symbolp(nth(1, nth(2, cond_e))) and
+            al_truthy(xa_air_rt_s_sym_eq_p(nth(1, nth(2, cond_e)), len_sym, fs)) and
+            (not al_truthy(xa_air_rt_in_list_p(symbol_to_string(nth(1, nth(2, cond_e))), assigned))) and
+            (not al_truthy(xa_air_rt_in_list_p(symbol_to_string(len_sym), assigned))) and
+            al_truthy((
+                lambda k:
+                    (numberp(k) and (al_bool((not f64p(k))) and (al_bool((k >= 1)) and al_bool((k <= 4096)))))
+            )(nth(2, nth(2, cond_e)))) and
+            al_truthy((
+                lambda vn:
+                    (
+                        xa_air_rt_s_prove(fs, vn, xa_air_rt_s_zero(), 0)
+                        if al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), vn, 0))
+                        else None
+                    )
+            )(symbol_to_string(nth(1, cond_e)))) and
+            (not al_truthy(xa_air_rt_s_has_continue_p(body)))):
+            v_sym = nth(1, cond_e)
+            k = nth(2, nth(2, cond_e))
+            inv_sym = string_to_symbol(("xa-s-inv-" + str(depth) + "-0"))
+            bot_loop = cons(
+                sym("while"),
+                cons([sym("=="), 1, 1], append(body, [[sym("if"), [sym(">"), v_sym, inv_sym], [sym("break")]]]))
+            )
+            return [
+                sym("if"),
+                [sym("<"), len_sym, k],
+                [sym("if"), xa_air_rt_s_lens_test(lens), slow_hoisted],
+                [sym("let"), [[inv_sym, sym("i64"), [sym("-"), len_sym, k]]], bot_loop]
+            ]
+        else:
+            return None
+
+# Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
+def xa_air_rt_s_emit_versioned(lens, slow, fast, fs, depth, assigned):
+    slow_h = xa_air_rt_s_hoist_while(slow, assigned, depth)
+    inv = xa_air_rt_s_try_invert_versioned(lens, slow_h, fast, fs, depth, assigned)
+    if (not (inv is None)):
+        return inv
+    else:
+        return [sym("if"), xa_air_rt_s_lens_test(lens), slow_h, xa_air_rt_s_hoist_while(fast, assigned, depth)]
 
