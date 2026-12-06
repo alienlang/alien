@@ -7294,6 +7294,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-find-json-special") or
                 al_equal(nm, "ffi-skip-json-ws") or
                 al_equal(nm, "ffi-span-eq") or
+                al_equal(nm, "ffi-scan-copy-json-str") or
+                al_equal(nm, "ffi-parse-i64-to") or
                 al_equal(nm, "ffi-read-f64-vec") or
                 al_equal(nm, "ffi-read-f64-vec-into!") or
                 al_equal(nm, "ffi-write-f64-vec") or
@@ -7302,7 +7304,16 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-f64-dot-ptr") or
                 al_equal(nm, "ffi-f64-dot-norm-ptr")):
                 return "ffi"
-            elif (al_equal(nm, "fd-pread") or al_equal(nm, "fd-pread-u8") or al_equal(nm, "fd-size")):
+            elif (al_equal(nm, "fd-pread") or
+                al_equal(nm, "fd-pread-u8") or
+                al_equal(nm, "fd-size") or
+                al_equal(nm, "fd-mmap-ro") or
+                al_equal(nm, "fd-munmap") or
+                al_equal(nm, "fd-mmap-len") or
+                al_equal(nm, "fd-mmap-read-u8") or
+                al_equal(nm, "fd-mmap-read-i64") or
+                al_equal(nm, "fd-mmap-read-i64-vec") or
+                al_equal(nm, "fd-mmap-read-f64-vec")):
                 return "fs-ro"
             elif (al_equal(nm, "fd-open") or
                 al_equal(nm, "fd-close") or
@@ -7391,6 +7402,10 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "unix-write-bounded") or
                 al_equal(nm, "unix-close")):
                 return "net"
+            elif (al_equal(nm, "uring-probe") or al_equal(nm, "uring-batch-pread-u8")):
+                return "fs-ro"
+            elif al_equal(nm, "uring-batch-pwrite-sync"):
+                return "fs-rw"
             else:
                 return None
         elif al_equal(__xar_case_k, 119):

@@ -2692,9 +2692,9 @@
               (xa-air-opt-l-kgf-rebuild blocks 0 nb (xa-air-opt-l-kgf-pairs-map fl (map)) nil))))))))
 
 ;; Public AIR-L Entry Points
-;; Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
-;; availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-;; and alloc coalescing.
+;; Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
+;; folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
+;; merge when edges changed, pruning, DCE, and alloc coalescing.
 (def xa-air-opt-l-fn (fn0)
   (let* ((fn (xa-air-opt-l-kind-guard-fold fn0))
          (blocks0 (xa-air-fn-blocks fn))
@@ -2709,9 +2709,12 @@
          (has-hcase (nth 3 sr))
          (tr (if (fx<= nb 1) (cons sr-blks nil) (xa-air-opt-l-jump-thread-core-opt sr-blks has-hcase)))
          (rr0 (if (or (cdr tr) has-hcase) nil sr-rr))
+         (sp (if (fx<= nb 1) (cons (car tr) nil) (xa-air-opt-l-sb-pos-core (car tr) blkidx0 rr0 has-hnd has-hcase)))
+         (tr0 (if (cdr sp) (xa-air-opt-l-jump-thread-core-opt (car sp) has-hcase) (cons (car sp) nil)))
+         (rr1 (if (cdr sp) nil rr0))
          (sc (if (fx<= nb 1)
-               (list (car tr) blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-               (xa-air-opt-l-simp-cfg-core (car tr) blocks0 blkidx0 valtbl0 rr0 (or has-hnd has-hcase) has-hcase)))
+               (list (car tr0) blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
+               (xa-air-opt-l-simp-cfg-core (car tr0) blocks0 blkidx0 valtbl0 rr1 (or has-hnd has-hcase) has-hcase)))
          (sc-blks (nth 0 sc))
          (sc-blkidx (nth 1 sc))
          (sc-chg (nth 2 sc))
@@ -2723,7 +2726,7 @@
          (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (cond
-      ((or sr-chg (cdr tr) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr))
+      ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr))
        (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr)))
       ((cdr cr)
        (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)

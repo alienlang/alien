@@ -152,6 +152,10 @@
             (ac-check s1 "AArch64 fmsub exact 2^-54 cancellation + non-symmetric f64/f32 under QEMU"
               (fx= (nth 0 qr) 42) (cat "exit=" (str (nth 0 qr))))))))))
 
+;; Return true when the host x86-64 CPU advertises the FMA3 `fma` feature flag in `/proc/cpuinfo`.
+(def- ac-host-has-fma-p () -> bool !exec
+  (fx= (nth 0 (ac-sh "grep -qw fma /proc/cpuinfo 2>/dev/null")) 0))
+
 ;; Verify cross-target l.fmsub parity on x86-64 (FMA3 + SSE2 fallback), alien-ir-verify, and alien-air-eval.
 (def- ac-test-fmsub-x64-and-tools ((st any) (tmp str)) -> any (!io !fs !exec)
   (let* ((mod-file (cat tmp "/fmsub_mod.air"))
@@ -186,10 +190,12 @@
          (s0 (ac-check st "compile AIR-L l.fmsub to x86-64 ELF (FMA3 + SSE2 paths)"
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)) (cat (nth 2 r1) " " (nth 2 r2))))
          (_ch (ac-sh (cat "chmod +x \"" x64-fma-elf "\" \"" x64-sse-elf "\"")))
-         (e1 (if (fx= (nth 0 r1) 0) (sys-exec (list x64-fma-elf) "") (list 1 "" "not built")))
+         (s1 (if (not (ac-host-has-fma-p))
+               (ac-record s0 "SKIP" "x86-64 FMA3 l.fmsub execution: host /proc/cpuinfo lacks fma")
+               (let ((e1 (if (fx= (nth 0 r1) 0) (sys-exec (list x64-fma-elf) "") (list 1 "" "not built"))))
+                 (ac-check s0 "x86-64 FMA3 l.fmsub exact 2^-54 cancellation + non-symmetric f64/f32"
+                   (fx= (nth 0 e1) 42) (cat "exit=" (str (nth 0 e1)))))))
          (e2 (if (fx= (nth 0 r2) 0) (sys-exec (list x64-sse-elf) "") (list 1 "" "not built")))
-         (s1 (ac-check s0 "x86-64 FMA3 l.fmsub exact 2^-54 cancellation + non-symmetric f64/f32"
-               (fx= (nth 0 e1) 42) (cat "exit=" (str (nth 0 e1)))))
          (s2 (ac-check s1 "x86-64 SSE2 fallback l.fmsub non-symmetric f64/f32"
                (fx= (nth 0 e2) 42) (cat "exit=" (str (nth 0 e2)))))
          (rv (sys-exec (list "build/alien-ir-verify" "--air-file" mod-file) ""))
@@ -205,6 +211,26 @@
   (list (fx+ (ac-count-mnem od path "casal")
           (fx+ (ac-count-mnem od path "ldaddal") (ac-count-mnem od path "swpal")))
         (fx+ (ac-count-mnem od path "ldaxr") (ac-count-mnem od path "stlxr"))))
+
+;; Verify Apple and Android --acr --out-obj builds propagate --no-a64-lse and --a64-lse overrides.
+(def- ac-test-acr-lse-objs ((st any) (od str) (src str) (tmp str)) -> any (!io !fs !exec)
+  (let* ((dar-acr (cat tmp "/acr_darwin_nolse.o"))
+         (and-acr (cat tmp "/acr_android_lse.o"))
+         (r1 (sys-exec (list "build/alien" "--acr" "--target" "aarch64-apple-darwin" "--lib" "--no-a64-lse" "--out-obj" dar-acr "--file" src) ""))
+         (r2 (sys-exec (list "build/alien" "--acr" "--target" "aarch64-linux-android" "--lib" "--a64-lse" "--out-obj" and-acr "--file" src) ""))
+         (s0 (ac-check st "build Apple/Android --acr objects with --no-a64-lse and --a64-lse"
+               (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))
+               (cat (nth 2 r1) " " (nth 2 r2)))))
+    (if (fx= (len od) 0)
+      (ac-record s0 "SKIP" "ACR Apple/Android LSE override disassembly counts: aarch64 objdump not found")
+      (let* ((cd (ac-lse-llsc-counts od dar-acr))
+             (ca (ac-lse-llsc-counts od and-acr))
+             (s1 (ac-check s0 "ACR aarch64-apple-darwin --lib --no-a64-lse emits 0 LSE"
+                   (fx= (nth 0 cd) 0)
+                   (cat "lse=" (str (nth 0 cd)) " llsc=" (str (nth 1 cd))))))
+        (ac-check s1 "ACR aarch64-linux-android --lib --a64-lse emits LSE (> 0)"
+          (fx> (nth 0 ca) 0)
+          (cat "lse=" (str (nth 0 ca)) " llsc=" (str (nth 1 ca))))))))
 
 ;; Verify iOS --minos < 16 vs >= 16 LSE safety and --no-a64-lse / ALIEN_A64_LSE=0 overrides.
 (def- ac-test-lse-minos-optout ((st any) (od str) (src str) (tmp str)) -> any (!io !fs !exec)
@@ -239,10 +265,11 @@
                    (cat "lse=" (str (nth 0 cd0)) " llsc=" (str (nth 1 cd0)))))
              (s4 (ac-check s3 "ALIEN_A64_LSE=0 forces LL/SC on aarch64-apple-darwin (0 LSE)"
                    (and (fx= (nth 0 ce0) 0) (fx> (nth 1 ce0) 0))
-                   (cat "lse=" (str (nth 0 ce0)) " llsc=" (str (nth 1 ce0))))))
-        (ac-check s4 "--a64-lse CLI flag overrides ALIEN_A64_LSE=0 (emits LSE, 0 LL/SC)"
-          (and (fx> (nth 0 cov) 0) (fx= (nth 1 cov) 0))
-          (cat "lse=" (str (nth 0 cov)) " llsc=" (str (nth 1 cov))))))))
+                   (cat "lse=" (str (nth 0 ce0)) " llsc=" (str (nth 1 ce0)))))
+             (s5 (ac-check s4 "--a64-lse CLI flag overrides ALIEN_A64_LSE=0 (emits LSE, 0 LL/SC)"
+                   (and (fx> (nth 0 cov) 0) (fx= (nth 1 cov) 0))
+                   (cat "lse=" (str (nth 0 cov)) " llsc=" (str (nth 1 cov))))))
+        (ac-test-acr-lse-objs s5 od src tmp)))))
 
 ;; Verify Apple Silicon auto-LSE vs Linux default LL/SC vs --a64-lse / ALIEN_A64_LSE=1.
 (def- ac-test-lse-gating ((st any) (od str) (tmp str)) -> any (!io !fs !exec)

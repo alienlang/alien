@@ -1454,6 +1454,8 @@
     ((equal sname "fstat") 80)
     ((equal sname "fsync") 82)
     ((equal sname "fdatasync") 83)
+    ((equal sname "io_uring_setup") 425)
+    ((equal sname "io_uring_enter") 426)
     ((equal sname "exit") 93)
     ((equal sname "exit_group") 94)
     ((equal sname "futex") 98)

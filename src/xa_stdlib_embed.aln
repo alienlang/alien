@@ -1,10 +1,10 @@
 ;;; xa_stdlib_embed.aln: stdlib source for standalone ELF64/XAO linking.
-;;; Keep both literal payloads and their xa-std-* names in sync with xa_stdlib.aln (Phase 0).
+;;; Keep the literal chunks and their xa-std-* names in sync with xa_stdlib.aln (Phase 0).
 ;;; Store literal parentheses so cold compiles can parse this text without decoding placeholders.
 ;;; Do not introduce literal backticks or dollars inside the payloads: Phase 0 still decodes them.
 
-;; Holds the formatter and reader source as a single unexpanded literal.
-(def xa-std-embedded-chunks () -> str
+;; Holds the string and list utilities and the flat S-expression formatter.
+(def- xa-std-embedded-chunks-1 () -> str
   "(defun xa-std-lparen () \"(\")
 
 (defun xa-std-rparen () \")\")
@@ -115,7 +115,11 @@
 (defun xa-std-format-sexp (val)
   (xa-std-fmt-loop (list (cons 1 val)) nil (xa-std-lparen) (xa-std-rparen)))
 
-(defun xa-std-push-pretty-rev (ritems ind sep stk)
+")
+
+;; Holds the pretty printer and the reader's delimiter checks.
+(def- xa-std-embedded-chunks-2 () -> str
+  "(defun xa-std-push-pretty-rev (ritems ind sep stk)
   (if (null ritems)
     stk
     (xa-std-push-pretty-rev (cdr ritems) ind sep (cons (list 0 sep 0) (cons (list 1 (car ritems) ind) stk)))))
@@ -227,7 +231,11 @@
   (or (and (fx< cc 60) (not (fx= (fxand (fxshr 576482214255011328 cc) 1) 0)))
     (fx= cc 96)))
 
-(defun xa-std-skip-comment (s idx n)
+")
+
+;; Holds the tokenizer and atom conversion routines shared by the reader.
+(def- xa-std-embedded-chunks-3 () -> str
+  "(defun xa-std-skip-comment (s idx n)
   (let ((end (string-find s \"\\n\" idx))) (if (fx< end 0) n end)))
 
 (defun xa-std-scan-atom (s idx n) (bytes-scan-atom s idx))
@@ -359,7 +367,11 @@
       ((and (fx= n 1) (fx= cc 46)) (xa-std-dot-marker))
       (t (sym (sub s idx end))))))
 
-(defun xa-std-wrap-quotes (val pfxs)
+")
+
+;; Holds the reader's quote and frame handling and its public parse entry points.
+(def- xa-std-embedded-chunks-4 () -> str
+  "(defun xa-std-wrap-quotes (val pfxs)
   (if (null pfxs) val (xa-std-wrap-quotes (list (car pfxs) val) (cdr pfxs))))
 
 (defun xa-std-dot-marker () (f64/ (f64 0) (f64 0)))
@@ -466,10 +478,15 @@
 
 ")
 
-;; Holds map ordering, persistent vectors, JSON and exact-f64 fallback source.
-;; Map ordering compares decorated ranks directly, with lazy worklist entries for boxed vectors.
-;; String comparison skips equal 4-byte words. JSON scans plain runs using the control and escape-byte masks.
-(def xa-std-pvec-chunks () -> str
+;; Reassembles the formatter and reader source in its original order.
+(def xa-std-embedded-chunks () -> str
+  (cat (xa-std-embedded-chunks-1)
+       (xa-std-embedded-chunks-2)
+       (xa-std-embedded-chunks-3)
+       (xa-std-embedded-chunks-4)))
+
+;; Holds key ranking, primitive comparisons and worklist helpers for map ordering.
+(def- xa-std-pvec-chunks-1 () -> str
   "(defun-local xa-std-f64v-name-p (s)
   (if (fx>= (string-length s) 10) (equal (substring s 0 10) \"#<f64-vec:\") nil))
 
@@ -592,7 +609,11 @@
 (defun-local xa-std-map-vals (m ks acc)
   (if (null ks) (reverse acc) (xa-std-map-vals m (cdr ks) (cons (get m (car ks)) acc))))
 
-(defun-local xa-std-kcmp-vec (a b la lb rest)
+")
+
+;; Holds compound key comparison and the merge loop for decorated keys.
+(def- xa-std-pvec-chunks-2 () -> str
+  "(defun-local xa-std-kcmp-vec (a b la lb rest)
   (cond
     ((fx< la lb) -1)
     ((fx> la lb) 1)
@@ -717,7 +738,11 @@
     (xa-std-undeco-rev (if (fx= dir 1) (reverse (car runs)) (car runs)) nil)
     (xa-std-ms-loop (xa-std-ms-pass runs dir nil) (fx- 0 dir))))
 
-(defun-local xa-std-ms-singles (ks acc)
+")
+
+;; Holds initial merge runs and the specialized small string-key sorts.
+(def- xa-std-pvec-chunks-3 () -> str
+  "(defun-local xa-std-ms-singles (ks acc)
   (if (null ks) acc (xa-std-ms-singles (cdr ks) (cons (cons (xa-std-deco (car ks)) nil) acc))))
 
 (defun-local xa-std-ms-pairs (ks acc)
@@ -843,7 +868,11 @@
       (cons (reverse (car runs)) acc)
       (xa-std-sms-pass-desc (cdr (cdr runs)) (cons (xa-std-sms-merge-desc (car runs) (car (cdr runs)) nil) acc)))))
 
-(defun-local xa-std-sms-loop (runs asc)
+")
+
+;; Holds the string-key merge driver, pair and vector comparisons, and rank merge helpers.
+(def- xa-std-pvec-chunks-4 () -> str
+  "(defun-local xa-std-sms-loop (runs asc)
   (if (null (cdr runs))
     (if asc (car runs) (reverse (car runs)))
     (if asc
@@ -967,7 +996,11 @@
     (if (fx= dir 1) (car runs) (reverse (car runs)))
     (xa-std-rms-loop r (xa-std-rms-pass r runs dir nil) (fx- 0 dir))))
 
-(defun-local xa-std-rms-pairs ((r i64) ks acc)
+")
+
+;; Holds rank-bucket sorting and the persistent vector's trie primitives.
+(def- xa-std-pvec-chunks-5 () -> str
+  "(defun-local xa-std-rms-pairs ((r i64) ks acc)
   (if (null ks)
     acc
     (let ((a (car ks))
@@ -1089,7 +1122,11 @@
           (xa-pvec-unwind path (vec-set node sb (xa-pvec-new-path (fx- lv 5) tail)))
           (xa-pvec-push-tail (fx- lv 5) child idx tail (cons (cons node sb) path)))))))
 
-(defun xa-pvec-ok-p (v)
+")
+
+;; Holds persistent vector operations, safe lookups and JSON UTF-8 validation.
+(def- xa-std-pvec-chunks-6 () -> str
+  "(defun xa-pvec-ok-p (v)
   (and (vecp v) (fx= (vec-len v) 5) (eq (vec-ref v 0) '__pvec)
        (let ((cnt (vec-ref v 1)) (shift (vec-ref v 2)) (root (vec-ref v 3)) (tail (vec-ref v 4)))
          (and (numberp cnt) (numberp shift) (>= cnt 0) (<= cnt 1152921504606846975)
@@ -1222,7 +1259,11 @@
     ((and (fx>= c 240) (fx<= c 244) (xa-std-jx-seq4 s i n c)) 4)
     (t 0)))
 
-(defun-local xa-std-jx-ascii (s i c)
+")
+
+;; Holds JSON string escaping and the reader-compatible symbol quoting checks.
+(def- xa-std-pvec-chunks-7 () -> str
+  "(defun-local xa-std-jx-ascii (s i c)
   (case c
     (34 \"\\\\\\\"\")
     (92 \"\\\\\\\\\")
@@ -1348,7 +1389,11 @@
         (or (xa-std-is-int-str s) (xa-std-fl-lit-p s)))
       (xa-std-sym-scan s 0 n))))
 
-(defun xa-std-sym-bar-run (s i n)
+")
+
+;; Holds quoted-symbol formatting and the exact f64 conversion fallback.
+(def- xa-std-pvec-chunks-8 () -> str
+  "(defun xa-std-sym-bar-run (s i n)
   (if (>= i n)
     i
     (let ((cc (char-code-at s i)))
@@ -1480,7 +1525,18 @@
       (and (fx= c0 45) (or (> e1 i1) (> e2 (+ e1 1)))))))
 ")
 
-;; Joins the two literal payloads for normal parsing and the builtin-shadowing rewrite path.
+;; Reassembles the map ordering, persistent vector, JSON and exact-f64 fallback source.
+(def xa-std-pvec-chunks () -> str
+  (cat (xa-std-pvec-chunks-1)
+       (xa-std-pvec-chunks-2)
+       (xa-std-pvec-chunks-3)
+       (xa-std-pvec-chunks-4)
+       (xa-std-pvec-chunks-5)
+       (xa-std-pvec-chunks-6)
+       (xa-std-pvec-chunks-7)
+       (xa-std-pvec-chunks-8)))
+
+;; Joins the two payload groups for normal parsing and the builtin-shadowing rewrite path.
 (def xa-std-embedded-text () -> str
   (cat (xa-std-embedded-chunks) (xa-std-pvec-chunks)))
 

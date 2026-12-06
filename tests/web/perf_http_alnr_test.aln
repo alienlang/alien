@@ -1,0 +1,256 @@
+;;; Live loopback regression for buffered HTTP/1.1 and ALNR v1 response ordering.
+;;; Compile with build/alien --acr --strict-types --lib-dir lib --file tests/web/perf_http_alnr_test.aln --run main.
+
+(import result :as res)
+(import acr_net :as net)
+(import exp.web.aln_rpc :as alnr)
+(import exp.web.rpc_dsl :as rpc)
+(import exp.web.rpc_net :as rnet)
+(import exp.web.server :as srv)
+(import exp.web.types :as wt)
+
+;; Fail with the name of the violated wire contract.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Open a loopback client with a bounded connect timeout.
+(def- connect ((port i64)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) (error "connect failed") fd)))
+
+;; Each pipeline starts with a single complete socket write.
+(def- send-wire ((fd i64) (wire str)) -> bool !io
+  (let ((n (net/acr-tcp-write-opt fd wire 2000)))
+    (check "write complete" (and (not (null n)) (fx= n (len wire))))))
+
+;; Read precisely one expected prefix regardless of response-side TCP segmentation.
+(def- read-exact ((fd i64) (n i64) (acc str)) -> str !io
+  (if (fx= n 0)
+    acc
+    (let ((s (net/acr-tcp-read-opt fd n 2000)))
+      (if (or (null s) (fx= (len s) 0))
+        (error "premature response EOF or timeout")
+        (read-exact fd (fx- n (len s)) (cat acc s))))))
+
+;; Check the complete ordered response bytes, not just the first status line.
+(def- expect-wire ((fd i64) (wire str) (label str)) -> bool !io
+  (check label (equal wire (read-exact fd (len wire) ""))))
+
+;; Require real EOF, not just a stalled socket after a terminal request.
+(def- expect-closed ((fd i64)) -> bool !io
+  (let ((s (net/acr-tcp-read-opt fd 1 2000)))
+    (net/acr-tcp-close fd)
+    (check "closed without extra response" (equal s ""))))
+
+;; Build a large response body without a large fixture literal.
+(def- doubled ((s str) (left i64)) -> str
+  (if (fx= left 0) s (doubled (cat s s) (fx- left 1))))
+
+;; Echo the path and body so request order and byte boundaries are visible on the wire.
+(def- echo-http ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+  (let ((path (wt/webreq-path req)))
+    (cond
+      ((equal path "/bad-response")
+       (wt/resp-with-header (wt/resp-text 200 "not sent") "x-test" (bytes-byte 127)))
+      ((equal path "/crash") (error "HTTP handler crash"))
+      ((equal path "/inline") (wt/resp-text 200 (doubled "abcd" 12)))
+      ((equal path "/large") (wt/resp-text 200 (doubled "abcd" 13)))
+      ((equal path "/empty") (wt/resp-empty 204))
+      ((equal path "/asset") (wt/resp-asset-id 200 "not-registered"))
+      ((equal path "/overrides")
+       (wt/resp-with-header (wt/resp-with-header (wt/resp-text 200 path) "CONTENT-LENGTH" "1")
+         "X-Content-Type-Options" "ignored"))
+      (t (wt/resp-text 200 (cat path (match (wt/webreq-body req) ((wt/ReqBytes b) b) (_ ""))))))))
+
+;; Independently specify fixed wire framing for the plain-text test responses.
+(def- response ((status i64) (body str) (ka bool) (head bool)) -> str
+  (cat "HTTP/1.1 " (str status) " " (wt/http-status-reason status) "\r\n"
+    "content-type: text/plain; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: "
+    (str (len body)) (if ka "\r\nconnection: keep-alive\r\n\r\n" "\r\nconnection: close\r\n\r\n")
+    (if head "" body)))
+
+;; Build batches with distinct paths, keeping the connection open throughout.
+(def- http-batch ((i i64) (n i64) (req str) (out str)) -> (pair str str)
+  (if (fx= i n)
+    (cons req out)
+    (let ((path (cat "/" (str i))))
+      (http-batch (fx+ i 1) n
+        (cat req "GET " path " HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        (cat out (response 200 path t nil))))))
+
+;; Last buffered reply must flush even though the client is still connected.
+(def- test-http-batch ((port i64) (n i64)) -> bool !io
+  (let* ((p (http-batch 0 n "" ""))
+         (fd (connect port)))
+    (send-wire fd (car p))
+    (expect-wire fd (cdr p) (cat "HTTP batch of " (str n)))
+    (net/acr-tcp-close fd)))
+
+;; A terminal request must not discard an earlier reply or execute a later request.
+(def- test-http-terminal ((port i64) (terminal str) (status i64) (body str)) -> bool !io
+  (let ((fd (connect port)))
+    (send-wire fd (cat "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                      terminal "GET /never HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    (expect-wire fd (cat (response 200 "/first" t nil) (response status body nil nil)) "HTTP terminal ordering")
+    (expect-closed fd)))
+
+;; A handler error must not discard the completed reply already in the same pipeline.
+(def- test-http-crash ((port i64)) -> bool !io
+  (let ((fd (connect port)))
+    (send-wire fd "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /crash HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    (expect-wire fd (response 200 "/first" t nil) "HTTP first response before handler crash")
+    (expect-closed fd)))
+
+;; Wait for both pending output and the interim reply before sending the split body and next request.
+(def- test-http-continue ((port i64)) -> bool !io
+  (let ((fd (connect port)))
+    (send-wire fd (cat "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                      "POST /echo/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\na"))
+    (expect-wire fd (cat (response 200 "/first" t nil) "HTTP/1.1 100 Continue\r\n\r\n") "HTTP interim ordering")
+    (send-wire fd "bcGET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    (expect-wire fd (cat (response 200 "/echo/abc" t nil) (response 200 "/last" nil nil)) "HTTP split body ordering")
+    (expect-closed fd)))
+
+;; An incomplete head at a nonzero cursor must not hold up a buffered reply.
+(def- test-http-head-split ((port i64)) -> bool !io
+  (let ((fd (connect port)))
+    (send-wire fd "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r")
+    (expect-wire fd (response 200 "/first" t nil) "HTTP flush before partial head")
+    (send-wire fd "\n")
+    (expect-wire fd (response 200 "/last" nil nil) "HTTP split delimiter")
+    (expect-closed fd)))
+
+;; Check framing across a large-body write, bodyless status, HEAD, and caller header overrides.
+(def- test-http-bypass ((port i64)) -> bool !io
+  (let ((fd (connect port)))
+    (send-wire fd (cat "GET /overrides HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                      "GET /inline HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                      "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                      "GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                      "HEAD /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    (expect-wire fd (cat (response 200 "/overrides" t nil) (response 200 (doubled "abcd" 12) t nil)
+                      (response 200 (doubled "abcd" 13) t nil)
+                      "HTTP/1.1 204 No Content\r\nx-content-type-options: nosniff\r\nconnection: keep-alive\r\n\r\n"
+                      (response 200 "/last" nil t)) "HTTP bypass framing and order")
+    (expect-closed fd)))
+
+;; Run persistent and terminal HTTP cases against a real ACR listener.
+(def- test-http () -> bool (!io !fs-ro !actors)
+  (match (srv/web-server-start 0 echo-http)
+    ((res/Err e) (error e))
+    ((res/Ok server)
+     (let ((p (srv/web-server-port server)))
+       (test-http-batch p 2)
+       (test-http-batch p 8)
+       (test-http-batch p 16)
+       (test-http-batch p 90)
+       (test-http-terminal p "GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" 200 "/last")
+       (test-http-terminal p (cat "GET /invalid HTTP/1.1\r\nHost: localhost\r\nX-Test: " (bytes-byte 127) "\r\n\r\n") 400 "Bad Request")
+       (test-http-terminal p "GET /bad-response HTTP/1.1\r\nHost: localhost\r\n\r\n" 500 "Internal Server Error")
+       (test-http-terminal p "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n" 411 "Length Required")
+       (test-http-crash p)
+       (test-http-terminal p "GET /asset HTTP/1.1\r\nHost: localhost\r\n\r\n" 404 "Asset Not Found")
+       (test-http-continue p)
+       (test-http-head-split p)
+       (test-http-bypass p)
+       (let ((fd (connect p)))
+         (send-wire fd "GET /before-stop HTTP/1.1\r\nHost: localhost\r\n\r\n")
+         (expect-wire fd (response 200 "/before-stop" t nil) "HTTP worker established before stop")
+         (srv/web-server-stop server)
+         (expect-closed fd))))))
+
+;; Encode canonical frames through the public codec as a wire equality oracle.
+(def- frame ((kind i64) (flags i64) (sid i64) (body str)) -> str
+  (match (alnr/alnr-encode-frame (alnr/make-alnrframe kind flags sid body) (alnr/ALNR-DEFAULT-MAX-FRAME))
+    ((res/Err e) (error e))
+    ((res/Ok wire) wire)))
+
+;; Wrap a unary echo request, setting HAS_DEADLINE consistently with the payload.
+(def- (request-frame-dl !e) ((svc (rpc/RpcService !e)) (sid i64) (body str) (dl i64)) -> str
+  (let ((has-dl (fx> dl 0)))
+    (match (alnr/alnr-encode-req-open (alnr/make-alnrreqopen (rpc/rpcservice-id svc) 1
+                                      (rpc/rpcservice-schema-hash svc) dl 1 65536 nil body) has-dl)
+      ((res/Err e) (error e))
+      ((res/Ok pl) (frame (alnr/ALNR-K-REQ-OPEN)
+                     (if has-dl (fxor (alnr/ALNR-F-FIN) (alnr/ALNR-F-HAS-DEADLINE)) (alnr/ALNR-F-FIN)) sid pl)))))
+
+;; Use the default deadline for ordinary requests, exercising the fast decoder.
+(def- (request-frame !e) ((svc (rpc/RpcService !e)) (sid i64) (body str)) -> str
+  (request-frame-dl svc sid body 0))
+
+;; Generate the exact unary echo response, including credits and FIN.
+(def- ok-frame ((sid i64) (body str)) -> str
+  (match (alnr/alnr-encode-resp-ok (alnr/make-alnrrespok 1 65536 nil body))
+    ((res/Err e) (error e))
+    ((res/Ok pl) (frame (alnr/ALNR-K-RESP-OK) (alnr/ALNR-F-FIN) sid pl))))
+
+;; Generate an expected terminal protocol failure, including the last accepted stream ID.
+(def- goaway ((sid i64) (code i64) (msg str)) -> str
+  (match (alnr/alnr-encode-goaway sid code msg)
+    ((res/Err e) (error e))
+    ((res/Ok pl) (frame (alnr/ALNR-K-GOAWAY) 0 0 pl))))
+
+;; Interleave requests and control frames, then split the next header at every byte offset.
+(def- (test-alnr-split !e) ((port i64) (svc (rpc/RpcService !e)) (split i64)) -> bool !io
+  (if (fx>= split 16)
+    t
+    (let* ((fd (connect port))
+           (ping (frame (alnr/ALNR-K-PING) 0 0 "12345678"))
+           (pong (frame (alnr/ALNR-K-PONG) 0 0 "12345678"))
+           (third (request-frame svc 5 "three")))
+      (send-wire fd (cat (request-frame svc 1 "one") ping (request-frame svc 3 "two") (sub third 0 split)))
+      (expect-wire fd (cat (ok-frame 1 "one") pong (ok-frame 3 "two")) "ALNR drain before partial header")
+      (send-wire fd (sub third split 17))
+      (send-wire fd (cat (sub third 17 (len third)) (goaway 0 0 "bye")))
+      (expect-wire fd (ok-frame 5 "three") "ALNR split frame before graceful GOAWAY")
+      (expect-closed fd)
+      (test-alnr-split port svc (fx+ split 1)))))
+
+;; Drain successful responses before terminating on an oversized or unsupported frame.
+(def- (test-alnr-terminal !e) ((port i64) (svc (rpc/RpcService !e)) (terminal str) (code i64) (msg str)) -> bool !io
+  (let ((fd (connect port)))
+    (send-wire fd (cat (request-frame svc 1 "accepted") terminal (request-frame svc 3 "ignored")))
+    (expect-wire fd (cat (ok-frame 1 "accepted") (goaway 1 code msg)) "ALNR terminal ordering")
+    (expect-closed fd)))
+
+;; Test both REQ_OPEN decoders by varying the deadline field of the crashing second call.
+(def- (test-alnr-crash !e) ((port i64) (svc (rpc/RpcService !e)) (dl i64)) -> bool !io
+  (let ((fd (connect port)))
+    (send-wire fd (cat (request-frame svc 1 "first") (request-frame-dl svc 3 "crash" dl)))
+    (expect-wire fd (ok-frame 1 "first") "ALNR first response before handler crash")
+    (expect-closed fd)))
+
+;; Exercise ordered multiplexed unary replies and verify unsupported streaming frames fail closed.
+(def- test-alnr () -> bool (!io !fs-ro !actors)
+  (match (rpc/rpc-service-build "alien.test.v1" "Echo"
+           (list (rpc/make-rpcmethod 1 "echo" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
+                   (lambda ((body str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+                     (if (equal body "crash") (error "ALNR handler crash") (res/Ok body))))))
+    ((res/Err e) (error e))
+    ((res/Ok svc)
+     (match (rnet/alnr-server-start 0 1 svc)
+       ((res/Err e) (error e))
+       ((res/Ok server)
+        (let* ((port (rnet/alnr-server-port server))
+               (ping (frame (alnr/ALNR-K-PING) 0 0 "12345678"))
+               (oversized (cat (sub ping 0 12) (bytes-u32 (fx+ (alnr/ALNR-DEFAULT-MAX-FRAME) 1)))))
+          (test-alnr-split port svc 1)
+          (test-alnr-crash port svc 0)
+          (test-alnr-crash port svc 1000)
+          (test-alnr-terminal port svc oversized (wt/RPC-INVALID-ARGUMENT) "invalid frame")
+          (test-alnr-terminal port svc (frame (alnr/ALNR-K-STREAM-DATA) 1 1 (alnr/alnr-encode-stream-data "data"))
+            (wt/RPC-UNIMPLEMENTED) "unsupported frame kind")
+          (test-alnr-terminal port svc (frame (alnr/ALNR-K-CANCEL) 0 1 "")
+            (wt/RPC-UNIMPLEMENTED) "unsupported frame kind")
+          (let ((fd (connect port)))
+            (send-wire fd ping)
+            (expect-wire fd (frame (alnr/ALNR-K-PONG) 0 0 "12345678") "ALNR worker established before stop")
+            (rnet/alnr-server-stop server)
+            (expect-closed fd))))))))
+
+;; Run both transports through the same loopback regression gate.
+(def main () -> i64 (!io !fs-ro !actors)
+  (test-http)
+  (test-alnr)
+  (print "PASS: HTTP/1.1 and ALNR buffered pipelines")
+  0)

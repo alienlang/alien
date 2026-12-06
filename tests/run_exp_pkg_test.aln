@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -30,6 +30,7 @@
 ;;;   deflate  exp.deflate zlib/DEFLATE/gzip suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), a zero-caps compile check of exp.deflate, compression ratios on real files passed with
 ;;;         --file-arg, and the 100 MiB decompression bomb timing check (tests/exp_deflate_bomb_time.aln, < 5 ms).
+;;;   zstd/lz4 strict pure frame and block suites (including CLI fixtures and AArch64 under QEMU), plus scale/bomb gates.
 ;;;   crypto exp.crypto pure cryptography suite (--strict-types --caps none), module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it),
 ;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
 ;;;   webauth exp.webauth zero-caps strict JWT, OTP, and URI suites, also AArch64 -O2 under qemu-aarch64.
@@ -52,9 +53,9 @@
 ;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
-;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, and list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln).
+;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, and list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln), and the 16 MB inline-syntax bound (tests/exp_markdown_mem_test.aln).
 ;;;   semver   exp.semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
-;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
+;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the tiny-chunk encoder bound (tests/exp_http1_mem_test.aln).
 ;;;   csv      exp.csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   template exp.template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
 ;;;   glob     exp.glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
@@ -85,6 +86,12 @@
 ;;;         (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the native 50k-op and bomb gates.
 ;;;   cron     exp.cron pure Vixie/Quartz cron and RFC 5545 RRULE engine (--strict-types --caps none), AArch64 -O2 under
 ;;;         qemu-aarch64, and the 100k pair, <1 ms bomb, <30 ms per-search budget and <600 ms 100k-listing gates.
+;;;   ml       exp.ml checkpoint (safetensors) packers and the u8-vec byte packer bound (tests/exp_ml_mem_test.aln).
+;;;   unicode  exp.unicode (UCD 16.0.0) strict zero-capability compile, the UCD conformance and unit suite in every mode
+;;;         and AArch64 -O2 under qemu-aarch64, the Python unicodedata cross-check ([SKIP] without a supported
+;;;         python3) and the native 1 MiB throughput and hostile-input gates.
+;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
+;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -243,9 +250,9 @@
       nil
       nil)
     (run-peak-live-cases repo-dir alien tmp-dir "exp_json_mem" "tests/exp_json_mem_test.aln" (list "--caps" "none")
-      (json-mem-cases) "JSON_MEM_OK" 100663296 (list 'o1 'o2))
+      (json-mem-cases) "JSON_MEM_OK" (mem-limits 100663296 2147483648 0) (list 'o1 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_sse_mem" "tests/exp_sse_mem_test.aln" (list "--caps" "none")
-      (sse-mem-cases) "SSE_MEM_OK" 100663296 (list 'o1 'o2))))
+      (sse-mem-cases) "SSE_MEM_OK" (mem-limits 100663296 1073741824 0) (list 'o1 'o2))))
 
 ;; Section fs: exp.fs_safe live suite and the round-18 exp.sh/exp.testkit regressions, in every mode.
 (def run-fs (repo-dir alien tally) (!io !exec)
@@ -315,9 +322,13 @@
       "(import macros)\n(newtype (Box tuple) (list tuple))\n(def main () -> i64 0)\n"
       "newtype: invalid type parameter")
     (run-peak-live-cases repo-dir alien tmp-dir "exp_str_mem" "tests/exp_str_mem_test.aln" (list "--caps" "none")
-      (str-mem-cases) "STR_MEM_OK" 100663296 (list 'o1 'o2))
+      (str-mem-cases) "STR_MEM_OK" (mem-limits 100663296 1073741824 0) (list 'o1 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_prof_mem" "tests/exp_prof_mem_test.aln"
-      (list "--strict-types" "--caps" "none") (prof-mem-cases) "PROF_MEM_OK" 100663296 (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "none") (prof-mem-cases) "PROF_MEM_OK" (mem-limits 100663296 1073741824 0)
+      (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_lsp_mem" "tests/exp_lsp_mem_test.aln"
+      (list "--strict-types" "--caps" "fs-ro") (lsp-mem-cases) "LSP_MEM_OK" (mem-limits 67108864 201326592 163840)
+      (list 'o1 'o2))))
 
 ;; Section lsp: live end-to-end sessions of tools/scripts/alien-lsp.aln over piped stdio, from -O1 and -O2 drivers.
 (def run-lsp (repo-dir alien tally) (!io !exec)
@@ -373,7 +384,15 @@
     (run-strbuf-error repo-dir (cat base " reversed slice")
       (append argv (list "--call" "bad-slice" "--args" "(2 1)")) "Index out of bounds")
     (run-strbuf-error repo-dir (cat base " oversized slice")
-      (append argv (list "--call" "bad-slice" "--args" "(0 4)")) "Index out of bounds")))
+      (append argv (list "--call" "bad-slice" "--args" "(0 4)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " zero backref distance")
+      (append argv (list "--call" "bad-backref" "--args" "(0 1)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " backref before buffer start")
+      (append argv (list "--call" "bad-backref" "--args" "(4 1)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " negative backref count")
+      (append argv (list "--call" "bad-backref" "--args" "(1 -1)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " oversized backref")
+      (append argv (list "--call" "bad-backref" "--args" "(1 268435456)")) "Index out of bounds")))
 
 ;; Check that dynamic annotations and native builtin validation reject the same inputs in every execution mode.
 (def run-strbuf-guard-cases ((repo-dir str) (base str) argv (guard-error str) tally) (!io !exec)
@@ -401,7 +420,15 @@
     (run-strbuf-error repo-dir (cat base " noninteger i64")
       (append argv (list "--call" "bad-i64" "--args" "(1.5)")) "Expected integer")
     (run-strbuf-error repo-dir (cat base " bad builder")
-      (append argv (list "--call" "bad-builder" "--args" "(\"wrong\")")) "strbuf: expected builder, got string")))
+      (append argv (list "--call" "bad-builder" "--args" "(\"wrong\")")) "strbuf: expected builder, got string")
+    (run-strbuf-error repo-dir (cat base " bad backref builder")
+      (append argv (list "--call" "bad-backref-builder" "--args" "(\"wrong\")")) "strbuf: expected builder, got string")
+    (run-strbuf-error repo-dir (cat base " BigInt backref distance")
+      (append argv (list "--call" "bad-backref-distance" "--args" "(1152921504606846976)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " float backref distance")
+      (append argv (list "--call" "bad-backref-distance" "--args" "(1.5)")) "Index out of bounds")
+    (run-marker-check repo-dir (cat base " first-class backref")
+      (append argv (list "--call" "first-class-backref")) nil "\"abababa\"")))
 
 ;; Exercise gradual boundaries on the native backend, including the GC64K configuration.
 (def run-strbuf-guard ((repo-dir str) (alien str) (tmp-dir str) prefix target (opt str) tally) (!io !fs-ro !exec)
@@ -612,7 +639,8 @@
     (run-modes repo-dir alien "exp_regex_perf --strict-types --caps io" "tests/exp_regex_perf_time.aln"
       (list "--strict-types" "--caps" "io") "REGEX_PERF_OK" (all-modes))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_regex_mem" "tests/exp_regex_mem_test.aln"
-      (list "--strict-types" "--caps" "none") (regex-mem-cases) "REGEX_MEM_OK" 100663296 (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "none") (regex-mem-cases) "REGEX_MEM_OK" (mem-limits 100663296 1073741824 0)
+      (list 'o1 'o2))))
 
 ;; Builds tests/exp_deflate_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
 ;; qemu-aarch64 is missing (a skip is never counted as a pass).
@@ -671,6 +699,66 @@
             "ALL_TESTS_PASSED" t1)
           t1)))))
 
+;; Turns binary oracle fixtures into file arguments without granting the test module file access.
+(def compression-file-args (files)
+  (if (null files) nil
+    (cons "--file-arg" (cons (cat "tests/data/compression/" (car files)) (compression-file-args (cdr files))))))
+
+;; Runs each checked-in fixture in a compiled test binary. Native --call supports repeated --file-arg flags.
+(def run-compression-fixtures (repo-dir cmd label cases tally) (!io !exec)
+  (if (null cases) tally
+    (let* ((case1 (car cases))
+           (args (compression-file-args (cdr case1)))
+           (t1 (run-marker-check repo-dir (cat label " " (cadr case1))
+                 (append cmd (cons "--call" (cons (car case1) args))) nil "ORACLE_FIXTURE_OK" tally)))
+      (run-compression-fixtures repo-dir cmd label (cdr cases) t1))))
+
+;; Builds a native suite per optimization mode and reuses it for the pure cases and oracle fixtures.
+(def run-compression-native (repo-dir alien tmp-dir name file cases modes tally) (!io !fs-ro !exec)
+  (if (null modes) tally
+    (let* ((mode (car modes))
+           (label (cat name " " (mode-label mode)))
+           (bin (sh/path-join tmp-dir (cat name "_" (str mode))))
+           (opts (mode-flags mode))
+           (built (run-marker-check repo-dir (cat label " build")
+                    (append (list alien (car opts))
+                      (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)) nil nil tally))
+           (cmd (cons bin (cdr opts)))
+           (checked (if (sh/file-p bin)
+                      (run-compression-fixtures repo-dir cmd label cases
+                        (run-marker-check repo-dir label (append cmd (list "--call" "main")) nil "ALL_TESTS_PASSED" built))
+                      built)))
+      (run-compression-native repo-dir alien tmp-dir name file cases (cdr modes) checked))))
+
+;; Runs the AArch64 fixtures only when the normal AArch64 suite successfully built its test binary.
+(def run-compression-a64-fixtures (repo-dir tmp-dir name qemu cases tally) (!io !fs-ro !exec)
+  (let ((bin (sh/path-join tmp-dir (cat name "_a64"))))
+    (if (and (not (null qemu)) (sh/file-p bin))
+      (run-compression-fixtures repo-dir (list qemu bin) (cat name " aarch64 -O2") cases tally)
+      tally)))
+
+;; Drives the Zstandard or LZ4 gates, including a successful scale decode and capped bomb rejection.
+(def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs-ro !exec)
+  (let* ((name (cat "exp_" kind))
+         (file (cat "tests/" name "_test.aln"))
+         (qemu (sh/find-qemu-aarch64))
+         (cases (if (equal kind "zstd")
+                  (list (list "fixture" "zstd-entropy.zst" "zstd-entropy.expected")
+                        (list "dictionary-fixture" "zstd-dict.zst" "zstd-dict.expected" "zstd-trained.dict")
+                        (list "dictionary-fixture" "zstd-raw-dict.zst" "zstd-raw-dict.expected" "zstd-raw.dict"))
+                  (list (list "fixture" "lz4-checked.lz4" "lz4-checked.expected")))))
+    (->> tally
+      (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" kind ".aln")
+              "--bin" (sh/path-join tmp-dir (cat kind "_core"))) nil nil)
+      (run-compression-native repo-dir alien tmp-dir name file cases (all-modes))
+      (run-pure-a64 repo-dir alien tmp-dir name file)
+      (run-compression-a64-fixtures repo-dir tmp-dir name qemu cases)
+      (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/exp_compression_mutations_test.aln"
+        (list "--strict-types" "--caps" "none") (cat kind "-mutations") nil "COMPRESSION_MUTATIONS_OK" (all-modes))
+      (run-modes-call repo-dir alien (cat name " scale and bomb") "tests/exp_compression_scale_test.aln"
+        (list "--strict-types" "--caps" "io") (cat kind "-scale") nil "COMPRESSION_SCALE_OK" (list 'o1 'o2)))))
+
 ;; Compile the zero-capability module and check the suite and the codec memory bound in every native and GC mode.
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -682,6 +770,8 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_crypto hex/Base64 codecs on 3 MiB grow peak RSS < 256 MiB" "tests/exp_crypto_mem_test.aln"
       (list "--strict-types" "--caps" "fs-ro") "CRYPTO_MEM_OK" (all-modes))
+    (run-modes repo-dir alien "exp_crypto Base64 small-to-medium latency (64 B..32 KiB)" "tests/exp_crypto_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "CRYPTO_SCALE_OK" (list 'o2))
     (run-pure-a64 repo-dir alien tmp-dir "exp_crypto" "tests/exp_crypto_test.aln")))
 
 ;; Compile the webauth module with no capabilities, then run the RFC and rejection vectors.
@@ -736,7 +826,8 @@
     (run-modes repo-dir alien "exp_wasm_r50 local runs and 10,000 x 50,000 locals in < 1 s" "tests/exp_wasm_r50_regress_test.aln"
       (list "--strict-types" "--caps" "io") "R50_LOCALS_OK" (list 'o1 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_wasm_mem" "tests/exp_wasm_mem_test.aln"
-      (list "--strict-types" "--caps" "none") (wasm-mem-cases) "WASM_MEM_OK" 100663296 (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "none") (wasm-mem-cases) "WASM_MEM_OK" (mem-limits 100663296 12884901888 0)
+      (list 'o1 'o2))))
 
 ;; Builds the exp.archive suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-archive-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -836,10 +927,26 @@
     (seen? acc)
     (t -1)))
 
+;; Returns the decimal figure printed after key (PEAK_LIVE=, ALLOC_BYTES= or VMHWM_KB=) in out, or -1 when it is
+;; absent or has no digits.
+(def stat-figure (out key)
+  (let ((at-i (s/index-of out key)))
+    (if (fx< at-i 0) -1 (peak-digits out (fx+ at-i (len key)) 0 nil))))
+
 ;; Returns the PEAK_LIVE=<bytes> figure that --gc-stats prints in out, or -1 when it is absent or has no digits.
 (def peak-live-bytes (out)
-  (let ((at-i (s/index-of out "PEAK_LIVE=")))
-    (if (fx< at-i 0) -1 (peak-digits out (fx+ at-i 10) 0 nil))))
+  (stat-figure out "PEAK_LIVE="))
+
+;; Bounds of a heap-bound case: #(max PEAK_LIVE bytes, max ALLOC_BYTES, max VMHWM_KB, timeout seconds). A zero
+;; VMHWM_KB bound skips the peak RSS check for test files that do not print VMHWM_KB=. The allocation bound and the
+;; timeout catch a builder that turns quadratic (a copying strbuf append) even when its live heap stays small.
+(def mem-limits (live alloc rss-kb)
+  (vec live alloc rss-kb 120))
+
+;; Human-readable text of mem-limits bounds.
+(def limits-text (limits)
+  (cat "PEAK_LIVE <= " (str (at limits 0)) ", ALLOC_BYTES <= " (str (at limits 1))
+       (if (fx= (at limits 2) 0) "" (cat ", VMHWM_KB <= " (str (at limits 2)))) ", < " (str (at limits 3)) " s"))
 
 ;; Read ALLOC_BYTES for a successful, marked Base64 allocation trial; a missing counter fails closed.
 (def xlang-alloc-bytes (repo-dir bin name) !exec
@@ -886,33 +993,47 @@
       (run-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
                            (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Runs case function fn of the built binary bin with --gc-stats in a fresh process, requiring exit 0, marker, and a
-;; positive PEAK_LIVE of at most max-live bytes (a missing or malformed figure fails).
-(def run-peak-live-case (repo-dir bin desc fn marker max-live tally) (!io !exec)
-  (let* ((res (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" fn) ""))
+;; Runs case function fn of the built binary bin with --gc-stats in a fresh process under `timeout`, requiring exit 0,
+;; marker, PEAK_LIVE and ALLOC_BYTES figures within limits (mem-limits) and, when limits bound it, a VMHWM_KB figure
+;; printed by the case within limits (a missing or malformed figure fails; PEAK_LIVE is 0 when no GC ran).
+(def run-peak-live-case (bin desc fn marker limits tally) (!io !fs-ro !exec)
+  (let* ((res (sh/exec-timeout (at limits 3) nil (list bin "--gc-stats" "--call" fn) ""))
          (rc (at res 0))
          (out (cat (at res 1) (at res 2)))
-         (peak (peak-live-bytes out))
-         (ok (and (fx= rc 0) (s/contains out marker) (fx> peak 0) (fx<= peak max-live))))
+         (peak (stat-figure out "PEAK_LIVE="))
+         (alloc (stat-figure out "ALLOC_BYTES="))
+         (rss (stat-figure out "VMHWM_KB="))
+         (rss-ok (or (fx= (at limits 2) 0) (and (fx> rss 0) (fx<= rss (at limits 2)))))
+         (figs (cat "PEAK_LIVE=" (str peak) " ALLOC_BYTES=" (str alloc)
+                    (if (fx= (at limits 2) 0) "" (cat " VMHWM_KB=" (str rss)))))
+         (ok (and (fx= rc 0) (s/contains out marker) (fx>= peak 0) (fx<= peak (at limits 0)) (fx> alloc 0)
+                  (fx<= alloc (at limits 1)) rss-ok)))
     (if ok
       (progn
-        (print (cat "[PASS] " desc " (PEAK_LIVE=" (str peak) ")"))
+        (print (cat "[PASS] " desc " (" figs ")"))
         (cons (fx+ (car tally) 1) (cdr tally)))
       (progn
-        (print (cat "[FAIL] " desc ": exit " (str rc) ", PEAK_LIVE=" (str peak) " (limit " (str max-live) ")"))
+        (print (cat "[FAIL] " desc ": "
+                    (if (or (fx= rc 124) (fx= rc 137)) (cat "timed out after " (str (at limits 3)) " s") (cat "exit " (str rc)))
+                    ", " figs " (" (limits-text limits) ")"))
         (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
         (cons (car tally) (fx+ (cdr tally) 1))))))
 
-;; Runs every case function in fns against bin, one fresh process (and heap) each.
-(def run-peak-live-case-list (repo-dir bin label fns marker max-live tally) (!io !exec)
+;; Runs every case function in fns against bin, one fresh process (and heap) each; an entry (name . case-limits)
+;; overrides limits for that case.
+(def run-peak-live-case-list (bin label fns marker limits tally) (!io !fs-ro !exec)
   (if (null fns)
     tally
-    (run-peak-live-case-list repo-dir bin label (cdr fns) marker max-live
-      (run-peak-live-case repo-dir bin (cat label " " (car fns)) (car fns) marker max-live tally))))
+    (let* ((own (pairp (car fns)))
+           (fn (if own (car (car fns)) (car fns)))
+           (lim (if own (cdr (car fns)) limits)))
+      (run-peak-live-case-list bin label (cdr fns) marker limits
+        (run-peak-live-case bin (cat label " " (limits-text lim) " " fn) fn marker lim tally)))))
 
 ;; Builds file once per mode (extra CLI flags such as --caps none) and runs each case function of fns in its own process
-;; under --gc-stats, so a case's heap bound never includes another case's garbage; a failed build skips its cases.
-(def run-peak-live-cases (repo-dir alien tmp-dir label file extra fns marker max-live modes tally) (!io !fs-ro !exec)
+;; under --gc-stats and a timeout, so a case's bounds (mem-limits) never include another case's garbage; a failed
+;; build skips its cases.
+(def run-peak-live-cases (repo-dir alien tmp-dir label file extra fns marker limits modes tally) (!io !fs-ro !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
@@ -921,8 +1042,10 @@
            (built (run-marker-check repo-dir (cat lbl " build")
                     (append (cons alien (mode-flags m)) (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin)))
                     nil nil tally))
-           (ran (if (sh/file-p bin) (run-peak-live-case-list repo-dir bin (cat lbl " PEAK_LIVE <= " (str max-live)) fns marker max-live built) built)))
-      (run-peak-live-cases repo-dir alien tmp-dir label file extra fns marker max-live (cdr modes) ran))))
+           (ran (if (sh/file-p bin)
+                  (run-peak-live-case-list bin lbl fns marker limits built)
+                  built)))
+      (run-peak-live-cases repo-dir alien tmp-dir label file extra fns marker limits (cdr modes) ran))))
 
 ;; Case functions of tests/exp_json_mem_test.aln: 16 MB escape-heavy decodes and 5 MB control-byte encodes through
 ;; exp.sjson, exp.json, exp.jsonl, exp.jsonrpc and exp.lsp.
@@ -953,6 +1076,30 @@
 ;; Case functions of tests/exp_regex_mem_test.aln: millions of exp.regex replacements and 8 MB of escaping.
 (def regex-mem-cases ()
   (list "regex-replace-bytes" "regex-replace-groups" "regex-escape-meta"))
+
+;; Case functions of tests/exp_markdown_mem_test.aln: 16 MB of inline special bytes through md-to-html.
+(def markdown-mem-cases ()
+  (list "md-lt" "md-escapes" "md-entities" "md-brackets" "md-bracket-tail" "md-images"))
+
+;; Case functions of tests/exp_http1_mem_test.aln: 8 MB through http-encode-chunked with 1- and 16-byte chunks.
+(def http1-mem-cases ()
+  (list "h1-chunk-1" "h1-chunk-16-trailers"))
+
+;; Case functions of tests/exp_lsp_mem_test.aln: 8 MB of percent escapes through pct-decode and uri-to-path.
+(def lsp-mem-cases ()
+  (list "lsp-pct-decode" "lsp-uri-to-path"))
+
+;; Case functions of tests/exp_ml_mem_test.aln: safetensors packers per dtype and the 32 MB u8-vec byte packer. The
+;; 8M-element u8 and bool cases also hold the 8M-element tensor itself, so they get a higher live and RSS bound.
+(def ml-mem-cases ()
+  (list "ml-f64" "ml-i64" "ml-i32" "ml-f16" "ml-bf16" (cons "ml-u8" (mem-limits 134217728 6442450944 229376))
+        (cons "ml-bool" (mem-limits 134217728 6442450944 229376)) "ml-u8-bytes"))
+
+;; Section ml: the exp.ml checkpoint (safetensors) packer and u8-vec byte packer heap bound (each
+;; tests/exp_ml_mem_test.aln case in its own process; default caps, since exp.ml.ckpt imports exp.sh).
+(def run-ml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (run-peak-live-cases repo-dir alien tmp-dir "exp_ml_mem" "tests/exp_ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
+    (mem-limits 100663296 6442450944 163840) (list 'o1 'o2) tally))
 
 ;; Builds the exp.toml suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-toml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -1061,8 +1208,9 @@
             (list qemu a64 "--call" "main") nil "ALL_TESTS_PASSED" t4)
           t4)))))
 
-;; Section markdown: zero-caps compile check of exp.markdown, pure suite in every mode and on AArch64, ReDoS timing guard, and
-;; the CommonMark list tightness and tight-item paragraph regressions in every mode.
+;; Section markdown: zero-caps compile check of exp.markdown, pure suite in every mode and on AArch64, ReDoS timing guard,
+;; the CommonMark list tightness and tight-item paragraph regressions in every mode, and the 16 MB inline-syntax
+;; heap bound (each tests/exp_markdown_mem_test.aln case in its own process).
 (def run-markdown (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.markdown compiles with --caps none --strict-types -O2"
@@ -1075,7 +1223,10 @@
     (run-modes repo-dir alien "exp_markdown_redos --strict-types --caps io" "tests/exp_markdown_redos_test.aln"
       (list "--strict-types" "--caps" "io") "MD_REDOS_OK" (list 'o1 'o2))
     (run-modes repo-dir alien "exp_markdown_tight --strict-types --caps none" "tests/exp_markdown_tight_test.aln"
-      (list "--strict-types" "--caps" "none") "MD_TIGHT_OK" (all-modes))))
+      (list "--strict-types" "--caps" "none") "MD_TIGHT_OK" (all-modes))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_markdown_mem" "tests/exp_markdown_mem_test.aln"
+      (list "--strict-types" "--caps" "fs-ro") (markdown-mem-cases) "MD_MEM_OK" (mem-limits 134217728 2147483648 262144)
+      (list 'o1 'o2))))
 
 ;; Section semver: zero-caps compile check of exp.semver and its pure suite in every mode and on AArch64.
 (def run-semver (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -1088,7 +1239,8 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_semver" "tests/exp_semver_test.aln")))
 
-;; Section http1: zero-caps compile check of exp.http1 and its pure RFC 9110/9112 suite in every mode and on AArch64.
+;; Section http1: zero-caps compile check of exp.http1, its pure RFC 9110/9112 suite in every mode and on AArch64, and
+;; the 8 MB tiny-chunk encoder heap bound (each tests/exp_http1_mem_test.aln case in its own process).
 (def run-http1 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.http1 compiles with --caps none --strict-types -O2"
@@ -1097,7 +1249,10 @@
       nil nil)
     (run-modes repo-dir alien "exp_http1 --strict-types --caps none" "tests/exp_http1_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "exp_http1" "tests/exp_http1_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_http1" "tests/exp_http1_test.aln")
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_http1_mem" "tests/exp_http1_mem_test.aln"
+      (list "--strict-types" "--caps" "fs-ro") (http1-mem-cases) "H1_MEM_OK" (mem-limits 100663296 402653184 163840)
+      (list 'o1 'o2))))
 
 ;; Section csv: strict codec and table conformance across backends, plus native parser throughput.
 (def run-csv ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -1213,7 +1368,8 @@
     (run-modes repo-dir alien "exp_jsonpath_diff_dos linear diff work on same-valued members, deep arrays and wide containers"
       "tests/exp_jsonpath_diff_dos_time.aln" (list "--strict-types" "--caps" "io") "JPATH_DIFF_DOS_OK" (list 'o1 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_jsonpath_mem" "tests/exp_jsonpath_mem_test.aln"
-      (list "--strict-types" "--caps" "none") (jsonpath-mem-cases) "JPATH_MEM_OK" 100663296 (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "none") (jsonpath-mem-cases) "JPATH_MEM_OK" (mem-limits 100663296 1073741824 0)
+      (list 'o1 'o2))))
 
 ;; Section yaml: strict zero-capability YAML 1.2 Core Schema conformance across backends, 64 MiB caps, and Billion Laughs timing guard.
 (def run-yaml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -1251,7 +1407,7 @@
     (run-modes repo-dir alien "exp_uri 100k parse/resolve/expand triples in <100 ms" "tests/exp_uri_scale_test.aln"
       (list "--strict-types" "--caps" "io") "URI_SCALE_OK" (list 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_uri_mem" "tests/exp_uri_mem_test.aln" (list "--strict-types" "--caps" "none")
-      (uri-mem-cases) "URI_MEM_OK" 100663296 (list 'o1 'o2))))
+      (uri-mem-cases) "URI_MEM_OK" (mem-limits 100663296 8589934592 0) (list 'o1 'o2))))
 
 ;; Case functions of tests/exp_protobuf_mem_test.aln: 1-16 MB decodes, encodes and text of empty submessages,
 ;; message-valued maps, packed varints, strings and a bytes field, and 16 MB schemas (statements, lines, string literals).
@@ -1279,7 +1435,8 @@
     (run-modes repo-dir alien "exp_protobuf_dos 100k length-delimited values encode < 1 s --strict-types --caps io"
       "tests/exp_protobuf_dos_time.aln" (list "--strict-types" "--caps" "io") "PB_DOS_OK" (list 'o1 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_protobuf_mem" "tests/exp_protobuf_mem_test.aln"
-      (list "--strict-types" "--caps" "none") (protobuf-mem-cases) "PB_MEM_OK" 100663296 (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "none") (protobuf-mem-cases) "PB_MEM_OK" (mem-limits 100663296 3221225472 0)
+      (list 'o1 'o2))))
 
 ;; Section dns: zero-caps compile check of exp.dns, its pure suite and the round-73 regressions across all modes and AArch64, and the 100k decode +
 ;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.
@@ -1360,6 +1517,48 @@
     (run-modes repo-dir alien "exp_cron_scale 100k pairs <300 ms, bombs <1 ms, budget cases <30 ms, 100k listings <600 ms" "tests/exp_cron_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CRON_SCALE_OK" (list 'o2))))
 
+;; Builds the exp.unicode suite (which reads tests/data/unicode, hence --caps io,fs-ro) for AArch64 at -O2 and runs it
+;; under qemu-aarch64 from the repository root, or prints [SKIP] without qemu.
+(def run-unicode-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_unicode aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_unicode_a64"))
+             (t1 (run-marker-check repo-dir "exp_unicode build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" "lib"
+                         "--file" "tests/exp_unicode_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_unicode aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Runs the Python unicodedata cross-check once: a [SKIP] (no supported python3) is passed through uncounted.
+(def run-unicode-python ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_unicode_python_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (cond
+      ((and (fx= (at res 0) 0) (s/contains out "UNICODE_PYTHON_SKIP")) (progn (print-skips (skip-lines out)) tally))
+      ((and (fx= (at res 0) 0) (s/contains out "UNICODE_PYTHON_OK"))
+       (progn (print "[PASS] exp_unicode Python unicodedata cross-check -O2") (cons (fx+ (car tally) 1) (cdr tally))))
+      (t (progn (print "[FAIL] exp_unicode Python unicodedata cross-check -O2") (print (s/rstrip-nl out))
+                (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Section unicode: strict zero-capability compile, UCD 16.0.0 conformance on both targets, the Python cross-check
+;; and the native throughput and hostile-input gates.
+(def run-unicode ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.unicode compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/unicode.aln"
+        "--bin" (sh/path-join tmp-dir "unicode_core")) nil nil)
+    (run-modes repo-dir alien "exp_unicode --strict-types (UCD conformance and units)" "tests/exp_unicode_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (all-modes))
+    (run-unicode-a64 repo-dir alien tmp-dir)
+    (run-unicode-python repo-dir alien)
+    (run-modes repo-dir alien "exp_unicode 1 MiB throughput and hostile-input gates" "tests/exp_unicode_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "UNICODE_SCALE_OK" (list 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1401,8 +1600,12 @@
          (t35 (if (or all-p (equal section "graphql")) (run-graphql repo-dir alien tmp-dir t34) t34))
          (t36 (if (or all-p (equal section "asn1")) (run-asn1 repo-dir alien tmp-dir t35) t35))
          (t37 (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36) t36))
-         (t38 (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37)))
-    (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t38) t38)))
+         (t38 (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37))
+         (t39 (if (or all-p (equal section "zstd")) (run-compression repo-dir alien tmp-dir "zstd" t38) t38))
+         (t40 (if (or all-p (equal section "lz4")) (run-compression repo-dir alien tmp-dir "lz4" t39) t39))
+         (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40) t40))
+         (t42 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t41) t41)))
+    (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1410,9 +1613,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

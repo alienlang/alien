@@ -5838,15 +5838,13 @@
                 (equal nm "ffi-read-str") (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
                 (equal nm "ffi-write-i64") (equal nm "ffi-read-f64") (equal nm "ffi-write-f64")
                 (equal nm "ffi-alloc-buf") (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
-                (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at") (equal nm "ffi-memset") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq")
+                (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at") (equal nm "ffi-memset") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq") (equal nm "ffi-scan-copy-json-str") (equal nm "ffi-parse-i64-to")
                 (equal nm "ffi-read-f64-vec") (equal nm "ffi-read-f64-vec-into!")
                 (equal nm "ffi-write-f64-vec") (equal nm "ffi-read-i64-vec")
                 (equal nm "ffi-write-i64-vec") (equal nm "ffi-f64-dot-ptr")
                 (equal nm "ffi-f64-dot-norm-ptr")) "ffi")
-           ((or (equal nm "fd-pread") (equal nm "fd-pread-u8") (equal nm "fd-size")) "fs-ro")
-           ((or (equal nm "fd-open") (equal nm "fd-close") (equal nm "fd-pwrite") (equal nm "fd-write-append")
-                (equal nm "fd-pwrite-u8") (equal nm "fd-fdatasync") (equal nm "fd-ftruncate")
-                (equal nm "fd-fsync-dir") (equal nm "fd-flock")) "fs-rw")
+           ((or (equal nm "fd-pread") (equal nm "fd-pread-u8") (equal nm "fd-size") (equal nm "fd-mmap-ro") (equal nm "fd-munmap") (equal nm "fd-mmap-len") (equal nm "fd-mmap-read-u8") (equal nm "fd-mmap-read-i64") (equal nm "fd-mmap-read-i64-vec") (equal nm "fd-mmap-read-f64-vec")) "fs-ro")
+           ((or (equal nm "fd-open") (equal nm "fd-close") (equal nm "fd-pwrite") (equal nm "fd-write-append") (equal nm "fd-pwrite-u8") (equal nm "fd-fdatasync") (equal nm "fd-ftruncate") (equal nm "fd-fsync-dir") (equal nm "fd-flock")) "fs-rw")
            (t nil)))
         (109
          (cond
@@ -5883,11 +5881,13 @@
            ((or (equal nm "shm-ring-attach") (equal nm "shm-ring-call") (equal nm "shm-ring-close")) "net")
            (t nil)))
         (117
-         (if (or (equal nm "unix-listen") (equal nm "unix-accept") (equal nm "unix-connect")
-               (equal nm "unix-read-line") (equal nm "unix-read-line-bounded")
-               (equal nm "unix-write") (equal nm "unix-write-bounded") (equal nm "unix-close"))
-           "net"
-           nil))
+         (cond
+           ((or (equal nm "unix-listen") (equal nm "unix-accept") (equal nm "unix-connect")
+                (equal nm "unix-read-line") (equal nm "unix-read-line-bounded")
+                (equal nm "unix-write") (equal nm "unix-write-bounded") (equal nm "unix-close")) "net")
+           ((or (equal nm "uring-probe") (equal nm "uring-batch-pread-u8")) "fs-ro")
+           ((equal nm "uring-batch-pwrite-sync") "fs-rw")
+           (t nil)))
         (119
          (cond
            ((equal nm "write-file") "fs-rw")

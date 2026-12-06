@@ -51,7 +51,11 @@ typedef struct HtState {
     uint64_t serial;
     HtTable tables[HT_MAX_TABLES];
     CUmodule module;
-    CUfunction scatter, fwd, bwd;
+    CUfunction scatter, gather, fwd, bwd;
+    CUstream transfer, index_stream, dense_stream;
+    CUevent producer, indices_ready;
+    void *indices;
+    size_t index_bytes;
     CUresult (*event_query)(CUevent);
 } HtState;
 
@@ -152,36 +156,58 @@ static bool ht_copy_backing(void *dst, const void *src, const HtMap *m, size_t n
            ht_fail(e, "ERR_IO", "hybrid backing I/O fault (SIGBUS)");
 }
 
-/* Only wait for this cache's DMA and scatter, not unrelated work enqueued
- * after it. Bound the wait when a preceding collective may be stalled. */
-static bool ht_stage_drain(RtState *st, HtTable *t, HtError e) {
-    if (!t->pending) return true;
-    HtState *hs = st->hybrid_tbe_state;
-    int64_t limit = 5000, start = dist_now_ms();
+/* Wait for the recorded event, not later work on the stream. Only active
+ * NCCL groups can impose a deadline; queued compute alone may take longer. */
+static bool ht_wait_event(RtState *st, CUevent event, const char *op, HtError e) {
+    int64_t limit = 5000;
+    bool has_nccl = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         const RtDistGroup *pg = &g_dist_groups[i];
-        if (pg->active && pg->is_nccl && pg->timeout_ms > limit) limit = pg->timeout_ms;
+        if (pg->active && pg->is_nccl) {
+            has_nccl = true;
+            if (pg->timeout_ms > limit) limit = pg->timeout_ms;
+        }
     }
+    if (!has_nccl) {
+        CUresult r = st->cu.cuEventSynchronize(event);
+        if (r == CUDA_SUCCESS) return true;
+        st->poisoned = true;
+        return ht_cuda_error(e, op, r);
+    }
+    HtState *hs = st->hybrid_tbe_state;
+    int64_t start = dist_now_ms();
     limit = rt_nccl_timeout_override(limit);
-    for (;;) {
-        CUresult r = hs->event_query(t->ready);
-        if (r == CUDA_SUCCESS) { t->pending = false; return true; }
+    for (unsigned poll = 0; ; ++poll) {
+        CUresult r = hs->event_query(event);
+        if (r == CUDA_SUCCESS) return true;
         if (r != RT_CUDA_ERROR_NOT_READY) {
             st->poisoned = true;
-            return ht_cuda_error(e, "hybrid ready event", r);
+            return ht_cuda_error(e, op, r);
         }
         if (limit > 0 && dist_now_ms() - start >= limit)
-            return ht_fail(e, "ERR_DIST_TIMEOUT", "hybrid prefetch event did not complete");
-        struct timespec pause = {0, 50000L};
-        nanosleep(&pause, NULL);
+            return ht_fail(e, "ERR_DIST_TIMEOUT", op);
+        /* Small metadata DMAs usually complete before the first sleep. */
+        if (poll >= 32) {
+            struct timespec pause = {0, 50000L};
+            nanosleep(&pause, NULL);
+        }
     }
+}
+
+static bool ht_stage_drain(RtState *st, HtTable *t, HtError e) {
+    /* Poison can mean an enqueue succeeded but its final event record failed.
+     * In that case ready may still name an older, completed transfer. */
+    if (st->poisoned) return ht_fail(e, "ERR_SESSION_POISONED", "unsafe hybrid transfer state");
+    if (t->pending && !ht_wait_event(st, t->ready, "hybrid cache transfer did not complete", e)) return false;
+    t->pending = false;
+    return true;
 }
 
 static void ht_release(RtState *st, HtTable *t) {
     /* On failed CUDA teardown, never explicitly release memory potentially
      * still used by DMA. Leave it owned by the retiring CUDA context. Neither
      * backing map below is ever handed to CUDA. */
-    if (st->is_cuda && !st->poisoned && !t->pending) {
+    if (st->is_cuda && st->cu.loaded && !st->poisoned && !t->pending) {
         if (t->gpu_cache) (void)st->cu.cuMemFree_v2(t->gpu_cache);
         if (t->gpu_stage) (void)st->cu.cuMemFree_v2(t->gpu_stage);
         if (t->ready) (void)st->cu.cuEventDestroy_v2(t->ready);
@@ -199,6 +225,7 @@ static void ht_release(RtState *st, HtTable *t) {
 }
 
 static bool ht_stage_grow(RtState *st, HtTable *t, size_t bytes, HtError e) {
+    if (t->pending) return ht_fail(e, "ERR_CUDA", "cannot grow in-flight hybrid staging");
     if (bytes <= t->stage_bytes) return true;
     if (bytes > HT_STAGE_LIMIT) return ht_fail(e, "ERR_RANGE", "hybrid batch staging exceeds 256 MiB");
     size_t cap = 4096;
@@ -227,34 +254,85 @@ static bool ht_stage_grow(RtState *st, HtTable *t, size_t bytes, HtError e) {
     return true;
 }
 
-/* One writeback before slot reuse. The row stays dirty on a partial mmap
- * fault; the cache copy remains authoritative until the next retry. */
-static bool ht_writeback(RtState *st, HtTable *t, HtRow *s, void *scratch, HtError e) {
-    if (!s->dirty) return true;
-    size_t off = (size_t)(s - t->slots) * t->stride;
-    void *src = scratch;
-    if (st->is_cuda) {
-        CUresult r = st->cu.cuMemcpyDtoH_v2(src, t->gpu_cache + off, t->stride);
-        if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid dirty download", r);
-    } else src = (uint8_t *)t->cpu_cache + off;
-    if (!ht_copy_backing((uint8_t *)t->weights.ptr + s->key * t->weight_bytes,
-                         src, &t->weights, t->weight_bytes, e) ||
-        !ht_copy_backing((float *)t->accum.ptr + s->key, (uint8_t *)src + t->stride - 4,
-                         &t->accum, 4, e)) return false;
-    s->dirty = false;
-    t->writes++;
+/* Backing writes can partially succeed, but no slot is retired/marked clean
+ * until the entire operation succeeds. The cache stays authoritative on error. */
+static bool ht_writeback(const HtTable *t, const HtRow *s, const uint8_t *src, HtError e) {
+    return ht_copy_backing((uint8_t *)t->weights.ptr + s->key * t->weight_bytes,
+                           src, &t->weights, t->weight_bytes, e) &&
+           ht_copy_backing((float *)t->accum.ptr + s->key, src + t->stride - 4, &t->accum, 4, e);
+}
+
+/* Layout: packed u32 slot IDs followed by tightly packed rows. One upload
+ * of IDs, one gather launch and one pinned download for the whole chunk. */
+static bool ht_download_dirty(RtState *st, HtTable *t, uint32_t count, HtError e) {
+    HtState *hs = st->hybrid_tbe_state;
+    size_t ids_bytes = (size_t)count * 4;
+    CUdeviceptr rows = t->gpu_stage + ids_bytes;
+    void *params[] = {&t->gpu_cache, &t->gpu_stage, &rows, &t->stride};
+    CUresult r = st->cu.cuMemcpyHtoDAsync_v2(t->gpu_stage, t->stage, ids_bytes, hs->transfer);
+    if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid victim IDs upload", r);
+    t->pending = true;
+    uint32_t threads = t->stride <= 128 ? 32 : t->stride <= 256 ? 64 : 128;
+    r = st->cu.cuLaunchKernel(hs->gather, count, 1, 1, threads, 1, 1, 0, hs->transfer, params, NULL);
+    if (r == CUDA_SUCCESS) {
+        st->cuda_launches++;
+        r = st->cu.cuMemcpyDtoHAsync_v2((uint8_t *)t->stage + ids_bytes, rows,
+                                       (size_t)count * t->stride, hs->transfer);
+    }
+    if (r == CUDA_SUCCESS) r = st->cu.cuEventRecord(t->ready, hs->transfer);
+    if (r == CUDA_SUCCESS) return ht_stage_drain(st, t, e);
+    st->poisoned = true; /* DMA may still reference staging without a recorded fence. */
+    return ht_cuda_error(e, "hybrid dirty gather/download", r);
+}
+
+static bool ht_writeback_batch(RtState *st, HtTable *t, uint32_t count, HtError e) {
+    if (!count || !st->is_cuda) return true;
+    if (!ht_download_dirty(st, t, count, e)) return false;
+    const uint32_t *ids = t->stage;
+    const uint8_t *rows = (const uint8_t *)(ids + count);
+    for (uint32_t i = 0; i < count; ++i)
+        if (!ht_writeback(t, &t->slots[ids[i]], rows + (size_t)i * t->stride, e)) return false;
     return true;
 }
 
+static bool ht_flush_rows(RtState *st, HtTable *t, HtError e) {
+    /* Bound flush scratch even for caches larger than the staging limit.
+     * Reserve before writing any IDs: growing staging discards its contents. */
+    uint32_t count = 0, chunk = (16u * 1024u * 1024u) / (4 + t->stride);
+    if (st->is_cuda) {
+        uint32_t reserve = 0;
+        for (uint32_t i = 0; i < t->cap && reserve < chunk; ++i) reserve += t->slots[i].dirty;
+        if (!reserve) return true;
+        if (!ht_stage_grow(st, t, (size_t)reserve * (4 + t->stride), e)) return false;
+    }
+    for (uint32_t i = 0; i < t->cap; ++i) {
+        if (!t->slots[i].dirty) continue;
+        if (!st->is_cuda) {
+            if (!ht_writeback(t, &t->slots[i], (uint8_t *)t->cpu_cache + (size_t)i * t->stride, e)) return false;
+            continue;
+        }
+        ((uint32_t *)t->stage)[count++] = i;
+        if (count == chunk) {
+            if (!ht_writeback_batch(st, t, count, e)) return false;
+            count = 0;
+        }
+    }
+    return ht_writeback_batch(st, t, count, e);
+}
+
+static void ht_mark_clean(HtTable *t, HtRow *s) {
+    t->writes += s->dirty;
+    s->dirty = false;
+}
+
 static bool ht_flush(RtState *st, HtTable *t, HtError e) {
-    if (!ht_stage_drain(st, t, e)) return false;
-    /* Dim <= HT_MAX_DIM; the fixed scratch is never used by async DMA. */
-    uint32_t row[HT_MAX_DIM + 1];
-    for (uint32_t i = 0; i < t->cap; ++i)
-        if (!ht_writeback(st, t, &t->slots[i], row, e)) return false;
-    if (!t->readonly && ((t->weights.file && msync(t->weights.ptr, t->weights.bytes, MS_SYNC) != 0) ||
-                         (t->accum.file && msync(t->accum.ptr, t->accum.bytes, MS_SYNC) != 0)))
-        return ht_fail(e, "ERR_IO", "cannot sync hybrid backing file");
+    if (!ht_stage_drain(st, t, e) || !ht_flush_rows(st, t, e)) return false;
+    if (!t->readonly) {
+        bool w = !t->weights.file || msync(t->weights.ptr, t->weights.bytes, MS_SYNC) == 0;
+        bool a = !t->accum.file || msync(t->accum.ptr, t->accum.bytes, MS_SYNC) == 0;
+        if (!w || !a) return ht_fail(e, "ERR_IO", !w ? "cannot sync hybrid weights" : "cannot sync hybrid accumulator");
+    }
+    for (uint32_t i = 0; i < t->cap; ++i) ht_mark_clean(t, &t->slots[i]);
     return true;
 }
 
@@ -267,11 +345,21 @@ static void ht_shutdown(RtState *st) {
     for (int i = 0; i < HT_MAX_TABLES; ++i) {
         HtTable *t = &hs->tables[i];
         if (!t->id) continue;
-        if (!st->poisoned) (void)ht_flush(st, t, e);
+        if (!st->poisoned && (!st->is_cuda || st->cu.loaded)) (void)ht_flush(st, t, e);
         pending |= t->pending;
         ht_release(st, t);
     }
-    if (hs->module && !st->poisoned && !pending) (void)st->cu.cuModuleUnload(hs->module);
+    /* Every table transfer was drained via its ready event above. Index
+     * transfers wait before returning to the dispatcher, or poison it. */
+    if (st->is_cuda && st->cu.loaded && !st->poisoned && !pending) {
+        RtCudaStreamsState *ss = st->streams_state;
+        if (hs->indices && ss) (void)ss->cuMemFreeHost(hs->indices);
+        if (hs->producer) (void)st->cu.cuEventDestroy_v2(hs->producer);
+        if (hs->indices_ready) (void)st->cu.cuEventDestroy_v2(hs->indices_ready);
+        if (hs->index_stream) (void)st->cu.cuStreamDestroy_v2(hs->index_stream);
+        if (hs->transfer) (void)st->cu.cuStreamDestroy_v2(hs->transfer);
+        if (hs->module) (void)st->cu.cuModuleUnload(hs->module);
+    }
     free(hs);
     st->hybrid_tbe_state = NULL;
 }
@@ -294,11 +382,59 @@ static bool ht_batch_init(HtBatch *b, HtTable *t, HtError e) {
     return true;
 }
 
-static bool ht_read_slot(RtState *st, const RtSlot *s, void *dst, HtError e) {
-    if (!s->nbytes) return true;
-    if (!st->is_cuda) { memcpy(dst, s->host_ptr, s->nbytes); return true; }
-    CUresult r = st->cu.cuMemcpyDtoH_v2(dst, s->dev_ptr, s->nbytes);
-    return r == CUDA_SUCCESS || ht_cuda_error(e, "hybrid index download", r);
+/* IDs are device tensors and can be produced by any earlier RPC. A run of
+ * dense GEMMs is known not to write i32/i64 slots. Every other potentially
+ * mutating RPC invalidates this shortcut, including binary SHM uploads. */
+static void ht_dense_invalidate(RtState *st) {
+    HtState *hs = st->hybrid_tbe_state;
+    if (hs) hs->dense_stream = NULL;
+}
+
+static bool ht_indices_grow(RtCudaStreamsState *ss, HtState *hs, size_t bytes, HtError e) {
+    if (bytes <= hs->index_bytes) return true;
+    size_t cap = 4096;
+    while (cap < bytes) cap *= 2;
+    void *host = NULL;
+    CUresult r = ss->cuMemHostAlloc(&host, cap, 0);
+    if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid pinned indices allocation", r);
+    /* Prior index DMA has completed in ht_read_indices; if it could not
+     * complete the poisoned session cannot reach this allocation. */
+    if (hs->indices) (void)ss->cuMemFreeHost(hs->indices);
+    hs->indices = host;
+    hs->index_bytes = cap;
+    return true;
+}
+
+/* Keep both pieces aligned for mixed i32/i64 CSR tensors. */
+static size_t ht_offset_start(const RtSlot *ix) {
+    return (ix->nbytes + 7u) & ~(size_t)7u;
+}
+
+/* Fence just the producer prefix, not independent dense work after it.
+ * The caller must join other streams' producers onto the active stream, as
+ * for other tensor verbs. With a nonblocking user stream, the caller must
+ * also ensure legacy-stream uploads have completed before using the IDs.
+ * A stream-setting RPC invalidates the prefix. Host dedup needs index bytes
+ * now, so wait only for the index DMA event. */
+static bool ht_read_indices(RtState *st, const RtSlot *ix, const RtSlot *os, HtError e) {
+    HtState *hs = st->hybrid_tbe_state;
+    RtCudaStreamsState *ss = st->streams_state;
+    size_t offset_start = ht_offset_start(ix);
+    if (!ht_indices_grow(ss, hs, offset_start + (os ? os->nbytes : 0), e)) return false;
+    CUresult r = CUDA_SUCCESS;
+    if (hs->dense_stream != st->cu.stream) r = st->cu.cuEventRecord(hs->producer, st->cu.stream);
+    /* Do not wait for cache fills here: consumers use their own device wait
+     * on the cache event, even when another stream produced the fill. */
+    if (r == CUDA_SUCCESS) r = ss->cuStreamWaitEvent(hs->index_stream, hs->producer, 0);
+    if (r == CUDA_SUCCESS && ix->nbytes)
+        r = st->cu.cuMemcpyDtoHAsync_v2(hs->indices, ix->dev_ptr, ix->nbytes, hs->index_stream);
+    if (r == CUDA_SUCCESS && os)
+        r = st->cu.cuMemcpyDtoHAsync_v2((uint8_t *)hs->indices + offset_start, os->dev_ptr, os->nbytes, hs->index_stream);
+    if (r == CUDA_SUCCESS) r = st->cu.cuEventRecord(hs->indices_ready, hs->index_stream);
+    if (r == CUDA_SUCCESS && ht_wait_event(st, hs->indices_ready, "hybrid index DMA did not complete", e)) return true;
+    /* The source handles are still borrowed by DMA when a wait times out. */
+    st->poisoned = true;
+    return r == CUDA_SUCCESS ? false : ht_cuda_error(e, "hybrid index download", r);
 }
 
 static int64_t ht_index(const void *src, RtDtype dt, uint32_t i) {
@@ -350,52 +486,61 @@ static bool ht_prepare(RtState *st, HtTable *t, HtBatch *b, uint64_t ids, uint64
     b->n = (uint32_t)ix->numel;
     b->bags = os ? (uint32_t)os->numel - 1 : 0;
     if (!ht_batch_init(b, t, e)) return false;
+    const void *indices = ix->host_ptr, *offsets = os ? os->host_ptr : NULL;
     if (st->is_cuda) {
+        HtState *hs = st->hybrid_tbe_state;
         RtCudaStreamsState *ss = st->streams_state;
-        if (ss && st->cu.stream == ss->comm_stream)
+        if (st->cu.stream == ss->comm_stream)
             return ht_fail(e, "ERR_INVALID_ARG", "hybrid batch requires an independent compute stream");
-        if (rt_cuda_sync(st) != CUDA_SUCCESS)
-            return ht_fail(e, "ERR_CUDA", "cannot synchronize hybrid indices producer stream");
+        if (b->n || os) {
+            if (!ht_read_indices(st, ix, os, e)) return false;
+            indices = hs->indices;
+            offsets = (const uint8_t *)hs->indices + ht_offset_start(ix);
+        }
     }
-    size_t bytes = os && os->nbytes > ix->nbytes ? os->nbytes : ix->nbytes;
-    void *raw = malloc(bytes ? bytes : 1);
-    if (!raw) return ht_fail(e, "ERR_OOM", "cannot allocate hybrid index download buffer");
-    bool ok = (!os || (ht_read_slot(st, os, raw, e) && ht_csr(b, os, raw, e))) &&
-              ht_read_slot(st, ix, raw, e) && ht_dedup(t, b, ix, raw, e);
-    free(raw);
-    return ok;
+    return (!os || ht_csr(b, os, offsets, e)) && ht_dedup(t, b, ix, indices, e);
 }
 
-/* Pin existing hits, then reserve victims from the tail in one pass. Until
- * the whole fill has been gathered, even a failed mmap read leaves every
- * old key live with its original weight. */
-static bool ht_gather(RtState *st, HtTable *t, HtBatch *b, HtError e) {
-    uint8_t *dst = t->stage;
+/* Pin existing hits, then reserve victims from the tail without changing the
+ * live mapping. Return the number of dirty victims in the staging list. */
+static uint32_t ht_reserve_victims(HtTable *t, HtBatch *b) {
     HtRow *victim = t->tail;
-    uint32_t scratch[HT_MAX_DIM + 1];
-    bool ok = true;
+    uint32_t count = 0, *slots = t->stage;
     for (uint32_t i = 0; i < b->used; ++i)
         if (!b->unique[i].miss) b->unique[i].slot->pinned = true;
-    for (uint32_t i = 0; i < b->used && ok; ++i) {
+    for (uint32_t i = 0; i < b->used; ++i) {
         HtUnique *u = &b->unique[i];
         if (!u->miss) continue;
         while (victim->pinned) victim = victim->prev;
         u->slot = victim;
+        if (victim->dirty) slots[count++] = (uint32_t)(victim - t->slots);
         victim = victim->prev;
-        uint32_t ix = (uint32_t)(u->slot - t->slots);
-        memcpy(dst, &ix, 4);
-        memset(dst + 4 + t->weight_bytes, 0, t->stride - t->weight_bytes - 4);
-        ok = ht_writeback(st, t, u->slot, scratch, e) &&
-             ht_copy_backing(dst + 4, (uint8_t *)t->weights.ptr + u->key * t->weight_bytes,
-                             &t->weights, t->weight_bytes, e);
-        if (ok && !t->readonly)
-            ok = ht_copy_backing(dst + t->stride, (float *)t->accum.ptr + u->key, &t->accum, 4, e);
-        else if (ok) memset(dst + t->stride, 0, 4);
-        dst += 4 + t->stride;
     }
     for (uint32_t i = 0; i < b->used; ++i)
         if (!b->unique[i].miss) b->unique[i].slot->pinned = false;
-    return ok;
+    return count;
+}
+
+/* Finish every guarded copy before publishing replacements. */
+static bool ht_gather(RtState *st, HtTable *t, HtBatch *b, HtError e) {
+    uint32_t count = ht_reserve_victims(t, b);
+    if (!ht_writeback_batch(st, t, count, e)) return false;
+    uint8_t *dst = t->stage;
+    for (uint32_t i = 0; i < b->used; ++i) {
+        HtUnique *u = &b->unique[i];
+        if (!u->miss) continue;
+        uint32_t ix = (uint32_t)(u->slot - t->slots);
+        if (!st->is_cuda && u->slot->dirty &&
+            !ht_writeback(t, u->slot, (uint8_t *)t->cpu_cache + (size_t)ix * t->stride, e)) return false;
+        memcpy(dst, &ix, 4);
+        memset(dst + 4 + t->weight_bytes, 0, t->stride - t->weight_bytes);
+        if (!ht_copy_backing(dst + 4, (uint8_t *)t->weights.ptr + u->key * t->weight_bytes,
+                             &t->weights, t->weight_bytes, e) ||
+            (!t->readonly && !ht_copy_backing(dst + t->stride, (float *)t->accum.ptr + u->key,
+                                             &t->accum, 4, e))) return false;
+        dst += 4 + t->stride;
+    }
+    return true;
 }
 
 /* Each staging record is [slot:u32, weights, padding, accumulator:f32].
@@ -411,6 +556,16 @@ static const char ht_ptx[] =
     " copy: setp.ge.u32 p,i,s; @p ret; cvt.u64.u32 a,i;\n"
     " add.u64 b,d,a; ld.global.u32 j,[b+4]; add.u64 b,c,a; st.global.u32 [b],j;\n"
     " add.u32 i,i,512; bra copy; }\n"
+    /* One CTA per victim. Adjacent lanes read/write adjacent row words. */
+    ".visible .entry ht_gather(.param .u64 cache, .param .u64 slots, .param .u64 rows, .param .u32 stride) {\n"
+    " .reg .pred p; .reg .u32 s,i,j,w,step; .reg .u64 c,d,a,b;\n"
+    " ld.param.u64 c,[cache]; ld.param.u64 b,[slots]; ld.param.u64 d,[rows]; ld.param.u32 s,[stride];\n"
+    " mov.u32 j,%ctaid.x; mul.wide.u32 a,j,4; add.u64 a,a,b; ld.global.u32 w,[a];\n"
+    " mul.wide.u32 a,w,s; add.u64 c,c,a; mul.wide.u32 a,j,s; add.u64 d,d,a;\n"
+    " mov.u32 i,%tid.x; shl.b32 i,i,2; mov.u32 step,%ntid.x; shl.b32 step,step,2;\n"
+    " gather: setp.ge.u32 p,i,s; @p ret; cvt.u64.u32 a,i;\n"
+    " add.u64 b,c,a; ld.global.u32 w,[b]; add.u64 b,d,a; st.global.u32 [b],w;\n"
+    " add.u32 i,i,step; bra gather; }\n"
     /* One thread per output feature, traversing CSR in input order. */
     ".visible .entry ht_fwd(.param .u64 cache,.param .u64 offs,.param .u64 idx,.param .u64 out,\n"
     " .param .u32 stride,.param .u32 dim,.param .u32 half,.param .u32 mean) {\n"
@@ -433,33 +588,49 @@ static const char ht_ptx[] =
     " @p cvt.rn.f32.u32 scale,l; @p div.rn.f32 scale,0f3f800000,scale; @p mul.rn.f32 acc,acc,scale;\n"
     " mul.wide.u32 b,g,d; cvt.u64.u32 f,x; add.u64 b,b,f; shl.b64 b,b,2;\n"
     " add.u64 z,z,b; st.global.f32 [z],acc; ret; }\n"
-    /* One thread per distinct row. Its occurrence list is in CSR order.
-     * Two passes trade recomputation for scratch proportional only to nnz. */
+    /* A CTA owns a row. Stage the CSR-ordered per-feature sums in shared
+     * memory instead of walking the links twice. Warp 0 squares in parallel
+     * and shuffles in lane order for the original left-to-right FP32 fold.
+     * Launch full warps, with every lane reaching both block barriers. The
+     * shuffle operand 31 clamps the index to the last lane of a full warp. */
+    ".extern .shared .align 4 .b8 sums[];\n"
     ".visible .entry ht_bwd(.param .u64 cache,.param .u64 offs,.param .u64 unique,.param .u64 links,\n"
     " .param .u64 grad,.param .u32 stride,.param .u32 dim,.param .u32 half,.param .u32 mean,\n"
-    " .param .u32 count,.param .f32 lr,.param .f32 eps) {\n"
-    " .reg .pred p,h,m; .reg .u32 n,s,d,i,k,j,x,row,head,pass; .reg .b16 w;\n"
+    " .param .f32 lr,.param .f32 eps) {\n"
+    " .shared .f32 scalar_denom; .shared .f32 scalar_step;\n"
+    " .reg .pred p,h,m,leader; .reg .u32 s,d,i,k,j,x,row,head,tid,nt,tile,n,sh; .reg .b16 w;\n"
     " .reg .u64 c,o,u,l,g,a,b,addr; .reg .f32 lr0,eps0,ss,gg,v,scale,denom,step;\n"
-    " mov.u32 i,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 i,i,128,j; ld.param.u32 n,[count];\n"
-    " setp.ge.u32 p,i,n; @p ret;\n"
+    " mov.u32 i,%ctaid.x; mov.u32 tid,%tid.x; mov.u32 nt,%ntid.x; mov.u32 sh,sums;\n"
     " ld.param.u64 c,[cache]; ld.param.u64 o,[offs]; ld.param.u64 u,[unique];\n"
     " ld.param.u64 l,[links]; ld.param.u64 g,[grad];\n"
     " ld.param.u32 s,[stride]; ld.param.u32 d,[dim]; ld.param.u32 k,[half]; ld.param.u32 j,[mean];\n"
     " ld.param.f32 lr0,[lr]; ld.param.f32 eps0,[eps]; setp.ne.u32 h,k,0; setp.ne.u32 m,j,0;\n"
     " mul.wide.u32 a,i,8; add.u64 a,a,u; ld.global.u32 row,[a]; ld.global.u32 head,[a+4];\n"
-    " mul.wide.u32 a,row,s; add.u64 c,c,a; mov.f32 ss,0f00000000; mov.u32 pass,0;\n"
-    " cols: mov.u32 x,0;\n"
-    " col: mov.u32 i,head; mov.f32 gg,0f00000000;\n"
-    " occ: setp.eq.u32 p,i,0xffffffff; @p bra reduced;\n"
+    " mul.wide.u32 a,row,s; add.u64 c,c,a; mov.u32 x,tid;\n"
+    " col: setp.ge.u32 p,x,d; @p bra join; mov.u32 i,head; mov.f32 gg,0f00000000;\n"
+    " occ: setp.eq.u32 p,i,0xffffffff; @p bra save;\n"
     " mul.wide.u32 a,i,8; add.u64 a,a,l; ld.global.u32 row,[a]; ld.global.u32 i,[a+4];\n"
     " mul.wide.u32 a,row,d; cvt.u64.u32 b,x; add.u64 a,a,b; shl.b64 a,a,2; add.u64 a,a,g;\n"
     " ld.global.f32 v,[a]; @!m bra addgrad;\n"
     " mul.wide.u32 a,row,4; add.u64 a,a,o; ld.global.u32 j,[a]; ld.global.u32 k,[a+4];\n"
     " sub.u32 k,k,j; cvt.rn.f32.u32 scale,k; div.rn.f32 scale,0f3f800000,scale; mul.rn.f32 v,v,scale;\n"
     " addgrad: add.rn.f32 gg,gg,v; bra occ;\n"
-    " reduced: setp.ne.u32 p,pass,0; @p bra update;\n"
-    " mul.rn.f32 v,gg,gg; add.rn.f32 ss,ss,v; bra next;\n"
-    " update: setp.eq.f32 p,gg,0f00000000; @p bra next;\n"
+    " save: mad.lo.u32 j,x,4,sh; st.shared.f32 [j],gg; add.u32 x,x,nt; bra col;\n"
+    " join: bar.sync 0; setp.ge.u32 p,tid,32; @p bra broadcast;\n"
+    " setp.eq.u32 leader,tid,0; mov.f32 ss,0f00000000; mov.u32 tile,0;\n"
+    " tiles: add.u32 x,tile,tid; mad.lo.u32 j,x,4,sh; setp.lt.u32 p,x,d;\n"
+    " mov.f32 gg,0f00000000; @p ld.shared.f32 gg,[j]; mul.rn.f32 gg,gg,gg;\n"
+    " sub.u32 n,d,tile; min.u32 n,n,32; mov.u32 k,0;\n"
+    " fold: shfl.sync.idx.b32 v,gg,k,31,0xffffffff; @leader add.rn.f32 ss,ss,v;\n"
+    " add.u32 k,k,1; setp.lt.u32 p,k,n; @p bra fold;\n"
+    " add.u32 tile,tile,32; setp.lt.u32 p,tile,d; @p bra tiles; @!leader bra broadcast;\n"
+    " sub.u32 k,s,4; cvt.u64.u32 a,k; add.u64 addr,c,a; ld.global.f32 v,[addr];\n"
+    " cvt.rn.f32.u32 scale,d; div.rn.f32 scale,0f3f800000,scale; mul.rn.f32 ss,ss,scale;\n"
+    " add.rn.f32 v,v,ss; st.global.f32 [addr],v; sqrt.rn.f32 denom,v; add.rn.f32 denom,denom,eps0;\n"
+    " div.rn.f32 step,lr0,denom; st.shared.f32 [scalar_denom],denom; st.shared.f32 [scalar_step],step;\n"
+    " broadcast: bar.sync 1; ld.shared.f32 denom,[scalar_denom]; ld.shared.f32 step,[scalar_step]; mov.u32 x,tid;\n"
+    " update: setp.ge.u32 p,x,d; @p ret; mad.lo.u32 j,x,4,sh; ld.shared.f32 gg,[j];\n"
+    " setp.eq.f32 p,gg,0f00000000; @p bra next;\n"
     " mul.wide.u32 a,x,4; @h mul.wide.u32 a,x,2; add.u64 addr,c,a;\n"
     " @!h ld.global.f32 v,[addr]; @h ld.global.b16 w,[addr];\n"
     " @h cvt.u32.u16 k,w; @h shl.b32 k,k,16; @h mov.b32 v,k;\n"
@@ -469,12 +640,7 @@ static const char ht_ptx[] =
     " slowstep: div.rn.f32 gg,gg,denom; mul.rn.f32 gg,gg,lr0;\n"
     " subtract: sub.rn.f32 v,v,gg; @!h st.global.f32 [addr],v;\n"
     " @h cvt.rn.bf16.f32 w,v; @h st.global.b16 [addr],w;\n"
-    " next: add.u32 x,x,1; setp.lt.u32 p,x,d; @p bra col;\n"
-    " setp.ne.u32 p,pass,0; @p ret;\n"
-    " sub.u32 k,s,4; cvt.u64.u32 a,k; add.u64 addr,c,a; ld.global.f32 v,[addr];\n"
-    " cvt.rn.f32.u32 scale,d; div.rn.f32 scale,0f3f800000,scale; mul.rn.f32 ss,ss,scale;\n"
-    " add.rn.f32 v,v,ss; st.global.f32 [addr],v; sqrt.rn.f32 denom,v; add.rn.f32 denom,denom,eps0;\n"
-    " div.rn.f32 step,lr0,denom; mov.u32 pass,1; bra cols; }\n";
+    " next: add.u32 x,x,nt; bra update; }\n";
 
 static bool ht_cuda_init(RtState *st, HtState *hs, HtError e) {
     RtCudaStreamsState *ss = rt_streams_ensure(st, e.code, e.msg, e.size);
@@ -482,13 +648,19 @@ static bool ht_cuda_init(RtState *st, HtState *hs, HtError e) {
     if (!hs->event_query && st->cu.dl_handle)
         rt_streams_load_opt_sym(st->cu.dl_handle, "cuEventQuery", &hs->event_query);
     if (st->cu.is_mock || !hs->event_query || !ss->cuMemHostAlloc || !ss->cuMemFreeHost || !ss->cuStreamWaitEvent ||
-        !st->cu.cuMemcpyHtoDAsync_v2 || !st->cu.cuEventCreate || !st->cu.cuEventRecord ||
-        !st->cu.cuEventDestroy_v2)
+        !st->cu.cuMemcpyHtoDAsync_v2 || !st->cu.cuMemcpyDtoHAsync_v2 ||
+        !st->cu.cuEventCreate || !st->cu.cuEventRecord || !st->cu.cuEventDestroy_v2)
         return ht_fail(e, "ERR_UNSUPPORTED", "hybrid cache requires sm_80 CUDA with pinned DMA and events");
-    if (!rt_streams_ensure_comm(st, ss, e.code, e.msg, e.size)) return false;
     if (hs->module) return true;
-    CUresult r = st->cu.cuModuleLoadDataEx(&hs->module, ht_ptx, 0, NULL, NULL);
+    CUresult r = CUDA_SUCCESS;
+    if (!hs->transfer) r = st->cu.cuStreamCreate(&hs->transfer, RT_CU_STREAM_NON_BLOCKING);
+    if (r == CUDA_SUCCESS && !hs->index_stream) r = st->cu.cuStreamCreate(&hs->index_stream, RT_CU_STREAM_NON_BLOCKING);
+    if (r == CUDA_SUCCESS && !hs->producer) r = st->cu.cuEventCreate(&hs->producer, 2u);
+    if (r == CUDA_SUCCESS && !hs->indices_ready) r = st->cu.cuEventCreate(&hs->indices_ready, 2u);
+    if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid transfer stream or events", r);
+    r = st->cu.cuModuleLoadDataEx(&hs->module, ht_ptx, 0, NULL, NULL);
     if (r == CUDA_SUCCESS) r = st->cu.cuModuleGetFunction(&hs->scatter, hs->module, "ht_scatter");
+    if (r == CUDA_SUCCESS) r = st->cu.cuModuleGetFunction(&hs->gather, hs->module, "ht_gather");
     if (r == CUDA_SUCCESS) r = st->cu.cuModuleGetFunction(&hs->fwd, hs->module, "ht_fwd");
     if (r == CUDA_SUCCESS) r = st->cu.cuModuleGetFunction(&hs->bwd, hs->module, "ht_bwd");
     if (r == CUDA_SUCCESS) return true;
@@ -498,20 +670,20 @@ static bool ht_cuda_init(RtState *st, HtState *hs, HtError e) {
 }
 
 static bool ht_fill_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, HtError e) {
-    RtCudaStreamsState *ss = st->streams_state;
+    /* Index DMA has already waited on the producer prefix. Cache compute
+     * retires synchronously; only prior transfers can still own the slots. */
     CUresult r = st->cu.cuMemcpyHtoDAsync_v2(t->gpu_stage, t->stage,
-                                            (size_t)b->misses * (4 + t->stride), ss->comm_stream);
+                                            (size_t)b->misses * (4 + t->stride), hs->transfer);
     if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid DMA", r);
     t->pending = true;
     void *params[] = {&t->gpu_cache, &t->gpu_stage, &t->stride};
-    r = st->cu.cuLaunchKernel(hs->scatter, b->misses, 1, 1, 128, 1, 1, 0, ss->comm_stream, params, NULL);
+    r = st->cu.cuLaunchKernel(hs->scatter, b->misses, 1, 1, 128, 1, 1, 0, hs->transfer, params, NULL);
     if (r == CUDA_SUCCESS) {
         st->cuda_launches++;
-        r = st->cu.cuEventRecord(t->ready, ss->comm_stream);
+        r = st->cu.cuEventRecord(t->ready, hs->transfer);
     }
     if (r == CUDA_SUCCESS) return true;
     /* Scatter may already have mutated existing slots, making rollback unsafe. */
-    if (rt_streams_wait_comm(st, true)) t->pending = false;
     st->poisoned = true;
     return ht_cuda_error(e, "hybrid scatter or event", r);
 }
@@ -538,6 +710,7 @@ static bool ht_resolve(RtState *st, HtState *hs, HtTable *t, HtBatch *b, HtError
         HtUnique *u = &b->unique[i];
         if (u->miss) {
             t->evictions += u->slot->key != UINT64_MAX;
+            ht_mark_clean(t, u->slot);
             ht_replace(t, u->slot, u->key);
         }
         ht_touch(t, u->slot);
@@ -657,9 +830,10 @@ static bool ht_compute_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtS
         uint32_t half = t->bf16;
         if (backward) {
             void *params[] = {&t->gpu_cache, &p, &data, &links, &io->dev_ptr, &t->stride,
-                              &t->dim, &half, &mean, &b->used, &lr, &eps};
-            r = st->cu.cuLaunchKernel(hs->bwd, (b->used + 127) / 128, 1, 1, 128, 1, 1,
-                                       0, st->cu.stream, params, NULL);
+                              &t->dim, &half, &mean, &lr, &eps};
+            uint32_t threads = t->dim >= 128 ? 128 : (t->dim + 31) & ~31u;
+            r = st->cu.cuLaunchKernel(hs->bwd, b->used, 1, 1, threads, 1, 1,
+                                       t->dim * 4, st->cu.stream, params, NULL);
         } else {
             void *params[] = {&t->gpu_cache, &p, &data, &io->dev_ptr, &t->stride, &t->dim, &half, &mean};
             r = st->cu.cuLaunchKernel(hs->fwd, b->bags, (t->dim + 127) / 128, 1, 128, 1, 1,
@@ -771,6 +945,7 @@ static void ht_stats(RtState *st, const HtTable *t, char *out, size_t n) {
     double total = (double)t->hits + (double)t->misses;
     size_t cache = (size_t)t->cap * t->stride;
     size_t hbm = st->is_cuda ? cache + t->stage_bytes : 0;
+    /* The session-wide pinned index scratch is shared, not per-table. */
     /* host_bytes includes virtual backing mappings, not resident-set bytes. */
     size_t host = t->weights.bytes + t->accum.bytes + t->stage_bytes + (st->is_cuda ? 0 : cache) +
                   t->cap * sizeof(*t->slots) + t->buckets * sizeof(*t->hash);
@@ -839,6 +1014,15 @@ static bool ht_dense(RtState *st, char **a, int n, HtError e) {
     RtSlot *in = rt_lookup_handle(st, ah), *w = rt_lookup_handle(st, bh), *out = rt_lookup_handle(st, oh);
     if (!in || !w || !out || in->is_kv_pool || w->is_kv_pool || out->is_kv_pool)
         return ht_fail(e, "ERR_INVALID_ARG", "dense helper requires live tensor handles");
+    HtState *hs = st->hybrid_tbe_state;
+    if (hs && hs->producer && hs->dense_stream != st->cu.stream) {
+        /* GEMM only writes float slots, which do not alias integer slots.
+         * The serial dispatcher invalidates the fence on any other producer
+         * RPC. Neither BATCH nor graph capture can contain a hybrid verb. */
+        CUresult r = st->cu.cuEventRecord(hs->producer, st->cu.stream);
+        if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid dense prefix", r);
+        hs->dense_stream = st->cu.stream;
+    }
     for (int i = 0; i < repeats; ++i) {
         if (!rt_cublas_gemm(st, in, w, out, m, cols, k, false, false, e.msg, e.size)) {
             strcpy(e.code, "ERR_CUBLAS");
