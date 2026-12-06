@@ -192216,7 +192216,7 @@ zE U2 ^ !zE0 #AA
             ((and (pairp args) (null (cdr args)))
              (let* ((name (xa-bi-name hn))
                     (isnot (equal name "not"))
-                    (tgt (if (and truth (symbolp (car args))) (xa-typ-scalar-pred-target name) nil)))
+                    (tgt (if (symbolp (car args)) (xa-typ-scalar-pred-fact name truth) nil)))
                (cond
                  ((not (or isnot tgt)) (xa-typ-f64-test-vars rem env funs mset acc))
                  ((and (not (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs)))
@@ -192267,7 +192267,7 @@ zE U2 ^ !zE0 #AA
     (cons t env)
     (let* ((vn (car (car vars)))
            (tgt (cdr (car vars)))
-           (nt (xa-typ-pred-refine-one (xa-sb-get-val vn env) tgt)))
+           (nt (xa-typ-pred-refine-fact (xa-sb-get-val vn env) tgt)))
       (if (eq nt 'dead)
         nil
         (xa-typ-f64-refine (cdr vars) (xa-avl-put vn nt env))))))
@@ -197855,7 +197855,7 @@ zE U2 ^ !zE0 #AA
                        (let* ((cur (xa-gtyp-deref (cdr hit) (car dyn)))
                               (is-std-pvecp (and (equal rhn "pvecp") (null (xa-avl-get "pvecp" (car env)))
                                                  (or (null (vec-ref state 13)) (null (xa-sb-get-val " ?user_std:pvecp" (vec-ref state 3))))))
-                              (bi-res (if (or (xa-gtyp-unshadowed-bi-p rhn env state) is-std-pvecp) (xa-gtyp-narrow-pred-type bn cur truth) nil)))
+                              (bi-res (if (or (xa-gtyp-unshadowed-bi-p rhn env state) is-std-pvecp) (xa-gtyp-narrow-pred-num bn cur truth) nil)))
                          (if (not (null bi-res))
                            (xa-gtyp-narrow-env-loop rem (xa-gtyp-env-put vnm (cdr bi-res) env) state dyn)
                            (let ((rlen (len rhn)))
@@ -207858,6 +207858,37 @@ zE U2 ^ !zE0 #AA
     ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp (cdr hdr)))
      (xa-tr-impl-meta f (string-downcase (str (car hdr))) (xa-tr-tyname (nth 1 hdr)) nil))
     (t nil)))
+
+;; Pass A fact a 1-argument numeric predicate yields about its argument along one branch: the proved scalar when it
+;; holds (`numberp` proves `int` for a `num` local only), else `"!f64"` / `"!int"` for a failed `f64p` / `integerp`
+;; or `numberp`, which split a `num` local exactly as they split `(or int f64)`; nil for every other builtin.
+(def xa-typ-scalar-pred-fact (name truth)
+  (cond
+    (truth (if (equal name "numberp") "#int" (xa-typ-scalar-pred-target name)))
+    ((equal name "f64p") "!f64")
+    ((or (equal name "integerp") (equal name "numberp")) "!int")
+    (t nil)))
+
+;; Refined Pass A descriptor of a local under one predicate fact. The `num` facts of `xa-typ-scalar-pred-fact` only
+;; ever narrow a `num` / `(? num)` local and leave any other type unchanged (never dead); the rest are proved scalars.
+(def xa-typ-pred-refine-fact (tp tgt)
+  (cond
+    ((equal tgt "!f64") (cond ((equal tp "num") "int") ((equal tp "opt:num") "opt:int") (t tp)))
+    ((equal tgt "!int") (cond ((equal tp "num") "f64") ((equal tp "opt:num") "opt:f64") (t tp)))
+    ((equal tgt "#int") (if (or (equal tp "num") (equal tp "opt:num")) "int" tp))
+    (t (xa-typ-pred-refine-one tp tgt))))
+
+;; Generic-pass predicate narrowing that partitions a `num` (or `(? num)`) local like the union `(or int f64)` it
+;; denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
+;; exact `int`, as `integerp` already does; every other type keeps `xa-gtyp-narrow-pred-type`.
+(def xa-gtyp-narrow-pred-num (bn cur truth)
+  (let* ((isopt (and (pairp cur) (equal (car cur) "?")))
+         (inner (if isopt (nth 1 cur) cur)))
+    (cond
+      ((or (not (equal inner "num")) (null (xa-gtyp-narrow-pred-bn-p bn))) (xa-gtyp-narrow-pred-type bn cur truth))
+      ((null truth) (xa-gtyp-narrow-or-pred bn (list "int" "f64") isopt nil))
+      ((equal bn "numberp") (cons t "int"))
+      (t (xa-gtyp-narrow-pred-type bn cur truth)))))
 
 ;;; xa_comp_o2_rewrite.aln -- -O2 SRA / generated-ctor inline / per-binding rewriter driver + $f64 dual-entry ABI + multi-value producer analyses (split from xa_comp_o2.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100 0x0p+0il-recursive, en_lisp_bijection certified)
