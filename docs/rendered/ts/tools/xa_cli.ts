@@ -150,6 +150,7 @@ export function xacCompilerModules(): XacStrlist {
     "xa_be_a64_term.aln",
     "xa_be_a64_api_a.aln",
     "xa_be_a64_api_b.aln",
+    "xa_be_a64_peep.aln",
     "xa_be_a64_prog_a.aln",
     "xa_be_a64_prog_b.aln",
     "xa_be_a64_selftest_a.aln",

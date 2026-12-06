@@ -1596,6 +1596,7 @@ xa_be_a64_selftest_encoder_bit_pattern_spot() ->
         false -> error("a64 mixed GPR/FP parcopy selftest failed")
     end,
     _Cmp0TstCheck = xa_be_a64_cmp0_tst_selftest(),
+    _P9PeepCheck = xa_be_a64_p9_peep_selftest(),
     _RotateCheck = xa_be_a64_rotate_selftest(),
     _MmioCheck = xa_be_a64_mmio_selftest(),
     _R11PeepFail = xa_be_a64_r11_peep_edge_selftest(),

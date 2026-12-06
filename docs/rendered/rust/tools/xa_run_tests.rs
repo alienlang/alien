@@ -1655,6 +1655,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_be_a64_term.aln",
         "src/xa_be_a64_api_a.aln",
         "src/xa_be_a64_api_b.aln",
+        "src/xa_be_a64_peep.aln",
         "src/xa_be_a64_prog_a.aln",
         "src/xa_be_a64_prog_b.aln",
         "src/xa_be_a64_selftest_a.aln",

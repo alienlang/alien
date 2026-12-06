@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2745,14 +2745,19 @@ func xaBeA64FnHasVolP(blks any, i any, n any) any {
 // spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
 // allocator does neither.
 func xaBeA64RaRemat(airFn0 any, fastRaP any, checkP any, target any, fnLblMap any) any {
+	return xaBeA64RaRematNhr(airFn0, fastRaP, checkP, target, fnLblMap, nil)
+}
+
+// `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
+func xaBeA64RaRematNhr(airFn0 any, fastRaP any, checkP any, target any, fnLblMap any, nhrM any) any {
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
-	mir0 := xaBeA64BuildMirWithScan(airFn, target, fnLblMap)
+	mir0 := xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()
 	fn1 := func() any { if alTruthy(fastRaP) { return nil }; return xaAirRaRematFn(airFn, nth(0, mir0), ra0, target) }()
 	if (fn1 == nil) {
 		return []any{airFn, mir0, ra0}
 	} else {
-		mir1 := xaBeA64BuildMirWithScan(fn1, target, fnLblMap)
+		mir1 := xaBeA64BuildMirWithScanNhr(fn1, target, fnLblMap, nhrM)
 		ra1 := xaAirRaAllocateOpts(nth(0, mir1), target, checkP)
 		if alTruthy(xaAirRaRematBetterP(ra0, ra1)) {
 			return []any{fn1, mir1, ra1}
@@ -2795,7 +2800,30 @@ func xaBeA64RematSelftest() any {
 // Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 // RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
 func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
-	rm := xaBeA64RaRemat(airLFn0, fastRaP, checkP, target, fnLblMap)
+	return xaBeA64CompileFnWithTgtSvNhr(
+		airLFn0,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target,
+		svM,
+		nil,
+	)
+}
+
+// `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map; see
+// `xa-be-a64-nhr-resolve`) plus the post-RA peepholes of `src/xa_be_a64_peep.aln`.
+func xaBeA64CompileFnWithTgtSvNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any) any {
+	rm := xaBeA64RaRematNhr(
+		airLFn0,
+		fastRaP,
+		checkP,
+		target,
+		fnLblMap,
+		xaBeA64NhrResolve(nhr, airLFn0, cmod, fastRaP),
+	)
 	airLFn := nth(0, rm)
 	mirRes := nth(1, rm)
 	mfn := nth(0, mirRes)
@@ -2879,7 +2907,7 @@ func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 				return -1000000000
 			}
 		}()
-		irPeep := xaBeA64PeepholeCoreSv(alHead(em), safeSlotMin, hasSw, callUseM, svM)
+		irPeep := xaBeA64PeepholeCoreSv(xaBeA64PeepPre(alHead(em)), safeSlotMin, hasSw, callUseM, svM)
 		irTco := xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM)
 		irRcs := xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM)
 		irDss := xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp)
@@ -2889,7 +2917,7 @@ func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		irScm := xaBeA64PeepSinkColdMov(alHead(swRes))
 		irThr := xaBeA64PeepThreadJmpsLate(irScm)
 		hasVol := xaBeA64FnHasVolP(blks, 0, nblks)
-		irPair := xaBeA64PeepPairLdstEx(irThr, nil, hasVol)
+		irPair := xaBeA64PeepPairLdstEx(xaBeA64PeepPost(irThr), nil, hasVol)
 		irList := xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
 		newCmod := alTail(swRes)
 		nGcSlots := xaBeA64FrNTot(fr)
@@ -3169,10 +3197,36 @@ func xaBeA64CompileModPar(funcs any, fnLblMap any, dataMap any, cmod0 any, fastR
 
 // Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk using optional module `sv-m`.
 func xaBeA64CompileFnsPackedLoopSv(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, sst any, svM any) any {
+	return xaBeA64CompileFnsPackedLoopNhr(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target,
+		sst,
+		svM,
+		nil,
+	)
+}
+
+// `xa-be-a64-compile-fns-packed-loop-sv` threading no-heap-regs facts `nhr` (see `xa-be-a64-nhr-resolve`).
+func xaBeA64CompileFnsPackedLoopNhr(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, sst any, svM any, nhr any) any {
 	if (funcs == nil) {
 		return xaAirOk([]any{xaBeA64StreamFinishChunk(sst), cmod})
 	} else {
-		res := xaBeA64CompileFnWithTgtSv(alHead(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM)
+		res := xaBeA64CompileFnWithTgtSvNhr(
+			alHead(funcs),
+			fnLblMap,
+			dataMap,
+			cmod,
+			fastRaP,
+			checkP,
+			target,
+			svM,
+			nhr,
+		)
 		if alTruthy(xaAirErrP(res)) {
 			return res
 		} else {
@@ -3180,7 +3234,7 @@ func xaBeA64CompileFnsPackedLoopSv(funcs any, fnLblMap any, dataMap any, cmod an
 			fnIr := nth(0, payload)
 			cmod1 := nth(1, payload)
 			sst1 := xaBeA64StreamAddFnIr(fnIr, 0, sst)
-			return xaBeA64CompileFnsPackedLoopSv(
+			return xaBeA64CompileFnsPackedLoopNhr(
 				alTail(funcs),
 				fnLblMap,
 				dataMap,
@@ -3190,6 +3244,7 @@ func xaBeA64CompileFnsPackedLoopSv(funcs any, fnLblMap any, dataMap any, cmod an
 				target,
 				sst1,
 				svM,
+				nhr,
 			)
 		}
 	}
@@ -3210,8 +3265,9 @@ func xaBeA64ParCompilePackedChunk(task any) any {
 	fastRaP := nth(5, task)
 	checkP := nth(6, task)
 	svM := func() any { if (xaListLen(task) > 7) { return nth(7, task) }; return nil }()
+	nhr := func() any { if (xaListLen(task) > 8) { return nth(8, task) }; return nil }()
 	m0 := xaBeA64CmodChunkInit(cmod, baseId)
-	return xaBeA64CompileFnsPackedLoopSv(
+	return xaBeA64CompileFnsPackedLoopNhr(
 		chunkFuncs,
 		fnLblMap,
 		dataMap,
@@ -3221,6 +3277,7 @@ func xaBeA64ParCompilePackedChunk(task any) any {
 		xaAirRaTargetA64(),
 		xaBeA64StreamNew(0, nil),
 		svM,
+		nhr,
 	)
 }
 
@@ -3268,10 +3325,15 @@ func xaBeA64ParMergePackedRes(resVec any, idx any, nchunks any, cmod any, newId 
 
 // Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 func xaBeA64CompileModPackedPar(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any) any {
+	return xaBeA64CompileModPackedParNhr(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, nil)
+}
+
+// `xa-be-a64-compile-mod-packed-par` with no-heap-regs facts `nhr` (nil for runtime modules, a module map for user code).
+func xaBeA64CompileModPackedParNhr(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, nhr any) any {
 	nfuncs := xaListLen(funcs)
 	svM := xaBeA64ComputeSvLbls(funcs, fnLblMap)
 	if (nfuncs < 32) {
-		r := xaBeA64CompileFnsPackedLoopSv(
+		r := xaBeA64CompileFnsPackedLoopNhr(
 			funcs,
 			fnLblMap,
 			dataMap,
@@ -3281,6 +3343,7 @@ func xaBeA64CompileModPackedPar(funcs any, fnLblMap any, dataMap any, cmod any, 
 			xaAirRaTargetA64(),
 			xaBeA64StreamNew(0, nil),
 			svM,
+			nhr,
 		)
 		if alTruthy(xaAirErrP(r)) {
 			return r
@@ -3293,21 +3356,26 @@ func xaBeA64CompileModPackedPar(funcs any, fnLblMap any, dataMap any, cmod any, 
 		r := alMod(nfuncs, nworkers)
 		id0 := xaCmodXcmid(cmod)
 		idStep := 10000000
-		tasks := xaBeA64ParSplitTasksSv(
-			funcs,
+		tasks := xaBeA64ParTasksAddNhr(
+			xaBeA64ParSplitTasksSv(
+				funcs,
+				0,
+				nworkers,
+				q,
+				r,
+				id0,
+				idStep,
+				cmod,
+				fnLblMap,
+				dataMap,
+				fastRaP,
+				checkP,
+				svM,
+				nil,
+			),
 			0,
 			nworkers,
-			q,
-			r,
-			id0,
-			idStep,
-			cmod,
-			fnLblMap,
-			dataMap,
-			fastRaP,
-			checkP,
-			svM,
-			nil,
+			nhr,
 		)
 		resVec := pmapVec(xaBeA64ParCompilePackedChunk, tasks)
 		newId := (id0 + ((nworkers + 1) * idStep))
@@ -3918,7 +3986,17 @@ func xaBeA64ParFusedChunkLoop(hfuncs any, dataKinds any, funs any, topFn any, pr
 			},
 		)
 		rr := func() any { if alTruthy(jit1) { return alCons(rtSeen, rtAcc) }; return xaBeA64DedupRefsLoop(fnRefs, rtSeen, rtAcc) }()
-		res := xaBeA64CompileFnWithTgtSv(afn4, fnLblMap, dataMap, mod, nil, nil, target, svM)
+		res := xaBeA64CompileFnWithTgtSvNhr(
+			afn4,
+			fnLblMap,
+			dataMap,
+			mod,
+			nil,
+			nil,
+			target,
+			svM,
+			alSym("local"),
+		)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {

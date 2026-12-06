@@ -4364,7 +4364,8 @@ export function xaBeA64EmitRawElfNfs(nfs: unknown): unknown {
  * Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
  * (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
  * (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
- * `movz`/`movk` operands are already internal). Raises on a parse or compile error.
+ * `movz`/`movk` operands are already internal) and the module data records (f64 constant pools). Raises on a parse or
+ * compile error.
  */
 export function xaBeA64EmitAirRawElf(forms: unknown): unknown {
   const fastP = al_equal(head(forms), [sym("fast-ra")]);
@@ -4378,7 +4379,13 @@ export function xaBeA64EmitAirRawElf(forms: unknown): unknown {
   if (al_truthy(xaAirErrP(cr))) {
     throw new Error(("xa-be-a64-emit-air-raw-elf: " + al_str(tail(cr))));
   } else {
-    return xaBeA64EmitRawElfNfs(xaAppendFast(xaBeA64NormRawForms(tail(fs), null), xaBeA64NeonCatIrs(nth(0n, tail(cr)), null)));
+    return xaBeA64EmitRawElfNfs(xaAppendFast(
+      xaBeA64NormRawForms(tail(fs), null),
+      xaAppendFast(
+        xaBeA64NeonCatIrs(nth(0n, tail(cr)), null),
+        xaBeA64X86dataToA64Loop(reverse(xaCmodXcmdata(nth(1n, tail(cr)))), null)
+      )
+    ));
   }
 }
 
