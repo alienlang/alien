@@ -433,13 +433,37 @@
                   (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
                         "-cp" classes "com.alien.mobile.AndroidUiV1Test" uiv1))
                 1))
-         (f15 (android-wave3-gates dir jni-common java classes dev-dir rel-dir f1 f2 f4)))
+         (f15 (android-wave3-gates dir jni-common javac java classes dev-dir rel-dir f1 f2 f4)))
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
 
-;; Run Wave 3 Android -Xcheck:jni DEV/RELEASE tests and audit compile-time exclusion of the mutable AOT registry.
-(def- android-wave3-gates ((dir str) (jni-common (list str)) (java str) (classes str)
-                           (dev-dir str) (rel-dir str) (f1 i64) (f2 i64) (f4 i64)) -> i64 (!io !exec !fs-ro)
+;; Compile and run AndroidWave3ImageLoader multi-threaded MED-1/MED-2 regression suite in an isolated scratch dir.
+(def- android-wave3-loader-gate ((dir str) (javac str) (java str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((lclasses (cat dir "/loader-classes"))
+         (_ (sh/mkdir-p lclasses))
+         (lc (run "AndroidWave3ImageLoader compile (-Xlint:all -Werror)"
+               (list javac "-Xlint:all" "-Werror" "-d" lclasses
+                     "tests/mobile/wave3_loader_test/android/content/Context.java"
+                     "tests/mobile/wave3_loader_test/android/content/res/Resources.java"
+                     "tests/mobile/wave3_loader_test/android/graphics/Bitmap.java"
+                     "tests/mobile/wave3_loader_test/android/graphics/BitmapFactory.java"
+                     "tests/mobile/wave3_loader_test/android/os/Handler.java"
+                     "tests/mobile/wave3_loader_test/android/os/Looper.java"
+                     "ext/mobile/android/src/main/java/com/alien/mobile/AlienImageLruCache.java"
+                     "ext/mobile/android/src/main/java/com/alien/mobile/AlienImageUriValidator.java"
+                     "ext/mobile/android/src/main/java/com/alien/mobile/AlienInsetsTracker.java"
+                     "ext/mobile/android/src/main/java/com/alien/mobile/AmProtocol.java"
+                     "ext/mobile/android/sdk/java/com/alien/mobile/sdk/AndroidWave3ImageLoader.java"
+                     "tests/mobile/wave3_loader_test/com/alien/mobile/sdk/AndroidWave3ImageLoaderTest.java"))))
+    (if (= lc 0)
+      (run "AndroidWave3ImageLoaderTest (MED-1/MED-2 uncancel & FIFO drain)"
+        (list java "-cp" lclasses "com.alien.mobile.sdk.AndroidWave3ImageLoaderTest"))
+      1)))
+
+;; Run Wave 3 Android -Xcheck:jni DEV/RELEASE tests and audit compile-time exclusion of mutable AOT & bytecode paths.
+(def- android-wave3-gates ((dir str) (jni-common (list str)) (javac str) (java str) (classes str)
+                           (dev-dir str) (rel-dir str) (f1 i64) (f2 i64) (f4 i64)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((w3-so (cat dir "/libalien_mobile_jni_w3shell.so"))
+         (aot-so (cat dir "/libalien_mobile_jni_aotonly.so"))
          (g1 (if (and (= f1 0) (= f4 0))
                (run "AndroidWave3Test DEV -Xcheck:jni"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
@@ -455,12 +479,20 @@
                  (append (list "-fvisibility=hidden" "-DALIEN_MOBILE_WAVE3_SHELL" "-DALIEN_MOBILE_RELEASE")
                    (append (core-srcs) (list "-pthread" "-o" w3-so))))))
          (g4 (if (= g3 0)
-               (audit-no-wave3-mutable-registry "Android Wave 3 shell unstripped symbol audit" w3-so)
-               1)))
-    (+ g1 (+ g2 (+ g3 g4)))))
+               (audit-no-wave3-mutable-registry "Android Wave 3 shell unstripped symbol audit" w3-so nil)
+               1))
+         (g5 (run "Android AOT-only JNI compile (-fvisibility=hidden)"
+               (append jni-common
+                 (append (list "-fvisibility=hidden" "-DALIEN_MOBILE_AOT_ONLY")
+                   (append (core-srcs) (list "-pthread" "-o" aot-so))))))
+         (g6 (if (= g5 0)
+               (audit-no-wave3-mutable-registry "Android AOT-only unstripped symbol audit" aot-so t)
+               1))
+         (g7 (android-wave3-loader-gate dir javac java)))
+    (+ g1 (+ g2 (+ g3 (+ g4 (+ g5 (+ g6 g7))))))))
 
-;; Verify unstripped .symtab of a Wave 3 shell JNI DSO excludes mutable AOT registry and hot-reload symbols.
-(def- audit-no-wave3-mutable-registry ((label str) (path str)) -> i64 (!io !exec !fs-ro)
+;; Verify unstripped .symtab of a Wave 3 shell / AOT-only JNI DSO excludes forbidden registry/reload/bytecode symbols.
+(def- audit-no-wave3-mutable-registry ((label str) (path str) (forbid-bc bool)) -> i64 (!io !exec !fs-ro)
   (if (null (sh/sys-which "nm"))
     (progn (print (cat "[SKIP] " label ": nm not found")) 0)
     (let* ((r (sh/exec-cmd (list "nm" "--defined-only" path) ""))
@@ -470,7 +502,9 @@
                     (s/contains out "g_aot_entries")
                     (s/contains out "lookup_aot_vtable")
                     (s/contains out "nativeHotReload")
-                    (s/contains out "am_app_hot_reload"))))
+                    (and forbid-bc (or (s/contains out "nativeLoadBytecode")
+                                       (s/contains out "copy_in_bytecode")))
+                    (and (not forbid-bc) (s/contains out "am_app_hot_reload")))))
       (if (and (= (at r 0) 0) (not bad))
         (progn (print (cat "[PASS] " label)) 0)
         (progn (print-err (cat "[FAIL] " label ": forbidden symbol present in " path)) 1)))))
