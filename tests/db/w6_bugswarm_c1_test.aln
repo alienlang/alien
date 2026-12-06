@@ -1,49 +1,25 @@
 ;;; tests/db/w6_bugswarm_c1_test.aln -- W6 persistent perf & bug swarm, cycle 1 adversarial regressions
 ;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/w6_bugswarm_c1_test.aln --run main
 ;;;
-;;; (1) sql_compat projected EVERY table into exp.sql for every statement: one table past 10000 rows (or the 1M cell
-;;;     budget) made every SQL statement on every other table fail ("SQL projection exceeds row or cell limit"),
-;;;     and a query on a 3-row table paid O(whole database) per call.
-;;; (2) COPY FROM STDIN silently overwrote existing rows and duplicate keys inside one payload (PostgreSQL: 23505).
-;;; (3) COPY CSV split the payload on LF before honoring quotes, so a quoted field holding a newline (which COPY TO
-;;;     STDOUT CSV itself emits) failed to load.
-;;; (4) COPY text decoded \101 and \x41 as "101" and "x41" instead of the PostgreSQL octal and hex escapes.
-;;; (5) COPY parsing allocated one 1-byte string per payload byte (perf).
-;;; (6) INSERT ... ON CONFLICT DO UPDATE affecting the same row twice in one statement applied both updates
-;;;     (PostgreSQL: 21000 "cannot affect row a second time").
-;;; (7) Execute with max_rows sent CommandComplete instead of PortalSuspended and dropped the remaining rows; a
-;;;     second Execute re-ran the statement (an UPDATE portal executed twice applied twice).
+;;; Non-SQL regressions kept after the AlienQL-only pivot (SQL execution and the PG wire server were removed):
 ;;; (8) tier25-cold-sum-i64 / tier25-cold-range-sum-i64 passed a BigInt chunk sum into a checked i64 add: an i64
 ;;;     guard trap killed the caller instead of DbErrRange (or a correct total when later chunks cancel).
 ;;; (9) A timed-out tier25-compactor-submit-snap-sync left its late CompactAck in the caller's mailbox, so every
 ;;;     later call matched the previous call's reply ("compactor ref mismatch").
 ;;; (10) acr_2pc part-await-reply slept with recv-timeout, consuming an unrelated message from the caller's mailbox.
-;;; (11) SQL division by zero, integer overflow, CHECK and NOT NULL failures reached clients as 42601 (syntax error).
-;;; (12) The PG server's shard calls used one fixed correlation ref per operation, so the late reply of a timed-out
-;;;      commit answered the connection's next commit (a conflicting commit reported success: a lost write), a late
-;;;      snapshot answered the next read, and a late begin pinned its SI lease forever.
-;;; (13) SQL CREATE TABLE accepted a name differing only in case from an existing table; the projection then failed
-;;;      every statement naming either table with "table already exists".
-;;; Review fixes (rev_w6_pb1_neon):
-;;; (14) CREATE INDEX checked the name only inside the per-statement projection, which holds only the target table's
-;;;      indexes: a second idx1 on another table was recorded and every statement joining both tables then failed.
-;;; (15) A suspended portal could be continued in an aborted ('E') transaction, and its rows buffered from
-;;;      uncommitted writes stayed readable after ROLLBACK.
+;;; (12) Shard calls with one fixed correlation ref per operation let the late reply of a timed-out commit answer
+;;;      the next commit (a conflicting commit reported success: a lost write), a late snapshot answer the next
+;;;      read, and a late begin pin its SI lease forever.
 ;;; (16) A discarded late begin reply released its lease on the shard of the current call, not the one that granted
-;;;      it; stale replies extended the wait without bound; the PG server's refs came from the clock.
+;;;      it; stale replies extended the wait without bound.
 
 (import result :as res)
 (import exp.db.types :as dbt)
 (import exp.db.store :as st)
 (import exp.db.storage :as stor)
-(import exp.db.sql_compat :as sc)
-(import exp.db.sql_adv :as adv)
 (import exp.db.tier25 :as t25)
 (import exp.db.acr_2pc :as tpc)
 (import exp.db.acr_shard :as sh)
-(import exp.db.acr_pg_srv :as pgsrv)
-(import acr_pg :as pg)
-(import acr_net :as net)
 (import exp.testkit :as tk)
 
 ;; Prints a PASS or FAIL line for name and returns ok.
@@ -88,223 +64,6 @@
   (if (fx>= i n) s
     (fill-iv (res/result-unwrap-or (st/db-snap-put s tid (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fx* i k))))) s)
              tid (fx+ i 1) n k)))
-
-;; Snapshot with a 3-row table small (id 1) and a big table (id 2) holding nbig rows.
-(def- two-table-snap ((nbig i64)) -> st/DbSnap
-  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
-         (s1 (res/result-unwrap-or (st/db-create-table s0 (iv-schema 1 "small")) s0))
-         (s2 (res/result-unwrap-or (st/db-create-table s1 (iv-schema 2 "big")) s1)))
-    (fill-iv (fill-iv s2 1 0 3 10) 2 0 nbig 1)))
-
-;; First integer of the first result row of query q on snap, or -1 on any failure.
-(def- query-int ((snap st/DbSnap) (q str)) -> i64
-  (match (sc/db-sql-query snap q nil)
-    ((res/Ok r)
-     (let ((rows (sc/sqlcompatresult-rows r)))
-       (if (null rows) -1 (match (car (car rows)) ((dbt/DbInt n) n) (_ -1)))))
-    ((res/Err _) -1)))
-
-;; Error message of query q on snap, or "ok".
-(def- query-err ((snap st/DbSnap) (q str)) -> str
-  (match (sc/db-sql-query snap q nil) ((res/Ok _) "ok") ((res/Err e) (dbt/db-err-msg e))))
-
-;; Engine over snap.
-(def- engine-of ((snap st/DbSnap)) -> st/DbEngine
-  (st/make-dbengine snap nil (st/dbsnap-tx-id snap) (map) 1 nil 0))
-
-;; Runs SQL statement q on eng, returning the next engine or the error message.
-(def- exec-sql ((eng st/DbEngine) (q str)) -> (res/Result st/DbEngine str)
-  (match (sc/db-sql-exec eng q nil)
-    ((res/Ok tup) (res/Ok (vec-ref tup 0)))
-    ((res/Err e) (res/Err (dbt/db-err-msg e)))))
-
-;; Runs q n times on snap and returns the elapsed microseconds.
-(def- time-queries ((snap st/DbSnap) (q str) (n i64)) -> i64 !io
-  (let* ((t0 (sys-time-ns))
-         (_ (time-loop snap q n 0)))
-    (fx/ (fx- (sys-time-ns) t0) 1000)))
-
-;; Executes query q n times, summing its first integer.
-(def- time-loop ((snap st/DbSnap) (q str) (n i64) (acc i64)) -> i64
-  (if (fx<= n 0) acc (time-loop snap q (fx- n 1) (fx+ acc (query-int snap q)))))
-
-;; Section 1: an oversized unrelated table no longer disables SQL on other tables, and a query only pays for the
-;; tables it names.
-(def- test-projection () -> bool !io
-  (let* ((huge (two-table-snap 10001))
-         (mid (two-table-snap 9000))
-         (e0 (engine-of huge))
-         (ins (exec-sql e0 "INSERT INTO small VALUES (7, 70)"))
-         (upd (exec-sql e0 "UPDATE small SET v = v + 1 WHERE id = 1"))
-         (us (time-queries mid "SELECT COUNT(*) FROM small" 50)))
-    (print (cat "  [PERF] 50x SELECT COUNT(*) FROM small next to a 9000-row table: " (str us) " us"))
-    (all-ok
-      (list (chk "SELECT on small succeeds next to a 10001-row table" (fx= (query-int huge "SELECT COUNT(*) FROM small") 3))
-            (chk "constant SELECT 1 succeeds next to a 10001-row table" (fx= (query-int huge "SELECT 1") 1))
-            (chk "INSERT into small succeeds next to a 10001-row table" (match ins ((res/Ok _) t) (_ nil)))
-            (chk "UPDATE on small succeeds next to a 10001-row table" (match upd ((res/Ok _) t) (_ nil)))
-            (chk "the oversized table itself still fails closed"
-                 (has-sub (query-err huge "SELECT COUNT(*) FROM big") "exceeds"))
-            (chk "joins still see both tables"
-                 (fx= (query-int mid "SELECT COUNT(*) FROM small s JOIN big b ON b.id = s.id") 3))
-            (chk "subquery names are projected"
-                 (fx= (query-int mid "SELECT (SELECT MAX(v) FROM big) + (SELECT COUNT(*) FROM small)") 9002))
-            (chk "bracket, backtick and upper-case quoted table names are projected"
-                 (and (fx= (query-int mid "SELECT COUNT(*) FROM [small]") 3) (fx= (query-int mid "SELECT COUNT(*) FROM `big`") 9000)
-                      (fx= (query-int mid "SELECT COUNT(*) FROM \"SMALL\"") 3)))
-            (chk "the hidden SQL index catalog stays hidden"
-                 (has-sub (query-err mid "SELECT * FROM __aliendb_sql_indexes") "no such table"))))))
-
-;; Section 1b: a unique index on one table keeps working and does not drag unrelated tables into each statement.
-(def- test-projection-index () -> bool !io
-  (let* ((e0 (engine-of (two-table-snap 10001)))
-         (ix (exec-sql e0 "CREATE UNIQUE INDEX small_v ON small (v)"))
-         (e1 (match ix ((res/Ok e) e) (_ e0)))
-         (dup (exec-sql e1 "INSERT INTO small VALUES (9, 10)"))
-         (ok (exec-sql e1 "INSERT INTO small VALUES (9, 99)")))
-    (all-ok
-      (list (chk "CREATE UNIQUE INDEX on small next to a 10001-row table" (match ix ((res/Ok _) t) (_ nil)))
-            (chk "the unique index rejects a duplicate" (match dup ((res/Err m) (has-sub m "UNIQUE")) (_ nil)))
-            (chk "a distinct value still inserts" (match ok ((res/Ok _) t) (_ nil)))))))
-
-;; Section 13: CREATE TABLE refuses a name equal to an existing table up to case, which would brick both for SQL.
-(def- test-create-case () -> bool !io
-  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
-         (s1 (res/result-unwrap-or (st/db-create-table s0 (iv-schema 1 "Account")) s0))
-         (e0 (engine-of s1))
-         (dup (exec-sql e0 "CREATE TABLE account (id INTEGER PRIMARY KEY, w INTEGER)"))
-         (ifne (exec-sql e0 "CREATE TABLE IF NOT EXISTS ACCOUNT (id INTEGER PRIMARY KEY)"))
-         (e1 (match dup ((res/Ok e) e) (_ e0)))
-         (ins (exec-sql e1 "INSERT INTO account VALUES (1, 2)"))
-         (e2 (match ins ((res/Ok e) e) (_ e1))))
-    (all-ok
-      (list (chk "CREATE TABLE account next to Account is refused" (match dup ((res/Err m) (has-sub m "already exists")) (_ nil)))
-            (chk "CREATE TABLE IF NOT EXISTS with another case is a no-op" (match ifne ((res/Ok _) t) (_ nil)))
-            (chk "the existing table stays usable through SQL"
-                 (and (match ins ((res/Ok _) t) (_ nil)) (fx= (query-int (st/dbengine-snap e2) "SELECT v FROM account") 2)))))))
-
-;; Section 14: index names are unique across tables (up to case) in the durable catalog.
-(def- test-index-dup () -> bool !io
-  (let* ((e0 (engine-of (st/db-empty-snap "0123456789abcdef")))
-         (e1 (res/result-unwrap-or (exec-sql e0 "CREATE TABLE t1 (id INTEGER PRIMARY KEY, x INTEGER)") e0))
-         (e2 (res/result-unwrap-or (exec-sql e1 "CREATE TABLE t2 (id INTEGER PRIMARY KEY, y INTEGER)") e1))
-         (e3 (res/result-unwrap-or (exec-sql e2 "INSERT INTO t1 VALUES (1, 10)") e2))
-         (e4 (res/result-unwrap-or (exec-sql e3 "INSERT INTO t2 VALUES (1, 20)") e3))
-         (ix (exec-sql e4 "CREATE INDEX idx1 ON t1(x)"))
-         (e5 (res/result-unwrap-or ix e4))
-         (dup (exec-sql e5 "CREATE INDEX idx1 ON t2(y)"))
-         (dup-case (exec-sql e5 "CREATE INDEX IDX1 ON t2(y)"))
-         (ifne (exec-sql e5 "CREATE INDEX IF NOT EXISTS idx1 ON t2(y)"))
-         (e6 (res/result-unwrap-or dup (res/result-unwrap-or ifne e5)))
-         (join "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id"))
-    (all-ok
-      (list (chk "CREATE INDEX idx1 ON t1(x)" (match ix ((res/Ok _) t) (_ nil)))
-            (chk "a second idx1 on another table is refused"
-                 (match dup ((res/Err m) (has-sub m "index already exists")) (_ nil)))
-            (chk "IDX1 (another case) on another table is refused"
-                 (match dup-case ((res/Err m) (has-sub m "index already exists")) (_ nil)))
-            (chk "IF NOT EXISTS with a known name is a no-op" (match ifne ((res/Ok _) t) (_ nil)))
-            (chk (cat "t1 JOIN t2 still works (" (query-err (st/dbengine-snap e6) join) ")")
-                 (fx= (query-int (st/dbengine-snap e6) join) 1))))))
-
-;; COPY spec for table name in text (csv nil) or CSV mode.
-(def- copy-spec ((table str) (csv bool)) -> adv/CopySpec
-  (adv/make-copyspec table nil t csv (if csv 44 9) nil (if csv "" "\\N")))
-
-;; Two-column (id, s) schema with a text column, table id 5.
-(def- text-schema () -> dbt/TableSchema
-  (dbt/make-tableschema 5 "notes" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "s" 'str t "")) nil 'raft))
-
-;; Text of column 1 of the first parsed COPY row, or "<err: msg>".
-(def- first-text ((r (res/Result (list dbt/DbRow) str))) -> str
-  (match r
-    ((res/Err m) (cat "<err: " m ">"))
-    ((res/Ok rows)
-     (if (null rows) "<none>" (match (at (dbt/dbrow-vals (car rows)) 1) ((dbt/DbText s) s) (_ "<non-text>"))))))
-
-;; Number of rows of a parsed COPY payload, or -1 on error.
-(def- row-count ((r (res/Result (list dbt/DbRow) str))) -> i64
-  (match r ((res/Ok rows) (length rows)) ((res/Err _) -1)))
-
-;; Transaction over a snapshot holding table small (3 rows).
-(def- small-txn () -> st/DbTxn
-  (st/db-txn-begin (two-table-snap 0) 0 0))
-
-;; Section 2-4: COPY rejects duplicate keys, keeps quoted CSV newlines, and decodes text octal and hex escapes.
-(def- test-copy-semantics () -> bool !io
-  (let* ((tx (small-txn))
-         (over (adv/copy-stage-rows tx "small" (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 5))))))
-         (twice (adv/copy-stage-rows tx "small" (list (dbt/make-dbrow 8 (vec (dbt/DbInt 8) (dbt/DbInt 1)))
-                                                      (dbt/make-dbrow 8 (vec (dbt/DbInt 8) (dbt/DbInt 2))))))
-         (fresh (adv/copy-stage-rows tx "small" (list (dbt/make-dbrow 8 (vec (dbt/DbInt 8) (dbt/DbInt 1))))))
-         (nl (cat "a" (bytes-byte 10) "b"))
-         (csv-spec (copy-spec "notes" t))
-         (out (adv/copy-format-rows (list (list (dbt/DbInt 1) (dbt/DbText nl))) csv-spec (list "id" "s")))
-         (back (adv/copy-parse-data out (text-schema) csv-spec))
-         (crlf (adv/copy-parse-data (cat "1,\"x" (bytes-byte 13) (bytes-byte 10) "y\"" (bytes-byte 13) (bytes-byte 10)
-                                         "2,z" (bytes-byte 13) (bytes-byte 10))
-                                    (text-schema) csv-spec))
-         (esc (adv/copy-parse-data "1\t\\101\\x42\\7\\0101\n" (text-schema) (copy-spec "notes" nil))))
-    (all-ok
-      (list (chk "COPY onto an existing key fails with a unique violation"
-                 (match over ((res/Err e) (has-sub (dbt/db-err-msg e) "UNIQUE")) (_ nil)))
-            (chk "COPY with a duplicate key inside one payload fails"
-                 (match twice ((res/Err e) (has-sub (dbt/db-err-msg e) "UNIQUE")) (_ nil)))
-            (chk "COPY of a new key still stages" (match fresh ((res/Ok pr) (fx= (cdr pr) 1)) (_ nil)))
-            (chk "COPY CSV round-trips a quoted newline" (equal (first-text back) nl))
-            (chk "COPY CSV keeps CRLF inside quotes and strips CRLF line ends"
-                 (and (fx= (row-count crlf) 2) (equal (first-text crlf) (cat "x" (bytes-byte 13) (bytes-byte 10) "y"))))
-            (chk (cat "COPY text decodes octal and hex escapes (" (first-text esc) ")")
-                 (equal (first-text esc) (cat "AB" (bytes-byte 7) (bytes-byte 8) "1")))))))
-
-;; Builds n COPY text lines "i<TAB>value-i" with one backslash escape every 8th row.
-(def- copy-lines ((i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (bytes-concat (reverse acc))
-    (copy-lines (fx+ i 1) n
-                (cons (cat (str i) "\t" "value-" (str i) (if (fx= (fxand i 7) 0) "\\tx" "") "-padding-text\n") acc))))
-
-;; Builds n quoted COPY CSV lines.
-(def- csv-lines ((i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (bytes-concat (reverse acc))
-    (csv-lines (fx+ i 1) n (cons (cat (str i) ",\"value " (str i) " \"\"quoted\"\", padded text\"\n") acc))))
-
-;; Section 5: COPY parse throughput (text and CSV, 20000 rows each), printed for the before/after table.
-(def- test-copy-perf () -> bool !io
-  (let* ((txt (copy-lines 0 20000 nil))
-         (csv (csv-lines 0 20000 nil))
-         (t0 (sys-time-ns))
-         (r1 (adv/copy-parse-data txt (text-schema) (copy-spec "notes" nil)))
-         (t1 (sys-time-ns))
-         (r2 (adv/copy-parse-data csv (text-schema) (copy-spec "notes" t)))
-         (t2 (sys-time-ns)))
-    (print (cat "  [PERF] COPY parse 20000 text rows: " (str (fx/ (fx- t1 t0) 1000)) " us, 20000 CSV rows: "
-                (str (fx/ (fx- t2 t1) 1000)) " us"))
-    (all-ok (list (chk "COPY text perf payload parses every row" (fx= (row-count r1) 20000))
-                  (chk "COPY CSV perf payload parses every row" (fx= (row-count r2) 20000))
-                  (chk "COPY CSV doubled quotes decode" (equal (first-text r2) "value 0 \"quoted\", padded text"))))))
-
-;; Integer column 1 of row pk in table tid of eng, or -1.
-(def- eng-v ((eng st/DbEngine) (tid i64) (pk i64)) -> i64
-  (match (st/db-snap-get (st/dbengine-snap eng) tid pk)
-    ((res/Ok r) (match (at (dbt/dbrow-vals r) 1) ((dbt/DbInt n) n) (_ -1)))
-    ((res/Err _) -1)))
-
-;; Section 6: ON CONFLICT DO UPDATE refuses to affect one row twice in a statement; DO NOTHING still skips repeats.
-(def- test-upsert-twice () -> bool !io
-  (let* ((e0 (engine-of (two-table-snap 0)))
-         (twice (exec-sql e0 "INSERT INTO small VALUES (1, 100), (1, 200) ON CONFLICT (id) DO UPDATE SET v = small.v + excluded.v"))
-         (new-twice (exec-sql e0 "INSERT INTO small VALUES (5, 1), (5, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v"))
-         (nothing (exec-sql e0 "INSERT INTO small VALUES (6, 1), (6, 2) ON CONFLICT (id) DO NOTHING"))
-         (once (exec-sql e0 "INSERT INTO small VALUES (1, 100), (2, 5) ON CONFLICT (id) DO UPDATE SET v = small.v + excluded.v")))
-    (all-ok
-      (list (chk "DO UPDATE hitting an existing row twice fails"
-                 (match twice ((res/Err m) (has-sub m "second time")) (_ nil)))
-            (chk "DO UPDATE hitting a row it inserted in the same statement fails"
-                 (match new-twice ((res/Err m) (has-sub m "second time")) (_ nil)))
-            (chk "DO NOTHING keeps the first row of a repeated key"
-                 (match nothing ((res/Ok e) (fx= (eng-v e 1 6) 1)) (_ nil)))
-            (chk "distinct conflicting rows still update once each"
-                 (match once ((res/Ok e) (and (fx= (eng-v e 1 1) 110) (fx= (eng-v e 1 2) 25))) (_ nil)))))))
 
 ;; Snapshot with one i64 table (id 3) holding rows pk -> value-of(pk) for pk in [0, n).
 (def- big-val-snap ((n i64) (half-neg bool)) -> st/DbSnap
@@ -379,152 +138,10 @@
     (all-ok (list (chk "unreachable participant yields no reply" (null r))
                   (chk "the caller's queued message survives the retry sleeps" kept)))))
 
-;; Big-endian 16-bit encoding.
-(def- be16 ((v i64)) -> str
-  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
-
-;; Big-endian 32-bit encoding.
-(def- be32 ((v i64)) -> str
-  (cat (be16 (fxand (fxshr v 16) 65535)) (be16 (fxand v 65535))))
-
-;; One tagged PostgreSQL frontend frame.
-(def- frame ((tag i64) (body str)) -> str
-  (cat (bytes-byte tag) (be32 (fx+ 4 (len body))) body))
-
-;; Reads TCP chunks until the buffer ends with a ReadyForQuery frame or reads fail.
-(def- read-ready ((fd i64) (buf str) (steps i64)) -> str !io
-  (if (or (fx>= steps 64) (and (fx>= (len buf) 6) (fx= (at buf (fx- (len buf) 6)) 90)))
-    buf
-    (let ((chunk (net/acr-tcp-read-opt fd 65536 3000)))
-      (if (or (null chunk) (fx= (len chunk) 0)) buf (read-ready fd (cat buf chunk) (fx+ steps 1))))))
-
-;; Opens a raw socket and completes the cleartext password startup, returning the fd or nil.
-(def- raw-connect ((port i64)) -> (? i64) !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
-    (if (null fd) nil
-      (match (pg/pg-encode-startup "u" "db" nil)
-        ((res/Err _) (let ((_ (net/acr-tcp-close fd))) nil))
-        ((res/Ok startup)
-         (let* ((_w (net/acr-tcp-write-opt fd startup 3000))
-                (_a (net/acr-tcp-read-opt fd 4096 3000)))
-           (match (pg/pg-encode-password "pw")
-             ((res/Err _) (let ((_ (net/acr-tcp-close fd))) nil))
-             ((res/Ok pw)
-              (let* ((_p (net/acr-tcp-write-opt fd pw 3000))
-                     (ready (read-ready fd "" 0)))
-                (if (fx= (len ready) 0) (let ((_ (net/acr-tcp-close fd))) nil) fd))))))))))
-
-;; Writes frames to fd and returns the response up to ReadyForQuery ("" without a connection).
-(def- roundtrip ((fd (? i64)) (frames str)) -> str !io
-  (if (null fd) "" (let ((_w (net/acr-tcp-write-opt fd frames 3000))) (read-ready fd "" 0))))
-
-;; Closes fd when connected.
-(def- close-fd ((fd (? i64))) -> bool !io
-  (if (null fd) nil (net/acr-tcp-close fd)))
-
-;; Backend message type letters of response s, in order (DataRow fields appended as "D<value>").
-(def- msg-trace ((s str) (pos i64) (acc (list str))) -> str
-  (if (fx> (fx+ pos 5) (len s)) (string-join (reverse acc) " ")
-    (let* ((tag (at s pos))
-           (n (fxor (fxshl (at s (fx+ pos 1)) 24)
-                    (fxor (fxshl (at s (fx+ pos 2)) 16) (fxor (fxshl (at s (fx+ pos 3)) 8) (at s (fx+ pos 4))))))
-           (item (if (and (fx= tag 68) (fx>= n 10))
-                   (cat "D" (sub s (fx+ pos 11) (fx+ pos (fx+ 1 n))))
-                   (bytes-byte tag))))
-      (if (fx< n 4) (string-join (reverse acc) " ") (msg-trace s (fx+ pos (fx+ n 1)) (cons item acc))))))
-
-;; True when response s carries SQLSTATE code.
-(def- has-state-p ((s str) (code str)) -> bool
-  (fx>= (string-find s (cat "C" code (bytes-byte 0)) 0) 0))
-
-;; Simple Query frame for sql.
-(def- q-frame ((sql str)) -> str
-  (frame 81 (cat sql (bytes-byte 0))))
-
-;; Parse (unnamed, no parameters) and Bind into portal pname.
-(def- parse-bind ((sql str) (pname str)) -> str
-  (let ((z (bytes-byte 0)))
-    (cat (frame 80 (cat z sql z (be16 0)))
-         (frame 66 (cat pname z z (be16 0) (be16 0) (be16 0))))))
-
-;; Execute frame for portal pname with max-rows lim.
-(def- exec-frame ((pname str) (lim i64)) -> str
-  (frame 69 (cat pname (bytes-byte 0) (be32 lim))))
-
 ;; Integer column n of row pk in table 1 on shard, or -1.
 (def- shard-n ((shard sh/DbShard) (pk i64)) -> i64 !actors
   (let ((row (sh/db-shard-get shard 1 pk 2000)))
     (if (null row) -1 (match (at (dbt/dbrow-vals row) 1) ((dbt/DbInt v) v) (_ -1)))))
-
-;; Section 7: Execute max_rows suspends the portal and later Executes continue it; a finished write portal is not
-;; run again.
-(def- test-portal-suspend ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
-  (let* ((fd (raw-connect port))
-         (sel (roundtrip fd (cat (parse-bind "SELECT id FROM ctr ORDER BY id" "p1") (exec-frame "p1" 2)
-                                 (exec-frame "p1" 2) (exec-frame "p1" 0) (exec-frame "p1" 0) (frame 83 ""))))
-         (n0 (shard-n shard 1))
-         (upd (roundtrip fd (cat (parse-bind "UPDATE ctr SET n = n + 1 WHERE id = 1" "p2") (exec-frame "p2" 0)
-                                 (exec-frame "p2" 0) (frame 83 ""))))
-         (n1 (shard-n shard 1))
-         (after (roundtrip fd (q-frame "SELECT 1")))
-         (_c (close-fd fd))
-         (tr (msg-trace sel 0 nil)))
-    (print (cat "    trace: " tr))
-    (all-ok
-      (list (chk "portal client connected" (not (null fd)))
-            (chk "max_rows 2 sends two rows then PortalSuspended, continuing where it stopped"
-                 (has-sub tr "1 2 D1 D2 s D3 D4 s D5 C"))
-            (chk "a finished SELECT portal returns no more rows" (has-sub tr "D5 C C Z"))
-            (chk (cat "an UPDATE portal executed twice applies once (" (str n0) " -> " (str n1) ")")
-                 (fx= n1 (fx+ n0 1)))
-            (chk "re-executing a finished write portal is an error (55000)" (has-state-p upd "55000"))
-            (chk "the connection keeps working" (has-sub (msg-trace after 0 nil) "D1 C Z"))))))
-
-;; Section 15: a suspended portal cannot be continued in an aborted transaction (25P02), and ROLLBACK drops it so
-;; rows it buffered from uncommitted writes are never sent.
-(def- test-portal-tx-end ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
-  (let* ((fd (raw-connect port))
-         (_b (roundtrip fd (q-frame "BEGIN")))
-         (s1 (roundtrip fd (cat (parse-bind "SELECT id FROM ctr ORDER BY id" "pa") (exec-frame "pa" 2) (frame 83 ""))))
-         (_e (roundtrip fd (q-frame "SELECT 5 / 0")))
-         (cont (roundtrip fd (cat (exec-frame "pa" 0) (frame 83 ""))))
-         (_r (roundtrip fd (q-frame "ROLLBACK")))
-         (_b2 (roundtrip fd (q-frame "BEGIN")))
-         (_i (roundtrip fd (q-frame "INSERT INTO ctr VALUES (77, 7), (78, 8)")))
-         (s2 (roundtrip fd (cat (parse-bind "SELECT id FROM ctr WHERE id >= 77 ORDER BY id" "pb") (exec-frame "pb" 1)
-                                (frame 83 ""))))
-         (_r2 (roundtrip fd (q-frame "ROLLBACK")))
-         (leak (roundtrip fd (cat (exec-frame "pb" 0) (frame 83 ""))))
-         (after (roundtrip fd (q-frame "SELECT COUNT(*) FROM ctr WHERE id >= 77")))
-         (_c (close-fd fd))
-         (tc (msg-trace cont 0 nil))
-         (tl (msg-trace leak 0 nil)))
-    (print (cat "    aborted continue: " tc "; after rollback: " tl))
-    (all-ok
-      (list (chk "portal tx client connected" (not (null fd)))
-            (chk "the first portal suspended after 2 rows" (has-sub (msg-trace s1 0 nil) "D1 D2 s"))
-            (chk "continuing it in an aborted transaction is 25P02 with no rows"
-                 (and (has-state-p cont "25P02") (not (has-sub tc "D3"))))
-            (chk "the second portal suspended on an uncommitted row" (has-sub (msg-trace s2 0 nil) "D77 s"))
-            (chk "after ROLLBACK the portal is gone (34000) and the uncommitted row is not sent"
-                 (and (has-state-p leak "34000") (not (has-sub tl "D78"))))
-            (chk "the rolled back rows never reached the shard" (and (fx= (shard-n shard 77) -1) (fx= (shard-n shard 78) -1)))
-            (chk "the connection keeps working" (has-sub (msg-trace after 0 nil) "D0 C Z"))))))
-
-;; Section 11: SQLSTATEs of arithmetic and constraint failures over the wire.
-(def- test-sqlstates ((port i64)) -> bool !io
-  (let* ((fd (raw-connect port))
-         (div (roundtrip fd (q-frame "SELECT 5 / 0")))
-         (ovf (roundtrip fd (q-frame "SELECT SUM(n) FROM (SELECT 1152921504606846975 AS n UNION ALL SELECT 1152921504606846975 UNION ALL SELECT 9223372036854775807)")))
-         (ck (roundtrip fd (q-frame "UPDATE ctr SET n = -5 WHERE id = 2")))
-         (nn (roundtrip fd (q-frame "INSERT INTO ctr VALUES (50, NULL)")))
-         (_c (close-fd fd)))
-    (all-ok
-      (list (chk "sqlstate client connected" (not (null fd)))
-            (chk "division by zero is 22012" (has-state-p div "22012"))
-            (chk "integer overflow is 22003" (has-state-p ovf "22003"))
-            (chk "a CHECK violation is 23514" (has-state-p ck "23514"))
-            (chk "a NOT NULL violation is 23502" (has-state-p nn "23502"))))))
 
 ;; Sends n fire-and-forget lease releases for unknown leases, so the shard's next replies arrive late.
 (def- flood-shard ((shard sh/DbShard) (n i64)) -> bool !actors
@@ -623,28 +240,19 @@
     (let ((_ (sh/db-shard-put shard 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt 0))) 2000)))
       (put-ctr-rows shard (fx+ i 1) n))))
 
-;; Starts a shard in work with a 5-row counter table and a password PG server, then runs the wire sections.
-(def- wire-tests ((work str)) -> bool (!actors !io !fs !fs-ro !try)
+;; Starts a shard in work with a 5-row counter table, then runs the correlation-ref sections.
+(def- shard-tests ((work str)) -> bool (!actors !io !fs !fs-ro !try)
   (match (sh/db-shard-start 0 (cat work "/shard") "0123456789abcdef" (stor/DurableMemory) 100000 0)
     ((res/Err e) (chk (cat "shard start: " (dbt/db-err-msg e)) nil))
     ((res/Ok shard)
      (let* ((_t (sh/db-shard-create-table shard (ctr-schema) 2000))
             (_r (put-ctr-rows shard 1 5))
-            (ok (match (pgsrv/pg-srv-start (pgsrv/make-pgsrvconfig "127.0.0.1" 0 nil "pw" 5000) shard)
-                  ((res/Err m) (chk (cat "server start: " m) nil))
-                  ((res/Ok srv)
-                   (let* ((port (pgsrv/pgserverhandle-port srv))
-                          (a (test-portal-suspend shard port))
-                          (b (test-sqlstates port))
-                          (c (test-portal-tx-end shard port))
-                          (_s (pgsrv/pg-srv-stop srv)))
-                     (and a b c)))))
             (nonce (test-shard-nonce shard))
             (origin (match (sh/db-shard-start 1 (cat work "/shard2") "fedcba9876543210" (stor/DurableMemory) 100000 0)
                       ((res/Err e) (chk (cat "shard 2 start: " (dbt/db-err-msg e)) nil))
                       ((res/Ok sb) (let* ((r (test-shard-origin shard sb)) (_s2 (sh/db-shard-stop sb))) r))))
             (_st (sh/db-shard-stop shard)))
-       (and ok nonce origin)))))
+       (and nonce origin)))))
 
 ;; Runs the disk-backed sections inside one scratch directory.
 (def- disk-tests ((work str)) -> bool (!actors !io !fs !fs-ro !try)
@@ -654,16 +262,9 @@
 
 ;; Runs every section and exits nonzero via tk/finish! on any failure.
 (def main () -> i64 (!actors !io !fs !fs-ro !exec !try)
-  (let* ((s1 (test-projection))
-         (s1b (test-projection-index))
-         (s13 (test-create-case))
-         (s14 (test-index-dup))
-         (s2 (test-copy-semantics))
-         (s5 (test-copy-perf))
-         (s6 (test-upsert-twice))
-         (s810 (in-storage-scratch "disk" disk-tests))
+  (let* ((s810 (in-storage-scratch "disk" disk-tests))
          (s10 (test-2pc-mailbox))
-         (s711 (in-storage-scratch "wire" wire-tests)))
-    (tk/finish! (and s1 s1b s13 s14 s2 s5 s6 s810 s10 s711)
-                "[PASS] W6 bug swarm cycle 1: projection, COPY, UPSERT, portal, cold sum, compactor, 2PC, SQLSTATE ALL PASSED"
+         (s1216 (in-storage-scratch "shard" shard-tests)))
+    (tk/finish! (and s810 s10 s1216)
+                "[PASS] W6 bug swarm cycle 1: cold sum, compactor, 2PC mailbox, shard correlation refs ALL PASSED"
                 "W6 bug swarm cycle 1 regressions had failures")))

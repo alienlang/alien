@@ -1,4 +1,4 @@
-;;; tests/db/vector_w6_test.aln -- AlienDB Wave 6 vector tests: BQ1 / PQ8, pgvector SQL, ACR parallel parity, new builtins
+;;; tests/db/vector_w6_test.aln -- AlienDB Wave 6 vector tests: BQ1 / PQ8, ACR parallel parity, new builtins
 ;;; Run with: build/alien --acr --lib-dir lib --file tests/db/vector_w6_test.aln --run main -O2 --strict-types
 ;;; (stock actors work too: build/alien --lib-dir lib --file tests/db/vector_w6_test.aln --run main -O2 --strict-types)
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
@@ -8,7 +8,6 @@
 (import exp.db.store :as st)
 (import exp.db.vector :as vec)
 (import exp.db.vector_quant :as vq)
-(import exp.db.vector_sql :as vs)
 (import exp.db.vector_acr :as va)
 
 ;; ---------------------------------------------------------------------------
@@ -211,118 +210,7 @@
          (chk "lut unused" (= (f64-vec-len lut) 3)))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. pgvector SQL helpers
-;; ---------------------------------------------------------------------------
-
-;; True when parsing s fails.
-(def- lit-bad ((s str)) -> bool (match (vs/vec-sql-parse-vector s) ((res/Err _e) t) ((res/Ok _v) nil)))
-
-;; Literals, formatting and the three distance operators.
-(def- test-sql-basics () -> bool
-  (let* ((v (match (vs/vec-sql-parse-vector " '[1, 2.5, -3e-2]' ") ((res/Ok x) x) ((res/Err _e) (f32-vec-make 0 0.0))))
-         (a (f32-vec-from-list (list 3.0 0.0)))
-         (b (f32-vec-from-list (list 0.0 4.0))))
-    (and (chk "literal lanes" (and (= (f32-vec-len v) 3) (f64= (f32-vec-ref v 1) 2.5)))
-         (chk "format round trip" (match (vs/vec-sql-parse-vector (vs/vec-sql-format-vector v)) ((res/Ok w) (equal (f32-vec-dot w w) (f32-vec-dot v v))) ((res/Err _e) nil)))
-         (chk "rejects malformed literals" (and (lit-bad "[]") (lit-bad "[1,,2]") (lit-bad "[1 2]") (lit-bad "1,2") (lit-bad "[1,2] x")
-                                                (lit-bad "[nan]") (lit-bad "[1e39]") (lit-bad "[1") (lit-bad "[.]")))
-         (chk "<-> euclidean" (f64= (vs/vec-sql-distance (vs/VecOpL2) a b) 5.0))
-         (chk "<=> cosine distance" (f64= (vs/vec-sql-distance (vs/VecOpCosine) a b) 1.0))
-         (chk "<#> negative inner product" (f64= (vs/vec-sql-distance (vs/VecOpIP) a a) -9.0)))))
-
-;; True when CREATE INDEX parsing fails.
-(def- ci-bad ((s str)) -> bool (match (vs/vec-sql-parse-create-index s) ((res/Err _e) t) ((res/Ok _v) nil)))
-
-;; CREATE INDEX parsing.
-(def- test-sql-create () -> bool
-  (match (vs/vec-sql-parse-create-index "CREATE INDEX items_emb ON items USING hnsw (emb vector_cosine_ops) WITH (m = 8, ef_construction = 32);")
-    ((res/Err _e) nil)
-    ((res/Ok sp)
-     (and (chk "create index fields" (and (equal (vs/vecindexspec-name sp) "items_emb") (equal (vs/vecindexspec-table sp) "items")
-                                          (equal (vs/vecindexspec-column sp) "emb") (equal (vs/vecindexspec-method sp) "hnsw")
-                                          (= (vs/vec-sql-index-param sp "m") 8) (= (vs/vec-sql-index-param sp "ef_construction") 32)
-                                          (equal (vs/vec-sql-op-symbol (vs/vecindexspec-op sp)) "<=>")))
-          (chk "if not exists, default opclass" (not (ci-bad "create index if not exists ON t USING bq1 (e) WITH (oversample = 4)")))
-          (chk "rejects bad statements" (and (ci-bad "CREATE INDEX ON t USING ivfpq (e)") (ci-bad "CREATE INDEX ON t USING hnsw (e vector_l1_ops)")
-                                             (ci-bad "CREATE INDEX ON t USING hnsw (e) WITH (q = 1)") (ci-bad "CREATE INDEX ON t USING hnsw (e) WITH (m = 0)")
-                                             (ci-bad "CREATE INDEX ON t USING hnsw (e) extra") (ci-bad "CREATE TABLE t (a int)")))))))
-
-;; Table "items" (id pk, cat, emb): emb is a text literal for even ids and packed f32 bytes for odd ids.
-(def- items-snap ((pts (vec f32-vec))) -> st/DbSnap
-  (let* ((sc (dbt/make-tableschema 1 "items" 1 "id"
-               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "cat" 'i64 nil "") (dbt/make-coldef "emb" 'str t ""))
-               nil 'none)))
-    (match (st/db-create-table (st/db-empty-snap "vec-w6") sc)
-      ((res/Err _e) (st/db-empty-snap "vec-w6"))
-      ((res/Ok s0) (put-items s0 pts 0)))))
-
-;; Insert rows i.. of pts into items.
-(def- put-items ((s st/DbSnap) (pts (vec f32-vec)) (i i64)) -> st/DbSnap
-  (if (>= i (len pts)) s
-    (let* ((v (vec-ref pts i))
-           (emb (if (= (fxand i 1) 0) (dbt/DbText (vs/vec-sql-format-vector v)) (dbt/DbBytes (bytes-from-tvec v 0 (f32-vec-len v)))))
-           (row (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fxmod i 5)) emb))))
-      (match (st/db-snap-put s 1 row)
-        ((res/Err _e) s)
-        ((res/Ok s2) (put-items s2 pts (+ i 1)))))))
-
-;; Primary keys of query results (empty on error).
-(def- res-pks ((r (res/Result (list vs/VecResult) str))) -> (list i64)
-  (match r ((res/Err _e) (list -1)) ((res/Ok xs) (pks-of xs))))
-
-;; Keys of result rows.
-(def- pks-of ((xs (list vs/VecResult))) -> (list i64)
-  (if (null xs) nil (cons (vs/vecresult-pk (car xs)) (pks-of (cdr xs)))))
-
-;; Results of sql with the bindings bs equal the exact (binding-free) results, which are non-empty.
-(def- same-as-exact ((s st/DbSnap) (bs (list vs/VecBinding)) (sql str)) -> bool
-  (let* ((exact (res-pks (vs/vec-sql-query s nil sql))))
-    (and (not (null exact)) (not (= (car exact) -1)) (equal (res-pks (vs/vec-sql-query s bs sql)) exact))))
-
-;; Binding of a CREATE INDEX over s (nil on error).
-(def- bind-index ((s st/DbSnap) (sql str)) -> (list vs/VecBinding)
-  (match (vs/vec-sql-create-index s sql) ((res/Ok b) (list b)) ((res/Err _e) nil)))
-
-;; End-to-end SELECTs over HNSW / flat / BQ1 bindings, filters, projections and errors.
-(def- test-sql-query () -> bool
-  (let* ((pts (car (rvs 300 8 51 (vec) 0 nil)))
-         (s (items-snap pts))
-         (qv (vs/vec-sql-format-vector (vec-ref pts 17)))
-         (hb (bind-index s "CREATE INDEX ON items USING hnsw (emb) WITH (m = 8, ef_construction = 64, ef_search = 64)"))
-         (fb (bind-index s "CREATE INDEX ON items USING flat (emb vector_cosine_ops)"))
-         (bb (bind-index s "CREATE INDEX ON items USING bq1 (emb vector_ip_ops) WITH (oversample = 300)"))
-         (q1 (cat "SELECT id, emb <-> '" qv "' AS d FROM items ORDER BY emb <-> '" qv "' LIMIT 5"))
-         (q2 (cat "SELECT * FROM items WHERE cat = 2 AND id >= 40 ORDER BY emb <-> '" qv "'::vector LIMIT 7;"))
-         (q3 (cat "SELECT id FROM items ORDER BY emb <=> '" qv "' LIMIT 6"))
-         (q4 (cat "SELECT id FROM items WHERE cat != 1 ORDER BY emb <#> '" qv "' LIMIT 4"))
-         (r1 (vs/vec-sql-query s hb q1)))
-    (and (chk "binding built" (and (= (length hb) 1) (= (length fb) 1) (= (length bb) 1)))
-         (chk "hnsw top-5 == exact" (same-as-exact s hb q1))
-         (chk "nearest is the query row at distance 0" (match r1 ((res/Ok xs) (and (= (vs/vecresult-pk (car xs)) 17) (f64< (vs/vecresult-dist (car xs)) 1.0e-6)
-                                                                                   (= (length (vs/vecresult-vals (car xs))) 2)))
-                                                         ((res/Err _e) nil)))
-         (chk "filtered hnsw == exact" (same-as-exact s hb q2))
-         (chk "cosine flat == exact" (same-as-exact s fb q3))
-         (chk "filtered ip bq1 == exact" (same-as-exact s bb q4))
-         (chk "operator without an index falls back to exact" (same-as-exact s hb q3))
-         (chk "wrong-dimension query is empty, not a trap"
-           (match (vs/vec-sql-query s hb "SELECT id FROM items ORDER BY emb <-> '[1, 2]' LIMIT 3") ((res/Ok xs) (null xs)) ((res/Err _e) nil)))
-         (chk "filter rows" (match (vs/vec-sql-query s hb q2) ((res/Ok xs) (all-cat xs 2)) ((res/Err _e) nil)))
-         (chk "query errors" (and (null-ok (vs/vec-sql-query s hb "SELECT id FROM nope ORDER BY emb <-> '[1]' LIMIT 1"))
-                                  (null-ok (vs/vec-sql-query s hb "SELECT id FROM items ORDER BY emb + '[1]' LIMIT 1"))
-                                  (null-ok (vs/vec-sql-query s hb (cat "SELECT zz FROM items ORDER BY emb <-> '" qv "' LIMIT 1"))))))))
-
-;; True when every result row's cat column (second value of *) equals c.
-(def- all-cat ((xs (list vs/VecResult)) (c i64)) -> bool
-  (cond ((null xs) t)
-        ((not (equal (car (cdr (vs/vecresult-vals (car xs)))) (dbt/DbInt c))) nil)
-        (t (all-cat (cdr xs) c))))
-
-;; True for an error result.
-(def- null-ok ((r (res/Result (list vs/VecResult) str))) -> bool (match r ((res/Err _e) t) ((res/Ok _x) nil)))
-
-;; ---------------------------------------------------------------------------
-;; 4. ACR multi-core parity
+;; 3. ACR multi-core parity
 ;; ---------------------------------------------------------------------------
 
 ;; Pool and one-shot parallel searches equal the single-core batch; sharded builds search in parallel == sequentially.
@@ -365,7 +253,7 @@
         (t (cons (car xs) (sub-list (cdr xs) lo hi (+ i 1))))))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Fail-closed traps of the new builtins
+;; 4. Fail-closed traps of the new builtins
 ;; ---------------------------------------------------------------------------
 
 ;; True when thunk traps.
@@ -383,7 +271,7 @@
          (chk "adc start overflow" (traps (lambda () -> f64-vec (u8-vec-adc-rows (u8-vec-make 8 0) 2 (zeros 512) 576460752303423487 2 (zeros 4))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 6. Adversarial regressions: crafted AVQ1 blobs, SQL integer literals, exact-tie shard merges
+;; 5. Adversarial regressions: crafted AVQ1 blobs, exact-tie shard merges
 ;; ---------------------------------------------------------------------------
 
 ;; The first n body bytes of blob resealed with a valid CRC32C (a truncated blob that passes the seal).
@@ -413,28 +301,6 @@
          (chk "bq1 giant dim" (rejects (vq/bq1-decode (reseal bb 20 2147483647)) "bad header"))
          (chk "pq8 wrapping n * dim" (rejects (vq/pq8-decode (reseal (reseal (reseal pb 20 big) 28 big) 36 1)) "bad header"))
          (chk "pq8 giant m and dim" (rejects (vq/pq8-decode (reseal (reseal pb 20 big) 36 big)) "bad header")))))
-
-;; True when a SELECT over s fails cleanly.
-(def- sel-bad ((s st/DbSnap) (sql str)) -> bool (null-ok (vs/vec-sql-query s nil sql)))
-
-;; Giant, real and exponent integer literals in LIMIT, WITH and WHERE are clean errors.
-(def- test-sql-ints () -> bool
-  (let* ((s (items-snap (car (rvs 20 8 51 (vec) 0 nil))))
-         (ob "SELECT id FROM items ")
-         (ord " ORDER BY emb <-> '[1,2,3,4,5,6,7,8]' LIMIT "))
-    (and (chk "LIMIT 2^70" (sel-bad s (cat ob ord "999999999999999999999")))
-         (chk "LIMIT 2^60" (sel-bad s (cat ob ord "1152921504606846976")))
-         (chk "LIMIT 2^60 - 1 out of range" (sel-bad s (cat ob ord "1152921504606846975")))
-         (chk "LIMIT 1e5" (sel-bad s (cat ob ord "1e5")))
-         (chk "LIMIT 1.5" (sel-bad s (cat ob ord "1.5")))
-         (chk "LIMIT -1" (sel-bad s (cat ob ord "-1")))
-         (chk "LIMIT 3 still works" (match (vs/vec-sql-query s nil (cat ob ord "3")) ((res/Ok xs) (= (length xs) 3)) ((res/Err _e) nil)))
-         (chk "WHERE giant int" (sel-bad s (cat ob "WHERE id = 999999999999999999999" ord "3")))
-         (chk "WHERE -2^60 + 1 is an int" (match (vs/vec-sql-query s nil (cat ob "WHERE id > -1152921504606846975" ord "3"))
-                                            ((res/Ok xs) (= (length xs) 3)) ((res/Err _e) nil)))
-         (chk "WITH giant m" (ci-bad "CREATE INDEX ON t USING hnsw (e) WITH (m = 999999999999999999999)"))
-         (chk "WITH real m" (ci-bad "CREATE INDEX ON t USING hnsw (e) WITH (m = 1.5)"))
-         (chk "WITH exponent m" (ci-bad "CREATE INDEX ON t USING hnsw (e) WITH (m = 1e2)")))))
 
 ;; True when every row of k ids is strictly ascending (all distances tie exactly).
 (def- rows-asc ((v i64-vec) (k i64) (i i64)) -> bool
@@ -468,8 +334,8 @@
 
 ;; Runs every group; prints and returns 0 when all pass, else the first failing group's index.
 (def main () -> i64 (!io !actors !try)
-  (let* ((r (first-fail (list (test-bq1) (test-bq1-codec) (test-pq8) (test-builtins) (test-sql-basics) (test-sql-create)
-                              (test-sql-query) (test-acr) (test-traps) (test-codec-adv) (test-sql-ints) (test-acr-ties))
+  (let* ((r (first-fail (list (test-bq1) (test-bq1-codec) (test-pq8) (test-builtins)
+                              (test-acr) (test-traps) (test-codec-adv) (test-acr-ties))
               1)))
     (print (if (= r 0) "All vector W6 tests PASSED\n" (cat "vector W6 test group failed: " (str r) "\n")))
     r))

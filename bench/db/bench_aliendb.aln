@@ -1,4 +1,4 @@
-;;; bench/db/bench_aliendb.aln -- AlienDB head-to-head native & SQL-compat benchmark suite
+;;; bench/db/bench_aliendb.aln -- AlienDB head-to-head native & AlienQL (AQL) pipeline benchmark suite
 ;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_aliendb.aln --run main
 ;;; Each disk phase runs in its own mktemp -d directory under /tmp, removed (rm -rf --) once the phase closes.
 ;;; Runs the exact same deterministic datasets and checksums as bench/db/bench_c_baselines.c.
@@ -8,7 +8,7 @@
 (import exp.db.store :as st)
 (import exp.db.wal :as wal)
 (import exp.db.dsl :as dsl)
-(import exp.db.sql_compat :as sc)
+(import exp.db.aql :as aq)
 (import exp.db.storage :as stor)
 
 (dsl/deftable Acct
@@ -156,21 +156,21 @@
         ((stor/DiskTxnOk ddb2 _) (bench-w4b-t2-group-loop ddb2 end n batch-sz))
         ((stor/DiskTxnErr ddb2 _) ddb2)))))
 
-;; Build a 500-row DbSnap for W6 Native vs SQL-Compat query dispatch comparison.
+;; Build a 500-row DbSnap for the W6 native column loop vs AQL pipeline dispatch comparison.
 (def- fill-w6-snap ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
   (if (fx>= i n)
     snap
     (let ((rw (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (gen-code i)) (dbt/DbInt (gen-bal i)) (dbt/DbInt (fxand i 3))))))
       (fill-w6-snap (res/result-unwrap-or (st/db-snap-put snap 1 rw) snap) (fx+ i 1) n))))
 
-;; W6 SQL-compat loop running k SQL queries via exp.sql against 500-row snapshot.
-(def- bench-w6-sql-loop ((snap st/DbSnap) (i i64) (n i64) (acc i64)) -> i64
+;; W6 AQL loop running k typed filter + checked SUM pipelines (aql-where, aql-agg) against the 500-row snapshot.
+(def- bench-w6-aql-loop ((snap st/DbSnap) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
-    (let ((v (match (sc/db-sql-query snap "SELECT SUM(balance) FROM acct WHERE balance >= ?" (list (dbt/DbInt 50000)))
-               ((res/Ok qr) (match (car (car (sc/sqlcompatresult-rows qr))) ((dbt/DbInt x) x) (_ 0)))
+    (let ((v (match (aq/aql-agg (aq/aql-where snap 1 (aq/AqlGe 2 (dbt/DbInt 50000))) 2)
+               ((res/Ok a) (match (aq/aql-agg-sum a) ((res/Ok (dbt/DbInt x)) x) (_ 0)))
                (_ 0))))
-      (bench-w6-sql-loop snap (fx+ i 1) n (fx+ acc v)))))
+      (bench-w6-aql-loop snap (fx+ i 1) n (fx+ acc v)))))
 
 ;; Create a unique mktemp -d scratch directory under /tmp for one disk phase, or "" on failure.
 (def- scratch-dir ((label str)) -> str !exec
@@ -262,7 +262,7 @@
          (t-w4b-gc (fx- (sys-time-ns) t4gc))
          (_cl2 (stor/disk-db-close ddb3t2))
          (_rm2 (sys-exec (list "rm" "-rf" "--" wroot2) ""))
-         ;; W6: Native vs SQL-Compat (50 queries over 500 rows)
+         ;; W6: Native column loop vs AQL pipeline (50 queries over 500 rows)
          (s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") (acct-schema)) (st/db-empty-snap "0123456789abcdef")))
          (s500 (fill-w6-snap s0 0 500))
          (c500 (fill-bal-col (i64-vec-make 500 0) 0 500))
@@ -270,8 +270,8 @@
          (chk6n (bench-w3-col-loop c500 0 50 0))
          (t-w6-nat (fx- (sys-time-ns) tw6n))
          (tw6s (sys-time-ns))
-         (chk6s (bench-w6-sql-loop s500 0 50 0))
-         (t-w6-sql (fx- (sys-time-ns) tw6s)))
+         (chk6s (bench-w6-aql-loop s500 0 50 0))
+         (t-w6-aql (fx- (sys-time-ns) tw6s)))
     (progn
       (print (cat "AlienDB Native (-O2)     | W1_pk500k=" (fmt-ms t-w1) " ms (chk=" (str chk1) ")"
                   " | W2_idx50k=" (fmt-ms t-w2) " ms (chk=" (str chk2) ")"
@@ -284,5 +284,5 @@
       (print (cat "AlienDB Tier2 (-O2)      | W4b_2k_t2_sync=" (fmt-ms t-w4b-t2) " ms"
                   " | W4b_2k_group50=" (fmt-ms t-w4b-gc) " ms"))
       (print (cat "W6 Dispatch (50x500r)    | AlienNative=" (fmt-ms t-w6-nat) " ms (chk=" (str chk6n) ")"
-                  " | SQL-Compat=" (fmt-ms t-w6-sql) " ms (chk=" (str chk6s) ")"))
+                  " | AQL-Pipeline=" (fmt-ms t-w6-aql) " ms (chk=" (str chk6s) ")"))
       0)))
