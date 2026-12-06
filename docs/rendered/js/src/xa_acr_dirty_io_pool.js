@@ -4640,7 +4640,7 @@ function xaAcrDioDispatchRingAndStreams() {
           [
             sym("let*"),
             [
-              [sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]],
+              [sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]],
               [
                 sym("slice_dl"),
                 sym("i64"),
@@ -4661,7 +4661,7 @@ function xaAcrDioDispatchRingAndStreams() {
             [sym("if"), [sym("!="), sym("wst"), 0n], [sym("break")]],
             [
               sym("let"),
-              [[sym("now2"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+              [[sym("now2"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
               [
                 sym("if"),
                 [sym("or"), [sym("<"), sym("now2"), 0n], [sym(">="), sym("now2"), sym("arg1")]],

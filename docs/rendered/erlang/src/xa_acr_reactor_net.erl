@@ -405,7 +405,7 @@ xa_acr_reactor_unix_read_routines() ->
                             ['>=', tmo_ms, 0],
                             [
                                 'let',
-                                [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                [[now, i64, [call, "rt_acr_now_ns"]]],
                                 [
                                     'if',
                                     ['<', now, 0],
@@ -448,7 +448,7 @@ xa_acr_reactor_unix_read_routines() ->
                                         ['>=', deadline, 0],
                                         [
                                             'let',
-                                            [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                            [[left, i64, ['-', deadline, [call, "rt_acr_now_ns"]]]],
                                             ['if', ['<=', left, 0], [progn, ['set!', failed, 1], [break]]]
                                         ]
                                     ],
@@ -472,7 +472,7 @@ xa_acr_reactor_unix_read_routines() ->
                                                     ['>=', deadline, 0],
                                                     [
                                                         'let',
-                                                        [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                                        [[left, i64, ['-', deadline, [call, "rt_acr_now_ns"]]]],
                                                         ['if', ['<=', left, 0], [progn, ['set!', failed, 1], [break]]],
                                                         ['set!', wms, [sdiv, ['+', left, 999999], 1000000]],
                                                         ['if', ['<', wms, 1], ['set!', wms, 1]]
@@ -524,7 +524,7 @@ xa_acr_reactor_unix_read_routines() ->
                                                                 progn,
                                                                 [
                                                                     'if',
-                                                                    ['and', ['>=', deadline, 0], ['<=', ['-', deadline, [call, "rt_w1s_now_ns"]], 0]],
+                                                                    ['and', ['>=', deadline, 0], ['<=', ['-', deadline, [call, "rt_acr_now_ns"]], 0]],
                                                                     [progn, ['set!', c_err, 1], [break]]
                                                                 ],
                                                                 [continue]
@@ -541,7 +541,7 @@ xa_acr_reactor_unix_read_routines() ->
                                                                     ['>=', deadline, 0],
                                                                     [
                                                                         'let',
-                                                                        [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                                                        [[left, i64, ['-', deadline, [call, "rt_acr_now_ns"]]]],
                                                                         ['if', ['<=', left, 0], [progn, ['set!', c_err, 1], [break]]],
                                                                         ['set!', wms, [sdiv, ['+', left, 999999], 1000000]],
                                                                         ['if', ['<', wms, 1], ['set!', wms, 1]]
@@ -671,7 +671,7 @@ xa_acr_reactor_unix_write_routines() ->
                             ['>=', tmo_ms, 0],
                             [
                                 'let',
-                                [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                [[now, i64, [call, "rt_acr_now_ns"]]],
                                 ['if', ['<', now, 0], [progn, ['sys-void', close, fd], [ret, [nil]]]],
                                 [
                                     'let-mv',
@@ -691,7 +691,7 @@ xa_acr_reactor_unix_write_routines() ->
                                 [
                                     'if',
                                     ['>=', deadline, 0],
-                                    ['if', ['<=', ['-', deadline, [call, "rt_w1s_now_ns"]], 0], [progn, ['set!', ok, 0], [break]]]
+                                    ['if', ['<=', ['-', deadline, [call, "rt_acr_now_ns"]], 0], [progn, ['set!', ok, 0], [break]]]
                                 ],
                                 [
                                     'let*',
@@ -711,7 +711,7 @@ xa_acr_reactor_unix_write_routines() ->
                                                 ['>=', deadline, 0],
                                                 [
                                                     'let',
-                                                    [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                                    [[left, i64, ['-', deadline, [call, "rt_acr_now_ns"]]]],
                                                     ['if', ['<=', left, 0], [progn, ['set!', ok, 0], [break]]],
                                                     ['set!', wms, [sdiv, ['+', left, 999999], 1000000]],
                                                     ['if', ['<', wms, 1], ['set!', wms, 1]]
@@ -1186,7 +1186,7 @@ xa_acr_reactor_tcp_ref_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[now, i64, [call, "rt_w1s_now_ns"]]],
+                [[now, i64, [call, "rt_acr_now_ns"]]],
                 ['if', ['<', now, 0], [ret, -1, -1]],
                 [
                     'let',
@@ -1328,7 +1328,7 @@ xa_acr_reactor_tcp_listen_routines() ->
                             ['>', tmo_ms, 0],
                             [
                                 'let',
-                                [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                [[left, i64, ['-', deadline, [call, "rt_acr_now_ns"]]]],
                                 ['if', ['<=', left, 0], [ret, 0]],
                                 ['set!', wms, [sdiv, ['+', left, 999999], 1000000]],
                                 ['if', ['<', wms, 1], ['set!', wms, 1]]
@@ -1717,7 +1717,7 @@ xa_acr_reactor_tcp_accept_routines() ->
                                     ['>', tmo_ms, 0],
                                     [
                                         'let',
-                                        [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                        [[now, i64, [call, "rt_acr_now_ns"]]],
                                         ['if', ['<', now, 0], [progn, ['sys-void', close, fd], [ret, [nil]]]],
                                         [
                                             'let',
@@ -1894,7 +1894,7 @@ xa_acr_reactor_tcp_write_routines() ->
             ['if', ['<', deadline, 0], [ret, 1]],
             [
                 'let',
-                [[now, i64, [call, "rt_w1s_now_ns"]]],
+                [[now, i64, [call, "rt_acr_now_ns"]]],
                 [ret, ['if', ['or', ['<', now, 0], ['>=', now, deadline]], 0, 1]]
             ]
         ],
@@ -1908,7 +1908,7 @@ xa_acr_reactor_tcp_write_routines() ->
             ['if', ['<=', tmo_ms, 0], [ret, -1]],
             [
                 'let',
-                [[now, i64, [call, "rt_w1s_now_ns"]]],
+                [[now, i64, [call, "rt_acr_now_ns"]]],
                 ['if', ['<', now, 0], [ret, 0]],
                 [ret, ['+', now, ['*', ['if', ['>', tmo_ms, 86400000], 86400000, tmo_ms], 1000000]]]
             ]
@@ -2758,7 +2758,7 @@ xa_acr_reactor_v6_udp_bind_routines() ->
                                     ['>', tmo_ms, 0],
                                     [
                                         'let',
-                                        [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                        [[now, i64, [call, "rt_acr_now_ns"]]],
                                         ['if', ['<', now, 0], [progn, ['sys-void', close, fd], [ret, [nil]]]],
                                         [
                                             'let',

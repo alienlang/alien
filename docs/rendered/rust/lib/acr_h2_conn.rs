@@ -1129,9 +1129,15 @@ pub mod acr_h2_conn {
     /// After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
     /// stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
     /// swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+    /// A negative deadline-ns is a fresh budget of -deadline-ns ms, so the usual prompt verdict reads no clock; the
+    /// first stray message pins it to an absolute sys-time-ns deadline.
     // !caps: (!io !actors)
     pub fn srv_worker_verdict(coord: Pid<H2SrvCoordMsg>, deadline_ns: i64) -> bool {
-        let rem = al_wrap(al_div(al_wrap((deadline_ns - sys_time_ns())), 1000000));
+        let rem = if (deadline_ns < 0) {
+            al_wrap((0 - deadline_ns))
+        } else {
+            al_wrap(al_div(al_wrap((deadline_ns - sys_time_ns())), 1000000))
+        };
         if (rem <= 0) {
             None
         } else {
@@ -1150,7 +1156,11 @@ pub mod acr_h2_conn {
                         let p = head(tail(__xar_m));
                         None
                     } else {
-                        srv_worker_verdict(coord, deadline_ns)
+                        srv_worker_verdict(coord, if (deadline_ns < 0) {
+                            al_wrap((sys_time_ns() + al_wrap((rem * 1000000))))
+                        } else {
+                            deadline_ns
+                        })
                     }
                 }
             }
