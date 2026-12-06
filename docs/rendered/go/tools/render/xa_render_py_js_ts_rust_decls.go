@@ -2464,9 +2464,9 @@ func xarRenderDocblockLines(lines any, lang any) any {
 		} else {
 			return alCat("/**\n", xarRenderDocJsdocBody(lines, nil), " */\n")
 		}
-	} else if alTruthy(xarStrEq2(lang, "rust", "cpp")) {
+	} else if (alEqual(lang, "rust") || alEqual(lang, "cpp") || alEqual(lang, "swift")) {
 		return xarRenderDocPrefixLoop(lines, "/// ", "///\n", nil)
-	} else if alEqual(lang, "go") {
+	} else if alTruthy(xarStrEq2(lang, "go", "kotlin")) {
 		return xarRenderDocPrefixLoop(lines, "// ", "//\n", nil)
 	} else if alEqual(lang, "erl") {
 		return xarRenderDocPrefixLoop(lines, "%% ", "%%\n", nil)

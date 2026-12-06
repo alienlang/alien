@@ -2262,9 +2262,9 @@ pub fn xar_render_docblock_lines(lines: Val, lang: Val) -> Val {
         } else {
             concat("/**\n", xar_render_doc_jsdoc_body(lines, None), " */\n")
         }
-    } else if al_truthy(&(xar_str_eq2(lang, "rust", "cpp"))) {
+    } else if ((lang == "rust") || (lang == "cpp") || (lang == "swift")) {
         xar_render_doc_prefix_loop(lines, "/// ", "///\n", None)
-    } else if (lang == "go") {
+    } else if al_truthy(&(xar_str_eq2(lang, "go", "kotlin"))) {
         xar_render_doc_prefix_loop(lines, "// ", "//\n", None)
     } else if (lang == "erl") {
         xar_render_doc_prefix_loop(lines, "%% ", "%%\n", None)
