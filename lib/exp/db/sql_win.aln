@@ -1393,24 +1393,27 @@
               ((res/Ok offs)
                (run-window-select snap sql frm base-end items (item-col-names items nil) outer-ord offs lims)))))))))
 
-  ;; Execute an extended SQL SELECT supporting derived tables, subqueries, and window functions.
+  ;; Execute an extended SQL SELECT supporting CTEs, derived tables, subqueries, and window functions.
   (def sql-win-query ((snap st/DbSnap) (sql str)) -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
-    (match (rewrite-derived snap sql 0)
-      ((res/Err e) (res/Err e))
-      ((res/Ok dpr)
-       (let ((s1 (car dpr))
-             (q1 (cdr dpr)))
-         (match (rewrite-subqueries s1 q1 16)
-           ((res/Err e) (res/Err e))
-           ((res/Ok q2)
-            (let* ((n (len q2))
-                   (sel (find-top-kw q2 "SELECT" 0 n 0))
-                   (frm (if (fx>= sel 0) (find-top-kw q2 "FROM" (fx+ sel 6) n 0) -1))
-                   (has-over (and (fx>= sel 0) (fx>= frm 0)
-                                  (fx>= (find-top-kw q2 "OVER" (fx+ sel 6) frm 0) 0))))
-              (if has-over
-                (exec-window-select s1 q2)
-                (sqlc/db-sql-query s1 q2 nil)))))))))
+    (let ((p0 (trim-l sql 0 (len sql))))
+      (if (and (kw-match-p sql p0 "WITH") (fx< (find-top-kw sql "OVER" 0 (len sql) 0) 0))
+        (sqlc/db-sql-query snap sql nil)
+        (match (rewrite-derived snap sql 0)
+          ((res/Err e) (res/Err e))
+          ((res/Ok dpr)
+           (let ((s1 (car dpr))
+                 (q1 (cdr dpr)))
+             (match (rewrite-subqueries s1 q1 16)
+               ((res/Err e) (res/Err e))
+               ((res/Ok q2)
+                (let* ((n (len q2))
+                       (sel (find-top-kw q2 "SELECT" 0 n 0))
+                       (frm (if (fx>= sel 0) (find-top-kw q2 "FROM" (fx+ sel 6) n 0) -1))
+                       (has-over (and (fx>= sel 0) (fx>= frm 0)
+                                      (fx>= (find-top-kw q2 "OVER" (fx+ sel 6) frm 0) 0))))
+                  (if has-over
+                    (exec-window-select s1 q2)
+                    (sqlc/db-sql-query s1 q2 nil)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Foreign Key (CASCADE / RESTRICT / SET NULL) & CHECK Constraint Engine
