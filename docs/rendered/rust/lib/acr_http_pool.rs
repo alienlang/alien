@@ -1,0 +1,2118 @@
+// [Alien pure view (rust) | 76 fns, 13 structs | 47 effectful]
+// effects: spawn=3
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+pub mod acr_http_pool {
+    // export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-stats, http-pool-close
+
+    use acr_net as net;
+
+    use acr_tls as tls;
+
+    use acr_tls_asn1 as asn1;
+
+    use acr_tls_psk as psk;
+
+    use acr_http_parse as hp;
+
+    use acr_http_client as hc;
+
+    use acr_h2 as h2;
+
+    use acr_grpc_tls as gt;
+
+    /// Heterogeneous response map value type returned by acr_http_client readers.
+    pub type RespVal = AlienVal<(i64, String, HashMap<String, String>)>;
+
+    /// Pool configuration bounds and default TLS client options.
+    pub struct HttpPoolOpts {
+        pub max_conns_per_origin: i64,
+        pub max_idle_ms: i64,
+        pub request_timeout_ms: i64,
+        pub max_concurrent_streams: i64,
+        pub tls_opts: HashMap<Symbol, String>,
+    }
+
+    pub fn make_httppoolopts(max_conns_per_origin: i64, max_idle_ms: i64, request_timeout_ms: i64, max_concurrent_streams: i64, tls_opts: HashMap<Symbol, String>) -> HttpPoolOpts {
+        HttpPoolOpts { max_conns_per_origin, max_idle_ms, request_timeout_ms, max_concurrent_streams, tls_opts }
+    }
+
+    /// Strongly-typed pooled HTTP/HTTPS/H2 response with reuse, PSK resumption, and protocol telemetry.
+    pub struct HttpPoolResp {
+        pub status: i64,
+        pub headers: HashMap<String, String>,
+        pub body: String,
+        pub reused: bool,
+        pub resumed: bool,
+        pub protocol: String,
+    }
+
+    pub fn make_httppoolresp(status: i64, headers: HashMap<String, String>, body: String, reused: bool, resumed: bool, protocol: String) -> HttpPoolResp {
+        HttpPoolResp { status, headers, body, reused, resumed, protocol }
+    }
+
+    /// Aggregate runtime statistics snapshot returned by http-pool-stats.
+    pub struct HttpPoolStats {
+        pub requests: i64,
+        pub connects: i64,
+        pub reuses: i64,
+        pub stale_retries: i64,
+        pub idle_evictions: i64,
+        pub psk_resumptions: i64,
+        pub psk_tickets_cached: i64,
+        pub h2_conns_opened: i64,
+        pub h2_streams_muxed: i64,
+        pub idle_conns: i64,
+        pub active_conns: i64,
+    }
+
+    pub fn make_httppoolstats(requests: i64, connects: i64, reuses: i64, stale_retries: i64, idle_evictions: i64, psk_resumptions: i64, psk_tickets_cached: i64, h2_conns_opened: i64, h2_streams_muxed: i64, idle_conns: i64, active_conns: i64) -> HttpPoolStats {
+        HttpPoolStats { requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, psk_tickets_cached, h2_conns_opened, h2_streams_muxed, idle_conns, active_conns }
+    }
+
+    /// Monotonic checkout token allocator messages.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TokReply {
+        TokVal(i64),
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TokCmd {
+        TokNext(Pid<TokReply>),
+        TokStop,
+    }
+
+    /// Opaque handle to an actor-supervised connection pool.
+    pub struct HttpPool {
+        pub coord: Pid<PoolCmd>,
+        pub tok_gen: Pid<TokCmd>,
+        pub opts: HttpPoolOpts,
+    }
+
+    pub fn make_httppool(coord: Pid<PoolCmd>, tok_gen: Pid<TokCmd>, opts: HttpPoolOpts) -> HttpPool {
+        HttpPool { coord, tok_gen, opts }
+    }
+
+    /// Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn.
+    pub fn http_pool_default_opts() -> HttpPoolOpts {
+        make_httppoolopts(8, 30000, 10000, 100, HashMap::new())
+    }
+
+    /// Clamp positive option value into [lo, hi], substituting dflt when non-positive.
+    // local
+    fn clamp_pos(v: i64, dflt: i64, lo: i64, hi: i64) -> i64 {
+        let x = (if (v > 0) { v } else { dflt });
+        if (x < lo) {
+            lo
+        } else if (x > hi) {
+            hi
+        } else {
+            x
+        }
+    }
+
+    /// Normalize user pool options into safe operational bounds.
+    // local
+    fn norm_opts(o: HttpPoolOpts) -> HttpPoolOpts {
+        make_httppoolopts(
+            clamp_pos(httppoolopts_max_conns_per_origin(o), 8, 1, 256),
+            clamp_pos(httppoolopts_max_idle_ms(o), 30000, 10, 86400000),
+            clamp_pos(httppoolopts_request_timeout_ms(o), 10000, 50, 86400000),
+            clamp_pos(httppoolopts_max_concurrent_streams(o), 100, 1, 1024),
+            httppoolopts_tls_opts(o)
+        )
+    }
+
+    /// Actor loop handing out strictly monotonic 64-bit sequence tokens; exits when coord stops or TokStop arrives.
+    // local
+    // !caps: !actors
+    fn tok_gen_loop(seq: i64, coord: Pid<PoolCmd>) -> Symbol {
+        let __xar_msg = recv(); // recv-match
+        if matches!(__xar_msg, acr_http_pool::TokCmd::TokNext(..)) {
+            let reply_to = __xar_msg.reply_to;
+            send(reply_to, acr_http_pool::TokReply::TokVal(seq));
+            tok_gen_loop(al_wrap((seq + 1)), coord)
+        } else if matches!(__xar_msg, acr_http_pool::TokCmd::TokStop) {
+            sym("stopped")
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|p| (p == coord))(head(tail(__xar_msg)))) {
+            let p = head(tail(__xar_msg));
+            sym("stopped")
+        } else {
+            None
+        }
+    }
+
+    /// Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped.
+    // local
+    // !caps: !actors
+    fn next_tok(pool: HttpPool) -> i64 {
+        let me: Pid<TokReply> = self_();
+        send(httppool_tok_gen(pool), acr_http_pool::TokCmd::TokNext(me));
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                -1
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_http_pool::TokReply::TokVal(t0) => {
+                        t0
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare two ASCII/UTF-8 strings lexicographically by byte value.
+    // local
+    fn str_lt_loop(a: String, b: String, i: i64, na: i64, nb: i64) -> bool {
+        if ((i >= na) && (i >= nb)) {
+            None
+        } else if (i >= na) {
+            true
+        } else if (i >= nb) {
+            None
+        } else if (al_at(a, i) < al_at(b, i)) {
+            true
+        } else if (al_at(a, i) > al_at(b, i)) {
+            None
+        } else {
+            str_lt_loop(a, b, al_wrap((i + 1)), na, nb)
+        }
+    }
+
+    /// Insert (cons key-str sym) into a sorted list ascending by key-str.
+    // local
+    fn insert_sym_key(item: (String, Symbol), xs: Vec<(String, Symbol)>) -> Vec<(String, Symbol)> {
+        if xs.is_none() {
+            vec![item]
+        } else if al_truthy(&(str_lt_loop(item.0, head(xs).0, 0, item.0.len(), head(xs).0.len()))) {
+            cons(item, xs)
+        } else {
+            cons(head(xs), insert_sym_key(item, tail(xs)))
+        }
+    }
+
+    /// Sort symbol keys deterministically by their string names.
+    // local
+    fn sort_sym_keys(ks: Vec<Symbol>, acc: Vec<(String, Symbol)>) -> Vec<(String, Symbol)> {
+        if ks.is_none() {
+            acc
+        } else {
+            let k = head(ks);
+            sort_sym_keys(tail(ks), insert_sym_key(cons(k.to_string(), k), acc))
+        }
+    }
+
+    /// Hash every sorted TLS security option key/value pair into acc.
+    // local
+    fn hash_tls_opts_loop(m: HashMap<Symbol, String>, ks: Vec<(String, Symbol)>, acc: Vec<String>) -> Vec<String> {
+        if ks.is_none() {
+            reverse(acc)
+        } else {
+            let k = tail(head(ks));
+            let ks0 = head(head(ks));
+            let v = m.get(k);
+            hash_tls_opts_loop(m, tail(ks), cons(concat(sha256(ks0), sha256(v)), acc))
+        }
+    }
+
+    /// Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
+    /// options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
+    // local
+    fn tls_scope_digest(scheme: String, host: String, port: i64, topts: HashMap<Symbol, String>, alpn: String) -> String {
+        let sni = al_map_get_or(topts, sym("sni"), host);
+        let insec = if (al_map_get_or(topts, sym("insecure-skip-verify"), "false") == "true") {
+            "true"
+        } else {
+            "false"
+        };
+        let m0 = map_del(map_del(topts, sym("session-ticket")), sym("timeout-ms"));
+        let m1 = map_put(map_put(map_put(m0, sym("sni"), sni), sym("alpn"), alpn), sym("insecure-skip-verify"), insec);
+        let sorted = sort_sym_keys(map_keys(m1), None);
+        let hdr = concat("alien-http-pool-tls-scope-v1", sha256(scheme), sha256(host), sha256(port.to_string()));
+        let parts = hash_tls_opts_loop(m1, sorted, vec![hdr]);
+        sha256(bytes_concat(parts))
+    }
+
+    /// Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest.
+    // local
+    fn origin_key_for(scheme: String, host: String, port: i64, topts: HashMap<Symbol, String>) -> String {
+        if (scheme == "https") {
+            concat("https://", host, ":", port.to_string(), "#", tls_scope_digest("https", host, port, topts, "http/1.1"))
+        } else if (scheme == "h2") {
+            concat("h2://", host, ":", port.to_string(), "#", tls_scope_digest("h2", host, port, topts, "h2"))
+        } else {
+            concat(scheme, "://", host, ":", port.to_string())
+        }
+    }
+
+    /// One idle HTTP/1.1 or HTTPS connection awaiting reuse before its expiry deadline.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum IdleConn {
+        IdleTcp(i64, i64),
+        IdleTls(tls::Tlsconnection, i64),
+    }
+
+    /// One active multiplexed HTTP/2 client connection for an h2c/h2 origin (draining stops new checkouts).
+    pub struct H2Slot {
+        pub id: i64,
+        pub client: h2::H2client,
+        pub in_flight: i64,
+        pub last_used_ns: i64,
+        pub draining: bool,
+    }
+
+    pub fn make_h2slot(id: i64, client: h2::H2client, in_flight: i64, last_used_ns: i64, draining: bool) -> H2Slot {
+        H2Slot { id, client, in_flight, last_used_ns, draining }
+    }
+
+    /// One active lease held by a caller actor, used to reclaim slots automatically if the holder exits.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum PoolLease {
+        LeaseH1(String),
+        LeaseH2Conn(String),
+        LeaseH2Stream(String, i64),
+    }
+
+    /// Replies sent from the pool coordinator to caller actors.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum PoolReply {
+        CheckoutTcp(i64, i64),
+        CheckoutTls(i64, tls::Tlsconnection, String),
+        CheckoutFresh(i64, String),
+        CheckoutH2Use(i64, i64, h2::H2client, bool),
+        CheckoutH2Connect(i64, String),
+        CheckoutDenied(i64, String),
+        PoolCancelAck(i64),
+        PoolStatsRes(i64, HttpPoolStats),
+        PoolAck(i64, bool),
+    }
+
+    /// Commands accepted by the pool coordinator actor.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum PoolCmd {
+        PoolCheckout(String, bool, Pid<PoolReply>, i64),
+        PoolWaitCancel(String, bool, Pid<PoolReply>, i64),
+        PoolReleaseH1(String, Option<IdleConn>, bool, bool, bool, String, Pid<PoolReply>, i64),
+        PoolH2Register(String, Option<h2::H2client>, bool, String, Pid<PoolReply>, i64, i64),
+        PoolH2Done(String, i64, Symbol, bool, Pid<PoolReply>, i64),
+        PoolStatsReq(Pid<PoolReply>, i64),
+        PoolClose(Pid<PoolReply>, i64),
+    }
+
+    /// Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters.
+    pub struct OriginSt {
+        pub idle: Vec<IdleConn>,
+        pub active: i64,
+        pub waiters: Vec<(Pid<PoolReply>, i64)>,
+        pub h2_slots: Vec<H2Slot>,
+        pub h2_connecting: i64,
+        pub h2_waiters: Vec<(Pid<PoolReply>, i64)>,
+        pub ticket: String,
+    }
+
+    pub fn make_originst(idle: Vec<IdleConn>, active: i64, waiters: Vec<(Pid<PoolReply>, i64)>, h2_slots: Vec<H2Slot>, h2_connecting: i64, h2_waiters: Vec<(Pid<PoolReply>, i64)>, ticket: String) -> OriginSt {
+        OriginSt { idle, active, waiters, h2_slots, h2_connecting, h2_waiters, ticket }
+    }
+
+    /// Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state.
+    pub struct PoolSt {
+        pub opts: HttpPoolOpts,
+        pub origins: HashMap<String, OriginSt>,
+        pub leases: HashMap<Pid<PoolReply>, HashMap<i64, PoolLease>>,
+        pub monitored: HashMap<Pid<PoolReply>, bool>,
+        pub closing: bool,
+        pub close_waiters: Vec<(Pid<PoolReply>, i64)>,
+        pub next_h2_id: i64,
+        pub requests: i64,
+        pub connects: i64,
+        pub reuses: i64,
+        pub stale_retries: i64,
+        pub idle_evictions: i64,
+        pub psk_resumptions: i64,
+        pub h2_conns_opened: i64,
+        pub h2_streams_muxed: i64,
+    }
+
+    pub fn make_poolst(opts: HttpPoolOpts, origins: HashMap<String, OriginSt>, leases: HashMap<Pid<PoolReply>, HashMap<i64, PoolLease>>, monitored: HashMap<Pid<PoolReply>, bool>, closing: bool, close_waiters: Vec<(Pid<PoolReply>, i64)>, next_h2_id: i64, requests: i64, connects: i64, reuses: i64, stale_retries: i64, idle_evictions: i64, psk_resumptions: i64, h2_conns_opened: i64, h2_streams_muxed: i64) -> PoolSt {
+        PoolSt { opts, origins, leases, monitored, closing, close_waiters, next_h2_id, requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, h2_conns_opened, h2_streams_muxed }
+    }
+
+    /// Empty per-origin state record.
+    // local
+    fn empty_origin() -> OriginSt {
+        make_originst(None, 0, None, None, 0, None, "")
+    }
+
+    /// True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset.
+    // local
+    fn idempotent_method_p(method: String) -> bool {
+        ((method == "GET") || ((method == "HEAD") || ((method == "PUT") || (method == "DELETE"))))
+    }
+
+    /// Remaining milliseconds until deadline-ns (0 when expired).
+    // local
+    // !caps: !io
+    fn ms_left(deadline_ns: i64) -> i64 {
+        let rem = al_wrap((deadline_ns - net::acr_monotonic_ns()));
+        if (rem <= 0) {
+            0
+        } else {
+            al_wrap(al_div(al_wrap((rem + 999999)), 1000000))
+        }
+    }
+
+    /// Safe send ignoring full/dead mailboxes on cleanup or cancel paths.
+    // local
+    // !caps: (!actors !try)
+    fn safe_send<M>(to: Pid<M>, msg: M) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                send(to, msg);
+                true
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
+    }
+
+    /// Close one IdleConn (plain TCP fd or TLSConnection) cleanly.
+    // local
+    // !caps: (!io !try)
+    fn close_idle_conn(c: IdleConn) -> bool {
+        match c {
+            acr_http_pool::IdleConn::IdleTcp(fd, _) => {
+                net::acr_tcp_close(fd)
+            }
+            acr_http_pool::IdleConn::IdleTls(conn, _) => {
+                let _ = xa_try(
+                    (|| -> bool {
+                        tls::acr_tls_close(conn)
+                    })
+                );
+                true
+            }
+        }
+    }
+
+    /// Close one H2Client asynchronously so the coordinator never blocks on transport teardown.
+    // local
+    // !caps: (!io !actors !try)
+    fn close_h2_async(cli: h2::H2client) -> bool {
+        spawn(
+            (|| {
+                xa_try(
+                    (|| -> bool {
+                        h2::acr_h2_close(cli)
+                    })
+                );
+                sym("closed")
+            }),
+            None
+        );
+        true
+    }
+
+    /// Expiry timestamp in ns of an IdleConn.
+    // local
+    fn idle_expires(c: IdleConn) -> i64 {
+        match c {
+            acr_http_pool::IdleConn::IdleTcp(_, exp) => {
+                exp
+            }
+            acr_http_pool::IdleConn::IdleTls(_, exp) => {
+                exp
+            }
+        }
+    }
+
+    /// Close every IdleConn in xs and return the count closed.
+    // local
+    // !caps: (!io !try)
+    fn close_idle_list(xs: Vec<IdleConn>, acc: i64) -> i64 {
+        if xs.is_none() {
+            acc
+        } else {
+            close_idle_conn(head(xs));
+            close_idle_list(tail(xs), al_wrap((acc + 1)))
+        }
+    }
+
+    /// Partition idle entries into unexpired (kept in order) and expired (closed immediately).
+    // local
+    // !caps: (!io !try)
+    fn prune_idle_list(xs: Vec<IdleConn>, now: i64, keep: Vec<IdleConn>, evicted: i64) -> (Vec<IdleConn>, i64) {
+        if xs.is_none() {
+            cons(reverse(keep), evicted)
+        } else {
+            let c = head(xs);
+            if (idle_expires(c) <= now) {
+                close_idle_conn(c);
+                prune_idle_list(tail(xs), now, keep, al_wrap((evicted + 1)))
+            } else {
+                prune_idle_list(tail(xs), now, cons(c, keep), evicted)
+            }
+        }
+    }
+
+    /// Evict idle H2 slots (in-flight == 0) that are past idle-ns or draining; returns (cons kept evicted).
+    // local
+    // !caps: (!io !actors !try)
+    fn prune_h2_slots(slots: Vec<H2Slot>, now: i64, idle_ns: i64, keep: Vec<H2Slot>, evicted: i64) -> (Vec<H2Slot>, i64) {
+        if slots.is_none() {
+            cons(reverse(keep), evicted)
+        } else {
+            let s = head(slots);
+            if ((h2slot_in_flight(s) == 0) &&
+                (al_truthy(&(h2slot_draining(s))) || (al_wrap((h2slot_last_used_ns(s) + idle_ns)) <= now))) {
+                close_h2_async(h2slot_client(s));
+                prune_h2_slots(tail(slots), now, idle_ns, keep, al_wrap((evicted + 1)))
+            } else {
+                prune_h2_slots(tail(slots), now, idle_ns, cons(s, keep), evicted)
+            }
+        }
+    }
+
+    /// Evict expired idle H1/HTTPS connections and idle H2 slots across all origins.
+    // local
+    // !caps: (!io !actors !try)
+    fn prune_all_origins(st: PoolSt, ks: Vec<String>, now: i64) -> PoolSt {
+        if ks.is_none() {
+            st
+        } else {
+            let k = head(ks);
+            let o = poolst_origins(st).get(k);
+            let idle_ns = al_wrap((httppoolopts_max_idle_ms(poolst_opts(st)) * 1000000));
+            let pr1 = prune_idle_list(originst_idle(o), now, None, 0);
+            let pr2 = prune_h2_slots(originst_h2_slots(o), now, idle_ns, None, 0);
+            let o1 = originst_with_h2_slots(originst_with_idle(o, head(pr1)), head(pr2));
+            let ev = al_wrap((tail(pr1) + tail(pr2)));
+            let st1 = poolst_with_idle_evictions(
+                poolst_with_origins(st, map_put(poolst_origins(st), k, o1)),
+                al_wrap((poolst_idle_evictions(st) + ev))
+            );
+            prune_all_origins(st1, tail(ks), now)
+        }
+    }
+
+    /// Earliest idle expiry timestamp across a single H1 idle list.
+    // local
+    fn min_idle_exp(xs: Vec<IdleConn>, best: i64) -> i64 {
+        if xs.is_none() {
+            best
+        } else {
+            let e = idle_expires(head(xs));
+            min_idle_exp(tail(xs), (if ((best == 0) || (e < best)) { e } else { best }))
+        }
+    }
+
+    /// Earliest idle expiry timestamp across idle (in-flight == 0) H2 slots.
+    // local
+    fn min_h2_exp(slots: Vec<H2Slot>, idle_ns: i64, best: i64) -> i64 {
+        if slots.is_none() {
+            best
+        } else {
+            let s = head(slots);
+            if (h2slot_in_flight(s) == 0) {
+                let e = al_wrap((h2slot_last_used_ns(s) + idle_ns));
+                min_h2_exp(tail(slots), idle_ns, (if ((best == 0) || (e < best)) { e } else { best }))
+            } else {
+                min_h2_exp(tail(slots), idle_ns, best)
+            }
+        }
+    }
+
+    /// Earliest idle expiry timestamp across all origins (0 when no idle connections exist).
+    // local
+    fn next_evict_ns(origins: HashMap<String, OriginSt>, ks: Vec<String>, idle_ns: i64, best: i64) -> i64 {
+        if ks.is_none() {
+            best
+        } else {
+            let o = origins.get(head(ks));
+            let b1 = min_idle_exp(originst_idle(o), best);
+            let b2 = min_h2_exp(originst_h2_slots(o), idle_ns, b1);
+            next_evict_ns(origins, tail(ks), idle_ns, b2)
+        }
+    }
+
+    /// Remove a waiter matching both reply-to pid and tok from a waiter queue.
+    // local
+    fn drop_waiter(ws: Vec<(Pid<PoolReply>, i64)>, who: Pid<PoolReply>, tok: i64, acc: Vec<(Pid<PoolReply>, i64)>) -> Vec<(Pid<PoolReply>, i64)> {
+        if ws.is_none() {
+            reverse(acc)
+        } else if ((head(head(ws)) == who) && (tail(head(ws)) == tok)) {
+            drop_waiter(tail(ws), who, tok, acc)
+        } else {
+            drop_waiter(tail(ws), who, tok, cons(head(ws), acc))
+        }
+    }
+
+    /// Remove every waiter belonging to exited actor who from a waiter queue.
+    // local
+    fn drop_waiters_of(ws: Vec<(Pid<PoolReply>, i64)>, who: Pid<PoolReply>, acc: Vec<(Pid<PoolReply>, i64)>) -> Vec<(Pid<PoolReply>, i64)> {
+        if ws.is_none() {
+            reverse(acc)
+        } else if (head(head(ws)) == who) {
+            drop_waiters_of(tail(ws), who, acc)
+        } else {
+            drop_waiters_of(tail(ws), who, cons(head(ws), acc))
+        }
+    }
+
+    /// Reply CheckoutDenied to every waiting actor in ws.
+    // local
+    // !caps: (!actors !try)
+    fn fail_waiters(ws: Vec<(Pid<PoolReply>, i64)>, reason: String) -> bool {
+        if ws.is_none() {
+            true
+        } else {
+            safe_send(head(head(ws)), acr_http_pool::PoolReply::CheckoutDenied(tail(head(ws)), reason));
+            fail_waiters(tail(ws), reason)
+        }
+    }
+
+    /// Reply PoolAck to every pending PoolClose caller.
+    // local
+    // !caps: (!actors !try)
+    fn ack_close_waiters(ws: Vec<(Pid<PoolReply>, i64)>, ok: bool) -> bool {
+        if ws.is_none() {
+            true
+        } else {
+            safe_send(head(head(ws)), acr_http_pool::PoolReply::PoolAck(tail(head(ws)), ok));
+            ack_close_waiters(tail(ws), ok)
+        }
+    }
+
+    /// Close idle H2 slots immediately and mark busy H2 slots as draining during PoolClose.
+    // local
+    // !caps: (!io !actors !try)
+    fn drain_h2_slots_on_close(slots: Vec<H2Slot>, keep: Vec<H2Slot>) -> Vec<H2Slot> {
+        if slots.is_none() {
+            reverse(keep)
+        } else {
+            let s = head(slots);
+            if (h2slot_in_flight(s) == 0) {
+                close_h2_async(h2slot_client(s));
+                drain_h2_slots_on_close(tail(slots), keep)
+            } else {
+                drain_h2_slots_on_close(tail(slots), cons(h2slot_with_draining(s, true), keep))
+            }
+        }
+    }
+
+    /// Begin graceful close across all origins: close idle conns/H2 slots, mark busy H2 draining, fail waiters.
+    // local
+    // !caps: (!io !actors !try)
+    fn begin_close_origins(origins: HashMap<String, OriginSt>, ks: Vec<String>) -> HashMap<String, OriginSt> {
+        if ks.is_none() {
+            origins
+        } else {
+            let k = head(ks);
+            let o = origins.get(k);
+            close_idle_list(originst_idle(o), 0);
+            fail_waiters(originst_waiters(o), "pool closed");
+            fail_waiters(originst_h2_waiters(o), "pool closed");
+            let rem_h2 = drain_h2_slots_on_close(originst_h2_slots(o), None);
+            let o1 = originst_with_h2_waiters(
+                originst_with_h2_slots(originst_with_waiters(originst_with_idle(o, None), None), rem_h2),
+                None
+            );
+            begin_close_origins(map_put(origins, k, o1), tail(ks))
+        }
+    }
+
+    /// True when zero in-flight H1 requests, zero H2 connects, and zero busy H2 slots remain across all origins.
+    // local
+    fn origins_drained_p(origins: HashMap<String, OriginSt>, ks: Vec<String>) -> bool {
+        if ks.is_none() {
+            true
+        } else {
+            let o = origins.get(head(ks));
+            if ((originst_active(o) > 0) ||
+                (originst_h2_connecting(o) > 0) ||
+                (!originst_h2_slots(o).is_none())) {
+                None
+            } else {
+                origins_drained_p(origins, tail(ks))
+            }
+        }
+    }
+
+    /// Record a holder's active lease, monitoring each caller PID at most once until its 'down arrives.
+    // local
+    // !caps: !actors
+    fn track_lease(st: PoolSt, holder: Pid<PoolReply>, tok: i64, lease: PoolLease) -> PoolSt {
+        let ls = poolst_leases(st);
+        let hm = al_map_get_or(ls, holder, None);
+        let mon = poolst_monitored(st);
+        let st0 = if mon.contains_key(holder) {
+            st
+        } else {
+            {
+                monitor(holder);
+                poolst_with_monitored(st, map_put(mon, holder, true))
+            }
+        };
+        poolst_with_leases(
+            st0,
+            map_put(ls, holder, map_put((if hm.is_none() { HashMap::new() } else { hm }), tok, lease))
+        )
+    }
+
+    /// Remove a holder's lease for tok; returns (cons updated-st found-bool).
+    // local
+    fn untrack_lease(st: PoolSt, holder: Pid<PoolReply>, tok: i64) -> (PoolSt, bool) {
+        let ls = poolst_leases(st);
+        let hm = al_map_get_or(ls, holder, None);
+        if (hm.is_none() || (!hm.contains_key(tok))) {
+            cons(st, None)
+        } else {
+            let hm1 = map_del(hm, tok);
+            let ls1 = (if (hm1.len() == 0) { map_del(ls, holder) } else { map_put(ls, holder, hm1) });
+            cons(poolst_with_leases(st, ls1), true)
+        }
+    }
+
+    /// Aggregate idle/active/ticket counts across origins for http-pool-stats.
+    // local
+    fn sum_origin_counts(origins: HashMap<String, OriginSt>, ks: Vec<String>, idle_c: i64, act_c: i64, tkt_c: i64) -> (i64, i64, i64) {
+        if ks.is_none() {
+            vec![idle_c, act_c, tkt_c]
+        } else {
+            let o = origins.get(head(ks));
+            let ic = al_wrap((idle_c + originst_idle(o).len()));
+            let ac = al_wrap((act_c + al_wrap((originst_active(o) + originst_h2_slots(o).len()))));
+            let tc = (if (originst_ticket(o).len() > 0) { al_wrap((tkt_c + 1)) } else { tkt_c });
+            sum_origin_counts(origins, tail(ks), ic, ac, tc)
+        }
+    }
+
+    /// Build an HttpPoolStats snapshot from current coordinator state.
+    // local
+    fn build_stats(st: PoolSt) -> HttpPoolStats {
+        let c = sum_origin_counts(poolst_origins(st), map_keys(poolst_origins(st)), 0, 0, 0);
+        make_httppoolstats(
+            poolst_requests(st),
+            poolst_connects(st),
+            poolst_reuses(st),
+            poolst_stale_retries(st),
+            poolst_idle_evictions(st),
+            poolst_psk_resumptions(st),
+            al_at(c, 2),
+            poolst_h2_conns_opened(st),
+            poolst_h2_streams_muxed(st),
+            al_at(c, 0),
+            al_at(c, 1)
+        )
+    }
+
+    /// Count non-draining H2 slots for an origin.
+    // local
+    fn h2_live_slot_count(slots: Vec<H2Slot>, acc: i64) -> i64 {
+        if slots.is_none() {
+            acc
+        } else {
+            h2_live_slot_count(tail(slots), (if al_truthy(&(h2slot_draining(head(slots)))) { acc } else { al_wrap((acc + 1)) }))
+        }
+    }
+
+    /// Find the first non-draining H2Slot with in-flight < max-streams, returning (cons matched updated-slots).
+    // local
+    fn h2_acquire_slot(slots: Vec<H2Slot>, max_s: i64, now: i64, acc: Vec<H2Slot>) -> (Option<H2Slot>, Vec<H2Slot>) {
+        if slots.is_none() {
+            cons(None, reverse(acc))
+        } else {
+            let s = head(slots);
+            if ((!al_truthy(&(h2slot_draining(s)))) && (h2slot_in_flight(s) < max_s)) {
+                let s1 = h2slot_with_last_used_ns(h2slot_with_in_flight(s, al_wrap((h2slot_in_flight(s) + 1))), now);
+                cons(s1, append(reverse(acc), cons(s1, tail(slots))))
+            } else {
+                h2_acquire_slot(tail(slots), max_s, now, cons(s, acc))
+            }
+        }
+    }
+
+    /// Handle an HTTP/1.1 or HTTPS checkout request for origin.
+    // local
+    // !caps: (!io !actors !try)
+    fn coord_checkout_h1(st: PoolSt, origin: String, reply_to: Pid<PoolReply>, tok: i64, now: i64) -> PoolSt {
+        if al_truthy(&(poolst_closing(st))) {
+            safe_send(reply_to, acr_http_pool::PoolReply::CheckoutDenied(tok, "pool closed"));
+            st
+        } else {
+            let o0 = al_map_get_or(poolst_origins(st), origin, empty_origin());
+            let pr = prune_idle_list(originst_idle(o0), now, None, 0);
+            let o = originst_with_idle(o0, head(pr));
+            let st0 = poolst_with_idle_evictions(
+                poolst_with_requests(st, al_wrap((poolst_requests(st) + 1))),
+                al_wrap((poolst_idle_evictions(st) + tail(pr)))
+            );
+            let idle = originst_idle(o);
+            let max_c = httppoolopts_max_conns_per_origin(poolst_opts(st0));
+            if (!idle.is_none()) {
+                let c = head(idle);
+                let o1 = originst_with_active(originst_with_idle(o, tail(idle)), al_wrap((originst_active(o) + 1)));
+                let st1 = track_lease(poolst_with_reuses(
+                    poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1)),
+                    al_wrap((poolst_reuses(st0) + 1))
+                ), reply_to, tok, acr_http_pool::PoolLease::LeaseH1(origin));
+                {
+                    match c {
+                        acr_http_pool::IdleConn::IdleTcp(fd, _) => {
+                            safe_send(reply_to, acr_http_pool::PoolReply::CheckoutTcp(tok, fd));
+                        }
+                        acr_http_pool::IdleConn::IdleTls(conn, _) => {
+                            safe_send(reply_to, acr_http_pool::PoolReply::CheckoutTls(tok, conn, originst_ticket(o)));
+                        }
+                    }
+                }
+                st1
+            } else if (originst_active(o) < max_c) {
+                let o1 = originst_with_active(o, al_wrap((originst_active(o) + 1)));
+                let st1 = track_lease(poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1)), reply_to, tok, acr_http_pool::PoolLease::LeaseH1(origin));
+                safe_send(reply_to, acr_http_pool::PoolReply::CheckoutFresh(tok, originst_ticket(o)));
+                st1
+            } else {
+                let o1 = originst_with_waiters(o, append(originst_waiters(o), vec![cons(reply_to, tok)]));
+                poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1))
+            }
+        }
+    }
+
+    /// Handle an H2 (h2c or h2 over TLS) checkout request for origin, sharing non-draining slots up to max-streams.
+    // local
+    // !caps: (!actors !try)
+    fn coord_checkout_h2(st: PoolSt, origin: String, reply_to: Pid<PoolReply>, tok: i64, now: i64) -> PoolSt {
+        if al_truthy(&(poolst_closing(st))) {
+            safe_send(reply_to, acr_http_pool::PoolReply::CheckoutDenied(tok, "pool closed"));
+            st
+        } else {
+            let o = al_map_get_or(poolst_origins(st), origin, empty_origin());
+            let st0 = poolst_with_requests(st, al_wrap((poolst_requests(st) + 1)));
+            let max_c = httppoolopts_max_conns_per_origin(poolst_opts(st0));
+            let max_s = httppoolopts_max_concurrent_streams(poolst_opts(st0));
+            let live_cnt = h2_live_slot_count(originst_h2_slots(o), 0);
+            let acq = h2_acquire_slot(originst_h2_slots(o), max_s, now, None);
+            let slot = head(acq);
+            if (!slot.is_none()) {
+                let st1 = track_lease(poolst_with_h2_streams_muxed(
+                    poolst_with_reuses(
+                        poolst_with_origins(st0, map_put(poolst_origins(st0), origin, originst_with_h2_slots(o, tail(acq)))),
+                        al_wrap((poolst_reuses(st0) + 1))
+                    ),
+                    al_wrap((poolst_h2_streams_muxed(st0) + 1))
+                ), reply_to, tok, acr_http_pool::PoolLease::LeaseH2Stream(origin, h2slot_id(slot)));
+                safe_send(reply_to, acr_http_pool::PoolReply::CheckoutH2Use(tok, h2slot_id(slot), h2slot_client(slot), true));
+                st1
+            } else if ((live_cnt == 0) && (originst_h2_connecting(o) > 0)) {
+                let o1 = originst_with_h2_waiters(o, append(originst_h2_waiters(o), vec![cons(reply_to, tok)]));
+                poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1))
+            } else if (al_wrap((live_cnt + originst_h2_connecting(o))) < max_c) {
+                let o1 = originst_with_h2_connecting(o, al_wrap((originst_h2_connecting(o) + 1)));
+                let st1 = track_lease(poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1)), reply_to, tok, acr_http_pool::PoolLease::LeaseH2Conn(origin));
+                safe_send(reply_to, acr_http_pool::PoolReply::CheckoutH2Connect(tok, originst_ticket(o)));
+                st1
+            } else {
+                let o1 = originst_with_h2_waiters(o, append(originst_h2_waiters(o), vec![cons(reply_to, tok)]));
+                poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1))
+            }
+        }
+    }
+
+    /// Dispatch waiting H2 actors onto available non-draining slots or allow one to open a fresh H2 connection.
+    // local
+    // !caps: (!actors !try)
+    fn h2_wake_waiters(st: PoolSt, origin: String, o: OriginSt, now: i64) -> PoolSt {
+        let ws = originst_h2_waiters(o);
+        if (ws.is_none() || al_truthy(&(poolst_closing(st)))) {
+            poolst_with_origins(st, map_put(poolst_origins(st), origin, o))
+        } else {
+            let w = head(ws);
+            let max_s = httppoolopts_max_concurrent_streams(poolst_opts(st));
+            let max_c = httppoolopts_max_conns_per_origin(poolst_opts(st));
+            let live_cnt = h2_live_slot_count(originst_h2_slots(o), 0);
+            let acq = h2_acquire_slot(originst_h2_slots(o), max_s, now, None);
+            let slot = head(acq);
+            if (!slot.is_none()) {
+                let o1 = originst_with_h2_waiters(originst_with_h2_slots(o, tail(acq)), tail(ws));
+                let st1 = track_lease(poolst_with_h2_streams_muxed(
+                    poolst_with_reuses(st, al_wrap((poolst_reuses(st) + 1))),
+                    al_wrap((poolst_h2_streams_muxed(st) + 1))
+                ), head(w), tail(w), acr_http_pool::PoolLease::LeaseH2Stream(origin, h2slot_id(slot)));
+                safe_send(head(w), acr_http_pool::PoolReply::CheckoutH2Use(tail(w), h2slot_id(slot), h2slot_client(slot), true));
+                h2_wake_waiters(st1, origin, o1, now)
+            } else if ((originst_h2_connecting(o) == 0) && (live_cnt < max_c)) {
+                let o1 = originst_with_h2_connecting(originst_with_h2_waiters(o, tail(ws)), 1);
+                let st1 = track_lease(poolst_with_origins(st, map_put(poolst_origins(st), origin, o1)), head(w), tail(w), acr_http_pool::PoolLease::LeaseH2Conn(origin));
+                safe_send(head(w), acr_http_pool::PoolReply::CheckoutH2Connect(tail(w), originst_ticket(o)));
+                st1
+            } else {
+                poolst_with_origins(st, map_put(poolst_origins(st), origin, o))
+            }
+        }
+    }
+
+    /// Release one H1 slot on origin (handing conn directly to next waiter, pooling, or closing if pool closing).
+    // local
+    // !caps: (!io !actors !try)
+    fn release_h1_core(st: PoolSt, origin: String, conn: Option<IdleConn>) -> PoolSt {
+        let o1 = al_map_get_or(poolst_origins(st), origin, empty_origin());
+        let ws = originst_waiters(o1);
+        if al_truthy(&(poolst_closing(st))) {
+            if (!conn.is_none()) {
+                close_idle_conn(conn);
+            }
+            let act = (if (originst_active(o1) > 0) { al_wrap((originst_active(o1) - 1)) } else { 0 });
+            let o2 = originst_with_active(o1, act);
+            poolst_with_origins(st, map_put(poolst_origins(st), origin, o2))
+        } else if ((!conn.is_none()) && (!ws.is_none())) {
+            let w = head(ws);
+            let o2 = originst_with_waiters(o1, tail(ws));
+            let st2 = track_lease(poolst_with_reuses(
+                poolst_with_origins(st, map_put(poolst_origins(st), origin, o2)),
+                al_wrap((poolst_reuses(st) + 1))
+            ), head(w), tail(w), acr_http_pool::PoolLease::LeaseH1(origin));
+            {
+                match conn {
+                    acr_http_pool::IdleConn::IdleTcp(fd, _) => {
+                        safe_send(head(w), acr_http_pool::PoolReply::CheckoutTcp(tail(w), fd));
+                    }
+                    acr_http_pool::IdleConn::IdleTls(tc, _) => {
+                        safe_send(head(w), acr_http_pool::PoolReply::CheckoutTls(tail(w), tc, originst_ticket(o2)));
+                    }
+                }
+            }
+            st2
+        } else if (conn.is_none() && (!ws.is_none())) {
+            let w = head(ws);
+            let o2 = originst_with_waiters(o1, tail(ws));
+            let st2 = track_lease(poolst_with_origins(st, map_put(poolst_origins(st), origin, o2)), head(w), tail(w), acr_http_pool::PoolLease::LeaseH1(origin));
+            safe_send(head(w), acr_http_pool::PoolReply::CheckoutFresh(tail(w), originst_ticket(o2)));
+            st2
+        } else {
+            let act = (if (originst_active(o1) > 0) { al_wrap((originst_active(o1) - 1)) } else { 0 });
+            let idle1 = (if conn.is_none() { originst_idle(o1) } else { cons(conn, originst_idle(o1)) });
+            let o2 = originst_with_active(originst_with_idle(o1, idle1), act);
+            poolst_with_origins(st, map_put(poolst_origins(st), origin, o2))
+        }
+    }
+
+    /// Handle PoolReleaseH1: untrack holder lease, update stats/ticket, and return/close conn.
+    // local
+    // !caps: (!io !actors !try)
+    fn coord_release_h1(st: PoolSt, origin: String, conn: Option<IdleConn>, connected: bool, resumed: bool, stale_retry: bool, ticket: String, holder: Pid<PoolReply>, tok: i64) -> PoolSt {
+        let ur = untrack_lease(st, holder, tok);
+        let st0 = head(ur);
+        let had_lease = tail(ur);
+        if (!al_truthy(&(had_lease))) {
+            if (!conn.is_none()) {
+                close_idle_conn(conn);
+            }
+            st0
+        } else {
+            let o0 = al_map_get_or(poolst_origins(st0), origin, empty_origin());
+            let o1 = (if (ticket.len() > 0) { originst_with_ticket(o0, ticket) } else { o0 });
+            let st1 = poolst_with_psk_resumptions(
+                poolst_with_stale_retries(
+                    poolst_with_connects(
+                        poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1)),
+                        if al_truthy(&(connected)) {
+                            al_wrap((poolst_connects(st0) + 1))
+                        } else {
+                            poolst_connects(st0)
+                        }
+                    ),
+                    if al_truthy(&(stale_retry)) {
+                        al_wrap((poolst_stale_retries(st0) + 1))
+                    } else {
+                        poolst_stale_retries(st0)
+                    }
+                ),
+                if al_truthy(&(resumed)) {
+                    al_wrap((poolst_psk_resumptions(st0) + 1))
+                } else {
+                    poolst_psk_resumptions(st0)
+                }
+            );
+            release_h1_core(st1, origin, conn)
+        }
+    }
+
+    /// Register a newly connected H2Client (or nil on failure) and wake queued H2 waiters.
+    // local
+    // !caps: (!io !actors !try)
+    fn coord_h2_register(st: PoolSt, origin: String, client: Option<h2::H2client>, resumed: bool, ticket: String, reply_to: Pid<PoolReply>, conn_tok: i64, reg_tok: i64, now: i64) -> PoolSt {
+        let ur = untrack_lease(st, reply_to, conn_tok);
+        let st0 = head(ur);
+        let had_lease = tail(ur);
+        if ((!al_truthy(&(had_lease))) || al_truthy(&(poolst_closing(st0)))) {
+            let o0 = al_map_get_or(poolst_origins(st0), origin, empty_origin());
+            let o1 = if al_truthy(&(had_lease)) {
+                originst_with_h2_connecting(
+                    o0,
+                    (if (originst_h2_connecting(o0) > 0) { al_wrap((originst_h2_connecting(o0) - 1)) } else { 0 })
+                )
+            } else {
+                o0
+            };
+            if (!client.is_none()) {
+                close_h2_async(client);
+            }
+            safe_send(reply_to, acr_http_pool::PoolReply::CheckoutDenied(reg_tok, "pool closed"));
+            poolst_with_origins(st0, map_put(poolst_origins(st0), origin, o1))
+        } else {
+            let o0 = al_map_get_or(poolst_origins(st0), origin, empty_origin());
+            let o1 = originst_with_h2_connecting(
+                (if (ticket.len() > 0) { originst_with_ticket(o0, ticket) } else { o0 }),
+                (if (originst_h2_connecting(o0) > 0) { al_wrap((originst_h2_connecting(o0) - 1)) } else { 0 })
+            );
+            if client.is_none() {
+                safe_send(reply_to, acr_http_pool::PoolReply::CheckoutDenied(reg_tok, "h2 connect failed"));
+                h2_wake_waiters(st0, origin, o1, now)
+            } else {
+                let sid = poolst_next_h2_id(st0);
+                let slot = make_h2slot(sid, client, 1, now, None);
+                let o2 = originst_with_h2_slots(o1, cons(slot, originst_h2_slots(o1)));
+                let st1 = track_lease(poolst_with_h2_streams_muxed(
+                    poolst_with_h2_conns_opened(
+                        poolst_with_psk_resumptions(
+                            poolst_with_connects(
+                                poolst_with_next_h2_id(st0, al_wrap((sid + 1))),
+                                al_wrap((poolst_connects(st0) + 1))
+                            ),
+                            if al_truthy(&(resumed)) {
+                                al_wrap((poolst_psk_resumptions(st0) + 1))
+                            } else {
+                                poolst_psk_resumptions(st0)
+                            }
+                        ),
+                        al_wrap((poolst_h2_conns_opened(st0) + 1))
+                    ),
+                    al_wrap((poolst_h2_streams_muxed(st0) + 1))
+                ), reply_to, reg_tok, acr_http_pool::PoolLease::LeaseH2Stream(origin, sid));
+                safe_send(reply_to, acr_http_pool::PoolReply::CheckoutH2Use(reg_tok, sid, client, None));
+                h2_wake_waiters(st1, origin, o2, now)
+            }
+        }
+    }
+
+    /// Update, drain, or evict an H2Slot when one multiplexed stream finishes.
+    /// health is 'ok (healthy), 'drain (GOAWAY: no new checkouts, close once in-flight == 0), or 'dead (close now).
+    // local
+    fn h2_release_slot(slots: Vec<H2Slot>, slot_id: i64, health: Symbol, closing: bool, now: i64, acc: Vec<H2Slot>) -> (Option<h2::H2client>, Vec<H2Slot>) {
+        if slots.is_none() {
+            cons(None, reverse(acc))
+        } else {
+            let s = head(slots);
+            if (!(h2slot_id(s) == slot_id)) {
+                h2_release_slot(tail(slots), slot_id, health, closing, now, cons(s, acc))
+            } else if al_eq(health, sym("dead")) {
+                cons(h2slot_client(s), append(reverse(acc), tail(slots)))
+            } else {
+                let inf = (if (h2slot_in_flight(s) > 0) { al_wrap((h2slot_in_flight(s) - 1)) } else { 0 });
+                let dr = if al_truthy(&(closing)) {
+                    closing
+                } else {
+                    (if al_eq(health, sym("drain")) { true } else { h2slot_draining(s) })
+                };
+                if (al_truthy(&(dr)) && (inf == 0)) {
+                    cons(h2slot_client(s), append(reverse(acc), tail(slots)))
+                } else {
+                    let s1 = h2slot_with_draining(h2slot_with_last_used_ns(h2slot_with_in_flight(s, inf), now), dr);
+                    cons(None, append(reverse(acc), cons(s1, tail(slots))))
+                }
+            }
+        }
+    }
+
+    /// Release one H2 slot stream lease without untrack (shared by PoolH2Done and holder crash reclamation).
+    // local
+    // !caps: (!io !actors !try)
+    fn release_h2_core(st: PoolSt, origin: String, slot_id: i64, health: Symbol, now: i64) -> PoolSt {
+        let o = al_map_get_or(poolst_origins(st), origin, empty_origin());
+        let res = h2_release_slot(originst_h2_slots(o), slot_id, health, poolst_closing(st), now, None);
+        let dead_cli = head(res);
+        let o1 = originst_with_h2_slots(o, tail(res));
+        if (!dead_cli.is_none()) {
+            close_h2_async(dead_cli);
+        }
+        h2_wake_waiters(st, origin, o1, now)
+    }
+
+    /// Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction.
+    // local
+    // !caps: (!io !actors !try)
+    fn coord_h2_done(st: PoolSt, origin: String, slot_id: i64, health: Symbol, stale_retry: bool, holder: Pid<PoolReply>, tok: i64, now: i64) -> PoolSt {
+        let ur = untrack_lease(st, holder, tok);
+        let st0 = head(ur);
+        if (!al_truthy(&(tail(ur)))) {
+            st0
+        } else {
+            let st1 = if al_truthy(&(stale_retry)) {
+                poolst_with_stale_retries(st0, al_wrap((poolst_stale_retries(st0) + 1)))
+            } else {
+                st0
+            };
+            release_h2_core(st1, origin, slot_id, health, now)
+        }
+    }
+
+    /// Cancel a timed-out checkout waiter from origin's queue and send PoolCancelAck so the caller can drain races.
+    // local
+    // !caps: (!actors !try)
+    fn coord_cancel_wait(st: PoolSt, origin: String, h2_p: bool, who: Pid<PoolReply>, tok: i64) -> PoolSt {
+        let st1 = if (!poolst_origins(st).contains_key(origin)) {
+            st
+        } else {
+            {
+                let o = poolst_origins(st).get(origin);
+                let o1 = if al_truthy(&(h2_p)) {
+                    originst_with_h2_waiters(o, drop_waiter(originst_h2_waiters(o), who, tok, None))
+                } else {
+                    originst_with_waiters(o, drop_waiter(originst_waiters(o), who, tok, None))
+                };
+                poolst_with_origins(st, map_put(poolst_origins(st), origin, o1))
+            }
+        };
+        safe_send(who, acr_http_pool::PoolReply::PoolCancelAck(tok));
+        st1
+    }
+
+    /// Remove exited actor who from all origin waiter queues.
+    // local
+    fn purge_waiters_all(origins: HashMap<String, OriginSt>, ks: Vec<String>, who: Pid<PoolReply>) -> HashMap<String, OriginSt> {
+        if ks.is_none() {
+            origins
+        } else {
+            let k = head(ks);
+            let o = origins.get(k);
+            let o1 = originst_with_h2_waiters(
+                originst_with_waiters(o, drop_waiters_of(originst_waiters(o), who, None)),
+                drop_waiters_of(originst_h2_waiters(o), who, None)
+            );
+            purge_waiters_all(map_put(origins, k, o1), tail(ks), who)
+        }
+    }
+
+    /// Reclaim every active lease held by a crashed/killed caller actor.
+    // local
+    // !caps: (!io !actors !try)
+    fn reclaim_leases_loop(st: PoolSt, hm: HashMap<i64, PoolLease>, ks: Vec<i64>, now: i64) -> PoolSt {
+        if ks.is_none() {
+            st
+        } else {
+            let st1 = {
+                match hm.get(head(ks)) {
+                    acr_http_pool::PoolLease::LeaseH1(origin) => {
+                        release_h1_core(st, origin, None)
+                    }
+                    acr_http_pool::PoolLease::LeaseH2Conn(origin) => {
+                        let o0 = al_map_get_or(poolst_origins(st), origin, empty_origin());
+                        let o1 = originst_with_h2_connecting(
+                            o0,
+                            (if (originst_h2_connecting(o0) > 0) { al_wrap((originst_h2_connecting(o0) - 1)) } else { 0 })
+                        );
+                        h2_wake_waiters(st, origin, o1, now)
+                    }
+                    acr_http_pool::PoolLease::LeaseH2Stream(origin, sid) => {
+                        release_h2_core(st, origin, sid, sym("ok"), now)
+                    }
+                }
+            };
+            reclaim_leases_loop(st1, hm, tail(ks), now)
+        }
+    }
+
+    /// Handle 'down for a monitored checkout holder, clearing its monitor entry, reclaiming slots, and purging waiters.
+    // local
+    // !caps: (!io !actors !try)
+    fn coord_holder_down(st: PoolSt, who: Pid<PoolReply>, now: i64) -> PoolSt {
+        let ls = poolst_leases(st);
+        let hm = al_map_get_or(ls, who, None);
+        let mon = poolst_monitored(st);
+        let mon1 = (if mon.contains_key(who) { map_del(mon, who) } else { mon });
+        let origins1 = purge_waiters_all(poolst_origins(st), map_keys(poolst_origins(st)), who);
+        let st0 = poolst_with_monitored(
+            poolst_with_origins(
+                poolst_with_leases(st, (if hm.is_none() { ls } else { map_del(ls, who) })),
+                origins1
+            ),
+            mon1
+        );
+        if hm.is_none() {
+            st0
+        } else {
+            reclaim_leases_loop(st0, hm, map_keys(hm), now)
+        }
+    }
+
+    /// Handle PoolClose: close idle connections immediately, drain in-flight requests, and record close waiter.
+    // local
+    // !caps: (!io !actors !try)
+    fn coord_begin_close(st: PoolSt, reply_to: Pid<PoolReply>, tok: i64) -> PoolSt {
+        let origins1 = begin_close_origins(poolst_origins(st), map_keys(poolst_origins(st)));
+        let st1 = poolst_with_close_waiters(
+            poolst_with_closing(poolst_with_origins(st, origins1), true),
+            cons(cons(reply_to, tok), poolst_close_waiters(st))
+        );
+        st1
+    }
+
+    /// Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
+    // local
+    // !caps: (!io !actors !try)
+    fn pool_coord_loop(st: PoolSt) -> Symbol {
+        if (al_truthy(&(poolst_closing(st))) &&
+            al_truthy(&(origins_drained_p(poolst_origins(st), map_keys(poolst_origins(st)))))) {
+            ack_close_waiters(poolst_close_waiters(st), true);
+            sym("closed")
+        } else {
+            let now = net::acr_monotonic_ns();
+            let idle_ns = al_wrap((httppoolopts_max_idle_ms(poolst_opts(st)) * 1000000));
+            let st0 = if al_truthy(&(poolst_closing(st))) {
+                st
+            } else {
+                prune_all_origins(st, map_keys(poolst_origins(st)), now)
+            };
+            let nxt = if al_truthy(&(poolst_closing(st0))) {
+                0
+            } else {
+                next_evict_ns(poolst_origins(st0), map_keys(poolst_origins(st0)), idle_ns, 0)
+            };
+            let wait_ms = if (nxt == 0) {
+                60000
+            } else {
+                {
+                    let diff = al_wrap((nxt - now));
+                    if (diff <= 0) {
+                        1
+                    } else {
+                        al_wrap((al_wrap(al_div(diff, 1000000)) + 1))
+                    }
+                }
+            };
+            let __xar_msg = recv_timeout(wait_ms); // recv-match
+            match __xar_msg {
+                None => {
+                    pool_coord_loop(st0)
+                }
+                Some(__xar_m) => {
+                    if matches!(__xar_m, acr_http_pool::PoolCmd::PoolCheckout(..)) {
+                        let origin = __xar_m.origin;
+                        let h2_p = __xar_m.h2_p;
+                        let reply_to = __xar_m.reply_to;
+                        let tok = __xar_m.tok;
+                        let tnow = net::acr_monotonic_ns();
+                        pool_coord_loop(if al_truthy(&(h2_p)) {
+                            coord_checkout_h2(st0, origin, reply_to, tok, tnow)
+                        } else {
+                            coord_checkout_h1(st0, origin, reply_to, tok, tnow)
+                        })
+                    } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolWaitCancel(..)) {
+                        let origin = __xar_m.origin;
+                        let h2_p = __xar_m.h2_p;
+                        let who = __xar_m.reply_to;
+                        let tok = __xar_m.tok;
+                        pool_coord_loop(coord_cancel_wait(st0, origin, h2_p, who, tok))
+                    } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolReleaseH1(..)) {
+                        let origin = __xar_m.origin;
+                        let conn = __xar_m.conn;
+                        let connected = __xar_m.connected;
+                        let resumed = __xar_m.resumed;
+                        let stale_retry = __xar_m.stale_retry;
+                        let ticket = __xar_m.ticket;
+                        let holder = __xar_m.holder;
+                        let tok = __xar_m.tok;
+                        pool_coord_loop(coord_release_h1(st0, origin, conn, connected, resumed, stale_retry, ticket, holder, tok))
+                    } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolH2Register(..)) {
+                        let origin = __xar_m.origin;
+                        let client = __xar_m.client;
+                        let resumed = __xar_m.resumed;
+                        let ticket = __xar_m.ticket;
+                        let reply_to = __xar_m.reply_to;
+                        let conn_tok = __xar_m.conn_tok;
+                        let reg_tok = __xar_m.reg_tok;
+                        pool_coord_loop(coord_h2_register(st0, origin, client, resumed, ticket, reply_to, conn_tok, reg_tok, net::acr_monotonic_ns()))
+                    } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolH2Done(..)) {
+                        let origin = __xar_m.origin;
+                        let slot_id = __xar_m.slot_id;
+                        let health = __xar_m.health;
+                        let stale_retry = __xar_m.stale_retry;
+                        let holder = __xar_m.holder;
+                        let tok = __xar_m.tok;
+                        pool_coord_loop(coord_h2_done(st0, origin, slot_id, health, stale_retry, holder, tok, net::acr_monotonic_ns()))
+                    } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolStatsReq(..)) {
+                        let reply_to = __xar_m.reply_to;
+                        let tok = __xar_m.tok;
+                        let st1 = if al_truthy(&(poolst_closing(st0))) {
+                            st0
+                        } else {
+                            prune_all_origins(st0, map_keys(poolst_origins(st0)), net::acr_monotonic_ns())
+                        };
+                        safe_send(reply_to, acr_http_pool::PoolReply::PoolStatsRes(tok, build_stats(st1)));
+                        pool_coord_loop(st1)
+                    } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolClose(..)) {
+                        let reply_to = __xar_m.reply_to;
+                        let tok = __xar_m.tok;
+                        pool_coord_loop(coord_begin_close(st0, reply_to, tok))
+                    } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                        let p = head(tail(__xar_m));
+                        pool_coord_loop(coord_holder_down(st0, p, net::acr_monotonic_ns()))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str).
+    // local
+    fn flatten_resp_headers(hdrs: hp::Httpheaders, ks: Vec<String>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        if ks.is_none() {
+            acc
+        } else {
+            let k = head(ks);
+            let v = hdrs.get(k);
+            let sv = (if stringp(v) { v } else { (if pairp(v) { string_join(v, ", ") } else { "" }) });
+            flatten_resp_headers(hdrs, tail(ks), map_put(acc, k, sv))
+        }
+    }
+
+    /// Extract strongly-typed HttpPoolResp fields from an acr_http_client response record.
+    // local
+    fn resp_map_to_struct(m: hc::Httpclientresp, reused: bool, resumed: bool) -> HttpPoolResp {
+        let status = m.get(sym(":status"));
+        let hdrs0 = m.get(sym(":headers"));
+        let hdrs = flatten_resp_headers(hdrs0, map_keys(hdrs0), HashMap::new());
+        let body = m.get(sym(":body"));
+        make_httppoolresp(status, hdrs, body, reused, resumed, "http/1.1")
+    }
+
+    /// True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112.
+    // local
+    fn tls_resp_keep_alive_p(m: hc::Httpclientresp, rest_buf: String, method: String) -> bool {
+        let status = m.get(sym(":status"));
+        let ver = m.get(sym(":version"));
+        let hdrs = m.get(sym(":headers"));
+        let has_cl = hdrs.contains_key("content-length");
+        let has_te = hdrs.contains_key("transfer-encoding");
+        let no_body = (
+            (status == 101) ||
+            ((status == 204) || ((status == 304) || ((method == "HEAD") || (method == "CONNECT"))))
+        );
+        if (!al_truthy(&(no_body))) {
+            if al_truthy(&((if al_truthy(&(has_cl)) { has_cl } else { has_te }))) {
+                if (rest_buf.len() == 0) {
+                    if (!(al_truthy(&(has_te)) && (ver == "HTTP/1.0"))) {
+                        hp::http_should_keep_alive_p(ver, hdrs)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
+    // local
+    // !caps: !fs-ro
+    fn fresh_ticket_or_empty(ticket: String) -> String {
+        if (ticket.len() <= 36) {
+            ""
+        } else {
+            let now0 = asn1::x509_now_seconds();
+            let body = (&ticket[32..ticket.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let d0 = (if (now0 < 0) { None } else { psk::tls_psk_decode_client_ticket(body, now0) });
+            let d1 = if (d0.is_none() && (now0 >= 0)) {
+                psk::tls_psk_decode_client_ticket(body, al_wrap((now0 + 1)))
+            } else {
+                d0
+            };
+            if ((!d1.is_none()) &&
+                al_truthy(&(psk::tls_psk_client_fresh_p(d1, (if d0.is_none() { al_wrap((now0 + 1)) } else { now0 }))))) {
+                ticket
+            } else {
+                ""
+            }
+        }
+    }
+
+    /// Overlay keys from src onto dst.
+    // local
+    fn merge_sym_map(dst: HashMap<Symbol, String>, src: HashMap<Symbol, String>, ks: Vec<Symbol>) -> HashMap<Symbol, String> {
+        if ks.is_none() {
+            dst
+        } else {
+            merge_sym_map(map_put(dst, head(ks), src.get(head(ks))), src, tail(ks))
+        }
+    }
+
+    /// Merge caller TLS options with optional validated PSK ticket and ALPN override.
+    // local
+    // !caps: !fs-ro
+    fn build_tls_opts(base: HashMap<Symbol, String>, override_: Option<HashMap<Symbol, String>>, ticket: String, alpn: String) -> HashMap<Symbol, String> {
+        let m0 = (if override_.is_none() { base } else { merge_sym_map(base, override_, map_keys(override_)) });
+        let m1 = (if (alpn.len() > 0) { map_put(m0, sym("alpn"), alpn) } else { m0 });
+        let tkt = fresh_ticket_or_empty(ticket);
+        if (tkt.len() > 0) {
+            map_put(m1, sym("session-ticket"), tkt)
+        } else {
+            m1
+        }
+    }
+
+    /// Release an H1 connection back to coord, closing it locally if coord is unreachable.
+    // local
+    // !caps: (!io !actors !try)
+    fn send_release_h1(coord: Pid<PoolCmd>, origin: String, conn: Option<IdleConn>, connected: bool, resumed: bool, stale_retry: bool, ticket: String, me: Pid<PoolReply>, tok: i64) -> bool {
+        if al_truthy(&(safe_send(coord, acr_http_pool::PoolCmd::PoolReleaseH1(
+            origin,
+            conn,
+            connected,
+            resumed,
+            stale_retry,
+            ticket,
+            me,
+            tok
+        )))) {
+            true
+        } else {
+            if (!conn.is_none()) {
+                close_idle_conn(conn);
+            }
+            None
+        }
+    }
+
+    /// Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
+    /// Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+    // local
+    // !caps: !io
+    fn exchange_http(fd: i64, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, reused: bool) -> (Option<HttpPoolResp>, bool, bool) {
+        let w_ms = ms_left(deadline_ns);
+        if (w_ms <= 0) {
+            vec![None, None, None]
+        } else {
+            let wire = hc::format_http_request_wire(host, port, method, path, headers, body, true);
+            let nw = net::acr_tcp_write_opt(fd, wire, w_ms);
+            if (nw.is_none() || (!(nw == wire.len()))) {
+                vec![None, None, (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
+            } else {
+                let r_ms = ms_left(deadline_ns);
+                if (r_ms <= 0) {
+                    vec![None, None, None]
+                } else {
+                    let first = net::acr_tcp_read_opt(fd, 4096, r_ms);
+                    if ((!first.is_none()) && (first.len() == 0)) {
+                        vec![None, None, reused]
+                    } else if first.is_none() {
+                        vec![None, None, (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
+                    } else {
+                        let rem2 = ms_left(deadline_ns);
+                        let res = hc::read_http_response_loop(fd, first, method, (if (rem2 > 0) { rem2 } else { 1 }), 16);
+                        let rm = head(res);
+                        if rm.is_none() {
+                            vec![None, None, None]
+                        } else {
+                            vec![resp_map_to_struct(rm, reused, None), tail(res), None]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+    // local
+    // !caps: !io
+    fn exchange_https(conn: tls::Tlsconnection, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, reused: bool, resumed: bool) -> (Option<HttpPoolResp>, bool, tls::Tlsconnection, String, bool) {
+        if (ms_left(deadline_ns) <= 0) {
+            vec![None, None, conn, "", None]
+        } else {
+            let wire = hc::format_http_request_wire(host, port, method, path, headers, body, true);
+            let c2 = tls::acr_tls_write(conn, wire);
+            if c2.is_none() {
+                vec![None, None, conn, "", (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
+            } else {
+                let r_ms = ms_left(deadline_ns);
+                if (r_ms <= 0) {
+                    vec![None, None, c2, "", None]
+                } else {
+                    let rd = tls::acr_tls_read(c2, r_ms);
+                    if rd.is_none() {
+                        vec![None, None, c2, "", (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
+                    } else if (al_eq(tail(rd), sym("eof")) || (stringp(tail(rd)) && (tail(rd).len() == 0))) {
+                        vec![None, None, head(rd), tls::acr_tls_take_ticket(head(rd)), reused]
+                    } else if (!stringp(tail(rd))) {
+                        vec![None, None, head(rd), tls::acr_tls_take_ticket(head(rd)), None]
+                    } else {
+                        let rem2 = ms_left(deadline_ns);
+                        let rr = hc::tls_read_http_response_loop(head(rd), tail(rd), method, (if (rem2 > 0) { rem2 } else { 1 }), 16);
+                        let c3 = al_at(rr, 3);
+                        let rm = al_at(rr, 1);
+                        let tkt = tls::acr_tls_take_ticket(c3);
+                        if ((!(al_eq(al_at(rr, 0), sym("ok")))) || rm.is_none()) {
+                            vec![None, None, c3, tkt, None]
+                        } else {
+                            let ka = tls_resp_keep_alive_p(rm, al_at(rr, 2), method);
+                            vec![resp_map_to_struct(rm, reused, resumed), ka, c3, tkt, None]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
+    // local
+    // !caps: (!io !actors !try)
+    fn run_fresh_http(coord: Pid<PoolCmd>, origin: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, idle_ns: i64, stale_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
+        let c_ms = ms_left(deadline_ns);
+        let fd = (if (c_ms > 0) { net::acr_tcp_connect_opt(host, port, c_ms) } else { None });
+        if fd.is_none() {
+            send_release_h1(coord, origin, None, None, None, stale_retry, "", me, tok);
+            None
+        } else {
+            let ex = exchange_http(fd, host, port, method, path, headers, body, deadline_ns, None);
+            let resp = al_at(ex, 0);
+            let ka = al_at(ex, 1);
+            let ret_conn = if ((!resp.is_none()) && al_truthy(&(ka))) {
+                acr_http_pool::IdleConn::IdleTcp(fd, al_wrap((net::acr_monotonic_ns() + idle_ns)))
+            } else {
+                None
+            };
+            if ret_conn.is_none() {
+                net::acr_tcp_close(fd);
+            }
+            send_release_h1(coord, origin, ret_conn, true, None, stale_retry, "", me, tok);
+            resp
+        }
+    }
+
+    /// Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release.
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn run_fresh_https(coord: Pid<PoolCmd>, origin: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, idle_ns: i64, topts: HashMap<Symbol, String>, ticket: String, stale_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
+        let c_ms = ms_left(deadline_ns);
+        let sni = al_map_get_or(topts, sym("sni"), host);
+        let copts0 = build_tls_opts(topts, None, ticket, "http/1.1");
+        let copts = map_put(copts0, sym("timeout-ms"), (if (c_ms > 0) { c_ms } else { 1 }).to_string());
+        let conn = (if (c_ms > 0) { tls::acr_tls_connect_opts(host, port, sni, copts) } else { None });
+        if conn.is_none() {
+            send_release_h1(coord, origin, None, None, None, stale_retry, "", me, tok);
+            None
+        } else {
+            let resumed = tls::acr_tls_resumed(conn);
+            let ex = exchange_https(conn, host, port, method, path, headers, body, deadline_ns, None, resumed);
+            let resp = al_at(ex, 0);
+            let ka = al_at(ex, 1);
+            let c3 = al_at(ex, 2);
+            let tkt = al_at(ex, 3);
+            let ret_conn = if ((!resp.is_none()) && al_truthy(&(ka))) {
+                acr_http_pool::IdleConn::IdleTls(c3, al_wrap((net::acr_monotonic_ns() + idle_ns)))
+            } else {
+                None
+            };
+            if ret_conn.is_none() {
+                xa_try(
+                    (|| -> bool {
+                        tls::acr_tls_close(c3)
+                    })
+                );
+            }
+            send_release_h1(coord, origin, ret_conn, true, resumed, stale_retry, tkt, me, tok);
+            resp
+        }
+    }
+
+    /// Drain any racing H1 checkout reply delivered before PoolCancelAck, returning resources cleanly.
+    // local
+    // !caps: (!io !actors !try)
+    fn drain_cancel_h1(coord: Pid<PoolCmd>, origin: String, idle_ns: i64, me: Pid<PoolReply>, tok: i64) -> bool {
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_http_pool::PoolReply::PoolCancelAck(t0) if (t0 == tok) => {
+                        true
+                    }
+                    acr_http_pool::PoolReply::CheckoutTcp(t0, fd) if (t0 == tok) => {
+                        send_release_h1(coord, origin, acr_http_pool::IdleConn::IdleTcp(fd, al_wrap((net::acr_monotonic_ns() + idle_ns))), None, None, None, "", me, tok);
+                        drain_cancel_h1(coord, origin, idle_ns, me, tok)
+                    }
+                    acr_http_pool::PoolReply::CheckoutTls(t0, c, tkt) if (t0 == tok) => {
+                        send_release_h1(coord, origin, acr_http_pool::IdleConn::IdleTls(c, al_wrap((net::acr_monotonic_ns() + idle_ns))), None, None, None, tkt, me, tok);
+                        drain_cancel_h1(coord, origin, idle_ns, me, tok)
+                    }
+                    acr_http_pool::PoolReply::CheckoutFresh(t0, _) if (t0 == tok) => {
+                        send_release_h1(coord, origin, None, None, None, None, "", me, tok);
+                        drain_cancel_h1(coord, origin, idle_ns, me, tok)
+                    }
+                    acr_http_pool::PoolReply::CheckoutDenied(t0, _) if (t0 == tok) => {
+                        drain_cancel_h1(coord, origin, idle_ns, me, tok)
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset.
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn exec_h1(pool: HttpPool, origin: String, https_p: bool, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, topts: HashMap<Symbol, String>) -> Option<HttpPoolResp> {
+        let coord = httppool_coord(pool);
+        let idle_ns = al_wrap((httppoolopts_max_idle_ms(httppool_opts(pool)) * 1000000));
+        let tok = next_tok(pool);
+        let w_ms = ms_left(deadline_ns);
+        let me: Pid<PoolReply> = self_();
+        if ((tok < 0) ||
+            (w_ms <= 0) ||
+            (!(al_truthy(&(safe_send(coord, acr_http_pool::PoolCmd::PoolCheckout(origin, None, me, tok))))))) {
+            None
+        } else {
+            let co = {
+                let __xar_msg = recv_timeout(w_ms); // recv-match
+                match __xar_msg {
+                    None => {
+                        safe_send(coord, acr_http_pool::PoolCmd::PoolWaitCancel(origin, None, me, tok));
+                        drain_cancel_h1(coord, origin, idle_ns, me, tok);
+                        acr_http_pool::PoolReply::CheckoutDenied(tok, "checkout timeout")
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_http_pool::PoolReply::CheckoutTcp(t0, fd) if (t0 == tok) => {
+                                acr_http_pool::PoolReply::CheckoutTcp(t0, fd)
+                            }
+                            acr_http_pool::PoolReply::CheckoutTls(t0, c, tkt) if (t0 == tok) => {
+                                acr_http_pool::PoolReply::CheckoutTls(t0, c, tkt)
+                            }
+                            acr_http_pool::PoolReply::CheckoutFresh(t0, tkt) if (t0 == tok) => {
+                                acr_http_pool::PoolReply::CheckoutFresh(t0, tkt)
+                            }
+                            acr_http_pool::PoolReply::CheckoutDenied(t0, r) if (t0 == tok) => {
+                                acr_http_pool::PoolReply::CheckoutDenied(t0, r)
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            };
+            match co {
+                acr_http_pool::PoolReply::CheckoutFresh(_, tkt) => {
+                    if al_truthy(&(https_p)) {
+                        run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, topts, tkt, None, me, tok)
+                    } else {
+                        run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, None, me, tok)
+                    }
+                }
+                acr_http_pool::PoolReply::CheckoutTcp(_, fd) => {
+                    let ex = exchange_http(fd, host, port, method, path, headers, body, deadline_ns, true);
+                    let resp = al_at(ex, 0);
+                    let ka = al_at(ex, 1);
+                    let stale = al_at(ex, 2);
+                    if (!resp.is_none()) {
+                        let ret = if al_truthy(&(ka)) {
+                            acr_http_pool::IdleConn::IdleTcp(fd, al_wrap((net::acr_monotonic_ns() + idle_ns)))
+                        } else {
+                            None
+                        };
+                        if ret.is_none() {
+                            net::acr_tcp_close(fd);
+                        }
+                        send_release_h1(coord, origin, ret, None, None, None, "", me, tok);
+                        resp
+                    } else if (al_truthy(&(stale)) && al_truthy(&(idempotent_method_p(method))) && (ms_left(deadline_ns) > 0)) {
+                        net::acr_tcp_close(fd);
+                        run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, true, me, tok)
+                    } else {
+                        net::acr_tcp_close(fd);
+                        send_release_h1(coord, origin, None, None, None, None, "", me, tok);
+                        None
+                    }
+                }
+                acr_http_pool::PoolReply::CheckoutTls(_, conn, cached_tkt) => {
+                    let ex = exchange_https(conn, host, port, method, path, headers, body, deadline_ns, true, None);
+                    let resp = al_at(ex, 0);
+                    let ka = al_at(ex, 1);
+                    let c3 = al_at(ex, 2);
+                    let tkt = al_at(ex, 3);
+                    let stale = al_at(ex, 4);
+                    let best_tkt = (if (tkt.len() > 0) { tkt } else { cached_tkt });
+                    if (!resp.is_none()) {
+                        let ret = if al_truthy(&(ka)) {
+                            acr_http_pool::IdleConn::IdleTls(c3, al_wrap((net::acr_monotonic_ns() + idle_ns)))
+                        } else {
+                            None
+                        };
+                        if ret.is_none() {
+                            xa_try(
+                                (|| -> bool {
+                                    tls::acr_tls_close(c3)
+                                })
+                            );
+                        }
+                        send_release_h1(coord, origin, ret, None, None, None, best_tkt, me, tok);
+                        resp
+                    } else if (al_truthy(&(stale)) && al_truthy(&(idempotent_method_p(method))) && (ms_left(deadline_ns) > 0)) {
+                        xa_try(
+                            (|| -> bool {
+                                tls::acr_tls_close(c3)
+                            })
+                        );
+                        run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, topts, best_tkt, true, me, tok)
+                    } else {
+                        xa_try(
+                            (|| -> bool {
+                                tls::acr_tls_close(c3)
+                            })
+                        );
+                        send_release_h1(coord, origin, None, None, None, None, best_tkt, me, tok);
+                        None
+                    }
+                }
+                _ => {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns.
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn connect_h2_one(tls_p: bool, host: String, port: i64, topts: HashMap<Symbol, String>, ticket: String, deadline_ns: i64) -> (Option<h2::H2client>, bool, String) {
+        let c_ms = ms_left(deadline_ns);
+        if (c_ms <= 0) {
+            vec![None, None, ""]
+        } else if (!al_truthy(&(tls_p))) {
+            let fd = net::acr_tcp_connect_opt(host, port, c_ms);
+            if fd.is_none() {
+                vec![None, None, ""]
+            } else {
+                vec![
+                    h2::acr_h2_connect_transport_opts(
+                        h2::acr_h2_tcp_transport(fd),
+                        concat(host, ":", port.to_string()),
+                        "http",
+                        16777216
+                    ),
+                    None,
+                    ""
+                ]
+            }
+        } else {
+            let sni = al_map_get_or(topts, sym("sni"), host);
+            let copts0 = build_tls_opts(topts, None, ticket, "h2");
+            let copts = map_put(copts0, sym("timeout-ms"), c_ms.to_string());
+            let conn = tls::acr_tls_connect_opts(host, port, sni, copts);
+            if conn.is_none() {
+                vec![None, None, ""]
+            } else if (!(tls::acr_tls_alpn(conn) == "h2")) {
+                tls::acr_tls_close(conn);
+                vec![None, None, ""]
+            } else {
+                let resumed = tls::acr_tls_resumed(conn);
+                let tkt = tls::acr_tls_take_ticket(conn);
+                let sp = gt::tls_split(conn);
+                if sp.is_none() {
+                    vec![None, resumed, tkt]
+                } else {
+                    let auth = concat((if (sni.len() > 0) { sni } else { host }), ":", port.to_string());
+                    let cli = h2::acr_h2_connect_transport_opts(head(sp), auth, "https", 16777216);
+                    vec![cli, resumed, tkt]
+                }
+            }
+        }
+    }
+
+    /// Drain any racing H2 checkout reply delivered before PoolCancelAck, returning slots cleanly.
+    // local
+    // !caps: (!io !actors !try)
+    fn drain_cancel_h2(coord: Pid<PoolCmd>, origin: String, me: Pid<PoolReply>, tok: i64) -> bool {
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_http_pool::PoolReply::PoolCancelAck(t0) if (t0 == tok) => {
+                        true
+                    }
+                    acr_http_pool::PoolReply::CheckoutH2Use(t0, sid, _, _) if (t0 == tok) => {
+                        safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, sid, sym("ok"), None, me, tok));
+                        drain_cancel_h2(coord, origin, me, tok)
+                    }
+                    acr_http_pool::PoolReply::CheckoutH2Connect(t0, _) if (t0 == tok) => {
+                        safe_send(coord, acr_http_pool::PoolCmd::PoolH2Register(origin, None, None, "", me, tok, tok));
+                        drain_cancel_h2(coord, origin, me, tok)
+                    }
+                    acr_http_pool::PoolReply::CheckoutDenied(t0, _) if (t0 == tok) => {
+                        drain_cancel_h2(coord, origin, me, tok)
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain.
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn exec_h2(pool: HttpPool, origin: String, tls_p: bool, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, topts: HashMap<Symbol, String>, can_retry: bool) -> Option<HttpPoolResp> {
+        let coord = httppool_coord(pool);
+        let tok = next_tok(pool);
+        let w_ms = ms_left(deadline_ns);
+        let me: Pid<PoolReply> = self_();
+        if ((tok < 0) ||
+            (w_ms <= 0) ||
+            (!(al_truthy(&(safe_send(coord, acr_http_pool::PoolCmd::PoolCheckout(origin, true, me, tok))))))) {
+            None
+        } else {
+            let co = {
+                let __xar_msg = recv_timeout(w_ms); // recv-match
+                match __xar_msg {
+                    None => {
+                        safe_send(coord, acr_http_pool::PoolCmd::PoolWaitCancel(origin, true, me, tok));
+                        drain_cancel_h2(coord, origin, me, tok);
+                        acr_http_pool::PoolReply::CheckoutDenied(tok, "checkout timeout")
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_http_pool::PoolReply::CheckoutH2Use(t0, sid, cli, reused) if (t0 == tok) => {
+                                acr_http_pool::PoolReply::CheckoutH2Use(t0, sid, cli, reused)
+                            }
+                            acr_http_pool::PoolReply::CheckoutH2Connect(t0, tkt) if (t0 == tok) => {
+                                acr_http_pool::PoolReply::CheckoutH2Connect(t0, tkt)
+                            }
+                            acr_http_pool::PoolReply::CheckoutDenied(t0, r) if (t0 == tok) => {
+                                acr_http_pool::PoolReply::CheckoutDenied(t0, r)
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            };
+            match co {
+                acr_http_pool::PoolReply::CheckoutH2Connect(_, tkt) => {
+                    let cr = connect_h2_one(tls_p, host, port, topts, tkt, deadline_ns);
+                    let cli = al_at(cr, 0);
+                    let resumed = al_at(cr, 1);
+                    let tkt1 = al_at(cr, 2);
+                    let tok2 = next_tok(pool);
+                    let r_ms = ms_left(deadline_ns);
+                    if ((tok2 < 0) ||
+                        (!(al_truthy(&(safe_send(coord, acr_http_pool::PoolCmd::PoolH2Register(origin, cli, resumed, tkt1, me, tok, tok2))))))) {
+                        if (!cli.is_none()) {
+                            close_h2_async(cli);
+                        }
+                        None
+                    } else {
+                        let reg = {
+                            let __xar_msg = recv_timeout((if (r_ms > 0) { r_ms } else { 500 })); // recv-match
+                            match __xar_msg {
+                                None => {
+                                    acr_http_pool::PoolReply::CheckoutDenied(tok2, "register timeout")
+                                }
+                                Some(__xar_m) => {
+                                    match __xar_m {
+                                        acr_http_pool::PoolReply::CheckoutH2Use(t0, sid, c0, reused) if (t0 == tok2) => {
+                                            acr_http_pool::PoolReply::CheckoutH2Use(t0, sid, c0, reused)
+                                        }
+                                        acr_http_pool::PoolReply::CheckoutDenied(t0, r) if (t0 == tok2) => {
+                                            acr_http_pool::PoolReply::CheckoutDenied(t0, r)
+                                        }
+                                        _ => None
+                                    }
+                                }
+                            }
+                        };
+                        match reg {
+                            acr_http_pool::PoolReply::CheckoutH2Use(_, sid, c0, reused) => {
+                                run_h2_on_slot(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, sid, c0, reused, resumed, can_retry, me, tok2)
+                            }
+                            _ => {
+                                None
+                            }
+                        }
+                    }
+                }
+                acr_http_pool::PoolReply::CheckoutH2Use(_, sid, cli, reused) => {
+                    run_h2_on_slot(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, sid, cli, reused, None, can_retry, me, tok)
+                }
+                _ => {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Run one H2 request strictly within deadline-ns, cancelling the stream via RST_STREAM on timeout.
+    // local
+    // !caps: (!io !actors)
+    fn h2_request_until(cli: h2::H2client, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64) -> h2::H2result {
+        let a_ms = ms_left(deadline_ns);
+        if (a_ms <= 0) {
+            h2::h2err("request timeout")
+        } else {
+            let h = h2::acr_h2_request_async_within(cli, method, path, headers, body, a_ms);
+            let sid = h2::h2streamhandle_stream_id(h);
+            if (sid < 0) {
+                h2::h2err("stream failed to start")
+            } else {
+                let r_ms = ms_left(deadline_ns);
+                let r = (if (r_ms <= 0) { h2::h2err("request timeout") } else { h2::acr_h2_await(h, r_ms) });
+                let __xar_m = r;
+                if false {
+                    if (d == "request timeout") {
+                        h2::acr_h2_cancel_stream(cli, sid);
+                    }
+                    r
+                } else {
+                    r
+                }
+            }
+        }
+    }
+
+    /// Execute one HTTP/2 stream on a checked-out H2Slot:
+    ///   - per-stream timeout / RST_STREAM keeps the shared H2 connection healthy ('ok), never killing siblings
+    ///   - GOAWAY marks the slot draining ('drain) so sibling streams <= last-stream-id finish cleanly
+    ///   - fatal transport/protocol errors evict & close immediately ('dead)
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn run_h2_on_slot(pool: HttpPool, origin: String, tls_p: bool, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, topts: HashMap<Symbol, String>, slot_id: i64, cli: h2::H2client, reused: bool, resumed: bool, can_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
+        let coord = httppool_coord(pool);
+        let res = h2_request_until(cli, method, path, headers, body, deadline_ns);
+        let __xar_m = res;
+        if false {
+            safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("ok"), None, me, tok));
+            make_httppoolresp(status, hdrs, rbody, reused, resumed, "h2")
+        } else if false {
+            safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("ok"), None, me, tok));
+            None
+        } else if false {
+            let retry = if al_truthy(&(can_retry)) {
+                if al_truthy(&(reused)) {
+                    (if al_truthy(&(idempotent_method_p(method))) { (ms_left(deadline_ns) > 0) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("drain"), retry, me, tok));
+            if al_truthy(&(retry)) {
+                exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+            } else {
+                None
+            }
+        } else if false {
+            if (detail == "request timeout") {
+                safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("ok"), None, me, tok));
+                None
+            } else if (detail == "stream failed to start") {
+                let retry = (if al_truthy(&(can_retry)) { (ms_left(deadline_ns) > 0) } else { None });
+                safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("drain"), retry, me, tok));
+                if al_truthy(&(retry)) {
+                    exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+                } else {
+                    None
+                }
+            } else {
+                let retry = if al_truthy(&(can_retry)) {
+                    if al_truthy(&(reused)) {
+                        (if al_truthy(&(idempotent_method_p(method))) { (ms_left(deadline_ns) > 0) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("dead"), retry, me, tok));
+                if al_truthy(&(retry)) {
+                    exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Create a new actor-supervised persistent HTTP/1.1 + HTTPS/TLS-PSK + HTTP/2 connection pool.
+    // !caps: (!io !actors !try)
+    pub fn http_pool_new(opts: HttpPoolOpts) -> HttpPool {
+        let o = norm_opts(opts);
+        let st = make_poolst(
+            o,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        );
+        let coord = spawn(pool_coord_loop, vec![st]);
+        let tgen = spawn(
+            (|| {
+                monitor(coord);
+                tok_gen_loop(1, coord)
+            }),
+            None
+        );
+        make_httppool(coord, tgen, o)
+    }
+
+    /// Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+    /// Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+    // !caps: (!io !fs-ro !actors !try)
+    pub fn http_pool_request_opts(pool: HttpPool, scheme: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, timeout_ms: i64, tls_override: Option<HashMap<Symbol, String>>) -> Option<HttpPoolResp> {
+        let req_path = (if (path.len() > 0) { path } else { "/" });
+        let o = httppool_opts(pool);
+        let tmo = (if (timeout_ms > 0) { timeout_ms } else { httppoolopts_request_timeout_ms(o) });
+        let deadline_ns = al_wrap((net::acr_monotonic_ns() + al_wrap((tmo * 1000000))));
+        let topts = build_tls_opts(httppoolopts_tls_opts(o), tls_override, "", "");
+        let origin = origin_key_for(scheme, host, port, topts);
+        if (!(al_truthy(&(hp::http_token_range_p(method, 0, method.len()))) &&
+            al_truthy(&(hp::wire_atom_p(req_path))) &&
+            al_truthy(&(hp::wire_atom_p(host))) &&
+            (port > 0))) {
+            None
+        } else if (scheme == "http") {
+            exec_h1(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, topts)
+        } else if (scheme == "https") {
+            exec_h1(pool, origin, true, host, port, method, req_path, headers, body, deadline_ns, topts)
+        } else if (scheme == "h2c") {
+            exec_h2(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, topts, true)
+        } else if (scheme == "h2") {
+            exec_h2(pool, origin, true, host, port, method, req_path, headers, body, deadline_ns, topts, true)
+        } else {
+            None
+        }
+    }
+
+    /// Perform a pooled HTTP/HTTPS/H2 request using the pool's default timeout and TLS options.
+    // !caps: (!io !fs-ro !actors !try)
+    pub fn http_pool_request(pool: HttpPool, scheme: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String) -> Option<HttpPoolResp> {
+        http_pool_request_opts(pool, scheme, host, port, method, path, headers, body, 0, None)
+    }
+
+    /// Return a point-in-time HttpPoolStats snapshot (evicting expired idle sockets first).
+    // !caps: (!io !actors)
+    pub fn http_pool_stats(pool: HttpPool) -> HttpPoolStats {
+        let coord = httppool_coord(pool);
+        let tok = next_tok(pool);
+        let me: Pid<PoolReply> = self_();
+        if (tok < 0) {
+            make_httppoolstats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        } else {
+            send(coord, acr_http_pool::PoolCmd::PoolStatsReq(me, tok));
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    make_httppoolstats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_http_pool::PoolReply::PoolStatsRes(t0, st) if (t0 == tok) => {
+                            st
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gracefully close all idle HTTP/1.1, HTTPS, and H2 connections, drain in-flight requests without leaking fds,
+    /// and stop the pool coordinator.
+    // !caps: (!io !actors)
+    pub fn http_pool_close(pool: HttpPool) -> bool {
+        let coord = httppool_coord(pool);
+        let tok = next_tok(pool);
+        let me: Pid<PoolReply> = self_();
+        monitor(coord);
+        if (tok < 0) {
+            true
+        } else {
+            send(coord, acr_http_pool::PoolCmd::PoolClose(me, tok));
+            let ok = {
+                let __xar_msg = recv_timeout(10000); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if (matches!(__xar_m, acr_http_pool::PoolReply::PoolAck(..)) &&
+                            (|t0, ok0| (t0 == tok))(__xar_m.tok, __xar_m.ok)) {
+                            let t0 = __xar_m.tok;
+                            let ok0 = __xar_m.ok;
+                            {
+                                let __xar_msg_2 = recv_timeout(5000); // recv-match
+                                match __xar_msg_2 {
+                                    None => {
+                                        None;
+                                    }
+                                    Some(__xar_m_2) => {
+                                        if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
+                                            (|p| (p == coord))(head(tail(__xar_m_2)))) {
+                                            let p = head(tail(__xar_m_2));
+                                            true;
+                                        }
+                                    }
+                                }
+                            }
+                            ok0
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|p| (p == coord))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            true
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            send(httppool_tok_gen(pool), acr_http_pool::TokCmd::TokStop);
+            ok
+        }
+    }
+
+}
+

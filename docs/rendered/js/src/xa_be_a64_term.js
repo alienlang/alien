@@ -3682,6 +3682,7 @@ function xaBeA64ChkOneInst(ins, idx, errs) {
       case sym("csinc"):
       case sym("csinv"):
       case sym("csneg"):
+      case sym("fcsel-d"):
       {
         if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
           al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -4082,6 +4083,17 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
         return errs;
       } else {
         return cons(("invalid NEON movi operand at #" + al_str(idx)), errs);
+      }
+    }
+    case sym("fmov-di"):
+    {
+      if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+        al_truthy(xaBeA64ChkFxP(nth(2n, ins))) &&
+        (nth(2n, ins) >= 0n) &&
+        (nth(2n, ins) <= 255n))) {
+        return errs;
+      } else {
+        return cons(("invalid fmov immediate operand at #" + al_str(idx)), errs);
       }
     }
     default:

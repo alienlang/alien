@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# Emit alienpic.ambc and deterministic photo_0..5.png into examples/alienpic/ios/GeneratedResources/.
+# Emit alienpic.ambc (and optional --direct-arm64 Mach-O object) + photo_0..239.jpg into GeneratedResources/.
 set -euo pipefail
+
+DIRECT_ARM64=0
+for arg in "$@"; do
+  if [ "$arg" = "--direct-arm64" ]; then DIRECT_ARM64=1; fi
+done
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 IOS_DIR="$ROOT/examples/alienpic/ios"
@@ -16,6 +21,12 @@ mkdir -p "$OUT_DIR"
 
 echo "==> Compiling $APP_SRC -> $OUT_DIR/alienpic.ambc"
 "$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/mobile/emit_bytecode.aln" "$APP_SRC" "$OUT_DIR/alienpic.ambc"
+
+if [ "$DIRECT_ARM64" -eq 1 ]; then
+  echo "==> Emitting zero-clang Direct ARM64 Mach-O -> $OUT_DIR/alienpic_ios_arm64.o"
+  "$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/mobile/emit_arm64.aln" \
+    "$APP_SRC" "$OUT_DIR/alienpic_ios_arm64.o" am_aot ios wave3
+fi
 
 echo "==> Packaging AlienPic photo_0..239.jpg, avatar_0..11.jpg & 1024x1024 AppIcon"
 TMP_BIN="$(mktemp -d)"

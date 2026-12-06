@@ -173,7 +173,7 @@
                 (xav-a64-fx-p (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 63)
                 (xav-a64-fx-p (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 63))
          "" (cat fn-name "@" (str idx) ": invalid tst-bm operand")))
-      ((csel csinc csinv csneg)
+      ((csel csinc csinv csneg fcsel-d)
        (if (and (fx= n 5) (xav-a64-reg31-p (nth 1 ins)) (xav-a64-reg31-p (nth 2 ins))
                 (xav-a64-reg31-p (nth 3 ins)) (xav-a64-cc-p (nth 4 ins)))
          "" (cat fn-name "@" (str idx) ": invalid csel operand")))
@@ -295,6 +295,9 @@
          "" (cat fn-name "@" (str idx) ": invalid NEON lane operand"))))
     (v-movi0
      (if (and (fx= n 2) (xav-a64-reg31-p (nth 1 ins))) "" (cat fn-name "@" (str idx) ": invalid NEON movi0 operand")))
+    (fmov-di
+     (if (and (fx= n 3) (xav-a64-reg31-p (nth 1 ins)) (xav-a64-fx-p (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
+       "" (cat fn-name "@" (str idx) ": invalid fmov immediate operand")))
     (else (cat fn-name "@" (str idx) ": unknown or disallowed AArch64 opcode: " (str op)))))
 
 ;; Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
@@ -403,11 +406,11 @@
             str-rx str-rw str-rh str-rb str-rd str-rs str-rq
             stp-off stp-d-off stp-q-off stlr-x stlr-w stlr-h stlr-b
             ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx scvtf-dx
+            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
             cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt
             v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
-            v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0
+            v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
             v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
       ((bl blr) (fxor 262143 (xav-bit 30)))
@@ -448,11 +451,11 @@
             ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
             ldp-post ldp-off ldp-d-off ldp-q-off ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
             ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
-            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-xd fcvtzs-xd
+            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-xd fcvtzs-xd
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-xs fcvt-ds fcvt-sd
             cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt
             v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
-            v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0
+            v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
             v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
             v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
@@ -776,6 +779,10 @@
                     (and (fx= lo 8) (fx= (nth 1 ins) 29))
                     (and (fx= lo 16) (has (at st 15) (nth 1 ins)))))
            "")
+          ;; h.catch.enter writes the {previous catch top, x29} head of a record as one pair.
+          ((and (eq op 'stp-off) is-crec (fx= lo 0) (fx= (nth 2 ins) 29)
+                (not (fx= (fxand (at st 17) (xav-bit (nth 1 ins))) 0)))
+           "")
           (t (cat fn-name "@" (str idx) ": forbidden store escaping TC/frame/stack pointer to memory")))))))
 
 ;; Resolve a stack base register (`31`=SP, `29`=FP when framed, or `stk-ptrs`) to its entry-SP-relative offset.
@@ -785,6 +792,37 @@
     ((and (fx= base 29) (at st 1)) (values t (at st 3)))
     ((has (at st 15) base) (values t (get (at st 15) base)))
     (t (values nil 0))))
+
+;; Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
+;; handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
+(def- xav-a64-code-lbl-mark () -> i64 -1152921504606846975)
+
+;; True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
+;; provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
+(def- xav-a64-crec-field-ok-p ((rt i64) (f i64) (st vec)) -> bool
+  (cond
+    ((fx= f 0) (and (fx< rt 31) (not (fx= (fxand (at st 17) (xav-bit rt)) 0))))
+    ((fx= f 8) (fx= rt 29))
+    ((fx= f 16) (has (at st 15) rt))
+    ((fx= f 24) (and (has (at st 13) rt) (fx= (get (at st 13) rt) (xav-a64-code-lbl-mark))))
+    (t nil)))
+
+;; True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
+;; or the `stp-off` {previous top, x29} head at field 0.
+(def- xav-a64-crec-store-ok-p ((ins list) (f i64) (st vec)) -> bool
+  (cond
+    ((eq (car ins) 'str-x) (xav-a64-crec-field-ok-p (nth 1 ins) f st))
+    ((eq (car ins) 'stp-off)
+     (and (fx= f 0) (xav-a64-crec-field-ok-p (nth 1 ins) 0 st) (xav-a64-crec-field-ok-p (nth 2 ins) 8 st)))
+    (t nil)))
+
+;; True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+;; installs the TC initial catch frame (x28 + 8704).
+(def- xav-a64-catch-top-src-ok-p ((ins list) (st vec)) -> bool
+  (let ((rt (nth 1 ins)))
+    (and (eq (car ins) 'str-x) (fx< rt 31)
+         (or (not (fx= (fxand (fxor (at st 17) (at st 19)) (xav-bit rt)) 0))
+             (and (has (at st 14) rt) (fx= (get (at st 14) rt) 8704))))))
 
 ;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 ;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
@@ -813,7 +851,7 @@
                ((equal ins '(stp-pre 29 30 31 -2)) "")
                ((and (eq op 'stp-pre) (fx= base 31))
                 (let ((nsp (fx+ (at st 0) lo))
-                      (lim (if (at st 1) (at st 3) 0)))
+                      (lim (if (or (at st 1) (at st 2)) (at st 3) 0)))
                   (if (and (fx< lo 0) (fx= (fxand nsp 15) 0) (fx<= (fx+ nsp 16) lim))
                     "" (cat fn-name "@" (str idx) ": unbalanced or out-of-frame stp-pre on sp"))))
                ((or (fx= base 31) (fx= base 29) (has stk-ptrs base))
@@ -822,7 +860,7 @@
                   (bind (okb boff) (xav-a64-stk-base-off base st)
                     (let ((elo (fx+ boff lo))
                           (ehi (fx+ boff hi))
-                          (lim (if (at st 1) (at st 3) 0)))
+                          (lim (if (or (at st 1) (at st 2)) (at st 3) 0)))
                       (cond
                         ((and (fx= base 31) (not (fx= (fxand (at st 0) 15) 0)))
                          (cat fn-name "@" (str idx) ": unaligned stack pointer sp on sp-relative store"))
@@ -835,13 +873,21 @@
                 (let* ((boff (if (fx= base 28) 0 (get tc-ptrs base)))
                        (elo (fx+ boff lo))
                        (ehi (fx+ boff hi)))
-                  (if (xav-a64-tc-store-span-ok-p elo ehi strict-p)
-                    ""
-                    (cat fn-name "@" (str idx) ": forbidden write to private TC slot [x28 + " (str elo) "]"))))
+                  (cond
+                    ((not (xav-a64-tc-store-span-ok-p elo ehi strict-p))
+                     (cat fn-name "@" (str idx) ": forbidden write to private TC slot [x28 + " (str elo) "]"))
+                    ((and (fx< elo 8736) (fx> ehi 8704) (not (xav-a64-crec-store-ok-p ins (fx- elo 8704) st)))
+                     (cat fn-name "@" (str idx) ": unverified catch record field store at [x28 + " (str elo) "]"))
+                    ;; Any store overlapping the catch top word must be the whole word from a verified source (the span
+                    ;; allowlist already admits only the full 8-byte store; this keeps the rule if it ever widens).
+                    ((and (fx< elo 216) (fx> ehi 208)
+                          (or (not (fx= elo 208)) (not (fx= ehi 216)) (not (xav-a64-catch-top-src-ok-p ins st))))
+                     (cat fn-name "@" (str idx) ": catch top [x28 + 208] set to an unverified catch record"))
+                    (t ""))))
                ((and (fx< base 31) (not (fx= (fxand crec-m (xav-bit base)) 0)))
-                (if (and (eq op 'str-x) (or (fx= lo 0) (fx= lo 8) (fx= lo 16) (fx= lo 24)))
+                (if (xav-a64-crec-store-ok-p ins lo st)
                   ""
-                  (cat fn-name "@" (str idx) ": out-of-bounds store to catch record at offset " (str lo))))
+                  (cat fn-name "@" (str idx) ": unverified catch record field store at offset " (str lo))))
                ((and (fx< base 31)
                      (not (fx= (fxand (fxor unk-m (fxor (at st 17) (at st 18))) (xav-bit base)) 0)))
                 (cat fn-name "@" (str idx) ": store through unknown-offset frame/TC pointer x" (str base)))
@@ -1011,7 +1057,9 @@
          (if (and (fx< rd 31) (fx< rn 31) (not (fx= (fxand um (xav-bit rn)) 0)))
            (values (put ubnds rd (get ubnds rn)) (fxor um (xav-bit rd)))
            (xav-a64-ubnd-kill ubnds um wmask))))
-      ((and-bm and-bm0)
+      ;; Only the N=1 form bounds the value: an N=0 `and-bm0` mask with imms <= 30 is a 32-bit element replicated
+      ;; into both halves (imms 1 is 0x0000000300000003), so it proves nothing small.
+      (and-bm
        (let ((rd (nth 1 ins)) (immr (nth 3 ins)) (imms (nth 4 ins)))
          (if (and (fx< rd 31) (fx= immr 0) (fx>= imms 0) (fx<= imms 30))
            (values (put ubnds rd (fxshl 1 (fx+ imms 1))) (fxor um (xav-bit rd)))
@@ -1039,6 +1087,8 @@
 (def- xav-a64-step-consts ((ins list) (consts xai-int-int-map) (wmask i64)) -> xai-int-int-map
   (let ((op (car ins)))
     (cond
+      ((and (eq op 'adr-lbl) (fx< (nth 1 ins) 31) (xav-a64-local-lbl-p (nth 2 ins)))
+       (put consts (nth 1 ins) (xav-a64-code-lbl-mark)))
       ((and (eq op 'movz) (fx< (nth 1 ins) 31))
        (let* ((rd (nth 1 ins)) (imm (nth 2 ins)) (hw (nth 3 ins)))
          (if (fx<= hw 2) (put consts rd (fxshl imm (fx* hw 16))) (del consts rd))))
@@ -1075,9 +1125,16 @@
       ((and (eq op 'ldp-post) (fx= (nth 3 ins) 31))
        (let* ((d (fx* 8 (nth 4 ins)))
               (nsp (fx+ sp d)))
-         (if (and (fx> d 0) (fx= (fxand d 15) 0) (fx<= nsp (if fr fpo 0)))
-           (values t nsp fr fps fpo "")
-           (values nil sp fr fps fpo (cat fn-name "@" (str idx) ": unbalanced ldp-post on sp")))))
+         (cond
+           ;; Reloading x29/x30 from an arbitrary stack pair would hand `ret` or the frame any pushed value; only the
+           ;; canonical epilogue (above) and the verified catch-top spill `ldp-post 9 30` (its slot intact) may.
+           ((and (not (fx= (fxand wmask (fxor (xav-bit 29) (xav-bit 30))) 0))
+                 (not (and (equal ins '(ldp-post 9 30 31 2)) (not (fx= (fxand (at st 20) 4) 0))
+                           (fx< (at st 21) 0) (fx= sp (at st 21)))))
+            (values nil sp fr fps fpo (cat fn-name "@" (str idx) ": ldp-post reloads x29/x30 from an unverified stack slot")))
+           ((and (fx> d 0) (fx= (fxand d 15) 0) (fx<= nsp (if (or fr fps) fpo 0)))
+            (values t nsp fr fps fpo ""))
+           (t (values nil sp fr fps fpo (cat fn-name "@" (str idx) ": unbalanced ldp-post on sp"))))))
       ((equal ins '(mov-rr 29 31))
        (if (and fps (not fr) (fx= sp fpo))
          (values t sp t t fpo "")
@@ -1096,14 +1153,14 @@
            (cond
              ((not (fx= (fxand nsp 15) 0))
               (values nil sp fr fps fpo (cat fn-name "@" (str idx) ": unaligned stack pointer sp (" (str nsp) ")")))
-             ((fx> nsp (if fr fpo 0))
+             ((fx> nsp (if (or fr fps) fpo 0))
               (values nil sp fr fps fpo (cat fn-name "@" (str idx) ": stack pointer sp raised above frame base")))
              (t (values t nsp fr fps fpo ""))))))
       ((and (or (eq op 'sub-ext) (eq op 'add-ext)) (fx= (nth 1 ins) 31))
        (if (and (fx= (nth 2 ins) 31) (has consts (nth 3 ins)))
          (let* ((mag (get consts (nth 3 ins)))
                 (nsp (if (eq op 'sub-ext) (fx- sp mag) (fx+ sp mag))))
-           (if (and (fx> mag 0) (fx= (fxand nsp 15) 0) (fx<= nsp (if fr fpo 0)))
+           (if (and (fx> mag 0) (fx= (fxand nsp 15) 0) (fx<= nsp (if (or fr fps) fpo 0)))
              (values t nsp fr fps fpo "")
              (values nil sp fr fps fpo (cat fn-name "@" (str idx) ": unaligned or out-of-range sp ext adjustment"))))
          (values nil sp fr fps fpo (cat fn-name "@" (str idx) ": unknown dynamic sp adjustment"))))
@@ -1165,6 +1222,9 @@
             (fx> rbit 0))
        (bind (is-tc toff) (xav-a64-tc-base-off (nth 2 ins) tc-in)
          (cond
+           ((and (not is-tc) (eq op 'ldr-x) (fx= (nth 3 ins) 0) (fx< (nth 2 ins) 31)
+                 (not (fx= (fxand (fxor ctop-in crec-in) (xav-bit (nth 2 ins))) 0)))
+            (values tc0 stk0 (fxor unk0 rbit) (fxor ctop0 rbit) ccand0 crec0))
            ((not is-tc) (values tc0 stk0 unk0 ctop0 ccand0 crec0))
            ((and (eq op 'ldr-x) (fx= (fx+ toff (nth 3 ins)) 208))
             (values tc0 stk0 (fxor unk0 rbit) (fxor ctop0 rbit) ccand0 crec0))

@@ -178,7 +178,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> al_wrap((4 + Tl_3));
             false -> al_wrap((3 + Tl_3))
         end;
-        AlCase_23 when AlCase_23 =:= 152; AlCase_23 =:= 153; AlCase_23 =:= 154; AlCase_23 =:= 158; AlCase_23 =:= 159; AlCase_23 =:= 160; AlCase_23 =:= 179; AlCase_23 =:= 181; AlCase_23 =:= 192; AlCase_23 =:= 193; AlCase_23 =:= 194; AlCase_23 =:= 195 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_23 when AlCase_23 =:= 152; AlCase_23 =:= 153; AlCase_23 =:= 154; AlCase_23 =:= 158; AlCase_23 =:= 159; AlCase_23 =:= 160; AlCase_23 =:= 179; AlCase_23 =:= 181; AlCase_23 =:= 184; AlCase_23 =:= 185; AlCase_23 =:= 192; AlCase_23 =:= 193; AlCase_23 =:= 194; AlCase_23 =:= 195 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 5;
             false -> 4
         end;
@@ -617,12 +617,12 @@ xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc) ->
         178 -> xa_enc_gsbase_raw(3, al_nth(1, Ins), Acc);
         180 -> xa_enc_movdqu_xrip_raw(al_nth(1, Ins), al_nth(2, Ins), Vaddr, Lbls, Acc);
         181 -> xa_enc_xx_raw(102, 100, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        184 -> xa_enc_xx_raw(242, 93, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        185 -> xa_enc_xx_raw(242, 95, al_nth(1, Ins), al_nth(2, Ins), Acc);
         192 -> xa_enc_xx_raw(102, 212, al_nth(1, Ins), al_nth(2, Ins), Acc);
         193 -> xa_enc_xx_raw(102, 251, al_nth(1, Ins), al_nth(2, Ins), Acc);
         194 -> xa_enc_xx_raw(102, 92, al_nth(1, Ins), al_nth(2, Ins), Acc);
         195 -> xa_enc_xx_raw(102, 219, al_nth(1, Ins), al_nth(2, Ins), Acc);
-        184 -> error("xa-enc-inst-raw: op 184 is reserved/unsupported");
-        185 -> error("xa-enc-inst-raw: op 185 is reserved/unsupported");
         186 -> xa_enc_fence_raw(al_nth(1, Ins), Acc);
         187 -> xa_enc_idxop_disp_raw(
             1,

@@ -2011,13 +2011,14 @@
 (def xa-dump-air-a64-insts (insts)
   (if (null insts) "()" (xa-dump-air-a64-insts-loop insts (cons "(\n" nil))))
 
-;; Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
-(def xa-dump-air-a64-fns-loop (funcs fn-lbl-map data-map cmod target sv-m acc)
+;; Compile each AIR-L function to symbolic AArch64 MIR (with module no-heap-regs facts `nhr`, nil to disable) and
+;; serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+(def xa-dump-air-a64-fns-loop (funcs fn-lbl-map data-map cmod target sv-m nhr acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
     (let* ((afn (car funcs))
            (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-a64-compile-fn-with-tgt-sv afn fn-lbl-map data-map cmod nil t target sv-m)))
+           (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn fn-lbl-map data-map cmod nil t target sv-m nhr)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -2035,7 +2036,7 @@
                         (if noguard-p " t\n" " nil\n")
                         (xa-dump-air-a64-insts ir-list)
                         (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
-          (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m (cons entry acc)))))))
+          (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
 ;; `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
@@ -2055,7 +2056,8 @@
          (sv-m (xa-be-a64-compute-sv-lbls lfuncs fn-lbl-map))
          (sh (xa-air-print-mod hmod))
          (sl (xa-air-print-mod lmod))
-         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m (cons "(\n" nil)))
+         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
+                 (xa-be-a64-user-nhr-fns lfuncs cmod0b) (cons "(\n" nil)))
          (mode-str (if o2 "\"a64-o2\"" "\"a64\"")))
     (xa-cat5
       (xa-cat4 "(xa-air-a64-mir-dump " mode-str "\n" sh)
@@ -2095,7 +2097,7 @@
          (_chk (if (null (car vr)) (error (xa-air-drv-join-errs (nth 1 vr) "")) t))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-dump-air-a64-s-lbls routines (map)))
-         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil (cons "(\n" nil)))
+         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil)))
          (src (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir ")\n"))
          (_ (write-file out-path src)))
     "OK"))

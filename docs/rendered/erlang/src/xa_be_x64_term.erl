@@ -4161,9 +4161,7 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
                     (Op =:= 146) orelse
                     (Op =:= 147) orelse
                     (Op =:= 149) orelse
-                    (Op =:= 182) orelse
-                    (Op =:= 184) orelse
-                    (Op =:= 185)) of
+                    (Op =:= 182)) of
                     true -> al_cons(("opcode out of range 0..195 at #" ++ al_str(Idx)), Errs);
                     false -> case (Op =:= 191) of
                         true -> case (al_null(al_cdr(Ins)) orelse
@@ -4369,6 +4367,8 @@ xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs) ->
         (Op =:= 173) orelse
         (Op =:= 179) orelse
         (Op =:= 181) orelse
+        (Op =:= 184) orelse
+        (Op =:= 185) orelse
         (Op =:= 192) orelse
         (Op =:= 193) orelse
         (Op =:= 194) orelse

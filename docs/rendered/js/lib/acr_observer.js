@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 113 fns, 15 structs | 60 effectful]
+// [Alien pure view (js) | 112 fns, 15 structs | 60 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -180,9 +180,6 @@ class AcrObserver__ObsInternals {
     Object.freeze(this);
   }
 }
-
-/** Opaque HTTP server handle map returned by lib/acr_http.aln. */
-/** @typedef {ReadonlyMap<string, (bigint | AcrObserver__ObsTargetPid)>} AcrObserver__HttpSrvHandle */
 
 /**
  * Running observer instance handle returned by observer-start / observer-start-opts. router is the
@@ -2424,9 +2421,9 @@ function acr_observer__renderDashboardHtml(opts, wsPort, killToken) {
   );
 }
 
-/** Build an HTTP response map with standard security headers and JSON content-type. */
+/** Build an HTTP response record with standard security headers and JSON content-type. */
 // local
-/** @template W @param {bigint} status @param {string} body @returns {ReadonlyMap<string, W>} */
+/** @param {bigint} status @param {string} body @returns {http.Httpresp} */
 function acr_observer__httpJsonResp(status, body) {
   return http.acrHttpResponse(
     status,
@@ -2435,9 +2432,9 @@ function acr_observer__httpJsonResp(status, body) {
   );
 }
 
-/** Build an HTML HTTP response map with XSS-safe headers. */
+/** Build an HTML HTTP response record with XSS-safe headers. */
 // local
-/** @template W @param {bigint} status @param {string} body @returns {ReadonlyMap<string, W>} */
+/** @param {bigint} status @param {string} body @returns {http.Httpresp} */
 function acr_observer__httpHtmlResp(status, body) {
   return http.acrHttpResponse(
     status,
@@ -2446,13 +2443,13 @@ function acr_observer__httpHtmlResp(status, body) {
   );
 }
 
-/** Extract string field k from an HTTP request map with "" fallback. */
+/** Extract lowercase HTTP header hname from request record req, returning "" if absent. */
 // local
-/** @template V @param {ReadonlyMap<string, V>} req0 @param {string} k @returns {string} */
-function acr_observer__reqStr(req0, k) {
-  const req = ((0n === 1n) ? sym("req") : req0);
-  if (req.has(k)) {
-    const val = (req.get(k) ?? null);
+/** @param {http.Httpreq} req @param {string} hname @returns {string} */
+function acr_observer__reqHeader(req, hname) {
+  const hdrs = (req.get(sym(":headers")) ?? null);
+  if (hdrs.has(hname)) {
+    const val = (hdrs.get(hname) ?? null);
     if (stringp(val)) {
       return val;
     } else {
@@ -2463,46 +2460,16 @@ function acr_observer__reqStr(req0, k) {
   }
 }
 
-/** Extract lowercase HTTP header hname from request map req0, returning "" if absent. */
+/** Report whether request record req carries header hname at all, so an empty value is told apart from absence. */
 // local
-/** @template V @param {ReadonlyMap<string, V>} req0 @param {string} hname @returns {string} */
-function acr_observer__reqHeader(req0, hname) {
-  const req = ((0n === 1n) ? sym("req") : req0);
-  if (req.has(sym(":headers"))) {
-    const hdrs = (req.get(sym(":headers")) ?? null);
-    if ((mapp(hdrs) && hdrs.has(hname))) {
-      const val = (hdrs.get(hname) ?? null);
-      if (stringp(val)) {
-        return val;
-      } else {
-        return "";
-      }
-    } else {
-      return "";
-    }
-  } else {
-    return "";
-  }
-}
-
-/** Report whether request map req0 carries header hname at all, so an empty value is told apart from absence. */
-// local
-/** @template V @param {ReadonlyMap<string, V>} req0 @param {string} hname @returns {boolean} */
-function acr_observer__reqHasHeader(req0, hname) {
-  const req = ((0n === 1n) ? sym("req") : req0);
-  return (
-    req.has(sym(":headers"))
-      ? (() => {
-        const hdrs = (req.get(sym(":headers")) ?? null);
-        return (mapp(hdrs) && al_bool(hdrs.has(hname)));
-      })()
-      : null
-  );
+/** @param {http.Httpreq} req @param {string} hname @returns {boolean} */
+function acr_observer__reqHasHeader(req, hname) {
+  return al_bool((req.get(sym(":headers")) ?? null).has(hname));
 }
 
 /** Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable. */
 // local
-/** @template W @param {Pid<AcrObserver__ObsCmd>} engine @param {bigint} ref @param {AcrObserver__ObsCmd} cmd @caps (!actors !try) @returns {ReadonlyMap<string, W>} */
+/** @param {Pid<AcrObserver__ObsCmd>} engine @param {bigint} ref @param {AcrObserver__ObsCmd} cmd @caps (!actors !try) @returns {http.Httpresp} */
 function acr_observer__httpJsonRpcResp(engine, ref, cmd) {
   const body = acr_observer__rpcJsonOpt(engine, ref, cmd, 1500n);
   if ((body === null)) {
@@ -2514,7 +2481,7 @@ function acr_observer__httpJsonRpcResp(engine, ref, cmd) {
 
 /** Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing. */
 // local
-/** @template W @param {Pid<AcrObserver__ObsCmd>} engine @param {AcrObserver__ObsOpts} opts @param {string} killToken @param {string} query @param {string} origin @param {string} reqTok @caps (!io !actors !try) @returns {ReadonlyMap<string, W>} */
+/** @param {Pid<AcrObserver__ObsCmd>} engine @param {AcrObserver__ObsOpts} opts @param {string} killToken @param {string} query @param {string} origin @param {string} reqTok @caps (!io !actors !try) @returns {http.Httpresp} */
 function acr_observer__handleHttpKill(engine, opts, killToken, query, origin, reqTok) {
   if ((!al_truthy(acr_observer__obsoptsAllowKill(opts)))) {
     return acr_observer__httpJsonResp(403n, "{\"ok\":false,\"error\":\"kill_disabled\"}");
@@ -2563,11 +2530,11 @@ function acr_observer__handleHttpKill(engine, opts, killToken, query, origin, re
  * A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
  */
 // local
-/** @template V, W @param {Pid<AcrObserver__ObsCmd>} engine @param {AcrObserver__ObsOpts} opts @param {string} killToken @param {string} htmlBody @param {ReadonlyMap<string, V>} req @caps (!io !actors !try) @returns {ReadonlyMap<string, W>} */
+/** @param {Pid<AcrObserver__ObsCmd>} engine @param {AcrObserver__ObsOpts} opts @param {string} killToken @param {string} htmlBody @param {http.Httpreq} req @caps (!io !actors !try) @returns {http.Httpresp} */
 function acr_observer__obsHttpDispatch(engine, opts, killToken, htmlBody, req) {
-  const method = acr_observer__reqStr(req, sym(":method"));
-  const path = acr_observer__reqStr(req, sym(":path"));
-  const query = acr_observer__reqStr(req, sym(":query"));
+  const method = (req.get(sym(":method")) ?? null);
+  const path = (req.get(sym(":path")) ?? null);
+  const query = (req.get(sym(":query")) ?? null);
   if ((!(al_truthy(hostHeaderOkP(acr_observer__reqHasHeader(req, "host"), acr_observer__reqHeader(req, "host")))))) {
     return acr_observer__httpJsonResp(403n, "{\"ok\":false,\"error\":\"forbidden_host\"}");
   } else if ((al_equal(method, "GET") && al_equal(path, "/"))) {
@@ -2872,7 +2839,10 @@ function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
         ((req) => {
           return acr_observer__obsHttpDispatch(router, opts, activeToken, htmlBody, req);
         }),
-        new Map([[sym(":read-timeout-ms"), acr_observer__obsoptsReadTimeoutMs(opts)]])
+        (() => {
+          const hopts = new Map([[sym(":read-timeout-ms"), acr_observer__obsoptsReadTimeoutMs(opts)]]);
+          return hopts;
+        })()
       );
       if ((httpSrv === null)) {
         const sref = acr_observer__nextRpcRef();
@@ -2919,9 +2889,8 @@ function acr_observer__observerStop(o) {
   const me = self();
   const wsSrv = acr_observer__observerWsSrv(o);
   const router = acr_observer__observerRouter(o);
-  const hs = ((0n === 1n) ? sym("hs") : acr_observer__observerHttpSrv(o));
   const sref = acr_observer__nextRpcRef();
-  http.acrHttpStop(hs);
+  http.acrHttpStop(acr_observer__observerHttpSrv(o));
   if ((wsSrv === null)) {
     null;
   } else {

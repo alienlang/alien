@@ -1491,66 +1491,80 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
                     (xa_list_len(Vnames) =:= 1)) of
                     true -> R = xa_air_l_emit_sacc_inline(Fname, xa_air_l_nth_or_nil(Data, 8), al_car(Vnames), St0),
                     xa_air_l_return([ok, al_car(R)], InTail, WantMv, Kstk, al_cdr(R));
-                    false -> case (al_truthy(EffTail) andalso
-                        (not al_truthy(HasRg)) andalso
-                        al_truthy(RtyOk) andalso
-                        ((Retcnt =:= xa_air_l_st_retcnt(St0)) orelse
-                            ((Retcnt >= 0) andalso
-                                ((xa_air_l_st_retcnt(St0) < 0) orelse (Retcnt =< xa_air_l_st_retcnt(St0)))))) of
-                        true -> St1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, nil), St0),
-                        xa_air_l_cont([term], Kstk, St1);
-                        false -> case (al_truthy(EffTail) andalso is_list(Tg) andalso al_truthy(RtyOk)) of
-                            true -> St1_1 = xa_air_l_close_blk(
-                                xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, [["ret-guard", Tg]]),
-                                St0
-                            ),
-                            xa_air_l_cont([term], Kstk, St1_1);
-                            false -> case (Retcnt =:= 0) of
-                                true -> St1_2 = xa_air_l_emit_0("call", al_cons(['imm-sym', Fname], Vargs), St0),
-                                xa_air_l_return([mv, nil], InTail, WantMv, Kstk, St1_2);
-                                false -> case ((Retcnt =:= 1) andalso (CalleeRty =:= "f64")) of
-                                    true -> R_1 = xa_air_l_emit1("rf", "f64", "call", al_cons(['imm-sym', Fname], Vargs), St0),
-                                    B = xa_air_l_emit1_facts("r", "val", "h.f64.box", [[var, al_car(R_1)]], [["kind", "f64"]], al_cdr(R_1)),
-                                    xa_air_l_return([ok, al_car(B)], InTail, WantMv, Kstk, al_cdr(B));
-                                    false -> case (Retcnt =:= 1) of
-                                        true -> Rg0 = case ((is_list(CalleeRg) andalso CalleeRg =/= []) andalso al_null(al_cdr(CalleeRg))) of
-                                            true -> al_car(CalleeRg);
-                                            false -> nil
-                                        end,
-                                        R_2 = xa_air_l_emit_call1(Fname, Vargs, Rg0, St0),
-                                        xa_air_l_return(
-                                            [ok, al_car(R_2)],
-                                            InTail,
-                                            WantMv,
-                                            Kstk,
-                                            xa_air_l_sacc_note(al_car(R_2), Rg0, al_cdr(R_2))
-                                        );
-                                        false -> R_3 = xa_air_l_emit_mv(
-                                            "r",
-                                            xa_air_l_retcnt_capacity(Retcnt),
-                                            "call",
-                                            al_cons(['imm-sym', Fname], Vargs),
-                                            case (al_truthy(al_nth(6, Data)) andalso (Retcnt >= 2)) of
-                                                true -> [["mv-exact", true]];
+                    false -> case ((Retcnt =:= 1) andalso
+                        (Rcc =:= nil orelse Rcc =:= []) andalso
+                        (xa_list_len(Vnames) =:= 3) andalso
+                        al_truthy(xa_air_l_std_getor_call_p(Fname, xa_air_l_st_fnsigs(St0)))) of
+                        true -> R_1 = xa_air_l_emit1_attrs(
+                            "r",
+                            "val",
+                            "call",
+                            al_cons(['imm-sym', Fname], Vargs),
+                            [["std-getor", true]],
+                            St0
+                        ),
+                        xa_air_l_return([ok, al_car(R_1)], InTail, WantMv, Kstk, al_cdr(R_1));
+                        false -> case (al_truthy(EffTail) andalso
+                            (not al_truthy(HasRg)) andalso
+                            al_truthy(RtyOk) andalso
+                            ((Retcnt =:= xa_air_l_st_retcnt(St0)) orelse
+                                ((Retcnt >= 0) andalso
+                                    ((xa_air_l_st_retcnt(St0) < 0) orelse (Retcnt =< xa_air_l_st_retcnt(St0)))))) of
+                            true -> St1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, nil), St0),
+                            xa_air_l_cont([term], Kstk, St1);
+                            false -> case (al_truthy(EffTail) andalso is_list(Tg) andalso al_truthy(RtyOk)) of
+                                true -> St1_1 = xa_air_l_close_blk(
+                                    xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, [["ret-guard", Tg]]),
+                                    St0
+                                ),
+                                xa_air_l_cont([term], Kstk, St1_1);
+                                false -> case (Retcnt =:= 0) of
+                                    true -> St1_2 = xa_air_l_emit_0("call", al_cons(['imm-sym', Fname], Vargs), St0),
+                                    xa_air_l_return([mv, nil], InTail, WantMv, Kstk, St1_2);
+                                    false -> case ((Retcnt =:= 1) andalso (CalleeRty =:= "f64")) of
+                                        true -> R_2 = xa_air_l_emit1("rf", "f64", "call", al_cons(['imm-sym', Fname], Vargs), St0),
+                                        B = xa_air_l_emit1_facts("r", "val", "h.f64.box", [[var, al_car(R_2)]], [["kind", "f64"]], al_cdr(R_2)),
+                                        xa_air_l_return([ok, al_car(B)], InTail, WantMv, Kstk, al_cdr(B));
+                                        false -> case (Retcnt =:= 1) of
+                                            true -> Rg0 = case ((is_list(CalleeRg) andalso CalleeRg =/= []) andalso al_null(al_cdr(CalleeRg))) of
+                                                true -> al_car(CalleeRg);
                                                 false -> nil
                                             end,
-                                            St0
-                                        ),
-                                        xa_air_l_return(
-                                            [
-                                                mv,
-                                                al_car(R_3),
-                                                nil,
-                                                case (Retcnt < 0) of
-                                                    true -> "call";
+                                            R_3 = xa_air_l_emit_call1(Fname, Vargs, Rg0, St0),
+                                            xa_air_l_return(
+                                                [ok, al_car(R_3)],
+                                                InTail,
+                                                WantMv,
+                                                Kstk,
+                                                xa_air_l_sacc_note(al_car(R_3), Rg0, al_cdr(R_3))
+                                            );
+                                            false -> R_4 = xa_air_l_emit_mv(
+                                                "r",
+                                                xa_air_l_retcnt_capacity(Retcnt),
+                                                "call",
+                                                al_cons(['imm-sym', Fname], Vargs),
+                                                case (al_truthy(al_nth(6, Data)) andalso (Retcnt >= 2)) of
+                                                    true -> [["mv-exact", true]];
                                                     false -> nil
-                                                end
-                                            ],
-                                            InTail,
-                                            WantMv,
-                                            Kstk,
-                                            al_cdr(R_3)
-                                        )
+                                                end,
+                                                St0
+                                            ),
+                                            xa_air_l_return(
+                                                [
+                                                    mv,
+                                                    al_car(R_4),
+                                                    nil,
+                                                    case (Retcnt < 0) of
+                                                        true -> "call";
+                                                        false -> nil
+                                                    end
+                                                ],
+                                                InTail,
+                                                WantMv,
+                                                Kstk,
+                                                al_cdr(R_4)
+                                            )
+                                        end
                                     end
                                 end
                             end

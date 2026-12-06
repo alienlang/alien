@@ -1741,9 +1741,9 @@ function xalStT9cKernelNegs() {
 // local
 /** @caps !fs */
 function xalStPrepT9cTraits(leanBin, tmpDir, usePre) {
-  const negs = xalStT9cExtractNegs();
+  const negs = xalAppendFast(xalStT9cExtractNegs(), xalStT9cR55Negs());
   const allRej = xalStAllRejectedP(negs);
-  const allExt = xalStAllExtractedP(xalStT9cExtractPoss());
+  const allExt = xalStAllExtractedP(xalAppendFast(xalStT9cExtractPoss(), xalStT9cR55Poss()));
   const rejCnt = xalProperListLen(negs);
   const pres = xalParseLisp(xalStT9cPosSrc());
   if ((allRej === null)) {

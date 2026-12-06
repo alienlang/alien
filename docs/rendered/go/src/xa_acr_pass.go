@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 15 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1440,11 +1440,12 @@ func xaAcrPProcBlks(blocks any, i any, nb any, fnName any, userFns any, valtbl a
 }
 
 // Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-// Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-// safepoint, so no in-place proof may cross it.
+// Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+// writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+// ownership proof made before it.
 // local
 func xaAcrPProcFn(fn0 any, userFns any, preemptP any, pollInst any) any {
-	fn := func() any { if alTruthy(preemptP) { return xaAirPwfUncarryFn(fn0) }; return fn0 }()
+	fn := func() any { if alTruthy(preemptP) { return xaAirPwfUncarryFn(xaAirOptLoopUnforceFn(fn0)) }; return fn0 }()
 	fname := xaAirFnName(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
@@ -2124,10 +2125,8 @@ func xaAcrCfgStepJtbl(op any, ins any, jst any) any {
 		} else {
 			return nil
 		}
-	} else if (op == 2) {
-		dst := nth(1, ins)
-		base := nth(2, ins)
-		if (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (base == 5) && (!(nth(1, jst) == dst))) {
+	} else if ((op == 1) || ((op == 2) && (nth(2, ins) == 5))) {
+		if (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (!(nth(1, jst) == nth(1, ins)))) {
 			return jst
 		} else {
 			return nil
@@ -4551,6 +4550,34 @@ func xaAcrStCfgCases() any {
 	return xaAcrStAssert(alEq(alHead(jtOk), true), "exact jump-table wiring rejected a valid dispatch")
 }
 
+// In the load-to-jump window, only the whitelisted non-clobbering moves preserve the exact table edge.
+// local
+// !caps: !try
+func xaAcrStJtblMoveCases() any {
+	prefix := []any{
+		[]any{0, "xfn_jt_move"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "xjtbl_8"},
+		[]any{44, 11, 11, 0},
+	}
+	suffix := []any{[]any{60, 11}, []any{0, "xjta_b_3"}, []any{21}}
+	tables := xaSbPut("xjtbl_8", []any{"xjta_b_3"}, map[any]any{})
+	valid := xaAppendFast(
+		prefix,
+		alCons([]any{1, 0, 3}, alCons([]any{1, 1, 11}, alCons([]any{2, 10, 5, -16}, suffix))),
+	)
+	clobber := xaAppendFast(prefix, alCons([]any{1, 0, 3}, alCons([]any{1, 11, 3}, suffix)))
+	clobberMem := xaAppendFast(prefix, alCons([]any{2, 11, 5, -16}, suffix))
+	nonFrame := xaAppendFast(prefix, alCons([]any{2, 0, 11, 0}, suffix))
+	xaAcrStAssert(
+		alHead(xaAcrVerifyPostRaCfgOpts("jt_move", valid, tables)),
+		"unrelated moves invalidated a loaded jump table",
+	)
+	xaAcrStExpectCfgErrJt("jtbl-loaded-target-clobbered", "jt_move", clobber, tables)
+	xaAcrStExpectCfgErrJt("jtbl-restore-clobbers-target", "jt_move", clobberMem, tables)
+	return xaAcrStExpectCfgErrJt("jtbl-non-frame-load", "jt_move", nonFrame, tables)
+}
+
 // Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
 // local
 // !caps: !try
@@ -4750,6 +4777,7 @@ func xaAcrSelftestPass() any {
 	cv := alHead(r)
 	stats := alTail(r)
 	xaAcrStCfgCases()
+	xaAcrStJtblMoveCases()
 	xaAcrStInlinePollCases()
 	xaAcrStFrontFastPath()
 	return alCat("acr-pass-selftest ok: funcs=", alStr(alHead(cv)), " rewrites=", alStr(nth(1, stats)), " polls=", alStr(nth(2, stats)), " max_nonpoll=", alStr(alTail(cv)))

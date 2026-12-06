@@ -29,10 +29,10 @@ In `src/xa_air.aln`, define named capability mask helpers derived directly from 
 |---|---|---|---|---|---|---|---|---|
 | `x86-64-linux` | `x86_64-linux`, `x86-64` | `"x86-64"` | `"linux"` | `"elf64"` | `""` | `0` | `0` | `("x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable")` |
 | `aarch64-linux` | `arm64-linux`, `aarch64` | `"aarch64"` | `"linux"` | `"elf64"` | `""` | `0` | `0` | `("aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")` |
-| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` | `0` | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
+| `aarch64-apple-darwin` | `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` | `0` | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
 | `aarch64-apple-ios` | `arm64-ios` | `"aarch64"` | `"ios"` | `"macho64"` | `"_"` | `2` | `80` | `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")` |
 | `aarch64-apple-ios-sim` | `arm64-ios-sim` | `"aarch64"` | `"ios-sim"` | `"macho64"` | `"_"` | `7` | `80` | `("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")` |
-| `aarch64-linux-android` | `arm64-android`, `android-arm64` | `"aarch64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")` |
+| `aarch64-linux-android` | `aarch64-android`, `arm64-android`, `android-arm64` | `"aarch64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")` |
 | `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `"x86-64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("x86-64-linux-android" "android" "linux-kernel" "x86-64" "portable")` |
 | `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `"x86-64"` | `"windows"` | `"coff64"` | `""` | `0` | `64` | `("x86-64-pc-windows-msvc" "windows" "x86-64" "portable")` |
 | `wasm32-unknown-unknown` | `wasm32`, `wasm32-web` | `"wasm32"` | `"wasm"` | `"wasm32"` | `""` | `0` | `126` | `("wasm32-unknown-unknown" "wasm32" "portable")` |
@@ -153,7 +153,7 @@ To guarantee **100% soundness under moving Cheney copying GC** (zero dangling fr
 1. Every Wasm function that contains at least one safepoint (`l.alloc`, `l.call`, `l.call.ind`, `l.call.rt` that may allocate, or `call.ext` that may reenter; a direct call to a function of the no-collection set of section 4.5 is not one) reserves `K` shadow-stack slots on entry (checking `$shadow_sp + K*8 <= SHADOW_LIMIT`, trapping cleanly on overflow) and **zero-initializes** all `K` slots (`0` = fixnum 0 / non-pointer).
 2. **Spill-before & Reload-after every safepoint**:
    - Every SSA `val` value live across a safepoint is assigned a shadow-stack slot `s_i`.
-   - Immediately **before** the safepoint, live `val` locals are stored into `[frame_shadow_base + s_i*8]`.
+   - Immediately **before** the safepoint, live `val` locals are stored into `[frame_shadow_base + s_i*8]`, unless the slot already holds the local's current value on every path (section 4.5); a slot keeps its value after a reload, which is safe because every collection forwards each slot of a live frame and the arena-exit scrub clears the dead ones. Constants that are never heap pointers (fixnums, `nil`, static pointer-free literals) get no slot.
    - Immediately **after** the safepoint, EVERY live `val` local is **reloaded** from `[frame_shadow_base + s_i*8]`! (Thus if Cheney GC moved the object and updated the shadow slot, the Wasm local immediately receives the new To-Space address!)
    - **Rule P1 preserved**: raw untagged interior `ptr` values are forbidden across safepoints (already verified by `alien-ir-verify`).
 3. **GC Root Scanning (`rt_wasm_gc`)**:
@@ -185,7 +185,12 @@ To guarantee **100% soundness under moving Cheney copying GC** (zero dangling fr
 - **Dead-function shaking** (`xa-obj-wasm-pp-shake`): functions that no export, closure table slot or start function reaches are dropped after code generation, renumbering calls, exports, table elements and the name section.
 - **No-collection calls** (`xa-be-wasm-nogc-set`): a function collects when it has a safepoint other than a direct call to a known function, or calls or tail-calls one that collects (closure, host and unknown callees always collect). Direct calls to the other functions are not safepoints, so live `val`s are neither spilled nor reloaded around them.
 - **Branches**: a forward, argument-free conditional edge is a single `br_if`; when the true side falls through, the false side gets an inverted `br_if`.
-- On `examples/alien_os` (`--target wasm32-web -O2`) these passes cut the module from 894,005 B to 629,460 B (code section 771,720 B to 509,218 B, gzip -9 281,518 B to 200,856 B).
+- **Shadow slots keep their value**: a reload after a safepoint no longer zeroes the slot. Every collection forwards each slot of a live frame, and the arena-exit scrub clears the slots not live across `h.arena.exit` before `rt_arena_exit` rewinds, so a stale slot is always a valid root.
+- **Synced spills** (`xa-be-wasm-ssync-*`): a forward must-analysis skips the spill store of a val whose slot already holds its current local value on every path (after an earlier spill or reload, until a redefinition, block parameter or arena-exit scrub). Every live val is still reloaded after each safepoint.
+- **Constants**: an `h.const` of `nil` or a fixnum is rematerialized as an `i64.const` at its uses when that word is one LEB byte or has at most one use, as on native. Such constants, and static pointer-free literals (non-empty strings, boxed `f64`), get no shadow slot: they are never heap pointers, and static data never moves.
+- **Wasm runtime override**: `rt_fatal_str` keeps only the report and exit; wasm denies `!jit`, `!try` and `!actors`, so the sandbox, JIT-unwind, lock-release and catch dispatch paths are dead.
+- **Name section**: closure-entry thunks (`__thunk_<f>`) are left unnamed; the next frame already names the callee.
+- On `examples/alien_os` (`--target wasm32-web -O2`) these passes cut the module from 894,005 B to 629,460 B (code section 771,720 B to 509,218 B, gzip -9 281,518 B to 200,856 B). On the stateful `examples/alien_os/os_wasm_live.aln` kernel, the slot, constant, override and name changes cut the module from 882,254 B to 743,826 B (-15.7%).
 ---
 
 ## 5. Track D: Phase 3B Windows x86-64 (`x86-64-pc-windows-msvc`)

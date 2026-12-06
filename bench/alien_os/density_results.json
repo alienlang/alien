@@ -1,0 +1,935 @@
+{
+  "alien_compiler_sha256": "1377d937c2d5867571fff6d4239b6b23cea5d91687dff0cce527953b6a49f2f5",
+  "cpu_list": "44,45,46,47",
+  "cpu_model": "AMD EPYC-Genoa Processor",
+  "discarded_warmup_rounds": 1,
+  "gcc": "14.4.1",
+  "go": "go version go1.27.3 (Red Hat 1.27.3-1.el10) linux/amd64",
+  "host_isa": "x86-64",
+  "host_loadavg_after": "6.96 5.14 4.56",
+  "host_loadavg_before": "5.71 4.68 4.39",
+  "linux_release": "6.16.1",
+  "rounds": 7,
+  "schema": 2,
+  "thread_siblings_list": {
+    "44": "44",
+    "45": "45",
+    "46": "46",
+    "47": "47"
+  },
+  "workloads": [
+    {
+      "arms": [
+        {
+          "arm": "AlienOS L2 / ACR",
+          "isolation_tier": "ACR capability scope (Verified-MIR SIP prototype)",
+          "median": {
+            "coordinator_pss_kib": 2396,
+            "coordinator_rss_kib": 2400,
+            "guest_resident_kib": 0,
+            "launch_ms": 1.181299,
+            "launch_ns": 1181299,
+            "ping_ms": 1.076121,
+            "ping_ns": 1076121,
+            "pss_kib": 2396,
+            "pss_kib_per_domain": 2.396,
+            "pss_mib": 2.33984375,
+            "rss_kib": 2400,
+            "rss_kib_per_domain": 2.4,
+            "rss_mib": 2.34375
+          },
+          "runtime_env": [
+            "ALIEN_ACR_WORKERS=1",
+            "ALIEN_ACR_TC_CACHE=0"
+          ],
+          "samples": [
+            {
+              "coordinator_pss_kib": 2396,
+              "coordinator_rss_kib": 2400,
+              "guest_resident_kib": 0,
+              "launch_ns": 1145755,
+              "ping_ns": 1419347,
+              "pss_kib": 2396,
+              "rss_kib": 2400
+            },
+            {
+              "coordinator_pss_kib": 2396,
+              "coordinator_rss_kib": 2400,
+              "guest_resident_kib": 0,
+              "launch_ns": 1181299,
+              "ping_ns": 1081409,
+              "pss_kib": 2396,
+              "rss_kib": 2400
+            },
+            {
+              "coordinator_pss_kib": 2396,
+              "coordinator_rss_kib": 2400,
+              "guest_resident_kib": 0,
+              "launch_ns": 1144213,
+              "ping_ns": 1038744,
+              "pss_kib": 2396,
+              "rss_kib": 2400
+            },
+            {
+              "coordinator_pss_kib": 2400,
+              "coordinator_rss_kib": 2404,
+              "guest_resident_kib": 0,
+              "launch_ns": 1211964,
+              "ping_ns": 1048469,
+              "pss_kib": 2400,
+              "rss_kib": 2404
+            },
+            {
+              "coordinator_pss_kib": 2392,
+              "coordinator_rss_kib": 2396,
+              "guest_resident_kib": 0,
+              "launch_ns": 1208910,
+              "ping_ns": 1076121,
+              "pss_kib": 2392,
+              "rss_kib": 2396
+            },
+            {
+              "coordinator_pss_kib": 2392,
+              "coordinator_rss_kib": 2396,
+              "guest_resident_kib": 0,
+              "launch_ns": 1960051,
+              "ping_ns": 1064111,
+              "pss_kib": 2392,
+              "rss_kib": 2396
+            },
+            {
+              "coordinator_pss_kib": 2400,
+              "coordinator_rss_kib": 2404,
+              "guest_resident_kib": 0,
+              "launch_ns": 1162710,
+              "ping_ns": 1863206,
+              "pss_kib": 2400,
+              "rss_kib": 2404
+            }
+          ],
+          "status": "measured",
+          "sweep_max_in_flight": 1000,
+          "sweep_mode": "batched"
+        },
+        {
+          "arm": "AlienOS L1 / KVM",
+          "isolation_tier": "Hardware MMU CR3",
+          "median": {
+            "coordinator_pss_kib": 24338,
+            "coordinator_rss_kib": 25588,
+            "cr3_domain_loads": 3001,
+            "guest_resident_kib": 24180,
+            "launch_ms": 140.21889,
+            "launch_ns": 140218890,
+            "ping_ms": 0.904639,
+            "ping_ns": 904639,
+            "pss_kib": 24338,
+            "pss_kib_per_domain": 24.338,
+            "pss_mib": 23.767578125,
+            "rss_kib": 25588,
+            "rss_kib_per_domain": 25.588,
+            "rss_mib": 24.98828125
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "coordinator_pss_kib": 24334,
+              "coordinator_rss_kib": 25584,
+              "cr3_domain_loads": 3001,
+              "guest_resident_kib": 24180,
+              "launch_ns": 153584744,
+              "ping_ns": 904639,
+              "pss_kib": 24334,
+              "rss_kib": 25584
+            },
+            {
+              "coordinator_pss_kib": 24334,
+              "coordinator_rss_kib": 25588,
+              "cr3_domain_loads": 3001,
+              "guest_resident_kib": 24180,
+              "launch_ns": 133047028,
+              "ping_ns": 901083,
+              "pss_kib": 24334,
+              "rss_kib": 25588
+            },
+            {
+              "coordinator_pss_kib": 24338,
+              "coordinator_rss_kib": 25588,
+              "cr3_domain_loads": 3001,
+              "guest_resident_kib": 24180,
+              "launch_ns": 129191688,
+              "ping_ns": 926452,
+              "pss_kib": 24338,
+              "rss_kib": 25588
+            },
+            {
+              "coordinator_pss_kib": 24334,
+              "coordinator_rss_kib": 25580,
+              "cr3_domain_loads": 3001,
+              "guest_resident_kib": 24180,
+              "launch_ns": 139846992,
+              "ping_ns": 970789,
+              "pss_kib": 24334,
+              "rss_kib": 25580
+            },
+            {
+              "coordinator_pss_kib": 24343,
+              "coordinator_rss_kib": 25724,
+              "cr3_domain_loads": 3001,
+              "guest_resident_kib": 24180,
+              "launch_ns": 140218890,
+              "ping_ns": 899421,
+              "pss_kib": 24343,
+              "rss_kib": 25724
+            },
+            {
+              "coordinator_pss_kib": 24343,
+              "coordinator_rss_kib": 25724,
+              "cr3_domain_loads": 3001,
+              "guest_resident_kib": 24180,
+              "launch_ns": 140579592,
+              "ping_ns": 975065,
+              "pss_kib": 24343,
+              "rss_kib": 25724
+            },
+            {
+              "coordinator_pss_kib": 24340,
+              "coordinator_rss_kib": 25756,
+              "cr3_domain_loads": 3001,
+              "guest_resident_kib": 24180,
+              "launch_ns": 141824862,
+              "ping_ns": 901093,
+              "pss_kib": 24340,
+              "rss_kib": 25756
+            }
+          ],
+          "status": "measured",
+          "sweep_max_in_flight": 1,
+          "sweep_mode": "serial"
+        },
+        {
+          "arm": "Linux",
+          "isolation_tier": "Linux OS Process",
+          "median": {
+            "coordinator_pss_kib": 154,
+            "coordinator_rss_kib": 1664,
+            "guest_resident_kib": 0,
+            "launch_ms": 139.242618,
+            "launch_ns": 139242618,
+            "ping_ms": 5.34059,
+            "ping_ns": 5340590,
+            "pss_kib": 6757,
+            "pss_kib_per_domain": 6.757,
+            "pss_mib": 6.5986328125,
+            "rss_kib": 12252,
+            "rss_kib_per_domain": 12.252,
+            "rss_mib": 11.96484375
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "coordinator_pss_kib": 148,
+              "coordinator_rss_kib": 1588,
+              "guest_resident_kib": 0,
+              "launch_ns": 136529223,
+              "ping_ns": 5624748,
+              "pss_kib": 6832,
+              "rss_kib": 12272
+            },
+            {
+              "coordinator_pss_kib": 157,
+              "coordinator_rss_kib": 1664,
+              "guest_resident_kib": 0,
+              "launch_ns": 127985240,
+              "ping_ns": 4706595,
+              "pss_kib": 6709,
+              "rss_kib": 12216
+            },
+            {
+              "coordinator_pss_kib": 149,
+              "coordinator_rss_kib": 1720,
+              "guest_resident_kib": 0,
+              "launch_ns": 144826383,
+              "ping_ns": 5340590,
+              "pss_kib": 6681,
+              "rss_kib": 12252
+            },
+            {
+              "coordinator_pss_kib": 157,
+              "coordinator_rss_kib": 1696,
+              "guest_resident_kib": 0,
+              "launch_ns": 140759602,
+              "ping_ns": 4578272,
+              "pss_kib": 6757,
+              "rss_kib": 12296
+            },
+            {
+              "coordinator_pss_kib": 152,
+              "coordinator_rss_kib": 1596,
+              "guest_resident_kib": 0,
+              "launch_ns": 136240058,
+              "ping_ns": 5490165,
+              "pss_kib": 6788,
+              "rss_kib": 12232
+            },
+            {
+              "coordinator_pss_kib": 157,
+              "coordinator_rss_kib": 1600,
+              "guest_resident_kib": 0,
+              "launch_ns": 139242618,
+              "ping_ns": 4503560,
+              "pss_kib": 6709,
+              "rss_kib": 12152
+            },
+            {
+              "coordinator_pss_kib": 154,
+              "coordinator_rss_kib": 1760,
+              "guest_resident_kib": 0,
+              "launch_ns": 144606372,
+              "ping_ns": 5461792,
+              "pss_kib": 6858,
+              "rss_kib": 12464
+            }
+          ],
+          "status": "measured",
+          "sweep_max_in_flight": 1000,
+          "sweep_mode": "batched"
+        },
+        {
+          "arm": "Go",
+          "isolation_tier": "Shared-AS Goroutine",
+          "median": {
+            "coordinator_pss_kib": 5204,
+            "coordinator_rss_kib": 5212,
+            "guest_resident_kib": 0,
+            "launch_ms": 1.494451,
+            "launch_ns": 1494451,
+            "ping_ms": 0.471619,
+            "ping_ns": 471619,
+            "pss_kib": 5204,
+            "pss_kib_per_domain": 5.204,
+            "pss_mib": 5.08203125,
+            "rss_kib": 5212,
+            "rss_kib_per_domain": 5.212,
+            "rss_mib": 5.08984375
+          },
+          "runtime_env": [
+            "GOMAXPROCS=4"
+          ],
+          "samples": [
+            {
+              "coordinator_pss_kib": 5124,
+              "coordinator_rss_kib": 5132,
+              "guest_resident_kib": 0,
+              "launch_ns": 1319015,
+              "ping_ns": 274423,
+              "pss_kib": 5124,
+              "rss_kib": 5132
+            },
+            {
+              "coordinator_pss_kib": 5268,
+              "coordinator_rss_kib": 5276,
+              "guest_resident_kib": 0,
+              "launch_ns": 1690064,
+              "ping_ns": 400883,
+              "pss_kib": 5268,
+              "rss_kib": 5276
+            },
+            {
+              "coordinator_pss_kib": 5192,
+              "coordinator_rss_kib": 5200,
+              "guest_resident_kib": 0,
+              "launch_ns": 1490773,
+              "ping_ns": 510568,
+              "pss_kib": 5192,
+              "rss_kib": 5200
+            },
+            {
+              "coordinator_pss_kib": 5288,
+              "coordinator_rss_kib": 5296,
+              "guest_resident_kib": 0,
+              "launch_ns": 1494451,
+              "ping_ns": 471619,
+              "pss_kib": 5288,
+              "rss_kib": 5296
+            },
+            {
+              "coordinator_pss_kib": 5204,
+              "coordinator_rss_kib": 5212,
+              "guest_resident_kib": 0,
+              "launch_ns": 1451685,
+              "ping_ns": 498100,
+              "pss_kib": 5204,
+              "rss_kib": 5212
+            },
+            {
+              "coordinator_pss_kib": 5184,
+              "coordinator_rss_kib": 5192,
+              "guest_resident_kib": 0,
+              "launch_ns": 1513308,
+              "ping_ns": 477429,
+              "pss_kib": 5184,
+              "rss_kib": 5192
+            },
+            {
+              "coordinator_pss_kib": 5256,
+              "coordinator_rss_kib": 5264,
+              "guest_resident_kib": 0,
+              "launch_ns": 1531166,
+              "ping_ns": 351540,
+              "pss_kib": 5256,
+              "rss_kib": 5264
+            }
+          ],
+          "status": "measured",
+          "sweep_max_in_flight": 1000,
+          "sweep_mode": "batched"
+        },
+        {
+          "arm": "C pthreads",
+          "isolation_tier": "Shared-AS Thread",
+          "median": {
+            "coordinator_pss_kib": 8642,
+            "coordinator_rss_kib": 10180,
+            "guest_resident_kib": 0,
+            "launch_ms": 26.160413,
+            "launch_ns": 26160413,
+            "ping_ms": 15.318821,
+            "ping_ns": 15318821,
+            "pss_kib": 8642,
+            "pss_kib_per_domain": 8.642,
+            "pss_mib": 8.439453125,
+            "rss_kib": 10180,
+            "rss_kib_per_domain": 10.18,
+            "rss_mib": 9.94140625
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "coordinator_pss_kib": 8644,
+              "coordinator_rss_kib": 10080,
+              "guest_resident_kib": 0,
+              "launch_ns": 20090174,
+              "ping_ns": 15218700,
+              "pss_kib": 8644,
+              "rss_kib": 10080
+            },
+            {
+              "coordinator_pss_kib": 8638,
+              "coordinator_rss_kib": 10208,
+              "guest_resident_kib": 0,
+              "launch_ns": 26160413,
+              "ping_ns": 14600279,
+              "pss_kib": 8638,
+              "rss_kib": 10208
+            },
+            {
+              "coordinator_pss_kib": 8642,
+              "coordinator_rss_kib": 10180,
+              "guest_resident_kib": 0,
+              "launch_ns": 23183371,
+              "ping_ns": 15318821,
+              "pss_kib": 8642,
+              "rss_kib": 10180
+            },
+            {
+              "coordinator_pss_kib": 8642,
+              "coordinator_rss_kib": 10212,
+              "guest_resident_kib": 0,
+              "launch_ns": 24996199,
+              "ping_ns": 16253399,
+              "pss_kib": 8642,
+              "rss_kib": 10212
+            },
+            {
+              "coordinator_pss_kib": 8642,
+              "coordinator_rss_kib": 10248,
+              "guest_resident_kib": 0,
+              "launch_ns": 30437481,
+              "ping_ns": 13817020,
+              "pss_kib": 8642,
+              "rss_kib": 10248
+            },
+            {
+              "coordinator_pss_kib": 8640,
+              "coordinator_rss_kib": 10084,
+              "guest_resident_kib": 0,
+              "launch_ns": 31393900,
+              "ping_ns": 16659179,
+              "pss_kib": 8640,
+              "rss_kib": 10084
+            },
+            {
+              "coordinator_pss_kib": 8637,
+              "coordinator_rss_kib": 10176,
+              "guest_resident_kib": 0,
+              "launch_ns": 30630622,
+              "ping_ns": 19053713,
+              "pss_kib": 8637,
+              "rss_kib": 10176
+            }
+          ],
+          "status": "measured",
+          "sweep_max_in_flight": 1000,
+          "sweep_mode": "batched"
+        }
+      ],
+      "id": "density_1000",
+      "memory_scope": "Linux process PSS/RSS exclude VmPTE and kernel stacks; KVM VMM PSS/RSS include guest page tables and exclude host kernel allocations.",
+      "operations": 1000
+    },
+    {
+      "arms": [
+        {
+          "arm": "AlienOS L2 / ACR",
+          "isolation_tier": "ACR capability scope (Verified-MIR SIP prototype)",
+          "median": {
+            "elapsed_ns": 18794404,
+            "p50_ns": 330,
+            "p50_us": 0.33,
+            "p99_ns": 421,
+            "p99_us": 0.421,
+            "requests_per_s": 2660366.3516012533
+          },
+          "runtime_env": [
+            "ALIEN_ACR_WORKERS=1",
+            "ALIEN_ACR_TC_CACHE=1024"
+          ],
+          "samples": [
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 18794404,
+              "p50_ns": 330,
+              "p99_ns": 421
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 18885491,
+              "p50_ns": 331,
+              "p99_ns": 421
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 18778520,
+              "p50_ns": 330,
+              "p99_ns": 421
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 19388098,
+              "p50_ns": 331,
+              "p99_ns": 491
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 18913313,
+              "p50_ns": 331,
+              "p99_ns": 421
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 18715905,
+              "p50_ns": 330,
+              "p99_ns": 421
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 18692800,
+              "p50_ns": 330,
+              "p99_ns": 421
+            }
+          ],
+          "status": "measured"
+        },
+        {
+          "arm": "AlienOS L1 / KVM",
+          "isolation_tier": "Hardware MMU CR3",
+          "median": {
+            "elapsed_ns": 190165285,
+            "p50_ns": 3675,
+            "p50_us": 3.675,
+            "p99_ns": 4176,
+            "p99_us": 4.176,
+            "requests_per_s": 262929.16711901437
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 190165285,
+              "p50_ns": 3675,
+              "p99_ns": 4146
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 191405969,
+              "p50_ns": 3685,
+              "p99_ns": 4086
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 188900436,
+              "p50_ns": 3635,
+              "p99_ns": 4176
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 191082243,
+              "p50_ns": 3685,
+              "p99_ns": 4276
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 189413676,
+              "p50_ns": 3665,
+              "p99_ns": 4116
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 190202391,
+              "p50_ns": 3645,
+              "p99_ns": 4206
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 189992316,
+              "p50_ns": 3685,
+              "p99_ns": 4276
+            }
+          ],
+          "status": "measured"
+        },
+        {
+          "arm": "Linux",
+          "isolation_tier": "Linux OS Process",
+          "median": {
+            "elapsed_ns": 1564265462,
+            "p50_ns": 31857,
+            "p50_us": 31.857,
+            "p99_ns": 41272,
+            "p99_us": 41.272,
+            "requests_per_s": 31963.884145388107
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1570949515,
+              "p50_ns": 31668,
+              "p99_ns": 41372
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1592524493,
+              "p50_ns": 32408,
+              "p99_ns": 41873
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1553354257,
+              "p50_ns": 30257,
+              "p99_ns": 40511
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1634548116,
+              "p50_ns": 32820,
+              "p99_ns": 42584
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1564265462,
+              "p50_ns": 32569,
+              "p99_ns": 41272
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1552760011,
+              "p50_ns": 31857,
+              "p99_ns": 40911
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1537802104,
+              "p50_ns": 30556,
+              "p99_ns": 40080
+            }
+          ],
+          "status": "measured"
+        },
+        {
+          "arm": "Go",
+          "isolation_tier": "Shared-AS Goroutine",
+          "median": {
+            "elapsed_ns": 41024959,
+            "p50_ns": 620,
+            "p50_us": 0.62,
+            "p99_ns": 4286,
+            "p99_us": 4.286,
+            "requests_per_s": 1218770.2612938627
+          },
+          "runtime_env": [
+            "GOMAXPROCS=4"
+          ],
+          "samples": [
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 40428512,
+              "p50_ns": 701,
+              "p99_ns": 3736
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 41542018,
+              "p50_ns": 620,
+              "p99_ns": 4436
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 41024959,
+              "p50_ns": 612,
+              "p99_ns": 4196
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 41250389,
+              "p50_ns": 611,
+              "p99_ns": 4496
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 41032231,
+              "p50_ns": 611,
+              "p99_ns": 4367
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 40616105,
+              "p50_ns": 621,
+              "p99_ns": 3675
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 40692920,
+              "p50_ns": 701,
+              "p99_ns": 4286
+            }
+          ],
+          "status": "measured"
+        },
+        {
+          "arm": "C pthreads",
+          "isolation_tier": "Shared-AS Thread",
+          "median": {
+            "elapsed_ns": 1783296454,
+            "p50_ns": 34763,
+            "p50_us": 34.763,
+            "p99_ns": 45088,
+            "p99_us": 45.088,
+            "requests_per_s": 28037.96300264499
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1826585582,
+              "p50_ns": 35845,
+              "p99_ns": 46119
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1794454041,
+              "p50_ns": 35063,
+              "p99_ns": 45088
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1796984291,
+              "p50_ns": 34882,
+              "p99_ns": 45698
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1783296454,
+              "p50_ns": 34763,
+              "p99_ns": 45158
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1776214504,
+              "p50_ns": 34503,
+              "p99_ns": 44467
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1761661145,
+              "p50_ns": 34142,
+              "p99_ns": 44357
+            },
+            {
+              "checksum": "27347974960210088",
+              "elapsed_ns": 1774994258,
+              "p50_ns": 34372,
+              "p99_ns": 44306
+            }
+          ],
+          "status": "measured"
+        }
+      ],
+      "id": "rpc_pipeline",
+      "max_in_flight": 1,
+      "operations": 50000
+    },
+    {
+      "arms": [
+        {
+          "arm": "AlienOS L2 / ACR",
+          "isolation_tier": "ACR capability scope (Verified-MIR SIP prototype)",
+          "median": {
+            "recovery_ms": 1.143071,
+            "recovery_ns": 1143071
+          },
+          "runtime_env": [
+            "ALIEN_ACR_WORKERS=1",
+            "ALIEN_ACR_TC_CACHE=1024"
+          ],
+          "samples": [
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1111694
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1330323
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1116610
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1166927
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1144263
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1085834
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1143071
+            }
+          ],
+          "status": "measured"
+        },
+        {
+          "arm": "AlienOS L1 / KVM",
+          "isolation_tier": "Hardware MMU CR3",
+          "median": {
+            "recovery_ms": 1.97069,
+            "recovery_ns": 1970690
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 2059442
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1988506
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1912942
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1919692
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 2004290
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1970690
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 1959583
+            }
+          ],
+          "status": "measured"
+        },
+        {
+          "arm": "Linux",
+          "isolation_tier": "Linux OS Process",
+          "median": {
+            "recovery_ms": 30.791784,
+            "recovery_ns": 30791784
+          },
+          "runtime_env": [],
+          "samples": [
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 30503550
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 30791784
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 31264396
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 29989326
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 31604287
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 31486892
+            },
+            {
+              "healthy_replied": 900,
+              "recovered": 100,
+              "recovery_ns": 30475659
+            }
+          ],
+          "status": "measured"
+        }
+      ],
+      "healthy_domains": 900,
+      "id": "fault_storm_100",
+      "operations": 100
+    }
+  ]
+}

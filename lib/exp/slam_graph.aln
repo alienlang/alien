@@ -1,0 +1,412 @@
+;;; Pure planar pose graphs. The optimizer uses additive world-coordinate increments and pins pose zero.
+(module exp.slam_graph
+  (import result :as r)
+  (import exp.slam_filter :as f)
+  (import exp.sparse :as sp)
+  (import exp.ml.math_pure :as m)
+  (export Se2Pose make-se2pose se2pose-x se2pose-y se2pose-theta
+          Se2Edge make-se2edge se2edge-from se2edge-to se2edge-measurement se2edge-information
+          Se2Linearization se2linearization-error se2linearization-a se2linearization-b
+          GraphOpts make-graphopts slam-graph-default-options
+          SlamResult slamresult-poses slamresult-chi2-history slamresult-attempts slamresult-status
+          se2-compose se2-inverse se2-relative se2-wrap-angle se2-linearize slam-graph-chi2 slam-graph-optimize)
+
+  ;; Describes a world-frame pose with heading in radians.
+  (struct Se2Pose (x f64) (y f64) (theta f64))
+
+  ;; Measures an ordered relative transform, weighted by symmetric positive-definite information.
+  (struct Se2Edge (from int) (to int) (measurement Se2Pose) (information f64-vec))
+
+  ;; Stores the Lie-log error and two row-major derivatives in the additive update chart.
+  (struct Se2Linearization (error f64-vec) (a f64-vec) (b f64-vec))
+
+  ;; Caps outer attempts and inner PCG iterations; an initial lambda of zero tries Gauss-Newton first.
+  (struct GraphOpts (max-steps int) (pcg-steps int) (lambda f64) (gradient-tol f64) (pcg-rtol f64))
+
+  ;; Reports chronological costs (initial cost then accepted steps only) and the terminal reason.
+  (struct SlamResult (poses (vec Se2Pose)) (chi2-history (list f64)) (attempts int) (status sym))
+
+  ;; Converts only previously checked indices and limit fields to kernel fixnums.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Supplies a conservative LM start and a tight relative linear solve.
+  (def slam-graph-default-options () -> GraphOpts (make-graphopts 50 2048 1.0e-5 1.0e-12 1.0e-12))
+
+  ;; Canonicalizes a heading in radians to the principal branch (-pi, pi].
+  (def se2-wrap-angle ((theta f64)) -> f64 (f/wrap-angle theta))
+
+  ;; Distinguishes valid group elements from non-finite input or arithmetic overflow.
+  (def- pose? ((p Se2Pose)) -> bool
+    (and (f/finite? (se2pose-x p)) (f/finite? (se2pose-y p)) (f/finite? (se2pose-theta p))))
+
+  ;; Composes checked operands; callers check for translation overflow on the result.
+  (def- compose ((a Se2Pose) (b Se2Pose)) -> Se2Pose
+    (let* ((u (se2-wrap-angle (se2pose-theta a))) (v (se2-wrap-angle (se2pose-theta b)))
+           (c (m/cos u)) (s (m/sin u)) (x (se2pose-x b)) (y (se2pose-y b)))
+      (make-se2pose (f64+ (se2pose-x a) (f64- (f64* c x) (f64* s y)))
+                    (f64+ (se2pose-y a) (f64+ (f64* s x) (f64* c y))) (se2-wrap-angle (f64+ u v)))))
+
+  ;; Composes poses as group elements rather than adding coordinate triples.
+  (def se2-compose ((a Se2Pose) (b Se2Pose)) -> (r/Result Se2Pose str)
+    (if (not (and (pose? a) (pose? b))) (r/Err "slam: non-finite pose")
+      (let ((x (compose a b))) (if (pose? x) (r/Ok x) (r/Err "slam: pose composition overflow")))))
+
+  ;; Inverts a valid rigid transform using its transposed rotation.
+  (def- inverse ((a Se2Pose)) -> Se2Pose
+    (let* ((u (se2-wrap-angle (se2pose-theta a))) (c (m/cos u)) (s (m/sin u))
+           (x (se2pose-x a)) (y (se2pose-y a)))
+      (make-se2pose (f64- 0.0 (f64+ (f64* c x) (f64* s y))) (f64- (f64* s x) (f64* c y))
+                    (se2-wrap-angle (f64- 0.0 u)))))
+
+  ;; Inverts the pose, returning an error rather than a non-finite result.
+  (def se2-inverse ((a Se2Pose)) -> (r/Result Se2Pose str)
+    (if (not (pose? a)) (r/Err "slam: non-finite pose")
+      (let ((x (inverse a))) (if (pose? x) (r/Ok x) (r/Err "slam: pose inverse overflow")))))
+
+  ;; Evaluates X_i^-1 X_j by subtracting translated origins before rotating.
+  (def- relative ((a Se2Pose) (b Se2Pose)) -> Se2Pose
+    (let* ((u (se2-wrap-angle (se2pose-theta a))) (v (se2-wrap-angle (se2pose-theta b)))
+           (c (m/cos u)) (s (m/sin u)) (x (f64- (se2pose-x b) (se2pose-x a))) (y (f64- (se2pose-y b) (se2pose-y a))))
+      (make-se2pose (f64+ (f64* c x) (f64* s y)) (f64- (f64* c y) (f64* s x)) (se2-wrap-angle (f64- v u)))))
+
+  ;; Expresses the second pose in the local coordinate frame of the first.
+  (def se2-relative ((a Se2Pose) (b Se2Pose)) -> (r/Result Se2Pose str)
+    (if (not (and (pose? a) (pose? b))) (r/Err "slam: non-finite pose")
+      (let ((x (relative a b))) (if (pose? x) (r/Ok x) (r/Err "slam: pose relative overflow")))))
+
+  ;; Carries intermediates shared by the error and derivative, including the local translation.
+  (struct LogChart (x f64) (y f64) (ux f64) (uy f64) (angle f64) (a f64) (da f64) (half f64) (cz f64) (sz f64))
+
+  ;; Computes the inverse left-Jacobian scale h cot(h) and its derivative using a small-angle series.
+  (def- log-scale ((d f64) (h f64)) -> (pair f64 f64)
+    (if (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 0.01)
+      (let* ((z (f64* d d))
+             (a (f64- 1.0 (f64* z (f64+ 0.08333333333333333 (f64* z (f64+ 0.001388888888888889 (f64* z 0.00003306878306878307)))))))
+             (da (f64* d (f64- 0.0 (f64+ 0.16666666666666666 (f64* z (f64+ 0.005555555555555556 (f64* z 0.0001984126984126984))))))))
+        (cons a da))
+      (let* ((s (m/sin h)) (cot (f64/ (m/cos h) s)))
+        (cons (f64* h cot) (f64* 0.5 (f64- cot (f64/ h (f64* s s))))))))
+
+  ;; Evaluates the translation and rotation of Z^-1 Xi^-1 Xj before applying the logarithm.
+  (def- log-chart ((a Se2Pose) (b Se2Pose) (z Se2Pose)) -> LogChart
+    (let* ((u (relative a b)) (theta (se2-wrap-angle (se2pose-theta z))) (cz (m/cos theta)) (sz (m/sin theta))
+           (x (f64- (se2pose-x u) (se2pose-x z))) (y (f64- (se2pose-y u) (se2pose-y z)))
+           (d (se2-wrap-angle (f64- (se2pose-theta u) theta))) (h (f64* 0.5 d)) (q (log-scale d h)))
+      (make-logchart (f64+ (f64* cz x) (f64* sz y)) (f64- (f64* cz y) (f64* sz x)) (se2pose-x u) (se2pose-y u)
+                     d (car q) (cdr q) h cz sz)))
+
+  ;; Applies the exact inverse SE(2) translation Jacobian to the group error.
+  (def- chart-error ((d LogChart)) -> f64-vec
+    (let ((x (logchart-x d)) (y (logchart-y d)) (a (logchart-a d)) (h (logchart-half d)))
+      (f64-vec-from-list (list (f64+ (f64* a x) (f64* h y)) (f64- (f64* a y) (f64* h x)) (logchart-angle d)))))
+
+  ;; Differentiates in the additive world chart. At the branch cut the +pi one-sided chart is used.
+  (def- jacobians ((d LogChart) (theta f64)) -> Se2Linearization
+    (let* ((ca (m/cos theta)) (sa (m/sin theta)) (cz (logchart-cz d)) (sz (logchart-sz d))
+           (c (f64- (f64* ca cz) (f64* sa sz))) (s (f64+ (f64* sa cz) (f64* ca sz)))
+           (a (logchart-a d)) (h (logchart-half d)) (da (logchart-da d)) (x (logchart-x d)) (y (logchart-y d))
+           (u (f64- (f64* a c) (f64* h s))) (v (f64+ (f64* a s) (f64* h c)))
+           (rx (f64+ (f64* da x) (f64* 0.5 y))) (ry (f64- (f64* da y) (f64* 0.5 x)))
+           (tx (f64- (f64* cz (logchart-uy d)) (f64* sz (logchart-ux d))))
+           (ty (f64- 0.0 (f64+ (f64* cz (logchart-ux d)) (f64* sz (logchart-uy d)))))
+           (ax (f64- (f64+ (f64* a tx) (f64* h ty)) rx)) (ay (f64- (f64- (f64* a ty) (f64* h tx)) ry)))
+      (make-se2linearization (chart-error d)
+        (f64-vec-from-list (list (f64- 0.0 u) (f64- 0.0 v) ax v (f64- 0.0 u) ay 0.0 0.0 -1.0))
+        (f64-vec-from-list (list u v rx (f64- 0.0 v) u ry 0.0 0.0 1.0)))))
+
+  ;; Computes e=Log(Z^-1 Xi^-1 Xj) and its analytic derivatives for finite poses.
+  (def se2-linearize ((a Se2Pose) (b Se2Pose) (z Se2Pose)) -> (r/Result Se2Linearization str)
+    (if (not (and (pose? a) (pose? b) (pose? z))) (r/Err "slam: non-finite pose or measurement")
+      (let ((j (jacobians (log-chart a b z) (se2-wrap-angle (se2pose-theta a)))))
+        (if (and (f/lanes-finite? (se2linearization-error j)) (f/lanes-finite? (se2linearization-a j))
+                 (f/lanes-finite? (se2linearization-b j))) (r/Ok j) (r/Err "slam: non-finite edge linearization")))))
+
+  ;; Checks a pose index before using it in a vector access or multiplying it by three.
+  (def- index? ((i int) (n i64)) -> bool (and (fixnump i) (fx>= i 0) (fx< i n)))
+
+  ;; Validates the full pose vector before any graph work.
+  (def- poses? ((xs (vec Se2Pose)) (i i64)) -> bool
+    (if (fx= i (len xs)) t (and (pose? (at xs i)) (poses? xs (fx+ i 1)))))
+
+  ;; Merges components and keeps negative sizes only at the roots.
+  (def- join ((p !i64-vec) (a i64) (b i64)) -> !i64-vec
+    (let* ((x (i64-vec-ref p a)) (y (i64-vec-ref p b)) (hi (if (fx< x y) a b)) (lo (if (fx< x y) b a))
+           ((out !i64-vec) (i64-vec-set p hi (fx+ x y))))
+      (i64-vec-set out lo hi)))
+
+  ;; Checks measurements, information and connectivity even for raw struct constructors.
+  (def- edges? ((es (vec Se2Edge)) (n i64) (i i64) (a i64) (b i64) (phase i64) (p !i64-vec)) -> bool
+    (if (fx= i (len es))
+      (let ((v (i64-vec-ref p a))) (if (fx< v 0) (fx= v (fx- 0 n)) (edges? es n i v 0 0 p)))
+      (let ((e (at es i)))
+        (cond
+          ((fx= phase 0)
+           (let ((u (se2edge-from e)) (v (se2edge-to e)))
+             (if (and (index? u n) (index? v n) (not (= u v)) (pose? (se2edge-measurement e)) (f/spd3? (se2edge-information e)))
+               (edges? es n i (narrow u) (narrow v) 1 p) nil)))
+          ((fx= phase 1)
+           (let ((v (i64-vec-ref p a))) (if (fx< v 0) (edges? es n i a b 2 p) (edges? es n i v b 1 p))))
+          (t (let ((v (i64-vec-ref p b)))
+               (cond ((fx>= v 0) (edges? es n i a v 2 p))
+                     ((fx= a b) (edges? es n (fx+ i 1) 0 0 0 p))
+                     (t (edges? es n (fx+ i 1) 0 0 0 (join p a b))))))))))
+
+  ;; Checks worst-case COO size plus per-row CSR metadata against the caller policy and runtime caps.
+  (def- graph? ((o f/SlamLimits) (xs (vec Se2Pose)) (es (vec Se2Edge))) -> bool
+    (let ((n (len xs)) (ne (len es)))
+      (and (f/limits? o) (fx> n 0) (fx<= n (narrow (f/slamlimits-max-poses o))) (fx<= ne (narrow (f/slamlimits-max-edges o)))
+           (fx<= (fx+ 1 (fx* 3 (fx- n 1))) (narrow (f/slamlimits-max-lanes o)))
+           (fx<= (fx* 36 ne) (narrow (f/slamlimits-max-lanes o))) (fx>= ne (fx- n 1))
+           (poses? xs 0) (edges? es n 0 0 0 0 (i64-vec-make n -1)))))
+
+  ;; Computes a three-lane dot from row/column offsets with fixed operation order.
+  (def- dot3 ((a f64-vec) (b f64-vec) (i i64) (j i64) (sa i64) (sb i64)) -> f64
+    (f64+ (f64+ (f64* (f64-vec-ref a i) (f64-vec-ref b j))
+                (f64* (f64-vec-ref a (fx+ i sa)) (f64-vec-ref b (fx+ j sb))))
+          (f64* (f64-vec-ref a (fx+ i (fx* 2 sa))) (f64-vec-ref b (fx+ j (fx* 2 sb))))))
+
+  ;; Evaluates the weighted squared log norm in stable edge order.
+  (def- objective ((xs (vec Se2Pose)) (es (vec Se2Edge)) (i i64) (sum f64)) -> f64
+    (if (fx= i (len es)) sum
+      (let* ((e (at es i)) (w (se2edge-information e))
+             (d (chart-error (log-chart (at xs (narrow (se2edge-from e))) (at xs (narrow (se2edge-to e))) (se2edge-measurement e))))
+             (v (f64+ (f64+ (f64* (f64-vec-ref d 0) (dot3 w d 0 0 1 1))
+                             (f64* (f64-vec-ref d 1) (dot3 w d 3 0 1 1)))
+                       (f64* (f64-vec-ref d 2) (dot3 w d 6 0 1 1)))))
+        (objective xs es (fx+ i 1) (f64+ sum v)))))
+
+  ;; Rejects a negative cost caused by cancellation as well as non-finite arithmetic.
+  (def- cost? ((x f64)) -> bool (and (f/finite? x) (not (f64< x 0.0))))
+
+  ;; Returns the graph's chi-square objective after validating its topology and information.
+  (def slam-graph-chi2 ((o f/SlamLimits) (xs (vec Se2Pose)) (es (vec Se2Edge))) -> (r/Result f64 str)
+    (if (not (graph? o xs es)) (r/Err "slam: invalid, oversized or disconnected pose graph")
+      (let ((v (objective xs es 0 0.0))) (if (cost? v) (r/Ok v) (r/Err "slam: invalid chi-square objective")))))
+
+  ;; Maps a local column of [A B] to its reduced-system index; the pinned pose maps to -1.
+  (def- col-index ((from i64) (to i64) (k i64)) -> i64
+    (let* ((a (fx< k 3)) (p (if a from to)))
+      (if (fx= p 0) -1 (fx+ (fx* 3 (fx- p 1)) (if a k (fx- k 3))))))
+
+  ;; Generates the fixed COO sparsity pattern in input edge order, including zero placeholders for anchors.
+  (def- pattern-from ((es (vec Se2Edge)) (col bool) (k i64) (out !i64-vec)) -> i64-vec
+    (if (fx= k (i64-vec-len out)) out
+      (let* ((e (fx/ k 36)) (local (fx- k (fx* e 36))) (row (fx/ local 6)) (j (fx- local (fx* row 6)))
+             (edge (at es e))
+             (v (col-index (narrow (se2edge-from edge)) (narrow (se2edge-to edge)) (if col j row))))
+        (pattern-from es col (fx+ k 1) (i64-vec-set out k (if (fx< v 0) 0 v))))))
+
+  ;; Combines A and B into a small 3 by 6 Jacobian, then optionally left-multiplies by information.
+  (def- joint-from ((a f64-vec) (b f64-vec) (w f64-vec) (weighted bool) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= k 18) out
+      (let* ((row (fx/ k 6)) (j (fx- k (fx* row 6))) (left (fx< j 3)) (x (if left a b)) (c (if left j (fx- j 3)))
+             (v (if weighted (dot3 w x (fx* row 3) c 1 3) (f64-vec-ref x (fx+ (fx* row 3) c)))))
+        (joint-from a b w weighted (fx+ k 1) (f64-vec-set out k v)))))
+
+  ;; Writes one symmetric 6 by 6 normal block; uses the same dot order for either triangle.
+  (def- normal-block ((a f64-vec) (wa f64-vec) (from i64) (to i64) (base i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= k 36) out
+      (let* ((i (fx/ k 6)) (j (fx- k (fx* i 6))) (x (if (fx< i j) i j)) (y (if (fx< i j) j i))
+             (v (if (or (fx< (col-index from to i) 0) (fx< (col-index from to j) 0)) 0.0 (dot3 a wa x y 6 6))))
+        (normal-block a wa from to base (fx+ k 1) (f64-vec-set out (fx+ base k) v)))))
+
+  ;; Accumulates -J^T Omega e into the reduced-system right-hand side.
+  (def- normal-rhs ((wa f64-vec) (e f64-vec) (from i64) (to i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= k 6) out
+      (let ((i (col-index from to k)))
+        (if (fx< i 0) (normal-rhs wa e from to (fx+ k 1) out)
+          (let ((v (f64- (f64-vec-ref out i) (dot3 wa e k 0 6 1))))
+            (normal-rhs wa e from to (fx+ k 1) (f64-vec-set out i v)))))))
+
+  ;; Traverses each edge once, simultaneously assembling COO values and the gradient vector.
+  (def- normal-from ((xs (vec Se2Pose)) (es (vec Se2Edge)) (i i64) (data !f64-vec) (b !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= i (len es)) (cons data b)
+      (let* ((e (at es i)) (u (narrow (se2edge-from e))) (v (narrow (se2edge-to e))) (a (at xs u))
+             (j (jacobians (log-chart a (at xs v) (se2edge-measurement e)) (se2-wrap-angle (se2pose-theta a))))
+             (ja (se2linearization-a j)) (jb (se2linearization-b j)) (w (se2edge-information e))
+             (p (joint-from ja jb w nil 0 (f64-vec-make 18 0.0)))
+             (wp (joint-from ja jb w t 0 (f64-vec-make 18 0.0))))
+        (normal-from xs es (fx+ i 1) (normal-block p wp u v (fx* 36 i) 0 data)
+                     (normal-rhs wp (se2linearization-error j) u v 0 b)))))
+
+  ;; Keeps a reusable COO layout for each accepted linearization.
+  (struct Pattern (rows i64-vec) (cols i64-vec))
+
+  ;; Builds the exact normal equations in canonical exp.sparse CSR with the anchor removed.
+  (def- normal-system ((xs (vec Se2Pose)) (es (vec Se2Edge)) (p Pattern)) -> (r/Result (pair sp/CsrMatrix f64-vec) str)
+    (let* ((d (fx* 3 (fx- (len xs) 1))) (n (i64-vec-len (pattern-rows p)))
+           (v (normal-from xs es 0 (f64-vec-make n 0.0) (f64-vec-make d 0.0))))
+      (if (not (f/lanes-finite? (cdr v))) (r/Err "slam: non-finite gradient")
+        (match (sp/csr-from-coo d d (pattern-rows p) (pattern-cols p) (car v))
+          ((r/Err e) (r/Err e))
+          ((r/Ok h) (r/Ok (cons h (cdr v))))))))
+
+  ;; Damps a positive diagonal multiplicatively, preserving the scale of the information matrix.
+  (def- damp-from ((p i32-vec) (cols i32-vec) (data f64-vec) (lambda0 f64) (row i64) (i i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i (f64-vec-len data)) out)
+          ((fx= i (i32-vec-ref p (fx+ row 1))) (damp-from p cols data lambda0 (fx+ row 1) i out))
+          (t (let* ((x (f64-vec-ref data i)) (z (if (fx= row (i32-vec-ref cols i))
+                        (f64+ x (f64* lambda0 (if (f64> x 0.0) x 1.0e-12))) x)))
+               (damp-from p cols data lambda0 row (fx+ i 1) (f64-vec-set out i z))))))
+
+  ;; Shares CSR structure and computes the damped value lanes only for nonzero lambda.
+  (def- damp ((h sp/CsrMatrix) (lambda0 f64)) -> sp/CsrMatrix
+    (if (f64= lambda0 0.0) h
+      (let* ((p (sp/csrmatrix-indptr h)) (cols (sp/csrmatrix-indices h)) (data (sp/csrmatrix-data h))
+             (a (damp-from p cols data lambda0 0 0 (f64-vec-make (f64-vec-len data) 0.0))))
+        (sp/make-csrmatrix (sp/csrmatrix-nrows h) (sp/csrmatrix-ncols h) p cols a))))
+
+  ;; Tests convergence without squaring the gradient and risking scale overflow.
+  (def- small-gradient? ((b f64-vec) (tol f64) (i i64)) -> bool
+    (if (fx= i (f64-vec-len b)) t
+      (let ((v (f64-vec-ref b i)))
+        (and (not (or (f64> v tol) (f64< v (f64- 0.0 tol)))) (small-gradient? b tol (fx+ i 1))))))
+
+  ;; Applies world-coordinate increments to every unanchored pose.
+  (def- retract-from ((xs (vec Se2Pose)) (delta f64-vec) (i i64) (out (!vec Se2Pose))) -> (vec Se2Pose)
+    (if (fx= i (len xs)) out
+      (let* ((p (at xs i)) (k (fx* 3 (fx- i 1)))
+             (q (make-se2pose (f64+ (se2pose-x p) (f64-vec-ref delta k))
+                              (f64+ (se2pose-y p) (f64-vec-ref delta (fx+ k 1)))
+                              (se2-wrap-angle (f64+ (se2-wrap-angle (se2pose-theta p))
+                                                   (se2-wrap-angle (f64-vec-ref delta (fx+ k 2))))))))
+        (retract-from xs delta (fx+ i 1) (put out i q)))))
+
+  ;; Finds a lane in canonical CSR without validating the whole matrix for each diagonal block.
+  (def- find-lane ((inds i32-vec) (data f64-vec) (j i64) (lo i64) (hi i64)) -> f64
+    (if (fx>= lo hi) 0.0
+      (let* ((mid (fx/ (fx+ lo hi) 2)) (v (i32-vec-ref inds mid)))
+        (cond ((fx= v j) (f64-vec-ref data mid))
+              ((fx< v j) (find-lane inds data j (fx+ mid 1) hi))
+              (t (find-lane inds data j lo mid))))))
+
+  ;; Extracts one element of the 3 by 3 block for the current pose.
+  (def- diagonal-lane ((h sp/CsrMatrix) (i i64) (j i64)) -> f64
+    (let ((ptr (sp/csrmatrix-indptr h)))
+      (find-lane (sp/csrmatrix-indices h) (sp/csrmatrix-data h) j (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1)))))
+
+  ;; Factors each diagonal pose block into triangular lanes for the block-Jacobi preconditioner.
+  (def- blocks-from ((h sp/CsrMatrix) (i i64) (diag !f64-vec) (off !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
+    (if (fx= i (f64-vec-len diag)) (r/Some (cons diag off))
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (a (f64sqrt (diagonal-lane h i i)))
+             (u (f64/ (diagonal-lane h j i) a)) (v (f64/ (diagonal-lane h k i) a))
+             (b (f64sqrt (f64- (diagonal-lane h j j) (f64* u u))))
+             (w (f64/ (f64- (diagonal-lane h k j) (f64* u v)) b))
+             (c (f64sqrt (f64- (diagonal-lane h k k) (f64+ (f64* v v) (f64* w w))))))
+        (if (not (and (f64> a 0.0) (f64> b 0.0) (f64> c 0.0) (f/finite? a) (f/finite? b) (f/finite? c))) (r/None)
+          (blocks-from h (fx+ i 3) (f64-vec-set (f64-vec-set (f64-vec-set diag i a) j b) k c)
+                       (f64-vec-set (f64-vec-set (f64-vec-set off i u) j v) k w))))))
+
+  ;; Applies the inverse of each factored pose block by forward and backward triangular substitution.
+  (def- precondition ((d f64-vec) (off f64-vec) (rhs f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len rhs)) out
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (a (at d i)) (b (at d j)) (c (at d k)) (u (at off i)) (v (at off j)) (w (at off k))
+             (x (f64/ (at rhs i) a)) (y (f64/ (f64- (at rhs j) (f64* u x)) b))
+             (z (f64/ (f64- (at rhs k) (f64+ (f64* v x) (f64* w y))) c))
+             (zc (f64/ z c)) (yc (f64/ (f64- y (f64* w zc)) b))
+             (xc (f64/ (f64- x (f64+ (f64* u yc) (f64* v zc))) a)))
+        (precondition d off rhs (fx+ i 3) (f64-vec-set (f64-vec-set (f64-vec-set out i xc) j yc) k zc)))))
+
+  ;; Uses scalar reduction and multiply-then-add order instead of hardware-dependent SIMD/FMA.
+  (def- scalar-dot ((x f64-vec) (y f64-vec) (i i64) (sum f64)) -> f64
+    (if (fx= i (f64-vec-len x)) sum
+      (scalar-dot x y (fx+ i 1) (f64+ sum (f64* (at x i) (at y i))))))
+
+  ;; Produces x + a y without fusing operations or changing the lane order.
+  (def- axpy ((x f64-vec) (y f64-vec) (a f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (axpy x y a (fx+ i 1) (f64-vec-set out i (f64+ (at x i) (f64* a (at y i)))))))
+
+  ;; Bundles the damped system, its block factors, and the squared stopping tolerance.
+  (struct CgSystem (h sp/CsrMatrix) (precond (pair f64-vec f64-vec)) (tol f64))
+
+  ;; Iterates block-Jacobi PCG; an empty vector denotes numerical breakdown, not non-convergence.
+  (def- pcg-from ((s CgSystem) (left i64) (x f64-vec) (r0 f64-vec) (p f64-vec) (rz f64)) -> f64-vec
+    (if (fx= left 0) x
+      (match (sp/csr-spmv (cgsystem-h s) p)
+        ((r/Err _) (f64-vec-make 0 0.0))
+        ((r/Ok q)
+         (let ((pq (scalar-dot p q 0 0.0)))
+           (if (not (and (f64> pq 0.0) (f/finite? pq))) (f64-vec-make 0 0.0)
+             (let* ((n (f64-vec-len x)) (alpha (f64/ rz pq)) (x1 (axpy x p alpha 0 (f64-vec-make n 0.0)))
+                    (r1 (axpy r0 q (f64- 0.0 alpha) 0 (f64-vec-make n 0.0))) (rr (scalar-dot r1 r1 0 0.0)))
+               (cond ((not (f/finite? rr)) (f64-vec-make 0 0.0))
+                     ((not (f64> rr (cgsystem-tol s))) x1)
+                     (t (let* ((blocks (cgsystem-precond s))
+                               (z (precondition (car blocks) (cdr blocks) r1 0 (f64-vec-make n 0.0)))
+                               (rz1 (scalar-dot r1 z 0 0.0)) (beta (f64/ rz1 rz)))
+                          (if (and (f64> rz1 0.0) (f/finite? beta))
+                            (pcg-from s (fx- left 1) x1 r1 (axpy z p beta 0 (f64-vec-make n 0.0)) rz1)
+                            (f64-vec-make 0 0.0))))))))))))
+
+  ;; Starts PCG at zero. Breakdown is reported to the outer LM damping controller.
+  (def- solve ((h sp/CsrMatrix) (rhs f64-vec) (o GraphOpts)) -> f64-vec
+    (let* ((n (f64-vec-len rhs)) (rr (scalar-dot rhs rhs 0 0.0)) (tol (graphopts-pcg-rtol o)))
+      (if (not (and (f/finite? rr) (f64> rr 0.0))) (f64-vec-make 0 0.0)
+        (match (blocks-from h 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+          ((r/None) (f64-vec-make 0 0.0))
+          ((r/Some blocks)
+           (let* ((z (precondition (car blocks) (cdr blocks) rhs 0 (f64-vec-make n 0.0)))
+                  (rz (scalar-dot rhs z 0 0.0)))
+             (if (and (f64> rz 0.0) (f/finite? rz))
+               (pcg-from (make-cgsystem h blocks (f64* (f64* tol tol) rr)) (narrow (graphopts-pcg-steps o))
+                         (f64-vec-make n 0.0) rhs z rz)
+               (f64-vec-make 0 0.0))))))))
+
+  ;; Attempts a block-Jacobi PCG step and applies it only if all coordinates are finite.
+  (def- candidate ((xs (vec Se2Pose)) (h sp/CsrMatrix) (b f64-vec) (o GraphOpts) (lambda0 f64)) -> (r/Option (vec Se2Pose))
+    (let ((d (solve (damp h lambda0) b o)))
+      (if (not (and (fx= (f64-vec-len d) (f64-vec-len b)) (f/lanes-finite? d))) (r/None)
+        (let ((p (retract-from xs d 1 (vec-make (len xs) (at xs 0)))))
+          (if (poses? p 0) (r/Some p) (r/None))))))
+
+  ;; Holds the immutable optimization context and one accepted iterate.
+  (struct Problem (edges (vec Se2Edge)) (pattern Pattern) (opts GraphOpts))
+  (struct Iterate (poses (vec Se2Pose)) (history (list f64)) (attempts i64) (lambda f64))
+
+  ;; Reverses the cost trace exactly once, when the optimizer terminates.
+  (def- finish ((it Iterate) (status sym)) -> (r/Result SlamResult str)
+    (r/Ok (make-slamresult (iterate-poses it) (reverse (iterate-history it)) (iterate-attempts it) status)))
+
+  ;; Reuses the current linearization when a failed trial only changes lambda.
+  (def- optimize-from ((p Problem) (it Iterate) (system (r/Option (pair sp/CsrMatrix f64-vec)))) -> (r/Result SlamResult str)
+    (let* ((o (problem-opts p)) (xs (iterate-poses it)) (hist (iterate-history it)) (ne (iterate-attempts it))
+           (lambda0 (iterate-lambda it)) (es (problem-edges p)))
+      (cond ((fx>= ne (narrow (graphopts-max-steps o))) (finish it 'iteration-limit))
+            ((f64> lambda0 1.0e16) (finish it 'stalled))
+            (t (match system
+                 ((r/None)
+                  (match (normal-system xs es (problem-pattern p))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok s) (optimize-from p it (r/Some s)))))
+                 ((r/Some s)
+                  (if (small-gradient? (cdr s) (graphopts-gradient-tol o) 0) (finish it 'converged)
+                    (let* ((try (candidate xs (car s) (cdr s) o lambda0)) (k (fx+ ne 1))
+                           (retry (if (f64= lambda0 0.0) 1.0e-6 (f64* 8.0 lambda0))))
+                      (match try
+                        ((r/None) (optimize-from p (make-iterate xs hist k retry) system))
+                        ((r/Some newer)
+                         (let ((cost (objective newer es 0 0.0)))
+                           (if (and (cost? cost) (f64< cost (car hist)))
+                             (optimize-from p (make-iterate newer (cons cost hist) k (f64* lambda0 0.25)) (r/None))
+                             (optimize-from p (make-iterate xs hist k retry) system)))))))))))))
+
+  ;; Checks both iteration limits before the linear solver can see them.
+  (def- options? ((l f/SlamLimits) (o GraphOpts)) -> bool
+    (and (index? (graphopts-max-steps o) (fx+ 1 (narrow (f/slamlimits-max-steps l))))
+         (index? (graphopts-pcg-steps o) (fx+ 1 (narrow (f/slamlimits-max-steps l))))
+         (fx> (narrow (graphopts-max-steps o)) 0) (fx> (narrow (graphopts-pcg-steps o)) 0)
+         (f/finite? (graphopts-lambda o)) (not (f64< (graphopts-lambda o) 0.0)) (not (f64> (graphopts-lambda o) 1.0e16))
+         (f/finite? (graphopts-gradient-tol o)) (not (f64< (graphopts-gradient-tol o) 0.0))
+         (f/finite? (graphopts-pcg-rtol o)) (f64> (graphopts-pcg-rtol o) 0.0) (f64< (graphopts-pcg-rtol o) 1.0)))
+
+  ;; Minimizes chi-square via anchored sparse Gauss-Newton or strict-acceptance Levenberg-Marquardt.
+  (def slam-graph-optimize ((l f/SlamLimits) (xs (vec Se2Pose)) (es (vec Se2Edge)) (o GraphOpts)) -> (r/Result SlamResult str)
+    (if (not (and (f/limits? l) (options? l o) (graph? l xs es))) (r/Err "slam: invalid, oversized or disconnected graph or solver options")
+      (let ((cost (objective xs es 0 0.0)))
+        (cond ((not (cost? cost)) (r/Err "slam: invalid initial chi-square objective"))
+              ((fx= 1 (len xs)) (r/Ok (make-slamresult xs (list cost) 0 'converged)))
+              (t (let* ((n (fx* (len es) 36))
+                        (p (make-pattern (pattern-from es nil 0 (i64-vec-make n 0)) (pattern-from es t 0 (i64-vec-make n 0)))))
+                   (optimize-from (make-problem es p o) (make-iterate xs (list cost) 0 (graphopts-lambda o)) (r/None))))))))
+)

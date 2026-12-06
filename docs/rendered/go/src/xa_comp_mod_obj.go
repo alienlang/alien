@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -679,17 +679,22 @@ func xaObjX64CollectExts(insts any, defM any, seen any, acc any) any {
 
 // Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
 func xaObjA64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, acc any) any {
+	return xaObjA64CompileFnsNhr(funcs, fnLblMap, dataMap, cmod, raTgt, nil, acc)
+}
+
+// `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
+func xaObjA64CompileFnsNhr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, nhr any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
-		res := xaBeA64CompileFnWithTgt(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil, raTgt)
+		res := xaBeA64CompileFnWithTgtSvNhr(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil, raTgt, nil, nhr)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
 			pl := alTail(res)
 			ir := nth(0, pl)
 			ncmod := xaBeA64CmodResetCode(nth(1, pl))
-			return xaObjA64CompileFns(alTail(funcs), fnLblMap, dataMap, ncmod, raTgt, alCons(ir, acc))
+			return xaObjA64CompileFnsNhr(alTail(funcs), fnLblMap, dataMap, ncmod, raTgt, nhr, alCons(ir, acc))
 		}
 	}
 }
@@ -1082,7 +1087,15 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
 	cmod1 := cmod0
 	raTgt := xaAirRaTargetA64()
-	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
+	ur := xaObjA64CompileFnsNhr(
+		xaAirModFuncs(lmod),
+		fnLblMap,
+		dataMap,
+		cmod1,
+		raTgt,
+		xaBeA64UserNhrFns(xaAirModFuncs(lmod), cmod1),
+		nil,
+	)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
 	extraRoots := xaObjA64JitRoots(

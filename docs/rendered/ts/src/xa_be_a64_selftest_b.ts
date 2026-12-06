@@ -1777,6 +1777,7 @@ function xaBeA64SelftestEncoderBitPatternSpot(): unknown {
       : (() => { throw new Error("a64 mixed GPR/FP parcopy selftest failed"); })()
   );
   const _cmp0TstCheck = xaBeA64Cmp0TstSelftest();
+  const _p9PeepCheck = xaBeA64P9PeepSelftest();
   const _rotateCheck = xaBeA64RotateSelftest();
   const _mmioCheck = xaBeA64MmioSelftest();
   const _r11PeepFail = xaBeA64R11PeepEdgeSelftest();
@@ -3100,17 +3101,25 @@ function xaBeA64SelftestR4PerfCodegenChecks(lmod: unknown, cmod0: unknown, fmap:
                                                                                                                                   ? (
                                                                                                                                     al_truthy(xaBeA64RtNogcP("rt_ryu_ent_mv"))
                                                                                                                                       ? (
-                                                                                                                                        al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_int")))) &&
-                                                                                                                                        (
-                                                                                                                                          al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_f64_to_int")))) &&
-                                                                                                                                          (
-                                                                                                                                            al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_to_number")))) &&
-                                                                                                                                            (
-                                                                                                                                              al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_ref")))) &&
-                                                                                                                                              al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_elt"))))
-                                                                                                                                            )
+                                                                                                                                        al_truthy(xaBeA64RtNogcP("rt_ffi_read_i64_fx"))
+                                                                                                                                          ? (
+                                                                                                                                            al_truthy(xaBeA64RtNogcP("rt_ffi_read_leb128_to"))
+                                                                                                                                              ? (
+                                                                                                                                                al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_int")))) &&
+                                                                                                                                                (
+                                                                                                                                                  al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_f64_to_int")))) &&
+                                                                                                                                                  (
+                                                                                                                                                    al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_to_number")))) &&
+                                                                                                                                                    (
+                                                                                                                                                      al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_ref")))) &&
+                                                                                                                                                      al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_elt"))))
+                                                                                                                                                    )
+                                                                                                                                                  )
+                                                                                                                                                )
+                                                                                                                                              )
+                                                                                                                                              : null
                                                                                                                                           )
-                                                                                                                                        )
+                                                                                                                                          : null
                                                                                                                                       )
                                                                                                                                       : null
                                                                                                                                   )

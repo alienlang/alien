@@ -1,0 +1,391 @@
+;;; lib/exp/db/acr_pg_fast.aln -- Extended Query fast paths and commit replay for exp.db.acr_pg_srv
+;;;
+;;; libpq (pgbench, psycopg and most drivers) sends Bind, Describe portal, Execute, Sync for every prepared statement
+;;; execution. pg-fast-nodata-p answers NoData from a statement's cached words and pre-parsed command alone (BEGIN,
+;;; COMMIT, DML without RETURNING, ...), so a Describe outside a block no longer costs a shard round trip that copies
+;;; the whole snapshot, and PgDescMemo remembers a prepared SELECT's RowDescription inside blocks, keyed by the result
+;;; formats and a schema fingerprint (every table's name, id and schema plus the ALTER TABLE catalog rows).
+;;; PgRLog records what each statement of an open block answered, so a COMMIT that loses a first-committer-wins
+;;; conflict only through additive self-increments can be re-executed on a fresh snapshot by acr_pg_srv and commit
+;;; when every answer is identical (the client cannot tell the executions apart); an explicit REPEATABLE READ block
+;;; starts with a dead log (pg-rlog-begin, pg-iso-rr-p) and keeps 40001, as in PostgreSQL. The pure wire codecs and bounds
+;;; helpers after them were moved here from acr_pg_srv unchanged. 100% pure (--caps none).
+
+(module exp.db.acr_pg_fast
+  (export pg-fast-nodata-p PgRRec pgrrec-sql pgrrec-cmd pgrrec-params pgrrec-words PgRLog pg-rlog-empty pg-rlog-add
+    pg-rlog-kill pg-rlog-begin pg-iso-rr-p
+    pg-rlog-replayable-p pg-rlog-in-order pg-rrec-same-p pg-ops-same-keys PgDescMemo pg-desc-memo pg-desc-memo-hit
+    pg-desc-memo-same-p pg-desc-cacheable-p
+    ct-str-eq-loop ct-str-eq be-u32-at be-i32-at be-u16-at enc-i16-be enc-i32-be decimal-loop any-bin-fmt-p
+    any-zero-oid-p sp-cont-byte-p sp-ident-tail-p valid-sp-name-p rollback-to-name release-sp-name data-budget
+    rows-fit-p desc-budget held-bytes drop-rows take-rows repeat-zero-i16 merge-oids describe-probe-params
+    describe-params encode-oids multiple-statements-p setting-value)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.sql_exec :as se)
+  (import exp.sql_parse :as p)
+  (import exp.db.sql_adv :as adv)
+
+  ;; One statement of an open transaction block exactly as the client saw it: the SQL, its pre-parsed command and
+  ;; bound parameters, its lexed words, and the columns, rows and command tag it answered.
+  (struct PgRRec
+    (sql str)
+    (cmd (? se/SqlCommand))
+    (params (list dbt/DbVal))
+    (words (list str))
+    (cols (list str))
+    (rows (list (list dbt/DbVal)))
+    (tag str))
+
+  ;; Commit-replay log of the open block: ok stays true while every statement so far is replayable (replay-stmt-p,
+  ;; never routed to the Wave 7 engines), recs newest first, with
+  ;; the record count and the total answered rows bounded (64 statements, 512 rows).
+  (struct PgRLog
+    (ok bool)
+    (recs (list PgRRec))
+    (n i64)
+    (rows i64))
+
+  ;; Empty, replayable log (a block that has just begun).
+  (def pg-rlog-empty () -> PgRLog (make-pgrlog t nil 0 0))
+
+  ;; Dead log (ok nil): the block never commit-replays, so any write-write conflict answers 40001.
+  (def pg-rlog-kill () -> PgRLog (make-pgrlog nil nil 0 0))
+
+  ;; Log of a block that has just begun: dead under explicit REPEATABLE READ (rr), where PostgreSQL answers 40001 to
+  ;; every concurrent update of a row the block also updates, else empty and replayable (READ COMMITTED semantics).
+  (def pg-rlog-begin ((rr bool)) -> PgRLog (if rr (pg-rlog-kill) (pg-rlog-empty)))
+
+  ;; True when token i of ts names REPEATABLE READ: the keywords REPEATABLE READ, or one quoted value such as
+  ;; 'repeatable read' (SET default_transaction_isolation).
+  (def- rr-at-p ((ts (vec se/WTok)) (i i64)) -> bool
+    (let* ((tk (at ts i)) (k (se/wtok-kind tk)) (s (string-downcase (se/wtok-text tk))))
+      (or (and (or (fx= k 2) (fx= k 3)) (equal s "repeatable read"))
+          (and (fx= k 1) (equal s "repeatable") (fx< (fx+ i 1) (len ts)) (fx= (se/wtok-kind (at ts (fx+ i 1))) 1)
+               (equal (se/wtok-text (at ts (fx+ i 1))) "read")))))
+
+  ;; Scan of pg-iso-rr-p from token i.
+  (def- rr-scan ((ts (vec se/WTok)) (i i64)) -> bool
+    (cond
+      ((fx>= i (len ts)) nil)
+      ((rr-at-p ts i) t)
+      (t (rr-scan ts (fx+ i 1)))))
+
+  ;; True when an isolation statement (BEGIN / START TRANSACTION / SET TRANSACTION / SET SESSION CHARACTERISTICS /
+  ;; SET default_transaction_isolation, already classified by w7-iso-code) selects REPEATABLE READ; comments and
+  ;; letter case are ignored, as by the PostgreSQL lexer.
+  (def pg-iso-rr-p ((sql str)) -> bool
+    (rr-scan (apply vec (se/sql-w7-lex sql)) 0))
+
+  ;; True when e is column col (bare or qualified).
+  (def- col-ref-p ((e p/Expr) (col str)) -> bool
+    (match e
+      ((p/ECol _ _ c) (equal (string-downcase c) (string-downcase col)))
+      (_ nil)))
+
+  ;; True when assignment col = e is an additive self-increment (col + x, x + col or col - x).
+  (def- increment-p ((col str) (e p/Expr)) -> bool
+    (match e
+      ((p/EBin op a b) (or (and (fx= op 1) (or (col-ref-p a col) (col-ref-p b col))) (and (fx= op 2) (col-ref-p a col))))
+      (_ nil)))
+
+  ;; True when every SET assignment of an UPDATE is an additive self-increment.
+  (def- all-increments-p ((cols (list str)) (vals (list p/Expr))) -> bool
+    (cond
+      ((and (null cols) (null vals)) t)
+      ((or (null cols) (null vals)) nil)
+      (t (and (increment-p (car cols) (car vals)) (all-increments-p (cdr cols) (cdr vals))))))
+
+  ;; True when a statement may be re-executed for commit replay: relational reads (validated by their answers),
+  ;; INSERT (new keys), and UPDATE whose every assignment is an additive self-increment, which commutes with the
+  ;; concurrent commit it conflicted with. Blind overwrites and DELETE keep first-committer-wins (40001), as in
+  ;; PostgreSQL REPEATABLE READ.
+  (def- replay-stmt-p ((kind str) (cmd (? se/SqlCommand)) (sql str)) -> bool
+    (cond
+      ((or (equal kind "select") (equal kind "with") (equal kind "values")) t)
+      ((not (or (equal kind "insert") (equal kind "update"))) nil)
+      ((not (null cmd)) (replay-cmd-p kind cmd))
+      ((not (null (adv/sql-parse-upsert sql))) nil)
+      (t (match (se/sql-command sql) ((res/Ok c2) (replay-cmd-p kind c2)) (_ nil)))))
+
+  ;; replay-stmt-p for a parsed relational INSERT or UPDATE command (an UPSERT never parses here: Extended Query
+  ;; leaves its command nil, and the Simple Query path checks for it first).
+  (def- replay-cmd-p ((kind str) (cmd se/SqlCommand)) -> bool
+    (match (se/sqlcommand-stmt cmd)
+      ((p/SInsert _ _ _ _ _) (equal kind "insert"))
+      ((p/SUpdate _ _ _ cols vals _) (and (equal kind "update") (all-increments-p cols vals)))
+      (_ nil)))
+
+  ;; Log lg extended with one executed statement and what it answered; a statement that is not replayable (any other
+  ;; kind, routed, or past the caps) leaves a dead log (ok nil, records dropped).
+  (def pg-rlog-add ((lg PgRLog) (routed bool) (sql str) (cmd (? se/SqlCommand)) (params (list dbt/DbVal))
+                    (words (list str)) (cols (list str)) (rows (list (list dbt/DbVal))) (tag str)) -> PgRLog
+    (let ((nrows (fx+ (pgrlog-rows lg) (len rows))))
+      (if (and (pgrlog-ok lg) (not routed) (not (null words)) (replay-stmt-p (car words) cmd sql) (fx< (pgrlog-n lg) 64)
+               (fx<= nrows 512))
+        (make-pgrlog t (cons (make-pgrrec sql cmd params words cols rows tag) (pgrlog-recs lg)) (fx+ (pgrlog-n lg) 1) nrows)
+        (pg-rlog-kill))))
+
+  ;; True when the block's log covers every statement it ran and holds at least one.
+  (def pg-rlog-replayable-p ((lg PgRLog)) -> bool
+    (and (pgrlog-ok lg) (fx> (pgrlog-n lg) 0)))
+
+  ;; The logged statements in execution order.
+  (def pg-rlog-in-order ((lg PgRLog)) -> (list PgRRec)
+    (reverse (pgrlog-recs lg)))
+
+  ;; True when a re-executed statement answered exactly what rec answered the first time.
+  (def pg-rrec-same-p ((rec PgRRec) (cols (list str)) (rows (list (list dbt/DbVal))) (tag str)) -> bool
+    (and (equal (pgrrec-tag rec) tag) (equal (pgrrec-cols rec) cols) (equal (pgrrec-rows rec) rows)))
+
+  ;; True when two staged operation lists touch the same (table, key) pairs with the same operation kinds in the same
+  ;; order (values may differ); a schema registration never matches.
+  (def pg-ops-same-keys ((a (list st/TxnOp)) (b (list st/TxnOp))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      (t
+       (let ((same (match (car a)
+                     ((st/TxnPut t1 k1 _) (match (car b) ((st/TxnPut t2 k2 _) (and (fx= t1 t2) (fx= k1 k2))) (_ nil)))
+                     ((st/TxnDel t1 k1) (match (car b) ((st/TxnDel t2 k2) (and (fx= t1 t2) (fx= k1 k2))) (_ nil)))
+                     (_ nil))))
+         (and same (pg-ops-same-keys (cdr a) (cdr b)))))))
+
+  ;; Maximum encoded PG response size (16 MiB), the same cap as acr_pg_srv's PG-SRV-MAX-RESP.
+  (def- PG-SRV-MAX-RESP () -> i64 16777216)
+
+  ;; Schema fingerprint of a snapshot: every table name with its id and schema, plus the Wave 7 catalog rows (where
+  ;; ALTER TABLE records renames), which is everything a relational RowDescription is derived from.
+  (struct PgDescPrint
+    (tables (list (pair str (pair i64 (? dbt/TableSchema)))))
+    (catalog (list dbt/DbRow)))
+
+  ;; RowDescription bytes remembered for one prepared statement, valid for result formats fmts while the snapshot of
+  ;; the Describe still has fingerprint print.
+  (struct PgDescMemo
+    (fmts (list i64))
+    (print PgDescPrint)
+    (bytes str))
+
+  ;; (name, id, schema) of every table name in names, prepended to acc.
+  (def- print-tables ((snap st/DbSnap) (names (list str)) (acc (list (pair str (pair i64 (? dbt/TableSchema))))))
+      -> (list (pair str (pair i64 (? dbt/TableSchema))))
+    (if (null names)
+      acc
+      (let* ((nm (car names))
+             (tid (get-or (st/dbsnap-name-to-id snap) nm -1))
+             (sc (match (st/db-table-by-id snap tid) ((res/Ok td) (st/tabledata-schema td)) (_ nil))))
+        (print-tables snap (cdr names) (cons (cons nm (cons tid sc)) acc)))))
+
+  ;; Schema fingerprint of snap (see PgDescPrint).
+  (def pg-desc-print ((snap st/DbSnap)) -> PgDescPrint
+    (let ((cid (get-or (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog" -1)))
+      (make-pgdescprint (print-tables snap (map-keys (st/dbsnap-name-to-id snap)) nil)
+                        (if (fx< cid 0) nil (st/db-snap-all-rows snap cid)))))
+
+  ;; Memo of desc for result formats fmts computed on snapshot snap.
+  (def pg-desc-memo ((fmts (list i64)) (snap st/DbSnap) (desc str)) -> PgDescMemo
+    (make-pgdescmemo fmts (pg-desc-print snap) desc))
+
+  ;; The remembered RowDescription when memo m was computed for fmts on a snapshot whose fingerprint equals snap's,
+  ;; else nil (a miss only costs the full describe).
+  (def pg-desc-memo-hit ((m (? PgDescMemo)) (fmts (list i64)) (snap st/DbSnap)) -> (? str)
+    (if (and (not (null m)) (equal (pgdescmemo-fmts m) fmts) (equal (pgdescmemo-print m) (pg-desc-print snap)))
+      (pgdescmemo-bytes m)
+      nil))
+
+  ;; True when memo m already holds desc for fmts (so a hit is not stored again).
+  (def pg-desc-memo-same-p ((m (? PgDescMemo)) (fmts (list i64)) (desc str)) -> bool
+    (and (not (null m)) (equal (pgdescmemo-fmts m) fmts) (equal (pgdescmemo-bytes m) desc)))
+
+  ;; True when a statement with lexed words is a relational query whose RowDescription may be memoized.
+  (def pg-desc-cacheable-p ((words (list str))) -> bool
+    (and (not (null words)) (or (equal (car words) "select") (equal (car words) "with") (equal (car words) "values"))))
+
+  ;; True when kind names a statement whose Describe may carry columns: describe-cols answers NoData for every
+  ;; other leading keyword (BEGIN, COMMIT, ROLLBACK, SET, SAVEPOINT, RELEASE, CREATE, DISCARD, ...).
+  (def- row-kind-p ((kind str)) -> bool
+    (or (equal kind "select") (equal kind "with") (equal kind "values") (equal kind "explain") (equal kind "show")
+        (equal kind "insert") (equal kind "update") (equal kind "delete")))
+
+  ;; True when kind is INSERT, UPDATE or DELETE.
+  (def- dml-kind-p ((kind str)) -> bool
+    (or (equal kind "insert") (equal kind "update") (equal kind "delete")))
+
+  ;; True when a portal or statement with lexed words (lower-cased, as statement-words returns them) and pre-parsed
+  ;; command cmd (non-nil only for relational SQL that is neither routed to the Wave 7 engines, an UPSERT nor an
+  ;; EXPLAIN) is certainly described as NoData: its leading keyword never yields columns, or it is a relational
+  ;; INSERT / UPDATE / DELETE without RETURNING (the case where sql-returning-query answers ""). Anything else is
+  ;; nil, and the caller takes the full snapshot-based describe path.
+  (def pg-fast-nodata-p ((words (list str)) (cmd (? se/SqlCommand))) -> bool
+    (if (null words)
+      nil
+      (let ((kind (car words)))
+        (cond
+          ((not (row-kind-p kind)) t)
+          ((and (dml-kind-p kind) (not (null cmd))) (equal (se/sqlcommand-returning cmd) ""))
+          (t nil)))))
+
+  ;; Constant-time byte-XOR equality helper over two strings.
+  (def ct-str-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n)
+      (fx= diff 0)
+      (ct-str-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (if (fx< i (len a)) (at a i) 0) (at b i))))))
+
+  ;; Constant-time string comparison evaluating full length without early exit.
+  (def ct-str-eq ((a str) (b str)) -> bool
+    (ct-str-eq-loop a b 0 (len b) (fxxor (len a) (len b))))
+
+  ;; Read big-endian unsigned 32-bit integer at byte offset off of s.
+  (def be-u32-at ((s str) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> 4 (fx- (len s) off)))
+      0
+      (fxor (fxshl (at s off) 24)
+            (fxor (fxshl (at s (fx+ off 1)) 16)
+                  (fxor (fxshl (at s (fx+ off 2)) 8)
+                        (at s (fx+ off 3)))))))
+
+  ;; Decode a signed big-endian 32-bit integer.
+  (def be-i32-at ((s str) (off i64)) -> i64
+    (let ((u (be-u32-at s off))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Decode an unsigned big-endian 16-bit integer.
+  (def be-u16-at ((s str) (off i64)) -> i64
+    (if (fx> 2 (fx- (len s) off)) 0 (fxor (fxshl (at s off) 8) (at s (fx+ off 1)))))
+
+  ;; Encode an integer as two big-endian bytes.
+  (def enc-i16-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encode an integer as four big-endian bytes.
+  (def enc-i32-be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255))
+                        (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand v 255)))))
+
+  ;; Parse a bounded signed decimal text parameter without exceptions.
+  (def decimal-loop ((s str) (i i64) (neg bool) (acc i64)) -> (? i64)
+    (if (fx>= i (len s))
+      (cond
+        ((fx<= i (if neg 1 0)) nil)
+        (neg acc)
+        (t (fx- 0 acc)))
+      (let* ((d (fx- (at s i) 48)) (tail (if neg 6 5)))
+        (if (or (fx< d 0) (fx> d 9) (fx< acc -115292150460684697)
+                (and (fx= acc -115292150460684697) (fx> d tail)))
+          nil
+          (decimal-loop s (fx+ i 1) neg (fx- (fx* acc 10) d))))))
+
+  ;; True when any format code in fmts requests binary wire format (1).
+  (def any-bin-fmt-p ((fmts (list i64))) -> bool
+    (and (not (null fmts)) (or (fx= (car fmts) 1) (any-bin-fmt-p (cdr fmts)))))
+
+  ;; True when any parameter OID in oids is unspecified (0).
+  (def any-zero-oid-p ((oids (list i64))) -> bool
+    (and (not (null oids)) (or (fx= (car oids) 0) (any-zero-oid-p (cdr oids)))))
+
+  ;; True when byte b is a valid continuation byte of an unquoted SQL savepoint identifier.
+  (def sp-cont-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
+
+  ;; Scan savepoint identifier bytes from i to end.
+  (def sp-ident-tail-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t (and (sp-cont-byte-p (at s i)) (sp-ident-tail-p s (fx+ i 1)))))
+
+  ;; True when name is a valid bounded PostgreSQL savepoint identifier (rejecting punctuation like '(' or ',').
+  (def valid-sp-name-p ((name str)) -> bool
+    (let ((n (len name)))
+      (and (fx>= n 1) (fx<= n 128)
+           (let ((b0 (at name 0)))
+             (or (and (fx>= b0 65) (fx<= b0 90)) (and (fx>= b0 97) (fx<= b0 122)) (fx= b0 95)))
+           (sp-ident-tail-p name 1))))
+
+  ;; Extract target savepoint name from ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] <name>, or nil.
+  (def rollback-to-name ((words (list str))) -> (? str)
+    (let* ((r1 (if (and (not (null (cdr words)))
+                        (or (equal (car (cdr words)) "work") (equal (car (cdr words)) "transaction")))
+                 (cdr (cdr words))
+                 (cdr words))))
+      (if (and (not (null r1)) (equal (car r1) "to"))
+        (let* ((r2 (cdr r1))
+               (r3 (if (and (not (null r2)) (equal (car r2) "savepoint")) (cdr r2) r2)))
+          (if (and (not (null r3)) (null (cdr r3)) (valid-sp-name-p (car r3))) (car r3) nil))
+        nil)))
+
+  ;; Extract target savepoint name from RELEASE [SAVEPOINT] <name>, or nil.
+  (def release-sp-name ((words (list str))) -> (? str)
+    (let* ((r1 (cdr words))
+           (r2 (if (and (not (null r1)) (equal (car r1) "savepoint")) (cdr r1) r1)))
+      (if (and (not (null r2)) (null (cdr r2)) (valid-sp-name-p (car r2))) (car r2) nil)))
+
+  ;; Charge field framing and an upper bound on numeric text without allocating it.
+  (def data-budget ((vals (list dbt/DbVal)) (remaining i64)) -> i64
+    (if (or (null vals) (fx< remaining 0)) remaining
+      (let ((n (match (car vals)
+                 (dbt/DbNull 0)
+                 ((dbt/DbText s) (len s))
+                 ((dbt/DbBytes s) (len s))
+                 (_ 64))))
+        (data-budget (cdr vals) (fx- remaining (fx+ 4 n))))))
+
+  ;; Charge all DataRow frames against the remaining response budget.
+  (def rows-fit-p ((rows (list (list dbt/DbVal))) (remaining i64)) -> bool
+    (cond ((fx< remaining 0) nil)
+          ((null rows) t)
+          (t (rows-fit-p (cdr rows) (data-budget (car rows) (fx- remaining 7))))))
+
+  ;; Charge each column name and its fixed PostgreSQL RowDescription fields.
+  (def desc-budget ((cols (list str)) (remaining i64)) -> i64
+    (if (or (null cols) (fx< remaining 0)) remaining
+      (desc-budget (cdr cols) (fx- remaining (fx+ 19 (len (car cols)))))))
+
+  ;; Approximate wire bytes of rows (DataRow framing plus field payloads).
+  (def held-bytes ((rows (list (list dbt/DbVal))) (acc i64)) -> i64
+    (if (null rows) acc
+      (held-bytes (cdr rows) (fx+ acc (fx- (fx+ 7 (PG-SRV-MAX-RESP)) (data-budget (car rows) (PG-SRV-MAX-RESP)))))))
+
+  ;; Drop the first n rows.
+  (def drop-rows ((rows (list (list dbt/DbVal))) (n i64)) -> (list (list dbt/DbVal))
+    (if (or (fx<= n 0) (null rows)) rows (drop-rows (cdr rows) (fx- n 1))))
+
+  ;; Take at most n rows preserving order.
+  (def take-rows ((rows (list (list dbt/DbVal))) (n i64) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (or (fx<= n 0) (null rows)) (reverse acc) (take-rows (cdr rows) (fx- n 1) (cons (car rows) acc))))
+
+  ;; Repeat ncols 2-byte zero format codes for COPY responses.
+  (def repeat-zero-i16 ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (repeat-zero-i16 (fx- n 1) (cons (enc-i16-be 0) acc))))
+
+  ;; Per-column OIDs taking a nonzero static hint over the name-based lookup.
+  (def merge-oids ((hints (list i64)) (oids (list i64)) (acc (list i64))) -> (list i64)
+    (if (null oids) (reverse acc)
+      (merge-oids (if (null hints) nil (cdr hints)) (cdr oids)
+                  (cons (if (and (not (null hints)) (fx> (car hints) 0)) (car hints) (car oids)) acc))))
+
+  ;; Build probe parameters for Describe: replace each original param with the given fill value.
+  (def describe-probe-params ((ps (list dbt/DbVal)) (fill dbt/DbVal) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null ps) (reverse acc) (describe-probe-params (cdr ps) fill (cons fill acc))))
+
+  ;; Build parameter placeholders for a Describe Statement before Bind supplies values.
+  (def describe-params ((oids (list i64)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null oids) (reverse acc) (describe-params (cdr oids) (cons (dbt/DbNull) acc))))
+
+  ;; Encode a list of parameter OIDs, reporting unspecified (0) parameters as text (25).
+  (def encode-oids ((oids (list i64)) (acc (list str))) -> str
+    (if (null oids) (bytes-concat (reverse acc))
+      (encode-oids (cdr oids) (cons (enc-i32-be (if (fx= (car oids) 0) 25 (car oids))) acc))))
+
+  ;; Reject statement separators other than the final semicolon stripped by the tokenizer.
+  (def multiple-statements-p ((words (list str))) -> bool
+    (and (not (null words)) (or (equal (car words) ";") (multiple-statements-p (cdr words)))))
+
+  ;; Find a case-insensitive setting without changing its startup spelling.
+  (def setting-value ((pairs (list (pair str str))) (name str)) -> (? str)
+    (cond
+      ((null pairs) nil)
+      ((equal (string-downcase (car (car pairs))) name) (cdr (car pairs)))
+      (t (setting-value (cdr pairs) name)))))

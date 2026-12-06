@@ -721,7 +721,7 @@
   (if (recv-match ((list 'down _p _r) t) ((:after 0) nil)) (count-downs (fx+ n 1)) n))
 
 ;; Write n chunks to an HTTPS stream.
-(def- (stream-n v) ((st (map sym v)) (n i64)) -> bool (!io !actors)
+(def- stream-n ((st http/HttpStreamHandle) (n i64)) -> bool (!io !actors)
   (if (fx<= n 0) t (progn (http/acr-http-stream-chunk st "chunk\n") (stream-n st (fx- n 1)))))
 
 ;; Empty mailbox protocol for the cross-actor HTTPS stream probe child (the parent only monitors it).
@@ -731,8 +731,8 @@
 ;; the connection actor: ProdDone carries the stream-end result and its latency, ProdChunksDone reports
 ;; completion of chunk-only writes, and ProdDead carries whether chunk + end on an already-exited writer
 ;; both failed promptly and their latencies.
-(data (ProdAns w)
-  (ProdDone (resp (map sym w)) (ms i64))
+(data ProdAns
+  (ProdDone (resp http/HttpStreamDone) (ms i64))
   (ProdChunksDone (ok bool))
   (ProdDead (ok bool) (ms-c i64) (ms-e i64)))
 
@@ -740,15 +740,15 @@
 (data HubStat (HubDowns (n i64)))
 
 ;; Commands handled by the long-lived SSE hub producer actor.
-(data (HubCmd u w)
-  (HubEnd (st (map sym u)) (k i64) (to (pid (ProdAns w))))
-  (HubChunksOnly (st (map sym u)) (k i64) (to (pid (ProdAns w))))
-  (HubDead (st (map sym u)) (to (pid (ProdAns w))))
+(data HubCmd
+  (HubEnd (st http/HttpStreamHandle) (k i64) (to (pid ProdAns)))
+  (HubChunksOnly (st http/HttpStreamHandle) (k i64) (to (pid ProdAns)))
+  (HubDead (st http/HttpStreamHandle) (to (pid ProdAns)))
   (HubCount (to (pid HubStat)))
   (HubStop))
 
 ;; Write k numbered chunks ("c1" .. "ck") to an HTTPS stream and return whether every write succeeded.
-(def- (stream-numbered v) ((st (map sym v)) (i i64) (k i64)) -> bool (!io !actors)
+(def- stream-numbered ((st http/HttpStreamHandle) (i i64) (k i64)) -> bool (!io !actors)
   (cond
     ((fx> i k) t)
     ((http/acr-http-stream-chunk st (cat "c" (str i)))
@@ -757,7 +757,7 @@
 
 ;; Long-lived SSE hub producer: writes chunks (and optionally ends streams) handed to it by connection
 ;; actors, then reports any stale down notices left in its mailbox.
-(def- (hub-actor-loop u w) () -> sym (!io !actors)
+(def- hub-actor-loop () -> sym (!io !actors)
   (recv-match
     ((HubEnd st k to)
      (let* ((_ok (stream-numbered st 1 k))
@@ -786,7 +786,7 @@
 
 ;; Spawn one child actor that tries to stream on req (which belongs to the connection actor); exits
 ;; 'normal only when acr-http-stream-start refuses it without writing.
-(def- (spawn-cross-stream v) ((req (map sym v))) -> (pid CrossMsg) (!io !actors)
+(def- spawn-cross-stream ((req http/HttpReq)) -> (pid CrossMsg) (!io !actors)
   (let (((child (pid CrossMsg))
          (spawn (lambda ()
                   (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
@@ -814,9 +814,8 @@
 ;; /child-end and /child-end-exited exercise cross-actor stream-end on live and exited writers,
 ;; /hub-end, /hub-chunk, and /hub-dead exercise a long-lived non-starter hub producer, /stream sends
 ;; 200 chunks, and /stale reports the down notices this connection holds.
-(def- (r15-https-handler u v w) ((hub (pid (HubCmd u w))) (req0 (map sym v))) -> (map sym w) (!io !actors)
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (path (get req ':path)))
+(def- r15-https-handler ((hub (pid HubCmd)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (let ((path (get req ':path)))
     (cond
       ((equal path "/evil-stream")
        (let ((_st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
@@ -866,7 +865,7 @@
              "del-owner-refused"
              (cat "del-owner-bad:" (str w1))))))
       ((equal path "/child-end")
-       (let* (((me (pid (ProdAns w))) (self))
+       (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain")))
               (_c (spawn (lambda ()
                            (http/acr-http-stream-chunk s1 "c1")
@@ -881,7 +880,7 @@
             (if (fx< ms 1000) r1 (http/acr-http-text 500 (cat "child-end-slow:" (str ms)))))
            ((:after 5000) (http/acr-http-text 500 "child-end-timeout")))))
       ((equal path "/child-end-exited")
-       (let* (((me (pid (ProdAns w))) (self))
+       (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain")))
               (_c1 (http/acr-http-stream-chunk s1 "before-exit"))
               (r1 (http/acr-http-stream-end s1))
@@ -901,7 +900,7 @@
               (http/acr-http-text 500 (cat "child-exited-bad:" (str ms-c) "," (str ms-e)))))
            ((:after 5000) (http/acr-http-text 500 "child-exited-timeout")))))
       ((equal path "/hub-end")
-       (let* (((me (pid (ProdAns w))) (self))
+       (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
          (send hub (HubEnd s1 5 me))
          (recv-match
@@ -909,7 +908,7 @@
             (if (fx< ms 1000) r1 (http/acr-http-text 500 (cat "hub-end-slow:" (str ms)))))
            ((:after 5000) (http/acr-http-text 500 "hub-end-timeout")))))
       ((equal path "/hub-chunk")
-       (let* (((me (pid (ProdAns w))) (self))
+       (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
          (send hub (HubChunksOnly s1 5 me))
          (recv-match
@@ -917,7 +916,7 @@
             (if ok (http/acr-http-stream-end s1) (http/acr-http-text 500 "hub-chunk-fail")))
            ((:after 5000) (http/acr-http-text 500 "hub-chunk-timeout")))))
       ((equal path "/hub-dead")
-       (let* (((me (pid (ProdAns w))) (self))
+       (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain")))
               (_c1 (http/acr-http-stream-chunk s1 "before-exit"))
               (r1 (http/acr-http-stream-end s1)))
@@ -1126,7 +1125,7 @@
 
 ;; A long-lived non-starter producer actor (SSE hub) writing chunks to and ending HTTPS streams started by
 ;; connection actors must leave 0 stale down notices in its own mailbox and 0 in the connection actor.
-(def- (test-hub-producer-down-hygiene u w) ((port i64) (pub str) (hub (pid (HubCmd u w)))) -> bool (!io !fs-ro !actors)
+(def- test-hub-producer-down-hygiene ((port i64) (pub str) (hub (pid HubCmd))) -> bool (!io !fs-ro !actors)
   (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
     (check "HUB-DOWNS pinned session" (not (null sess)))
     (if (null sess)
@@ -1395,7 +1394,7 @@
                (seed (cdr cp))
                (pub (tls/acr-tls-cert-pubkey cert-der))
                (hub (spawn (lambda () (hub-actor-loop)) nil))
-               (hsrv (http/acr-https-serve-opts 0 (lambda (req) (r15-https-handler hub req)) cert-der seed
+               (hsrv (http/acr-https-serve-opts 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (r15-https-handler hub req)) cert-der seed
                        (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000
                             ':accept-poll-ms 50))))
           (check "https server started" (and (mapp hsrv) (not (null pub))))

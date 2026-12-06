@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 98 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2944,4 +2944,30 @@ def xa_be_a64_split_recv_dsts_ex(dsts, loc_map, vmap, fr, use_cnt_m, fidx, gpr_r
 # Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs.
 def xa_be_a64_split_recv_dsts(dsts, loc_map, vmap, fr, fidx, gpr_ra, gpr_xl, gpr_live, fp_pairs):
     return xa_be_a64_split_recv_dsts_ex(dsts, loc_map, vmap, fr, None, fidx, gpr_ra, gpr_xl, gpr_live, fp_pairs)
+
+# `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the select xa-air-opt-l-fminmax-fn fuses) as
+# `fcmp a, b` + `fcsel d, a, b, mi|gt`: an unordered compare sets NZCV to 0011, so `mi` (N) is the ordered less-than
+# and `gt` (Z=0 and N=V) the ordered greater-than, each picking `b` on NaN and on equal (signed-zero) operands
+# exactly as x86-64 minsd/maxsd. Operands outside an FPR use the d30/d31 scratch pair.
+def xa_be_a64_emit_fminmax(opstr, dst_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st):
+    dx = xa_be_a64_op_fpr_id(dst_xloc)
+    ax = xa_be_a64_op_fpr_reg(op_a, loc_map, vmap, fr)
+    bx = xa_be_a64_op_fpr_reg(op_b, loc_map, vmap, fr)
+    r_d = (dx if (dx >= 0) else 30)
+    ra = (ax if (ax >= 0) else 30)
+    rb = (bx if (bx >= 0) else 31)
+    s0 = (
+        st
+        if (ax >= 0)
+        else xa_be_a64_load_op_fpr_typed(op_a, "f64", ra, loc_map, vmap, fr, data_map, st)
+    )
+    s1 = (
+        s0
+        if (bx >= 0)
+        else xa_be_a64_load_op_fpr_typed(op_b, "f64", rb, loc_map, vmap, fr, data_map, s0)
+    )
+    __th_1 = s1
+    __th_2 = xa_be_a64_emit([sym("fcmp-d"), ra, rb], __th_1)
+    __th_3 = xa_be_a64_emit([sym("fcsel-d"), r_d, ra, rb, ("mi" if al_equal(opstr, "l.fmin") else "gt")], __th_2)
+    return xa_be_a64_store_fpr(dst_xloc, r_d, fr, __th_3)
 

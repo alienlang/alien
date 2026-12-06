@@ -2106,8 +2106,10 @@ func xaBeX64MmioSelftest() any {
 		(xaBeX64ChkOneInst([]any{186, 1}, 0, nil) == nil) &&
 		(xaBeX64ChkOneInst([]any{186, 2}, 0, nil) == nil) &&
 		(!(xaBeX64ChkOneInst([]any{186, 3}, 0, nil) == nil)) &&
-		(!(xaBeX64ChkOneInst([]any{184, 0, 1}, 0, nil) == nil)) &&
-		(!(xaBeX64ChkOneInst([]any{185, 0, 1}, 0, nil) == nil))) {
+		(xaBeX64ChkOneInst([]any{184, 0, 1}, 0, nil) == nil) &&
+		(xaBeX64ChkOneInst([]any{185, 8, 1}, 0, nil) == nil) &&
+		(xaInstSize([]any{184, 0, 1}, 0) == 4) &&
+		(xaInstSize([]any{185, 8, 1}, 0) == 5)) {
 		return true
 	} else {
 		panic("x64 selftest: MMIO volatile load/store and op 186 fence regression")

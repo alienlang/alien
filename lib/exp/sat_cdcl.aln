@@ -24,7 +24,8 @@
   ;; h-ts (0), h-dl (2), h-vb (10) and h-tb (11) and the value base 256 of exp.sat_arena literally.
   (defmacro enqueue! (m lit why)
     (list 'let* (list (list 'eq--ts (list 'i32-vec-ref m 0)) (list 'eq--dl (list 'i32-vec-ref m 2))
-                      (list 'eq--r (list 'fx+ (list 'i32-vec-ref m 10) (list 'fx* 6 (list 'fxshr lit 1))))
+                      (list 'eq--u (list 'fxand lit -2))
+                      (list 'eq--r (list 'fx+ (list 'i32-vec-ref m 10) (list 'fx+ 'eq--u (list 'fxshl 'eq--u 1))))
                       (list 'eq--tp (list 'fx+ (list 'i32-vec-ref m 11) 'eq--ts)))
       (list 'put (list 'put (list 'put (list 'put (list 'put (list 'put m (list 'fx+ 256 lit) 1)
                                                          (list 'fx+ 256 (list 'fxxor lit 1)) -1)
@@ -48,17 +49,22 @@
 
   ;; Sifts variable x with activity ax down from heap slot i in a heap of hs entries.
   (def- heap-down ((m !i32-vec) (i i64) (x i64) (ax i64) (hs i64) (hb i64) (vb i64)) -> !i32-vec
-    (let ((l (fx+ (fx* 2 i) 1)))
+    (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l hs)
         (put (put m (fx+ hb i) x) (fx+ (vrec vb x) 5) i)
-        (let* ((rr (fx+ l 1)) (yl (i32-vec-ref m (fx+ hb l))) (al (i32-vec-ref m (fx+ (vrec vb yl) 4)))
-               (yr (if (fx< rr hs) (i32-vec-ref m (fx+ hb rr)) 0))
-               (ar (if (fx< rr hs) (i32-vec-ref m (fx+ (vrec vb yr) 4)) 0))
-               (right (and (fx< rr hs) (fx> ar al)))
-               (c (if right rr l)) (y (if right yr yl)) (ay (if right ar al)))
-          (if (fx> ay ax)
-            (heap-down (put (put m (fx+ hb i) y) (fx+ (vrec vb y) 5) i) c x ax hs hb vb)
-            (put (put m (fx+ hb i) x) (fx+ (vrec vb x) 5) i))))))
+        (let* ((rr (fx+ l 1))
+               (yl (i32-vec-ref m (fx+ hb l)))
+               (al (i32-vec-ref m (fx+ (vrec vb yl) 4))))
+          (cond
+            ((fx< rr hs)
+             (let* ((yr (i32-vec-ref m (fx+ hb rr))) (ar (i32-vec-ref m (fx+ (vrec vb yr) 4)))
+                    (right (fx> ar al)) (c (if right rr l)) (y (if right yr yl)) (ay (if right ar al)))
+               (if (fx> ay ax)
+                 (heap-down (put (put m (fx+ hb i) y) (fx+ (vrec vb y) 5) i) c x ax hs hb vb)
+                 (put (put m (fx+ hb i) x) (fx+ (vrec vb x) 5) i))))
+            ((fx> al ax)
+             (heap-down (put (put m (fx+ hb i) yl) (fx+ (vrec vb yl) 5) i) l x ax hs hb vb))
+            (t (put (put m (fx+ hb i) x) (fx+ (vrec vb x) 5) i)))))))
 
   ;; Inserts variable v at the bottom of the heap and sifts it up.
   (def- heap-insert ((m !i32-vec) (v i64)) -> !i32-vec
@@ -94,110 +100,154 @@
 
   ;; ---- Unit propagation ----
 
-  ;; Scans the binary implications [k, stop) of the literal whose complement h-fl holds.
-  (def- bin-scan ((m !i32-vec) (k i64) (stop i64)) -> !i32-vec
+  ;; Scans the binary implications [k, stop) of the literal whose complement fl is passed in register.
+  (def- bin-scan ((m !i32-vec) (k i64) (stop i64) (fl i64) (why i64)) -> !i32-vec
     (if (fx>= k stop) m
       (let* ((q (i32-vec-ref m k)) (v (val-of m q)))
         (cond
-          ((fx= v 1) (bin-scan m (fx+ k 1) stop))
-          ((fx= v -1) (let ((fl (i32-vec-ref m (h-fl)))) (put (put (put m (h-conf) -2) (h-cfa) fl) (h-cfb) q)))
-          (t (let* ((why (fx- -2 (i32-vec-ref m (h-fl)))) ((m !i32-vec) (enqueue! m q why))) (bin-scan m (fx+ k 1) stop)))))))
+          ((fx= v 1) (bin-scan m (fx+ k 1) stop fl why))
+          ((fx= v -1) (put (put (put m (h-conf) -2) (h-cfa) fl) (h-cfb) q))
+          (t (bin-scan (enqueue! m q why) (fx+ k 1) stop fl why))))))
 
-  ;; First clause position in [k, stop) whose literal is not false, into h-ret (0 when every literal is false).
-  (def- find-free ((m !i32-vec) (k i64) (stop i64)) -> !i32-vec
-    (if (fx>= k stop) (put m (h-ret) 0)
-      (let ((q (i32-vec-ref m k)))
-        (if (lit-false m q) (find-free m (fx+ k 1) stop) (put m (h-ret) k)))))
+  ;; Handles a watched clause with no replacement literal (from find-free): updates blocker and reports conflict or enqueues.
+  (def- watch-unit ((m !i32-vec) (e i64) (end i64) (cr i64) (other i64) (fl i64)) -> !i32-vec
+    (let ((rb (i32-vec-ref m (h-rb))))
+      (if (lit-false m other)
+        (let* ((r (lrec rb (fxxor fl 1))) (ws (i32-vec-ref m r)))
+          (put (put (put m (fx+ e 1) other) (h-conf) cr) (fx+ r 1) (fxshr (fx- end ws) 1)))
+        (let* ((ts (i32-vec-ref m 0)) (dl (i32-vec-ref m 2)) (vu (fxand other -2))
+               (vr (fx+ (i32-vec-ref m 10) (fx+ vu (fxshl vu 1))))
+               (tp (fx+ (i32-vec-ref m 11) ts))
+               ((m !i32-vec) (put (put (put (put (put (put (put m (fx+ e 1) other)
+                                                          (fx+ 256 other) 1)
+                                                     (fx+ 256 (fxxor other 1)) -1)
+                                                vr dl)
+                                           (fx+ vr 1) cr)
+                                      tp other)
+                                 0 (fx+ ts 1))))
+          (watch-scan m (fx+ e 2) end fl rb)))))
 
-  ;; Stores the scanned list's final length (entries up to end) in its literal record.
-  (def- watch-done ((m !i32-vec) (end i64)) -> !i32-vec
-    (let* ((fl (i32-vec-ref m (h-fl))) (r (lrec (i32-vec-ref m (h-rb)) (fxxor fl 1))) (ws (i32-vec-ref m r)))
-      (put m (fx+ r 1) (fxshr (fx- end ws) 1))))
+  ;; Cold path of watch replacement when the destination watch list is full and must grow or relay out the arena.
+  (def- move-watch-grow ((m !i32-vec) (e i64) (end i64) (cr i64) (other i64) (k i64)) -> !i32-vec
+    (let* ((fl (i32-vec-ref m (h-fl))) (rb (i32-vec-ref m (h-rb))) (lit (i32-vec-ref m k))
+           (pos (if (fx= (i32-vec-ref m (fx+ cr 3)) fl) (fx+ cr 3) (fx+ cr 4)))
+           (r (lrec rb (fxxor fl 1))) (ws0 (i32-vec-ref m r))
+           ((m !i32-vec) (wpush (put (put m pos lit) k fl) (fxxor lit 1) cr other))
+           (ws (i32-vec-ref m r)) (e2 (fx+ ws (fx- e ws0))) (last (fx+ ws (fx- (fx- end ws0) 2)))
+           (lc (i32-vec-ref m last)) (lb (i32-vec-ref m (fx+ last 1))))
+      (watch-scan (put (put m e2 lc) (fx+ e2 1) lb) e2 last fl rb)))
 
-  ;; Moves the watch at entry e of [e, end) to the replacement literal at clause position k and swap-removes the
-  ;; entry. A push into a full list may relay out the arena, so then the list is re-addressed from its record.
-  (def- move-watch ((m !i32-vec) (e i64) (end i64) (cr i64) (other i64) (k i64)) -> !i32-vec
-    (let* ((fl (i32-vec-ref m (h-fl))) (lit (i32-vec-ref m k)) (pos (if (fx= (i32-vec-ref m (fx+ cr 3)) fl) (fx+ cr 3) (fx+ cr 4)))
-           (rq (lrec (i32-vec-ref m (h-rb)) (fxxor lit 1))) (qs (i32-vec-ref m rq)) (qn (i32-vec-ref m (fx+ rq 1)))
-           ((m !i32-vec) (put (put m pos lit) k fl)))
-      (if (fx< qn (i32-vec-ref m (fx+ rq 2)))
-        (let* ((qe (fx+ qs (fx* 2 qn))) (last (fx- end 2)) (lc (i32-vec-ref m last)) (lb (i32-vec-ref m (fx+ last 1)))
-               ((m !i32-vec) (put (put (put m qe cr) (fx+ qe 1) other) (fx+ rq 1) (fx+ qn 1))))
-          (watch-scan (put (put m e lc) (fx+ e 1) lb) e last))
-        (let* ((r (lrec (i32-vec-ref m (h-rb)) (fxxor fl 1))) (ws0 (i32-vec-ref m r))
-               ((m !i32-vec) (wpush m (fxxor lit 1) cr other))
-               (ws (i32-vec-ref m r)) (e2 (fx+ ws (fx- e ws0))) (last (fx+ ws (fx- (fx- end ws0) 2)))
-               (lc (i32-vec-ref m last)) (lb (i32-vec-ref m (fx+ last 1))))
-          (watch-scan (put (put m e2 lc) (fx+ e2 1) lb) e2 last)))))
+  ;; Scans clause[k..stop) for a non-false replacement literal; inlines the 7-put watch move before returning to watch-scan.
+  (def- find-free ((m !i32-vec) (k i64) (stop i64) (e i64) (end i64) (other i64)) -> !i32-vec
+    (if (fx>= k stop)
+      (let ((cr (i32-vec-ref m e)) (fl (i32-vec-ref m (h-fl)))) (watch-unit m e end cr other fl))
+      (let ((lit (i32-vec-ref m k)))
+        (if (lit-false m lit) (find-free m (fx+ k 1) stop e end other)
+          (let* ((cr (i32-vec-ref m e)) (fl (i32-vec-ref m (h-fl))) (rb (i32-vec-ref m (h-rb)))
+                 (pos (if (fx= (i32-vec-ref m (fx+ cr 3)) fl) (fx+ cr 3) (fx+ cr 4)))
+                 (rq (lrec rb (fxxor lit 1))) (qs (i32-vec-ref m rq)) (qn (i32-vec-ref m (fx+ rq 1))))
+            (if (fx< qn (i32-vec-ref m (fx+ rq 2)))
+              (let* ((qe (fx+ qs (fxshl qn 1))) (last (fx- end 2))
+                     (lc (i32-vec-ref m last)) (lb (i32-vec-ref m (fx+ last 1)))
+                     ((m !i32-vec) (put (put (put (put (put (put (put m pos lit) k fl) qe cr) (fx+ qe 1) other)
+                                                  (fx+ rq 1) (fx+ qn 1)) e lc) (fx+ e 1) lb)))
+                (watch-scan m e last fl rb))
+              (move-watch-grow m e end cr other k)))))))
 
-  ;; A watch at entry e whose blocker blk is not true: tries the clause's other watched literal, then a replacement
-  ;; watch, and otherwise propagates the other literal or reports the conflict.
-  (def- watch-slow ((m !i32-vec) (e i64) (end i64) (blk i64)) -> !i32-vec
-    (let* ((fl (i32-vec-ref m (h-fl))) (cr (i32-vec-ref m e))
-           (other (fxxor (fxxor (i32-vec-ref m (fx+ cr 3)) (i32-vec-ref m (fx+ cr 4))) fl)))
-      (cond
-        ((and (not (fx= other blk)) (lit-true m other)) (watch-scan (put m (fx+ e 1) other) (fx+ e 2) end))
-        ((not (lit-false m (i32-vec-ref m (fx+ cr 5)))) (move-watch m e end cr other (fx+ cr 5)))
-        (t (let* ((sz (i32-vec-ref m cr))
-                  ((m !i32-vec) (if (fx= sz 3) (put m (h-ret) 0) (find-free m (fx+ cr 6) (fx+ cr (fx+ 3 sz)))))
-                  (k (i32-vec-ref m (h-ret))))
-             (if (fx> k 0) (move-watch m e end cr other k)
-               (let* (((m !i32-vec) (put m (fx+ e 1) other)))
-                 (if (lit-false m other)
-                   (watch-done (put m (h-conf) cr) end)
-                   (let (((m !i32-vec) (enqueue! m other cr))) (watch-scan m (fx+ e 2) end))))))))))
-
-  ;; Visits the long watches [e, end) of the literal whose complement h-fl holds; a true blocker skips the entry
-  ;; without touching the clause.
-  (def- watch-scan ((m !i32-vec) (e i64) (end i64)) -> !i32-vec
-    (if (fx>= e end) (watch-done m end)
+  ;; Unified self-tail-recursive long-watch scanner: true blocker, true other, fast-path cr[5] watch replacement,
+  ;; and 3-clause conflict/unit propagation all stay inside one frame with zero cross-function prologues.
+  (def- watch-scan ((m !i32-vec) (e i64) (end i64) (fl i64) (rb i64)) -> !i32-vec
+    (if (fx>= e end)
+      (let* ((r (lrec rb (fxxor fl 1))) (ws (i32-vec-ref m r)))
+        (put m (fx+ r 1) (fxshr (fx- end ws) 1)))
       (let ((blk (i32-vec-ref m (fx+ e 1))))
-        (if (lit-true m blk) (watch-scan m (fx+ e 2) end) (watch-slow m e end blk)))))
+        (if (lit-true m blk)
+          (watch-scan m (fx+ e 2) end fl rb)
+          (let* ((cr (i32-vec-ref m e)) (c0 (i32-vec-ref m (fx+ cr 3))) (c1 (i32-vec-ref m (fx+ cr 4)))
+                 (other (fxxor (fxxor c0 c1) fl)))
+            (if (and (not (fx= other blk)) (lit-true m other))
+              (watch-scan (put m (fx+ e 1) other) (fx+ e 2) end fl rb)
+              (let ((lit5 (i32-vec-ref m (fx+ cr 5))))
+                (if (not (lit-false m lit5))
+                  (let* ((k (fx+ cr 5)) (pos (if (fx= c0 fl) (fx+ cr 3) (fx+ cr 4)))
+                         (rq (lrec rb (fxxor lit5 1))) (qs (i32-vec-ref m rq)) (qn (i32-vec-ref m (fx+ rq 1))))
+                    (if (fx< qn (i32-vec-ref m (fx+ rq 2)))
+                      (let* ((qe (fx+ qs (fxshl qn 1))) (last (fx- end 2))
+                             (lc (i32-vec-ref m last)) (lb (i32-vec-ref m (fx+ last 1)))
+                             ((m !i32-vec) (put (put (put (put (put (put (put m pos lit5) k fl) qe cr) (fx+ qe 1) other)
+                                                          (fx+ rq 1) (fx+ qn 1)) e lc) (fx+ e 1) lb)))
+                        (watch-scan m e last fl rb))
+                      (move-watch-grow m e end cr other k)))
+                  (let ((sz (i32-vec-ref m cr)))
+                    (if (fx= sz 3)
+                      (if (lit-false m other)
+                        (let* ((r (lrec rb (fxxor fl 1))) (ws (i32-vec-ref m r)))
+                          (put (put (put m (fx+ e 1) other) (h-conf) cr) (fx+ r 1) (fxshr (fx- end ws) 1)))
+                        (let* ((ts (i32-vec-ref m 0)) (dl (i32-vec-ref m 2)) (vu (fxand other -2))
+                               (vr (fx+ (i32-vec-ref m 10) (fx+ vu (fxshl vu 1))))
+                               (tp (fx+ (i32-vec-ref m 11) ts))
+                               ((m !i32-vec) (put (put (put (put (put (put (put m (fx+ e 1) other)
+                                                                          (fx+ 256 other) 1)
+                                                                     (fx+ 256 (fxxor other 1)) -1)
+                                                                vr dl)
+                                                           (fx+ vr 1) cr)
+                                                      tp other)
+                                                 0 (fx+ ts 1))))
+                          (watch-scan m (fx+ e 2) end fl rb)))
+                      (find-free m (fx+ cr 6) (fx+ cr (fx+ 3 sz)) e end other)))))))))))
 
   ;; Propagates the trail from the queue head until a fixed point or a conflict (h-conf).
   (def- bcp ((m !i32-vec)) -> !i32-vec
     (let ((q (i32-vec-ref m (h-qh))))
       (if (fx>= q (i32-vec-ref m (h-ts))) m
-        (let* ((p (i32-vec-ref m (fx+ (i32-vec-ref m (h-tb)) q))) (r (lrec (i32-vec-ref m (h-rb)) p))
+        (let* ((p (i32-vec-ref m (fx+ (i32-vec-ref m (h-tb)) q))) (rb (i32-vec-ref m (h-rb)))
+               (r (lrec rb p)) (fl (fxxor p 1))
                (bs (i32-vec-ref m (fx+ r 3))) (bn (i32-vec-ref m (fx+ r 4)))
-               ((m !i32-vec) (put (put m (h-qh) (fx+ q 1)) (h-fl) (fxxor p 1)))
-               ((m !i32-vec) (bin-scan m bs (fx+ bs bn))))
+               ((m !i32-vec) (put (put m (h-qh) (fx+ q 1)) (h-fl) fl))
+               ((m !i32-vec) (if (fx> bn 0) (bin-scan m bs (fx+ bs bn) fl (fx- -2 fl)) m)))
           (if (not (fx= (i32-vec-ref m (h-conf)) -1)) m
-            (let* ((ws (i32-vec-ref m r)) (wn (i32-vec-ref m (fx+ r 1))) ((m !i32-vec) (watch-scan m ws (fx+ ws (fx* 2 wn)))))
+            (let* ((ws (i32-vec-ref m r)) (wn (i32-vec-ref m (fx+ r 1)))
+                   ((m !i32-vec) (if (fx> wn 0) (watch-scan m ws (fx+ ws (fxshl wn 1)) fl rb) m)))
               (if (fx= (i32-vec-ref m (h-conf)) -1) (bcp m) m)))))))
 
   ;; ---- Conflict analysis ----
 
-  ;; Marks literal q of a resolved clause: bumps it, counts current-level literals, collects older ones.
-  (def- visit ((m !i32-vec) (q i64)) -> !i32-vec
-    (let* ((vb (i32-vec-ref m (h-vb))) (v (fxshr q 1)) (r (vrec vb v)) (lev (i32-vec-ref m r)) (seen (i32-vec-ref m (fx+ r 3))))
+  ;; Marks literal q of a resolved clause: bumps activity, counts current-level literals or collects older ones,
+  ;; chaining all writes before tail-calling heap-up so visit stays a zero-frame leaf.
+  (def- visit ((m !i32-vec) (q i64) (vb i64) (dl i64)) -> !i32-vec
+    (let* ((v (fxshr q 1)) (r (vrec vb v)) (lev (i32-vec-ref m r)) (seen (i32-vec-ref m (fx+ r 3))))
       (if (or (fx= lev 0) (fx= seen 1)) m
-        (let* (((m !i32-vec) (bump m v)) ((m !i32-vec) (put m (fx+ r 3) 1)) (dl (i32-vec-ref m (h-dl))))
+        (let* ((hb (i32-vec-ref m (h-hb))) (a (fx+ (i32-vec-ref m (fx+ r 4)) (i32-vec-ref m (h-inc))))
+               (hi (i32-vec-ref m (fx+ r 5))))
           (if (fx>= lev dl)
-            (add-slot m (h-path) 1)
-            (let* ((ls (i32-vec-ref m (h-ls))) (lb (i32-vec-ref m (h-lb)))) (put (put m (fx+ lb ls) q) (h-ls) (fx+ ls 1))))))))
+            (let* ((p0 (i32-vec-ref m (h-path)))
+                   ((m !i32-vec) (put (put (put m (fx+ r 4) a) (fx+ r 3) 1) (h-path) (fx+ p0 1))))
+              (if (fx>= hi 0) (heap-up m hi v a hb vb) m))
+            (let* ((ls (i32-vec-ref m (h-ls))) (lb (i32-vec-ref m (h-lb)))
+                   ((m !i32-vec) (put (put (put (put m (fx+ r 4) a) (fx+ r 3) 1) (fx+ lb ls) q) (h-ls) (fx+ ls 1))))
+              (if (fx>= hi 0) (heap-up m hi v a hb vb) m)))))))
 
   ;; Visits the literals of clause storage [k, stop) except the one on variable skip.
-  (def- visit-lits ((m !i32-vec) (k i64) (stop i64) (skip i64)) -> !i32-vec
+  (def- visit-lits ((m !i32-vec) (k i64) (stop i64) (skip i64) (vb i64) (dl i64)) -> !i32-vec
     (if (fx>= k stop) m
-      (let ((q (i32-vec-ref m k))) (visit-lits (if (fx= (fxshr q 1) skip) m (visit m q)) (fx+ k 1) stop skip))))
+      (let ((q (i32-vec-ref m k))) (visit-lits (if (fx= (fxshr q 1) skip) m (visit m q vb dl)) (fx+ k 1) stop skip vb dl))))
 
   ;; Visits a reason: a clause offset (all literals but variable skip) or a binary reason's single other literal.
-  (def- visit-reason ((m !i32-vec) (why i64) (skip i64)) -> !i32-vec
+  (def- visit-reason ((m !i32-vec) (why i64) (skip i64) (vb i64) (dl i64)) -> !i32-vec
     (if (fx>= why 0)
-      (let ((sz (i32-vec-ref m why))) (visit-lits m (fx+ why 3) (fx+ why (fx+ 3 sz)) skip))
-      (visit m (fx- -2 why))))
+      (let ((sz (i32-vec-ref m why))) (visit-lits m (fx+ why 3) (fx+ why (fx+ 3 sz)) skip vb dl))
+      (visit m (fx- -2 why) vb dl)))
 
   ;; Walks the trail down from idx, resolving seen literals until the first UIP; leaves it negated in learnt[0].
-  (def- walk ((m !i32-vec) (idx i64) (tb i64) (vb i64)) -> !i32-vec
+  (def- walk ((m !i32-vec) (idx i64) (tb i64) (vb i64) (dl i64)) -> !i32-vec
     (let* ((p (i32-vec-ref m (fx+ tb idx))) (v (fxshr p 1)) (r (vrec vb v)))
       (if (fx= (i32-vec-ref m (fx+ r 3)) 0)
-        (walk m (fx- idx 1) tb vb)
+        (walk m (fx- idx 1) tb vb dl)
         (let* ((path (fx- (i32-vec-ref m (h-path)) 1)) (why (i32-vec-ref m (fx+ r 1))) (lb (i32-vec-ref m (h-lb)))
                ((m !i32-vec) (put (put m (fx+ r 3) 0) (h-path) path)))
           (if (fx= path 0)
             (put m lb (fxxor p 1))
-            (walk (visit-reason m why v) (fx- idx 1) tb vb))))))
+            (walk (visit-reason m why v vb dl) (fx- idx 1) tb vb dl))))))
 
   ;; Bit of a level in the 32-bit abstraction used by minimization.
   (def- abs-bit ((lev i64)) -> i64 (fxshl 1 (fxand lev 31)))
@@ -279,18 +329,19 @@
           (lbd-count (put m z stamp) (fx+ i 1) ls stamp (fx+ acc 1) lb vb zb)))))
 
   ;; Visits the literals of the conflict in h-conf.
-  (def- visit-conflict ((m !i32-vec)) -> !i32-vec
+  (def- visit-conflict ((m !i32-vec) (vb i64) (dl i64)) -> !i32-vec
     (let ((cf (i32-vec-ref m (h-conf))))
       (if (fx>= cf 0)
-        (let ((sz (i32-vec-ref m cf))) (visit-lits m (fx+ cf 3) (fx+ cf (fx+ 3 sz)) -1))
-        (let* ((a (i32-vec-ref m (h-cfa))) (b (i32-vec-ref m (h-cfb)))) (visit (visit m a) b)))))
+        (let ((sz (i32-vec-ref m cf))) (visit-lits m (fx+ cf 3) (fx+ cf (fx+ 3 sz)) -1 vb dl))
+        (let* ((a (i32-vec-ref m (h-cfa))) (b (i32-vec-ref m (h-cfb)))) (visit (visit m a vb dl) b vb dl)))))
 
   ;; First-UIP analysis of the conflict in h-conf with minimization; the learnt clause is left in the buffer with
   ;; its backjump literal at index 1, the backjump level in h-ret and the LBD in h-ret2.
   (def- analyze ((m !i32-vec)) -> !i32-vec
-    (let* (((m !i32-vec) (visit-conflict (put (put m (h-path) 0) (h-ls) 1)))
-           (ts (i32-vec-ref m (h-ts))) (tb (i32-vec-ref m (h-tb))) (vb (i32-vec-ref m (h-vb))) (lb (i32-vec-ref m (h-lb))) (xb (i32-vec-ref m (h-xb)))
-           ((m !i32-vec) (walk m (fx- ts 1) tb vb))
+    (let* ((vb (i32-vec-ref m (h-vb))) (dl (i32-vec-ref m (h-dl)))
+           ((m !i32-vec) (visit-conflict (put (put m (h-path) 0) (h-ls) 1) vb dl))
+           (ts (i32-vec-ref m (h-ts))) (tb (i32-vec-ref m (h-tb))) (lb (i32-vec-ref m (h-lb))) (xb (i32-vec-ref m (h-xb)))
+           ((m !i32-vec) (walk m (fx- ts 1) tb vb dl))
            (ls (i32-vec-ref m (h-ls)))
            ((m !i32-vec) (abs-levels m 1 ls lb vb 0))
            (abs (i32-vec-ref m (h-ret)))
@@ -566,8 +617,15 @@
          (let ((v (val-of m a)))
            (cond ((fx= v -1) (put m (h-unsat) 1)) ((fx= v 0) (enqueue m a -1)) (t m))))
         ((fx= k 2)
-         (let* ((b (i32-vec-ref norm (fx+ i 2))) ((m !i32-vec) (put m (fx+ (vrec vb (fxshr b 1)) 3) 1)))
-           (bpush (bpush m (fxxor a 1) b) (fxxor b 1) a)))
+         (let* ((b (i32-vec-ref norm (fx+ i 2))) (rb (i32-vec-ref m (h-rb)))
+                (ra (fx+ (lrec rb (fxxor a 1)) 3)) (rbb (fx+ (lrec rb (fxxor b 1)) 3))
+                (sa (i32-vec-ref m ra)) (la (i32-vec-ref m (fx+ ra 1))) (ca (i32-vec-ref m (fx+ ra 2)))
+                (sb (i32-vec-ref m rbb)) (lb2 (i32-vec-ref m (fx+ rbb 1))) (cb (i32-vec-ref m (fx+ rbb 2))))
+           (if (and (fx< la ca) (fx< lb2 cb) (not (fx= a b)))
+             (put (put (put (put (put m (fx+ (vrec vb (fxshr b 1)) 3) 1) (fx+ sa la) b) (fx+ ra 1) (fx+ la 1))
+                       (fx+ sb lb2) a) (fx+ rbb 1) (fx+ lb2 1))
+             (let (((m !i32-vec) (put m (fx+ (vrec vb (fxshr b 1)) 3) 1)))
+               (bpush (bpush m (fxxor a 1) b) (fxxor b 1) a)))))
         (t
          (let* ((b (i32-vec-ref norm (fx+ i 2)))
                 (c (i32-vec-ref m (h-ct)))

@@ -93,14 +93,11 @@ static void rt_gemm_epi_act_flat_f32(float * __restrict__ p, int64_t n, RtGemmEp
             __m512 vzero = _mm512_setzero_ps();
             for (; i + 16 <= n; i += 16) {
                 __m512 vx = _mm512_loadu_ps(p + i);
-                __mmask16 m = _mm512_cmp_ps_mask(vx, vzero, _CMP_NLE_UQ);
+                __mmask16 m = rt_avx512_relu_keep_ps(vx);
                 _mm512_storeu_ps(p + i, _mm512_mask_mov_ps(vzero, m, vx));
             }
 #endif
-            for (; i < n; ++i) {
-                float x = p[i];
-                p[i] = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
-            }
+            for (; i < n; ++i) p[i] = rt_relu_f32(p[i]);
             return;
         }
         case RT_EPI_SIGMOID:
@@ -155,12 +152,15 @@ static void rt_gemm_epi_apply_tile(float * __restrict__ C,
             for (; j + 16 <= nc; j += 16) {
                 __m512 vc = _mm512_loadu_ps(cr + j);
                 __m512 vz = _mm512_loadu_ps(zr + j);
-                __mmask16 m = _mm512_cmp_ps_mask(vz, vzero, _CMP_LE_OQ);
+                /* res <= 0 is the complement of the ReLU keep-mask (x > 0 or NaN), taken from the bits:
+                 * clang lowers _CMP_LE_OQ to the signaling VCMPLEPS, and the C <= of the scalar loop
+                 * is a signaling COMISS, so a NaN pre-activation raised FE_INVALID. */
+                __mmask16 m = (__mmask16)~rt_avx512_relu_keep_ps(vz);
                 _mm512_storeu_ps(cr + j, _mm512_mask_mov_ps(vc, m, vzero));
             }
 #endif
             for (; j < nc; ++j) {
-                if (zr[j] <= 0.0f) cr[j] = 0.0f;
+                if (!rt_relu_keep_f32(zr[j])) cr[j] = 0.0f;
             }
         }
         return;
@@ -179,14 +179,14 @@ static void rt_gemm_epi_apply_tile(float * __restrict__ C,
                 __m512 v = _mm512_loadu_ps(cr + j);
                 if (br) v = _mm512_add_ps(v, _mm512_loadu_ps(br + j));
                 if (rr) v = _mm512_add_ps(v, _mm512_loadu_ps(rr + j));
-                __mmask16 m = _mm512_cmp_ps_mask(v, vzero, _CMP_NLE_UQ);
+                __mmask16 m = rt_avx512_relu_keep_ps(v);
                 _mm512_storeu_ps(cr + j, _mm512_mask_mov_ps(vzero, m, v));
             }
             for (; j < nc; ++j) {
                 float v = cr[j];
                 if (br) v += br[j];
                 if (rr) v += rr[j];
-                cr[j] = isnan(v) ? v : (v > 0.0f ? v : 0.0f);
+                cr[j] = rt_relu_f32(v);
             }
             continue;
         }

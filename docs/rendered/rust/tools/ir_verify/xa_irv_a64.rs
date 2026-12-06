@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 86 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -500,7 +500,7 @@ fn xav_a64_chk_inst_g1(ins: Vec<Val>, fn_name: String, idx: i64, op: Val) -> Str
         } else {
             concat(fn_name, "@", idx.to_string(), ": invalid tst-bm operand")
         }
-    } else if __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") {
+    } else if __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("fcsel-d") {
         if ((n == 5) &&
             al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
             al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
@@ -772,6 +772,16 @@ fn xav_a64_chk_inst_g2(ins: Vec<Val>, fn_name: String, idx: i64, op: Val, n: i64
         } else {
             concat(fn_name, "@", idx.to_string(), ": invalid NEON movi0 operand")
         }
+    } else if __xar_case_k == sym("fmov-di") {
+        if ((n == 3) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(2, ins)))) &&
+            (nth(2, ins) >= 0) &&
+            (nth(2, ins) <= 255)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid fmov immediate operand")
+        }
     } else {
         concat(fn_name, "@", idx.to_string(), ": unknown or disallowed AArch64 opcode: ", op.to_string())
     }
@@ -948,7 +958,7 @@ fn xav_a64_adr_policy_err(lbl: Val, fn_entries: XaiStrSet, local_lbls: XaiStrSet
 fn xav_a64_gpr_write_mask(ins: Vec<Val>) -> i64 {
     let op = head(ins);
     let __xar_case_k = op;
-    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("br") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("brk") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("str-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
+    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("br") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("brk") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("str-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("fmov-di") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
         0
     } else if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") {
         (262143 | xav_bit(30))
@@ -1021,7 +1031,7 @@ fn xav_a64_reg_bit(r: i64, sp_p: bool) -> i64 {
 fn xav_a64_gpr_val_read_mask(ins: Vec<Val>) -> i64 {
     let op = head(ins);
     let __xar_case_k = op;
-    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bl") || __xar_case_k == sym("bcond") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("brk") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
+    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bl") || __xar_case_k == sym("bcond") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("brk") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("fmov-di") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
         0
     } else if __xar_case_k == sym("movk") {
         xav_a64_reg_bit(nth(1, ins), None)
@@ -1568,6 +1578,12 @@ fn xav_a64_check_ptr_escape(ins: Vec<Val>, st: Vec<Val>, base: i64, lo: i64, fn_
                 ((lo == 8) && (nth(1, ins) == 29)) ||
                 ((lo == 16) && (al_at(st, 15)).contains_key(nth(1, ins))))) {
             ""
+        } else if (al_eq(op, sym("stp-off")) &&
+            al_truthy(&(is_crec)) &&
+            (lo == 0) &&
+            (nth(2, ins) == 29) &&
+            (!((al_at(st, 17) & xav_bit(nth(1, ins))) == 0))) {
+            ""
         } else {
             concat(fn_name, "@", idx.to_string(), ": forbidden store escaping TC/frame/stack pointer to memory")
         }
@@ -1586,6 +1602,68 @@ fn xav_a64_stk_base_off(base: i64, st: Vec<Val>) -> (bool, i64) {
     } else {
         (None, 0)
     }
+}
+
+/// Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
+/// handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
+// local
+fn xav_a64_code_lbl_mark() -> i64 {
+    -1152921504606846975
+}
+
+/// True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
+/// provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
+// local
+fn xav_a64_crec_field_ok_p(rt: i64, f: i64, st: Vec<Val>) -> bool {
+    if (f == 0) {
+        ((rt < 31) && (!((al_at(st, 17) & xav_bit(rt)) == 0)))
+    } else if (f == 8) {
+        (rt == 29)
+    } else if (f == 16) {
+        (al_at(st, 15)).contains_key(rt)
+    } else if (f == 24) {
+        ((al_at(st, 13)).contains_key(rt) && ((al_at(st, 13)).get(rt) == xav_a64_code_lbl_mark()))
+    } else {
+        None
+    }
+}
+
+/// True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
+/// or the `stp-off` {previous top, x29} head at field 0.
+// local
+fn xav_a64_crec_store_ok_p(ins: Vec<Val>, f: i64, st: Vec<Val>) -> bool {
+    if al_eq(head(ins), sym("str-x")) {
+        xav_a64_crec_field_ok_p(nth(1, ins), f, st)
+    } else if al_eq(head(ins), sym("stp-off")) {
+        if (f == 0) {
+            if al_truthy(&(xav_a64_crec_field_ok_p(nth(1, ins), 0, st))) {
+                xav_a64_crec_field_ok_p(nth(2, ins), 8, st)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+/// installs the TC initial catch frame (x28 + 8704).
+// local
+fn xav_a64_catch_top_src_ok_p(ins: Vec<Val>, st: Vec<Val>) -> bool {
+    let rt = nth(1, ins);
+    (
+        al_eq(head(ins), sym("str-x")) &&
+        (
+            (rt < 31) &&
+            (
+                (!(((al_at(st, 17) | al_at(st, 19)) & xav_bit(rt)) == 0)) ||
+                ((al_at(st, 14)).contains_key(rt) && ((al_at(st, 14)).get(rt) == 8704))
+            )
+        )
+    )
 }
 
 /// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
@@ -1622,7 +1700,7 @@ fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name: Str
                 ""
             } else if (al_eq(op, sym("stp-pre")) && (base == 31)) {
                 let nsp = al_wrap((al_at(st, 0) + lo));
-                let lim = (if al_truthy(&(al_at(st, 1))) { al_at(st, 3) } else { 0 });
+                let lim = (if (al_truthy(&(al_at(st, 1))) || al_truthy(&(al_at(st, 2)))) { al_at(st, 3) } else { 0 });
                 if ((lo < 0) && ((nsp & 15) == 0) && (al_wrap((nsp + 16)) <= lim)) {
                     ""
                 } else {
@@ -1635,7 +1713,7 @@ fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name: Str
                     let (okb, boff) = xav_a64_stk_base_off(base, st);
                     let elo = al_wrap((boff + lo));
                     let ehi = al_wrap((boff + hi));
-                    let lim = (if al_truthy(&(al_at(st, 1))) { al_at(st, 3) } else { 0 });
+                    let lim = (if (al_truthy(&(al_at(st, 1))) || al_truthy(&(al_at(st, 2)))) { al_at(st, 3) } else { 0 });
                     if ((base == 31) && (!((al_at(st, 0) & 15) == 0))) {
                         concat(fn_name, "@", idx.to_string(), ": unaligned stack pointer sp on sp-relative store")
                     } else if (elo < al_at(st, 0)) {
@@ -1650,16 +1728,24 @@ fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name: Str
                 let boff = (if (base == 28) { 0 } else { tc_ptrs.get(base) });
                 let elo = al_wrap((boff + lo));
                 let ehi = al_wrap((boff + hi));
-                if al_truthy(&(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))) {
-                    ""
-                } else {
+                if (!(al_truthy(&(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))))) {
                     concat(fn_name, "@", idx.to_string(), ": forbidden write to private TC slot [x28 + ", elo.to_string(), "]")
+                } else if ((elo < 8736) &&
+                    (ehi > 8704) &&
+                    (!(al_truthy(&(xav_a64_crec_store_ok_p(ins, al_wrap((elo - 8704)), st)))))) {
+                    concat(fn_name, "@", idx.to_string(), ": unverified catch record field store at [x28 + ", elo.to_string(), "]")
+                } else if ((elo < 216) &&
+                    (ehi > 208) &&
+                    ((!(elo == 208)) || (!(ehi == 216)) || (!(al_truthy(&(xav_a64_catch_top_src_ok_p(ins, st))))))) {
+                    concat(fn_name, "@", idx.to_string(), ": catch top [x28 + 208] set to an unverified catch record")
+                } else {
+                    ""
                 }
             } else if ((base < 31) && (!((crec_m & xav_bit(base)) == 0))) {
-                if (al_eq(op, sym("str-x")) && ((lo == 0) || (lo == 8) || (lo == 16) || (lo == 24))) {
+                if al_truthy(&(xav_a64_crec_store_ok_p(ins, lo, st))) {
                     ""
                 } else {
-                    concat(fn_name, "@", idx.to_string(), ": out-of-bounds store to catch record at offset ", lo.to_string())
+                    concat(fn_name, "@", idx.to_string(), ": unverified catch record field store at offset ", lo.to_string())
                 }
             } else if ((base < 31) && (!(((unk_m | (al_at(st, 17) | al_at(st, 18))) & xav_bit(base)) == 0))) {
                 concat(fn_name, "@", idx.to_string(), ": store through unknown-offset frame/TC pointer x", base.to_string())
@@ -1911,7 +1997,7 @@ fn xav_a64_step_ubnds(ins: Vec<Val>, ubnds: XaiIntIntMap, um: i64, wmask: i64) -
         } else {
             xav_a64_ubnd_kill(ubnds, um, wmask)
         }
-    } else if __xar_case_k == sym("and-bm") || __xar_case_k == sym("and-bm0") {
+    } else if __xar_case_k == sym("and-bm") {
         let rd = nth(1, ins);
         let immr = nth(3, ins);
         let imms = nth(4, ins);
@@ -1961,7 +2047,11 @@ fn xav_a64_step_ubnds(ins: Vec<Val>, ubnds: XaiIntIntMap, um: i64, wmask: i64) -
 // local
 fn xav_a64_step_consts(ins: Vec<Val>, consts: XaiIntIntMap, wmask: i64) -> XaiIntIntMap {
     let op = head(ins);
-    if (al_eq(op, sym("movz")) && (nth(1, ins) < 31)) {
+    if (al_eq(op, sym("adr-lbl")) &&
+        (nth(1, ins) < 31) &&
+        al_truthy(&(xav_a64_local_lbl_p(nth(2, ins))))) {
+        map_put(consts, nth(1, ins), xav_a64_code_lbl_mark())
+    } else if (al_eq(op, sym("movz")) && (nth(1, ins) < 31)) {
         let rd = nth(1, ins);
         let imm = nth(2, ins);
         let hw = nth(3, ins);
@@ -2021,7 +2111,15 @@ fn xav_a64_step_frame(ins: Vec<Val>, st: Vec<Val>, wmask: i64, fn_name: String, 
     } else if (al_eq(op, sym("ldp-post")) && (nth(3, ins) == 31)) {
         let d = al_wrap((8 * nth(4, ins)));
         let nsp = al_wrap((sp + d));
-        if ((d > 0) && ((d & 15) == 0) && (nsp <= (if al_truthy(&(fr)) { fpo } else { 0 }))) {
+        if ((!((wmask & (xav_bit(29) | xav_bit(30))) == 0)) &&
+            (!((ins == vec![sym("ldp-post"), 9, 30, 31, 2]) &&
+                (!((al_at(st, 20) & 4) == 0)) &&
+                (al_at(st, 21) < 0) &&
+                (sp == al_at(st, 21))))) {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": ldp-post reloads x29/x30 from an unverified stack slot"))
+        } else if ((d > 0) &&
+            ((d & 15) == 0) &&
+            (nsp <= (if (al_truthy(&(fr)) || al_truthy(&(fps))) { fpo } else { 0 }))) {
             (true, nsp, fr, fps, fpo, "")
         } else {
             (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unbalanced ldp-post on sp"))
@@ -2060,7 +2158,7 @@ fn xav_a64_step_frame(ins: Vec<Val>, st: Vec<Val>, wmask: i64, fn_name: String, 
             };
             if (!((nsp & 15) == 0)) {
                 (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unaligned stack pointer sp (", nsp.to_string(), ")"))
-            } else if (nsp > (if al_truthy(&(fr)) { fpo } else { 0 })) {
+            } else if (nsp > (if (al_truthy(&(fr)) || al_truthy(&(fps))) { fpo } else { 0 })) {
                 (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": stack pointer sp raised above frame base"))
             } else {
                 (true, nsp, fr, fps, fpo, "")
@@ -2070,7 +2168,9 @@ fn xav_a64_step_frame(ins: Vec<Val>, st: Vec<Val>, wmask: i64, fn_name: String, 
         if ((nth(2, ins) == 31) && consts.contains_key(nth(3, ins))) {
             let mag = consts.get(nth(3, ins));
             let nsp = (if al_eq(op, sym("sub-ext")) { al_wrap((sp - mag)) } else { al_wrap((sp + mag)) });
-            if ((mag > 0) && ((nsp & 15) == 0) && (nsp <= (if al_truthy(&(fr)) { fpo } else { 0 }))) {
+            if ((mag > 0) &&
+                ((nsp & 15) == 0) &&
+                (nsp <= (if (al_truthy(&(fr)) || al_truthy(&(fps))) { fpo } else { 0 }))) {
                 (true, nsp, fr, fps, fpo, "")
             } else {
                 (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unaligned or out-of-range sp ext adjustment"))
@@ -2157,7 +2257,13 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
             al_eq(op, sym("ldursb-x"))) &&
         (rbit > 0)) {
         let (is_tc, toff) = xav_a64_tc_base_off(nth(2, ins), tc_in);
-        if (!al_truthy(&(is_tc))) {
+        if ((!al_truthy(&(is_tc))) &&
+            al_eq(op, sym("ldr-x")) &&
+            (nth(3, ins) == 0) &&
+            (nth(2, ins) < 31) &&
+            (!(((ctop_in | crec_in) & xav_bit(nth(2, ins))) == 0))) {
+            (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
+        } else if (!al_truthy(&(is_tc))) {
             (tc0, stk0, unk0, ctop0, ccand0, crec0)
         } else if (al_eq(op, sym("ldr-x")) && (al_wrap((toff + nth(3, ins))) == 208)) {
             (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)

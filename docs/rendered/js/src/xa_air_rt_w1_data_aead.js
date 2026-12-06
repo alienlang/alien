@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 9 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 10 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -26,7 +26,7 @@ function xaAirRtW1dAeadData() {
   ];
 }
 
-/** Portable AES-128 key expansion (16 B -> 176 B) and single-block encryption (`rt_w1d_aes128_expand_sw`, `_enc_sw`). */
+/** Portable AES-128/256 key expansion (16 B -> 176 B, 32 B -> 240 B) and single-block encryption with `nr` rounds. */
 // local
 function xaAirRtW1dAeadAesSw() {
   return [
@@ -213,6 +213,86 @@ function xaAirRtW1dAeadAesSw() {
     ],
     [
       sym("routine"),
+      "rt_w1d_aes256_expand_sw",
+      [[sym("kp"), sym("i64")], [sym("rk"), sym("ptr")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("rc"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_aes_rcon"]]]]],
+        [sym("memcpy"), sym("rk"), [sym("i64->ptr"), sym("kp")], 32n],
+        [
+          sym("let"),
+          [[sym("i"), sym("i64"), 8n]],
+          [
+            sym("while"),
+            [sym("<"), sym("i"), 60n],
+            [
+              sym("let*"),
+              [
+                [
+                  sym("prev"),
+                  sym("i64"),
+                  [
+                    sym("zext"),
+                    sym("i64"),
+                    [sym("load"), sym("i32"), sym("rk"), [sym("*"), [sym("-"), sym("i"), 1n], 4n]]
+                  ]
+                ],
+                [sym("m"), sym("i64"), [sym("and"), sym("i"), 7n]],
+                [sym("rot"), sym("i64"), [sym("or"), [sym("shr"), sym("prev"), 8n], [sym("shl"), sym("prev"), 24n]]],
+                [
+                  sym("tw"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [sym("=="), sym("m"), 0n],
+                    [
+                      sym("xor"),
+                      [sym("call"), "rt_w1d_aes_sub_bytes", sym("rot")],
+                      [
+                        sym("zext"),
+                        sym("i64"),
+                        [sym("load"), sym("i8"), sym("rc"), [sym("-"), [sym("shr"), sym("i"), 3n], 1n]]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("m"), 4n],
+                      [sym("call"), "rt_w1d_aes_sub_bytes", sym("prev")],
+                      sym("prev")
+                    ]
+                  ]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i32"),
+                sym("rk"),
+                [sym("*"), sym("i"), 4n],
+                [
+                  sym("trunc"),
+                  sym("i32"),
+                  [
+                    sym("xor"),
+                    [
+                      sym("zext"),
+                      sym("i64"),
+                      [sym("load"), sym("i32"), sym("rk"), [sym("*"), [sym("-"), sym("i"), 8n], 4n]]
+                    ],
+                    sym("tw")
+                  ]
+                ]
+              ]
+            ],
+            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_w1d_aes_xtime",
       [[sym("x"), sym("i64")]],
       sym("->"),
@@ -232,8 +312,13 @@ function xaAirRtW1dAeadAesSw() {
     ],
     [
       sym("routine"),
-      "rt_w1d_aes128_enc_sw",
-      [[sym("rk"), sym("ptr")], [sym("inp"), sym("i64")], [sym("outp"), sym("i64")]],
+      "rt_w1d_aes_enc_sw",
+      [
+        [sym("rk"), sym("ptr")],
+        [sym("nr"), sym("i64")],
+        [sym("inp"), sym("i64")],
+        [sym("outp"), sym("i64")]
+      ],
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
@@ -270,7 +355,7 @@ function xaAirRtW1dAeadAesSw() {
           [[sym("r"), sym("i64"), 1n]],
           [
             sym("while"),
-            [sym("<="), sym("r"), 10n],
+            [sym("<="), sym("r"), sym("nr")],
             [
               sym("let"),
               [[sym("ro"), sym("i64"), [sym("*"), sym("r"), 16n]]],
@@ -306,7 +391,7 @@ function xaAirRtW1dAeadAesSw() {
               [sym("store"), sym("i8"), sym("st"), 31n, [sym("load"), sym("i8"), sym("st"), 11n]],
               [
                 sym("if"),
-                [sym("<"), sym("r"), 10n],
+                [sym("<"), sym("r"), sym("nr")],
                 [
                   sym("let"),
                   [[sym("c"), sym("i64"), 0n]],
@@ -456,7 +541,7 @@ function xaAirRtW1dAeadAesSw() {
   ];
 }
 
-/** Portable GHASH + AES-128-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes128_gcm_sw`). */
+/** Portable GHASH + AES-128/256-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes_gcm_sw`). */
 // local
 function xaAirRtW1dAeadGcmSw() {
   return [
@@ -646,8 +731,8 @@ function xaAirRtW1dAeadGcmSw() {
     ],
     [
       sym("routine"),
-      "rt_w1d_aes128_gcm_sw",
-      [[sym("ctx"), sym("ptr")]],
+      "rt_w1d_aes_gcm_sw",
+      [[sym("ctx"), sym("ptr")], [sym("nr"), sym("i64")]],
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
@@ -663,7 +748,7 @@ function xaAirRtW1dAeadGcmSw() {
           [sym("outp"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 48n]],
           [sym("tagp"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 56n]],
           [sym("isdec"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 64n]],
-          [sym("rk"), sym("ptr"), [sym("alloca"), 176n]],
+          [sym("rk"), sym("ptr"), [sym("alloca"), 240n]],
           [sym("hraw"), sym("ptr"), [sym("alloca"), 16n]],
           [sym("h"), sym("ptr"), [sym("alloca"), 16n]],
           [sym("x"), sym("ptr"), [sym("alloca"), 16n]],
@@ -671,13 +756,19 @@ function xaAirRtW1dAeadGcmSw() {
           [sym("ej0"), sym("ptr"), [sym("alloca"), 16n]],
           [sym("ks"), sym("ptr"), [sym("alloca"), 16n]]
         ],
-        [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")],
+        [
+          sym("if"),
+          [sym("=="), sym("nr"), 14n],
+          [sym("call-void"), "rt_w1d_aes256_expand_sw", sym("kp"), sym("rk")],
+          [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")]
+        ],
         [sym("store"), sym("i64"), sym("hraw"), 0n, 0n],
         [sym("store"), sym("i64"), sym("hraw"), 8n, 0n],
         [
           sym("call-void"),
-          "rt_w1d_aes128_enc_sw",
+          "rt_w1d_aes_enc_sw",
           sym("rk"),
+          sym("nr"),
           [sym("ptr->i64"), sym("hraw")],
           [sym("ptr->i64"), sym("hraw")]
         ],
@@ -699,8 +790,9 @@ function xaAirRtW1dAeadGcmSw() {
         [sym("store"), sym("i32"), sym("j0"), 12n, [sym("bswap32"), [sym("trunc"), sym("i32"), 1n]]],
         [
           sym("call-void"),
-          "rt_w1d_aes128_enc_sw",
+          "rt_w1d_aes_enc_sw",
           sym("rk"),
+          sym("nr"),
           [sym("ptr->i64"), sym("j0")],
           [sym("ptr->i64"), sym("ej0")]
         ],
@@ -741,8 +833,9 @@ function xaAirRtW1dAeadGcmSw() {
             [sym("set!"), sym("ctr"), [sym("and"), [sym("+"), sym("ctr"), 1n], 4294967295n]],
             [
               sym("call-void"),
-              "rt_w1d_aes128_enc_sw",
+              "rt_w1d_aes_enc_sw",
               sym("rk"),
+              sym("nr"),
               [sym("ptr->i64"), sym("j0")],
               [sym("ptr->i64"), sym("ks")]
             ],
@@ -1581,7 +1674,7 @@ function xaAirRtW1dAeadPoly1305() {
   ];
 }
 
-/** Lazy HW capability fetch, CT tag compare, and AES-128 ECB/GCM builtin entrypoints. */
+/** Lazy HW capability fetch, CT tag compare, and AES-128 ECB plus AES-128/256 GCM builtin entrypoints. */
 // local
 function xaAirRtW1dAeadAesBuiltins() {
   return [
@@ -1634,17 +1727,22 @@ function xaAirRtW1dAeadAesBuiltins() {
     ],
     [
       sym("routine"),
-      "rt_w1d_aes128_gcm_dispatch",
-      [[sym("ctx"), sym("ptr")]],
+      "rt_w1d_aes_gcm_dispatch",
+      [[sym("ctx"), sym("ptr")], [sym("nr"), sym("i64")]],
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
         sym("if"),
         [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 2n], 0n],
-        [sym("ret"), [sym("call"), "rt_aead_aes128_gcm_hw", [sym("ptr->i64"), sym("ctx")]]],
-        [sym("ret"), [sym("call"), "rt_w1d_aes128_gcm_sw", sym("ctx")]]
-      ]
+        [
+          sym("if"),
+          [sym("=="), sym("nr"), 14n],
+          [sym("ret"), [sym("call"), "rt_aead_aes256_gcm_hw", [sym("ptr->i64"), sym("ctx")]]],
+          [sym("ret"), [sym("call"), "rt_aead_aes128_gcm_hw", [sym("ptr->i64"), sym("ctx")]]]
+        ]
+      ],
+      [sym("ret"), [sym("call"), "rt_w1d_aes_gcm_sw", sym("ctx"), sym("nr")]]
     ],
     [
       sym("routine"),
@@ -1718,7 +1816,7 @@ function xaAirRtW1dAeadAesBuiltins() {
               sym("let"),
               [[sym("rk"), sym("ptr"), [sym("alloca"), 176n]]],
               [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")],
-              [sym("call-void"), "rt_w1d_aes128_enc_sw", sym("rk"), sym("bp"), sym("op")]
+              [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10n, sym("bp"), sym("op")]
             ]
           ],
           [sym("ret"), sym("out")]
@@ -1727,12 +1825,13 @@ function xaAirRtW1dAeadAesBuiltins() {
     ],
     [
       sym("routine"),
-      "rt_b_bytes_aes128_gcm_seal",
+      "rt_w1d_aes_gcm_seal_k",
       [
         [sym("key"), sym("val")],
         [sym("nonce"), sym("val")],
         [sym("aad"), sym("val")],
-        [sym("pt"), sym("val")]
+        [sym("pt"), sym("val")],
+        [sym("klen"), sym("i64")]
       ],
       sym("->"),
       [sym("val")],
@@ -1763,7 +1862,11 @@ function xaAirRtW1dAeadAesBuiltins() {
         ],
         [
           sym("if"),
-          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2n]], 8n], 16n],
+          [
+            sym("!="),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2n]], 8n],
+            sym("klen")
+          ],
           [
             sym("progn"),
             [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_key"]],
@@ -1853,7 +1956,16 @@ function xaAirRtW1dAeadAesBuiltins() {
             [sym("store"), sym("i64"), sym("ctx"), 64n, 0n],
             [
               sym("if"),
-              [sym("=="), [sym("call"), "rt_w1d_aes128_gcm_dispatch", sym("ctx")], 1n],
+              [
+                sym("=="),
+                [
+                  sym("call"),
+                  "rt_w1d_aes_gcm_dispatch",
+                  sym("ctx"),
+                  [sym("if"), [sym("=="), sym("klen"), 32n], 14n, 10n]
+                ],
+                1n
+              ],
               [sym("ret"), sym("out")],
               [sym("ret"), [null]]
             ]
@@ -1863,12 +1975,13 @@ function xaAirRtW1dAeadAesBuiltins() {
     ],
     [
       sym("routine"),
-      "rt_b_bytes_aes128_gcm_open",
+      "rt_w1d_aes_gcm_open_k",
       [
         [sym("key"), sym("val")],
         [sym("nonce"), sym("val")],
         [sym("aad"), sym("val")],
-        [sym("ct"), sym("val")]
+        [sym("ct"), sym("val")],
+        [sym("klen"), sym("i64")]
       ],
       sym("->"),
       [sym("val")],
@@ -1899,7 +2012,11 @@ function xaAirRtW1dAeadAesBuiltins() {
         ],
         [
           sym("if"),
-          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2n]], 8n], 16n],
+          [
+            sym("!="),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wk"), 2n]], 8n],
+            sym("klen")
+          ],
           [
             sym("progn"),
             [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_key"]],
@@ -1985,7 +2102,16 @@ function xaAirRtW1dAeadAesBuiltins() {
               [sym("store"), sym("i64"), sym("ctx"), 64n, 1n],
               [
                 sym("if"),
-                [sym("=="), [sym("call"), "rt_w1d_aes128_gcm_dispatch", sym("ctx")], 1n],
+                [
+                  sym("=="),
+                  [
+                    sym("call"),
+                    "rt_w1d_aes_gcm_dispatch",
+                    sym("ctx"),
+                    [sym("if"), [sym("=="), sym("klen"), 32n], 14n, 10n]
+                  ],
+                  1n
+                ],
                 [sym("ret"), sym("out")],
                 [sym("ret"), [null]]
               ]
@@ -1993,6 +2119,58 @@ function xaAirRtW1dAeadAesBuiltins() {
           ]
         ]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_aes128_gcm_seal",
+      [
+        [sym("key"), sym("val")],
+        [sym("nonce"), sym("val")],
+        [sym("aad"), sym("val")],
+        [sym("pt"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 16n]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_aes128_gcm_open",
+      [
+        [sym("key"), sym("val")],
+        [sym("nonce"), sym("val")],
+        [sym("aad"), sym("val")],
+        [sym("ct"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 16n]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_aes256_gcm_seal",
+      [
+        [sym("key"), sym("val")],
+        [sym("nonce"), sym("val")],
+        [sym("aad"), sym("val")],
+        [sym("pt"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 32n]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_aes256_gcm_open",
+      [
+        [sym("key"), sym("val")],
+        [sym("nonce"), sym("val")],
+        [sym("aad"), sym("val")],
+        [sym("ct"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 32n]
     ]
   ];
 }
@@ -2320,7 +2498,7 @@ function xaAirRtW1dAeadCcBuiltins() {
   ];
 }
 
-/** Portable stubs for the 4 x86-64 HW leaf labels on non-x86-64-SysV targets (AArch64, WASM, Windows). */
+/** Portable stubs for the 5 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows). */
 function xaAirRtW1dAeadNonx64Stubs() {
   return [
     [
@@ -2348,6 +2526,69 @@ function xaAirRtW1dAeadNonx64Stubs() {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_aead_aes256_gcm_hw",
+      [[sym("ctx"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_aead_chacha20_avx2",
+      [[sym("ctx"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), 0n]
+    ]
+  ];
+}
+
+/**
+ * Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
+ * hand-written AESE/AESMC + PMULL/PMULL2 leaf from `xa_comp_aead_a64.aln` (tree-shaken with the AEAD builtins).
+ */
+function xaAirRtW1dAeadA64Stubs() {
+  return [
+    [
+      sym("routine"),
+      "rt_aead_hw_probe",
+      [[sym("dummy"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+      [sym("ret"), 1n]
+    ],
+    [
+      sym("routine"),
+      "rt_aead_aes128_ecb_hw",
+      [[sym("ctx"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+      [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_aead_aes128_gcm_hw",
+      [[sym("ctx"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+      [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_aead_aes256_gcm_hw",
+      [[sym("ctx"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
       [sym("ret"), 0n]
     ],
     [

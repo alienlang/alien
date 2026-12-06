@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 115 fns, 14 structs | 56 effectful]
-% effects: spawn=3
+% [Alien pure view (erlang) | 153 fns, 14 structs | 85 effectful]
+% effects: spawn=11
 -module(acr_raft).
--export([raft_majority/2, raft_log_up_to_date/4, raft_term_at/2, raft_log_length/1, raft_log_entries/1, raft_role_of/1, raft_make_node/8, raft_apply_committed/1, raft_request_vote/5, raft_handle_vote_reply/3, raft_client_append/2, raft_become_leader/2, raft_append_entries/6, raft_advance_commit/2, raft_handle_append_reply/6, raft_install_snapshot/5, raft_handle_snapshot_reply/6, raft_compact_log/1, raft_read_ready/1, raft_cluster_start/1, raft_kv_put/4, raft_kv_put_on/5, raft_kv_get/3, raft_kv_get_on/4, raft_kv_del/3, raft_kv_del_on/4, raft_kv_cas/5, raft_kv_cas_on/6, raft_partition/3, raft_heal/1, raft_kill_node/2, raft_restart_node/2, raft_set_chaos/4, raft_chaos_stats/1, raft_leader/1, raft_await_leader/2, raft_node_state/2, raft_snapshot/1, raft_cluster_stop/1]).
+-export([raft_majority/2, raft_log_up_to_date/4, raft_term_at/2, raft_log_length/1, raft_log_entries/1, raft_role_of/1, raft_make_node/8, raft_apply_committed/1, raft_request_vote/5, raft_handle_vote_reply/3, raft_client_append/2, raft_become_leader/2, raft_append_entries/6, raft_advance_commit/2, raft_handle_append_reply/6, raft_install_snapshot/5, raft_handle_snapshot_reply/6, raft_compact_log/1, raft_read_ready/1, raft_cluster_start/1, raft_start_persistent/2, raft_add_voter/3, raft_add_voter_on/4, raft_remove_voter/3, raft_remove_voter_on/4, raft_voters/1, raft_node_voters/2, raft_kv_put/4, raft_kv_put_on/5, raft_kv_get/3, raft_kv_get_on/4, raft_kv_del/3, raft_kv_del_on/4, raft_kv_cas/5, raft_kv_cas_on/6, raft_partition/3, raft_heal/1, raft_kill_node/2, raft_restart_node/2, raft_set_chaos/4, raft_chaos_stats/1, raft_leader/1, raft_await_leader/2, raft_node_state/2, raft_snapshot/1, raft_cluster_stop/1]).
 -export_type([raftcommand/0]).
 
 %% A Raft log record carrying its originating term, absolute index, and state-machine command.
@@ -20,11 +20,11 @@
 %% A leader-side ReadIndex read waiting for a heartbeat quorum acknowledging round or later.
 -record(raftpendread, {round, reply_to, ref, key}).
 
-%% Actor-private runtime of one replica: Raft state plus votes, rounds, and pending client calls.
--record(raftnodert, {st, n, router, votes, leader_hint, round, acked, pend_w, pend_r, down, idle, ticker}).
+%% Actor-private runtime of one replica: Raft state, dynamic voters, storage handle, and pending calls.
+-record(raftnodert, {st, n, router, votes, leader_hint, round, acked, pend_w, pend_r, down, idle, leader_idle, ticker, voters, snap_voters, config_index, store, store_seq}).
 
-%% Transport router state: replica pids, partition labels, liveness, discovery table, cached leader, and chaos.
--record(raftrouterst, {n, nodes, groups, alive, terms, roles, cached_leader, next_ref, drop_every, dup_every, reorder_every, counter, held_from, held_to, held, stat_fwd, stat_drop, stat_dup, stat_reord}).
+%% Transport router state: replica pids, dynamic voters, immutable init-voters, liveness, discovery, storage, chaos.
+-record(raftrouterst, {n, nodes, voters, init_voters, store, groups, alive, terms, roles, cached_leader, next_ref, drop_every, dup_every, reorder_every, counter, held_from, held_to, held, stat_fwd, stat_drop, stat_dup, stat_reord}).
 
 %% Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof.
 %% -type raftrole() :: follower | candidate | leader.
@@ -33,25 +33,25 @@
 -type raftcommand() :: {atom(), string(), string(), string()}.
 
 %% Typed result payload returned to a client for one correlated request reference.
-%% -type raftresult() :: {resbool, boolean()} | {resval, string() | nil} | {resnotleader, integer()} | {resleader, integer()} | {resstate, raftnodestate() | nil} | {resstats, integer(), integer(), integer(), integer()}.
+%% -type raftresult() :: {resbool, boolean()} | {resval, string() | nil} | {resnotleader, integer()} | {resleader, integer()} | {resstate, raftnodestate() | nil} | {resvoters, list(integer())} | {resstats, integer(), integer(), integer(), integer()}.
 
 %% Reply messages delivered to client actors; every RaftReply carries its request reference.
 %% -type raftreplymsg() :: {raftrefreply, integer()} | {raftreply, integer(), raftresult()}.
 
 %% Raft peer-to-peer RPCs and replies; rounds let a leader confirm ReadIndex heartbeat quorums.
-%% -type raftrpc() :: {rpcvotereq, integer(), integer(), integer()} | {rpcvoteresp, integer(), boolean()} | {rpcappendreq, integer(), integer(), integer(), list(raftlogentry()), integer(), integer()} | {rpcappendresp, integer(), boolean(), integer(), integer()} | {rpcsnapreq, integer(), integer(), integer(), #{string() => string()}, integer()} | {rpcsnapresp, integer(), boolean(), integer(), integer()}.
+%% -type raftrpc() :: {rpcvotereq, integer(), integer(), integer()} | {rpcvoteresp, integer(), boolean()} | {rpcappendreq, integer(), integer(), integer(), list(raftlogentry()), integer(), integer()} | {rpcappendresp, integer(), boolean(), integer(), integer()} | {rpcsnapreq, integer(), integer(), integer(), #{string() => string()}, list(integer()), integer()} | {rpcsnapresp, integer(), boolean(), integer(), integer()}.
 
 %% Client commands accepted by a leader replica.
 %% -type raftclientreq() :: {clientwrite, raftcommand()} | {clientread, string()}.
 
 %% Messages accepted by each autonomous replica actor.
-%% -type raftnodemsg() :: {noderpc, integer(), raftrpc()} | {nodeclient, pid(), integer(), raftclientreq()} | {nodeinspect, pid(), integer()} | {nodecompact, pid(), integer()} | {nodetick} | {nodecrash} | {noderestart} | {nodestop}.
+%% -type raftnodemsg() :: {noderpc, integer(), raftrpc()} | {nodeclient, pid(), integer(), raftclientreq()} | {nodeinspect, pid(), integer()} | {nodevoters, pid(), integer()} | {nodecompact, pid(), integer()} | {nodestoredone, integer(), acr_raft_store:raftstorereply()} | {nodetick} | {nodecrash, pid(), integer()} | {noderestart, pid(), integer()} | {nodestop}.
 
 %% Messages accepted by a replica's private heartbeat ticker actor.
 %% -type rafttickmsg() :: {tickstop}.
 
 %% Messages accepted by the transport router (peer RPC forwarding, discovery, and test controls).
-%% -type raftroutermsg() :: {routerattach, #{integer() => pid()}} | {routerrpc, integer(), integer(), raftrpc()} | {routerrole, integer(), integer(), raftrole()} | {routernewref, pid()} | {routerclient, pid(), integer(), integer(), raftclientreq()} | {routerinspect, pid(), integer(), integer()} | {routerleader, pid(), integer()} | {routerpartition, pid(), integer(), list(integer()), list(integer())} | {routerheal, pid(), integer()} | {routeralive, pid(), integer(), integer(), boolean()} | {routersnapshot, pid(), integer()} | {routerchaos, pid(), integer(), integer(), integer(), integer()} | {routerstats, pid(), integer()} | {routerstop, pid(), integer()}.
+%% -type raftroutermsg() :: {routerattach, #{integer() => pid()}} | {routerrpc, integer(), integer(), raftrpc()} | {routerrole, integer(), integer(), raftrole()} | {routervoters, list(integer())} | {routernewref, pid()} | {routerclient, pid(), integer(), integer(), raftclientreq()} | {routerinspect, pid(), integer(), integer()} | {routernodevoters, pid(), integer(), integer()} | {routergetvoters, pid(), integer()} | {routerspawnnode, pid(), integer(), integer()} | {routerleader, pid(), integer()} | {routerpartition, pid(), integer(), list(integer()), list(integer())} | {routerheal, pid(), integer()} | {routeralive, pid(), integer(), integer(), boolean()} | {routersnapshot, pid(), integer()} | {routerchaos, pid(), integer(), integer(), integer(), integer()} | {routerstats, pid(), integer()} | {routerstoredone, integer(), boolean()} | {routerstop, pid(), integer()}.
 
 % module acr_raft
 
@@ -126,7 +126,7 @@ raftpendread_with_ref(Rec, Val) -> Rec#raftpendread{ref = Val}.
 raftpendread_key(#raftpendread{key = Val}) -> Val.
 raftpendread_with_key(Rec, Val) -> Rec#raftpendread{key = Val}.
 
-make_raftnodert(St, N, Router, Votes, LeaderHint, Round, Acked, PendW, PendR, Down, Idle, Ticker) -> #raftnodert{st = St, n = N, router = Router, votes = Votes, leader_hint = LeaderHint, round = Round, acked = Acked, pend_w = PendW, pend_r = PendR, down = Down, idle = Idle, ticker = Ticker}.
+make_raftnodert(St, N, Router, Votes, LeaderHint, Round, Acked, PendW, PendR, Down, Idle, LeaderIdle, Ticker, Voters, SnapVoters, ConfigIndex, Store, StoreSeq) -> #raftnodert{st = St, n = N, router = Router, votes = Votes, leader_hint = LeaderHint, round = Round, acked = Acked, pend_w = PendW, pend_r = PendR, down = Down, idle = Idle, leader_idle = LeaderIdle, ticker = Ticker, voters = Voters, snap_voters = SnapVoters, config_index = ConfigIndex, store = Store, store_seq = StoreSeq}.
 raftnodert_p(X) -> is_record(X, raftnodert).
 raftnodert_st(#raftnodert{st = Val}) -> Val.
 raftnodert_with_st(Rec, Val) -> Rec#raftnodert{st = Val}.
@@ -150,15 +150,33 @@ raftnodert_down(#raftnodert{down = Val}) -> Val.
 raftnodert_with_down(Rec, Val) -> Rec#raftnodert{down = Val}.
 raftnodert_idle(#raftnodert{idle = Val}) -> Val.
 raftnodert_with_idle(Rec, Val) -> Rec#raftnodert{idle = Val}.
+raftnodert_leader_idle(#raftnodert{leader_idle = Val}) -> Val.
+raftnodert_with_leader_idle(Rec, Val) -> Rec#raftnodert{leader_idle = Val}.
 raftnodert_ticker(#raftnodert{ticker = Val}) -> Val.
 raftnodert_with_ticker(Rec, Val) -> Rec#raftnodert{ticker = Val}.
+raftnodert_voters(#raftnodert{voters = Val}) -> Val.
+raftnodert_with_voters(Rec, Val) -> Rec#raftnodert{voters = Val}.
+raftnodert_snap_voters(#raftnodert{snap_voters = Val}) -> Val.
+raftnodert_with_snap_voters(Rec, Val) -> Rec#raftnodert{snap_voters = Val}.
+raftnodert_config_index(#raftnodert{config_index = Val}) -> Val.
+raftnodert_with_config_index(Rec, Val) -> Rec#raftnodert{config_index = Val}.
+raftnodert_store(#raftnodert{store = Val}) -> Val.
+raftnodert_with_store(Rec, Val) -> Rec#raftnodert{store = Val}.
+raftnodert_store_seq(#raftnodert{store_seq = Val}) -> Val.
+raftnodert_with_store_seq(Rec, Val) -> Rec#raftnodert{store_seq = Val}.
 
-make_raftrouterst(N, Nodes, Groups, Alive, Terms, Roles, CachedLeader, NextRef, DropEvery, DupEvery, ReorderEvery, Counter, HeldFrom, HeldTo, Held, StatFwd, StatDrop, StatDup, StatReord) -> #raftrouterst{n = N, nodes = Nodes, groups = Groups, alive = Alive, terms = Terms, roles = Roles, cached_leader = CachedLeader, next_ref = NextRef, drop_every = DropEvery, dup_every = DupEvery, reorder_every = ReorderEvery, counter = Counter, held_from = HeldFrom, held_to = HeldTo, held = Held, stat_fwd = StatFwd, stat_drop = StatDrop, stat_dup = StatDup, stat_reord = StatReord}.
+make_raftrouterst(N, Nodes, Voters, InitVoters, Store, Groups, Alive, Terms, Roles, CachedLeader, NextRef, DropEvery, DupEvery, ReorderEvery, Counter, HeldFrom, HeldTo, Held, StatFwd, StatDrop, StatDup, StatReord) -> #raftrouterst{n = N, nodes = Nodes, voters = Voters, init_voters = InitVoters, store = Store, groups = Groups, alive = Alive, terms = Terms, roles = Roles, cached_leader = CachedLeader, next_ref = NextRef, drop_every = DropEvery, dup_every = DupEvery, reorder_every = ReorderEvery, counter = Counter, held_from = HeldFrom, held_to = HeldTo, held = Held, stat_fwd = StatFwd, stat_drop = StatDrop, stat_dup = StatDup, stat_reord = StatReord}.
 raftrouterst_p(X) -> is_record(X, raftrouterst).
 raftrouterst_n(#raftrouterst{n = Val}) -> Val.
 raftrouterst_with_n(Rec, Val) -> Rec#raftrouterst{n = Val}.
 raftrouterst_nodes(#raftrouterst{nodes = Val}) -> Val.
 raftrouterst_with_nodes(Rec, Val) -> Rec#raftrouterst{nodes = Val}.
+raftrouterst_voters(#raftrouterst{voters = Val}) -> Val.
+raftrouterst_with_voters(Rec, Val) -> Rec#raftrouterst{voters = Val}.
+raftrouterst_init_voters(#raftrouterst{init_voters = Val}) -> Val.
+raftrouterst_with_init_voters(Rec, Val) -> Rec#raftrouterst{init_voters = Val}.
+raftrouterst_store(#raftrouterst{store = Val}) -> Val.
+raftrouterst_with_store(Rec, Val) -> Rec#raftrouterst{store = Val}.
 raftrouterst_groups(#raftrouterst{groups = Val}) -> Val.
 raftrouterst_with_groups(Rec, Val) -> Rec#raftrouterst{groups = Val}.
 raftrouterst_alive(#raftrouterst{alive = Val}) -> Val.
@@ -239,6 +257,12 @@ max_batch() ->
 compact_threshold() ->
     256.
 
+%% Minimum election timeout in ticks (Ongaro §4.2.3 leader-lease guard against disrupted/removed servers).
+% local
+% -spec min_election_ticks() -> integer().
+min_election_ticks() ->
+    6.
+
 %% Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
 %% so replicas rarely split votes.
 % local
@@ -248,7 +272,7 @@ election_ticks(St, N) ->
         true -> N;
         false -> 1
     end,
-    al_wrap((6 + al_wrap((2 * al_mod(al_wrap((raftnodestate_id(St) + al_wrap((3 * raftnodestate_term(St))))), Slots))))).
+    al_wrap((min_election_ticks() + al_wrap((2 * al_mod(al_wrap((raftnodestate_id(St) + al_wrap((3 * raftnodestate_term(St))))), Slots))))).
 
 %% Return true when votes form a strict majority of total replicas.
 % -spec raft_majority(integer(), integer()) -> boolean().
@@ -541,15 +565,6 @@ raft_handle_vote_reply(St, ReplyTerm, Granted) ->
 end)
     end.
 
-%% Initialize leader next-index and match-index maps for all peers.
-% local
-% -spec init_leader_maps(integer(), integer(), integer(), #{integer() => integer()}, #{integer() => integer()}) -> {#{integer() => integer()}, #{integer() => integer()}}.
-init_leader_maps(Id, N, NextVal, Ni, Mi) ->
-    case (Id >= N) of
-        true -> al_cons(Ni, Mi);
-        false -> init_leader_maps(al_wrap((Id + 1)), N, NextVal, al_put(Ni, Id, NextVal), al_put(Mi, Id, 0))
-    end.
-
 %% Append a client command at last-index + 1 in the leader's current term (O(log n)).
 % -spec raft_client_append(raftnodestate(), raftcommand()) -> raftnodestate().
 raft_client_append(St, Cmd) ->
@@ -565,12 +580,7 @@ raft_client_append(St, Cmd) ->
 %% new leader commits an entry of its own term (Raft section 8; required by ReadIndex).
 % -spec raft_become_leader(raftnodestate(), integer()) -> raftnodestate().
 raft_become_leader(St, N) ->
-    Maps = init_leader_maps(0, N, al_wrap((raftnodestate_last_index(St) + 1)), #{}, #{}),
-    St1 = raftnodestate_with_match_index(
-        raftnodestate_with_next_index(raftnodestate_with_role(St, leader), al_car(Maps)),
-        al_cdr(Maps)
-    ),
-    raft_client_append(St1, al_vec([noop, "", "", ""])).
+    become_leader_voters(St, acr_raft_store:voters_init(N)).
 
 %% Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
 %% or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
@@ -673,137 +683,15 @@ end, true)
             end
     end.
 
-%% Count replicas in [0, n) whose match-index is at least idx (the leader counts its tail).
-% local
-% -spec count_replicated(integer(), integer(), integer(), integer(), integer(), #{integer() => integer()}, integer()) -> integer().
-count_replicated(Id, N, Idx, LeaderId, LeaderLast, MatchMap, Acc) ->
-    case (Id >= N) of
-        true -> Acc;
-        false ->
-            Mi = case (Id =:= LeaderId) of
-                true -> LeaderLast;
-                false -> al_map_get_or(MatchMap, Id, 0)
-            end,
-            count_replicated(
-                al_wrap((Id + 1)),
-                N,
-                Idx,
-                LeaderId,
-                LeaderLast,
-                MatchMap,
-                case (Mi >= Idx) of
-                    true -> al_wrap((Acc + 1));
-                    false -> Acc
-                end
-            )
-    end.
-
-%% Scan current-term entries downward from start-idx for the highest majority-replicated index
-%% (Figure 8); entries from older terms are never committed by counting replicas.
-% local
-% -spec find_figure8_commit(raftnodestate(), integer(), integer(), integer(), integer()) -> integer().
-find_figure8_commit(St, N, CurTerm, CurCommit, Idx) ->
-    case (Idx =< CurCommit) of
-        true -> CurCommit;
-        false -> case (not (raft_term_at(St, Idx) =:= CurTerm)) of
-            true -> CurCommit;
-            false -> case al_truthy(raft_majority(
-                count_replicated(
-                    0,
-                    N,
-                    Idx,
-                    raftnodestate_id(St),
-                    raftnodestate_last_index(St),
-                    raftnodestate_match_index(St),
-                    0
-                ),
-                N
-            )) of
-                true -> Idx;
-                false -> find_figure8_commit(St, N, CurTerm, CurCommit, al_wrap((Idx - 1)))
-            end
-        end
-    end.
-
-%% Raise a leader's commit-index under Figure 8 scanning downward from start-idx.
-% local
-% -spec advance_commit_from(raftnodestate(), integer(), integer()) -> raftnodestate().
-advance_commit_from(St, N, StartIdx) ->
-    CurCommit = raftnodestate_commit_index(St),
-    case ((not (raftnodestate_role(St) =:= leader)) orelse (StartIdx =< CurCommit)) of
-        true -> St;
-        false ->
-            Best = find_figure8_commit(St, N, raftnodestate_term(St), CurCommit, StartIdx),
-            case (Best > CurCommit) of
-                true -> raftnodestate_with_commit_index(St, Best);
-                false -> St
-            end
-    end.
-
-%% Raise a leader's commit-index under the Figure 8 rule without applying entries.
-% local
-% -spec advance_commit_index(raftnodestate(), integer()) -> raftnodestate().
-advance_commit_index(St, N) ->
-    advance_commit_from(St, N, raftnodestate_last_index(St)).
-
 %% Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries.
 % -spec raft_advance_commit(raftnodestate(), integer()) -> raftnodestate().
 raft_advance_commit(St, N) ->
-    raft_apply_committed(advance_commit_index(St, N)).
-
-%% AppendEntriesReply core: step down on higher term, raise match-index monotonically, back off
-%% next-index on rejection (match-idx then carries the follower's last-index hint), commit.
-% local
-% -spec append_reply_core(raftnodestate(), integer(), integer(), boolean(), integer(), integer()) -> raftnodestate().
-append_reply_core(St, Peer, ReplyTerm, Success, MatchIdx, N) ->
-    case (ReplyTerm > raftnodestate_term(St)) of
-        true -> step_down_if_higher(St, ReplyTerm);
-        false -> case ((not (raftnodestate_role(St) =:= leader)) orelse (ReplyTerm < raftnodestate_term(St))) of
-            true -> St;
-            false -> case al_truthy(Success) of
-                true -> OldMatch = al_map_get_or(raftnodestate_match_index(St), Peer, 0),
-                NewMatch = case (MatchIdx > OldMatch) of
-                    true -> MatchIdx;
-                    false -> OldMatch
-                end,
-                Capped = case (NewMatch > raftnodestate_last_index(St)) of
-                    true -> raftnodestate_last_index(St);
-                    false -> NewMatch
-                end,
-                St1 = raftnodestate_with_match_index(
-                    raftnodestate_with_next_index(St, al_put(raftnodestate_next_index(St), Peer, al_wrap((Capped + 1)))),
-                    al_put(raftnodestate_match_index(St), Peer, Capped)
-                ),
-                case ((Capped > OldMatch) andalso (Capped > raftnodestate_commit_index(St1))) of
-                    true -> advance_commit_from(St1, N, Capped);
-                    false -> St1
-                end;
-                false -> OldNext = al_map_get_or(raftnodestate_next_index(St), Peer, al_wrap((raftnodestate_last_index(St) + 1))),
-                Floor = al_wrap((al_map_get_or(raftnodestate_match_index(St), Peer, 0) + 1)),
-                Hinted = al_wrap((MatchIdx + 1)),
-                Dec = case (Hinted < al_wrap((OldNext - 1))) of
-                    true -> Hinted;
-                    false -> al_wrap((OldNext - 1))
-                end,
-                Next = case (Dec > Floor) of
-                    true -> Dec;
-                    false -> Floor
-                end,
-                raftnodestate_with_next_index(
-                    St,
-                    al_put(raftnodestate_next_index(St), Peer, case (Next > 1) of
-                        true -> Next;
-                        false -> 1
-                    end)
-                )
-            end
-        end
-    end.
+    raft_apply_committed(advance_commit_voters(St, acr_raft_store:voters_init(N), raftnodestate_last_index(St))).
 
 %% Handle AppendEntriesReply on a leader and apply any newly committed entries.
 % -spec raft_handle_append_reply(raftnodestate(), integer(), integer(), boolean(), integer(), integer()) -> raftnodestate().
 raft_handle_append_reply(St, Peer, ReplyTerm, Success, MatchIdx, ClusterSize) ->
-    raft_apply_committed(append_reply_core(St, Peer, ReplyTerm, Success, MatchIdx, ClusterSize)).
+    raft_apply_committed(append_reply_voters(St, Peer, ReplyTerm, Success, MatchIdx, acr_raft_store:voters_init(ClusterSize))).
 
 %% Evaluate InstallSnapshot: enforce term monotonicity and bounds, ignore stale snapshots, and
 %% retain the log suffix only when the snapshot's last entry matches the local log.
@@ -860,42 +748,19 @@ raft_install_snapshot(St, Term, LastIncludedIndex, LastIncludedTerm, SnapKv) ->
             end
     end.
 
-%% InstallSnapshotReply core: step down on higher term; only a successful install advances
-%% the peer's match-index and next-index.
-% local
-% -spec snapshot_reply_core(raftnodestate(), integer(), integer(), boolean(), integer(), integer()) -> raftnodestate().
-snapshot_reply_core(St, Peer, ReplyTerm, Success, SnapIndex, N) ->
-    case (ReplyTerm > raftnodestate_term(St)) of
-        true -> step_down_if_higher(St, ReplyTerm);
-        false -> case ((not (raftnodestate_role(St) =:= leader)) orelse
-            (ReplyTerm < raftnodestate_term(St)) orelse
-            (not al_truthy(Success))) of
-            true -> St;
-            false -> OldMatch = al_map_get_or(raftnodestate_match_index(St), Peer, 0),
-            LastIdx = raftnodestate_last_index(St),
-            RawMatch = case (SnapIndex > OldMatch) of
-                true -> SnapIndex;
-                false -> OldMatch
-            end,
-            Capped = case (RawMatch < LastIdx) of
-                true -> RawMatch;
-                false -> LastIdx
-            end,
-            St1 = raftnodestate_with_match_index(
-                raftnodestate_with_next_index(St, al_put(raftnodestate_next_index(St), Peer, al_wrap((Capped + 1)))),
-                al_put(raftnodestate_match_index(St), Peer, Capped)
-            ),
-            case ((Capped > OldMatch) andalso (Capped > raftnodestate_commit_index(St1))) of
-                true -> advance_commit_from(St1, N, Capped);
-                false -> St1
-            end
-        end
-    end.
-
 %% Handle InstallSnapshotReply on a leader, ignoring failed installs, and apply commits.
 % -spec raft_handle_snapshot_reply(raftnodestate(), integer(), integer(), boolean(), integer(), integer()) -> raftnodestate().
 raft_handle_snapshot_reply(St, Peer, ReplyTerm, Success, SnapIndex, ClusterSize) ->
-    raft_apply_committed(snapshot_reply_core(St, Peer, ReplyTerm, Success, SnapIndex, ClusterSize)).
+    raft_apply_committed(
+        snapshot_reply_voters(
+            St,
+            Peer,
+            ReplyTerm,
+            Success,
+            SnapIndex,
+            acr_raft_store:voters_init(ClusterSize)
+        )
+    ).
 
 %% Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix.
 %% O(1) when all retained entries are compacted, or O(min(prefix, suffix)) otherwise.
@@ -935,6 +800,520 @@ raft_read_ready(St) ->
     ((raftnodestate_role(St) =:= leader) andalso
         (raft_term_at(St, raftnodestate_commit_index(St)) =:= raftnodestate_term(St))).
 
+%% True when command cmd is a Raft §6 membership configuration entry.
+% local
+% -spec config_cmd_p(raftcommand()) -> boolean().
+config_cmd_p(Cmd) ->
+    Tag = al_at(Cmd, 0),
+    ((Tag =:= 'cfg-add') orelse (Tag =:= 'cfg-rem')).
+
+%% Apply one config entry to voter list vs.
+% local
+% -spec apply_cfg_cmd(list(integer()), raftcommand()) -> list(integer()).
+apply_cfg_cmd(Vs, Cmd) ->
+    Tag = al_at(Cmd, 0),
+    Nid = acr_raft_store:parse_node_id(al_at(Cmd, 1)),
+    case (Nid < 0) of
+        true -> Vs;
+        false -> case (Tag =:= 'cfg-add') of
+            true -> acr_raft_store:voters_add(Vs, Nid);
+            false -> case (Tag =:= 'cfg-rem') of
+                true -> acr_raft_store:voters_rem(Vs, Nid);
+                false -> Vs
+            end
+        end
+    end.
+
+%% Scan log entries in (idx, hi] ascending, returning (cons latest-voters latest-config-index).
+% local
+% -spec recompute_cfg_loop(#{integer() => raftlogentry()}, integer(), integer(), list(integer()), integer()) -> {list(integer()), integer()}.
+recompute_cfg_loop(M, Idx, Hi, Vs, Cidx) ->
+    case (Idx > Hi) of
+        true -> al_cons(Vs, Cidx);
+        false -> case maps:is_key(Idx, M) of
+            true -> Cmd = raftlogentry_cmd(maps:get(Idx, M, nil)),
+            case al_truthy(config_cmd_p(Cmd)) of
+                true -> recompute_cfg_loop(M, al_wrap((Idx + 1)), Hi, apply_cfg_cmd(Vs, Cmd), Idx);
+                false -> recompute_cfg_loop(M, al_wrap((Idx + 1)), Hi, Vs, Cidx)
+            end;
+            false -> recompute_cfg_loop(M, al_wrap((Idx + 1)), Hi, Vs, Cidx)
+        end
+    end.
+
+%% Recompute active voters and latest config index from snapshot voters and retained log.
+% local
+% -spec recompute_config(list(integer()), raftnodestate()) -> {list(integer()), integer()}.
+recompute_config(SnapVoters, St) ->
+    recompute_cfg_loop(
+        raftnodestate_log(St),
+        al_wrap((raftnodestate_snapshot_index(St) + 1)),
+        raftnodestate_last_index(St),
+        SnapVoters,
+        0
+    ).
+
+%% Convert RaftLogEntry list into WalEntry list for disk persistence.
+% local
+% -spec entries_to_wal(list(raftlogentry()), list(acr_raft_store:walentry())) -> list(acr_raft_store:walentry()).
+entries_to_wal(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            E = al_car(Es),
+            C = raftlogentry_cmd(E),
+            entries_to_wal(
+                al_cdr(Es),
+                al_cons(acr_raft_store:make_walentry(
+                    raftlogentry_term(E),
+                    raftlogentry_index(E),
+                    al_at(C, 0),
+                    al_at(C, 1),
+                    al_at(C, 2),
+                    al_at(C, 3)
+                ), Acc)
+            )
+    end.
+
+%% Convert recovered WalEntry list into RaftLogEntry list.
+% local
+% -spec wal_to_entries(list(acr_raft_store:walentry()), list(raftlogentry())) -> list(raftlogentry()).
+wal_to_entries(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            E = al_car(Es),
+            wal_to_entries(
+                al_cdr(Es),
+                al_cons(make_raftlogentry(
+                    acr_raft_store:walentry_term(E),
+                    acr_raft_store:walentry_index(E),
+                    al_vec([
+                        acr_raft_store:walentry_tag(E),
+                        acr_raft_store:walentry_key(E),
+                        acr_raft_store:walentry_v1(E),
+                        acr_raft_store:walentry_v2(E)
+                    ])
+                ), Acc)
+            )
+    end.
+
+%% One-shot proxy awaiting one RaftStoreReply and delivering it to a replica actor mailbox.
+% local
+% !caps: !actors
+% -spec store_await_forward(pid(), integer()) -> atom().
+store_await_forward(Back, Tok) ->
+    Rep = receive
+        R -> R
+    after 10000 ->
+        acr_raft_store:storeack(nil, "store timeout")
+    end,
+    (Back ! {nodestoredone, Tok, Rep}),
+    done.
+
+%% One-shot proxy for StoreInitNode.
+% local
+% !caps: !actors
+% -spec proxy_init(pid(), integer(), list(integer()), pid(), integer()) -> atom().
+proxy_init(Store, Nid, Vs, Back, Tok) ->
+    (Store ! acr_raft_store:storeinitnode(Nid, Vs, self())),
+    store_await_forward(Back, Tok).
+
+%% One-shot proxy for StoreSaveMeta.
+% local
+% !caps: !actors
+% -spec proxy_meta(pid(), integer(), integer(), integer() | nil, list(integer()), list(integer()), pid(), integer()) -> atom().
+proxy_meta(Store, Nid, Term, Vf, Vs, BaseVs, Back, Tok) ->
+    (Store ! acr_raft_store:storesavemeta(Nid, Term, Vf, Vs, BaseVs, self())),
+    store_await_forward(Back, Tok).
+
+%% One-shot proxy for StoreAppend.
+% local
+% !caps: !actors
+% -spec proxy_append(pid(), integer(), list(acr_raft_store:walentry()), pid(), integer()) -> atom().
+proxy_append(Store, Nid, Es, Back, Tok) ->
+    (Store ! acr_raft_store:storeappend(Nid, Es, self())),
+    store_await_forward(Back, Tok).
+
+%% One-shot proxy for StoreTruncate.
+% local
+% !caps: !actors
+% -spec proxy_trunc(pid(), integer(), integer(), pid(), integer()) -> atom().
+proxy_trunc(Store, Nid, Keep, Back, Tok) ->
+    (Store ! acr_raft_store:storetruncate(Nid, Keep, self())),
+    store_await_forward(Back, Tok).
+
+%% One-shot proxy for StoreSaveSnap.
+% local
+% !caps: !actors
+% -spec proxy_snap(pid(), integer(), integer(), integer() | nil, list(integer()), integer(), integer(), list(integer()), #{string() => string()}, list(acr_raft_store:walentry()), pid(), integer()) -> atom().
+proxy_snap(Store, Nid, Term, Vf, Vs, Sidx, Sterm, Svs, Skv, Rem, Back, Tok) ->
+    (Store ! acr_raft_store:storesavesnap(Nid, Term, Vf, Vs, Sidx, Sterm, Svs, Skv, Rem, self())),
+    store_await_forward(Back, Tok).
+
+%% One-shot proxy for StoreCloseNode.
+% local
+% !caps: !actors
+% -spec proxy_close(pid(), integer(), pid(), integer()) -> atom().
+proxy_close(Store, Nid, Back, Tok) ->
+    (Store ! acr_raft_store:storeclosenode(Nid, self())),
+    store_await_forward(Back, Tok).
+
+%% One-shot proxy for StoreShutdown used by the router on cluster stop.
+% local
+% !caps: !actors
+% -spec proxy_shutdown(pid(), pid(), integer()) -> atom().
+proxy_shutdown(Store, Back, Tok) ->
+    (Store ! acr_raft_store:storeshutdown(self())),
+    Ok = receive
+        _ -> b
+    after 5000 ->
+        nil
+    end,
+    (Back ! {routerstoredone, Tok, Ok}),
+    done.
+
+%% Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
+% local
+% !caps: !actors
+% -spec await_node_store(integer()) -> acr_raft_store:raftstorereply().
+await_node_store(Tok) ->
+    receive
+        {nodestoredone, T0, Rep} when (T0 =:= Tok) -> Rep
+    after 10000 ->
+        acr_raft_store:storeack(nil, "store reply timeout")
+    end.
+
+%% Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).
+% local
+% -spec store_ack_ok(acr_raft_store:raftstorereply()) -> boolean().
+store_ack_ok(Rep) ->
+    case Rep of
+        _ -> ok;
+        _ -> nil
+    end.
+
+%% Persist hard state (term, voted-for, voters, immutable base-voters) synchronously; returns (cons rt ok).
+% local
+% !caps: !actors
+% -spec persist_meta(raftnodert()) -> {raftnodert(), boolean()}.
+persist_meta(Rt) ->
+    Store = raftnodert_store(Rt),
+    case (Store =:= nil orelse Store =:= []) of
+        true -> al_cons(Rt, true);
+        false ->
+            St = raftnodert_st(Rt),
+            Tok = al_wrap((raftnodert_store_seq(Rt) + 1)),
+            spawn(fun() -> proxy_meta(Store, raftnodestate_id(St), raftnodestate_term(St), raftnodestate_voted_for(St), raftnodert_voters(Rt), raftnodert_snap_voters(Rt), self(), Tok) end),
+            al_cons(raftnodert_with_store_seq(Rt, Tok), store_ack_ok(await_node_store(Tok)))
+    end.
+
+%% Persist appended log entries synchronously; returns (cons rt ok).
+% local
+% !caps: !actors
+% -spec persist_append(raftnodert(), list(raftlogentry())) -> {raftnodert(), boolean()}.
+persist_append(Rt, Es) ->
+    Store = raftnodert_store(Rt),
+    case ((Store =:= nil orelse Store =:= []) orelse (Es =:= nil orelse Es =:= [])) of
+        true -> al_cons(Rt, true);
+        false ->
+            Tok = al_wrap((raftnodert_store_seq(Rt) + 1)),
+            spawn(fun() -> proxy_append(Store, raftnodestate_id(raftnodert_st(Rt)), entries_to_wal(Es, nil), self(), Tok) end),
+            al_cons(raftnodert_with_store_seq(Rt, Tok), store_ack_ok(await_node_store(Tok)))
+    end.
+
+%% Persist a conflict truncation record synchronously; returns (cons rt ok).
+% local
+% !caps: !actors
+% -spec persist_truncate(raftnodert(), integer()) -> {raftnodert(), boolean()}.
+persist_truncate(Rt, KeepIdx) ->
+    Store = raftnodert_store(Rt),
+    case (Store =:= nil orelse Store =:= []) of
+        true -> al_cons(Rt, true);
+        false ->
+            Tok = al_wrap((raftnodert_store_seq(Rt) + 1)),
+            spawn(fun() -> proxy_trunc(Store, raftnodestate_id(raftnodert_st(Rt)), KeepIdx, self(), Tok) end),
+            al_cons(raftnodert_with_store_seq(Rt, Tok), store_ack_ok(await_node_store(Tok)))
+    end.
+
+%% Persist snapshot + compacted WAL atomically; returns (cons rt ok).
+% local
+% !caps: !actors
+% -spec persist_snap(raftnodert()) -> {raftnodert(), boolean()}.
+persist_snap(Rt) ->
+    Store = raftnodert_store(Rt),
+    case (Store =:= nil orelse Store =:= []) of
+        true -> al_cons(Rt, true);
+        false ->
+            St = raftnodert_st(Rt),
+            Tok = al_wrap((raftnodert_store_seq(Rt) + 1)),
+            Rem = entries_to_wal(raft_log_entries(St), nil),
+            spawn(fun() -> proxy_snap(Store, raftnodestate_id(St), raftnodestate_term(St), raftnodestate_voted_for(St), raftnodert_voters(Rt), raftnodestate_snapshot_index(St), raftnodestate_snapshot_term(St), raftnodert_snap_voters(Rt), raftnodestate_snapshot_kv(St), Rem, self(), Tok) end),
+            al_cons(raftnodert_with_store_seq(Rt, Tok), store_ack_ok(await_node_store(Tok)))
+    end.
+
+%% Close a replica's WAL descriptor cleanly on crash simulation.
+% local
+% !caps: !actors
+% -spec persist_close(raftnodert()) -> raftnodert().
+persist_close(Rt) ->
+    Store = raftnodert_store(Rt),
+    case (Store =:= nil orelse Store =:= []) of
+        true -> Rt;
+        false ->
+            Tok = al_wrap((raftnodert_store_seq(Rt) + 1)),
+            spawn(fun() -> proxy_close(Store, raftnodestate_id(raftnodert_st(Rt)), self(), Tok) end),
+            await_node_store(Tok),
+            raftnodert_with_store_seq(Rt, Tok)
+    end.
+
+%% Recover a persistent replica's state from disk via StoreInitNode; uses immutable snap-voters as fallback base.
+% local
+% !caps: !actors
+% -spec persist_recover(raftnodert()) -> {raftnodert(), boolean()}.
+persist_recover(Rt) ->
+    Store = raftnodert_store(Rt),
+    case (Store =:= nil orelse Store =:= []) of
+        true -> al_cons(Rt, true);
+        false ->
+            St0 = raftnodert_st(Rt),
+            Nid = raftnodestate_id(St0),
+            Tok = al_wrap((raftnodert_store_seq(Rt) + 1)),
+            Rt0 = raftnodert_with_store_seq(Rt, Tok),
+            spawn(fun() -> proxy_init(Store, Nid, raftnodert_snap_voters(Rt0), self(), Tok) end),
+            case await_node_store(Tok) of
+                _ -> Entries = wal_to_entries(acr_raft_store:raftrecovered_entries(rec), nil),
+                Sidx = acr_raft_store:raftrecovered_snap_index(rec),
+                Sterm = acr_raft_store:raftrecovered_snap_term(rec),
+                Skv = acr_raft_store:raftrecovered_snap_kv(rec),
+                Svs = acr_raft_store:raftrecovered_snap_voters(rec),
+                Last = list_last_entry(Entries),
+                Lidx = case (Last =:= nil orelse Last =:= []) of
+                    true -> Sidx;
+                    false -> raftlogentry_index(Last)
+                end,
+                Lterm = case (Last =:= nil orelse Last =:= []) of
+                    true -> Sterm;
+                    false -> raftlogentry_term(Last)
+                end,
+                St1 = make_raftnodestate(
+                    Nid,
+                    acr_raft_store:raftrecovered_term(rec),
+                    follower,
+                    acr_raft_store:raftrecovered_voted_for(rec),
+                    log_index_list(Entries, #{}),
+                    Lidx,
+                    Lterm,
+                    Sidx,
+                    Sidx,
+                    Sidx,
+                    Sterm,
+                    Skv,
+                    Skv,
+                    #{},
+                    #{},
+                    true
+                ),
+                Cfg = recompute_config(Svs, St1),
+                Vs = case al_null(al_car(Cfg)) of
+                    true -> acr_raft_store:raftrecovered_voters(rec);
+                    false -> al_car(Cfg)
+                end,
+                Rt1 = set_st(
+                    Rt0,
+                    [raftnodert_with_st(St1), raftnodert_with_voters(Vs), raftnodert_with_snap_voters(Svs), raftnodert_with_config_index(al_cdr(Cfg)), raftnodert_with_n(al_len(Vs))]
+                ),
+                al_cons(Rt1, true);
+                _ -> [Rt0]
+            end
+    end.
+
+%% Count voters in vs whose match-index is at least idx (leader counts itself only if in vs).
+% local
+% -spec count_replicated_voters(list(integer()), integer(), integer(), integer(), #{integer() => integer()}, integer()) -> integer().
+count_replicated_voters(Vs, Idx, LeaderId, LeaderLast, MatchMap, Acc) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> Acc;
+        false ->
+            Id = al_car(Vs),
+            Mi = case (Id =:= LeaderId) of
+                true -> LeaderLast;
+                false -> al_map_get_or(MatchMap, Id, 0)
+            end,
+            count_replicated_voters(
+                al_cdr(Vs),
+                Idx,
+                LeaderId,
+                LeaderLast,
+                MatchMap,
+                case (Mi >= Idx) of
+                    true -> al_wrap((Acc + 1));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Scan current-term entries downward from start-idx for the highest majority-replicated index over vs.
+% local
+% -spec find_figure8_commit_voters(raftnodestate(), list(integer()), integer(), integer(), integer()) -> integer().
+find_figure8_commit_voters(St, Vs, CurTerm, CurCommit, Idx) ->
+    case (Idx =< CurCommit) of
+        true -> CurCommit;
+        false -> case (not (raft_term_at(St, Idx) =:= CurTerm)) of
+            true -> CurCommit;
+            false -> case al_truthy(raft_majority(
+                count_replicated_voters(
+                    Vs,
+                    Idx,
+                    raftnodestate_id(St),
+                    raftnodestate_last_index(St),
+                    raftnodestate_match_index(St),
+                    0
+                ),
+                al_len(Vs)
+            )) of
+                true -> Idx;
+                false -> find_figure8_commit_voters(St, Vs, CurTerm, CurCommit, al_wrap((Idx - 1)))
+            end
+        end
+    end.
+
+%% Raise a leader's commit-index under Figure 8 using dynamic voter set vs.
+% local
+% -spec advance_commit_voters(raftnodestate(), list(integer()), integer()) -> raftnodestate().
+advance_commit_voters(St, Vs, StartIdx) ->
+    CurCommit = raftnodestate_commit_index(St),
+    case ((not (raftnodestate_role(St) =:= leader)) orelse (StartIdx =< CurCommit)) of
+        true -> St;
+        false ->
+            Best = find_figure8_commit_voters(St, Vs, raftnodestate_term(St), CurCommit, StartIdx),
+            case (Best > CurCommit) of
+                true -> raftnodestate_with_commit_index(St, Best);
+                false -> St
+            end
+    end.
+
+%% Initialize leader next-index and match-index maps for every voter in vs.
+% local
+% -spec init_leader_maps_voters(list(integer()), integer(), #{integer() => integer()}, #{integer() => integer()}) -> {#{integer() => integer()}, #{integer() => integer()}}.
+init_leader_maps_voters(Vs, NextVal, Ni, Mi) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> al_cons(Ni, Mi);
+        false ->
+            init_leader_maps_voters(
+                al_cdr(Vs),
+                NextVal,
+                al_put(Ni, al_car(Vs), NextVal),
+                al_put(Mi, al_car(Vs), 0)
+            )
+    end.
+
+%% Promote candidate to leader over dynamic voter set vs and append current-term no-op.
+% local
+% -spec become_leader_voters(raftnodestate(), list(integer())) -> raftnodestate().
+become_leader_voters(St, Vs) ->
+    Maps = init_leader_maps_voters(Vs, al_wrap((raftnodestate_last_index(St) + 1)), #{}, #{}),
+    St1 = raftnodestate_with_match_index(
+        raftnodestate_with_next_index(raftnodestate_with_role(St, leader), al_car(Maps)),
+        al_cdr(Maps)
+    ),
+    raft_client_append(St1, al_vec([noop, "", "", ""])).
+
+%% AppendEntriesReply core using dynamic voter set vs.
+% local
+% -spec append_reply_voters(raftnodestate(), integer(), integer(), boolean(), integer(), list(integer())) -> raftnodestate().
+append_reply_voters(St, Peer, ReplyTerm, Success, MatchIdx, Vs) ->
+    case (ReplyTerm > raftnodestate_term(St)) of
+        true -> step_down_if_higher(St, ReplyTerm);
+        false -> case ((not (raftnodestate_role(St) =:= leader)) orelse (ReplyTerm < raftnodestate_term(St))) of
+            true -> St;
+            false -> case al_truthy(Success) of
+                true -> OldMatch = al_map_get_or(raftnodestate_match_index(St), Peer, 0),
+                NewMatch = case (MatchIdx > OldMatch) of
+                    true -> MatchIdx;
+                    false -> OldMatch
+                end,
+                Capped = case (NewMatch > raftnodestate_last_index(St)) of
+                    true -> raftnodestate_last_index(St);
+                    false -> NewMatch
+                end,
+                St1 = raftnodestate_with_match_index(
+                    raftnodestate_with_next_index(St, al_put(raftnodestate_next_index(St), Peer, al_wrap((Capped + 1)))),
+                    al_put(raftnodestate_match_index(St), Peer, Capped)
+                ),
+                case ((Capped > OldMatch) andalso (Capped > raftnodestate_commit_index(St1))) of
+                    true -> advance_commit_voters(St1, Vs, Capped);
+                    false -> St1
+                end;
+                false -> OldNext = al_map_get_or(raftnodestate_next_index(St), Peer, al_wrap((raftnodestate_last_index(St) + 1))),
+                Floor = al_wrap((al_map_get_or(raftnodestate_match_index(St), Peer, 0) + 1)),
+                Hinted = al_wrap((MatchIdx + 1)),
+                Dec = case (Hinted < al_wrap((OldNext - 1))) of
+                    true -> Hinted;
+                    false -> al_wrap((OldNext - 1))
+                end,
+                Next = case (Dec > Floor) of
+                    true -> Dec;
+                    false -> Floor
+                end,
+                raftnodestate_with_next_index(
+                    St,
+                    al_put(raftnodestate_next_index(St), Peer, case (Next > 1) of
+                        true -> Next;
+                        false -> 1
+                    end)
+                )
+            end
+        end
+    end.
+
+%% InstallSnapshotReply core using dynamic voter set vs.
+% local
+% -spec snapshot_reply_voters(raftnodestate(), integer(), integer(), boolean(), integer(), list(integer())) -> raftnodestate().
+snapshot_reply_voters(St, Peer, ReplyTerm, Success, SnapIndex, Vs) ->
+    case (ReplyTerm > raftnodestate_term(St)) of
+        true -> step_down_if_higher(St, ReplyTerm);
+        false -> case ((not (raftnodestate_role(St) =:= leader)) orelse
+            (ReplyTerm < raftnodestate_term(St)) orelse
+            (not al_truthy(Success))) of
+            true -> St;
+            false -> OldMatch = al_map_get_or(raftnodestate_match_index(St), Peer, 0),
+            LastIdx = raftnodestate_last_index(St),
+            RawMatch = case (SnapIndex > OldMatch) of
+                true -> SnapIndex;
+                false -> OldMatch
+            end,
+            Capped = case (RawMatch < LastIdx) of
+                true -> RawMatch;
+                false -> LastIdx
+            end,
+            St1 = raftnodestate_with_match_index(
+                raftnodestate_with_next_index(St, al_put(raftnodestate_next_index(St), Peer, al_wrap((Capped + 1)))),
+                al_put(raftnodestate_match_index(St), Peer, Capped)
+            ),
+            case ((Capped > OldMatch) andalso (Capped > raftnodestate_commit_index(St1))) of
+                true -> advance_commit_voters(St1, Vs, Capped);
+                false -> St1
+            end
+        end
+    end.
+
+%% Count votes granted by members of vs.
+% local
+% -spec count_votes_voters(list(integer()), #{integer() => boolean()}, integer()) -> integer().
+count_votes_voters(Vs, Votes, Acc) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> Acc;
+        false ->
+            count_votes_voters(
+                al_cdr(Vs),
+                Votes,
+                case al_truthy(al_map_get_or(Votes, al_car(Vs), nil)) of
+                    true -> al_wrap((Acc + 1));
+                    false -> Acc
+                end
+            )
+    end.
+
 %% Build the initial follower state for one replica.
 % local
 % -spec initial_state(integer()) -> raftnodestate().
@@ -951,8 +1330,9 @@ rt_send(Rt, To, Rpc) ->
 
 %% Build the AppendEntries (or InstallSnapshot when behind the snapshot) a leader owes a peer.
 % local
-% -spec replicate_rpc(raftnodestate(), integer(), integer()) -> raftrpc().
-replicate_rpc(St, Peer, Round) ->
+% -spec replicate_rpc(raftnodert(), integer(), integer()) -> raftrpc().
+replicate_rpc(Rt, Peer, Round) ->
+    St = raftnodert_st(Rt),
     Last = raftnodestate_last_index(St),
     RawNi = al_map_get_or(raftnodestate_next_index(St), Peer, al_wrap((Last + 1))),
     Ni = case (RawNi > al_wrap((Last + 1))) of
@@ -961,7 +1341,7 @@ replicate_rpc(St, Peer, Round) ->
     end,
     Snap = raftnodestate_snapshot_index(St),
     case (Ni =< Snap) of
-        true -> {rpcsnapreq, raftnodestate_term(St), Snap, raftnodestate_snapshot_term(St), raftnodestate_snapshot_kv(St), Round};
+        true -> {rpcsnapreq, raftnodestate_term(St), Snap, raftnodestate_snapshot_term(St), raftnodestate_snapshot_kv(St), raftnodert_snap_voters(Rt), Round};
         false ->
             Prev = al_wrap((Ni - 1)),
             Cap = al_wrap((Prev + max_batch())),
@@ -972,37 +1352,39 @@ replicate_rpc(St, Peer, Round) ->
             {rpcappendreq, raftnodestate_term(St), Prev, raft_term_at(St, Prev), log_range(raftnodestate_log(St), Ni, Hi, nil), raftnodestate_commit_index(St), Round}
     end.
 
-%% Send every peer the replication RPC it is owed, sharing a prebuilt RPC for peers at fast-ni.
+%% Send every voter in peers (excluding self) the replication RPC it is owed.
 % local
 % !caps: !actors
-% -spec broadcast_append_fast(raftnodert(), integer(), integer(), raftrpc() | nil) -> boolean().
-broadcast_append_fast(Rt, Peer, FastNi, FastRpc) ->
-    St = raftnodert_st(Rt),
-    case (Peer >= raftnodert_n(Rt)) of
+% -spec broadcast_append_fast(raftnodert(), list(integer()), integer(), raftrpc() | nil) -> boolean().
+broadcast_append_fast(Rt, Peers, FastNi, FastRpc) ->
+    case (Peers =:= nil orelse Peers =:= []) of
         true -> true;
-        false -> case (Peer =:= raftnodestate_id(St)) of
-            true -> broadcast_append_fast(Rt, al_wrap((Peer + 1)), FastNi, FastRpc);
-            false -> Last = raftnodestate_last_index(St),
-            RawNi = al_map_get_or(raftnodestate_next_index(St), Peer, al_wrap((Last + 1))),
-            Ni = case (RawNi > al_wrap((Last + 1))) of
-                true -> al_wrap((Last + 1));
-                false -> RawNi
-            end,
-            Rpc = case ((not (FastRpc =:= nil orelse FastRpc =:= [])) andalso (Ni =:= FastNi)) of
-                true -> FastRpc;
-                false -> replicate_rpc(St, Peer, raftnodert_round(Rt))
-            end,
-            rt_send(Rt, Peer, Rpc),
-            broadcast_append_fast(Rt, al_wrap((Peer + 1)), FastNi, FastRpc)
-        end
+        false ->
+            Peer = al_car(Peers),
+            St = raftnodert_st(Rt),
+            case (Peer =:= raftnodestate_id(St)) of
+                true -> broadcast_append_fast(Rt, al_cdr(Peers), FastNi, FastRpc);
+                false ->
+                    Last = raftnodestate_last_index(St),
+                    RawNi = al_map_get_or(raftnodestate_next_index(St), Peer, al_wrap((Last + 1))),
+                    Ni = case (RawNi > al_wrap((Last + 1))) of
+                        true -> al_wrap((Last + 1));
+                        false -> RawNi
+                    end,
+                    Rpc = case ((not (FastRpc =:= nil orelse FastRpc =:= [])) andalso (Ni =:= FastNi)) of
+                        true -> FastRpc;
+                        false -> replicate_rpc(Rt, Peer, raftnodert_round(Rt))
+                    end,
+                    rt_send(Rt, Peer, Rpc),
+                    broadcast_append_fast(Rt, al_cdr(Peers), FastNi, FastRpc)
+            end
     end.
 
-%% Send every peer the replication RPC it is owed in the current round, prebuilding the common
-%% caught-up RPC once (heartbeat or single new entry) to avoid per-peer log-range allocations.
+%% Send every voter the replication RPC it is owed in the current round.
 % local
 % !caps: !actors
-% -spec broadcast_append(raftnodert(), integer()) -> boolean().
-broadcast_append(Rt, Peer) ->
+% -spec broadcast_append(raftnodert()) -> boolean().
+broadcast_append(Rt) ->
     St = raftnodert_st(Rt),
     Last = raftnodestate_last_index(St),
     Snap = raftnodestate_snapshot_index(St),
@@ -1023,25 +1405,28 @@ broadcast_append(Rt, Peer) ->
 end, raftnodestate_commit_index(St), Round};
         false -> {rpcappendreq, raftnodestate_term(St), Last, raftnodestate_last_term(St), nil, raftnodestate_commit_index(St), Round}
     end,
-    broadcast_append_fast(Rt, Peer, FastNi, FastRpc).
+    broadcast_append_fast(Rt, raftnodert_voters(Rt), FastNi, FastRpc).
 
-%% Send RequestVote for the candidate's current term to every peer.
+%% Send RequestVote for the candidate's current term to every voter in peers (excluding self).
 % local
 % !caps: !actors
-% -spec broadcast_vote(raftnodert(), integer()) -> boolean().
-broadcast_vote(Rt, Peer) ->
-    St = raftnodert_st(Rt),
-    case (Peer >= raftnodert_n(Rt)) of
+% -spec broadcast_vote(raftnodert(), list(integer())) -> boolean().
+broadcast_vote(Rt, Peers) ->
+    case (Peers =:= nil orelse Peers =:= []) of
         true -> true;
-        false -> case (Peer =:= raftnodestate_id(St)) of
-            true -> broadcast_vote(Rt, al_wrap((Peer + 1)));
-            false -> rt_send(
-                Rt,
-                Peer,
-                {rpcvotereq, raftnodestate_term(St), raftnodestate_last_index(St), raftnodestate_last_term(St)}
-            ),
-            broadcast_vote(Rt, al_wrap((Peer + 1)))
-        end
+        false ->
+            Peer = al_car(Peers),
+            St = raftnodert_st(Rt),
+            case (Peer =:= raftnodestate_id(St)) of
+                true -> broadcast_vote(Rt, al_cdr(Peers));
+                false ->
+                    rt_send(
+                        Rt,
+                        Peer,
+                        {rpcvotereq, raftnodestate_term(St), raftnodestate_last_index(St), raftnodestate_last_term(St)}
+                    ),
+                    broadcast_vote(Rt, al_cdr(Peers))
+            end
     end.
 
 %% Start a new heartbeat/replication round (used by ticks and ReadIndex confirmation).
@@ -1050,28 +1435,37 @@ broadcast_vote(Rt, Peer) ->
 % -spec leader_round(raftnodert()) -> raftnodert().
 leader_round(Rt) ->
     Rt1 = raftnodert_with_round(Rt, al_wrap((raftnodert_round(Rt) + 1))),
-    broadcast_append(Rt1, 0),
+    broadcast_append(Rt1),
     Rt1.
 
-%% Become leader once a strict majority granted votes: append the no-op and replicate it.
+%% Become leader once a strict majority of voters granted votes: append no-op, persist durably, replicate.
 % local
 % !caps: !actors
 % -spec maybe_win(raftnodert()) -> raftnodert().
 maybe_win(Rt) ->
     St = raftnodert_st(Rt),
-    N = raftnodert_n(Rt),
+    Vs = raftnodert_voters(Rt),
     case ((raftnodestate_role(St) =:= candidate) andalso
-        al_truthy(raft_majority(al_len(raftnodert_votes(Rt)), N))) of
+        al_truthy(raft_majority(count_votes_voters(Vs, raftnodert_votes(Rt), 0), al_len(Vs)))) of
         true ->
-            Rt1 = raftnodert_with_acked(
-                raftnodert_with_leader_hint(raftnodert_with_st(Rt, raft_become_leader(St, N)), raftnodestate_id(St)),
-                #{}
+            St1 = become_leader_voters(St, Vs),
+            NoopEntry = maps:get(raftnodestate_last_index(St1), raftnodestate_log(St1), nil),
+            Rt1 = set_st(
+                Rt,
+                [raftnodert_with_st(St1), raftnodert_with_leader_hint(raftnodestate_id(St)), raftnodert_with_leader_idle(0), raftnodert_with_acked(#{})]
             ),
-            leader_round(Rt1);
+            Pr = persist_append(Rt1, [NoopEntry]),
+            case (not al_truthy(al_cdr(Pr))) of
+                true -> raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Pr)));
+                false ->
+                    Rt2 = al_car(Pr),
+                    (raftnodert_router(Rt2) ! {routervoters, raftnodert_voters(Rt2)}),
+                    leader_round(Rt2)
+            end;
         false -> Rt
     end.
 
-%% Election timeout: increment term, vote for self, and request votes from every peer.
+%% Election timeout: increment term, vote for self, persist hard state durably, and request votes.
 % local
 % !caps: !actors
 % -spec start_election(raftnodert()) -> raftnodert().
@@ -1085,89 +1479,230 @@ start_election(Rt) ->
         ),
         Id
     ),
-    Rt1 = raftnodert_with_leader_hint(
-        raftnodert_with_votes(raftnodert_with_st(Rt, St1), al_put(#{}, Id, true)),
-        -1
+    Pr = persist_meta(
+        raftnodert_with_leader_hint(
+            raftnodert_with_votes(raftnodert_with_st(Rt, St1), al_put(#{}, Id, true)),
+            -1
+        )
     ),
-    broadcast_vote(Rt1, 0),
-    maybe_win(Rt1).
+    case (not al_truthy(al_cdr(Pr))) of
+        true -> raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Pr)));
+        false ->
+            Rt1 = al_car(Pr),
+            broadcast_vote(Rt1, raftnodert_voters(Rt1)),
+            maybe_win(Rt1)
+    end.
 
-%% Record that a peer acknowledged leadership for a heartbeat round in the current term.
+%% Record that a peer acknowledged leadership for a heartbeat round and refresh leader-idle on quorum.
 % local
 % -spec note_ack(raftnodert(), integer(), integer()) -> raftnodert().
 note_ack(Rt, Peer, Round) ->
     Old = al_map_get_or(raftnodert_acked(Rt), Peer, 0),
-    case (Round > Old) of
+    Rt1 = case (Round > Old) of
         true -> raftnodert_with_acked(Rt, al_put(raftnodert_acked(Rt), Peer, Round));
         false -> Rt
+    end,
+    Vs = raftnodert_voters(Rt1),
+    Cnt = count_acked_voters(Vs, raftnodestate_id(raftnodert_st(Rt1)), raftnodert_acked(Rt1), Round, 0),
+    case al_truthy(raft_majority(Cnt, al_len(Vs))) of
+        true -> raftnodert_with_leader_idle(Rt1, 0);
+        false -> Rt1
     end.
 
-%% Handle one peer RPC or reply asynchronously, replying through the router where required.
+%% Persist any term/voted-for change, conflict truncation, appended entries, and voter config change
+%% after raft-append-entries; returns (cons updated-rt ok). Never reports ok if any write failed.
+% local
+% !caps: !actors
+% -spec persist_after_append(raftnodert(), raftnodestate(), raftnodestate(), integer(), list(raftlogentry()), boolean()) -> {raftnodert(), boolean()}.
+persist_after_append(Rt, Old, St1, PrevIndex, Entries, Ok) ->
+    Cfg = recompute_config(raftnodert_snap_voters(Rt), St1),
+    Vs1 = al_car(Cfg),
+    MetaChg = ((not (raftnodestate_term(Old) =:= raftnodestate_term(St1))) orelse
+        (not (raftnodestate_voted_for(Old) =:= raftnodestate_voted_for(St1))) orelse
+        (not (raftnodert_voters(Rt) =:= Vs1))),
+    Rt1 = set_st(
+        Rt,
+        [raftnodert_with_st(St1), raftnodert_with_voters(Vs1), raftnodert_with_config_index(al_cdr(Cfg)), raftnodert_with_n(al_len(Vs1))]
+    ),
+    Mpr = case al_truthy(MetaChg) of
+        true -> persist_meta(Rt1);
+        false -> al_cons(Rt1, true)
+    end,
+    case (not al_truthy(al_cdr(Mpr))) of
+        true -> [raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Mpr)))];
+        false -> case ((not al_truthy(Ok)) orelse (Entries =:= nil orelse Entries =:= [])) of
+            true -> Mpr;
+            false -> Rt2 = al_car(Mpr),
+            OldLast = raftnodestate_last_index(Old),
+            NewLast = raftnodestate_last_index(St1),
+            TruncP = ((NewLast < OldLast) orelse
+                ((OldLast > PrevIndex) andalso
+                    (not (raft_term_at(Old, OldLast) =:= raft_term_at(St1, OldLast))))),
+            Tpr = case al_truthy(TruncP) of
+                true -> persist_truncate(Rt2, PrevIndex);
+                false -> al_cons(Rt2, true)
+            end,
+            case (not al_truthy(al_cdr(Tpr))) of
+                true -> [raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Tpr)))];
+                false ->
+                    Rt3 = al_car(Tpr),
+                    AppendFrom = case al_truthy(TruncP) of
+                        true -> al_wrap((PrevIndex + 1));
+                        false -> al_wrap((OldLast + 1))
+                    end,
+                    ToWrite = case (AppendFrom =< NewLast) of
+                        true -> log_range(raftnodestate_log(St1), AppendFrom, NewLast, nil);
+                        false -> nil
+                    end,
+                    Apr = persist_append(Rt3, ToWrite),
+                    case (not al_truthy(al_cdr(Apr))) of
+                        true -> [raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Apr)))];
+                        false -> Apr
+                    end
+            end
+        end
+    end.
+
+%% Persist a higher-term step-down meta change; on storage failure, drop leadership without faking persistence.
+% local
+% !caps: !actors
+% -spec persist_stepdown(raftnodert(), raftnodestate(), raftnodestate()) -> raftnodert().
+persist_stepdown(Rt, St, St1) ->
+    case (raftnodestate_term(St) =:= raftnodestate_term(St1)) of
+        true -> raftnodert_with_st(Rt, St1);
+        false ->
+            Pr = persist_meta(raftnodert_with_st(Rt, St1)),
+            case al_truthy(al_cdr(Pr)) of
+                true -> al_car(Pr);
+                false ->
+                    raftnodert_with_store_seq(
+                        raftnodert_with_st(Rt, become_follower(St)),
+                        raftnodert_store_seq(al_car(Pr))
+                    )
+            end
+    end.
+
+%% Handle one peer RPC or reply asynchronously, enforcing §4.2.3 leader-lease and durable persistence before reply.
 % local
 % !caps: !actors
 % -spec node_handle_rpc(raftnodert(), integer(), raftrpc()) -> raftnodert().
 node_handle_rpc(Rt, From, Rpc) ->
     St = raftnodert_st(Rt),
     Cur = raftnodestate_term(St),
-    N = raftnodert_n(Rt),
+    Vs = raftnodert_voters(Rt),
     case Rpc of
-        {rpcvotereq, Term, LastIndex, LastTerm} -> R = raft_request_vote(St, From, Term, LastTerm, LastIndex),
-        rt_send(Rt, From, {rpcvoteresp, raftnodestate_term(al_car(R)), al_cdr(R)}),
-        Rt1 = raftnodert_with_st(Rt, al_car(R)),
-        case al_truthy(al_cdr(R)) of
-            true -> raftnodert_with_idle(Rt1, 0);
-            false -> Rt1
+        {rpcvotereq, Term, LastIndex, LastTerm} -> case (raftnodert_leader_idle(Rt) < min_election_ticks()) of
+            true -> Rt;
+            false ->
+                R = raft_request_vote(St, From, Term, LastTerm, LastIndex),
+                St1 = al_car(R),
+                NeedM = ((not (raftnodestate_term(St) =:= raftnodestate_term(St1))) orelse
+                    (not (raftnodestate_voted_for(St) =:= raftnodestate_voted_for(St1)))),
+                Pr = case al_truthy(NeedM) of
+                    true -> persist_meta(raftnodert_with_st(Rt, St1));
+                    false -> al_cons(raftnodert_with_st(Rt, St1), true)
+                end,
+                case (not al_truthy(al_cdr(Pr))) of
+                    true -> raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Pr)));
+                    false ->
+                        Rt1 = al_car(Pr),
+                        rt_send(Rt1, From, {rpcvoteresp, raftnodestate_term(St1), al_cdr(R)}),
+                        case al_truthy(al_cdr(R)) of
+                            true -> raftnodert_with_idle(Rt1, 0);
+                            false -> Rt1
+                        end
+                end
         end;
         {rpcvoteresp, Term_1, Granted} -> R_1 = raft_handle_vote_reply(St, Term_1, Granted),
-        Rt1_1 = raftnodert_with_st(Rt, al_car(R_1)),
-        case al_truthy(al_cdr(R_1)) of
+        Rt1_1 = persist_stepdown(Rt, St, al_car(R_1)),
+        case (al_truthy(al_cdr(R_1)) andalso (raftnodestate_role(raftnodert_st(Rt1_1)) =:= candidate)) of
             true -> maybe_win(raftnodert_with_votes(Rt1_1, al_put(raftnodert_votes(Rt1_1), From, true)));
             false -> Rt1_1
         end;
         {rpcappendreq, Term_2, PrevIndex, PrevTerm, Entries, LeaderCommit, Round} -> R_2 = raft_append_entries(St, Term_2, PrevIndex, PrevTerm, Entries, LeaderCommit),
-        St1 = al_car(R_2),
+        St1_1 = al_car(R_2),
         Ok = al_cdr(R_2),
         MatchIdx = case al_truthy(Ok) of
             true -> al_wrap((PrevIndex + al_len(Entries)));
-            false -> raftnodestate_last_index(St1)
+            false -> raftnodestate_last_index(St1_1)
         end,
-        Rt1_2 = raftnodert_with_st(Rt, St1),
-        rt_send(Rt, From, {rpcappendresp, raftnodestate_term(St1), Ok, MatchIdx, Round}),
-        case (Term_2 >= Cur) of
-            true -> raftnodert_with_idle(raftnodert_with_leader_hint(Rt1_2, From), 0);
-            false -> Rt1_2
+        Pr_1 = persist_after_append(Rt, St, St1_1, PrevIndex, Entries, Ok),
+        case (not al_truthy(al_cdr(Pr_1))) of
+            true -> al_car(Pr_1);
+            false ->
+                Rt1_2 = al_car(Pr_1),
+                rt_send(Rt1_2, From, {rpcappendresp, raftnodestate_term(St1_1), Ok, MatchIdx, Round}),
+                case (Term_2 >= Cur) of
+                    true ->
+                        set_st(
+                            Rt1_2,
+                            [raftnodert_with_leader_hint(From), raftnodert_with_idle(0), raftnodert_with_leader_idle(0)]
+                        );
+                    false -> Rt1_2
+                end
         end;
-        {rpcappendresp, Term_3, Success, MatchIdx_1, Round_1} -> St1_1 = append_reply_core(St, From, Term_3, Success, MatchIdx_1, N),
-        Rt1_3 = raftnodert_with_st(Rt, St1_1),
-        Current = ((Term_3 =:= Cur) andalso (raftnodestate_role(St1_1) =:= leader)),
+        {rpcappendresp, Term_3, Success, MatchIdx_1, Round_1} -> St1_2 = append_reply_voters(St, From, Term_3, Success, MatchIdx_1, Vs),
+        Rt1_3 = persist_stepdown(Rt, St, St1_2),
+        St2 = raftnodert_st(Rt1_3),
+        Current = ((Term_3 =:= Cur) andalso (raftnodestate_role(St2) =:= leader)),
         case (not al_truthy(Current)) of
             true -> Rt1_3;
             false ->
                 Rt2 = note_ack(Rt1_3, From, Round_1),
                 case ((not al_truthy(Success)) orelse
-                    (al_map_get_or(raftnodestate_match_index(St1_1), From, 0) < raftnodestate_last_index(St1_1))) of
-                    true -> rt_send(Rt2, From, replicate_rpc(St1_1, From, raftnodert_round(Rt2)));
+                    (al_map_get_or(raftnodestate_match_index(St2), From, 0) < raftnodestate_last_index(St2))) of
+                    true -> rt_send(Rt2, From, replicate_rpc(Rt2, From, raftnodert_round(Rt2)));
                     false -> true
                 end,
                 Rt2
         end;
-        {rpcsnapreq, Term_4, LastIndex_1, LastTerm_1, Kv, Round_2} -> R_3 = raft_install_snapshot(St, Term_4, LastIndex_1, LastTerm_1, Kv),
-        St1_2 = al_car(R_3),
-        Rt1_4 = raftnodert_with_st(Rt, St1_2),
-        rt_send(Rt, From, {rpcsnapresp, raftnodestate_term(St1_2), al_cdr(R_3), LastIndex_1, Round_2}),
-        case (Term_4 >= Cur) of
-            true -> raftnodert_with_idle(raftnodert_with_leader_hint(Rt1_4, From), 0);
-            false -> Rt1_4
+        {rpcsnapreq, Term_4, LastIndex_1, LastTerm_1, Kv, SnapVs, Round_2} -> R_3 = raft_install_snapshot(St, Term_4, LastIndex_1, LastTerm_1, Kv),
+        St1_3 = al_car(R_3),
+        Installed = case al_truthy(al_cdr(R_3)) of
+            true ->
+                (raftnodestate_snapshot_index(St1_3) > raftnodestate_snapshot_index(St));
+            false -> nil
+        end,
+        Svs1 = case al_truthy(Installed) of
+            true -> SnapVs;
+            false -> raftnodert_snap_voters(Rt)
+        end,
+        Cfg = recompute_config(Svs1, St1_3),
+        Rt0 = set_st(
+            Rt,
+            [raftnodert_with_st(St1_3), raftnodert_with_snap_voters(Svs1), raftnodert_with_voters(al_car(Cfg)), raftnodert_with_config_index(al_cdr(Cfg)), raftnodert_with_n(al_len(al_car(Cfg)))]
+        ),
+        Pr_2 = case al_truthy(Installed) of
+            true -> persist_snap(Rt0);
+            false -> case (not (raftnodestate_term(St) =:= raftnodestate_term(St1_3))) of
+                true -> persist_meta(Rt0);
+                false -> al_cons(Rt0, true)
+            end
+        end,
+        case (not al_truthy(al_cdr(Pr_2))) of
+            true -> raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Pr_2)));
+            false ->
+                Rt1_4 = al_car(Pr_2),
+                rt_send(Rt1_4, From, {rpcsnapresp, raftnodestate_term(St1_3), al_cdr(R_3), LastIndex_1, Round_2}),
+                case (Term_4 >= Cur) of
+                    true ->
+                        set_st(
+                            Rt1_4,
+                            [raftnodert_with_leader_hint(From), raftnodert_with_idle(0), raftnodert_with_leader_idle(0)]
+                        );
+                    false -> Rt1_4
+                end
         end;
-        {rpcsnapresp, Term_5, Success_1, LastIndex_2, Round_3} -> St1_3 = snapshot_reply_core(St, From, Term_5, Success_1, LastIndex_2, N),
-        Rt1_5 = raftnodert_with_st(Rt, St1_3),
-        Current_1 = ((Term_5 =:= Cur) andalso (raftnodestate_role(St1_3) =:= leader)),
+        {rpcsnapresp, Term_5, Success_1, LastIndex_2, Round_3} -> St1_4 = snapshot_reply_voters(St, From, Term_5, Success_1, LastIndex_2, Vs),
+        Rt1_5 = persist_stepdown(Rt, St, St1_4),
+        St2_1 = raftnodert_st(Rt1_5),
+        Current_1 = ((Term_5 =:= Cur) andalso (raftnodestate_role(St2_1) =:= leader)),
         case (not al_truthy(Current_1)) of
             true -> Rt1_5;
             false ->
                 Rt2_1 = note_ack(Rt1_5, From, Round_3),
-                case (al_map_get_or(raftnodestate_match_index(St1_3), From, 0) < raftnodestate_last_index(St1_3)) of
-                    true -> rt_send(Rt2_1, From, replicate_rpc(St1_3, From, raftnodert_round(Rt2_1)));
+                case (al_map_get_or(raftnodestate_match_index(St2_1), From, 0) < raftnodestate_last_index(St2_1)) of
+                    true -> rt_send(Rt2_1, From, replicate_rpc(Rt2_1, From, raftnodert_round(Rt2_1)));
                     false -> true
                 end,
                 Rt2_1
@@ -1175,7 +1710,61 @@ node_handle_rpc(Rt, From, Rpc) ->
         _ -> nil
     end.
 
-%% Accept a client write or ReadIndex read on the leader, or redirect with the leader hint.
+%% Handle a Raft §6 single-server dynamic membership change ('cfg-add or 'cfg-rem) on the leader.
+% local
+% !caps: !actors
+% -spec handle_config_write(raftnodert(), pid(), integer(), raftcommand()) -> raftnodert().
+handle_config_write(Rt, ReplyTo, Ref, Cmd) ->
+    St = raftnodert_st(Rt),
+    Tag = al_at(Cmd, 0),
+    Nid = acr_raft_store:parse_node_id(al_at(Cmd, 1)),
+    Vs = raftnodert_voters(Rt),
+    case (not al_truthy(raft_read_ready(St))) of
+        true -> (ReplyTo ! {raftreply, Ref, {resnotleader, raftnodestate_id(St)}}),
+        Rt;
+        false -> case ((raftnodert_config_index(Rt) > raftnodestate_commit_index(St)) orelse
+            (Nid < 0) orelse
+            ((Tag =:= 'cfg-add') andalso al_truthy(acr_raft_store:voters_has(Vs, Nid))) orelse
+            ((Tag =:= 'cfg-rem') andalso
+                ((not al_truthy(acr_raft_store:voters_has(Vs, Nid))) orelse (al_len(Vs) =< 1)))) of
+            true -> (ReplyTo ! {raftreply, Ref, {resbool, nil}}),
+            Rt;
+            false -> St0 = raft_client_append(St, Cmd),
+            Idx = raftnodestate_last_index(St0),
+            St1 = case (Tag =:= 'cfg-add') of
+                true ->
+                    raftnodestate_with_match_index(
+                        raftnodestate_with_next_index(St0, al_put(raftnodestate_next_index(St0), Nid, al_wrap((Idx + 1)))),
+                        al_put(raftnodestate_match_index(St0), Nid, 0)
+                    );
+                false -> St0
+            end,
+            Vs1 = apply_cfg_cmd(Vs, Cmd),
+            Entry = maps:get(Idx, raftnodestate_log(St1), nil),
+            Pw = make_raftpendwrite(raftnodestate_term(St1), ReplyTo, Ref),
+            Rt1 = set_st(
+                Rt,
+                [raftnodert_with_st(St1), raftnodert_with_voters(Vs1), raftnodert_with_config_index(Idx), raftnodert_with_n(al_len(Vs1)), raftnodert_with_pend_w(al_put(raftnodert_pend_w(Rt), Idx, Pw))]
+            ),
+            Mpr = persist_meta(Rt1),
+            Apr = case al_truthy(al_cdr(Mpr)) of
+                true -> persist_append(al_car(Mpr), [Entry]);
+                false -> Mpr
+            end,
+            case (not al_truthy(al_cdr(Apr))) of
+                true ->
+                    (ReplyTo ! {raftreply, Ref, {resbool, nil}}),
+                    raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Apr)));
+                false ->
+                    Rt2 = al_car(Apr),
+                    (raftnodert_router(Rt2) ! {routervoters, Vs1}),
+                    broadcast_append(Rt2),
+                    Rt2
+            end
+        end
+    end.
+
+%% Accept a client write, membership change, or ReadIndex read on the leader, or redirect.
 % local
 % !caps: !actors
 % -spec node_handle_client(raftnodert(), pid(), integer(), raftclientreq()) -> raftnodert().
@@ -1187,15 +1776,30 @@ node_handle_client(Rt, ReplyTo, Ref, Req) ->
             Rt;
         false ->
             case Req of
-                {clientwrite, Cmd} -> St1 = raft_client_append(St, Cmd),
-                Idx = raftnodestate_last_index(St1),
-                Pw = make_raftpendwrite(raftnodestate_term(St1), ReplyTo, Ref),
-                Rt1 = raftnodert_with_pend_w(raftnodert_with_st(Rt, St1), al_put(raftnodert_pend_w(Rt), Idx, Pw)),
-                broadcast_append(Rt1, 0),
-                Rt1;
+                {clientwrite, Cmd} -> case al_truthy(config_cmd_p(Cmd)) of
+                    true -> handle_config_write(Rt, ReplyTo, Ref, Cmd);
+                    false ->
+                        St1 = raft_client_append(St, Cmd),
+                        Idx = raftnodestate_last_index(St1),
+                        Entry = maps:get(Idx, raftnodestate_log(St1), nil),
+                        Pw = make_raftpendwrite(raftnodestate_term(St1), ReplyTo, Ref),
+                        Pr = persist_append(
+                            raftnodert_with_pend_w(raftnodert_with_st(Rt, St1), al_put(raftnodert_pend_w(Rt), Idx, Pw)),
+                            [Entry]
+                        ),
+                        case (not al_truthy(al_cdr(Pr))) of
+                            true ->
+                                (ReplyTo ! {raftreply, Ref, {resbool, nil}}),
+                                raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Pr)));
+                            false ->
+                                Rt1 = al_car(Pr),
+                                broadcast_append(Rt1),
+                                Rt1
+                        end
+                end;
                 {clientread, Key} -> Round = al_wrap((raftnodert_round(Rt) + 1)),
-                Pr = make_raftpendread(Round, ReplyTo, Ref, Key),
-                leader_round(raftnodert_with_pend_r(Rt, al_cons(Pr, raftnodert_pend_r(Rt))));
+                Pr_1 = make_raftpendread(Round, ReplyTo, Ref, Key),
+                leader_round(raftnodert_with_pend_r(Rt, al_cons(Pr_1, raftnodert_pend_r(Rt))));
                 _ -> nil
             end
     end.
@@ -1251,16 +1855,16 @@ fail_reads(Reads) ->
             fail_reads(al_cdr(Reads))
     end.
 
-%% Count replicas (self included) that acknowledged a heartbeat round at least round.
+%% Count voters in vs (self included if in vs) that acknowledged a heartbeat round >= round.
 % local
-% -spec count_acked(integer(), integer(), integer(), #{integer() => integer()}, integer(), integer()) -> integer().
-count_acked(Id, N, SelfId, Acked, Round, Acc) ->
-    case (Id >= N) of
+% -spec count_acked_voters(list(integer()), integer(), #{integer() => integer()}, integer(), integer()) -> integer().
+count_acked_voters(Vs, SelfId, Acked, Round, Acc) ->
+    case (Vs =:= nil orelse Vs =:= []) of
         true -> Acc;
         false ->
-            count_acked(
-                al_wrap((Id + 1)),
-                N,
+            Id = al_car(Vs),
+            count_acked_voters(
+                al_cdr(Vs),
                 SelfId,
                 Acked,
                 Round,
@@ -1281,18 +1885,12 @@ answer_reads(Rt, Reads, Keep) ->
         false ->
             Pr = al_car(Reads),
             St = raftnodert_st(Rt),
+            Vs = raftnodert_voters(Rt),
             Ready = case al_truthy(raft_read_ready(St)) of
                 true ->
                     raft_majority(
-                        count_acked(
-                            0,
-                            raftnodert_n(Rt),
-                            raftnodestate_id(St),
-                            raftnodert_acked(Rt),
-                            raftpendread_round(Pr),
-                            0
-                        ),
-                        raftnodert_n(Rt)
+                        count_acked_voters(Vs, raftnodestate_id(St), raftnodert_acked(Rt), raftpendread_round(Pr), 0),
+                        al_len(Vs)
                     );
                 false -> nil
             end,
@@ -1318,15 +1916,43 @@ announce(Rt) ->
     (raftnodert_router(Rt) ! {routerrole, raftnodestate_id(St), raftnodestate_term(St), raftnodestate_role(St)}),
     true.
 
-%% After each event: commit (for 1-node clusters), apply newly committed entries, answer or fail
-%% pending client calls, auto-compact, and announce term/role changes.
+%% Compact applied log entries into a snapshot, updating snap-voters and persisting durably; returns (cons rt ok).
+% local
+% !caps: !actors
+% -spec node_compact_now(raftnodert()) -> {raftnodert(), boolean()}.
+node_compact_now(Rt) ->
+    St0 = raftnodert_st(Rt),
+    OldSnap = raftnodestate_snapshot_index(St0),
+    St1 = raft_compact_log(St0),
+    NewSnap = raftnodestate_snapshot_index(St1),
+    case (NewSnap =< OldSnap) of
+        true -> al_cons(Rt, (OldSnap > 0));
+        false ->
+            Svs1 = al_car(recompute_cfg_loop(
+    raftnodestate_log(St0),
+    al_wrap((OldSnap + 1)),
+    NewSnap,
+    raftnodert_snap_voters(Rt),
+    0
+)),
+            Rt1 = raftnodert_with_snap_voters(raftnodert_with_st(Rt, St1), Svs1),
+            Pr = persist_snap(Rt1),
+            case al_truthy(al_cdr(Pr)) of
+                true -> Pr;
+                false -> [raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Pr)))]
+            end
+    end.
+
+%% After each event: commit (for 1-voter clusters), apply commits, step down on self-removal,
+%% answer/fail pending calls, auto-compact, and announce term/role changes.
 % local
 % !caps: !actors
 % -spec node_progress(raftnodestate(), raftnodert()) -> raftnodert().
 node_progress(Old, Rt) ->
     St0 = raftnodert_st(Rt),
-    St = case (raftnodert_n(Rt) =:= 1) of
-        true -> advance_commit_index(St0, 1);
+    Vs = raftnodert_voters(Rt),
+    St = case ((al_len(Vs) =:= 1) andalso al_truthy(acr_raft_store:voters_has(Vs, raftnodestate_id(St0)))) of
+        true -> advance_commit_voters(St0, Vs, raftnodestate_last_index(St0));
         false -> St0
     end,
     Rt1 = case (raftnodestate_commit_index(St) > raftnodestate_last_applied(St)) of
@@ -1337,22 +1963,30 @@ node_progress(Old, Rt) ->
             false -> raftnodert_with_st(Rt, St)
         end
     end,
-    Leader = (raftnodestate_role(raftnodert_st(Rt1)) =:= leader),
+    St1 = raftnodert_st(Rt1),
+    SelfRemoved = ((raftnodestate_role(St1) =:= leader) andalso
+        (not al_truthy(acr_raft_store:voters_has(raftnodert_voters(Rt1), raftnodestate_id(St1)))) andalso
+        (raftnodestate_commit_index(St1) >= raftnodert_config_index(Rt1))),
+    Rt1b = case al_truthy(SelfRemoved) of
+        true -> raftnodert_with_st(Rt1, raftnodestate_with_role(St1, follower));
+        false -> Rt1
+    end,
+    Leader = (raftnodestate_role(raftnodert_st(Rt1b)) =:= leader),
     Rt2 = case al_truthy(Leader) of
-        true -> case al_null(raftnodert_pend_r(Rt1)) of
-            true -> Rt1;
-            false -> answer_reads(Rt1, raftnodert_pend_r(Rt1), nil)
+        true -> case al_null(raftnodert_pend_r(Rt1b)) of
+            true -> Rt1b;
+            false -> answer_reads(Rt1b, raftnodert_pend_r(Rt1b), nil)
         end;
-        false -> case ((al_len(raftnodert_pend_w(Rt1)) =:= 0) andalso al_null(raftnodert_pend_r(Rt1))) of
-            true -> Rt1;
-            false -> fail_writes(maps:keys(raftnodert_pend_w(Rt1)), raftnodert_pend_w(Rt1)),
-            fail_reads(raftnodert_pend_r(Rt1)),
-            raftnodert_with_pend_r(raftnodert_with_pend_w(Rt1, #{}), nil)
+        false -> case ((al_len(raftnodert_pend_w(Rt1b)) =:= 0) andalso al_null(raftnodert_pend_r(Rt1b))) of
+            true -> Rt1b;
+            false -> fail_writes(maps:keys(raftnodert_pend_w(Rt1b)), raftnodert_pend_w(Rt1b)),
+            fail_reads(raftnodert_pend_r(Rt1b)),
+            raftnodert_with_pend_r(raftnodert_with_pend_w(Rt1b, #{}), nil)
         end
     end,
     St2 = raftnodert_st(Rt2),
     Rt3 = case (al_wrap((raftnodestate_last_applied(St2) - raftnodestate_snapshot_index(St2))) >= compact_threshold()) of
-        true -> raftnodert_with_st(Rt2, raft_compact_log(St2));
+        true -> al_car(node_compact_now(Rt2));
         false -> Rt2
     end,
     case ((not (raftnodestate_term(Old) =:= raftnodestate_term(St2))) orelse
@@ -1362,71 +1996,102 @@ node_progress(Old, Rt) ->
     end,
     Rt3.
 
-%% Crash: drop volatile leader/candidate state and pending calls while keeping persistent state.
+%% Crash: drop volatile state, close WAL fd if persistent, and announce follower/down.
 % local
 % !caps: !actors
 % -spec node_crash(raftnodert()) -> raftnodert().
 node_crash(Rt) ->
     St = raftnodert_st(Rt),
     St1 = raftnodestate_with_alive(raftnodestate_with_role(St, follower), nil),
-    Rt1 = raftnodert_with_down(
-        raftnodert_with_pend_r(
-            raftnodert_with_pend_w(raftnodert_with_votes(raftnodert_with_st(Rt, St1), #{}), #{}),
-            nil
-        ),
-        true
+    Rt1 = persist_close(
+        raftnodert_with_down(
+            raftnodert_with_pend_r(
+                raftnodert_with_pend_w(raftnodert_with_votes(raftnodert_with_st(Rt, St1), #{}), #{}),
+                nil
+            ),
+            true
+        )
     ),
     announce(Rt1),
     Rt1.
 
-%% Restart: recover term, vote, log and snapshot; rebuild kv from the snapshot and relearn commits.
+%% Restart: replay from disk WAL+snapshot if persistent (or recover in-memory persistent fields).
+%% Returns (cons updated-rt ok); ok is nil if disk replay failed due to corruption.
 % local
 % !caps: !actors
-% -spec node_restart(raftnodert()) -> raftnodert().
+% -spec node_restart(raftnodert()) -> {raftnodert(), boolean()}.
 node_restart(Rt) ->
-    St = raftnodert_st(Rt),
-    Snap = raftnodestate_snapshot_index(St),
-    St1 = make_raftnodestate(
-        raftnodestate_id(St),
-        raftnodestate_term(St),
-        follower,
-        raftnodestate_voted_for(St),
-        raftnodestate_log(St),
-        raftnodestate_last_index(St),
-        raftnodestate_last_term(St),
-        Snap,
-        Snap,
-        Snap,
-        raftnodestate_snapshot_term(St),
-        raftnodestate_snapshot_kv(St),
-        raftnodestate_snapshot_kv(St),
-        #{},
-        #{},
-        true
-    ),
-    Rt1 = raftnodert_with_idle(
-        raftnodert_with_leader_hint(
-            raftnodert_with_acked(raftnodert_with_down(raftnodert_with_st(Rt, St1), nil), #{}),
-            -1
-        ),
-        0
-    ),
-    announce(Rt1),
-    Rt1.
+    case (not al_null(raftnodert_store(Rt))) of
+        true ->
+            Rr = persist_recover(Rt),
+            case (not al_truthy(al_cdr(Rr))) of
+                true -> [al_car(Rr)];
+                false ->
+                    Rt1 = set_st(
+                        al_car(Rr),
+                        [raftnodert_with_down(nil), raftnodert_with_acked(#{}), raftnodert_with_leader_hint(-1), raftnodert_with_idle(0), raftnodert_with_leader_idle(min_election_ticks())]
+                    ),
+                    announce(Rt1),
+                    al_cons(Rt1, true)
+            end;
+        false ->
+            St = raftnodert_st(Rt),
+            Snap = raftnodestate_snapshot_index(St),
+            St1 = make_raftnodestate(
+                raftnodestate_id(St),
+                raftnodestate_term(St),
+                follower,
+                raftnodestate_voted_for(St),
+                raftnodestate_log(St),
+                raftnodestate_last_index(St),
+                raftnodestate_last_term(St),
+                Snap,
+                Snap,
+                Snap,
+                raftnodestate_snapshot_term(St),
+                raftnodestate_snapshot_kv(St),
+                raftnodestate_snapshot_kv(St),
+                #{},
+                #{},
+                true
+            ),
+            Rt1_1 = set_st(
+                Rt,
+                [raftnodert_with_st(St1), raftnodert_with_down(nil), raftnodert_with_acked(#{}), raftnodert_with_leader_hint(-1), raftnodert_with_idle(0), raftnodert_with_leader_idle(min_election_ticks())]
+            ),
+            announce(Rt1_1),
+            al_cons(Rt1_1, true)
+    end.
 
-%% Logical clock tick: leaders heartbeat; followers and candidates count ticks without leader
-%% contact and start an election once the staggered timeout elapses.
+%% Logical clock tick: leaders heartbeat; voters count ticks and elect; removed nodes stay silent.
 % local
 % !caps: !actors
 % -spec node_tick(raftnodert()) -> raftnodert().
 node_tick(Rt) ->
     St = raftnodert_st(Rt),
+    Vs = raftnodert_voters(Rt),
     Idle = al_wrap((raftnodert_idle(Rt) + 1)),
+    Lidle0 = raftnodert_leader_idle(Rt),
+    Lidle = case (Lidle0 < 100) of
+        true -> al_wrap((Lidle0 + 1));
+        false -> 100
+    end,
     case raftnodestate_role(St) of
-        leader -> leader_round(Rt);
-        AlCase_1 when AlCase_1 =:= follower; AlCase_1 =:= candidate -> case (Idle >= election_ticks(St, raftnodert_n(Rt))) of
-            true -> start_election(raftnodert_with_idle(Rt, 0));
-            false -> raftnodert_with_idle(Rt, Idle)
+        leader -> Rt0 = raftnodert_with_leader_idle(
+            Rt,
+            case ((al_len(Vs) =:= 1) andalso al_truthy(acr_raft_store:voters_has(Vs, raftnodestate_id(St)))) of
+                true -> 0;
+                false -> Lidle
+            end
+        ),
+        leader_round(Rt0);
+        AlCase_1 when AlCase_1 =:= follower; AlCase_1 =:= candidate -> Rt0_1 = raftnodert_with_leader_idle(Rt, Lidle),
+        case (not al_truthy(acr_raft_store:voters_has(Vs, raftnodestate_id(St)))) of
+            true -> Rt0_1;
+            false -> case (Idle >= election_ticks(St, al_len(Vs))) of
+                true -> start_election(raftnodert_with_idle(Rt0_1, 0));
+                false -> raftnodert_with_idle(Rt0_1, Idle)
+            end
         end;
         _ -> nil
     end.
@@ -1462,15 +2127,24 @@ tick_loop(Node) ->
 % -spec node_down_loop(raftnodert()) -> atom().
 node_down_loop(Rt) ->
     receive
-        {noderestart} -> node_loop(node_restart(Rt));
-        {nodeinspect, ReplyTo, Ref} -> (ReplyTo ! {raftreply, Ref, {resstate, raftnodert_st(Rt)}}),
+        {noderestart, ReplyTo, Ref} -> Rr = node_restart(Rt),
+        (ReplyTo ! {raftreply, Ref, {resbool, al_cdr(Rr)}}),
+        case al_truthy(al_cdr(Rr)) of
+            true -> node_loop(al_car(Rr));
+            false -> node_down_loop(al_car(Rr))
+        end;
+        {nodeinspect, ReplyTo_1, Ref_1} -> (ReplyTo_1 ! {raftreply, Ref_1, {resstate, raftnodert_st(Rt)}}),
         node_down_loop(Rt);
-        {nodecompact, ReplyTo_1, Ref_1} -> (ReplyTo_1 ! {raftreply, Ref_1, {resbool, nil}}),
+        {nodevoters, ReplyTo_2, Ref_2} -> (ReplyTo_2 ! {raftreply, Ref_2, {resvoters, raftnodert_voters(Rt)}}),
+        node_down_loop(Rt);
+        {nodecompact, ReplyTo_3, Ref_3} -> (ReplyTo_3 ! {raftreply, Ref_3, {resbool, nil}}),
         node_down_loop(Rt);
         {noderpc, _, _} -> node_down_loop(Rt);
         {nodeclient, _, _, _} -> node_down_loop(Rt);
+        {nodestoredone, _, _} -> node_down_loop(Rt);
         {nodetick} -> node_down_loop(Rt);
-        {nodecrash} -> node_down_loop(Rt);
+        {nodecrash, ReplyTo_4, Ref_4} -> (ReplyTo_4 ! {raftreply, Ref_4, {resbool, true}}),
+        node_down_loop(Rt);
         {nodestop} -> stop_ticker(Rt)
     end.
 
@@ -1485,33 +2159,79 @@ node_loop(Rt) ->
         {nodeclient, ReplyTo, Ref, Req} -> node_loop(node_progress(Old, node_handle_client(Rt, ReplyTo, Ref, Req)));
         {nodeinspect, ReplyTo_1, Ref_1} -> (ReplyTo_1 ! {raftreply, Ref_1, {resstate, raftnodert_st(Rt)}}),
         node_loop(Rt);
-        {nodecompact, ReplyTo_2, Ref_2} -> St1 = raft_compact_log(raftnodert_st(Rt)),
-        (ReplyTo_2 ! {raftreply, Ref_2, {resbool, (raftnodestate_snapshot_index(St1) > 0)}}),
-        node_loop(raftnodert_with_st(Rt, St1));
-        {nodecrash} -> node_down_loop(node_crash(Rt));
-        {noderestart} -> node_loop(Rt);
+        {nodevoters, ReplyTo_2, Ref_2} -> (ReplyTo_2 ! {raftreply, Ref_2, {resvoters, raftnodert_voters(Rt)}}),
+        node_loop(Rt);
+        {nodecompact, ReplyTo_3, Ref_3} -> Cr = node_compact_now(Rt),
+        (ReplyTo_3 ! {raftreply, Ref_3, {resbool, al_cdr(Cr)}}),
+        node_loop(al_car(Cr));
+        {nodecrash, ReplyTo_4, Ref_4} -> Rt1 = node_crash(Rt),
+        (ReplyTo_4 ! {raftreply, Ref_4, {resbool, true}}),
+        node_down_loop(Rt1);
+        {noderestart, ReplyTo_5, Ref_5} -> (ReplyTo_5 ! {raftreply, Ref_5, {resbool, true}}),
+        node_loop(Rt);
+        {nodestoredone, _, _} -> node_loop(Rt);
         {nodetick} -> node_loop(node_progress(Old, node_tick(Rt)));
-        {nodestop} -> stop_ticker(Rt)
+        {nodestop} -> persist_close(Rt),
+        stop_ticker(Rt)
     end.
 
-%% Replica actor entry: start the private ticker, then run the event loop (no idle :after timers).
+%% Replica actor entry: recover from disk if persistent, start ticker, then enter event loop.
 % local
 % !caps: !actors
 % -spec node_start(raftnodert()) -> atom().
 node_start(Rt) ->
-    node_loop(raftnodert_with_ticker(Rt, spawn(fun() -> tick_loop(self()) end))).
+    Rr = persist_recover(Rt),
+    Rt1 = raftnodert_with_ticker(al_car(Rr), spawn(fun() -> tick_loop(self()) end)),
+    case al_truthy(al_cdr(Rr)) of
+        true ->
+            announce(Rt1),
+            node_loop(Rt1);
+        false -> node_down_loop(raftnodert_with_down(Rt1, true))
+    end.
 
-%% Spawn every replica actor bound to the router and return the id -> pid map.
+%% Spawn one replica actor bound to router with immutable initial config vs and optional storage.
 % local
 % !caps: !actors
-% -spec spawn_nodes(integer(), integer(), pid(), #{integer() => pid()}) -> #{integer() => pid()}.
-spawn_nodes(Id, N, Router, Nodes) ->
+% -spec spawn_one_node(integer(), list(integer()), pid(), pid() | nil) -> pid().
+spawn_one_node(Id, Vs, Router, Store) ->
+    Rt = make_raftnodert(
+        initial_state(Id),
+        al_len(Vs),
+        Router,
+        #{},
+        -1,
+        0,
+        #{},
+        #{},
+        nil,
+        nil,
+        0,
+        min_election_ticks(),
+        nil,
+        Vs,
+        Vs,
+        0,
+        Store,
+        0
+    ),
+    spawn(fun() -> node_start(Rt) end).
+
+%% Spawn every initial replica actor bound to the router and return the id -> pid map.
+% local
+% !caps: !actors
+% -spec spawn_nodes(integer(), integer(), list(integer()), pid(), pid() | nil, #{integer() => pid()}) -> #{integer() => pid()}.
+spawn_nodes(Id, N, Vs, Router, Store, Nodes) ->
     case (Id >= N) of
         true -> Nodes;
         false ->
-            Rt = make_raftnodert(initial_state(Id), N, Router, #{}, -1, 0, #{}, #{}, nil, nil, 0, nil),
-            P = spawn(fun() -> node_start(Rt) end),
-            spawn_nodes(al_wrap((Id + 1)), N, Router, al_put(Nodes, Id, P))
+            spawn_nodes(
+                al_wrap((Id + 1)),
+                N,
+                Vs,
+                Router,
+                Store,
+                al_put(Nodes, Id, spawn_one_node(Id, Vs, Router, Store))
+            )
     end.
 
 %% Return the partition label of one node id (default 0).
@@ -1520,17 +2240,13 @@ spawn_nodes(Id, N, Router, Nodes) ->
 node_group(Groups, Id) ->
     al_map_get_or(Groups, Id, 0).
 
-%% Return true when a node id is in range and currently alive.
+%% Return true when node id exists in the router and is currently alive.
 % local
 % -spec router_alive_p(raftrouterst(), integer()) -> boolean().
 router_alive_p(Rs, Id) ->
-    case (Id >= 0) of
+    case maps:is_key(Id, raftrouterst_nodes(Rs)) of
         true ->
-            case (Id < raftrouterst_n(Rs)) of
-                true ->
-                    al_map_get_or(raftrouterst_alive(Rs), Id, nil);
-                false -> nil
-            end;
+            al_map_get_or(raftrouterst_alive(Rs), Id, nil);
         false -> nil
     end.
 
@@ -1548,16 +2264,17 @@ router_link_p(Rs, A, B) ->
         false -> nil
     end.
 
-%% Count live nodes carrying one partition label.
+%% Count live voters in vs carrying one partition label.
 % local
-% -spec live_in_group(raftrouterst(), integer(), integer(), integer()) -> integer().
-live_in_group(Rs, Id, Group, Acc) ->
-    case (Id >= raftrouterst_n(Rs)) of
+% -spec live_in_group_voters(raftrouterst(), list(integer()), integer(), integer()) -> integer().
+live_in_group_voters(Rs, Vs, Group, Acc) ->
+    case (Vs =:= nil orelse Vs =:= []) of
         true -> Acc;
         false ->
-            live_in_group(
+            Id = al_car(Vs),
+            live_in_group_voters(
                 Rs,
-                al_wrap((Id + 1)),
+                al_cdr(Vs),
                 Group,
                 case (al_truthy(router_alive_p(Rs, Id)) andalso (node_group(raftrouterst_groups(Rs), Id) =:= Group)) of
                     true -> al_wrap((Acc + 1));
@@ -1566,28 +2283,32 @@ live_in_group(Rs, Id, Group, Acc) ->
             )
     end.
 
-%% Discovery: the highest-term live self-announced leader whose component holds a majority.
+%% Discovery: the highest-term live self-announced leader in voters whose component holds a majority.
 % local
-% -spec router_best_leader(raftrouterst(), integer(), integer(), integer()) -> integer().
-router_best_leader(Rs, Id, Best, BestTerm) ->
-    case (Id >= raftrouterst_n(Rs)) of
+% -spec router_best_leader_voters(raftrouterst(), list(integer()), integer(), integer()) -> integer().
+router_best_leader_voters(Rs, Vs, Best, BestTerm) ->
+    case (Vs =:= nil orelse Vs =:= []) of
         true -> Best;
         false ->
+            Id = al_car(Vs),
             Term = al_map_get_or(raftrouterst_terms(Rs), Id, 0),
             case (al_truthy(router_alive_p(Rs, Id)) andalso
                 (al_map_get_or(raftrouterst_roles(Rs), Id, follower) =:= leader) andalso
-                al_truthy(raft_majority(live_in_group(Rs, 0, node_group(raftrouterst_groups(Rs), Id), 0), raftrouterst_n(Rs))) andalso
+                al_truthy(raft_majority(
+                    live_in_group_voters(Rs, raftrouterst_voters(Rs), node_group(raftrouterst_groups(Rs), Id), 0),
+                    al_len(raftrouterst_voters(Rs))
+                )) andalso
                 (Term > BestTerm)) of
-                true -> router_best_leader(Rs, al_wrap((Id + 1)), Id, Term);
-                false -> router_best_leader(Rs, al_wrap((Id + 1)), Best, BestTerm)
+                true -> router_best_leader_voters(Rs, al_cdr(Vs), Id, Term);
+                false -> router_best_leader_voters(Rs, al_cdr(Vs), Best, BestTerm)
             end
     end.
 
-%% Recompute and cache the discovered majority-backed leader id after topology/role changes.
+%% Recompute and cache the discovered majority-backed leader id after topology/role/voter changes.
 % local
 % -spec router_refresh_leader(raftrouterst()) -> raftrouterst().
 router_refresh_leader(Rs) ->
-    raftrouterst_with_cached_leader(Rs, router_best_leader(Rs, 0, -1, -1)).
+    raftrouterst_with_cached_leader(Rs, router_best_leader_voters(Rs, raftrouterst_voters(Rs), -1, -1)).
 
 %% Deliver one RPC to a node when the link is currently up.
 % local
@@ -1664,10 +2385,10 @@ router_forward(Rs, From, To, Rpc) ->
         end
     end.
 
-%% Replace each listed in-range node's partition label.
+%% Replace each listed known node's partition label.
 % local
-% -spec label_group(list(integer()), integer(), #{integer() => integer()}, integer()) -> #{integer() => integer()}.
-label_group(Ids, Label, Groups, N) ->
+% -spec label_group(list(integer()), integer(), #{integer() => integer()}, #{integer() => pid()}) -> #{integer() => integer()}.
+label_group(Ids, Label, Groups, Nodes) ->
     case (Ids =:= nil orelse Ids =:= []) of
         true -> Groups;
         false ->
@@ -1675,21 +2396,21 @@ label_group(Ids, Label, Groups, N) ->
             label_group(
                 al_cdr(Ids),
                 Label,
-                case ((Id >= 0) andalso (Id < N)) of
+                case maps:is_key(Id, Nodes) of
                     true -> al_put(Groups, Id, Label);
                     false -> Groups
                 end,
-                N
+                Nodes
             )
     end.
 
-%% Set every node's partition label to one value.
+%% Set every node in ids to one partition label.
 % local
-% -spec fill_groups(integer(), integer(), integer(), #{integer() => integer()}) -> #{integer() => integer()}.
-fill_groups(Id, N, Label, Groups) ->
-    case (Id >= N) of
+% -spec fill_groups_ids(list(integer()), integer(), #{integer() => integer()}) -> #{integer() => integer()}.
+fill_groups_ids(Ids, Label, Groups) ->
+    case (Ids =:= nil orelse Ids =:= []) of
         true -> Groups;
-        false -> fill_groups(al_wrap((Id + 1)), N, Label, al_put(Groups, Id, Label))
+        false -> fill_groups_ids(al_cdr(Ids), Label, al_put(Groups, al_car(Ids), Label))
     end.
 
 %% Stop every replica actor in an id list.
@@ -1709,11 +2430,42 @@ stop_nodes(Ids, Nodes) ->
 % !caps: !actors
 % -spec router_to_node(raftrouterst(), integer(), raftnodemsg(), pid(), integer(), raftresult()) -> boolean().
 router_to_node(Rs, Id, Msg, ReplyTo, Ref, Fallback) ->
-    case ((Id >= 0) andalso (Id < raftrouterst_n(Rs)) andalso maps:is_key(Id, raftrouterst_nodes(Rs))) of
+    case maps:is_key(Id, raftrouterst_nodes(Rs)) of
         true -> (maps:get(Id, raftrouterst_nodes(Rs), nil) ! Msg);
         false -> (ReplyTo ! {raftreply, Ref, Fallback})
     end,
     true.
+
+%% Spawn a new dynamic replica node id inside the router using immutable init-voters as its base config.
+% local
+% !caps: !actors
+% -spec router_spawn_node(raftrouterst(), integer()) -> raftrouterst().
+router_spawn_node(Rs, Id) ->
+    case ((Id < 0) orelse maps:is_key(Id, raftrouterst_nodes(Rs))) of
+        true -> Rs;
+        false ->
+            P = spawn_one_node(Id, raftrouterst_init_voters(Rs), self(), raftrouterst_store(Rs)),
+            set_st(
+                Rs,
+                [raftrouterst_with_nodes(al_put(raftrouterst_nodes(Rs), Id, P)), raftrouterst_with_alive(al_put(raftrouterst_alive(Rs), Id, true)), raftrouterst_with_groups(al_put(raftrouterst_groups(Rs), Id, 0))]
+            )
+    end.
+
+%% Shut down the cluster's storage actor if one is attached.
+% local
+% !caps: !actors
+% -spec shutdown_store(pid() | nil) -> boolean().
+shutdown_store(Store) ->
+    case (Store =:= nil orelse Store =:= []) of
+        true -> true;
+        false ->
+            spawn(fun() -> proxy_shutdown(Store, self(), 1) end),
+            receive
+                {routerstoredone, _, Ok} -> Ok
+            after 5000 ->
+                nil
+            end
+    end.
 
 %% Transport router loop: blocks without timers, forwarding peer RPCs and serving controls.
 % local
@@ -1730,6 +2482,7 @@ router_loop(Rs) ->
                 )
             )
         );
+        {routervoters, Vs} -> router_loop(router_refresh_leader(raftrouterst_with_voters(Rs, Vs)));
         {routerattach, Nodes} -> router_loop(raftrouterst_with_nodes(Rs, Nodes));
         {routernewref, ReplyTo} -> (ReplyTo ! {raftrefreply, raftrouterst_next_ref(Rs)}),
         router_loop(raftrouterst_with_next_ref(Rs, al_wrap((raftrouterst_next_ref(Rs) + 1))));
@@ -1746,56 +2499,67 @@ router_loop(Rs) ->
         router_loop(Rs);
         {routerinspect, ReplyTo_2, Ref_1, Id_1} -> router_to_node(Rs, Id_1, {nodeinspect, ReplyTo_2, Ref_1}, ReplyTo_2, Ref_1, {resstate, nil}),
         router_loop(Rs);
-        {routerleader, ReplyTo_3, Ref_2} -> (ReplyTo_3 ! {raftreply, Ref_2, {resleader, raftrouterst_cached_leader(Rs)}}),
+        {routernodevoters, ReplyTo_3, Ref_2, Id_2} -> router_to_node(Rs, Id_2, {nodevoters, ReplyTo_3, Ref_2}, ReplyTo_3, Ref_2, {resvoters, nil}),
         router_loop(Rs);
-        {routerpartition, ReplyTo_4, Ref_3, A, B} -> N = raftrouterst_n(Rs),
-        G = label_group(B, 1, label_group(A, 0, fill_groups(0, N, 2, #{}), N), N),
-        (ReplyTo_4 ! {raftreply, Ref_3, {resbool, true}}),
+        {routergetvoters, ReplyTo_4, Ref_3} -> (ReplyTo_4 ! {raftreply, Ref_3, {resvoters, raftrouterst_voters(Rs)}}),
+        router_loop(Rs);
+        {routerspawnnode, ReplyTo_5, Ref_4, Id_3} -> Rs1 = router_spawn_node(Rs, Id_3),
+        (ReplyTo_5 ! {raftreply, Ref_4, {resbool, maps:is_key(Id_3, raftrouterst_nodes(Rs1))}}),
+        router_loop(Rs1);
+        {routerleader, ReplyTo_6, Ref_5} -> (ReplyTo_6 ! {raftreply, Ref_5, {resleader, raftrouterst_cached_leader(Rs)}}),
+        router_loop(Rs);
+        {routerpartition, ReplyTo_7, Ref_6, A, B} -> Nodes_1 = raftrouterst_nodes(Rs),
+        G = label_group(B, 1, label_group(A, 0, fill_groups_ids(maps:keys(Nodes_1), 2, #{}), Nodes_1), Nodes_1),
+        (ReplyTo_7 ! {raftreply, Ref_6, {resbool, true}}),
         router_loop(router_refresh_leader(raftrouterst_with_groups(Rs, G)));
-        {routerheal, ReplyTo_5, Ref_4} -> (ReplyTo_5 ! {raftreply, Ref_4, {resbool, true}}),
-        router_loop(router_refresh_leader(raftrouterst_with_groups(Rs, fill_groups(0, raftrouterst_n(Rs), 0, #{}))));
-        {routeralive, ReplyTo_6, Ref_5, Id_2, Alive} -> case ((Id_2 >= 0) andalso
-            (Id_2 < raftrouterst_n(Rs)) andalso
-            maps:is_key(Id_2, raftrouterst_nodes(Rs))) of
+        {routerheal, ReplyTo_8, Ref_7} -> (ReplyTo_8 ! {raftreply, Ref_7, {resbool, true}}),
+        router_loop(router_refresh_leader(raftrouterst_with_groups(Rs, fill_groups_ids(maps:keys(raftrouterst_nodes(Rs)), 0, #{}))));
+        {routeralive, ReplyTo_9, Ref_8, Id_4, Alive} -> case maps:is_key(Id_4, raftrouterst_nodes(Rs)) of
             true ->
-                (maps:get(Id_2, raftrouterst_nodes(Rs), nil) ! case al_truthy(Alive) of
-    true -> {noderestart};
-    false -> {nodecrash}
+                Rs1_1 = router_refresh_leader(raftrouterst_with_alive(Rs, al_put(raftrouterst_alive(Rs), Id_4, Alive))),
+                (maps:get(Id_4, raftrouterst_nodes(Rs1_1), nil) ! case al_truthy(Alive) of
+    true -> {noderestart, ReplyTo_9, Ref_8};
+    false -> {nodecrash, ReplyTo_9, Ref_8}
 end),
-                (ReplyTo_6 ! {raftreply, Ref_5, {resbool, true}}),
-                router_loop(router_refresh_leader(raftrouterst_with_alive(Rs, al_put(raftrouterst_alive(Rs), Id_2, Alive))));
+                router_loop(Rs1_1);
             false ->
-                (ReplyTo_6 ! {raftreply, Ref_5, {resbool, nil}}),
+                (ReplyTo_9 ! {raftreply, Ref_8, {resbool, nil}}),
                 router_loop(Rs)
         end;
-        {routersnapshot, ReplyTo_7, Ref_6} -> Lid = raftrouterst_cached_leader(Rs),
-        router_to_node(Rs, Lid, {nodecompact, ReplyTo_7, Ref_6}, ReplyTo_7, Ref_6, {resbool, nil}),
+        {routersnapshot, ReplyTo_10, Ref_9} -> Lid = raftrouterst_cached_leader(Rs),
+        router_to_node(Rs, Lid, {nodecompact, ReplyTo_10, Ref_9}, ReplyTo_10, Ref_9, {resbool, nil}),
         router_loop(Rs);
-        {routerchaos, ReplyTo_8, Ref_7, DropEvery, DupEvery, ReorderEvery} -> Rs1 = set_st(
+        {routerchaos, ReplyTo_11, Ref_10, DropEvery, DupEvery, ReorderEvery} -> Rs1_2 = set_st(
             Rs,
             [raftrouterst_with_drop_every(DropEvery), raftrouterst_with_dup_every(DupEvery), raftrouterst_with_reorder_every(ReorderEvery)]
         ),
         Rs2 = case (ReorderEvery > 0) of
-            true -> Rs1;
-            false -> release_held(Rs1)
+            true -> Rs1_2;
+            false -> release_held(Rs1_2)
         end,
-        (ReplyTo_8 ! {raftreply, Ref_7, {resbool, true}}),
+        (ReplyTo_11 ! {raftreply, Ref_10, {resbool, true}}),
         router_loop(Rs2);
-        {routerstats, ReplyTo_9, Ref_8} -> (ReplyTo_9 ! {raftreply, Ref_8, {resstats, raftrouterst_stat_fwd(Rs), raftrouterst_stat_drop(Rs), raftrouterst_stat_dup(Rs), raftrouterst_stat_reord(Rs)}}),
+        {routerstats, ReplyTo_12, Ref_11} -> (ReplyTo_12 ! {raftreply, Ref_11, {resstats, raftrouterst_stat_fwd(Rs), raftrouterst_stat_drop(Rs), raftrouterst_stat_dup(Rs), raftrouterst_stat_reord(Rs)}}),
         router_loop(Rs);
-        {routerstop, ReplyTo_10, Ref_9} -> stop_nodes(maps:keys(raftrouterst_nodes(Rs)), raftrouterst_nodes(Rs)),
-        (ReplyTo_10 ! {raftreply, Ref_9, {resbool, true}}),
+        {routerstop, ReplyTo_13, Ref_12} -> stop_nodes(maps:keys(raftrouterst_nodes(Rs)), raftrouterst_nodes(Rs)),
+        sleep_ms(25),
+        shutdown_store(raftrouterst_store(Rs)),
+        (ReplyTo_13 ! {raftreply, Ref_12, {resbool, true}}),
         stopped
     end.
 
 %% Build the initial router state with every node alive in one component.
 % local
-% -spec initial_router_st(integer()) -> raftrouterst().
-initial_router_st(N) ->
+% -spec initial_router_st(integer(), pid() | nil) -> raftrouterst().
+initial_router_st(N, Store) ->
+    Vs = acr_raft_store:voters_init(N),
     make_raftrouterst(
         N,
         #{},
-        fill_groups(0, N, 0, #{}),
+        Vs,
+        Vs,
+        Store,
+        fill_groups_ids(Vs, 0, #{}),
         alive_all(0, N, #{}),
         #{},
         #{},
@@ -1939,20 +2703,96 @@ result_val(Res) ->
             end
     end.
 
-%% Start n autonomous replicas plus the router and wait (up to 3 s) for an elected leader.
+%% Start n autonomous replicas plus the router (in-memory) and wait (up to 3 s) for an elected leader.
 % !caps: !actors
 % -spec raft_cluster_start(integer()) -> raftcluster().
 raft_cluster_start(N) ->
     case (N =< 0) of
         true -> error("raft-cluster-start: n must be positive");
         false ->
-            Router = spawn(fun() -> router_loop(initial_router_st(N)) end),
-            Nodes = spawn_nodes(0, N, Router, #{}),
+            Vs = acr_raft_store:voters_init(N),
+            Router = spawn(fun() -> router_loop(initial_router_st(N, nil)) end),
+            Nodes = spawn_nodes(0, N, Vs, Router, nil, #{}),
             Cluster = make_raftcluster(N, Router),
             (Router ! {routerattach, Nodes}),
             raft_await_leader(Cluster, 3000),
             Cluster
     end.
+
+%% Start n autonomous replicas backed by durable CRC32C WAL & disk snapshots in data-dir.
+%% Recovers term, vote, snapshot, log, and membership when restarted from an existing data-dir.
+% !caps: (!fs !actors !try)
+% -spec raft_start_persistent(integer(), string()) -> raftcluster().
+raft_start_persistent(N, DataDir) ->
+    case (N =< 0) of
+        true -> error("raft-start-persistent: n must be positive");
+        false ->
+            Vs = acr_raft_store:voters_init(N),
+            Store = acr_raft_store:raft_store_actor_start(DataDir),
+            Router = spawn(fun() -> router_loop(initial_router_st(N, Store)) end),
+            Nodes = spawn_nodes(0, N, Vs, Router, Store, #{}),
+            Cluster = make_raftcluster(N, Router),
+            (Router ! {routerattach, Nodes}),
+            raft_await_leader(Cluster, 3000),
+            Cluster
+    end.
+
+%% Add voter node-id via Raft §6 single-server dynamic membership change (spawning node-id if needed).
+% !caps: !actors
+% -spec raft_add_voter(raftcluster(), integer(), integer()) -> boolean().
+raft_add_voter(Cluster, NodeId, TimeoutMs) ->
+    case (not al_truthy(result_bool(rcall(Cluster, routerspawnnode, [NodeId])))) of
+        true -> nil;
+        false -> result_bool(client_call(Cluster, -1, {clientwrite, al_vec(['cfg-add', al_str(NodeId), "", ""])}, TimeoutMs))
+    end.
+
+%% Submit an AddVoter config change directly to target-id (rejects overlapping uncommitted config changes).
+% !caps: !actors
+% -spec raft_add_voter_on(raftcluster(), integer(), integer(), integer()) -> boolean().
+raft_add_voter_on(Cluster, TargetId, NodeId, TimeoutMs) ->
+    case (not al_truthy(result_bool(rcall(Cluster, routerspawnnode, [NodeId])))) of
+        true -> nil;
+        false ->
+            result_bool(
+                client_call(
+                    Cluster,
+                    TargetId,
+                    {clientwrite, al_vec(['cfg-add', al_str(NodeId), "", ""])},
+                    TimeoutMs
+                )
+            )
+    end.
+
+%% Remove voter node-id via Raft §6 single-server dynamic membership change (leader steps down on self-removal).
+% !caps: !actors
+% -spec raft_remove_voter(raftcluster(), integer(), integer()) -> boolean().
+raft_remove_voter(Cluster, NodeId, TimeoutMs) ->
+    result_bool(client_call(Cluster, -1, {clientwrite, al_vec(['cfg-rem', al_str(NodeId), "", ""])}, TimeoutMs)).
+
+%% Submit a RemoveVoter config change directly to target-id.
+% !caps: !actors
+% -spec raft_remove_voter_on(raftcluster(), integer(), integer(), integer()) -> boolean().
+raft_remove_voter_on(Cluster, TargetId, NodeId, TimeoutMs) ->
+    result_bool(
+        client_call(
+            Cluster,
+            TargetId,
+            {clientwrite, al_vec(['cfg-rem', al_str(NodeId), "", ""])},
+            TimeoutMs
+        )
+    ).
+
+%% Return the cluster's current active voter ID list.
+% !caps: !actors
+% -spec raft_voters(raftcluster()) -> list(integer()).
+raft_voters(Cluster) ->
+    rcall_as(Cluster, routergetvoters, nil, nil, {resvoters, vs}, vs).
+
+%% Return one replica's current active voter ID list.
+% !caps: !actors
+% -spec raft_node_voters(raftcluster(), integer()) -> list(integer()).
+raft_node_voters(Cluster, NodeId) ->
+    rcall_as(Cluster, routernodevoters, NodeId(), nil, {resvoters, vs}, vs).
 
 %% Linearizable put via the discovered leader; nil means not acknowledged within timeout-ms.
 % !caps: !actors
