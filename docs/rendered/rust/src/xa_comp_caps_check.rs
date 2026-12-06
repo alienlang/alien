@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -835,6 +835,51 @@ pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
     }
 }
 
+/// Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
+/// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
+/// and the diversity selection its leading i32-vec), else -1.
+pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
+    if ((argc == 8) && (hn == "f32-vec-dot-batch")) {
+        7
+    } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
+        6
+    } else if (((argc == 4) && (hn == "f64-beam-reset")) ||
+        ((argc == 7) && (hn == "f64-beam-merge")) ||
+        ((argc == 2) && (hn == "f64-beam-pop")) ||
+        ((argc == 3) && (hn == "f64-beam-sort")) ||
+        ((argc == 10) && (hn == "f32-vec-rng-select")) ||
+        ((argc == 10) && (hn == "f32-beam-step"))) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Arguments of a call except the one at index tidx, in order.
+pub fn xa_uq_drop_nth(args: Val, tidx: Val, i: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else if (i == tidx) {
+        xa_uq_drop_nth(tail(args), tidx, (i + 1), acc)
+    } else {
+        xa_uq_drop_nth(tail(args), tidx, (i + 1), cons(head(args), acc))
+    }
+}
+
+/// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+/// (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
+pub fn xa_uq_eval_ro_upd(hn: Val, args: Val, tidx: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
+    let ro = xa_uq_drop_nth(args, tidx, 0, None);
+    let targ = nth(tidx, args);
+    let bs = xa_uq_collect_ro_borrows(ro, env, None);
+    let k3 = (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) });
+    let k2 = cons(
+        vec![sym("ro-upd-done"), env, (if (hn == "f32-vec-rng-select") { "i32-vec" } else { "f64-vec" })],
+        k3
+    );
+    xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons(vec![sym("ro-upd-target"), targ, env], k2), state)
+}
+
 /// Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 /// base type it returns.
 pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
@@ -1403,8 +1448,11 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                         ((argc == 3) &&
                             al_truthy(&(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))) ||
                         ((argc == 4) && (bhn == "crc32c-u8-vec")) ||
-                        ((argc == 5) && al_truthy(&(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice"))))) {
+                        ((argc == 5) &&
+                            al_truthy(&(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at"))))) {
                         xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
+                    } else if (xa_uq_ro_upd_idx(bhn, argc) >= 0) {
+                        xa_uq_eval_ro_upd(bhn, args, xa_uq_ro_upd_idx(bhn, argc), env, dead, uid, kstk, state)
                     } else {
                         let tidx = xa_uq_upd_target_idx(bhn, argc);
                         if (tidx >= 0) {
@@ -1655,6 +1703,12 @@ pub fn xa_uq_cont3(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
     } else if al_eq(kind, sym("chk-borrows")) {
         let _ok = xa_uq_check_borrows(nth(1, fr), dead);
         xa_uq_cont(val, dead, uid, rem, state)
+    } else if al_eq(kind, sym("ro-upd-target")) {
+        xa_uq_eval(nth(1, fr), None, nth(2, fr), dead, uid, rem, state)
+    } else if al_eq(kind, sym("ro-upd-done")) {
+        let c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state));
+        let wasu = (pairp(head(c)) && al_eq(head(head(c)), sym("ufresh")));
+        xa_uq_cont((if al_truthy(&(wasu)) { vec![sym("ufresh"), nth(2, fr)] } else { sym("shared") }), tail(c), uid, rem, state)
     } else if al_eq(kind, sym("ret-shared")) {
         xa_uq_cont(sym("shared"), dead, uid, rem, state)
     } else if al_eq(kind, sym("ret-err")) {

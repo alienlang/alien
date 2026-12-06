@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1880,6 +1880,43 @@ func xaBeX64SibRegsOkP(bg any, ig any) any {
 	return ((bg >= 0) && (!(bg == 11)) && (ig >= 0) && (!(ig == 11)) && (!((ig & 7) == 4)))
 }
 
+// Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled.
+func xaBeX64LeaScaleP(sc any) any {
+	return ((sc == 1) || (sc == 2) || (sc == 4) || (sc == 8) || (sc == 16))
+}
+
+// r11 = bg + ig * sc for register-resident base and index (one lea-sib; scale 16 doubles the index first), so an
+// indexed f64/f32 access needs no saved temporary.
+func xaBeX64EmitLeaScaled(bg any, ig any, sc any, st any) any {
+	if (sc == 16) {
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{148, 11, ig, ig, 0, 0}, __th_1)
+		return xaBeX64Emit([]any{148, 11, bg, 11, 3, 0}, __th_2)
+	} else {
+		return xaBeX64Emit(
+			[]any{
+				148,
+				11,
+				bg,
+				ig,
+				func() any {
+					if (sc == 1) {
+						return 0
+					} else if (sc == 2) {
+						return 1
+					} else if (sc == 4) {
+						return 2
+					} else {
+						return 3
+					}
+				}(),
+				0,
+			},
+			st,
+		)
+	}
+}
+
 // Lower indexed l.loadx using direct x86-64 SIB loads (scales 1/4/8) when legal, else clean address calc.
 func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
@@ -1988,6 +2025,11 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 		__th_3 := xaBeX64Emit([]any{28, dg, dg}, __th_2)
 		__th_4 := xaBeX64Emit([]any{140, "ne", dg}, __th_3)
 		return xaBeX64Emit([]any{141, dg}, __th_4)
+	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
+		alTruthy(sibBoth) &&
+		(!(dispVal == nil)) &&
+		alTruthy(xaBeX64LeaScaleP(scVal))) {
+		return xaBeX64LoadFromMem(dstXloc, mty, 11, dispVal, fr, xaBeX64EmitLeaScaled(bg, ig, scVal, st))
 	} else {
 		useT0 := ((dg < 0) && (!(alEqual(mty, "f64"))) && (!(alEqual(mty, "f32"))))
 		areg := func() any { if alTruthy(useT0) { return xaBeX64PickGprTemp(nil) }; return 11 }()
@@ -2120,6 +2162,24 @@ func xaBeX64EmitStorex(args any, valtbl any, locMap any, vmap any, fr any, dataM
 				__th_2,
 			)
 		}
+	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
+		alTruthy(vVarP) &&
+		(xaBeX64OpXmmId(vXloc) >= 0) &&
+		alTruthy(sibBoth) &&
+		(!(dispVal == nil)) &&
+		alTruthy(xaBeX64LeaScaleP(scVal))) {
+		return xaBeX64StoreToMem(
+			mty,
+			11,
+			dispVal,
+			opVal,
+			nil,
+			locMap,
+			vmap,
+			fr,
+			dataMap,
+			xaBeX64EmitLeaScaled(bg, ig, scVal, st),
+		)
 	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
 		alTruthy(vVarP) &&
 		(xaBeX64OpXmmId(vXloc) >= 0)) {

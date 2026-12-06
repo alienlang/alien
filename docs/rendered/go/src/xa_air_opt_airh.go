@@ -449,7 +449,9 @@ func xaAirOptHNoteCondSrc(condM any, opstr any, d0 any, args any) any {
 
 // Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 func xaAirOptHRtProvenFact(rtn any) any {
-	if (alEqual(rtn, "rt_b_f64") ||
+	if (!(xaAirRtSimdFact(rtn) == nil)) {
+		return xaAirRtSimdFact(rtn)
+	} else if (alEqual(rtn, "rt_b_f64") ||
 		alEqual(rtn, "rt_b_f64_add") ||
 		alEqual(rtn, "rt_b_f64_sub") ||
 		alEqual(rtn, "rt_b_f64_mul") ||

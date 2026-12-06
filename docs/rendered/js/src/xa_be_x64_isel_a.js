@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 118 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1714,6 +1714,34 @@ function xaBeX64SibRegsOkP(bg, ig) {
   );
 }
 
+/** Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled. */
+function xaBeX64LeaScaleP(sc) {
+  return (
+    al_bool((sc === 1n)) ||
+    (
+      al_bool((sc === 2n)) ||
+      (al_bool((sc === 4n)) || (al_bool((sc === 8n)) || al_bool((sc === 16n))))
+    )
+  );
+}
+
+/**
+ * r11 = bg + ig * sc for register-resident base and index (one lea-sib; scale 16 doubles the index first), so an
+ * indexed f64/f32 access needs no saved temporary.
+ */
+function xaBeX64EmitLeaScaled(bg, ig, sc, st) {
+  if ((sc === 16n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([148n, 11n, ig, ig, 0n, 0n], __th_1);
+    return xaBeX64Emit([148n, 11n, bg, 11n, 3n, 0n], __th_2);
+  } else {
+    return xaBeX64Emit(
+      [148n, 11n, bg, ig, ((sc === 1n) ? 0n : ((sc === 2n) ? 1n : ((sc === 4n) ? 2n : 3n))), 0n],
+      st
+    );
+  }
+}
+
 /** Lower indexed l.loadx using direct x86-64 SIB loads (scales 1/4/8) when legal, else clean address calc. */
 function xaBeX64EmitLoadxEx(dstXloc, args, dty, zextP, locMap, vmap, fr, dataMap, st) {
   const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
@@ -1791,6 +1819,11 @@ function xaBeX64EmitLoadxEx(dstXloc, args, dty, zextP, locMap, vmap, fr, dataMap
     const __th_3 = xaBeX64Emit([28n, dg, dg], __th_2);
     const __th_4 = xaBeX64Emit([140n, "ne", dg], __th_3);
     return xaBeX64Emit([141n, dg], __th_4);
+  } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
+    al_truthy(sibBoth) &&
+    (!(dispVal === null)) &&
+    al_truthy(xaBeX64LeaScaleP(scVal)))) {
+    return xaBeX64LoadFromMem(dstXloc, mty, 11n, dispVal, fr, xaBeX64EmitLeaScaled(bg, ig, scVal, st));
   } else {
     const useT0 = (
       al_bool((dg < 0n)) &&
@@ -1904,6 +1937,13 @@ function xaBeX64EmitStorex(args, valtbl, locMap, vmap, fr, dataMap, st) {
       const __th_2 = xaBeX64LoadOpGpr(opVal, 11n, locMap, vmap, fr, null, dataMap, __th_1);
       return xaBeX64Emit(((dispVal === 0n) ? [sibOp, bg, ig, 11n] : [sibOp, bg, ig, 11n, dispVal]), __th_2);
     }
+  } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
+    al_truthy(vVarP) &&
+    (xaBeX64OpXmmId(vXloc) >= 0n) &&
+    al_truthy(sibBoth) &&
+    (!(dispVal === null)) &&
+    al_truthy(xaBeX64LeaScaleP(scVal)))) {
+    return xaBeX64StoreToMem(mty, 11n, dispVal, opVal, null, locMap, vmap, fr, dataMap, xaBeX64EmitLeaScaled(bg, ig, scVal, st));
   } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
     al_truthy(vVarP) &&
     (xaBeX64OpXmmId(vXloc) >= 0n))) {

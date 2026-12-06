@@ -2327,13 +2327,17 @@
             ((equal opstr "l.cvt.i64.f64")
              (let* ((dx (xa-be-x64-op-gpr-id d0-xloc))
                     (r-d (if (fx>= dx 0) dx 11))
+                    (sx (xa-be-x64-v-op-xid (car args) loc-map vmap fr))
                     (tx (xa-be-x64-pick-xmm-temp nil))
                     (tmp0 (xa-be-x64-fr-tmp0 fr))
-                    (s0 (->> st
-                          (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx))
-                          (xa-be-x64-load-op-xmm (car args) tx loc-map vmap fr data-map)
-                          (xa-be-x64-emit (list 93 r-d tx))
-                          (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0)))))
+                    ;; A register-resident source converts in place: no temp XMM to save and restore.
+                    (s0 (if (fx>= sx 0)
+                          (xa-be-x64-emit (list 93 r-d sx) st)
+                          (->> st
+                            (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx))
+                            (xa-be-x64-load-op-xmm (car args) tx loc-map vmap fr data-map)
+                            (xa-be-x64-emit (list 93 r-d tx))
+                            (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0))))))
                (xa-be-x64-store-gpr d0-xloc r-d s0)))
             ((equal opstr "l.cvt.f64.i64")
              (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -695,6 +695,15 @@ func xaAirRtBcloTable() any {
 			[]any{"i32_vec_mask_range", 5},
 			[]any{"f64_vec_mask_filter", 6},
 			[]any{"f64_vec_mask_dot", 4},
+			[]any{"f32_vec_dot_batch", 8},
+			[]any{"f32_vec_dot_rows", 7},
+			[]any{"f32_vec_dot_at", 5},
+			[]any{"f64_beam_reset", 4},
+			[]any{"f64_beam_merge", 7},
+			[]any{"f64_beam_pop", 2},
+			[]any{"f64_beam_sort", 3},
+			[]any{"f32_vec_rng_select", 10},
+			[]any{"f32_beam_step", 10},
 			[]any{"uring_probe", 0},
 			[]any{"uring_batch_pwrite_sync", 4},
 			[]any{"uring_batch_pread_u8", 3},
@@ -726,6 +735,27 @@ func xaAirRtBcloTable() any {
 		m3,
 	)
 	return m4
+}
+
+// Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
+// and in-place forms), else nil.
+func xaAirRtSimdFact(rtn any) any {
+	if alEqual(rtn, "rt_b_f32_vec_dot_at") {
+		return []any{"kind", "f64"}
+	} else if (alEqual(rtn, "rt_b_f32_vec_rng_select") || alEqual(rtn, "rt_fbip_f32_vec_rng_select")) {
+		return []any{"kind", "i32-vec"}
+	} else if (alEqual(rtn, "rt_b_f32_vec_dot_batch") ||
+		alEqual(rtn, "rt_fbip_f32_vec_dot_batch") ||
+		alEqual(rtn, "rt_b_f32_vec_dot_rows") ||
+		alEqual(rtn, "rt_fbip_f32_vec_dot_rows") ||
+		alTruthy(stringEqAt(rtn, 0, "rt_b_f64_beam_")) ||
+		alTruthy(stringEqAt(rtn, 0, "rt_fbip_f64_beam_")) ||
+		alEqual(rtn, "rt_b_f32_beam_step") ||
+		alEqual(rtn, "rt_fbip_f32_beam_step")) {
+		return []any{"kind", "f64-vec"}
+	} else {
+		return nil
+	}
 }
 
 // Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).

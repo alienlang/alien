@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_special_c0_p/1, xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/12, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/10, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4]).
+-export([xa_air_l_special_c0_p/1, xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/12, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/10, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_ro_upd_idx/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4]).
 
 %% True when leading byte `c0` can begin a special form dispatched by `xa-air-l-eval-call`.
 xa_air_l_special_c0_p(C0) ->
@@ -670,7 +670,9 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                                             ),
                                                             xa_air_l_return([ok, al_car(R_2)], InTail, WantMv, Kstk, al_cdr(R_2));
                                                             false -> case (((Tag =:= 'prim-h') orelse (Tag =:= 'prim-call-rt')) andalso
-                                                                ((Argc =:= 3) orelse al_truthy(string_eq_at(xa_bi_name(Hn), 0, "strbuf-"))) andalso
+                                                                ((Argc =:= 3) orelse
+                                                                    al_truthy(string_eq_at(xa_bi_name(Hn), 0, "strbuf-")) orelse
+                                                                    (xa_air_l_ro_upd_idx(xa_bi_name(Hn), Argc) >= 0)) andalso
                                                                 (not al_null(xa_air_l_fbip_upd_lbl(Hn, Args, Env, St)))) of
                                                                 true -> xa_air_l_eval_args(
                                                                     Args,
@@ -904,25 +906,48 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
         end
     end.
 
+%% Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
+%% gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
+%% diversity selection), else -1.
+xa_air_l_ro_upd_idx(Bn, Argc) ->
+    case ((Argc =:= 8) andalso (Bn =:= "f32-vec-dot-batch")) of
+        true -> 7;
+        false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
+            true -> 6;
+            false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
+                ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
+                ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
+                ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
+                ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
+                ((Argc =:= 10) andalso (Bn =:= "f32-beam-step"))) of
+                true -> 0;
+                false -> -1
+            end
+        end
+    end.
+
 %% Argument index of the container an ownership-preserving update builtin returns, else -1.
 xa_air_l_uniq_upd_idx(Bn, Argc) ->
     case (al_truthy(xa_strbuf_update_p(Bn, Argc)) orelse ((Argc =:= 1) andalso (Bn =:= "strbuf-clear!"))) of
         true -> 0;
         false -> case ((Argc =:= 3) andalso (Bn =:= "f64-vec-axpy")) of
             true -> 2;
-            false -> case ((Argc =:= 3) andalso
-                ((Bn =:= "put") orelse
-                    (Bn =:= "vec-set") orelse
-                    (Bn =:= "i64-vec-set") orelse
-                    (Bn =:= "f64-vec-set") orelse
-                    (Bn =:= "f32-vec-set") orelse
-                    (Bn =:= "i32-vec-set") orelse
-                    (Bn =:= "u8-vec-set") orelse
-                    (Bn =:= "u8-vec-copy-str") orelse
-                    (Bn =:= "map-put") orelse
-                    (Bn =:= "ffi-read-f64-vec-into!"))) of
-                true -> 0;
-                false -> -1
+            false -> case (xa_air_l_ro_upd_idx(Bn, Argc) >= 0) of
+                true -> xa_air_l_ro_upd_idx(Bn, Argc);
+                false -> case ((Argc =:= 3) andalso
+                    ((Bn =:= "put") orelse
+                        (Bn =:= "vec-set") orelse
+                        (Bn =:= "i64-vec-set") orelse
+                        (Bn =:= "f64-vec-set") orelse
+                        (Bn =:= "f32-vec-set") orelse
+                        (Bn =:= "i32-vec-set") orelse
+                        (Bn =:= "u8-vec-set") orelse
+                        (Bn =:= "u8-vec-copy-str") orelse
+                        (Bn =:= "map-put") orelse
+                        (Bn =:= "ffi-read-f64-vec-into!"))) of
+                    true -> 0;
+                    false -> -1
+                end
             end
         end
     end.
@@ -1033,31 +1058,40 @@ xa_air_l_fbip_upd_lbl(Hn, Args, Env, St) ->
                     true -> nil;
                     false -> "rt_fbip_f64_vec_axpy"
                 end;
-                false -> case (Bn =:= "u8-vec-copy-str") of
-                    true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
-                        true -> "rt_fbip_u8_vec_copy_str";
+                false -> case (xa_air_l_ro_upd_idx(Bn, xa_list_len(Args)) >= 0) of
+                    true -> case (xa_air_l_uniq_expr_base(al_nth(xa_air_l_ro_upd_idx(Bn, xa_list_len(Args)), Args), Env, St) =:= case (Bn =:= "f32-vec-rng-select") of
+                        true -> "i32-vec";
+                        false -> "f64-vec"
+                    end) of
+                        true -> ("rt_fbip_" ++ al_sub(al_nth(1, xa_builtin_info(Bn)), 5, al_len(al_nth(1, xa_builtin_info(Bn)))));
                         false -> nil
                     end;
-                    false -> case (Bn =:= "ffi-read-f64-vec-into!") of
-                        true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "f64-vec") of
-                            true -> "rt_fbip_ffi_read_f64_vec_into";
+                    false -> case (Bn =:= "u8-vec-copy-str") of
+                        true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
+                            true -> "rt_fbip_u8_vec_copy_str";
                             false -> nil
                         end;
-                        false -> case (not ((Bn =:= "vec-set") orelse
-                            (Bn =:= "i64-vec-set") orelse
-                            (Bn =:= "f64-vec-set") orelse
-                            (Bn =:= "f32-vec-set") orelse
-                            (Bn =:= "i32-vec-set") orelse
-                            (Bn =:= "u8-vec-set") orelse
-                            (Bn =:= "map-put"))) of
-                            true -> nil;
-                            false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                        false -> case (Bn =:= "ffi-read-f64-vec-into!") of
+                            true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "f64-vec") of
+                                true -> "rt_fbip_ffi_read_f64_vec_into";
+                                false -> nil
+                            end;
+                            false -> case (not ((Bn =:= "vec-set") orelse
+                                (Bn =:= "i64-vec-set") orelse
+                                (Bn =:= "f64-vec-set") orelse
+                                (Bn =:= "f32-vec-set") orelse
+                                (Bn =:= "i32-vec-set") orelse
+                                (Bn =:= "u8-vec-set") orelse
+                                (Bn =:= "map-put"))) of
                                 true -> nil;
-                                false -> case (Bn =:= "vec-set") of
-                                    true -> "rt_fbip_vec_set";
-                                    false -> case (Bn =:= "map-put") of
-                                        true -> "rt_fbip_map_put";
-                                        false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                                    true -> nil;
+                                    false -> case (Bn =:= "vec-set") of
+                                        true -> "rt_fbip_vec_set";
+                                        false -> case (Bn =:= "map-put") of
+                                            true -> "rt_fbip_map_put";
+                                            false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                        end
                                     end
                                 end
                             end

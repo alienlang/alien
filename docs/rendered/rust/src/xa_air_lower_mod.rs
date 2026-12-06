@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3563,7 +3563,28 @@ pub fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
         } else {
             (
                 (hn == "f64+") ||
-                ((hn == "f64-") || ((hn == "f64*") || ((hn == "f64/") || ((hn == "f64sqrt") || (hn == "f64")))))
+                (
+                    (hn == "f64-") ||
+                    (
+                        (hn == "f64*") ||
+                        (
+                            (hn == "f64/") ||
+                            (
+                                (hn == "f64sqrt") ||
+                                (
+                                    (hn == "f64") ||
+                                    (
+                                        (hn == "f64-vec-ref") ||
+                                        (
+                                            (hn == "f32-vec-ref") ||
+                                            ((hn == "f64-vec-dot") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
             )
         }
     }
@@ -3687,8 +3708,34 @@ pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, f
                 cons(cons(head(args), sym("none")), xa_air_l_rcc_push_body(tail(args), tl, rem))
             } else {
                 rem
-            } } else { (if ((hn0 == "progn") || (hn0 == "and") || (hn0 == "or")) { xa_air_l_rcc_push_body(args, tl, rem) } else { (if (hn0 == "lambda") { xa_air_l_rcc_push_none(args, rem) } else { (if (cls > 0) { xa_air_l_rcc_push_f64_args(args, p, cls, fpar, fn_sigs, rem) } else { (if al_truthy(&(xa_sb_has_p(hn0, pm))) { xa_air_l_rcc_push_call_args(args, xa_sb_get_val(hn0, pm), p, rem) } else { xa_air_l_rcc_push_none(args, rem) }) }) }) }) }) }) }) }) }), p, rraw, fpar, pm, fn_sigs)
+            } } else { (if ((hn0 == "progn") || (hn0 == "and") || (hn0 == "or")) { xa_air_l_rcc_push_body(args, tl, rem) } else { (if (hn0 == "lambda") { xa_air_l_rcc_push_none(args, rem) } else { (if (cls > 0) { xa_air_l_rcc_push_f64_args(args, p, cls, fpar, fn_sigs, rem) } else { (if al_truthy(&(xa_air_l_rcc_fset_p(hn, args, fn_sigs))) { xa_air_l_rcc_push_set_args(args, p, rem) } else { (if al_truthy(&(xa_sb_has_p(hn0, pm))) { xa_air_l_rcc_push_call_args(args, xa_sb_get_val(hn0, pm), p, rem) } else { xa_air_l_rcc_push_none(args, rem) }) }) }) }) }) }) }) }) }) }), p, rraw, fpar, pm, fn_sigs)
         }
+    }
+}
+
+/// True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
+/// (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+pub fn xa_air_l_rcc_fset_p(hn: Val, args: Val, fn_sigs: Val) -> Val {
+    (
+        ((hn == "f64-vec-set") || (hn == "f32-vec-set")) &&
+        (
+            (!(al_truthy(&(xa_sb_has_p(hn, fn_sigs))))) &&
+            (
+                pairp(args) &&
+                (pairp(tail(args)) && (pairp(tail(tail(args))) && tail(tail(tail(args))).is_none()))
+            )
+        )
+    )
+}
+
+/// Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`.
+pub fn xa_air_l_rcc_push_set_args(args: Val, p: Val, stk: Val) -> Val {
+    let x = nth(2, args);
+    let s1 = cons(cons(head(args), sym("none")), cons(cons(nth(1, args), sym("none")), stk));
+    if (symbolp(x) && (symbol_to_string(x) == p)) {
+        s1
+    } else {
+        cons(cons(x, sym("none")), s1)
     }
 }
 

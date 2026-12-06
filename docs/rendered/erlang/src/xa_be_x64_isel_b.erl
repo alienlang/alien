@@ -4303,14 +4303,17 @@ xa_be_x64_lower_inst_op_lc(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                         true -> Dx;
                         false -> 11
                     end,
+                    Sx = xa_be_x64_v_op_xid(al_car(Args), LocMap, Vmap, Fr),
                     Tx = xa_be_x64_pick_xmm_temp(nil),
                     Tmp0 = xa_be_x64_fr_tmp0(Fr),
-                    S0 = begin
-                        _Th1_3 = St,
-                        _Th2_3 = xa_be_x64_emit(xa_be_x64_xmm_save_ins(Fr, 5, Tmp0, Tx), _Th1_3),
-                        _Th3_3 = xa_be_x64_load_op_xmm(al_car(Args), Tx, LocMap, Vmap, Fr, DataMap, _Th2_3),
-                        _Th4_3 = xa_be_x64_emit([93, RD_1, Tx], _Th3_3),
-                        xa_be_x64_emit(xa_be_x64_xmm_rest_ins(Fr, Tx, 5, Tmp0), _Th4_3)
+                    S0 = case (Sx >= 0) of
+                        true -> xa_be_x64_emit([93, RD_1, Sx], St);
+                        false ->
+                            _Th1_3 = St,
+                            _Th2_3 = xa_be_x64_emit(xa_be_x64_xmm_save_ins(Fr, 5, Tmp0, Tx), _Th1_3),
+                            _Th3_3 = xa_be_x64_load_op_xmm(al_car(Args), Tx, LocMap, Vmap, Fr, DataMap, _Th2_3),
+                            _Th4_3 = xa_be_x64_emit([93, RD_1, Tx], _Th3_3),
+                            xa_be_x64_emit(xa_be_x64_xmm_rest_ins(Fr, Tx, 5, Tmp0), _Th4_3)
                     end,
                     xa_be_x64_store_gpr(D0Xloc, RD_1, S0);
                     false -> case (Opstr =:= "l.cvt.f64.i64") of

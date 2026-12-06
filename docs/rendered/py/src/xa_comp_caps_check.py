@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -772,6 +772,46 @@ def xa_uq_fresh_ro_p(hn, argc):
         else None
     )
 
+# Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
+# gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
+# and the diversity selection its leading i32-vec), else -1.
+def xa_uq_ro_upd_idx(hn, argc):
+    if (al_equal(argc, 8) and al_equal(hn, "f32-vec-dot-batch")):
+        return 7
+    elif (al_equal(argc, 7) and al_equal(hn, "f32-vec-dot-rows")):
+        return 6
+    elif ((al_equal(argc, 4) and al_equal(hn, "f64-beam-reset")) or
+        (al_equal(argc, 7) and al_equal(hn, "f64-beam-merge")) or
+        (al_equal(argc, 2) and al_equal(hn, "f64-beam-pop")) or
+        (al_equal(argc, 3) and al_equal(hn, "f64-beam-sort")) or
+        (al_equal(argc, 10) and al_equal(hn, "f32-vec-rng-select")) or
+        (al_equal(argc, 10) and al_equal(hn, "f32-beam-step"))):
+        return 0
+    else:
+        return -1
+
+# Arguments of a call except the one at index tidx, in order.
+def xa_uq_drop_nth(args, tidx, i, acc):
+    if (args is None):
+        return reverse(acc)
+    elif al_equal(i, tidx):
+        return xa_uq_drop_nth(tail(args), tidx, (i + 1), acc)
+    else:
+        return xa_uq_drop_nth(tail(args), tidx, (i + 1), cons(head(args), acc))
+
+# Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+# (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
+def xa_uq_eval_ro_upd(hn, args, tidx, env, dead, uid, kstk, state):
+    ro = xa_uq_drop_nth(args, tidx, 0, None)
+    targ = nth(tidx, args)
+    bs = xa_uq_collect_ro_borrows(ro, env, None)
+    k3 = (kstk if (bs is None) else cons([sym("chk-borrows"), bs], kstk))
+    k2 = cons(
+        [sym("ro-upd-done"), env, ("i32-vec" if al_equal(hn, "f32-vec-rng-select") else "f64-vec")],
+        k3
+    )
+    return xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state)
+
 # Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 # base type it returns.
 def xa_uq_upd_result_base(hn, vbase):
@@ -1257,8 +1297,11 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                         (al_equal(argc, 3) and
                             al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) or
                         (al_equal(argc, 4) and al_equal(bhn, "crc32c-u8-vec")) or
-                        (al_equal(argc, 5) and al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice")))):
+                        (al_equal(argc, 5) and
+                            al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))):
                         return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
+                    elif (xa_uq_ro_upd_idx(bhn, argc) >= 0):
+                        return xa_uq_eval_ro_upd(bhn, args, xa_uq_ro_upd_idx(bhn, argc), env, dead, uid, kstk, state)
                     else:
                         tidx = xa_uq_upd_target_idx(bhn, argc)
                         if (tidx >= 0):
@@ -1475,6 +1518,12 @@ def xa_uq_cont3(kind, fr, val, dead, uid, rem, state):
     elif al_eq(kind, sym("chk-borrows")):
         _ok = xa_uq_check_borrows(nth(1, fr), dead)
         return xa_uq_cont(val, dead, uid, rem, state)
+    elif al_eq(kind, sym("ro-upd-target")):
+        return xa_uq_eval(nth(1, fr), None, nth(2, fr), dead, uid, rem, state)
+    elif al_eq(kind, sym("ro-upd-done")):
+        c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state))
+        wasu = (pairp(head(c)) and al_eq(head(head(c)), sym("ufresh")))
+        return xa_uq_cont(([sym("ufresh"), nth(2, fr)] if al_truthy(wasu) else sym("shared")), tail(c), uid, rem, state)
     elif al_eq(kind, sym("ret-shared")):
         return xa_uq_cont(sym("shared"), dead, uid, rem, state)
     elif al_eq(kind, sym("ret-err")):

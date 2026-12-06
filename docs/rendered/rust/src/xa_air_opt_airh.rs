@@ -306,7 +306,9 @@ pub fn xa_air_opt_h_note_cond_src(cond_m: Val, opstr: Val, d0: Val, args: Val) -
 
 /// Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
-    if ((rtn == "rt_b_f64") ||
+    if (!xa_air_rt_simd_fact(rtn).is_none()) {
+        xa_air_rt_simd_fact(rtn)
+    } else if ((rtn == "rt_b_f64") ||
         (rtn == "rt_b_f64_add") ||
         (rtn == "rt_b_f64_sub") ||
         (rtn == "rt_b_f64_mul") ||

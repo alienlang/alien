@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3130,7 +3130,22 @@ def xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs):
                     al_equal(hn, "f64-") or
                     (
                         al_equal(hn, "f64*") or
-                        (al_equal(hn, "f64/") or (al_equal(hn, "f64sqrt") or al_equal(hn, "f64")))
+                        (
+                            al_equal(hn, "f64/") or
+                            (
+                                al_equal(hn, "f64sqrt") or
+                                (
+                                    al_equal(hn, "f64") or
+                                    (
+                                        al_equal(hn, "f64-vec-ref") or
+                                        (
+                                            al_equal(hn, "f32-vec-ref") or
+                                            (al_equal(hn, "f64-vec-dot") or (al_equal(hn, "f32-vec-dot") or al_equal(hn, "f32-vec-dot-at")))
+                                        )
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -3244,7 +3259,30 @@ def xa_air_l_rcc_uses_ok_p(stk, p, rraw, fpar, pm, fn_sigs):
             ) if (al_equal(hn0, "let") or
                 al_equal(hn0, "let*") or
                 al_equal(hn0, "bind") or
-                al_equal(hn0, "mv-let")) else (xa_air_l_rcc_push_body(args, tl, rem) if (al_equal(hn0, "progn") or al_equal(hn0, "and") or al_equal(hn0, "or")) else (xa_air_l_rcc_push_none(args, rem) if al_equal(hn0, "lambda") else (xa_air_l_rcc_push_f64_args(args, p, cls, fpar, fn_sigs, rem) if (cls > 0) else (xa_air_l_rcc_push_call_args(args, xa_sb_get_val(hn0, pm), p, rem) if al_truthy(xa_sb_has_p(hn0, pm)) else xa_air_l_rcc_push_none(args, rem)))))))))), p, rraw, fpar, pm, fn_sigs)
+                al_equal(hn0, "mv-let")) else (xa_air_l_rcc_push_body(args, tl, rem) if (al_equal(hn0, "progn") or al_equal(hn0, "and") or al_equal(hn0, "or")) else (xa_air_l_rcc_push_none(args, rem) if al_equal(hn0, "lambda") else (xa_air_l_rcc_push_f64_args(args, p, cls, fpar, fn_sigs, rem) if (cls > 0) else (xa_air_l_rcc_push_set_args(args, p, rem) if al_truthy(xa_air_l_rcc_fset_p(hn, args, fn_sigs)) else (xa_air_l_rcc_push_call_args(args, xa_sb_get_val(hn0, pm), p, rem) if al_truthy(xa_sb_has_p(hn0, pm)) else xa_air_l_rcc_push_none(args, rem))))))))))), p, rraw, fpar, pm, fn_sigs)
+
+# True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
+# (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+def xa_air_l_rcc_fset_p(hn, args, fn_sigs):
+    return (
+        (al_equal(hn, "f64-vec-set") or al_equal(hn, "f32-vec-set")) and
+        (
+            al_bool((not al_truthy(xa_sb_has_p(hn, fn_sigs)))) and
+            (
+                pairp(args) and
+                (pairp(tail(args)) and (pairp(tail(tail(args))) and al_bool((tail(tail(tail(args))) is None))))
+            )
+        )
+    )
+
+# Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`.
+def xa_air_l_rcc_push_set_args(args, p, stk):
+    x = nth(2, args)
+    s1 = cons(cons(head(args), sym("none")), cons(cons(nth(1, args), sym("none")), stk))
+    if (symbolp(x) and al_equal(symbol_to_string(x), p)):
+        return s1
+    else:
+        return cons(cons(x, sym("none")), s1)
 
 # Push every element of a list with context `ctx` (the branches of an `if`).
 def xa_air_l_rcc_push_none_ctx(xs, ctx, stk):

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -597,6 +597,15 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["i32_vec_mask_range", 5],
         vec!["f64_vec_mask_filter", 6],
         vec!["f64_vec_mask_dot", 4],
+        vec!["f32_vec_dot_batch", 8],
+        vec!["f32_vec_dot_rows", 7],
+        vec!["f32_vec_dot_at", 5],
+        vec!["f64_beam_reset", 4],
+        vec!["f64_beam_merge", 7],
+        vec!["f64_beam_pop", 2],
+        vec!["f64_beam_sort", 3],
+        vec!["f32_vec_rng_select", 10],
+        vec!["f32_beam_step", 10],
         vec!["uring_probe", 0],
         vec!["uring_batch_pwrite_sync", 4],
         vec!["uring_batch_pread_u8", 3],
@@ -623,6 +632,27 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["bytes_ascii_downcase", 1]
     ], m3);
     m4
+}
+
+/// Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
+/// and in-place forms), else nil.
+pub fn xa_air_rt_simd_fact(rtn: Val) -> Val {
+    if (rtn == "rt_b_f32_vec_dot_at") {
+        vec!["kind", "f64"]
+    } else if ((rtn == "rt_b_f32_vec_rng_select") || (rtn == "rt_fbip_f32_vec_rng_select")) {
+        vec!["kind", "i32-vec"]
+    } else if ((rtn == "rt_b_f32_vec_dot_batch") ||
+        (rtn == "rt_fbip_f32_vec_dot_batch") ||
+        (rtn == "rt_b_f32_vec_dot_rows") ||
+        (rtn == "rt_fbip_f32_vec_dot_rows") ||
+        al_truthy(&(string_eq_at(rtn, 0, "rt_b_f64_beam_"))) ||
+        al_truthy(&(string_eq_at(rtn, 0, "rt_fbip_f64_beam_"))) ||
+        (rtn == "rt_b_f32_beam_step") ||
+        (rtn == "rt_fbip_f32_beam_step")) {
+        vec!["kind", "f64-vec"]
+    } else {
+        None
+    }
 }
 
 /// Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
