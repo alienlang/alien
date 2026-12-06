@@ -181,28 +181,49 @@ static inline __m512 hstu_exp_fma_avx512(__m512 x) {
     return _mm512_mul_ps(p, _mm512_castsi512_ps(pow2i));
 }
 
+/* SiLU lane classes from the bit patterns of s: NaN, s < 0, s < -87, s > 87, and min(|s|, 87). A quiet NaN
+ * score made MINPS (the old clamp) raise FE_INVALID, and clang lowers _CMP_LT_OQ / _CMP_GT_OQ to the signaling
+ * VCMPLTPS / VCMPGTPS, so an FP-trapping daemon died with SIGFPE where the scalar SiLU returns NaN. Integer
+ * compares give the same masks and clamp on every non-NaN lane (|s| bits order as unsigned integers); NaN
+ * lanes clamp to 87 as before and are overwritten with s by the callers' last blend. */
+typedef struct {
+    __mmask16 nan, neg, lt_m87, gt_87;
+    __m512 ax_c;
+} HstuSiluLanes;
+
+static inline HstuSiluLanes hstu_silu_lanes_avx512(__m512 s) {
+    const __m512i bits = _mm512_castps_si512(s);
+    const __m512i b87 = _mm512_castps_si512(_mm512_set1_ps(87.0f));
+    const __m512i ax = _mm512_and_si512(bits, _mm512_set1_epi32(0x7fffffff));
+    __mmask16 sign = _mm512_cmplt_epi32_mask(bits, _mm512_setzero_si512());
+    __mmask16 big = _mm512_cmpgt_epu32_mask(ax, b87);
+    HstuSiluLanes r;
+    r.nan = _mm512_cmpgt_epu32_mask(ax, _mm512_set1_epi32(0x7f800000));
+    r.neg = (__mmask16)(sign & _mm512_cmpneq_epi32_mask(ax, _mm512_setzero_si512()));
+    r.lt_m87 = (__mmask16)(sign & big);
+    r.gt_87 = (__mmask16)(~sign & big);
+    r.ax_c = _mm512_castsi512_ps(_mm512_min_epu32(ax, b87));
+    return r;
+}
+
 static inline __m512 hstu_silu_scaled_avx512(__m512 s, __m512 norm_scale) {
     const __m512 vzero = _mm512_setzero_ps();
     const __m512 vone  = _mm512_set1_ps(1.0f);
-    const __m512 v87   = _mm512_set1_ps(87.0f);
-    const __m512 vm87  = _mm512_set1_ps(-87.0f);
-    const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
 
-    __mmask16 nan_m = _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
-    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(s), vabs_mask));
-    __m512 ax_c = _mm512_min_ps(ax, v87);
-    __m512 e = hstu_exp_fma_avx512(_mm512_sub_ps(vzero, ax_c));
+    HstuSiluLanes ln = hstu_silu_lanes_avx512(s);
+    __mmask16 nan_m = ln.nan;
+    __m512 e = hstu_exp_fma_avx512(_mm512_sub_ps(vzero, ln.ax_c));
     /* denom = 1 + e is in [1, 2]; rcp14 + 1 NR step gives <= 2.0 ULP max error on the
      * full sigmoid factor 1/(1+e) (measured 1.97 ULP over [-87, 0]) at 6x div throughput. */
     __m512 denom = _mm512_add_ps(vone, e);
     __m512 r0 = _mm512_rcp14_ps(denom);
     __m512 inv = _mm512_fmadd_ps(_mm512_fnmadd_ps(denom, r0, vone), r0, r0);
 
-    __mmask16 neg_m = _mm512_cmp_ps_mask(s, vzero, _CMP_LT_OQ);
+    __mmask16 neg_m = ln.neg;
     __m512 sig = _mm512_mask_blend_ps(neg_m, inv, _mm512_mul_ps(e, inv));
 
-    __mmask16 lt_m87 = _mm512_cmp_ps_mask(s, vm87, _CMP_LT_OQ);
-    __mmask16 gt_87  = _mm512_cmp_ps_mask(s, v87, _CMP_GT_OQ);
+    __mmask16 lt_m87 = ln.lt_m87;
+    __mmask16 gt_87  = ln.gt_87;
     __m512 silu = _mm512_mul_ps(s, sig);
     silu = _mm512_mask_blend_ps(gt_87, silu, s);
     silu = _mm512_mask_blend_ps(lt_m87, silu, vzero);
@@ -213,25 +234,21 @@ static inline __m512 hstu_silu_scaled_avx512(__m512 s, __m512 norm_scale) {
 static inline void hstu_silu_and_grad_avx512(__m512 s, __m512 *out_silu, __m512 *out_dsilu) {
     const __m512 vzero = _mm512_setzero_ps();
     const __m512 vone  = _mm512_set1_ps(1.0f);
-    const __m512 v87   = _mm512_set1_ps(87.0f);
-    const __m512 vm87  = _mm512_set1_ps(-87.0f);
-    const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
 
-    __mmask16 nan_m = _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
-    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(s), vabs_mask));
-    __m512 ax_c = _mm512_min_ps(ax, v87);
-    __m512 e = hstu_exp_fma_avx512(_mm512_sub_ps(vzero, ax_c));
+    HstuSiluLanes ln = hstu_silu_lanes_avx512(s);
+    __mmask16 nan_m = ln.nan;
+    __m512 e = hstu_exp_fma_avx512(_mm512_sub_ps(vzero, ln.ax_c));
     __m512 denom = _mm512_add_ps(vone, e);
     __m512 r0 = _mm512_rcp14_ps(denom);
     __m512 inv = _mm512_fmadd_ps(_mm512_fnmadd_ps(denom, r0, vone), r0, r0);
     __m512 e_inv = _mm512_mul_ps(e, inv);
 
-    __mmask16 neg_m = _mm512_cmp_ps_mask(s, vzero, _CMP_LT_OQ);
+    __mmask16 neg_m = ln.neg;
     __m512 sig = _mm512_mask_blend_ps(neg_m, inv, e_inv);
     __m512 one_m_sig = _mm512_mask_blend_ps(neg_m, e_inv, inv);
 
-    __mmask16 lt_m87 = _mm512_cmp_ps_mask(s, vm87, _CMP_LT_OQ);
-    __mmask16 gt_87  = _mm512_cmp_ps_mask(s, v87, _CMP_GT_OQ);
+    __mmask16 lt_m87 = ln.lt_m87;
+    __mmask16 gt_87  = ln.gt_87;
 
     __m512 silu = _mm512_mul_ps(s, sig);
     silu = _mm512_mask_blend_ps(gt_87, silu, s);
