@@ -20238,21 +20238,9 @@ function xaeModBuildPrivmapLoop(mns, modmap, acc) {
   }
 }
 
-/** Extracts the owning module prefix from a qualified function name, or nil for top-level definitions. */
-/** @param {string} fnm */
-function xaeModPrivOfFn(fnm) {
-  const low = stringDowncase(fnm);
-  const sl = xaeModLastSlash(low, 0n, -1n);
-  if ((sl < 0n)) {
-    return null;
-  } else {
-    return al_sub(low, 0n, sl);
-  }
-}
-
 /**
  * Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
- * A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
+ * Impl helpers and specializations are checked as the names they are as private as (`xae-mod-priv-hit`).
  */
 /** @param {readonly unknown[]} stk @param {XaeStrMap} privmap @returns {boolean} */
 function xaeModChkPrivStk(stk, privmap, ownmod) {
@@ -20262,14 +20250,12 @@ function xaeModChkPrivStk(stk, privmap, ownmod) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const low0 = stringDowncase(al_str(x));
-      const tr = ((privmap.get(low0) === null) ? xaeXatHelperTrait(low0) : null);
-      const low = (((!(tr === null)) && (stringFind(tr, "/", 0n) >= 0n)) ? tr : low0);
-      const pmod = privmap.get(low);
-      if (((!(pmod === null)) && ((ownmod === null) || (!(al_equal(pmod, ownmod)))))) {
+      const hit = xaeModPrivHit(stringDowncase(al_str(x)), privmap);
+      if (((!(hit === null)) && ((ownmod === null) || (!(al_equal(tail(hit), ownmod)))))) {
+        const low = head(hit);
         const sl = xaeModLastSlash(low, 0n, -1n);
         const mem = ((sl < 0n) ? low : al_sub(low, al_wrap((sl + 1n)), al_len(low)));
-        return xaeRaise(("Module error: symbol " + mem + " is not exported by module " + pmod));
+        return xaeRaise(("Module error: symbol " + mem + " is not exported by module " + tail(hit)));
       } else {
         return xaeModChkPrivStk(rem, privmap, ownmod);
       }
@@ -20366,6 +20352,9 @@ function xaeModEnforcePrivsLoop(forms, privmap, hasauth, authcounts, acc) {
         const own = (al_truthy(hassl) ? xaeModPrivOfFn(lowt) : null);
         const _ok = xaeModChkPrivStk([tail(tail(f))], privmap, own);
         return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc));
+      } else if (al_equal(hn, "export")) {
+        const _ok = xaeModChkExportPriv(tail(f), privmap);
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, authcounts, cons(f, acc));
       } else {
         const _ok = xaeModChkPrivStk([f], privmap, null);
         return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, authcounts, cons(f, acc));
@@ -20454,9 +20443,9 @@ function xaeModImpTypesStep(impform, modmap, typs) {
 }
 
 /**
- * Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
- * updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
- * structs referencing imported types parse accurately before collision checks.
+ * Adds the names a top-level struct/data/type/trait declaration defines (type or trait name, constructor, predicate,
+ * accessors, updaters) to the top-level definition set, tracking unqualified imported types in source order so
+ * single-field structs referencing imported types parse accurately before collision checks.
  */
 function xaeModTopDeclDefs(forms, modmap, toptypes, defs) {
   if ((forms === null)) {
@@ -20490,6 +20479,11 @@ function xaeModTopDeclDefs(forms, modmap, toptypes, defs) {
       } else if (al_equal(hn, "type")) {
         const aname = al_at(xaeParseTypeAliasHdr(head(tail(f))), 0n);
         return xaeModTopDeclDefs(tail(forms), modmap, toptypes, mapPut(defs, aname, true));
+      } else if ((al_equal(hn, "trait") &&
+        pairp(head(tail(f))) &&
+        symbolp(head(head(tail(f)))) &&
+        (!(head(head(tail(f))) === null)))) {
+        return xaeModTopDeclDefs(tail(forms), modmap, toptypes, mapPut(defs, stringDowncase(al_str(head(head(tail(f))))), true));
       } else {
         return xaeModTopDeclDefs(tail(forms), modmap, toptypes, defs);
       }
@@ -20499,7 +20493,10 @@ function xaeModTopDeclDefs(forms, modmap, toptypes, defs) {
   }
 }
 
-/** Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`. */
+/**
+ * Runs module collection, rewriting, and privacy/auth map construction, returning
+ * `#(rewritten-forms privmap top-unqual authcounts modmap)`.
+ */
 function xaeExpandModulesWithPrivsU(forms) {
   const outerTypes = xaeModPrescanTypes(forms, new Map());
   const modExptyps = xaeModPrescanModExptyps(forms, new Map());
@@ -20523,7 +20520,7 @@ function xaeExpandModulesWithPrivsU(forms) {
   ];
   const rwp = xaeModRwTopListU(outerTypes, forms, env0, null, null);
   const authcounts = ((al_len(modmap) === 0n) ? new Map() : xaeModBuildAuthcounts(head(rwp), new Map()));
-  return [head(rwp), privmap, tail(rwp), authcounts];
+  return [head(rwp), privmap, tail(rwp), authcounts, modmap];
 }
 
 /** Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions. */
@@ -23557,7 +23554,12 @@ function xaeMacRunWavesAcc(forms, startId, passNum, seenMacs, unqual, privmap, h
           true;
         }
         if ((al_len(unqual) > 0n)) {
-          return xaeTraitChkUnqualImports(forms, unqual);
+          xaeTraitChkUnqualImports(forms, unqual);
+        } else {
+          true;
+        }
+        if ((al_len(unqual) > 0n)) {
+          return xaeTraitChkUnqualNames(forms, unqual);
         } else {
           return true;
         }
@@ -23584,46 +23586,20 @@ function xaeMacRunWavesAcc(forms, startId, passNum, seenMacs, unqual, privmap, h
   }
 }
 
-/** Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols. */
-function xaeModChkAllPrivsPre(forms, privmap) {
-  if (((al_len(privmap) === 0n) || (forms === null))) {
+/**
+ * Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through
+ * `xae-mod-priv-hit`) with the compiler's `xa-mod-chk-export-priv` diagnostic.
+ */
+/** @param {XaeStrMap} privmap @returns {boolean} */
+function xaeModChkExportPriv(syms, privmap) {
+  if ((!pairp(syms))) {
     return true;
+  } else if ((symbolp(head(syms)) &&
+    (!(head(syms) === null)) &&
+    (!(xaeModPrivHit(stringDowncase(al_str(head(syms))), privmap) === null)))) {
+    return xaeRaise(("Module error: cannot export private module symbol " + al_str(head(syms))));
   } else {
-    const f = head(forms);
-    if ((pairp(f) && symbolp(head(f)))) {
-      const hn = stringDowncase(al_str(head(f)));
-      if ((al_equal(hn, "__xa_mod_top") &&
-        pairp(tail(f)) &&
-        pairp(tail(tail(f))) &&
-        (tail(tail(tail(f))) === null))) {
-        xaeModChkPrivStk([nth(2n, f)], privmap, head(tail(f)));
-        return xaeModChkAllPrivsPre(tail(forms), privmap);
-      } else if (((al_equal(hn, "def") ||
-          al_equal(hn, "defun") ||
-          al_equal(hn, "def-") ||
-          al_equal(hn, "defun-local") ||
-          al_equal(hn, "defmacro")) &&
-        pairp(tail(f)) &&
-        (!(xaeDefHdrName(head(tail(f))) === null)))) {
-        const chk = (pairp(head(tail(f))) ? cons(tail(head(tail(f))), tail(tail(f))) : tail(tail(f)));
-        xaeModChkPrivStk([chk], privmap, xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f))))));
-        return xaeModChkAllPrivsPre(tail(forms), privmap);
-      } else if (((al_equal(hn, "struct") ||
-          al_equal(hn, "defstruct") ||
-          al_equal(hn, "data") ||
-          al_equal(hn, "type")) &&
-        pairp(tail(f)) &&
-        (!(xaeDefHdrName(head(tail(f))) === null)))) {
-        xaeModChkPrivStk([tail(tail(f))], privmap, xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f))))));
-        return xaeModChkAllPrivsPre(tail(forms), privmap);
-      } else {
-        xaeModChkPrivStk([f], privmap, null);
-        return xaeModChkAllPrivsPre(tail(forms), privmap);
-      }
-    } else {
-      xaeModChkPrivStk([f], privmap, null);
-      return xaeModChkAllPrivsPre(tail(forms), privmap);
-    }
+    return xaeModChkExportPriv(tail(syms), privmap);
   }
 }
 
@@ -26205,6 +26181,26 @@ function xaeTraitChkUnqualImports(forms, unqual) {
   }
 }
 
+/** Every lowercase symbol of a work list of forms (vectors included), as a set (the compiler's `xa-mpm-sym-set-loop`). */
+/** @param {readonly unknown[]} stk @param {XaeStrSet} acc @returns {XaeStrSet} */
+function xaeSymSetLoop(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      return xaeSymSetLoop(rem, ((x === null) ? acc : mapPut(acc, stringDowncase(al_str(x)), true)));
+    } else if (pairp(x)) {
+      return xaeSymSetLoop(cons(head(x), cons(tail(x), rem)), acc);
+    } else if (vecp(x)) {
+      return xaeSymSetLoop(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), acc);
+    } else {
+      return xaeSymSetLoop(rem, acc);
+    }
+  }
+}
+
 /**
  * Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
  * compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
@@ -26217,17 +26213,27 @@ function xaeEvalProgram(forms0, genv) {
   const hasmac = xaeHasDefmacroP(forms);
   const _pv0 = (al_truthy(hasmac) ? xaePviForms(forms) : xaePrevalidate(forms));
   const hasm = xaeModHasFormsP(forms);
-  const mres = (al_truthy(hasm) ? xaeExpandModulesWithPrivsU(forms) : [forms, new Map(), new Map(), new Map()]);
+  const mres = (
+    al_truthy(hasm)
+      ? xaeExpandModulesWithPrivsU(forms)
+      : [forms, new Map(), new Map(), new Map(), new Map()]
+  );
   const expanded0 = al_at(mres, 0n);
   const privmap = al_at(mres, 1n);
   const unqual = al_at(mres, 2n);
   const authcounts = al_at(mres, 3n);
-  const _pchk0 = (al_truthy(hasm) ? xaeModChkAllPrivsPre(expanded0, privmap) : true);
+  const _pchk0 = ((al_truthy(hasm) || (al_len(privmap) > 0n)) ? xaeModChkAllPrivsPre(expanded0, privmap) : true);
   const _tic = (
     ((al_len(unqual) > 0n) && al_truthy(xaeHasTraitP(expanded0)))
       ? xaeTraitChkUnqualImports(expanded0, unqual)
       : true
   );
+  const scope = (
+    (al_truthy(hasm) && (al_len(al_at(mres, 4n)) > 0n))
+      ? xaeModScopeBindsAll(forms, al_at(mres, 4n), new Map())
+      : new Map()
+  );
+  const _msc = (al_truthy(xaeHasTraitP(forms)) ? xaeModChkScopeBinds(forms, scope) : true);
   const _tmac = (
     (al_truthy(hasmac) && al_truthy(xaeHasTraitP(expanded0)))
       ? xaeTraitChkMacros(expanded0, xaeTraitMacroNames(expanded0, new Map()))
@@ -26241,8 +26247,9 @@ function xaeEvalProgram(forms0, genv) {
     })()
     : [expanded0, authcounts]
 );
+  const _mscw = ((al_len(scope) > 0n) ? xaeModChkScopeBinds(expanded1, scope) : true);
   const expanded = (
-    al_truthy(hasm)
+    (al_truthy(hasm) || (al_len(privmap) > 0n))
       ? xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, null), privmap, true, authcounts2, null)
       : expanded1
   );

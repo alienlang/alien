@@ -40563,8 +40563,12 @@ export function xaBeA64CompileJitFromCmod(cmod0: unknown, symalist: unknown, jit
  */
 /** @caps (!jit !io !try) */
 export function xaBeA64CompileJit(forms: unknown, symalist: unknown, jitvbase: unknown): unknown {
-  const uforms = xaExpandUserMacros(forms);
-  const mforms = xaPrepFormsWith(uforms, al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms)));
+  const upm = xaExpandUserMacrosPm(forms, null, null);
+  const uforms = head(upm);
+  const mforms = xaModLocalizeGenPrivs(
+    xaPrepFormsWith(uforms, al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms))),
+    tail(upm)
+  );
   const noTc = xaCliNoTypecheckP();
   const strictTc = xaCliStrictTypesP();
   const mod0a = xaCmodNew();

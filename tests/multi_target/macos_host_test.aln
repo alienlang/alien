@@ -154,6 +154,16 @@
 (def mh-tool-entry-names () -> (list str) (!fs-ro !exec)
   (mh-compiler-defs (mh-scan-tools (mh-tool-files) nil) (read-file "src/xa_compiler_all.aln") nil))
 
+;; Path of the evaluator's single compilation unit: `make` concatenates its shards into `build/xa_eval_all.aln`, so
+;; this falls back to building that file in `dir` when the build tree does not have it.
+(def mh-eval-unit ((dir str)) -> str (!io !fs !fs-ro)
+  (let ((built "build/xa_eval_all.aln"))
+    (if (sh/file-p built)
+      built
+      (let ((out (cat dir "/xa_eval_all.aln")))
+        (write-file out (cat (read-file "tools/eval/xa_eval_scope.aln") (cat "\n" (read-file "tools/xa_eval_ext.aln"))))
+        out))))
+
 ;; Names in `names` missing from the dispatcher source (each must appear as a quoted table entry).
 (def mh-missing ((names (list str)) (disp str) (acc (list str))) -> (list str)
   (cond
@@ -209,8 +219,9 @@
                 (null miss)))
          (eobj (cat tmp "/eval_host.o"))
          (eobj2 (cat tmp "/eval_nohost.o"))
+         (eval-src (mh-eval-unit tmp))
          (base (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin"
-                     "--file" "tools/xa_eval_ext.aln"))
+                     "--file" eval-src))
          (r-eh (mh-run (append base (list "--eval-host" "--out-obj" eobj))))
          (r-en (mh-run (append base (list "--out-obj" eobj2))))
          (st2 (mh-check st1 "xa-compile-air-obj-cli --eval-host builds tools/xa_eval_ext.aln (actor stash ops) as Mach-O"
