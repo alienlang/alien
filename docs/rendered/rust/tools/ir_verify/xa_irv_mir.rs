@@ -691,7 +691,7 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
 }
 
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
-/// FSGSBASE 177..178, paddb 179);
+/// FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
 /// `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
 pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet) -> Val {
     if (!pairp(ins)) {
@@ -699,8 +699,14 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbl
     } else {
         let op = head(ins);
         let alen = xav_list_len(ins);
-        if ((!numberp(op)) || (op < 0) || (op > 181) || (op == 146) || (op == 147) || (op == 149)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..181: ", op.to_string())
+        if ((!numberp(op)) ||
+            (op < 0) ||
+            (op > 183) ||
+            (op == 146) ||
+            (op == 147) ||
+            (op == 149) ||
+            (op == 182)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..183: ", op.to_string())
         } else if ((op == 177) || (op == 178)) {
             if (!((alen == 2) && al_truthy(&(xav_reg_ok_p(nth(1, ins)))))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid FSGSBASE reg operand in op ", op.to_string())
@@ -885,6 +891,16 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbl
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid xor-rr32 operands")
+            }
+        } else if (op == 183) {
+            if ((alen == 3) &&
+                al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
+                numberp(nth(2, ins)) &&
+                (nth(2, ins) >= 0) &&
+                (nth(2, ins) <= 63)) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": rotate immediate out of 0..63 in op 183")
             }
         } else {
             xav_amir_check_inst_labels(ins, fn_name, idx, local_lbls, fn_entries, code_lbls, op, alen)

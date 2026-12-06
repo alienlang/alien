@@ -1,0 +1,73 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; f64-vec-dot and f64-vec-sum results that feed unboxed f64 arithmetic come from the raw-f64 runtime entries with no
+;; box, while boxed uses (a list element, a generic call) still get one: sums and dot products over short, odd and
+;; 4-chunk (>= 16384 lanes) vectors, NaN and infinity propagation, an f64-vec put consumer, a cross-block use, and
+;; every error in the checked order (first operand, second operand, then the length check).
+
+;; Hide a value from the type checker and the optimizer so the runtime routine checks it.
+(def- dyn (x) x)
+
+;; n lanes of an f64-vec, lane i = (i mod 7) * 0.5 - 1.0.
+(def- ramp ((n i64)) -> f64-vec
+  (f64-vec-from-list (ramp-list (fx- n 1) nil)))
+
+;; The list (lane 0 .. lane i) for `ramp`.
+(def- ramp-list ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (ramp-list (fx- i 1) (cons (f64- (f64* (f64 (fxmod i 7)) 0.5) 1.0) acc))))
+
+;; Sum of k dot products plus half the sum, accumulated unboxed.
+(def- acc-loop ((a f64-vec) (b f64-vec) (k i64) (acc f64)) -> f64
+  (if (fx= k 0)
+      acc
+      (acc-loop a b (fx- k 1) (f64+ acc (f64- (f64-vec-dot a b) (f64* 0.5 (f64-vec-sum a)))))))
+
+;; Norm and a comparison straight from the reductions.
+(def- norm ((v f64-vec)) -> f64 (f64sqrt (f64-vec-dot v v)))
+(def- neg-sum-p ((v f64-vec)) -> bool (f64< (f64-vec-sum v) 0.0))
+
+;; A dot product stored into a unique f64-vec lane, and one used in a later block.
+(def- store-dot ((d !f64-vec) (a f64-vec) (b f64-vec)) -> !f64-vec (put d 0 (f64-vec-dot a b)))
+(def- later ((a f64-vec) (b f64-vec) (c bool)) -> f64
+  (let ((s (f64-vec-dot a b)))
+    (if c (f64* s 2.0) (f64- s 1.0))))
+
+;; False only for NaN.
+(def- self-eq-p ((x f64)) -> bool (f64= x x))
+
+;; Boxed uses: the raw results as list elements and through an untyped call.
+(def- boxed ((a f64-vec)) -> list (list (f64-vec-sum a) (dyn (f64-vec-dot a a))))
+
+;; The error message of one call, or ok.
+(def- err-of (thunk) !try
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'ok) 'ok (at r 1))))
+
+(def main () !try
+  (let* ((a (ramp 9))
+         (b (ramp 9))
+         (big (ramp 40000))
+         (big2 (ramp 40000))
+         (z (f64-vec-from-list (list 1.0 2.0 3.0)))
+         (nanv (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0) 2.0)))
+         (infv (f64-vec-from-list (list 1.0 (f64/ 1.0 0.0) 2.0)))
+         (d (store-dot (f64-vec-make 2 7.5) a b)))
+    (list
+      (acc-loop a b 1000 0.0)
+      (acc-loop big big2 3 0.0)
+      (f64-vec-dot (f64-vec-from-list nil) (f64-vec-from-list nil))
+      (f64-vec-sum (f64-vec-from-list nil))
+      (norm z)
+      (neg-sum-p a)
+      (neg-sum-p z)
+      (self-eq-p (f64-vec-sum nanv))
+      (f64< 1.0e308 (f64-vec-dot infv z))
+      (f64-vec-ref d 0)
+      (f64-vec-ref d 1)
+      (later a b t)
+      (later a b nil)
+      (boxed z)
+      (err-of (lambda () (f64-vec-dot (dyn (list 1)) z)))
+      (err-of (lambda () (f64-vec-dot z (dyn 5))))
+      (err-of (lambda () (f64-vec-dot z (dyn (ramp 4)))))
+      (err-of (lambda () (f64-vec-sum (dyn "x"))))
+      (err-of (lambda () (f64+ 1.0 (f64-vec-dot (dyn (i64-vec-make 3 1)) z)))))))
