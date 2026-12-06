@@ -2477,6 +2477,7 @@
                (xa-be-x64-emit-fma d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st)))
             ((equal opstr "l.fcmp")
              (xa-be-x64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
+            ((or (equal opstr "l.fmin") (equal opstr "l.fmax")) (xa-be-x64-emit-fminmax opstr d0-xloc args loc-map vmap fr data-map st))
             ((equal opstr "l.fence")
              (xa-be-x64-emit-fence ins args fr st))
             (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))

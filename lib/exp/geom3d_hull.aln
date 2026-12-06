@@ -1,0 +1,202 @@
+;;; Exact-sign 3D orientation and incremental convex hulls.
+(module exp.geom3d_hull
+  (import result :as r)
+  (import exp.geom3d_core :as g)
+  (import exp.geom3d_gjk :as gjk)
+  (import exp.geom3d_orient :as orient)
+  (import exp.mesh_core :as mc)
+  (export orient3d geom3d-convex-hull geom3d-verify-hull geom3d-gjk-distance
+          Point3 make-point3 Hull hull-mesh hull-volume hull-area hull-euler
+          GjkDistance gjkdistance-distance gjkdistance-intersects)
+
+  (type Point3 g/Point3)
+  (type GjkDistance gjk/GjkDistance)
+  ;; Convenience constructor for predicate arguments.
+  (def make-point3 ((x f64) (y f64) (z f64)) -> Point3 (g/make-point3 x y z))
+  ;; Euclidean distance between the convex hulls of two packed point sets.
+  (def geom3d-gjk-distance ((a f64-vec) (b f64-vec) (lim g/Geom3dLimits)) -> (r/Result GjkDistance str)
+    (gjk/geom3d-gjk-distance a b lim))
+  ;; Closest separation, rounded to binary64.
+  (def gjkdistance-distance ((d GjkDistance)) -> f64 (gjk/gjkdistance-distance d))
+  ;; True when the closest simplex contains the origin.
+  (def gjkdistance-intersects ((d GjkDistance)) -> bool (gjk/gjkdistance-intersects d))
+
+  ;; Result includes a compact indexed mesh and its signed tetrahedral integrals.
+  (struct Hull (mesh mc/Mesh) (volume f64) (area f64) (euler int))
+  ;; Input index plus its original (unrounded) coordinates.
+  (struct Site (id i64) (p Point3))
+  ;; Outward triangle retained by the incremental frontier.
+  (struct Face (a Site) (b Site) (c Site) (nx f64) (ny f64) (nz f64) (error f64))
+
+  ;; Input coordinates within the working range make every intermediate product finite.
+  ;; The absolute floor covers subnormal errors; the permanent covers relative rounding.
+  (def- create-face ((a Site) (b Site) (c Site) (span f64)) -> Face
+    (let* ((u (g/point- (site-p b) (site-p a))) (v (g/point- (site-p c) (site-p a)))
+           (x (g/point3-x u)) (y (g/point3-y u)) (z (g/point3-z u))
+           (q (g/point3-x v)) (r0 (g/point3-y v)) (s0 (g/point3-z v))
+           (xs (f64* y s0)) (xt (f64* z r0)) (ys (f64* z q)) (yt (f64* x s0)) (zs (f64* x r0)) (zt (f64* y q))
+           (perm (f64+ (f64+ (g/absf xs) (g/absf xt))
+                   (f64+ (f64+ (g/absf ys) (g/absf yt)) (f64+ (g/absf zs) (g/absf zt)))))
+           (bound (f64+ 1.0e-250 (f64* (f64* 1.0e-14 perm) span))))
+      (make-face a b c (f64- xs xt) (f64- ys yt) (f64- zs zt) bound)))
+  ;; Reuse a face's floating filter; uncertain signs go back to the exact input coordinates.
+  (def- outside? ((f Face) (p Point3)) -> bool
+    (let* ((a (site-p (face-a f))) (x (f64- (g/point3-x p) (g/point3-x a)))
+           (y (f64- (g/point3-y p) (g/point3-y a))) (z (f64- (g/point3-z p) (g/point3-z a)))
+           (det (f64+ (f64+ (f64* (face-nx f) x) (f64* (face-ny f) y)) (f64* (face-nz f) z)))
+           (e (face-error f)))
+      (or (f64> det e) (and (not (f64< det (f64- 0.0 e)))
+                            (fx> (orient/sign3 a (site-p (face-b f)) (site-p (face-c f)) p) 0)))))
+  ;; Twice the largest coordinate excursion from a fixed site bounds every face displacement.
+  (def- span ((p f64-vec) (o Point3) (i i64) (n i64) (m f64)) -> f64
+    (if (fx= i n) (f64* m 2.0)
+      (let ((q (g/point-at p i)))
+        (if (not (g/coord? q)) -1.0
+          (let ((d (g/point- q o)))
+            (span p o (fx+ i 1) n (g/maxf m (g/maxf (g/absf (g/point3-x d))
+              (g/maxf (g/absf (g/point3-y d)) (g/absf (g/point3-z d)))))))))))
+
+  ;; Exact sign on finite binary64 coordinates.
+  (def orient3d ((a Point3) (b Point3) (c Point3) (d Point3)) -> (r/Result int str)
+    (orient/orient3d a b c d))
+
+  ;; Locate an original point distinct from the first seed vertex.
+  (def- find-b ((p f64-vec) (a Point3) (i i64) (n i64)) -> i64
+    (cond ((fx= i n) -1) ((g/same-point? a (g/point-at p i)) (find-b p a (fx+ i 1) n)) (t i)))
+  ;; Locate a third affinely independent seed using exact collinearity.
+  (def- find-c ((p f64-vec) (a Point3) (b Point3) (i i64) (n i64)) -> i64
+    (cond ((fx= i n) -1) ((orient/collinear? a b (g/point-at p i)) (find-c p a b (fx+ i 1) n)) (t i)))
+  ;; A fourth noncoplanar point forms the initial tetrahedron.
+  (def- find-d ((p f64-vec) (a Point3) (b Point3) (c Point3) (i i64) (n i64)) -> i64
+    (cond ((fx= i n) -1) ((fx= (orient/sign3 a b c (g/point-at p i)) 0) (find-d p a b c (fx+ i 1) n)) (t i)))
+  ;; Orient a seed face using the opposite tetrahedron vertex.
+  (def- seed-face ((a Site) (b Site) (c Site) (d Site) (span0 f64)) -> Face
+    (if (fx> (orient/sign3 (site-p a) (site-p b) (site-p c) (site-p d)) 0) (create-face b a c span0) (create-face a b c span0)))
+  ;; Collect only visible faces; interior points allocate no frontier lists.
+  (def- visible ((faces (list Face)) (p Point3) (out (list Face))) -> (list Face)
+    (if (null faces) out
+      (let ((f (car faces)))
+        (visible (cdr faces) p (if (outside? f p)
+                                 (cons f out) out)))))
+  ;; Index every directed edge of the visible cap.
+  (def- cap-index ((fs (list Face)) (idx (map i64 bool))) -> (map i64 bool)
+    (if (null fs) idx
+      (let* ((f (car fs)) (a (site-id (face-a f))) (b (site-id (face-b f))) (c (site-id (face-c f))))
+        (cap-index (cdr fs) (put (put (put idx (g/edge-key a b) t) (g/edge-key b c) t) (g/edge-key c a) t)))))
+  ;; Retain faces that are not in the visible cap.
+  (def- keep-faces ((fs (list Face)) (idx (map i64 bool)) (out (list Face)) (n i64)) -> (values (list Face) i64)
+    (if (null fs) (values out n)
+      (let* ((f (car fs)) (removed (has idx (g/edge-key (site-id (face-a f)) (site-id (face-b f))))))
+        (keep-faces (cdr fs) idx (if removed out (cons f out)) (if removed n (fx+ n 1))))))
+  ;; A visible edge without a visible twin is one side of the horizon.
+  (def- horizon? ((idx (map i64 bool)) (a Site) (b Site)) -> bool
+    (not (has idx (g/edge-key (site-id b) (site-id a)))))
+  ;; Count new faces before allocating them, so even transitional hulls obey the cap.
+  (def- horizon-count ((fs (list Face)) (idx (map i64 bool)) (n i64)) -> i64
+    (if (null fs) n
+      (let* ((f (car fs)) (a (face-a f)) (b (face-b f)) (c (face-c f)))
+        (horizon-count (cdr fs) idx (fx+ n (fx+ (if (horizon? idx a b) 1 0)
+                                             (fx+ (if (horizon? idx b c) 1 0) (if (horizon? idx c a) 1 0))))))))
+  ;; Stitch horizon edges to the new point, preserving directed twin winding.
+  (def- stitch ((fs (list Face)) (idx (map i64 bool)) (p Site) (out (list Face)) (span0 f64)) -> (list Face)
+    (if (null fs) out
+      (let* ((f (car fs)) (a (face-a f)) (b (face-b f)) (c (face-c f))
+             (s1 (if (horizon? idx a b) (cons (create-face a b p span0) out) out))
+             (s2 (if (horizon? idx b c) (cons (create-face b c p span0) s1) s1)))
+        (stitch (cdr fs) idx p (if (horizon? idx c a) (cons (create-face c a p span0) s2) s2) span0))))
+  ;; A bounded frontier walk either encloses every point or returns a budget error.
+  (def- extend-hull ((p f64-vec) (i i64) (n i64) (fs (list Face)) (nf i64) (cap i64) (work i64) (seed i32-vec) (span0 f64)) -> (r/Result Hull str)
+    (cond
+      ((fx= i n) (finish-hull fs nf))
+      ((or (fx= i 0) (fx= i (i32-vec-ref seed 0)) (fx= i (i32-vec-ref seed 1)) (fx= i (i32-vec-ref seed 2)))
+       (extend-hull p (fx+ i 1) n fs nf cap work seed span0))
+      ((fx< work nf) (r/Err "geom3d: hull work limit"))
+      (t
+       (let* ((q (g/point-at p i)) (vis (visible fs q nil)) (left (fx- work nf)))
+         (if (null vis) (extend-hull p (fx+ i 1) n fs nf cap left seed span0)
+           (let ((idx (cap-index vis (map))))
+             (bind (keep nk) (keep-faces fs idx nil 0)
+               (let ((total (horizon-count vis idx nk)))
+                 (if (fx> total cap) (r/Err "geom3d: hull triangle limit")
+                   (extend-hull p (fx+ i 1) n (stitch vis idx (make-site i q) keep span0) total cap left seed span0))))))))))
+
+  ;; Assign compact indices in first-appearance order, using source IDs only as lookup keys.
+  (def- compact-site ((s Site) (idx (map i64 i64)) (ps (list Point3)) (n i64)) -> (values i64 (map i64 i64) (list Point3) i64)
+    (let ((j (map-get-or idx (site-id s) -1)))
+      (if (fx>= j 0) (values j idx ps n)
+        (values n (put idx (site-id s) n) (cons (site-p s) ps) (fx+ n 1)))))
+  ;; Pack the compact vertex list backwards without depending on map iteration order.
+  (def- pack-sites ((ps (list Point3)) (i i64) (p !f64-vec)) -> !f64-vec
+    (if (null ps) p (pack-sites (cdr ps) (fx- i 1) (g/put-point p i (car ps)))))
+  ;; Compact the hull and integrate its outward-oriented boundary.
+  (def- pack-faces ((fs (list Face)) (j i64) (f !i32-vec) (idx (map i64 i64)) (ps (list Point3)) (n i64)) -> (r/Result Hull str)
+    (if (null fs)
+      (let* ((p (pack-sites ps (fx- n 1) (f64-vec-make (fx* n 3) 0.0)))
+             (obj (g/xyz-mesh p f)) (nf (fx/ j 3)) (euler (fx- (fx+ n nf) (fx/ j 2)))
+             (volume (orient/signed-volume p (mc/mesh-tris obj))) (area (orient/surface-area p (mc/mesh-tris obj))))
+        (if (and (fx= euler 2) (f64> area 0.0) (f64> volume 0.0) (g/finite? volume) (g/finite? area))
+          (r/Ok (make-hull obj volume area euler)) (r/Err "geom3d: unrepresentable hull integrals")))
+      (let ((h (car fs)))
+        (bind (a ia pa na) (compact-site (face-a h) idx ps n)
+          (bind (b ib pb nb) (compact-site (face-b h) ia pa na)
+            (bind (c ic pc nc) (compact-site (face-c h) ib pb nb)
+              (pack-faces (cdr fs) (fx+ j 3) (g/put-tri f j a b c) ic pc nc)))))))
+  ;; Reserve only the final face count, not the permitted maximum.
+  (def- finish-hull ((fs (list Face)) (nf i64)) -> (r/Result Hull str)
+    (pack-faces fs 0 (i32-vec-make (fx* nf 3) 0) (map) nil 0))
+  ;; Build the seed from the first affinely independent four sites in input order.
+  (def- start-hull ((p f64-vec) (lim g/Geom3dLimits) (n i64) (span0 f64)) -> (r/Result Hull str)
+    (let* ((a (g/point-at p 0)) (ib (find-b p a 1 n)))
+      (if (fx< ib 0) (r/Err "geom3d: coincident points")
+        (let* ((b (g/point-at p ib)) (ic (find-c p a b (fx+ ib 1) n)))
+          (if (fx< ic 0) (r/Err "geom3d: collinear points")
+            (let* ((c (g/point-at p ic)) (id (find-d p a b c (fx+ ic 1) n)))
+              (if (fx< id 0) (r/Err "geom3d: coplanar points")
+                (let ((sa (make-site 0 a)) (sb (make-site ib b)) (sc (make-site ic c)) (sd (make-site id (g/point-at p id))))
+                  (extend-hull p 0 n (list (seed-face sa sb sc sd span0) (seed-face sa sd sb sc span0)
+                                          (seed-face sa sc sd sb span0) (seed-face sb sd sc sa span0))
+                               4 (g/tcap lim) (g/workcap lim) (i32-vec-from-list (list ib ic id)) span0)))))))))
+  ;; Hull topology uses exact collinearity rather than a rounded triangle normal.
+  (def- exact-face? ((a Point3) (b Point3) (c Point3)) -> bool (not (orient/collinear? a b c)))
+  ;; Independently check the output indices, face areas and vertex links before returning a hull.
+  (def- checked-hull ((p f64-vec) (l g/Geom3dLimits) (n i64) (span0 f64)) -> (r/Result Hull str)
+    (match (start-hull p l n span0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok h) (match (g/topology-with (hull-mesh h) l exact-face?)
+                  ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok h))))))
+  ;; Enclose a packed XYZ point cloud in a watertight triangular convex hull.
+  (def geom3d-convex-hull ((p f64-vec) (lim g/Geom3dLimits)) -> (r/Result Hull str)
+    (cond ((not (g/points-fit? p lim)) (r/Err "geom3d: invalid cloud or limits"))
+          ((fx< (len p) 12) (r/Err "geom3d: need at least four points"))
+          ((or (fx< (g/tcap lim) 4) (fx< (g/workcap lim) (fx/ (len p) 3))) (r/Err "geom3d: hull budget too small"))
+          (t (let* ((n (fx/ (len p) 3)) (span0 (span p (g/point-at p 0) 0 n 0.0)))
+               (if (f64< span0 0.0) (r/Err "geom3d: cloud exceeds the working coordinate range")
+                 (checked-hull p lim n span0))))))
+
+  ;; Verify a face against every input point without using the construction frontier.
+  (def- plane? ((p f64-vec) (a Point3) (b Point3) (c Point3) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (fx<= (orient/sign3 a b c (g/point-at p i)) 0) (plane? p a b c (fx+ i 1) n))))
+  ;; Every distinct outward plane must support the entire input cloud.
+  (def- planes? ((p f64-vec) (q f64-vec) (f i32-vec) (j i64) (n i64)) -> bool
+    (or (fx= j (len f))
+        (and (plane? p (g/point-at q (i32-vec-ref f j)) (g/point-at q (i32-vec-ref f (fx+ j 1)))
+                     (g/point-at q (i32-vec-ref f (fx+ j 2))) 0 n)
+             (planes? p q f (fx+ j 3) n))))
+  ;; Check hull vertices for exact input membership to exclude forged enclosing shells.
+  (def- member? ((p f64-vec) (q Point3) (i i64) (n i64)) -> bool
+    (and (fx< i n) (or (g/same-point? q (g/point-at p i)) (member? p q (fx+ i 1) n))))
+  ;; Check every compact vertex against the original point set.
+  (def- members? ((p f64-vec) (q f64-vec) (i i64) (n i64) (nv i64)) -> bool
+    (or (fx= i nv) (and (member? p (g/point-at q i) 0 n) (members? p q (fx+ i 1) n nv))))
+  ;; Certify a closed oriented convex hull independently of its constructor and cached metrics.
+  (def geom3d-verify-hull ((p f64-vec) (h mc/Mesh) (lim g/Geom3dLimits)) -> (r/Result bool str)
+    (let* ((q (mc/mesh-positions h)) (f (mc/mesh-tris h)) (n (fx/ (len p) 3)) (nv (fx/ (len q) 3))
+           (nf (fx/ (len f) 3)))
+      (cond
+        ((or (not (g/points-fit? p lim)) (fx< n 4)) (r/Err "geom3d: invalid certificate cloud or limits"))
+        ((fx> (fx* n (fx+ nf nv)) (g/workcap lim)) (r/Err "geom3d: certificate work limit"))
+        (t (match (g/topology-with h lim exact-face?)
+             ((r/Err e) (r/Err e))
+             ((r/Ok _) (r/Ok (and (fx= (fx- (fx+ nv nf) (fx/ (len f) 2)) 2) (f64> (orient/signed-volume q f) 0.0)
+                                   (members? p q 0 n nv) (planes? p q f 0 n)))))))))
+)

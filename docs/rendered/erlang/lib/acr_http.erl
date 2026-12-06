@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 103 fns, 7 structs | 77 effectful]
+% [Alien pure view (erlang) | 111 fns, 7 structs | 80 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
--export_type([httpresponsevalue/0, exactroutes/0, wirecache/0, httppoolidle/0, httppoolpending/0]).
+-export_type([httprespheaders/0, httpresp/0, httpstreamhandle/0, httpstreamdone/0, httphandlerout/0, httpserverhandle/0, httpstartopts/0, exactroutes/0, wirecache/0, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -42,8 +42,38 @@
 %% The manager transfers idle sockets; callers perform all connect/write/read operations.
 %% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid(), integer()} | {httppoolrelease, pid(), integer()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
 
-%% A client response has textual fields, a numeric status, and normalized response headers.
--type httpresponsevalue() :: string() | integer() | #{string() => string() | list(string())}.
+%% Re-export parsed client response record from acr_http_client.
+%% -type httpclientresp() :: acr_http_client:httpclientresp().
+
+%% Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+-type httprespheaders() :: #{string() => string() | list(string()) | nil}.
+
+%% HTTP/1.1 request record passed to server handlers (HTTPS adds optional :tls-conn and gate bindings).
+%% -type httpreq() :: #{':body' := string(), ':fd' := integer(), ':headers' := httpheaders(), ':keep-alive' := boolean(), ':method' := string(), ':path' := string(), ':query' := string(), ':tls-conn' => acr_tls:tlsconnection(), ':tls-epoch' => integer(), ':tls-gate' => pid(), ':tls-owner' => pid(), ':version' := string(), ':write-timeout-ms' := integer()}.
+
+%% Minimal request record accepted by acr-http-stream-start (satisfied by HttpReq, extended maps, and bare map).
+%% -type httpstreamreq() :: #{':fd' := integer(), ':keep-alive' := boolean(), ':method' := string(), ':tls-conn' => acr_tls:tlsconnection(), ':tls-epoch' => integer(), ':tls-gate' => pid(), ':tls-owner' => pid(), ':version' := string(), ':write-timeout-ms' := integer(), _ => term()}.
+
+%% Minimal request record accepted by acr-http-send-file (satisfied by HttpReq and lightweight test maps).
+%% -type httpsendfilereq() :: #{':fd' => integer(), ':keep-alive' => boolean(), ':method' := string(), ':tls-conn' => acr_tls:tlsconnection(), ':write-timeout-ms' => integer(), _ => term()}.
+
+%% Buffered HTTP/1.1 response record built by acr-http-response / acr-http-json / acr-http-text.
+-type httpresp() :: #{':body' := string(), ':headers' := httprespheaders(), ':status' := integer()}.
+
+%% Active chunked/SSE stream handle returned by acr-http-stream-start.
+-type httpstreamhandle() :: #{':fd' := integer(), ':keep-alive' := boolean(), ':no-body' := boolean(), ':ok' := boolean(), ':raw' := boolean(), ':timeout-ms' := integer(), ':tls-fd' => integer(), ':tls-gate' => pid(), ':tls-sid' => integer(), ':tls-starter' => pid()}.
+
+%% Stream completion marker returned by acr-http-stream-end and zero-copy acr-http-send-file.
+-type httpstreamdone() :: #{':keep-alive' := boolean(), ':ok' := boolean(), ':streamed' := boolean()}.
+
+%% Handler return union: either a buffered HttpResp or an HttpStreamDone completion marker.
+-type httphandlerout() :: httpresp() | httpstreamdone().
+
+%% Running HTTP/HTTPS server handle returned by acr-http-start and acr-https-serve*.
+-type httpserverhandle() :: #{':acceptors' => integer(), ':lfd' := integer(), ':listeners' => list(integer()), ':port' := integer(), ':reaper' := pid(), ':sup' := pid()}.
+
+%% Optional server startup configuration record accepted by acr-http-start and acr-https-serve-opts.
+-type httpstartopts() :: #{':accept-poll-ms' => integer(), ':acceptors' => integer(), ':handshake-timeout-ms' => integer(), ':max-body-bytes' => integer(), ':max-header-bytes' => integer(), ':max-keep-alive-requests' => integer(), ':read-timeout-ms' => integer(), ':reuseport' => boolean(), ':write-timeout-ms' => integer(), _ => term()}.
 
 %% Replies are correlated with the pool PID so independent pools can share a caller mailbox.
 %% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
@@ -53,11 +83,11 @@
 
 %% Route table built from a legacy untyped route list: its handlers publish no effects, so the
 %% table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
-%% -type legacyroute(V, W) :: route(V, W).
+%% -type legacyroute() :: route().
 
-%% Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
-%% content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
--type wirecache() :: {integer(), string(), string(), string()}.
+%% Last canonical response on this connection: #(status body content-type wire head-p headers).
+%% The cached header map is immutable and has one canonical content-type; nil marks an unused cache.
+-type wirecache() :: {integer(), string(), string() | nil, string(), boolean(), httprespheaders() | nil}.
 
 %% Each origin has a bounded list of truly idle sockets with monotonic expiries.
 -type httppoolidle() :: #{string() => list({integer(), integer()})}.
@@ -89,79 +119,47 @@ tls_conn_fd(Conn) ->
         _ -> nil
     end.
 
-%% Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
-%% --strict-types their value type is a type parameter: a record is built as a mixed literal, then
-%% widened here at zero cost (the constant-false join only steers the type checker).
+%% Extracts an integer option from opts (or default-val when absent or nil).
 % local
-% -spec hrec(#{atom() => U}) -> #{atom() => V}.
-hrec(M) ->
-    E = case (0 =:= 1) of
-        true -> hrec;
-        false -> M
-    end,
-    E.
-
-%% Extracts an integer option from opts map or returns default-val (non-integer values fall back too).
-% local
-% -spec opt_i64(#{atom() => U} | nil, atom(), integer()) -> integer().
-opt_i64(Opts, Key, DefaultVal) ->
-    case (is_map(Opts) andalso maps:is_key(Key, Opts)) of
-        true ->
-            V = case (0 =:= 1) of
-                true -> opt;
-                false -> maps:get(Key, Opts, nil)
-            end,
-            case (is_number(V) andalso (not is_float(V))) of
-                true -> V;
-                false -> DefaultVal
-            end;
-        false -> DefaultVal
+% -spec opt_i64(integer() | nil, integer()) -> integer().
+opt_i64(Val, DefaultVal) ->
+    case (Val =:= nil orelse Val =:= []) of
+        true -> DefaultVal;
+        false -> Val
     end.
 
-%% Builds an HTTP response map with :status, :headers, and :body fields.
-% -spec acr_http_response(integer(), #{K => U} | nil, string()) -> #{atom() => V}.
+%% Builds an HTTP response record with :status, :headers, and :body fields.
+% -spec acr_http_response(integer(), httprespheaders() | nil, string()) -> httpresp().
 acr_http_response(Status, Headers, Body) ->
-    hrec(
-        #{':status' => Status, ':headers' => case is_map(Headers) of
-            true -> Headers;
-            false -> #{}
-        end, ':body' => case is_list(Body) of
-            true -> Body;
-            false -> ""
-        end}
-    ).
+    #{':status' => Status, ':headers' => case (Headers =:= nil orelse Headers =:= []) of
+    true -> #{};
+    false -> Headers
+end, ':body' => case is_list(Body) of
+    true -> Body;
+    false -> ""
+end}.
 
 %% Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8.
-% -spec acr_http_json(integer(), string()) -> #{atom() => V}.
+% -spec acr_http_json(integer(), string()) -> httpresp().
 acr_http_json(Status, Body) ->
     acr_http_response(Status, #{"content-type" => "application/json; charset=utf-8"}, Body).
 
 %% Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8.
-% -spec acr_http_text(integer(), string()) -> #{atom() => V}.
+% -spec acr_http_text(integer(), string()) -> httpresp().
 acr_http_text(Status, Body) ->
     acr_http_response(Status, #{"content-type" => "text/plain; charset=utf-8"}, Body).
 
 %% Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
 % local
-% -spec status_no_body_p(A) -> boolean().
+% -spec status_no_body_p(integer()) -> boolean().
 status_no_body_p(Status) ->
-    S = case (0 =:= 1) of
-        true -> status;
-        false -> Status
-    end,
-    (is_number(S) andalso
-        (not is_float(S)) andalso
-        (((S >= 100) andalso (S < 200)) orelse (S =:= 204) orelse (S =:= 304))).
+    (((Status >= 100) andalso (Status < 200)) orelse (Status =:= 204) orelse (Status =:= 304)).
 
 %% Returns t if status is informational (1xx), which a client never takes as the final response to a request.
 % local
-% -spec status_interim_p(A) -> boolean().
+% -spec status_interim_p(integer()) -> boolean().
 status_interim_p(Status) ->
-    S = case (0 =:= 1) of
-        true -> status;
-        false -> Status
-    end,
-    (is_number(S) andalso (not is_float(S)) andalso (S >= 100) andalso (S < 200)).
+    ((Status >= 100) andalso (Status < 200)).
 
 %% Returns t if any header entry in hdrs specifies Connection containing exact token "close".
 % local
@@ -186,24 +184,15 @@ headers_close_loop(Hdrs, Keys) ->
 headers_closes_conn_p(Hdrs) ->
     headers_close_loop(Hdrs, maps:keys(Hdrs)).
 
-%% Returns t if response map resp explicitly sets a Connection header with exact token "close".
+%% Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
 % local
-% -spec resp_closes_conn_p(#{atom() => V}) -> boolean().
-resp_closes_conn_p(Resp0) ->
-    Resp = case (0 =:= 1) of
-        true -> resp;
-        false -> Resp0
-    end,
-    Hdrs = maps:get(':headers', Resp, nil),
-    case is_map(Hdrs) of
+% -spec hdrs_closes_conn_p(httprespheaders()) -> boolean().
+hdrs_closes_conn_p(Hdrs) ->
+    case (al_len(Hdrs) > 0) of
         true ->
-            case (al_len(Hdrs) > 0) of
+            case (not ((al_len(Hdrs) =:= 1) andalso maps:is_key("content-type", Hdrs))) of
                 true ->
-                    case (not ((al_len(Hdrs) =:= 1) andalso maps:is_key("content-type", Hdrs))) of
-                        true ->
-                            headers_closes_conn_p(Hdrs);
-                        false -> nil
-                    end;
+                    headers_closes_conn_p(Hdrs);
                 false -> nil
             end;
         false -> nil
@@ -341,38 +330,20 @@ format_simple_response(StatusLine, TypeLine, ConnLine, Body, BodySize, NoBody) -
         false -> (StatusLine ++ TypeLine ++ "content-length: " ++ body_length_text(BodySize) ++ "\r\n" ++ ConnLine ++ Body)
     end.
 
-%% Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
+%% Serializes a complete non-chunked HTTP/1.1 response into a single wire string. For HEAD
 %% requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
 %% carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
 %% response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
 % local
-% -spec format_http_response_wire(#{atom() => V}, boolean(), boolean()) -> string().
-format_http_response_wire(Resp0, KeepAlive, HeadP) ->
-    Resp = case (0 =:= 1) of
-        true -> resp;
-        false -> Resp0
-    end,
-    Status0 = maps:get(':status', Resp, nil),
-    Status = case ((Status0 =:= nil orelse Status0 =:= []) andalso (not maps:is_key(':status', Resp))) of
-        true -> 200;
-        false -> Status0
-    end,
-    Hdrs = maps:get(':headers', Resp, nil),
-    RawBody = maps:get(':body', Resp, nil),
-    Body0 = case is_list(RawBody) of
-        true -> RawBody;
-        false -> ""
-    end,
+% -spec format_http_response_parts(integer(), httprespheaders(), string(), boolean(), boolean()) -> string().
+format_http_response_parts(Status, Hdrs, Body0, KeepAlive, HeadP) ->
     NoBody = status_no_body_p(Status),
     Body = case (al_truthy(HeadP) orelse al_truthy(NoBody)) of
         true -> "";
         false -> Body0
     end,
     StatusLine = format_status_line(Status),
-    Hlen = case is_map(Hdrs) of
-        true -> al_len(Hdrs);
-        false -> 0
-    end,
+    Hlen = al_len(Hdrs),
     ConnHdr = case al_truthy(KeepAlive) of
         true -> "connection: keep-alive\r\n\r\n";
         false -> "connection: close\r\n\r\n"
@@ -396,7 +367,7 @@ format_http_response_wire(Resp0, KeepAlive, HeadP) ->
             false -> KeepCl = case case al_truthy(HeadP) of true -> (not al_truthy(NoBody)); false -> nil end of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    (is_number(Status) andalso (not is_float(Status)) andalso (Status =:= 304))
+                    (Status =:= 304)
             end,
             Ft = format_headers_tracked(
                 Hdrs,
@@ -441,20 +412,49 @@ write_http_wire(Fd, Wire, TimeoutMs) ->
     Nw = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
     ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))).
 
+%% Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
+% local
+% !caps: !io
+% -spec write_http_response_parts(integer(), integer(), httprespheaders(), string(), boolean(), integer(), boolean()) -> boolean().
+write_http_response_parts(Fd, Status, Hdrs, Body, KeepAlive, TimeoutMs, HeadP) ->
+    write_http_wire(Fd, format_http_response_parts(Status, Hdrs, Body, KeepAlive, HeadP), TimeoutMs).
+
 %% Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
 % local
 % !caps: !io
-% -spec write_http_response(integer(), #{atom() => V}, boolean(), integer(), boolean()) -> boolean().
-write_http_response(Fd, Resp0, KeepAlive, TimeoutMs, HeadP) ->
-    write_http_wire(Fd, format_http_response_wire(Resp0, KeepAlive, HeadP), TimeoutMs).
+% -spec write_http_response(integer(), httpresp(), boolean(), integer(), boolean()) -> boolean().
+write_http_response(Fd, Resp, KeepAlive, TimeoutMs, HeadP) ->
+    write_http_response_parts(
+        Fd,
+        maps:get(':status', Resp, nil),
+        maps:get(':headers', Resp, nil),
+        maps:get(':body', Resp, nil),
+        KeepAlive,
+        TimeoutMs,
+        HeadP
+    ).
+
+%% Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
+% local
+% !caps: !io
+% -spec tls_write_http_response_parts(acr_tls:tlsconnection(), integer(), httprespheaders(), string(), boolean(), boolean()) -> acr_tls:tlsconnection() | nil.
+tls_write_http_response_parts(Conn, Status, Hdrs, Body, KeepAlive, HeadP) ->
+    Wire = format_http_response_parts(Status, Hdrs, Body, KeepAlive, HeadP),
+    acr_tls:acr_tls_write(Conn, Wire).
 
 %% Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
 % local
 % !caps: !io
-% -spec tls_write_http_response(acr_tls:tlsconnection(), #{atom() => V}, boolean(), boolean()) -> acr_tls:tlsconnection() | nil.
-tls_write_http_response(Conn, Resp0, KeepAlive, HeadP) ->
-    Wire = format_http_response_wire(Resp0, KeepAlive, HeadP),
-    acr_tls:acr_tls_write(Conn, Wire).
+% -spec tls_write_http_response(acr_tls:tlsconnection(), httpresp(), boolean(), boolean()) -> acr_tls:tlsconnection() | nil.
+tls_write_http_response(Conn, Resp, KeepAlive, HeadP) ->
+    tls_write_http_response_parts(
+        Conn,
+        maps:get(':status', Resp, nil),
+        maps:get(':headers', Resp, nil),
+        maps:get(':body', Resp, nil),
+        KeepAlive,
+        HeadP
+    ).
 
 %% Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
 %% local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
@@ -680,72 +680,35 @@ tls_gate_request(Gate, Cmd, Key, Nonce, WaitMs, RawFd) ->
 %% connection actor or any other actor, returning whether the gate encrypted and sent it.
 % local
 % !caps: (!io !actors)
-% -spec tls_gate_call(#{atom() => V}, string(), boolean()) -> boolean().
+% -spec tls_gate_call(httpstreamhandle(), string(), boolean()) -> boolean().
 tls_gate_call(St, Wire, Finish) ->
-    Me = self(),
-    Sid = maps:get(':tls-sid', St, nil),
-    Tmo = maps:get(':timeout-ms', St, nil),
-    Nonce = sys_time_ns(),
-    Res = tls_gate_request(
-        maps:get(':tls-gate', St, nil),
-        {tlsgatewrite, Me, Sid, Nonce, Wire, Finish},
-        Sid,
-        Nonce,
-        case (Tmo > 0) of
-            true -> Tmo;
-            false -> 15000
-        end,
-        maps:get(':tls-fd', St, nil)
-    ),
-    (al_at(Res, 0) =:= ok).
+    case (maps:is_key(':tls-gate', St) andalso
+        maps:is_key(':tls-sid', St) andalso
+        maps:is_key(':tls-fd', St)) of
+        true ->
+            Me = self(),
+            Sid = maps:get(':tls-sid', St, nil),
+            Tmo = maps:get(':timeout-ms', St, nil),
+            Nonce = sys_time_ns(),
+            Res = tls_gate_request(
+                maps:get(':tls-gate', St, nil),
+                {tlsgatewrite, Me, Sid, Nonce, Wire, Finish},
+                Sid,
+                Nonce,
+                case (Tmo > 0) of
+                    true -> Tmo;
+                    false -> 15000
+                end,
+                maps:get(':tls-fd', St, nil)
+            ),
+            (al_at(Res, 0) =:= ok);
+        false -> nil
+    end.
 
-%% Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-%% Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
-%% only the connection actor may start, with the unmodified current request map (anything else is refused
-%% without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
-%% RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
-%% connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
-% !caps: (!io !actors)
-% -spec acr_http_stream_start(A, integer(), #{K => U} | nil) -> #{atom() => V}.
-acr_http_stream_start(ReqOrFd, Status, Headers) ->
-    Rq = case (0 =:= 1) of
-        true -> req;
-        false -> ReqOrFd
-    end,
-    IsReq = is_map(Rq),
-    Fd = case al_truthy(IsReq) of
-        true -> maps:get(':fd', Rq, nil);
-        false -> Rq
-    end,
-    NoBody = case status_no_body_p(Status) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            case al_truthy(IsReq) of true -> (maps:get(':method', Rq, nil) =:= "HEAD"); false -> nil end
-    end,
-    Raw = case al_truthy(IsReq) of
-        true ->
-            ((not al_truthy(NoBody)) andalso (maps:get(':version', Rq, nil) =:= "HTTP/1.0"));
-        false -> nil
-    end,
-    Ka = case (al_truthy(IsReq) andalso
-        maps:is_key(':keep-alive', Rq) andalso
-        (not al_truthy(status_interim_p(Status)))) of
-        true -> maps:get(':keep-alive', Rq, nil);
-        false -> nil
-    end,
-    Tmo = case (al_truthy(IsReq) andalso maps:is_key(':write-timeout-ms', Rq)) of
-        true -> maps:get(':write-timeout-ms', Rq, nil);
-        false -> 15000
-    end,
-    Hdrs = case is_map(Headers) of
-        true -> Headers;
-        false -> #{}
-    end,
-    KaEff = case al_truthy(Ka) of
-        true ->
-            ((not al_truthy(Raw)) andalso (not al_truthy(headers_closes_conn_p(Hdrs))));
-        false -> nil
-    end,
+%% Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+% local
+% -spec stream_head_wire(integer(), #{K => U}, boolean(), boolean(), boolean()) -> string().
+stream_head_wire(Status, Hdrs, NoBody, Raw, KaEff) ->
     StatusLine = format_status_line(Status),
     HdrsOut = case al_truthy(Raw) of
         true -> strip_framing_loop(Hdrs, maps:keys(Hdrs));
@@ -766,17 +729,47 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
     false -> "connection: close\r\n"
 end, H2)
     end,
-    Wire = bytes_concat(lists:reverse(al_cons("\r\n", H3))),
-    case (al_truthy(IsReq) andalso maps:is_key(':tls-conn', Rq)) of
+    bytes_concat(lists:reverse(al_cons("\r\n", H3))).
+
+%% Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+%% Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
+%% only the connection actor may start, with the unmodified current request record (anything else is refused
+%% without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
+%% RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+%% connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
+% !caps: (!io !actors)
+% -spec acr_http_stream_start(httpstreamreq(), integer(), #{K => U} | nil) -> httpstreamhandle().
+acr_http_stream_start(Rq, Status, Headers) ->
+    Fd = maps:get(':fd', Rq, nil),
+    NoBody = case status_no_body_p(Status) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (maps:get(':method', Rq, nil) =:= "HEAD")
+    end,
+    Raw = ((not al_truthy(NoBody)) andalso (maps:get(':version', Rq, nil) =:= "HTTP/1.0")),
+    Ka = case al_truthy(status_interim_p(Status)) of
+        true -> nil;
+        false -> maps:get(':keep-alive', Rq, nil)
+    end,
+    Tmo = maps:get(':write-timeout-ms', Rq, nil),
+    Hdrs = case (Headers =:= nil orelse Headers =:= []) of
+        true -> #{};
+        false -> Headers
+    end,
+    KaEff = case al_truthy(Ka) of
+        true ->
+            ((not al_truthy(Raw)) andalso (not al_truthy(headers_closes_conn_p(Hdrs))));
+        false -> nil
+    end,
+    Wire = stream_head_wire(Status, Hdrs, NoBody, Raw, KaEff),
+    case maps:is_key(':tls-conn', Rq) of
         true ->
             Me = self(),
-            case ((not maps:is_key(':tls-owner', Rq)) orelse
-                (not (Me =:= maps:get(':tls-owner', Rq, nil))) orelse
-                (not is_pid(maps:get(':tls-gate', Rq, nil))) orelse
-                (not is_number(maps:get(':tls-epoch', Rq, nil))) orelse
-                is_float(maps:get(':tls-epoch', Rq, nil))) of
-                true -> hrec(#{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody});
-                false ->
+            case (maps:is_key(':tls-owner', Rq) andalso
+                (Me =:= maps:get(':tls-owner', Rq, nil)) andalso
+                maps:is_key(':tls-gate', Rq) andalso
+                maps:is_key(':tls-epoch', Rq)) of
+                true ->
                     Gate = maps:get(':tls-gate', Rq, nil),
                     Epoch = maps:get(':tls-epoch', Rq, nil),
                     TlsConn = maps:get(':tls-conn', Rq, nil),
@@ -793,23 +786,20 @@ end, H2)
                         end,
                         RawFd
                     ),
-                    hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => (al_at(Res, 0) =:= ok), ':no-body' => NoBody, ':raw' => Raw, ':tls-gate' => Gate, ':tls-sid' => Epoch, ':tls-fd' => RawFd, ':tls-starter' => Me})
+                    #{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => (al_at(Res, 0) =:= ok), ':no-body' => NoBody, ':raw' => Raw, ':tls-gate' => Gate, ':tls-sid' => Epoch, ':tls-fd' => RawFd, ':tls-starter' => Me};
+                false -> #{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody, ':raw' => nil}
             end;
         false ->
             Nw = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
             Ok = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))),
-            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':raw' => Raw})
+            #{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':raw' => Raw}
     end.
 
 %% Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
 %% handle st (HTTP or HTTPS), returning t on success.
 % !caps: (!io !actors)
-% -spec acr_http_stream_chunk(#{atom() => V}, string()) -> boolean().
-acr_http_stream_chunk(St0, Data) ->
-    St = case (0 =:= 1) of
-        true -> stream;
-        false -> St0
-    end,
+% -spec acr_http_stream_chunk(httpstreamhandle(), string()) -> boolean().
+acr_http_stream_chunk(St, Data) ->
     case (not al_truthy(maps:get(':ok', St, nil))) of
         true -> nil;
         false ->
@@ -833,16 +823,12 @@ acr_http_stream_chunk(St0, Data) ->
     end.
 
 %% Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
-%% returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
+%% returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
 % !caps: (!io !actors)
-% -spec acr_http_stream_end(#{atom() => U}) -> #{atom() => V}.
-acr_http_stream_end(St0) ->
-    St = case (0 =:= 1) of
-        true -> stream;
-        false -> St0
-    end,
+% -spec acr_http_stream_end(httpstreamhandle()) -> httpstreamdone().
+acr_http_stream_end(St) ->
     case (not al_truthy(maps:get(':ok', St, nil))) of
-        true -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil});
+        true -> #{':streamed' => true, ':keep-alive' => nil, ':ok' => nil};
         false -> case maps:is_key(':tls-gate', St) of
             true -> Ok = tls_gate_call(
                 St,
@@ -852,14 +838,14 @@ acr_http_stream_end(St0) ->
                 end,
                 true
             ),
-            hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok});
+            #{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok};
             false -> case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
-                true -> hrec(#{':streamed' => true, ':keep-alive' => maps:get(':keep-alive', St, nil), ':ok' => true});
+                true -> #{':streamed' => true, ':keep-alive' => maps:get(':keep-alive', St, nil), ':ok' => true};
                 false -> Fd = maps:get(':fd', St, nil),
                 Tmo = maps:get(':timeout-ms', St, nil),
                 Nw = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo),
                 Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= 5)),
-                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1})
+                #{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1}
             end
         end
     end.
@@ -913,18 +899,14 @@ copy_str_headers(Hdrs, Keys, Acc) ->
 %% if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
 %% non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
 %% HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
-%% path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+%% path (directory, FIFO, socket, device) yields a 404 response; a size beyond the fixnum range yields 500.
 % !caps: (!io !actors !fs-ro !try)
-% -spec acr_http_send_file(#{atom() => V}, integer(), #{K => U} | nil, string()) -> #{atom() => V}.
-acr_http_send_file(Req, Status, Headers, Path) ->
-    Rq = case (0 =:= 1) of
-        true -> req;
-        false -> Req
-    end,
+% -spec acr_http_send_file(httpsendfilereq(), integer(), #{K => U} | nil, string()) -> httphandlerout().
+acr_http_send_file(Rq, Status, Headers, Path) ->
     St = sys_stat(Path),
-    Hdrs0 = case is_map(Headers) of
-        true -> Headers;
-        false -> #{}
+    Hdrs0 = case (Headers =:= nil orelse Headers =:= []) of
+        true -> #{};
+        false -> Headers
     end,
     Closes = headers_closes_conn_p(Hdrs0),
     Hdrs = strip_framing_loop(Hdrs0, maps:keys(Hdrs0)),
@@ -997,7 +979,7 @@ end, H2),
                             true -> acr_http_text(404, "Not Found");
                             false ->
                                 Ok = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_wrap((al_len(Wire) + BodyCnt)))),
-                                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> KaEff; false -> nil end, ':ok' => Ok})
+                                #{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> KaEff; false -> nil end, ':ok' => Ok}
                         end
                 end
             end
@@ -1023,13 +1005,13 @@ route_with_handler(Rec, Val) -> Rec#route{handler = Val}.
 
 %% Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
 % !caps: !e
-% -spec acr_http_route(string(), string(), fun((#{atom() => V}) -> #{atom() => W})) -> route(V, W).
+% -spec acr_http_route(string(), string(), fun((httpreq()) -> httphandlerout())) -> route().
 acr_http_route(Method, Path, Handler) ->
     make_route(Method, Path, nil, Handler).
 
 %% Builds a prefix route matching every request path that starts with path.
 % !caps: !e
-% -spec acr_http_route_prefix(string(), string(), fun((#{atom() => V}) -> #{atom() => W})) -> route(V, W).
+% -spec acr_http_route_prefix(string(), string(), fun((httpreq()) -> httphandlerout())) -> route().
 acr_http_route_prefix(Method, Path, Handler) ->
     make_route(Method, Path, true, Handler).
 
@@ -1037,7 +1019,7 @@ acr_http_route_prefix(Method, Path, Handler) ->
 %% Two map levels avoid allocating a composite string at dispatch or conflating keys with spaces.
 % local
 % !caps: !e
-% -spec index_routes(list(route(V, W)), integer(), exactroutes(), list(integer())) -> {exactroutes(), list(integer())}.
+% -spec index_routes(list(route()), integer(), exactroutes(), list(integer())) -> {exactroutes(), list(integer())}.
 index_routes(Routes, Rank, Exact, Dynamic) ->
     case (Routes =:= nil orelse Routes =:= []) of
         true -> al_cons(Exact, lists:reverse(Dynamic));
@@ -1068,7 +1050,7 @@ index_routes(Routes, Rank, Exact, Dynamic) ->
 %% Only prefix or wildcard routes declared before an exact match can override it.
 % local
 % !caps: (!io !actors !e)
-% -spec route_dispatch_loop(list(route(V, W)), list(integer()), #{atom() => V}, string(), string(), integer() | nil) -> #{atom() => W}.
+% -spec route_dispatch_loop(list(route()), list(integer()), httpreq(), string(), string(), integer() | nil) -> httphandlerout().
 route_dispatch_loop(Routes, Dynamic, Req, Method, Path, Exact) ->
     case ((Dynamic =:= nil orelse Dynamic =:= []) orelse
         ((not (Exact =:= nil orelse Exact =:= [])) andalso (al_car(Dynamic) >= Exact))) of
@@ -1091,7 +1073,7 @@ route_dispatch_loop(Routes, Dynamic, Req, Method, Path, Exact) ->
 
 %% Builds a typed handler with constant-time exact lookup and declaration-order fallback.
 % !caps: (!io !actors !e)
-% -spec acr_http_router_typed(list(route(V, W))) -> fun((#{atom() => V}) -> #{atom() => W}).
+% -spec acr_http_router_typed(list(route())) -> fun((httpreq()) -> httphandlerout()).
 acr_http_router_typed(Routes) ->
     case ((not (Routes =:= nil orelse Routes =:= [])) andalso
         al_null(al_cdr(Routes)) andalso
@@ -1102,12 +1084,8 @@ acr_http_router_typed(Routes) ->
             Path = route_path(R),
             Action = route_handler(R),
             AnyMethod = (Method =:= "*"),
-            fun(Req) -> Rq = case (0 =:= 1) of
-                    true -> req;
-                    false -> Req
-                end,
-                case ((al_truthy(AnyMethod) orelse (Method =:= maps:get(':method', Rq, nil))) andalso
-                    (Path =:= maps:get(':path', Rq, nil))) of
+            fun(Req) -> case ((al_truthy(AnyMethod) orelse (Method =:= maps:get(':method', Req, nil))) andalso
+                    (Path =:= maps:get(':path', Req, nil))) of
                     true -> Action(Req);
                     false -> acr_http_text(404, "Not Found")
                 end end;
@@ -1116,12 +1094,8 @@ acr_http_router_typed(Routes) ->
             Exact = al_car(Table),
             Dynamic = al_cdr(Table),
             Entries = al_apply(vec, Routes),
-            fun(Req_1) -> Rq_1 = case (0 =:= 1) of
-                    true -> req;
-                    false -> Req_1
-                end,
-                Method_1 = maps:get(':method', Rq_1, nil),
-                Path_1 = maps:get(':path', Rq_1, nil),
+            fun(Req_1) -> Method_1 = maps:get(':method', Req_1, nil),
+                Path_1 = maps:get(':path', Req_1, nil),
                 ByPath = maps:get(Method_1, Exact, nil),
                 Hit = case (ByPath =:= nil orelse ByPath =:= []) of
                     true -> nil;
@@ -1133,21 +1107,77 @@ acr_http_router_typed(Routes) ->
 %% Keeps a legacy route's method/path typed: a non-string field can never match a request.
 % local
 % -spec route_field_str(A) -> string().
-route_field_str(Field0) ->
-    Field = case (0 =:= 1) of
-        true -> field;
-        false -> Field0
-    end,
+route_field_str(Field) ->
     case is_list(Field) of
-        true -> Field;
+        true -> al_str(Field);
         false -> ""
     end.
+
+%% Coerce a runtime-checked map into HttpRespHeaders at the shallow container guard boundary.
+% local
+% -spec coerce_resp_hdrs(httprespheaders()) -> httprespheaders().
+coerce_resp_hdrs(H) ->
+    H.
+
+%% Normalize any map returned by an untyped/legacy handler into HttpHandlerOut (defaulting missing
+%% :headers to an empty map, dropping unknown extra keys, and ignoring a falsy :streamed nil).
+% local
+% -spec normalize_handler_map(#{atom() => V}) -> httphandlerout().
+normalize_handler_map(Res) ->
+    case (maps:is_key(':streamed', Res) andalso (not al_null(maps:get(':streamed', Res, nil)))) of
+        true ->
+            #{':streamed' => true, ':keep-alive' => (maps:is_key(':keep-alive', Res) andalso (not al_null(maps:get(':keep-alive', Res, nil)))), ':ok' => case maps:is_key(':ok', Res) of
+    true -> (not al_null(maps:get(':ok', Res, nil)));
+    false -> true
+end};
+        false ->
+            S0 = case maps:is_key(':status', Res) of
+                true -> maps:get(':status', Res, nil);
+                false -> 200
+            end,
+            Status = case (is_number(S0) andalso (not is_float(S0))) of
+                true -> al_int(S0);
+                false -> 200
+            end,
+            H0 = case maps:is_key(':headers', Res) of
+                true -> maps:get(':headers', Res, nil);
+                false -> nil
+            end,
+            Hdrs = case is_map(H0) of
+                true -> coerce_resp_hdrs(H0);
+                false -> #{}
+            end,
+            B0 = case maps:is_key(':body', Res) of
+                true -> maps:get(':body', Res, nil);
+                false -> ""
+            end,
+            Body = case is_list(B0) of
+                true -> B0;
+                false -> ""
+            end,
+            #{':status' => Status, ':headers' => Hdrs, ':body' => Body}
+    end.
+
+%% Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut.
+% local
+% !caps: !dyn
+% -spec wrap_legacy_handler(H) -> fun((httpreq()) -> httphandlerout()).
+wrap_legacy_handler(Handler) ->
+    Fn0 = case (0 =:= 1) of
+        true -> handler;
+        false -> Handler
+    end,
+    fun(Req) -> Res = Fn0(Req),
+        case (not is_map(Res)) of
+            true -> acr_http_text(500, "Invalid Handler Response");
+            false -> normalize_handler_map(Res)
+        end end.
 
 %% Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
 %% normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
 % local
 % !caps: !dyn
-% -spec legacy_route(R) -> legacyroute(V, W) | nil.
+% -spec legacy_route(R) -> legacyroute() | nil.
 legacy_route(Route0) ->
     Route = case (0 =:= 1) of
         true -> route;
@@ -1160,7 +1190,7 @@ legacy_route(Route0) ->
                 route_field_str(al_nth(1, Route)),
                 route_field_str(al_nth(2, Route)),
                 true,
-                al_nth(3, Route)
+                wrap_legacy_handler(al_nth(3, Route))
             );
             false -> Pattern = route_field_str(al_nth(1, Route)),
             N = al_len(Pattern),
@@ -1170,9 +1200,9 @@ legacy_route(Route0) ->
                         route_field_str(al_nth(0, Route)),
                         al_sub(Pattern, 0, al_wrap((N - 1))),
                         true,
-                        al_nth(2, Route)
+                        wrap_legacy_handler(al_nth(2, Route))
                     );
-                false -> make_route(route_field_str(al_nth(0, Route)), Pattern, nil, al_nth(2, Route))
+                false -> make_route(route_field_str(al_nth(0, Route)), Pattern, nil, wrap_legacy_handler(al_nth(2, Route)))
             end
         end
     end.
@@ -1181,7 +1211,7 @@ legacy_route(Route0) ->
 %% skipping malformed entries exactly as the untyped dispatcher used to skip them.
 % local
 % !caps: !dyn
-% -spec legacy_routes(list(R), list(legacyroute(V, W))) -> list(legacyroute(V, W)).
+% -spec legacy_routes(list(R), list(legacyroute())) -> list(legacyroute()).
 legacy_routes(Routes, Acc) ->
     case (Routes =:= nil orelse Routes =:= []) of
         true -> lists:reverse(Acc);
@@ -1200,45 +1230,40 @@ legacy_routes(Routes, Acc) ->
 %% Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
 %% takes the same tables statically.
 % !caps: (!io !actors !dyn)
-% -spec acr_http_router(list(R)) -> fun((#{atom() => V}) -> #{atom() => W}).
+% -spec acr_http_router(list(R)) -> fun((httpreq()) -> httphandlerout()).
 acr_http_router(Routes) ->
     acr_http_router_typed(legacy_routes(Routes, nil)).
 
 %% Invokes the handler on every request, including cache hits, and reports whether to read again.
 % local
 % !caps: (!io !actors !e)
-% -spec serve_tcp_request(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => V}, boolean(), boolean(), integer()) -> boolean().
+% -spec serve_tcp_request(integer(), fun((httpreq()) -> #{atom() => V}), httpreq(), boolean(), boolean(), integer()) -> boolean().
 serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo) ->
-    serve_response(
-        Fd,
-        case (0 =:= 1) of
-            true -> resp;
-            false -> Handler(Req)
-        end,
-        Ka,
-        HeadP,
-        WrTmo
-    ).
+    serve_response(Fd, Handler(Req), Ka, HeadP, WrTmo).
 
 %% Writes one handler response and reports whether to read again.
 %% An informational response ends the connection: it cannot be followed by another final response.
 % local
 % !caps: !io
-% -spec serve_response(integer(), #{atom() => W}, boolean(), boolean(), integer()) -> boolean().
-serve_response(Fd, Resp0, Ka, HeadP, WrTmo) ->
-    Resp = case (0 =:= 1) of
-        true -> resp;
-        false -> Resp0
-    end,
+% -spec serve_response(integer(), #{atom() => V}, boolean(), boolean(), integer()) -> boolean().
+serve_response(Fd, Resp, Ka, HeadP, WrTmo) ->
     case (not is_map(Resp)) of
         true -> write_http_response(Fd, acr_http_text(500, "Invalid Handler Response"), nil, WrTmo, nil),
         nil;
-        false -> case al_truthy(maps:get(':streamed', Resp, nil)) of
-            true -> case (al_truthy(Ka) andalso al_truthy(maps:get(':keep-alive', Resp, nil))) of
-                true -> true;
+        false -> case (maps:is_key(':streamed', Resp) andalso (not al_null(maps:get(':streamed', Resp, nil)))) of
+            true -> case al_truthy(Ka) of
+                true ->
+                    (maps:is_key(':keep-alive', Resp) andalso (not al_null(maps:get(':keep-alive', Resp, nil))));
                 false -> nil
             end;
-            false -> Status = maps:get(':status', Resp, nil),
+            false -> S0 = case maps:is_key(':status', Resp) of
+                true -> maps:get(':status', Resp, nil);
+                false -> 200
+            end,
+            Status = case (is_number(S0) andalso (not is_float(S0))) of
+                true -> al_int(S0);
+                false -> 200
+            end,
             Line = case (Status =:= 200) of
                 true -> "HTTP/1.1 200 OK\r\n";
                 false -> case (Status =:= 404) of
@@ -1246,19 +1271,29 @@ serve_response(Fd, Resp0, Ka, HeadP, WrTmo) ->
                     false -> nil
                 end
             end,
-            Hdrs = maps:get(':headers', Resp, nil),
-            TypeLine = case ((not (Line =:= nil orelse Line =:= [])) andalso is_map(Hdrs) andalso (al_len(Hdrs) =:= 1)) of
+            H0 = case maps:is_key(':headers', Resp) of
+                true -> maps:get(':headers', Resp, nil);
+                false -> nil
+            end,
+            Hdrs = case is_map(H0) of
+                true -> coerce_resp_hdrs(H0);
+                false -> #{}
+            end,
+            TypeLine = case ((not (Line =:= nil orelse Line =:= [])) andalso (al_len(Hdrs) =:= 1)) of
                 true -> canonical_content_type_line(maps:get("content-type", Hdrs, nil));
                 false -> nil
+            end,
+            B0 = case maps:is_key(':body', Resp) of
+                true -> maps:get(':body', Resp, nil);
+                false -> ""
+            end,
+            Body = case is_list(B0) of
+                true -> B0;
+                false -> ""
             end,
             case ((not (TypeLine =:= nil orelse TypeLine =:= [])) andalso
                 (not (Line =:= nil orelse Line =:= []))) of
                 true ->
-                    Body0 = maps:get(':body', Resp, nil),
-                    Body = case is_list(Body0) of
-                        true -> Body0;
-                        false -> ""
-                    end,
                     Conn = case al_truthy(Ka) of
                         true -> "connection: keep-alive\r\n\r\n";
                         false -> "connection: close\r\n\r\n"
@@ -1278,10 +1313,10 @@ serve_response(Fd, Resp0, Ka, HeadP, WrTmo) ->
                 false ->
                     Keep = case al_truthy(Ka) of
                         true ->
-                            ((not al_truthy(status_interim_p(Status))) andalso (not al_truthy(resp_closes_conn_p(Resp))));
+                            ((not al_truthy(status_interim_p(Status))) andalso (not al_truthy(hdrs_closes_conn_p(Hdrs))));
                         false -> nil
                     end,
-                    case al_truthy(write_http_response(Fd, Resp, Keep, WrTmo, HeadP)) of
+                    case al_truthy(write_http_response_parts(Fd, Status, Hdrs, Body, Keep, WrTmo, HeadP)) of
                         true ->
                             Keep;
                         false -> nil
@@ -1290,41 +1325,73 @@ serve_response(Fd, Resp0, Ka, HeadP, WrTmo) ->
         end
     end.
 
-%% Placeholder cache that never matches: an empty wire marks it unused.
+%% Start each connection with no response to reuse.
 % local
 % -spec empty_wire_cache() -> wirecache().
 empty_wire_cache() ->
-    al_vec([0, "", "", ""]).
+    al_vec([0, "", nil, "", nil, nil]).
 
-%% Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
-%% A response with the identical status, body string and content-type objects as the cached one reuses its wire
-%% bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+%% Inspect a fresh response header map only when it is not the cached single-entry map.
+% local
+% -spec repeat_content_type(H, wirecache()) -> string() | nil.
+repeat_content_type(Headers0, Cache) ->
+    Headers = case (0 =:= 1) of
+        true -> headers;
+        false -> Headers0
+    end,
+    case ((not al_null(al_at(Cache, 5))) andalso (Headers =:= al_at(Cache, 5))) of
+        true -> al_at(Cache, 2);
+        false -> case (is_map(Headers) andalso (al_len(Headers) =:= 1)) of
+            true -> Ct = maps:get("content-type", Headers, nil),
+            case is_list(Ct) of
+                true -> Ct;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Always run the handler. Only reuse response framing when status, body and content-type objects
+%% match and both requests agree on HEAD. Returns the next cache, or nil to stop.
 % local
 % !caps: (!io !actors !e)
-% -spec serve_repeat_request(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => V}, boolean(), integer(), wirecache()) -> wirecache() | nil.
-serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
-    Resp = case (0 =:= 1) of
-        true -> resp;
-        false -> Handler(Req)
-    end,
-    case ((not is_map(Resp)) orelse al_truthy(maps:get(':streamed', Resp, nil))) of
+% -spec serve_keep_alive(integer(), fun((httpreq()) -> #{atom() => V}), httpreq(), boolean(), integer(), wirecache()) -> wirecache() | nil.
+serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
+    Resp = Handler(Req),
+    case ((not is_map(Resp)) orelse
+        (maps:is_key(':streamed', Resp) andalso (not al_null(maps:get(':streamed', Resp, nil))))) of
         true ->
             case al_truthy(serve_response(Fd, Resp, true, HeadP, WrTmo)) of
                 true -> Cache;
                 false -> nil
             end;
         false ->
-            Status = maps:get(':status', Resp, nil),
-            Hdrs = maps:get(':headers', Resp, nil),
-            Body0 = maps:get(':body', Resp, nil),
-            Ct = case (is_map(Hdrs) andalso (al_len(Hdrs) =:= 1)) of
-                true -> maps:get("content-type", Hdrs, nil);
+            S0 = case maps:is_key(':status', Resp) of
+                true -> maps:get(':status', Resp, nil);
+                false -> 200
+            end,
+            Status = case (is_number(S0) andalso (not is_float(S0))) of
+                true -> al_int(S0);
+                false -> 200
+            end,
+            Hdrs0 = case maps:is_key(':headers', Resp) of
+                true -> maps:get(':headers', Resp, nil);
                 false -> nil
             end,
-            case ((al_len(al_at(Cache, 3)) > 0) andalso
+            B0 = case maps:is_key(':body', Resp) of
+                true -> maps:get(':body', Resp, nil);
+                false -> ""
+            end,
+            Body0 = case is_list(B0) of
+                true -> B0;
+                false -> ""
+            end,
+            Ct = repeat_content_type(Hdrs0, Cache),
+            case ((not (Ct =:= nil orelse Ct =:= [])) andalso
                 (Status =:= al_at(Cache, 0)) andalso
                 (Body0 =:= al_at(Cache, 1)) andalso
-                (Ct =:= al_at(Cache, 2))) of
+                (Ct =:= al_at(Cache, 2)) andalso
+                (HeadP =:= al_at(Cache, 4))) of
                 true ->
                     case al_truthy(write_http_wire(Fd, al_at(Cache, 3), WrTmo)) of
                         true -> Cache;
@@ -1344,7 +1411,6 @@ serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
                     end,
                     case ((not (Line =:= nil orelse Line =:= [])) andalso
                         (not (TypeLine =:= nil orelse TypeLine =:= [])) andalso
-                        is_list(Body0) andalso
                         is_list(Ct)) of
                         true -> Wire = format_simple_response(
                             Line,
@@ -1366,7 +1432,12 @@ serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
                                     end,
                                     Body0,
                                     Ct,
-                                    Wire
+                                    Wire,
+                                    HeadP,
+                                    case is_map(Hdrs0) of
+                                        true -> coerce_resp_hdrs(Hdrs0);
+                                        false -> nil
+                                    end
                                 ]);
                             false -> nil
                         end;
@@ -1378,11 +1449,11 @@ serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
             end
     end.
 
-%% Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
-%% back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+%% Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
+%% the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_serve_repeated(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), string(), #{atom() => V}, boolean(), integer(), integer(), integer(), wirecache()) -> atom().
+% -spec conn_serve_repeated(integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), string(), httpreq(), boolean(), integer(), integer(), integer(), wirecache()) -> atom().
 conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, WrTmo, Cache) ->
     Chunk = acr_net:acr_tcp_read_opt(Fd, Want, RdTmo),
     case (Chunk =:= nil orelse Chunk =:= []) of
@@ -1390,7 +1461,7 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
         false -> case (al_len(Chunk) =:= 0) of
             true -> eof;
             false -> case ((RemReqs > 1) andalso (Chunk =:= Wire)) of
-                true -> Next = serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache),
+                true -> Next = serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache),
                 case (Next =:= nil orelse Next =:= []) of
                     true -> done;
                     false ->
@@ -1408,7 +1479,7 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
                             Next
                         )
                 end;
-                false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs)
+                false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs, Cache)
             end
         end
     end.
@@ -1416,8 +1487,8 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
 %% Serves sequential requests, retaining an unread pipeline suffix via its cursor.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_serve_loop(integer(), string(), integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer()) -> atom().
-conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
+% -spec conn_serve_loop(integer(), string(), integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), wirecache()) -> atom().
+conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache) ->
     case (RemReqs =< 0) of
         true -> 'max-requests';
         false ->
@@ -1439,42 +1510,45 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
                     end,
                     Tag;
                 false ->
-                    Req1 = case (0 =:= 1) of
-                        true -> req;
-                        false -> Req0
-                    end,
                     NextBuf = al_at(Rr, 3),
                     NextStart = al_at(Rr, 4),
-                    ReqKa = maps:get(':keep-alive', Req1, nil),
+                    ReqKa = maps:get(':keep-alive', Req0, nil),
                     Ka = case al_truthy(ReqKa) of true -> (RemReqs > 1); false -> nil end,
                     Req = case (ReqKa =:= Ka) of
-                        true -> Req1;
-                        false -> al_put(Req1, ':keep-alive', Ka)
+                        true -> Req0;
+                        false -> al_put(Req0, ':keep-alive', Ka)
                     end,
                     WrTmo_1 = maps:get(':write-timeout-ms', Cfg, nil),
                     HeadP = (maps:get(':method', Req, nil) =:= "HEAD"),
-                    case (not al_truthy(serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo_1))) of
-                        true -> done;
-                        false -> case al_truthy(al_at(Rr, 5)) of
-                            true -> Lim = al_wrap((maps:get(':max-header-bytes', Cfg, nil) + 4)),
-                            conn_serve_repeated(
-                                Fd,
-                                Handler,
-                                Cfg,
-                                al_wrap((RemReqs - 1)),
-                                NextBuf,
-                                Req,
-                                HeadP,
-                                case (Lim < 4096) of
-                                    true -> Lim;
-                                    false -> 4096
-                                end,
-                                maps:get(':read-timeout-ms', Cfg, nil),
-                                WrTmo_1,
-                                empty_wire_cache()
-                            );
-                            false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)))
-                        end
+                    case (not al_truthy(Ka)) of
+                        true ->
+                            serve_tcp_request(Fd, Handler, Req, nil, HeadP, WrTmo_1),
+                            done;
+                        false ->
+                            Next = serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo_1, Cache),
+                            case (Next =:= nil orelse Next =:= []) of
+                                true -> done;
+                                false -> case al_truthy(al_at(Rr, 5)) of
+                                    true -> Lim = al_wrap((maps:get(':max-header-bytes', Cfg, nil) + 4)),
+                                    conn_serve_repeated(
+                                        Fd,
+                                        Handler,
+                                        Cfg,
+                                        al_wrap((RemReqs - 1)),
+                                        NextBuf,
+                                        Req,
+                                        HeadP,
+                                        case (Lim < 4096) of
+                                            true -> Lim;
+                                            false -> 4096
+                                        end,
+                                        maps:get(':read-timeout-ms', Cfg, nil),
+                                        WrTmo_1,
+                                        Next
+                                    );
+                                    false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)), Next)
+                                end
+                            end
                     end
             end
     end.
@@ -1520,10 +1594,18 @@ linger_drain_loop(Fd, DeadlineNs) ->
 %% answer unless the client already closed), and notifies reaper before exiting.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_actor(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
+% -spec conn_actor(integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), pid()) -> atom().
 conn_actor(Fd, Handler, Cfg, Reaper) ->
     begin
-        Tag = conn_serve_loop(Fd, "", 0, Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
+        Tag = conn_serve_loop(
+            Fd,
+            "",
+            0,
+            Handler,
+            Cfg,
+            maps:get(':max-keep-alive-requests', Cfg, nil),
+            empty_wire_cache()
+        ),
         case ((Tag =:= eof) orelse (Tag =:= 'eof-partial')) of
             true -> nil;
             false -> linger_drain(Fd, 0)
@@ -1683,7 +1765,7 @@ reaper_drain(Active, Pending, Acked, DeadlineNs, Held) ->
 %% and immediately closes any client fd whose connection actor crashed before normal cleanup.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_reaper_loop(fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
+% -spec conn_reaper_loop(fun((httpreq()) -> #{atom() => V}), httpcfg(), pid(), #{pid() => integer()}) -> atom().
 conn_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
     case (is_number(Msg) andalso (not is_float(Msg))) of
@@ -1822,10 +1904,19 @@ http_listener_specs(Listeners, Reaper, PollMs, Idx) ->
     al_assert(al_truthy(acr_supervisor:childspec(sym, sym, '!e')), "ensures"),
     Result_1.
 
+%% Build an HttpCfg record from optional startup options.
+% local
+% -spec build_http_cfg(httpstartopts() | nil) -> httpcfg().
+build_http_cfg(Opts) ->
+    case (Opts =:= nil orelse Opts =:= []) of
+        true -> #{':read-timeout-ms' => 15000, ':write-timeout-ms' => 15000, ':max-header-bytes' => 65536, ':max-body-bytes' => 16777216, ':max-keep-alive-requests' => 1000};
+        false -> #{':read-timeout-ms' => opt_i64(maps:get(':read-timeout-ms', Opts, nil), 15000), ':write-timeout-ms' => opt_i64(maps:get(':write-timeout-ms', Opts, nil), 15000), ':max-header-bytes' => opt_i64(maps:get(':max-header-bytes', Opts, nil), 65536), ':max-body-bytes' => opt_i64(maps:get(':max-body-bytes', Opts, nil), 16777216), ':max-keep-alive-requests' => opt_i64(maps:get(':max-keep-alive-requests', Opts, nil), 1000)}
+    end.
+
 %% Acquires all listeners before starting actors, returning nil if any bind fails.
 % local
 % !caps: (!io !actors !e)
-% -spec http_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil, integer(), boolean()) -> #{atom() => X} | nil.
+% -spec http_start_impl(integer(), fun((httpreq()) -> #{atom() => V}), httpstartopts() | nil, integer(), boolean()) -> httpserverhandle() | nil.
 http_start_impl(Port, Handler, Opts, N, Reuseport) ->
     Lp = case al_truthy(Reuseport) of
         true -> acr_net:acr_tcp_listen_reuseport_opt(Port);
@@ -1855,12 +1946,15 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
             case (Listeners =:= nil orelse Listeners =:= []) of
                 true -> nil;
                 false ->
-                    Cfg = #{':read-timeout-ms' => opt_i64(Opts, ':read-timeout-ms', 15000), ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
-                    PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
+                    Cfg = build_http_cfg(Opts),
+                    PollMs = case (Opts =:= nil orelse Opts =:= []) of
+                        true -> 200;
+                        false -> opt_i64(maps:get(':accept-poll-ms', Opts, nil), 200)
+                    end,
                     Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
                     Specs = http_listener_specs(AcceptListeners, Reaper, PollMs, 0),
                     SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
-                    Handle = hrec(#{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper, ':acceptors' => al_len(AcceptListeners)}),
+                    Handle = #{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper, ':acceptors' => al_len(AcceptListeners)},
                     receive
                         ['sup-ready', P, _] when (P =:= SupPid) -> Handle
                     after 5000 ->
@@ -1873,112 +1967,118 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
 %% Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 %% :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
 % !caps: (!io !actors !e)
-% -spec acr_http_start(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil) -> R.
+% -spec acr_http_start(integer(), fun((httpreq()) -> #{atom() => V}), httpstartopts() | nil) -> httpserverhandle() | nil.
 acr_http_start(Port, Handler, Opts) ->
-    N = opt_i64(
-        Opts,
-        ':acceptors',
-        case (Port < 0) of
-            true -> 1;
-            false -> 4
-        end
-    ),
-    Reuseport = (is_map(Opts) andalso
-        maps:is_key(':reuseport', Opts) andalso
-        (not al_null(maps:get(':reuseport', Opts, nil)))),
-    Srv = case (0 =:= 1) of
-        true -> server;
-        false ->
-            http_start_impl(
-                Port,
-                Handler,
-                Opts,
-                case (N < 1) of
-                    true -> 1;
-                    false ->
-                        case (N > 16) of
-                            true -> 16;
-                            false -> N
-                        end
-                end,
-                Reuseport
-            )
+    DefN = case (Port < 0) of
+        true -> 1;
+        false -> 4
     end,
-    Srv.
+    N = case (Opts =:= nil orelse Opts =:= []) of
+        true -> DefN;
+        false -> opt_i64(maps:get(':acceptors', Opts, nil), DefN)
+    end,
+    Reuseport = case (not (Opts =:= nil orelse Opts =:= [])) of
+        true ->
+            case maps:is_key(':reuseport', Opts) of
+                true ->
+                    maps:get(':reuseport', Opts, nil);
+                false -> nil
+            end;
+        false -> nil
+    end,
+    http_start_impl(
+        Port,
+        Handler,
+        Opts,
+        case (N < 1) of
+            true -> 1;
+            false ->
+                case (N > 16) of
+                    true -> 16;
+                    false -> N
+                end
+        end,
+        Reuseport
+    ).
 
-%% Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
+%% Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle record.
 % !caps: (!io !actors !e)
-% -spec acr_http_listen(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
+% -spec acr_http_listen(integer(), fun((httpreq()) -> #{atom() => V})) -> httpserverhandle() | nil.
 acr_http_listen(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
 
 %% Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
 % !caps: (!io !actors !e)
-% -spec acr_http_serve(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
+% -spec acr_http_serve(integer(), fun((httpreq()) -> #{atom() => V})) -> httpserverhandle() | nil.
 acr_http_serve(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
 
 %% Returns the bound TCP port number of a running HTTP server handle.
-% -spec acr_http_port(#{atom() => V}) -> integer().
+% -spec acr_http_port(httpserverhandle() | nil) -> integer().
 acr_http_port(Handle) ->
-    H = case (0 =:= 1) of
-        true -> handle;
-        false -> Handle
-    end,
-    maps:get(':port', H, nil).
+    case (Handle =:= nil orelse Handle =:= []) of
+        true -> error("acr-http-port: nil server handle");
+        false -> maps:get(':port', Handle, nil)
+    end.
 
 %% Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
 %% Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
 %% learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
 %% accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
 % !caps: (!io !actors)
-% -spec acr_http_stop(#{atom() => V}) -> boolean().
-acr_http_stop(Handle0) ->
-    Handle = case (0 =:= 1) of
-        true -> handle;
-        false -> Handle0
+% -spec acr_http_stop(httpserverhandle() | nil) -> boolean().
+acr_http_stop(Handle) ->
+    case (Handle =:= nil orelse Handle =:= []) of
+        true -> nil;
+        false ->
+            SupPid = maps:get(':sup', Handle, nil),
+            Lfd = maps:get(':lfd', Handle, nil),
+            Reaper = maps:get(':reaper', Handle, nil),
+            Me = self(),
+            (Reaper ! [drain | [case maps:is_key(':acceptors', Handle) of
+    true -> maps:get(':acceptors', Handle, nil);
+    false -> 1
+end | [Me]]]),
+            case maps:is_key(':listeners', Handle) of
+                true -> close_http_listeners(maps:get(':listeners', Handle, nil));
+                false -> acr_net:acr_tcp_close(Lfd)
+            end,
+            receive
+                ['reaper-drained', P] when (P =:= Reaper) -> true
+            after 5000 ->
+                nil
+            end,
+            (SupPid ! [stop | [Me]]),
+            AcceptorsStopped = receive
+                ['sup-stopped', P_1] when (P_1 =:= SupPid) -> true
+            after 5000 ->
+                nil
+            end,
+            (Reaper ! [stop | [Me]]),
+            ReaperStopped = receive
+                ['reaper-stopped', P_2] when (P_2 =:= Reaper) -> true
+            after 5000 ->
+                nil
+            end,
+            true
+    end.
+
+%% Upgrade a parsed HTTPS request into HttpReq with its effective keep-alive flag and TLS gate binding.
+% local
+% -spec https_bind_req(httpreq(), boolean(), pid(), pid(), integer()) -> httpreq().
+https_bind_req(Req, Ka, Owner, Gate, Epoch) ->
+    R1 = case (maps:get(':keep-alive', Req, nil) =:= Ka) of
+        true -> Req;
+        false -> al_put(Req, ':keep-alive', Ka)
     end,
-    SupPid = maps:get(':sup', Handle, nil),
-    Lfd = maps:get(':lfd', Handle, nil),
-    Reaper = maps:get(':reaper', Handle, nil),
-    Me = self(),
-    (Reaper ! [
-    drain,
-    case maps:is_key(':acceptors', Handle) of
-        true -> maps:get(':acceptors', Handle, nil);
-        false -> 1
-    end,
-    Me
-]),
-    case maps:is_key(':listeners', Handle) of
-        true -> close_http_listeners(maps:get(':listeners', Handle, nil));
-        false -> acr_net:acr_tcp_close(Lfd)
-    end,
-    receive
-        ['reaper-drained', P] when (P =:= Reaper) -> true
-    after 5000 ->
-        nil
-    end,
-    (SupPid ! [stop, Me]),
-    AcceptorsStopped = receive
-        ['sup-stopped', P_1] when (P_1 =:= SupPid) -> true
-    after 5000 ->
-        nil
-    end,
-    (Reaper ! [stop, Me]),
-    ReaperStopped = receive
-        ['reaper-stopped', P_2] when (P_2 =:= Reaper) -> true
-    after 5000 ->
-        nil
-    end,
-    true.
+    al_put(al_put(al_put(R1, ':tls-owner', Owner), ':tls-gate', Gate), ':tls-epoch', Epoch).
 
 %% Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
 %% connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
 %% gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
 % local
 % !caps: (!io !actors !e)
-% -spec https_conn_serve_loop(acr_tls:tlsconnection(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), pid() | nil, integer()) -> acr_tls:tlsconnection() | nil.
+% -spec https_conn_serve_loop(acr_tls:tlsconnection(), string(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), pid() | nil, integer()) -> acr_tls:tlsconnection() | nil.
 https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
     case (RemReqs =< 0) of
         true -> Conn;
@@ -2005,22 +2105,11 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
                         true -> tls_gate_spawn(Me);
                         false -> Gate0
                     end,
-                    Req1 = case (0 =:= 1) of
-                        true -> req;
-                        false -> Req0
-                    end,
                     NextBuf = al_at(Rr, 3),
-                    Ka = case al_truthy(maps:get(':keep-alive', Req1, nil)) of true -> (RemReqs > 1); false -> nil end,
-                    Req2 = case (maps:get(':keep-alive', Req1, nil) =:= Ka) of
-                        true -> Req1;
-                        false -> al_put(Req1, ':keep-alive', Ka)
-                    end,
-                    Req = al_put(al_put(al_put(Req2, ':tls-owner', Me), ':tls-gate', Gate), ':tls-epoch', Epoch),
+                    Ka = case al_truthy(maps:get(':keep-alive', Req0, nil)) of true -> (RemReqs > 1); false -> nil end,
+                    Req = https_bind_req(Req0, Ka, Me, Gate, Epoch),
                     HeadP = (maps:get(':method', Req, nil) =:= "HEAD"),
-                    Resp = case (0 =:= 1) of
-                        true -> resp;
-                        false -> Handler(Req)
-                    end,
+                    Resp = Handler(Req),
                     Tmo = maps:get(':write-timeout-ms', Cfg, nil),
                     Nonce = sys_time_ns(),
                     Closed = tls_gate_request(
@@ -2042,32 +2131,57 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
                             false -> case (al_truthy(Ka) andalso
                                 al_truthy(al_at(Closed, 2)) andalso
                                 is_map(Resp) andalso
-                                al_truthy(maps:get(':streamed', Resp, nil)) andalso
-                                al_truthy(maps:get(':keep-alive', Resp, nil))) of
+                                maps:is_key(':streamed', Resp) andalso
+                                (not al_null(maps:get(':streamed', Resp, nil))) andalso
+                                maps:is_key(':keep-alive', Resp) andalso
+                                (not al_null(maps:get(':keep-alive', Resp, nil)))) of
                                 true -> https_conn_serve_loop(Cf, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Gate, al_wrap((Epoch + 1)));
                                 false -> Cf
                             end
                         end;
                         false -> case (not (Outcome =:= free)) of
                             true -> nil;
-                            false -> case (is_map(Resp) andalso al_truthy(maps:get(':streamed', Resp, nil))) of
-                                true -> nil;
-                                false -> case is_map(Resp) of
-                                    true -> Ka2 = case al_truthy(Ka) of
-                                        true ->
-                                            ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
-                                                (not al_truthy(resp_closes_conn_p(Resp))));
+                            false -> case (not is_map(Resp)) of
+                                true -> tls_write_http_response(C1, acr_http_text(500, "Invalid Handler Response"), nil, nil);
+                                false -> case (maps:is_key(':streamed', Resp) andalso (not al_null(maps:get(':streamed', Resp, nil)))) of
+                                    true -> nil;
+                                    false -> S0 = case maps:is_key(':status', Resp) of
+                                        true -> maps:get(':status', Resp, nil);
+                                        false -> 200
+                                    end,
+                                    Status = case (is_number(S0) andalso (not is_float(S0))) of
+                                        true -> al_int(S0);
+                                        false -> 200
+                                    end,
+                                    H0 = case maps:is_key(':headers', Resp) of
+                                        true -> maps:get(':headers', Resp, nil);
                                         false -> nil
                                     end,
-                                    C2 = tls_write_http_response(C1, Resp, Ka2, HeadP),
+                                    Hdrs = case is_map(H0) of
+                                        true -> coerce_resp_hdrs(H0);
+                                        false -> #{}
+                                    end,
+                                    B0 = case maps:is_key(':body', Resp) of
+                                        true -> maps:get(':body', Resp, nil);
+                                        false -> ""
+                                    end,
+                                    Body = case is_list(B0) of
+                                        true -> B0;
+                                        false -> ""
+                                    end,
+                                    Ka2 = case al_truthy(Ka) of
+                                        true ->
+                                            ((not al_truthy(status_interim_p(Status))) andalso (not al_truthy(hdrs_closes_conn_p(Hdrs))));
+                                        false -> nil
+                                    end,
+                                    C2 = tls_write_http_response_parts(C1, Status, Hdrs, Body, Ka2, HeadP),
                                     case (C2 =:= nil orelse C2 =:= []) of
                                         true -> nil;
                                         false -> case al_truthy(Ka2) of
                                             true -> https_conn_serve_loop(C2, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Gate, al_wrap((Epoch + 1)));
                                             false -> C2
                                         end
-                                    end;
-                                    false -> tls_write_http_response(C1, acr_http_text(500, "Invalid Handler Response"), nil, nil)
+                                    end
                                 end
                             end
                         end
@@ -2080,11 +2194,11 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
 %% keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
 % local
 % !caps: (!io !fs-ro !actors !e)
-% -spec https_conn_actor(integer(), acr_tls:tlsservercfg() | nil, fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
-https_conn_actor(Cfd, Tcfg, Handler, Cfg, Reaper) ->
+% -spec https_conn_actor(integer(), acr_tls:tlsservercfg() | nil, fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), pid()) -> atom().
+https_conn_actor(Cfd, Tcfg, Handler, Cfg, HsTmo, Reaper) ->
     Conn = case (Tcfg =:= nil orelse Tcfg =:= []) of
         true -> nil;
-        false -> acr_tls:acr_tls_accept_fd_opts(Cfd, Tcfg, maps:get(':handshake-timeout-ms', Cfg, nil))
+        false -> acr_tls:acr_tls_accept_fd_opts(Cfd, Tcfg, HsTmo)
     end,
     case (Conn =:= nil orelse Conn =:= []) of
         true ->
@@ -2152,21 +2266,21 @@ https_reaper_await_downs(Active, DeadlineNs) ->
 %% so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
 % local
 % !caps: (!io !fs-ro !actors !e)
-% -spec https_reaper_loop(acr_tls:tlsservercfg() | nil, fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
-https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, Active) ->
+% -spec https_reaper_loop(acr_tls:tlsservercfg() | nil, fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), pid(), #{pid() => integer()}) -> atom().
+https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, Active) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
     case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'accept-fd')) of
         true -> Cfd = al_nth(1, Msg),
-        Cpid = spawn(fun() -> al_apply(fun() -> https_conn_actor(Cfd, Tcfg, Handler, Cfg, ReaperSelf) end, nil) end),
+        Cpid = spawn(fun() -> al_apply(fun() -> https_conn_actor(Cfd, Tcfg, Handler, Cfg, HsTmo, ReaperSelf) end, nil) end),
         erlang:monitor(process, Cpid),
-        https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, al_put(Active, Cpid, Cfd));
+        https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, al_put(Active, Cpid, Cfd));
         false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
             true -> Cpid_1 = al_nth(1, Msg),
             NextActive = case maps:is_key(Cpid_1, Active) of
                 true -> maps:remove(Cpid_1, Active);
                 false -> Active
             end,
-            https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, NextActive);
+            https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, NextActive);
             false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
                 true -> Cpid_2 = al_nth(1, Msg),
                 Reason = al_nth(2, Msg),
@@ -2176,19 +2290,19 @@ https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, Active) ->
                             true -> acr_net:acr_tcp_close(maps:get(Cpid_2, Active, nil));
                             false -> nil
                         end,
-                        https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
-                    false -> https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, Active)
+                        https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, maps:remove(Cpid_2, Active));
+                    false -> https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, Active)
                 end;
                 false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drain)) of
                     true -> NextActive_1 = reaper_drain(Active, al_nth(1, Msg), nil, (sys_time_ns() + 3000000000), nil),
                     (al_nth(2, Msg) ! ['reaper-drained', ReaperSelf]),
-                    https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, NextActive_1);
+                    https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, NextActive_1);
                     false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
                         true -> reaper_kill_all(Active, maps:keys(Active)),
                         https_reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
                         (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
                         stopped;
-                        false -> https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, Active)
+                        false -> https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, Active)
                     end
                 end
             end
@@ -2213,10 +2327,10 @@ https_accept_loop_actor(Lfd, Reaper, PollMs) ->
         end
     end.
 
-%% Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
+%% Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle record or nil.
 % local
 % !caps: (!io !fs-ro !actors !e)
-% -spec https_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> #{atom() => X} | nil.
+% -spec https_start_impl(integer(), fun((httpreq()) -> #{atom() => V}), string(), string(), httpstartopts() | nil) -> httpserverhandle() | nil.
 https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
     case (Lp =:= nil orelse Lp =:= []) of
@@ -2224,11 +2338,18 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
         false ->
             Lfd = al_car(Lp),
             BoundPort = al_cdr(Lp),
-            RdTmo = opt_i64(Opts, ':read-timeout-ms', 15000),
-            Cfg = #{':read-timeout-ms' => RdTmo, ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000), ':handshake-timeout-ms' => opt_i64(Opts, ':handshake-timeout-ms', RdTmo)},
-            PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
+            Cfg = build_http_cfg(Opts),
+            RdTmo = maps:get(':read-timeout-ms', Cfg, nil),
+            HsTmo = case (Opts =:= nil orelse Opts =:= []) of
+                true -> RdTmo;
+                false -> opt_i64(maps:get(':handshake-timeout-ms', Opts, nil), RdTmo)
+            end,
+            PollMs = case (Opts =:= nil orelse Opts =:= []) of
+                true -> 200;
+                false -> opt_i64(maps:get(':accept-poll-ms', Opts, nil), 200)
+            end,
             Tcfg = acr_tls:acr_tls_server_cfg_opts(CertDer, PrivSeed, #{}),
-            Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(Tcfg, Handler, Cfg, self(), #{}) end, nil) end),
+            Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, self(), #{}) end, nil) end),
             Specs = [
                 acr_supervisor:acr_child_spec(
                     'https-listener',
@@ -2241,74 +2362,70 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
             after 5000 ->
                 timeout
             end,
-            hrec(#{':lfd' => Lfd, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper, ':acceptors' => 1})
+            #{':lfd' => Lfd, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper, ':acceptors' => 1}
     end.
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 %% Returned server handle works with acr-http-port and acr-http-stop.
 % !caps: (!io !fs-ro !actors !e)
-% -spec acr_https_serve_opts(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> R.
+% -spec acr_https_serve_opts(integer(), fun((httpreq()) -> #{atom() => V}), string(), string(), httpstartopts() | nil) -> httpserverhandle() | nil.
 acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
-    Srv = case (0 =:= 1) of
-        true -> server;
-        false -> https_start_impl(Port, Handler, CertDer, PrivSeed, Opts)
-    end,
-    Srv.
+    https_start_impl(Port, Handler, CertDer, PrivSeed, Opts).
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
 % !caps: (!io !fs-ro !actors !e)
-% -spec acr_https_serve(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string()) -> R.
+% -spec acr_https_serve(integer(), fun((httpreq()) -> #{atom() => V}), string(), string()) -> httpserverhandle() | nil.
 acr_https_serve(Port, Handler, CertDer, PrivSeed) ->
     acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, #{}).
 
 %% Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
 % !caps: (!io !fs-ro !actors !dyn)
-% -spec acr_https_serve_routes_opts(integer(), list(E), string(), string(), #{atom() => U} | nil) -> R.
+% -spec acr_https_serve_routes_opts(integer(), list(E), string(), string(), httpstartopts() | nil) -> httpserverhandle() | nil.
 acr_https_serve_routes_opts(Port, Routes, CertDer, PrivSeed, Opts) ->
     acr_https_serve_opts(Port, acr_http_router(Routes), CertDer, PrivSeed, Opts).
 
 %% Starts a supervised HTTPS server dispatching routes via acr-http-router with default options.
 % !caps: (!io !fs-ro !actors !dyn)
-% -spec acr_https_serve_routes(integer(), list(E), string(), string()) -> R.
+% -spec acr_https_serve_routes(integer(), list(E), string(), string()) -> httpserverhandle() | nil.
 acr_https_serve_routes(Port, Routes, CertDer, PrivSeed) ->
     acr_https_serve_opts(Port, acr_http_router(Routes), CertDer, PrivSeed, #{}).
 
 %% Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
-%% Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil
-%% (a gradual result, like acr_net's compat API, so callers keep using it without a nil check).
+%% Supports Content-Length and Transfer-Encoding: chunked responses; returns HttpClientResp or nil.
 %% Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
 %% so caller-supplied strings can never inject extra header lines or a second pipelined request.
 % !caps: !io
-% -spec acr_http_request(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> R.
+% -spec acr_http_request(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> httpclientresp() | nil.
 acr_http_request(Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
-    Resp = case (0 =:= 1) of
-        true -> resp;
-        false -> http_request_impl(Host, Port, Method, Path, Headers, Body, TimeoutMs)
-    end,
-    Resp.
+    acr_http_client:http_request_impl(Host, Port, Method, Path, Headers, Body, TimeoutMs).
 
-%% Convenience HTTP/1.1 GET client returning response map or nil on error.
+%% Convenience HTTP/1.1 GET client returning response record or nil on error.
 % !caps: !io
-% -spec acr_http_get(string(), integer(), string()) -> R.
+% -spec acr_http_get(string(), integer(), string()) -> httpclientresp() | nil.
 acr_http_get(Host, Port, Path) ->
     acr_http_request(Host, Port, "GET", Path, #{}, "", 10000).
 
-%% Convenience HTTP/1.1 POST client returning response map or nil on error.
+%% Convenience HTTP/1.1 POST client returning response record or nil on error.
 % !caps: !io
-% -spec acr_http_post(string(), integer(), string(), #{K => U} | nil, string()) -> R.
+% -spec acr_http_post(string(), integer(), string(), #{K => U} | nil, string()) -> httpclientresp() | nil.
 acr_http_post(Host, Port, Path, Headers, Body) ->
     acr_http_request(Host, Port, "POST", Path, Headers, Body, 10000).
 
-%% Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+%% Performs a one-shot pinned HTTPS/1.1 request returning the full HttpClientResp or nil.
 %% Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
 % !caps: (!io !fs-ro)
-% -spec acr_https_fetch_pinned(string(), integer(), string(), string(), #{K => U} | nil, string(), string(), integer()) -> R.
+% -spec acr_https_fetch_pinned(string(), integer(), string(), string(), #{K => U} | nil, string(), string(), integer()) -> httpclientresp() | nil.
 acr_https_fetch_pinned(Host, Port, Method, Path, Headers, Body, ExpectedPub, TimeoutMs) ->
-    Resp = case (0 =:= 1) of
-        true -> resp;
-        false -> https_fetch_pinned_impl(Host, Port, Method, Path, Headers, Body, ExpectedPub, TimeoutMs)
-    end,
-    Resp.
+    acr_http_client:https_fetch_pinned_impl(
+        Host,
+        Port,
+        Method,
+        Path,
+        Headers,
+        Body,
+        ExpectedPub,
+        TimeoutMs
+    ).
 
 %% Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port.
 % !caps: (!io !fs-ro)
@@ -2324,11 +2441,11 @@ acr_https_connect_pinned(Host, Port, ExpectedPub, TimeoutMs) ->
             end
     end.
 
-%% Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+%% Internal implementation of acr-https-session-request returning (? (pair HttpsSession HttpClientResp)).
 %% Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
 % local
 % !caps: !io
-% -spec https_session_request_impl(httpssession(), string(), string(), #{K => U} | nil, string(), integer()) -> {httpssession(), #{atom() => V}} | nil.
+% -spec https_session_request_impl(httpssession(), string(), string(), #{K => U} | nil, string(), integer()) -> {httpssession(), httpclientresp()} | nil.
 https_session_request_impl(Sess, Method, Path, Headers, Body, TimeoutMs) ->
     ReqPath = case (is_list(Path) andalso (al_len(Path) > 0)) of
         true -> Path;
@@ -2345,12 +2462,12 @@ https_session_request_impl(Sess, Method, Path, Headers, Body, TimeoutMs) ->
             Host = httpssession_host(Sess),
             Port = httpssession_port(Sess),
             Buf = httpssession_buf(Sess),
-            Wire = format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, true),
+            Wire = acr_http_client:format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, true),
             C2 = acr_tls:acr_tls_write(Conn, Wire),
             case (C2 =:= nil orelse C2 =:= []) of
                 true -> nil;
                 false ->
-                    Rr = tls_read_http_response_loop(C2, Buf, Method, TimeoutMs, 16),
+                    Rr = acr_http_client:tls_read_http_response_loop(C2, Buf, Method, TimeoutMs, 16),
                     Resp = al_at(Rr, 1),
                     case ((al_at(Rr, 0) =:= ok) andalso (not (Resp =:= nil orelse Resp =:= []))) of
                         true -> al_cons(make_httpssession(al_at(Rr, 3), Host, Port, al_at(Rr, 2)), Resp);
@@ -2362,15 +2479,11 @@ https_session_request_impl(Sess, Method, Path, Headers, Body, TimeoutMs) ->
     end.
 
 %% Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
-%% Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+%% Returns (cons updated-session response-record) on success, or nil on error (closing the session socket).
 % !caps: !io
-% -spec acr_https_session_request(httpssession(), string(), string(), #{K => U} | nil, string(), integer()) -> R.
+% -spec acr_https_session_request(httpssession(), string(), string(), #{K => U} | nil, string(), integer()) -> {httpssession(), httpclientresp()} | nil.
 acr_https_session_request(Sess, Method, Path, Headers, Body, TimeoutMs) ->
-    Res = case (0 =:= 1) of
-        true -> res;
-        false -> https_session_request_impl(Sess, Method, Path, Headers, Body, TimeoutMs)
-    end,
-    Res.
+    https_session_request_impl(Sess, Method, Path, Headers, Body, TimeoutMs).
 
 %% Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify.
 % !caps: !io
@@ -2380,27 +2493,22 @@ acr_https_session_close(Sess) ->
 
 %% Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
 % !caps: (!io !actors !e)
-% -spec acr_http_serve_multi(integer(), fun((#{atom() => V}) -> #{atom() => W}), integer(), #{atom() => U} | nil) -> R.
+% -spec acr_http_serve_multi(integer(), fun((httpreq()) -> #{atom() => V}), integer(), httpstartopts() | nil) -> httpserverhandle() | nil.
 acr_http_serve_multi(Port, Handler, NAcceptors, Opts) ->
-    Srv = case (0 =:= 1) of
-        true -> server;
-        false ->
-            http_start_impl(
-                Port,
-                Handler,
-                Opts,
-                case (NAcceptors < 1) of
-                    true -> 1;
-                    false ->
-                        case (NAcceptors > 16) of
-                            true -> 16;
-                            false -> NAcceptors
-                        end
-                end,
-                true
-            )
-    end,
-    Srv.
+    http_start_impl(
+        Port,
+        Handler,
+        Opts,
+        case (NAcceptors < 1) of
+            true -> 1;
+            false ->
+                case (NAcceptors > 16) of
+                    true -> 16;
+                    false -> NAcceptors
+                end
+        end,
+        true
+    ).
 
 %% Closes expired entries without probing TCP or waiting for network activity.
 % local
@@ -2467,15 +2575,12 @@ pool_expire_idle(Idle, Keys, NowNs, Stop) ->
 %% Reports write completion separately so stale-cache failures are not counted as hits.
 % local
 % !caps: !io
-% -spec pool_exchange(integer(), string(), string(), integer()) -> {#{atom() => httpresponsevalue()} | nil, boolean(), boolean()}.
+% -spec pool_exchange(integer(), string(), string(), integer()) -> {httpclientresp() | nil, boolean(), boolean()}.
 pool_exchange(Fd, Wire, Method, TimeoutMs) ->
     Nw = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
     case ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))) of
         true ->
-            Result = case (0 =:= 1) of
-                true -> response;
-                false -> read_http_response_loop(Fd, "", Method, TimeoutMs, 16)
-            end,
+            Result = acr_http_client:read_http_response_loop(Fd, "", Method, TimeoutMs, 16),
             al_vec([al_car(Result), al_cdr(Result), true]);
         false -> al_vec([nil, nil, nil])
     end.
@@ -2655,7 +2760,7 @@ pool_headers_safe_p(Headers, Keys) ->
 %% Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS.
 % local
 % !caps: (!io !actors)
-% -spec pool_caller_exchange(pid(), string(), integer() | nil, string(), integer(), string(), string(), integer()) -> #{atom() => httpresponsevalue()} | nil.
+% -spec pool_caller_exchange(pid(), string(), integer() | nil, string(), integer(), string(), string(), integer()) -> httpclientresp() | nil.
 pool_caller_exchange(Pool, Key, Cached, Host, Port, Method, Wire, TimeoutMs) ->
     Clean = ((not (Cached =:= nil orelse Cached =:= [])) andalso
         al_null(acr_net:acr_tcp_read_opt(Cached, 1, 0))),
@@ -2743,7 +2848,7 @@ acr_http_pool_start(MaxIdlePerHost, IdleTimeoutMs) ->
 %% Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
 % local
 % !caps: (!io !actors)
-% -spec pool_request_impl(pid(), string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> #{atom() => httpresponsevalue()} | nil.
+% -spec pool_request_impl(pid(), string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> httpclientresp() | nil.
 pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
     ReqPath = case (al_len(Path) > 0) of
         true -> Path;
@@ -2756,7 +2861,7 @@ pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
             al_truthy(pool_headers_safe_p(Headers, maps:keys(Headers)))))) of
         true -> nil;
         false ->
-            Wire = format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, true),
+            Wire = acr_http_client:format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, true),
             Nonce = acr_net:acr_monotonic_ns(),
             Key = (Host ++ ":" ++ al_str(Port)),
             IoMs = case (TimeoutMs < 0) of
@@ -2790,13 +2895,9 @@ pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
 
 %% Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers.
 % !caps: (!io !actors)
-% -spec acr_http_pool_request(pid(), string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> R.
+% -spec acr_http_pool_request(pid(), string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> httpclientresp() | nil.
 acr_http_pool_request(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
-    Response = case (0 =:= 1) of
-        true -> response;
-        false -> pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs)
-    end,
-    Response.
+    pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs).
 
 %% Returns counts of reused, newly opened, and currently cached sockets.
 % !caps: (!io !actors)
@@ -2902,6 +3003,14 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_int(X) when is_integer(X) -> X;
+al_int(X) when is_float(X) -> trunc(X);
+al_int(S) when is_list(S) ->
+    case string:to_integer(string:trim(S, leading)) of
+        {N, _} when is_integer(N) -> N;
+        _ -> 0
+    end.
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.

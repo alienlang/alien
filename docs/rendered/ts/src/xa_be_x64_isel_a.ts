@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 127 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -768,25 +768,36 @@ export function xaBeX64EmitAluOvfCore(rrOp: unknown, cc: unknown, dRes: unknown,
   const rRes = ((dg >= 0n) ? dg : t0);
   const rFlg = ((al_truthy(matFlagP) && (fg >= 0n)) ? fg : t0);
   const st0 = (al_truthy(needT0) ? xaBeX64Emit([3n, 5n, tmp0, t0], st) : st);
-  const st1 = (
-    ((bg === rRes) && (!(al_equal(aXloc, bXloc))))
-      ? (() => {
-        const __th_1 = st0;
-        const __th_2 = xaBeX64Emit([1n, 11n, bg], __th_1);
-        const __th_3 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, __th_2);
-        return xaBeX64Emit([rrOp, rRes, 11n], __th_3);
-      })()
-      : (() => {
-        const s1 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, st0);
-        if ((bg >= 0n)) {
-          return xaBeX64Emit([rrOp, rRes, bg], s1);
-        } else {
-          const __th_1 = s1;
-          const __th_2 = xaBeX64LoadOpGpr(opB, 11n, locMap, vmap, fr, null, dataMap, __th_1);
-          return xaBeX64Emit([rrOp, rRes, 11n], __th_2);
-        }
-      })()
+  const bImm = (
+    ((rrOp === 37n) &&
+      al_eq(xaAirVOpTag(opB), sym("imm-i")) &&
+      al_truthy(xaBeX64I32Fits(xaAirVOpArg1(opB))))
+      ? xaAirVOpArg1(opB)
+      : null
   );
+  const st1 = ((!(bImm === null)) ? (
+    (ag >= 0n)
+      ? xaBeX64Emit([77n, rRes, ag, bImm], st0)
+      : (() => {
+        const __th_1 = st0;
+        const __th_2 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, __th_1);
+        return xaBeX64Emit([77n, rRes, rRes, bImm], __th_2);
+      })()
+  ) : (((bg === rRes) && (!(al_equal(aXloc, bXloc)))) ? (() => {
+    const __th_1 = st0;
+    const __th_2 = xaBeX64Emit([1n, 11n, bg], __th_1);
+    const __th_3 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, __th_2);
+    return xaBeX64Emit([rrOp, rRes, 11n], __th_3);
+  })() : (() => {
+    const s1 = xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, null, dataMap, st0);
+    if ((bg >= 0n)) {
+      return xaBeX64Emit([rrOp, rRes, bg], s1);
+    } else {
+      const __th_1 = s1;
+      const __th_2 = xaBeX64LoadOpGpr(opB, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit([rrOp, rRes, 11n], __th_2);
+    }
+  })()));
   const st2 = ((dg < 0n) ? xaBeX64StoreGpr(dRes, rRes, st1) : st1);
   const st4 = (
     (!al_truthy(matFlagP))
@@ -3912,5 +3923,28 @@ export function xaBeX64EmitCallExt(dsts: unknown, args: unknown, locMap: unknown
       return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st4);
     }
   }
+}
+
+/**
+ * `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+ * xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+ * returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+ * commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+ */
+export function xaBeX64EmitFminmax(opstr: unknown, d0Xloc: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  return xaBeX64EmitXmmBinopEx(
+    (al_equal(opstr, "l.fmin") ? 184n : 185n),
+    d0Xloc,
+    nth(0n, args),
+    nth(1n, args),
+    locMap,
+    vmap,
+    fr,
+    dataMap,
+    st,
+    "f64",
+    null,
+    null
+  );
 }
 

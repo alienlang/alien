@@ -1858,7 +1858,9 @@ func xaAirRaBridgeIsX642addrP(opstr any) any {
 		alEqual(opstr, "l.fadd") ||
 		alEqual(opstr, "l.fsub") ||
 		alEqual(opstr, "l.fmul") ||
-		alEqual(opstr, "l.fdiv"))
+		alEqual(opstr, "l.fdiv") ||
+		alEqual(opstr, "l.fmin") ||
+		alEqual(opstr, "l.fmax"))
 }
 
 // Resolves an AIR instruction's destination names to their MIR vreg IDs.

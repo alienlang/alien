@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 113 fns, 15 structs | 60 effectful]
+% [Alien pure view (erlang) | 112 fns, 15 structs | 60 effectful]
 % effects: spawn=2
 -module(acr_observer).
 -export([obs_json_escape/1, obs_html_escape/1, observer_default_opts/0, observer_port/1, observer_ws_port/1, observer_kill_token/1, observer_pid/1, observer_start_opts_with_token/3, observer_start_opts/2, observer_start/1, observer_stop/1, observer_register/5, observer_unregister/2, observer_record_metric/4, observer_record_event/6, observer_processes/1, observer_process_info/2, observer_summary/1, observer_internals/1, observer_register_supervisor/8, observer_unregister_supervisor/2, observer_record_restart/3, observer_tree/1, observer_events/1]).
--export_type([obstargetpid/0, httpsrvhandle/0]).
+-export_type([obstargetpid/0]).
 
 %% Configuration options for an ACR observer instance.
 %% allow-kill defaults to nil (fail-closed) so POST /api/kill is disabled unless explicitly opted in.
@@ -45,9 +45,6 @@
 
 %% Typed actor handle stored for observed actors and supervisors.
 -type obstargetpid() :: pid().
-
-%% Opaque HTTP server handle map returned by lib/acr_http.aln.
--type httpsrvhandle() :: #{atom() => integer() | obstargetpid()}.
 
 %% Messages sent from the observer engine to a per-client WebSocket pusher actor.
 %% -type wssubcmd() :: {wspushjson, string()} | {wssubstop}.
@@ -2170,9 +2167,9 @@ render_dashboard_html(Opts, WsPort, KillToken) ->
         ]
     ).
 
-%% Build an HTTP response map with standard security headers and JSON content-type.
+%% Build an HTTP response record with standard security headers and JSON content-type.
 % local
-% -spec http_json_resp(integer(), string()) -> #{atom() => W}.
+% -spec http_json_resp(integer(), string()) -> acr_http:httpresp().
 http_json_resp(Status, Body) ->
     acr_http:acr_http_response(
         Status,
@@ -2180,9 +2177,9 @@ http_json_resp(Status, Body) ->
         Body
     ).
 
-%% Build an HTML HTTP response map with XSS-safe headers.
+%% Build an HTML HTTP response record with XSS-safe headers.
 % local
-% -spec http_html_resp(integer(), string()) -> #{atom() => W}.
+% -spec http_html_resp(integer(), string()) -> acr_http:httpresp().
 http_html_resp(Status, Body) ->
     acr_http:acr_http_response(
         Status,
@@ -2190,17 +2187,14 @@ http_html_resp(Status, Body) ->
         Body
     ).
 
-%% Extract string field k from an HTTP request map with "" fallback.
+%% Extract lowercase HTTP header hname from request record req, returning "" if absent.
 % local
-% -spec req_str(#{atom() => V}, atom()) -> string().
-req_str(Req0, K) ->
-    Req = case (0 =:= 1) of
-        true -> req;
-        false -> Req0
-    end,
-    case maps:is_key(K, Req) of
+% -spec req_header(acr_http:httpreq(), string()) -> string().
+req_header(Req, Hname) ->
+    Hdrs = maps:get(':headers', Req, nil),
+    case maps:is_key(Hname, Hdrs) of
         true ->
-            Val = maps:get(K, Req, nil),
+            Val = maps:get(Hname, Hdrs, nil),
             case is_list(Val) of
                 true -> Val;
                 false -> ""
@@ -2208,50 +2202,16 @@ req_str(Req0, K) ->
         false -> ""
     end.
 
-%% Extract lowercase HTTP header hname from request map req0, returning "" if absent.
+%% Report whether request record req carries header hname at all, so an empty value is told apart from absence.
 % local
-% -spec req_header(#{atom() => V}, string()) -> string().
-req_header(Req0, Hname) ->
-    Req = case (0 =:= 1) of
-        true -> req;
-        false -> Req0
-    end,
-    case maps:is_key(':headers', Req) of
-        true ->
-            Hdrs = maps:get(':headers', Req, nil),
-            case (is_map(Hdrs) andalso maps:is_key(Hname, Hdrs)) of
-                true ->
-                    Val = maps:get(Hname, Hdrs, nil),
-                    case is_list(Val) of
-                        true -> Val;
-                        false -> ""
-                    end;
-                false -> ""
-            end;
-        false -> ""
-    end.
-
-%% Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
-% local
-% -spec req_has_header(#{atom() => V}, string()) -> boolean().
-req_has_header(Req0, Hname) ->
-    Req = case (0 =:= 1) of
-        true -> req;
-        false -> Req0
-    end,
-    case maps:is_key(':headers', Req) of
-        true ->
-            begin
-                Hdrs = maps:get(':headers', Req, nil),
-                (is_map(Hdrs) andalso maps:is_key(Hname, Hdrs))
-            end;
-        false -> nil
-    end.
+% -spec req_has_header(acr_http:httpreq(), string()) -> boolean().
+req_has_header(Req, Hname) ->
+    maps:is_key(Hname, maps:get(':headers', Req, nil)).
 
 %% Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
 % local
 % !caps: (!actors !try)
-% -spec http_json_rpc_resp(pid(), integer(), obscmd()) -> #{atom() => W}.
+% -spec http_json_rpc_resp(pid(), integer(), obscmd()) -> acr_http:httpresp().
 http_json_rpc_resp(Engine, Ref, Cmd) ->
     Body = rpc_json_opt(Engine, Ref, Cmd, 1500),
     case (Body =:= nil orelse Body =:= []) of
@@ -2262,7 +2222,7 @@ http_json_rpc_resp(Engine, Ref, Cmd) ->
 %% Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
 % local
 % !caps: (!io !actors !try)
-% -spec handle_http_kill(pid(), obsopts(), string(), string(), string(), string()) -> #{atom() => W}.
+% -spec handle_http_kill(pid(), obsopts(), string(), string(), string(), string()) -> acr_http:httpresp().
 handle_http_kill(Engine, Opts, KillToken, Query, Origin, ReqTok) ->
     case (not al_truthy(obsopts_allow_kill(Opts))) of
         true -> http_json_resp(403, "{\"ok\":false,\"error\":\"kill_disabled\"}");
@@ -2302,11 +2262,11 @@ handle_http_kill(Engine, Opts, KillToken, Query, Origin, ReqTok) ->
 %% A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
 % local
 % !caps: (!io !actors !try)
-% -spec obs_http_dispatch(pid(), obsopts(), string(), string(), #{atom() => V}) -> #{atom() => W}.
+% -spec obs_http_dispatch(pid(), obsopts(), string(), string(), acr_http:httpreq()) -> acr_http:httpresp().
 obs_http_dispatch(Engine, Opts, KillToken, HtmlBody, Req) ->
-    Method = req_str(Req, ':method'),
-    Path = req_str(Req, ':path'),
-    Query = req_str(Req, ':query'),
+    Method = maps:get(':method', Req, nil),
+    Path = maps:get(':path', Req, nil),
+    Query = maps:get(':query', Req, nil),
     case (not al_truthy(host_header_ok_p(req_has_header(Req, "host"), req_header(Req, "host")))) of
         true -> http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}");
         false -> case ((Method =:= "GET") andalso (Path =:= "/")) of
@@ -2581,7 +2541,10 @@ observer_start_opts_with_token(Port, Opts, KillToken) ->
                     HttpSrv = acr_http:acr_http_start(
                         Port,
                         fun(Req) -> obs_http_dispatch(Router, Opts, ActiveToken, HtmlBody, Req) end,
-                        #{':read-timeout-ms' => obsopts_read_timeout_ms(Opts)}
+                        begin
+                            Hopts = #{':read-timeout-ms' => obsopts_read_timeout_ms(Opts)},
+                            Hopts
+                        end
                     ),
                     case (HttpSrv =:= nil orelse HttpSrv =:= []) of
                         true ->
@@ -2632,12 +2595,8 @@ observer_stop(O) ->
     Me = self(),
     WsSrv = observer_ws_srv(O),
     Router = observer_router(O),
-    Hs = case (0 =:= 1) of
-        true -> hs;
-        false -> observer_http_srv(O)
-    end,
     Sref = next_rpc_ref(),
-    acr_http:acr_http_stop(Hs),
+    acr_http:acr_http_stop(observer_http_srv(O)),
     case (WsSrv =:= nil orelse WsSrv =:= []) of
         true -> nil;
         false -> acr_ws:acr_ws_stop(WsSrv)

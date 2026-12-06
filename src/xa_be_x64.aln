@@ -962,6 +962,7 @@
         (equal op "l.xchg") (equal op "l.xadd") (equal op "l.cas")
         (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fsqrt")
         (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
+        (equal op "l.fmin") (equal op "l.fmax")
         (equal op "l.fcmp") (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64")
         (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32")
         (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")
@@ -1923,7 +1924,10 @@
     (99 (cond ((equal op "l.cas") 19) ((equal op "l.cycles") 16) (t 0)))
     (111 (if (equal op "l.or") 8 0))
     (120 (if (equal op "l.xor") 8 0))
-    (102 (if (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")) 8 0))
+    (102 (if (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fmin")
+                 (equal op "l.fmax"))
+           8
+           0))
     (112 (if (equal op "l.ptr.add") 8 0))
     (else 0)))
 

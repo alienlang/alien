@@ -81,6 +81,10 @@ def xa_word_builtin_info(name):
         return [4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"]
     elif al_equal(name, "bytes-aes128-gcm-open"):
         return [4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"]
+    elif al_equal(name, "bytes-aes256-gcm-seal"):
+        return [4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"]
+    elif al_equal(name, "bytes-aes256-gcm-open"):
+        return [4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"]
     elif al_equal(name, "bytes-chacha20-poly1305-seal"):
         return [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
     elif al_equal(name, "bytes-chacha20-poly1305-open"):
@@ -132,6 +136,8 @@ def xa_word_aead4_p(hn):
         hn,
         "bytes-aes128-gcm-seal",
         "bytes-aes128-gcm-open",
+        "bytes-aes256-gcm-seal",
+        "bytes-aes256-gcm-open",
         "bytes-chacha20-poly1305-seal",
         "bytes-chacha20-poly1305-open"
     )
@@ -157,7 +163,7 @@ def xa_word_ret_type(hn, argc):
         else:
             return 1
     elif (al_equal(argc, 4) and
-        al_truthy(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))):
+        al_truthy(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal"))):
         return "str"
     elif (al_equal(argc, 1) and al_equal(hn, "f64->bits")):
         return "int"
@@ -223,6 +229,7 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_ascii_downcase",
         "rt_b_bytes_aes128_ecb_block",
         "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_aes256_gcm_seal",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_strbuf_to_str",
         "rt_fbip_strbuf_to_str"
@@ -287,6 +294,7 @@ def xa_word_rt_nogc_p(rtn):
             "rt_aead_hw_probe",
             "rt_aead_aes128_ecb_hw",
             "rt_aead_aes128_gcm_hw",
+            "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2"
         )
     )
@@ -327,6 +335,7 @@ def xa_word_rt_arity1_p(rtn):
             "rt_aead_hw_probe",
             "rt_aead_aes128_ecb_hw",
             "rt_aead_aes128_gcm_hw",
+            "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2"
         )
     )
@@ -340,6 +349,8 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_xxh64_low",
         "rt_b_bytes_aes128_gcm_seal",
         "rt_b_bytes_aes128_gcm_open",
+        "rt_b_bytes_aes256_gcm_seal",
+        "rt_b_bytes_aes256_gcm_open",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_bytes_chacha20_poly1305_open"
     )

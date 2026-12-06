@@ -8,18 +8,19 @@
     number-to-string TLSRecord TLSMeta make-tlsmeta tlsmeta-update-owed tlsmeta-cipher tlsmeta-alpn
     tlsmeta-peer-cert TLSClientCfg make-tlsclientcfg tlsclientcfg-sni tlsclientcfg-pin tlsclientcfg-ca-pem
     tlsclientcfg-require-ca tlsclientcfg-ciphers tlsclientcfg-alpn tlsclientcfg-cert-chain tlsclientcfg-key
-    tlsclientcfg-key-kind tlsclientcfg-groups tlsclientcfg-insecure tlsclientcfg-with-insecure TLSHello TLSHandshake tls-header tls-write-record tls-seq-ok tls-seq-next
+    tlsclientcfg-key-kind tlsclientcfg-groups tlsclientcfg-insecure tlsclientcfg-with-insecure TLSHello TLSHandshake tls-header tls-plain-record tls-write-record tls-seq-ok tls-seq-next
     tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-read-record tls-strip-inner
     tls-dummy-ccs tls-hs-type-ok tls-chunk-end tls-abort tls-alpn-csv-ok tls-alpn-csv tls-alpn-wire
     tls-alpn-parse tls-alpn-select tls-build-client-hello tls-build-server-hello tls-build-server-hello-psk
     tls-ext-at tls-id-offered i64-member tls-parse-client-hello tls-ch-psk-info tls-key-scheme tls-hrr-random
     tls-build-hrr tls-parse-server-hello tls-parse-server-hello-psk
     be-words tls-negotiation-self-check tls-cert-msg-self-check tls-build-ee tls-build-cert
-    tls-build-cert-request tls-build-finished tls-client-cfg tls-opt-ms tls-client-suites tls-server-suite
+    tls-build-cert-request tls-build-finished tls-ee-cache tls-ee-cache-get
+    tls-client-cfg tls-opt-ms tls-client-suites tls-server-suite
     tls-client-identity tls-cv-context tls-ee-alpn tls-parse-cert-request tls-finished-ok tls-opt-flag
     tls-empty-cert-msg tls-max-client-chain tls-max-peer-chain tls-ticket-ok tls-ph-split HttpsWorkerMsg
     TlsHttpsReaperMsg acr-https-accept-loop HttpAcc httpacc-total httpacc-want http-acc-new http-acc-bytes
-    http-acc-push call-http-handler build-http-resp find-http-body-start parse-http-content-length
+    TlsHttpReq TlsHttpResp http-acc-push call-http-handler build-http-resp find-http-body-start parse-http-content-length
     https-wire-atom-p https-self-check https-host-header TLSPostHs
     tls-group-x25519 tls-group-hybrid tls-groups-opt tls-kem-client-share tls-kem-server-encaps tls-kem-client-decaps
     tls-record-limit tls-seq-count tls-kex-self-check tls-client-trust-ok tls-system-ca-pem tls-hello-share
@@ -67,10 +68,15 @@
   (def tls-header ((ct i64) (n i64)) -> str
     (cat (bytes-byte ct) (bytes-byte 3) (bytes-byte 3) (bytes-u16-be n)))
 
+  ;; Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
+  (def tls-plain-record ((ct i64) (body str)) -> (? str)
+    (let ((n (len body)))
+      (if (and (fx> n 0) (fx<= n 16384)) (cat (tls-header ct n) body) nil)))
+
   ;; Write a bounded nonempty TLSPlaintext record.
   (def tls-write-record ((fd i64) (ct i64) (body str)) -> (? i64) !io
-    (if (or (fx= (len body) 0) (fx> (len body) 16384)) nil
-      (acr-tcp-write fd (cat (tls-header ct (len body)) body) 10000)))
+    (let ((wire (tls-plain-record ct body)))
+      (if (null wire) nil (acr-tcp-write fd wire 10000))))
 
   ;; Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
   (def tls-seq-ok ((seq Word64)) -> bool
@@ -403,7 +409,6 @@
                             (tls-kex-mode-dhe-loop modes 1 mn))))
           (cons dhe-ok (get ext 41))))))
 
-
   ;; Require the offered TLS version, one of the offered suites and groups, and valid random; when psk-offered is
   ;; true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite group server-share psk-selected).
   (def tls-parse-server-hello-psk ((sh str) (offered (list i64)) (groups (list i64)) (psk-offered bool))
@@ -466,6 +471,24 @@
       (and (equal (tls-extract-leaf-cert (tls-cert-msg-fixture der "")) der)
            (null (tls-extract-leaf-cert (tls-cert-msg-fixture der (cat (bytes-u16-be 18) (bytes-u16-be 0)))))
            (null (tls-extract-cert-chain (tls-cert-msg-fixture der (cat (bytes-u16-be 5) (bytes-u16-be 0))))))))
+
+  ;; Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+  ;; so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+  (def- tls-ee-cache-loop ((names (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null names) (reverse acc)
+      (tls-ee-cache-loop (cdr names) (cons (cons (car names) (tls-build-ee (car names))) acc))))
+
+  ;; Cache the no-ALPN message as well as the server's configured ALPN choices.
+  (def tls-ee-cache ((names (list str))) -> (list (pair str str))
+    (cons (cons "" (tls-build-ee "")) (tls-ee-cache-loop names nil)))
+
+  ;; Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+  ;; selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+  (def tls-ee-cache-get ((cache (list (pair str str))) (alpn str)) -> str
+    (cond
+      ((null cache) (tls-build-ee alpn))
+      ((equal (car (car cache)) alpn) (cdr (car cache)))
+      (t (tls-ee-cache-get (cdr cache) alpn))))
 
   ;; Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
   (def tls-build-ee ((alpn str)) -> str
@@ -812,8 +835,42 @@
                     ((fx> (fx+ bs cl) max-len) nil)
                     (t (make-httpacc (list buf) total "" bs (fx+ bs cl)))))))))))))
 
-  ;; Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
-  (def (call-http-handler r !e) ((handler (fn ((map sym str)) (map sym r) !e)) (data str)) -> (map sym r) !e
+  ;; Request record passed to legacy HTTPS handlers (headers are not exposed by this profile).
+  (type TlsHttpReq (record (:method str) (:path str) (:query str) (:body str)))
+
+  ;; Response record accepted by build-http-resp; invalid status or header values still fail closed to 500.
+  (type TlsHttpResp
+    (record (:status :opt (or i64 str))
+            (:body :opt str)
+            (:content-type :opt str)
+            &open))
+
+  ;; Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types.
+  (def- (to-tls-resp r) ((m (map sym r))) -> TlsHttpResp
+    (let* ((st-ok (or (not (has m ':status))
+                      (let ((s (get m ':status)))
+                        (or (and (numberp s) (not (f64p s))) (stringp s)))))
+           (b-ok (or (not (has m ':body)) (stringp (get m ':body))))
+           (ct-ok (or (not (has m ':content-type)) (stringp (get m ':content-type)))))
+      (if (not (and st-ok b-ok ct-ok))
+        (map ':status -1)
+        (let* ((r0 (if (has m ':status)
+                     (let ((s (get m ':status)))
+                       (cond
+                         ((stringp s) (map ':status s))
+                         ((and (numberp s) (not (f64p s)) (>= s 100) (<= s 999)) (map ':status (int s)))
+                         (t (map ':status -1))))
+                     (map ':status 200)))
+               (r1 (if (has m ':body)
+                     (let ((b (get m ':body))) (if (stringp b) (put r0 ':body b) r0))
+                     r0))
+               (r2 (if (has m ':content-type)
+                     (let ((c (get m ':content-type))) (if (stringp c) (put r1 ':content-type c) r1))
+                     r1)))
+          r2))))
+
+  ;; Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile.
+  (def (call-http-handler r !e) ((handler (fn (TlsHttpReq) (map sym r) !e)) (data str)) -> TlsHttpResp !e
     (let* ((nl (string-find data "\r\n" 0))
            (line (if (fx< nl 0) "" (sub data 0 nl)))
            (sp1 (bytes-find-byte line 0 32))
@@ -825,7 +882,7 @@
            (query (if (fx< qpos 0) "" (sub fpath (fx+ qpos 1) (len fpath))))
            (start (find-http-body-start data 0))
            (body (if (fx< start 0) "" (sub data start (len data)))))
-      (funcall handler (map ':method method ':path path ':query query ':body body))))
+      (to-tls-resp (funcall handler (map ':method method ':path path ':query query ':body body)))))
 
   ;; Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
   (def- http-value-ok ((s str) (i i64)) -> bool
@@ -852,18 +909,18 @@
          "Content-Length: " (number-to-string (len body)) "\r\n"
          "Connection: close\r\n\r\n" body))
 
-  ;; Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-  ;; that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-  ;; request data can never split the response or inject headers.
-  (def (build-http-resp v) ((resp (map sym v))) -> str
+  ;; Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+  ;; that is not one header field value becomes a 500, so handler output that echoes request data can never
+  ;; split the response or inject headers.
+  (def build-http-resp ((resp TlsHttpResp)) -> str
     (let* ((status (if (has resp ':status) (get resp ':status) 200))
            (body (if (has resp ':body) (get resp ':body) ""))
            (ct (if (has resp ':content-type) (get resp ':content-type) "text/plain"))
-           (code (cond ((and (numberp status) (>= status 100) (<= status 999)) (int status))
+           (code (cond ((and (numberp status) (fx>= status 100) (fx<= status 999)) status)
                        ((and (stringp status) (fx= (len status) 3) (http-digits-ok status 0)
-                             (not (fx= (byte status 0) 48))) (int status))
+                             (not (fx= (byte status 0) 48))) (decimal-at status 0 0))
                        (t -1))))
-      (if (and (fx> code 0) (stringp body) (stringp ct) (fx> (len ct) 0) (http-value-ok ct 0))
+      (if (and (fx> code 0) (fx> (len ct) 0) (http-value-ok ct 0))
         (http-resp-wire code ct body)
         (http-resp-wire 500 "text/plain" "Internal Server Error"))))
 

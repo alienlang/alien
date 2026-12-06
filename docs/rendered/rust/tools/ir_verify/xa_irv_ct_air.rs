@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -775,7 +775,7 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_fbip_strbuf_push_u16") ||
         (name == "rt_fbip_strbuf_push_byte")) {
         "sbpush"
-    } else if (name == "rt_b_strbuf_to_str") {
+    } else if ((name == "rt_b_strbuf_to_str") || (name == "rt_fbip_strbuf_to_str")) {
         "sbstr"
     } else if ((name == "rt_w1d_vec_writable") ||
         (name == "rt_w1d_strbuf_writable") ||
@@ -786,6 +786,7 @@ pub fn xct_rt_kind(name: String) -> Val {
     } else if ((name == "rt_prim_oob") ||
         (name == "rt_b_error") ||
         (name == "rt_sb_stack_err") ||
+        (name == "rt_div_zero") ||
         al_truthy(&(xav_str_starts_with_p(name, "rt_err_")))) {
         "abort"
     } else {
@@ -869,7 +870,11 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         let c1 = xct_need_pub(c, a0, concat("buffer pointer passed to ", name), where_);
         let (ms, mfx) = xct_rg_read_loop(c1, xct_base_ids(a0), 8, None, true);
         let (cs, cfx) = xct_rg_read_loop(c1, xct_base_ids(a0), 24, None, true);
-        (xct_rg_put(c1, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+        (xct_rg_put(if al_truthy(&(ms)) {
+            xct_viol(c1, concat(where_, ": secret buffer length passed to ", name, " (length-dependent copy)"))
+        } else {
+            c1
+        }, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
     }
 }
 
@@ -1713,10 +1718,16 @@ pub fn xct_float_op_p(op: String) -> bool {
                             (
                                 (op == "l.fmsub") ||
                                 (
-                                    (op == "l.fcmp") ||
+                                    (op == "l.fmin") ||
                                     (
-                                        (op == "l.cvt.i64.f64") ||
-                                        ((op == "l.cvt.f64.i64") || ((op == "l.cvt.f32.f64") || (op == "l.cvt.f64.f32")))
+                                        (op == "l.fmax") ||
+                                        (
+                                            (op == "l.fcmp") ||
+                                            (
+                                                (op == "l.cvt.i64.f64") ||
+                                                ((op == "l.cvt.f64.i64") || ((op == "l.cvt.f32.f64") || (op == "l.cvt.f64.f32")))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -1878,13 +1889,33 @@ pub fn xct_eval_inst(c: XaiCfgMap, ins: Val) -> XaiCfgMap {
     }
 }
 
-/// Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+/// True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+pub fn xct_fix_mul_no_ovf_p(a: Val, b: Val) -> bool {
+    if al_truthy(&(xct_fx(a))) {
+        (if al_truthy(&(xct_known_p(b))) { ((xct_ko(b) >= 0) && (xct_ko(b) <= 8)) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+/// (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 pub fn xct_eval_multi(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) -> Val {
     let avs = xct_opnds(c, args);
-    if al_truthy(&(xct_all_p(avs))) {
-        xct_def_dsts(c, dsts, xct_data(avs))
-    } else {
+    if (!al_truthy(&(xct_all_p(avs)))) {
         c
+    } else if ((op == "l.mul.ovf") &&
+        (xav_list_len(dsts) == 2) &&
+        (xav_list_len(avs) == 2) &&
+        (al_truthy(&(xct_fix_mul_no_ovf_p(nth(0, avs), nth(1, avs)))) ||
+            al_truthy(&(xct_fix_mul_no_ovf_p(nth(1, avs), nth(0, avs)))))) {
+        let a = nth(0, avs);
+        let b = nth(1, avs);
+        let prod = (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) });
+        let c1 = xct_def(c, head(nth(0, dsts)), prod);
+        xct_def(c1, head(nth(1, dsts)), xct_const(0))
+    } else {
+        xct_def_dsts(c, dsts, xct_data(avs))
     }
 }
 
@@ -2334,9 +2365,11 @@ pub fn xct_get_parsed(c: XaiCfgMap, name: String) -> Val {
     }
 }
 
-/// Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+/// Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+/// once a function has many contexts, bounding recursion: the widened values range over a finite set.
 pub fn xct_widen(v: Val) -> Val {
-    xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v))
+    let p = xct_po(v);
+    xct_with_po(xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v)), (if (numberp(p) && (p >= 0) && (p < 8)) { p } else { None }))
 }
 
 /// Serialize an argument list into a context key suffix.
