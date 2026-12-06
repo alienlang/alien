@@ -1,0 +1,3988 @@
+// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alDel(m map[any]any, k any) map[any]any {
+	out := make(map[any]any, len(m))
+	for mk, mv := range m { if mk != k { out[mk] = mv } }
+	return out
+}
+
+// Straight-line proof that caller-saved GPR `r` (`0..7`) is overwritten before read at the start of `xs` (never crosses branches/calls/labels).
+// local
+func xaBeA64SwRegDeadBodyP(xs any, r any, fuel any) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if alTruthy(xaBeA64PeepKillsGprP(ins, r)) {
+			return true
+		} else if alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbnz"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz"), alSym("tbnz"), alSym("tbz-far"), alSym("tbnz-far"), alSym("bl"), alSym("blr"), alSym("br"), alSym("ret"), alSym("svc"), alSym("brk"):
+				return true
+			default:
+				return nil
+			}
+		}()) {
+			return nil
+		} else if alTruthy(xaBeA64PeepNotReadsGprP(ins, r)) {
+			return xaBeA64SwRegDeadBodyP(alTail(xs), r, alWrap((fuel - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Skip leading labels at a target tail and test whether caller-saved GPR `r` is overwritten before any read.
+// local
+func xaBeA64SwRegDeadAtP(xs any, r any) any {
+	body := xaBeA64PeepFirstNonlblTail(xs)
+	if (body == nil) {
+		return nil
+	} else {
+		return xaBeA64SwRegDeadBodyP(body, r, 8)
+	}
+}
+
+// Return true if any restore `(mov-rr _ s)` in `rs` reads GPR `r`.
+// local
+func xaBeA64SwRestoresReadP(rs any, r any) any {
+	if (rs == nil) {
+		return nil
+	} else if (alEq(alHead(alHead(rs)), alSym("mov-rr")) && (nth(2, alHead(rs)) == r)) {
+		return true
+	} else {
+		return xaBeA64SwRestoresReadP(alTail(rs), r)
+	}
+}
+
+// Drop dead caller-saved (`x0..x7`) rename restores whose destination is proven overwritten before read at `target-xs`.
+// local
+func xaBeA64SwPruneRestores(rs any, targetXs any, acc any) any {
+	if (rs == nil) {
+		return reverse(acc)
+	} else if (targetXs == nil) {
+		return xaAppendFast(reverse(acc), rs)
+	} else {
+		ins := alHead(rs)
+		r1 := alTail(rs)
+		if (alEq(alHead(ins), alSym("mov-rr")) &&
+			(nth(1, ins) >= 0) &&
+			(nth(1, ins) <= 7) &&
+			(!(alTruthy(xaBeA64SwRestoresReadP(r1, nth(1, ins))))) &&
+			alTruthy(xaBeA64SwRegDeadAtP(targetXs, nth(1, ins)))) {
+			return xaBeA64SwPruneRestores(r1, targetXs, acc)
+		} else {
+			return xaBeA64SwPruneRestores(r1, targetXs, alCons(ins, acc))
+		}
+	}
+}
+
+// Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
+// If a `'framed` branch targets `rem-lbl` (with identical `restores`), it jumps directly to shared `fall-lbl` on `pro`.
+func xaBeA64SwRewritePfx(xs any, pro any, remLbl any, fallLbl any, fallRestores any, fullRest any, stubLblM any, hrefM any, cmod any, pfxAcc any, stubsAcc any) any {
+	if (xs == nil) {
+		return []any{reverse(pfxAcc), reverse(stubsAcc), hrefM, cmod}
+	} else {
+		it := alHead(xs)
+		if alEq(alHead(it), alSym("sw-br")) {
+			brIns := nth(1, it)
+			tgt := nth(2, it)
+			stub := nth(3, it)
+			stag := func() any { if pairp(stub) { return alHead(stub) }; return nil }()
+			hc := alGet(hrefM, tgt)
+			href1 := func() any { if alEq(stag, alSym("framed")) { return hrefM }; return alPut(hrefM, tgt, func() any { if (hc == nil) { return 1 }; return alWrap((hc + 1)) }()) }()
+			if alEq(stag, alSym("framed")) {
+				if ((!(remLbl == nil)) &&
+					(!(fallLbl == nil)) &&
+					alEqual(nth(1, stub), remLbl) &&
+					alEqual(nth(2, stub), fallRestores)) {
+					return xaBeA64SwRewritePfx(
+						alTail(xs),
+						pro,
+						remLbl,
+						fallLbl,
+						fallRestores,
+						fullRest,
+						stubLblM,
+						href1,
+						cmod,
+						alCons(xaBeA64SwRetargetBr(brIns, fallLbl), pfxAcc),
+						stubsAcc,
+					)
+				} else {
+					lp := xaCmodLabel(".Lswp_", cmod)
+					plbl := alHead(lp)
+					cmod1 := alTail(lp)
+					rm1 := xaBeA64SwPruneRestores(nth(2, stub), xaBeA64SwFindLblTail(fullRest, nth(1, stub)), nil)
+					st1 := alCons([]any{alSym("b"), nth(1, stub)}, xaRevPrepend(rm1, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, stubsAcc))))
+					return xaBeA64SwRewritePfx(
+						alTail(xs),
+						pro,
+						remLbl,
+						fallLbl,
+						fallRestores,
+						fullRest,
+						stubLblM,
+						href1,
+						cmod1,
+						alCons(xaBeA64SwRetargetBr(brIns, plbl), pfxAcc),
+						st1,
+					)
+				}
+			} else if alEq(stag, alSym("split")) {
+				lp := xaCmodLabel(".Lsw_", cmod)
+				slbl := alHead(lp)
+				cmod1 := alTail(lp)
+				lp2 := xaCmodLabel(".Lswp_", cmod1)
+				plbl := alHead(lp2)
+				cmod2 := alTail(lp2)
+				rm1 := xaBeA64SwPruneRestores(nth(5, stub), xaBeA64SwFindLblTail(fullRest, nth(3, stub)), nil)
+				st1 := xaRevPrepend(
+					nth(4, stub),
+					alCons(xaBeA64SwRetargetBr(nth(2, stub), plbl), xaRevPrepend(nth(1, stub), alCons([]any{alSym("lbl"), slbl}, stubsAcc))),
+				)
+				st2 := alCons([]any{alSym("b"), nth(3, stub)}, xaRevPrepend(rm1, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, st1))))
+				return xaBeA64SwRewritePfx(
+					alTail(xs),
+					pro,
+					remLbl,
+					fallLbl,
+					fallRestores,
+					fullRest,
+					stubLblM,
+					href1,
+					cmod2,
+					alCons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc),
+					st2,
+				)
+			} else if alEq(stag, alSym("exit2")) {
+				lp := xaCmodLabel(".Lsw_", cmod)
+				slbl := alHead(lp)
+				cmod1 := alTail(lp)
+				em := xaBeA64SwEmitSteps(
+					nth(1, stub),
+					pro,
+					cmod1,
+					map[any]any{},
+					[]any{[]any{alSym("lbl"), slbl}},
+					stubsAcc,
+				)
+				st1 := xaRevPrepend(nth(2, stub), nth(0, em))
+				sa1 := xaAppendFast(st1, nth(1, em))
+				return xaBeA64SwRewritePfx(
+					alTail(xs),
+					pro,
+					remLbl,
+					fallLbl,
+					fallRestores,
+					fullRest,
+					stubLblM,
+					href1,
+					nth(2, em),
+					alCons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc),
+					sa1,
+				)
+			} else if alEq(stag, alSym("inv-split")) {
+				lp := xaCmodLabel(".Lsw_", cmod)
+				slbl := alHead(lp)
+				cmod1 := alTail(lp)
+				lp2 := xaCmodLabel(".Lswp_", cmod1)
+				plbl := alHead(lp2)
+				cmod2 := alTail(lp2)
+				rm1 := xaBeA64SwPruneRestores(nth(3, stub), xaBeA64SwFindLblTail(fullRest, nth(1, stub)), nil)
+				em := xaBeA64SwEmitSteps(
+					nth(2, stub),
+					pro,
+					cmod2,
+					map[any]any{},
+					[]any{[]any{alSym("lbl"), slbl}},
+					stubsAcc,
+				)
+				st1 := alCons([]any{alSym("b"), plbl}, nth(0, em))
+				sa1 := xaAppendFast(st1, nth(1, em))
+				sa2 := alCons([]any{alSym("b"), nth(1, stub)}, xaRevPrepend(rm1, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, sa1))))
+				return xaBeA64SwRewritePfx(
+					alTail(xs),
+					pro,
+					remLbl,
+					fallLbl,
+					fallRestores,
+					fullRest,
+					stubLblM,
+					href1,
+					nth(2, em),
+					alCons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc),
+					sa2,
+				)
+			} else {
+				key := alCons(tgt, stub)
+				if alHas(stubLblM, key) {
+					return xaBeA64SwRewritePfx(
+						alTail(xs),
+						pro,
+						remLbl,
+						fallLbl,
+						fallRestores,
+						fullRest,
+						stubLblM,
+						href1,
+						cmod,
+						alCons(xaBeA64SwRetargetBr(brIns, alGet(stubLblM, key)), pfxAcc),
+						stubsAcc,
+					)
+				} else {
+					lp := xaCmodLabel(".Lsw_", cmod)
+					slbl := alHead(lp)
+					cmod1 := alTail(lp)
+					st1 := xaRevPrepend(stub, alCons([]any{alSym("lbl"), slbl}, stubsAcc))
+					return xaBeA64SwRewritePfx(
+						alTail(xs),
+						pro,
+						remLbl,
+						fallLbl,
+						fallRestores,
+						fullRest,
+						alPut(stubLblM, key, slbl),
+						href1,
+						cmod1,
+						alCons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc),
+						st1,
+					)
+				}
+			}
+		} else {
+			return xaBeA64SwRewritePfx(
+				alTail(xs),
+				pro,
+				remLbl,
+				fallLbl,
+				fallRestores,
+				fullRest,
+				stubLblM,
+				hrefM,
+				cmod,
+				alCons(it, pfxAcc),
+				stubsAcc,
+			)
+		}
+	}
+}
+
+// Build the set of original exit labels rendered completely dead after hoisting (all refs hoisted, no fall-in, no inner lbl).
+func xaBeA64SwDeadLbls(ks any, hrefM any, refM any, fallM any, cleanM any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		l := alHead(ks)
+		hc := alGet(hrefM, l)
+		rc := alGet(refM, l)
+		eb := alGet(cleanM, l)
+		return xaBeA64SwDeadLbls(
+			alTail(ks),
+			hrefM,
+			refM,
+			fallM,
+			cleanM,
+			func() any {
+				if (alTruthy(xaBeA64PeepLocalLblP(l)) &&
+					(!(alHas(fallM, l))) &&
+					(!(eb == nil)) &&
+					(alEq(nth(0, eb), alSym("ret")) ||
+						alEq(nth(0, eb), alSym("tail")) ||
+						alEq(nth(0, eb), alSym("trap"))) &&
+					(!(alTruthy(nth(4, eb)))) &&
+					(!(hc == nil)) &&
+					(!(rc == nil)) &&
+					(hc == rc)) {
+					return alPut(acc, l, true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Strip completely dead single-block exit bodies for labels in `dead-m` from `rem`, stopping before any other `(lbl ...)`.
+func xaBeA64SwDropDeadExits(xs any, deadM any, skipping any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (alTruthy(skipping) && alEq(op, alSym("lbl"))) {
+			if alHas(deadM, nth(1, ins)) {
+				return xaBeA64SwDropDeadExits(alTail(xs), deadM, true, acc)
+			} else {
+				return xaBeA64SwDropDeadExits(alTail(xs), deadM, nil, alCons(ins, acc))
+			}
+		} else if alTruthy(skipping) {
+			isEnd := (alEq(op, alSym("ret")) ||
+				alEq(op, alSym("b")) ||
+				alEq(op, alSym("b-far")) ||
+				alEq(op, alSym("brk")) ||
+				alEq(op, alSym("br")))
+			return xaBeA64SwDropDeadExits(alTail(xs), deadM, (!alTruthy(isEnd)), acc)
+		} else if (alEq(op, alSym("lbl")) && alHas(deadM, nth(1, ins))) {
+			return xaBeA64SwDropDeadExits(alTail(xs), deadM, true, acc)
+		} else {
+			return xaBeA64SwDropDeadExits(alTail(xs), deadM, nil, alCons(ins, acc))
+		}
+	}
+}
+
+// Scan a pure entry loop starting at `(lbl hdr)` up to `(b hdr)` (<= 32 pure ops, zero `x16`/`x17`/`x19..x28`),
+// returning `(list loop-insns int-lbl-m br-tgts)` or nil.
+func xaBeA64SwScanPureLoop(xs any, hdr any, k any, intM any, tgts any, acc any) any {
+	if ((xs == nil) || (k > 32)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (alEq(op, alSym("b")) && alEqual(nth(1, ins), hdr)) {
+			return []any{reverse(alCons(ins, acc)), intM, tgts}
+		} else if (alEq(op, alSym("lbl")) && alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))) {
+			return xaBeA64SwScanPureLoop(
+				alTail(xs),
+				hdr,
+				alWrap((k + 1)),
+				alPut(intM, nth(1, ins), true),
+				tgts,
+				alCons(ins, acc),
+			)
+		} else if (!(xaBeA64SwBrInfo(ins) == nil)) {
+			bi := xaBeA64SwBrInfo(ins)
+			rr := nth(1, bi)
+			tgt := nth(2, bi)
+			if ((!alTruthy(xaBeA64PeepLocalLblP(tgt))) ||
+				((rr >= 0) && (!((alWrap(alShl(1, rr)) & 536805376) == 0)))) {
+				return nil
+			} else {
+				return xaBeA64SwScanPureLoop(
+					alTail(xs),
+					hdr,
+					alWrap((k + 1)),
+					intM,
+					alCons(tgt, tgts),
+					alCons(ins, acc),
+				)
+			}
+		} else {
+			pi := xaBeA64SwPureInfo(ins)
+			if ((!(pi == nil)) && ((alHead(pi) & 536805376) == 0) && ((alTail(pi) & 536805376) == 0)) {
+				return xaBeA64SwScanPureLoop(alTail(xs), hdr, alWrap((k + 1)), intM, tgts, alCons(ins, acc))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Find the instruction list immediately following `(lbl tgt)` in `xs`, or nil.
+func xaBeA64SwFindLblTail(xs any, tgt any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alEq(alHead(alHead(xs)), alSym("lbl")) && alEqual(nth(1, alHead(xs)), tgt)) {
+		return alTail(xs)
+	} else {
+		return xaBeA64SwFindLblTail(alTail(xs), tgt)
+	}
+}
+
+// Classify every branch target of a pure entry loop into internal, frameless exit (direct, `'exit2`, or `'inv-split`),
+// or framed target (`<= 2`); returns `(list ok-p exit-stubs-m framed-lbls)` or nil.
+func xaBeA64SwClassifyLoopTgts(tgts any, intM any, ex2M any, fullRest any, x16Ok any, x17Ok any, exitM any, frM any, frCnt any) any {
+	if (tgts == nil) {
+		if ((alLen(exitM) >= 1) && (frCnt <= 2)) {
+			return []any{true, exitM, frM}
+		} else {
+			return nil
+		}
+	} else {
+		tgt := alHead(tgts)
+		if (alHas(intM, tgt) || alHas(exitM, tgt) || alHas(frM, tgt)) {
+			return xaBeA64SwClassifyLoopTgts(alTail(tgts), intM, ex2M, fullRest, x16Ok, x17Ok, exitM, frM, frCnt)
+		} else if alHas(ex2M, tgt) {
+			st := xaBeA64SwBuildStubR6(alGet(ex2M, tgt), map[any]any{}, nil, 536608768, nil, nil)
+			if (st == nil) {
+				return nil
+			} else {
+				return xaBeA64SwClassifyLoopTgts(
+					alTail(tgts),
+					intM,
+					ex2M,
+					fullRest,
+					x16Ok,
+					x17Ok,
+					alPut(exitM, tgt, st),
+					frM,
+					frCnt,
+				)
+			}
+		} else {
+			ltail := func() any {
+				if ((alTruthy(x16Ok) || alTruthy(xaBeA64SwLblScratchDeadP(fullRest, tgt, 16))) &&
+					(alTruthy(x17Ok) || alTruthy(xaBeA64SwLblScratchDeadP(fullRest, tgt, 17)))) {
+					return xaBeA64SwFindLblTail(fullRest, tgt)
+				} else {
+					return nil
+				}
+			}()
+			inv := func() any { if (ltail == nil) { return nil }; return xaBeA64SwParseInvSplit(tgt, ltail, 0, nil, nil, 0, ex2M) }()
+			invSt := func() any { if (inv == nil) { return nil }; return xaBeA64SwBuildStubR6(inv, map[any]any{}, nil, 536608768, nil, nil) }()
+			if (!(invSt == nil)) {
+				return xaBeA64SwClassifyLoopTgts(
+					alTail(tgts),
+					intM,
+					ex2M,
+					fullRest,
+					x16Ok,
+					x17Ok,
+					alPut(exitM, tgt, invSt),
+					frM,
+					frCnt,
+				)
+			} else if ((frCnt < 2) && (!(ltail == nil))) {
+				return xaBeA64SwClassifyLoopTgts(
+					alTail(tgts),
+					intM,
+					ex2M,
+					fullRest,
+					x16Ok,
+					x17Ok,
+					exitM,
+					alPut(frM, tgt, true),
+					alWrap((frCnt + 1)),
+				)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Allocate fresh `.Lswl_*`/`.Lsw_*`/`.Lswp_*` labels for a cloned pure entry loop.
+func xaBeA64SwAllocLblMap(ks any, pfx any, cmod any, m any) any {
+	if (ks == nil) {
+		return alCons(m, cmod)
+	} else {
+		lp := xaCmodLabel(pfx, cmod)
+		nl := alHead(lp)
+		return xaBeA64SwAllocLblMap(alTail(ks), pfx, alTail(lp), alPut(m, alHead(ks), nl))
+	}
+}
+
+// Rewrite labels and branch targets inside a cloned pure entry loop using `lmap`.
+func xaBeA64SwCloneLoopInsns(xs any, lmap any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if alEq(op, alSym("lbl")) {
+			return xaBeA64SwCloneLoopInsns(
+				alTail(xs),
+				lmap,
+				alCons([]any{alSym("lbl"), alGet(lmap, nth(1, ins))}, acc),
+			)
+		} else if alEq(op, alSym("b")) {
+			return xaBeA64SwCloneLoopInsns(
+				alTail(xs),
+				lmap,
+				alCons([]any{alSym("b"), alGet(lmap, nth(1, ins))}, acc),
+			)
+		} else if (!(xaBeA64SwBrInfo(ins) == nil)) {
+			tgt := nth(2, xaBeA64SwBrInfo(ins))
+			return xaBeA64SwCloneLoopInsns(
+				alTail(xs),
+				lmap,
+				alCons(xaBeA64SwRetargetBr(ins, alGet(lmap, tgt)), acc),
+			)
+		} else {
+			return xaBeA64SwCloneLoopInsns(alTail(xs), lmap, alCons(ins, acc))
+		}
+	}
+}
+
+// Emit frameless exit stubs (flat, `'exit2`, or `'inv-split`) for a cloned pure entry loop; returns `(cons insns cmod)`.
+func xaBeA64SwEmitLoopExits(ks any, exitM any, lmap any, pro any, cmod any, acc any) any {
+	if (ks == nil) {
+		return alCons(reverse(acc), cmod)
+	} else {
+		k := alHead(ks)
+		slbl := alGet(lmap, k)
+		stub := alGet(exitM, k)
+		stag := func() any { if pairp(stub) { return alHead(stub) }; return nil }()
+		if alEq(stag, alSym("exit2")) {
+			em := xaBeA64SwEmitSteps(
+				nth(1, stub),
+				pro,
+				cmod,
+				map[any]any{},
+				[]any{[]any{alSym("lbl"), slbl}},
+				acc,
+			)
+			st1 := xaRevPrepend(nth(2, stub), nth(0, em))
+			sa1 := xaAppendFast(st1, nth(1, em))
+			return xaBeA64SwEmitLoopExits(alTail(ks), exitM, lmap, pro, nth(2, em), sa1)
+		} else if alEq(stag, alSym("inv-split")) {
+			steps := nth(2, stub)
+			s0 := alHead(steps)
+			inv0 := func() any {
+				if (pairp(s0) &&
+					pairp(alTail(steps)) &&
+					pairp(nth(2, s0)) &&
+					(!(alEq(alHead(nth(2, s0)), alSym("exit2")))) &&
+					(xaListLen(nth(2, s0)) <= 4)) {
+					return xaBeA64PeepInvertBr(nth(1, s0), 0)
+				} else {
+					return nil
+				}
+			}()
+			if (!(inv0 == nil)) {
+				lp1 := xaCmodLabel(".Lsw_", cmod)
+				rlbl := alHead(lp1)
+				lp2 := xaCmodLabel(".Lswp_", alTail(lp1))
+				plbl := alHead(lp2)
+				em := xaBeA64SwEmitSteps(
+					alTail(steps),
+					pro,
+					alTail(lp2),
+					map[any]any{},
+					[]any{[]any{alSym("lbl"), rlbl}},
+					acc,
+				)
+				fast := xaRevPrepend(
+					nth(2, s0),
+					alCons(xaBeA64SwRetargetBr(inv0, rlbl), xaRevPrepend(nth(0, s0), []any{[]any{alSym("lbl"), slbl}})),
+				)
+				restB := alCons([]any{alSym("b"), plbl}, nth(0, em))
+				sa1 := xaAppendFast(restB, xaAppendFast(fast, nth(1, em)))
+				sa2 := alCons([]any{alSym("b"), nth(1, stub)}, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, sa1)))
+				return xaBeA64SwEmitLoopExits(alTail(ks), exitM, lmap, pro, nth(2, em), sa2)
+			} else {
+				lp2 := xaCmodLabel(".Lswp_", cmod)
+				plbl := alHead(lp2)
+				em := xaBeA64SwEmitSteps(
+					steps,
+					pro,
+					alTail(lp2),
+					map[any]any{},
+					[]any{[]any{alSym("lbl"), slbl}},
+					acc,
+				)
+				st1 := alCons([]any{alSym("b"), plbl}, nth(0, em))
+				sa1 := xaAppendFast(st1, nth(1, em))
+				sa2 := alCons([]any{alSym("b"), nth(1, stub)}, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, sa1)))
+				return xaBeA64SwEmitLoopExits(alTail(ks), exitM, lmap, pro, nth(2, em), sa2)
+			}
+		} else {
+			return xaBeA64SwEmitLoopExits(
+				alTail(ks),
+				exitM,
+				lmap,
+				pro,
+				cmod,
+				xaRevPrepend(stub, alCons([]any{alSym("lbl"), slbl}, acc)),
+			)
+		}
+	}
+}
+
+// Emit framed transition stubs `<pro>; (b L_fr)` for a cloned pure entry loop.
+func xaBeA64SwEmitLoopFrs(ks any, pro any, lmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		k := alHead(ks)
+		return xaBeA64SwEmitLoopFrs(
+			alTail(ks),
+			pro,
+			lmap,
+			alCons([]any{alSym("b"), k}, xaRevPrepend(pro, alCons([]any{alSym("lbl"), alGet(lmap, k)}, acc))),
+		)
+	}
+}
+
+// Pure entry-loop frameless shrink-wrap (for flat-list loops like `bm-count-list`): clones a pure caller-saved-only
+// entry loop before `pro`, exiting framelessly on base cases and materializing `pro` lazily on the first framed branch.
+func xaBeA64SwTryPureLoop(prePro any, pro any, rest any, ex2M any, x16Ok any, x17Ok any, cmod any) any {
+	if ((rest == nil) ||
+		(!(alEq(alHead(alHead(rest)), alSym("lbl")))) ||
+		(!(alTruthy(xaBeA64PeepLocalLblP(nth(1, alHead(rest)))))) ||
+		(xaListLen(pro) > 16)) {
+		return nil
+	} else {
+		hdr := nth(1, alHead(rest))
+		sc := xaBeA64SwScanPureLoop(
+			alTail(rest),
+			hdr,
+			0,
+			alPut(map[any]any{}, hdr, true),
+			nil,
+			[]any{alHead(rest)},
+		)
+		if (sc == nil) {
+			return nil
+		} else {
+			cl := xaBeA64SwClassifyLoopTgts(
+				nth(2, sc),
+				nth(1, sc),
+				ex2M,
+				rest,
+				x16Ok,
+				x17Ok,
+				map[any]any{},
+				map[any]any{},
+				0,
+			)
+			if (cl == nil) {
+				return nil
+			} else {
+				exitM := nth(1, cl)
+				frM := nth(2, cl)
+				r1 := xaBeA64SwAllocLblMap(mapKeys(nth(1, sc)), ".Lswl_", cmod, map[any]any{})
+				r2 := xaBeA64SwAllocLblMap(mapKeys(exitM), ".Lsw_", alTail(r1), alHead(r1))
+				r3 := xaBeA64SwAllocLblMap(mapKeys(frM), ".Lswp_", alTail(r2), alHead(r2))
+				lmap := alHead(r3)
+				cloop := xaBeA64SwCloneLoopInsns(nth(0, sc), lmap, nil)
+				exPr := xaBeA64SwEmitLoopExits(mapKeys(exitM), exitM, lmap, pro, alTail(r3), nil)
+				frInsns := xaBeA64SwEmitLoopFrs(mapKeys(frM), pro, lmap, nil)
+				ir1 := xaAppendFast(
+					prePro,
+					xaAppendFast(cloop, xaAppendFast(alHead(exPr), xaAppendFast(rest, frInsns))),
+				)
+				return alCons(ir1, alTail(exPr))
+			}
+		}
+	}
+}
+
+// Verify a framed function has no escaping `x29` addresses, no `[sp, ...]` outgoing arg stores, and at least one SV `bl`
+// candidate for sibling tail-call optimization.
+func xaBeA64TcoFnOkP(xs any, svM any, hasCand any) any {
+	if (xs == nil) {
+		return hasCand
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("bl"):
+			tgt := nth(1, ins)
+			if (stringp(tgt) && alTruthy(xaBeA64StrPfxP(tgt, "rt_acr_"))) {
+				return nil
+			} else {
+				cand := alAnd(
+					stringp(tgt),
+					func() any {
+						return alAnd(
+							(!alTruthy(xaBeA64PeepNoreturnTrapP(tgt))),
+							func() any {
+								return alOr(
+									xaBeA64PeepRtSvP(tgt),
+									func() any {
+										return ((!(svM == nil)) && (!(alEq(svM, true))) && alHas(svM, tgt))
+									},
+								)
+							},
+						)
+					},
+				)
+				return xaBeA64TcoFnOkP(alTail(xs), svM, alOr(hasCand, func() any { return cand }))
+			}
+		case alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"):
+			if alEqual(nth(2, ins), 29) {
+				return nil
+			} else {
+				return xaBeA64TcoFnOkP(alTail(xs), svM, hasCand)
+			}
+		case alSym("add-r"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("add-ext"), alSym("sub-ext"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+			if (alEqual(nth(2, ins), 29) ||
+				alEqual(nth(3, ins), 29) ||
+				alEqual(nth(2, ins), 31) ||
+				alEqual(nth(3, ins), 31)) {
+				return nil
+			} else {
+				return xaBeA64TcoFnOkP(alTail(xs), svM, hasCand)
+			}
+		case alSym("mov-rr"):
+			if (alEqual(nth(2, ins), 29) && (!(alEqual(nth(1, ins), 31)))) {
+				return nil
+			} else {
+				return xaBeA64TcoFnOkP(alTail(xs), svM, hasCand)
+			}
+		case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"):
+			if alEqual(nth(2, ins), 31) {
+				return nil
+			} else {
+				return xaBeA64TcoFnOkP(alTail(xs), svM, hasCand)
+			}
+		case alSym("stp-off"), alSym("stp-d-off"), alSym("stp-q-off"):
+			if alEqual(nth(3, ins), 31) {
+				return nil
+			} else {
+				return xaBeA64TcoFnOkP(alTail(xs), svM, hasCand)
+			}
+		default:
+			return xaBeA64TcoFnOkP(alTail(xs), svM, hasCand)
+		}
+	}
+}
+
+// Parse a canonical framed epilogue `[optional str xzr,[x28,#224]]; 0..8 cs restores; mov sp,x29; ldp x29,x30; ret`
+// (or 1-hop `b L_epi` via `epi-m`), returning `(cons forward-epi-without-ret-or-mvclr tail)` or nil.
+func xaBeA64TcoMatchEpi(xs any, nrest any, seenClr any, epiM any, acc any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((!alTruthy(seenClr)) && (nrest == 0) && alEqual(ins, []any{alSym("str-x"), 31, 28, 224})) {
+			return xaBeA64TcoMatchEpi(alTail(xs), nrest, true, epiM, acc)
+		} else if ((nrest < 8) &&
+			alEq(op, alSym("ldur-x")) &&
+			alEqual(nth(2, ins), 29) &&
+			(nth(3, ins) < 0) &&
+			(nth(1, ins) >= 19) &&
+			(nth(1, ins) <= 25)) {
+			return xaBeA64TcoMatchEpi(alTail(xs), alWrap((nrest + 1)), seenClr, epiM, alCons(ins, acc))
+		} else if ((nrest < 8) &&
+			alEq(op, alSym("ldp-off")) &&
+			alEqual(nth(3, ins), 29) &&
+			(nth(4, ins) < 0) &&
+			(nth(1, ins) >= 19) &&
+			(nth(1, ins) <= 25) &&
+			(nth(2, ins) >= 19) &&
+			(nth(2, ins) <= 25)) {
+			return xaBeA64TcoMatchEpi(alTail(xs), alWrap((nrest + 1)), seenClr, epiM, alCons(ins, acc))
+		} else if ((nrest < 8) &&
+			alEq(op, alSym("ldur-d")) &&
+			alEqual(nth(2, ins), 29) &&
+			(nth(3, ins) < 0) &&
+			(nth(1, ins) >= 8) &&
+			(nth(1, ins) <= 15)) {
+			return xaBeA64TcoMatchEpi(alTail(xs), alWrap((nrest + 1)), seenClr, epiM, alCons(ins, acc))
+		} else if ((nrest < 8) &&
+			alEq(op, alSym("ldp-d-off")) &&
+			alEqual(nth(3, ins), 29) &&
+			(nth(4, ins) < 0) &&
+			(nth(1, ins) >= 8) &&
+			(nth(1, ins) <= 15) &&
+			(nth(2, ins) >= 8) &&
+			(nth(2, ins) <= 15)) {
+			return xaBeA64TcoMatchEpi(alTail(xs), alWrap((nrest + 1)), seenClr, epiM, alCons(ins, acc))
+		} else if (alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
+			pairp(alTail(xs)) &&
+			alEqual(nth(1, xs), []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
+			pairp(alTail(alTail(xs))) &&
+			alEq(alHead(nth(2, xs)), alSym("ret"))) {
+			return alCons(reverse(alCons([]any{alSym("ldp-post"), 29, 30, 31, 2}, alCons([]any{alSym("mov-rr"), 31, 29}, acc))), alTail(alTail(alTail(xs))))
+		} else if ((nrest == 0) && alEq(op, alSym("b")) && (!(epiM == nil)) && alHas(epiM, nth(1, ins))) {
+			return alCons(alGet(epiM, nth(1, ins)), alTail(xs))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Collect local shared-epilogue labels (`L -> forward-epi-insns`) for sibling TCO.
+func xaBeA64TcoCollectEpis(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		ins := alHead(xs)
+		if (alEq(alHead(ins), alSym("lbl")) && alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))) {
+			ep := xaBeA64TcoMatchEpi(alTail(xs), 0, nil, nil, nil)
+			return xaBeA64TcoCollectEpis(
+				alTail(xs),
+				func() any { if (ep == nil) { return m }; return alPut(m, nth(1, ins), alHead(ep)) }(),
+			)
+		} else {
+			return xaBeA64TcoCollectEpis(alTail(xs), m)
+		}
+	}
+}
+
+// Rewrite `bl sv-callee; [str xzr,[x28,#224]]; <epi>; ret` into `<epi>; b sv-callee`.
+func xaBeA64TcoRewrite(xs any, svM any, epiM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		if (alEq(alHead(ins), alSym("bl")) &&
+			alTruthy(func() any {
+				tgt := nth(1, ins)
+				return alAnd(
+					stringp(tgt),
+					func() any {
+						return alAnd(
+							(!alTruthy(xaBeA64PeepNoreturnTrapP(tgt))),
+							func() any {
+								return alOr(
+									xaBeA64PeepRtSvP(tgt),
+									func() any {
+										return ((!(svM == nil)) && (!(alEq(svM, true))) && alHas(svM, tgt))
+									},
+								)
+							},
+						)
+					},
+				)
+			}())) {
+			ep := xaBeA64TcoMatchEpi(alTail(xs), 0, nil, epiM, nil)
+			if (ep == nil) {
+				return xaBeA64TcoRewrite(alTail(xs), svM, epiM, alCons(ins, acc))
+			} else {
+				return xaBeA64TcoRewrite(
+					alTail(ep),
+					svM,
+					epiM,
+					alCons([]any{alSym("b"), nth(1, ins)}, xaRevPrepend(alHead(ep), acc)),
+				)
+			}
+		} else {
+			return xaBeA64TcoRewrite(alTail(xs), svM, epiM, alCons(ins, acc))
+		}
+	}
+}
+
+// Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
+// turns `bl sv-callee; [str xzr,[x28,#224]]; <canonical epilogue>; ret` into `<canonical epilogue>; b sv-callee`.
+func xaBeA64PeepSiblingTco(ir any, fr any, hasFpGetP any, svM any) any {
+	if ((ir == nil) ||
+		alTruthy(xaBeA64FrFramelessP(fr)) ||
+		(!(xaBeA64FrProfFid(fr) == nil)) ||
+		(xaBeA64FrAllocaBase(fr) < 0) ||
+		alTruthy(hasFpGetP)) {
+		return ir
+	} else if (!(alTruthy(xaBeA64TcoFnOkP(ir, svM, nil)))) {
+		return ir
+	} else {
+		epiM := xaBeA64TcoCollectEpis(ir, map[any]any{})
+		return xaBeA64TcoRewrite(ir, svM, epiM, nil)
+	}
+}
+
+// Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
+func xaBeA64CcswColdCalleeP(lbl any) any {
+	return (stringp(lbl) &&
+		(alLen(lbl) >= 6) &&
+		(alAt(lbl, 0) == 114) &&
+		(alAt(lbl, 1) == 116) &&
+		(alAt(lbl, 2) == 95) &&
+		(alEqual(lbl, "rt_b_char_code_at") ||
+			alEqual(lbl, "rt_b_vec_ref") ||
+			alEqual(lbl, "rt_b_string_ref") ||
+			alEqual(lbl, "rt_alloc") ||
+			alEqual(lbl, "rt_alloc_slow") ||
+			alEqual(lbl, "rt_alloc_big") ||
+			alEqual(lbl, "rt_add2") ||
+			alEqual(lbl, "rt_sub2") ||
+			alEqual(lbl, "rt_mul2") ||
+			alEqual(lbl, "rt_div2") ||
+			alEqual(lbl, "rt_add2_fold") ||
+			alEqual(lbl, "rt_sub2_fold") ||
+			alEqual(lbl, "rt_mul2_fold") ||
+			alEqual(lbl, "rt_mod2") ||
+			alEqual(lbl, "rt_neg") ||
+			alEqual(lbl, "rt_cmp") ||
+			alEqual(lbl, "rt_b_lt") ||
+			alEqual(lbl, "rt_b_gt") ||
+			alEqual(lbl, "rt_b_le") ||
+			alEqual(lbl, "rt_b_ge") ||
+			alEqual(lbl, "rt_b_num_eq") ||
+			alEqual(lbl, "rt_b_at") ||
+			alEqual(lbl, "rt_rem_slot") ||
+			alEqual(lbl, "rt_b_bytes_skip_ws") ||
+			alEqual(lbl, "rt_b_bytes_scan_atom") ||
+			alEqual(lbl, "rt_b_bytes_find_byte") ||
+			alEqual(lbl, "rt_b_error")))
+}
+
+// True if `ins` reads NZCV flags.
+func xaBeA64CcswReadsFlagsP(ins any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"):
+		return true
+	default:
+		return nil
+	}
+}
+
+// Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.
+func xaBeA64CcswSetupOkP(xs any, d16 any, d17 any, df any) any {
+	if (xs == nil) {
+		return true
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((!alTruthy(df)) && alTruthy(xaBeA64CcswReadsFlagsP(ins))) {
+			return nil
+		} else if ((!alTruthy(d16)) && (!(alTruthy(xaBeA64PeepNotReadsGprP(ins, 16))))) {
+			return nil
+		} else if ((!alTruthy(d17)) && (!(alTruthy(xaBeA64PeepNotReadsGprP(ins, 17))))) {
+			return nil
+		} else {
+			return xaBeA64CcswSetupOkP(
+				alTail(xs),
+				alOr(d16, func() any { return xaBeA64PeepKillsGprP(ins, 16) }),
+				alOr(d17, func() any { return xaBeA64PeepKillsGprP(ins, 17) }),
+				alOr(df, func() any { return xaBeA64PeepFlagSinkP(op) }),
+			)
+		}
+	}
+}
+
+// Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
+// - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
+// - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+func xaBeA64CcswParseColdBlk(lbl any, xs any, seenBl any, setupRev any, callee any, postRev any, usesFp any, k any) any {
+	if ((xs == nil) || (k > 26)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if alEq(op, alSym("lbl")) {
+			return nil
+		} else if ((!alTruthy(seenBl)) && alEq(op, alSym("bl"))) {
+			tgt := nth(1, ins)
+			if ((!alTruthy(usesFp)) &&
+				alTruthy(xaBeA64PeepNoreturnTrapP(tgt)) &&
+				pairp(r1) &&
+				alEq(alHead(alHead(r1)), alSym("brk"))) {
+				if alTruthy(xaBeA64CcswSetupOkP(reverse(setupRev), nil, nil, nil)) {
+					return []any{alSym("trap"), lbl, reverse(setupRev), tgt, alTail(r1)}
+				} else {
+					return nil
+				}
+			} else if alTruthy(xaBeA64CcswColdCalleeP(tgt)) {
+				setup := reverse(setupRev)
+				if alTruthy(xaBeA64CcswSetupOkP(setup, nil, nil, nil)) {
+					return xaBeA64CcswParseColdBlk(lbl, r1, true, setup, tgt, nil, usesFp, alWrap((k + 1)))
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else if (alTruthy(seenBl) && alEq(op, alSym("b")) && alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))) {
+			return []any{alSym("cold"), lbl, setupRev, callee, reverse(postRev), ins, usesFp, r1}
+		} else if (alTruthy(seenBl) &&
+			alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
+			pairp(r1) &&
+			alEqual(alHead(r1), []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
+			pairp(alTail(r1)) &&
+			(alEq(alHead(nth(1, r1)), alSym("ret")) ||
+				(alEq(alHead(nth(1, r1)), alSym("b")) &&
+					(!(alTruthy(xaBeA64PeepLocalLblP(nth(1, nth(1, r1))))))))) {
+			return []any{
+				alSym("cold"),
+				lbl,
+				setupRev,
+				callee,
+				reverse(postRev),
+				nth(1, r1),
+				usesFp,
+				alTail(alTail(r1)),
+			}
+		} else if alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("bl"), alSym("blr"), alSym("br"), alSym("b"), alSym("b-far"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("ret"), alSym("brk"), alSym("svc"), alSym("stp-pre"), alSym("ldp-post"):
+				return true
+			default:
+				return nil
+			}
+		}()) {
+			return nil
+		} else if (!alTruthy(xaBeA64RcsKnownOpP(op))) {
+			return nil
+		} else if (alEq(op, alSym("adr-lbl")) && alTruthy(xaBeA64PeepLocalLblP(nth(2, ins)))) {
+			return nil
+		} else if (alTruthy(seenBl) &&
+			alEq(op, alSym("ldur-x")) &&
+			alEqual(nth(2, ins), 29) &&
+			(nth(1, ins) >= 19) &&
+			(nth(1, ins) <= 25)) {
+			return xaBeA64CcswParseColdBlk(lbl, r1, true, setupRev, callee, postRev, usesFp, alWrap((k + 1)))
+		} else if (alTruthy(seenBl) &&
+			alEq(op, alSym("ldp-off")) &&
+			alEqual(nth(3, ins), 29) &&
+			(nth(1, ins) >= 19) &&
+			(nth(1, ins) <= 25) &&
+			(nth(2, ins) >= 19) &&
+			(nth(2, ins) <= 25)) {
+			return xaBeA64CcswParseColdBlk(lbl, r1, true, setupRev, callee, postRev, usesFp, alWrap((k + 1)))
+		} else if alTruthy(xaBeA64RcsUsesFpSpLrP(ins)) {
+			if (((alEq(op, alSym("stur-x")) || alEq(op, alSym("ldur-x"))) &&
+					alEqual(nth(2, ins), 29) &&
+					(nth(3, ins) < -8) &&
+					(nth(1, ins) < 29)) ||
+				((alEq(op, alSym("stp-off")) || alEq(op, alSym("ldp-off"))) &&
+					alEqual(nth(3, ins), 29) &&
+					(nth(4, ins) < -1) &&
+					(nth(1, ins) < 29) &&
+					(nth(2, ins) < 29))) {
+				return xaBeA64CcswParseColdBlk(
+					lbl,
+					r1,
+					seenBl,
+					func() any { if alTruthy(seenBl) { return setupRev }; return alCons(ins, setupRev) }(),
+					callee,
+					func() any { if alTruthy(seenBl) { return alCons(ins, postRev) }; return postRev }(),
+					true,
+					alWrap((k + 1)),
+				)
+			} else {
+				return nil
+			}
+		} else {
+			if ((!alTruthy(seenBl)) && (!((alShr(xaBeA64PeepLiveUd(ins, 0, 0, nil), 29) & 66584576) == 0))) {
+				return nil
+			} else {
+				return xaBeA64CcswParseColdBlk(
+					lbl,
+					r1,
+					seenBl,
+					func() any { if alTruthy(seenBl) { return setupRev }; return alCons(ins, setupRev) }(),
+					callee,
+					func() any { if alTruthy(seenBl) { return alCons(ins, postRev) }; return postRev }(),
+					usesFp,
+					alWrap((k + 1)),
+				)
+			}
+		}
+	}
+}
+
+// Skip a canonical framed hot epilogue `0..8 cs restores; mov sp,x29; ldp x29,x30; (ret | b ext)`,
+// returning `(cons term-ins tail)` or nil.
+func xaBeA64CcswMatchHotEpi(xs any, nrest any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((nrest < 8) &&
+			alEq(op, alSym("ldur-x")) &&
+			alEqual(nth(2, ins), 29) &&
+			(nth(3, ins) < 0) &&
+			(nth(1, ins) >= 19) &&
+			(nth(1, ins) <= 25)) {
+			return xaBeA64CcswMatchHotEpi(alTail(xs), alWrap((nrest + 1)))
+		} else if ((nrest < 8) &&
+			alEq(op, alSym("ldp-off")) &&
+			alEqual(nth(3, ins), 29) &&
+			(nth(4, ins) < 0) &&
+			(nth(1, ins) >= 19) &&
+			(nth(1, ins) <= 25) &&
+			(nth(2, ins) >= 19) &&
+			(nth(2, ins) <= 25)) {
+			return xaBeA64CcswMatchHotEpi(alTail(xs), alWrap((nrest + 1)))
+		} else if (alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
+			pairp(alTail(xs)) &&
+			alEqual(nth(1, xs), []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
+			pairp(alTail(alTail(xs))) &&
+			alTruthy(func() any {
+				tm := nth(2, xs)
+				return (alEq(alHead(tm), alSym("ret")) ||
+					(alEq(alHead(tm), alSym("b")) && (!(alTruthy(xaBeA64PeepLocalLblP(nth(1, tm)))))))
+			}())) {
+			return alCons(nth(2, xs), alTail(alTail(alTail(xs))))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Partition `rest` into hot items (ordinary insns + `'epi-term` stripped epilogues + `'cold-blk` specs),
+// returning `(list ok-p items-rev n-cold any-cold-fp)` or `(list nil nil 0 nil)`.
+func xaBeA64CcswPartition(xs any, prevTerm any, nCold any, anyFp any, acc any) any {
+	if (xs == nil) {
+		return []any{((nCold >= 1) && (nCold <= 12)), reverse(acc), nCold, anyFp}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (!alTruthy(xaBeA64RcsKnownOpP(op))) {
+			return []any{nil, nil, 0, nil}
+		} else if (alEq(op, alSym("blr")) ||
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("svc")) ||
+			alEq(op, alSym("stp-pre")) ||
+			alEq(op, alSym("ldp-post"))) {
+			return []any{nil, nil, 0, nil}
+		} else if (alEq(op, alSym("adr-lbl")) && alTruthy(xaBeA64PeepLocalLblP(nth(2, ins)))) {
+			return []any{nil, nil, 0, nil}
+		} else if (alTruthy(prevTerm) && alEq(op, alSym("lbl")) && alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))) {
+			cb := xaBeA64CcswParseColdBlk(nth(1, ins), r1, nil, nil, nil, nil, nil, 0)
+			if (!(cb == nil)) {
+				isTrap := alEq(nth(0, cb), alSym("trap"))
+				return xaBeA64CcswPartition(
+					func() any { if alTruthy(isTrap) { return nth(4, cb) }; return nth(7, cb) }(),
+					true,
+					func() any { if alTruthy(isTrap) { return nCold }; return alWrap((nCold + 1)) }(),
+					alOr(anyFp, func() any { return alAnd((!alTruthy(isTrap)), func() any { return nth(6, cb) }) }),
+					alCons(cb, acc),
+				)
+			} else {
+				return xaBeA64CcswPartition(r1, nil, nCold, anyFp, alCons(ins, acc))
+			}
+		} else if alEq(op, alSym("bl")) {
+			return []any{nil, nil, 0, nil}
+		} else if alTruthy(xaBeA64RcsUsesFpSpLrP(ins)) {
+			ep := xaBeA64CcswMatchHotEpi(xs, 0)
+			if (ep == nil) {
+				return []any{nil, nil, 0, nil}
+			} else {
+				return xaBeA64CcswPartition(alTail(ep), true, nCold, anyFp, alCons(alHead(ep), acc))
+			}
+		} else {
+			pt := (alEq(op, alSym("b")) ||
+				alEq(op, alSym("b-far")) ||
+				alEq(op, alSym("ret")) ||
+				alEq(op, alSym("brk")))
+			return xaBeA64CcswPartition(r1, pt, nCold, anyFp, alCons(ins, acc))
+		}
+	}
+}
+
+// Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
+func xaBeA64CcswRtArgMask(lbl any) any {
+	if alEqual(lbl, "rt_neg") {
+		return 1
+	} else if (alEqual(lbl, "rt_b_char_code_at") ||
+		alEqual(lbl, "rt_b_vec_ref") ||
+		alEqual(lbl, "rt_b_string_ref") ||
+		alEqual(lbl, "rt_add2") ||
+		alEqual(lbl, "rt_sub2") ||
+		alEqual(lbl, "rt_mul2") ||
+		alEqual(lbl, "rt_div2") ||
+		alEqual(lbl, "rt_mod2") ||
+		alEqual(lbl, "rt_add2_fold") ||
+		alEqual(lbl, "rt_sub2_fold") ||
+		alEqual(lbl, "rt_mul2_fold") ||
+		alEqual(lbl, "rt_cmp") ||
+		alEqual(lbl, "rt_b_lt") ||
+		alEqual(lbl, "rt_b_gt") ||
+		alEqual(lbl, "rt_b_le") ||
+		alEqual(lbl, "rt_b_ge") ||
+		alEqual(lbl, "rt_b_num_eq") ||
+		alEqual(lbl, "rt_b_at")) {
+		return 3
+	} else if (alEqual(lbl, "rt_b_bytes_skip_ws") || alEqual(lbl, "rt_b_bytes_scan_atom")) {
+		return 7
+	} else if alEqual(lbl, "rt_b_bytes_find_byte") {
+		return 15
+	} else {
+		return 255
+	}
+}
+
+// Collect the 29-bit mask of all GPRs touched across partitioned items (including call argument masks for cold `bl`s).
+func xaBeA64CcswItemsMask(items any, callUseM any, mask any) any {
+	if (items == nil) {
+		return mask
+	} else {
+		it := alHead(items)
+		tag := alHead(it)
+		if alEq(tag, alSym("trap")) {
+			m1 := xaBeA64CcswInsnsMask(nth(2, it), callUseM, mask)
+			return xaBeA64CcswItemsMask(alTail(items), callUseM, (m1 | 1))
+		} else if alEq(tag, alSym("cold")) {
+			m1 := xaBeA64CcswInsnsMask(nth(2, it), callUseM, mask)
+			cm := func() any { if ((!(callUseM == nil)) && alHas(callUseM, nth(3, it))) { return alGet(callUseM, nth(3, it)) }; return xaBeA64CcswRtArgMask(nth(3, it)) }()
+			m2 := xaBeA64CcswInsnsMask(nth(4, it), callUseM, (m1 | (cm | 1)))
+			return xaBeA64CcswItemsMask(alTail(items), callUseM, m2)
+		} else {
+			ud := xaBeA64PeepLiveUd(it, 0, 0, callUseM)
+			m1 := (mask | ((ud & 536870911) | alShr(ud, 29)))
+			return xaBeA64CcswItemsMask(alTail(items), callUseM, m1)
+		}
+	}
+}
+
+// Accumulate 29-bit touched GPR mask over a flat instruction list.
+func xaBeA64CcswInsnsMask(xs any, callUseM any, mask any) any {
+	if (xs == nil) {
+		return mask
+	} else {
+		ud := xaBeA64PeepLiveUd(alHead(xs), 0, 0, callUseM)
+		m1 := (mask | ((ud & 536870911) | alShr(ud, 29)))
+		return xaBeA64CcswInsnsMask(alTail(xs), callUseM, m1)
+	}
+}
+
+// Collect leading entry copies `(mov-rr cs arg_r)` (recording `1 <= arg_r <= 7`, skipping `arg_r == 0`) at start of
+// `items`, returning `(cons entry-copy-alist remaining-items)`.
+func xaBeA64CcswEntryCopies(items any, acc any) any {
+	if (items == nil) {
+		return alCons(reverse(acc), nil)
+	} else {
+		it := alHead(items)
+		if (alEq(alHead(it), alSym("mov-rr")) &&
+			(nth(1, it) >= 19) &&
+			(nth(1, it) <= 25) &&
+			(nth(2, it) >= 0) &&
+			(nth(2, it) <= 7)) {
+			return xaBeA64CcswEntryCopies(
+				alTail(items),
+				func() any { if (nth(2, it) >= 1) { return alCons(alCons(nth(1, it), nth(2, it)), acc) }; return acc }(),
+			)
+		} else {
+			return alCons(reverse(acc), items)
+		}
+	}
+}
+
+// Extract sorted list of callee-saved GPR ids `19..25` present in 29-bit mask `m`.
+func xaBeA64CcswCsList(m any, r any, acc any) any {
+	if (r > 25) {
+		return reverse(acc)
+	} else if (!((m & alWrap(alShl(1, r))) == 0)) {
+		return xaBeA64CcswCsList(m, alWrap((r + 1)), alCons(r, acc))
+	} else {
+		return xaBeA64CcswCsList(m, alWrap((r + 1)), acc)
+	}
+}
+
+// Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
+// preferring an entry-copy source `arg_r` when `arg_r` is completely untouched in `rest-mask`. Returns `remap-m` or nil.
+func xaBeA64CcswAssign(csList any, ecAl any, restMask any, usedM any, remapM any) any {
+	if (csList == nil) {
+		return remapM
+	} else {
+		cs := alHead(csList)
+		ec := xaBeA64PeepAlGet(cs, ecAl)
+		pref := func() any { if ((!(ec == nil)) && (((restMask | usedM) & alWrap(alShl(1, ec))) == 0)) { return ec }; return -1 }()
+		tr := func() any { if (pref >= 0) { return pref }; return xaBeA64RcsPickFree((restMask | usedM), []any{9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1}) }()
+		if (tr < 0) {
+			return nil
+		} else {
+			return xaBeA64CcswAssign(
+				alTail(csList),
+				ecAl,
+				restMask,
+				(usedM | alWrap(alShl(1, tr))),
+				alPut(remapM, cs, tr),
+			)
+		}
+	}
+}
+
+// Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
+// if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
+func xaBeA64CcswSolveColdLives(rest any, csMask any, csOffM any, coldLblM any, callUseM any) any {
+	irM := xaBeA64RcsMaskSr(rest, csOffM, nil)
+	sp := xaBeA64RcsSplitBlks(irM, 0, nil, nil, nil, 0, 0, csMask, callUseM, map[any]any{}, nil)
+	revBlks := alHead(sp)
+	lblM := alTail(sp)
+	if (revBlks == nil) {
+		return nil
+	} else {
+		linM := xaBeA64RcsLiveSolve(revBlks, lblM, map[any]any{}, csMask, callUseM, 12)
+		if (linM == nil) {
+			return nil
+		} else {
+			e0 := alGet(linM, 0)
+			if (!((func() any { if (e0 == nil) { return 0 }; return e0 }() & csMask) == 0)) {
+				return nil
+			} else {
+				return xaBeA64CcswExtractBlLives(revBlks, lblM, linM, csMask, coldLblM, callUseM, map[any]any{})
+			}
+		}
+	}
+}
+
+// Walk one reversed cold block backward from `lout` to find the exact 29-bit mask live immediately after its `bl`.
+func xaBeA64CcswFindBlLive(revInsns any, live any, callUseM any) any {
+	if (revInsns == nil) {
+		return nil
+	} else {
+		ins := alHead(revInsns)
+		op := alHead(ins)
+		if alEq(op, alSym("bl")) {
+			return live
+		} else if (alEq(op, alSym("ldp-post")) || alEqual(ins, []any{alSym("mov-rr"), 31, 29})) {
+			return xaBeA64CcswFindBlLive(alTail(revInsns), live, callUseM)
+		} else {
+			ud := xaBeA64PeepLiveUd(ins, 469766143, 469762049, callUseM)
+			nlive := ((live & (536870911 ^ alShr(ud, 29))) | (ud & 536870911))
+			return xaBeA64CcswFindBlLive(alTail(revInsns), nlive, callUseM)
+		}
+	}
+}
+
+// Extract `L_cold -> live_after_bl` for all cold call blocks, failing closed if any `x1..x17` (`262142`) is live after `bl`.
+func xaBeA64CcswExtractBlLives(revBlks any, lblM any, linM any, csMask any, coldLblM any, callUseM any, acc any) any {
+	if (revBlks == nil) {
+		return acc
+	} else {
+		blk := alHead(revBlks)
+		rins := nth(1, blk)
+		fwd0 := reverse(rins)
+		lbl := func() any { if (pairp(fwd0) && alEq(alHead(alHead(fwd0)), alSym("lbl"))) { return nth(1, alHead(fwd0)) }; return nil }()
+		if ((!(lbl == nil)) && alHas(coldLblM, lbl)) {
+			bid := nth(0, blk)
+			lout := xaBeA64RcsBlkLiveOut(
+				nth(4, blk),
+				nth(5, blk),
+				nth(6, blk),
+				alWrap((bid + 1)),
+				lblM,
+				linM,
+				csMask,
+				callUseM,
+			)
+			blLive := xaBeA64CcswFindBlLive(rins, lout, callUseM)
+			if ((blLive == nil) || (!((blLive & 262142) == 0))) {
+				return nil
+			} else {
+				return xaBeA64CcswExtractBlLives(
+					alTail(revBlks),
+					lblM,
+					linM,
+					csMask,
+					coldLblM,
+					callUseM,
+					alPut(acc, lbl, blLive),
+				)
+			}
+		} else {
+			return xaBeA64CcswExtractBlLives(alTail(revBlks), lblM, linM, csMask, coldLblM, callUseM, acc)
+		}
+	}
+}
+
+// Collect local labels of all `'cold` specs into a lookup set.
+func xaBeA64CcswColdLblSet(items any, m any) any {
+	if (items == nil) {
+		return m
+	} else {
+		it := alHead(items)
+		return xaBeA64CcswColdLblSet(
+			alTail(items),
+			func() any { if alEq(alHead(it), alSym("cold")) { return alPut(m, nth(1, it), true) }; return m }(),
+		)
+	}
+}
+
+// Build a list of `(cons remapped-reg slot-off)` for live regs in `cs-list` starting at `off0` (stepping by -8).
+func xaBeA64CcswSlotPairs(csList any, liveM any, remapM any, off any, acc any) any {
+	if (csList == nil) {
+		return alCons(reverse(acc), off)
+	} else {
+		r := alHead(csList)
+		if (!((liveM & alWrap(alShl(1, r))) == 0)) {
+			return xaBeA64CcswSlotPairs(
+				alTail(csList),
+				liveM,
+				remapM,
+				alWrap((off - 8)),
+				alCons(alCons(alGet(remapM, r), off), acc),
+			)
+		} else {
+			return xaBeA64CcswSlotPairs(alTail(csList), liveM, remapM, off, acc)
+		}
+	}
+}
+
+// Emit `(stur-x r 29 off)` for every `(r . off)` pair onto reversed accumulator `acc`.
+func xaBeA64CcswEmitSaves(pairs any, acc any) any {
+	if (pairs == nil) {
+		return acc
+	} else {
+		p := alHead(pairs)
+		return xaBeA64CcswEmitSaves(
+			alTail(pairs),
+			alCons([]any{alSym("stur-x"), alHead(p), 29, alTail(p)}, acc),
+		)
+	}
+}
+
+// Emit `(ldur-x r 29 off)` for every `(r . off)` pair onto reversed accumulator `acc`.
+func xaBeA64CcswEmitLoads(pairs any, acc any) any {
+	if (pairs == nil) {
+		return acc
+	} else {
+		p := alHead(pairs)
+		return xaBeA64CcswEmitLoads(
+			alTail(pairs),
+			alCons([]any{alSym("ldur-x"), alHead(p), 29, alTail(p)}, acc),
+		)
+	}
+}
+
+// Emit `k` nil initializations `(stur-x 16 29 off)` starting at `off` (stepping by -8) onto reversed `acc`.
+func xaBeA64CcswEmitNils(k any, off any, acc any) any {
+	if (k <= 0) {
+		return acc
+	} else {
+		return xaBeA64CcswEmitNils(
+			alWrap((k - 1)),
+			alWrap((off - 8)),
+			alCons([]any{alSym("stur-x"), 16, 29, off}, acc),
+		)
+	}
+}
+
+// Substitute `remap-m` across a forward instruction list onto reversed accumulator `acc` (dropping self-moves).
+func xaBeA64CcswSubstList(xs any, remapM any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		rw := xaBeA64RcsSubstIns(alHead(xs), remapM)
+		return xaBeA64CcswSubstList(
+			alTail(xs),
+			remapM,
+			func() any { if alEq(rw, alSym("drop")) { return acc }; return alCons(rw, acc) }(),
+		)
+	}
+}
+
+// Emit one Case-A cold-call bridge block (with counted GC header/nil-fills when `counted-p`) onto reversed `acc`.
+func xaBeA64CcswEmitBridgeA(cb any, fr any, csGc any, csRaw any, remapM any, liveAfter any, acc any) any {
+	lbl := nth(1, cb)
+	setup := nth(2, cb)
+	callee := nth(3, cb)
+	post := nth(4, cb)
+	term := nth(5, cb)
+	countedP := xaBeA64FrCountedP(fr)
+	nTot := func() any { if alTruthy(countedP) { return xaBeA64FrNTot(fr) }; return 0 }()
+	gcPr := func() any { if alTruthy(countedP) { return xaBeA64CcswSlotPairs(csGc, liveAfter, remapM, -16, nil) }; return alCons(nil, -16) }()
+	gcSaves := alHead(gcPr)
+	nGcUsed := xaListLen(gcSaves)
+	nNil := func() any { if alTruthy(countedP) { return alWrap((nTot - nGcUsed)) }; return 0 }()
+	rawOff0 := alWrap((-16 - alWrap((8 * nTot))))
+	rawPr := xaBeA64CcswSlotPairs(csRaw, liveAfter, remapM, rawOff0, nil)
+	rawSaves := alHead(rawPr)
+	totSlots := alWrap((nTot + xaListLen(rawSaves)))
+	frameSz := xaBeA64AlignUp(alWrap((8 + alWrap((8 * totSlots)))), 16)
+	a0 := alCons([]any{alSym("sub-i"), 31, 31, frameSz}, alCons([]any{alSym("mov-rr"), 29, 31}, alCons([]any{alSym("stp-pre"), 29, 30, 31, -2}, alCons([]any{alSym("lbl"), lbl}, acc))))
+	a1 := func() any { if (nTot > 0) { return alCons([]any{alSym("stur-x"), 16, 29, -8}, alCons([]any{alSym("movz"), 16, nTot, 0}, a0)) }; return alCons([]any{alSym("stur-x"), 31, 29, -8}, a0) }()
+	a2 := xaBeA64CcswEmitSaves(gcSaves, a1)
+	__th_1 := func() any { if (nNil > 0) { return xaBeA64CcswEmitNils(nNil, alTail(gcPr), alCons([]any{alSym("movz"), 16, 7, 0}, a2)) }; return a2 }()
+	__th_2 := xaBeA64CcswEmitSaves(rawSaves, __th_1)
+	__th_3 := xaBeA64CcswSubstList(setup, remapM, __th_2)
+	__th_4 := alCons([]any{alSym("bl"), callee}, __th_3)
+	__th_5 := xaBeA64CcswEmitLoads(gcSaves, __th_4)
+	__th_6 := xaBeA64CcswEmitLoads(rawSaves, __th_5)
+	__th_7 := xaBeA64CcswSubstList(post, remapM, __th_6)
+	__th_8 := alCons([]any{alSym("mov-rr"), 31, 29}, __th_7)
+	__th_9 := alCons([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_8)
+	return alCons(term, __th_9)
+}
+
+// Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
+func xaBeA64CcswEmitItems(items any, fr any, pro any, anyFp any, csGc any, csRaw any, remapM any, coldLiveM any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(items)
+		tag := alHead(it)
+		if alEq(tag, alSym("trap")) {
+			a0 := xaBeA64CcswSubstList(nth(2, it), remapM, alCons([]any{alSym("lbl"), nth(1, it)}, acc))
+			a1 := alCons([]any{alSym("brk"), 0}, alCons([]any{alSym("bl"), nth(3, it)}, alCons([]any{alSym("mov-rr"), 29, 31}, alCons([]any{alSym("stp-pre"), 29, 30, 31, -2}, a0))))
+			return xaBeA64CcswEmitItems(alTail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a1)
+		} else if alEq(tag, alSym("cold")) {
+			if alTruthy(anyFp) {
+				a0 := xaRevPrepend(pro, alCons([]any{alSym("lbl"), nth(1, it)}, acc))
+				a1 := xaRevPrepend(nth(2, it), a0)
+				a2 := alCons([]any{alSym("bl"), nth(3, it)}, a1)
+				a3 := xaRevPrepend(nth(4, it), a2)
+				a4 := alCons(nth(5, it), alCons([]any{alSym("ldp-post"), 29, 30, 31, 2}, alCons([]any{alSym("mov-rr"), 31, 29}, a3)))
+				return xaBeA64CcswEmitItems(alTail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a4)
+			} else {
+				a1 := xaBeA64CcswEmitBridgeA(it, fr, csGc, csRaw, remapM, alGet(coldLiveM, nth(1, it)), acc)
+				return xaBeA64CcswEmitItems(alTail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a1)
+			}
+		} else {
+			rw := func() any { if (alLen(remapM) == 0) { return it }; return xaBeA64RcsSubstIns(it, remapM) }()
+			return xaBeA64CcswEmitItems(
+				alTail(items),
+				fr,
+				pro,
+				anyFp,
+				csGc,
+				csRaw,
+				remapM,
+				coldLiveM,
+				func() any { if alEq(rw, alSym("drop")) { return acc }; return alCons(rw, acc) }(),
+			)
+		}
+	}
+}
+
+// Cold-call frameless hot-path shrink-wrapping: when a framed function's ONLY calls are cold slow-path runtime helpers
+// (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
+// stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
+// GPRs on the hot path, and materialize counted GC-safe bridge frames strictly inside each cold call block.
+func xaBeA64ColdCallSw(ir any, fr any, cloSelfVids any, hasFpGetP any, callUseM any, cmod any) any {
+	if ((ir == nil) ||
+		alTruthy(xaBeA64FrFramelessP(fr)) ||
+		(!(xaBeA64FrProfFid(fr) == nil)) ||
+		alTruthy(xaBeA64FrHasSimd(fr)) ||
+		(!(xaBeA64FrSavedFpsave(fr) == nil)) ||
+		(xaBeA64FrAllocaBase(fr) < 0) ||
+		alTruthy(hasFpGetP) ||
+		alTruthy(xaCmodSandboxP(cmod)) ||
+		(xaBeA64FrTotBelow(fr) > 4095) ||
+		(xaBeA64FrNTot(fr) > 24)) {
+		return ir
+	} else {
+		sp := xaBeA64SwSplitPro(ir, 0, nil, nil, nil, nil, 0, 0)
+		if ((sp == nil) || (!(nth(3, sp) == 0))) {
+			return ir
+		} else {
+			prePro := nth(0, sp)
+			pro := nth(1, sp)
+			rest := nth(2, sp)
+			part := xaBeA64CcswPartition(rest, nil, 0, nil, nil)
+			ue1617 := func() any { if alTruthy(nth(0, part)) { return alOr(xaBeA64PeepRegUeP(rest, 16, true), func() any { return xaBeA64PeepRegUeP(rest, 17, true) }) }; return true }()
+			if (alTruthy(ue1617) || (!(alTruthy(nth(0, part))))) {
+				return ir
+			} else {
+				items := nth(1, part)
+				anyFp := nth(3, part)
+				allMask := xaBeA64CcswItemsMask(items, callUseM, 0)
+				csUsed := xaBeA64CcswCsList(allMask, 19, nil)
+				if (alTruthy(anyFp) && (!(csUsed == nil))) {
+					return ir
+				} else if (csUsed == nil) {
+					return xaAppendFast(
+						prePro,
+						xaBeA64CcswEmitItems(items, fr, pro, anyFp, nil, nil, map[any]any{}, map[any]any{}, nil),
+					)
+				} else {
+					countedP := xaBeA64FrCountedP(fr)
+					csGc := func() any { if alTruthy(countedP) { return xaBeA64CcswCsList((allMask & 7864320), 19, nil) }; return nil }()
+					csRaw := func() any { if alTruthy(countedP) { return xaBeA64CcswCsList((allMask & 58720256), 23, nil) }; return csUsed }()
+					ecPr := xaBeA64CcswEntryCopies(items, nil)
+					restMask := xaBeA64CcswItemsMask(
+						alTail(ecPr),
+						callUseM,
+						func() any { if pairp(cloSelfVids) { return 512 }; return 0 }(),
+					)
+					remapM := func() any { if (alTruthy(countedP) && (xaListLen(csGc) > xaBeA64FrNTot(fr))) { return nil }; return xaBeA64CcswAssign(csUsed, alHead(ecPr), restMask, 0, map[any]any{}) }()
+					if (remapM == nil) {
+						return ir
+					} else {
+						rawOffs := xaAppendFast(xaBeA64FrSavedRawOffs(fr), xaBeA64FrSavedRawsave(fr))
+						sb := xaBeA64RcsBuildSaved(rawOffs, nil, map[any]any{}, 0)
+						csOffM := nth(1, sb)
+						csMask := (allMask & 66584576)
+						coldLblM := xaBeA64CcswColdLblSet(items, map[any]any{})
+						coldLiveM := xaBeA64CcswSolveColdLives(rest, csMask, csOffM, coldLblM, callUseM)
+						if (coldLiveM == nil) {
+							return ir
+						} else {
+							return xaAppendFast(
+								prePro,
+								xaBeA64CcswEmitItems(items, fr, pro, nil, csGc, csRaw, remapM, coldLiveM, nil),
+							)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Early-exit AArch64 prologue shrink-wrapping: hoists pure entry checks, temp-renamed checks (`x10..x15, x8`),
+// framed-target prefix branches, direct/1-hop-split/2-way/inverted-split early exits, and pure entry loops above
+// `stp x29, x30, [sp, #-16]!` while keeping exact 16-byte `sp` alignment and `BTBL` backtraces on trap stubs.
+func xaBeA64ShrinkWrap(ir any, fr any, noguardP any, hasFpGetP any, cmod any) any {
+	if ((ir == nil) ||
+		alTruthy(xaBeA64FrFramelessP(fr)) ||
+		(!(xaBeA64FrProfFid(fr) == nil)) ||
+		(xaBeA64FrAllocaBase(fr) < 0) ||
+		alTruthy(hasFpGetP) ||
+		alTruthy(xaCmodSandboxP(cmod))) {
+		return alCons(ir, cmod)
+	} else {
+		sp := xaBeA64SwSplitPro(ir, 0, nil, nil, nil, nil, 0, 0)
+		if (sp == nil) {
+			return alCons(ir, cmod)
+		} else {
+			prePro := nth(0, sp)
+			pro := nth(1, sp)
+			rest := nth(2, sp)
+			spillM := nth(3, sp)
+			forbidWm := (536608768 | spillM)
+			proLen := xaListLen(pro)
+			allowSplit := (proLen <= 16)
+			mayPloop := alAnd(
+				(spillM == 0),
+				func() any {
+					return alAnd(
+						allowSplit,
+						func() any {
+							return alAnd(
+								pairp(rest),
+								func() any {
+									return alAnd(
+										alEq(alHead(alHead(rest)), alSym("lbl")),
+										func() any {
+											return xaBeA64PeepLocalLblP(alHead(alTail(alHead(rest))))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			ploopSc := func() any {
+				if alTruthy(mayPloop) {
+					hdr := alHead(alTail(alHead(rest)))
+					return xaBeA64SwScanPureLoop(
+						alTail(rest),
+						hdr,
+						0,
+						alPut(map[any]any{}, hdr, true),
+						nil,
+						[]any{alHead(rest)},
+					)
+				} else {
+					return nil
+				}
+			}()
+			candM := func() any { if (!(ploopSc == nil)) { return nil }; return xaBeA64SwPrefixCands(rest, map[any]any{}, map[any]any{}, forbidWm, nil, nil, nil, nil) }()
+			if ((ploopSc == nil) && (candM == nil)) {
+				return alCons(ir, cmod)
+			} else {
+				epiLblM := xaBeA64SwCollectEpiLbls(rest, map[any]any{})
+				allExitM := xaBeA64SwCollectAllExits(rest, epiLblM, map[any]any{})
+				ex2M := func() any { if alTruthy(allowSplit) { return xaBeA64SwCollectExit2s(rest, allExitM, epiLblM, allExitM) }; return allExitM }()
+				ue1617 := xaBeA64PeepRegs1617UeLoop(rest, nil, nil, 0)
+				x16Ok := ((ue1617 & 1) == 0)
+				x17Ok := ((ue1617 & 2) == 0)
+				ploop := func() any { if (!(ploopSc == nil)) { return xaBeA64SwTryPureLoop(prePro, pro, rest, ex2M, x16Ok, x17Ok, cmod) }; return nil }()
+				if (!(ploop == nil)) {
+					return ploop
+				} else {
+					candM1 := func() any { if (candM == nil) { return xaBeA64SwPrefixCands(rest, map[any]any{}, map[any]any{}, forbidWm, nil, nil, nil, nil) }; return candM }()
+					if (candM1 == nil) {
+						return alCons(ir, cmod)
+					} else {
+						es := xaBeA64SwScanExits(
+							rest,
+							rest,
+							candM1,
+							epiLblM,
+							ex2M,
+							allowSplit,
+							x16Ok,
+							x17Ok,
+							nil,
+							map[any]any{},
+							map[any]any{},
+							map[any]any{},
+						)
+						cleanM := nth(0, es)
+						refM := nth(1, es)
+						fallM := nth(2, es)
+						if (alLen(cleanM) == 0) {
+							return alCons(ir, cmod)
+						} else {
+							st := []any{rest, cleanM, allowSplit, x16Ok, x17Ok, proLen}
+							cut := xaBeA64SwScanPrefixR6(
+								rest,
+								st,
+								map[any]any{},
+								map[any]any{},
+								nil,
+								forbidWm,
+								0,
+								0,
+								nil,
+								0,
+								nil,
+								nil,
+								nil,
+								nil,
+								nil,
+							)
+							if (cut == nil) {
+								return alCons(ir, cmod)
+							} else {
+								restores := nth(1, cut)
+								rem0 := nth(2, cut)
+								joinLbl := nth(3, cut)
+								joinOrig := nth(4, cut)
+								remLbl := func() any { if (pairp(rem0) && alEq(alHead(alHead(rem0)), alSym("lbl"))) { return nth(1, alHead(rem0)) }; return nil }()
+								flp := func() any { if (!(remLbl == nil)) { return xaCmodLabel(".Lswf_", cmod) }; return alCons(nil, cmod) }()
+								fallLbl := alHead(flp)
+								cmod0 := alTail(flp)
+								rw := xaBeA64SwRewritePfx(
+									reverse(nth(0, cut)),
+									pro,
+									remLbl,
+									fallLbl,
+									restores,
+									rest,
+									map[any]any{},
+									map[any]any{},
+									cmod0,
+									nil,
+									nil,
+								)
+								pfxRw := nth(0, rw)
+								stubs := nth(1, rw)
+								hrefM := nth(2, rw)
+								cmod1 := nth(3, rw)
+								proWithFl := func() any { if (fallLbl == nil) { return pro }; return alCons([]any{alSym("lbl"), fallLbl}, pro) }()
+								restores1 := xaBeA64SwPruneRestores(restores, rem0, nil)
+								if (!(joinLbl == nil)) {
+									lp := xaCmodLabel(".Lswb_", cmod1)
+									blbl := alHead(lp)
+									cmod2 := alTail(lp)
+									tail0 := func() any { if (stubs == nil) { return rem0 }; return xaAppendFast(rem0, stubs) }()
+									afterPro := xaAppendFast(
+										restores1,
+										alCons([]any{alSym("b"), blbl}, xaAppendFast(joinOrig, alCons([]any{alSym("lbl"), blbl}, tail0))),
+									)
+									ir1 := xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(proWithFl, afterPro)))
+									return alCons(ir1, cmod2)
+								} else {
+									deadM := xaBeA64SwDeadLbls(mapKeys(hrefM), hrefM, refM, fallM, cleanM, map[any]any{})
+									rem1 := func() any { if (alLen(deadM) > 0) { return xaBeA64SwDropDeadExits(rem0, deadM, nil, nil) }; return rem0 }()
+									tail := func() any { if (stubs == nil) { return rem1 }; return xaAppendFast(rem1, stubs) }()
+									body1 := func() any { if (restores1 == nil) { return tail }; return xaAppendFast(restores1, tail) }()
+									ir1 := xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(proWithFl, body1)))
+									return alCons(ir1, cmod1)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Allocate one direct string alias label (`xjtb_*`) for an edge-copy-free jump-table target block.
+func xaBeA64JtblRegBref(bref0 any, airFn any, ctx0 any, jmap any, cmod any) any {
+	bjoinM := alAt(ctx0, 9)
+	bref := func() any { if (bjoinM == nil) { return bref0 }; return xaBeA64ResolveBref(bref0, bjoinM, 6) }()
+	dstBid := alGet(alAt(ctx0, 7), xaAirVOpArg1(bref))
+	if ((dstBid == nil) ||
+		alHas(jmap, dstBid) ||
+		alTruthy(xaBeA64EdgeHasConstP(xaAirVOpArg2(bref))) ||
+		pairp(xaBeA64BrefEdgeMovs(bref, airFn, ctx0))) {
+		return alCons(jmap, cmod)
+	} else {
+		lp := xaCmodNextId(cmod)
+		cm1 := alTail(lp)
+		lbl := xaObjSym("xjtb_", alHead(lp), cm1)
+		return alCons(alPut(jmap, dstBid, lbl), cm1)
+	}
+}
+
+// Register direct jump-table block labels for all arms of one dense switch.
+func xaBeA64JtblRegArms(arms any, airFn any, ctx0 any, jmap any, cmod any) any {
+	if (arms == nil) {
+		return alCons(jmap, cmod)
+	} else {
+		r := xaBeA64JtblRegBref(xaAirVOpArg2(alHead(arms)), airFn, ctx0, jmap, cmod)
+		return xaBeA64JtblRegArms(alTail(arms), airFn, ctx0, alHead(r), alTail(r))
+	}
+}
+
+// Scan a function's blocks once to assign direct string labels to edge-copy-free jump-table target blocks.
+func xaBeA64CollectJtblBlks(blks any, i any, n any, airFn any, ctx0 any, jmap any, cmod any) any {
+	if (i >= n) {
+		return alCons(jmap, cmod)
+	} else {
+		blk := xaAirVBlkAt(blks, i)
+		tm := xaAirBlkTerm(blk)
+		if ((!(tm == nil)) && alEqual(xaBeA64OpStr(xaAirTermOp(tm)), "switch")) {
+			jinfo := xaBeA64SwitchJtblInfo(xaAirTermArgs(tm), xaAirFnValtbl(airFn))
+			if (jinfo == nil) {
+				return xaBeA64CollectJtblBlks(blks, alWrap((i + 1)), n, airFn, ctx0, jmap, cmod)
+			} else {
+				r1 := xaBeA64JtblRegBref(nth(5, jinfo), airFn, ctx0, jmap, cmod)
+				r2 := xaBeA64JtblRegArms(nth(4, jinfo), airFn, ctx0, alHead(r1), alTail(r1))
+				return xaBeA64CollectJtblBlks(blks, alWrap((i + 1)), n, airFn, ctx0, alHead(r2), alTail(r2))
+			}
+		} else {
+			return xaBeA64CollectJtblBlks(blks, alWrap((i + 1)), n, airFn, ctx0, jmap, cmod)
+		}
+	}
+}
+
+// Scan emitted block order for cold single-GPR 0-FP `ret` blocks that can share a framed epilogue
+// without adding branches to any hot return path. Returns `(host-bid . cold-map)` or nil.
+func xaBeA64FindSharedEpi(ord any, blks any, rets any, valtbl any, hotBid any, firstCold any, coldM any) any {
+	if (ord == nil) {
+		host := func() any { if (!(hotBid == nil)) { return hotBid }; return firstCold }()
+		nc := alLen(coldM)
+		if ((!(host == nil)) && (((!(hotBid == nil)) && (nc >= 1)) || (nc >= 2))) {
+			return alCons(host, coldM)
+		} else {
+			return nil
+		}
+	} else {
+		bid := alHead(ord)
+		blk := xaAirVBlkAt(blks, bid)
+		tm := xaAirBlkTerm(blk)
+		if ((!(tm == nil)) && alEqual(xaBeA64OpStr(xaAirTermOp(tm)), "ret")) {
+			part := xaBeA64PartitionRetArgs(xaAirTermArgs(tm), rets, valtbl, nil, nil)
+			if ((alTail(part) == nil) && (xaListLen(alHead(part)) <= 1)) {
+				coldP := xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")
+				if alTruthy(coldP) {
+					return xaBeA64FindSharedEpi(
+						alTail(ord),
+						blks,
+						rets,
+						valtbl,
+						hotBid,
+						func() any { if (firstCold == nil) { return bid }; return firstCold }(),
+						alPut(coldM, bid, true),
+					)
+				} else {
+					return xaBeA64FindSharedEpi(
+						alTail(ord),
+						blks,
+						rets,
+						valtbl,
+						func() any { if (hotBid == nil) { return bid }; return hotBid }(),
+						firstCold,
+						coldM,
+					)
+				}
+			} else {
+				return xaBeA64FindSharedEpi(alTail(ord), blks, rets, valtbl, hotBid, firstCold, coldM)
+			}
+		} else {
+			return xaBeA64FindSharedEpi(alTail(ord), blks, rets, valtbl, hotBid, firstCold, coldM)
+		}
+	}
+}
+
+// Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
+func xaBeA64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, target any, cloSelfVids any, fnLblMap any, dataMap any, blkLblMap any, bmap any, useCntM any, bjoinM any, emitOrd any, hasSwP any, cmod1 any) any {
+	fname := xaAirFnName(airLFn)
+	fnLbl := xaBeA64FnLbl(fname, fnLblMap)
+	fattrs := xaAirFnAttrs(airLFn)
+	noguardP := xaAirVHasAttrP(fattrs, "noguard")
+	entryAliases := xaBeA64FnEntryAliases(fattrs, nil)
+	splanM := xaBeA64SavePlanMap(xaAirRaResSavePlan(raRes), map[any]any{})
+	ctx0 := []any{fnLblMap, dataMap, locMap, vmap, fr, raRes, blkLblMap, bmap, useCntM, bjoinM, splanM}
+	blks := xaAirFnBlocks(airLFn)
+	jres := func() any { if alTruthy(hasSwP) { return xaBeA64CollectJtblBlks(blks, 0, xaAirVNblks(blks), airLFn, ctx0, map[any]any{}, cmod1) }; return alCons(nil, cmod1) }()
+	cmod2 := alTail(jres)
+	epiHit := func() any {
+		if ((!alTruthy(xaBeA64FrFramelessP(fr))) && (xaBeA64FrProfFid(fr) == nil)) {
+			return xaBeA64FindSharedEpi(
+				emitOrd,
+				blks,
+				xaAirFnRets(airLFn),
+				xaAirFnValtbl(airLFn),
+				nil,
+				nil,
+				map[any]any{},
+			)
+		} else {
+			return nil
+		}
+	}()
+	epiR := func() any { if (epiHit == nil) { return alCons(nil, cmod2) }; return xaCmodLabel(".Lepi_", cmod2) }()
+	epiInfo := func() any { if (epiHit == nil) { return nil }; return []any{alHead(epiHit), alHead(epiR), alTail(epiHit)} }()
+	noTcP := xaBeA64FnNoTcP(airLFn)
+	ctx := []any{
+		fnLblMap,
+		dataMap,
+		locMap,
+		vmap,
+		fr,
+		raRes,
+		blkLblMap,
+		bmap,
+		useCntM,
+		bjoinM,
+		splanM,
+		alHead(jres),
+		epiInfo,
+		cmod1,
+		noTcP,
+	}
+	st0 := []any{nil, nil, alTail(epiR)}
+	st1 := xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0)
+	st2 := xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1)
+	st3 := xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2)
+	irList := xaRevPrepend(nth(0, st3), reverse(nth(1, st3)))
+	return alCons(irList, nth(2, st3))
+}
+
+// Emit one function's lowered AArch64 IR using default switch and bool-join settings.
+func xaBeA64EmitFnBody(airLFn any, raRes any, locMap any, vmap any, fr any, target any, cloSelfVids any, fnLblMap any, dataMap any, blkLblMap any, bmap any, useCntM any, emitOrd any, cmod1 any) any {
+	return xaBeA64EmitFnBodyEx(
+		airLFn,
+		raRes,
+		locMap,
+		vmap,
+		fr,
+		target,
+		cloSelfVids,
+		fnLblMap,
+		dataMap,
+		blkLblMap,
+		bmap,
+		useCntM,
+		nil,
+		emitOrd,
+		true,
+		cmod1,
+	)
+}
+
+// Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
+func xaBeA64SvScanBlks(blks any, i any, n any, fnLblMap any, deps any) any {
+	if (i >= n) {
+		return alCons(true, deps)
+	} else {
+		blk := xaAirVBlkAt(blks, i)
+		tm := xaAirBlkTerm(blk)
+		if (tm == nil) {
+			return xaBeA64SvScanBlks(blks, alWrap((i + 1)), n, fnLblMap, deps)
+		} else {
+			top := xaBeA64OpStr(xaAirTermOp(tm))
+			targs := xaAirTermArgs(tm)
+			if alEqual(top, "ret") {
+				if (xaListLen(targs) > 1) {
+					return alCons(nil, nil)
+				} else {
+					return xaBeA64SvScanBlks(blks, alWrap((i + 1)), n, fnLblMap, deps)
+				}
+			} else if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) {
+				flbl := xaBeA64FnLbl(xaAirVCalleeName(targs), fnLblMap)
+				return xaBeA64SvScanBlks(blks, alWrap((i + 1)), n, fnLblMap, alCons(flbl, deps))
+			} else if alEqual(top, "tailcall.rt") {
+				rnm := xaAirVCalleeName(targs)
+				if alTruthy(xaBeA64PeepRtSvP(rnm)) {
+					return xaBeA64SvScanBlks(blks, alWrap((i + 1)), n, fnLblMap, deps)
+				} else {
+					return alCons(nil, nil)
+				}
+			} else if (alEqual(top, "tailcall.clo") || alEqual(top, "h.catch-ret")) {
+				return alCons(nil, nil)
+			} else {
+				return xaBeA64SvScanBlks(blks, alWrap((i + 1)), n, fnLblMap, deps)
+			}
+		}
+	}
+}
+
+// Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
+func xaBeA64SvInitLoop(funcs any, fnLblMap any, svM any, deps any) any {
+	if (funcs == nil) {
+		return alCons(svM, deps)
+	} else {
+		fn := alHead(funcs)
+		blks := xaAirFnBlocks(fn)
+		flbl := xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
+		sr := xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil)
+		if alTruthy(alHead(sr)) {
+			return xaBeA64SvInitLoop(
+				alTail(funcs),
+				fnLblMap,
+				alPut(svM, flbl, true),
+				func() any { if (alTail(sr) == nil) { return deps }; return alCons(alCons(flbl, alTail(sr)), deps) }(),
+			)
+		} else {
+			return xaBeA64SvInitLoop(alTail(funcs), fnLblMap, svM, deps)
+		}
+	}
+}
+
+// Check whether every tailcall dependency label in `ds` remains present in `sv-m`.
+func xaBeA64SvDepsOkP(ds any, svM any) any {
+	if (ds == nil) {
+		return true
+	} else if (!(alHas(svM, alHead(ds)))) {
+		return nil
+	} else {
+		return xaBeA64SvDepsOkP(alTail(ds), svM)
+	}
+}
+
+// One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
+func xaBeA64SvPrunePass(deps any, svM any, keep any, chg any) any {
+	if (deps == nil) {
+		return []any{svM, keep, chg}
+	} else {
+		ent := alHead(deps)
+		flbl := alHead(ent)
+		if (!(alHas(svM, flbl))) {
+			return xaBeA64SvPrunePass(alTail(deps), svM, keep, chg)
+		} else if alTruthy(xaBeA64SvDepsOkP(alTail(ent), svM)) {
+			return xaBeA64SvPrunePass(alTail(deps), svM, alCons(ent, keep), chg)
+		} else {
+			return xaBeA64SvPrunePass(alTail(deps), alDel(svM, flbl), keep, true)
+		}
+	}
+}
+
+// Iterate single-value tailcall pruning to a fixed point.
+func xaBeA64SvFixpoint(deps any, svM any) any {
+	pr := xaBeA64SvPrunePass(deps, svM, nil, nil)
+	if alTruthy(nth(2, pr)) {
+		return xaBeA64SvFixpoint(nth(1, pr), nth(0, pr))
+	} else {
+		return nth(0, pr)
+	}
+}
+
+// Compute the exact set of module function labels guaranteed to return with `[x28 + 224] == 0`.
+func xaBeA64ComputeSvLbls(funcs any, fnLblMap any) any {
+	ir := xaBeA64SvInitLoop(funcs, fnLblMap, map[any]any{}, nil)
+	if (alTail(ir) == nil) {
+		return alHead(ir)
+	} else {
+		return xaBeA64SvFixpoint(alTail(ir), alHead(ir))
+	}
+}
+
+// Zero-alloc prescan checking whether `xs` contains any fallthrough `(b L); (lbl L)` or adjacent same-reg reload.
+// local
+func xaBeA64PeepHasFinalReloadP(xs any, safeSlotMin any, prev any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (alEq(op, alSym("b")) &&
+			pairp(alTail(xs)) &&
+			alEq(alHead(alHead(alTail(xs))), alSym("lbl")) &&
+			alEqual(alHead(alTail(ins)), alHead(alTail(alHead(alTail(xs)))))) {
+			return true
+		} else if ((safeSlotMin < -8) &&
+			alEq(op, alSym("ldur-x")) &&
+			alEqual(nth(2, ins), 29) &&
+			(alHead(alTail(ins)) < 29) &&
+			(nth(3, ins) < -8) &&
+			(nth(3, ins) >= safeSlotMin) &&
+			(!(prev == nil)) &&
+			alTruthy(func() any {
+				__xar_case_k := alHead(prev)
+				switch __xar_case_k {
+				case alSym("stur-x"):
+					return alEqual(alTail(prev), alTail(ins))
+				case alSym("stp-off"):
+					return alAnd(
+						alEqual(nth(3, prev), 29),
+						func() any {
+							return func() any {
+								off := alWrap((nth(4, prev) * 8))
+								rt := alHead(alTail(ins))
+								return ((alEqual(nth(3, ins), off) && alEqual(alHead(alTail(prev)), rt)) ||
+									(alEqual(nth(3, ins), alWrap((off + 8))) && alEqual(nth(2, prev), rt)))
+							}()
+						},
+					)
+				default:
+					return nil
+				}
+			}())) {
+			return true
+		} else {
+			return xaBeA64PeepHasFinalReloadP(alTail(xs), safeSlotMin, ins)
+		}
+	}
+}
+
+// Scan IR once to gather saturated label reference counts, non-fallthrough local labels, and whether any sinkable `mov-rr` exists.
+// local
+func xaBeA64ScmScan(xs any, prevTerm any, refM any, nfM any, hasCand any) any {
+	if (xs == nil) {
+		return []any{refM, nfM, hasCand}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("lbl"):
+			l := alHead(alTail(ins))
+			nf1 := func() any { if (alTruthy(prevTerm) && alTruthy(xaBeA64PeepLocalLblP(l))) { return alPut(nfM, l, true) }; return nfM }()
+			return xaBeA64ScmScan(alTail(xs), nil, refM, nf1, hasCand)
+		case alSym("b"), alSym("b-far"):
+			return xaBeA64ScmScan(alTail(xs), true, xaBeA64PeepBumpRef(refM, alHead(alTail(ins))), nfM, hasCand)
+		case alSym("br"), alSym("ret"), alSym("brk"):
+			return xaBeA64ScmScan(alTail(xs), true, refM, nfM, hasCand)
+		case alSym("u64-lbl"), alSym("addr"):
+			return xaBeA64ScmScan(alTail(xs), nil, xaBeA64PeepBumpRef(refM, alHead(alTail(ins))), nfM, hasCand)
+		case alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"):
+			return xaBeA64ScmScan(alTail(xs), nil, xaBeA64PeepBumpRef(refM, nth(2, ins)), nfM, hasCand)
+		case alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("adr-str-x"):
+			return xaBeA64ScmScan(alTail(xs), nil, xaBeA64PeepBumpRef(refM, nth(3, ins)), nfM, hasCand)
+		case alSym("mov-rr"):
+			d := alHead(alTail(ins))
+			s := nth(2, ins)
+			ok := alOr(
+				hasCand,
+				func() any {
+					return ((d >= 0) &&
+						(d <= 28) &&
+						(s >= 0) &&
+						(s <= 28) &&
+						(!(d == s)) &&
+						(!(d == 16)) &&
+						(!(d == 17)) &&
+						(!(s == 16)) &&
+						(!(s == 17)))
+				},
+			)
+			return xaBeA64ScmScan(alTail(xs), nil, refM, nfM, ok)
+		default:
+			return xaBeA64ScmScan(alTail(xs), nil, refM, nfM, hasCand)
+		}
+	}
+}
+
+// Prove GPR bit `dbit` is unconditionally overwritten before any read within `fuel` straight-line fallthrough ops.
+// local
+func xaBeA64ScmDeadFtP(xs any, dbit any, fuel any) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbnz"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz"), alSym("tbnz"), alSym("tbz-far"), alSym("tbnz-far"), alSym("bl"), alSym("blr"), alSym("br"), alSym("ret"), alSym("svc"), alSym("brk"):
+			return nil
+		default:
+			ud := xaBeA64PeepLiveUd(ins, 0, 0, nil)
+			use := (ud & 536870911)
+			def_2 := alShr(ud, 29)
+			if (!((use & dbit) == 0)) {
+				return nil
+			} else if (!((def_2 & dbit) == 0)) {
+				return true
+			} else {
+				return xaBeA64ScmDeadFtP(alTail(xs), dbit, alWrap((fuel - 1)))
+			}
+		}
+	}
+}
+
+// Match `(mov-rr d s)` followed by 0..4 non-conflicting ops and a conditional branch to a single-pred non-fallthrough label
+// where `d` is killed on the fallthrough path; returns the target label or nil.
+// local
+func xaBeA64ScmMatch(xs any, d any, dbit any, sbit any, refM any, nfM any, insM any, fuel any) any {
+	if ((xs == nil) || (fuel < 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("bl"), alSym("blr"), alSym("br"), alSym("ret"), alSym("svc"), alSym("brk"):
+			return nil
+		case alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"):
+			isTb := (alEq(op, alSym("tbz")) ||
+				alEq(op, alSym("tbz-far")) ||
+				alEq(op, alSym("tbnz")) ||
+				alEq(op, alSym("tbnz-far")))
+			isBc := (alEq(op, alSym("bcond")) || alEq(op, alSym("bcond-far")))
+			tgt := func() any { if alTruthy(isTb) { return nth(3, ins) }; return nth(2, ins) }()
+			if ((alTruthy(isBc) || (!(alHead(alTail(ins)) == d))) &&
+				alTruthy(xaBeA64PeepLocalLblP(tgt)) &&
+				alEqual(alGet(refM, tgt), 1) &&
+				alHas(nfM, tgt) &&
+				(!(alHas(insM, tgt))) &&
+				alTruthy(xaBeA64ScmDeadFtP(alTail(xs), dbit, 5))) {
+				return tgt
+			} else {
+				return nil
+			}
+		default:
+			if (fuel == 0) {
+				return nil
+			} else {
+				ud := xaBeA64PeepLiveUd(ins, 0, 0, nil)
+				use := (ud & 536870911)
+				def_2 := alShr(ud, 29)
+				if ((((use | def_2) & dbit) == 0) && ((def_2 & sbit) == 0)) {
+					return xaBeA64ScmMatch(alTail(xs), d, dbit, sbit, refM, nfM, insM, alWrap((fuel - 1)))
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Collect `(drop-m . ins-m)` maps of hot-path `mov-rr` instructions safe to sink into single-pred cold targets.
+// local
+func xaBeA64ScmCollect(xs any, idx any, refM any, nfM any, dropM any, insM any) any {
+	if (xs == nil) {
+		return alCons(dropM, insM)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if alEq(op, alSym("mov-rr")) {
+			d := alHead(alTail(ins))
+			s := nth(2, ins)
+			if ((d >= 0) &&
+				(d <= 28) &&
+				(s >= 0) &&
+				(s <= 28) &&
+				(!(d == s)) &&
+				(!(d == 16)) &&
+				(!(d == 17)) &&
+				(!(s == 16)) &&
+				(!(s == 17))) {
+				tgt := xaBeA64ScmMatch(alTail(xs), d, xaBeA64PeepGbit(d), xaBeA64PeepGbit(s), refM, nfM, insM, 4)
+				if (tgt == nil) {
+					return xaBeA64ScmCollect(alTail(xs), alWrap((idx + 1)), refM, nfM, dropM, insM)
+				} else {
+					return xaBeA64ScmCollect(
+						alTail(xs),
+						alWrap((idx + 1)),
+						refM,
+						nfM,
+						alPut(dropM, idx, true),
+						alPut(insM, tgt, ins),
+					)
+				}
+			} else {
+				return xaBeA64ScmCollect(alTail(xs), alWrap((idx + 1)), refM, nfM, dropM, insM)
+			}
+		} else {
+			return xaBeA64ScmCollect(alTail(xs), alWrap((idx + 1)), refM, nfM, dropM, insM)
+		}
+	}
+}
+
+// Rewrite `xs` by dropping sunk `mov-rr` instructions at their original indices and inserting them at their target labels.
+// local
+func xaBeA64ScmApply(xs any, idx any, dropM any, insM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		if alHas(dropM, idx) {
+			return xaBeA64ScmApply(alTail(xs), alWrap((idx + 1)), dropM, insM, acc)
+		} else if (alEq(alHead(ins), alSym("lbl")) && alHas(insM, alHead(alTail(ins)))) {
+			return xaBeA64ScmApply(
+				alTail(xs),
+				alWrap((idx + 1)),
+				dropM,
+				insM,
+				alCons(alGet(insM, alHead(alTail(ins))), alCons(ins, acc)),
+			)
+		} else {
+			return xaBeA64ScmApply(alTail(xs), alWrap((idx + 1)), dropM, insM, alCons(ins, acc))
+		}
+	}
+}
+
+// Zero-alloc lookahead checking whether a `mov-rr d s` is followed within 0..4 ops by a local conditional branch
+// whose fallthrough kills `d`.
+// local
+func xaBeA64ScmQuickHitP(xs any, d any, dbit any, sbit any, fuel any) any {
+	if ((xs == nil) || (fuel < 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("bl"), alSym("blr"), alSym("br"), alSym("ret"), alSym("svc"), alSym("brk"):
+			return nil
+		case alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"):
+			isTb := (alEq(op, alSym("tbz")) ||
+				alEq(op, alSym("tbz-far")) ||
+				alEq(op, alSym("tbnz")) ||
+				alEq(op, alSym("tbnz-far")))
+			isBc := (alEq(op, alSym("bcond")) || alEq(op, alSym("bcond-far")))
+			tgt := func() any { if alTruthy(isTb) { return nth(3, ins) }; return nth(2, ins) }()
+			return alAnd(
+				alOr(isBc, func() any { return (!(alHead(alTail(ins)) == d)) }),
+				func() any {
+					return alAnd(xaBeA64PeepLocalLblP(tgt), func() any { return xaBeA64ScmDeadFtP(alTail(xs), dbit, 5) })
+				},
+			)
+		default:
+			if (fuel == 0) {
+				return nil
+			} else {
+				ud := xaBeA64PeepLiveUd(ins, 0, 0, nil)
+				use := (ud & 536870911)
+				def_2 := alShr(ud, 29)
+				if ((((use | def_2) & dbit) == 0) && ((def_2 & sbit) == 0)) {
+					return xaBeA64ScmQuickHitP(alTail(xs), d, dbit, sbit, alWrap((fuel - 1)))
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Zero-alloc prescan checking whether `ir` has any potential cold-branch `mov-rr` candidate before building label maps.
+// local
+func xaBeA64ScmQuickP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		if (alEq(alHead(ins), alSym("mov-rr")) &&
+			alTruthy(func() any {
+				d := alHead(alTail(ins))
+				s := nth(2, ins)
+				return alAnd(
+					(d >= 0),
+					func() any {
+						return alAnd(
+							(d <= 28),
+							func() any {
+								return alAnd(
+									(s >= 0),
+									func() any {
+										return alAnd(
+											(s <= 28),
+											func() any {
+												return alAnd(
+													(!(d == s)),
+													func() any {
+														return alAnd(
+															(!(d == 16)),
+															func() any {
+																return alAnd(
+																	(!(d == 17)),
+																	func() any {
+																		return alAnd(
+																			(!(s == 16)),
+																			func() any {
+																				return alAnd(
+																					(!(s == 17)),
+																					func() any {
+																						return xaBeA64ScmQuickHitP(alTail(xs), d, xaBeA64PeepGbit(d), xaBeA64PeepGbit(s), 4)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}())) {
+			return true
+		} else {
+			return xaBeA64ScmQuickP(alTail(xs))
+		}
+	}
+}
+
+// Sink hot-path `mov-rr` instructions across 0..4 non-conflicting ops and a conditional branch into single-predecessor
+// non-fallthrough target blocks whenever the destination register is killed on the fallthrough path.
+func xaBeA64PeepSinkColdMov(ir any) any {
+	if ((ir == nil) || (!alTruthy(xaBeA64ScmQuickP(ir)))) {
+		return ir
+	} else {
+		sc := xaBeA64ScmScan(ir, nil, map[any]any{}, map[any]any{}, nil)
+		refM := nth(0, sc)
+		nfM := nth(1, sc)
+		hasCand := nth(2, sc)
+		if ((!alTruthy(hasCand)) || (alLen(nfM) == 0)) {
+			return ir
+		} else {
+			cm := xaBeA64ScmCollect(ir, 0, refM, nfM, map[any]any{}, map[any]any{})
+			if (alLen(alHead(cm)) == 0) {
+				return ir
+			} else {
+				return xaBeA64ScmApply(ir, 0, alHead(cm), alTail(cm), nil)
+			}
+		}
+	}
+}
+
+// Drop unreachable dead `(b L)` (and its preceding unreferenced local labels) after an unconditional control transfer.
+// local
+func xaBeA64PeepDropDeadJmps(xs any, refM any, dead any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if alEq(op, alSym("lbl")) {
+			l := alHead(alTail(ins))
+			if (alTruthy(xaBeA64PeepLocalLblP(l)) && (!(alHas(refM, l)))) {
+				return xaBeA64PeepDropDeadJmps(alTail(xs), refM, dead, acc)
+			} else {
+				return xaBeA64PeepDropDeadJmps(alTail(xs), refM, nil, alCons(ins, acc))
+			}
+		} else if (alTruthy(dead) && alEq(op, alSym("b"))) {
+			return xaBeA64PeepDropDeadJmps(alTail(xs), refM, true, acc)
+		} else if (alEq(op, alSym("b")) ||
+			alEq(op, alSym("b-far")) ||
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("ret")) ||
+			alEq(op, alSym("brk"))) {
+			return xaBeA64PeepDropDeadJmps(alTail(xs), refM, true, alCons(ins, acc))
+		} else {
+			return xaBeA64PeepDropDeadJmps(alTail(xs), refM, nil, alCons(ins, acc))
+		}
+	}
+}
+
+// Fast single-purpose scan collecting only local `L: b M` mappings (zero `cond-m` map allocation) and fallthrough `b L`.
+// local
+func xaBeA64PeepBuildJmpOnly(xs any, jmpM any, hasFt any) any {
+	if (xs == nil) {
+		return alCons(jmpM, hasFt)
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		op := alHead(ins)
+		if (alEq(op, alSym("lbl")) && alTruthy(xaBeA64PeepLocalLblP(alHead(alTail(ins))))) {
+			l := alHead(alTail(ins))
+			tl := xaBeA64PeepFirstNonlblTail(r1)
+			nxt := func() any { if (tl == nil) { return nil }; return alHead(tl) }()
+			if ((!(nxt == nil)) &&
+				alEq(alHead(nxt), alSym("b")) &&
+				alTruthy(xaBeA64PeepLocalLblP(alHead(alTail(nxt)))) &&
+				(!(alEqual(alHead(alTail(nxt)), l)))) {
+				return xaBeA64PeepBuildJmpOnly(r1, alPut(jmpM, l, alHead(alTail(nxt))), hasFt)
+			} else {
+				return xaBeA64PeepBuildJmpOnly(r1, jmpM, hasFt)
+			}
+		} else if ((!alTruthy(hasFt)) &&
+			alEq(op, alSym("b")) &&
+			alTruthy(xaBeA64PeepLeadingLblP(r1, alHead(alTail(ins))))) {
+			return xaBeA64PeepBuildJmpOnly(r1, jmpM, true)
+		} else {
+			return xaBeA64PeepBuildJmpOnly(r1, jmpM, hasFt)
+		}
+	}
+}
+
+// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
+// local
+func xaBeA64PeepThreadJmpsLate(irList any) any {
+	r := xaBeA64PeepBuildJmpOnly(irList, map[any]any{}, nil)
+	jm := alHead(r)
+	hasJm := (alLen(jm) > 0)
+	if (!(alTruthy(hasJm) || alTruthy(alTail(r)))) {
+		return irList
+	} else {
+		rw := xaBeA64PeepRewriteJmpsEx(
+			irList,
+			func() any { if alTruthy(hasJm) { return jm }; return nil }(),
+			nil,
+			nil,
+		)
+		refs := func() any { if alTruthy(hasJm) { return xaBeA64PeepCountRefs(rw, map[any]any{}) }; return nil }()
+		if (refs == nil) {
+			return rw
+		} else {
+			return xaBeA64PeepDropDeadJmps(rw, refs, nil, nil)
+		}
+	}
+}
+
+// Drop an adjacent same-register reload of a private frame slot or a fallthrough `(b L); (lbl L)` after late passes.
+// Keep the store (including GC roots), and never cross a label, call, or other instruction.
+func xaBeA64PeepFinalReloads(xs any, safeSlotMin any, acc any) any {
+	if ((acc == nil) && (!(alTruthy(xaBeA64PeepHasFinalReloadP(xs, safeSlotMin, nil))))) {
+		return xs
+	} else {
+		return xaBeA64PeepFinalReloadsLoop(xs, safeSlotMin, acc)
+	}
+}
+
+// Rewriting loop for `xa-be-a64-peep-final-reloads` invoked only when at least one reload or fallthrough jump exists.
+// local
+func xaBeA64PeepFinalReloadsLoop(xs any, safeSlotMin any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		previous := func() any { if (acc == nil) { return nil }; return alHead(acc) }()
+		if (alEq(alHead(ins), alSym("b")) &&
+			pairp(alTail(xs)) &&
+			alEq(alHead(alHead(alTail(xs))), alSym("lbl")) &&
+			alEqual(alHead(alTail(ins)), alHead(alTail(alHead(alTail(xs)))))) {
+			return xaBeA64PeepFinalReloadsLoop(alTail(xs), safeSlotMin, acc)
+		} else if ((safeSlotMin < -8) &&
+			alEq(alHead(ins), alSym("ldur-x")) &&
+			alEqual(nth(2, ins), 29) &&
+			(alHead(alTail(ins)) < 29) &&
+			(nth(3, ins) < -8) &&
+			(nth(3, ins) >= safeSlotMin) &&
+			(!(previous == nil)) &&
+			alTruthy(func() any {
+				__xar_case_k := alHead(previous)
+				switch __xar_case_k {
+				case alSym("stur-x"):
+					return alEqual(alTail(previous), alTail(ins))
+				case alSym("stp-off"):
+					return alAnd(
+						alEqual(nth(3, previous), 29),
+						func() any {
+							return func() any {
+								off := alWrap((nth(4, previous) * 8))
+								rt := alHead(alTail(ins))
+								return ((alEqual(nth(3, ins), off) && alEqual(alHead(alTail(previous)), rt)) ||
+									(alEqual(nth(3, ins), alWrap((off + 8))) && alEqual(nth(2, previous), rt)))
+							}()
+						},
+					)
+				default:
+					return nil
+				}
+			}())) {
+			return xaBeA64PeepFinalReloadsLoop(alTail(xs), safeSlotMin, acc)
+		} else {
+			return xaBeA64PeepFinalReloadsLoop(alTail(xs), safeSlotMin, alCons(ins, acc))
+		}
+	}
+}
+
+// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
+// RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
+func xaBeA64CompileFnWithTgtSv(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
+	mirRes := xaBeA64BuildMirWithScan(airLFn, target, fnLblMap)
+	mfn := nth(0, mirRes)
+	vmap := nth(1, mirRes)
+	bmap := nth(3, mirRes)
+	cloSelfVids := nth(4, mirRes)
+	fscan := nth(5, mirRes)
+	callUseM := nth(6, mirRes)
+	raRes := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(mfn, target, checkP) }; return xaAirRaAllocateOpts(mfn, target, checkP) }()
+	raChk := func() any { if alTruthy(checkP) { return xaAirRaCheckResult(mfn, target, raRes) }; return []any{true, nil} }()
+	if (nth(0, raChk) == nil) {
+		return xaAirErr(alCat("Post-RA check failed in ", alCat(xaAirFnName(airLFn), alCat(": ", xaBeA64JoinErrs(nth(1, raChk))))))
+	} else {
+		fname := xaAirFnName(airLFn)
+		noguardP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "noguard")
+		blks := xaAirFnBlocks(airLFn)
+		nblks := xaAirVNblks(blks)
+		blRes := xaBeA64ReserveBlkLbls(nblks, cmod)
+		blkLblMap := alHead(blRes)
+		cmod1 := alTail(blRes)
+		locMap := alOr(xaAirRaResLocVec(raRes), func() any { return xaAirRaResLocMap(raRes) })
+		nVregs := alLen(xaAirRaMfnVregs(mfn))
+		useCntM := alCons(vmap, xaBeA64CountFnUsesV(blks, nblks, vmap, nVregs))
+		hasSw := nth(2, fscan)
+		hasFp := nth(3, fscan)
+		bjoinM0 := xaBeA64BuildBoolJoins(blks, 0, nblks, useCntM, map[any]any{})
+		bjoinM := func() any { if (alLen(bjoinM0) == 0) { return nil }; return bjoinM0 }()
+		emitOrd0 := xaBeA64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
+		emitOrd := alHead(xaAirOptLoopLayout(emitOrd0, blks, bmap, nil, nil))
+		fr0 := xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2, mirRes), fscan, nil)
+		em0 := xaBeA64EmitFnBodyEx(
+			airLFn,
+			raRes,
+			locMap,
+			vmap,
+			fr0,
+			target,
+			cloSelfVids,
+			fnLblMap,
+			dataMap,
+			blkLblMap,
+			bmap,
+			useCntM,
+			bjoinM,
+			emitOrd,
+			hasSw,
+			cmod1,
+		)
+		needRetry := alAnd(xaBeA64FrFramelessP(fr0), func() any { return xaBeA64IrUsesNegFpP(alHead(em0)) })
+		fr := func() any { if alTruthy(needRetry) { return xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2, mirRes), fscan, true) }; return fr0 }()
+		em := func() any {
+			if alTruthy(needRetry) {
+				return xaBeA64EmitFnBodyEx(
+					airLFn,
+					raRes,
+					locMap,
+					vmap,
+					fr,
+					target,
+					cloSelfVids,
+					fnLblMap,
+					dataMap,
+					blkLblMap,
+					bmap,
+					useCntM,
+					bjoinM,
+					emitOrd,
+					hasSw,
+					cmod1,
+				)
+			} else {
+				return em0
+			}
+		}()
+		safeSlotMin := func() any {
+			if alTruthy(hasFp) {
+				return 0
+			} else if (xaBeA64FrAllocaBase(fr) < 0) {
+				return xaBeA64FrTmp3(fr)
+			} else {
+				return -1000000000
+			}
+		}()
+		irPeep := xaBeA64PeepholeCoreSv(alHead(em), safeSlotMin, hasSw, callUseM, svM)
+		irTco := xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM)
+		irRcs := xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM)
+		irDss := xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp)
+		irTrim := xaBeA64TrimFrame(irDss, fr)
+		irCcsw := xaBeA64ColdCallSw(irTrim, fr, cloSelfVids, hasFp, callUseM, alTail(em))
+		swRes := xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, alTail(em))
+		irScm := xaBeA64PeepSinkColdMov(alHead(swRes))
+		irThr := xaBeA64PeepThreadJmpsLate(irScm)
+		irPair := xaBeA64PeepPairLdst(irThr, nil)
+		irList := xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
+		newCmod := alTail(swRes)
+		nGcSlots := xaBeA64FrNTot(fr)
+		totBytes := xaBeA64FrTotBelow(fr)
+		minGuard := func() any { if alTruthy(xaBeA64FrFramelessP(fr)) { return 0 }; return alWrap((totBytes + 16)) }()
+		chk := func() any { if alTruthy(checkP) { return xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) }; return alCons(true, nil) }()
+		if (alHead(chk) == nil) {
+			return xaAirErr(alCat("Post-emission A64 IR check failed in ", alCat(fname, alCat(": ", xaBeA64JoinErrs(alTail(chk))))))
+		} else {
+			return xaAirOk([]any{irList, newCmod, []any{nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)}})
+		}
+	}
+}
+
+// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target: MIR build,
+// full or fast RA, optimistic frameless emission with automatic framed retry, and optional IR check.
+func xaBeA64CompileFnWithTgt(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any) any {
+	return xaBeA64CompileFnWithTgtSv(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, nil)
+}
+
+// Compile one AIR-L function to peephole-optimized AArch64 IR using a fresh AArch64 RA target.
+func xaBeA64CompileFnOpts(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any) any {
+	return xaBeA64CompileFnWithTgt(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, xaAirRaTargetA64())
+}
+
+// Compile one AIR-L function to AArch64 IR with post-RA and post-emission checks enabled.
+func xaBeA64CompileFn(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any) any {
+	return xaBeA64CompileFnOpts(airLFn, fnLblMap, dataMap, cmod, fastRaP, true)
+}
+
+// Build a lookup map from AIR module `(data name kind payload)` declarations.
+func xaBeA64BuildDataMapLoop(entries any, dm any) any {
+	if (entries == nil) {
+		return dm
+	} else {
+		d := alHead(entries)
+		return xaBeA64BuildDataMapLoop(
+			alTail(entries),
+			alPut(dm, alStr(nth(0, d)), []any{alStr(nth(1, d)), nth(2, d)}),
+		)
+	}
+}
+
+// Compile a list of AIR-L functions sequentially with a hoisted RA target while threading `cmod`.
+func xaBeA64CompileModLoopWithTgt(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, acc any) any {
+	if (funcs == nil) {
+		return xaAirOk([]any{reverse(acc), cmod})
+	} else {
+		res := xaBeA64CompileFnWithTgt(alHead(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target)
+		if alTruthy(xaAirErrP(res)) {
+			return res
+		} else {
+			payload := alTail(res)
+			fnIr := nth(0, payload)
+			cmod1 := nth(1, payload)
+			return xaBeA64CompileModLoopWithTgt(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				cmod1,
+				fastRaP,
+				checkP,
+				target,
+				alCons(fnIr, acc),
+			)
+		}
+	}
+}
+
+// Compile a list of AIR-L functions sequentially while hoisting the AArch64 RA target once.
+func xaBeA64CompileModLoopOpts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, acc any) any {
+	return xaBeA64CompileModLoopWithTgt(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		xaAirRaTargetA64(),
+		acc,
+	)
+}
+
+// Compile a module's functions sequentially with post-RA and post-emission checks enabled.
+func xaBeA64CompileModLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, acc any) any {
+	return xaBeA64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, fastRaP, true, acc)
+}
+
+// Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
+func xaBeA64CmodChunkInit(mod any, baseId any) any {
+	v := alTail(alTail(alTail(mod)))
+	nv := alPut(alPut(alPut(alPut(alPut(alPut(v, 5, nil), 7, nil), 9, nil), 11, nil), 12, nil), 13, nil)
+	return alCons(nil, alCons(nil, alCons(baseId, nv)))
+}
+
+// Write merged symbol/string/bigint/quote/data intern tables and advanced id counter back into `cmod`.
+func xaBeA64CmodMergeFinal(mod any, newId any, syms any, symord any, strs any, strord any, bigs any, bigord any, quos any, data any) any {
+	v := alTail(alTail(alTail(mod)))
+	v1 := alPut(alPut(alPut(alPut(v, 6, syms), 7, symord), 8, strs), 9, strord)
+	v2 := alPut(alPut(alPut(alPut(v1, 10, bigs), 11, bigord), 12, quos), 13, data)
+	return alCons(nil, alCons(nil, alCons(newId, alPut(v2, 5, nil))))
+}
+
+// Split the first `k` items off a work list to partition functions across parallel compiler workers.
+func xaBeA64ParTakeDrop(xs any, k any, acc any) any {
+	if ((k <= 0) || (xs == nil)) {
+		return alCons(reverse(acc), xs)
+	} else {
+		return xaBeA64ParTakeDrop(alTail(xs), (k - 1), alCons(alHead(xs), acc))
+	}
+}
+
+// Merge a worker's newly interned symbol, string, or bigint entries into the master lookup map.
+func xaBeA64ParMergeIntern(ord any, tbl any) any {
+	if (ord == nil) {
+		return tbl
+	} else {
+		it := alHead(ord)
+		t0 := func() any { if (tbl == nil) { return map[any]any{} }; return tbl }()
+		if (!(alHas(t0, alTail(it)))) {
+			return xaBeA64ParMergeIntern(alTail(ord), alPut(t0, alTail(it), alHead(it)))
+		} else {
+			return xaBeA64ParMergeIntern(alTail(ord), t0)
+		}
+	}
+}
+
+// Partition a function list into `nworkers` balanced worker tasks with disjoint `cmod` id ranges and optional `sv-m`.
+func xaBeA64ParSplitTasksSv(funcs any, k any, nworkers any, q any, r any, id0 any, idStep any, cmod any, fnLblMap any, dataMap any, fastRaP any, checkP any, svM any, acc any) any {
+	if (k >= nworkers) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ck := (q + func() any { if (k < r) { return 1 }; return 0 }())
+		pr := xaBeA64ParTakeDrop(funcs, ck, nil)
+		task := []any{(id0 + ((k + 1) * idStep)), alHead(pr), cmod, fnLblMap, dataMap, fastRaP, checkP, svM}
+		return xaBeA64ParSplitTasksSv(
+			alTail(pr),
+			(k + 1),
+			nworkers,
+			q,
+			r,
+			id0,
+			idStep,
+			cmod,
+			fnLblMap,
+			dataMap,
+			fastRaP,
+			checkP,
+			svM,
+			alCons(task, acc),
+		)
+	}
+}
+
+// Partition a function list into `nworkers` balanced worker tasks with disjoint `cmod` id ranges.
+func xaBeA64ParSplitTasks(funcs any, k any, nworkers any, q any, r any, id0 any, idStep any, cmod any, fnLblMap any, dataMap any, fastRaP any, checkP any, acc any) any {
+	return xaBeA64ParSplitTasksSv(
+		funcs,
+		k,
+		nworkers,
+		q,
+		r,
+		id0,
+		idStep,
+		cmod,
+		fnLblMap,
+		dataMap,
+		fastRaP,
+		checkP,
+		nil,
+		acc,
+	)
+}
+
+// Worker entry point compiling one chunk of AIR-L functions to AArch64 IR lists.
+func xaBeA64ParCompileChunk(task any) any {
+	baseId := nth(0, task)
+	chunkFuncs := nth(1, task)
+	cmod := nth(2, task)
+	fnLblMap := nth(3, task)
+	dataMap := nth(4, task)
+	fastRaP := nth(5, task)
+	checkP := nth(6, task)
+	m0 := xaBeA64CmodChunkInit(cmod, baseId)
+	return xaBeA64CompileModLoopOpts(chunkFuncs, fnLblMap, dataMap, m0, fastRaP, checkP, nil)
+}
+
+// Merge parallel worker IR lists and intern tables back into deterministic order.
+func xaBeA64ParMergeRes(resVec any, idx any, nchunks any, cmod any, newId any, irsRev any, syms any, symord any, strs any, strord any, bigs any, bigord any, quos any, data any) any {
+	if (idx >= nchunks) {
+		return xaAirOk(
+			[]any{
+				reverse(irsRev),
+				xaBeA64CmodMergeFinal(cmod, newId, syms, symord, strs, strord, bigs, bigord, quos, data),
+			},
+		)
+	} else {
+		cr := alAt(resVec, idx)
+		if alTruthy(xaAirErrP(cr)) {
+			return cr
+		} else {
+			pl := alTail(cr)
+			cirs := nth(0, pl)
+			cm := nth(1, pl)
+			csymord := xaCmodXcmsymord(cm)
+			cstrord := xaCmodXcmstrord(cm)
+			cbigord := xaCmodXcmbigord(cm)
+			cquos := xaCmodXcmquos(cm)
+			cdata := xaCmodXcmdata(cm)
+			return xaBeA64ParMergeRes(
+				resVec,
+				alWrap((idx + 1)),
+				nchunks,
+				cmod,
+				newId,
+				xaRevPrepend(cirs, irsRev),
+				xaBeA64ParMergeIntern(csymord, syms),
+				xaAppendFast(csymord, symord),
+				xaBeA64ParMergeIntern(cstrord, strs),
+				xaAppendFast(cstrord, strord),
+				xaBeA64ParMergeIntern(cbigord, bigs),
+				xaAppendFast(cbigord, bigord),
+				xaAppendFast(cquos, quos),
+				xaAppendFast(cdata, data),
+			)
+		}
+	}
+}
+
+// Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially.
+func xaBeA64CompileModPar(funcs any, fnLblMap any, dataMap any, cmod0 any, fastRaP any, checkP any) any {
+	nfuncs := xaListLen(funcs)
+	cmod := func() any { if (nfuncs < 32) { return cmod0 }; return xaCmodPreregQuoteDm(dataMap, cmod0) }()
+	if (nfuncs < 32) {
+		return xaBeA64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, nil)
+	} else {
+		nworkers := 8
+		q := alDiv(nfuncs, nworkers)
+		r := alMod(nfuncs, nworkers)
+		id0 := xaCmodXcmid(cmod)
+		idStep := 10000000
+		tasks := xaBeA64ParSplitTasks(
+			funcs,
+			0,
+			nworkers,
+			q,
+			r,
+			id0,
+			idStep,
+			cmod,
+			fnLblMap,
+			dataMap,
+			fastRaP,
+			checkP,
+			nil,
+		)
+		resVec := pmapVec(xaBeA64ParCompileChunk, tasks)
+		newId := (id0 + ((nworkers + 1) * idStep))
+		return xaBeA64ParMergeRes(
+			resVec,
+			0,
+			nworkers,
+			cmod,
+			newId,
+			nil,
+			xaCmodXcmsyms(cmod),
+			xaCmodXcmsymord(cmod),
+			xaCmodXcmstrs(cmod),
+			xaCmodXcmstrord(cmod),
+			xaCmodXcmbigs(cmod),
+			xaCmodXcmbigord(cmod),
+			xaCmodXcmquos(cmod),
+			xaCmodXcmdata(cmod),
+		)
+	}
+}
+
+// Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk using optional module `sv-m`.
+func xaBeA64CompileFnsPackedLoopSv(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, sst any, svM any) any {
+	if (funcs == nil) {
+		return xaAirOk([]any{xaBeA64StreamFinishChunk(sst), cmod})
+	} else {
+		res := xaBeA64CompileFnWithTgtSv(alHead(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM)
+		if alTruthy(xaAirErrP(res)) {
+			return res
+		} else {
+			payload := alTail(res)
+			fnIr := nth(0, payload)
+			cmod1 := nth(1, payload)
+			sst1 := xaBeA64StreamAddFnIr(fnIr, 0, sst)
+			return xaBeA64CompileFnsPackedLoopSv(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				cmod1,
+				fastRaP,
+				checkP,
+				target,
+				sst1,
+				svM,
+			)
+		}
+	}
+}
+
+// Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk to bound peak memory.
+func xaBeA64CompileFnsPackedLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, sst any) any {
+	return xaBeA64CompileFnsPackedLoopSv(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, sst, nil)
+}
+
+// Worker entry point compiling and stream-assembling a chunk of functions into a packed code chunk.
+func xaBeA64ParCompilePackedChunk(task any) any {
+	baseId := nth(0, task)
+	chunkFuncs := nth(1, task)
+	cmod := nth(2, task)
+	fnLblMap := nth(3, task)
+	dataMap := nth(4, task)
+	fastRaP := nth(5, task)
+	checkP := nth(6, task)
+	svM := func() any { if (xaListLen(task) > 7) { return nth(7, task) }; return nil }()
+	m0 := xaBeA64CmodChunkInit(cmod, baseId)
+	return xaBeA64CompileFnsPackedLoopSv(
+		chunkFuncs,
+		fnLblMap,
+		dataMap,
+		m0,
+		fastRaP,
+		checkP,
+		xaAirRaTargetA64(),
+		xaBeA64StreamNew(0, nil),
+		svM,
+	)
+}
+
+// Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
+func xaBeA64ParMergePackedRes(resVec any, idx any, nchunks any, cmod any, newId any, chunksRev any, syms any, symord any, strs any, strord any, bigs any, bigord any, quos any, data any) any {
+	if (idx >= nchunks) {
+		return xaAirOk(
+			[]any{
+				reverse(chunksRev),
+				xaBeA64CmodMergeFinal(cmod, newId, syms, symord, strs, strord, bigs, bigord, quos, data),
+			},
+		)
+	} else {
+		cr := alAt(resVec, idx)
+		if alTruthy(xaAirErrP(cr)) {
+			return cr
+		} else {
+			pl := alTail(cr)
+			ch := nth(0, pl)
+			cm := nth(1, pl)
+			csymord := xaCmodXcmsymord(cm)
+			cstrord := xaCmodXcmstrord(cm)
+			cbigord := xaCmodXcmbigord(cm)
+			cquos := xaCmodXcmquos(cm)
+			cdata := xaCmodXcmdata(cm)
+			return xaBeA64ParMergePackedRes(
+				resVec,
+				alWrap((idx + 1)),
+				nchunks,
+				cmod,
+				newId,
+				alCons(ch, chunksRev),
+				xaBeA64ParMergeIntern(csymord, syms),
+				xaAppendFast(csymord, symord),
+				xaBeA64ParMergeIntern(cstrord, strs),
+				xaAppendFast(cstrord, strord),
+				xaBeA64ParMergeIntern(cbigord, bigs),
+				xaAppendFast(cbigord, bigord),
+				xaAppendFast(cquos, quos),
+				xaAppendFast(cdata, data),
+			)
+		}
+	}
+}
+
+// Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
+func xaBeA64CompileModPackedPar(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any) any {
+	nfuncs := xaListLen(funcs)
+	svM := xaBeA64ComputeSvLbls(funcs, fnLblMap)
+	if (nfuncs < 32) {
+		r := xaBeA64CompileFnsPackedLoopSv(
+			funcs,
+			fnLblMap,
+			dataMap,
+			cmod,
+			fastRaP,
+			checkP,
+			xaAirRaTargetA64(),
+			xaBeA64StreamNew(0, nil),
+			svM,
+		)
+		if alTruthy(xaAirErrP(r)) {
+			return r
+		} else {
+			return xaAirOk([]any{[]any{nth(0, alTail(r))}, nth(1, alTail(r))})
+		}
+	} else {
+		nworkers := 8
+		q := alDiv(nfuncs, nworkers)
+		r := alMod(nfuncs, nworkers)
+		id0 := xaCmodXcmid(cmod)
+		idStep := 10000000
+		tasks := xaBeA64ParSplitTasksSv(
+			funcs,
+			0,
+			nworkers,
+			q,
+			r,
+			id0,
+			idStep,
+			cmod,
+			fnLblMap,
+			dataMap,
+			fastRaP,
+			checkP,
+			svM,
+			nil,
+		)
+		resVec := pmapVec(xaBeA64ParCompilePackedChunk, tasks)
+		newId := (id0 + ((nworkers + 1) * idStep))
+		return xaBeA64ParMergePackedRes(
+			resVec,
+			0,
+			nworkers,
+			cmod,
+			newId,
+			nil,
+			xaCmodXcmsyms(cmod),
+			xaCmodXcmsymord(cmod),
+			xaCmodXcmstrs(cmod),
+			xaCmodXcmstrord(cmod),
+			xaCmodXcmbigs(cmod),
+			xaCmodXcmbigord(cmod),
+			xaCmodXcmquos(cmod),
+			xaCmodXcmdata(cmod),
+		)
+	}
+}
+
+// Analyze only the raw forms that can affect the single-value return summary. The lowered worker audit
+// below makes this prediction safe even if a future Alien-S construct is not recognized here.
+// local
+func xaBeA64RtSvBody(xs any, next any, deps any, fnLblMap any) any {
+	if (xs == nil) {
+		if (next == nil) {
+			return alCons(true, deps)
+		} else {
+			return xaBeA64RtSvBody(alHead(next), alTail(next), deps, fnLblMap)
+		}
+	} else if (!pairp(alHead(xs))) {
+		return xaBeA64RtSvBody(alTail(xs), next, deps, fnLblMap)
+	} else {
+		f := alHead(xs)
+		op := alHead(f)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("ret"):
+			if pairp(alTail(alTail(f))) {
+				return nil
+			} else {
+				return xaBeA64RtSvBody(alTail(xs), next, deps, fnLblMap)
+			}
+		case alSym("tailcall-clo"):
+			return nil
+		case alSym("tailcall"):
+			nm := xaAirRtLblStr(alHead(alTail(f)))
+			if alTruthy(xaAirRtNogcExtP(nm)) {
+				if alTruthy(xaBeA64PeepRtSvP(nm)) {
+					return xaBeA64RtSvBody(alTail(xs), next, deps, fnLblMap)
+				} else {
+					return nil
+				}
+			} else {
+				return xaBeA64RtSvBody(alTail(xs), next, alCons(xaBeA64FnLbl(nm, fnLblMap), deps), fnLblMap)
+			}
+		case alSym("impl"):
+			return xaBeA64RtSvBody(xaAirRtPickImpl(alTail(f), "aarch64"), alCons(alTail(xs), next), deps, fnLblMap)
+		default:
+			return xaBeA64RtSvBody(f, alCons(alTail(xs), next), deps, fnLblMap)
+		}
+	}
+}
+
+// Seed the shared return map and tail dependencies with the original (not lowered) runtime form order.
+// local
+func xaBeA64RtSvInit(rforms any, fnLblMap any, svM any, deps any) any {
+	if (rforms == nil) {
+		return xaBeA64SvFixpoint(deps, svM)
+	} else {
+		hdr := xaAirRtParseRoutineHdr(alHead(rforms))
+		nm := xaBeA64FnLbl(alHead(hdr), fnLblMap)
+		r := xaBeA64RtSvBody(nth(4, hdr), nil, nil, fnLblMap)
+		if (r == nil) {
+			return xaBeA64RtSvInit(alTail(rforms), fnLblMap, svM, deps)
+		} else {
+			return xaBeA64RtSvInit(
+				alTail(rforms),
+				fnLblMap,
+				alPut(svM, nm, true),
+				func() any { if (alTail(r) == nil) { return deps }; return alCons(alCons(nm, alTail(r)), deps) }(),
+			)
+		}
+	}
+}
+
+// Confirm global predictions against each lowered AIR-L function and the same tail dependency relation.
+// local
+func xaBeA64RtSvMatchesP(fns any, fnLblMap any, svM any) any {
+	if (fns == nil) {
+		return true
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		nm := xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
+		r := xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil)
+		ok := alAnd(alHead(r), func() any { return xaBeA64SvDepsOkP(alTail(r), svM) })
+		return alAnd(
+			alEqual((!(ok == nil)), alHas(svM, nm)),
+			func() any {
+				return xaBeA64RtSvMatchesP(alTail(fns), fnLblMap, svM)
+			},
+		)
+	}
+}
+
+// Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path.
+// local
+func xaBeA64FullRtChunk(task any) any {
+	rtLbls := nth(3, task)
+	shared := nth(7, task)
+	fns := xaAirRtLowerRoutines(nth(1, task), "aarch64", alHead(shared))
+	svM := alTail(shared)
+	cm := xaBeA64CmodChunkInit(nth(2, task), alHead(task))
+	if alTruthy(xaBeA64RtSvMatchesP(fns, rtLbls, svM)) {
+		return xaBeA64CompileFnsPackedLoopSv(
+			fns,
+			rtLbls,
+			nth(4, task),
+			cm,
+			nil,
+			nil,
+			xaAirRaTargetA64(),
+			xaBeA64StreamNew(0, nil),
+			svM,
+		)
+	} else {
+		return nil
+	}
+}
+
+// A prediction mismatch discards every packed worker result before linking.
+// local
+func xaBeA64FullRtLoweredP(chunks any, i any, n any) any {
+	return alOr(
+		(i >= n),
+		func() any {
+			return alAnd(
+				(!(alAt(chunks, i) == nil)),
+				func() any {
+					return xaBeA64FullRtLoweredP(chunks, alWrap((i + 1)), n)
+				},
+			)
+		},
+	)
+}
+
+// Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L.
+func xaBeA64CompileFullRtPacked(rforms any, sigs any, fnLblMap any, dataMap any, cmod any) any {
+	nworkers := 8
+	n := xaListLen(rforms)
+	q := alWrap(alDiv(n, nworkers))
+	r := alMod(n, nworkers)
+	id0 := xaCmodXcmid(cmod)
+	idStep := 10000000
+	svM := xaBeA64RtSvInit(rforms, fnLblMap, map[any]any{}, nil)
+	tasks := xaBeA64ParSplitTasksSv(
+		rforms,
+		0,
+		nworkers,
+		q,
+		r,
+		id0,
+		idStep,
+		cmod,
+		fnLblMap,
+		dataMap,
+		nil,
+		nil,
+		alCons(sigs, svM),
+		nil,
+	)
+	resVec := pmapVec(xaBeA64FullRtChunk, tasks)
+	newId := alWrap((id0 + alWrap((alWrap((nworkers + 1)) * idStep))))
+	if alTruthy(xaBeA64FullRtLoweredP(resVec, 0, nworkers)) {
+		return xaBeA64ParMergePackedRes(
+			resVec,
+			0,
+			nworkers,
+			cmod,
+			newId,
+			nil,
+			xaCmodXcmsyms(cmod),
+			xaCmodXcmsymord(cmod),
+			xaCmodXcmstrs(cmod),
+			xaCmodXcmstrord(cmod),
+			xaCmodXcmbigs(cmod),
+			xaCmodXcmbigord(cmod),
+			xaCmodXcmquos(cmod),
+			xaCmodXcmdata(cmod),
+		)
+	} else {
+		return xaBeA64CompileModPackedPar(
+			xaAirRtLowerRoutines(rforms, "aarch64", sigs),
+			fnLblMap,
+			dataMap,
+			cmod,
+			nil,
+			nil,
+		)
+	}
+}
+
+// Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
+func xaBeA64AstSvBuiltinP(bn any) any {
+	return (stringp(bn) &&
+		(alLen(bn) >= 1) &&
+		(alEqual(bn, "+") ||
+			alEqual(bn, "-") ||
+			alEqual(bn, "*") ||
+			alEqual(bn, "/") ||
+			alEqual(bn, "mod") ||
+			alEqual(bn, "fx+") ||
+			alEqual(bn, "fx-") ||
+			alEqual(bn, "fx*") ||
+			alEqual(bn, "fx/") ||
+			alEqual(bn, "fxmod") ||
+			alEqual(bn, "fxand") ||
+			alEqual(bn, "fxor") ||
+			alEqual(bn, "fxxor") ||
+			alEqual(bn, "fxshl") ||
+			alEqual(bn, "fxshr") ||
+			alEqual(bn, "fx=") ||
+			alEqual(bn, "fx<") ||
+			alEqual(bn, "fx<=") ||
+			alEqual(bn, "fx>") ||
+			alEqual(bn, "fx>=") ||
+			alEqual(bn, "=") ||
+			alEqual(bn, "<") ||
+			alEqual(bn, "<=") ||
+			alEqual(bn, ">") ||
+			alEqual(bn, ">=") ||
+			alEqual(bn, "eq") ||
+			alEqual(bn, "equal") ||
+			alEqual(bn, "null") ||
+			alEqual(bn, "not") ||
+			alEqual(bn, "pairp") ||
+			alEqual(bn, "symbolp") ||
+			alEqual(bn, "stringp") ||
+			alEqual(bn, "numberp") ||
+			alEqual(bn, "f64p") ||
+			alEqual(bn, "vecp") ||
+			alEqual(bn, "mapp") ||
+			alEqual(bn, "car") ||
+			alEqual(bn, "cdr") ||
+			alEqual(bn, "cadr") ||
+			alEqual(bn, "cddr") ||
+			alEqual(bn, "caar") ||
+			alEqual(bn, "cdar") ||
+			alEqual(bn, "cons") ||
+			alEqual(bn, "list") ||
+			alEqual(bn, "vec") ||
+			alEqual(bn, "len") ||
+			alEqual(bn, "length") ||
+			alEqual(bn, "at") ||
+			alEqual(bn, "put") ||
+			alEqual(bn, "get") ||
+			alEqual(bn, "get-or") ||
+			alEqual(bn, "has") ||
+			alEqual(bn, "del") ||
+			alEqual(bn, "cat") ||
+			alEqual(bn, "sub") ||
+			alEqual(bn, "byte") ||
+			alEqual(bn, "char-code") ||
+			alEqual(bn, "char-code-at") ||
+			alEqual(bn, "substring") ||
+			alEqual(bn, "reverse") ||
+			alEqual(bn, "string-append") ||
+			alEqual(bn, "string-downcase") ||
+			alEqual(bn, "bytes-concat") ||
+			alEqual(bn, "bytes-skip-ws") ||
+			alEqual(bn, "bytes-scan-atom") ||
+			alEqual(bn, "bytes-find-byte") ||
+			alEqual(bn, "str-range-to-sym") ||
+			alEqual(bn, "str-range-to-str") ||
+			alEqual(bn, "slice") ||
+			alEqual(bn, "vec-ref") ||
+			alEqual(bn, "vec-len") ||
+			alEqual(bn, "map") ||
+			alEqual(bn, "make-map") ||
+			alEqual(bn, "map-get") ||
+			alEqual(bn, "map-put") ||
+			alEqual(bn, "map-get-or") ||
+			alEqual(bn, "map-has") ||
+			alEqual(bn, "map-del") ||
+			alEqual(bn, "map-keys") ||
+			alEqual(bn, "map-len") ||
+			alEqual(bn, "int") ||
+			alEqual(bn, "str") ||
+			alEqual(bn, "sym") ||
+			alEqual(bn, "format-sexp") ||
+			alEqual(bn, "string-to-symbol") ||
+			alEqual(bn, "symbol-to-string") ||
+			alEqual(bn, "string-to-number") ||
+			alEqual(bn, "number-to-string") ||
+			alEqual(bn, "error") ||
+			alEqual(bn, "string-ref") ||
+			alEqual(bn, "append") ||
+			alEqual(bn, "assoc") ||
+			alEqual(bn, "nth") ||
+			alEqual(bn, "elt") ||
+			alEqual(bn, "member")))
+}
+
+// Push tail expression of every `cond` clause onto the AST single-value scan stack.
+func xaBeA64AstSvPushCond(cls any, env any, stk any) any {
+	if (cls == nil) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && alTruthy(xaAirProperListP(cl))) {
+			tl := func() any { if pairp(alTail(cl)) { return alHead(reverse(alTail(cl))) }; return alHead(cl) }()
+			return xaBeA64AstSvPushCond(alTail(cls), env, alCons(alCons(tl, env), stk))
+		} else {
+			return xaBeA64AstSvPushCond(alTail(cls), env, stk)
+		}
+	}
+}
+
+// Push tail expression of every `case` clause onto the AST single-value scan stack.
+func xaBeA64AstSvPushCase(cls any, env any, stk any) any {
+	if (cls == nil) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && alTruthy(xaAirProperListP(cl)) && pairp(alTail(cl))) {
+			return xaBeA64AstSvPushCase(alTail(cls), env, alCons(alCons(alHead(reverse(alTail(cl))), env), stk))
+		} else {
+			return xaBeA64AstSvPushCase(alTail(cls), env, stk)
+		}
+	}
+}
+
+// Push every expression in `es` onto the AST single-value scan stack (used for `or`, where any arm may return).
+func xaBeA64AstSvPushAll(es any, env any, stk any) any {
+	if (es == nil) {
+		return stk
+	} else {
+		return xaBeA64AstSvPushAll(alTail(es), env, alCons(alCons(alHead(es), env), stk))
+	}
+}
+
+// Iteratively scan tail AST expressions of one function to verify single-value return; returns `(cons ok-p dep-lbls)`.
+func xaBeA64AstSvExprLoop(stk any, fnSigs any, fnLblMap any, deps any) any {
+	if (stk == nil) {
+		return alCons(true, deps)
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		e := alHead(it)
+		env := alTail(it)
+		if ((!pairp(e)) || (!alTruthy(xaAirProperListP(e)))) {
+			return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+		} else if (!symbolp(alHead(e))) {
+			return alCons(nil, nil)
+		} else {
+			hn0 := symbolToString(alHead(e))
+			isAli := xaBiAliasP(hn0)
+			hn := func() any { if alTruthy(isAli) { return xaBiName(hn0) }; return hn0 }()
+			args := alTail(e)
+			if (alEqual(hn, "quote") ||
+				alEqual(hn, "lambda") ||
+				alEqual(hn, "__xa_vec_lit") ||
+				alEqual(hn, "__xa_while") ||
+				alEqual(hn, "__xa_setq") ||
+				alEqual(hn, "__xa_raw_f64_struct") ||
+				alEqual(hn, "__xa_raw_f64_ref") ||
+				alEqual(hn, "__xa_raw_i64_struct") ||
+				alEqual(hn, "__xa_raw_i64_ref") ||
+				alEqual(hn, "__xa_plain_vec_p") ||
+				alEqual(hn, "__xa_raw_f64_struct_p") ||
+				alEqual(hn, "__xa_raw_i64_struct_p")) {
+				return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+			} else if alEqual(hn, "values") {
+				if (xaListLen(args) == 1) {
+					return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+				} else {
+					return alCons(nil, nil)
+				}
+			} else if alEqual(hn, "__xa_uniq") {
+				return xaBeA64AstSvExprLoop(
+					func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), env), rem) }; return rem }(),
+					fnSigs,
+					fnLblMap,
+					deps,
+				)
+			} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena") || alEqual(hn, "and")) {
+				return xaBeA64AstSvExprLoop(
+					func() any { if (args == nil) { return rem }; return alCons(alCons(alHead(reverse(args)), env), rem) }(),
+					fnSigs,
+					fnLblMap,
+					deps,
+				)
+			} else if alEqual(hn, "or") {
+				return xaBeA64AstSvExprLoop(xaBeA64AstSvPushAll(args, env, rem), fnSigs, fnLblMap, deps)
+			} else if alEqual(hn, "if") {
+				if (alTail(args) == nil) {
+					return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+				} else {
+					s1 := alCons(alCons(nth(1, args), env), rem)
+					s2 := func() any { if pairp(alTail(alTail(args))) { return alCons(alCons(nth(2, args), env), s1) }; return s1 }()
+					return xaBeA64AstSvExprLoop(s2, fnSigs, fnLblMap, deps)
+				}
+			} else if alEqual(hn, "cond") {
+				return xaBeA64AstSvExprLoop(xaBeA64AstSvPushCond(args, env, rem), fnSigs, fnLblMap, deps)
+			} else if alEqual(hn, "case") {
+				if (args == nil) {
+					return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+				} else {
+					return xaBeA64AstSvExprLoop(xaBeA64AstSvPushCase(alTail(args), env, rem), fnSigs, fnLblMap, deps)
+				}
+			} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
+				if ((args == nil) || (!alTruthy(xaAirProperListP(alHead(args))))) {
+					return alCons(nil, nil)
+				} else {
+					nenv := xaAirLBindLetNames(alHead(args), env)
+					bdy := alTail(args)
+					return xaBeA64AstSvExprLoop(
+						func() any { if (bdy == nil) { return rem }; return alCons(alCons(alHead(reverse(bdy)), nenv), rem) }(),
+						fnSigs,
+						fnLblMap,
+						deps,
+					)
+				}
+			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
+				if ((args == nil) || (alTail(args) == nil) || (!alTruthy(xaAirProperListP(alHead(args))))) {
+					return alCons(nil, nil)
+				} else {
+					nenv := xaAirLBindSymNames(alHead(args), env)
+					bdy := alTail(alTail(args))
+					return xaBeA64AstSvExprLoop(
+						func() any { if (bdy == nil) { return rem }; return alCons(alCons(alHead(reverse(bdy)), nenv), rem) }(),
+						fnSigs,
+						fnLblMap,
+						deps,
+					)
+				}
+			} else if alEqual(hn, "apply") {
+				if (pairp(args) &&
+					symbolp(alHead(args)) &&
+					alTruthy(func() any {
+						an0 := symbolToString(alHead(args))
+						aAli := xaBiAliasP(an0)
+						an := func() any { if alTruthy(aAli) { return xaBiName(an0) }; return an0 }()
+						return alAnd(
+							alOr(aAli, func() any { return (!(alTruthy(xaSbHasP(an0, env)))) }),
+							func() any {
+								return (alEqual(an, "+") ||
+									alEqual(an, "*") ||
+									alEqual(an, "list") ||
+									alEqual(an, "vec") ||
+									alEqual(an, "append") ||
+									alEqual(an, "string-append"))
+							},
+						)
+					}())) {
+					return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+				} else {
+					return alCons(nil, nil)
+				}
+			} else if (alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "->>")) {
+				return alCons(nil, nil)
+			} else if alTruthy(isAli) {
+				if alTruthy(xaBeA64AstSvBuiltinP(hn)) {
+					return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+				} else {
+					return alCons(nil, nil)
+				}
+			} else if alTruthy(xaSbHasP(hn, env)) {
+				return alCons(nil, nil)
+			} else if alTruthy(xaSbHasP(hn, fnSigs)) {
+				return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, alCons(xaBeA64FnLbl(hn, fnLblMap), deps))
+			} else if alTruthy(xaBeA64AstSvBuiltinP(hn)) {
+				return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
+			} else {
+				return alCons(nil, nil)
+			}
+		}
+	}
+}
+
+// Initial scan of parsed top-level AST defs for single-value return eligibility in the fused parallel pipeline.
+func xaBeA64AstSvInit(defs any, fnSigs any, fnLblMap any, svM any, deps any) any {
+	if (defs == nil) {
+		return alCons(svM, deps)
+	} else {
+		d := alHead(defs)
+		fname := nth(0, d)
+		sig := xaSbGetVal(fname, fnSigs)
+		body := nth(4, d)
+		isMain := nth(5, d)
+		if ((!alTruthy(isMain)) && (!(sig == nil)) && (!(nth(1, sig) > 1)) && pairp(body)) {
+			flbl := xaBeA64FnLbl(fname, fnLblMap)
+			env0 := xaAirLSeedParamNamesSet(nth(9, d), map[any]any{})
+			sr := xaBeA64AstSvExprLoop([]any{alCons(alHead(reverse(body)), env0)}, fnSigs, fnLblMap, nil)
+			if alTruthy(alHead(sr)) {
+				return xaBeA64AstSvInit(
+					alTail(defs),
+					fnSigs,
+					fnLblMap,
+					alPut(svM, flbl, true),
+					func() any { if (alTail(sr) == nil) { return deps }; return alCons(alCons(flbl, alTail(sr)), deps) }(),
+				)
+			} else {
+				return xaBeA64AstSvInit(alTail(defs), fnSigs, fnLblMap, svM, deps)
+			}
+		} else {
+			return xaBeA64AstSvInit(alTail(defs), fnSigs, fnLblMap, svM, deps)
+		}
+	}
+}
+
+// Compute the conservative set of top-level user function labels guaranteed to return with `[x28+224] == 0`
+// for the fused parallel AArch64 pipeline (`>=64` defs).
+func xaBeA64ComputeAstSvLbls(defs any, fnSigs any, fnLblMap any) any {
+	ir := xaBeA64AstSvInit(defs, fnSigs, fnLblMap, map[any]any{}, nil)
+	if (alTail(ir) == nil) {
+		return alHead(ir)
+	} else {
+		return xaBeA64SvFixpoint(alTail(ir), alHead(ir))
+	}
+}
+
+// Partition top-level AST definitions into parallel tasks with disjoint label-id and data-id ranges
+// for the fused AST -> AIR-H -> AIR-L -> AArch64 packed pipeline (`prof` and `sv-m` ride along).
+func xaBeA64SplitFusedChunksLoop(items any, k any, nworkers any, q any, r any, id0 any, cmodp any, fnSigs any, fnLblMap0 any, topFn any, prof any, svM any, acc any) any {
+	if (k >= nworkers) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ck := (q + func() any { if (k < r) { return 1 }; return 0 }())
+		pr := xaBeA64ParTakeDrop(items, ck, nil)
+		task := []any{
+			k,
+			(id0 + ((k + 1) * 10000000)),
+			((k + 1) * 1000000),
+			alHead(pr),
+			cmodp,
+			fnSigs,
+			fnLblMap0,
+			topFn,
+			prof,
+			svM,
+		}
+		return xaBeA64SplitFusedChunksLoop(
+			alTail(pr),
+			(k + 1),
+			nworkers,
+			q,
+			r,
+			id0,
+			cmodp,
+			fnSigs,
+			fnLblMap0,
+			topFn,
+			prof,
+			svM,
+			alCons(task, acc),
+		)
+	}
+}
+
+// Deduplicate string runtime references incrementally into `(seen . acc)` while streaming fused chunks.
+func xaBeA64DedupRefsLoop(xs any, seen any, acc any) any {
+	if (xs == nil) {
+		return alCons(seen, acc)
+	} else {
+		x := alHead(xs)
+		if (stringp(x) && (!(alHas(seen, x)))) {
+			return xaBeA64DedupRefsLoop(alTail(xs), alPut(seen, x, true), alCons(x, acc))
+		} else {
+			return xaBeA64DedupRefsLoop(alTail(xs), seen, acc)
+		}
+	}
+}
+
+// Run per-function AIR-H opt, H2L lowering, AIR-L opt, optional `--profile` fid tagging, incremental ref/bclo/JIT
+// scanning, AArch64 codegen (with module `sv-m`), and streaming assembly in one fused pass.
+func xaBeA64ParFusedChunkLoop(hfuncs any, dataKinds any, funs any, topFn any, prof any, svM any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any) any {
+	if (hfuncs == nil) {
+		return []any{mod, sst, jitP, bcloSeen, bcloAcc, rtAcc}
+	} else {
+		afn1 := xaAirOptHFn(alHead(hfuncs))
+		afn2 := xaAirH2lFnWithData(afn1, dataKinds)
+		afn3 := xaAirOptLFn(afn2)
+		afn4 := func() any { if (prof == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, funs, topFn) }()
+		blks := xaAirFnBlocks(afn4)
+		nb := xaAirVNblks(blks)
+		fnRefs := func() any { if alTruthy(jitP) { return nil }; return xaAirRtShakeScanBlks(blks, 0, nb, nil) }()
+		br := func() any { if alTruthy(jitP) { return alCons(bcloSeen, bcloAcc) }; return xaAirRtCollectBlksBclos(blks, 0, nb, bcloTbl, bcloSeen, bcloAcc) }()
+		nbSeen := alHead(br)
+		nbAcc := alTail(br)
+		jit1 := alOr(
+			jitP,
+			func() any {
+				return alOr(
+					xaAirRtJitFnNameP(xaAirFnName(afn4)),
+					func() any {
+						return alOr(
+							xaAirRtAnyJitRefP(fnRefs),
+							func() any {
+								return alAnd((!(alEq(nbAcc, bcloAcc))), func() any { return xaAirRtAnyJitRefP(nbAcc) })
+							},
+						)
+					},
+				)
+			},
+		)
+		rr := func() any { if alTruthy(jit1) { return alCons(rtSeen, rtAcc) }; return xaBeA64DedupRefsLoop(fnRefs, rtSeen, rtAcc) }()
+		res := xaBeA64CompileFnWithTgtSv(afn4, fnLblMap, dataMap, mod, nil, nil, target, svM)
+		if alTruthy(xaAirErrP(res)) {
+			panic(alTail(res))
+		} else {
+			payload := alTail(res)
+			fnIr := nth(0, payload)
+			newMod := nth(1, payload)
+			nsst := xaBeA64StreamAddFnIr(fnIr, 0, sst)
+			return xaBeA64ParFusedChunkLoop(
+				alTail(hfuncs),
+				dataKinds,
+				funs,
+				topFn,
+				prof,
+				svM,
+				fnLblMap,
+				dataMap,
+				bcloTbl,
+				xaBeA64CmodResetCode(newMod),
+				nsst,
+				target,
+				jit1,
+				nbSeen,
+				nbAcc,
+				alHead(rr),
+				alTail(rr),
+			)
+		}
+	}
+}
+
+// Worker entry point for large programs (>=64 defs): lowers AST defs through AIR to a packed AArch64 chunk
+// and streams runtime shaker references, builtin closure refs, and JIT usage flags incrementally.
+func xaBeA64ParFusedChunk(task any) any {
+	k := nth(0, task)
+	baseId := nth(1, task)
+	baseDid := nth(2, task)
+	chunkDefs := nth(3, task)
+	cmodp := nth(4, task)
+	fnSigs := nth(5, task)
+	fnLblMap0 := nth(6, task)
+	topFn := nth(7, task)
+	prof := nth(8, task)
+	svM := func() any { if (xaListLen(task) > 9) { return nth(9, task) }; return nil }()
+	st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, baseDid)
+	st0a := xaAirLStSetOpts(st0, true, nil, nil, topFn)
+	lr := xaAirLLowerDefsLoop(chunkDefs, st0a, nil)
+	if alTruthy(xaAirErrP(lr)) {
+		panic(alTail(lr))
+	} else {
+		hfuncs := alHead(alTail(lr))
+		chunkData := alTail(alTail(lr))
+		dataMap := xaAirBuildDataMapLoop(chunkData, map[any]any{})
+		dataKinds := xaAirH2lBuildDataKinds(chunkData, map[any]any{})
+		objpfx := alCat("_c", alCat(alStr(k), "_"))
+		fnLblMap := xaAirRegLiftedLamsPfxLoop(hfuncs, fnLblMap0, objpfx, 0)
+		m0a := xaBeA64CmodChunkInit(cmodp, baseId)
+		m0 := xaBeA64CmodSetData(
+			m0a,
+			xaAirEmitLamClosLoop(hfuncs, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)),
+		)
+		bcloTbl := xaAirRtBcloTable()
+		target := xaAirRaTargetA64()
+		res := xaBeA64ParFusedChunkLoop(
+			hfuncs,
+			dataKinds,
+			xaCmodXcmfuns(m0),
+			topFn,
+			prof,
+			svM,
+			fnLblMap,
+			dataMap,
+			bcloTbl,
+			m0,
+			xaBeA64StreamNew(0, nil),
+			target,
+			nil,
+			map[any]any{},
+			nil,
+			map[any]any{},
+			nil,
+		)
+		mf := nth(0, res)
+		csst := nth(1, res)
+		jit0 := nth(2, res)
+		bseen0 := nth(3, res)
+		bacc0 := nth(4, res)
+		rtRefs := nth(5, res)
+		chunk := xaBeA64StreamFinishChunk(csst)
+		b1 := func() any { if alTruthy(jit0) { return alCons(bseen0, bacc0) }; return xaAirRtScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0) }()
+		b2 := func() any { if alTruthy(jit0) { return b1 }; return xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, alHead(b1), alTail(b1)) }()
+		b3 := func() any { if alTruthy(jit0) { return b2 }; return xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, alHead(b2), alTail(b2)) }()
+		bcloRefs := func() any { if alTruthy(jit0) { return nil }; return reverse(alTail(b3)) }()
+		usesJitP := alOr(jit0, func() any { return xaAirRtAnyJitRefP(bcloRefs) })
+		uRefs := func() any { if alTruthy(usesJitP) { return nil }; return rtRefs }()
+		return xaAirOk([]any{chunk, mf, uRefs, bcloRefs, usesJitP})
+	}
+}
+
+// Merge results of fused parallel workers (packed chunks, cmod interns, runtime refs, bclo refs, JIT flag).
+func xaBeA64ParMergeFusedRes(resVec any, idx any, nchunks any, cmod any, newId any, chunksRev any, urefsRev any, bcloRefs any, usesJitP any, syms any, symord any, strs any, strord any, bigs any, bigord any, quos any, data any) any {
+	if (idx >= nchunks) {
+		return xaAirOk(
+			[]any{
+				reverse(chunksRev),
+				xaBeA64CmodMergeFinal(cmod, newId, syms, symord, strs, strord, bigs, bigord, quos, data),
+				reverse(urefsRev),
+				bcloRefs,
+				usesJitP,
+			},
+		)
+	} else {
+		cr := alAt(resVec, idx)
+		if alTruthy(xaAirErrP(cr)) {
+			return cr
+		} else {
+			pl := alTail(cr)
+			ch := nth(0, pl)
+			cm := nth(1, pl)
+			curefs := nth(2, pl)
+			cbclos := nth(3, pl)
+			cjit := nth(4, pl)
+			csymord := xaCmodXcmsymord(cm)
+			cstrord := xaCmodXcmstrord(cm)
+			cbigord := xaCmodXcmbigord(cm)
+			cquos := xaCmodXcmquos(cm)
+			cdata := xaCmodXcmdata(cm)
+			return xaBeA64ParMergeFusedRes(
+				resVec,
+				alWrap((idx + 1)),
+				nchunks,
+				cmod,
+				newId,
+				alCons(ch, chunksRev),
+				xaRevPrepend(curefs, urefsRev),
+				xaBeA64MergeBclos(bcloRefs, cbclos),
+				alOr(usesJitP, func() any { return cjit }),
+				xaBeA64ParMergeIntern(csymord, syms),
+				xaAppendFast(csymord, symord),
+				xaBeA64ParMergeIntern(cstrord, strs),
+				xaAppendFast(cstrord, strord),
+				xaBeA64ParMergeIntern(cbigord, bigs),
+				xaAppendFast(cbigord, bigord),
+				xaAppendFast(cquos, quos),
+				xaAppendFast(cdata, data),
+			)
+		}
+	}
+}
+
+// Verify and parallel-compile an AIR-L module to AArch64 IR lists with explicit privilege/check flags.
+func xaBeA64CompileModParOpts(airLMod any, fnLblMap any, cmod any, fastRaP any, allowPrivP any, verifyP any, checkP any) any {
+	vres := func() any { if alTruthy(verifyP) { return xaAirVerifyModOpts(airLMod, allowPrivP) }; return []any{true, nil} }()
+	if (nth(0, vres) == nil) {
+		return xaAirErr(alCat("AIR module verification failed: ", xaBeA64JoinErrs(nth(1, vres))))
+	} else {
+		dm := xaBeA64BuildDataMapLoop(xaAirModData(airLMod), map[any]any{})
+		return xaBeA64CompileModPar(xaAirModFuncs(airLMod), fnLblMap, dm, cmod, fastRaP, checkP)
+	}
+}
+
+// Verify and sequentially compile an AIR-L module to AArch64 IR lists with explicit privilege/check flags.
+func xaBeA64CompileModFullOpts(airLMod any, fnLblMap any, cmod any, fastRaP any, allowPrivP any, verifyP any, checkP any) any {
+	vres := func() any { if alTruthy(verifyP) { return xaAirVerifyModOpts(airLMod, allowPrivP) }; return []any{true, nil} }()
+	if (nth(0, vres) == nil) {
+		return xaAirErr(alCat("AIR module verification failed: ", xaBeA64JoinErrs(nth(1, vres))))
+	} else {
+		dm := xaBeA64BuildDataMapLoop(xaAirModData(airLMod), map[any]any{})
+		return xaBeA64CompileModLoopOpts(xaAirModFuncs(airLMod), fnLblMap, dm, cmod, fastRaP, checkP, nil)
+	}
+}
+
+// Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.
+func xaBeA64CompileModOpts(airLMod any, fnLblMap any, cmod any, fastRaP any, allowPrivP any) any {
+	return xaBeA64CompileModFullOpts(airLMod, fnLblMap, cmod, fastRaP, allowPrivP, true, true)
+}
+
+// Public entry point to verify and compile a standard AIR-L module to AArch64 IR lists.
+func xaBeA64CompileMod(airLMod any, fnLblMap any, cmod any, fastRaP any) any {
+	return xaBeA64CompileModOpts(airLMod, fnLblMap, cmod, fastRaP, nil)
+}
+

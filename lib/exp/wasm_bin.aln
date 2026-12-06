@@ -7,7 +7,7 @@
 (module exp.wasm_bin
   (import exp.wasm_num)
   (export rd-err rd-u32 rd-s32 rd-s33 rd-s64 rd-u32le utf8-ok rd-name rd-valtype rd-valtypes
-          rd-limits-raw rd-tabletype-raw rd-globaltype gt-err cx-err rd-funcidxs
+          rd-limits-raw rd-tabletype-raw rd-globaltype gt-err cx-err
           sec-rank sec-count first-err has-v128)
 
   ;; ---------------------------------------------------------------------------
@@ -210,13 +210,6 @@
   ;; Diagnostic for a constant-expression reader failure at p.
   (def cx-err ((q i64) (p i64)) -> str
     (if (fx= q -8) (cat "wasm: invalid: constant expression required (offset " (str p) ")") (rd-err q "constant expression" p)))
-
-  ;; Function indices of an element segment (k left).
-  (def rd-funcidxs ((s str) (p i64) (end i64) (k i64) (acc (list i64))) -> (values (list i64) i64)
-    (if (fx= k 0)
-      (values (reverse acc) p)
-      (bind ((f i64) (q i64)) (rd-u32 s p end)
-        (if (fx< q 0) (values nil q) (rd-funcidxs s q end (fx- k 1) (cons f acc))))))
 
   ;; Order rank of a section id (0 custom, -1 unknown); the tag (13) and data count (12) sections need extensions.
   (def sec-rank ((id i64) (mvp bool)) -> i64

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1692,9 +1692,13 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "f64p",
         "f64sqrt",
         "ffi-alloc-buf",
+        "ffi-copy-at",
+        "ffi-find-json-special",
         "ffi-free-buf",
         "ffi-memcpy",
         "ffi-memset",
+        "ffi-skip-json-ws",
+        "ffi-span-eq",
         "ffi-null-ptr",
         "ffi-ptr-add",
         "ffi-ptr-null?",
@@ -2747,6 +2751,11 @@ pub fn xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: String, args: Val, va
             xav_air_dst1_err(dsts, "ptr", op),
             || xav_air_opnd_in_err(a0, "val", val_ty, "l.addr operand")
         )
+    } else if (op == "l.i64.to.ptr") {
+        al_or(
+            xav_air_dst1_err(dsts, "ptr", op),
+            || xav_air_opnd_in_err(a0, "i64", val_ty, "l.i64.to.ptr operand")
+        )
     } else if ((op == "l.alloc") || (op == "l.alloc.fill")) {
         al_or(
             xav_air_dst1_err(dsts, "ptr", op),
@@ -3236,30 +3245,85 @@ pub fn xav_air_ptr_opnds_err(op: String, args: Val, xs: Val, val_ty: XaiStrStrMa
 
 /// Ops that may define a raw ptr destination: l.addr, l.alloc and l.alloc.fill (the privileged producers never
 /// verify) and a select or refine of ptrs (each typed above). No call may: xav-air-fn-sig-err bars ptr results.
-pub fn xav_air_ptr_dst_ok_p(op: String) -> bool {
-    (
-        (op == "l.addr") ||
-        ((op == "l.alloc") || ((op == "l.alloc.fill") || ((op == "l.select") || (op == "h.refine"))))
-    )
+pub fn xav_air_ptr_dst_ok_p(op: String, ffi_i2p_p: bool) -> bool {
+    if (op == "l.addr") {
+        true
+    } else {
+        if (op == "l.alloc") {
+            true
+        } else {
+            if (op == "l.alloc.fill") {
+                true
+            } else {
+                (if (op == "l.select") { true } else { (if (op == "h.refine") { true } else { ffi_i2p_p }) })
+            }
+        }
+    }
 }
 
-/// Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege, no
+/// True when clause list carries `(cap ffi)` / `(cap "ffi")` / `(attr cap "ffi")` (inline FFI ptr cast).
+pub fn xav_air_clauses_ffi_cap_p(cls: Val) -> bool {
+    if (!pairp(cls)) {
+        None
+    } else {
+        let c = head(cls);
+        let h = (if pairp(c) { xav_air_id(head(c)) } else { None });
+        if ((h == "cap") && pairp(tail(c)) && (xav_air_id(nth(1, c)) == "ffi")) {
+            true
+        } else if ((h == "attr") &&
+            pairp(tail(c)) &&
+            pairp(tail(tail(c))) &&
+            (xav_air_id(nth(1, c)) == "cap") &&
+            (xav_air_id(nth(2, c)) == "ffi")) {
+            true
+        } else if ((h == "attrs") && pairp(tail(c)) && al_truthy(&(xav_air_clauses_ffi_cap_p(tail(c))))) {
+            true
+        } else {
+            xav_air_clauses_ffi_cap_p(tail(cls))
+        }
+    }
+}
+
+/// True when function attrs carry `(caps ... ffi ...)` allowing inline `(cap ffi)` `l.i64.to.ptr`.
+pub fn xav_air_fn_has_ffi_cap_p(attrs: Val) -> bool {
+    if (!pairp(attrs)) {
+        None
+    } else {
+        let a = head(attrs);
+        let h = (if pairp(a) { xav_air_id(head(a)) } else { None });
+        if ((h == "caps") && al_truthy(&(xav_air_list_has_id_p(tail(a), "ffi")))) {
+            true
+        } else {
+            xav_air_fn_has_ffi_cap_p(tail(attrs))
+        }
+    }
+}
+
+/// Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege
+/// (except `(cap ffi)` `l.i64.to.ptr` inside an `ffi`-capable fn, mirroring `src/xa_air_verify.aln`), no
 /// (type ptr) operand, valid destination types, its per-op typing, and the raw ptr operand and destination rules;
-/// `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set).
+/// `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set fn-ffi-p).
 pub fn xav_air_check_inst_types(ins: Val, env: Vec<Val>, pfx: String) -> Option<String> {
     let dsts = nth(0, ins);
     let op = nth(1, ins);
     let args = nth(2, ins);
+    let cls = nth(3, ins);
     let val_ty = al_at(env, 2);
     let info = al_map_get_or(al_at(env, 0), op, None);
     let nargs = xav_list_len(args);
-    let e = (if info.is_none() { concat("unknown AIR op '", op, "'") } else { (if al_truthy(&(xav_air_term_op_p(op))) { concat("terminator '", op, "' used as an instruction") } else { (if ((nargs < al_at(info, 0)) || ((al_at(info, 1) >= 0) && (nargs > al_at(info, 1)))) { concat("AIR op '", op, "' arity mismatch (got ", nargs.to_string(), " operands)") } else { (if al_truthy(&(al_at(info, 2))) { concat("privileged AIR op '", op, "' requires a privileged module") } else { (if al_truthy(&(xav_air_has_ptr_type_arg_p(args))) { concat(op, " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") } else { al_or(
+    let ffi_i2p_p = if (op == "l.i64.to.ptr") {
+        (if al_truthy(&(al_at(env, 7))) { xav_air_clauses_ffi_cap_p(cls) } else { None })
+    } else {
+        None
+    };
+    let e = (if info.is_none() { concat("unknown AIR op '", op, "'") } else { (if al_truthy(&(xav_air_term_op_p(op))) { concat("terminator '", op, "' used as an instruction") } else { (if ((nargs < al_at(info, 0)) || ((al_at(info, 1) >= 0) && (nargs > al_at(info, 1)))) { concat("AIR op '", op, "' arity mismatch (got ", nargs.to_string(), " operands)") } else { (if (al_truthy(&(al_at(info, 2))) && (!al_truthy(&(ffi_i2p_p)))) { concat("privileged AIR op '", op, "' requires a privileged module") } else { (if al_truthy(&(xav_air_has_ptr_type_arg_p(args))) { concat(op, " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") } else { al_or(
         xav_air_dsts_valid_err(dsts, op),
         || al_or(
             xav_air_op_typing_err(dsts, op, args, val_ty, al_at(env, 1), al_at(env, 6)),
             || al_or(
                 xav_air_ptr_opnds_err(op, args, args, val_ty, 0),
-                || if (al_truthy(&(xav_air_has_ptr_dst_p(dsts))) && (!al_truthy(&(xav_air_ptr_dst_ok_p(op))))) {
+                || if (al_truthy(&(xav_air_has_ptr_dst_p(dsts))) &&
+                        (!(al_truthy(&(xav_air_ptr_dst_ok_p(op, ffi_i2p_p)))))) {
                     concat(op, " cannot define a ptr destination")
                 } else {
                     None
@@ -3684,19 +3748,13 @@ pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: XaiStrSet, menv: Vec<Val>)
                             } else {
                                 let dom_err = xav_air_check_all_dom(blks, reach, dom_m, def_blk, def_pos, fn_name);
                                 let frets = xav_air_result_tys(nth(4, fform), None);
-                                let vr_p = if pairp(body0) {
-                                    if pairp(head(body0)) {
-                                        if (xav_air_id(head(head(body0))) == "attrs") {
-                                            xav_air_list_has_id_p(tail(head(body0)), "var-results")
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
+                                let fn_attrs = if (pairp(body0) && pairp(head(body0)) && (xav_air_id(head(head(body0))) == "attrs")) {
+                                    tail(head(body0))
                                 } else {
                                     None
                                 };
+                                let vr_p = xav_air_list_has_id_p(fn_attrs, "var-results");
+                                let fn_ffi_p = xav_air_fn_has_ffi_cap_p(fn_attrs);
                                 let tenv = vec![
                                     al_at(menv, 0),
                                     al_at(menv, 1),
@@ -3704,7 +3762,8 @@ pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: XaiStrSet, menv: Vec<Val>)
                                     xav_air_blk_param_tys(blks, HashMap::new()),
                                     frets,
                                     vr_p,
-                                    al_at(menv, 2)
+                                    al_at(menv, 2),
+                                    fn_ffi_p
                                 ];
                                 let ty_err = if dom_err.is_none() {
                                     al_or(

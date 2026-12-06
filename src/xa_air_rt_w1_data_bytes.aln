@@ -426,11 +426,11 @@
                             (if (u> b 32) (ret (fix-word (shl p0 3))))
                             (if (and (!= b 10) (and (!= b 9) (!= b 13)))
                               (ret (fix-word (shl p0 3))))
-                            (tailcall "rt_w1d_skip_ws_rest" sp (+ p0 1) slen)))
-                        (tailcall "rt_w1d_skip_ws_rest" sp (+ pos2 16) slen)))
-                    (tailcall "rt_w1d_skip_ws_rest" sp pos2 slen)))
+                            (tailcall "rt_w1d_skip_ws_rest" (+ ws 14) (+ p0 1) slen)))
+                        (tailcall "rt_w1d_skip_ws_rest" (+ ws 14) (+ pos2 16) slen)))
+                    (tailcall "rt_w1d_skip_ws_rest" (+ ws 14) pos2 slen)))
                 (portable
-                  (tailcall "rt_w1d_skip_ws_rest" (i64->ptr (+ ws 14)) pos2 slen))))))))
+                  (tailcall "rt_w1d_skip_ws_rest" (+ ws 14) pos2 slen))))))))
    ))
 
 ;; Part 5 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
@@ -440,8 +440,9 @@
     ;; Whitespace run of bytes-skip-ws from pos (0 < pos < slen): x86-64 peels the first 16B SSE2 space probe
     ;; (zero loop/nonsp setup on normal indentation), then loops 16B chunks and escalates to rt_w1x_skip_ws_avx on
     ;; repeated non-space ws runs.
-    (routine "rt_w1d_skip_ws_rest" ((sp ptr) (pos i64) (slen i64)) -> (val)
+    (routine "rt_w1d_skip_ws_rest" ((sp_i i64) (pos i64) (slen i64)) -> (val)
       (attrs noguard)
+      (let ((sp ptr (i64->ptr sp_i)))
       (impl
         (x86-64
           (if (<= (+ pos 16) slen)
@@ -507,7 +508,7 @@
             (if (== (zext i64 (load i8 lut c)) 0)
               (ret (fix-word (shl pos 3)))))
           (set! pos (+ pos 1)))
-        (ret (fix-word (shl slen 3)))))
+        (ret (fix-word (shl slen 3))))))
 
     ;; bytes-scan-atom fast path (string, fixnum start >= 0, not sandboxed): combined tag check, immediate byte 0
     ;; check (returning wstart directly before bounds math for 1-byte atoms), cold-tailed >= 8 bounds check so
@@ -639,8 +640,9 @@
 
     ;; First JSON special in a bounded range. SIMD shifts the sign bit of ASCII 32..127 into place;
     ;; the original sign marks non-ASCII independently. SWAR borrow cannot affect the first special lane.
-    (routine "rt_w1d_json_special" ((sp ptr) (pos i64) (lim i64)) -> (val)
+    (routine "rt_w1d_json_special" ((sp_i i64) (pos i64) (lim i64)) -> (val)
       (attrs noguard)
+      (let ((sp ptr (i64->ptr sp_i)))
       (impl
         (x86-64
           (if (<= (+ pos 16) lim)
@@ -669,7 +671,7 @@
           (if (or (< b 32) (>= b 128) (== b 34) (== b 92))
             (ret (fix-word (shl pos 3)))))
         (set! pos (+ pos 1)))
-      (ret (fix-word (shl lim 3))))
+      (ret (fix-word (shl lim 3)))))
    ))
 
 ;; Part 7 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
@@ -693,8 +695,8 @@
             (if (== mode 0)
               (tailcall "rt_w1d_find_byte_words" sp lo hi target))
             (if (== mode 1)
-              (tailcall "rt_w1d_json_special" sp lo hi))
-            (tailcall "rt_w1d_skip_ws_rest" sp lo hi)))))
+              (tailcall "rt_w1d_json_special" (+ ws 14) lo hi))
+            (tailcall "rt_w1d_skip_ws_rest" (+ ws 14) lo hi)))))
 
     ;; Locate a byte inside an explicit half-open range with inline short-span scan (< 16 B)
     ;; and 16B SSE2 peel on x86-64, avoiding helper tailcalls on short ranges.
@@ -767,11 +769,29 @@
               (progn
                 (while (< lo hi)
                   (let ((c i64 (zext i64 (load i8 sp lo))))
-                    (if (or (< c 32) (>= c 128) (== c 34) (== c 92))
-                      (ret (fix-word (shl lo 3)))))
+                    (if (or (< c 32) (>= c 128) (== c 34) (== c 92)) (ret (fix-word (shl lo 3)))))
                   (set! lo (+ lo 1)))
                 (ret (fix-word (shl hi 3)))))
-            (tailcall "rt_w1d_json_special" sp lo hi)))))
+            (impl
+              (x86-64
+                (let* ((w (vec i8 16) (vload (vec i8 16) sp lo))
+                       (bias (vec i8 16) (vbcast (vec i8 16) 96))
+                       (qv (vec i8 16) (vbcast (vec i8 16) 34))
+                       (sv (vec i8 16) (vbcast (vec i8 16) 92))
+                       (mk (vec i8 16) (vor w (vor (veq w qv) (veq w sv))))
+                       (hit i64 (or (vmask mk) (xor (vmask (vadd w bias)) 65535))))
+                  (if (!= hit 0) (ret (fix-word (shl (+ lo (ctz hit)) 3))))
+                  (set! lo (+ lo 16))
+                  (if (== lo hi) (ret (fix-word (shl hi 3))))
+                  (if (< (- hi lo) 16)
+                    (progn
+                      (while (< lo hi)
+                        (let ((c i64 (zext i64 (load i8 sp lo))))
+                          (if (or (< c 32) (>= c 128) (== c 34) (== c 92)) (ret (fix-word (shl lo 3)))))
+                        (set! lo (+ lo 1)))
+                      (ret (fix-word (shl hi 3)))))
+                  (tailcall "rt_w1d_json_special" (+ ws 14) lo hi)))
+              (portable (tailcall "rt_w1d_json_special" (+ ws 14) lo hi)))))))
 
     ;; Skip JSON whitespace without inspecting bytes outside the range.
     (routine "rt_b_bytes_skip_json_ws" ((s val) (start val) (end val)) -> (val)

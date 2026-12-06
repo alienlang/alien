@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 11 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 12 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -22384,12 +22384,68 @@ def xa_air_rt_w1s_proc_routines():
         ]
     ]
 
+# Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.
+def xa_air_rt_w1s_entropy_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_b_sys_random_bytes",
+            [[sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 2],
+            [
+                sym("let"),
+                [[sym("n"), sym("i64"), [sym("call"), "rt_val_to_raw_i64", sym("nv")]]],
+                [
+                    sym("if"),
+                    [sym("u>"), sym("n"), 256],
+                    [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [None]]]
+                ],
+                [sym("if"), [sym("=="), sym("n"), 0], [sym("ret"), [sym("data"), "rt_d_empty"]]],
+                [
+                    sym("let"),
+                    [[sym("buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 256]]], [sym("off"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("off"), sym("n")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("got"),
+                                    sym("i64"),
+                                    [
+                                        sym("sys"),
+                                        sym("getrandom"),
+                                        [sym("+"), sym("buf"), sym("off")],
+                                        [sym("-"), sym("n"), sym("off")],
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [sym("if"), [sym("=="), sym("got"), -4], [sym("continue")]],
+                            [
+                                sym("if"),
+                                [sym("<="), sym("got"), 0],
+                                [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [None]]]
+                            ],
+                            [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("got")]]
+                        ]
+                    ],
+                    [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("n")]]
+                ]
+            ]
+        ]
+    ]
+
 # Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly.
 def xa_air_rt_w1s_routines():
     return append(
         xa_air_rt_w1s_hof_routines(),
         xa_air_rt_w1s_gc_arena_routines(),
         xa_air_rt_w1s_os_io_routines(),
+        xa_air_rt_w1s_entropy_routines(),
         xa_air_rt_w1s_unix_routines(),
         xa_air_rt_w1s_proc_routines(),
         xa_air_rt_w1s_lisp_io_routines(),

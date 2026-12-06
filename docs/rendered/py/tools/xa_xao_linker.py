@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 768 fns, 0 structs | 192 effectful]
+# [Alien pure view (python) | 765 fns, 0 structs | 191 effectful]
 # effects: sys-exec=38, spawn=8, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6112,6 +6112,10 @@ def xal_xao6_entry_name(fn: str):
         return "xa-compile-xao7-a64"
     elif al_equal(fn, "xa-compile-xao-air-x64"):
         return "xa-compile-xao7-air-x64"
+    elif al_equal(fn, "xa-compile-xao-a64-xme"):
+        return "xa-compile-xao7-a64-xme"
+    elif al_equal(fn, "xa-compile-xao-air-x64-xme"):
+        return "xa-compile-xao7-air-x64-xme"
     elif al_equal(fn, "xa-compile-stdlib-xao-a64"):
         return "xa-compile-stdlib-xao7-a64"
     elif al_equal(fn, "xa-compile-stdlib-xao-air-x64"):
@@ -6306,7 +6310,7 @@ def xal_exec_iface_job_nt(job: list[Any], ts: str):
             [
                 comp,
                 "--call",
-                "xa-xao-iface-with",
+                xal_xme_call_fn("xa-xao-iface-with", src_path),
                 "--aln-file-arg",
                 src_tmp,
                 "--aln-file-arg",
@@ -6316,7 +6320,16 @@ def xal_exec_iface_job_nt(job: list[Any], ts: str):
                 out_tmp
             ]
             if al_truthy(items)
-            else [comp, "--call", "xa-xao-iface", "--aln-file-arg", src_tmp, "--raw", "--out", out_tmp]
+            else [
+                comp,
+                "--call",
+                xal_xme_call_fn("xa-xao-iface", src_path),
+                "--aln-file-arg",
+                src_tmp,
+                "--raw",
+                "--out",
+                out_tmp
+            ]
         )
         res = sys_exec(argv, "")
         rc = head(res)
@@ -6453,7 +6466,10 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         orig_path = al_vec_get_or(meta, 5, src_path)
         mode_tag = al_vec_get_or(meta, 6, None)
         tc_mode = al_vec_get_or(meta, 7, "")
-        call_fn = ("xa-compile-xao-a64" if (al_eq(mode_tag, True) or al_equal(mode_tag, "aarch64-linux")) else "xa-compile-xao-air-x64")
+        call_fn = xal_xme_call_fn(
+            ("xa-compile-xao-a64" if (al_eq(mode_tag, True) or al_equal(mode_tag, "aarch64-linux")) else "xa-compile-xao-air-x64"),
+            src_path
+        )
         source = xal_read_matching_source_notry(src_path, al_at(meta, 4))
         tag = ("u" + str(idx))
         suffix = (tag + "_" + ts + "_" + obj_id + stem + ".aln")
@@ -8747,47 +8763,52 @@ def xal_xif_other_owner(ixs: XalIntList, self: int) -> int:
         return xal_xif_other_owner(tail(ixs), self)
 
 # Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
-# expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
-# top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
-def xal_xif_trait_collide_unit(ms: list[Any], i: int, owners: dict[str, XalIntList], mowners: dict[str, int], iowners: dict[str, int], paths: XalStrList):
+# expand across all units through the shared macro prelude and per-unit wave expansion), every unqualified
+# top-level import (`iowners`, which binds a module member in unqualified call position and captures the method),
+# and every binding a module body takes and calls (`sowners`, `xal-scope-owner-map`).
+def xal_xif_trait_collide_unit(ms: list[Any], i: int, owners: dict[str, XalIntList], mowners: dict[str, int], iowners: dict[str, int], sowners: dict[str, Any], paths: XalStrList):
     if (ms is None):
         return None
     else:
         m = head(head(ms))
         k = al_map_get_or(mowners, m, -1)
         q = al_map_get_or(iowners, m, -1)
+        s = al_map_get_or(sowners, m, None)
         j = xal_xif_other_owner(al_map_get_or(owners, m, None), i)
         if (k >= 0):
             return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of macro " + m + " in " + nth(k, paths))
         elif (q >= 0):
             return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with imported name " + m + " in " + nth(q, paths))
+        elif pairp(s):
+            return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with " + tail(s) + " in " + nth(head(s), paths))
         elif (j >= 0):
             return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of " + m + " in " + nth(j, paths))
         else:
-            return xal_xif_trait_collide_unit(tail(ms), i, owners, mowners, iowners, paths)
+            return xal_xif_trait_collide_unit(tail(ms), i, owners, mowners, iowners, sowners, paths)
 
 # Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
 # unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
-# unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
-# across the whole manifest, independent of which interfaces each unit pulls.
-def xal_xif_trait_collide_check_with(imap: XalIdxVecMap, sums: XalVecList, n: int, paths: XalStrList, mowners: dict[str, int], iowners: dict[str, int]):
+# unit (`mowners`), like an unqualified top-level import (`iowners`) or like a module-scope binding a module body
+# calls (`sowners`) would capture calls. Rejects every such pair across the whole manifest, independent of which
+# interfaces each unit pulls.
+def xal_xif_trait_collide_check_with(imap: XalIdxVecMap, sums: XalVecList, n: int, paths: XalStrList, mowners: dict[str, int], iowners: dict[str, int], sowners: dict[str, Any]):
     owners = xal_xif_owner_map(0, n, imap, sums, {})
-    return xal_xif_trait_collide_loop(0, n, imap, owners, mowners, iowners, paths)
+    return xal_xif_trait_collide_loop(0, n, imap, owners, mowners, iowners, sowners, paths)
 
-# Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners.
+# Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import or module-scope owners.
 def xal_xif_trait_collide_check(imap: XalIdxVecMap, sums: XalVecList, n: int, paths: XalStrList, mowners: dict[str, int]):
-    return xal_xif_trait_collide_check_with(imap, sums, n, paths, mowners, {})
+    return xal_xif_trait_collide_check_with(imap, sums, n, paths, mowners, {}, {})
 
 # Walks every unit's trait records for `xal-xif-trait-collide-check-with`.
-def xal_xif_trait_collide_loop(i: int, n: int, imap: XalIdxVecMap, owners: dict[str, XalIntList], mowners: dict[str, int], iowners: dict[str, int], paths: XalStrList):
+def xal_xif_trait_collide_loop(i: int, n: int, imap: XalIdxVecMap, owners: dict[str, XalIntList], mowners: dict[str, int], iowners: dict[str, int], sowners: dict[str, Any], paths: XalStrList):
     if (i >= n):
         return None
     else:
-        e = xal_xif_trait_collide_unit(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None), i, owners, mowners, iowners, paths)
+        e = xal_xif_trait_collide_unit(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None), i, owners, mowners, iowners, sowners, paths)
         if al_truthy(e):
             return e
         else:
-            return xal_xif_trait_collide_loop(al_wrap((i + 1)), n, imap, owners, mowners, iowners, paths)
+            return xal_xif_trait_collide_loop(al_wrap((i + 1)), n, imap, owners, mowners, iowners, sowners, paths)
 
 # Tests whether any unit's interface declares a trait.
 def xal_xif_any_trait_p(i: int, n: int, imap: XalIdxVecMap) -> bool:
@@ -8825,20 +8846,6 @@ def xal_src_macro_names(src: str) -> XalStrList:
             return xal_macro_names_loop(al_at(r, 1), None)
         else:
             return None
-
-# Records unit `i` as the owner of every name in `names`.
-def xal_put_owner(names: XalStrList, i: int, acc: dict[str, int]) -> dict[str, int]:
-    if (names is None):
-        return acc
-    else:
-        return xal_put_owner(tail(names), i, map_put(acc, head(names), i))
-
-# Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`.
-def xal_merge_owner_keys(ks: XalStrList, src: dict[str, int], dst: dict[str, int]) -> dict[str, int]:
-    if (ks is None):
-        return dst
-    else:
-        return xal_merge_owner_keys(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
 
 # Merges all `(name -> unit-idx)` entries from `src` into `dst`.
 def xal_merge_owner_map(src: dict[str, int], dst: dict[str, int]) -> dict[str, int]:
@@ -9024,53 +9031,36 @@ def xal_import_opts(opts: list[Any], has_as: bool, has_only: bool, only_syms: li
     else:
         return xal_import_opts(tail(opts), has_as, has_only, only_syms)
 
-# Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`.
-def xal_import_names_loop(forms: list[Any], mod_exps: dict[str, XalStrList], acc: XalStrList) -> XalStrList:
-    if (not pairp(forms)):
+# `(name . "imported <mod>/<name>")` of each name the unqualified `(import ...)` clauses of a module body bind.
+def xal_mod_import_names(body: list[Any], mod_exps: dict[str, XalStrList], acc: list[Any]) -> list[Any]:
+    if (not pairp(body)):
         return acc
     else:
-        f = head(forms)
-        if (pairp(f) and
-            symbolp(head(f)) and
-            (not (head(f) is None)) and
-            al_equal(string_downcase(str(head(f))), "import") and
-            pairp(tail(f)) and
-            symbolp(head(tail(f))) and
-            (not (head(tail(f)) is None))):
-            tname = string_downcase(str(head(tail(f))))
-            op = xal_import_opts(tail(tail(f)), None, None, None)
-            has_as = head(op)
-            has_only = head(tail(op))
-            only_syms = tail(tail(op))
-            if al_truthy(has_as):
-                return xal_import_names_loop(tail(forms), mod_exps, acc)
-            elif al_truthy(has_only):
-                return xal_import_names_loop(tail(forms), mod_exps, xal_sym_names_lower(only_syms, acc))
-            else:
-                return xal_import_names_loop(tail(forms), mod_exps, xal_str_prepend(al_map_get_or(mod_exps, tname, None), acc))
-        else:
-            return xal_import_names_loop(tail(forms), mod_exps, acc)
+        f = head(body)
+        return xal_mod_import_names(tail(body), mod_exps, (
+            (
+                lambda tname:
+                    (
+                        lambda op:
+                            (
+                                lambda names:
+                                    xal_imported_descs(names, tname, acc)
+                            )((None if al_truthy(head(op)) else (xal_sym_names_lower(tail(tail(op)), None) if al_truthy(head(tail(op))) else al_map_get_or(mod_exps, tname, None))))
+                    )(xal_import_opts(tail(tail(f)), None, None, None))
+            )(string_downcase(str(head(tail(f)))))
+            if (al_equal(xal_form_head(f), "import") and
+                pairp(tail(f)) and
+                symbolp(head(tail(f))) and
+                (not (head(tail(f)) is None)))
+            else acc
+        ))
 
-# Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings).
-def xal_src_unqual_import_names(src: str, mod_exps: dict[str, XalStrList]) -> XalStrList:
-    if (not ((bytes_find_byte(src, 0, 124) >= 0) or (string_find(string_downcase(src), "import", 0) >= 0))):
-        return None
-    else:
-        n = al_len(src)
-        r = try_parse_lisp(al_sub(src, xal_skip_shebang(src, n), n))
-        if al_eq(al_at(r, 0), sym("ok")):
-            return xal_import_names_loop(al_at(r, 1), mod_exps, None)
-        else:
-            return None
-
-# Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait.
-# !caps: !fs-ro
-def xal_import_owner_map(paths: XalStrList, mod_exps: dict[str, XalStrList], i: int, acc: dict[str, int]):
-    if (paths is None):
+# Pairs each name of `names` with its `imported <mod>/<name>` description.
+def xal_imported_descs(names: XalStrList, tname: str, acc: list[Any]) -> list[Any]:
+    if (names is None):
         return acc
     else:
-        src = read_file(head(paths))
-        return xal_import_owner_map(tail(paths), mod_exps, al_wrap((i + 1)), (xal_put_owner(xal_src_unqual_import_names(src, mod_exps), i, acc) if stringp(src) else acc))
+        return xal_imported_descs(tail(names), tname, cons(cons(head(names), ("imported " + tname + "/" + head(names))), acc))
 
 # Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 def xal_xif_dup_check(i: int, n: int, imap: XalIdxVecMap, paths: XalStrList, seen: XalIntMap):
@@ -11212,7 +11202,10 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
                                         lambda mowners:
                                             (
                                                 lambda iowners:
-                                                    xal_xif_trait_collide_check_with(imap0, sums, n_u, user_paths, mowners, iowners)
+                                                    (
+                                                        lambda sowners:
+                                                            xal_xif_trait_collide_check_with(imap0, sums, n_u, user_paths, mowners, iowners, sowners)
+                                                    )(xal_scope_owner_map(user_paths, mod_exps, 0, {}))
                                             )(xal_merge_owner_map(xme_iowners, xal_import_owner_map(user_paths, mod_exps, 0, {})))
                                     )(xal_merge_owner_map(xme_mowners, xal_prelude_macro_owners(pre_txt, n_user, xal_macro_owner_map(user_paths, 0, {}))))
                             )(xal_prelude_mod_exports(pre_txt, xal_imap_mod_exports(0, n_u, imap0, {})))
@@ -12078,9 +12071,26 @@ def xal_run_self_test_t9c_types():
         return "Self-test failed: linker accepted an .xme payload missing xao-xme-meta"
     elif (not (xal_parse_xme_meta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n") is None)):
         return "Self-test failed: linker accepted a malformed xao-xme-meta header"
-    elif (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, {}, map_put({}, "pt-x", 1)) is None):
+    elif (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, {}, map_put({}, "pt-x", 1), {}) is None):
         return "Self-test failed: linker accepted a trait method named like an unqualified import"
-    elif (not al_equal(xal_src_unqual_import_names("(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n", map_put(map_put({}, "mb", ["bar"]), "mc", ["baz"])), ["qux", "bar"])):
+    elif (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, {}, {}, xal_unit_scope_owners(
+        al_at(try_parse_lisp("(module mc (export f) (import mb) (def f () (pt-x 1)))"), 1),
+        map_put({}, "mb", ["pt-x"]),
+        1,
+        {}
+    )) is None):
+        return "Self-test failed: linker accepted a trait method named like a module-scope import its module calls"
+    elif (not (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, {}, {}, xal_unit_scope_owners(
+        al_at(try_parse_lisp("(module mc (export f) (import mb :as b) (def- pt-y () 0) (def f () (b/pt-x 1)))"), 1),
+        map_put({}, "mb", ["pt-x"]),
+        1,
+        {}
+    )) is None)):
+        return "Self-test failed: linker rejected a qualified module import or an uncalled module definition"
+    elif (not al_equal(xal_src_unqual_import_names(
+        "(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n",
+        map_put(map_put({}, "mb", ["bar"]), "mc", ["baz"])
+    ), ["qux", "bar"])):
         return "Self-test failed: linker miscollected unqualified import names from source"
     elif (not (al_num_eq(xal_list_len(al_at(rec, 2)), 1) and
         al_equal(al_at(head(al_at(rec, 2)), 0), "max-of") and
