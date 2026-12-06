@@ -16,6 +16,8 @@
 ;;;     and PostgreSQL reject.
 ;;; (5) Round 97: UPDATE mix SET s = '42' on a str column storing DbInt 42 read back like the untouched value, so the
 ;;;     mistyped value was never repaired (ops = 0).
+;;; (6) Round 97: db-sql-query returned +/-Inf (SELECT 1e308 + 1e308) although row writes and CHECK arithmetic reject
+;;;     non-finite reals.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -476,6 +478,22 @@
             (chk "assigning a stored text to its own i64 column fails closed like any text write"
                  (constraint-err-p txt "text in i64 column n"))))))
 
+;; Section 11: a real that overflows to +/-Inf fails db-sql-query and SQL writes with DbErrRange; finite reals still work.
+(def- test-non-finite () -> bool !io
+  (let* ((snap (snap-with (ck-schema "" "") (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbReal 1e308)
+                                                                          (dbt/DbBool t))))))
+         (q-inf (sc/db-sql-query snap "SELECT 1e308 + 1e308" nil))
+         (q-ninf (sc/db-sql-query snap "SELECT y * -10 FROM ck" nil))
+         (q-fin (sc/db-sql-query snap "SELECT y / 10 FROM ck" nil))
+         (w-inf (exec-sql (st/make-dbengine snap nil 0 (map) 1 nil 0) "UPDATE ck SET y = y * 10 WHERE id = 1")))
+    (all-ok
+      (list (chk "SELECT 1e308 + 1e308 fails with DbErrRange" (match q-inf ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+            (chk "a column overflowing to -Inf fails with DbErrRange" (match q-ninf ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+            (chk "a finite real result still returns"
+                 (match q-fin ((res/Ok r) (match (car (car (sc/sqlcompatresult-rows r))) ((dbt/DbReal x) (f64= x 1e307)) (_ nil)))
+                   (_ nil)))
+            (chk "an UPDATE overflowing to +Inf fails with DbErrRange" (range-err-p w-inf))))))
+
 ;; Runs every section and returns 0 only when all pass.
 (def main () -> i64 !io
   (let* ((t1 (test-reserved-identifiers))
@@ -488,7 +506,8 @@
          (t7 (test-sql-check-mixed-order))
          (t8 (test-check-literals))
          (t9 (test-check-atoms))
-         (t10 (test-mistyped-repair)))
-    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9 t10)
+         (t10 (test-mistyped-repair))
+         (t11 (test-non-finite)))
+    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9 t10 t11)
       (progn (print "[PASS] AlienDB r93 SQL render/write validation regressions ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB r93 regressions had failures") 1))))

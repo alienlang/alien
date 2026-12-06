@@ -505,11 +505,13 @@
                       (t (res/Ok base))))))))))))
 
   ;; Map a statement error to its SQLSTATE: storage serialization conflicts are PostgreSQL's retryable 40001,
-  ;; a result over the response cap is 54000 (program limit exceeded), anything else 42000.
+  ;; a result over the response cap is 54000 (program limit exceeded), a value outside the AlienDB numeric domain
+  ;; (an integer past 61 bits, a real overflowed to +/-Inf) is 22003 (numeric value out of range), anything else 42000.
   (def- exec-error-state ((msg str)) -> str
     (cond
       ((fx= (string-find msg "conflict:" 0) 0) "40001")
       ((or (fx= (string-find msg "PG response exceeds" 0) 0) (fx= (string-find msg "limit:" 0) 0)) "54000")
+      ((fx= (string-find msg "range:" 0) 0) "22003")
       (t "42000")))
 
   ;; Handle one Simple Query and return next connection state. A result over the response cap is an error

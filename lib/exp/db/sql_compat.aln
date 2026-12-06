@@ -31,8 +31,9 @@
       ((dbt/DbBool b) (sql/sql-bool b))
       ((dbt/DbBytes bs) (sql/sql-text bs))))
 
-  ;; Convert an exp.sql SqlValue back into a range-checked AlienDB DbVal (an exp.sql integer is 64-bit, so a value
-  ;; past 61 bits arrives as a BigInt and fails with DbErrRange).
+  ;; Convert an exp.sql SqlValue back into a range-checked AlienDB DbVal, for query results and SQL writes alike: an
+  ;; exp.sql integer is 64-bit, so a value past 61 bits arrives as a BigInt and fails with DbErrRange, and so does a
+  ;; real that overflowed to +/-Inf (row writes and CHECK arithmetic reject non-finite values as well).
   (def sqlval->dbval ((sv sql/SqlValue)) -> (res/Result dbt/DbVal dbt/DbErr)
     (match sv
       (sql/SqlNull (res/Ok (dbt/DbNull)))
@@ -42,9 +43,11 @@
            (res/Ok (dbt/DbInt n))
            (res/Err (dbt/DbErrRange "SQL integer outside signed 61-bit AlienDB domain")))))
       ((sql/SqlReal r)
-       (if (not (f64= r r))
-         (res/Err (dbt/DbErrConstraint "NaN rejected in strict AlienDB DbReal"))
-         (res/Ok (dbt/DbReal r))))
+       (cond
+         ((not (f64= r r)) (res/Err (dbt/DbErrConstraint "NaN rejected in strict AlienDB DbReal")))
+         ((not (dbt/db-f64-finite-p r))
+          (res/Err (dbt/DbErrRange "SQL real overflowed to +/-Inf (finite AlienDB DbReal)")))
+         (t (res/Ok (dbt/DbReal r)))))
       ((sql/SqlText s)
        (if (dbt/has-nul-byte-p s)
          (res/Err (dbt/DbErrConstraint "embedded NUL byte rejected in SQL text"))
