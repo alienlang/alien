@@ -1094,23 +1094,24 @@
         (t (let* ((h (hash3 s i))
                   (old (i32-vec-ref hd h)))
              (if (and (fx> old 0) (or (enccfg-greedy c) (fx< pl (enccfg-lazy c))))
-               (enc-search c i (i32-vec-set hd h (fx+ i 1)) (i32-vec-set lk (fxand i 2047) old) sg segs syms ns bs w pl pd old
-                           (if (and (fx> pl 0) (fx>= pl (enccfg-good c))) (fxshr (enccfg-chain c) 2) (enccfg-chain c))
-                           0 0 (imin 258 (fx- n i)))
+               (let ((mx (imin 258 (fx- n i))) (chain (enccfg-chain c)))
+                 (enc-search c s i (i32-vec-set hd h (fx+ i 1)) (i32-vec-set lk (fxand i 2047) old)
+                             sg segs syms ns bs w pl pd old
+                             (if (and (fx> pl 0) (fx>= pl (enccfg-good c))) (fxshr chain 2) chain)
+                             0 0 mx (imin mx (enccfg-nice c))))
                (enc-decide c i (i32-vec-set hd h (fx+ i 1)) (i32-vec-set lk (fxand i 2047) old) sg segs syms ns bs w pl pd 0 0)))))))
 
   ;; Walks the hash chain from candidate cand (position + 1) for the longest match at i, up to chain candidates.
-  (def- enc-search ((c EncCfg) (i i64) (hd !i32-vec) (lk !i32-vec) (sg i64) (segs (vec i32-vec)) (syms (list i64)) (ns i64)
-                    (bs i64) (w BitW) (pl i64) (pd i64) (cand i64) (chain i64) (bl i64) (bd i64) (mx i64)) -> str
+  (def- enc-search ((c EncCfg) (s str) (i i64) (hd !i32-vec) (lk !i32-vec) (sg i64) (segs (vec i32-vec)) (syms (list i64)) (ns i64)
+                    (bs i64) (w BitW) (pl i64) (pd i64) (cand i64) (chain i64) (bl i64) (bd i64) (mx i64) (stop i64)) -> str
     (let ((p (fx- cand 1)))
-      (if (or (fx<= cand 0) (fx<= chain 0) (fx> (fx- i p) 32768) (fx>= bl (enccfg-nice c)) (fx>= bl mx))
+      (if (or (fx<= cand 0) (fx<= chain 0) (fx> (fx- i p) 32768) (fx>= bl stop))
         (enc-decide c i hd lk sg segs syms ns bs w pl pd bl bd)
-        (let* ((s (enccfg-s c))
-               (ml (if (fx= (byte s (fx+ p bl)) (byte s (fx+ i bl))) (match-len s p i 0 mx) 0))
+        (let* ((ml (if (fx= (byte s (fx+ p bl)) (byte s (fx+ i bl))) (match-len s p i 0 mx) 0))
                (g (fxshr p 11))
                (nxt (if (fx= g sg) (i32-vec-ref lk (fxand p 2047)) (i32-vec-ref (vec-ref segs (fxand g 15)) (fxand p 2047)))))
-          (enc-search c i hd lk sg segs syms ns bs w pl pd (if (fx< nxt cand) nxt 0) (fx- chain 1)
-                      (if (fx> ml bl) ml bl) (if (fx> ml bl) (fx- i p) bd) mx)))))
+          (enc-search c s i hd lk sg segs syms ns bs w pl pd (if (fx< nxt cand) nxt 0) (fx- chain 1)
+                      (if (fx> ml bl) ml bl) (if (fx> ml bl) (fx- i p) bd) mx stop)))))
 
   ;; Hashes positions j .. e-1 (those with 3 bytes left), then continues at position nx with nothing pending.
   (def- enc-ins ((c EncCfg) (j i64) (e i64) (nx i64) (hd !i32-vec) (lk !i32-vec) (sg i64) (segs (vec i32-vec))

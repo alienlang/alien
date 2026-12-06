@@ -17,17 +17,39 @@
     t
     (error (cat "Missing expected marker in " label ": " needle))))
 
+;; Compiles ext/ml/rt_metal_ops.m (ARC, -Werror) into dir and returns the extra Darwin link arguments.
+(def- darwin-metal-link! ((dir str) (cc str) (tag str) (timer str)) -> (list str) (!io !exec)
+  (let ((obj (sh/path-join dir (cat "rt_metal_ops_" tag ".o"))))
+    (checked! timer "120"
+      (list cc "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+        "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj))
+    (list obj "-framework" "Metal" "-framework" "Foundation")))
+
 ;; Compiles and executes the standalone C11 NEON parity, guard-page, and MSL structure driver.
-(def- run-native-driver! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
-  (let ((exe (sh/path-join dir "m13-neon-parity")))
+;; Darwin links the real Metal backend (rt_metal_ops.m), since rt_metal_ops.h has no inline stubs there.
+(def- run-native-driver! ((dir str) (cc str) (timer str) (darwin bool)) -> bool (!io !exec)
+  (let ((exe (sh/path-join dir "m13-neon-parity"))
+        (mtl (if darwin (darwin-metal-link! dir cc "driver" timer) nil)))
     (checked! timer "60"
-      (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-        "-Wall" "-Wextra" "-Werror" "-I."
-        "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe "-lm"))
+      (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                "-Wall" "-Wextra" "-Werror" "-I."
+                "tests/ml/fixtures/m13_neon_parity_driver.c")
+              mtl (list "-o" exe "-lm")))
     (let ((out (checked! timer "60" (list exe))))
       (expect-contains! "native driver output" out "M13_NEON_PARITY_DRIVER_PASSED")
       (print "[PASS] Native C11 NEON parity + guard-page + MSL source structure check")
       t)))
+
+;; Darwin daemon builds: alien_ml_rt.c (-O2, and UBSan traps) linked against rt_metal_ops.m and Metal.
+(def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
+  (let* ((mtl (darwin-metal-link! dir cc "daemon" timer))
+         (tail (append (list "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c") mtl (list "-pthread" "-ldl" "-lm"))))
+    (checked! timer "300" (append (list cc "-std=c11" "-O2") tail (list "-o" (sh/path-join dir "alien_ml_rt_darwin"))))
+    (print "[PASS] Darwin cc -std=c11 -O2 -Werror ext/ml/alien_ml_rt.c + rt_metal_ops.m -framework Metal")
+    (checked! timer "300" (append (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail
+                                  (list "-o" (sh/path-join dir "alien_ml_rt_darwin_ubsan"))))
+    (print "[PASS] Darwin cc -std=c11 -fsanitize=undefined -fsanitize-trap=undefined -Werror ext/ml/alien_ml_rt.c")
+    t))
 
 ;; Compiles ext/ml/alien_ml_rt.c under strict warning flags to verify zero regressions.
 (def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (timer str)) -> bool (!io !exec)
@@ -76,13 +98,24 @@
     (expect-contains! "rt_metal_ops.h" hdr "threadgroup float ssum[256];")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_causal_sdpa_f32(")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_swiglu_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_add_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_embed_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_cast_f32_to_f16(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_cast_f16_to_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_copy_strided_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f32_sg(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f16_sg(")
+    (expect-contains! "rt_metal_ops.h" hdr "#ifndef ALIEN_NO_SIMDGROUP_MATRIX")
+    (expect-contains! "rt_metal_ops.h" hdr "#define RT_METAL_KERNEL_COUNT 18")
     (expect-contains! "rt_metal_ops.m" imp "#ifdef __APPLE__")
     (expect-contains! "rt_metal_ops.m" imp "__has_feature(objc_arc)")
     (expect-contains! "rt_metal_ops.m" imp "threadExecutionWidth != 32u")
-    (expect-contains! "rt_metal_ops.m" imp "maxTotalThreadsPerThreadgroup < 256u")
+    (expect-contains! "rt_metal_ops.m" imp "maxTotalThreadsPerThreadgroup < need_tg")
+    (expect-contains! "rt_metal_ops.m" imp "ALIEN_NO_SIMDGROUP_MATRIX")
+    (expect-contains! "rt_metal_ops.m" imp "MTLGPUFamilyApple7")
     (expect-contains! "rt_metal_ops.m" imp "active_handles")
     (expect-contains! "rt_metal_ops.m" imp "rt_metal_pool_trim")
-    (print "[PASS] Standalone Metal header, ARC/MRC/SIMD guards, and MSL source structure check (11 kernels)")
+    (print "[PASS] Metal header, ARC/MRC/SIMD guards, simdgroup_matrix fallback, and MSL source structure check (18 kernels)")
     t))
 
 ;; Returns true when uname -s reports a Darwin (macOS) host.
@@ -91,7 +124,7 @@
          (os (if (null uname-bin) "" (checked! timer "10" (list (str uname-bin) "-s")))))
     (fx>= (string-find os "Darwin" 0) 0)))
 
-;; Statically audits the full Metal driver for all 11 kernel calls plus skip, bench, MSL-dump and handle markers.
+;; Statically audits the full Metal driver for all 18 kernel paths plus skip, bench, MSL-dump and handle markers.
 (def- audit-metal-full-driver! () -> bool (!io !fs-ro)
   (let ((src (read-file "tests/ml/fixtures/m13_metal_full_driver.m"))
         (lbl "m13_metal_full_driver.m"))
@@ -106,22 +139,32 @@
     (expect-contains! lbl src "rt_metal_softmax_f32(g_ctx")
     (expect-contains! lbl src "rt_metal_causal_sdpa_f32(g_ctx")
     (expect-contains! lbl src "rt_metal_swiglu_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_add_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_embed_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_cast_f32_to_f16(g_ctx")
+    (expect-contains! lbl src "rt_metal_cast_f16_to_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_copy_strided_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_rope_ex_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_sdpa_strided_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_set_simdgroup(g_ctx")
     (expect-contains! lbl src "rt_metal_pool_trim(g_ctx)")
     (expect-contains! lbl src "rt_metal_active_handles(g_ctx)")
     (expect-contains! lbl src "METAL_SKIP_NO_DEVICE")
     (expect-contains! lbl src "\"--bench\"")
     (expect-contains! lbl src "\"--dump-msl\"")
     (expect-contains! lbl src "M13_METAL_FULL_DRIVER_PASSED")
-    (print "[PASS] Static audit: m13_metal_full_driver.m covers all 11 Metal kernels + pool/handle/bench/MSL dump")
+    (print "[PASS] Static audit: m13_metal_full_driver.m covers all 18 Metal kernels (simdgroup on/off) + pool/handle/bench/MSL dump")
     t))
 
-;; Dumps the embedded MSL through the driver and checks it names every one of the 11 kernels.
+;; Dumps the embedded MSL through the driver and checks it names the scalar, decode and simdgroup kernels.
 (def- dump-and-check-msl! ((exe str) (path str) (timer str)) -> bool (!io !fs-ro !exec)
   (expect-contains! "MSL dump" (checked! timer "30" (list exe "--dump-msl" path)) "MSL_DUMPED")
   (let ((msl (read-file path)))
     (expect-contains! "MSL dump" msl "kernel void alien_gemm_f32(")
     (expect-contains! "MSL dump" msl "kernel void alien_causal_sdpa_f32(")
     (expect-contains! "MSL dump" msl "kernel void alien_swiglu_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_embed_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_gemm_f16_sg(")
     (expect-contains! "MSL dump" msl "threadgroup float ssum[256];")
     t))
 
@@ -139,7 +182,19 @@
       (print "[PASS] m13_metal_full_driver.m: cc -x c -std=c11 -Werror build, CPU ref + NEON parity, METAL_SKIP_NO_DEVICE")
       t)))
 
-;; Compiles the dumped MSL with `xcrun -sdk macosx metal -Wall -Wextra -c`, requiring zero warnings and errors.
+;; Compiles one MSL variant with `xcrun -sdk macosx metal -Wall -Wextra -Werror -c`, requiring zero diagnostics.
+(def- xcrun-metal-compile! ((xcrun str) (msl str) (air str) (defs (list str)) (timer str)) -> bool (!io !exec)
+  (let* ((res (sh/exec-cmd (append (list timer "120" xcrun "-sdk" "macosx" "metal" "-Wall" "-Wextra" "-Werror")
+                                   defs (list "-c" msl "-o" air)) ""))
+         (diag (cat (at res 1) (at res 2))))
+    (cond
+      ((not (fx= (at res 0) 0))
+       (error (cat "xcrun metal -c " (format-sexp defs) " failed (rc=" (str (at res 0)) "): " diag)))
+      ((or (fx>= (string-find diag "warning" 0) 0) (fx>= (string-find diag "error" 0) 0))
+       (error (cat "xcrun metal -c emitted diagnostics: " diag)))
+      (t t))))
+
+;; Compiles the dumped MSL (with and without the simdgroup_matrix section) under xcrun metal -Werror.
 (def- verify-msl-xcrun! ((dir str) (exe str) (timer str)) -> bool (!io !fs-ro !exec)
   (let ((xcrun (sh/which "xcrun")))
     (if (null xcrun)
@@ -148,20 +203,14 @@
         (if (not (fx= (at probe 0) 0))
           (print "[SKIP] xcrun metal MSL compile: metal toolchain not installed")
           (let* ((msl (sh/path-join dir "alien_kernels.metal"))
-                 (air (sh/path-join dir "alien_kernels.air"))
-                 (_ (dump-and-check-msl! exe msl timer))
-                 (res (sh/exec-cmd (list timer "120" (str xcrun) "-sdk" "macosx" "metal"
-                                     "-Wall" "-Wextra" "-c" msl "-o" air) ""))
-                 (diag (cat (at res 1) (at res 2))))
-            (cond
-              ((not (fx= (at res 0) 0))
-               (error (cat "xcrun metal -c failed (rc=" (str (at res 0)) "): " diag)))
-              ((or (fx>= (string-find diag "warning" 0) 0) (fx>= (string-find diag "error" 0) 0))
-               (error (cat "xcrun metal -c emitted diagnostics: " diag)))
-              (t (print "[PASS] xcrun -sdk macosx metal -Wall -Wextra -c: 11 MSL kernels, 0 warnings, 0 errors")))))))
+                 (_d (dump-and-check-msl! exe msl timer)))
+            (xcrun-metal-compile! (str xcrun) msl (sh/path-join dir "alien_kernels.air") nil timer)
+            (xcrun-metal-compile! (str xcrun) msl (sh/path-join dir "alien_kernels_nosg.air")
+                                  (list "-DALIEN_NO_SIMDGROUP_MATRIX=1") timer)
+            (print "[PASS] xcrun -sdk macosx metal -Wall -Wextra -Werror -c: 18 MSL kernels (+ no-simdgroup fallback), 0 diagnostics")))))
     t))
 
-;; Builds and runs the full 11-kernel live Metal driver (ARC, -Werror) with --bench, then the xcrun MSL compile.
+;; Builds and runs the full 18-kernel live Metal driver (ARC, -Werror) with --bench, then the xcrun MSL compile.
 (def- verify-metal-full-live! ((dir str) (clang str) (timer str)) -> bool (!io !fs-ro !exec)
   (let ((exe (sh/path-join dir "m13-metal-full")))
     (checked! timer "180"
@@ -173,7 +222,7 @@
       (print out)
       (expect-contains! "full Metal driver" out "failures=0")
       (if (fx>= (string-find out "M13_METAL_FULL_DRIVER_PASSED" 0) 0)
-        (print "[PASS] Live Metal GPU: all 11 kernels vs FP64 reference + NEON, pool/handles, --bench")
+        (print "[PASS] Live Metal GPU: all 18 kernels vs FP64 reference + NEON, pool/handles, --bench")
         (expect-contains! "full Metal driver" out "METAL_SKIP_NO_DEVICE")))
     (verify-msl-xcrun! dir exe timer)))
 
@@ -269,11 +318,14 @@
       (t
        (sh/with-temp-dir "m13-neon-metal"
          (lambda ((dir str))
-           (run-native-driver! dir cc timer)
-           (if (darwin-host? timer)
-             (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
-             (run-metal-full-host! dir cc timer))
-           (verify-daemon-builds! dir gcc clang timer)
+           (let ((darwin (darwin-host? timer)))
+             (run-native-driver! dir cc timer darwin)
+             (if darwin
+               (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
+               (run-metal-full-host! dir cc timer))
+             (if darwin
+               (verify-daemon-builds-darwin! dir cc timer)
+               (verify-daemon-builds! dir gcc clang timer)))
            (verify-metal-live! dir clang timer)
            (verify-aarch64-cross! dir arm-gcc clang qemu timer)))
        (print "M13_AARCH64_NEON_METAL_PASSED")))
