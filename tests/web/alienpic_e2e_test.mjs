@@ -462,9 +462,58 @@ async function main() {
   host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
   await flushAll();
 
-  assert.equal(faults.length, 0, "Zero host faults across all 16 flows");
+  // ---- Flow 17: Smooth transitions (AM_PROP_NAV_TRANSITION slide + underlay parallax + in-place reuse + pop exit + reduced-motion) ----
+  const pCard = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) === 400001);
+  host.enqueue({ kind: 2, target: pCard[0], handler: 400001, arg3: host.epoch() });
+  await flushAll();
+  const photoL = host.rec.layers[0];
+  assert.equal(photoL.dataset.amTx, "slide", "Photo Page carries AM_PROP_NAV_TRANSITION=2 -> data-am-tx=slide");
+  assert.equal(photoL.className, "am-l am-in", "Photo Page push animates in with am-l am-in");
+  assert.equal(host.rec.main.className, "am-m am-u-slide", "Feed underlay parallaxes with am-m am-u-slide");
+  // Simulate animationend settling Photo Page before tapping Like -> layer reused IN PLACE
+  for (const fn of (photoL.listeners?.get?.("animationend") || [])) fn();
+  assert.equal(photoL.className, "am-l", "Photo Page settles to am-l after animationend");
+  const photoLike = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) === 100001);
+  if (photoLike) {
+    host.enqueue({ kind: 2, target: photoLike[0], handler: 100001, arg3: host.epoch() });
+    await flushAll();
+    assert.strictEqual(host.rec.layers[0], photoL, "in-screen interaction reuses Photo layer without detaching");
+    assert.equal(host.rec.layers[0].className, "am-l", "in-screen interaction does not replay push entrance");
+  }
+  // Push Profile on top of Photo -> Photo shifts into underlay parallax while Profile animates in
+  const profBtn17 = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) >= 50 && (r.node?.b?.[2] || 0) < 62);
+  assert.ok(profBtn17, "creator profile button exists on Photo Page");
+  host.enqueue({ kind: 2, target: profBtn17[0], handler: profBtn17[1].node.b[2], arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.layers.length, 2, "Photo + Profile stacked");
+  assert.strictEqual(host.rec.layers[0], photoL, "Photo layer stays mounted below Profile");
+  assert.equal(photoL.className, "am-l am-u-slide", "Photo layer parallaxes underneath pushed Profile");
+  assert.equal(host.rec.layers[1].dataset.amTx, "slide", "Profile Page carries data-am-tx=slide");
+  assert.equal(host.rec.layers[1].className, "am-l am-in", "Profile Page animates in on push");
+  // Pop Profile -> back to Photo cleanly, then pop Photo -> back to Feed cleanly
+  host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.layers.length, 1, "popped Profile back to Photo");
+  assert.strictEqual(host.rec.layers[0], photoL, "Photo layer preserved across Profile pop");
+  assert.equal(photoL.className, "am-l", "Photo layer returns from underlay to foreground");
+  host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.layers.length, 0, "popped Photo back to Feed");
+  assert.equal(host.rec.main.className, "am-m", "Feed underlay restores to am-m on pop");
+  // Reduced-motion mode suppresses am-in class on push
+  const origMM = env.win.matchMedia;
+  env.win.matchMedia = (q) => ({ matches: q.includes("prefers-reduced-motion"), addEventListener() {}, removeEventListener() {} });
+  const pCard2 = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) === 400001);
+  host.enqueue({ kind: 2, target: pCard2[0], handler: 400001, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.layers[0].className, "am-l", "prefers-reduced-motion skips am-in push animation");
+  env.win.matchMedia = origMM;
+  host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
+  await flushAll();
+
+  assert.equal(faults.length, 0, "Zero host faults across all 17 flows");
   host.destroy();
-  console.log("[PASS] ALL 16 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 17 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
