@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2262,6 +2262,53 @@ pub fn xa_air_h2l_emit_f64_from_fix(x_op: Val, a_const: Val, dst: Val, facts: Va
     tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
 }
 
+/// Lower `(f64->int x)` on a known f64 inline: truncate with `l.cvt.i64.f64` and tag when the result is a fixnum;
+/// NaN, infinities and |x| >= 2^60 take the cold `rt_b_f64_to_int` path (BigInt or error) on a re-boxed operand.
+pub fn xa_air_h2l_emit_f64_to_int(x_op: Val, dst: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let fr = xa_air_h2l_unbox_f64_chk(x_op, true, None, src, st);
+    let fv = head(fr);
+    let ir = xa_air_h2l_emit_fresh("i64", "l.cvt.i64.f64", vec![vec![sym("var"), fv]], tail(fr));
+    let shr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shl",
+        vec![vec![sym("var"), head(ir)], vec![sym("imm-i"), 3]],
+        tail(ir)
+    );
+    let bkr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.sar",
+        vec![vec![sym("var"), head(shr)], vec![sym("imm-i"), 3]],
+        tail(shr)
+    );
+    let okr = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(bkr)], vec![sym("var"), head(ir)]],
+        tail(bkr)
+    );
+    let brf = xa_air_h2l_fresh_blk(tail(okr));
+    let fblk = head(brf);
+    let brs = xa_air_h2l_fresh_blk(tail(brf));
+    let sblk = head(brs);
+    let brj = xa_air_h2l_fresh_blk(tail(brs));
+    let jblk = head(brj);
+    let st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(okr), fblk, None, sblk, None, src), tail(brj));
+    let st2 = xa_air_h2l_open_blk(fblk, None, None, st1);
+    let wr = xa_air_h2l_emit_fresh("val", "l.fix.word", vec![vec![sym("var"), head(shr)]], st2);
+    let st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(wr)], src), tail(wr));
+    let st4 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st3);
+    let bx = xa_air_h2l_box_f64_to(fv, None, None, None, st4);
+    let cr = xa_air_h2l_emit_fresh(
+        "val",
+        "call.rt",
+        vec![vec![sym("imm-sym"), "rt_b_f64_to_int"], vec![sym("var"), head(bx)]],
+        tail(bx)
+    );
+    let st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st5)
+}
+
 /// Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 /// fixnum convert or cold `rt_b_f64` + unbox).
 pub fn xa_air_h2l_emit_f64_dyn_unboxed(num_op: Val, dst: Val, st: Val) -> Val {
@@ -3202,7 +3249,14 @@ fn xa_air_h2l_lower_rt_skip_ws(orig_args: Val, args: Val, valtbl: Val, blocks: V
 /// Otherwise preserve the original call with its rewritten operands.
 // local
 fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, cname: Val, blop: Val, cpred: Val) -> Val {
-    if ((cname == "rt_b_f64") &&
+    if ((cname == "rt_b_f64_to_int") &&
+        (xa_list_len(args) == 2) &&
+        (!dst.is_none()) &&
+        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+        ((!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
+            al_truthy(&(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"))))) {
+        xa_air_h2l_emit_f64_to_int(nth(1, args), dst, st0)
+    } else if ((cname == "rt_b_f64") &&
         (xa_list_len(args) == 2) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
         let b_const = xa_air_h2l_const_fixnum(nth(1, args), valtbl, blocks);

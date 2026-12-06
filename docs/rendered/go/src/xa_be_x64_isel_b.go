@@ -3906,14 +3906,19 @@ func xaBeX64LowerInstOpLc(ins any, ipos any, airFn any, ctx any, st any, opstr a
 	} else if alEqual(opstr, "l.cvt.i64.f64") {
 		dx := xaBeX64OpGprId(d0Xloc)
 		rD := func() any { if (dx >= 0) { return dx }; return 11 }()
+		sx := xaBeX64VOpXid(alHead(args), locMap, vmap, fr)
 		tx := xaBeX64PickXmmTemp(nil)
 		tmp0 := xaBeX64FrTmp0(fr)
 		s0 := func() any {
-			__th_1 := st
-			__th_2 := xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5, tmp0, tx), __th_1)
-			__th_3 := xaBeX64LoadOpXmm(alHead(args), tx, locMap, vmap, fr, dataMap, __th_2)
-			__th_4 := xaBeX64Emit([]any{93, rD, tx}, __th_3)
-			return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5, tmp0), __th_4)
+			if (sx >= 0) {
+				return xaBeX64Emit([]any{93, rD, sx}, st)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5, tmp0, tx), __th_1)
+				__th_3 := xaBeX64LoadOpXmm(alHead(args), tx, locMap, vmap, fr, dataMap, __th_2)
+				__th_4 := xaBeX64Emit([]any{93, rD, tx}, __th_3)
+				return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5, tmp0), __th_4)
+			}
 		}()
 		return xaBeX64StoreGpr(d0Xloc, rD, s0)
 	} else if alEqual(opstr, "l.cvt.f64.i64") {

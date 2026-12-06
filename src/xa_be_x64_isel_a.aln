@@ -1336,6 +1336,17 @@
        ;; rsp (4) is illegal as SIB index; also fall back for r12 (12)
        (not (fx= (fxand ig 7) 4))))
 
+;; Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled.
+(def xa-be-x64-lea-scale-p (sc)
+  (or (fx= sc 1) (fx= sc 2) (fx= sc 4) (fx= sc 8) (fx= sc 16)))
+
+;; r11 = bg + ig * sc for register-resident base and index (one lea-sib; scale 16 doubles the index first), so an
+;; indexed f64/f32 access needs no saved temporary.
+(def xa-be-x64-emit-lea-scaled (bg ig sc st)
+  (cond
+    ((fx= sc 16) (->> st (xa-be-x64-emit (list 148 11 ig ig 0 0)) (xa-be-x64-emit (list 148 11 bg 11 3 0))))
+    (t (xa-be-x64-emit (list 148 11 bg ig (cond ((fx= sc 1) 0) ((fx= sc 2) 1) ((fx= sc 4) 2) (t 3)) 0) st))))
+
 ;; Lower indexed l.loadx using direct x86-64 SIB loads (scales 1/4/8) when legal, else clean address calc.
 (def xa-be-x64-emit-loadx-ex (dst-xloc args dty zext-p loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -1406,6 +1417,8 @@
            (xa-be-x64-emit (list 28 dg dg))
            (xa-be-x64-emit (list 140 "ne" dg))
            (xa-be-x64-emit (list 141 dg)))))
+      ((and (or (equal mty "f64") (equal mty "f32")) sib-both (not (null disp-val)) (xa-be-x64-lea-scale-p sc-val))
+       (xa-be-x64-load-from-mem dst-xloc mty 11 disp-val fr (xa-be-x64-emit-lea-scaled bg ig sc-val st)))
       (t
        (let* ((use-t0 (and (fx< dg 0) (not (equal mty "f64")) (not (equal mty "f32"))))
               (areg (if use-t0 (xa-be-x64-pick-gpr-temp nil) 11))
@@ -1482,6 +1495,10 @@
           (->> st
             (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
             (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op bg ig 11) (list sib-op bg ig 11 disp-val)))))))
+      ((and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx>= (xa-be-x64-op-xmm-id v-xloc) 0) sib-both
+            (not (null disp-val)) (xa-be-x64-lea-scale-p sc-val))
+       (xa-be-x64-store-to-mem mty 11 disp-val op-val nil loc-map vmap fr data-map
+         (xa-be-x64-emit-lea-scaled bg ig sc-val st)))
       ((and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx>= (xa-be-x64-op-xmm-id v-xloc) 0))
        (->> st
          (xa-be-x64-emit-idx-addr-clean 11 op-base op-idx op-sc op-disp loc-map vmap fr data-map)

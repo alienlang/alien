@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -920,6 +920,52 @@ export function xaUqFreshRoP(hn: unknown, argc: unknown): unknown {
 }
 
 /**
+ * Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
+ * gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
+ * and the diversity selection its leading i32-vec), else -1.
+ */
+export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
+  if ((al_equal(argc, 8n) && al_equal(hn, "f32-vec-dot-batch"))) {
+    return 7n;
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "f32-vec-dot-rows"))) {
+    return 6n;
+  } else if (((al_equal(argc, 4n) && al_equal(hn, "f64-beam-reset")) ||
+    (al_equal(argc, 7n) && al_equal(hn, "f64-beam-merge")) ||
+    (al_equal(argc, 2n) && al_equal(hn, "f64-beam-pop")) ||
+    (al_equal(argc, 3n) && al_equal(hn, "f64-beam-sort")) ||
+    (al_equal(argc, 10n) && al_equal(hn, "f32-vec-rng-select")) ||
+    (al_equal(argc, 10n) && al_equal(hn, "f32-beam-step")))) {
+    return 0n;
+  } else {
+    return -1n;
+  }
+}
+
+/** Arguments of a call except the one at index tidx, in order. */
+export function xaUqDropNth(args: unknown, tidx: unknown, i: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return reverse(acc);
+  } else if (al_equal(i, tidx)) {
+    return xaUqDropNth(tail(args), tidx, (i + 1n), acc);
+  } else {
+    return xaUqDropNth(tail(args), tidx, (i + 1n), cons(head(args), acc));
+  }
+}
+
+/**
+ * Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+ * (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
+ */
+export function xaUqEvalRoUpd(hn: unknown, args: unknown, tidx: unknown, env: unknown, dead: unknown, uid: unknown, kstk: unknown, state: unknown): unknown {
+  const ro = xaUqDropNth(args, tidx, 0n, null);
+  const targ = nth(tidx, args);
+  const bs = xaUqCollectRoBorrows(ro, env, null);
+  const k3 = ((bs === null) ? kstk : cons([sym("chk-borrows"), bs], kstk));
+  const k2 = cons([sym("ro-upd-done"), env, (al_equal(hn, "f32-vec-rng-select") ? "i32-vec" : "f64-vec")], k3);
+  return xaUqEvalRoArgsLoop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state);
+}
+
+/**
  * Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
  * base type it returns.
  */
@@ -1492,8 +1538,11 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
             (al_equal(argc, 3n) &&
               al_truthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
             (al_equal(argc, 4n) && al_equal(bhn, "crc32c-u8-vec")) ||
-            (al_equal(argc, 5n) && al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice"))))) {
+            (al_equal(argc, 5n) &&
+              al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at"))))) {
             return xaUqEvalRoArgs(args, env, dead, uid, kstk, state);
+          } else if ((xaUqRoUpdIdx(bhn, argc) >= 0n)) {
+            return xaUqEvalRoUpd(bhn, args, xaUqRoUpdIdx(bhn, argc), env, dead, uid, kstk, state);
           } else {
             const tidx = xaUqUpdTargetIdx(bhn, argc);
             if ((tidx >= 0n)) {
@@ -1740,6 +1789,12 @@ export function xaUqCont3(kind: unknown, fr: unknown, val: unknown, dead: unknow
   } else if (al_eq(kind, sym("chk-borrows"))) {
     const _ok = xaUqCheckBorrows(nth(1n, fr), dead);
     return xaUqCont(val, dead, uid, rem, state);
+  } else if (al_eq(kind, sym("ro-upd-target"))) {
+    return xaUqEval(nth(1n, fr), null, nth(2n, fr), dead, uid, rem, state);
+  } else if (al_eq(kind, sym("ro-upd-done"))) {
+    const c = xaUqConsumeAny(val, nth(1n, fr), dead, nth(3n, state));
+    const wasu = (pairp(head(c)) && al_eq(head(head(c)), sym("ufresh")));
+    return xaUqCont((al_truthy(wasu) ? [sym("ufresh"), nth(2n, fr)] : sym("shared")), tail(c), uid, rem, state);
   } else if (al_eq(kind, sym("ret-shared"))) {
     return xaUqCont(sym("shared"), dead, uid, rem, state);
   } else if (al_eq(kind, sym("ret-err"))) {
