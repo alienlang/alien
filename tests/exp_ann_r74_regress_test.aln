@@ -1,5 +1,6 @@
 ;;; tests/exp_ann_r74_regress_test.aln -- R74 regressions: binary64-sound exact L2 certificate (far queries and
-;;; f64 ties), PQ codes-only centroid range, faithful AHN1 slab restoration, and stamp-based duplicate-edge checks.
+;;; f64 ties), PQ codes-only centroid range, binary64-sound PQ/IVF-PQ nearest-centroid certificates (far points),
+;;; faithful AHN1 slab restoration, and stamp-based duplicate-edge checks.
 (import result :as res)
 (import exp.ann :as ann)
 (import exp.ann_hnsw :as h)
@@ -148,6 +149,89 @@
          (check! (and (fx= (len (vec-ref bh 0)) 4) (fx= (len (vec-ref bh 1)) 4)) "batch PQ search lost rows"))))
     3))
 
+;; Training prototype p (0..31) on coordinate j: 12 tight f32 values 0.984975 + p * 49 * 2^-24 on coordinate 0 (one
+;; binary64 distance class for far points near 2^48), 20 spread values in [-1, 0.5], small values elsewhere.
+(def- pq-proto ((p i64) (j i64)) -> f64
+  (cond
+    ((fx> j 0) (f64* 0.001 (f64 (fxmod (fx+ (fx* p 7) (fx* j 13)) 17))))
+    ((fx< p 12) (f64+ 0.984975 (f64* (f64 p) 2.9206275939941406e-6)))
+    (t (f64+ -1.0 (f64* (f64 (fx- p 12)) 0.075)))))
+
+;; Rows 0..4095 cycle through the prototypes (the training sample); row 4096, never sampled, is the far point x0 * e0.
+(def- far-data! ((i i64) (d i64) (x0 f64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i (fx* 4097 d))
+    out
+    (let ((r (fx/ i d)) (j (fxmod i d)))
+      (far-data! (fx+ i 1) d x0
+        (f32-vec-set out i (cond ((fx< r 4096) (pq-proto (fxmod r 32) j)) ((fx= j 0) x0) (t 0.0)))))))
+
+;; Library-order binary64 squared distance from residual q - c0 (c0 = 0 for direct points) to centroid row co.
+(def- cent-d2 ((q f32-vec) (qo i64) (c0 f64-vec) (c f64-vec) (co i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d)
+    acc
+    (let ((df (f64- (f64- (f32-vec-ref q (fx+ qo j)) (f64-vec-ref c0 j)) (f64-vec-ref c (fx+ co j)))))
+      (cent-d2 q qo c0 c co (fx+ j 1) d (f64+ acc (f64* df df))))))
+
+;; Canonical exact nearest centroid: smallest binary64 distance, lowest id on ties.
+(def- cent-argmin ((q f32-vec) (qo i64) (c0 f64-vec) (c f64-vec) (k i64) (d i64) (j i64) (bi i64) (bd f64)) -> i64
+  (if (fx>= j k)
+    bi
+    (let* ((dd (cent-d2 q qo c0 c (fx* j d) 0 d 0.0))
+           (better (f64< dd bd)))
+      (cent-argmin q qo c0 c k d (fx+ j 1) (if better j bi) (if better dd bd)))))
+
+;; (assigned . canonical) for the far row: kind 0 = pq-build code, 1 = IVF coarse list, 2 = IVF residual code.
+(def- far-pair ((kind i64) (d i64) (x0 f64) (seed i64)) -> (pair i64 i64)
+  (let ((data (far-data! 0 d x0 (f32-vec-make (fx* 4097 d) 0.0)))
+        (qo (fx* 4096 d))
+        (z (f64-vec-make d 0.0)))
+    (cond
+      ((fx= kind 0)
+       (match (ann/pq-build data d (ann/pq-config 1 32 1 seed))
+         ((res/Err e) (error e))
+         ((res/Ok p)
+          (cons (u8-vec-ref (ann/pqindex-codes p) 4096)
+                (cent-argmin data qo z (ann/pqindex-centroids p) 32 d 0 0 1.0e308)))))
+      ((fx= kind 1)
+       (match (ann/ivfpq-build data d (ann/ivfpq-config 32 1 16 1 1 seed))
+         ((res/Err e) (error e))
+         ((res/Ok x)
+          (cons (i32-vec-ref (ann/ivfpqindex-vec-list x) 4096)
+                (cent-argmin data qo z (ann/ivfpqindex-coarse-cents x) 32 d 0 0 1.0e308)))))
+      (t
+       (match (ann/ivfpq-build data d (ann/ivfpq-config 1 1 32 1 1 seed))
+         ((res/Err e) (error e))
+         ((res/Ok x)
+          (let ((c0 (ann/ivfpqindex-coarse-cents x)))
+            (cons (u8-vec-ref (ann/ivfpqindex-list-codes x) (i32-vec-ref (ann/ivfpqindex-vec-pos x) 4096))
+                  (cent-argmin data qo c0 (ann/ivfpqindex-pq-cents x) 32 d 0 0 1.0e308)))))))))
+
+;; Counts seeds in [s, s1) whose far-row assignment differs from the canonical exact nearest centroid.
+(def- far-bad ((kind i64) (d i64) (x0 f64) (s i64) (s1 i64) (bad i64)) -> i64
+  (if (fx>= s s1)
+    bad
+    (let ((pr (far-pair kind d x0 s)))
+      (far-bad kind d x0 (fx+ s 1) s1 (if (fx= (car pr) (cdr pr)) bad (fx+ bad 1))))))
+
+;; Far points (|x|^2 near 2^96, under the 1e30 fallback) put 12 centroids in one binary64 distance class while the
+;; AVX2 top-8 can miss the lowest id; the nearest-centroid certificate must budget binary64 rounding (31 of 67 were wrong).
+(def- test-pq-far-points () -> i64
+  (let ((p1 (far-bad 0 1 281474976710656.0 1 14 0))
+        (p1b (far-bad 0 1 562949953421312.0 5 14 0))
+        (p2 (far-bad 0 2 281474976710656.0 5 14 0))
+        (p16 (far-bad 0 16 281474976710656.0 5 11 0))
+        (p64 (far-bad 0 64 281474976710656.0 5 11 0))
+        (ic (far-bad 1 1 281474976710656.0 1 14 0))
+        (ir (far-bad 2 1 281475010265088.0 1 12 0)))
+    (check! (fx= p1 0) (cat "pq-build 1-D far point 2^48: " (str p1) " of 13 codes differ from the exact f64 argmin"))
+    (check! (fx= p1b 0) (cat "pq-build 1-D far point 2^49: " (str p1b) " of 9 codes differ from the exact f64 argmin"))
+    (check! (fx= p2 0) (cat "pq-build 2-D far point: " (str p2) " of 9 codes differ from the exact f64 argmin"))
+    (check! (fx= p16 0) (cat "pq-build 16-D far point: " (str p16) " of 6 codes differ from the exact f64 argmin"))
+    (check! (fx= p64 0) (cat "pq-build 64-D far point: " (str p64) " of 6 codes differ from the exact f64 argmin"))
+    (check! (fx= ic 0) (cat "ivfpq-build far coarse lists: " (str ic) " of 13 differ from the exact f64 argmin"))
+    (check! (fx= ir 0) (cat "ivfpq-build far residual codes: " (str ir) " of 11 differ from the exact f64 argmin"))
+    7))
+
 ;; Counts slab lanes whose bits differ.
 (def- slab-diff ((a f32-vec) (b f32-vec) (i i64) (acc i64)) -> i64
   (if (fx>= i (f32-vec-len a))
@@ -230,6 +314,7 @@
 (def main () -> str
   (let* ((a (test-exact-certificate))
          (b (test-pq-centroid-range))
+         (f (test-pq-far-points))
          (c (test-decode-fidelity))
          (d (test-duplicate-edges)))
-    (cat "ANN_R74_OK checks=" (str (fx+ (fx+ a b) (fx+ c d))) " ALL_TESTS_PASSED")))
+    (cat "ANN_R74_OK checks=" (str (fx+ (fx+ (fx+ a b) f) (fx+ c d))) " ALL_TESTS_PASSED")))
