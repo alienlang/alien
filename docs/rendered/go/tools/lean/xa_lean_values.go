@@ -1006,6 +1006,8 @@ func xalAvalTypePredFn(ty any, tenv any) any {
 				return "aIsI32Vec"
 			} else if alEqual(s, "u8-vec") {
 				return "aIsU8Vec"
+			} else if alEqual(s, "strbuf") {
+				return "aIsStrbuf"
 			} else if ((!(smap == nil)) && alHas(smap, ty)) {
 				return xalStructGuardPred(ty, alGet(smap, ty))
 			} else if ((!(dmap == nil)) && alHas(dmap, ty)) {
@@ -1358,7 +1360,7 @@ func xalBuiltinUnary(op any) any {
 	case alSym("u8-vecp"):
 		return "aU8VecP"
 	default:
-		return nil
+		return xalBytesBuiltinUnary(op)
 	}
 }
 
@@ -1386,6 +1388,8 @@ func xalBuiltinBinary(op any) any {
 		return "aFxShl"
 	case alSym("fxshr"):
 		return "aFxShr"
+	case alSym("fxmulhi"):
+		return "aFxMulHi"
 	case alSym("<"):
 		return "aLt"
 	case alSym(">"):
@@ -1465,7 +1469,7 @@ func xalBuiltinBinary(op any) any {
 	case alSym("u8-vec-ref"):
 		return "aU8VecRef"
 	default:
-		return nil
+		return xalBytesBuiltinBinary(op)
 	}
 }
 
@@ -1675,7 +1679,7 @@ func xalEmitExprPrimitives(hd any, args any, nf any, intVars any, tenv any, bvar
 	} else if (alEq(hd, alSym("string-append")) || alEq(hd, alSym("cat"))) {
 		es := xalEmitExprList(args, nf, intVars, tenv, bvars, nil)
 		if (es == nil) {
-			return "(AVal.str \"\")"
+			return "(AVal.str [])"
 		} else if (alTail(es) == nil) {
 			return alHead(es)
 		} else {
@@ -1755,7 +1759,7 @@ func xalEmitExpr(expr any, nf any, intVars any, tenv any, bvars any) any {
 	} else if numberp(expr) {
 		return alCat("(AVal.int ", xalLeanInt(expr), ")")
 	} else if stringp(expr) {
-		return alCat("(AVal.str ", xalLeanStr(expr), ")")
+		return alCat("(AVal.str ", xalLeanBytes(expr), ")")
 	} else if symbolp(expr) {
 		if ((!(intVars == nil)) && alTruthy(member(expr, intVars))) {
 			return alCat("(AVal.int ", xalLeanVar(expr), ")")
@@ -1805,6 +1809,8 @@ func xalFxBinIntFn(op any) any {
 		return "aFxShlInt"
 	case alSym("fxshr"):
 		return "aFxShrInt"
+	case alSym("fxmulhi"):
+		return "aFxMulHiInt"
 	default:
 		return nil
 	}
@@ -2352,7 +2358,11 @@ func xalKindLeanTypeInner(k any, topP any) any {
 	} else if (alEq(k, alSym("bool")) || alEq(k, alSym("tbool"))) {
 		return "Bool"
 	} else if alEq(k, alSym("str")) {
-		return "String"
+		if alTruthy(topP) {
+			return "List UInt8"
+		} else {
+			return "(List UInt8)"
+		}
 	} else if alEq(k, alSym("aval")) {
 		return "AVal"
 	} else if (alEq(k, alSym("i64vec")) || alEq(k, alSym("i32vec")) || alEq(k, alSym("u8vec"))) {
@@ -2439,7 +2449,11 @@ func xalTypeToLeanInner(ty any, tpset any, smap any, dmap any, topP any) any {
 			} else if alEqual(s, "bool") {
 				return "Bool"
 			} else if (alEqual(s, "str") || alEqual(s, "string")) {
-				return "String"
+				if alTruthy(topP) {
+					return "List UInt8"
+				} else {
+					return "(List UInt8)"
+				}
 			} else if (alEqual(s, "f64") || alEqual(s, "float")) {
 				return "Float"
 			} else if (alEqual(s, "i64-vec") || alEqual(s, "i32-vec") || alEqual(s, "u8-vec")) {

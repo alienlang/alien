@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1035,8 +1035,147 @@ fn xal_mnorm_needed_p(e: Val, pending: Vec<Val>) -> bool {
     }
 }
 
+/// Name of a top-level definition form (generic `(name a !e)` headers included), or nil for any other form.
+// local
+fn xal_roots_def_name(f: Val) -> Val {
+    if (pairp(f) &&
+        pairp(tail(f)) &&
+        (al_eq(head(f), sym("def")) ||
+            al_eq(head(f), sym("def-")) ||
+            al_eq(head(f), sym("defun")) ||
+            al_eq(head(f), sym("defun-local")))) {
+        let h = head(tail(f));
+        if symbolp(h) {
+            h
+        } else if (pairp(h) && symbolp(head(h))) {
+            head(h)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Indexes the definitions of a flattened program by name.
+// local
+fn xal_roots_def_map(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let nm = xal_roots_def_name(head(forms));
+        xal_roots_def_map(tail(forms), (if nm.is_none() { acc } else { map_put(acc, nm, head(forms)) }))
+    }
+}
+
+/// Definition names matching one requested root: the exact name, or a module-qualified `m/name` for `name`.
+// local
+fn xal_roots_matches(root: Val, keys: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        let k = head(keys).to_string();
+        let hit = (
+            (k == root) ||
+            (
+                (k.len() > root.len()) &&
+                ((&k[al_wrap((k.len() - al_wrap((root.len() + 1))))..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == concat("/", root))
+            )
+        );
+        xal_roots_matches(root, tail(keys), (if al_truthy(&(hit)) { cons(head(keys), acc) } else { acc }))
+    }
+}
+
+/// Resolves every root to exactly one definition, failing closed on a missing or ambiguous name.
+// local
+fn xal_roots_resolve_all(roots: Val, keys: Val, acc: Val) -> Val {
+    if roots.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let ms = xal_roots_matches(head(roots), keys, None);
+        if ms.is_none() {
+            cons(None, concat("--roots: no definition named ", head(roots)))
+        } else if (!tail(ms).is_none()) {
+            cons(None, concat("--roots: ambiguous definition name ", head(roots)))
+        } else {
+            xal_roots_resolve_all(tail(roots), keys, cons(head(ms), acc))
+        }
+    }
+}
+
+/// Marks every definition reachable from the worklist: any symbol occurring in a kept body that names a definition
+/// is kept (a conservative over-approximation of the call graph, so no callee is ever dropped).
+// local
+fn xal_roots_close(stk: Val, defs: Val, keep: Val) -> Val {
+    if stk.is_none() {
+        keep
+    } else {
+        let x = head(stk);
+        let rest = tail(stk);
+        if pairp(x) {
+            xal_roots_close(cons(head(x), cons(tail(x), rest)), defs, keep)
+        } else if vecp(x) {
+            xal_roots_close(xal_rev_append(reverse(xal_vec_to_list(x)), rest), defs, keep)
+        } else if (symbolp(x) && (!x.is_none()) && defs.contains_key(x) && (!keep.contains_key(x))) {
+            xal_roots_close(cons(defs.get(x), rest), defs, map_put(keep, x, true))
+        } else {
+            xal_roots_close(rest, defs, keep)
+        }
+    }
+}
+
+/// Keeps every non-definition form and exactly the definitions reachable from the roots, in source order.
+// local
+fn xal_roots_filter(forms: Val, keep: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let nm = xal_roots_def_name(head(forms));
+        xal_roots_filter(tail(forms), keep, (if (nm.is_none() || keep.contains_key(nm)) { cons(head(forms), acc) } else { acc }))
+    }
+}
+
+/// `--roots` slicing: prunes a flattened program to the call-graph closure of the named roots, failing closed on an
+/// unknown root and re-running the non-UTF-8 literal check over what is kept (only pruned code may hold such bytes).
+pub fn xal_roots_prune(forms: Val, roots: Val) -> Val {
+    let defs = xal_roots_def_map(forms, HashMap::new());
+    xal_let_ok(
+        (resolved(xal_roots_resolve_all(roots, map_keys(defs), None)))(),
+        {
+            let keep = xal_roots_close(xal_list_map(
+                (|k| {
+                    defs.get(k)
+                }),
+                resolved
+            ), defs, xal_roots_mark(resolved, HashMap::new()));
+            let kept = xal_roots_filter(forms, keep, None);
+            if al_truthy(&(xal_has_non_utf8_p(vec![kept]))) {
+                cons(None, xal_non_utf8_msg())
+            } else {
+                cons(true, kept)
+            }
+        }
+    )
+}
+
+/// Seeds the reachability set with the resolved roots themselves.
+// local
+fn xal_roots_mark(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        xal_roots_mark(tail(names), map_put(acc, head(names), true))
+    }
+}
+
 /// End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 pub fn xal_translate_program_opts(forms0: Val, mod_name: Val, use_pre: Val) -> Val {
+    xal_translate_program_roots(forms0, mod_name, use_pre, None)
+}
+
+/// Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
+/// before the purity audit, so only the named definitions and their callees must have a Lean model.
+pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roots: Val) -> Val {
     xal_let_ok_or(
         xal_fail_mv4,
         (nforms(
@@ -1049,7 +1188,8 @@ pub fn xal_translate_program_opts(forms0: Val, mod_name: Val, use_pre: Val) -> V
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
             tforms(xal_t9c_desugar(mforms)),
-            forms(xal_expand_thread_forms(tforms)),
+            forms1(xal_expand_thread_forms(tforms)),
+            forms((if roots.is_none() { cons(true, forms1) } else { xal_roots_prune(forms1, roots) })),
             pinfo(xal_verify_purity_and_parse(forms))
         ),
         {
@@ -3845,7 +3985,8 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
         (hn == "fxor") ||
         (hn == "fxxor") ||
         (hn == "fxshl") ||
-        (hn == "fxshr")) {
+        (hn == "fxshr") ||
+        (hn == "fxmulhi")) {
         if (al_eq(al_at(ctx, 6), sym("check")) && (!al_truthy(&(xal_t9c_all_known_p(atys))))) {
             None
         } else {

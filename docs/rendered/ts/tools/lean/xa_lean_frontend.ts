@@ -1114,6 +1114,7 @@ export function xalBuiltinArityRange(op: unknown): unknown {
     case sym("fxxor"):
     case sym("fxshl"):
     case sym("fxshr"):
+    case sym("fxmulhi"):
     case sym("<"):
     case sym(">"):
     case sym("<="):
@@ -1234,7 +1235,7 @@ export function xalBuiltinArityRange(op: unknown): unknown {
     }
     default:
     {
-      return null;
+      return xalBytesBuiltinArity(op);
     }
   }
 }
@@ -1260,9 +1261,9 @@ export function xalBuiltinArityProblem(hd: unknown, args: unknown): unknown {
 }
 
 /**
- * Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
- * bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes, fxmulhi and the
- * boxed vec-make fill have no AVal definition yet).
+ * Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
+ * ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
+ * integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
  */
 // local
 function xalUnmodeledBytesP(op: string): boolean {
@@ -1277,15 +1278,6 @@ function xalUnmodeledBytesP(op: string): boolean {
               ? true
               : (() => {
                 switch (op) {
-                  case sym("bytes-u16-at"):
-                  case sym("bytes-u56-at"):
-                  case sym("bytes-u16be-at"):
-                  case sym("bytes-u32be-at"):
-                  case sym("fxmulhi"):
-                  case sym("strbuf-push-u16!"):
-                  case sym("strbuf-push-u32!"):
-                  case sym("strbuf-push-u56!"):
-                  case sym("strbuf-push-u64!"):
                   case sym("bytes-f64-at"):
                   case sym("bytes-f32-at"):
                   case sym("bytes-f64be-at"):
@@ -1371,6 +1363,10 @@ export function xalPureBuiltinP(op: unknown): unknown {
       return true;
     }
     case sym("fxshr"):
+    {
+      return true;
+    }
+    case sym("fxmulhi"):
     {
       return true;
     }
@@ -1792,7 +1788,7 @@ export function xalPureBuiltinP(op: unknown): unknown {
     }
     default:
     {
-      return null;
+      return xalBytesBuiltinP(op);
     }
   }
 }
@@ -2560,7 +2556,10 @@ export function xalBangBaseP(s: unknown): unknown {
         al_equal(s, "i64-vec") ||
         (
           al_equal(s, "f64-vec") ||
-          (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+          (
+            al_equal(s, "f32-vec") ||
+            (al_equal(s, "i32-vec") || (al_equal(s, "u8-vec") || al_equal(s, "strbuf")))
+          )
         )
       )
     )
@@ -2703,10 +2702,13 @@ export function xalKnownTypeSymP(sym_2: unknown): unknown {
                                                         (
                                                           al_equal(s, "val") ||
                                                           (
-                                                            al_equal(s, "list") ||
+                                                            al_equal(s, "strbuf") ||
                                                             (
-                                                              al_equal(s, "pair") ||
-                                                              (al_equal(s, "fn") || (al_equal(s, "function") || al_equal(s, "future")))
+                                                              al_equal(s, "list") ||
+                                                              (
+                                                                al_equal(s, "pair") ||
+                                                                (al_equal(s, "fn") || (al_equal(s, "function") || al_equal(s, "future")))
+                                                              )
                                                             )
                                                           )
                                                         )

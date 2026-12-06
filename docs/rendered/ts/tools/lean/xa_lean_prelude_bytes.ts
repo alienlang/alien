@@ -1,0 +1,293 @@
+// [Alien pure view (ts) | 12 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/**
+ * Emits an Alien string as a Lean `List UInt8` literal of its exact bytes, ascribed so an empty or numeric-only
+ * list never defaults to `List Nat`.
+ */
+export function xalLeanBytes(s: string): string {
+  return ("(" + xalLeanBytesPat(s) + " : List UInt8)");
+}
+
+/** Emits an Alien string as a bare Lean list pattern of its bytes, for `match` arms and `case` keys. */
+export function xalLeanBytesPat(s: string): string {
+  return ("[" + xalLeanBytesLoop(s, al_wrap((al_len(s) - 1n)), null) + "]");
+}
+
+/** Collects the decimal byte values from the last index down so the list is built without a reversal. */
+// local
+function xalLeanBytesLoop(s: string, i: bigint, acc: readonly string[]): string {
+  if ((i < 0n)) {
+    return xalJoin(acc, ", ");
+  } else {
+    return xalLeanBytesLoop(s, al_wrap((i - 1n)), cons(al_str(al_at(s, i)), acc));
+  }
+}
+
+/** Native byte and word builtins with an exact AVal model, keyed by arity: `(name . lean-fn)` pairs. */
+export function xalBytesBuiltinUnary(op: unknown): unknown {
+  switch (op) {
+    case sym("strbuf-new"):
+    {
+      return "aStrbufNew";
+    }
+    case sym("strbuf-len"):
+    {
+      return "aStrbufLen";
+    }
+    case sym("strbuf-to-str"):
+    {
+      return "aStrbufToStr";
+    }
+    case sym("bytes-byte"):
+    {
+      return "aBytesByte";
+    }
+    case sym("bytes-u32"):
+    {
+      return "aBytesU32";
+    }
+    case sym("bytes-u64"):
+    {
+      return "aBytesU64";
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Two-argument word loads and builder appends whose AVal model lives in the bytes prelude chunk. */
+export function xalBytesBuiltinBinary(op: unknown): unknown {
+  switch (op) {
+    case sym("bytes-u16-at"):
+    {
+      return "aBytesU16At";
+    }
+    case sym("bytes-u32-at"):
+    {
+      return "aBytesU32At";
+    }
+    case sym("bytes-u56-at"):
+    {
+      return "aBytesU56At";
+    }
+    case sym("bytes-u64-at"):
+    {
+      return "aBytesU64At";
+    }
+    case sym("bytes-u16be-at"):
+    {
+      return "aBytesU16BeAt";
+    }
+    case sym("bytes-u32be-at"):
+    {
+      return "aBytesU32BeAt";
+    }
+    case sym("strbuf-push-byte!"):
+    {
+      return "aStrbufPushByte";
+    }
+    case sym("strbuf-push-str!"):
+    {
+      return "aStrbufPushStr";
+    }
+    case sym("strbuf-push-u16!"):
+    {
+      return "aStrbufPushU16";
+    }
+    case sym("strbuf-push-u32!"):
+    {
+      return "aStrbufPushU32";
+    }
+    case sym("strbuf-push-u56!"):
+    {
+      return "aStrbufPushU56";
+    }
+    case sym("strbuf-push-u64!"):
+    {
+      return "aStrbufPushU64";
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Admits the modelled byte builtins to the purity whitelist. */
+export function xalBytesBuiltinP(op: unknown): unknown {
+  return (
+    al_bool((!(xalBytesBuiltinUnary(op) === null))) ||
+    al_bool((!(xalBytesBuiltinBinary(op) === null)))
+  );
+}
+
+/** Compiler arity of a modelled byte builtin as `(min . max)`, or nil when `op` is not one. */
+export function xalBytesBuiltinArity(op: unknown): unknown {
+  if ((!(xalBytesBuiltinUnary(op) === null))) {
+    return cons(1n, 1n);
+  } else if ((!(xalBytesBuiltinBinary(op) === null))) {
+    return cons(2n, 2n);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Core text chunk placed right after the `AVal` declaration: the UTF-8 entry point for source text and the decoder
+ * used where a UTF-8 reading is required (extracted code itself always carries literal byte lists).
+ */
+export function xalEmitPreludeBytesCore(): string {
+  return bytesConcat(
+    [
+      "-- Alien strings are byte strings: source text enters as its exact UTF-8 bytes.\n",
+      "@[simp] def aUtf8 (s : String) : List UInt8 := s.toUTF8.toList\n",
+      "-- A UTF-8 reading of a byte string; none for bytes that are not UTF-8 (their text form stays unmodelled).\n",
+      "def aDecodeUtf8 (bs : List UInt8) : Option String := String.fromUTF8? (ByteArray.mk bs.toArray)\n"
+    ]
+  );
+}
+
+/** Byte access, slicing and word loads: little-endian u16/u32/u56/u64 and big-endian u16/u32 at a checked offset. */
+// local
+function xalEmitPreludeBytesLoads(): string {
+  return bytesConcat(
+    [
+      "-- rt_b_substring: negative indices count from the end, both ends clamp to [0, n]; exact on every byte string.\n",
+      "@[simp] def aSubstring : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.str s, AVal.int i, AVal.int j =>\n",
+      "    if !(aIsFix i && aIsFix j) then AVal.err \"not-fixnum\" else\n",
+      "    let n := Int.ofNat s.length\n",
+      "    let s0 := if i < 0 then i + n else i\n",
+      "    let s1 := if s0 < 0 then 0 else if s0 > n then n else s0\n",
+      "    let e0 := if j < 0 then j + n else j\n",
+      "    let e1 := if e0 < 0 then 0 else if e0 > n then n else e0\n",
+      "    if e1 <= s1 then AVal.str [] else AVal.str ((s.drop s1.toNat).take (e1 - s1).toNat)\n",
+      "  | _, _, _ => AVal.err \"type\"\n",
+      "-- rt_b_char_code_at (byte / char-code-at): a string and a fixnum index; a negative index counts from the end\n",
+      "-- once; the byte 0..255 in bounds, else a trap.\n",
+      "@[simp] def aCharCodeAt : AVal -> AVal -> AVal\n",
+      "  | AVal.str s, AVal.int i =>\n",
+      "    if !aIsFix i then AVal.err \"not-fixnum\" else\n",
+      "    let ridx := if i < 0 then i + Int.ofNat s.length else i\n",
+      "    if ridx < 0 then AVal.err \"oob\"\n",
+      "    else match s[ridx.toNat]? with\n",
+      "      | some b => AVal.int (Int.ofNat b.toNat)\n",
+      "      | none => AVal.err \"oob\"\n",
+      "  | AVal.str _, _ => AVal.err \"not-fixnum\"\n",
+      "  | _, _ => AVal.err \"not-str\"\n",
+      "-- Unsigned little-endian value of a byte list.\n",
+      "@[simp] def aLeNat : List UInt8 -> Nat\n",
+      "  | [] => 0\n",
+      "  | b :: bs => b.toNat + 256 * aLeNat bs\n",
+      "-- rt_b_bytes_uN_at: a string, then a fixnum offset with 0 <= off and off + w <= length, else a trap.\n",
+      "@[simp] def aBytesLoad (w : Nat) (be : Bool) : AVal -> AVal -> AVal\n",
+      "  | AVal.str bs, AVal.int o =>\n",
+      "    if !aIsFix o then AVal.err \"not-fixnum\"\n",
+      "    else if o < 0 ∨ bs.length < o.toNat + w then AVal.err \"oob\"\n",
+      "    else\n",
+      "      let ws := (bs.drop o.toNat).take w\n",
+      "      AVal.int (Int.ofNat (aLeNat (if be then ws.reverse else ws)))\n",
+      "  | AVal.str _, _ => AVal.err \"not-fixnum\"\n",
+      "  | _, _ => AVal.err \"not-str\"\n",
+      "@[simp] def aBytesU16At (s o : AVal) : AVal := aBytesLoad 2 false s o\n",
+      "@[simp] def aBytesU32At (s o : AVal) : AVal := aBytesLoad 4 false s o\n",
+      "@[simp] def aBytesU56At (s o : AVal) : AVal := aBytesLoad 7 false s o\n",
+      "-- A value >= 2^60 is a BigInt at runtime: the model's Int is the same exact integer in [0, 2^64).\n",
+      "@[simp] def aBytesU64At (s o : AVal) : AVal := aBytesLoad 8 false s o\n",
+      "@[simp] def aBytesU16BeAt (s o : AVal) : AVal := aBytesLoad 2 true s o\n",
+      "@[simp] def aBytesU32BeAt (s o : AVal) : AVal := aBytesLoad 4 true s o\n"
+    ]
+  );
+}
+
+/** Raw byte constructors and the immutable builder model with the runtime's 2^28-byte cap. */
+// local
+function xalEmitPreludeBytesBuilders(): string {
+  return bytesConcat(
+    [
+      "-- The first k little-endian bytes of n.\n",
+      "@[simp] def aLeBytes : Nat -> Nat -> List UInt8\n",
+      "  | 0, _ => []\n",
+      "  | k + 1, n => UInt8.ofNat (n % 256) :: aLeBytes k (n / 256)\n",
+      "-- The low k bytes of an exact integer in two's complement (a BigInt contributes its low 64 bits, a fixnum\n",
+      "-- its sign-extended word), i.e. x mod 2^(8k).\n",
+      "@[simp] def aLowBytes (k : Nat) (x : Int) : List UInt8 := aLeBytes k (Int.toNat (x % ((2 : Int) ^ (8 * k))))\n",
+      "@[simp] def aBytesOfInt (k : Nat) : AVal -> AVal\n",
+      "  | AVal.int x => AVal.str (aLowBytes k x)\n",
+      "  | _ => AVal.err \"not-num\"\n",
+      "@[simp] def aBytesByte (x : AVal) : AVal := aBytesOfInt 1 x\n",
+      "@[simp] def aBytesU32 (x : AVal) : AVal := aBytesOfInt 4 x\n",
+      "@[simp] def aBytesU64 (x : AVal) : AVal := aBytesOfInt 8 x\n",
+      "abbrev aStrbufMax : Nat := 268435456\n",
+      "@[simp] def aIsStrbuf : AVal -> Bool | AVal.strbuf _ => true | _ => false\n",
+      "-- rt_w1d_strbuf_reserve: a builder whose new length stays within the cap, else a trap.\n",
+      "@[simp] def aStrbufAppend (bs : List UInt8) : AVal -> AVal\n",
+      "  | AVal.strbuf xs => if xs.length + bs.length ≤ aStrbufMax then AVal.strbuf (xs ++ bs) else AVal.err \"oob\"\n",
+      "  | _ => AVal.err \"not-strbuf\"\n",
+      "-- rt_b_strbuf_new: a fixnum capacity in [0, 2^28]; the capacity is not observable.\n",
+      "@[simp] def aStrbufNew : AVal -> AVal\n",
+      "  | AVal.int n => if 0 ≤ n ∧ n ≤ 268435456 then AVal.strbuf [] else AVal.err \"oob\"\n",
+      "  | _ => AVal.err \"oob\"\n",
+      "@[simp] def aStrbufLen : AVal -> AVal | AVal.strbuf xs => AVal.int xs.length | _ => AVal.err \"not-strbuf\"\n",
+      "@[simp] def aStrbufToStr : AVal -> AVal | AVal.strbuf xs => AVal.str xs | _ => AVal.err \"not-strbuf\"\n",
+      "-- push-byte! wraps a fixnum mod 256 like bytes-byte; the value is checked before the builder.\n",
+      "@[simp] def aStrbufPushByte (sb : AVal) : AVal -> AVal\n",
+      "  | AVal.int b => if aIsFix b then aStrbufAppend [UInt8.ofNat (Int.toNat (b % 256))] sb else AVal.err \"not-num\"\n",
+      "  | _ => AVal.err \"not-num\"\n",
+      "-- push-uN! appends the low N/8 bytes of any exact integer; a non-integer traps before the builder is read.\n",
+      "@[simp] def aStrbufPushWord (k : Nat) (sb : AVal) : AVal -> AVal\n",
+      "  | AVal.int x => aStrbufAppend (aLowBytes k x) sb\n",
+      "  | _ => AVal.err \"not-num\"\n",
+      "@[simp] def aStrbufPushU16 (sb x : AVal) : AVal := aStrbufPushWord 2 sb x\n",
+      "@[simp] def aStrbufPushU32 (sb x : AVal) : AVal := aStrbufPushWord 4 sb x\n",
+      "@[simp] def aStrbufPushU56 (sb x : AVal) : AVal := aStrbufPushWord 7 sb x\n",
+      "@[simp] def aStrbufPushU64 (sb x : AVal) : AVal := aStrbufPushWord 8 sb x\n",
+      "@[simp] def aStrbufPushStr (sb : AVal) : AVal -> AVal\n",
+      "  | AVal.str bs => aStrbufAppend bs sb\n",
+      "  | _ => AVal.err \"not-str\"\n"
+    ]
+  );
+}
+
+/** Bytes prelude chunk emitted after the text chunk: word loads, constructors and builders. */
+export function xalEmitPreludeBytes(): string {
+  return (xalEmitPreludeBytesLoads() + xalEmitPreludeBytesBuilders());
+}
+
+/** AlienPrelude re-export names declared by the two bytes chunks, appended to `xal-emit-prelude-exports`. */
+export function xalEmitPreludeBytesExports(): string {
+  return ("aUtf8 aDecodeUtf8 aLeNat aBytesLoad aBytesU16At aBytesU32At aBytesU56At aBytesU64At aBytesU16BeAt " + "aBytesU32BeAt aLeBytes aLowBytes aBytesOfInt aBytesByte aBytesU32 aBytesU64 aStrbufMax aIsStrbuf aStrbufAppend " + "aStrbufNew aStrbufLen aStrbufToStr aStrbufPushByte aStrbufPushWord aStrbufPushU16 aStrbufPushU32 " + "aStrbufPushU56 aStrbufPushU64 aStrbufPushStr");
+}
+

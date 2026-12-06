@@ -1875,6 +1875,8 @@ func xalIntBinOnlyOpP(op any) any {
 		return true
 	case alSym("fxshr"):
 		return true
+	case alSym("fxmulhi"):
+		return true
 	default:
 		return nil
 	}
@@ -1913,6 +1915,8 @@ func xalIntArithOpP(op any) any {
 	case alSym("fxshl"):
 		return true
 	case alSym("fxshr"):
+		return true
+	case alSym("fxmulhi"):
 		return true
 	default:
 		return nil
@@ -2380,6 +2384,7 @@ func xalAvalCtorPats() any {
 		".u8vec _",
 		".map _",
 		".err _",
+		".strbuf _",
 	}
 }
 
@@ -2450,7 +2455,7 @@ func xalEmitPreludeAval() string {
 			"  | nil : AVal\n",
 			"  | int : Int -> AVal\n",
 			"  | float : UInt64 -> AVal\n",
-			"  | str : String -> AVal\n",
+			"  | str : List UInt8 -> AVal\n",
 			"  | sym : String -> AVal\n",
 			"  | pair : AVal -> AVal -> AVal\n",
 			"  | vec : List AVal -> AVal\n",
@@ -2462,6 +2467,7 @@ func xalEmitPreludeAval() string {
 			"  | u8vec : List Int -> AVal\n",
 			"  | map : List (AVal × AVal) -> AVal\n",
 			"  | err : String -> AVal\n",
+			"  | strbuf : List UInt8 -> AVal\n",
 			"  deriving Repr, BEq\n\n",
 		},
 	)
@@ -2506,6 +2512,7 @@ func xalEmitPreludeDecidableEquality() string {
 			"    | isTrue h => isTrue (by subst h; rfl)\n",
 			"    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n",
 			"  | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+			"  | .strbuf a, .strbuf b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
 			xalEmitDecavalOffdiag(),
 			"def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)\n",
 			"  | [], [] => isTrue rfl\n",
@@ -2576,6 +2583,8 @@ func xalEmitPreludeNumbers() string {
 			"@[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)\n",
 			"@[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)\n",
 			"@[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)\n",
+			"-- rt_b_fxmulhi: floor(a * b / 2^60) of the exact product, wrapped like fx* (only -2^60 * -2^60 wraps).\n",
+			"@[simp] def aFxMulHiInt (a b : Int) : Int := aFxWrap (Int.fdiv (aFxWrap a * aFxWrap b) aFxHalf)\n",
 			"@[simp] def aFxDivInt (a b : Int) : Int :=\n",
 			"  let b' := aFxWrap b\n",
 			"  if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')\n",
@@ -2597,6 +2606,7 @@ func xalEmitPreludeNumbers() string {
 			"@[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
 			"@[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
 			"@[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+			"@[simp] def aFxMulHi : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulHiInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
 			"@[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err \"not-fixnum\"\n",
 			"@[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err \"not-fixnum\"\n",
 			"@[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
@@ -2691,8 +2701,11 @@ func xalEmitPreludeValueEquality() string {
 			"  | [] => false\n",
 			"  | x :: xs => aF32IsNaN x || aF32ListHasNaN xs\n",
 			"mutual\n",
+			"-- A builder is also opaque here: runtime `equal` on a strbuf is unspecified, so every comparison with one\n",
+			"-- (equal, case, assoc, member, map keys) stays model-dependent.\n",
 			"@[simp] def aHasNaN : AVal -> Bool\n",
 			"  | .float b => aF64IsNaN b\n",
+			"  | .strbuf _ => true\n",
 			"  | .f64vec xs => aF64ListHasNaN xs\n",
 			"  | .f32vec xs => aF32ListHasNaN xs\n",
 			"  | .pair a b => aHasNaN a || aHasNaN b\n",
@@ -2817,7 +2830,8 @@ func xalEmitPreludeMaps() string {
 		[]any{
 			"-- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.\n",
 			"@[simp] def aKeyEq : AVal -> AVal -> Bool\n",
-			"  | .sym x, .sym y | .str x, .str y => decide (x = y)\n",
+			"  | .sym x, .sym y => decide (x = y)\n",
+			"  | .str x, .str y => decide (x = y)\n",
 			"  | .int x, .int y => decide (x = y)\n",
 			"  | .nil, .nil => true\n",
 			"  | x, y => aValEq x y\n",
@@ -2828,7 +2842,7 @@ func xalEmitPreludeMaps() string {
 			"@[simp] theorem aMapAnyDataTagCmp_sym (s : String) (kvs : List (AVal × AVal)) :\n",
 			"    aMapAnyDataTagCmp (AVal.sym s) kvs = false := by\n",
 			"  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n",
-			"@[simp] theorem aMapAnyDataTagCmp_str (s : String) (kvs : List (AVal × AVal)) :\n",
+			"@[simp] theorem aMapAnyDataTagCmp_str (s : List UInt8) (kvs : List (AVal × AVal)) :\n",
 			"    aMapAnyDataTagCmp (AVal.str s) kvs = false := by\n",
 			"  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n",
 			"@[simp] theorem aMapAnyDataTagCmp_nil (kvs : List (AVal × AVal)) :\n",
@@ -3331,7 +3345,7 @@ func xalEmitPreludeListOperations() string {
 			"@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil\n",
 			"@[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n\n",
 			"-- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)\n",
-			"@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1) | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)\n",
+			"@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1) | AVal.str s => AVal.int (Int.ofNat s.length) | xs => AVal.int (aLenAcc xs 0)\n",
 			"@[simp] def aNthNat : Nat -> AVal -> AVal\n",
 			"  | 0, AVal.pair h _ => h\n",
 			"  | n + 1, AVal.pair _ t => aNthNat n t\n",
@@ -3365,37 +3379,21 @@ func xalEmitPreludeListOperations() string {
 func xalEmitPreludeStrings() string {
 	return bytesConcat(
 		[]any{
-			"@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err \"not-str\"\n",
+			"@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.length) | _ => AVal.err \"not-str\"\n",
 			"@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n",
 			"-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n",
 			"@[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)\n",
-			"@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str s | AVal.nil => AVal.str \"nil\" | _ => AVal.err \"not-sym\"\n",
-			"@[simp] def aStrToSym : AVal -> AVal | AVal.str s => AVal.sym (aFoldSym s) | _ => AVal.err \"not-str\"\n",
+			"-- A symbol name is text: interning a byte string that is not UTF-8 is model-dependent.\n",
+			"@[simp] def aBytesToSym (bs : List UInt8) : AVal :=\n",
+			"  match aDecodeUtf8 bs with\n",
+			"  | some s => AVal.sym (aFoldSym s)\n",
+			"  | none => aUnmodelled \"non-utf8-sym\" (AVal.str bs)\n",
+			"@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str (aUtf8 s) | AVal.nil => AVal.str (aUtf8 \"nil\") | _ => AVal.err \"not-sym\"\n",
+			"@[simp] def aStrToSym : AVal -> AVal | AVal.str s => aBytesToSym s | _ => AVal.err \"not-str\"\n",
 			"@[simp] def aNumToStr : AVal -> AVal\n",
-			"  | AVal.int n => AVal.str (toString n)\n",
+			"  | AVal.int n => AVal.str (aUtf8 (toString n))\n",
 			"  | AVal.float b => aUnmodelled \"number-to-string-float\" (AVal.float b)\n",
 			"  | _ => AVal.err \"not-num\"\n",
-			"@[simp] def aSubstring : AVal -> AVal -> AVal -> AVal\n",
-			"  | AVal.str s, AVal.int i, AVal.int j =>\n",
-			"    let bs := s.toUTF8\n",
-			"    let n := Int.ofNat bs.size\n",
-			"    let s0 := if i < 0 then i + n else i\n",
-			"    let s1 := if s0 < 0 then 0 else if s0 > n then n else s0\n",
-			"    let e0 := if j < 0 then j + n else j\n",
-			"    let e1 := if e0 < 0 then 0 else if e0 > n then n else e0\n",
-			"    if e1 <= s1 then AVal.str \"\"\n",
-			"    else match String.fromUTF8? (bs.extract s1.toNat e1.toNat) with\n",
-			"      | some r => AVal.str r\n",
-			"      | none => aUnmodelled \"non-utf8-sub\" (AVal.pair (AVal.str s) (AVal.pair (AVal.int i) (AVal.int j)))\n",
-			"  | _, _, _ => AVal.nil\n",
-			"@[simp] def aCharCodeAt : AVal -> AVal -> AVal\n",
-			"  | AVal.str s, AVal.int i =>\n",
-			"    let bs := s.toUTF8\n",
-			"    let ridx := if i < 0 then i + Int.ofNat bs.size else i\n",
-			"    if ridx < 0 then AVal.nil\n",
-			"    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)\n",
-			"    else AVal.nil\n",
-			"  | _, _ => AVal.nil\n",
 		},
 	)
 }
@@ -3406,7 +3404,7 @@ func xalEmitPreludeIndexedContainers() string {
 	return bytesConcat(
 		[]any{
 			"@[simp] def aLen : AVal -> AVal\n",
-			"  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)\n",
+			"  | AVal.str s => AVal.int (Int.ofNat s.length)\n",
 			"  | AVal.vec xs => AVal.int xs.length\n",
 			"  | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1)\n",
 			"  | AVal.i64vec xs => AVal.int xs.length\n",
@@ -3488,6 +3486,8 @@ func xalEmitPreludePrinting() string {
 			"@[simp] def aHasUnprintable : AVal -> Bool\n",
 			"  | .float _ => true\n",
 			"  | .err _ => true\n",
+			"  | .strbuf _ => true\n",
+			"  | .str s => (aDecodeUtf8 s).isNone\n",
 			"  | .pair a b => aHasUnprintable a || aHasUnprintable b\n",
 			"  | .vec xs => aHasUnprintableList xs\n",
 			"  | .rawStruct k _ xs => k == 1 || aHasUnprintableList xs\n",
@@ -3501,7 +3501,7 @@ func xalEmitPreludePrinting() string {
 			"  | .nil => \"nil\"\n",
 			"  | .int n => toString n\n",
 			"  | .float _ => \"#<float>\"\n",
-			"  | .str s => \"\\\"\" ++ String.ofList (aEscList s.toList) ++ \"\\\"\"\n",
+			"  | .str s => match aDecodeUtf8 s with | some t => \"\\\"\" ++ String.ofList (aEscList t.toList) ++ \"\\\"\" | none => \"#<bytes>\"\n",
 			"  | .sym s => aSymRepr s\n",
 			"  | .pair (.sym \"quote\") (.pair x .nil) => \"'\" ++ aPrint x\n",
 			"  | .pair h t => \"(\" ++ aPrint h ++ aPrintTail t ++ \")\"\n",
@@ -3514,6 +3514,7 @@ func xalEmitPreludePrinting() string {
 			"  | .u8vec xs => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n",
 			"  | .map kvs => \"#<map:\" ++ toString kvs.length ++ \">\"\n",
 			"  | .err _ => \"#<err>\"\n",
+			"  | .strbuf _ => \"#<strbuf>\"\n",
 			"@[simp] def aPrintTail : AVal -> String\n",
 			"  | .nil => \"\"\n",
 			"  | .pair h t => \" \" ++ aPrint h ++ aPrintTail t\n",
@@ -3527,29 +3528,29 @@ func xalEmitPreludePrinting() string {
 			"end\n",
 			"@[simp] def aStr : AVal -> AVal\n",
 			"  | AVal.str s => AVal.str s\n",
-			"  | AVal.sym s => AVal.str s\n",
-			"  | AVal.int n => AVal.str (toString n)\n",
-			"  | AVal.nil => AVal.str \"nil\"\n",
-			"  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aPrint v)\n",
+			"  | AVal.sym s => AVal.str (aUtf8 s)\n",
+			"  | AVal.int n => AVal.str (aUtf8 (toString n))\n",
+			"  | AVal.nil => AVal.str (aUtf8 \"nil\")\n",
+			"  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aUtf8 (aPrint v))\n",
 			"@[simp] def aSym : AVal -> AVal\n",
 			"  | AVal.sym s => AVal.sym s\n",
-			"  | AVal.str s => AVal.sym (aFoldSym s)\n",
+			"  | AVal.str s => aBytesToSym s\n",
 			"  | _ => AVal.err \"type\"\n",
 			"-- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),\n",
 			"-- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.\n",
-			"@[simp] def aSkipWs : List Char -> List Char\n",
-			"  | c :: t => if c = ' ' || c = '\\n' || c = '\\r' || c = '\\t' then aSkipWs t else c :: t\n",
+			"@[simp] def aSkipWs : List UInt8 -> List UInt8\n",
+			"  | c :: t => if c = 32 || c = 10 || c = 13 || c = 9 then aSkipWs t else c :: t\n",
 			"  | [] => []\n",
-			"@[simp] def aDigitsAcc : List Char -> Int -> Int\n",
+			"@[simp] def aDigitsAcc : List UInt8 -> Int -> Int\n",
 			"  | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc\n",
 			"  | [], acc => acc\n",
-			"@[simp] def aParseIntChars : List Char -> Int\n",
-			"  | '-' :: t => - aDigitsAcc t 0\n",
-			"  | '+' :: t => aDigitsAcc t 0\n",
+			"@[simp] def aParseIntChars : List UInt8 -> Int\n",
+			"  | 45 :: t => - aDigitsAcc t 0\n",
+			"  | 43 :: t => aDigitsAcc t 0\n",
 			"  | t => aDigitsAcc t 0\n",
 			"@[simp] def aInt : AVal -> AVal\n",
 			"  | AVal.int n => AVal.int n\n",
-			"  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))\n",
+			"  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s))\n",
 			"  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n",
 			"  | _ => AVal.err \"not-num\"\n",
 			"\n",
@@ -3562,7 +3563,7 @@ func xalEmitPreludePrinting() string {
 // local
 func xalEmitPreludeParts() []struct{ Head string; Tail string } {
 	return []any{
-		alCons("Core", xalEmitPreludeAval()),
+		alCons("Core", alCat(xalEmitPreludeAval(), xalEmitPreludeBytesCore())),
 		alCons("Dec", xalEmitPreludeDecidableEquality()),
 		alCons("Core", xalEmitPreludeInterpretation()),
 		alCons("Numbers", xalEmitPreludeNumbers()),
@@ -3575,7 +3576,7 @@ func xalEmitPreludeParts() []struct{ Head string; Tail string } {
 		alCons("Vectors", alCat(xalEmitPreludeVectors(), xalEmitPreludeSmallVectors())),
 		alCons("Equality", xalEmitPreludeListOperations()),
 		alCons("Text", xalEmitPreludeStrings()),
-		alCons("", xalEmitPreludeIndexedContainers()),
+		alCons("", alCat(xalEmitPreludeBytes(), xalEmitPreludeIndexedContainers())),
 		alCons("Text", xalEmitPreludePrinting()),
 	}
 }
@@ -3611,8 +3612,8 @@ func xalEmitPreludeExports() any {
 		[]any{
 			"AVal AValModel decAVal decAValList decAValPairs aUnmodelled aUtdInt aTrue aBool aTruth aIsErr aTruth_aBool ",
 			"aAdd aSub aMul aDiv aMod aFxModVal aFxHalf aIsFix aFxWrap aFxAddInt ",
-			"aFxSubInt aFxMulInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd ",
-			"aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit ",
+			"aFxSubInt aFxMulInt aFxMulHiInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd ",
+			"aFxSub aFxMul aFxMulHi aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit ",
 			"aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe ",
 			"aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq ",
 			"aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons ",
@@ -3632,7 +3633,8 @@ func xalEmitPreludeExports() any {
 			"aMemberList aMember aStrLen aStrAppend aFoldSym aSymToStr aStrToSym aNumToStr aSubstring aCharCodeAt ",
 			"aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign ",
 			"aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
-			"aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt",
+			"aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
+			xalEmitPreludeBytesExports(),
 		},
 	)
 }
@@ -3652,7 +3654,7 @@ func xalEmitPreludeImport(modName any) any {
 			xalEmitPreludeExports(),
 			")\n",
 			"namespace AVal\n",
-			"export AlienPrelude.AVal (nil int float str sym pair vec rawStruct i64vec f64vec f32vec i32vec u8vec map err)\n",
+			"export AlienPrelude.AVal (nil int float str sym pair vec rawStruct i64vec f64vec f32vec i32vec u8vec map err strbuf)\n",
 			"end AVal\n\n",
 			"set_option linter.unusedSectionVars false\n",
 			"variable [AValModel]\n\n",
@@ -3714,7 +3716,7 @@ func xalEmitDatum(d any) any {
 	} else if numberp(d) {
 		return alCat("(AVal.int ", xalLeanInt(d), ")")
 	} else if stringp(d) {
-		return alCat("(AVal.str ", xalLeanStr(d), ")")
+		return alCat("(AVal.str ", xalLeanBytes(d), ")")
 	} else if symbolp(d) {
 		return alCat("(AVal.sym ", xalLeanStr(alStr(d)), ")")
 	} else if vecp(d) {
