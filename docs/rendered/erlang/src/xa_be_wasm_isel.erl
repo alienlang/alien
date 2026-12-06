@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 169 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_loc/2, xa_be_wasm_lvt/2, xa_be_wasm_conv/3, xa_be_wasm_load_cell/2, xa_be_wasm_fbits/1, xa_be_wasm_new_lbl/2, xa_be_wasm_emit_data/2, xa_be_wasm_static_f64_box/3, xa_be_wasm_str_const/3, xa_be_wasm_sym_const/3, xa_be_wasm_int_val/3, xa_be_wasm_tvec_const/4, xa_be_wasm_data_const/5, xa_be_wasm_bytes_to_str/2, xa_be_wasm_op/6, xa_be_wasm_ops/5, xa_be_wasm_set/4, xa_be_wasm_wrap/2, xa_be_wasm_zmask/1, xa_be_wasm_mem_width/1, xa_be_wasm_chk_addr/4, xa_be_wasm_chk_addr_b/4, xa_be_wasm_bias_p/1, xa_be_wasm_moff/1, xa_be_wasm_chk_limit/3, xa_be_wasm_oob_br/1, xa_be_wasm_chk_span/2, xa_be_wasm_chk_range/4, xa_be_wasm_addr/6, xa_be_wasm_addr_b/6, xa_be_wasm_addrx_b/8, xa_be_wasm_addrx/8, xa_be_wasm_load_ty/2, xa_be_wasm_load_ty_o/3, xa_be_wasm_store_ty/2, xa_be_wasm_store_ty_o/3, xa_be_wasm_mem_vt/1, xa_be_wasm_imm_type/1, xa_be_wasm_fn_info/2, xa_be_wasm_thunk_slot/2, xa_be_wasm_code_lbl_name/2, xa_be_wasm_spill/3, xa_be_wasm_reload/3, xa_be_wasm_across/3, xa_be_wasm_stage/5, xa_be_wasm_argv32/2, xa_be_wasm_clear_stage/3, xa_be_wasm_recv/5, xa_be_wasm_recv_extra/5, xa_be_wasm_info_pvts/1, xa_be_wasm_tys_to_vts/2, xa_be_wasm_info_rvt/1, xa_be_wasm_info_nres/1, xa_be_wasm_variadic_p/2, xa_be_wasm_emit_call_core/5, xa_be_wasm_emit_call/6, xa_be_wasm_clo_callee/6, xa_be_wasm_clo_argv/3, xa_be_wasm_emit_call_clo/6, xa_be_wasm_emit_alloc/6, xa_be_wasm_emit_alloc_fill/6, xa_be_wasm_emit_clo_new/6, xa_be_wasm_clo_fill/5, xa_be_wasm_op2/5, xa_be_wasm_alu/6, xa_be_wasm_cmp_vt/2, xa_be_wasm_cmp/6, xa_be_wasm_shift/5, xa_be_wasm_ovf/5, xa_be_wasm_divrem/5, xa_be_wasm_sdiv_m1_fix/2, xa_be_wasm_fbin/6, xa_be_wasm_fcmp/4, xa_be_wasm_opty/2, xa_be_wasm_move/4, xa_be_wasm_emit_load/4, xa_be_wasm_emit_store/4, xa_be_wasm_emit_loadx/4, xa_be_wasm_emit_storex/4, xa_be_wasm_emit_store_wb/4, xa_be_wasm_tc_addr/5, xa_be_wasm_emit_tc_load/4, xa_be_wasm_emit_tc_store/4, xa_be_wasm_emit_mem_bulk/5, xa_be_wasm_emit_atomic/5, xa_be_wasm_sys_routine_p/1, xa_be_wasm_sys_const/1, xa_be_wasm_unsup_sys_msg/2, xa_be_wasm_emit_sys/6, xa_be_wasm_take_pad/3, xa_be_wasm_scrub/3, xa_be_wasm_slot_ids/3, xa_be_wasm_scrub_loop/5, xa_be_wasm_emit_arena_exit/6, xa_be_wasm_scrub_keep_stage/3, xa_be_wasm_keep_range/3, xa_be_wasm_unstage/4, xa_be_wasm_emit_unary/5, xa_be_wasm_emit_rotr32/4, xa_be_wasm_emit_select/4, xa_be_wasm_emit_fma_ex/5, xa_be_wasm_emit_fma/4, xa_be_wasm_emit_sym_addr/4, xa_be_wasm_emit_nullary_call/6, xa_be_wasm_lower_inst/6, xa_be_wasm_ffi_vt/1, xa_be_wasm_emit_call_ext/6, xa_be_wasm_ext_args/5, xa_be_wasm_host_enter/3, xa_be_wasm_epi/2, xa_be_wasm_pro/3, xa_be_wasm_edge/6, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/3, xa_be_wasm_retguard/1, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/6, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_has_back_p/3, xa_be_wasm_any_le/2, xa_be_wasm_bparams/4, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_iota/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_compile_fns/6]).
+-export([xa_be_wasm_loc/2, xa_be_wasm_lvt/2, xa_be_wasm_conv/3, xa_be_wasm_load_cell/2, xa_be_wasm_fbits/1, xa_be_wasm_new_lbl/2, xa_be_wasm_emit_data/2, xa_be_wasm_static_f64_box/3, xa_be_wasm_str_const/3, xa_be_wasm_sym_const/3, xa_be_wasm_int_val/3, xa_be_wasm_tvec_const/4, xa_be_wasm_data_const/5, xa_be_wasm_bytes_to_str/2, xa_be_wasm_op/6, xa_be_wasm_ops/5, xa_be_wasm_set/4, xa_be_wasm_wrap/2, xa_be_wasm_zmask/1, xa_be_wasm_mem_width/1, xa_be_wasm_chk_addr/4, xa_be_wasm_chk_addr_b/4, xa_be_wasm_bias_p/1, xa_be_wasm_moff/1, xa_be_wasm_chk_limit/3, xa_be_wasm_oob_br/1, xa_be_wasm_chk_span/2, xa_be_wasm_chk_range/4, xa_be_wasm_addr/6, xa_be_wasm_addr_b/6, xa_be_wasm_addrx_b/8, xa_be_wasm_addrx/8, xa_be_wasm_load_ty/2, xa_be_wasm_load_ty_o/3, xa_be_wasm_store_ty/2, xa_be_wasm_store_ty_o/3, xa_be_wasm_mem_vt/1, xa_be_wasm_imm_type/1, xa_be_wasm_fn_info/2, xa_be_wasm_thunk_slot/2, xa_be_wasm_code_lbl_name/2, xa_be_wasm_spill/3, xa_be_wasm_reload/3, xa_be_wasm_across/3, xa_be_wasm_stage/5, xa_be_wasm_argv32/2, xa_be_wasm_clear_stage/3, xa_be_wasm_recv/5, xa_be_wasm_recv_extra/5, xa_be_wasm_info_pvts/1, xa_be_wasm_tys_to_vts/2, xa_be_wasm_info_rvt/1, xa_be_wasm_info_nres/1, xa_be_wasm_variadic_p/2, xa_be_wasm_emit_call_core/5, xa_be_wasm_emit_call/6, xa_be_wasm_clo_callee/6, xa_be_wasm_clo_argv/3, xa_be_wasm_emit_call_clo/6, xa_be_wasm_emit_alloc/6, xa_be_wasm_emit_alloc_fill/6, xa_be_wasm_emit_clo_new/6, xa_be_wasm_clo_fill/5, xa_be_wasm_op2/5, xa_be_wasm_alu/6, xa_be_wasm_cmp_vt/2, xa_be_wasm_cmp/6, xa_be_wasm_shift/5, xa_be_wasm_ovf/5, xa_be_wasm_divrem/5, xa_be_wasm_sdiv_m1_fix/2, xa_be_wasm_fbin/6, xa_be_wasm_fcmp/4, xa_be_wasm_opty/2, xa_be_wasm_move/4, xa_be_wasm_emit_load/4, xa_be_wasm_emit_store/4, xa_be_wasm_emit_loadx/4, xa_be_wasm_emit_storex/4, xa_be_wasm_emit_store_wb/4, xa_be_wasm_tc_addr/5, xa_be_wasm_emit_tc_load/4, xa_be_wasm_emit_tc_store/4, xa_be_wasm_emit_mem_bulk/5, xa_be_wasm_emit_atomic/5, xa_be_wasm_sys_routine_p/1, xa_be_wasm_sys_const/1, xa_be_wasm_unsup_sys_msg/2, xa_be_wasm_emit_sys/6, xa_be_wasm_take_pad/3, xa_be_wasm_scrub/3, xa_be_wasm_slot_ids/3, xa_be_wasm_scrub_loop/5, xa_be_wasm_emit_arena_exit/6, xa_be_wasm_scrub_keep_stage/3, xa_be_wasm_keep_range/3, xa_be_wasm_unstage/4, xa_be_wasm_emit_unary/5, xa_be_wasm_emit_rotr32/4, xa_be_wasm_emit_select/4, xa_be_wasm_emit_fma_ex/5, xa_be_wasm_emit_fma/4, xa_be_wasm_emit_sym_addr/4, xa_be_wasm_emit_nullary_call/6, xa_be_wasm_lower_inst/6, xa_be_wasm_ffi_vt/1, xa_be_wasm_emit_call_ext/6, xa_be_wasm_ext_args/5, xa_be_wasm_host_enter/3, xa_be_wasm_epi/2, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/3, xa_be_wasm_retguard/1, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/5, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_compile_fns/6]).
 
 %% Local index of an SSA value in the current function (error when unknown).
 xa_be_wasm_loc(Name, Fx) ->
@@ -2572,25 +2572,50 @@ xa_be_wasm_pro(Fx, Mc, Acc) ->
             xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), _Th7)
     end.
 
-%% Assign block-parameter locals from jump arguments (stack-based parallel copy) and branch to the target.
-xa_be_wasm_edge(Bref, Bi, D, Fx, Mc, Acc) ->
-    Name = xa_air_v_op_arg1(Bref),
-    Eargs = xa_air_v_op_arg2(Bref),
-    J = maps:get(Name, maps:get("bidx", Fx, nil), nil),
+%% Index of an edge target in the emitted block order.
+xa_be_wasm_edge_idx(Bref, Fx) ->
+    maps:get(xa_air_v_op_arg1(Bref), maps:get("bidx", Fx, nil), nil).
+
+%% Number of structured labels already closed upon entering b.
+xa_be_wasm_label_level(Fx, B) ->
+    maps:get(B, maps:get("label-levels", Fx, nil), nil).
+
+%% Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+xa_be_wasm_fwd_depth(Bi, J, D, Fx) ->
+    Level = xa_be_wasm_label_level(Fx, J),
+    case (Level =< xa_be_wasm_label_level(Fx, al_wrap((J - 1)))) of
+        true -> error("xa-be-wasm: missing forward branch label");
+        false -> al_wrap((al_wrap((al_wrap((Level - xa_be_wasm_label_level(Fx, Bi))) - 1)) + D))
+    end.
+
+%% Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+xa_be_wasm_edge_copy(Bref, J, Fx, Mc, Acc) ->
     Params = maps:get(J, maps:get("bparams", Fx, nil), nil),
-    R = xa_be_wasm_edge_push(Eargs, Params, Fx, Mc, Acc),
-    A1 = xa_be_wasm_edge_pop(lists:reverse(Params), Fx, al_car(R)),
-    Nb = maps:get("nb", Fx, nil),
+    R = xa_be_wasm_edge_push(xa_air_v_op_arg2(Bref), Params, Fx, Mc, Acc),
+    al_cons(xa_be_wasm_edge_pop(lists:reverse(Params), Fx, al_car(R)), al_cdr(R)).
+
+%% Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
+xa_be_wasm_edge(Bref, Bi, D, Fx, Mc, Acc) ->
+    J = xa_be_wasm_edge_idx(Bref, Fx),
+    R = xa_be_wasm_edge_copy(Bref, J, Fx, Mc, Acc),
+    A1 = al_car(R),
     al_cons(case ((J =:= al_wrap((Bi + 1))) andalso (D =:= 0)) of
     true -> A1;
     false -> case (J > Bi) of
-        true -> xa_obj_wasm_br(al_wrap((al_wrap((al_wrap((J - Bi)) - 1)) + D)), A1);
-        false -> _Th1 = A1,
-        _Th2 = xa_obj_wasm_i32_const(J, _Th1),
-        _Th3 = xa_obj_wasm_local_set(maps:get("tpc", Fx, nil), _Th2),
-        xa_obj_wasm_br(al_wrap((al_wrap((al_wrap((Nb - 1)) - Bi)) + D)), _Th3)
+        true -> xa_obj_wasm_br(xa_be_wasm_fwd_depth(Bi, J, D, Fx), A1);
+        false -> xa_be_wasm_back_edge(Bi, J, D, Fx, A1)
     end
 end, al_cdr(R)).
+
+%% Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+xa_be_wasm_back_edge(Bi, J, D, Fx, Acc) ->
+    Route = maps:get("dispatch", Fx, nil),
+    A1 = case (Route =:= nil orelse Route =:= []) of
+        true -> Acc;
+        false -> xa_obj_wasm_local_set(maps:get("tpc", Fx, nil), xa_obj_wasm_i32_const(maps:get(J, Route, nil), Acc))
+    end,
+    Depth = al_wrap((maps:get("nlabels", Fx, nil) - xa_be_wasm_label_level(Fx, Bi))),
+    xa_obj_wasm_br(al_wrap((Depth + D)), A1).
 
 %% Push edge arguments converted to the target parameters' valtypes.
 xa_be_wasm_edge_push(Eargs, Params, Fx, Mc, Acc) ->
@@ -2615,22 +2640,53 @@ xa_be_wasm_edge_pop(Rparams, Fx, Acc) ->
             )
     end.
 
-%% Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+%% A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
 xa_be_wasm_brif_p(Bref, Bi, Fx) ->
-    (al_null(xa_air_v_op_arg2(Bref)) andalso
-        (maps:get(xa_air_v_op_arg1(Bref), maps:get("bidx", Fx, nil), nil) > Bi)).
+    (al_null(xa_air_v_op_arg2(Bref)) andalso (xa_be_wasm_edge_idx(Bref, Fx) > al_wrap((Bi + 1)))).
 
-%% Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+%% Emit `br_if` to the compact label of a forward no-argument edge.
 xa_be_wasm_brif(Bref, Bi, D, Fx, Acc) ->
-    xa_obj_wasm_br_if(
-        al_wrap((al_wrap((al_wrap((maps:get(xa_air_v_op_arg1(Bref), maps:get("bidx", Fx, nil), nil) - Bi)) - 1)) + D)),
-        Acc
-    ).
+    xa_obj_wasm_br_if(xa_be_wasm_fwd_depth(Bi, xa_be_wasm_edge_idx(Bref, Fx), D, Fx), Acc).
 
-%% Is a block ref a no-argument fallthrough to the next block?
+%% An edge to the next emitted block can fall through after assigning its arguments.
 xa_be_wasm_fall_p(Bref, Bi, Fx) ->
-    (al_null(xa_air_v_op_arg2(Bref)) andalso
-        (maps:get(xa_air_v_op_arg1(Bref), maps:get("bidx", Fx, nil), nil) =:= al_wrap((Bi + 1)))).
+    (xa_be_wasm_edge_idx(Bref, Fx) =:= al_wrap((Bi + 1))).
+
+%% Emit a conditional arm, treating the immediate successor as fallthrough out of the `if`.
+xa_be_wasm_br_arm(Bref, Bi, D, Fx, Mc, Acc) ->
+    case al_truthy(xa_be_wasm_fall_p(Bref, Bi, Fx)) of
+        true -> xa_be_wasm_edge_copy(Bref, al_wrap((Bi + 1)), Fx, Mc, Acc);
+        false -> xa_be_wasm_edge(Bref, Bi, D, Fx, Mc, Acc)
+    end.
+
+%% Emit a top-level conditional terminator, keeping each parallel copy inside its own arm when necessary.
+xa_be_wasm_emit_br(Args, Bi, Fx, Mc, Acc) ->
+    R0 = xa_be_wasm_op(al_nth(0, Args), 127, nil, Fx, Mc, Acc),
+    Bt = al_nth(1, Args),
+    Bf = al_nth(2, Args),
+    Tf = xa_be_wasm_fall_p(Bt, Bi, Fx),
+    Ff = xa_be_wasm_fall_p(Bf, Bi, Fx),
+    case al_truthy(xa_be_wasm_brif_p(Bt, Bi, Fx)) of
+        true -> xa_be_wasm_edge(Bf, Bi, 0, Fx, al_cdr(R0), xa_be_wasm_brif(Bt, Bi, 0, Fx, al_car(R0)));
+        false -> case al_truthy(xa_be_wasm_brif_p(Bf, Bi, Fx)) of
+            true -> xa_be_wasm_edge(Bt, Bi, 0, Fx, al_cdr(R0), xa_be_wasm_brif(Bf, Bi, 0, Fx, al_cons(69, al_car(R0))));
+            false -> case (al_truthy(Ff) andalso al_null(xa_air_v_op_arg2(Bf))) of
+                true -> R1 = xa_be_wasm_br_arm(Bt, Bi, 1, Fx, al_cdr(R0), xa_obj_wasm_if(64, al_car(R0))),
+                al_cons(xa_obj_wasm_end(al_car(R1)), al_cdr(R1));
+                false -> case (al_truthy(Tf) andalso al_null(xa_air_v_op_arg2(Bt))) of
+                    true -> R1_1 = xa_be_wasm_br_arm(Bf, Bi, 1, Fx, al_cdr(R0), xa_obj_wasm_if(64, al_cons(69, al_car(R0)))),
+                    al_cons(xa_obj_wasm_end(al_car(R1_1)), al_cdr(R1_1));
+                    false -> R1_2 = xa_be_wasm_br_arm(Bt, Bi, 1, Fx, al_cdr(R0), xa_obj_wasm_if(64, al_car(R0))),
+                    R2 = xa_be_wasm_br_arm(Bf, Bi, 1, Fx, al_cdr(R1_2), xa_obj_wasm_else(al_car(R1_2))),
+                    A1 = xa_obj_wasm_end(al_car(R2)),
+                    al_cons(case (al_truthy(Tf) orelse al_truthy(Ff)) of
+    true -> A1;
+    false -> xa_obj_wasm_unreachable(A1)
+end, al_cdr(R2))
+                end
+            end
+        end
+    end.
 
 %% Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
 xa_be_wasm_emit_ret(Vals, Fx, Mc, Acc) ->
@@ -2811,40 +2867,16 @@ xa_be_wasm_emit_tailcall_clo(Tm, Fx, Mc, Acc) ->
 xa_be_wasm_trap_fn(Kind) ->
     xa_be_a64_trap_label(Kind).
 
-%% Lower a block terminator at extra structured-nesting depth d.
-xa_be_wasm_lower_term(Tm, Bi, D, Fx, Mc, Acc) ->
+%% Lower a block's terminator at the outer level of its structured body.
+xa_be_wasm_lower_term(Tm, Bi, Fx, Mc, Acc) ->
     Op = al_str(xa_air_term_op(Tm)),
     Args = xa_air_term_args(Tm),
     case (Op =:= "jump") of
-        true -> xa_be_wasm_edge(al_car(Args), Bi, D, Fx, Mc, Acc);
+        true -> xa_be_wasm_edge(al_car(Args), Bi, 0, Fx, Mc, Acc);
         false -> case (Op =:= "br") of
-            true -> R0 = xa_be_wasm_op(al_nth(0, Args), 127, nil, Fx, Mc, Acc),
-            Bt = al_nth(1, Args),
-            Bf = al_nth(2, Args),
-            case ((D =:= 0) andalso
-                al_truthy(xa_be_wasm_fall_p(Bt, Bi, Fx)) andalso
-                al_truthy(xa_be_wasm_brif_p(Bf, Bi, Fx))) of
-                true -> al_cons(xa_be_wasm_brif(Bf, Bi, D, Fx, al_cons(69, al_car(R0))), al_cdr(R0));
-                false -> case al_truthy(xa_be_wasm_brif_p(Bt, Bi, Fx)) of
-                    true -> xa_be_wasm_edge(Bf, Bi, D, Fx, al_cdr(R0), xa_be_wasm_brif(Bt, Bi, D, Fx, al_car(R0)));
-                    false -> case al_truthy(xa_be_wasm_brif_p(Bf, Bi, Fx)) of
-                        true -> xa_be_wasm_edge(Bt, Bi, D, Fx, al_cdr(R0), xa_be_wasm_brif(Bf, Bi, D, Fx, al_cons(69, al_car(R0))));
-                        false -> case ((D =:= 0) andalso al_truthy(xa_be_wasm_fall_p(Bf, Bi, Fx))) of
-                            true -> R1 = xa_be_wasm_edge(Bt, Bi, 1, Fx, al_cdr(R0), xa_obj_wasm_if(64, al_car(R0))),
-                            al_cons(xa_obj_wasm_end(al_car(R1)), al_cdr(R1));
-                            false -> case ((D =:= 0) andalso al_truthy(xa_be_wasm_fall_p(Bt, Bi, Fx))) of
-                                true -> R1_1 = xa_be_wasm_edge(Bf, Bi, 1, Fx, al_cdr(R0), xa_obj_wasm_if(64, al_cons(69, al_car(R0)))),
-                                al_cons(xa_obj_wasm_end(al_car(R1_1)), al_cdr(R1_1));
-                                false -> R1_2 = xa_be_wasm_edge(Bt, Bi, al_wrap((D + 1)), Fx, al_cdr(R0), xa_obj_wasm_if(64, al_car(R0))),
-                                R2 = xa_be_wasm_edge(Bf, Bi, al_wrap((D + 1)), Fx, al_cdr(R1_2), xa_obj_wasm_else(al_car(R1_2))),
-                                al_cons(xa_obj_wasm_unreachable(xa_obj_wasm_end(al_car(R2))), al_cdr(R2))
-                            end
-                        end
-                    end
-                end
-            end;
+            true -> xa_be_wasm_emit_br(Args, Bi, Fx, Mc, Acc);
             false -> case (Op =:= "switch") of
-                true -> xa_be_wasm_emit_switch(Args, Bi, D, Fx, Mc, Acc);
+                true -> xa_be_wasm_emit_switch(Args, Bi, 0, Fx, Mc, Acc);
                 false -> case (Op =:= "ret") of
                     true -> xa_be_wasm_emit_ret(Args, Fx, Mc, Acc);
                     false -> case ((Op =:= "tailcall") orelse (Op =:= "tailcall.u")) of
@@ -3333,26 +3365,6 @@ xa_be_wasm_scan_insts(Insts, I, N, Mc, S, R, Am, Fpp, Cp) ->
             )
     end.
 
-%% Does any block have a backward (or self) edge in block order?
-xa_be_wasm_has_back_p(Infos, I, N) ->
-    case (I >= N) of
-        true -> nil;
-        false -> case al_truthy(xa_be_wasm_any_le(al_nth(0, maps:get(I, Infos, nil)), I)) of
-            true -> true;
-            false -> xa_be_wasm_has_back_p(Infos, al_wrap((I + 1)), N)
-        end
-    end.
-
-%% Is any element <= i?
-xa_be_wasm_any_le(Xs, I) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> nil;
-        false -> case (al_car(Xs) =< I) of
-            true -> true;
-            false -> xa_be_wasm_any_le(al_cdr(Xs), I)
-        end
-    end.
-
 %% Map block index -> parameter names (entry block uses its own parameter names, aliased to function params).
 xa_be_wasm_bparams(Blks, I, N, M) ->
     case (I >= N) of
@@ -3364,6 +3376,85 @@ xa_be_wasm_bparams(Blks, I, N, M) ->
                 N,
                 al_put(M, I, xa_be_wasm_param_names(xa_air_blk_params(xa_air_v_blk_at(Blks, I)), nil))
             )
+    end.
+
+%% Mark forward targets that need a label and backward targets that need a dispatcher case, excluding entry.
+xa_be_wasm_label_targets(Succs, I, MinJ, Marks, Back) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> al_cons(Marks, Back);
+        false ->
+            J = al_car(Succs),
+            case (J =< I) of
+                true -> xa_be_wasm_label_targets(
+                    al_cdr(Succs),
+                    I,
+                    MinJ,
+                    case (J =:= 0) of
+                        true -> Marks;
+                        false -> al_put(Marks, J, true)
+                    end,
+                    al_put(Back, J, true)
+                );
+                false -> case (J >= MinJ) of
+                    true -> xa_be_wasm_label_targets(al_cdr(Succs), I, MinJ, al_put(Marks, J, true), Back);
+                    false -> xa_be_wasm_label_targets(al_cdr(Succs), I, MinJ, Marks, Back)
+                end
+            end
+    end.
+
+%% Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm.
+xa_be_wasm_label_marks(Blks, Infos, I, N, Layout) ->
+    case (I >= N) of
+        true -> Layout;
+        false ->
+            Tm = xa_air_blk_term(xa_air_v_blk_at(Blks, I)),
+            MinJ = case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_str(xa_air_term_op(Tm)) =:= "switch")) of
+                true -> al_wrap((I + 1));
+                false -> al_wrap((I + 2))
+            end,
+            xa_be_wasm_label_marks(
+                Blks,
+                Infos,
+                al_wrap((I + 1)),
+                N,
+                xa_be_wasm_label_targets(
+                    al_nth(0, maps:get(I, Infos, nil)),
+                    I,
+                    MinJ,
+                    al_car(Layout),
+                    al_cdr(Layout)
+                )
+            )
+    end.
+
+%% Map each block to the prefix count of used labels through its entry.
+xa_be_wasm_label_levels(Marks, I, N, Level, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Level1 = case al_null(maps:get(I, Marks, nil)) of
+                true -> Level;
+                false -> al_wrap((Level + 1))
+            end,
+            xa_be_wasm_label_levels(Marks, al_wrap((I + 1)), N, Level1, al_put(Acc, I, Level1))
+    end.
+
+%% Assign compact PCs to actual backward targets. The extra innermost block gives entry label depth 0.
+xa_be_wasm_dispatch_plan(Back, Levels, I, N, Pc, Routes, Depths) ->
+    case (I >= N) of
+        true -> al_cons(Routes, lists:reverse(Depths));
+        false -> case ((I =:= 0) orelse (not al_null(maps:get(I, Back, nil)))) of
+            true -> xa_be_wasm_dispatch_plan(
+                Back,
+                Levels,
+                al_wrap((I + 1)),
+                N,
+                al_wrap((Pc + 1)),
+                al_put(Routes, I, Pc),
+                al_cons(maps:get(I, Levels, nil), Depths)
+            );
+            false -> xa_be_wasm_dispatch_plan(Back, Levels, al_wrap((I + 1)), N, Pc, Routes, Depths)
+        end
     end.
 
 %% Build the function context map (locals, liveness, slots, frame layout) for an AIR function.
@@ -3382,6 +3473,17 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     Next = al_nth(2, Al),
     Cfg = xa_be_wasm_cfg_info(Blks, Valtbl),
     Infos = al_nth(2, Cfg),
+    Layout = xa_be_wasm_label_marks(Blks, Infos, 0, Nb, al_cons(#{}, #{})),
+    Levels = xa_be_wasm_label_levels(al_car(Layout), 0, Nb, 0, #{}),
+    Back = al_cdr(Layout),
+    EntryOnly = (al_len(Back) =:= case al_null(maps:get(0, Back, nil)) of
+    true -> 0;
+    false -> 1
+end),
+    Dispatch = case al_truthy(EntryOnly) of
+        true -> nil;
+        false -> xa_be_wasm_dispatch_plan(Back, Levels, 0, Nb, 0, #{}, nil)
+    end,
     Livein = xa_be_wasm_live_fix(Infos, #{}, Nb),
     Across = xa_be_wasm_across_all(Blks, Infos, Livein, 0, Nb, Valtbl, maps:get("nogc", Mc, nil), #{}),
     Sl = xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0),
@@ -3439,12 +3541,16 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     _Th29 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th28),
     _Th30 = xa_be_wasm_mput("bparams", xa_be_wasm_bparams(Blks, 0, Nb, #{}), _Th29),
     _Th31 = xa_be_wasm_mput("nb", Nb, _Th30),
-    _Th32 = xa_be_wasm_mput("back", xa_be_wasm_has_back_p(Infos, 0, Nb), _Th31),
-    _Th33 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(Rets), _Th32),
-    _Th34 = xa_be_wasm_mput("rets", Rets, _Th33),
-    _Th35 = xa_be_wasm_mput("dm", Dm, _Th34),
-    _Th36 = xa_be_wasm_mput("flm", Flm, _Th35),
-    xa_be_wasm_mput("rt-p", RtP, _Th36).
+    _Th32 = xa_be_wasm_mput("back", (al_len(Back) > 0), _Th31),
+    _Th33 = xa_be_wasm_mput("dispatch", al_car(Dispatch), _Th32),
+    _Th34 = xa_be_wasm_mput("dispatch-depths", al_cdr(Dispatch), _Th33),
+    _Th35 = xa_be_wasm_mput("label-levels", Levels, _Th34),
+    _Th36 = xa_be_wasm_mput("nlabels", al_len(al_car(Layout)), _Th35),
+    _Th37 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(Rets), _Th36),
+    _Th38 = xa_be_wasm_mput("rets", Rets, _Th37),
+    _Th39 = xa_be_wasm_mput("dm", Dm, _Th38),
+    _Th40 = xa_be_wasm_mput("flm", Flm, _Th39),
+    xa_be_wasm_mput("rt-p", RtP, _Th40).
 
 %% Emit one block's instructions and terminator.
 xa_be_wasm_emit_blk(B, Bi, Fx, Mc, Acc) ->
@@ -3453,7 +3559,7 @@ xa_be_wasm_emit_blk(B, Bi, Fx, Mc, Acc) ->
     Tm = xa_air_blk_term(B),
     case (Tm =:= nil orelse Tm =:= []) of
         true -> al_cons(xa_obj_wasm_unreachable(al_car(R)), al_cdr(R));
-        false -> xa_be_wasm_lower_term(Tm, Bi, 0, Fx, al_cdr(R), al_car(R))
+        false -> xa_be_wasm_lower_term(Tm, Bi, Fx, al_cdr(R), al_car(R))
     end.
 
 %% Emit a block's instructions in order.
@@ -3465,13 +3571,15 @@ xa_be_wasm_emit_insts(Insts, I, N, Bi, Fx, Mc, Acc) ->
             xa_be_wasm_emit_insts(Insts, al_wrap((I + 1)), N, Bi, Fx, al_cdr(R), al_car(R))
     end.
 
-%% Emit all blocks in order, closing one structured block label after each.
+%% Emit all blocks in order, closing a Wasm label only when the next block has one.
 xa_be_wasm_emit_blks(Blks, I, N, Fx, Mc, Acc) ->
     case (I >= N) of
         true -> al_cons(Acc, Mc);
         false ->
             R = xa_be_wasm_emit_blk(xa_air_v_blk_at(Blks, I), I, Fx, Mc, Acc),
-            A1 = case (I < al_wrap((N - 1))) of
+            Close = ((I < al_wrap((N - 1))) andalso
+                (xa_be_wasm_label_level(Fx, I) < xa_be_wasm_label_level(Fx, al_wrap((I + 1))))),
+            A1 = case al_truthy(Close) of
                 true -> xa_obj_wasm_end(al_car(R));
                 false -> al_car(R)
             end,
@@ -3483,13 +3591,6 @@ xa_be_wasm_open_blocks(K, Acc) ->
     case (K =< 0) of
         true -> Acc;
         false -> xa_be_wasm_open_blocks(al_wrap((K - 1)), xa_obj_wasm_block(64, Acc))
-    end.
-
-%% Ascending list 0..n-1.
-xa_be_wasm_iota(N, Acc) ->
-    case (N =< 0) of
-        true -> Acc;
-        false -> xa_be_wasm_iota(al_wrap((N - 1)), al_cons(al_wrap((N - 1)), Acc))
     end.
 
 %% Force a collection at the slow allocator boundary when the host enables the test mode.
@@ -3524,31 +3625,37 @@ xa_be_wasm_alloc_pro(Nm, Mc, Acc) ->
         end
     end.
 
+%% Enter the loop's first block or the block selected by a previously taken backward edge.
+xa_be_wasm_emit_dispatch(Fx, Acc) ->
+    Depths = maps:get("dispatch-depths", Fx, nil),
+    case (Depths =:= nil orelse Depths =:= []) of
+        true -> Acc;
+        false ->
+            _Th1 = Acc,
+            _Th2 = xa_obj_wasm_block(64, _Th1),
+            _Th3 = xa_obj_wasm_local_get(maps:get("tpc", Fx, nil), _Th2),
+            _Th4 = xa_obj_wasm_br_table(Depths, 0, _Th3),
+            xa_obj_wasm_end(_Th4)
+    end.
+
 %% Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
 xa_be_wasm_emit_body(Fn, Fx, Mc) ->
     Blks = xa_air_fn_blocks(Fn),
-    Nb = maps:get("nb", Fx, nil),
     A0 = xa_be_wasm_pro(Fx, Mc, xa_be_wasm_alloc_pro(xa_air_fn_name(Fn), Mc, nil)),
     Back = maps:get("back", Fx, nil),
-    case (Nb =:= 1) of
-        true -> R = xa_be_wasm_emit_blk(xa_air_v_blk_at(Blks, 0), 0, Fx, Mc, A0),
-        al_cons(xa_obj_wasm_unreachable(al_car(R)), al_cdr(R));
-        false -> case al_truthy(Back) of
-            true -> A1 = begin
-                _Th1 = A0,
-                _Th2 = xa_obj_wasm_loop(64, _Th1),
-                _Th3 = xa_be_wasm_open_blocks(Nb, _Th2),
-                _Th4 = xa_obj_wasm_local_get(maps:get("tpc", Fx, nil), _Th3),
-                _Th5 = xa_obj_wasm_br_table(xa_be_wasm_iota(Nb, nil), 0, _Th4),
-                xa_obj_wasm_end(_Th5)
-            end,
-            R_1 = xa_be_wasm_emit_blks(Blks, 0, Nb, Fx, Mc, A1),
-            al_cons(xa_obj_wasm_unreachable(xa_obj_wasm_end(al_car(R_1))), al_cdr(R_1));
-            false -> A1_1 = xa_be_wasm_open_blocks(al_wrap((Nb - 1)), A0),
-            R_2 = xa_be_wasm_emit_blks(Blks, 0, Nb, Fx, Mc, A1_1),
-            al_cons(xa_obj_wasm_unreachable(al_car(R_2)), al_cdr(R_2))
+    A1 = xa_be_wasm_open_blocks(
+        maps:get("nlabels", Fx, nil),
+        case al_truthy(Back) of
+            true -> xa_obj_wasm_loop(64, A0);
+            false -> A0
         end
-    end.
+    ),
+    R = xa_be_wasm_emit_blks(Blks, 0, maps:get("nb", Fx, nil), Fx, Mc, xa_be_wasm_emit_dispatch(Fx, A1)),
+    A2 = case al_truthy(Back) of
+        true -> xa_obj_wasm_end(al_car(R));
+        false -> al_car(R)
+    end,
+    al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R)).
 
 %% Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.
 xa_be_wasm_compile_fn(Fn, Dm, Flm, RtP, Mc) ->

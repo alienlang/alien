@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 188 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 189 fns, 0 structs | 15 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1423,8 +1423,8 @@ def xa_air_pool_raw_data(xs):
     else:
         return xa_air_pool_raw_data_aliases(tail(r), aliases, None)
 
-# Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
-def xa_build_user_data_opts(mod, pool_p):
+# Assemble user data, optionally pooling native constants and appending the native backtrace extension.
+def xa_build_user_data_opts(mod, pool_p, btbl_p):
     rbigs = reverse(xa_cmod_xcmbigord(mod))
     rsyms = reverse(xa_cmod_xcmsymord(mod))
     d0 = xa_asm(None, label("xa_user_globals_start"))
@@ -1450,23 +1450,27 @@ def xa_build_user_data_opts(mod, pool_p):
     )
     d9 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod), mod, d8b)
     d10 = xa_asm(d9, label("xa_exports_table"))
-    expnames = xa_export_names_for(mod)
-    __th_1 = d10
-    __th_2 = xa_emit_data_exports_body(expnames, mod, __th_1)
-    __th_3 = xa_emit_exports_btbl_term_onto(__th_2)
-    __th_4 = xa_emit_data_exports_body(xa_cmod_xcmfunord(mod), mod, __th_3)
-    __th_5 = xa_emit_data_lam_btbl_loop(xa_cmod_xcmdata(mod), mod, __th_4)
-    __th_6 = xa_emit_exports_term_onto(__th_5)
-    __th_7 = xa_emit_data_prof_table(mod, __th_6)
-    return reverse(__th_7)
+    d11 = xa_emit_data_exports_body(xa_export_names_for(mod), mod, d10)
+    d12 = (xa_emit_data_btbl(mod, d11) if al_truthy(btbl_p) else d11)
+    __th_1 = d12
+    __th_2 = xa_emit_exports_term_onto(__th_1)
+    __th_3 = xa_emit_data_prof_table(mod, __th_2)
+    return reverse(__th_3)
+
+# Append the metadata used to symbolize native return addresses, after the public export entries.
+def xa_emit_data_btbl(mod, acc):
+    __th_1 = acc
+    __th_2 = xa_emit_exports_btbl_term_onto(__th_1)
+    __th_3 = xa_emit_data_exports_body(xa_cmod_xcmfunord(mod), mod, __th_2)
+    return xa_emit_data_lam_btbl_loop(xa_cmod_xcmdata(mod), mod, __th_3)
 
 # Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
 def xa_build_user_data(mod):
-    return xa_build_user_data_opts(mod, None)
+    return xa_build_user_data_opts(mod, None, True)
 
 # Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 def xa_build_user_data_pooled(mod):
-    return xa_build_user_data_opts(mod, True)
+    return xa_build_user_data_opts(mod, True, True)
 
 # Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 def xa_peephole_for_mod(insts, mod):

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2375,28 +2375,48 @@ def xa_be_wasm_pro(fx, mc, acc):
         __th_7 = xa_obj_wasm_local_get(ta, __th_6)
         return xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_7)
 
-# Assign block-parameter locals from jump arguments (stack-based parallel copy) and branch to the target.
-def xa_be_wasm_edge(bref, bi, d, fx, mc, acc):
-    name = xa_air_v_op_arg1(bref)
-    eargs = xa_air_v_op_arg2(bref)
-    j = fx.get("bidx").get(name)
+# Index of an edge target in the emitted block order.
+def xa_be_wasm_edge_idx(bref, fx):
+    return fx.get("bidx").get(xa_air_v_op_arg1(bref))
+
+# Number of structured labels already closed upon entering b.
+def xa_be_wasm_label_level(fx, b):
+    return fx.get("label-levels").get(b)
+
+# Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+def xa_be_wasm_fwd_depth(bi, j, d, fx):
+    level = xa_be_wasm_label_level(fx, j)
+    if (level <= xa_be_wasm_label_level(fx, al_wrap((j - 1)))):
+        raise RuntimeError("xa-be-wasm: missing forward branch label")
+    else:
+        return al_wrap((al_wrap((al_wrap((level - xa_be_wasm_label_level(fx, bi))) - 1)) + d))
+
+# Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+def xa_be_wasm_edge_copy(bref, j, fx, mc, acc):
     params = fx.get("bparams").get(j)
-    r = xa_be_wasm_edge_push(eargs, params, fx, mc, acc)
-    a1 = xa_be_wasm_edge_pop(reverse(params), fx, head(r))
-    nb = fx.get("nb")
+    r = xa_be_wasm_edge_push(xa_air_v_op_arg2(bref), params, fx, mc, acc)
+    return cons(xa_be_wasm_edge_pop(reverse(params), fx, head(r)), tail(r))
+
+# Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
+def xa_be_wasm_edge(bref, bi, d, fx, mc, acc):
+    j = xa_be_wasm_edge_idx(bref, fx)
+    r = xa_be_wasm_edge_copy(bref, j, fx, mc, acc)
+    a1 = head(r)
     return cons(
-        (a1 if (al_num_eq(j, al_wrap((bi + 1))) and al_num_eq(d, 0)) else (xa_obj_wasm_br(al_wrap((al_wrap((al_wrap((j - bi)) - 1)) + d)), a1) if (j > bi) else (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                xa_obj_wasm_br(al_wrap((al_wrap((al_wrap((nb - 1)) - bi)) + d)), __th_3)
-                        )(xa_obj_wasm_local_set(fx.get("tpc"), __th_2))
-                )(xa_obj_wasm_i32_const(j, __th_1))
-        )(a1))),
+        (a1 if (al_num_eq(j, al_wrap((bi + 1))) and al_num_eq(d, 0)) else (xa_obj_wasm_br(xa_be_wasm_fwd_depth(bi, j, d, fx), a1) if (j > bi) else xa_be_wasm_back_edge(bi, j, d, fx, a1))),
         tail(r)
     )
+
+# Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+def xa_be_wasm_back_edge(bi, j, d, fx, acc):
+    route = fx.get("dispatch")
+    a1 = (
+        acc
+        if (route is None)
+        else xa_obj_wasm_local_set(fx.get("tpc"), xa_obj_wasm_i32_const(route.get(j), acc))
+    )
+    depth = al_wrap((fx.get("nlabels") - xa_be_wasm_label_level(fx, bi)))
+    return xa_obj_wasm_br(al_wrap((depth + d)), a1)
 
 # Push edge arguments converted to the target parameters' valtypes.
 def xa_be_wasm_edge_push(eargs, params, fx, mc, acc):
@@ -2415,26 +2435,50 @@ def xa_be_wasm_edge_pop(rparams, fx, acc):
     else:
         return xa_be_wasm_edge_pop(tail(rparams), fx, xa_obj_wasm_local_set(xa_be_wasm_loc(head(rparams), fx), acc))
 
-# Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+# A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
 def xa_be_wasm_brif_p(bref, bi, fx):
     return (
         al_bool((xa_air_v_op_arg2(bref) is None)) and
-        al_bool((fx.get("bidx").get(xa_air_v_op_arg1(bref)) > bi))
+        al_bool((xa_be_wasm_edge_idx(bref, fx) > al_wrap((bi + 1))))
     )
 
-# Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+# Emit `br_if` to the compact label of a forward no-argument edge.
 def xa_be_wasm_brif(bref, bi, d, fx, acc):
-    return xa_obj_wasm_br_if(
-        al_wrap((al_wrap((al_wrap((fx.get("bidx").get(xa_air_v_op_arg1(bref)) - bi)) - 1)) + d)),
-        acc
-    )
+    return xa_obj_wasm_br_if(xa_be_wasm_fwd_depth(bi, xa_be_wasm_edge_idx(bref, fx), d, fx), acc)
 
-# Is a block ref a no-argument fallthrough to the next block?
+# An edge to the next emitted block can fall through after assigning its arguments.
 def xa_be_wasm_fall_p(bref, bi, fx):
-    return (
-        al_bool((xa_air_v_op_arg2(bref) is None)) and
-        al_equal(fx.get("bidx").get(xa_air_v_op_arg1(bref)), al_wrap((bi + 1)))
-    )
+    return al_bool(al_num_eq(xa_be_wasm_edge_idx(bref, fx), al_wrap((bi + 1))))
+
+# Emit a conditional arm, treating the immediate successor as fallthrough out of the `if`.
+def xa_be_wasm_br_arm(bref, bi, d, fx, mc, acc):
+    if al_truthy(xa_be_wasm_fall_p(bref, bi, fx)):
+        return xa_be_wasm_edge_copy(bref, al_wrap((bi + 1)), fx, mc, acc)
+    else:
+        return xa_be_wasm_edge(bref, bi, d, fx, mc, acc)
+
+# Emit a top-level conditional terminator, keeping each parallel copy inside its own arm when necessary.
+def xa_be_wasm_emit_br(args, bi, fx, mc, acc):
+    r0 = xa_be_wasm_op(nth(0, args), 127, None, fx, mc, acc)
+    bt = nth(1, args)
+    bf = nth(2, args)
+    tf = xa_be_wasm_fall_p(bt, bi, fx)
+    ff = xa_be_wasm_fall_p(bf, bi, fx)
+    if al_truthy(xa_be_wasm_brif_p(bt, bi, fx)):
+        return xa_be_wasm_edge(bf, bi, 0, fx, tail(r0), xa_be_wasm_brif(bt, bi, 0, fx, head(r0)))
+    elif al_truthy(xa_be_wasm_brif_p(bf, bi, fx)):
+        return xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, cons(69, head(r0))))
+    elif (al_truthy(ff) and (xa_air_v_op_arg2(bf) is None)):
+        r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
+        return cons(xa_obj_wasm_end(head(r1)), tail(r1))
+    elif (al_truthy(tf) and (xa_air_v_op_arg2(bt) is None)):
+        r1 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, cons(69, head(r0))))
+        return cons(xa_obj_wasm_end(head(r1)), tail(r1))
+    else:
+        r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
+        r2 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r1), xa_obj_wasm_else(head(r1)))
+        a1 = xa_obj_wasm_end(head(r2))
+        return cons((a1 if (al_truthy(tf) or al_truthy(ff)) else xa_obj_wasm_unreachable(a1)), tail(r2))
 
 # Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
 def xa_be_wasm_emit_ret(vals, fx, mc, acc):
@@ -2563,36 +2607,16 @@ def xa_be_wasm_emit_tailcall_clo(tm, fx, mc, acc):
 def xa_be_wasm_trap_fn(kind):
     return xa_be_a64_trap_label(kind)
 
-# Lower a block terminator at extra structured-nesting depth d.
-def xa_be_wasm_lower_term(tm, bi, d, fx, mc, acc):
+# Lower a block's terminator at the outer level of its structured body.
+def xa_be_wasm_lower_term(tm, bi, fx, mc, acc):
     op = str(xa_air_term_op(tm))
     args = xa_air_term_args(tm)
     if al_equal(op, "jump"):
-        return xa_be_wasm_edge(head(args), bi, d, fx, mc, acc)
+        return xa_be_wasm_edge(head(args), bi, 0, fx, mc, acc)
     elif al_equal(op, "br"):
-        r0 = xa_be_wasm_op(nth(0, args), 127, None, fx, mc, acc)
-        bt = nth(1, args)
-        bf = nth(2, args)
-        if (al_num_eq(d, 0) and
-            al_truthy(xa_be_wasm_fall_p(bt, bi, fx)) and
-            al_truthy(xa_be_wasm_brif_p(bf, bi, fx))):
-            return cons(xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))), tail(r0))
-        elif al_truthy(xa_be_wasm_brif_p(bt, bi, fx)):
-            return xa_be_wasm_edge(bf, bi, d, fx, tail(r0), xa_be_wasm_brif(bt, bi, d, fx, head(r0)))
-        elif al_truthy(xa_be_wasm_brif_p(bf, bi, fx)):
-            return xa_be_wasm_edge(bt, bi, d, fx, tail(r0), xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))))
-        elif (al_num_eq(d, 0) and al_truthy(xa_be_wasm_fall_p(bf, bi, fx))):
-            r1 = xa_be_wasm_edge(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
-            return cons(xa_obj_wasm_end(head(r1)), tail(r1))
-        elif (al_num_eq(d, 0) and al_truthy(xa_be_wasm_fall_p(bt, bi, fx))):
-            r1 = xa_be_wasm_edge(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, cons(69, head(r0))))
-            return cons(xa_obj_wasm_end(head(r1)), tail(r1))
-        else:
-            r1 = xa_be_wasm_edge(bt, bi, al_wrap((d + 1)), fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
-            r2 = xa_be_wasm_edge(bf, bi, al_wrap((d + 1)), fx, tail(r1), xa_obj_wasm_else(head(r1)))
-            return cons(xa_obj_wasm_unreachable(xa_obj_wasm_end(head(r2))), tail(r2))
+        return xa_be_wasm_emit_br(args, bi, fx, mc, acc)
     elif al_equal(op, "switch"):
-        return xa_be_wasm_emit_switch(args, bi, d, fx, mc, acc)
+        return xa_be_wasm_emit_switch(args, bi, 0, fx, mc, acc)
     elif al_equal(op, "ret"):
         return xa_be_wasm_emit_ret(args, fx, mc, acc)
     elif (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")):
@@ -2979,30 +3003,55 @@ def xa_be_wasm_scan_insts(insts, i, n, mc, s, r, am, fpp, cp):
         am1 = (map_put(am, xa_air_v_dst_name(head(xa_air_inst_dsts(ins))), r) if al_truthy(alloca_p) else am)
         return xa_be_wasm_scan_insts(insts, al_wrap((i + 1)), n, mc, s1, al_wrap((r + asz)), am1, (fpp if al_truthy(fpp) else al_equal(op, "l.fp.get")), (cp if al_truthy(cp) else xa_be_wasm_call_op_p(op)))
 
-# Does any block have a backward (or self) edge in block order?
-def xa_be_wasm_has_back_p(infos, i, n):
-    if (i >= n):
-        return None
-    elif al_truthy(xa_be_wasm_any_le(nth(0, infos.get(i)), i)):
-        return True
-    else:
-        return xa_be_wasm_has_back_p(infos, al_wrap((i + 1)), n)
-
-# Is any element <= i?
-def xa_be_wasm_any_le(xs, i):
-    if (xs is None):
-        return None
-    elif (head(xs) <= i):
-        return True
-    else:
-        return xa_be_wasm_any_le(tail(xs), i)
-
 # Map block index -> parameter names (entry block uses its own parameter names, aliased to function params).
 def xa_be_wasm_bparams(blks, i, n, m):
     if (i >= n):
         return m
     else:
         return xa_be_wasm_bparams(blks, al_wrap((i + 1)), n, map_put(m, i, xa_be_wasm_param_names(xa_air_blk_params(xa_air_v_blk_at(blks, i)), None)))
+
+# Mark forward targets that need a label and backward targets that need a dispatcher case, excluding entry.
+def xa_be_wasm_label_targets(succs, i, min_j, marks, back):
+    if (succs is None):
+        return cons(marks, back)
+    else:
+        j = head(succs)
+        if (j <= i):
+            return xa_be_wasm_label_targets(tail(succs), i, min_j, (marks if al_num_eq(j, 0) else map_put(marks, j, True)), map_put(back, j, True))
+        elif (j >= min_j):
+            return xa_be_wasm_label_targets(tail(succs), i, min_j, map_put(marks, j, True), back)
+        else:
+            return xa_be_wasm_label_targets(tail(succs), i, min_j, marks, back)
+
+# Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm.
+def xa_be_wasm_label_marks(blks, infos, i, n, layout):
+    if (i >= n):
+        return layout
+    else:
+        tm = xa_air_blk_term(xa_air_v_blk_at(blks, i))
+        min_j = (
+            al_wrap((i + 1))
+            if ((not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "switch"))
+            else al_wrap((i + 2))
+        )
+        return xa_be_wasm_label_marks(blks, infos, al_wrap((i + 1)), n, xa_be_wasm_label_targets(nth(0, infos.get(i)), i, min_j, head(layout), tail(layout)))
+
+# Map each block to the prefix count of used labels through its entry.
+def xa_be_wasm_label_levels(marks, i, n, level, acc):
+    if (i >= n):
+        return acc
+    else:
+        level1 = (level if (marks.get(i) is None) else al_wrap((level + 1)))
+        return xa_be_wasm_label_levels(marks, al_wrap((i + 1)), n, level1, map_put(acc, i, level1))
+
+# Assign compact PCs to actual backward targets. The extra innermost block gives entry label depth 0.
+def xa_be_wasm_dispatch_plan(back, levels, i, n, pc, routes, depths):
+    if (i >= n):
+        return cons(routes, reverse(depths))
+    elif (al_num_eq(i, 0) or (not (back.get(i) is None))):
+        return xa_be_wasm_dispatch_plan(back, levels, al_wrap((i + 1)), n, al_wrap((pc + 1)), map_put(routes, i, pc), cons(levels.get(i), depths))
+    else:
+        return xa_be_wasm_dispatch_plan(back, levels, al_wrap((i + 1)), n, pc, routes, depths)
 
 # Build the function context map (locals, liveness, slots, frame layout) for an AIR function.
 def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
@@ -3017,6 +3066,11 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     next = nth(2, al)
     cfg = xa_be_wasm_cfg_info(blks, valtbl)
     infos = nth(2, cfg)
+    layout = xa_be_wasm_label_marks(blks, infos, 0, nb, cons({}, {}))
+    levels = xa_be_wasm_label_levels(head(layout), 0, nb, 0, {})
+    back = tail(layout)
+    entry_only = al_eq(al_len(back), (0 if (back.get(0) is None) else 1))
+    dispatch = (None if al_truthy(entry_only) else xa_be_wasm_dispatch_plan(back, levels, 0, nb, 0, {}, None))
     livein = xa_be_wasm_live_fix(infos, {}, nb)
     across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, valtbl, mc.get("nogc"), {})
     sl = xa_be_wasm_assign_slots(map_keys(across), across, {}, 0)
@@ -3067,12 +3121,16 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     __th_29 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_28)
     __th_30 = xa_be_wasm_mput("bparams", xa_be_wasm_bparams(blks, 0, nb, {}), __th_29)
     __th_31 = xa_be_wasm_mput("nb", nb, __th_30)
-    __th_32 = xa_be_wasm_mput("back", xa_be_wasm_has_back_p(infos, 0, nb), __th_31)
-    __th_33 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(rets), __th_32)
-    __th_34 = xa_be_wasm_mput("rets", rets, __th_33)
-    __th_35 = xa_be_wasm_mput("dm", dm, __th_34)
-    __th_36 = xa_be_wasm_mput("flm", flm, __th_35)
-    return xa_be_wasm_mput("rt-p", rt_p, __th_36)
+    __th_32 = xa_be_wasm_mput("back", al_bool((al_len(back) > 0)), __th_31)
+    __th_33 = xa_be_wasm_mput("dispatch", head(dispatch), __th_32)
+    __th_34 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_33)
+    __th_35 = xa_be_wasm_mput("label-levels", levels, __th_34)
+    __th_36 = xa_be_wasm_mput("nlabels", al_len(head(layout)), __th_35)
+    __th_37 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(rets), __th_36)
+    __th_38 = xa_be_wasm_mput("rets", rets, __th_37)
+    __th_39 = xa_be_wasm_mput("dm", dm, __th_38)
+    __th_40 = xa_be_wasm_mput("flm", flm, __th_39)
+    return xa_be_wasm_mput("rt-p", rt_p, __th_40)
 
 # Emit one block's instructions and terminator.
 def xa_be_wasm_emit_blk(b, bi, fx, mc, acc):
@@ -3082,7 +3140,7 @@ def xa_be_wasm_emit_blk(b, bi, fx, mc, acc):
     if (tm is None):
         return cons(xa_obj_wasm_unreachable(head(r)), tail(r))
     else:
-        return xa_be_wasm_lower_term(tm, bi, 0, fx, tail(r), head(r))
+        return xa_be_wasm_lower_term(tm, bi, fx, tail(r), head(r))
 
 # Emit a block's instructions in order.
 def xa_be_wasm_emit_insts(insts, i, n, bi, fx, mc, acc):
@@ -3092,13 +3150,17 @@ def xa_be_wasm_emit_insts(insts, i, n, bi, fx, mc, acc):
         r = xa_be_wasm_lower_inst(xa_air_v_inst_at(insts, i), bi, i, fx, mc, acc)
         return xa_be_wasm_emit_insts(insts, al_wrap((i + 1)), n, bi, fx, tail(r), head(r))
 
-# Emit all blocks in order, closing one structured block label after each.
+# Emit all blocks in order, closing a Wasm label only when the next block has one.
 def xa_be_wasm_emit_blks(blks, i, n, fx, mc, acc):
     if (i >= n):
         return cons(acc, mc)
     else:
         r = xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, i), i, fx, mc, acc)
-        a1 = (xa_obj_wasm_end(head(r)) if (i < al_wrap((n - 1))) else head(r))
+        close = (
+            al_bool((i < al_wrap((n - 1)))) and
+            al_bool((xa_be_wasm_label_level(fx, i) < xa_be_wasm_label_level(fx, al_wrap((i + 1)))))
+        )
+        a1 = (xa_obj_wasm_end(head(r)) if al_truthy(close) else head(r))
         return xa_be_wasm_emit_blks(blks, al_wrap((i + 1)), n, fx, tail(r), a1)
 
 # Open k nested void blocks.
@@ -3107,13 +3169,6 @@ def xa_be_wasm_open_blocks(k, acc):
         return acc
     else:
         return xa_be_wasm_open_blocks(al_wrap((k - 1)), xa_obj_wasm_block(64, acc))
-
-# Ascending list 0..n-1.
-def xa_be_wasm_iota(n, acc):
-    if (n <= 0):
-        return acc
-    else:
-        return xa_be_wasm_iota(al_wrap((n - 1)), cons(al_wrap((n - 1)), acc))
 
 # Force a collection at the slow allocator boundary when the host enables the test mode.
 def xa_be_wasm_alloc_pro(nm, mc, acc):
@@ -3145,38 +3200,27 @@ def xa_be_wasm_alloc_pro(nm, mc, acc):
     else:
         return acc
 
+# Enter the loop's first block or the block selected by a previously taken backward edge.
+def xa_be_wasm_emit_dispatch(fx, acc):
+    depths = fx.get("dispatch-depths")
+    if (depths is None):
+        return acc
+    else:
+        __th_1 = acc
+        __th_2 = xa_obj_wasm_block(64, __th_1)
+        __th_3 = xa_obj_wasm_local_get(fx.get("tpc"), __th_2)
+        __th_4 = xa_obj_wasm_br_table(depths, 0, __th_3)
+        return xa_obj_wasm_end(__th_4)
+
 # Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
 def xa_be_wasm_emit_body(fn, fx, mc):
     blks = xa_air_fn_blocks(fn)
-    nb = fx.get("nb")
     a0 = xa_be_wasm_pro(fx, mc, xa_be_wasm_alloc_pro(xa_air_fn_name(fn), mc, None))
     back = fx.get("back")
-    if al_num_eq(nb, 1):
-        r = xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, 0), 0, fx, mc, a0)
-        return cons(xa_obj_wasm_unreachable(head(r)), tail(r))
-    elif al_truthy(back):
-        a1 = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                xa_obj_wasm_end(__th_5)
-                                        )(xa_obj_wasm_br_table(xa_be_wasm_iota(nb, None), 0, __th_4))
-                                )(xa_obj_wasm_local_get(fx.get("tpc"), __th_3))
-                        )(xa_be_wasm_open_blocks(nb, __th_2))
-                )(xa_obj_wasm_loop(64, __th_1))
-        )(a0)
-        r = xa_be_wasm_emit_blks(blks, 0, nb, fx, mc, a1)
-        return cons(xa_obj_wasm_unreachable(xa_obj_wasm_end(head(r))), tail(r))
-    else:
-        a1 = xa_be_wasm_open_blocks(al_wrap((nb - 1)), a0)
-        r = xa_be_wasm_emit_blks(blks, 0, nb, fx, mc, a1)
-        return cons(xa_obj_wasm_unreachable(head(r)), tail(r))
+    a1 = xa_be_wasm_open_blocks(fx.get("nlabels"), (xa_obj_wasm_loop(64, a0) if al_truthy(back) else a0))
+    r = xa_be_wasm_emit_blks(blks, 0, fx.get("nb"), fx, mc, xa_be_wasm_emit_dispatch(fx, a1))
+    a2 = (xa_obj_wasm_end(head(r)) if al_truthy(back) else head(r))
+    return cons(xa_obj_wasm_unreachable(a2), tail(r))
 
 # Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.
 def xa_be_wasm_compile_fn(fn, dm, flm, rt_p, mc):
