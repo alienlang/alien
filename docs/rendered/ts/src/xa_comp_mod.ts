@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 189 fns, 0 structs | 15 effectful]
+// [Alien pure view (ts) | 191 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -406,6 +406,32 @@ export function xaCflagsWithMt(cflags: unknown, mtOpts: unknown): unknown {
       mtOpts
     ];
   }
+}
+
+/** Report whether ACR preemption is active on `mod` (`cflags` slot 10). */
+export function xaCmodAcrPreemptP(mod: unknown): unknown {
+  return al_bool((!(xaNthSafe(10n, xaCmodCflags(mod)) === null)));
+}
+
+/** Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9. */
+export function xaCmodWithAcrPreempt(mod: unknown): unknown {
+  const cf = xaCmodCflags(mod);
+  return xaCmodSetCflags(
+    mod,
+    [
+      xaNthSafe(0n, cf),
+      xaNthSafe(1n, cf),
+      xaNthSafe(2n, cf),
+      xaNthSafe(3n, cf),
+      xaNthSafe(4n, cf),
+      xaNthSafe(5n, cf),
+      xaNthSafe(6n, cf),
+      xaNthSafe(7n, cf),
+      xaNthSafe(8n, cf),
+      xaNthSafe(9n, cf),
+      true
+    ]
+  );
 }
 
 /** Compute and cache per-function return-value counts in `cflags` once when `--trace` is active. */

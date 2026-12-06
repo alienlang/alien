@@ -2026,7 +2026,11 @@ xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, ParP, PreemptP, JitMsg) ->
 %% fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
 % !caps: (!jit !io !try)
 xa_acr_front(Forms, O2P, PreemptP, JitMsg) ->
-    Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
+    Cmod00 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
+    Cmod0 = case al_truthy(PreemptP) of
+        true -> xa_cmod_with_acr_preempt(Cmod00);
+        false -> Cmod00
+    end,
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),

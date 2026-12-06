@@ -3634,20 +3634,25 @@ func xaAirLLowerDef(defItem any, st any) any {
 	}
 }
 
-// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
-// the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
+// (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
 func xaAirLDefFnAttrs(defItem any, retcnt any) any {
-	lo := ((xaListLen(defItem) > 14) && (!(nth(14, defItem) == nil)))
-	if (retcnt < 0) {
-		if alTruthy(lo) {
-			return []any{"var-results", "loop-opt"}
+	lo := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
+	a0 := func() any {
+		if alEq(lo, alSym("no-vec")) {
+			return []any{"loop-opt", "no-loop-vec"}
+		} else if alEq(lo, alSym("acr-preempt")) {
+			return []any{"loop-opt", "acr-preempt"}
+		} else if (!(lo == nil)) {
+			return []any{"loop-opt"}
 		} else {
-			return []any{"var-results"}
+			return nil
 		}
-	} else if alTruthy(lo) {
-		return []any{"loop-opt"}
+	}()
+	if (retcnt < 0) {
+		return alCons("var-results", a0)
 	} else {
-		return nil
+		return a0
 	}
 }
 

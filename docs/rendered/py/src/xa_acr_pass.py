@@ -1748,7 +1748,8 @@ def xa_acr_fr_seq(cmod0, top_fn, fn_lbl_map0, par_p, preempt_p, jit_msg):
 # fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
 # !caps: (!jit !io !try)
 def xa_acr_front(forms, o2_p, preempt_p, jit_msg):
-    cmod0 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2_p, None, None, True)
+    cmod00 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2_p, None, None, True)
+    cmod0 = (xa_cmod_with_acr_preempt(cmod00) if al_truthy(preempt_p) else cmod00)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)

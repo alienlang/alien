@@ -3630,19 +3630,26 @@ xa_air_l_lower_def(DefItem, St) ->
         end
     end.
 
-%% Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
-%% the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+%% Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
+%% (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
 xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
-    Lo = ((xa_list_len(DefItem) > 14) andalso (not al_null(al_nth(14, DefItem)))),
-    case (Retcnt < 0) of
-        true -> case al_truthy(Lo) of
-            true -> ["var-results", "loop-opt"];
-            false -> ["var-results"]
-        end;
-        false -> case al_truthy(Lo) of
-            true -> ["loop-opt"];
-            false -> nil
+    Lo = case (xa_list_len(DefItem) > 14) of
+        true -> al_nth(14, DefItem);
+        false -> nil
+    end,
+    A0 = case (Lo =:= 'no-vec') of
+        true -> ["loop-opt", "no-loop-vec"];
+        false -> case (Lo =:= 'acr-preempt') of
+            true -> ["loop-opt", "acr-preempt"];
+            false -> case (not (Lo =:= nil orelse Lo =:= [])) of
+                true -> ["loop-opt"];
+                false -> nil
+            end
         end
+    end,
+    case (Retcnt < 0) of
+        true -> al_cons("var-results", A0);
+        false -> A0
     end.
 
 %% Lower all top-level module definitions in order, appending any lifted lambda functions and finalized

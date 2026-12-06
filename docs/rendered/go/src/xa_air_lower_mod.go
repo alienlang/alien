@@ -5032,27 +5032,37 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 	}
 }
 
-// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
-// up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
+// (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
 func xaAirLLoopOptApply(sd any, cmod any) any {
 	if (!alTruthy(xaCmodO2P(cmod))) {
 		return sd
 	} else {
-		return alCons(nth(0, sd), alCons(xaAirLLoopOptDefs(nth(1, sd), nil), alTail(alTail(sd))))
+		tag := func() any {
+			if alTruthy(xaTgtWasmP(xaCmodTargetDesc(cmod))) {
+				return alSym("no-vec")
+			} else if alTruthy(xaCmodAcrPreemptP(cmod)) {
+				return alSym("acr-preempt")
+			} else {
+				return true
+			}
+		}()
+		return alCons(nth(0, sd), alCons(xaAirLLoopOptDefs(nth(1, sd), tag, nil), alTail(alTail(sd))))
 	}
 }
 
 // Tail-recursive definition loop of xa-air-l-loop-opt-apply.
-func xaAirLLoopOptDefs(defs any, acc any) any {
+func xaAirLLoopOptDefs(defs any, tag any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
 	} else {
 		d := alHead(defs)
 		return xaAirLLoopOptDefs(
 			alTail(defs),
+			tag,
 			alCons(append(
 				xaDwsPad13(d, 0, func() any { if (xaListLen(d) > 13) { return nth(13, d) }; return nil }(), nil),
-				[]any{true},
+				[]any{tag},
 			), acc),
 		)
 	}

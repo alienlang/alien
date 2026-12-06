@@ -2048,7 +2048,8 @@ func xaAcrFrSeq(cmod0 any, topFn any, fnLblMap0 any, parP any, preemptP any, jit
 // fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
 // !caps: (!jit !io !try)
 func xaAcrFront(forms any, o2P any, preemptP any, jitMsg any) any {
-	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2P, nil, nil, true)
+	cmod00 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2P, nil, nil, true)
+	cmod0 := func() any { if alTruthy(preemptP) { return xaCmodWithAcrPreempt(cmod00) }; return cmod00 }()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
