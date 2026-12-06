@@ -170,6 +170,7 @@ Pure, zero-dependency RFC-verified cryptography suite (imports only `result`):
   - All eight codecs run in linear time and build their output in page strings of 1024 pieces, so peak memory stays a small multiple of the data (decoding 16 MB of Base64 peaks at about 100 MB instead of 883 MB); `tests/exp_crypto_mem_test.aln` bounds it.
 - **Hashes, MAC & KDFs (FIPS 180-4, RFC 2104 / 4231 / 5869 / 2898 / 6070)**:
   - `sha256`, `sha256-hex`, `sha512`, `sha512-hex`: streaming zero-copy block hashing; SHA-512 uses exact split 32+32-bit unsigned 64-bit arithmetic with zero 61-bit fixnum truncation.
+  - `sha256-chunks`: hashes a list of byte strings with the portable scalar compressor, carrying a partial block without concatenating the input.
   - `hmac-sha256`, `hmac-sha256-hex`, `hmac-sha512`, `hmac-sha512-hex`: handles keys shorter and longer than block size (64 / 128 bytes).
   - `hkdf-extract`, `hkdf-expand`, `hkdf-sha256`: RFC 5869 Extract/Expand over SHA-256; `hkdf-expand` and `hkdf-sha256` take `(prk info length)` and `(salt ikm info length)`, rejecting `length < 0` or `length > 255 * 32` with `(res/Err ...)`.
   - `pbkdf2-hmac-sha256`: RFC 2898 / RFC 6070 key derivation over `(password salt iterations dklen)` with precomputed HMAC midstates, rejecting `iterations <= 0` or `dklen <= 0`.
@@ -178,6 +179,7 @@ Pure, zero-dependency RFC-verified cryptography suite (imports only `result`):
 - **Public-Key (RFC 7748 / RFC 8032)**:
   - `x25519`, `x25519-base`: Curve25519 Montgomery ladder in 5-limb radix-2^51 `GF(2^255 - 19)` arithmetic (`exp.crypto_field25519`) with exact scalar clamping, bit-255 masking of `u`, non-canonical `u` reduction, and constant-time rejection of all-zero low-order shared secrets via `(res/Err "crypto: low-order point")`.
   - `ed25519-public-key`, `ed25519-sign`, `ed25519-verify`: deterministic Ed25519 signing with masked fixed-window base-point multiplication, and strict verification enforcing canonical `S < L`, canonical `R`/`A` decoding, and small-order point rejection.
+  - `ed25519-point-status`: classifies public point encodings as `'invalid`, `'small-order`, or `'valid`. This does not check prime-order subgroup membership or verify a signature.
 - **Tests**: `tests/exp_crypto_test.aln` runs all official FIPS 180-4, RFC 4231, RFC 5869, RFC 6070, RFC 8439, RFC 7748 (including the 1,000-iteration test and low-order points), and RFC 8032 (vectors 1..5 plus malleability and torsion checks) in `./tests/run_exp_pkg_test.aln crypto` across `-O1`, `-O2`, GC64K, and AArch64 `-O2` (`qemu-aarch64`); the same section runs `tests/exp_crypto_mem_test.aln` (3 MiB through every hex and Base64 codec with peak RSS growth under 256 MiB) in the four native modes.
 
 ### `exp.bech32` ([`bech32.aln`](bech32.aln))
