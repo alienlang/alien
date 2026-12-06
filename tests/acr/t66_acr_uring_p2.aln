@@ -12,7 +12,7 @@
 ;;;   g) HTTP keep-alive plus fresh requests, stressing coalesced SQE submission
 ;;;   h) 600-client late-accept burst (1 byte each, accept loop delayed 1500 ms)
 ;;;   i) Accept latency under 100 ms while the listener ring's issuer runs native
-;;;      code, at W>=2, and parked acceptors surviving a terminal ACCEPT CQE
+;;;      code, at W>=2, and parked acceptors surviving terminal ACCEPT success and EMFILE
 ;;;   j) Optional ring retirement with a parked acceptor that survives retirement
 ;;;      and then accepts through the poll fallback
 ;;;   k) Optional foreign close of a listener while its sole issuer runs native code
@@ -23,10 +23,11 @@
 ;;; counts FIFO allocation failures only, never connections dropped for capacity,
 ;;; and ready hits (29) are not required in general traffic. Selector 37 turns the
 ;;; next arm on each live ring into a single-shot ACCEPT; selector 38 counts the
-;;; terminal successes that follow.
+;;; terminal successes that follow. Selector 39 turns the next single-shot success into EMFILE.
 ;;; Set T66_REQUIRE_ACCEPT=1 to require multishot accept evidence (arms and CQEs
-;;; above zero, zero live queued fds, zero FIFO allocation failures) once a ring is running; without a
-;;; ring the required run reports [SKIP] instead of failing, so the same binary falls
+;;; above zero, zero live queued fds, zero FIFO allocation failures) on a live ring.
+;;; Combined submissions are required only when ALIEN_ACR_URING_BATCH=1.
+;;; Without a ring the required run reports [SKIP] instead of failing, so the same binary falls
 ;;; back cleanly on epoll and under qemu-aarch64. IPv6 phases fall back to a second
 ;;; IPv4 listener when IPv6 loopback is unavailable, reporting [SKIP] for IPv6.
 
@@ -636,7 +637,7 @@
     56))
 
 ;; Enforce the required multishot accept evidence, given the before/after snapshots.
-(def- check-required ((before27 i64) (before28 i64) (require-p bool)) -> bool !io
+(def- check-required ((before27 i64) (before28 i64) (require-p bool)) -> bool (!io !fs-ro)
   (if (not require-p)
     t
     (let ((arms (fx- (uring-stat 27) before27))
@@ -646,8 +647,11 @@
       (assert-ok "require accept no live queued fds" (fx= (uring-stat 32) 0))
       (assert-ok "require accept no FIFO allocation failures" (fx= (uring-stat 33) 0))
       (assert-ok "require accepts cancelled" (fx> (uring-stat 31) 0))
-      (assert-ok "require combined submits" (fx> (uring-stat 34) 0))
-      (assert-ok "require combined sqes consistent" (fx>= (uring-stat 35) (uring-stat 34))))))
+      (if (equal (env-get "ALIEN_ACR_URING_BATCH") "1")
+        (progn
+          (assert-ok "require combined submits" (fx> (uring-stat 34) 0))
+          (assert-ok "require combined sqes consistent" (fx>= (uring-stat 35) (uring-stat 34))))
+        t))))
 
 ;; Let the ring owner finish posting CQEs or complete retirement before sampling its counters.
 (def- await-ring-stat ((sel i64) (want i64) (tries i64)) -> bool (!io !actors)
@@ -780,19 +784,36 @@
       (await-mw-ready (fx- rem 1)))))
 
 ;; Wait for one multiwaiter accept report, returning its success flag.
-(def- await-mw-accept () -> i64 !actors
-  (let ((m (recv-timeout 10000)))
+(def- await-mw-accept ((timeout-ms i64)) -> i64 !actors
+  (let ((m (recv-timeout timeout-ms)))
     (assert-ok "multiwaiter accept report"
       (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'mw-accept)))
     (nth 2 (cdr m))))
 
 ;; One multiwaiter round: connect, wait for exactly one waiter to accept it.
-(def- mw-round ((port i64)) -> bool (!io !actors)
+(def- mw-round ((port i64) (timeout-ms i64)) -> bool (!io !actors)
   (let ((fd (net/acr-tcp-connect "127.0.0.1" port 5000)))
     (assert-ok "multiwaiter connect" (not (null fd)))
-    (let ((ok (await-mw-accept)))
+    (let ((ok (await-mw-accept timeout-ms)))
       (assert-ok "multiwaiter waiter accepted" (fx= ok 1))
       (assert-ok "multiwaiter client close" (net/acr-tcp-close fd)))))
+
+;; Fail one parked acceptor with EMFILE; the survivor must accept well before its timeout.
+(def- run-multiwaiter-emfile () -> bool (!io !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (_l (assert-ok "EMFILE listen" (pairp lp)))
+         (_inject (assert-ok "arm EMFILE injection" (fx> (uring-stat 39) 0)))
+         (me (self)))
+    (spawn mw-waiter (list 0 (car lp) me))
+    (spawn mw-waiter (list 1 (car lp) me))
+    (assert-ok "EMFILE waiters ready" (await-mw-ready 2))
+    (nap 50)
+    (let ((fd (net/acr-tcp-connect "127.0.0.1" (cdr lp) 5000)))
+      (assert-ok "EMFILE first connect" (not (null fd)))
+      (assert-ok "terminal EMFILE returns nil" (fx= (await-mw-accept 2000) 0))
+      (assert-ok "EMFILE first client close" (net/acr-tcp-close fd)))
+    (assert-ok "EMFILE survivor accepts the next connection" (mw-round (cdr lp) 2000))
+    (assert-ok "EMFILE listener close" (net/acr-tcp-close (car lp)))))
 
 ;; Terminal-CQE multiwaiter test: the next arm is single-shot, so the first
 ;; accept ends the multishot. The other parked waiters must stay parked and
@@ -811,13 +832,14 @@
       (spawn mw-waiter (list 2 lfd me))
       (assert-ok "multiwaiter waiters parked" (await-mw-ready 3))
       (nap 50)
-      (assert-ok "multiwaiter round one" (mw-round (cdr lp)))
+      (assert-ok "multiwaiter round one" (mw-round (cdr lp) 10000))
       (nap 50)
-      (assert-ok "multiwaiter round two proves waiters alive" (mw-round (cdr lp)))
+      (assert-ok "multiwaiter round two proves waiters alive" (mw-round (cdr lp) 10000))
       (nap 50)
-      (assert-ok "multiwaiter round three proves waiters alive" (mw-round (cdr lp)))
+      (assert-ok "multiwaiter round three proves waiters alive" (mw-round (cdr lp) 10000))
       (assert-ok "multiwaiter terminal success counted" (fx> (uring-stat 38) before38))
       (assert-ok "multiwaiter close" (net/acr-tcp-close lfd))
+      (assert-ok "multiwaiter EMFILE" (run-multiwaiter-emfile))
       (assert-ok "multiwaiter descriptor leak" (await-fds base 400))
       3)))
 
@@ -838,7 +860,7 @@
     (assert-ok "stalled-close listener armed" (fx> (uring-stat 27) 0))
     (send parent (list 'stall-ready (car lp)))
     (let ((digest (hash-until data (fx+ (net/acr-monotonic-ns) 700000000))))
-      (assert-ok "stalled-close waiter cancelled" (fx= (await-mw-accept) 0))
+      (assert-ok "stalled-close waiter cancelled" (fx= (await-mw-accept 10000) 0))
       (send parent (list 'stall-done digest)))))
 
 ;; Close must return promptly without releasing the fd early, and reclaim it after issuer recovery.

@@ -3317,8 +3317,8 @@ def xa_obj_x64_unw_chk_tail_pushes(fn, insts):
     else:
         return True
 
-# True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
-# mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+# True for an instruction the rsp-only (nofp) prologue collector would describe (or a Win64 stack probe preceding
+# sub rsp): a push, probe (op 182), sub rsp by a multiple of 8, mov rbp, rsp, lea rbp, [rsp+d] or aligned xmm save.
 def xa_obj_x64_unw_prolog_op_p(ins):
     op = head(ins)
     return (
@@ -3326,26 +3326,29 @@ def xa_obj_x64_unw_prolog_op_p(ins):
         (
             al_bool(al_num_eq(op, 20)) or
             (
-                (
-                    al_bool(al_num_eq(op, 1)) and
-                    (al_bool(al_num_eq(nth(1, ins), 5)) and al_bool(al_num_eq(nth(2, ins), 4)))
-                ) or
+                al_bool(al_num_eq(op, 182)) or
                 (
                     (
-                        al_bool(al_num_eq(op, 12)) and
-                        (
-                            al_bool(al_num_eq(nth(1, ins), 4)) and
-                            (al_bool((nth(2, ins) > 0)) and al_bool(al_num_eq((nth(2, ins) & 7), 0)))
-                        )
+                        al_bool(al_num_eq(op, 1)) and
+                        (al_bool(al_num_eq(nth(1, ins), 5)) and al_bool(al_num_eq(nth(2, ins), 4)))
                     ) or
                     (
                         (
-                            al_bool(al_num_eq(op, 14)) and
-                            (al_bool(al_num_eq(nth(1, ins), 5)) and al_bool(al_num_eq(nth(2, ins), 4)))
+                            al_bool(al_num_eq(op, 12)) and
+                            (
+                                al_bool(al_num_eq(nth(1, ins), 4)) and
+                                (al_bool((nth(2, ins) > 0)) and al_bool(al_num_eq((nth(2, ins) & 7), 0)))
+                            )
                         ) or
                         (
-                            (al_bool(al_num_eq(op, 151)) or al_bool(al_num_eq(op, 98))) and
-                            (al_bool(al_num_eq(nth(1, ins), 4)) and al_bool((nth(3, ins) >= 6)))
+                            (
+                                al_bool(al_num_eq(op, 14)) and
+                                (al_bool(al_num_eq(nth(1, ins), 5)) and al_bool(al_num_eq(nth(2, ins), 4)))
+                            ) or
+                            (
+                                (al_bool(al_num_eq(op, 151)) or al_bool(al_num_eq(op, 98))) and
+                                (al_bool(al_num_eq(nth(1, ins), 4)) and al_bool((nth(3, ins) >= 6)))
+                            )
                         )
                     )
                 )
