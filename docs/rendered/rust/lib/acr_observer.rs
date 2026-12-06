@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 17 structs | 52 effectful]
+// [Alien pure view (rust) | 122 fns, 17 structs | 52 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -547,6 +547,31 @@ pub mod acr_observer {
                 )
             )
         }
+    }
+
+    /// Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
+    /// DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
+    // local
+    fn loopback_host_p(host0: String) -> bool {
+        let host = string_downcase(host0);
+        let n = host.len();
+        let c = (if al_truthy(&(string_eq_at(host, 0, "127.0.0.1"))) { 9 } else { (if al_truthy(&(string_eq_at(host, 0, "localhost"))) { 9 } else { (if al_truthy(&(string_eq_at(host, 0, "[::1]"))) { 5 } else { -1 }) }) });
+        (
+            (n == 0) ||
+            (
+                (c >= 0) &&
+                (
+                    (n == c) ||
+                    (
+                        (al_at(host, c) == 58) &&
+                        (
+                            (parse_pos_i64((&host[al_wrap((c + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) <= 65535) &&
+                            (parse_pos_i64((&host[al_wrap((c + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) > 0)
+                        )
+                    )
+                )
+            )
+        )
     }
 
     /// Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
@@ -1229,55 +1254,63 @@ pub mod acr_observer {
         )
     }
 
-    /// Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0).
+    /// Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
+    /// target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
+    /// a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
     // local
     // !caps: !actors
     fn ensure_monitored(mon: HashMap<ObsTargetPid, i64>, target: ObsTargetPid, my_node: i64) -> HashMap<ObsTargetPid, i64> {
         if mon.contains_key(target) {
-            mon
+            if (mon.get(target) < 0) {
+                map_put(mon, target, 0)
+            } else {
+                mon
+            }
         } else if al_truthy(&(is_remote_pid_p(target, my_node))) {
             let mref = monitor(target);
             map_put(mon, target, (if numberp(mref) { al_wrap((mref + 0)) } else { 0 }))
         } else {
-            sup::link(target);
+            monitor(target);
             map_put(mon, target, 0)
         }
     }
 
-    /// Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote).
+    /// Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
+    /// it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
     // local
     // !caps: !actors
     fn unwatch_target(mon: HashMap<ObsTargetPid, i64>, target: ObsTargetPid) -> HashMap<ObsTargetPid, i64> {
         if (!mon.contains_key(target)) {
             mon
+        } else if (mon.get(target) <= 0) {
+            map_put(mon, target, -1)
         } else {
-            let mref = mon.get(target);
-            if (mref > 0) {
-                __acr_rt_demonitor(mref);
-            } else {
-                sup::unlink(target);
-            }
+            __acr_rt_demonitor(mon.get(target));
             map_del(mon, target)
         }
     }
 
-    /// Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices.
+    /// Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
     // local
     // !caps: !actors
     fn unwatch_all_loop(ks: Vec<ObsTargetPid>, mon: HashMap<ObsTargetPid, i64>) -> bool {
         if ks.is_none() {
             true
         } else {
-            let k = head(ks);
-            if mon.contains_key(k) {
-                let mref = mon.get(k);
-                if (mref > 0) {
-                    __acr_rt_demonitor(mref);
-                } else {
-                    sup::unlink(k);
-                }
+            if (mon.contains_key(head(ks)) && (mon.get(head(ks)) > 0)) {
+                __acr_rt_demonitor(mon.get(head(ks)));
             }
             unwatch_all_loop(tail(ks), mon)
+        }
+    }
+
+    /// Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
+    // local
+    fn active_watch_count(ks: Vec<ObsTargetPid>, mon: HashMap<ObsTargetPid, i64>, acc: i64) -> i64 {
+        if ks.is_none() {
+            acc
+        } else {
+            active_watch_count(tail(ks), mon, (if (mon.get(head(ks)) >= 0) { al_wrap((acc + 1)) } else { acc }))
         }
     }
 
@@ -1289,7 +1322,7 @@ pub mod acr_observer {
         let rstr = reason_to_str(reason);
         let is_crash = ((!(al_eq(reason, sym("normal")))) && (!(al_eq(reason, sym("shutdown")))));
         let mon0 = obsstate_monitored(st);
-        let mon1 = (if mon0.contains_key(dead_pid) { unwatch_target(mon0, dead_pid) } else { mon0 });
+        let mon1 = (if mon0.contains_key(dead_pid) { map_del(mon0, dead_pid) } else { mon0 });
         let subs0 = obsstate_ws_subs(st);
         let sub_key = as_ws_sub_key(dead_pid);
         let subs1 = (if subs0.contains_key(sub_key) { map_del(subs0, sub_key) } else { subs0 });
@@ -1900,7 +1933,7 @@ pub mod acr_observer {
                     obsstate_dead_q_len(st),
                     obsstate_sup_dead_count(st),
                     obsstate_sup_dead_q_len(st),
-                    obsstate_monitored(st).len()
+                    active_watch_count(map_keys(obsstate_monitored(st)), obsstate_monitored(st), 0)
                 )
             ));
             obs_engine_loop(st)
@@ -2034,7 +2067,7 @@ pub mod acr_observer {
         }
     }
 
-    /// Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready.
+    /// Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready.
     // local
     // !caps: (!io !actors !try)
     fn obs_engine_entry(starter: Pid<ObsReadyMsg>, start_ns: i64, opts: ObsOpts) -> Symbol {
@@ -2400,7 +2433,9 @@ pub mod acr_observer {
         let method = req_str(req, sym(":method"));
         let path = req_str(req, sym(":path"));
         let query = req_str(req, sym(":query"));
-        if ((method == "GET") && (path == "/")) {
+        if (!(al_truthy(&(loopback_host_p(req_header(req, "host")))))) {
+            http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
+        } else if ((method == "GET") && (path == "/")) {
             http_html_resp(200, html_body)
         } else if ((method == "GET") && (path == "/api/summary")) {
             let ref_ = next_rpc_ref();
