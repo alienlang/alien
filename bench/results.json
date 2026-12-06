@@ -138,7 +138,7 @@
     },
     "python": {
       "bin_bytes": 0,
-      "ldd": "CPython 3.12.16+meta",
+      "ldd": "CPython 3.12.16",
       "med_ms": 0.0,
       "min_ms": 0.0
     },
