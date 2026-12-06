@@ -1080,7 +1080,7 @@ xa_acr_upb_accept_actor_routines() ->
                 [
                     while,
                     ['==', 1, 1],
-                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', slot], 48], 0], [ret, -1000]],
+                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', slot], 32], 0], [ret, -1000]],
                     [
                         'let*',
                         [
@@ -1094,7 +1094,7 @@ xa_acr_upb_accept_actor_routines() ->
                         ],
                         [
                             'if',
-                            ['or', ['==', r, 0], ['!=', ['load-acq', i64, ['i64->ptr', slot], 48], 0]],
+                            ['or', ['==', r, 0], ['!=', ['load-acq', i64, ['i64->ptr', slot], 32], 0]],
                             [progn, ['call-void', "rt_spin_unlock", sb], [ret, -1000]]
                         ],
                         [
@@ -1317,17 +1317,22 @@ xa_acr_upb_accept_actor_routines() ->
                     [ep, i64, ['+', tbl, [shl, ['and', h, 4095], 6]]],
                     [out, i64, -1]
                 ],
-                ['if', ['==', ['load-acq', i64, ['i64->ptr', ep], 48], 0], [ret, -1]],
+                ['if', ['==', ['load-acq', i64, ['i64->ptr', ep], 32], 0], [ret, -1]],
                 [
                     'let',
                     [[lk, i64, [call, "rt_acr_tcp_fd_lock_ptr", h]]],
                     ['call-void', "rt_spin_lock", lk],
                     [
                         'let',
-                        [[a, i64, [load, i64, ['i64->ptr', ep], 48]]],
+                        [[a, i64, [load, i64, ['i64->ptr', ep], 32]]],
                         [
                             'if',
-                            ['and', ['!=', a, 0], ['!=', [call, "rt_acr_tcp_fd_slot_locked", h], 0]],
+                            [
+                                'and',
+                                ['!=', a, 0],
+                                ['!=', [call, "rt_acr_tcp_fd_slot_locked", h], 0],
+                                ['==', [load, i64, ['i64->ptr', ep], 24], 0]
+                            ],
                             [
                                 'if',
                                 ['<', fd, 0],
@@ -1337,7 +1342,7 @@ xa_acr_upb_accept_actor_routines() ->
                                     [
                                         'if',
                                         ['<', out, 0],
-                                        [progn, ['store-rel', i64, ['i64->ptr', ep], 48, 0], ['sys-void', munmap, a, 266240]]
+                                        [progn, ['store-rel', i64, ['i64->ptr', ep], 32, 0], ['sys-void', munmap, a, 266240]]
                                     ]
                                 ],
                                 [progn, ['call-void', "rt_acr_upb_accept_push_locked", 0, a, fd], ['set!', out, fd]]
@@ -1542,17 +1547,17 @@ xa_acr_upb_accept_close_routines() ->
                     [[ep, i64, [call, "rt_acr_tcp_fd_slot_locked", h]]],
                     [
                         'if',
-                        ['!=', ep, 0],
+                        ['and', ['!=', ep, 0], ['==', [load, i64, ['i64->ptr', ep], 24], 0]],
                         [
                             progn,
                             ['call-void', "rt_acr_upb_accept_detach_locked", r, a],
                             [
                                 'let',
-                                [[old, i64, [load, i64, ['i64->ptr', ep], 48]]],
+                                [[old, i64, [load, i64, ['i64->ptr', ep], 32]]],
                                 [
                                     'if',
                                     ['==', old, 0],
-                                    ['store-rel', i64, ['i64->ptr', ep], 48, a],
+                                    ['store-rel', i64, ['i64->ptr', ep], 32, a],
                                     [
                                         progn,
                                         [
@@ -3009,7 +3014,11 @@ xa_acr_upb_spill_routines() ->
                 ['call-void', "rt_spin_lock", lk],
                 [
                     'if',
-                    ['!=', ['and', [load, i64, ['i64->ptr', ep], 8], 131071], ['+', fd, 1]],
+                    [
+                        'or',
+                        ['!=', ['and', [load, i64, ['i64->ptr', ep], 8], 131071], ['+', fd, 1]],
+                        ['!=', [load, i64, ['i64->ptr', ep], 24], 1]
+                    ],
                     [progn, ['call-void', "rt_spin_unlock", lk], [ret]]
                 ],
                 [
@@ -3131,23 +3140,18 @@ xa_acr_upb_spill_routines() ->
             [attrs, noguard, 'no-tc'],
             [
                 'let',
-                [[p, i64, [load, i64, ['i64->ptr', ep], 32]]],
+                [[kind, i64, [load, i64, ['i64->ptr', ep], 24]], [p, i64, [load, i64, ['i64->ptr', ep], 32]]],
                 [store, i64, ['i64->ptr', ep], 32, 0],
                 [store, i64, ['i64->ptr', ep], 40, 0],
-                ['if', ['u>', p, 1], ['sys-void', munmap, p, [load, i64, ['i64->ptr', p], 0]]],
                 [
-                    'let',
-                    [[a, i64, [load, i64, ['i64->ptr', ep], 48]]],
+                    'if',
+                    ['==', kind, 0],
                     [
                         'if',
-                        ['!=', a, 0],
-                        [
-                            progn,
-                            ['store-rel', i64, ['i64->ptr', ep], 48, 0],
-                            ['call-void', "rt_acr_upb_accept_clear_locked", 0, a],
-                            ['sys-void', munmap, a, 266240]
-                        ]
-                    ]
+                        ['!=', p, 0],
+                        [progn, ['call-void', "rt_acr_upb_accept_clear_locked", 0, p], ['sys-void', munmap, p, 266240]]
+                    ],
+                    ['if', ['u>', p, 1], ['sys-void', munmap, p, [load, i64, ['i64->ptr', p], 0]]]
                 ]
             ]
         ]
