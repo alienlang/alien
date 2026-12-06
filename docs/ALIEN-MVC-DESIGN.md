@@ -546,6 +546,7 @@ Because `exp.db.store` enforces fixed schema arity per table ID and supports `Tx
 - **Transactional outbox (`RepoWriteBatch.outbox-jobs`)**: domain writes enqueue jobs atomically inside the same `MvcRepo` write transaction (data-only `JobInsert`, zero closures!), with writer-enforced `idempotency-key` uniqueness.
 - **Immediate expiry-checked `lease-epoch` fencing & exact `max-attempts` accounting**:
   - Claiming a due `pending` job OR reclaiming a stale `running` job (`now-unix-ms > lease-until-unix-ms`) atomically checks: if `attempts >= max-attempts`, move directly to `_mvc_job_dlq` (zero poison crash-loops, zero off-by-one when `max-attempts = 1`!); otherwise increment **BOTH `attempts` AND `lease-epoch`**, set `status = running`, and set `lease-until-unix-ms = now-unix-ms + lease-ms`.
+  - Claims follow the time each candidate became actionable (`run-at-unix-ms` for a pending job, `lease-until-unix-ms + 1` for an expired lease), so an abandoned lease is reclaimed or dead-lettered in order and never starves behind a continuous backlog of later-due pending jobs.
   - Worker heartbeat renewal (`lease-renew!`), completion (`job-complete!`), failure retry (`min(base * 2^attempts, 300_000)`), and DLQ writes ALL atomically assert inside `MvcRepo`:
     **`(status == running) ∧ (lease-epoch == expected-epoch) ∧ (now-unix-ms <= lease-until-unix-ms)`**,
     fencing expired workers **immediately at lease expiry**, even before another worker reclaims!

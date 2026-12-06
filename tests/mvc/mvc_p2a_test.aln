@@ -900,6 +900,49 @@
 ;; 7. Entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; True iff a claim result holds the named job at the given attempt count.
+(def- claimed-name-p ((r (res/Result (? job/MvcJob) core/RepoErr)) (name str) (attempts i64)) -> bool
+  (match r
+    ((res/Ok j) (and (not (null j)) (equal (job/mvcjob-job-name j) name) (fx= (job/mvcjob-attempts j) attempts)))
+    ((res/Err _) nil)))
+
+;; R64: an abandoned lease is reclaimed (or dead-lettered) in actionable-time order instead of starving behind a
+;; continuous backlog of later-due pending jobs; a pending job that became due before the expiry still goes first.
+(def- test-r64-expired-lease-not-starved () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "7788990011223344" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700007000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
+         ;; Worker A claims "crashed" at t=1000 (lease-until 1100) and dies; "early" is due at 1050.
+         (_cr (job/enqueue-job! repo (must-ji "starveq" "crashed" "c" "" 3 1000)))
+         (c0 (job/job-claim-next! repo "starveq" 100))
+         (_early (job/enqueue-job! repo (must-ji "starveq" "early" "e" "" 3 1050)))
+         ;; A max-attempts=1 job whose worker also dies (lease-until 1100).
+         (_po (job/enqueue-job! repo (must-ji "poisonq" "poison" "p" "" 1 1000)))
+         (p0 (job/job-claim-next! repo "poisonq" 100))
+         (_t (mdl/repo-set-test-clock-ms! repo 5000))
+         ;; Backlog that became due long after both leases expired.
+         (_f1 (job/enqueue-job! repo (must-ji "starveq" "fresh-1" "f" "" 3 4000)))
+         (_f2 (job/enqueue-job! repo (must-ji "starveq" "fresh-2" "f" "" 3 4100)))
+         (_pf (job/enqueue-job! repo (must-ji "poisonq" "fresh" "f" "" 3 4000)))
+         (c1 (job/job-claim-next! repo "starveq" 100))
+         (c2 (job/job-claim-next! repo "starveq" 100))
+         (c3 (job/job-claim-next! repo "starveq" 100))
+         (pd (job/job-claim-next-detailed! repo "poisonq" 100))
+         (pdlq (job/job-list-dlq repo "poisonq" 10))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r64-crashed-claimed" (claimed-name-p c0 "crashed" 1))
+      (chk "r64-poison-claimed" (claimed-name-p p0 "poison" 1))
+      (chk "r64-due-before-expiry-first" (claimed-name-p c1 "early" 1))
+      (chk "r64-expired-lease-before-later-backlog" (claimed-name-p c2 "crashed" 2))
+      (chk "r64-backlog-after-reclaim" (claimed-name-p c3 "fresh-1" 1))
+      (chk "r64-exhausted-lease-dead-lettered-under-backlog"
+        (match pd
+          ((res/Ok pr) (and (fx= (cdr pr) 1) (claimed-name-p (res/Ok (car pr)) "fresh" 1)))
+          ((res/Err _) nil)))
+      (chk "r64-poison-in-dlq" (match pdlq ((res/Ok ds) (fx= (len ds) 1)) ((res/Err _) nil)))
+      (chk "r64-stop" _stop))))
+
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
   (if (and (test-migrations-core)
            (test-migrations-disk-reopen)
@@ -913,6 +956,7 @@
            (test-audit-high-and-ryw)
            (test-audit-heartbeat-cron-and-lease)
            (test-audit-medium7-fk-and-sys-guard)
-           (test-audit-r2-wall-clock-and-composite-idx))
+           (test-audit-r2-wall-clock-and-composite-idx)
+           (test-r64-expired-lease-not-starved))
     42
     1))
