@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 41 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 42 fns, 0 structs | 3 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -274,23 +274,34 @@ def xa_dwo_frame_rel(locs, acc):
 
 # The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
 # `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
+# Byte-string half of a `(bytes . relocs)` pair, narrowed for XAO1 unit compilation.
+def xa_dwo_bytes(p):
+    s = head(p)
+    if stringp(s):
+        return s
+    else:
+        return ""
+
 def xa_dwo_debug_sections(ufs, usrcs, rfs, rsrcs, comp_dir, rt_comp_dir):
     l1 = xa_dwo_line(ufs, usrcs, 0)
-    l2 = xa_dwo_line(rfs, rsrcs, al_len(head(l1)))
+    l1b = xa_dwo_bytes(l1)
+    l2 = xa_dwo_line(rfs, rsrcs, al_len(l1b))
     u_runs = xa_dwo_rel_runs(ufs)
     r_runs = xa_dwo_rel_runs(rfs)
     rg1 = xa_dw_ranges(u_runs, None)
     i1 = xa_dwo_cu_info(ufs, ("<unknown>" if (usrcs is None) else head(usrcs)), comp_dir, 0, 0, 0)
-    i2 = xa_dwo_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1), al_len(head(l1)), al_len(head(i1)))
+    i1b = xa_dwo_bytes(i1)
+    i2 = xa_dwo_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1), al_len(l1b), al_len(i1b))
     a1 = xa_dwo_aranges(xa_dw_runs(ufs, 0, None, None), 0, 0)
-    a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), al_len(head(i1)), al_len(head(a1)))
+    a1b = xa_dwo_bytes(a1)
+    a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), al_len(i1b), al_len(a1b))
     return [
-        xa_dwo_zero((head(i1) + head(i2)), append(tail(i1), tail(i2))),
+        xa_dwo_zero((i1b + xa_dwo_bytes(i2)), append(tail(i1), tail(i2))),
         append(tail(i1), tail(i2)),
-        xa_dwo_zero((head(l1) + head(l2)), append(tail(l1), tail(l2))),
+        xa_dwo_zero((l1b + xa_dwo_bytes(l2)), append(tail(l1), tail(l2))),
         append(tail(l1), tail(l2)),
         (rg1 + xa_dw_ranges(r_runs, None)),
-        xa_dwo_zero((head(a1) + head(a2)), append(tail(a1), tail(a2))),
+        xa_dwo_zero((a1b + xa_dwo_bytes(a2)), append(tail(a1), tail(a2))),
         append(tail(a1), tail(a2))
     ]
 

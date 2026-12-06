@@ -18,7 +18,7 @@ Modern data-and-AI systems split across four incompatible runtimes: an OLTP data
 AlienWeb (exp.web: HTTP/H2/H3, ALNR v1 / ABV1 binary RPC)
    |
    v
-AlienDB (exp.db, on main @ 916dfe4c: OLTP, MVCC, Raft/CRDT, TAO, bounded CDC)
+AlienDB (exp.db, on main @ 916dfe4c: OLTP, MVCC, Raft/CRDT, AlienGraph, bounded CDC)
    |  immutable DbSnap / ColSegment + txn-framed (tx_id, seq) CDC & delete vectors
    v
 AlienDW (exp.dw: ALNDW1 columnar lakehouse, staged + vectorized OLAP, ASOF + ANN)
@@ -47,7 +47,7 @@ AlienWeb (live serving & dashboards via ColumnarStreamCap)
 
 ### Explicit Scope Boundaries & Non-Goals
 - **Wave R0 Compliance**: Every `lib/exp/dw/*.aln` module is `<= 2,000 LOC`, every function is `<= 150 LOC`, `0 !dyn` in all pure modules, docstrings on every `def`/`def-`, zero em dashes, strict `alien-fmt --check`, and strict OSS IP hygiene.
-- **No OLTP Duplication**: Row-level OLTP mutations, B-tree point lookups, and TAO social graphs live in AlienDB (`exp.db`). AlienDW handles append-only columnar analytics, compaction, and merge-on-read delete vectors.
+- **No OLTP Duplication**: Row-level OLTP mutations, B-tree point lookups, and AlienGraph entity-link graphs live in AlienDB (`exp.db`). AlienDW handles append-only columnar analytics, compaction, and merge-on-read delete vectors.
 - **Honest Durability, Concurrency & Trust Boundaries**:
   - **M1a/M1b (Single-Writer Local)**: Serializes writers via atomic lockdir (`sys-mkdir <table_dir>/.commit.lockdir`), always scans `snapshots/v_*.alndwc` under lock to compute head version `N` (never trusts advisory `CURRENT`), publishes via unique `.tmp` + `sys-rename`, and discloses buffered writes (atomic reader-visible publication on process crash, NOT power-loss durability). **Online vacuum is disabled in M1** (offline-only `dw-vacuum-offline!` under `.commit.lockdir`); race-free online vacuum with `.lease.flock` ships in M2. Local trust boundary is warehouse directory permissions; untrusted M1 imports accept **caller-supplied bounded byte buffers** rather than arbitrary filesystem paths.
   - **M2 (Multi-Writer Local Durable)**: Serializes commits under kernel **`fd-flock`** on `.commit.flock` (auto-released on process death; table lock mode persisted in `TABLE_META` so M1 and M2 never concurrently mount the same table), writes stripes + delete vectors + unique `.tmp` manifest with `FD_O_CREAT|FD_O_EXCL|FD_O_NOFOLLOW`, `fd-fdatasync`s all new files + `fd-fsync-dir("stripes")` + `fd-fsync-dir("deletes")`, `fd-fdatasync`s the temp manifest, atomically `sys-rename`s to `snapshots/v_<N+1>.alndwc` (reader-visible publication point), and `fd-fsync-dir("snapshots")` (durable acknowledgement point). Readers NEVER observe a zero-byte or partial manifest! Power-loss durability applies strictly after `fd-fsync-dir("snapshots")`.

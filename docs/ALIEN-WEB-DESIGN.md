@@ -32,7 +32,7 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
    - Closed, immutable `HtmlNode` ADT rendered through a strict HTML5 context-aware serializer (`resp-html` sole safe HTML response builder), paired with compile-time macro folding for validated static chunks and single-buffer `!strbuf` streaming.
    - Pure functional live-view reducers mounted over supervised ACR actors with authenticated WebSocket/SSE transports and commit-atomic, gap-safe reactive DB subscriptions.
 4. **Native Integration with AlienDB & AlienDW**:
-   - Decoupled typed data-source adapter (`lib/exp/web/data.aln`) supporting MVCC snapshot queries, strictly serializable or bounded-retry SI writes, social-graph leader/follower caches, commit-atomic reactive CDC subscriptions, and columnar streaming batches (for AlienDW analytics dashboards and RPC endpoints).
+   - Decoupled typed data-source adapter (`lib/exp/web/data.aln`) supporting MVCC snapshot queries, strictly serializable or bounded-retry SI writes, entity-link graph leader/follower caches, commit-atomic reactive CDC subscriptions, and columnar streaming batches (for AlienDW analytics dashboards and RPC endpoints).
 5. **Head-to-Head Competitive Benchmarking**:
    - Fair, matched-semantics benchmark suites (W1-W8) against Go, Node.js v24, C `-O3`, and (where installed) Bun, Rust, and Erlang/OTP. Every measured performance gap triggers profiling and general-purpose optimization until AlienWeb meets or beats matched baselines or hits a documented hardware/algorithmic ceiling.
 
@@ -91,7 +91,7 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
 |  * Minted, tenant/principal-bound DbReadCap / DbWriteCap authority handles           |
 |  * Owner-monitored, reader-fenced MVCC snapshot leases with TTL watchdog             |
 |  * Subscribe-first per-shard watermark CDC resync (atomic commit batches + prev_tx)  |
-|  * AlienDB (DbSnap/DbShard/TaoCluster) & AlienDW (columnar batch stream) adapters    |
+|  * AlienDB (DbSnap/DbShard/GraphCluster) & AlienDW (columnar batch stream) adapters  |
 +--------------------------------------------------------------------------------------+
 ```
 
@@ -468,7 +468,7 @@ Grounded in `src/xa_be_wasm.aln:3107-3214` (which provides `memory`, `alien_wasm
 ### 8.1 Minting, Checking & Live Revocation of Data Authority Handles
 - **`DbReadCap` / `DbWriteCap` / `ColumnarStreamCap` are minted EXCLUSIVELY inside `lib/exp/web/data.aln`** after authentication (`mw-jwt-auth` / `mw-session` / mTLS) AND route `AuthzCheck` succeed.
 - Every handle carries `(lease_id, owner_pid, tenant_id, principal_id, scope_tables, deadline_ms)` paired with an authoritative server-side entry in the **`LeaseAuthority` / shard actor's live table** (NOT an immutable boolean inside the handle!). Every data operation verifies live at the shard/data-actor boundary that: (1) `lease_id` is currently active and unrevoked in the registry, (2) `(self)` is a registered reader/writer PID bound to `lease_id`, (3) `tenant_id` and `principal_id` authorize the target table/row scope, and (4) `now_ms <= deadline_ms`. Whole-program `--caps` restricts OS capabilities; live server-side lease & tenant verification enforces request authority and instant revocation on finish/cancel/timeout.
-- **`DbReadCap`**: Read-only snapshot authority (`snap-tx-id`, `get`, `index-eq`, `index-range`, `tao-obj-get`, `tao-assoc-range`, `tao-assoc-count`).
+- **`DbReadCap`**: Read-only snapshot authority (`snap-tx-id`, `get`, `index-eq`, `index-range`, `graph-obj-get`, `graph-edge-range`, `graph-edge-count`).
 - **`DbWriteCap`**: Transactional write authority (`exec-txn` strictly serializable lane; opt-in `commit-si` bounded retry strictly on definitely uncommitted `DbErrConflict` for server-declared `:idempotent t` endpoints, NEVER retrying `DbErrUncertainWrite`).
 - **`ColumnarStreamCap` (AlienDW alignment)**: Server-streaming columnar batch source yielding typed `i64-vec`/`f64-vec`/`str` batches over `ALNR` v1 `STREAM_DATA` frames (or colocated x86-64 `acr_linear` page moves for unique `>= 64 KiB` numeric vectors).
 
@@ -568,7 +568,7 @@ Whenever any matched baseline beats AlienWeb on throughput, `p50`/`p99`, or RSS:
 | `lib/exp/web/rpc_net.aln` | `--acr` | ~650 | Raw TLS/loopback multiplexed `ALNR` v1 server & client + HTTP-encapsulated client + `acr_cluster` TLS adapter + `GOAWAY`/credit flow control |
 | `lib/exp/web/live_acr.aln` + `cdc_broker.aln` | `--acr` | ~650 | Atomic `LiveAdmissionController`, supervised live-view actors, Origin-checked WS/SSE bridge, commit-atomic sticky-gap CDC broker, per-shard watermark resync |
 | `lib/exp/web/ops.aln` | `--acr` | ~300 | Prelinked generation hot-reload (`acr_reload`), `acr_qos` admission hooks, authenticated loopback/Unix control plane (`acr_observer`) |
-| `lib/exp/web/data.aln` + `db_aliendb.aln` | `--caps none` / `--acr` | ~450 | Minted `DbReadCap`/`DbWriteCap`/`ColumnarStreamCap`, owner-monitored reader-fenced MVCC leases with TTL watchdog, AlienDB/TAO direct adapter |
+| `lib/exp/web/data.aln` + `db_aliendb.aln` | `--caps none` / `--acr` | ~450 | Minted `DbReadCap`/`DbWriteCap`/`ColumnarStreamCap`, owner-monitored reader-fenced MVCC leases with TTL watchdog, AlienDB/AlienGraph direct adapter |
 | `lib/exp/web/wasm_rpc.aln` + `wasm_bridge.mjs` | `wasm32-web` | ~250 + ~70 JS | Pure-Alien browser `ALNR` v1 client (`export-c` disjoint return contract, `<= 1 MiB` frames, view-refresh & bounded-concurrency JS bridge) |
 
 ### Phased Delivery Plan (Feature-Gated Conformance)

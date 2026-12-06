@@ -1552,7 +1552,18 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
     raw_args = xa_air_inst_args(ins)
     def_vids = xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None)
     attrs = xa_air_inst_attrs(ins)
-    call_p = xa_air_v_any_call_op_p(opstr)
+    in_nurs_p = (
+        (
+            al_equal(opstr, "call.rt") and
+            (
+                al_equal(xa_air_v_callee_name(raw_args), "rt_w1d_in_nursery") and
+                (al_bool(al_num_eq(xa_list_len(raw_args), 2)) and al_bool(al_num_eq(xa_list_len(def_vids), 1)))
+            )
+        )
+        if al_truthy(x64_p)
+        else None
+    )
+    call_p = (xa_air_v_any_call_op_p(opstr) if (not al_truthy(in_nurs_p)) else None)
     ext_call_p = al_equal(opstr, "call.ext")
     ext_raw_p = al_equal(opstr, "call.ext.raw")
     clo_call_p = (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call"))
@@ -1591,7 +1602,7 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
             )
         )
     )
-    flag_def_p = xa_air_ra_bridge_is_flag_def_op_p(opstr)
+    flag_def_p = (in_nurs_p if al_truthy(in_nurs_p) else xa_air_ra_bridge_is_flag_def_op_p(opstr))
     flag_use_p = al_equal(opstr, "l.select")
     f0 = (1 if al_truthy(safepoint_p) else 0)
     f1 = ((f0 | 2) if al_truthy(call_p) else f0)
@@ -1616,7 +1627,7 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
     clobbers = (append(xa_air_ra_tgt_all_caller(target), xa_air_ra_tgt_root(target)) if al_truthy(ext_call_p) else (xa_air_ra_tgt_all_caller(target) if (al_truthy(call_p) or
         al_truthy(arena_exit_p) or
         al_truthy(safepoint_p) or
-        al_truthy(arena_enter_p)) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None)))))
+        al_truthy(arena_enter_p)) else (["r10"] if al_truthy(in_nurs_p) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None))))))
     uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None)
     tied0_ok = (
         (

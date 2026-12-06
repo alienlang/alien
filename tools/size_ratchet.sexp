@@ -7,7 +7,6 @@
     ("src/xa_air_lower.aln" 15332)
     ("src/xa_comp_mac.aln" 12596)
     ("src/xa_comp_mod.aln" 16116)
-    ("src/xa_comp_traits.aln" 6687)
     ("src/xa_comp_types.aln" 13137)
     ("tools/xa_eval_ext.aln" 22615))
   (funcs

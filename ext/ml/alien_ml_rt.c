@@ -3339,6 +3339,14 @@ static bool handle_line(RtState *st, int fd, char *line) {
                                           : "SYNC is not allowed during CUDA Graph capture");
                     return true;
                 }
+                if (st->is_cuda) {
+                    char p_ec[64] = {0}, p_eb[256] = {0};
+                    rt_p2p_ar_on_stream_sync(st->cu.stream);
+                    if (!rt_p2p_ar_check_poison(st, p_ec, p_eb, sizeof(p_eb))) {
+                        send_err(fd, req_id, 0, p_ec, p_eb);
+                        return true;
+                    }
+                }
                 if (!rt_mtl_sync(st)) {
                     send_err(fd, req_id, 0, "ERR_METAL", rt_metal_last_error(st->metal));
                     return true;
