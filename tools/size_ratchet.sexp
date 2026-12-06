@@ -4,7 +4,6 @@
   (files
     ("lib/acr_http.aln" 2944)
     ("src/xa_acr_reactor.aln" 6764)
-    ("src/xa_air_lower.aln" 15332)
     ("src/xa_comp_mac.aln" 12596)
     ("src/xa_comp_mod.aln" 16116)
     ("tools/xa_eval_ext.aln" 22615))
@@ -17,10 +16,6 @@
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-unix-routines" 415)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-uring-routines" 1031)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-v6-udp-routines" 473)
-    ("src/xa_air_lower.aln" top "xa-air-h2l-inst-slow" 337)
-    ("src/xa_air_lower.aln" top "xa-air-l-cont" 861)
-    ("src/xa_air_lower.aln" top "xa-air-l-finish-args" 333)
-    ("src/xa_air_lower.aln" top "xa-air-l-infer-retcnt-loop" 183)
     ("src/xa_comp_mod.aln" top "xa-air-m4b-tramp-cli-call-ir" 654)
     ("src/xa_comp_mod.aln" top "xa-air-m4b-tramp-cli-helpers-ir" 259)
     ("src/xa_comp_mod.aln" top "xa-air-m4b-tramp-clo-ir-opts" 180)
