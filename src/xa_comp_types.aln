@@ -1119,7 +1119,7 @@
        (cond
          ((and (equal argc 3) (equal hn "vec-get-or"))
           (cond ((equal idx 0) "vec") ((equal idx 1) 1) (t 0)))
-         (t 0)))
+         (t (xa-word-arg-type hn argc idx))))
       (97 (if (and (equal argc 2) (equal idx 1) (equal hn "at")) 1 0))
       (else 0))))
 

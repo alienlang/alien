@@ -385,6 +385,18 @@ function xaireCallRtNumStr(rname, vals, st) {
       {
         return [true, [xaireWrapArena(xaireListToVec(vals), astk)]];
       }
+      case "rt_b_vec_make":
+      {
+        return xaireReqArity(
+          2n,
+          "rt_b_vec_make",
+          vals,
+          xaireOkStar(
+            (dn(xaireDerefMem(nth(0n, vals), dgen, mem)))(),
+            xairePackedApply("rt_b_vec_make", vecMake, [dn, nth(1n, vals)], astk, mem)
+          )
+        );
+      }
       case "rt_b_vec_len":
       case "rt_b_length":
       {

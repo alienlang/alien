@@ -1427,10 +1427,9 @@ func xaGtypApcvBi(hn any, args_orig any, arg_vals any, env any, state any, dyn a
 			dyn,
 		)
 		return xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn)
-	} else if (alEqual(hn_2, "vec-make") && alEqual(argc, 2) && alTruthy(xaVecnLenOkP(alHead(args_orig)))) {
+	} else if (alEqual(hn_2, "vec-make") && alEqual(argc, 2)) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
-		dyn1 := xaGtypChkBiArgs(hn_2, argc, arg_vals, 0, state, dyn)
-		return alCons(xaGtypMkVnK("vec", nil, alHead(args_orig), alSym("inf")), dyn1)
+		return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn)
 	} else if alTruthy(xaGtypPackedBiP(hn_2, argc)) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
 		pres := xaGtypEvalPackedVecn(hn_2, argc, args_orig, arg_vals, env, state, dyn)

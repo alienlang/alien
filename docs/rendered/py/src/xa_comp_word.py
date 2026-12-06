@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -59,6 +59,8 @@ def xa_word_builtin_info(name):
         return [2, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at"]
     elif al_equal(name, "f64-vec-make"):
         return [2, "rt_b_f64_vec_make", "rt_clo_f64_vec_make"]
+    elif al_equal(name, "vec-make"):
+        return [2, "rt_b_vec_make", "rt_clo_vec_make"]
     elif al_equal(name, "bytes-ascii-upcase"):
         return [1, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"]
     elif al_equal(name, "bytes-ascii-downcase"):
@@ -111,12 +113,14 @@ def xa_word_xxh_p(hn):
     return xa_str_in(hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low")
 
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-# f64-vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+# f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
 def xa_word_ret_type(hn, argc):
     if (al_equal(argc, 2) and al_truthy(xa_word_f64load_p(hn))):
         return "f64"
     elif (al_equal(argc, 2) and al_equal(hn, "f64-vec-make")):
         return "f64-vec"
+    elif (al_equal(argc, 2) and al_equal(hn, "vec-make")):
+        return "vec"
     elif (al_equal(argc, 1) and al_truthy(xa_word_case_p(hn))):
         return "str"
     elif (al_equal(argc, 4) and al_truthy(xa_word_xxh_p(hn))):
@@ -128,7 +132,7 @@ def xa_word_ret_type(hn, argc):
         return 0
 
 # Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-# offset, f64-vec-make an integer count and any number, the ASCII case maps a string, and the range hashes a string,
+# offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
 # two fixnum bounds and an exact integer seed.
 def xa_word_arg_type(hn, argc, idx):
     if (al_equal(argc, 2) and al_truthy(xa_word_f64load_p(hn))):
@@ -136,7 +140,7 @@ def xa_word_arg_type(hn, argc, idx):
             return "str"
         else:
             return 1
-    elif (al_equal(argc, 2) and al_equal(hn, "f64-vec-make")):
+    elif (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "f64-vec-make", "vec-make"))):
         if al_equal(idx, 0):
             return 1
         else:
@@ -164,10 +168,20 @@ def xa_word_rt_kind(rtn):
         return "f64"
     elif al_equal(rtn, "rt_b_f64_vec_make"):
         return "f64-vec"
+    elif al_equal(rtn, "rt_b_vec_make"):
+        return "vec"
     elif al_truthy(xa_str_in(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")):
         return "string"
     elif al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")):
         return "fix"
+    else:
+        return None
+
+# AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
+# fresh boxed vector), else nil.
+def xa_word_rt_kind_fact(rtn):
+    if al_equal(xa_word_rt_kind(rtn), "vec"):
+        return ["kind", "vec"]
     else:
         return None
 
@@ -193,8 +207,8 @@ def xa_word_rt_fixres_p(rtn):
 def xa_word_rt_nogc_p(rtn):
     return al_or(xa_word_rt_fix_p(rtn), lambda: al_equal(rtn, "rt_w1d_strbuf_writable"))
 
-# Runtime labels of the word builtins, their integer and float appends, the float loads and f64-vec-make, all of
-# fixed arity two (backend ABI descriptors).
+# Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
+# all of fixed arity two (backend ABI descriptors).
 def xa_word_rt_arity2_p(rtn):
     return al_or(
         xa_word_rt_fix_p(rtn),
@@ -204,7 +218,10 @@ def xa_word_rt_arity2_p(rtn):
             else (
                 True
                 if (xa_word_pushf_rt_width(rtn) > 0)
-                else al_or(xa_word_rt_f64_p(rtn), lambda: al_equal(rtn, "rt_b_f64_vec_make"))
+                else al_or(
+                    xa_word_rt_f64_p(rtn),
+                    lambda: (al_equal(rtn, "rt_b_f64_vec_make") or al_equal(rtn, "rt_b_vec_make"))
+                )
             )
         )
     )

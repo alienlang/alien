@@ -1830,7 +1830,7 @@ function xaTypBuiltinArgType(hn, argc, idx) {
             return 0n;
           }
         } else {
-          return 0n;
+          return xaWordArgType(hn, argc, idx);
         }
       }
       case 97n:
