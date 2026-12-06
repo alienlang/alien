@@ -2,7 +2,7 @@
 ;;; Split out of tools/xa_xao_linker.aln (Wave R0 size ratchet): the call-head scanner that mirrors the compiler's
 ;;; `xa-mod-uses-loop`, and the names a module body declares, generated struct and ADT helpers included, which
 ;;; `xal-scope-owner-map` turns into cross-unit owners. Concatenated ahead of the linker by the Makefile
-;;; `LINK_MODULES` rule, so it shares the linker's single compilation unit and type aliases.
+;;; `XAO_LINKER_MODULES` rule, so it shares the linker's single compilation unit and type aliases.
 
 ;; Lowercase symbols of a work list of forms (vectors included) added to `acc`.
 (def xal-sym-set-loop ((stk (list any)) (acc xal-StrSet)) -> xal-StrSet
