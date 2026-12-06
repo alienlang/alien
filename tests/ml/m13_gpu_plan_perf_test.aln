@@ -30,7 +30,10 @@
 ;;; (ALIEN_ML_SKIP_GPU) skips gate (5), --require-gpu (ALIEN_ML_REQUIRE_GPU) fails without a usable GPU,
 ;;; --gpu-only (ALIEN_ML_M13_GPU_ONLY) runs gate (5) alone, --perf (ALIEN_ML_M13_PERF) adds the perf
 ;;; report, --asan (ALIEN_ML_M13_ASAN) adds gate (6). Skip-GPU with require-GPU or GPU-only is rejected,
-;;; and M13_GPU_PLAN_PERF_PASSED needs at least one CPU, mock or physical gate to have run.
+;;; and M13_GPU_PLAN_PERF_PASSED needs at least one CPU, mock or physical gate to have run. Every physical
+;;; daemon and harness runs with ALIEN_ML_ALLOW_MOCK=0 and ALIEN_ML_CUDA_LIB / ALIEN_ML_CUBLAS_LIB unset, and
+;;; gate (5) refuses a daemon whose device is the test mock, so an inherited mock override cannot pass it;
+;;; gate (4) checks both defenses with the mock libraries and CUDA hidden.
 ;;; tests/ml/run_ml_tests.aln runs the CPU + mock gates in its m13 section and the physical gate
 ;;; (--gpu-only --require-gpu) in its cuda section, pinning the other flags to 0.
 ;;; Run from the repo root:
@@ -53,16 +56,23 @@
 (def- has-flag ((argv (list str)) (flag str)) -> bool
   (cond ((null argv) nil) ((equal (car argv) flag) t) (t (has-flag (cdr argv) flag))))
 
-;; Integer value of KEY=N in a key=value payload, or -1.
-(def- field ((payload str) (key str)) -> i64
+;; Raw value of KEY=V in a space-separated key=value payload, or nil when the key is absent.
+(def- field-str ((payload str) (key str)) -> (? str)
   (let* ((kw (cat " " key "="))
          (p (cat " " payload))
          (i (string-find p kw 0)))
     (if (fx< i 0)
-      -1
+      nil
       (let* ((st (fx+ i (len kw)))
-             (j (string-find p " " st))
-             (v (s/parse-int-strict (sub p st (if (fx< j 0) (len p) j)))))
+             (j (string-find p " " st)))
+        (sub p st (if (fx< j 0) (len p) j))))))
+
+;; Integer value of KEY=N in a key=value payload, or -1.
+(def- field ((payload str) (key str)) -> i64
+  (let ((raw (field-str payload key)))
+    (if (null raw)
+      -1
+      (let ((v (s/parse-int-strict raw)))
         (if (null v) -1 v)))))
 
 ;; Sends one raw verb and returns the trimmed reply line ("OK ..." or "ERR ...").
@@ -1040,6 +1050,58 @@
          (_c (sh/exec-cmd (list "chmod" "+x" p) "")))
     p))
 
+;; Shell prefix of every physical-GPU daemon launcher: drops an inherited mock CUDA / cuBLAS override and
+;; disables mock loading (ext/ml/rt_cuda_kernels.h), so the daemon can only dlopen the real driver.
+(def- phys-scrub () -> str
+  "unset ALIEN_ML_CUDA_LIB ALIEN_ML_CUBLAS_LIB\nALIEN_ML_ALLOW_MOCK=0 ")
+
+;; Writes a physical-GPU launcher: the mock scrub, then env-prefix, before exec'ing rt-bin.
+(def- phys-launcher! ((dir str) (name str) (rt-bin str) (env-prefix str)) -> str (!io !fs !fs-ro !exec !try)
+  (launcher! dir name rt-bin (cat (phys-scrub) env-prefix)))
+
+;; `env` arguments of every physical-GPU harness run: the same mock scrub, then env (VAR=VALUE strings).
+(def- phys-env ((env (list str))) -> (list str)
+  (append (list "-u" "ALIEN_ML_CUDA_LIB" "-u" "ALIEN_ML_CUBLAS_LIB" "ALIEN_ML_ALLOW_MOCK=0") env))
+
+;; True when the session's device is the test mock (ext/ml/mock_libcuda.c names it "Mock-...").
+(def- mock-device-p ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((nm (field-str (expect-ok "INFO" (rt/rt-raw-rpc sess "V1 96 INFO")) "device_name")))
+    (and (stringp nm) (s/starts-with nm "Mock"))))
+
+;; Starts a CUDA daemon through launcher ln; nil (the daemon stopped) when the start fails or the backend
+;; is not CUDA, i.e. no usable device or driver.
+(def- start-cuda ((ln str)) -> any (!io !fs !fs-ro !net !exec !try)
+  (let ((r (xa-try (lambda () (rt/rt-start ln "cuda")))))
+    (cond
+      ((not (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'ok))) nil)
+      ((equal (rt/rtsession-backend (cdr (at r 1))) "cuda") (cdr (at r 1)))
+      (t (let ((_x (rt/rt-stop (cdr (at r 1))))) nil)))))
+
+;; Inherited-mock regression (CR3-W1 R3 MEDIUM): with CUDA hidden and ALIEN_ML_ALLOW_MOCK=1 plus mock CUDA /
+;; cuBLAS paths inherited, the physical launcher and harness find no device; the unscrubbed control
+;; launcher does load the mock, and mock-device-p refuses it.
+(def- spoof-suite! ((tag str) (dir str) (rt-bin str) (hb str) (mc str) (mb str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((inh (list "CUDA_VISIBLE_DEVICES=" "ALIEN_ML_ALLOW_MOCK=1" "ALIEN_ML_MOCK_CUDA_BCOPY=1"
+                    (cat "ALIEN_ML_CUDA_LIB=" mc) (cat "ALIEN_ML_CUBLAS_LIB=" mb)))
+         (inh-s (string-join inh " "))
+         (phys (phys-launcher! dir (cat "spoofp_" tag ".sh") rt-bin "ALIEN_ML_PLAN_CGRAPH=1"))
+         (s1 (start-cuda (launcher! dir (cat "spoofw_" tag ".sh") phys inh-s)))
+         (_x1 (if (null s1) t (rt/rt-stop s1)))
+         (_a (check (cat tag " physical launcher started a CUDA backend from an inherited mock override") (null s1)))
+         (h (sh/exec-cmd (append (cons "env" inh) (cons "env" (phys-env (list "ALIEN_ML_PLAN_CGRAPH=1")))
+                                 (list hb "dupout")) ""))
+         (_h (check (cat tag " physical harness passed on an inherited mock override: " (s/trunc (at h 1) 2000 "..."))
+                    (and (not (fx= 0 (at h 0))) (not (s/contains (at h 1) "DUPOUT_HARNESS_OK")))))
+         (plain (launcher! dir (cat "spoofu_" tag ".sh") rt-bin "ALIEN_ML_PLAN_CGRAPH=1"))
+         (s2 (start-cuda (launcher! dir (cat "spoofc_" tag ".sh") plain inh-s)))
+         (_c (check (cat tag " control: unscrubbed launcher loads the inherited mock") (not (null s2))))
+         (m (mock-device-p s2))
+         (_x2 (rt/rt-stop s2))
+         (_m (check (cat tag " control: mock-device-p flags the mock CUDA device") m)))
+    (print (cat "[M13-PERF] " tag ": inherited ALIEN_ML_ALLOW_MOCK=1 + mock CUDA lib, CUDA hidden: physical launcher "
+                "and harness find no device, mock device refused PASS"))
+    t))
+
 ;; Builds a mock library from ext/ml.
 (def- build-mock! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc (cc-bin))
@@ -1102,6 +1164,7 @@
          (_y (self-dirty-suite! (cat tag " mock CUDA") dev t))
          (_t (topk-batch-suite! (cat tag " mock CUDA") dev pdev t))
          (_f (probe-fault-suite! (cat tag " mock CUDA") lnf log))
+         (_sp (spoof-suite! tag dir rt-bin hb mc mb))
          (_s1 (expect-ok "stop" (rt/rt-stop cpu)))
          (_s2 (expect-ok "stop" (rt/rt-stop dev)))
          (_s3 (expect-ok "stop" (rt/rt-stop dev0)))
@@ -1169,14 +1232,15 @@
 ;; Gate 5: physical GPU (CUDA_VISIBLE_DEVICES picks the device); returns nil when absent. The perf
 ;; report runs only with --perf (or ALIEN_ML_M13_PERF=1).
 (def- gpu-gate! ((rt-bin str) (dir str) (perf bool)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((ln (launcher! dir "gpu.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1"))
-         (ln0 (launcher! dir "gpu0.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0"))
-         (lnb (launcher! dir "gpub.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0 ALIEN_ML_PLAN_CG_BATCH_COPY=0"))
-         (r (xa-try (lambda () (rt/rt-start ln "cuda")))))
-    (if (or (not (eq (at r 0) 'ok)) (not (eq (car (at r 1)) 'ok)) (not (equal (rt/rtsession-backend (cdr (at r 1))) "cuda")))
-      (let* ((_x (if (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'ok)) (rt/rt-stop (cdr (at r 1))) nil))
-             (_m (print "[SKIP] physical GPU gate: no CUDA device / driver"))) nil)
-      (let* ((gpu (cdr (at r 1)))
+  (let* ((ln (phys-launcher! dir "gpu.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1"))
+         (ln0 (phys-launcher! dir "gpu0.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0"))
+         (lnb (phys-launcher! dir "gpub.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0 ALIEN_ML_PLAN_CG_BATCH_COPY=0"))
+         (gpu (start-cuda ln)))
+    (if (null gpu)
+      (let ((_m (print "[SKIP] physical GPU gate: no CUDA device / driver"))) nil)
+      (let* ((_r (if (mock-device-p gpu)
+                   (let ((_x (rt/rt-stop gpu))) (check "physical GPU gate refuses the test mock CUDA device" nil))
+                   t))
              (gpu0 (expect-ok "nobind gpu daemon" (rt/rt-start ln0 "cuda")))
              (gpub (expect-ok "per-buffer copy gpu daemon" (rt/rt-start lnb "cuda")))
              (cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
@@ -1191,8 +1255,9 @@
              (_bc (bind-cancel-suite! "physical GPU" gpu))
              (_n (nobind-suite! "physical GPU" gpu0 t))
              (hb (perf-harness! dir (cc-bin) "m13_perf_harness_gpu" (list "-O1")))
-             (_h1 (dupout-run! "physical GPU batch-copy" hb (list "ALIEN_ML_PLAN_CGRAPH=1")))
-             (_h2 (dupout-run! "physical GPU per-buffer copies" hb (list "ALIEN_ML_PLAN_CGRAPH=1" "ALIEN_ML_PLAN_CG_BATCH_COPY=0")))
+             (_h1 (dupout-run! "physical GPU batch-copy" hb (phys-env (list "ALIEN_ML_PLAN_CGRAPH=1"))))
+             (_h2 (dupout-run! "physical GPU per-buffer copies" hb
+                               (phys-env (list "ALIEN_ML_PLAN_CGRAPH=1" "ALIEN_ML_PLAN_CG_BATCH_COPY=0"))))
              (_y (self-dirty-suite! "physical GPU" gpu t))
              (pgpu (expect-ok "gpu daemon (poison)" (rt/rt-start ln "cuda")))
              (_t (topk-batch-suite! "physical GPU" gpu pgpu t))
