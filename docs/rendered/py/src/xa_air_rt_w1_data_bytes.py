@@ -6314,7 +6314,7 @@ def xa_air_rt_w1d_bytes_crc_pvec():
                 [
                     sym("if"),
                     [sym("!="), [sym("and"), sym("wv0"), 7], 5],
-                    [sym("tailcall"), "rt_w1d_err_len_type_val"]
+                    [sym("tailcall"), "rt_w1d_err_len_type_val", sym("v")]
                 ],
                 [
                     sym("let*"),
@@ -6337,7 +6337,7 @@ def xa_air_rt_w1d_bytes_crc_pvec():
                         [sym("set!"), sym("sh"), 2]
                     ],
                     [sym("if"), [sym("=="), sym("sub"), 248], [sym("set!"), sym("sh"), 0]],
-                    [sym("if"), [sym("<"), sym("sh"), 0], [sym("tailcall"), "rt_w1d_err_len_type_val"]],
+                    [sym("if"), [sym("<"), sym("sh"), 0], [sym("tailcall"), "rt_w1d_err_len_type_val", sym("v")]],
                     [
                         sym("if"),
                         [sym("or"), [sym("!="), [sym("and"), sym("w0"), 7], 0], [sym("!="), [sym("and"), sym("w1"), 7], 0]],
@@ -6825,6 +6825,7 @@ def xa_air_rt_w1d_pvec_sel2():
                                 sym("let*"),
                                 [
                                     [sym("sbuf"), sym("ptr"), [sym("alloca"), 16388]],
+                                    [sym("sbuf_i"), sym("i64"), [sym("ptr->i64"), sym("sbuf")]],
                                     [sym("vp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("v")], 11]]],
                                     [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("sel")], 11]]],
                                     [sym("j"), sym("i64"), 0],
@@ -6888,7 +6889,12 @@ def xa_air_rt_w1d_pvec_sel2():
                                                 0,
                                                 0
                                             ],
-                                            [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("p"), 16]], sym("sbuf"), sym("nb")]
+                                            [
+                                                sym("memcpy"),
+                                                [sym("i64->ptr"), [sym("+"), sym("p"), 16]],
+                                                [sym("i64->ptr"), sym("sbuf_i")],
+                                                sym("nb")
+                                            ]
                                         ]
                                     ],
                                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]

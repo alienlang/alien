@@ -8773,6 +8773,7 @@ fn xa_air_rt_w1d_pvec_filter() -> Val {
                                         sym("let*"),
                                         vec![
                                             vec![sym("sbuf"), sym("ptr"), vec![sym("alloca"), 16416]],
+                                            vec![sym("sbuf_i"), sym("i64"), vec![sym("ptr->i64"), sym("sbuf")]],
                                             vec![
                                                 sym("k"),
                                                 sym("i64"),
@@ -8810,7 +8811,12 @@ fn xa_air_rt_w1d_pvec_filter() -> Val {
                                                     0,
                                                     0
                                                 ],
-                                                vec![sym("memcpy"), vec![sym("i64->ptr"), vec![sym("+"), sym("p"), 16]], sym("sbuf"), sym("nb")]
+                                                vec![
+                                                    sym("memcpy"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("p"), 16]],
+                                                    vec![sym("i64->ptr"), sym("sbuf_i")],
+                                                    sym("nb")
+                                                ]
                                             ]
                                         ],
                                         vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
@@ -9005,6 +9011,7 @@ fn xa_air_rt_w1d_pvec_scatter() -> Val {
                                 sym("let*"),
                                 vec![
                                     vec![sym("sbuf"), sym("ptr"), vec![sym("alloca"), 16388]],
+                                    vec![sym("sbuf_i"), sym("i64"), vec![sym("ptr->i64"), sym("sbuf")]],
                                     vec![
                                         sym("vp"),
                                         sym("ptr"),
@@ -9413,7 +9420,12 @@ fn xa_air_rt_w1d_pvec_scatter() -> Val {
                                                 0,
                                                 0
                                             ],
-                                            vec![sym("memcpy"), vec![sym("i64->ptr"), vec![sym("+"), sym("p"), 16]], sym("sbuf"), sym("nb")]
+                                            vec![
+                                                sym("memcpy"),
+                                                vec![sym("i64->ptr"), vec![sym("+"), sym("p"), 16]],
+                                                vec![sym("i64->ptr"), sym("sbuf_i")],
+                                                sym("nb")
+                                            ]
                                         ]
                                     ],
                                     vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
@@ -10063,10 +10075,10 @@ fn xa_air_rt_w1d_pvec_radix() -> Val {
                         vec![
                             sym("let"),
                             vec![
-                                vec![sym("cnts"), sym("ptr"), vec![sym("alloca"), 64]],
-                                vec![sym("cur"), sym("ptr"), vec![sym("alloca"), 64]]
+                                vec![sym("cnts_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 64]]],
+                                vec![sym("cur_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 64]]]
                             ],
-                            vec![sym("memset"), sym("cnts"), vec![sym("trunc"), sym("i8"), 0], 64],
+                            vec![sym("memset"), vec![sym("i64->ptr"), sym("cnts_i")], vec![sym("trunc"), sym("i8"), 0], 64],
                             vec![
                                 sym("let"),
                                 vec![
@@ -10075,6 +10087,7 @@ fn xa_air_rt_w1d_pvec_radix() -> Val {
                                         sym("ptr"),
                                         vec![sym("i64->ptr"), vec![sym("+"), vec![sym("val->i64"), sym("keys")], 11]]
                                     ],
+                                    vec![sym("cnts0"), sym("ptr"), vec![sym("i64->ptr"), sym("cnts_i")]],
                                     vec![sym("i"), sym("i64"), sym("lo")]
                                 ],
                                 vec![
@@ -10094,11 +10107,11 @@ fn xa_air_rt_w1d_pvec_radix() -> Val {
                                         vec![
                                             sym("storex"),
                                             sym("i64"),
-                                            sym("cnts"),
+                                            sym("cnts0"),
                                             sym("b"),
                                             8,
                                             0,
-                                            vec![sym("+"), vec![sym("loadx"), sym("i64"), sym("cnts"), sym("b"), 8, 0], 1]
+                                            vec![sym("+"), vec![sym("loadx"), sym("i64"), sym("cnts0"), sym("b"), 8, 0], 1]
                                         ],
                                         vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                                     ]
@@ -10120,7 +10133,12 @@ fn xa_air_rt_w1d_pvec_radix() -> Val {
                                     ],
                                     vec![
                                         sym("let"),
-                                        vec![vec![sym("acc"), sym("i64"), 0], vec![sym("b"), sym("i64"), 0]],
+                                        vec![
+                                            vec![sym("acc"), sym("i64"), 0],
+                                            vec![sym("cnts1"), sym("ptr"), vec![sym("i64->ptr"), sym("cnts_i")]],
+                                            vec![sym("cur1"), sym("ptr"), vec![sym("i64->ptr"), sym("cur_i")]],
+                                            vec![sym("b"), sym("i64"), 0]
+                                        ],
                                         vec![
                                             sym("while"),
                                             vec![sym("<"), sym("b"), 8],
@@ -10133,11 +10151,11 @@ fn xa_air_rt_w1d_pvec_radix() -> Val {
                                                 0,
                                                 sym("acc")
                                             ],
-                                            vec![sym("storex"), sym("i64"), sym("cur"), sym("b"), 8, 0, sym("acc")],
+                                            vec![sym("storex"), sym("i64"), sym("cur1"), sym("b"), 8, 0, sym("acc")],
                                             vec![
                                                 sym("set!"),
                                                 sym("acc"),
-                                                vec![sym("+"), sym("acc"), vec![sym("loadx"), sym("i64"), sym("cnts"), sym("b"), 8, 0]]
+                                                vec![sym("+"), sym("acc"), vec![sym("loadx"), sym("i64"), sym("cnts1"), sym("b"), 8, 0]]
                                             ],
                                             vec![sym("set!"), sym("b"), vec![sym("+"), sym("b"), 1]]
                                         ],
@@ -10200,6 +10218,7 @@ fn xa_air_rt_w1d_pvec_radix() -> Val {
                                                                 sym("ptr"),
                                                                 vec![sym("i64->ptr"), vec![sym("+"), vec![sym("val->i64"), sym("pvs_v")], 11]]
                                                             ],
+                                                            vec![sym("cur2"), sym("ptr"), vec![sym("i64->ptr"), sym("cur_i")]],
                                                             vec![sym("i"), sym("i64"), sym("lo")]
                                                         ],
                                                         vec![
@@ -10215,9 +10234,9 @@ fn xa_air_rt_w1d_pvec_radix() -> Val {
                                                                         vec![sym("*"), vec![sym("xor"), sym("k"), vec![sym("shr"), sym("k"), 32]], -7046029254386353131]
                                                                     ],
                                                                     vec![sym("b"), sym("i64"), vec![sym("shr"), sym("h"), 61]],
-                                                                    vec![sym("pos"), sym("i64"), vec![sym("loadx"), sym("i64"), sym("cur"), sym("b"), 8, 0]]
+                                                                    vec![sym("pos"), sym("i64"), vec![sym("loadx"), sym("i64"), sym("cur2"), sym("b"), 8, 0]]
                                                                 ],
-                                                                vec![sym("storex"), sym("i64"), sym("cur"), sym("b"), 8, 0, vec![sym("+"), sym("pos"), 1]],
+                                                                vec![sym("storex"), sym("i64"), sym("cur2"), sym("b"), 8, 0, vec![sym("+"), sym("pos"), 1]],
                                                                 vec![sym("storex"), sym("i64"), sym("dk"), sym("pos"), 8, 0, sym("k")],
                                                                 vec![
                                                                     sym("storex"),

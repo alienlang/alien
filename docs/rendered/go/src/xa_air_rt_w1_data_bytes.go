@@ -8777,7 +8777,7 @@ func xaAirRtW1dBytesCrcPvec() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), []any{alSym("and"), alSym("wv0"), 7}, 5},
-					[]any{alSym("tailcall"), "rt_w1d_err_len_type_val"},
+					[]any{alSym("tailcall"), "rt_w1d_err_len_type_val", alSym("v")},
 				},
 				[]any{
 					alSym("let*"),
@@ -8807,7 +8807,7 @@ func xaAirRtW1dBytesCrcPvec() any {
 					[]any{
 						alSym("if"),
 						[]any{alSym("<"), alSym("sh"), 0},
-						[]any{alSym("tailcall"), "rt_w1d_err_len_type_val"},
+						[]any{alSym("tailcall"), "rt_w1d_err_len_type_val", alSym("v")},
 					},
 					[]any{
 						alSym("if"),
@@ -9480,6 +9480,7 @@ func xaAirRtW1dPvecSel2() any {
 								alSym("let*"),
 								[]any{
 									[]any{alSym("sbuf"), alSym("ptr"), []any{alSym("alloca"), 16388}},
+									[]any{alSym("sbuf_i"), alSym("i64"), []any{alSym("ptr->i64"), alSym("sbuf")}},
 									[]any{
 										alSym("vp"),
 										alSym("ptr"),
@@ -9589,7 +9590,7 @@ func xaAirRtW1dPvecSel2() any {
 											[]any{
 												alSym("memcpy"),
 												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("p"), 16}},
-												alSym("sbuf"),
+												[]any{alSym("i64->ptr"), alSym("sbuf_i")},
 												alSym("nb"),
 											},
 										},
