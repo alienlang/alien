@@ -7,7 +7,9 @@
     WebHandler PureMiddleware
     CorsCfg corscfg-origins corscfg-methods corscfg-headers corscfg-credentials corscfg-max-age
     cors-cfg-build mw-cors
-    mw-security-headers
+    CspCfg make-cspcfg cspcfg-allow-wasm-eval cspcfg-dev-ws-port
+    default-csp-cfg wasm-csp-cfg csp-policy-str-opt
+    mw-security-headers mw-security-headers-opt mw-csp-header-wasm
     JwtAlgPin PinHs256 PinHs512 PinEd25519
     JwtProfile make-jwtprofile jwtprofile-alg jwtprofile-key jwtprofile-iss jwtprofile-aud jwtprofile-max-age
     jwt-profile-verify mw-jwt-auth
@@ -39,6 +41,20 @@
   ;; 2. Security Headers & Nonce CSP (Includes form-action 'self')
   ;; ---------------------------------------------------------------------------
 
+  ;; Explicit CSP profile configuration; allow-wasm-eval defaults to nil to preserve legacy CSP byte-for-byte.
+  (struct CspCfg
+    (allow-wasm-eval bool)
+    (dev-ws-port i64))
+
+  ;; Construct the default CspCfg (allow-wasm-eval = nil, dev-ws-port = 0).
+  (def default-csp-cfg () -> CspCfg
+    (make-cspcfg nil 0))
+
+  ;; Construct an opt-in Profile A Wasm CspCfg with optional loopback dev WebSocket port (0 disables dev WS).
+  (def wasm-csp-cfg ((dev-ws-port i64)) -> CspCfg
+    (let ((p (if (and (fx>= dev-ws-port 1) (fx<= dev-ws-port 65535)) dev-ws-port 0)))
+      (make-cspcfg t p)))
+
   ;; Build default Content-Security-Policy with optional validated per-request script nonce.
   (def- build-csp ((nonce str)) -> str
     (if (html/html-nonce-valid-p nonce)
@@ -46,18 +62,54 @@
            "' 'strict-dynamic'; object-src 'none'; base-uri 'none'; form-action 'self'")
       "default-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"))
 
-  ;; Attach hardened security headers and per-request CSP (plus HSTS when tls-p is truthy).
-  (def (mw-security-headers !e) ((tls-p bool)) -> (PureMiddleware !e) !e
+  ;; Build Profile A HTTP CSP for WebAssembly apps using 'wasm-unsafe-eval' (never 'unsafe-eval' or 'unsafe-inline').
+  (def- build-wasm-csp ((nonce str) (dev-ws-port i64)) -> str
+    (let* ((script-src (if (html/html-nonce-valid-p nonce)
+                         (cat "script-src 'nonce-" nonce "' 'strict-dynamic' 'wasm-unsafe-eval'")
+                         "script-src 'self' 'wasm-unsafe-eval'"))
+           (connect-src (if (and (fx>= dev-ws-port 1) (fx<= dev-ws-port 65535))
+                          (let ((ps (str dev-ws-port)))
+                            (cat "connect-src 'self' ws://127.0.0.1:" ps
+                                 " ws://localhost:" ps " ws://[::1]:" ps))
+                          "connect-src 'self'")))
+      (cat "default-src 'none'; " script-src "; " connect-src
+           "; img-src 'self' https:; style-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")))
+
+  ;; Compute the Content-Security-Policy header value for nonce under cfg (allow-wasm-eval=nil matches legacy CSP exactly).
+  (def csp-policy-str-opt ((nonce str) (cfg CspCfg)) -> str
+    (if (cspcfg-allow-wasm-eval cfg)
+      (build-wasm-csp nonce (cspcfg-dev-ws-port cfg))
+      (build-csp nonce)))
+
+  ;; Attach hardened security headers and configurable CSP to a handler response.
+  (def- apply-sec-headers ((r0 wt/WebResp) (env wt/ReqEnv) (tls-p bool) (cfg CspCfg)) -> wt/WebResp
+    (let* ((r1 (wt/resp-with-header r0 "x-content-type-options" "nosniff"))
+           (r2 (wt/resp-with-header r1 "x-frame-options" "DENY"))
+           (r3 (wt/resp-with-header r2 "referrer-policy" "strict-origin-when-cross-origin"))
+           (r4 (wt/resp-with-header r3 "content-security-policy" (csp-policy-str-opt (wt/reqenv-nonce env) cfg))))
+      (if tls-p
+        (wt/resp-with-header r4 "strict-transport-security" "max-age=63072000; includeSubDomains")
+        r4)))
+
+  ;; Attach hardened security headers and configurable CSP (plus HSTS when tls-p is truthy).
+  (def (mw-security-headers-opt !e) ((tls-p bool) (cfg CspCfg)) -> (PureMiddleware !e) !e
     (lambda ((next (WebHandler !e))) -> (WebHandler !e)
       (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-        (let* ((r0 (funcall next req env))
-               (r1 (wt/resp-with-header r0 "x-content-type-options" "nosniff"))
-               (r2 (wt/resp-with-header r1 "x-frame-options" "DENY"))
-               (r3 (wt/resp-with-header r2 "referrer-policy" "strict-origin-when-cross-origin"))
-               (r4 (wt/resp-with-header r3 "content-security-policy" (build-csp (wt/reqenv-nonce env)))))
-          (if tls-p
-            (wt/resp-with-header r4 "strict-transport-security" "max-age=63072000; includeSubDomains")
-            r4)))))
+        (apply-sec-headers (funcall next req env) env tls-p cfg))))
+
+  ;; Attach hardened security headers with explicit allow-wasm-eval boolean opt-in (nil preserves default CSP).
+  (def (mw-csp-header-wasm !e) ((tls-p bool) (allow-wasm-eval bool)) -> (PureMiddleware !e) !e
+    (let ((cfg (make-cspcfg allow-wasm-eval 0)))
+      (lambda ((next (WebHandler !e))) -> (WebHandler !e)
+        (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+          (apply-sec-headers (funcall next req env) env tls-p cfg)))))
+
+  ;; Attach hardened security headers and per-request CSP (plus HSTS when tls-p is truthy).
+  (def (mw-security-headers !e) ((tls-p bool)) -> (PureMiddleware !e) !e
+    (let ((cfg (default-csp-cfg)))
+      (lambda ((next (WebHandler !e))) -> (WebHandler !e)
+        (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+          (apply-sec-headers (funcall next req env) env tls-p cfg)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Fail-Closed CORS Middleware

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -3477,5 +3477,54 @@ pub fn xa_air_v_check_unique_blks_uses(blocks: Val, b: Val, nb: Val, in_edges_m:
 /// Convenience wrapper invoking xa-air-v-check-unique-blks-uses with an empty use-count map.
 pub fn xa_air_v_check_unique_blks(blocks: Val, b: Val, nb: Val, in_edges_m: Val, valtbl: Val, fn_name: Val, errs: Val) -> Val {
     xa_air_v_check_unique_blks_uses(blocks, b, nb, in_edges_m, valtbl, HashMap::new(), fn_name, errs)
+}
+
+/// Find the data label recorded for the identical source datum object `src` in bucket `ents`, scanning at most `lim`
+/// recent entries to stay linear on pathological identical-content tables, or nil.
+pub fn xa_air_l_ident_find(ents: Val, src: Val, lim: Val) -> Val {
+    if (ents.is_none() || (lim <= 0)) {
+        None
+    } else if al_eq(head(head(ents)), src) {
+        tail(head(ents))
+    } else {
+        xa_air_l_ident_find(tail(ents), src, al_wrap((lim - 1)))
+    }
+}
+
+/// Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
+/// O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
+pub fn xa_air_l_ident_bkey(kind: Val, payload: Val) -> Val {
+    if (kind == "vec") {
+        if al_truthy(&(xa_air_l_small_sexp_p(payload, None, 128))) {
+            concat("QV:", xa_std_format_sexp(payload))
+        } else {
+            concat("QVL:", number_to_string(payload.len()))
+        }
+    } else if al_truthy(&(xa_air_l_small_sexp_p(payload, None, 128))) {
+        concat("QP:", xa_std_format_sexp(payload))
+    } else if symbolp(head(payload)) {
+        concat("QPL:S:", symbol_to_string(head(payload)))
+    } else {
+        "QPL:"
+    }
+}
+
+/// Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
+/// content or coarse shape, checking the newest 256 entries), or allocate a fresh label preserving per-occurrence identity.
+pub fn xa_air_l_ident_data(pfx: Val, kind: Val, src: Val, payload: Val, st: Val) -> Val {
+    let tbl = xa_air_l_st_datatbl(st);
+    let bkey = xa_air_l_ident_bkey(kind, payload);
+    let ents = tbl.get(bkey);
+    let hit = xa_air_l_ident_find(ents, src, 256);
+    if (!hit.is_none()) {
+        cons(hit, st)
+    } else {
+        let did = xa_air_l_st_dataid(st);
+        let lbl = concat(pfx, number_to_string(did));
+        let ntbl = map_put(tbl, bkey, cons(cons(src, lbl), ents));
+        let ndata = cons(vec![lbl, kind, payload], xa_air_l_st_datarev(st));
+        let st1 = xa_air_l_st_set_data(st, ntbl, ndata, al_wrap((did + 1)));
+        cons(lbl, st1)
+    }
 }
 

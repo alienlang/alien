@@ -5098,9 +5098,10 @@ func xaAirOptLKindGuardFold(fn any) any {
 }
 
 // Public AIR-L Entry Points
-// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
-// availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-// and alloc coalescing, followed by natural-loop invariant code motion (xa-air-opt-licm-fn).
+// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
+// folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
+// merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
+// motion (xa-air-opt-licm-fn).
 func xaAirOptLFn(fn0 any) any {
 	return xaAirOptLicmFn(xaAirOptLFnCore(fn0))
 }
@@ -5120,21 +5121,24 @@ func xaAirOptLFnCore(fn0 any) any {
 	hasHcase := nth(3, sr)
 	tr := func() any { if (nb <= 1) { return alCons(srBlks, nil) }; return xaAirOptLJumpThreadCoreOpt(srBlks, hasHcase) }()
 	rr0 := func() any { if (alTruthy(alTail(tr)) || alTruthy(hasHcase)) { return nil }; return srRr }()
+	sp := func() any { if (nb <= 1) { return alCons(alHead(tr), nil) }; return xaAirOptLSbPosCore(alHead(tr), blkidx0, rr0, hasHnd, hasHcase) }()
+	tr0 := func() any { if alTruthy(alTail(sp)) { return xaAirOptLJumpThreadCoreOpt(alHead(sp), hasHcase) }; return alCons(alHead(sp), nil) }()
+	rr1 := func() any { if alTruthy(alTail(sp)) { return nil }; return rr0 }()
 	sc := func() any {
 		if (nb <= 1) {
 			return []any{
-				alHead(tr),
+				alHead(tr0),
 				blkidx0,
 				nil,
 				func() any { if (nb == 1) { return alCons([]any{0}, alPut(map[any]any{}, 0, 0)) }; return nil }(),
 			}
 		} else {
 			return xaAirOptLSimpCfgCore(
-				alHead(tr),
+				alHead(tr0),
 				blocks0,
 				blkidx0,
 				valtbl0,
-				rr0,
+				rr1,
 				alOr(hasHnd, func() any { return hasHcase }),
 				hasHcase,
 			)
@@ -5156,6 +5160,8 @@ func xaAirOptLFnCore(fn0 any) any {
 	cr := xaAirOptLCoalesceBlks(alHead(dr), 0, alLen(alHead(dr)), nil, nil)
 	if (alTruthy(srChg) ||
 		alTruthy(alTail(tr)) ||
+		alTruthy(alTail(sp)) ||
+		alTruthy(alTail(tr0)) ||
 		alTruthy(scChg) ||
 		alTruthy(nth(1, gv)) ||
 		alTruthy(alTail(tr1)) ||

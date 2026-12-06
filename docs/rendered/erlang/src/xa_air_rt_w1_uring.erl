@@ -3,7 +3,7 @@
 -export([xa_air_rt_w1u_data/0, xa_air_rt_w1u_lock_routine/0, xa_air_rt_w1u_unlock_routine/0, xa_air_rt_w1u_slot_addr_routine/0, xa_air_rt_w1u_fd_mmap_ro_routine/0, xa_air_rt_w1u_handle_decode_routine/0, xa_air_rt_w1u_fd_munmap_routine/0, xa_air_rt_w1u_fd_mmap_len_routine/0, xa_air_rt_w1u_check_range_routine/0, xa_air_rt_w1u_acquire_reader_routine/0, xa_air_rt_w1u_release_reader_routine/0, xa_air_rt_w1u_fd_mmap_read_u8_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f64_vec_routine/0, xa_air_rt_w1u_uring_probe_routine/0, xa_air_rt_w1u_pwrite_fallback_routine/0, xa_air_rt_w1u_pread_fallback_routine/0, xa_air_rt_w1u_uring_submit_routine/0, xa_air_rt_w1u_check_vec_routine/0, xa_air_rt_w1u_uring_batch_pwrite_routine/0, xa_air_rt_w1u_uring_batch_pread_u8_routine/0, xa_air_rt_w1u_routines/0]).
 
 %% Returns static data forms for uring/mmap error strings.
-%% The 8200-byte spinlock-protected slot table (rt_mmap_tab) is emitted via xa_comp_mod.aln.
+%% The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
 xa_air_rt_w1u_data() ->
     [
         [data, "rt_d_w1u_bad_vec", "string", "uring: expected vec"],
@@ -96,7 +96,7 @@ xa_air_rt_w1u_fd_mmap_ro_routine() ->
                     ['if', ['!=', src, 0], [ret, ['fix-word', [shl, -22, 3]]]],
                     [
                         'let',
-                        [[st_size, i64, [load, i64, st, 24]]],
+                        [[st_size, i64, [load, i64, st, 8]]],
                         [
                             'if',
                             ['or', ['<=', st_size, 0], ['u>', moff, st_size], ['u>', mlen, ['-', st_size, moff]]],

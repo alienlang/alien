@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_nonzero_imm_p/1, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/8, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/4, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_keep/3, xa_air_opt_licm_dst_set/2, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_move_defs/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_selftest/0]).
+-export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/8, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/3, xa_air_opt_licm_dst_set/2, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_move_defs/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_r2_src/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_st_r2_checks/1, xa_air_opt_licm_selftest/0]).
 
 %% Normalizes an AIR opcode (string or symbol) to its string spelling.
 xa_air_opt_licm_opstr(Op) ->
@@ -93,13 +93,43 @@ xa_air_opt_licm_no_vars_p(Args) ->
         end
     end.
 
-%% True when the divisor operand of a division is an integer immediate other than zero.
-xa_air_opt_licm_nonzero_imm_p(Opnd) ->
-    ((is_list(Opnd) andalso Opnd =/= []) andalso
+%% Bit mask of an integer type narrower than 64 bits, 0 for `i64` (full width) and -1 for any other type.
+xa_air_opt_licm_width_mask(Dty) ->
+    case (Dty =:= "i8") of
+        true -> 255;
+        false -> case (Dty =:= "i16") of
+            true -> 65535;
+            false -> case (Dty =:= "i32") of
+                true -> 4294967295;
+                false -> case (Dty =:= "i64") of
+                    true -> 0;
+                    false -> -1
+                end
+            end
+        end
+    end.
+
+%% True when the divisor operand of a `dty` division is an integer immediate that stays non-zero after truncation
+%% to the `dty` width (so `(i 256)` divides an `i8` by zero and is rejected). Non-integer types, float immediates
+%% and narrow-type immediates outside +-2^32 are conservatively rejected.
+xa_air_opt_licm_nonzero_imm_p(Opnd, Dty) ->
+    Mask = xa_air_opt_licm_width_mask(Dty),
+    N = case ((is_list(Opnd) andalso Opnd =/= []) andalso
         (al_car(Opnd) =:= 'imm-i') andalso
-        al_pairp(al_cdr(Opnd)) andalso
-        is_number(al_nth(1, Opnd)) andalso
-        (not (al_nth(1, Opnd) == 0))).
+        al_pairp(al_cdr(Opnd))) of
+        true -> al_nth(1, Opnd);
+        false -> nil
+    end,
+    case ((not is_number(N)) orelse is_float(N) orelse (Mask =:= -1)) of
+        true -> nil;
+        false -> case (Mask =:= 0) of
+            true -> (not (N == 0));
+            false -> case ((N < -4294967296) orelse (N > 4294967296)) of
+                true -> nil;
+                false -> (not ((N band Mask) =:= 0))
+            end
+        end
+    end.
 
 %% True when an item list (attributes, facts) contains a bare or keyed entry named `key`.
 xa_air_opt_licm_tag_p(Items, Key) ->
@@ -630,7 +660,7 @@ xa_air_opt_licm_all_stable_p(Origs, Mapped, Cx) ->
     end.
 
 %% True when the opcode class and loop summary allow executing the instruction once in the preheader.
-xa_air_opt_licm_class_ok_p(Cls, Args, Cx, PrefixOk) ->
+xa_air_opt_licm_class_ok_p(Cls, Args, Dty, Cx, PrefixOk) ->
     case (Cls =:= pure) of
         true -> true;
         false -> case (Cls =:= 'div') of
@@ -638,7 +668,7 @@ xa_air_opt_licm_class_ok_p(Cls, Args, Cx, PrefixOk) ->
                 true ->
                     case al_pairp(al_cdr(Args)) of
                         true ->
-                            xa_air_opt_licm_nonzero_imm_p(al_nth(1, Args));
+                            xa_air_opt_licm_nonzero_imm_p(al_nth(1, Args), Dty);
                         false -> nil
                     end;
                 false -> nil
@@ -691,7 +721,7 @@ xa_air_opt_licm_cand_op(Ins, Dsts, Dty, Op, Cx, Sel, PrefixOk) ->
     Cls = xa_air_opt_licm_op_class(Op),
     Args = xa_air_inst_args(Ins),
     case ((Cls =:= nil orelse Cls =:= []) orelse
-        (not al_truthy(xa_air_opt_licm_class_ok_p(Cls, Args, Cx, PrefixOk))) orelse
+        (not al_truthy(xa_air_opt_licm_class_ok_p(Cls, Args, Dty, Cx, PrefixOk))) orelse
         (not al_truthy(xa_air_opt_licm_facts_ok_p(xa_air_inst_facts(Ins), Cx, Sel)))) of
         true -> nil;
         false ->
@@ -779,23 +809,46 @@ xa_air_opt_licm_add_uses(Args, Need) ->
         end
     end.
 
+%% Adds the variables named by `len-of` facts to a name set (a hoisted fact must keep its referent dominating it).
+xa_air_opt_licm_add_fact_uses(Facts, Need) ->
+    case (Facts =:= nil orelse Facts =:= []) of
+        true -> Need;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            (al_car(al_car(Facts)) =:= "len-of") andalso
+            al_pairp(al_cdr(al_car(Facts)))) of
+            true -> xa_air_opt_licm_add_fact_uses(al_cdr(Facts), al_put(Need, al_nth(1, al_car(Facts)), true));
+            false -> xa_air_opt_licm_add_fact_uses(al_cdr(Facts), Need)
+        end
+    end.
+
 %% Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
-%% kept instruction uses them. Returns the kept instructions in original order.
+%% kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
+%% later kept load move ahead of it. Returns the kept instructions in original order.
 xa_air_opt_licm_keep(SelRev, Need, Acc) ->
     case (SelRev =:= nil orelse SelRev =:= []) of
         true -> Acc;
         false ->
             Ins = al_car(SelRev),
             Args = xa_air_inst_args(Ins),
+            Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
             Dn = al_nth(0, al_car(xa_air_inst_dsts(Ins))),
-            Free = case xa_air_opt_licm_no_vars_p(Args) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xa_air_opt_licm_free_op_p(xa_air_opt_licm_opstr(xa_air_inst_op(Ins)))
+            Free = case (not (xa_air_opt_licm_op_class(Op) =:= load)) of
+                true ->
+                    case xa_air_opt_licm_no_vars_p(Args) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_air_opt_licm_free_op_p(Op)
+                    end;
+                false -> nil
             end,
             case (al_truthy(Free) andalso (not maps:is_key(Dn, Need))) of
                 true -> xa_air_opt_licm_keep(al_cdr(SelRev), Need, Acc);
-                false -> xa_air_opt_licm_keep(al_cdr(SelRev), xa_air_opt_licm_add_uses(Args, Need), al_cons(Ins, Acc))
+                false ->
+                    xa_air_opt_licm_keep(
+                        al_cdr(SelRev),
+                        xa_air_opt_licm_add_fact_uses(xa_air_inst_facts(Ins), xa_air_opt_licm_add_uses(Args, Need)),
+                        al_cons(Ins, Acc)
+                    )
             end
     end.
 
@@ -1229,9 +1282,14 @@ xa_air_opt_licm_st_pos_src() ->
 xa_air_opt_licm_st_neg_src() ->
     ("  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n" ++ "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n" ++ "  (func licm_div ((n i64) (d i64)) -> (i64)\n" ++ "    (attrs (effects trap div))\n" ++ "    (block entry ((n i64) (d i64))\n" ++ "      (jump (hdr (i 0) (i 0))))\n" ++ "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c chk done))\n" ++ "    (block chk ()\n" ++ "      (= (nz b1) (l.ne d (i 0)))\n" ++ "      (br nz dv skip))\n" ++ "    (block dv ()\n" ++ "      (= (qd i64) (l.sdiv n d))\n" ++ "      (= (q0 i64) (l.sdiv n (i 0)))\n" ++ "      (= (s i64) (l.add qd q0))\n" ++ "      (jump (lt s)))\n" ++ "    (block skip ()\n" ++ "      (jump (lt acc)))\n" ++ "    (block lt ((a2 i64))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func licm_store ((p ptr) (n i64)) -> (i64)\n" ++ "    (attrs (effects read write div))\n" ++ "    (block entry ((p ptr) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (ln i64) (l.load (type i64) p (i 8)))\n" ++ "      (= (c b1) (l.lt i ln))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (l.store (type i64) p (i 8) i)\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n" ++ "  (func licm_call ((x val) (fx val (fix)) (n i64)) -> (i64)\n" ++ "    (attrs (effects read alloc move hp trap div))\n" ++ "    (block entry ((x val) (fx val (fix)) (n i64))\n" ++ "      (jump (hdr (i 0) (i 0))))\n" ++ "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" ++ "      (= (ln i64) (l.load (type i64) x (i 7)))\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (xb i64) (l.val.bits x))\n" ++ "      (= (xm i64) (l.and xb (i 4095)))\n" ++ "      (= (fb i64) (l.val.bits fx))\n" ++ "      (= (fm i64) (l.sar fb (i 3)))\n" ++ "      (= (r val) (call helper x))\n" ++ "      (= (s1 i64) (l.add acc xm))\n" ++ "      (= (s2 i64) (l.add s1 fm))\n" ++ "      (= (s i64) (l.add s2 ln))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 s)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func licm_nopre ((n i64) (k i64) (f b1)) -> (i64)\n" ++ "    (attrs (effects div))\n" ++ "    (block entry ((n i64) (k i64) (f b1))\n" ++ "      (br f a b))\n" ++ "    (block a ()\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block b ()\n" ++ "      (jump (hdr (i 1))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (kk i64) (l.mul k (i 7)))\n" ++ "      (= (i2 i64) (l.add i kk))\n" ++ "      (= (c b1) (l.lt i2 n))\n" ++ "      (br c (hdr i2) done))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n").
 
+%% Round-2 regression fixtures: narrow divisors that truncate to zero, a hoisted `len-of` fact whose referent is a
+%% free re-tag, and an all-immediate header load ahead of a variable header load.
+xa_air_opt_licm_st_r2_src() ->
+    ("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n" ++ "    (attrs (effects trap div))\n" ++ "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (q8 i8) (l.sdiv x8 (i 256)))\n" ++ "      (= (q16 i16) (l.udiv x16 (i 65536)))\n" ++ "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n" ++ "      (= (q8n i8) (l.urem x8 (i -256)))\n" ++ "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n" ++ "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n" ++ "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n" ++ "    (attrs (effects div))\n" ++ "    (block entry ((x val) (k i64) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (xb i64) (l.val.bits x))\n" ++ "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n" ++ "      (= (i2 i64) (l.add i y))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n" ++ "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n" ++ "    (attrs (effects read div))\n" ++ "    (block entry ((p ptr) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n" ++ "      (= (ln i64) (l.load (type i64) p (i 8)))\n" ++ "      (= (c b1) (l.lt i ln))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n").
+
 %% Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 xa_air_opt_licm_st_mod() ->
-    Src = ("(air-module licm_st (attrs privileged)\n" ++ (xa_air_opt_licm_st_pos_src() ++ (xa_air_opt_licm_st_neg_src() ++ ")\n"))),
+    Src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" ++ (xa_air_opt_licm_st_pos_src() ++ (xa_air_opt_licm_st_neg_src() ++ (xa_air_opt_licm_st_r2_src() ++ ")\n")))),
     Pr = xa_air_parse_str(Src),
     case al_truthy(xa_air_err_p(Pr)) of
         true -> nil;
@@ -1250,6 +1308,37 @@ xa_air_opt_licm_st_at_p(M, Fname, Dn, Bname) ->
             true -> xa_air_blk_name(al_at(xa_air_fn_blocks(Fn), 0));
             false -> Bname
         end)).
+
+%% Round-2 checks over the transformed module `m`: truncated-zero divisors stay, non-zero ones move, a `len-of`
+%% referent moves with its user, and an immediate header load stays ordered before the variable load it precedes.
+xa_air_opt_licm_st_r2_checks(M) ->
+    [
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_divw", "q8", "body"), "licm-div-i8-256"),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_divw", "q16", "body"),
+            "licm-div-i16-65536"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_divw", "q32", "body"),
+            "licm-div-i32-2^32"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_divw", "q8n", "body"),
+            "licm-div-i8-neg256"
+        ),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_divw", "q8ok", "entry"), "licm-div-i8-3"),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_divw", "q64ok", "entry"),
+            "licm-div-i64-2^32"
+        ),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_lenof", "y", "entry"), "licm-lenof-user"),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_lenof", "xb", "entry"),
+            "licm-lenof-referent"
+        ),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_ldimm", "g", "entry"), "licm-ldimm-kept"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_ldimm", "ln", "entry"), "licm-ldimm-next")
+    ].
 
 %% Runs the LICM self-test: positive hoists land in the expected preheaders, every negative stays put, and the
 %% transformed module passes the privileged AIR verifier. Returns nil on success or a list of failing check names.
@@ -1305,7 +1394,7 @@ xa_air_opt_licm_selftest() ->
                 xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
                 xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_nopre", "kk", "hdr"), "licm-no-preheader")
             ],
-            xa_air_opt_licm_st_fails(Checks, nil)
+            xa_air_opt_licm_st_fails((Checks ++ xa_air_opt_licm_st_r2_checks(M)), nil)
     end.
 
 %% Alien semantics helpers

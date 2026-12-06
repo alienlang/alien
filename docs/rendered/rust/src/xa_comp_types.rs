@@ -1542,7 +1542,11 @@ pub fn xa_strbuf_update_p(hn: Val, argc: Val) -> Val {
         } else {
             None
         },
-        || ((argc == 4) && (hn == "strbuf-push-slice!"))
+        || if (argc == (if (hn == "strbuf-push-backref!") { 3 } else { 4 })) {
+            xa_str_in(hn, "strbuf-push-slice!", "strbuf-push-backref!")
+        } else {
+            None
+        }
     )
 }
 

@@ -8,6 +8,7 @@
   (import exp.ml.num :as num)
   (import exp.ml.shape :as sh)
   (import exp.ml.tensor :as ten)
+  (import exp.ml.shape_fast :as shf)
   (export t-neg t-abs t-exp t-log t-sqrt t-rsqrt t-tanh t-sigmoid
           t-relu t-silu t-gelu t-sin t-cos t-cast
           t-add t-sub t-mul t-div t-pow t-max t-min
@@ -29,7 +30,7 @@
           ;; CR1-W3 end
           t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa t-decode-attention
           t-gelu-tanh-cached t-decode-attention-cached
-          CpuFusion tensor-cpu-fusion cpufusion-verb cpufusion-inputs cpufusion-args with-cpu-fusion)
+          CpuFusion make-cpufusion tensor-cpu-fusion cpufusion-verb cpufusion-inputs cpufusion-args with-cpu-fusion)
 
   ;; Optional eager CPU lowering. Portable consumers still see the complete primitive op.
   (struct CpuFusion (verb sym) (inputs (list (? ten/Tensor))) (args (list any)))
@@ -112,20 +113,35 @@
       ((fx= (car a) (car b)) (list-i64-eq (cdr a) (cdr b)))
       (t nil)))
 
-  ;; Reuses a validated input shape for scalar/equal broadcasts instead of reversing both shapes.
+  ;; Returns the last element of a non-empty list of i64.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; Builds (0 ... 0 tail-s) of length (length target) for 1D-to-ND right-aligned bias expand.
+  (def- bias-expand-strides ((target (list i64)) (tail-s i64)) -> (list i64)
+    (if (null (cdr target))
+      (list tail-s)
+      (cons 0 (bias-expand-strides (cdr target) tail-s))))
+
+  ;; Reuses a validated input shape for scalar/equal/1D-bias broadcasts instead of reversing both shapes.
   (def- broadcast-shape ((fn-name str) (a (list i64)) (b (list i64))) -> (list i64)
-    (if (or (null a) (null b) (list-i64-eq a b))
-      (let ((shape (if (null a) b a)))
-        (if (ten/fast-shape-valid-p shape) shape
-          (error (cat fn-name ": broadcast: invalid input shape"))))
-      (unwrap-shape fn-name (ten/fast-shape-broadcast a b))))
+    (cond
+      ((or (null a) (null b) (list-i64-eq a b))
+       (let ((shape (if (null a) b a)))
+         (if (shf/fast-shape-valid-p shape) shape
+           (error (cat fn-name ": broadcast: invalid input shape")))))
+      ((and (pairp a) (pairp b) (null (cdr b)) (fx= (car b) (last-i64 a)) (shf/fast-shape-valid-p a))
+       a)
+      ((and (pairp b) (pairp a) (null (cdr a)) (fx= (car a) (last-i64 b)) (shf/fast-shape-valid-p b))
+       b)
+      (t (unwrap-shape fn-name (shf/fast-shape-broadcast a b)))))
 
   ;; Builds a zero stride for each target axis of a rank-zero view.
   (def- zero-strides ((shape (list i64)) (out (list i64))) -> (list i64)
     (if (null shape) out
       (zero-strides (cdr shape) (cons 0 out))))
 
-  ;; Expands to an already validated shape, preserving the canonical scalar-view ID.
+  ;; Expands to an already validated shape, fast-pathing equal, scalar, and 1D right-aligned bias views.
   (def- maybe-expand ((x ten/Tensor) (target-shape (list i64))) -> ten/Tensor
     (let ((shape (ten/tensor-shape x)))
       (cond
@@ -133,11 +149,18 @@
         ((and (null shape) (null (ten/tensor-strides x)))
          (ten/make-view-tensor 'expand x target-shape (zero-strides target-shape nil)
                                (ten/tensor-offset x) (list target-shape)))
+        ((and (pairp shape) (null (cdr shape)) (pairp target-shape)
+              (fx= (car shape) (last-i64 target-shape)))
+         (let ((st (ten/tensor-strides x)))
+           (if (and (pairp st) (null (cdr st)) (fx>= (car st) 0) (fx<= (car st) 1152921504606846975))
+             (ten/make-view-tensor 'expand x target-shape (bias-expand-strides target-shape (car st))
+                                   (ten/tensor-offset x) (list target-shape))
+             (ten/t-expand x target-shape))))
         (t (ten/t-expand x target-shape)))))
 
   ;; Builds a unary op Tensor preserving input dtype and shape.
   (def- make-unary ((op sym) (x ten/Tensor)) -> ten/Tensor
-    (ten/make-op-tensor op (ten/tensor-dtype x) (ten/tensor-shape x) (list x) '()))
+    (ten/make-op-tensor-raw op (ten/tensor-dtype x) (ten/tensor-shape x) (list x) '()))
 
   ;; Builds a float-only unary op Tensor, validating that input has float dtype.
   (def- make-float-unary ((fn-name str) (op sym) (x ten/Tensor)) -> ten/Tensor
@@ -155,11 +178,11 @@
                (sb (ten/tensor-shape b))
                (out-dt (if (null out-dt-override) dta out-dt-override)))
           (if (list-i64-eq sa sb)
-            (ten/make-op-tensor op out-dt sa (list a b) '())
+            (ten/make-op-tensor-raw op out-dt sa (list a b) '())
             (let* ((out-shape (broadcast-shape fn-name sa sb))
                    (ae (maybe-expand a out-shape))
                    (be (maybe-expand b out-shape)))
-              (ten/make-op-tensor op out-dt out-shape (list ae be) '())))))))
+              (ten/make-op-tensor-raw op out-dt out-shape (list ae be) '())))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unary ops
@@ -223,7 +246,7 @@
       ((not (valid-dtype-p target-dtype))
        (error "t-cast: unsupported target dtype"))
       ((eq (ten/tensor-dtype x) target-dtype) x)
-      (t (ten/make-op-tensor 'cast target-dtype (ten/tensor-shape x) (list x) (list target-dtype)))))
+      (t (ten/make-op-tensor-raw 'cast target-dtype (ten/tensor-shape x) (list x) (list target-dtype)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Binary and ternary elementwise ops (with right-aligned broadcast)
@@ -296,11 +319,63 @@
               (ce (maybe-expand cond-t out-sh))
               (xe (maybe-expand x out-sh))
               (ye (maybe-expand y out-sh)))
-         (ten/make-op-tensor 'where (ten/tensor-dtype x) out-sh (list ce xe ye) '())))))
+         (ten/make-op-tensor-raw 'where (ten/tensor-dtype x) out-sh (list ce xe ye) '())))))
 
   ;; ---------------------------------------------------------------------------
   ;; Linear algebra
   ;; ---------------------------------------------------------------------------
+
+  ;; Fast matmul output shape for common valid rank-2/3/4 patterns; nil defers to fast-shape-matmul.
+  (def- fast-matmul-out-shape ((sa (list i64)) (sb (list i64))) -> (? (list i64))
+    (if (or (null sa) (null (cdr sa)) (null sb) (null (cdr sb)))
+      nil
+      (let ((a0 (car sa))
+            (ar1 (cdr sa))
+            (b0 (car sb))
+            (br1 (cdr sb)))
+        (cond
+          ((null (cdr br1))
+           ;; Rank-2 RHS (k, n): covers 2D x 2D, 3D x 2D, and 4D x 2D projections.
+           (let ((k b0) (n (car br1)))
+             (cond
+               ((or (fx< k 0) (fx>= k 1073741824) (fx< n 0) (fx>= n 1073741824)) nil)
+               ((null (cdr ar1))
+                (let ((m a0) (ka (car ar1)))
+                  (if (and (fx= ka k) (fx>= m 0) (fx< m 1073741824)
+                           (fx<= (fx* m k) 1125899906842623) (fx<= (fx* k n) 1125899906842623)
+                           (fx<= (fx* m n) 1125899906842623))
+                    (list m n) nil)))
+               ((null (cdr (cdr ar1)))
+                ;; Zero batch or output dims defer to shf/fast-shape-matmul: shape validity bounds only the
+                ;; product of the positive dims, which a 0 factor would hide from the checks below.
+                (let ((a1 (car ar1)) (ka (cadr ar1)))
+                  (if (and (fx= ka k) (fx> a0 0) (fx< a0 1073741824) (fx> a1 0) (fx< a1 1073741824)
+                           (fx> n 0) (fx<= (fx* k n) 1125899906842623))
+                    (let ((bm (fx* a0 a1)))
+                      (if (and (fx< bm 1073741824) (fx<= (fx* bm k) 1125899906842623)
+                               (fx<= (fx* bm n) 1125899906842623))
+                        (list a0 a1 n) nil))
+                    nil)))
+               (t nil))))
+          ;; Rank-4 x Rank-4 matching batch (B, H, M, K) @ (B, H, K, N) for attention.
+          ((and (pairp (cdr ar1)) (pairp (cddr ar1)) (null (cdr (cddr ar1)))
+                (pairp (cdr br1)) (pairp (cddr br1)) (null (cdr (cddr br1))))
+           (let ((ah (car ar1)) (m (cadr ar1)) (ka (car (cddr ar1)))
+                 (bh (car br1)) (kb (cadr br1)) (n (car (cddr br1))))
+             (if (and (fx= a0 b0) (fx= ah bh) (fx= ka kb)
+                      (fx> a0 0) (fx< a0 1073741824) (fx> ah 0) (fx< ah 1073741824)
+                      (fx> m 0) (fx< m 1073741824) (fx>= ka 0) (fx< ka 1073741824)
+                      (fx> n 0) (fx< n 1073741824))
+               (let ((bh-p (fx* a0 ah)))
+                 (if (and (fx< bh-p 1073741824)
+                          (fx< (fx* m ka) 1073741824) (fx< (fx* ka n) 1073741824)
+                          (fx< (fx* m n) 1073741824)
+                          (fx<= (fx* bh-p (fx* m ka)) 1125899906842623)
+                          (fx<= (fx* bh-p (fx* ka n)) 1125899906842623)
+                          (fx<= (fx* bh-p (fx* m n)) 1125899906842623))
+                   (list a0 ah m n) nil))
+               nil)))
+          (t nil)))))
 
   ;; 2D or batched ND matrix multiplication with broadcast leading batch dimensions.
   (def t-matmul ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
@@ -312,8 +387,10 @@
         ((not (float-dtype-p dta))
          (error "t-matmul: requires floating-point tensors"))
         (t
-         (let* ((info (unwrap-shape "t-matmul" (ten/fast-shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
-                (out-shape (car info)))
+         (let* ((fast-out (fast-matmul-out-shape (ten/tensor-shape a) (ten/tensor-shape b)))
+                (out-shape (if (null fast-out)
+                             (car (unwrap-shape "t-matmul" (shf/fast-shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
+                             fast-out)))
            (ten/make-op-tensor 'matmul dta out-shape (list a b) '()))))))
 
   ;; 3D batched matrix multiplication (B, M, K) @ (B, K, N) -> (B, M, N).
@@ -335,7 +412,11 @@
          (error "t-bmm: inner dimension mismatch"))
         (t
          (let* ((out-shape (list (car sa) (nth-i64 sa 1) (nth-i64 sb 2))))
-           (ten/make-op-tensor 'bmm dta out-shape (list a b) '()))))))
+           (ten/make-op-tensor-raw 'bmm dta out-shape (list a b) '()))))))
+
+  ;; Returns t iff x has 1D shape (n).
+  (def- shape-1d-eq-p ((sh (list i64)) (n i64)) -> bool
+    (and (pairp sh) (null (cdr sh)) (fx= (car sh) n)))
 
   ;; Linear layer: x @ transpose(w, -2, -1) + bias (when bias is non-nil).
   (def t-linear ((x ten/Tensor) (w ten/Tensor) (bias any)) -> ten/Tensor
@@ -343,11 +424,12 @@
            (y (t-matmul x wt))
            (out (if (null bias) y (t-add y bias)))
            (ws (ten/tensor-shape w)))
-      (if (and (eq (ten/tensor-dtype x) 'f32) (fx= (ten/tensor-rank w) 2)
+      (if (and (eq (ten/tensor-dtype x) 'f32)
+               (pairp ws) (pairp (cdr ws)) (null (cddr ws))
                ;; A low-rank effective weight rewrites this matmul into an add. Do not densify it.
                (eq (cadr (ten/tensor-node y)) 'matmul)
                (fx> (car ws) 0) (fx> (cadr ws) 0)
-               (or (null bias) (equal (ten/tensor-shape bias) (list (car ws)))))
+               (or (null bias) (shape-1d-eq-p (ten/tensor-shape bias) (car ws))))
         (let* ((k (cadr ws))
                (m (fx/ (ten/tensor-numel x) k)))
           (if (fx> m 0)
@@ -378,23 +460,35 @@
   (def t-proj ((x ten/Tensor) (w ten/Tensor) (bias any) (res any) (trans-w bool)) -> ten/Tensor
     (let* ((y (if trans-w (t-linear x w bias) (t-matmul x w)))
            (yb (if (or trans-w (null bias)) y (t-add y bias)))
-           (out (if (null res) yb (t-add res yb)))
+           (yb-sh (ten/tensor-shape yb))
+           (yb-dt (ten/tensor-dtype yb))
+           (out (cond
+                  ((null res) yb)
+                  ((and (eq (ten/tensor-dtype res) yb-dt) (list-i64-eq (ten/tensor-shape res) yb-sh))
+                   (ten/make-op-tensor-raw 'add yb-dt yb-sh (list res yb) '()))
+                  (t (t-add res yb))))
            (ws (ten/tensor-shape w))
-           (rank2 (fx= (length ws) 2))
+           (rank2 (and (pairp ws) (pairp (cdr ws)) (null (cddr ws))))
            (k (if rank2 (if trans-w (cadr ws) (car ws)) 0))
            (n (if rank2 (if trans-w (car ws) (cadr ws)) 0))
-           (m (if (fx> k 0) (fx/ (ten/tensor-numel x) k) 0))
+           (xsh (ten/tensor-shape x))
+           (m (cond
+                ((fx<= k 0) 0)
+                ((and (pairp xsh) (pairp (cdr xsh)) (null (cddr xsh))) (car xsh))
+                ((and (pairp xsh) (pairp (cdr xsh)) (pairp (cddr xsh)) (null (cdr (cddr xsh))))
+                 (fx* (car xsh) (cadr xsh)))
+                (t (fx/ (ten/tensor-numel x) k))))
            (mm (if (null bias) yb (car (op-inputs-of yb 'add)))))
       (if (and (or (not (null res)) (not (null bias)))
                (not (and trans-w (null res)))
                (eq (ten/tensor-dtype x) 'f32) (eq (ten/tensor-dtype w) 'f32)
-               (fx>= (ten/tensor-rank x) 2) (fx> k 0) (fx> n 0) (fx> m 0)
+               (pairp xsh) (pairp (cdr xsh)) (fx> k 0) (fx> n 0) (fx> m 0)
                (not (null mm)) (plain-proj-matmul-p mm x w trans-w)
                (or (null bias)
-                   (and (eq (ten/tensor-dtype bias) 'f32) (list-i64-eq (ten/tensor-shape bias) (list n))))
+                   (and (eq (ten/tensor-dtype bias) 'f32) (shape-1d-eq-p (ten/tensor-shape bias) n)))
                (or (null res)
                    (and (eq (ten/tensor-dtype res) 'f32)
-                        (list-i64-eq (ten/tensor-shape res) (ten/tensor-shape yb)))))
+                        (list-i64-eq (ten/tensor-shape res) yb-sh))))
         (with-cpu-fusion out 'gemm-epi (list x w bias res) (list m n k nil trans-w))
         out)))
 
@@ -408,14 +502,51 @@
 
   ;; Builds a reduction from validated single-axis shape information.
   (def- reduce-axis ((op sym) (x ten/Tensor) (info any) (keepdim bool)) -> ten/Tensor
-    (ten/make-op-tensor op (ten/tensor-dtype x) (car info) (list x) (list (cadr info) keepdim)))
+    (ten/make-op-tensor-raw op (ten/tensor-dtype x) (car info) (list x) (list (cadr info) keepdim)))
+
+  ;; Fast last-axis keepdim=t shape info (out-shape norm-axis outer axis-len 1) for rank 1..4; nil defers.
+  (def- fast-reduce-last-keepdim ((sh (list i64))) -> any
+    (if (or (null sh) (not (shf/fast-shape-valid-p sh)))
+      nil
+      (let ((d0 (car sh)) (r1 (cdr sh)))
+        (if (null r1)
+          (list '(1) 0 1 d0 1)
+          (let ((d1 (car r1)) (r2 (cdr r1)))
+            (if (null r2)
+              (list (list d0 1) 1 d0 d1 1)
+              (let ((d2 (car r2)) (r3 (cdr r2)))
+                (if (null r3)
+                  (if (and (fx< d0 1073741824) (fx< d1 1073741824))
+                    (list (list d0 d1 1) 2 (fx* d0 d1) d2 1) nil)
+                  (let ((d3 (car r3)) (r4 (cdr r3)))
+                    (if (and (null r4) (fx< d0 1073741824) (fx< d1 1073741824) (fx< d2 1073741824))
+                      (let ((p0 (fx* d0 d1)))
+                        (if (fx< p0 1073741824)
+                          (list (list d0 d1 d2 1) 3 (fx* p0 d2) d3 1) nil))
+                      nil))))))))))
+
+  ;; Replaces the last stride in a non-empty stride list with 0 for last-axis keepdim broadcast.
+  (def- zero-last-stride ((st (list i64))) -> (list i64)
+    (if (null (cdr st))
+      '(0)
+      (cons (car st) (zero-last-stride (cdr st)))))
+
+  ;; Expands a last-axis keepdim=t tensor m back to xsh with identical view ID to maybe-expand.
+  (def- expand-last-keepdim ((m ten/Tensor) (xsh (list i64)) (last-dim i64)) -> ten/Tensor
+    (if (fx= last-dim 1)
+      m
+      (ten/make-view-tensor 'expand m xsh (zero-last-stride (ten/tensor-strides m))
+                            (ten/tensor-offset m) (list xsh))))
 
   ;; Builds a sum or reduce-max reduction Tensor along axis (or all axes when axis is nil).
   (def- make-reduce ((fn-name str) (op sym) (x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
     (if (null axis)
       (let ((shape (if keepdim (singleton-shape (ten/tensor-shape x) nil) nil)))
-        (ten/make-op-tensor op (ten/tensor-dtype x) shape (list x) (list nil keepdim)))
-      (reduce-axis op x (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis keepdim)) keepdim)))
+        (ten/make-op-tensor-raw op (ten/tensor-dtype x) shape (list x) (list nil keepdim)))
+      (let ((fast (if (and keepdim (equal axis -1)) (fast-reduce-last-keepdim (ten/tensor-shape x)) nil)))
+        (reduce-axis op x
+                     (if (null fast) (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis keepdim)) fast)
+                     keepdim))))
 
   ;; Sums along one axis, or all axes when axis is nil.
   ;; keepdim retains each reduced axis at size 1; without it a full reduction is rank 0.
@@ -428,7 +559,12 @@
     (let* ((dt (ten/tensor-dtype x)))
       (if (not (float-dtype-p dt))
         (error "t-mean: requires floating-point tensor")
-        (let* ((info (if (null axis) nil (unwrap-shape "t-sum" (sh/shape-reduce (ten/tensor-shape x) axis keepdim))))
+        (let* ((fast (if (and (not (null axis)) keepdim (equal axis -1))
+                       (fast-reduce-last-keepdim (ten/tensor-shape x)) nil))
+               (info (cond
+                       ((null axis) nil)
+                       ((not (null fast)) fast)
+                       (t (unwrap-shape "t-sum" (sh/shape-reduce (ten/tensor-shape x) axis keepdim)))))
                (s (if (null info) (t-sum x nil keepdim) (reduce-axis 'sum x info keepdim)))
                (count (if (null info) (ten/tensor-numel x) (nth 3 info)))
                (denom (ten/tensor-full '() dt (f64 count))))
@@ -452,7 +588,7 @@
        (error "t-embedding: ids must have integer dtype ('i32 or 'i64)"))
       (t
        (let* ((out-shape (append-i64 (ten/tensor-shape ids) (cdr (ten/tensor-shape table)))))
-         (ten/make-op-tensor 'gather (ten/tensor-dtype table) out-shape (list table ids) '())))))
+         (ten/make-op-tensor-raw 'gather (ten/tensor-dtype table) out-shape (list table ids) '())))))
 
   ;; Scatters and adds src rows into a zero-initialized (rows, cols) Tensor at idx positions.
   (def t-scatter-add ((rows i64) (idx ten/Tensor) (src ten/Tensor)) -> ten/Tensor
@@ -519,8 +655,8 @@
           (error "t-concat: axis out of range")
           (let* ((total-dim (concat-validate-loop inputs dt ref-sh norm-axis 0))
                  (out-shape (set-nth-i64 ref-sh norm-axis total-dim)))
-            (if (ten/fast-shape-valid-p out-shape)
-              (ten/make-op-tensor 'concat dt out-shape inputs (list norm-axis))
+            (if (shf/fast-shape-valid-p out-shape)
+              (ten/make-op-tensor-raw 'concat dt out-shape inputs (list norm-axis))
               (error "t-concat: output shape overflow")))))))
 
   ;; Creates an (s, s) causal attention mask with -inf above diagonal and 0.0 on/below.
@@ -531,7 +667,7 @@
       ((not (float-dtype-p dtype))
        (error "t-tril-mask: requires floating-point dtype"))
       (t
-       (ten/make-op-tensor 'tril-mask dtype (list s s) '() (list s)))))
+       (ten/make-op-tensor-raw 'tril-mask dtype (list s s) '() (list s)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Composed ML building blocks
@@ -541,17 +677,32 @@
   (def- check-softmax ((fn-name str) (x ten/Tensor) (axis i64)) -> any
     (if (not (float-dtype-p (ten/tensor-dtype x)))
       (error (cat fn-name ": requires floating-point tensor"))
-      (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis t))))
+      (let ((fast (if (fx= axis -1) (fast-reduce-last-keepdim (ten/tensor-shape x)) nil)))
+        (if (null fast)
+          (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis t))
+          fast))))
 
   ;; Numerically stable softmax along axis, preserving an empty input's shape.
   (def t-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
     (let ((info (check-softmax "t-softmax" x axis)))
       (if (fx= (ten/tensor-numel x) 0)
         x
-        (let* ((m (reduce-axis 'reduce-max x info t))
-               (e (t-exp (t-sub x m)))
-               (out (t-div e (reduce-axis 'sum e info t))))
-          (if (and (eq (ten/tensor-dtype x) 'f32) (fx= (at info 4) 1))
+        (let* ((dt (ten/tensor-dtype x))
+               (xsh (ten/tensor-shape x))
+               (inner (at info 4))
+               (m (reduce-axis 'reduce-max x info t))
+               ;; The zero-last-stride expand is only the canonical broadcast view when the axis is the last one.
+               (out (if (and (fx= inner 1) (fx= (at info 1) (fx- (length xsh) 1)))
+                      (let* ((alen (at info 3))
+                             (m-exp (expand-last-keepdim m xsh alen))
+                             (xm (ten/make-op-tensor-raw 'sub dt xsh (list x m-exp) '()))
+                             (e (ten/make-op-tensor-raw 'exp dt xsh (list xm) '()))
+                             (s (reduce-axis 'sum e info t))
+                             (s-exp (expand-last-keepdim s xsh alen)))
+                        (ten/make-op-tensor-raw 'div dt xsh (list e s-exp) '()))
+                      (let ((e (t-exp (t-sub x m))))
+                        (t-div e (reduce-axis 'sum e info t))))))
+          (if (and (eq dt 'f32) (fx= inner 1))
             (with-cpu-fusion out 'softmax-fwd (list x) (list (at info 2) (at info 3)))
             out)))))
 
@@ -588,11 +739,25 @@
   (def t-rmsnorm ((x ten/Tensor) (w ten/Tensor) (eps f64)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x))
            (acc-dt (norm-accum-dtype dt))
-           (a (t-cast x acc-dt))
-           (ms (t-mean (t-mul a a) -1 t))
+           (a (if (eq dt acc-dt) x (t-cast x acc-dt)))
+           (xsh (ten/tensor-shape a))
+           (is-fl (float-dtype-p acc-dt))
+           (a2 (if is-fl (ten/make-op-tensor-raw 'mul acc-dt xsh (list a a) '()) (t-mul a a)))
+           (ms (t-mean a2 -1 t))
+           (msh (ten/tensor-shape ms))
            (eps-t (ten/tensor-full '() acc-dt eps))
-           (normed (t-mul (t-mul a (t-rsqrt (t-add ms eps-t))) (norm-param w dt acc-dt)))
-           (out (t-cast normed dt)))
+           (ms-e (if is-fl
+                   (if (null msh)
+                     (ten/make-op-tensor-raw 'add acc-dt msh (list ms eps-t) '())
+                     (ten/make-op-tensor-raw 'add acc-dt msh (list ms (maybe-expand eps-t msh)) '()))
+                   (t-add ms eps-t)))
+           (rstd (if is-fl (ten/make-op-tensor-raw 'rsqrt acc-dt msh (list ms-e) '()) (t-rsqrt ms-e)))
+           (ld (if (pairp xsh) (last-i64 xsh) 0))
+           (scaled (if (and is-fl (fx> ld 0))
+                     (ten/make-op-tensor-raw 'mul acc-dt xsh (list a (expand-last-keepdim rstd xsh ld)) '())
+                     (t-mul a rstd)))
+           (normed (t-mul scaled (norm-param w dt acc-dt)))
+           (out (if (eq acc-dt dt) normed (t-cast normed dt))))
       (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0) (num/f64-finite-p eps) (f64> eps 0.0))
         (let ((cols (norm-cpu-cols x w nil)))
           (if (fx> cols 0)
@@ -644,9 +809,16 @@
                        (list-i64-eq (gelutanhconsts-shape cache) shape))
                 cache
                 (gelu-tanh-consts dt shape)))
-           (x3 (t-mul (t-mul x x) x))
-           (u (t-mul (gelutanhconsts-s2pi c) (t-add x (t-mul (gelutanhconsts-cubic c) x3))))
-           (out (t-mul (t-mul (gelutanhconsts-half c) x) (t-add (gelutanhconsts-one c) (t-tanh u)))))
+           (_chk (if (not (float-dtype-p dt)) (error "t-tanh: requires floating-point tensor") t))
+           (x2 (ten/make-op-tensor-raw 'mul dt shape (list x x) '()))
+           (x3 (ten/make-op-tensor-raw 'mul dt shape (list x2 x) '()))
+           (cx3 (ten/make-op-tensor-raw 'mul dt shape (list (gelutanhconsts-cubic c) x3) '()))
+           (inner (ten/make-op-tensor-raw 'add dt shape (list x cx3) '()))
+           (u (ten/make-op-tensor-raw 'mul dt shape (list (gelutanhconsts-s2pi c) inner) '()))
+           (tu (ten/make-op-tensor-raw 'tanh dt shape (list u) '()))
+           (p1 (ten/make-op-tensor-raw 'add dt shape (list (gelutanhconsts-one c) tu) '()))
+           (hx (ten/make-op-tensor-raw 'mul dt shape (list (gelutanhconsts-half c) x) '()))
+           (out (ten/make-op-tensor-raw 'mul dt shape (list hx p1) '())))
       (cons (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0))
               (with-cpu-fusion out 'gelu-tanh-fwd (list x) nil)
               out)
@@ -656,7 +828,7 @@
   (def t-swiglu ((gate ten/Tensor) (up ten/Tensor)) -> ten/Tensor
     (let ((out (t-mul (t-silu gate) up)))
       (if (and (eq (ten/tensor-dtype gate) 'f32) (fx> (ten/tensor-numel gate) 0)
-               (equal (ten/tensor-shape gate) (ten/tensor-shape up)))
+               (list-i64-eq (ten/tensor-shape gate) (ten/tensor-shape up)))
         (with-cpu-fusion out 'swiglu-fwd (list gate up) nil)
         out)))
 
@@ -665,30 +837,27 @@
   ;; Falls back to composed t-layernorm for non-f32 dtypes so half/f64 graphs remain supported.
   (def t-layer-norm ((x ten/Tensor) (w ten/Tensor) (b any) (eps f64)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x))
-           (xsh (ten/tensor-shape x))
-           (xr (ten/tensor-rank x)))
+           (xsh (ten/tensor-shape x)))
       (cond
-        ((fx< xr 1) (error "t-layer-norm: input x must have rank >= 1"))
+        ((null xsh) (error "t-layer-norm: input x must have rank >= 1"))
         ((not (eq dt 'f32)) (t-layernorm x w b eps))
         ((or (not (num/f64-finite-p eps)) (f64< eps 0.0))
          (error "t-layer-norm: eps must be finite and non-negative"))
         (t
-         (let* ((d (nth-i64 xsh (fx- xr 1)))
+         (let* ((d (last-i64 xsh))
                 (wsh (ten/tensor-shape w)))
            (cond
              ((fx< d 1) (error "t-layer-norm: last dimension must be >= 1"))
              ((or (not (eq (ten/tensor-dtype w) 'f32))
-                  (not (fx= (ten/tensor-rank w) 1))
-                  (not (fx= (car wsh) d)))
+                  (not (shape-1d-eq-p wsh d)))
               (error "t-layer-norm: weight w must be f32 of shape (D,)"))
              ((and (not (null b))
                    (or (not (eq (ten/tensor-dtype b) 'f32))
-                       (not (fx= (ten/tensor-rank b) 1))
-                       (not (fx= (car (ten/tensor-shape b)) d))))
+                       (not (shape-1d-eq-p (ten/tensor-shape b) d))))
               (error "t-layer-norm: bias b must be f32 of shape (D,)"))
              (t
               (let ((ins (if (null b) (list x w) (list x w b))))
-                (ten/make-op-tensor 'layer-norm 'f32 xsh ins (list eps))))))))))
+                (ten/make-op-tensor-raw 'layer-norm 'f32 xsh ins (list eps))))))))))
 
   ;; Fused LayerNorm backward op returning packed [dx (M*D), dw (D), optional db (D)].
   (def t-layer-norm-bwd ((dy ten/Tensor) (x ten/Tensor) (w ten/Tensor)
@@ -814,15 +983,27 @@
            (work (ten/tensor-dtype cos-t))
            (x1 (t-cast (ten/t-slice x -1 0 half) work))
            (x2 (t-cast (ten/t-slice x -1 half d) work))
-           (s (broadcast-shape "t-mul" (ten/tensor-shape x1) (ten/tensor-shape cos-t)))
+           (x1-sh (ten/tensor-shape x1))
+           (s (broadcast-shape "t-mul" x1-sh (ten/tensor-shape cos-t)))
            (bc (if (and (pairp bcast) (list-i64-eq (car bcast) s))
                  bcast
                  (list s (maybe-expand cos-t s) (maybe-expand sin-t s))))
            (cos-e (cadr bc))
            (sin-e (car (cddr bc)))
-           (out1 (t-sub (t-mul x1 cos-e) (t-mul x2 sin-e)))
-           (out2 (t-add (t-mul x1 sin-e) (t-mul x2 cos-e))))
-      (cons (t-cast (t-concat (list out1 out2) -1) (ten/tensor-dtype x)) bc)))
+           (same (list-i64-eq x1-sh s))
+           (out1 (if same
+                   (ten/make-op-tensor-raw 'sub work s
+                                           (list (ten/make-op-tensor-raw 'mul work s (list x1 cos-e) '())
+                                                 (ten/make-op-tensor-raw 'mul work s (list x2 sin-e) '())) '())
+                   (t-sub (t-mul x1 cos-e) (t-mul x2 sin-e))))
+           (out2 (if same
+                   (ten/make-op-tensor-raw 'add work s
+                                           (list (ten/make-op-tensor-raw 'mul work s (list x1 sin-e) '())
+                                                 (ten/make-op-tensor-raw 'mul work s (list x2 cos-e) '())) '())
+                   (t-add (t-mul x1 sin-e) (t-mul x2 cos-e)))))
+      (cons (if (eq work (ten/tensor-dtype x))
+              (t-concat (list out1 out2) -1)
+              (t-cast (t-concat (list out1 out2) -1) (ten/tensor-dtype x))) bc)))
 
   ;; Keeps the portable phase-table graph and offers an equivalent NeoX CPU kernel; returns (out . bcast).
   (def- rope-rotate-with-hint ((x ten/Tensor) (shape (list i64)) (tables (pair ten/Tensor ten/Tensor))
@@ -900,24 +1081,36 @@
     (car (t-decode-attention-cached q k v scale nil)))
 
   ;; A scalar scale fill broadcast to one scores shape, as the scores t-mul broadcasts it.
-  (struct ScaleConst (fill ten/Tensor) (shape (list i64)) (value ten/Tensor))
+  (struct ScaleConst (dtype sym) (scale f64) (fill ten/Tensor) (shape (list i64)) (value ten/Tensor))
 
-  ;; Reuses cache when it holds the same scale fill (by content ID) for the same scores shape.
+  ;; True iff two f64 scale values are bit-equal on finite/signed-zero/inf inputs (NaN is always false).
+  (def- scale-same-p ((a f64) (b f64)) -> bool
+    (and (f64= a b)
+         (or (not (f64= a 0.0)) (f64= (f64/ 1.0 a) (f64/ 1.0 b)))))
+
+  ;; Reuses cache when it holds the same dtype, scale value (distinguishing -0.0), and scores shape.
   (def- scale-const ((dt sym) (shape (list i64)) (scale f64) (cache any)) -> ScaleConst
-    (let ((fill (ten/tensor-full nil dt scale)))
-      (if (and (scaleconst-p cache) (list-i64-eq (scaleconst-shape cache) shape)
-               (fx= (ten/tensor-id-lo (scaleconst-fill cache)) (ten/tensor-id-lo fill))
-               (fx= (ten/tensor-id-hi (scaleconst-fill cache)) (ten/tensor-id-hi fill)))
-        cache
-        (make-scaleconst fill shape (maybe-expand fill (broadcast-shape "t-mul" shape nil))))))
+    (if (and (scaleconst-p cache) (eq (scaleconst-dtype cache) dt)
+             (scale-same-p (scaleconst-scale cache) scale)
+             (list-i64-eq (scaleconst-shape cache) shape))
+      cache
+      (let ((fill (ten/tensor-full nil dt scale)))
+        (if (and (scaleconst-p cache) (list-i64-eq (scaleconst-shape cache) shape)
+                 (fx= (ten/tensor-id-lo (scaleconst-fill cache)) (ten/tensor-id-lo fill))
+                 (fx= (ten/tensor-id-hi (scaleconst-fill cache)) (ten/tensor-id-hi fill)))
+          cache
+          (make-scaleconst dt scale fill shape (maybe-expand fill (broadcast-shape "t-mul" shape nil)))))))
 
   ;; t-decode-attention returning (out . cache): stacked layers attending over equal-length caches
   ;; share one broadcast scale constant. The graph is identical to t-decode-attention's.
   (def t-decode-attention-cached ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (scale f64) (cache any))
     -> (pair ten/Tensor ScaleConst)
-    (let* ((raw (t-matmul q (ten/t-transpose k -2 -1)))
-           (c (scale-const (ten/tensor-dtype q) (ten/tensor-shape raw) scale cache))
-           (out (t-matmul (t-softmax (t-mul raw (scaleconst-value c)) -1) v)))
+    (let* ((dt (ten/tensor-dtype q))
+           (raw (t-matmul q (ten/t-transpose k -2 -1)))
+           (rsh (ten/tensor-shape raw))
+           (c (scale-const dt rsh scale cache))
+           (scaled (ten/make-op-tensor-raw 'mul dt rsh (list raw (scaleconst-value c)) '()))
+           (out (t-matmul (t-softmax scaled -1) v)))
       (cons (maybe-fuse-sdpa out q k v nil scale) c)))
 
   ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).

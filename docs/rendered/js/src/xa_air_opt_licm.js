@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 88 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -143,15 +143,38 @@ function xaAirOptLicmNoVarsP(args) {
   }
 }
 
-/** True when the divisor operand of a division is an integer immediate other than zero. */
-function xaAirOptLicmNonzeroImmP(opnd) {
-  return (
-    pairp(opnd) &&
-    (
-      al_eq(head(opnd), sym("imm-i")) &&
-      (pairp(tail(opnd)) && (numberp(nth(1n, opnd)) && al_bool((!(nth(1n, opnd) === 0n)))))
-    )
-  );
+/** Bit mask of an integer type narrower than 64 bits, 0 for `i64` (full width) and -1 for any other type. */
+function xaAirOptLicmWidthMask(dty) {
+  if (al_equal(dty, "i8")) {
+    return 255n;
+  } else if (al_equal(dty, "i16")) {
+    return 65535n;
+  } else if (al_equal(dty, "i32")) {
+    return 4294967295n;
+  } else if (al_equal(dty, "i64")) {
+    return 0n;
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * True when the divisor operand of a `dty` division is an integer immediate that stays non-zero after truncation
+ * to the `dty` width (so `(i 256)` divides an `i8` by zero and is rejected). Non-integer types, float immediates
+ * and narrow-type immediates outside +-2^32 are conservatively rejected.
+ */
+function xaAirOptLicmNonzeroImmP(opnd, dty) {
+  const mask = xaAirOptLicmWidthMask(dty);
+  const n = ((pairp(opnd) && al_eq(head(opnd), sym("imm-i")) && pairp(tail(opnd))) ? nth(1n, opnd) : null);
+  if (((!numberp(n)) || f64p(n) || (mask === -1n))) {
+    return null;
+  } else if ((mask === 0n)) {
+    return al_bool((!(n === 0n)));
+  } else if (((n < -4294967296n) || (n > 4294967296n))) {
+    return null;
+  } else {
+    return al_bool((!((n & mask) === 0n)));
+  }
 }
 
 /** True when an item list (attributes, facts) contains a bare or keyed entry named `key`. */
@@ -646,11 +669,11 @@ function xaAirOptLicmAllStableP(origs, mapped, cx) {
 }
 
 /** True when the opcode class and loop summary allow executing the instruction once in the preheader. */
-function xaAirOptLicmClassOkP(cls, args, cx, prefixOk) {
+function xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk) {
   if (al_eq(cls, sym("pure"))) {
     return true;
   } else if (al_eq(cls, sym("div"))) {
-    return (pairp(args) ? (pairp(tail(args)) ? xaAirOptLicmNonzeroImmP(nth(1n, args)) : null) : null);
+    return (pairp(args) ? (pairp(tail(args)) ? xaAirOptLicmNonzeroImmP(nth(1n, args), dty) : null) : null);
   } else if (al_eq(cls, sym("load"))) {
     return (
       al_truthy(prefixOk)
@@ -688,7 +711,7 @@ function xaAirOptLicmCandOp(ins, dsts, dty, op, cx, sel, prefixOk) {
   const cls = xaAirOptLicmOpClass(op);
   const args = xaAirInstArgs(ins);
   if (((cls === null) ||
-    (!(al_truthy(xaAirOptLicmClassOkP(cls, args, cx, prefixOk)))) ||
+    (!(al_truthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk)))) ||
     (!(al_truthy(xaAirOptLicmFactsOkP(xaAirInstFacts(ins), cx, sel)))))) {
     return null;
   } else {
@@ -771,9 +794,21 @@ function xaAirOptLicmAddUses(args, need) {
   }
 }
 
+/** Adds the variables named by `len-of` facts to a name set (a hoisted fact must keep its referent dominating it). */
+function xaAirOptLicmAddFactUses(facts, need) {
+  if ((facts === null)) {
+    return need;
+  } else if ((pairp(head(facts)) && al_equal(head(head(facts)), "len-of") && pairp(tail(head(facts))))) {
+    return xaAirOptLicmAddFactUses(tail(facts), mapPut(need, nth(1n, head(facts)), true));
+  } else {
+    return xaAirOptLicmAddFactUses(tail(facts), need);
+  }
+}
+
 /**
  * Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
- * kept instruction uses them. Returns the kept instructions in original order.
+ * kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
+ * later kept load move ahead of it. Returns the kept instructions in original order.
  */
 function xaAirOptLicmKeep(selRev, need, acc) {
   if ((selRev === null)) {
@@ -781,12 +816,17 @@ function xaAirOptLicmKeep(selRev, need, acc) {
   } else {
     const ins = head(selRev);
     const args = xaAirInstArgs(ins);
+    const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
     const dn = nth(0n, head(xaAirInstDsts(ins)));
-    const free = al_or(xaAirOptLicmNoVarsP(args), () => xaAirOptLicmFreeOpP(xaAirOptLicmOpstr(xaAirInstOp(ins))));
+    const free = (
+      (!(al_eq(xaAirOptLicmOpClass(op), sym("load"))))
+        ? al_or(xaAirOptLicmNoVarsP(args), () => xaAirOptLicmFreeOpP(op))
+        : null
+    );
     if ((al_truthy(free) && (!need.has(dn)))) {
       return xaAirOptLicmKeep(tail(selRev), need, acc);
     } else {
-      return xaAirOptLicmKeep(tail(selRev), xaAirOptLicmAddUses(args, need), cons(ins, acc));
+      return xaAirOptLicmKeep(tail(selRev), xaAirOptLicmAddFactUses(xaAirInstFacts(ins), xaAirOptLicmAddUses(args, need)), cons(ins, acc));
     }
   }
 }
@@ -1172,9 +1212,17 @@ function xaAirOptLicmStNegSrc() {
   return ("  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n" + "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n" + "  (func licm_div ((n i64) (d i64)) -> (i64)\n" + "    (attrs (effects trap div))\n" + "    (block entry ((n i64) (d i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c chk done))\n" + "    (block chk ()\n" + "      (= (nz b1) (l.ne d (i 0)))\n" + "      (br nz dv skip))\n" + "    (block dv ()\n" + "      (= (qd i64) (l.sdiv n d))\n" + "      (= (q0 i64) (l.sdiv n (i 0)))\n" + "      (= (s i64) (l.add qd q0))\n" + "      (jump (lt s)))\n" + "    (block skip ()\n" + "      (jump (lt acc)))\n" + "    (block lt ((a2 i64))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_store ((p ptr) (n i64)) -> (i64)\n" + "    (attrs (effects read write div))\n" + "    (block entry ((p ptr) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (ln i64) (l.load (type i64) p (i 8)))\n" + "      (= (c b1) (l.lt i ln))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (l.store (type i64) p (i 8) i)\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_call ((x val) (fx val (fix)) (n i64)) -> (i64)\n" + "    (attrs (effects read alloc move hp trap div))\n" + "    (block entry ((x val) (fx val (fix)) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (ln i64) (l.load (type i64) x (i 7)))\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (xb i64) (l.val.bits x))\n" + "      (= (xm i64) (l.and xb (i 4095)))\n" + "      (= (fb i64) (l.val.bits fx))\n" + "      (= (fm i64) (l.sar fb (i 3)))\n" + "      (= (r val) (call helper x))\n" + "      (= (s1 i64) (l.add acc xm))\n" + "      (= (s2 i64) (l.add s1 fm))\n" + "      (= (s i64) (l.add s2 ln))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 s)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_nopre ((n i64) (k i64) (f b1)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((n i64) (k i64) (f b1))\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump (hdr (i 0))))\n" + "    (block b ()\n" + "      (jump (hdr (i 1))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (kk i64) (l.mul k (i 7)))\n" + "      (= (i2 i64) (l.add i kk))\n" + "      (= (c b1) (l.lt i2 n))\n" + "      (br c (hdr i2) done))\n" + "    (block done ()\n" + "      (ret i)))\n");
 }
 
+/**
+ * Round-2 regression fixtures: narrow divisors that truncate to zero, a hoisted `len-of` fact whose referent is a
+ * free re-tag, and an all-immediate header load ahead of a variable header load.
+ */
+function xaAirOptLicmStR2Src() {
+  return ("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n" + "    (attrs (effects trap div))\n" + "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (q8 i8) (l.sdiv x8 (i 256)))\n" + "      (= (q16 i16) (l.udiv x16 (i 65536)))\n" + "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n" + "      (= (q8n i8) (l.urem x8 (i -256)))\n" + "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n" + "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x val) (k i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (xb i64) (l.val.bits x))\n" + "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n" + "      (= (i2 i64) (l.add i y))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((p ptr) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n" + "      (= (ln i64) (l.load (type i64) p (i 8)))\n" + "      (= (c b1) (l.lt i ln))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n");
+}
+
 /** Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name. */
 function xaAirOptLicmStMod() {
-  const src = ("(air-module licm_st (attrs privileged)\n" + (xaAirOptLicmStPosSrc() + (xaAirOptLicmStNegSrc() + ")\n")));
+  const src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" + (xaAirOptLicmStPosSrc() + (xaAirOptLicmStNegSrc() + (xaAirOptLicmStR2Src() + ")\n"))));
   const pr = xaAirParseStr(src);
   if (al_truthy(xaAirErrP(pr))) {
     return null;
@@ -1193,6 +1241,25 @@ function xaAirOptLicmStAtP(m, fname, dn, bname) {
     al_bool((!(fn === null))) &&
     al_equal(xaAirOptLicmStDefBlk(fn, dn), ((bname === null) ? xaAirBlkName(al_vec_ref(xaAirFnBlocks(fn), 0n)) : bname))
   );
+}
+
+/**
+ * Round-2 checks over the transformed module `m`: truncated-zero divisors stay, non-zero ones move, a `len-of`
+ * referent moves with its user, and an immediate header load stays ordered before the variable load it precedes.
+ */
+function xaAirOptLicmStR2Checks(m) {
+  return [
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q8", "body"), "licm-div-i8-256"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q16", "body"), "licm-div-i16-65536"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q32", "body"), "licm-div-i32-2^32"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q8n", "body"), "licm-div-i8-neg256"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q8ok", "entry"), "licm-div-i8-3"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q64ok", "entry"), "licm-div-i64-2^32"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_lenof", "y", "entry"), "licm-lenof-user"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_lenof", "xb", "entry"), "licm-lenof-referent"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_ldimm", "g", "entry"), "licm-ldimm-kept"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_ldimm", "ln", "entry"), "licm-ldimm-next")
+  ];
 }
 
 /**
@@ -1232,7 +1299,7 @@ function xaAirOptLicmSelftest() {
       xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
       xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_nopre", "kk", "hdr"), "licm-no-preheader")
     ];
-    return xaAirOptLicmStFails(checks, null);
+    return xaAirOptLicmStFails(append(checks, xaAirOptLicmStR2Checks(m)), null);
   }
 }
 

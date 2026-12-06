@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 89 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 89 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1489,6 +1489,7 @@ def xrt_compiler_modules():
         "src/xa_comp_o2_fbip.aln",
         "src/xa_comp_o2_noalloc.aln",
         "src/xa_comp_caps.aln",
+        "src/xa_comp_caps_check.aln",
         "src/xa_comp_effclaim.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_modscope.aln",
@@ -2309,6 +2310,10 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_regex_perf_time.aln",
         "tests/exp_deflate_test.aln",
         "tests/exp_deflate_bomb_time.aln",
+        "tests/exp_zstd_test.aln",
+        "tests/exp_lz4_test.aln",
+        "tests/exp_compression_scale_test.aln",
+        "tests/exp_compression_mutations_test.aln",
         "tests/exp_crypto_test.aln",
         "tests/exp_crypto_mem_test.aln",
         "tests/exp_webauth_test.aln",
@@ -2382,6 +2387,16 @@ def xrt_fmt_check_files(repo_root):
             )
         )
     )
+
+# Adds the experimental compression gates to the regular test wave.
+def xrt_compression_jobs(cfg):
+    repo = cfg.get("repo")
+    wd = (repo if al_truthy(cfg.get("need-cd")) else None)
+    env = [cons("PATH", cfg.get("script-path"))]
+    return [
+        xrt_cmd_job("exp-zstd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["zstd"]), env, wd, None),
+        xrt_cmd_job("exp-lz4-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, None)
+    ]
 
 # Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 # local
@@ -2600,7 +2615,7 @@ def xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log):
     if (test_config is None):
         return xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
     else:
-        w1 = xrt_wave1_jobs(cfg, irv_log)
+        w1 = append(xrt_wave1_jobs(cfg, irv_log), xrt_compression_jobs(cfg))
         st1 = (xrt_run_wave(st, jobs, w1) if (jobs > 1) else xrt_run_serial_list(st, w1))
         st2 = ((
             lambda q:

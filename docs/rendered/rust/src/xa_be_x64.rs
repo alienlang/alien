@@ -376,7 +376,16 @@ fn xa_be_x64_ffi_nogc_p(nm: Val) -> Val {
                             (nm == "rt_ffi_memset") ||
                             (
                                 (nm == "rt_ffi_read_u8") ||
-                                ((nm == "rt_ffi_write_u8") || ((nm == "rt_ffi_write_i64") || (nm == "rt_ffi_write_f64")))
+                                (
+                                    (nm == "rt_ffi_write_u8") ||
+                                    (
+                                        (nm == "rt_ffi_write_i64") ||
+                                        (
+                                            (nm == "rt_ffi_write_f64") ||
+                                            ((nm == "rt_ffi_scan_copy_json_str") || (nm == "rt_ffi_parse_i64_to"))
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
