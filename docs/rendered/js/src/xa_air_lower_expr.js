@@ -1217,7 +1217,11 @@ function xaAirLEval(expr, env, inTail, wantMv, kstk, st) {
       return xaAirLCont([sym("err"), ("Unbound variable: " + nm)], kstk, st);
     }
   } else if (pairp(expr)) {
-    return xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st);
+    if ((xaAirLStDbg(st) === null)) {
+      return xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st);
+    } else {
+      return xaDwsLEvalCall(expr, env, inTail, wantMv, kstk, st);
+    }
   } else {
     return xaAirLCont([sym("err"), "air-lower: unsupported expression form"], kstk, st);
   }
@@ -2480,7 +2484,9 @@ function xaAirLCont(vres, kstk, st) {
     const fr = head(kstk);
     const rem = tail(kstk);
     const tag = head(fr);
-    if ((al_eq(head(vres), sym("term")) && al_truthy(xaAirLContTermPassP(tag)))) {
+    if (al_eq(tag, sym("dbg-src"))) {
+      return xaAirLCont(vres, rem, xaDwsLRestore(st, nth(1n, fr)));
+    } else if ((al_eq(head(vres), sym("term")) && al_truthy(xaAirLContTermPassP(tag)))) {
       return xaAirLCont(vres, rem, st);
     } else if (al_eq(tag, sym("restore-mkeys"))) {
       const st1 = xaAirLStSetMut(st, nth(1n, fr), xaAirLStMutvals(st), xaAirLStMutid(st));
@@ -2907,7 +2913,8 @@ function xaAirLLowerDef(defItem, st) {
       selfTgt,
       (al_truthy(hasPguards) ? pguards : null)
     );
-    const st0a = xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname);
+    const st0b = xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname);
+    const st0a = ((xaListLen(defItem) > 13n) ? xaAirLStSetDbg(st0b, nth(13n, defItem)) : st0b);
     const stEnt = xaAirLOpenBlk("entry", eparams, null, st0a);
     const prep = (
       (!al_truthy(useBody0))

@@ -78,14 +78,15 @@ pub fn xa_dwo_sec_names(b: Val, hs: Val, stroff: Val, acc: Val) -> Val {
     }
 }
 
-/// True when the object has exactly the ten-section layout `xa-obj-elf-emit` writes for x86-64.
+/// True when the object has exactly the ten-section layout the Alien object writer emits for x86-64 (EM_X86_64) and
+/// AArch64 (EM_AARCH64).
 pub fn xa_dwo_layout_ok_p(b: Val, names: Val) -> Val {
     if (b.len() >= 64) {
         if al_truthy(&(string_eq_at(b, 0, concat(bytes_byte(127), "ELF")))) {
             (
                 (xa_dwo_rd(b, 16, 2) == 1) &&
                 (
-                    (xa_dwo_rd(b, 18, 2) == 62) &&
+                    ((xa_dwo_rd(b, 18, 2) == 62) || (xa_dwo_rd(b, 18, 2) == 183)) &&
                     (names == vec![
                         "",
                         ".text",
@@ -385,23 +386,25 @@ pub fn xa_dwo_target_sym(k: Val) -> Val {
     }
 }
 
-/// `.rela` bytes of relocations `(offset type target addend)`.
-pub fn xa_dwo_rela(rels: Val, acc: Val) -> Val {
+/// `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
+/// written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+pub fn xa_dwo_rela(rels: Val, acc: Val, a64: Val) -> Val {
     if rels.is_none() {
         xa_dw_join(reverse(acc))
     } else {
         let r = head(rels);
+        let ty = (if al_truthy(&(a64)) { (if (nth(1, r) == 1) { 257 } else { 258 }) } else { nth(1, r) });
         xa_dwo_rela(tail(rels), cons(
             xa_dw_join(
                 vec![
                     xa_dw_u64(nth(0, r)),
-                    xa_dw_u32(nth(1, r)),
+                    xa_dw_u32(ty),
                     xa_dw_u32(xa_dwo_target_sym(nth(2, r))),
                     xa_dw_u64(nth(3, r))
                 ]
             ),
             acc
-        ))
+        ), a64)
     }
 }
 
@@ -511,7 +514,7 @@ pub fn xa_dwo_keep(h: Val, nm: Val, d: Val) -> Val {
 }
 
 /// Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-pub fn xa_dwo_sections(b: Val, hs: Val, names: Val, dw: Val, frames: Val, frel: Val, symtab: Val) -> Val {
+pub fn xa_dwo_sections(b: Val, hs: Val, names: Val, dw: Val, frames: Val, frel: Val, symtab: Val, a64: Val) -> Val {
     let h = (|i| {
         nth(i, hs)
     });
@@ -531,14 +534,14 @@ pub fn xa_dwo_sections(b: Val, hs: Val, names: Val, dw: Val, frames: Val, frel: 
         xa_dwo_keep(h(9), ".note.GNU-stack", ""),
         xa_dw_sec(".debug_abbrev", 1, 0, 0, 0, 0, 0, 0, 1, 0, xa_dw_abbrev()),
         xa_dw_sec(".debug_info", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 0)),
-        xa_dw_sec(".rela.debug_info", 4, 64, 0, 0, 0, 6, 11, 8, 24, xa_dwo_rela(al_at(dw, 1), None)),
+        xa_dw_sec(".rela.debug_info", 4, 64, 0, 0, 0, 6, 11, 8, 24, xa_dwo_rela(al_at(dw, 1), None, a64)),
         xa_dw_sec(".debug_line", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 2)),
-        xa_dw_sec(".rela.debug_line", 4, 64, 0, 0, 0, 6, 13, 8, 24, xa_dwo_rela(al_at(dw, 3), None)),
+        xa_dw_sec(".rela.debug_line", 4, 64, 0, 0, 0, 6, 13, 8, 24, xa_dwo_rela(al_at(dw, 3), None, a64)),
         xa_dw_sec(".debug_ranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 4)),
         xa_dw_sec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 5)),
-        xa_dw_sec(".rela.debug_aranges", 4, 64, 0, 0, 0, 6, 16, 8, 24, xa_dwo_rela(al_at(dw, 6), None)),
+        xa_dw_sec(".rela.debug_aranges", 4, 64, 0, 0, 0, 6, 16, 8, 24, xa_dwo_rela(al_at(dw, 6), None, a64)),
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
-        xa_dw_sec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xa_dwo_rela(frel, None))
+        xa_dw_sec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xa_dwo_rela(frel, None, a64))
     ]
 }
 
@@ -598,23 +601,24 @@ pub fn xa_dw_patch_ehdr_n(h: Val, shoff: Val, shnum: Val, shstrndx: Val) -> Val 
     )
 }
 
-/// Add DWARF debug info, CFI and source-named symbols to the x86-64 ELF object `b`. `dbg` is the source description
-/// of `xa-dwarf-elf-from-capture`.
+/// Add DWARF debug info, CFI and source-named symbols to the x86-64 or AArch64 ELF object `b`. `dbg` is the source
+/// description of `xa-dwarf-elf-from-capture`.
 // !caps: (!fs-ro !try)
 pub fn xa_dwarf_obj_add(b: Val, dbg: Val) -> Val {
     let shoff = xa_dwo_rd(b, 40, 8);
     let hs = xa_dwo_shdrs(b, shoff, 0, xa_dwo_rd(b, 60, 2), None);
     let names = xa_dwo_sec_names(b, hs, al_at(nth(xa_dwo_rd(b, 62, 2), hs), 4), None);
     if (!(al_truthy(&(xa_dwo_layout_ok_p(b, names))))) {
-        panic!("{}", "-g: debug info supports the x86-64 ELF objects of the Alien object writer only");
+        panic!("{}", "-g: debug info supports the x86-64 and AArch64 ELF objects of the Alien object writer only");
     } else {
-        xa_dwo_add_checked(b, hs, dbg)
+        xa_dwo_add_checked(b, hs, dbg, (xa_dwo_rd(b, 18, 2) == 183))
     }
 }
 
-/// `xa-dwarf-obj-add` once the layout is known: function model, CFI, DWARF, symbol table and the rewritten object.
+/// `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object): function model, CFI, DWARF, symbol
+/// table and the rewritten object.
 // !caps: (!fs-ro !try)
-pub fn xa_dwo_add_checked(b: Val, hs: Val, dbg: Val) -> Val {
+pub fn xa_dwo_add_checked(b: Val, hs: Val, dbg: Val, a64: Val) -> Val {
     let text = xa_dwo_sec_data(b, nth(1, hs));
     let data = xa_dwo_sec_data(b, nth(2, hs));
     let st = xa_dwo_sec_data(b, nth(6, hs));
@@ -637,11 +641,11 @@ pub fn xa_dwo_add_checked(b: Val, hs: Val, dbg: Val) -> Val {
         xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), text.len(), ctx, None),
         al_at(sc, 2)
     );
-    let fr = xa_dwc_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None));
+    let fr = xa_dwc_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), a64);
     let frel = xa_dwo_frame_rel(al_at(fr, 3), None);
     let disp = xa_dw_display(dbg);
     let dw = xa_dwo_debug_sections(xa_dw_filter_user(fs, true, None), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), vec!["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2));
-    xa_dwo_assemble((&b[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */), xa_dwo_sections(b, hs, None, dw, xa_dwo_zero(al_at(fr, 0), frel), frel, xa_dwo_symtab(st, strs, syms, xa_dwo_rec_map(fs, HashMap::new()), (if (al_at(disp, 1)).is_none() { "<unknown>" } else { head(al_at(disp, 1)) }))))
+    xa_dwo_assemble((&b[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */), xa_dwo_sections(b, hs, None, dw, xa_dwo_zero(al_at(fr, 0), frel), frel, xa_dwo_symtab(st, strs, syms, xa_dwo_rec_map(fs, HashMap::new()), (if (al_at(disp, 1)).is_none() { "<unknown>" } else { head(al_at(disp, 1)) })), a64))
 }
 
 /// Options of `xa-compile-air-obj-cli` beyond its own table: the `-g` source description (`--debug-comp-dir <dir>`,
@@ -680,12 +684,12 @@ pub fn xa_dwarf_obj_cli_opt(a: Val, rest: Val, opts: Val) -> Val {
 }
 
 /// After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
-/// info (x86-64 Linux targets only). Returns the CLI exit status 0.
+/// info (x86-64 and AArch64 Linux targets only). Returns the CLI exit status 0.
 // !caps: (!fs !try)
 pub fn xa_dwarf_obj_cli_post(opts: Val, out_obj: Val) -> Val {
     if opts.get("debug-comp-dir").is_none() {
         0
-    } else if (!(opts.get("target") == "x86-64-linux")) {
+    } else if (!((opts.get("target") == "x86-64-linux") || (opts.get("target") == "aarch64-linux"))) {
         panic!("{}", concat("-g: debug info is not supported for --target ", opts.get("target").to_string(), " yet"));
     } else {
         let obj = xa_dwarf_obj_add(read_file(out_obj), vec![

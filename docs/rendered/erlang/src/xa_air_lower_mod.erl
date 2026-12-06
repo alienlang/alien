@@ -981,21 +981,25 @@ xa_air_l_cmod_build_def(Fname, Frec, Cmod, Ftypes, Fncaps, Tfn) ->
                                     false -> nil
                                 end,
                                 xa_air_ok(
-                                    [
+                                    xa_dws_def_with_info(
+                                        [
+                                            Fname,
+                                            al_nth(0, Pinfo),
+                                            1,
+                                            al_cdr(Cr),
+                                            Body,
+                                            nil,
+                                            al_nth(1, Pinfo),
+                                            Rguards,
+                                            HasRet,
+                                            al_nth(2, Pinfo),
+                                            FbipPn,
+                                            Kst,
+                                            Sgi
+                                        ],
                                         Fname,
-                                        al_nth(0, Pinfo),
-                                        1,
-                                        al_cdr(Cr),
-                                        Body,
-                                        nil,
-                                        al_nth(1, Pinfo),
-                                        Rguards,
-                                        HasRet,
-                                        al_nth(2, Pinfo),
-                                        FbipPn,
-                                        Kst,
-                                        Sgi
-                                    ]
+                                        Cmod
+                                    )
                                 )
                         end
                     end
@@ -3119,7 +3123,11 @@ xa_air_l_cw_setq_sets(Defs, Acc) ->
 xa_air_l_cw_strip_defs(Defs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_cw_strip_defs(al_cdr(Defs), al_cons(xa_air_l_cw_first_n(al_car(Defs), 12, nil), Acc))
+        false ->
+            xa_air_l_cw_strip_defs(
+                al_cdr(Defs),
+                al_cons(xa_dws_def_keep(al_car(Defs), xa_air_l_cw_first_n(al_car(Defs), 12, nil)), Acc)
+            )
     end.
 
 %% Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
@@ -3832,7 +3840,7 @@ xa_air_l_cw_rewrite_defs(Defs, Ctx, Bks, Cmod, Tfn, Acc) ->
                     false -> D12
                 end
             end,
-            xa_air_l_cw_rewrite_defs(al_cdr(Defs), Ctx, Bks, Cmod, Tfn, al_cons(Nd, Acc))
+            xa_air_l_cw_rewrite_defs(al_cdr(Defs), Ctx, Bks, Cmod, Tfn, al_cons(xa_dws_def_keep(D, Nd), Acc))
     end.
 
 %% True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,

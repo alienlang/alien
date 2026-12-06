@@ -2125,13 +2125,20 @@ export function xaPeepLoop(xs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand. */
+/**
+ * Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand (`-g`
+ * statement labels are kept out of its way by `xa-dws-peep`).
+ */
 export function xaPeephole(insts: unknown): unknown {
-  const res = xaPeepLoop(insts, null);
-  if (al_eq(res, sym("xa-need-norm"))) {
-    return xaPeepLoop(xaNormInstsLoop(insts, null), null);
+  if (al_truthy(xaDwsIrMarkedP(insts))) {
+    return xaDwsPeep(insts, null);
   } else {
-    return res;
+    const res = xaPeepLoop(insts, null);
+    if (al_eq(res, sym("xa-need-norm"))) {
+      return xaPeepLoop(xaNormInstsLoop(insts, null), null);
+    } else {
+      return res;
+    }
   }
 }
 
@@ -3492,13 +3499,20 @@ export function xaPeepO2Pass(insts: unknown): unknown {
   return head(xaPeepO2PassChg(insts));
 }
 
-/** Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge. */
+/**
+ * Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge (`-g` statement labels
+ * are kept out of their way by `xa-dws-peep`).
+ */
 export function xaPeepholeO2(insts: unknown): unknown {
-  const p1 = xaPeepO2PassChg(insts);
-  if (al_truthy(tail(p1))) {
-    return xaPeepO2Pass(head(p1));
+  if (al_truthy(xaDwsIrMarkedP(insts))) {
+    return xaDwsPeep(insts, true);
   } else {
-    return head(p1);
+    const p1 = xaPeepO2PassChg(insts);
+    if (al_truthy(tail(p1))) {
+      return xaPeepO2Pass(head(p1));
+    } else {
+      return head(p1);
+    }
   }
 }
 

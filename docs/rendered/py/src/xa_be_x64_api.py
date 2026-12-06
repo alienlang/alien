@@ -1471,10 +1471,11 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         jtbl_blk_m,
         td
     ]
-    st0 = [None, None, cmod2]
+    st0 = [None, None, xa_dws_x64_reset(cmod2)]
     st1 = xa_be_x64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0)
     st2 = xa_be_x64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1)
     st3 = xa_be_x64_lower_blks_loop(head(layout), air_l_fn, ctx, st2)
+    dbg_m = xa_dws_x64_map(st3)
     cold_ir = reverse(nth(1, st3))
     ir_raw = xa_rev_prepend(nth(0, st3), cold_ir)
     cold_first = (None if (cold_ir is None) else head(cold_ir))
@@ -1524,7 +1525,14 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         tail(ccw_res)
     )
     fx_res = xa_be_x64_fix_ext_jcc(head(sw_res), fr, tail(sw_res), al_bool((not al_eq(ir_rcs, ir_peep))))
-    return cons(xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(head(fx_res), None), tail(fx_res)), tail(fx_res))
+    return cons(
+        xa_dws_x64_label(
+            xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(head(fx_res), None), tail(fx_res)),
+            dbg_m,
+            fn_lbl
+        ),
+        xa_dws_x64_reset(tail(fx_res))
+    )
 
 # Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
 def xa_be_x64_emit_fn_body_sv(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m):

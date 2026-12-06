@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -356,9 +356,18 @@ func xaAirLKnownOptKind(e any, env any, st any) any {
 	}
 }
 
+// Lower a boolean condition directly into control-flow branches; under `-g` at the condition's own source line.
+func xaAirLEvalCond(test any, env any, trueBlk any, falseBlk any, allowT any, allowF any, kstk any, st any) any {
+	if (xaAirLStDbg(st) == nil) {
+		return xaAirLEvalCondAt(test, env, trueBlk, falseBlk, allowT, allowF, kstk, st)
+	} else {
+		return xaDwsLEvalCond(test, env, trueBlk, falseBlk, allowT, allowF, kstk, st)
+	}
+}
+
 // Lower a boolean condition directly into control-flow branches
 // (`and`/`or`/`not`/`null`/comparisons/`h.is`/plain-vec/raw-struct) with type-refinement propagation.
-func xaAirLEvalCond(test any, env any, trueBlk any, falseBlk any, allowT any, allowF any, kstk any, st any) any {
+func xaAirLEvalCondAt(test any, env any, trueBlk any, falseBlk any, allowT any, allowF any, kstk any, st any) any {
 	if (!(pairp(test) && alTruthy(xaAirProperListP(test)) && symbolp(alHead(test)))) {
 		okind := func() any { if alTruthy(allowT) { return xaAirLKnownOptKind(test, env, st) }; return nil }()
 		rsym := func() any { if (okind == nil) { return nil }; return xaAirLCondRefSym(allowT, test, env) }()

@@ -1423,7 +1423,11 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 			return xaAirLCont([]any{alSym("err"), alCat("Unbound variable: ", nm)}, kstk, st)
 		}
 	} else if pairp(expr) {
-		return xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st)
+		if (xaAirLStDbg(st) == nil) {
+			return xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st)
+		} else {
+			return xaDwsLEvalCall(expr, env, inTail, wantMv, kstk, st)
+		}
 	} else {
 		return xaAirLCont([]any{alSym("err"), "air-lower: unsupported expression form"}, kstk, st)
 	}
@@ -2856,7 +2860,9 @@ func xaAirLCont(vres any, kstk any, st any) any {
 		fr := alHead(kstk)
 		rem := alTail(kstk)
 		tag := alHead(fr)
-		if (alEq(alHead(vres), alSym("term")) && alTruthy(xaAirLContTermPassP(tag))) {
+		if alEq(tag, alSym("dbg-src")) {
+			return xaAirLCont(vres, rem, xaDwsLRestore(st, nth(1, fr)))
+		} else if (alEq(alHead(vres), alSym("term")) && alTruthy(xaAirLContTermPassP(tag))) {
 			return xaAirLCont(vres, rem, st)
 		} else if alEq(tag, alSym("restore-mkeys")) {
 			st1 := xaAirLStSetMut(st, nth(1, fr), xaAirLStMutvals(st), xaAirLStMutid(st))
@@ -3372,7 +3378,8 @@ func xaAirLLowerDef(defItem any, st any) any {
 			selfTgt,
 			func() any { if alTruthy(hasPguards) { return pguards }; return nil }(),
 		)
-		st0a := xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname)
+		st0b := xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname)
+		st0a := func() any { if (xaListLen(defItem) > 13) { return xaAirLStSetDbg(st0b, nth(13, defItem)) }; return st0b }()
 		stEnt := xaAirLOpenBlk("entry", eparams, nil, st0a)
 		prep := func() any {
 			if (!alTruthy(useBody0)) {

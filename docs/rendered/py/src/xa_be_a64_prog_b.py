@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 7 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -979,7 +979,7 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
         if al_truthy(uses_jit_p)
         else None
     )
-    return xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
+    return xa_dwarf_a64_link(modf, code_chunks, rt_data, udata, jit_note_p)
 
 # Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
 def xa_be_a64_finish_elf_from_user(u_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0):
@@ -1046,10 +1046,15 @@ def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs):
 # honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 # !caps: (!jit !io !try)
 def xa_be_a64_build_elf_from_air_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    cmod0 = xa_be_a64_cmod_with_lse(
+    return xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_lse(
         xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True),
         xa_be_a64_cli_lse_p()
-    )
+    ), prof)
+
+# Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+# fused parallel pipeline for >=64 definitions.
+# !caps: (!jit !io !try)
+def xa_be_a64_build_elf_from_cmod(cmod0, prof):
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)

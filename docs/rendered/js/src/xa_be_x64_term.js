@@ -2725,10 +2725,11 @@ function xaBeX64TryMulMulh(ins0, ins1, ctx, st) {
  * Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
  * Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
  */
-function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st) {
+function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
   if ((i >= n)) {
-    return st;
+    return xaDwsX64CkptEnd(insts, n, st0);
   } else {
+    const st = xaDwsX64CkptAt(insts, i, st0);
     const ins = xaAirVInstAt(insts, i);
     const op0Raw = xaAirInstOp(ins);
     const opstr = (stringp(op0Raw) ? op0Raw : al_str(op0Raw));

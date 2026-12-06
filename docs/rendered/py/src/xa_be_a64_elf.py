@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3066,6 +3066,11 @@ def xa_be_a64_bind_bss_labels(labels, base, tbl):
 # Keep `xa_bss_base` at the original caller-owned BSS, before the separately aligned runtime buffers.
 # local
 def xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p, rt_bss_size, rt_bss_labels):
+    return al_at(xa_be_a64_par_merge_packed_parts(code_chunks, data_forms, bss_size, jit_note_p, rt_bss_size, rt_bss_labels), 0)
+
+# Linker body of `xa-be-a64-par-merge-packed-bss`: `#(elf labels code-end data-off data-size data-memsize
+# jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
+def xa_be_a64_par_merge_packed_parts(code_chunks, data_forms, bss_size, jit_note_p, rt_bss_size, rt_bss_labels):
     vbase = 4194304
     code_off = (xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176)
     sh = xa_be_a64_shift_chunks_loop(code_chunks, code_off, vbase, {}, None)
@@ -3094,7 +3099,7 @@ def xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p
     r4 = xa_push_zeros_raw(gap, r3)
     r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4)
     tot_bytes = (data_off + data_sz)
-    return cons(tot_bytes, reverse(r5))
+    return [cons(tot_bytes, reverse(r5)), tbl3, code_end, data_off, data_sz, dmemsz, jit_note_p, data_vaddr]
 
 # Link parallel-assembled AArch64 packed chunks into a static ELF64 image, optionally with the AIR JIT note.
 def xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, bss_size, jit_note_p):
@@ -3104,6 +3109,11 @@ def xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, bss_size, jit_note_
 def xa_be_a64_link_runtime_packed(code_chunks, rt_data, user_data, jit_note_p):
     split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"))
     return xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+
+# `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
+def xa_be_a64_link_runtime_parts(code_chunks, rt_data, user_data, jit_note_p):
+    split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"))
+    return xa_be_a64_par_merge_packed_parts(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
 
 # Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
 def xa_be_a64_link_acr_packed(code_chunks, rt_data, acr_and_user_data):
