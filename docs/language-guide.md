@@ -1142,7 +1142,10 @@ to its base type, and every binder annotated with it gains the predicate as a co
   `-> ((? Port) pred)` head conjoin the head's predicate ahead of `pred`, on trait methods too. Its predicate slot
   holds a call form or the bare `result`: any other atom leaves the annotation the type application it spells, so
   `-> (Port i64)`, `-> (Port "hello")`, `-> (Port x)` and `-> ((i64 q (> q 0)) b)` are rejected in every build and
-  tool, on a `lambda` and a trait method too.
+  tool, on a `lambda` and a trait method too. A quoted datum is a singleton type, never a predicate, so
+  `-> (Port 'foo)` and `-> (i64 'foo)` are rejected as well. Only a 0-arity type named `result` makes `result` a
+  type argument: beside a parameterized `(Result a e)`, as `lib/result.aln` declares, `-> (Port result)` is the
+  refinement.
 - **Grammar**: `(Base binder pred ...)`, at least one predicate, each predicate a call form. `Base` is a symbol
   naming an atomic type, a 0-arity declared type or another alias, never a type that takes arguments, so
   `(map k (vec k))` and `(fn (a) bool)` stay ordinary type applications. The binder is a plain variable symbol
@@ -1163,15 +1166,18 @@ to its base type, and every binder annotated with it gains the predicate as a co
   would re-enter the alias being expanded) are all rejected. Predicates are ordinary pure expressions, so an
   effectful call inside one fails the capability check instead of smuggling an effect into a contract. A predicate
   reads only its binder and function names: any other free value name would read whatever the use site binds under
-  it, so it is rejected, inside the spec of a nested `lambda` parameter or return (through any `(? ...)`) and of a
-  typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder too.
+  it, so it is rejected, inside the spec of a nested `lambda` parameter or return (through any `(? ...)` and the
+  fields of a `(record ...)`) and of a typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder too. The field
+  specs of a record alias `(type E (record ...))` take the same check, since the alias is expanded at every use site.
 - **Use-site hygiene**: an alias predicate runs where its contract is checked, so no local binding there may share
   the name of a function it calls: a parameter, a field, a `lambda` binder, or a typed `let` / `let*` / `par-let` /
   `bind` / `mv-let` binder named `even-p` beside an `Even` annotation is rejected ("rename that local"). Each binder is
   checked under the names its check sees: a parallel `let` binder under the outer scope and itself, a `let*` binder
   under the binders before it, and a `bind` variable under all of the variables. An inline spec's predicate is code
-  checked the same way, through any `(? ...)`: a refined `lambda` or typed binder nested in it may not call a local
-  of the enclosing scope either.
+  checked the same way, through any `(? ...)` and the fields of a `(record ...)`: a refined `lambda` or typed binder
+  nested in it may not call a local of the enclosing scope either. A record field typed with a refined alias,
+  `(r (record (:port Even)))`, is checked as `(x Even)` is; a record alias is not yet (see
+  [Known Issues](internals.md#known-issues--open-work)).
 - **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns (including
   nullable `(? Port)` and multi-value returns `-> (values Port Port)`), `impl` method parameters and returns,
   `trait` method parameters and returns, `lambda` parameters and returns, typed `let` / `let*` / `bind` /
@@ -1197,12 +1203,13 @@ to its base type, and every binder annotated with it gains the predicate as a co
   type guard, so it is checked in every build.
 - **Modules**: a refined alias may be declared and exported inside a `(module ...)` block and used across
   separately compiled units. Inside a module, a private helper a predicate calls names the module's helper wherever
-  the spec is written, behind `(? ...)`, in a `(values ...)` slot and in the head of a two-element `(T pred)` return
-  included (a required trait method's return too, and every spec a module macro's template emits, beside an unquoted
-  predicate as in `-> ((i64 p (pos-p p)) ,pred)` and under an unquoted parameter or binder name `(,v T)`), and a
-  parameter, local or typed `let` binder of the same name stays that local; a typed binder is in scope for its own
-  spec. A call form behind an unquoted return head, `-> (,ty (pos-p x))`, is a refinement predicate unless its head
-  names a type (`-> (,ty (Box i64))` stays a type application).
+  the spec is written, behind `(? ...)`, in a `(values ...)` slot, in a `(record ...)` field and in the head of a
+  two-element `(T pred)` return included (a required trait method's return too, and every spec a module macro's
+  template emits, beside an unquoted predicate as in `-> ((i64 p (pos-p p)) ,pred)` and under an unquoted parameter
+  or binder name `(,v T)`), and a parameter, local or typed `let` binder of the same name stays that local; a typed
+  binder is in scope for its own spec. A call form behind an unquoted return head, `-> (,ty (pos-p x))`, is a
+  refinement predicate unless its head names a type: `-> (,ty (Box i64))` stays a type application, and the spec in
+  `-> (,ty (i64 p (pos-p p)))` names the module's helper once `,ty` makes it `(? spec)` or `(values spec)`.
 
 ### Struct and ADT Field Invariants
 

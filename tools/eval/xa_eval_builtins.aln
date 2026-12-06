@@ -1894,7 +1894,7 @@
          texpr
          (xae-mod-rw-sym texpr tpset t env))))
     ((xae-t12-quote-type-p texpr) texpr)
-    ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env))
+    ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env (map)))
     ((and (xae-t12-refine-shape-p texpr) (xae-t12-mod-refine-base-p (car texpr) tpset env))
      (xae-t12-mod-rw-rtype texpr tpset env (map)))
     ((and (pairp texpr) (fx>= (xae-proper-list-len-loop texpr 0) 0))

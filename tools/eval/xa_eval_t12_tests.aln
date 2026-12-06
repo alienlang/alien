@@ -8,7 +8,8 @@
   (and (xae-test-t12-sing) (xae-test-t12-sing-pos) (xae-test-t12-case) (xae-test-t12-case-bad)
        (xae-test-t12-len) (xae-test-t12-len-bad) (xae-test-t12-refine) (xae-test-t12-refine-bad)
        (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-r63) (xae-test-t12-r65)
-       (xae-test-t12-r65-decl) (xae-test-t12-r67) (xae-test-t12-r67-mod) (xae-test-t12-r69)))
+       (xae-test-t12-r65-decl) (xae-test-t12-r67) (xae-test-t12-r67-mod) (xae-test-t12-r69) (xae-test-t12-r71)
+       (xae-test-t12-r71-mod)))
 
 ;; Suite 18 part 1: a singleton symbol literal type guards its one inhabitant, widens into `sym`, and never
 ;; accepts a different symbol or a non-symbol (`sym` does not narrow into a singleton).
@@ -752,3 +753,66 @@
     (xae-assert-run "t12-r69-rec-field-ok"
       "(def f ((r (record (:in (record (:port :opt (? (i64 p (> p 0))))))))) -> i64 1) (f (map ':in (map ':port 5)))"
       1 (xae-make-env-ct))))
+
+;; Suite 18 part 18 (Opus-2 R71): record field specs take the free-variable, use-site hygiene and type-parameter
+;; checks inside a refined alias predicate, a record alias, a `def` parameter and a typed `let`, an inline record field
+;; typed with a refined alias takes the hygiene check, and a quoted datum is no return predicate.
+(def xae-test-t12-r71 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t12-r71-alias-rec-fv"
+      "(type Bad (i64 p (let (((r (record (:k (i64 q (= q y))))) (map ':k p))) t)))
+       (def f ((x Bad) (y i64)) -> i64 x) (f 5 99)"
+      "references free variable y" (xae-make-env))
+    (xae-assert-err-msg "t12-r71-record-alias-fv"
+      "(type E (record (:k (i64 q (= q y))))) (def f ((r E) (y i64)) -> i64 (get r ':k)) (f (map ':k 5) 99)"
+      "references free variable y" (xae-make-env))
+    (xae-assert-err-msg "t12-r71-def-rec-hyg"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))
+       (def f ((even-p (fn (i64) bool)) (r (record (:port (i64 p (let (((a Even) p)) (> a 0))))))) -> i64
+         (get r ':port))
+       (f (lambda ((n i64)) -> bool t) (map ':port 3))"
+      "calls even-p, which a local binding" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r71-let-rec-tparam"
+      "(def (f a) ((x i64)) -> i64
+         (let (((r (record (:port (i64 p (let (((b (i64 a (> a 0))) p)) (> b 0)))))) (map ':port x))) (get r ':port)))
+       (f 5)"
+      "Type i64 expects 0 type arguments, got 2" (xae-make-env))
+    (xae-assert-err-msg "t12-r71-inline-rec-alias-hyg"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))
+       (def f ((even-p (fn (i64) bool)) (r (record (:port Even)))) -> i64 (get r ':port))
+       (f (lambda ((n i64)) -> bool t) (map ':port 3))"
+      "calls even-p, which a local binding" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r71-def-port-quote"
+      "(type Port (i64 p (> p 0))) (def f ((x i64)) -> (Port 'foo) x) (f -5)"
+      "port expects 0 type arguments, got 1" (xae-make-env-ct))))
+
+;; Suite 18 part 19 (Opus-2 R71): module and module macro rewriting read the type argument behind a template's hole
+;; return head as a type, record field specs under the scope their checks see, and `result` beside an imported
+;; parameterized `Result` as the return predicate.
+(def xae-test-t12-r71-mod () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-run "t12-r71-tpl-hole-box"
+      "(module M (export mk Box make-Box) (struct (Box a) (v a))
+         (defmacro mk (nm ty) `(def ,nm ((Box i64)) -> (,ty (Box i64)) (list (make-Box Box)))))
+       (import M :as ma) (ma/mk f list) (len (f 1))"
+      1 (xae-make-env))
+    (xae-assert-run "t12-r71-tpl-hole-spec-private-p"
+      "(module M (export mk pos-p) (def- p ((x i64)) -> i64 x) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm ty) `(def ,nm ((x (? i64))) -> (,ty (i64 p (pos-p p))) x)))
+       (import M :as ma) (ma/mk f ?) (f 5)"
+      5 (xae-make-env-ct))
+    (xae-assert-run "t12-r71-mod-rec-lim"
+      "(module M (export f) (def- lim ((x i64)) -> bool (= x 999))
+         (def f ((lim (fn (i64) bool)) (r (record (:port (i64 p (funcall lim p)))))) -> i64 (get r ':port)))
+       (import M :as ma) (ma/f (lambda ((n i64)) -> bool (> n 0)) (map ':port 5))"
+      5 (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r71-tpl-rec-ret2"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm pred) `(def ,nm ((x i64)) -> ((record (:port (i64 p (pos-p p)))) ,pred) (map ':port x))))
+       (import M :as ma) (ma/mk g (has result ':port)) (g -5)"
+      "Contract violation (ensures) in g" (xae-make-env-ct))
+    (xae-assert-run "t12-r71-result-mod-import"
+      "(module R2 (export Result Ok Err) (data (Result a e) (Ok (v a)) (Err (m e))))
+       (import R2) (type Port (i64 p (> p 0))) (def f ((x i64)) -> (Port result) x) (f 5)"
+      5 (xae-make-env-ct))))

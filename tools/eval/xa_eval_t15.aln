@@ -470,12 +470,13 @@
         (xae-t15-mod-add-assocs-loop (cdr items) ar (put typmap (string-downcase (str (cadr it))) ar))
         (xae-t15-mod-add-assocs-loop (cdr items) ar typmap)))))
 
-;; Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening.
-(def xae-t15-mod-rw-record (texpr tpset env)
-  (cons (car texpr) (xae-t15-mod-rw-rec-args (cdr texpr) tpset env nil)))
+;; Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening, each through
+;; `xae-mod-rw-type-lex` under the lexical scope `lex` the record's own check sees (a parameter `lim` stays the local).
+(def xae-t15-mod-rw-record (texpr tpset env lex)
+  (cons (car texpr) (xae-t15-mod-rw-rec-args (cdr texpr) tpset env lex nil)))
 
 ;; Rewrites each record field entry while leaving keyword names, `:opt`, `&open`, and row variables unqualified.
-(def- xae-t15-mod-rw-rec-args (args tpset env acc)
+(def- xae-t15-mod-rw-rec-args (args tpset env lex acc)
   (if (not (pairp args))
     (reverse acc)
     (let ((a (car args)))
@@ -483,13 +484,13 @@
         (let ((n (xae-proper-list-len-loop a 0)))
           (cond
             ((fx= n 2)
-             (xae-t15-mod-rw-rec-args (cdr args) tpset env
-               (cons (list (car a) (xae-mod-rw-type (cadr a) tpset env)) acc)))
+             (xae-t15-mod-rw-rec-args (cdr args) tpset env lex
+               (cons (list (car a) (xae-mod-rw-type-lex (cadr a) tpset env lex)) acc)))
             ((and (fx= n 3) (symbolp (cadr a)) (equal (string-downcase (str (cadr a))) ":opt"))
-             (xae-t15-mod-rw-rec-args (cdr args) tpset env
-               (cons (list (car a) (cadr a) (xae-mod-rw-type (nth 2 a) tpset env)) acc)))
-            (t (xae-t15-mod-rw-rec-args (cdr args) tpset env (cons a acc)))))
-        (xae-t15-mod-rw-rec-args (cdr args) tpset env (cons a acc))))))
+             (xae-t15-mod-rw-rec-args (cdr args) tpset env lex
+               (cons (list (car a) (cadr a) (xae-mod-rw-type-lex (nth 2 a) tpset env lex)) acc)))
+            (t (xae-t15-mod-rw-rec-args (cdr args) tpset env lex (cons a acc)))))
+        (xae-t15-mod-rw-rec-args (cdr args) tpset env lex (cons a acc))))))
 
 ;; Rewrites a trait associated-type declaration `(:type Name Bound ...)` in module scope.
 (def xae-t15-mod-rw-assoc-decl (m curmod env (tdisp str))

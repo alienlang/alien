@@ -481,7 +481,9 @@
 ;; compound head is tested before an unquoted `pred`, so `-> ((i64 p (pos-p p)) ,pred)` qualifies `m/pos-p` too, and it
 ;; needs a predicate-shaped `pred` (a call form, a hole or `result`), as `xae-split-ret-refinement-tp` does. Every
 ;; predicate sees `result` (`rsc`), also from a `lambda`, whose scope lacks it: a module's `(def- result ...)` turned a
-;; lambda's `(Pos (< result 10))` into the private `m/result`.
+;; lambda's `(Pos (< result 10))` into the private `m/result`. Behind a hole head `(,ty p0)`, a call form `p0` is a
+;; predicate only as the compiler's `xa-mtp-ret-refined-p` reads one (`xae-mtp-pred-call-p`), else a type argument:
+;; rewritten as code, `(Box i64)` met a parameter `Box` and `(list i64)` a private `i64`. A record is no `(T pred)`.
 (def xae-mtp-rw-ret (rawret sc mlex env)
   (if (xae-mtp-hole-p rawret)
     (xae-mtp-hole rawret mlex env)
@@ -510,10 +512,15 @@
              (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env)))
             ((not (pairp p0))
              (xae-mtp-rw-type rawret mlex env))
+            ((xae-mtp-hole-p t0)
+             (list (xae-mtp-hole t0 mlex env)
+                   (if (or has-res (xae-mtp-pred-call-p p0 typs aliases modmap tpset))
+                     (xae-mtp-sub p0 rsc mlex env)
+                     (xae-mtp-rw-rtype p0 mlex env rsc))))
             ((and (symbolp t0) (not (null t0)))
              (let ((ts (string-downcase (str t0))))
                (cond
-                 ((or (equal ts "values") (equal ts "?")) (xae-mtp-rw-rtype rawret mlex env rsc))
+                 ((or (equal ts "values") (equal ts "?") (xae-t15-record-head-p ts)) (xae-mtp-rw-rtype rawret mlex env rsc))
                  ((or (equal ts "fn") (equal ts "function") (equal ts "struct") (equal ts "tuple"))
                   (xae-mtp-rw-type rawret mlex env))
                  ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
@@ -538,6 +545,37 @@
             (t
              (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env)))))
         (xae-mtp-rw-rtype rawret mlex env rsc)))))
+
+;; True when the call form `p0` behind a hole return head `(,ty p0)` is a predicate rather than a type argument, as the
+;; compiler's `xa-mtp-ret-refined-p` reads it: a predicate-head call other than an `(or ...)` union of types
+;; (`xae-mtp-or-type-p`), or a call whose head names no type (`xa-mtp-type-call-p`): it is a symbol, no builtin or `!`
+;; type, no `quote` / `opt`, no type parameter and no type the module sees.
+(def xae-mtp-pred-call-p (p0 typs aliases modmap tpset) -> bool
+  (let* ((h (car p0))
+         (s (if (and (symbolp h) (not (null h))) (string-downcase (str h)) "")))
+    (cond
+      ((xae-ret-pred-head-p p0) (not (xae-mtp-or-type-p p0 typs aliases modmap)))
+      ((equal s "") nil)
+      (t (not (or (xae-sym-bang-p h) (xae-known-type-sym-p h) (equal s "quote") (equal s "opt") (equal s "or")
+                  (has tpset s) (not (null (xae-mod-lookup-type-arity s typs aliases modmap)))))))))
+
+;; True for an `(or T1 T2 ...)` union of types: every member `nil`, a symbol, a quoted singleton, a nested union or an
+;; application of a builtin or parameterized module type, never a predicate call. Mirrors `xa-ret-or-type-union-p`.
+(def xae-mtp-or-type-p (p0 typs aliases modmap) -> bool
+  (and (xae-or-head-p p0) (xae-proper-list-p p0) (fx>= (xae-proper-list-len-loop (cdr p0) 0) 2)
+       (xae-mtp-or-args-p (cdr p0) typs aliases modmap)))
+
+;; Member loop of `xae-mtp-or-type-p`.
+(def xae-mtp-or-args-p (xs typs aliases modmap) -> bool
+  (if (not (pairp xs))
+    t
+    (let ((a (car xs)))
+      (and (or (null a) (symbolp a) (xae-t12-quote-type-p a) (xae-mtp-or-type-p a typs aliases modmap)
+               (and (pairp a) (symbolp (car a)) (not (null (car a))) (not (xae-ret-pred-head-p a))
+                    (or (xae-known-type-sym-p (car a)) (xae-sym-bang-p (car a))
+                        (let ((ar (xae-mod-lookup-type-arity (string-downcase (str (car a))) typs aliases modmap)))
+                          (and (not (null ar)) (fx> ar 0))))))
+           (xae-mtp-or-args-p (cdr xs) typs aliases modmap)))))
 
 ;; Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
 (def xae-mtp-params-scope (ps sc)
@@ -1100,7 +1138,8 @@
 ;; (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped `pred` (a call
 ;; form or `result`) is a refinement whose head keeps the parameters and `result` in scope too, as the compiler's
 ;; `xa-mod-rw-ret-sig` reads it: qualified with an empty scope, a parameter `lim` read by
-;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
+;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A record return keeps that scope for
+;; its field specs (`xae-mod-rw-type-lex`).
 (def xae-mod-rw-ret-sig (rawret lex env)
   (let* ((typs (xae-mod-all-types-map env))
          (aliases (at env 5))
@@ -1128,7 +1167,8 @@
           ((and (symbolp t0) (not (null t0)))
            (let ((ts (string-downcase (str t0))))
              (cond
-               ((or (equal ts "values") (equal ts "?")) (xae-mod-rw-type-lex rawret tpset env (put lex "result" t)))
+               ((or (equal ts "values") (equal ts "?") (xae-t15-record-head-p ts))
+                (xae-mod-rw-type-lex rawret tpset env (put lex "result" t)))
                ((or (equal ts "fn") (equal ts "function") (equal ts "struct") (equal ts "tuple"))
                 (xae-mod-rw-type rawret tpset env))
                ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
