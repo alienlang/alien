@@ -1243,33 +1243,145 @@
          nil)))
     (t nil)))
 
+;; Exact 10-byte x86-64 GS-mode reduction decrement: sub qword ptr gs:[122880], 1.
+(def xa-acr-inline-dec-bytes-gs ()
+  (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122880) (bytes-byte 1))))
+
+;; Exact 8-byte x86-64 tc-r15 reduction decrement: sub qword ptr [r15 + 122880], 1.
+(def xa-acr-inline-dec-bytes-r15 ()
+  (bytes-concat (list (bytes-byte 73) (bytes-byte 131) (bytes-byte 175) (bytes-u32 122880) (bytes-byte 1))))
+
+;; Extract the function's entry label string for globally unique inline-poll local labels, falling back to fname.
+(def- xa-acr-fn-poll-tag (ir fname)
+  (if (and (pairp ir) (pairp (car ir))
+           (or (equal (car (car ir)) 0) (eq (car (car ir)) 'lbl))
+           (pairp (cdr (car ir))) (stringp (nth 1 (car ir))))
+    (nth 1 (car ir))
+    fname))
+
+;; Rewrite every (9 "rt_acr_poll") in normalized x86-64 IR into an inline 2-instruction decrement+jcc
+;; fast path with a cold (call "rt_acr_poll_slow") stub appended at the function tail.
+(def- xa-acr-inline-poll-x64-loop (xs tag dec-b idx acc stubs orig)
+  (if (null xs)
+    (if (null stubs) orig (xa-append-fast (reverse acc) (reverse stubs)))
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (equal (car ins) 9) (pairp (cdr ins)) (equal (nth 1 ins) "rt_acr_poll"))
+        (let* ((sfx (cat tag (cat "_" (str idx))))
+               (cold-lbl (cat ".Lacr_p_" sfx))
+               (res-lbl (cat ".Lacr_pr_" sfx))
+               (acc1 (cons (list 0 res-lbl) (cons (list 5 "le" cold-lbl) (cons (list 48 dec-b) acc))))
+               (st1 (cons (list 7 res-lbl) (cons (list 9 "rt_acr_poll_slow") (cons (list 0 cold-lbl) stubs)))))
+          (xa-acr-inline-poll-x64-loop (cdr xs) tag dec-b (fx+ idx 1) acc1 st1 orig))
+        (xa-acr-inline-poll-x64-loop (cdr xs) tag dec-b idx (cons ins acc) stubs orig)))))
+
+;; Inline preemption fast paths in compiled x86-64 user function IR (GS mode when r15-p is nil, tc-r15 when truthy).
+(def xa-acr-inline-poll-x64 (ir fname r15-p)
+  (xa-acr-inline-poll-x64-loop ir (xa-acr-fn-poll-tag ir fname)
+    (if r15-p (xa-acr-inline-dec-bytes-r15) (xa-acr-inline-dec-bytes-gs)) 0 nil nil ir))
+
+;; Rewrite every (bl "rt_acr_poll") in AArch64 user IR into an inline TC+122880 decrement+bcond fast path
+;; using IP0/IP1 scratch regs (x16/x17) with a cold (bl "rt_acr_poll_slow") stub appended at the function tail.
+(def- xa-acr-inline-poll-a64-loop (xs tag idx acc stubs orig)
+  (if (null xs)
+    (if (null stubs) orig (xa-append-fast (reverse acc) (reverse stubs)))
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (eq (car ins) 'bl) (pairp (cdr ins)) (equal (nth 1 ins) "rt_acr_poll"))
+        (let* ((sfx (cat tag (cat "_" (str idx))))
+               (cold-lbl (cat ".Lacr_p_" sfx))
+               (res-lbl (cat ".Lacr_pr_" sfx))
+               (acc1 (cons (list 'lbl res-lbl)
+                       (cons (list 'bcond "le" cold-lbl)
+                         (cons (list 'str-x 17 16 0)
+                           (cons (list 'subs-i 17 17 1)
+                             (cons (list 'ldr-x 17 16 0)
+                               (cons (list 'add-i12 16 28 30) acc)))))))
+               (st1 (cons (list 'b res-lbl) (cons (list 'bl "rt_acr_poll_slow") (cons (list 'lbl cold-lbl) stubs)))))
+          (xa-acr-inline-poll-a64-loop (cdr xs) tag (fx+ idx 1) acc1 st1 orig))
+        (xa-acr-inline-poll-a64-loop (cdr xs) tag idx (cons ins acc) stubs orig)))))
+
+;; Inline preemption fast paths in compiled AArch64 user function IR.
+(def xa-acr-inline-poll-a64 (ir fname)
+  (xa-acr-inline-poll-a64-loop ir (xa-acr-fn-poll-tag ir fname) 0 nil nil ir))
+
+;; True iff normalized x86-64 instruction ins is the exact active-mode reduction decrement byte sequence.
+(def- xa-acr-cfg-inline-dec-p (ins dec-b)
+  (and (pairp ins) (fx= (car ins) 48) (pairp (cdr ins)) (stringp (nth 1 ins))
+       (equal (nth 1 ins) dec-b)))
+
+;; Pre-scan normalized x86-64 IR for exact cold poll stubs: (0 .L...) (9 "rt_acr_poll_slow") (7|8 resume-lbl).
+;; Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
+(def- xa-acr-cfg-scan-cold-stubs (xs addr-refs cm)
+  (if (null xs)
+    cm
+    (let* ((ins (car xs))
+           (rest (cdr xs)))
+      (if (and (pairp ins) (fx= (car ins) 0) (pairp (cdr ins)))
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((xa-sb-has-p lbl cm)
+             (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm)))
+            ((and (stringp lbl) (xa-acr-p-starts-with-p lbl ".L") (not (xa-sb-has-p lbl addr-refs))
+                  (pairp rest) (pairp (cdr rest))
+                  (equal (car rest) (list 9 "rt_acr_poll_slow"))
+                  (pairp (car (cdr rest)))
+                  (or (equal (car (car (cdr rest))) 7) (equal (car (car (cdr rest))) 8))
+                  (pairp (cdr (car (cdr rest))))
+                  (xa-acr-cfg-local-lbl-p (nth 1 (car (cdr rest)))))
+             (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl (cons 'ok (nth 1 (car (cdr rest)))) cm)))
+            (t
+             (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm)))))
+        (xa-acr-cfg-scan-cold-stubs rest addr-refs cm)))))
+
+;; Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
+;; Returns resume-lbl on exact match, or nil.
+(def- xa-acr-cfg-match-inline-poll (ins rest cold-map dec-b)
+  (if (and (xa-acr-cfg-inline-dec-p ins dec-b) (pairp rest) (pairp (cdr rest)))
+    (let ((jins (car rest))
+          (lins (car (cdr rest))))
+      (if (and (pairp jins) (or (equal (car jins) 5) (equal (car jins) 6))
+               (pairp (cdr jins)) (equal (nth 1 jins) "le") (pairp (cdr (cdr jins)))
+               (pairp lins) (equal (car lins) 0) (pairp (cdr lins)))
+        (let* ((cold-lbl (nth 2 jins))
+               (res-lbl (nth 1 lins))
+               (st (xa-sb-get-val cold-lbl cold-map)))
+          (if (and (pairp st) (eq (car st) 'ok) (equal (cdr st) res-lbl)) res-lbl nil))
+        nil))
+    nil))
+
 ;; Construct a raw machine basic block record before local-label resolution:
 ;; (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
 (def- xa-acr-cfg-mk-raw (bid icnt poll-p tkind targ fall-p lbls-rev)
   (list bid icnt poll-p tkind targ fall-p lbls-rev))
 
 ;; Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
-;; (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
-(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc)
+;; (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
+(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b)
   (if (null xs)
     (if (or (fx> icnt 0) (not (null lbls-rev)))
       (cons (reverse (cons (xa-acr-cfg-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map)
       (cons (reverse raw-acc) lbl-map))
     (let* ((ins (car xs))
            (rest (cdr xs))
-           (op (if (pairp ins) (car ins) -1)))
+           (op (if (pairp ins) (car ins) -1))
+           (in-res (if (fx= op 48) (xa-acr-cfg-match-inline-poll ins rest cold-map dec-b) nil)))
       (cond
+        ;; Verified inline 2-instruction preemption fast path: dec + jle cold-stub + resume-lbl.
+        ((not (null in-res))
+         (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 2) t 'poll nil nil lbls-rev))
+               (nbid (fx+ bid 1)))
+           (xa-acr-cfg-split (cdr (cdr rest)) nbid 0 nil (list in-res)
+             (xa-sb-put in-res nbid lbl-map) (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 0: (label name)
         ((fx= op 0)
          (let ((lbl (nth 1 ins)))
            (if (fx> icnt 0)
              (let ((blk (xa-acr-cfg-mk-raw bid icnt nil 'fall nil t lbls-rev))
                    (nbid (fx+ bid 1)))
-               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc)))
-             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc))))
+               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) cold-map dec-b))
+             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc cold-map dec-b))))
         ;; Alignment directives emit 0 instructions.
         ((or (fx= op 50) (fx= op 51))
-         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc))
+         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b))
         ;; Opcode 9: (call target) -- split immediately after rt_acr_poll, and terminate on known noreturn traps.
         ((fx= op 9)
          (let ((tgt (nth 1 ins))
@@ -1277,37 +1389,37 @@
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-cfg-mk-raw bid nic t 'poll nil nil lbls-rev)))
-                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
              ((xa-acr-cfg-known-trap-p tgt)
               (let* ((has-ud2 (and (pairp rest) (pairp (car rest)) (fx= (car (car rest)) 75)))
                      (rest1 (if has-ud2 (cdr rest) rest))
                      (nic1 (if has-ud2 (fx+ nic 1) nic))
                      (blk (xa-acr-cfg-mk-raw bid nic1 nil 'trap tgt nil lbls-rev)))
-                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
              (t
-              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc)))))
+              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc cold-map dec-b)))))
         ;; Opcode 5 (jcc) / 6 (jcc-s): conditional branch + fallthrough.
         ((or (fx= op 5) (fx= op 6))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 2 ins) t lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 7 (jmp) / 8 (jmp-s): unconditional jump.
         ((or (fx= op 7) (fx= op 8))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 21 (ret): function return.
         ((fx= op 21)
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'ret nil nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 60 (jmp-r): either verified switch jump table or indirect external tail-jump.
         ((fx= op 60)
          (let* ((r (nth 1 ins))
                 (is-jtbl (and (pairp jst) (eq (car jst) 'loaded) (fx= (nth 1 jst) r)))
                 (blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil (if is-jtbl 'jtbl 'jmp-r)
                        (if is-jtbl (nth 2 jst) r) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Any other instruction.
         (t
-         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst) lbls-rev lbl-map raw-acc))))))
+         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst) lbls-rev lbl-map raw-acc cold-map dec-b))))))
 
 ;; True iff any label in lbls starts with pfx.
 (def- xa-acr-cfg-lbls-has-pfx-p (lbls pfx)
@@ -1568,12 +1680,16 @@
        (xa-acr-cfg-all-paths (fx+ b 1) nb (car r) (cdr r) icnt-v succs-v fn-name prefix)))))
 
 ;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+;; r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
 ;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map)
+(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map r15-p)
   (let ((insts insts))
     (if (null insts)
       (error (cat "acr-cfg: empty IR for " fn-name))
-      (let* ((sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil))
+      (let* ((addr-refs (xa-acr-cfg-addr-refs insts (map)))
+             (cold-map (xa-acr-cfg-scan-cold-stubs insts addr-refs (map)))
+             (dec-b (if r15-p (xa-acr-inline-dec-bytes-r15) (xa-acr-inline-dec-bytes-gs)))
+             (sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil cold-map dec-b))
              (raw-blks (car sr))
              (lbl-map (cdr sr))
              (raw-vec (xa-air-list-to-vec raw-blks))
@@ -1586,7 +1702,7 @@
                  (ext-v (nth 2 rr))
                  (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
                  (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
-                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb (xa-acr-cfg-addr-refs insts (map)) nil))
+                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
                  (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                        "acr-cfg: poll-free cycle detected in ")))
@@ -1594,9 +1710,9 @@
               (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
               (cons t mx))))))))
 
-;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 (def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)
-  (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir-list) jtbl-map))
+  (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir-list) jtbl-map nil))
 
 ;; Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
 (def xa-acr-verify-post-ra-cfg (fn-name ir-list)
@@ -1717,6 +1833,14 @@
     (let ((blks (xa-air-fn-blocks (car fns))))
       (xa-acr-st-assert-hook-cap (cdr fns) rt-name c
         (xa-acr-st-cap-blks blks 0 (xa-air-v-nblks blks) rt-name c acc)))))
+
+;; Run xa-acr-verify-post-ra-cfg-norm with explicit TC-addressing mode r15-p and assert acr-cfg fails closed.
+(def- xa-acr-st-expect-cfg-err-mode (label fn-name ir r15-p) !try
+  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir) nil r15-p)))))
+    (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-cfg:"))
+      t
+      (error (cat "acr-pass-selftest FAILED (expected acr-cfg reject for "
+               (cat label (cat "): " (format-sexp r))))))))
 
 ;; Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
 (def- xa-acr-st-expect-cfg-err (label fn-name ir) !try
@@ -2162,6 +2286,63 @@
       (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
     (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch")))
 
+;; Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
+(def- xa-acr-st-inline-poll-cases () !try
+  (let* ((gs-b (xa-acr-inline-dec-bytes-gs))
+         (r15-b (xa-acr-inline-dec-bytes-r15))
+         (bad-off-b (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122888) (bytes-byte 1))))
+         (bad-imm-b (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122880) (bytes-byte 0))))
+         (loop-src (list (list 0 "xfn_ip_ok") (list 9 "rt_acr_poll")
+                         (list 0 ".Lhdr") (list 9 "rt_acr_poll") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
+                         (list 21)))
+         (gs-ir (xa-acr-inline-poll-x64 loop-src "ip_ok" nil))
+         (r15-ir (xa-acr-inline-poll-x64 loop-src "ip_ok_r15" t))
+         (gs-v (xa-acr-verify-post-ra-cfg-norm "ip_ok" gs-ir nil nil))
+         (r15-v (xa-acr-verify-post-ra-cfg-norm "ip_ok_r15" r15-ir nil t)))
+    (xa-acr-st-assert (eq (car gs-v) t) "valid GS inline poll loop rejected")
+    (xa-acr-st-assert (eq (car r15-v) t) "valid tc-r15 inline poll loop rejected")
+    ;; Cross-mode fail-closed checks: r15 bytes must fail under GS mode, and GS bytes must fail under tc-r15 mode.
+    (xa-acr-st-expect-cfg-err-mode "inline-r15-loop-in-gs-mode" "ip_r15_gs" r15-ir nil)
+    (xa-acr-st-expect-cfg-err-mode "inline-gs-loop-in-r15-mode" "ip_gs_r15" gs-ir t)
+    (xa-acr-st-expect-cfg-err-mode "inline-r15-tail-in-gs-mode" "ip_r15_t_gs"
+      (list (list 0 "xfn_ip_rg") (list 48 r15-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0"))
+      nil)
+    (xa-acr-st-expect-cfg-err-mode "inline-gs-tail-in-r15-mode" "ip_gs_t_r15"
+      (list (list 0 "xfn_ip_gr") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0"))
+      t)
+    (xa-acr-st-expect-cfg-err "inline-missing-dec" "ip_no_dec"
+      (list (list 0 "xfn_ip_nd") (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-off" "ip_bad_off"
+      (list (list 0 "xfn_ip_bo") (list 48 bad-off-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-imm" "ip_bad_imm"
+      (list (list 0 "xfn_ip_bi") (list 48 bad-imm-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-cc" "ip_bad_cc"
+      (list (list 0 "xfn_ip_cc") (list 48 gs-b) (list 5 "l" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-callee" "ip_bad_callee"
+      (list (list 0 "xfn_ip_cal") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_self") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-missing-resume-jmp" "ip_no_jmp"
+      (list (list 0 "xfn_ip_nj") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 21)))
+    (xa-acr-st-expect-cfg-err "inline-wrong-resume-target" "ip_bad_res"
+      (list (list 0 "xfn_ip_br") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_other") (list 0 ".Lacr_other") (list 21)))
+    (xa-acr-st-expect-cfg-err "inline-dup-cold-lbl" "ip_dup_cold"
+      (list (list 0 "xfn_ip_dc") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")
+            (list 0 ".Lacr_p_0") (list 21)))
+    (xa-acr-st-expect-cfg-err "inline-loop-bad-cc" "ip_loop_cc"
+      (list (list 0 "xfn_ip_lc") (list 9 "rt_acr_poll")
+            (list 0 ".Lhdr") (list 48 gs-b) (list 5 "l" ".Lacr_p_1") (list 0 ".Lacr_pr_1")
+            (list 12 7 8) (list 5 "ne" ".Lhdr") (list 21)
+            (list 0 ".Lacr_p_1") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_1")))))
+
 ;; Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 (def xa-acr-selftest-pass () (!jit !io !try)
   (xa-acr-st-audit-cases)
@@ -2169,6 +2350,7 @@
          (cv (car r))
          (stats (cdr r)))
     (xa-acr-st-cfg-cases)
+    (xa-acr-st-inline-poll-cases)
     ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
     ;; malformed hook stub there with the canonical message.
     (xa-acr-st-front-fast-path)

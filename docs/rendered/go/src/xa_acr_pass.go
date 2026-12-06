@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 144 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2070,6 +2070,182 @@ func xaAcrCfgStepJtbl(op any, ins any, jst any) any {
 	}
 }
 
+// Exact 10-byte x86-64 GS-mode reduction decrement: sub qword ptr gs:[122880], 1.
+func xaAcrInlineDecBytesGs() any {
+	return bytesConcat([]any{bytesU32(746801253), bytesByte(37), bytesU32(122880), bytesByte(1)})
+}
+
+// Exact 8-byte x86-64 tc-r15 reduction decrement: sub qword ptr [r15 + 122880], 1.
+func xaAcrInlineDecBytesR15() any {
+	return bytesConcat([]any{bytesByte(73), bytesByte(131), bytesByte(175), bytesU32(122880), bytesByte(1)})
+}
+
+// Extract the function's entry label string for globally unique inline-poll local labels, falling back to fname.
+// local
+func xaAcrFnPollTag(ir any, fname any) any {
+	if (pairp(ir) &&
+		pairp(alHead(ir)) &&
+		(alEqual(alHead(alHead(ir)), 0) || alEq(alHead(alHead(ir)), alSym("lbl"))) &&
+		pairp(alTail(alHead(ir))) &&
+		stringp(nth(1, alHead(ir)))) {
+		return nth(1, alHead(ir))
+	} else {
+		return fname
+	}
+}
+
+// Rewrite every (9 "rt_acr_poll") in normalized x86-64 IR into an inline 2-instruction decrement+jcc
+// fast path with a cold (call "rt_acr_poll_slow") stub appended at the function tail.
+// local
+func xaAcrInlinePollX64Loop(xs any, tag any, decB any, idx any, acc any, stubs any, orig any) any {
+	if (xs == nil) {
+		if (stubs == nil) {
+			return orig
+		} else {
+			return xaAppendFast(reverse(acc), reverse(stubs))
+		}
+	} else {
+		ins := alHead(xs)
+		if (pairp(ins) &&
+			alEqual(alHead(ins), 9) &&
+			pairp(alTail(ins)) &&
+			alEqual(nth(1, ins), "rt_acr_poll")) {
+			sfx := alCat(tag, alCat("_", alStr(idx)))
+			coldLbl := alCat(".Lacr_p_", sfx)
+			resLbl := alCat(".Lacr_pr_", sfx)
+			acc1 := alCons([]any{0, resLbl}, alCons([]any{5, "le", coldLbl}, alCons([]any{48, decB}, acc)))
+			st1 := alCons([]any{7, resLbl}, alCons([]any{9, "rt_acr_poll_slow"}, alCons([]any{0, coldLbl}, stubs)))
+			return xaAcrInlinePollX64Loop(alTail(xs), tag, decB, alWrap((idx + 1)), acc1, st1, orig)
+		} else {
+			return xaAcrInlinePollX64Loop(alTail(xs), tag, decB, idx, alCons(ins, acc), stubs, orig)
+		}
+	}
+}
+
+// Inline preemption fast paths in compiled x86-64 user function IR (GS mode when r15-p is nil, tc-r15 when truthy).
+func xaAcrInlinePollX64(ir any, fname any, r15P any) any {
+	return xaAcrInlinePollX64Loop(
+		ir,
+		xaAcrFnPollTag(ir, fname),
+		func() any { if alTruthy(r15P) { return xaAcrInlineDecBytesR15() }; return xaAcrInlineDecBytesGs() }(),
+		0,
+		nil,
+		nil,
+		ir,
+	)
+}
+
+// Rewrite every (bl "rt_acr_poll") in AArch64 user IR into an inline TC+122880 decrement+bcond fast path
+// using IP0/IP1 scratch regs (x16/x17) with a cold (bl "rt_acr_poll_slow") stub appended at the function tail.
+// local
+func xaAcrInlinePollA64Loop(xs any, tag any, idx any, acc any, stubs any, orig any) any {
+	if (xs == nil) {
+		if (stubs == nil) {
+			return orig
+		} else {
+			return xaAppendFast(reverse(acc), reverse(stubs))
+		}
+	} else {
+		ins := alHead(xs)
+		if (pairp(ins) &&
+			alEq(alHead(ins), alSym("bl")) &&
+			pairp(alTail(ins)) &&
+			alEqual(nth(1, ins), "rt_acr_poll")) {
+			sfx := alCat(tag, alCat("_", alStr(idx)))
+			coldLbl := alCat(".Lacr_p_", sfx)
+			resLbl := alCat(".Lacr_pr_", sfx)
+			acc1 := alCons([]any{alSym("lbl"), resLbl}, alCons([]any{alSym("bcond"), "le", coldLbl}, alCons([]any{alSym("str-x"), 17, 16, 0}, alCons([]any{alSym("subs-i"), 17, 17, 1}, alCons([]any{alSym("ldr-x"), 17, 16, 0}, alCons([]any{alSym("add-i12"), 16, 28, 30}, acc))))))
+			st1 := alCons([]any{alSym("b"), resLbl}, alCons([]any{alSym("bl"), "rt_acr_poll_slow"}, alCons([]any{alSym("lbl"), coldLbl}, stubs)))
+			return xaAcrInlinePollA64Loop(alTail(xs), tag, alWrap((idx + 1)), acc1, st1, orig)
+		} else {
+			return xaAcrInlinePollA64Loop(alTail(xs), tag, idx, alCons(ins, acc), stubs, orig)
+		}
+	}
+}
+
+// Inline preemption fast paths in compiled AArch64 user function IR.
+func xaAcrInlinePollA64(ir any, fname any) any {
+	return xaAcrInlinePollA64Loop(ir, xaAcrFnPollTag(ir, fname), 0, nil, nil, ir)
+}
+
+// True iff normalized x86-64 instruction ins is the exact active-mode reduction decrement byte sequence.
+// local
+func xaAcrCfgInlineDecP(ins any, decB any) any {
+	return (pairp(ins) &&
+		(alHead(ins) == 48) &&
+		pairp(alTail(ins)) &&
+		stringp(nth(1, ins)) &&
+		alEqual(nth(1, ins), decB))
+}
+
+// Pre-scan normalized x86-64 IR for exact cold poll stubs: (0 .L...) (9 "rt_acr_poll_slow") (7|8 resume-lbl).
+// Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
+// local
+func xaAcrCfgScanColdStubs(xs any, addrRefs any, cm any) any {
+	if (xs == nil) {
+		return cm
+	} else {
+		ins := alHead(xs)
+		rest := alTail(xs)
+		if (pairp(ins) && (alHead(ins) == 0) && pairp(alTail(ins))) {
+			lbl := nth(1, ins)
+			if alTruthy(xaSbHasP(lbl, cm)) {
+				return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, alSym("bad"), cm))
+			} else if (stringp(lbl) &&
+				alTruthy(xaAcrPStartsWithP(lbl, ".L")) &&
+				(!(alTruthy(xaSbHasP(lbl, addrRefs)))) &&
+				pairp(rest) &&
+				pairp(alTail(rest)) &&
+				alEqual(alHead(rest), []any{9, "rt_acr_poll_slow"}) &&
+				pairp(alHead(alTail(rest))) &&
+				(alEqual(alHead(alHead(alTail(rest))), 7) || alEqual(alHead(alHead(alTail(rest))), 8)) &&
+				pairp(alTail(alHead(alTail(rest)))) &&
+				alTruthy(xaAcrCfgLocalLblP(nth(1, alHead(alTail(rest)))))) {
+				return xaAcrCfgScanColdStubs(
+					rest,
+					addrRefs,
+					xaSbPut(lbl, alCons(alSym("ok"), nth(1, alHead(alTail(rest)))), cm),
+				)
+			} else {
+				return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, alSym("bad"), cm))
+			}
+		} else {
+			return xaAcrCfgScanColdStubs(rest, addrRefs, cm)
+		}
+	}
+}
+
+// Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
+// Returns resume-lbl on exact match, or nil.
+// local
+func xaAcrCfgMatchInlinePoll(ins any, rest any, coldMap any, decB any) any {
+	if (alTruthy(xaAcrCfgInlineDecP(ins, decB)) && pairp(rest) && pairp(alTail(rest))) {
+		jins := alHead(rest)
+		lins := alHead(alTail(rest))
+		if (pairp(jins) &&
+			(alEqual(alHead(jins), 5) || alEqual(alHead(jins), 6)) &&
+			pairp(alTail(jins)) &&
+			alEqual(nth(1, jins), "le") &&
+			pairp(alTail(alTail(jins))) &&
+			pairp(lins) &&
+			alEqual(alHead(lins), 0) &&
+			pairp(alTail(lins))) {
+			coldLbl := nth(2, jins)
+			resLbl := nth(1, lins)
+			st := xaSbGetVal(coldLbl, coldMap)
+			if (pairp(st) && alEq(alHead(st), alSym("ok")) && alEqual(alTail(st), resLbl)) {
+				return resLbl
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Construct a raw machine basic block record before local-label resolution:
 // (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
 // local
@@ -2078,9 +2254,9 @@ func xaAcrCfgMkRaw(bid any, icnt any, pollP any, tkind any, targ any, fallP any,
 }
 
 // Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
-// (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+// (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
 // local
-func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, rawAcc any) any {
+func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, rawAcc any, coldMap any, decB any) any {
 	if (xs == nil) {
 		if ((icnt > 0) || (!(lblsRev == nil))) {
 			return alCons(reverse(alCons(xaAcrCfgMkRaw(bid, icnt, nil, alSym("none"), nil, nil, lblsRev), rawAcc)), lblMap)
@@ -2091,41 +2267,76 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 		ins := alHead(xs)
 		rest := alTail(xs)
 		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
-		if (op == 0) {
+		inRes := func() any { if (op == 48) { return xaAcrCfgMatchInlinePoll(ins, rest, coldMap, decB) }; return nil }()
+		if (!(inRes == nil)) {
+			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 2)), true, alSym("poll"), nil, nil, lblsRev)
+			nbid := alWrap((bid + 1))
+			return xaAcrCfgSplit(
+				alTail(alTail(rest)),
+				nbid,
+				0,
+				nil,
+				[]any{inRes},
+				xaSbPut(inRes, nbid, lblMap),
+				alCons(blk, rawAcc),
+				coldMap,
+				decB,
+			)
+		} else if (op == 0) {
 			lbl := nth(1, ins)
 			if (icnt > 0) {
 				blk := xaAcrCfgMkRaw(bid, icnt, nil, alSym("fall"), nil, true, lblsRev)
 				nbid := alWrap((bid + 1))
-				return xaAcrCfgSplit(rest, nbid, 0, nil, []any{lbl}, xaSbPut(lbl, nbid, lblMap), alCons(blk, rawAcc))
+				return xaAcrCfgSplit(
+					rest,
+					nbid,
+					0,
+					nil,
+					[]any{lbl},
+					xaSbPut(lbl, nbid, lblMap),
+					alCons(blk, rawAcc),
+					coldMap,
+					decB,
+				)
 			} else {
-				return xaAcrCfgSplit(rest, bid, 0, nil, alCons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc)
+				return xaAcrCfgSplit(
+					rest,
+					bid,
+					0,
+					nil,
+					alCons(lbl, lblsRev),
+					xaSbPut(lbl, bid, lblMap),
+					rawAcc,
+					coldMap,
+					decB,
+				)
 			}
 		} else if ((op == 50) || (op == 51)) {
-			return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc)
+			return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB)
 		} else if (op == 9) {
 			tgt := nth(1, ins)
 			nic := alWrap((icnt + 1))
 			if alEqual(tgt, "rt_acr_poll") {
 				blk := xaAcrCfgMkRaw(bid, nic, true, alSym("poll"), nil, nil, lblsRev)
-				return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+				return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
 			} else if alTruthy(xaAcrCfgKnownTrapP(tgt)) {
 				hasUd2 := (pairp(rest) && pairp(alHead(rest)) && (alHead(alHead(rest)) == 75))
 				rest1 := func() any { if alTruthy(hasUd2) { return alTail(rest) }; return rest }()
 				nic1 := func() any { if alTruthy(hasUd2) { return alWrap((nic + 1)) }; return nic }()
 				blk := xaAcrCfgMkRaw(bid, nic1, nil, alSym("trap"), tgt, nil, lblsRev)
-				return xaAcrCfgSplit(rest1, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+				return xaAcrCfgSplit(rest1, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
 			} else {
-				return xaAcrCfgSplit(rest, bid, nic, nil, lblsRev, lblMap, rawAcc)
+				return xaAcrCfgSplit(rest, bid, nic, nil, lblsRev, lblMap, rawAcc, coldMap, decB)
 			}
 		} else if ((op == 5) || (op == 6)) {
 			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("jcc"), nth(2, ins), true, lblsRev)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
 		} else if ((op == 7) || (op == 8)) {
 			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("jmp"), nth(1, ins), nil, lblsRev)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
 		} else if (op == 21) {
 			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("ret"), nil, nil, lblsRev)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
 		} else if (op == 60) {
 			r := nth(1, ins)
 			isJtbl := (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (nth(1, jst) == r))
@@ -2138,7 +2349,7 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 				nil,
 				lblsRev,
 			)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
 		} else {
 			return xaAcrCfgSplit(
 				rest,
@@ -2148,6 +2359,8 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 				lblsRev,
 				lblMap,
 				rawAcc,
+				coldMap,
+				decB,
 			)
 		}
 	}
@@ -2556,13 +2769,17 @@ func xaAcrCfgAllPaths(b any, nb any, state any, mx any, icntV any, succsV any, f
 }
 
 // Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+// r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
 // An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any) any {
+func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any, r15P any) any {
 	insts_2 := insts
 	if (insts_2 == nil) {
 		panic(alCat("acr-cfg: empty IR for ", fnName))
 	} else {
-		sr := xaAcrCfgSplit(insts_2, 0, 0, nil, nil, map[any]any{}, nil)
+		addrRefs := xaAcrCfgAddrRefs(insts_2, map[any]any{})
+		coldMap := xaAcrCfgScanColdStubs(insts_2, addrRefs, map[any]any{})
+		decB := func() any { if alTruthy(r15P) { return xaAcrInlineDecBytesR15() }; return xaAcrInlineDecBytesGs() }()
+		sr := xaAcrCfgSplit(insts_2, 0, 0, nil, nil, map[any]any{}, nil, coldMap, decB)
 		rawBlks := alHead(sr)
 		lblMap := alTail(sr)
 		rawVec := xaAirListToVec(rawBlks)
@@ -2576,7 +2793,7 @@ func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any) any {
 			extV := nth(2, rr)
 			hasIn := xaAcrCfgCollectIndeg(rawVec, succsV, 0, nb, map[any]any{})
 			_jcov := xaAcrCfgCheckJtblCovered(rawVec, 0, nb, hasIn, fnName)
-			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, xaAcrCfgAddrRefs(insts_2, map[any]any{}), nil)
+			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, addrRefs, nil)
 			_e := xaAcrCfgCheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
 			mx := xaAcrCfgAllPaths(0, nb, nil, 0, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ")
 			if (mx > 100000) {
@@ -2588,9 +2805,9 @@ func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any) any {
 	}
 }
 
-// Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+// Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 func xaAcrVerifyPostRaCfgOpts(fnName any, irList any, jtblMap any) any {
-	return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(irList), jtblMap)
+	return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(irList), jtblMap, nil)
 }
 
 // Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
@@ -2790,6 +3007,22 @@ func xaAcrStAssertHookCap(fns any, rtName any, c any, acc any) any {
 			c,
 			xaAcrStCapBlks(blks, 0, xaAirVNblks(blks), rtName, c, acc),
 		)
+	}
+}
+
+// Run xa-acr-verify-post-ra-cfg-norm with explicit TC-addressing mode r15-p and assert acr-cfg fails closed.
+// local
+// !caps: !try
+func xaAcrStExpectCfgErrMode(label any, fnName any, ir any, r15P any) any {
+	r := xaTry(
+		func() any {
+			return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(ir), nil, r15P)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("err")) && alTruthy(xaAcrPStartsWithP(alAt(r, 1), "acr-cfg:"))) {
+		return true
+	} else {
+		panic(alCat("acr-pass-selftest FAILED (expected acr-cfg reject for ", alCat(label, alCat("): ", formatSexp(r)))))
 	}
 }
 
@@ -4251,6 +4484,197 @@ func xaAcrStCfgCases() any {
 	return xaAcrStAssert(alEq(alHead(jtOk), true), "exact jump-table wiring rejected a valid dispatch")
 }
 
+// Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
+// local
+// !caps: !try
+func xaAcrStInlinePollCases() any {
+	gsB := xaAcrInlineDecBytesGs()
+	r15B := xaAcrInlineDecBytesR15()
+	badOffB := bytesConcat([]any{bytesU32(746801253), bytesByte(37), bytesU32(122888), bytesByte(1)})
+	badImmB := bytesConcat([]any{bytesU32(746801253), bytesByte(37), bytesU32(122880), bytesByte(0)})
+	loopSrc := []any{
+		[]any{0, "xfn_ip_ok"},
+		[]any{9, "rt_acr_poll"},
+		[]any{0, ".Lhdr"},
+		[]any{9, "rt_acr_poll"},
+		[]any{12, 7, 8},
+		[]any{10, 7, 0},
+		[]any{5, "ne", ".Lhdr"},
+		[]any{21},
+	}
+	gsIr := xaAcrInlinePollX64(loopSrc, "ip_ok", nil)
+	r15Ir := xaAcrInlinePollX64(loopSrc, "ip_ok_r15", true)
+	gsV := xaAcrVerifyPostRaCfgNorm("ip_ok", gsIr, nil, nil)
+	r15V := xaAcrVerifyPostRaCfgNorm("ip_ok_r15", r15Ir, nil, true)
+	xaAcrStAssert(alEq(alHead(gsV), true), "valid GS inline poll loop rejected")
+	xaAcrStAssert(alEq(alHead(r15V), true), "valid tc-r15 inline poll loop rejected")
+	xaAcrStExpectCfgErrMode("inline-r15-loop-in-gs-mode", "ip_r15_gs", r15Ir, nil)
+	xaAcrStExpectCfgErrMode("inline-gs-loop-in-r15-mode", "ip_gs_r15", gsIr, true)
+	xaAcrStExpectCfgErrMode(
+		"inline-r15-tail-in-gs-mode",
+		"ip_r15_t_gs",
+		[]any{
+			[]any{0, "xfn_ip_rg"},
+			[]any{48, r15B},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_0"},
+		},
+		nil,
+	)
+	xaAcrStExpectCfgErrMode(
+		"inline-gs-tail-in-r15-mode",
+		"ip_gs_t_r15",
+		[]any{
+			[]any{0, "xfn_ip_gr"},
+			[]any{48, gsB},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_0"},
+		},
+		true,
+	)
+	xaAcrStExpectCfgErr(
+		"inline-missing-dec",
+		"ip_no_dec",
+		[]any{
+			[]any{0, "xfn_ip_nd"},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_0"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"inline-wrong-off",
+		"ip_bad_off",
+		[]any{
+			[]any{0, "xfn_ip_bo"},
+			[]any{48, badOffB},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_0"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"inline-wrong-imm",
+		"ip_bad_imm",
+		[]any{
+			[]any{0, "xfn_ip_bi"},
+			[]any{48, badImmB},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_0"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"inline-wrong-cc",
+		"ip_bad_cc",
+		[]any{
+			[]any{0, "xfn_ip_cc"},
+			[]any{48, gsB},
+			[]any{5, "l", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_0"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"inline-wrong-callee",
+		"ip_bad_callee",
+		[]any{
+			[]any{0, "xfn_ip_cal"},
+			[]any{48, gsB},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_self"},
+			[]any{7, ".Lacr_pr_0"},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"inline-missing-resume-jmp",
+		"ip_no_jmp",
+		[]any{
+			[]any{0, "xfn_ip_nj"},
+			[]any{48, gsB},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{21},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"inline-wrong-resume-target",
+		"ip_bad_res",
+		[]any{
+			[]any{0, "xfn_ip_br"},
+			[]any{48, gsB},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_other"},
+			[]any{0, ".Lacr_other"},
+			[]any{21},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"inline-dup-cold-lbl",
+		"ip_dup_cold",
+		[]any{
+			[]any{0, "xfn_ip_dc"},
+			[]any{48, gsB},
+			[]any{5, "le", ".Lacr_p_0"},
+			[]any{0, ".Lacr_pr_0"},
+			[]any{7, "xfn_other"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_0"},
+			[]any{0, ".Lacr_p_0"},
+			[]any{21},
+		},
+	)
+	return xaAcrStExpectCfgErr(
+		"inline-loop-bad-cc",
+		"ip_loop_cc",
+		[]any{
+			[]any{0, "xfn_ip_lc"},
+			[]any{9, "rt_acr_poll"},
+			[]any{0, ".Lhdr"},
+			[]any{48, gsB},
+			[]any{5, "l", ".Lacr_p_1"},
+			[]any{0, ".Lacr_pr_1"},
+			[]any{12, 7, 8},
+			[]any{5, "ne", ".Lhdr"},
+			[]any{21},
+			[]any{0, ".Lacr_p_1"},
+			[]any{9, "rt_acr_poll_slow"},
+			[]any{7, ".Lacr_pr_1"},
+		},
+	)
+}
+
 // Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 // !caps: (!jit !io !try)
 func xaAcrSelftestPass() any {
@@ -4259,6 +4683,7 @@ func xaAcrSelftestPass() any {
 	cv := alHead(r)
 	stats := alTail(r)
 	xaAcrStCfgCases()
+	xaAcrStInlinePollCases()
 	xaAcrStFrontFastPath()
 	return alCat("acr-pass-selftest ok: funcs=", alStr(alHead(cv)), " rewrites=", alStr(nth(1, stats)), " polls=", alStr(nth(2, stats)), " max_nonpoll=", alStr(alTail(cv)))
 }

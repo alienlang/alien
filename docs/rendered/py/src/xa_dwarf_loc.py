@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 34 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -381,9 +381,34 @@ def xa_dwl_close(ps, e, acc):
         )
         return xa_dwl_close(tail(ps), e, cons(reverse(rs), acc))
 
-# Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tm` = internal targets).
-def xa_dwl_walk(s, off, fnlen, i, tm, ps):
-    if ((i >= fnlen) or ((i > 0) and (i in tm))):
+# True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+# that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+def xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt):
+    if (al_num_eq(xa_dwc_pk_kind(pk), 10) and al_equal(tcnt.get(nxt), 1)):
+        ctgt = al_wrap((nxt + xa_dwc_pk_arg(pk)))
+        if ((ctgt >= 0) and (ctgt < fnlen) and al_equal(tcnt.get(ctgt), 1)):
+            pk1 = xa_dwc_decode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
+            if ((not al_num_eq(pk1, 0)) and al_num_eq(xa_dwc_pk_kind(pk1), 18)):
+                c2 = al_wrap((ctgt + xa_dwc_pk_len(pk1)))
+                pk2 = xa_dwc_decode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
+                return (
+                    al_bool((not al_num_eq(pk2, 0))) and
+                    (
+                        al_bool(al_num_eq(xa_dwc_pk_kind(pk2), 9)) and
+                        al_bool(al_num_eq(al_wrap((al_wrap((c2 + xa_dwc_pk_len(pk2))) + xa_dwc_pk_arg(pk2))), nxt))
+                    )
+                )
+            else:
+                return None
+        else:
+            return None
+    else:
+        return None
+
+# Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+# `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+def xa_dwl_walk(s, off, fnlen, i, tcnt, skip_p, ps):
+    if ((i >= fnlen) or ((not al_truthy(skip_p)) and (i > 0) and (i in tcnt))):
         return xa_dwl_close(ps, i, None)
     else:
         pk = xa_dwc_decode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
@@ -391,19 +416,22 @@ def xa_dwl_walk(s, off, fnlen, i, tm, ps):
             return xa_dwl_close(ps, i, None)
         else:
             nxt = al_wrap((i + xa_dwc_pk_len(pk)))
-            eff = xa_dwl_effect(s, al_wrap((off + i)), al_wrap((off + nxt)))
+            stub_p = xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt)
+            eff = ([3] if al_truthy(stub_p) else xa_dwl_effect(s, al_wrap((off + i)), al_wrap((off + nxt))))
             ps2 = xa_dwl_step_all(ps, eff, i, nxt, None)
             if al_num_eq(head(eff), 0):
                 return xa_dwl_close(ps2, nxt, None)
             else:
-                return xa_dwl_walk(s, off, fnlen, nxt, tm, ps2)
+                return xa_dwl_walk(s, off, fnlen, nxt, tcnt, stub_p, ps2)
 
-# Set (map) of the integers `xs`.
-def xa_dwl_set(xs, m):
+# Count occurrences of each internal branch target offset in `xs`.
+def xa_dwl_target_counts(xs, m):
     if (xs is None):
         return m
     else:
-        return xa_dwl_set(tail(xs), map_put(m, head(xs), True))
+        k = head(xs)
+        c = m.get(k)
+        return xa_dwl_target_counts(tail(xs), map_put(m, k, (1 if (c is None) else al_wrap((c + 1)))))
 
 # Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
 # function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
@@ -412,7 +440,7 @@ def xa_dwl_fn_locs(s, off, fnlen, n):
     if (not al_truthy(head(dec))):
         return None
     else:
-        return xa_dwl_walk(s, off, fnlen, 0, xa_dwl_set(xa_dwc_fn_targets(reverse(tail(dec)), fnlen, None), {}), xa_dwl_init(0, n, None))
+        return xa_dwl_walk(s, off, fnlen, 0, xa_dwl_target_counts(xa_dwc_fn_targets(reverse(tail(dec)), fnlen, None), {}), None, xa_dwl_init(0, n, None))
 
 # DWARF number of x86-64 hardware register `r` (rax 0, rdx 1, rcx 2, rbx 3, rsi 4, rdi 5, rbp 6, rsp 7, r8-r15).
 def xa_dwl_dwreg(r):

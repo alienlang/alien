@@ -17,6 +17,10 @@
     dw-gpu-group-sum-f32-kernel
     dw-gpu-join-agg-kernel
     dw-gpu-synth-sf10-kernel
+    dw-gpu-synth-shard-kernel
+    dw-gpu-hash-join-agg-kernel
+    dw-gpu-radix-hist-i32-kernel
+    dw-gpu-topn-filter-i32-kernel
     dw-gpu-emit-ptx)
 
   (import result :as res)
@@ -259,4 +263,148 @@
                (put! ep i (* (cast f64 q) (+ 100.0 (* (cast f64 pk) 0.5))))
                (put! disc i (* (cast f64 (% i (cast i64 11))) 0.01))
                (put! fv i (cast f32 (+ 1.0 (* (cast f64 (% i (cast i64 10))) 0.5)))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Wave 6B Multi-GPU Sharded Synthesizer Kernel (600M - 1B+ rows across 4-8 GPUs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize deterministic row shard [row_offset .. row_offset + n) directly in GPU VRAM.
+  (def dw-gpu-synth-shard-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_synth_shard
+         ((sd (slice i32 global mut))
+          (qty (slice i32 global mut))
+          (rf (slice i32 global mut))
+          (ls (slice i32 global mut))
+          (fk (slice i32 global mut))
+          (gkey (slice i32 global mut))
+          (ep (slice f64 global mut))
+          (disc (slice f64 global mut))
+          (fv (slice f32 global mut))
+          (n i64)
+          (row_offset i64))
+         (:block (256 1 1))
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let* ((gi i64 (+ row_offset i))
+                    (ok i64 (/ gi (cast i64 4)))
+                    (q i64 (+ (cast i64 1) (% gi (cast i64 50))))
+                    (pk i64 (% (+ (* gi (cast i64 31)) (cast i64 7)) (cast i64 1000))))
+               (put! sd i (cast i32 (+ (+ (% ok (cast i64 2500)) (cast i64 1)) (% gi (cast i64 120)))))
+               (put! qty i (cast i32 q))
+               (put! rf i (cast i32 (% gi (cast i64 3))))
+               (put! ls i (cast i32 (% gi (cast i64 2))))
+               (put! fk i (cast i32 (% (+ (* ok (cast i64 13)) (cast i64 5)) (cast i64 2000000))))
+               (put! gkey i (cast i32 (% (+ (* gi (cast i64 31)) (cast i64 7)) (cast i64 100000))))
+               (put! ep i (* (cast f64 q) (+ 100.0 (* (cast f64 pk) 0.5))))
+               (put! disc i (* (cast f64 (% gi (cast i64 11))) 0.01))
+               (put! fv i (cast f32 (+ 1.0 (* (cast f64 (% gi (cast i64 10))) 0.5)))))
+             (set! i (+ i stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Wave 6B Open-Addressing GPU Hash-Join Probe + f64 Revenue Aggregation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize & verify GPU open-addressing hash-join probe + f64 revenue aggregation kernel.
+  ;; Uses power-of-2 mask `ht_mask`, empty-key sentinel `-1`, and bounded linear probe (<= 64 steps).
+  (def dw-gpu-hash-join-agg-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (let* ((tree (make-smem-fold 'sdata 128))
+           (finish (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                           (append tree (list '(if (= tid 0) (put! out bid (shared-at sdata 0)))))))
+           (probe-loop
+             '(while (< i n)
+                (let ((k i32 (at fact_fk i)))
+                  (if (!= k -1)
+                    (let* ((h0 i64 (* (cast i64 k) (cast i64 1640531527)))
+                           (slot i64 (bit-and h0 ht_mask))
+                           (steps i32 0)
+                           (done i32 0))
+                      (while (and (= done 0) (< steps 64))
+                        (let ((hk i32 (at ht_keys slot)))
+                          (if (= hk k)
+                            (progn
+                              (set! acc (+ acc (* (* (at fact_ep i) (- 1.0 (at fact_disc i))) (at ht_mult slot))))
+                              (set! done 1))
+                            (if (= hk -1)
+                              (set! done 1)
+                              (progn
+                                (set! slot (bit-and (+ slot (cast i64 1)) ht_mask))
+                                (set! steps (+ steps 1))))))))))
+                (set! i (+ i stride))))
+           (body (cons 'let*
+                       (cons '((tid i32 (tid-x))
+                               (bid i64 (cast i64 (bid-x)))
+                               (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                               (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
+                               (acc f64 0.0))
+                             (cons probe-loop finish)))))
+      (compile-verify-gir
+        (list 'def-kernel 'dw_gpu_hash_join_agg_f64
+              '((fact_fk (slice i32 global))
+                (fact_ep (slice f64 global))
+                (fact_disc (slice f64 global))
+                (ht_keys (slice i32 global))
+                (ht_mult (slice f64 global))
+                (out (slice f64 global mut))
+                (n i64)
+                (ht_mask i64))
+              '(:block (256 1 1) :smem ((sdata f64 256)))
+              body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Wave 6B GPU Radix-Pass 256-Bin Histogram & Threshold Top-N Filter Kernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesize & verify GPU 64-way bank-striped 256-bin radix histogram (16,384 i32 slots = 64 KiB L2-resident)
+  ;; on non-negative i32 keys `((k >> shift) & 255)` within `[lo_val..hi_val]`, eliminating single-bucket atomic contention.
+  (def dw-gpu-radix-hist-i32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_radix_hist_i32
+         ((keys (slice i32 global))
+          (out_hist (slice i32 global mut))
+          (n i64)
+          (shift i32)
+          (lo_val i32)
+          (hi_val i32))
+         (:block (256 1 1))
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stripe_off i64 (* (bit-and bid (cast i64 63)) (cast i64 256)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((v i32 (at keys i)))
+               (if (and (>= v lo_val) (<= v hi_val))
+                 (let ((b i64 (cast i64 (bit-and (shr v shift) 255))))
+                   (atomic-add out_hist (+ stripe_off b) 1))))
+             (set! i (+ i stride)))))))
+
+  ;; Synthesize & verify GPU bounded-range Top-N candidate compaction kernel (`lo_val <= v <= hi_val` -> atomic append).
+  ;; Writes total matching count to `out_cnt[0]` and stores bounded pairs `(out_val[slot], out_idx[slot])`.
+  (def dw-gpu-topn-filter-i32-kernel () -> (res/Result ir/GirKernel s/DwErr)
+    (compile-verify-gir
+      '(def-kernel dw_gpu_topn_filter_i32
+         ((keys (slice i32 global))
+          (out_val (slice i32 global mut))
+          (out_idx (slice i64 global mut))
+          (out_cnt (slice i32 global mut))
+          (n i64)
+          (row_offset i64)
+          (lo_val i32)
+          (hi_val i32)
+          (max_out i32))
+         (:block (256 1 1))
+         (let* ((bid i64 (cast i64 (bid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
+                (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
+           (while (< i n)
+             (let ((v i32 (at keys i)))
+               (if (and (>= v lo_val) (<= v hi_val))
+                 (let ((slot i32 (atomic-add out_cnt (cast i64 0) 1)))
+                   (if (and (>= slot 0) (< slot max_out))
+                     (progn
+                       (put! out_val (cast i64 slot) v)
+                       (put! out_idx (cast i64 slot) (+ row_offset i)))))))
              (set! i (+ i stride))))))))

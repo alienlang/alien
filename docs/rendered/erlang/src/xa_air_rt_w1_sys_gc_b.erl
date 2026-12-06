@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1s_gc_arena_routines_b/0, xa_air_rt_w1s_lisp_io_routines/0]).
+-export([xa_air_rt_w1s_rt_gc_run_form_for/1, xa_air_rt_w1s_gc_arena_routines_b/0, xa_air_rt_w1s_lisp_io_routines/0]).
 
 %% Piece 1 of the oversized `rt_w1s_gc_scan_minor_loop` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-form.
 % local
@@ -379,9 +379,9 @@ xa_air_rt_w1s_rt_w1s_gc_scan_minor_loop_form() ->
 xa_air_rt_w1s_rt_gc_run_piece_1() ->
     [[attrs, noguard]].
 
-%% Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
+%% Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form-for; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
 % local
-xa_air_rt_w1s_rt_gc_run_piece_2() ->
+xa_air_rt_w1s_rt_gc_run_piece_2(AcrPoolP) ->
     [
         ['let*' | al_cons([
             [tc, i64, ['tc-load', base]],
@@ -397,102 +397,143 @@ xa_air_rt_w1s_rt_gc_run_piece_2() ->
             [alt_s, i64, ['tc-load', 'old-alt-start']],
             [alt_e, i64, ['tc-load', 'old-alt-end']],
             [maj_req, i64, ['tc-load', 'is-major']]
-        ], (xa_air_rt_w1s_rt_gc_run_preamble_stmts() ++ [
+        ], (xa_air_rt_w1s_rt_gc_run_preamble_stmts(AcrPoolP) ++ [
             xa_air_rt_w1s_rt_gc_run_path_a_form(),
             xa_air_rt_w1s_rt_gc_run_path_b_form(),
-            xa_air_rt_w1s_rt_gc_run_path_c_form()
+            xa_air_rt_w1s_rt_gc_run_path_c_form(AcrPoolP)
         ]))]
     ].
 
-%% Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
+%% Initial old-gen lazy creation statement for `rt_gc_run`; when acr-pool-p is truthy, draws from rt_acr_old_alloc and clears TC+184.
 % local
-xa_air_rt_w1s_rt_gc_run_preamble_stmts() ->
-    [
-        ['tc-store', 'is-major', 0],
-        [
-            'if',
+xa_air_rt_w1s_rt_gc_run_init_old_stmt(AcrPoolP) ->
+    case al_truthy(AcrPoolP) of
+        true ->
             [
-                'and',
-                ['!=', ['and', alt_s, 1], 0],
-                ['or', ['==', os, 0], ['==', [call, "rt_w1s_ring_ok", ns], 0]]
-            ],
-            [progn, ['call-void', "rt_w1s_ring_leave", os, oe], ['set!', alt_s, 0], ['set!', alt_e, 0]]
-        ],
-        [
-            'if',
-            ['==', maj_req, 0],
-            [
-                progn,
+                'if',
+                ['and', ['==', os, 0], ['!=', ns, 0], ['==', maj_req, 0]],
                 [
-                    'if',
-                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
+                    'let*',
                     [
-                        'let',
                         [
-                            [sb_bytes, i64, [load, i64, ['i64->ptr', ['+', tc, 69704]], 0]],
-                            [sb_cnt, i64, [load, i64, ['i64->ptr', ['+', tc, 69712]], 0]],
-                            [sb_thresh, i64, ['if', ['u>', nsz, 16777216], nsz, 16777216]]
-                        ],
-                        ['if', ['or', ['u>=', sb_bytes, sb_thresh], ['u>=', sb_cnt, 128]], ['set!', maj_req, 1]]
-                    ]
-                ],
-                [
-                    'let',
-                    [[ftab, i64, [load, i64, ['i64->ptr', ['+', tc, 69720]], 0]]],
-                    [
-                        'if',
-                        ['and', ['==', maj_req, 0], ['!=', ftab, 0]],
-                        [
-                            'let',
-                            [[flen, i64, [load, i64, ['i64->ptr', ftab], 8]], [fhd, i64, [load, i64, ['i64->ptr', ftab], 24]]],
+                            init_osz,
+                            i64,
                             [
                                 'if',
-                                [
-                                    'or',
-                                    ['and', ['>=', flen, 64], ['>=', flen, [shl, [shr, fhd, 32], 1]]],
-                                    ['>=', ['and', fhd, 4294967295], 64]
-                                ],
-                                ['set!', maj_req, 1]
+                                ['and', ['!=', ['tc-load', sandbox], 2], ['u>=', nsz, 1048576]],
+                                [shl, nsz, 1],
+                                ['if', ['u<', nsz, 65536], 65536, nsz]
                             ]
+                        ],
+                        [m, i64, [call, "rt_acr_old_alloc", init_osz]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<=', m, 0], ['u>', m, -4096]],
+                        [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+                    ],
+                    ['tc-store', 'old-start', m],
+                    ['tc-store', 'old-bump', m],
+                    ['tc-store', 'old-end', ['+', m, init_osz]],
+                    [store, i64, ['i64->ptr', ['+', tc, 184]], 0, 0],
+                    ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', init_osz]],
+                    ['set!', os, m],
+                    ['set!', ob, m],
+                    ['set!', oe, ['+', m, init_osz]]
+                ]
+            ];
+        false ->
+            [
+                'if',
+                ['and', ['==', os, 0], ['!=', ns, 0], ['==', maj_req, 0]],
+                [
+                    'let*',
+                    [
+                        [
+                            init_osz,
+                            i64,
+                            [
+                                'if',
+                                ['and', ['!=', ['tc-load', sandbox], 2], ['u>=', nsz, 1048576]],
+                                [shl, nsz, 1],
+                                ['if', ['u<', nsz, 65536], 65536, nsz]
+                            ]
+                        ],
+                        [m, i64, [sys, mmap, 0, init_osz, 3, 34, -1, 0]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<=', m, 0], ['u>', m, -4096]],
+                        [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+                    ],
+                    ['tc-store', 'old-start', m],
+                    ['tc-store', 'old-bump', m],
+                    ['tc-store', 'old-end', ['+', m, init_osz]],
+                    ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', init_osz]],
+                    ['set!', os, m],
+                    ['set!', ob, m],
+                    ['set!', oe, ['+', m, init_osz]]
+                ]
+            ]
+    end.
+
+%% Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
+% local
+xa_air_rt_w1s_rt_gc_run_preamble_stmts(AcrPoolP) ->
+    ([
+    ['tc-store', 'is-major', 0],
+    [
+        'if',
+        [
+            'and',
+            ['!=', ['and', alt_s, 1], 0],
+            ['or', ['==', os, 0], ['==', [call, "rt_w1s_ring_ok", ns], 0]]
+        ],
+        [progn, ['call-void', "rt_w1s_ring_leave", os, oe], ['set!', alt_s, 0], ['set!', alt_e, 0]]
+    ],
+    [
+        'if',
+        ['==', maj_req, 0],
+        [
+            progn,
+            [
+                'if',
+                ['!=', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
+                [
+                    'let',
+                    [
+                        [sb_bytes, i64, [load, i64, ['i64->ptr', ['+', tc, 69704]], 0]],
+                        [sb_cnt, i64, [load, i64, ['i64->ptr', ['+', tc, 69712]], 0]],
+                        [sb_thresh, i64, ['if', ['u>', nsz, 16777216], nsz, 16777216]]
+                    ],
+                    ['if', ['or', ['u>=', sb_bytes, sb_thresh], ['u>=', sb_cnt, 128]], ['set!', maj_req, 1]]
+                ]
+            ],
+            [
+                'let',
+                [[ftab, i64, [load, i64, ['i64->ptr', ['+', tc, 69720]], 0]]],
+                [
+                    'if',
+                    ['and', ['==', maj_req, 0], ['!=', ftab, 0]],
+                    [
+                        'let',
+                        [[flen, i64, [load, i64, ['i64->ptr', ftab], 8]], [fhd, i64, [load, i64, ['i64->ptr', ftab], 24]]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['and', ['>=', flen, 64], ['>=', flen, [shl, [shr, fhd, 32], 1]]],
+                                ['>=', ['and', fhd, 4294967295], 64]
+                            ],
+                            ['set!', maj_req, 1]
                         ]
                     ]
                 ]
             ]
-        ],
-        ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], used_n]],
-        [
-            'if',
-            ['and', ['==', os, 0], ['!=', ns, 0], ['==', maj_req, 0]],
-            [
-                'let*',
-                [
-                    [
-                        init_osz,
-                        i64,
-                        [
-                            'if',
-                            ['and', ['!=', ['tc-load', sandbox], 2], ['u>=', nsz, 1048576]],
-                            [shl, nsz, 1],
-                            ['if', ['u<', nsz, 65536], 65536, nsz]
-                        ]
-                    ],
-                    [m, i64, [sys, mmap, 0, init_osz, 3, 34, -1, 0]]
-                ],
-                [
-                    'if',
-                    ['or', ['<=', m, 0], ['u>', m, -4096]],
-                    [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
-                ],
-                ['tc-store', 'old-start', m],
-                ['tc-store', 'old-bump', m],
-                ['tc-store', 'old-end', ['+', m, init_osz]],
-                ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', init_osz]],
-                ['set!', os, m],
-                ['set!', ob, m],
-                ['set!', oe, ['+', m, init_osz]]
-            ]
         ]
-    ].
+    ],
+    ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], used_n]]
+] ++ [xa_air_rt_w1s_rt_gc_run_init_old_stmt(AcrPoolP)]).
 
 %% Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
 % local
@@ -632,9 +673,107 @@ xa_air_rt_w1s_rt_gc_run_path_b_form() ->
         ]
     ].
 
-%% Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space mmap); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
+%% Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 % local
-xa_air_rt_w1s_rt_gc_run_path_c_form() ->
+xa_air_rt_w1s_rt_gc_run_path_c_alloc(AcrPoolP) ->
+    case al_truthy(AcrPoolP) of
+        true ->
+            [
+                'if',
+                ['==', new_old, 0],
+                [
+                    progn,
+                    [
+                        'if',
+                        ['u<=', new_sz, 65536],
+                        ['set!', new_sz, 65536],
+                        [
+                            'if',
+                            ['u<=', new_sz, 131072],
+                            ['set!', new_sz, 131072],
+                            [
+                                'if',
+                                ['u<=', new_sz, 262144],
+                                ['set!', new_sz, 262144],
+                                ['if', ['u<=', new_sz, 524288], ['set!', new_sz, 524288]]
+                            ]
+                        ]
+                    ],
+                    ['set!', new_old, [call, "rt_acr_old_alloc", new_sz]],
+                    [
+                        'if',
+                        ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
+                        [
+                            'let',
+                            [
+                                [
+                                    min_sz,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['==', ['arch-id'], 1],
+                                        ['and', ['+', need0, 16383], -16384],
+                                        ['and', ['+', need0, 4095], -4096]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['u<', min_sz, new_sz],
+                                [progn, ['set!', new_sz, min_sz], ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]]]
+                            ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
+                        [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+                    ]
+                ]
+            ];
+        false ->
+            [
+                'if',
+                ['==', new_old, 0],
+                [
+                    progn,
+                    ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]],
+                    [
+                        'if',
+                        ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
+                        [
+                            'let',
+                            [
+                                [
+                                    min_sz,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['==', ['arch-id'], 1],
+                                        ['and', ['+', need0, 16383], -16384],
+                                        ['and', ['+', need0, 4095], -4096]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['u<', min_sz, new_sz],
+                                [progn, ['set!', new_sz, min_sz], ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]]]
+                            ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
+                        [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+                    ]
+                ]
+            ]
+    end.
+
+%% Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space allocation); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
+% local
+xa_air_rt_w1s_rt_gc_run_path_c_form(AcrPoolP) ->
     [
         'let*',
         [
@@ -719,225 +858,91 @@ xa_air_rt_w1s_rt_gc_run_path_c_form() ->
                 ]
             ]
         ],
-        [
-            'if',
-            ['==', new_old, 0],
-            [
-                progn,
-                ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]],
-                [
-                    'if',
-                    ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
-                    [
-                        'let',
-                        [
-                            [
-                                min_sz,
-                                i64,
-                                [
-                                    'if',
-                                    ['==', ['arch-id'], 1],
-                                    ['and', ['+', need0, 16383], -16384],
-                                    ['and', ['+', need0, 4095], -4096]
-                                ]
-                            ]
-                        ],
-                        [
-                            'if',
-                            ['u<', min_sz, new_sz],
-                            [progn, ['set!', new_sz, min_sz], ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]]]
-                        ]
-                    ]
-                ],
-                [
-                    'if',
-                    ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
-                    [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
-                ]
-            ]
-        ],
+        xa_air_rt_w1s_rt_gc_run_path_c_alloc(AcrPoolP),
         ['call-void', "rt_w1s_thp_hint_heap", new_old, new_sz],
-        [progn, xa_air_rt_w1s_rt_gc_run_path_c_inner()]
+        [progn, xa_air_rt_w1s_rt_gc_run_path_c_inner(AcrPoolP)]
     ].
 
-%% Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
+%% Path C old-space release statement: stock unmaps os directly; ACR checks the VMA-split flag at TC+184 and recycles unsplit slabs via rt_acr_old_free.
 % local
-xa_air_rt_w1s_rt_gc_run_path_c_inner() ->
-    [
-        'let*',
-        [
-            [tmp_slot, ptr, [alloca, 8]],
-            [to_slot, i64, ['ptr->i64', tmp_slot]],
-            [nsz_cur, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
-            [osz_cur, i64, ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]
-        ],
-        [store, i64, tmp_slot, 0, new_old],
-        ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, os, oe, to_slot, 1, 0],
-        [
-            'let*',
+xa_air_rt_w1s_rt_gc_run_path_c_free_os(AcrPoolP) ->
+    case al_truthy(AcrPoolP) of
+        true ->
             [
-                [to_p0, i64, [load, i64, tmp_slot, 0]],
+                'if',
+                ['==', ring_keep, 0],
                 [
-                    final_to,
-                    i64,
+                    'let',
+                    [[os_split, i64, [load, i64, ['i64->ptr', ['+', tc, 184]], 0]]],
+                    ['if', ['!=', os_split, 0], [store, i64, ['i64->ptr', ['+', tc, 184]], 0, 0]],
                     [
                         'if',
-                        ['==', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
-                        [call, "rt_w1s_gc_scan_major_loop", new_old, to_p0, ns, nsz_cur, os, osz_cur],
-                        [call, "rt_w1s_gc_scan_major_loop_sbin", new_old, to_p0, ns, nsz_cur, os, osz_cur]
+                        ['and', ['!=', os, 0], ['u>', oe, os]],
+                        [
+                            'if',
+                            ['!=', os_split, 0],
+                            ['sys-void', munmap, os, ['-', oe, os]],
+                            [
+                                'call-void',
+                                "rt_acr_old_free",
+                                os,
+                                ['-', oe, os],
+                                ['if', ['u>=', ob, os], ['-', ob, os], ['-', oe, os]]
+                            ]
+                        ]
                     ]
                 ]
-            ],
-            ['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, os, oe, 1],
-            ['call-void', "rt_w1s_fut_weak_sweep", tc, ns, ne, os, oe, 1],
-            ['call-void', "rt_w1s_sbin_sweep", tc],
+            ];
+        false ->
             [
                 'if',
                 ['and', ['!=', os, 0], ['u>', oe, os], ['==', ring_keep, 0]],
                 ['sys-void', munmap, os, ['-', oe, os]]
-            ],
-            ['tc-store', 'old-start', new_old],
-            ['tc-store', 'old-end', ['+', new_old, new_sz]],
-            ['tc-store', 'old-bump', final_to],
-            [
-                'let*',
-                [
-                    [live_o, i64, ['-', final_to, new_old]],
-                    [s_need, i64, [shl, live_o, 1]],
-                    [s_cur0, i64, ['if', ['u<', nsz, 65536], 65536, nsz]],
-                    [s_cur, i64, ['if', ['u>', s_cur0, 2147483648], 2147483648, s_cur0]]
-                ],
-                [
-                    while,
-                    ['and', ['u<=', s_cur, s_need], ['u<', s_cur, 2147483648]],
-                    [
-                        'let',
-                        [[sd, i64, [shl, s_cur, 1]]],
-                        ['set!', s_cur, ['if', ['u>', sd, 2147483648], 2147483648, sd]]
-                    ]
-                ],
-                ['tc-store', 'semi-size', s_cur],
-                ['tc-store', 'gc-bytes-live', live_o]
-            ],
-            ['tc-store', 'remset-count', 0],
-            ['tc-store', 'gc-major-cnt', ['+', ['tc-load', 'gc-major-cnt'], 1]],
-            [
-                'if',
-                ['and', ['!=', alt_s, 0], ['==', ring_keep, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]],
-                [
-                    'if',
-                    ['and', ['!=', ns, 0], ['u>', ['-', alt_e, alt_s], nsz]],
-                    [
-                        progn,
-                        ['call-void', "rt_w1s_nursery_unmap", ns, ne],
-                        ['set!', ns, alt_s],
-                        ['set!', ne, alt_e],
-                        ['tc-store', 'nursery-start', alt_s],
-                        ['tc-store', 'nursery-end', alt_e],
-                        ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]
-                    ],
-                    ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]
-                ]
-            ],
-            ['tc-store', 'old-alt-start', 0],
-            ['tc-store', 'old-alt-end', 0],
-            [
-                'if',
-                ['!=', ns, 0],
-                [
-                    progn,
-                    ['set!', ne, [call, "rt_w1s_nursery_soft_end", ns, ne]],
-                    ['tc-store', 'nursery-end', ne],
-                    ['hp-set', ns],
-                    ['hl-set', ne],
-                    [
-                        'if',
-                        ['==', ['tc-load', sandbox], 2],
-                        [
-                            progn,
-                            [store, i64, ['i64->ptr', ['+', tc, 368]], 0, ne],
-                            [store, i64, ['i64->ptr', ['+', tc, 408]], 0, ns],
-                            [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ns]
-                        ]
-                    ],
-                    ['call-void', "rt_w1s_sync_arenas", tc, ns]
-                ]
-            ],
-            [
-                'let',
-                [[ysz, i64, ['if', ['!=', ns, 0], ['-', ne, ns], 0]]],
-                [
-                    'if',
-                    ['==', ring_use, 0],
-                    ['call-void', "rt_w1s_old_trim", new_old, new_sz, ['-', final_to, new_old], extra_need, ysz],
-                    [
-                        progn,
-                        [
-                            'tc-store',
-                            'old-end',
-                            ['+', new_old, [call, "rt_w1s_old_keep", new_sz, ['-', final_to, new_old], extra_need, ysz]]
-                        ],
-                        [
-                            'if',
-                            ['!=', ring_keep, 0],
-                            [
-                                progn,
-                                ['tc-store', 'old-alt-start', ['or', os, 1]],
-                                ['tc-store', 'old-alt-end', ['+', os, 1073741824]]
-                            ],
-                            [
-                                'let',
-                                [[rm2, i64, [sys, mmap, 0, 1073741824, 3, 16418, -1, 0]]],
-                                [
-                                    'if',
-                                    ['and', ['>', rm2, 0], ['u<=', rm2, -4096]],
-                                    [
-                                        progn,
-                                        ['tc-store', 'old-alt-start', ['or', rm2, 1]],
-                                        ['tc-store', 'old-alt-end', ['+', rm2, 1073741824]]
-                                    ],
-                                    [
-                                        'let*',
-                                        [
-                                            [oe0, i64, ['tc-load', 'old-end']],
-                                            [
-                                                te,
-                                                i64,
-                                                [
-                                                    '+',
-                                                    new_old,
-                                                    [
-                                                        'if',
-                                                        ['==', ['arch-id'], 1],
-                                                        ['and', ['+', ['-', oe0, new_old], 16383], -16384],
-                                                        ['and', ['+', ['-', oe0, new_old], 4095], -4096]
-                                                    ]
-                                                ]
-                                            ]
-                                        ],
-                                        [
-                                            'if',
-                                            ['u<', te, ['+', new_old, 1073741824]],
-                                            ['sys-void', munmap, te, ['-', ['+', new_old, 1073741824], te]]
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
-                ]
             ]
-        ]
-    ].
+    end.
 
-%% Rebuilds the oversized `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
+%% Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+% local
+xa_air_rt_w1s_rt_gc_run_path_c_trim(AcrPoolP) ->
+    case al_truthy(AcrPoolP) of
+        true ->
+            [
+                'if',
+                ['or', ['u>', new_sz, 524288], ['u<', new_sz, 65536], ['!=', ['and', new_sz, ['-', new_sz, 1]], 0]],
+                ['call-void', "rt_w1s_old_trim", new_old, new_sz, ['-', final_to, new_old], extra_need, ysz]
+            ];
+        false -> ['call-void', "rt_w1s_old_trim", new_old, new_sz, ['-', final_to, new_old], extra_need, ysz]
+    end.
+
+%% Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
+% local
+xa_air_rt_w1s_rt_gc_run_path_c_inner(AcrPoolP) ->
+    ['let*', [[tmp_slot, ptr, [alloca, 8]], [to_slot, i64, ['ptr->i64', tmp_slot]], [nsz_cur, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]], [osz_cur, i64, ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]], [store, i64, tmp_slot, 0, new_old], ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, os, oe, to_slot, 1, 0], ['let*', [[to_p0, i64, case al_truthy(AcrPoolP) of
+    true -> [load, i64, ['i64->ptr', to_slot], 0];
+    false -> [load, i64, tmp_slot, 0]
+end], [final_to, i64, ['if', ['==', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0], [call, "rt_w1s_gc_scan_major_loop", new_old, to_p0, ns, nsz_cur, os, osz_cur], [call, "rt_w1s_gc_scan_major_loop_sbin", new_old, to_p0, ns, nsz_cur, os, osz_cur]]]], ['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, os, oe, 1], ['call-void', "rt_w1s_fut_weak_sweep", tc, ns, ne, os, oe, 1], ['call-void', "rt_w1s_sbin_sweep", tc], xa_air_rt_w1s_rt_gc_run_path_c_free_os(AcrPoolP), ['tc-store', 'old-start', new_old], ['tc-store', 'old-end', ['+', new_old, new_sz]], ['tc-store', 'old-bump', final_to], ['let*', [[live_o, i64, ['-', final_to, new_old]], [s_need, i64, [shl, live_o, 1]], [s_cur0, i64, ['if', ['u<', nsz, 65536], 65536, nsz]], [s_cur, i64, ['if', ['u>', s_cur0, 2147483648], 2147483648, s_cur0]]], [while, ['and', ['u<=', s_cur, s_need], ['u<', s_cur, 2147483648]], ['let', [[sd, i64, [shl, s_cur, 1]]], ['set!', s_cur, ['if', ['u>', sd, 2147483648], 2147483648, sd]]]], ['tc-store', 'semi-size', s_cur], ['tc-store', 'gc-bytes-live', live_o]], ['tc-store', 'remset-count', 0], ['tc-store', 'gc-major-cnt', ['+', ['tc-load', 'gc-major-cnt'], 1]], ['if', ['and', ['!=', alt_s, 0], ['==', ring_keep, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]], ['if', ['and', ['!=', ns, 0], ['u>', ['-', alt_e, alt_s], nsz]], [progn, ['call-void', "rt_w1s_nursery_unmap", ns, ne], ['set!', ns, alt_s], ['set!', ne, alt_e], ['tc-store', 'nursery-start', alt_s], ['tc-store', 'nursery-end', alt_e], ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]], ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]]], ['tc-store', 'old-alt-start', 0], ['tc-store', 'old-alt-end', 0], ['if', ['!=', ns, 0], [progn, ['set!', ne, [call, "rt_w1s_nursery_soft_end", ns, ne]], ['tc-store', 'nursery-end', ne], ['hp-set', ns], ['hl-set', ne], ['if', ['==', ['tc-load', sandbox], 2], [progn, [store, i64, ['i64->ptr', ['+', tc, 368]], 0, ne], [store, i64, ['i64->ptr', ['+', tc, 408]], 0, ns], [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ns]]], ['call-void', "rt_w1s_sync_arenas", tc, ns]]], ['let', [[ysz, i64, ['if', ['!=', ns, 0], ['-', ne, ns], 0]]], ['if', ['==', ring_use, 0], xa_air_rt_w1s_rt_gc_run_path_c_trim(AcrPoolP), [progn, ['tc-store', 'old-end', ['+', new_old, [call, "rt_w1s_old_keep", new_sz, ['-', final_to, new_old], extra_need, ysz]]], ['if', ['!=', ring_keep, 0], [progn, ['tc-store', 'old-alt-start', ['or', os, 1]], ['tc-store', 'old-alt-end', ['+', os, 1073741824]]], ['let', [[rm2, i64, [sys, mmap, 0, 1073741824, 3, 16418, -1, 0]]], ['if', ['and', ['>', rm2, 0], ['u<=', rm2, -4096]], [progn, ['tc-store', 'old-alt-start', ['or', rm2, 1]], ['tc-store', 'old-alt-end', ['+', rm2, 1073741824]]], ['let*', [[oe0, i64, ['tc-load', 'old-end']], [te, i64, ['+', new_old, ['if', ['==', ['arch-id'], 1], ['and', ['+', ['-', oe0, new_old], 16383], -16384], ['and', ['+', ['-', oe0, new_old], 4095], -4096]]]]], ['if', ['u<', te, ['+', new_old, 1073741824]], ['sys-void', munmap, te, ['-', ['+', new_old, 1073741824], te]]]]]]]]]]]].
+
+%% Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t).
+xa_air_rt_w1s_rt_gc_run_form_for(AcrPoolP) ->
+    append(
+        [
+            routine,
+            case al_truthy(AcrPoolP) of
+                true -> "rt_acr_gc_run";
+                false -> "rt_gc_run"
+            end,
+            nil,
+            '->',
+            nil
+        ],
+        xa_air_rt_w1s_rt_gc_run_piece_1(),
+        xa_air_rt_w1s_rt_gc_run_piece_2(AcrPoolP)
+    ).
+
+%% Rebuilds the oversized stock `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
 % local
 xa_air_rt_w1s_rt_gc_run_form() ->
-    append(
-        [routine, "rt_gc_run", nil, '->', nil],
-        xa_air_rt_w1s_rt_gc_run_piece_1(),
-        xa_air_rt_w1s_rt_gc_run_piece_2()
-    ).
+    xa_air_rt_w1s_rt_gc_run_form_for(nil).
 
 %% Piece 1 of the oversized `rt_w1s_parse_lisp_core` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-parse-lisp-core-form.
 % local
@@ -5427,6 +5432,10 @@ xa_air_rt_w1s_lisp_io_routines() ->
     ).
 
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

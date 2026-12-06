@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 174 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -144,6 +145,21 @@ def xa_be_wasm_g_act():
 # Global index of the innermost suspended host import record ($imp_rec, i64 shadow-stack address, 0 = none).
 def xa_be_wasm_g_imp_rec():
     return 20
+
+# Per-width limit globals ($memlim4k - nb for nb = 1, 2, 4, 8, 16) of the inline bounds check, or nil for other widths.
+def xa_be_wasm_g_lim(nb):
+    if al_num_eq(nb, 1):
+        return 21
+    elif al_num_eq(nb, 2):
+        return 22
+    elif al_num_eq(nb, 4):
+        return 23
+    elif al_num_eq(nb, 8):
+        return 24
+    elif al_num_eq(nb, 16):
+        return 25
+    else:
+        return None
 
 # Lowest shadow-stack address ordinary functions may allocate down to; the 64 KiB red zone below it is reserved for
 # noguard runtime routines (the fatal-error path) so reporting an overflow never needs more stack.
@@ -337,13 +353,14 @@ def xa_be_wasm_addr64(lbl, addend, acc):
 def xa_be_wasm_addr32(lbl, addend, acc):
     return cons([sym("a32"), lbl, addend], acc)
 
-# Expand a reversed body accumulator with address placeholders into a forward byte list using `amap`.
+# Expand a reversed body accumulator with address placeholders into a forward byte list using `amap`; other
+# placeholders (the `(tbr)` trap branches) pass through to the post-pass of xa-obj-wasm-pp-body.
 def xa_be_wasm_resolve_body(rev, amap, out):
     if (rev is None):
         return out
     else:
         x = head(rev)
-        if pairp(x):
+        if (pairp(x) and (al_eq(head(x), sym("a64")) or al_eq(head(x), sym("a32")))):
             lbl = nth(1, x)
             a = amap.get(lbl)
             _ = (raise_err(("xa-be-wasm: unresolved data label " + str(lbl))) if (a is None) else True)
@@ -844,11 +861,15 @@ def xa_be_wasm_rt_nogc_p(nm):
         else (True if al_equal(nm, "rt_rem_slot") else xa_be_a64_rt_nogc_p(nm))
     )
 
-# Classify whether an instruction is a GC safepoint (may allocate or move objects).
-def xa_be_wasm_safepoint_p(ins):
+# Classify whether an instruction is a GC safepoint (may allocate or move objects). A direct call to a function in
+# the no-collection set ng (xa-be-wasm-nogc-set) is not a safepoint.
+def xa_be_wasm_safepoint_p(ins, ng):
     op = str(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
-    if (al_equal(op, "call") or
+    if ((al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")) and
+        (not (ng.get(xa_air_v_callee_name(args)) is None))):
+        return None
+    elif (al_equal(op, "call") or
         al_equal(op, "call.u") or
         al_equal(op, "call.clo") or
         al_equal(op, "h.mv.call") or
@@ -865,6 +886,125 @@ def xa_be_wasm_safepoint_p(ins):
         return al_bool((not (stringp(nm) and al_truthy(xa_be_wasm_rt_nogc_p(nm)))))
     else:
         return None
+
+# Collection summary of one AIR function for xa-be-wasm-nogc-set: (gc-p . callees). gc-p is set by any safepoint
+# that is not a direct call to a function in known; callees lists the known functions it calls or tail-calls.
+def xa_be_wasm_gc_scan_fn(f, known):
+    blks = xa_air_fn_blocks(f)
+    return xa_be_wasm_gc_scan_blks(blks, 0, xa_air_v_nblks(blks), known, None, None)
+
+# Scan blocks i..n-1 (instructions and terminators) for xa-be-wasm-gc-scan-fn.
+def xa_be_wasm_gc_scan_blks(blks, i, n, known, gc, cs):
+    if (i >= n):
+        return cons(gc, cs)
+    else:
+        b = xa_air_v_blk_at(blks, i)
+        insts = xa_air_blk_insts(b)
+        r = xa_be_wasm_gc_scan_insts(insts, 0, xa_air_v_ninsts(insts), known, gc, cs)
+        tr = xa_be_wasm_gc_scan_term(xa_air_blk_term(b), known, head(r), tail(r))
+        return xa_be_wasm_gc_scan_blks(blks, al_wrap((i + 1)), n, known, head(tr), tail(tr))
+
+# Classify one direct call of nm (rt-p for call.rt / tailcall.rt): (gc-p . callees) after it.
+def xa_be_wasm_gc_call(nm, rt_p, known, gc, cs):
+    if (not stringp(nm)):
+        return cons(True, cs)
+    elif (al_truthy(rt_p) and al_truthy(xa_be_wasm_rt_nogc_p(nm))):
+        return cons(gc, cs)
+    elif (not (known.get(nm) is None)):
+        return cons(gc, cons(nm, cs))
+    else:
+        return cons(True, cs)
+
+# Scan instructions i..n-1 of a block for xa-be-wasm-gc-scan-fn.
+def xa_be_wasm_gc_scan_insts(insts, i, n, known, gc, cs):
+    if (i >= n):
+        return cons(gc, cs)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        r = (xa_be_wasm_gc_call(xa_air_v_callee_name(xa_air_inst_args(ins)), al_equal(op, "call.rt"), known, gc, cs) if (al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")) else (cons(True, cs) if al_truthy(xa_be_wasm_safepoint_p(ins, {})) else cons(gc, cs)))
+        return xa_be_wasm_gc_scan_insts(insts, al_wrap((i + 1)), n, known, head(r), tail(r))
+
+# Classify a terminator: direct tail calls are call edges (a return guard may collect), closure tail calls collect;
+# returns, branches and traps (which never resume a wasm caller frame) do not.
+def xa_be_wasm_gc_scan_term(tm, known, gc, cs):
+    op = ("" if (tm is None) else str(xa_air_term_op(tm)))
+    if (al_equal(op, "tailcall") or al_equal(op, "tailcall.u") or al_equal(op, "tailcall.rt")):
+        r = xa_be_wasm_gc_call(xa_air_v_callee_name(xa_air_term_args(tm)), al_equal(op, "tailcall.rt"), known, gc, cs)
+        return cons(
+            al_or(head(r), lambda: al_bool((not (xa_be_wasm_retguard(xa_air_term_attrs(tm)) is None)))),
+            tail(r)
+        )
+    elif (al_equal(op, "br") or
+        al_equal(op, "br.cond") or
+        al_equal(op, "switch") or
+        al_equal(op, "trap") or
+        al_equal(op, "unreachable")):
+        return cons(gc, cs)
+    elif (al_equal(op, "ret") or al_equal(op, "ret.u")):
+        return cons(
+            (gc if al_truthy(gc) else al_bool((not (xa_be_wasm_retguard(xa_air_term_attrs(tm)) is None)))),
+            cs
+        )
+    else:
+        return cons(True, cs)
+
+# Name -> t map of the given AIR functions.
+def xa_be_wasm_fn_name_set(fns, m):
+    if (fns is None):
+        return m
+    else:
+        return xa_be_wasm_fn_name_set(tail(fns), map_put(m, xa_air_fn_name(head(fns)), True))
+
+# Scan every function: (seed-gc-names . callee->callers map).
+def xa_be_wasm_gc_summaries(fns, known, seeds, rev):
+    if (fns is None):
+        return cons(seeds, rev)
+    else:
+        nm = xa_air_fn_name(head(fns))
+        r = xa_be_wasm_gc_scan_fn(head(fns), known)
+        return xa_be_wasm_gc_summaries(tail(fns), known, (cons(nm, seeds) if al_truthy(head(r)) else seeds), xa_be_wasm_gc_add_callers(tail(r), nm, rev))
+
+# List stored under key k of map m (nil when absent).
+def xa_be_wasm_mg_list(m, k):
+    v = m.get(k)
+    if (v is None):
+        return None
+    else:
+        return v
+
+# Record nm as a caller of each callee in cs.
+def xa_be_wasm_gc_add_callers(cs, nm, rev):
+    if (cs is None):
+        return rev
+    else:
+        return xa_be_wasm_gc_add_callers(tail(cs), nm, map_put(rev, head(cs), cons(nm, xa_be_wasm_mg_list(rev, head(cs)))))
+
+# Mark the worklist names and, transitively, all their callers as able to collect.
+def xa_be_wasm_gc_close(work, rev, gcs):
+    if (work is None):
+        return gcs
+    elif (not (gcs.get(head(work)) is None)):
+        return xa_be_wasm_gc_close(tail(work), rev, gcs)
+    else:
+        return xa_be_wasm_gc_close(xa_append_fast(xa_be_wasm_mg_list(rev, head(work)), tail(work)), rev, map_put(gcs, head(work), True))
+
+# Known functions outside the collecting set.
+def xa_be_wasm_gc_complement(fns, gcs, m):
+    if (fns is None):
+        return m
+    elif (not (gcs.get(xa_air_fn_name(head(fns))) is None)):
+        return xa_be_wasm_gc_complement(tail(fns), gcs, m)
+    else:
+        return xa_be_wasm_gc_complement(tail(fns), gcs, map_put(m, xa_air_fn_name(head(fns)), True))
+
+# Inter-procedural no-collection set (name -> t) over all AIR functions of the module: a function is in it when no
+# path that returns to its caller can reach a safepoint (allocation, arena exit, closure or host call, or a call to
+# a function outside the set). Calls to such functions need no shadow-stack spill and reload around them.
+def xa_be_wasm_nogc_set(fns):
+    known = xa_be_wasm_fn_name_set(fns, {})
+    sm = xa_be_wasm_gc_summaries(fns, known, None, {})
+    return xa_be_wasm_gc_complement(fns, xa_be_wasm_gc_close(head(sm), tail(sm), {}), {})
 
 # Val operands that must survive (be reloaded after) a safepoint because the op consumes them after allocating.
 def xa_be_wasm_post_uses(ins, valtbl):
@@ -1025,7 +1165,7 @@ def xa_be_wasm_live_fix(infos, livein, n):
         return tail(r)
 
 # Backward walk over one block recording, for each safepoint instruction, the val names live across it.
-def xa_be_wasm_across_blk(insts, i, live, valtbl, bi, acc):
+def xa_be_wasm_across_blk(insts, i, live, valtbl, bi, ng, acc):
     if (i < 0):
         return acc
     else:
@@ -1037,15 +1177,15 @@ def xa_be_wasm_across_blk(insts, i, live, valtbl, bi, acc):
                 lambda xs:
                     map_put(acc, al_wrap((al_wrap((bi * 100000)) + i)), map_keys(xs))
             )(xa_be_wasm_set_add_list(xa_be_wasm_post_uses(ins, valtbl), after))
-            if al_truthy(xa_be_wasm_safepoint_p(ins))
+            if al_truthy(xa_be_wasm_safepoint_p(ins, ng))
             else acc
         )
         uses = xa_be_wasm_filter_vals(xa_be_wasm_ops_vars(xa_air_inst_args(ins), None), valtbl, None)
         before = xa_be_wasm_set_add_list(uses, after)
-        return xa_be_wasm_across_blk(insts, al_wrap((i - 1)), before, valtbl, bi, acc1)
+        return xa_be_wasm_across_blk(insts, al_wrap((i - 1)), before, valtbl, bi, ng, acc1)
 
 # Compute the across map (key bi*100000+ii -> val names) over all blocks.
-def xa_be_wasm_across_all(blks, infos, livein, i, n, valtbl, acc):
+def xa_be_wasm_across_all(blks, infos, livein, i, n, valtbl, ng, acc):
     if (i >= n):
         return acc
     else:
@@ -1060,7 +1200,7 @@ def xa_be_wasm_across_all(blks, infos, livein, i, n, valtbl, acc):
         )
         live = xa_be_wasm_set_add_list(tuses, out)
         insts = xa_air_blk_insts(b)
-        return xa_be_wasm_across_all(blks, infos, livein, al_wrap((i + 1)), n, valtbl, xa_be_wasm_across_blk(insts, al_wrap((xa_air_v_ninsts(insts) - 1)), live, valtbl, i, acc))
+        return xa_be_wasm_across_all(blks, infos, livein, al_wrap((i + 1)), n, valtbl, ng, xa_be_wasm_across_blk(insts, al_wrap((xa_air_v_ninsts(insts) - 1)), live, valtbl, i, ng, acc))
 
 # Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
 def xa_be_wasm_assign_slots(keys, across, m, k):
@@ -1384,7 +1524,7 @@ def xa_be_wasm_call_vector_body(mc):
     argc = fx.get("ti2")
     return [
         xa_be_wasm_gen_locals(),
-        xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(1), i64(7), op(131), i64(5), op(82), trap_if("rt_err_not_vec", mc), lget(1), i64(5), op(125), xa_be_wasm_chk_addr(16, fx, mc), ltee(vec_2), mem(41, 3, 0), i64(248), op(131), i64(104), op(82), trap_if("rt_err_not_vec", mc), lget(vec_2), mem(41, 3, 8), ltee(fx.get("tb")), i64(1030), op(86), trap_if("rt_prim_oob", mc), lget(fx.get("tb")), op(167), lset(argc), lget(vec_2), op(173), i64(4080), op(125), lget(fx.get("tb")), i64(3), op(134), op(124), gget(xa_be_wasm_g_memlim()), op(86), trap_if("rt_wasm_oob_trap", mc), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(vec_2), i32(16), op(106), lget(argc), i32(3), op(116), mcopy(), lget(0), lget(fx.get("tsb")), lget(argc), xa_be_wasm_load_clo_index(0, fx, mc), icall(xa_be_wasm_clo_type()), xa_be_wasm_epi(fx))
+        xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(1), i64(7), op(131), i64(5), op(82), trap_if("rt_err_not_vec", mc), lget(1), i64(5), op(125), xa_be_wasm_chk_addr(16, fx, mc), ltee(vec_2), mem(41, 3, 0), i64(248), op(131), i64(104), op(82), trap_if("rt_err_not_vec", mc), lget(vec_2), mem(41, 3, 8), ltee(fx.get("tb")), i64(1030), op(86), trap_if("rt_prim_oob", mc), lget(fx.get("tb")), op(167), lset(argc), lget(vec_2), op(173), i64(4080), op(125), lget(fx.get("tb")), i64(3), op(134), op(124), gget(xa_be_wasm_g_memlim()), op(86), xa_be_wasm_oob_br(), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(vec_2), i32(16), op(106), lget(argc), i32(3), op(116), mcopy(), lget(0), lget(fx.get("tsb")), lget(argc), xa_be_wasm_load_clo_index(0, fx, mc), icall(xa_be_wasm_clo_type()), xa_be_wasm_epi(fx))
     ]
 
 # Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
@@ -1394,9 +1534,17 @@ def xa_be_wasm_wasi_fd_io(scr, wasi_fn, mc, pre):
         xa_be_wasm_asm(pre, i32((scr + 16)), lget(1), op(167), mem(54, 2, 0), i32((scr + 20)), lget(2), op(167), mem(54, 2, 0), lget(0), op(167), i32((scr + 16)), i32(1), i32((scr + 32)), call_fn(wasi_fn, mc), ltee(3), if_(126), i64(0), lget(3), op(173), op(125), else_(), i32((scr + 32)), mem(53, 2, 0), end())
     ]
 
-# Refresh the checked-access memory limit global from the current page count (top of stack: i64 pages).
+# Refresh the checked-access memory limit global and its per-width limits from the current page count (top of
+# stack: i64 pages).
 def xa_be_wasm_sync_memlim(acc):
-    return xa_be_wasm_asm(acc, i64(16), op(134), i64(4096), op(125), gset(xa_be_wasm_g_memlim()))
+    return xa_be_wasm_sync_lims([1, 2, 4, 8, 16], xa_be_wasm_asm(acc, i64(16), op(134), i64(4096), op(125), gset(xa_be_wasm_g_memlim())))
+
+# Set each per-width limit global of widths nbs to $memlim4k - nb.
+def xa_be_wasm_sync_lims(nbs, acc):
+    if (nbs is None):
+        return acc
+    else:
+        return xa_be_wasm_sync_lims(tail(nbs), xa_be_wasm_asm(acc, gget(xa_be_wasm_g_memlim()), i64(head(nbs)), op(125), gset(xa_be_wasm_g_lim(head(nbs)))))
 
 # Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev).
 def xa_be_wasm_stub_body(nm, mc):
@@ -2523,15 +2671,56 @@ def xa_be_wasm_type_idx(pv, rv, mc):
             )(mc)
         )
 
-# Turn compiled records (name pv rv locals body-rev) into encoder funcs with resolved bodies and type indices.
+# Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
+# resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
 def xa_be_wasm_finish_funcs(recs, amap, mc, acc, names):
     if (recs is None):
         return [reverse(acc), mc, reverse(names)]
     else:
         r = head(recs)
         tr = xa_be_wasm_type_idx(nth(1, r), nth(2, r), mc)
-        body = xa_be_wasm_resolve_body(nth(4, r), amap, None)
-        return xa_be_wasm_finish_funcs(tail(recs), amap, tail(tr), cons([head(tr), nth(3, r), body], acc), cons(nth(0, r), names))
+        pp = xa_obj_wasm_pp_body(
+            xa_be_wasm_resolve_body(nth(4, r), amap, None),
+            xa_obj_wasm_len(nth(1, r)),
+            nth(3, r),
+            nth(2, r),
+            xa_be_wasm_fidx("rt_wasm_oob_trap", mc)
+        )
+        return xa_be_wasm_finish_funcs(tail(recs), amap, tail(tr), cons([head(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)], acc), cons(nth(0, r), names))
+
+# Keep the names of the functions that survive xa-obj-wasm-pp-shake (those with an entry in remap).
+def xa_be_wasm_keep_names(names, i, remap, acc):
+    if (names is None):
+        return reverse(acc)
+    elif (remap.get(i) is None):
+        return xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, acc)
+    else:
+        return xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, cons(head(names), acc))
+
+# Renumber function export entries (name kind index) through remap.
+def xa_be_wasm_remap_exports(es, remap, acc):
+    if (es is None):
+        return reverse(acc)
+    elif al_num_eq(nth(1, head(es)), 0):
+        return xa_be_wasm_remap_exports(tail(es), remap, cons([nth(0, head(es)), 0, remap.get(nth(2, head(es)))], acc))
+    else:
+        return xa_be_wasm_remap_exports(tail(es), remap, cons(head(es), acc))
+
+# Renumber a list of function indices through remap.
+def xa_be_wasm_remap_idxs(xs, remap, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_be_wasm_remap_idxs(tail(xs), remap, cons(remap.get(head(xs)), acc))
+
+# Function indices of the function exports (name kind index).
+def xa_be_wasm_export_fidxs(es, acc):
+    if (es is None):
+        return acc
+    elif al_num_eq(nth(1, head(es)), 0):
+        return xa_be_wasm_export_fidxs(tail(es), cons(nth(2, head(es)), acc))
+    else:
+        return xa_be_wasm_export_fidxs(tail(es), acc)
 
 # Build thunk records for every allocated closure slot (slot order 1..n).
 def xa_be_wasm_thunk_recs(ord, mc, acc):
@@ -2599,6 +2788,18 @@ def xa_be_wasm_gen_exports(exps, mc, acc):
 def xa_be_wasm_rt_data(bclo_refs):
     return xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), xa_air_m4b_rt_data_pal())
 
+# WASI preview1 function imports (module field params results) of a wasm32-wasi module, none for wasm32-web.
+def xa_be_wasm_wasi_imports(wasi):
+    if al_truthy(wasi):
+        return [
+            ["wasi_snapshot_preview1", "fd_write", [127, 127, 127, 127], [127]],
+            ["wasi_snapshot_preview1", "fd_read", [127, 127, 127, 127], [127]],
+            ["wasi_snapshot_preview1", "clock_time_get", [127, 126, 127], [127]],
+            ["wasi_snapshot_preview1", "proc_exit", [127], None]
+        ]
+    else:
+        return None
+
 # Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
 def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
     check = xa_air_verify_mod_opts(lmod, True)
@@ -2662,16 +2863,7 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     ovr = xa_be_wasm_override_names()
     ufns = xa_air_mod_funcs(lmod)
     rfns = xa_be_wasm_drop_overridden(xa_air_mod_funcs(rt_mod), ovr, None)
-    wasi_imps = (
-        [
-            ["wasi_snapshot_preview1", "fd_write", [127, 127, 127, 127], [127]],
-            ["wasi_snapshot_preview1", "fd_read", [127, 127, 127, 127], [127]],
-            ["wasi_snapshot_preview1", "clock_time_get", [127, 126, 127], [127]],
-            ["wasi_snapshot_preview1", "proc_exit", [127], None]
-        ]
-        if al_truthy(wasi)
-        else None
-    )
+    wasi_imps = xa_be_wasm_wasi_imports(wasi)
     nwi = xa_list_len(wasi_imps)
     ei = xa_be_wasm_ext_imports(exts, nwi, None, {})
     imports = xa_append_fast(wasi_imps, nth(0, ei))
@@ -2726,7 +2918,8 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
         if al_truthy(wasi)
         else mc0
     )
-    r1 = xa_be_wasm_reg_air(ufns, nimp, mc0b)
+    mc0c = map_put(mc0b, "nogc", xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns))))
+    r1 = xa_be_wasm_reg_air(ufns, nimp, mc0c)
     r2 = xa_be_wasm_reg_air(rfns, tail(r1), head(r1))
     r3 = xa_be_wasm_reg_air(own_fns, tail(r2), head(r2))
     stub_specs = xa_be_wasm_stub_specs()
@@ -2827,11 +3020,19 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     init_pages = (image_pages if (image_pages > 128) else 128)
     nthunk = mc6.get("nthunk")
     gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None)
-    exports = cons(["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None))
+    exports0 = cons(["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None))
+    tslots = xa_be_wasm_iota_from(thunk_base, nthunk, None)
+    shk = xa_obj_wasm_pp_shake(
+        nth(0, fin),
+        nimp,
+        xa_append_fast(tslots, xa_be_wasm_export_fidxs(exports0, None))
+    )
+    remap = tail(shk)
+    exports = xa_be_wasm_remap_exports(exports0, remap, None)
     spec = [
         cons(sym("types"), reverse(mc6.get("typelist"))),
         cons(sym("imports"), head(imp_r)),
-        cons(sym("funcs"), nth(0, fin)),
+        cons(sym("funcs"), head(shk)),
         cons(sym("table"), [al_wrap((nthunk + 1)), al_wrap((nthunk + 1))]),
         cons(sym("memory"), [init_pages, xa_be_wasm_max_pages()]),
         cons(sym("tags"), [xa_be_wasm_void_type(), xa_be_wasm_void_type()]),
@@ -2840,10 +3041,13 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
         cons(sym("start"), None),
         cons(
             sym("elems"),
-            (None if al_num_eq(nthunk, 0) else [[1, xa_be_wasm_iota_from(thunk_base, nthunk, None)]])
+            (None if al_num_eq(nthunk, 0) else [[1, xa_be_wasm_remap_idxs(tslots, remap, None)]])
         ),
         cons(sym("datas"), segs),
-        cons(sym("names"), xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin)))
+        cons(
+            sym("names"),
+            xa_be_wasm_keep_names(xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin)), 0, remap, None)
+        )
     ]
     if (init_pages >= xa_be_wasm_max_pages()):
         raise RuntimeError("xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling")
@@ -2898,6 +3102,11 @@ def xa_be_wasm_globals(memlim, ffi_base, ffi_limit):
         [127, True, z32],
         [126, True, z64],
         [127, True, z32],
-        [126, True, z64]
+        [126, True, z64],
+        [126, True, reverse(xa_obj_wasm_i64_const((memlim - 1), None))],
+        [126, True, reverse(xa_obj_wasm_i64_const((memlim - 2), None))],
+        [126, True, reverse(xa_obj_wasm_i64_const((memlim - 4), None))],
+        [126, True, reverse(xa_obj_wasm_i64_const((memlim - 8), None))],
+        [126, True, reverse(xa_obj_wasm_i64_const((memlim - 16), None))]
     ]
 

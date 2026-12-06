@@ -843,7 +843,11 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-read-str") ||
 			alEqual(s, "ffi-read-cstr") ||
 			alEqual(s, "ffi-read-i64") ||
+			alEqual(s, "ffi-read-i64-fx") ||
 			alEqual(s, "ffi-write-i64") ||
+			alEqual(s, "ffi-read-i32") ||
+			alEqual(s, "ffi-read-u32") ||
+			alEqual(s, "ffi-write-i32") ||
 			alEqual(s, "ffi-read-f64") ||
 			alEqual(s, "ffi-write-f64") ||
 			alEqual(s, "ffi-read-u8") ||
@@ -853,10 +857,18 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-find-json-special") ||
 			alEqual(s, "ffi-skip-json-ws") ||
 			alEqual(s, "ffi-span-eq") ||
+			alEqual(s, "ffi-memeq") ||
 			alEqual(s, "ffi-copy-at") ||
 			alEqual(s, "ffi-scan-copy-json-str") ||
 			alEqual(s, "ffi-parse-i64-to") ||
 			alEqual(s, "ffi-parse-f64-to") ||
+			alEqual(s, "ffi-read-leb128-to") ||
+			alEqual(s, "ffi-read-zigzag-to") ||
+			alEqual(s, "ffi-read-zigzag-array") ||
+			alEqual(s, "ffi-write-leb128") ||
+			alEqual(s, "ffi-write-zigzag") ||
+			alEqual(s, "ffi-write-zigzag-from") ||
+			alEqual(s, "ffi-write-zigzag-array") ||
 			alEqual(s, "ffi-read-f64-vec") ||
 			alEqual(s, "ffi-read-f64-vec-into!") ||
 			alEqual(s, "ffi-write-f64-vec") ||

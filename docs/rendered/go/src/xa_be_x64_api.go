@@ -2762,6 +2762,16 @@ func xaBeX64RtNhrP(callee any) any {
 				(!(alEqual(callee, "rt_fatal_str"))) &&
 				(!(alEqual(callee, "rt_w1d_in_nursery"))) &&
 				(!(alEqual(callee, "rt_w1d_vec_writable"))) &&
+				(!(alEqual(callee, "rt_w1d_strbuf_writable"))) &&
+				(!(alEqual(callee, "rt_b_equal"))) &&
+				(!(alEqual(callee, "rt_equal_bool"))) &&
+				(!(alEqual(callee, "rt_b_map_get"))) &&
+				(!(alEqual(callee, "rt_b_map_has"))) &&
+				(!(alEqual(callee, "rt_b_map_get_raw"))) &&
+				(!(alEqual(callee, "rt_b_map_has_raw"))) &&
+				(!(alEqual(callee, "rt_b_map_get_sym_raw"))) &&
+				(!(alEqual(callee, "rt_b_map_has_sym_raw"))) &&
+				(!(alEqual(callee, "rt_map_get_str_range"))) &&
 				(!(alEqual(callee, "rt_b_fx_add"))) &&
 				(!(alEqual(callee, "rt_b_fx_sub"))) &&
 				(!(alEqual(callee, "rt_b_fx_mul"))) &&
@@ -2809,6 +2819,8 @@ func xaBeX64NhrInstDeps(insts any, i any, n any, deps any) any {
 					alEqual(op, "l.sys") ||
 					alEqual(op, "l.store.wb") ||
 					alEqual(op, "l.fp.get") ||
+					alEqual(op, "l.arena.enter") ||
+					alEqual(op, "l.arena.exit") ||
 					alEqual(op, "l.hp.get") ||
 					alEqual(op, "l.hp.set") ||
 					alEqual(op, "l.hl.get") ||
@@ -3064,7 +3076,10 @@ func xaBeX64CompileFnRaSvTdNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		useCntM := xaBeX64CountFnUses(blks, nblks, vmap, alLen(xaAirRaMfnVregs(mfn)))
 		bjoinM := xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, map[any]any{}))
 		emitOrd := xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
-		fr0 := xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("try-frameless"))
+		fr0 := xaBeX64FrWithScratch(
+			xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("try-frameless")),
+			target,
+		)
 		res0 := xaBeX64EmitFnBodySvTd(
 			airLFn,
 			raRes,
@@ -3088,7 +3103,16 @@ func xaBeX64CompileFnRaSvTdNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			td,
 		)
 		needRetry := alAnd(xaBeX64FrFramelessP(fr0), func() any { return xaBeX64IrUsesNegRbpP(alHead(res0)) })
-		fr := func() any { if alTruthy(needRetry) { return xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("force-frame")) }; return fr0 }()
+		fr := func() any {
+			if alTruthy(needRetry) {
+				return xaBeX64FrWithScratch(
+					xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("force-frame")),
+					target,
+				)
+			} else {
+				return fr0
+			}
+		}()
 		res1 := func() any {
 			if alTruthy(needRetry) {
 				return xaBeX64EmitFnBodySvTd(

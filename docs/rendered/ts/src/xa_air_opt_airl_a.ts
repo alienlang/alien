@@ -2767,26 +2767,62 @@ export function xaAirOptLSbposRtGatedP(rtn: unknown): unknown {
       (
         al_equal(rtn, "rt_ffi_span_eq") ||
         (
-          al_equal(rtn, "rt_ffi_copy_at") ||
+          al_equal(rtn, "rt_ffi_memeq") ||
           (
-            al_equal(rtn, "rt_ffi_memcpy") ||
+            al_equal(rtn, "rt_ffi_copy_at") ||
             (
-              al_equal(rtn, "rt_ffi_memset") ||
+              al_equal(rtn, "rt_ffi_memcpy") ||
               (
-                al_equal(rtn, "rt_ffi_read_u8") ||
+                al_equal(rtn, "rt_ffi_memset") ||
                 (
-                  al_equal(rtn, "rt_ffi_write_u8") ||
+                  al_equal(rtn, "rt_ffi_read_u8") ||
                   (
-                    al_equal(rtn, "rt_ffi_read_i64") ||
+                    al_equal(rtn, "rt_ffi_write_u8") ||
                     (
-                      al_equal(rtn, "rt_ffi_write_i64") ||
+                      al_equal(rtn, "rt_ffi_read_i64") ||
                       (
-                        al_equal(rtn, "rt_ffi_read_f64") ||
+                        al_equal(rtn, "rt_ffi_read_i64_fx") ||
                         (
-                          al_equal(rtn, "rt_ffi_write_f64") ||
+                          al_equal(rtn, "rt_ffi_write_i64") ||
                           (
-                            al_equal(rtn, "rt_ffi_parse_f64_to") ||
-                            (al_equal(rtn, "rt_ffi_scan_copy_json_str") || al_equal(rtn, "rt_ffi_parse_i64_to"))
+                            al_equal(rtn, "rt_ffi_read_i32") ||
+                            (
+                              al_equal(rtn, "rt_ffi_read_u32") ||
+                              (
+                                al_equal(rtn, "rt_ffi_write_i32") ||
+                                (
+                                  al_equal(rtn, "rt_ffi_read_f64") ||
+                                  (
+                                    al_equal(rtn, "rt_ffi_write_f64") ||
+                                    (
+                                      al_equal(rtn, "rt_ffi_parse_f64_to") ||
+                                      (
+                                        al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
+                                        (
+                                          al_equal(rtn, "rt_ffi_parse_i64_to") ||
+                                          (
+                                            al_equal(rtn, "rt_ffi_read_leb128_to") ||
+                                            (
+                                              al_equal(rtn, "rt_ffi_read_zigzag_to") ||
+                                              (
+                                                al_equal(rtn, "rt_ffi_read_zigzag_array") ||
+                                                (
+                                                  al_equal(rtn, "rt_ffi_write_leb128") ||
+                                                  (
+                                                    al_equal(rtn, "rt_ffi_write_zigzag") ||
+                                                    (al_equal(rtn, "rt_ffi_write_zigzag_from") || al_equal(rtn, "rt_ffi_write_zigzag_array"))
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
                           )
                         )
                       )
@@ -3096,7 +3132,10 @@ export function xaAirOptLSbposRtNzArgs(rtn: unknown, args: unknown, zeroM: unkno
     } else {
       return m1;
     }
-  } else if (al_equal(rtn, "rt_ffi_copy_at")) {
+  } else if ((al_equal(rtn, "rt_ffi_copy_at") ||
+    al_equal(rtn, "rt_ffi_memeq") ||
+    al_equal(rtn, "rt_ffi_write_zigzag_from") ||
+    al_equal(rtn, "rt_ffi_write_zigzag_array"))) {
     const m1 = mapPut(nzM, p1, true);
     const a3 = ((pairp(tail(tail(args))) && pairp(tail(tail(tail(args))))) ? nth(3n, args) : null);
     if (((!(a3 === null)) && al_eq(xaAirVOpTag(a3), sym("var")))) {
@@ -3106,15 +3145,24 @@ export function xaAirOptLSbposRtNzArgs(rtn: unknown, args: unknown, zeroM: unkno
     }
   } else if ((al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
     al_equal(rtn, "rt_ffi_parse_i64_to") ||
-    al_equal(rtn, "rt_ffi_parse_f64_to"))) {
+    al_equal(rtn, "rt_ffi_parse_f64_to") ||
+    al_equal(rtn, "rt_ffi_read_leb128_to") ||
+    al_equal(rtn, "rt_ffi_read_zigzag_to") ||
+    al_equal(rtn, "rt_ffi_read_zigzag_array"))) {
     const m1 = mapPut(nzM, p1, true);
     return xaAirOptLSbposMaybePut(m1, xaAirOptLSbposNthVarName(args, 4n));
   } else if ((al_equal(rtn, "rt_ffi_read_u8") ||
     al_equal(rtn, "rt_ffi_write_u8") ||
     al_equal(rtn, "rt_ffi_read_i64") ||
+    al_equal(rtn, "rt_ffi_read_i64_fx") ||
     al_equal(rtn, "rt_ffi_write_i64") ||
+    al_equal(rtn, "rt_ffi_read_i32") ||
+    al_equal(rtn, "rt_ffi_read_u32") ||
+    al_equal(rtn, "rt_ffi_write_i32") ||
     al_equal(rtn, "rt_ffi_read_f64") ||
     al_equal(rtn, "rt_ffi_write_f64") ||
+    al_equal(rtn, "rt_ffi_write_leb128") ||
+    al_equal(rtn, "rt_ffi_write_zigzag") ||
     al_equal(rtn, "rt_ffi_ptr_add"))) {
     return mapPut(nzM, p1, true);
   } else {
@@ -3127,12 +3175,42 @@ export function xaAirOptLSbposRtFixRetP(rtn: unknown): unknown {
   return (
     al_equal(rtn, "rt_ffi_read_u8") ||
     (
-      al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
+      al_equal(rtn, "rt_ffi_read_i64_fx") ||
       (
-        al_equal(rtn, "rt_ffi_parse_i64_to") ||
+        al_equal(rtn, "rt_ffi_read_i32") ||
         (
-          al_equal(rtn, "rt_ffi_parse_f64_to") ||
-          (al_equal(rtn, "rt_ffi_find_json_special") || al_equal(rtn, "rt_ffi_skip_json_ws"))
+          al_equal(rtn, "rt_ffi_read_u32") ||
+          (
+            al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
+            (
+              al_equal(rtn, "rt_ffi_parse_i64_to") ||
+              (
+                al_equal(rtn, "rt_ffi_parse_f64_to") ||
+                (
+                  al_equal(rtn, "rt_ffi_read_leb128_to") ||
+                  (
+                    al_equal(rtn, "rt_ffi_read_zigzag_to") ||
+                    (
+                      al_equal(rtn, "rt_ffi_read_zigzag_array") ||
+                      (
+                        al_equal(rtn, "rt_ffi_write_leb128") ||
+                        (
+                          al_equal(rtn, "rt_ffi_write_zigzag") ||
+                          (
+                            al_equal(rtn, "rt_ffi_write_zigzag_from") ||
+                            (
+                              al_equal(rtn, "rt_ffi_write_zigzag_array") ||
+                              (al_equal(rtn, "rt_ffi_find_json_special") || al_equal(rtn, "rt_ffi_skip_json_ws"))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
         )
       )
     )

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 89 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -429,14 +429,16 @@ pub fn xrt_cli_specs() -> Val {
     vec![
         vec!["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"],
         vec!["gc-size", sym("str"), None, None, "Runtime GC nursery size in bytes (ELF _start flag)"],
-        vec!["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"]
+        vec!["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"],
+        vec!["fast", sym("flag"), None, None, "Run the default AlienWeb suite (web only)"],
+        vec!["full", sym("flag"), None, None, "Include long fuzz and DST suites (web only)"]
     ]
 }
 
 /// Format the concise usage string plus exp.cli option details.
 pub fn xrt_usage_text(prog: Val) -> Val {
     let p = (if (stringp(prog) && (prog.len() > 0)) { prog } else { "alien-runner" });
-    concat("usage: ", p, " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n", cli::format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
+    concat("usage: ", p, " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n", cli::format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
 }
 
 /// Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -703,15 +705,18 @@ pub fn xrt_cap16(n: Val) -> Val {
     }
 }
 
-/// Test whether cmd is one of the seven supported subcommands.
+/// Recognize a supported subcommand before probing the toolchain.
 pub fn xrt_valid_cmd_p(cmd: Val) -> Val {
     (
         (cmd == "deps") ||
         (
             (cmd == "test") ||
             (
-                (cmd == "examples") ||
-                ((cmd == "verify") || ((cmd == "all") || ((cmd == "fuzz") || (cmd == "summary-selftest"))))
+                (cmd == "web") ||
+                (
+                    (cmd == "examples") ||
+                    ((cmd == "verify") || ((cmd == "all") || ((cmd == "fuzz") || (cmd == "summary-selftest"))))
+                )
             )
         )
     )
@@ -2641,6 +2646,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/search/hnsw_alien.aln",
         "bench/raster/scene.aln",
         "bench/raster/run.aln",
+        "bench/physics2d/scene.aln",
+        "bench/physics2d/run.aln",
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
         "bench/raft/run.aln",
@@ -2654,7 +2661,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/h2_ws/fixtures.aln",
         "bench/peg/fixtures.aln",
         "bench/peg/peg_alien.aln",
-        "bench/peg/run.aln"
+        "bench/peg/run.aln",
+        "bench/scicomp/run.aln",
+        "bench/scicomp/bench_scicomp.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2825,6 +2834,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_xlsx_oracle_test.aln",
         "tests/exp_raster_test.aln",
         "tests/exp_raster_hostile_test.aln",
+        "tests/exp_physics2d_test.aln",
+        "tests/exp_physics2d_edge_test.aln",
+        "tests/exp_physics2d_review_test.aln",
         "tests/exp_x509_test.aln",
         "tests/exp_x509_hostile_test.aln",
         "tests/exp_x509_oracle_test.aln",
@@ -2842,7 +2854,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_h2_ws_hostile_test.aln",
         "tests/exp_h2_ws_regress_test.aln",
         "tests/exp_peg_test.aln",
-        "tests/exp_peg_hostile_test.aln"
+        "tests/exp_peg_hostile_test.aln",
+        "tests/exp_scicomp_test.aln",
+        "tests/exp_scicomp_oracle_test.aln",
+        "tests/exp_scicomp_fuzz_test.aln",
+        "tests/exp_scicomp_regress_test.aln"
     ];
     append(
         src_fs,
@@ -2987,10 +3003,12 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["audio"]), env_s, wd, None),
         xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["tsdb"]), env_s, wd, None),
+        xrt_cmd_job("exp-timeseries-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["timeseries"]), env_s, wd, None),
         xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["search"]), env_s, wd, None),
         xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geo"]), env_s, wd, None),
         xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xlsx"]), env_s, wd, None),
         xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raster"]), env_s, wd, None),
+        xrt_cmd_job("exp-physics2d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["physics2d"]), env_s, wd, None),
         xrt_cmd_job("exp-x509-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["x509"]), env_s, wd, None),
         xrt_cmd_job("exp-gif-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["gif"]), env_s, wd, None),
         xrt_cmd_job("exp-automata-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["automata"]), env_s, wd, None),
@@ -2998,7 +3016,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-cryptoproto-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cryptoproto"]), env_s, wd, None),
         xrt_cmd_job("exp-ropecrdt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ropecrdt"]), env_s, wd, None),
         xrt_cmd_job("exp-http2-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["http2"]), env_s, wd, None),
-        xrt_cmd_job("exp-peg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["peg"]), env_s, wd, None)
+        xrt_cmd_job("exp-peg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["peg"]), env_s, wd, None),
+        xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["scicomp"]), env_s, wd, None)
     ]
 }
 
@@ -3324,6 +3343,29 @@ pub fn xrt_cmd_test(cfg: Val, jobs: Val) -> Val {
     } else {
         let st = xrt_do_test_body(xrt_new_state(None), cfg, jobs, "", "");
         head(xrt_summary(st))
+    }
+}
+
+/// Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
+// local
+// !caps: (!io !fs-ro !exec)
+fn xrt_cmd_web(cfg: Val, jobs: Val, opts: Val) -> Val {
+    let repo = cfg.get("repo");
+    let runner = sh::path_join(repo, "build/alien-run");
+    let script = "tests/web/run_web_tests.aln";
+    let args = append(
+        vec!["--lib-dir", "lib", script, "--jobs", xrt_cap16(jobs).to_string()],
+        (if al_truthy(&(opts.get("fast"))) { vec!["--fast"] } else { None }),
+        (if al_truthy(&(opts.get("full"))) { vec!["--full"] } else { None })
+    );
+    if (!(al_truthy(&(sh::file_p(runner))) && al_truthy(&(sh::exec_p(runner))))) {
+        print_err("[FAIL] web: build/alien-run not found or not executable");
+        1
+    } else {
+        let r = xrt_exec_in_repo(repo, cfg.get("need-cd"), vec![cons("PATH", cfg.get("script-path"))], cons(runner, args));
+        xrt_write_stdout(al_at(r, 1));
+        xrt_write_stderr(al_at(r, 2));
+        al_at(r, 0)
     }
 }
 
@@ -3820,7 +3862,12 @@ pub fn xa_cli_main() -> Val {
                                 2
                             } else {
                                 let jobs = tail(jobs_res);
-                                if (cmd == "deps") {
+                                if (cmd == "web") {
+                                    xrt_cmd_web(cfg, jobs, opts)
+                                } else if (al_truthy(&(opts.get("fast"))) || al_truthy(&(opts.get("full")))) {
+                                    print_err("ERROR: --fast and --full are only supported by web");
+                                    2
+                                } else if (cmd == "deps") {
                                     xrt_run_deps(cfg.get("repo"), cfg.get("aug-path"))
                                 } else if (cmd == "summary-selftest") {
                                     xrt_cmd_summary_selftest(cfg)

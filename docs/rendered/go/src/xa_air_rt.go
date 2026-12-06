@@ -1598,14 +1598,14 @@ func xaAirRtSGuarded(specs any, st any) any {
 	return xaAirRtOpenBlk(alHead(r), nil, nil, __th_2)
 }
 
-// Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-// "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
-// Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
-// and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+// Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
+// len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
 func xaAirRtSIdxSpecs(mode any, len_2 any, idx any, span any) any {
 	neg := []any{"l.lt", idx, []any{alSym("imm-i"), 0}}
 	hasEnd := (alEqual(mode, "both") || alEqual(mode, "end"))
-	if (!(alTruthy(hasEnd) || alEqual(mode, "neg") || alEqual(mode, "none"))) {
+	if ((span > 1) && alEqual(mode, "range")) {
+		return []any{[]any{"subk", len_2, span}, []any{"l.ugt", idx, alSym("tmp")}}
+	} else if (!(alTruthy(hasEnd) || alEqual(mode, "neg") || alEqual(mode, "none"))) {
 		panic(alCat("xa-air-rt: unknown typed Alien-S check mode ", alStr(mode)))
 	} else if ((span > 1) && alTruthy(hasEnd)) {
 		return []any{
@@ -1676,10 +1676,12 @@ func xaAirRtSWidthTy(w any) any {
 	}
 }
 
-// Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+// Adds the field offset after checking the base. A literal base index stays a single displacement.
 func xaAirRtSAddOff(idx any, off any, st any) any {
 	if (off == 0) {
 		return alCons(idx, st)
+	} else if alEq(xaAirVOpTag(idx), alSym("imm-i")) {
+		return alCons([]any{alSym("imm-i"), xaAirOptI64Wrap((xaAirVOpArg1(idx) + off))}, st)
 	} else {
 		r := xaAirRtEmit1("fo_", "i64", "l.add", []any{idx, []any{alSym("imm-i"), off}}, st)
 		return alCons(alHead(alHead(r)), alTail(r))

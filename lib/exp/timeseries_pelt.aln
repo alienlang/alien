@@ -1,0 +1,119 @@
+;;; Exact penalized optimal partitioning with PELT pruning and an evaluation budget.
+(module exp.timeseries_pelt
+  (import result :as res)
+  (import exp.timeseries_core :as core)
+  (import exp.stats_num :as num)
+  (import exp.ml.math_pure :as math)
+  (export PeltConfig make-peltconfig PeltResult peltresult-changepoints peltresult-cost
+    peltresult-evaluations ts-pelt-changepoints)
+
+  ;; Selects the segment likelihood, penalty mode, and positive Gaussian variance floor.
+  (struct PeltConfig (cost sym) (penalty sym) (beta f64) (variance-floor f64))
+
+  ;; Changepoints are ascending zero-based starts of new segments, excluding both endpoints.
+  (struct PeltResult (changepoints i64-vec) (cost f64) (evaluations i64))
+
+  ;; Holds the input, its fast prefix moments, and the constant pruning parameters.
+  (struct Problem (input f64-vec) (prefix f64-vec) (beta f64) (floor f64) (gaussian bool) (mbic bool) (k f64))
+
+  ;; Computes a compensated prefix in each lane of an interleaved first/second moment table.
+  (def- prefix ((xs f64-vec) (x0 f64) (i i64) (s f64) (cs f64) (q f64) (cq f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len xs)) out
+      (let* ((x (f64- (f64-vec-ref xs i) x0)) (v (f64- x cs)) (w (f64- (f64* x x) cq))
+             (s2 (f64+ s v)) (q2 (f64+ q w)) (j (fx* (fx+ i 1) 2))
+             ((next !f64-vec) (f64-vec-set (f64-vec-set out j s2) (fx+ j 1) q2)))
+        (prefix xs x0 (fx+ i 1) s2 (f64- (f64- s2 s) v) q2 (f64- (f64- q2 q) w) next))))
+
+  ;; Uses the fast prefix only when it is separated from cancellation at the scale of the
+  ;; accumulated squares. Otherwise use the same segment's independently centered Welford M2.
+  (def- segment ((p Problem) (a i64) (b i64) (n f64) (centered f64)) -> f64
+    (let* ((v (problem-prefix p)) (i (fx* a 2)) (j (fx* b 2))
+           (s (f64- (f64-vec-ref v j) (f64-vec-ref v i)))
+           (q (f64-vec-ref v (fx+ j 1)))
+           (direct (f64- (f64- q (f64-vec-ref v (fx+ i 1))) (f64* (f64/ s n) s)))
+           (sse (cond ((fx= (fx- b a) 1) 0.0)
+                  ((f64> direct (f64* 1e-12 q)) direct)
+                  (t centered)))
+           (loss (if (problem-gaussian p)
+                   (let ((variance (num/max-f (problem-floor p) (f64/ sse n))))
+                     (f64+ (f64* n (math/log variance)) (f64/ sse variance))) sse)))
+      (if (problem-mbic p) (f64+ loss (math/log n)) loss)))
+
+  ;; Bounds pruning roundoff by the competing costs, not by an unrelated global variance scale.
+  (def- prunable? ((raw f64) (best f64) (k f64)) -> bool
+    (let ((bound (f64+ raw k)))
+      (and (f64> bound best)
+        (or (not (num/finite? bound))
+          (f64> (f64- bound best) (f64+ (f64* 1e-12 (num/abs best)) (f64* 1e-12 (f64+ 1.0 (num/abs raw)))))))))
+
+  ;; Follows the predecessor chain once to determine the exact result length.
+  (def- count-cuts ((prev i64-vec) (i i64) (k i64)) -> i64
+    (let ((j (i64-vec-ref prev i))) (if (fx= j 0) k (count-cuts prev j (fx+ k 1)))))
+
+  ;; Writes the predecessor chain in chronological order without sorting.
+  (def- cuts ((prev i64-vec) (i i64) (k i64) (out !i64-vec)) -> i64-vec
+    (if (fx= k 0) out
+      (let ((j (i64-vec-ref prev i))) (cuts prev j (fx- k 1) (i64-vec-set out (fx- k 1) j)))))
+
+  ;; Packages the best cost and its chronological predecessor chain.
+  (def- finish ((prev i64-vec) (n i64) (cost f64) (used i64)) -> (res/Result PeltResult str)
+    (let ((k (count-cuts prev n 0)))
+      (res/Ok (make-peltresult (cuts prev n k (i64-vec-make k 0)) cost used))))
+
+  ;; Scores every active predecessor once, then prunes against the final best prefix cost.
+  ;; Using a temporary score buffer avoids reevaluating expensive Gaussian segment costs.
+  (def- solve ((p Problem) (n i64) (end i64) (active !i64-vec) (size i64) (dp !f64-vec)
+               (prev !i64-vec) (scores !f64-vec) (used i64) (budget i64) (i i64) (keep i64) (at i64) (best f64)) -> (res/Result PeltResult str)
+    (cond
+      ((fx> end n) (finish prev n (f64-vec-ref dp n) used))
+      ((fx< i 0)
+       (let ((j (fx- (fx- 0 i) 1)))
+         (if (fx= j size)
+           (solve p n (fx+ end 1) (i64-vec-set active keep end) (fx+ keep 1)
+             (f64-vec-set dp end best) (i64-vec-set prev end at) scores (fx+ used size) budget 0 0 -1 0.0)
+           (let* ((a (i64-vec-ref active j)) (raw (f64-vec-ref scores (fx* a 3))))
+             (if (prunable? raw best (problem-k p))
+               (solve p n end active size dp prev scores used budget (fx- i 1) keep at best)
+               (solve p n end (i64-vec-set active keep a) size dp prev scores used budget (fx- i 1) (fx+ keep 1) at best))))))
+      ((and (fx= i 0) (fx> size (fx- budget used))) (res/Err "pelt: candidate evaluation budget exceeded"))
+      ((fx= i size)
+       (if (not (num/finite? best)) (res/Err "pelt: numerical overflow")
+         (solve p n end active size dp prev scores used budget -1 0 at best)))
+      (t
+       (let* ((a (i64-vec-ref active i)) (j (fx* a 3)) (xs (problem-input p)) (count (f64 (fx- end a)))
+              (mu (f64-vec-ref scores (fx+ j 1))) (m2 (f64-vec-ref scores (fx+ j 2)))
+              (delta (f64- (f64- (f64-vec-ref xs (fx- end 1)) (f64-vec-ref xs a)) mu))
+              (mu2 (f64+ mu (f64/ delta count)))
+              (m22 (f64+ m2 (f64* delta (f64* delta (f64/ (f64- count 1.0) count)))))
+              (loss (segment p a end count m22)) (first (fx= a 0)) (beta (problem-beta p))
+              (raw (if first (f64- loss beta) (f64+ (f64-vec-ref dp a) loss)))
+              (cost (if first loss (f64+ raw beta))) (improves (or (fx< at 0) (f64< cost best)))
+              ((next !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set scores j raw) (fx+ j 1) mu2) (fx+ j 2) m22)))
+         (solve p n end active size dp prev next used budget (fx+ i 1) keep
+           (if improves a at) (if improves cost best))))))
+
+  ;; Charges each change, not the first segment, avoiding cancellation with a large penalty.
+  (def- start ((xs f64-vec) (cfg PeltConfig) (lim core/TsLimits) (n i64)) -> (res/Result PeltResult str)
+    (let* ((size (fx+ n 1)) (v (prefix xs (f64-vec-ref xs 0) 0 0.0 0.0 0.0 0.0 (f64-vec-make (fx* size 2) 0.0)))
+           (gaussian (eq (peltconfig-cost cfg) 'gaussian)) (mode (peltconfig-penalty cfg)) (mbic (eq mode 'mbic))
+           (floor (peltconfig-variance-floor cfg)) (logn (math/log (f64 n)))
+           (beta (if (eq mode 'custom) (peltconfig-beta cfg)
+                   (f64* logn (f64+ (if gaussian 2.0 1.0) (if mbic 1.0 0.0)))))
+           (k (if mbic (num/min-f 0.0 (math/log (f64/ 4.0 (f64 n)))) 0.0)))
+      (if (not (num/finite-vector? v)) (res/Err "pelt: prefix overflow")
+        (solve (make-problem xs v beta floor gaussian mbic k) n 1 (i64-vec-make size 0) 1
+          (f64-vec-make size 0.0) (i64-vec-make size 0) (f64-vec-make (fx* size 3) 0.0) 0
+          (core/tslimits-max-work lim) 0 0 -1 0.0))))
+
+  ;; Finds the global minimum of segment costs plus penalty per change. Returns Err on budget exhaustion.
+  ;; Expected linear time under the PELT assumptions, quadratic time in the worst case.
+  (def ts-pelt-changepoints ((xs f64-vec) (cfg PeltConfig) (lim core/TsLimits)) -> (res/Result PeltResult str)
+    (let ((n (f64-vec-len xs)) (cost (peltconfig-cost cfg)) (mode (peltconfig-penalty cfg))
+          (beta (peltconfig-beta cfg)) (floor (peltconfig-variance-floor cfg)))
+      (if (and (fx> n 0) (core/limits? lim) (fx<= n (core/tslimits-max-work lim))
+            (core/fits? (fx+ n 1) 9 (core/tslimits-max-elems lim))
+               (or (eq cost 'mean) (and (eq cost 'gaussian) (num/finite? floor) (f64> floor 0.0)))
+               (or (eq mode 'bic) (eq mode 'mbic)
+                 (and (eq mode 'custom) (num/finite? beta) (not (f64< beta 0.0))))
+               (core/series? xs lim))
+        (start xs cfg lim n) (res/Err "pelt: invalid sample, configuration, or workspace")))))

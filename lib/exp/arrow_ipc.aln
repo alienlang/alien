@@ -8,7 +8,6 @@
   (import result :as r)
   (import exp.arrow_ipc_meta :as m)
   (import exp.arrow_ipc_read :as rd)
-  (import exp.wasm_num :as num)
   (export Limits ArrowLimits make-limits default-limits Schema Field Array Batch DType
           Table make-table table-schema table-batches table-meta
           Stream stream-open stream-open-limited stream-schema stream-next read-stream read-stream-limited
@@ -408,23 +407,44 @@
           (else (let ((lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4))))
                   (float-of (fx>= hi 2147483648) (fxand (fxshr hi 20) 2047) (fxor (fxshl (fxand hi 1048575) 32) lo) 2047 52 1023)))))))
 
-  ;; Every entry of a single or double array as an f64-vec (nulls read as 0.0), converting with one shared power
-  ;; table; arrays of other types, dictionary-encoded arrays and arrays past the 33,554,431-lane vector cap give an
-  ;; empty vector (use float-at for those).
+  ;; Every entry of a float array as an f64-vec, with nulls read as zero and NaNs normalized as in float-at.
+  ;; Arrays of other types, dictionary-encoded arrays and arrays past the vector cap give an empty vector.
   (def float-column ((a m/Array)) -> f64-vec
-    (let ((w (m/fixed-width (m/array-type a))) (n (if (and (null (m/array-dict a)) (fx<= (m/array-length a) 33554431)) (m/array-length a) 0)))
-      (match (m/array-type a)
-        ((m/TFloat p) (if (fx= p 0) (f64-vec-from-list (half-list a (fx- n 1) nil))
-                        (f64-vec-from-list (float-list a (num/pow2-table) w (fx- n 1) nil))))
-        (_ (f64-vec-from-list nil)))))
+    (let ((n (m/array-length a)) (b (m/array-b1 a)))
+      (if (or (fx<= n 0) (fx> n 33554431) (not (null (m/array-dict a)))) (f64-vec-make 0 0.0)
+        (match (m/array-type a)
+          ((m/TFloat p)
+           (let ((w (m/fixed-width (m/array-type a))))
+             (cond
+               ((fx= p 0) (f64-vec-from-list (half-list a (fx- n 1) nil)))
+               ((and (fx= p 2) (fx= (m/array-nulls a) 0) (fx<= n 8388608)
+                     (rd/buf-ok? b) (fx<= n (fx/ (m/buf-len b) 8)))
+                (let* ((out (bytes-to-f64-vec (m/buf-src b) (m/buf-off b) n)) (sum (f64-vec-sum out)))
+                  ;; A non-NaN sum proves that no lane needs NaN normalization.
+                  (if (f64= sum sum) out (read-float-column a b w n))))
+               (t (read-float-column a b w n)))))
+          (_ (f64-vec-make 0 0.0))))))
 
-  ;; Converts entries i down to 0 of a single or double array.
-  (def- float-list ((a m/Array) (tab f64-vec) (w i64) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc
-      (let* ((s (m/buf-src (m/array-b1 a))) (p (fx+ (m/buf-off (m/array-b1 a)) (fx* i w)))
-             (x (cond ((not (valid? a i)) 0.0) ((fx= w 4) (num/f32-of tab (bytes-u32-at s p)))
-                      (t (num/f64-of tab (bytes-u32-at s p) (bytes-u32-at s (fx+ p 4)))))))
-        (float-list a tab w (fx- i 1) (cons x acc)))))
+  ;; Produces the default NaN, with the same sign handling as the scalar float conversion.
+  (def- column-nan ((s str) (sign-pos i64)) -> f64
+    (let* ((inf (f64/ 1.0 0.0)) (nan (f64- inf inf)))
+      (if (fx>= (byte s sign-pos) 128) (f64* nan -1.0) nan)))
+
+  ;; Starts the checked lane traversal for a parsed float column.
+  (def- read-float-column ((a m/Array) (b m/Buf) (w i64) (n i64)) -> f64-vec
+    (fill-float-column (m/buf-src b) (m/buf-off b) w (m/array-validity a)
+      (fx= (m/array-nulls a) 0) 0 n (f64-vec-make n 0.0)))
+
+  ;; Widens singles or reads doubles straight into the packed result without a list or power table.
+  (def- fill-float-column ((s str) (pos i64) (w i64) (valid m/Buf) (dense bool)
+                           (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (let (((next !f64-vec)
+             (if (or dense (rd/bit-set? valid i))
+               (let ((x (if (fx= w 4) (bytes-f32-at s pos) (bytes-f64-at s pos))))
+                 (f64-vec-set out i (if (f64= x x) x (column-nan s (fx+ pos (fx- w 1))))))
+               out)))
+        (fill-float-column s (fx+ pos w) w valid dense (fx+ i 1) n next))))
 
   ;; Converts entries i down to 0 of a half-float array.
   (def- half-list ((a m/Array) (i i64) (acc (list f64))) -> (list f64)

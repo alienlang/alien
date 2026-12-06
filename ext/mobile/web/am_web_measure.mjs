@@ -1,4 +1,3 @@
-// Host text measurement (§4.3.1): Canvas widths, grapheme wrap, Q4 ceil, pinned plans, env watchers.
 import { AM, decodeAmmq, encodeAmmr } from "./am_web_codec.mjs";
 
 export const AM_WEB_FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
@@ -9,8 +8,8 @@ export class TextMeasurer {
     this.ctx = ctx;
     this.seg = segmenter !== undefined ? segmenter
       : typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
-    this.recent = new Map(); // content key -> latest AMMQ plan
-    this.pinned = new Map(); // node_id -> plan while mounted
+    this.recent = new Map();
+    this.pinned = new Map();
   }
   wq4(s) { return Math.ceil(this.ctx.measureText(s).width * 16); }
   graphemes(s) { return this.seg ? Array.from(this.seg.segment(s), (x) => x.segment) : Array.from(s); }
@@ -65,7 +64,6 @@ export function renderPlan(el, plan) {
   el.textContent = plan.lines.map((l) => l || "\u200B").join("\n");
   Object.assign(el.style, { whiteSpace: "pre", overflow: "hidden", lineHeight: plan.lineH / 16 + "px" });
 }
-// document.fonts (ready + loadingdone) and a re-armed DPR matchMedia; returns a disposer.
 export function watchMeasureEnv(onChange, { win = globalThis, doc = globalThis.document } = {}) {
   let mq, alive = true;
   const fire = (why) => alive && onChange(why), fonts = () => fire("fonts");

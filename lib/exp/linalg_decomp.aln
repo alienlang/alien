@@ -122,7 +122,7 @@
              (p (lu-find-pivot col1 used 0 n -1 0.0))
              (piv1 (i64-vec-set piv j p))
              (used1 (i64-vec-set used p 1))
-             (sp (lu-split-col (f64-vec-scale col1 1.0) (f64-vec-scale zn 0.0) piv1 0 j))
+             (sp (lu-split-col (f64-vec-scale col1 1.0) (f64-vec-make n 0.0) piv1 0 j))
              (rem (car sp))
              (ucol (cdr sp))
              (pv (f64-vec-ref ucol j)))
@@ -408,25 +408,33 @@
   (def- chol-prefix-size ((i i64) (n i64)) -> i64
     (let ((end (fxand (fx+ i 32) -32))) (if (fx< end n) end n)))
 
-  ;; Computes L[i, 0..i-1] in place, extending the working prefix only at a panel boundary.
-  (def- chol-row-inner ((ad f64-vec) (aoff i64) (l-rows (vec f64-vec)) (li !f64-vec) (j i64) (i i64) (n i64)) -> !f64-vec
-    (cond
-      ((fx= j (f64-vec-len li))
-       (chol-row-inner ad aoff l-rows (lc/copy-f64-into li 0 (f64-vec-make (chol-prefix-size j n) 0.0) 0 0 j) j i n))
-      ((fx>= j i) li)
-      (t
-       (let* ((lj (at l-rows j))
-              (s (f64-vec-dot li lj))
-              (val (f64/ (f64- (f64-vec-ref ad (fx+ aoff j)) s) (f64-vec-ref lj j))))
-         (chol-row-inner ad aoff l-rows (f64-vec-set li j val) (fx+ j 1) i n)))))
+  ;; Computes one Cholesky row panel. The previous rows have this same padded width.
+  (def- chol-row-inner ((ad f64-vec) (aoff i64) (l-rows (vec f64-vec)) (li !f64-vec) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end)
+      li
+      (let* ((lj (at l-rows j))
+             (s (f64-vec-dot li lj))
+             (val (f64/ (f64- (f64-vec-ref ad (fx+ aoff j)) s) (f64-vec-ref lj j))))
+        (chol-row-inner ad aoff l-rows (f64-vec-set li j val) (fx+ j 1) end))))
 
-  ;; Builds lower-triangular Cholesky rows L[0..n-1], with only the padded nonzero prefix of each row stored.
+  ;; Grows a working row between panels, not within the dot loop, preserving the original reduction width.
+  (def- chol-row-panels ((ad f64-vec) (aoff i64) (l-rows (vec f64-vec)) (li !f64-vec)
+                         (j i64) (i i64) (n i64)) -> !f64-vec
+    (let ((width (f64-vec-len li)))
+      (if (fx< i width)
+        (chol-row-inner ad aoff l-rows li j i)
+        (let ((prefix (chol-row-inner ad aoff l-rows li j width)))
+          (chol-row-panels ad aoff l-rows
+            (lc/copy-f64-into prefix 0 (f64-vec-make (chol-prefix-size width n) 0.0) 0 0 width)
+            width i n)))))
+
+  ;; Computes each padded row; chol-solve keeps the full rows needed for substitution.
   (def- chol-rows-loop ((ad f64-vec) (l-rows (vec f64-vec)) (width i64) (i i64) (n i64))
     -> (res/Result (vec f64-vec) str)
     (if (fx>= i n)
       (res/Ok l-rows)
       (let* ((aoff (fx* i n))
-             ((li0 !f64-vec) (chol-row-inner ad aoff l-rows (f64-vec-make width 0.0) 0 i n))
+             ((li0 !f64-vec) (chol-row-panels ad aoff l-rows (f64-vec-make width 0.0) 0 i n))
              (diag (f64- (f64-vec-ref ad (fx+ aoff i)) (f64-vec-dot li0 li0))))
         (if (or (not (lc/f64-finite-p diag)) (not (f64> diag 0.0)))
           (res/Err "linalg: matrix is not symmetric positive definite")
@@ -534,30 +542,34 @@
       (let ((m (f64-vec-len col)))
         (qr-apply-panels col (f64-vec-make m 0.0) v-cols taus i limit m))))
 
+  ;; Uses power-of-two scaling when the direct squared norm is too large or small.
+  (def- householder-scaled ((vj0 f64-vec) (j i64) (m i64)) -> (tuple f64-vec f64 f64)
+    (let ((cmax (lc/vec-max-abs vj0 j m 0.0)))
+      (if (f64= cmax 0.0)
+        (vec vj0 0.0 0.0)
+        (let* ((sf (lc/pow2-scale-factors cmax))
+               (vs0 (lc/scale-f64-vec-2step vj0 (at sf 0) (at sf 1)))
+               (norm-s (f64sqrt (f64-vec-dot vs0 vs0)))
+               (x0s (f64-vec-ref vs0 j))
+               (rjj-s (if (f64< x0s 0.0) norm-s (f64- 0.0 norm-s)))
+               (vs1 (f64-vec-set (f64-vec-scale vs0 1.0) j (f64- x0s rjj-s)))
+               (vss (f64-vec-dot vs1 vs1))
+               (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0))
+               (rjj (lc/scale-f64-2step rjj-s (at sf 2) (at sf 3))))
+          (vec vs1 tau rjj)))))
+
   ;; Computes overflow- and underflow-safe Householder reflector (v, tau, rjj) for tail vj0[j..m-1] (dlarfg style).
-  (def- householder-reflector ((vj0 f64-vec) (j i64) (m i64)) -> (tuple f64-vec f64 f64)
+  (def- householder-reflector ((vj0 !f64-vec) (j i64) (m i64)) -> (tuple f64-vec f64 f64)
     (let ((ss (f64-vec-dot vj0 vj0)))
       (if (and (lc/f64-finite-p ss) (f64> ss 1.0e-200))
         (let* ((norm (f64sqrt ss))
                (x0 (f64-vec-ref vj0 j))
                (rjj (if (f64< x0 0.0) norm (f64- 0.0 norm)))
-               (vj1 (f64-vec-set (f64-vec-scale vj0 1.0) j (f64- x0 rjj)))
+               (vj1 (f64-vec-set vj0 j (f64- x0 rjj)))
                (vss (f64-vec-dot vj1 vj1))
                (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0)))
           (vec vj1 tau rjj))
-        (let ((cmax (lc/vec-max-abs vj0 j m 0.0)))
-          (if (f64= cmax 0.0)
-            (vec vj0 0.0 0.0)
-            (let* ((sf (lc/pow2-scale-factors cmax))
-                   (vs0 (lc/scale-f64-vec-2step vj0 (at sf 0) (at sf 1)))
-                   (norm-s (f64sqrt (f64-vec-dot vs0 vs0)))
-                   (x0s (f64-vec-ref vs0 j))
-                   (rjj-s (if (f64< x0s 0.0) norm-s (f64- 0.0 norm-s)))
-                   (vs1 (f64-vec-set (f64-vec-scale vs0 1.0) j (f64- x0s rjj-s)))
-                   (vss (f64-vec-dot vs1 vs1))
-                   (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0))
-                   (rjj (lc/scale-f64-2step rjj-s (at sf 2) (at sf 3))))
-              (vec vs1 tau rjj)))))))
+        (householder-scaled vj0 j m))))
 
   ;; Computes left-looking column Householder QR for columns j = 0..n-1 with dlarfg scaling (handles m >= n and m < n).
   (def- qr-col-loop ((a-cols (vec f64-vec)) (v-cols (vec f64-vec)) (r-cols (vec f64-vec))
@@ -574,7 +586,7 @@
                  (off (qr-panel-base j))
                  (tail (fx- j off))
                  (dim (fx- m off))
-                 (vj0 (lc/copy-f64-into col1 j (f64-vec-make dim 0.0) tail 0 (fx- m j)))
+                 ((vj0 !f64-vec) (lc/copy-f64-into col1 j (f64-vec-make dim 0.0) tail 0 (fx- m j)))
                  (hr (householder-reflector vj0 tail dim))
                  (rjj (at hr 2)))
             (if (not (lc/f64-finite-p rjj))
@@ -909,20 +921,19 @@
   ;; Thin SVD via Preconditioned One-Sided Jacobi (AVX2+FMA3 + MGS Completion)
   ;; ---------------------------------------------------------------------------
 
-  ;; Runs inner q-loop (p < q < n) of one Jacobi sweep over column vectors W and V.
-  (def- jacobi-q-loop ((w-cols (vec f64-vec)) (v-cols (vec f64-vec)) (p i64) (q i64) (n i64) (rot bool))
+  ;; Reuses the p-column and its exact squared norm until a Jacobi rotation changes it.
+  (def- jacobi-q-loop ((w-cols (vec f64-vec)) (v-cols (vec f64-vec)) (wp f64-vec) (app f64)
+                       (p i64) (q i64) (n i64) (rot bool))
     -> (tuple (vec f64-vec) (vec f64-vec) bool)
     (if (fx>= q n)
       (vec w-cols v-cols rot)
-      (let* ((wp (vec-ref w-cols p))
-             (wq (vec-ref w-cols q))
-             (app (f64-vec-dot wp wp))
+      (let* ((wq (vec-ref w-cols q))
              (aqq (f64-vec-dot wq wq))
              (apq (f64-vec-dot wp wq))
              ;; Compute sqrt(app) * sqrt(aqq) instead of sqrt(app * aqq) to prevent overflow above 1e77.
              (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
         (if (or (f64= apq 0.0) (not (f64> (fabs apq) thresh)))
-          (jacobi-q-loop w-cols v-cols p (fx+ q 1) n rot)
+          (jacobi-q-loop w-cols v-cols wp app p (fx+ q 1) n rot)
           (let* ((tau (f64/ (f64- aqq app) (f64* 2.0 apq)))
                  (r (lc/f64-hypot 1.0 tau))
                  (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
@@ -937,14 +948,15 @@
             (jacobi-q-loop
               (vec-set (vec-set w-cols p nwp) q nwq)
               (vec-set (vec-set v-cols p nvp) q nvq)
-              p (fx+ q 1) n t))))))
+              nwp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0) p (fx+ q 1) n t))))))
 
   ;; Runs one full cyclic Jacobi sweep over all pairs 0 <= p < q < n.
   (def- jacobi-sweep-p ((w-cols (vec f64-vec)) (v-cols (vec f64-vec)) (p i64) (n i64) (rot bool))
     -> (tuple (vec f64-vec) (vec f64-vec) bool)
     (if (fx>= p (fx- n 1))
       (vec w-cols v-cols rot)
-      (let ((res1 (jacobi-q-loop w-cols v-cols p (fx+ p 1) n rot)))
+      (let* ((wp (vec-ref w-cols p))
+             (res1 (jacobi-q-loop w-cols v-cols wp (f64-vec-dot wp wp) p (fx+ p 1) n rot)))
         (jacobi-sweep-p (at res1 0) (at res1 1) (fx+ p 1) n (at res1 2)))))
 
   ;; Iterates Jacobi sweeps up to max-sweeps until all column pairs are orthogonal.

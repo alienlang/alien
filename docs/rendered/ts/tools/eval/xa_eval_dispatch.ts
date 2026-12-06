@@ -225,7 +225,11 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     case sym("ffi-read-str"):
     case sym("ffi-read-cstr"):
     case sym("ffi-read-i64"):
+    case sym("ffi-read-i64-fx"):
     case sym("ffi-write-i64"):
+    case sym("ffi-read-i32"):
+    case sym("ffi-read-u32"):
+    case sym("ffi-write-i32"):
     case sym("ffi-read-f64"):
     case sym("ffi-write-f64"):
     case sym("ffi-find-json-special"):
@@ -235,10 +239,18 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     case sym("ffi-memcpy"):
     case sym("ffi-memset"):
     case sym("ffi-span-eq"):
+    case sym("ffi-memeq"):
     case sym("ffi-copy-at"):
     case sym("ffi-scan-copy-json-str"):
     case sym("ffi-parse-i64-to"):
     case sym("ffi-parse-f64-to"):
+    case sym("ffi-read-leb128-to"):
+    case sym("ffi-read-zigzag-to"):
+    case sym("ffi-read-zigzag-array"):
+    case sym("ffi-write-leb128"):
+    case sym("ffi-write-zigzag"):
+    case sym("ffi-write-zigzag-from"):
+    case sym("ffi-write-zigzag-array"):
     case sym("ffi-read-f64-vec"):
     case sym("ffi-read-f64-vec-into!"):
     case sym("ffi-write-f64-vec"):
@@ -1595,14 +1607,26 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("ffi-read-str"),
     sym("ffi-read-cstr"),
     sym("ffi-read-i64"),
+    sym("ffi-read-i64-fx"),
     sym("ffi-write-i64"),
+    sym("ffi-read-i32"),
+    sym("ffi-read-u32"),
+    sym("ffi-write-i32"),
     sym("ffi-read-f64"),
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
+    sym("ffi-memeq"),
     sym("ffi-copy-at"),
     sym("ffi-scan-copy-json-str"),
     sym("ffi-parse-i64-to"),
     sym("ffi-parse-f64-to"),
+    sym("ffi-read-leb128-to"),
+    sym("ffi-read-zigzag-to"),
+    sym("ffi-read-zigzag-array"),
+    sym("ffi-write-leb128"),
+    sym("ffi-write-zigzag"),
+    sym("ffi-write-zigzag-from"),
+    sym("ffi-write-zigzag-array"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
@@ -1703,14 +1727,26 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("ffi-find-json-special"),
     sym("ffi-skip-json-ws"),
     sym("ffi-read-i64"),
+    sym("ffi-read-i64-fx"),
     sym("ffi-write-i64"),
+    sym("ffi-read-i32"),
+    sym("ffi-read-u32"),
+    sym("ffi-write-i32"),
     sym("ffi-read-f64"),
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
+    sym("ffi-memeq"),
     sym("ffi-copy-at"),
     sym("ffi-scan-copy-json-str"),
     sym("ffi-parse-i64-to"),
     sym("ffi-parse-f64-to"),
+    sym("ffi-read-leb128-to"),
+    sym("ffi-read-zigzag-to"),
+    sym("ffi-read-zigzag-array"),
+    sym("ffi-write-leb128"),
+    sym("ffi-write-zigzag"),
+    sym("ffi-write-zigzag-from"),
+    sym("ffi-write-zigzag-array"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),

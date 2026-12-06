@@ -2046,7 +2046,7 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 		tcallP := func() any { if ((fl & 3) == 0) { return nil }; return xaAirVTailcallOpP(alVecRef(mi, 0)) }()
 		cspP := (!((fl & 256) == 0))
 		spP := ((!alTruthy(tcallP)) && (!alTruthy(cspP)) && (!((fl & 1) == 0)))
-		callP := ((!alTruthy(tcallP)) && (!((fl & 2) == 0)))
+		callP := ((!alTruthy(tcallP)) && (!alTruthy(cspP)) && (!((fl & 2) == 0)))
 		clobs0 := alVecRef(mi, 3)
 		clobs := func() any { if (alTruthy(callP) || (alTruthy(spP) && (clobs0 == nil))) { return allCaller }; return clobs0 }()
 		defs := alVecRef(mi, 2)
