@@ -1013,8 +1013,10 @@
         ((and (not (equal o "")) (null (origin-host o))) "mvc: invalid canonical origin")
         ((and (not (null s)) (or (fx<= (mvcstreamcfg-max-per-principal s) 0) (fx<= (mvcstreamcfg-max-global s) 0)
                                (fx> (mvcstreamcfg-max-per-principal s) (mvcstreamcfg-max-global s)))) "mvc: invalid stream limits")
-        ((and (not (null j)) (or (equal (mvcjobscfg-queue j) "") (fx<= (mvcjobscfg-workers j) 0)
+        ((and (not (null j)) (or (equal (mvcjobscfg-queue j) "") (fx>= (bytes-find-byte (mvcjobscfg-queue j) 0 124) 0)
+                               (fx<= (mvcjobscfg-workers j) 0)
                                (fx> (mvcjobscfg-workers j) 64) (fx< (mvcjobscfg-lease-ms j) 60)
+                               (fx> (mvcjobscfg-lease-ms j) (mdl/MVC-JOB-MAX-LEASE-MS))
                                (fx< (mvcjobscfg-poll-ms j) 5))) "mvc: invalid job pool settings")
         (t nil))))
 
