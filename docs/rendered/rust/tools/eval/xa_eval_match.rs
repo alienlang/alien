@@ -1,10 +1,10 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 20 effectful]
+// [Alien pure view (rust) | 218 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2786,6 +2786,53 @@ pub fn xae_b_map_merge(args: Val, genv: Val) -> Val {
         xae_map_merge_entries(xae_nan_map_entries(b), acc1, plain)
     } else {
         acc1
+    }
+}
+
+/// Folds host-map entries `(fn acc k v)` over keys ks, threading updated global env.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_map_fold_keys(fn_: Val, m: Val, ks: Val, acc: Val, genv: Val) -> Val {
+    if ks.is_none() {
+        (acc, genv)
+    } else {
+        let k = head(ks);
+        let (nacc, ng) = xae_apply_nt(fn_, vec![acc, k, m.get(k)], genv);
+        xae_map_fold_keys(fn_, m, tail(ks), xae_single(nacc), ng)
+    }
+}
+
+/// Folds a list of NaN-key `(k . v)` entries `(fn acc k v)`, threading updated global env.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_map_fold_entries(fn_: Val, entries: Val, acc: Val, genv: Val) -> Val {
+    if entries.is_none() {
+        (acc, genv)
+    } else {
+        let e = head(entries);
+        let (nacc, ng) = xae_apply_nt(fn_, vec![acc, head(e), tail(e)], genv);
+        xae_map_fold_entries(fn_, tail(entries), xae_single(nacc), ng)
+    }
+}
+
+/// Builtin handler for unordered `(map-fold fn init m)` validating callable fn and map m, including NaN-key entries.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_b_map_fold(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "map-fold");
+    let fn_ = head(args);
+    let init = head(tail(args));
+    let m = nth(2, args);
+    if ((!al_truthy(&(functionp(fn_)))) || al_truthy(&(xae_futurep(fn_)))) {
+        xae_raise("Not callable")
+    } else {
+        let mv = xae_expect_map(m, "map-fold");
+        let mbase = (if al_truthy(&(xae_nan_map_p(mv))) { xae_nan_map_base(mv) } else { mv });
+        let (acc1, g1) = xae_map_fold_keys(fn_, mbase, map_keys(mbase), init, genv);
+        if al_truthy(&(xae_nan_map_p(mv))) {
+            xae_map_fold_entries(fn_, xae_nan_map_entries(mv), acc1, g1)
+        } else {
+            (acc1, g1)
+        }
     }
 }
 

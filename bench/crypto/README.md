@@ -70,25 +70,38 @@ AMD EPYC Genoa x86-64 (AES-NI, PCLMULQDQ, SHA-NI, AVX2, AVX-512), Linux, one pin
 | mldsa65_sign | 100 | ops/s | 83 (+-0.9%) | 1,000 (+-0.7%) | 1,355 (+-0.3%) | **0.08x** | **0.06x** |
 | mldsa65_verify | 300 | ops/s | 762 (+-1.2%) | 5,336 (+-1.3%) | 10,974 (+-0.6%) | **0.14x** | **0.07x** |
 
+### PQC and SHA-3 acceleration: before vs after
+
+Measured with `./bench/crypto/run.aln <dir> 0 3` (one pinned core, `taskset -c 0`, 3 interleaved rounds) on the same host, before and after moving Keccak-f[1600] and the sponge into the constant-time runtime builtins `bytes-keccak-f1600` / `bytes-keccak-absorb` / `bytes-keccak-sponge`, the ML-KEM and ML-DSA NTTs into the runtime builtin `i64-vec-ntt`, and replacing the quadratic oblivious ML-DSA `ExpandS` and `SampleInBall` loops with an `O(n log n)` order-preserving compaction network (plus a variable-time `SampleInBall` for the public challenge in verification). Every output stayed bit-identical: the runner's SHA-256 digests still match OpenSSL on 14/14 workloads and Go on 13/14. The other workloads did not change.
+
+| Workload | Unit | Before | After | Speedup | After / OpenSSL | After / Go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| sha3_256_16k | MB/s | 62 | 288 | 4.6x | 0.66x | 0.94x |
+| mlkem768_keygen | ops/s | 7,509 | 18,055 | 2.4x | 0.85x | 1.19x |
+| mlkem768_encaps | ops/s | 6,991 | 16,247 | 2.3x | 0.47x | 1.10x |
+| mlkem768_decaps | ops/s | 5,519 | 12,160 | 2.2x | 0.55x | 0.81x |
+| mldsa65_sign | ops/s | 90 | 459 | 5.1x | 0.46x | 0.34x |
+| mldsa65_verify | ops/s | 783 | 3,898 | 5.0x | 0.73x | 0.35x |
+
 ### Gaps (targets for follow-up optimization)
 
-Ordered by how far Alien trails the fastest baseline:
+Ordered by how far Alien trails the fastest baseline (PQC and SHA-3 rows from the after run above, the others from the table above):
 
 | Workload | Fastest baseline | Gap | Notes |
 | --- | --- | ---: | --- |
 | `p256_sign` | OpenSSL | 27.4x | constant-time 4-bit window ladder (256 complete-formula doublings) whose 16-entry table is rebuilt on every call; no precomputed fixed-base comb |
-| `mldsa65_sign` | Go | 16.3x | `mldsa-sign` re-expands the key (matrix `A`, `s1`, `s2`, `t0`) from `xi` on every call; baselines sign from an expanded key |
-| `mldsa65_verify` | Go | 14.4x | matrix expansion + NTT in pure Alien |
 | `aes128gcm_16k` | OpenSSL | 12.9x | HW builtin runs far below AES-NI/VAES peak; includes one 16 KiB copy per chain step |
-| `sha3_256_16k` | OpenSSL | 8.6x | pure-Alien Keccak-f[1600] on 32-bit lane halves |
 | `p256_verify` | OpenSSL | 5.8x | BigInt `mod-inv` and scalar products + Shamir ladder |
-| `mlkem768_encaps` | OpenSSL | 5.6x | Keccak + NTT throughput |
 | `ed25519_sign` | Go | 5.3x | `ed25519-sign` recomputes the public key from the seed on every call (an extra base-point multiply) |
 | `chacha20poly1305_16k` | OpenSSL | 4.9x | AVX2 4-block keystream; OpenSSL selects wider SIMD paths on this CPU |
-| `mlkem768_decaps` | OpenSSL | 4.6x | re-encrypt + FO comparison, Keccak + NTT bound |
 | `ed25519_verify` | Go | 4.1x | variable-time `[k]A` and base multiply |
-| `mlkem768_keygen` | OpenSSL | 3.3x | matrix expansion (SHAKE128) bound |
+| `mldsa65_sign` | Go | 3.0x | re-expands the key (matrix `A`, `s1`, `s2`, `t0`) from `xi` on every call; fixed-work oblivious `ExpandS` / `SampleInBall` compaction and scalar `i64-vec-ntt` |
+| `mldsa65_verify` | Go | 2.8x | SHAKE128 matrix expansion plus scalar NTT and pointwise products |
+| `mlkem768_encaps` | OpenSSL | 2.1x | scalar runtime Keccak and NTT versus OpenSSL assembly Keccak |
 | `x25519` | OpenSSL | 2.1x | 5x51-bit ladder; baselines use tuned 64-bit or assembly field multiplies |
+| `mlkem768_decaps` | OpenSSL | 1.8x | re-encrypt + FO comparison, Keccak + NTT bound |
+| `sha3_256_16k` | OpenSSL | 1.5x | portable scalar `bytes-keccak-*` runtime code versus OpenSSL's hand-scheduled assembly |
+| `mlkem768_keygen` | OpenSSL | 1.2x | SHAKE128 matrix expansion bound (already 1.19x faster than Go) |
 | `sha256_64k` | parity | 1.0x | SHA-NI builtin matches OpenSSL and Go |
 
 Numbers move with compiler and library changes. Re-run `./bench/crypto/run.aln` after any crypto performance change and update this table from its output.

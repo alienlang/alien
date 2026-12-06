@@ -28,7 +28,8 @@
            (fxor m0 (xa-be-a64-peep-lin-ref lin-m tbid)))
           ((xa-be-a64-peep-noreturn-trap-p l) (fxor m0 trap-live))
           ((and (not (null call-use-m)) (has call-use-m l))
-           (fxor m0 (fxor 536346624 (get call-use-m l))))
+           (let ((v (get call-use-m l)))
+             (fxor m0 (fxor 536346624 (if (pairp v) (car v) v)))))
           (t 536870911))))))
 
 ;; Perform one backward sweep over `rev-blks` updating `lin-m`, returning `(changed-p . lin-m)`.
@@ -71,7 +72,8 @@
                ((or (null sl) (not (null tbid0))) exit-live)
                ((xa-be-a64-peep-noreturn-trap-p sl) (fxor exit-live trap-live))
                ((and (not (null call-use-m)) (has call-use-m sl))
-                (fxor exit-live (fxor 536346624 (get call-use-m sl))))
+                (let ((v (get call-use-m sl)))
+                  (fxor exit-live (fxor 536346624 (if (pairp v) (car v) v)))))
                (t 536870911))))
       (xa-be-a64-peep-live-prep (cdr rev-blks) lbl-m trap-live call-use-m
         (cons (list bid bu nkill ft-bid tgt-bid const-out) acc)))))
@@ -1692,7 +1694,7 @@
         ((and (eq op 'b) (equal (nth 1 ins) hdr) (xa-be-a64-peep-leading-lbl-p rest exit-lbl))
          (cons rev-body rest))
         ;; Do not lay out a loop across alignment, inline data, or another function entry.
-        ((or (eq op 'align8) (eq op 'align16) (eq op 'zeros) (eq op 'u64-lbl) (eq op 'addr)
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align32) (eq op 'zeros) (eq op 'u64-lbl) (eq op 'addr)
              (eq op 'u32) (eq op 'u64) (and (eq op 'lbl) (not (xa-be-a64-peep-local-lbl-p (nth 1 ins)))))
          nil)
         (t (xa-be-a64-peep-loop-latch rest hdr exit-lbl (fx- fuel 1) (cons ins rev-body)))))))
@@ -1973,8 +1975,8 @@
       (cond
         ((eq op 'lbl)
          (xa-be-a64-fn-layout-loop-ext (cdr forms) pos vbase (cons (cadr form) pending) ltbl fn-gtbl sdefs fn-str-lbls))
-        ((or (eq op 'align8) (eq op 'align16))
-         (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align32))
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
            (xa-be-a64-fn-layout-loop-ext (cdr forms) (fx+ pos pad) vbase pending ltbl fn-gtbl sdefs fn-str-lbls)))
         ((eq op 'zeros)
          (let* ((cnt (cadr form))
@@ -2010,8 +2012,8 @@
       (cond
         ((eq op 'lbl)
          (xa-be-a64-fn-layout-loop (cdr forms) pos vbase (cons (nth 1 form) pending) ltbl fn-gtbl sdefs))
-        ((or (eq op 'align8) (eq op 'align16))
-         (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align32))
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
            (xa-be-a64-fn-layout-loop (cdr forms) (fx+ pos pad) vbase pending ltbl fn-gtbl sdefs)))
         ((eq op 'zeros)
          (let* ((cnt (nth 1 form))
@@ -2116,8 +2118,8 @@
            (op (car form)))
       (case op
         (lbl (xa-be-a64-fn-encode-loop-env (cdr forms) pos fenv acc rels widx))
-        ((align8 align16)
-         (let* ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8)))
+        ((align8 align16 align32)
+         (let* ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8))))
                 (nw (fxshr pad 2)))
            (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos pad) fenv
              (xa-be-a64-push-nop-words nw acc) rels (fx+ widx nw))))
@@ -2290,11 +2292,11 @@
              (enc (xa-be-a64-fn-encode-loop wforms pos vbase ltbl gtbl1 acc rels widx)))
         (list end-pos gtbl1 (nth 0 enc) (nth 1 enc) (nth 2 enc) sdefs1)))))
 
-;; Pad a streaming code chunk to 16-byte alignment with NOPs and pack its words into an `i64-vec`.
+;; Pad a streaming code chunk to 32-byte alignment with NOPs and pack its words into an `i64-vec`.
 (def xa-be-a64-stream-finish-chunk (sst)
   (let* ((cpos0 (nth 0 sst))
          (acc0 (nth 2 sst))
-         (cpad (xa-be-a64-align-pad cpos0 16))
+         (cpad (xa-be-a64-align-pad cpos0 32))
          (nw (/ cpad 4))
          (cpos (+ cpos0 cpad))
          (acc1 (xa-be-a64-push-nop-words nw acc0))
@@ -2423,7 +2425,7 @@
 ;; jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
 (def xa-be-a64-par-merge-packed-parts (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
   (let* ((vbase 4194304)
-         (code-off (if jit-note-p (xa-elf-air-jit-code-off) 176))
+         (code-off (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)))
          (sh (xa-be-a64-shift-chunks-loop code-chunks code-off vbase (map) nil))
          (code-end (nth 0 sh))
          (tbl1 (nth 1 sh))
@@ -2445,11 +2447,12 @@
          (r0 (xa-be-a64-push-ehdr entry (if jit-note-p 3 2) nil))
          (r1 (xa-be-a64-push-phdr 5 0 vbase code-end code-end 65536 r0))
          (r2 (xa-be-a64-push-phdr 6 data-off data-vaddr data-sz dmemsz 65536 r1))
-         (r2b (if jit-note-p (xa-push-air-jit-note-raw vbase (cat "A64_AIR_" "JIT_V01") r2) r2))
+         (r2b (xa-push-zeros-raw (xa-elf-hdr-pad code-off (if jit-note-p 272 176))
+                (if jit-note-p (xa-push-air-jit-note-raw vbase (cat "A64_AIR_" "JIT_V01") r2) r2)))
          (r3 (xa-be-a64-push-resolved-chunks placed tbl3 r2b))
          (gap (- data-off code-end))
          (r4 (xa-push-zeros-raw gap r3))
-         (r5 (xa-be-a64-encode-loop data-forms 0 data-vaddr tbl3 r4))
+         (r5 (xa-be-a64-encode-loop-ex data-forms 0 data-vaddr tbl3 nil r4))
          (tot-bytes (+ data-off data-sz)))
     (vec (cons tot-bytes (reverse r5)) tbl3 code-end data-off data-sz dmemsz jit-note-p data-vaddr)))
 

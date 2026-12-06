@@ -656,6 +656,7 @@
            (t nil)))
         (97 (if (equal hn "apply") 3 nil))
         (102 (if (equal hn "funcall") 3 nil))
+        (109 (if (equal hn "map-fold") 3 nil))
         (112
          (cond
            ((equal hn "pmap") 2)

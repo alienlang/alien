@@ -4,7 +4,7 @@ fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.i
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -800,7 +800,8 @@ pub fn xa_be_a64_rcs_blk_live_out(succ_lbls: Val, exit_live: Val, ft_p: Val, nex
         } else if al_truthy(&(xa_be_a64_peep_noreturn_trap_p(l))) {
             (m0 | 469762049)
         } else if ((!call_use_m.is_none()) && call_use_m.contains_key(l)) {
-            (m0 | ((536346624 | call_use_m.get(l)) & (536870911 ^ cs_mask)))
+            let v = call_use_m.get(l);
+            (m0 | ((536346624 | (if pairp(v) { head(v) } else { v })) & (536870911 ^ cs_mask)))
         } else {
             (m0 | (536870911 & (536870911 ^ cs_mask)))
         }

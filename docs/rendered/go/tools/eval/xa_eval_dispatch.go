@@ -787,6 +787,8 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return xaeBPmapVec(argVals, genv)
 	case alSym("pfold"):
 		return xaeBPfold(argVals, genv)
+	case alSym("map-fold"):
+		return xaeBMapFold(argVals, genv)
 	case alSym("force"):
 		return xaeBForce(argVals, genv)
 	case alSym("strbuf-new"), alSym("strbuf-len"), alSym("strbuf-push-byte!"), alSym("strbuf-push-str!"), alSym("strbuf-push-slice!"), alSym("strbuf-push-i64!"), alSym("strbuf-push-backref!"), alSym("strbuf-to-str"), alSym("strbuf-clear!"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"):
@@ -994,6 +996,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("slice-eq"),
 			alSym("map-from-pairs"),
 			alSym("map-merge"),
+			alSym("map-fold"),
 			alSym("f64-vec-from-list"),
 			alSym("f64-vec-len"),
 			alSym("f64-vec-ref"),

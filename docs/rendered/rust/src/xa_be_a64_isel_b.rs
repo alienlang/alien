@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -3556,18 +3556,43 @@ fn xa_be_a64_lower_inst_op_g6(st: Val, opstr: Val, args: Val, dsts: Val, data_ma
             } else if (opstr == "l.cvt.f64.f32") {
                 xa_be_a64_emit_fcvt(sym("fcvt-ds"), "f32", d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.ctz") {
+                let a0 = head(args);
                 let r_d = (if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) { xa_be_a64_op_gpr_id(d0_xloc) } else { 16 });
-                let __th_1 = st;
-                let __th_2 = xa_be_a64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1);
-                let __th_3 = xa_be_a64_emit(vec![sym("rbit"), r_d, r_d], __th_2);
-                let __th_4 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_3);
-                xa_be_a64_store_gpr(d0_xloc, r_d, __th_4)
+                let ag = if al_eq(xa_air_v_op_tag(a0), sym("var")) {
+                    xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(a0), loc_map, vmap, fr))
+                } else {
+                    -1
+                };
+                if (ag >= 0) {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_emit(vec![sym("rbit"), r_d, ag], __th_1);
+                    let __th_3 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_2);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+                } else {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_load_op_gpr(a0, r_d, loc_map, vmap, fr, None, data_map, __th_1);
+                    let __th_3 = xa_be_a64_emit(vec![sym("rbit"), r_d, r_d], __th_2);
+                    let __th_4 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_3);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_4)
+                }
             } else if (opstr == "l.clz") {
+                let a0 = head(args);
                 let r_d = (if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) { xa_be_a64_op_gpr_id(d0_xloc) } else { 16 });
-                let __th_1 = st;
-                let __th_2 = xa_be_a64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1);
-                let __th_3 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_2);
-                xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+                let ag = if al_eq(xa_air_v_op_tag(a0), sym("var")) {
+                    xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(a0), loc_map, vmap, fr))
+                } else {
+                    -1
+                };
+                if (ag >= 0) {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_emit(vec![sym("clz"), r_d, ag], __th_1);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_2)
+                } else {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_load_op_gpr(a0, r_d, loc_map, vmap, fr, None, data_map, __th_1);
+                    let __th_3 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_2);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+                }
             } else if (opstr == "l.cycles") {
                 let r_d = (if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) { xa_be_a64_op_gpr_id(d0_xloc) } else { 16 });
                 let __th_1 = st;

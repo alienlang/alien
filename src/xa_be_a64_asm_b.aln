@@ -1377,7 +1377,8 @@
   (cond
     ((xa-be-a64-peep-noreturn-trap-p lbl) trap-live)
     ((and (not (null call-use-m)) (has call-use-m lbl))
-     (fxor (fxand bl-use 536346624) (get call-use-m lbl)))
+     (let ((v (get call-use-m lbl)))
+       (fxor (fxand bl-use 536346624) (if (pairp v) (car v) v))))
     ((equal lbl "rt_tail_guard_chk") (fxor trap-live 2048))
     (t bl-use)))
 
@@ -1385,7 +1386,7 @@
 (def xa-be-a64-peep-live-ud (ins bl-use trap-live call-use-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex nop brk
+      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex nop align8 align16 align32 brk
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
@@ -1459,7 +1460,11 @@
          (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))))
       ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr)
        (xa-be-a64-peep-gbit (nth 3 ins)))
-      (bl (fxor (xa-be-a64-peep-bl-use (cadr ins) bl-use trap-live call-use-m) 140736951484416))
+      (bl
+       (let* ((lbl (cadr ins))
+              (v (if (and (not (null call-use-m)) (has call-use-m lbl)) (get call-use-m lbl) nil))
+              (dmask (if (pairp v) (fxshl (cdr v) 29) 140736951484416)))
+         (fxor (xa-be-a64-peep-bl-use lbl bl-use trap-live call-use-m) dmask)))
       (blr (fxor (fxor bl-use (xa-be-a64-peep-gbit (cadr ins))) 140736951484416))
       (svc 536871231)
       (else 536870911))))

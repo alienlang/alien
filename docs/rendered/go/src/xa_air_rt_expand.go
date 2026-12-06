@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1909,14 +1909,14 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 				brk,
 			)
 		} else if (alEq(op, alSym("if")) && ((n == 3) || (n == 4))) {
-			c := xaAirRtSExpr(xaAirRtSFoldAnd(nth(1, x), env, fs), alSym("bool"), env, fs)
+			c := xaAirRtSExpr(xaAirRtSFoldCond(nth(1, x), env, fs), alSym("bool"), env, fs)
 			rt := xaAirRtSArm(nth(2, x), env, xaAirRtSCondFacts(nth(1, x), true, env, fs), brk)
 			fe := xaAirRtSCondFacts(nth(1, x), nil, env, fs)
 			re := func() any { if (n == 4) { return xaAirRtSArm(nth(3, x), env, fe, nth(3, rt)) }; return []any{nil, fe, nil, nth(3, rt)} }()
 			ext := nth(2, rt)
 			exe := nth(2, re)
 			return []any{
-				func() any { if (n == 4) { return []any{alSym("if"), c, nth(0, rt), nth(0, re)} }; return []any{alSym("if"), c, nth(0, rt)} }(),
+				xaAirRtSEmitIfFused(c, nth(0, rt), nth(0, re), (n == 4)),
 				func() any {
 					if (alTruthy(ext) && alTruthy(exe)) {
 						return fs
@@ -2391,12 +2391,7 @@ func xaAirRtSWhile(x any, env any, fs any, brk any) any {
 		)
 		if (xaAirRtSGuardCount([]any{alHead(r2)}, 0) < g1) {
 			return []any{
-				[]any{
-					alSym("if"),
-					xaAirRtSLensTest(lens),
-					xaAirRtSHoistWhile(alHead(r1), assigned, depth),
-					xaAirRtSHoistWhile(alHead(r2), assigned, depth),
-				},
+				xaAirRtSEmitVersioned(lens, alHead(r1), alHead(r2), fs, depth, assigned),
 				xaAirRtSJoin(nth(1, r2), nth(1, r1)),
 				nil,
 				brk,
@@ -2827,5 +2822,215 @@ func xaAirRtSExpandMod(forms any) any {
 	names := nth(4, sc)
 	syncs := xaAirRtSCheckDag(names, edges, map[any]any{})
 	return xaAirRtSExpandDefs(defs, stbl, ftbl, syncs, nil)
+}
+
+// Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
+// to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
+func xaAirRtSFoldCond(c any, env any, fs any) any {
+	if (pairp(c) && alEq(alHead(c), alSym("and")) && pairp(alTail(c))) {
+		return xaAirRtSFoldAnd(c, env, fs)
+	} else if (pairp(c) && alEq(alHead(c), alSym("or")) && pairp(alTail(c))) {
+		return xaAirRtSFoldOrLoop(alTail(c), env, fs, nil)
+	} else if (alTruthy(xaAirRtSFormP(c, 3)) &&
+		(alEq(alHead(c), alSym(">=")) || alEq(alHead(c), alSym("<"))) &&
+		alTruthy(xaAirRtSFormP(nth(2, c), 3)) &&
+		alEq(alHead(nth(2, c)), alSym("+")) &&
+		symbolp(nth(1, nth(2, c))) &&
+		alEqual(nth(2, nth(2, c)), 1) &&
+		alTruthy(xaAirRtSProve(fs, alStr(nth(1, nth(2, c))), xaAirRtSZero(), 4294967295))) {
+		return []any{
+			func() any { if alEq(alHead(c), alSym(">=")) { return alSym(">") }; return alSym("<=") }(),
+			nth(1, c),
+			nth(1, nth(2, c)),
+		}
+	} else {
+		return c
+	}
+}
+
+// Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
+func xaAirRtSFoldOrLoop(cs any, env any, fs any, acc any) any {
+	if (cs == nil) {
+		if (alTail(acc) == nil) {
+			return alHead(acc)
+		} else {
+			return alCons(alSym("or"), reverse(acc))
+		}
+	} else if ((alTail(cs) == nil) && (acc == nil)) {
+		return alHead(cs)
+	} else if alTruthy(xaAirRtSProvenP([]any{alSym("not"), alHead(cs)}, env, fs)) {
+		return xaAirRtSFoldOrLoop(alTail(cs), env, fs, acc)
+	} else {
+		return xaAirRtSFoldOrLoop(
+			alTail(cs),
+			env,
+			xaAirRtSCondFacts(alHead(cs), nil, env, fs),
+			alCons(alHead(cs), acc),
+		)
+	}
+}
+
+// Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
+// `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
+// Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
+func xaAirRtSEmitIfFused(c any, thenS any, elseS any, hasElse any) any {
+	if (pairp(c) && alEq(alHead(c), alSym("or")) && pairp(alTail(c)) && pairp(alTail(alTail(c)))) {
+		c1 := nth(1, c)
+		c2 := nth(2, c)
+		rest := alTail(alTail(alTail(c)))
+		if (alTruthy(xaAirRtSFormP(c1, 3)) &&
+			alEq(alHead(c1), alSym("<")) &&
+			symbolp(nth(1, c1)) &&
+			alEqual(nth(2, c1), 0) &&
+			alTruthy(xaAirRtSFormP(c2, 3)) &&
+			alEq(alHead(c2), alSym("<")) &&
+			symbolp(nth(1, c2)) &&
+			alTruthy(func() any {
+				k := nth(2, c2)
+				return (numberp(k) && (!f64p(k)) && (k >= 1) && (k <= 4096))
+			}())) {
+			a := nth(1, c1)
+			b := nth(1, c2)
+			k := nth(2, c2)
+			if (pairp(rest) &&
+				(alTail(rest) == nil) &&
+				alTruthy(xaAirRtSFormP(alHead(rest), 3)) &&
+				alEq(alHead(alHead(rest)), alSym(">")) &&
+				alEqual(nth(2, alHead(rest)), []any{alSym("-"), b, k})) {
+				lim := alSym("xa-s-lim-0")
+				nc := []any{
+					alSym("or"),
+					[]any{alSym("<"), []any{alSym("or"), []any{alSym("or"), a, b}, lim}, 0},
+					[]any{alSym(">"), nth(1, alHead(rest)), lim},
+				}
+				return []any{
+					alSym("let"),
+					[]any{[]any{lim, alSym("i64"), []any{alSym("-"), b, k}}},
+					func() any { if alTruthy(hasElse) { return []any{alSym("if"), nc, thenS, elseS} }; return []any{alSym("if"), nc, thenS} }(),
+				}
+			} else {
+				sTest := []any{alSym("<"), []any{alSym("or"), []any{alSym("or"), a, b}, []any{alSym("-"), b, k}}, 0}
+				nc := func() any { if (rest == nil) { return sTest }; return alCons(alSym("or"), alCons(sTest, rest)) }()
+				if alTruthy(hasElse) {
+					return []any{alSym("if"), nc, thenS, elseS}
+				} else {
+					return []any{alSym("if"), nc, thenS}
+				}
+			}
+		} else if alTruthy(hasElse) {
+			return []any{alSym("if"), c, thenS, elseS}
+		} else {
+			return []any{alSym("if"), c, thenS}
+		}
+	} else if alTruthy(hasElse) {
+		return []any{alSym("if"), c, thenS, elseS}
+	} else {
+		return []any{alSym("if"), c, thenS}
+	}
+}
+
+// True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
+func xaAirRtSHasContinueP(wl any) any {
+	if (!pairp(wl)) {
+		return nil
+	} else {
+		f := alHead(wl)
+		if (pairp(f) && alEq(alHead(f), alSym("continue"))) {
+			return true
+		} else if (pairp(f) && alEq(alHead(f), alSym("while"))) {
+			return xaAirRtSHasContinueP(alTail(wl))
+		} else if pairp(f) {
+			return xaAirRtSHasContinueP(alCons(alHead(f), alCons(alTail(f), alTail(wl))))
+		} else {
+			return xaAirRtSHasContinueP(alTail(wl))
+		}
+	}
+}
+
+// True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
+func xaAirRtSSymEqP(a any, b any, fs any) any {
+	return alOr(
+		alEq(a, b),
+		func() any {
+			return alAnd(
+				symbolp(a),
+				func() any {
+					return alAnd(
+						symbolp(b),
+						func() any {
+							return func() any {
+								an := alStr(a)
+								bn := alStr(b)
+								return alAnd(xaAirRtSProve(fs, an, bn, 0), func() any { return xaAirRtSProve(fs, bn, an, 0) })
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
+// `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
+// whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
+func xaAirRtSTryInvertVersioned(lens any, slowHoisted any, fastStmt any, fs any, depth any, assigned any) any {
+	if ((lens == nil) ||
+		(!(alTail(lens) == nil)) ||
+		(!pairp(fastStmt)) ||
+		(!(alEq(alHead(fastStmt), alSym("while"))))) {
+		return nil
+	} else {
+		lenSym := alHead(lens)
+		condE := nth(1, fastStmt)
+		body := alTail(alTail(fastStmt))
+		if (alTruthy(xaAirRtSFormP(condE, 3)) &&
+			alEq(alHead(condE), alSym("<=")) &&
+			symbolp(nth(1, condE)) &&
+			alTruthy(xaAirRtSFormP(nth(2, condE), 3)) &&
+			alEq(alHead(nth(2, condE)), alSym("-")) &&
+			symbolp(nth(1, nth(2, condE))) &&
+			alTruthy(xaAirRtSSymEqP(nth(1, nth(2, condE)), lenSym, fs)) &&
+			(!(alTruthy(xaAirRtInListP(alStr(nth(1, nth(2, condE))), assigned)))) &&
+			(!(alTruthy(xaAirRtInListP(alStr(lenSym), assigned)))) &&
+			alTruthy(func() any {
+				k := nth(2, nth(2, condE))
+				return (numberp(k) && (!f64p(k)) && (k >= 1) && (k <= 4096))
+			}()) &&
+			alTruthy(func() any {
+				vn := alStr(nth(1, condE))
+				return alAnd(
+					xaAirRtSProve(fs, xaAirRtSZero(), vn, 0),
+					func() any {
+						return xaAirRtSProve(fs, vn, xaAirRtSZero(), 0)
+					},
+				)
+			}()) &&
+			(!alTruthy(xaAirRtSHasContinueP(body)))) {
+			vSym := nth(1, condE)
+			k := nth(2, nth(2, condE))
+			invSym := alSym(alCat("xa-s-inv-", alStr(depth), "-0"))
+			botLoop := alCons(alSym("while"), alCons([]any{alSym("=="), 1, 1}, append(body, []any{[]any{alSym("if"), []any{alSym(">"), vSym, invSym}, []any{alSym("break")}}})))
+			return []any{
+				alSym("if"),
+				[]any{alSym("<"), lenSym, k},
+				[]any{alSym("if"), xaAirRtSLensTest(lens), slowHoisted},
+				[]any{alSym("let"), []any{[]any{invSym, alSym("i64"), []any{alSym("-"), lenSym, k}}}, botLoop},
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
+func xaAirRtSEmitVersioned(lens any, slow any, fast any, fs any, depth any, assigned any) any {
+	slowH := xaAirRtSHoistWhile(slow, assigned, depth)
+	inv := xaAirRtSTryInvertVersioned(lens, slowH, fast, fs, depth, assigned)
+	if (!(inv == nil)) {
+		return inv
+	} else {
+		return []any{alSym("if"), xaAirRtSLensTest(lens), slowH, xaAirRtSHoistWhile(fast, assigned, depth)}
+	}
 }
 

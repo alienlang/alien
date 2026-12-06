@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1080,10 +1080,23 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 		((argc == 3) && alEqual(bn, "f64-beam-sort")) ||
 		((argc == 10) && alEqual(bn, "f32-vec-rng-select")) ||
 		((argc == 10) && alEqual(bn, "f32-beam-step")) ||
-		((argc == 10) && alEqual(bn, "f32-beam-search"))) {
+		((argc == 10) && alEqual(bn, "f32-beam-search")) ||
+		((argc == 4) && alEqual(bn, "i64-vec-ntt"))) {
 		return 0
 	} else {
 		return -1
+	}
+}
+
+// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
+// `i64-vec-ntt`, else f64-vec.
+func xaAirLRoUpdBase(bn any) any {
+	if alEqual(bn, "f32-vec-rng-select") {
+		return "i32-vec"
+	} else if alEqual(bn, "i64-vec-ntt") {
+		return "i64-vec"
+	} else {
+		return "f64-vec"
 	}
 }
 
@@ -1254,7 +1267,7 @@ func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 			return "rt_fbip_f64_vec_axpy"
 		}
 	} else if (xaAirLRoUpdIdx(bn, xaListLen(args)) >= 0) {
-		if alEqual(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), func() any { if alEqual(bn, "f32-vec-rng-select") { return "i32-vec" }; return "f64-vec" }()) {
+		if alEqual(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), xaAirLRoUpdBase(bn)) {
 			return alCat("rt_fbip_", alSub(nth(1, xaBuiltinInfo(bn)), 5, alLen(nth(1, xaBuiltinInfo(bn)))))
 		} else {
 			return nil

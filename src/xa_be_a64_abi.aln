@@ -84,6 +84,7 @@
 ;; Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
 (def xa-be-a64-rt-fixed-arity-1 (rt-name)
   (cond ((xa-word-rt-arity2-p rt-name) 2) ((xa-word-rt-arity1-p rt-name) 1) ((xa-word-rt-arity4-p rt-name) 4)
+        ((xa-word-rt-arity3-p rt-name) 3)
         (t (case (len rt-name)
     (6
      (cond
@@ -169,7 +170,7 @@
        ((or (equal rt-name "rt_b_make_pid") (equal rt-name "rt_b_pmap_vec") (equal rt-name "rt_b_slice_eq")
             (equal rt-name "rt_b_sys_exec") (equal rt-name "rt_equal_bool"))
         2)
-       ((equal rt-name "rt_ryu_format") 3)
+       ((or (equal rt-name "rt_b_map_fold") (equal rt-name "rt_ryu_format")) 3)
        (t -1)))
     (14
      (cond

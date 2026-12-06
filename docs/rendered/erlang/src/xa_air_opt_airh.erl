@@ -426,7 +426,8 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                             (Rtn =:= "rt_b_i64_vec_set") orelse
                             (Rtn =:= "rt_b_bytes_to_i64_vec") orelse
                             (Rtn =:= "rt_fbip_i64_vec_set") orelse
-                            (Rtn =:= "rt_b_i32_vec_hist")) of
+                            (Rtn =:= "rt_b_i32_vec_hist") orelse
+                            al_truthy(xa_word_ntt_rt_p(Rtn))) of
                             true -> ["kind", "i64-vec"];
                             false -> case ((Rtn =:= "rt_b_i32_vec_make") orelse
                                 (Rtn =:= "rt_b_i32_vec_from_list") orelse

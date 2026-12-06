@@ -635,7 +635,7 @@ xa_be_x64_rt_fixed_arity_b_hi(RtName, C5) ->
             (RtName =:= "rt_b_member") orelse
             (RtName =:= "rt_b_make_pid")) of
             true -> 2;
-            false -> case (RtName =:= "rt_b_map_put") of
+            false -> case ((RtName =:= "rt_b_map_put") orelse (RtName =:= "rt_b_map_fold")) of
                 true -> 3;
                 false -> case ((RtName =:= "rt_b_mapp") orelse
                     (RtName =:= "rt_b_map_len") orelse
@@ -827,9 +827,12 @@ xa_be_x64_rt_fixed_arity_1(RtName) ->
                 true -> 1;
                 false -> case al_truthy(xa_word_rt_arity4_p(RtName)) of
                     true -> 4;
-                    false -> case ((al_at(RtName, 3) =:= 98) andalso (al_at(RtName, 4) =:= 95)) of
-                        true -> xa_be_x64_rt_fixed_arity_b(RtName);
-                        false -> xa_be_x64_rt_fixed_arity_2(RtName)
+                    false -> case al_truthy(xa_word_rt_arity3_p(RtName)) of
+                        true -> 3;
+                        false -> case ((al_at(RtName, 3) =:= 98) andalso (al_at(RtName, 4) =:= 95)) of
+                            true -> xa_be_x64_rt_fixed_arity_b(RtName);
+                            false -> xa_be_x64_rt_fixed_arity_2(RtName)
+                        end
                     end
                 end
             end
