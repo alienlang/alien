@@ -135,7 +135,7 @@
     (if (fx>= si ns)
       (res/Ok acc)
       (let ((st (pvec-ref sts si)))
-        (if (es/dw-stripe-pruned-p st pred)
+        (if (es/dw-stripe-pruned-p sc st pred)
           (score-all-stripes sc sts id-col emb-col q pred (fx+ si 1) ns acc)
           (match (score-stripe-chunks sc (c/dwstripe-chunks st) id-col emb-col q pred
                                       0 (pvec-len (c/dwstripe-chunks st)) acc)
