@@ -2665,7 +2665,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/peg/peg_alien.aln",
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
-        "bench/scicomp/bench_scicomp.aln"
+        "bench/scicomp/bench_scicomp.aln",
+        "bench/raytrace/run.aln",
+        "bench/raytrace/raytrace_alien.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2862,7 +2864,10 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_scicomp_test.aln",
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
-        "tests/exp_scicomp_regress_test.aln"
+        "tests/exp_scicomp_regress_test.aln",
+        "tests/exp_raytrace_test.aln",
+        "tests/exp_raytrace_hostile_test.aln",
+        "tests/exp_raytrace_regress_test.aln"
     ];
     append(
         src_fs,
@@ -3022,7 +3027,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-ropecrdt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ropecrdt"]), env_s, wd, None),
         xrt_cmd_job("exp-http2-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["http2"]), env_s, wd, None),
         xrt_cmd_job("exp-peg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["peg"]), env_s, wd, None),
-        xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["scicomp"]), env_s, wd, None)
+        xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["scicomp"]), env_s, wd, None),
+        xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raytrace"]), env_s, wd, None)
     ]
 }
 

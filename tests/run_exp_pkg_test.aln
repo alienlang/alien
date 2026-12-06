@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace] ...
 ;;;   (default: all)
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
@@ -247,6 +247,14 @@
 ;;;         output digest across -O1, -O2, -O1/-O2 GC64K and AArch64 -O2, and the live SciPy differential oracle
 ;;;         (tests/exp_scicomp_oracle_test.aln: scipy.sparse, solve_ivp, scipy.interpolate and quad; [SKIP] without
 ;;;         Python + NumPy + SciPy, selected through ALIEN_PYTHON_BIN or PATH).
+;;;   raytrace exp.mesh (OBJ/STL/PLY), exp.bvh (binned SAH BVH) and exp.raytrace (multi-core path tracer):
+;;;         zero-caps strict compile checks of all 10 modules, tests/exp_raytrace_test.aln (--strict-types --caps
+;;;         none: round trips, exact volumes, 12,000-ray BVH == brute-force parity, golden Cornell box PNG SHA-256
+;;;         with serial == pmap-vec bytes) in every mode and AArch64 -O2 under qemu-aarch64, and
+;;;         tests/exp_raytrace_hostile_test.aln (--caps io,fs-ro,try: crafted extreme inputs plus mutated OBJ/STL/PLY,
+;;;         no raise, per-input time bound, bounded peak RSS) in every mode and AArch64 with 60,000 mutants at -O2
+;;;         and -O2 GC64K, and the adversarial-review regressions (tests/exp_raytrace_regress_test.aln) in every mode
+;;;         and AArch64 plus its large-allocation PLY check at -O2.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2856,6 +2864,41 @@
     (run-gif-oracle-mode repo-dir alien 'o2gc "main-fast")
     (run-gif-oracle-a64 repo-dir alien tmp-dir)))
 
+;; The 60,000-mutant OBJ/STL/PLY campaign of tests/exp_raytrace_hostile_test.aln in one mode (-O2 or -O2 GC64K).
+(def- run-raytrace-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_raytrace_hostile 60,000 OBJ/STL/PLY mutants: 0 raises " (mode-label mode))
+    (append (cons alien (mode-flags mode))
+            (list "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib"
+                  "--file" "tests/exp_raytrace_hostile_test.aln" "--run" "fuzz60k"))
+    nil "FUZZ60K_PASSED" tally))
+
+;; The large-allocation check of tests/exp_raytrace_regress_test.aln (a 4,194,305-vertex binary PLY) at -O2.
+(def- run-raytrace-regress-heavy ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir "exp_raytrace_regress heavy (4,194,305-vertex PLY) -O2"
+    (list alien "-O2" "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib"
+          "--file" "tests/exp_raytrace_regress_test.aln" "--run" "heavy")
+    nil "HEAVY_REGRESSIONS_PASSED" tally))
+
+;; Section raytrace: zero-caps strict compiles of the 10 exp.mesh/exp.bvh/exp.raytrace modules, the correctness
+;; suite (every mode + AArch64), the hostile suite (every mode + AArch64), the 60,000-mutant fuzz gates and the
+;; adversarial-review regressions (every mode + AArch64, large-allocation check at -O2).
+(def run-raytrace ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "mesh_core" "mesh_obj" "mesh_stl" "mesh_ply" "mesh_gen" "mesh" "bvh_build" "bvh" "raytrace_scene" "raytrace"))
+    (run-modes repo-dir alien "exp_raytrace --strict-types --caps none" "tests/exp_raytrace_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_raytrace" "tests/exp_raytrace_test.aln")
+    (run-modes repo-dir alien "exp_raytrace_hostile crafted + mutants --strict-types --caps io,fs-ro,try"
+      "tests/exp_raytrace_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_raytrace_hostile" "tests/exp_raytrace_hostile_test.aln" "io,fs-ro,try")
+    (run-raytrace-fuzz60k repo-dir alien 'o2)
+    (run-raytrace-fuzz60k repo-dir alien 'o2gc)
+    (run-modes repo-dir alien "exp_raytrace_regress review regressions --strict-types --caps io,fs-ro,try"
+      "tests/exp_raytrace_regress_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_raytrace_regress" "tests/exp_raytrace_regress_test.aln" "io,fs-ro,try")
+    (run-raytrace-regress-heavy repo-dir alien)))
+
 ;; Builds and runs one pure --strict-types --caps none test file on aarch64-linux -O2 with a custom pass marker.
 (def- run-pure-a64-marker ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
                            (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3216,8 +3259,9 @@
          (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73))
          (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74))
          (t76 (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
-         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76)))
-    (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77)))
+         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76))
+         (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77)))
+    (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3493,7 +3537,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp"))
+        "scicomp" "raytrace"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3565,7 +3609,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
