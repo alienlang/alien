@@ -3030,7 +3030,7 @@ pub fn xar_st_t12_sym_vecn_refine(td: Val) -> Val {
     )
 }
 
-/// Dispatch one numbered self-test case (1..49) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -3181,6 +3181,12 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         49 => {
             xar_st_t12_sym_vecn_refine(td)
         }
+        50 => {
+            xar_st_swift(td)
+        }
+        51 => {
+            xar_st_kotlin(td)
+        }
         _ => {
             None
         }
@@ -3311,7 +3317,7 @@ pub fn xar_st_collect(i: Val, n: Val, td: Val, rmap: Val, all_ok: Val, nskip: Va
     }
 }
 
-/// Orchestrate all 49 built-in `--self-test` cases (53 reported checks), report optional-tool skip counts and elapsed
+/// Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
 /// time, clean up the temp dir, and return exit code 0 or 1.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xar_run_self_test() -> Val {
@@ -3374,12 +3380,14 @@ pub fn xar_run_self_test() -> Val {
             26,
             27,
             5,
-            11
+            11,
+            50,
+            51
         ];
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 49, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 51, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
         print(concat("SUMMARY: ", (if al_truthy(&(all_ok)) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);

@@ -2345,9 +2345,9 @@ export function xarRenderDocblockLines(lines: unknown, lang: unknown): unknown {
     } else {
       return ("/**\n" + xarRenderDocJsdocBody(lines, null) + " */\n");
     }
-  } else if (al_truthy(xarStrEq2(lang, "rust", "cpp"))) {
+  } else if ((al_equal(lang, "rust") || al_equal(lang, "cpp") || al_equal(lang, "swift"))) {
     return xarRenderDocPrefixLoop(lines, "/// ", "///\n", null);
-  } else if (al_equal(lang, "go")) {
+  } else if (al_truthy(xarStrEq2(lang, "go", "kotlin"))) {
     return xarRenderDocPrefixLoop(lines, "// ", "//\n", null);
   } else if (al_equal(lang, "erl")) {
     return xarRenderDocPrefixLoop(lines, "%% ", "%%\n", null);

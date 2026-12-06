@@ -1900,9 +1900,9 @@ def xar_render_docblock_lines(lines, lang):
             return ("/** " + xar_sanitize_comment(head(lines), True) + " */\n")
         else:
             return ("/**\n" + xar_render_doc_jsdoc_body(lines, None) + " */\n")
-    elif al_truthy(xar_str_eq2(lang, "rust", "cpp")):
+    elif (al_equal(lang, "rust") or al_equal(lang, "cpp") or al_equal(lang, "swift")):
         return xar_render_doc_prefix_loop(lines, "/// ", "///\n", None)
-    elif al_equal(lang, "go"):
+    elif al_truthy(xar_str_eq2(lang, "go", "kotlin")):
         return xar_render_doc_prefix_loop(lines, "// ", "//\n", None)
     elif al_equal(lang, "erl"):
         return xar_render_doc_prefix_loop(lines, "%% ", "%%\n", None)
