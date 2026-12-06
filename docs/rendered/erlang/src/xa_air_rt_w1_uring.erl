@@ -95,11 +95,17 @@ xa_air_rt_w1u_fd_mmap_ro_routine() ->
                     [[src, i64, [call, "rt_w1s_stat_fd", fd, st]]],
                     ['if', ['!=', src, 0], [ret, ['fix-word', [shl, -22, 3]]]],
                     [
-                        'let',
-                        [[st_size, i64, [load, i64, st, 8]]],
+                        'let*',
+                        [[st_mode, i64, [load, i64, st, 0]], [st_size, i64, [load, i64, st, 8]]],
                         [
                             'if',
-                            ['or', ['<=', st_size, 0], ['u>', moff, st_size], ['u>', mlen, ['-', st_size, moff]]],
+                            [
+                                'or',
+                                ['!=', ['and', st_mode, 61440], 32768],
+                                ['<=', st_size, 0],
+                                ['u>', moff, st_size],
+                                ['u>', mlen, ['-', st_size, moff]]
+                            ],
                             [ret, ['fix-word', [shl, -22, 3]]]
                         ],
                         ['call-void', "rt_w1u_lock"],
