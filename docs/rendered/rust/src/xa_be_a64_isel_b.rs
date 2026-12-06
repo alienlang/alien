@@ -2610,7 +2610,7 @@ fn xa_be_a64_lower_inst_op_low(ins: Val, ipos: Val, ctx: Val, st: Val, opstr: Va
             }
         }
         115 => {
-            if (opstr == "l.store") {
+            if ((opstr == "l.store") || (opstr == "l.store.vol")) {
                 xa_be_a64_emit_store(args, None, loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.sub") {
                 xa_be_a64_emit_alu_gpr(
@@ -3251,18 +3251,27 @@ fn xa_be_a64_lower_inst_op_g4(ins: Val, st: Val, opstr: Val, args: Val, dsts: Va
             } else if (opstr == "l.fcmp") {
                 xa_be_a64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.fence") {
-                let ord = {
-                    let h = xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord");
-                    if h.is_none() {
-                        "sc"
-                    } else {
-                        tail(h).to_string()
-                    }
-                };
-                if ((ord == "sc") || (ord == "acqrel")) {
-                    xa_be_a64_emit(vec![sym("dmb-ish")], st)
+                let io_ord = xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins));
+                if (io_ord == "io-acq") {
+                    xa_be_a64_emit(vec![sym("dmb-oshld")], st)
+                } else if (io_ord == "io-rel") {
+                    xa_be_a64_emit(vec![sym("dmb-osh")], st)
+                } else if (io_ord == "io-seq") {
+                    xa_be_a64_emit(vec![sym("dsb-sy")], st)
                 } else {
-                    st
+                    let ord = {
+                        let h = xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord");
+                        if h.is_none() {
+                            "sc"
+                        } else {
+                            tail(h).to_string()
+                        }
+                    };
+                    if ((ord == "sc") || (ord == "acqrel")) {
+                        xa_be_a64_emit(vec![sym("dmb-ish")], st)
+                    } else {
+                        st
+                    }
                 }
             } else {
                 panic!("{}", concat("Unsupported AIR-L instruction in xa_be_a64: ", opstr));

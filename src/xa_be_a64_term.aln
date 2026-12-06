@@ -2556,7 +2556,7 @@
      (if (xa-be-a64-chk-reg31-p (nth 1 ins))
        errs
        (cons (cat "invalid single-reg operand at #" (str idx)) errs)))
-    ((ret nop dmb-ish dsb-ish isb yield clrex) errs)
+    ((ret nop dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex) errs)
     ((svc brk)
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs

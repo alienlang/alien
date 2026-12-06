@@ -474,6 +474,11 @@ def xa_op_id(op) -> int:
                 return 89
             else:
                 return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 102):
+            if al_equal(op, "fence"):
+                return 186
+            else:
+                return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 105):
             if al_equal(op, "imul-rr"):
                 return 37
@@ -2011,6 +2016,7 @@ def xa_peep_o2_emit_op2(prev, op1, ins, acc, rem):
         al_num_eq(head(tail(tail(prev))), head(tail(tail(tail(ins)))))):
         return xa_peep_o2_fold_storeload(head(tail(tail(tail(prev)))), head(tail(ins)), acc, rem)
     elif (al_num_eq(op1, 2) and
+        al_num_eq(head(tail(tail(ins))), 5) and
         al_num_eq(head(tail(prev)), head(tail(ins))) and
         al_num_eq(head(tail(tail(prev))), head(tail(tail(ins)))) and
         al_num_eq(head(tail(tail(tail(prev)))), head(tail(tail(tail(ins))))) and
@@ -2591,7 +2597,7 @@ def xa_gcd_memop(ins):
 # Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 def xa_gcd_regpos(op):
     __xar_case_k = op
-    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 150):
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 186):
         return None
     elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 163):
         return [1, 2]
@@ -3658,6 +3664,16 @@ def xa_gas_inst_high(op, ins):
         return xa_cat5("  movdqu ", xa_xmm_name(nth(1, ins)), ", xmmword ptr [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
     elif al_equal(__xar_case_k, 181):
         return xa_gas_xx("  pcmpgtb ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 186):
+        __xar_case_k_2 = nth(1, ins)
+        if al_equal(__xar_case_k_2, 0):
+            return "  lfence\n"
+        elif al_equal(__xar_case_k_2, 1):
+            return "  sfence\n"
+        elif al_equal(__xar_case_k_2, 2):
+            return "  mfence\n"
+        else:
+            raise RuntimeError(("xa-gas-inst: invalid fence kind: " + str(nth(1, ins))))
     else:
         return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
 

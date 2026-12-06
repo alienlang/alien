@@ -481,6 +481,13 @@ pub fn xa_op_id(op: Val) -> i64 {
                     xa_op_id_bad(op)
                 }
             }
+            102 => {
+                if (op == "fence") {
+                    186
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
             105 => {
                 if (op == "imul-rr") {
                     37
@@ -2412,6 +2419,7 @@ fn xa_peep_o2_emit_op2(prev: Val, op1: Val, ins: Val, acc: Val, rem: Val) -> Val
         (head(tail(tail(prev))) == head(tail(tail(tail(ins)))))) {
         xa_peep_o2_fold_storeload(head(tail(tail(tail(prev)))), head(tail(ins)), acc, rem)
     } else if ((op1 == 2) &&
+        (head(tail(tail(ins))) == 5) &&
         (head(tail(prev)) == head(tail(ins))) &&
         (head(tail(tail(prev))) == head(tail(tail(ins)))) &&
         (head(tail(tail(tail(prev)))) == head(tail(tail(tail(ins))))) &&
@@ -3150,7 +3158,7 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
 /// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 pub fn xa_gcd_regpos(op: Val) -> Val {
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 => {
             None
         }
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 139 | 163 => {
@@ -4573,6 +4581,22 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         181 => {
             xa_gas_xx("  pcmpgtb ", nth(1, ins), nth(2, ins))
+        }
+        186 => {
+            match nth(1, ins) {
+                0 => {
+                    "  lfence\n"
+                }
+                1 => {
+                    "  sfence\n"
+                }
+                2 => {
+                    "  mfence\n"
+                }
+                _ => {
+                    panic!("{}", concat("xa-gas-inst: invalid fence kind: ", (nth(1, ins)).to_string()));
+                }
+            }
         }
         _ => {
             xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))

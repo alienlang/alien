@@ -4626,20 +4626,7 @@ xa_be_x64_lower_inst_op_lf(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                                     false -> case (Opstr =:= "l.fcmp") of
                                         true -> xa_be_x64_emit_fcmp(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
                                         false -> case (Opstr =:= "l.fence") of
-                                            true -> Ord = begin
-                                                H = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "ord"),
-                                                case (H =:= nil orelse H =:= []) of
-                                                    true -> "sc";
-                                                    false -> al_str(al_cdr(H))
-                                                end
-                                            end,
-                                            case ((Ord =:= "sc") orelse (Ord =:= "acqrel")) of
-                                                true ->
-                                                    _Th1_1 = St,
-                                                    _Th2_1 = xa_be_x64_emit([4, 11, 0], _Th1_1),
-                                                    xa_be_x64_emit([73, 5, xa_be_x64_fr_tmp2(Fr), 11], _Th2_1);
-                                                false -> St
-                                            end;
+                                            true -> xa_be_x64_emit_fence(Ins, Args, Fr, St);
                                             false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
                                         end
                                     end
@@ -5092,7 +5079,7 @@ xa_be_x64_lower_inst_op_lt(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
 
 %% `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 xa_be_x64_lower_inst_op_ls(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts, DataMap, LocMap, Vmap, Fr, Valtbl, HasD0, D0, D0Ty, D0Xloc) ->
-    case (Opstr =:= "l.store") of
+    case ((Opstr =:= "l.store") orelse (Opstr =:= "l.store.vol")) of
         true -> xa_be_x64_emit_store(Args, nil, LocMap, Vmap, Fr, DataMap, St);
         false -> case (Opstr =:= "l.sub") of
             true -> xa_be_x64_emit_alu_gpr(

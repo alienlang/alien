@@ -1446,7 +1446,11 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					bcloTbl,
 					alCons("rt_div_zero", acc),
 				)
-			} else if (alEqual(hd, "xa-s-byte-at") || alEqual(hd, "xa-s-load-u64") || alEqual(hd, "xa-s-byte-put")) {
+			} else if (alEqual(hd, "xa-s-byte-at") ||
+				alEqual(hd, "xa-s-load-u64") ||
+				alEqual(hd, "xa-s-byte-put") ||
+				alEqual(hd, "xa-s-mmio-load") ||
+				alEqual(hd, "xa-s-mmio-put")) {
 				return xaAirRtRawScanBody(
 					xaAirRtRawPushList(alTail(alTail(form)), rem),
 					target,
@@ -1463,7 +1467,7 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					bcloTbl,
 					func() any { if (alEqual(mode, "none") && (alEqual(hd, "xa-s-load-w") || (w == 8))) { return acc }; return alCons("rt_prim_oob", acc) }(),
 				)
-			} else if alEqual(hd, "xa-s-call-leaf") {
+			} else if (alEqual(hd, "xa-s-call-leaf") || alEqual(hd, "xa-s-call-leaf-sync")) {
 				nm := xaAirRtLblStr(nth(1, form))
 				return xaAirRtRawScanBody(
 					xaAirRtRawPushList(alTail(alTail(form)), rem),

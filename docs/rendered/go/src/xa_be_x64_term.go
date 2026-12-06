@@ -3698,8 +3698,27 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 183) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..183 at #", alStr(idx)), errs)
+		} else if ((op < 0) ||
+			(op > 186) ||
+			(op == 146) ||
+			(op == 147) ||
+			(op == 149) ||
+			(op == 182) ||
+			(op == 184) ||
+			(op == 185)) {
+			return alCons(alCat("opcode out of range 0..186 at #", alStr(idx)), errs)
+		} else if (op == 186) {
+			kind := nth(1, ins)
+			if (pairp(alTail(ins)) &&
+				(alTail(alTail(ins)) == nil) &&
+				numberp(kind) &&
+				(!f64p(kind)) &&
+				(kind >= 0) &&
+				(kind <= 2)) {
+				return errs
+			} else {
+				return alCons(alCat("invalid fence kind (0..2) at #", alStr(idx)), errs)
+			}
 		} else if ((op == 177) || (op == 178)) {
 			if alTruthy(xaBeX64ChkRegP(nth(1, ins))) {
 				return errs

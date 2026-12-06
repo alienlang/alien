@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -899,7 +899,7 @@ pub fn xav_air_check_blk_dom_insts(insts: Vec<Val>, bid: i64, idx: i64, dom_b: X
         None
     } else {
         let ins = head(insts);
-        let uvs = xav_air_opnds_vars_loop(nth(2, ins), None);
+        let uvs = (if (nth(1, ins) == "l.fence") { None } else { xav_air_opnds_vars_loop(nth(2, ins), None) });
         let e1 = xav_air_check_uses_list(uvs, bid, idx, dom_b, def_blk, def_pos, fn_name, bname);
         if (!e1.is_none()) {
             e1
@@ -1457,6 +1457,7 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["l.store.wb", 3, 4, None],
         vec!["l.store.rel", 4, 4, None],
         vec!["l.store.sc", 4, 4, None],
+        vec!["l.store.vol", 4, 4, None],
         vec!["l.sub", 2, 2, None],
         vec!["l.sub.ovf", 2, 2, None],
         vec!["l.sub.c", 2, 2, None],
@@ -2257,22 +2258,25 @@ pub fn xav_air_type0_op_p(op: String) -> bool {
             (
                 (op == "l.load.vol") ||
                 (
-                    (op == "l.store") ||
+                    (op == "l.loadx") ||
                     (
-                        (op == "l.loadx") ||
+                        (op == "l.store") ||
                         (
-                            (op == "l.storex") ||
+                            (op == "l.store.vol") ||
                             (
-                                (op == "l.load.acq") ||
+                                (op == "l.storex") ||
                                 (
-                                    (op == "l.load.sc") ||
+                                    (op == "l.load.acq") ||
                                     (
-                                        (op == "l.store.rel") ||
+                                        (op == "l.load.sc") ||
                                         (
-                                            (op == "l.store.sc") ||
+                                            (op == "l.store.rel") ||
                                             (
-                                                (op == "l.cas") ||
-                                                ((op == "l.xchg") || ((op == "l.xadd") || ((op == "v.load") || (op == "v.store"))))
+                                                (op == "l.store.sc") ||
+                                                (
+                                                    (op == "l.cas") ||
+                                                    ((op == "l.xchg") || ((op == "l.xadd") || ((op == "v.load") || (op == "v.store"))))
+                                                )
                                             )
                                         )
                                     )
@@ -2307,14 +2311,17 @@ pub fn xav_air_mem_base_op_p(op: String) -> bool {
         || (
             (op == "l.store") ||
             (
-                (op == "l.storex") ||
+                (op == "l.store.vol") ||
                 (
-                    (op == "l.store.wb") ||
+                    (op == "l.storex") ||
                     (
-                        (op == "l.store.rel") ||
+                        (op == "l.store.wb") ||
                         (
-                            (op == "l.store.sc") ||
-                            ((op == "l.cas") || ((op == "l.xadd") || ((op == "l.xchg") || (op == "v.store"))))
+                            (op == "l.store.rel") ||
+                            (
+                                (op == "l.store.sc") ||
+                                ((op == "l.cas") || ((op == "l.xadd") || ((op == "l.xchg") || (op == "v.store"))))
+                            )
                         )
                     )
                 )
@@ -2563,7 +2570,7 @@ pub fn xav_air_mem_value_err(dsts: XaiStrPairList, op: String, mty: String, rem:
         } else {
             None
         }
-    } else if ((op == "l.store") || (op == "l.store.rel") || (op == "l.store.sc")) {
+    } else if ((op == "l.store") || (op == "l.store.vol") || (op == "l.store.rel") || (op == "l.store.sc")) {
         al_or(
             xav_air_no_dst_err(dsts, op),
             || xav_air_opnd_in_err(xav_air_nth_opnd(rem, 2), mty, val_ty, concat(op, " stored value"))
@@ -3400,15 +3407,22 @@ pub fn xav_air_check_inst_types(ins: Val, env: Vec<Val>, pfx: String) -> Option<
     let e = (if info.is_none() { concat("unknown AIR op '", op, "'") } else { (if al_truthy(&(xav_air_term_op_p(op))) { concat("terminator '", op, "' used as an instruction") } else { (if ((nargs < al_at(info, 0)) || ((al_at(info, 1) >= 0) && (nargs > al_at(info, 1)))) { concat("AIR op '", op, "' arity mismatch (got ", nargs.to_string(), " operands)") } else { (if (al_truthy(&(al_at(info, 2))) && (!al_truthy(&(ffi_i2p_p)))) { concat("privileged AIR op '", op, "' requires a privileged module") } else { (if al_truthy(&(xav_air_has_ptr_type_arg_p(args))) { concat(op, " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") } else { al_or(
         xav_air_dsts_valid_err(dsts, op),
         || al_or(
-            xav_air_op_typing_err(dsts, op, args, val_ty, al_at(env, 1), al_at(env, 6)),
+            if (pairp(cls) || (op == "l.fence")) {
+                xav_air_fence_order_err(op, args, xav_air_order_clauses(cls, None))
+            } else {
+                None
+            },
             || al_or(
-                xav_air_ptr_opnds_err(op, args, args, val_ty, 0),
-                || if (al_truthy(&(xav_air_has_ptr_dst_p(dsts))) &&
-                        (!(al_truthy(&(xav_air_ptr_dst_ok_p(op, ffi_i2p_p)))))) {
-                    concat(op, " cannot define a ptr destination")
-                } else {
-                    None
-                }
+                xav_air_op_typing_err(dsts, op, args, val_ty, al_at(env, 1), al_at(env, 6)),
+                || al_or(
+                    xav_air_ptr_opnds_err(op, args, args, val_ty, 0),
+                    || if (al_truthy(&(xav_air_has_ptr_dst_p(dsts))) &&
+                            (!(al_truthy(&(xav_air_ptr_dst_ok_p(op, ffi_i2p_p)))))) {
+                        concat(op, " cannot define a ptr destination")
+                    } else {
+                        None
+                    }
+                )
             )
         )
     ) }) }) }) }) });
@@ -3529,6 +3543,64 @@ pub fn xav_air_clause_attr(cls: Val, key: String) -> (bool, Val) {
     }
 }
 
+/// Collect explicit order clauses, preserving missing values so malformed input cannot hide duplicates.
+// local
+fn xav_air_order_clauses(cls: Val, acc: Val) -> Vec<Val> {
+    if (!pairp(cls)) {
+        acc
+    } else {
+        let c = head(cls);
+        let hd = (if pairp(c) { xav_air_id(head(c)) } else { None });
+        let k = (if ((hd == "attr") && pairp(tail(c))) { xav_air_id(nth(1, c)) } else { None });
+        if ((hd == "ord") && pairp(tail(c)) && tail(tail(c)).is_none()) {
+            xav_air_order_clauses(tail(cls), cons(nth(1, c), acc))
+        } else if (((k == "ord") || (k == "ordering")) && pairp(tail(tail(c))) && tail(tail(tail(c))).is_none()) {
+            xav_air_order_clauses(tail(cls), cons(nth(2, c), acc))
+        } else if ((hd == "ord") || (k == "ord") || (k == "ordering")) {
+            xav_air_order_clauses(tail(cls), cons(None, acc))
+        } else {
+            xav_air_order_clauses(tail(cls), acc)
+        }
+    }
+}
+
+/// Validate fence syntax and reserve I/O order names for fences, not atomics or plain ops.
+// local
+fn xav_air_fence_order_err(op: String, args: Val, orders: Vec<Val>) -> Option<String> {
+    let fence_p = (op == "l.fence");
+    let raw = (if pairp(orders) { head(orders) } else { (if (al_truthy(&(fence_p)) && pairp(args)) { head(args) } else { None }) });
+    let ord = if (al_truthy(&(fence_p)) &&
+            orders.is_none() &&
+            pairp(raw) &&
+            pairp(tail(raw)) &&
+            tail(tail(raw)).is_none() &&
+            al_truthy(&(member(xav_air_id(head(raw)), vec!["sym", "str"])))) {
+        xav_air_id(nth(1, raw))
+    } else {
+        xav_air_id(raw)
+    };
+    let io_p = member(ord, vec!["io-acq", "io-rel", "io-seq"]);
+    if (pairp(orders) && (pairp(tail(orders)) || (al_truthy(&(fence_p)) && pairp(args)))) {
+        "multiple ordering clauses"
+    } else if al_truthy(&(fence_p)) {
+        if (al_truthy(&(io_p)) || al_truthy(&(member(ord, vec!["acq", "rel", "acqrel", "sc"])))) {
+            None
+        } else {
+            "invalid or missing l.fence ordering"
+        }
+    } else if al_truthy(&(io_p)) {
+        "I/O ordering is only valid on l.fence"
+    } else if (pairp(orders) &&
+        (!(al_truthy(&(member(
+            op,
+            vec!["l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd"]
+        )))))) {
+        "ordering attributes are only valid on atomic ops and l.fence"
+    } else {
+        None
+    }
+}
+
 /// Whether a tailcall.rt ret-guard target returns a tagged val (xa-air-v-rt-returns-val-p): an all-val module
 /// function, rt_call_clo(_vec), or an rt_b_* builtin.
 pub fn xav_air_rt_returns_val_p(cn: Option<String>, sigm: HashMap<String, Val>) -> bool {
@@ -3604,7 +3676,7 @@ pub fn xav_air_check_term_types(term: Val, env: Vec<Val>, pfx: String) -> Option
     let val_ty = al_at(env, 2);
     let info = al_map_get_or(al_at(env, 0), op, None);
     let nargs = xav_list_len(args);
-    let e = (if info.is_none() { concat("unknown AIR terminator '", op, "'") } else { (if ((nargs < al_at(info, 0)) || ((al_at(info, 1) >= 0) && (nargs > al_at(info, 1)))) { concat("AIR terminator '", op, "' arity mismatch (got ", nargs.to_string(), " operands)") } else { (if (op == "br") { xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "b1", val_ty, "br condition") } else { (if (op == "switch") { xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "val-or-raw-int", val_ty, "switch scrutinee") } else { (if (op == "h.catch-ret") { xav_air_opnds_in_err(args, "val", val_ty, op, 0) } else { (if (op == "ret") { xav_air_opnds_match_err(args, al_at(env, 4), val_ty, "ret", 0, al_at(env, 5)) } else { (if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.clo") || (op == "tailcall.rt")) { xav_air_tailcall_types_err(op, args, nth(3, term), env) } else { (if (op == "jump") { None } else { xav_air_ptr_opnds_err(op, args, args, val_ty, 0) }) }) }) }) }) }) }) });
+    let e = (if info.is_none() { concat("unknown AIR terminator '", op, "'") } else { (if (pairp(nth(3, term)) && pairp(xav_air_order_clauses(nth(3, term), None))) { "ordering attributes are not valid on terminators" } else { (if ((nargs < al_at(info, 0)) || ((al_at(info, 1) >= 0) && (nargs > al_at(info, 1)))) { concat("AIR terminator '", op, "' arity mismatch (got ", nargs.to_string(), " operands)") } else { (if (op == "br") { xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "b1", val_ty, "br condition") } else { (if (op == "switch") { xav_air_opnd_in_err(xav_air_nth_opnd(args, 0), "val-or-raw-int", val_ty, "switch scrutinee") } else { (if (op == "h.catch-ret") { xav_air_opnds_in_err(args, "val", val_ty, op, 0) } else { (if (op == "ret") { xav_air_opnds_match_err(args, al_at(env, 4), val_ty, "ret", 0, al_at(env, 5)) } else { (if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.clo") || (op == "tailcall.rt")) { xav_air_tailcall_types_err(op, args, nth(3, term), env) } else { (if (op == "jump") { None } else { xav_air_ptr_opnds_err(op, args, args, val_ty, 0) }) }) }) }) }) }) }) }) });
     if (!e.is_none()) {
         concat(pfx, e)
     } else {

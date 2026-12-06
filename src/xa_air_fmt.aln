@@ -404,6 +404,7 @@
       (equal op "l.load.imm")
       (equal op "l.load.vol")
       (equal op "l.store")
+      (equal op "l.store.vol")
       (equal op "l.loadx")
       (equal op "l.storex")
       (equal op "l.load.acq")

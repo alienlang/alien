@@ -589,20 +589,21 @@ function xavBuildEncCodeIr() {
   const a_64 = xavGenSseMem(136n, xregs, mBases, mDisps, a_63);
   const a_65 = xavGenAluriOps([137n], [0n, 1n, 3n, 8n, 12n, 15n], [0n, 1n, 7n, 13n, 16n, 31n], a_64);
   const a_66 = xavGenAluriOps([183n], xavIntRange(0n, 16n, null), xavIntRange(1n, 64n, null), a_65);
-  const a_67 = xavPushInsts(a_66, 138n(0n), 138n(1n), 138n(3n), 138n(7n), 138n(8n), 138n(12n), 138n(15n));
-  const a_68 = xavGenSseMem(122n, xregs, mBases, mDisps, a_67);
-  const a_69 = xavPushInsts(a_68, 123n(0n, 7n, 8n), 123n(8n, 12n, 15n), 123n(15n, 0n, 12n));
-  const a_70 = xavPushInsts(a_69, 124n(0n, 7n, 8n), 124n(12n, 15n, 0n), 124n(8n, 8n, 15n));
-  const a_71 = xavPushInsts(a_70, 125n(0n, 7n, 8n), 125n(8n, 12n, 15n), 125n(15n, 8n, 0n));
-  const a_72 = xavGenSseMem(126n, xregs, mBases, mDisps, a_71);
-  const a_73 = xavGenSseMem(127n, xregs, mBases, mDisps, a_72);
-  const a_74 = xavGenSseMem(128n, xregs, mBases, mDisps, a_73);
-  const a_75 = xavPushInsts(a_74, 129n(0n, 7n, 8n), 129n(8n, 12n, 15n), 129n(15n, 0n, 12n));
-  const a_76 = xavPushInsts(a_75, 130n(0n, 7n, 8n), 130n(12n, 15n, 0n), 130n(8n, 8n, 15n));
-  const a_77 = xavPushInsts(a_76, 131n(0n, 7n, 8n), 131n(8n, 12n, 15n), 131n(15n, 8n, 0n));
-  const a_78 = xavGenR5Ops(ccs, a_77);
-  const a_79 = xavPushInsts(a_78, 21n(), 0n(".Lfar"));
-  return reverse(a_79);
+  const a_67 = xavPushInsts(a_66, 186n(0n), 186n(1n), 186n(2n));
+  const a_68 = xavPushInsts(a_67, 138n(0n), 138n(1n), 138n(3n), 138n(7n), 138n(8n), 138n(12n), 138n(15n));
+  const a_69 = xavGenSseMem(122n, xregs, mBases, mDisps, a_68);
+  const a_70 = xavPushInsts(a_69, 123n(0n, 7n, 8n), 123n(8n, 12n, 15n), 123n(15n, 0n, 12n));
+  const a_71 = xavPushInsts(a_70, 124n(0n, 7n, 8n), 124n(12n, 15n, 0n), 124n(8n, 8n, 15n));
+  const a_72 = xavPushInsts(a_71, 125n(0n, 7n, 8n), 125n(8n, 12n, 15n), 125n(15n, 8n, 0n));
+  const a_73 = xavGenSseMem(126n, xregs, mBases, mDisps, a_72);
+  const a_74 = xavGenSseMem(127n, xregs, mBases, mDisps, a_73);
+  const a_75 = xavGenSseMem(128n, xregs, mBases, mDisps, a_74);
+  const a_76 = xavPushInsts(a_75, 129n(0n, 7n, 8n), 129n(8n, 12n, 15n), 129n(15n, 0n, 12n));
+  const a_77 = xavPushInsts(a_76, 130n(0n, 7n, 8n), 130n(12n, 15n, 0n), 130n(8n, 8n, 15n));
+  const a_78 = xavPushInsts(a_77, 131n(0n, 7n, 8n), 131n(8n, 12n, 15n), 131n(15n, 8n, 0n));
+  const a_79 = xavGenR5Ops(ccs, a_78);
+  const a_80 = xavPushInsts(a_79, 21n(), 0n(".Lfar"));
+  return reverse(a_80);
 }
 
 /** Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50). */

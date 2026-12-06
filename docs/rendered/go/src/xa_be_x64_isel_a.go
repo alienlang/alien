@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1417,7 +1417,7 @@ func xaBeX64LoadI16Safe(dstXloc any, baseReg any, disp any, fr any, st any) any 
 	}
 }
 
-// Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc / l.load.vol)
+// Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
 func xaBeX64LoadI16Atomic(dstXloc any, opBase any, opOff any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	dg := xaBeX64OpGprId(dstXloc)
 	needSaveRcx := (!(dg == 1))
@@ -1552,6 +1552,35 @@ func xaBeX64EmitScFence(fr any, st any) any {
 	__th_1 := st
 	__th_2 := xaBeX64Emit([]any{4, 11, 0}, __th_1)
 	return xaBeX64Emit([]any{73, 5, xaBeX64FrTmp2(fr), 11}, __th_2)
+}
+
+// Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
+// preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+func xaBeX64EmitFence(ins any, args any, fr any, st any) any {
+	ioOrd := xaAirVIoFenceOrd(args, xaAirInstAttrs(ins))
+	if alEqual(ioOrd, "io-acq") {
+		return xaBeX64Emit([]any{186, 0}, st)
+	} else if alEqual(ioOrd, "io-rel") {
+		return xaBeX64Emit([]any{186, 1}, st)
+	} else if alEqual(ioOrd, "io-seq") {
+		return xaBeX64Emit([]any{186, 2}, st)
+	} else {
+		ord := func() any {
+			h := xaAirVGetAttr(xaAirInstAttrs(ins), "ord")
+			if (h == nil) {
+				return "sc"
+			} else {
+				return alStr(alTail(h))
+			}
+		}()
+		if (alEqual(ord, "sc") || alEqual(ord, "acqrel")) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{4, 11, 0}, __th_1)
+			return xaBeX64Emit([]any{73, 5, xaBeX64FrTmp2(fr), 11}, __th_2)
+		} else {
+			return st
+		}
+	}
 }
 
 // Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
@@ -1706,7 +1735,7 @@ func xaBeX64StoreToMem(ty any, baseReg any, disp any, opVal any, scP any, locMap
 	}
 }
 
-// Lower l.store / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
+// Lower l.store / l.store.vol / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
 func xaBeX64EmitStore(args any, scP any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 	rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
