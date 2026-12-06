@@ -845,8 +845,9 @@
                       (fx+ confs (sim/chaosresult-conf-changes res))
                       (fx+ xfers (sim/chaosresult-transfers res))))))))
 
-;; Golden digest pinning the deterministic 2,048-run chaos campaign across -O1, -O2, GC64K, and AArch64.
-(def- golden-chaos () -> i64 3607248881)
+;; Golden digest pinning the deterministic 2,048-run chaos campaign across -O1, -O2, GC64K, and AArch64
+;; (re-pinned in R64: non-members now age their election clock, so some Pre-Vote outcomes changed).
+(def- golden-chaos () -> i64 499390014)
 
 ;; Entry point: returns "ALL_TESTS_PASSED ..." or the first failure reason.
 (def main () -> str
