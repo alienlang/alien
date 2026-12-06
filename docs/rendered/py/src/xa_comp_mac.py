@@ -1470,6 +1470,14 @@ def xa_builtin_info_u(name):
         return [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
     elif al_equal(name, "uring-batch-pread-u8"):
         return [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
+    elif al_equal(name, "uring-open"):
+        return [1, "rt_b_uring_open", "rt_clo_uring_open"]
+    elif al_equal(name, "uring-close"):
+        return [1, "rt_b_uring_close", "rt_clo_uring_close"]
+    elif al_equal(name, "uring-ring-pwrite-sync"):
+        return [5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"]
+    elif al_equal(name, "uring-ring-pread-u8"):
+        return [4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"]
     else:
         return xa_builtin_info_u8(name)
 
