@@ -897,6 +897,7 @@
        ((or (eq (car rg0) 'tup) (eq (car rg0) 'struct) (eq (car rg0) 'adt) (eq (car rg0) 'pvec))
         (list "kind" "vec"))
        ((eq (car rg0) 'tvec) (list "kind" (nth 1 rg0)))
+       ((xa-air-l-gk-rec-p rg0) (list "kind" "map"))
        ((eq (car rg0) 'raw-f64-struct) (list "kind" "raw-f64-struct"))
        ((eq (car rg0) 'raw-i64-struct) (list "kind" "raw-i64-struct"))
        ((or (xa-air-l-gk-symlit-p rg0)

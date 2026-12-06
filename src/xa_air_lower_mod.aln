@@ -110,6 +110,7 @@
 (def xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
   (cond
     ((not (stringp pt)) nil)
+    ((xa-typ-rec-code-p pt) (xa-rec-pred-call var-sym pt cmod))
     ((xa-sym-lit-p pt) (xa-sym-guard-ast var-sym (xa-sym-lit-name pt)))
     ((not (null (xa-air-l-vn-spec pt)))
      ;; `"vecn:<N>"` reuses the plain-vec + exact-length pair of `"tup:<N>"`; a typed vector checks its own
@@ -322,9 +323,9 @@
     "__xa_b_not"
     "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_strbufp" "__xa_b_pidp" "__xa_b_futurep"
     "__xa_b_i64-vecp" "__xa_b_f64-vecp" "__xa_b_f32-vecp" "__xa_b_i32-vecp" "__xa_b_u8-vecp"
-    "__xa_b_len"
+    "__xa_b_len" "__xa_b_map-has" "__xa_b_map-get" "__xa_b_map-len" "__xa_b_fx+"
     "__xa_b_error" "and" "or" "if" "let" "quote"
-    "__air_ret" "__air_tag" "__air_pcnt" "__air_pshf" "__air_proot" "__air_ptail"
+    "__air_ret" "__air_tag" "__air_rv" "__air_pcnt" "__air_pshf" "__air_proot" "__air_ptail"
     "__xa_plain_vec_p" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
 
 ;; Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
@@ -371,6 +372,7 @@
     ((xa-sym-lit-p tc) nil)
     ((stringp tc)
      (if (or (and (fx>= (len tc) 7) (equal (sub tc 0 7) "struct:"))
+             (xa-typ-rec-code-p tc)
              (and (fx>= (len tc) 4) (equal (sub tc 0 4) "adt:"))
              (and (fx>= (len tc) 5) (equal (sub tc 0 4) "tup:"))
              (and (fx>= (len tc) 5) (equal (sub tc 0 4) "opt:")))
@@ -423,6 +425,7 @@
   (cond
     ((not (stringp pt)) nil)
     ((xa-sym-lit-p pt) (list 'symlit (xa-sym-lit-name pt)))
+    ((xa-typ-rec-code-p pt) (list 'rec (xa-rec-code-canon pt) (xa-rec-pred-name pt cmod)))
     ((equal pt "pvec") (list 'pvec))
     ((equal pt "future") "future")
     ((not (null (xa-air-l-vn-spec pt)))
@@ -503,6 +506,8 @@
   (cond
     ((not (null (xa-cmod-declared-retcnt fname cmod))) rtype)
     ((xa-sym-lit-p rtype) "sym")
+    ((xa-typ-rec-code-p rtype) "map")
+    ((and (stringp rtype) (fx>= (len rtype) 8) (equal (sub rtype 0 8) "opt:rec:")) "opt:map")
     ((or (xa-air-l-ty-or-p rtype) (xa-air-l-ty-opt-p rtype)
          (and (stringp rtype) (fx>= (len rtype) 5) (equal (sub rtype 0 4) "opt:")))
      (let ((fl (xa-air-l-ty-flatten rtype)))
@@ -1014,6 +1019,7 @@
 (def xa-air-l-cw-ret-desc-kind (d)
   (cond
     ((xa-air-l-gk-symlit-p d) "symbol")
+    ((xa-air-l-gk-rec-p d) "map")
     ((and (xa-air-l-gk-or-p d) (xa-air-l-cw-all-symlit-p (cdr d))) "symbol")
     (t (xa-air-l-cw-desc-kind d))))
 
@@ -2734,7 +2740,7 @@
 ;; Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 ;; and resolve return arities.
 (def xa-air-l-scan-cmod (cmod0 top-fn ext-sigs)
-  (let* ((cmod (xa-rstl-lower-cmod cmod0))
+  (let* ((cmod (xa-rec-cmod-add-preds (xa-rstl-lower-cmod cmod0)))
          (tfn (cond
                 ((null top-fn) "xa_main")
                 ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
