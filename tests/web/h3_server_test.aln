@@ -69,7 +69,7 @@
     (check "Early-Data header GET served" (fx= (h3s/h3-check-early-data t "GET" ed nil) 0))
     (check "early data disabled GET 425" (fx= (h3s/h3-check-early-data nil "GET" ed nil) 425))
     (check "1-RTT POST served" (fx= (h3s/h3-check-early-data nil "POST" nil nil) 0))
-    19))
+    26))
 
 ;; RFC 9114 Section 4.2 connection-specific fields and full field-section validation.
 (def- test-fields () -> i64
@@ -120,6 +120,13 @@
     (check "allowlist ipv6" (h3s/h3-host-allowed-p (list "::1") "[::1]:443"))
     (check "allowlist rejects other" (not (h3s/h3-host-allowed-p (list "a.test") "evil.test")))
     (check "allowlist rejects suffix" (not (h3s/h3-host-allowed-p (list "a.test") "a.test.evil")))
+    (check "allowlist rejects ipv6 junk suffix" (not (h3s/h3-host-allowed-p (list "::1") "[::1]evil.test")))
+    (check "allowlist rejects ipv6 bad port" (not (h3s/h3-host-allowed-p (list "::1") "[::1]:abc")))
+    (check "allowlist ipv6 no port" (h3s/h3-host-allowed-p (list "::1") "[::1]"))
+    (check "allowlist rejects non-port suffix" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:notaport")))
+    (check "allowlist rejects port 0" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:0")))
+    (check "allowlist rejects port 65536" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:65536")))
+    (check "allowlist port 65535" (h3s/h3-host-allowed-p (list "a.test") "a.test:65535"))
     (check "default cfg valid" (not (is-err (h3s/h3-validate-cfg d))))
     (check "cfg bad port" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-port d 70000))))
     (check "cfg zero conns" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-conns d 0))))
@@ -137,6 +144,10 @@
 
 ;; Body of an acr_h3 response, or "<none>" when there is no response.
 (def- body-of ((r (? h3/H3Response))) -> str (if (null r) "<none>" (h3/h3response-body r)))
+
+;; Status of finalizing a 200 text response carrying one extra header n: v (no server Alt-Svc).
+(def- fin-status ((n str) (v str)) -> i64
+  (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") n v) "")))
 
 ;; Admission order and response finalization (status, CRLF, asset, hop-by-hop stripping, Alt-Svc).
 (def- test-admit-finalize () -> i64
@@ -172,7 +183,18 @@
     (check "finalize asset -> 501" (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-asset-id 200 "a") "")) 501))
     (check "finalize raw html bytes -> 500"
       (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-bytes 200 "text/html" "<b>") "")) 500))
-    20))
+    (check "finalize leading SP header -> 500" (fx= (fin-status "x-foo" " bar") 500))
+    (check "finalize trailing SP header -> 500" (fx= (fin-status "x-foo" "bar ") 500))
+    (check "finalize leading HTAB header -> 500" (fx= (fin-status "x-foo" "\tbar") 500))
+    (check "finalize trailing HTAB header -> 500" (fx= (fin-status "x-foo" "bar\t") 500))
+    (check "finalize inner SP header kept" (fx= (fin-status "x-foo" "b a r") 200))
+    (check "finalize handler alt-svc kept when server alt-svc off"
+      (equal (rh (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "Alt-Svc" "h3=\":1\"") "") "alt-svc")
+        "h3=\":1\""))
+    (check "finalize handler alt-svc replaced when server alt-svc on"
+      (equal (rh (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "Alt-Svc" "h3=\":1\"") "h3=\":2\"") "alt-svc")
+        "h3=\":2\""))
+    27))
 
 ;; ---------------------------------------------------------------------------
 ;; Live HTTP/3 over UDP loopback
@@ -183,7 +205,8 @@
   (match (wr/router-build
            (list (wr/make-routespec "GET" "/api/items/:id<i64>" 1) (wr/make-routespec "GET" "/page/:name" 2)
                  (wr/make-routespec "GET" "/boom" 3) (wr/make-routespec "POST" "/upload" 4)
-                 (wr/make-routespec "GET" "/status101" 5) (wr/make-routespec "GET" "/badhdr" 6)))
+                 (wr/make-routespec "GET" "/status101" 5) (wr/make-routespec "GET" "/badhdr" 6)
+                 (wr/make-routespec "GET" "/owshdr" 7)))
     ((res/Ok r) r)
     ((res/Err e) (error (wt/web-err-msg e)))))
 
@@ -191,7 +214,7 @@
 (def- param ((req wt/WebReq) (k str)) -> str
   (let ((v (wt/req-param-get req k))) (if (null v) "" v)))
 
-;; Route bodies: JSON item, escaped SSR page, crash, upload echo, invalid status, CRLF header.
+;; Route bodies: JSON item, escaped SSR page, crash, upload echo, invalid status, CRLF header, OWS header.
 (def- dispatch ((id i64) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
   (cond
     ((fx= id 1)
@@ -203,6 +226,7 @@
     ((fx= id 3) (error "handler crash on purpose"))
     ((fx= id 4) (wt/resp-text 200 (str (match (wt/webreq-body req) ((wt/ReqEmpty) 0) ((wt/ReqBytes b) (len b))))))
     ((fx= id 5) (wt/resp-text 101 "switching"))
+    ((fx= id 7) (wt/resp-with-header (wt/resp-text 200 "x") "x-foo" " bar "))
     (t (wt/resp-with-header (wt/resp-text 200 "x") "x-inject" "a\r\nset-cookie: evil=1"))))
 
 ;; Result of one concurrent stream: index and whether its exact expectation held.
@@ -264,7 +288,7 @@
     (check "live SSR HSTS" (fx>= (string-find (rh p "strict-transport-security") "max-age=" 0) 0))
     (check "live SSR Alt-Svc" (equal (rh p "alt-svc") (cat "h3=\":" (str port) "\"; ma=3600")))))
 
-;; Error-path checks: 404, 405, 413, upload, 425 early data, 500 status/header, 421 misdirected.
+;; Error-path checks: 404, 405, 413, upload, 425 early data, 500 status/CRLF/OWS header, 421 misdirected.
 (def- live-errors ((cl h3/H3Client) (port i64) (pub str)) -> bool (!io !actors !fs-ro)
   (progn
     (check "live 404" (fx= (status-of (h3s/h3-client-get cl "/nope" 20000)) 404))
@@ -278,6 +302,7 @@
       (fx= (status-of (h3s/h3-client-req cl "GET" "/api/items/1" (list (cons "early-data" "1")) "" 20000)) 200))
     (check "live 101 -> 500" (fx= (status-of (h3s/h3-client-get cl "/status101" 20000)) 500))
     (check "live CRLF header -> 500" (fx= (status-of (h3s/h3-client-get cl "/badhdr" 20000)) 500))
+    (check "live OWS header -> 500" (fx= (status-of (h3s/h3-client-get cl "/owshdr" 20000)) 500))
     (check "live crash -> 500" (fx= (status-of (h3s/h3-client-get cl "/boom" 20000)) 500))
     (check "live same conn alive" (fx= (status-of (h3s/h3-client-get cl "/api/items/2" 20000)) 200))
     (let ((cl2 (need "live localhost connect" (h3s/h3-client-connect "localhost" port pub 10000))))
@@ -319,10 +344,10 @@
               (_l (check "live 24 multiplexed streams with crash isolation" (fx= oks 24)))
               (_e (live-errors cl port pub))
               (st (need "stats present" (h3s/h3-server-stats s))))
-         (check "stats requests" (fx= (h3s/h3stats-requests st) 38))
+         (check "stats requests" (fx= (h3s/h3stats-requests st) 39))
          (check "stats 2xx" (fx= (h3s/h3stats-s2xx st) 28))
          (check "stats 4xx" (fx= (h3s/h3stats-s4xx st) 6))
-         (check "stats 5xx" (fx= (h3s/h3stats-s5xx st) 4))
+         (check "stats 5xx" (fx= (h3s/h3stats-s5xx st) 5))
          (check "stats panics" (fx= (h3s/h3stats-panics st) 2))
          (check "stats 413" (fx= (h3s/h3stats-too-large st) 1))
          (check "stats 425" (fx= (h3s/h3stats-too-early st) 1))
