@@ -208,7 +208,7 @@ Verified Alien runtime facts:
 
 ### 3.3 Promotion-Safe Nursery Strategy (`DwExecConfig.nursery_budget`)
 
-Because Alien's guarded FBIP `*-vec-set` copies the full vector if a minor GC promotes that vector to old-gen, sizing payload alone is NOT sufficient. AlienDW enforces **three concrete promotion-safety mechanisms** parameterized by explicit `DwExecConfig.nursery_budget` (default `2 MiB`; set to `16 KiB` under `--gc-size 65536` tests -- zero runtime introspection primitive required in M1a!):
+Because Alien's guarded FBIP `*-vec-set` copies the full vector when that vector is not writable in place (an old-gen vector inside a `with-arena` scope or a sandbox; outside them packed and flat vectors are updated in place in old-gen too), sizing payload alone is NOT sufficient. AlienDW enforces **three concrete promotion-safety mechanisms** parameterized by explicit `DwExecConfig.nursery_budget` (default `2 MiB`; set to `16 KiB` under `--gc-size 65536` tests -- zero runtime introspection primitive required in M1a!):
 
 1. **Chunked Immutable Materialization (`DW_VEC_LEN = 2048`)**:
    - Output tables, decoded columns, and multi-chunk tensors (e.g., Q6's `100K x 4` `f32` matrix) are built as immutable `2,048`-row chunks (`<= 16 KiB` per 8B col, `<= 32 KiB` per 4-float row chunk) and concatenated at most once at export -- never mutating a multi-MB vector in place.

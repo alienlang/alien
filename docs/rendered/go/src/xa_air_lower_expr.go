@@ -219,7 +219,10 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 	} else if ((c0 == 95) && alEqual(hn, "__xa_uniq")) {
 		if (argc < 2) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: malformed __xa_uniq"}, kstk, st)
-		} else if (alTruthy(inTail) || (!(alEqual(wantMv, 1))) || (!stringp(alHead(args)))) {
+		} else if (alTruthy(inTail) ||
+			(!(alEqual(wantMv, 1))) ||
+			(!stringp(alHead(args))) ||
+			alTruthy(xaCcBorrowReadP(nth(1, args)))) {
 			return xaAirLEval(nth(1, args), env, inTail, wantMv, kstk, st)
 		} else {
 			return xaAirLEval(nth(1, args), env, nil, 1, alCons([]any{alSym("uniq-mark"), alHead(args)}, kstk), st)
@@ -1126,41 +1129,11 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 }
 
 // Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
-// fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
+// fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
+// `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
+// `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
 func xaAirLUniqExprBase(e any, env any, st any) any {
-	if symbolp(e) {
-		return xaAirLUniqSymBase(e, env, st)
-	} else if (!(pairp(e) && symbolp(alHead(e)) && alTruthy(xaAirProperListP(e)))) {
-		return nil
-	} else {
-		hn := alStr(alHead(e))
-		args := alTail(e)
-		argc := xaListLen(args)
-		if alEqual(hn, "__xa_uniq") {
-			if pairp(alTail(args)) {
-				return xaAirLUniqExprBase(nth(1, args), env, st)
-			} else {
-				return nil
-			}
-		} else if ((!alTruthy(xaBiAliasP(hn))) && alTruthy(xaSbHasP(hn, env))) {
-			return nil
-		} else if ((!alTruthy(xaBiAliasP(hn))) && alTruthy(xaSbHasP(hn, xaAirLStFnsigs(st)))) {
-			return xaAirLUniqCallBase(hn, st)
-		} else {
-			bn := xaBiName(hn)
-			fp := xaAirLUniqFreshBase(bn, argc)
-			ui := func() any { if (fp == nil) { return xaAirLUniqUpdIdx(bn, argc) }; return -1 }()
-			if (!(fp == nil)) {
-				return fp
-			} else if (ui >= 0) {
-				return xaAirLUniqExprBase(nth(ui, args), env, st)
-			} else if alTruthy(xaAirLApplyVecP(bn, args, env, st)) {
-				return "vec"
-			} else {
-				return nil
-			}
-		}
-	}
+	return xaAirLUniqWalk([]any{alCons(e, nil)}, nil, env, st)
 }
 
 // `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function

@@ -435,7 +435,7 @@
           (ret (i64->val acc)))))
    ))
 
-;; Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 2 routines.
+;; Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-hof-routines-part-04 ()
   '(
     ;; Frameless 2x-unrolled FBIP in-place list reverse: exits immediately on empty and 1-element proper lists
@@ -488,7 +488,9 @@
                             (store ptr ca 15 cur)
                             (set! acc ca)
                             (set! cur cb)))))))))))))
-    ;; Frameless FBIP in-place vector element update for vectors owned in [max(ns, ab), ne).
+    ;; Frameless FBIP in-place vector element update for vectors owned in [max(ns, ab), ne). Outside arenas and
+    ;; sandboxes, a vector in this thread's old space is updated in place too (rt_w1s_fbip_vec_set_old, through the
+    ;; generational barrier), so a unique vector a GC promoted is not copied whole on every later update.
     (routine "rt_fbip_vec_set" ((v val) (idx val) (val_v val)) -> (val)
       (attrs noguard)
       (if (== (tc-load sandbox) 2)
@@ -505,7 +507,12 @@
                  (ab i64 (tc-load arena-base))
                  (lo i64 (if (u> ab ns) ab ns)))
             (if (or (u>= lo ne) (u>= (- obj lo) (- ne lo)))
-              (tailcall "rt_b_vec_set" v idx val_v))
+              (progn
+                (if (and (== ab 0) (== (tc-load arena-depth) 0)
+                         (or (== (tc-load sandbox) 0) (== (tc-load sandbox) 3))
+                         (u>= obj (tc-load old-start)) (u< obj (tc-load old-bump)))
+                  (tailcall "rt_w1s_fbip_vec_set_old" v idx val_v))
+                (tailcall "rt_b_vec_set" v idx val_v)))
             (if (!= (and wi 7) 0)
               (tailcall "rt_prim_oob_val"))
             (let* ((n i64 (load i64 (i64->ptr obj) 8))
@@ -515,6 +522,31 @@
                 (tailcall "rt_prim_oob_val"))
               (storex val (i64->ptr obj) i 8 16 val_v)
               (ret v))))))
+    ;; Old-space arm of rt_fbip_vec_set (no arena, sandbox mode 0 or 3): a bounds-checked element store through the
+    ;; generational barrier rt_rem_slot. A slot already holding a nursery pointer was remembered by the barrier store
+    ;; that put it there (a minor GC empties the nursery and the remembered set together), so it takes a plain store:
+    ;; repeated updates add at most one remembered-set entry per slot between collections.
+    (routine "rt_w1s_fbip_vec_set_old" ((v val) (idx val) (val_v val)) -> (val)
+      (attrs noguard)
+      (let ((wi i64 (val->i64 idx)))
+        (if (!= (and wi 7) 0)
+          (tailcall "rt_prim_oob_val"))
+        (let* ((obj i64 (- (val->i64 v) 5))
+               (n i64 (load i64 (i64->ptr obj) 8))
+               (i i64 (sar wi 3)))
+          (if (< i 0) (set! i (+ i n)))
+          (if (or (< i 0) (>= i n))
+            (tailcall "rt_prim_oob_val"))
+          (let* ((slot i64 (+ (+ obj 16) (shl i 3)))
+                 (ow i64 (load i64 (i64->ptr slot) 0))
+                 (otg i64 (and ow 7))
+                 (ns i64 (tc-load nursery-start)))
+            (if (and (u< (- otg 1) 6) (u< (- (- ow otg) ns) (- (tc-load nursery-end) ns)))
+              (progn
+                (store val (i64->ptr slot) 0 val_v)
+                (ret v)))
+            (call-void "rt_rem_slot" slot (val->i64 val_v))
+            (ret v)))))
    ))
 
 ;; Assembles the hof-routines Alien-S v2 routine bundle by appending its 4 decomposed parts.

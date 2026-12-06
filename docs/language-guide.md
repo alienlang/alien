@@ -1372,6 +1372,7 @@ Enforcement rules:
 - **Top-level only**: `!` is allowed only on the outermost container (`(!vec T)`, `(!map K V)`). Nested uniqueness such as `(!vec (!map str i64))` or `(vec !vec)` is rejected statically.
 - **Read-only borrows**: Read-only queries (`len`, `at`, `vec-ref`, `map-get`, `map-has`, `vec-get-or`, `map-get-or`, `get-or`, predicates, sums, dots) borrow a `!T` argument without consuming ownership (for `*-get-or`, only arg 0 is borrowed; arg 2 `default` is consumed since it may be returned).
 - Works inside `let`/`let*`, recursive loops, and `par-let` branches.
+- **Conditional containers**: an update whose container argument is an `if`, `cond`, `case`, `progn`, `let` or `let*` expression also writes in place when every arm that returns yields a uniquely owned container of the same kind (a `!T` variable or binder, a fresh container, a `!T`-returning call, or an update chain on one; `error` and `return-val` arms never return), as in `(strbuf-push-str! (if first out (strbuf-push-byte! out 44)) item)`. A `cond` needs a final `t`/`else`/`otherwise` clause and a `case` a final `t`/`else` clause; a shared arm, a plain (non-`!T`) binding of the joined value, or an owner bound outside an enclosing `with-arena` keeps the copying update.
 - **JIT / Sandbox entry restriction**: Host-callable JIT and sandbox entry functions (`xa-jit-call`, `xa-jit-sandbox*`) **reject** unique (`!`) parameters, because the host caller cannot statically prove uniqueness of runtime-supplied arguments.
 
 ### Scoped Pure Bump Arenas (`with-arena`)

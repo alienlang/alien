@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 101 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -938,6 +938,36 @@ function xaCcCopyTagP(tag) {
   );
 }
 
+/**
+ * Recognizes a contract wrapper's shared read `(__xa_uniq nil <param> cc-borrow)` of a `!T` parameter
+ * (xa-cc-copy-bind, xa-cc-shared-binds). A `!T` cast of it is a non-copying rebind of the very object an `ensures`
+ * reads after the body, so neither the type-annotation strip nor AIR lowering lets that rebind update it in place.
+ */
+function xaCcBorrowReadP(e) {
+  return (
+    pairp(e) &&
+    (
+      al_eq(head(e), sym("__xa_uniq")) &&
+      (
+        pairp(tail(e)) &&
+        (
+          al_bool((nth(1n, e) === null)) &&
+          (
+            pairp(tail(tail(e))) &&
+            (
+              symbolp(nth(2n, e)) &&
+              (
+                pairp(tail(tail(tail(e)))) &&
+                (al_eq(nth(3n, e), sym("cc-borrow")) && al_bool((tail(tail(tail(tail(e)))) === null)))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Tests whether parameter name `s` is already in a small provenance list `xs`. */
 function xaCcStrMemP(s, xs) {
   if ((xs === null)) {
@@ -1078,7 +1108,10 @@ function xaCcMutEvalOr(args, env, acc, mut, kstk, state) {
   }
 }
 
-/** Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated. */
+/**
+ * Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated. The updated
+ * container of an in-place SIMD/beam builtin (xa-uq-ro-upd-idx) counts as mutated like a `put`/`*-set` target.
+ */
 function xaCcMutFinishCall(hn, pvals, env, mut, kstk, state) {
   const isBi = xaBiAliasP(hn);
   const bhn = (al_truthy(isBi) ? xaBiName(hn) : hn);
@@ -1105,7 +1138,9 @@ function xaCcMutFinishCall(hn, pvals, env, mut, kstk, state) {
       const mut1 = xaCcMutMarkCall(pvals, pu, mut);
       return xaCcMutCont(null, mut1, kstk, state);
     } else {
-      const tidx = xaUqUpdTargetIdx(bhn, xaListLen(pvals));
+      const argc = xaListLen(pvals);
+      const tidx0 = xaUqUpdTargetIdx(bhn, argc);
+      const tidx = ((tidx0 >= 0n) ? tidx0 : xaUqRoUpdIdx(bhn, argc));
       if ((tidx >= 0n)) {
         const tp = nth(tidx, pvals);
         return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state);

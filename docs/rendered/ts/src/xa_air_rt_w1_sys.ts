@@ -1154,7 +1154,7 @@ function xaAirRtW1sHofRoutinesPart03(): unknown {
   ];
 }
 
-/** Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 2 routines. */
+/** Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 3 routines. */
 // local
 function xaAirRtW1sHofRoutinesPart04(): unknown {
   return [
@@ -1332,7 +1332,26 @@ function xaAirRtW1sHofRoutinesPart04(): unknown {
                 [sym("u>="), sym("lo"), sym("ne")],
                 [sym("u>="), [sym("-"), sym("obj"), sym("lo")], [sym("-"), sym("ne"), sym("lo")]]
               ],
-              [sym("tailcall"), "rt_b_vec_set", sym("v"), sym("idx"), sym("val_v")]
+              [
+                sym("progn"),
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [sym("=="), sym("ab"), 0n],
+                    [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n],
+                    [
+                      sym("or"),
+                      [sym("=="), [sym("tc-load"), sym("sandbox")], 0n],
+                      [sym("=="), [sym("tc-load"), sym("sandbox")], 3n]
+                    ],
+                    [sym("u>="), sym("obj"), [sym("tc-load"), sym("old-start")]],
+                    [sym("u<"), sym("obj"), [sym("tc-load"), sym("old-bump")]]
+                  ],
+                  [sym("tailcall"), "rt_w1s_fbip_vec_set_old", sym("v"), sym("idx"), sym("val_v")]
+                ],
+                [sym("tailcall"), "rt_b_vec_set", sym("v"), sym("idx"), sym("val_v")]
+              ]
             ],
             [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("tailcall"), "rt_prim_oob_val"]],
             [
@@ -1350,6 +1369,61 @@ function xaAirRtW1sHofRoutinesPart04(): unknown {
               [sym("storex"), sym("val"), [sym("i64->ptr"), sym("obj")], sym("i"), 8n, 16n, sym("val_v")],
               [sym("ret"), sym("v")]
             ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1s_fbip_vec_set_old",
+      [[sym("v"), sym("val")], [sym("idx"), sym("val")], [sym("val_v"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("wi"), sym("i64"), [sym("val->i64"), sym("idx")]]],
+        [sym("if"), [sym("!="), [sym("and"), sym("wi"), 7n], 0n], [sym("tailcall"), "rt_prim_oob_val"]],
+        [
+          sym("let*"),
+          [
+            [sym("obj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]],
+            [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]],
+            [sym("i"), sym("i64"), [sym("sar"), sym("wi"), 3n]]
+          ],
+          [sym("if"), [sym("<"), sym("i"), 0n], [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("n")]]],
+          [
+            sym("if"),
+            [sym("or"), [sym("<"), sym("i"), 0n], [sym(">="), sym("i"), sym("n")]],
+            [sym("tailcall"), "rt_prim_oob_val"]
+          ],
+          [
+            sym("let*"),
+            [
+              [sym("slot"), sym("i64"), [sym("+"), [sym("+"), sym("obj"), 16n], [sym("shl"), sym("i"), 3n]]],
+              [sym("ow"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n]],
+              [sym("otg"), sym("i64"), [sym("and"), sym("ow"), 7n]],
+              [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("u<"), [sym("-"), sym("otg"), 1n], 6n],
+                [
+                  sym("u<"),
+                  [sym("-"), [sym("-"), sym("ow"), sym("otg")], sym("ns")],
+                  [sym("-"), [sym("tc-load"), sym("nursery-end")], sym("ns")]
+                ]
+              ],
+              [
+                sym("progn"),
+                [sym("store"), sym("val"), [sym("i64->ptr"), sym("slot")], 0n, sym("val_v")],
+                [sym("ret"), sym("v")]
+              ]
+            ],
+            [sym("call-void"), "rt_rem_slot", sym("slot"), [sym("val->i64"), sym("val_v")]],
+            [sym("ret"), sym("v")]
           ]
         ]
       ]

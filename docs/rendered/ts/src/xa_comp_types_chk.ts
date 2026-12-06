@@ -2359,7 +2359,9 @@ export function xaStripLaClauses(cls: unknown, kstk: unknown, st0: unknown, tpse
 
 /**
  * Strips 3-arg `(__xa_uniq ...)` wrappers, typed `mv-let` binders, and typed `lambda` headers after type checking,
- * injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas.
+ * injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas. A contract's non-copying `!T`
+ * rebind of a `cc-borrow` read (xa-cc-borrow-read-p) loses its cast too, so AIR lowering grants the rebound name no
+ * in-place ownership of the parameter an `ensures` reads after the body.
  */
 export function xaStripLaEval(expr: unknown, kstk: unknown, st0: unknown, tpset: unknown): unknown {
   if ((pairp(expr) === null)) {
@@ -2376,7 +2378,7 @@ export function xaStripLaEval(expr: unknown, kstk: unknown, st0: unknown, tpset:
       } else if (al_equal(hn, "__xa_uniq")) {
         if ((pairp(tail(args)) === null)) {
           return xaStripLaCont(expr, kstk, st0, tpset);
-        } else if ((head(args) === null)) {
+        } else if (((head(args) === null) || al_truthy(xaCcBorrowReadP(nth(1n, args))))) {
           return xaStripLaEval(nth(1n, args), kstk, st0, tpset);
         } else {
           return xaStripLaEval(nth(1n, args), cons([5n, hd, head(args)], kstk), st0, tpset);
