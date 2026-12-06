@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
 
 /// Enforce the foreign-memory capability gate and marshal scalar values.
 // local
@@ -1492,6 +1492,141 @@ fn xa_air_rt_pal_ffi_wide_scalars() -> Val {
                     vec![sym("store"), sym("f64"), vec![sym("i64->ptr"), sym("addr")], 0, sym("x")],
                     vec![sym("ret"), vec![None]]
                 ]
+            ]
+        ]
+    ]
+}
+
+/// Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
+/// dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
+// local
+fn xa_air_rt_pal_ffi_secret_memory() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_ffi_secret_alloc",
+            vec![vec![sym("nv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
+                sym("let"),
+                vec![vec![sym("n"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<="), sym("n"), 0], vec![sym("u>"), sym("n"), 268435456]],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("sz"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("n"), 4095], -4096]],
+                        vec![sym("m"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon", sym("sz")]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), vec![None]]]
+                    ],
+                    vec![sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 16],
+                    vec![sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 18],
+                    vec![sym("tailcall"), "rt_ffi_u64_to_val", sym("m")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_ffi_zeroize",
+            vec![vec![sym("pv"), sym("val")], vec![sym("nv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("d"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    vec![sym("n"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("d"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_null_ptr"]],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<"), sym("n"), 0], vec![sym("u>"), sym("n"), 268435456]],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">"), sym("n"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("i"), sym("i64"), 0]],
+                            vec![
+                                sym("while"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("<"), sym("i"), sym("n")],
+                                    vec![sym("!="), vec![sym("and"), vec![sym("+"), sym("d"), sym("i")], 7], 0]
+                                ],
+                                vec![
+                                    sym("store-rel"),
+                                    sym("i8"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("d"), sym("i")]],
+                                    0,
+                                    vec![sym("trunc"), sym("i8"), 0]
+                                ],
+                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                            ],
+                            vec![
+                                sym("while"),
+                                vec![sym("<="), vec![sym("+"), sym("i"), 8], sym("n")],
+                                vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("d"), sym("i")]], 0, 0],
+                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 8]]
+                            ],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("i"), sym("n")],
+                                vec![
+                                    sym("store-rel"),
+                                    sym("i8"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("d"), sym("i")]],
+                                    0,
+                                    vec![sym("trunc"), sym("i8"), 0]
+                                ],
+                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                            ]
+                        ],
+                        vec![sym("fence")]
+                    ]
+                ],
+                vec![sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
             ]
         ]
     ]
@@ -4975,11 +5110,12 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
     let __th_7 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), __th_6);
     let __th_8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), __th_7);
     let __th_9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), __th_8);
-    let __th_10 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_9);
-    let __th_11 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_10);
-    let __th_12 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_11);
-    let __th_13 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), __th_12);
-    xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_13)
+    let __th_10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), __th_9);
+    let __th_11 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_10);
+    let __th_12 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_11);
+    let __th_13 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_12);
+    let __th_14 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), __th_13);
+    xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_14)
 }
 
 /// Scan the remaining JSON string with bounded word loads, then copy only after validation.

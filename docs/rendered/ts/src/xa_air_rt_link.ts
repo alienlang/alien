@@ -594,6 +594,8 @@ export function xaAirRtBcloTable(): unknown {
     ["ffi_f64_dot_norm_ptr", 3n, "rt_ffi_f64_dot_norm_ptr"],
     ["ffi_alloc_buf", 1n, "rt_ffi_alloc_buf"],
     ["ffi_free_buf", 2n, "rt_ffi_free_buf"],
+    ["ffi_secret_alloc", 1n, "rt_ffi_secret_alloc"],
+    ["ffi_zeroize", 2n, "rt_ffi_zeroize"],
     ["sys_fd_read_ptr", 3n],
     ["sys_fd_read_exact_ptr", 3n],
     ["sys_fd_write_ptr", 3n],

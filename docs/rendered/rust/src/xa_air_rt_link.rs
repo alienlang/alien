@@ -563,6 +563,8 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["ffi_f64_dot_norm_ptr", 3, "rt_ffi_f64_dot_norm_ptr"],
         vec!["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
         vec!["ffi_free_buf", 2, "rt_ffi_free_buf"],
+        vec!["ffi_secret_alloc", 1, "rt_ffi_secret_alloc"],
+        vec!["ffi_zeroize", 2, "rt_ffi_zeroize"],
         vec!["sys_fd_read_ptr", 3],
         vec!["sys_fd_read_exact_ptr", 3],
         vec!["sys_fd_write_ptr", 3],

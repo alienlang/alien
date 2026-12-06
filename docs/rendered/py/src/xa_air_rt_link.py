@@ -558,6 +558,8 @@ def xa_air_rt_bclo_table():
         ["ffi_f64_dot_norm_ptr", 3, "rt_ffi_f64_dot_norm_ptr"],
         ["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
         ["ffi_free_buf", 2, "rt_ffi_free_buf"],
+        ["ffi_secret_alloc", 1, "rt_ffi_secret_alloc"],
+        ["ffi_zeroize", 2, "rt_ffi_zeroize"],
         ["sys_fd_read_ptr", 3],
         ["sys_fd_read_exact_ptr", 3],
         ["sys_fd_write_ptr", 3],

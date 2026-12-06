@@ -1078,9 +1078,10 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			alEqual(rtName, "rt_f64_box_slow") ||
 			alEqual(rtName, "rt_f64_to_str_raw") ||
 			alEqual(rtName, "rt_fbip_reverse") ||
-			alEqual(rtName, "rt_ffi_alloc_buf")) {
+			alEqual(rtName, "rt_ffi_alloc_buf") ||
+			alEqual(rtName, "rt_ffi_secret_alloc")) {
 			return 1
-		} else if alEqual(rtName, "rt_ffi_free_buf") {
+		} else if (alEqual(rtName, "rt_ffi_free_buf") || alEqual(rtName, "rt_ffi_zeroize")) {
 			return 2
 		} else if (alEqual(rtName, "rt_fbip_vec_set") ||
 			alEqual(rtName, "rt_fbip_map_put") ||

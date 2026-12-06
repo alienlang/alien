@@ -178,11 +178,10 @@
       (bytes-concat (reverse acc))
       (xor-bytes-loop a b (fx+ i 1) n (cons (bytes-byte (fxxor (at a i) (at b i))) acc))))
 
-  ;; Generate 32 cryptographically strong random bytes from kernel UUID entropy via SHA-256.
+  ;; Generate 32 cryptographically strong random bytes straight from the OS CSPRNG (fails closed on error).
   (def- random-bytes-32 () -> str !fs-ro
-    (let ((u1 (read-file "/proc/sys/kernel/random/uuid"))
-          (u2 (read-file "/proc/sys/kernel/random/uuid")))
-      (crypto/sha256 (cat u1 u2))))
+    (let ((r (sys-random-bytes 32)))
+      (if (fx= (len r) 32) r (error "OS random source unavailable"))))
 
   ;; Find byte offset of substring needle in s starting at pos, or -1 if absent.
   (def- find-sub-at ((s str) (needle str) (pos i64)) -> i64

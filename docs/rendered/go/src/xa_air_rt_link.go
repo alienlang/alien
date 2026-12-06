@@ -660,6 +660,8 @@ func xaAirRtBcloTable() any {
 			[]any{"ffi_f64_dot_norm_ptr", 3, "rt_ffi_f64_dot_norm_ptr"},
 			[]any{"ffi_alloc_buf", 1, "rt_ffi_alloc_buf"},
 			[]any{"ffi_free_buf", 2, "rt_ffi_free_buf"},
+			[]any{"ffi_secret_alloc", 1, "rt_ffi_secret_alloc"},
+			[]any{"ffi_zeroize", 2, "rt_ffi_zeroize"},
 			[]any{"sys_fd_read_ptr", 3},
 			[]any{"sys_fd_read_exact_ptr", 3},
 			[]any{"sys_fd_write_ptr", 3},
