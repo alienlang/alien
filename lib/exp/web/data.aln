@@ -170,7 +170,7 @@
   ;; Wait until EVERY killed reader emits DOWN (re-sending kill every 100ms in case a reader was in dirty I/O!).
   ;; Never discards pins while any reader remains live.
   (def- drain-stop-downs ((leases (map i64 LeaseEntry))) -> bool !actors
-    (if (fx= (len (map-keys leases)) 0)
+    (if (fx= (len leases) 0)
       t
       (recv-match
         ((list 'down from _)
@@ -191,7 +191,10 @@
 
   ;; True iff any reader PID other than owner is currently registered on the lease.
   (def- has-helper-readers-p ((rs (list (pid sym))) (owner (pid sym))) -> bool
-    (not (null (pid-remove rs owner nil))))
+    (cond
+      ((null rs) nil)
+      ((not (equal (car rs) owner)) t)
+      (t (has-helper-readers-p (cdr rs) owner))))
 
   ;; True iff ttl-ms is an admissible lease TTL (1 ms .. one day).
   (def- ttl-ok-p ((ttl-ms i64)) -> bool
@@ -387,7 +390,7 @@
            (send reply (LRepBool ref t))
            (lease-authority-loop leases1 next-id tag-seed (fx+ now-ms 50))))
         ((LeasePinned ref reply)
-         (send reply (LRepInt ref (len (map-keys leases))))
+         (send reply (LRepInt ref (len leases)))
          (lease-authority-loop leases next-id tag-seed nsw))
         ((list 'down from _)
          (lease-authority-loop (on-pid-down-loop (map-keys leases) from leases) next-id tag-seed nsw))

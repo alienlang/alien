@@ -1,0 +1,69 @@
+;;; XZ framing primitives: bounded VLIs, checks and zero padding.
+(module exp.xz_wire
+  (export magic zeros? vli vli-value vli-next append-vli check-length checksum crc32)
+  (import exp.deflate :as z)
+  (import exp.crypto :as cr)
+
+  ;; Stream magic, expressed as explicit wire bytes.
+  (def magic () -> str (cat (bytes-byte 253) "7zXZ" (bytes-byte 0)))
+
+  ;; Verifies a checked series of padding bytes without allocating a slice.
+  (def zeros? ((s str) (p i64) (end i64)) -> bool
+    (or (fx= p end) (and (fx= (byte s p) 0) (zeros? s (fx+ p 1) end))))
+
+  ;; All meaningful sizes and IDs fit four VLI bytes under Alien's input and output bounds.
+  ;; Reject nonminimal encodings, truncation and larger wire values before any narrowing.
+  (def- vli-loop ((s str) (p i64) (end i64) (k i64) (v i64)) -> i64
+    (if (or (fx= k 28) (fx>= p end)) -1
+      (let* ((b (byte s p)) (n (fxor v (fxshl (fxand b 127) k))) (q (fx+ p 1)))
+        (cond ((fx>= b 128) (vli-loop s q end (fx+ k 7) n))
+              ((and (fx= b 0) (fx> k 0)) -1)
+              (t (fxor (fxshl q 28) n))))))
+
+  ;; Returns the next byte cursor and the bounded VLI packed into a nonnegative scalar.
+  (def vli ((s str) (p i64) (end i64)) -> i64 (vli-loop s p end 0 0))
+
+  ;; Extracts the VLI value from a verified packed result.
+  (def vli-value ((r i64)) -> i64 (fxand r 268435455))
+
+  ;; Extracts the cursor from a verified packed result.
+  (def vli-next ((r i64)) -> i64 (fxshr r 28))
+
+  ;; Encodes a bounded VLI in canonical wire order.
+  (def append-vli ((dst !strbuf) (n i64)) -> !strbuf
+    (if (fx< n 128) (strbuf-push-byte! dst n)
+      (append-vli (strbuf-push-byte! dst (fxor (fxand n 127) 128)) (fxshr n 7))))
+
+  ;; Only the four check IDs standardized by the XZ format are understood.
+  (def check-length ((check i64)) -> i64
+    (cond ((fx= check 0) 0) ((fx= check 1) 4) ((fx= check 4) 8) ((fx= check 10) 32) (t -1)))
+
+  ;; XZ header, index and footer checks use reflected IEEE CRC32.
+  (def crc32 ((s str)) -> i64 (z/crc32 s))
+
+  ;; Builds a CRC64/XZ table entry as two unsigned 32-bit halves to stay in fixnum arithmetic.
+  (def- crc64-entry ((tab !i64-vec) (i i64) (lo i64) (hi i64) (n i64)) -> !i64-vec
+    (if (fx= n 0) (i64-vec-set (i64-vec-set tab i lo) (fx+ i 256) hi)
+      (let ((bit (fxand lo 1)))
+        (crc64-entry tab i
+          (fxxor (fxor (fxshr lo 1) (fxshl (fxand hi 1) 31)) (if (fx= bit 0) 0 3615952706))
+          (fxxor (fxshr hi 1) (if (fx= bit 0) 0 3379320725)) (fx- n 1)))))
+
+  ;; Makes the reflected ECMA-182 lookup table without dependencies or full-width boxed arithmetic.
+  (def- crc64-table ((tab !i64-vec) (i i64)) -> i64-vec
+    (if (fx= i 256) tab (crc64-table (crc64-entry tab i i 0 8) (fx+ i 1))))
+
+  ;; Emits the complemented CRC in XZ's little-endian wire order.
+  (def- crc64-loop ((s str) (p i64) (n i64) (tab i64-vec) (lo i64) (hi i64)) -> str
+    (if (fx= p n) (cat (bytes-u32 (fxxor lo 4294967295)) (bytes-u32 (fxxor hi 4294967295)))
+      (let ((j (fxxor (byte s p) (fxand lo 255))))
+        (crc64-loop s (fx+ p 1) n tab
+          (fxxor (fxor (fxshr lo 8) (fxshl (fxand hi 255) 24)) (at tab j))
+          (fxxor (fxshr hi 8) (at tab (fx+ j 256)))))))
+
+  ;; Computes the block Check over the final, unfiltered contents.
+  (def checksum ((s str) (check i64)) -> str
+    (cond ((fx= check 1) (bytes-u32 (crc32 s)))
+          ((fx= check 4) (crc64-loop s 0 (len s) (crc64-table (i64-vec-make 512 0) 0) 4294967295 4294967295))
+          ((fx= check 10) (cr/sha256 s))
+          (t ""))))

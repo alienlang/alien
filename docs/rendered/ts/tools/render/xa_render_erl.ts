@@ -3176,7 +3176,15 @@ function xarErlRenderCollectionCall(hn: string, args: unknown, n: bigint, env: u
       "i32-vec-from-list",
       "u8-vec-from-list"
     ),
-    "al_vec(lists:duplicate("("))")(2n, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"),
+    "al_vec(lists:duplicate("("))")(
+      2n,
+      "vec-make",
+      "i64-vec-make",
+      "f64-vec-make",
+      "f32-vec-make",
+      "i32-vec-make",
+      "u8-vec-make"
+    ),
     "al_vec_sum"(1n, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
     (xarAdtCtorHeadP(hn, env, stbl))(
       (() => {

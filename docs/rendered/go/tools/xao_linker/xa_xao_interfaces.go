@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 47 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -2065,7 +2065,8 @@ func xalXifImplMethodsP(ms any) bool {
 	}
 }
 
-// Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
+// Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, __xa_mod_meta,
+// Wave-T9C trait/impl, or Wave-T14 __xa_tgen_meta (`xal-tgen-valid-p`) / __xa_tgen_none / __xa_tgen_retry form.
 // A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 // 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
 // reaching the compiler's own interface validation.
@@ -2288,6 +2289,27 @@ func xalXifValidMetaP(m string) bool {
 																				)
 																			},
 																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											} else if alEqual(h, "__xa_tgen_meta") {
+												return alAnd(stringEqAt(m, 0, "(__xa_tgen_meta "), func() any { return xalTgenValidP(f) })
+											} else if alEqual(h, "__xa_tgen_retry") {
+												return (alEqual(m, "(__xa_tgen_retry)") && (xalListLen(f) == 1))
+											} else if alEqual(h, "__xa_tgen_none") {
+												return alAnd(
+													stringEqAt(m, 0, "(__xa_tgen_none "),
+													func() any {
+														return alAnd(
+															(xalListLen(f) == 3),
+															func() any {
+																return alAnd(
+																	xalTgenNameP(nth(1, f)),
+																	func() any {
+																		return (stringp(nth(2, f)) && (alLen(nth(2, f)) > 0))
 																	},
 																)
 															},
@@ -3582,7 +3604,12 @@ func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any,
 						return alOr(
 							xalXifSdNeedsRefineP(idx, rec, ictx),
 							func() any {
-								return alAnd(hasIface, func() any { return (alLen(alAt(sum, 6)) > 0) })
+								return alOr(
+									alAnd(hasIface, func() any { return (alLen(alAt(sum, 6)) > 0) }),
+									func() any {
+										return xalXifTgenRetryP(alAt(rec, 1))
+									},
+								)
 							},
 						)
 					},
@@ -3685,6 +3712,18 @@ func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any,
 				)
 			}
 		}
+	}
+}
+
+// Whether a unit's interface carries the Wave-T14 `(__xa_tgen_retry)` marker: its templates could not expand without
+// sibling metas, so its interface is re-derived with them like any other sibling-dependent unit.
+func xalXifTgenRetryP(metas XalStrlist) bool {
+	if (metas == nil) {
+		return nil
+	} else if alTruthy(stringEqAt(alHead(metas), 0, "(__xa_tgen_retry")) {
+		return true
+	} else {
+		return xalXifTgenRetryP(alTail(metas))
 	}
 }
 
@@ -3957,6 +3996,8 @@ func xalXifMetaDupKey(m string) any {
 		nm := xalXifMetaName(m)
 		if (nm == nil) {
 			return nil
+		} else if (alTruthy(stringEqAt(m, 0, "(__xa_tgen_meta")) || alTruthy(stringEqAt(m, 0, "(__xa_tgen_none"))) {
+			return alCons("tgen", nm)
 		} else {
 			return alCons(func() any { if alTruthy(stringEqAt(m, 0, "(__xa_mod_meta")) { return "mod" }; return "typ" }(), nm)
 		}
@@ -3969,6 +4010,8 @@ func xalXifDupKindMsg(kind string) string {
 		return "Link error: duplicate module "
 	} else if alEqual(kind, "impl") {
 		return "Link error: duplicate impl of trait "
+	} else if alEqual(kind, "tgen") {
+		return "Link error: duplicate constrained generic template "
 	} else {
 		return "Link error: duplicate struct/data type "
 	}
@@ -4674,11 +4717,13 @@ func xalXifMetaItems(idxs XalIntlist, imap XalIdxvecmap, acc XalStrlist) XalStrl
 	}
 }
 
-// Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base reservations.
+// Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
+// reservations and the Wave-T14 __xa_tgen_retry marker.
 func xalXifMetaItemsOne(metas XalStrlist, acc XalStrlist) XalStrlist {
 	if (metas == nil) {
 		return acc
-	} else if alTruthy(stringEqAt(alHead(metas), 0, "(__xa_data_base")) {
+	} else if (alTruthy(stringEqAt(alHead(metas), 0, "(__xa_data_base")) ||
+		alTruthy(stringEqAt(alHead(metas), 0, "(__xa_tgen_retry"))) {
 		return xalXifMetaItemsOne(alTail(metas), acc)
 	} else {
 		return xalXifMetaItemsOne(alTail(metas), alCons(alCat("(xif-meta ", alHead(metas), ")\n"), acc))
@@ -4926,8 +4971,9 @@ func xalXifNamesBin(names XalStrlist, acc XalStrlist) string {
 }
 
 // Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
-// the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
-// names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
+// the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
+// names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
+// declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
 // helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 // those names are added here or the direct dispatch would reach an undeclared symbol.
 func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any) []any {
@@ -4936,7 +4982,17 @@ func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any
 	r2 := func() any { if (alLen(ibin) == 0) { return []any{m1, alAt(r1, 1)} }; return xalXifScanImports(ibin, 0, alLen(ibin), self, ictx, m1, alAt(r1, 1)) }()
 	snames := xalSortStrList(mapKeys(alAt(r2, 1)))
 	seed := xalXifClosureSeed(snames, alAt(ictx, 2), mapKeys(alAt(r2, 0)), alAt(ictx, 0), nil)
-	mods := xalXifMetaClosure(seed, self, ictx, alAt(r2, 0))
+	tg := xalTgenExtend(
+		self,
+		ictx,
+		xalXifMetaClosure(seed, self, ictx, alAt(r2, 0)),
+		alAt(r2, 1),
+		map[any]any{},
+		0,
+		xalTgenBinNames(pbin, 0, alLen(pbin), map[any]any{}),
+	)
+	mods := alAt(tg, 0)
+	snames2 := xalSortStrList(mapKeys(alAt(tg, 1)))
 	impls := xalSortStrList(
 		mapKeys(
 			xalXifImplNames(
@@ -4946,10 +5002,21 @@ func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any
 			),
 		),
 	)
+	xnames := xalSortStrList(mapKeys(xalXifUnionKeys(impls, alAt(tg, 2))))
 	return []any{
 		mods,
-		func() any { if (impls == nil) { return snames }; return xalSortStrList(append(impls, snames)) }(),
-		func() any { if (impls == nil) { return "" }; return xalXifNamesBin(impls, nil) }(),
+		func() any { if (impls == nil) { return snames2 }; return xalSortStrList(append(impls, snames2)) }(),
+		func() any { if (xnames == nil) { return "" }; return xalXifNamesBin(xnames, nil) }(),
+		xalTgenLinkMap(alAt(tg, 3), map[any]any{}),
+	}
+}
+
+// A name set holding a list's names and a set's keys.
+func xalXifUnionKeys(xs XalStrlist, set XalStrset) XalStrset {
+	if (xs == nil) {
+		return set
+	} else {
+		return xalXifUnionKeys(alTail(xs), alPut(set, alHead(xs), true))
 	}
 }
 

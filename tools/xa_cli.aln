@@ -528,6 +528,12 @@
                           " -O2")))
     ((and (xac-acr-obj-target-p opts) (or (get opts "strict-types") (get opts "no-typecheck")))
      (cons "compile" (cat "--acr on " (get opts "target") " does not support --strict-types or --no-typecheck")))
+    ;; Only the --acr ELF executable entries take a capability set, contract checks and -g; objects fail closed.
+    ((and (xac-acr-obj-target-p opts)
+          (or (get opts "check-contracts") (get opts "debug-info")
+              (and (not (null (get opts "caps"))) (not (equal (get opts "caps") "all")))))
+     (cons "compile" (cat "--acr on " (or (get opts "target") "x86-64-linux")
+                          " does not support --caps (other than all), --check-contracts or -g")))
     ((and (not (xac-acr-obj-target-p opts)) (not (xac-elf-exe-target-p opts)))
      (cons "compile" (cat "--acr is not supported on " (get opts "target")
                           " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")))
@@ -553,13 +559,8 @@
          (get opts "expand-macros") (get opts "emit-air") (get opts "emit-air-l")
          (not (null (get opts "setup-git-diff"))) (get opts "reader-self-test"))
      (cons "cli" "--acr can only be used with ELF compilation (--file or --aln-manifest)"))
-    ;; The ACR compile entries take only the source: fail closed instead of silently dropping a requested capability
-    ;; restriction, runtime contract checks, call tracing, or profiling.
-    ((and (not (null (get opts "caps"))) (not (equal (get opts "caps") "all")))
-     (cons "compile" (cat "--acr does not support --caps " (get opts "caps")
-                          " (ACR builds are not capability-restricted; omit --caps or use --caps all)")))
-    ((get opts "check-contracts")
-     (cons "compile" "--acr does not support --check-contracts"))
+    ;; The ACR ELF entries honor --caps, --check-contracts and -g (xa-acr-compile-elf-opts); fail closed instead of
+    ;; silently dropping call tracing or profiling, which they cannot apply.
     ((not (null (get opts "trace")))
      (cons "compile" "--acr does not support --trace"))
     ((get opts "profile")

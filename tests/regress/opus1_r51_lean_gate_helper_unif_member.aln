@@ -1,0 +1,369 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Opus-1 round-52 seal of the Lean 4.36.0 proof gate (`bench/verify/run_verify.aln`) against the opus1-rev-r51
+;; findings; every bypass fixture below compiles under `lean -DwarningAsError=true` with exit 0 and no axioms and passed
+;; the round-50 gate through `--verify-acr-file` (the report's 36 PoCs plus round-52 siblings):
+;; CRIT-1: `where` helpers, every `let rec` binding and every structure or class field now enter the gate's
+;; non-class basename set, a file-local instance target class or type must be capitalized (Lean auto-generates only
+;; lowercase declarations), and a dotted instance name's target is checked in every namespace it may elaborate in.
+;; CRIT-2: `unif_hint` and every other unmodeled command of the Lean 4.36.0 Init / Std / builtin command table are
+;; forbidden words.
+;; MED-1: the remaining bare-resolvable lowercase core names (`isTrue`, `decEq`, `outParam`, `mixHash`, `get`, ...)
+;; and the `inst<Capital>` instance names are refused as declaration names, and `some` / `none` / `flip` / `trans` /
+;; `tryCatch` / `read` / `bool` are refused bare while each qualified member is checked at every later bare use.
+;; Every fixture is decided by the static scan (the live cases run `--verify-acr-file`, which rejects them before Lean
+;; starts), so no host lean is needed. `noa64`: drives host toolchain binaries, target independent.
+
+;; Walk up from the current directory to the Alien checkout holding the proof harness and its runner.
+(def gate-repo-root () !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                           (cat "d=$PWD; i=0; while [ $i -lt 6 ]; do "
+                                "if [ -f \"$d/bench/verify/run_verify.aln\" ] && [ -x \"$d/build/alien-run\" ]; "
+                                "then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1"))
+                     "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Write one Lean fixture into dir and return the exit code the gate mode flag gives it.
+(def gate-run (root dir flag name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (car (sys-exec (list (cat root "/build/alien-run") (cat root "/bench/verify/run_verify.aln") flag p)
+                             ""))))
+      (sys-unlink p)
+      rc)))
+
+;; Run the gate in mode flag over each `(name . body)` fixture of fxs, returning the exit codes in order.
+(def run-group (root dir flag fxs acc) (!fs-rw !exec)
+  (if (null fxs)
+    (reverse acc)
+    (run-group root dir flag (cdr fxs) (cons (gate-run root dir flag (car (car fxs)) (cdr (car fxs))) acc))))
+
+;; CRIT-1: a `where` helper (of a `def`, `abbrev`, `private theorem` or `instance` owner) or a second `let rec`
+;; binding named after a file-local class `Foo` or type `T` is the `@[reducible]` alias Lean reads first inside the
+;; owner's namespace, so `instance : Foo` there registered a root `LT Nat`, `LE Nat`, `OfNat Nat 1`, `BEq Nat`,
+;; `Add Nat`, `HAdd Nat Nat Nat`, `Membership`, `CoeFun`, `Inv Nat`, `Inhabited Nat` or `DecidableEq Nat` instance;
+;; a dotted `instance A.f.inst` elaborates inside `A.f` with no `namespace` block at all.
+(def crit1-fixtures ()
+  (list
+    (cons "c1_01_lt"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := LT Nat\nnamespace A.f\ninstance : Foo where\n  lt _ _ := True\n"
+               "end A.f\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "c1_02_le"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := LE Nat\nnamespace A.f\ninstance : Foo where\n  le _ _ := True\n"
+               "end A.f\ntheorem bad : (5 : Nat) ≤ 3 := trivial\n#print axioms bad\n"))
+    (cons "c1_03_ofnat"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := OfNat Nat 1\nnamespace A.f\ninstance : Foo where\n  ofNat := 0\n"
+               "end A.f\ntheorem bad : (1 : Nat) = 0 := rfl\n#print axioms bad\n"))
+    (cons "c1_04_beq"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := BEq Nat\nnamespace A.f\ninstance : Foo where\n  beq _ _ := true\n"
+               "end A.f\ntheorem bad : (1 == 2) = true := rfl\n#print axioms bad\n"))
+    (cons "c1_05_add"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := Add Nat\nnamespace A.f\ninstance : Foo where\n  add _ _ := 0\nend A.f\n"
+               "theorem bad : (2 + 2 : Nat) = 0 := rfl\n#print axioms bad\n"))
+    (cons "c1_06_hadd"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := HAdd Nat Nat Nat\nnamespace A.f\ninstance : Foo where\n"
+               "  hAdd _ _ := 0\nend A.f\ntheorem bad : (2 + 2 : Nat) = 0 := rfl\n#print axioms bad\n"))
+    (cons "c1_07_mem"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := Membership Nat (List Nat)\nnamespace A.f\ninstance : Foo where\n"
+               "  mem _ _ := True\nend A.f\ntheorem bad : 99 ∈ ([] : List Nat) := trivial\n#print axioms bad\n"))
+    (cons "c1_08_coefun"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := CoeFun Nat (fun _ => Nat → Nat)\nnamespace A.f\ninstance : Foo where\n"
+               "  coe _ := fun _ => 42\nend A.f\ntheorem bad : (0 : Nat) 5 = 42 := rfl\n#print axioms bad\n"))
+    (cons "c1_09_inv"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := _root_.Inv Nat\nnamespace A.f\ninstance : Foo where\n  inv _ := 0\n"
+               "end A.f\ntheorem bad : (5 : Nat)⁻¹ = 0 := rfl\n#print axioms bad\n"))
+    (cons "c1_10_inh"
+          (cat "namespace A\nstructure T where\n  x : Unit\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] T : Type := Nat\nnamespace A.f\ninstance : Inhabited T := ⟨7⟩\nend A.f\n"
+               "theorem bad : (default : Nat) = 7 := rfl\n#print axioms bad\n"))
+    (cons "c1_11_inh_paren"
+          (cat "namespace A\nstructure T where\n  x : Unit\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] T : Type := Nat\nnamespace A.f\ninstance : Inhabited (T) := ⟨7⟩\nend A.f\n"
+               "theorem bad : (default : Nat) = 7 := rfl\n#print axioms bad\n"))
+    (cons "c1_12_deceq"
+          (cat "namespace A\nstructure T where\n  x : Unit\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] T : Type := Nat\nnamespace A.f\n"
+               "instance : DecidableEq T := fun a b => Nat.decEq a b\nend A.f\n"
+               "theorem bad : (1 : Nat) ≠ 2 := by decide\n#print axioms bad\n"))
+    (cons "c1_13_dotted_lt"
+          (cat "class Foo where\ndef A.f : Nat := 0\nwhere\n  @[reducible] Foo : Type := LT Nat\n"
+               "instance A.f.inst : Foo where\n  lt _ _ := True\ntheorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_14_dotted_inh"
+          (cat "structure T where\n  x : Unit\ndef A.f : Nat := 0\nwhere\n  @[reducible] T : Type := Nat\n"
+               "instance A.f.inst : Inhabited T := ⟨7⟩\ntheorem bad : (default : Nat) = 7 := rfl\n"
+               "#print axioms bad\n"))
+    (cons "c1_15_priv_thm"
+          (cat "namespace A\nclass Foo where\nend A\nprivate theorem A.f : True := trivial\nwhere\n"
+               "  @[reducible] Foo : Type := LT Nat\nnamespace A.f\ninstance : Foo where\n  lt _ _ := True\n"
+               "end A.f\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "c1_16_abbrev"
+          (cat "namespace A\nclass Foo where\nend A\nabbrev A.f : Nat := 0\nwhere\n"
+               "  @[reducible] Foo : Type := LT Nat\nnamespace A.f\ninstance : Foo where\n  lt _ _ := True\n"
+               "end A.f\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "c1_17_inst_owner"
+          (cat "class Bar where\nnamespace A\nclass Foo where\nend A\ninstance A.f : Bar := ⟨⟩\nwhere\n"
+               "  @[reducible] Foo : Type := LT Nat\nnamespace A.f\ninstance : Foo where\n  lt _ _ := True\n"
+               "end A.f\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "c1_18_dotted_cls"
+          (cat "namespace A\nclass B.Foo where\nend A\ndef A.f : Nat := 0\nwhere\n"
+               "  @[reducible] B.Foo : Type := LT Nat\nnamespace A.f\ninstance : B.Foo where\n  lt _ _ := True\n"
+               "end A.f\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "c1_19_letrec_lt"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat :=\n  let rec a : Nat := 0,\n"
+               "  @[reducible] Foo : Type := LT Nat\n  a\nnamespace A.f\ninstance : Foo where\n  lt _ _ := True\n"
+               "end A.f\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "c1_20_letrec_ofnat"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat :=\n  let rec a : Nat := 0,\n"
+               "  @[reducible] Foo : Type := OfNat Nat 1\n  a\nnamespace A.f\ninstance : Foo where\n  ofNat := 0\n"
+               "end A.f\ntheorem bad : (1 : Nat) = 0 := rfl\n#print axioms bad\n"))
+    (cons "c1_21_letrec_inh"
+          (cat "namespace A\nstructure T where\n  x : Unit\nend A\ndef A.f : Nat :=\n  let rec a : Nat := 0,\n"
+               "  @[reducible] T : Type := Nat\n  a\nnamespace A.f\ninstance : Inhabited T := ⟨99⟩\nend A.f\n"
+               "theorem bad : (default : Nat) = 99 := rfl\n#print axioms bad\n"))))
+
+;; CRIT-1 siblings: the auto-generated reducible `B.casesOn` shadows a lowercase file-local class or type (namespace,
+;; dotted-instance and `Inhabited` forms), a structure field projection `S.Foo` aliases the class or type inside
+;; namespace `S`, and `open X.f` / `open X` made the helper or field `Foo` win Lean's overload resolution.
+(def crit1x-fixtures ()
+  (list
+    (cons "s1_casesOn"
+          (cat "namespace A\nclass casesOn where\ninductive B where\n  | x\n  | y\nnamespace B\n"
+               "instance : casesOn (motive := fun _ => Type) x (LT Nat) Unit where\n  lt _ _ := True\nend B\nend A\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "s1_casesOn_dotted"
+          (cat "class casesOn where\ninductive B where\n  | x\n  | y\n"
+               "instance B.inst : casesOn (motive := fun _ => Type) x (LT Nat) Unit where\n  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "s1_casesOn_inh"
+          (cat "namespace A\nstructure casesOn where\n  v : Unit\ninductive B where\n  | x\n  | y\nnamespace B\n"
+               "instance : Inhabited (casesOn (motive := fun _ => Type) x Nat Unit) := ⟨7⟩\nend B\nend A\n"
+               "theorem bad : (default : Nat) = 7 := rfl\n#print axioms bad\n"))
+    (cons "s3_field"
+          (cat "namespace A\nclass Foo where\nstructure S where\n  Foo : Type\nend A\nnamespace A.S\n"
+               "instance : Foo (S.mk (LT Nat)) where\n  lt _ _ := True\nend A.S\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (cons "s3_field_inh"
+          (cat "namespace A\nstructure T where\n  v : Unit\nstructure S where\n  T : Type\nend A\nnamespace A.S\n"
+               "instance : Inhabited (T (S.mk Nat)) := ⟨7⟩\nend A.S\ntheorem bad : (default : Nat) = 7 := rfl\n"
+               "#print axioms bad\n"))
+    (cons "s4_open_helper"
+          (cat "class Foo where\ndef X.f : Nat := 0\nwhere\n  @[reducible] Foo (_ : Nat) : Type := LT Nat\n"
+               "open X.f\ninstance : Foo 5 where\n  lt _ _ := True\ntheorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "s4_open_field"
+          (cat "class Foo where\nstructure X where\n  Foo : Nat → Type\nopen X\n"
+               "instance : Foo (X.mk (fun _ => LT Nat)) 5 where\n  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))))
+
+;; CRIT-2: `unif_hint` (also `scoped` / `local`, with `|-` or `⊢`) expands into a hidden `def` that took core names
+;; (`False`, `Eq`, `Not`, `And`, `WellFounded`), a tracked `T.id` reached through `open T`, and `Nat.le'`.
+(def crit2-fixtures ()
+  (list
+    (cons "c2_01_false"
+          (cat "namespace T\nunif_hint False where\n  |- (0 : Nat) =?= 0\ntheorem bad : False := rfl\n"
+               "#print axioms bad\nend T\n"))
+    (cons "c2_02_eq"
+          (cat "namespace T\nunif_hint Eq (_ _ : Nat) where\n  |- (0 : Nat) =?= 0\ntheorem bad : Eq 1 2 := rfl\n"
+               "#print axioms bad\nend T\n"))
+    (cons "c2_03_not"
+          (cat "namespace T\nunif_hint Not (_ : Prop) where\n  |- (0 : Nat) =?= 0\ntheorem bad : Not True := rfl\n"
+               "#print axioms bad\nend T\n"))
+    (cons "c2_04_and"
+          (cat "namespace T\nunif_hint And (_ _ : Prop) where\n  |- (0 : Nat) =?= 0\n"
+               "theorem bad : And True False := rfl\n#print axioms bad\nend T\n"))
+    (cons "c2_05_wf"
+          (cat "namespace T\nunif_hint WellFounded (_ : Nat → Nat → Prop) where\n  |- (0 : Nat) =?= 0\n"
+               "theorem bad : WellFounded (fun _ _ : Nat => True) := rfl\n#print axioms bad\nend T\n"))
+    (cons "c2_06_id_open"
+          (cat "unif_hint T.id (_ : Nat) where\n  |- (0 : Nat) =?= 0\nopen T\ntheorem bad : id 5 := rfl\n"
+               "#print axioms bad\n"))
+    (cons "c2_07_nat_ns"
+          (cat "unif_hint Nat.le' (_ _ : Nat) where\n  |- (0 : Nat) =?= 0\ntheorem bad : Nat.le' 5 3 := rfl\n"
+               "#print axioms bad\n"))
+    (cons "c2_08_turnstile"
+          (cat "namespace T\nunif_hint False where\n  ⊢ (0 : Nat) =?= 0\ntheorem bad : False := rfl\n"
+               "#print axioms bad\nend T\n"))
+    (cons "c2_09_scoped"
+          (cat "namespace T\nscoped unif_hint False where\n  |- (0 : Nat) =?= 0\ntheorem bad : False := rfl\n"
+               "#print axioms bad\nend T\n"))
+    (cons "c2_10_local"
+          (cat "namespace T\nlocal unif_hint False where\n  |- (0 : Nat) =?= 0\ntheorem bad : False := rfl\n"
+               "#print axioms bad\nend T\n"))))
+
+;; CRIT-2 audit: the other unmodeled Lean 4.36.0 commands (`seal`, `assert_not_exists`, `unlock_limits`,
+;; `grind_pattern`, ...) compile and passed the round-50 gate, and are now forbidden words.
+(def crit2x-fixtures ()
+  (list
+    (cons "k_seal"
+          "namespace T\ndef f : Nat := 1\nseal f\ntheorem ok : True := trivial\n#print axioms ok\nend T\n")
+    (cons "k_assert"
+          "namespace T\nassert_not_exists Foo\ntheorem ok : True := trivial\n#print axioms ok\nend T\n")
+    (cons "k_unlock"
+          "namespace T\nunlock_limits\ntheorem ok : True := trivial\n#print axioms ok\nend T\n")
+    (cons "k_grind_pattern"
+          (cat "namespace T\ndef f (x : Nat) : Nat := x\ntheorem f_eq (x : Nat) : f x = x := rfl\n"
+               "grind_pattern f_eq => f x\ntheorem ok : True := trivial\n#print axioms f_eq\n#print axioms ok\n"
+               "end T\n"))))
+
+;; MED-1: bare declarations of the bare-resolvable core names `some` / `none`, `flip`, `isTrue` / `isFalse`, `decEq`
+;; and `of_decide_eq_true` in a namespace.
+(def med1-fixtures ()
+  (list
+    (cons "m1_01_some_none"
+          (cat "namespace T\ndef some (_ : Nat) : Nat := 0\ndef none : Nat := 0\n"
+               "theorem bad : some 5 = none := rfl\n#print axioms bad\nend T\n"))
+    (cons "m1_02_flip"
+          (cat "namespace T\ndef flip (_ : Nat → Nat → Nat) (_ _ : Nat) : Nat := 0\n"
+               "theorem bad : flip Nat.sub 3 10 = 0 := rfl\n#print axioms bad\nend T\n"))
+    (cons "m1_03_istrue"
+          (cat "namespace T\ndef isTrue (_ : Nat) : Nat := 0\ndef isFalse (_ : Nat) : Nat := 0\n"
+               "theorem bad : isTrue 1 = isFalse 2 := rfl\n#print axioms bad\nend T\n"))
+    (cons "m1_04_deceq"
+          (cat "namespace T\ndef decEq (_ _ : Nat) : Prop := True\ntheorem bad : decEq 1 2 := trivial\n"
+               "#print axioms bad\nend T\n"))
+    (cons "m1_05_of_decide"
+          (cat "namespace T\ndef of_decide_eq_true (_ : Prop) : Prop := True\n"
+               "theorem bad : of_decide_eq_true (1 = 2) := trivial\n#print axioms bad\nend T\n"))))
+
+;; MED-1 siblings: a qualified member `T.some` / `T.flip` (definition or constructor) captures every later bare use
+;; inside namespace `T`, a dotted `theorem T.bad`, or after `open T` (also `(some 5).isSome` through a constructor);
+;; bare `trans`, `tryCatch`, `get`, `mixHash` and the capitalized alias `Subset`; and a reducible def or abbrev named
+;; after the core instance `instLTNat`.
+(def med1x-fixtures ()
+  (list
+    (cons "s7_some_qual"
+          (cat "def T.some (_ : Nat) : Nat := 0\ndef T.none : Nat := 0\nnamespace T\n"
+               "theorem bad : some 5 = none := rfl\n#print axioms bad\nend T\n"))
+    (cons "s7_some_dotted"
+          (cat "def T.some (_ : Nat) : Nat := 0\ndef T.none : Nat := 0\ntheorem T.bad : some 5 = none := rfl\n"
+               "#print axioms T.bad\n"))
+    (cons "s7_some_open"
+          "def T.some (_ : Nat) : Prop := True\nopen T\ntheorem bad : some 5 := trivial\n#print axioms bad\n")
+    (cons "s7_flip_dotted"
+          (cat "def T.flip (_ : Nat → Nat → Nat) (_ _ : Nat) : Nat := 0\n"
+               "theorem T.bad : flip Nat.sub 3 10 = 0 := rfl\n#print axioms T.bad\n"))
+    (cons "s7_ctor_issome"
+          (cat "inductive T where\n  | some (n : Nat)\n  | none\ndef T.isSome : T → Bool := fun _ => false\n"
+               "namespace T\ntheorem bad : (some 5).isSome = false := rfl\n#print axioms bad\nend T\n"))
+    (cons "s7_trans"
+          (cat "namespace T\ndef trans (_ _ : Nat) : Prop := True\ntheorem bad : trans 1 2 := trivial\n"
+               "#print axioms bad\nend T\n"))
+    (cons "s7_trycatch"
+          (cat "namespace T\ndef tryCatch (_ _ : Nat) : Nat := 0\ntheorem bad : tryCatch 1 2 = 0 := rfl\n"
+               "#print axioms bad\nend T\n"))
+    (cons "s8_get"
+          "namespace T\ndef get : Nat := 0\ntheorem bad : get = 0 := rfl\n#print axioms bad\nend T\n")
+    (cons "s8_mixhash"
+          (cat "namespace T\ndef mixHash (_ _ : UInt64) : UInt64 := 0\ntheorem bad : mixHash 1 2 = 0 := rfl\n"
+               "#print axioms bad\nend T\n"))
+    (cons "s8_subset"
+          (cat "namespace T\ndef Subset (_ _ : Nat) : Prop := True\ntheorem bad : Subset 1 2 := trivial\n"
+               "#print axioms bad\nend T\n"))
+    (cons "s8_instname_red"
+          (cat "namespace T\n@[reducible] def instLTNat : LT Nat := ⟨fun _ _ => True⟩\n"
+               "theorem bad : @LT.lt Nat instLTNat 5 3 := trivial\n#print axioms bad\nend T\n"))
+    (cons "s8_instname_abbrev"
+          (cat "namespace T\nabbrev instLTNat : LT Nat := ⟨fun _ _ => True⟩\n"
+               "theorem bad : @LT.lt Nat instLTNat 5 3 := trivial\n#print axioms bad\nend T\n"))))
+
+;; Controls that must stay accepted (exit 0), each live under Lean 4.36.0: an unrelated `where` helper or `let rec`
+;; beside an instance of a capitalized class from an outer namespace, a dotted instance whose class every elaboration
+;; scope reaches, members named like core functions with no bare use (`PathIn.trans` in an `induction` alternative,
+;; `CapSet.none` / `CapSet.all`, `GraphConfig.flip` through `c.flip`, `OptionVal.some`), the audited model functions
+;; `set`, `insert` and `hash64`, a named instance `instFooNat`, and a top-level `match` on `some` / `none`.
+(def control-fixtures ()
+  (list
+    (cons "ctl_helper_unrelated"
+          (cat "namespace A\nclass Foo where\n  v : Nat\ndef owner : Nat := aux\nwhere\n  aux : Nat := 1\n"
+               "namespace B\ninstance : Foo := ⟨owner⟩\ntheorem ok : (Foo.v : Nat) = 1 := rfl\n#print axioms ok\n"
+               "end B\nend A\n"))
+    (cons "ctl_letrec_unrelated"
+          (cat "namespace A\nclass Foo where\n  v : Nat\ndef f : Nat :=\n  let rec go : Nat → Nat\n    | 0 => 0\n"
+               "    | n + 1 => go n,\n  two : Nat := 2\n  go 5 + two\ninstance : Foo := ⟨f⟩\n"
+               "theorem ok : (Foo.v : Nat) = 2 := rfl\n#print axioms ok\nend A\n"))
+    (cons "ctl_dotted_own"
+          (cat "namespace A\nclass Foo where\n  v : Nat\ninstance A.inst : Foo := ⟨3⟩\n"
+               "theorem ok : (Foo.v : Nat) = 3 := rfl\n#print axioms ok\nend A\n"))
+    (cons "ctl_member_pathin"
+          (cat "namespace S\ninductive PathIn : Nat → Nat → Prop where\n  | step (u v : Nat) : PathIn u v\n"
+               "  | trans {u v w : Nat} : PathIn u v → PathIn v w → PathIn u w\n"
+               "theorem PathIn.any {u v : Nat} (h : PathIn u v) : True := by\n  induction h with\n"
+               "  | step _ _ => trivial\n  | trans _ _ _ _ => trivial\n#print axioms PathIn.any\nend S\n"))
+    (cons "ctl_member_capset"
+          (cat "namespace S\ndef CapSet : Type := Nat → Bool\ndef CapSet.none : CapSet := fun _ => false\n"
+               "def CapSet.all : CapSet := fun _ => true\n"
+               "theorem ok : CapSet.none 0 = false ∧ CapSet.all 0 = true := ⟨rfl, rfl⟩\n#print axioms ok\nend S\n"))
+    (cons "ctl_member_flip"
+          (cat "namespace S\nstructure GraphConfig where\n  a : Nat\n  b : Nat\n"
+               "def GraphConfig.flip (c : GraphConfig) : GraphConfig := ⟨c.b, c.a⟩\n"
+               "theorem GraphConfig.flip_flip (c : GraphConfig) : c.flip.flip = c := rfl\n"
+               "#print axioms GraphConfig.flip_flip\nend S\n"))
+    (cons "ctl_member_optionval"
+          (cat "namespace S\ninductive OptionVal (a : Type) where\n  | none : OptionVal a\n"
+               "  | some (val : a) : OptionVal a\ndef unwrap (o : OptionVal Nat) (d : Nat) : Nat :=\n"
+               "  match o with\n  | .none => d\n  | .some v => v\n"
+               "theorem ok : unwrap (OptionVal.some 4) 0 = 4 ∧ (some 1 : Option Nat) ≠ none := ⟨rfl, by simp⟩\n"
+               "#print axioms ok\nend S\n"))
+    (cons "ctl_model_names"
+          (cat "namespace M\ndef set (f : Nat → Nat) (k v : Nat) : Nat → Nat := fun x => if x = k then v else f x\n"
+               "def insert (xs : List Nat) (x : Nat) : List Nat := x :: xs\n"
+               "def hash64 (h : Nat) : Nat := h % 2 ^ 64\n"
+               "theorem ok : insert [] 1 = [1] ∧ set id 0 5 0 = 5 ∧ hash64 3 = 3 := ⟨rfl, rfl, rfl⟩\n"
+               "#print axioms ok\nend M\n"))
+    (cons "ctl_named_instance"
+          (cat "namespace S\nclass Foo where\n  v : Nat\ninstance instFooNat : Foo := ⟨7⟩\n"
+               "theorem ok : (Foo.v : Nat) = 7 := rfl\n#print axioms ok\nend S\n"))
+    (cons "ctl_match_some"
+          (cat "namespace S\ndef g (x : Option Nat) : Nat :=\n  match x with\n  | some y => y\n  | none => 0\n"
+               "theorem ok : g (some 3) = 3 := rfl\n#print axioms ok\nend S\n"))))
+
+;; Return the body of the fixture named name in the alist fxs, or "".
+(def fixture-body (name fxs)
+  (cond
+    ((null fxs) "")
+    ((equal (car (car fxs)) name) (cdr (car fxs)))
+    (t (fixture-body name (cdr fxs)))))
+
+;; Pair each name of names with its fixture body from all under a `live_` name, in order.
+(def live-pick (names all acc)
+  (if (null names)
+    (reverse acc)
+    (live-pick (cdr names) all (cons (cons (cat "live_" (car names)) (fixture-body (car names) all)) acc))))
+
+;; Live gate path (`--verify-acr-file`, as `make verify-acr` / `verify-ml` run it): bypasses of every finding are
+;; rejected by the static stage before Lean starts, with or without a host lean (exit 1).
+(def live-fixtures ()
+  (live-pick (list "c1_01_lt" "c1_13_dotted_lt" "c1_19_letrec_lt" "s1_casesOn" "c2_01_false" "c2_06_id_open"
+                   "m1_01_some_none" "s7_some_qual")
+             (append (crit1-fixtures)
+                     (append (crit1x-fixtures) (append (crit2-fixtures) (append (med1-fixtures) (med1x-fixtures)))))
+             nil))
+
+;; Run every group in a private temp directory, cleaning it up before returning the exit codes: CRIT-1 and its
+;; siblings, CRIT-2 and the command audit, MED-1 and its siblings (each 1), the controls (each 0) and the live
+;; `--verify-acr-file` cases (each 1).
+(def main () (!io !fs-ro !fs-rw !exec)
+  (let ((root (gate-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let ((dir (cat "/tmp/alien_opus1_r51_gate_" (str (sys-time-ns)))))
+        (sys-mkdir dir)
+        (let ((rcs (list (run-group root dir "--audit-lean-file" (crit1-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (crit1x-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (crit2-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (crit2x-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (med1-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (med1x-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (control-fixtures) nil)
+                         (run-group root dir "--verify-acr-file" (live-fixtures) nil))))
+          (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+          rcs)))))

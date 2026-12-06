@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 48 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -51,6 +51,8 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [2n, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at"];
   } else if (al_equal(name, "f64-vec-make")) {
     return [2n, "rt_b_f64_vec_make", "rt_clo_f64_vec_make"];
+  } else if (al_equal(name, "vec-make")) {
+    return [2n, "rt_b_vec_make", "rt_clo_vec_make"];
   } else if (al_equal(name, "bytes-ascii-upcase")) {
     return [1n, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"];
   } else if (al_equal(name, "bytes-ascii-downcase")) {
@@ -116,13 +118,15 @@ export function xaWordXxhP(hn: unknown): unknown {
 
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
- * f64-vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+ * f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
  */
 export function xaWordRetType(hn: unknown, argc: unknown): unknown {
   if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
     return "f64";
   } else if ((al_equal(argc, 2n) && al_equal(hn, "f64-vec-make"))) {
     return "f64-vec";
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "vec-make"))) {
+    return "vec";
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordCaseP(hn)))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_truthy(xaWordXxhP(hn)))) {
@@ -138,7 +142,7 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
 
 /**
  * Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
- * offset, f64-vec-make an integer count and any number, the ASCII case maps a string, and the range hashes a string,
+ * offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
  * two fixnum bounds and an exact integer seed.
  */
 export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown {
@@ -148,7 +152,7 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
     } else {
       return 1n;
     }
-  } else if ((al_equal(argc, 2n) && al_equal(hn, "f64-vec-make"))) {
+  } else if ((al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "f64-vec-make", "vec-make")))) {
     if (al_equal(idx, 0n)) {
       return 1n;
     } else {
@@ -183,10 +187,24 @@ export function xaWordRtKind(rtn: unknown): unknown {
     return "f64";
   } else if (al_equal(rtn, "rt_b_f64_vec_make")) {
     return "f64-vec";
+  } else if (al_equal(rtn, "rt_b_vec_make")) {
+    return "vec";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase"))) {
     return "string";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
     return "fix";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
+ * fresh boxed vector), else nil.
+ */
+export function xaWordRtKindFact(rtn: unknown): unknown {
+  if (al_equal(xaWordRtKind(rtn), "vec")) {
+    return ["kind", "vec"];
   } else {
     return null;
   }
@@ -222,8 +240,8 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
 }
 
 /**
- * Runtime labels of the word builtins, their integer and float appends, the float loads and f64-vec-make, all of
- * fixed arity two (backend ABI descriptors).
+ * Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
+ * all of fixed arity two (backend ABI descriptors).
  */
 export function xaWordRtArity2P(rtn: unknown): unknown {
   return al_or(
@@ -234,7 +252,10 @@ export function xaWordRtArity2P(rtn: unknown): unknown {
         : (
           (xaWordPushfRtWidth(rtn) > 0n)
             ? true
-            : al_or(xaWordRtF64P(rtn), () => al_equal(rtn, "rt_b_f64_vec_make"))
+            : al_or(
+              xaWordRtF64P(rtn),
+              () => (al_equal(rtn, "rt_b_f64_vec_make") || al_equal(rtn, "rt_b_vec_make"))
+            )
         )
     )
   );

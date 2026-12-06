@@ -720,8 +720,9 @@ function xaScanTopRaw(forms, mod) {
       } else if ((pairp(f) && al_equal(head(f), sym("defvar")))) {
         return xaScanDefvar(f, rem, mod);
       } else {
+        const f1 = xaRefLowerAsserts(f, xaCmodContractsP(mod));
         const v = tail(tail(tail(mod)));
-        const mod2 = xaCmodWithV(mod, mapPut(v, 4n, cons(f, al_at(v, 4n))));
+        const mod2 = xaCmodWithV(mod, mapPut(v, 4n, cons(f1, al_at(v, 4n))));
         return xaScanTopRaw(rem, mod2);
       }
     }
@@ -1451,7 +1452,7 @@ function xaScanDefun(f, isloc, rem, mod) {
   const reqs = xaAppendFast(preqs, head(cr));
   const enss = ((retpred === null) ? nth(1n, cr) : cons(retpred, nth(1n, cr)));
   const decs = nth(2n, cr);
-  const realBody = nth(3n, cr);
+  const realBody = xaRefLowerAsserts(nth(3n, cr), xaCmodContractsP(mod));
   const hascon = (al_bool((!(reqs === null))) || (al_bool((!(enss === null))) || al_bool((!(decs === null)))));
   const declRc = (al_truthy(head(sig)) ? xaAirLRetCountFromType(rawret) : null);
   const puniq = (al_truthy(tail(pu)) ? head(pu) : null);
@@ -2884,7 +2885,8 @@ function xaShakeModOpts(mod, force_2, includeStdRoots) {
         : null
     );
     const tfn = xaCmodTraceFn(mod);
-    const stds = (((!(tfn === null)) && (al_len(tfn) > 0n)) ? cons("xa-std-json-str", stds0) : stds0);
+    const stds1 = (((!(tfn === null)) && (al_len(tfn) > 0n)) ? cons("xa-std-json-str", stds0) : stds0);
+    const stds = xaAppendFast(xaTgxKeep(mod), stds1);
     const r0 = xaShakeSeedNames(stds, funs, null, null);
     const roots = exps;
     if ((roots === null)) {

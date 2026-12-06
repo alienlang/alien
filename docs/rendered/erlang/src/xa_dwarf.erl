@@ -739,12 +739,15 @@ xa_dw_line_key(Name) ->
         false -> Base
     end.
 
-%% CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
-%% the trampoline continuation labels entered inside an established rbp frame, else 0.
+%% CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
+%% entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
+%% frame, else 0.
 xa_dw_seed_kind(Lbls) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> 0;
-        false -> case (al_car(Lbls) =:= "_start") of
+        false -> case ((al_car(Lbls) =:= "_start") orelse
+            (al_car(Lbls) =:= "rt_acr_ctx_trampoline") orelse
+            (al_car(Lbls) =:= "rt_acr_a64_ctx_trampoline")) of
             true -> 2;
             false -> case ((al_car(Lbls) =:= "rt_tail_guard_ret") orelse (al_car(Lbls) =:= "rt_try_catch")) of
                 true -> 1;
