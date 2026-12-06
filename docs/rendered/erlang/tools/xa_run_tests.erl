@@ -2747,6 +2747,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/search/hnsw_alien.aln",
         "bench/raster/scene.aln",
         "bench/raster/run.aln",
+        "bench/physics2d/scene.aln",
+        "bench/physics2d/run.aln",
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
         "bench/raft/run.aln",
@@ -2931,6 +2933,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_xlsx_oracle_test.aln",
         "tests/exp_raster_test.aln",
         "tests/exp_raster_hostile_test.aln",
+        "tests/exp_physics2d_test.aln",
+        "tests/exp_physics2d_edge_test.aln",
+        "tests/exp_physics2d_review_test.aln",
         "tests/exp_x509_test.aln",
         "tests/exp_x509_hostile_test.aln",
         "tests/exp_x509_oracle_test.aln",
@@ -3654,6 +3659,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-raster-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["raster"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-physics2d-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["physics2d"]),
             EnvS,
             Wd,
             nil
