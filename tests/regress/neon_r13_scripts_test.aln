@@ -212,24 +212,28 @@
          (script (cat root "/tools/scripts/update-bench-docs.aln"))
          (r-chk (r13-exec (list runner script "--root" root "--check")))
          (_1 (r13-assert (and (fx= (nth 0 r-chk) 0)
-                              (r13-contains (nth 1 r-chk) "12 benchmark output files"))
+                              (r13-contains (nth 1 r-chk) "16 benchmark output files"))
                "update-bench-docs live --check"
                (cat (nth 1 r-chk) (nth 2 r-chk))))
          (copy-root (cat work "/bench_repo"))
          (r-setup
            (r13-sh
-             (cat "set -eu; root=$1; dst=$2; mkdir -p \"$dst/docs/assets\" \"$dst/bench/verify\" \"$dst/bench/acr/conc_bench\" \"$dst/bench/ml\"; "
+             (cat "set -eu; root=$1; dst=$2; mkdir -p \"$dst/docs/assets\" \"$dst/bench/verify\" \"$dst/bench/acr/conc_bench\" \"$dst/bench/ml\" \"$dst/bench/db\" \"$dst/bench/web\" \"$dst/bench/dw\"; "
                   "cp \"$root/bench/results.json\" \"$dst/bench/results.json\"; "
                   "cp \"$root/bench/verify/verif_results.json\" \"$dst/bench/verify/verif_results.json\"; "
                   "cp \"$root/bench/acr/conc_bench/results.json\" \"$dst/bench/acr/conc_bench/results.json\"; "
                   "cp \"$root/bench/ml/results.json\" \"$dst/bench/ml/results.json\"; "
+                  "cp \"$root/bench/ml/results_a100_infer.json\" \"$dst/bench/ml/results_a100_infer.json\"; "
+                  "cp \"$root/bench/db/results.json\" \"$dst/bench/db/results.json\"; "
+                  "cp \"$root/bench/web/results.json\" \"$dst/bench/web/results.json\"; "
+                  "cp \"$root/bench/dw/results.json\" \"$dst/bench/dw/results.json\"; "
                   "cp \"$root/docs/ML-GUIDE.md\" \"$dst/docs/ML-GUIDE.md\"; "
                   "cp \"$root/README.md\" \"$dst/README.md\"; "
                   "cp \"$root/docs/benchmarks.md\" \"$dst/docs/benchmarks.md\"; "
                   "cp \"$root/docs/concurrency-guide.md\" \"$dst/docs/concurrency-guide.md\"")
              (list root copy-root)))
          (_2 (r13-assert (fx= (nth 0 r-setup) 0) "update-bench-docs stage copy" (nth 2 r-setup)))
-         ;; Generate all 8 SVGs and 4 Markdown files from scratch and verify byte-for-byte equality with committed files.
+         ;; Generate all 12 SVGs and 4 Markdown files from scratch and verify byte-for-byte equality with committed files.
          (r-gen (r13-exec (list runner script "--root" copy-root)))
          (_3 (r13-assert (fx= (nth 0 r-gen) 0) "update-bench-docs regenerate" (cat (nth 1 r-gen) (nth 2 r-gen))))
          (r-cmp
@@ -238,11 +242,12 @@
                   "for f in README.md docs/benchmarks.md docs/concurrency-guide.md docs/ML-GUIDE.md "
                   "docs/assets/bench-compile-time.svg docs/assets/bench-steady-state.svg "
                   "docs/assets/bench-concurrency.svg docs/assets/bench-ml.svg docs/assets/bench-ml-inference.svg "
+                  "docs/assets/bench-ml-a100.svg docs/assets/bench-db.svg docs/assets/bench-web.svg docs/assets/bench-dw.svg "
                   "docs/assets/bench-verification.svg docs/assets/bench-tokens.svg docs/assets/bench-code-and-binary.svg; do "
                   "  cmp -s \"$root/$f\" \"$dst/$f\" || { echo \"MISMATCH:$f\" >&2; exit 1; }; "
                   "done")
              (list root copy-root)))
-         (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 12-file byte parity" (nth 2 r-cmp)))
+         (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 16-file byte parity" (nth 2 r-cmp)))
          (r-chk2 (r13-exec (list runner script "--root" copy-root "--check")))
          (_5 (r13-assert (fx= (nth 0 r-chk2) 0) "update-bench-docs --check on regenerated copy" (nth 2 r-chk2)))
          ;; Tamper one SVG and confirm --check reports stale.
