@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 95 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2226,6 +2226,21 @@ function xaAirH2lEmitF64ToStr(ins, args, origArgs, dsts, facts, attrs, kmap, kfi
 }
 
 /**
+ * True when the H->L kind map proves variable `x-op` is an `f64` or a fixnum, the exact kinds a `h.check` of that kind
+ * tests (its result is already substituted by its source): the same map licenses every consumer's unchecked fast path,
+ * and an inlined `f64` helper's parameter guard on a typed-vector element read is the case AIR-H facts cannot see.
+ */
+function xaAirH2lCheckKnownP(kind, xOp, kmap) {
+  return (
+    al_eq(xaAirVOpTag(xOp), sym("var")) &&
+    (
+      (al_equal(kind, "f64") || al_equal(kind, "fix")) &&
+      al_equal(xaSbGetVal(xaAirVOpArg1(xOp), kmap), kind)
+    )
+  );
+}
+
+/**
  * Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
  * facts or attributes when an unchanged instruction can be forwarded verbatim.
  */
@@ -2324,6 +2339,9 @@ function xaAirH2lInstH(ins, op0, op, dsts, origArgs, args, facts, src, attrs, su
         return xaAirH2lEmitFacts(dsts, "h.const", [a0], facts, attrs, st0);
       }
     }
+  } else if ((al_equal(op, "h.check") &&
+    al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), xaAirH2lStKmap(st0))))) {
+    return st0;
   } else if (al_equal(op, "h.check")) {
     const kind = xaAirVOpArg1(nth(0n, args));
     const xOp = nth(1n, args);
