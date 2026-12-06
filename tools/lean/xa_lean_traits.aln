@@ -1039,7 +1039,7 @@
   (if (not (and (pairp hdr) (xal-proper-list-p hdr) (pairp (cdr hdr))))
     ctx
     (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) (at ctx 6)
-         (xal-t9c-mask-mts (cdr hdr) (at ctx 7)) (at ctx 8) (at ctx 9) (at ctx 10))))
+         (xal-t9c-mask-mts (cdr hdr) (at ctx 7)) (at ctx 8) (at ctx 9) (at ctx 10) (at ctx 11))))
 
 ;; Resolves every trait and constrained generic call in one def's parameters, return refinement, contracts and body.
 (def- xal-t9c-resolve-def ((f any) (ctx (vec any))) -> xal-ResPair
@@ -1058,7 +1058,9 @@
            (is-ref (and hasr (pairp raw-rt) (xal-proper-list-p raw-rt) (fx= (xal-proper-list-len raw-rt) 2)
                         (symbolp (car raw-rt)) (pairp (cadr raw-rt)) (not (null ret-ty))))
            (env (xal-t9c-param-env (nth 2 f) (at dctx 5) (at dctx 7) (map)))
-           (gp (xal-t9c-guarded-params (nth 2 f) (at dctx 5) (at dctx 7) (map)))
+           (gp (if (and (at dctx 11) (symbolp (cadr f)))
+                 (xal-t9c-guarded-params (nth 2 f) (at dctx 5) (at dctx 7) (map))
+                 (map)))
            (bctx (if (fx= (len gp) 0) dctx (xal-t9c-with-guarded dctx gp))))
       (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names (nth 2 f) nil) dctx))
                    (ps2 (xal-t9c-rw-params (nth 2 f) env dctx nil))
@@ -1102,7 +1104,7 @@
 (def- xal-t9c-check-generic ((g (vec any)) (ctx (vec any))) -> xal-ResPair
   (let* ((tvmap (xal-t9c-tvset (at g 2) (map)))
          (cctx (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) tvmap 'check
-                    (at ctx 7) (at ctx 8) (at ctx 9) (map)))
+                    (at ctx 7) (at ctx 8) (at ctx 9) (map) nil))
          (env (xal-t9c-param-env (at g 4) tvmap (at ctx 7) (map)))
          (sig (at g 5))
          (ret-ty (if (and (pairp sig) (eq (car sig) '->) (pairp (cdr sig)))
@@ -1215,9 +1217,15 @@
                   (if aerr
                     (cons nil aerr)
                     (let* ((out (xal-t9c-rebuild forms (at cr 1) ginst nil))
+                           (psigs (xal-t9c-psigs forms mts (map)))
+                           (can-fold-fn
+                             (not (or (has decls "functionp") (has owners "functionp")
+                                      (has (at cr 2) "functionp") (has psigs "functionp")
+                                      (has tsigs 'functionp)
+                                      (xal-t9c-macro-or-progn-defines-p forms "functionp"))))
                            (ctx (vec owners traits (at cr 0) (at cr 2)
                                      (xal-t9c-defret-sops (map-keys sops) sops (xal-t9c-defret out mts (map)))
-                                     (map) 'rw mts (xal-t9c-psigs forms mts (map)) tsigs (map))))
+                                     (map) 'rw mts psigs tsigs (map) can-fold-fn)))
                       (xal-let-ok ((_c (xal-t9c-check-generics (at cr 3) ctx)))
                         (xal-t9c-resolve-forms out ctx nil))))))))))))))))))))
 
