@@ -544,10 +544,14 @@
                      (run-a64-lib-case-flags t72a acr-comp alien-cli qemu "t63_acr_quic_rfc9001" "4" 180 verbose
                        (list "--strict-types"))
                      t72a))
+              (t72b (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t72 acr-comp alien-cli qemu "t64_acr_quic_pq_hw_aead" "4" 240 verbose
+                        (list "--strict-types"))
+                      t72))
               (t73 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t72 acr-comp alien-cli qemu "t45_acr_hot_reload" "4" 180 verbose
+                     (run-a64-lib-case-flags t72b acr-comp alien-cli qemu "t45_acr_hot_reload" "4" 180 verbose
                        (list "--strict-types"))
-                     t72))
+                     t72b))
               (t74 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags-env t73 acr-comp alien-cli qemu "t46_acr_rt_qos" "4" 180 verbose
                        (list "--acr-rt-qos" "--strict-types")

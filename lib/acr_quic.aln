@@ -1,6 +1,6 @@
 ;;; lib/acr_quic.aln -- Pure-Alien RFC 9000/9001/9002/9438 QUIC transport on ACR green actors
 ;;; Zero external dependencies: RFC 9001 AES-128-GCM/ECB (Initial & negotiated) + ChaCha20-Poly1305,
-;;; RFC 8446 TLS 1.3 CRYPTO-frame handshake with X.509 Ed25519 certs and RFC 9000 Section 18 transport
+;;; RFC 8446 TLS 1.3 CRYPTO-frame handshake (X25519/X25519MLKEM768), X.509 Ed25519 certs, RFC 9000 Section 18 transport
 ;;; parameters, RFC 9438 CUBIC + HyStart++ congestion control, RFC 9000 Section 9 active connection
 ;;; migration (PATH_CHALLENGE/PATH_RESPONSE + 3x anti-amplification), and batched recvmmsg/sendmmsg UDP.
 ;;; Helpers live in lib/acr_quic_wire.aln, lib/acr_quic_crypto.aln, and lib/acr_quic_cc.aln.
@@ -505,18 +505,18 @@
   ;; Start the client handshake by queueing a standard RFC 8446 TLS 1.3 ClientHello in the Initial space.
   (def- client-start ((c QConn)) -> QConn
     (let* ((hs (qconn-hs c))
-           (ch (qc/tls-build-ch (qhs-random hs) (qhs-pub hs) (quicconfig-alpn (qconn-cfg c))
+           (ch (qc/quic-build-ch (qhs-random hs) (qhs-priv hs) (quicconfig-alpn (qconn-cfg c))
                  (encode-tp c) (qhs-cipher-pref hs))))
       (queue-crypto (qconn-with-hs c (qhs-with-transcript hs ch)) 0 ch)))
 
-  ;; Client: ServerHello -> cipher suite, X25519 secret, handshake keys.
+  ;; Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys.
   (def- cli-on-sh ((c QConn) (body str) (raw str)) -> QConn
     (let* ((hs (qconn-hs c))
            (sh (qc/tls-parse-sh body (qhs-cipher-pref hs))))
       (if (null sh) (fail c 306 "bad ServerHello")
         (let* ((cipher (car sh))
-               (shared (tls/x25519-scalarmult (qhs-priv hs) (cdr sh))))
-          (if (ct-eq shared (zeros 32)) (fail c 303 "degenerate X25519 share")
+               (shared (qc/quic-cli-kex (qhs-priv hs) (cdr sh))))
+          (if (fx= (len shared) 0) (fail c 303 "degenerate key share")
             (let* ((tr (cat (qhs-transcript hs) raw))
                    (sec (hs-secrets shared (sha256 tr)))
                    (hs2 (qhs-with-cipher
@@ -579,21 +579,21 @@
            (ch (qc/tls-parse-ch body (quicconfig-alpn cfg) (qhs-cipher-pref hs))))
       (if (not (fx= (qc/tlschparsed-err ch) 0)) (fail c (qc/tlschparsed-err ch) "bad ClientHello")
         (let* ((tpm (decode-tp (qc/tlschparsed-tp ch) 0 (map)))
-               (shared (tls/x25519-scalarmult (qhs-priv hs) (qc/tlschparsed-peer-pub ch))))
+               (kx (qc/quic-srv-kex (qhs-priv hs) (qc/tlschparsed-peer-pub ch))))
           (cond
             ((null tpm) (fail c 8 "malformed transport parameters"))
-            ((ct-eq shared (zeros 32)) (fail c 303 "degenerate X25519 share"))
-            (t (srv-flight (apply-peer-tp c tpm) hs shared ch raw)))))))
+            ((fx= (len (cdr kx)) 0) (fail c 303 "degenerate key share"))
+            (t (srv-flight (apply-peer-tp c tpm) hs kx ch raw)))))))
 
   ;; Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
   ;; CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
-  (def- srv-flight ((c0 QConn) (hs QHs) (shared str) (ch qc/TlsChParsed) (raw str)) -> QConn
+  (def- srv-flight ((c0 QConn) (hs QHs) (kx (pair str str)) (ch qc/TlsChParsed) (raw str)) -> QConn
     (if (conn-done c0) c0
       (let* ((cfg (qconn-cfg c0))
              (cipher (qc/tlschparsed-cipher ch))
-             (sh (qc/tls-build-sh (qhs-random hs) (qc/tlschparsed-session-id ch) cipher (qhs-pub hs)))
+             (sh (qc/tls-build-sh (qhs-random hs) (qc/tlschparsed-session-id ch) cipher (car kx)))
              (tr1 (cat raw sh))
-             (sec (hs-secrets shared (sha256 tr1)))
+             (sec (hs-secrets (cdr kx) (sha256 tr1)))
              (ee (qc/tls-build-ee (qc/tlschparsed-alpn ch) (encode-tp c0)))
              (cert (qc/tls-build-cert (qc/quic-ed25519-cert (quicconfig-seed cfg) (quicconfig-pub cfg))))
              (tr2 (cat tr1 ee cert))
@@ -1866,7 +1866,7 @@
                (pid (spawn (lambda () (ep-start fd p cfg cipher-pref no-mig)) nil)))
           (make-quiclistener pid p fd)))))
 
-  ;; Bind a UDP socket on host:port and start a QUIC listener with an optional TLS 1.3 cipher preference.
+  ;; Bind a UDP socket on host:port and start a QUIC listener with an optional cipher preference OR qc/kex-* bits.
   (def quic-listen-cipher ((host str) (port i64) (cfg QuicConfig) (cipher-pref i64)) -> (? QuicListener) (!io !actors !fs-ro)
     (listen-opts host port cfg cipher-pref nil))
 
@@ -1911,7 +1911,7 @@
       (send (quiclistener-pid l) (QStop (self) tag))
       (quic-await tag 60000 (QRBool tg ok) ok nil)))
 
-  ;; Connect to host:port with an optional TLS 1.3 cipher preference (0 default, 0x1301 AES-128-GCM, 0x1303 ChaCha20).
+  ;; Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
   (def quic-connect-cipher ((host str) (port i64) (cfg QuicConfig) (tmo i64) (cipher-pref i64))
     -> (? QuicConn) (!io !actors !fs-ro)
     (let* ((ip (if (equal host "localhost") "127.0.0.1" host))
