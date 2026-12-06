@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: the multi-predicate alias form `(type Port (i64 p (>= p 1) (<= p 65535)))` means the
+;; conjunction of its predicates, exactly like the single `and` spelling.
+(type Port (i64 p (>= p 1) (<= p 65535)))
+(def use-port ((x Port)) -> Port x)
+(def main () -> (list i64) (list (use-port 1) (use-port 443)))

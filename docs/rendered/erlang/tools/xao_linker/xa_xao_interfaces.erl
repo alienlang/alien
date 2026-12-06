@@ -1954,7 +1954,7 @@ xal_xif_valid_meta_p(M) ->
                                                                             (al_nth(2, F) < 6401000) andalso
                                                                             (al_mod(al_wrap((al_nth(2, F) - 1000)), 64) =:= 0));
                                                                         false -> case (H =:= "__xa_type_meta") of
-                                                                            true -> case (xal_list_len(F) =:= 5) of
+                                                                            true -> case ((xal_list_len(F) =:= 5) orelse ((xal_list_len(F) =:= 6) andalso (al_nth(5, F) =:= true))) of
                                                                                 true ->
                                                                                     case is_list(al_nth(1, F)) of
                                                                                         true ->

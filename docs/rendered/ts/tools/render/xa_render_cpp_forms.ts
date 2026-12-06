@@ -1726,7 +1726,9 @@ export function xarCppExprValuesArity(e: unknown): unknown {
 /** Render the prototype line for a C++20 function or macro, using concrete `std::tuple<AlVal, ...>` (never deduced `auto`) for inferred multi-return. */
 export function xarCppRenderDefunProto(form: unknown, kindTag: unknown, env0: unknown, stbl: unknown): unknown {
   const [_fnSym, fnRaw, tparams0] = xarSplitFnHdr(head(tail(form)));
-  const [tparams, evars] = xarPartitionTparams(tparams0);
+  const [tparamsAll, evars] = xarPartitionTparams(tparams0);
+  const lenvs = xarT12LenTparams(form, tparamsAll);
+  const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
   const params = head(tail(tail(form)));
   const rest = tail(tail(tail(form)));
   const kw = xarEnvKw(env0);
@@ -1736,7 +1738,8 @@ export function xarCppRenderDefunProto(form: unknown, kindTag: unknown, env0: un
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
     return "";
   } else {
-    const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
+    const [tvars, tpset0] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
+    const tpset = xarT12TpsetWithLens(tpset0, lenvs);
     const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
     const tdecl = (
       al_truthy(xarAnyBoundsP(bounds))
@@ -1979,7 +1982,9 @@ export function xarCppCollectFwdDeclsLoop(forms: unknown, idx: unknown, lastVal:
 /** Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`. */
 export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unknown, stbl: unknown): unknown {
   const [_fnSym, fnRaw, tparams0] = xarSplitFnHdr(head(tail(form)));
-  const [tparams, evars] = xarPartitionTparams(tparams0);
+  const [tparamsAll, evars] = xarPartitionTparams(tparams0);
+  const lenvs = xarT12LenTparams(form, tparamsAll);
+  const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
   const params = head(tail(tail(form)));
   const rest = tail(tail(tail(form)));
   const kw = xarEnvKw(env0);
@@ -1988,7 +1993,8 @@ export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkn
   const modCtx = xarEnvToModCtx(env0);
   const fwdFns = stbl.get("__cpp_fwd_fns");
   const wasFwd = (al_bool((!(fwdFns === null))) && al_bool(fwdFns.has(fnName)));
-  const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
+  const [tvars, tpset0] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
+  const tpset = xarT12TpsetWithLens(tpset0, lenvs);
   const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
   const tdecl = (
     al_truthy(xarAnyBoundsP(bounds))

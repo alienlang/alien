@@ -2851,15 +2851,21 @@ pub fn xal_type_expr_list_p(xs: Val, tmap: Val, allow_bang: Val) -> Val {
 }
 
 /// Validates union `(or T1 T2 ...)` members: forbids `!unique`, rejects all-nil unions, allows `nil` beside non-nil types.
-pub fn xal_or_member_list_eff_p(xs: Val, tmap: Val, epset: Val, has_non_nil: Val) -> Val {
+pub fn xal_or_member_list_eff_p(xs: Val, tmap: Val, epset: Val, has_non_nil: Val, in_arg: Val) -> Val {
     if xs.is_none() {
         has_non_nil
     } else if (!pairp(xs)) {
         None
     } else if head(xs).is_none() {
-        xal_or_member_list_eff_p(tail(xs), tmap, epset, has_non_nil)
+        xal_or_member_list_eff_p(tail(xs), tmap, epset, has_non_nil, in_arg)
+    } else if (!xal_t12_symlit_name(head(xs)).is_none()) {
+        if in_arg.is_none() {
+            xal_or_member_list_eff_p(tail(xs), tmap, epset, true, in_arg)
+        } else {
+            None
+        }
     } else if al_truthy(&(xal_type_expr_p_with_eff(head(xs), tmap, epset, None, true))) {
-        xal_or_member_list_eff_p(tail(xs), tmap, epset, true)
+        xal_or_member_list_eff_p(tail(xs), tmap, epset, true, in_arg)
     } else {
         None
     }
@@ -2980,13 +2986,15 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
         let has_bang = xal_sym_bang_p(hd);
         let s = xal_unbang_type_str(hd);
         let n = xal_proper_list_len(args);
-        if al_truthy(&(has_bang)) {
+        if al_eq(hd, sym("quote")) {
+            (in_arg.is_none() && (!xal_t12_symlit_name(expr).is_none()))
+        } else if al_truthy(&(has_bang)) {
             if al_truthy(&(allow_bang)) {
                 (if (s == "vec") { (if (n == 1) { xal_type_expr_p_with_eff(head(args), tmap, epset, None, true) } else { (if (n == 2) { if al_truthy(&(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true))) {
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t12_vlen_slot_ok_p(head(tail(args)), tmap)
                 } else {
                     None
-                } } else { None }) }) } else { (if al_truthy(&(xal_packed_vec_base_p(s))) { (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_type_expr_list_eff_p(args, tmap, epset, None) } else { None }) } else { None }) }) })
+                } } else { None }) }) } else { (if al_truthy(&(xal_packed_vec_base_p(s))) { (if (n == 1) { xal_t12_vlen_slot_ok_p(head(args), tmap) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_type_expr_list_eff_p(args, tmap, epset, None) } else { None }) } else { None }) }) })
             } else {
                 None
             }
@@ -2995,7 +3003,7 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
                 xal_type_expr_p_with_eff(head(args), tmap, epset, None, true)
             } else if (n == 2) {
                 if al_truthy(&(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true))) {
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t12_vlen_slot_ok_p(head(tail(args)), tmap)
                 } else {
                     None
                 }
@@ -3003,11 +3011,11 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
                 None
             }
         } else if al_truthy(&(xal_packed_vec_base_p(s))) {
-            (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None })
+            (if (n == 1) { xal_t12_vlen_slot_ok_p(head(args), tmap) } else { None })
         } else if ((s == "list") || (s == "pvec") || (s == "?") || (s == "future") || (s == "pid")) {
             (if (n == 1) { xal_type_expr_p_with_eff(head(args), tmap, epset, None, true) } else { None })
         } else if (s == "or") {
-            (if (n >= 2) { xal_or_member_list_eff_p(args, tmap, epset, None) } else { None })
+            (if (n >= 2) { xal_or_member_list_eff_p(args, tmap, epset, None, in_arg) } else { None })
         } else if ((s == "map") || (s == "pair")) {
             (if (n == 2) { xal_type_expr_list_eff_p(args, tmap, epset, None) } else { None })
         } else if (s == "tuple") {

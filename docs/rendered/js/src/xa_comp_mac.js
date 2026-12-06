@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 871 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1981,133 +1981,6 @@ function xaTypeFbipBaseP(s) {
   );
 }
 
-/**
- * Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
- * itself so `(f64-vec N)` takes only the compile-time length.
- */
-function xaVecnPackedKindP(s) {
-  return (
-    al_equal(s, "f64-vec") ||
-    (
-      al_equal(s, "i64-vec") ||
-      (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
-    )
-  );
-}
-
-/**
- * Upper bound on a compile-time vector length index; it keeps `(vec T N)` lengths inside the fixnum range
- * every static length computation (index bounds, descriptor strings) assumes.
- */
-function xaVecnMaxLen() {
-  return 1048576n;
-}
-
-/** Tests whether `n` is a usable compile-time vector length literal (a non-negative fixnum within the budget). */
-function xaVecnLenOkP(n) {
-  return (
-    numberp(n) &&
-    (al_bool((f64p(n) === null)) && (al_bool((n >= 0n)) && al_bool((n <= xaVecnMaxLen()))))
-  );
-}
-
-/** Element type term of a packed length-indexed vector kind (`f64`-valued vs `i64`-valued lanes). */
-function xaVecnPackedElem(kind) {
-  if ((al_equal(kind, "f64-vec") || al_equal(kind, "f32-vec"))) {
-    return "f64";
-  } else {
-    return "i64";
-  }
-}
-
-/**
- * Runtime descriptor prefix of a length-indexed vector kind, the locked `xa-norm-type` contract shared with
- * the AIR lowering and evaluator guards (`(f64-vec 16)` -> `"f64vn:16"`).
- */
-function xaVecnDescPfx(kind) {
-  if (al_equal(kind, "vec")) {
-    return "vecn:";
-  } else if (al_equal(kind, "f64-vec")) {
-    return "f64vn:";
-  } else if (al_equal(kind, "i64-vec")) {
-    return "i64vn:";
-  } else if (al_equal(kind, "f32-vec")) {
-    return "f32vn:";
-  } else if (al_equal(kind, "i32-vec")) {
-    return "i32vn:";
-  } else {
-    return "u8vn:";
-  }
-}
-
-/** Builds the runtime descriptor string of a length-indexed vector type. */
-function xaVecnDesc(kind, n) {
-  return (xaVecnDescPfx(kind) + al_str(n));
-}
-
-/** Recovers the vector kind of a length-indexed runtime descriptor string, or `nil` for any other type code. */
-function xaTypVecnKind(tp) {
-  if (((stringp(tp) === null) || (al_len(tp) < 6n))) {
-    return null;
-  } else if (al_equal(al_sub(tp, 0n, 5n), "vecn:")) {
-    return "vec";
-  } else if (al_equal(al_sub(tp, 0n, 6n), "f64vn:")) {
-    return "f64-vec";
-  } else if (al_equal(al_sub(tp, 0n, 6n), "i64vn:")) {
-    return "i64-vec";
-  } else if (al_equal(al_sub(tp, 0n, 6n), "f32vn:")) {
-    return "f32-vec";
-  } else if (al_equal(al_sub(tp, 0n, 6n), "i32vn:")) {
-    return "i32-vec";
-  } else if (al_equal(al_sub(tp, 0n, 5n), "u8vn:")) {
-    return "u8-vec";
-  } else {
-    return null;
-  }
-}
-
-/** Tests whether a runtime descriptor string is length-indexed. */
-function xaTypIsVecnP(tp) {
-  return al_bool((!(xaTypVecnKind(tp) === null)));
-}
-
-/** Parses the declared length out of a length-indexed runtime descriptor string. */
-function xaTypVecnLen(tp) {
-  const k = xaTypVecnKind(tp);
-  if ((k === null)) {
-    return null;
-  } else {
-    return xaParseUintStr(al_sub(tp, al_len(xaVecnDescPfx(k)), al_len(tp)), 0n, 0n);
-  }
-}
-
-/** Recognizes the generic-unifier term of a length-indexed vector, `("vn" kind elem N)`. */
-function xaGtypVnP(tp) {
-  return (pairp(tp) && al_equal(head(tp), "vn"));
-}
-
-/** Constructs the generic-unifier term of a length-indexed vector type. */
-function xaGtypMkVn(kind, elem, n) {
-  return ["vn", kind, elem, n];
-}
-
-/**
- * Constructs a length-indexed vector term keeping the `'inf` marker of an INFERRED length (a `*-make`
- * call), which constant-index bounds rejection must not treat as a programmer-declared length.
- */
-function xaGtypMkVnK(kind, elem, n, inf) {
-  if ((inf === null)) {
-    return ["vn", kind, elem, n];
-  } else {
-    return ["vn", kind, elem, n, inf];
-  }
-}
-
-/** Tests whether a length-indexed vector term's length was inferred from a constructor rather than declared. */
-function xaGtypVnInferredP(tp) {
-  return al_bool((!(xaNthSafe(4n, tp) === null)));
-}
-
 /** Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix. */
 function xaTypeIsUniqueP(typ) {
   if ((symbolp(typ) || stringp(typ))) {
@@ -2118,51 +1991,6 @@ function xaTypeIsUniqueP(typ) {
     return (al_bool((al_len(s) > 0n)) && al_equal(al_at(s, 0n), 33n));
   } else {
     return null;
-  }
-}
-
-/**
- * Recognizes a length-indexed vector type expression (`(vec T N)`, `(!vec T N)`, `(f64-vec N)`, `(!u8-vec N)`),
- * returning `(kind elem-raw raw-N)` with the length argument still unvalidated, else `nil`.
- */
-function xaVecnParse(typ) {
-  if (((pairp(typ) === null) || (symbolp(head(typ)) === null) || (xaProperListP(typ) === null))) {
-    return null;
-  } else {
-    const raw = stringDowncase(al_str(head(typ)));
-    const kind = (((al_len(raw) > 1n) && al_equal(al_at(raw, 0n), 33n)) ? al_sub(raw, 1n, al_len(raw)) : raw);
-    const args = tail(typ);
-    const argc = xaListLen(args);
-    if ((al_equal(kind, "vec") && al_equal(argc, 2n) && al_truthy(xaVecnIntLitP(nth(1n, args))))) {
-      return [kind, nth(0n, args), nth(1n, args)];
-    } else if ((al_truthy(xaVecnPackedKindP(kind)) &&
-      al_equal(argc, 1n) &&
-      al_truthy(xaVecnIntLitP(nth(0n, args))))) {
-      return [kind, null, nth(0n, args)];
-    } else {
-      return null;
-    }
-  }
-}
-
-/**
- * Tests whether a type argument is an integer literal, the only shape that turns `(vec T x)` into a
- * length-indexed vector instead of the historical wrong-arity diagnostic.
- */
-function xaVecnIntLitP(n) {
-  return (numberp(n) && al_bool((f64p(n) === null)));
-}
-
-/**
- * Validates the length argument of a parsed length-indexed vector type, raising a compile-time error for a
- * negative or over-budget `N`.
- */
-function xaVecnCheckLen(pr, typ) {
-  const n = nth(2n, pr);
-  if (al_truthy(xaVecnLenOkP(n))) {
-    return n;
-  } else {
-    throw new Error(("Type error: " + (nth(0n, pr) + (" length must be a non-negative integer literal <= 1048576, got " + al_str(nth(2n, pr))))));
   }
 }
 
@@ -2887,7 +2715,13 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
       const args = tail(expr);
       const argc = xaListLen(args);
       const td = xaLookupTdeclInfo(s, stbl, isstypes);
-      if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
+      if (al_truthy(xaSymTypeQuoteP(expr))) {
+        if ((xaSymQuoteExprName(expr) === null)) {
+          return null;
+        } else {
+          return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
+        }
+      } else if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
         return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
       } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
         if (al_equal(nth(1n, td), argc)) {
@@ -2897,7 +2731,7 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
         }
       } else if ((!(xaVecnParse(expr) === null))) {
         const pr = xaVecnParse(expr);
-        if ((xaVecnLenOkP(nth(2n, pr)) === null)) {
+        if ((xaVecnLenArgOkP(nth(2n, pr), stbl, isstypes, tpset, allow_alltp) === null)) {
           return null;
         } else if ((al_equal(al_at(s, 0n), 33n) && (!(intarg === null)))) {
           return null;
@@ -3055,9 +2889,12 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
       const args = tail(expr);
       const td = xaLookupTdeclInfo(hs, stbl, isstypes);
       const got = xaListLen(args);
-      if ((!(xaVecnParse(expr) === null))) {
+      if (al_truthy(xaSymTypeQuoteP(expr))) {
+        const _qn = xaSymTypeQuoteName(expr);
+        return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+      } else if ((!(xaVecnParse(expr) === null))) {
         const pr = xaVecnParse(expr);
-        const _n = xaVecnCheckLen(pr, expr);
+        const _n = xaVecnNormLen(pr, expr, stbl, isstypes, tpset, allow_alltp);
         if ((al_equal(al_at(hs, 0n), 33n) && (!(intarg === null)))) {
           throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
         } else if (al_equal(nth(0n, pr), "vec")) {
@@ -3289,8 +3126,12 @@ function xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, acc) {
   }
 }
 
-/** Normalizes a closed union type expression's member list to one runtime descriptor. */
+/**
+ * Normalizes a closed union type expression's member list to one runtime descriptor, rejecting a repeated
+ * singleton symbol member first so an unreachable arm never reaches `case` exhaustiveness.
+ */
 function xaNormOrTypeIn(ms, stbl, isstypes, tpset, allow_alltp) {
+  const _d = xaSymChkUnionDups(ms);
   return xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, cons(null, null));
 }
 
@@ -3307,7 +3148,7 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
     return typ;
   } else if ((!(xaVecnParse(typ) === null))) {
     const pr = xaVecnParse(typ);
-    return xaVecnDesc(nth(0n, pr), xaVecnCheckLen(pr, typ));
+    return xaVecnDesc(nth(0n, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp));
   } else if (al_truthy(xaTypeIsUniqueP(typ))) {
     return xaTypeUniqueBase(typ);
   } else if (stringp(typ)) {
@@ -3336,7 +3177,9 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
   } else if ((pairp(typ) && symbolp(head(typ)))) {
     const hs = stringDowncase(al_str(head(typ)));
     const td = xaLookupTdeclInfo(hs, stbl, isstypes);
-    if (((!(td === null)) && (nth(1n, td) > 0n))) {
+    if (al_truthy(xaSymTypeQuoteP(typ))) {
+      return xaSymTypeQuoteNorm(typ);
+    } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
       return ("struct:" + hs);
     } else if (al_equal(hs, "vec")) {
       return "vec";
@@ -3428,7 +3271,11 @@ function xaTypName(typ) {
   } else if (al_equal(typ, 1n)) {
     return "i64";
   } else if (stringp(typ)) {
-    return typ;
+    if (al_truthy(xaSymLitP(typ))) {
+      return xaSymDisp(typ);
+    } else {
+      return typ;
+    }
   } else if (pairp(typ)) {
     return xaTypDescName(typ);
   } else {
@@ -3482,31 +3329,6 @@ function xaTypIsTupP(tp) {
 }
 
 /**
- * Coarse mono-pass compatibility between a length-indexed vector descriptor and another type code: a
- * length-indexed vector interoperates with its own unindexed kind (and `vec` with tuples/structs), while
- * precise length agreement is enforced by the generic checker.
- */
-function xaTypVecnCompatP(t1, t2) {
-  const k1 = xaTypVecnKind(t1);
-  const k2 = xaTypVecnKind(t2);
-  if (((!(k1 === null)) && (!(k2 === null)))) {
-    return al_equal(k1, k2);
-  } else if ((!(k1 === null))) {
-    return (
-      al_equal(t2, k1)
-        ? true
-        : (al_equal(k1, "vec") ? al_or(xaTypIsTupP(t2), () => xaTypIsStructP(t2)) : null)
-    );
-  } else {
-    return (
-      al_equal(t1, k2)
-        ? true
-        : (al_equal(k2, "vec") ? al_or(xaTypIsTupP(t1), () => xaTypIsStructP(t1)) : null)
-    );
-  }
-}
-
-/**
  * Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
  * hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
  * predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
@@ -3529,6 +3351,8 @@ function xaTypCompatCoreP(t1, t2) {
     return true;
   } else if (al_truthy(xaTypNumWidenOkP(t1, t2))) {
     return true;
+  } else if (al_truthy(xaSymWidenOkP(t1, t2))) {
+    return true;
   } else if ((al_truthy(xaTypIsVecnP(t1)) || al_truthy(xaTypIsVecnP(t2)))) {
     return xaTypVecnCompatP(t1, t2);
   } else if ((al_truthy(xaTypIsStructP(t1)) && al_equal(t2, "vec"))) {
@@ -3542,24 +3366,6 @@ function xaTypCompatCoreP(t1, t2) {
       (al_equal(t1, "list") && al_equal(t2, "pair")) ||
       (al_equal(t1, "pair") && al_equal(t2, "list"))
     );
-  }
-}
-
-/**
- * Tests whether `nil` inhabits some member of a mono union descriptor (`nil`, `bool`, `list`, or a
- * nullable `opt:` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
- */
-function xaTypNilOkSomeP(ms) {
-  if ((ms === null)) {
-    return null;
-  } else if ((al_equal(head(ms), "nil") ||
-    al_equal(head(ms), "bool") ||
-    al_equal(head(ms), "list") ||
-    al_truthy(xaTypIsOptP(head(ms))) ||
-    (pairp(head(ms)) && al_eq(head(head(ms)), sym("opt"))))) {
-    return true;
-  } else {
-    return xaTypNilOkSomeP(tail(ms));
   }
 }
 
@@ -3595,31 +3401,6 @@ function xaTypCompatP(t1, t2) {
     return xaTypCompatCoreP((al_truthy(xaTypIsOptP(t1)) ? xaTypOptInner(t1) : t1), (al_truthy(xaTypIsOptP(t2)) ? xaTypOptInner(t2) : t2));
   } else {
     return xaTypCompatCoreP(t1, t2);
-  }
-}
-
-/**
- * Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
- * keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
- */
-function xaTypCompatIntoSomeP(ms, ta) {
-  if ((ms === null)) {
-    return null;
-  } else if (al_truthy(xaTypCompatP(ta, head(ms)))) {
-    return true;
-  } else {
-    return xaTypCompatIntoSomeP(tail(ms), ta);
-  }
-}
-
-/** Tests whether any member of a union descriptor is mono-compatible with `tk`. */
-function xaTypCompatSomeP(ms, tk) {
-  if ((ms === null)) {
-    return null;
-  } else if (al_truthy(xaTypCompatP(head(ms), tk))) {
-    return true;
-  } else {
-    return xaTypCompatSomeP(tail(ms), tk);
   }
 }
 
@@ -4430,8 +4211,9 @@ function xaRetOrUnionShapeP(p0) {
 
 /**
  * Explicit-stack check that every pending `(or ...)` argument reads as a type rather than as a predicate call: a bare
- * symbol (`i64`), the nullable `nil` member, a builtin container application, an application of a user type declared
- * in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own arguments are pushed in turn.
+ * symbol (`i64`), a quoted symbol literal (`'get`), the nullable `nil` member, a builtin container application, an
+ * application of a user type declared in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own
+ * arguments are pushed in turn.
  */
 function xaRetOrTypeArgsLoop(stk, ctx) {
   if ((stk === null)) {
@@ -4447,6 +4229,8 @@ function xaRetOrTypeArgsLoop(stk, ctx) {
       return null;
     } else if (al_truthy(xaRetOrUnionShapeP(a))) {
       return xaRetOrTypeArgsLoop(xaRevPrependSafe(tail(a), rem), ctx);
+    } else if (al_truthy(xaSymTypeQuoteP(a))) {
+      return xaRetOrTypeArgsLoop(rem, ctx);
     } else if (al_truthy(xaRetPredHeadSymP(head(a)))) {
       return null;
     } else if ((al_truthy(xaRetUserTypeHeadP(head(a), ctx)) ||
@@ -5314,6 +5098,8 @@ function xaMacTopNeedsP(forms) {
         }
       } else if (al_truthy(xaMacHasMatchLoop([f]))) {
         return true;
+      } else if (al_truthy(xaRefNeedsP([f]))) {
+        return true;
       } else {
         return xaMacTopNeedsP(tail(forms));
       }
@@ -5395,7 +5181,7 @@ function xaMacStructFieldsInWith(form, stbl, tpset) {
       } else if (pairp(f0)) {
         if ((symbolp(head(f0)) &&
           pairp(tail(f0)) &&
-          (tail(tail(f0)) === null) &&
+          al_truthy(xaRefFieldTailOkP(tail(tail(f0)))) &&
           al_truthy(xaMacFieldTexprPIn(nth(1n, f0), stbl, tpset)))) {
           return r2;
         } else {
@@ -5485,7 +5271,10 @@ function xaMacValidateFields(fields, pfx, ctx, seen) {
   } else {
     const sp = head(fields);
     if ((!(symbolp(sp) ||
-      (pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && (tail(tail(sp)) === null))))) {
+      (pairp(sp) &&
+        symbolp(head(sp)) &&
+        pairp(tail(sp)) &&
+        al_truthy(xaRefFieldTailOkP(tail(tail(sp)))))))) {
       throw new Error((pfx + (": invalid field specification in " + ctx)));
     } else {
       const fnm = stringDowncase(al_str((pairp(sp) ? head(sp) : sp)));
@@ -5762,17 +5551,20 @@ function xaMacStructMkParams(fields, acc) {
     return reverse(acc);
   } else {
     const sp = head(fields);
-    const item = ((pairp(sp) && pairp(tail(sp))) ? [head(sp), nth(1n, sp)] : xaMacFieldName(sp));
+    const item = xaRefMkParam(sp);
     return xaMacStructMkParams(tail(fields), cons(item, acc));
   }
 }
 
-/** Rebuilds a raw-i64 struct around one replacement so updaters use the constructor's signed-range checks. */
-function xaMacRawI64UpdateFields(i, count, updated, acc) {
+/**
+ * Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
+ * which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
+ */
+function xaMacStructUpdateFields(i, count, updated, refop, acc) {
   if ((i > count)) {
     return reverse(acc);
   } else {
-    return xaMacRawI64UpdateFields((i + 1n), count, updated, cons((al_equal(i, updated) ? sym("nv") : [sym("__xa_raw_i64_ref"), sym("v"), i]), acc));
+    return xaMacStructUpdateFields((i + 1n), count, updated, refop, cons((al_equal(i, updated) ? sym("__xa_snv") : [refop, sym("__xa_sv"), i]), acc));
   }
 }
 
@@ -5834,8 +5626,11 @@ function xaMacGenDefunPure(sym0, tpsyms, params, rett, body) {
   return [sym("defun"), xaMacGenHdr(sym0, tpsyms), params, sym("->"), rett, body];
 }
 
-/** Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed ops. */
-function xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, idx, accop, setop, tag, nf, acc) {
+/**
+ * Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
+ * ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
+ */
+function xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, idx, accop, mkop, tag, nf, acc) {
   if ((fields === null)) {
     return acc;
   } else {
@@ -5846,30 +5641,23 @@ function xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, idx, accop, setop, tag
     const hastyp = (pairp(sp) && pairp(tail(sp)));
     const accfn = (
       al_truthy(hastyp)
-        ? xaMacGenDefunPure(accsym, tpsyms, [[sym("v"), ptsym]], nth(1n, sp), [accop, sym("v"), idx])
-        : [sym("defun"), xaMacGenHdr(accsym, tpsyms), [[sym("v"), ptsym]], [accop, sym("v"), idx]]
+        ? xaMacGenDefunPure(accsym, tpsyms, [[sym("__xa_sv"), ptsym]], xaRefAccRet(sp), [accop, sym("__xa_sv"), idx])
+        : [sym("defun"), xaMacGenHdr(accsym, tpsyms), [[sym("__xa_sv"), ptsym]], [accop, sym("__xa_sv"), idx]]
     );
-    const updBody = (
-      al_eq(accop, sym("__xa_raw_i64_ref"))
-        ? cons(
-          sym("__xa_raw_i64_struct"),
-          cons([sym("quote"), tag], xaMacRawI64UpdateFields(1n, nf, idx, null))
-        )
-        : [setop, sym("v"), idx, sym("nv")]
-    );
+    const updBody = cons(mkop, cons([sym("quote"), tag], xaMacStructUpdateFields(1n, nf, idx, accop, null)));
     const updfn = (
       al_truthy(hastyp)
-        ? xaMacGenDefun(updsym, tpsyms, [[sym("v"), ptsym], [sym("nv"), nth(1n, sp)]], ptsym, updBody)
+        ? xaMacGenDefun(updsym, tpsyms, [[sym("__xa_sv"), ptsym], xaRefUpdParam(sp, sym("__xa_snv"))], ptsym, updBody)
         : [
           sym("defun"),
           xaMacGenHdr(updsym, tpsyms),
-          [[sym("v"), ptsym], sym("nv")],
+          [[sym("__xa_sv"), ptsym], sym("__xa_snv")],
           sym("->"),
           ptsym,
           updBody
         ]
     );
-    return xaMacStructFieldFns(nstr, ptsym, tpsyms, tail(fields), (idx + 1n), accop, setop, tag, nf, cons(updfn, cons(accfn, acc)));
+    return xaMacStructFieldFns(nstr, ptsym, tpsyms, tail(fields), (idx + 1n), accop, mkop, tag, nf, cons(updfn, cons(accfn, acc)));
   }
 }
 
@@ -5895,7 +5683,6 @@ function xaMacExpandDefstruct(form, stbl, acc) {
   const isf64raw = (al_equal(ntparams, 0n) ? xaTypAllF64FieldsP(ftypes) : null);
   const isi64raw = (al_truthy(isf64raw) ? null : (al_equal(ntparams, 0n) ? xaTypAllI64FieldsP(ftypes) : null));
   const vrefop = xaMacBiSym("vec-ref", stbl);
-  const vsetop = xaMacBiSym("vec-set", stbl);
   const accop = (al_truthy(isf64raw) ? sym("__xa_raw_f64_ref") : (al_truthy(isi64raw) ? sym("__xa_raw_i64_ref") : vrefop));
   const mkop = (al_truthy(isf64raw) ? sym("__xa_raw_f64_struct") : (al_truthy(isi64raw) ? sym("__xa_raw_i64_struct") : xaMacBiSym("vec", stbl)));
   const metafn = [sym("__xa_struct_meta"), nstr, nf, ftypes, ntparams, rawftypes, tparams];
@@ -5915,7 +5702,7 @@ function xaMacExpandDefstruct(form, stbl, acc) {
     ]
   ]));
   const predfn = [sym("defun"), predsym, [sym("v")], sym("->"), sym("bool"), predbody];
-  return xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, 1n, accop, vsetop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))));
+  return xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, 1n, accop, mkop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))));
 }
 
 /** Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant. */
@@ -5946,20 +5733,20 @@ function xaMacDataFieldFns(vname, tsym, tpsyms, tagk, nf, fspecs, idx, tpset, st
       sym("if"),
       [
         sym("and"),
-        [xaMacBiSym("vecp", stbl), sym("x")],
+        [xaMacBiSym("vecp", stbl), sym("__xa_sx")],
         [
           sym("and"),
-          [xaMacBiSym("fx=", stbl), [xaMacBiSym("vec-len", stbl), sym("x")], (nf + 1n)],
-          [xaMacBiSym("eq", stbl), [vrefop, sym("x"), 0n], tagk]
+          [xaMacBiSym("fx=", stbl), [xaMacBiSym("vec-len", stbl), sym("__xa_sx")], (nf + 1n)],
+          [xaMacBiSym("eq", stbl), [vrefop, sym("__xa_sx"), 0n], tagk]
         ]
       ],
-      [vrefop, sym("x"), idx],
+      [vrefop, sym("__xa_sx"), idx],
       [sym("__xa_b_error"), ("ADT accessor tag mismatch: " + (vname + ("-" + fstr)))]
     ];
     const accfn = (
       al_truthy(hastyp)
-        ? xaMacGenDefunPure(accsym, tpsyms, [[sym("x"), tsym]], rawt, chk)
-        : [sym("defun"), xaMacGenHdr(accsym, tpsyms), [[sym("x"), tsym]], chk]
+        ? xaMacGenDefunPure(accsym, tpsyms, [[sym("__xa_sx"), tsym]], xaRefAccRet(sp), chk)
+        : [sym("defun"), xaMacGenHdr(accsym, tpsyms), [[sym("__xa_sx"), tsym]], chk]
     );
     return xaMacDataFieldFns(vname, tsym, tpsyms, tagk, nf, tail(fspecs), (idx + 1n), tpset, stbl, cons(accfn, acc));
   }
@@ -9975,6 +9762,8 @@ function xaChkDeclLoop(dstk) {
       } else {
         return xaChkDeclLoop(rem);
       }
+    } else if (al_truthy(xaSymTypeQuoteP(d))) {
+      return xaChkDeclLoop(rem);
     } else if (pairp(d)) {
       return xaChkDeclLoop(xaChkPushList(d, rem));
     } else {
@@ -10617,7 +10406,8 @@ function xaChkShapeFormB(hn, args, n) {
       al_truthy(xaProperListP(head(args))) &&
       symbolp(head(head(args))) &&
       (al_bool((head(head(args)) === null)) === null))) {
-      const _hi = xaParseFnHdr(head(args), "Function error");
+      const hi = xaParseFnHdr(head(args), "Function error");
+      const _rl = xaVecnChkSigRoles(hi, args);
       return xaChkShapeParams(nth(1n, args));
     } else {
       throw new Error("defun requires name, params, and body");
@@ -17744,14 +17534,18 @@ function xaTaValidTparamsP(tps, seen) {
   }
 }
 
-/** Validates the shape and invariants of an `(__xa_type_meta name arity tparams target)` XIF record. */
+/**
+ * Validates the shape and invariants of an `(__xa_type_meta name arity tparams target [refined])` XIF record.
+ * The optional 6th slot is the Wave-T12 refined-alias marker and may only be `t`: XIF1 carries an alias
+ * TARGET but not its refinement predicate, so the marker is what lets an importing unit fail closed.
+ */
 function xaTaValidMetaP(m) {
   return (
     pairp(m)
       ? (
         al_truthy(xaProperListP(m))
           ? (
-            al_equal(xaListLen(m), 5n)
+            (al_equal(xaListLen(m), 5n) || (al_equal(xaListLen(m), 6n) && al_eq(nth(5n, m), true)))
               ? (
                 symbolp(head(m))
                   ? (
@@ -17816,7 +17610,11 @@ function xaTaSeedMetas(ifm, sdmap, tamap) {
         throw new Error("Type error: malformed __xa_type_meta record");
       } else {
         const nm = stringDowncase(nth(1n, m));
-        const ent = [nth(2n, m), nth(3n, m), nth(4n, m)];
+        const ent = (
+          al_equal(xaListLen(m), 6n)
+            ? [nth(2n, m), nth(3n, m), nth(4n, m), true]
+            : [nth(2n, m), nth(3n, m), nth(4n, m)]
+        );
         const prev = xaAvlGet(nm, tamap);
         if ((!(xaSbHasP(nm, sdmap) === null))) {
           throw new Error(("Type error: type alias " + (nm + " conflicts with struct/data definition")));
@@ -17885,70 +17683,6 @@ function xaTaBindSubmap(tps, vals, acc) {
 }
 
 /**
- * Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
- * instantiation bound to it, or the token unchanged when the alias does not parameterize it.
- */
-function xaTaSubEffTok(x, submap) {
-  if ((symbolp(x) === null)) {
-    return x;
-  } else {
-    const hit = xaAvlGet(stringDowncase(al_str(x)), submap);
-    if ((hit === null)) {
-      return x;
-    } else {
-      return tail(hit);
-    }
-  }
-}
-
-/**
- * Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
- * argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
- */
-function xaTaSubEffList(xs, submap, acc) {
-  if ((pairp(xs) === null)) {
-    return reverse(acc);
-  } else {
-    const v = xaTaSubEffTok(head(xs), submap);
-    if ((v === null)) {
-      return xaTaSubEffList(tail(xs), submap, acc);
-    } else if ((symbolp(v) && al_equal(stringDowncase(al_str(v)), "!pure"))) {
-      return xaTaSubEffList(tail(xs), submap, acc);
-    } else if ((pairp(v) && al_truthy(xaProperListP(v)))) {
-      return xaTaSubEffList(tail(xs), submap, xaRevPrepend(v, acc));
-    } else {
-      return xaTaSubEffList(tail(xs), submap, cons(v, acc));
-    }
-  }
-}
-
-/**
- * Substitutes the instantiated effect arguments into the `eff` slot of a `(fn (A ...) R eff)` inside a type
- * alias body, so `(type (Handler !e) (fn (i64) i64 !e))` expands to `(fn (i64) i64 !pure)` at `(Handler !pure)`
- * and to `(fn (i64) i64 !io)` at `(Handler !io)`. Without it the alias leaves an out-of-scope `!e` behind,
- * which both rejects legitimate parameters and silently casts an effectful callback to a pure one.
- */
-function xaTaSubEff(eff, submap) {
-  if ((submap === null)) {
-    return eff;
-  } else {
-    const r = (symbolp(eff) ? xaTaSubEffTok(eff, submap) : ((pairp(eff) && al_truthy(xaProperListP(eff))) ? (() => {
-      const l = xaTaSubEffList(eff, submap, null);
-      if ((l === null)) {
-        return sym("!pure");
-      } else {
-        return l;
-      }
-    })() : eff));
-    if (al_truthy(xaFnEffSyntaxP(r))) {
-      return r;
-    } else {
-      throw new Error("Type error: a type alias effect parameter needs an effect argument");
-    }
-  }
-}
-
-/**
  * Explicit-stack type-alias expander enforcing arity, capture-avoiding substitution (wrapping bare 0-arity
  * struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
  * minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
@@ -17977,6 +17711,7 @@ function xaTaExpEvalAt(texpr, submap, vis, sdmap, tamap, kstk, steps) {
           return xaTaExpCont(texpr, sdmap, tamap, kstk, steps);
         }
       } else {
+        const _fr = xaTaChkForeignRefined(low, ent);
         const ar = head(ent);
         const tgt = nth(2n, ent);
         if ((ar > 0n)) {
@@ -18012,6 +17747,7 @@ function xaTaExpEvalAt(texpr, submap, vis, sdmap, tamap, kstk, steps) {
     } else {
       const ent = xaSbGetVal(hs, tamap);
       if (al_truthy(ent)) {
+        const _fr = xaTaChkForeignRefined(hs, ent);
         const ar = head(ent);
         const tps = nth(1n, ent);
         const tgt = nth(2n, ent);
@@ -18701,8 +18437,16 @@ function xaExpandTypeAliasesIf(forms, ifm) {
   return xaExpandTypeAliasesLim(forms, ifm, 0n);
 }
 
-/** Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds). */
+/**
+ * Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
+ * after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
+ */
 function xaExpandTypeAliasesLim(forms, ifm, nodelim) {
+  return xaTaExpandLimD(xaRefDesugar(forms), ifm, nodelim);
+}
+
+/** Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases. */
+function xaTaExpandLimD(forms, ifm, nodelim) {
   if ((xaTaHasAliasP(forms, ifm) === null)) {
     return forms;
   } else {
@@ -18720,10 +18464,55 @@ function xaExpandTypeAliasesLim(forms, ifm, nodelim) {
 }
 
 /**
+ * Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
+ * serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
+ * expanding the name here would hand this unit the bare base type and silently drop the contract the
+ * declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
+ * named at the use site instead of compiling into an unchecked value.
+ */
+function xaTaChkForeignRefined(low, ent) {
+  if ((pairp(ent) && al_equal(xaListLen(ent), 4n) && (!(nth(3n, ent) === null)))) {
+    throw new Error(("Type error: refined type alias " + (low + " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
+ * sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
+ * bare base type.
+ */
+function xaTaMarkRefinedMetas(metas, names, acc) {
+  if ((metas === null)) {
+    return reverse(acc);
+  } else {
+    const m = head(metas);
+    return xaTaMarkRefinedMetas(tail(metas), names, cons(
+      (
+        (pairp(m) &&
+          al_truthy(xaProperListP(m)) &&
+          al_equal(xaListLen(m), 5n) &&
+          stringp(nth(1n, m)) &&
+          (!(xaSbHasP(stringDowncase(nth(1n, m)), names) === null)))
+          ? xaAppendFast(m, [true])
+          : m
+      ),
+      acc
+    ));
+  }
+}
+
+/**
  * The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
  * or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
  */
-function xaTaOwnMetas(forms, ifm) {
+function xaTaOwnMetas(forms0, ifm) {
+  return xaTaMarkRefinedMetas(xaTaOwnMetasD(xaRefDesugar(forms0), ifm), xaStrListToAvl(xaRefRefinedNames(forms0), null), null);
+}
+
+/** Desugared worker of `xa-ta-own-metas`. */
+function xaTaOwnMetasD(forms, ifm) {
   if ((xaTaHasAliasP(forms, null) === null)) {
     return null;
   } else {
@@ -18737,9 +18526,16 @@ function xaTaOwnMetas(forms, ifm) {
 
 /**
  * `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
- * take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
+ * take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
+ * each refined one carrying the marker that makes a sibling's use of it fail closed.
  */
-function xaTaXifExpandIf(forms, ifm) {
+function xaTaXifExpandIf(forms0, ifm) {
+  const r = xaTaXifExpandD(xaRefDesugar(forms0), ifm);
+  return cons(head(r), xaTaMarkRefinedMetas(tail(r), xaStrListToAvl(xaRefRefinedNames(forms0), null), null));
+}
+
+/** Desugared worker of `xa-ta-xif-expand-if`. */
+function xaTaXifExpandD(forms, ifm) {
   if ((xaTaHasAliasP(forms, ifm) === null)) {
     return cons(forms, null);
   } else {
@@ -18759,7 +18555,8 @@ function xaTaXifExpandIf(forms, ifm) {
  * Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
  * enforces privacy.
  */
-function xaExpandMacrosBody(forms0, nodelim) {
+function xaExpandMacrosBody(forms00, nodelim) {
+  const forms0 = xaRefDesugar(forms00);
   const _pre = xaModChkPrivsPre(forms0);
   const need = xaTrNeedsP(forms0);
   const pa = (al_truthy(need) ? xaTrPassA(forms0, null) : null);

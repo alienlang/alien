@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6 guard: a parameterized alias whose body mentions its own type parameter is a type
+;; application, never a refinement spec, so `(type (PairOf a) (map a a))` keeps expanding as before.
+(type (PairOf a) (map a a))
+(type Nested (list i64))
+(def msize ((m (PairOf i64))) -> i64 (map-len m))
+(def lsize ((l Nested)) -> i64 (len l))
+(def main () -> (list i64) (list (msize (put (map) 1 2)) (lsize (list 1 2 3))))

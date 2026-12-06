@@ -1887,7 +1887,7 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                             )
                                         )
                                     } else if (h == "__xa_type_meta") {
-                                        if (xal_list_len(f) == 5) {
+                                        if ((xal_list_len(f) == 5) || ((xal_list_len(f) == 6) && al_eq(nth(5, f), true))) {
                                             if stringp(nth(1, f)) {
                                                 if ((nth(1, f)).len() > 0) {
                                                     if numberp(nth(2, f)) {

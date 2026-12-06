@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -371,13 +371,26 @@ func xafEmitInlineArgs(src any, items any, col any, acc any) any {
 	}
 }
 
+// Compute the ending column of the final line of a rendered string that starts at `start-col`.
+// local
+func xafLastLineCol(s string, startCol int64) int64 {
+	nl := xafFindLastNl(s, alWrap((alLen(s) - 1)))
+	if (nl < 0) {
+		return alWrap((startCol + alLen(s)))
+	} else {
+		return alWrap((alWrap((alLen(s) - nl)) - 1))
+	}
+}
+
 // Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline.
 func xafEmitDefunHdr(src any, hdr any, col any, hdrCol any) any {
 	if (hdr == nil) {
 		return ""
 	} else {
 		hs := xafEmitInlineArgs(src, hdr, hdrCol, nil)
-		if (!(hs == nil)) {
+		if ((!(hs == nil)) &&
+			((alWrap((hdrCol + alLen(hs))) <= 88) ||
+				(!(alEq(alVecGetOr(xafItemNode(alHead(hdr)), 7, nil), alSym("t12-ret")))))) {
 			return hs
 		} else {
 			hcol := alWrap((col + 2))
@@ -510,7 +523,7 @@ func xafEmitListDefun(src any, hdS any, hn any, args any, trail any, col any) an
 	psCol := func() any { if alTruthy(nmMl) { return alWrap((col + 2)) }; return alWrap((alWrap((nmCol + alLen(nmS))) + 1)) }()
 	psSep := func() any { if alTruthy(nmMl) { return alCat("\n", xafSpaces(psCol)) }; return " " }()
 	psS := xafEmitItemBody(src, alHead(alTail(args)), psCol)
-	hdrCol := func() any { if alTruthy(xafHasNl(psS)) { return alWrap((col + 2)) }; return alWrap((alWrap((psCol + alLen(psS))) + 1)) }()
+	hdrCol := alWrap((xafLastLineCol(psS, psCol) + 1))
 	hdrS := xafEmitDefunHdr(src, hdr, col, hdrCol)
 	bS := xafEmitLinesLoop(src, body, alWrap((col + 2)), nil)
 	return xafEmitClose(alCat("(", hdS, " ", nmS, psSep, psS, hdrS, "\n", bS), trail, alWrap((col + 2)))
@@ -535,11 +548,12 @@ func xafEmitListMvlet(src any, hdS any, hn any, args any, trail any, col any) an
 	return xafEmitClose(alCat(hdr, bS), trail, alWrap((col + 2)))
 }
 
-// Pretty-print a general call list inline when <= 80 cols, else with one arg per line.
+// Pretty-print a general call list inline when within budget (88 cols for tagged type-position singleton unions, 80 otherwise), else one arg per line.
 // local
-func xafEmitListDefault(src any, hdS any, args any, trail any, col any) any {
+func xafEmitListDefault(src any, nd any, hdS any, args any, trail any, col any) any {
+	budget := func() any { if alEq(alVecGetOr(nd, 6, nil), alSym("type-or")) { return 88 }; return 80 }()
 	inl := func() any { if ((trail == nil) && (!alTruthy(xafHasNl(hdS)))) { return xafEmitInlineArgs(src, args, (col + 1 + alLen(hdS)), nil) }; return nil }()
-	if ((!(inl == nil)) && ((col + 2 + alLen(hdS) + alLen(inl)) <= 80)) {
+	if ((!(inl == nil)) && ((col + 2 + alLen(hdS) + alLen(inl)) <= budget)) {
 		return alCat("(", hdS, inl, ")")
 	} else if (args == nil) {
 		return xafEmitClose(alCat("(", hdS), trail, alWrap((col + 2)))
@@ -618,7 +632,7 @@ func xafEmitListNode(src any, nd any, col any) any {
 			lhdr, lbody := xafSkipLambdaHeader(alTail(args))
 			psCol := (col + alLen(hn) + 2)
 			psS := xafEmitItemBody(src, alHead(args), psCol)
-			hdrCol := func() any { if alTruthy(xafHasNl(psS)) { return alWrap((col + 2)) }; return alWrap((alWrap((psCol + alLen(psS))) + 1)) }()
+			hdrCol := alWrap((xafLastLineCol(psS, psCol) + 1))
 			hdrS := xafEmitDefunHdr(src, lhdr, col, hdrCol)
 			restS := func() any { if (lbody == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, lbody, alWrap((col + 2)), nil)) }()
 			return xafEmitClose(alCat("(", hdS, " ", psS, hdrS, restS), trail, alWrap((col + 2)))
@@ -666,7 +680,7 @@ func xafEmitListNode(src any, nd any, col any) any {
 				)
 			}
 		} else {
-			return xafEmitListDefault(src, hdS, args, trail, col)
+			return xafEmitListDefault(src, nd, hdS, args, trail, col)
 		}
 	}
 }
@@ -1179,7 +1193,12 @@ func xafStreamCheckLoop(src string, pos int64, n int64, ls int64, b0 map[any]any
 		} else {
 			nd := xafItemNode(it)
 			if alEqual(xafListHeadLow(nd), "type") {
-				return []any{alSym("ok"), nextPos, nextLs}
+				chg, _nd2 := xafXformTypeDeclNode(nd, b0, flags)
+				return []any{
+					func() any { if alTruthy(chg) { return alSym("changed") }; return alSym("ok") }(),
+					nextPos,
+					nextLs,
+				}
 			} else {
 				chg, _nd2 := xafXformNode(nd, b0, flags)
 				return []any{
@@ -1207,7 +1226,8 @@ func xafStreamCheckLoop(src string, pos int64, n int64, ls int64, b0 map[any]any
 func xafFormatParsed(src string, flags []any, items any, trail any) (any, any, any) {
 	sbPfx := alSub(src, 0, xafShebangEnd(src))
 	hasUq := xafItemsHaveUqOrImpLoop(items, nil)
-	initB := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
+	initB0 := alPut(map[any]any{}, "__xaf_src__", src)
+	initB := func() any { if alTruthy(hasUq) { return alPut(initB0, "__xaf_uq_file__", true) }; return initB0 }()
 	b0, mmods, mexports := xafCollectMacrosWithMods(items, initB)
 	if alTruthy(alVecGetOr(flags, 4, nil)) {
 		fctx0 := xafBuildFoldCtxInit(items, nil, nil)
@@ -1241,9 +1261,36 @@ func xafFormatChecked(src string, flags []any) (any, any, any) {
 	}
 }
 
+// Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
+// by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
+// local
+func xafStabilizeOut(orig string, cur string, flags []any, rem int64) (any, any, any) {
+	if ((rem <= 0) || alTruthy(alVecGetOr(flags, 5, nil))) {
+		return true, (!(alEqual(orig, cur))), cur
+	} else {
+		res := func() any {
+			// with-arena
+			ok, items, trail := xafParseCst(cur)
+			if (ok == nil) {
+				return []any{alSym("err"), items, nil}
+			} else {
+				fok, chg, out := xafFormatParsed(cur, flags, items, trail)
+				return []any{fok, chg, out}
+			}
+		}()
+		if (alEq(alAt(res, 0), alSym("err")) || (alAt(res, 0) == nil)) {
+			return nil, alAt(res, 1), nil
+		} else if (alAt(res, 1) == nil) {
+			return true, (!(alEqual(orig, cur))), cur
+		} else {
+			return xafStabilizeOut(orig, alAt(res, 2), flags, alWrap((rem - 1)))
+		}
+	}
+}
+
 // Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation.
 // local
-func xafFormatFull(src string, flags []any) (any, any, any) {
+func xafFormatFull(src string, flags []any) any {
 	res := func() any {
 		// with-arena
 		ok, items, trail := xafParseCst(src)
@@ -1257,12 +1304,14 @@ func xafFormatFull(src string, flags []any) (any, any, any) {
 	if alEq(alAt(res, 0), alSym("parse-err")) {
 		ref := xafRefParse(src)
 		if alTruthy(alHead(ref)) {
-			return nil, alCat("internal reader disagreement (parse-lisp accepts this source): ", alAt(res, 1)), nil
+			return alValues(nil, alCat("internal reader disagreement (parse-lisp accepts this source): ", alAt(res, 1)), nil)
 		} else {
-			return nil, alTail(ref), nil
+			return alValues(nil, alTail(ref), nil)
 		}
+	} else if (alTruthy(alAt(res, 0)) && alTruthy(alAt(res, 1))) {
+		return xafStabilizeOut(src, alAt(res, 2), flags, 3)
 	} else {
-		return alAt(res, 0), alAt(res, 1), alAt(res, 2)
+		return alValues(alAt(res, 0), alAt(res, 1), alAt(res, 2))
 	}
 }
 
@@ -1294,7 +1343,8 @@ func xafFormatSource(src string, flags []any) any {
 			return xafFormatFull(src, flags)
 		} else {
 			hasUq := alOr(hasUq0, func() any { return xafItemsHaveUqOrImpLoop(decls, nil) })
-			initB0 := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
+			initB00 := alPut(map[any]any{}, "__xaf_src__", src)
+			initB0 := func() any { if alTruthy(hasUq) { return alPut(initB00, "__xaf_uq_file__", true) }; return initB00 }()
 			initB := func() any { if (alLen(ldefs) > 0) { return alPut(initB0, "__xaf_ldef_set__", ldefs) }; return initB0 }()
 			b0, _mm, _me := xafCollectMacrosWithMods(decls, initB)
 			res := xafStreamCheckLoop(src, start, n, sbEnd, b0, flags)

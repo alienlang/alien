@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: a chained refined alias conjoins the base alias predicate with its own, so `PrivPort`
+;; carries both the `Port` range and the privileged bound.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type PrivPort (Port q (<= q 1023)))
+(def use-priv ((x PrivPort)) -> PrivPort x)
+(def main () -> (list i64) (list (use-priv 22) (use-priv 1023)))
