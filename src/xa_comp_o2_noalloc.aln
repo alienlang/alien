@@ -998,7 +998,7 @@
         (xa-o2-bce-has-pj-in-pairs-p pj pnames (cdr lepairs))))))
 
 ;; Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
-;; `ge0` and upper-bounded.
+;; `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
 (def xa-o2-bce-self-step-ge0-p (arg pn pshad benv lepairs funs pnames)
   (if (or (null (pairp arg)) (null (symbolp (car arg))))
     nil
@@ -1024,22 +1024,23 @@
            (if (and (numberp k) (>= k 1) (<= k 1024))
              (let ((lhit (xa-avl-get pn (xa-o2-bce-env-ltbnd benv)))
                    (ge0 (xa-o2-bce-env-ge0 benv)))
-               (and (not (null lhit))
-                 (xa-o2-bce-avl-true pn ge0)
-                 (xa-o2-bce-self-lelen-ub-p (cdr lhit) pshad ge0 lepairs pnames)))
+               (and (xa-o2-bce-avl-true pn ge0)
+                 (or (xa-o2-bce-avl-true pn (xa-o2-bce-env-maxk benv))
+                     (and (not (null lhit)) (xa-o2-bce-self-lelen-ub-p (cdr lhit) pshad ge0 lepairs pnames)))))
              nil)))
         (t nil)))))
 
 ;; Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
-;; or guarded `i + k` steps.
-(def xa-o2-bce-merge-self-ge0 (flags args pnames pshad benv lepairs funs acc)
+;; or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
+;; whole list, which the step bound check searches.
+(def xa-o2-bce-merge-self-ge0 (flags args ps pnames pshad benv lepairs funs acc)
   (if (null flags)
     (reverse acc)
     (let ((flg (car flags)))
       (if (equal flg 0)
-        (xa-o2-bce-merge-self-ge0 (cdr flags) (cdr args) pnames pshad benv lepairs funs (cons 0 acc))
+        (xa-o2-bce-merge-self-ge0 (cdr flags) (cdr args) (cdr ps) pnames pshad benv lepairs funs (cons 0 acc))
         (let* ((a0 (car args))
-               (pn (car pnames))
+               (pn (car ps))
                (ok
                  (or
                    (and (symbolp a0)
@@ -1047,7 +1048,8 @@
                      (null (xa-sb-has-p pn pshad)))
                    (and (numberp a0) (>= a0 0) (xa-fixnum-fits a0))
                    (xa-o2-bce-self-step-ge0-p a0 pn pshad benv lepairs funs pnames))))
-          (xa-o2-bce-merge-self-ge0 (cdr flags) (cdr args) (cdr pnames) pshad benv lepairs funs (cons (if ok 1 0) acc)))))))
+          (xa-o2-bce-merge-self-ge0 (cdr flags) (cdr args) (cdr ps) pnames pshad benv lepairs funs
+            (cons (if ok 1 0) acc)))))))
 
 ;; Intersects `ge0` parameter flags on an external call site using `xa-o2-bce-arg-ge0-p`.
 (def xa-o2-bce-merge-ext-ge0 (flags args benv funs mset acc)
@@ -1066,7 +1068,7 @@
     (cond
       ((null ent) tbl)
       ((nth 0 ent) tbl)
-      (t (xa-sb-put nm (list t (nth 1 ent) nil nil) tbl)))))
+      (t (xa-sb-put nm (list t (nth 1 ent) nil nil nil nil) tbl)))))
 
 ;; Return true if every flag in a BCE `ge0` flag list is already `0`.
 (def xa-o2-bce-flags-all-zero-p (fs)
@@ -1076,7 +1078,7 @@
     (t (xa-o2-bce-flags-all-zero-p (cdr fs)))))
 
 ;; Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
-(def xa-o2-bce-record-call (hn args curfn mode benv pshad mset funs finfo tbl)
+(def xa-o2-bce-record-call (hn args curfn mode benv pshad mset funs finfo tstate tbl)
   (let ((ent (xa-sb-get-val hn tbl)))
     (cond
       ((null ent) tbl)
@@ -1088,11 +1090,12 @@
            (let ((olel (nth 2 ent))
                  (oge0 (nth 3 ent))
                  (oseen (nth 1 ent)))
-             (if (and oseen (null olel) (xa-o2-bce-flags-all-zero-p oge0))
+             (if (and oseen (null olel) (xa-o2-bce-flags-all-zero-p oge0) (null (nth 4 ent)) (null (nth 5 ent)))
                tbl
                (let* ((fi (xa-sb-get-val hn finfo))
                       (pnames (nth 0 fi))
-                      (ptypes (nth 1 fi)))
+                      (ptypes (nth 1 fi))
+                      (rel (xa-o2-bce-rel-merge hn args curfn ent pshad mset funs finfo tstate)))
                  (cond
                    ((eq mode 'both)
                     (let* ((nlel
@@ -1103,10 +1106,10 @@
                                (t
                                 (xa-o2-bce-filter-ext-lelen olel args ptypes benv funs mset nil))))
                            (nge0 (if (equal hn curfn)
-                                   (xa-o2-bce-merge-self-ge0 oge0 args pnames pshad benv nlel funs nil)
+                                   (xa-o2-bce-merge-self-ge0 oge0 args pnames pnames pshad benv nlel funs nil)
                                    (xa-o2-bce-merge-ext-ge0 oge0 args benv funs mset nil)))
                            (nseen (or oseen (not (equal hn curfn)))))
-                      (xa-sb-put hn (list nil nseen nlel nge0) tbl)))
+                      (xa-sb-put hn (xa-append-fast (list nil nseen nlel nge0) rel) tbl)))
                    ((eq mode 'lelen)
                     (let* ((nlel
                              (cond
@@ -1116,13 +1119,13 @@
                                (t
                                 (xa-o2-bce-filter-ext-lelen olel args ptypes benv funs mset nil))))
                            (nseen (or oseen (not (equal hn curfn)))))
-                      (xa-sb-put hn (list nil nseen nlel oge0) tbl)))
+                      (xa-sb-put hn (xa-append-fast (list nil nseen nlel oge0) rel) tbl)))
                    (t
                     (let* ((nge0 (if (equal hn curfn)
-                                   (xa-o2-bce-merge-self-ge0 oge0 args pnames pshad benv olel funs nil)
+                                   (xa-o2-bce-merge-self-ge0 oge0 args pnames pnames pshad benv olel funs nil)
                                    (xa-o2-bce-merge-ext-ge0 oge0 args benv funs mset nil)))
                            (nseen (or oseen (not (equal hn curfn)))))
-                      (xa-sb-put hn (list nil nseen olel nge0) tbl)))))))))))))
+                      (xa-sb-put hn (xa-append-fast (list nil nseen olel nge0) rel) tbl)))))))))))))
 
 ;; Pushes expressions paired with `(benv pshad)` onto the BCE call-site scanner stack.
 (def xa-o2-bce-push-list (xs benv pshad stk)
@@ -1300,11 +1303,11 @@
                        (xa-o2-bce-scan-loop (if (pairp (cdr args)) (cons (list (nth 1 args) benv pshad) rem) rem) curfn mode tstate funs globs mset finfo tbl))
                       (t
                        (let ((tbl2 (if (and (xa-sb-has-p hn tbl) (null (xa-sb-has-p hn shad)))
-                                     (xa-o2-bce-record-call hn args curfn mode benv pshad mset funs finfo tbl)
+                                     (xa-o2-bce-record-call hn args curfn mode benv pshad mset funs finfo tstate tbl)
                                      tbl)))
                          (xa-o2-bce-scan-loop (xa-o2-bce-push-list-tbl args benv pshad tbl2 rem) curfn mode tstate funs globs mset finfo tbl2))))
                     (let ((tbl2 (if (and (xa-sb-has-p hn tbl) (null (xa-sb-has-p hn shad)))
-                                  (xa-o2-bce-record-call hn args curfn mode benv pshad mset funs finfo tbl)
+                                  (xa-o2-bce-record-call hn args curfn mode benv pshad mset funs finfo tstate tbl)
                                   tbl)))
                       (xa-o2-bce-scan-loop (xa-o2-bce-push-list-tbl args benv pshad tbl2 rem) curfn mode tstate funs globs mset finfo tbl2)))))))))))))
 
@@ -1362,6 +1365,165 @@
     ((equal (car flags) 1) t)
     (t (xa-o2-bce-any-ge0-p (cdr flags)))))
 
+
+;; --- -O2 Inter-Procedural def- Length Relations (bcetbl slots 4 and 5) ---
+;; Beside `ge0` and `lelen`, each candidate keeps `eql`, the `(j . k)` parameter pairs (`j < k`) every call passes
+;; equally long values, and `lenk`, the `(j . K)` parameters every call passes a value of exactly `K` elements (`K`
+;; nil until the first outside call fixes it). An outside call proves a relation only from what the caller itself
+;; knows at entry: the same unrebound variable passed twice, or two unrebound caller parameters whose
+;; length-indexed types share one symbolic length (the caller's shared-length entry guard) or carry the same literal
+;; length (the caller's exact-length entry guard); a nullable `(? ...)` type proves nothing. A self call keeps a
+;; relation only when it passes the related parameters through unchanged.
+
+;; True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
+(def xa-o2-bce-vec-typ-p (pt)
+  (or (equal pt 0) (xa-o2-bce-ctr-typ-p pt) (and (stringp pt) (xa-typ-is-vecn-p pt))))
+
+;; Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
+(def xa-o2-bce-seed-eql (pnames ptypes mset)
+  (if (fx> (xa-list-len pnames) 8)
+    nil
+    (xa-o2-bce-seed-eql-j pnames ptypes 0 pnames ptypes mset nil)))
+
+;; Pairs parameter `j` (and each later one) with every later vector-typed parameter.
+(def xa-o2-bce-seed-eql-j (ps pts j allnames alltypes mset acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-o2-bce-seed-eql-j (cdr ps) (if (pairp pts) (cdr pts) nil) (fx+ j 1) allnames alltypes mset
+      (if (xa-o2-bce-rel-param-ok-p (car ps) (if (pairp pts) (car pts) 0) allnames mset)
+        (xa-o2-bce-seed-eql-k (cdr ps) (if (pairp pts) (cdr pts) nil) j (fx+ j 1) allnames mset acc)
+        acc))))
+
+;; Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
+(def xa-o2-bce-seed-eql-k (ps pts j k allnames mset acc)
+  (if (null ps)
+    acc
+    (xa-o2-bce-seed-eql-k (cdr ps) (if (pairp pts) (cdr pts) nil) j (fx+ k 1) allnames mset
+      (if (xa-o2-bce-rel-param-ok-p (car ps) (if (pairp pts) (car pts) 0) allnames mset) (cons (cons j k) acc) acc))))
+
+;; A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
+(def xa-o2-bce-rel-param-ok-p (pn pt allnames mset)
+  (and (not (equal pn "nil")) (not (equal pn "t")) (null (xa-sb-has-p pn mset))
+       (fx= (xa-o2-bce-name-count pn allnames 0) 1) (xa-o2-bce-vec-typ-p pt)))
+
+;; Occurrences of name `nm` in a parameter name list.
+(def xa-o2-bce-name-count (nm names n)
+  (cond
+    ((null names) n)
+    ((equal (car names) nm) (xa-o2-bce-name-count nm (cdr names) (fx+ n 1)))
+    (t (xa-o2-bce-name-count nm (cdr names) n))))
+
+;; Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
+(def xa-o2-bce-seed-lenk (ps pts j allnames mset acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-o2-bce-seed-lenk (cdr ps) (if (pairp pts) (cdr pts) nil) (fx+ j 1) allnames mset
+      (if (xa-o2-bce-rel-param-ok-p (car ps) (if (pairp pts) (car pts) 0) allnames mset) (cons (cons j nil) acc) acc))))
+
+;; `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
+(def xa-o2-bce-caller-info (curfn tstate funs)
+  (let* ((frec (if (equal curfn "") nil (xa-sb-get-val curfn funs)))
+         (fth (if (null frec) nil (xa-sb-get-val curfn (nth 1 tstate)))))
+    (if (or (null frec) (null fth)) nil (cons (xa-param-names-list (nth 2 frec) nil) (car fth)))))
+
+;; Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
+;; no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+(def xa-o2-bce-arg-ptype (arg pshad mset cinfo)
+  (if (or (null cinfo) (null (symbolp arg)))
+    nil
+    (let ((nm (str arg)))
+      (if (or (xa-sb-has-p nm pshad) (xa-sb-has-p nm mset) (not (fx= (xa-o2-bce-name-count nm (car cinfo) 0) 1)))
+        nil
+        (xa-o2-bce-ptype-of nm (car cinfo) (cdr cinfo))))))
+
+;; Type paired with name `nm` in parallel name/type lists.
+(def xa-o2-bce-ptype-of (nm pnames ptypes)
+  (cond
+    ((or (null pnames) (not (pairp ptypes))) nil)
+    ((equal (car pnames) nm) (car ptypes))
+    (t (xa-o2-bce-ptype-of nm (cdr pnames) (cdr ptypes)))))
+
+;; True when two call arguments are the same unmutated variable.
+(def xa-o2-bce-same-var-p (a1 a2 mset)
+  (and (symbolp a1) (symbolp a2) (equal (str a1) (str a2)) (not (equal (str a1) "nil")) (not (equal (str a1) "t"))
+       (null (xa-sb-has-p (str a1) mset))))
+
+;; True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
+(def xa-o2-bce-ext-eql-p (a1 a2 pshad mset cinfo)
+  (or (xa-o2-bce-same-var-p a1 a2 mset)
+      (let ((t1 (xa-o2-bce-arg-ptype a1 pshad mset cinfo))
+            (t2 (xa-o2-bce-arg-ptype a2 pshad mset cinfo)))
+        (and (stringp t1) (stringp t2)
+             (let ((s1 (xa-vecn-desc-sym-name t1))
+                   (s2 (xa-vecn-desc-sym-name t2))
+                   (l1 (xa-typ-vecn-len t1))
+                   (l2 (xa-typ-vecn-len t2)))
+               (or (and (stringp s1) (equal s1 s2))
+                   (and (numberp l1) (numberp l2) (fx= l1 l2))))))))
+
+;; True when a self call passes parameter `j` through unchanged (its own unrebound name).
+(def xa-o2-bce-self-pass-p (args pnames j pshad)
+  (let ((a (nth j args))
+        (pn (nth j pnames)))
+    (and (symbolp a) (equal (str a) pn) (null (xa-sb-has-p pn pshad)))))
+
+;; `eql` pairs one call keeps.
+(def xa-o2-bce-eql-filter (prs args pnames self pshad mset cinfo acc)
+  (if (null prs)
+    (reverse acc)
+    (let* ((j (car (car prs)))
+           (k (cdr (car prs)))
+           (ok (if self
+                 (or (and (xa-o2-bce-self-pass-p args pnames j pshad) (xa-o2-bce-self-pass-p args pnames k pshad))
+                     (xa-o2-bce-same-var-p (nth j args) (nth k args) mset))
+                 (xa-o2-bce-ext-eql-p (nth j args) (nth k args) pshad mset cinfo))))
+      (xa-o2-bce-eql-filter (cdr prs) args pnames self pshad mset cinfo (if ok (cons (car prs) acc) acc)))))
+
+;; `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
+;; parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+(def xa-o2-bce-lenk-filter (ens args pnames self pshad mset cinfo acc)
+  (if (null ens)
+    (reverse acc)
+    (let* ((j (car (car ens)))
+           (k (cdr (car ens)))
+           (l (if self nil (let ((pt (xa-o2-bce-arg-ptype (nth j args) pshad mset cinfo)))
+                             (if (stringp pt) (xa-typ-vecn-len pt) nil))))
+           (nk (cond
+                 (self (if (xa-o2-bce-self-pass-p args pnames j pshad) (cons 'keep k) nil))
+                 ((not (numberp l)) nil)
+                 ((null k) (cons 'keep l))
+                 ((fx= k l) (cons 'keep k))
+                 (t nil))))
+      (xa-o2-bce-lenk-filter (cdr ens) args pnames self pshad mset cinfo
+        (if (null nk) acc (cons (cons j (cdr nk)) acc))))))
+
+;; New `(eql lenk)` slots of callee entry `ent` after one direct call `(hn args...)` from `curfn`.
+(def xa-o2-bce-rel-merge (hn args curfn ent pshad mset funs finfo tstate)
+  (let ((oeq (nth 4 ent))
+        (olk (nth 5 ent)))
+    (if (and (null oeq) (null olk))
+      (list nil nil)
+      (let* ((pnames (nth 0 (xa-sb-get-val hn finfo)))
+             (self (equal hn curfn))
+             (cinfo (if self nil (xa-o2-bce-caller-info curfn tstate funs))))
+        (list (xa-o2-bce-eql-filter oeq args pnames self pshad mset cinfo nil)
+              (xa-o2-bce-lenk-filter olk args pnames self pshad mset cinfo nil))))))
+
+;; Maps finalized `eql` index pairs to parameter-name pairs.
+(def xa-o2-bce-collect-eql (pnames prs acc)
+  (if (null prs)
+    (reverse acc)
+    (xa-o2-bce-collect-eql pnames (cdr prs)
+      (cons (cons (nth (car (car prs)) pnames) (nth (cdr (car prs)) pnames)) acc))))
+
+;; Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
+(def xa-o2-bce-collect-lenk (pnames ens acc)
+  (cond
+    ((null ens) (reverse acc))
+    ((numberp (cdr (car ens)))
+     (xa-o2-bce-collect-lenk pnames (cdr ens) (cons (cons (nth (car (car ens)) pnames) (cdr (car ens))) acc)))
+    (t (xa-o2-bce-collect-lenk pnames (cdr ens) acc))))
+
 ;; Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 ;; skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
 (def xa-o2-bce-init-cands-with (names mod hasexps expset tfn funs ftypes mres-tbl finfo tbl)
@@ -1385,7 +1547,8 @@
                 (null body)
                 (xa-trace-matches-p tfn fn)
                 (equal fn "xa-std-lparen")
-                (equal fn "xa-std-rparen"))
+                (equal fn "xa-std-rparen")
+                (xa-air-l-cw-hook-name-p fn))
             (xa-o2-bce-init-cands-with (cdr names) mod hasexps expset tfn funs ftypes mres-tbl finfo tbl)
             (let* ((mhit (xa-sb-get-val fn mres-tbl))
                    (mres (if (not (null mhit)) mhit (xa-analyze-fn-body-with params body)))
@@ -1394,13 +1557,15 @@
                    (fthit (xa-sb-get-val fn ftypes))
                    (ptypes (if (null fthit) nil (car fthit)))
                    (le0 (xa-o2-bce-seed-lelen pnames ptypes 0 pnames ptypes mset nil nil))
-                   (ge0 (xa-o2-bce-seed-ge0 pnames ptypes mset nil nil)))
-              (if (and (null le0) (null (xa-o2-bce-any-ge0-p ge0)))
+                   (ge0 (xa-o2-bce-seed-ge0 pnames ptypes mset nil nil))
+                   (eq0 (xa-o2-bce-seed-eql pnames ptypes mset))
+                   (lk0 (xa-o2-bce-seed-lenk pnames ptypes 0 pnames mset nil)))
+              (if (and (null le0) (null (xa-o2-bce-any-ge0-p ge0)) (null eq0) (null lk0))
                 (xa-o2-bce-init-cands-with (cdr names) mod hasexps expset tfn funs ftypes mres-tbl finfo tbl)
                 (let* ((shad0 (xa-sym-set-add-list params nil))
                        (tenv0 (xa-typ-env-bind-params params ptypes nil))
                        (nfinfo (xa-sb-put fn (list pnames ptypes mset shad0 tenv0) finfo))
-                       (ntbl (xa-sb-put fn (list nil nil le0 ge0) tbl)))
+                       (ntbl (xa-sb-put fn (list nil nil le0 ge0 eq0 lk0) tbl)))
                   (xa-o2-bce-init-cands-with (cdr names) mod hasexps expset tfn funs ftypes mres-tbl nfinfo ntbl))))))))))
 
 ;; Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
@@ -1484,7 +1649,9 @@
                    (not (null h2))
                    (equal (nth 0 h1) (nth 0 h2))
                    (equal (nth 2 h1) (nth 2 h2))
-                   (equal (nth 3 h1) (nth 3 h2))))
+                   (equal (nth 3 h1) (nth 3 h2))
+                   (equal (nth 4 h1) (nth 4 h2))
+                   (equal (nth 5 h1) (nth 5 h2))))
         (xa-o2-bce-changed-names (cdr names) t1 t2 acc)
         (xa-o2-bce-changed-names (cdr names) t1 t2 (cons fn acc))))))
 
@@ -1521,7 +1688,7 @@
     (let ((pr (car pairs)))
       (xa-o2-bce-collect-lelen pnames (cdr pairs) (cons (cons (nth (car pr) pnames) (nth (cdr pr) pnames)) acc)))))
 
-;; Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params . lelen-pairs)`.
+;; Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
 (def xa-o2-bce-finalize (names tbl finfo out)
   (if (null names)
     out
@@ -1534,10 +1701,12 @@
         (t
          (let* ((pnames (nth 0 (xa-sb-get-val fn finfo)))
                 (ge0s (xa-o2-bce-collect-ge0 pnames (nth 3 ent) nil))
-                (lelens (xa-o2-bce-collect-lelen pnames (nth 2 ent) nil)))
-           (if (and (null ge0s) (null lelens))
+                (lelens (xa-o2-bce-collect-lelen pnames (nth 2 ent) nil))
+                (eqls (xa-o2-bce-collect-eql pnames (nth 4 ent) nil))
+                (lenks (xa-o2-bce-collect-lenk pnames (nth 5 ent) nil)))
+           (if (and (null ge0s) (null lelens) (null eqls) (null lenks))
              (xa-o2-bce-finalize (cdr names) tbl finfo out)
-             (xa-o2-bce-finalize (cdr names) tbl finfo (xa-sb-put fn (cons ge0s lelens) out)))))))))
+             (xa-o2-bce-finalize (cdr names) tbl finfo (xa-sb-put fn (list ge0s lelens eqls lenks) out)))))))))
 
 ;; Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`.
 (def xa-o2-compute-bcetbl-with (mod hasexps expset mres-tbl)

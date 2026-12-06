@@ -1,10 +1,11 @@
-// [Alien pure view (js) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 23 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -292,12 +293,17 @@ function xaAirH2lTvecTrapP(ek, rtn, known) {
 /**
  * Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
  * error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+ * An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
+ * comparison: the receiver and fixnum index checks stay.
  */
 function xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
   const src = xaAirH2lStSrc(st);
   const brg = xaAirH2lFreshBlk(st);
   const gblk = head(brg);
-  const bce = (al_truthy(inb) ? al_bool((!(constK === null))) : null);
+  const bce = al_or(
+    (al_truthy(inb) ? al_bool((!(constK === null))) : null),
+    () => (al_eq(inb, sym("var")) ? knownFix : null)
+  );
   const brt = (al_truthy(bce) ? cons(null, tail(brg)) : xaAirH2lEnsureTypeTrapBlk("bounds", src, tail(brg)));
   const tblk = head(brt);
   const st1 = (
@@ -310,10 +316,10 @@ function xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb
       ? st1
       : xaAirH2lEmitFixGuard(iOp, tblk, src, st1)
   );
-  const cr = ((constK === null) ? xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st2) : ((!al_truthy(inb)) ? xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2) : (al_truthy(known) ? null : (() => {
+  const cr = (((constK === null) && al_eq(inb, sym("var"))) ? xaAirH2lTvecVidxInb(iOp, src, st2) : ((constK === null) ? xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st2) : ((!al_truthy(inb)) ? xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2) : (al_truthy(known) ? null : (() => {
     const brl = xaAirH2lFreshBlk(st2);
     return cons(head(brl), cons(null, xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(brl), null, src), tail(brl))));
-  })())));
+  })()))));
   const st3 = (
     (cr === null)
       ? st2
@@ -353,6 +359,20 @@ function xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st) {
   const c2r = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), head(lr)]], tail(ar));
   const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c2r), head(brl), [head(ar)], tblk, null, src), tail(c2r));
   const pr = xaAirH2lFreshVal(st2);
+  return cons(head(brl), cons(head(pr), tail(pr)));
+}
+
+/**
+ * Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
+ * block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+ */
+// local
+function xaAirH2lTvecVidxInb(iOp, src, st) {
+  const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [iOp], st);
+  const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
+  const brl = xaAirH2lFreshBlk(tail(sr));
+  const st1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(brl), [head(sr)], src), tail(brl));
+  const pr = xaAirH2lFreshVal(st1);
   return cons(head(brl), cons(head(pr), tail(pr)));
 }
 
@@ -439,7 +459,7 @@ function xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb
       })()
   );
   const uiOp = head(uir);
-  const bce = (al_truthy(inb) ? al_bool((!(constK === null))) : null);
+  const bce = al_or((al_truthy(inb) ? al_bool((!(constK === null))) : null), () => al_eq(inb, sym("var")));
   const st3 = (
     al_truthy(bce)
       ? tail(uir)

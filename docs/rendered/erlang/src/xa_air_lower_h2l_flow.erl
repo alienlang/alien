@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 174 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_prop_param_kinds/3, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_kind/1, xa_air_h2l_mp_list_fam_p/1, xa_air_h2l_mp_vec_fam_p/1, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_scan_f64_uses_insts/10, xa_air_h2l_fp_mark_edge_args/7, xa_air_h2l_fp_mark_term/7, xa_air_h2l_scan_f64_uses_blks/11, xa_air_h2l_build_elide_set/3, xa_air_h2l_localf_prune/4, xa_air_h2l_localf_prune_insts/4, xa_air_h2l_localf_prune_ops/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_cand_params/3, xa_air_h2l_fp_bad_ops/3, xa_air_h2l_fp_bin_opnd/6, xa_air_h2l_fp_scan_insts/8, xa_air_h2l_fp_edge_uses/5, xa_air_h2l_fp_scan_term/5, xa_air_h2l_fp_scan_blks/11, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune/4, xa_air_h2l_fp_all_in_p/2, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_memo_pass/5, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_names/5, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_edge_arg/4, xa_air_h2l_fp_edge_args/6, xa_air_h2l_fp_term_ops/5, xa_air_h2l_fp_close/4, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/7, xa_air_h2l_blks_loop_term/10, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_vs_root/2, xa_air_h2l_vs_const_idx/3, xa_air_h2l_vs_tlen_rt_p/1, xa_air_h2l_vs_len_kt/1, xa_air_h2l_vs_tag_kt/1, xa_air_h2l_vs_kind_tags/0, xa_air_h2l_vs_tref_rt_p/1, xa_air_h2l_vs_neg_idx/3, xa_air_h2l_vs_desc/5, xa_air_h2l_vs_fbip_p/2, xa_air_h2l_vs_key/3, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_rel/1, xa_air_h2l_vs_flip/1, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_exact_key/2, xa_air_h2l_vs_set_exact/4, xa_air_h2l_vs_exact_get/3, xa_air_h2l_vs_exact_any/3, xa_air_h2l_vs_exact_any_kind/2, xa_air_h2l_vs_bound/3, xa_air_h2l_vs_cond_fact/6, xa_air_h2l_vs_edge_fact/6, xa_air_h2l_vs_cmp_truth/6, xa_air_h2l_vs_plain_cond_root/4, xa_air_h2l_vs_edge_plain/6, xa_air_h2l_vs_dyn_vec_root/2, xa_air_h2l_vs_vn_args/4, xa_air_h2l_vs_vload_slot/2, xa_air_h2l_vs_call_clobbers_p/1, xa_air_h2l_vs_vne_get/3, xa_air_h2l_vs_reuse_p/3, xa_air_h2l_vs_gen_prev/3, xa_air_h2l_vs_insts/13, xa_air_h2l_vs_walk/10, xa_air_h2l_vs_analyze/5, xa_air_h2l_vs_plain_p/2, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_len_known/2, xa_air_h2l_vs_negk/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_fuse_blocks/5, xa_air_h2l_fuse_cands/7, xa_air_h2l_fuse_cand/4, xa_air_h2l_fuse_cvars/3, xa_air_h2l_fuse_uses/5, xa_air_h2l_fuse_uses_insts/5, xa_air_h2l_fuse_count_ops/3, xa_air_h2l_fuse_keep/4, xa_air_h2l_emit_is_br/2, xa_air_h2l_emit_subtag_br/6, xa_air_h2l_vs_with/3, xa_air_h2l_vs_merge_subst/3, xa_air_h2l_vs_leave/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
+-export([xa_air_h2l_prop_param_kinds/3, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_kind/1, xa_air_h2l_mp_list_fam_p/1, xa_air_h2l_mp_vec_fam_p/1, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_scan_f64_uses_insts/10, xa_air_h2l_fp_mark_edge_args/7, xa_air_h2l_fp_mark_term/7, xa_air_h2l_scan_f64_uses_blks/11, xa_air_h2l_build_elide_set/3, xa_air_h2l_localf_prune/4, xa_air_h2l_localf_prune_insts/4, xa_air_h2l_localf_prune_ops/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_cand_params/3, xa_air_h2l_fp_bad_ops/3, xa_air_h2l_fp_bin_opnd/6, xa_air_h2l_fp_scan_insts/8, xa_air_h2l_fp_edge_uses/5, xa_air_h2l_fp_scan_term/5, xa_air_h2l_fp_scan_blks/11, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune/4, xa_air_h2l_fp_all_in_p/2, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_memo_pass/5, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_names/5, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_edge_arg/4, xa_air_h2l_fp_edge_args/6, xa_air_h2l_fp_term_ops/5, xa_air_h2l_fp_close/4, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/7, xa_air_h2l_blks_loop_term/10, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_vs_root/2, xa_air_h2l_vs_const_idx/3, xa_air_h2l_vs_tlen_rt_p/1, xa_air_h2l_vs_len_kt/1, xa_air_h2l_vs_tag_kt/1, xa_air_h2l_vs_kind_tags/0, xa_air_h2l_vs_tref_rt_p/1, xa_air_h2l_vs_neg_idx/3, xa_air_h2l_vs_desc/5, xa_air_h2l_vs_fbip_p/2, xa_air_h2l_vs_key/3, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_rel/1, xa_air_h2l_vs_flip/1, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_exact_key/2, xa_air_h2l_vs_set_exact/4, xa_air_h2l_vs_exact_get/3, xa_air_h2l_vs_exact_any/3, xa_air_h2l_vs_exact_any_kind/2, xa_air_h2l_vs_bound/3, xa_air_h2l_vs_cond_fact/6, xa_air_h2l_vs_edge_fact/7, xa_air_h2l_vs_cmp_truth/6, xa_air_h2l_vs_plain_cond_root/4, xa_air_h2l_vs_edge_plain/6, xa_air_h2l_vs_dyn_vec_root/2, xa_air_h2l_vs_vn_args/4, xa_air_h2l_vs_vload_slot/2, xa_air_h2l_vs_call_clobbers_p/1, xa_air_h2l_vs_vne_get/3, xa_air_h2l_vs_reuse_p/3, xa_air_h2l_vs_gen_prev/3, xa_air_h2l_vs_insts/13, xa_air_h2l_bce_mem_p/2, xa_air_h2l_bce_any_mem_p/2, xa_air_h2l_bce_union/2, xa_air_h2l_bce_class/2, xa_air_h2l_bce_put_class/3, xa_air_h2l_bce_eqlen/3, xa_air_h2l_bce_minlen_loop/3, xa_air_h2l_bce_minlen/2, xa_air_h2l_bce_add_ub/3, xa_air_h2l_bce_add_kb/3, xa_air_h2l_bce_add_ge0/2, xa_air_h2l_bce_const/3, xa_air_h2l_bce_ge0_p/5, xa_air_h2l_bce_bounded_p/2, xa_air_h2l_bce_cint/3, xa_air_h2l_bce_idx_const/5, xa_air_h2l_bce_idx_len/5, xa_air_h2l_bce_cond_fact/7, xa_air_h2l_bce_cmp_fact/9, xa_air_h2l_bce_add_fact/6, xa_air_h2l_bce_var_read/5, xa_air_h2l_bce_var_read_ops/5, xa_air_h2l_bce_inb_p/3, xa_air_h2l_bce_inst/7, xa_air_h2l_bce_induct/9, xa_air_h2l_bce_induct_params/11, xa_air_h2l_bce_induct_edges/9, xa_air_h2l_bce_induct_args/8, xa_air_h2l_bce_back_arg_p/5, xa_air_h2l_bce_obl_fail/6, xa_air_h2l_bce_param_facts/3, xa_air_h2l_bce_param_fact_list/4, xa_air_h2l_bce_len_exact/6, xa_air_h2l_bce_kt_kind/1, xa_air_h2l_bce_kind_proven_p/4, xa_air_h2l_bce_mem_fact_p/2, xa_air_h2l_bce_deny_add/2, xa_air_h2l_vs_walk/12, xa_air_h2l_vs_fix_walk/10, xa_air_h2l_vs_analyze/5, xa_air_h2l_vs_plain_p/2, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_len_known/2, xa_air_h2l_vs_negk/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_fuse_blocks/5, xa_air_h2l_fuse_cands/7, xa_air_h2l_fuse_cand/4, xa_air_h2l_fuse_cvars/3, xa_air_h2l_fuse_uses/5, xa_air_h2l_fuse_uses_insts/5, xa_air_h2l_fuse_count_ops/3, xa_air_h2l_fuse_keep/4, xa_air_h2l_emit_is_br/2, xa_air_h2l_emit_subtag_br/6, xa_air_h2l_vs_with/3, xa_air_h2l_vs_merge_subst/3, xa_air_h2l_vs_leave/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
 
 %% Seed the kind map from function and block parameter facts, in lowering order.
 % local
@@ -263,7 +263,9 @@ xa_air_h2l_scan_inst_meta(Insts, I, N, Subst, Valtbl, Blocks, Irefs, Region, Cls
                     true -> Cls;
                     false -> case al_truthy(xa_air_h2l_vs_fbip_p(Op, Args)) of
                         true -> fbip;
-                        false -> case ((Cls =:= none) andalso (not al_null(xa_air_h2l_vs_desc(Op, Ins, Subst, Valtbl, Blocks)))) of
+                        false -> case ((Cls =:= none) andalso
+                            ((not al_null(xa_air_h2l_vs_desc(Op, Ins, Subst, Valtbl, Blocks))) orelse
+                                (not al_null(xa_air_h2l_bce_var_read(Op, Ins, Subst, Valtbl, Blocks))))) of
                             true -> ok;
                             false -> Cls
                         end
@@ -2372,8 +2374,9 @@ xa_air_h2l_vs_cond_fact(COp, Truth, Valtbl, Blocks, Lenof, Ml) ->
             end
     end.
 
-%% Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
-xa_air_h2l_vs_edge_fact(P, B, Blocks, Valtbl, Lenof, Ml) ->
+%% Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
+%% `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
+xa_air_h2l_vs_edge_fact(P, B, Blocks, Subst, Valtbl, Lenof, Ml) ->
     Term = xa_air_blk_term(al_at(Blocks, P)),
     Targs = case (Term =:= nil orelse Term =:= []) of
         true -> nil;
@@ -2389,12 +2392,26 @@ xa_air_h2l_vs_edge_fact(P, B, Blocks, Valtbl, Lenof, Ml) ->
             Bname = xa_air_blk_name(al_at(Blocks, B)),
             Tn = al_nth(1, al_nth(1, Targs)),
             Fname = al_nth(1, al_nth(2, Targs)),
-            case ((Tn =:= Bname) andalso (not (Fname =:= Bname))) of
-                true -> xa_air_h2l_vs_cond_fact(al_nth(0, Targs), true, Valtbl, Blocks, Lenof, Ml);
+            Truth = case ((Tn =:= Bname) andalso (not (Fname =:= Bname))) of
+                true -> true;
                 false -> case ((Fname =:= Bname) andalso (not (Tn =:= Bname))) of
-                    true -> xa_air_h2l_vs_cond_fact(al_nth(0, Targs), nil, Valtbl, Blocks, Lenof, Ml);
-                    false -> Ml
+                    true -> f;
+                    false -> nil
                 end
+            end,
+            case (Truth =:= nil orelse Truth =:= []) of
+                true -> Ml;
+                false ->
+                    Tv = (Truth =:= true),
+                    xa_air_h2l_bce_cond_fact(
+                        al_nth(0, Targs),
+                        Tv,
+                        Subst,
+                        Valtbl,
+                        Blocks,
+                        Lenof,
+                        xa_air_h2l_vs_cond_fact(al_nth(0, Targs), Tv, Valtbl, Blocks, Lenof, Ml)
+                    )
             end
     end.
 
@@ -2785,6 +2802,7 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                         al_at(Acc, 6)
                                     ])
                             end,
+                            Bi = xa_air_h2l_bce_inst(Op, Ins, Subst, Valtbl, Blocks, Ml, Nacc),
                             xa_air_h2l_vs_insts(
                                 Insts,
                                 al_wrap((I + 1)),
@@ -2795,10 +2813,10 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                 DataMap,
                                 CseOk,
                                 Avail,
-                                Ml,
+                                al_car(Bi),
                                 Nplain,
                                 Nvne,
-                                Nacc
+                                al_cdr(Bi)
                             )
                     end;
                 false ->
@@ -2867,7 +2885,9 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                             Nvne_1,
                             Acc
                         );
-                        false -> case (not (Prev =:= nil orelse Prev =:= [])) of
+                        false -> case ((not (Prev =:= nil orelse Prev =:= [])) andalso
+                            ((Kt =:= nil orelse Kt =:= []) orelse
+                                al_null(xa_air_h2l_bce_len_exact(Kt, Root, Ins, Valtbl, Blocks, Ml)))) of
                             true -> xa_air_h2l_vs_insts(
                                 Insts,
                                 al_wrap((I + 1)),
@@ -2892,10 +2912,7 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                 ])
                             );
                             false -> case (not (Kt =:= nil orelse Kt =:= [])) of
-                                true -> Ex = case (Kt =:= "gen") of
-                                    true -> xa_air_h2l_vs_exact_any_kind(Root, Ml);
-                                    false -> xa_air_h2l_vs_exact_get(Root, Kt, Ml)
-                                end,
+                                true -> Ex = xa_air_h2l_bce_len_exact(Kt, Root, Ins, Valtbl, Blocks, Ml),
                                 Lenk = case (Ex =:= nil orelse Ex =:= []) of
                                     true -> al_at(Acc, 5);
                                     false -> xa_sb_put(Dst, Ex, al_at(Acc, 5))
@@ -2949,7 +2966,7 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                         al_vec([al_at(Acc, 0), Inb, Lenof_1, al_at(Acc, 3), Pi_1, al_at(Acc, 5), Negk])
                                     );
                                     false -> Akey = ("A|" ++ Root),
-                                    H0 = xa_sb_get_val(Root, Ml),
+                                    H0 = xa_air_h2l_bce_minlen(Root, Ml),
                                     H1 = xa_sb_get_val(Akey, Ml),
                                     Have = case (H1 =:= nil orelse H1 =:= []) of
                                         true -> H0;
@@ -2997,11 +3014,678 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
             end
     end.
 
-%% Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
-%% plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
-xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, Ends, Acc) ->
-    case (Rpo =:= nil orelse Rpo =:= []) of
+%% Member test on a list of SSA name strings.
+xa_air_h2l_bce_mem_p(S, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= S) of
+            true -> true;
+            false -> xa_air_h2l_bce_mem_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% True when some name of `xs` is a member of `ys`.
+xa_air_h2l_bce_any_mem_p(Xs, Ys) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_h2l_bce_mem_p(al_car(Xs), Ys)) of
+            true -> true;
+            false -> xa_air_h2l_bce_any_mem_p(al_cdr(Xs), Ys)
+        end
+    end.
+
+%% Union of two name lists: `xs` plus every name of `ys` it lacks.
+xa_air_h2l_bce_union(Xs, Ys) ->
+    case (Ys =:= nil orelse Ys =:= []) of
+        true -> Xs;
+        false -> case al_truthy(xa_air_h2l_bce_mem_p(al_car(Ys), Xs)) of
+            true -> xa_air_h2l_bce_union(Xs, al_cdr(Ys));
+            false -> xa_air_h2l_bce_union(al_cons(al_car(Ys), Xs), al_cdr(Ys))
+        end
+    end.
+
+%% Equal-length class of `r`, which always contains `r` itself.
+xa_air_h2l_bce_class(R, Ml) ->
+    Q = xa_sb_get_val(("Q|" ++ R), Ml),
+    case (Q =:= nil orelse Q =:= []) of
+        true -> [R];
+        false -> Q
+    end.
+
+%% Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
+xa_air_h2l_bce_put_class(Ms, Cls, Ml) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Ml;
+        false -> xa_air_h2l_bce_put_class(al_cdr(Ms), Cls, xa_sb_put(("Q|" ++ al_car(Ms)), Cls, Ml))
+    end.
+
+%% Record `len ra == len rb` by merging both classes; a class past 16 members is not grown (the fact is dropped).
+xa_air_h2l_bce_eqlen(Ra, Rb, Ml) ->
+    case ((Ra =:= nil orelse Ra =:= []) orelse (Rb =:= nil orelse Rb =:= []) orelse (Ra =:= Rb)) of
+        true -> Ml;
+        false ->
+            Cls = xa_air_h2l_bce_union(xa_air_h2l_bce_class(Ra, Ml), xa_air_h2l_bce_class(Rb, Ml)),
+            case (xa_list_len(Cls) > 16) of
+                true -> Ml;
+                false -> xa_air_h2l_bce_put_class(Cls, Cls, Ml)
+            end
+    end.
+
+%% Largest positive minimum length `ml` proves for a member of `ms`, else `best`.
+xa_air_h2l_bce_minlen_loop(Ms, Ml, Best) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Best;
+        false ->
+            V = xa_sb_get_val(al_car(Ms), Ml),
+            xa_air_h2l_bce_minlen_loop(
+                al_cdr(Ms),
+                Ml,
+                case (is_number(V) andalso (V > Best)) of
+                    true -> V;
+                    false -> Best
+                end
+            )
+    end.
+
+%% Proven minimum length of `r` through its equal-length class, or nil when none is positive.
+xa_air_h2l_bce_minlen(R, Ml) ->
+    M = xa_air_h2l_bce_minlen_loop(xa_air_h2l_bce_class(R, Ml), Ml, 0),
+    case (M > 0) of
+        true -> M;
+        false -> nil
+    end.
+
+%% Record `i < len r`.
+xa_air_h2l_bce_add_ub(I, R, Ml) ->
+    Cur = xa_sb_get_val(("B|" ++ I), Ml),
+    case al_truthy(xa_air_h2l_bce_mem_p(R, Cur)) of
+        true -> Ml;
+        false -> xa_sb_put(("B|" ++ I), al_cons(R, Cur), Ml)
+    end.
+
+%% Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
+xa_air_h2l_bce_add_kb(I, K, Ml) ->
+    Cur = xa_sb_get_val(("K|" ++ I), Ml),
+    case ((K < 1) orelse (K > 268435454) orelse (is_number(Cur) andalso (Cur =< K))) of
+        true -> Ml;
+        false -> xa_sb_put(("K|" ++ I), K, Ml)
+    end.
+
+%% Record `i >= 0`.
+xa_air_h2l_bce_add_ge0(I, Ml) ->
+    case (I =:= nil orelse I =:= []) of
+        true -> Ml;
+        false -> xa_sb_put(("Z|" ++ I), true, Ml)
+    end.
+
+%% Fixnum value of an operand defined by a fixnum `h.const`, else nil (AIR-H comparisons take `val` operands only).
+xa_air_h2l_bce_const(Op, Valtbl, Blocks) ->
+    C = xa_air_h2l_const_fixnum(Op, Valtbl, Blocks),
+    case (is_list(C) andalso C =/= []) of
+        true -> al_cdr(C);
+        false -> nil
+    end.
+
+%% True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
+xa_air_h2l_bce_ge0_p(Op, Subst, Valtbl, Blocks, Ml) ->
+    K = xa_air_h2l_bce_const(Op, Valtbl, Blocks),
+    case (not (K =:= nil orelse K =:= [])) of
+        true -> (K >= 0);
+        false ->
+            R = xa_air_h2l_vs_root(Op, Subst),
+            ((not (R =:= nil orelse R =:= [])) andalso (not al_null(xa_sb_get_val(("Z|" ++ R), Ml))))
+    end.
+
+%% True when value `r` is bounded above by a length or a constant.
+xa_air_h2l_bce_bounded_p(R, Ml) ->
+    ((not al_null(xa_sb_get_val(("B|" ++ R), Ml))) orelse
+        (not al_null(xa_sb_get_val(("K|" ++ R), Ml)))).
+
+%% Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
+%% `truth` implies for `i`, or nil.
+xa_air_h2l_bce_cint(Rel, Truth, K) ->
+    case (al_truthy(Truth) andalso (Rel =:= lt)) of
+        true -> al_cons(nil, K);
+        false -> case (al_truthy(Truth) andalso (Rel =:= le)) of
+            true -> al_cons(nil, al_wrap((K + 1)));
+            false -> case (al_truthy(Truth) andalso (Rel =:= gt)) of
+                true -> [al_wrap((K + 1))];
+                false -> case (al_truthy(Truth) andalso (Rel =:= ge)) of
+                    true -> [K];
+                    false -> case (al_truthy(Truth) andalso (Rel =:= eq)) of
+                        true -> al_cons(K, al_wrap((K + 1)));
+                        false -> case al_truthy(Truth) of
+                            true -> nil;
+                            false -> case (Rel =:= lt) of
+                                true -> [K];
+                                false -> case (Rel =:= le) of
+                                    true -> [al_wrap((K + 1))];
+                                    false -> case (Rel =:= gt) of
+                                        true -> al_cons(nil, al_wrap((K + 1)));
+                                        false -> case (Rel =:= ge) of
+                                            true -> al_cons(nil, K);
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
+%% bound gives `K|i`.
+xa_air_h2l_bce_idx_const(I, Rel, Truth, K, Ml) ->
+    Iv = xa_air_h2l_bce_cint(Rel, Truth, K),
+    case ((I =:= nil orelse I =:= []) orelse (Iv =:= nil orelse Iv =:= [])) of
+        true -> Ml;
+        false ->
+            Ml1 = case ((not al_null(al_car(Iv))) andalso (al_car(Iv) >= 0)) of
+                true -> xa_air_h2l_bce_add_ge0(I, Ml);
+                false -> Ml
+            end,
+            case al_null(al_cdr(Iv)) of
+                true -> Ml1;
+                false -> xa_air_h2l_bce_add_kb(I, al_cdr(Iv), Ml1)
+            end
+    end.
+
+%% Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index.
+xa_air_h2l_bce_idx_len(I, Rel, Truth, R, Ml) ->
+    case ((not (I =:= nil orelse I =:= [])) andalso
+        (not (R =:= nil orelse R =:= [])) andalso
+        ((al_truthy(Truth) andalso (Rel =:= lt)) orelse ((not al_truthy(Truth)) andalso (Rel =:= ge)))) of
+        true -> xa_air_h2l_bce_add_ub(I, R, Ml);
+        false -> Ml
+    end.
+
+%% Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
+%% classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
+%% `lenof` maps each length-read result to `(root . kind)`.
+xa_air_h2l_bce_cond_fact(COp, Truth, Subst, Valtbl, Blocks, Lenof, Ml) ->
+    Ins = case (xa_air_v_op_tag(COp) =:= var) of
+        true -> xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(COp), Valtbl, Blocks);
+        false -> nil
+    end,
+    case (Ins =:= nil orelse Ins =:= []) of
+        true -> Ml;
+        false ->
+            Rel = xa_air_h2l_vs_rel(al_str(xa_air_inst_op(Ins))),
+            Args = xa_air_inst_args(Ins),
+            case ((Rel =:= nil orelse Rel =:= []) orelse (not (xa_list_len(Args) =:= 2))) of
+                true -> Ml;
+                false ->
+                    xa_air_h2l_bce_cmp_fact(
+                        Rel,
+                        Truth,
+                        al_nth(0, Args),
+                        al_nth(1, Args),
+                        Subst,
+                        Valtbl,
+                        Blocks,
+                        Lenof,
+                        Ml
+                    )
+            end
+    end.
+
+%% Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
+xa_air_h2l_bce_cmp_fact(Rel, Truth, A, B, Subst, Valtbl, Blocks, Lenof, Ml) ->
+    La = case (xa_air_v_op_tag(A) =:= var) of
+        true -> xa_sb_get_val(xa_air_v_op_arg1(A), Lenof);
+        false -> nil
+    end,
+    Lb = case (xa_air_v_op_tag(B) =:= var) of
+        true -> xa_sb_get_val(xa_air_v_op_arg1(B), Lenof);
+        false -> nil
+    end,
+    Ka = case (La =:= nil orelse La =:= []) of
+        true -> xa_air_h2l_bce_const(A, Valtbl, Blocks);
+        false -> nil
+    end,
+    Kb = case (Lb =:= nil orelse Lb =:= []) of
+        true -> xa_air_h2l_bce_const(B, Valtbl, Blocks);
+        false -> nil
+    end,
+    case ((not (La =:= nil orelse La =:= [])) andalso (not (Lb =:= nil orelse Lb =:= []))) of
+        true -> case (al_truthy(Truth) andalso (Rel =:= eq)) of
+            true -> xa_air_h2l_bce_eqlen(al_car(La), al_car(Lb), Ml);
+            false -> Ml
+        end;
+        false -> case (not (La =:= nil orelse La =:= [])) of
+            true -> case (Kb =:= nil orelse Kb =:= []) of
+                true -> xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(B, Subst), xa_air_h2l_vs_flip(Rel), Truth, al_car(La), Ml);
+                false -> Ml
+            end;
+            false -> case (not (Lb =:= nil orelse Lb =:= [])) of
+                true -> case (Ka =:= nil orelse Ka =:= []) of
+                    true -> xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(A, Subst), Rel, Truth, al_car(Lb), Ml);
+                    false -> Ml
+                end;
+                false -> case ((Ka =:= nil orelse Ka =:= []) andalso (not (Kb =:= nil orelse Kb =:= []))) of
+                    true -> xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(A, Subst), Rel, Truth, Kb, Ml);
+                    false -> case ((Kb =:= nil orelse Kb =:= []) andalso (not (Ka =:= nil orelse Ka =:= []))) of
+                        true -> xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(B, Subst), xa_air_h2l_vs_flip(Rel), Truth, Ka, Ml);
+                        false -> Ml
+                    end
+                end
+            end
+        end
+    end.
+
+%% `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
+%% above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
+xa_air_h2l_bce_add_fact(Op, Ins, Subst, Valtbl, Blocks, Ml) ->
+    Args = xa_air_inst_args(Ins),
+    Dsts = xa_air_inst_dsts(Ins),
+    case (not (((Op =:= "h.fx.add") orelse (Op =:= "h.add")) andalso
+        (xa_list_len(Args) =:= 2) andalso
+        (is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts)))) of
+        true -> Ml;
+        false ->
+            Kb = xa_air_h2l_bce_const(al_nth(1, Args), Valtbl, Blocks),
+            K = case (Kb =:= nil orelse Kb =:= []) of
+                true -> xa_air_h2l_bce_const(al_nth(0, Args), Valtbl, Blocks);
+                false -> Kb
+            end,
+            X = case (Kb =:= nil orelse Kb =:= []) of
+                true -> al_nth(1, Args);
+                false -> al_nth(0, Args)
+            end,
+            Xr = xa_air_h2l_vs_root(X, Subst),
+            case ((not (K =:= nil orelse K =:= [])) andalso
+                (K >= 0) andalso
+                (K =< 1024) andalso
+                (not (Xr =:= nil orelse Xr =:= [])) andalso
+                al_truthy(xa_air_h2l_bce_ge0_p(X, Subst, Valtbl, Blocks, Ml)) andalso
+                al_truthy(xa_air_h2l_bce_bounded_p(Xr, Ml))) of
+                true -> xa_air_h2l_bce_add_ge0(al_car(al_car(Dsts)), Ml);
+                false -> Ml
+            end
+    end.
+
+%% `(root . index-root)` of an element read with a variable `val` index: `h.vec.ref` or a typed `rt_b_*_vec_ref`
+%% reader. Constant indices take the `R`/`T` descriptor path instead, so they yield nil here.
+xa_air_h2l_bce_var_read(Op, Ins, Subst, Valtbl, Blocks) ->
+    Args = xa_air_inst_args(Ins),
+    Dsts = xa_air_inst_dsts(Ins),
+    case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
+        true -> nil;
+        false -> case ((Op =:= "h.vec.ref") andalso (xa_list_len(Args) =:= 2)) of
+            true -> xa_air_h2l_bce_var_read_ops(al_nth(0, Args), al_nth(1, Args), Subst, Valtbl, Blocks);
+            false -> case ((Op =:= "call.rt") andalso
+                (xa_list_len(Args) =:= 3) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+                al_truthy(xa_air_h2l_vs_tref_rt_p(al_str(xa_air_v_op_arg1(al_car(Args)))))) of
+                true -> xa_air_h2l_bce_var_read_ops(al_nth(1, Args), al_nth(2, Args), Subst, Valtbl, Blocks);
+                false -> nil
+            end
+        end
+    end.
+
+%% Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
+xa_air_h2l_bce_var_read_ops(VOp, IOp, Subst, Valtbl, Blocks) ->
+    R = xa_air_h2l_vs_root(VOp, Subst),
+    Ir = xa_air_h2l_vs_root(IOp, Subst),
+    case ((R =:= nil orelse R =:= []) orelse
+        (Ir =:= nil orelse Ir =:= []) orelse
+        (not (xa_air_v_op_type(IOp, Valtbl) =:= "val")) orelse
+        (not al_null(xa_air_h2l_bce_const(IOp, Valtbl, Blocks)))) of
+        true -> nil;
+        false -> al_cons(R, Ir)
+    end.
+
+%% True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
+%% class or below a constant that the class's proven minimum length reaches.
+xa_air_h2l_bce_inb_p(R, I, Ml) ->
+    case (not al_null(xa_sb_get_val(("Z|" ++ I), Ml))) of
+        true ->
+            case xa_air_h2l_bce_any_mem_p(xa_sb_get_val(("B|" ++ I), Ml), xa_air_h2l_bce_class(R, Ml)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    begin
+                        K = xa_sb_get_val(("K|" ++ I), Ml),
+                        M = xa_air_h2l_bce_minlen(R, Ml),
+                        (is_number(K) andalso is_number(M) andalso (K =< M))
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
+%% in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
+xa_air_h2l_bce_inst(Op, Ins, Subst, Valtbl, Blocks, Ml, Acc) ->
+    Ml1 = xa_air_h2l_bce_add_fact(Op, Ins, Subst, Valtbl, Blocks, Ml),
+    Vr = xa_air_h2l_bce_var_read(Op, Ins, Subst, Valtbl, Blocks),
+    case ((not (Vr =:= nil orelse Vr =:= [])) andalso
+        al_truthy(xa_air_h2l_bce_inb_p(al_car(Vr), al_cdr(Vr), Ml1))) of
+        true -> al_cons(Ml1, vec_set(Acc, 1, xa_sb_put(al_car(al_car(xa_air_inst_dsts(Ins))), true, al_at(Acc, 1))));
+        false -> al_cons(Ml1, Acc)
+    end.
+
+%% Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
+%% on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
+%% block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
+%% obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
+%% parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+xa_air_h2l_bce_induct(B, Blocks, PredsM, Subst, Valtbl, Ends, Deny, Ml, Obl) ->
+    Blk = al_at(Blocks, B),
+    Ps = xa_air_blk_params(Blk),
+    Preds = xa_sb_get_val(B, PredsM),
+    case ((Ps =:= nil orelse Ps =:= []) orelse
+        (Preds =:= nil orelse Preds =:= []) orelse
+        (Deny =:= true)) of
+        true -> al_cons(Ml, Obl);
+        false ->
+            xa_air_h2l_bce_induct_params(
+                Ps,
+                0,
+                xa_air_blk_name(Blk),
+                Preds,
+                Blocks,
+                Subst,
+                Valtbl,
+                Ends,
+                Deny,
+                Ml,
+                Obl
+            )
+    end.
+
+%% Induction over block parameters `ps` (parameter index `j` onward) of the block named `bname`.
+xa_air_h2l_bce_induct_params(Ps, J, Bname, Preds, Blocks, Subst, Valtbl, Ends, Deny, Ml, Obl) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(Ml, Obl);
+        false ->
+            P = al_car(Ps),
+            Pn = xa_air_v_param_name(P),
+            R = case ((Pn =:= nil orelse Pn =:= []) orelse
+                (not (al_str(xa_air_v_param_type(P)) =:= "val")) orelse
+                al_truthy(xa_sb_has_p(Pn, Deny))) of
+                true -> [nil];
+                false -> xa_air_h2l_bce_induct_edges(Preds, J, Pn, Bname, Blocks, Subst, Valtbl, Ends, nil)
+            end,
+            xa_air_h2l_bce_induct_params(
+                al_cdr(Ps),
+                al_wrap((J + 1)),
+                Bname,
+                Preds,
+                Blocks,
+                Subst,
+                Valtbl,
+                Ends,
+                Deny,
+                case al_truthy(al_car(R)) of
+                    true -> xa_air_h2l_bce_add_ge0(Pn, Ml);
+                    false -> Ml
+                end,
+                case al_truthy(al_car(R)) of
+                    true -> xa_append_fast(al_cdr(R), Obl);
+                    false -> Obl
+                end
+            )
+    end.
+
+%% Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
+xa_air_h2l_bce_induct_edges(Preds, J, Pn, Bname, Blocks, Subst, Valtbl, Ends, Acc) ->
+    case (Preds =:= nil orelse Preds =:= []) of
+        true -> al_cons(true, Acc);
+        false ->
+            Pd = al_car(Preds),
+            Term = xa_air_blk_term(al_at(Blocks, Pd)),
+            Eds = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(Bname, xa_air_h2l_rec_edge_args(xa_air_term_args(Term), Pd, #{}))
+            end,
+            R = case (Eds =:= nil orelse Eds =:= []) of
+                true -> [nil];
+                false -> xa_air_h2l_bce_induct_args(Eds, J, Pn, xa_sb_get_val(Pd, Ends), Subst, Valtbl, Blocks, Acc)
+            end,
+            case al_truthy(al_car(R)) of
+                true -> xa_air_h2l_bce_induct_edges(al_cdr(Preds), J, Pn, Bname, Blocks, Subst, Valtbl, Ends, al_cdr(R));
+                false -> [nil]
+            end
+    end.
+
+%% Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
+%% that block is not walked yet): `(ok . obligations)`.
+xa_air_h2l_bce_induct_args(Eds, J, Pn, Pend, Subst, Valtbl, Blocks, Acc) ->
+    case (Eds =:= nil orelse Eds =:= []) of
+        true -> al_cons(true, Acc);
+        false ->
+            Ed = al_car(Eds),
+            Args = al_cdr(Ed),
+            A = case (J < xa_list_len(Args)) of
+                true -> al_nth(J, Args);
+                false -> nil
+            end,
+            case (A =:= nil orelse A =:= []) of
+                true -> [nil];
+                false -> case (not (Pend =:= nil orelse Pend =:= [])) of
+                    true -> case al_truthy(xa_air_h2l_bce_ge0_p(A, Subst, Valtbl, Blocks, al_nth(1, Pend))) of
+                        true -> xa_air_h2l_bce_induct_args(al_cdr(Eds), J, Pn, Pend, Subst, Valtbl, Blocks, Acc);
+                        false -> [nil]
+                    end;
+                    false -> case al_truthy(xa_air_h2l_bce_back_arg_p(A, Pn, Subst, Valtbl, Blocks)) of
+                        true -> xa_air_h2l_bce_induct_args(
+                            al_cdr(Eds),
+                            J,
+                            Pn,
+                            Pend,
+                            Subst,
+                            Valtbl,
+                            Blocks,
+                            al_cons([al_car(Ed), Pn, A], Acc)
+                        );
+                        false -> [nil]
+                    end
+                end
+            end
+    end.
+
+%% Back-edge argument shape worth assuming for parameter `pn`: the parameter itself, a non-negative constant, or a
+%% value an `h.fx.add`/`h.add` defines (the obligation check still proves it).
+xa_air_h2l_bce_back_arg_p(A, Pn, Subst, Valtbl, Blocks) ->
+    K = xa_air_h2l_bce_const(A, Valtbl, Blocks),
+    R = xa_air_h2l_vs_root(A, Subst),
+    case (not (K =:= nil orelse K =:= [])) of
+        true -> (K >= 0);
+        false -> case (R =:= nil orelse R =:= []) of
+            true -> nil;
+            false -> case (R =:= Pn) of
+                true -> true;
+                false -> Ins = xa_air_h2l_vs_def_inst(R, Valtbl, Blocks),
+                case (not (Ins =:= nil orelse Ins =:= [])) of
+                    true ->
+                        begin
+                            Op = al_str(xa_air_inst_op(Ins)),
+                            ((Op =:= "h.fx.add") orelse (Op =:= "h.add"))
+                        end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
+%% argument must be proven non-negative by the end facts of its predecessor block.
+xa_air_h2l_bce_obl_fail(Obl, Subst, Valtbl, Blocks, Ends, Acc) ->
+    case (Obl =:= nil orelse Obl =:= []) of
         true -> Acc;
+        false ->
+            O = al_car(Obl),
+            Pend = xa_sb_get_val(al_nth(0, O), Ends),
+            Ok = case (not (Pend =:= nil orelse Pend =:= [])) of
+                true ->
+                    xa_air_h2l_bce_ge0_p(al_nth(2, O), Subst, Valtbl, Blocks, al_nth(1, Pend));
+                false -> nil
+            end,
+            xa_air_h2l_bce_obl_fail(
+                al_cdr(Obl),
+                Subst,
+                Valtbl,
+                Blocks,
+                Ends,
+                case al_truthy(Ok) of
+                    true -> Acc;
+                    false -> xa_sb_put(al_nth(1, O), true, Acc)
+                end
+            )
+    end.
+
+%% Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
+%% (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
+%% length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
+%% one equal-length class. `cls` accumulates `(ID . first-param)`.
+xa_air_h2l_bce_param_facts(Ps, Cls, Ml) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Ml;
+        false ->
+            P = al_car(Ps),
+            Pn = xa_air_v_param_name(P),
+            R = case is_list(Pn) of
+                true -> xa_air_h2l_bce_param_fact_list(xa_air_v_param_facts(P), Pn, Cls, Ml);
+                false -> al_cons(Cls, Ml)
+            end,
+            xa_air_h2l_bce_param_facts(al_cdr(Ps), al_car(R), al_cdr(R))
+    end.
+
+%% Facts of one parameter `pn` (see `xa-air-h2l-bce-param-facts`). Returns `(cls . ml)`.
+xa_air_h2l_bce_param_fact_list(Fs, Pn, Cls, Ml) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> al_cons(Cls, Ml);
+        false ->
+            F = al_car(Fs),
+            Hd = case (is_list(F) andalso F =/= []) of
+                true -> al_str(al_car(F));
+                false -> ""
+            end,
+            N = case (is_list(F) andalso F =/= []) of
+                true -> xa_list_len(F);
+                false -> 0
+            end,
+            case ((Hd =:= "range") andalso (N =:= 3) andalso is_number(al_nth(1, F)) andalso (al_nth(1, F) >= 0)) of
+                true -> xa_air_h2l_bce_param_fact_list(al_cdr(Fs), Pn, Cls, xa_air_h2l_bce_add_ge0(Pn, Ml));
+                false -> case ((Hd =:= "len-is") andalso
+                    (N =:= 2) andalso
+                    is_number(al_nth(1, F)) andalso
+                    (al_nth(1, F) >= 0)) of
+                    true -> xa_air_h2l_bce_param_fact_list(
+                        al_cdr(Fs),
+                        Pn,
+                        Cls,
+                        xa_air_h2l_vs_set_exact(Pn, "gen", al_nth(1, F), xa_air_h2l_vs_raise(Pn, al_nth(1, F), Ml))
+                    );
+                    false -> case ((Hd =:= "len-class") andalso (N =:= 2)) of
+                        true -> Id = al_str(al_nth(1, F)),
+                        Hit = xa_sb_get_val(Id, Cls),
+                        case (Hit =:= nil orelse Hit =:= []) of
+                            true -> xa_air_h2l_bce_param_fact_list(al_cdr(Fs), Pn, xa_sb_put(Id, Pn, Cls), Ml);
+                            false -> xa_air_h2l_bce_param_fact_list(al_cdr(Fs), Pn, Cls, xa_air_h2l_bce_eqlen(Hit, Pn, Ml))
+                        end;
+                        false -> xa_air_h2l_bce_param_fact_list(al_cdr(Fs), Pn, Cls, Ml)
+                    end
+                end
+            end
+    end.
+
+%% Exact length a length read verifying kind tag `kt` of `root` may fold to: any family's exact fact for a polymorphic
+%% `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
+%% to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
+%% fail. Nil when nothing applies.
+xa_air_h2l_bce_len_exact(Kt, Root, Ins, Valtbl, Blocks, Ml) ->
+    case (Kt =:= "gen") of
+        true -> xa_air_h2l_vs_exact_any_kind(Root, Ml);
+        false -> case (not al_null(xa_air_h2l_vs_exact_get(Root, Kt, Ml))) of
+            true -> xa_air_h2l_vs_exact_get(Root, Kt, Ml);
+            false -> case al_truthy(xa_air_h2l_bce_kind_proven_p(xa_air_h2l_bce_kt_kind(Kt), Ins, Valtbl, Blocks)) of
+                true -> xa_air_h2l_vs_exact_any_kind(Root, Ml);
+                false -> nil
+            end
+        end
+    end.
+
+%% Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags).
+xa_air_h2l_bce_kt_kind(Kt) ->
+    case (Kt =:= "f64v") of
+        true -> "f64-vec";
+        false -> case (Kt =:= "i64v") of
+            true -> "i64-vec";
+            false -> case (Kt =:= "f32v") of
+                true -> "f32-vec";
+                false -> case (Kt =:= "i32v") of
+                    true -> "i32-vec";
+                    false -> case (Kt =:= "u8v") of
+                        true -> "u8-vec";
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
+%% that kind defining it.
+xa_air_h2l_bce_kind_proven_p(K, Ins, Valtbl, Blocks) ->
+    Args = xa_air_inst_args(Ins),
+    Op = case (is_list(K) andalso (xa_list_len(Args) =:= 2)) of
+        true -> al_nth(1, Args);
+        false -> nil
+    end,
+    Vn = case ((not (Op =:= nil orelse Op =:= [])) andalso (xa_air_v_op_tag(Op) =:= var)) of
+        true -> xa_air_v_op_arg1(Op);
+        false -> nil
+    end,
+    Kf = ["kind", K],
+    case (Vn =:= nil orelse Vn =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_h2l_bce_mem_fact_p(Kf, xa_air_v_val_facts(Vn, Valtbl))) of
+            true -> true;
+            false -> D = xa_air_h2l_vs_def_inst(Vn, Valtbl, Blocks),
+            case (not (D =:= nil orelse D =:= [])) of
+                true ->
+                    case (al_str(xa_air_inst_op(D)) =:= "h.refine") of
+                        true ->
+                            begin
+                                Ra = xa_air_inst_args(D),
+                                ((xa_list_len(Ra) =:= 2) andalso
+                                    (xa_air_v_op_tag(al_nth(1, Ra)) =:= 'imm-fact') andalso
+                                    (xa_air_v_op_arg1(al_nth(1, Ra)) =:= Kf))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Member test of a fact in a fact list (`equal`).
+xa_air_h2l_bce_mem_fact_p(F, Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> nil;
+        false -> case (al_car(Fs) =:= F) of
+            true -> true;
+            false -> xa_air_h2l_bce_mem_fact_p(F, al_cdr(Fs))
+        end
+    end.
+
+%% Add every key of `bad` to the name set `deny`.
+xa_air_h2l_bce_deny_add(Ks, Deny) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Deny;
+        false -> xa_air_h2l_bce_deny_add(al_cdr(Ks), xa_sb_put(al_car(Ks), true, Deny))
+    end.
+
+%% Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
+%% plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
+%% `(acc obligations ends)`.
+xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, Ends, Acc, Deny, Obl) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> [Acc, Obl, Ends];
         false ->
             B = al_car(Rpo),
             D = case (B =:= 0) of
@@ -3030,8 +3714,13 @@ xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, End
             end,
             SingleP = ((is_list(Ps) andalso Ps =/= []) andalso al_null(al_cdr(Ps)) andalso (al_car(Ps) =:= D)),
             Ml1 = case al_truthy(SingleP) of
-                true -> xa_air_h2l_vs_edge_fact(D, B, Blocks, Valtbl, al_at(Acc, 2), Ml0);
+                true -> xa_air_h2l_vs_edge_fact(D, B, Blocks, Subst, Valtbl, al_at(Acc, 2), Ml0);
                 false -> Ml0
+            end,
+            Mlp = xa_air_h2l_bce_param_facts(xa_air_blk_params(al_at(Blocks, B)), nil, Ml1),
+            Ir = case (B =:= 0) of
+                true -> al_cons(Mlp, Obl);
+                false -> xa_air_h2l_bce_induct(B, Blocks, PredsM, Subst, Valtbl, Ends, Deny, Mlp, Obl)
             end,
             Plain1 = case al_truthy(SingleP) of
                 true -> xa_air_h2l_vs_edge_plain(D, B, Blocks, Subst, Valtbl, Plain0);
@@ -3048,7 +3737,7 @@ xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, End
                 DataMap,
                 CseOk,
                 Avail0,
-                Ml1,
+                al_car(Ir),
                 Plain1,
                 #{},
                 Acc
@@ -3063,8 +3752,50 @@ xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, End
                 DataMap,
                 CseOk,
                 xa_sb_put(B, al_car(R), Ends),
-                al_cdr(R)
+                al_cdr(R),
+                Deny,
+                al_cdr(Ir)
             )
+    end.
+
+%% Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
+%% failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
+xa_air_h2l_vs_fix_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, Deny, Round) ->
+    W = xa_air_h2l_vs_walk(
+        Rpo,
+        Blocks,
+        Idom,
+        PredsM,
+        Subst,
+        Valtbl,
+        DataMap,
+        CseOk,
+        #{},
+        al_vec([#{}, #{}, #{}, #{}, #{}, #{}, #{}]),
+        Deny,
+        nil
+    ),
+    Bad = case al_null(al_nth(1, W)) of
+        true -> #{};
+        false -> xa_air_h2l_bce_obl_fail(al_nth(1, W), Subst, Valtbl, Blocks, al_nth(2, W), #{})
+    end,
+    case (al_len(Bad) =:= 0) of
+        true -> al_car(W);
+        false -> case (Round >= 8) of
+            true -> xa_air_h2l_vs_fix_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, true, Round);
+            false -> xa_air_h2l_vs_fix_walk(
+                Rpo,
+                Blocks,
+                Idom,
+                PredsM,
+                Subst,
+                Valtbl,
+                DataMap,
+                CseOk,
+                xa_air_h2l_bce_deny_add(maps:keys(Bad), Deny),
+                al_wrap((Round + 1))
+            )
+        end
     end.
 
 %% Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
@@ -3078,7 +3809,7 @@ xa_air_h2l_vs_analyze(Fn, Subst, Valtbl, DataMap, Cls) ->
             Cr = xa_air_opt_blks_pri(Blocks, xa_air_fn_blkidx(Fn)),
             PredsM = al_nth(0, Cr),
             Idom = al_nth(2, Cr),
-            Acc = xa_air_h2l_vs_walk(
+            Acc = xa_air_h2l_vs_fix_walk(
                 al_nth(1, Cr),
                 Blocks,
                 Idom,
@@ -3088,7 +3819,7 @@ xa_air_h2l_vs_analyze(Fn, Subst, Valtbl, DataMap, Cls) ->
                 DataMap,
                 (Cls =:= ok),
                 #{},
-                al_vec([#{}, #{}, #{}, #{}, #{}, #{}, #{}])
+                0
             ),
             Cse = al_at(Acc, 0),
             al_cons(Cse, al_vec([

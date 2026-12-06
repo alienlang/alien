@@ -2651,6 +2651,86 @@
     sd
     (list (xa-air-l-sacc-sigs (nth 1 sd) (nth 0 sd) cmod) (nth 1 sd))))
 
+;; Attach the `-O2` inter-procedural length facts (`bcetbl`, see `xa-o2-bce-rel-merge`) to the parameters of each
+;; `def-` definition they hold for: `(range 0 MAX-FIXNUM)` on a parameter every call passes a non-negative fixnum,
+;; `(len-is K)` on one every call passes exactly `K` elements, and one `(len-class "cI")` per group of parameters
+;; every call passes equally long values. The facts reach the entry parameters and their `body_0` copies, and every
+;; self call (the back edge into either) is one of the calls the analysis checked, so they hold on every entry.
+(def xa-air-l-bce-apply (sd cmod)
+  (let ((bt (if (xa-cmod-o2-p cmod) (xa-lintbl-bce (xa-cmod-lintbl cmod)) nil)))
+    (if (null bt) sd (list (nth 0 sd) (xa-air-l-bce-defs (nth 1 sd) bt nil)))))
+
+;; Rebuild every definition record that has a `bcetbl` entry.
+(def xa-air-l-bce-defs (defs bt acc)
+  (if (null defs)
+    (reverse acc)
+    (let* ((d (car defs))
+           (ent (if (and (pairp d) (stringp (nth 0 d))) (xa-sb-get-val (nth 0 d) bt) nil)))
+      (xa-air-l-bce-defs (cdr defs) bt (cons (if (pairp ent) (xa-air-l-bce-def d ent) d) acc)))))
+
+;; One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+(def xa-air-l-bce-def (d ent)
+  (let ((groups (xa-air-l-bce-classes (nth 2 ent) nil)))
+    (cons (nth 0 d) (cons (xa-air-l-bce-params (nth 1 d) (nth 0 ent) (nth 3 ent) groups nil) (cdr (cdr d))))))
+
+;; Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+(def xa-air-l-bce-classes (prs groups)
+  (if (null prs)
+    groups
+    (xa-air-l-bce-classes (cdr prs) (xa-air-l-bce-link (car (car prs)) (cdr (car prs)) groups))))
+
+;; Merge the classes of names `a` and `b`.
+(def xa-air-l-bce-link (a b groups)
+  (let ((ga (xa-air-l-bce-group-of a groups))
+        (gb (xa-air-l-bce-group-of b groups)))
+    (if (and (not (null ga)) (equal ga gb))
+      groups
+      (cons (xa-air-h2l-bce-union (if (null ga) (list a) ga) (if (null gb) (list b) gb))
+        (xa-air-l-bce-drop-groups groups ga gb nil)))))
+
+;; The class containing `nm`, else nil.
+(def xa-air-l-bce-group-of (nm groups)
+  (cond
+    ((null groups) nil)
+    ((xa-air-h2l-bce-mem-p nm (car groups)) (car groups))
+    (t (xa-air-l-bce-group-of nm (cdr groups)))))
+
+;; `groups` without classes `ga` and `gb`.
+(def xa-air-l-bce-drop-groups (groups ga gb acc)
+  (cond
+    ((null groups) (reverse acc))
+    ((or (equal (car groups) ga) (equal (car groups) gb)) (xa-air-l-bce-drop-groups (cdr groups) ga gb acc))
+    (t (xa-air-l-bce-drop-groups (cdr groups) ga gb (cons (car groups) acc)))))
+
+;; Index of the class containing `nm` in `groups`, else nil.
+(def xa-air-l-bce-group-idx (nm groups i)
+  (cond
+    ((null groups) nil)
+    ((xa-air-h2l-bce-mem-p nm (car groups)) i)
+    (t (xa-air-l-bce-group-idx nm (cdr groups) (fx+ i 1)))))
+
+;; Value paired with name `nm` in an association list of `(name . value)` cells, else nil.
+(def xa-air-l-bce-assoc (nm al)
+  (cond
+    ((null al) nil)
+    ((equal (car (car al)) nm) (cdr (car al)))
+    (t (xa-air-l-bce-assoc nm (cdr al)))))
+
+;; Parameter specs `(name type facts)` with the facts of each name added.
+(def xa-air-l-bce-params (ps ge0s lenks groups acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (pn (if (pairp p) (xa-air-ident-str (nth 0 p)) nil))
+           (f0 (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (nth 2 p) nil))
+           (lk (if (stringp pn) (xa-air-l-bce-assoc pn lenks) nil))
+           (gi (if (stringp pn) (xa-air-l-bce-group-idx pn groups 0) nil))
+           (f1 (if (and (stringp pn) (xa-air-h2l-bce-mem-p pn ge0s)) (cons (list "range" 0 1152921504606846975) f0) f0))
+           (f2 (if (numberp lk) (cons (list "len-is" lk) f1) f1))
+           (f3 (if (numberp gi) (cons (list "len-class" (cat "c" (number-to-string gi))) f2) f2)))
+      (xa-air-l-bce-params (cdr ps) ge0s lenks groups
+        (cons (if (or (eq f3 f0) (not (pairp (cdr p)))) p (list (nth 0 p) (nth 1 p) f3)) acc)))))
+
 ;; Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 ;; and resolve return arities.
 (def xa-air-l-scan-cmod (cmod0 top-fn ext-sigs)
@@ -2680,7 +2760,7 @@
                    (xa-air-l-scan-top-loop tops fn-sigs0 defs-rev nil tfn))))
         (if (xa-air-err-p sr)
           sr
-          (xa-air-ok (xa-air-l-sacc-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod)))))))
+          (xa-air-ok (xa-air-l-sacc-apply (xa-air-l-bce-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod) cmod)))))))
 
 ;; Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
 ;; checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the

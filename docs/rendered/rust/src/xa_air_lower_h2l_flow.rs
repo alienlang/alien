@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -213,7 +213,9 @@ fn xa_air_h2l_scan_inst_meta(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val
                 ((op == "h.arena.exit") || ((op == "h.catch.enter") || (op == "h.catch.exit")))
             )
         };
-        let next_cls = (if (al_truthy(&(next_region)) || (!next_refs.is_none())) { sym("none") } else { (if al_eq(cls, sym("fbip")) { cls } else { (if al_truthy(&(xa_air_h2l_vs_fbip_p(op, args))) { sym("fbip") } else { (if (al_eq(cls, sym("none")) && (!(xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)).is_none())) { sym("ok") } else { cls }) }) }) });
+        let next_cls = (if (al_truthy(&(next_region)) || (!next_refs.is_none())) { sym("none") } else { (if al_eq(cls, sym("fbip")) { cls } else { (if al_truthy(&(xa_air_h2l_vs_fbip_p(op, args))) { sym("fbip") } else { (if (al_eq(cls, sym("none")) &&
+            ((!(xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)).is_none()) ||
+                (!(xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks)).is_none()))) { sym("ok") } else { cls }) }) }) });
         xa_air_h2l_scan_inst_meta(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, next_refs, next_region, next_cls)
     }
 }
@@ -1841,8 +1843,9 @@ pub fn xa_air_h2l_vs_cond_fact(c_op: Val, truth: Val, valtbl: Val, blocks: Val, 
     }
 }
 
-/// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
-pub fn xa_air_h2l_vs_edge_fact(p: Val, b: Val, blocks: Val, valtbl: Val, lenof: Val, ml: Val) -> Val {
+/// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
+/// `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
+pub fn xa_air_h2l_vs_edge_fact(p: Val, b: Val, blocks: Val, subst: Val, valtbl: Val, lenof: Val, ml: Val) -> Val {
     let term = xa_air_blk_term(al_vec_ref(blocks, p));
     let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
     if (term.is_none() ||
@@ -1855,12 +1858,12 @@ pub fn xa_air_h2l_vs_edge_fact(p: Val, b: Val, blocks: Val, valtbl: Val, lenof: 
         let bname = xa_air_blk_name(al_vec_ref(blocks, b));
         let tn = nth(1, nth(1, targs));
         let fname = nth(1, nth(2, targs));
-        if ((tn == bname) && (!(fname == bname))) {
-            xa_air_h2l_vs_cond_fact(nth(0, targs), true, valtbl, blocks, lenof, ml)
-        } else if ((fname == bname) && (!(tn == bname))) {
-            xa_air_h2l_vs_cond_fact(nth(0, targs), None, valtbl, blocks, lenof, ml)
-        } else {
+        let truth = (if ((tn == bname) && (!(fname == bname))) { true } else { (if ((fname == bname) && (!(tn == bname))) { sym("f") } else { None }) });
+        if truth.is_none() {
             ml
+        } else {
+            let tv = al_eq(truth, true);
+            xa_air_h2l_bce_cond_fact(nth(0, targs), tv, subst, valtbl, blocks, lenof, xa_air_h2l_vs_cond_fact(nth(0, targs), tv, valtbl, blocks, lenof, ml))
         }
     }
 }
@@ -2205,7 +2208,8 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
                         acc[6]
                     ]
                 };
-                xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, nplain, nvne, nacc)
+                let bi = xa_air_h2l_bce_inst(op, ins, subst, valtbl, blocks, ml, nacc);
+                xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, head(bi), nplain, nvne, tail(bi))
             }
         } else {
             let tag = nth(0, d);
@@ -2244,14 +2248,11 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
                     1,
                     xa_air_h2l_vs_set_exact(root, "vec", k, xa_air_h2l_vs_raise(root, k, ml))
                 ), xa_sb_put(root, true, plain), nvne, acc)
-            } else if (!prev.is_none()) {
+            } else if ((!prev.is_none()) &&
+                (kt.is_none() || (xa_air_h2l_bce_len_exact(kt, root, ins, valtbl, blocks, ml)).is_none())) {
                 xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, vec![xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi, acc[5], acc[6]])
             } else if (!kt.is_none()) {
-                let ex = if (kt == "gen") {
-                    xa_air_h2l_vs_exact_any_kind(root, ml)
-                } else {
-                    xa_air_h2l_vs_exact_get(root, kt, ml)
-                };
+                let ex = xa_air_h2l_bce_len_exact(kt, root, ins, valtbl, blocks, ml);
                 let lenk = (if ex.is_none() { acc[5] } else { xa_sb_put(dst, ex, acc[5]) });
                 xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (if al_truthy(&(cse_ok)) { xa_sb_put(key, dst, avail) } else { avail }), ml, plain, vne, vec![acc[0], acc[1], lenof, acc[3], pi, lenk, acc[6]])
             } else if (tag == "G") {
@@ -2263,7 +2264,7 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
                 xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, vec![acc[0], inb, lenof, acc[3], pi, acc[5], negk])
             } else {
                 let akey = concat("A|", root);
-                let h0 = xa_sb_get_val(root, ml);
+                let h0 = xa_air_h2l_bce_minlen(root, ml);
                 let h1 = xa_sb_get_val(akey, ml);
                 let have = (if h1.is_none() { h0 } else { (if h0.is_none() { h1 } else { (if (h1 > h0) { h1 } else { h0 }) }) });
                 let inb = (if ((!have.is_none()) && (have > k)) { xa_sb_put(dst, true, acc[1]) } else { acc[1] });
@@ -2277,11 +2278,623 @@ pub fn xa_air_h2l_vs_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val, 
     }
 }
 
-/// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
-/// plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
-pub fn xa_air_h2l_vs_walk(rpo: Val, blocks: Val, idom: Val, preds_m: Val, subst: Val, valtbl: Val, data_map: Val, cse_ok: Val, ends: Val, acc: Val) -> Val {
-    if rpo.is_none() {
+/// Member test on a list of SSA name strings.
+pub fn xa_air_h2l_bce_mem_p(s: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == s) {
+        true
+    } else {
+        xa_air_h2l_bce_mem_p(s, tail(xs))
+    }
+}
+
+/// True when some name of `xs` is a member of `ys`.
+pub fn xa_air_h2l_bce_any_mem_p(xs: Val, ys: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_truthy(&(xa_air_h2l_bce_mem_p(head(xs), ys))) {
+        true
+    } else {
+        xa_air_h2l_bce_any_mem_p(tail(xs), ys)
+    }
+}
+
+/// Union of two name lists: `xs` plus every name of `ys` it lacks.
+pub fn xa_air_h2l_bce_union(xs: Val, ys: Val) -> Val {
+    if ys.is_none() {
+        xs
+    } else if al_truthy(&(xa_air_h2l_bce_mem_p(head(ys), xs))) {
+        xa_air_h2l_bce_union(xs, tail(ys))
+    } else {
+        xa_air_h2l_bce_union(cons(head(ys), xs), tail(ys))
+    }
+}
+
+/// Equal-length class of `r`, which always contains `r` itself.
+pub fn xa_air_h2l_bce_class(r: Val, ml: Val) -> Val {
+    let q = xa_sb_get_val(concat("Q|", r), ml);
+    if q.is_none() {
+        vec![r]
+    } else {
+        q
+    }
+}
+
+/// Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
+pub fn xa_air_h2l_bce_put_class(ms: Val, cls: Val, ml: Val) -> Val {
+    if ms.is_none() {
+        ml
+    } else {
+        xa_air_h2l_bce_put_class(tail(ms), cls, xa_sb_put(concat("Q|", head(ms)), cls, ml))
+    }
+}
+
+/// Record `len ra == len rb` by merging both classes; a class past 16 members is not grown (the fact is dropped).
+pub fn xa_air_h2l_bce_eqlen(ra: Val, rb: Val, ml: Val) -> Val {
+    if (ra.is_none() || rb.is_none() || (ra == rb)) {
+        ml
+    } else {
+        let cls = xa_air_h2l_bce_union(xa_air_h2l_bce_class(ra, ml), xa_air_h2l_bce_class(rb, ml));
+        if (xa_list_len(cls) > 16) {
+            ml
+        } else {
+            xa_air_h2l_bce_put_class(cls, cls, ml)
+        }
+    }
+}
+
+/// Largest positive minimum length `ml` proves for a member of `ms`, else `best`.
+pub fn xa_air_h2l_bce_minlen_loop(ms: Val, ml: Val, best: Val) -> Val {
+    if ms.is_none() {
+        best
+    } else {
+        let v = xa_sb_get_val(head(ms), ml);
+        xa_air_h2l_bce_minlen_loop(tail(ms), ml, (if (numberp(v) && (v > best)) { v } else { best }))
+    }
+}
+
+/// Proven minimum length of `r` through its equal-length class, or nil when none is positive.
+pub fn xa_air_h2l_bce_minlen(r: Val, ml: Val) -> Val {
+    let m = xa_air_h2l_bce_minlen_loop(xa_air_h2l_bce_class(r, ml), ml, 0);
+    if (m > 0) {
+        m
+    } else {
+        None
+    }
+}
+
+/// Record `i < len r`.
+pub fn xa_air_h2l_bce_add_ub(i: Val, r: Val, ml: Val) -> Val {
+    let cur = xa_sb_get_val(concat("B|", i), ml);
+    if al_truthy(&(xa_air_h2l_bce_mem_p(r, cur))) {
+        ml
+    } else {
+        xa_sb_put(concat("B|", i), cons(r, cur), ml)
+    }
+}
+
+/// Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
+pub fn xa_air_h2l_bce_add_kb(i: Val, k: Val, ml: Val) -> Val {
+    let cur = xa_sb_get_val(concat("K|", i), ml);
+    if ((k < 1) || (k > 268435454) || (numberp(cur) && (cur <= k))) {
+        ml
+    } else {
+        xa_sb_put(concat("K|", i), k, ml)
+    }
+}
+
+/// Record `i >= 0`.
+pub fn xa_air_h2l_bce_add_ge0(i: Val, ml: Val) -> Val {
+    if i.is_none() {
+        ml
+    } else {
+        xa_sb_put(concat("Z|", i), true, ml)
+    }
+}
+
+/// Fixnum value of an operand defined by a fixnum `h.const`, else nil (AIR-H comparisons take `val` operands only).
+pub fn xa_air_h2l_bce_const(op: Val, valtbl: Val, blocks: Val) -> Val {
+    let c = xa_air_h2l_const_fixnum(op, valtbl, blocks);
+    if pairp(c) {
+        tail(c)
+    } else {
+        None
+    }
+}
+
+/// True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
+pub fn xa_air_h2l_bce_ge0_p(op: Val, subst: Val, valtbl: Val, blocks: Val, ml: Val) -> Val {
+    let k = xa_air_h2l_bce_const(op, valtbl, blocks);
+    if (!k.is_none()) {
+        (k >= 0)
+    } else {
+        let r = xa_air_h2l_vs_root(op, subst);
+        ((!r.is_none()) && (!(xa_sb_get_val(concat("Z|", r), ml)).is_none()))
+    }
+}
+
+/// True when value `r` is bounded above by a length or a constant.
+pub fn xa_air_h2l_bce_bounded_p(r: Val, ml: Val) -> Val {
+    (
+        (!(xa_sb_get_val(concat("B|", r), ml)).is_none()) ||
+        (!(xa_sb_get_val(concat("K|", r), ml)).is_none())
+    )
+}
+
+/// Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
+/// `truth` implies for `i`, or nil.
+pub fn xa_air_h2l_bce_cint(rel: Val, truth: Val, k: Val) -> Val {
+    if (al_truthy(&(truth)) && al_eq(rel, sym("lt"))) {
+        cons(None, k)
+    } else if (al_truthy(&(truth)) && al_eq(rel, sym("le"))) {
+        cons(None, al_wrap((k + 1)))
+    } else if (al_truthy(&(truth)) && al_eq(rel, sym("gt"))) {
+        cons(al_wrap((k + 1)), None)
+    } else if (al_truthy(&(truth)) && al_eq(rel, sym("ge"))) {
+        cons(k, None)
+    } else if (al_truthy(&(truth)) && al_eq(rel, sym("eq"))) {
+        cons(k, al_wrap((k + 1)))
+    } else if al_truthy(&(truth)) {
+        None
+    } else if al_eq(rel, sym("lt")) {
+        cons(k, None)
+    } else if al_eq(rel, sym("le")) {
+        cons(al_wrap((k + 1)), None)
+    } else if al_eq(rel, sym("gt")) {
+        cons(None, al_wrap((k + 1)))
+    } else if al_eq(rel, sym("ge")) {
+        cons(None, k)
+    } else {
+        None
+    }
+}
+
+/// Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
+/// bound gives `K|i`.
+pub fn xa_air_h2l_bce_idx_const(i: Val, rel: Val, truth: Val, k: Val, ml: Val) -> Val {
+    let iv = xa_air_h2l_bce_cint(rel, truth, k);
+    if (i.is_none() || iv.is_none()) {
+        ml
+    } else {
+        let ml1 = (if ((!head(iv).is_none()) && (head(iv) >= 0)) { xa_air_h2l_bce_add_ge0(i, ml) } else { ml });
+        if tail(iv).is_none() {
+            ml1
+        } else {
+            xa_air_h2l_bce_add_kb(i, tail(iv), ml1)
+        }
+    }
+}
+
+/// Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index.
+pub fn xa_air_h2l_bce_idx_len(i: Val, rel: Val, truth: Val, r: Val, ml: Val) -> Val {
+    if ((!i.is_none()) &&
+        (!r.is_none()) &&
+        ((al_truthy(&(truth)) && al_eq(rel, sym("lt"))) ||
+            ((!al_truthy(&(truth))) && al_eq(rel, sym("ge"))))) {
+        xa_air_h2l_bce_add_ub(i, r, ml)
+    } else {
+        ml
+    }
+}
+
+/// Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
+/// classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
+/// `lenof` maps each length-read result to `(root . kind)`.
+pub fn xa_air_h2l_bce_cond_fact(c_op: Val, truth: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val, ml: Val) -> Val {
+    let ins = if al_eq(xa_air_v_op_tag(c_op), sym("var")) {
+        xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), valtbl, blocks)
+    } else {
+        None
+    };
+    if ins.is_none() {
+        ml
+    } else {
+        let rel = xa_air_h2l_vs_rel(xa_air_inst_op(ins).to_string());
+        let args = xa_air_inst_args(ins);
+        if (rel.is_none() || (!(xa_list_len(args) == 2))) {
+            ml
+        } else {
+            xa_air_h2l_bce_cmp_fact(rel, truth, nth(0, args), nth(1, args), subst, valtbl, blocks, lenof, ml)
+        }
+    }
+}
+
+/// Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
+pub fn xa_air_h2l_bce_cmp_fact(rel: Val, truth: Val, a: Val, b: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val, ml: Val) -> Val {
+    let la = if al_eq(xa_air_v_op_tag(a), sym("var")) {
+        xa_sb_get_val(xa_air_v_op_arg1(a), lenof)
+    } else {
+        None
+    };
+    let lb = if al_eq(xa_air_v_op_tag(b), sym("var")) {
+        xa_sb_get_val(xa_air_v_op_arg1(b), lenof)
+    } else {
+        None
+    };
+    let ka = (if la.is_none() { xa_air_h2l_bce_const(a, valtbl, blocks) } else { None });
+    let kb = (if lb.is_none() { xa_air_h2l_bce_const(b, valtbl, blocks) } else { None });
+    if ((!la.is_none()) && (!lb.is_none())) {
+        if (al_truthy(&(truth)) && al_eq(rel, sym("eq"))) {
+            xa_air_h2l_bce_eqlen(head(la), head(lb), ml)
+        } else {
+            ml
+        }
+    } else if (!la.is_none()) {
+        if kb.is_none() {
+            xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, head(la), ml)
+        } else {
+            ml
+        }
+    } else if (!lb.is_none()) {
+        if ka.is_none() {
+            xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(a, subst), rel, truth, head(lb), ml)
+        } else {
+            ml
+        }
+    } else if (ka.is_none() && (!kb.is_none())) {
+        xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(a, subst), rel, truth, kb, ml)
+    } else if (kb.is_none() && (!ka.is_none())) {
+        xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, ka, ml)
+    } else {
+        ml
+    }
+}
+
+/// `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
+/// above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
+pub fn xa_air_h2l_bce_add_fact(op: Val, ins: Val, subst: Val, valtbl: Val, blocks: Val, ml: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let dsts = xa_air_inst_dsts(ins);
+    if (!(((op == "h.fx.add") || (op == "h.add")) &&
+        (xa_list_len(args) == 2) &&
+        pairp(dsts) &&
+        tail(dsts).is_none())) {
+        ml
+    } else {
+        let kb = xa_air_h2l_bce_const(nth(1, args), valtbl, blocks);
+        let k = (if kb.is_none() { xa_air_h2l_bce_const(nth(0, args), valtbl, blocks) } else { kb });
+        let x = (if kb.is_none() { nth(1, args) } else { nth(0, args) });
+        let xr = xa_air_h2l_vs_root(x, subst);
+        if ((!k.is_none()) &&
+            (k >= 0) &&
+            (k <= 1024) &&
+            (!xr.is_none()) &&
+            al_truthy(&(xa_air_h2l_bce_ge0_p(x, subst, valtbl, blocks, ml))) &&
+            al_truthy(&(xa_air_h2l_bce_bounded_p(xr, ml)))) {
+            xa_air_h2l_bce_add_ge0(head(head(dsts)), ml)
+        } else {
+            ml
+        }
+    }
+}
+
+/// `(root . index-root)` of an element read with a variable `val` index: `h.vec.ref` or a typed `rt_b_*_vec_ref`
+/// reader. Constant indices take the `R`/`T` descriptor path instead, so they yield nil here.
+pub fn xa_air_h2l_bce_var_read(op: Val, ins: Val, subst: Val, valtbl: Val, blocks: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let dsts = xa_air_inst_dsts(ins);
+    if (!(pairp(dsts) && tail(dsts).is_none())) {
+        None
+    } else if ((op == "h.vec.ref") && (xa_list_len(args) == 2)) {
+        xa_air_h2l_bce_var_read_ops(nth(0, args), nth(1, args), subst, valtbl, blocks)
+    } else if ((op == "call.rt") &&
+        (xa_list_len(args) == 3) &&
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+        al_truthy(&(xa_air_h2l_vs_tref_rt_p(xa_air_v_op_arg1(head(args)).to_string())))) {
+        xa_air_h2l_bce_var_read_ops(nth(1, args), nth(2, args), subst, valtbl, blocks)
+    } else {
+        None
+    }
+}
+
+/// Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
+pub fn xa_air_h2l_bce_var_read_ops(v_op: Val, i_op: Val, subst: Val, valtbl: Val, blocks: Val) -> Val {
+    let r = xa_air_h2l_vs_root(v_op, subst);
+    let ir = xa_air_h2l_vs_root(i_op, subst);
+    if (r.is_none() ||
+        ir.is_none() ||
+        (!(xa_air_v_op_type(i_op, valtbl) == "val")) ||
+        (!(xa_air_h2l_bce_const(i_op, valtbl, blocks)).is_none())) {
+        None
+    } else {
+        cons(r, ir)
+    }
+}
+
+/// True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
+/// class or below a constant that the class's proven minimum length reaches.
+pub fn xa_air_h2l_bce_inb_p(r: Val, i: Val, ml: Val) -> Val {
+    if (!(xa_sb_get_val(concat("Z|", i), ml)).is_none()) {
+        al_or(
+            xa_air_h2l_bce_any_mem_p(xa_sb_get_val(concat("B|", i), ml), xa_air_h2l_bce_class(r, ml)),
+            || {
+                let k = xa_sb_get_val(concat("K|", i), ml);
+                let m = xa_air_h2l_bce_minlen(r, ml);
+                (numberp(k) && (numberp(m) && (k <= m)))
+            }
+        )
+    } else {
+        None
+    }
+}
+
+/// Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
+/// in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
+pub fn xa_air_h2l_bce_inst(op: Val, ins: Val, subst: Val, valtbl: Val, blocks: Val, ml: Val, acc: Val) -> Val {
+    let ml1 = xa_air_h2l_bce_add_fact(op, ins, subst, valtbl, blocks, ml);
+    let vr = xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks);
+    if ((!vr.is_none()) && al_truthy(&(xa_air_h2l_bce_inb_p(head(vr), tail(vr), ml1)))) {
+        cons(ml1, vec_set(acc, 1, xa_sb_put(head(head(xa_air_inst_dsts(ins))), true, acc[1])))
+    } else {
+        cons(ml1, acc)
+    }
+}
+
+/// Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
+/// on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
+/// block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
+/// obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
+/// parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+pub fn xa_air_h2l_bce_induct(b: Val, blocks: Val, preds_m: Val, subst: Val, valtbl: Val, ends: Val, deny: Val, ml: Val, obl: Val) -> Val {
+    let blk = al_vec_ref(blocks, b);
+    let ps = xa_air_blk_params(blk);
+    let preds = xa_sb_get_val(b, preds_m);
+    if (ps.is_none() || preds.is_none() || al_eq(deny, true)) {
+        cons(ml, obl)
+    } else {
+        xa_air_h2l_bce_induct_params(ps, 0, xa_air_blk_name(blk), preds, blocks, subst, valtbl, ends, deny, ml, obl)
+    }
+}
+
+/// Induction over block parameters `ps` (parameter index `j` onward) of the block named `bname`.
+pub fn xa_air_h2l_bce_induct_params(ps: Val, j: Val, bname: Val, preds: Val, blocks: Val, subst: Val, valtbl: Val, ends: Val, deny: Val, ml: Val, obl: Val) -> Val {
+    if ps.is_none() {
+        cons(ml, obl)
+    } else {
+        let p = head(ps);
+        let pn = xa_air_v_param_name(p);
+        let r = if (pn.is_none() ||
+                (!(xa_air_v_param_type(p).to_string() == "val")) ||
+                al_truthy(&(xa_sb_has_p(pn, deny)))) {
+            cons(None, None)
+        } else {
+            xa_air_h2l_bce_induct_edges(preds, j, pn, bname, blocks, subst, valtbl, ends, None)
+        };
+        xa_air_h2l_bce_induct_params(tail(ps), al_wrap((j + 1)), bname, preds, blocks, subst, valtbl, ends, deny, (if al_truthy(&(head(r))) { xa_air_h2l_bce_add_ge0(pn, ml) } else { ml }), (if al_truthy(&(head(r))) { xa_append_fast(tail(r), obl) } else { obl }))
+    }
+}
+
+/// Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
+pub fn xa_air_h2l_bce_induct_edges(preds: Val, j: Val, pn: Val, bname: Val, blocks: Val, subst: Val, valtbl: Val, ends: Val, acc: Val) -> Val {
+    if preds.is_none() {
+        cons(true, acc)
+    } else {
+        let pd = head(preds);
+        let term = xa_air_blk_term(al_vec_ref(blocks, pd));
+        let eds = if term.is_none() {
+            None
+        } else {
+            xa_sb_get_val(bname, xa_air_h2l_rec_edge_args(xa_air_term_args(term), pd, HashMap::new()))
+        };
+        let r = if eds.is_none() {
+            cons(None, None)
+        } else {
+            xa_air_h2l_bce_induct_args(eds, j, pn, xa_sb_get_val(pd, ends), subst, valtbl, blocks, acc)
+        };
+        if al_truthy(&(head(r))) {
+            xa_air_h2l_bce_induct_edges(tail(preds), j, pn, bname, blocks, subst, valtbl, ends, tail(r))
+        } else {
+            cons(None, None)
+        }
+    }
+}
+
+/// Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
+/// that block is not walked yet): `(ok . obligations)`.
+pub fn xa_air_h2l_bce_induct_args(eds: Val, j: Val, pn: Val, pend: Val, subst: Val, valtbl: Val, blocks: Val, acc: Val) -> Val {
+    if eds.is_none() {
+        cons(true, acc)
+    } else {
+        let ed = head(eds);
+        let args = tail(ed);
+        let a = (if (j < xa_list_len(args)) { nth(j, args) } else { None });
+        if a.is_none() {
+            cons(None, None)
+        } else if (!pend.is_none()) {
+            if al_truthy(&(xa_air_h2l_bce_ge0_p(a, subst, valtbl, blocks, nth(1, pend)))) {
+                xa_air_h2l_bce_induct_args(tail(eds), j, pn, pend, subst, valtbl, blocks, acc)
+            } else {
+                cons(None, None)
+            }
+        } else if al_truthy(&(xa_air_h2l_bce_back_arg_p(a, pn, subst, valtbl, blocks))) {
+            xa_air_h2l_bce_induct_args(tail(eds), j, pn, pend, subst, valtbl, blocks, cons(vec![head(ed), pn, a], acc))
+        } else {
+            cons(None, None)
+        }
+    }
+}
+
+/// Back-edge argument shape worth assuming for parameter `pn`: the parameter itself, a non-negative constant, or a
+/// value an `h.fx.add`/`h.add` defines (the obligation check still proves it).
+pub fn xa_air_h2l_bce_back_arg_p(a: Val, pn: Val, subst: Val, valtbl: Val, blocks: Val) -> Val {
+    let k = xa_air_h2l_bce_const(a, valtbl, blocks);
+    let r = xa_air_h2l_vs_root(a, subst);
+    if (!k.is_none()) {
+        (k >= 0)
+    } else if r.is_none() {
+        None
+    } else if (r == pn) {
+        true
+    } else {
+        let ins = xa_air_h2l_vs_def_inst(r, valtbl, blocks);
+        if (!ins.is_none()) {
+            {
+                let op = xa_air_inst_op(ins).to_string();
+                ((op == "h.fx.add") || (op == "h.add"))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
+/// argument must be proven non-negative by the end facts of its predecessor block.
+pub fn xa_air_h2l_bce_obl_fail(obl: Val, subst: Val, valtbl: Val, blocks: Val, ends: Val, acc: Val) -> Val {
+    if obl.is_none() {
         acc
+    } else {
+        let o = head(obl);
+        let pend = xa_sb_get_val(nth(0, o), ends);
+        let ok = if (!pend.is_none()) {
+            xa_air_h2l_bce_ge0_p(nth(2, o), subst, valtbl, blocks, nth(1, pend))
+        } else {
+            None
+        };
+        xa_air_h2l_bce_obl_fail(tail(obl), subst, valtbl, blocks, ends, (if al_truthy(&(ok)) { acc } else { xa_sb_put(nth(1, o), true, acc) }))
+    }
+}
+
+/// Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
+/// (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
+/// length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
+/// one equal-length class. `cls` accumulates `(ID . first-param)`.
+pub fn xa_air_h2l_bce_param_facts(ps: Val, cls: Val, ml: Val) -> Val {
+    if ps.is_none() {
+        ml
+    } else {
+        let p = head(ps);
+        let pn = xa_air_v_param_name(p);
+        let r = if stringp(pn) {
+            xa_air_h2l_bce_param_fact_list(xa_air_v_param_facts(p), pn, cls, ml)
+        } else {
+            cons(cls, ml)
+        };
+        xa_air_h2l_bce_param_facts(tail(ps), head(r), tail(r))
+    }
+}
+
+/// Facts of one parameter `pn` (see `xa-air-h2l-bce-param-facts`). Returns `(cls . ml)`.
+pub fn xa_air_h2l_bce_param_fact_list(fs: Val, pn: Val, cls: Val, ml: Val) -> Val {
+    if fs.is_none() {
+        cons(cls, ml)
+    } else {
+        let f = head(fs);
+        let hd = (if pairp(f) { head(f).to_string() } else { "" });
+        let n = (if pairp(f) { xa_list_len(f) } else { 0 });
+        if ((hd == "range") && (n == 3) && numberp(nth(1, f)) && (nth(1, f) >= 0)) {
+            xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_bce_add_ge0(pn, ml))
+        } else if ((hd == "len-is") && (n == 2) && numberp(nth(1, f)) && (nth(1, f) >= 0)) {
+            xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_vs_set_exact(pn, "gen", nth(1, f), xa_air_h2l_vs_raise(pn, nth(1, f), ml)))
+        } else if ((hd == "len-class") && (n == 2)) {
+            let id = (nth(1, f)).to_string();
+            let hit = xa_sb_get_val(id, cls);
+            if hit.is_none() {
+                xa_air_h2l_bce_param_fact_list(tail(fs), pn, xa_sb_put(id, pn, cls), ml)
+            } else {
+                xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, xa_air_h2l_bce_eqlen(hit, pn, ml))
+            }
+        } else {
+            xa_air_h2l_bce_param_fact_list(tail(fs), pn, cls, ml)
+        }
+    }
+}
+
+/// Exact length a length read verifying kind tag `kt` of `root` may fold to: any family's exact fact for a polymorphic
+/// `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
+/// to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
+/// fail. Nil when nothing applies.
+pub fn xa_air_h2l_bce_len_exact(kt: Val, root: Val, ins: Val, valtbl: Val, blocks: Val, ml: Val) -> Val {
+    if (kt == "gen") {
+        xa_air_h2l_vs_exact_any_kind(root, ml)
+    } else if (!(xa_air_h2l_vs_exact_get(root, kt, ml)).is_none()) {
+        xa_air_h2l_vs_exact_get(root, kt, ml)
+    } else if al_truthy(&(xa_air_h2l_bce_kind_proven_p(xa_air_h2l_bce_kt_kind(kt), ins, valtbl, blocks))) {
+        xa_air_h2l_vs_exact_any_kind(root, ml)
+    } else {
+        None
+    }
+}
+
+/// Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags).
+pub fn xa_air_h2l_bce_kt_kind(kt: Val) -> Val {
+    if (kt == "f64v") {
+        "f64-vec"
+    } else if (kt == "i64v") {
+        "i64-vec"
+    } else if (kt == "f32v") {
+        "f32-vec"
+    } else if (kt == "i32v") {
+        "i32-vec"
+    } else if (kt == "u8v") {
+        "u8-vec"
+    } else {
+        None
+    }
+}
+
+/// True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
+/// that kind defining it.
+pub fn xa_air_h2l_bce_kind_proven_p(k: Val, ins: Val, valtbl: Val, blocks: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let op = (if (stringp(k) && (xa_list_len(args) == 2)) { nth(1, args) } else { None });
+    let vn = if ((!op.is_none()) && al_eq(xa_air_v_op_tag(op), sym("var"))) {
+        xa_air_v_op_arg1(op)
+    } else {
+        None
+    };
+    let kf = vec!["kind", k];
+    if vn.is_none() {
+        None
+    } else if al_truthy(&(xa_air_h2l_bce_mem_fact_p(kf, xa_air_v_val_facts(vn, valtbl)))) {
+        true
+    } else {
+        let d = xa_air_h2l_vs_def_inst(vn, valtbl, blocks);
+        if (!d.is_none()) {
+            if (xa_air_inst_op(d).to_string() == "h.refine") {
+                {
+                    let ra = xa_air_inst_args(d);
+                    (
+                        (xa_list_len(ra) == 2) &&
+                        (al_eq(xa_air_v_op_tag(nth(1, ra)), sym("imm-fact")) && (xa_air_v_op_arg1(nth(1, ra)) == kf))
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Member test of a fact in a fact list (`equal`).
+pub fn xa_air_h2l_bce_mem_fact_p(f: Val, fs: Val) -> Val {
+    if fs.is_none() {
+        None
+    } else if (head(fs) == f) {
+        true
+    } else {
+        xa_air_h2l_bce_mem_fact_p(f, tail(fs))
+    }
+}
+
+/// Add every key of `bad` to the name set `deny`.
+pub fn xa_air_h2l_bce_deny_add(ks: Val, deny: Val) -> Val {
+    if ks.is_none() {
+        deny
+    } else {
+        xa_air_h2l_bce_deny_add(tail(ks), xa_sb_put(head(ks), true, deny))
+    }
+}
+
+/// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
+/// plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
+/// `(acc obligations ends)`.
+pub fn xa_air_h2l_vs_walk(rpo: Val, blocks: Val, idom: Val, preds_m: Val, subst: Val, valtbl: Val, data_map: Val, cse_ok: Val, ends: Val, acc: Val, deny: Val, obl: Val) -> Val {
+    if rpo.is_none() {
+        vec![acc, obl, ends]
     } else {
         let b = head(rpo);
         let d = (if (b == 0) { None } else { xa_sb_get_val(b, idom) });
@@ -2292,9 +2905,15 @@ pub fn xa_air_h2l_vs_walk(rpo: Val, blocks: Val, idom: Val, preds_m: Val, subst:
         let ps = (if base.is_none() { None } else { xa_sb_get_val(b, preds_m) });
         let single_p = (pairp(ps) && (tail(ps).is_none() && (head(ps) == d)));
         let ml1 = if al_truthy(&(single_p)) {
-            xa_air_h2l_vs_edge_fact(d, b, blocks, valtbl, acc[2], ml0)
+            xa_air_h2l_vs_edge_fact(d, b, blocks, subst, valtbl, acc[2], ml0)
         } else {
             ml0
+        };
+        let mlp = xa_air_h2l_bce_param_facts(xa_air_blk_params(al_vec_ref(blocks, b)), None, ml1);
+        let ir = if (b == 0) {
+            cons(mlp, obl)
+        } else {
+            xa_air_h2l_bce_induct(b, blocks, preds_m, subst, valtbl, ends, deny, mlp, obl)
         };
         let plain1 = if al_truthy(&(single_p)) {
             xa_air_h2l_vs_edge_plain(d, b, blocks, subst, valtbl, plain0)
@@ -2302,8 +2921,34 @@ pub fn xa_air_h2l_vs_walk(rpo: Val, blocks: Val, idom: Val, preds_m: Val, subst:
             plain0
         };
         let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
-        let r = xa_air_h2l_vs_insts(insts, 0, insts.len(), subst, valtbl, blocks, data_map, cse_ok, avail0, ml1, plain1, HashMap::new(), acc);
-        xa_air_h2l_vs_walk(tail(rpo), blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, xa_sb_put(b, head(r), ends), tail(r))
+        let r = xa_air_h2l_vs_insts(insts, 0, insts.len(), subst, valtbl, blocks, data_map, cse_ok, avail0, head(ir), plain1, HashMap::new(), acc);
+        xa_air_h2l_vs_walk(tail(rpo), blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, xa_sb_put(b, head(r), ends), tail(r), deny, tail(ir))
+    }
+}
+
+/// Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
+/// failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
+pub fn xa_air_h2l_vs_fix_walk(rpo: Val, blocks: Val, idom: Val, preds_m: Val, subst: Val, valtbl: Val, data_map: Val, cse_ok: Val, deny: Val, round: Val) -> Val {
+    let w = xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, HashMap::new(), vec![
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new()
+    ], deny, None);
+    let bad = if (nth(1, w)).is_none() {
+        HashMap::new()
+    } else {
+        xa_air_h2l_bce_obl_fail(nth(1, w), subst, valtbl, blocks, nth(2, w), HashMap::new())
+    };
+    if (bad.len() == 0) {
+        head(w)
+    } else if (round >= 8) {
+        xa_air_h2l_vs_fix_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, true, round)
+    } else {
+        xa_air_h2l_vs_fix_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, xa_air_h2l_bce_deny_add(map_keys(bad), deny), al_wrap((round + 1)))
     }
 }
 
@@ -2318,15 +2963,7 @@ pub fn xa_air_h2l_vs_analyze(fn_: Val, subst: Val, valtbl: Val, data_map: Val, c
         let cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn_));
         let preds_m = nth(0, cr);
         let idom = nth(2, cr);
-        let acc = xa_air_h2l_vs_walk(nth(1, cr), blocks, idom, preds_m, subst, valtbl, data_map, al_eq(cls, sym("ok")), HashMap::new(), vec![
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new()
-        ]);
+        let acc = xa_air_h2l_vs_fix_walk(nth(1, cr), blocks, idom, preds_m, subst, valtbl, data_map, al_eq(cls, sym("ok")), HashMap::new(), 0);
         let cse = acc[0];
         cons(
             cse,

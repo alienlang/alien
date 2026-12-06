@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 174 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -247,7 +247,9 @@ function xaAirH2lScanInstMeta(insts, i, n, subst, valtbl, blocks, irefs, region,
           )
         )
     );
-    const nextCls = ((al_truthy(nextRegion) || (!(nextRefs === null))) ? sym("none") : (al_eq(cls, sym("fbip")) ? cls : (al_truthy(xaAirH2lVsFbipP(op, args)) ? sym("fbip") : ((al_eq(cls, sym("none")) && (!(xaAirH2lVsDesc(op, ins, subst, valtbl, blocks) === null))) ? sym("ok") : cls))));
+    const nextCls = ((al_truthy(nextRegion) || (!(nextRefs === null))) ? sym("none") : (al_eq(cls, sym("fbip")) ? cls : (al_truthy(xaAirH2lVsFbipP(op, args)) ? sym("fbip") : ((al_eq(cls, sym("none")) &&
+      ((!(xaAirH2lVsDesc(op, ins, subst, valtbl, blocks) === null)) ||
+        (!(xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks) === null)))) ? sym("ok") : cls))));
     return xaAirH2lScanInstMeta(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, nextRefs, nextRegion, nextCls);
   }
 }
@@ -1891,8 +1893,11 @@ function xaAirH2lVsCondFact(cOp, truth, valtbl, blocks, lenof, ml) {
   }
 }
 
-/** Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator. */
-function xaAirH2lVsEdgeFact(p, b, blocks, valtbl, lenof, ml) {
+/**
+ * Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
+ * `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
+ */
+function xaAirH2lVsEdgeFact(p, b, blocks, subst, valtbl, lenof, ml) {
   const term = xaAirBlkTerm(al_vec_ref(blocks, p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
   if (((term === null) ||
@@ -1905,12 +1910,12 @@ function xaAirH2lVsEdgeFact(p, b, blocks, valtbl, lenof, ml) {
     const bname = xaAirBlkName(al_vec_ref(blocks, b));
     const tn = nth(1n, nth(1n, targs));
     const fname = nth(1n, nth(2n, targs));
-    if ((al_equal(tn, bname) && (!(al_equal(fname, bname))))) {
-      return xaAirH2lVsCondFact(nth(0n, targs), true, valtbl, blocks, lenof, ml);
-    } else if ((al_equal(fname, bname) && (!(al_equal(tn, bname))))) {
-      return xaAirH2lVsCondFact(nth(0n, targs), null, valtbl, blocks, lenof, ml);
-    } else {
+    const truth = ((al_equal(tn, bname) && (!(al_equal(fname, bname)))) ? true : ((al_equal(fname, bname) && (!(al_equal(tn, bname)))) ? sym("f") : null));
+    if ((truth === null)) {
       return ml;
+    } else {
+      const tv = al_eq(truth, true);
+      return xaAirH2lBceCondFact(nth(0n, targs), tv, subst, valtbl, blocks, lenof, xaAirH2lVsCondFact(nth(0n, targs), tv, valtbl, blocks, lenof, ml));
     }
   }
 }
@@ -2251,7 +2256,8 @@ function xaAirH2lVsInsts(insts, i, n, subst, valtbl, blocks, dataMap, cseOk, ava
               al_vec_ref(acc, 6n)
             ]
         );
-        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, nplain, nvne, nacc);
+        const bi = xaAirH2lBceInst(op, ins, subst, valtbl, blocks, ml, nacc);
+        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, head(bi), nplain, nvne, tail(bi));
       }
     } else {
       const tag = nth(0n, d);
@@ -2286,7 +2292,8 @@ function xaAirH2lVsInsts(insts, i, n, subst, valtbl, blocks, dataMap, cseOk, ava
         );
         const nvne = ((ev === null) ? vne : xaSbPut(root, ev, vne));
         return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, xaSbPut(("P|" + root), 1n, xaAirH2lVsSetExact(root, "vec", k, xaAirH2lVsRaise(root, k, ml))), xaSbPut(root, true, plain), nvne, acc);
-      } else if ((!(prev === null))) {
+      } else if (((!(prev === null)) &&
+        ((kt === null) || (xaAirH2lBceLenExact(kt, root, ins, valtbl, blocks, ml) === null)))) {
         return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, plain, vne, [
           xaSbPut(dst, prev, al_vec_ref(acc, 0n)),
           al_vec_ref(acc, 1n),
@@ -2297,7 +2304,7 @@ function xaAirH2lVsInsts(insts, i, n, subst, valtbl, blocks, dataMap, cseOk, ava
           al_vec_ref(acc, 6n)
         ]);
       } else if ((!(kt === null))) {
-        const ex = (al_equal(kt, "gen") ? xaAirH2lVsExactAnyKind(root, ml) : xaAirH2lVsExactGet(root, kt, ml));
+        const ex = xaAirH2lBceLenExact(kt, root, ins, valtbl, blocks, ml);
         const lenk = ((ex === null) ? al_vec_ref(acc, 5n) : xaSbPut(dst, ex, al_vec_ref(acc, 5n)));
         return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, (al_truthy(cseOk) ? xaSbPut(key, dst, avail) : avail), ml, plain, vne, [
           al_vec_ref(acc, 0n),
@@ -2317,7 +2324,7 @@ function xaAirH2lVsInsts(insts, i, n, subst, valtbl, blocks, dataMap, cseOk, ava
         return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, plain, vne, [al_vec_ref(acc, 0n), inb, lenof, al_vec_ref(acc, 3n), pi, al_vec_ref(acc, 5n), negk]);
       } else {
         const akey = ("A|" + root);
-        const h0 = xaSbGetVal(root, ml);
+        const h0 = xaAirH2lBceMinlen(root, ml);
         const h1 = xaSbGetVal(akey, ml);
         const have = ((h1 === null) ? h0 : ((h0 === null) ? h1 : ((h1 > h0) ? h1 : h0)));
         const inb = (
@@ -2335,13 +2342,632 @@ function xaAirH2lVsInsts(insts, i, n, subst, valtbl, blocks, dataMap, cseOk, ava
   }
 }
 
+/** Member test on a list of SSA name strings. */
+function xaAirH2lBceMemP(s, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(head(xs), s)) {
+    return true;
+  } else {
+    return xaAirH2lBceMemP(s, tail(xs));
+  }
+}
+
+/** True when some name of `xs` is a member of `ys`. */
+function xaAirH2lBceAnyMemP(xs, ys) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaAirH2lBceMemP(head(xs), ys))) {
+    return true;
+  } else {
+    return xaAirH2lBceAnyMemP(tail(xs), ys);
+  }
+}
+
+/** Union of two name lists: `xs` plus every name of `ys` it lacks. */
+function xaAirH2lBceUnion(xs, ys) {
+  if ((ys === null)) {
+    return xs;
+  } else if (al_truthy(xaAirH2lBceMemP(head(ys), xs))) {
+    return xaAirH2lBceUnion(xs, tail(ys));
+  } else {
+    return xaAirH2lBceUnion(cons(head(ys), xs), tail(ys));
+  }
+}
+
+/** Equal-length class of `r`, which always contains `r` itself. */
+function xaAirH2lBceClass(r, ml) {
+  const q = xaSbGetVal(("Q|" + r), ml);
+  if ((q === null)) {
+    return [r];
+  } else {
+    return q;
+  }
+}
+
+/** Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric. */
+function xaAirH2lBcePutClass(ms, cls, ml) {
+  if ((ms === null)) {
+    return ml;
+  } else {
+    return xaAirH2lBcePutClass(tail(ms), cls, xaSbPut(("Q|" + head(ms)), cls, ml));
+  }
+}
+
+/** Record `len ra == len rb` by merging both classes; a class past 16 members is not grown (the fact is dropped). */
+function xaAirH2lBceEqlen(ra, rb, ml) {
+  if (((ra === null) || (rb === null) || al_equal(ra, rb))) {
+    return ml;
+  } else {
+    const cls = xaAirH2lBceUnion(xaAirH2lBceClass(ra, ml), xaAirH2lBceClass(rb, ml));
+    if ((xaListLen(cls) > 16n)) {
+      return ml;
+    } else {
+      return xaAirH2lBcePutClass(cls, cls, ml);
+    }
+  }
+}
+
+/** Largest positive minimum length `ml` proves for a member of `ms`, else `best`. */
+function xaAirH2lBceMinlenLoop(ms, ml, best) {
+  if ((ms === null)) {
+    return best;
+  } else {
+    const v = xaSbGetVal(head(ms), ml);
+    return xaAirH2lBceMinlenLoop(tail(ms), ml, ((numberp(v) && (v > best)) ? v : best));
+  }
+}
+
+/** Proven minimum length of `r` through its equal-length class, or nil when none is positive. */
+function xaAirH2lBceMinlen(r, ml) {
+  const m = xaAirH2lBceMinlenLoop(xaAirH2lBceClass(r, ml), ml, 0n);
+  if ((m > 0n)) {
+    return m;
+  } else {
+    return null;
+  }
+}
+
+/** Record `i < len r`. */
+function xaAirH2lBceAddUb(i, r, ml) {
+  const cur = xaSbGetVal(("B|" + i), ml);
+  if (al_truthy(xaAirH2lBceMemP(r, cur))) {
+    return ml;
+  } else {
+    return xaSbPut(("B|" + i), cons(r, cur), ml);
+  }
+}
+
+/** Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded. */
+function xaAirH2lBceAddKb(i, k, ml) {
+  const cur = xaSbGetVal(("K|" + i), ml);
+  if (((k < 1n) || (k > 268435454n) || (numberp(cur) && (cur <= k)))) {
+    return ml;
+  } else {
+    return xaSbPut(("K|" + i), k, ml);
+  }
+}
+
+/** Record `i >= 0`. */
+function xaAirH2lBceAddGe0(i, ml) {
+  if ((i === null)) {
+    return ml;
+  } else {
+    return xaSbPut(("Z|" + i), true, ml);
+  }
+}
+
+/** Fixnum value of an operand defined by a fixnum `h.const`, else nil (AIR-H comparisons take `val` operands only). */
+function xaAirH2lBceConst(op, valtbl, blocks) {
+  const c = xaAirH2lConstFixnum(op, valtbl, blocks);
+  if (pairp(c)) {
+    return tail(c);
+  } else {
+    return null;
+  }
+}
+
+/** True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact. */
+function xaAirH2lBceGe0P(op, subst, valtbl, blocks, ml) {
+  const k = xaAirH2lBceConst(op, valtbl, blocks);
+  if ((!(k === null))) {
+    return al_bool((k >= 0n));
+  } else {
+    const r = xaAirH2lVsRoot(op, subst);
+    return (al_bool((!(r === null))) && al_bool((!(xaSbGetVal(("Z|" + r), ml) === null))));
+  }
+}
+
+/** True when value `r` is bounded above by a length or a constant. */
+function xaAirH2lBceBoundedP(r, ml) {
+  return (
+    al_bool((!(xaSbGetVal(("B|" + r), ml) === null))) ||
+    al_bool((!(xaSbGetVal(("K|" + r), ml) === null)))
+  );
+}
+
+/**
+ * Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
+ * `truth` implies for `i`, or nil.
+ */
+function xaAirH2lBceCint(rel, truth, k) {
+  if ((al_truthy(truth) && al_eq(rel, sym("lt")))) {
+    return cons(null, k);
+  } else if ((al_truthy(truth) && al_eq(rel, sym("le")))) {
+    return cons(null, al_wrap((k + 1n)));
+  } else if ((al_truthy(truth) && al_eq(rel, sym("gt")))) {
+    return cons(al_wrap((k + 1n)), null);
+  } else if ((al_truthy(truth) && al_eq(rel, sym("ge")))) {
+    return cons(k, null);
+  } else if ((al_truthy(truth) && al_eq(rel, sym("eq")))) {
+    return cons(k, al_wrap((k + 1n)));
+  } else if (al_truthy(truth)) {
+    return null;
+  } else if (al_eq(rel, sym("lt"))) {
+    return cons(k, null);
+  } else if (al_eq(rel, sym("le"))) {
+    return cons(al_wrap((k + 1n)), null);
+  } else if (al_eq(rel, sym("gt"))) {
+    return cons(null, al_wrap((k + 1n)));
+  } else if (al_eq(rel, sym("ge"))) {
+    return cons(null, k);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
+ * bound gives `K|i`.
+ */
+function xaAirH2lBceIdxConst(i, rel, truth, k, ml) {
+  const iv = xaAirH2lBceCint(rel, truth, k);
+  if (((i === null) || (iv === null))) {
+    return ml;
+  } else {
+    const ml1 = (((!(head(iv) === null)) && (head(iv) >= 0n)) ? xaAirH2lBceAddGe0(i, ml) : ml);
+    if ((tail(iv) === null)) {
+      return ml1;
+    } else {
+      return xaAirH2lBceAddKb(i, tail(iv), ml1);
+    }
+  }
+}
+
+/** Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index. */
+function xaAirH2lBceIdxLen(i, rel, truth, r, ml) {
+  if (((!(i === null)) &&
+    (!(r === null)) &&
+    ((al_truthy(truth) && al_eq(rel, sym("lt"))) || ((!al_truthy(truth)) && al_eq(rel, sym("ge")))))) {
+    return xaAirH2lBceAddUb(i, r, ml);
+  } else {
+    return ml;
+  }
+}
+
+/**
+ * Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
+ * classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
+ * `lenof` maps each length-read result to `(root . kind)`.
+ */
+function xaAirH2lBceCondFact(cOp, truth, subst, valtbl, blocks, lenof, ml) {
+  const ins = (
+    al_eq(xaAirVOpTag(cOp), sym("var"))
+      ? xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks)
+      : null
+  );
+  if ((ins === null)) {
+    return ml;
+  } else {
+    const rel = xaAirH2lVsRel(al_str(xaAirInstOp(ins)));
+    const args = xaAirInstArgs(ins);
+    if (((rel === null) || (!(xaListLen(args) === 2n)))) {
+      return ml;
+    } else {
+      return xaAirH2lBceCmpFact(rel, truth, nth(0n, args), nth(1n, args), subst, valtbl, blocks, lenof, ml);
+    }
+  }
+}
+
+/** Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`. */
+function xaAirH2lBceCmpFact(rel, truth, a, b, subst, valtbl, blocks, lenof, ml) {
+  const la = (al_eq(xaAirVOpTag(a), sym("var")) ? xaSbGetVal(xaAirVOpArg1(a), lenof) : null);
+  const lb = (al_eq(xaAirVOpTag(b), sym("var")) ? xaSbGetVal(xaAirVOpArg1(b), lenof) : null);
+  const ka = ((la === null) ? xaAirH2lBceConst(a, valtbl, blocks) : null);
+  const kb = ((lb === null) ? xaAirH2lBceConst(b, valtbl, blocks) : null);
+  if (((!(la === null)) && (!(lb === null)))) {
+    if ((al_truthy(truth) && al_eq(rel, sym("eq")))) {
+      return xaAirH2lBceEqlen(head(la), head(lb), ml);
+    } else {
+      return ml;
+    }
+  } else if ((!(la === null))) {
+    if ((kb === null)) {
+      return xaAirH2lBceIdxLen(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, head(la), ml);
+    } else {
+      return ml;
+    }
+  } else if ((!(lb === null))) {
+    if ((ka === null)) {
+      return xaAirH2lBceIdxLen(xaAirH2lVsRoot(a, subst), rel, truth, head(lb), ml);
+    } else {
+      return ml;
+    }
+  } else if (((ka === null) && (!(kb === null)))) {
+    return xaAirH2lBceIdxConst(xaAirH2lVsRoot(a, subst), rel, truth, kb, ml);
+  } else if (((kb === null) && (!(ka === null)))) {
+    return xaAirH2lBceIdxConst(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, ka, ml);
+  } else {
+    return ml;
+  }
+}
+
+/**
+ * `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
+ * above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
+ */
+function xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml) {
+  const args = xaAirInstArgs(ins);
+  const dsts = xaAirInstDsts(ins);
+  if ((!((al_equal(op, "h.fx.add") || al_equal(op, "h.add")) &&
+    (xaListLen(args) === 2n) &&
+    pairp(dsts) &&
+    (tail(dsts) === null)))) {
+    return ml;
+  } else {
+    const kb = xaAirH2lBceConst(nth(1n, args), valtbl, blocks);
+    const k = ((kb === null) ? xaAirH2lBceConst(nth(0n, args), valtbl, blocks) : kb);
+    const x = ((kb === null) ? nth(1n, args) : nth(0n, args));
+    const xr = xaAirH2lVsRoot(x, subst);
+    if (((!(k === null)) &&
+      (k >= 0n) &&
+      (k <= 1024n) &&
+      (!(xr === null)) &&
+      al_truthy(xaAirH2lBceGe0P(x, subst, valtbl, blocks, ml)) &&
+      al_truthy(xaAirH2lBceBoundedP(xr, ml)))) {
+      return xaAirH2lBceAddGe0(head(head(dsts)), ml);
+    } else {
+      return ml;
+    }
+  }
+}
+
+/**
+ * `(root . index-root)` of an element read with a variable `val` index: `h.vec.ref` or a typed `rt_b_*_vec_ref`
+ * reader. Constant indices take the `R`/`T` descriptor path instead, so they yield nil here.
+ */
+function xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks) {
+  const args = xaAirInstArgs(ins);
+  const dsts = xaAirInstDsts(ins);
+  if ((!(pairp(dsts) && (tail(dsts) === null)))) {
+    return null;
+  } else if ((al_equal(op, "h.vec.ref") && (xaListLen(args) === 2n))) {
+    return xaAirH2lBceVarReadOps(nth(0n, args), nth(1n, args), subst, valtbl, blocks);
+  } else if ((al_equal(op, "call.rt") &&
+    (xaListLen(args) === 3n) &&
+    al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+    al_truthy(xaAirH2lVsTrefRtP(al_str(xaAirVOpArg1(head(args))))))) {
+    return xaAirH2lBceVarReadOps(nth(1n, args), nth(2n, args), subst, valtbl, blocks);
+  } else {
+    return null;
+  }
+}
+
+/** Roots of a read's vector and `val` index operands, nil for an immediate or constant index. */
+function xaAirH2lBceVarReadOps(vOp, iOp, subst, valtbl, blocks) {
+  const r = xaAirH2lVsRoot(vOp, subst);
+  const ir = xaAirH2lVsRoot(iOp, subst);
+  if (((r === null) ||
+    (ir === null) ||
+    (!(al_equal(xaAirVOpType(iOp, valtbl), "val"))) ||
+    (!(xaAirH2lBceConst(iOp, valtbl, blocks) === null)))) {
+    return null;
+  } else {
+    return cons(r, ir);
+  }
+}
+
+/**
+ * True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
+ * class or below a constant that the class's proven minimum length reaches.
+ */
+function xaAirH2lBceInbP(r, i, ml) {
+  return (
+    (!(xaSbGetVal(("Z|" + i), ml) === null))
+      ? al_or(
+        xaAirH2lBceAnyMemP(xaSbGetVal(("B|" + i), ml), xaAirH2lBceClass(r, ml)),
+        () => (() => {
+          const k = xaSbGetVal(("K|" + i), ml);
+          const m = xaAirH2lBceMinlen(r, ml);
+          return (numberp(k) && (numberp(m) && al_bool((k <= m))));
+        })()
+      )
+      : null
+  );
+}
+
+/**
+ * Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
+ * in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
+ */
+function xaAirH2lBceInst(op, ins, subst, valtbl, blocks, ml, acc) {
+  const ml1 = xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml);
+  const vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks);
+  if (((!(vr === null)) && al_truthy(xaAirH2lBceInbP(head(vr), tail(vr), ml1)))) {
+    return cons(ml1, vecSet(acc, 1n, xaSbPut(head(head(xaAirInstDsts(ins))), true, al_vec_ref(acc, 1n))));
+  } else {
+    return cons(ml1, acc);
+  }
+}
+
+/**
+ * Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
+ * on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
+ * block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
+ * obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
+ * parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+ */
+function xaAirH2lBceInduct(b, blocks, predsM, subst, valtbl, ends, deny, ml, obl) {
+  const blk = al_vec_ref(blocks, b);
+  const ps = xaAirBlkParams(blk);
+  const preds = xaSbGetVal(b, predsM);
+  if (((ps === null) || (preds === null) || al_eq(deny, true))) {
+    return cons(ml, obl);
+  } else {
+    return xaAirH2lBceInductParams(ps, 0n, xaAirBlkName(blk), preds, blocks, subst, valtbl, ends, deny, ml, obl);
+  }
+}
+
+/** Induction over block parameters `ps` (parameter index `j` onward) of the block named `bname`. */
+function xaAirH2lBceInductParams(ps, j, bname, preds, blocks, subst, valtbl, ends, deny, ml, obl) {
+  if ((ps === null)) {
+    return cons(ml, obl);
+  } else {
+    const p = head(ps);
+    const pn = xaAirVParamName(p);
+    const r = (
+      ((pn === null) ||
+        (!(al_equal(al_str(xaAirVParamType(p)), "val"))) ||
+        al_truthy(xaSbHasP(pn, deny)))
+        ? cons(null, null)
+        : xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, null)
+    );
+    return xaAirH2lBceInductParams(tail(ps), al_wrap((j + 1n)), bname, preds, blocks, subst, valtbl, ends, deny, (al_truthy(head(r)) ? xaAirH2lBceAddGe0(pn, ml) : ml), (al_truthy(head(r)) ? xaAppendFast(tail(r), obl) : obl));
+  }
+}
+
+/** Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`. */
+function xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, acc) {
+  if ((preds === null)) {
+    return cons(true, acc);
+  } else {
+    const pd = head(preds);
+    const term = xaAirBlkTerm(al_vec_ref(blocks, pd));
+    const eds = (
+      (term === null)
+        ? null
+        : xaSbGetVal(bname, xaAirH2lRecEdgeArgs(xaAirTermArgs(term), pd, new Map()))
+    );
+    const r = (
+      (eds === null)
+        ? cons(null, null)
+        : xaAirH2lBceInductArgs(eds, j, pn, xaSbGetVal(pd, ends), subst, valtbl, blocks, acc)
+    );
+    if (al_truthy(head(r))) {
+      return xaAirH2lBceInductEdges(tail(preds), j, pn, bname, blocks, subst, valtbl, ends, tail(r));
+    } else {
+      return cons(null, null);
+    }
+  }
+}
+
+/**
+ * Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
+ * that block is not walked yet): `(ok . obligations)`.
+ */
+function xaAirH2lBceInductArgs(eds, j, pn, pend, subst, valtbl, blocks, acc) {
+  if ((eds === null)) {
+    return cons(true, acc);
+  } else {
+    const ed = head(eds);
+    const args = tail(ed);
+    const a = ((j < xaListLen(args)) ? nth(j, args) : null);
+    if ((a === null)) {
+      return cons(null, null);
+    } else if ((!(pend === null))) {
+      if (al_truthy(xaAirH2lBceGe0P(a, subst, valtbl, blocks, nth(1n, pend)))) {
+        return xaAirH2lBceInductArgs(tail(eds), j, pn, pend, subst, valtbl, blocks, acc);
+      } else {
+        return cons(null, null);
+      }
+    } else if (al_truthy(xaAirH2lBceBackArgP(a, pn, subst, valtbl, blocks))) {
+      return xaAirH2lBceInductArgs(tail(eds), j, pn, pend, subst, valtbl, blocks, cons([head(ed), pn, a], acc));
+    } else {
+      return cons(null, null);
+    }
+  }
+}
+
+/**
+ * Back-edge argument shape worth assuming for parameter `pn`: the parameter itself, a non-negative constant, or a
+ * value an `h.fx.add`/`h.add` defines (the obligation check still proves it).
+ */
+function xaAirH2lBceBackArgP(a, pn, subst, valtbl, blocks) {
+  const k = xaAirH2lBceConst(a, valtbl, blocks);
+  const r = xaAirH2lVsRoot(a, subst);
+  if ((!(k === null))) {
+    return al_bool((k >= 0n));
+  } else if ((r === null)) {
+    return null;
+  } else if (al_equal(r, pn)) {
+    return true;
+  } else {
+    const ins = xaAirH2lVsDefInst(r, valtbl, blocks);
+    return (
+      (!(ins === null))
+        ? (() => {
+          const op = al_str(xaAirInstOp(ins));
+          return (al_equal(op, "h.fx.add") || al_equal(op, "h.add"));
+        })()
+        : null
+    );
+  }
+}
+
+/**
+ * Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
+ * argument must be proven non-negative by the end facts of its predecessor block.
+ */
+function xaAirH2lBceOblFail(obl, subst, valtbl, blocks, ends, acc) {
+  if ((obl === null)) {
+    return acc;
+  } else {
+    const o = head(obl);
+    const pend = xaSbGetVal(nth(0n, o), ends);
+    const ok = ((!(pend === null)) ? xaAirH2lBceGe0P(nth(2n, o), subst, valtbl, blocks, nth(1n, pend)) : null);
+    return xaAirH2lBceOblFail(tail(obl), subst, valtbl, blocks, ends, (al_truthy(ok) ? acc : xaSbPut(nth(1n, o), true, acc)));
+  }
+}
+
+/**
+ * Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
+ * (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
+ * length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
+ * one equal-length class. `cls` accumulates `(ID . first-param)`.
+ */
+function xaAirH2lBceParamFacts(ps, cls, ml) {
+  if ((ps === null)) {
+    return ml;
+  } else {
+    const p = head(ps);
+    const pn = xaAirVParamName(p);
+    const r = (stringp(pn) ? xaAirH2lBceParamFactList(xaAirVParamFacts(p), pn, cls, ml) : cons(cls, ml));
+    return xaAirH2lBceParamFacts(tail(ps), head(r), tail(r));
+  }
+}
+
+/** Facts of one parameter `pn` (see `xa-air-h2l-bce-param-facts`). Returns `(cls . ml)`. */
+function xaAirH2lBceParamFactList(fs, pn, cls, ml) {
+  if ((fs === null)) {
+    return cons(cls, ml);
+  } else {
+    const f = head(fs);
+    const hd = (pairp(f) ? al_str(head(f)) : "");
+    const n = (pairp(f) ? xaListLen(f) : 0n);
+    if ((al_equal(hd, "range") && (n === 3n) && numberp(nth(1n, f)) && (nth(1n, f) >= 0n))) {
+      return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirH2lBceAddGe0(pn, ml));
+    } else if ((al_equal(hd, "len-is") && (n === 2n) && numberp(nth(1n, f)) && (nth(1n, f) >= 0n))) {
+      return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirH2lVsSetExact(pn, "gen", nth(1n, f), xaAirH2lVsRaise(pn, nth(1n, f), ml)));
+    } else if ((al_equal(hd, "len-class") && (n === 2n))) {
+      const id = al_str(nth(1n, f));
+      const hit = xaSbGetVal(id, cls);
+      if ((hit === null)) {
+        return xaAirH2lBceParamFactList(tail(fs), pn, xaSbPut(id, pn, cls), ml);
+      } else {
+        return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirH2lBceEqlen(hit, pn, ml));
+      }
+    } else {
+      return xaAirH2lBceParamFactList(tail(fs), pn, cls, ml);
+    }
+  }
+}
+
+/**
+ * Exact length a length read verifying kind tag `kt` of `root` may fold to: any family's exact fact for a polymorphic
+ * `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
+ * to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
+ * fail. Nil when nothing applies.
+ */
+function xaAirH2lBceLenExact(kt, root, ins, valtbl, blocks, ml) {
+  if (al_equal(kt, "gen")) {
+    return xaAirH2lVsExactAnyKind(root, ml);
+  } else if ((!(xaAirH2lVsExactGet(root, kt, ml) === null))) {
+    return xaAirH2lVsExactGet(root, kt, ml);
+  } else if (al_truthy(xaAirH2lBceKindProvenP(xaAirH2lBceKtKind(kt), ins, valtbl, blocks))) {
+    return xaAirH2lVsExactAnyKind(root, ml);
+  } else {
+    return null;
+  }
+}
+
+/** Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags). */
+function xaAirH2lBceKtKind(kt) {
+  if (al_equal(kt, "f64v")) {
+    return "f64-vec";
+  } else if (al_equal(kt, "i64v")) {
+    return "i64-vec";
+  } else if (al_equal(kt, "f32v")) {
+    return "f32-vec";
+  } else if (al_equal(kt, "i32v")) {
+    return "i32-vec";
+  } else if (al_equal(kt, "u8v")) {
+    return "u8-vec";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
+ * that kind defining it.
+ */
+function xaAirH2lBceKindProvenP(k, ins, valtbl, blocks) {
+  const args = xaAirInstArgs(ins);
+  const op = ((stringp(k) && (xaListLen(args) === 2n)) ? nth(1n, args) : null);
+  const vn = (((!(op === null)) && al_eq(xaAirVOpTag(op), sym("var"))) ? xaAirVOpArg1(op) : null);
+  const kf = ["kind", k];
+  if ((vn === null)) {
+    return null;
+  } else if (al_truthy(xaAirH2lBceMemFactP(kf, xaAirVValFacts(vn, valtbl)))) {
+    return true;
+  } else {
+    const d = xaAirH2lVsDefInst(vn, valtbl, blocks);
+    return (
+      (!(d === null))
+        ? (
+          al_equal(al_str(xaAirInstOp(d)), "h.refine")
+            ? (() => {
+              const ra = xaAirInstArgs(d);
+              return (
+                al_bool((xaListLen(ra) === 2n)) &&
+                (al_eq(xaAirVOpTag(nth(1n, ra)), sym("imm-fact")) && al_equal(xaAirVOpArg1(nth(1n, ra)), kf))
+              );
+            })()
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Member test of a fact in a fact list (`equal`). */
+function xaAirH2lBceMemFactP(f, fs) {
+  if ((fs === null)) {
+    return null;
+  } else if (al_equal(head(fs), f)) {
+    return true;
+  } else {
+    return xaAirH2lBceMemFactP(f, tail(fs));
+  }
+}
+
+/** Add every key of `bad` to the name set `deny`. */
+function xaAirH2lBceDenyAdd(ks, deny) {
+  if ((ks === null)) {
+    return deny;
+  } else {
+    return xaAirH2lBceDenyAdd(tail(ks), xaSbPut(head(ks), true, deny));
+  }
+}
+
 /**
  * Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
- * plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
+ * plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
+ * `(acc obligations ends)`.
  */
-function xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, ends, acc) {
+function xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, ends, acc, deny, obl) {
   if ((rpo === null)) {
-    return acc;
+    return [acc, obl, ends];
   } else {
     const b = head(rpo);
     const d = ((b === 0n) ? null : xaSbGetVal(b, idom));
@@ -2351,11 +2977,41 @@ function xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk
     const plain0 = ((base === null) ? new Map() : nth(2n, base));
     const ps = ((base === null) ? null : xaSbGetVal(b, predsM));
     const singleP = (pairp(ps) && (al_bool((tail(ps) === null)) && al_bool((head(ps) === d))));
-    const ml1 = (al_truthy(singleP) ? xaAirH2lVsEdgeFact(d, b, blocks, valtbl, al_vec_ref(acc, 2n), ml0) : ml0);
+    const ml1 = (
+      al_truthy(singleP)
+        ? xaAirH2lVsEdgeFact(d, b, blocks, subst, valtbl, al_vec_ref(acc, 2n), ml0)
+        : ml0
+    );
+    const mlp = xaAirH2lBceParamFacts(xaAirBlkParams(al_vec_ref(blocks, b)), null, ml1);
+    const ir = (
+      (b === 0n)
+        ? cons(mlp, obl)
+        : xaAirH2lBceInduct(b, blocks, predsM, subst, valtbl, ends, deny, mlp, obl)
+    );
     const plain1 = (al_truthy(singleP) ? xaAirH2lVsEdgePlain(d, b, blocks, subst, valtbl, plain0) : plain0);
     const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
-    const r = xaAirH2lVsInsts(insts, 0n, al_len(insts), subst, valtbl, blocks, dataMap, cseOk, avail0, ml1, plain1, new Map(), acc);
-    return xaAirH2lVsWalk(tail(rpo), blocks, idom, predsM, subst, valtbl, dataMap, cseOk, xaSbPut(b, head(r), ends), tail(r));
+    const r = xaAirH2lVsInsts(insts, 0n, al_len(insts), subst, valtbl, blocks, dataMap, cseOk, avail0, head(ir), plain1, new Map(), acc);
+    return xaAirH2lVsWalk(tail(rpo), blocks, idom, predsM, subst, valtbl, dataMap, cseOk, xaSbPut(b, head(r), ends), tail(r), deny, tail(ir));
+  }
+}
+
+/**
+ * Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
+ * failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
+ */
+function xaAirH2lVsFixWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, deny, round) {
+  const w = xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, new Map(), [new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map()], deny, null);
+  const bad = (
+    (nth(1n, w) === null)
+      ? new Map()
+      : xaAirH2lBceOblFail(nth(1n, w), subst, valtbl, blocks, nth(2n, w), new Map())
+  );
+  if ((al_len(bad) === 0n)) {
+    return head(w);
+  } else if ((round >= 8n)) {
+    return xaAirH2lVsFixWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, true, round);
+  } else {
+    return xaAirH2lVsFixWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, xaAirH2lBceDenyAdd(mapKeys(bad), deny), al_wrap((round + 1n)));
   }
 }
 
@@ -2372,7 +3028,7 @@ function xaAirH2lVsAnalyze(fn, subst, valtbl, dataMap, cls) {
     const cr = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn));
     const predsM = nth(0n, cr);
     const idom = nth(2n, cr);
-    const acc = xaAirH2lVsWalk(nth(1n, cr), blocks, idom, predsM, subst, valtbl, dataMap, al_eq(cls, sym("ok")), new Map(), [new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map()]);
+    const acc = xaAirH2lVsFixWalk(nth(1n, cr), blocks, idom, predsM, subst, valtbl, dataMap, al_eq(cls, sym("ok")), new Map(), 0n);
     const cse = al_vec_ref(acc, 0n);
     return cons(
       cse,
