@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 71 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_sw_render_stmts/6, xar_sw_bind_params/4, xar_render_swift_program_full/4]).
 
@@ -37,11 +37,15 @@ xar_sw_emit_pass(Mode, Lvl) ->
         end
     end.
 
-%% Format a single Swift local `let` binding line, using `_ =` for wildcards and optional `: Type`.
+%% Format a single Swift local `let` or mutable `var` binding line, using `_ =` for wildcards and optional `: Type`.
 % local
-% -spec xar_sw_emit_let_line(string(), string(), any(), boolean(), string()) -> string().
-xar_sw_emit_let_line(Nm, Rstr, TyS, IsU, Pad) ->
+% -spec xar_sw_emit_let_line(string(), string(), any(), boolean(), boolean(), string()) -> string().
+xar_sw_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, Pad) ->
     R2 = xar_indent_cont(Rstr, Pad),
+    Kw = case al_truthy(IsMut) of
+        true -> "var ";
+        false -> "let "
+    end,
     Ucmt = case al_truthy(IsU) of
         true -> " // !unique";
         false -> ""
@@ -49,14 +53,14 @@ xar_sw_emit_let_line(Nm, Rstr, TyS, IsU, Pad) ->
     case (Nm =:= "_") of
         true -> (Pad ++ "_ = " ++ R2 ++ Ucmt ++ "\n");
         false -> case (not (TyS =:= nil orelse TyS =:= [])) of
-            true -> (Pad ++ "let " ++ Nm ++ ": " ++ TyS ++ " = " ++ R2 ++ Ucmt ++ "\n");
-            false -> (Pad ++ "let " ++ Nm ++ " = " ++ R2 ++ Ucmt ++ "\n")
+            true -> (Pad ++ Kw ++ Nm ++ ": " ++ TyS ++ " = " ++ R2 ++ Ucmt ++ "\n");
+            false -> (Pad ++ Kw ++ Nm ++ " = " ++ R2 ++ Ucmt ++ "\n")
         end
     end.
 
 %% Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Swift names.
 % local
-xar_sw_let_prep_loop(Bnds, OuterEnv, Env, Stbl, Acc) ->
+xar_sw_let_prep_loop(Bnds, Body, OuterEnv, Env, Stbl, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> {values, lists:reverse(Acc), Env};
         false ->
@@ -76,11 +80,19 @@ xar_sw_let_prep_loop(Bnds, OuterEnv, Env, Stbl, Acc) ->
                 true -> xar_sw_render_type(Ty, xar_env_kw(Env), OuterEnv, Stbl);
                 false -> nil
             end,
+            IsMut = xar_sk_sym_mut_p(Sym, Body, "__sw_muts", Stbl),
             IsU = case al_truthy(HasTy) of true -> xar_ty_is_unique_p(Ty); false -> nil end,
-            xar_sw_let_prep_loop(al_cdr(Bnds), OuterEnv, Env2, Stbl, al_cons(al_vec([Nm, Rstr, TyS, IsU]), Acc))
+            xar_sw_let_prep_loop(
+                al_cdr(Bnds),
+                Body,
+                OuterEnv,
+                Env2,
+                Stbl,
+                al_cons(al_vec([Nm, Rstr, TyS, IsMut, IsU]), Acc)
+            )
     end.
 
-%% Emit prepared Swift `let` declarations at the requested indentation level.
+%% Emit prepared Swift `let`/`var` declarations at the requested indentation level.
 % local
 % -spec xar_sw_emit_let_bnds(any(), integer(), any()) -> string().
 xar_sw_emit_let_bnds(Pbnds, Lvl, Acc) ->
@@ -88,14 +100,21 @@ xar_sw_emit_let_bnds(Pbnds, Lvl, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             B = al_car(Pbnds),
-            Line = xar_sw_emit_let_line(al_at(B, 0), al_at(B, 1), al_at(B, 2), al_at(B, 3), xar_sw_indent(Lvl)),
+            Line = xar_sw_emit_let_line(
+                al_at(B, 0),
+                al_at(B, 1),
+                al_at(B, 2),
+                al_at(B, 3),
+                al_at(B, 4),
+                xar_sw_indent(Lvl)
+            ),
             xar_sw_emit_let_bnds(al_cdr(Pbnds), Lvl, al_cons(Line, Acc))
     end.
 
 %% Emit sequential `let*` bindings in Swift, extending scope after each binding.
 % local
-% -spec xar_sw_letstar_emit_loop(any(), integer(), any(), any(), any()) -> any().
-xar_sw_letstar_emit_loop(Bnds, Lvl, Env, Stbl, Acc) ->
+% -spec xar_sw_letstar_emit_loop(any(), any(), integer(), any(), any(), any()) -> any().
+xar_sw_letstar_emit_loop(Bnds, Body, Lvl, Env, Stbl, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> {values, Env, bytes_concat(lists:reverse(Acc))};
         false ->
@@ -114,10 +133,25 @@ xar_sw_letstar_emit_loop(Bnds, Lvl, Env, Stbl, Acc) ->
                 true -> xar_sw_render_type(Ty, xar_env_kw(Env), Env, Stbl);
                 false -> nil
             end,
+            IsMut = xar_sk_sym_mut_p(Sym, al_cons(al_cdr(Bnds), Body), "__sw_muts", Stbl),
             IsU = case al_truthy(HasTy) of true -> xar_ty_is_unique_p(Ty); false -> nil end,
             {values, Nm, Env2} = xar_sw_env_alloc_wild(Sym, Env),
-            Line = xar_sw_emit_let_line(Nm, Rstr, TyS, IsU, xar_sw_indent(Lvl)),
-            xar_sw_letstar_emit_loop(al_cdr(Bnds), Lvl, Env2, Stbl, al_cons(Line, Acc))
+            Line = xar_sw_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, xar_sw_indent(Lvl)),
+            xar_sw_letstar_emit_loop(al_cdr(Bnds), Body, Lvl, Env2, Stbl, al_cons(Line, Acc))
+    end.
+
+%% Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+% local
+% -spec xar_sw_mvlet_any_mut_p(any(), any(), any()) -> boolean().
+xar_sw_mvlet_any_mut_p(Vars, Body, Stbl) ->
+    case (Vars =:= nil orelse Vars =:= []) of
+        true -> nil;
+        false ->
+            {values, Sym, _Ht, _Ty} = xar_split_let_lhs(al_car(Vars)),
+            case al_truthy(xar_sk_sym_mut_p(Sym, Body, "__sw_muts", Stbl)) of
+                true -> true;
+                false -> xar_sw_mvlet_any_mut_p(al_cdr(Vars), Body, Stbl)
+            end
     end.
 
 %% Allocate Swift local variable names for `mv-let`/`bind` tuple destructuring.
@@ -131,21 +165,25 @@ xar_sw_mvlet_bind_loop(Vars, Env, Acc) ->
             xar_sw_mvlet_bind_loop(al_cdr(Vars), Env2, al_cons(Nm, Acc))
     end.
 
-%% Emit a Swift tuple destructuring `let (a, b) = ...` for `mv-let`/`bind`.
+%% Emit a Swift tuple destructuring `let (a, b) = ...` (or `var` when mutated) for `mv-let`/`bind`.
 % local
-% -spec xar_sw_emit_mvlet(any(), any(), integer(), any(), any()) -> any().
-xar_sw_emit_mvlet(Vars, Prod, Lvl, Env, Stbl) ->
+% -spec xar_sw_emit_mvlet(any(), any(), any(), integer(), any(), any()) -> any().
+xar_sw_emit_mvlet(Vars, Prod, Body, Lvl, Env, Stbl) ->
     Pad = xar_sw_indent(Lvl),
     case ((Vars =:= nil orelse Vars =:= []) orelse (not al_truthy(xar_proper_list_p(Vars)))) of
         true -> {values, Env, xar_sw_emit_ret_str(xar_sw_render_expr(Prod, Env, Stbl), "void", Lvl)};
         false ->
             {values, Nms, Env2} = xar_sw_mvlet_bind_loop(Vars, Env, nil),
             Rhs = xar_indent_cont(xar_sw_render_expr(Prod, Env, Stbl), Pad),
+            Kw = case al_truthy(xar_sw_mvlet_any_mut_p(Vars, Body, Stbl)) of
+                true -> "var ";
+                false -> "let "
+            end,
             Lhs = case al_null(al_cdr(Nms)) of
                 true -> al_car(Nms);
                 false -> ("(" ++ string_join(Nms, ", ") ++ ")")
             end,
-            {values, Env2, (Pad ++ "let " ++ Lhs ++ " = " ++ Rhs ++ "\n")}
+            {values, Env2, (Pad ++ Kw ++ Lhs ++ " = " ++ Rhs ++ "\n")}
     end.
 
 %% Render nested `(if ...)` trees as flat Swift `if` / `else if` / `else` chains.
@@ -360,6 +398,60 @@ xar_sw_switch_clauses_p(Clauses, Env, Stbl) ->
             end
     end.
 
+%% Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+% local
+xar_sw_collect_pat_adt(Pat, Env, Stbl, OwnerKey, Seen) ->
+    case ((is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat)) andalso (al_car(Pat) =:= 'or')) of
+        true -> xar_sw_collect_pat_adt_list(al_cdr(Pat), Env, Stbl, OwnerKey, Seen);
+        false -> Vraw = case is_atom(Pat) of
+            true -> al_str(Pat);
+            false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+                is_atom(al_car(Pat)) andalso
+                al_truthy(xar_all_p(
+                    al_cdr(Pat),
+                    fun(A) -> (is_atom(A) andalso
+                            (not (al_str(A) =:= "nil")) andalso
+                            (not (al_str(A) =:= "t")) andalso
+                            al_null(xar_sw_prescan_lookup("__sw_adts", al_str(A), Env, Stbl))) end
+                ))) of
+                true -> al_str(al_car(Pat));
+                false -> nil
+            end
+        end,
+        Vinfo = case (Vraw =:= nil orelse Vraw =:= []) of
+            true -> nil;
+            false -> xar_sw_prescan_lookup("__sw_adts", Vraw, Env, Stbl)
+        end,
+        case (Vinfo =:= nil orelse Vinfo =:= []) of
+            true -> {values, OwnerKey, Seen};
+            false ->
+                Ok2 = case (OwnerKey =:= nil orelse OwnerKey =:= []) of
+                    true -> al_at(Vinfo, 4);
+                    false -> OwnerKey
+                end,
+                case (not (Ok2 =:= al_at(Vinfo, 4))) of
+                    true -> {values, OwnerKey, Seen};
+                    false ->
+                        {values, _Tm, Mem} = xar_resolve_mod_sym(Vraw, nil, Env, Stbl),
+                        Bare = case (Mem =:= nil orelse Mem =:= []) of
+                            true -> Vraw;
+                            false -> Mem
+                        end,
+                        {values, Ok2, al_put(Seen, string:lowercase(Bare), true)}
+                end
+        end
+    end.
+
+%% Fold `xar-sw-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+% local
+xar_sw_collect_pat_adt_list(Pats, Env, Stbl, OwnerKey, Seen) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> {values, OwnerKey, Seen};
+        false ->
+            {values, Ok2, Seen2} = xar_sw_collect_pat_adt(al_car(Pats), Env, Stbl, OwnerKey, Seen),
+            xar_sw_collect_pat_adt_list(al_cdr(Pats), Env, Stbl, Ok2, Seen2)
+    end.
+
 %% Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 % local
 xar_sw_collect_adt_covered(Clauses, Env, Stbl, OwnerKey, Seen) ->
@@ -371,40 +463,11 @@ xar_sw_collect_adt_covered(Clauses, Env, Stbl, OwnerKey, Seen) ->
                 true -> xar_sw_collect_adt_covered(al_cdr(Clauses), Env, Stbl, OwnerKey, Seen);
                 false ->
                     {values, Pat, HasG, _G, _B} = xar_split_match_clause(Cl),
-                    Vraw = case ((not al_truthy(HasG)) andalso is_atom(Pat)) of
-                        true -> al_str(Pat);
-                        false -> case ((not al_truthy(HasG)) andalso
-                            (is_list(Pat) andalso Pat =/= []) andalso
-                            is_atom(al_car(Pat)) andalso
-                            al_truthy(xar_all_p(
-                                al_cdr(Pat),
-                                fun(A) -> (is_atom(A) andalso
-                                        (not (al_str(A) =:= "nil")) andalso
-                                        (not (al_str(A) =:= "t")) andalso
-                                        al_null(xar_sw_prescan_lookup("__sw_adts", al_str(A), Env, Stbl))) end
-                            ))) of
-                            true -> al_str(al_car(Pat));
-                            false -> nil
-                        end
-                    end,
-                    Vinfo = case (Vraw =:= nil orelse Vraw =:= []) of
-                        true -> nil;
-                        false -> xar_sw_prescan_lookup("__sw_adts", Vraw, Env, Stbl)
-                    end,
-                    case (Vinfo =:= nil orelse Vinfo =:= []) of
+                    case al_truthy(HasG) of
                         true -> xar_sw_collect_adt_covered(al_cdr(Clauses), Env, Stbl, OwnerKey, Seen);
                         false ->
-                            Ok2 = case (OwnerKey =:= nil orelse OwnerKey =:= []) of
-                                true -> al_at(Vinfo, 4);
-                                false -> OwnerKey
-                            end,
-                            xar_sw_collect_adt_covered(
-                                al_cdr(Clauses),
-                                Env,
-                                Stbl,
-                                Ok2,
-                                al_put(Seen, string:lowercase(Vraw), true)
-                            )
+                            {values, Ok2, Seen2} = xar_sw_collect_pat_adt(Pat, Env, Stbl, OwnerKey, Seen),
+                            xar_sw_collect_adt_covered(al_cdr(Clauses), Env, Stbl, Ok2, Seen2)
                     end
             end
     end.
@@ -423,6 +486,36 @@ xar_sw_adt_exhaustive_p(Clauses, Env, Stbl) ->
                     xar_all_p(Vraws, fun(Vr) -> maps:is_key(string:lowercase(al_str(Vr)), Seen) end);
                 false -> nil
             end
+    end.
+
+%% Merge two Swift environments produced by sibling `(or ...)` pattern alternatives from a shared pre-`or` base.
+% local
+xar_sw_merge_or_env(Env1, Env2) ->
+    al_vec([
+        xar_merge_map(xar_env_rmap(Env1), xar_env_rmap(Env2)),
+        xar_merge_map(xar_env_used(Env1), xar_env_used(Env2)),
+        xar_env_kw(Env1),
+        xar_env_curmod(Env1),
+        xar_env_aliases(Env1),
+        xar_env_unqual(Env1)
+    ]).
+
+%% Render each alternative of a Swift `switch` `(or ...)` pattern from the same pre-`or` `env` so shared binder names match.
+% local
+xar_sw_render_switch_or_pats(Pats, BaseEnv, EnvAcc, Stbl, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true ->
+            {values, lists:reverse(Acc), case (EnvAcc =:= nil orelse EnvAcc =:= []) of
+    true -> BaseEnv;
+    false -> EnvAcc
+end};
+        false ->
+            {values, Ps, Env2} = xar_sw_render_switch_pat(al_car(Pats), BaseEnv, Stbl),
+            NextEnv = case (EnvAcc =:= nil orelse EnvAcc =:= []) of
+                true -> Env2;
+                false -> xar_sw_merge_or_env(EnvAcc, Env2)
+            end,
+            xar_sw_render_switch_or_pats(al_cdr(Pats), BaseEnv, NextEnv, Stbl, al_cons(Ps, Acc))
     end.
 
 %% Render a list of Swift `switch` sub-patterns while accumulating newly bound pattern variables in `env`.
@@ -469,7 +562,8 @@ xar_sw_render_switch_pat(Pat, Env, Stbl) ->
                             false -> case ((is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat)) andalso (al_car(Pat) =:= quote)) of
                                 true -> {values, xar_sw_render_quote(al_car(al_cdr(Pat))), Env};
                                 false -> case ((is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat)) andalso (al_car(Pat) =:= 'or')) of
-                                    true -> xar_sw_render_switch_subpats(al_cdr(Pat), Env, Stbl, nil);
+                                    true -> {values, Plist, Env2_1} = xar_sw_render_switch_or_pats(al_cdr(Pat), Env, nil, Stbl, nil),
+                                    {values, string_join(Plist, ", "), Env2_1};
                                     false -> case ((is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat))) of
                                         true -> Vinfo_1 = xar_sw_prescan_lookup("__sw_adts", al_str(al_car(Pat)), Env, Stbl),
                                         case (not (Vinfo_1 =:= nil orelse Vinfo_1 =:= [])) of
@@ -478,8 +572,8 @@ xar_sw_render_switch_pat(Pat, Env, Stbl) ->
                                                 case al_null(al_cdr(Pat)) of
                                                     true -> {values, ("." ++ Cname), Env};
                                                     false ->
-                                                        {values, ArgsS, Env2_1} = xar_sw_render_switch_subpats(al_cdr(Pat), Env, Stbl, nil),
-                                                        {values, ("." ++ Cname ++ "(" ++ ArgsS ++ ")"), Env2_1}
+                                                        {values, ArgsS, Env2_2} = xar_sw_render_switch_subpats(al_cdr(Pat), Env, Stbl, nil),
+                                                        {values, ("." ++ Cname ++ "(" ++ ArgsS ++ ")"), Env2_2}
                                                 end;
                                             false -> {values, "_", Env}
                                         end;
@@ -506,6 +600,32 @@ xar_sw_catchall_pat_p(Pstr, HasG) ->
                     case (al_len(Pstr) > 4) of true -> string_eq_at(Pstr, 0, "let "); false -> nil end
             end;
         false -> nil
+    end.
+
+%% Format a Swift `case ...:` header, attaching `where <guard>` to each alternative of a guarded `(or ...)` pattern.
+% local
+% -spec xar_sw_fmt_switch_case_hdr(any(), any(), any(), string(), any(), any()) -> any().
+xar_sw_fmt_switch_case_hdr(Pat, HasG, Guard, Pad, Env, Stbl) ->
+    case (al_truthy(HasG) andalso
+        (is_list(Pat) andalso Pat =/= []) andalso
+        is_atom(al_car(Pat)) andalso
+        (al_car(Pat) =:= 'or')) of
+        true ->
+            {values, Plist, Env2} = xar_sw_render_switch_or_pats(al_cdr(Pat), Env, nil, Stbl, nil),
+            Gstr = xar_sw_render_cond(Guard, Env2, Stbl),
+            Items = xar_map_list(Plist, fun(P) -> (P ++ " where " ++ Gstr) end),
+            {values, (Pad ++ "case " ++ string_join(Items, ", ") ++ ":\n"), string_join(Plist, ", "), Env2};
+        false ->
+            {values, Pstr, Env2_1} = xar_sw_render_switch_pat(Pat, Env, Stbl),
+            Gstr_1 = case al_truthy(HasG) of
+                true -> (" where " ++ xar_sw_render_cond(Guard, Env2_1, Stbl));
+                false -> ""
+            end,
+            Hdr = case ((Pstr =:= "_") andalso (not al_truthy(HasG))) of
+                true -> (Pad ++ "default:\n");
+                false -> (Pad ++ "case " ++ Pstr ++ Gstr_1 ++ ":\n")
+            end,
+            {values, Hdr, Pstr, Env2_1}
     end.
 
 %% Emit Swift `switch` arms for a switch-compatible `(match ...)` with native `where` guards and exhaustiveness fallback.
@@ -553,15 +673,7 @@ end), Acc)
                             ),
                             bytes_concat(lists:reverse([Bstr | al_cons((Pad_1 ++ "default:\n"), Acc)]));
                         false ->
-                            {values, Pstr, Env2} = xar_sw_render_switch_pat(Pat, Env, Stbl),
-                            Gstr = case al_truthy(HasG) of
-                                true -> (" where " ++ xar_sw_render_cond(Guard, Env2, Stbl));
-                                false -> ""
-                            end,
-                            Hdr = case ((Pstr =:= "_") andalso (not al_truthy(HasG))) of
-                                true -> (Pad_1 ++ "default:\n");
-                                false -> (Pad_1 ++ "case " ++ Pstr ++ Gstr ++ ":\n")
-                            end,
+                            {values, Hdr, Pstr, Env2} = xar_sw_fmt_switch_case_hdr(Pat, HasG, Guard, Pad_1, Env, Stbl),
                             Bstr_1 = xar_sw_nonempty_case_body(
                                 xar_sw_render_stmts(Body, Mode, al_wrap((Lvl + 1)), Env2, Stbl, nil),
                                 al_wrap((Lvl + 1))
@@ -898,6 +1010,165 @@ xar_sw_emit_pat_binds(Bnds, Lvl, Env, Acc) ->
             xar_sw_emit_pat_binds(al_cdr(Bnds), Lvl, Env2, al_cons(Line, Acc))
     end.
 
+%% Map pattern variable symbols directly to their access expressions inside a Swift fallback `:when` guard.
+% local
+xar_sw_guard_env(Bnds, Env) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> Env;
+        false ->
+            Sym = al_car(al_car(Bnds)),
+            Ax = al_cdr(al_car(Bnds)),
+            Rm = al_put(xar_env_rmap(Env), al_str(Sym), Ax),
+            xar_sw_guard_env(
+                al_cdr(Bnds),
+                al_vec([
+                    Rm,
+                    xar_env_used(Env),
+                    xar_env_kw(Env),
+                    xar_env_curmod(Env),
+                    xar_env_aliases(Env),
+                    xar_env_unqual(Env)
+                ])
+            )
+    end.
+
+%% Check whether any pattern in `pats` binds a variable in Swift fallback matching.
+% local
+% -spec xar_sw_pats_any_bind_p(any(), any(), any()) -> boolean().
+xar_sw_pats_any_bind_p(Pats, Env, Stbl) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> nil;
+        false -> case al_truthy(xar_sw_pat_has_bind_p(al_car(Pats), Env, Stbl)) of
+            true -> true;
+            false -> xar_sw_pats_any_bind_p(al_cdr(Pats), Env, Stbl)
+        end
+    end.
+
+%% Return true when a Swift fallback pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+% local
+% -spec xar_sw_pat_has_bind_p(any(), any(), any()) -> boolean().
+xar_sw_pat_has_bind_p(Pat, Env, Stbl) ->
+    case is_atom(Pat) of
+        true -> Nm = al_str(Pat),
+        ((not (Nm =:= "_")) andalso
+            (not (Nm =:= "nil")) andalso
+            (not (Nm =:= "t")) andalso
+            al_null(xar_sw_prescan_lookup("__sw_adts", Nm, Env, Stbl)));
+        false -> case (not (is_list(Pat) andalso Pat =/= [])) of
+            true -> nil;
+            false -> case (is_atom(al_car(Pat)) andalso (al_car(Pat) =:= quote)) of
+                true -> nil;
+                false -> xar_sw_pats_any_bind_p(al_cdr(Pat), Env, Stbl)
+            end
+        end
+    end.
+
+%% Flatten expanded alternatives of a binding `(or ...)` pattern for Swift fallback matching.
+% local
+xar_sw_expand_or_alts(Alts, Env, Stbl, Acc) ->
+    case (Alts =:= nil orelse Alts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xar_sw_expand_or_alts(
+                al_cdr(Alts),
+                Env,
+                Stbl,
+                xar_rev_prepend(xar_sw_expand_binding_or_pat(al_car(Alts), Env, Stbl), Acc)
+            )
+    end.
+
+%% Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+% local
+xar_rev_prepend(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xar_rev_prepend(al_cdr(Xs), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+% local
+xar_sw_pat_prod_one(H, TailCombos, Acc) ->
+    case (TailCombos =:= nil orelse TailCombos =:= []) of
+        true -> Acc;
+        false -> xar_sw_pat_prod_one(H, al_cdr(TailCombos), al_cons(al_cons(H, al_car(TailCombos)), Acc))
+    end.
+
+%% Compute the Cartesian product of head pattern choices and tail argument combinations.
+% local
+xar_sw_pat_product(Heads, TailCombos, Acc) ->
+    case (Heads =:= nil orelse Heads =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xar_sw_pat_product(al_cdr(Heads), TailCombos, xar_sw_pat_prod_one(al_car(Heads), TailCombos, Acc))
+    end.
+
+%% Expand each sub-pattern of a compound pattern into argument-list combinations.
+% local
+xar_sw_expand_pat_args(Args, Env, Stbl) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> [nil];
+        false ->
+            Hs = xar_sw_expand_binding_or_pat(al_car(Args), Env, Stbl),
+            Tcs = xar_sw_expand_pat_args(al_cdr(Args), Env, Stbl),
+            case ((is_list(Hs) andalso Hs =/= []) andalso
+                al_null(al_cdr(Hs)) andalso
+                (is_list(Tcs) andalso Tcs =/= []) andalso
+                al_null(al_cdr(Tcs))) of
+                true -> [al_cons(al_car(Hs), al_car(Tcs))];
+                false -> xar_sw_pat_product(Hs, Tcs, nil)
+            end
+    end.
+
+%% Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+% local
+xar_sw_expand_binding_or_pat(Pat, Env, Stbl) ->
+    case ((not (is_list(Pat) andalso Pat =/= [])) orelse
+        (not is_atom(al_car(Pat))) orelse
+        (al_car(Pat) =:= quote)) of
+        true -> [Pat];
+        false -> case (al_car(Pat) =:= 'or') of
+            true -> case al_truthy(xar_sw_pats_any_bind_p(al_cdr(Pat), Env, Stbl)) of
+                true -> xar_sw_expand_or_alts(al_cdr(Pat), Env, Stbl, nil);
+                false -> [Pat]
+            end;
+            false -> case (not al_truthy(xar_sw_pats_any_bind_p(al_cdr(Pat), Env, Stbl))) of
+                true -> [Pat];
+                false -> Combos = xar_sw_expand_pat_args(al_cdr(Pat), Env, Stbl),
+                case ((is_list(Combos) andalso Combos =/= []) andalso al_null(al_cdr(Combos))) of
+                    true -> [Pat];
+                    false -> xar_map_list(Combos, fun(As) -> al_cons(al_car(Pat), As) end)
+                end
+            end
+        end
+    end.
+
+%% Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+% local
+xar_sw_prepend_expanded(Pats, Tail, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> Acc;
+        false -> xar_sw_prepend_expanded(al_cdr(Pats), Tail, al_cons(al_cons(al_car(Pats), Tail), Acc))
+    end.
+
+%% Expand Swift fallback match clauses containing binding `(or ...)` patterns into per-alternative clauses.
+% local
+xar_sw_expand_match_clauses(Clauses, Env, Stbl, Acc) ->
+    case (Clauses =:= nil orelse Clauses =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Cl = al_car(Clauses),
+            case (not (is_list(Cl) andalso Cl =/= [])) of
+                true -> xar_sw_expand_match_clauses(al_cdr(Clauses), Env, Stbl, al_cons(Cl, Acc));
+                false ->
+                    Pats = xar_sw_expand_binding_or_pat(al_car(Cl), Env, Stbl),
+                    xar_sw_expand_match_clauses(
+                        al_cdr(Clauses),
+                        Env,
+                        Stbl,
+                        xar_sw_prepend_expanded(Pats, al_cdr(Cl), Acc)
+                    )
+            end
+    end.
+
 %% Emit `if`/`else if`/`else` fallback clauses for non-switch `(match ...)` forms in Swift.
 % local
 % -spec xar_sw_render_match_if_clauses(string(), any(), string(), integer(), any(), any(), boolean(), any()) -> string().
@@ -944,9 +1215,12 @@ xar_sw_render_match_if_clauses(Scrut, Clauses, Mode, Lvl, Env, Stbl, First, Acc)
                     true -> {values, Env2_1, Bs_1} = xar_sw_emit_pat_binds(Bnds, al_wrap((Lvl + 1)), Env, nil),
                     Bstr = xar_sw_render_stmts(Body, Mode, al_wrap((Lvl + 1)), Env2_1, Stbl, nil),
                     bytes_concat(lists:reverse([(Pad_1 ++ "}\n") | [Bstr | [Bs_1 | al_cons((Pad_1 ++ "} else {\n"), Acc)]]]));
-                    false -> {values, Env2_2, Bs_2} = xar_sw_emit_pat_binds(Bnds, al_wrap((Lvl + 1)), Env, nil),
+                    false -> Genv = case al_truthy(HasG) of
+                        true -> xar_sw_guard_env(Bnds, Env);
+                        false -> Env
+                    end,
                     Gstr = case al_truthy(HasG) of
-                        true -> xar_sw_render_cond(Guard, Env2_2, Stbl);
+                        true -> xar_sw_render_cond(Guard, Genv, Stbl);
                         false -> nil
                     end,
                     Cfull = case (not al_truthy(HasG)) of
@@ -960,6 +1234,7 @@ xar_sw_render_match_if_clauses(Scrut, Clauses, Mode, Lvl, Env, Stbl, First, Acc)
     true -> "if ";
     false -> "} else if "
 end ++ Cfull ++ " {\n"),
+                    {values, Env2_2, Bs_2} = xar_sw_emit_pat_binds(Bnds, al_wrap((Lvl + 1)), Env, nil),
                     Bstr_1 = xar_sw_render_stmts(Body, Mode, al_wrap((Lvl + 1)), Env2_2, Stbl, nil),
                     xar_sw_render_match_if_clauses(
                         Scrut,
@@ -987,8 +1262,9 @@ xar_sw_render_match_stmt(Scrut, Clauses, Mode, Lvl, Env, Stbl) ->
             IsExh = case al_truthy(IsAdt) of true -> xar_sw_adt_exhaustive_p(Clauses, Env, Stbl); false -> nil end,
             (Pad ++ "switch " ++ Sstr ++ " {\n" ++ xar_sw_render_match_switch_clauses(Clauses, Mode, Lvl, Env, Stbl, IsAdt, IsExh, nil, nil) ++ Pad ++ "}\n");
         false ->
+            Cls2 = xar_sw_expand_match_clauses(Clauses, Env, Stbl, nil),
             {values, Mv, Env2} = xar_sw_env_alloc('__match', Env),
-            (Pad ++ "let " ++ Mv ++ " = " ++ Sstr ++ "\n" ++ xar_sw_render_match_if_clauses(Mv, Clauses, Mode, Lvl, Env2, Stbl, true, nil))
+            (Pad ++ "let " ++ Mv ++ " = " ++ Sstr ++ "\n" ++ xar_sw_render_match_if_clauses(Mv, Cls2, Mode, Lvl, Env2, Stbl, true, nil))
     end.
 
 %% Render `(recv-match ...)` in Swift via `alRecv()` / `alRecvTimeout(...)` followed by pattern matching.
@@ -1056,7 +1332,7 @@ xar_sw_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                 case (not al_truthy(xar_proper_list_p(Bnds))) of
                                     true -> xar_sw_render_stmts(Body, Mode, Lvl, Env, Stbl, Acc);
                                     false ->
-                                        {values, Pbnds, Env2} = xar_sw_let_prep_loop(Bnds, Env, Env, Stbl, nil),
+                                        {values, Pbnds, Env2} = xar_sw_let_prep_loop(Bnds, Body, Env, Env, Stbl, nil),
                                         Cmt = case (Hn =:= "par-let") of
                                             true -> (xar_sw_indent(Lvl) ++ "// par-let\n");
                                             false -> ""
@@ -1077,7 +1353,7 @@ xar_sw_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                     case (not al_truthy(xar_proper_list_p(Bnds_1))) of
                                         true -> xar_sw_render_stmts(Body_1, Mode, Lvl, Env, Stbl, Acc);
                                         false ->
-                                            {values, Env2_1, Bstr_1} = xar_sw_letstar_emit_loop(Bnds_1, Lvl, Env, Stbl, nil),
+                                            {values, Env2_1, Bstr_1} = xar_sw_letstar_emit_loop(Bnds_1, Body_1, Lvl, Env, Stbl, nil),
                                             xar_sw_render_stmts(Body_1, Mode, Lvl, Env2_1, Stbl, al_cons(Bstr_1, Acc))
                                     end
                             end;
@@ -1085,18 +1361,12 @@ xar_sw_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                 true -> case (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
                                     true -> bytes_concat(lists:reverse(al_cons(xar_sw_emit_pass(Mode, Lvl), Acc)));
                                     false ->
-                                        {values, Env2_2, Bstr_2} = xar_sw_emit_mvlet(al_car(Args), al_car(al_cdr(Args)), Lvl, Env, Stbl),
-                                        xar_sw_render_stmts(
-                                            case al_null(al_cdr(al_cdr(Args))) of
-                                                true -> [nil];
-                                                false -> al_cdr(al_cdr(Args))
-                                            end,
-                                            Mode,
-                                            Lvl,
-                                            Env2_2,
-                                            Stbl,
-                                            al_cons(Bstr_2, Acc)
-                                        )
+                                        Body_2 = case al_null(al_cdr(al_cdr(Args))) of
+                                            true -> [nil];
+                                            false -> al_cdr(al_cdr(Args))
+                                        end,
+                                        {values, Env2_2, Bstr_2} = xar_sw_emit_mvlet(al_car(Args), al_car(al_cdr(Args)), Body_2, Lvl, Env, Stbl),
+                                        xar_sw_render_stmts(Body_2, Mode, Lvl, Env2_2, Stbl, al_cons(Bstr_2, Acc))
                                 end;
                                 false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 2)) of
                                     true -> Els = case al_pairp(al_cdr(al_cdr(Args))) of
@@ -1248,7 +1518,7 @@ xar_sw_bind_params(Params, IsMacro, Env0, Stbl) ->
     Env1 = xar_env_with_used(Env1Raw, xar_merge_used_loop(maps:keys(xar_env_used(Env1Raw)), TopUsed)),
     {values, Pnames, Ptypes, HasRest, Preqs, UniqPs, Env1}.
 
-%% Format Swift function parameter declarations using unlabeled `_ name: Type` style (and `Type...` for `&rest`).
+%% Format Swift function parameter declarations using unlabeled `_ name: Type` (or `_: Type` for wildcards and `Type...` for `&rest`).
 % local
 % -spec xar_sw_fmt_fn_params(any(), any(), any(), any()) -> string().
 xar_sw_fmt_fn_params(Pnames, Ptypes, HasRest, Acc) ->
@@ -1258,9 +1528,13 @@ xar_sw_fmt_fn_params(Pnames, Ptypes, HasRest, Acc) ->
             Nm = al_car(Pnames),
             Ty = al_car(Ptypes),
             IsLast = al_null(al_cdr(Pnames)),
+            Pname = case (Nm =:= "_") of
+                true -> "_";
+                false -> ("_ " ++ Nm)
+            end,
             Entry = case (al_truthy(HasRest) andalso al_truthy(IsLast)) of
-                true -> ("_ " ++ Nm ++ ": " ++ Ty ++ "...");
-                false -> ("_ " ++ Nm ++ ": " ++ Ty)
+                true -> (Pname ++ ": " ++ Ty ++ "...");
+                false -> (Pname ++ ": " ++ Ty)
             end,
             xar_sw_fmt_fn_params(al_cdr(Pnames), al_cdr(Ptypes), HasRest, al_cons(Entry, Acc))
     end.
@@ -1364,7 +1638,8 @@ xar_sw_render_defun_env(Form, KindTag, Lvl, InMod, Env0, Stbl) ->
                 false -> {values, nil, nil, nil}
             end,
             {values, Pnames, Ptypes, HasRest, ParamReqs, UniqPs, Env1} = xar_sw_bind_params(Params, (KindTag =:= "macro"), Env0, StblTp),
-            StblFn = xar_sw_record_bool_params(Pnames, Ptypes, al_put(StblTp, "__sw_lbools", #{})),
+            StblM = al_put(al_put(StblTp, "__sw_lbools", #{}), "__sw_muts", xar_sk_collect_muts(Body, #{})),
+            StblFn = xar_sw_record_bool_params(Pnames, Ptypes, StblM),
             Reqs = xar_append_fast(ParamReqs, Reqs0),
             Ens = case al_truthy(HasRpred) of
                 true -> al_cons(Rpred, Ens0);
@@ -1727,9 +2002,9 @@ end ++ "var " ++ Vnm ++ " = " ++ Vval ++ "\n\n");
                                 false -> case (Hn =:= "export") of
                                     true -> (Pad ++ "// export: " ++ xar_sanitize_comment(string_join(xar_export_names(al_cdr(F), nil), ", "), nil) ++ "\n\n");
                                     false -> case (Hn =:= "extern-c") of
-                                        true -> xar_render_extern_c(F, Env, "swift");
+                                        true -> xar_sw_indent_block(xar_render_extern_c(F, Env, "swift"), Pad);
                                         false -> case (Hn =:= "export-c") of
-                                            true -> xar_render_export_c(F, Env, "swift");
+                                            true -> xar_sw_indent_block(xar_render_export_c(F, Env, "swift"), Pad);
                                             false -> case (Hn =:= "import") of
                                                 true -> xar_sw_render_import(al_cdr(F), Lvl, Stbl);
                                                 false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of

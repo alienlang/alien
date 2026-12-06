@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 13 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 16 fns, 0 structs | 4 effectful]
 # effects: sys-exec=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -141,6 +141,84 @@ def xar_st_sk_edge_src() -> str:
 def xar_st_sk_mobile_src() -> str:
     return ("(struct State (count i64))\n" + ";; Start the counter at zero on a fresh app instance.\n" + "(def init () -> State (make-State 0))\n" + ";; Increment only on the counter button's committed tap binding.\n" + "(def update ((s State) (ev Event))\n" + "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n" + ";; Keep widget identities stable.\n" + "(def view ((s State))\n" + "  (let ((st (make-style -1 -1 0 16))\n" + "        (button-style (make-style 1536 704 0 0)))\n" + "    (v-vstack 1 st\n" + "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n" + "           (v-button 3 button-style \"Increment\" 1)))))\n")
 
+# Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
+# local
+def xar_st_sk_regress_src() -> str:
+    return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n")
+
+# Verify Swift H1/H2/M7/M8/L1 regressions against the rendered regression fixture.
+# local
+def xar_st_swift_regress_ok(s: str) -> bool:
+    return (
+        (
+            (
+                al_bool((not al_truthy(xar_str_contains_p(s, "if a > b {")))) and
+                (
+                    al_bool((not al_truthy(xar_str_contains_p(s, "let v2")))) and
+                    (
+                        al_bool((not al_truthy(xar_str_contains_p(s, "fatalError(\"non-exhaustive\")")))) and
+                        al_bool((not al_truthy(xar_str_contains_p(s, "_ _:"))))
+                    )
+                )
+            )
+            if al_truthy(xar_has_all(
+                s,
+                "if __match.0 > __match.1 {",
+                "if __match is Pt && (__match.x > 0 || __match.y > 0) {",
+                "case .ok(let v), .err(let v):\n        return v",
+                "case .ok(let v) where v > 0, .err(let v) where v > 0:",
+                "var acc = 0",
+                "let step = 1",
+                "var i = 0",
+                "let k = 2",
+                "    // !caps: !ffi\n    // extern-c:",
+                "    // export-c:",
+                "func dropRest(_: Int64, _: String...) -> Int64"
+            ))
+            else None
+        )
+        if al_truthy(xar_st_sk_balanced_p(s))
+        else None
+    )
+
+# Verify Kotlin H2/H3/M6/M7/M8 regressions against the rendered regression fixture.
+# local
+def xar_st_kotlin_regress_ok(s: str) -> bool:
+    return (
+        (
+            (
+                al_bool((not al_truthy(xar_str_contains_p(s, "s.size")))) and
+                (
+                    al_bool((not al_truthy(xar_str_contains_p(s, "s2.size")))) and
+                    al_bool((not al_truthy(xar_str_contains_p(s, "error(\"non-exhaustive\")"))))
+                )
+            )
+            if al_truthy(xar_has_all(
+                s,
+                "is Res.Ok -> {\n            val v = x.v\n            return v",
+                "is Res.Err -> {\n            val v = x.v\n            return v",
+                "x is Res.Ok && x.v > 0L -> {",
+                "x is Res.Err && x.v > 0L -> {",
+                "(if (flag) \"yes\" else \"no\") + \"!\"",
+                "arr.size",
+                "s.length",
+                "s2.length",
+                "t2.length",
+                "n2.length",
+                "stringDowncase(s).length",
+                "var acc = 0L",
+                "val step = 1L",
+                "var i = 0L",
+                "val k = 2L",
+                "    // !caps: !ffi\n    // extern-c:",
+                "    // export-c:"
+            ))
+            else None
+        )
+        if al_truthy(xar_st_sk_balanced_p(s))
+        else None
+    )
+
 # Optional external `swiftc -parse` check; emits `[SKIP]` when `swiftc` is unavailable.
 # local
 # !caps: (!io !fs !exec)
@@ -179,10 +257,12 @@ def xar_st_swift(td):
     csrc = xar_st_sk_standalone_src()
     esrc = xar_st_sk_edge_src()
     msrc = xar_st_sk_mobile_src()
+    rsrc = xar_st_sk_regress_src()
     cp = xar_parse_lisp(csrc)
     ep = xar_parse_lisp(esrc)
     mp = xar_parse_lisp(msrc)
-    if ((head(cp) is None) or (head(ep) is None) or (head(mp) is None)):
+    rp = xar_parse_lisp(rsrc)
+    if ((head(cp) is None) or (head(ep) is None) or (head(mp) is None) or (head(rp) is None)):
         return xar_st_report("swift-renderer", None, "self-test source parse error")
     else:
         sw1, _d1, _s1, _e1, _l1 = xar_render_program_src(csrc, tail(cp), "swift", None)
@@ -190,6 +270,7 @@ def xar_st_swift(td):
         sw_ann, _d3, _s3, _e3, _l3 = xar_render_program_src(csrc, tail(cp), "swift", True)
         sw_edge, _d4, _s4, _e4, _l4 = xar_render_program_src(esrc, tail(ep), "swift", None)
         sw_mob, _d5, _s5, _e5, _l5 = xar_render_program_src(msrc, tail(mp), "swift", None)
+        sw_reg, _d6, _s6, _e6, _l6 = xar_render_program_src(rsrc, tail(rp), "swift", None)
         det = al_equal(sw1, sw2)
         bal = (
             (
@@ -200,36 +281,41 @@ def xar_st_swift(td):
             if al_truthy(xar_st_sk_balanced_p(sw1))
             else None
         )
-        core_ok = xar_has_all(
-            sw1,
-            "// Generated by alien-render --lang swift",
-            "/// Counter state struct.",
-            "struct State {",
-            "let count: Int64",
-            "indirect enum Tree {",
-            "case leaf(Int64)",
-            "case node(Tree, Tree)",
-            "enum Option<A> {",
-            "case none",
-            "case some(A)",
-            "typealias PosI64 = Int64 /* refine n: (> n 0) */",
-            "typealias OptUnion = Any? /* String | Int64 */",
-            "func `init`() -> State {",
-            "return State(count: 0)",
-            "private func bump(_ s: State, _ delta: Int64) -> Int64 {",
-            "precondition(delta >= 0, \"requires contract failed\")",
-            "precondition(result >= 0, \"ensures contract failed\")",
-            "switch o {",
-            "case .none:",
-            "case .some(let v) where v > 0:",
-            "if flag {",
-            "if ({\n",
-            "// !caps: !io",
-            "_ `default`: Int64, _ `in`: Int64",
-            "[Int64]",
-            "[String: Int64]",
-            "(String, Int64)",
-            "-> Int64?"
+        core_ok = (
+            al_bool((not al_truthy(xar_str_contains_p(sw1, "_ _:"))))
+            if al_truthy(xar_has_all(
+                sw1,
+                "// Generated by alien-render --lang swift",
+                "/// Counter state struct.",
+                "struct State {",
+                "let count: Int64",
+                "indirect enum Tree {",
+                "case leaf(Int64)",
+                "case node(Tree, Tree)",
+                "enum Option<A> {",
+                "case none",
+                "case some(A)",
+                "typealias PosI64 = Int64 /* refine n: (> n 0) */",
+                "typealias OptUnion = Any? /* String | Int64 */",
+                "func `init`() -> State {",
+                "return State(count: 0)",
+                "private func bump(_ s: State, _ delta: Int64) -> Int64 {",
+                "precondition(delta >= 0, \"requires contract failed\")",
+                "precondition(result >= 0, \"ensures contract failed\")",
+                "switch o {",
+                "case .none:",
+                "case .some(let v) where v > 0:",
+                "if flag {",
+                "if ({\n",
+                "// !caps: !io",
+                "_ `default`: Int64, _ `in`: Int64",
+                "_: Int64",
+                "[Int64]",
+                "[String: Int64]",
+                "(String, Int64)",
+                "-> Int64?"
+            ))
+            else None
         )
         edge_ok = xar_has_all(
             sw_edge,
@@ -242,6 +328,7 @@ def xar_st_swift(td):
             "(s2 is State)",
             "case \"a\", \"b\":"
         )
+        reg_ok = xar_st_swift_regress_ok(sw_reg)
         ann_ok = xar_str_contains_p(sw_ann, "// Alien: (struct state (count i64))")
         mob_ok = xar_has_all(
             sw_mob,
@@ -260,7 +347,11 @@ def xar_st_swift(td):
             (
                 (
                     (
-                        ((tool_ok if al_truthy(mob_ok) else None) if al_truthy(ann_ok) else None)
+                        (
+                            ((tool_ok if al_truthy(mob_ok) else None) if al_truthy(ann_ok) else None)
+                            if al_truthy(reg_ok)
+                            else None
+                        )
                         if al_truthy(edge_ok)
                         else None
                     )
@@ -277,13 +368,14 @@ def xar_st_swift(td):
             "swift-renderer",
             ok,
             (
-                "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI balanced and deterministic"
+                "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI/regressions balanced and deterministic"
                 if al_truthy(ok)
                 else xar_st_m_flags(
                     "det"(det),
                     "bal"(bal),
                     "core"(core_ok),
                     "edge"(edge_ok),
+                    "reg"(reg_ok),
                     "ann"(ann_ok),
                     "mob"(mob_ok),
                     "tool"(tool_ok)
@@ -297,10 +389,12 @@ def xar_st_kotlin(td):
     csrc = xar_st_sk_standalone_src()
     esrc = xar_st_sk_edge_src()
     msrc = xar_st_sk_mobile_src()
+    rsrc = xar_st_sk_regress_src()
     cp = xar_parse_lisp(csrc)
     ep = xar_parse_lisp(esrc)
     mp = xar_parse_lisp(msrc)
-    if ((head(cp) is None) or (head(ep) is None) or (head(mp) is None)):
+    rp = xar_parse_lisp(rsrc)
+    if ((head(cp) is None) or (head(ep) is None) or (head(mp) is None) or (head(rp) is None)):
         return xar_st_report("kotlin-renderer", None, "self-test source parse error")
     else:
         kt1, _d1, _s1, _e1, _l1 = xar_render_program_src(csrc, tail(cp), "kotlin", None)
@@ -308,6 +402,7 @@ def xar_st_kotlin(td):
         kt_ann, _d3, _s3, _e3, _l3 = xar_render_program_src(csrc, tail(cp), "kotlin", True)
         kt_edge, _d4, _s4, _e4, _l4 = xar_render_program_src(esrc, tail(ep), "kotlin", None)
         kt_mob, _d5, _s5, _e5, _l5 = xar_render_program_src(msrc, tail(mp), "kotlin", None)
+        kt_reg, _d6, _s6, _e6, _l6 = xar_render_program_src(rsrc, tail(rp), "kotlin", None)
         det = al_equal(kt1, kt2)
         bal = (
             (
@@ -362,6 +457,7 @@ def xar_st_kotlin(td):
             "(s2 is State)",
             "\"a\", \"b\" -> {"
         )
+        reg_ok = xar_st_kotlin_regress_ok(kt_reg)
         ann_ok = xar_str_contains_p(kt_ann, "// Alien: (struct state (count i64))")
         mob_ok = xar_has_all(
             kt_mob,
@@ -379,7 +475,11 @@ def xar_st_kotlin(td):
             (
                 (
                     (
-                        ((tool_ok if al_truthy(mob_ok) else None) if al_truthy(ann_ok) else None)
+                        (
+                            ((tool_ok if al_truthy(mob_ok) else None) if al_truthy(ann_ok) else None)
+                            if al_truthy(reg_ok)
+                            else None
+                        )
                         if al_truthy(edge_ok)
                         else None
                     )
@@ -396,13 +496,14 @@ def xar_st_kotlin(td):
             "kotlin-renderer",
             ok,
             (
-                "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI balanced and deterministic"
+                "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI/regressions balanced and deterministic"
                 if al_truthy(ok)
                 else xar_st_m_flags(
                     "det"(det),
                     "bal"(bal),
                     "core"(core_ok),
                     "edge"(edge_ok),
+                    "reg"(reg_ok),
                     "ann"(ann_ok),
                     "mob"(mob_ok),
                     "tool"(tool_ok)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 13 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 16 fns, 0 structs | 4 effectful]
 // effects: sys-exec=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -186,6 +186,90 @@ function xarStSkMobileSrc() {
   return ("(struct State (count i64))\n" + ";; Start the counter at zero on a fresh app instance.\n" + "(def init () -> State (make-State 0))\n" + ";; Increment only on the counter button's committed tap binding.\n" + "(def update ((s State) (ev Event))\n" + "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n" + ";; Keep widget identities stable.\n" + "(def view ((s State))\n" + "  (let ((st (make-style -1 -1 0 16))\n" + "        (button-style (make-style 1536 704 0 0)))\n" + "    (v-vstack 1 st\n" + "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n" + "           (v-button 3 button-style \"Increment\" 1)))))\n");
 }
 
+/** Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin. */
+// local
+/** @returns {string} */
+function xarStSkRegressSrc() {
+  return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n");
+}
+
+/** Verify Swift H1/H2/M7/M8/L1 regressions against the rendered regression fixture. */
+// local
+/** @param {string} s @returns {boolean} */
+function xarStSwiftRegressOk(s) {
+  return (
+    al_truthy(xarStSkBalancedP(s))
+      ? (
+        al_truthy(xarHasAll(
+          s,
+          "if __match.0 > __match.1 {",
+          "if __match is Pt && (__match.x > 0 || __match.y > 0) {",
+          "case .ok(let v), .err(let v):\n        return v",
+          "case .ok(let v) where v > 0, .err(let v) where v > 0:",
+          "var acc = 0",
+          "let step = 1",
+          "var i = 0",
+          "let k = 2",
+          "    // !caps: !ffi\n    // extern-c:",
+          "    // export-c:",
+          "func dropRest(_: Int64, _: String...) -> Int64"
+        ))
+          ? (
+            al_bool((!(al_truthy(xarStrContainsP(s, "if a > b {"))))) &&
+            (
+              al_bool((!(al_truthy(xarStrContainsP(s, "let v2"))))) &&
+              (
+                al_bool((!(al_truthy(xarStrContainsP(s, "fatalError(\"non-exhaustive\")"))))) &&
+                al_bool((!(al_truthy(xarStrContainsP(s, "_ _:")))))
+              )
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Verify Kotlin H2/H3/M6/M7/M8 regressions against the rendered regression fixture. */
+// local
+/** @param {string} s @returns {boolean} */
+function xarStKotlinRegressOk(s) {
+  return (
+    al_truthy(xarStSkBalancedP(s))
+      ? (
+        al_truthy(xarHasAll(
+          s,
+          "is Res.Ok -> {\n            val v = x.v\n            return v",
+          "is Res.Err -> {\n            val v = x.v\n            return v",
+          "x is Res.Ok && x.v > 0L -> {",
+          "x is Res.Err && x.v > 0L -> {",
+          "(if (flag) \"yes\" else \"no\") + \"!\"",
+          "arr.size",
+          "s.length",
+          "s2.length",
+          "t2.length",
+          "n2.length",
+          "stringDowncase(s).length",
+          "var acc = 0L",
+          "val step = 1L",
+          "var i = 0L",
+          "val k = 2L",
+          "    // !caps: !ffi\n    // extern-c:",
+          "    // export-c:"
+        ))
+          ? (
+            al_bool((!(al_truthy(xarStrContainsP(s, "s.size"))))) &&
+            (
+              al_bool((!(al_truthy(xarStrContainsP(s, "s2.size"))))) &&
+              al_bool((!(al_truthy(xarStrContainsP(s, "error(\"non-exhaustive\")")))))
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Optional external `swiftc -parse` check; emits `[SKIP]` when `swiftc` is unavailable. */
 // local
 /** @param {string} code @caps (!io !fs !exec) @returns {boolean} */
@@ -228,10 +312,12 @@ function xarStSwift(td) {
   const csrc = xarStSkStandaloneSrc();
   const esrc = xarStSkEdgeSrc();
   const msrc = xarStSkMobileSrc();
+  const rsrc = xarStSkRegressSrc();
   const cp = xarParseLisp(csrc);
   const ep = xarParseLisp(esrc);
   const mp = xarParseLisp(msrc);
-  if (((head(cp) === null) || (head(ep) === null) || (head(mp) === null))) {
+  const rp = xarParseLisp(rsrc);
+  if (((head(cp) === null) || (head(ep) === null) || (head(mp) === null) || (head(rp) === null))) {
     return xarStReport("swift-renderer", null, "self-test source parse error");
   } else {
     const [sw1, _d1, _s1, _e1, _l1] = xarRenderProgramSrc(csrc, tail(cp), "swift", null);
@@ -239,6 +325,7 @@ function xarStSwift(td) {
     const [swAnn, _d3, _s3, _e3, _l3] = xarRenderProgramSrc(csrc, tail(cp), "swift", true);
     const [swEdge, _d4, _s4, _e4, _l4] = xarRenderProgramSrc(esrc, tail(ep), "swift", null);
     const [swMob, _d5, _s5, _e5, _l5] = xarRenderProgramSrc(msrc, tail(mp), "swift", null);
+    const [swReg, _d6, _s6, _e6, _l6] = xarRenderProgramSrc(rsrc, tail(rp), "swift", null);
     const det = al_equal(sw1, sw2);
     const bal = (
       al_truthy(xarStSkBalancedP(sw1))
@@ -249,36 +336,41 @@ function xarStSwift(td) {
         )
         : null
     );
-    const coreOk = xarHasAll(
-      sw1,
-      "// Generated by alien-render --lang swift",
-      "/// Counter state struct.",
-      "struct State {",
-      "let count: Int64",
-      "indirect enum Tree {",
-      "case leaf(Int64)",
-      "case node(Tree, Tree)",
-      "enum Option<A> {",
-      "case none",
-      "case some(A)",
-      "typealias PosI64 = Int64 /* refine n: (> n 0) */",
-      "typealias OptUnion = Any? /* String | Int64 */",
-      "func `init`() -> State {",
-      "return State(count: 0)",
-      "private func bump(_ s: State, _ delta: Int64) -> Int64 {",
-      "precondition(delta >= 0, \"requires contract failed\")",
-      "precondition(result >= 0, \"ensures contract failed\")",
-      "switch o {",
-      "case .none:",
-      "case .some(let v) where v > 0:",
-      "if flag {",
-      "if ({\n",
-      "// !caps: !io",
-      "_ `default`: Int64, _ `in`: Int64",
-      "[Int64]",
-      "[String: Int64]",
-      "(String, Int64)",
-      "-> Int64?"
+    const coreOk = (
+      al_truthy(xarHasAll(
+        sw1,
+        "// Generated by alien-render --lang swift",
+        "/// Counter state struct.",
+        "struct State {",
+        "let count: Int64",
+        "indirect enum Tree {",
+        "case leaf(Int64)",
+        "case node(Tree, Tree)",
+        "enum Option<A> {",
+        "case none",
+        "case some(A)",
+        "typealias PosI64 = Int64 /* refine n: (> n 0) */",
+        "typealias OptUnion = Any? /* String | Int64 */",
+        "func `init`() -> State {",
+        "return State(count: 0)",
+        "private func bump(_ s: State, _ delta: Int64) -> Int64 {",
+        "precondition(delta >= 0, \"requires contract failed\")",
+        "precondition(result >= 0, \"ensures contract failed\")",
+        "switch o {",
+        "case .none:",
+        "case .some(let v) where v > 0:",
+        "if flag {",
+        "if ({\n",
+        "// !caps: !io",
+        "_ `default`: Int64, _ `in`: Int64",
+        "_: Int64",
+        "[Int64]",
+        "[String: Int64]",
+        "(String, Int64)",
+        "-> Int64?"
+      ))
+        ? al_bool((!(al_truthy(xarStrContainsP(sw1, "_ _:")))))
+        : null
     );
     const edgeOk = xarHasAll(
       swEdge,
@@ -291,6 +383,7 @@ function xarStSwift(td) {
       "(s2 is State)",
       "case \"a\", \"b\":"
     );
+    const regOk = xarStSwiftRegressOk(swReg);
     const annOk = xarStrContainsP(swAnn, "// Alien: (struct state (count i64))");
     const mobOk = xarHasAll(
       swMob,
@@ -311,7 +404,11 @@ function xarStSwift(td) {
           al_truthy(bal)
             ? (
               al_truthy(coreOk)
-                ? (al_truthy(edgeOk) ? (al_truthy(annOk) ? (al_truthy(mobOk) ? toolOk : null) : null) : null)
+                ? (
+                  al_truthy(edgeOk)
+                    ? (al_truthy(regOk) ? (al_truthy(annOk) ? (al_truthy(mobOk) ? toolOk : null) : null) : null)
+                    : null
+                )
                 : null
             )
             : null
@@ -323,12 +420,13 @@ function xarStSwift(td) {
       ok,
       (
         al_truthy(ok)
-          ? "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI balanced and deterministic"
+          ? "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI/regressions balanced and deterministic"
           : xarStMFlags(
             "det"(det),
             "bal"(bal),
             "core"(coreOk),
             "edge"(edgeOk),
+            "reg"(regOk),
             "ann"(annOk),
             "mob"(mobOk),
             "tool"(toolOk)
@@ -344,10 +442,12 @@ function xarStKotlin(td) {
   const csrc = xarStSkStandaloneSrc();
   const esrc = xarStSkEdgeSrc();
   const msrc = xarStSkMobileSrc();
+  const rsrc = xarStSkRegressSrc();
   const cp = xarParseLisp(csrc);
   const ep = xarParseLisp(esrc);
   const mp = xarParseLisp(msrc);
-  if (((head(cp) === null) || (head(ep) === null) || (head(mp) === null))) {
+  const rp = xarParseLisp(rsrc);
+  if (((head(cp) === null) || (head(ep) === null) || (head(mp) === null) || (head(rp) === null))) {
     return xarStReport("kotlin-renderer", null, "self-test source parse error");
   } else {
     const [kt1, _d1, _s1, _e1, _l1] = xarRenderProgramSrc(csrc, tail(cp), "kotlin", null);
@@ -355,6 +455,7 @@ function xarStKotlin(td) {
     const [ktAnn, _d3, _s3, _e3, _l3] = xarRenderProgramSrc(csrc, tail(cp), "kotlin", true);
     const [ktEdge, _d4, _s4, _e4, _l4] = xarRenderProgramSrc(esrc, tail(ep), "kotlin", null);
     const [ktMob, _d5, _s5, _e5, _l5] = xarRenderProgramSrc(msrc, tail(mp), "kotlin", null);
+    const [ktReg, _d6, _s6, _e6, _l6] = xarRenderProgramSrc(rsrc, tail(rp), "kotlin", null);
     const det = al_equal(kt1, kt2);
     const bal = (
       al_truthy(xarStSkBalancedP(kt1))
@@ -409,6 +510,7 @@ function xarStKotlin(td) {
       "(s2 is State)",
       "\"a\", \"b\" -> {"
     );
+    const regOk = xarStKotlinRegressOk(ktReg);
     const annOk = xarStrContainsP(ktAnn, "// Alien: (struct state (count i64))");
     const mobOk = xarHasAll(
       ktMob,
@@ -428,7 +530,11 @@ function xarStKotlin(td) {
           al_truthy(bal)
             ? (
               al_truthy(coreOk)
-                ? (al_truthy(edgeOk) ? (al_truthy(annOk) ? (al_truthy(mobOk) ? toolOk : null) : null) : null)
+                ? (
+                  al_truthy(edgeOk)
+                    ? (al_truthy(regOk) ? (al_truthy(annOk) ? (al_truthy(mobOk) ? toolOk : null) : null) : null)
+                    : null
+                )
                 : null
             )
             : null
@@ -440,12 +546,13 @@ function xarStKotlin(td) {
       ok,
       (
         al_truthy(ok)
-          ? "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI balanced and deterministic"
+          ? "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI/regressions balanced and deterministic"
           : xarStMFlags(
             "det"(det),
             "bal"(bal),
             "core"(coreOk),
             "edge"(edgeOk),
+            "reg"(regOk),
             "ann"(annOk),
             "mob"(mobOk),
             "tool"(toolOk)
