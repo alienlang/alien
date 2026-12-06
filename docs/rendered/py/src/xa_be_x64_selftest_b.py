@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 36 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1874,4 +1874,168 @@ def xa_be_x64_tramp_clear_err_onto(l_skip, acc):
     __th_7 = cons([4, 10, -1], __th_6)
     __th_8 = cons([72, 11, 0, 10], __th_7)
     return cons([0, l_skip], __th_8)
+
+# Helper: true if any instruction in `ir` has opcode `op`.
+# local
+def xa_be_x64_st_has_op_p(ir, op):
+    if (ir is None):
+        return None
+    elif al_num_eq(head(head(ir)), op):
+        return True
+    else:
+        return xa_be_x64_st_has_op_p(tail(ir), op)
+
+# Unit tests (positive and negative) for generalized dead in-place `movs{b,w,l}q` before equal/narrower stores.
+def xa_be_x64_peep_sext_selftest():
+    p1 = xa_be_x64_liveness_opt(
+        [
+            [135, 2, 0, 0],
+            [145, 32, 2, 2],
+            [14, 6, 1, -4],
+            [148, 11, 0, 6, 1, 0],
+            [135, 0, 11, 0],
+            [136, 7, 0, 2],
+            [21]
+        ]
+    )
+    p2 = xa_be_x64_liveness_opt([[143, 2, 0, 0], [145, 16, 2, 2], [144, 7, 0, 2], [21]])
+    p3 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [43, 7, 6, 2], [21]])
+    n1 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [136, 7, 0, 2], [23, 0, 2], [21]])
+    n2 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [136, 2, 0, 2], [21]])
+    n3 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [3, 7, 0, 2], [21]])
+    n4 = xa_be_x64_liveness_opt([[143, 2, 0, 0], [145, 16, 2, 2], [136, 7, 0, 2], [21]])
+    n5 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [43, 7, 2, 2], [21]])
+    if ((not al_truthy(xa_be_x64_st_has_op_p(p1, 145))) and
+        (not al_truthy(xa_be_x64_st_has_op_p(p2, 145))) and
+        (not al_truthy(xa_be_x64_st_has_op_p(p3, 145))) and
+        al_truthy(xa_be_x64_st_has_op_p(n1, 145)) and
+        al_truthy(xa_be_x64_st_has_op_p(n2, 145)) and
+        al_truthy(xa_be_x64_st_has_op_p(n3, 145)) and
+        al_truthy(xa_be_x64_st_has_op_p(n4, 145)) and
+        al_truthy(xa_be_x64_st_has_op_p(n5, 145))):
+        return True
+    else:
+        raise RuntimeError("x64 selftest: dead movs{b,w,l}q peephole regression")
+
+# Unit tests (positive and negative) for non-zero guarded `bsf`/`bsr` `mov $imm, r11; cmove` elimination.
+def xa_be_x64_peep_ctz_selftest():
+    p1 = xa_be_x64_liveness_opt(
+        [
+            [28, 2, 2],
+            [5, "e", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    )
+    p2 = xa_be_x64_liveness_opt(
+        [
+            [10, 2, 0],
+            [5, "e", ".Lz"],
+            [4, 11, 127],
+            [139, 0, 2],
+            [76, "e", 0, 11],
+            [33, 0, 63],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 64],
+            [21]
+        ]
+    )
+    p3 = xa_be_x64_liveness_opt(
+        [
+            [28, 1, 1],
+            [5, "ne", ".Lhit"],
+            [4, 0, 0],
+            [21],
+            [0, ".Lhit"],
+            [4, 11, 64],
+            [78, 0, 1],
+            [76, "e", 0, 11],
+            [21]
+        ]
+    )
+    n1 = xa_be_x64_liveness_opt(
+        [
+            [28, 2, 2],
+            [5, "ne", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    )
+    n2 = xa_be_x64_liveness_opt(
+        [
+            [28, 6, 6],
+            [5, "e", ".Lmid"],
+            [28, 2, 2],
+            [5, "e", ".Lz"],
+            [0, ".Lmid"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    )
+    n3 = xa_be_x64_liveness_opt(
+        [
+            [28, 6, 6],
+            [5, "e", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    )
+    n4 = xa_be_x64_liveness_opt(
+        [
+            [28, 2, 2],
+            [5, "e", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [23, 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    )
+    n5 = xa_be_x64_liveness_opt(
+        [
+            [28, 1, 1],
+            [5, "ne", ".Lhit"],
+            [7, ".Lhit"],
+            [0, ".Lhit"],
+            [4, 11, 64],
+            [78, 0, 1],
+            [76, "e", 0, 11],
+            [21]
+        ]
+    )
+    if ((not al_truthy(xa_be_x64_st_has_op_p(p1, 76))) and
+        (not al_truthy(xa_be_x64_st_has_op_p(p2, 76))) and
+        (not al_truthy(xa_be_x64_st_has_op_p(p3, 76))) and
+        al_truthy(xa_be_x64_st_has_op_p(n1, 76)) and
+        al_truthy(xa_be_x64_st_has_op_p(n2, 76)) and
+        al_truthy(xa_be_x64_st_has_op_p(n3, 76)) and
+        al_truthy(xa_be_x64_st_has_op_p(n4, 76)) and
+        al_truthy(xa_be_x64_st_has_op_p(n5, 76))):
+        return True
+    else:
+        raise RuntimeError("x64 selftest: non-zero bsf/bsr cmove peephole regression")
 
