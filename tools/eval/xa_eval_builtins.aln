@@ -1980,12 +1980,15 @@
       (xae-mod-add-syms-lex (cdr xs) nlex))))
 
 ;; Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
-;; binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
+;; binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it. The
+;; binder's own name is in scope for its spec, as in its check (`xae-eval-let-bnds-d`): left out, `(let (((lim (i64 p
+;; (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`. Mirrors the compiler's `xa-mod-rw-bnd-pair`.
 (def xae-mod-rw-bnd-pair (b lex env)
   (if (pairp b)
     (let ((lhs (car b)))
       (if (and (pairp lhs) (pairp (cdr lhs)))
-        (cons (car lhs) (cons (xae-mod-rw-type-lex (cadr lhs) (xae-mod-env-tpset env) env lex) (cddr lhs)))
+        (let ((slex (if (and (symbolp (car lhs)) (not (null (car lhs)))) (put lex (string-downcase (str (car lhs))) t) lex)))
+          (cons (car lhs) (cons (xae-mod-rw-type-lex (cadr lhs) (xae-mod-env-tpset env) env slex) (cddr lhs))))
         lhs))
     b))
 

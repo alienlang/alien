@@ -837,12 +837,17 @@
 
 ;; Qualifies the type annotation on a typed `let` binder `((x T) init)` while leaving the bound variable name bare; a
 ;; malformed binder (no type, extra elements, or a dotted tail) keeps its shape so `xa-mac-rw-bnd-type-in` rejects it.
+;; The binder's own name is in scope for its spec, as in the check `xa-ref-rw-let-bnds` / `xa-ref-fold-letstar` emit:
+;; left out, `(let (((lim (i64 p (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`.
 (def xa-mod-rw-bnd-pair (b lex tpset env)
   (if (pairp b)
     (let ((lhs (car b)))
       (if (and (pairp lhs) (pairp (cdr lhs)))
-        (let ((tps (if (null tpset) (xa-nth-safe 11 env) tpset)))
-          (cons (car lhs) (cons (xa-mod-rw-type-lex (nth 1 lhs) tps env lex) (cdr (cdr lhs)))))
+        (let ((tps (if (null tpset) (xa-nth-safe 11 env) tpset))
+              (slex (if (and (symbolp (car lhs)) (not (null (car lhs))))
+                      (xa-avl-put (string-downcase (str (car lhs))) t lex)
+                      lex)))
+          (cons (car lhs) (cons (xa-mod-rw-type-lex (nth 1 lhs) tps env slex) (cdr (cdr lhs)))))
         lhs))
     b))
 
@@ -1395,14 +1400,17 @@
         (t (xa-mtp-mentions-result-p rem))))))
 
 ;; Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
-;; `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly.
+;; `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly. A compound
+;; non-hole `T` (an inline spec, `(? spec)`) heads no type application, so any non-hole `P` makes it a refinement.
 (def xa-mtp-ret-refined-p (rawret env tpset)
   (let* ((t0 (car rawret))
          (p0 (nth 1 rawret))
          (res-is-tp (and (not (null tpset)) (not (null (xa-sb-has-p "result" tpset)))))
          (ment-res (and (null res-is-tp) (xa-mtp-mentions-result-p (list p0)))))
     (cond
-      ((or (null (pairp p0)) (xa-mtp-hole-p p0)) nil)
+      ((xa-mtp-hole-p p0) nil)
+      ((and (pairp t0) (null (xa-mtp-hole-p t0))) t)
+      ((null (pairp p0)) nil)
       ((xa-mtp-hole-p t0) (or ment-res (xa-ret-pred-head-ctx-p p0 (list 'env env))))
       ((symbolp t0)
        (let ((ts (string-downcase (str t0))))
@@ -1417,13 +1425,15 @@
       (t t))))
 
 ;; Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
-;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type.
+;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
+;; heading a refinement goes through `xa-mtp-rtype` with that scope as well: rewritten as a plain type, the module
+;; helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site.
 (def xa-mtp-ret (rawret sc mlex env tpset)
   (cond
     ((xa-mtp-hole-p rawret) (xa-mtp-hole rawret mlex env))
     ((and (pairp rawret) (xa-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))
           (xa-mtp-ret-refined-p rawret env tpset))
-     (list (xa-mtp-type (car rawret) tpset mlex env)
+     (list (xa-mtp-rtype (car rawret) tpset mlex env (xa-avl-put "result" t sc))
            (xa-mtp-expr-tp (nth 1 rawret) (xa-avl-put "result" t sc) mlex env tpset)))
     (t (xa-mtp-rtype rawret tpset mlex env (xa-avl-put "result" t sc)))))
 
@@ -1505,7 +1515,8 @@
          (xa-mtp-bnds-ok (cdr bnds))
          nil)))))
 
-;; rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+;; rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+;; sees the binder itself as well (`xa-mod-rw-bnd-pair`).
 (def xa-mtp-bnds-loop (bnds sc isstar nsc mlex env tpset acc)
   (cond
     ((null (pairp bnds)) (cons (reverse acc) nsc))
@@ -1521,7 +1532,7 @@
                          ((xa-mtp-hole-p lhs) (xa-mtp-hole lhs mlex env))
                          ((pairp lhs)
                           (list (if (xa-mtp-hole-p (car lhs)) (xa-mtp-hole (car lhs) mlex env) (car lhs))
-                            (xa-mtp-rtype (nth 1 lhs) tpset mlex env (if isstar nsc sc))))
+                            (xa-mtp-rtype (nth 1 lhs) tpset mlex env (xa-mtp-bind lhs (if isstar nsc sc)))))
                          (t lhs))))
             (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind lhs nsc) mlex env tpset (cons (list nlhs init) acc))))
          (t (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind b nsc) mlex env tpset (cons b acc))))))))

@@ -2624,7 +2624,9 @@
 ;; Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
 ;; and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
 ;; runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
-;; Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too.
+;; Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
+;; `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
+;; flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
 (def xa-prep-forms-opts (forms0 embed allow-stash)
   (let* ((proper-top (and (pairp forms0) (pairp (cdr forms0)) (not (symbolp (car forms0))) (xa-proper-list-p forms0)))
          (sr (if proper-top
@@ -2643,6 +2645,7 @@
              ((not (equal (fxand flags 4) 0))
               (xa-expand-macros-body modded 0))
              ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
+             ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
              (t modded))))
     (if embed (xa-prep-embed-std expanded) (xa-prep-check-reserved-std expanded))))
 
