@@ -81,9 +81,10 @@ xa_air_rt_w1f_fd_close_routine() ->
             [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
         ],
         [
-            'let*',
-            [[fd, i64, [sar, ['val->i64', fd_v], 3]], [rc, i64, [sys, close, fd]]],
-            [ret, ['fix-word', [shl, rc, 3]]]
+            'let',
+            [[fd, i64, [sar, ['val->i64', fd_v], 3]]],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
+            ['let', [[rc, i64, [sys, close, fd]]], [ret, ['fix-word', [shl, rc, 3]]]]
         ]
     ].
 
@@ -102,14 +103,15 @@ xa_air_rt_w1f_fd_size_routine() ->
             [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
         ],
         [
-            'let*',
+            'let',
+            [[fd, i64, [sar, ['val->i64', fd_v], 3]]],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
             [
-                [fd, i64, [sar, ['val->i64', fd_v], 3]],
-                [st, ptr, [alloca, 48]],
-                [rc, i64, [call, "rt_w1s_stat_fd", fd, st]]
-            ],
-            ['if', ['<', rc, 0], [ret, ['fix-word', [shl, rc, 3]]]],
-            ['let', [[fsize, i64, [load, i64, st, 8]]], [ret, ['fix-word', [shl, fsize, 3]]]]
+                'let*',
+                [[st, ptr, [alloca, 48]], [rc, i64, [call, "rt_w1s_stat_fd", fd, st]]],
+                ['if', ['<', rc, 0], [ret, ['fix-word', [shl, rc, 3]]]],
+                ['let', [[fsize, i64, [load, i64, st, 8]]], [ret, ['fix-word', [shl, fsize, 3]]]]
+            ]
         ]
     ].
 
@@ -139,7 +141,11 @@ xa_air_rt_w1f_fd_pread_routine() ->
                 [rlen, i64, [sar, ['val->i64', len_v], 3]],
                 [off, i64, [sar, ['val->i64', off_v], 3]]
             ],
-            ['if', ['<', off, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+            [
+                'if',
+                ['or', ['<', off, 0], ['u>', fd, 2147483647]],
+                [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+            ],
             ['if', ['<', rlen, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
             ['if', ['==', rlen, 0], [ret, [data, "rt_d_empty"]]],
             ['if', ['u>', rlen, 67108864], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
@@ -202,6 +208,7 @@ xa_air_rt_w1f_fd_pwrite_routine() ->
                 [buf, i64, ['+', co, 16]],
                 [done, i64, 0]
             ],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
             [
                 while,
                 ['<', done, slen],
@@ -246,6 +253,7 @@ xa_air_rt_w1f_fd_write_append_routine() ->
                 [buf, i64, ['+', co, 16]],
                 [done, i64, 0]
             ],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
             [
                 while,
                 ['<', done, slen],
@@ -288,7 +296,11 @@ xa_air_rt_w1f_fd_pread_u8_routine() ->
                 [rlen, i64, [sar, ['val->i64', len_v], 3]],
                 [off, i64, [sar, ['val->i64', off_v], 3]]
             ],
-            ['if', ['or', ['<', off, 0], ['<', rlen, 0]], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+            [
+                'if',
+                ['or', ['<', off, 0], ['<', rlen, 0], ['u>', fd, 2147483647]],
+                [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+            ],
             ['if', ['==', rlen, 0], [ret, [call, "rt_b_u8_vec_make", ['fix-word', 0], ['fix-word', 0]]]],
             ['if', ['u>', rlen, 67108864], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
             [
@@ -366,6 +378,7 @@ xa_air_rt_w1f_fd_pwrite_u8_routine() ->
                         ['or', ['<', boff, 0], ['<', blen, 0], ['u>', ['+', boff, blen], vlen]],
                         [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
                     ],
+                    ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
                     [
                         'let*',
                         [[base, i64, ['+', ['-', bw, 5], 16, boff]], [done, i64, 0]],
@@ -405,6 +418,7 @@ xa_air_rt_w1f_fd_fdatasync_routine() ->
         [
             'let*',
             [[fd, i64, [sar, ['val->i64', fd_v], 3]], [rc, i64, -4]],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
             [while, ['==', rc, -4], ['set!', rc, [sys, fdatasync, fd]]],
             [ret, ['fix-word', [shl, rc, 3]]]
         ]
@@ -427,6 +441,7 @@ xa_air_rt_w1f_fd_ftruncate_routine() ->
         [
             'let*',
             [[fd, i64, [sar, ['val->i64', fd_v], 3]], [sz, i64, [sar, ['val->i64', sz_v], 3]], [rc, i64, -4]],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
             [while, ['==', rc, -4], ['set!', rc, [sys, ftruncate, fd, sz]]],
             [ret, ['fix-word', [shl, rc, 3]]]
         ]
@@ -484,6 +499,7 @@ xa_air_rt_w1f_fd_flock_routine() ->
         [
             'let*',
             [[fd, i64, [sar, ['val->i64', fd_v], 3]], [op, i64, [sar, ['val->i64', op_v], 3]]],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
             ['if', ['or', ['==', op, 0], ['!=', ['and', op, -16], 0]], [ret, ['fix-word', [shl, -22, 3]]]],
             [
                 'let*',
