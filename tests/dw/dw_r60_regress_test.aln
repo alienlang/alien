@@ -1,0 +1,500 @@
+;;; tests/dw/dw_r60_regress_test.aln -- Round-60 AlienDW M2a + M1c adversarial regression suite
+;;; Covers storage syscall error checking, lease fail-closed probing, manifest ref uniqueness,
+;;; ALNDW1 LZ4 zip-bomb & zone-map validation, exec_stream NaN total order / pruning / type checks /
+;;; mailbox isolation, live HTAP CDC duplicate replay / mailbox isolation / non-PK validation, and
+;;; M1c AVX2 vs AArch64 portable edge-case parity.
+
+(import result :as res)
+(import exp.lz4 :as lz4)
+(import exp.db.types :as dbt)
+(import exp.db.store :as dbst)
+(import exp.dw.schema :as s)
+(import exp.dw.column :as c)
+(import exp.dw.format :as f)
+(import exp.dw.storage :as st)
+(import exp.dw.exec_stream :as es)
+(import exp.dw.exec_agg :as ea)
+(import exp.dw.db_bridge :as dwb)
+(import exp.dw.db_cdc_actor :as cdc)
+
+;; Join parent directory and child filename.
+(def- pjoin ((a str) (b str)) -> str (cat a "/" b))
+
+;; Record a group check result and print a diagnostic on failure.
+(def- chk ((name str) (ok bool)) -> i64 (!io)
+  (if ok
+    1
+    (progn
+      (print "FAIL:" name)
+      0)))
+
+;; Build the standard 5-column streaming test schema (ts, uid, reg, amt, qty).
+(def- ev-sc () -> s/DwSchema
+  (match (s/dw-make-schema "ev"
+           (s/dw-pvec-from-list
+             (list (s/make-dwcoldef "ts" (s/DwI64) nil)
+                   (s/make-dwcoldef "uid" (s/DwI64) nil)
+                   (s/make-dwcoldef "reg" (s/DwI32) nil)
+                   (s/make-dwcoldef "amt" (s/DwF64) nil)
+                   (s/make-dwcoldef "qty" (s/DwI32) nil)))
+           (pvec-empty))
+    ((res/Ok x) x)
+    ((res/Err _) (error "ev-sc"))))
+
+;; Build one 5-column event row.
+(def- mk-row ((ts i64) (uid i64) (reg i64) (amt f64) (qty i64)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list
+    (list (s/DwValI64 ts) (s/DwValI64 uid) (s/DwValI32 reg) (s/DwValF64 amt) (s/DwValI32 qty))))
+
+;; Build a single DwStripe from a non-empty list of rows.
+(def- mk-st ((sc s/DwSchema) (rows (list (pvec s/DwVal)))) -> c/DwStripe
+  (pvec-ref (c/dwtable-stripes (c/dw-build-table-from-rows (i64-vec-make 0 0) sc (s/dw-pvec-from-list rows) 0)) 0))
+
+;; Build a 1-column DwI64 schema for crafted ALNDW1 wire tests.
+(def- single-i64-sc () -> s/DwSchema
+  (match (s/dw-make-schema "s1" (s/dw-pvec-from-list (list (s/make-dwcoldef "x" (s/DwI64) nil))) (pvec-empty))
+    ((res/Ok x) x)
+    ((res/Err _) (error "s1"))))
+
+;; Craft a CRC-valid 1-column DwI64 ALNDW1 binary with custom page metadata and zone map bytes.
+(def- craft-i64-alndw1 ((sc s/DwSchema) (rows i64) (payload str) (ulen i64) (pcodec i64) (zm-bytes str)) -> str
+  (let* ((dlen (len payload))
+         (dcrc (bytes-crc32c payload 0 dlen))
+         (pm (bytes-concat (list (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                 (bytes-u64 64) (bytes-u32 dlen) (bytes-u32 ulen)
+                                 (bytes-u32 dcrc) (bytes-u32 rows) (bytes-byte pcodec))))
+         (cm (bytes-concat (list (bytes-byte 0) (bytes-byte pcodec) (bytes-u32 ulen)
+                                 (bytes-byte 0) (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                 (bytes-u32 0) (bytes-u32 1) pm)))
+         (footer (bytes-concat (list (bytes-u64 (s/dwschema-hash sc)) cm zm-bytes (bytes-u32 0))))
+         (foff (fx+ 64 dlen))
+         (flen (len footer))
+         (fcrc (bytes-crc32c footer 0 flen))
+         (hdr-pre (bytes-concat (list (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))
+                                      (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                      (bytes-u32 0) (bytes-u64 rows) (bytes-u32 1) (bytes-u32 2048)
+                                      (bytes-u64 foff) (bytes-u32 flen))))
+         (hcrc (bytes-crc32c hdr-pre 0 44))
+         (hdr (cat hdr-pre (bytes-u32 hcrc) (bytes-u64 0) (bytes-u64 0)))
+         (trl (bytes-concat (list (bytes-u32 flen) (bytes-u32 fcrc) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))))
+    (bytes-concat (list hdr payload footer trl))))
+
+;; Encode one IntZone record into canonical LE bytes.
+(def- enc-iz ((mn i64) (mx i64) (nn i64) (nc i64) (fl i64)) -> str
+  (bytes-concat (list (bytes-byte 0) (bytes-u64 mn) (bytes-u64 mx)
+                      (bytes-u32 nn) (bytes-u32 nc) (bytes-byte (fxand fl 255)) (bytes-byte 0))))
+
+;; Build an n-byte zero string by repeated doubling.
+(def- repeat-zeros ((n i64) (acc str)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n) (repeat-zeros n (cat acc acc))))
+
+;; True iff any filename in xs ends with ".creating".
+(def- has-creating-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((let ((n (len (car xs)))) (and (fx> n 9) (equal (sub (car xs) (fx- n 9) n) ".creating"))) t)
+    (t (has-creating-p (cdr xs)))))
+
+;; Count entries in xs matching valid stripe filename syntax.
+(def- count-stripes ((xs (list str)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (count-stripes (cdr xs) (if (st/dw-valid-stripe-name-p (car xs)) (fx+ acc 1) acc))))
+
+;; Group 1: storage syscall return checks (try-unlink, try-mkdir, safe-readdir, probe-leases-loop).
+(def- test-storage-syscall-and-lease-safety ((wdir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((sc (ev-sc))
+         (tdir (pjoin wdir "g1_t"))
+         (_c (st/dw-create-table! wdir "g1_t" sc (f/LOCK-MODE-M2)))
+         (st1 (mk-st sc (list (mk-row 1000 1 1 5.0 2) (mk-row 1001 2 1 8.0 3))))
+         (_v1 (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 0 (s/dw-pvec-from-list (list st1)) (f/CODEC-NONE)))
+         (_v2 (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 1 (s/dw-pvec-from-list (list st1)) (f/CODEC-NONE)))
+         ;; Unlink failure (EISDIR on .tmp dir) MUST fail closed with DwErrIo.
+         (_od (sys-mkdir (pjoin (pjoin tdir "stripes") "orphan_dir.tmp")))
+         (tmp-eisdir-rej (match (st/dw-cleanup-orphan-tmps! tdir (f/LOCK-MODE-M2))
+                           ((res/Err (s/DwErrIo _)) t) (_ nil)))
+         ;; dw-break-lock! on absent lock MUST return nil (not t!).
+         (break-nil-ok (not (st/dw-break-lock! tdir)))
+         ;; Unlink failure (EISDIR on unreferenced stripe dir) MUST fail closed in vacuum.
+         (_sd (sys-mkdir (pjoin (pjoin tdir "stripes") "s_99_0_0123456789abcdef.alndw")))
+         (sweep-eisdir-rej (match (st/dw-vacuum-online! tdir 10)
+                             ((res/Err (s/DwErrIo _)) t) (_ nil)))
+         ;; Non-ENOENT fd-open failure (EISDIR on lease entry) MUST fail closed AND preserve v_1!
+         (_ld (sys-mkdir (pjoin (pjoin tdir "leases") "l_1_0123456789abcdef.flock")))
+         (lease-failclosed (match (st/dw-vacuum-online! tdir 0)
+                             ((res/Err (s/DwErrIo _)) t) (_ nil)))
+         (v1-preserved (res/ok-p (st/dw-open-manifest tdir 1)))
+         ;; Non-existent warehouse-dir MUST fail closed in dw-create-table! (try-mkdir returns nil).
+         (bad-wh-rej (match (st/dw-create-table! (pjoin wdir "no_such_parent/sub") "x" sc (f/LOCK-MODE-M2))
+                       ((res/Err (s/DwErrIo _)) t) (_ nil)))
+         ;; Regular file occupying leases/ MUST fail closed in ensure-dir-ok (upgrade / vacuum / lease).
+         (tm1 (pjoin wdir "g1_m1file"))
+         (_cm1 (st/dw-create-table! wdir "g1_m1file" sc (f/LOCK-MODE-M1)))
+         (_rn (sys-rename (pjoin tm1 "leases") (pjoin tm1 "leases_bak")))
+         (_wf (bytes-write-file "not-a-dir" (pjoin tm1 "leases") 420))
+         (file-leases-rej (match (st/dw-upgrade-lock-mode! wdir tm1)
+                            ((res/Err (s/DwErrIo _)) t) (_ nil))))
+    (chk "r60-storage-syscall-and-lease-safety"
+         (and tmp-eisdir-rej break-nil-ok sweep-eisdir-rej lease-failclosed
+              v1-preserved bad-wh-rej file-leases-rej))))
+
+;; Group 2: manifest duplicate stripe rejection, orphan staging cleanup, CDC lineage & M1 lease guards.
+(def- test-storage-manifest-hygiene ((wdir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((sc (ev-sc))
+         (tdir (pjoin wdir "g2_t"))
+         (_c (st/dw-create-table! wdir "g2_t" sc (f/LOCK-MODE-M2)))
+         (st1 (mk-st sc (list (mk-row 1000 1 1 5.0 2))))
+         (_v1 (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 0 (s/dw-pvec-from-list (list st1)) (f/CODEC-NONE)))
+         ;; Duplicate stripe reference in CRC-valid ALNDWC1 manifest MUST fail closed!
+         (m1 (match (st/dw-open-manifest tdir 1) ((res/Ok m) m) ((res/Err _) (error "g2-m1"))))
+         (sn0 (pvec-ref (f/dwmanifest-stripes m1) 0))
+         (dup-m (f/make-dwmanifest 2 100 (f/COMMIT-NON-CDC) 0 0 0 sc (s/dw-pvec-from-list (list sn0 sn0)) (pvec-empty)))
+         (dup-bs (match (f/dw-manifest-encode dup-m) ((res/Ok b) b) ((res/Err _) (error "g2-dup"))))
+         (v2p (pjoin (pjoin tdir "snapshots") "v_2.alndwc"))
+         (_wd (bytes-write-file dup-bs v2p 420))
+         (dup-open-rej (match (st/dw-open-manifest tdir 2) ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))
+         (dup-ver-rej (res/err-p (st/dw-verify-table! tdir)))
+         (_ud (sys-unlink v2p))
+         ;; Duplicate dw-create-table! MUST NOT leak an orphan .creating staging directory!
+         (dup-cr-rej (match (st/dw-create-table! wdir "g2_t" sc (f/LOCK-MODE-M2))
+                       ((res/Err (s/DwErrExists _)) t) (_ nil)))
+         (no-creating-leak (not (has-creating-p (sys-readdir wdir))))
+         ;; Failed multi-stripe commit ([valid, invalid]) MUST unlink staged stripe 0!
+         (before-scnt (count-stripes (sys-readdir (pjoin tdir "stripes")) 0))
+         (bad-st (c/make-dwstripe 0 (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (fail-multi (res/err-p (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 1
+                                  (s/dw-pvec-from-list (list st1 bad-st)) (f/CODEC-NONE))))
+         (after-scnt (count-stripes (sys-readdir (pjoin tdir "stripes")) 0))
+         (no-stripe-leak (fx= before-scnt after-scnt))
+         ;; Invalid codec 99 on empty stripe list MUST fail closed.
+         (bad-codec-rej (match (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 1 (pvec-empty) 99)
+                          ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+         ;; CDC delta on unbootstrapped v_0 MUST fail with DwErrNotBootstrapped.
+         (t2 (pjoin wdir "g2_cdc"))
+         (_c2 (st/dw-create-table! wdir "g2_cdc" sc (f/LOCK-MODE-M2)))
+         (unboot-rej (match (st/dw-commit-cdc-delta! wdir t2 (f/LOCK-MODE-M2) 0 (pvec-empty) (pvec-empty)
+                              (f/CODEC-NONE) nil 0 0 0)
+                       ((res/Err (s/DwErrNotBootstrapped _)) t) (_ nil)))
+         ;; Reader lease on M1 table MUST fail with DwErrModeMismatch.
+         (tm1 (pjoin wdir "g2_m1"))
+         (_cm1 (st/dw-create-table! wdir "g2_m1" sc (f/LOCK-MODE-M1)))
+         (m1-lease-rej (match (st/dw-acquire-reader-lease tm1 0)
+                         ((res/Err (s/DwErrModeMismatch _)) t) (_ nil)))
+         ;; Already-M2 dw-upgrade-lock-mode! stays idempotent without touching .commit.lock.
+         (idemp-ep (match (st/dw-upgrade-lock-mode! wdir tdir) ((res/Ok ep) (fx= ep 1)) ((res/Err _) nil))))
+    (chk "r60-storage-manifest-hygiene"
+         (and dup-open-rej dup-ver-rej dup-cr-rej no-creating-leak
+              fail-multi no-stripe-leak bad-codec-rej unboot-rej m1-lease-rej idemp-ep))))
+
+;; Group 3: ALNDW1 LZ4 zip-bomb, CODEC-NONE dlen!=ulen, corrupt zone maps, open-parts handle & reserved bytes.
+(def- test-format-hostile-alndw1 () -> i64 (!io !try)
+  (let* ((s1sc (single-i64-sc))
+         ;; 1. Hostile LZ4 zip-bomb: 1-row DwI64 page declaring ulen=65536 (must be 8!).
+         (z64k (repeat-zeros 65536 (bytes-u64 0)))
+         (z64k-lz4 (match (lz4/block-compress z64k) ((res/Ok b) b) ((res/Err _) (error "lz4"))))
+         (bomb (craft-i64-alndw1 s1sc 1 z64k-lz4 65536 (f/CODEC-LZ4) (enc-iz 0 0 1 0 4)))
+         (bomb-rej (match (f/dw-stripe-open s1sc bomb (f/TrustWarehouse))
+                     ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))
+         ;; 2. Corrupt CODEC-NONE page with dlen=4 != ulen=32 (4 rows DwI64).
+         (short-none (craft-i64-alndw1 s1sc 4 (bytes-u32 0) 32 (f/CODEC-NONE) (enc-iz 0 0 4 0 4)))
+         (short-rej (match (f/dw-stripe-open s1sc short-none (f/TrustWarehouse))
+                      ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))
+         ;; 3. Corrupt zone maps: min > max, wrong row count, wrong zone variant (FltZone on DwI64).
+         (zm-min-gt-max (craft-i64-alndw1 s1sc 1 (bytes-u64 42) 8 (f/CODEC-NONE) (enc-iz 100 10 1 0 4)))
+         (zm-bad-cnt (craft-i64-alndw1 s1sc 1 (bytes-u64 42) 8 (f/CODEC-NONE) (enc-iz 42 42 5 0 4)))
+         (flt-zm (bytes-concat (list (bytes-byte 1) (bytes-u64 0) (bytes-u64 0)
+                                     (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-byte 4) (bytes-byte 0))))
+         (zm-bad-tag (craft-i64-alndw1 s1sc 1 (bytes-u64 42) 8 (f/CODEC-NONE) flt-zm))
+         (zms-rej (and (res/err-p (f/dw-stripe-open s1sc zm-min-gt-max (f/TrustWarehouse)))
+                       (res/err-p (f/dw-stripe-open s1sc zm-bad-cnt (f/TrustWarehouse)))
+                       (res/err-p (f/dw-stripe-open s1sc zm-bad-tag (f/TrustWarehouse)))))
+         ;; 4. Valid stripe opened via dw-stripe-open-parts MUST NOT crash in dw-stripe-decode-col-chunk!
+         (good-bs (craft-i64-alndw1 s1sc 1 (bytes-u64 42) 8 (f/CODEC-NONE) (enc-iz 42 42 1 0 7)))
+         (gl (len good-bs))
+         (hdr (sub good-bs 0 64))
+         (trl (sub good-bs (fx- gl 16) gl))
+         (fl (bytes-u32-at trl 0))
+         (fstr (sub good-bs (fx- (fx- gl 16) fl) (fx- gl 16)))
+         (parts-safe (match (f/dw-stripe-open-parts s1sc hdr trl fstr gl (f/TrustWarehouse))
+                       ((res/Err _) nil)
+                       ((res/Ok h)
+                        (match (res/from-try (xa-try (lambda () -> (res/Result c/DwColChunk s/DwErr)
+                                                       (f/dw-stripe-decode-col-chunk s1sc h 0 0))))
+                          ((res/Ok (res/Err (s/DwErrInvalidArg _))) t)
+                          (_ nil)))))
+         ;; 5. Non-zero reserved bytes in CRC-valid TABLE_META & CURRENT MUST be rejected!
+         (tm-body (bytes-concat (list "ALNDWTM1" (bytes-u32 2) (bytes-u32 1) (bytes-u32 1) (bytes-u64 1))))
+         (tm-bad (cat tm-body (bytes-u32 (f/dw-crc32c tm-body))))
+         (cur-body (bytes-concat (list "ALNDWCR1" (bytes-u64 1) (bytes-u64 1)
+                                       (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u32 0))))
+         (cur-bad (cat cur-body (bytes-u32 (f/dw-crc32c cur-body))))
+         (res-rej (and (res/err-p (f/dw-table-meta-decode tm-bad))
+                       (res/err-p (f/dw-current-decode cur-bad)))))
+    (chk "r60-format-hostile-alndw1" (and bomb-rej short-rej zms-rej parts-safe res-rej))))
+
+;; Group 4: exec_stream Q1 amt zone-map pruning, NaN/+-Inf total-order parity, col validation & mailbox isolation.
+(def- test-stream-q1-and-topn ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((sc (ev-sc))
+         ;; 1. Non-null finite stripe: amt=[5.0, 8.0], min-amt=100.0 MUST prune!
+         (tq (pjoin wdir "g4_q1"))
+         (_cq (st/dw-create-table! wdir "g4_q1" sc (f/LOCK-MODE-M2)))
+         (st-fin (mk-st sc (list (mk-row 1000 1 1 5.0 2) (mk-row 1001 2 1 8.0 3))))
+         (_vq (st/dw-commit-append-codec! wdir tq (f/LOCK-MODE-M2) 0 (s/dw-pvec-from-list (list st-fin)) (f/CODEC-LZ4)))
+         (prune-ok (and (match (es/dw-stream-q1-mmap tq (f/LOCK-MODE-M2) 0 2 3 4 1000 1001 1 100.0 1)
+                          ((res/Ok r) (and (fx= (es/dwstreamq1res-stripes-pruned r) 1)
+                                           (fx= (es/dwstreamq1res-stripes-scanned r) 0)))
+                          ((res/Err _) nil))
+                        (match (es/dw-stream-q1-uring tq (f/LOCK-MODE-M2) 0 2 3 4 1000 1001 1 100.0)
+                          ((res/Ok r) (fx= (es/dwstreamq1res-stripes-pruned r) 1))
+                          ((res/Err _) nil))))
+         ;; 2. NaN / +Inf / -Inf total-order parity across mmap T=1, T=2, verified, and uring!
+         (tn (pjoin wdir "g4_nan"))
+         (_cn (st/dw-create-table! wdir "g4_nan" sc (f/LOCK-MODE-M2)))
+         (st-nan (mk-st sc (list (mk-row 1000 1 1 15.0 2) (mk-row 1001 2 1 (s/dw-f64-nan) 3))))
+         (st-ninf (mk-st sc (list (mk-row 1002 3 1 (s/dw-f64-ninf) 7))))
+         (st-pinf (mk-st sc (list (mk-row 1003 4 1 (s/dw-f64-inf) 11))))
+         (_vn (st/dw-commit-append-codec! wdir tn (f/LOCK-MODE-M2) 0
+                (s/dw-pvec-from-list (list st-nan st-ninf st-pinf)) (f/CODEC-NONE)))
+         (q1-m1 (es/dw-stream-q1-mmap tn (f/LOCK-MODE-M2) 0 2 3 4 1000 1010 1 10.0 1))
+         (q1-m2 (es/dw-stream-q1-mmap-verified tn (f/LOCK-MODE-M2) 0 2 3 4 1000 1010 1 10.0 2))
+         (q1-ur (es/dw-stream-q1-uring tn (f/LOCK-MODE-M2) 0 2 3 4 1000 1010 1 10.0))
+         ;; Expect: st-ninf PRUNED (1); matching rows = 15.0 (qty 2) + NaN (qty 3) + +Inf (qty 11) -> cnt=3, qty=16, sum=NaN!
+         (nan-ok (and (match q1-m1 ((res/Ok r) (and (fx= (es/dwstreamq1res-cnt r) 3) (fx= (es/dwstreamq1res-sum-qty r) 16)
+                                                    (fx= (es/dwstreamq1res-stripes-pruned r) 1)
+                                                    (s/dw-f64-nan-p (es/dwstreamq1res-sum-amt r)))) (_ nil))
+                      (match q1-m2 ((res/Ok r) (and (fx= (es/dwstreamq1res-cnt r) 3) (fx= (es/dwstreamq1res-sum-qty r) 16)
+                                                    (s/dw-f64-nan-p (es/dwstreamq1res-sum-amt r)))) (_ nil))
+                      (match q1-ur ((res/Ok r) (and (fx= (es/dwstreamq1res-cnt r) 3) (fx= (es/dwstreamq1res-sum-qty r) 16)
+                                                    (fx= (es/dwstreamq1res-stripes-pruned r) 1)
+                                                    (s/dw-f64-nan-p (es/dwstreamq1res-sum-amt r)))) (_ nil))
+                      ;; min-amt = NaN matches ONLY the NaN row (qty=3) and prunes both st-ninf and st-pinf!
+                      (match (es/dw-stream-q1-mmap tn (f/LOCK-MODE-M2) 0 2 3 4 1000 1010 1 (s/dw-f64-nan) 1)
+                        ((res/Ok r) (and (fx= (es/dwstreamq1res-cnt r) 1) (fx= (es/dwstreamq1res-sum-qty r) 3)
+                                         (fx= (es/dwstreamq1res-stripes-pruned r) 2)))
+                        (_ nil))))
+         ;; 3. Column index bounds, physical type checks & negative top-n rejection!
+         (checks-ok (and (match (es/dw-stream-q1-mmap tq (f/LOCK-MODE-M2) 99 2 3 4 0 10 1 0.0 1)
+                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                         (match (es/dw-stream-q1-mmap tq (f/LOCK-MODE-M2) 0 0 3 4 0 10 1 0.0 1)
+                           ((res/Err (s/DwErrTypeError _)) t) (_ nil))
+                         (match (es/dw-stream-q1-uring tq (f/LOCK-MODE-M2) 0 2 0 4 0 10 1 0.0)
+                           ((res/Err (s/DwErrTypeError _)) t) (_ nil))
+                         (match (es/dw-stream-group-topn-mmap tq (f/LOCK-MODE-M2) 3 3 2 1)
+                           ((res/Err (s/DwErrTypeError _)) t) (_ nil))
+                         (match (es/dw-stream-group-topn-mmap tq (f/LOCK-MODE-M2) 1 0 2 1)
+                           ((res/Err (s/DwErrTypeError _)) t) (_ nil))
+                         (match (es/dw-stream-group-topn-mmap tq (f/LOCK-MODE-M2) 1 3 -1 1)
+                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))))
+         ;; 4. Order-independent Top-N with NaN across BOTH dense Tier 1 (T=1, T=2) and sparse Tier 2!
+         (tta (pjoin wdir "g4_ta"))
+         (_cta (st/dw-create-table! wdir "g4_ta" sc (f/LOCK-MODE-M2)))
+         (st-ta1 (mk-st sc (list (mk-row 1000 1 1 10.0 1) (mk-row 1001 2 1 20.0 1))))
+         (st-ta2 (mk-st sc (list (mk-row 1002 3 1 (s/dw-f64-nan) 1))))
+         (_vta (st/dw-commit-append-codec! wdir tta (f/LOCK-MODE-M2) 0
+                 (s/dw-pvec-from-list (list st-ta1 st-ta2)) (f/CODEC-NONE)))
+         (tsp (pjoin wdir "g4_sp"))
+         (_csp (st/dw-create-table! wdir "g4_sp" sc (f/LOCK-MODE-M2)))
+         (st-sp (mk-st sc (list (mk-row 1000 0 1 10.0 1) (mk-row 1001 1000000 1 20.0 1)
+                                (mk-row 1002 2000000 1 (s/dw-f64-nan) 1))))
+         (_vsp (st/dw-commit-append-codec! wdir tsp (f/LOCK-MODE-M2) 0 (s/dw-pvec-from-list (list st-sp)) (f/CODEC-NONE)))
+         (topn-nan-ok (and (match (es/dw-stream-group-topn-mmap tta (f/LOCK-MODE-M2) 1 3 2 1)
+                             ((res/Ok xs) (and (fx= (length xs) 2) (fx= (car (car xs)) 3)
+                                               (s/dw-f64-nan-p (cdr (car xs)))
+                                               (fx= (car (car (cdr xs))) 2)))
+                             (_ nil))
+                           (match (es/dw-stream-group-topn-mmap tta (f/LOCK-MODE-M2) 1 3 2 2)
+                             ((res/Ok xs) (and (fx= (length xs) 2) (fx= (car (car xs)) 3)
+                                               (s/dw-f64-nan-p (cdr (car xs)))))
+                             (_ nil))
+                           (match (es/dw-stream-group-topn-mmap tsp (f/LOCK-MODE-M2) 1 3 2 1)
+                             ((res/Ok xs) (and (fx= (length xs) 2) (fx= (car (car xs)) 2000000)
+                                               (s/dw-f64-nan-p (cdr (car xs)))
+                                               (fx= (car (car (cdr xs))) 1000000)))
+                             (_ nil))))
+         ;; 5. Caller mailbox isolation across parallel T=2 Q1 and parallel T=2 dense group-topn!
+         (_sent (send (self) 987654321))
+         (mb-q1-ok (res/ok-p (es/dw-stream-q1-mmap tta (f/LOCK-MODE-M2) 0 2 3 4 1000 1010 1 0.0 2)))
+         (mb-gt-ok (res/ok-p (es/dw-stream-group-topn-mmap tta (f/LOCK-MODE-M2) 1 3 2 2)))
+         (mb-preserved (fx= (recv) 987654321)))
+    (chk "r60-stream-q1-topn-and-mailbox"
+         (and prune-ok nan-ok checks-ok topn-nan-ok mb-q1-ok mb-gt-ok mb-preserved))))
+
+;; Group 5: HTAP durable CDC actor duplicate replay, mailbox isolation, start validation & non-PK CDC row validation.
+(def- test-htap-cdc-regressions ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((dbsc (dbt/make-tableschema 1 "ord" 1 "id"
+                 (list (dbt/make-coldef "id" 'i64 nil "")
+                       (dbt/make-coldef "grp" 'i64 nil "")
+                       (dbt/make-coldef "amt" 'f64 nil ""))
+                 nil 'sync))
+         (ds0 (match (dbst/db-create-table (dbst/db-empty-snap "r60-htap-uuid") dbsc)
+                ((res/Ok x) x) ((res/Err _) (error "db-cr"))))
+         (ds1 (match (dbst/db-snap-put ds0 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 10) (dbt/DbReal 100.0))))
+                ((res/Ok x) x) ((res/Err _) (error "db-p1"))))
+         (btx (dbst/dbsnap-tx-id ds1))
+         ;; 1. Invalid table-name / source-id / incarnation / flush-every MUST fail closed before touching disk!
+         (bad-start-ok (and (match (cdc/dw-htap-durable-start wdir "../escape" ds1 1 42 1 1)
+                              ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                            (match (cdc/dw-htap-durable-start wdir "bad_s0" ds1 1 0 1 1)
+                              ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                            (match (cdc/dw-htap-durable-start wdir "bad_i0" ds1 1 42 0 1)
+                              ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                            (match (cdc/dw-htap-durable-start wdir "bad_fe" ds1 1 42 1 -1)
+                              ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                            (null (sys-stat (pjoin wdir "bad_s0")))))
+         ;; 2. Duplicate / already-applied CDC tx replay MUST NOT increment pending-txs or trigger spurious flush!
+         (hp (match (cdc/dw-htap-durable-start wdir "ord_r60" ds1 1 42 1 1)
+               ((res/Ok p) p) ((res/Err _) (error "hp"))))
+         (tx1 (dwb/make-dwcdctx btx (fx+ btx 1)
+                (list (dwb/make-dwcdcevent (fx+ btx 1) 1
+                        (dwb/CdcPut (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 10) (s/DwValF64 50.0))))))))
+         (p1 (cdc/dw-htap-durable-push-tx hp tx1))
+         (p1-dup (cdc/dw-htap-durable-push-tx hp tx1))
+         (fl-noop (cdc/dw-htap-durable-flush hp))
+         (dup-ok (and (res/ok-p p1) (res/ok-p p1-dup)
+                      (match fl-noop ((res/Ok v) (fx= v 2)) (_ nil))
+                      (match (cdc/dw-htap-durable-stats hp)
+                        ((res/Ok st0) (and (fx= (cdc/dwhtapstats-manifest-ver st0) 2)
+                                           (fx= (cdc/dwhtapstats-total-flushes st0) 1)
+                                           (fx= (cdc/dwhtapstats-pending-txs st0) 0)))
+                        (_ nil))))
+         ;; 3. Caller mailbox isolation across durable HTAP RPC clients!
+         (_sent (send (self) 555123456))
+         (mb-st-ok (res/ok-p (cdc/dw-htap-durable-stats hp)))
+         (mb-ag-ok (res/ok-p (cdc/dw-htap-durable-query-agg hp 1 2)))
+         (mb-cn-ok (match (cdc/dw-htap-durable-query-count hp 1 10 10) ((res/Ok c) (fx= c 2)) (_ nil)))
+         (mb-kept (fx= (recv) 555123456))
+         ;; 4. Non-PK NotNull / type-mismatch CdcPut MUST be rejected fail-closed!
+         (hsc (match (st/dw-open-head-manifest (pjoin wdir "ord_r60") (f/LOCK-MODE-M2))
+                ((res/Ok m) (f/dwmanifest-schema m)) ((res/Err _) (error "hsc"))))
+         (bad-null-tx (dwb/make-dwcdctx (fx+ btx 1) (fx+ btx 2)
+                        (list (dwb/make-dwcdcevent (fx+ btx 2) 1
+                                (dwb/CdcPut (s/dw-pvec-from-list (list (s/DwValI64 3) (s/DwValNull) (s/DwValF64 1.0))))))))
+         (bad-ty-tx (dwb/make-dwcdctx (fx+ btx 1) (fx+ btx 2)
+                      (list (dwb/make-dwcdcevent (fx+ btx 2) 1
+                              (dwb/CdcPut (s/dw-pvec-from-list (list (s/DwValI64 3) (s/DwValI64 10) (s/DwValStr "bad"))))))))
+         (nonpk-rej (and (match (dwb/dw-cdc-collapse-tx hsc bad-null-tx)
+                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                         (match (dwb/dw-cdc-collapse-tx hsc bad-ty-tx)
+                           ((res/Err (s/DwErrTypeError _)) t) (_ nil))
+                         (res/err-p (cdc/dw-htap-durable-push-tx hp bad-ty-tx))))
+         (_stop (cdc/dw-htap-durable-stop hp)))
+    (chk "r60-htap-cdc-regressions"
+         (and bad-start-ok dup-ok mb-st-ok mb-ag-ok mb-cn-ok mb-kept nonpk-rej))))
+
+;; Populate i32-vec with INT32_MIN/MAX/-1/0/1 edges for M1c AVX2 vs portable parity.
+(def- fill-i32-edge ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n)
+    v
+    (let ((x (cond ((fx= (fxmod i 5) 0) -2147483648)
+                   ((fx= (fxmod i 5) 1) 2147483647)
+                   ((fx= (fxmod i 5) 2) -1)
+                   ((fx= (fxmod i 5) 3) 0)
+                   (t 1))))
+      (fill-i32-edge (i32-vec-set v i x) (fx+ i 1) n))))
+
+;; Verify i32-vec-filter-range and i32-vec-mask-range across tail lanes 0..36.
+(def- check-i32-tails ((n i64)) -> bool
+  (if (fx> n 36)
+    t
+    (let* ((v (fill-i32-edge (i32-vec-make n 0) 0 n))
+           (s1 (i32-vec-filter-range v 0 n -2147483648 0))
+           (s2 (i32-vec-filter-range v 0 n 1 2147483647))
+           (m1 (i32-vec-mask-range v 0 n -2147483648 0))
+           (ok (and (fx= (fx+ (i32-vec-len s1) (i32-vec-len s2)) n)
+                    (fx= (u8-vec-len m1) (fxshr (fx+ n 7) 3)))))
+      (if ok (check-i32-tails (fx+ n 1)) nil))))
+
+;; Group 6: M1c AVX2 vs AArch64 portable parity (tail lanes, 4096/4097 boundary, NaN/Inf/INT64_MIN, OOB mask).
+(def- test-m1c-simd-edges () -> i64 (!io !try)
+  (let* ((tails-ok (check-i32-tails 0))
+         (v4096 (i32-vec-make 4096 7))
+         (v4097 (i32-vec-make 4097 7))
+         (bnd-ok (and (fx= (i32-vec-len (i32-vec-filter-range v4096 0 4096 7 7)) 4096)
+                      (fx= (i32-vec-len (i32-vec-filter-range v4097 0 4097 7 7)) 4097)))
+         (fv (f64-vec-make 60 1.0))
+         (om (u8-vec-from-list (list 0 0 0 0 0 0 0 16)))
+         (oob-ok (and (res/err-p (res/from-try (xa-try (lambda () -> u8-vec (f64-vec-mask-filter fv om 0 0 0.0 2.0)))))
+                      (res/err-p (res/from-try (xa-try (lambda () -> u8-vec (f64-vec-mask-filter fv om 0 1 0.0 2.0)))))
+                      (res/err-p (res/from-try (xa-try (lambda () -> f64 (f64-vec-mask-dot fv fv om 0)))))))
+         (bmin (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                   (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 128))))
+         (bmax (bytes-concat (list (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                                   (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 127))))
+         (ks (bytes-to-i64-vec (cat bmin bmax bmin bmax) 0 4))
+         (hr (i64-vec-hash-sum ks (f64-vec-from-list (list 1.0 2.0 3.0 4.0)) 0 4))
+         (raw64-ok (and (fx= (i64-vec-len (car hr)) 2) (f64= (f64-vec-sum (cdr hr)) 10.0)))
+         ;; Unaligned CRC32C slices match exact Castagnoli vector.
+         (crc-ok (and (fx= (bytes-crc32c "x123456789y" 1 9) 3808858755)
+                      (fx= (bytes-crc32c "xxxxxxx123456789" 7 9) 3808858755))))
+    (chk "r60-m1c-simd-edges" (and tails-ok bnd-ok oob-ok raw64-ok crc-ok))))
+
+;; Build a 2-column (k: i64, v: f64) schema for dense stale-zonemap tests.
+(def- kv-sc () -> s/DwSchema
+  (match (s/dw-make-schema "kv"
+           (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwF64) nil)))
+           (pvec-empty))
+    ((res/Ok x) x)
+    ((res/Err _) (error "kv-sc"))))
+
+;; Craft a 1-row 2-column ALNDW1 stripe with lying IntZone [0..10] on k while actual k payload is 999!
+(def- craft-stale-zm-kv ((sc s/DwSchema)) -> str
+  (let* ((k-pay (bytes-u64 999))
+         (v-pay (bytes-from-tvec (f64-vec-from-list (list 42.0)) 0 1))
+         (pm0 (bytes-concat (list (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u64 64) (bytes-u32 8) (bytes-u32 8)
+                                  (bytes-u32 (bytes-crc32c k-pay 0 8)) (bytes-u32 1) (bytes-byte 0))))
+         (pm1 (bytes-concat (list (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u64 72) (bytes-u32 8) (bytes-u32 8)
+                                  (bytes-u32 (bytes-crc32c v-pay 0 8)) (bytes-u32 1) (bytes-byte 0))))
+         (cm0 (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-u32 8)
+                                  (bytes-byte 0) (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u32 0) (bytes-u32 1) pm0)))
+         (cm1 (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-u32 8)
+                                  (bytes-byte 0) (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+                                  (bytes-u32 0) (bytes-u32 1) pm1)))
+         (zm0 (enc-iz 0 10 1 0 7))
+         (zm1 (bytes-concat (list (bytes-byte 1) v-pay v-pay (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-byte 7) (bytes-byte 0))))
+         (footer (bytes-concat (list (bytes-u64 (s/dwschema-hash sc)) cm0 cm1 zm0 zm1 (bytes-u32 0) (bytes-u32 0))))
+         (flen (len footer))
+         (fcrc (bytes-crc32c footer 0 flen))
+         (hdr-pre (bytes-concat (list (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))
+                                      (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                      (bytes-u32 0) (bytes-u64 1) (bytes-u32 2) (bytes-u32 2048)
+                                      (bytes-u64 80) (bytes-u32 flen))))
+         (hdr (cat hdr-pre (bytes-u32 (bytes-crc32c hdr-pre 0 44)) (bytes-u64 0) (bytes-u64 0)))
+         (trl (bytes-concat (list (bytes-u32 flen) (bytes-u32 fcrc) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))))
+    (bytes-concat (list hdr k-pay v-pay footer trl))))
+
+;; Group 4b: stale/corrupt zone-map key outside [base..base+span) MUST fail closed in dense T=1 and T=2!
+(def- test-stream-stale-zonemap ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((sc (kv-sc))
+         (tk (pjoin wdir "g4_stalezm"))
+         (_ck (st/dw-create-table! wdir "g4_stalezm" sc (f/LOCK-MODE-M2)))
+         (sbs (craft-stale-zm-kv sc))
+         (nm1 "s_1_0_0123456789abcdef.alndw")
+         (nm2 "s_1_1_fedcba9876543210.alndw")
+         (_w1 (bytes-write-file sbs (pjoin (pjoin tk "stripes") nm1) 420))
+         (_w2 (bytes-write-file sbs (pjoin (pjoin tk "stripes") nm2) 420))
+         (m1 (f/make-dwmanifest 1 100 (f/COMMIT-NON-CDC) 0 0 0 sc (s/dw-pvec-from-list (list nm1 nm2)) (pvec-empty)))
+         (m1bs (match (f/dw-manifest-encode m1) ((res/Ok b) b) ((res/Err _) (error "stale-m1"))))
+         (_wm (bytes-write-file m1bs (pjoin (pjoin tk "snapshots") "v_1.alndwc") 420))
+         (t1-rej (match (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 1)
+                   ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))
+         (t2-rej (match (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 2)
+                   ((res/Err (s/DwErrCorrupt _)) t) (_ nil))))
+    (chk "r60-stream-stale-zonemap-failclosed" (and t1-rej t2-rej))))
+
+;; Run all 7 Round-60 adversarial regression suites and exit 0 iff every group passes.
+(def main () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((wdir (cat "/tmp/alien_dw_r60_" (str (sys-time-ns))))
+         (_mk (sys-mkdir wdir))
+         (p1 (test-storage-syscall-and-lease-safety wdir))
+         (p2 (test-storage-manifest-hygiene wdir))
+         (p3 (test-format-hostile-alndw1))
+         (p4 (test-stream-q1-and-topn wdir))
+         (p4b (test-stream-stale-zonemap wdir))
+         (p5 (test-htap-cdc-regressions wdir))
+         (p6 (test-m1c-simd-edges))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 p6))))))))
+    (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 7 PASS")
+    (if (fx= tot 7) 0 1)))
