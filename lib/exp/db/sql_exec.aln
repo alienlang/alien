@@ -6,7 +6,7 @@
     sql-normalize pg-select-text sql-param-count sql-returning-query sql-describe-query
     WTok make-wtok wtok-kind wtok-text wtok-lo wtok-hi
     sql-w7-lex sql-w7-route-p sql-w7-words sql-w7-param-count sql-w7-literal sql-w7-inline-params
-    sql-w7-tok-src sql-w7-join sql-w7-replace sql-w7-idents)
+    sql-w7-tok-src sql-w7-join sql-w7-replace sql-w7-idents sql-w7-alter-target)
   (import result :as res)
   (import exp.sql :as sql)
   (import exp.sql_parse :as p)
@@ -18,10 +18,17 @@
   ;; Parsed command and the validated INSERT/RETURNING source spans.
   (struct SqlCommand (stmt p/Stmt) (body str) (returning str))
 
+  ;; True when s holds "ilike" in any letter case at or after byte i (allocation-free prefilter: ILIKE is a
+  ;; case-insensitive keyword, so iLike or ILike must be rewritten too).
+  (def- has-ilike-ci-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx> (fx+ i 5) n) nil)
+      ((and (fx= (fxor (byte s i) 32) 105) (w7-ci-eq s i (fx+ i 5) "ilike")) t)
+      (t (has-ilike-ci-p s (fx+ i 1) n))))
+
   ;; Replace bare ILIKE keyword tokens with LIKE (outside quotes/comments) when present.
   (def- rewrite-ilike ((src str)) -> str
-    (if (and (fx< (string-find src "ilike" 0) 0) (fx< (string-find src "ILIKE" 0) 0)
-             (fx< (string-find src "Ilike" 0) 0))
+    (if (not (has-ilike-ci-p src 0 (len src)))
       src
       (rewrite-ilike-loop src (lex/lex src) 0 0 nil)))
 
@@ -320,6 +327,8 @@
            ((sql-hidden-table-p name) (res/Err (dbt/DbErrUnsupported "reserved SQL relation name")))
            ((name-taken-p (map-keys (st/dbsnap-name-to-id snap)) (string-downcase name))
             (if ifne (res/Ok tx) (res/Err (dbt/DbErrSql "table already exists"))))
+           ((view-name-taken-p snap (string-downcase name))
+            (if ifne (res/Ok tx) (res/Err (dbt/DbErrSql (cat "relation " name " already exists (a view)")))))
            ((or (null pk) (not (null query)) (fx> (len cols) 128))
             (res/Err (dbt/DbErrUnsupported "CREATE TABLE requires explicit columns and one integer PRIMARY KEY (128 columns max)")))
            (t
@@ -329,6 +338,35 @@
                (register-table tx (dbt/make-tableschema (free-table-id snap 1) name 1
                                                        (car spec) (cdr spec) nil 'local))))))))
       (_ (res/Err (dbt/DbErrSql "expected CREATE TABLE")))))
+
+  ;; True when lowercase name low is a view in __aliendb_w7_catalog: tables and views share one namespace, and the
+  ;; view expansion of db-sql-query would otherwise keep answering reads of a same-named table from the view.
+  (def- view-name-taken-p ((snap st/DbSnap) (low str)) -> bool
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (and (not (null cid)) (view-row-p (st/db-snap-all-rows snap cid) low))))
+
+  ;; True when any catalog row registers view low (kind "view", case-insensitive name).
+  (def- view-row-p ((rows (list dbt/DbRow)) (low str)) -> bool
+    (and (not (null rows))
+         (or (match (dbt/dbrow-vals (car rows))
+               ((vec _ (dbt/DbText k) (dbt/DbText n) _ _) (and (equal k "view") (equal (string-downcase n) low)))
+               (_ nil))
+             (view-row-p (cdr rows) low))))
+
+  ;; Physical table name that the latest ALTER TABLE of logical table low (lowercase) redirected it to, or nil when
+  ;; low was never altered. Every write path that looks a table up by its SQL name must honor it, or its rows land
+  ;; in the stale pre-ALTER table that no read sees.
+  (def sql-w7-alter-target ((snap st/DbSnap) (low str)) -> (? str)
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) nil (alter-target-loop (st/db-snap-all-rows snap cid) low nil))))
+
+  ;; Fold of sql-w7-alter-target: the spec of the last ("alter", low) catalog row.
+  (def- alter-target-loop ((rows (list dbt/DbRow)) (low str) (cur (? str))) -> (? str)
+    (if (null rows) cur
+      (alter-target-loop (cdr rows) low
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc)) (if (and (equal k "alter") (equal (string-downcase n) low)) spc cur))
+          (_ cur)))))
 
   ;; Rewrite only grammar tokens outside quoted strings and comments. SQLite requires LIMIT before OFFSET.
   (def sql-normalize ((src str) (postgres bool)) -> (res/Result str str)

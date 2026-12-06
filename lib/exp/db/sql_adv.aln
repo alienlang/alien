@@ -355,12 +355,14 @@
       ((equal (string-downcase (dbt/coldef-name (car cols))) name) i)
       (t (col-pos (cdr cols) name (fx+ i 1)))))
 
-  ;; Look up a table case-insensitively in snap.
+  ;; Look up a table case-insensitively in snap, following an ALTER TABLE redirect to the live physical table.
   (def- find-table ((snap st/DbSnap) (name str)) -> (res/Result st/TableData dbt/DbErr)
-    (let ((names (st/dbsnap-name-to-id snap)))
-      (if (has names name) (st/db-table-by-name snap name)
-        (let ((actual (find-ci-name (map-keys names) name)))
-          (st/db-table-by-name snap actual)))))
+    (let ((names (st/dbsnap-name-to-id snap))
+          (alt (se/sql-w7-alter-target snap (string-downcase name))))
+      (cond
+        ((not (null alt)) (st/db-table-by-name snap alt))
+        ((has names name) (st/db-table-by-name snap name))
+        (t (st/db-table-by-name snap (find-ci-name (map-keys names) name))))))
 
   ;; Return the first table name matching target case-insensitively.
   (def- find-ci-name ((names (list str)) (target str)) -> str

@@ -209,6 +209,77 @@ async function main() {
     assert.deepEqual(delRows, [['3', 'Beta']]);
     await sender.simple('DROP VIEW nd_w8_v');
     console.log('[PASS] Node raw PG wire verified RETURNING, ALTER TABLE, VIEW, ILIKE, DISTINCT ON');
+
+    // 5. R56 regressions: transactional LISTEN/UNLISTEN, per-transaction NOTIFY dedup, DISTINCT ON positions,
+    //    view/table namespace and dependencies, COPY FROM and UPSERT into ALTER TABLE shadow tables.
+    const drained = async () => { await listener.simple('SELECT 1'); return listener.notifications.splice(0).map((n) => `${n.channel}:${n.payload}`); };
+    const expectErr = async (w, sql, re) => {
+      let err = null;
+      try { await w.simple(sql); } catch (e) { err = e; }
+      assert(err && re.test(err.message), `expected ${re} from ${sql}, got ${err && err.message}`);
+    };
+    await listener.simple('BEGIN'); await listener.simple('LISTEN r56_a'); await listener.simple('ROLLBACK');
+    await listener.simple('BEGIN'); await listener.simple('SAVEPOINT s'); await listener.simple('LISTEN r56_b');
+    await listener.simple('ROLLBACK TO SAVEPOINT s'); await listener.simple('COMMIT');
+    await listener.simple('LISTEN r56_c');
+    await listener.simple('BEGIN'); await listener.simple('UNLISTEN r56_c'); await listener.simple('ROLLBACK');
+    await sender.simple("NOTIFY r56_a, 'a'"); await sender.simple("NOTIFY r56_b, 'b'"); await sender.simple("NOTIFY r56_c, 'c'");
+    assert.deepEqual(await drained(), ['r56_c:c'], 'rolled-back LISTEN/UNLISTEN must not change the channel set');
+    await listener.simple('BEGIN'); await listener.simple('LISTEN r56_d'); await listener.simple("NOTIFY r56_d, 'self'");
+    assert.deepEqual(await drained(), [], 'LISTEN inside a transaction must wait for COMMIT');
+    await listener.simple('COMMIT');
+    assert.deepEqual(await drained(), ['r56_d:self'], 'committed LISTEN hears its own transaction NOTIFY');
+    await sender.simple('BEGIN'); await sender.simple("NOTIFY r56_d, 'dup'"); await sender.simple("NOTIFY r56_d, 'dup'");
+    await sender.simple("NOTIFY r56_d, 'other'"); await sender.simple("SELECT pg_notify('r56_d', 'dup')"); await sender.simple('COMMIT');
+    assert.deepEqual(await drained(), ['r56_d:dup', 'r56_d:other'], 'identical NOTIFYs in one transaction are delivered once');
+    await listener.simple('BEGIN');
+    await sender.simple("NOTIFY r56_d, 'held'");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await listener.simple('SELECT 1');
+    assert.equal(listener.notifications.length, 0, 'notifications are held while the listener is inside a transaction block');
+    await listener.simple('COMMIT');
+    assert.deepEqual(listener.notifications.splice(0).map((n) => n.payload), ['held'], 'held notification delivered at block end');
+    await listener.simple('UNLISTEN *');
+    await sender.simple('CREATE TABLE r56_don (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)');
+    await sender.simple('INSERT INTO r56_don VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 5), (5, 2, 50)');
+    assert.deepEqual(sender.rows(await sender.simple('SELECT DISTINCT ON (a) a, b FROM r56_don ORDER BY 1, 2 DESC')), [['1', '30'], ['2', '50']]);
+    assert.deepEqual(sender.rows(await sender.simple('SELECT DISTINCT ON (1) a, b FROM r56_don ORDER BY a, b DESC LIMIT 1 OFFSET 1')), [['2', '50']]);
+    assert.deepEqual(sender.rows(await sender.simple('SELECT DISTINCT ON (a) b FROM r56_don ORDER BY a, 1 DESC')), [['30'], ['50']]);
+    await expectErr(sender, 'SELECT DISTINCT ON (a) a, b FROM r56_don ORDER BY a LIMIT 1+1', /LIMIT\/OFFSET/);
+    await expectErr(sender, 'SELECT DISTINCT ON (3) a, b FROM r56_don', /position 3 is not in select list/);
+    assert.deepEqual(sender.rows(await sender.simple("UPDATE r56_don SET b = b WHERE id = 1 AND 'X' iLike 'x' RETURNING id")), [['1']]);
+    await sender.simple('CREATE TABLE r56_base (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)');
+    await sender.simple('INSERT INTO r56_base VALUES (1, 2, 3)');
+    await sender.simple('CREATE VIEW r56_v AS SELECT id, b FROM r56_base');
+    await sender.simple('CREATE VIEW r56_vv AS SELECT b FROM r56_v');
+    await expectErr(sender, 'CREATE TABLE r56_v (id INTEGER PRIMARY KEY, b INTEGER)', /already exists/);
+    await expectErr(sender, 'ALTER TABLE r56_base DROP COLUMN b', /view depends on it/);
+    await expectErr(sender, 'DROP VIEW r56_v', /other views depend on it/);
+    assert.deepEqual(sender.rows(await sender.simple('SELECT b FROM r56_vv')), [['3']]);
+    await sender.simple('DROP VIEW r56_vv'); await sender.simple('DROP VIEW r56_v');
+    await sender.simple('ALTER TABLE r56_base DROP COLUMN b');
+    await sender.simple("ALTER TABLE r56_base ADD COLUMN c TEXT DEFAULT 'dflt'");
+    sender.socket.write(frame('Q', z('COPY r56_base (id, a) FROM STDIN')));
+    for (;;) {
+      const [tag] = await sender.message();
+      if (tag === 'G') { sender.socket.write(frame('d', Buffer.from('2\t20\n'))); sender.socket.write(frame('c')); }
+      assert.notEqual(tag, 'E', 'COPY into an altered table failed');
+      if (tag === 'Z') break;
+    }
+    await sender.simple("INSERT INTO r56_base VALUES (3, 30, 'x') ON CONFLICT (id) DO UPDATE SET a = 99");
+    await sender.simple("INSERT INTO r56_base VALUES (1, 10, 'y') ON CONFLICT (id) DO UPDATE SET a = 99");
+    assert.deepEqual(sender.rows(await sender.simple('SELECT id, a, c FROM r56_base ORDER BY id')),
+      [['1', '99', 'dflt'], ['2', '20', 'dflt'], ['3', '30', 'x']], 'COPY/UPSERT rows must land in the altered table');
+    await sender.simple('CREATE TABLE "r56.x" (id INTEGER PRIMARY KEY, body TEXT)');
+    await sender.simple('CREATE TABLE r56 (id INTEGER PRIMARY KEY, "x.body" TEXT)');
+    await sender.simple(`INSERT INTO "r56.x" VALUES (1, 'apple'), (2, 'pear')`);
+    await sender.simple(`INSERT INTO r56 VALUES (1, 'pear'), (2, 'apple')`);
+    await sender.simple('CREATE FTS INDEX r56_i1 ON "r56.x" (body)');
+    await sender.simple('CREATE FTS INDEX r56_i2 ON r56 ("x.body")');
+    assert.deepEqual(sender.rows(await sender.simple(`SELECT id FROM "r56.x" WHERE fts_match(body, 'apple')`)), [['1']]);
+    assert.deepEqual(sender.rows(await sender.simple(`SELECT id FROM r56 WHERE fts_match("x.body", 'apple')`)), [['2']],
+      'FTS cache entries of "r56.x".body and r56."x.body" must not collide');
+    console.log('[PASS] Node raw PG wire verified R56 LISTEN/NOTIFY, DISTINCT ON, view and ALTER TABLE regressions');
   } finally {
     await listener.close();
     await sender.close();

@@ -326,9 +326,20 @@
   (def- view-name-set ((vs (list (pair str str))) (acc (map str bool))) -> (map str bool)
     (if (null vs) acc (view-name-set (cdr vs) (put acc (car (car vs)) t))))
 
+  ;; True when lowercase name low equals some table name in names (case-insensitive).
+  (def- table-name-ci-p ((names (list str)) (low str)) -> bool
+    (and (not (null names)) (or (equal (string-downcase (car names)) low) (table-name-ci-p (cdr names) low))))
+
+  ;; Views of vs whose names collide with no physical table: a same-named table (left by a database written before
+  ;; CREATE TABLE refused view names) wins, so reads see the same rows that writes change.
+  (def- drop-table-named-views ((vs (list (pair str str))) (names (list str)) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (if (null vs) (reverse acc)
+      (drop-table-named-views (cdr vs) names (if (table-name-ci-p names (car (car vs))) acc (cons (car vs) acc)))))
+
   ;; Expand catalog views referenced by query-sql as topologically ordered prepended CTEs, respecting CTE shadowing.
   (def- expand-views-sql ((snap st/DbSnap) (sql str)) -> str
-    (let ((vs0 (w7-views snap)))
+    (let ((vs0 (drop-table-named-views (w7-views snap) (map-keys (st/dbsnap-name-to-id snap)) nil)))
       (if (null vs0) sql
         (let* ((tok-r (lex-safe sql))
                (qctes (match tok-r
