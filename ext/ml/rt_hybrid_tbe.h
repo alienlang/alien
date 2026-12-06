@@ -156,15 +156,26 @@ static bool ht_copy_backing(void *dst, const void *src, const HtMap *m, size_t n
            ht_fail(e, "ERR_IO", "hybrid backing I/O fault (SIGBUS)");
 }
 
-/* Only wait for this cache's DMA and scatter, not unrelated work enqueued
- * after it. Bound the wait when a preceding collective may be stalled. */
+/* Wait for the recorded event, not later work on the stream. Only active
+ * NCCL groups can impose a deadline; queued compute alone may take longer. */
 static bool ht_wait_event(RtState *st, CUevent event, const char *op, HtError e) {
-    HtState *hs = st->hybrid_tbe_state;
-    int64_t limit = 5000, start = dist_now_ms();
+    int64_t limit = 5000;
+    bool has_nccl = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         const RtDistGroup *pg = &g_dist_groups[i];
-        if (pg->active && pg->is_nccl && pg->timeout_ms > limit) limit = pg->timeout_ms;
+        if (pg->active && pg->is_nccl) {
+            has_nccl = true;
+            if (pg->timeout_ms > limit) limit = pg->timeout_ms;
+        }
     }
+    if (!has_nccl) {
+        CUresult r = st->cu.cuEventSynchronize(event);
+        if (r == CUDA_SUCCESS) return true;
+        st->poisoned = true;
+        return ht_cuda_error(e, op, r);
+    }
+    HtState *hs = st->hybrid_tbe_state;
+    int64_t start = dist_now_ms();
     limit = rt_nccl_timeout_override(limit);
     for (unsigned poll = 0; ; ++poll) {
         CUresult r = hs->event_query(event);
@@ -401,8 +412,10 @@ static size_t ht_offset_start(const RtSlot *ix) {
 
 /* Fence just the producer prefix, not independent dense work after it.
  * The caller must join other streams' producers onto the active stream, as
- * for other tensor verbs. A stream-setting RPC invalidates the prefix.
- * Host dedup needs index bytes now, so wait only for the index DMA event. */
+ * for other tensor verbs. With a nonblocking user stream, the caller must
+ * also ensure legacy-stream uploads have completed before using the IDs.
+ * A stream-setting RPC invalidates the prefix. Host dedup needs index bytes
+ * now, so wait only for the index DMA event. */
 static bool ht_read_indices(RtState *st, const RtSlot *ix, const RtSlot *os, HtError e) {
     HtState *hs = st->hybrid_tbe_state;
     RtCudaStreamsState *ss = st->streams_state;
