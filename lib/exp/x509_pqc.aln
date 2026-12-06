@@ -10,6 +10,7 @@
   (import result :as r)
   (import exp.crypto :as crypto)
   (import exp.crypto_mldsa :as mldsa)
+  (import exp.crypto_sha3 :as sha3)
   (import exp.pem :as pem)
   (export mldsa-oid mldsa-oid->level mldsa-kind mldsa-kind->level
           mldsa-pk-len mldsa-sk-len mldsa-sig-len
@@ -67,9 +68,9 @@
   (def mldsa-sig-len ((level i64)) -> i64
     (case level ((44) 2420) ((65) 3309) ((87) 4627) (else 0)))
 
-  ;; Final OID content byte (0x11..0x13) for a valid level.
+  ;; Final OID content byte (0x11..0x13) for a valid level, 0 otherwise.
   (def- oid-last-byte ((level i64)) -> i64
-    (case level ((44) 17) ((65) 18) (else 19)))
+    (case level ((44) 17) ((65) 18) ((87) 19) (else 0)))
 
   ;; True for the three FIPS 204 parameter sets.
   (def- valid-level? ((level i64)) -> bool
@@ -139,10 +140,12 @@
   ;; 3. AlgorithmIdentifier and SubjectPublicKeyInfo
   ;; ---------------------------------------------------------------------------
 
-  ;; DER AlgorithmIdentifier SEQUENCE { id-ml-dsa-* } with parameters ABSENT (13 bytes).
+  ;; DER AlgorithmIdentifier SEQUENCE { id-ml-dsa-* } with parameters ABSENT (13 bytes), "" for an invalid level.
   (def mldsa-alg-id-der ((level i64)) -> str
-    (der-wrap 48 (der-wrap 6 (cat (bytes-byte 96) (bytes-byte 134) (bytes-byte 72) (bytes-byte 1) (bytes-byte 101)
-                                  (bytes-byte 3) (bytes-byte 4) (bytes-byte 3) (bytes-byte (oid-last-byte level))))))
+    (if (not (valid-level? level))
+      ""
+      (der-wrap 48 (der-wrap 6 (cat (bytes-byte 96) (bytes-byte 134) (bytes-byte 72) (bytes-byte 1) (bytes-byte 101)
+                                  (bytes-byte 3) (bytes-byte 4) (bytes-byte 3) (bytes-byte (oid-last-byte level)))))))
 
   ;; Strictly parse an ML-DSA AlgorithmIdentifier occupying s[pos..end): exact OID bytes, parameters absent.
   (def- parse-alg-id-at ((s str) (pos i64) (end i64)) -> (r/Result i64 str)
@@ -298,27 +301,43 @@
                          ((r/Err e) (r/Err e))
                          ((r/Ok k) (decode-pkcs8-tail der (tlv-ve kt) (tlv-ve seq) ver k))))))))))))))))
 
-  ;; Validate optional [0] attributes and (version 1 only) a [1] publicKey that must match the derived key.
+  ;; Validate the RFC 5958 tail: at most one optional [0] attributes, then (version 1 only) an optional [1] publicKey.
   (def- decode-pkcs8-tail ((der str) (pos i64) (end i64) (ver i64) (k MldsaPrivKey)) -> (r/Result MldsaPrivKey str)
+    (if (and (fx< pos end) (fx= (byte der pos) 160))
+      (match (read-tlv der pos end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok at) (decode-pkcs8-pub der (tlv-ve at) end ver k)))
+      (decode-pkcs8-pub der pos end ver k)))
+
+  ;; True when pk is the FIPS 204 public key bound into sk (rho prefix and tr = SHAKE256(pk, 64)).
+  (def- pk-matches-sk? ((pk str) (sk str)) -> bool
+    (and (fx>= (len sk) 128) (fx>= (len pk) 32)
+         (crypto/ct-eq (sub sk 0 32) (sub pk 0 32))
+         (crypto/ct-eq (sub sk 64 128) (sha3/shake256 pk 64))))
+
+  ;; Validate an optional version-1 [1] publicKey ending the PrivateKeyInfo; it must match the private key.
+  (def- decode-pkcs8-pub ((der str) (pos i64) (end i64) (ver i64) (k MldsaPrivKey)) -> (r/Result MldsaPrivKey str)
     (cond
       ((fx= pos end) (r/Ok k))
-      ((fx= (byte der pos) 160)
-       (match (read-tlv der pos end)
-         ((r/Err e) (r/Err e))
-         ((r/Ok at) (decode-pkcs8-tail der (tlv-ve at) end ver k))))
       ((and (fx= ver 1) (fx= (byte der pos) 129))
        (match (expect-exact der pos end 129 "[1] publicKey")
          ((r/Err e) (r/Err e))
          ((r/Ok pt)
-          (let ((pk (sub der (fx+ (tlv-vs pt) 1) (tlv-ve pt))))
-            (cond
-              ((not (fx= (fx- (tlv-ve pt) (tlv-vs pt)) (fx+ 1 (mldsa-pk-len (mldsaprivkey-level k)))))
-               (r/Err "x509_pqc: PKCS#8 publicKey length mismatch"))
-              ((not (fx= (byte der (tlv-vs pt)) 0)) (r/Err "x509_pqc: PKCS#8 publicKey has unused bits"))
-              ((fx= (len (mldsaprivkey-pk k)) 0)
-               (r/Ok (make-mldsaprivkey (mldsaprivkey-level k) (mldsaprivkey-seed k) (mldsaprivkey-sk k) pk)))
-              ((equal pk (mldsaprivkey-pk k)) (r/Ok k))
-              (t (r/Err "x509_pqc: PKCS#8 publicKey does not match private key")))))))
+          (cond
+            ((not (fx= (fx- (tlv-ve pt) (tlv-vs pt)) (fx+ 1 (mldsa-pk-len (mldsaprivkey-level k)))))
+             (r/Err "x509_pqc: PKCS#8 publicKey length mismatch"))
+            ((not (fx= (byte der (tlv-vs pt)) 0)) (r/Err "x509_pqc: PKCS#8 publicKey has unused bits"))
+            (t
+             (let ((pk (sub der (fx+ (tlv-vs pt) 1) (tlv-ve pt))))
+               (cond
+                 ((fx> (len (mldsaprivkey-pk k)) 0)
+                  (if (crypto/ct-eq pk (mldsaprivkey-pk k))
+                    (r/Ok k)
+                    (r/Err "x509_pqc: PKCS#8 publicKey does not match private key")))
+                 ((pk-matches-sk? pk (mldsaprivkey-sk k))
+                  (r/Ok (make-mldsaprivkey (mldsaprivkey-level k) (mldsaprivkey-seed k) (mldsaprivkey-sk k) pk)))
+                 (t (r/Err "x509_pqc: PKCS#8 publicKey does not match private key")))))))))
+      ((fx= (byte der pos) 160) (r/Err "x509_pqc: duplicate or misplaced PKCS#8 [0] attributes"))
       (t (r/Err "x509_pqc: trailing bytes in PKCS#8 PrivateKeyInfo"))))
 
   ;; ---------------------------------------------------------------------------
