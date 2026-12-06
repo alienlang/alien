@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 211 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2313,12 +2313,22 @@ function xaTrOwnKs(ks, ctx, acc) {
  * abstract check copy per template, and every reachable monomorphized instance, appended in order.
  */
 function xaTrPassB(forms, ctx0) {
-  const ctx = xaTrCollectSigs(forms, xaTrCollectDmetas(forms, ctx0));
+  return xaTrPassBX(forms, null, ctx0);
+}
+
+/**
+ * Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
+ * table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
+ * defining unit checked them), and only the instances reached from this unit's code are emitted.
+ */
+function xaTrPassBX(forms, extra, ctx0) {
+  const ctx = xaTrCollectSigs(((extra === null) ? forms : xaAppendFast(forms, extra)), xaTrCollectDmetas(forms, ctx0));
   const _col = xaTrChkCollisions(xaAvlKeysStk([ctx], null), ctx);
   const r = xaTrRwTop(forms, ctx, [null, null, 0n], null);
   const d = xaTrDrain(nth(1n, r), ctx, null);
   const seen = nth(0n, tail(d));
-  return xaTrAuthMod(xaAppendFast(nth(0n, r), head(d)), ctx, xaTrSpecOwnerKs(xaAvlKeysStk([seen], null), seen, null));
+  const out = xaAppendFast(nth(0n, r), head(d));
+  return xaTrAuthMod(((extra === null) ? out : xaAppendFast(out, xaTgxChkStubs(out, extra, ctx))), ctx, xaTrSpecOwnerKs(xaAvlKeysStk([seen], null), seen, null));
 }
 
 /** Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation. */
@@ -2480,32 +2490,54 @@ function xaMacSeedMetas(ms, stbl, alltp) {
  * incremental `.xao` builds.
  */
 function xaExpandMacrosSeeded(forms0, ifm) {
-  if ((ifm === null)) {
-    return xaExpandMacros(forms0);
+  return head(xaExpandMacrosSeededX(forms0, ifm, null, null, null));
+}
+
+/**
+ * Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
+ * (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
+ * the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
+ */
+function xaExpandMacrosSeededX(forms0, ifm, tgen, privmap, planP) {
+  if (((ifm === null) && (tgen === null))) {
+    return xaTgxExpandPlain(forms0, privmap, planP);
   } else if (((xaMacTopNeedsP(forms0) === null) &&
     (xaTaHasAliasP(forms0, ifm) === null) &&
     (xaTrNeedsP(forms0) === null) &&
-    (xaTrIfmNeedsP(ifm) === null))) {
-    return forms0;
+    (xaTrIfmNeedsP(ifm) === null) &&
+    (tgen === null))) {
+    return cons(forms0, null);
   } else {
-    const _pre = xaModChkPrivsPre(forms0);
-    const need = al_or(xaTrNeedsP(forms0), () => xaTrIfmNeedsP(ifm));
-    const pa = (al_truthy(need) ? xaTrPassA(forms0, xaTrSeedCtx(ifm, null)) : null);
-    const forms = xaExpandTypeAliasesIf((al_truthy(need) ? head(pa) : forms0), ifm);
-    const seed = xaMacSeedMetas(ifm, null, null);
-    const alltp = (() => {
-      const h = xaAvlGet("__all_tparams", seed);
-      if ((h === null)) {
-        return null;
-      } else {
-        return tail(h);
-      }
-    })();
-    const st1 = xaMacCollectHdrs(forms, seed, alltp);
-    const stbl = xaMacCollectBodies(forms, st1);
-    const res0 = xaMacExpandTopLoop(forms, stbl, cons(1n, xaMacUsedNames(forms, null)), null);
-    return xaModEnforcePrivsOpts((al_truthy(need) ? xaTrPassB(res0, tail(pa)) : res0), null);
+    const pre = xaExpandSeededPreB(forms0, ifm, al_bool((!(tgen === null))));
+    const res0 = head(pre);
+    const pa = tail(pre);
+    const lk = ((al_truthy(planP) && al_truthy(pa)) ? tail(xaTgxPlan(res0, privmap)) : null);
+    const imp = ((pa === null) ? null : xaTgxInject(res0, ifm, tgen));
+    return cons(xaModEnforcePrivsOpts(((pa === null) ? res0 : xaTrPassBX(res0, imp, tail(pa))), null), lk);
   }
+}
+
+/**
+ * Seeded expansion up to (not including) trait Pass B: `(res0 . pa)`, with `pa` the Pass A result or nil;
+ * `force` runs the trait passes even for a unit whose own forms and interface metas need none.
+ */
+function xaExpandSeededPreB(forms0, ifm, force_2) {
+  const _pre = xaModChkPrivsPre(forms0);
+  const need = (al_truthy(force_2) ? force_2 : al_or(xaTrNeedsP(forms0), () => xaTrIfmNeedsP(ifm)));
+  const pa = (al_truthy(need) ? xaTrPassA(forms0, xaTrSeedCtx(ifm, null)) : null);
+  const forms = xaExpandTypeAliasesIf((al_truthy(need) ? head(pa) : forms0), ifm);
+  const seed = xaMacSeedMetas(ifm, null, null);
+  const alltp = (() => {
+    const h = xaAvlGet("__all_tparams", seed);
+    if ((h === null)) {
+      return null;
+    } else {
+      return tail(h);
+    }
+  })();
+  const st1 = xaMacCollectHdrs(forms, seed, alltp);
+  const stbl = xaMacCollectBodies(forms, st1);
+  return cons(xaMacExpandTopLoop(forms, stbl, cons(1n, xaMacUsedNames(forms, null)), null), pa);
 }
 
 /**

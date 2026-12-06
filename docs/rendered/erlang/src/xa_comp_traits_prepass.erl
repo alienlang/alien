@@ -3229,10 +3229,11 @@ xa_shake_mod_opts(Mod, Force, IncludeStdRoots) ->
                 false -> nil
             end,
             Tfn = xa_cmod_trace_fn(Mod),
-            Stds = case ((not (Tfn =:= nil orelse Tfn =:= [])) andalso (al_len(Tfn) > 0)) of
+            Stds1 = case ((not (Tfn =:= nil orelse Tfn =:= [])) andalso (al_len(Tfn) > 0)) of
                 true -> al_cons("xa-std-json-str", Stds0);
                 false -> Stds0
             end,
+            Stds = xa_append_fast(xa_tgx_keep(Mod), Stds1),
             R0 = xa_shake_seed_names(Stds, Funs, nil, nil),
             Roots = Exps,
             case (Roots =:= nil orelse Roots =:= []) of

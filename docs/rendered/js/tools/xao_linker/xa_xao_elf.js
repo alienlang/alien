@@ -1616,7 +1616,10 @@ function xalPackPhdrAlign(flags, off, vaddr, filesz, memsz, palign) {
   );
 }
 
-/** Register packed definitions into the symbol map, preserving wire order and offset diagnostics. */
+/**
+ * Register packed definitions into the symbol map, preserving wire order and offset diagnostics; a COMDAT template
+ * instance keeps its first definition (`xal-check-dup-syms` already verified every duplicate agrees).
+ */
 /** @param {string} defsBin @param {bigint} pos @param {bigint} n @param {bigint} baseVa @param {bigint} secLen @param {string} objId @param {string} kind @param {XalIntmap} symVa @returns {readonly unknown[]} */
 function xalRegDefsLoop(defsBin, pos, n, baseVa, secLen, objId, kind, symVa) {
   if ((pos >= n)) {
@@ -1638,7 +1641,11 @@ function xalRegDefsLoop(defsBin, pos, n, baseVa, secLen, objId, kind, symVa) {
           bytesConcat(["Object ", objId, ": ", kind, " ", sym_2, " offset ", al_str(defOff), " out of range"])
         ];
       } else {
-        return xalRegDefsLoop(defsBin, s1, n, baseVa, secLen, objId, kind, mapPut(symVa, sym_2, al_wrap((baseVa + defOff))));
+        return xalRegDefsLoop(defsBin, s1, n, baseVa, secLen, objId, kind, (
+          (al_truthy(xalComdatSymP(sym_2)) && symVa.has(sym_2))
+            ? symVa
+            : mapPut(symVa, sym_2, al_wrap((baseVa + defOff)))
+        ));
       }
     }
   }
@@ -2440,7 +2447,10 @@ function xalHasXcloSym(syms) {
   }
 }
 
-/** Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map! */
+/**
+ * Scan xclo-defs-bin in forward object order (last-defun-wins, except first-wins for a COMDAT template instance),
+ * inserting ONLY syms needed in need-map!
+ */
 /** @param {string} xbin @param {bigint} pos @param {bigint} n @param {bigint} cva @param {bigint} cdataLen @param {XalStrset} needMap @param {XalIntmap} symVa @returns {XalIntmap} */
 function xalScanXcloDefsLoop(xbin, pos, n, cva, cdataLen, needMap, symVa) {
   if ((pos >= n)) {
@@ -2453,7 +2463,7 @@ function xalScanXcloDefsLoop(xbin, pos, n, cva, cdataLen, needMap, symVa) {
     const s1 = al_wrap((s0 + slen));
     if (((off < 0n) || (al_wrap((off + 16n)) > cdataLen))) {
       throw new Error("xclo def offset out of range");
-    } else if (al_truthy(needMap.get(sym_2))) {
+    } else if ((al_truthy(needMap.get(sym_2)) && (!(al_truthy(xalComdatSymP(sym_2)) && symVa.has(sym_2))))) {
       return xalScanXcloDefsLoop(xbin, s1, n, cva, cdataLen, needMap, mapPut(symVa, sym_2, al_wrap((cva + off))));
     } else {
       return xalScanXcloDefsLoop(xbin, s1, n, cva, cdataLen, needMap, symVa);
@@ -3405,10 +3415,12 @@ function xalParseRelSym(sym_2) {
 }
 
 /** Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set. */
-/** @param {string} kind @param {string} fn @param {bigint} oi @param {XalIntmap} objUchk @param {XalOwnermaskmap} allUexp */
-function xalCheckOneUniq(kind, fn, oi, objUchk, allUexp) {
+/** @param {string} kind @param {string} fn @param {bigint} oi @param {XalIntmap} objUchk @param {XalOwnermaskmap} allUexp @param {XalIntmap} ownUexp */
+function xalCheckOneUniq(kind, fn, oi, objUchk, allUexp, ownUexp) {
   const exp = allUexp.get(fn);
   if ((exp === null)) {
+    return null;
+  } else if (((stringFind(fn, "__xat_", 0n) >= 0n) && ownUexp.has(fn) && (!(al_eq(kind, sym("clo")))))) {
     return null;
   } else if (al_eq(kind, sym("clo"))) {
     return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2");
@@ -3426,28 +3438,28 @@ function xalCheckOneUniq(kind, fn, oi, objUchk, allUexp) {
 }
 
 /** Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT. */
-/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {XalIntmap} objUchk @param {XalOwnermaskmap} allUexp */
-function xalCheckObjUniqRels(rbin, pos, n, oi, objUchk, allUexp) {
+/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {XalIntmap} objUchk @param {XalOwnermaskmap} allUexp @param {XalIntmap} ownUexp */
+function xalCheckObjUniqRels(rbin, pos, n, oi, objUchk, allUexp, ownUexp) {
   if ((pos >= n)) {
     return null;
   } else {
     const [sym_2, npos] = xalReadStrAt(rbin, pos);
     const parsed = xalParseRelSym(sym_2);
     if ((parsed === null)) {
-      return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp);
+      return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp, ownUexp);
     } else {
       const kind = al_at(parsed, 0n);
       const raw = al_at(parsed, 1n);
       const alt = al_at(parsed, 2n);
-      const e1 = xalCheckOneUniq(kind, raw, oi, objUchk, allUexp);
+      const e1 = xalCheckOneUniq(kind, raw, oi, objUchk, allUexp, ownUexp);
       if (al_truthy(e1)) {
         return e1;
       } else {
-        const e2 = (al_truthy(alt) ? xalCheckOneUniq(kind, alt, oi, objUchk, allUexp) : null);
+        const e2 = (al_truthy(alt) ? xalCheckOneUniq(kind, alt, oi, objUchk, allUexp, ownUexp) : null);
         if (al_truthy(e2)) {
           return e2;
         } else {
-          return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp);
+          return xalCheckObjUniqRels(rbin, npos, n, oi, objUchk, allUexp, ownUexp);
         }
       }
     }
@@ -3469,7 +3481,7 @@ function xalVerifyUniqLinksLoop(iobjs, allUexp) {
       return xalVerifyUniqLinksLoop(tail(iobjs), allUexp);
     } else {
       const objUchk = xalUnpackU64Map(al_at(obj, 17n));
-      const err = xalCheckObjUniqRels(rbin, 0n, rlen, oi, objUchk, allUexp);
+      const err = xalCheckObjUniqRels(rbin, 0n, rlen, oi, objUchk, allUexp, xalUnpackU64Map(al_at(obj, 16n)));
       if (al_truthy(err)) {
         return err;
       } else {
@@ -3521,13 +3533,15 @@ function xalCollectCapInfo(iobjs, allCexp, anyEe, anyPic) {
  * whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
  * escape and fails closed.
  */
-/** @param {string} kind @param {string} fn @param {bigint} oi @param {boolean} objEe @param {XalIntmap} objCchk @param {XalOwnermaskmap} allCexp */
-function xalCheckOneCap(kind, fn, oi, objEe, objCchk, allCexp) {
+/** @param {string} kind @param {string} fn @param {bigint} oi @param {boolean} objEe @param {XalIntmap} objCchk @param {XalOwnermaskmap} allCexp @param {XalIntmap} ownCexp */
+function xalCheckOneCap(kind, fn, oi, objEe, objCchk, allCexp, ownCexp) {
   const exp = allCexp.get(fn);
   const raw = objCchk.get(fn);
   if (((!(raw === null)) && (!al_truthy(xalCchkMaskValidP(raw))))) {
     return ("Link error: invalid CAP_CHECKED mask for " + fn);
   } else if (((exp === null) || (head(exp) === oi))) {
+    return null;
+  } else if (((stringFind(fn, "__xat_", 0n) >= 0n) && ownCexp.has(fn))) {
     return null;
   } else {
     const cmask = tail(exp);
@@ -3543,28 +3557,28 @@ function xalCheckOneCap(kind, fn, oi, objEe, objCchk, allCexp) {
 }
 
 /** Verify cross-unit capability masks and reject effectful closure escapes without !dyn. */
-/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {boolean} objEe @param {XalIntmap} objCchk @param {XalOwnermaskmap} allCexp */
-function xalCheckObjCapRels(rbin, pos, n, oi, objEe, objCchk, allCexp) {
+/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {boolean} objEe @param {XalIntmap} objCchk @param {XalOwnermaskmap} allCexp @param {XalIntmap} ownCexp */
+function xalCheckObjCapRels(rbin, pos, n, oi, objEe, objCchk, allCexp, ownCexp) {
   if ((pos >= n)) {
     return null;
   } else {
     const [sym_2, npos] = xalReadStrAt(rbin, pos);
     const parsed = xalParseRelSym(sym_2);
     if ((parsed === null)) {
-      return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
+      return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp, ownCexp);
     } else {
       const kind = al_at(parsed, 0n);
       const raw = al_at(parsed, 1n);
       const alt = al_at(parsed, 2n);
-      const e1 = xalCheckOneCap(kind, raw, oi, objEe, objCchk, allCexp);
+      const e1 = xalCheckOneCap(kind, raw, oi, objEe, objCchk, allCexp, ownCexp);
       if (al_truthy(e1)) {
         return e1;
       } else {
-        const e2 = (al_truthy(alt) ? xalCheckOneCap(kind, alt, oi, objEe, objCchk, allCexp) : null);
+        const e2 = (al_truthy(alt) ? xalCheckOneCap(kind, alt, oi, objEe, objCchk, allCexp, ownCexp) : null);
         if (al_truthy(e2)) {
           return e2;
         } else {
-          return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp);
+          return xalCheckObjCapRels(rbin, npos, n, oi, objEe, objCchk, allCexp, ownCexp);
         }
       }
     }
@@ -3587,7 +3601,7 @@ function xalVerifyCapLinksLoop(iobjs, allCexp) {
     } else {
       const objEe = al_at(obj, 20n);
       const objCchk = xalUnpackU64Map(al_at(obj, 19n));
-      const err = xalCheckObjCapRels(rbin, 0n, rlen, oi, objEe, objCchk, allCexp);
+      const err = xalCheckObjCapRels(rbin, 0n, rlen, oi, objEe, objCchk, allCexp, xalUnpackU64Map(al_at(obj, 18n)));
       if (al_truthy(err)) {
         return err;
       } else {
@@ -3634,7 +3648,12 @@ function xalLinkXaoObjectsWithThreshStaged(objs, outElf, bssSize, workers, venee
       null,
       (bindOk(isA64(archErr), xalDetectArch(objs)))(
         iobjs(xalIdxList(objs, 0n, null)),
-        failIf(al_or(xalVerifyUniqLinks(iobjs), () => xalVerifyCapLinks(iobjs))),
+        failIf(
+          al_or(
+            xalCheckDupSyms(iobjs),
+            () => al_or(xalVerifyUniqLinks(iobjs), () => xalVerifyCapLinks(iobjs))
+          )
+        ),
         tlay(xalP1LayoutText(iobjs, isA64, veneerThresh)),
         failIf(al_at(tlay, 12n)),
         toffsMap(al_at(tlay, 0n)),

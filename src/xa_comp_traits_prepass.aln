@@ -1909,7 +1909,9 @@
                  (list "xa-std-parse-lisp" "xa-std-format-sexp" "xa-std-format-program" "xa-std-sort-keys" "xa-std-f64-parse")
                  nil))
              (tfn (xa-cmod-trace-fn mod))
-             (stds (if (and (not (null tfn)) (> (len tfn) 0)) (cons "xa-std-json-str" stds0) stds0))
+             (stds1 (if (and (not (null tfn)) (> (len tfn) 0)) (cons "xa-std-json-str" stds0) stds0))
+             ;; Wave-T14: linked private functions a sibling's template instance calls stay roots.
+             (stds (xa-append-fast (xa-tgx-keep mod) stds1))
              (r0 (xa-shake-seed-names stds funs nil nil))
              (roots exps))
         (if (null roots)
