@@ -251,21 +251,21 @@
       (vis-nearest-ref-loop val pool nil 0.0)))
 
   ;; Builds a verbal comparison note for an out-of-window positive value relative to drawn-refs.
+  ;; Compact (narrow-panel) notes omit the ratio, since the row already prints the value.
   (def- vis-verbal-note (val win drawn-refs above-verb below-verb compact)
     (let ((ref (vis-pick-ref val drawn-refs)))
       (if (null ref)
-        (if compact "gap too large for linear" "gap too large to show on a linear chart")
+        "gap too large to show on a linear chart"
         (let* ((rv (at ref 0))
                (rlbl (at ref 1))
                (above (f64> val (cdr win)))
                (mult (ml-fmt-x2 (if above (f64/ val rv) (f64/ rv val))))
-               (verb (if above above-verb below-verb))
-               (tail (cond
-                       ((and compact above) "too large for linear")
-                       (compact "too small for linear")
-                       (above "gap too large for a linear chart")
-                       (t "too small for a linear chart"))))
-          (cat mult " " verb " " rlbl " " (u-mdot) " " tail)))))
+               (verb (if above above-verb below-verb)))
+          (cond
+            ((and compact above) "too large to show on a linear chart")
+            (compact "too small to show on a linear chart")
+            (above (cat mult " " verb " " rlbl " " (u-mdot) " gap too large for a linear chart"))
+            (t (cat mult " " verb " " rlbl " " (u-mdot) " too small for a linear chart")))))))
 
   ;; Builds a panel subtitle noting verbal rows within panel width bounds, leaving base-sub untouched when none exist.
   (def- vis-panel-subtitle (base-sub verbal-names dir-label compact compact-reason mdot-sep)
