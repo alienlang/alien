@@ -879,12 +879,21 @@ static uint32_t ht_update_simd(uint8_t *row, const float *g, uint32_t dim, bool 
 }
 #endif
 
+/* A row whose pooled gradient is all (+-)zero updates no weight, so it skips sqrtf and lr / denom:
+ * computing them anyway raised FE_INVALID on a negative or -Inf stored accumulator and FE_OVERFLOW on
+ * a subnormal eps, killing an FP-trapping daemon on a row it leaves untouched. The accumulator still
+ * takes the (zero) mean square, as on CUDA. */
 static void ht_bwd_row(const HtTable *t, uint8_t *row, const float *g, float lr, float eps) {
     float ss = 0.0f, acc;
-    for (uint32_t d = 0; d < t->dim; ++d) ss += g[d] * g[d];
+    bool active = false;
+    for (uint32_t d = 0; d < t->dim; ++d) {
+        ss += g[d] * g[d];
+        active |= g[d] != 0.0f;
+    }
     memcpy(&acc, row + t->stride - 4, 4);
     acc += ss * (1.0f / (float)t->dim);
     memcpy(row + t->stride - 4, &acc, 4);
+    if (!active) return;
     float denom = sqrtf(acc) + eps;
     float step = lr / denom;
     bool fast = isfinite(step) && step != 0.0f;
