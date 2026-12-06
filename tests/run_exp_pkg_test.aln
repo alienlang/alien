@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cfd] ...
 ;;;   (default: all)
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
+;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
@@ -3790,6 +3791,37 @@
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_cheb_review" "tests/exp_cheb_review_test.aln" "CHEB_REVIEW_OK")
     (cheb-edge repo-dir alien tmp-dir)))
 
+;; Lock the complete binary state transcript across compiler modes, heaps, cores and ISAs.
+(def- cfd-marker () -> str
+  "CFD_OK 7204334144bc20e0cc1e659b1fcbb218c329a11e3fe33e2bb474aba72b950e91")
+
+;; Exercise the eight-band code path both on one CPU and on eight CPUs.
+(def- run-cfd-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((ts (sh/which "taskset")) (bin (sh/path-join tmp-dir "cfd_cores"))
+         (eight (and (not (null ts)) (fx= (at (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" "true") "") 0) 0))))
+    (if (not eight)
+      (progn (print "[SKIP] exp.cfd 1-core vs 8-core parity: taskset or CPUs 0-7 unavailable") tally)
+      (->> tally
+        (run-marker-check repo-dir "exp.cfd core parity build -O2"
+          (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_cfd_test.aln" "--bin" bin) nil nil)
+        (run-marker-check repo-dir "exp.cfd serial and eight bands on 1 CPU" (list ts "-c" "0" bin "--call" "main") nil (cfd-marker))
+        (run-marker-check repo-dir "exp.cfd serial and eight bands on 8 CPUs" (list ts "-c" "0-7" bin "--call" "main") nil (cfd-marker))))))
+
+;; Compile the pure modules and run the analytical and malformed-input suites with pinned transcripts.
+(def- run-cfd ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((args (list "--strict-types" "--caps" "none")) (suite "tests/exp_cfd_test.aln"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir (list "cfd_limits" "cfd_lbm" "cfd_ns" "cfd"))
+      (run-modes repo-dir alien "exp.cfd continuum and projection oracles" suite args (cfd-marker) (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_cfd" suite (cfd-marker))
+      (run-modes repo-dir alien "exp.cfd MAC seed and elongated-grid regressions" "tests/exp_cfd_ns_regress_test.aln" args
+        "CFD_NS_REGRESS_OK 7 cases" (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_cfd_ns_regress" "tests/exp_cfd_ns_regress_test.aln" "CFD_NS_REGRESS_OK 7 cases")
+      (run-cfd-cores repo-dir alien tmp-dir)
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.cfd 56,000 validation trials" "tests/exp_cfd_edge_test.aln" args
+        (list "main") "CFD_EDGE_OK 56000 trials, zero raises, 1747 finite valid cases" (mem-limits 33554432 536870912 0) (list 'o2 'o2gc)))))
+
 ;; Marker of the pinned exp.quant digest shared by every mode, target and core count.
 (def- quant-digest-marker () -> str
   "QUANT_DIGEST=ba086b4f0f6a38b98ad62ae6c0a5019bd178ab9f702d22b9d8f7015999e288c2 DIGEST_OK")
@@ -4049,8 +4081,9 @@
          (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir t85) t85))
          (t87 (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86))
          (t88 (if (or all-p (equal section "jsonschema")) (run-jsonschema repo-dir alien tmp-dir t87) t87))
-         (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88)))
-    (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89)))
+         (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88))
+         (cf (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89)))
+    (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -4360,7 +4393,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "all" "pkg" "fs" "pure" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "all" "pkg" "fs" "pure" "cfd" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -4438,7 +4471,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cfd] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

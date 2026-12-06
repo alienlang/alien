@@ -1,0 +1,453 @@
+;;; Incompressible, low-Mach-number flow in lattice units (dx = dt = 1).
+
+(module exp.cfd_lbm
+  (export LbmState lbmstate-nx lbmstate-ny lbmstate-populations
+          LbmCollision BGK MRT LbmBoundary Periodic Walls Cavity InletOutlet
+          LbmFields lbmfields-density lbmfields-ux lbmfields-uy lbmfields-vorticity
+          lbmfields-mass lbmfields-energy lbmfields-drag lbmfields-lift
+          cfd-lbm-init cfd-lbm-seed cfd-lbm-step cfd-lbm-step-par cfd-lbm-run cfd-lbm-fields cfd-lbm-max-divergence)
+  (import result :as r)
+  (import exp.cfd_limits :as c)
+
+  ;; MRT uses fixed non-hydrodynamic rates and shares BGK's viscosity (tau - 1/2) / 3.
+  (data LbmCollision (BGK) (MRT))
+
+  ;; Walls wrap x, Cavity closes x, and InletOutlet uses stationary horizontal walls.
+  (data LbmBoundary (Periodic) (Walls (speed f64)) (Cavity (speed f64)) (InletOutlet (speed f64) (density f64)))
+
+  ;; The constructor is private. Each population occupies a contiguous plane in E,N,W,S,NE,NW,SW,SE order after rest.
+  (struct LbmState (nx int) (ny int) (boundary LbmBoundary) (collision LbmCollision)
+    (omega f64) (ax f64) (ay f64) (mask u8-vec) (populations f64-vec) (limits c/CfdLimits)
+    (drag f64) (lift f64))
+
+  ;; Cell-centered fields exclude solids; drag and lift measure last-step momentum transfer to masked obstacles.
+  (struct LbmFields (density f64-vec) (ux f64-vec) (uy f64-vec) (vorticity f64-vec)
+    (mass f64) (energy f64) (drag f64) (lift f64))
+
+  ;; Bound initial Mach number before evaluating polynomial equilibrium.
+  (def- low-speed? ((u f64) (v f64)) -> bool
+    (f64< (f64+ (f64* u u) (f64* v v)) 0.09))
+
+  ;; The no-slip walls and prescribed open ends must be low-Mach and finite.
+  (def- boundary-ok? ((b LbmBoundary)) -> bool
+    (match b ((Periodic) t) ((Walls u) (low-speed? u 0.0)) ((Cavity u) (low-speed? u 0.0))
+      ((InletOutlet u rho) (and (low-speed? u 0.0) (f64> rho 0.01) (f64< rho 100.0)))))
+
+  ;; At least one cell must carry fluid, and the open-end reconstruction needs both columns free.
+  (def- mask-ok? ((mask u8-vec) (w i64) (n i64) (open bool) (i i64) (fluid bool)) -> bool
+    (if (fx= i n) fluid
+      (let ((solid (not (fx= 0 (u8-vec-ref mask i))))
+            (x (fxmod i w)))
+        (and (not (and solid open (or (fx= x 0) (fx= x (fx- w 1)))))
+             (mask-ok? mask w n open (fx+ i 1) (or fluid (not solid)))))))
+
+  ;; A zero-length internal mask denotes an obstacle-free grid.
+  (def- solid? ((m u8-vec) (i i64)) -> bool
+    (and (fx> (len m) 0) (not (fx= (u8-vec-ref m i) 0))))
+
+  ;; Evaluate the second-order D2Q9 Maxwellian for one directional velocity dot product.
+  (def- eqp ((weight f64) (rho f64) (base f64) (dot f64)) -> f64
+    (f64* (f64* weight rho) (f64+ base (f64* dot (f64+ 3.0 (f64* 4.5 dot))))))
+
+  ;; Fill an equilibrium site in SoA order in the caller's affine scratch buffer.
+  (def- equilibrium ((a !f64-vec) (i i64) (n i64) (d f64) (u f64) (v f64)) -> !f64-vec
+    (let* ((b (f64- 1.0 (f64* 1.5 (f64+ (f64* u u) (f64* v v)))))
+           (p (f64+ u v)) (q (f64- u v))
+           ((a0 !f64-vec) (f64-vec-set a i (eqp 0.4444444444444444 d b 0.0)))
+           ((a1 !f64-vec) (f64-vec-set a0 (fx+ i n) (eqp 0.1111111111111111 d b u)))
+           ((a2 !f64-vec) (f64-vec-set a1 (fx+ i (fx* 2 n)) (eqp 0.1111111111111111 d b v)))
+           ((a3 !f64-vec) (f64-vec-set a2 (fx+ i (fx* 3 n)) (eqp 0.1111111111111111 d b (f64- 0.0 u))))
+           ((a4 !f64-vec) (f64-vec-set a3 (fx+ i (fx* 4 n)) (eqp 0.1111111111111111 d b (f64- 0.0 v))))
+           ((a5 !f64-vec) (f64-vec-set a4 (fx+ i (fx* 5 n)) (eqp 0.027777777777777776 d b p)))
+           ((a6 !f64-vec) (f64-vec-set a5 (fx+ i (fx* 6 n)) (eqp 0.027777777777777776 d b (f64- 0.0 q))))
+           ((a7 !f64-vec) (f64-vec-set a6 (fx+ i (fx* 7 n)) (eqp 0.027777777777777776 d b (f64- 0.0 p)))))
+      (f64-vec-set a7 (fx+ i (fx* 8 n)) (eqp 0.027777777777777776 d b q))))
+
+  ;; Fill packed equilibrium populations, using raw velocity before the half-force correction.
+  (def- uniform ((i i64) (n i64) (u f64) (v f64) (m u8-vec) (a !f64-vec)) -> f64-vec
+    (if (fx= i n) a
+      (uniform (fx+ i 1) n u v m (if (solid? m i) a (equilibrium a i n 1.0 u v)))))
+
+  ;; Commit a fresh population buffer without modifying the input state.
+  (def- replace-pop ((s LbmState) (a f64-vec) (x f64) (y f64)) -> LbmState
+    (make-lbmstate (lbmstate-nx s) (lbmstate-ny s) (lbmstate-boundary s) (lbmstate-collision s)
+      (lbmstate-omega s) (lbmstate-ax s) (lbmstate-ay s) (lbmstate-mask s) a (lbmstate-limits s) x y))
+
+  ;; Construct a validated lattice at unit density and a uniform initial physical velocity.
+  (def cfd-lbm-init ((nx int) (ny int) (bc LbmBoundary) (op LbmCollision) (tau f64)
+                     (ax f64) (ay f64) (u f64) (v f64) (mask (r/Option u8-vec)) (lim c/CfdLimits)) -> (r/Result LbmState str)
+    (let ((ru (f64- u (f64* 0.5 ax))) (rv (f64- v (f64* 0.5 ay)))
+          (raw-inlet-ok (match bc ((InletOutlet ux _) (low-speed? (f64- ux (f64* 0.5 ax)) (f64* -0.5 ay))) (_ t))))
+      (cond
+        ((not (c/cfd-shape? nx ny nil t lim)) (r/Err "lbm: lattice exceeds allocation limits"))
+        ((not (and (c/cfd-finite? tau) (f64> tau 0.5) (boundary-ok? bc)
+                   raw-inlet-ok (low-speed? u v) (low-speed? ru rv) (f64< (f64+ (f64* ax ax) (f64* ay ay)) 0.0025)))
+         (r/Err "lbm: invalid relaxation, boundary, acceleration or initial velocity"))
+        (t
+         (let* ((w (c/cfd-fixed nx)) (n (fx* w (c/cfd-fixed ny)))
+                (open (match bc ((InletOutlet _ _) t) (_ nil)))
+                (valid (match mask ((r/None) t) ((r/Some m) (and (fx= (len m) n) (mask-ok? m w n open 0 nil))))))
+           (if (not valid) (r/Err "lbm: invalid obstacle mask or no fluid cells")
+             (let* ((m (match mask ((r/None) (u8-vec-make 0 0)) ((r/Some buf) buf)))
+                    (f (uniform 0 n ru rv m (f64-vec-make (fx* 9 n) 0.0))))
+               (r/Ok (make-lbmstate nx ny bc op (f64/ 1.0 tau) ax ay m f lim 0.0 0.0)))))))))
+
+  ;; Load physical initial velocities into equilibrium; reject any nonfinite or high-Mach input.
+  (def- seed-lanes ((s LbmState) (us f64-vec) (vs f64-vec) (i i64) (n i64) (a !f64-vec)) -> (r/Result LbmState str)
+    (if (fx= i n) (r/Ok (replace-pop s a 0.0 0.0))
+      (let* ((u (f64-vec-ref us i)) (v (f64-vec-ref vs i))
+             (ru (f64- u (f64* 0.5 (lbmstate-ax s)))) (rv (f64- v (f64* 0.5 (lbmstate-ay s)))))
+        (cond ((not (and (low-speed? u v) (low-speed? ru rv))) (r/Err "lbm: invalid seed velocity"))
+          ((solid? (lbmstate-mask s) i) (seed-lanes s us vs (fx+ i 1) n a))
+          (t (seed-lanes s us vs (fx+ i 1) n (equilibrium a i n 1.0 ru rv)))))))
+
+  ;; Replace the initial flow with cell-centered equilibrium velocities at unit density.
+  (def cfd-lbm-seed ((s LbmState) (u f64-vec) (v f64-vec)) -> (r/Result LbmState str)
+    (let* ((sz (len (lbmstate-populations s))) (n (fx/ sz 9)))
+      (if (and (fx= n (len u)) (fx= n (len v))) (seed-lanes s u v 0 n (f64-vec-make sz 0.0))
+        (r/Err "lbm: seed shape mismatch"))))
+
+  ;; Apply the six non-conserved d'Humieres modes to deviations from local equilibrium.
+  (def- mrt-delta ((w f64) (g0 f64) (g1 f64) (g2 f64) (g3 f64) (g4 f64)
+                    (g5 f64) (g6 f64) (g7 f64) (g8 f64)) -> (values f64 f64 f64 f64 f64 f64)
+    (let* ((a (f64+ (f64+ g1 g2) (f64+ g3 g4))) (d (f64+ (f64+ g5 g6) (f64+ g7 g8)))
+           (dx (f64- (f64+ g5 g8) (f64+ g6 g7))) (dy (f64- (f64+ g5 g6) (f64+ g7 g8))))
+      (values
+        (f64* (f64/ 1.1 36.0) (f64+ (f64- (f64* -4.0 g0) a) (f64* 2.0 d)))
+        (f64* (f64/ 1.0 36.0) (f64+ (f64- (f64* 4.0 g0) (f64* 2.0 a)) d))
+        (f64* (f64/ 1.2 12.0) (f64+ (f64* -2.0 (f64- g1 g3)) dx))
+        (f64* (f64/ 1.2 12.0) (f64+ (f64* -2.0 (f64- g2 g4)) dy))
+        (f64* (f64* 0.25 w) (f64- (f64+ g1 g3) (f64+ g2 g4)))
+        (f64* (f64* 0.25 w) (f64- (f64+ g5 g7) (f64+ g6 g8))))))
+
+  ;; Read density and momentum in the same order for collision, validation, and diagnostics.
+  (def- moments ((f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64) (f8 f64)) -> (values f64 f64 f64)
+    (values (f64+ (f64+ f0 (f64+ (f64+ f1 f2) (f64+ f3 f4))) (f64+ (f64+ f5 f6) (f64+ f7 f8)))
+      (f64- (f64+ f1 (f64+ f5 f8)) (f64+ f3 (f64+ f6 f7)))
+      (f64- (f64+ f2 (f64+ f5 f6)) (f64+ f4 (f64+ f7 f8)))))
+
+  ;; Address one full or band-local population plane.
+  (def- pop ((a f64-vec) (n i64) (q i64) (i i64)) -> f64 (f64-vec-ref a (fx+ (fx* q n) i)))
+
+  ;; Relax an unforced population directly, writing the affine output only once per lane.
+  (def- bgk-pop ((weight f64) (rho f64) (base f64) (dot f64) (old f64) (keep f64)) -> f64
+    (let ((eq (eqp weight rho base dot))) (f64+ eq (f64* keep (f64- old eq)))))
+
+  ;; Use the exact same arithmetic as the general BGK update without a redundant equilibrium pass.
+  (def- bgk-unforced ((a !f64-vec) (i i64) (n i64) (d f64) (u f64) (v f64) (keep f64)
+                      (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64) (f8 f64)) -> !f64-vec
+    (let ((b (f64- 1.0 (f64* 1.5 (f64+ (f64* u u) (f64* v v))))) (p (f64+ u v)) (q (f64- u v)))
+      (store a i n (bgk-pop 0.4444444444444444 d b 0.0 f0 keep)
+        (bgk-pop 0.1111111111111111 d b u f1 keep) (bgk-pop 0.1111111111111111 d b v f2 keep)
+        (bgk-pop 0.1111111111111111 d b (f64- 0.0 u) f3 keep) (bgk-pop 0.1111111111111111 d b (f64- 0.0 v) f4 keep)
+        (bgk-pop 0.027777777777777776 d b p f5 keep) (bgk-pop 0.027777777777777776 d b (f64- 0.0 q) f6 keep)
+        (bgk-pop 0.027777777777777776 d b (f64- 0.0 p) f7 keep) (bgk-pop 0.027777777777777776 d b q f8 keep))))
+
+  ;; Compute residual populations, relax in population or moment space, then add exact-difference forcing.
+  (def- collide-cell ((f f64-vec) (n i64) (i i64) (out !f64-vec) (k i64) (bn i64)
+                       (w f64) (ax f64) (ay f64) (mrt bool)) -> !f64-vec
+    (let ((f0 (pop f n 0 i)) (f1 (pop f n 1 i)) (f2 (pop f n 2 i)) (f3 (pop f n 3 i)) (f4 (pop f n 4 i))
+          (f5 (pop f n 5 i)) (f6 (pop f n 6 i)) (f7 (pop f n 7 i)) (f8 (pop f n 8 i)))
+      (bind (d jx jy) (moments f0 f1 f2 f3 f4 f5 f6 f7 f8)
+        (let ((u (f64/ jx d)) (v (f64/ jy d)))
+          (if (and (not mrt) (f64= ax 0.0) (f64= ay 0.0))
+            (bgk-unforced out k bn d u v (f64- 1.0 w) f0 f1 f2 f3 f4 f5 f6 f7 f8)
+            (relax-forced out k bn d u v w ax ay mrt f0 f1 f2 f3 f4 f5 f6 f7 f8))))))
+
+  ;; Force- and MRT-capable paths retain all non-equilibrium contributions on the original SoA lattice.
+  (def- relax-forced ((out !f64-vec) (k i64) (bn i64) (d f64) (u f64) (v f64) (w f64) (ax f64) (ay f64) (mrt bool)
+                      (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64) (f8 f64)) -> !f64-vec
+    (let* ((p (f64+ u v)) (q (f64- u v))
+               (b (f64- 1.0 (f64* 1.5 (f64+ (f64* u u) (f64* v v)))))
+               (g0 (f64- f0 (eqp 0.4444444444444444 d b 0.0)))
+               (g1 (f64- f1 (eqp 0.1111111111111111 d b u)))
+               (g2 (f64- f2 (eqp 0.1111111111111111 d b v)))
+               (g3 (f64- f3 (eqp 0.1111111111111111 d b (f64- 0.0 u))))
+               (g4 (f64- f4 (eqp 0.1111111111111111 d b (f64- 0.0 v))))
+               (g5 (f64- f5 (eqp 0.027777777777777776 d b p)))
+               (g6 (f64- f6 (eqp 0.027777777777777776 d b (f64- 0.0 q))))
+               (g7 (f64- f7 (eqp 0.027777777777777776 d b (f64- 0.0 p))))
+               (g8 (f64- f8 (eqp 0.027777777777777776 d b q)))
+               ((eq !f64-vec) (equilibrium out k bn d (f64+ u ax) (f64+ v ay))))
+          (if mrt
+            (bind (e z x y a h) (mrt-delta w g0 g1 g2 g3 g4 g5 g6 g7 g8)
+              (let ((b1 (f64+ e (f64* 2.0 z))) (b2 (f64+ (f64* -2.0 e) (f64- 0.0 z))))
+                (add-residuals eq k bn
+                  (f64+ g0 (f64* 4.0 (f64- e z)))
+                  (f64+ g1 (f64- (f64+ b1 (f64* 2.0 x)) a))
+                  (f64+ g2 (f64+ (f64+ b1 (f64* 2.0 y)) a))
+                  (f64+ g3 (f64- (f64- b1 (f64* 2.0 x)) a))
+                  (f64+ g4 (f64+ (f64- b1 (f64* 2.0 y)) a))
+                  (f64+ g5 (f64- (f64- b2 (f64+ x y)) h))
+                  (f64+ g6 (f64+ (f64+ b2 (f64- x y)) h))
+                  (f64+ g7 (f64- (f64+ b2 (f64+ x y)) h))
+                  (f64+ g8 (f64+ (f64+ b2 (f64- y x)) h)))))
+            (let ((k0 (f64- 1.0 w)))
+              (add-residuals eq k bn (f64* k0 g0) (f64* k0 g1) (f64* k0 g2) (f64* k0 g3) (f64* k0 g4)
+                (f64* k0 g5) (f64* k0 g6) (f64* k0 g7) (f64* k0 g8))))))
+
+  ;; Each affine lane is read once and replaced with its postcollision value.
+  (def- add-residuals ((a !f64-vec) (i i64) (n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64)
+                        (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> !f64-vec
+    (let ((b0 (f64-vec-ref a i)) (b1 (f64-vec-ref a (fx+ i n)))
+          (b2 (f64-vec-ref a (fx+ i (fx* 2 n)))) (b3 (f64-vec-ref a (fx+ i (fx* 3 n))))
+          (b4 (f64-vec-ref a (fx+ i (fx* 4 n)))) (b5 (f64-vec-ref a (fx+ i (fx* 5 n))))
+          (b6 (f64-vec-ref a (fx+ i (fx* 6 n)))) (b7 (f64-vec-ref a (fx+ i (fx* 7 n))))
+          (b8 (f64-vec-ref a (fx+ i (fx* 8 n)))))
+      (store a i n (f64+ b0 a0) (f64+ b1 a1) (f64+ b2 a2) (f64+ b3 a3) (f64+ b4 a4)
+        (f64+ b5 a5) (f64+ b6 a6) (f64+ b7 a7) (f64+ b8 a8))))
+
+  ;; Collide disjoint contiguous row bands against immutable input populations.
+  (def- collide-range ((s LbmState) (i i64) (k i64) (size i64) (n i64) (mrt bool) (out !f64-vec)) -> f64-vec
+    (if (fx= k size) out
+      (let (((next !f64-vec) (if (solid? (lbmstate-mask s) i) out
+                    (collide-cell (lbmstate-populations s) n i out k size
+                      (lbmstate-omega s) (lbmstate-ax s) (lbmstate-ay s) mrt))))
+        (collide-range s (fx+ i 1) (fx+ k 1) size n mrt next))))
+
+  ;; Collide one row band; the zero-initialized solid slots remain unused.
+  (def- collide-band ((s LbmState) (start i64) (size i64) (n i64)) -> f64-vec
+    (collide-range s start 0 size n (match (lbmstate-collision s) ((MRT) t) (_ nil)) (f64-vec-make (fx* 9 size) 0.0)))
+
+  ;; Wrap a neighboring coordinate that differs from its in-bounds origin by at most one.
+  (def- wrap ((x i64) (bound i64)) -> i64
+    (cond ((fx< x 0) (fx- bound 1)) ((fx= x bound) 0) (t x)))
+
+  ;; Pull a population or reflect its opposite at the halfway plane of the boundary link.
+  (def- pull ((f f64-vec) (m u8-vec) (n i64) (q i64) (opp i64) (i i64) (j i64) (wall bool) (kick f64)) -> f64
+    (cond (wall (f64+ (pop f n opp i) kick))
+      ((solid? m j) (pop f n opp i))
+      (t (pop f n q j))))
+
+  ;; Assign one complete streamed site into a fresh band in directional order.
+  (def- store ((a !f64-vec) (i i64) (n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64)
+                (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> !f64-vec
+    (let* (((b0 !f64-vec) (f64-vec-set a i a0)) ((b1 !f64-vec) (f64-vec-set b0 (fx+ i n) a1))
+           ((b2 !f64-vec) (f64-vec-set b1 (fx+ i (fx* 2 n)) a2)) ((b3 !f64-vec) (f64-vec-set b2 (fx+ i (fx* 3 n)) a3))
+           ((b4 !f64-vec) (f64-vec-set b3 (fx+ i (fx* 4 n)) a4)) ((b5 !f64-vec) (f64-vec-set b4 (fx+ i (fx* 5 n)) a5))
+           ((b6 !f64-vec) (f64-vec-set b5 (fx+ i (fx* 6 n)) a6)) ((b7 !f64-vec) (f64-vec-set b6 (fx+ i (fx* 7 n)) a7)))
+      (f64-vec-set b7 (fx+ i (fx* 8 n)) a8)))
+
+  ;; Check the post-stream moments before publishing; IEEE NaN cannot pass these inequalities.
+  (def- stable? ((f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64) (f8 f64)) -> bool
+    (bind (d x y) (moments f0 f1 f2 f3 f4 f5 f6 f7 f8)
+      (and (f64> d 0.000000001) (f64< d 1000000000.0)
+           (f64< (f64+ (f64* x x) (f64* y y)) (f64* 0.25 (f64* d d))))))
+
+  ;; Draw a complete incoming site. On open corners the x boundary reconstructs its three missing links.
+  (def- stream-cell ((s LbmState) (f f64-vec) (out !f64-vec) (n i64) (bn i64) (k i64) (i i64)
+                      (x i64) (y i64) (w i64) (h i64) (wall bool) (side bool) (open bool) (lid f64) (inlet f64) (rho f64))
+      -> !f64-vec
+    (let* ((m (lbmstate-mask s)) (xm (wrap (fx- x 1) w)) (xp (wrap (fx+ x 1) w))
+           (below (fx* w (wrap (fx- y 1) h))) (above (fx* w (wrap (fx+ y 1) h))) (row (fx- i x))
+           (bot (and wall (fx= y 0))) (top (and wall (fx= y (fx- h 1))))
+           (left (and side (fx= x 0))) (right (and side (fx= x (fx- w 1))))
+           (f0 (pop f n 0 i)) (f1 (pull f m n 1 3 i (fx+ row xm) left 0.0))
+           (f2 (pull f m n 2 4 i (fx+ below x) bot 0.0)) (f3 (pull f m n 3 1 i (fx+ row xp) right 0.0))
+           (f4 (pull f m n 4 2 i (fx+ above x) top 0.0)) (f5 (pull f m n 5 7 i (fx+ below xm) (or bot left) 0.0))
+           (f6 (pull f m n 6 8 i (fx+ below xp) (or bot right) 0.0))
+           (kick (if (and top (not (f64= lid 0.0)))
+                   (bind (d _x _y) (moments f0 (pop f n 1 i) (pop f n 2 i) (pop f n 3 i) (pop f n 4 i)
+                                     (pop f n 5 i) (pop f n 6 i) (pop f n 7 i) (pop f n 8 i))
+                     (f64* (f64* d lid) 0.16666666666666666)) 0.0))
+           (f7 (pull f m n 7 5 i (fx+ above xp) (or top right) (f64- 0.0 kick)))
+           (f8 (pull f m n 8 6 i (fx+ above xm) (or top left) kick)))
+      (cond
+        ((and open (fx= x 0))
+         (let* ((d (f64/ (f64+ (f64+ f0 (f64+ f2 f4)) (f64* 2.0 (f64+ f3 (f64+ f6 f7)))) (f64- 1.0 inlet)))
+                (j (f64* d inlet))
+                (cross (f64- (f64* 0.5 (f64- f2 f4)) (f64* d (f64* -0.25 (lbmstate-ay s)))))
+                (a (f64+ f3 (f64* 0.6666666666666666 j)))
+                (b (f64+ f7 (f64- (f64* 0.16666666666666666 j) cross)))
+                (c (f64+ f6 (f64+ (f64* 0.16666666666666666 j) cross))))
+           (if (stable? f0 a f2 f3 f4 b f6 f7 c) (store out k bn f0 a f2 f3 f4 b f6 f7 c) (f64-vec-make 0 0.0))))
+        ((and open (fx= x (fx- w 1)))
+         (let* ((j (f64- (f64+ (f64+ f0 (f64+ f2 f4)) (f64* 2.0 (f64+ f1 (f64+ f5 f8)))) rho))
+                (cross (f64- (f64* 0.5 (f64- f2 f4)) (f64* rho (f64* -0.25 (lbmstate-ay s)))))
+                (a (f64- f1 (f64* 0.6666666666666666 j)))
+                (b (f64- f8 (f64+ (f64* 0.16666666666666666 j) cross)))
+                (c (f64+ f5 (f64- cross (f64* 0.16666666666666666 j)))))
+           (if (stable? f0 f1 f2 a f4 f5 b c f8) (store out k bn f0 f1 f2 a f4 f5 b c f8) (f64-vec-make 0 0.0))))
+        (t (if (stable? f0 f1 f2 f3 f4 f5 f6 f7 f8) (store out k bn f0 f1 f2 f3 f4 f5 f6 f7 f8) (f64-vec-make 0 0.0))))))
+
+  ;; Walk the band in row order, failing closed on unstable populations.
+  (def- stream-range ((s LbmState) (f f64-vec) (i i64) (k i64) (bn i64) (n i64) (w i64) (h i64)
+                       (wall bool) (side bool) (open bool) (lid f64) (inlet f64) (rho f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (cond ((fx= k bn) (r/Ok out))
+      ((solid? (lbmstate-mask s) i) (stream-range s f (fx+ i 1) (fx+ k 1) bn n w h wall side open lid inlet rho out))
+      (t (let (((next !f64-vec) (stream-cell s f out n bn k i (fxmod i w) (fx/ i w) w h wall side open lid inlet rho)))
+           (if (fx= (len next) (fx* 9 bn)) (stream-range s f (fx+ i 1) (fx+ k 1) bn n w h wall side open lid inlet rho next)
+             (r/Err "lbm: nonfinite or unstable streamed populations"))))))
+
+  ;; Select the physical boundary policy once per band, outside the streaming loop.
+  (def- stream-band ((s LbmState) (f f64-vec) (start i64) (size i64) (w i64) (h i64)) -> (r/Result f64-vec str)
+    (let ((n (fx* w h)) ((a !f64-vec) (f64-vec-make (fx* 9 size) 0.0)))
+      (match (lbmstate-boundary s)
+        ((Periodic) (stream-range s f start 0 size n w h nil nil nil 0.0 0.0 1.0 a))
+        ((Walls u) (stream-range s f start 0 size n w h t nil nil u 0.0 1.0 a))
+        ((Cavity u) (stream-range s f start 0 size n w h t t nil u 0.0 1.0 a))
+        ((InletOutlet u p) (stream-range s f start 0 size n w h t nil t 0.0 (f64- u (f64* 0.5 (lbmstate-ax s))) p a)))))
+
+  ;; Momentum exchange is evaluated in fixed solid-cell/link order regardless of worker count.
+  (def- force-links ((s LbmState) (f f64-vec) (w i64) (h i64) (x i64) (y i64) (q i64)
+                     (per-x bool) (per-y bool) (fx0 f64) (fy0 f64)) -> (values f64 f64)
+    (if (fx= q 9) (values fx0 fy0)
+      (let* ((cx (case q ((1 5 8) 1) ((3 6 7) -1) (t 0))) (cy (case q ((2 5 6) 1) ((4 7 8) -1) (t 0)))
+             (mx (fx- x cx)) (my (fx- y cy)) (j (fx+ (fx* w (wrap my h)) (wrap mx w))))
+        (if (and (or per-x (and (fx>= mx 0) (fx< mx w))) (or per-y (and (fx>= my 0) (fx< my h)))
+                 (not (solid? (lbmstate-mask s) j)))
+          (let ((p (f64* 2.0 (pop f (fx* w h) q j))))
+            (force-links s f w h x y (fx+ q 1) per-x per-y
+              (f64+ fx0 (f64* (f64 cx) p)) (f64+ fy0 (f64* (f64 cy) p))))
+          (force-links s f w h x y (fx+ q 1) per-x per-y fx0 fy0)))))
+
+  ;; Count each fluid-to-solid link once, excluding domain walls and open edges.
+  (def- force-scan ((s LbmState) (f f64-vec) (w i64) (h i64) (n i64) (i i64)
+                    (per-x bool) (per-y bool) (x f64) (y f64)) -> (values f64 f64)
+    (cond ((fx= i n) (values x y))
+      ((solid? (lbmstate-mask s) i)
+       (bind (xx yy) (force-links s f w h (fxmod i w) (fx/ i w) 1 per-x per-y x y)
+         (force-scan s f w h n (fx+ i 1) per-x per-y xx yy)))
+      (t (force-scan s f w h n (fx+ i 1) per-x per-y x y))))
+
+  ;; Publish only complete states, with independently reproducible obstacle forces.
+  (def- complete ((s LbmState) (post f64-vec) (f f64-vec) (w i64) (h i64)) -> (r/Result LbmState str)
+    (if (fx= 0 (len (lbmstate-mask s))) (r/Ok (replace-pop s f 0.0 0.0))
+      (let ((per-x (match (lbmstate-boundary s) ((InletOutlet _ _) nil) ((Cavity _) nil) (_ t)))
+            (per-y (match (lbmstate-boundary s) ((Periodic) t) (_ nil))))
+        (bind (x y) (force-scan s post w h (fx* w h) 0 per-x per-y 0.0 0.0)
+          (if (and (c/cfd-finite? x) (c/cfd-finite? y)) (r/Ok (replace-pop s f x y))
+            (r/Err "lbm: nonfinite obstacle force"))))))
+
+  ;; Evolve one collision and pull-stream update without parallel dispatch.
+  (def cfd-lbm-step ((s LbmState)) -> (r/Result LbmState str)
+    (let* ((w (c/cfd-fixed (lbmstate-nx s))) (h (c/cfd-fixed (lbmstate-ny s))) (n (fx* w h))
+           (post (collide-band s 0 n n)))
+      (match (stream-band s post 0 n w h)
+        ((r/Err e) (r/Err e)) ((r/Ok f) (complete s post f w h)))))
+
+  ;; Divide rows with floor-scaled boundaries so no band is empty or overlaps.
+  (def- bands ((i i64) (parts i64) (w i64) (h i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx< i 0) (apply vec acc)
+      (let ((a (fx/ (fx* i h) parts)) (b (fx/ (fx* (fx+ i 1) h) parts)))
+        (bands (fx- i 1) parts w h (cons (cons (fx* a w) (fx* (fx- b a) w)) acc)))))
+
+  ;; Stitch one plane of a band into its original global row range.
+  (def- copy-plane ((src f64-vec) (out !f64-vec) (i i64) (end i64) (j i64)) -> !f64-vec
+    (if (fx= i end) out (copy-plane src (f64-vec-set out j (f64-vec-ref src i)) (fx+ i 1) end (fx+ j 1))))
+
+  ;; Stitch all SoA planes, whose band-local and global strides differ.
+  (def- copy-band ((src f64-vec) (out !f64-vec) (start i64) (size i64) (n i64) (q i64)) -> !f64-vec
+    (if (fx= q 9) out
+      (let ((a (fx* q size)))
+        (copy-band src (copy-plane src out a (fx+ a size) (fx+ (fx* q n) start)) start size n (fx+ q 1)))))
+
+  ;; Join in input order, retaining the serial memory layout on every core count.
+  (def- join-bands ((jobs (vec (pair i64 i64))) (parts (vec f64-vec)) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (len parts)) out
+      (let ((rg (at jobs j)))
+        (join-bands jobs parts (fx+ j 1) n (copy-band (at parts j) out (car rg) (cdr rg) n 0)))))
+
+  ;; Do not publish any band if another band has failed its stability check.
+  (def- join-stream ((jobs (vec (pair i64 i64))) (parts (vec (r/Result f64-vec str))) (j i64) (n i64)
+                      (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= j (len parts)) (r/Ok out)
+      (match (at parts j)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a) (let ((rg (at jobs j)))
+                    (join-stream jobs parts (fx+ j 1) n (copy-band a out (car rg) (cdr rg) n 0)))))))
+
+  ;; Parallelism is at most the requested number of nonempty row bands; the runtime controls actual worker affinity.
+  (def cfd-lbm-step-par ((s LbmState) (threads int)) -> (r/Result LbmState str)
+    (cond ((not (and (fixnump threads) (fx>= threads 1) (fx<= threads 256))) (r/Err "lbm: invalid band count"))
+      ((fx= threads 1) (cfd-lbm-step s))
+      (t (let* ((w (c/cfd-fixed (lbmstate-nx s))) (h (c/cfd-fixed (lbmstate-ny s))) (n (fx* w h))
+                (jobs (bands (fx- (if (fx< threads h) (c/cfd-fixed threads) h) 1)
+                        (if (fx< threads h) (c/cfd-fixed threads) h) w h nil))
+                (cs (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec (collide-band s (car rg) (cdr rg) n)) jobs))
+                (post (join-bands jobs cs 0 n (f64-vec-make (fx* 9 n) 0.0)))
+                (ss (pmap-vec (lambda ((rg (pair i64 i64))) -> (r/Result f64-vec str)
+                               (stream-band s post (car rg) (cdr rg) w h)) jobs)))
+           (match (join-stream jobs ss 0 n (f64-vec-make (fx* 9 n) 0.0))
+             ((r/Err e) (r/Err e)) ((r/Ok f) (complete s post f w h)))))))
+
+  ;; Iterate within a checked budget, stopping on the first unstable step.
+  (def- run-loop ((s LbmState) (n i64) (threads i64)) -> (r/Result LbmState str)
+    (if (fx= n 0) (r/Ok s)
+      (match (cfd-lbm-step-par s threads) ((r/Err e) (r/Err e)) ((r/Ok next) (run-loop next (fx- n 1) threads)))))
+
+  ;; Integrate a bounded number of updates without accepting wide integers or unchecked work counts.
+  (def cfd-lbm-run ((s LbmState) (steps int) (threads int)) -> (r/Result LbmState str)
+    (if (and (c/cfd-step-count? steps (lbmstate-limits s)) (fixnump threads) (fx>= threads 1) (fx<= threads 256))
+      (run-loop s (c/cfd-fixed steps) (c/cfd-fixed threads)) (r/Err "lbm: invalid step or band count")))
+
+  ;; Evaluate the physical velocities at cell centers, including half the applied acceleration.
+  (def- field-lanes ((s LbmState) (i i64) (n i64) (ds !f64-vec) (us !f64-vec) (vs !f64-vec))
+      -> (values f64-vec f64-vec f64-vec)
+    (cond ((fx= i n) (values ds us vs))
+      ((solid? (lbmstate-mask s) i) (field-lanes s (fx+ i 1) n ds us vs))
+      (t (let ((f (lbmstate-populations s)))
+           (bind (d x y) (moments (pop f n 0 i) (pop f n 1 i) (pop f n 2 i) (pop f n 3 i) (pop f n 4 i)
+                            (pop f n 5 i) (pop f n 6 i) (pop f n 7 i) (pop f n 8 i))
+             (field-lanes s (fx+ i 1) n (f64-vec-set ds i d)
+               (f64-vec-set us i (f64+ (f64/ x d) (f64* 0.5 (lbmstate-ax s))))
+               (f64-vec-set vs i (f64+ (f64/ y d) (f64* 0.5 (lbmstate-ay s))))))))))
+
+  ;; Centered curl uses periodic images or reflected no-slip wall ghosts.
+  (def- curl-lanes ((s LbmState) (u f64-vec) (v f64-vec) (w i64) (h i64) (i i64) (n i64)
+                     (per-x bool) (per-y bool) (closed bool) (lid f64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out)
+      ((solid? (lbmstate-mask s) i) (curl-lanes s u v w h (fx+ i 1) n per-x per-y closed lid out))
+      (t (let* ((x (fxmod i w)) (y (fx/ i w)) (row (fx- i x)) (ui (f64-vec-ref u i)) (vi (f64-vec-ref v i))
+                (vx (if closed (f64- 0.0 vi) vi))
+                (l (if (and (not per-x) (fx= x 0)) vx (f64-vec-ref v (fx+ row (wrap (fx- x 1) w)))))
+                (r (if (and (not per-x) (fx= x (fx- w 1))) vx (f64-vec-ref v (fx+ row (wrap (fx+ x 1) w)))))
+                (b (if (and (not per-y) (fx= y 0)) (f64- 0.0 ui) (f64-vec-ref u (fx+ (fx* w (wrap (fx- y 1) h)) x))))
+                (a (if (and (not per-y) (fx= y (fx- h 1))) (f64- (f64* 2.0 lid) ui)
+                     (f64-vec-ref u (fx+ (fx* w (wrap (fx+ y 1) h)) x))))
+                (z (f64* 0.5 (f64- (f64- r l) (f64- a b)))))
+           (curl-lanes s u v w h (fx+ i 1) n per-x per-y closed lid (f64-vec-set out i z))))))
+
+  ;; Compensated mass and kinetic energy avoid accumulation drift across large regular lattices.
+  (def- totals ((d f64-vec) (u f64-vec) (v f64-vec) (i i64) (n i64) (m f64) (mc f64) (e f64) (ec f64)) -> (values f64 f64)
+    (if (fx= i n) (values m e)
+      (let* ((di (f64-vec-ref d i)) (x (f64-vec-ref u i)) (y (f64-vec-ref v i))
+             (dm (f64- di mc)) (nm (f64+ m dm))
+             (de (f64- (f64* (f64* 0.5 di) (f64+ (f64* x x) (f64* y y))) ec)) (ne (f64+ e de)))
+        (totals d u v (fx+ i 1) n nm (f64- (f64- nm m) dm) ne (f64- (f64- ne e) de)))))
+
+  ;; Return deterministic macroscopic fields and the last bounce-back obstacle force.
+  (def cfd-lbm-fields ((s LbmState)) -> LbmFields
+    (let* ((w (c/cfd-fixed (lbmstate-nx s))) (h (c/cfd-fixed (lbmstate-ny s))) (n (fx* w h))
+           (per-x (match (lbmstate-boundary s) ((InletOutlet _ _) nil) ((Cavity _) nil) (_ t)))
+           (per-y (match (lbmstate-boundary s) ((Periodic) t) (_ nil)))
+           (closed (match (lbmstate-boundary s) ((Cavity _) t) (_ nil)))
+           (lid (match (lbmstate-boundary s) ((Walls u) u) ((Cavity u) u) (_ 0.0))))
+      (bind (d u v) (field-lanes s 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+        (bind (m e) (totals d u v 0 n 0.0 0.0 0.0 0.0)
+          (make-lbmfields d u v (curl-lanes s u v w h 0 n per-x per-y closed lid (f64-vec-make n 0.0))
+            m e (lbmstate-drag s) (lbmstate-lift s))))))
+
+  ;; Differentiate cell-centered velocities outside the compressible time integration.
+  (def- divergence ((s LbmState) (u f64-vec) (v f64-vec) (w i64) (h i64) (i i64) (n i64)
+                      (px bool) (py bool) (closed bool) (m f64)) -> f64
+    (cond ((fx= i n) m)
+      ((solid? (lbmstate-mask s) i) (divergence s u v w h (fx+ i 1) n px py closed m))
+      (t (let* ((x (fxmod i w)) (y (fx/ i w)) (row (fx- i x))
+                (wall-u (let ((a (f64-vec-ref u i))) (if closed (f64- 0.0 a) a)))
+                (wall-v (f64- 0.0 (f64-vec-ref v i)))
+                (l (if (and (not px) (fx= x 0)) wall-u (f64-vec-ref u (fx+ row (wrap (fx- x 1) w)))))
+                (r (if (and (not px) (fx= x (fx- w 1))) wall-u (f64-vec-ref u (fx+ row (wrap (fx+ x 1) w)))))
+                (b (if (and (not py) (fx= y 0)) wall-v (f64-vec-ref v (fx+ (fx* w (wrap (fx- y 1) h)) x))))
+                (a (if (and (not py) (fx= y (fx- h 1))) wall-v (f64-vec-ref v (fx+ (fx* w (wrap (fx+ y 1) h)) x))))
+                (div (f64* 0.5 (f64+ (f64- r l) (f64- a b)))))
+           (divergence s u v w h (fx+ i 1) n px py closed (c/cfd-max m (c/cfd-abs div)))))))
+
+  ;; Return a discrete velocity-divergence diagnostic, not a projection guarantee.
+  (def cfd-lbm-max-divergence ((s LbmState)) -> f64
+    (let* ((w (c/cfd-fixed (lbmstate-nx s))) (h (c/cfd-fixed (lbmstate-ny s))) (n (fx* w h))
+           (px (match (lbmstate-boundary s) ((InletOutlet _ _) nil) ((Cavity _) nil) (_ t)))
+           (py (match (lbmstate-boundary s) ((Periodic) t) (_ nil)))
+           (closed (match (lbmstate-boundary s) ((Cavity _) t) (_ nil))))
+      (bind (_d u v) (field-lanes s 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+        (divergence s u v w h 0 n px py closed 0.0)))))
