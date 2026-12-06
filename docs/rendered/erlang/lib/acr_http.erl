@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 114 fns, 7 structs | 83 effectful]
+% [Alien pure view (erlang) | 116 fns, 7 structs | 83 effectful]
 % effects: spawn=6
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
@@ -1158,7 +1158,30 @@ end};
             #{':status' => Status, ':headers' => Hdrs, ':body' => Body}
     end.
 
-%% Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut.
+%% True when a legacy handler's map already is a normalized buffered response: exactly the three fields
+%% :status (a fixnum), :headers (a map) and :body (a string), which normalize-handler-map would copy unchanged.
+% local
+% -spec normalized_resp_p(#{atom() => V}) -> boolean().
+normalized_resp_p(Res) ->
+    case (al_len(Res) =:= 3) of
+        true ->
+            case al_truthy(fixnump(maps:get(':status', Res, nil))) of
+                true ->
+                    (is_map(maps:get(':headers', Res, nil)) andalso is_list(maps:get(':body', Res, nil)));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Views a response map that normalized-resp-p accepted as an HttpResp; the parameter check proves the record.
+% local
+% -spec as_http_resp(httpresp()) -> httpresp().
+as_http_resp(R) ->
+    R.
+
+%% Wrap an untyped legacy route handler in a closure whose return value is normalized to HttpHandlerOut. The
+%% adapter checks the handler's result itself, so its own parameter and result carry no second record check; an
+%% already normalized response is returned as is instead of being rebuilt on every request.
 % local
 % !caps: !dyn
 % -spec wrap_legacy_handler(H) -> fun((httpreq()) -> httphandlerout()).
@@ -1170,7 +1193,10 @@ wrap_legacy_handler(Handler) ->
     fun(Req) -> Res = Fn0(Req),
         case (not is_map(Res)) of
             true -> acr_http_text(500, "Invalid Handler Response");
-            false -> normalize_handler_map(Res)
+            false -> case al_truthy(normalized_resp_p(Res)) of
+                true -> as_http_resp(Res);
+                false -> normalize_handler_map(Res)
+            end
         end end.
 
 %% Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
@@ -1234,10 +1260,12 @@ legacy_routes(Routes, Acc) ->
 acr_http_router(Routes) ->
     acr_http_router_typed(legacy_routes(Routes, nil)).
 
-%% Invokes the handler on every request, including cache hits, and reports whether to read again.
+%% Invokes the handler on every request, including cache hits, and reports whether to read again. The request
+%% type q is the handler's own parameter type, so a request the parser just built reaches the handler without a
+%% second record check here; the handler checks it as its own declaration demands.
 % local
 % !caps: (!io !actors !e)
-% -spec serve_tcp_request(integer(), fun((httpreq()) -> #{atom() => V}), httpreq(), boolean(), boolean(), integer()) -> boolean().
+% -spec serve_tcp_request(integer(), fun((Q) -> #{atom() => V}), Q, boolean(), boolean(), integer()) -> boolean().
 serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo) ->
     serve_response(Fd, Handler(Req), Ka, HeadP, WrTmo).
 
@@ -1352,36 +1380,30 @@ repeat_content_type(Headers0, Cache) ->
     end.
 
 %% Always run the handler. Only reuse response framing when status, body and content-type objects
-%% match and both requests agree on HEAD. Returns the next cache, or nil to stop.
+%% match and both requests agree on HEAD. Returns the next cache, or nil to stop. Generic in the request
+%% type q for the reason given at serve-tcp-request; a missing field reads as nil, so each is looked up once.
 % local
 % !caps: (!io !actors !e)
-% -spec serve_keep_alive(integer(), fun((httpreq()) -> #{atom() => V}), httpreq(), boolean(), integer(), wirecache()) -> wirecache() | nil.
+% -spec serve_keep_alive(integer(), fun((Q) -> #{atom() => V}), Q, boolean(), integer(), wirecache()) -> wirecache() | nil.
 serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
     Resp = Handler(Req),
-    case ((not is_map(Resp)) orelse
-        (maps:is_key(':streamed', Resp) andalso (not al_null(maps:get(':streamed', Resp, nil))))) of
+    case ((not is_map(Resp)) orelse (not al_null(maps:get(':streamed', Resp, nil)))) of
         true ->
             case al_truthy(serve_response(Fd, Resp, true, HeadP, WrTmo)) of
                 true -> Cache;
                 false -> nil
             end;
         false ->
-            S0 = case maps:is_key(':status', Resp) of
-                true -> maps:get(':status', Resp, nil);
-                false -> 200
+            S0 = maps:get(':status', Resp, nil),
+            Status = case al_truthy(fixnump(S0)) of
+                true -> S0;
+                false -> case (is_number(S0) andalso (not is_float(S0))) of
+                    true -> al_int(S0);
+                    false -> 200
+                end
             end,
-            Status = case (is_number(S0) andalso (not is_float(S0))) of
-                true -> al_int(S0);
-                false -> 200
-            end,
-            Hdrs0 = case maps:is_key(':headers', Resp) of
-                true -> maps:get(':headers', Resp, nil);
-                false -> nil
-            end,
-            B0 = case maps:is_key(':body', Resp) of
-                true -> maps:get(':body', Resp, nil);
-                false -> ""
-            end,
+            Hdrs0 = maps:get(':headers', Resp, nil),
+            B0 = maps:get(':body', Resp, nil),
             Body0 = case is_list(B0) of
                 true -> B0;
                 false -> ""
@@ -1449,18 +1471,21 @@ serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
             end
     end.
 
-%% Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
-%% the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
+%% Only byte-identical, standalone GET/HEAD heads reuse a parse: rr is that parse's result, whose request the
+%% parser built and which rides in the result tuple, so repeating it checks no record again. A miss passes the
+%% complete read to the strict parser, including partial heads and pipeline suffixes. The response cache is
+%% independent.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_serve_repeated(integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), string(), httpreq(), boolean(), integer(), integer(), integer(), wirecache()) -> atom().
-conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, WrTmo, Cache) ->
+% -spec conn_serve_repeated(integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), string(), tcpreq(), boolean(), integer(), integer(), integer(), wirecache()) -> atom().
+conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Rr, HeadP, Want, RdTmo, WrTmo, Cache) ->
     Chunk = acr_net:acr_tcp_read_opt(Fd, Want, RdTmo),
+    Req = al_at(Rr, 2),
     case (Chunk =:= nil orelse Chunk =:= []) of
         true -> timeout;
         false -> case (al_len(Chunk) =:= 0) of
             true -> eof;
-            false -> case ((RemReqs > 1) andalso (Chunk =:= Wire)) of
+            false -> case ((RemReqs > 1) andalso (not (Req =:= nil orelse Req =:= [])) andalso (Chunk =:= Wire)) of
                 true -> Next = serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache),
                 case (Next =:= nil orelse Next =:= []) of
                     true -> done;
@@ -1471,7 +1496,7 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
                             Cfg,
                             al_wrap((RemReqs - 1)),
                             Wire,
-                            Req,
+                            Rr,
                             HeadP,
                             Want,
                             RdTmo,
@@ -1479,20 +1504,30 @@ conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, Wr
                             Next
                         )
                 end;
-                false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs, Cache)
+                false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs, Cache, Rr)
             end
         end
     end.
 
-%% Serves sequential requests, retaining an unread pipeline suffix via its cursor.
+%% Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
+%% on the connection, the template of the next request record (no-prev-req before the first).
 % local
 % !caps: (!io !actors !e)
-% -spec conn_serve_loop(integer(), string(), integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), wirecache()) -> atom().
-conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache) ->
+% -spec conn_serve_loop(integer(), string(), integer(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), wirecache(), tcpreq()) -> atom().
+conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache, Prev) ->
     case (RemReqs =< 0) of
         true -> 'max-requests';
         false ->
-            Rr = read_http_request(Fd, Buf, Start, Cfg),
+            Rr = read_http_request_from(
+                Fd,
+                Buf,
+                Start,
+                maps:get(':read-timeout-ms', Cfg, nil),
+                maps:get(':max-header-bytes', Cfg, nil),
+                maps:get(':max-body-bytes', Cfg, nil),
+                maps:get(':write-timeout-ms', Cfg, nil),
+                Prev
+            ),
             Req0 = al_at(Rr, 2),
             case ((not (al_at(Rr, 0) =:= ok)) orelse (Req0 =:= nil orelse Req0 =:= [])) of
                 true ->
@@ -1536,7 +1571,7 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache) ->
                                         Cfg,
                                         al_wrap((RemReqs - 1)),
                                         NextBuf,
-                                        Req,
+                                        Rr,
                                         HeadP,
                                         case (Lim < 4096) of
                                             true -> Lim;
@@ -1546,7 +1581,7 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache) ->
                                         WrTmo_1,
                                         Next
                                     );
-                                    false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)), Next)
+                                    false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)), Next, Rr)
                                 end
                             end
                     end
@@ -1604,7 +1639,8 @@ conn_actor(Fd, Handler, Cfg, Reaper) ->
             Handler,
             Cfg,
             maps:get(':max-keep-alive-requests', Cfg, nil),
-            empty_wire_cache()
+            empty_wire_cache(),
+            no_prev_req()
         ),
         case ((Tag =:= eof) orelse (Tag =:= 'eof-partial')) of
             true -> nil;

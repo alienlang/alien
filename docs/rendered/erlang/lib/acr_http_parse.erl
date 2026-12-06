@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 92 fns, 2 structs | 21 effectful]
+% [Alien pure view (erlang) | 99 fns, 2 structs | 22 effectful]
 -module(acr_http_parse).
--export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, read_http_request/4, tls_read_http_request/3]).
+-export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
 -export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0]).
 
 %% Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
@@ -333,81 +333,103 @@ eq_ci_slice_p(Raw, Lo, Hi, Target) ->
         false -> nil
     end.
 
-%% Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy.
+%% Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
+%% length n. OR-ing 0x20 folds an ASCII letter onto its lowercase form and keeps '-'; the only other byte that
+%% folds onto either is CR (onto '-'), and a field name never holds one, so folded 4-byte words compare exactly.
+% local
+% -spec ci_name_eq_loop(string(), integer(), string(), integer(), integer()) -> boolean().
+ci_name_eq_loop(Raw, Lo, Target, I, N) ->
+    case (al_wrap((I + 4)) =< N) of
+        true -> case ((bytes_u32_at(Raw, al_wrap((Lo + I))) bor 538976288) =:= bytes_u32_at(Target, I)) of
+            true ->
+                ci_name_eq_loop(Raw, Lo, Target, al_wrap((I + 4)), N);
+            false -> nil
+        end;
+        false -> case (I < N) of
+            true -> case ((al_at(Raw, al_wrap((Lo + I))) bor 32) =:= al_at(Target, I)) of
+                true ->
+                    ci_name_eq_loop(Raw, Lo, Target, al_wrap((I + 1)), N);
+                false -> nil
+            end;
+            false -> true
+        end
+    end.
+
+%% Returns target when field name raw[lo..lo+len(target)) equals it case-insensitively (see ci-name-eq-loop).
+% local
+% -spec ci_name_match(string(), integer(), string()) -> string() | nil.
+ci_name_match(Raw, Lo, Target) ->
+    case al_truthy(ci_name_eq_loop(Raw, Lo, Target, 0, al_len(Target))) of
+        true -> Target;
+        false -> nil
+    end.
+
+%% Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. The caller passes a
+%% name range with no CR, as ci-name-eq-loop requires; a matched name proves token syntax.
 % local
 % -spec common_header_name(string(), integer(), integer()) -> string() | nil.
 common_header_name(Raw, Lo, Hi) ->
     case al_wrap((Hi - Lo)) of
-        4 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "host")) of
-            true -> "host";
-            false -> nil
-        end;
-        6 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept")) of
-            true -> "accept";
-            false -> nil
-        end;
-        10 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "user-agent")) of
-            true -> "user-agent";
-            false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "connection")) of
-                true -> "connection";
-                false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "set-cookie")) of
-                    true -> "set-cookie";
+        4 -> ci_name_match(Raw, Lo, "host");
+        6 -> ci_name_match(Raw, Lo, "accept");
+        10 -> B = (al_at(Raw, Lo) bor 32),
+        case (B =:= 99) of
+            true -> ci_name_match(Raw, Lo, "connection");
+            false -> case (B =:= 117) of
+                true -> ci_name_match(Raw, Lo, "user-agent");
+                false -> case (B =:= 115) of
+                    true -> ci_name_match(Raw, Lo, "set-cookie");
                     false -> nil
                 end
             end
         end;
-        12 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-type")) of
-            true -> "content-type";
-            false -> nil
-        end;
-        14 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "content-length")) of
-            true -> "content-length";
-            false -> nil
-        end;
-        15 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "accept-encoding")) of
-            true -> "accept-encoding";
-            false -> nil
-        end;
-        17 -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "transfer-encoding")) of
-            true -> "transfer-encoding";
-            false -> nil
-        end;
+        12 -> ci_name_match(Raw, Lo, "content-type");
+        14 -> ci_name_match(Raw, Lo, "content-length");
+        15 -> ci_name_match(Raw, Lo, "accept-encoding");
+        17 -> ci_name_match(Raw, Lo, "transfer-encoding");
         _ -> nil
     end.
 
-%% Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
+%% Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent): ALPHA, DIGIT and
+%% !#$%&'*+-.^_`|~, tested by byte range so a letter costs two or three compares.
 % local
 % -spec tchar_p(integer()) -> boolean().
 tchar_p(B) ->
-    (((B >= 97) andalso (B =< 122)) orelse
-        ((B >= 65) andalso (B =< 90)) orelse
-        ((B >= 48) andalso (B =< 57)) orelse
-        (B =:= 45) orelse
-        (B =:= 95) orelse
-        (B =:= 46) orelse
-        (B =:= 33) orelse
-        (B =:= 35) orelse
-        (B =:= 36) orelse
-        (B =:= 37) orelse
-        (B =:= 38) orelse
-        (B =:= 39) orelse
-        (B =:= 42) orelse
-        (B =:= 43) orelse
-        (B =:= 94) orelse
-        (B =:= 96) orelse
-        (B =:= 124) orelse
-        (B =:= 126)).
+    case (B >= 97) of
+        true -> ((B =< 122) orelse (B =:= 124) orelse (B =:= 126));
+        false -> case (B >= 65) of
+            true -> ((B =< 90) orelse (B =:= 94) orelse (B =:= 95) orelse (B =:= 96));
+            false -> case (B >= 48) of
+                true -> (B =< 57);
+                false -> ((B =:= 45) orelse
+                    (B =:= 46) orelse
+                    (B =:= 33) orelse
+                    (B =:= 35) orelse
+                    (B =:= 36) orelse
+                    (B =:= 37) orelse
+                    (B =:= 38) orelse
+                    (B =:= 39) orelse
+                    (B =:= 42) orelse
+                    (B =:= 43))
+            end
+        end
+    end.
 
-%% Returns t if every byte of s[i..n) is a tchar.
+%% Returns t if every byte of s[i..n) is a tchar. Letters (OR-ing 0x20 folds exactly A-Z onto a-z) and '-',
+%% nearly every field-name byte, are tested inline before the full tchar-p class test.
 % local
 % -spec token_loop(string(), integer(), integer()) -> boolean().
 token_loop(S, I, N) ->
     case (I >= N) of
         true -> true;
-        false -> case al_truthy(tchar_p(al_at(S, I))) of
-            true -> token_loop(S, al_wrap((I + 1)), N);
-            false -> nil
-        end
+        false ->
+            B = al_at(S, I),
+            F = (B bor 32),
+            case (((F >= 97) andalso (F =< 122)) orelse (B =:= 45) orelse al_truthy(tchar_p(B))) of
+                true ->
+                    token_loop(S, al_wrap((I + 1)), N);
+                false -> nil
+            end
     end.
 
 %% Returns t if s[lo..hi) is a non-empty RFC 9110 token.
@@ -659,11 +681,22 @@ request_query_offset(Raw, Pos, End) ->
             end
     end.
 
+%% Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
+%% repeats the previous one on the connection shares its string and needs no record update.
+% local
+% -spec reuse_range(string(), integer(), integer(), string()) -> string().
+reuse_range(Raw, Lo, Hi, Old) ->
+    case ((al_len(Old) =:= al_wrap((Hi - Lo))) andalso al_truthy(string_eq_at(Raw, Lo, Old))) of
+        true -> Old;
+        false -> al_sub(Raw, Lo, Hi)
+    end.
+
 %% The fixed-width HTTP version places the second space without scanning the target twice.
 %% GET/HEAD prove their method token by matching the literal; other methods still need validation.
+%% old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
 % local
-% -spec parse_request_line_range(string(), integer(), integer()) -> reqline().
-parse_request_line_range(Raw, Start, N) ->
+% -spec parse_request_line_range(string(), integer(), integer(), string(), string()) -> reqline().
+parse_request_line_range(Raw, Start, N, OldPath, OldQuery) ->
     Known = case al_truthy(string_eq_at(Raw, Start, "GET ")) of
         true -> "GET";
         false -> case al_truthy(string_eq_at(Raw, Start, "HEAD ")) of
@@ -694,10 +727,10 @@ parse_request_line_range(Raw, Start, N) ->
                             true -> intern_method(Raw, Start, Sp1);
                             false -> Known
                         end,
-                        al_sub(Raw, Tlo, Qidx),
+                        reuse_range(Raw, Tlo, Qidx, OldPath),
                         case (Qidx =:= Sp2) of
                             true -> "";
-                            false -> al_sub(Raw, al_wrap((Qidx + 1)), Sp2)
+                            false -> reuse_range(Raw, al_wrap((Qidx + 1)), Sp2, OldQuery)
                         end,
                         intern_version(Raw, al_wrap((Sp2 + 1)), N)
                     ])
@@ -814,28 +847,25 @@ should_keep_alive_p(Version, Headers) ->
         end
     end.
 
-%% Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately.
+%% Accepts URI unreserved and sub-delimiter bytes (ALPHA, DIGIT, -._~ and !$&'()*+,;=), tested by byte range;
+%% duplicate Host lines are rejected separately.
 % local
 % -spec host_name_byte_p(integer()) -> boolean().
 host_name_byte_p(B) ->
-    (((B >= 65) andalso (B =< 90)) orelse
-        ((B >= 97) andalso (B =< 122)) orelse
-        ((B >= 48) andalso (B =< 57)) orelse
-        (B =:= 45) orelse
-        (B =:= 46) orelse
-        (B =:= 95) orelse
-        (B =:= 126) orelse
-        (B =:= 33) orelse
-        (B =:= 36) orelse
-        (B =:= 38) orelse
-        (B =:= 39) orelse
-        (B =:= 40) orelse
-        (B =:= 41) orelse
-        (B =:= 42) orelse
-        (B =:= 43) orelse
-        (B =:= 44) orelse
-        (B =:= 59) orelse
-        (B =:= 61)).
+    case (B >= 97) of
+        true -> ((B =< 122) orelse (B =:= 126));
+        false -> case (B >= 65) of
+            true -> ((B =< 90) orelse (B =:= 95));
+            false -> case (B >= 48) of
+                true -> ((B =< 57) orelse (B =:= 59) orelse (B =:= 61));
+                false -> ((B =:= 45) orelse
+                    (B =:= 46) orelse
+                    (B =:= 33) orelse
+                    (B =:= 36) orelse
+                    ((B >= 38) andalso (B =< 44)))
+            end
+        end
+    end.
 
 %% Validates a URI registered name in place, including well-formed percent escapes.
 % local
@@ -967,6 +997,20 @@ target_authority_p(Method, Path) ->
                     end;
                 false -> nil
             end
+    end.
+
+%% t when this request's Host value is nonempty and equals the one of pr, the previous request accepted on the
+%% connection: request-host-ok-p already validated those bytes, and a nonempty value's validity depends on
+%% them alone, so a client repeating its Host is not validated again on every request.
+% local
+% -spec host_repeats_p(httpparsereq() | nil, httpheaders()) -> boolean().
+host_repeats_p(Pr, Headers) ->
+    case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false ->
+            H = maps:get("host", Headers, nil),
+            Ph = maps:get("host", maps:get(':headers', Pr, nil), nil),
+            (is_list(H) andalso is_list(Ph) andalso (al_len(H) > 0) andalso (H =:= Ph))
     end.
 
 %% Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
@@ -1733,13 +1777,75 @@ read_tcp_request_body(Fd, Rest, Te, Cl, MaxBody, TimeoutMs) ->
         end
     end.
 
-%% Validates a delimited head and copies the unread suffix only for a framed body.
+%% The request record of one parse. prev is the previous result on the same connection: when its request holds
+%% exactly the nine plain fields it is the template, and only the fields whose values differ are put, which is
+%% much cheaper than building a fresh nine-field record; otherwise a fresh record is built.
+% local
+% -spec build_tcp_req(tcpreq(), string(), string(), string(), string(), httpheaders(), string(), integer(), boolean(), integer()) -> httpparsereq().
+build_tcp_req(Prev, Method, Path, Query, Version, Headers, Body, Fd, Ka, WrTmo) ->
+    Pr = al_at(Prev, 2),
+    case ((Pr =:= nil orelse Pr =:= []) orelse (not (al_len(Pr) =:= 9))) of
+        true -> #{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body, ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo};
+        false ->
+            R0 = case (maps:get(':method', Pr, nil) =:= Method) of
+                true -> Pr;
+                false -> al_put(Pr, ':method', Method)
+            end,
+            R1 = case (maps:get(':path', R0, nil) =:= Path) of
+                true -> R0;
+                false -> al_put(R0, ':path', Path)
+            end,
+            R2 = case (maps:get(':query', R1, nil) =:= Query) of
+                true -> R1;
+                false -> al_put(R1, ':query', Query)
+            end,
+            R3 = case (maps:get(':version', R2, nil) =:= Version) of
+                true -> R2;
+                false -> al_put(R2, ':version', Version)
+            end,
+            R4 = case (maps:get(':headers', R3, nil) =:= Headers) of
+                true -> R3;
+                false -> al_put(R3, ':headers', Headers)
+            end,
+            R5 = case (maps:get(':body', R4, nil) =:= Body) of
+                true -> R4;
+                false -> al_put(R4, ':body', Body)
+            end,
+            R6 = case (maps:get(':fd', R5, nil) =:= Fd) of
+                true -> R5;
+                false -> al_put(R5, ':fd', Fd)
+            end,
+            R7 = case (maps:get(':keep-alive', R6, nil) =:= Ka) of
+                true -> R6;
+                false -> al_put(R6, ':keep-alive', Ka)
+            end,
+            case (maps:get(':write-timeout-ms', R7, nil) =:= WrTmo) of
+                true -> R7;
+                false -> al_put(R7, ':write-timeout-ms', WrTmo)
+            end
+    end.
+
+%% Validates a delimited head and copies the unread suffix only for a framed body. prev is the previous result on
+%% the connection (see build-tcp-req), whose target strings are reused when the new request repeats them.
 % local
 % !caps: !io
-% -spec parse_tcp_request(integer(), string(), integer(), integer(), integer(), httpcfg()) -> tcpreq().
-parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
+% -spec parse_tcp_request(integer(), string(), integer(), integer(), integer(), integer(), integer(), tcpreq()) -> tcpreq().
+parse_tcp_request(Fd, Raw, Base, End, RdTmo, MaxBody, WrTmo, Prev) ->
+    Pr = al_at(Prev, 2),
     RlineEnd = string_find(Raw, "\r\n", Base),
-    Rl = parse_request_line_range(Raw, Base, RlineEnd),
+    Rl = parse_request_line_range(
+        Raw,
+        Base,
+        RlineEnd,
+        case (Pr =:= nil orelse Pr =:= []) of
+            true -> "";
+            false -> maps:get(':path', Pr, nil)
+        end,
+        case (Pr =:= nil orelse Pr =:= []) of
+            true -> "";
+            false -> maps:get(':query', Pr, nil)
+        end
+    ),
     Headers = case (al_at(Rl, 0) =:= ok) of
         true -> parse_headers_loop(Raw, al_wrap((RlineEnd + 2)), End, #{}, nil, true);
         false -> nil
@@ -1748,7 +1854,8 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
         true -> tcp_req_error('bad-request', al_at(Rl, 1));
         false -> case (Headers =:= nil orelse Headers =:= []) of
             true -> tcp_req_error('bad-request', "invalid header field");
-            false -> case (not al_truthy(request_host_ok_p(al_at(Rl, 4), al_at(Rl, 1), al_at(Rl, 2), Headers))) of
+            false -> case (not (al_truthy(host_repeats_p(Pr, Headers)) orelse
+                al_truthy(request_host_ok_p(al_at(Rl, 4), al_at(Rl, 1), al_at(Rl, 2), Headers)))) of
                 true -> tcp_req_error('bad-request', "missing or invalid Host");
                 false -> Method = al_at(Rl, 1),
                 Version = al_at(Rl, 4),
@@ -1774,15 +1881,7 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
                 end,
                 Next = al_wrap((End + 4)),
                 Br = case al_truthy(Framed) of
-                    true ->
-                        read_tcp_request_body(
-                            Fd,
-                            after_header(Raw, End),
-                            Te,
-                            Cl,
-                            maps:get(':max-body-bytes', Cfg, nil),
-                            RdTmo
-                        );
+                    true -> read_tcp_request_body(Fd, after_header(Raw, End), Te, Cl, MaxBody, RdTmo);
                     false -> nil
                 end,
                 case ((not (Br =:= nil orelse Br =:= [])) andalso (not (al_at(Br, 0) =:= ok))) of
@@ -1798,10 +1897,21 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
                         al_vec([
                             ok,
                             "",
-                            #{':method' => Method, ':path' => al_at(Rl, 2), ':query' => al_at(Rl, 3), ':version' => Version, ':headers' => Headers, ':body' => case (Br =:= nil orelse Br =:= []) of
-                                true -> "";
-                                false -> al_at(Br, 1)
-                            end, ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => maps:get(':write-timeout-ms', Cfg, nil)},
+                            build_tcp_req(
+                                Prev,
+                                Method,
+                                al_at(Rl, 2),
+                                al_at(Rl, 3),
+                                Version,
+                                Headers,
+                                case (Br =:= nil orelse Br =:= []) of
+                                    true -> "";
+                                    false -> al_at(Br, 1)
+                                end,
+                                Fd,
+                                Ka,
+                                WrTmo
+                            ),
                             case (Br =:= nil orelse Br =:= []) of
                                 true -> Raw;
                                 false -> al_at(Br, 2)
@@ -1829,16 +1939,37 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
         end
     end.
 
+%% A placeholder previous result for a connection's first request: no template request.
+% -spec no_prev_req() -> tcpreq().
+no_prev_req() ->
+    al_vec([none, "", nil, "", 0, nil]).
+
+%% read-http-request with the connection limits passed directly (no record to check per request) and prev, the
+%% previous result this function returned on the same connection (no-prev-req for the first): the new record
+%% is built from its request (see build-tcp-req), and a repeated Host value is not validated again.
+% !caps: !io
+% -spec read_http_request_from(integer(), string(), integer(), integer(), integer(), integer(), integer(), tcpreq()) -> tcpreq().
+read_http_request_from(Fd, Buf, Start, RdTmo, MaxHdr, MaxBody, WrTmo, Prev) ->
+    Hr = read_header_range(Fd, Buf, Start, MaxHdr, RdTmo, Start),
+    case (al_at(Hr, 0) =:= ok) of
+        true -> parse_tcp_request(Fd, al_at(Hr, 1), al_at(Hr, 3), al_at(Hr, 2), RdTmo, MaxBody, WrTmo, Prev);
+        false -> tcp_req_error(al_at(Hr, 0), al_at(Hr, 1))
+    end.
+
 %% Delimits the current request and dispatches it to the strict parser without copying the head.
 % !caps: !io
 % -spec read_http_request(integer(), string(), integer(), httpcfg()) -> tcpreq().
 read_http_request(Fd, Buf, Start, Cfg) ->
-    RdTmo = maps:get(':read-timeout-ms', Cfg, nil),
-    Hr = read_header_range(Fd, Buf, Start, maps:get(':max-header-bytes', Cfg, nil), RdTmo, Start),
-    case (al_at(Hr, 0) =:= ok) of
-        true -> parse_tcp_request(Fd, al_at(Hr, 1), al_at(Hr, 3), al_at(Hr, 2), RdTmo, Cfg);
-        false -> tcp_req_error(al_at(Hr, 0), al_at(Hr, 1))
-    end.
+    read_http_request_from(
+        Fd,
+        Buf,
+        Start,
+        maps:get(':read-timeout-ms', Cfg, nil),
+        maps:get(':max-header-bytes', Cfg, nil),
+        maps:get(':max-body-bytes', Cfg, nil),
+        maps:get(':write-timeout-ms', Cfg, nil),
+        no_prev_req()
+    ).
 
 %% Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
 %% or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
@@ -1862,7 +1993,7 @@ tls_read_http_request(Conn, Buf, Cfg) ->
             false -> Hblen
         end,
         Rl = case al_truthy(head_framing_ok_p(HdrBlock)) of
-            true -> parse_request_line_range(HdrBlock, 0, RlineEnd);
+            true -> parse_request_line_range(HdrBlock, 0, RlineEnd, "", "");
             false -> al_vec([err, "invalid header framing", "", "", ""])
         end,
         Headers = case (al_at(Rl, 0) =:= ok) of

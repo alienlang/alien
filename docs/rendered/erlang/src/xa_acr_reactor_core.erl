@@ -339,16 +339,22 @@ xa_acr_reactor_core_heap_routines() ->
                     [
                         'let*',
                         [
-                            [want, i64, ['+', [load, i64, ['i64->ptr', cw], 72], 1]],
+                            [nws, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]],
+                            [
+                                want,
+                                i64,
+                                [
+                                    'if',
+                                    ['>', nws, 1],
+                                    ['+', [urem, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_reactor_home_rr"]], 0, 1], nws], 1],
+                                    ['+', [load, i64, ['i64->ptr', cw], 72], 1]
+                                ]
+                            ],
                             [shs, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0]]
                         ],
                         [
                             'if',
-                            [
-                                'and',
-                                ['!=', shs, 0],
-                                ['<=', want, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]]
-                            ],
+                            ['and', ['!=', shs, 0], ['<=', want, nws]],
                             [
                                 'let',
                                 [[sp, i64, ['+', shs, [shl, ['-', want, 1], 7]]]],

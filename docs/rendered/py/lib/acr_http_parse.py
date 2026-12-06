@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 92 fns, 2 structs | 21 effectful]
+# [Alien pure view (python) | 99 fns, 2 structs | 22 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -53,7 +53,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_parse
 
-# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 import acr_net as net
 
@@ -420,93 +420,93 @@ def acr_http_parse__eq_ci_slice_p(raw: str, lo: int, hi: int, target: str) -> bo
         else None
     )
 
-# Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy.
+# Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
+# length n. OR-ing 0x20 folds an ASCII letter onto its lowercase form and keeps '-'; the only other byte that
+# folds onto either is CR (onto '-'), and a field name never holds one, so folded 4-byte words compare exactly.
+# local
+def acr_http_parse__ci_name_eq_loop(raw: str, lo: int, target: str, i: int, n: int) -> bool:
+    if (al_wrap((i + 4)) <= n):
+        return (
+            acr_http_parse__ci_name_eq_loop(raw, lo, target, al_wrap((i + 4)), n)
+            if al_num_eq((bytes_u32_at(raw, al_wrap((lo + i))) | 538976288), bytes_u32_at(target, i))
+            else None
+        )
+    elif (i < n):
+        return (
+            acr_http_parse__ci_name_eq_loop(raw, lo, target, al_wrap((i + 1)), n)
+            if al_num_eq((al_at(raw, al_wrap((lo + i))) | 32), al_at(target, i))
+            else None
+        )
+    else:
+        return True
+
+# Returns target when field name raw[lo..lo+len(target)) equals it case-insensitively (see ci-name-eq-loop).
+# local
+def acr_http_parse__ci_name_match(raw: str, lo: int, target: str) -> str | None:
+    if al_truthy(acr_http_parse__ci_name_eq_loop(raw, lo, target, 0, al_len(target))):
+        return target
+    else:
+        return None
+
+# Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. The caller passes a
+# name range with no CR, as ci-name-eq-loop requires; a matched name proves token syntax.
 # local
 def acr_http_parse__common_header_name(raw: str, lo: int, hi: int) -> str | None:
     __xar_case_k = al_wrap((hi - lo))
     if al_equal(__xar_case_k, 4):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "host")):
-            return "host"
-        else:
-            return None
+        return acr_http_parse__ci_name_match(raw, lo, "host")
     elif al_equal(__xar_case_k, 6):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "accept")):
-            return "accept"
-        else:
-            return None
+        return acr_http_parse__ci_name_match(raw, lo, "accept")
     elif al_equal(__xar_case_k, 10):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "user-agent")):
-            return "user-agent"
-        elif al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "connection")):
-            return "connection"
-        elif al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "set-cookie")):
-            return "set-cookie"
+        b = (al_at(raw, lo) | 32)
+        if al_num_eq(b, 99):
+            return acr_http_parse__ci_name_match(raw, lo, "connection")
+        elif al_num_eq(b, 117):
+            return acr_http_parse__ci_name_match(raw, lo, "user-agent")
+        elif al_num_eq(b, 115):
+            return acr_http_parse__ci_name_match(raw, lo, "set-cookie")
         else:
             return None
     elif al_equal(__xar_case_k, 12):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "content-type")):
-            return "content-type"
-        else:
-            return None
+        return acr_http_parse__ci_name_match(raw, lo, "content-type")
     elif al_equal(__xar_case_k, 14):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "content-length")):
-            return "content-length"
-        else:
-            return None
+        return acr_http_parse__ci_name_match(raw, lo, "content-length")
     elif al_equal(__xar_case_k, 15):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "accept-encoding")):
-            return "accept-encoding"
-        else:
-            return None
+        return acr_http_parse__ci_name_match(raw, lo, "accept-encoding")
     elif al_equal(__xar_case_k, 17):
-        if al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, "transfer-encoding")):
-            return "transfer-encoding"
-        else:
-            return None
+        return acr_http_parse__ci_name_match(raw, lo, "transfer-encoding")
     else:
         return None
 
-# Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
+# Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent): ALPHA, DIGIT and
+# !#$%&'*+-.^_`|~, tested by byte range so a letter costs two or three compares.
 # local
 def acr_http_parse__tchar_p(b: int) -> bool:
-    return (
-        (al_bool((b >= 97)) and al_bool((b <= 122))) or
-        (
-            (al_bool((b >= 65)) and al_bool((b <= 90))) or
+    if (b >= 97):
+        return (al_bool((b <= 122)) or (al_bool(al_num_eq(b, 124)) or al_bool(al_num_eq(b, 126))))
+    elif (b >= 65):
+        return (
+            al_bool((b <= 90)) or
+            (al_bool(al_num_eq(b, 94)) or (al_bool(al_num_eq(b, 95)) or al_bool(al_num_eq(b, 96))))
+        )
+    elif (b >= 48):
+        return al_bool((b <= 57))
+    else:
+        return (
+            al_bool(al_num_eq(b, 45)) or
             (
-                (al_bool((b >= 48)) and al_bool((b <= 57))) or
+                al_bool(al_num_eq(b, 46)) or
                 (
-                    al_bool(al_num_eq(b, 45)) or
+                    al_bool(al_num_eq(b, 33)) or
                     (
-                        al_bool(al_num_eq(b, 95)) or
+                        al_bool(al_num_eq(b, 35)) or
                         (
-                            al_bool(al_num_eq(b, 46)) or
+                            al_bool(al_num_eq(b, 36)) or
                             (
-                                al_bool(al_num_eq(b, 33)) or
+                                al_bool(al_num_eq(b, 37)) or
                                 (
-                                    al_bool(al_num_eq(b, 35)) or
-                                    (
-                                        al_bool(al_num_eq(b, 36)) or
-                                        (
-                                            al_bool(al_num_eq(b, 37)) or
-                                            (
-                                                al_bool(al_num_eq(b, 38)) or
-                                                (
-                                                    al_bool(al_num_eq(b, 39)) or
-                                                    (
-                                                        al_bool(al_num_eq(b, 42)) or
-                                                        (
-                                                            al_bool(al_num_eq(b, 43)) or
-                                                            (
-                                                                al_bool(al_num_eq(b, 94)) or
-                                                                (al_bool(al_num_eq(b, 96)) or (al_bool(al_num_eq(b, 124)) or al_bool(al_num_eq(b, 126))))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
+                                    al_bool(al_num_eq(b, 38)) or
+                                    (al_bool(al_num_eq(b, 39)) or (al_bool(al_num_eq(b, 42)) or al_bool(al_num_eq(b, 43))))
                                 )
                             )
                         )
@@ -514,17 +514,25 @@ def acr_http_parse__tchar_p(b: int) -> bool:
                 )
             )
         )
-    )
 
-# Returns t if every byte of s[i..n) is a tchar.
+# Returns t if every byte of s[i..n) is a tchar. Letters (OR-ing 0x20 folds exactly A-Z onto a-z) and '-',
+# nearly every field-name byte, are tested inline before the full tchar-p class test.
 # local
 def acr_http_parse__token_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
-    elif al_truthy(acr_http_parse__tchar_p(al_at(s, i))):
-        return acr_http_parse__token_loop(s, al_wrap((i + 1)), n)
     else:
-        return None
+        b = al_at(s, i)
+        f = (b | 32)
+        return (
+            acr_http_parse__token_loop(s, al_wrap((i + 1)), n)
+            if al_truthy((
+                True
+                if ((f >= 97) and (f <= 122))
+                else (True if al_num_eq(b, 45) else acr_http_parse__tchar_p(b))
+            ))
+            else None
+        )
 
 # Returns t if s[lo..hi) is a non-empty RFC 9110 token.
 # local
@@ -720,10 +728,20 @@ def acr_http_parse__request_query_offset(raw: str, pos: int, end: int) -> int:
         else:
             return acr_http_parse__request_query_offset(raw, al_wrap((pos + 1)), end)
 
+# Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
+# repeats the previous one on the connection shares its string and needs no record update.
+# local
+def acr_http_parse__reuse_range(raw: str, lo: int, hi: int, old: str) -> str:
+    if (al_num_eq(al_len(old), al_wrap((hi - lo))) and al_truthy(string_eq_at(raw, lo, old))):
+        return old
+    else:
+        return al_sub(raw, lo, hi)
+
 # The fixed-width HTTP version places the second space without scanning the target twice.
 # GET/HEAD prove their method token by matching the literal; other methods still need validation.
+# old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
 # local
-def acr_http_parse__parse_request_line_range(raw: str, start: int, n: int) -> AcrHttpParse__ReqLine:
+def acr_http_parse__parse_request_line_range(raw: str, start: int, n: int, old_path: str, old_query: str) -> AcrHttpParse__ReqLine:
     known = ("GET" if al_truthy(string_eq_at(raw, start, "GET ")) else ("HEAD" if al_truthy(string_eq_at(raw, start, "HEAD ")) else None))
     sp1 = (bytes_find_byte(raw, start, 32) if (known is None) else al_wrap((start + al_len(known))))
     tlo = al_wrap((sp1 + 1))
@@ -742,8 +760,12 @@ def acr_http_parse__parse_request_line_range(raw: str, start: int, n: int) -> Ac
             return [
                 sym("ok"),
                 (acr_http_parse__intern_method(raw, start, sp1) if (known is None) else known),
-                al_sub(raw, tlo, qidx),
-                ("" if al_num_eq(qidx, sp2) else al_sub(raw, al_wrap((qidx + 1)), sp2)),
+                acr_http_parse__reuse_range(raw, tlo, qidx, old_path),
+                (
+                    ""
+                    if al_num_eq(qidx, sp2)
+                    else acr_http_parse__reuse_range(raw, al_wrap((qidx + 1)), sp2, old_query)
+                ),
                 acr_http_parse__intern_version(raw, al_wrap((sp2 + 1)), n)
             ]
 
@@ -831,55 +853,27 @@ def acr_http_parse__should_keep_alive_p(version: str, headers: AcrHttpParse__Htt
     else:
         return True
 
-# Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately.
+# Accepts URI unreserved and sub-delimiter bytes (ALPHA, DIGIT, -._~ and !$&'()*+,;=), tested by byte range;
+# duplicate Host lines are rejected separately.
 # local
 def acr_http_parse__host_name_byte_p(b: int) -> bool:
-    return (
-        (al_bool((b >= 65)) and al_bool((b <= 90))) or
-        (
-            (al_bool((b >= 97)) and al_bool((b <= 122))) or
+    if (b >= 97):
+        return (al_bool((b <= 122)) or al_bool(al_num_eq(b, 126)))
+    elif (b >= 65):
+        return (al_bool((b <= 90)) or al_bool(al_num_eq(b, 95)))
+    elif (b >= 48):
+        return (al_bool((b <= 57)) or (al_bool(al_num_eq(b, 59)) or al_bool(al_num_eq(b, 61))))
+    else:
+        return (
+            al_bool(al_num_eq(b, 45)) or
             (
-                (al_bool((b >= 48)) and al_bool((b <= 57))) or
+                al_bool(al_num_eq(b, 46)) or
                 (
-                    al_bool(al_num_eq(b, 45)) or
-                    (
-                        al_bool(al_num_eq(b, 46)) or
-                        (
-                            al_bool(al_num_eq(b, 95)) or
-                            (
-                                al_bool(al_num_eq(b, 126)) or
-                                (
-                                    al_bool(al_num_eq(b, 33)) or
-                                    (
-                                        al_bool(al_num_eq(b, 36)) or
-                                        (
-                                            al_bool(al_num_eq(b, 38)) or
-                                            (
-                                                al_bool(al_num_eq(b, 39)) or
-                                                (
-                                                    al_bool(al_num_eq(b, 40)) or
-                                                    (
-                                                        al_bool(al_num_eq(b, 41)) or
-                                                        (
-                                                            al_bool(al_num_eq(b, 42)) or
-                                                            (
-                                                                al_bool(al_num_eq(b, 43)) or
-                                                                (al_bool(al_num_eq(b, 44)) or (al_bool(al_num_eq(b, 59)) or al_bool(al_num_eq(b, 61))))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                    al_bool(al_num_eq(b, 33)) or
+                    (al_bool(al_num_eq(b, 36)) or (al_bool((b >= 38)) and al_bool((b <= 44))))
                 )
             )
         )
-    )
 
 # Validates a URI registered name in place, including well-formed percent escapes.
 # local
@@ -999,6 +993,18 @@ def acr_http_parse__target_authority_p(method: str, path: str) -> bool:
             else None
         )
     )
+
+# t when this request's Host value is nonempty and equals the one of pr, the previous request accepted on the
+# connection: request-host-ok-p already validated those bytes, and a nonempty value's validity depends on
+# them alone, so a client repeating its Host is not validated again on every request.
+# local
+def acr_http_parse__host_repeats_p(pr: AcrHttpParse__HttpParseReq | None, headers: AcrHttpParse__HttpHeaders) -> bool:
+    if (pr is None):
+        return None
+    else:
+        h = headers.get("host")
+        ph = pr.get(sym(":headers")).get("host")
+        return (stringp(h) and (stringp(ph) and (al_bool((al_len(h) > 0)) and al_equal(h, ph))))
 
 # Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
 # may carry an explicitly empty value. The header parser has already removed outer OWS.
@@ -1604,12 +1610,46 @@ def acr_http_parse__read_tcp_request_body(fd: int, rest: str, te: str | None, cl
     else:
         return [sym("ok"), "", rest]
 
-# Validates a delimited head and copies the unread suffix only for a framed body.
+# The request record of one parse. prev is the previous result on the same connection: when its request holds
+# exactly the nine plain fields it is the template, and only the fields whose values differ are put, which is
+# much cheaper than building a fresh nine-field record; otherwise a fresh record is built.
+# local
+def acr_http_parse__build_tcp_req(prev: AcrHttpParse__TcpReq, method: str, path: str, query: str, version: str, headers: AcrHttpParse__HttpHeaders, body: str, fd: int, ka: bool, wr_tmo: int) -> AcrHttpParse__HttpParseReq:
+    pr = al_at(prev, 2)
+    if ((pr is None) or (not al_num_eq(al_len(pr), 9))):
+        return {
+            sym(":method"): method,
+            sym(":path"): path,
+            sym(":query"): query,
+            sym(":version"): version,
+            sym(":headers"): headers,
+            sym(":body"): body,
+            sym(":fd"): fd,
+            sym(":keep-alive"): ka,
+            sym(":write-timeout-ms"): wr_tmo
+        }
+    else:
+        r0 = (pr if al_eq(pr.get(sym(":method")), method) else map_put(pr, sym(":method"), method))
+        r1 = (r0 if al_eq(r0.get(sym(":path")), path) else map_put(r0, sym(":path"), path))
+        r2 = (r1 if al_eq(r1.get(sym(":query")), query) else map_put(r1, sym(":query"), query))
+        r3 = (r2 if al_eq(r2.get(sym(":version")), version) else map_put(r2, sym(":version"), version))
+        r4 = (r3 if al_eq(r3.get(sym(":headers")), headers) else map_put(r3, sym(":headers"), headers))
+        r5 = (r4 if al_eq(r4.get(sym(":body")), body) else map_put(r4, sym(":body"), body))
+        r6 = (r5 if al_num_eq(r5.get(sym(":fd")), fd) else map_put(r5, sym(":fd"), fd))
+        r7 = (r6 if al_eq(r6.get(sym(":keep-alive")), ka) else map_put(r6, sym(":keep-alive"), ka))
+        if al_num_eq(r7.get(sym(":write-timeout-ms")), wr_tmo):
+            return r7
+        else:
+            return map_put(r7, sym(":write-timeout-ms"), wr_tmo)
+
+# Validates a delimited head and copies the unread suffix only for a framed body. prev is the previous result on
+# the connection (see build-tcp-req), whose target strings are reused when the new request repeats them.
 # local
 # !caps: !io
-def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd_tmo: int, cfg: AcrHttpParse__HttpCfg) -> AcrHttpParse__TcpReq:
+def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd_tmo: int, max_body: int, wr_tmo: int, prev: AcrHttpParse__TcpReq) -> AcrHttpParse__TcpReq:
+    pr = al_at(prev, 2)
     rline_end = string_find(raw, "\r\n", base)
-    rl = acr_http_parse__parse_request_line_range(raw, base, rline_end)
+    rl = acr_http_parse__parse_request_line_range(raw, base, rline_end, ("" if (pr is None) else pr.get(sym(":path"))), ("" if (pr is None) else pr.get(sym(":query"))))
     headers = (
         acr_http_parse__parse_headers_loop(raw, al_wrap((rline_end + 2)), end, {}, None, True)
         if al_eq(al_at(rl, 0), sym("ok"))
@@ -1619,7 +1659,8 @@ def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd
         return acr_http_parse__tcp_req_error(sym("bad-request"), al_at(rl, 1))
     elif (headers is None):
         return acr_http_parse__tcp_req_error(sym("bad-request"), "invalid header field")
-    elif (not al_truthy(acr_http_parse__request_host_ok_p(al_at(rl, 4), al_at(rl, 1), al_at(rl, 2), headers))):
+    elif (not (al_truthy(acr_http_parse__host_repeats_p(pr, headers)) or
+        al_truthy(acr_http_parse__request_host_ok_p(al_at(rl, 4), al_at(rl, 1), al_at(rl, 2), headers)))):
         return acr_http_parse__tcp_req_error(sym("bad-request"), "missing or invalid Host")
     else:
         method = al_at(rl, 1)
@@ -1637,7 +1678,7 @@ def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd
         framed = (has_te if al_truthy(has_te) else al_bool((not (cl is None))))
         next = al_wrap((end + 4))
         br = (
-            acr_http_parse__read_tcp_request_body(fd, acr_http_parse__after_header(raw, end), te, cl, cfg.get(sym(":max-body-bytes")), rd_tmo)
+            acr_http_parse__read_tcp_request_body(fd, acr_http_parse__after_header(raw, end), te, cl, max_body, rd_tmo)
             if al_truthy(framed)
             else None
         )
@@ -1647,17 +1688,7 @@ def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd
             return [
                 sym("ok"),
                 "",
-                {
-                    sym(":method"): method,
-                    sym(":path"): al_at(rl, 2),
-                    sym(":query"): al_at(rl, 3),
-                    sym(":version"): version,
-                    sym(":headers"): headers,
-                    sym(":body"): ("" if (br is None) else al_at(br, 1)),
-                    sym(":fd"): fd,
-                    sym(":keep-alive"): ka,
-                    sym(":write-timeout-ms"): cfg.get(sym(":write-timeout-ms"))
-                },
+                acr_http_parse__build_tcp_req(prev, method, al_at(rl, 2), al_at(rl, 3), version, headers, ("" if (br is None) else al_at(br, 1)), fd, ka, wr_tmo),
                 (raw if (br is None) else al_at(br, 2)),
                 (next if (br is None) else 0),
                 (
@@ -1680,15 +1711,25 @@ def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd
                 )
             ]
 
+# A placeholder previous result for a connection's first request: no template request.
+def acr_http_parse__no_prev_req() -> AcrHttpParse__TcpReq:
+    return [sym("none"), "", None, "", 0, None]
+
+# read-http-request with the connection limits passed directly (no record to check per request) and prev, the
+# previous result this function returned on the same connection (no-prev-req for the first): the new record
+# is built from its request (see build-tcp-req), and a repeated Host value is not validated again.
+# !caps: !io
+def acr_http_parse__read_http_request_from(fd: int, buf: str, start: int, rd_tmo: int, max_hdr: int, max_body: int, wr_tmo: int, prev: AcrHttpParse__TcpReq) -> AcrHttpParse__TcpReq:
+    hr = acr_http_parse__read_header_range(fd, buf, start, max_hdr, rd_tmo, start)
+    if al_eq(al_at(hr, 0), sym("ok")):
+        return acr_http_parse__parse_tcp_request(fd, al_at(hr, 1), al_at(hr, 3), al_at(hr, 2), rd_tmo, max_body, wr_tmo, prev)
+    else:
+        return acr_http_parse__tcp_req_error(al_at(hr, 0), al_at(hr, 1))
+
 # Delimits the current request and dispatches it to the strict parser without copying the head.
 # !caps: !io
 def acr_http_parse__read_http_request(fd: int, buf: str, start: int, cfg: AcrHttpParse__HttpCfg) -> AcrHttpParse__TcpReq:
-    rd_tmo = cfg.get(sym(":read-timeout-ms"))
-    hr = acr_http_parse__read_header_range(fd, buf, start, cfg.get(sym(":max-header-bytes")), rd_tmo, start)
-    if al_eq(al_at(hr, 0), sym("ok")):
-        return acr_http_parse__parse_tcp_request(fd, al_at(hr, 1), al_at(hr, 3), al_at(hr, 2), rd_tmo, cfg)
-    else:
-        return acr_http_parse__tcp_req_error(al_at(hr, 0), al_at(hr, 1))
+    return acr_http_parse__read_http_request_from(fd, buf, start, cfg.get(sym(":read-timeout-ms")), cfg.get(sym(":max-header-bytes")), cfg.get(sym(":max-body-bytes")), cfg.get(sym(":write-timeout-ms")), acr_http_parse__no_prev_req())
 
 # Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
 # or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
@@ -1707,7 +1748,7 @@ def acr_http_parse__tls_read_http_request(conn: tls.Tlsconnection, buf: str, cfg
             rline_end = (first_crlf if (first_crlf >= 0) else hblen)
             hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else hblen)
             rl = (
-                acr_http_parse__parse_request_line_range(hdr_block, 0, rline_end)
+                acr_http_parse__parse_request_line_range(hdr_block, 0, rline_end, "", "")
                 if al_truthy(acr_http_parse__head_framing_ok_p(hdr_block))
                 else [sym("err"), "invalid header framing", "", "", ""]
             )

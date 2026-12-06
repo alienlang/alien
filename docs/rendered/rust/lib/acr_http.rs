@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 7 structs | 83 effectful]
+// [Alien pure view (rust) | 116 fns, 7 structs | 83 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1051,15 +1051,40 @@ pub mod acr_http {
         }
     }
 
-    /// Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut.
+    /// True when a legacy handler's map already is a normalized buffered response: exactly the three fields
+    /// :status (a fixnum), :headers (a map) and :body (a string), which normalize-handler-map would copy unchanged.
+    // local
+    fn normalized_resp_p<V>(res: HashMap<Symbol, V>) -> bool {
+        if (res.len() == 3) {
+            if al_truthy(&(fixnump(res.get(sym(":status"))))) {
+                (mapp(res.get(sym(":headers"))) && stringp(res.get(sym(":body"))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Views a response map that normalized-resp-p accepted as an HttpResp; the parameter check proves the record.
+    // local
+    fn as_http_resp(r: HttpResp) -> HttpResp {
+        r
+    }
+
+    /// Wrap an untyped legacy route handler in a closure whose return value is normalized to HttpHandlerOut. The
+    /// adapter checks the handler's result itself, so its own parameter and result carry no second record check; an
+    /// already normalized response is returned as is instead of being rebuilt on every request.
     // local
     // !caps: !dyn
     fn wrap_legacy_handler<H>(handler: H) -> impl Fn(HttpReq) -> HttpHandlerOut {
         let fn0 = (if (0 == 1) { sym("handler") } else { handler });
-        (|req: HttpReq| -> HttpHandlerOut {
+        (|req| {
             let res = fn0(req);
             if (!mapp(res)) {
                 acr_http_text(500, "Invalid Handler Response")
+            } else if al_truthy(&(normalized_resp_p(res))) {
+                as_http_resp(res)
             } else {
                 normalize_handler_map(res)
             }
@@ -1118,10 +1143,12 @@ pub mod acr_http {
         acr_http_router_typed(legacy_routes(routes, None))
     }
 
-    /// Invokes the handler on every request, including cache hits, and reports whether to read again.
+    /// Invokes the handler on every request, including cache hits, and reports whether to read again. The request
+    /// type q is the handler's own parameter type, so a request the parser just built reaches the handler without a
+    /// second record check here; the handler checks it as its own declaration demands.
     // local
     // !caps: (!io !actors !e)
-    fn serve_tcp_request<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, req: HttpReq, ka: bool, head_p: bool, wr_tmo: i64) -> bool {
+    fn serve_tcp_request<V, Q>(fd: i64, handler: impl Fn(Q) -> HashMap<Symbol, V>, req: Q, ka: bool, head_p: bool, wr_tmo: i64) -> bool {
         serve_response(fd, handler(req), ka, head_p, wr_tmo)
     }
 
@@ -1200,23 +1227,23 @@ pub mod acr_http {
     }
 
     /// Always run the handler. Only reuse response framing when status, body and content-type objects
-    /// match and both requests agree on HEAD. Returns the next cache, or nil to stop.
+    /// match and both requests agree on HEAD. Returns the next cache, or nil to stop. Generic in the request
+    /// type q for the reason given at serve-tcp-request; a missing field reads as nil, so each is looked up once.
     // local
     // !caps: (!io !actors !e)
-    fn serve_keep_alive<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, req: HttpReq, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
+    fn serve_keep_alive<V, Q>(fd: i64, handler: impl Fn(Q) -> HashMap<Symbol, V>, req: Q, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
         let resp = handler(req);
-        if ((!mapp(resp)) ||
-            (resp.contains_key(sym(":streamed")) && (!resp.get(sym(":streamed")).is_none()))) {
+        if ((!mapp(resp)) || (!resp.get(sym(":streamed")).is_none())) {
             if al_truthy(&(serve_response(fd, resp, true, head_p, wr_tmo))) {
                 cache
             } else {
                 None
             }
         } else {
-            let s0 = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
-            let status = (if (numberp(s0) && (!f64p(s0))) { (s0 as i64) } else { 200 });
-            let hdrs0 = (if resp.contains_key(sym(":headers")) { resp.get(sym(":headers")) } else { None });
-            let b0 = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
+            let s0 = resp.get(sym(":status"));
+            let status = (if al_truthy(&(fixnump(s0))) { s0 } else { (if (numberp(s0) && (!f64p(s0))) { (s0 as i64) } else { 200 }) });
+            let hdrs0 = resp.get(sym(":headers"));
+            let b0 = resp.get(sym(":body"));
             let body0 = (if stringp(b0) { b0 } else { "" });
             let ct = repeat_content_type(hdrs0, cache);
             if ((!ct.is_none()) &&
@@ -1255,36 +1282,49 @@ pub mod acr_http {
         }
     }
 
-    /// Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
-    /// the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
+    /// Only byte-identical, standalone GET/HEAD heads reuse a parse: rr is that parse's result, whose request the
+    /// parser built and which rides in the result tuple, so repeating it checks no record again. A miss passes the
+    /// complete read to the strict parser, including partial heads and pipeline suffixes. The response cache is
+    /// independent.
     // local
     // !caps: (!io !actors !e)
-    fn conn_serve_repeated<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, wire: String, req: HttpReq, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache) -> Symbol {
+    fn conn_serve_repeated<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, wire: String, rr: Tcpreq, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache) -> Symbol {
         let chunk = net::acr_tcp_read_opt(fd, want, rd_tmo);
+        let req = al_at(rr, 2);
         if chunk.is_none() {
             sym("timeout")
         } else if (chunk.len() == 0) {
             sym("eof")
-        } else if ((rem_reqs > 1) && (chunk == wire)) {
+        } else if ((rem_reqs > 1) && (!req.is_none()) && (chunk == wire)) {
             let next = serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache);
             if next.is_none() {
                 sym("done")
             } else {
-                conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, req, head_p, want, rd_tmo, wr_tmo, next)
+                conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, rr, head_p, want, rd_tmo, wr_tmo, next)
             }
         } else {
-            conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache)
+            conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, rr)
         }
     }
 
-    /// Serves sequential requests, retaining an unread pipeline suffix via its cursor.
+    /// Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
+    /// on the connection, the template of the next request record (no-prev-req before the first).
     // local
     // !caps: (!io !actors !e)
-    fn conn_serve_loop<V>(fd: i64, buf: String, start: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, cache: WireCache) -> Symbol {
+    fn conn_serve_loop<V>(fd: i64, buf: String, start: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, cache: WireCache, prev: Tcpreq) -> Symbol {
         if (rem_reqs <= 0) {
             sym("max-requests")
         } else {
-            let rr = read_http_request(fd, buf, start, cfg);
+            let rr = read_http_request_from(
+                fd,
+                buf,
+                start,
+                cfg.get(sym(":read-timeout-ms")),
+                cfg.get(sym(":max-header-bytes")),
+                cfg.get(sym(":max-body-bytes")),
+                cfg.get(sym(":write-timeout-ms")),
+                prev
+            );
             let req0 = al_at(rr, 2);
             if ((!(al_eq(al_at(rr, 0), sym("ok")))) || req0.is_none()) {
                 let tag = al_at(rr, 0);
@@ -1316,9 +1356,9 @@ pub mod acr_http {
                         sym("done")
                     } else if al_truthy(&(al_at(rr, 5))) {
                         let lim = al_wrap((cfg.get(sym(":max-header-bytes")) + 4));
-                        conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, req, head_p, (if (lim < 4096) { lim } else { 4096 }), cfg.get(sym(":read-timeout-ms")), wr_tmo, next)
+                        conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, rr, head_p, (if (lim < 4096) { lim } else { 4096 }), cfg.get(sym(":read-timeout-ms")), wr_tmo, next)
                     } else {
-                        conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next)
+                        conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next, rr)
                     }
                 }
             }
@@ -1363,7 +1403,7 @@ pub mod acr_http {
     // !caps: (!io !actors !e)
     fn conn_actor<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, reaper: Pid<HttpReaperMsg>) -> Symbol {
         {
-            let tag = conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")), empty_wire_cache());
+            let tag = conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")), empty_wire_cache(), no_prev_req());
             if (al_eq(tag, sym("eof")) || al_eq(tag, sym("eof-partial"))) {
                 None;
             } else {
