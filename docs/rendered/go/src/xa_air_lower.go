@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4187,9 +4187,38 @@ func xaAirLEmitOneRetguardNonopt(v any, gk0 any, st any) any {
 		return xaAirLEmitTupRetguard(v, nth(1, gk), nil, nil, st)
 	} else if alTruthy(xaAirLGkTvecP(gk)) {
 		return xaAirLEmitTvecRetguard(v, nth(1, gk), nth(2, gk), nil, nil, st)
+	} else if alTruthy(xaAirLGkSymlitP(gk)) {
+		return xaAirLEmitSymlitRetguard(v, nth(1, gk), nil, nil, st)
 	} else {
 		return alCons(v, st)
 	}
+}
+
+// True for a Wave-T12 singleton symbol guard descriptor `(symlit "<name>")`. Carrying it as a first-class return
+// guard (not a body-wrapping `let`) keeps self and same-guard tail calls in tail position.
+func xaAirLGkSymlitP(gk any) any {
+	return (pairp(gk) && alEq(alHead(gk), alSym("symlit")) && pairp(alTail(gk)) && stringp(nth(1, gk)))
+}
+
+// Emit a singleton symbol guard: `v` must be `eq` to the interned symbol `nm`, so a wrong symbol and every
+// non-symbol fail. `bok0`/`bfail` are nil for a standalone trapping guard and name the chain's blocks when this
+// is one member of a `(or ...)` union guard.
+func xaAirLEmitSymlitRetguard(v any, nm any, bok0 any, bfail any, st any) any {
+	okr := xaAirLGuardOkBlk("ylok_", bok0, st)
+	trr := xaAirLGuardFailBlk("yltr_", bfail, alTail(okr))
+	bok := alHead(okr)
+	btr := alHead(trr)
+	sr := xaAirLEmitSym(nm, alTail(trr))
+	ck := xaAirLEmit1(
+		"ylk",
+		"b1",
+		"h.eq",
+		[]any{[]any{alSym("var"), v}, []any{alSym("var"), alHead(sr)}},
+		alTail(sr),
+	)
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(ck), bok, btr), alTail(ck))
+	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+	return alCons(v, __th_2)
 }
 
 // True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
@@ -4233,6 +4262,7 @@ func xaAirLGkHeadP(h any) any {
 		alEq(h, alSym("tup")) ||
 		alEq(h, alSym("adt")) ||
 		alEq(h, alSym("tvec")) ||
+		alEq(h, alSym("symlit")) ||
 		alEq(h, alSym("struct")) ||
 		alEq(h, alSym("raw-f64-struct")) ||
 		alEq(h, alSym("raw-i64-struct")))
@@ -4308,6 +4338,8 @@ func xaAirLEmitGuardTestBr(v any, gk0 any, bok any, bfail any, st any) any {
 		return xaAirLEmitTupRetguard(v, nth(1, gk), bok, bfail, st)
 	} else if alEq(alHead(gk), alSym("tvec")) {
 		return xaAirLEmitTvecRetguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
+	} else if alTruthy(xaAirLGkSymlitP(gk)) {
+		return xaAirLEmitSymlitRetguard(v, nth(1, gk), bok, bfail, st)
 	} else {
 		return xaAirLEmitGuardJump(v, bok, st)
 	}

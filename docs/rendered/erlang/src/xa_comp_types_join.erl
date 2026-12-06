@@ -833,13 +833,14 @@ xa_gtyp_or_filter_may(Bn, Ms, Acc) ->
                 Bn,
                 al_cdr(Ms),
                 case al_truthy(xa_gtyp_pred_kind_may_p(Bn, xa_gtyp_member_kind(al_car(Ms)))) of
-                    true -> al_cons(xa_gtyp_or_refine_mem(Bn, al_car(Ms)), Acc);
+                    true -> al_cons(xa_gtyp_or_refine_mem(Bn, al_car(Ms), true), Acc);
                     false -> Acc
                 end
             )
     end.
 
-%% Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
+%% Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
+%% `num` member to the half a failed numeric predicate leaves.
 xa_gtyp_or_filter_keep(Bn, Ms, Acc) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> lists:reverse(Acc);
@@ -849,7 +850,7 @@ xa_gtyp_or_filter_keep(Bn, Ms, Acc) ->
                 al_cdr(Ms),
                 case al_truthy(xa_gtyp_pred_kind_must_p(Bn, xa_gtyp_member_kind(al_car(Ms)))) of
                     true -> Acc;
-                    false -> al_cons(al_car(Ms), Acc)
+                    false -> al_cons(xa_gtyp_or_refine_mem(Bn, al_car(Ms), nil), Acc)
                 end
             )
     end.
@@ -866,7 +867,7 @@ xa_gtyp_narrow_or_pred(Bn, Ms, Isopt, Truth) ->
             end;
         false ->
             Sel_1 = xa_gtyp_or_filter_keep(Bn, Ms, nil),
-            case (xa_list_len(Sel_1) =:= xa_list_len(Ms)) of
+            case (Sel_1 =:= Ms) of
                 true -> nil;
                 false -> case ((Sel_1 =:= nil orelse Sel_1 =:= []) andalso (Isopt =:= nil orelse Isopt =:= [])) of
                     true -> nil;
@@ -1605,7 +1606,7 @@ xa_gtyp_narrow_env_loop(Stk, Env, State, Dyn) ->
                                                 al_null(xa_avl_get("pvecp", al_car(Env))) andalso
                                                 (al_null(al_at(State, 13)) orelse al_null(xa_sb_get_val(" ?user_std:pvecp", al_at(State, 3))))),
                                             BiRes = case (al_truthy(xa_gtyp_unshadowed_bi_p(Rhn, Env, State)) orelse al_truthy(IsStdPvecp)) of
-                                                true -> xa_gtyp_narrow_pred_type(Bn, Cur_3, Truth);
+                                                true -> xa_gtyp_narrow_pred_num(Bn, Cur_3, Truth);
                                                 false -> nil
                                             end,
                                             case (not (BiRes =:= nil orelse BiRes =:= [])) of
