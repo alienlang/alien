@@ -531,16 +531,22 @@
           (check-z-rows zvals zlo zhi (fx+ i 1) nz)
           nil))))
 
-  ;; Computes scaled constraint bounds [lo_sc, hi_sc] shifted by free offset off = Off * x0.
+  ;; Computes scaled constraint bounds [lo_sc, hi_sc] shifted by free offset off = Off * x0, rejecting overflow of finite bounds.
   (def- build-step-bounds ((off f64-vec) (scales f64-vec) (clo f64-vec) (chi f64-vec)
-                           (lsc !f64-vec) (hsc !f64-vec) (i i64) (nc i64)) -> (pair f64-vec f64-vec)
+                           (lsc !f64-vec) (hsc !f64-vec) (i i64) (nc i64)) -> (r/Result (pair f64-vec f64-vec) str)
     (if (fx>= i nc)
-      (cons lsc hsc)
+      (r/Ok (cons lsc hsc))
       (let* ((oi (f64-vec-ref off i))
              (sc (f64-vec-ref scales i))
-             (lo (f64* sc (f64- (f64-vec-ref clo i) oi)))
-             (hi (f64* sc (f64- (f64-vec-ref chi i) oi))))
-        (build-step-bounds off scales clo chi (f64-vec-set lsc i lo) (f64-vec-set hsc i hi) (fx+ i 1) nc))))
+             (ci-lo (f64-vec-ref clo i))
+             (ci-hi (f64-vec-ref chi i))
+             (lo (f64* sc (f64- ci-lo oi)))
+             (hi (f64* sc (f64- ci-hi oi))))
+        (if (or (and (ffin? ci-lo) (not (ffin? lo)))
+                (and (ffin? ci-hi) (not (ffin? hi)))
+                (num/f64-nan-p lo) (num/f64-nan-p hi))
+          (r/Err "control: MPC scaled constraint bounds overflowed")
+          (build-step-bounds off scales clo chi (f64-vec-set lsc i lo) (f64-vec-set hsc i hi) (fx+ i 1) nc)))))
 
   ;; Computes unscaled primal box violation max_r |av[r] - proj(av[r])| / scales[r].
   (def- box-viol ((av f64-vec) (lsc f64-vec) (hsc f64-vec) (scales f64-vec) (i i64) (nc i64) (mx f64)) -> f64
@@ -882,8 +888,8 @@
   (def- slice-u0 ((u f64-vec) (out !f64-vec) (i i64) (m i64)) -> f64-vec
     (if (fx>= i m) out (slice-u0 u (f64-vec-set out i (f64-vec-ref u i)) (fx+ i 1) m)))
 
-  ;; Packages optimal (v, z, y) into physical MpcSolution (u0, u-seq, x-seq, cost) and shifted warm start.
-  (def- build-solution ((prob MpcProblem) (x0 f64-vec) (out AdmmOut)) -> MpcSolution
+  ;; Packages optimal (v, z, y) into physical MpcSolution (u0, u-seq, x-seq, cost) and shifted warm start, rejecting non-finite outputs.
+  (def- build-solution ((prob MpcProblem) (x0 f64-vec) (out AdmmOut)) -> (r/Result MpcSolution str)
     (let* ((n (cn/ctrl-lane (mpcproblem-n prob)))
            (m (cn/ctrl-lane (mpcproblem-m prob)))
            (hi (cn/ctrl-lane (mpcproblem-horizon prob)))
@@ -898,8 +904,11 @@
            (vw (shift-v v (f64-vec-make nu 0.0) m hi 0 0))
            (zyw (shift-zy (admmout-z out) (admmout-y out) (mpcproblem-scales prob) (mpcproblem-shift-map prob)
                   (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) 0 nc)))
-      (make-mpcsolution u0 useq xseq cost (admmout-primal-res out) (admmout-dual-res out)
-        (admmout-iters out) (make-mpcwarm vw (car zyw) (cdr zyw)))))
+      (if (and (cn/ctrl-finite? cost) (cn/ctrl-vec-finite? useq) (cn/ctrl-vec-finite? xseq)
+               (cn/ctrl-vec-finite? vw) (cn/ctrl-vec-finite? (car zyw)) (cn/ctrl-vec-finite? (cdr zyw)))
+        (r/Ok (make-mpcsolution u0 useq xseq cost (admmout-primal-res out) (admmout-dual-res out)
+                (admmout-iters out) (make-mpcwarm vw (car zyw) (cdr zyw))))
+        (r/Err "control: MPC solution overflowed"))))
 
   ;; Clamps vector v elementwise into [lsc, hsc] for cold-start z initialization.
   (def- clip-vec ((v f64-vec) (lsc f64-vec) (hsc f64-vec) (out !f64-vec) (i i64) (nc i64)) -> f64-vec
@@ -920,14 +929,14 @@
               (y0 (f64-vec-make nc 0.0)))
           (match (admm-run prob gs lsc hsc v-unc z0 y0 tol max-it)
             ((r/Err e) (r/Err e))
-            ((r/Ok out) (r/Ok (build-solution prob x0 out)))))
+            ((r/Ok out) (build-solution prob x0 out))))
         (let ((wv (mpcwarm-u warm)) (wz (mpcwarm-z warm)) (wy (mpcwarm-y warm)))
           (if (not (and (fx= (f64-vec-len wv) nu) (fx= (f64-vec-len wz) nc) (fx= (f64-vec-len wy) nc)
                         (cn/ctrl-vec-finite? wv) (cn/ctrl-vec-finite? wz) (cn/ctrl-vec-finite? wy)))
             (r/Err "control: invalid MPC warm start")
             (match (admm-run prob gs lsc hsc wv wz wy tol max-it)
               ((r/Err e) (r/Err e))
-              ((r/Ok out) (r/Ok (build-solution prob x0 out)))))))))
+              ((r/Ok out) (build-solution prob x0 out))))))))
 
   ;; Solves one receding-horizon MPC step with custom tolerance and iteration budget.
   ;; Constraints apply strictly to u_0..u_{N-1} and x_1..x_N (x_0 may slightly exceed state bounds).
@@ -966,25 +975,27 @@
                    ((not (and (cn/ctrl-vec-finite? gs) (cn/ctrl-vec-finite? v-unc)))
                     (r/Err "control: unconstrained MPC solve non-finite"))
                    ((fx= nc 0)
-                    (r/Ok (build-solution prob x0
-                            (make-admmout v-unc (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0.0 0.0 0))))
+                    (build-solution prob x0
+                      (make-admmout v-unc (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0.0 0.0 0)))
                    (t
                     (let ((off (cn/mat-vec (mpcproblem-off-mat prob) x0 nc n)))
                       (if (not (cn/ctrl-vec-finite? off))
                         (r/Err "control: MPC free-response offset overflowed")
-                        (let* ((bs (build-step-bounds off (mpcproblem-scales prob)
-                                     (mpcproblem-c-lo prob) (mpcproblem-c-hi prob)
-                                     (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) 0 nc))
-                               (lsc (car bs)) (hsc (cdr bs))
-                               (av-unc (if (mpcproblem-exact-dare prob)
-                                         (f64-vec-make nc 0.0)
-                                         (cn/mat-vec (mpcproblem-ac prob) v-unc nc nu)))
-                               (v-viol (box-viol av-unc lsc hsc (mpcproblem-scales prob) 0 nc 0.0)))
-                          (if (f64= v-viol 0.0)
-                            (r/Ok (build-solution prob x0
-                                    (make-admmout v-unc av-unc (f64-vec-make nc 0.0) 0.0 0.0 0)))
-                            (run-warm-admm prob x0 gs lsc hsc v-unc av-unc warm tol
-                              (cn/ctrl-lane max-iters))))))))))))))))
+                        (match (build-step-bounds off (mpcproblem-scales prob)
+                                 (mpcproblem-c-lo prob) (mpcproblem-c-hi prob)
+                                 (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) 0 nc)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok bs)
+                           (let* ((lsc (car bs)) (hsc (cdr bs))
+                                  (av-unc (if (mpcproblem-exact-dare prob)
+                                            (f64-vec-make nc 0.0)
+                                            (cn/mat-vec (mpcproblem-ac prob) v-unc nc nu)))
+                                  (v-viol (box-viol av-unc lsc hsc (mpcproblem-scales prob) 0 nc 0.0)))
+                             (if (f64= v-viol 0.0)
+                               (build-solution prob x0
+                                 (make-admmout v-unc av-unc (f64-vec-make nc 0.0) 0.0 0.0 0))
+                               (run-warm-admm prob x0 gs lsc hsc v-unc av-unc warm tol
+                                 (cn/ctrl-lane max-iters))))))))))))))))))
 
   ;; Solves one receding-horizon MPC step with default tolerance 1e-8 and limits.max-iters budget.
   (def ctrl-mpc-step ((prob MpcProblem) (x0 f64-vec) (warm (? MpcWarm)) (limits ss/ControlLimits))

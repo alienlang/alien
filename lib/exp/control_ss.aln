@@ -711,6 +711,10 @@
         (let ((q (f64/ lo hi)))
           (f64+ (cn/ctrl-fast-log hi) (f64* 0.5 (cn/ctrl-fast-log (f64+ 1.0 (f64* q q)))))))))
 
+  ;; Returns t iff finite a and b have strictly opposite signs without underflowing a * b.
+  (def- opp-sign? ((a f64) (b f64)) -> bool
+    (or (and (f64< a 0.0) (f64> b 0.0)) (and (f64> a 0.0) (f64< b 0.0))))
+
   ;; Refines a sign-changing root of either ln|G(jw)| (gain?) or Im(G(jw)) via bisection.
   (def- refine-root ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64) (gain? bool)
                      (lo f64) (flo f64) (hi f64) (fhi f64) (iter i64)) -> (r/Result RootEval str)
@@ -723,7 +727,7 @@
                  (fmid (if gain? (log-mag re im) im)))
             (cond
               ((or (fx>= iter 64)
-                   (not (f64> (f64- hi lo) (f64* 1e-14 (fmax 1.0 mid))))
+                   (not (f64> (f64- hi lo) (f64* 1e-14 (fmax (fmax hi (fabs lo)) 1e-300))))
                    (f64= fmid 0.0))
                (r/Ok (make-rooteval mid re im)))
               ((or (and (f64< flo 0.0) (f64< fmid 0.0)) (and (f64> flo 0.0) (f64> fmid 0.0)))
@@ -731,11 +735,11 @@
               (t
                (refine-root vss anorm bnorm mc idx gain? lo flo mid fmid (fx+ iter 1)))))))))
 
-  ;; Updates best (minimum) gain margin when a refined phase crossover hits the negative real axis.
+  ;; Updates best (minimum) gain margin when a refined phase crossover hits the negative real axis (skips jw poles).
   (def- check-pc ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
                   (w0 f64) (im0 f64) (w1 f64) (im1 f64) (gm f64) (wpc f64)) -> (r/Result (pair f64 f64) str)
     (match (refine-root vss anorm bnorm mc idx nil w0 im0 w1 im1 0)
-      ((r/Err e) (r/Err e))
+      ((r/Err _) (r/Ok (cons gm wpc)))
       ((r/Ok r0)
        (let ((w (rooteval-w r0)) (re (rooteval-re r0)) (im (rooteval-im r0)))
          (if (and (f64< re -1e-15) (not (f64> (fabs im) (f64* 1e-8 (fabs re)))))
@@ -743,11 +747,11 @@
              (if (f64< cand gm) (r/Ok (cons cand w)) (r/Ok (cons gm wpc))))
            (r/Ok (cons gm wpc)))))))
 
-  ;; Updates best (minimum) phase margin at a refined gain crossover |G(jw)| = 1.
+  ;; Updates best (minimum) phase margin at a refined gain crossover |G(jw)| = 1 (skips jw poles).
   (def- check-gc ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
                   (w0 f64) (lm0 f64) (w1 f64) (lm1 f64) (pm f64) (wgc f64)) -> (r/Result (pair f64 f64) str)
     (match (refine-root vss anorm bnorm mc idx t w0 lm0 w1 lm1 0)
-      ((r/Err e) (r/Err e))
+      ((r/Err _) (r/Ok (cons pm wgc)))
       ((r/Ok r0)
        (let* ((w (rooteval-w r0)) (re (rooteval-re r0)) (im (rooteval-im r0)) (lm (log-mag re im)))
          (if (not (f64> (fabs lm) 1e-8))
@@ -765,16 +769,18 @@
       acc
       (add-cluster wk dk (cdr cs) w-min w-max (push-w (f64+ wk (f64* (car cs) dk)) w-min w-max acc))))
 
-  ;; Collects resonance clusters around every eigenvalue of A (|Im lambda| and |lambda|) into a frequency list.
+  ;; Collects resonance clusters around every eigenvalue of A (|Im lambda| and |lambda|) while skipping jw poles.
   (def- eig-freq-list ((re f64-vec) (im f64-vec) (i i64) (n i64) (w-min f64) (w-max f64) (acc (list f64))) -> (list f64)
     (if (fx>= i n)
       acc
       (let* ((ar (f64-vec-ref re i)) (ai (fabs (f64-vec-ref im i)))
              (mag (fhypot ar ai))
-             (a1 (push-w (f64* 2.0 mag) w-min w-max (push-w (f64* 0.5 mag) w-min w-max (push-w mag w-min w-max acc))))
+             (on-jw? (and (f64> ai 0.0) (not (f64> (fabs ar) (f64* 1e-11 ai)))))
+             (a0 (if on-jw? acc (push-w mag w-min w-max acc)))
+             (a1 (push-w (f64* 2.0 mag) w-min w-max (push-w (f64* 0.5 mag) w-min w-max a0)))
              (a2 (if (f64> ai 0.0)
                    (let* ((dk (fmax (fabs ar) (f64* 1e-7 ai)))
-                          (cs (if (f64> (fabs ar) (f64* 1e-12 ai))
+                          (cs (if (not on-jw?)
                                 (list -12.0 -5.0 -2.5 -1.2 -0.6 -0.25 -0.05 0.0 0.05 0.25 0.6 1.2 2.5 5.0 12.0)
                                 (list -12.0 -5.0 -2.5 -1.2 -0.6 -0.25 -0.05 0.05 0.25 0.6 1.2 2.5 5.0 12.0))))
                      (add-cluster ai dk cs w-min w-max a1))
@@ -807,7 +813,7 @@
       (let ((p (split-f64 xs nil nil)))
         (merge-f64 (sort-f64 (car p)) (sort-f64 (cdr p)) nil))))
 
-  ;; Scans sorted frequency samples detecting exact point hits and sign-change crossovers, refining via bisection.
+  ;; Scans sorted frequency samples detecting exact point hits and sign-change crossovers, skipping jw-axis poles.
   (def- margins-grid-loop ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
                            (ws (list f64)) (has-prev bool) (pw f64) (pre f64) (pim f64) (plm f64)
                            (gm f64) (wpc f64) (pm f64) (wgc f64)) -> (r/Result StabilityMargins str)
@@ -816,7 +822,8 @@
         (r/Ok (make-stabilitymargins gm gmdb pm wpc wgc)))
       (let ((w (car ws)))
         (match (eval-ch vss w anorm bnorm mc idx)
-          ((r/Err e) (r/Err e))
+          ((r/Err _)
+           (margins-grid-loop vss anorm bnorm mc idx (cdr ws) nil 0.0 0.0 0.0 0.0 gm wpc pm wgc))
           ((r/Ok z)
            (let* ((re (car z)) (im (cdr z)) (lm (log-mag re im))
                   ;; Exact point hits at w (handles DC w=0 and exact phase/gain touches).
@@ -827,8 +834,8 @@
                          (let ((cand (phase-deg (f64- 0.0 re) (f64- 0.0 im))))
                            (if (f64< cand pm) (cons cand w) (cons pm wgc)))
                          (cons pm wgc)))
-                  (has-gc (and has-prev (ffin? plm) (ffin? lm) (f64< (f64* plm lm) 0.0)))
-                  (has-pc (and has-prev (or (f64< pre 0.0) (f64< re 0.0)) (f64< (f64* pim im) 0.0))))
+                  (has-gc (and has-prev (ffin? plm) (ffin? lm) (opp-sign? plm lm)))
+                  (has-pc (and has-prev (or (f64< pre 0.0) (f64< re 0.0)) (opp-sign? pim im))))
              (match (if has-pc (check-pc vss anorm bnorm mc idx pw pim w im (car gm0) (cdr gm0)) (r/Ok gm0))
                ((r/Err e) (r/Err e))
                ((r/Ok pc)
@@ -900,8 +907,10 @@
          (if (not (and (fx= (cn/ctrl-lane (statespace-p vss)) 1) (fx= (cn/ctrl-lane (statespace-m vss)) 1)))
            (r/Err "control: ctrl-margins requires a SISO system (use ctrl-margins-io for MIMO)")
            (let* ((eigs (cn/mat-eig-parts (statespace-a vss) n))
-                  (sp (eig-span (car eigs) (cdr eigs) 0 n 1e-5 1e6)))
-             (margins-core vss 0 0 (fmax 1e-12 (car sp)) (fmin 1e12 (cdr sp)) 1100 t mc)))))))
+                  (sp (eig-span (car eigs) (cdr eigs) 0 n 1e-5 1e6))
+                  (cb (f64* 10.0 (f64* (cn/mat-max-abs (statespace-c vss)) (cn/mat-max-abs (statespace-b vss)))))
+                  (hi0 (if (ffin? cb) (fmax (cdr sp) cb) (cdr sp))))
+             (margins-core vss 0 0 (fmax 1e-12 (car sp)) (fmin 1e12 hi0) 1100 t mc)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Discrete PID controller with trapezoidal integral, filtered derivative & anti-windup

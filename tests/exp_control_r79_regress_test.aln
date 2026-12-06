@@ -1,0 +1,130 @@
+;;; Regressions for R79 deep adversarial findings in exp.control_{num,ss,lqr,mpc}.
+(import result :as r)
+(import exp.control_num :as cn)
+(import exp.control_ss :as ss)
+(import exp.control_lqr :as lqr)
+(import exp.control_mpc :as mpc)
+
+;; Fails fast with a descriptive tag when an adversarial invariant breaks.
+(def- check ((ok bool) (tag str)) -> bool
+  (if ok t (error (cat "control r79 regression: " tag))))
+
+;; Unwraps an expected successful control result.
+(def- (must a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Returns t iff the fallible call cleanly rejected invalid input with Err.
+(def- (err? a) ((v (r/Result a str))) -> bool
+  (match v ((r/Err _) t) ((r/Ok _) nil)))
+
+;; Verifies is-psd? rejects scale-masked indefinite matrices and accepts valid extreme-scale PSD matrices.
+(def- test-psd-and-riccati-indef () -> bool
+  (let* ((l (ss/ctrl-default-limits))
+         (i2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (a2d (f64-vec-from-list (list 0.5 0.0 0.0 0.5)))
+         (a2c (f64-vec-from-list (list -1.0 0.0 0.0 -1.0)))
+         (q-ind1 (f64-vec-from-list (list 1.0e12 0.0 0.0 -1.0)))
+         (q-ind2 (f64-vec-from-list (list 1.0e12 0.0 0.0 0.0 1.0 2.0 0.0 2.0 1.0)))
+         (q-ind3 (f64-vec-from-list (list 1.0e12 0.0 0.0 0.0  0.0 1.0 1.0 1.0  0.0 1.0 1.0 -1.0  0.0 1.0 -1.0 1.0)))
+         (q-bad (f64-vec-from-list (list 1.0e12 0.0 0.0 -0.05)))
+         (q-big (f64-vec-from-list (list 1.0e200 1.0e200 1.0e200 1.0e200)))
+         (s-308 (f64-vec-from-list (list 1.0e308 1.0e308 1.0e308 1.0e308)))
+         (b-lo (f64-vec-from-list (list -1.0 -1.0)))
+         (b-hi (f64-vec-from-list (list 1.0 1.0))))
+    (and (check (not (cn/is-psd? q-ind1 2)) "is-psd? rejects diag(1e12, -1)")
+         (check (not (cn/is-psd? q-ind2 3)) "is-psd? rejects diag(1e12, [[1,2],[2,1]])")
+         (check (not (cn/is-psd? q-ind3 4)) "is-psd? rejects diag(1e12, indef 3x3)")
+         (check (cn/is-psd? q-big 2) "is-psd? accepts rank-1 PSD 1e200")
+         (check (cn/mat-is-symmetric? s-308 2) "mat-is-symmetric? accepts 1e308")
+         (check (err? (lqr/ctrl-dare a2d i2 q-bad i2 2 2 l)) "ctrl-dare rejects diag(1e12,-0.05)")
+         (check (err? (lqr/ctrl-care a2c i2 q-bad i2 2 2 l)) "ctrl-care rejects diag(1e12,-0.05)")
+         (check (err? (lqr/ctrl-lqr-finite a2d i2 q-bad i2 i2 2 2 5 l)) "ctrl-lqr-finite rejects indef Q")
+         (check (err? (lqr/ctrl-lqr-finite a2d i2 i2 i2 q-bad 2 2 5 l)) "ctrl-lqr-finite rejects indef Qf")
+         (check (err? (mpc/ctrl-mpc-prepare a2d i2 q-bad i2 i2 b-lo b-hi b-lo b-hi 2 2 5 l)) "ctrl-mpc-prepare rejects indef Q")
+         (check (err? (mpc/ctrl-mpc-prepare a2d i2 i2 i2 q-bad b-lo b-hi b-lo b-hi 2 2 5 l)) "ctrl-mpc-prepare rejects indef P_N"))))
+
+;; Builds an n x n cyclic permutation matrix scaled by s (eigenvalues s * exp(2*pi*i*k/n)).
+(def- cyclic-mat ((n i64) (s f64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i n) out
+    (cyclic-mat n s (f64-vec-set out (fx+ (fx* i n) (fxmod (fx+ i 1) n)) s) (fx+ i 1))))
+
+;; Checks that every eigenvalue has modulus equal to target within relative tolerance.
+(def- check-eigs-mod ((re f64-vec) (im f64-vec) (target f64) (tol f64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((mag (cn/ctrl-hypot (f64-vec-ref re i) (f64-vec-ref im i))))
+      (and (cn/ctrl-finite? mag)
+           (f64< (cn/ctrl-abs (f64- mag target)) (f64* tol target))
+           (check-eigs-mod re im target tol (fx+ i 1) n)))))
+
+;; Verifies Francis QR sign fix (+t0) and scale-safe eigenvalues on cyclic and extreme-scale matrices.
+(def- test-francis-qr-eigs () -> bool
+  (let* ((e3 (cn/mat-eig-parts (cyclic-mat 3 1.0 (f64-vec-make 9 0.0) 0) 3))
+         (e5 (cn/mat-eig-parts (cyclic-mat 5 1.0 (f64-vec-make 25 0.0) 0) 5))
+         (e7 (cn/mat-eig-parts (cyclic-mat 7 1.0 (f64-vec-make 49 0.0) 0) 7))
+         (e3t (cn/mat-eig-parts (cyclic-mat 3 1.0e-18 (f64-vec-make 9 0.0) 0) 3))
+         (e3b (cn/mat-eig-parts (cyclic-mat 3 1.0e200 (f64-vec-make 9 0.0) 0) 3))
+         (eo-t (cn/mat-eig-parts (f64-vec-from-list (list 0.0 -1.0e-20 1.0e-20 0.0)) 2))
+         (eo-b (cn/mat-eig-parts (f64-vec-from-list (list 0.0 -1.0e200 1.0e200 0.0)) 2)))
+    (and (check (check-eigs-mod (car e3) (cdr e3) 1.0 1.0e-11 0 3) "cyclic 3x3 unit")
+         (check (check-eigs-mod (car e5) (cdr e5) 1.0 1.0e-11 0 5) "cyclic 5x5 unit")
+         (check (check-eigs-mod (car e7) (cdr e7) 1.0 1.0e-11 0 7) "cyclic 7x7 unit")
+         (check (check-eigs-mod (car e3t) (cdr e3t) 1.0e-18 1.0e-11 0 3) "cyclic 3x3 1e-18")
+         (check (check-eigs-mod (car e3b) (cdr e3b) 1.0e200 1.0e-11 0 3) "cyclic 3x3 1e200")
+         (check (check-eigs-mod (car eo-t) (cdr eo-t) 1.0e-20 1.0e-11 0 2) "osc 2x2 1e-20")
+         (check (check-eigs-mod (car eo-b) (cdr eo-b) 1.0e200 1.0e-11 0 2) "osc 2x2 1e200"))))
+
+;; Verifies ctrl-margins handles jw-axis poles, near-resonant poles, low-freq and high-gain crossovers.
+(def- test-margins-extremes () -> bool
+  (let* ((l (ss/ctrl-default-limits))
+         (z0 (f64-vec-from-list (list 0.0)))
+         (s-osc (must (ss/ctrl-ss-new (f64-vec-from-list (list 0.0 1.0 -4.0 0.0))
+                        (f64-vec-from-list (list 0.0 1.0)) (f64-vec-from-list (list 1.0 0.0)) z0 2 1 1 l)))
+         (s-near (must (ss/ctrl-ss-new (f64-vec-from-list (list 0.0 1.0 -4.0 -2.0e-13))
+                         (f64-vec-from-list (list 0.0 1.0)) (f64-vec-from-list (list 1.0 0.0)) z0 2 1 1 l)))
+         (s-low (must (ss/ctrl-ss-new (f64-vec-from-list (list -1.0e-9))
+                        (f64-vec-from-list (list 1.0e-8)) (f64-vec-from-list (list 1.0)) z0 1 1 1 l)))
+         (s-hi (must (ss/ctrl-ss-new (f64-vec-from-list (list -1.0))
+                       (f64-vec-from-list (list 1.0e9)) (f64-vec-from-list (list 1.0)) z0 1 1 1 l)))
+         (m-osc (must (ss/ctrl-margins s-osc l)))
+         (m-near (must (ss/ctrl-margins s-near l)))
+         (m-low (must (ss/ctrl-margins s-low l)))
+         (m-hi (must (ss/ctrl-margins s-hi l))))
+    (and (check (f64< (cn/ctrl-abs (f64- (ss/stabilitymargins-w-gc m-osc) (f64sqrt 5.0))) 1.0e-11) "osc w_gc=sqrt(5)")
+         (check (f64< (cn/ctrl-abs (ss/stabilitymargins-phase-margin-deg m-osc)) 1.0e-10) "osc pm=0")
+         (check (cn/ctrl-finite? (ss/stabilitymargins-phase-margin-deg m-near)) "near-jw damping 1e-13 ok")
+         (check (f64< (cn/ctrl-abs (f64- (ss/stabilitymargins-w-gc m-low) (f64sqrt 9.9e-17))) 1.0e-19) "low-freq w_gc")
+         (check (f64< (cn/ctrl-abs (f64- (ss/stabilitymargins-w-gc m-hi) 1.0e9)) 1.0e-2) "high-gain w_gc=1e9"))))
+
+;; Verifies stiff Hurwitz/CARE/Schur certification and MPC non-finite cost rejection.
+(def- test-stiff-stability-and-mpc-overflow () -> bool
+  (let* ((l (ss/ctrl-default-limits))
+         (i2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (a6 (f64-vec-from-list (list -1.0e6 0.0 0.0 -1.0e-6)))
+         (a8 (f64-vec-from-list (list -1.0e8 0.0 0.0 -1.0e-8)))
+         (q6 (f64-vec-from-list (list 1.0 0.0 0.0 1.0e-12)))
+         (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+         (mp-unc (must (mpc/ctrl-mpc-prepare (f64-vec-from-list (list 0.5)) (f64-vec-from-list (list 1.0))
+                         (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 1.0)) nil
+                         (f64-vec-from-list (list ninf)) (f64-vec-from-list (list pinf))
+                         (f64-vec-from-list (list ninf)) (f64-vec-from-list (list pinf)) 1 1 3 l)))
+         (mp-bnd (must (mpc/ctrl-mpc-prepare (f64-vec-from-list (list 0.5)) (f64-vec-from-list (list 1.0))
+                         (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 1.0)) nil
+                         (f64-vec-from-list (list -1.0e170)) (f64-vec-from-list (list 1.0e170))
+                         (f64-vec-from-list (list -1.0e170)) (f64-vec-from-list (list 1.0e170)) 1 1 2 l))))
+    (and (check (must (lqr/ctrl-hurwitz? a6 2 l)) "ctrl-hurwitz? diag(-1e6,-1e-6)")
+         (check (must (lqr/ctrl-hurwitz? a8 2 l)) "ctrl-hurwitz? diag(-1e8,-1e-8)")
+         (check (not (must (lqr/ctrl-hurwitz? (f64-vec-from-list (list 1.0e-10 0.0 0.0 -1.0)) 2 l))) "ctrl-hurwitz? rejects +1e-10")
+         (check (not (must (lqr/ctrl-hurwitz? (f64-vec-from-list (list 0.0 1.0 -1.0 0.0)) 2 l))) "ctrl-hurwitz? rejects imag")
+         (check (r/ok-p (lqr/ctrl-care a6 i2 q6 i2 2 2 l)) "ctrl-care stiff diag(-1e6,-1e-6)")
+         (check (r/ok-p (lqr/ctrl-schur-bound (f64-vec-from-list (list (f64- 1.0 1.0e-10))) 1 l)) "ctrl-schur-bound accepts 1-1e-10")
+         (check (err? (lqr/ctrl-schur-bound (f64-vec-from-list (list (f64+ 1.0 1.0e-10))) 1 l)) "ctrl-schur-bound rejects 1+1e-10")
+         (check (err? (mpc/ctrl-mpc-step mp-unc (f64-vec-from-list (list 1.0e200)) nil l)) "MPC huge x0 rejects Inf cost")
+         (check (err? (mpc/ctrl-mpc-step mp-bnd (f64-vec-from-list (list 1.0e160)) nil l)) "MPC bounded x0 rejects Inf cost"))))
+
+;; Executes all R79 exp.control regression checks across native modes and AArch64.
+(def main () -> str
+  (test-psd-and-riccati-indef)
+  (test-francis-qr-eigs)
+  (test-margins-extremes)
+  (test-stiff-stability-and-mpc-overflow)
+  "CONTROL_R79_REGRESS_OK")

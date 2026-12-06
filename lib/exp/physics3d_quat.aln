@@ -66,9 +66,20 @@
   ;; Bound each component independently, rejecting NaN before any physics arithmetic.
   (def bounded-v? ((a V3) (cap f64)) -> bool
     (and (le (absf (v3-x a)) cap) (le (absf (v3-y a)) cap) (le (absf (v3-z a)) cap)))
+  ;; Scale before squaring only for extreme finite vectors that would overflow or underflow norm2.
+  (def- unit-scaled ((a V3) (fallback V3)) -> V3
+    (let* ((x (v3-x a)) (y (v3-y a)) (z (v3-z a))
+           (s (maxf (absf x) (maxf (absf y) (absf z)))))
+      (if (and (finite? x) (finite? y) (finite? z) (f64> s 0.0))
+        (let ((b (make-v3 (f64/ x s) (f64/ y s) (f64/ z s))))
+          (scale b (f64/ 1.0 (f64sqrt (norm2 b)))))
+        fallback)))
   ;; Use a deterministic fallback for an undefined or numerically degenerate direction.
   (def unit-or ((a V3) (fallback V3)) -> V3
-    (let ((n2 (norm2 a))) (if (and (f64> n2 1.0e-300) (finite? n2)) (scale a (f64/ 1.0 (f64sqrt n2))) fallback)))
+    (let ((n2 (norm2 a)))
+      (if (and (f64> n2 1.0e-300) (finite? n2))
+        (scale a (f64/ 1.0 (f64sqrt n2)))
+        (unit-scaled a fallback))))
   ;; Supported positive size domain keeps inertia and its inverse representable.
   (def size? ((x f64)) -> bool (and (ge x 1.0e-6) (le x 1.0e6)))
   ;; Supported positive dynamic mass domain also bounds mass-ratio arithmetic.
@@ -195,7 +206,7 @@
       (multiply (quat 0.0 w) u)))
   ;; Integrate orientation at fixed world spin momentum (fourth order, validated domain).
   (def advance-rotation ((a Quat) (inv V3) (momentum V3) (dt f64)) -> Quat
-    (if (f64= (norm2 momentum) 0.0) a
+    (if (and (f64= (v3-x momentum) 0.0) (f64= (v3-y momentum) 0.0) (f64= (v3-z momentum) 0.0)) a
       (let* ((h (f64* dt 0.5)) (k1 (derivative a inv momentum))
              (k2 (derivative (add-derivative a k1 h) inv momentum))
              (k3 (derivative (add-derivative a k2 h) inv momentum))

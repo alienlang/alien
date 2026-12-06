@@ -120,14 +120,20 @@
       (divide-tail v b (f64-vec-set out i (f64- (f64/ (f64-vec-ref b i) h) (f64* (f64/ (f64-vec-ref v i) h) x)))
         (fx+ i 1) n h x)))
 
+  ;; Computes sum_{i=1}^{n-1} (v[i] / h) * b[i] so large or tiny scales never overflow or underflow v[i] * b[i].
+  (def- scaled-tail-dot ((v f64-vec) (b f64-vec) (h f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc
+      (scaled-tail-dot v b h (fx+ i 1) n
+        (f64+ acc (f64* (f64/ (f64-vec-ref v i) h) (f64-vec-ref b i))))))
+
   ;; Solves the arrow system using the two spectral gaps instead of a squared determinant.
   (def cone-jordan-divide ((v f64-vec) (b f64-vec)) -> (r/Result f64-vec str)
     (let ((n (f64-vec-len v)))
-      (if (or (not (fx= n (f64-vec-len b))) (not (interior? v)))
+      (if (or (not (fx= n (f64-vec-len b))) (not (interior? v)) (not (l/f64-vec-all-finite-p b)))
         (r/Err "cone: Jordan division requires matching interior divisor")
         (let* ((h (f64-vec-ref v 0)) (q (cone-tail-norm v))
-               (dot (row-dot v b 0 1 n 0.0))
-               (x (f64/ (f64/ (f64- (f64-vec-ref b 0) (f64/ dot h)) (f64+ 1.0 (f64/ q h))) (f64- h q))))
+               (sdot (scaled-tail-dot v b h 1 n 0.0))
+               (x (f64/ (f64/ (f64- (f64-vec-ref b 0) sdot) (f64+ 1.0 (f64/ q h))) (f64- h q))))
           (finite-result (divide-tail v b (f64-vec-set (f64-vec-make n 0.0) 0 x) 1 n h x))))))
 
   ;; Rebuilds a Lorentz vector from a leading coordinate and a multiple of its original unit tail.
@@ -283,15 +289,21 @@
               (f64+ (f64* sign xh) (f64/ d (f64+ 1.0 h))) eta 1 n))))))
 
   ;; Packed symmetric-indefinite Bunch-Kaufman factor. D off-diagonals live in a separate vector.
-  (struct ConeLDL (n i64) (a f64-vec) (ld f64-vec) (perm i64-vec) (blocks i64-vec) (off f64-vec))
+  (struct ConeLDL (n i64) (a f64-vec) (ld f64-vec) (perm i64-vec) (blocks i64-vec) (off f64-vec) (amax f64))
+
+  ;; Checks finite symmetric entries on or below the diagonal and returns max |a[i,j]|, or -1.0 if invalid.
+  (def- symmetric-norm ((a f64-vec) (n i64) (i i64) (j i64) (hi f64)) -> f64
+    (cond
+      ((fx= i n) hi)
+      ((fx> j i) (symmetric-norm a n (fx+ i 1) 0 hi))
+      (t (let ((v (aget a n i j)))
+           (if (and (l/f64-finite-p v) (f64= v (aget a n j i)))
+             (symmetric-norm a n i (fx+ j 1) (maxf hi (l/f64-abs v)))
+             -1.0)))))
 
   ;; Checks finite symmetric entries on or below the diagonal; no averaging of asymmetric inputs.
   (def- symmetric-loop ((a f64-vec) (n i64) (i i64) (j i64)) -> bool
-    (cond
-      ((fx= i n) t)
-      ((fx> j i) (symmetric-loop a n (fx+ i 1) 0))
-      (t (let ((v (aget a n i j)))
-           (and (l/f64-finite-p v) (f64= v (aget a n j i)) (symmetric-loop a n i (fx+ j 1)))))))
+    (f64>= (symmetric-norm a n i j 0.0) 0.0))
 
   ;; Swaps two symmetric row/column indices, including previously computed L rows.
   (def- interleave-swap ((a !f64-vec) (n i64) (k i64) (p i64) (i i64)) -> !f64-vec
@@ -351,11 +363,11 @@
       (t eps)))
 
   ;; Shared read-only dimensions and tolerances for the affine pivot scans.
-  (struct LDLContext (orig f64-vec) (n i64) (pos i64) (eps f64))
+  (struct LDLContext (orig f64-vec) (n i64) (pos i64) (eps f64) (amax f64))
 
   ;; Consumes the final matrix without taking a second copy just to check finiteness.
   (def- factor-finish ((ctx LDLContext) (a f64-vec) (p i64-vec) (blocks i64-vec) (off f64-vec)) -> (r/Result ConeLDL str)
-    (if (l/f64-vec-all-finite-p a) (r/Ok (make-coneldl (ldlcontext-n ctx) (ldlcontext-orig ctx) a p blocks off))
+    (if (l/f64-vec-all-finite-p a) (r/Ok (make-coneldl (ldlcontext-n ctx) (ldlcontext-orig ctx) a p blocks off (ldlcontext-amax ctx)))
       (r/Err "cone: KKT factor overflow")))
 
   ;; Moves the chosen pivot and updates the Schur complement in the same affine workspace.
@@ -402,13 +414,16 @@
   ;; Validates and factors a symmetric indefinite system. pos identifies the nonnegative KKT diagonal block.
   (def cone-ldl-factor ((a f64-vec) (dim int) (start int)) -> (r/Result ConeLDL str)
     (let ((n (cone-fix dim)) (pos (cone-fix start)))
-      (cond
-      ((not (and (cone-int-in? dim 1 5792) (cone-int-in? start 0 n)
-                 (fx= (f64-vec-len a) (fx* n n)))) (r/Err "cone: invalid KKT shape"))
-      ((not (symmetric-loop a n 0 0)) (r/Err "cone: KKT must be finite symmetric"))
-      (t (factor-loop (make-ldlcontext a n pos 1.0e-12) (l/copy-f64-into a 0 (f64-vec-make (fx* n n) 0.0) 0 0 (fx* n n))
-           (perm-init (i64-vec-make n 0) (fx- n 1)) (i64-vec-make n 1) (f64-vec-make n 0.0)
-           0)))))
+      (if (not (and (cone-int-in? dim 1 5792) (cone-int-in? start 0 n)
+                    (fx= (f64-vec-len a) (fx* n n))))
+        (r/Err "cone: invalid KKT shape")
+        (let ((amax (symmetric-norm a n 0 0 0.0)))
+          (if (f64< amax 0.0)
+            (r/Err "cone: KKT must be finite symmetric")
+            (let ((eps (if (f64> amax 0.0) (maxf 1.0e-300 (f64* 1.0e-12 (minf 1.0 amax))) 1.0e-12)))
+              (factor-loop (make-ldlcontext a n pos eps amax) (l/copy-f64-into a 0 (f64-vec-make (fx* n n) 0.0) 0 0 (fx* n n))
+                (perm-init (i64-vec-make n 0) (fx- n 1)) (i64-vec-make n 1) (f64-vec-make n 0.0)
+                0)))))))
 
   ;; Accumulates one row of L*y with a borrowed read of the same affine solve vector.
   (def- forward-row ((h ConeLDL) (b f64-vec) (x !f64-vec) (i i64) (n i64) (j i64) (acc f64)) -> !f64-vec
@@ -463,7 +478,7 @@
   ;; Checks the original equations row by row when cancellation dominates the residual.
   (def- backward-small? ((a f64-vec) (b f64-vec) (x f64-vec) (e f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n)
-      (let* ((s (row-error-scale a x (fx* i n) 0 n (maxf 1.0 (l/f64-abs (f64-vec-ref b i)))))
+      (let* ((s (row-error-scale a x (fx* i n) 0 n (l/f64-abs (f64-vec-ref b i))))
              (err (l/f64-abs (f64-vec-ref e i))))
         (and (l/f64-finite-p s) (f64<= err (f64* 8.0e-15 s)) (backward-small? a b x e (fx+ i 1) n)))))
 
@@ -471,10 +486,10 @@
   (def- refine ((h ConeLDL) (b f64-vec) (x f64-vec) (iter i64)) -> (r/Result f64-vec str)
     (let* ((ax (cone-matvec (coneldl-a h) x (coneldl-n h)))
            (e (f64-vec-axpy -1.0 ax (f64-vec-scale b 1.0)))
-           (err (cone-norm-inf e)) (scale (maxf 1.0 (cone-norm-inf b))))
+           (err (cone-norm-inf e)) (scale (maxf (cone-norm-inf b) (cone-norm-inf ax))))
       (cond
         ((not (and (l/f64-vec-all-finite-p e) (l/f64-vec-all-finite-p x))) (r/Err "cone: KKT solve overflow"))
-        ((f64<= err (f64* 2.0e-11 scale)) (r/Ok x))
+        ((if (f64= scale 0.0) (f64= err 0.0) (f64<= err (f64* 2.0e-11 scale))) (r/Ok x))
         ((and (fx> iter 0) (backward-small? (coneldl-a h) b x e 0 (coneldl-n h))) (r/Ok x))
         ((fx= iter 4) (r/Err (cat "cone: KKT residual exceeds refinement tolerance " (str err) " scale=" (str scale))))
         (t (refine h b (f64-vec-axpy 1.0 x (f64-vec-scale (solve-raw h e) 1.0)) (fx+ iter 1))))))
@@ -604,19 +619,26 @@
     (let* ((n (conekkt-n k)) (m (conekkt-m k)))
       (kkt-rd k b d (cone-slice d 0 n) (cone-slice d n m) (f64-vec-make (fx+ n m) 0.0) 0 n)))
 
-  ;; Requires a small finite residual per row, without allowing a large RHS to hide small rows.
-  (def- kkt-small? ((r f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  ;; Requires a small finite residual per row, scaling down below one for tiny systems without hiding small rows.
+  (def- kkt-small? ((r f64-vec) (b f64-vec) (floor f64) (i i64) (n i64)) -> bool
     (if (fx= i n) t
       (let ((e (f64-vec-ref r i)) (rhs (f64-vec-ref b i)))
-        (and (l/f64-finite-p e) (f64<= (l/f64-abs e) (f64* 2.0e-10 (maxf 1.0 (l/f64-abs rhs))))
-          (kkt-small? r b (fx+ i 1) n)))))
+        (and (l/f64-finite-p e) (f64<= (l/f64-abs e) (f64* 2.0e-10 (maxf floor (l/f64-abs rhs))))
+          (kkt-small? r b floor (fx+ i 1) n)))))
+
+  ;; Computes a scale-invariant residual floor that respects tiny systems while accounting for |K|*|d| cancellation.
+  (def- kkt-floor ((k ConeKKT) (b f64-vec) (d f64-vec)) -> f64
+    (let ((bn (cone-norm-inf b)))
+      (if (f64>= bn 1.0)
+        1.0
+        (minf 1.0 (maxf bn (f64* (coneldl-amax (conekkt-ldl k)) (cone-norm-inf d)))))))
 
   ;; Certifies the combined direction when an individual homogeneous RHS is inconsistent.
   (def cone-kkt-check? ((k ConeKKT) (b f64-vec) (d f64-vec)) -> bool
     (let ((size (fx+ (conekkt-n k) (conekkt-m k))))
       (and (fx= (f64-vec-len b) size) (fx= (f64-vec-len d) size)
         (l/f64-vec-all-finite-p b) (l/f64-vec-all-finite-p d)
-        (kkt-small? (kkt-residual k b d) b 0 size))))
+        (kkt-small? (kkt-residual k b d) b (kkt-floor k b d) 0 size))))
 
   ;; Applies exact -I block elimination; the caller still checks accuracy after reconstruction.
   (def- schur-raw ((k ConeKKT) (b f64-vec)) -> (r/Result f64-vec str)
@@ -630,9 +652,9 @@
   ;; Refines against the full scaled equations to recover accuracy lost by cancellation in B*dx-r_c.
   (def- schur-refine ((k ConeKKT) (b f64-vec) (x f64-vec) (iter i64)) -> (r/Result f64-vec str)
     (if (not (l/f64-vec-all-finite-p x)) (r/Err "cone: Schur-complement recovery overflow")
-      (let* ((e (kkt-residual k b x)) (size (f64-vec-len b)))
+      (let* ((e (kkt-residual k b x)) (size (f64-vec-len b)) (floor (kkt-floor k b x)))
         (cond
-          ((kkt-small? e b 0 size) (r/Ok x))
+          ((kkt-small? e b floor 0 size) (r/Ok x))
           ((fx= iter 3) (r/Err "cone: Schur-complement recovery lost KKT accuracy"))
           (t (match (schur-raw k e)
                ((r/Err e) (r/Err e))
