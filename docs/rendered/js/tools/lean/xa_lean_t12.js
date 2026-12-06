@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 69 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1191,6 +1191,53 @@ function xalT12LastAsElse(cls, acc) {
     return xalRevAppend(acc, [cons(sym("else"), tail(head(cls)))]);
   } else {
     return xalT12LastAsElse(tail(cls), cons(head(cls), acc));
+  }
+}
+
+/** Drops one member name from a sorted singleton-symbol member list, used by false-branch `(eq x 's)` narrowing. */
+/** @param {string} nm @param {readonly string[]} xs @param {readonly string[]} acc @returns {readonly string[]} */
+function xalT12DropMember(nm, xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(xs), nm)) {
+    return xalT12DropMember(nm, tail(xs), acc);
+  } else {
+    return xalT12DropMember(nm, tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Narrows a `(symset ...)` or `sym` variable in `vt` under an `(eq x 's)` / `(equal 's x)` test and polarity. */
+/** @param {unknown} a @param {unknown} b @param {boolean} truth @param {ReadonlyMap<unknown, unknown>} vt @returns {ReadonlyMap<unknown, unknown>} */
+function xalT12VtNarrowSymEq(a, b, truth, vt) {
+  const an = xalT12SymlitName(a);
+  const bn = xalT12SymlitName(b);
+  const v = ((symbolp(a) && (!(bn === null))) ? a : ((symbolp(b) && (!(an === null))) ? b : null));
+  const nm = ((an === null) ? bn : an);
+  if (((v === null) || (nm === null) || (!vt.has(v)))) {
+    return vt;
+  } else {
+    const k = vt.get(v);
+    if (al_truthy(xalT12SymsetKindP(k))) {
+      const ms = xalT12SymsetMembers(k);
+      if (al_truthy(truth)) {
+        if (al_truthy(xalT12MemberP(nm, ms))) {
+          return mapPut(vt, v, [sym("symset"), nm]);
+        } else {
+          return vt;
+        }
+      } else {
+        const rest = xalT12DropMember(nm, ms, null);
+        if ((rest === null)) {
+          return vt;
+        } else {
+          return mapPut(vt, v, cons(sym("symset"), rest));
+        }
+      }
+    } else if ((al_truthy(truth) && al_eq(k, sym("sym")))) {
+      return mapPut(vt, v, [sym("symset"), nm]);
+    } else {
+      return vt;
+    }
   }
 }
 

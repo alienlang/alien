@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -803,6 +803,22 @@ func xaGtypEvalPackedVecn(hn any, argc any, args_orig any, arg_vals any, env any
 			_b := xaGtypChkVecnIdx(hn, xaGtypVecnDeclIdx(t0, args_orig), nth(3, t0), state)
 			return alCons(t0, dyn1)
 		}
+	}
+}
+
+// Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
+// (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
+// (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
+func xaGtypEvalVecMake(args_orig any, arg_vals any, state any, dyn any) any {
+	dyn1 := xaGtypChkBiArgs("vec-make", 2, arg_vals, 0, state, dyn)
+	er := xaGtypEvalVecElems(alTail(arg_vals), dyn1)
+	vt := alHead(er)
+	et0 := func() any { if (pairp(vt) && alEqual(alHead(vt), "g")) { return alHead(nth(2, vt)) }; return nil }()
+	et := func() any { if (alEqual(et0, "nil") || alEqual(alHead(args_orig), 0)) { return nil }; return et0 }()
+	if alTruthy(xaVecnLenOkP(alHead(args_orig))) {
+		return alCons(xaGtypMkVnK("vec", et, alHead(args_orig), alSym("inf")), alTail(er))
+	} else {
+		return alCons([]any{"g", "vec", []any{et}}, alTail(er))
 	}
 }
 

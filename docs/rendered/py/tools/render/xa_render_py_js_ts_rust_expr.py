@@ -1559,24 +1559,24 @@ def xar_render_primitive_call(expr, hd, hn: str, args, n: int, env, stbl, lang: 
             return (xar_wrap_recv(v0) + "[" + i + "]")
         else:
             return ("al_vec_ref(" + v0 + ", " + i + ")")
-    elif (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make")) and
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "vec-make", "i64-vec-make", "f64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make")) and
         al_num_eq(n, 2)):
         cnt = xar_render_expr(head(args), env, stbl, lang)
         fill = xar_render_expr(head(tail(args)), env, stbl, lang)
-        js_ctor = xar_pjtr_m_str_case(hn, "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(None))
+        js_ctor = xar_pjtr_m_str_case(hn, "f64-vec-make"("Float64Array"), "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(None))
         return xar_lang_case(
             lang,
-            ("([" + fill + "] * " + xar_wrap_recv(cnt) + ")"),
+            ("([" + (("float(" + fill + ")") if al_equal(hn, "f64-vec-make") else fill) + "] * " + xar_wrap_recv(cnt) + ")"),
             (
                 ("new Array(al_idx(" + cnt + ")).fill(" + fill + ")")
                 if (js_ctor is None)
                 else ("new " + js_ctor + "(al_idx(" + cnt + ")).fill(" + (
                     ("Number(" + fill + ")")
-                    if al_truthy(xar_str_eq2(hn, "u8-vec-make", "i32-vec-make"))
+                    if al_truthy(xar_pjtr_m_str_in(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make"))
                     else fill
                 ) + ")")
             ),
-            ("vec![" + fill + "; (" + cnt + ") as usize]")
+            ("vec![" + (("(" + fill + ") as f64") if al_equal(hn, "f64-vec-make") else fill) + "; (" + cnt + ") as usize]")
         )
     elif (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list")) and
         al_num_eq(n, 1)):

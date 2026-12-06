@@ -771,6 +771,41 @@ test-mt: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 endif
 
+# Optional Alien-ML runtime. Vulkan is loaded at run time; no Vulkan SDK or -lvulkan is needed.
+ML_RT_DIR := ext/ml
+ML_RT_BUILD := $(ML_RT_DIR)/build
+ML_VULKAN_SRCS := $(ML_RT_DIR)/rt_vulkan_dispatch.c $(ML_RT_DIR)/rt_vulkan_ops.c
+ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
+ML_RT_CFLAGS ?= -O2
+ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN
+ML_RT_LIBS := -pthread -ldl -lm
+ML_RT_SHARED := -shared
+ifdef DARWIN_HOST
+ML_RT_METAL := $(ML_RT_BUILD)/rt_metal_ops.o
+ML_RT_LIBS := -framework Metal -framework Foundation
+ML_RT_SHARED := -dynamiclib -install_name @rpath/libalien_ml_rt.so
+ML_RT_FLAGS += -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
+
+$(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Makefile
+	mkdir -p $(ML_RT_BUILD)
+	$(CC) $(ML_RT_FLAGS) -fPIC -fobjc-arc -c $< -o $@
+endif
+
+.PHONY: ml-runtime test-ml-vulkan
+ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
+
+test-ml-vulkan: build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/p8_vulkan_rt_test.aln
+
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
+	mkdir -p $(ML_RT_BUILD)
+	$(CC) $(ML_RT_FLAGS) $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
+	mkdir -p $(ML_RT_BUILD)
+	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+
 # Run only the lib/exp suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of exp.path
 test-exp: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval

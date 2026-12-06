@@ -1,6 +1,7 @@
 ;;; Reusable CPU daemon plans. Capture builds the graph once; replay binds resident inputs.
 
 (module exp.ml.static_plan
+  (import exp.str :as s)
   (import exp.ml.autograd :as ag)
   (import exp.ml.exec_rt :as xrt)
   (import exp.ml.infer_model :as mdl)
@@ -15,7 +16,7 @@
   (export TrainStepPlan trainstepplan-p trainstepplan-id
           capture-train-step-plan! run-train-step-plan! free-train-step-plan!
           DecodePlan decodeplan-p decodeplan-id
-          capture-decode-plan! run-decode-plan! read-decode-token! free-decode-plan!
+          capture-decode-plan! run-decode-plan! run-decode-greedy! read-decode-token! free-decode-plan!
           attach-decode-plan! decode-plan-eligible-p exec-decode-step!)
 
   ;; Holds the bound session, compiled program and symbolic parameter layout (no weights owned).
@@ -173,17 +174,30 @@
            (gain (bin-op unit "mul" (reg unit) (weight mw w-key d))))
       (if (equal b-key "") gain (bin-op gain "add" (reg gain) (weight mw b-key d)))))
 
-  ;; Describes the packed QGEMM slot extents using the captured projection geometry.
+  ;; Describes the packed QGEMM slot extents (and dtypes) using the captured projection geometry.
   (def- quant-projection ((b Code) (mw mdl/ModelWeights) (qw q/QuantWeight) (x str) (n i64) (k i64)) -> Code
     (let* ((mode (q/quant-run-mode (mdl/modelweights-quant-mode mw) qw))
-           (gs (cond ((eq mode 'q4_g32) 32) ((eq mode 'q4_g64) 64) ((eq mode 'q4_g128) 128) (t 0)))
-           (nw (* n (if (fx= gs 0) k (fx/ k 2))))
-           (ns (* n (if (fx= gs 0) 1 (fx/ k gs)))))
+           (gs (q/quantweight-group-size qw))
+           (ext (q/quant-packed-extents qw)))
       (if (or (not (fx= n (q/quantweight-n qw))) (not (fx= k (q/quantweight-k qw)))
               (and (fx> gs 0) (not (fx= (fxmod k gs) 0))))
         (error "static decode quantized weight geometry mismatch")
-        (emit b (pr/qgemm-plan-line mode x (checked-ref (q/quantweight-w-handle qw) "u8" nw)
-                                  (checked-ref (q/quantweight-s-handle qw) "f32" ns) 1 n k)))))
+        (emit b (pr/qgemm-plan-line mode x (checked-ref (q/quantweight-w-handle qw) (nth 0 ext) (nth 1 ext))
+                                  (checked-ref (q/quantweight-s-handle qw) (nth 2 ext) (nth 3 ext)) 1 n k)))))
+
+  ;; Gathers embedding rows for ids: QGATHER over a GGUF-quantized table, else GATHER over fp32 [v, d].
+  (def- embed-gather ((b Code) (mw mdl/ModelWeights) (k str) (ids str) (v i64) (d i64)) -> Code
+    (let ((qw (map-get-or (mdl/modelweights-q-weights mw) k nil)))
+      (if (null qw)
+        (emit b (cat "GATHER " (weight mw k (* v d)) " " ids " " (str v) " " (str d)))
+        (let ((ext (q/quant-packed-extents qw)))
+          (if (or (not (q/quant-ggml-scheme-p (q/quantweight-scheme qw)))
+                  (not (fx= v (q/quantweight-n qw))) (not (fx= d (q/quantweight-k qw))))
+            (error "static decode quantized embedding geometry mismatch")
+            (emit b (cat "QGATHER " (symbol-to-string (q/quantweight-scheme qw)) " "
+                         (checked-ref (q/quantweight-w-handle qw) (nth 0 ext) (nth 1 ext)) " "
+                         (checked-ref (q/quantweight-s-handle qw) (nth 2 ext) (nth 3 ext)) " "
+                         ids " " (str v) " " (str d))))))))
 
   ;; Reuses the eager quant mode dispatch with a single-row GEMM/QGEMM and optional bias.
   (def- projection ((b Code) (mw mdl/ModelWeights) (key str) (x str) (n i64) (k i64)) -> Code
@@ -318,7 +332,7 @@
                                   (pr/f32-hex-wire (f64/ 1.0 (f64sqrt (f64 hd)))) (reg c) (reg s)
                                   (reg bt) (reg sl) (reg sm) width bs))
            (msl (mdl/infermodelconfig-max-seq-len cfg))
-           (xe (emit ep (cat "GATHER " (weight mw emb (* v d)) " " (reg tok) " " (str v) " " (str d))))
+           (xe (embed-gather ep mw emb (reg tok) v d))
            (x (if gpt2
                 (let ((pe (emit xe (cat "GATHER " (weight mw "transformer.wpe.weight" (* msl d)) " " (reg pos)
                                        " " (str msl) " " (str d)))))
@@ -327,7 +341,10 @@
            (h (norm-op l (reg l) mw args (if gpt2 "transformer.ln_f.weight" "model.norm.weight")
                        (if gpt2 "transformer.ln_f.bias" "") d))
            (lm (if (or gpt2 (mdl/infermodelconfig-tie-embeddings cfg)) emb "lm_head.weight"))
-           (logits (emit h (cat "GEMM " (reg h) " " (weight mw lm (* v d)) " 1 " (str v) " " (str d) " 0 1")))
+           (lm-q (map-get-or (mdl/modelweights-q-weights mw) lm nil))
+           (logits (if (null lm-q)
+                     (emit h (cat "GEMM " (reg h) " " (weight mw lm (* v d)) " 1 " (str v) " " (str d) " 0 1"))
+                     (quant-projection h mw lm-q (reg h) v d)))
            (m (emit logits (cat "REDUCE_AXIS max " (reg logits) " 1 " (str v) " 1")))
            (eqs (bin-op m "eq" (reg logits) (reg m)))
            (ids (if gpt2 (emit eqs (cat "ARANGE f32 " (str v))) eqs))
@@ -398,6 +415,39 @@
             (not (fx= (length vs) (decodeplan-layers plan))))
       (cons 'err "invalid static decode bindings")
       (rt/rt-plan-run (decodeplan-sess plan) (decodeplan-id plan) (cons metadata-h (kv-bindings ks vs nil)) nil)))
+
+  ;; Parses the decimal token ids of a PLAN_DECODE_GREEDY reply.
+  (def- parse-ids ((ws (list str)) (acc (list i64))) -> (? (list i64))
+    (if (null ws) (reverse acc)
+      (let ((v (string-to-number (car ws))))
+        (if (and (fixnump v) (fx>= v 0)) (parse-ids (cdr ws) (cons v acc)) nil))))
+
+  ;; Greedily decodes up to n tokens inside the daemon (PLAN_DECODE_GREEDY) with no client round trip between
+  ;; steps. metadata-h holds the first step's [token, pos, page, offset, block-table...] and is advanced in
+  ;; place. Returns (ok . (status . tokens)): status 0 = n tokens, 1 = a stop id ended the run, 2 = the next
+  ;; step's probe was non-finite (run that step with run-decode-plan! and read-decode-token!), 3 = context full.
+  (def run-decode-greedy! ((plan DecodePlan) (metadata-h i64) (ks (list i64)) (vs (list i64))
+                           (n i64) (block-size i64) (stop-ids (list i64))) -> (pair sym any) (!io !net !try)
+    (if (or (fx< metadata-h 1) (fx< n 1) (not (fx= (length ks) (decodeplan-layers plan)))
+            (not (fx= (length vs) (decodeplan-layers plan))))
+      (cons 'err "invalid static greedy decode bindings")
+      (let* ((kv (kv-bindings ks vs nil))
+             (line (string-join (append (list "PLAN_DECODE_GREEDY" (str (decodeplan-id plan)) (str n) (str block-size)
+                                              (str metadata-h) (str (length kv)))
+                                        (append (map-str kv nil) (cons (str (length stop-ids)) (map-str stop-ids nil))))
+                                " "))
+             (r (rt/rt-rpc (decodeplan-sess plan) line)))
+        (if (eq (car r) 'err) r
+          (let* ((ws (s/split-ws (cdr r)))
+                 (status (if (null ws) nil (string-to-number (car ws))))
+                 (ids (if (fx< (length ws) 2) nil (parse-ids (cdr (cdr ws)) nil))))
+            (if (or (not (fixnump status)) (null ws) (fx< (length ws) 2) (and (null ids) (fx> (length ws) 2)))
+              (cons 'err (cat "malformed PLAN_DECODE_GREEDY reply: " (cdr r)))
+              (cons 'ok (cons status (if (null ids) nil ids)))))))))
+
+  ;; Renders each integer as a string.
+  (def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
 
   ;; Converts a fallback logits download to the neutral eager sampler's input.
   (def- logits-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)

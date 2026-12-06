@@ -215,8 +215,9 @@ xae_eval_let_bnds_d(Bnds, Lenv, Genv, D, BodyEnv, Seen, Who) ->
                         false ->
                             {values, V, Ng0} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
                             Rest = al_cdr(Bnds),
-                            Ng = xae_genv_mark_hot_if(Vsym, Ng0),
+                            Ng1 = xae_genv_mark_hot_if(Vsym, Ng0),
                             NextEnv = al_cons(al_cons(Vsym, V), BodyEnv),
+                            {values, _Ok, Ng} = xae_t12_check_typed_binder(al_car(B), al_cons(al_cons(Vsym, V), Lenv), Ng1, Who),
                             case (Rest =:= nil orelse Rest =:= []) of
                                 true -> {values, NextEnv, Ng};
                                 false ->
@@ -255,12 +256,10 @@ xae_eval_letstar_bnds_d(Bnds, Lenv, Genv, D) ->
                     case (not (Vsym =:= nil orelse Vsym =:= [])) of
                         true ->
                             {values, V, Ng0} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
-                            xae_eval_letstar_bnds_d(
-                                al_cdr(Bnds),
-                                al_cons(al_cons(Vsym, V), Lenv),
-                                xae_genv_mark_hot_if(Vsym, Ng0),
-                                D
-                            );
+                            Nlenv = al_cons(al_cons(Vsym, V), Lenv),
+                            Ng1 = xae_genv_mark_hot_if(Vsym, Ng0),
+                            {values, _Ok, Ng2} = xae_t12_check_typed_binder(Lhs, Nlenv, Ng1, "let*"),
+                            xae_eval_letstar_bnds_d(al_cdr(Bnds), Nlenv, Ng2, D);
                         false -> xae_raise(("Invalid let* binding: " ++ xae_format_sexp(B)))
                     end;
                 false -> xae_raise(("Invalid let* binding: " ++ xae_format_sexp(B)))
@@ -742,8 +741,7 @@ xae_apply_desc_d(Desc, ArgVals, Genv, D) ->
                                     true -> xae_eval_seq_rt_d(Body, CallLenv_1, Ng2, Rt, Cname, D);
                                     false -> xae_eval_seq_d(Body, CallLenv_1, Ng2, D)
                                 end,
-                                Sres = xae_single(Res_1),
-                                EnsLenv = al_cons(al_cons(result, Sres), CallLenv_1),
+                                EnsLenv = xae_t12_bind_ens_results(Res_1, CallLenv_1),
                                 {values, _En, Ng4} = xae_check_contract_list(Ens, EnsLenv, Ng3, "ensures", Cname),
                                 {values, Res_1, case al_truthy(SameEnv) of
     true -> xae_unsync_depth(UseGenv, GSync, Ng4);

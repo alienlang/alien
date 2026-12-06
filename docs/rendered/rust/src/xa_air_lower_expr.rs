@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -743,7 +743,7 @@ pub fn xa_air_l_uniq_sym_base(e: Val, env: Val, st: Val) -> Val {
 pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
     if ((argc == 1) && (bn == "strbuf-new")) {
         "strbuf"
-    } else if (bn == "vec") {
+    } else if ((bn == "vec") || ((argc == 2) && (bn == "vec-make"))) {
         "vec"
     } else if (((bn == "make-map") || (bn == "map")) && (argc == 0)) {
         "map"
@@ -847,10 +847,50 @@ pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
                 fp
             } else if (ui >= 0) {
                 xa_air_l_uniq_expr_base(nth(ui, args), env, st)
+            } else if al_truthy(&(xa_air_l_apply_vec_p(bn, args, env, st))) {
+                "vec"
             } else {
                 None
             }
         }
+    }
+}
+
+/// `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
+/// shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.
+pub fn xa_air_l_apply_vec_p(bn: Val, args: Val, env: Val, st: Val) -> Val {
+    if (bn == "apply") {
+        if pairp(args) {
+            if pairp(tail(args)) {
+                if symbolp(head(args)) {
+                    if (!head(args).is_none()) {
+                        {
+                            let fnm = symbol_to_string(head(args));
+                            (
+                                (fnm == "__xa_b_vec") ||
+                                (
+                                    (fnm == "vec") &&
+                                    (
+                                        (!(al_truthy(&(xa_sb_has_p(fnm, env))))) &&
+                                        (!(al_truthy(&(xa_sb_has_p(fnm, xa_air_l_st_fnsigs(st))))))
+                                    )
+                                )
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 

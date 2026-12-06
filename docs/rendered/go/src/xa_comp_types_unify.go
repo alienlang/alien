@@ -1539,7 +1539,7 @@ func xaGtypStripVecTpEv(t0 any, kstk any) any {
 		return xaGtypStripVecTpEv(alHead(ts), alCons([]any{5, nil, alTail(ts), expl}, kstk))
 	} else if alTruthy(xaGtypOrP(t0)) {
 		ms := nth(1, t0)
-		return xaGtypStripVecTpEv(alHead(ms), alCons([]any{9, nil, alTail(ms)}, kstk))
+		return xaGtypStripVecTpEv(alHead(ms), alCons([]any{9, nil, alTail(ms), xaNthSafe(2, t0)}, kstk))
 	} else if alEqual(alHead(t0), "?") {
 		return xaGtypStripVecTpEv(nth(1, t0), alCons([]any{6, xaNthSafe(2, t0)}, kstk))
 	} else if alEqual(alHead(t0), "fn") {
@@ -1638,10 +1638,11 @@ func xaGtypStripVecTpCont(val any, kstk any) any {
 		} else if alEqual(kind, 9) {
 			ndone := alCons(val, nth(1, fr))
 			rest := nth(2, fr)
+			inf := nth(3, fr)
 			if (rest == nil) {
-				return xaGtypStripVecTpCont(xaGtypMkOr(reverse(ndone)), rem)
+				return xaGtypStripVecTpCont(xaGtypMkOrK(reverse(ndone), inf), rem)
 			} else {
-				return xaGtypStripVecTpEv(alHead(rest), alCons([]any{9, ndone, alTail(rest)}, rem))
+				return xaGtypStripVecTpEv(alHead(rest), alCons([]any{9, ndone, alTail(rest), inf}, rem))
 			}
 		} else if alEqual(kind, 10) {
 			return xaGtypStripVecTpCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), rem)

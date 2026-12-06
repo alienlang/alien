@@ -478,13 +478,21 @@ These functions return `(ok . payload)` or `(err . message)`. Thread the returne
 - **Executable checks**: [`m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln) exercises the bank analyzer and C11 low-precision parity. [`m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) checks simulated and C11 execution, optional PTX assembly, sampled fused/eager DAGs, selected exact rewrite pairs, and finite-difference gradients. [`m8_rt_hardening_test.aln`](../tests/ml/m8_rt_hardening_test.aln) exercises sanitizer builds, invalid inputs, and local distributed fault injection.
 - **Evidence boundary**: Formal contracts describe the models and their stated preconditions. Runtime suites check the actual implementation on specific inputs. PTX assembly verifies that the generated code assembles, not that it runs on physical GPUs. See [reproduction commands](ML-GUIDE.md#m8-full-stack-verification).
 
+### Milestone M14: Physical A100 Silicon & Genoa CPU Certification (`GAP-1..6`)
+
+- **A100-80GB 60-cell Llama-3 inference (`bench/ml/results_a100_infer.json`, commit `0b7d1a09`)**: **53 Alien wins / 7 ties / 0 PyTorch wins** against PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + CUDA Graphs + Triton `3.8.0` + FlashAttn-2 + cuBLAS `13.5.1`; Decode **35/1/0**, Prefill **18/6/0**; `W8A16` **15/0/0**, `W4A16` **15/0/0**, `BF16` **13/2/0**, strict IEEE `FP32` **10/5/0**; **7/7** parity PASS, `active_handles == 0`). Covers `GAP-1` (W8A16/W4A16 tensor-core MMA GEMM + W4T GEMV), `GAP-2`/`GAP-2b` (native-BSHD `FLASH_ATTN_FWD`, stream-drained bounded cached cuBLASLt, 64-row CTA FP32 FlashAttention), and `GAP-3` (fused `ROPE_PAGED_KV_WRITE`, 128-bit BF16 GEMV, fused residual RMSNorm + SwiGLU).
+- **192-vCPU AMD EPYC-Genoa scale CPU (`bench/ml/results_scale.json`, `GAP-4`/`GAP-4b`)**: **140 / 144 Alien wins (`97.2%`)** across Llama-3.2 `1B`/`3B` at `8T`/`16T` vs PyTorch oneDNN and `torch.compile`, with **100% clean sweeps** on `BF16`, `Q8_VNNI`, `Q4_G32`, and `B=4` continuous batching (4 remaining losses: `3B 8T q8_0` FP32-act TTFT where `Q8_VNNI` wins `2.18x`, and 3 `FP32` `B=1` decode cells within `2.5%-12.8%`).
+- **4xA100-40GB PCIe multi-GPU & zero-copy DLPack CPU offload (`bench/ml/results_a100_multigpu.json`, `GAP-6`)**: Direct P2P IPC (`W=2`, `4 KB-256 KB`: `1.16x-1.36x` vs `symm_mem`) and Host-SHM DDIO (`W=4`, `4 KB-16 KB`: `1.15x-3.19x` vs `symm_mem`; `64 KB-256 KB` NCCL-only) beat NCCL across `4 KB-256 KB` BF16 AllReduce (`1.36x-8.59x`), while PyTorch holds a `<4%` edge on several large NCCL sizes (`11/18` cells; Alien leads 5, ties 2). `TP2`/`TP4` Llama-3 8B sweep `10/10` cells (`1.05x-3.70x`), 16-layer `DP4` FSDP matches PyTorch with full-math parity (`1.005x`), and zero-copy DLPack CPU offload wins `4/4` workloads (`1.07x-4.02x` vs matched/strongest PyTorch arms, `0` copies, `active_handles == 0`).
+- **Single-GPU A100 training (`bench/ml/results_a100_train.json`)**: Optimization and BF16 parity remain in progress: PyTorch `torch.compile(mode="max-autotune-no-cudagraphs")` currently leads 4/8 cells (`gpt-f32` `0.94x`, `gpt-bf16` `0.87x`, `350m-b4` `0.89x`, `350m-b8` `0.85x`), and no single-GPU A100 training wins are claimed.
+- **Regression suite (`./tests/ml/run_ml_tests.aln m14`)**: Exercises `m14_gap1_quant_mma_test`, `m14_gap2_prefill_bshd_cublaslt_test`, `m14_gap3_decode_gemv_fused_test`, `m14_gap4_cpu_bf16_prefill_test`, `m14_gap5_a100_train_parity_test`, `m14_gap6_multigpu_dlpack_test`, and `m14_r62_wpack_release_test`.
+
 ---
 
-## 10. Explicitly Deferred Post-M5 Roadmap
+## 10. Post-M5 Status & Remaining Deferred Work
 
-- High-level block-tile DSL (`def-tile-kernel`, `tile-mma`), Hopper/Blackwell arch-specific PTX (`sm_90a` `wgmma`/TMA, `sm_100a` `tcgen05`/FP4/FP8), and opt-in `:unsafe-ptx`.
-- Native `bf16`/`f16` Tensor Core compute (v1 uses `f16`/`bf16` storage + `f32` compute).
-- CUDA Graph capture/replay (requires allocator address pinning + arg rebinding).
-- `remat` general gradient checkpointing with RNG-state replay semantics.
-- Physical NVIDIA GPU (`sm_80`/`sm_90`) CI certification run.
+Landed since the M5 design baseline: certifying block-tile GPU DSL (`lib/exp/ml/triton.aln` `deftile` + `mma.sync`), native `bf16`/`f16` Tensor Core compute (`cublasGemmEx`/`cuBLASLt` + W8A16/W4A16 MMA), CUDA Graph capture/replay, activation checkpointing (`lib/exp/ml/cuda_checkpoint.aln`), and physical `sm_80` NVIDIA A100 single-GPU and 4-GPU inference/collective certification (Milestone M14 above).
+
+Still deferred / in progress:
+- Single-GPU A100 training optimization and BF16 parity against `torch.compile(mode="max-autotune-no-cudagraphs")` (`bench/ml/results_a100_train.json`).
+- Hopper/Blackwell arch-specific PTX (`sm_90a` `wgmma`/TMA, `sm_100a` `tcgen05`/FP8/FP4), multi-node InfiniBand RDMA, and opt-in `:unsafe-ptx`.
 - Optional core Alien `!ffi` / mutable-`shm` graduation hook.

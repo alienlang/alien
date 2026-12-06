@@ -452,6 +452,8 @@ def xaire_builtin_rt_alias(bname: str) -> str | None:
             return "rt_b_strbuf_push_f32"
         case "f64-vec-make":
             return "rt_b_f64_vec_make"
+        case "vec-make":
+            return "rt_b_vec_make"
         case "bytes-ascii-upcase":
             return "rt_b_bytes_ascii_upcase"
         case "bytes-ascii-downcase":
