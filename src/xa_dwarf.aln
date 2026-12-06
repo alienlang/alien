@@ -487,11 +487,16 @@
 ;; `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
 ;; its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 ;; `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
+;; The exact name goes first, so a function really named `f.lambdas` is not lined as `f`.
 (def xa-dw-user-fl (uname ctx)
   (let* ((key (xa-dw-line-key uname))
-         (ufl (get (at ctx 3) key))
-         (sfl (if (null ufl) (get (at ctx 5) key) nil)))
+         (ufl (xa-dw-get2 (at ctx 3) uname key))
+         (sfl (if (null ufl) (xa-dw-get2 (at ctx 5) uname key) nil)))
     (if (null sfl) (cons t ufl) (cons 'rt sfl))))
+
+;; Value of key `a` in map `m`, else of key `b` (nil when neither is present).
+(def xa-dw-get2 (m a b)
+  (let ((v (get m a))) (if (null v) (get m b) v)))
 
 ;; ---------------------------------------------------------------------------
 ;; Lines for functions the scanner cannot name
