@@ -199,29 +199,44 @@
   (def- nul-end ((s str) (i i64) (e i64)) -> i64
     (if (and (fx< i e) (fx= (byte s i) 0)) (nul-end s (fx+ i 1) e) i))
 
-  ;; Appends k U+FFFD replacement characters.
-  (def- fffd-run ((sb !strbuf) (k i64)) -> !strbuf
-    (if (fx<= k 0) sb (fffd-run (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 239) 191) 189) (fx- k 1))))
+  ;; Delivers a run of k NULs as NUL tokens of at most 1,024 characters whose references are slices of the shared
+  ;; U+FFFD strings (table entry 0 for one, entry 1 for up to 1,024), so NUL runs never grow the string table; stops as
+  ;; soon as an error is recorded.
+  (def- nul-run ((m !i64-vec) (s str) (strs (pvec str)) (k i64)) -> !i64-vec
+    (if (or (fx<= k 0) (not (fx= (d/reg m err) 0))) m
+      (let ((j (if (fx< k 1024) k 1024)))
+        (nul-run (deliver-tok m s strs (d/tt nul) 0 nil (if (fx= j 1) 0 1) 0 (fx* 3 j)) s strs (fx- k j)))))
 
-  ;; Emits the text run s[pos..end) of the data state: plain runs as source slices, runs with references decoded,
-  ;; and each run of NULs as one NUL token whose reference holds as many U+FFFD (the replacement foreign content
-  ;; inserts; every other mode ignores NULs, so a run behaves as that many tokens); returns the memory and resumes
-  ;; the main loop.
+  ;; Emits the text run s[pos..end) of the data state up to the next `<` at end: plain runs as source slices, runs with
+  ;; references decoded, and each run of NULs as NUL tokens whose references hold as many U+FFFD (the replacement
+  ;; foreign content inserts; every other mode ignores NULs, so a run behaves as that many tokens). It loops to end
+  ;; itself, so the `<` search of step runs once per text run however many NUL runs or references it holds, and leaves
+  ;; to step on an error or a tokenizer state change.
   (def- data-text ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (end i64) (amp i64)
                    (nul i64)) -> (res/Result HtmlDoc str)
-    (let* ((amp2 (next-of s pos n amp 38)) (nul2 (next-of s pos n nul 0)))
-      (cond
-        ((and (fx>= amp2 end) (fx>= nul2 end)) (step s n (deliver m s strs -1 pos end) strs names end amp2 nul2))
-        ((fx< nul2 amp2)
-         (let* (((m1 !i64-vec) (if (fx> nul2 pos) (deliver m s strs -1 pos nul2) m))
-                (re (nul-end s nul2 end)) (k (fx- re nul2))
-                (id (if (fx= k 1) 0 (pvec-len strs)))
-                (strs1 (if (fx= k 1) strs (pvec-push strs (strbuf-to-str (fffd-run (strbuf-new (fx+ (fx* 3 k) 1)) k))))))
-           (step s n (deliver-tok m1 s strs1 (d/tt nul) 0 nil id 0 (fx* 3 k)) strs1 names re amp2 nul2)))
-        (t (let* ((stop (if (fx< nul2 end) nul2 end))
-                  (v (ent/html-decode-refs s pos stop nil))
-                  (id (pvec-len strs)) (strs1 (pvec-push strs v)))
-             (step s n (deliver m s strs1 id 0 (len v)) strs1 names stop amp2 nul2))))))
+    (if (or (fx>= pos end) (not (fx= (d/reg m err) 0)) (not (fx= (d/reg m tstate) 0))) (step s n m strs names pos amp nul)
+      (let* ((amp2 (next-of s pos n amp 38)) (nul2 (next-of s pos n nul 0)))
+        (cond
+          ((and (fx>= amp2 end) (fx>= nul2 end)) (step s n (deliver m s strs -1 pos end) strs names end amp2 nul2))
+          ((fx< nul2 amp2)
+           (let* (((m1 !i64-vec) (if (fx> nul2 pos) (deliver m s strs -1 pos nul2) m)) (re (nul-end s nul2 end)))
+             (data-text s n (nul-run m1 s strs (fx- re nul2)) strs names re end amp2 nul2)))
+          (t (let* ((stop (if (fx< nul2 end) nul2 end))
+                    (v (ent/html-decode-refs s pos stop nil))
+                    (id (pvec-len strs)) (strs1 (pvec-push strs v)))
+               (data-text s n (deliver m s strs1 id 0 (len v)) strs1 names stop end amp2 nul2)))))))
+
+  ;; Emits the CDATA section text s[pos..end) (13.2.5.69): plain runs as source slices and each run of NULs as NUL
+  ;; tokens, since the tree builder decides what U+0000 becomes (U+FFFD in foreign content without clearing
+  ;; frameset-ok, nothing at an integration point); then resumes the main loop at nx. The next-NUL position is cached
+  ;; in nul like data-text, so many CDATA sections never rescan the rest of the input; an error ends the parse at once.
+  (def- cdata-text ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (end i64) (nx i64)
+                    (amp i64) (nul i64)) -> (res/Result HtmlDoc str)
+    (if (not (fx= (d/reg m err) 0)) (res/Err (err-msg (d/reg m err)))
+      (let* ((nul2 (next-of s pos n nul 0)) (z (if (fx< nul2 end) nul2 end)))
+        (if (fx>= z end) (step s n (if (fx> end pos) (deliver m s strs -1 pos end) m) strs names nx amp nul2)
+          (let* (((m1 !i64-vec) (if (fx> z pos) (deliver m s strs -1 pos z) m)) (re (nul-end s z end)))
+            (cdata-text s n (nul-run m1 s strs (fx- re z)) strs names re end nx amp nul2))))))
 
   ;; Pushes a string to the table unless it is a plain slice, returning (values src a b strs) for s[a..b) after NUL
   ;; repair (and reference decoding when refs? holds).
@@ -278,9 +293,7 @@
           ((fx= kind (tok/tk comment))
            (bind (src ca cb strs1) (text-ref s strs a b nil)
              (step s n (deliver-tok m s strs1 (d/tt comment) 0 nil src ca cb) strs1 names nx amp nul)))
-          ((fx= kind (tok/tk cdata))
-           (bind (src ca cb strs1) (text-ref s strs a b nil)
-             (step s n (deliver m s strs1 src ca cb) strs1 names nx amp nul)))
+          ((fx= kind (tok/tk cdata)) (cdata-text s n m strs names a b nx amp nul))
           ((fx= kind (tok/tk doctype)) (doctype-tok s n m strs names a amp nul))
           (t (step s n m strs names nx amp nul))))))
 
@@ -439,9 +452,17 @@
     (let ((tags (count-lt s 0 0 2000000)))
       (let ((a (fx* tags 24)) (b (fxshr (len s) 3))) (if (fx> a b) a b))))
 
-  ;; Initial string table: entry 0 is U+FFFD, inserted for NUL in foreign content.
+  ;; Expands to a string literal of 1,024 U+FFFD replacement characters.
+  (defmacro make-fffd-chunk ()
+    (let ((go (lambda (me i acc)
+                (if (= i 0) (bytes-concat acc)
+                  (me me (- i 1) (cons (bytes-byte 239) (cons (bytes-byte 191) (cons (bytes-byte 189) acc))))))))
+      (go go 1024 nil)))
+
+  ;; Initial string table: entry 0 is one U+FFFD and entry 1 holds 1,024 of them; NUL tokens refer to slices of these
+  ;; (the text foreign content inserts for NUL), so runs of NUL never add strings.
   (def- strs0 () -> (pvec str)
-    (pvec-push (pvec-empty) (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189)))))
+    (pvec-push (pvec-push (pvec-empty) (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189)))) (make-fffd-chunk)))
 
   ;; Parses a complete document under limits.
   (def html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
