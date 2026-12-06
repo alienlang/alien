@@ -1072,6 +1072,89 @@
   (fx+ (fx+ (fx+ (check-r-c1 cli work) (check-r-c2 cli work)) (fx+ (check-r-h1 cli work) (check-r-h2 cli work)))
        (fx+ (check-r-h3 cli work) (fx+ (check-r-m1 cli work) (check-r-m2 cli work)))))
 
+;; ---------------------------------------------------------------------------
+;; Tail functions, embedded library lines and build directories named with `=`
+;; ---------------------------------------------------------------------------
+
+;; A program whose last function a macro writes and whose code pulls in embedded standard library functions
+;; (`pvec-push`, `pvec-ref`, `get-or`). Its tail function has no named successor, which once made every `-g` build
+;; fail ("Expected integer"), and the library functions were once lined to the program's own definitions.
+(def tail-source ()
+  (join-lines
+    (list
+      ";; dwarf_debuginfo_test tail program"
+      "(defmacro defconst (name val) `(def ,name () ,val))"
+      ""
+      "(def build (n acc)"
+      "  (if (= n 0) acc (build (- n 1) (pvec-push acc n))))"
+      ""
+      "(def main () !io"
+      "  (print (pvec-ref (build 10 (pvec-empty)) 3))"
+      "  (print (get-or (map) \"k\" (answer))))"
+      ""
+      "(defconst answer 42)"
+      ""
+      "(main)")
+    nil))
+
+;; Check that function `name` starts a line row naming `file` (compared by basename) at line `want`.
+(def check-row ((syms any) (rows any) (name str) (file str) (want i64)) -> i64 !io
+  (let* ((sy (get syms name))
+         (row (if (null sy) nil (row-for rows (car sy))))
+         (got (if (null row) "no row" (cat (basename (at row 1)) ":" (str (at row 2))))))
+    (check (cat "line table: " name " -> " file ":" (str want))
+           (and sy (fx> (cdr sy) 0) row (fx> want 0) (equal got (cat (basename file) ":" (str want))))
+           (if (null sy) "no symbol" got))))
+
+;; `-g` on the tail program builds and runs like the plain build, lines the macro-written tail function at its macro
+;; call, and lines an embedded library function at its definition in the runtime sources.
+(def check-tail ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (tail-source))
+         (sp (sh/path-join work "tail.aln"))
+         (_w (write-file sp src))
+         (gp (sh/path-join work "tail-dbg"))
+         (pp (sh/path-join work "tail-plain"))
+         (r1 (run (list cli "--file" sp "--bin" gp "-g")))
+         (r0 (run (list cli "--file" sp "--bin" pp))))
+    (if (not (and (fx= (car r1) 0) (fx= (car r0) 0)))
+      (check "-g builds a program whose last function a macro writes" nil (cat (cdr r1) (cdr r0)))
+      (let* ((o1 (run (list gp)))
+             (o0 (run (list pp)))
+             (b (read-file gp))
+             (secs (sections b))
+             (syms (symbols b secs))
+             (rows (line-rows (sec-bytes b secs ".debug_line"))))
+        (fx+ (fx+ (check "-g tail program runs like the plain one" (and (equal o1 o0) (equal (cdr o1) "7\n42\n")) (cdr o1))
+                  (check-row syms rows "answer" "tail.aln" (line-of src "(defconst answer")))
+             (check-stdlib-row syms rows))))))
+
+;; The embedded library function `xa-pvec-ref` has the row of its `(defun` in src/xa_stdlib_embed.aln (a runtime
+;; source, named relative to the checkout); [SKIP] when the test does not run from a checkout.
+(def check-stdlib-row ((syms any) (rows any)) -> i64 (!io !fs-ro)
+  (let ((embed "src/xa_stdlib_embed.aln"))
+    (if (not (sh/file-p embed))
+      (progn (print "[SKIP] embedded library line rows: src/xa_stdlib_embed.aln not found") 0)
+      (let* ((sy (get syms "xa-pvec-ref"))
+             (row (if (null sy) nil (row-for rows (car sy))))
+             (want (line-of (read-file embed) "(defun xa-pvec-ref ")))
+        (check (cat "line table: embedded library xa-pvec-ref -> " embed ":" (str want))
+               (and row (fx> want 0) (equal (at row 1) embed) (fx= (at row 2) want))
+               (if (null row) "no symbol or row" (cat (str (at row 1)) ":" (str (at row 2)))))))))
+
+;; A build directory whose name holds `=` and the relative map `.=/src`: the binary and the object both name
+;; `/src/p.aln` and never the directory (the object path once re-split the resolved map at the directory's `=`).
+(def check-eq-dir ((cli str) (work str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((base (cat (abs-path work) "/eq=dir"))
+         (acli (if (fx>= (string-find cli "/" 0) 0) (abs-path cli) cli))
+         (_m (sh/mkdir-p base))
+         (_w (write-file (sh/path-join base "p.aln") src))
+         (b (repro-build acli base "." (list ".=/src") "bin"))
+         (o (repro-build acli base "." (list ".=/src") "obj")))
+    (check "-g --debug-prefix-map .=/src in a directory named with `=`: binary and object name /src/p.aln only"
+           (and (stringp b) (stringp o) (fx< (string-find b base 0) 0) (fx< (string-find o base 0) 0)
+                (fx>= (string-find b "/src/p.aln" 0) 0) (fx>= (string-find o "/src/p.aln" 0) 0))
+           (if (and (stringp b) (stringp o)) "" "build failed"))))
+
 ;; Compile `src-path` with and without -g, run both and check the -g image and the unsupported modes.
 (def run-checks ((cli str) (work str) (src-path str) (src str)) -> i64 (!io !fs !exec)
   (let* ((plain-p (sh/path-join work "plain"))
@@ -1094,7 +1177,9 @@
                   (fx+ (fx+ (check-gdb dbg-p want) (check-unsupported cli src-path work))
                        (fx+ (fx+ (check-obj cli src-path work) (check-link cli src-path work src))
                             (fx+ (fx+ (check-ffi-gdb cli work) (check-repro cli work src))
-                                 (fx+ (fx+ (check-modes cli src-path) (check-dwarfdump work)) (fx+ (check-m1 cli work) (check-review cli work))))))))))))
+                                 (fx+ (fx+ (check-modes cli src-path) (check-dwarfdump work))
+                                      (fx+ (fx+ (check-m1 cli work) (check-review cli work))
+                                           (fx+ (check-tail cli work) (check-eq-dir cli work src)))))))))))))
 
 ;; Entry point: write the program to the work directory and run every check; exit status 1 on any failure.
 (def xa-cli-main () (!io !fs !exec)

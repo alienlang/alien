@@ -337,7 +337,8 @@
 ;; ---------------------------------------------------------------------------
 ;; A function is every distinct address of a named code label, except dot labels and the `xjta_`/`xjtd_` jump-table
 ;; landing labels, which sit inside their function; it ends where the next one starts. Record:
-;; `#(start end name user-p file line seed labels)`, seed being the `xa-dwc-fn-ops` seed kind.
+;; `#(start end name user-p file line seed labels)`, seed being the `xa-dwc-fn-ops` seed kind and user-p t for program
+;; code, `rt` for embedded standard library code lined in the runtime sources, nil for runtime routines.
 
 ;; True for a code label that starts a function (not a local block, jump-table landing or `-g` statement label).
 (def xa-dw-fn-label-p (lbl)
@@ -474,13 +475,23 @@
            (prim (xa-dw-primary-label lbls nil))
            (uname (xa-dw-user-name prim (at ctx 1) (at ctx 2)))
            (top-p (equal prim "xfn___air_top_init"))
-           (fl (cond ((null uname) (xa-dw-rt-line lbls (at ctx 5) (at ctx 6)))
-                     (top-p (if (fx< (at ctx 4) 0) nil (cons 1 (at ctx 4))))
-                     (t (get (at ctx 3) (xa-dw-line-key uname))))))
+           (kf (cond ((null uname) (cons nil (xa-dw-rt-line lbls (at ctx 5) (at ctx 6))))
+                     (top-p (cons t (if (fx< (at ctx 4) 0) nil (cons 1 (at ctx 4)))))
+                     (t (xa-dw-user-fl uname ctx))))
+           (fl (cdr kf)))
       (xa-dw-fn-records (cdr starts) hi ctx
-        (cons (vec a end (if (null uname) prim uname) (not (null uname)) (if (null fl) 0 (car fl)) (if (null fl) 0 (cdr fl))
+        (cons (vec a end (if (null uname) prim uname) (car kf) (if (null fl) 0 (car fl)) (if (null fl) 0 (cdr fl))
                    (xa-dw-seed-kind lbls) lbls)
               acc)))))
+
+;; `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
+;; its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
+;; `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
+(def xa-dw-user-fl (uname ctx)
+  (let* ((key (xa-dw-line-key uname))
+         (ufl (get (at ctx 3) key))
+         (sfl (if (null ufl) (get (at ctx 5) key) nil)))
+    (if (null sfl) (cons t ufl) (cons 'rt sfl))))
 
 ;; ---------------------------------------------------------------------------
 ;; Lines for functions the scanner cannot name
@@ -504,7 +515,7 @@
     m
     (let* ((f (car fs))
            (fid (xa-dw-rec-fid (at f 7))))
-      (xa-dw-known-fids (cdr fs) (if (and (at f 3) (fx> (at f 5) 0) (fx>= fid 0)) (put m fid (cons (at f 4) (at f 5))) m)))))
+      (xa-dw-known-fids (cdr fs) (if (and (eq (at f 3) t) (fx> (at f 5) 0) (fx>= fid 0)) (put m fid (cons (at f 4) (at f 5))) m)))))
 
 ;; Largest key of ascending `ks` below `u` (-1 when none).
 (def xa-dw-below (ks u best)
@@ -521,8 +532,8 @@
     ((and (fx> (car (car forms)) lo) (fx< (car (car forms)) hi) (not (cdr (car forms)))) (car (car forms)))
     (t (xa-dw-form-between (cdr forms) lo hi))))
 
-;; `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys
-;; `ks` and the file -> forms map `fm`.
+;; `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
+;; and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
 (def xa-dw-fallback-line (u km ks fm)
   (let* ((lo (xa-dw-below ks u -1))
          (hi (xa-dw-above ks u))
@@ -564,7 +575,7 @@
 (def xa-dw-name-lines (fs m)
   (if (null fs)
     m
-    (xa-dw-name-lines (cdr fs) (if (and (at (car fs) 3) (fx> (at (car fs) 5) 0)) (put m (at (car fs) 2) (cons (at (car fs) 4) (at (car fs) 5))) m))))
+    (xa-dw-name-lines (cdr fs) (if (and (eq (at (car fs) 3) t) (fx> (at (car fs) 5) 0)) (put m (at (car fs) 2) (cons (at (car fs) 4) (at (car fs) 5))) m))))
 
 ;; Records with a line for every user function (see the section comment).
 (def xa-dw-fill-lines (fs fm)
@@ -599,17 +610,22 @@
 
 ;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
 ;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-;; (`(label "NAME"`) and Typed Alien-S definitions (`(def rt_NAME`).
+;; (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
+;; (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
 (def xa-dw-rt-entries (s i n acc)
   (let* ((r (string-find s "routine \"" i))
          (l (string-find s "(label \"" i))
          (d (string-find s "(def rt_" i))
-         (j (xa-dw-min-pos (xa-dw-min-pos r l) d)))
+         (u (string-find s "(defun " i))
+         (k (string-find s "(defun-local " i))
+         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r l) d) (xa-dw-min-pos u k))))
     (cond
       ((fx< j 0) (reverse acc))
-      ((fx= j d)
-       (let ((e (xa-std-scan-atom s (fx+ j 6) n)))
-         (xa-dw-rt-entries s e n (cons (cons (substring s (fx+ j 5) e) j) acc))))
+      ((or (fx= j d) (fx= j u) (fx= j k))
+       (let* ((b (fx+ j (cond ((fx= j d) 5) ((fx= j u) 7) (t 13))))
+              (e (if (fx< b n) (xa-std-scan-atom s (fx+ b 1) n) b)))
+         (xa-dw-rt-entries s e n
+           (if (or (fx>= b n) (xa-std-is-delim (char-code-at s b))) acc (cons (cons (substring s b e) j) acc)))))
       (t
        (let* ((q (fx+ (string-find s "\"" j) 1))
               (e (string-find s "\"" q)))
@@ -1070,7 +1086,7 @@
 (def xa-dw-filter-user (fs want acc)
   (if (null fs)
     (reverse acc)
-    (xa-dw-filter-user (cdr fs) want (if (eq (at (car fs) 3) want) (cons (car fs) acc) acc))))
+    (xa-dw-filter-user (cdr fs) want (if (eq (eq (at (car fs) 3) t) want) (cons (car fs) acc) acc))))
 
 ;; `(code-offset length seed-kind)` CFI inputs of the records, offsets relative to the code start `lo`.
 (def xa-dw-cfi-funcs (fs lo acc)
