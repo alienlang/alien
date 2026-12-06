@@ -267,6 +267,7 @@ static void rt_shm_cleanup(RtState *st) {
  * Writes "OK <handle>\n" or "ERR 0 0 <code> <msg>\n" into resp_buf. */
 static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *head, const uint8_t *req, uint32_t req_len,
                                          uint8_t *resp, uint32_t resp_cap) {
+    ht_dense_invalidate(st);
     if (st->poisoned) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n");
     }
