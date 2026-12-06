@@ -942,12 +942,16 @@ export function xaAirLStInheritUret(st: unknown, stLam: unknown): unknown {
   }
 }
 
-/** In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. */
+/**
+ * In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
+ * `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
+ * dead after the call.
+ */
 export function xaAirLFbipUpdLbl(hn: unknown, args: unknown, env: unknown, st: unknown): unknown {
   const bn = xaBiName(hn);
   if ((al_truthy(stringEqAt(bn, 0n, "strbuf-")) &&
     (al_truthy(xaStrbufUpdateP(bn, xaListLen(args))) ||
-      (al_equal(bn, "strbuf-clear!") && (xaListLen(args) === 1n))))) {
+      ((al_equal(bn, "strbuf-clear!") || al_equal(bn, "strbuf-to-str")) && (xaListLen(args) === 1n))))) {
     if (al_equal(xaAirLUniqExprBase(head(args), env, st), "strbuf")) {
       return ("rt_fbip" + al_sub((nth(1n, xaBuiltinInfo(bn))), 4n, al_len(nth(1n, xaBuiltinInfo(bn)))));
     } else {

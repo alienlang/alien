@@ -1982,6 +1982,17 @@ function xaBeX64EmitStorex(args, valtbl, locMap, vmap, fr, dataMap, st) {
     const __th_1 = st;
     const __th_2 = xaBeX64EmitIdxAddrClean(11n, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, __th_1);
     return xaBeX64StoreToMem(mty, 11n, 0n, opVal, null, locMap, vmap, fr, dataMap, __th_2);
+  } else if (((vg >= 0n) &&
+    (!(vg === 11n)) &&
+    al_truthy(sibBoth) &&
+    (!(dispVal === null)) &&
+    al_truthy(xaBeX64LeaScaleP(scVal)) &&
+    (al_equal(mty, "i64") ||
+      al_equal(mty, "val") ||
+      al_equal(mty, "ptr") ||
+      al_equal(mty, "i32") ||
+      al_equal(mty, "i16")))) {
+    return xaBeX64StoreToMem(mty, 11n, dispVal, opVal, null, locMap, vmap, fr, dataMap, xaBeX64EmitLeaScaled(bg, ig, scVal, st));
   } else {
     const areg = xaBeX64PickGprTemp(((vg >= 0n) ? [vg] : null));
     const tmp0 = xaBeX64FrTmp0(fr);

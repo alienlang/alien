@@ -471,24 +471,26 @@ def xa_air_h2l_guard(cmp, args, fail, src, st):
 
 # Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
 # current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
-# Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+# Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path. The byte's
+# fixnum check (skipped when `kf` proves it) comes first and the builder's tag and subtag guards are skipped when
+# `ksb` proves it a builder, so the sandbox check heads the checks the writable-flag pass (xa-air-opt-pwf-fn) elides.
 # local
-def xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st):
+def xa_air_h2l_emit_strbuf_push_byte(args, kf, ksb, dst, st):
     sb_op = nth(1, args)
     b_op = nth(2, args)
     src = xa_air_h2l_st_src(st)
     slow = xa_air_h2l_fresh_blk(st)
     fail = head(slow)
     join = xa_air_h2l_fresh_blk(tail(slow))
+    sf = (tail(join) if al_truthy(kf) else xa_air_h2l_emit_fix_guard(b_op, fail, src, tail(join)))
     sbm = xa_air_h2l_emit_fresh(
         "i64",
         "l.tc.load",
         [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
-        tail(join)
+        sf
     )
     s0 = xa_air_h2l_guard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], fail, src, tail(sbm))
-    s1 = xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0)
-    s2 = (s1 if al_truthy(kf) else xa_air_h2l_emit_fix_guard(b_op, fail, src, s1))
+    s2 = (s0 if al_truthy(ksb) else xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0))
     s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s2)
     nr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3]], s3)
     capr = xa_air_h2l_emit_fresh(
@@ -2690,9 +2692,10 @@ def xa_air_h2l_lower_rt_at(ins, dsts, orig_args, args, facts, src, attrs, valtbl
     else:
         return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
 
-# Skip integer validation for the buffer mutation when the byte is a known fixnum.
+# Skip integer validation for the buffer mutation when the byte is a known fixnum, and the builder guards when a
+# dominating fact proves the builder.
 # local
-def xa_air_h2l_lower_rt_push_byte(args, valtbl, blocks, st0, kmap, dst, ak2):
+def xa_air_h2l_lower_rt_push_byte(orig_args, args, valtbl, blocks, st0, kmap, dst, ak1, ak2):
     b_op = nth(2, args)
     kf = (
         True
@@ -2702,7 +2705,7 @@ def xa_air_h2l_lower_rt_push_byte(args, valtbl, blocks, st0, kmap, dst, ak2):
             lambda: xa_air_h2l_op_known_fix_p(b_op, valtbl, blocks)
         )
     )
-    return xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st0)
+    return xa_air_h2l_emit_strbuf_push_byte(args, kf, xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "strbuf"), dst, st0)
 
 # Resolve string and fixnum kind facts before entering the inline whitespace scan.
 # local
@@ -2921,7 +2924,7 @@ def xa_air_h2l_lower_rt_access(ins, dsts, orig_args, args, facts, src, attrs, va
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
         al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
         al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")):
-        return xa_air_h2l_lower_rt_push_byte(args, valtbl, blocks, st0, kmap, dst, ak2)
+        return xa_air_h2l_lower_rt_push_byte(orig_args, args, valtbl, blocks, st0, kmap, dst, ak1, ak2)
     elif al_truthy(xa_air_h2l_word_f2b_p(cname, args, valtbl, dst)):
         return xa_air_h2l_word_emit_f2b(
             nth(1, args),

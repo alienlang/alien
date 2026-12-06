@@ -1057,12 +1057,14 @@ xa_air_l_st_inherit_uret(St, StLam) ->
         false -> xa_air_l_st_set_fbip(StLam, [nil, nil, nil, nil, nil, Ut])
     end.
 
-%% In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
+%% In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
+%% `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
+%% dead after the call.
 xa_air_l_fbip_upd_lbl(Hn, Args, Env, St) ->
     Bn = xa_bi_name(Hn),
     case (al_truthy(string_eq_at(Bn, 0, "strbuf-")) andalso
         (al_truthy(xa_strbuf_update_p(Bn, xa_list_len(Args))) orelse
-            ((Bn =:= "strbuf-clear!") andalso (xa_list_len(Args) =:= 1)))) of
+            (((Bn =:= "strbuf-clear!") orelse (Bn =:= "strbuf-to-str")) andalso (xa_list_len(Args) =:= 1)))) of
         true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "strbuf") of
             true -> ("rt_fbip" ++ al_sub(al_nth(1, xa_builtin_info(Bn)), 4, al_len(al_nth(1, xa_builtin_info(Bn)))));
             false -> nil

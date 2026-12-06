@@ -3288,7 +3288,7 @@ def xa_air_rt_w1d_bytes_part_07():
             [
                 sym("let*"),
                 [
-                    [sym("size"), sym("i64"), [sym("and"), [sym("+"), sym("cap"), 31], -8]],
+                    [sym("size"), sym("i64"), [sym("and"), [sym("+"), sym("cap"), 32], -8]],
                     [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("size")]],
                     [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
                 ],

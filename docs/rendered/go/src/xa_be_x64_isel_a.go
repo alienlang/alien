@@ -2240,6 +2240,28 @@ func xaBeX64EmitStorex(args any, valtbl any, locMap any, vmap any, fr any, dataM
 		__th_1 := st
 		__th_2 := xaBeX64EmitIdxAddrClean(11, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, __th_1)
 		return xaBeX64StoreToMem(mty, 11, 0, opVal, nil, locMap, vmap, fr, dataMap, __th_2)
+	} else if ((vg >= 0) &&
+		(!(vg == 11)) &&
+		alTruthy(sibBoth) &&
+		(!(dispVal == nil)) &&
+		alTruthy(xaBeX64LeaScaleP(scVal)) &&
+		(alEqual(mty, "i64") ||
+			alEqual(mty, "val") ||
+			alEqual(mty, "ptr") ||
+			alEqual(mty, "i32") ||
+			alEqual(mty, "i16"))) {
+		return xaBeX64StoreToMem(
+			mty,
+			11,
+			dispVal,
+			opVal,
+			nil,
+			locMap,
+			vmap,
+			fr,
+			dataMap,
+			xaBeX64EmitLeaScaled(bg, ig, scVal, st),
+		)
 	} else {
 		areg := xaBeX64PickGprTemp(func() any { if (vg >= 0) { return []any{vg} }; return nil }())
 		tmp0 := xaBeX64FrTmp0(fr)
