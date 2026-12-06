@@ -349,9 +349,9 @@
 ;; before updating these digests (including when adopting the UI profile core).
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "f8b5d5339021eb8962170c35a77fe8102a76656408486e524bfdffc7f9bba556")
-        (tuple "am_reconcile.c" "4d6237b2fe28887255af4587a25aa267e01017710c340b8f151707ae44d81680")
-        (tuple "am_vm.c" "cfe854f76b9020659d8af2eae04eff812293b70b2210fb6afb5b0a95349165d2")
-        (tuple "am_codec.c" "3b18d7f49ed9bd3e8c4638d6308a6a45a480344bd413a2f2cf659a28a3021d91")))
+        (tuple "am_reconcile.c" "6123af6a0bf726afa3adbf142a51e1ec3af651803501025b11478e44b7acad72")
+        (tuple "am_vm.c" "66a3100e5127517719e02b092fa4d4c993f3086e50138bc9a5751dc6edcacfeb")
+        (tuple "am_codec.c" "34b95d3445ed99fe71a42946ee5d4d7c987519f41adf58c9995e2cc9473f5f7c")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

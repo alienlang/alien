@@ -38,3 +38,12 @@ cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/Loc
 ## 3. Native Android Host (Views + Compose Bridge)
 
 Android hosts (`ext/mobile/android/`: `AlienMobileHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/mobile/android/compose/AlienComposeBridge.kt`) can run the same `alienpic.ambc` by bundling `examples/alienpic/assets/photo_0..59.jpg` into `res/drawable/`.
+
+## 4. Zero-Server Full-Stack Web Playground & Live Code Editor
+
+See [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **AlienPic Wasm + AlienWeb + AlienDB** with an integrated code editor and instant hot-reload (no backend server required):
+
+```sh
+./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground
+node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground
+```
