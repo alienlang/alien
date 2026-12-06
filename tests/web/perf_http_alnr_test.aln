@@ -276,7 +276,12 @@
          (srv/web-server-stop server)
          ok)))))
 
-;; Accept exactly when every target byte is visible ASCII (33..126) at each probed offset of the word-wise scan.
+;; True when byte c is an ASCII hex digit, the only bytes RFC 3986 2.1 allows in the two places after a "%".
+(def- hex-digit? ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
+
+;; Accept exactly when every target byte is visible ASCII (33..126) at each probed offset of the word-wise scan, and
+;; a probed "%" is followed by two hex digits (malformed percent-encoding is a 400, as in Go net/http).
 (def- target-bytes-loop ((b i64) (offs (list i64))) -> bool
   (cond
     ((fx> b 255) t)
@@ -288,7 +293,10 @@
             (ok (match (srv/web-parse-h1-request wire (string-find wire "\r\n\r\n" 0))
                   ((res/Ok _) t)
                   ((res/Err _) nil))))
-       (check (cat "target byte " (str b) " at " (str k)) (equal ok (and (fx>= b 33) (fx<= b 126))))
+       (check (cat "target byte " (str b) " at " (str k)) (equal ok (and (fx>= b 33) (fx<= b 126)
+                           (or (not (fx= b 37))
+                               (and (fx< (fx+ k 2) (len tgt)) (hex-digit? (byte tgt (fx+ k 1)))
+                                    (hex-digit? (byte tgt (fx+ k 2))))))))
        (target-bytes-loop b (cdr offs))))))
 
 ;; Parse checks for the word-compare fast paths: bare CR, version words, and Host / Connection literals.
@@ -299,6 +307,10 @@
                    ((res/Err st) (fx- 0 st))))))
     (target-bytes-loop 0 (list 1 4 7 8 11 15 16 19))
     (check "bare CR in target" (fx< (funcall parse "GET /a\rb HTTP/1.1\r\nHost: x\r\n\r\n") 0))
+    (check "valid pct across word" (fx= (funcall parse "GET /abcdef%2Fghijklmn%41%7e HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+    (check "pct non-hex" (fx= (funcall parse "GET /abcdefghij%G1klmnop HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+    (check "pct one hex at end" (fx= (funcall parse "GET /abcdefghijklmn%4 HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+    (check "bare pct at end" (fx= (funcall parse "GET /a% HTTP/1.1\r\nHost: x\r\n\r\n") -400))
     (check "bare CR in host" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: a\rb\r\n\r\n") -400))
     (check "HTTP/1.0 close" (fx= (funcall parse "GET /a HTTP/1.0\r\nHost: x\r\n\r\n") 2))
     (check "HTTP/1.2 rejected" (fx= (funcall parse "GET /a HTTP/1.2\r\nHost: x\r\n\r\n") -505))
