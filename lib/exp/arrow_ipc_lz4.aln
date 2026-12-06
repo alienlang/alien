@@ -57,10 +57,11 @@
   ;; Largest block output for n input bytes (literal-only worst case).
   (def- block-bound ((n i64)) -> i64 (fx+ (fx+ n (fx/ n 255)) 16))
 
-  ;; Encodes s[0, n) as one raw LZ4 block (n at most 4 MiB).
+  ;; Encodes s[0, n) as one raw LZ4 block (n at most 4 MiB; output cap bounded at 64 MiB).
   (def fast-block ((s str)) -> str
-    (let ((n (len s)) (bits (if (fx< (len s) 65536) 12 16)))
-      (strbuf-to-str (scan s n 0 0 64 bits (i32-vec-make (fxshl 1 bits) -1) (strbuf-new (block-bound n))))))
+    (let* ((n (len s)) (bits (if (fx< n 65536) 12 16))
+           (cap (block-bound n)) (init (if (fx> cap 67108864) 67108864 cap)))
+      (strbuf-to-str (scan s n 0 0 64 bits (i32-vec-make (fxshl 1 bits) -1) (strbuf-new init)))))
 
   ;; Largest frame for n input bytes: header, 4 MiB blocks with their size words, end mark.
   (def frame-bound ((n i64)) -> i64 (fx+ (fx+ n 32) (fx* 8 (fx+ 1 (fx/ n 4194304)))))
