@@ -195,6 +195,24 @@
       (record-pass tly tag)
       (record-fail tly tag (short-diag (at res 1) (at res 2))))))
 
+;; Isolate Wave 11C capability switches so inherited environment cannot change a matrix cell.
+(def- w11c-env ((tier str)) -> (list any)
+  (list (cons "ALIEN_ACR_IO_URING" (if (equal tier "O2 epoll") "0" "1"))
+        (cons "ALIEN_ACR_URING_UDP_MSHOT" (cond ((equal tier "O2 default") "")
+          ((or (equal tier "O2 UDP off") (equal tier "O2 both off") (equal tier "O2 retire ZC")
+               (equal tier "O2 lost NOTIF") (equal tier "O2 unsubmitted ZC") (equal tier "O2 stalled ZC")) "0") (t "1")))
+        (cons "ALIEN_ACR_URING_SEND_ZC" (cond ((equal tier "O2 default") "")
+          ((or (equal tier "O2 ZC off") (equal tier "O2 both off")) "0") (t "1")))
+        (cons "ALIEN_ACR_URING_PBUF" "1")
+        (cons "ALIEN_ACR_URING_SEND_ALL" "1")
+        (cons "ALIEN_ACR_REACTORS" "")
+        (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if (or (equal tier "O2 retire") (equal tier "O2 lost terminal")
+          (equal tier "O2 retire ZC") (equal tier "O2 lost NOTIF") (equal tier "O2 unsubmitted ZC")
+          (equal tier "O2 stalled ZC")) "1000000" "0"))
+        (cons "W11C_RETIRE" (cond ((equal tier "O2 retire") "1") ((equal tier "O2 lost terminal") "2")
+          ((equal tier "O2 retire ZC") "3") ((equal tier "O2 lost NOTIF") "4") ((equal tier "O2 unsubmitted ZC") "5")
+          ((equal tier "O2 stalled ZC") "6") (t "0")))))
+
 ;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
 ;; of t_r13_acr_switch_par; the 64 KiB minimum stack for t15_small_stack_deep_equal, t27_large_frame_stack_guard,
 ;; and W=1 cells of t16_guard_headroom; ALIEN_ACR_MAX_LIVE=256 for t42_acr_sessions), recording pass/fail and stdout.
@@ -210,6 +228,7 @@
                  (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
          (t61-p (equal name "t61_acr_darwin_kqueue"))
+         (w11c-p (equal name "t_w11c_uring_p3_udp_sendzc"))
          ;; t_r16_iouring_shutwr_udp_rebind and t_r47_acr_uring_close_release run their O1/O2 cells on io_uring
          ;; (DEFER_TASKRUN when available), their O2 uring coop cells on cooperative rings, and their O2 epoll
          ;; cells on epoll; t_r47 also runs with a 64 KiB young generation.
@@ -255,6 +274,7 @@
                          ((equal tier "O2 epoll") "epoll")
                          (t nil)))
          (env (cond
+                (w11c-p (append (w11c-env tier) base-env))
                 (t56-p
                  (append (list (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
                                (cons "ALIEN_ACR_REACTORS" (if dedicated-p "1" ""))
@@ -298,9 +318,9 @@
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 (t base-env)))
-         (args (if (or budget1-p t56-p t61-p r47-p t60-ring t66-tier) (list "--gc-size" "65536") nil))
+         (args (if (or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p) (list "--gc-size" "65536") nil))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
-                   (if (or budget1-p t61-p t60-ring) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
+                   (if (or budget1-p t61-p t60-ring w11c-p) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
          (probe-failed (and probe-p (not (fx= (at probe 0) 0))))
          (skip (and t56-p migration-p (not ring-p)
@@ -334,6 +354,17 @@
          (cons (record-skip tly (cat tag (if skip (cat ": " skip) (cat " (" (str ms) " ms)")))) outputs)))
       (t
        (cons (record-fail tly tag (cat "rc=" (str rc) " " (short-diag out err))) outputs)))))
+
+;; Run kill switches and stalled-writer retirement at both widths; inject into one issuer at W=1.
+(def- run-w11c-extra ((tly Tally) (bin str) (verbose bool) (outputs (map str str)) (tiers StrList)) -> Tally (!io !fs-ro !exec)
+  (if (null tiers)
+    tly
+    (let* ((name "t_w11c_uring_p3_udp_sendzc")
+           (a (run-acr-matrix-cell tly name (car tiers) bin 1 nil verbose outputs))
+           (b (if (or (equal (car tiers) "O2 retire ZC") (equal (car tiers) "O2 lost NOTIF")
+                     (equal (car tiers) "O2 unsubmitted ZC")) a
+                (run-acr-matrix-cell (car a) name (car tiers) bin 4 nil verbose (cdr a)))))
+      (run-w11c-extra (car b) bin verbose (cdr b) (cdr tiers)))))
 
 ;; Compile and run one fixture across O1/O2 and W=1/W=4, returning (cons tally outputs-map).
 (def- run-one-fixture-matrix ((tly Tally) (acr-comp str) (work-dir str) (name str) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
@@ -390,6 +421,10 @@
          (let* ((b (run-acr-matrix-cell t1 name tier2 bin-o2 1 stress-p verbose (make-map)))
                 (r (run-acr-matrix-cell (car b) name tier2 bin-o2 4 stress-p verbose (cdr b))))
            (cond
+             ((equal name "t_w11c_uring_p3_udp_sendzc")
+              (run-w11c-extra (car r) bin-o2 verbose (cdr r)
+                (list "O2 epoll" "O2 default" "O2 UDP off" "O2 ZC off" "O2 both off" "O2 retire"
+                  "O2 lost terminal" "O2 retire ZC" "O2 lost NOTIF" "O2 unsubmitted ZC" "O2 stalled ZC")))
              ((equal name "t56_acr_io_uring_reactor")
               (let* ((e1 (run-acr-matrix-cell (car r) name "O2 epoll" bin-o2 1 nil verbose (cdr r)))
                      (e4 (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))
@@ -827,6 +862,7 @@
                                  "t65_acr_oldgen_pool_inline_poll"
                                  "t66_acr_uring_p2"
                                  "t67_acr_msg_mag_uring_send"
+                                 "t_w11c_uring_p3_udp_sendzc"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"

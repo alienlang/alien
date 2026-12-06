@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 38 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 39 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -252,7 +252,9 @@ def xa_acr_uring_data_labels():
         "acr_uring_accept_ok",
         "acr_upb_stg_cap",
         "acr_upb_stg_miss",
-        "acr_upb_stg_slots"
+        "acr_upb_stg_slots",
+        "acr_uring_p3_ok",
+        "acr_uring_p3_stats"
     ]
 
 # Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
@@ -1206,6 +1208,12 @@ def xa_acr_reactor_forms():
     return xa_acr_reactor_concat([
         xa_acr_reactor_data_forms(),
         xa_acr_reactor_uring_routines(),
+        xa_acr_p3_probe_routines(),
+        xa_acr_udp_ring_routines(),
+        xa_acr_udp_probe_routines(),
+        xa_acr_p3_retire_routines(),
+        xa_acr_reactor_udp_fifo_routines(),
+        xa_acr_reactor_udp_mshot_routines(),
         xa_acr_reactor_close_routines(),
         xa_acr_reactor_core_routines(),
         xa_acr_reactor_wait_routines(),
@@ -1418,12 +1426,43 @@ def xa_acr_reactor_net_sigs():
         ["rt_acr_node_connect", ["val", "val", "val"], ["val"]]
     ]
 
+# Return the Phase 3 helpers' signatures for both native emitters.
+# local
+def xa_acr_reactor_p3_sigs():
+    return [
+        ["rt_acr_p3_stat", ["i64", "i64", "i64"], None],
+        ["rt_acr_p3_stat_retire", ["i64"], None],
+        ["rt_acr_p3_stat_read", ["i64"], ["i64"]],
+        ["rt_acr_p3_probe", None, ["i64"]],
+        ["rt_acr_p3_probe_requested", ["i64", "i64"], ["i64"]],
+        ["rt_acr_udp_ring_setup", ["i64"], ["i64"]],
+        ["rt_acr_udp_recycle", ["i64", "i64"], None],
+        ["rt_acr_udp_sqe", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_udp_ring_dispose", ["i64"], None],
+        ["rt_acr_udp_probe", ["i64"], ["i64"]],
+        ["rt_acr_udp_probe_fd", ["i64", "i64"], ["i64"]],
+        ["rt_acr_udp_probe_cq", ["i64", "i64"], ["i64"]],
+        ["rt_acr_p3_discard_sq", ["i64"], None],
+        ["rt_acr_p3_cancel", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_p3_cancel_writes", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_p3_retire", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_udp_copy_msg", ["ptr", "ptr", "i64"], None],
+        ["rt_acr_udp_reclaim", ["i64"], None],
+        ["rt_acr_udp_pop", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_udp_mshot_recv", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
+        ["rt_acr_udp_spill_take", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_udp_arm", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_udp_mshot_one", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]]
+    ]
+
 # Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms.
 def xa_acr_reactor_expected_sigs():
-    return xa_append_fast(
+    return xa_acr_reactor_concat([
         xa_acr_upb_expected_sigs(),
-        xa_append_fast(xa_acr_reactor_core_sigs(), xa_acr_reactor_net_sigs())
-    )
+        xa_acr_reactor_core_sigs(),
+        xa_acr_reactor_net_sigs(),
+        xa_acr_reactor_p3_sigs()
+    ])
 
 # Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings.
 def xa_acr_reactor_bclo_fn_lbls(fn_lbl_map):

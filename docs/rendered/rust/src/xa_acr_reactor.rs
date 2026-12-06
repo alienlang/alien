@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 39 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -228,7 +228,9 @@ pub fn xa_acr_uring_data_labels() -> Val {
         "acr_uring_accept_ok",
         "acr_upb_stg_cap",
         "acr_upb_stg_miss",
-        "acr_upb_stg_slots"
+        "acr_upb_stg_slots",
+        "acr_uring_p3_ok",
+        "acr_uring_p3_stats"
     ]
 }
 
@@ -1281,6 +1283,12 @@ pub fn xa_acr_reactor_forms() -> Val {
     xa_acr_reactor_concat(vec![
         xa_acr_reactor_data_forms(),
         xa_acr_reactor_uring_routines(),
+        xa_acr_p3_probe_routines(),
+        xa_acr_udp_ring_routines(),
+        xa_acr_udp_probe_routines(),
+        xa_acr_p3_retire_routines(),
+        xa_acr_reactor_udp_fifo_routines(),
+        xa_acr_reactor_udp_mshot_routines(),
         xa_acr_reactor_close_routines(),
         xa_acr_reactor_core_routines(),
         xa_acr_reactor_wait_routines(),
@@ -1500,12 +1508,44 @@ fn xa_acr_reactor_net_sigs() -> Val {
     ]
 }
 
+/// Return the Phase 3 helpers' signatures for both native emitters.
+// local
+fn xa_acr_reactor_p3_sigs() -> Val {
+    vec![
+        vec!["rt_acr_p3_stat", vec!["i64", "i64", "i64"], None],
+        vec!["rt_acr_p3_stat_retire", vec!["i64"], None],
+        vec!["rt_acr_p3_stat_read", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_p3_probe", None, vec!["i64"]],
+        vec!["rt_acr_p3_probe_requested", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_udp_ring_setup", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_udp_recycle", vec!["i64", "i64"], None],
+        vec!["rt_acr_udp_sqe", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_udp_ring_dispose", vec!["i64"], None],
+        vec!["rt_acr_udp_probe", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_udp_probe_fd", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_udp_probe_cq", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_p3_discard_sq", vec!["i64"], None],
+        vec!["rt_acr_p3_cancel", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_p3_cancel_writes", vec!["i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_p3_retire", vec!["i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_udp_copy_msg", vec!["ptr", "ptr", "i64"], None],
+        vec!["rt_acr_udp_reclaim", vec!["i64"], None],
+        vec!["rt_acr_udp_pop", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_udp_mshot_recv", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
+        vec!["rt_acr_udp_spill_take", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_udp_arm", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_udp_mshot_one", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64", "i64"]]
+    ]
+}
+
 /// Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms.
 pub fn xa_acr_reactor_expected_sigs() -> Val {
-    xa_append_fast(
+    xa_acr_reactor_concat(vec![
         xa_acr_upb_expected_sigs(),
-        xa_append_fast(xa_acr_reactor_core_sigs(), xa_acr_reactor_net_sigs())
-    )
+        xa_acr_reactor_core_sigs(),
+        xa_acr_reactor_net_sigs(),
+        xa_acr_reactor_p3_sigs()
+    ])
 }
 
 /// Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings.

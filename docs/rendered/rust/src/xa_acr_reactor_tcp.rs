@@ -201,7 +201,12 @@ pub fn xa_acr_reactor_tcp_read_routines() -> Val {
                                 vec![
                                     sym("dtok"),
                                     sym("i64"),
-                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 16]
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 24], 1],
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 16],
+                                        0
+                                    ]
                                 ],
                                 vec![
                                     sym("wtok"),

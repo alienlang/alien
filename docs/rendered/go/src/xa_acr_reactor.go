@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -298,6 +298,8 @@ func xaAcrUringDataLabels() any {
 		"acr_upb_stg_cap",
 		"acr_upb_stg_miss",
 		"acr_upb_stg_slots",
+		"acr_uring_p3_ok",
+		"acr_uring_p3_stats",
 	}
 }
 
@@ -1473,6 +1475,12 @@ func xaAcrReactorForms() any {
 		[]any{
 			xaAcrReactorDataForms(),
 			xaAcrReactorUringRoutines(),
+			xaAcrP3ProbeRoutines(),
+			xaAcrUdpRingRoutines(),
+			xaAcrUdpProbeRoutines(),
+			xaAcrP3RetireRoutines(),
+			xaAcrReactorUdpFifoRoutines(),
+			xaAcrReactorUdpMshotRoutines(),
 			xaAcrReactorCloseRoutines(),
 			xaAcrReactorCoreRoutines(),
 			xaAcrReactorWaitRoutines(),
@@ -1697,11 +1705,53 @@ func xaAcrReactorNetSigs() any {
 	}
 }
 
+// Return the Phase 3 helpers' signatures for both native emitters.
+// local
+func xaAcrReactorP3Sigs() any {
+	return []any{
+		[]any{"rt_acr_p3_stat", []any{"i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_p3_stat_retire", []any{"i64"}, nil},
+		[]any{"rt_acr_p3_stat_read", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_p3_probe", nil, []any{"i64"}},
+		[]any{"rt_acr_p3_probe_requested", []any{"i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_udp_ring_setup", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_udp_recycle", []any{"i64", "i64"}, nil},
+		[]any{"rt_acr_udp_sqe", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_udp_ring_dispose", []any{"i64"}, nil},
+		[]any{"rt_acr_udp_probe", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_udp_probe_fd", []any{"i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_udp_probe_cq", []any{"i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_p3_discard_sq", []any{"i64"}, nil},
+		[]any{"rt_acr_p3_cancel", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_p3_cancel_writes", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_p3_retire", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_udp_copy_msg", []any{"ptr", "ptr", "i64"}, nil},
+		[]any{"rt_acr_udp_reclaim", []any{"i64"}, nil},
+		[]any{"rt_acr_udp_pop", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{
+			"rt_acr_udp_mshot_recv",
+			[]any{"i64", "i64", "i64", "i64", "i64", "i64"},
+			[]any{"i64", "i64"},
+		},
+		[]any{"rt_acr_udp_spill_take", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_udp_arm", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{
+			"rt_acr_udp_mshot_one",
+			[]any{"i64", "i64", "i64", "i64", "i64", "i64"},
+			[]any{"i64", "i64"},
+		},
+	}
+}
+
 // Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms.
 func xaAcrReactorExpectedSigs() any {
-	return xaAppendFast(
-		xaAcrUpbExpectedSigs(),
-		xaAppendFast(xaAcrReactorCoreSigs(), xaAcrReactorNetSigs()),
+	return xaAcrReactorConcat(
+		[]any{
+			xaAcrUpbExpectedSigs(),
+			xaAcrReactorCoreSigs(),
+			xaAcrReactorNetSigs(),
+			xaAcrReactorP3Sigs(),
+		},
 	)
 }
 

@@ -2588,6 +2588,16 @@ def xa_acr_reactor_core_cancel_routines():
                                                     ],
                                                     [
                                                         sym("if"),
+                                                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112], 8],
+                                                        [
+                                                            sym("call-void"),
+                                                            "rt_acr_udp_wait_cancelled",
+                                                            sym("sh"),
+                                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        sym("if"),
                                                         [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112], 3],
                                                         [sym("call-void"), "rt_acr_upb_cancel_locked", sym("sh"), sym("cur"), sym("res")],
                                                         [

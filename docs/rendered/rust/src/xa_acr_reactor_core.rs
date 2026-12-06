@@ -2975,6 +2975,16 @@ fn xa_acr_reactor_core_cancel_routines() -> Val {
                                                     ],
                                                     vec![
                                                         sym("if"),
+                                                        vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 112], 8],
+                                                        vec![
+                                                            sym("call-void"),
+                                                            "rt_acr_udp_wait_cancelled",
+                                                            sym("sh"),
+                                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 16]
+                                                        ]
+                                                    ],
+                                                    vec![
+                                                        sym("if"),
                                                         vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 112], 3],
                                                         vec![sym("call-void"), "rt_acr_upb_cancel_locked", sym("sh"), sym("cur"), sym("res")],
                                                         vec![

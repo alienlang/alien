@@ -79,7 +79,7 @@
                    ;; the epoch or will wake the parked waiter, so a blocking read skips its EAGAIN recvfrom.
                    (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6)))
                    (epp i64 (call "rt_acr_reactor_fdep_ptr" fd))
-                   (dtok i64 (load i64 (i64->ptr tslot) 16))
+                   (dtok i64 (if (== (load i64 (i64->ptr tslot) 24) 1) (load i64 (i64->ptr tslot) 16) 0))
                    (wtok i64 (if (and (!= dtok 0) (!= epp 0) (!= tmo_ms 0)) dtok 0))
                    (dlp i64 (ptr->i64 (alloca 8)))
                    (rel_used i64 0))

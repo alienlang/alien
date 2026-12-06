@@ -237,7 +237,16 @@ func xaAcrReactorTcpReadRoutines() any {
 								[]any{
 									alSym("dtok"),
 									alSym("i64"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tslot")}, 16},
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("=="),
+											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tslot")}, 24},
+											1,
+										},
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tslot")}, 16},
+										0,
+									},
 								},
 								[]any{
 									alSym("wtok"),

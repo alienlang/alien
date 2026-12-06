@@ -1629,6 +1629,11 @@ xa_acr_reactor_core_cancel_routines() ->
                                                     ],
                                                     [
                                                         'if',
+                                                        ['==', [load, i64, ['i64->ptr', cur], 112], 8],
+                                                        ['call-void', "rt_acr_udp_wait_cancelled", sh, [load, i64, ['i64->ptr', cur], 16]]
+                                                    ],
+                                                    [
+                                                        'if',
                                                         ['==', [load, i64, ['i64->ptr', cur], 112], 3],
                                                         ['call-void', "rt_acr_upb_cancel_locked", sh, cur, res],
                                                         [

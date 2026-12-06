@@ -182,7 +182,16 @@ export function xaAcrReactorTcpReadRoutines(): unknown {
                   ]
                 ],
                 [sym("epp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdep_ptr", sym("fd")]],
-                [sym("dtok"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16n]],
+                [
+                  sym("dtok"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 24n], 1n],
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16n],
+                    0n
+                  ]
+                ],
                 [
                   sym("wtok"),
                   sym("i64"),
