@@ -102,14 +102,91 @@
          (bit (res/err-p (box (f64-vec-from-list (list nan n)) hi)))
          (bit (res/err-p (box lo (f64-vec-from-list (list p nan))))))))
 
+;; Loops k shared-literal fixed powers to verify O(1)/O(log_32 N) literal-leaf lookup (H1).
+(def- pow-chain ((t0 rev/Tape) (c i64) (i i64) (k i64) (acc i64)) -> rev/Tape
+  (if (fx= i k) t0
+    (let* ((t1 (rev/ad-tape-pow t0 0 c))
+           (p (rev/ad-tape-last t1))
+           (t2 (rev/ad-tape-add t1 acc p)))
+      (pow-chain t2 c (fx+ i 1) k (rev/ad-tape-last t2)))))
+
+;; Verifies literal-leaf lookup across chunk0, tree chunks, and non-literal control nodes (H1).
+(def- pow-chunk-lookup () -> str
+  (let* ((lim (ad/make-adlimits 16 16 10000 40000))
+         (r1 (rev/ad-rev-grad
+               (lambda ((tp rev/Tape) (_n i64)) -> rev/Tape
+                 (let* ((t1 (rev/ad-tape-const tp 2.0)) (c (rev/ad-tape-last t1))
+                        (t2 (rev/ad-tape-const t1 0.0)) (z (rev/ad-tape-last t2)))
+                   (pow-chain t2 c 0 4000 z)))
+               (one -2.0) lim))
+         (r2 (rev/ad-rev-grad
+               (lambda ((tp rev/Tape) (_n i64)) -> rev/Tape
+                 (let* ((t0 (pow-chain (rev/ad-tape-const (rev/ad-tape-const tp 2.0) 0.0) 1 0 300 2))
+                        (t1 (rev/ad-tape-const t0 2.0)) (c2 (rev/ad-tape-last t1)))
+                   (pow-chain t1 c2 0 400 (rev/ad-tape-last t0))))
+               (one -2.0) lim))
+         (r3 (rev/ad-rev-grad
+               (lambda ((tp rev/Tape) (_n i64)) -> rev/Tape
+                 (let* ((t0 (rev/ad-tape-const tp 1.0)) (c1 (rev/ad-tape-last t0))
+                        (t1 (rev/ad-tape-add t0 c1 c1)) (nonlit (rev/ad-tape-last t1))
+                        (t2 (pow-chain (rev/ad-tape-const t1 0.0) c1 0 300 (fx+ nonlit 1))))
+                   (rev/ad-tape-pow t2 0 nonlit)))
+               (one -2.0) lim)))
+    (cat (bit (gradient= r1 -16000.0)) (bit (gradient= r2 -2800.0)) (bit (res/err-p r3)))))
+
+;; Verifies exact forward == reverse primal parity across exp/sin/cos and dual-exp == dual-unary (M4).
+(def- fwd-rev-parity () -> str
+  (let* ((lim (ad/ad-limits))
+         (xe (one -0.3091872082134649)) (xs (one 0.5837189479655206))
+         (fe (match (ad/ad-fwd-eval (lambda ((v (vec ad/Dual))) -> (vec ad/Dual) (vec (ad/dual-exp (at v 0)))) xe 1 lim)
+               ((res/Ok v) (at v 0)) ((res/Err _) 0.0)))
+         (re (match (rev/ad-rev-eval (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs
+                                       (let ((t1 (rev/ad-tape-exp tp 0)))
+                                         (rev/make-tapeoutputs t1 (i32-vec-make 1 (rev/ad-tape-last t1))))) xe 1 lim)
+               ((res/Ok v) (at v 0)) ((res/Err _) 1.0)))
+         (fs (match (ad/ad-fwd-eval (lambda ((v (vec ad/Dual))) -> (vec ad/Dual) (vec (ad/dual-sin (at v 0)))) xs 1 lim)
+               ((res/Ok v) (at v 0)) ((res/Err _) 0.0)))
+         (rs (match (rev/ad-rev-eval (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs
+                                       (let ((t1 (rev/ad-tape-sin tp 0)))
+                                         (rev/make-tapeoutputs t1 (i32-vec-make 1 (rev/ad-tape-last t1))))) xs 1 lim)
+               ((res/Ok v) (at v 0)) ((res/Err _) 1.0)))
+         (de1 (ad/dual-val (ad/dual-exp (ad/make-dual -0.3091872082134649 1.0))))
+         (de2 (ad/dual-val (ad/dual-unary 'exp (ad/make-dual -0.3091872082134649 1.0))))
+         (sq (rev/ad-rev-grad
+               (lambda ((tp rev/Tape) (_n i64)) -> rev/Tape
+                 (let ((t1 (rev/ad-tape-mul tp 0 0))) (rev/ad-tape-add t1 (rev/ad-tape-last t1) 0)))
+               (one (bits->f64 4368491638549381120)) lim)))
+    (cat (bit (f64= fe re)) (bit (f64= fs rs)) (bit (f64= de1 de2)) (bit (gradient= sq 1.0)))))
+
+;; Evaluates Kowalik-Osborne residuals for LM damping regression coverage (M5).
+(def- ko-res ((x (vec ad/Dual)) (y f64-vec) (u f64-vec) (i i64) (out (!vec ad/Dual))) -> (vec ad/Dual)
+  (if (fx= i 11) out
+    (let* ((ui (ad/make-dual (at u i) 0.0)) (ui2 (ad/dual-mul ui ui))
+           (num (ad/dual-mul (at x 0) (ad/dual-add ui2 (ad/dual-mul ui (at x 1)))))
+           (den (ad/dual-add ui2 (ad/dual-add (ad/dual-mul ui (at x 2)) (at x 3))))
+           (r (ad/dual-sub (ad/make-dual (at y i) 0.0) (ad/dual-div num den))))
+      (ko-res x y u (fx+ i 1) (put out i r)))))
+
+;; Confirms LM damping does not regress evaluation counts on Kowalik-Osborne (M5).
+(def- ko-damping () -> str
+  (let* ((y (f64-vec-from-list (list 0.1957 0.1947 0.1735 0.1600 0.0844 0.0627 0.0456 0.0342 0.0323 0.0235 0.0246)))
+         (u (f64-vec-from-list (list 4.0 2.0 1.0 0.5 0.25 0.167 0.125 0.1 0.0833 0.0714 0.0625)))
+         (x0 (f64-vec-from-list (list 0.25 0.39 0.415 0.39)))
+         (r (lm/nlsq-solve
+              (lambda ((v (vec ad/Dual))) -> (vec ad/Dual) (ko-res v y u 0 (vec-make 11 (ad/make-dual 0.0 0.0))))
+              (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs (rev/make-tapeoutputs tp (i32-vec-make 0 0)))
+              x0 11 (lm/nlsq-options))))
+    (bit (match r ((res/Ok s) (fx<= (lm/nlsqresult-evals s) 73)) ((res/Err _) nil)))))
+
 ;; Emits each reproducer's outcome so one old failure cannot hide the rest.
 (def report () -> str
   (cat "pow=" (power 0.0 2.0 0.0 0.0 2.0) (power 0.0 0.0 1.0 0.0 0.0) (power -2.0 3.0 -8.0 12.0 -12.0)
        " active-pow=" (active-powers) " leaf=" (overflow 0 1.0) (overflow 1 1.0e200) (overflow 2 1.0) (overflow 3 1.0)
-       " active-adj=" (active-adjoints) " box=" (boxes)))
+       " active-adj=" (active-adjoints) " box=" (boxes)
+       " h1=" (pow-chunk-lookup) " m4=" (fwd-rev-parity) " m5=" (ko-damping)))
 
 ;; Requires all individual review regressions and their negative controls to pass.
 (def main () -> str
   (let ((r (report)))
-    (if (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111")
+    (if (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
       "AUTODIFF_REVIEW_OK" (error r))))
