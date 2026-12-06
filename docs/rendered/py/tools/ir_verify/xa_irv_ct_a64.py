@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -410,13 +410,26 @@ def xca_step_bits(c: XaiCfgMap, st, ins, idx: int):
     r = (xct_mk(xct_s(a), 65408, 0, True, True, None, None) if al_eq(op, sym("clz")) else (xct_zext(xct_data([a]), 32) if (al_eq(op, sym("ror-i32")) or al_eq(op, sym("rev32"))) else xct_data([a])))
     return (c, xca_wz(st, nth(1, ins), r, xcb_fresh(idx)), 0, None)
 
+# Record block-local fixnum*k (0..8) multiply tag so smulh+mul+cmp-r-asr63 proves no signed 64-bit overflow.
+def xca_mul_fix_tag(st, rn: int, a, rm: int, b):
+    vn = (None if al_num_eq(rn, 31) else xcb_vn(st, rn))
+    vm = (None if al_num_eq(rm, 31) else xcb_vn(st, rm))
+    if ((not (vn is None)) and al_truthy(xct_fix_mul_no_ovf_p(a, b))):
+        return [vn, xct_ko(b)]
+    elif ((not (vm is None)) and al_truthy(xct_fix_mul_no_ovf_p(b, a))):
+        return [vm, xct_ko(a)]
+    else:
+        return None
+
 # Multiply, multiply-add/sub, high multiplies (constant time on AArch64), divisions (a sink on secrets), variable
 # shifts and rotates (a secret count is a sink, matching the x86-64 cl rule) and CRC32C (data flow).
 def xca_step_mul(c: XaiCfgMap, st, ins, idx: int):
     op = head(ins)
     d = nth(1, ins)
-    a = xca_rz(st, nth(2, ins))
-    b = xca_rz(st, nth(3, ins))
+    rn = nth(2, ins)
+    rm = nth(3, ins)
+    a = xca_rz(st, rn)
+    b = xca_rz(st, rm)
     acc = (xca_rz(st, nth(4, ins)) if (al_eq(op, sym("madd")) or al_eq(op, sym("msub"))) else None)
     div = (al_eq(op, sym("sdiv")) or al_eq(op, sym("udiv")))
     vsh = (
@@ -427,8 +440,25 @@ def xca_step_mul(c: XaiCfgMap, st, ins, idx: int):
         )
     )
     c1 = (xct_viol(c, (xcb_where(c, idx) + ": secret operand to variable-latency " + str(op))) if (al_truthy(div) and (al_truthy(xct_s(a)) or al_truthy(xct_s(b)))) else (xct_viol(c, (xcb_where(c, idx) + ": secret variable shift count in " + str(op))) if (al_truthy(vsh) and al_truthy(xct_s(b))) else c))
-    r = (xct_mul(a, b) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("rorv32")) or al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b]))))))
-    return (c1, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
+    ftag = (
+        xca_mul_fix_tag(st, rn, a, rm, b)
+        if (al_eq(op, sym("mul")) or al_eq(op, sym("smulh")))
+        else None
+    )
+    r = ((xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b))) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("rorv32")) or al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b]))))))
+    nvn = xcb_fresh(idx)
+    st1 = xca_wz(st, d, r, nvn)
+    st2 = (
+        [
+            al_at(st1, 0),
+            al_at(st1, 1),
+            al_at(st1, 2),
+            map_put(al_at(st1, 3), (("mh" if al_eq(op, sym("smulh")) else "ml") + str(nvn)), ftag)
+        ]
+        if ((not (ftag is None)) and (not al_num_eq(d, 31)))
+        else st1
+    )
+    return (c1, st2, 0, None)
 
 # A variable shift whose count is a known constant k.
 def xca_vshift_k(op, a, k: int):
@@ -491,21 +521,36 @@ def xca_step_cmp(c: XaiCfgMap, st, ins, idx: int):
             )
         )
     )
+    mh = (
+        (al_at(st, 3)).get(("mh" + str(va)))
+        if (al_eq(op, sym("cmp-r-asr63")) and (not (va is None)))
+        else None
+    )
+    ml = (
+        (al_at(st, 3)).get(("ml" + str(vm)))
+        if (al_eq(op, sym("cmp-r-asr63")) and (not (vm is None)))
+        else None
+    )
+    movf = (al_bool((not (mh is None))) and al_equal(mh, ml))
     same = (
         sh3
         if al_truthy(sh3)
         else (
-            (
-                al_bool((not al_truthy(imm_p))) and
+            movf
+            if al_truthy(movf)
+            else (
                 (
-                    al_bool((not al_truthy(bm_p))) and
+                    al_bool((not al_truthy(imm_p))) and
                     (
-                        al_bool((kind is None)) and
-                        (al_bool(al_num_eq(n, nth(2, ins))) and al_bool((not al_num_eq(n, 31))))
+                        al_bool((not al_truthy(bm_p))) and
+                        (
+                            al_bool((kind is None)) and
+                            (al_bool(al_num_eq(n, nth(2, ins))) and al_bool((not al_num_eq(n, 31))))
+                        )
                     )
-                )
-            ) or
-            (al_bool((kind is None)) and (al_bool((not (va is None))) and al_equal(va, vm)))
+                ) or
+                (al_bool((kind is None)) and (al_bool((not (va is None))) and al_equal(va, vm)))
+            )
         )
     )
     fs = al_or(xct_s(a), lambda: xct_s(b))

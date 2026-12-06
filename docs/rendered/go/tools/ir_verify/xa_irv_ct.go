@@ -394,6 +394,14 @@ func xcbDecide(cc0 string, src any) int64 {
 		} else {
 			return -1
 		}
+	} else if alEqual(k, "no-ovf") {
+		if alEqual(cc, "o") {
+			return 0
+		} else if alEqual(cc, "no") {
+			return 1
+		} else {
+			return -1
+		}
 	} else if alEqual(k, "vals") {
 		return xcbDecideVals(cc, nth(1, src), nth(2, src))
 	} else {
@@ -986,10 +994,14 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 	} else if (op == 52) {
 		return alValues(c, xcbSet(st, 2, xctMk(xctS(xcbReg(st, 0)), 0, 0, nil, true, nil, nil)), 0, nil)
 	} else if (op == 77) {
+		a := xcbReg(st, nth(2, ins))
+		imm := nth(3, ins)
+		noOvf := alAnd(xctFx(a), func() any { return ((imm >= 0) && (imm <= 8)) })
+		res := func() any { if (imm == 8) { return xctShlK(a, 3) }; return xctMul(a, xctConst(imm)) }()
 		return alValues(c, xcbSetFlags(
-			xcbSet(st, nth(1, ins), xctMul(xcbReg(st, nth(2, ins)), xctConst(nth(3, ins)))),
-			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(xcbReg(st, nth(2, ins))) }),
-			nil,
+			xcbSet(st, nth(1, ins), res),
+			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(a) }),
+			func() any { if alTruthy(noOvf) { return []any{"no-ovf"} }; return nil }(),
 		), 0, nil)
 	} else if (op == 69) {
 		a := xcbReg(st, nth(2, ins))

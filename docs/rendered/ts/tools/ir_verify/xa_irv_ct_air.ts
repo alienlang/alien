@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1900,13 +1900,35 @@ export function xctEvalInst(c: XaiCfgMap, ins: unknown): XaiCfgMap {
   }
 }
 
-/** Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint. */
+/** True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64. */
+export function xctFixMulNoOvfP(a: unknown, b: unknown): boolean {
+  return (
+    al_truthy(xctFx(a))
+      ? (al_truthy(xctKnownP(b)) ? (al_bool((xctKo(b) >= 0n)) && al_bool((xctKo(b) <= 8n))) : null)
+      : null
+  );
+}
+
+/**
+ * Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+ * (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
+ */
 export function xctEvalMulti(c: XaiCfgMap, op: string, dsts: readonly unknown[], args: readonly unknown[]): unknown {
   const avs = xctOpnds(c, args);
-  if (al_truthy(xctAllP(avs))) {
-    return xctDefDsts(c, dsts, xctData(avs));
-  } else {
+  if ((!al_truthy(xctAllP(avs)))) {
     return c;
+  } else if ((al_equal(op, "l.mul.ovf") &&
+    (xavListLen(dsts) === 2n) &&
+    (xavListLen(avs) === 2n) &&
+    (al_truthy(xctFixMulNoOvfP(nth(0n, avs), nth(1n, avs))) ||
+      al_truthy(xctFixMulNoOvfP(nth(1n, avs), nth(0n, avs)))))) {
+    const a = nth(0n, avs);
+    const b = nth(1n, avs);
+    const prod = ((al_truthy(xctKnownP(b)) && (xctKo(b) === 8n)) ? xctShlK(a, 3n) : ((al_truthy(xctKnownP(a)) && (xctKo(a) === 8n)) ? xctShlK(b, 3n) : xctMul(a, b)));
+    const c1 = xctDef(c, head(nth(0n, dsts)), prod);
+    return xctDef(c1, head(nth(1n, dsts)), xctConst(0n));
+  } else {
+    return xctDefDsts(c, dsts, xctData(avs));
   }
 }
 

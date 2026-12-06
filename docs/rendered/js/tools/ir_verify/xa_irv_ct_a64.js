@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 70 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -499,6 +499,20 @@ function xcaStepBits(c, st, ins, idx) {
   return [c, xcaWz(st, nth(1n, ins), r, xcbFresh(idx)), 0n, null];
 }
 
+/** Record block-local fixnum*k (0..8) multiply tag so smulh+mul+cmp-r-asr63 proves no signed 64-bit overflow. */
+/** @param {bigint} rn @param {bigint} rm */
+function xcaMulFixTag(st, rn, a, rm, b) {
+  const vn = ((rn === 31n) ? null : xcbVn(st, rn));
+  const vm = ((rm === 31n) ? null : xcbVn(st, rm));
+  if (((!(vn === null)) && al_truthy(xctFixMulNoOvfP(a, b)))) {
+    return [vn, xctKo(b)];
+  } else if (((!(vm === null)) && al_truthy(xctFixMulNoOvfP(b, a)))) {
+    return [vm, xctKo(a)];
+  } else {
+    return null;
+  }
+}
+
 /**
  * Multiply, multiply-add/sub, high multiplies (constant time on AArch64), divisions (a sink on secrets), variable
  * shifts and rotates (a secret count is a sink, matching the x86-64 cl rule) and CRC32C (data flow).
@@ -507,8 +521,10 @@ function xcaStepBits(c, st, ins, idx) {
 function xcaStepMul(c, st, ins, idx) {
   const op = head(ins);
   const d = nth(1n, ins);
-  const a = xcaRz(st, nth(2n, ins));
-  const b = xcaRz(st, nth(3n, ins));
+  const rn = nth(2n, ins);
+  const rm = nth(3n, ins);
+  const a = xcaRz(st, rn);
+  const b = xcaRz(st, rm);
   const acc = ((al_eq(op, sym("madd")) || al_eq(op, sym("msub"))) ? xcaRz(st, nth(4n, ins)) : null);
   const div = (al_eq(op, sym("sdiv")) || al_eq(op, sym("udiv")));
   const vsh = (
@@ -519,8 +535,21 @@ function xcaStepMul(c, st, ins, idx) {
     )
   );
   const c1 = ((al_truthy(div) && (al_truthy(xctS(a)) || al_truthy(xctS(b)))) ? xctViol(c, (xcbWhere(c, idx) + ": secret operand to variable-latency " + al_str(op))) : ((al_truthy(vsh) && al_truthy(xctS(b))) ? xctViol(c, (xcbWhere(c, idx) + ": secret variable shift count in " + al_str(op))) : c));
-  const r = (al_eq(op, sym("mul")) ? xctMul(a, b) : (al_eq(op, sym("madd")) ? xctAddsub(acc, xctMul(a, b), null) : (al_eq(op, sym("msub")) ? xctAddsub(acc, xctMul(a, b), true) : ((al_truthy(vsh) && al_truthy(xctKnownP(b))) ? xcaVshiftK(op, a, (xctKo(b) & (al_eq(op, sym("rorv32")) ? 31n : 63n))) : ((al_eq(op, sym("rorv32")) || al_truthy(xavStrStartsWithP(al_str(op), "crc32c"))) ? xctZext(xctData([a, b]), 32n) : xctData([a, b]))))));
-  return [c1, xcaWz(st, d, r, xcbFresh(idx)), 0n, null];
+  const ftag = ((al_eq(op, sym("mul")) || al_eq(op, sym("smulh"))) ? xcaMulFixTag(st, rn, a, rm, b) : null);
+  const r = (al_eq(op, sym("mul")) ? ((al_truthy(xctKnownP(b)) && (xctKo(b) === 8n)) ? xctShlK(a, 3n) : ((al_truthy(xctKnownP(a)) && (xctKo(a) === 8n)) ? xctShlK(b, 3n) : xctMul(a, b))) : (al_eq(op, sym("madd")) ? xctAddsub(acc, xctMul(a, b), null) : (al_eq(op, sym("msub")) ? xctAddsub(acc, xctMul(a, b), true) : ((al_truthy(vsh) && al_truthy(xctKnownP(b))) ? xcaVshiftK(op, a, (xctKo(b) & (al_eq(op, sym("rorv32")) ? 31n : 63n))) : ((al_eq(op, sym("rorv32")) || al_truthy(xavStrStartsWithP(al_str(op), "crc32c"))) ? xctZext(xctData([a, b]), 32n) : xctData([a, b]))))));
+  const nvn = xcbFresh(idx);
+  const st1 = xcaWz(st, d, r, nvn);
+  const st2 = (
+    ((!(ftag === null)) && (!(d === 31n)))
+      ? [
+        al_at(st1, 0n),
+        al_at(st1, 1n),
+        al_at(st1, 2n),
+        mapPut(al_at(st1, 3n), ((al_eq(op, sym("smulh")) ? "mh" : "ml") + al_str(nvn)), ftag)
+      ]
+      : st1
+  );
+  return [c1, st2, 0n, null];
 }
 
 /** A variable shift whose count is a known constant k. */
@@ -589,18 +618,33 @@ function xcaStepCmp(c, st, ins, idx) {
       )
     )
   );
+  const mh = (
+    (al_eq(op, sym("cmp-r-asr63")) && (!(va === null)))
+      ? ((al_at(st, 3n)).get(("mh" + al_str(va))) ?? null)
+      : null
+  );
+  const ml = (
+    (al_eq(op, sym("cmp-r-asr63")) && (!(vm === null)))
+      ? ((al_at(st, 3n)).get(("ml" + al_str(vm))) ?? null)
+      : null
+  );
+  const movf = (al_bool((!(mh === null))) && al_equal(mh, ml));
   const same = (
     al_truthy(sh3)
       ? sh3
       : (
-        (
-          al_bool((!al_truthy(immP))) &&
-          (
-            al_bool((!al_truthy(bmP))) &&
-            (al_bool((kind === null)) && (al_bool((n === nth(2n, ins))) && al_bool((!(n === 31n)))))
+        al_truthy(movf)
+          ? movf
+          : (
+            (
+              al_bool((!al_truthy(immP))) &&
+              (
+                al_bool((!al_truthy(bmP))) &&
+                (al_bool((kind === null)) && (al_bool((n === nth(2n, ins))) && al_bool((!(n === 31n)))))
+              )
+            ) ||
+            (al_bool((kind === null)) && (al_bool((!(va === null))) && al_equal(va, vm)))
           )
-        ) ||
-        (al_bool((kind === null)) && (al_bool((!(va === null))) && al_equal(va, vm)))
       )
   );
   const fs = al_or(xctS(a), () => xctS(b));

@@ -257,6 +257,14 @@ export function xcbDecide(cc0: string, src: unknown): bigint {
     } else {
       return -1n;
     }
+  } else if (al_equal(k, "no-ovf")) {
+    if (al_equal(cc, "o")) {
+      return 0n;
+    } else if (al_equal(cc, "no")) {
+      return 1n;
+    } else {
+      return -1n;
+    }
   } else if (al_equal(k, "vals")) {
     return xcbDecideVals(cc, nth(1n, src), nth(2n, src));
   } else {
@@ -795,7 +803,11 @@ export function xcbStepUnary(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigin
   } else if ((op === 52n)) {
     return [c, xcbSet(st, 2n, xctMk(xctS(xcbReg(st, 0n)), 0n, 0n, null, true, null, null)), 0n, null];
   } else if ((op === 77n)) {
-    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctMul(xcbReg(st, nth(2n, ins)), xctConst(nth(3n, ins)))), al_or(al_at(xcbFlags(st), 0n), () => xctS(xcbReg(st, nth(2n, ins)))), null), 0n, null];
+    const a = xcbReg(st, nth(2n, ins));
+    const imm = nth(3n, ins);
+    const noOvf = (al_truthy(xctFx(a)) ? (al_bool((imm >= 0n)) && al_bool((imm <= 8n))) : null);
+    const res = ((imm === 8n) ? xctShlK(a, 3n) : xctMul(a, xctConst(imm)));
+    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), res), al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), (al_truthy(noOvf) ? ["no-ovf"] : null)), 0n, null];
   } else if ((op === 69n)) {
     const a = xcbReg(st, nth(2n, ins));
     return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctMk(xctS(a), 65408n, 0n, true, true, null, null)), xctS(a), null), 0n, null];
