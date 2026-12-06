@@ -1725,7 +1725,7 @@ xav_air_self_test_targets() ->
 %% Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 % -spec xav_st_crash_res(any(), string()) -> any().
 xav_st_crash_res(Kind, Msg) ->
-    case ((Kind =:= 'neg-air') orelse (Kind =:= gcd) orelse (Kind =:= sh)) of
+    case ((Kind =:= 'neg-air') orelse (Kind =:= gcd) orelse (Kind =:= sh) orelse (Kind =:= a64)) of
         true -> al_vec([nil, 0, 0, nil, Msg]);
         false -> case (Kind =:= enc) of
             true -> al_vec([nil, Msg, nil]);
@@ -1795,28 +1795,31 @@ xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) ->
                     false -> case (Kind =:= enc) of
                         true -> {values, Ok_4, Msg_2, SkipMsg} = xav_run_check_encoder_quiet(Comp, Td),
                         al_vec([Ok_4, Msg_2, SkipMsg]);
-                        false -> case (Kind =:= 'neg-air') of
-                            true -> Negs = xav_air_negative_tests(),
-                            Extras = xav_air_extra_neg_results(RtTbls),
-                            Total = al_wrap((xav_list_len(Negs) + xav_list_len(Extras))),
-                            {values, Ok_5, Ncnt_2, Logs_2, Err_2} = xav_run_air_neg_rt_loop(Negs, RtTbls, 0, Verbose, nil),
-                            case (Ok_5 =:= nil orelse Ok_5 =:= []) of
-                                true -> al_vec([nil, Ncnt_2, Total, Logs_2, Err_2]);
-                                false ->
-                                    {values, Ok2, Ncnt2, Logs2, Err2} = xav_run_air_extra_negs(Extras, Ncnt_2, Verbose, lists:reverse(Logs_2)),
-                                    case (Ok2 =:= nil orelse Ok2 =:= []) of
-                                        true -> al_vec([nil, Ncnt2, Total, Logs2, Err2]);
-                                        false ->
-                                            ShapeError = xav_st_shape_errors(RtTbls),
-                                            case (not (ShapeError =:= nil orelse ShapeError =:= [])) of
-                                                true -> al_vec([nil, Ncnt2, Total, Logs2, ShapeError]);
-                                                false ->
-                                                    {values, Pok, Plogs, Perr} = xav_run_air_pos_rt_loop(xav_air_mir_positive_tests(), RtTbls, Verbose, nil),
-                                                    al_vec([Pok, Ncnt2, Total, xav_append_fast(Logs2, Plogs), Perr])
-                                            end
-                                    end
-                            end;
-                            false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+                        false -> case (Kind =:= a64) of
+                            true -> xav_run_a64_selftest(Comp, Td, RtTbls, Verbose);
+                            false -> case (Kind =:= 'neg-air') of
+                                true -> Negs = xav_air_negative_tests(),
+                                Extras = xav_air_extra_neg_results(RtTbls),
+                                Total = al_wrap((xav_list_len(Negs) + xav_list_len(Extras))),
+                                {values, Ok_5, Ncnt_2, Logs_2, Err_2} = xav_run_air_neg_rt_loop(Negs, RtTbls, 0, Verbose, nil),
+                                case (Ok_5 =:= nil orelse Ok_5 =:= []) of
+                                    true -> al_vec([nil, Ncnt_2, Total, Logs_2, Err_2]);
+                                    false ->
+                                        {values, Ok2, Ncnt2, Logs2, Err2} = xav_run_air_extra_negs(Extras, Ncnt_2, Verbose, lists:reverse(Logs_2)),
+                                        case (Ok2 =:= nil orelse Ok2 =:= []) of
+                                            true -> al_vec([nil, Ncnt2, Total, Logs2, Err2]);
+                                            false ->
+                                                ShapeError = xav_st_shape_errors(RtTbls),
+                                                case (not (ShapeError =:= nil orelse ShapeError =:= [])) of
+                                                    true -> al_vec([nil, Ncnt2, Total, Logs2, ShapeError]);
+                                                    false ->
+                                                        {values, Pok, Plogs, Perr} = xav_run_air_pos_rt_loop(xav_air_mir_positive_tests(), RtTbls, Verbose, nil),
+                                                        al_vec([Pok, Ncnt2, Total, xav_append_fast(Logs2, Plogs), Perr])
+                                                end
+                                        end
+                                end;
+                                false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+                            end
                         end
                     end
                 end
@@ -2689,6 +2692,7 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
         al_vec(['air-o2', "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"]),
         al_vec([gcd, "gcd"]),
         al_vec([sh, "sh"]),
+        al_vec([a64, "a64"]),
         al_vec(['neg-air', "neg:air"])
     ],
     Rmap = xav_st_run_pool(AllJobs, Comp, Td, RtTbls, Verbose, Jobs),
@@ -2722,12 +2726,24 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                             case al_null(al_at(Renc, 0)) of
                                                 true -> {values, nil, ("encoder cross-check failed: " ++ al_at(Renc, 1))};
                                                 false ->
-                                                    xav_st_gcd_summary(
-                                                        maps:get("gcd", Rmap, nil),
-                                                        maps:get("sh", Rmap, nil),
-                                                        ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2))),
-                                                        al_at(Renc, 1)
-                                                    )
+                                                    Ra64 = maps:get("a64", Rmap, nil),
+                                                    case (Ra64 =:= nil orelse Ra64 =:= []) of
+                                                        true -> {values, nil, "AArch64 MIR verifier: missing worker result"};
+                                                        false -> case al_pairp(al_at(Ra64, 3)) of
+                                                            true -> xav_print_lines(al_at(Ra64, 3));
+                                                            false -> nil
+                                                        end,
+                                                        case al_null(al_at(Ra64, 0)) of
+                                                            true -> {values, nil, ("AArch64 MIR verification failed: " ++ al_str(al_at(Ra64, 4)))};
+                                                            false ->
+                                                                xav_st_gcd_summary(
+                                                                    maps:get("gcd", Rmap, nil),
+                                                                    maps:get("sh", Rmap, nil),
+                                                                    ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4))),
+                                                                    al_at(Renc, 1)
+                                                                )
+                                                        end
+                                                    end
                                             end
                                     end
                             end
