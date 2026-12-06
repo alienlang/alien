@@ -85,15 +85,21 @@
   (let ((s (sort-i64 xs)))
     (nth (fx/ (len s) 2) s)))
 
-;; Resolves the native alien-ml-rt binary: ALIEN_ML_RT_BIN, else the source-hash verified rt-build-daemon cache
-;; (an -O3 -march=native build, rebuilt whenever any ext/ml source changes).
+;; Resolves the native alien-ml-rt binary, building a fresh -O3 -march=native binary if needed.
 (def- resolve-rt-bin! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
-    (if (and (stringp env-bin) (fx> (len env-bin) 0))
-      (if (sh/file-p env-bin) env-bin (error (cat "ALIEN_ML_RT_BIN not found: " env-bin)))
-      (let ((r (rt/rt-build-daemon "." nil)))
-        (assert-true (cat "rt-build-daemon (tmpdir " tmpdir "): " (str (cdr r))) (eq (car r) 'ok))
-        (str (cdr r))))))
+    (cond
+      ((and (stringp env-bin) (fx> (len env-bin) 0))
+       (if (sh/file-p env-bin) env-bin (error (cat "ALIEN_ML_RT_BIN not found: " env-bin))))
+      (t
+       (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
+              (gcc (sh/sys-which "gcc"))
+              (_g (assert-true "gcc available" (not (null gcc))))
+              (rc (sh/exec-cmd (list gcc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                     "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c"
+                                     "-o" out-bin "-pthread" "-ldl" "-lm") "")))
+         (assert-eq (cat "compile alien-ml-rt: " (at rc 2)) 0 (at rc 0))
+         out-bin)))))
 
 ;; Creates an executable shell wrapper setting env-assign before execing rt-bin.
 (def- make-rt-wrapper! ((tmpdir str) (tag str) (rt-bin str) (env-assign str)) -> str (!fs !exec !try)
@@ -291,20 +297,11 @@
       "          (error (cat \"1d-iii release fd leak: fd=\" (str fd3) \" base=\" (str fd-base)))\n"
       "          (progn (print (cat \"POOL_LEAK_PROBE_OK fds=\" (str fd3) \"/\" (str fd-base))) 0))))))\n")))
 
-;; lib/acr_*.aln paths except acr_http.aln (rewritten below), so the probe still compiles after acr_http's
-;; imports are split into sub-modules (acr_tls into acr_tls_crypto / _asn1 / _msg broke a fixed list).
-(def- acr-lib-files ((names (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null names) (reverse acc))
-    ((and (strx/starts-with (car names) "acr_") (strx/ends-with (car names) ".aln") (not (equal (car names) "acr_http.aln")))
-     (acr-lib-files (cdr names) (cons (cat "lib/" (car names)) acc)))
-    (t (acr-lib-files (cdr names) acc))))
-
 ;; Prepares a temp lib directory exporting internal HttpPool protocol constructors for Gate 1d without altering pool logic.
 (def- prepare-pool-leak-lib! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
   (let* ((ldir (sh/path-join tmpdir "pool_lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" ldir) ""))
-         (_cp (sh/exec-cmd (append (cons "cp" (acr-lib-files (strx/sort-strings (sys-readdir "lib")) nil)) (list ldir)) ""))
+         (_cp (sh/exec-cmd (list "sh" "-c" "cp lib/acr_*.aln \"\$1\"" "--" ldir) ""))
          (src (read-file "lib/acr_http.aln"))
          (needle "          HttpPoolCmd\n")
          (repl (cat "          HttpPoolCmd\n"
