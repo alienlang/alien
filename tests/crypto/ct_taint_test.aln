@@ -134,7 +134,11 @@
           "jcc e on secret RFLAGS")
     (list "aligned-ptr-store-reload"
           "(18 5) (1 5 4) (12 4 32) (4 0 0) (3 5 -16 0) (3 5 -8 0) (14 0 5 -9) (31 0 -16) (3 0 0 7) (2 1 5 -16) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)"
-          "jcc e on secret RFLAGS")))
+          "jcc e on secret RFLAGS")
+    (list "bsf-keeps-flags" "(10 7 0) (78 0 6) (5 \"l\" 1) (0 1) (21)" "jcc l on secret RFLAGS")
+    (list "imul-rri-keeps-flags" "(10 7 0) (77 0 6 3) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
+    (list "imul-rr-keeps-flags" "(10 7 0) (37 6 6) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
+    (list "shl2-keeps-flags" "(10 7 0) (34 6 2) (5 \"l\" 1) (0 1) (21)" "jcc l on secret RFLAGS")))
 
 ;; Raw multi-function MIR dumps checked with spec xfn_t:0: (name dump-text expected-substring-or-nil-for-PASS).
 (def- raw-mir-cases () -> list
@@ -175,6 +179,19 @@
           nil)
     (list "air-select" "(air-module m (func f ((k i64) (a i64) (b i64)) -> (i64) (block entry ((k i64) (a i64) (b i64)) (= (c b1) (l.ne k (i 0))) (= (r i64) (l.select c a b)) (ret r))))"
           nil)))
+
+;; Synthetic AIR-L string-secret (:0s) cases verifying pointer-region preservation through arithmetic/bitwise ops.
+(def- air-str-cases () -> list
+  (list
+    (list "not-not-keeps-rs"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (p1 i64) (l.not s)) (= (p2 i64) (l.not p1)) (= (r val) (call.rt (sym rt_b_str) p2)) (ret r))))"
+          "non-CT-summarized function rt_b_str")
+    (list "mul-1-keeps-rs"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (p1 i64) (l.mul s (i 1))) (= (r val) (call.rt (sym rt_b_str) p1)) (ret r))))"
+          "non-CT-summarized function rt_b_str")
+    (list "sub-neg-keeps-rs"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (p1 i64) (l.sub (i 0) s)) (= (p2 i64) (l.sub (i 0) p1)) (= (r val) (call.rt (sym rt_b_str) p2)) (ret r))))"
+          "non-CT-summarized function rt_b_str")))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
 ;; its indented detail lines, or "" when absent.
@@ -321,8 +338,9 @@
              (b (check-neg ivf comp dir))
              (m (check-synth ivf dir (mir-cases) "xfn_t:0" t nil 0))
              (l0 (check-synth ivf dir (air-cases) "f:0" nil nil 0))
+             (ls (check-synth ivf dir (air-str-cases) "f:0s" nil nil 0))
              (r (check-synth ivf dir (raw-mir-cases) "xfn_t:0" nil nil 0))
-             (l (cons (append (car l0) (car r)) (fx+ (cdr l0) (cdr r))))
+             (l (cons (append (car l0) (append (car ls) (car r))) (fx+ (cdr l0) (fx+ (cdr ls) (cdr r)))))
              (u (check-cli ivf))
              (v (check-levels ivf dir)))
         (cons (append (car a) (append (car b) (append (car m) (append (car l) (append (car u) (car v))))))
