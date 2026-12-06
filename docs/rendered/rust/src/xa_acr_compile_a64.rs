@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 62 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 63 fns, 0 structs | 11 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -936,13 +936,17 @@ fn xa_acr_a64_compile_user_chunks(funcs: Val, fn_lbl_map: Val, data_map: Val, cm
 /// static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
 /// the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
 /// verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+/// caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-a64-link` capture.
 // !caps: (!jit !io !try)
-pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
-    let fr = xa_acr_front(
+pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val, caps_str: Val, contracts: Val, dbg: Val) -> Val {
+    let fr = xa_acr_front_opts(
         forms,
         o2_p,
         preempt_p,
-        "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime"
+        "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime",
+        caps_str,
+        contracts,
+        dbg
     );
     let top_fn = nth(0, fr);
     let fn_lbl_map0 = nth(1, fr);
@@ -1045,7 +1049,7 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
                 xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(head(data_split), mf, None), None)
             );
             let udata = xa_be_a64_x86data_to_a64_loop(xa_append_fast(xa_build_user_data(modf), tail(data_split)), None);
-            xa_be_a64_link_acr_packed(code_chunks, rt_data, xa_append_fast(acr_data, udata))
+            xa_dwarf_a64_link(modf, code_chunks, rt_data, xa_append_fast(acr_data, udata), None)
         }
     }
 }
@@ -1053,19 +1057,33 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
 /// Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_a64_elf_packed(forms: Val) -> Val {
-    xa_acr_compile_user_forms_a64(forms, None, true)
+    xa_acr_compile_user_forms_a64(forms, None, true, "all", None, None)
 }
 
 /// Compile user Alien forms with the preemptive AArch64 ACR runtime at -O2 into a packed ELF64.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_a64_elf_o2_packed(forms: Val) -> Val {
-    xa_acr_compile_user_forms_a64(forms, true, true)
+    xa_acr_compile_user_forms_a64(forms, true, true, "all", None, None)
 }
 
 /// Compile user Alien forms with the cooperative (no-preempt ablation) AArch64 ACR runtime at -O1.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_a64_elf_coop_packed(forms: Val) -> Val {
-    xa_acr_compile_user_forms_a64(forms, None, None)
+    xa_acr_compile_user_forms_a64(forms, None, None, "all", None, None)
+}
+
+/// Options entry of the AArch64 ACR ELF build, with the arguments of `xa-acr-compile-elf-opts`; `-g` flags the module
+/// `:dbg` as the stock AArch64 `-g` build does and returns the ELF bytes with DWARF 4, AArch64 CFI and `.symtab`.
+// !caps: (!jit !io !fs-ro !try)
+pub fn xa_acr_compile_a64_elf_opts(forms: Val, o2_p: Val, preempt_p: Val, rt_qos_p: Val, caps_str: Val, contracts: Val, dbg: Val) -> Val {
+    let r = xa_acr_compile_user_forms_a64((if al_truthy(&(rt_qos_p)) { xa_acr_rt_qos_stamp_forms(forms) } else { forms }), o2_p, preempt_p, (if stringp(caps_str) { caps_str } else { "all" }), contracts, (!dbg.is_none()));
+    if dbg.is_none() {
+        r
+    } else if (vecp(r) && al_eq(al_at(r, 0), sym("xa-dwarf-capture"))) {
+        xa_dwarf_elf_from_capture(r, dbg, true)
+    } else {
+        panic!("{}", "-g: internal error: the ACR AArch64 pipeline dropped the debug-info request");
+    }
 }
 
 /// Assert that xa-acr-verify-post-ra-cfg-a64 rejects a mutant AArch64 IR list fail-closed.
@@ -1324,10 +1342,7 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
                 None
             );
             let rt_split = xa_rt_bss_split(
-                xa_append_fast(
-                    xa_be_a64_rt_data_for_opts_tgt(bclo_refs_f, None, td1, None),
-                    xa_be_a64_rt_data_pal(apple_p)
-                ),
+                xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs_f, None), xa_be_a64_rt_data_pal(apple_p)),
                 sym("lbl"),
                 sym("zeros")
             );

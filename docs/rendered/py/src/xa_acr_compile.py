@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 51 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 13 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -27,6 +27,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -183,8 +191,25 @@ def xa_acr_c_compile_one(afn, fn_lbl_map, data_map, cmod, o2_p, preempt_p, targe
             if al_truthy(preempt_p)
             else None
         )
-        xa_acr_c_verify_user_ir(xa_air_fn_name(afn), opt, jtbl_map, preempt_p)
+        xa_acr_c_verify_user_ir(xa_air_fn_name(afn), (opt if (xa_cmod_xcmdbg(new_cmod) is None) else xa_acr_c_drop_dbg_lbls(opt, None)), jtbl_map, preempt_p)
         return cons(opt, xa_par_reset_code(new_cmod))
+
+# `-g` IR without its zero-size `xdbg_*` statement labels, which encode no bytes and no instruction targets, so the
+# post-RA CFG verifier checks exactly the machine code of the ordinary build instead of treating each one as an entry.
+# local
+def xa_acr_c_drop_dbg_lbls(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        return xa_acr_c_drop_dbg_lbls(tail(xs), (
+            acc
+            if (pairp(ins) and
+                al_equal(head(ins), 0) and
+                stringp(nth(1, ins)) and
+                al_num_eq(string_find(nth(1, ins), "xdbg_", 0), 0))
+            else cons(ins, acc)
+        ))
 
 # Stream checked non-top user definitions sequentially, retaining their maximum frame claim.
 # local
@@ -485,19 +510,88 @@ def xa_acr_c_full_manifest_r15(r15_p):
         all_relocs
     )
 
+# ACR front half honoring `--caps` (caps-str, "all" when unrestricted), `--check-contracts` and `-g` (dbg: the module's
+# `:dbg` value). Default options take `xa-acr-front` unchanged (byte-identical builds); otherwise the module is
+# prepared with the static capability check and contract flags, flagged `:dbg`, and runs the canonical front half.
+# !caps: (!jit !io !try)
+def xa_acr_front_opts(forms, o2_p, preempt_p, jit_msg, caps_str, contracts, dbg):
+    if (al_equal(caps_str, "all") and (contracts is None) and (dbg is None)):
+        return xa_acr_front(forms, o2_p, preempt_p, jit_msg)
+    else:
+        cmod00 = xa_air_prep_cmod_opts(forms, caps_str, True, None, True, o2_p, contracts, None, True)
+        cmod0 = (cmod00 if (dbg is None) else xa_cmod_upd(cmod00, _dbg, dbg))
+        top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
+        n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
+        par_p = (
+            al_bool((xa_cmod_sandbox_p(cmod0) is None)) and
+            (al_bool((xa_cmod_caps(cmod0) is None)) and al_bool((n_f0 >= 160)))
+        )
+        lw = xa_acr_c_front_lower(cmod0, top_fn, xa_air_build_fn_lbl_map(cmod0, top_fn), par_p)
+        cmod0b = nth(1, lw)
+        lmod = nth(3, lw)
+        if al_truthy(xa_air_rt_mod_uses_jit_p(lmod)):
+            raise RuntimeError(jit_msg)
+        else:
+            pr = xa_acr_audit_and_rewrite_mod(lmod, cmod0b, xa_air_rt_collect_bclo_refs(lmod, cmod0b), preempt_p)
+            return [top_fn, nth(0, lw), cmod0b, nth(2, lw), nth(0, pr), nth(1, pr), nth(2, pr)]
+
+# Lowering step of the canonical ACR front half (`xa-acr-front`'s replay path): the 8-chunk parallel lowering for
+# parallel-size programs (par-p) or whole-module lowering plus AIR optimization; returns (fn-lbl-map cmod0b data-map
+# lmod).
+# local
+def xa_acr_c_front_lower(cmod0, top_fn, fn_lbl_map0, par_p):
+    if al_truthy(par_p):
+        sr = xa_air_l_scan_cmod(cmod0, top_fn, None)
+        if al_truthy(xa_air_err_p(sr)):
+            raise RuntimeError(tail(sr))
+        else:
+            defs = nth(1, tail(sr))
+            n_defs = xa_list_len(defs)
+            tasks = xa_air_split_chunks_loop(
+                defs,
+                0,
+                8,
+                al_div(n_defs, 8),
+                (n_defs % 8),
+                0,
+                1000000,
+                nth(0, tail(sr)),
+                top_fn,
+                xa_air_l_cmod_pure_clo_p(cmod0, True),
+                None,
+                None,
+                None
+            )
+            mpr = xa_air_merge_lower_chunks(pmap_vec(xa_air_m4b_par_vhl_chunk, tasks), 0, None, None)
+            lfuncs = head(mpr)
+            fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
+            return [
+                fn_lbl_map,
+                xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0),
+                xa_air_build_data_map_loop(tail(mpr), {}),
+                xa_air_mk_mod("module", tail(mpr), lfuncs, ["target-independent"])
+            ]
+    else:
+        lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
+        hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+        hfuncs0 = xa_air_mod_funcs(hmod)
+        fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
+        return [
+            fn_lbl_map,
+            xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0),
+            xa_air_build_data_map_loop(xa_air_mod_data(hmod), {}),
+            xa_air_opt_compile_hmod(None, hmod)
+        ]
+
 # Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 # Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
 # live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
 # merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+# caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-finish-elf` capture.
 # local
 # !caps: (!jit !io !try)
-def xa_acr_compile_user_forms(forms, o2_p, preempt_p):
-    fr = xa_acr_front(
-        forms,
-        o2_p,
-        preempt_p,
-        "acr-compile: JIT-host compilation is not supported by the ACR runtime"
-    )
+def xa_acr_compile_user_forms(forms, o2_p, preempt_p, caps_str, contracts, dbg):
+    fr = xa_acr_front_opts(forms, o2_p, preempt_p, "acr-compile: JIT-host compilation is not supported by the ACR runtime", caps_str, contracts, dbg)
     top_fn = nth(0, fr)
     fn_lbl_map0 = nth(1, fr)
     cmod0b = nth(2, fr)
@@ -567,7 +661,7 @@ def xa_acr_compile_user_forms(forms, o2_p, preempt_p):
                 cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(head(data_split), mf, None))
             )
             udata = xa_append_fast(xa_build_user_data(modf), tail(data_split))
-            return xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, None)
+            return xa_dwarf_finish_elf(modf, sstf, rtdata, udata, None)
 
 # Return the --acr --lib joinable-thread start wrapper and never-unmapped chunk ledger routines.
 # local
@@ -2207,17 +2301,30 @@ def xa_acr_obj_write_outputs(opts, out_obj, res):
 # Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.
 # !caps: (!jit !io !try)
 def xa_acr_compile_elf_packed(forms):
-    return xa_acr_compile_user_forms(forms, None, True)
+    return xa_acr_compile_user_forms(forms, None, True, "all", None, None)
 
 # Compile user Alien forms with the preemptive ACR green-actor runtime at -O2 into a packed ELF64.
 # !caps: (!jit !io !try)
 def xa_acr_compile_elf_o2_packed(forms):
-    return xa_acr_compile_user_forms(forms, True, True)
+    return xa_acr_compile_user_forms(forms, True, True, "all", None, None)
 
 # Compile user Alien forms with the cooperative (no-preempt ablation) ACR runtime at -O1 into a packed ELF64.
 # !caps: (!jit !io !try)
 def xa_acr_compile_elf_coop_packed(forms):
-    return xa_acr_compile_user_forms(forms, None, None)
+    return xa_acr_compile_user_forms(forms, None, None, "all", None, None)
+
+# Options entry of the x86-64 ACR ELF build (the CLI uses it for `--caps`, `--check-contracts` and `-g`): `-O2`
+# (o2-p), preemption (nil for `--acr-coop`), `--acr-rt-qos` stamping, the capability spec (nil means "all"),
+# contract checks, and the `-g` source description of `xa-dwarf-elf-from-capture` (nil: packed image, else ELF bytes).
+# !caps: (!jit !io !fs-ro !try)
+def xa_acr_compile_elf_opts(forms, o2_p, preempt_p, rt_qos_p, caps_str, contracts, dbg):
+    r = xa_acr_compile_user_forms((xa_acr_rt_qos_stamp_forms(forms) if al_truthy(rt_qos_p) else forms), o2_p, preempt_p, (caps_str if stringp(caps_str) else "all"), contracts, (None if (dbg is None) else xa_dws_ctx(nth(1, dbg))))
+    if (dbg is None):
+        return r
+    elif (vecp(r) and al_eq(al_at(r, 0), sym("xa-dwarf-capture"))):
+        return xa_dwarf_elf_from_capture(r, dbg, None)
+    else:
+        raise RuntimeError("-g: internal error: the ACR x86-64 pipeline dropped the debug-info request")
 
 # Print one self-test result line cleanly regardless of whether the check returned a string or value.
 # local
