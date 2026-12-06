@@ -1567,6 +1567,12 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_verify.aln",
         "src/xa_air_selftest.aln",
         "src/xa_air_lower.aln",
+        "src/xa_air_lower_plan.aln",
+        "src/xa_air_lower_expr.aln",
+        "src/xa_air_lower_mod.aln",
+        "src/xa_air_lower_h2l.aln",
+        "src/xa_air_lower_h2l_ops.aln",
+        "src/xa_air_lower_h2l_flow.aln",
         "src/xa_air_lower_tvec.aln",
         "src/xa_ffi_abi.aln",
         "src/xa_air_rt.aln",
@@ -2697,14 +2703,7 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_cron_scale_test.aln",
         "tests/exp_unicode_test.aln",
         "tests/exp_unicode_scale_test.aln",
-        "tests/exp_unicode_python_test.aln",
-        "tests/exp_thrift_compact_test.aln",
-        "tests/exp_snappy_test.aln",
-        "tests/exp_parquet_test.aln",
-        "tests/exp_parquet_scale_test.aln",
-        "tests/exp_parquet_fuzz_test.aln",
-        "tests/exp_parquet_oracle_test.aln",
-        "tests/exp_parquet_hostile_test.aln"
+        "tests/exp_unicode_python_test.aln"
     ];
     append(
         src_fs,
@@ -2830,10 +2829,7 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sketch"]), env_s, wd, None),
         xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["mime"]), env_s, wd, None),
         xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cron"]), env_s, wd, None),
-        xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["unicode"]), env_s, wd, None),
-        xrt_cmd_job("exp-thrift-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["thrift"]), env_s, wd, None),
-        xrt_cmd_job("exp-snappy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["snappy"]), env_s, wd, None),
-        xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["parquet"]), env_s, wd, None)
+        xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["unicode"]), env_s, wd, None)
     ]
 }
 

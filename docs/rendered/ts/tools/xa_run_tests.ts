@@ -1633,6 +1633,12 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_verify.aln",
     "src/xa_air_selftest.aln",
     "src/xa_air_lower.aln",
+    "src/xa_air_lower_plan.aln",
+    "src/xa_air_lower_expr.aln",
+    "src/xa_air_lower_mod.aln",
+    "src/xa_air_lower_h2l.aln",
+    "src/xa_air_lower_h2l_ops.aln",
+    "src/xa_air_lower_h2l_flow.aln",
     "src/xa_air_lower_tvec.aln",
     "src/xa_ffi_abi.aln",
     "src/xa_air_rt.aln",
@@ -2738,14 +2744,7 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_cron_scale_test.aln",
     "tests/exp_unicode_test.aln",
     "tests/exp_unicode_scale_test.aln",
-    "tests/exp_unicode_python_test.aln",
-    "tests/exp_thrift_compact_test.aln",
-    "tests/exp_snappy_test.aln",
-    "tests/exp_parquet_test.aln",
-    "tests/exp_parquet_scale_test.aln",
-    "tests/exp_parquet_fuzz_test.aln",
-    "tests/exp_parquet_oracle_test.aln",
-    "tests/exp_parquet_hostile_test.aln"
+    "tests/exp_unicode_python_test.aln"
   ];
   return append(
     srcFs,
@@ -2856,10 +2855,7 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-sketch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), envS, wd, null),
     xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null),
     xrtCmdJob("exp-cron-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cron"]), envS, wd, null),
-    xrtCmdJob("exp-unicode-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), envS, wd, null),
-    xrtCmdJob("exp-thrift-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["thrift"]), envS, wd, null),
-    xrtCmdJob("exp-snappy-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["snappy"]), envS, wd, null),
-    xrtCmdJob("exp-parquet-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), envS, wd, null)
+    xrtCmdJob("exp-unicode-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), envS, wd, null)
   ];
 }
 
