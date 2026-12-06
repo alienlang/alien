@@ -1,0 +1,236 @@
+#!/usr/bin/env alien-run
+;;; tests/db/r92_pager_fault_test.aln -- Opus-Rev1 round 92 fault-path regressions for exp.db.pager (45a2d517c).
+;;; Run with: build/alien-run tests/db/r92_pager_fault_test.aln
+;;; 1. A failed page read (fd-pread raises on EIO or EBADF) unwound through pager-get as an uncaught "File I/O error"
+;;;    that lost the state with its fds and flock; it must set PG-ERR-IO, and a reopen must see every row.
+;;; 2. A first open interrupted before its first meta write (a crash, EIO or ENOSPC) left a 3-page pager.db with both
+;;;    meta slots zero, which every later open refused with PG-ERR-CRC; it must format afresh, while a database whose
+;;;    root leaf holds rows must still fail closed when both meta slots are zeroed.
+;;; 3. When the newest meta slot failed its CRC after the WAL had been truncated past the older slot, recovery fell
+;;;    back to the older slot, replayed the newer WAL on its stale root and row count, and checkpointed the damage
+;;;    (2,748 of 3,000 rows unreachable); the LSN gap must be PG-ERR-WAL with pager.db left untouched.
+;;; 4. Under strace (printed [SKIP] when strace is missing or cannot trace): a failed meta read is PG-ERR-IO with fds
+;;;    and flock released (never a fall back to the other slot), a failed WAL read neither raises nor truncates the
+;;;    WAL, a first open that fails before its meta write leaves a database the next open formats, and a failed
+;;;    io_uring_enter no longer leaves published SQEs that the next ring batch ran with stale buffers in place of its
+;;;    own pages.
+
+(import exp.db.pager :as pg)
+(import exp.sh :as sh)
+
+;; Prints a labelled failure; returns ok-p so checks chain with `and`.
+(def- r92-chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] r92_pager_fault_test: " label)) nil)))
+
+;; Insert keys k..hi-1 with value 3k + 1, committing every 1,000.
+(def- r92-put ((st !i64-vec) (k i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi)
+    st
+    (let (((s1 !i64-vec) (pg/pager-put st k (fx+ (fx* k 3) 1))))
+      (r92-put (if (fx= (fxmod k 1000) 999) (pg/pager-commit s1) s1) (fx+ k 1) hi))))
+
+;; Count keys in [k, hi) present with value 3k + 1 into the scan-n register.
+(def- r92-count ((st !i64-vec) (k i64) (hi i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi)
+    (i64-vec-set st (pg/pager-ix-scan-n) n)
+    (let* (((s1 !i64-vec) (pg/pager-get st k))
+           (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1)
+                    (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (fx+ (fx* k 3) 1)))))
+      (r92-count s1 (fx+ k 1) hi (if ok (fx+ n 1) n)))))
+
+;; Open dir and return (error . keys of 0..n-1 intact); a successful open is closed again.
+(def- r92-open-count ((dir str) (cap i64) (n i64)) -> (pair i64 i64) (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-open dir cap 0))
+         (e (i64-vec-ref s0 (pg/pager-ix-err))))
+    (if (not (fx= e 0))
+      (let ((_c (pg/pager-crash-close s0))) (cons e -1))
+      (let* (((s1 !i64-vec) (r92-count s0 0 n 0))
+             (k (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+             (rc (pg/pager-close s1)))
+        (cons rc k)))))
+
+;; Create dir holding keys 0..n-1 through a cap-frame pool and close it cleanly; returns the close code.
+(def- r92-make ((dir str) (cap i64) (n i64)) -> i64 (!fs !fs-ro !try)
+  (let (((s0 !i64-vec) (pg/pager-open dir cap 0)))
+    (pg/pager-close (pg/pager-commit (r92-put s0 0 n)))))
+
+;; Size of path in bytes (-1 when absent).
+(def- r92-size ((path str)) -> i64 (!fs)
+  (let* ((fd (fd-open path 0 0))
+         (sz (if (fx>= fd 0) (fd-size fd) -1))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    sz))
+
+;; Overwrite path at off with data, returning bytes written.
+(def- r92-poke ((path str) (off i64) (data str)) -> i64 (!fs)
+  (let* ((fd (fd-open path 2 0))
+         (rc (if (fx>= fd 0) (fd-pwrite fd data off) -1))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    rc))
+
+;; n zero bytes.
+(def- r92-zeros ((n i64)) -> str (bytes-from-tvec (i64-vec-make (fx/ n 8) 0) 0 (fx/ n 8)))
+
+;; Case 1 body: reopen dir, close the pager's pager.db fd behind its back so the next page read fails (EBADF), then
+;; look a key up; returns the error register.
+(def- r92-read-fail ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-open dir 16 0))
+         (e0 (i64-vec-ref s0 (pg/pager-ix-err)))
+         (_k (if (fx= e0 0) (fd-close (i64-vec-ref s0 2)) 0))
+         ((s1 !i64-vec) (pg/pager-get s0 777)))
+    (pg/pager-crash-close s1)))
+
+;; Case 1: a failed page read fences the pager with PG-ERR-IO instead of raising.
+(def- r92-read-error ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (cat root "/rd"))
+         (rc0 (r92-make dir 16 20000))
+         (out (xa-try (lambda () (r92-read-fail dir))))
+         (raised (not (eq (at out 0) 'ok)))
+         (o (r92-open-count dir 16 20000)))
+    (and (r92-chk "read-error: setup" (fx= rc0 0))
+         (r92-chk (cat "read-error: pager-get on a failed read must not raise: " (str (at out 1))) (not raised))
+         (r92-chk (cat "read-error: PG-ERR-IO, got " (str (at out 1)))
+                  (and (not raised) (equal (at out 1) (pg/PG-ERR-IO))))
+         (r92-chk (cat "read-error: reopen sees every row " (str o)) (and (fx= (car o) 0) (fx= (cdr o) 20000))))))
+
+;; Case 2: zeroed meta slots of a never-opened file format afresh; a database with rows still fails closed.
+(def- r92-unformatted ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d1 (cat root "/fmt1"))
+         (rc1 (r92-make d1 64 0))
+         (sz1 (r92-size (cat d1 "/pager.db")))
+         (z1 (r92-poke (cat d1 "/pager.db") 0 (r92-zeros 8192)))
+         (o1 (r92-open-count d1 64 0))
+         (rc1b (r92-make d1 64 300))
+         (o1b (r92-open-count d1 64 300))
+         (d2 (cat root "/fmt2"))
+         (rc2 (r92-make d2 64 0))
+         (z2 (r92-poke (cat d2 "/pager.db") 0 (r92-zeros 12288)))
+         (o2 (r92-open-count d2 64 0))
+         (d3 (cat root "/fmt3"))
+         (rc3 (r92-make d3 64 10))
+         (sz3 (r92-size (cat d3 "/pager.db")))
+         (z3 (r92-poke (cat d3 "/pager.db") 0 (r92-zeros 8192)))
+         (o3 (r92-open-count d3 64 10))
+         (sz3b (r92-size (cat d3 "/pager.db"))))
+    (and (r92-chk "unformatted: setup" (and (fx= rc1 0) (fx= sz1 12288) (fx= z1 8192) (fx= rc2 0) (fx= z2 12288)
+                                            (fx= rc3 0) (fx= sz3 12288) (fx= z3 8192)))
+         (r92-chk (cat "unformatted: zeroed metas + empty root leaf formats afresh " (str o1)) (fx= (car o1) 0))
+         (r92-chk (cat "unformatted: the reformatted database works " (str o1b))
+                  (and (fx= rc1b 0) (fx= (car o1b) 0) (fx= (cdr o1b) 300)))
+         (r92-chk (cat "unformatted: an all-zero 3-page file formats afresh " (str o2)) (fx= (car o2) 0))
+         (r92-chk (cat "unformatted: rows in the root leaf still fail closed " (str o3))
+                  (and (fx= (car o3) (pg/PG-ERR-CRC)) (fx= sz3b 12288))))))
+
+;; Case 3: the newest meta slot corrupt while the WAL holds commits made after it: PG-ERR-WAL, pager.db untouched.
+(def- r92-meta-rot ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (cat root "/rot"))
+         (db (cat dir "/pager.db"))
+         ((s0 !i64-vec) (pg/pager-open dir 64 0))
+         ((s1 !i64-vec) (pg/pager-checkpoint (r92-put s0 0 100)))
+         ((s2 !i64-vec) (pg/pager-checkpoint (r92-put s1 100 3000)))
+         (newest (i64-vec-ref s2 25))
+         ((s3 !i64-vec) (pg/pager-commit (r92-put s2 0 50)))
+         (_c (pg/pager-crash-close s3))
+         (poke (r92-poke db (fx+ (fx* newest 4096) 200) (bytes-byte 255)))
+         (sz (r92-size db))
+         (o (r92-open-count dir 64 3000))
+         (sz2 (r92-size db)))
+    (and (r92-chk "meta-rot: setup" (fx= poke 1))
+         (r92-chk (cat "meta-rot: stale-slot recovery must fail closed with PG-ERR-WAL " (str o))
+                  (fx= (car o) (pg/PG-ERR-WAL)))
+         (r92-chk "meta-rot: pager.db left as it was" (fx= sz sz2)))))
+
+;; Case 4 children (run under strace with one injected failure): each prints "r92 child ok" on success.
+(def- r92-child ((mode str) (dir str)) -> i64 (!io !fs !fs-ro !try)
+  (cond
+    ;; inject=pread64:error=EIO:when=1 on an existing database: the first meta read fails.
+    ((equal mode "meta")
+     (let* (((s0 !i64-vec) (pg/pager-open dir 64 0))
+            (e0 (i64-vec-ref s0 (pg/pager-ix-err)))
+            (_c (pg/pager-crash-close s0))
+            (o (r92-open-count dir 64 5000)))
+       (if (and (r92-chk (cat "child meta: PG-ERR-IO, got " (str e0)) (fx= e0 (pg/PG-ERR-IO)))
+                (r92-chk (cat "child meta: reopen (fds and flock released) sees every row " (str o))
+                         (and (fx= (car o) 0) (fx= (cdr o) 5000))))
+         (progn (print "r92 child ok") 0) 1)))
+    ;; inject=pread64:error=EIO:when=3 on a database with a WAL tail: the first WAL header read fails.
+    ((equal mode "wal")
+     (let* ((wsz (r92-size (cat dir "/pager.wal")))
+            ((s0 !i64-vec) (pg/pager-open dir 64 0))
+            (e0 (i64-vec-ref s0 (pg/pager-ix-err)))
+            (_c (pg/pager-crash-close s0))
+            (wsz2 (r92-size (cat dir "/pager.wal")))
+            (o (r92-open-count dir 64 5000)))
+       (if (and (r92-chk (cat "child wal: PG-ERR-IO, got " (str e0)) (fx= e0 (pg/PG-ERR-IO)))
+                (r92-chk (cat "child wal: the WAL is not truncated " (str wsz) " -> " (str wsz2))
+                         (and (fx> wsz 0) (fx= wsz wsz2)))
+                (r92-chk (cat "child wal: reopen replays every row " (str o)) (and (fx= (car o) 0) (fx= (cdr o) 5000))))
+         (progn (print "r92 child ok") 0) 1)))
+    ;; inject=fdatasync:error=EIO:when=1 on a fresh directory: the first open fails after writing its root page and
+    ;; before its first meta write.
+    ((equal mode "format")
+     (let* (((s0 !i64-vec) (pg/pager-open dir 64 0))
+            (e0 (i64-vec-ref s0 (pg/pager-ix-err)))
+            (_c (pg/pager-crash-close s0))
+            (rc (r92-make dir 64 1000))
+            (o (r92-open-count dir 64 1000)))
+       (if (and (r92-chk (cat "child format: first open fails, got " (str e0)) (not (fx= e0 0)))
+                (r92-chk (cat "child format: the next open formats and works " (str rc) " " (str o))
+                         (and (fx= rc 0) (fx= (car o) 0) (fx= (cdr o) 1000))))
+         (progn (print "r92 child ok") 0) 1)))
+    ;; inject=io_uring_enter:error=EIO:when=1 on a fresh directory: the first ring batch fails.
+    ((equal mode "ring")
+     (let* ((rc (r92-make dir 16 20000))
+            (o (r92-open-count dir 16 20000)))
+       (if (r92-chk (cat "child ring: every row survives a failed ring batch " (str rc) " " (str o))
+                    (and (fx= rc 0) (fx= (car o) 0) (fx= (cdr o) 20000)))
+         (progn (print "r92 child ok") 0) 1)))
+    (t 2)))
+
+;; Runs one strace child with injection spec inj in dir; true when it reports success.
+(def- r92-run-child ((self str) (inj str) (mode str) (dir str)) -> bool (!io !exec)
+  (let* ((r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" inj self "--r92-child" mode dir) ""))
+         (out (cat (nth 1 r) (nth 2 r))))
+    (r92-chk (cat "strace " mode " (" inj "): " out) (and (= (car r) 0) (>= (string-find out "r92 child ok" 0) 0)))))
+
+;; Case 4 parent: builds the databases the children open, then reruns this compiled script under strace.
+(def- r92-strace ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((strace "/usr/bin/strace")
+         (self (car (sys-argv)))
+         (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
+                  (car (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" self
+                                       "--r92-probe")
+                                 ""))
+                  1)))
+    (if (not (= probe 0))
+      (progn (print "[SKIP] r92_pager_fault_test case 4: strace not found or cannot trace") t)
+      (let* ((dm (cat root "/cmeta"))
+             (rcm (r92-make dm 64 5000))
+             (dw (cat root "/cwal"))
+             ((w0 !i64-vec) (pg/pager-open dw 64 0))
+             (ew (pg/pager-crash-close (pg/pager-commit (r92-put w0 0 5000)))))
+        (and (r92-chk "strace: setup" (and (fx= rcm 0) (fx= ew 0)))
+             (r92-run-child self "inject=pread64:error=EIO:when=1" "meta" dm)
+             (r92-run-child self "inject=pread64:error=EIO:when=3" "wal" dw)
+             (r92-run-child self "inject=fdatasync:error=EIO:when=1" "format" (cat root "/cfmt"))
+             (r92-run-child self "inject=io_uring_enter:error=EIO:when=1" "ring" (cat root "/cring")))))))
+
+;; Runs every case in a private scratch directory (or a case 4 child) and returns the process exit code.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (not (null args)) (equal (car args) "--r92-probe")) 0)
+      ((and (not (null args)) (equal (car args) "--r92-child") (fx>= (len args) 3))
+       (r92-child (nth 1 args) (nth 2 args)))
+      (t
+       (let ((ok (sh/with-temp-dir "alien_r92_pager"
+                   (lambda ((root str)) -> bool
+                     (let* ((c1 (r92-read-error root))
+                            (c2 (r92-unformatted root))
+                            (c3 (r92-meta-rot root))
+                            (c4 (r92-strace root)))
+                       (and c1 c2 c3 c4))))))
+         (if ok
+           (progn (print "[PASS] r92_pager_fault_test: read errors fence, interrupted format, meta rot, strace faults")
+                  0)
+           (progn (print "[FAIL] r92_pager_fault_test") 1)))))))
