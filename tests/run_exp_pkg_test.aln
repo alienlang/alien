@@ -2103,7 +2103,7 @@
 ;; round-56 and Wave-5B R62 strict pure regressions in every mode, plus the regressions on AArch64 -O2 under qemu-aarch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a-W6A suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W6A TEST SUITE: 19 / 19 PASS"
+    (run-modes repo-dir alien "dw M1a-W6C suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W6C TEST SUITE: 20 / 20 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
