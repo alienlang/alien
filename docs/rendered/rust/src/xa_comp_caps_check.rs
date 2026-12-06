@@ -6,7 +6,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -855,7 +855,8 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         ((argc == 3) && (hn == "f64-beam-sort")) ||
         ((argc == 10) && (hn == "f32-vec-rng-select")) ||
         ((argc == 10) && (hn == "f32-beam-step")) ||
-        ((argc == 10) && (hn == "f32-beam-search"))) {
+        ((argc == 10) && (hn == "f32-beam-search")) ||
+        ((argc == 4) && (hn == "i64-vec-ntt"))) {
         0
     } else {
         -1
@@ -880,10 +881,7 @@ pub fn xa_uq_eval_ro_upd(hn: Val, args: Val, tidx: Val, env: Val, dead: Val, uid
     let targ = nth(tidx, args);
     let bs = xa_uq_collect_ro_borrows(ro, env, None);
     let k3 = (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) });
-    let k2 = cons(
-        vec![sym("ro-upd-done"), env, (if (hn == "f32-vec-rng-select") { "i32-vec" } else { "f64-vec" })],
-        k3
-    );
+    let k2 = cons(vec![sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn)], k3);
     xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons(vec![sym("ro-upd-target"), targ, env], k2), state)
 }
 

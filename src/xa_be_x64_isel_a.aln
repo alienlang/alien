@@ -449,6 +449,18 @@
                         (eq (xa-air-v-op-tag op-b) 'imm-i)
                         (xa-be-x64-i32-fits (xa-air-v-op-arg1 op-b)))))
     (cond
+      ((and (fx= rr-op 26) (xa-be-x64-w64-p dty)
+            (eq (xa-air-v-op-tag op-b) 'imm-i) (equal (xa-air-v-op-arg1 op-b) 4294967295))
+       ;; x & 0xffffffff -> mov r32, r32 (zero-extends low 32 bits to 64 bits in one instruction)
+       (let ((r-d (if (fx>= dg 0) dg 11)))
+         (if (fx>= ag 0)
+           (->> st
+             (xa-be-x64-emit (list 56 r-d ag))
+             (xa-be-x64-store-gpr dst-xloc r-d))
+           (->> st
+             (xa-be-x64-load-op-gpr op-a r-d loc-map vmap fr nil data-map)
+             (xa-be-x64-emit (list 56 r-d r-d))
+             (xa-be-x64-store-gpr dst-xloc r-d)))))
       ((and (fx= rr-op 24) (eq (xa-air-v-op-tag op-a) 'imm-i) (equal (xa-air-v-op-arg1 op-a) 0) b-var-p)
        ;; 0 - x -> neg x
        (let ((r-d (if (fx>= dg 0) dg 11)))

@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 108 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 113 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -74,6 +74,55 @@ pub fn xcb_set_flags(st: Val, s: Val, src: Val) -> Val {
 /// Replace the flags, recording compare operand facts x.
 pub fn xcb_set_flags_x(st: Val, s: Val, src: Val, x: Val) -> Val {
     vec![al_at(st, 0), vec![s, src, x], al_at(st, 2), al_at(st, 3)]
+}
+
+/// Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
+pub fn xcb_set_flags_xk(st: Val, s: Val, src: Val, x: Val, k: Val) -> Val {
+    vec![al_at(st, 0), vec![s, src, x, k], al_at(st, 2), al_at(st, 3)]
+}
+
+/// Known right operand value recorded by the last compare, or nil.
+pub fn xcb_flags_k(fl: Val) -> Val {
+    if (fl.len() > 3) {
+        al_at(fl, 3)
+    } else {
+        None
+    }
+}
+
+/// Value of b when it is a known public scalar constant below 2^16, else nil.
+pub fn xcb_small_k(b: Val) -> Val {
+    if (al_truthy(&(xct_known_p(b))) && (!al_truthy(&(xct_s(b)))) && xct_rs(b).is_none()) {
+        xct_ko(b)
+    } else {
+        None
+    }
+}
+
+/// Signed upper-bound refinement for an edge on which the last compare x < K or x <= K holds (K below 2^16): every
+/// register holding x's value number with a non-negative scalar value lies in [0, 2^16), so bits 16..63 are zero.
+pub fn xcb_ub_refine(st: Val, fl: Val, holds: bool) -> Val {
+    let x = al_at(fl, 2);
+    if ((!al_truthy(&(holds))) || (!pairp(x)) || xcb_flags_k(fl).is_none()) {
+        st
+    } else {
+        xav_list_fold(
+            (|acc, r| -> Val {
+                if (numberp(r) && ((al_at(acc, 3)).get(r) == head(x))) {
+                    let v = xcb_reg(acc, r);
+                    if (al_truthy(&(xct_nn(v))) && xct_rs(v).is_none() && xct_so(v).is_none()) {
+                        xcb_set_vn(acc, r, xct_with_nn(xct_mk(xct_s(v), xct_kz(v), xct_ko(v), true, true, None, None)), head(x))
+                    } else {
+                        acc
+                    }
+                } else {
+                    acc
+                }
+            }),
+            st,
+            map_keys(al_at(st, 3))
+        )
+    }
 }
 
 /// Current rsp offset relative to the entry rsp, or nil when untracked.
@@ -622,7 +671,7 @@ pub fn xcb_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let same = (((!al_truthy(&(ri))) && (nth(1, ins) == nth(2, ins))) || ((!va.is_none()) && (va == vb)));
     let s = al_or(xct_s(a), || xct_s(b));
     if ((op == 10) || (op == 22)) {
-        (c, xcb_set_flags_x(st, s, xcb_cmp_src(a, b, same), (if va.is_none() { None } else { cons(va, xct_nn(b)) })), 0, None)
+        (c, xcb_set_flags_xk(st, s, xcb_cmp_src(a, b, same), (if va.is_none() { None } else { cons(va, xct_nn(b)) }), xcb_small_k(b)), 0, None)
     } else {
         (c, xcb_set_flags(st, s, xcb_logic_src((if al_truthy(&(same)) { a } else { xct_and(a, b) }))), 0, None)
     }
@@ -1310,7 +1359,16 @@ pub fn xcb_step_jcc(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         c
     };
-    xcb_jcc_out(c, c1, xcb_fall_facts(st, xcb_cc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+    xcb_jcc_out(c, c1, xcb_edge_states(st, xcb_cc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+}
+
+/// (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
+/// fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+pub fn xcb_edge_states(st: Val, cc: String, fl: Val) -> Val {
+    cons(
+        xcb_ub_refine(xcb_fall_facts(st, cc, fl), fl, ((cc == "ge") || (cc == "g"))),
+        xcb_ub_refine(st, fl, ((cc == "l") || (cc == "le")))
+    )
 }
 
 /// Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
@@ -1323,13 +1381,16 @@ pub fn xcb_fall_facts(st: Val, cc: String, fl: Val) -> Val {
     }
 }
 
-/// Control result of a conditional jump given its decision.
-pub fn xcb_jcc_out(c0: XaiCfgMap, c1: XaiCfgMap, st: Val, ins: Val, idx: i64, dec: i64, tgt: Val, local: Val) -> Val {
+/// Control result of a conditional jump given its decision and its (fallthrough . taken) edge states.
+pub fn xcb_jcc_out(c0: XaiCfgMap, c1: XaiCfgMap, sts: Val, ins: Val, idx: i64, dec: i64, tgt: Val, local: Val) -> Val {
     let c = c0;
+    let st = head(sts);
     if (dec == 0) {
         (c1, st, 0, None)
+    } else if (al_truthy(&(local)) && (dec == 1)) {
+        (c1, tail(sts), 2, c.get("lmap").get(tgt))
     } else if al_truthy(&(local)) {
-        (c1, st, (if (dec == 1) { 2 } else { 1 }), c.get("lmap").get(tgt))
+        (xcb_propagate(c1, c.get("lmap").get(tgt), tail(sts)), st, 0, None)
     } else if (stringp(tgt) && (xct_rt_kind(tgt) == "abort")) {
         (c1, st, (if (dec == 1) { 3 } else { 0 }), None)
     } else if stringp(tgt) {

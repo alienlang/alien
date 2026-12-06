@@ -3560,18 +3560,43 @@ function xaBeA64LowerInstOpG6(st: unknown, opstr: unknown, args: unknown, dsts: 
       } else if (al_equal(opstr, "l.cvt.f64.f32")) {
         return xaBeA64EmitFcvt(sym("fcvt-ds"), "f32", d0Xloc, head(args), locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.ctz")) {
+        const a0 = head(args);
         const rD = ((xaBeA64OpGprId(d0Xloc) >= 0n) ? xaBeA64OpGprId(d0Xloc) : 16n);
-        const __th_1 = st;
-        const __th_2 = xaBeA64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_1);
-        const __th_3 = xaBeA64Emit([sym("rbit"), rD, rD], __th_2);
-        const __th_4 = xaBeA64Emit([sym("clz"), rD, rD], __th_3);
-        return xaBeA64StoreGpr(d0Xloc, rD, __th_4);
+        const ag = (
+          al_eq(xaAirVOpTag(a0), sym("var"))
+            ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(a0), locMap, vmap, fr))
+            : -1n
+        );
+        if ((ag >= 0n)) {
+          const __th_1 = st;
+          const __th_2 = xaBeA64Emit([sym("rbit"), rD, ag], __th_1);
+          const __th_3 = xaBeA64Emit([sym("clz"), rD, rD], __th_2);
+          return xaBeA64StoreGpr(d0Xloc, rD, __th_3);
+        } else {
+          const __th_1 = st;
+          const __th_2 = xaBeA64LoadOpGpr(a0, rD, locMap, vmap, fr, null, dataMap, __th_1);
+          const __th_3 = xaBeA64Emit([sym("rbit"), rD, rD], __th_2);
+          const __th_4 = xaBeA64Emit([sym("clz"), rD, rD], __th_3);
+          return xaBeA64StoreGpr(d0Xloc, rD, __th_4);
+        }
       } else if (al_equal(opstr, "l.clz")) {
+        const a0 = head(args);
         const rD = ((xaBeA64OpGprId(d0Xloc) >= 0n) ? xaBeA64OpGprId(d0Xloc) : 16n);
-        const __th_1 = st;
-        const __th_2 = xaBeA64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_1);
-        const __th_3 = xaBeA64Emit([sym("clz"), rD, rD], __th_2);
-        return xaBeA64StoreGpr(d0Xloc, rD, __th_3);
+        const ag = (
+          al_eq(xaAirVOpTag(a0), sym("var"))
+            ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(a0), locMap, vmap, fr))
+            : -1n
+        );
+        if ((ag >= 0n)) {
+          const __th_1 = st;
+          const __th_2 = xaBeA64Emit([sym("clz"), rD, ag], __th_1);
+          return xaBeA64StoreGpr(d0Xloc, rD, __th_2);
+        } else {
+          const __th_1 = st;
+          const __th_2 = xaBeA64LoadOpGpr(a0, rD, locMap, vmap, fr, null, dataMap, __th_1);
+          const __th_3 = xaBeA64Emit([sym("clz"), rD, rD], __th_2);
+          return xaBeA64StoreGpr(d0Xloc, rD, __th_3);
+        }
       } else if (al_equal(opstr, "l.cycles")) {
         const rD = ((xaBeA64OpGprId(d0Xloc) >= 0n) ? xaBeA64OpGprId(d0Xloc) : 16n);
         const __th_1 = st;

@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -3881,10 +3881,19 @@ pub fn xa_be_x64_lower_inst_op_lt(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
         let src_op = (if al_truthy(&(has_ty)) { nth(1, args) } else { head(args) });
         let r_d = (if (xa_be_x64_op_gpr_id(d0_xloc) >= 0) { xa_be_x64_op_gpr_id(d0_xloc) } else { 11 });
-        let __th_1 = st;
-        let __th_2 = xa_be_x64_load_op_gpr(src_op, r_d, loc_map, vmap, fr, None, data_map, __th_1);
-        let __th_3 = xa_be_x64_wrap_reg_width(r_d, d0_ty.to_string(), true, __th_2);
-        xa_be_x64_store_gpr(d0_xloc, r_d, __th_3)
+        if al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(
+                vec![4, r_d, xa_be_x64_fold_trunc_imm(xa_air_v_op_arg1(src_op), d0_ty.to_string())],
+                __th_1
+            );
+            xa_be_x64_store_gpr(d0_xloc, r_d, __th_2)
+        } else {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(src_op, r_d, loc_map, vmap, fr, None, data_map, __th_1);
+            let __th_3 = xa_be_x64_wrap_reg_width(r_d, d0_ty.to_string(), true, __th_2);
+            xa_be_x64_store_gpr(d0_xloc, r_d, __th_3)
+        }
     } else {
         panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));
     }

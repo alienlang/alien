@@ -2547,11 +2547,8 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	)
 	swRes := xaBeX64ShrinkWrapEx(alHead(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, alTail(ccwRes))
 	fxRes := xaBeX64FixExtJcc(alHead(swRes), fr, alTail(swRes), (!(alEq(irRcs, irPeep))))
-	return alCons(xaDwsX64Label(
-		xaBeX64GuardSink(xaBeX64DropDeadBlks(alHead(fxRes), nil), alTail(fxRes)),
-		dbgM,
-		fnLbl,
-	), xaDwsX64Reset(alTail(fxRes)))
+	irClean := xaBeX64CompactRawFrame(xaBeX64DropDeadBlks(alHead(fxRes), nil), airLFn, fr, noguardP, hasFpGet)
+	return alCons(xaDwsX64Label(xaBeX64GuardSink(irClean, alTail(fxRes)), dbgM, fnLbl), xaDwsX64Reset(alTail(fxRes)))
 }
 
 // Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

@@ -1924,8 +1924,9 @@
 ;; Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 (def xa-check-enc-sizes (codeinsts)
   (let* ((ninsts (xa-norm-insts codeinsts))
-         (rel (xa-relax-code-chunk ninsts 176 4194304 nil))
+         (codeoff (xa-elf-code-off))
+         (rel (xa-relax-code-chunk ninsts codeoff 4194304 nil))
          (codeend (car rel))
          (tbl1 (nth 1 rel))
          (rcode (nth 2 rel)))
-    (xa-check-enc-sizes-loop rcode 176 codeend tbl1 0)))
+    (xa-check-enc-sizes-loop rcode codeoff codeend tbl1 0)))

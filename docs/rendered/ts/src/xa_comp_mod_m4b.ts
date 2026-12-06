@@ -2435,7 +2435,7 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
       : xaStreamAddIr(
         xaAirM4bTrampolineIrOpts(cliMainP),
         4194304n,
-        xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null)
+        xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : xaElfCodeOff()), null)
       )
   );
   const sst1 = (
@@ -3201,7 +3201,7 @@ export function xaAirM4bRtPrepIndex(task: unknown, index: unknown): unknown {
   const compactP = al_bool((!(al_truthy(nth(3n, task)))));
   const li = xaAirM4bTmplStandaloneLinkInfo(index, compactP);
   return [
-    xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304n, xaStreamNew(176n, null)),
+    xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304n, xaStreamNew(xaElfCodeOff(), null)),
     xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, null),
     ((cmodp === null) ? null : xaAirRtCollectBcloRefs(null, cmodp)),
     ((md === null) ? null : reverse(tail(xaAirRtScanSexpBclos(md, bcloTbl, new Map(), null)))),
@@ -3289,7 +3289,7 @@ export function xaAirM4bFinishUnifiedJit(cmodp: unknown, topFn: unknown, userTas
       })()
   );
   const jitNoteP = xaAirM4bJitNoteP(true, cmodp);
-  const sst0 = xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null);
+  const sst0 = xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : xaElfCodeOff()), null);
   const sst1a = xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304n, sst0);
   const sst1 = xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304n, sst1a);
   const rpos0 = head(sst1);

@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -699,7 +699,7 @@ fn xa_acr_c_stage2_rt(u_refs: Val, cmod0b: Val, bclo_refs0: Val) -> Val {
     let rt_fn_lbl_map = nth(3, raw);
     let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
     let tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), None, None);
-    let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(176, None));
+    let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(xa_elf_code_off(), None));
     let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
     let sst1 = (if stubs.is_none() { sst1a } else { xa_stream_add_ir(stubs, 4194304, sst1a) });
     let rpr = xa_air_par_lower_compile_rt(

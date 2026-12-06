@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1644,7 +1644,7 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
         } else if (al_eq(op, sym("let*")) && (n >= 3) && al_truthy(&(xa_air_proper_list_p(nth(1, x))))) {
             xa_air_rt_s_scope(sym("let*"), xa_air_rt_s_bindings(nth(1, x), env, fs, None, None), tail(tail(x)), brk)
         } else if (al_eq(op, sym("if")) && ((n == 3) || (n == 4))) {
-            let c = xa_air_rt_s_expr(xa_air_rt_s_fold_and(nth(1, x), env, fs), sym("bool"), env, fs);
+            let c = xa_air_rt_s_expr(xa_air_rt_s_fold_cond(nth(1, x), env, fs), sym("bool"), env, fs);
             let rt = xa_air_rt_s_arm(nth(2, x), env, xa_air_rt_s_cond_facts(nth(1, x), true, env, fs), brk);
             let fe = xa_air_rt_s_cond_facts(nth(1, x), None, env, fs);
             let re = if (n == 4) {
@@ -1655,11 +1655,7 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             let ext = nth(2, rt);
             let exe = nth(2, re);
             vec![
-                if (n == 4) {
-                    vec![sym("if"), c, nth(0, rt), nth(0, re)]
-                } else {
-                    vec![sym("if"), c, nth(0, rt)]
-                },
+                xa_air_rt_s_emit_if_fused(c, nth(0, rt), nth(0, re), (n == 4)),
                 (if (al_truthy(&(ext)) && al_truthy(&(exe))) { fs } else { (if al_truthy(&(ext)) { nth(1, re) } else { (if al_truthy(&(exe)) { nth(1, rt) } else { xa_air_rt_s_join(nth(1, rt), nth(1, re)) }) }) }),
                 (if al_truthy(&(ext)) { exe } else { None }),
                 nth(3, re)
@@ -2066,12 +2062,7 @@ pub fn xa_air_rt_s_while(x: Val, env: Val, fs: Val, brk: Val) -> Val {
         let r2 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs2, assigned), xa_air_rt_s_loop_cands(assigned, fs2, assigned, None), brk);
         if (xa_air_rt_s_guard_count(vec![head(r2)], 0) < g1) {
             vec![
-                vec![
-                    sym("if"),
-                    xa_air_rt_s_lens_test(lens),
-                    xa_air_rt_s_hoist_while(head(r1), assigned, depth),
-                    xa_air_rt_s_hoist_while(head(r2), assigned, depth)
-                ],
+                xa_air_rt_s_emit_versioned(lens, head(r1), head(r2), fs, depth, assigned),
                 xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
                 None,
                 brk
@@ -2512,5 +2503,216 @@ pub fn xa_air_rt_s_expand_mod(forms: Val) -> Val {
     let names = nth(4, sc);
     let syncs = xa_air_rt_s_check_dag(names, edges, HashMap::new());
     xa_air_rt_s_expand_defs(defs, stbl, ftbl, syncs, None)
+}
+
+/// Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
+/// to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
+pub fn xa_air_rt_s_fold_cond(c: Val, env: Val, fs: Val) -> Val {
+    if (pairp(c) && al_eq(head(c), sym("and")) && pairp(tail(c))) {
+        xa_air_rt_s_fold_and(c, env, fs)
+    } else if (pairp(c) && al_eq(head(c), sym("or")) && pairp(tail(c))) {
+        xa_air_rt_s_fold_or_loop(tail(c), env, fs, None)
+    } else if (al_truthy(&(xa_air_rt_s_form_p(c, 3))) &&
+        (al_eq(head(c), sym(">=")) || al_eq(head(c), sym("<"))) &&
+        al_truthy(&(xa_air_rt_s_form_p(nth(2, c), 3))) &&
+        al_eq(head(nth(2, c)), sym("+")) &&
+        symbolp(nth(1, nth(2, c))) &&
+        (nth(2, nth(2, c)) == 1) &&
+        al_truthy(&(xa_air_rt_s_prove(fs, symbol_to_string(nth(1, nth(2, c))), xa_air_rt_s_zero(), 4294967295)))) {
+        vec![(if al_eq(head(c), sym(">=")) { sym(">") } else { sym("<=") }), nth(1, c), nth(1, nth(2, c))]
+    } else {
+        c
+    }
+}
+
+/// Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
+pub fn xa_air_rt_s_fold_or_loop(cs: Val, env: Val, fs: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        if tail(acc).is_none() {
+            head(acc)
+        } else {
+            cons(sym("or"), reverse(acc))
+        }
+    } else if (tail(cs).is_none() && acc.is_none()) {
+        head(cs)
+    } else if al_truthy(&(xa_air_rt_s_proven_p(vec![sym("not"), head(cs)], env, fs))) {
+        xa_air_rt_s_fold_or_loop(tail(cs), env, fs, acc)
+    } else {
+        xa_air_rt_s_fold_or_loop(tail(cs), env, xa_air_rt_s_cond_facts(head(cs), None, env, fs), cons(head(cs), acc))
+    }
+}
+
+/// Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
+/// `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
+/// Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
+pub fn xa_air_rt_s_emit_if_fused(c: Val, then_s: Val, else_s: Val, has_else: Val) -> Val {
+    if (pairp(c) && al_eq(head(c), sym("or")) && pairp(tail(c)) && pairp(tail(tail(c)))) {
+        let c1 = nth(1, c);
+        let c2 = nth(2, c);
+        let rest = tail(tail(tail(c)));
+        if (al_truthy(&(xa_air_rt_s_form_p(c1, 3))) &&
+            al_eq(head(c1), sym("<")) &&
+            symbolp(nth(1, c1)) &&
+            (nth(2, c1) == 0) &&
+            al_truthy(&(xa_air_rt_s_form_p(c2, 3))) &&
+            al_eq(head(c2), sym("<")) &&
+            symbolp(nth(1, c2)) &&
+            al_truthy(&({
+                let k = nth(2, c2);
+                (numberp(k) && ((!f64p(k)) && ((k >= 1) && (k <= 4096))))
+            }))) {
+            let a = nth(1, c1);
+            let b = nth(1, c2);
+            let k = nth(2, c2);
+            if (pairp(rest) &&
+                tail(rest).is_none() &&
+                al_truthy(&(xa_air_rt_s_form_p(head(rest), 3))) &&
+                al_eq(head(head(rest)), sym(">")) &&
+                (nth(2, head(rest)) == vec![sym("-"), b, k])) {
+                let lim = sym("xa-s-lim-0");
+                let nc = vec![
+                    sym("or"),
+                    vec![sym("<"), vec![sym("or"), vec![sym("or"), a, b], lim], 0],
+                    vec![sym(">"), nth(1, head(rest)), lim]
+                ];
+                vec![
+                    sym("let"),
+                    vec![vec![lim, sym("i64"), vec![sym("-"), b, k]]],
+                    if al_truthy(&(has_else)) {
+                        vec![sym("if"), nc, then_s, else_s]
+                    } else {
+                        vec![sym("if"), nc, then_s]
+                    }
+                ]
+            } else {
+                let s_test = vec![sym("<"), vec![sym("or"), vec![sym("or"), a, b], vec![sym("-"), b, k]], 0];
+                let nc = (if rest.is_none() { s_test } else { cons(sym("or"), cons(s_test, rest)) });
+                if al_truthy(&(has_else)) {
+                    vec![sym("if"), nc, then_s, else_s]
+                } else {
+                    vec![sym("if"), nc, then_s]
+                }
+            }
+        } else if al_truthy(&(has_else)) {
+            vec![sym("if"), c, then_s, else_s]
+        } else {
+            vec![sym("if"), c, then_s]
+        }
+    } else if al_truthy(&(has_else)) {
+        vec![sym("if"), c, then_s, else_s]
+    } else {
+        vec![sym("if"), c, then_s]
+    }
+}
+
+/// True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
+pub fn xa_air_rt_s_has_continue_p(wl: Val) -> Val {
+    if (!pairp(wl)) {
+        None
+    } else {
+        let f = head(wl);
+        if (pairp(f) && al_eq(head(f), sym("continue"))) {
+            true
+        } else if (pairp(f) && al_eq(head(f), sym("while"))) {
+            xa_air_rt_s_has_continue_p(tail(wl))
+        } else if pairp(f) {
+            xa_air_rt_s_has_continue_p(cons(head(f), cons(tail(f), tail(wl))))
+        } else {
+            xa_air_rt_s_has_continue_p(tail(wl))
+        }
+    }
+}
+
+/// True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
+pub fn xa_air_rt_s_sym_eq_p(a: Val, b: Val, fs: Val) -> Val {
+    if al_eq(a, b) {
+        true
+    } else {
+        if symbolp(a) {
+            if symbolp(b) {
+                {
+                    let an = symbol_to_string(a);
+                    let bn = symbol_to_string(b);
+                    if al_truthy(&(xa_air_rt_s_prove(fs, an, bn, 0))) {
+                        xa_air_rt_s_prove(fs, bn, an, 0)
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
+/// `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
+/// whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
+pub fn xa_air_rt_s_try_invert_versioned(lens: Val, slow_hoisted: Val, fast_stmt: Val, fs: Val, depth: Val, assigned: Val) -> Val {
+    if (lens.is_none() ||
+        (!tail(lens).is_none()) ||
+        (!pairp(fast_stmt)) ||
+        (!(al_eq(head(fast_stmt), sym("while"))))) {
+        None
+    } else {
+        let len_sym = head(lens);
+        let cond_e = nth(1, fast_stmt);
+        let body = tail(tail(fast_stmt));
+        if (al_truthy(&(xa_air_rt_s_form_p(cond_e, 3))) &&
+            al_eq(head(cond_e), sym("<=")) &&
+            symbolp(nth(1, cond_e)) &&
+            al_truthy(&(xa_air_rt_s_form_p(nth(2, cond_e), 3))) &&
+            al_eq(head(nth(2, cond_e)), sym("-")) &&
+            symbolp(nth(1, nth(2, cond_e))) &&
+            al_truthy(&(xa_air_rt_s_sym_eq_p(nth(1, nth(2, cond_e)), len_sym, fs))) &&
+            (!(al_truthy(&(xa_air_rt_in_list_p(symbol_to_string(nth(1, nth(2, cond_e))), assigned))))) &&
+            (!(al_truthy(&(xa_air_rt_in_list_p(symbol_to_string(len_sym), assigned))))) &&
+            al_truthy(&({
+                let k = nth(2, nth(2, cond_e));
+                (numberp(k) && ((!f64p(k)) && ((k >= 1) && (k <= 4096))))
+            })) &&
+            al_truthy(&({
+                let vn = symbol_to_string(nth(1, cond_e));
+                if al_truthy(&(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), vn, 0))) {
+                    xa_air_rt_s_prove(fs, vn, xa_air_rt_s_zero(), 0)
+                } else {
+                    None
+                }
+            })) &&
+            (!al_truthy(&(xa_air_rt_s_has_continue_p(body))))) {
+            let v_sym = nth(1, cond_e);
+            let k = nth(2, nth(2, cond_e));
+            let inv_sym = string_to_symbol(concat("xa-s-inv-", depth.to_string(), "-0"));
+            let bot_loop = cons(
+                sym("while"),
+                cons(
+                    vec![sym("=="), 1, 1],
+                    append(body, vec![vec![sym("if"), vec![sym(">"), v_sym, inv_sym], vec![sym("break")]]])
+                )
+            );
+            vec![
+                sym("if"),
+                vec![sym("<"), len_sym, k],
+                vec![sym("if"), xa_air_rt_s_lens_test(lens), slow_hoisted],
+                vec![sym("let"), vec![vec![inv_sym, sym("i64"), vec![sym("-"), len_sym, k]]], bot_loop]
+            ]
+        } else {
+            None
+        }
+    }
+}
+
+/// Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
+pub fn xa_air_rt_s_emit_versioned(lens: Val, slow: Val, fast: Val, fs: Val, depth: Val, assigned: Val) -> Val {
+    let slow_h = xa_air_rt_s_hoist_while(slow, assigned, depth);
+    let inv = xa_air_rt_s_try_invert_versioned(lens, slow_h, fast, fs, depth, assigned);
+    if (!inv.is_none()) {
+        inv
+    } else {
+        vec![sym("if"), xa_air_rt_s_lens_test(lens), slow_h, xa_air_rt_s_hoist_while(fast, assigned, depth)]
+    }
 }
 

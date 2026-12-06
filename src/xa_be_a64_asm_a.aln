@@ -1438,7 +1438,7 @@
         cnt-8b addv-8b v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-mov v-fcvtl v-fcvtl2 v-sxtl
         v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
-        align8 align16 zeros bytes u64 u64-lbl addr)
+        align8 align16 align32 zeros bytes u64 u64-lbl addr)
        fpd)
       (else 536870911))))
 
@@ -1559,7 +1559,7 @@
           cnt-8b addv-8b v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-mov v-fcvtl v-fcvtl2 v-sxtl
           v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
           v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
-          align8 align16 zeros bytes u64 u64-lbl addr)
+          align8 align16 align32 zeros bytes u64 u64-lbl addr)
          (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm))
         ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
           add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 218 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 package alien
 
@@ -3308,6 +3308,53 @@ func xaeBMapMerge(args any, genv any) any {
 		return xaeMapMergeEntries(xaeNanMapEntries(b), acc1, plain)
 	} else {
 		return acc1
+	}
+}
+
+// Folds host-map entries `(fn acc k v)` over keys ks, threading updated global env.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeMapFoldKeys(fn any, m any, ks any, acc any, genv any) (any, any) {
+	if (ks == nil) {
+		return acc, genv
+	} else {
+		k := alHead(ks)
+		nacc, ng := xaeApplyNt(fn, []any{acc, k, alGet(m, k)}, genv)
+		return xaeMapFoldKeys(fn, m, alTail(ks), xaeSingle(nacc), ng)
+	}
+}
+
+// Folds a list of NaN-key `(k . v)` entries `(fn acc k v)`, threading updated global env.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeMapFoldEntries(fn any, entries any, acc any, genv any) (any, any) {
+	if (entries == nil) {
+		return acc, genv
+	} else {
+		e := alHead(entries)
+		nacc, ng := xaeApplyNt(fn, []any{acc, alHead(e), alTail(e)}, genv)
+		return xaeMapFoldEntries(fn, alTail(entries), xaeSingle(nacc), ng)
+	}
+}
+
+// Builtin handler for unordered `(map-fold fn init m)` validating callable fn and map m, including NaN-key entries.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeBMapFold(args any, genv any) (any, any) {
+	xaeArity3(args, "map-fold")
+	fn := alHead(args)
+	init := alHead(alTail(args))
+	m := nth(2, args)
+	if ((!alTruthy(functionp(fn))) || alTruthy(xaeFuturep(fn))) {
+		return xaeRaise("Not callable")
+	} else {
+		mv := xaeExpectMap(m, "map-fold")
+		mbase := func() any { if alTruthy(xaeNanMapP(mv)) { return xaeNanMapBase(mv) }; return mv }()
+		acc1, g1 := xaeMapFoldKeys(fn, mbase, mapKeys(mbase), init, genv)
+		if alTruthy(xaeNanMapP(mv)) {
+			return xaeMapFoldEntries(fn, xaeNanMapEntries(mv), acc1, g1)
+		} else {
+			return acc1, g1
+		}
 	}
 }
 

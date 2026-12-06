@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 237 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2659,9 +2659,27 @@ export function xaPushElfEhdrRaw(entry: unknown, acc: unknown): unknown {
   return xaPushElfEhdrPhnumRaw(entry, 2n, acc);
 }
 
-/** First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note. */
+/** First code byte offset of a standard 2-PHDR ELF64 image: 64B header + 2x56B PHDRs (176B) padded to 32B (192B = 0xc0). */
+export function xaElfCodeOff(): unknown {
+  return 192n;
+}
+
+/**
+ * First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + 40-byte JIT note (272B)
+ * padded to a 32-byte boundary (288B = 0x120).
+ */
 export function xaElfAirJitCodeOff(): unknown {
-  return 272n;
+  return 288n;
+}
+
+/** Validate that `code-off` is 32-byte aligned and >= `hdr-bytes`, returning the zero-pad byte count. */
+export function xaElfHdrPad(codeOff: unknown, hdrBytes: unknown): unknown {
+  const pad = (codeOff - hdrBytes);
+  if (((!((codeOff & 31n) === 0n)) || (pad < 0n))) {
+    throw new Error(("ELF code-off not 32-byte aligned or < headers: " + al_str(codeOff)));
+  } else {
+    return pad;
+  }
 }
 
 /**
@@ -2868,7 +2886,7 @@ export function xaRelaxCodeChunk(insts: unknown, startpos: unknown, vbase: unkno
 /** Assemble code/data/bss into a 2-segment (RX text + RW data/bss) static ELF64 image at vbase 0x400000. */
 export function xaEmitElfCore(codeinsts: unknown, datainsts: unknown, bsssize: unknown): unknown {
   const vbase = 4194304n;
-  const codeoff = 176n;
+  const codeoff = xaElfCodeOff();
   const rel = xaRelaxCodeChunk(codeinsts, codeoff, vbase, null);
   const codeend = head(rel);
   const tbl1 = nth(1n, rel);
@@ -2887,7 +2905,8 @@ export function xaEmitElfCore(codeinsts: unknown, datainsts: unknown, bsssize: u
   const r0 = xaPushElfEhdrRaw(entry, null);
   const r1 = xaPushElfPhdrRaw(5n, 0n, vbase, codeend, codeend, r0);
   const r2 = xaPushElfPhdrRaw(6n, dataoff, datavaddr, datasz, dmemsz, r1);
-  const r3 = xaPass2RawLoop(rcode, codeoff, vbase, tbl3, r2);
+  const r2p = xaPushZerosRaw(xaElfHdrPad(codeoff, 176n), r2);
+  const r3 = xaPass2RawLoop(rcode, codeoff, vbase, tbl3, r2p);
   const padlen = (dataoff - codeend);
   const r4 = xaPushZerosRaw(padlen, r3);
   const r5 = xaPass2RawLoop(dnorm, 0n, datavaddr, tbl3, r4);
@@ -4031,7 +4050,7 @@ export function xaStreamFinishElfParts(sst: unknown, rtdata: unknown, udata: unk
   const h0 = xaPushElfEhdrPhnumRaw(entry, (al_truthy(noteP) ? 3n : 2n), null);
   const h1 = xaPushElfPhdrRaw(5n, 0n, vbase, codeend, codeend, h0);
   const h2 = xaPushElfPhdrRaw(6n, dataoff, datavaddr, datasz, dmemsz, h1);
-  const h3 = (al_truthy(noteP) ? xaPushAirJitNoteRaw(vbase, noteDesc, h2) : h2);
+  const h3 = xaPushZerosRaw(xaElfHdrPad((al_truthy(noteP) ? xaElfAirJitCodeOff() : xaElfCodeOff()), (al_truthy(noteP) ? 272n : 176n)), (al_truthy(noteP) ? xaPushAirJitNoteRaw(vbase, noteDesc, h2) : h2));
   const chunks = xaRevPrepend(h3, bodychunks);
   const totbytes = (dataoff + datasz);
   return [cons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, noteP];

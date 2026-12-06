@@ -748,7 +748,7 @@ function xaAcrCStage2Rt(uRefs, cmod0b, bcloRefs0) {
   const rtFnLblMap = nth(3n, raw);
   const cliMainP = xaAirM4bMainExportP(cmod0b);
   const tramp = xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), null, null);
-  const sst1a = xaStreamAddIr(tramp, 4194304n, xaStreamNew(176n, null));
+  const sst1a = xaStreamAddIr(tramp, 4194304n, xaStreamNew(xaElfCodeOff(), null));
   const stubs = xaAirM4bNonjitStubsIr(nth(4n, raw));
   const sst1 = ((stubs === null) ? sst1a : xaStreamAddIr(stubs, 4194304n, sst1a));
   const rpr = xaAirParLowerCompileRt(

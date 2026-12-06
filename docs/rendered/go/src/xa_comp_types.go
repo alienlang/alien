@@ -2008,7 +2008,8 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 						(alEqual(idx, 0) && alTruthy(xaStrIn(hn, "map-get", "get", "map-has", "map-del", "del"))))) ||
 				(alEqual(argc, 3) &&
 					alEqual(idx, 0) &&
-					alTruthy(xaStrIn(hn, "map-put", "map-get-or", "get-or")))) {
+					alTruthy(xaStrIn(hn, "map-put", "map-get-or", "get-or"))) ||
+				(alEqual(argc, 3) && alEqual(idx, 2) && alEqual(hn, "map-fold"))) {
 				return "map"
 			} else {
 				return 0
