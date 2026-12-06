@@ -2591,10 +2591,11 @@
       st
       (xa-air-h2l-st-set-vs st (xa-air-h2l-vs-with vs 3 (xa-sb-put b (vec-ref vs 2) (vec-ref vs 3)))))))
 
-;; Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
-;; elision, lower all blocks, and rebuild indices.
-(def xa-air-h2l-fn-with-data (fn data-map)
-  (let* ((fparams (xa-air-fn-params fn))
+;; Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
+;; (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+(def xa-air-h2l-fn-with-data (fn0 data-map)
+  (let* ((fn (xa-air-sbf-fn fn0))
+         (fparams (xa-air-fn-params fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
          (valtbl (xa-air-fn-valtbl fn))

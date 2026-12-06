@@ -265,7 +265,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
 |---|---|---|---|
 | [`#(...)`](../src/xa_air_lower_expr.aln#L42) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
 | [`vec`](../src/xa_air_rt_core_str.aln#L937) | `(vec x ...)` | `pure` | Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place. |
-| [`vec-make`](../src/xa_air_rt_w1_data_str.aln#L1276) | `(vec-make n init)` | `pure` | `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle. |
+| [`vec-make`](../src/xa_air_rt_w1_data_str.aln#L1277) | `(vec-make n init)` | `pure` | `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle. |
 | [`vecp`](../src/xa_air_rt_core.aln#L1009) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
 | [`vec-len`](../src/xa_air_rt_core_str.aln#L978) | `(vec-len v)` | `pure` | Number of elements in flat vector or tuple `v`. |
 | [`vec-ref`](../src/xa_air_rt_core_str.aln#L1011) | `(vec-ref v i)` | `pure` | Indexed read on flat vector or tuple `v` (accepts negative indices; infers exact slot type `Tk` and checks bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`). |
@@ -322,20 +322,20 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`slice`](../src/xa_air_rt_w1_data_str.aln#L57) | `(slice s start end)` | `pure` | Zero-copy byte view `[start, end)` into string `s`. |
-| [`slicep`](../src/xa_air_rt_w1_data_str.aln#L94) | `(slicep x)` | `pure` | `t` iff `x` is a slice. |
-| [`slice-len`](../src/xa_air_rt_w1_data_str.aln#L101) | `(slice-len sl)` | `pure` | Byte length of slice `sl`. |
-| [`slice-ref`](../src/xa_air_rt_w1_data_str.aln#L110) | `(slice-ref sl i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` in `sl`. |
-| [`slice-to-string`](../src/xa_air_rt_w1_data_str.aln#L202) | `(slice-to-string sl)` | `pure` | Materialize slice `sl` into a new string. |
-| [`slice-to-symbol`](../src/xa_air_rt_w1_data_str.aln#L229) | `(slice-to-symbol sl)` | `pure` | Intern slice `sl` directly as a symbol without intermediate string allocation. |
-| [`slice-eq`](../src/xa_air_rt_w1_data_str.aln#L138) | `(slice-eq a b)` | `pure` | Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments). |
+| [`slice`](../src/xa_air_rt_w1_data_str.aln#L58) | `(slice s start end)` | `pure` | Zero-copy byte view `[start, end)` into string `s`. |
+| [`slicep`](../src/xa_air_rt_w1_data_str.aln#L95) | `(slicep x)` | `pure` | `t` iff `x` is a slice. |
+| [`slice-len`](../src/xa_air_rt_w1_data_str.aln#L102) | `(slice-len sl)` | `pure` | Byte length of slice `sl`. |
+| [`slice-ref`](../src/xa_air_rt_w1_data_str.aln#L111) | `(slice-ref sl i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` in `sl`. |
+| [`slice-to-string`](../src/xa_air_rt_w1_data_str.aln#L203) | `(slice-to-string sl)` | `pure` | Materialize slice `sl` into a new string. |
+| [`slice-to-symbol`](../src/xa_air_rt_w1_data_str.aln#L230) | `(slice-to-symbol sl)` | `pure` | Intern slice `sl` directly as a symbol without intermediate string allocation. |
+| [`slice-eq`](../src/xa_air_rt_w1_data_str.aln#L139) | `(slice-eq a b)` | `pure` | Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments). |
 
 ### Zero-Allocation String Helpers
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`string-eq-at`](../src/xa_air_rt_w1_data_str.aln#L384) | `(string-eq-at s offset lit)` | `pure` | `t` iff string `s` matches `lit` starting at byte `offset`; negative or out-of-range offsets (including BigInts) return `nil`. |
-| [`string-find`](../src/xa_air_rt_w1_data_str.aln#L785) | `(string-find s needle start)` | `pure` | Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found. |
+| [`string-eq-at`](../src/xa_air_rt_w1_data_str.aln#L385) | `(string-eq-at s offset lit)` | `pure` | `t` iff string `s` matches `lit` starting at byte `offset`; negative or out-of-range offsets (including BigInts) return `nil`. |
+| [`string-find`](../src/xa_air_rt_w1_data_str.aln#L786) | `(string-find s needle start)` | `pure` | Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found. |
 | [`string-join`](../src/xa_air_rt_core_str.aln#L321) | `(string-join xs sep)` | `pure` | Join list of strings `xs` separated by `sep` (strictly requires a proper list of strings and a string separator). |
 
 ---
@@ -455,10 +455,10 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 | [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2747) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
 | [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2761) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending key order (all when `m >= k`); ends the search. |
 | [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2866) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
-| [`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L1854) | `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)` | `pure` | Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it. |
-| [`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1572) | `(f32-beam-search s b q fl stride g gb gs skip sl)` | `pure` | A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`; it expands exactly the slots of the stepwise walk (ties aside) as long as the stepwise candidate heap never overflows (the pool never drops a frontier entry that stays among the `k` best). |
-| [`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1708) | `(u8-vec-hamming-rows q codes nb start cnt out)` | `pure` | `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`. |
-| [`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1724) | `(u8-vec-adc-rows codes m lut start cnt out)` | `pure` | Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first. |
+| [`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L1855) | `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)` | `pure` | Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it. |
+| [`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1573) | `(f32-beam-search s b q fl stride g gb gs skip sl)` | `pure` | A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`; it expands exactly the slots of the stepwise walk (ties aside) as long as the stepwise candidate heap never overflows (the pool never drops a frontier entry that stays among the `k` best). |
+| [`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1709) | `(u8-vec-hamming-rows q codes nb start cnt out)` | `pure` | `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`. |
+| [`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1725) | `(u8-vec-adc-rows codes m lut start cnt out)` | `pure` | Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first. |
 
 ### Packed 8-Wide AVX2 `i32-vec` (`9`)
 
@@ -604,7 +604,7 @@ An immutable/affine byte-string builder with a `2^28`-byte cap. On a shared `str
 
 ### String Builder Integer Appends (`4`)
 
-A string builder (`strbuf-new`, `strbuf-to-str`) has value semantics: an append to a shared builder returns a new builder, while an affine `!strbuf` is extended in place. Each append below equals `strbuf-push-str!` of `(bytes-u64 n)` cut to its width: a BigInt contributes its low 64 bits, and a non-integer raises `Expected integer` before the builder is checked. On a writable affine builder (in the nursery or the current arena, or in old space outside arenas), `-O1` and `-O2` lower the append inline to one store and a length bump when the builder has room (8 spare bytes for `strbuf-push-u56!`, which stores a whole word; the stated width for the others). Other cases call the runtime, which still reuses a unique, writable buffer.
+A string builder (`strbuf-new`, `strbuf-to-str`) has value semantics: an append to a shared builder returns a new builder, while an affine `!strbuf` is extended in place. Each append below equals `strbuf-push-str!` of `(bytes-u64 n)` cut to its width: a BigInt contributes its low 64 bits, and a non-integer raises `Expected integer` before the builder is checked. On a writable affine builder (in the nursery or the current arena, or in old space outside arenas), `-O1` and `-O2` lower the append inline to one store and a length bump when the builder has room (8 spare bytes for `strbuf-push-u56!`, which stores a whole word; the stated width for the others). Other cases call the runtime, which still reuses a unique, writable buffer. In a loop the checks run once: a loop-carried flag skips the sandbox and ownership checks of later appends until a growth call or another safepoint ([AIR passes](AIR.md#10-passes)). The `strbuf-to-str` of a uniquely owned builder that is not read again retags the builder's storage as the string in place, with no copy and no allocation; any other builder (shared, read again later, sandboxed, frozen or foreign) is copied, and the result is the same either way.
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -632,8 +632,8 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`sha256`](../src/xa_air_rt_w1_data_str.aln#L960) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
-| [`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1189) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
+| [`sha256`](../src/xa_air_rt_w1_data_str.aln#L961) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
+| [`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1190) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
 | [`bytes-aes128-ecb-block`](../src/xa_air_rt_w1_data_aead.aln#L525) | `(bytes-aes128-ecb-block key block)` | `pure` | Encrypt one 16-byte block under a 16-byte AES-128 key (FIPS 197), for QUIC header protection. Uses AES-NI when available, otherwise a portable arithmetic S-box without secret-indexed table lookups. Other lengths are fatal. |
 | [`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L553) | `(bytes-aes128-gcm-seal key nonce aad pt)` | `pure` | AES-128-GCM (NIST SP 800-38D) with a 16-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AES-NI + PCLMULQDQ 4-block path on x86-64, bit-identical portable path elsewhere or under `ALIEN_NO_HW_AEAD=1`. Bad key/nonce lengths and `pt` over `2^36 - 32` bytes are fatal. |
 | [`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L582) | `(bytes-aes128-gcm-open key nonce aad ct-tag)` | `pure` | Compare the full tag before decrypting. Returns plaintext on success, or `nil` on authentication failure or short input. |

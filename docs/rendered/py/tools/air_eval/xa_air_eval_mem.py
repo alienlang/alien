@@ -2590,7 +2590,7 @@ def xaire_packed_rt_spec(rname: str):
             return cons(1, strbuf_new)
         case "rt_b_strbuf_len":
             return cons(1, strbuf_len)
-        case "rt_b_strbuf_to_str":
+        case "rt_b_strbuf_to_str" | "rt_fbip_strbuf_to_str":
             return cons(1, strbuf_to_str)
         case "rt_b_strbuf_push_byte" | "rt_fbip_strbuf_push_byte":
             return cons(2, strbuf_push_byte_bang)

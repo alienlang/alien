@@ -927,12 +927,14 @@ pub fn xa_air_l_st_inherit_uret(st: Val, st_lam: Val) -> Val {
     }
 }
 
-/// In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
+/// In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
+/// `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
+/// dead after the call.
 pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
     let bn = xa_bi_name(hn);
     if (al_truthy(&(string_eq_at(bn, 0, "strbuf-"))) &&
         (al_truthy(&(xa_strbuf_update_p(bn, xa_list_len(args)))) ||
-            ((bn == "strbuf-clear!") && (xa_list_len(args) == 1)))) {
+            (((bn == "strbuf-clear!") || (bn == "strbuf-to-str")) && (xa_list_len(args) == 1)))) {
         if (xa_air_l_uniq_expr_base(head(args), env, st) == "strbuf") {
             concat("rt_fbip", (&(nth(1, xa_builtin_info(bn)))[4..(nth(1, xa_builtin_info(bn))).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else {

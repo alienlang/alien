@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -228,7 +228,8 @@ function xaWordRtBitsP(rtn) {
 
 /**
  * Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
- * (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
+ * (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises; a builder
+ * routine returns a builder or raises).
  */
 function xaWordRtKind(rtn) {
   if ((al_truthy(xaWordRtF64P(rtn)) || al_equal(rtn, "rt_b_bits_to_f64"))) {
@@ -243,23 +244,46 @@ function xaWordRtKind(rtn) {
     "rt_b_bytes_ascii_downcase",
     "rt_b_bytes_aes128_ecb_block",
     "rt_b_bytes_aes128_gcm_seal",
-    "rt_b_bytes_chacha20_poly1305_seal"
+    "rt_b_bytes_chacha20_poly1305_seal",
+    "rt_b_strbuf_to_str",
+    "rt_fbip_strbuf_to_str"
   ))) {
     return "string";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
     return "fix";
+  } else if (al_truthy(xaWordStrbufRtP(rtn))) {
+    return "strbuf";
   } else {
     return null;
   }
 }
 
 /**
+ * Runtime labels whose every normal return is a string builder: `strbuf-new` and the shared and affine appends and
+ * clears, each of which validates its builder (or allocates a fresh one) before returning it and raises otherwise.
+ */
+function xaWordStrbufRtP(rtn) {
+  return (
+    stringp(rtn)
+      ? al_or(
+        stringEqAt(rtn, 0n, "rt_b_strbuf_push_"),
+        () => al_or(
+          stringEqAt(rtn, 0n, "rt_fbip_strbuf_push_"),
+          () => xaStrIn(rtn, "rt_b_strbuf_new", "rt_b_strbuf_clear", "rt_fbip_strbuf_clear")
+        )
+      )
+      : null
+  );
+}
+
+/**
  * AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
- * fresh boxed vector), else nil.
+ * fresh boxed vector, a string builder), else nil.
  */
 function xaWordRtKindFact(rtn) {
-  if (al_equal(xaWordRtKind(rtn), "vec")) {
-    return ["kind", "vec"];
+  const k = xaWordRtKind(rtn);
+  if ((al_equal(k, "vec") || al_equal(k, "strbuf"))) {
+    return ["kind", k];
   } else {
     return null;
   }
@@ -507,9 +531,9 @@ function xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks,
     const c1 = xaAirH2lConstFixnum(a1, valtbl, blocks);
     return xaAirH2lWordEmitMulhi(a1, a2, ((!(c1 === null)) ? true : xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks)), ((!(c2 === null)) ? true : kf2), c1, c2, dst, st);
   } else if ((xaWordPushfRtWidth(cname) > 0n)) {
-    return xaAirH2lWordEmitPush(args, xaWordPushfRtWidth(cname), xaAirH2lArgKindP(2n, ak2, origArgs, args, kmap, "f64"), true, dst, st);
+    return xaAirH2lWordEmitPush(args, xaWordPushfRtWidth(cname), xaAirH2lArgKindP(2n, ak2, origArgs, args, kmap, "f64"), true, xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "strbuf"), dst, st);
   } else {
-    return xaAirH2lWordEmitPush(args, xaWordPushRtWidth(cname), kf2, null, dst, st);
+    return xaAirH2lWordEmitPush(args, xaWordPushRtWidth(cname), kf2, null, xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "strbuf"), dst, st);
   }
 }
 
@@ -585,9 +609,11 @@ function xaAirH2lWordPushStore(sbOp, nOp, rawOp, k, st) {
  * inline): length and capacity loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short
  * builder and a value outside the inline case (a non-fixnum for the integer appends, BigInts included; anything but
  * an f64 for the float appends, integers included) branch to the cold `rt_fbip_strbuf_push_*` routine, which owns
- * those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`).
+ * those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`), and `ksb` the builder (its tag and
+ * subtag guards are skipped). The value check comes first, so the sandbox check heads the checks the writable-flag
+ * pass (xa-air-opt-pwf-fn) elides.
  */
-function xaAirH2lWordEmitPush(args, k, kf, float_2, dst, st) {
+function xaAirH2lWordEmitPush(args, k, kf, float_2, ksb, dst, st) {
   const sbOp = nth(1n, args);
   const xOp = nth(2n, args);
   const uv = (al_truthy(float_2) ? xaAirH2lLookupUnboxedF64(xOp, st) : null);
@@ -595,16 +621,16 @@ function xaAirH2lWordEmitPush(args, k, kf, float_2, dst, st) {
   const slow = xaAirH2lFreshBlk(st);
   const fail = head(slow);
   const join = xaAirH2lFreshBlk(tail(slow));
+  const xr = xaAirH2lWordPushVal(xOp, float_2, kf, fail, src, tail(join));
   const sbm = xaAirH2lEmitFresh(
     "i64",
     "l.tc.load",
     [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
-    tail(join)
+    tail(xr)
   );
   const s0 = xaAirH2lWordGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
-  const s1 = xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0);
-  const xr = xaAirH2lWordPushVal(xOp, float_2, kf, fail, src, s1);
-  const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, tail(xr));
+  const s1 = (al_truthy(ksb) ? s0 : xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0));
+  const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, s1);
   const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
   const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
   const endr = xaAirH2lEmitFresh(

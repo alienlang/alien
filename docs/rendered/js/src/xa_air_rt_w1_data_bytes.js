@@ -3397,7 +3397,7 @@ function xaAirRtW1dBytesPart07() {
       [
         sym("let*"),
         [
-          [sym("size"), sym("i64"), [sym("and"), [sym("+"), sym("cap"), 31n], -8n]],
+          [sym("size"), sym("i64"), [sym("and"), [sym("+"), sym("cap"), 32n], -8n]],
           [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("size")]],
           [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
         ],

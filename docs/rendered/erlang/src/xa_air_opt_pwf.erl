@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 72 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_imm_p/2, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_bump/2, xa_air_pwf_use_stk/2, xa_air_pwf_use_insts/4, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_def_of/3, xa_air_pwf_irr_stk/3, xa_air_pwf_edges/3, xa_air_pwf_add_preds/3, xa_air_pwf_cfg/6, xa_air_pwf_irr_insts/5, xa_air_pwf_sole_pred/2, xa_air_pwf_br_cond/2, xa_air_pwf_sb_check_p/3, xa_air_pwf_guard_p/6, xa_air_pwf_fail_kind/4, xa_air_pwf_skip_op_p/1, xa_air_pwf_skip_insts_ok_p/5, xa_air_pwf_local_uses/3, xa_air_pwf_skip_ok_p/4, xa_air_pwf_site_h/9, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_xfer/4, xa_air_pwf_edge_st/3, xa_air_pwf_edge_sts/4, xa_air_pwf_all_same_p/3, xa_air_pwf_meet_keys/4, xa_air_pwf_arg_proof/3, xa_air_pwf_param_mode/6, xa_air_pwf_flag_args/5, xa_air_pwf_ekey/2, xa_air_pwf_fresh/2, xa_air_pwf_join_params/7, xa_air_pwf_new_flag/6, xa_air_pwf_join_vals/6, xa_air_pwf_cand_keys/3, xa_air_pwf_cand_add/3, xa_air_pwf_join/6, xa_air_pwf_retreat_p/3, xa_air_pwf_barrier_p/5, xa_air_pwf_walk/8, xa_air_pwf_decide/3, xa_air_pwf_wsite/2, xa_air_pwf_flag_map/2, xa_air_pwf_dec_flags/2, xa_air_pwf_arg_flags/2, xa_air_pwf_need/3, xa_air_pwf_bflags/3, xa_air_pwf_assoc/2, xa_air_pwf_rec_args/3, xa_air_pwf_ref_args/5, xa_air_pwf_rw_block/4, xa_air_pwf_flag_params/2, xa_air_pwf_rw_blocks/6, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_rw_site/5, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_run/3, xa_air_pwf_any_elim_p/1, xa_air_opt_pwf_fn/1]).
+-export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_imm_p/2, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_bump/2, xa_air_pwf_use_stk/2, xa_air_pwf_use_insts/4, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_def_of/3, xa_air_pwf_irr_stk/3, xa_air_pwf_edges/3, xa_air_pwf_add_preds/3, xa_air_pwf_cfg/6, xa_air_pwf_irr_insts/5, xa_air_pwf_sole_pred/2, xa_air_pwf_br_cond/2, xa_air_pwf_sb_check_p/3, xa_air_pwf_guard_p/6, xa_air_pwf_fail_kind/4, xa_air_pwf_skip_op_p/1, xa_air_pwf_skip_insts_ok_p/5, xa_air_pwf_local_uses/3, xa_air_pwf_skip_ok_p/4, xa_air_pwf_site_h/9, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_xfer/4, xa_air_pwf_kill/2, xa_air_pwf_edge_st/3, xa_air_pwf_edge_sts/4, xa_air_pwf_all_same_p/3, xa_air_pwf_meet_keys/4, xa_air_pwf_arg_proof/3, xa_air_pwf_param_mode/6, xa_air_pwf_flag_args/5, xa_air_pwf_ekey/2, xa_air_pwf_fresh/2, xa_air_pwf_hdr_mode/2, xa_air_pwf_join_params/8, xa_air_pwf_new_flag/6, xa_air_pwf_join_vals/7, xa_air_pwf_cand_keys/3, xa_air_pwf_cand_add/3, xa_air_pwf_join/7, xa_air_pwf_outer_keys/4, xa_air_pwf_def_blks/4, xa_air_pwf_def_params/3, xa_air_pwf_def_insts/4, xa_air_pwf_pred_blks/3, xa_air_pwf_edge_srcs/2, xa_air_pwf_dom_info/4, xa_air_pwf_retreat_p/3, xa_air_pwf_unreach_p/2, xa_air_pwf_barrier_p/5, xa_air_pwf_carry_ok_p/1, xa_air_pwf_walk/10, xa_air_pwf_decide/3, xa_air_pwf_wsite/2, xa_air_pwf_flag_map/2, xa_air_pwf_dec_flags/2, xa_air_pwf_arg_flags/2, xa_air_pwf_need/3, xa_air_pwf_bflags/3, xa_air_pwf_assoc/2, xa_air_pwf_rec_args/3, xa_air_pwf_ref_args/5, xa_air_pwf_rw_block/5, xa_air_pwf_carry_attrs/2, xa_air_pwf_flag_params/2, xa_air_pwf_rw_blocks/7, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_rw_site/5, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_walks/6, xa_air_pwf_sanitize/3, xa_air_pwf_sanitize_args/3, xa_air_pwf_run/3, xa_air_pwf_any_elim_p/1, xa_air_opt_pwf_fn/1, xa_air_pwf_entry_loop_p/4, xa_air_pwf_names_blk_p/2, xa_air_pwf_carry_map/5, xa_air_pwf_carry_add/2, xa_air_pwf_carry_names/2, xa_air_pwf_carry_idx/4, xa_air_pwf_drop_idx/4, xa_air_pwf_uncarry_targs/3, xa_air_pwf_uncarry_test/3, xa_air_pwf_uncarry_blocks/6, xa_air_pwf_zero_subst/2, xa_air_pwf_uncarry_fn/1, xa_air_sbf_site_p/1, xa_air_sbf_any_p/4, xa_air_sbf_alias_ops/1, xa_air_sbf_names_p/2, xa_air_sbf_in_p/2, xa_air_sbf_pkey/2, xa_air_sbf_add/3, xa_air_sbf_blkref_p/1, xa_air_sbf_use_stk/6, xa_air_sbf_vars/2, xa_air_sbf_arg_uses/6, xa_air_sbf_term_uses/5, xa_air_sbf_param_defs/4, xa_air_sbf_scan_insts/5, xa_air_sbf_scan/5, xa_air_sbf_def_links/2, xa_air_sbf_use_links/4, xa_air_sbf_class/6, xa_air_sbf_escape_p/2, xa_air_sbf_any_escape_p/2, xa_air_sbf_use_in_p/3, xa_air_sbf_unseen/3, xa_air_sbf_mark/2, xa_air_sbf_reach_p/5, xa_air_sbf_live_after_p/6, xa_air_sbf_members_ok_p/6, xa_air_sbf_succ/6, xa_air_sbf_handlers/4, xa_air_sbf_demote/7, xa_air_sbf_rw_insts/6, xa_air_sbf_rw_blocks/5, xa_air_sbf_fn/1]).
 
 %% Container kind of an inline FBIP slow-path routine (the cold callee of a fused update site), else nil.
 xa_air_pwf_rt_kind(Rtn) ->
@@ -766,14 +766,26 @@ xa_air_pwf_any_probe_p(Blocks, B, Nb) ->
     end.
 
 %% Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
-%% ever added on edges, so the walk can stop there).
+%% ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
 xa_air_pwf_xfer(Insts, I, N, St) ->
     case (I >= N) of
         true -> St;
         false -> case al_truthy(xa_air_pwf_safe_inst_p(xa_air_v_inst_at(Insts, I))) of
-            true -> xa_air_pwf_xfer(Insts, al_wrap((I + 1)), N, St);
+            true -> xa_air_pwf_xfer(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                xa_air_pwf_kill(St, xa_air_pwf_dst(xa_air_v_inst_at(Insts, I)))
+            );
             false -> #{}
         end
+    end.
+
+%% Proofs `st` without any proof of the SSA name `k` (a name being bound anew).
+xa_air_pwf_kill(St, K) ->
+    case ((not (K =:= nil orelse K =:= [])) andalso maps:is_key(K, St)) of
+        true -> maps:remove(K, St);
+        false -> St
     end.
 
 %% Proofs on the in-edge `(pred arm args)`: the predecessor's exit proofs, plus the site container proven of its kind
@@ -901,29 +913,47 @@ xa_air_pwf_flag_args(Es, Sts, J, Kind, Acc) ->
 xa_air_pwf_ekey(P, Arm) ->
     (al_str(P) ++ (":" ++ al_str(Arm))).
 
-%% Fresh name `pfx<n>` unused by the function's value table and block index; `fl` is `(n flags valtbl blkidx)`.
+%% Fresh name `pfx<n>` unused by the function's value table and block index; `fl` is `(n flags valtbl blkidx memo)`.
 %% Returns `(name . fl)`.
 xa_air_pwf_fresh(Pfx, Fl) ->
     Nm = (Pfx ++ al_str(al_nth(0, Fl))),
-    Fl1 = [al_wrap((al_nth(0, Fl) + 1)), al_nth(1, Fl), al_nth(2, Fl), al_nth(3, Fl)],
+    Fl1 = al_cons(al_wrap((al_nth(0, Fl) + 1)), al_cdr(Fl)),
     case ((not al_null(maps:get(Nm, al_nth(2, Fl), nil))) orelse
         (not al_null(maps:get(Nm, al_nth(3, Fl), nil)))) of
         true -> xa_air_pwf_fresh(Pfx, Fl1);
         false -> al_cons(Nm, Fl1)
     end.
 
+%% Mode `mode` of a join value at a cycle header (`hdr`), where every proof becomes a flag: `(yes kind)` turns into
+%% `(flag kind)`, so xa-air-pwf-uncarry-fn can always revoke it.
+xa_air_pwf_hdr_mode(Mode, Hdr) ->
+    case (al_truthy(Hdr) andalso (is_list(Mode) andalso Mode =/= []) andalso (al_car(Mode) =:= yes)) of
+        true -> [flag, al_nth(1, Mode)];
+        false -> Mode
+    end.
+
 %% Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
-xa_air_pwf_join_params(B, Params, J, Es, Sts, St, Fl) ->
+%% A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+xa_air_pwf_join_params(B, Params, J, Es, Sts, St, Fl, Hdr) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> al_cons(St, Fl);
         false ->
             Q = al_car(Params),
             Mode = case (al_str(xa_air_v_param_type(Q)) =:= "val") of
-                true -> xa_air_pwf_param_mode(Es, Sts, J, nil, true, nil);
+                true -> xa_air_pwf_hdr_mode(xa_air_pwf_param_mode(Es, Sts, J, nil, true, nil), Hdr);
                 false -> nil
             end,
             case (Mode =:= nil orelse Mode =:= []) of
-                true -> xa_air_pwf_join_params(B, al_cdr(Params), al_wrap((J + 1)), Es, Sts, St, Fl);
+                true -> xa_air_pwf_join_params(
+                    B,
+                    al_cdr(Params),
+                    al_wrap((J + 1)),
+                    Es,
+                    Sts,
+                    xa_air_pwf_kill(St, xa_air_v_param_name(Q)),
+                    Fl,
+                    Hdr
+                );
                 false -> case (al_car(Mode) =:= yes) of
                     true -> xa_air_pwf_join_params(
                         B,
@@ -932,7 +962,8 @@ xa_air_pwf_join_params(B, Params, J, Es, Sts, St, Fl) ->
                         Es,
                         Sts,
                         al_put(St, xa_air_v_param_name(Q), al_cons(al_nth(1, Mode), true)),
-                        Fl
+                        Fl,
+                        Hdr
                     );
                     false -> Nf = xa_air_pwf_new_flag(B, J, Mode, Es, Sts, Fl),
                     xa_air_pwf_join_params(
@@ -942,26 +973,43 @@ xa_air_pwf_join_params(B, Params, J, Es, Sts, St, Fl) ->
                         Es,
                         Sts,
                         al_put(St, xa_air_v_param_name(Q), al_cons(al_nth(1, Mode), al_car(Nf))),
-                        al_cdr(Nf)
+                        al_cdr(Nf),
+                        Hdr
                     )
                 end
             end
     end.
 
-%% New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`.
+%% New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
+%% memoized by block and join value, so both walks name the flag of one join alike.
 xa_air_pwf_new_flag(B, J, Mode, Es, Sts, Fl) ->
-    Nr = xa_air_pwf_fresh("pwf_", Fl),
+    Key = (al_str(B) ++ case is_list(J) of
+    true -> (" v" ++ J);
+    false -> (" p" ++ al_str(J))
+end),
+    Old = maps:get(Key, al_nth(4, Fl), nil),
+    Nr = case (Old =:= nil orelse Old =:= []) of
+        true -> xa_air_pwf_fresh("pwf_", Fl);
+        false -> al_cons(Old, Fl)
+    end,
     Fl1 = al_cdr(Nr),
     Rec = [al_car(Nr), B, al_nth(1, Mode), xa_air_pwf_flag_args(Es, Sts, J, al_nth(1, Mode), nil)],
-    [al_car(Nr) | [al_nth(0, Fl1), al_cons(Rec, al_nth(1, Fl1)), al_nth(2, Fl1), al_nth(3, Fl1)]].
+    [al_car(Nr) | [
+    al_nth(0, Fl1),
+    al_cons(Rec, al_nth(1, Fl1)),
+    al_nth(2, Fl1),
+    al_nth(3, Fl1),
+    al_put(al_nth(4, Fl1), Key, al_car(Nr))
+]].
 
-%% Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges, added to `st`: a
-%% value proven or flagged with one kind on some edges gets a fresh flag. Returns `(st . fl)`.
-xa_air_pwf_join_vals(B, Ks, Es, Sts, St, Fl) ->
+%% Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges (any proof at a
+%% cycle header `hdr`), added to `st`: a value proven or flagged with one kind on some edges gets a fresh flag.
+%% Returns `(st . fl)`.
+xa_air_pwf_join_vals(B, Ks, Es, Sts, St, Fl, Hdr) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> al_cons(St, Fl);
         false ->
-            Mode = xa_air_pwf_param_mode(Es, Sts, al_car(Ks), nil, true, nil),
+            Mode = xa_air_pwf_hdr_mode(xa_air_pwf_param_mode(Es, Sts, al_car(Ks), nil, true, nil), Hdr),
             case ((is_list(Mode) andalso Mode =/= []) andalso (al_car(Mode) =:= flag)) of
                 true ->
                     Nf = xa_air_pwf_new_flag(B, al_car(Ks), Mode, Es, Sts, Fl),
@@ -971,9 +1019,10 @@ xa_air_pwf_join_vals(B, Ks, Es, Sts, St, Fl) ->
                         Es,
                         Sts,
                         al_put(St, al_car(Ks), al_cons(al_nth(1, Mode), al_car(Nf))),
-                        al_cdr(Nf)
+                        al_cdr(Nf),
+                        Hdr
                     );
-                false -> xa_air_pwf_join_vals(B, al_cdr(Ks), Es, Sts, St, Fl)
+                false -> xa_air_pwf_join_vals(B, al_cdr(Ks), Es, Sts, St, Fl, Hdr)
             end
     end.
 
@@ -996,13 +1045,120 @@ xa_air_pwf_cand_add(Ks, Base, Acc) ->
 
 %% Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
 %% identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
-%% parameter with a proof on some edge, gets a flag instead.
-xa_air_pwf_join(B, Params, Es, Exits, Wsite, Fl) ->
+%% parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
+%% data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
+%% a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
+%% a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
+xa_air_pwf_join(B, Params, Es, Exits, Wsite, Fl, Hdr) ->
     Sts = xa_air_pwf_edge_sts(Es, Exits, Wsite, nil),
     St0 = al_car(Sts),
-    Base = xa_air_pwf_meet_keys(maps:keys(St0), St0, al_cdr(Sts), #{}),
-    Vr = xa_air_pwf_join_vals(B, maps:keys(xa_air_pwf_cand_keys(Sts, Base, #{})), Es, Sts, Base, Fl),
-    xa_air_pwf_join_params(B, Params, 0, Es, Sts, al_car(Vr), al_cdr(Vr)).
+    Base = case al_truthy(Hdr) of
+        true -> #{};
+        false -> xa_air_pwf_meet_keys(maps:keys(St0), St0, al_cdr(Sts), #{})
+    end,
+    Ks = maps:keys(xa_air_pwf_cand_keys(Sts, Base, #{})),
+    Vr = xa_air_pwf_join_vals(
+        B,
+        case al_truthy(Hdr) of
+            true -> xa_air_pwf_outer_keys(Ks, B, Hdr, nil);
+            false -> Ks
+        end,
+        Es,
+        Sts,
+        Base,
+        Fl,
+        Hdr
+    ),
+    xa_air_pwf_join_params(B, Params, 0, Es, Sts, al_car(Vr), al_cdr(Vr), Hdr).
+
+%% The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
+%% `acc`.
+xa_air_pwf_outer_keys(Ks, B, Dom, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case al_truthy(begin
+            Db = maps:get(al_car(Ks), al_car(Dom), nil),
+            case (not (Db =:= nil orelse Db =:= [])) of
+                true ->
+                    case (not (Db =:= B)) of true -> xa_air_v_dom_p(Db, B, al_cdr(Dom)); false -> nil end;
+                false -> nil
+            end
+        end) of
+            true -> xa_air_pwf_outer_keys(al_cdr(Ks), B, Dom, al_cons(al_car(Ks), Acc));
+            false -> xa_air_pwf_outer_keys(al_cdr(Ks), B, Dom, Acc)
+        end
+    end.
+
+%% Map from every SSA name of the blocks `b..nb-1` (block parameters and instruction destinations) to its block.
+xa_air_pwf_def_blks(Blocks, B, Nb, M) ->
+    case (B >= Nb) of
+        true -> M;
+        false ->
+            Blk = al_at(Blocks, B),
+            xa_air_pwf_def_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_pwf_def_insts(
+                    xa_air_blk_insts(Blk),
+                    0,
+                    B,
+                    xa_air_pwf_def_params(xa_air_blk_params(Blk), B, M)
+                )
+            )
+    end.
+
+%% Map `m` with each parameter name of `ps` mapped to block `b`.
+xa_air_pwf_def_params(Ps, B, M) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> M;
+        false -> xa_air_pwf_def_params(al_cdr(Ps), B, al_put(M, xa_air_v_param_name(al_car(Ps)), B))
+    end.
+
+%% Map `m` with the destination of each instruction of `insts` (from index `i`) mapped to block `b`.
+xa_air_pwf_def_insts(Insts, I, B, M) ->
+    case (I >= xa_air_v_ninsts(Insts)) of
+        true -> M;
+        false ->
+            D = xa_air_pwf_dst(xa_air_v_inst_at(Insts, I)),
+            xa_air_pwf_def_insts(
+                Insts,
+                al_wrap((I + 1)),
+                B,
+                case (D =:= nil orelse D =:= []) of
+                    true -> M;
+                    false -> al_put(M, D, B)
+                end
+            )
+    end.
+
+%% Map from block index to the list of its predecessor blocks, from the in-edge map `preds` over the blocks `ks`.
+xa_air_pwf_pred_blks(Ks, Preds, M) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false ->
+            xa_air_pwf_pred_blks(
+                al_cdr(Ks),
+                Preds,
+                al_put(M, al_car(Ks), xa_air_pwf_edge_srcs(maps:get(al_car(Ks), Preds, nil), nil))
+            )
+    end.
+
+%% Source blocks of the in-edges `es`, consed onto `acc`.
+xa_air_pwf_edge_srcs(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Acc;
+        false -> xa_air_pwf_edge_srcs(al_cdr(Es), al_cons(al_nth(0, al_car(Es)), Acc))
+    end.
+
+%% Dominance data of the second walk: `(def-blocks . idom)` over the reverse post-order `rr` (`(rpo . ranks)`).
+xa_air_pwf_dom_info(Rr, Blocks, Nb, Preds) ->
+    al_cons(xa_air_pwf_def_blks(Blocks, 0, Nb, #{}), xa_air_v_compute_idom_loop(
+    al_car(Rr),
+    xa_air_pwf_pred_blks(maps:keys(Preds), Preds, #{}),
+    al_put(#{}, 0, 0),
+    xa_air_opt_rn_map(al_car(Rr), al_cdr(Rr))
+)).
 
 %% True when some in-edge of `es` comes from a block that is unreachable or not strictly earlier in reverse
 %% post-order than the block of rank `rb` (a retreating edge into a cycle header).
@@ -1018,8 +1174,18 @@ xa_air_pwf_retreat_p(Es, Rb, Rn) ->
         end
     end.
 
-%% Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and cycle
-%% headers (where the ACR preemption pass later inserts its GC-safepoint poll).
+%% True when some in-edge of `es` comes from a block with no reverse post-order rank (unreachable from the entry).
+xa_air_pwf_unreach_p(Es, Rn) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> nil;
+        false -> case al_null(xa_air_opt_rn_get(Rn, al_nth(0, al_car(Es)))) of
+            true -> true;
+            false -> xa_air_pwf_unreach_p(al_cdr(Es), Rn)
+        end
+    end.
+
+%% Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and blocks
+%% with an unreachable predecessor (cycle headers only in the first walk, see xa-air-pwf-walk).
 xa_air_pwf_barrier_p(B, Blk, Es, Irr, Rn) ->
     case (B =:= 0) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1033,28 +1199,71 @@ xa_air_pwf_barrier_p(B, Blk, Es, Irr, Rn) ->
                             case xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler") of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    xa_air_pwf_retreat_p(Es, xa_air_opt_rn_get(Rn, B), Rn)
+                                    xa_air_pwf_unreach_p(Es, Rn)
                             end
                     end
             end
     end.
 
-%% Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits . fl)`, `exits` mapping each walked
-%% block to the proofs at the end of its instructions.
-xa_air_pwf_walk(Rpo, Blocks, Preds, Irr, Rn, Wsite, Exits, Fl) ->
+%% True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
+%% live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
+%% whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
+xa_air_pwf_carry_ok_p(Blk) ->
+    (xa_list_len(xa_air_blk_params(Blk)) =< 6).
+
+%% Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
+%% block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
+%% walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
+%% xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
+%% (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
+xa_air_pwf_walk(Rpo, Blocks, Preds, Irr, Rn, Wsite, Exits, Fl, Pass2, Hdrs) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
-        true -> al_cons(Exits, Fl);
+        true -> [Exits, Fl, Hdrs];
         false ->
             B = al_car(Rpo),
             Blk = al_at(Blocks, B),
             Es = maps:get(B, Preds, nil),
-            Jr = case al_truthy(xa_air_pwf_barrier_p(B, Blk, Es, Irr, Rn)) of
+            Hard = xa_air_pwf_barrier_p(B, Blk, Es, Irr, Rn),
+            Cyc = case (not al_truthy(Hard)) of
+                true ->
+                    xa_air_pwf_retreat_p(Es, xa_air_opt_rn_get(Rn, B), Rn);
+                false -> nil
+            end,
+            Carry = case al_truthy(Cyc) of true -> xa_air_pwf_carry_ok_p(Blk); false -> nil end,
+            Jr = case (al_truthy(Hard) orelse
+                (al_truthy(Cyc) andalso (not (al_truthy(Pass2) andalso al_truthy(Carry))))) of
                 true -> al_cons(#{}, Fl);
-                false -> xa_air_pwf_join(B, xa_air_blk_params(Blk), Es, Exits, Wsite, Fl)
+                false ->
+                    xa_air_pwf_join(
+                        B,
+                        xa_air_blk_params(Blk),
+                        Es,
+                        Exits,
+                        Wsite,
+                        Fl,
+                        case al_truthy(Cyc) of
+                            true -> Pass2;
+                            false -> nil
+                        end
+                    )
             end,
             Insts = xa_air_blk_insts(Blk),
             St = xa_air_pwf_xfer(Insts, 0, xa_air_v_ninsts(Insts), al_car(Jr)),
-            xa_air_pwf_walk(al_cdr(Rpo), Blocks, Preds, Irr, Rn, Wsite, al_put(Exits, B, St), al_cdr(Jr))
+            xa_air_pwf_walk(
+                al_cdr(Rpo),
+                Blocks,
+                Preds,
+                Irr,
+                Rn,
+                Wsite,
+                al_put(Exits, B, St),
+                al_cdr(Jr),
+                Pass2,
+                case al_truthy(Carry) of
+                    true -> al_put(Hdrs, B, true);
+                    false -> Hdrs
+                end
+            )
     end.
 
 %% Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
@@ -1194,8 +1403,10 @@ xa_air_pwf_ref_args(Ref, P, Arm, Blkidx, Bflags) ->
             ]
     end.
 
-%% Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags.
-xa_air_pwf_rw_block(Blk, P, Blkidx, Bflags) ->
+%% Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. A cycle
+%% header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
+%% xa-air-pwf-uncarry-fn.
+xa_air_pwf_rw_block(Blk, P, Blkidx, Bflags, Hdrs) ->
     Term = xa_air_blk_term(Blk),
     Targs = case (Term =:= nil orelse Term =:= []) of
         true -> nil;
@@ -1234,8 +1445,18 @@ xa_air_pwf_rw_block(Blk, P, Blkidx, Bflags) ->
                     true -> xa_air_mk_term(xa_air_term_op(Term), Nargs, xa_air_term_src(Term), xa_air_term_attrs(Term));
                     false -> Term
                 end,
-                xa_air_blk_attrs(Blk)
+                case maps:is_key(P, Hdrs) of
+                    true -> xa_air_pwf_carry_attrs(Recs, xa_air_blk_attrs(Blk));
+                    false -> xa_air_blk_attrs(Blk)
+                end
             )
+    end.
+
+%% Block attributes `attrs` with a `pwfc-<flag>` entry for each flag record of `recs`.
+xa_air_pwf_carry_attrs(Recs, Attrs) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> Attrs;
+        false -> xa_air_pwf_carry_attrs(al_cdr(Recs), al_cons(("pwfc-" ++ al_nth(0, al_car(Recs))), Attrs))
     end.
 
 %% i64 flag parameters of the records `recs`.
@@ -1246,7 +1467,7 @@ xa_air_pwf_flag_params(Recs, Acc) ->
     end.
 
 %% Rewrite the blocks `b..nb-1` (`xa-air-pwf-rw-block`) into a list.
-xa_air_pwf_rw_blocks(Blocks, B, Nb, Blkidx, Bflags, Acc) ->
+xa_air_pwf_rw_blocks(Blocks, B, Nb, Blkidx, Bflags, Hdrs, Acc) ->
     case (B >= Nb) of
         true -> lists:reverse(Acc);
         false ->
@@ -1256,7 +1477,8 @@ xa_air_pwf_rw_blocks(Blocks, B, Nb, Blkidx, Bflags, Acc) ->
                 Nb,
                 Blkidx,
                 Bflags,
-                al_cons(xa_air_pwf_rw_block(al_at(Blocks, B), B, Blkidx, Bflags), Acc)
+                Hdrs,
+                al_cons(xa_air_pwf_rw_block(al_at(Blocks, B), B, Blkidx, Bflags, Hdrs), Acc)
             )
     end.
 
@@ -1397,7 +1619,60 @@ xa_air_pwf_assemble(Bv, I, Nb, Hmap, Extra, Acc) ->
             )
     end.
 
-%% Run the pass on a function that has at least one ownership probe: sites, proof walk, decisions, needed flags and
+%% Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
+%% the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
+%% dominance data its header joins need. Returns `(exits fl hdrs)`.
+xa_air_pwf_walks(Rr, Blocks, Preds, Irr, Wsite, Fl0) ->
+    W1 = xa_air_pwf_walk(al_car(Rr), Blocks, Preds, Irr, al_cdr(Rr), Wsite, #{}, Fl0, nil, #{}),
+    case (al_len(al_nth(2, W1)) =:= 0) of
+        true -> W1;
+        false ->
+            Fl1 = al_nth(1, W1),
+            xa_air_pwf_walk(
+                al_car(Rr),
+                Blocks,
+                Preds,
+                Irr,
+                al_cdr(Rr),
+                Wsite,
+                al_nth(0, W1),
+                [al_nth(0, Fl1), nil, al_nth(2, Fl1), al_nth(3, Fl1), al_nth(4, Fl1)],
+                xa_air_pwf_dom_info(Rr, Blocks, al_len(Blocks), Preds),
+                #{}
+            )
+    end.
+
+%% Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
+%% first-walk flag that the second walk did not recreate; a 0 always runs the checks).
+xa_air_pwf_sanitize(Recs, Names, Acc) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            R = al_car(Recs),
+            xa_air_pwf_sanitize(
+                al_cdr(Recs),
+                Names,
+                al_cons([al_nth(0, R), al_nth(1, R), al_nth(2, R), xa_air_pwf_sanitize_args(al_nth(3, R), Names, nil)], Acc)
+            )
+    end.
+
+%% Edge arguments `args` of one flag record with undefined incoming flags replaced by 0.
+xa_air_pwf_sanitize_args(Args, Names, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            O = al_cdr(al_car(Args)),
+            xa_air_pwf_sanitize_args(
+                al_cdr(Args),
+                Names,
+                al_cons(case ((xa_air_v_op_tag(O) =:= var) andalso (not maps:is_key(xa_air_v_op_arg1(O), Names))) of
+                    true -> [al_car(al_car(Args)) | ['imm-i', 0]];
+                    false -> al_car(Args)
+                end, Acc)
+            )
+    end.
+
+%% Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
 %% the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
 xa_air_pwf_run(Fn, Blocks, Nb) ->
     Blkidx = xa_air_fn_blkidx(Fn),
@@ -1413,27 +1688,27 @@ xa_air_pwf_run(Fn, Blocks, Nb) ->
     Wr = case (Sites =:= nil orelse Sites =:= []) of
         true -> nil;
         false ->
-            xa_air_pwf_walk(
-                al_car(Rr),
+            xa_air_pwf_walks(
+                Rr,
                 Blocks,
                 Preds,
                 al_cdr(Cfg),
-                al_cdr(Rr),
                 xa_air_pwf_wsite(Sites, #{}),
-                #{},
-                [0, nil, xa_air_fn_valtbl(Fn), Blkidx]
+                [0, nil, xa_air_fn_valtbl(Fn), Blkidx, #{}]
             )
     end,
     Decs = case (Wr =:= nil orelse Wr =:= []) of
         true -> nil;
-        false -> xa_air_pwf_decide(Sites, al_car(Wr), nil)
+        false -> xa_air_pwf_decide(Sites, al_nth(0, Wr), nil)
     end,
     case (Decs =:= nil orelse Decs =:= []) of
         true -> Fn;
         false ->
-            Fl = al_cdr(Wr),
-            Need = xa_air_pwf_need(xa_air_pwf_dec_flags(Decs, nil), xa_air_pwf_flag_map(al_nth(1, Fl), #{}), #{}),
-            Bv = xa_air_list_to_vec(xa_air_pwf_rw_blocks(Blocks, 0, Nb, Blkidx, xa_air_pwf_bflags(al_nth(1, Fl), Need, #{}), nil)),
+            Fl = al_nth(1, Wr),
+            Fm = xa_air_pwf_flag_map(al_nth(1, Fl), #{}),
+            Recs = xa_air_pwf_sanitize(al_nth(1, Fl), Fm, nil),
+            Need = xa_air_pwf_need(xa_air_pwf_dec_flags(Decs, nil), xa_air_pwf_flag_map(Recs, #{}), #{}),
+            Bv = xa_air_list_to_vec(xa_air_pwf_rw_blocks(Blocks, 0, Nb, Blkidx, xa_air_pwf_bflags(Recs, Need, #{}), al_nth(2, Wr), nil)),
             Sr = xa_air_pwf_rw_sites(Decs, Bv, Uses, Fl, #{}, nil, Nb),
             Fn1 = xa_air_opt_rebuild_fn(Fn, xa_air_pwf_assemble(Bv, 0, Nb, al_nth(1, Sr), al_nth(2, Sr), nil)),
             case al_truthy(xa_air_pwf_any_elim_p(Decs)) of
@@ -1453,7 +1728,10 @@ xa_air_pwf_any_elim_p(Decs) ->
     end.
 
 %% Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-%% header). A function without an ownership probe is returned unchanged after one cheap scan.
+%% header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
+%% heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
+%% parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
+%% the copy is kept only when the pass rewrote something.
 xa_air_opt_pwf_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
@@ -1462,7 +1740,809 @@ xa_air_opt_pwf_fn(Fn) ->
     end,
     case ((Nb < 4) orelse (not al_truthy(xa_air_pwf_any_probe_p(Blocks, 0, Nb)))) of
         true -> Fn;
-        false -> xa_air_pwf_run(Fn, Blocks, Nb)
+        false -> case (not al_truthy(xa_air_pwf_entry_loop_p(Blocks, 0, Nb, xa_air_blk_name(al_at(Blocks, 0))))) of
+            true -> xa_air_pwf_run(Fn, Blocks, Nb);
+            false -> Fn1 = xa_air_opt_rebuild_fn(
+                Fn,
+                xa_air_list_to_vec(
+                    xa_air_opt_licm_entry_pre(
+                        xa_air_opt_licm_vec_to_list(Blocks, al_wrap((Nb - 1)), nil),
+                        nil,
+                        xa_air_fn_blkidx(Fn),
+                        xa_air_fn_valtbl(Fn)
+                    )
+                )
+            ),
+            B1 = xa_air_fn_blocks(Fn1),
+            Fn2 = xa_air_pwf_run(Fn1, B1, al_len(B1)),
+            case (Fn2 =:= Fn1) of
+                true -> Fn;
+                false -> Fn2
+            end
+        end
+    end.
+
+%% True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
+xa_air_pwf_entry_loop_p(Blocks, B, Nb, Ename) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Term = xa_air_blk_term(al_at(Blocks, B)),
+            case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    xa_air_pwf_names_blk_p(xa_air_term_args(Term), Ename);
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xa_air_pwf_entry_loop_p(Blocks, al_wrap((B + 1)), Nb, Ename)
+        end
+    end.
+
+%% True when some `blk-ref` operand of `ops` names the block `bname`.
+xa_air_pwf_names_blk_p(Ops, Bname) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Ops)) andalso
+            (xa_air_v_op_tag(al_car(Ops)) =:= 'blk-ref') andalso
+            (xa_air_v_op_arg1(al_car(Ops)) =:= Bname)) of
+            true -> true;
+            false -> xa_air_pwf_names_blk_p(al_cdr(Ops), Bname)
+        end
+    end.
+
+%% `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
+%% indices, `dead` is the set of those flag names.
+xa_air_pwf_carry_map(Blocks, B, Nb, Cm, Dead) ->
+    case (B >= Nb) of
+        true -> al_cons(Cm, Dead);
+        false ->
+            Blk = al_at(Blocks, B),
+            Names = xa_air_pwf_carry_names(xa_air_blk_attrs(Blk), #{}),
+            case (al_len(Names) =:= 0) of
+                true -> xa_air_pwf_carry_map(Blocks, al_wrap((B + 1)), Nb, Cm, Dead);
+                false ->
+                    xa_air_pwf_carry_map(
+                        Blocks,
+                        al_wrap((B + 1)),
+                        Nb,
+                        al_put(Cm, xa_air_blk_name(Blk), xa_air_pwf_carry_idx(xa_air_blk_params(Blk), 0, Names, #{})),
+                        xa_air_pwf_carry_add(maps:keys(Names), Dead)
+                    )
+            end
+    end.
+
+%% Set `dead` with the names of `ns` added.
+xa_air_pwf_carry_add(Ns, Dead) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> Dead;
+        false -> xa_air_pwf_carry_add(al_cdr(Ns), al_put(Dead, al_car(Ns), true))
+    end.
+
+%% Set of the flag names that the `pwfc-` attributes of `attrs` name.
+xa_air_pwf_carry_names(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> Acc;
+        false -> case (is_list(al_car(Attrs)) andalso al_truthy(string_eq_at(al_car(Attrs), 0, "pwfc-"))) of
+            true -> xa_air_pwf_carry_names(
+                al_cdr(Attrs),
+                al_put(Acc, al_sub(al_car(Attrs), 5, al_len(al_car(Attrs))), true)
+            );
+            false -> xa_air_pwf_carry_names(al_cdr(Attrs), Acc)
+        end
+    end.
+
+%% Set of the indices (from `j`) of the parameters of `params` named in `names`.
+xa_air_pwf_carry_idx(Params, J, Names, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_pwf_carry_idx(
+                al_cdr(Params),
+                al_wrap((J + 1)),
+                Names,
+                case maps:is_key(xa_air_v_param_name(al_car(Params)), Names) of
+                    true -> al_put(Acc, J, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% The elements of `xs` (from index `j`) whose indices are not in the set `ix`.
+xa_air_pwf_drop_idx(Xs, J, Ix, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_pwf_drop_idx(
+                al_cdr(Xs),
+                al_wrap((J + 1)),
+                Ix,
+                case maps:is_key(J, Ix) of
+                    true -> Acc;
+                    false -> al_cons(al_car(Xs), Acc)
+                end
+            )
+    end.
+
+%% Terminator operands `targs` with the flag arguments of every edge into a flagged header (`cm`) dropped.
+xa_air_pwf_uncarry_targs(Targs, Cm, Acc) ->
+    case (Targs =:= nil orelse Targs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            O = al_car(Targs),
+            Ix = case ((is_list(O) andalso O =/= []) andalso (xa_air_v_op_tag(O) =:= 'blk-ref')) of
+                true -> maps:get(xa_air_v_op_arg1(O), Cm, nil);
+                false -> nil
+            end,
+            xa_air_pwf_uncarry_targs(
+                al_cdr(Targs),
+                Cm,
+                al_cons(case (Ix =:= nil orelse Ix =:= []) of
+                    true -> O;
+                    false -> ['blk-ref', xa_air_v_op_arg1(O), xa_air_pwf_drop_idx(xa_air_v_op_arg2(O), 0, Ix, nil)]
+                end, Acc)
+            )
+    end.
+
+%% Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
+%% test's definition dropped when it is `c`'s only use, else unchanged (`(insts . jump-p)`).
+xa_air_pwf_uncarry_test(Insts, Term, Uses) ->
+    N = xa_air_v_ninsts(Insts),
+    Last = case (N > 0) of
+        true -> xa_air_v_inst_at(Insts, al_wrap((N - 1)));
+        false -> nil
+    end,
+    Targs = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Term)
+    end,
+    C = case ((not (Term =:= nil orelse Term =:= [])) andalso
+        (al_str(xa_air_term_op(Term)) =:= "br") andalso
+        (xa_list_len(Targs) =:= 3)) of
+        true -> xa_air_pwf_var(al_car(Targs));
+        false -> nil
+    end,
+    Largs = case (Last =:= nil orelse Last =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Last)
+    end,
+    case ((not (C =:= nil orelse C =:= [])) andalso
+        (xa_air_pwf_dst(Last) =:= C) andalso
+        (xa_air_pwf_op(Last) =:= "l.eq") andalso
+        (maps:get(C, Uses, nil) =:= 1) andalso
+        (xa_list_len(Largs) =:= 2) andalso
+        al_truthy(xa_air_pwf_imm_p(al_nth(0, Largs), 0)) andalso
+        al_truthy(xa_air_pwf_imm_p(al_nth(1, Largs), 0))) of
+        true -> al_cons(xa_air_pwf_take(Insts, 0, al_wrap((N - 1)), nil, nil), true);
+        false -> [Insts]
+    end.
+
+%% The blocks `b..nb-1` of `bv` (flag substitution already applied) without the flag parameters of the headers in
+%% `cm`, without their in-edge flag arguments, and with each site test on a revoked flag folded to a jump to its
+%% check block, as a list.
+xa_air_pwf_uncarry_blocks(Bv, B, Nb, Cm, Uses, Acc) ->
+    case (B >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Blk = al_at(Bv, B),
+            Term = xa_air_blk_term(Blk),
+            Ix = maps:get(xa_air_blk_name(Blk), Cm, nil),
+            Tr = xa_air_pwf_uncarry_test(xa_air_blk_insts(Blk), Term, Uses),
+            Nterm = case (Term =:= nil orelse Term =:= []) of
+                true -> Term;
+                false -> case al_truthy(al_cdr(Tr)) of
+                    true -> xa_air_mk_term("jump", [al_nth(1, xa_air_term_args(Term))], xa_air_term_src(Term), nil);
+                    false -> xa_air_mk_term(
+                        xa_air_term_op(Term),
+                        xa_air_pwf_uncarry_targs(xa_air_term_args(Term), Cm, nil),
+                        xa_air_term_src(Term),
+                        xa_air_term_attrs(Term)
+                    )
+                end
+            end,
+            xa_air_pwf_uncarry_blocks(
+                Bv,
+                al_wrap((B + 1)),
+                Nb,
+                Cm,
+                Uses,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    case (Ix =:= nil orelse Ix =:= []) of
+                        true -> xa_air_blk_params(Blk);
+                        false -> xa_air_pwf_drop_idx(xa_air_blk_params(Blk), 0, Ix, nil)
+                    end,
+                    al_car(Tr),
+                    Nterm,
+                    xa_air_blk_attrs(Blk)
+                ), Acc)
+            )
+    end.
+
+%% Substitution map that replaces each flag name of `ns` by the immediate 0.
+xa_air_pwf_zero_subst(Ns, M) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> M;
+        false -> xa_air_pwf_zero_subst(al_cdr(Ns), al_put(M, al_car(Ns), ['imm-i', 0]))
+    end.
+
+%% Revoke every loop-carried writable flag of AIR-L function `fn`: the `pwfc-` flag parameters of each cycle header
+%% are removed with their edge arguments, every use becomes 0 and each site test on one jumps to its full checks,
+%% which then run on every iteration. The ACR pass calls this before it puts a preemption poll, a GC safepoint that
+%% may move or retire a container, at every cycle header.
+xa_air_pwf_uncarry_fn(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+        true -> al_len(Blocks);
+        false -> 0
+    end,
+    Cd = xa_air_pwf_carry_map(Blocks, 0, Nb, #{}, #{}),
+    case (al_len(al_car(Cd)) =:= 0) of
+        true -> Fn;
+        false ->
+            Bv = xa_air_opt_apply_subst_blks(Blocks, 0, Nb, xa_air_pwf_zero_subst(maps:keys(al_cdr(Cd)), #{}), nil),
+            Uses = xa_air_pwf_uses(Bv, 0, Nb, #{}),
+            xa_air_opt_rebuild_fn(
+                Fn,
+                xa_air_list_to_vec(xa_air_pwf_uncarry_blocks(Bv, 0, Nb, al_car(Cd), Uses, nil))
+            )
+    end.
+
+%% True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable).
+xa_air_sbf_site_p(Ins) ->
+    Args = xa_air_inst_args(Ins),
+    ((xa_air_pwf_op(Ins) =:= "call.rt") andalso
+        (xa_list_len(Args) =:= 2) andalso
+        (xa_air_v_callee_name(Args) =:= "rt_fbip_strbuf_to_str") andalso
+        (xa_air_v_op_tag(al_nth(1, Args)) =:= var)).
+
+%% True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site.
+xa_air_sbf_any_p(Blocks, B, Nb, I) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case (I >= xa_air_v_ninsts(xa_air_blk_insts(al_at(Blocks, B)))) of
+            true -> xa_air_sbf_any_p(Blocks, al_wrap((B + 1)), Nb, 0);
+            false -> case al_truthy(xa_air_sbf_site_p(xa_air_v_inst_at(xa_air_blk_insts(al_at(Blocks, B)), I))) of
+                true -> true;
+                false -> xa_air_sbf_any_p(Blocks, B, Nb, al_wrap((I + 1)))
+            end
+        end
+    end.
+
+%% Operands whose value instruction `ins` may return: the operand of a check, a refinement or a copy, both arms of a
+%% select, and the builder of a builder routine (an append or clear returns its builder when it reuses it in place;
+%% `strbuf-new` takes a capacity, not a builder, and always returns a fresh one).
+xa_air_sbf_alias_ops(Ins) ->
+    Op = xa_air_pwf_op(Ins),
+    Args = xa_air_inst_args(Ins),
+    Rtn = case ((Op =:= "call.rt") andalso al_pairp(al_cdr(Args))) of
+        true -> xa_air_v_callee_name(Args);
+        false -> nil
+    end,
+    case ((Op =:= "h.check") orelse (Op =:= "h.refine") orelse (Op =:= "l.copy")) of
+        true -> Args;
+        false -> case ((Op =:= "h.select") orelse (Op =:= "l.select")) of
+            true -> al_cdr(Args);
+            false -> case ((not (Rtn =:= nil orelse Rtn =:= [])) andalso
+                (not (Rtn =:= "rt_b_strbuf_new")) andalso
+                al_truthy(xa_word_strbuf_rt_p(Rtn))) of
+                true -> [al_nth(1, Args)];
+                false -> nil
+            end
+        end
+    end.
+
+%% True when the SSA name `m` is a variable operand of `ops` (at any depth).
+xa_air_sbf_names_p(M, Ops) ->
+    xa_air_sbf_in_p(M, xa_air_sbf_vars(Ops, nil)).
+
+%% True when `m` is an element of the list `xs`.
+xa_air_sbf_in_p(M, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= M) of
+            true -> true;
+            false -> xa_air_sbf_in_p(M, al_cdr(Xs))
+        end
+    end.
+
+%% Key of parameter `j` of block `b` in the incoming-argument map.
+xa_air_sbf_pkey(B, J) ->
+    (al_str(B) ++ (" " ++ al_str(J))).
+
+%% Map `m` with use record `u` added to the list of SSA name `n`.
+xa_air_sbf_add(M, N, U) ->
+    Old = maps:get(N, M, nil),
+    al_put(M, N, al_cons(U, case (Old =:= nil orelse Old =:= []) of
+    true -> nil;
+    false -> Old
+end)).
+
+%% True when operand worklist `stk` contains a block reference at any depth.
+xa_air_sbf_blkref_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case (not al_pairp(al_car(Stk))) of
+            true -> xa_air_sbf_blkref_p(al_cdr(Stk));
+            false -> case (al_car(al_car(Stk)) =:= 'blk-ref') of
+                true -> true;
+                false -> xa_air_sbf_blkref_p(xa_append_fast(al_car(Stk), al_cdr(Stk)))
+            end
+        end
+    end.
+
+%% Use records `(b pos kind x)` of every `var` (at any depth) of operand worklist `stk` into map `m`.
+xa_air_sbf_use_stk(Stk, B, Pos, Kind, X, M) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> M;
+        false ->
+            O = al_car(Stk),
+            case (not (is_list(O) andalso O =/= [])) of
+                true -> xa_air_sbf_use_stk(al_cdr(Stk), B, Pos, Kind, X, M);
+                false -> case ((al_car(O) =:= var) andalso al_pairp(al_cdr(O))) of
+                    true -> xa_air_sbf_use_stk(al_cdr(Stk), B, Pos, Kind, X, xa_air_sbf_add(M, al_nth(1, O), [B, Pos, Kind, X]));
+                    false -> xa_air_sbf_use_stk(xa_append_fast(O, al_cdr(Stk)), B, Pos, Kind, X, M)
+                end
+            end
+    end.
+
+%% Variable names (at any depth) of operand worklist `stk`, consed onto `acc`.
+xa_air_sbf_vars(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Stk),
+            case (not (is_list(O) andalso O =/= [])) of
+                true -> xa_air_sbf_vars(al_cdr(Stk), Acc);
+                false -> case ((al_car(O) =:= var) andalso al_pairp(al_cdr(O))) of
+                    true -> xa_air_sbf_vars(al_cdr(Stk), al_cons(al_nth(1, O), Acc));
+                    false -> xa_air_sbf_vars(xa_append_fast(O, al_cdr(Stk)), Acc)
+                end
+            end
+    end.
+
+%% Scan state `(defs uses pin)` with the arguments `args` (from index `j`) of an edge into block index `tg`: each
+%% variable gets an 'arg use `(tg . j)` and joins the incoming list of that parameter.
+xa_air_sbf_arg_uses(Args, J, Tg, B, Pos, Sc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Sc;
+        false ->
+            A = al_car(Args),
+            xa_air_sbf_arg_uses(
+                al_cdr(Args),
+                al_wrap((J + 1)),
+                Tg,
+                B,
+                Pos,
+                case (xa_air_v_op_tag(A) =:= var) of
+                    true ->
+                        [
+                            al_nth(0, Sc),
+                            xa_air_sbf_add(al_nth(1, Sc), xa_air_v_op_arg1(A), [B, Pos, arg, al_cons(Tg, J)]),
+                            xa_air_sbf_add(al_nth(2, Sc), xa_air_sbf_pkey(Tg, J), xa_air_v_op_arg1(A))
+                        ];
+                    false -> Sc
+                end
+            )
+    end.
+
+%% Scan state with the terminator operands `targs` of block `b`: jump and br targets bind arguments, and any other
+%% operand is an opaque use.
+xa_air_sbf_term_uses(Targs, B, Pos, Blkidx, Sc) ->
+    case (Targs =:= nil orelse Targs =:= []) of
+        true -> Sc;
+        false ->
+            O = al_car(Targs),
+            Tg = case ((is_list(O) andalso O =/= []) andalso (xa_air_v_op_tag(O) =:= 'blk-ref')) of
+                true -> maps:get(xa_air_v_op_arg1(O), Blkidx, nil);
+                false -> nil
+            end,
+            xa_air_sbf_term_uses(
+                al_cdr(Targs),
+                B,
+                Pos,
+                Blkidx,
+                case (Tg =:= nil orelse Tg =:= []) of
+                    true -> [al_nth(0, Sc), xa_air_sbf_use_stk([O], B, Pos, opaque, nil, al_nth(1, Sc)), al_nth(2, Sc)];
+                    false -> xa_air_sbf_arg_uses(xa_air_v_op_arg2(O), 0, Tg, B, Pos, Sc)
+                end
+            )
+    end.
+
+%% Definition records `(b -1 nil j)` of the parameters `ps` (from index `j`) of block `b` into map `m`.
+xa_air_sbf_param_defs(Ps, J, B, M) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> M;
+        false ->
+            xa_air_sbf_param_defs(
+                al_cdr(Ps),
+                al_wrap((J + 1)),
+                B,
+                al_put(M, xa_air_v_param_name(al_car(Ps)), [B, -1, nil, J])
+            )
+    end.
+
+%% Scan state with the instructions `i..n-1` of block `b`: definitions `(b i ins)` and their operand uses ('inst,
+%% or 'opaque for an instruction that names a block).
+xa_air_sbf_scan_insts(Insts, I, N, B, Sc) ->
+    case (I >= N) of
+        true -> Sc;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Args = xa_air_inst_args(Ins),
+            D = xa_air_pwf_dst(Ins),
+            xa_air_sbf_scan_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                [
+                    case (D =:= nil orelse D =:= []) of
+                        true -> al_nth(0, Sc);
+                        false -> al_put(al_nth(0, Sc), D, [B, I, Ins])
+                    end,
+                    xa_air_sbf_use_stk(
+                        Args,
+                        B,
+                        I,
+                        case al_truthy(xa_air_sbf_blkref_p(Args)) of
+                            true -> opaque;
+                            false -> inst
+                        end,
+                        Ins,
+                        al_nth(1, Sc)
+                    ),
+                    al_nth(2, Sc)
+                ]
+            )
+    end.
+
+%% Scan state `(defs uses pin)` of the blocks `b..nb-1`; terminator uses sit at position `ninsts`.
+xa_air_sbf_scan(Blocks, B, Nb, Blkidx, Sc) ->
+    case (B >= Nb) of
+        true -> Sc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            N = xa_air_v_ninsts(Insts),
+            Sc1 = xa_air_sbf_scan_insts(
+                Insts,
+                0,
+                N,
+                B,
+                [xa_air_sbf_param_defs(xa_air_blk_params(Blk), 0, B, al_nth(0, Sc)), al_nth(1, Sc), al_nth(2, Sc)]
+            ),
+            Term = xa_air_blk_term(Blk),
+            xa_air_sbf_scan(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Blkidx,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> Sc1;
+                    false -> xa_air_sbf_term_uses(xa_air_term_args(Term), B, N, Blkidx, Sc1)
+                end
+            )
+    end.
+
+%% Names the definition record `d` aliases: the alias operands of its instruction (xa-air-sbf-alias-ops), or every
+%% argument passed to a block parameter.
+xa_air_sbf_def_links(D, Pin) ->
+    case (D =:= nil orelse D =:= []) of
+        true -> nil;
+        false -> case (al_nth(1, D) =:= -1) of
+            true -> maps:get(xa_air_sbf_pkey(al_nth(0, D), al_nth(3, D)), Pin, nil);
+            false -> xa_air_sbf_vars(xa_air_sbf_alias_ops(al_nth(2, D)), nil)
+        end
+    end.
+
+%% Names the use records `us` of the SSA name `m` alias (the destination of an instruction that may return `m`, the
+%% parameter a block argument binds), consed onto `acc`.
+xa_air_sbf_use_links(M, Us, Blocks, Acc) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> Acc;
+        false ->
+            U = al_car(Us),
+            K = al_nth(2, U),
+            P = case (K =:= arg) of
+                true -> al_nth(al_cdr(al_nth(3, U)), xa_air_blk_params(al_at(Blocks, al_car(al_nth(3, U)))));
+                false -> nil
+            end,
+            Nm = case (K =:= arg) of
+                true -> case (P =:= nil orelse P =:= []) of
+                    true -> nil;
+                    false -> xa_air_v_param_name(P)
+                end;
+                false -> case ((K =:= inst) andalso al_truthy(xa_air_sbf_names_p(M, xa_air_sbf_alias_ops(al_nth(3, U))))) of
+                    true -> xa_air_pwf_dst(al_nth(3, U));
+                    false -> nil
+                end
+            end,
+            xa_air_sbf_use_links(
+                M,
+                al_cdr(Us),
+                Blocks,
+                case (Nm =:= nil orelse Nm =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Nm, Acc)
+                end
+            )
+    end.
+
+%% Class `cls` (name -> t) closed over the worklist `wl` (see xa-air-sbf-def-links and xa-air-sbf-use-links).
+xa_air_sbf_class(Wl, Cls, Defs, Uses, Pin, Blocks) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Cls;
+        false -> case maps:is_key(al_car(Wl), Cls) of
+            true -> xa_air_sbf_class(al_cdr(Wl), Cls, Defs, Uses, Pin, Blocks);
+            false -> M = al_car(Wl),
+            xa_air_sbf_class(
+                xa_append_fast(
+                    xa_air_sbf_def_links(maps:get(M, Defs, nil), Pin),
+                    xa_air_sbf_use_links(M, maps:get(M, Uses, nil), Blocks, al_cdr(Wl))
+                ),
+                al_put(Cls, M, true),
+                Defs,
+                Uses,
+                Pin,
+                Blocks
+            )
+        end
+    end.
+
+%% True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
+%% operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+xa_air_sbf_escape_p(M, U) ->
+    K = al_nth(2, U),
+    case (K =:= arg) of
+        true -> nil;
+        false -> case (not (K =:= inst)) of
+            true -> true;
+            false -> Ins = al_nth(3, U),
+            Op = xa_air_pwf_op(Ins),
+            Rtn = case (Op =:= "call.rt") of
+                true -> xa_air_v_callee_name(xa_air_inst_args(Ins));
+                false -> nil
+            end,
+            (not (al_truthy(xa_air_sbf_names_p(M, xa_air_sbf_alias_ops(Ins))) orelse
+    (Op =:= "h.is") orelse
+    (Op =:= "h.eq") orelse
+    (Op =:= "h.null") orelse
+    (Rtn =:= "rt_b_strbuf_len") orelse
+    (Rtn =:= "rt_b_strbufp") orelse
+    (Rtn =:= "rt_b_strbuf_to_str") orelse
+    (Rtn =:= "rt_fbip_strbuf_to_str")))
+        end
+    end.
+
+%% True when some use record of `us` (the uses of class member `m`) escapes.
+xa_air_sbf_any_escape_p(M, Us) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_sbf_escape_p(M, al_car(Us))) of
+            true -> true;
+            false -> xa_air_sbf_any_escape_p(M, al_cdr(Us))
+        end
+    end.
+
+%% True when some use record of `us` lies in block `x` after position `pos` (-2: anywhere in the block).
+xa_air_sbf_use_in_p(Us, X, Pos) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> nil;
+        false -> case ((al_nth(0, al_car(Us)) =:= X) andalso (al_nth(1, al_car(Us)) > Pos)) of
+            true -> true;
+            false -> xa_air_sbf_use_in_p(al_cdr(Us), X, Pos)
+        end
+    end.
+
+%% Block indices of `xs` not in the set `seen`, consed onto `acc`.
+xa_air_sbf_unseen(Xs, Seen, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> case maps:is_key(al_car(Xs), Seen) of
+            true -> xa_air_sbf_unseen(al_cdr(Xs), Seen, Acc);
+            false -> xa_air_sbf_unseen(al_cdr(Xs), al_put(Seen, al_car(Xs), true), al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% Set `seen` with the block indices of `xs` added.
+xa_air_sbf_mark(Xs, Seen) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Seen;
+        false -> xa_air_sbf_mark(al_cdr(Xs), al_put(Seen, al_car(Xs), true))
+    end.
+
+%% True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
+%% value's definition block, nil when unknown); `seen` holds the blocks already queued.
+xa_air_sbf_reach_p(Wl, Db, Us, Succ, Seen) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Wl),
+            case ((not (Db =:= nil orelse Db =:= [])) andalso (X =:= Db)) of
+                true -> xa_air_sbf_reach_p(al_cdr(Wl), Db, Us, Succ, Seen);
+                false -> case al_truthy(xa_air_sbf_use_in_p(Us, X, -2)) of
+                    true -> true;
+                    false -> Nx = xa_air_sbf_unseen(maps:get(X, Succ, nil), Seen, nil),
+                    xa_air_sbf_reach_p(xa_append_fast(Nx, al_cdr(Wl)), Db, Us, Succ, xa_air_sbf_mark(Nx, Seen))
+                end
+            end
+    end.
+
+%% True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
+%% that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
+xa_air_sbf_live_after_p(M, Sb, Si, Defs, Uses, Succ) ->
+    D = maps:get(M, Defs, nil),
+    Db = case (D =:= nil orelse D =:= []) of
+        true -> nil;
+        false -> al_nth(0, D)
+    end,
+    Us = maps:get(M, Uses, nil),
+    case ((not (Db =:= nil orelse Db =:= [])) andalso (Db =:= Sb) andalso (al_nth(1, D) > Si)) of
+        true -> nil;
+        false -> case al_truthy(xa_air_sbf_use_in_p(Us, Sb, Si)) of
+            true -> true;
+            false -> S0 = maps:get(Sb, Succ, nil),
+            xa_air_sbf_reach_p(S0, Db, Us, Succ, xa_air_sbf_mark(S0, #{}))
+        end
+    end.
+
+%% True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`.
+xa_air_sbf_members_ok_p(Ms, B, I, Defs, Uses, Succ) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_sbf_any_escape_p(al_car(Ms), maps:get(al_car(Ms), Uses, nil))) of
+            true -> nil;
+            false -> case al_truthy(xa_air_sbf_live_after_p(al_car(Ms), B, I, Defs, Uses, Succ)) of
+                true -> nil;
+                false -> xa_air_sbf_members_ok_p(al_cdr(Ms), B, I, Defs, Uses, Succ)
+            end
+        end
+    end.
+
+%% Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
+%% plus each handler block of `hl` (an exception may reach a handler from anywhere).
+xa_air_sbf_succ(Blocks, B, Nb, Blkidx, Hl, M) ->
+    case (B >= Nb) of
+        true -> M;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            R0 = xa_air_pwf_irr_insts(Insts, 0, xa_air_v_ninsts(Insts), Blkidx, #{}),
+            R1 = case (Term =:= nil orelse Term =:= []) of
+                true -> R0;
+                false -> xa_air_pwf_irr_stk(xa_air_term_args(Term), Blkidx, R0)
+            end,
+            xa_air_sbf_succ(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Blkidx,
+                Hl,
+                al_put(M, B, xa_append_fast(Hl, maps:keys(R1)))
+            )
+    end.
+
+%% Indices of the handler blocks of `b..nb-1`, consed onto `acc`.
+xa_air_sbf_handlers(Blocks, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false -> case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, B)), "handler")) of
+            true -> xa_air_sbf_handlers(Blocks, al_wrap((B + 1)), Nb, al_cons(B, Acc));
+            false -> xa_air_sbf_handlers(Blocks, al_wrap((B + 1)), Nb, Acc)
+        end
+    end.
+
+%% Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
+%% instruction `i`) that fail xa-air-sbf-members-ok-p.
+xa_air_sbf_demote(Blocks, B, Nb, I, Sc, Succ, Dem) ->
+    case (B >= Nb) of
+        true -> Dem;
+        false -> case (I >= xa_air_v_ninsts(xa_air_blk_insts(al_at(Blocks, B)))) of
+            true -> xa_air_sbf_demote(Blocks, al_wrap((B + 1)), Nb, 0, Sc, Succ, Dem);
+            false -> Ins = xa_air_v_inst_at(xa_air_blk_insts(al_at(Blocks, B)), I),
+            xa_air_sbf_demote(
+                Blocks,
+                B,
+                Nb,
+                al_wrap((I + 1)),
+                Sc,
+                Succ,
+                case (al_truthy(xa_air_sbf_site_p(Ins)) andalso
+                    (not al_truthy(xa_air_sbf_members_ok_p(
+                        maps:keys(xa_air_sbf_class(
+                            [xa_air_v_op_arg1(al_nth(1, xa_air_inst_args(Ins)))],
+                            #{},
+                            al_nth(0, Sc),
+                            al_nth(1, Sc),
+                            al_nth(2, Sc),
+                            Blocks
+                        )),
+                        B,
+                        I,
+                        al_nth(0, Sc),
+                        al_nth(1, Sc),
+                        Succ
+                    )))) of
+                    true -> al_put(Dem, xa_air_sbf_pkey(B, I), true);
+                    false -> Dem
+                end
+            )
+        end
+    end.
+
+%% The instructions `i..n-1` of block `b` (list `acc` reversed in front) with every demoted site calling the copying
+%% `rt_b_strbuf_to_str`, as a vector.
+xa_air_sbf_rw_insts(Insts, I, N, B, Dem, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            xa_air_sbf_rw_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                Dem,
+                al_cons(case maps:is_key(xa_air_sbf_pkey(B, I), Dem) of
+                    true ->
+                        xa_air_mk_inst(
+                            xa_air_inst_dsts(Ins),
+                            xa_air_inst_op(Ins),
+                            al_cons(['imm-sym', "rt_b_strbuf_to_str"], al_cdr(xa_air_inst_args(Ins))),
+                            xa_air_inst_facts(Ins),
+                            xa_air_inst_src(Ins),
+                            xa_air_inst_attrs(Ins)
+                        );
+                    false -> Ins
+                end, Acc)
+            )
+    end.
+
+%% The blocks `b..nb-1` with their demoted sites rewritten (xa-air-sbf-rw-insts), as a list.
+xa_air_sbf_rw_blocks(Blocks, B, Nb, Dem, Acc) ->
+    case (B >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            xa_air_sbf_rw_blocks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Dem,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    xa_air_sbf_rw_insts(Insts, 0, xa_air_v_ninsts(Insts), B, Dem, nil),
+                    xa_air_blk_term(Blk),
+                    xa_air_blk_attrs(Blk)
+                ), Acc)
+            )
+    end.
+
+%% Check every freeze site of AIR-H function `fn` (see the section header): a site that fails calls the copying
+%% `rt_b_strbuf_to_str` instead. A function without a site is returned unchanged after one scan.
+xa_air_sbf_fn(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+        true -> al_len(Blocks);
+        false -> 0
+    end,
+    case (not al_truthy(xa_air_sbf_any_p(Blocks, 0, Nb, 0))) of
+        true -> Fn;
+        false ->
+            Blkidx = xa_air_fn_blkidx(Fn),
+            Sc = xa_air_sbf_scan(Blocks, 0, Nb, Blkidx, [#{}, #{}, #{}]),
+            Succ = xa_air_sbf_succ(Blocks, 0, Nb, Blkidx, xa_air_sbf_handlers(Blocks, 0, Nb, nil), #{}),
+            Dem = xa_air_sbf_demote(Blocks, 0, Nb, 0, Sc, Succ, #{}),
+            case (al_len(Dem) =:= 0) of
+                true -> Fn;
+                false -> xa_air_opt_rebuild_fn(Fn, xa_air_list_to_vec(xa_air_sbf_rw_blocks(Blocks, 0, Nb, Dem, nil)))
+            end
     end.
 
 %% Alien semantics helpers
@@ -1496,6 +2576,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

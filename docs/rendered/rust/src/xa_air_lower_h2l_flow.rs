@@ -3961,9 +3961,10 @@ pub fn xa_air_h2l_vs_leave(b: Val, st: Val) -> Val {
     }
 }
 
-/// Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
-/// elision, lower all blocks, and rebuild indices.
-pub fn xa_air_h2l_fn_with_data(fn_: Val, data_map: Val) -> Val {
+/// Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
+/// (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
+    let fn_ = xa_air_sbf_fn(fn0);
     let fparams = xa_air_fn_params(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();

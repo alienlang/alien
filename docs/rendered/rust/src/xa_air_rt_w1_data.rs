@@ -10550,13 +10550,14 @@ pub fn xa_air_rt_w1d_routines() -> Val {
     let __th_2 = xa_append_fast(xa_air_rt_w1d_map_routines(), __th_1);
     let __th_3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), __th_2);
     let __th_4 = xa_append_fast(xa_air_rt_w1d_vec_make_routines(), __th_3);
-    let __th_5 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), __th_4);
-    let __th_6 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), __th_5);
-    let __th_7 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), __th_6);
-    let __th_8 = xa_append_fast(xa_air_rt_w1d_beam(), __th_7);
-    let __th_9 = xa_append_fast(xa_air_rt_w1d_rng(), __th_8);
-    let __th_10 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), __th_9);
-    let __th_11 = xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_10);
-    xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_11)
+    let __th_5 = xa_append_fast(xa_air_rt_w1d_strbuf_freeze_routines(), __th_4);
+    let __th_6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), __th_5);
+    let __th_7 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), __th_6);
+    let __th_8 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), __th_7);
+    let __th_9 = xa_append_fast(xa_air_rt_w1d_beam(), __th_8);
+    let __th_10 = xa_append_fast(xa_air_rt_w1d_rng(), __th_9);
+    let __th_11 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), __th_10);
+    let __th_12 = xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_11);
+    xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_12)
 }
 

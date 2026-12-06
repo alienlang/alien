@@ -3999,10 +3999,11 @@ function xaAirH2lVsLeave(b, st) {
 }
 
 /**
- * Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
- * elision, lower all blocks, and rebuild indices.
+ * Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
+ * (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
  */
-function xaAirH2lFnWithData(fn, dataMap) {
+function xaAirH2lFnWithData(fn0, dataMap) {
+  const fn = xaAirSbfFn(fn0);
   const fparams = xaAirFnParams(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
