@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 15 structs | 60 effectful]
+// [Alien pure view (go) | 112 fns, 15 structs | 60 effectful]
 // effects: spawn=2
 package acr_observer
 
@@ -324,22 +324,19 @@ func makeObsinternals(deadQueueLen int64, supDeadCount int64, supDeadQueueLen in
 	return ObsInternals{DeadQueueLen: deadQueueLen, SupDeadCount: supDeadCount, SupDeadQueueLen: supDeadQueueLen, MonitoredCount: monitoredCount}
 }
 
-// Opaque HTTP server handle map returned by lib/acr_http.aln.
-type HttpSrvHandle = map[AlSym]any /* int64 | ObsTargetPid */
-
 // Running observer instance handle returned by observer-start / observer-start-opts. router is the
 // stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
 type Observer struct {
 	Router AlPid[ObsCmd]
 	HttpPort int64
 	WsPort int64
-	HttpSrv HttpSrvHandle
+	HttpSrv http.Httpserverhandle
 	WsSrv *ws.Wsserver
 	Opts ObsOpts
 	KillToken string
 }
 
-func makeObserver(router AlPid[ObsCmd], httpPort int64, wsPort int64, httpSrv HttpSrvHandle, wsSrv *ws.Wsserver, opts ObsOpts, killToken string) Observer {
+func makeObserver(router AlPid[ObsCmd], httpPort int64, wsPort int64, httpSrv http.Httpserverhandle, wsSrv *ws.Wsserver, opts ObsOpts, killToken string) Observer {
 	return Observer{Router: router, HttpPort: httpPort, WsPort: wsPort, HttpSrv: httpSrv, WsSrv: wsSrv, Opts: opts, KillToken: killToken}
 }
 
@@ -2981,9 +2978,9 @@ func renderDashboardHtml(opts ObsOpts, wsPort int64, killToken string) string {
 	)
 }
 
-// Build an HTTP response map with standard security headers and JSON content-type.
+// Build an HTTP response record with standard security headers and JSON content-type.
 // local
-func httpJsonResp[W any](status int64, body string) map[AlSym]W {
+func httpJsonResp(status int64, body string) http.Httpresp {
 	return http.acrHttpResponse(
 		status,
 		map[any]any{"content-type": "application/json; charset=utf-8", "cache-control": "no-store"},
@@ -2991,9 +2988,9 @@ func httpJsonResp[W any](status int64, body string) map[AlSym]W {
 	)
 }
 
-// Build an HTML HTTP response map with XSS-safe headers.
+// Build an HTML HTTP response record with XSS-safe headers.
 // local
-func httpHtmlResp[W any](status int64, body string) map[AlSym]W {
+func httpHtmlResp(status int64, body string) http.Httpresp {
 	return http.acrHttpResponse(
 		status,
 		map[any]any{"content-type": "text/html; charset=utf-8", "cache-control": "no-store"},
@@ -3001,12 +2998,12 @@ func httpHtmlResp[W any](status int64, body string) map[AlSym]W {
 	)
 }
 
-// Extract string field k from an HTTP request map with "" fallback.
+// Extract lowercase HTTP header hname from request record req, returning "" if absent.
 // local
-func reqStr[V any](req0 map[AlSym]V, k AlSym) string {
-	req := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
-	if alHas(req, k) {
-		val := alGet(req, k)
+func reqHeader(req http.Httpreq, hname string) string {
+	hdrs := alGet(req, alSym(":headers"))
+	if alHas(hdrs, hname) {
+		val := alGet(hdrs, hname)
 		if stringp(val) {
 			return val
 		} else {
@@ -3017,42 +3014,16 @@ func reqStr[V any](req0 map[AlSym]V, k AlSym) string {
 	}
 }
 
-// Extract lowercase HTTP header hname from request map req0, returning "" if absent.
+// Report whether request record req carries header hname at all, so an empty value is told apart from absence.
 // local
-func reqHeader[V any](req0 map[AlSym]V, hname string) string {
-	req := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
-	if alHas(req, alSym(":headers")) {
-		hdrs := alGet(req, alSym(":headers"))
-		if (mapp(hdrs) && alHas(hdrs, hname)) {
-			val := alGet(hdrs, hname)
-			if stringp(val) {
-				return val
-			} else {
-				return ""
-			}
-		} else {
-			return ""
-		}
-	} else {
-		return ""
-	}
-}
-
-// Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
-// local
-func reqHasHeader[V any](req0 map[AlSym]V, hname string) bool {
-	req := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
-	return (alHas(req, alSym(":headers")) &&
-		alTruthy(func() any {
-			hdrs := alGet(req, alSym(":headers"))
-			return (mapp(hdrs) && alHas(hdrs, hname))
-		}()))
+func reqHasHeader(req http.Httpreq, hname string) bool {
+	return alHas(alGet(req, alSym(":headers")), hname)
 }
 
 // Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
 // local
 // !caps: (!actors !try)
-func httpJsonRpcResp[W any](engine AlPid[ObsCmd], ref int64, cmd ObsCmd) map[AlSym]W {
+func httpJsonRpcResp(engine AlPid[ObsCmd], ref int64, cmd ObsCmd) http.Httpresp {
 	body := rpcJsonOpt(engine, ref, cmd, 1500)
 	if (body == nil) {
 		return httpJsonResp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
@@ -3064,7 +3035,7 @@ func httpJsonRpcResp[W any](engine AlPid[ObsCmd], ref int64, cmd ObsCmd) map[AlS
 // Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
 // local
 // !caps: (!io !actors !try)
-func handleHttpKill[W any](engine AlPid[ObsCmd], opts ObsOpts, killToken string, query string, origin string, reqTok string) map[AlSym]W {
+func handleHttpKill(engine AlPid[ObsCmd], opts ObsOpts, killToken string, query string, origin string, reqTok string) http.Httpresp {
 	if (!alTruthy(obsoptsAllowKill(opts))) {
 		return httpJsonResp(403, "{\"ok\":false,\"error\":\"kill_disabled\"}")
 	} else if (!alTruthy(originLoopbackSyntaxP(origin))) {
@@ -3113,10 +3084,10 @@ func handleHttpKill[W any](engine AlPid[ObsCmd], opts ObsOpts, killToken string,
 // A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
 // local
 // !caps: (!io !actors !try)
-func obsHttpDispatch[V any, W any](engine AlPid[ObsCmd], opts ObsOpts, killToken string, htmlBody string, req map[AlSym]V) map[AlSym]W {
-	method := reqStr(req, alSym(":method"))
-	path := reqStr(req, alSym(":path"))
-	query := reqStr(req, alSym(":query"))
+func obsHttpDispatch(engine AlPid[ObsCmd], opts ObsOpts, killToken string, htmlBody string, req http.Httpreq) http.Httpresp {
+	method := alGet(req, alSym(":method"))
+	path := alGet(req, alSym(":path"))
+	query := alGet(req, alSym(":query"))
 	if (!(alTruthy(hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host"))))) {
 		return httpJsonResp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
 	} else if (alEqual(method, "GET") && alEqual(path, "/")) {
@@ -3427,10 +3398,13 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 			htmlBody := renderDashboardHtml(opts, wport, activeToken)
 			httpSrv := http.acrHttpStart(
 				port,
-				func(req any) any {
+				func(req http.Httpreq) http.Httpresp {
 					return obsHttpDispatch(router, opts, activeToken, htmlBody, req)
 				},
-				map[any]any{alSym(":read-timeout-ms"): obsoptsReadTimeoutMs(opts)},
+				func() any {
+					var hopts http.Httpstartopts = map[any]any{alSym(":read-timeout-ms"): obsoptsReadTimeoutMs(opts)}
+					return hopts
+				}(),
 			)
 			if (httpSrv == nil) {
 				sref := nextRpcRef()
@@ -3477,9 +3451,8 @@ func observerStop(o Observer) bool {
 	me := self()
 	wsSrv := observerWsSrv(o)
 	router := observerRouter(o)
-	hs := func() any { if (0 == 1) { return alSym("hs") }; return observerHttpSrv(o) }()
 	sref := nextRpcRef()
-	http.acrHttpStop(hs)
+	http.acrHttpStop(observerHttpSrv(o))
 	if (wsSrv == nil) {
 		_ = nil
 	} else {

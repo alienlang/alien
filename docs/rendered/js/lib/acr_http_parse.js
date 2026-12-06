@@ -1,6 +1,8 @@
-// [Alien pure view (js) | 93 fns, 2 structs | 21 effectful]
+// [Alien pure view (js) | 92 fns, 2 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
+function cons(a, b) { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -64,13 +66,22 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_parse
 
-// export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 // import acr_net as net
 
 // import acr_tls as tls
 
 // import acr_http_tls_buf
+
+/** Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list. */
+/** @typedef {ReadonlyMap<string, (string | readonly string[])>} AcrHttpParse__HttpHeaders */
+
+/** Per-server HTTP/1.1 connection and framing configuration. */
+/** @typedef {Map<symbol, *>} AcrHttpParse__HttpCfg */
+
+/** Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers. */
+/** @typedef {Map<symbol, *>} AcrHttpParse__HttpParseReq */
 
 /**
  * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
@@ -814,17 +825,18 @@ function acr_http_parse__dupChunksLoop(revExtras, acc) {
  * a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
  */
 // local
-/** @template V @param {ReadonlyMap<string, V>} acc0 @param {ReadonlyMap<string, readonly string[]>} dups @param {readonly string[]} keys @returns {ReadonlyMap<string, V>} */
-function acr_http_parse__mergeDupsLoop(acc0, dups, keys) {
-  const acc = ((0n === 1n) ? sym("acc") : acc0);
+/** @param {AcrHttpParse__HttpHeaders} acc @param {ReadonlyMap<string, readonly string[]>} dups @param {readonly string[]} keys @returns {AcrHttpParse__HttpHeaders} */
+function acr_http_parse__mergeDupsLoop(acc, dups, keys) {
   if ((keys === null)) {
     return acc;
   } else {
     const k = head(keys);
+    const cur = (acc.get(k) ?? null);
+    const first = (stringp(cur) ? cur : "");
     const nv = (
       al_equal(k, "set-cookie")
-        ? cons((acc.get(k) ?? null), reverse((dups.get(k) ?? null)))
-        : bytesConcat(cons((acc.get(k) ?? null), acr_http_parse__dupChunksLoop((dups.get(k) ?? null), null)))
+        ? cons(first, reverse((dups.get(k) ?? null)))
+        : bytesConcat(cons(first, acr_http_parse__dupChunksLoop((dups.get(k) ?? null), null)))
     );
     return acr_http_parse__mergeDupsLoop(mapPut(acc, k, nv), dups, tail(keys));
   }
@@ -838,7 +850,7 @@ function acr_http_parse__mergeDupsLoop(acc0, dups, keys) {
  * rejects duplicate Host fields on requests.
  */
 // local
-/** @param {string} raw @param {bigint} pos @param {bigint} n @param {ReadonlyMap<string, string>} acc @param {ReadonlyMap<string, readonly string[]>} dups @param {bigint} ndups @param {boolean} rejectDupHost @returns {(ReadonlyMap<string, string> | null)} */
+/** @param {string} raw @param {bigint} pos @param {bigint} n @param {AcrHttpParse__HttpHeaders} acc @param {ReadonlyMap<string, readonly string[]>} dups @param {bigint} ndups @param {boolean} rejectDupHost @returns {(AcrHttpParse__HttpHeaders | null)} */
 function acr_http_parse__parseHeadersLoop(raw, pos, n, acc, dups, ndups, rejectDupHost) {
   if ((pos >= n)) {
     if ((ndups === 0n)) {
@@ -1046,9 +1058,10 @@ function acr_http_parse__headerHasTokenCiP(val, targetLower) {
 
 /** Determines whether an HTTP connection should be kept alive given version and lowercased headers. */
 // local
-/** @param {string} version @param {ReadonlyMap<string, string>} headers @returns {boolean} */
+/** @param {string} version @param {AcrHttpParse__HttpHeaders} headers @returns {boolean} */
 function acr_http_parse__shouldKeepAliveP(version, headers) {
-  const conn = (headers.has("connection") ? (headers.get("connection") ?? null) : "");
+  const conn0 = (headers.has("connection") ? (headers.get("connection") ?? null) : "");
+  const conn = (stringp(conn0) ? conn0 : "");
   if ((al_len(conn) === 0n)) {
     return al_bool((!(al_equal(version, "HTTP/1.0"))));
   } else if ((al_equal(conn, "keep-alive") || al_equal(conn, "Keep-Alive"))) {
@@ -1259,11 +1272,15 @@ function acr_http_parse__targetAuthorityP(method, path) {
  * may carry an explicitly empty value. The header parser has already removed outer OWS.
  */
 // local
-/** @param {string} version @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @returns {boolean} */
+/** @param {string} version @param {string} method @param {string} path @param {AcrHttpParse__HttpHeaders} headers @returns {boolean} */
 function acr_http_parse__requestHostOkP(version, method, path, headers) {
   const host = (headers.get("host") ?? null);
-  if ((host === null)) {
-    return al_equal(version, "HTTP/1.0");
+  if ((!stringp(host))) {
+    if ((host === null)) {
+      return al_equal(version, "HTTP/1.0");
+    } else {
+      return null;
+    }
   } else {
     const n = al_len(host);
     if ((n === 0n)) {
@@ -1968,7 +1985,7 @@ function acr_http_parse__httpHeaderHasTokenCiP(val, targetLower) {
 }
 
 /** Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p). */
-/** @param {string} version @param {ReadonlyMap<string, string>} headers @returns {boolean} */
+/** @param {string} version @param {AcrHttpParse__HttpHeaders} headers @returns {boolean} */
 function acr_http_parse__httpShouldKeepAliveP(version, headers) {
   return acr_http_parse__shouldKeepAliveP(version, headers);
 }
@@ -1980,7 +1997,7 @@ function acr_http_parse__httpHeadFramingOkP(blk) {
 }
 
 /** Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers. */
-/** @param {string} raw @param {bigint} pos @param {bigint} n @returns {(ReadonlyMap<string, string> | null)} */
+/** @param {string} raw @param {bigint} pos @param {bigint} n @returns {(AcrHttpParse__HttpHeaders | null)} */
 function acr_http_parse__httpParseHeaders(raw, pos, n) {
   return acr_http_parse__parseHeadersLoop(raw, pos, n, new Map(), new Map(), 0n, null);
 }
@@ -1997,23 +2014,12 @@ function acr_http_parse__httpReadChunked(fd, buf, maxBody, timeoutMs) {
   return acr_http_parse__readChunkedLoop(fd, buf, maxBody, timeoutMs, 0n, null);
 }
 
-/**
- * Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
- * to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
- */
-// local
-/** @template U, V @param {ReadonlyMap<string, U>} m @returns {ReadonlyMap<string, V>} */
-function acr_http_parse__hrec(m) {
-  const e = ((0n === 1n) ? sym("hrec") : m);
-  return e;
-}
-
 /** Request result carries a cursor into the unread buffer and whether the complete head can be reused. */
-/** @template V @typedef {[string, string, (ReadonlyMap<string, V> | null), string, bigint, boolean]} AcrHttpParse__TcpReq */
+/** @typedef {[string, string, (AcrHttpParse__HttpParseReq | null), string, bigint, boolean]} AcrHttpParse__TcpReq */
 
 /** Reports a framing failure without retaining the rejected input. */
 // local
-/** @template V @param {string} tag @param {string} detail @returns {AcrHttpParse__TcpReq<V>} */
+/** @param {string} tag @param {string} detail @returns {AcrHttpParse__TcpReq} */
 function acr_http_parse__tcpReqError(tag, detail) {
   return [tag, detail, null, "", 0n, null];
 }
@@ -2046,7 +2052,7 @@ function acr_http_parse__readTcpRequestBody(fd, rest, te, cl, maxBody, timeoutMs
 
 /** Validates a delimited head and copies the unread suffix only for a framed body. */
 // local
-/** @template V @param {bigint} fd @param {string} raw @param {bigint} base @param {bigint} end @param {bigint} rdTmo @param {ReadonlyMap<string, bigint>} cfg @caps !io @returns {AcrHttpParse__TcpReq<V>} */
+/** @param {bigint} fd @param {string} raw @param {bigint} base @param {bigint} end @param {bigint} rdTmo @param {AcrHttpParse__HttpCfg} cfg @caps !io @returns {AcrHttpParse__TcpReq} */
 function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, cfg) {
   const rlineEnd = stringFind(raw, "\r\n", base);
   const rl = acr_http_parse__parseRequestLineRange(raw, base, rlineEnd);
@@ -2064,14 +2070,16 @@ function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, cfg) {
   } else {
     const method = al_at(rl, 1n);
     const version = al_at(rl, 4n);
-    const te = (headers.get("transfer-encoding") ?? null);
+    const te0 = (headers.get("transfer-encoding") ?? null);
+    const te = (stringp(te0) ? te0 : null);
     const hasTe = al_bool((!(te === null)));
     const ka = (
       (al_truthy(hasTe) && al_equal(version, "HTTP/1.0"))
         ? null
         : acr_http_parse__shouldKeepAliveP(version, headers)
     );
-    const cl = (headers.get("content-length") ?? null);
+    const cl0 = (headers.get("content-length") ?? null);
+    const cl = (stringp(cl0) ? cl0 : null);
     const framed = (al_truthy(hasTe) ? hasTe : al_bool((!(cl === null))));
     const next = al_wrap((end + 4n));
     const br = (
@@ -2085,7 +2093,7 @@ function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, cfg) {
       return [
         sym("ok"),
         "",
-        acr_http_parse__hrec(new Map([
+        new Map([
           [sym(":method"), method],
           [sym(":path"), al_at(rl, 2n)],
           [sym(":query"), al_at(rl, 3n)],
@@ -2095,7 +2103,7 @@ function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, cfg) {
           [sym(":fd"), fd],
           [sym(":keep-alive"), ka],
           [sym(":write-timeout-ms"), (cfg.get(sym(":write-timeout-ms")) ?? null)]
-        ])),
+        ]),
         ((br === null) ? raw : al_at(br, 2n)),
         ((br === null) ? next : 0n),
         (
@@ -2122,7 +2130,7 @@ function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, cfg) {
 }
 
 /** Delimits the current request and dispatches it to the strict parser without copying the head. */
-/** @template V @param {bigint} fd @param {string} buf @param {bigint} start @param {ReadonlyMap<string, bigint>} cfg @caps !io @returns {AcrHttpParse__TcpReq<V>} */
+/** @param {bigint} fd @param {string} buf @param {bigint} start @param {AcrHttpParse__HttpCfg} cfg @caps !io @returns {AcrHttpParse__TcpReq} */
 function acr_http_parse__readHttpRequest(fd, buf, start, cfg) {
   const rdTmo = (cfg.get(sym(":read-timeout-ms")) ?? null);
   const hr = acr_http_parse__readHeaderRange(fd, buf, start, (cfg.get(sym(":max-header-bytes")) ?? null), rdTmo, start);
@@ -2137,7 +2145,7 @@ function acr_http_parse__readHttpRequest(fd, buf, start, cfg) {
  * Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
  * or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
  */
-/** @template V @param {tls.Tlsconnection} conn @param {string} buf @param {ReadonlyMap<string, bigint>} cfg @caps !io @returns {[string, string, (ReadonlyMap<string, V> | null), string, tls.Tlsconnection]} */
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {AcrHttpParse__HttpCfg} cfg @caps !io @returns {[string, string, (AcrHttpParse__HttpParseReq | null), string, tls.Tlsconnection]} */
 function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
   const maxHdr = (cfg.get(sym(":max-header-bytes")) ?? null);
   const maxBody = (cfg.get(sym(":max-body-bytes")) ?? null);
@@ -2185,7 +2193,8 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
           ? null
           : acr_http_parse__shouldKeepAliveP(version, headers)
       );
-      const te = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+      const te0 = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+      const te = (stringp(te0) ? te0 : "");
       const hasCl = al_bool(headers.has("content-length"));
       if ((al_truthy(hasTe) && al_truthy(hasCl))) {
         return [sym("bad-request"), "conflicting transfer-encoding and content-length", null, "", c1];
@@ -2211,7 +2220,7 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
             return [
               sym("ok"),
               "",
-              acr_http_parse__hrec(new Map([
+              new Map([
                 [sym(":method"), method],
                 [sym(":path"), path],
                 [sym(":query"), query],
@@ -2222,7 +2231,7 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
                 [sym(":tls-conn"), c2],
                 [sym(":keep-alive"), ka],
                 [sym(":write-timeout-ms"), wrTmo]
-              ])),
+              ]),
               rest1,
               c2
             ];
@@ -2230,7 +2239,8 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
           return null;
         }
       } else if (al_truthy(hasCl)) {
-        const cl = acr_http_parse__parseNonnegInt((headers.get("content-length") ?? null));
+        const cl0 = (headers.get("content-length") ?? null);
+        const cl = (stringp(cl0) ? acr_http_parse__parseNonnegInt(cl0) : -1n);
         if ((cl < 0n)) {
           return [sym("bad-request"), "invalid content-length", null, "", c1];
         } else if ((cl > maxBody)) {
@@ -2254,7 +2264,7 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
             return [
               sym("ok"),
               "",
-              acr_http_parse__hrec(new Map([
+              new Map([
                 [sym(":method"), method],
                 [sym(":path"), path],
                 [sym(":query"), query],
@@ -2265,7 +2275,7 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
                 [sym(":tls-conn"), c2],
                 [sym(":keep-alive"), ka],
                 [sym(":write-timeout-ms"), wrTmo]
-              ])),
+              ]),
               rest1,
               c2
             ];
@@ -2276,7 +2286,7 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
         return [
           sym("ok"),
           "",
-          acr_http_parse__hrec(new Map([
+          new Map([
             [sym(":method"), method],
             [sym(":path"), path],
             [sym(":query"), query],
@@ -2287,7 +2297,7 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
             [sym(":tls-conn"), c1],
             [sym(":keep-alive"), ka],
             [sym(":write-timeout-ms"), wrTmo]
-          ])),
+          ]),
           rest0,
           c1
         ];

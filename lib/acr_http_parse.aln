@@ -5,7 +5,10 @@
 ;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
 
 (module acr_http_parse
-  (export TcpReq
+  (export HttpHeaders
+          HttpCfg
+          HttpParseReq
+          TcpReq
           RdRes
           StatusLine
           HdrState
@@ -45,6 +48,30 @@
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_http_tls_buf)
+
+  ;; Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
+  (type HttpHeaders (map str (or str (list str))))
+
+  ;; Per-server HTTP/1.1 connection and framing configuration.
+  (type HttpCfg
+    (record (:read-timeout-ms i64)
+            (:write-timeout-ms i64)
+            (:max-header-bytes i64)
+            (:max-body-bytes i64)
+            (:max-keep-alive-requests i64)))
+
+  ;; Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers.
+  (type HttpParseReq
+    (record (:method str)
+            (:path str)
+            (:query str)
+            (:version str)
+            (:headers HttpHeaders)
+            (:body str)
+            (:fd i64)
+            (:keep-alive bool)
+            (:write-timeout-ms i64)
+            (:tls-conn :opt tls/TLSConnection)))
 
   ;; Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
   ;; detail), and rest the bytes already buffered past them.
@@ -383,23 +410,24 @@
 
   ;; Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
   ;; a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
-  (def- (merge-dups-loop v) ((acc0 (map str v)) (dups (map str (list str))) (keys (list str))) -> (map str v)
-    (let ((acc (if (fx= 0 1) 'acc acc0)))
-      (if (null keys)
-        acc
-        (let* ((k (car keys))
-               (nv (if (equal k "set-cookie")
-                     (cons (get acc k) (reverse (get dups k)))
-                     (bytes-concat (cons (get acc k) (dup-chunks-loop (get dups k) nil))))))
-          (merge-dups-loop (put acc k nv) dups (cdr keys))))))
+  (def- merge-dups-loop ((acc HttpHeaders) (dups (map str (list str))) (keys (list str))) -> HttpHeaders
+    (if (null keys)
+      acc
+      (let* ((k (car keys))
+             (cur (get acc k))
+             (first (if (stringp cur) cur ""))
+             (nv (if (equal k "set-cookie")
+                   (cons first (reverse (get dups k)))
+                   (bytes-concat (cons first (dup-chunks-loop (get dups k) nil))))))
+        (merge-dups-loop (put acc k nv) dups (cdr keys)))))
 
   ;; Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
   ;; fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
   ;; Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
   ;; non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
   ;; rejects duplicate Host fields on requests.
-  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str)) (dups (map str (list str)))
-                            (ndups i64) (reject-dup-host bool)) -> (? (map str str))
+  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc HttpHeaders) (dups (map str (list str)))
+                            (ndups i64) (reject-dup-host bool)) -> (? HttpHeaders)
     (if (fx>= pos n)
       (if (fx= ndups 0) acc (merge-dups-loop acc dups (map-keys dups)))
       (let* ((crlf (string-find raw "\r\n" pos))
@@ -521,8 +549,9 @@
     (header-has-token-ci-loop val 0 (len val) target-lower))
 
   ;; Determines whether an HTTP connection should be kept alive given version and lowercased headers.
-  (def- should-keep-alive-p ((version str) (headers (map str str))) -> bool
-    (let ((conn (if (has headers "connection") (get headers "connection") "")))
+  (def- should-keep-alive-p ((version str) (headers HttpHeaders)) -> bool
+    (let* ((conn0 (if (has headers "connection") (get headers "connection") ""))
+           (conn (if (stringp conn0) conn0 "")))
       (cond
         ((fx= (len conn) 0) (not (equal version "HTTP/1.0")))
         ((or (equal conn "keep-alive") (equal conn "Keep-Alive")) t)
@@ -590,10 +619,10 @@
 
   ;; Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
   ;; may carry an explicitly empty value. The header parser has already removed outer OWS.
-  (def- request-host-ok-p ((version str) (method str) (path str) (headers (map str str))) -> bool
+  (def- request-host-ok-p ((version str) (method str) (path str) (headers HttpHeaders)) -> bool
     (let ((host (get headers "host")))
-      (if (null host)
-        (equal version "HTTP/1.0")
+      (if (not (stringp host))
+        (if (null host) (equal version "HTTP/1.0") nil)
         (let ((n (len host)))
           (cond
             ((fx= n 0) (not (target-authority-p method path)))
@@ -994,7 +1023,7 @@
     (header-has-token-ci-p val target-lower))
 
   ;; Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p).
-  (def http-should-keep-alive-p ((version str) (headers (map str str))) -> bool
+  (def http-should-keep-alive-p ((version str) (headers HttpHeaders)) -> bool
     (should-keep-alive-p version headers))
 
   ;; True when an HTTP head block has no NUL byte and no bare CR or bare LF (exported head-framing-ok-p).
@@ -1002,7 +1031,7 @@
     (head-framing-ok-p blk))
 
   ;; Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
-  (def http-parse-headers ((raw str) (pos i64) (n i64)) -> (? (map str str))
+  (def http-parse-headers ((raw str) (pos i64) (n i64)) -> (? HttpHeaders)
     (parse-headers-loop raw pos n (map) (map) 0 nil))
 
   ;; Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
@@ -1017,17 +1046,11 @@
   ;; Server Request Readers (plain TCP cursor reader and TLS 1.3 reader)
   ;; ---------------------------------------------------------------------------
 
-  ;; Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-  ;; to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-  (def- (hrec u v) ((m (map sym u))) -> (map sym v)
-    (let ((e (if (fx= 0 1) 'hrec m)))
-      e))
-
   ;; Request result carries a cursor into the unread buffer and whether the complete head can be reused.
-  (type (TcpReq v) (tuple sym str (? (map sym v)) str i64 bool))
+  (type TcpReq (tuple sym str (? HttpParseReq) str i64 bool))
 
   ;; Reports a framing failure without retaining the rejected input.
-  (def- (tcp-req-error v) ((tag sym) (detail str)) -> (TcpReq v)
+  (def- tcp-req-error ((tag sym) (detail str)) -> TcpReq
     (vec tag detail nil "" 0 nil))
 
   ;; Resolves framing before reading a request body. An empty field still counts as present.
@@ -1049,8 +1072,8 @@
       (t (vec 'ok "" rest))))
 
   ;; Validates a delimited head and copies the unread suffix only for a framed body.
-  (def- (parse-tcp-request v) ((fd i64) (raw str) (base i64) (end i64)
-                              (rd-tmo i64) (cfg (map sym i64))) -> (TcpReq v) !io
+  (def- parse-tcp-request ((fd i64) (raw str) (base i64) (end i64)
+                           (rd-tmo i64) (cfg HttpCfg)) -> TcpReq !io
     (let* ((rline-end (string-find raw "\r\n" base))
            (rl (parse-request-line-range raw base rline-end))
            (headers (if (eq (at rl 0) 'ok)
@@ -1064,13 +1087,15 @@
         (t
          (let* ((method (at rl 1))
                 (version (at rl 4))
-                (te (get headers "transfer-encoding"))
+                (te0 (get headers "transfer-encoding"))
+                (te (if (stringp te0) te0 nil))
                 (has-te (not (null te)))
                 ;; RFC 9112 Section 6.1: an HTTP/1.0 request with Transfer-Encoding must close after responding.
                 (ka (if (and has-te (equal version "HTTP/1.0"))
                       nil
                       (should-keep-alive-p version headers)))
-                (cl (get headers "content-length"))
+                (cl0 (get headers "content-length"))
+                (cl (if (stringp cl0) cl0 nil))
                 (framed (or has-te (not (null cl))))
                 (next (fx+ end 4))
                 (br (if framed
@@ -1079,15 +1104,15 @@
            (if (and (not (null br)) (not (eq (at br 0) 'ok)))
              (tcp-req-error (if (eq (at br 0) 'body-too-large) 'body-too-large 'bad-request) (at br 1))
              (vec 'ok ""
-                  (hrec (map ':method method ':path (at rl 2) ':query (at rl 3) ':version version
-                             ':headers headers ':body (if (null br) "" (at br 1)) ':fd fd
-                             ':keep-alive ka ':write-timeout-ms (get cfg ':write-timeout-ms)))
+                  (map ':method method ':path (at rl 2) ':query (at rl 3) ':version version
+                       ':headers headers ':body (if (null br) "" (at br 1)) ':fd fd
+                       ':keep-alive ka ':write-timeout-ms (get cfg ':write-timeout-ms))
                   (if (null br) raw (at br 2)) (if (null br) next 0)
                   (and (not framed) ka (fx= base 0) (fx<= next 256) (fx= next (len raw))
                        (equal version "HTTP/1.1") (or (equal method "GET") (equal method "HEAD"))))))))))
 
   ;; Delimits the current request and dispatches it to the strict parser without copying the head.
-  (def (read-http-request v) ((fd i64) (buf str) (start i64) (cfg (map sym i64))) -> (TcpReq v) !io
+  (def read-http-request ((fd i64) (buf str) (start i64) (cfg HttpCfg)) -> TcpReq !io
     (let* ((rd-tmo (get cfg ':read-timeout-ms))
            (hr (read-header-range fd buf start (get cfg ':max-header-bytes) rd-tmo start)))
       (if (eq (at hr 0) 'ok)
@@ -1096,8 +1121,8 @@
 
   ;; Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
   ;; or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
-  (def (tls-read-http-request v) ((conn tls/TLSConnection) (buf str) (cfg (map sym i64)))
-                                  -> (tuple sym str (? (map sym v)) str tls/TLSConnection) !io
+  (def tls-read-http-request ((conn tls/TLSConnection) (buf str) (cfg HttpCfg))
+                             -> (tuple sym str (? HttpParseReq) str tls/TLSConnection) !io
     (let ((max-hdr (get cfg ':max-header-bytes))
           (max-body (get cfg ':max-body-bytes))
           (rd-tmo (get cfg ':read-timeout-ms))
@@ -1132,7 +1157,8 @@
                      (ka (if (and has-te (equal version "HTTP/1.0"))
                            nil
                            (should-keep-alive-p version headers)))
-                     (te (if has-te (get headers "transfer-encoding") ""))
+                     (te0 (if has-te (get headers "transfer-encoding") ""))
+                     (te (if (stringp te0) te0 ""))
                      (has-cl (has headers "content-length")))
                 (cond
                   ((and has-te has-cl)
@@ -1145,12 +1171,13 @@
                        ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
                        ((TlsBufOk c2 body rest1)
                         (vec 'ok ""
-                             (hrec (map ':method method ':path path ':query query ':version version
-                                        ':headers headers ':body body ':fd -1 ':tls-conn c2
-                                        ':keep-alive ka ':write-timeout-ms wr-tmo))
+                             (map ':method method ':path path ':query query ':version version
+                                  ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                  ':keep-alive ka ':write-timeout-ms wr-tmo)
                              rest1 c2)))))
                   (has-cl
-                   (let ((cl (parse-nonneg-int (get headers "content-length"))))
+                   (let* ((cl0 (get headers "content-length"))
+                          (cl (if (stringp cl0) (parse-nonneg-int cl0) -1)))
                      (cond
                        ((fx< cl 0) (vec 'bad-request "invalid content-length" nil "" c1))
                        ((fx> cl max-body) (vec 'body-too-large "body too large" nil "" c1))
@@ -1160,13 +1187,13 @@
                           ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
                           ((TlsBufOk c2 body rest1)
                            (vec 'ok ""
-                                (hrec (map ':method method ':path path ':query query ':version version
-                                           ':headers headers ':body body ':fd -1 ':tls-conn c2
-                                           ':keep-alive ka ':write-timeout-ms wr-tmo))
+                                (map ':method method ':path path ':query query ':version version
+                                     ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                     ':keep-alive ka ':write-timeout-ms wr-tmo)
                                 rest1 c2)))))))
                   (t
                    (vec 'ok ""
-                        (hrec (map ':method method ':path path ':query query ':version version
-                                   ':headers headers ':body "" ':fd -1 ':tls-conn c1
-                                   ':keep-alive ka ':write-timeout-ms wr-tmo))
+                        (map ':method method ':path path ':query query ':version version
+                             ':headers headers ':body "" ':fd -1 ':tls-conn c1
+                             ':keep-alive ka ':write-timeout-ms wr-tmo)
                         rest0 c1))))))))))))

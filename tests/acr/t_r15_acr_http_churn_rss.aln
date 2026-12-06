@@ -45,15 +45,16 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Benchmark-style JSON route handler for single-route router specialization.
-(def- json-bench-handler ((req (map sym str))) -> (map sym str)
+(def- json-bench-handler ((req http/HttpReq)) -> http/HttpHandlerOut
   (http/acr-http-json 200 "{\"ok\":true,\"r15\":1}"))
 
 ;; Multi-route echo handler verifying Host and Connection headers are preserved intact.
-(def- echo-hdr-handler ((req0 (map sym any))) -> (map sym any)
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (hdrs (get req ':headers))
-         (h (if (has hdrs "host") (get hdrs "host") ""))
-         (c (if (has hdrs "connection") (get hdrs "connection") "")))
+(def- echo-hdr-handler ((req http/HttpReq)) -> http/HttpHandlerOut
+  (let* ((hdrs (get req ':headers))
+         (h0 (if (has hdrs "host") (get hdrs "host") ""))
+         (h (if (stringp h0) h0 ""))
+         (c0 (if (has hdrs "connection") (get hdrs "connection") ""))
+         (c (if (stringp c0) c0 "")))
     (http/acr-http-text 200 (cat h "|" c "|" (get req ':body)))))
 
 ;; Send k sequential HTTP/1.1 keep-alive GET requests over one persistent TCP socket.

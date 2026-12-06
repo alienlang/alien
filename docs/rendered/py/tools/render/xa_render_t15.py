@@ -1015,7 +1015,10 @@ def xar_t15_want_subst(ty, vars, bs):
     if symbolp(ty):
         k = xar_t15_bind_key(ty)
         if (k in vars):
-            return bs.get(k)
+            if mapp(bs):
+                return bs.get(k)
+            else:
+                return None
         else:
             return ty
     elif al_truthy(xar_t15_record_p(ty)):
@@ -1038,7 +1041,9 @@ def xar_t15_walk_args(xs, fs, vars, bs, st, whole, want, i: int, ea, ta):
             else xar_t15_ctor_want(xar_t15_head(whole), tail(whole), want, i)
         )
         e, ty = xar_t15_expr(head(xs), raw_want, st)
-        return xar_t15_walk_args(tail(xs), (tail(fs) if pairp(fs) else None), vars, (xar_t15_match(formal, ty, vars, bs, st) if al_truthy(formal) else bs), st, whole, want, al_wrap((i + 1)), cons(e, ea), cons(ty, ta))
+        bs1 = (xar_t15_match(formal, ty, vars, bs, st) if al_truthy(formal) else bs)
+        bs2 = (bs1 if mapp(bs1) else bs)
+        return xar_t15_walk_args(tail(xs), (tail(fs) if pairp(fs) else None), vars, bs2, st, whole, want, al_wrap((i + 1)), cons(e, ea), cons(ty, ta))
 
 # Expose return-only errors at the renderer boundary instead of guessing from implementation count.
 # local
