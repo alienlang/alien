@@ -653,7 +653,7 @@
         "xa_air_rt_x64_tmpl_core" "xa_air_rt_x64_tmpl_num" "xa_air_rt_x64_tmpl_data" "xa_air_rt_x64_tmpl_sys"
         "xa_air_rt_x64_tmpl_sb" "xa_air_rt_x64_tmpl_par" "xa_air_rt_x64_tmpl_pal" "xa_air_opt" "xa_air_opt_airh" "xa_air_opt_airl_a" "xa_air_opt_airl_b" "xa_air_opt_selftest" "xa_air_ra" "xa_air_ra_live" "xa_air_ra_alloc" "xa_air_ra_emit"
         "xa_be_x64" "xa_be_a64" "xa_be_wasm" "xa_be_wasm_isel"
-        "xa_comp_mac" "xa_comp_traits" "xa_comp_types" "xa_comp_o2" "xa_comp_o2_rewrite" "xa_comp_o2_fbip" "xa_comp_o2_noalloc" "xa_comp_caps" "xa_comp_mod"
+        "xa_comp_mac" "xa_comp_traits" "xa_comp_types" "xa_comp_o2" "xa_comp_o2_rewrite" "xa_comp_o2_fbip" "xa_comp_o2_noalloc" "xa_comp_caps" "xa_comp_mod" "xa_comp_modscope"
         "xa_acr_driver" "xa_acr_x64_switch" "xa_acr_a64_switch" "xa_acr_links"
         "xa_acr_runtime" "xa_acr_runtime_core" "xa_acr_runtime_sched" "xa_acr_dirty_io" "xa_acr_dirty_io_pool"
         "xa_acr_reactor" "xa_acr_par" "xa_acr_pass" "xa_acr_compile" "xa_acr_compile_a64"))

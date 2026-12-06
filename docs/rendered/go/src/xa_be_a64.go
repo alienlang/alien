@@ -40311,10 +40311,14 @@ func xaBeA64CompileJitFromCmod(cmod0 any, symalist any, jitvbase any) any {
 // The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).
 // !caps: (!jit !io !try)
 func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
-	uforms := xaExpandUserMacros(forms)
-	mforms := xaPrepFormsWith(
-		uforms,
-		alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) }),
+	upm := xaExpandUserMacrosPm(forms, nil, nil)
+	uforms := alHead(upm)
+	mforms := xaModLocalizeGenPrivs(
+		xaPrepFormsWith(
+			uforms,
+			alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) }),
+		),
+		alTail(upm),
 	)
 	noTc := xaCliNoTypecheckP()
 	strictTc := xaCliStrictTypesP()

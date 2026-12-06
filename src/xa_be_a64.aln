@@ -24174,8 +24174,11 @@
 ;; Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
 ;; The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).
 (def xa-be-a64-compile-jit (forms symalist jitvbase) (!jit !io !try)
-  (let* ((uforms (xa-expand-user-macros forms))
-         (mforms (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms))))
+  (let* ((upm (xa-expand-user-macros-pm forms nil nil))
+         (uforms (car upm))
+         (mforms (xa-mod-localize-gen-privs
+                   (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms)))
+                   (cdr upm)))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))

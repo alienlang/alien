@@ -988,6 +988,7 @@ xat_compiler_modules() ->
         "xa_comp_o2_noalloc",
         "xa_comp_caps",
         "xa_comp_mod",
+        "xa_comp_modscope",
         "xa_acr_driver",
         "xa_acr_x64_switch",
         "xa_acr_a64_switch",
