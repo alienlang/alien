@@ -360,7 +360,7 @@
 
 ;; Resolve a type or ADT variant name to its C++20 PascalCase identifier, qualifying cross-namespace inline modules with `::`.
 (def xar-cpp-lookup-pascal (raw env stbl kw)
-  (let ((cm (xar-env-curmod env)))
+  (let ((cm (if (null env) nil (xar-env-curmod env))))
     (bind (tmod mem) (xar-resolve-mod-sym raw t env stbl)
       (if (not (null tmod))
         (let* ((qlow (cat tmod "/" (string-downcase mem)))
@@ -495,6 +495,8 @@
       ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
        (xar-t12-refine-decorate (xar-cpp-render-type-tp (xar-t12-refine-base ty) kw env stbl tpset)
          (xar-t12-refine-note ty) "cpp"))
+      ((xar-t15-record-p ty) (xar-t15-render-record ty "cpp" kw env stbl eff-tp))
+      ((xar-t15-projection-trait ty stbl) (xar-t15-cpp-render-projection ty kw env stbl eff-tp))
       ((symbolp ty)
        (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
          (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
@@ -882,7 +884,9 @@
 ;; Render a Wave-T9C trait as a C++20 concept conjoined with its `:super` concepts: the impls provide
 ;; plain overloads, so the concept states exactly the call expressions a conforming type must support.
 (def xar-cpp-render-trait-env (f env stbl)
-  (bind (traw tyvar) (xar-trait-hdr f)
+  (if (xar-t15-trait-p f)
+    (xar-t15-cpp-render-trait f env stbl)
+    (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (tkey (xar-resolve-trait-key-env traw env stbl))
@@ -911,7 +915,7 @@
         (if (null (xar-trait-defaults f))
           ""
           (cat "// Default methods " (string-join (xar-trait-default-lows f) ", ")
-            ": an impl omitting one forwards to its shared constrained template.\n\n"))))))
+            ": an impl omitting one forwards to its shared constrained template.\n\n")))))))
 
 ;; Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note.
 (def xar-cpp-cons-note (cs stbl kw) -> str
@@ -926,7 +930,9 @@
 ;; Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 ;; top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
 (def xar-cpp-render-impl-env (f env stbl)
-  (bind (traw ty) (xar-impl-hdr f)
+  (if (xar-t15-impl-p f env stbl)
+    (xar-t15-cpp-render-impl f env stbl)
+    (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (tkey (xar-resolve-trait-key-env traw env stbl))
@@ -945,7 +951,7 @@
       (if (and (null cm) (not (null tmod)))
         (let ((ns (xar-cpp-fmt-mod-path tmod kw)))
           (cat "namespace " ns " {\n\n" body "}  // namespace " ns "\n\n"))
-        body))))
+        body)))))
 
 ;; Render the member definitions of a C++20 impl as overloads of the trait method name.
 (def xar-cpp-render-impl-defs (ds env stbl (acc xar-StrList)) -> str
@@ -1561,12 +1567,14 @@
                      ((or (equal et-head "list") (equal et-head "vec") (equal et-head "pvec") (equal et-head "map")) "{}")
                      ((equal et-head "?") "std::nullopt")
                      (t nil))))
+            (str-to-tparam (and (stringp a) (not (null et0)) (xar-cpp-ty-mentions-tpset-p et0 callee-tpset)))
             (et (if (and (not (null et0)) (not et-is-tup) (xar-cpp-ty-mentions-tpset-p et0 callee-tpset))
                   nil
                   et0))
             (et-str (if (null et) nil (xar-cpp-render-type et (xar-env-kw env) ty-env stbl)))
             (s (cond
                  ((stringp nil-generic) nil-generic)
+                 (str-to-tparam (cat "std::string(" (xar-cpp-escape-str a) ")"))
                  ((and (stringp et-str) (fx> (len et-str) 0))
                   (xar-cpp-render-typed-expr a et-str env stbl))
                  (t (xar-cpp-render-expr a env stbl)))))
@@ -1823,6 +1831,18 @@
             (null (get (xar-env-rmap env) (str expr)))
             (xar-adt-zero-field-in-p expr env stbl))
        (xar-cpp-render-adt-lit-ty (str expr) nil env stbl rty-res))
+      ((and (stringp rty-res) (fx> (len rty-res) 0) (pairp expr) (symbolp (car expr))
+            (not (null (xar-t15-cpp-generic-targs (str (car expr)) rty-res env stbl))))
+       (let* ((hn (str (car expr)))
+              (targs (xar-t15-cpp-generic-targs hn rty-res env stbl))
+              (fn (xar-cpp-env-lookup hn env stbl))
+              (vals (xar-cpp-render-expr-list (cdr expr) env stbl nil)))
+         (xar-fmt-delim (cat fn targs "(") ")" vals "  " nil 88)))
+      ((and (stringp rty-res) (fx> (len rty-res) 0) (pairp expr) (symbolp (car expr))
+            (let ((hn (str (car expr))) (rc (xar-strip-blk-cmts rty-res)))
+              (and (or (xar-str-eq2 hn "get" "map-get") (xar-str-eq2 hn "get-or" "map-get-or"))
+                   (not (equal rc "AlVal")) (not (equal rc "auto")) (not (equal rc "void")))))
+       (cat "al_narrow<" (xar-strip-blk-cmts rty-res) ">(" (xar-cpp-render-expr expr env stbl) ")"))
       ((and (symbolp expr) (stringp rty-res) (fx> (len rty-res) 0) (not (null stbl)))
        (let* ((v (xar-cpp-render-expr expr env stbl))
               (lt0 (xar-cpp-binding-ty v stbl))
@@ -2145,6 +2165,8 @@
          (hn (str hd))
          (n (xar-proper-list-len args)))
     (xar-cge-m-cond hn n (xar-cpp-m-call args env stbl)
+      ((equal hn "__xar_t15_call")
+       (xar-t15-cpp-render-call args env stbl))
       ((and (not (xar-cpp-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-cpp-render-user-call hn args env stbl))
       ((equal hn "quote")

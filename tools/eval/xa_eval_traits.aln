@@ -349,6 +349,7 @@
           (not (symbolp (car hdr))) (null (car hdr)))
     (xae-raise "Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
     (let* ((raw (str (car hdr)))
+           (_sp (xae-t15-chk-no-lead-space raw))
            (low (string-downcase raw))
            (one (and (fx= (xae-proper-list-len-loop hdr 0) 2)
                      (symbolp (cadr hdr)) (not (null (cadr hdr)))))
@@ -556,10 +557,14 @@
 (def xae-trait-body-items (xs)
   (if (and (pairp xs) (xae-super-kw-p (car xs))) (if (pairp (cdr xs)) (cddr xs) nil) xs))
 
-;; Name symbol one trait body item declares: a signature's head or a default `(def m ...)`'s method name, or nil.
+;; Name symbol one trait body item declares: a signature's head, an associated type `(:type Name ...)`,
+;; or a default `(def m ...)`'s method name, or nil.
 (def xae-trait-item-head (m)
   (cond
     ((not (pairp m)) nil)
+    ((and (symbolp (car m)) (not (null (car m))) (equal (string-downcase (str (car m))) ":type")
+          (pairp (cdr m)) (symbolp (cadr m)) (not (null (cadr m))))
+     (cadr m))
     ((and (xae-impl-def-head-p (car m)) (pairp (cdr m)) (symbolp (cadr m)) (not (null (cadr m)))) (cadr m))
     ((symbolp (car m)) (car m))
     (t nil)))
@@ -627,22 +632,25 @@
 ;; registering the trait record #(name tparam methods supertraits), its method signatures and default bodies, and
 ;; one dispatcher per method. A trait with supertraits may declare no methods of its own.
 (def xae-eval-trait (args genv)
-  (if (or (not (pairp args)) (not (xae-proper-list-p args)))
-    (xae-raise "Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
-    (let ((smap (xae-genv-structs genv)))
-      (bind (tname tp) (xae-parse-trait-hdr (car args) smap)
-        (bind (sups items) (xae-trait-split-super (cdr args) tname tp)
-          (if (and (not (pairp items)) (null sups))
-            (xae-raise (cat "Trait error: trait " tname " declares no methods"))
-            (let* ((_sp (xae-trait-chk-supers sups tname smap))
-                   (ms (xae-parse-trait-methods items tname tp (map) smap nil))
-                   (_mm (xae-trait-chk-method-mods ms tname))
-                   (_fr (xae-trait-chk-free ms tname genv))
-                   (g1 (xae-genv-with-structs genv
-                         (put (put smap '__xat_any_trait t) (xae-trait-key tname) (vec tname tp ms sups))))
-                   (g2 (xae-trait-register-methods ms tname g1))
-                   (_dc (xae-trait-chk-defaults ms tname tp sups (xae-genv-structs g2))))
-              (values (sym tname) g2))))))))
+  (cond
+    ((or (not (pairp args)) (not (xae-proper-list-p args)))
+     (xae-raise "Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)"))
+    ((xae-t15-trait-needs-mp-p args) (xae-t15-eval-trait args genv))
+    (t
+     (let ((smap (xae-genv-structs genv)))
+       (bind (tname tp) (xae-parse-trait-hdr (car args) smap)
+         (bind (sups items) (xae-trait-split-super (cdr args) tname tp)
+           (if (and (not (pairp items)) (null sups))
+             (xae-raise (cat "Trait error: trait " tname " declares no methods"))
+             (let* ((_sp (xae-trait-chk-supers sups tname smap))
+                    (ms (xae-parse-trait-methods items tname tp (map) smap nil))
+                    (_mm (xae-trait-chk-method-mods ms tname))
+                    (_fr (xae-trait-chk-free ms tname genv))
+                    (g1 (xae-genv-with-structs genv
+                          (put (put smap '__xat_any_trait t) (xae-trait-key tname) (vec tname tp ms sups))))
+                    (g2 (xae-trait-register-methods ms tname g1))
+                    (_dc (xae-trait-chk-defaults ms tname tp sups (xae-genv-structs g2))))
+               (values (sym tname) g2)))))))))
 
 ;; Substitutes a trait's type parameter with the impl's concrete type inside a surface type expression.
 (def xae-subst-tparam (texpr (tp str) tysym)
@@ -1264,6 +1272,8 @@
 ;; parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
 (def xae-eval-impl (args genv)
   (cond
+    ((xae-t15-impl-needs-mp-p args (xae-genv-structs genv))
+     (xae-t15-eval-impl args genv))
     ((and (xae-impl-par-form-p args) (not (xae-impl-plain-hdr-p (car args) (xae-genv-structs genv))))
      (xae-eval-impl-par args genv))
     ((or (not (pairp args)) (not (xae-proper-list-p args))
@@ -1287,13 +1297,10 @@
           (xae-raise (cat "Impl error: duplicate impl of trait " tname " for " ty)))
          (t (xae-impl-finish (cdr args) trec tname ty tysym (map) nil genv)))))))
 
-;; Recognizes the Wave-T11 parameterized impl shape `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: a type
-;; parameter list followed by a `(Trait <type application>)` header (a plain impl's second item is a def clause).
+;; Recognizes a parameterized impl using the shared Section 2.2 rule: the second element is a proper list
+;; whose head is a symbol whose base name is none of def/defun/def-/defun-local and is not a keyword.
 (def xae-impl-par-form-p (args) -> bool
-  (and (pairp args) (pairp (cdr args)) (xae-proper-list-p args) (xae-proper-list-p (car args))
-       (let ((h (cadr args)))
-         (and (pairp h) (fx= (xae-proper-list-len-loop h 0) 2) (symbolp (car h)) (not (null (car h)))
-              (pairp (cadr h))))))
+  (xae-t15-impl-par-form-p args))
 
 ;; Recognizes a plain `(KnownTrait Type)` impl header, so a malformed plain impl whose first method clause happens to
 ;; look like a `(Trait (Ctor a))` header still reports the plain impl's own diagnostic.
@@ -1378,7 +1385,7 @@
       (t
        (let ((key (string-downcase (str (car tysym)))))
          (bind (kind arity) (xae-impl-par-ctor key smap)
-           (bind (tps eps cns) (xae-parse-fn-tparams-loop (car args) (cat "impl " tname) (map) nil nil nil)
+           (bind (tps eps cns _wc) (xae-parse-fn-tparams-loop (car args) (cat "impl " tname) (map) nil nil nil)
              (cond
                ((equal kind "")
                 (xae-raise (cat "Impl error: invalid target type " (xae-format-sexp tysym) " for trait " tname)))
@@ -2209,16 +2216,19 @@
                    (ar (at mrec 5))
                    (tp (at trec 1))
                    (got (xae-proper-list-len-loop args 0)))
-              (if (not (fx= got ar))
-                (xae-raise (cat "Type error: trait method " hn " expects " (str ar) " arguments"))
-                (let ((dty (xae-xat-disp-ty ps atys tp tr self got smap)))
-                  (progn
-                    (if (and chk-impls (not (equal dty "")) (null (xae-trait-resolve-name tr dty smap)))
-                      (xae-raise (cat "Type error: type " dty " does not implement trait " tr
-                                      " (calling trait method " hn ")"))
-                      t)
-                    (xae-xat-chk-trait-args ps atys tp dty hn 1 smap)
-                    (xae-xat-trait-param-want ret tp dty smap)))))))
+              (cond
+                ((not (fx= got ar))
+                 (xae-raise (cat "Type error: trait method " hn " expects " (str ar) " arguments")))
+                ((xae-t15-mp-trait-p trec) "")
+                (t
+                 (let ((dty (xae-xat-disp-ty ps atys tp tr self got smap)))
+                   (progn
+                     (if (and chk-impls (not (equal dty "")) (null (xae-trait-resolve-name tr dty smap)))
+                       (xae-raise (cat "Type error: type " dty " does not implement trait " tr
+                                       " (calling trait method " hn ")"))
+                       t)
+                     (xae-xat-chk-trait-args ps atys tp dty hn 1 smap)
+                     (xae-xat-trait-param-want ret tp dty smap))))))))
         (let ((cns (get smap (sym (cat "__xat_gcons:" hn)))))
           (if (null cns)
             (xae-xat-call-ret-ty hn atys smap)

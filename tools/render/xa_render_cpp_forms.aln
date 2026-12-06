@@ -493,18 +493,21 @@
        (cat pad mu-pfx "AlVal " nm " = nullptr;" ucmt "\n"))
       (t (cat pad mu-pfx c-pfx "auto " nm " = " r2 ";" ucmt "\n")))))
 
-;; Check whether an expression is a call to a prescanned `-> (? T)` function so unannotated `let` bindings track `std::optional<>` for narrowing.
+;; Check whether an expression is a call to a prescanned `-> (? T)` function or a `__xar_t15_call` returning `(? T)` so unannotated `let` bindings track `std::optional<>` for narrowing.
 (def xar-cpp-expr-is-opt-call-p (e env stbl)
-  (if (or (null stbl) (not (and (pairp e) (symbolp (car e)))))
-    nil
-    (let ((ofns (get stbl "__cpp_fn_opt")))
-      (if (null ofns)
-        nil
-        (let* ((hn (str (car e)))
-               (cm (xar-env-curmod env))
-               (low (string-downcase hn)))
-          (or (and (not (null cm)) (has ofns (cat cm "/" low)))
-              (has ofns low)))))))
+  (cond
+    ((or (null stbl) (not (and (pairp e) (symbolp (car e))))) nil)
+    ((and (equal (str (car e)) "__xar_t15_call") (pairp (cdr e)) (pairp (cadr e)))
+     (xar-ty-opt-p (nth 5 (cadr e))))
+    (t
+     (let ((ofns (get stbl "__cpp_fn_opt")))
+       (if (null ofns)
+         nil
+         (let* ((hn (str (car e)))
+                (cm (xar-env-curmod env))
+                (low (string-downcase hn)))
+           (or (and (not (null cm)) (has ofns (cat cm "/" low)))
+               (has ofns low))))))))
 
 ;; Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh C++20 names.
 (def xar-cpp-let-prep-loop (bnds _body outer-env env stbl acc)
@@ -1343,11 +1346,14 @@
           (bind (tvars tpset0) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
             (let* ((tpset (xar-t12-tpset-with-lens tpset0 lenvs))
                    (bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
-                   (tdecl (if (xar-any-bounds-p bounds)
-                            (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil)
-                            (xar-cpp-fmt-tparams-decl-opts tvars t nil)))
                    (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
-                   (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
+                   (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
+                   (tdecl (cond
+                            ((not (null (xar-t15-where (cadr form))))
+                             (xar-t15-cpp-tparams-decl (cadr form) tvars bounds env0 stbl-tp kw tpset))
+                            ((xar-any-bounds-p bounds)
+                             (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil))
+                            (t (xar-cpp-fmt-tparams-decl-opts tvars t nil)))))
               (bind (has-ret raw-ret _hc _cs _rq _en _dc body)
                 (xar-split-defun-parts-ev rest evset)
                 (bind (ret-ty-expr _hrp _rpred)
@@ -1525,11 +1531,14 @@
         (bind (tvars tpset0) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
           (let* ((tpset (xar-t12-tpset-with-lens tpset0 lenvs))
                  (bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
-                 (tdecl (if (xar-any-bounds-p bounds)
-                          (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil)
-                          (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil)))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
-                 (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
+                 (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
+                 (tdecl (cond
+                          ((not (null (xar-t15-where (cadr form))))
+                           (xar-t15-cpp-tparams-decl (cadr form) tvars bounds env0 stbl-tp kw tpset))
+                          ((xar-any-bounds-p bounds)
+                           (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil))
+                          (t (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil)))))
             (if (not (or (null params) (pairp params) (symbolp params)))
               (cat "inline const auto " fn-name " = " (xar-cpp-render-expr params env0 stbl) ";\n\n")
               (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
@@ -2293,15 +2302,16 @@
       (let* ((need-fwd (xar-cpp-find-fwd-types forms 0 last-ty all-tys (map) env stbl (map)))
              (type-fwds (xar-cpp-emit-fwd-types-loop forms 0 last-ty need-fwd env stbl nil)))
         (bind (env1 p1-str split-states) (xar-cpp-render-pass1 p1 last-ty all-tys need-fwd (map) split-mods (map) stbl annotate env docmap doc-pfx nil)
-          (bind (fn-fwds0 fwd-set) (xar-cpp-collect-fwd-decls-loop forms 0 last-val raw-vals (map) env1 stbl nil (map))
-            (let* ((fn-fwds (if (fx= (len fn-fwds0) 0)
-                              ""
-                              (cat (xar-cpp-collect-struct-fwds-loop forms 0 last-ty env1 stbl nil) fn-fwds0)))
-                   (split-fwds (if (fx= (len (map-keys split-mods)) 0)
-                                 ""
-                                 (xar-cpp-emit-split-mod-fwds forms 0 split-mods split-states (map) stbl nil)))
-                   (p2-str (xar-cpp-render-pass2 p2 last-val split-states (put stbl "__cpp_fwd_fns" fwd-set) annotate env1 docmap doc-pfx nil)))
-              (cat type-fwds p1-str fn-fwds split-fwds p2-str))))))))
+          (let ((t15-specs (xar-t15-cpp-collect-impl-decls forms env1 stbl nil)))
+            (bind (fn-fwds0 fwd-set) (xar-cpp-collect-fwd-decls-loop forms 0 last-val raw-vals (map) env1 stbl nil (map))
+              (let* ((fn-fwds (if (fx= (len fn-fwds0) 0)
+                                ""
+                                (cat (xar-cpp-collect-struct-fwds-loop forms 0 last-ty env1 stbl nil) fn-fwds0)))
+                     (split-fwds (if (fx= (len (map-keys split-mods)) 0)
+                                   ""
+                                   (xar-cpp-emit-split-mod-fwds forms 0 split-mods split-states (map) stbl nil)))
+                     (p2-str (xar-cpp-render-pass2 p2 last-val split-states (put stbl "__cpp_fwd_fns" fwd-set) annotate env1 docmap doc-pfx nil)))
+                (cat type-fwds p1-str t15-specs fn-fwds split-fwds p2-str)))))))))
 
 ;; Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
 (def xar-cpp-render-module-env (form env stbl annotate docmap doc-pfx)

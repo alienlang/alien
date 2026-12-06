@@ -551,21 +551,24 @@
          (if (not (fx= n ar))
            (xae-raise (cat "Type error: trait method " m " expects " (str ar) " arguments"))
            (let* ((smap (xae-genv-structs genv))
-                  (sv (nth self arg-vals))
-                  (rty (xae-trait-disp-key tr m self arg-vals smap))
-                  (ty (if (null rty) (xae-trait-val-tyname sv smap) rty))
-                  (impl (if (null rty) nil (xae-lookup-impl tr ty smap))))
-             (if (null impl)
-               (xae-raise (cat "Type error: type " ty " does not implement trait " tr
-                               " (calling trait method " m ")"))
-               (let ((fn (if (null (get impl (sym m)))
-                           nil
-                           (get (xae-genv-bindings genv) (xae-impl-fn-sym tr ty m)))))
-                 (if (not (functionp fn))
-                   (xae-raise (cat "Type error: impl of trait " tr " for type " ty
-                                   " defines no method " m))
-                   (let ((_at (xae-trait-chk-arg-tys tr m ty arg-vals smap)))
-                     (xae-apply-tail-d fn arg-vals genv d)))))))))
+                  (trec (xae-lookup-trait tr smap)))
+             (if (and (not (null trec)) (xae-t15-mp-trait-p trec))
+               (xae-t15-disp-mp trec tr m arg-vals smap genv d)
+               (let* ((sv (nth self arg-vals))
+                      (rty (xae-trait-disp-key tr m self arg-vals smap))
+                      (ty (if (null rty) (xae-trait-val-tyname sv smap) rty))
+                      (impl (if (null rty) nil (xae-lookup-impl tr ty smap))))
+                 (if (null impl)
+                   (xae-raise (cat "Type error: type " ty " does not implement trait " tr
+                                   " (calling trait method " m ")"))
+                   (let ((fn (if (null (get impl (sym m)))
+                               nil
+                               (get (xae-genv-bindings genv) (xae-impl-fn-sym tr ty m)))))
+                     (if (not (functionp fn))
+                       (xae-raise (cat "Type error: impl of trait " tr " for type " ty
+                                       " defines no method " m))
+                       (let ((_at (xae-trait-chk-arg-tys tr m ty arg-vals smap)))
+                         (xae-apply-tail-d fn arg-vals genv d)))))))))))
       (t (xae-raise "Not callable")))))
 
 ;; Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
@@ -979,7 +982,7 @@
           (equal s "sym") (equal s "symbol") (equal s "slice") (equal s "strbuf")
           (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
           (equal s "i32-vec") (equal s "u8-vec") (equal s "vec")
-          (equal s "vector") (equal s "pvec") (equal s "map")
+          (equal s "vector") (equal s "pvec") (equal s "map") (equal s "record")
           (equal s "pid") (equal s "any") (equal s "t") (equal s "nil")
           (equal s "_") (equal s "list") (equal s "pair") (equal s "fn")
           (equal s "function") (equal s "values") (equal s "future")
@@ -1013,7 +1016,7 @@
 
 ;; Lists the container base types eligible for ! uniqueness/FBIP annotations.
 (def xae-type-fbip-base-p (s)
-  (or (equal s "vec") (equal s "map") (equal s "strbuf")
+  (or (equal s "vec") (equal s "map") (equal s "record") (equal s "strbuf")
       (equal s "i64-vec") (equal s "f64-vec")
       (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
 
@@ -1376,6 +1379,8 @@
         (let* ((raw (str p))
                (low (string-downcase raw)))
           (cond
+            ((xae-t15-kw-sym-p low)
+             (xae-raise (cat "Type error: keyword " low " is not a type parameter")))
             ((or (fx= (len raw) 0) (fx>= (string-find raw "/" 0) 0))
              (xae-raise (cat "Type error: invalid type parameter " raw " in " nstr)))
             ((fx= (at raw 0) 33)
@@ -1426,11 +1431,11 @@
          (xae-raise (cat "Type error: duplicate type parameter " low " in " nstr)))
         (t (values low (xae-parse-tcon-traits (cdr p) nstr low (map) nil)))))))
 
-;; Validates generic type parameters, `(a Trait ...)` trait constraints, and !-prefixed effect parameters in a
-;; def/defun header, returning (values tparams eparams constraints).
+;; Validates generic type parameters, `(a Trait ...)` trait constraints, `:where` constraints, and `!`-prefixed effect
+;; parameters in a def/defun header, returning (values tparams eparams constraints where-constraints).
 (def xae-parse-fn-tparams-loop (ps nstr seen tpacc epacc cacc)
   (if (null ps)
-    (values (reverse tpacc) (reverse epacc) (reverse cacc))
+    (values (reverse tpacc) (reverse epacc) (reverse cacc) nil)
     (let ((p (car ps)))
       (cond
         ((pairp p)
@@ -1443,6 +1448,11 @@
          (let* ((raw (str p))
                 (low (string-downcase raw)))
            (cond
+             ((equal low ":where")
+              (let ((wc (xae-t15-parse-where-tail (cdr ps) nstr seen)))
+                (values (reverse tpacc) (reverse epacc) (reverse cacc) wc)))
+             ((xae-t15-kw-sym-p low)
+              (xae-raise (cat "Type error: keyword " low " is not a type parameter")))
              ((or (fx= (len raw) 0) (fx>= (string-find raw "/" 0) 0))
               (xae-raise (cat "Type error: invalid type parameter " raw " in " nstr)))
              ((fx= (at raw 0) 33)
@@ -1468,9 +1478,14 @@
 ;; Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams).
 (def xae-parse-type-hdr (hdr errpfx)
   (cond
-    ((and (symbolp hdr) (not (null hdr))) (vec (string-downcase (str hdr)) 0 nil))
+    ((and (symbolp hdr) (not (null hdr)))
+     (let* ((raw (str hdr))
+            (_chk (xae-t15-chk-decl-type-name raw errpfx)))
+       (vec (string-downcase raw) 0 nil)))
     ((and (pairp hdr) (fx>= (xae-proper-list-len-loop hdr 0) 0) (symbolp (car hdr)) (not (null (car hdr))))
-     (let ((nstr (string-downcase (str (car hdr)))))
+     (let* ((raw (str (car hdr)))
+            (_chk (xae-t15-chk-decl-type-name raw errpfx))
+            (nstr (string-downcase raw)))
        (if (not (pairp (cdr hdr)))
          (xae-raise (cat "Type error: generic " nstr " expects at least 1 type parameter"))
          (let ((tps (xae-parse-tparams-loop (cdr hdr) nstr (map) nil)))
@@ -1484,12 +1499,12 @@
     ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (car hdr))
     (t nil)))
 
-;; Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ...)) into
-;; #(name-sym tparams tpset eparams effset constraints).
+;; Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ... [:where ...])) into
+;; #(name-sym tparams tpset eparams effset constraints where-constraints).
 (def xae-parse-fn-hdr (hdr)
   (cond
     ((and (symbolp hdr) (not (null hdr)))
-     (vec hdr nil (map) nil (map) nil))
+     (vec hdr nil (map) nil (map) nil nil))
     ((pairp hdr)
      (cond
        ((fx< (xae-proper-list-len-loop hdr 0) 0)
@@ -1500,6 +1515,8 @@
         (xae-raise (cat "Type error: generic " (string-downcase (str (car hdr))) " expects at least 1 type parameter")))
        (t
         (let ((nstr (string-downcase (str (car hdr)))))
-          (bind (tps eps cns) (xae-parse-fn-tparams-loop (cdr hdr) nstr (map) nil nil nil)
-            (vec (car hdr) tps (xae-tparam-set tps (map)) eps (xae-tparam-set eps (map)) cns))))))
+          (bind (tps eps cns wcons) (xae-parse-fn-tparams-loop (cdr hdr) nstr (map) nil nil nil)
+            (let* ((tpset (xae-tparam-set tps (map)))
+                   (cns2 (xae-t15-merge-unary-wcons wcons tpset cns)))
+              (vec (car hdr) tps tpset eps (xae-tparam-set eps (map)) cns2 wcons)))))))
     (t (xae-raise "defun requires name, params, and body"))))
