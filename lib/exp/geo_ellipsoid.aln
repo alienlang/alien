@@ -110,7 +110,7 @@
       (if (f64= hi 0.0) 0.0 (let ((q (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* q q))))))))
 
   ;; Views a boxed value after checking its runtime tag or scalar kind.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
   ;; The axes and their squares must remain well inside the binary64 exponent range.
   (def- shape? ((a f64) (f f64)) -> bool
     (and (le 1.0e-100 a) (le a 1.0e100) (f64< (geo-abs f) 0.1)))

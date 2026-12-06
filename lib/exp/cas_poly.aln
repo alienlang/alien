@@ -603,11 +603,11 @@
 
   ;; Validates even reader-forged tags and fields before computing derived caps.
   (def (cas-limits-view a) ((lim a)) -> (r/Result Policy str)
-    (if (and (vecp lim) (fx= (len lim) 6) (equal (vec-ref lim 0) '__struct_exp.cas_poly/caslimits)
-             (policy-fields? (vec-ref lim 1) (vec-ref lim 2) (vec-ref lim 3) (vec-ref lim 4) (vec-ref lim 5)))
-      (let ((bits (fixi (vec-ref lim 5))))
-        (r/Ok (vec (fixi (vec-ref lim 1)) (fixi (vec-ref lim 2)) (fixi (vec-ref lim 3)) (fixi (vec-ref lim 4)) bits
-                   (limits-bounds bits))))
+    (if (and (vecp lim) (fx= (len lim) 6) (equal (vec-ref lim 0) '__struct_exp.cas_poly/caslimits))
+      (let ((d (vec-ref lim 1)) (tm (vec-ref lim 2)) (v (vec-ref lim 3)) (s (vec-ref lim 4)) (bits (vec-ref lim 5)))
+        (if (and (fixnump d) (fixnump tm) (fixnump v) (fixnump s) (fixnump bits) (policy-fields? d tm v s bits))
+          (let (((pol Policy) (vec d tm v s bits (limits-bounds bits)))) (r/Ok pol))
+          (r/Err "cas: invalid limits")))
       (r/Err "cas: invalid limits")))
 
   ;; Checks magnitude without copying, negating or rendering an untrusted integer.
@@ -639,8 +639,9 @@
   ;; Recognizes only canonical rational values, with shape and magnitude checked before gcd.
   (def- (rat-valid-b? a) ((value a) (b Bounds)) -> bool
     (and (vecp value) (fx= (len value) 3) (equal (vec-ref value 0) '__struct_exp.rational/rat)
-         (fits? (vec-ref value 1) b) (fits? (vec-ref value 2) b) (> (vec-ref value 2) 0)
-         (or (= (vec-ref value 2) 1) (= (q/igcd (vec-ref value 1) (vec-ref value 2)) 1))))
+         (let ((n (vec-ref value 1)) (d (vec-ref value 2)))
+           (and (integerp n) (integerp d) (fits? n b) (fits? d b) (> d 0)
+                (or (= d 1) (= (q/igcd n d) 1))))))
 
   ;; Tests raw rational records without trusting nominal runtime tags.
   (def (rat-valid? a b) ((lim a) (value b)) -> bool
@@ -723,8 +724,9 @@
   ;; Verifies Poly shape, canonical coefficients and the absence of trailing zeros.
   (def- (poly-valid-b? a) ((p a) (l Policy)) -> bool
     (and (vecp p) (fx= (len p) 2) (equal (vec-ref p 0) '__struct_exp.cas_poly/poly)
-         (coeff-valid? (vec-ref p 1) l 0 nil)
-         (let ((v (vec-ref p 1))) (or (fx= (len v) 0) (not (q/rat-zero-p (vec-ref v -1)))))))
+         (let ((v (vec-ref p 1)))
+           (and (coeff-valid? v l 0 nil) (vecp v)
+                (or (fx= (len v) 0) (not (q/rat-zero-p (as-rat (vec-ref v -1)))))))))
 
   ;; Drops leading zeroes from an integer vector while converting it to rationals.
   (def- bounded-int-coeffs ((xs (vec int)) (i i64) (acc (list Rat))) -> Poly

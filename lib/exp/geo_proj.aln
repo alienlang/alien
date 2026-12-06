@@ -28,7 +28,7 @@
   ;; Short form used in the projection equations.
   (def- sq ((x f64)) -> f64 (f64* x x))
   ;; Narrows only after validating the struct layout and all its fields.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
   ;; Signed eccentricity squared for oblate, spherical and prolate axes.
   (def- eccentricity ((f f64)) -> f64 (f64* f (f64- 2.0 f)))
   ;; Small relative arguments are preserved when 1+x rounds to 1.

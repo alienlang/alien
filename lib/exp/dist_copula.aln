@@ -24,7 +24,7 @@
   (struct FrankParts (w f64) (ratio f64) (den f64) (ln-scale f64))
 
   ;; Erases a type only for explicit runtime layout checks before field access.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Forms the fixed-width result without erasing its public tuple type.
   (def- fit-tuple ((theta f64) (df f64) (ll f64)) -> (tuple f64 f64 f64)
