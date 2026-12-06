@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 97 fns, 21 structs | 73 effectful]
+// [Alien pure view (go) | 97 fns, 22 structs | 72 effectful]
 // effects: spawn=9
 package acr_ws
 
@@ -402,7 +402,9 @@ type WsFrameProtoErr struct {
 
 func (WsFrameProtoErr) isWsFrameRes() {}
 
-type WsFrameTimeout struct{}
+type WsFrameTimeout struct {
+	PartialBuf string
+}
 
 func (WsFrameTimeout) isWsFrameRes() {}
 
@@ -429,19 +431,20 @@ type WsHdrErr struct {
 
 func (WsHdrErr) isWsHdrReadRes() {}
 
-// Result of reading exact byte count from buffered TCP stream.
+// Result of gathering at least want bytes from a buffered TCP stream, preserving partial bytes on timeout.
 type WsExactRes interface {
 	isWsExactRes()
 }
 
 type WsExactOk struct {
 	Data string
-	Rest string
 }
 
 func (WsExactOk) isWsExactRes() {}
 
-type WsExactTimeout struct{}
+type WsExactTimeout struct {
+	PartialBuf string
+}
 
 func (WsExactTimeout) isWsExactRes() {}
 
@@ -449,15 +452,28 @@ type WsExactErr struct{}
 
 func (WsExactErr) isWsExactRes() {}
 
-// Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, and terminal flag.
+// In-progress fragmented message state preserved across ws:// receive timeouts.
+type WsFragState struct {
+	Op int64
+	TotalLen int64
+	Parts []string
+	Count int64
+}
+
+func makeWsfragstate(op int64, totalLen int64, parts []string, count int64) WsFragState {
+	return WsFragState{Op: op, TotalLen: totalLen, Parts: parts, Count: count}
+}
+
+// Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, and terminal flag.
 type WsReadStep struct {
 	Msg *WsMessage
 	NextBuf string
+	Frag WsFragState
 	Terminal bool
 }
 
-func makeWsreadstep(msg *WsMessage, nextBuf string, terminal bool) WsReadStep {
-	return WsReadStep{Msg: msg, NextBuf: nextBuf, Terminal: terminal}
+func makeWsreadstep(msg *WsMessage, nextBuf string, frag WsFragState, terminal bool) WsReadStep {
+	return WsReadStep{Msg: msg, NextBuf: nextBuf, Frag: frag, Terminal: terminal}
 }
 
 // Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
@@ -546,18 +562,51 @@ func readHttpHdrLoop(fd int64, buf string, maxBytes int64, deadlineNs int64, sca
 	}
 }
 
-// Read remaining bytes into reversed chunk list until at least want bytes have been gathered.
+// Return an empty ws:// fragmentation state.
+// local
+func wsEmptyFrag() WsFragState {
+	return makeWsfragstate(0, 0, nil, 0)
+}
+
+// Join a reversed chunk list into one contiguous byte string.
+// local
+func wsJoinChunks(chunks []string) string {
+	if (chunks == nil) {
+		return ""
+	} else if (alTail(chunks) == nil) {
+		return alHead(chunks)
+	} else {
+		return bytesConcat(reverse(chunks))
+	}
+}
+
+// Convert a relative ws:// read timeout-ms to a deadline token: -1 infinite, -2 non-blocking poll (0), or >= 0 ns.
 // local
 // !caps: !io
-func readExactMore(fd int64, want int64, got int64, timeoutMs int64, chunks []string) WsExactRes {
+func wsReadDeadline(timeoutMs int64) int64 {
+	if (timeoutMs < 0) {
+		return -1
+	} else if (timeoutMs == 0) {
+		return -2
+	} else {
+		return wssDeadline(timeoutMs)
+	}
+}
+
+// True when a positive monotonic deadline-ns has elapsed.
+// local
+// !caps: !io
+func wsDeadlineExpiredP(deadlineNs int64) bool {
+	return ((deadlineNs >= 0) && (wssMsLeft(deadlineNs) == 0))
+}
+
+// Read from fd into reversed chunk list until at least want bytes are gathered, preserving all
+// already-read bytes on timeout. deadline-ns is -1 (infinite), -2 (non-blocking MSG_DONTWAIT), or >= 0.
+// local
+// !caps: !io
+func readAtLeastMore(fd int64, want int64, got int64, deadlineNs int64, chunks []string) WsExactRes {
 	if (got >= want) {
-		joined := bytesConcat(reverse(chunks))
-		jlen := alLen(joined)
-		if (jlen == want) {
-			return WsExactOk{Data: joined, Rest: ""}
-		} else {
-			return WsExactOk{Data: alSub(joined, 0, want), Rest: alSub(joined, want, jlen)}
-		}
+		return WsExactOk{Data: wsJoinChunks(chunks)}
 	} else {
 		rem := alWrap((want - got))
 		ask := func() any {
@@ -569,36 +618,23 @@ func readExactMore(fd int64, want int64, got int64, timeoutMs int64, chunks []st
 				return rem
 			}
 		}()
-		chunk := net.acrTcpReadOpt(fd, ask, timeoutMs)
-		if (chunk == nil) {
-			if (got == 0) {
-				return WsExactTimeout{}
+		ms := func() any {
+			if (deadlineNs == -1) {
+				return -1
+			} else if (deadlineNs == -2) {
+				return 0
 			} else {
-				return WsExactErr{}
+				return wssMsLeft(deadlineNs)
 			}
+		}()
+		chunk := func() any { if ((deadlineNs >= 0) && (ms == 0)) { return nil }; return net.acrTcpReadOpt(fd, ask, ms) }()
+		if (chunk == nil) {
+			return WsExactTimeout{PartialBuf: wsJoinChunks(chunks)}
 		} else if (alLen(chunk) == 0) {
 			return WsExactErr{}
 		} else {
-			return readExactMore(fd, want, alWrap((got + alLen(chunk))), timeoutMs, alCons(chunk, chunks))
+			return readAtLeastMore(fd, want, alWrap((got + alLen(chunk))), deadlineNs, alCons(chunk, chunks))
 		}
-	}
-}
-
-// Read exact want bytes from buffered TCP stream (fd + buf), preserving excess bytes in rest.
-// local
-// !caps: !io
-func readExactBuf(fd int64, buf string, want int64, timeoutMs int64) WsExactRes {
-	blen := alLen(buf)
-	if (want <= 0) {
-		return WsExactOk{Data: "", Rest: buf}
-	} else if (blen == want) {
-		return WsExactOk{Data: buf, Rest: ""}
-	} else if (blen > want) {
-		return WsExactOk{Data: alSub(buf, 0, want), Rest: alSub(buf, want, blen)}
-	} else if (blen == 0) {
-		return readExactMore(fd, want, 0, timeoutMs, nil)
-	} else {
-		return readExactMore(fd, want, blen, timeoutMs, []any{buf})
 	}
 }
 
@@ -610,207 +646,57 @@ func tcpWriteAll(fd int64, data string, timeoutMs int64) bool {
 	return ((!(nw == nil)) && (nw == alLen(data)))
 }
 
-// Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.
-// local
-// !caps: !io
-func readFramePayload(fd int64, buf string, fin bool, rsv int64, opcode int64, masked bool, plen int64, timeoutMs int64) WsFrameRes {
-	if alTruthy(masked) {
-		if (plen <= 1152921504606846971) {
-			__xar_m := readExactBuf(fd, buf, alWrap((4 + plen)), timeoutMs)
-			if __xar_v, ok := __xar_m.(WsExactOk); ok {
-				wire_2 := __xar_v.Data
-				_ = wire_2
-				rest := __xar_v.Rest
-				_ = rest
-				return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: wire.wsUnmask(wire_2, 4, plen, 0), NextBuf: rest}
-			}
-			return WsFrameEof{}
-		} else {
-			__xar_m := readExactBuf(fd, buf, 4, timeoutMs)
-			if __xar_v, ok := __xar_m.(WsExactOk); ok {
-				key := __xar_v.Data
-				_ = key
-				rest := __xar_v.Rest
-				_ = rest
-				__xar_m_2 := readExactBuf(fd, rest, plen, timeoutMs)
-				if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
-					wire_2 := __xar_v_2.Data
-					_ = wire_2
-					rest1 := __xar_v_2.Rest
-					_ = rest1
-					return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: bytesConcat(wire.wsXorMaskChunks(wire_2, 0, plen, bytesU32At(key, 0))), NextBuf: rest1}
-				}
-				return WsFrameEof{}
-			}
-			return WsFrameEof{}
-		}
-	} else {
-		__xar_m := readExactBuf(fd, buf, plen, timeoutMs)
-		if __xar_v, ok := __xar_m.(WsExactOk); ok {
-			raw := __xar_v.Data
-			_ = raw
-			buf1 := __xar_v.Rest
-			_ = buf1
-			return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: nil, Payload: raw, NextBuf: buf1}
-		}
-		return WsFrameEof{}
-	}
-}
-
-// Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
-// offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
-// buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
-// the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
-// local
-func readFrameFast(buf string, isClient bool, maxFrameBytes int64) *WsFrameRes {
-	blen := alLen(buf)
-	if (blen < 2) {
-		return nil
-	} else {
-		b0 := alAt(buf, 0)
-		b1 := alAt(buf, 1)
-		fin := (!((b0 & 128) == 0))
-		opcode := (b0 & 15)
-		masked := (!((b1 & 128) == 0))
-		len7 := (b1 & 127)
-		isCtrl := (opcode >= 8)
-		ext := func() any {
-			if (len7 <= 125) {
-				return 0
-			} else if (len7 == 126) {
-				return 2
-			} else {
-				return 8
-			}
-		}()
-		hdr := alWrap((2 + ext))
-		if ((!((b0 & 112) == 0)) ||
-			(!alTruthy(wire.wsValidOpcodeP(opcode))) ||
-			(alTruthy(isCtrl) && (!alTruthy(fin))) ||
-			(alTruthy(isCtrl) && (len7 > 125)) ||
-			(!(alEq(masked, (!alTruthy(isClient))))) ||
-			(blen < hdr)) {
-			return nil
-		} else {
-			plen := wire.wsFastPlen(buf, len7, ext, maxFrameBytes)
-			start := func() any { if alTruthy(masked) { return alWrap((hdr + 4)) }; return hdr }()
-			if ((plen < 0) || (blen < start) || (plen > alWrap((blen - start)))) {
-				return nil
-			} else {
-				end := alWrap((start + plen))
-				return WsFrameOk{Fin: fin, Rsv: 0, Opcode: opcode, Masked: masked, Payload: func() any {
-					if (plen == 0) {
-						return ""
-					} else if alTruthy(masked) {
-						return wire.wsUnmask(buf, start, plen, hdr)
-					} else {
-						return alSub(buf, start, end)
-					}
-				}(), NextBuf: func() any { if (end == blen) { return "" }; return alSub(buf, end, blen) }()}
-			}
-		}
-	}
-}
-
-// Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
+// Read and validate one RFC 6455 frame from fd + buf using the shared wss-parse-frame parser.
 // Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
-// minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
-// A complete valid frame already buffered is decoded in place by read-frame-fast.
+// minimal length encoding, 64-bit MSB==0, and max-frame-bytes; preserves partial bytes on timeout.
 // local
 // !caps: !io
-func readOneFrame(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64) WsFrameRes {
-	fast := readFrameFast(buf, isClient, maxFrameBytes)
-	if (!(fast == nil)) {
-		return fast
-	} else {
-		return readOneFrameSlow(fd, buf, isClient, maxFrameBytes, timeoutMs)
+func readOneFrame(fd int64, buf string, isClient bool, maxFrameBytes int64, deadlineNs int64) WsFrameRes {
+	__xar_m := wssParseFrame(buf, 0, isClient, maxFrameBytes)
+	if __xar_v, ok := __xar_m.(WssParseFrame); ok {
+		fin := __xar_v.Fin
+		_ = fin
+		opcode := __xar_v.Opcode
+		_ = opcode
+		payload := __xar_v.Payload
+		_ = payload
+		used := __xar_v.Used
+		_ = used
+		blen := alLen(buf)
+		return WsFrameOk{Fin: fin, Rsv: 0, Opcode: opcode, Masked: nil, Payload: payload, NextBuf: func() any { if (used == blen) { return "" }; return alSub(buf, used, blen) }()}
 	}
-}
-
-// Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
-// reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
-// local
-// !caps: !io
-func readOneFrameSlow(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64) WsFrameRes {
-	__xar_m := readExactBuf(fd, buf, 2, timeoutMs)
-	if _, ok := __xar_m.(WsExactTimeout); ok {
-		return WsFrameTimeout{}
+	if __xar_v, ok := __xar_m.(WssParseErr); ok {
+		code := __xar_v.Code
+		_ = code
+		detail := __xar_v.Detail
+		_ = detail
+		return WsFrameProtoErr{Code: code, Detail: detail, NextBuf: buf}
 	}
-	if _, ok := __xar_m.(WsExactErr); ok {
-		return WsFrameEof{}
-	}
-	if __xar_v, ok := __xar_m.(WsExactOk); ok {
-		hdr2 := __xar_v.Data
-		_ = hdr2
-		buf1 := __xar_v.Rest
-		_ = buf1
-		b0 := alAt(hdr2, 0)
-		b1 := alAt(hdr2, 1)
-		fin := (!((b0 & 128) == 0))
-		rsv := (b0 & 112)
-		opcode := (b0 & 15)
-		masked := (!((b1 & 128) == 0))
-		len7 := (b1 & 127)
-		isCtrl := (opcode >= 8)
-		if (!(rsv == 0)) {
-			return WsFrameProtoErr{Code: 1002, Detail: "non-zero RSV bits", NextBuf: buf1}
-		} else if (!alTruthy(wire.wsValidOpcodeP(opcode))) {
-			return WsFrameProtoErr{Code: 1002, Detail: "unsupported opcode", NextBuf: buf1}
-		} else if (alTruthy(isCtrl) && (!alTruthy(fin))) {
-			return WsFrameProtoErr{Code: 1002, Detail: "fragmented control frame", NextBuf: buf1}
-		} else if (alTruthy(isCtrl) && (len7 > 125)) {
-			return WsFrameProtoErr{Code: 1002, Detail: "control frame payload > 125", NextBuf: buf1}
-		} else if ((!alTruthy(isClient)) && (!alTruthy(masked))) {
-			return WsFrameProtoErr{Code: 1002, Detail: "unmasked client frame", NextBuf: buf1}
-		} else if (alTruthy(isClient) && alTruthy(masked)) {
-			return WsFrameProtoErr{Code: 1002, Detail: "masked server frame", NextBuf: buf1}
-		} else if (len7 <= 125) {
-			if (len7 > maxFrameBytes) {
-				return WsFrameProtoErr{Code: 1009, Detail: "frame exceeds max-frame-bytes", NextBuf: buf1}
-			} else {
-				return readFramePayload(fd, buf1, fin, rsv, opcode, masked, len7, timeoutMs)
-			}
-		} else if (len7 == 126) {
-			__xar_m_2 := readExactBuf(fd, buf1, 2, timeoutMs)
-			if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
-				ext2 := __xar_v_2.Data
-				_ = ext2
-				buf2 := __xar_v_2.Rest
-				_ = buf2
-				plen := wire.u16BeAt(ext2, 0)
-				if (plen < 126) {
-					return WsFrameProtoErr{Code: 1002, Detail: "non-minimal 16-bit payload length", NextBuf: buf2}
-				} else if (plen > maxFrameBytes) {
-					return WsFrameProtoErr{Code: 1009, Detail: "frame exceeds max-frame-bytes", NextBuf: buf2}
-				} else {
-					return readFramePayload(fd, buf2, fin, rsv, opcode, masked, plen, timeoutMs)
-				}
-			}
-			return WsFrameEof{}
-		} else {
-			__xar_m_2 := readExactBuf(fd, buf1, 8, timeoutMs)
-			if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
-				ext8 := __xar_v_2.Data
-				_ = ext8
-				buf2 := __xar_v_2.Rest
-				_ = buf2
-				hi := wire.u32BeAt(ext8, 0)
-				lo := wire.u32BeAt(ext8, 4)
-				maxHi := alShr(maxFrameBytes, 32)
-				maxLo := (maxFrameBytes & 4294967295)
-				if (!((hi & 2147483648) == 0)) {
-					return WsFrameProtoErr{Code: 1002, Detail: "64-bit payload length has MSB set", NextBuf: buf2}
-				} else if ((hi == 0) && (lo < 65536)) {
-					return WsFrameProtoErr{Code: 1002, Detail: "non-minimal 64-bit payload length", NextBuf: buf2}
-				} else if ((hi > maxHi) || ((hi == maxHi) && (lo > maxLo))) {
-					return WsFrameProtoErr{Code: 1009, Detail: "frame exceeds max-frame-bytes", NextBuf: buf2}
-				} else {
-					plen := (alWrap(alShl(hi, 32)) | lo)
-					return readFramePayload(fd, buf2, fin, rsv, opcode, masked, plen, timeoutMs)
-				}
-			}
+	if __xar_v, ok := __xar_m.(WssParseNeed); ok {
+		need := __xar_v.Need
+		_ = need
+		blen := alLen(buf)
+		__xar_m_2 := readAtLeastMore(
+			fd,
+			need,
+			blen,
+			deadlineNs,
+			func() any { if (blen == 0) { return nil }; return []any{buf} }(),
+		)
+		if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
+			buf1 := __xar_v_2.Data
+			_ = buf1
+			return readOneFrame(fd, buf1, isClient, maxFrameBytes, deadlineNs)
+		}
+		if __xar_v_2, ok := __xar_m_2.(WsExactTimeout); ok {
+			partial := __xar_v_2.PartialBuf
+			_ = partial
+			return WsFrameTimeout{PartialBuf: partial}
+		}
+		if _, ok := __xar_m_2.(WsExactErr); ok {
 			return WsFrameEof{}
 		}
+		panic("non-exhaustive")
 	}
 	panic("non-exhaustive")
 }
@@ -974,21 +860,25 @@ func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClo
 	return wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner)
 }
 
-// Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
-// frag-count counts the frames of an open fragmented message, capped like WSS by wss-max-fragments.
+// Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply)
+// under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns) so Ping
+// floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial bytes
+// and fragment state across timeouts.
 // local
 // !caps: (!io !actors)
-func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[WsWriterCmd], fragOp int64, fragLen int64, fragParts []string, fragCount int64) WsReadStep {
-	__xar_m := readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs)
-	if _, ok := __xar_m.(WsFrameTimeout); ok {
-		if (fragOp == 0) {
-			return makeWsreadstep(nil, buf, nil)
-		} else {
-			return makeWsreadstep(nil, "", true)
-		}
+func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, deadlineNs int64, writer AlPid[WsWriterCmd], frag WsFragState) WsReadStep {
+	fragOp := wsfragstateOp(frag)
+	fragLen := wsfragstateTotalLen(frag)
+	fragParts := wsfragstateParts(frag)
+	fragCount := wsfragstateCount(frag)
+	__xar_m := readOneFrame(fd, buf, isClient, maxFrameBytes, deadlineNs)
+	if __xar_v, ok := __xar_m.(WsFrameTimeout); ok {
+		partialBuf := __xar_v.PartialBuf
+		_ = partialBuf
+		return makeWsreadstep(nil, partialBuf, frag, nil)
 	}
 	if _, ok := __xar_m.(WsFrameEof); ok {
-		return makeWsreadstep(nil, "", true)
+		return makeWsreadstep(nil, "", wsEmptyFrag(), true)
 	}
 	if __xar_v, ok := __xar_m.(WsFrameProtoErr); ok {
 		code := __xar_v.Code
@@ -998,7 +888,7 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 		buf1 := __xar_v.NextBuf
 		_ = buf1
 		writerSendClose(writer, code, detail, nil)
-		return makeWsreadstep(makeWsmessage(alSym("error"), detail, code), buf1, true)
+		return makeWsreadstep(makeWsmessage(alSym("error"), detail, code), buf1, wsEmptyFrag(), true)
 	}
 	if __xar_v, ok := __xar_m.(WsFrameOk); ok {
 		fin := __xar_v.Fin
@@ -1015,66 +905,73 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 		_ = buf1
 		if (opcode == 9) {
 			writerSendFrame(writer, 10, true, payload)
-			return wsReadMessageLoop(
-				fd,
-				buf1,
-				isClient,
-				maxFrameBytes,
-				timeoutMs,
-				writer,
-				fragOp,
-				fragLen,
-				fragParts,
-				fragCount,
-			)
+			if alTruthy(wsDeadlineExpiredP(deadlineNs)) {
+				return makeWsreadstep(nil, buf1, frag, nil)
+			} else {
+				return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, deadlineNs, writer, frag)
+			}
 		} else if (opcode == 10) {
 			if (fragOp > 0) {
-				return wsReadMessageLoop(
-					fd,
-					buf1,
-					isClient,
-					maxFrameBytes,
-					timeoutMs,
-					writer,
-					fragOp,
-					fragLen,
-					fragParts,
-					fragCount,
-				)
+				if alTruthy(wsDeadlineExpiredP(deadlineNs)) {
+					return makeWsreadstep(nil, buf1, frag, nil)
+				} else {
+					return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, deadlineNs, writer, frag)
+				}
 			} else {
-				return makeWsreadstep(makeWsmessage(alSym("pong"), payload, 0), buf1, nil)
+				return makeWsreadstep(makeWsmessage(alSym("pong"), payload, 0), buf1, wsEmptyFrag(), nil)
 			}
 		} else if (opcode == 8) {
 			plen := alLen(payload)
 			if (plen == 0) {
 				writerSendClose(writer, 0, "", nil)
-				return makeWsreadstep(makeWsmessage(alSym("close"), "", 1005), buf1, true)
+				return makeWsreadstep(makeWsmessage(alSym("close"), "", 1005), buf1, wsEmptyFrag(), true)
 			} else if (plen == 1) {
 				writerSendClose(writer, 1002, "invalid close payload length", nil)
-				return makeWsreadstep(makeWsmessage(alSym("error"), "invalid close payload length", 1002), buf1, true)
+				return makeWsreadstep(
+					makeWsmessage(alSym("error"), "invalid close payload length", 1002),
+					buf1,
+					wsEmptyFrag(),
+					true,
+				)
 			} else {
 				code := wire.u16BeAt(payload, 0)
 				reason := func() any { if (plen > 2) { return alSub(payload, 2, plen) }; return "" }()
 				if (!alTruthy(wire.wsValidCloseCodeP(code))) {
 					writerSendClose(writer, 1002, "invalid close status code", nil)
-					return makeWsreadstep(makeWsmessage(alSym("error"), "invalid close status code", 1002), buf1, true)
+					return makeWsreadstep(
+						makeWsmessage(alSym("error"), "invalid close status code", 1002),
+						buf1,
+						wsEmptyFrag(),
+						true,
+					)
 				} else if (!alTruthy(wire.wsValidUtf8P(reason))) {
 					writerSendClose(writer, 1007, "invalid UTF-8 in close reason", nil)
-					return makeWsreadstep(makeWsmessage(alSym("error"), "invalid UTF-8 in close reason", 1007), buf1, true)
+					return makeWsreadstep(
+						makeWsmessage(alSym("error"), "invalid UTF-8 in close reason", 1007),
+						buf1,
+						wsEmptyFrag(),
+						true,
+					)
 				} else {
 					writerSendClose(writer, code, reason, nil)
-					return makeWsreadstep(makeWsmessage(alSym("close"), reason, code), buf1, true)
+					return makeWsreadstep(makeWsmessage(alSym("close"), reason, code), buf1, wsEmptyFrag(), true)
 				}
 			}
 		} else if (opcode == 0) {
 			if (fragOp == 0) {
 				writerSendClose(writer, 1002, "unexpected continuation frame", nil)
-				return makeWsreadstep(makeWsmessage(alSym("error"), "unexpected continuation frame", 1002), buf1, true)
+				return makeWsreadstep(
+					makeWsmessage(alSym("error"), "unexpected continuation frame", 1002),
+					buf1,
+					wsEmptyFrag(),
+					true,
+				)
 			} else if (alLen(payload) > alWrap((maxFrameBytes - fragLen))) {
 				writerSendClose(writer, 1009, "fragmented message exceeds max-frame-bytes", nil)
 				return makeWsreadstep(
 					makeWsmessage(alSym("error"), "fragmented message exceeds max-frame-bytes", 1009),
 					buf1,
+					wsEmptyFrag(),
 					true,
 				)
 			} else if (fragCount >= wssMaxFragments()) {
@@ -1082,32 +979,30 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 				return makeWsreadstep(
 					makeWsmessage(alSym("error"), "fragmented message has too many frames", 1009),
 					buf1,
+					wsEmptyFrag(),
 					true,
 				)
 			} else {
 				parts1 := func() any { if (alLen(payload) == 0) { return fragParts }; return alCons(payload, fragParts) }()
+				frag1 := makeWsfragstate(fragOp, alWrap((fragLen + alLen(payload))), parts1, alWrap((fragCount + 1)))
 				if alTruthy(fin) {
 					full := bytesConcat(reverse(parts1))
 					if ((fragOp == 1) && (!alTruthy(wire.wsValidUtf8P(full)))) {
 						writerSendClose(writer, 1007, "invalid UTF-8 in text message", nil)
-						return makeWsreadstep(makeWsmessage(alSym("error"), "invalid UTF-8 in text message", 1007), buf1, true)
+						return makeWsreadstep(
+							makeWsmessage(alSym("error"), "invalid UTF-8 in text message", 1007),
+							buf1,
+							wsEmptyFrag(),
+							true,
+						)
 					} else {
 						kind := func() any { if (fragOp == 1) { return alSym("text") }; return alSym("binary") }()
-						return makeWsreadstep(makeWsmessage(kind, full, 0), buf1, nil)
+						return makeWsreadstep(makeWsmessage(kind, full, 0), buf1, wsEmptyFrag(), nil)
 					}
+				} else if alTruthy(wsDeadlineExpiredP(deadlineNs)) {
+					return makeWsreadstep(nil, buf1, frag1, nil)
 				} else {
-					return wsReadMessageLoop(
-						fd,
-						buf1,
-						isClient,
-						maxFrameBytes,
-						timeoutMs,
-						writer,
-						fragOp,
-						alWrap((fragLen + alLen(payload))),
-						parts1,
-						alWrap((fragCount + 1)),
-					)
+					return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, deadlineNs, writer, frag1)
 				}
 			}
 		} else {
@@ -1116,29 +1011,34 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 				return makeWsreadstep(
 					makeWsmessage(alSym("error"), "data frame interleaved in fragmented message", 1002),
 					buf1,
+					wsEmptyFrag(),
 					true,
 				)
 			} else if alTruthy(fin) {
 				if ((opcode == 1) && (!alTruthy(wire.wsValidUtf8P(payload)))) {
 					writerSendClose(writer, 1007, "invalid UTF-8 in text frame", nil)
-					return makeWsreadstep(makeWsmessage(alSym("error"), "invalid UTF-8 in text frame", 1007), buf1, true)
+					return makeWsreadstep(
+						makeWsmessage(alSym("error"), "invalid UTF-8 in text frame", 1007),
+						buf1,
+						wsEmptyFrag(),
+						true,
+					)
 				} else {
 					kind := func() any { if (opcode == 1) { return alSym("text") }; return alSym("binary") }()
-					return makeWsreadstep(makeWsmessage(kind, payload, 0), buf1, nil)
+					return makeWsreadstep(makeWsmessage(kind, payload, 0), buf1, wsEmptyFrag(), nil)
 				}
 			} else {
-				return wsReadMessageLoop(
-					fd,
-					buf1,
-					isClient,
-					maxFrameBytes,
-					timeoutMs,
-					writer,
+				frag1 := makeWsfragstate(
 					opcode,
 					alLen(payload),
 					func() any { if (alLen(payload) == 0) { return nil }; return []any{payload} }(),
 					1,
 				)
+				if alTruthy(wsDeadlineExpiredP(deadlineNs)) {
+					return makeWsreadstep(nil, buf1, frag1, nil)
+				} else {
+					return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, deadlineNs, writer, frag1)
+				}
 			}
 		}
 	}
@@ -1149,19 +1049,26 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 // peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
 // local
 // !caps: (!io !actors)
-func wsDrainCloseLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], deadlineNs int64) *WsMessage {
-	remMs := alDiv((deadlineNs - sysTimeNs()), 1000000)
-	if (remMs <= 0) {
+func wsDrainCloseLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], frag WsFragState, deadlineNs int64) *WsMessage {
+	if (wsHdrMsLeft(deadlineNs) == 0) {
 		return nil
 	} else {
-		step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, remMs, writer, 0, 0, nil, 0)
+		step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, deadlineNs, writer, frag)
 		msg := wsreadstepMsg(step)
 		if ((msg == nil) || alTruthy(wsreadstepTerminal(step))) {
 			return msg
 		} else if (alEq(wsmessageKind(msg), alSym("close")) || alEq(wsmessageKind(msg), alSym("error"))) {
 			return msg
 		} else {
-			return wsDrainCloseLoop(fd, wsreadstepNextBuf(step), isClient, maxFrameBytes, writer, deadlineNs)
+			return wsDrainCloseLoop(
+				fd,
+				wsreadstepNextBuf(step),
+				isClient,
+				maxFrameBytes,
+				writer,
+				wsreadstepFrag(step),
+				deadlineNs,
+			)
 		}
 	}
 }
@@ -1170,7 +1077,7 @@ func wsDrainCloseLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, 
 // Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
 // local
 // !caps: (!io !actors)
-func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], closed bool, owner *AlPid[WsConnReply]) AlSym {
+func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], frag WsFragState, closed bool, owner *AlPid[WsConnReply]) AlSym {
 	rself := self()
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
@@ -1190,11 +1097,12 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 		_ = timeoutMs
 		if alTruthy(closed) {
 			send(replyTo, WsReadAns{From: rself, Msg: nil})
-			return wsReaderLoop(fd, "", isClient, maxFrameBytes, writer, true, owner)
+			return wsReaderLoop(fd, "", isClient, maxFrameBytes, writer, wsEmptyFrag(), true, owner)
 		} else {
-			step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0, 0, nil, 0)
+			step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, wsReadDeadline(timeoutMs), writer, frag)
 			msg := wsreadstepMsg(step)
 			buf1 := wsreadstepNextBuf(step)
+			frag1 := wsreadstepFrag(step)
 			isTerm := wsreadstepTerminal(step)
 			send(replyTo, WsReadAns{From: rself, Msg: msg})
 			return wsReaderLoop(
@@ -1203,6 +1111,7 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 				isClient,
 				maxFrameBytes,
 				writer,
+				func() any { if alTruthy(isTerm) { return wsEmptyFrag() }; return frag1 }(),
 				isTerm,
 				owner,
 			)
@@ -1217,14 +1126,7 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 			send(replyTo, WsReadAns{From: rself, Msg: nil})
 			return alSym("stopped")
 		} else {
-			msg := wsDrainCloseLoop(
-				fd,
-				buf,
-				isClient,
-				maxFrameBytes,
-				writer,
-				(sysTimeNs() + (timeoutMs * 1000000)),
-			)
+			msg := wsDrainCloseLoop(fd, buf, isClient, maxFrameBytes, writer, frag, wssDeadline(timeoutMs))
 			send(replyTo, WsReadAns{From: rself, Msg: msg})
 			return alSym("stopped")
 		}
@@ -1235,7 +1137,7 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 		send(replyTo, WsReadAns{From: rself, Msg: nil})
 		return alSym("stopped")
 	}
-	return wsReaderLoop(fd, buf, isClient, maxFrameBytes, writer, closed, owner)
+	return wsReaderLoop(fd, buf, isClient, maxFrameBytes, writer, frag, closed, owner)
 }
 
 // Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
@@ -1259,7 +1161,7 @@ func wsMakeConn(fd int64, isClient bool, opts WsOpts, leftover string, path stri
 			if (!(owner == nil)) {
 				monitor(owner)
 			}
-			return wsReaderLoop(fd, leftover, isClient, maxFb, writer, nil, owner)
+			return wsReaderLoop(fd, leftover, isClient, maxFb, writer, wsEmptyFrag(), nil, owner)
 		},
 		nil,
 	)
@@ -1306,7 +1208,12 @@ func parseWsReqLine(line string) *string {
 // local
 func wsValidHostP(host string) bool {
 	trimmed := wire.trimOws(host)
-	return ((alLen(trimmed) > 0) && alEqual(trimmed, host) && alTruthy(wire.wireAtomP(trimmed)))
+	return alAnd(
+		(alLen(trimmed) > 0),
+		func() any {
+			return alAnd(alEqual(trimmed, host), func() any { return wire.wireAtomP(trimmed) })
+		},
+	)
 }
 
 // Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
@@ -1567,7 +1474,7 @@ func acrWsRecvTimeout(conn WsConn, timeoutMs int64) *WsMessage {
 	reader := wsconnReader(conn)
 	wsFlushReadAnswers()
 	send(reader, WsReadMsg{ReplyTo: me, TimeoutMs: timeoutMs})
-	if (timeoutMs < 0) {
+	if ((timeoutMs < 0) || (timeoutMs > 1000000000000)) {
 		__xar_msg := alRecv() // recv-match
 		if __xar_v, ok := __xar_msg.(WsReadAns); ok {
 			from := __xar_v.From
@@ -2279,22 +2186,28 @@ func wssTlsWriteAll(conn tls.Tlsconnection, data string) *tls.Tlsconnection {
 // local
 // !caps: !io
 func wssMsLeft(deadlineNs int64) int64 {
-	left := (deadlineNs - sysTimeNs())
+	left := alWrap((deadlineNs - sysTimeNs()))
 	if (left <= 0) {
 		return 0
 	} else {
-		return (alDiv(left, 1000000) + 1)
+		return alWrap((alWrap(alDiv(left, 1000000)) + 1))
 	}
 }
 
-// Absolute deadline for a relative timeout, or -1 for an infinite (negative) timeout.
+// Absolute deadline for a relative timeout, or -1 for an infinite (negative or overflow-clamped) timeout.
 // local
 // !caps: !io
 func wssDeadline(timeoutMs int64) int64 {
 	if (timeoutMs < 0) {
 		return -1
 	} else {
-		return (sysTimeNs() + (timeoutMs * 1000000))
+		now := sysTimeNs()
+		maxMs := alWrap(alDiv(alWrap((1152921504606846975 - now)), 1000000))
+		if (timeoutMs > maxMs) {
+			return -1
+		} else {
+			return alWrap((now + alWrap((timeoutMs * 1000000))))
+		}
 	}
 }
 
@@ -2315,8 +2228,8 @@ func wssTlsReadHttpHdr(conn tls.Tlsconnection, buf string, maxBytes int64, deadl
 	} else if (blen >= alWrap((maxBytes + 4))) {
 		return WssTlsHdrErr{Tconn: conn, Tag: alSym("too-large"), Detail: "header too large"}
 	} else {
-		ms := wssMsLeft(deadlineNs)
-		if (ms <= 0) {
+		ms := wsHdrMsLeft(deadlineNs)
+		if (ms == 0) {
 			return WssTlsHdrErr{Tconn: conn, Tag: alSym("timeout"), Detail: "header read timeout"}
 		} else {
 			rd := tls.acrTlsRead(conn, ms)
@@ -2345,15 +2258,16 @@ func wssTlsReadHttpHdr(conn tls.Tlsconnection, buf string, maxBytes int64, deadl
 }
 
 // Finish parsing once header and payload length are known: wait for the whole frame, then unmask it.
+// Guard against 61-bit fixnum wraparound when plen approaches 2^60 - 1.
 // local
 func wssParseBody(buf string, off int64, n int64, fin bool, opcode int64, masked bool, hlen int64, plen int64) WssParse {
-	mlen := func() any { if alTruthy(masked) { return 4 }; return 0 }()
-	total := alWrap((alWrap((hlen + mlen)) + plen))
-	if (n < total) {
-		return WssParseNeed{Need: total}
+	hdr := alWrap((hlen + func() any { if alTruthy(masked) { return 4 }; return 0 }()))
+	fxMax := 1152921504606846975
+	if ((n < hdr) || (plen > alWrap((n - hdr)))) {
+		return WssParseNeed{Need: func() any { if (plen > alWrap((fxMax - hdr))) { return fxMax }; return alWrap((hdr + plen)) }()}
 	} else {
-		pstart := alWrap((off + alWrap((hlen + mlen))))
-		return WssParseFrame{Fin: fin, Opcode: opcode, Payload: func() any { if alTruthy(masked) { return wire.wsUnmask(buf, pstart, plen, alWrap((off + hlen))) }; return alSub(buf, pstart, alWrap((pstart + plen))) }(), Used: total}
+		pstart := alWrap((off + hdr))
+		return WssParseFrame{Fin: fin, Opcode: opcode, Payload: func() any { if alTruthy(masked) { return wire.wsUnmask(buf, pstart, plen, alWrap((off + hlen))) }; return alSub(buf, pstart, alWrap((pstart + plen))) }(), Used: alWrap((hdr + plen))}
 	}
 }
 
