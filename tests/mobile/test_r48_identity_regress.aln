@@ -108,10 +108,13 @@
            "a LAZY_LIST inside an HSTACK outside any row")
     0))
 
-;; Error code of a FULL_RESET whose main root stacks the given children, or 0.
+;; Error code of a FULL_RESET whose main root stacks the given children, or 0. Layout admits the tree first (as
+;; am_rt_mk_vnode builds each node before am_layout_run), so a node the constructor rejects fails there.
 (def- root-rc ((kids (list ui/VNode))) -> i64
-  (rc-of (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some (lay1 (ui/v-vstack 0 (ui/default-style) kids))) nil
-                              t 1 1 nil)))
+  (match (lay/layout-tree (ui/v-vstack 0 (ui/default-style) kids) 6400 1600
+                          (lay/make-default-layout-ctx 32 nil (res/None)))
+    ((res/Err e) e)
+    ((res/Ok ln) (rc-of (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some ln) nil t 1 1 nil)))))
 
 ;; Text field with field id fid.
 (def- field ((key i64) (fid i64)) -> ui/VNode

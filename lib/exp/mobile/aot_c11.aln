@@ -1748,9 +1748,14 @@
   ;; VTable wrapper functions for fn_init/fn_update/fn_view/fn_render_row/fn_migrate
   ;; ---------------------------------------------------------------------------
 
+  ;; Arena bytes am_rt_const_str interns pool into: am_arena_alloc_obj charges each literal an 8-byte header plus
+  ;; its 8-aligned payload, exactly as am_vm_load_slot allocates a VM string table of the same literals.
+  (def- pool-arena-bytes ((pool (list (pair str i64))) (acc i64)) -> i64
+    (if (null pool) acc (pool-arena-bytes (cdr pool) (+ acc 8 (* 8 (/ (+ (len (car (car pool))) 7) 8))))))
+
   ;; Emit the C wrapper calling a specific entry helper per AmAotVTable signature; fn_init first reserves the
-  ;; module's n-strs interned literal slots, so registration rejects an over-budget pool like the VM loader.
-  (def- emit-vtable-wrappers ((m fe/MirMod) (sym-prefix str) (n-strs i64)) -> (list str)
+  ;; module's n-strs literals and their arena bytes, so registration rejects an over-budget pool like the VM loader.
+  (def- emit-vtable-wrappers ((m fe/MirMod) (sym-prefix str) (n-strs i64) (arena-bytes i64)) -> (list str)
     (let* ((e-init (fe/mirmod-entry-init m))
            (e-upd (fe/mirmod-entry-update m))
            (e-view (fe/mirmod-entry-view m))
@@ -1762,7 +1767,7 @@
         (cons (cat "static int " sym-prefix "_init(AmExecCtx *ctx, AmVal *out_state) {")
               (if (= n-strs 0)
                 nil
-                (list (cat "    { int __rc = am_rt_const_str_reserve(ctx, " (cu32 n-strs)
+                (list (cat "    { int __rc = am_rt_const_str_reserve(ctx, " (cu32 n-strs) ", " (cu64 arena-bytes)
                            "); if (__rc != AM_OK) return __rc; }"))))
         (list
           (cat "    return " sym-prefix "_fn_" (d e-init) "(ctx, out_state);")
@@ -1922,7 +1927,7 @@
              (if (> n-strs 65536)
                (AotErr (p/AM-ERR-VERIFY) "AOT string literal pool exceeds AM_BC_MAX_STRS (65536)")
                (let* ((str-decls (emit-const-str-decls pool nil))
-                      (wrappers (emit-vtable-wrappers m sym-prefix n-strs))
+                      (wrappers (emit-vtable-wrappers m sym-prefix n-strs (pool-arena-bytes pool 0)))
                       (tail (emit-tail-sections m sym-prefix))
                       (all-lines (append header
                                   (append forward-decls
