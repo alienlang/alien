@@ -7506,6 +7506,10 @@ static bool rt_op_qgemm(RtState *st, const char *mode_str,
         return rt_op_err(errcode, errbuf, errsz, "UNSUPPORTED_BACKEND", "QGEMM is CPU-only");
     if (!a || !qw || !sc)
         return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid QGEMM input handle");
+#ifdef ALIEN_ML_RT_QDECODE_H /* GGML block formats, when the daemon includes rt_qdecode.h first */
+    if (rt_qd_parse_fmt(mode_str) != RT_QD_NONE)
+        return rt_qd_qgemm(st, mode_str, a, qw, sc, m, n, k, out_h, errcode, errbuf, errsz);
+#endif
     RtQuantScheme mode = RT_QUANT_NONE;
     int64_t gsz = 0;
     if (!rt_parse_qgemm_mode(mode_str, &mode, &gsz))
@@ -9447,9 +9451,19 @@ static bool rt_op_paged_attn(RtState *st,
         }
     }
 
-    /* Score + value FMAs per (query, key, lane); decode-sized calls stay on the dispatch thread. */
+    /* Score + value FMAs per (query, key, lane). Decode attention (one query row, every KV head) is a
+     * serial step between bandwidth-bound GEMVs, so it splits across KV heads from 64K FMAs on (32K per
+     * thread); each (token, KV head) unit is still computed whole by one thread, so outputs never
+     * depend on the thread count. */
     int64_t par_units = (n_heads / n_kv_heads > 1) ? total_tokens * n_kv_heads : th;
-    int max_t = rt_qop_threads(attn_work * (double)n_heads * (double)D * 2.0, par_units);
+    double attn_fmas = attn_work * (double)n_heads * (double)D * 2.0;
+    int max_t = rt_qop_threads(attn_fmas, par_units);
+    if (max_t == 1 && attn_fmas >= 65536.0 && par_units >= 2) {
+        double want = attn_fmas / 32768.0;
+        int64_t tw = want >= (double)RT_POOL_MAX_THREADS ? RT_POOL_MAX_THREADS : (int64_t)want;
+        max_t = (int)(tw < par_units ? tw : par_units);
+        if (max_t < 1) max_t = 1;
+    }
     float *scratch = NULL;
     double *scratch_f64 = NULL;
     /* Wide heads (D > 256) need per-thread scratch; small totals live on this stack frame. */
