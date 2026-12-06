@@ -4398,7 +4398,7 @@ xan_verify_forms(RawForms) ->
             Tmap = al_at(p, 10),
             NormAmap = al_at(p, 11),
             xan_let_ok(
-                (a__cv(xan_t12_check_call_vlens(Defuns, Fnmap)))(a__ec(xan_t12_check_eff_ctors_in(Defuns, Sopmap, Vmap, Smap, Dmap, Tsigs)), vd(
+                (a__cv(xan_t12_check_call_vlens(Defuns, Fnmap)))(a__ec(xan_t12_check_eff_ctors(Defuns, Sopmap, Vmap)), vd(
                     xan_verify_all_defuns(
                         Defuns,
                         Smap,

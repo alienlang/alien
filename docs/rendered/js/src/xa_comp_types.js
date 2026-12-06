@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1129,43 +1129,6 @@ function xaTypEvalLet(isstar, args, env, kstk, state) {
   }
 }
 
-/**
- * Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
- * whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
- */
-function xaTypMfldCall(args, env) {
-  const spec = xaGtypMfldSpec(args);
-  const rhs = ((spec === null) ? null : nth(1n, args));
-  const vs = (
-    (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1n, rhs)) && (!(nth(1n, rhs) === null)))
-      ? nth(1n, rhs)
-      : null
-  );
-  const vh = ((vs === null) ? null : xaAvlGet(al_str(vs), env));
-  if (((!(vh === null)) &&
-    al_equal(tail(vh), ("struct:" + nth(1n, spec))) &&
-    (xaAvlGet(al_str(head(spec)), env) === null))) {
-    return [head(spec), vs];
-  } else {
-    return null;
-  }
-}
-
-/**
- * Legacy type of a generic ADT `match` field binder from the marker's instantiated raw-type hint (see
- * `xa-mac-mfld-hint`), when the matched value is statically that ADT and the accessor is unshadowed; else nil.
- */
-function xaTypMfldHint(args, env, state) {
-  const spec = xaGtypMfldSpec(args);
-  const call = ((pairp(spec) && pairp(tail(tail(spec)))) ? xaTypMfldCall(args, env) : null);
-  const ty = ((call === null) ? 0n : xaNormTypeIn(nth(2n, spec), nth(2n, state), true, null, true));
-  if (al_equal(ty, 0n)) {
-    return null;
-  } else {
-    return ty;
-  }
-}
-
 /** Core explicit-stack gradual type inferencer computing the static type of an expression under `env` and `state`. */
 function xaTypEval(expr, env, kstk, state) {
   if ((expr === null)) {
@@ -1206,11 +1169,7 @@ function xaTypEval(expr, env, kstk, state) {
           return xaTypEval(xaTypLastExpr(args), env, kstk, state);
         }
       } else if (al_equal(hn, "__xa_uniq")) {
-        if (al_truthy(xaTypMfldHint(args, env, state))) {
-          return xaTypCont(xaTypMfldHint(args, env, state), kstk, state);
-        } else if (al_truthy(xaTypMfldCall(args, env))) {
-          return xaTypEval(xaTypMfldCall(args, env), env, kstk, state);
-        } else if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
+        if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
           return xaTypEval(nth(1n, nth(2n, args)), env, kstk, state);
         } else if (pairp(tail(args))) {
           const d = (pairp(tail(tail(args))) ? xaTypAnnNumName(nth(2n, args), state) : null);
@@ -2480,13 +2439,7 @@ function xaTypChkLoop(stk, state) {
               } else if (al_equal(hn, "__xa_contract_fail")) {
                 return xaTypChkLoop(xaTypChkPushAll0(args, env, rem), state);
               } else if (al_equal(hn, "__xa_uniq")) {
-                if ((!(xaGtypMfldSpec(args) === null))) {
-                  if (al_truthy(xaTypChkRet(expr, env, exp, state))) {
-                    return xaTypChkLoop(rem, state);
-                  } else {
-                    return null;
-                  }
-                } else if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
+                if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
                   return xaTypChkLoop(cons([nth(1n, nth(2n, args)), env, exp], rem), state);
                 } else if (pairp(tail(args))) {
                   return xaTypChkLoop(cons([nth(1n, args), env, exp], rem), state);

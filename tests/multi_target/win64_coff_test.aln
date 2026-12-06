@@ -1135,6 +1135,49 @@
     (w4-check st (cat "classifier agreement: 64 SysV + 64 Win64 signatures, mismatches=" (str (fx+ b1 b2)))
       (and (fx= b1 0) (fx= b2 0) (equal sanity (list (list 4 "stack" 32)))))))
 
+;; Number of non-overlapping occurrences of needle in hay at or after index i, plus n.
+(def w4-count-sub ((hay str) (needle str) (i i64) (n i64)) -> i64
+  (let ((j (string-find hay needle i)))
+    (if (fx< j 0) n (w4-count-sub hay needle (fx+ j (len needle)) (fx+ n 1)))))
+
+;; Neon 98cef53d CRITICAL-1: x86 IR op 182 is the Win64 page-probe pseudo-op, so the 64-bit rotate is op 183. Op 183
+;; is a 4-byte `ror r64, imm8` in Win64 COFF and tc-r15 (Android x86-64) objects, op 182 fails closed outside Win64,
+;; and bytes-xxh64 keeps all 16 rotates of rt_w1d_xxh64_core as real `rorq` on both targets (llvm-objdump).
+(def w4-test-ror64 ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((ir "((0 \"f\") (183 0 33) (183 9 33) (183 15 1) (21))")
+         (ror "(72 193 200 33 73 193 201 33 73 193 207 1 195)")
+         (w (w4-bundle ir "((tc-r15 . t) (win64 . t))"))
+         (a (w4-bundle ir "((tc-r15 . t))"))
+         (p (w4-bundle "((0 \"f\") (182 0 33) (21))" "((tc-r15 . t))"))
+         (st1 (w4-check st "ror-ri64: op 183 is ror r64, imm8 (13-byte f) in Win64 COFF and Android x86-64 objects"
+                (and (fx= (nth 0 w) 0) (w4-contains-p (nth 1 w) ror) (w4-contains-p (nth 1 w) "(\"f\" text 0 13 func)")
+                     (fx= (nth 0 a) 0) (w4-contains-p (nth 1 a) ror) (w4-contains-p (nth 1 a) "(\"f\" text 0 13 func)"))))
+         (st2 (w4-check st1 "ror-ri64: the Win64 page-probe pseudo-op 182 fails closed in an Android x86-64 object"
+                (and (not (fx= (nth 0 p) 0)) (w4-contains-p (nth 2 p) "op 182 is the Win64 page-probe pseudo-op"))))
+         (src (cat dir "/ror64_xxh.aln"))
+         (_w (write-file src (cat "(def main () -> int\n  (let ((s \"hello world, testing xxh64 64-bit rotate on Win64"
+                                  " and Android!\"))\n    (bytes-xxh64 s 0 (len s) 42)))\n")))
+         (wobj (cat dir "/ror64_xxh.obj"))
+         (aobj (cat dir "/ror64_xxh_android.o"))
+         (cw (w4-exec (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "-O2" "--file" src "--out-obj" wobj)))
+         (ca (w4-exec (list "./build/alien" "--target" "x86-64-linux-android" "-O2" "--file" src "--out-obj" aobj)))
+         (_ (if (fx= (nth 0 cw) 0) nil (print (cat "    Win64 compile error: " (nth 2 cw)))))
+         (_ (if (fx= (nth 0 ca) 0) nil (print (cat "    Android x86-64 compile error: " (nth 2 ca)))))
+         (st3 (w4-check st2 "ror-ri64: bytes-xxh64 -O2 compiles to a Win64 COFF object and an Android x86-64 ELF object"
+                (and (fx= (nth 0 cw) 0) (fx= (nth 0 ca) 0))))
+         (od (w4-objdump)))
+    (if (or (fx= (len od) 0) (not (fx= (nth 0 cw) 0)) (not (fx= (nth 0 ca) 0)))
+      (if (fx= (len od) 0)
+        (w4-skip st3 "ror-ri64: rt_w1d_xxh64_core rotates in the Win64 and Android x86-64 objects" "llvm-objdump")
+        (w4-check st3 "ror-ri64: rt_w1d_xxh64_core rotates in the Win64 and Android x86-64 objects" nil))
+      (let* ((fw (w4-fn-text (nth 1 (w4-exec (list od "-d" "--no-show-raw-insn" wobj))) "rt_w1d_xxh64_core"))
+             (fa (w4-fn-text (nth 1 (w4-exec (list od "-d" "--no-show-raw-insn" aobj))) "rt_w1d_xxh64_core"))
+             (nw (w4-count-sub fw "\trorq\t" 0 0))
+             (na (w4-count-sub fa "\trorq\t" 0 0)))
+        (w4-check st3 (cat "ror-ri64: rt_w1d_xxh64_core has " (str nw) " Win64 and " (str na)
+                           " Android x86-64 rorq (16 each) and no test %rsp page probe in their place")
+          (and (fx= nw 16) (fx= na 16) (not (w4-contains-p fw "testq\t%rsp")) (not (w4-contains-p fa "testq\t%rsp"))))))))
+
 ;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (sh/mktemp-dir "alien-w4-coff"))
@@ -1152,8 +1195,9 @@
          (st8 (w4-test-classifier-agree st7))
          (st9 (w4-test-win64-big-frames st8 dir))
          (st10 (w4-test-win64-pal-threads st9 dir))
-         (p (nth 0 st10))
-         (f (nth 1 st10))
-         (sk (nth 2 st10)))
+         (st11 (w4-test-ror64 st10 dir))
+         (p (nth 0 st11))
+         (f (nth 1 st11))
+         (sk (nth 2 st11)))
     (print (cat "=== SUMMARY: PASS=" (cat (str p) (cat " FAIL=" (cat (str f) (cat " SKIP=" (cat (str sk) " ===")))))))
     (if (fx= f 0) 0 1)))

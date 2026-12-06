@@ -4112,7 +4112,7 @@ export function xanVerifyForms(rawForms: unknown): unknown {
       const normAmap = al_at(p, 11n);
       return xanLetOk(
         (_cv(xanT12CheckCallVlens(defuns, fnmap)))(
-          _ec(xanT12CheckEffCtorsIn(defuns, sopmap, vmap, smap, dmap, tsigs)),
+          _ec(xanT12CheckEffCtors(defuns, sopmap, vmap)),
           vd(
             xanVerifyAllDefuns(
               defuns,

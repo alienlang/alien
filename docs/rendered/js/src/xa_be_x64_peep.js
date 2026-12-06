@@ -1162,6 +1162,7 @@ function xaBeX64PeepSingleGprDefP(op) {
     case 132n:
     case 135n:
     case 137n:
+    case 183n:
     case 138n:
     case 139n:
     case 141n:
@@ -1990,6 +1991,7 @@ function xaBeX64PeepRunExTailB(ins, op, r1, refM, safeSlotMin, hasJtblP, copyM, 
     case 69n:
     case 78n:
     case 137n:
+    case 183n:
     case 138n:
     case 139n:
     case 163n:

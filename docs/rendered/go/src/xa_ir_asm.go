@@ -681,6 +681,8 @@ func xaOpId(op any) int64 {
 				return 68
 			} else if alEqual(op, "ror-ri32") {
 				return 137
+			} else if alEqual(op, "ror-ri64") {
+				return 183
 			} else if alEqual(op, "rdgsbase") {
 				return 177
 			} else {
@@ -2320,7 +2322,7 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	switch __xar_case_k {
 	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163, 177:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 183, 138, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == reg)
 	case 76, 140, 145:
 		return (nth(2, ins) == reg)
@@ -3256,7 +3258,7 @@ func xaGcdRegpos(op any) any {
 		return nil
 	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163:
 		return []any{1, 2}
-	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 138, 141, 177, 178:
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 183, 138, 141, 177, 178:
 		return []any{1}
 	case 2, 14, 38, 135, 143:
 		return []any{1}
@@ -3597,7 +3599,7 @@ func xaGcdFwd(xs any, i any, gen any, kill any, evs any, st any) any {
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
-		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 57, 58, 67, 18, 20, 70, 137, 138:
+		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 57, 58, 67, 18, 20, 70, 137, 183, 138:
 			if (alEq(alHead(alTail(ins)), 5) || (!(alVecRef(st, 5) == nil))) {
 				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
 			} else {
@@ -4615,6 +4617,8 @@ func xaGasInstHigh(op any, ins any) any {
 		)
 	case 137:
 		return xaCat5("  ror ", xaReg32Name(nth(1, ins)), ", ", alStr(nth(2, ins)), "\n")
+	case 183:
+		return xaCat5("  ror ", xaRegName(nth(1, ins)), ", ", alStr(nth(2, ins)), "\n")
 	case 138:
 		return xaCat3("  bswap ", xaReg32Name(nth(1, ins)), "\n")
 	case 139:

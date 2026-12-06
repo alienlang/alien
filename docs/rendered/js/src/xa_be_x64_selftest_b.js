@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 39 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1710,6 +1710,82 @@ function xaBeX64PeepCtzSelftest() {
     return true;
   } else {
     throw new Error("x64 selftest: non-zero bsf/bsr cmove peephole regression");
+  }
+}
+
+/**
+ * AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
+ * combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
+ * sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,
+ * Neon 98cef53d MEDIUM-1) that must keep their shifts.
+ */
+function xaBeX64RotSelftestSrc() {
+  return "(air-module rot_mod\n     (func rot_p1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_p2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (b i64) (l.shr x (i 1)))\n         (= (a i64) (l.shl x (i 63)))\n         (= (d i64) (l.xor b a))\n         (ret d)))\n     (func rot_p3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 7)))\n         (= (b i64) (l.shr x (i 57)))\n         (= (d i64) (l.add b a))\n         (= (e i64) (l.mul d y))\n         (ret e)))\n     (func rot_n1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 32)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (= (e i64) (l.add d a))\n         (ret e)))\n     (func rot_n3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr y (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n4 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.sar x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n5 ((x i32)) -> (i32)\n       (attrs (effects) (caps))\n       (block entry ((x i32))\n         (= (a i32) (l.shl x (i 31)))\n         (= (b i32) (l.shr x (i 1)))\n         (= (d i32) (l.or a b))\n         (ret d)))\n     (func rot_n6 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 4611686018427387904)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n7 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i -9223372036854775808)))\n         (= (d i64) (l.or a b))\n         (ret d))))";
+}
+
+/** Counts of the 64-bit rotates `(183 r k)` in an x86-64 IR list, in order. */
+// local
+function xaBeX64StRor64Cnts(ir, acc) {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(ir)) && (head(head(ir)) === 183n))) {
+    return xaBeX64StRor64Cnts(tail(ir), cons(nth(2n, head(ir)), acc));
+  } else {
+    return xaBeX64StRor64Cnts(tail(ir), acc);
+  }
+}
+
+/**
+ * The rotate idiom lowers to one `ror r64, 64-k` with no shift left over (full and fast RA), and every near miss
+ * keeps its shifts and gets no rotate. Op 183 sizes and encodes identically with the Win64 and tc-r15 (Android
+ * x86-64) object options, where op 182 is the 8-byte page-probe pseudo-op (Neon 98cef53d CRITICAL-1).
+ */
+function xaBeX64RotateSelftest() {
+  const pr = xaAirParseStr(xaBeX64RotSelftestSrc());
+  const full = (
+    al_truthy(head(pr))
+      ? xaBeX64CompileMod(tail(pr), new Map(), xaCmodNew(), null)
+      : xaAirErr("rot parse")
+  );
+  const fast = (
+    al_truthy(head(pr))
+      ? xaBeX64CompileMod(tail(pr), new Map(), xaCmodNew(), true)
+      : xaAirErr("rot parse")
+  );
+  const fi = (al_truthy(xaAirErrP(full)) ? null : nth(0n, tail(full)));
+  const ai = (al_truthy(xaAirErrP(fast)) ? null : nth(0n, tail(fast)));
+  const r9 = [183n, 9n, 33n];
+  if (((!al_truthy(xaAirErrP(full))) &&
+    (!al_truthy(xaAirErrP(fast))) &&
+    al_equal(xaBeX64StRor64Cnts(nth(0n, fi), null), [33n]) &&
+    al_equal(xaBeX64StRor64Cnts(nth(1n, fi), null), [1n]) &&
+    al_equal(xaBeX64StRor64Cnts(nth(2n, fi), null), [57n]) &&
+    al_equal(xaBeX64StRor64Cnts(nth(0n, ai), null), [33n]) &&
+    al_equal(xaBeX64StRor64Cnts(nth(2n, ai), null), [57n]) &&
+    (!(al_truthy(xaBeX64StHasOpP(nth(0n, fi), 34n)))) &&
+    (!(al_truthy(xaBeX64StHasOpP(nth(0n, fi), 35n)))) &&
+    (!(al_truthy(xaBeX64StHasOpP(nth(1n, fi), 34n)))) &&
+    (!(al_truthy(xaBeX64StHasOpP(nth(1n, fi), 35n)))) &&
+    (xaBeX64StRor64Cnts(nth(3n, fi), null) === null) &&
+    al_truthy(xaBeX64StHasOpP(nth(3n, fi), 35n)) &&
+    (xaBeX64StRor64Cnts(nth(4n, fi), null) === null) &&
+    al_truthy(xaBeX64StHasOpP(nth(4n, fi), 35n)) &&
+    (xaBeX64StRor64Cnts(nth(5n, fi), null) === null) &&
+    al_truthy(xaBeX64StHasOpP(nth(5n, fi), 35n)) &&
+    (xaBeX64StRor64Cnts(nth(6n, fi), null) === null) &&
+    al_truthy(xaBeX64StHasOpP(nth(6n, fi), 36n)) &&
+    (xaBeX64StRor64Cnts(nth(7n, fi), null) === null) &&
+    (xaBeX64StRor64Cnts(nth(8n, fi), null) === null) &&
+    (xaBeX64StRor64Cnts(nth(9n, fi), null) === null) &&
+    (xaBeX64StRor64Cnts(nth(8n, ai), null) === null) &&
+    (xaBeX64StRor64Cnts(nth(9n, ai), null) === null) &&
+    (xaInstSize(r9, 0n) === 4n) &&
+    (xaInstSizeOpts(r9, 0n, true) === 4n) &&
+    al_equal(xaEncInstRawOpts(r9, 0n, new Map(), null, true, true), xaEncRor64Raw(9n, 33n, null)) &&
+    al_equal(xaEncInstRawOpts(r9, 0n, new Map(), null, null, true), xaEncInstRaw(r9, 0n, new Map(), null)))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: 64-bit rotate idiom (ror r64) regression");
   }
 }
 

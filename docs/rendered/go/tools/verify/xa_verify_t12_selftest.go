@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 18 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 16 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -319,89 +319,12 @@ func xanStT12GoodLimits() any {
 	}
 }
 
-// Wave-T14 match-binder positives: monomorphic refined alias, inline field refinement, closed symbol union,
-// generic ADTs instantiated with refined/union type args, nested patterns, wildcards, and module-qualified variants.
-// local
-func xanStT14GoodMatch(port any, meth2 any) any {
-	res := "(data (Result a e) (Ok (val a)) (Err (err e)))"
-	ep := "(data Ep (Ok (port Port)) (No))"
-	vr := "(data Res (Err (v Method)))"
-	vc := "(def vc ((v Method)) -> i64 (case v ((get) 1) ((post) 2)))"
-	return []any{
-		alCat(meth2, " ", vr, " ", vc, " (def rc ((r Res)) -> i64 (match r ((Err v) (vc v))))"),
-		alCat(meth2, " ", vr, " (def rc ((r Res)) -> i64 (ensures (>= result 1)) (match r ((Err v) (case v ((get) 1) ((post) 2)))))"),
-		alCat(meth2, " ", vr, " (def rc ((r Res)) -> i64 (ensures (>= result 1)) (match r ((Err v) (if (eq v 'get) 1 (if (eq v 'post) 2 -99)))))"),
-		alCat(meth2, " ", vr, " (def rc ((r Res)) -> Method (match r ((Err v) v)))"),
-		alCat(meth2, " ", vr, " (def rc ((r Res)) -> Res (match r ((Err v) (Err v))))"),
-		alCat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))"),
-		alCat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) (_ 1)))"),
-		alCat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) :when (< p 1) (- 0 5)) ((Ok p) p) ((No) 1)))"),
-		alCat(port, " (data Span (Range (lo Port) (hi Port))) (def plo ((s Span)) -> i64 (ensures (>= result 1)) (match s ((Range lo hi) lo)))"),
-		"(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def phi ((x Iv)) -> i64 (ensures (>= result 0)) (match x ((R a b) b)))",
-		alCat(port, " (data PairPort (Mk (a Port) (b i64))) (def pf ((x PairPort)) -> i64 (ensures (>= result 1)) (match x ((Mk p _) p)))"),
-		alCat(port, " ", res, " (def mk ((p Port)) -> (Result Port i64) (Ok p)) (def gp ((r (Result Port i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) 1)))"),
-		alCat(meth2, " ", res, " ", vc, " (def gv ((r (Result i64 Method))) -> i64 (match r ((Ok n) n) ((Err v) (vc v))))"),
-		alCat(port, " (type PrivPort (Port p (<= p 1023))) ", res, " (def f ((r (Result Port PrivPort))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err q) q)))"),
-		alCat(port, " (type P2 Port) ", res, " (def f ((r (Result P2 i64))) -> (Result Port i64) r) (def g ((r (Result P2 i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) 1)))"),
-		alCat(port, " ", ep, " (data Outer (Wrap (ep Ep)) (Empty)) (def pl ((o Outer)) -> i64 (ensures (>= result 1)) (match o ((Wrap (Ok p)) p) ((Wrap (No)) 1) ((Empty) 1)))"),
-		alCat(port, " (data (Plist a) (Pnil) (Pcons (hd a) (tl (Plist a)))) (def snd-or ((xs (Plist Port))) -> i64 (ensures (>= result 1)) (match xs ((Pcons _ (Pcons p _)) p) ((Pcons p Pnil) p) (Pnil 1)))"),
-		alCat("(module m (export Port Ep Ok No pl) ", port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1))))"),
-		alCat("(module m (export Port Method Result Ok Err) ", port, " ", meth2, " ", res, ") (import m)", " (def vc ((v m/Method)) -> i64 (case v ((get) 1) ((post) 2)))", " (def gp ((r (m/Result m/Port i64))) -> i64 (ensures (>= result 1)) (match r ((m/Ok p) p) ((m/Err e) 1)))", " (def gv ((r (m/Result i64 m/Method))) -> i64 (match r ((m/Ok n) n) ((m/Err v) (vc v))))"),
-	}
-}
-
-// Wave-T14 match-binder soundness negatives: over-strong ensures, plain/cross-variant fields, shadowing, any/utd
-// scrutinees, wrapper laundering, generic retype/polymorphic laundering, container fields, and effectful forgery.
-// local
-func xanStT14BadMatch(port any, meth2 any) any {
-	res := "(data (Result a e) (Ok (val a)) (Err (err e)))"
-	ep := "(data Ep (Ok (port Port)) (No))"
-	vr := "(data Res (Err (v Method)))"
-	vc := "(def vc ((v Method)) -> i64 (case v ((get) 1) ((post) 2)))"
-	return []any{
-		alCat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 99999)) (match e ((Ok p) p) ((No) 1)))"),
-		"(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def f ((x Iv)) -> i64 (ensures (>= result 0)) (match x ((R a b) a)))",
-		alCat(port, " (data D (A (x Port)) (B (x i64))) (def f ((d D)) -> i64 (ensures (>= result 1)) (match d ((A x) x) ((B x) x)))"),
-		alCat(port, " (data D (A (x Port)) (B (x i64))) (def f ((d D)) -> i64 (ensures (>= result 1)) (match d ((or (A x) (B x)) x)))"),
-		alCat(port, " ", ep, " (def f ((x any)) -> i64 (ensures (>= result 1)) (match x ((Ok p) p) (_ 1)))"),
-		alCat(port, " ", ep, " (def f ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (let ((p (- 0 5))) p)) ((No) 1)))"),
-		alCat(port, " ", ep, " (data Pl (P (v i64))) (def f ((e Ep) (q Pl)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (match q ((P p) p))) ((No) 1)))"),
-		"(type Empty (i64 n (and (< n 0) (> n 0)))) (data Weird (W (e Empty) (x i64))) (def f ((w Weird)) -> i64 (ensures (>= result 999)) (match w ((W _ x) x)))",
-		alCat(port, " ", ep, " (def bad () -> Ep (Ok 0))"),
-		"(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def bad () -> Iv (R 1 -1))",
-		alCat(port, " ", res, " (def bad () -> (Result Port i64) (Ok 0))"),
-		alCat(meth2, " ", res, " (def bad () -> (Result i64 Method) (Err 'delete))"),
-		alCat(port, " (data (Plist a) (Pnil) (Pcons (hd a) (tl (Plist a)))) (def bad () -> (Plist Port) (Pcons 80 (Pcons 0 (Pnil))))"),
-		alCat(port, " ", ep, " (def bad ((xs (vec Ep))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (vec-ref xs 0) ((Ok p) p) ((No) 1)))"),
-		alCat(meth2, " ", vr, " ", vc, " (def bad ((xs (vec Res))) -> i64 (requires (> (vec-len xs) 0)) (match (vec-ref xs 0) ((Err v) (vc v))))"),
-		alCat(meth2, " ", vr, " (def bad ((xs (vec Res))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (vec-ref xs 0) ((Err v) (case v ((get) 1) ((post) 2)))))"),
-		alCat(port, " ", ep, " (data Outer (Wrap (ep Ep)) (Empty)) (def bad ((xs (vec Outer))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (vec-ref xs 0) ((Wrap (Ok p)) p) ((Wrap (No)) 1) ((Empty) 1)))"),
-		alCat(port, " ", ep, " (data Outer (Wrap (ep Ep))) (def bad ((xs (vec Ep))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (Wrap (vec-ref xs 0)) ((Wrap (Ok p)) p) ((Wrap (No)) 1)))"),
-		alCat(port, " ", ep, " (data (Box a) (Wrap (val a))) (def bad ((xs (vec Ep))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (Wrap (vec-ref xs 0)) ((Wrap (Ok p)) p) ((Wrap (No)) 1)))"),
-		alCat(port, " ", ep, " (struct Wrap (ep Ep)) (def bad ((xs (vec Wrap))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (Wrap-ep (vec-ref xs 0)) ((Ok p) p) ((No) 1)))"),
-		alCat(port, " ", res, " (def bad ((r (Result Port i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) e)))"),
-		alCat(port, " ", res, " (def bad ((r (Result i64 i64))) -> (Result Port i64) (match r ((Ok n) r) ((Err e) (Err e))))"),
-		alCat(port, " (type PrivPort (Port p (<= p 1023))) ", res, " (def bad ((r (Result i64 Port))) -> (Result i64 PrivPort) (match r ((Ok n) (Ok n)) ((Err e) r)))"),
-		alCat(port, " ", res, " (def (wrap a) ((x a)) -> (Result a i64) (Ok x)) (def bad () -> (Result Port i64) (wrap 0))"),
-		alCat(port, " ", res, " (def (id-res a) ((r (Result a i64)) (x a)) -> (Result a i64) (Ok x)) (def bad ((r (Result Port i64))) -> (Result Port i64) (id-res r 0))"),
-		alCat(meth2, " ", res, " ", vr, " (def (rmk a) ((n i64) (r (Result a i64)) (x a)) -> (Result a i64) (requires (>= n 0)) (decreases n) (if (= n 0) (Ok x) (rmk (- n 1) r x))) (def bad ((r (Result Method i64)) (xs (vec Res))) -> (Result Method i64) (requires (> (vec-len xs) 0)) (match (vec-ref xs 0) ((Err v) (rmk 1 r v))))"),
-		alCat(port, " (data (Bag a) (One (x a)) (Many (xs (vec a)))) (def bad ((b (Bag Port))) -> i64 (match b ((One x) x) ((Many xs) 1)))"),
-		alCat(port, " ", res, " (def forge () -> (Result Port i64) (!io) (Ok -5))"),
-		alCat(meth2, " ", res, " (struct Wrap (r (Result i64 Method))) (def forge () -> Wrap (!io) (make-Wrap (Err 'nope)))"),
-		alCat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (pl (funcall Ok 0)))"),
-		alCat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (pl (apply Ok (list 0))))"),
-		alCat(port, " (struct S (port Port)) (def pl ((s S)) -> i64 (ensures (>= result 1)) (s-port s))", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (pl (funcall make-S 0)))"),
-		alCat(port, " ", res, " (def gp ((r (Result Port i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) 1)))", " (def mk0 () -> (Result i64 i64) (Ok 0)) (def (go !e) ((f (fn () i64 !e))) -> i64 !e (gp (mk0)))"),
-		alCat(port, " (def gq ((p Port)) -> i64 (ensures (>= result 1)) p)", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (gq 0))"),
-		"(type a (i64 p (>= p 100))) (data (G a) (Mk (v a))) (def use ((g (G i64))) -> i64 (ensures (>= result 100)) (match g ((Mk v) v)))",
-		alCat(meth2, " (type a Method) (data (G a) (Mk (v a)))", " (def use ((g (G sym))) -> i64 (ensures (<= result 2)) (match g ((Mk v) (case v ((get) 1) ((post) 2) (else 99)))))"),
-	}
-}
-
 // Test 27 (Wave-T12): singleton symbol literal types with exhaustive `case` (#4), polymorphic length-indexed
-// vectors (#5) and refinement type aliases with struct/ADT field invariants (#6), plus Wave-T14 ADT match-binder
-// field invariants and generic ADT instantiations. Every positive carries real kernel certificates and every
-// negative fails closed for its own stated reason.
+// vectors (#5) and refinement type aliases with struct/ADT field invariants (#6). Every positive carries real
+// kernel certificates and every negative fails closed for its own stated reason. The headline obligations are
+// that a closed symbol union plus an exhaustive case discharges a real contract while its FALSE variant is
+// refuted, that only the length RELATION (never an absolute length) is assumed for a symbolic index, and that
+// a refinement predicate is proved at every construction site before any accessor may assume it.
 // !caps: (!io !try)
 func xanStT12SymPolyvecRefine() any {
 	meth := "(type Method (or 'get 'post 'put 'delete))"
@@ -415,10 +338,7 @@ func xanStT12SymPolyvecRefine() any {
 			xanStT12GoodVlen(),
 			append(
 				xanStT12GoodRefine(port, ep),
-				append(
-					xanStT12GoodReview(port, meth2),
-					append(xanStT12GoodReview2(port), append(xanStT12GoodLimits(), xanStT14GoodMatch(port, meth2))),
-				),
+				append(xanStT12GoodReview(port, meth2), append(xanStT12GoodReview2(port), xanStT12GoodLimits())),
 			),
 		),
 	)
@@ -428,10 +348,7 @@ func xanStT12SymPolyvecRefine() any {
 			xanStT12BadVlen(qsig),
 			append(
 				xanStT12BadRefine(port, ep),
-				append(
-					xanStT12BadReview(port, meth2),
-					append(xanStT12BadReview2(port), append(xanStT12BadLimits(), xanStT14BadMatch(port, meth2))),
-				),
+				append(xanStT12BadReview(port, meth2), append(xanStT12BadReview2(port), xanStT12BadLimits())),
 			),
 		),
 	)
@@ -447,17 +364,9 @@ func xanStT12SymPolyvecRefine() any {
 		"(def (copy N) ((a (i64-vec N))) -> int (+ (i64-vec-len a) 0))",
 		"(def (copy N) ((a (i64-vec N))) -> int (i64-vec-len a))",
 	)
-	eq3 := xanVerifyOptEquiv(
-		alCat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (+ p 0)) ((No) 1)))"),
-		alCat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))"),
-	)
 	eqb1 := xanVerifyOptEquiv(
 		alCat(meth, " (def c ((m Method)) -> i64 (case m ((get) 200) (t 1)))"),
 		alCat(meth, " (def c ((m Method)) -> i64 (case m ((get) 201) (t 1)))"),
-	)
-	eqb2 := xanVerifyOptEquiv(
-		alCat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (+ p 1)) ((No) 1)))"),
-		alCat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))"),
 	)
 	ok := alAnd(
 		alHead(gr),
@@ -474,12 +383,7 @@ func xanStT12SymPolyvecRefine() any {
 									return alAnd(
 										alHead(eq1),
 										func() any {
-											return alAnd(
-												alHead(eq2),
-												func() any {
-													return alAnd(alHead(eq3), func() any { return ((alHead(eqb1) == nil) && (alHead(eqb2) == nil)) })
-												},
-											)
+											return alAnd(alHead(eq2), func() any { return (alHead(eqb1) == nil) })
 										},
 									)
 								},
@@ -506,14 +410,10 @@ func xanStT12SymPolyvecRefine() any {
 				return alCat("closed-union case equivalence failed: ", alStr(alTail(eq1)))
 			} else if (!alTruthy(alHead(eq2))) {
 				return alCat("length-indexed equivalence failed: ", alStr(alTail(eq2)))
-			} else if (!alTruthy(alHead(eq3))) {
-				return alCat("match-binder equivalence failed: ", alStr(alTail(eq3)))
 			} else if alTruthy(alHead(eqb1)) {
 				return "a drifted closed-union case body was accepted as equivalent"
-			} else if alTruthy(alHead(eqb2)) {
-				return "a drifted match-binder body was accepted as equivalent"
 			} else {
-				return alCat("positive=", alStr(alTail(gr)), " rejected=", alStr(alTail(br)), "/", alStr(alTail(br)), " case_vcs=", alStr(alAt(alTail(cnt), 3)), " case_kernel_certs=", alStr(alAt(alTail(cnt), 4)), " field_vcs=", alStr(alAt(alTail(cnt6), 3)), " field_kernel_certs=", alStr(alAt(alTail(cnt6), 4)), " equiv_valid=3/3 equiv_bad_rejected=2/2")
+				return alCat("positive=", alStr(alTail(gr)), " rejected=", alStr(alTail(br)), "/", alStr(alTail(br)), " case_vcs=", alStr(alAt(alTail(cnt), 3)), " case_kernel_certs=", alStr(alAt(alTail(cnt), 4)), " field_vcs=", alStr(alAt(alTail(cnt6), 3)), " field_kernel_certs=", alStr(alAt(alTail(cnt6), 4)), " equiv_valid=2/2 equiv_bad_rejected=1/1")
 			}
 		}(),
 	)

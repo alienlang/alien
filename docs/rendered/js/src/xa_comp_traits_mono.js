@@ -353,15 +353,9 @@ function xaTrDvField(owner, i, ctx) {
 /**
  * Type of the ADT field a lowered `match` arm reads with `(vec-ref <scrutinee> <k>)`: the arm's tag names the
  * variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
- * the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
- * (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
+ * the instantiation is unknown, which leaves the binding untyped exactly as before.
  */
-function xaTrAdtFieldTy(e0, env, ctx) {
-  const e = (
-    (pairp(e0) && al_equal(head(e0), sym("__xa_uniq")) && al_truthy(xaGtypMfldSpec(tail(e0))))
-      ? nth(2n, e0)
-      : e0
-  );
+function xaTrAdtFieldTy(e, env, ctx) {
   const v = xaTrVecrefVar(e);
   const i = ((v === null) ? -1n : (nth(2n, e) - 1n));
   if ((i < 0n)) {

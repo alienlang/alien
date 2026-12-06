@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 193 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xan_valid_bang_type_p/1, xan_type_is_unique_p/1, xan_collapse_opt_type/1, xan_canon_prim_sym/1, xan_canon_prim_type_list/2, xan_canon_prim_type_expr/1, xan_type_member_p/2, xan_flatten_or_types/3, xan_normalize_or_type/1, xan_or_type_args_p/6, xan_type_list_mentions_future_p/4, xan_fields_mention_future_p/4, xan_variants_mention_future_p/4, xan_type_mentions_future_p/4, xan_type_expr_list_p/7, xan_type_expr_p_in/7, xan_type_args_p/7, xan_type_expr_p/5, xan_type_expr_expanded_p/5, xan_type_kind_list_in/6, xan_flatten_union_kinds/3, xan_make_union_kind/1, xan_or_member_kinds_in/5, xan_type_kind_in/5, xan_type_kind_args_in/7, xan_packed_vec_kind/1, xan_norm_fn_eff_tok/3, xan_norm_fn_eff_bound_list/3, xan_norm_fn_eff_bound/2, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_opt_kind_p/1, xan_pid_kind_p/1, xan_union_kind_p/1, xan_kind_list_has_bool_p/1, xan_int_k_p/1, xan_num_k_p/1, xan_kind_list_has_int_p/1, xan_kind_opt_or_union_has_int_p/1, xan_tuple_kind_p/1, xan_values_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_list_compat_p/2, xan_kind_all_compat_p/2, xan_kind_any_compat_p/2, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_bool_or_opt_bool_p/1, xan_unwrap_single_val/1, xan_multi_values_kind_p/1, xan_kind_guard_list_compat_p/3, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_eff_list/3, xan_subst_eff/2, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_tylen_indexed_p/2, xan_tylen_free_loop/2, xan_tylen_unmodelled_p/2, xan_tylen_unmodelled_loop/2, xan_tylen_modelled_ok_p/2, xan_tylen_pos_ok_p/3, xan_resolve_type_expr_in/7, xan_resolve_type_expr/6, xan_resolve_param_type_expr/6, xan_resolve_ret_type_expr_in/7, xan_resolve_ret_type_expr/6, xan_resolve_def_ret_type_expr/6, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_rest_param/11, xan_parse_params/11, xan_norm_let_binds/7, xan_norm_let_list/7, xan_norm_let_cond/7, xan_norm_let_case/7, xan_norm_let_match/7, xan_norm_let_expr/6, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/4, xan_tylen_fact/2, xan_tylen_param_facts/3, xan_tylen_ret_ens/1, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_dist_pat_or/2, xan_dist_pat_or_alts/3, xan_dist_pat_args/2, xan_cart_cons_pats/4, xan_cons_each_tail/4, xan_wrap_ctor_arg_lists/3, xan_push_or_items/4, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_spec_rows_ctor/5, xan_filter_irref_col0/3, xan_all_variants_rows_cov_p/5, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_typed_specs/4, xan_audit_rest_spec/4, xan_audit_eff_let_binds/5, xan_audit_eff_match/4, xan_audit_eff_case/4, xan_audit_eff_cond/4, xan_audit_eff_expr_list/4, xan_audit_eff_expr/4, xan_audit_let_binds/11, xan_audit_expr_list/9, xan_audit_cond_clauses/9, xan_audit_case_clauses/9, xan_audit_match_clauses/9, xan_audit_expr/9, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3]).
+-export([xan_valid_bang_type_p/1, xan_type_is_unique_p/1, xan_collapse_opt_type/1, xan_canon_prim_sym/1, xan_canon_prim_type_list/2, xan_canon_prim_type_expr/1, xan_type_member_p/2, xan_flatten_or_types/3, xan_normalize_or_type/1, xan_or_type_args_p/6, xan_type_list_mentions_future_p/4, xan_fields_mention_future_p/4, xan_variants_mention_future_p/4, xan_type_mentions_future_p/4, xan_type_expr_list_p/7, xan_type_expr_p_in/7, xan_type_args_p/6, xan_type_expr_p/5, xan_type_expr_expanded_p/5, xan_type_kind_list_in/6, xan_flatten_union_kinds/3, xan_make_union_kind/1, xan_or_member_kinds_in/5, xan_type_kind_in/5, xan_type_kind_args_in/6, xan_packed_vec_kind/1, xan_norm_fn_eff_tok/3, xan_norm_fn_eff_bound_list/3, xan_norm_fn_eff_bound/2, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_opt_kind_p/1, xan_pid_kind_p/1, xan_union_kind_p/1, xan_kind_list_has_bool_p/1, xan_int_k_p/1, xan_num_k_p/1, xan_kind_list_has_int_p/1, xan_kind_opt_or_union_has_int_p/1, xan_tuple_kind_p/1, xan_values_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_list_compat_p/2, xan_kind_all_compat_p/2, xan_kind_any_compat_p/2, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_bool_or_opt_bool_p/1, xan_unwrap_single_val/1, xan_multi_values_kind_p/1, xan_kind_guard_list_compat_p/3, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_eff_list/3, xan_subst_eff/2, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_tylen_indexed_p/2, xan_tylen_free_loop/2, xan_tylen_unmodelled_p/2, xan_tylen_unmodelled_loop/2, xan_tylen_modelled_ok_p/2, xan_tylen_pos_ok_p/3, xan_resolve_type_expr_in/7, xan_resolve_type_expr/6, xan_resolve_param_type_expr/6, xan_resolve_ret_type_expr_in/7, xan_resolve_ret_type_expr/6, xan_resolve_def_ret_type_expr/6, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_rest_param/11, xan_parse_params/11, xan_norm_let_binds/7, xan_norm_let_list/7, xan_norm_let_cond/7, xan_norm_let_case/7, xan_norm_let_match/7, xan_norm_let_expr/6, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/4, xan_tylen_fact/2, xan_tylen_param_facts/3, xan_tylen_ret_ens/1, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_dist_pat_or/2, xan_dist_pat_or_alts/3, xan_dist_pat_args/2, xan_cart_cons_pats/4, xan_cons_each_tail/4, xan_wrap_ctor_arg_lists/3, xan_push_or_items/4, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_spec_rows_ctor/5, xan_filter_irref_col0/3, xan_all_variants_rows_cov_p/5, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_typed_specs/4, xan_audit_rest_spec/4, xan_audit_eff_let_binds/5, xan_audit_eff_match/4, xan_audit_eff_case/4, xan_audit_eff_cond/4, xan_audit_eff_expr_list/4, xan_audit_eff_expr/4, xan_audit_let_binds/11, xan_audit_expr_list/9, xan_audit_cond_clauses/9, xan_audit_case_clauses/9, xan_audit_match_clauses/9, xan_audit_expr/9, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3]).
 
 %% Reject invalid uniqueness prefixes like !i64 (only vec/map/typed-vecs allowed)
 xan_valid_bang_type_p(Sym) ->
@@ -257,28 +257,41 @@ xan_type_mentions_future_p(Ty, Smap, Dmap, Visited) ->
             S = string:lowercase(al_str(Hd)),
             case (S =:= "future") of
                 true -> true;
-                false -> case ((Hd =:= '__xan_ref') andalso (xan_proper_list_len(Ty) >= 4)) of
+                false -> case (((Hd =:= '__xan_nom') orelse (S =:= "struct")) andalso
+                    (xan_proper_list_len(Ty) =:= 2) andalso
+                    is_atom(al_car(al_cdr(Ty)))) of
                     true -> xan_type_mentions_future_p(al_car(al_cdr(Ty)), Smap, Dmap, Visited);
-                    false -> case (((Hd =:= '__xan_nom') orelse (S =:= "struct")) andalso
-                        (xan_proper_list_len(Ty) =:= 2) andalso
-                        is_atom(al_car(al_cdr(Ty)))) of
-                        true -> xan_type_mentions_future_p(al_car(al_cdr(Ty)), Smap, Dmap, Visited);
-                        false -> case ((S =:= "fn") andalso
-                            ((xan_proper_list_len(Ty) =:= 3) orelse (xan_proper_list_len(Ty) =:= 4)) andalso
-                            al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
-                            true -> case xan_type_list_mentions_future_p(al_car(al_cdr(Ty)), Smap, Dmap, Visited) of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    false -> case ((S =:= "fn") andalso
+                        ((xan_proper_list_len(Ty) =:= 3) orelse (xan_proper_list_len(Ty) =:= 4)) andalso
+                        al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
+                        true -> case xan_type_list_mentions_future_p(al_car(al_cdr(Ty)), Smap, Dmap, Visited) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                xan_type_mentions_future_p(al_nth(2, Ty), Smap, Dmap, Visited)
+                        end;
+                        false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap)) of
+                            true -> case xan_type_list_mentions_future_p(al_cdr(Ty), Smap, Dmap, Visited) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
-                                    xan_type_mentions_future_p(al_nth(2, Ty), Smap, Dmap, Visited)
+                                    case (not maps:is_key(Hd, Visited)) of
+                                        true ->
+                                            xan_fields_mention_future_p(
+                                                al_at(maps:get(Hd, Smap, nil), 1),
+                                                Smap,
+                                                Dmap,
+                                                al_put(Visited, Hd, true)
+                                            );
+                                        false -> nil
+                                    end
                             end;
-                            false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap)) of
+                            false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso maps:is_key(Hd, Dmap)) of
                                 true -> case xan_type_list_mentions_future_p(al_cdr(Ty), Smap, Dmap, Visited) of
-                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                     _ ->
                                         case (not maps:is_key(Hd, Visited)) of
                                             true ->
-                                                xan_fields_mention_future_p(
-                                                    al_at(maps:get(Hd, Smap, nil), 1),
+                                                xan_variants_mention_future_p(
+                                                    al_at(maps:get(Hd, Dmap, nil), 1),
                                                     Smap,
                                                     Dmap,
                                                     al_put(Visited, Hd, true)
@@ -286,23 +299,7 @@ xan_type_mentions_future_p(Ty, Smap, Dmap, Visited) ->
                                             false -> nil
                                         end
                                 end;
-                                false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso maps:is_key(Hd, Dmap)) of
-                                    true -> case xan_type_list_mentions_future_p(al_cdr(Ty), Smap, Dmap, Visited) of
-                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                        _ ->
-                                            case (not maps:is_key(Hd, Visited)) of
-                                                true ->
-                                                    xan_variants_mention_future_p(
-                                                        al_at(maps:get(Hd, Dmap, nil), 1),
-                                                        Smap,
-                                                        Dmap,
-                                                        al_put(Visited, Hd, true)
-                                                    );
-                                                false -> nil
-                                            end
-                                    end;
-                                    false -> xan_type_list_mentions_future_p(al_cdr(Ty), Smap, Dmap, Visited)
-                                end
+                                false -> xan_type_list_mentions_future_p(al_cdr(Ty), Smap, Dmap, Visited)
                             end
                         end
                     end
@@ -505,19 +502,7 @@ xan_type_expr_p_in(Expr, Tmap, Tparams, EpSet, Intarg, AllowNom, AllowVal) ->
                                                                     (xan_tmap_arity(Tmap, Hd) > 0)) of
                                                                     true -> case (N =:= xan_tmap_arity(Tmap, Hd)) of
                                                                         true ->
-                                                                            xan_type_args_p(
-                                                                                Args,
-                                                                                xan_tmap_epflags(Tmap, Hd),
-                                                                                Tmap,
-                                                                                Tparams,
-                                                                                EpSet,
-                                                                                AllowNom,
-                                                                                case (Intarg =:= nil orelse Intarg =:= []) of
-                                                                                    true ->
-                                                                                        xan_tmap_data_p(Tmap, Hd);
-                                                                                    false -> nil
-                                                                                end
-                                                                            );
+                                                                            xan_type_args_p(Args, xan_tmap_epflags(Tmap, Hd), Tmap, Tparams, EpSet, AllowNom);
                                                                         false -> nil
                                                                     end;
                                                                     false -> nil
@@ -540,9 +525,8 @@ xan_type_expr_p_in(Expr, Tmap, Tparams, EpSet, Intarg, AllowNom, AllowVal) ->
     end.
 
 %% Validate the arguments of a declared parameterized type, checking effect binder positions as effects
-%% (an in-scope !e, a concrete capability, a capability list, or nil for pure), admitting closed singleton symbol
-%% unions directly as top-level `data` type arguments when `allow-data-arg` is true, and all others as nested types.
-xan_type_args_p(Args, Flags, Tmap, Tparams, EpSet, AllowNom, AllowDataArg) ->
+%% (an in-scope !e, a concrete capability, a capability list, or nil for pure) and all others as types.
+xan_type_args_p(Args, Flags, Tmap, Tparams, EpSet, AllowNom) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> true;
         false -> case (not (is_list(Args) andalso Args =/= [])) of
@@ -550,11 +534,10 @@ xan_type_args_p(Args, Flags, Tmap, Tparams, EpSet, AllowNom, AllowDataArg) ->
             false -> case ((is_list(Flags) andalso Flags =/= []) andalso al_truthy(al_car(Flags))) of
                 true -> case al_truthy(xan_valid_fn_eff_p(al_car(Args), EpSet)) of
                     true ->
-                        xan_type_args_p(al_cdr(Args), al_cdr(Flags), Tmap, Tparams, EpSet, AllowNom, AllowDataArg);
+                        xan_type_args_p(al_cdr(Args), al_cdr(Flags), Tmap, Tparams, EpSet, AllowNom);
                     false -> nil
                 end;
-                false -> case ((al_truthy(AllowDataArg) andalso al_truthy(xan_t12_closed_symset_type_p(al_car(Args)))) orelse
-                    al_truthy(xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil))) of
+                false -> case al_truthy(xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil)) of
                     true ->
                         xan_type_args_p(
                             al_cdr(Args),
@@ -565,8 +548,7 @@ xan_type_args_p(Args, Flags, Tmap, Tparams, EpSet, AllowNom, AllowDataArg) ->
                             Tmap,
                             Tparams,
                             EpSet,
-                            AllowNom,
-                            AllowDataArg
+                            AllowNom
                         );
                     false -> nil
                 end
@@ -767,22 +749,11 @@ xan_type_kind_name(Expr, Smap, Dmap) ->
     end.
 
 %% Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
-%% before falling back to the ordinary type-name table. A refined or closed-symbol-union type parameter strips to
-%% its runtime base at top-level field position and fails closed inside unchecked nested containers (`intarg` true).
+%% before falling back to the ordinary type-name table.
 % local
 xan_type_kind_sym(Expr, Smap, Dmap, TpBind, Intarg) ->
     case ((not (TpBind =:= nil orelse TpBind =:= [])) andalso maps:is_key(Expr, TpBind)) of
-        true -> K = maps:get(Expr, TpBind, nil),
-        case al_truthy(xan_t12_ref_k_p(K)) of
-            true -> case al_truthy(Intarg) of
-                true -> nil;
-                false -> xan_t12_ref_k_base(K)
-            end;
-            false -> case (al_truthy(Intarg) andalso al_truthy(xan_t12_symset_k_p(K))) of
-                true -> nil;
-                false -> K
-            end
-        end;
+        true -> maps:get(Expr, TpBind, nil);
         false -> case al_truthy(xan_sym_bang_p(Expr)) of
             true -> case (al_truthy(Intarg) orelse (not al_truthy(xan_valid_bang_type_p(Expr)))) of
                 true -> nil;
@@ -819,10 +790,7 @@ xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
                     al_truthy(xan_t12_symlit_p(Expr))) of
                     true -> [symset | [xan_t12_symlit_name(Expr)]];
                     false -> case ((Hd =:= '__xan_ref') andalso (N >= 3)) of
-                        true -> case al_truthy(Intarg) of
-                            true -> nil;
-                            false -> xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, Intarg)
-                        end;
+                        true -> xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, Intarg);
                         false -> case ((Hd =:= '__xan_nom') andalso (N =:= 1) andalso is_atom(al_car(Args))) of
                             true -> Nm = al_car(Args),
                             case ((not (Smap =:= nil orelse Smap =:= [])) andalso
@@ -974,7 +942,6 @@ xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
                                                                                                 Smap,
                                                                                                 Dmap,
                                                                                                 TpBind,
-                                                                                                nil,
                                                                                                 nil
                                                                                             ),
                                                                                             case al_null(al_car(Kr_3)) of
@@ -991,7 +958,6 @@ xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
                                                                                                     Smap,
                                                                                                     Dmap,
                                                                                                     TpBind,
-                                                                                                    (Intarg =:= nil orelse Intarg =:= []),
                                                                                                     nil
                                                                                                 ),
                                                                                                 case al_null(al_car(Kr_4)) of
@@ -1024,10 +990,9 @@ xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
         end
     end.
 
-%% Canonicalize a declared type's arguments, turning effect binder positions into opaque `(eff . names)` kinds,
-%% preserving refined and closed-symbol-union arguments on top-level `data` types (`allow-data-arg`), and keeping
-%% ordinary value arguments as plain kinds.
-xan_type_kind_args_in(Args, Flags, Smap, Dmap, TpBind, AllowDataArg, Acc) ->
+%% Canonicalize a declared type's arguments, turning effect binder positions into opaque (eff . names) kinds so an
+%% impure instantiation never collapses onto the pure one, and leaving value positions as ordinary kinds.
+xan_type_kind_args_in(Args, Flags, Smap, Dmap, TpBind, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
         false -> case ((is_list(Flags) andalso Flags =/= []) andalso al_truthy(al_car(Flags))) of
@@ -1041,29 +1006,10 @@ xan_type_kind_args_in(Args, Flags, Smap, Dmap, TpBind, AllowDataArg, Acc) ->
                         Smap,
                         Dmap,
                         TpBind,
-                        AllowDataArg,
                         al_cons(al_cons(eff, al_cdr(Er)), Acc)
                     )
             end;
-            false -> A = al_car(Args),
-            K = case (al_truthy(AllowDataArg) andalso
-                is_atom(A) andalso
-                (not (TpBind =:= nil orelse TpBind =:= [])) andalso
-                maps:is_key(A, TpBind)) of
-                true -> maps:get(A, TpBind, nil);
-                false -> case (al_truthy(AllowDataArg) andalso (not al_null(xan_t12_fty_ref(A)))) of
-                    true -> Bk = xan_type_kind_in(al_car(al_cdr(A)), Smap, Dmap, TpBind, nil),
-                    Ref = xan_t12_fty_ref(A),
-                    case (Bk =:= nil orelse Bk =:= []) of
-                        true -> nil;
-                        false -> xan_t12_ref_k_make(Bk, al_at(Ref, 0), al_at(Ref, 1))
-                    end;
-                    false -> case (al_truthy(AllowDataArg) andalso al_truthy(xan_t12_closed_symset_type_p(A))) of
-                        true -> xan_t12_symset_kind(xan_t12_closed_symset_names(A));
-                        false -> xan_type_kind_in(A, Smap, Dmap, TpBind, true)
-                    end
-                end
-            end,
+            false -> K = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
             case (K =:= nil orelse K =:= []) of
                 true -> [nil];
                 false ->
@@ -1076,7 +1022,6 @@ xan_type_kind_args_in(Args, Flags, Smap, Dmap, TpBind, AllowDataArg, Acc) ->
                         Smap,
                         Dmap,
                         TpBind,
-                        AllowDataArg,
                         al_cons(K, Acc)
                     )
             end
@@ -1266,12 +1211,9 @@ xan_kind_has_any_p(K) ->
                                     _ ->
                                         xan_kind_has_any_p(al_cdr(al_cdr(al_cdr(K))))
                                 end;
-                                false -> case (Tag =:= ref) of
-                                    true -> xan_kind_has_any_p(al_car(al_cdr(K)));
-                                    false -> case ((Tag =:= struct) orelse (Tag =:= data)) of
-                                        true -> xan_kind_has_any_list_p(al_cdr(al_cdr(K)));
-                                        false -> nil
-                                    end
+                                false -> case ((Tag =:= struct) orelse (Tag =:= data)) of
+                                    true -> xan_kind_has_any_list_p(al_cdr(al_cdr(K)));
+                                    false -> nil
                                 end
                             end
                         end
@@ -1570,10 +1512,7 @@ xan_collect_type_arities(Forms, Tmap, Amap, Anames, SeenLow) ->
                                             (a__tc(xan_check_type_decl(Tn, Tps, Tlow, Tmap, SeenLow, (al_str(Hd) ++ " " ++ al_str(Tn)))))(),
                                             xan_collect_type_arities(
                                                 al_cdr(Forms),
-                                                al_put(Tmap, Tn, case (Hd =:= data) of
-                                                    true -> xan_tmap_entry_data(Tps);
-                                                    false -> xan_tmap_entry(Tps)
-                                                end),
+                                                al_put(Tmap, Tn, xan_tmap_entry(Tps)),
                                                 Amap,
                                                 Anames,
                                                 al_put(SeenLow, Tlow, true)
@@ -2019,12 +1958,9 @@ xan_tylen_free_loop(Stk, TpSet) ->
             Rem = al_cdr(Stk),
             case (not (is_list(E) andalso E =/= [])) of
                 true -> xan_tylen_free_loop(Rem, TpSet);
-                false -> case ((al_car(E) =:= '__xan_ref') andalso al_pairp(al_cdr(E))) of
-                    true -> xan_tylen_free_loop(al_cons(al_car(al_cdr(E)), Rem), TpSet);
-                    false -> case al_truthy(xan_tylen_indexed_p(E, TpSet)) of
-                        true -> nil;
-                        false -> xan_tylen_free_loop([al_car(E) | al_cons(al_cdr(E), Rem)], TpSet)
-                    end
+                false -> case al_truthy(xan_tylen_indexed_p(E, TpSet)) of
+                    true -> nil;
+                    false -> xan_tylen_free_loop([al_car(E) | al_cons(al_cdr(E), Rem)], TpSet)
                 end
             end
     end.
@@ -2055,12 +1991,9 @@ xan_tylen_unmodelled_loop(Stk, TpSet) ->
             Rem = al_cdr(Stk),
             case (not (is_list(E) andalso E =/= [])) of
                 true -> xan_tylen_unmodelled_loop(Rem, TpSet);
-                false -> case ((al_car(E) =:= '__xan_ref') andalso al_pairp(al_cdr(E))) of
-                    true -> xan_tylen_unmodelled_loop(al_cons(al_car(al_cdr(E)), Rem), TpSet);
-                    false -> case al_truthy(xan_tylen_unmodelled_p(E, TpSet)) of
-                        true -> true;
-                        false -> xan_tylen_unmodelled_loop([al_car(E) | al_cons(al_cdr(E), Rem)], TpSet)
-                    end
+                false -> case al_truthy(xan_tylen_unmodelled_p(E, TpSet)) of
+                    true -> true;
+                    false -> xan_tylen_unmodelled_loop([al_car(E) | al_cons(al_cdr(E), Rem)], TpSet)
                 end
             end
     end.
@@ -2100,7 +2033,7 @@ xan_resolve_type_expr_in(Ty, Tmap, NormAmap, TpSet, EpSet, Ctx, AllowLen) ->
         true -> al_cons(nil, ("Invalid type in " ++ Ctx ++ ": " ++ al_str(Ty)));
         false ->
             xan_let_ok(
-                (a__rf(xan_t12_check_refine_pos_in(Ty, Tmap, NormAmap, TpSet, Ctx, AllowLen)))(exp(xan_t12_expand_type(Ty, Tmap, NormAmap, TpSet, AllowLen))),
+                (a__rf(xan_t12_check_refine_pos(Ty, NormAmap, Ctx, AllowLen)))(exp(xan_expand_type(Ty, NormAmap, TpSet))),
                 case (not al_truthy(xan_type_expr_expanded_p(exp, Tmap, TpSet, EpSet, nil))) of
                     true -> al_cons(nil, ("Invalid expanded type in " ++ Ctx ++ ": " ++ al_str(exp)));
                     false -> xan_check_tylen_exp(exp, Ctx, AllowLen, TpSet)
@@ -2123,7 +2056,7 @@ xan_resolve_ret_type_expr_in(Ty, Tmap, NormAmap, TpSet, EpSet, Ctx, AllowLen) ->
         true -> al_cons(nil, ("Invalid return type in " ++ Ctx ++ ": " ++ al_str(Ty)));
         false ->
             xan_let_ok(
-                (a__rf(xan_t12_check_refine_pos_in(Ty, Tmap, NormAmap, TpSet, Ctx, AllowLen)))(exp(xan_t12_expand_type(Ty, Tmap, NormAmap, TpSet, AllowLen))),
+                (a__rf(xan_t12_check_refine_pos(Ty, NormAmap, Ctx, AllowLen)))(exp(xan_expand_type(Ty, NormAmap, TpSet))),
                 case (not al_truthy(xan_type_expr_expanded_p(exp, Tmap, TpSet, EpSet, true))) of
                     true -> al_cons(nil, ("Invalid expanded return type in " ++ Ctx ++ ": " ++ al_str(exp)));
                     false -> xan_check_tylen_exp(exp, Ctx, AllowLen, TpSet)
@@ -2940,7 +2873,7 @@ xan_parse_defun(F, Tmap, NormAmap) ->
                                                     true -> al_cons(nil, al_at(Cinfo, 1));
                                                     false ->
                                                         xan_let_ok(
-                                                            (vlr(xan_t12_vlen_sig_facts(Pnames, Ptypes, 'ret-ty', Tps, al_str(Nm))))(rfp(xan_t12_refine_param_facts_in(Ps, NormAmap, TpSet, al_str(Nm), nil)), rfr(xan_t12_refine_ret_ens_in(RawRetTy, NormAmap, TpSet, al_str(Nm)))),
+                                                            (vlr(xan_t12_vlen_sig_facts(Pnames, Ptypes, 'ret-ty', Tps, al_str(Nm))))(rfp(xan_t12_refine_param_facts(Ps, NormAmap, al_str(Nm), nil)), rfr(xan_t12_refine_ret_ens(RawRetTy, NormAmap, al_str(Nm)))),
                                                             begin
                                                                 Rest2 = case al_truthy(HasCap) of
                                                                     true -> al_cdr(Rest1);

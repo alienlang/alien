@@ -506,7 +506,7 @@ fn xav_air_mir_pos_group_02() -> Vec<Val> {
     ]
 }
 
-/// Positive MIR fixtures 03, entries 32-45 of xav-air-mir-positive-tests, in original suite order.
+/// Positive MIR fixtures 03, entries 32-46 of xav-air-mir-positive-tests, in original suite order.
 // local
 fn xav_air_mir_pos_group_03() -> Vec<Val> {
     vec![
@@ -635,6 +635,7 @@ fn xav_air_mir_pos_group_03() -> Vec<Val> {
         xav_amir_pos("air-mir-pos-o2r37-std-static-tags", "xfn_o2r37_pos_2", 2, true, vec![0, "xfn_o2r37_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![12, 4, 16], vec![142, 5, -16, 7], vec![142, 5, -24, 7], vec![15, 0, "std_xclo:foo_xfn_1"], vec![11, 0, 4], vec![3, 5, -16, 0], vec![15, 0, "std_xstr_1"], vec![11, 0, 2], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-o2r37-prefixed-value-slots", "xfn_o2r37_pos_3", 2, true, vec![0, "xfn_o2r37_pos_3"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![12, 4, 16], vec![142, 5, -16, 7], vec![142, 5, -24, 7], vec![16, 0, "std_xsym_1"], vec![3, 5, -16, 0], vec![16, 0, "o1a2b3c4d_2_xq_3"], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-o2r37-entries-named-like-data", "xfn_o2r37_pos_4", 0, true, vec![0, "xfn_o2r37_pos_4"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![15, 11, "xfn:foo_xjtbl_1"], vec![59, 11], vec![15, 11, "std_xfn:foo_xclo_1"], vec![59, 11], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r16-ror64-op183", "xfn_r16r_pos_1", 0, true, vec![0, "xfn_r16r_pos_1"], vec![1, 0, 7], vec![183, 0, 33], vec![1, 1, 6], vec![183, 1, 1], vec![183, 1, 63], vec![21]),
         xav_amir_pos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0, true, vec![0, "xfn_o2r37_pos_5"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![7, 30], vec![0, ".Ldat_o2r37_pos_5"], vec![47, "xstr_0"], vec![47, "xfn_o2r37_pos_5"], vec![47, "std_xclo:foo_xfn_1"], vec![0, 30], vec![1, 4, 5], vec![19, 5], vec![21]),
         cons(
             "air-pos-r28-builtin-clo-strbuf-fd",
@@ -3117,7 +3118,9 @@ fn xav_air_neg_expected_group_06() -> XaiStrPairList {
         cons(
             "air-mir-neg-r16-in-nursery-raw-root",
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
-        )
+        ),
+        cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182")
     ]
 }
 

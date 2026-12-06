@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1858,6 +1858,70 @@ func xaBeX64PeepCtzSelftest() any {
 		return true
 	} else {
 		panic("x64 selftest: non-zero bsf/bsr cmove peephole regression")
+	}
+}
+
+// AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
+// combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
+// sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,
+// Neon 98cef53d MEDIUM-1) that must keep their shifts.
+func xaBeX64RotSelftestSrc() any {
+	return "(air-module rot_mod\n     (func rot_p1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_p2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (b i64) (l.shr x (i 1)))\n         (= (a i64) (l.shl x (i 63)))\n         (= (d i64) (l.xor b a))\n         (ret d)))\n     (func rot_p3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 7)))\n         (= (b i64) (l.shr x (i 57)))\n         (= (d i64) (l.add b a))\n         (= (e i64) (l.mul d y))\n         (ret e)))\n     (func rot_n1 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 32)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n2 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (= (e i64) (l.add d a))\n         (ret e)))\n     (func rot_n3 ((x i64) (y i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64) (y i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr y (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n4 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.sar x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n5 ((x i32)) -> (i32)\n       (attrs (effects) (caps))\n       (block entry ((x i32))\n         (= (a i32) (l.shl x (i 31)))\n         (= (b i32) (l.shr x (i 1)))\n         (= (d i32) (l.or a b))\n         (ret d)))\n     (func rot_n6 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 4611686018427387904)))\n         (= (b i64) (l.shr x (i 33)))\n         (= (d i64) (l.or a b))\n         (ret d)))\n     (func rot_n7 ((x i64)) -> (i64)\n       (attrs (effects) (caps))\n       (block entry ((x i64))\n         (= (a i64) (l.shl x (i 31)))\n         (= (b i64) (l.shr x (i -9223372036854775808)))\n         (= (d i64) (l.or a b))\n         (ret d))))"
+}
+
+// Counts of the 64-bit rotates `(183 r k)` in an x86-64 IR list, in order.
+// local
+func xaBeX64StRor64Cnts(ir any, acc any) any {
+	if (ir == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(ir)) && (alHead(alHead(ir)) == 183)) {
+		return xaBeX64StRor64Cnts(alTail(ir), alCons(nth(2, alHead(ir)), acc))
+	} else {
+		return xaBeX64StRor64Cnts(alTail(ir), acc)
+	}
+}
+
+// The rotate idiom lowers to one `ror r64, 64-k` with no shift left over (full and fast RA), and every near miss
+// keeps its shifts and gets no rotate. Op 183 sizes and encodes identically with the Win64 and tc-r15 (Android
+// x86-64) object options, where op 182 is the 8-byte page-probe pseudo-op (Neon 98cef53d CRITICAL-1).
+func xaBeX64RotateSelftest() any {
+	pr := xaAirParseStr(xaBeX64RotSelftestSrc())
+	full := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileMod(alTail(pr), map[any]any{}, xaCmodNew(), nil) }; return xaAirErr("rot parse") }()
+	fast := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileMod(alTail(pr), map[any]any{}, xaCmodNew(), true) }; return xaAirErr("rot parse") }()
+	fi := func() any { if alTruthy(xaAirErrP(full)) { return nil }; return nth(0, alTail(full)) }()
+	ai := func() any { if alTruthy(xaAirErrP(fast)) { return nil }; return nth(0, alTail(fast)) }()
+	r9 := []any{183, 9, 33}
+	if ((!alTruthy(xaAirErrP(full))) &&
+		(!alTruthy(xaAirErrP(fast))) &&
+		alEqual(xaBeX64StRor64Cnts(nth(0, fi), nil), []any{33}) &&
+		alEqual(xaBeX64StRor64Cnts(nth(1, fi), nil), []any{1}) &&
+		alEqual(xaBeX64StRor64Cnts(nth(2, fi), nil), []any{57}) &&
+		alEqual(xaBeX64StRor64Cnts(nth(0, ai), nil), []any{33}) &&
+		alEqual(xaBeX64StRor64Cnts(nth(2, ai), nil), []any{57}) &&
+		(!(alTruthy(xaBeX64StHasOpP(nth(0, fi), 34)))) &&
+		(!(alTruthy(xaBeX64StHasOpP(nth(0, fi), 35)))) &&
+		(!(alTruthy(xaBeX64StHasOpP(nth(1, fi), 34)))) &&
+		(!(alTruthy(xaBeX64StHasOpP(nth(1, fi), 35)))) &&
+		(xaBeX64StRor64Cnts(nth(3, fi), nil) == nil) &&
+		alTruthy(xaBeX64StHasOpP(nth(3, fi), 35)) &&
+		(xaBeX64StRor64Cnts(nth(4, fi), nil) == nil) &&
+		alTruthy(xaBeX64StHasOpP(nth(4, fi), 35)) &&
+		(xaBeX64StRor64Cnts(nth(5, fi), nil) == nil) &&
+		alTruthy(xaBeX64StHasOpP(nth(5, fi), 35)) &&
+		(xaBeX64StRor64Cnts(nth(6, fi), nil) == nil) &&
+		alTruthy(xaBeX64StHasOpP(nth(6, fi), 36)) &&
+		(xaBeX64StRor64Cnts(nth(7, fi), nil) == nil) &&
+		(xaBeX64StRor64Cnts(nth(8, fi), nil) == nil) &&
+		(xaBeX64StRor64Cnts(nth(9, fi), nil) == nil) &&
+		(xaBeX64StRor64Cnts(nth(8, ai), nil) == nil) &&
+		(xaBeX64StRor64Cnts(nth(9, ai), nil) == nil) &&
+		(xaInstSize(r9, 0) == 4) &&
+		(xaInstSizeOpts(r9, 0, true) == 4) &&
+		alEqual(xaEncInstRawOpts(r9, 0, map[any]any{}, nil, true, true), xaEncRor64Raw(9, 33, nil)) &&
+		alEqual(xaEncInstRawOpts(r9, 0, map[any]any{}, nil, nil, true), xaEncInstRaw(r9, 0, map[any]any{}, nil))) {
+		return true
+	} else {
+		panic("x64 selftest: 64-bit rotate idiom (ror r64) regression")
 	}
 }
 

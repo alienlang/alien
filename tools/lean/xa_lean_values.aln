@@ -684,8 +684,7 @@
          (tps (if (and (not (null tenv)) (fx>= (len tenv) 5)) (at tenv 4) nil))
          (u (xal-unwrap-opt-type ty nil))
          (is-opt (car u))
-         (raw (cdr u))
-         (inner (xal-unwrap-struct-type (if (xal-t14-ref-type-p raw) (cadr raw) raw) tenv))
+         (inner (xal-unwrap-struct-type (cdr u) tenv))
          (unm-fn (if is-opt "aGuardOptUnmodelled" "aGuardUnmodelled")))
     (cond
       ((null inner) body-expr)
@@ -1300,8 +1299,6 @@
 ;; Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 (def xal-type-kind-in (ty tp-env smap dmap allow-aval)
   (cond
-    ((xal-t14-ref-type-p ty)
-     (or (xal-t14-ref-kind ty tp-env smap dmap) (xal-type-kind-in (cadr ty) tp-env smap dmap allow-aval)))
     ((null ty) (if allow-aval 'aval nil))
     ((symbolp ty)
      (if (and (not (null tp-env)) (has tp-env ty))
@@ -1398,8 +1395,6 @@
 ;; Detects whether a struct/variant field type is erased to `AVal` or drops a length guard in `_typed` despite enforcing a runtime field guard.
 (def xal-aval-field-guarded-p (ty tps tp-env smap dmap)
   (cond
-    ((xal-t14-ref-type-p ty)
-     (and (null (xal-t14-ref-kind ty tp-env smap dmap)) (xal-aval-field-guarded-p (cadr ty) tps tp-env smap dmap)))
     ((null ty) nil)
     ((not (null (xal-vec-type-len ty))) t)
     ((symbolp ty)
@@ -1432,8 +1427,6 @@
 (def xal-kind-lean-type-inner (k top-p)
   (cond
     ((and (pairp k) (xaln-tag-p k 'utd)) (xal-kind-lean-type-inner (cdr k) top-p))
-    ((xal-t14-ref-kind-p k)
-     (cat "(Subtype (α := " (xal-kind-lean-type (cadr k)) ") " (car (cddr k)) ")"))
     ((eq k 'int) "Int")
     ((eq k 'float) "Float")
     ((or (eq k 'bool) (eq k 'tbool)) "Bool")
@@ -1474,9 +1467,6 @@
 ;; Translates an Alien type expression (with generic type variables in scope) into Lean 4 type syntax.
 (def xal-type-to-lean-inner (ty tpset smap dmap top-p)
   (cond
-    ((xal-t14-ref-type-p ty)
-     (let ((k (xal-t14-ref-kind ty nil smap dmap)))
-       (if (null k) (xal-type-to-lean-inner (cadr ty) tpset smap dmap top-p) (xal-kind-lean-type k))))
     ((null ty) "AVal")
     ((symbolp ty)
      (if (and (not (null tpset)) (not (null (member ty tpset))))

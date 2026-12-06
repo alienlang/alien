@@ -1350,8 +1350,8 @@ export function xavRtXmmPartialMap(): XaiStrIntMap {
     "rt_b_str",
     "rt_b_format_sexp"
   ], 15n, m1);
-  const m3 = mapPut(m2, "rt_b_f64_vec_sum", 31n);
-  const m4 = mapPut(m3, "rt_b_f64_vec_dot", 63n);
+  const m3 = mapPut(mapPut(m2, "rt_b_f64_vec_sum", 31n), "rt_b_f64_vec_sum_u", 31n);
+  const m4 = mapPut(mapPut(m3, "rt_b_f64_vec_dot", 63n), "rt_b_f64_vec_dot_u", 63n);
   const m5 = mapPut(m4, "rt_b_bytes_skip_ws", 255n);
   const m6 = mapPut(m5, "rt_b_f64_vec_axpy", 511n);
   const m7 = mapPut(m6, "rt_fbip_f64_vec_axpy", 511n);

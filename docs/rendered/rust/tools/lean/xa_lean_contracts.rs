@@ -254,13 +254,11 @@ pub fn xal_contract_call_args(args: Val, param_kinds: Val, vt: Val, tsigs: Val, 
     } else if (args.is_none() || param_kinds.is_none()) {
         cons(None, None)
     } else {
-        let storage = head(param_kinds);
-        let base = xal_t14_value_kind(storage);
-        let r = xal_contract_term(head(args), vt, tsigs, tenv, base);
-        if (r.is_none() || (!(al_truthy(&(xal_kind_boundary_ok_p(head(r), base, true)))))) {
+        let r = xal_contract_term(head(args), vt, tsigs, tenv, head(param_kinds));
+        if (r.is_none() || (!(al_truthy(&(xal_kind_boundary_ok_p(head(r), head(param_kinds), true)))))) {
             cons(None, None)
         } else {
-            xal_contract_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(xal_t14_pack(storage, tail(r)), acc))
+            xal_contract_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(tail(r), acc))
         }
     }
 }
