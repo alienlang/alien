@@ -1,0 +1,328 @@
+;;; examples/alienpic/playground/wh_guard.aln -- Pre-Optimization AST Join Policy & Pre-Execution DwPlan Guards
+;;; 100% pure (--caps none --strict-types). Implements every Warehouse resource and safety guard in
+;;; docs/ALIENPIC-PLAYGROUND-DESIGN.md Section 4 Tab 3:
+;;;   1. Pre-optimization SQL AST join policy (<=1 fact table, <=1 join, right=users_dim, sole user_id key)
+;;;   2. Pre-execution DwPlan cardinality, projection width (<=24), aggregate count (<=16),
+;;;      bottom-up per-slot string max-byte bounds, GROUP BY key+agg <= 16 MiB, PlanSort/PlanTopN <= 16 MiB.
+
+(module wh_guard
+  (export
+    WH-MAX-SQL-BYTES WH-MAX-SCAN-ROWS WH-MAX-PROJ-COLS WH-MAX-AGGS WH-MAX-MEM-BUDGET
+    PlanSummary make-plansummary plansummary-rows plansummary-slot-str-max plansummary-slot-is-str
+    plansummary-join-count
+    guard-sql-ast guard-dw-plan)
+
+  (import result :as res)
+  (import exp.dw.schema :as dws)
+  (import exp.dw.column :as dwc)
+  (import exp.dw.plan :as dwp)
+  (import exp.dw.sql_parser :as sp)
+  (import wh_schema :as whs)
+
+  ;; Hard SQL text length cap (16 KiB).
+  (def WH-MAX-SQL-BYTES () -> i64 16384)
+
+  ;; Maximum rows permitted in any single scanned table (65,536 base stripe + 1,000 live delta).
+  (def WH-MAX-SCAN-ROWS () -> i64 66536)
+
+  ;; Maximum columns allowed in any physical PlanProject node (including hidden ORDER BY projections).
+  (def WH-MAX-PROJ-COLS () -> i64 24)
+
+  ;; Maximum aggregate expressions allowed in any PlanHashAgg node.
+  (def WH-MAX-AGGS () -> i64 16)
+
+  ;; Conservative pre-execution memory/work byte budget for GROUP BY keys+aggs and string sorts (16 MiB).
+  (def WH-MAX-MEM-BUDGET () -> i64 16777216)
+
+  ;; Bottom-up conservative summary propagated across every DwPlan operator.
+  (struct PlanSummary
+    (rows i64)
+    (slot-str-max (pvec i64))
+    (slot-is-str (pvec bool))
+    (join-count i64))
+
+  ;; True iff table name is one of the Playground fact tables.
+  (def- fact-table-p ((nm str)) -> bool
+    (or (equal nm "account_events") (equal nm "engagement_events")))
+
+  ;; Extract bare column name from an AST column reference (unqualified or qualified).
+  (def- ast-col-name ((e sp/SqlExpr)) -> str
+    (match e
+      ((sp/SExprCol c) (string-downcase c))
+      ((sp/SExprQualCol _ c) (string-downcase c))
+      (_ "")))
+
+  ;; True iff ON expression is solely a single equality comparing user_id = user_id.
+  (def- ast-sole-userid-on-p ((on-e sp/SqlExpr)) -> bool
+    (match on-e
+      ((sp/SExprCmp op lhs rhs)
+       (and (equal op "=")
+            (equal (ast-col-name lhs) "user_id")
+            (equal (ast-col-name rhs) "user_id")))
+      (_ nil)))
+
+  ;; Validate pre-optimization SQL AST join policy before dw-sql-bind-plan can fold WHERE FALSE -> PlanEmpty.
+  (def guard-sql-ast ((sel sp/SqlSelect)) -> (res/Result bool str)
+    (let* ((from-t (string-downcase (sp/sqlselect-from sel)))
+           (joins (sp/sqlselect-joins sel))
+           (nj (pvec-len joins)))
+      (cond
+        ((fx= nj 0) (res/Ok t))
+        ((fx> nj 1)
+         (res/Err "wh_guard: at most 1 JOIN is allowed per query (use single-fact star join against users_dim)"))
+        (t
+         (let* ((j (pvec-ref joins 0))
+                (rt (string-downcase (sp/sqljoin-table j)))
+                (on-e (sp/sqljoin-on j)))
+           (cond
+             ((and (fact-table-p from-t) (fact-table-p rt))
+              (res/Err "wh_guard: fact-to-fact JOIN is forbidden; join a single fact table with users_dim"))
+             ((not (equal rt "users_dim"))
+              (res/Err "wh_guard: right-hand JOIN table must be users_dim (write FROM <fact> JOIN users_dim ON ...)"))
+             ((not (ast-sole-userid-on-p on-e))
+              (res/Err "wh_guard: JOIN ON clause must be solely user_id = users_dim.user_id"))
+             (t (res/Ok t))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bottom-Up Per-Slot String Bound & Row-Count Analysis Over DwPlan
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff DwType is a string type.
+  (def- dw-type-str-p ((ty dws/DwType)) -> bool
+    (match ty
+      (dws/DwStrDict t)
+      (dws/DwStrView t)
+      (_ nil)))
+
+  ;; Build per-column is-str boolean vector for a DwSchema.
+  (def- schema-is-str-loop ((cols (pvec dws/DwColDef)) (i i64) (n i64) (acc (pvec bool))) -> (pvec bool)
+    (if (fx>= i n) acc
+      (schema-is-str-loop cols (fx+ i 1) n
+        (pvec-push acc (dw-type-str-p (dws/dwcoldef-type (pvec-ref cols i)))))))
+
+  ;; Select a subset of elements from a pvec by 0-based index vector.
+  (def- (pvec-select a) ((src (pvec a)) (idxs (pvec i64)) (i i64) (n i64) (acc (pvec a))) -> (pvec a)
+    (if (fx>= i n) acc
+      (pvec-select src idxs (fx+ i 1) n (pvec-push acc (pvec-ref src (pvec-ref idxs i))))))
+
+  ;; Concatenate two pvecs.
+  (def- (pvec-concat a) ((dst (pvec a)) (src (pvec a)) (i i64) (n i64)) -> (pvec a)
+    (if (fx>= i n) dst
+      (pvec-concat (pvec-push dst (pvec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Build a pvec of length n filled with val.
+  (def- (pvec-fill a) ((n i64) (val a) (acc (pvec a))) -> (pvec a)
+    (if (fx<= n 0) acc (pvec-fill (fx- n 1) val (pvec-push acc val))))
+
+  ;; Derive conservative (is-str, max-bytes) bound for a DwExpr against input slot bounds (fail closed on unknown).
+  (def- expr-str-bound ((e dwp/DwExpr) (in-max (pvec i64)) (in-str (pvec bool)))
+    -> (res/Result (pair bool i64) str)
+    (match e
+      ((dwp/ExprCol idx)
+       (if (or (fx< idx 0) (fx>= idx (pvec-len in-max)))
+         (res/Err "wh_guard: expression references out-of-range column slot")
+         (res/Ok (cons (pvec-ref in-str idx) (pvec-ref in-max idx)))))
+      ((dwp/ExprLit v)
+       (match v
+         ((dws/DwValStr s) (res/Ok (cons t (len s))))
+         ((dws/DwValBytes b) (res/Ok (cons t (len b))))
+         (_ (res/Ok (cons nil 0)))))
+      ((dwp/ExprBin _ _ _) (res/Ok (cons nil 0)))
+      ((dwp/ExprNeg _) (res/Ok (cons nil 0)))
+      ((dwp/ExprCastF64 _) (res/Ok (cons nil 0)))
+      ((dwp/ExprCase _ te ee)
+       (match (expr-str-bound te in-max in-str)
+         ((res/Err err) (res/Err err))
+         ((res/Ok tb)
+          (match (expr-str-bound ee in-max in-str)
+            ((res/Err err) (res/Err err))
+            ((res/Ok eb)
+             (let ((is-s (or (car tb) (car eb)))
+                   (hi (if (fx> (cdr tb) (cdr eb)) (cdr tb) (cdr eb))))
+               (res/Ok (cons is-s (if is-s hi 0)))))))))))
+
+  ;; Compute projection slot bounds for all expressions in PlanProject.
+  (def- proj-bounds-loop ((exprs (pvec dwp/DwExpr)) (i i64) (n i64) (in-max (pvec i64))
+                          (in-str (pvec bool)) (acc-m (pvec i64)) (acc-s (pvec bool)))
+    -> (res/Result (pair (pvec i64) (pvec bool)) str)
+    (if (fx>= i n)
+      (res/Ok (cons acc-m acc-s))
+      (match (expr-str-bound (pvec-ref exprs i) in-max in-str)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (proj-bounds-loop exprs (fx+ i 1) n in-max in-str
+           (pvec-push acc-m (cdr pr)) (pvec-push acc-s (car pr)))))))
+
+  ;; Compute conservative encoded_key_bytes summed across all GROUP BY columns.
+  (def- group-key-bytes-loop ((gcols (pvec i64)) (i i64) (n i64) (in-max (pvec i64))
+                              (in-str (pvec bool)) (acc i64)) -> (res/Result i64 str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((c (pvec-ref gcols i)))
+        (if (or (fx< c 0) (fx>= c (pvec-len in-max)))
+          (res/Err "wh_guard: GROUP BY column index out of bounds")
+          (let ((b (if (pvec-ref in-str c) (fx+ 16 (pvec-ref in-max c)) 32)))
+            (group-key-bytes-loop gcols (fx+ i 1) n in-max in-str (fx+ acc b)))))))
+
+  ;; Derive output slot bounds for all aggregate specs in PlanHashAgg.
+  (def- agg-out-bounds-loop ((aggs (pvec dwp/DwAggSpec)) (i i64) (n i64) (in-max (pvec i64))
+                             (in-str (pvec bool)) (acc-m (pvec i64)) (acc-s (pvec bool)))
+    -> (res/Result (pair (pvec i64) (pvec bool)) str)
+    (if (fx>= i n)
+      (res/Ok (cons acc-m acc-s))
+      (let* ((a (pvec-ref aggs i))
+             (op (dwp/dwaggspec-op a))
+             (col (dwp/dwaggspec-col a))
+             (ex (dwp/dwaggspec-expr a))
+             (is-mm (match op (dwp/AggMin t) (dwp/AggMax t) (_ nil))))
+        (if (not is-mm)
+          (agg-out-bounds-loop aggs (fx+ i 1) n in-max in-str (pvec-push acc-m 0) (pvec-push acc-s nil))
+          (let ((b-res
+                  (cond
+                    ((fx>= col 0) (expr-str-bound (dwp/ExprCol col) in-max in-str))
+                    ((not (null ex)) (expr-str-bound ex in-max in-str))
+                    (t (res/Err "wh_guard: MIN/MAX aggregate has unknown string bound")))))
+            (match b-res
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr)
+               (agg-out-bounds-loop aggs (fx+ i 1) n in-max in-str
+                 (pvec-push acc-m (cdr pr)) (pvec-push acc-s (car pr))))))))))
+
+  ;; Sum conservative string max-bytes across all string sort keys in PlanSort / PlanTopN.
+  (def- sort-str-bytes-loop ((keys (pvec dwp/DwSortKey)) (i i64) (n i64) (in-max (pvec i64))
+                            (in-str (pvec bool)) (acc i64)) -> (res/Result i64 str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((c (dwp/dwsortkey-col (pvec-ref keys i))))
+        (if (or (fx< c 0) (fx>= c (pvec-len in-max)))
+          (res/Err "wh_guard: ORDER BY column index out of bounds")
+          (let ((b (if (pvec-ref in-str c) (pvec-ref in-max c) 0)))
+            (sort-str-bytes-loop keys (fx+ i 1) n in-max in-str (fx+ acc b)))))))
+
+  ;; Check whether a PlanScan leaf names users_dim.
+  (def- plan-is-users-dim-p ((pl dwp/DwPlan)) -> bool
+    (match pl
+      ((dwp/PlanScan tn _ _) (equal tn "users_dim"))
+      ((dwp/PlanFilter sub _) (plan-is-users-dim-p sub))
+      ((dwp/PlanProject sub _ _) (plan-is-users-dim-p sub))
+      (_ nil)))
+
+  ;; Walk and validate every operator in DwPlan, enforcing all join, projection, sort, and aggregate bounds.
+  (def guard-dw-plan ((tables (map str dwc/DwTable)) (pl dwp/DwPlan)) -> (res/Result PlanSummary str)
+    (match pl
+      ((dwp/PlanEmpty ncols)
+       (res/Ok (make-plansummary 0 (pvec-fill ncols 0 (pvec-empty)) (pvec-fill ncols nil (pvec-empty)) 0)))
+      ((dwp/PlanScan tn proj _)
+       (if (not (has tables tn))
+         (res/Err (cat "wh_guard: unknown table " tn))
+         (let* ((tbl (get tables tn))
+                (nrows (dwc/dwtable-total-rows tbl)))
+           (if (fx> nrows (WH-MAX-SCAN-ROWS))
+             (res/Err (cat "wh_guard: table " tn " exceeds 66536 row cap (" (str nrows) ")"))
+             (let* ((sc (dwc/dwtable-schema tbl))
+                    (cols (dws/dwschema-cols sc))
+                    (nc (pvec-len cols))
+                    (all-max (whs/table-col-max-str-lens tbl))
+                    (all-str (schema-is-str-loop cols 0 nc (pvec-empty)))
+                    (nproj (pvec-len proj)))
+               (if (fx= nproj 0)
+                 (res/Ok (make-plansummary nrows all-max all-str 0))
+                 (res/Ok (make-plansummary nrows
+                           (pvec-select all-max proj 0 nproj (pvec-empty))
+                           (pvec-select all-str proj 0 nproj (pvec-empty)) 0))))))))
+      ((dwp/PlanFilter inp _)
+       (guard-dw-plan tables inp))
+      ((dwp/PlanProject inp exprs _)
+       (let ((ne (pvec-len exprs)))
+         (if (fx> ne (WH-MAX-PROJ-COLS))
+           (res/Err (cat "wh_guard: PlanProject column count " (str ne) " exceeds cap of 24"))
+           (match (guard-dw-plan tables inp)
+             ((res/Err e) (res/Err e))
+             ((res/Ok s0)
+              (match (proj-bounds-loop exprs 0 ne (plansummary-slot-str-max s0) (plansummary-slot-is-str s0)
+                       (pvec-empty) (pvec-empty))
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (res/Ok (make-plansummary (plansummary-rows s0) (car pr) (cdr pr) (plansummary-join-count s0))))))))))
+      ((dwp/PlanHashJoin kind lp rp lks rks _ _)
+       (match (guard-dw-plan tables lp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ls)
+          (match (guard-dw-plan tables rp)
+            ((res/Err e) (res/Err e))
+            ((res/Ok rs)
+             (let ((jc (fx+ 1 (fx+ (plansummary-join-count ls) (plansummary-join-count rs)))))
+               (cond
+                 ((fx> jc 1)
+                  (res/Err "wh_guard: at most 1 JOIN allowed in DwPlan"))
+                 ((not (plan-is-users-dim-p rp))
+                  (res/Err "wh_guard: right-hand PlanHashJoin input must be users_dim"))
+                 ((not (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1)))
+                  (res/Err "wh_guard: JOIN must use solely 1 hash-key pair (user_id = users_dim.user_id)"))
+                 (t
+                  (let* ((left-only (match kind (dwp/JoinSemi t) (dwp/JoinAnti t) (dwp/JoinNullAwareAnti t) (_ nil)))
+                         (om (if left-only (plansummary-slot-str-max ls)
+                               (pvec-concat (plansummary-slot-str-max ls) (plansummary-slot-str-max rs)
+                                 0 (pvec-len (plansummary-slot-str-max rs)))))
+                         (os (if left-only (plansummary-slot-is-str ls)
+                               (pvec-concat (plansummary-slot-is-str ls) (plansummary-slot-is-str rs)
+                                 0 (pvec-len (plansummary-slot-is-str rs))))))
+                    (res/Ok (make-plansummary (plansummary-rows ls) om os jc)))))))))))
+      ((dwp/PlanAsofJoin _ _ _ _ _ _ _ _ _ _ _ _)
+       (res/Err "wh_guard: ASOF JOIN is not enabled in the browser playground"))
+      ((dwp/PlanHashAgg inp gcols aggs)
+       (let ((na (pvec-len aggs))
+             (ng (pvec-len gcols)))
+         (if (fx> na (WH-MAX-AGGS))
+           (res/Err (cat "wh_guard: aggregate count " (str na) " exceeds cap of 16"))
+           (match (guard-dw-plan tables inp)
+             ((res/Err e) (res/Err e))
+             ((res/Ok s0)
+              (let ((in-rows (plansummary-rows s0))
+                    (in-m (plansummary-slot-str-max s0))
+                    (in-s (plansummary-slot-is-str s0)))
+                (match (group-key-bytes-loop gcols 0 ng in-m in-s 0)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok kbytes)
+                   (let ((budget (fx* in-rows (fx+ kbytes (fx* 64 na)))))
+                     (if (and (fx> ng 0) (fx> budget (WH-MAX-MEM-BUDGET)))
+                       (res/Err (cat "wh_guard: GROUP BY memory budget exceeded (" (str budget) " B > 16 MiB)"))
+                       (let* ((gm (pvec-select in-m gcols 0 ng (pvec-empty)))
+                              (gs (pvec-select in-s gcols 0 ng (pvec-empty))))
+                         (match (agg-out-bounds-loop aggs 0 na in-m in-s gm gs)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok apr)
+                            (let ((out-rows (if (fx= ng 0) 1 in-rows)))
+                              (res/Ok (make-plansummary out-rows (car apr) (cdr apr)
+                                        (plansummary-join-count s0)))))))))))))))))
+      ((dwp/PlanSort inp keys)
+       (match (guard-dw-plan tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s0)
+          (match (sort-str-bytes-loop keys 0 (pvec-len keys) (plansummary-slot-str-max s0) (plansummary-slot-is-str s0) 0)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sb)
+             (let ((work (fx* (plansummary-rows s0) sb)))
+               (if (fx> work (WH-MAX-MEM-BUDGET))
+                 (res/Err (cat "wh_guard: PlanSort string sort-work budget exceeded (" (str work) " B > 16 MiB)"))
+                 (res/Ok s0))))))))
+      ((dwp/PlanTopN inp keys lim _)
+       (match (guard-dw-plan tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s0)
+          (match (sort-str-bytes-loop keys 0 (pvec-len keys) (plansummary-slot-str-max s0) (plansummary-slot-is-str s0) 0)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sb)
+             (let ((work (fx* (plansummary-rows s0) sb)))
+               (if (fx> work (WH-MAX-MEM-BUDGET))
+                 (res/Err (cat "wh_guard: PlanTopN string sort-work budget exceeded (" (str work) " B > 16 MiB)"))
+                 (let ((r (if (and (fx>= lim 0) (fx< lim (plansummary-rows s0))) lim (plansummary-rows s0))))
+                   (res/Ok (make-plansummary r (plansummary-slot-str-max s0) (plansummary-slot-is-str s0)
+                             (plansummary-join-count s0)))))))))))
+      ((dwp/PlanLimit inp lim _)
+       (match (guard-dw-plan tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s0)
+          (let ((r (if (and (fx>= lim 0) (fx< lim (plansummary-rows s0))) lim (plansummary-rows s0))))
+            (res/Ok (make-plansummary r (plansummary-slot-str-max s0) (plansummary-slot-is-str s0)
+                      (plansummary-join-count s0))))))))))

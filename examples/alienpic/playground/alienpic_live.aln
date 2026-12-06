@@ -1,10 +1,10 @@
 ;;; examples/alienpic/playground/alienpic_live.aln -- Live Full-Stack AlienPic UI
 ;;; Runs in alien_mobile_vm_dev.wasm (AM_PROFILE_UI_V1 = 2) with instant hot-reload.
-;;; Try editing colors, card height, header title, or badge text below and hit Ctrl/Cmd+Enter!
+;;; Try editing Alien teal colors, header title, card height, or badges and press Ctrl/Cmd+Enter!
 
 (caps timer haptic net storage native)
 
-;; AMSD v1 Root State (preserved across hot-reloads whenever this struct stays unchanged!):
+;; AMSD v1 Root State (preserved across hot-reloads whenever this struct stays unchanged):
 ;;   m  = #(dark filter refresh epoch heart_idx heart_alpha sheet_mode active_idx db_tx)
 ;;   xf = #(row_idx sc tx ty s0 t0x t0y f0x f0y anim)
 (struct State
@@ -14,6 +14,7 @@
   (plikes (vec i64))
   (psaved (vec i64))
   (pcmts (vec i64))
+  (pscores (vec i64))
   (pphotos (vec str))
   (pauths (vec str))
   (pcaps (vec str))
@@ -23,29 +24,40 @@
 ;; Identity transform vector for pinch/pan zoom state.
 (def ix () -> (vec i64) (vec -1 256 0 0 256 0 0 0 0 0))
 
-;; Initialize Cosmic Dark theme, All Worlds filter, and empty feed hydrated from AlienDB.
+;; Initialize Alien Cosmic Dark theme, All Worlds filter, and empty feed hydrated from AlienDB.
 (def init () -> State
   (make-State (vec 1 -1 1 1 -1 0 0 -1 0)
-    (vec) (vec) (vec) (vec) (vec) (vec) (vec) (vec) (ix) "Connecting to AlienDB..."))
+    (vec) (vec) (vec) (vec) (vec) (vec) (vec) (vec) (vec) (ix) "Connecting to AlienDB..."))
 
 ;; ---------------------------------------------------------------------------
-;; Pure Helpers (Editable Theme Palette, World Names, Fixed-Point Pinch/Pan)
+;; Pure Helpers (Alien Theme Palette, World Names, Score Formatter, Pinch/Pan)
 ;; ---------------------------------------------------------------------------
 
 ;; Map world index 0..5 safely to its display name.
 (def w-name ((w i64)) -> str
   (vec-get (vec "Europa" "Mars" "Kepler" "Pandora" "Titan" "Gliese") (mob-abs (% w 6))))
 
-;; Editable color palette: #(bg header card text muted chip_bg accent_blue accent_pink).
+;; Official Alien palette (RGBA packed 32-bit ints):
+;;   #(bg header card text muted chip_bg accent_teal accent_coral)
 (def pal ((dk i64)) -> (vec i64)
   (if (= dk 1)
-    (vec 185273343 253176575 353835263 -1 -1768443905 505294079 343998719 -518174465)
-    (vec -235537921 1330046463 -1 253176575 1685359615 -488050433 343998719 -518174465)))
+    (vec 185273343 286803967 371209215 -251658241 -1801207809 505294079 347645695 259419903)
+    (vec -1 -151520513 -1 522397951 1465936639 -353440257 259419903 347645695)))
 
 ;; Format Q8 fixed-point zoom scale as decimal text (e.g. 256 -> "1.0x").
 (def fmt-sc ((sc i64)) -> str
   (let ((t10 (/ (* sc 10) 256)))
     (str-cat (int->str (/ t10 10)) (str-cat "." (str-cat (int->str (% t10 10)) "x")))))
+
+;; Format ML score permille (0..1000) as "Score 0.87".
+(def fmt-score ((pm i64)) -> str
+  (let* ((c (mob-clamp pm 0 1000))
+         (p100 (/ c 10))
+         (d1 (/ p100 10))
+         (d2 (% p100 10)))
+    (if (= c 1000)
+      "Score 1.00"
+      (str-cat "Score 0." (str-cat (int->str d1) (int->str d2))))))
 
 ;; Update fixed-point pinch/pan transform state for feed cards and detail lightbox.
 (def step-xf ((x (vec i64)) (row-idx i64) (ev Event) (mode i64)) -> (vec i64)
@@ -69,13 +81,6 @@
            (mob-clamp (+ t0x (/ ux 2)) -536870912 536870911)
            (mob-clamp (+ t0y (/ uy 2)) -536870912 536870911) s0 t0x t0y f0x f0y 0))))))
 
-;; Find feed vector index for post id pid, or -1 if absent.
-(def find-idx ((pids (vec i64)) (pid i64) (i i64) (n i64)) -> i64
-  (cond
-    ((>= i n) -1)
-    ((= (vec-get pids i) pid) i)
-    (t (find-idx pids pid (+ i 1) n))))
-
 ;; Resolve post id for row index idx, returning -1 if out of bounds.
 (def pid-at ((s State) (idx i64)) -> i64
   (if (and (>= idx 0) (< idx (vec-len (State-pids s)))) (vec-get (State-pids s) idx) -1))
@@ -89,16 +94,19 @@
 ;; Return updated State preserving all feed vectors while replacing m, xf, and toast ts.
 (def sm ((s State) (m (vec i64)) (xf (vec i64)) (ts str)) -> State
   (make-State m (State-pids s) (State-pworlds s) (State-plikes s) (State-psaved s)
-    (State-pcmts s) (State-pphotos s) (State-pauths s) (State-pcaps s) xf ts))
+    (State-pcmts s) (State-pscores s) (State-pphotos s) (State-pauths s) (State-pcaps s) xf ts))
 
-;; Handle packed AlienDB sync events from alienpic.sync_bridge (reset, item append, done, upload).
+;; Handle packed AlienDB/ML sync events from alienpic.sync_bridge:
+;;   op=1 reset, op=2 append item, op=3 sync done, op=5 close upload + refresh,
+;;   op=6 set ML score permille on row idx, op=7 set dark/light theme from host,
+;;   op=8 set world filter from AlienAI tool.
 (def on-sync ((s State) (ev Event))
   (let* ((m (State-m s)) (a0 (ev-arg0 ev)) (a1 (ev-arg1 ev)) (a2 (ev-arg2 ev)) (txt (ev-text ev))
          (op (/ a0 1000000)))
     (cond
       ((= op 1)
        (cons (make-State (vec-set (vec-set (vec-set m 2 1) 8 a2) 3 (+ (vec-get m 3) 1))
-               (vec) (vec) (vec) (vec) (vec) (vec) (vec) (vec) (State-xf s) "Loading feed...") nil))
+               (vec) (vec) (vec) (vec) (vec) (vec) (vec) (vec) (vec) (State-xf s) "Loading feed...") nil))
       ((= op 2)
        (let* ((plen (% (/ a0 1000) 1000)) (alen (% a0 1000))
               (tlen (str-byte-len txt))
@@ -115,6 +123,7 @@
                  (vec-push (State-plikes s) a2)
                  (vec-push (State-psaved s) sv)
                  (vec-push (State-pcmts s) cmts)
+                 (vec-push (State-pscores s) -1)
                  (vec-push (State-pphotos s) ph)
                  (vec-push (State-pauths s) au)
                  (vec-push (State-pcaps s) cp)
@@ -124,6 +133,18 @@
       ((= op 5)
        (cons (sm s (vec-set (vec-set m 6 0) 2 1) (ix) txt)
          (vec (make-effect 4 (feed-url (vec-get m 1))))))
+      ((= op 6)
+       (let ((idx (% a0 1000000)))
+         (if (and (>= idx 0) (< idx (vec-len (State-pscores s))))
+           (cons (make-State m (State-pids s) (State-pworlds s) (State-plikes s) (State-psaved s)
+                   (State-pcmts s) (vec-set (State-pscores s) idx a2)
+                   (State-pphotos s) (State-pauths s) (State-pcaps s) (State-xf s) (State-ts s)) nil)
+           (cons s nil))))
+      ((= op 7)
+       (cons (sm s (vec-set m 0 (if (= a1 1) 1 0)) (State-xf s) (State-ts s)) nil))
+      ((= op 8)
+       (let ((nw (mob-clamp a2 -1 5)))
+         (cons (sm s (vec-set (vec-set m 1 nw) 6 0) (ix) txt) nil)))
       (t (cons s nil)))))
 
 ;; ---------------------------------------------------------------------------
@@ -171,6 +192,7 @@
                (cons (sm s (vec-set (vec-set m 1 nw) 2 1) (ix) "Filtering...")
                  (vec (make-effect 4 (feed-url nw))))))
             (10 (cons (sm s (vec-set m 6 2) (ix) "Upload photo") hap))
+            (11 (cons (sm s (vec-set m 6 3) (ix) "AlienAI Agent") hap))
             (23
              (let ((pid (pid-at s (vec-get m 7))))
                (if (< pid 0)
@@ -260,7 +282,7 @@
         (v-node 12 4 (vec (make-prop 108 "alienpic.world_card") (make-prop 109 cfg))
           (vec (make-bind 18 23)) nil (vs 2720 0 0) nil)
         (v-node 2 5 nil nil
-          (vec (btn 1 (vec-get pl 7) -1 (str-cat "Like " (int->str likes)) (+ 100000 idx))
+          (vec (btn 1 (vec-get pl 6) -1 (str-cat "Like " (int->str likes)) (+ 100000 idx))
             (tx 2 (vec-get pl 4) 192 (State-ts s)))
           (rs 560 0) nil))
       (vs -1 176 0) nil)))
@@ -278,6 +300,19 @@
           (vec (make-bind 18 99)) nil (vs 5440 0 0) nil))
       (vs -1 192 0) nil)))
 
+;; Render the embedded AlienAI Agentic Mini-LLM modal sheet hosting alienpic.ai_assistant.
+(def render-ai-sheet ((s State))
+  (let* ((pl (pal (vec-get (State-m s) 0))) (fg (vec-get pl 3)))
+    (v-node 1 96 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1) (make-prop 29 2)) nil
+      (vec
+        (v-node 2 1 nil nil
+          (vec (tx 1 fg 256 "AlienAI Mini-LLM")
+            (btn 2 (vec-get pl 7) -1 "Close" 499999))
+          (rs 560 0) nil)
+        (v-node 12 2 (vec (make-prop 108 "alienpic.ai_assistant") (make-prop 109 "{}"))
+          (vec (make-bind 18 99)) nil (vs 6080 0 0) nil))
+      (vs -1 192 0) nil)))
+
 ;; Render root screen with header, AlienDB sync bridge, world filter chips, lazy feed, and modal sheets.
 (def view ((s State))
   (let* ((m (State-m s)) (dk (vec-get m 0)) (fw (vec-get m 1)) (smode (vec-get m 6))
@@ -288,9 +323,9 @@
            (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1) (make-prop 104 "chrome:root")) nil
              (vec
                (v-node 2 2 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
-                 (vec (tx 1 (vec-get pl 3) 288 "AlienPic Live")
-                   (btn 2 (vec-get pl 7) -1 "+ Upload" 10)
-                   (btn 3 (vec-get pl 6) -1 (if (= (vec-get m 2) 1) "..." "Sync") 2)
+                 (vec (tx 1 (vec-get pl 3) 272 "AlienPic Live")
+                   (btn 2 (vec-get pl 6) -1 "+ Upload" 10)
+                   (btn 3 (vec-get pl 7) -1 "AI" 11)
                    (btn 4 (vec-get pl 5) (vec-get pl 3) (if (= dk 1) "Light" "Dark") 1))
                  (rs 800 112) nil)
                (v-node 12 5 (vec (make-prop 108 "alienpic.sync_bridge") (make-prop 109 sync-cfg))
@@ -301,7 +336,7 @@
                  (rs 592 80) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
-                 nil (vs -1 0 1) (vec 42 n 5600 1 4 0 (vec-get m 3)))
+                 nil (vs -1 0 1) (vec 42 n 5520 1 4 0 (vec-get m 3)))
                (v-node 2 6 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:tabbar")) nil
                  (vec (pg-tab 1 "icon:feed" (< fw 0) (vec-get pl 3) 3)
                    (pg-tab 2 "icon:worlds" (>= fw 0) (vec-get pl 4) 5)
@@ -313,9 +348,11 @@
        (view-tree root (make-present 1 2 "Post Detail" (render-detail-sheet s aidx))))
       ((= smode 2)
        (view-tree root (make-present 2 2 "Upload Photo" (render-upload-sheet s))))
+      ((= smode 3)
+       (view-tree root (make-present 3 2 "AlienAI Agent" (render-ai-sheet s))))
       (t root))))
 
-;; Render one virtualized LazyList feed card row at index idx using index-based handler IDs.
+;; Render one virtualized LazyList feed card row at index idx with live ML score badge when active.
 (def render-row ((s State) (list-id i64) (idx i64))
   (let* ((m (State-m s))
          (pl (pal (vec-get m 0)))
@@ -325,27 +362,34 @@
          (likes (vec-get (State-plikes s) idx))
          (saved (vec-get (State-psaved s) idx))
          (cmts (vec-get (State-pcmts s) idx))
+         (sc-pm (vec-get (State-pscores s) idx))
          (photo (vec-get (State-pphotos s) idx))
          (author (vec-get (State-pauths s) idx))
          (cap (vec-get (State-pcaps s) idx))
          (act (= (vec-get p 0) idx))
          (sc (if act (vec-get p 1) 256))
          (ha (if (= (vec-get m 4) idx) (vec-get m 5) 0))
-         (hb (> ha 0)))
+         (hb (> ha 0))
+         (right-lbl (if (>= sc-pm 0)
+                      (fmt-score sc-pm)
+                      (str-cat (if (= saved 1) "* #" "#") (int->str pid)))))
     (v-node 1
       pid
-      (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 288) (make-prop 12 1) (make-prop 104 "chrome:card"))
+      (vec (make-prop 1 (vec-get pl 2)) (make-prop 12 1))
       nil
       (vec
-        ;; Photo-first rounded gallery frame (editorial layout, non-Instagram)
+        (v-node 2 1 nil nil
+          (vec (tx 1 (vec-get pl 3) 208 (str-cat author (str-cat " · " (w-name w))))
+            (tx 2 (if (>= sc-pm 0) (vec-get pl 6) (vec-get pl 4)) 176 right-lbl))
+          (rs 544 96) nil)
         (v-node 3
           2
-          (vec (make-prop 1 253176575) (make-prop 5 256) (make-prop 12 1))
+          (vec (make-prop 1 253176575) (make-prop 12 1))
           (vec (make-bind 15 (+ 300000 idx)) (make-bind 17 (+ 200000 idx)))
           (vec (pimg 1 photo p act 3360)
             (v-node 1
               2
-              (vec (make-prop 1 (if hb (vec-get pl 7) 253176524))
+              (vec (make-prop 1 (if hb (vec-get pl 6) 253176524))
                 (make-prop 5 320)
                 (make-prop 8
                   (cond
@@ -354,27 +398,20 @@
                     (t 0)))
                 (make-prop 23 (if hb 320 256))
                 (make-prop 27 320)
-                (make-prop 28 3)
-                (make-prop 104 "chrome:glass_pill"))
+                (make-prop 28 3))
               nil
               (vec (tx 1 -1 240 (if hb "LIKED!" (str-cat "PINCH " (fmt-sc sc)))))
               (rs 512 80)
               nil))
           (rs 3360 0)
           nil)
-        ;; Editorial caption & quiet explorer byline below the photo
         (v-node 2 4 nil nil
-          (vec (tx 1 (vec-get pl 3) 192 cap))
-          (rs 448 64) nil)
-        (v-node 2 1 nil nil
-          (vec (tx 1 (vec-get pl 4) 176 (str-cat author (str-cat " · " (w-name w))))
-            (tx 2 (vec-get pl 4) 176 (str-cat (if (= saved 1) "★ #" "#") (int->str pid))))
-          (rs 432 64) nil)
-        ;; Tactile action pills
+          (vec (tx 1 (vec-get pl 3) 184 cap))
+          (rs 448 80) nil)
         (v-node 2 3 nil nil
-          (vec (btn 1 (vec-get pl 7) -1 (str-cat "Like " (int->str likes)) (+ 100000 idx))
-            (tx 2 (vec-get pl 4) 176 (str-cat (int->str cmts) " notes"))
-            (btn 3 (vec-get pl 6) -1 "Inspect" (+ 400000 idx)))
-          (rs 640 64) nil))
-      (vs 5440 160 0)
+          (vec (btn 1 (vec-get pl 6) -1 (str-cat "Like " (int->str likes)) (+ 100000 idx))
+            (tx 2 (vec-get pl 4) 176 (str-cat (int->str cmts) " comments"))
+            (btn 3 (vec-get pl 7) -1 "Inspect" (+ 400000 idx)))
+          (rs 688 96) nil))
+      (vs 5360 0 0)
       nil)))
