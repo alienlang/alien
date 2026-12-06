@@ -428,7 +428,9 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                             end
                         end
                     end;
-                    16 -> case ((RtName =:= "rt_arena_exit_mv") orelse (RtName =:= "rt_b_sys_time_ns")) of
+                    16 -> case ((RtName =:= "rt_arena_exit_mv") orelse
+                        (RtName =:= "rt_b_sys_time_ns") orelse
+                        (RtName =:= "rt_ffi_state_get")) of
                         true -> 0;
                         false -> case ((RtName =:= "rt_b_f32_vec_len") orelse
                             (RtName =:= "rt_b_f32_vec_sum") orelse
@@ -442,6 +444,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                             (RtName =:= "rt_b_sys_readdir") orelse
                             (RtName =:= "rt_b_unix_accept") orelse
                             (RtName =:= "rt_b_unix_listen") orelse
+                            (RtName =:= "rt_ffi_state_set") orelse
                             (RtName =:= "rt_unwind_return")) of
                             true -> 1;
                             false -> case ((RtName =:= "rt_b_append_file") orelse
