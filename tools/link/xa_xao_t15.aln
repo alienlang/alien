@@ -313,6 +313,11 @@
        "Self-test failed: two parameterized impls overlapping across units were accepted")
       ((not (null (xal-t15-overlap-check 0 1 imap paths nil)))
        "Self-test failed: impls of one unit were reported by the manifest-wide overlap pass")
+      ((not (xal-t15-where-p (list (list 'seq 'c) (list '= (list 'elem 'c) (list 'f64-vec 4)))))
+       "Self-test failed: XIF1 rejected a length-indexed vector type in a :where constraint")
+      ((or (xal-t15-where-p (list (list '= (list 'elem 'c) (list 'f64-vec -1))))
+           (xal-t15-where-p (list (list '= (list 'elem 'c) (list 'f64-vec 1.5)))))
+       "Self-test failed: XIF1 accepted a negative or floating-point literal in a :where constraint")
       (t nil))))
 
 ;;; ---- published template headers ----------------------------------------------------------
@@ -331,12 +336,14 @@
      (xal-t15-cons-p (cdr cs)))
     (t nil)))
 
-;; Explicit-stack test that a list of type expressions holds only symbols and proper lists.
+;; Explicit-stack test that a list of type expressions holds only symbols, non-negative integers and proper lists
+;; (accepting length-indexed vector counts such as `(f64-vec 4)` in `:where` constraints).
 (def xal-t15-tyx-p (stk) -> bool
   (cond
     ((null stk) t)
     ((null (car stk)) (xal-t15-tyx-p (cdr stk)))
     ((symbolp (car stk)) (xal-t15-tyx-p (cdr stk)))
+    ((and (numberp (car stk)) (not (f64p (car stk))) (>= (car stk) 0)) (xal-t15-tyx-p (cdr stk)))
     ((and (pairp (car stk)) (xal-xif-proper-list-p (car stk))) (xal-t15-tyx-p (xal-t15-app (car stk) (cdr stk))))
     (t nil)))
 

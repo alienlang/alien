@@ -1618,6 +1618,17 @@
      (xa-parse-fn-type-eff-list eff effset check-scope 0 nil nil))
     (t (error (cat "Type error: invalid fn effect specifier " (str eff))))))
 
+;; Trait arity of an associated type name `hs` in macro-expansion `stbl` (before Pass B), or nil.
+;; Always nil when `isstypes` is true so post-Pass-B typechecking never defers unnormalized projections.
+(def xa-mac-assoc-arity (hs stbl isstypes)
+  (if (or isstypes (null stbl))
+    nil
+    (let ((at (xa-avl-get "__assoc_types" stbl)))
+      (if (null at)
+        nil
+        (let ((h (xa-avl-get hs (cdr at))))
+          (if (null h) nil (cdr h)))))))
+
 ;; Queries declared type existence and generic arity from either the typechecker's `stypes` or macro AVL table.
 (def xa-lookup-tdecl-info (nm stbl isstypes)
   (cond
@@ -1804,6 +1815,8 @@
                 ((and (or (equal argc 2) (and (equal argc 3) (xa-fn-eff-syntax-p (nth 2 args)))) (xa-proper-list-p (car args)))
                  (xa-is-type-expr-loop (xa-push-targs-tag (reverse (car args)) t (cons (cons (nth 1 args) t) rem)) stbl isstypes tpset allow_alltp strict))
                 (t nil)))
+             ((let ((aar (xa-mac-assoc-arity s stbl isstypes))) (and aar (equal aar argc)))
+              (xa-is-type-expr-loop (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp strict))
              (t nil))))
         (t nil)))))
 
@@ -1958,12 +1971,17 @@
               (xa-norm-type-validate-core (xa-push-targs-tag (reverse (car args)) t (cons (cons (nth 1 args) 'fnret) rem)) stbl isstypes tpset allow_alltp partial pending))))
          (t (error (cat "Type error: invalid type expression " (str expr))))))
       ((null td)
-       (cond
-         ((xa-prim-type-name-p hs)
-          (error (cat "Type error: Type " (cat hs (cat " expects 0 type arguments, got " (str got))))))
-         (partial
-          (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial t))
-         (t (error (cat "Type error: unknown parameterized type " hs)))))
+       (let ((aar (xa-mac-assoc-arity hs stbl isstypes)))
+         (cond
+           ((not (null aar))
+            (if (not (equal aar got))
+              (error (cat "Type error: associated type " (cat hs (cat " expects " (cat (str aar) (cat (if (equal aar 1) " type argument, got " " type arguments, got ") (str got)))))))
+              (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
+           ((xa-prim-type-name-p hs)
+            (error (cat "Type error: Type " (cat hs (cat " expects 0 type arguments, got " (str got))))))
+           (partial
+            (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial t))
+           (t (error (cat "Type error: unknown parameterized type " hs))))))
       (t
        (let ((want (nth 1 td)))
          (if (not (equal want got))
