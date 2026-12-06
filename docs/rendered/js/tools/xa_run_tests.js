@@ -3060,6 +3060,7 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-bpe-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), envS, wd, null),
     xrtCmdJob("exp-audio-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["audio"]), envS, wd, null),
     xrtCmdJob("exp-tsdb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), envS, wd, null),
+    xrtCmdJob("exp-timeseries-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["timeseries"]), envS, wd, null),
     xrtCmdJob("exp-search-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["search"]), envS, wd, null),
     xrtCmdJob("exp-geo-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geo"]), envS, wd, null),
     xrtCmdJob("exp-xlsx-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), envS, wd, null),
