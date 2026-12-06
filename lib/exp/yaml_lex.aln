@@ -112,13 +112,17 @@
               ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxor 128 (fxand (fxshr cp 6) 63)))))
          (strbuf-push-byte! sb3 (fxor 128 (fxand cp 63)))))))
 
-  ;; SWAR 4-byte YAML 1.2 printable-ASCII validation loop: checks [32..126] four bytes per step.
+  ;; Repeats a byte in the seven lanes of an unsigned fixnum word.
+  (defmacro swar7 (b)
+    (* b 282578800148737))
+
+  ;; Scans seven printable ASCII lanes per word; a high bit, control byte, or DEL takes the scalar validator.
   (def- validate-swar ((s str) (i i64) (n i64)) -> str
-    (if (fx<= (fx+ i 4) n)
-      (let ((w (bytes-u32-at s i)))
-        (if (fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
-          (validate-swar s (fx+ i 4) n)
-          (validate-step s i (fx+ i 4) n)))
+    (if (fx<= (fx+ i 7) n)
+      (let ((w (bytes-u56-at s i)))
+        (if (fx= (fxand (fxor w (fxor (fx- w (swar7 32)) (fx+ w (swar7 1)))) (swar7 128)) 0)
+          (validate-swar s (fx+ i 7) n)
+          (validate-step s i (fx+ i 7) n)))
       (validate-step s i n n)))
 
   ;; Scalar validation over [i, lim) for tabs, line breaks, and non-ASCII UTF-8 / C1 / non-character rules.

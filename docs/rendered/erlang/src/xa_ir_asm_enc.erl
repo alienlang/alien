@@ -4350,12 +4350,13 @@ xa_obj_x64_unw_chk_tail_pushes(Fn, Insts) ->
         end
     end.
 
-%% True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
-%% mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+%% True for an instruction the rsp-only (nofp) prologue collector would describe (or a Win64 stack probe preceding
+%% sub rsp): a push, probe (op 182), sub rsp by a multiple of 8, mov rbp, rsp, lea rbp, [rsp+d] or aligned xmm save.
 xa_obj_x64_unw_prolog_op_p(Ins) ->
     Op = al_car(Ins),
     ((Op =:= 18) orelse
         (Op =:= 20) orelse
+        (Op =:= 182) orelse
         ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) orelse
         ((Op =:= 12) andalso
             (al_nth(1, Ins) =:= 4) andalso

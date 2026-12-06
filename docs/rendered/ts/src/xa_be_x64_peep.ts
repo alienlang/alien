@@ -1019,6 +1019,7 @@ export function xaBeX64PeepFlagTranspP(op: unknown): unknown {
     case 150n:
     case 151n:
     case 152n:
+    case 168n:
     case 180n:
     case 181n:
     {
@@ -1862,6 +1863,7 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
     case 95n:
     case 97n:
     case 114n:
+    case 168n:
     {
       return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, cons(ins, acc));
     }

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 34 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_call_mask/0, xa_dwl_bit/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_init/3, xa_dwl_low/2, xa_dwl_step/4, xa_dwl_not/1, xa_dwl_step_all/5, xa_dwl_close/3, xa_dwl_walk/6, xa_dwl_set/2, xa_dwl_fn_locs/4, xa_dwl_dwreg/1, xa_dwl_expr/1, xa_dwl_loclist/3, xa_dwl_fn_params/6, xa_dwl_cu_params/8]).
+-export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_call_mask/0, xa_dwl_bit/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_init/3, xa_dwl_low/2, xa_dwl_step/4, xa_dwl_not/1, xa_dwl_step_all/5, xa_dwl_close/3, xa_dwl_call_stub_p/6, xa_dwl_walk/7, xa_dwl_target_counts/2, xa_dwl_fn_locs/4, xa_dwl_dwreg/1, xa_dwl_expr/1, xa_dwl_loclist/3, xa_dwl_fn_params/6, xa_dwl_cu_params/8]).
 
 %% Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
 xa_dwl_param_name(P) ->
@@ -473,9 +473,33 @@ xa_dwl_close(Ps, E, Acc) ->
             xa_dwl_close(al_cdr(Ps), E, al_cons(lists:reverse(Rs), Acc))
     end.
 
-%% Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tm` = internal targets).
-xa_dwl_walk(S, Off, Fnlen, I, Tm, Ps) ->
-    case ((I >= Fnlen) orelse ((I > 0) andalso maps:is_key(I, Tm))) of
+%% True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+%% that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+xa_dwl_call_stub_p(S, Off, Fnlen, Nxt, Pk, Tcnt) ->
+    case ((xa_dwc_pk_kind(Pk) =:= 10) andalso (maps:get(Nxt, Tcnt, nil) =:= 1)) of
+        true ->
+            Ctgt = al_wrap((Nxt + xa_dwc_pk_arg(Pk))),
+            case ((Ctgt >= 0) andalso (Ctgt < Fnlen) andalso (maps:get(Ctgt, Tcnt, nil) =:= 1)) of
+                true ->
+                    Pk1 = xa_dwc_decode(S, al_wrap((Off + Ctgt)), al_wrap((Off + Fnlen))),
+                    case ((not (Pk1 =:= 0)) andalso (xa_dwc_pk_kind(Pk1) =:= 18)) of
+                        true ->
+                            C2 = al_wrap((Ctgt + xa_dwc_pk_len(Pk1))),
+                            Pk2 = xa_dwc_decode(S, al_wrap((Off + C2)), al_wrap((Off + Fnlen))),
+                            ((not (Pk2 =:= 0)) andalso
+                                (xa_dwc_pk_kind(Pk2) =:= 9) andalso
+                                (al_wrap((al_wrap((C2 + xa_dwc_pk_len(Pk2))) + xa_dwc_pk_arg(Pk2))) =:= Nxt));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+%% `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+xa_dwl_walk(S, Off, Fnlen, I, Tcnt, SkipP, Ps) ->
+    case ((I >= Fnlen) orelse ((not al_truthy(SkipP)) andalso (I > 0) andalso maps:is_key(I, Tcnt))) of
         true -> xa_dwl_close(Ps, I, nil);
         false ->
             Pk = xa_dwc_decode(S, al_wrap((Off + I)), al_wrap((Off + Fnlen))),
@@ -483,20 +507,33 @@ xa_dwl_walk(S, Off, Fnlen, I, Tm, Ps) ->
                 true -> xa_dwl_close(Ps, I, nil);
                 false ->
                     Nxt = al_wrap((I + xa_dwc_pk_len(Pk))),
-                    Eff = xa_dwl_effect(S, al_wrap((Off + I)), al_wrap((Off + Nxt))),
+                    StubP = xa_dwl_call_stub_p(S, Off, Fnlen, Nxt, Pk, Tcnt),
+                    Eff = case al_truthy(StubP) of
+                        true -> [3];
+                        false -> xa_dwl_effect(S, al_wrap((Off + I)), al_wrap((Off + Nxt)))
+                    end,
                     Ps2 = xa_dwl_step_all(Ps, Eff, I, Nxt, nil),
                     case (al_car(Eff) =:= 0) of
                         true -> xa_dwl_close(Ps2, Nxt, nil);
-                        false -> xa_dwl_walk(S, Off, Fnlen, Nxt, Tm, Ps2)
+                        false -> xa_dwl_walk(S, Off, Fnlen, Nxt, Tcnt, StubP, Ps2)
                     end
             end
     end.
 
-%% Set (map) of the integers `xs`.
-xa_dwl_set(Xs, M) ->
+%% Count occurrences of each internal branch target offset in `xs`.
+xa_dwl_target_counts(Xs, M) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> M;
-        false -> xa_dwl_set(al_cdr(Xs), al_put(M, al_car(Xs), true))
+        false ->
+            K = al_car(Xs),
+            C = maps:get(K, M, nil),
+            xa_dwl_target_counts(
+                al_cdr(Xs),
+                al_put(M, K, case (C =:= nil orelse C =:= []) of
+                    true -> 1;
+                    false -> al_wrap((C + 1))
+                end)
+            )
     end.
 
 %% Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
@@ -511,7 +548,8 @@ xa_dwl_fn_locs(S, Off, Fnlen, N) ->
                 Off,
                 Fnlen,
                 0,
-                xa_dwl_set(xa_dwc_fn_targets(lists:reverse(al_cdr(Dec)), Fnlen, nil), #{}),
+                xa_dwl_target_counts(xa_dwc_fn_targets(lists:reverse(al_cdr(Dec)), Fnlen, nil), #{}),
+                nil,
                 xa_dwl_init(0, N, nil)
             )
     end.

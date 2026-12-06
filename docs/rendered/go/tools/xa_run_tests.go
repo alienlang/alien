@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 89 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -556,13 +556,15 @@ func xrtCliSpecs() any {
 		[]any{"jobs", alSym("str"), "-j", nil, "Max parallel jobs (1..9999; default auto 1..8)"},
 		[]any{"gc-size", alSym("str"), nil, nil, "Runtime GC nursery size in bytes (ELF _start flag)"},
 		[]any{"gc-thresh", alSym("str"), nil, nil, "Runtime GC threshold in bytes (ELF _start flag)"},
+		[]any{"fast", alSym("flag"), nil, nil, "Run the default AlienWeb suite (web only)"},
+		[]any{"full", alSym("flag"), nil, nil, "Include long fuzz and DST suites (web only)"},
 	}
 }
 
 // Format the concise usage string plus exp.cli option details.
 func xrtUsageText(prog any) any {
 	p := func() any { if (stringp(prog) && (alLen(prog) > 0)) { return prog }; return "alien-runner" }()
-	return alCat("usage: ", p, " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n", cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()))
+	return alCat("usage: ", p, " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n", cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()))
 }
 
 // Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -826,10 +828,11 @@ func xrtCap16(n any) any {
 	}
 }
 
-// Test whether cmd is one of the seven supported subcommands.
+// Recognize a supported subcommand before probing the toolchain.
 func xrtValidCmdP(cmd any) any {
 	return (alEqual(cmd, "deps") ||
 		alEqual(cmd, "test") ||
+		alEqual(cmd, "web") ||
 		alEqual(cmd, "examples") ||
 		alEqual(cmd, "verify") ||
 		alEqual(cmd, "all") ||
@@ -2831,6 +2834,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/search/hnsw_alien.aln",
 		"bench/raster/scene.aln",
 		"bench/raster/run.aln",
+		"bench/physics2d/scene.aln",
+		"bench/physics2d/run.aln",
 		"bench/gif_webp/run.aln",
 		"bench/gif_webp/alien_arm.aln",
 		"bench/raft/run.aln",
@@ -2845,6 +2850,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/peg/fixtures.aln",
 		"bench/peg/peg_alien.aln",
 		"bench/peg/run.aln",
+		"bench/scicomp/run.aln",
+		"bench/scicomp/bench_scicomp.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -3015,6 +3022,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_xlsx_oracle_test.aln",
 		"tests/exp_raster_test.aln",
 		"tests/exp_raster_hostile_test.aln",
+		"tests/exp_physics2d_test.aln",
+		"tests/exp_physics2d_edge_test.aln",
+		"tests/exp_physics2d_review_test.aln",
 		"tests/exp_x509_test.aln",
 		"tests/exp_x509_hostile_test.aln",
 		"tests/exp_x509_oracle_test.aln",
@@ -3033,6 +3043,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_h2_ws_regress_test.aln",
 		"tests/exp_peg_test.aln",
 		"tests/exp_peg_hostile_test.aln",
+		"tests/exp_scicomp_test.aln",
+		"tests/exp_scicomp_oracle_test.aln",
+		"tests/exp_scicomp_fuzz_test.aln",
+		"tests/exp_scicomp_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3723,6 +3737,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-timeseries-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"timeseries"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-search-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"search"}),
@@ -3750,6 +3772,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-raster-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"raster"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-physics2d-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"physics2d"}),
 			envS,
 			wd,
 			nil,
@@ -3814,6 +3844,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-peg-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"peg"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-scicomp-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"scicomp"}),
 			envS,
 			wd,
 			nil,
@@ -4285,6 +4323,34 @@ func xrtCmdTest(cfg any, jobs any) any {
 	} else {
 		st := xrtDoTestBody(xrtNewState(nil), cfg, jobs, "", "")
 		return alHead(xrtSummary(st))
+	}
+}
+
+// Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
+// local
+// !caps: (!io !fs-ro !exec)
+func xrtCmdWeb(cfg any, jobs any, opts any) any {
+	repo := alGet(cfg, "repo")
+	runner := sh.pathJoin(repo, "build/alien-run")
+	script := "tests/web/run_web_tests.aln"
+	args := append(
+		[]any{"--lib-dir", "lib", script, "--jobs", alStr(xrtCap16(jobs))},
+		func() any { if alTruthy(alGet(opts, "fast")) { return []any{"--fast"} }; return nil }(),
+		func() any { if alTruthy(alGet(opts, "full")) { return []any{"--full"} }; return nil }(),
+	)
+	if (!(alTruthy(sh.fileP(runner)) && alTruthy(sh.execP(runner)))) {
+		printErr("[FAIL] web: build/alien-run not found or not executable")
+		return 1
+	} else {
+		r := xrtExecInRepo(
+			repo,
+			alGet(cfg, "need-cd"),
+			[]any{alCons("PATH", alGet(cfg, "script-path"))},
+			alCons(runner, args),
+		)
+		xrtWriteStdout(alAt(r, 1))
+		xrtWriteStderr(alAt(r, 2))
+		return alAt(r, 0)
 	}
 }
 
@@ -4975,7 +5041,12 @@ func xaCliMain() any {
 								return 2
 							} else {
 								jobs := alTail(jobsRes)
-								if alEqual(cmd, "deps") {
+								if alEqual(cmd, "web") {
+									return xrtCmdWeb(cfg, jobs, opts)
+								} else if (alTruthy(alGet(opts, "fast")) || alTruthy(alGet(opts, "full"))) {
+									printErr("ERROR: --fast and --full are only supported by web")
+									return 2
+								} else if alEqual(cmd, "deps") {
 									return xrtRunDeps(alGet(cfg, "repo"), alGet(cfg, "aug-path"))
 								} else if alEqual(cmd, "summary-selftest") {
 									return xrtCmdSummarySelftest(cfg)

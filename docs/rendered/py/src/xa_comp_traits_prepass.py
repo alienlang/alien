@@ -1785,7 +1785,11 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-str") or
                 al_equal(nm, "ffi-read-cstr") or
                 al_equal(nm, "ffi-read-i64") or
+                al_equal(nm, "ffi-read-i64-fx") or
                 al_equal(nm, "ffi-write-i64") or
+                al_equal(nm, "ffi-read-i32") or
+                al_equal(nm, "ffi-read-u32") or
+                al_equal(nm, "ffi-write-i32") or
                 al_equal(nm, "ffi-read-f64") or
                 al_equal(nm, "ffi-write-f64") or
                 al_equal(nm, "ffi-alloc-buf") or
@@ -1800,9 +1804,17 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-find-json-special") or
                 al_equal(nm, "ffi-skip-json-ws") or
                 al_equal(nm, "ffi-span-eq") or
+                al_equal(nm, "ffi-memeq") or
                 al_equal(nm, "ffi-scan-copy-json-str") or
                 al_equal(nm, "ffi-parse-i64-to") or
                 al_equal(nm, "ffi-parse-f64-to") or
+                al_equal(nm, "ffi-read-leb128-to") or
+                al_equal(nm, "ffi-read-zigzag-to") or
+                al_equal(nm, "ffi-read-zigzag-array") or
+                al_equal(nm, "ffi-write-leb128") or
+                al_equal(nm, "ffi-write-zigzag") or
+                al_equal(nm, "ffi-write-zigzag-from") or
+                al_equal(nm, "ffi-write-zigzag-array") or
                 al_equal(nm, "ffi-read-f64-vec") or
                 al_equal(nm, "ffi-read-f64-vec-into!") or
                 al_equal(nm, "ffi-write-f64-vec") or

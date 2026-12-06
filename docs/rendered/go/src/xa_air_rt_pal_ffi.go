@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 29 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1363,6 +1363,444 @@ func xaAirRtPalFfiBytesAndStrings() any {
 }
 
 // Read and write foreign i64 and f64 values.
+// Non-allocating (nogc) fixed-width scalar FFI reads/writes (`ffi-read-i64-fx`, `ffi-read-i32`, `ffi-read-u32`, `ffi-write-i32`).
+// Unlike `rt_ffi_read_i64`, `rt_ffi_read_i64_fx` traps on 61-bit fixnum overflow instead of allocating a BigInt,
+// preserving `nogc` and `no-heap-regs` across FFI callers.
+// local
+func xaAirRtPalFfiI32AndFxScalars() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_i64_fx",
+			[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("offv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("=="), []any{alSym("and"), []any{alSym("or"), alSym("wp"), alSym("wo")}, 7}, 0},
+						[]any{alSym(">"), alSym("wp"), 0},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("sum"), alSym("i64"), []any{alSym("+"), alSym("wp"), alSym("wo")}}},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("sum"), 0},
+								[]any{
+									alSym("if"),
+									[]any{alSym(">="), alSym("wo"), 0},
+									[]any{alSym(">="), alSym("sum"), alSym("wp")},
+									[]any{alSym("<="), alSym("sum"), alSym("wp")},
+								},
+							},
+							[]any{
+								alSym("let*"),
+								[]any{
+									[]any{
+										alSym("x"),
+										alSym("i64"),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+											0,
+										},
+									},
+									[]any{alSym("s"), alSym("i64"), []any{alSym("shl"), alSym("x"), 3}},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("sar"), alSym("s"), 3}, alSym("x")},
+									[]any{alSym("ret"), []any{alSym("i64->val"), alSym("s")}},
+								},
+								[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_int_ovf"}},
+								[]any{alSym("ret"), []any{nil}},
+							},
+						},
+					},
+				},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+					[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("offv")}},
+					[]any{
+						alSym("addr"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("off")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("addr"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("addr"), 8},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("x"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
+						},
+						[]any{alSym("s"), alSym("i64"), []any{alSym("shl"), alSym("x"), 3}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("sar"), alSym("s"), 3}, alSym("x")},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_int_ovf"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{alSym("ret"), []any{alSym("i64->val"), alSym("s")}},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_i32",
+			[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("offv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("=="), []any{alSym("and"), []any{alSym("or"), alSym("wp"), alSym("wo")}, 7}, 0},
+						[]any{alSym(">"), alSym("wp"), 0},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("sum"), alSym("i64"), []any{alSym("+"), alSym("wp"), alSym("wo")}}},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("sum"), 0},
+								[]any{
+									alSym("if"),
+									[]any{alSym(">="), alSym("wo"), 0},
+									[]any{alSym(">="), alSym("sum"), alSym("wp")},
+									[]any{alSym("<="), alSym("sum"), alSym("wp")},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("w"),
+										alSym("i32"),
+										[]any{
+											alSym("load"),
+											alSym("i32"),
+											[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+											0,
+										},
+									},
+								},
+								[]any{
+									alSym("ret"),
+									[]any{alSym("i64->val"), []any{alSym("shl"), []any{alSym("sext"), alSym("i64"), alSym("w")}, 3}},
+								},
+							},
+						},
+					},
+				},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+					[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("offv")}},
+					[]any{
+						alSym("addr"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("off")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("addr"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("addr"), 4},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("w"),
+							alSym("i32"),
+							[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
+						},
+					},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("i64->val"), []any{alSym("shl"), []any{alSym("sext"), alSym("i64"), alSym("w")}, 3}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_u32",
+			[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("offv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("=="), []any{alSym("and"), []any{alSym("or"), alSym("wp"), alSym("wo")}, 7}, 0},
+						[]any{alSym(">"), alSym("wp"), 0},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("sum"), alSym("i64"), []any{alSym("+"), alSym("wp"), alSym("wo")}}},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("sum"), 0},
+								[]any{
+									alSym("if"),
+									[]any{alSym(">="), alSym("wo"), 0},
+									[]any{alSym(">="), alSym("sum"), alSym("wp")},
+									[]any{alSym("<="), alSym("sum"), alSym("wp")},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("w"),
+										alSym("i32"),
+										[]any{
+											alSym("load"),
+											alSym("i32"),
+											[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+											0,
+										},
+									},
+								},
+								[]any{
+									alSym("ret"),
+									[]any{alSym("i64->val"), []any{alSym("shl"), []any{alSym("zext"), alSym("i64"), alSym("w")}, 3}},
+								},
+							},
+						},
+					},
+				},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+					[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("offv")}},
+					[]any{
+						alSym("addr"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("off")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("addr"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("addr"), 4},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("w"),
+							alSym("i32"),
+							[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
+						},
+					},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("i64->val"), []any{alSym("shl"), []any{alSym("zext"), alSym("i64"), alSym("w")}, 3}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_i32",
+			[]any{
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("offv"), alSym("val")},
+				[]any{alSym("v"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("offv")}},
+					[]any{alSym("wv"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("and"),
+								[]any{alSym("or"), []any{alSym("or"), alSym("wp"), alSym("wo")}, alSym("wv")},
+								7,
+							},
+							0,
+						},
+						[]any{alSym(">"), alSym("wp"), 0},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("sum"), alSym("i64"), []any{alSym("+"), alSym("wp"), alSym("wo")}},
+							[]any{alSym("iv"), alSym("i64"), []any{alSym("sar"), alSym("wv"), 3}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("sum"), 0},
+								[]any{
+									alSym("if"),
+									[]any{alSym(">="), alSym("wo"), 0},
+									[]any{alSym(">="), alSym("sum"), alSym("wp")},
+									[]any{alSym("<="), alSym("sum"), alSym("wp")},
+								},
+								[]any{alSym("u<="), []any{alSym("+"), alSym("iv"), 2147483648}, 6442450943},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("store"),
+									alSym("i32"),
+									[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+									0,
+									[]any{alSym("trunc"), alSym("i32"), alSym("iv")},
+								},
+								[]any{alSym("ret"), []any{nil}},
+							},
+						},
+					},
+				},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+					[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("offv")}},
+					[]any{
+						alSym("addr"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("off")},
+					},
+					[]any{alSym("x"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("v")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("addr"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("addr"), 4},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("x"), -2147483648},
+						[]any{alSym(">"), alSym("x"), 4294967295},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_int_ovf"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i32"),
+					[]any{alSym("i64->ptr"), alSym("addr")},
+					0,
+					[]any{alSym("trunc"), alSym("i32"), alSym("x")},
+				},
+				[]any{alSym("ret"), []any{nil}},
+			},
+		},
+	}
+}
+
+// Builtin (ffi-read-i64 p off): signed 64-bit load.
 // local
 func xaAirRtPalFfiWideScalars() any {
 	return []any{
@@ -5659,11 +6097,12 @@ func xaAirRtPalFfiRoutines() any {
 	__th_8 := xaAppendFast(xaAirRtPalFfiF64Vectors(), __th_7)
 	__th_9 := xaAppendFast(xaAirRtPalFfiByteMemory(), __th_8)
 	__th_10 := xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_9)
-	__th_11 := xaAppendFast(xaAirRtPalFfiWideScalars(), __th_10)
-	__th_12 := xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_11)
-	__th_13 := xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_12)
-	__th_14 := xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_13)
-	return xaAppendFast(xaAirRtPalFfiScalars(), __th_14)
+	__th_11 := xaAppendFast(xaAirRtPalFfiI32AndFxScalars(), __th_10)
+	__th_12 := xaAppendFast(xaAirRtPalFfiWideScalars(), __th_11)
+	__th_13 := xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_12)
+	__th_14 := xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_13)
+	__th_15 := xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_14)
+	return xaAppendFast(xaAirRtPalFfiScalars(), __th_15)
 }
 
 // Scan the remaining JSON string with bounded word loads, then copy only after validation.
@@ -7875,6 +8314,2031 @@ func xaAirRtPalFfiScanSlowRoutines() any {
 }
 
 // Zero-copy FFI scan, span-eq & short-span memcpy routines (tier-1 sandbox=2 gated, bounds/wrap checked).
+// Frameless foreign-buffer byte-equality comparison (`ffi-memeq p1 o1 p2 o2 n`) delegating to SIMD `rt_w1d_eq_bytes_val`.
+// local
+func xaAirRtPalFfiMemeqRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_memeq_slow",
+			[]any{
+				[]any{alSym("p1v"), alSym("val")},
+				[]any{alSym("o1v"), alSym("val")},
+				[]any{alSym("p2v"), alSym("val")},
+				[]any{alSym("o2v"), alSym("val")},
+				[]any{alSym("nv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("p1"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("p1v")}},
+					[]any{alSym("o1"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("o1v")}},
+					[]any{alSym("p2"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("p2v")}},
+					[]any{alSym("o2"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("o2v")}},
+					[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("=="), alSym("p1"), 0}, []any{alSym("=="), alSym("p2"), 0}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("<"), alSym("n"), 0}, []any{alSym("u>"), alSym("n"), 268435456}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("a1"),
+							alSym("i64"),
+							[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p1"), alSym("o1")},
+						},
+						[]any{
+							alSym("a2"),
+							alSym("i64"),
+							[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p2"), alSym("o2")},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("or"), []any{alSym("=="), alSym("a1"), 0}, []any{alSym("=="), alSym("a2"), 0}},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("n"), 0},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("a1"), alSym("n")},
+							[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("a2"), alSym("n")},
+						},
+					},
+					[]any{alSym("if"), []any{alSym("=="), alSym("n"), 0}, []any{alSym("ret"), []any{alSym("true")}}},
+					[]any{
+						alSym("tailcall"),
+						"rt_w1d_eq_bytes_val",
+						alSym("a1"),
+						alSym("n"),
+						alSym("a2"),
+						alSym("n"),
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_memeq",
+			[]any{
+				[]any{alSym("p1v"), alSym("val")},
+				[]any{alSym("o1v"), alSym("val")},
+				[]any{alSym("p2v"), alSym("val")},
+				[]any{alSym("o2v"), alSym("val")},
+				[]any{alSym("nv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wp1"), alSym("i64"), []any{alSym("val->i64"), alSym("p1v")}},
+					[]any{alSym("wo1"), alSym("i64"), []any{alSym("val->i64"), alSym("o1v")}},
+					[]any{alSym("wp2"), alSym("i64"), []any{alSym("val->i64"), alSym("p2v")}},
+					[]any{alSym("wo2"), alSym("i64"), []any{alSym("val->i64"), alSym("o2v")}},
+					[]any{alSym("wn"), alSym("i64"), []any{alSym("val->i64"), alSym("nv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("wp1"), alSym("wo1")},
+									[]any{alSym("or"), alSym("wp2"), []any{alSym("or"), alSym("wo2"), alSym("wn")}},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("wp1"), 0},
+						[]any{alSym("<="), alSym("wp2"), 0},
+						[]any{alSym("<="), alSym("wo1"), []any{alSym("-"), 0, alSym("wp1")}},
+						[]any{alSym("<="), alSym("wo2"), []any{alSym("-"), 0, alSym("wp2")}},
+						[]any{alSym("u>"), alSym("wn"), 2147483648},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_memeq_slow",
+						alSym("p1v"),
+						alSym("o1v"),
+						alSym("p2v"),
+						alSym("o2v"),
+						alSym("nv"),
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("n"), alSym("i64"), []any{alSym("shr"), alSym("wn"), 3}},
+						[]any{
+							alSym("a1"),
+							alSym("i64"),
+							[]any{alSym("+"), []any{alSym("shr"), alSym("wp1"), 3}, []any{alSym("sar"), alSym("wo1"), 3}},
+						},
+						[]any{
+							alSym("a2"),
+							alSym("i64"),
+							[]any{alSym("+"), []any{alSym("shr"), alSym("wp2"), 3}, []any{alSym("sar"), alSym("wo2"), 3}},
+						},
+					},
+					[]any{alSym("if"), []any{alSym("=="), alSym("n"), 0}, []any{alSym("ret"), []any{alSym("true")}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("n"), 4},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("zext"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("a1")}, 0},
+									},
+									[]any{
+										alSym("zext"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("a2")}, 0},
+									},
+								},
+								[]any{alSym("true")},
+								[]any{nil},
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("u<="), alSym("n"), 8},
+						[]any{
+							alSym("progn"),
+							[]any{
+								alSym("if"),
+								[]any{alSym("u>="), alSym("n"), 4},
+								[]any{
+									alSym("ret"),
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("and"),
+											[]any{
+												alSym("=="),
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("a1")}, 0},
+												},
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("a2")}, 0},
+												},
+											},
+											[]any{
+												alSym("=="),
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{
+														alSym("load"),
+														alSym("i32"),
+														[]any{alSym("i64->ptr"), alSym("a1")},
+														[]any{alSym("-"), alSym("n"), 4},
+													},
+												},
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{
+														alSym("load"),
+														alSym("i32"),
+														[]any{alSym("i64->ptr"), alSym("a2")},
+														[]any{alSym("-"), alSym("n"), 4},
+													},
+												},
+											},
+										},
+										[]any{alSym("true")},
+										[]any{nil},
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("u>="), alSym("n"), 2},
+								[]any{
+									alSym("ret"),
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("and"),
+											[]any{
+												alSym("=="),
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{alSym("load"), alSym("i16"), []any{alSym("i64->ptr"), alSym("a1")}, 0},
+												},
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{alSym("load"), alSym("i16"), []any{alSym("i64->ptr"), alSym("a2")}, 0},
+												},
+											},
+											[]any{
+												alSym("=="),
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{
+														alSym("load"),
+														alSym("i16"),
+														[]any{alSym("i64->ptr"), alSym("a1")},
+														[]any{alSym("-"), alSym("n"), 2},
+													},
+												},
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{
+														alSym("load"),
+														alSym("i16"),
+														[]any{alSym("i64->ptr"), alSym("a2")},
+														[]any{alSym("-"), alSym("n"), 2},
+													},
+												},
+											},
+										},
+										[]any{alSym("true")},
+										[]any{nil},
+									},
+								},
+							},
+							[]any{
+								alSym("ret"),
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("=="),
+										[]any{
+											alSym("zext"),
+											alSym("i64"),
+											[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("a1")}, 0},
+										},
+										[]any{
+											alSym("zext"),
+											alSym("i64"),
+											[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("a2")}, 0},
+										},
+									},
+									[]any{alSym("true")},
+									[]any{nil},
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_w1d_eq_bytes_val",
+						alSym("a1"),
+						alSym("n"),
+						alSym("a2"),
+						alSym("n"),
+					},
+				},
+			},
+		},
+	}
+}
+
+// Frameless LEB128 and ZigZag varint decoders writing full 64-bit words directly to foreign memory.
+// local
+func xaAirRtPalFfiLeb128ReadRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_leb128_core",
+			[]any{
+				[]any{alSym("s"), alSym("i64")},
+				[]any{alSym("pos"), alSym("i64")},
+				[]any{alSym("end"), alSym("i64")},
+				[]any{alSym("out"), alSym("i64")},
+				[]any{alSym("zz"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym(">="), alSym("pos"), alSym("end")},
+				[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("b0"),
+						alSym("i64"),
+						[]any{
+							alSym("zext"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("pos")},
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("<"), alSym("b0"), 128},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("v0"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("zz"), 0},
+									alSym("b0"),
+									[]any{
+										alSym("xor"),
+										[]any{alSym("shr"), alSym("b0"), 1},
+										[]any{alSym("-"), 0, []any{alSym("and"), alSym("b0"), 1}},
+									},
+								},
+							},
+						},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("out")}, 0, alSym("v0")},
+						[]any{
+							alSym("ret"),
+							[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("+"), alSym("pos"), 1}, 3}},
+						},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("acc"), alSym("i64"), []any{alSym("and"), alSym("b0"), 127}},
+						[]any{alSym("p"), alSym("i64"), []any{alSym("+"), alSym("pos"), 1}},
+						[]any{alSym("sh"), alSym("i64"), 7},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">="), []any{alSym("-"), alSym("end"), alSym("pos")}, 10},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("w"),
+									alSym("i64"),
+									[]any{
+										alSym("shr"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("s")}, alSym("pos")},
+										8,
+									},
+								},
+							},
+							[]any{
+								alSym("while"),
+								[]any{alSym("<"), alSym("sh"), 56},
+								[]any{
+									alSym("let"),
+									[]any{[]any{alSym("b"), alSym("i64"), []any{alSym("and"), alSym("w"), 255}}},
+									[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+									[]any{
+										alSym("set!"),
+										alSym("acc"),
+										[]any{
+											alSym("or"),
+											alSym("acc"),
+											[]any{alSym("shl"), []any{alSym("and"), alSym("b"), 127}, alSym("sh")},
+										},
+									},
+									[]any{
+										alSym("if"),
+										[]any{alSym("<"), alSym("b"), 128},
+										[]any{
+											alSym("progn"),
+											[]any{
+												alSym("if"),
+												[]any{alSym("!="), alSym("zz"), 0},
+												[]any{
+													alSym("set!"),
+													alSym("acc"),
+													[]any{
+														alSym("xor"),
+														[]any{alSym("shr"), alSym("acc"), 1},
+														[]any{alSym("-"), 0, []any{alSym("and"), alSym("acc"), 1}},
+													},
+												},
+											},
+											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("out")}, 0, alSym("acc")},
+											[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("p"), 3}}},
+										},
+									},
+									[]any{alSym("set!"), alSym("w"), []any{alSym("shr"), alSym("w"), 8}},
+									[]any{alSym("set!"), alSym("sh"), []any{alSym("+"), alSym("sh"), 7}},
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("sh"), 63},
+						[]any{
+							alSym("if"),
+							[]any{alSym(">="), alSym("p"), alSym("end")},
+							[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+						},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("b"),
+									alSym("i64"),
+									[]any{
+										alSym("zext"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+									},
+								},
+							},
+							[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+							[]any{
+								alSym("set!"),
+								alSym("acc"),
+								[]any{
+									alSym("or"),
+									alSym("acc"),
+									[]any{alSym("shl"), []any{alSym("and"), alSym("b"), 127}, alSym("sh")},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), []any{alSym("and"), alSym("b"), 128}, 0},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("!="), alSym("zz"), 0},
+										[]any{
+											alSym("set!"),
+											alSym("acc"),
+											[]any{
+												alSym("xor"),
+												[]any{alSym("shr"), alSym("acc"), 1},
+												[]any{alSym("-"), 0, []any{alSym("and"), alSym("acc"), 1}},
+											},
+										},
+									},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("out")}, 0, alSym("acc")},
+									[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("p"), 3}}},
+								},
+							},
+							[]any{alSym("set!"), alSym("sh"), []any{alSym("+"), alSym("sh"), 7}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">="), alSym("p"), alSym("end")},
+						[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("b9"),
+								alSym("i64"),
+								[]any{
+									alSym("zext"),
+									alSym("i64"),
+									[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("u>"), alSym("b9"), 1},
+							[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+						},
+						[]any{
+							alSym("set!"),
+							alSym("acc"),
+							[]any{alSym("or"), alSym("acc"), []any{alSym("shl"), alSym("b9"), 63}},
+						},
+						[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), alSym("zz"), 0},
+							[]any{
+								alSym("set!"),
+								alSym("acc"),
+								[]any{
+									alSym("xor"),
+									[]any{alSym("shr"), alSym("acc"), 1},
+									[]any{alSym("-"), 0, []any{alSym("and"), alSym("acc"), 1}},
+								},
+							},
+						},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("out")}, 0, alSym("acc")},
+						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("p"), 3}}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_leb128_slow",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("ev"), alSym("val")},
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("ofv"), alSym("val")},
+				[]any{alSym("zz"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("s"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("sv")}},
+					[]any{alSym("pos"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("pv")}},
+					[]any{alSym("end"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("ev")}},
+					[]any{alSym("base"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("ov")}},
+					[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("ofv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("=="), alSym("s"), 0}, []any{alSym("=="), alSym("base"), 0}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("pos"), 0},
+						[]any{alSym("u>"), alSym("pos"), alSym("end")},
+						[]any{alSym("u>"), alSym("end"), 268435456},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("s"), alSym("end")},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("out"),
+							alSym("i64"),
+							[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("base"), alSym("off")},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("out"), 0},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("out"), 8},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_read_leb128_core",
+						alSym("s"),
+						alSym("pos"),
+						alSym("end"),
+						alSym("out"),
+						alSym("zz"),
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_leb128_to",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("ev"), alSym("val")},
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("ofv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("sv")}},
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("we"), alSym("i64"), []any{alSym("val->i64"), alSym("ev")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("ov")}},
+					[]any{alSym("wf"), alSym("i64"), []any{alSym("val->i64"), alSym("ofv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("ws"), alSym("wp")},
+									[]any{alSym("or"), alSym("we"), []any{alSym("or"), alSym("wo"), alSym("wf")}},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("ws"), 0},
+						[]any{alSym("<="), alSym("wo"), 0},
+						[]any{alSym("<="), alSym("wf"), []any{alSym("-"), 0, alSym("wo")}},
+						[]any{alSym("u>"), alSym("wp"), alSym("we")},
+						[]any{alSym("u>"), alSym("we"), 2147483648},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_read_leb128_slow",
+						alSym("sv"),
+						alSym("pv"),
+						alSym("ev"),
+						alSym("ov"),
+						alSym("ofv"),
+						0,
+					},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_ffi_read_leb128_core",
+					[]any{alSym("shr"), alSym("ws"), 3},
+					[]any{alSym("shr"), alSym("wp"), 3},
+					[]any{alSym("shr"), alSym("we"), 3},
+					[]any{alSym("+"), []any{alSym("shr"), alSym("wo"), 3}, []any{alSym("sar"), alSym("wf"), 3}},
+					0,
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_zigzag_to",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("ev"), alSym("val")},
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("ofv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("sv")}},
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("we"), alSym("i64"), []any{alSym("val->i64"), alSym("ev")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("ov")}},
+					[]any{alSym("wf"), alSym("i64"), []any{alSym("val->i64"), alSym("ofv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("ws"), alSym("wp")},
+									[]any{alSym("or"), alSym("we"), []any{alSym("or"), alSym("wo"), alSym("wf")}},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("ws"), 0},
+						[]any{alSym("<="), alSym("wo"), 0},
+						[]any{alSym("<="), alSym("wf"), []any{alSym("-"), 0, alSym("wo")}},
+						[]any{alSym("u>"), alSym("wp"), alSym("we")},
+						[]any{alSym("u>"), alSym("we"), 2147483648},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_read_leb128_slow",
+						alSym("sv"),
+						alSym("pv"),
+						alSym("ev"),
+						alSym("ov"),
+						alSym("ofv"),
+						1,
+					},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_ffi_read_leb128_core",
+					[]any{alSym("shr"), alSym("ws"), 3},
+					[]any{alSym("shr"), alSym("wp"), 3},
+					[]any{alSym("shr"), alSym("we"), 3},
+					[]any{alSym("+"), []any{alSym("shr"), alSym("wo"), 3}, []any{alSym("sar"), alSym("wf"), 3}},
+					1,
+				},
+			},
+		},
+	}
+}
+
+// Frameless LEB128 and ZigZag varint encoders writing directly to foreign buffers (atomic on buffer full).
+// local
+func xaAirRtPalFfiLeb128WriteRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_leb128_core",
+			[]any{
+				[]any{alSym("out"), alSym("i64")},
+				[]any{alSym("pos"), alSym("i64")},
+				[]any{alSym("cap"), alSym("i64")},
+				[]any{alSym("u"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym(">="), alSym("pos"), alSym("cap")},
+				[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("u<"), alSym("u"), 128},
+				[]any{
+					alSym("progn"),
+					[]any{
+						alSym("store"),
+						alSym("i8"),
+						[]any{alSym("i64->ptr"), alSym("out")},
+						alSym("pos"),
+						[]any{alSym("trunc"), alSym("i8"), alSym("u")},
+					},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("+"), alSym("pos"), 1}, 3}},
+					},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym(">="), []any{alSym("-"), alSym("cap"), alSym("pos")}, 10},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("p"), alSym("i64"), alSym("pos")},
+						[]any{alSym("v"), alSym("i64"), alSym("u")},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("u>="), alSym("v"), 128},
+						[]any{
+							alSym("store"),
+							alSym("i8"),
+							[]any{alSym("i64->ptr"), alSym("out")},
+							alSym("p"),
+							[]any{
+								alSym("trunc"),
+								alSym("i8"),
+								[]any{alSym("or"), []any{alSym("and"), alSym("v"), 127}, 128},
+							},
+						},
+						[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+						[]any{alSym("set!"), alSym("v"), []any{alSym("shr"), alSym("v"), 7}},
+					},
+					[]any{
+						alSym("store"),
+						alSym("i8"),
+						[]any{alSym("i64->ptr"), alSym("out")},
+						alSym("p"),
+						[]any{alSym("trunc"), alSym("i8"), alSym("v")},
+					},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("+"), alSym("p"), 1}, 3}},
+					},
+				},
+			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{true, alSym("i64"), alSym("u")}, []any{alSym("need"), alSym("i64"), 1}},
+				[]any{
+					alSym("while"),
+					[]any{alSym("u>="), true, 128},
+					[]any{alSym("set!"), true, []any{alSym("shr"), true, 7}},
+					[]any{alSym("set!"), alSym("need"), []any{alSym("+"), alSym("need"), 1}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), []any{alSym("+"), alSym("pos"), alSym("need")}, alSym("cap")},
+					[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("p"), alSym("i64"), alSym("pos")},
+						[]any{alSym("v"), alSym("i64"), alSym("u")},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("u>="), alSym("v"), 128},
+						[]any{
+							alSym("store"),
+							alSym("i8"),
+							[]any{alSym("i64->ptr"), alSym("out")},
+							alSym("p"),
+							[]any{
+								alSym("trunc"),
+								alSym("i8"),
+								[]any{alSym("or"), []any{alSym("and"), alSym("v"), 127}, 128},
+							},
+						},
+						[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+						[]any{alSym("set!"), alSym("v"), []any{alSym("shr"), alSym("v"), 7}},
+					},
+					[]any{
+						alSym("store"),
+						alSym("i8"),
+						[]any{alSym("i64->ptr"), alSym("out")},
+						alSym("p"),
+						[]any{alSym("trunc"), alSym("i8"), alSym("v")},
+					},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("+"), alSym("p"), 1}, 3}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_leb128_slow",
+			[]any{
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+				[]any{alSym("vv"), alSym("val")},
+				[]any{alSym("zz"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("out"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("ov")}},
+					[]any{alSym("pos"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("pv")}},
+					[]any{alSym("cap"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("cv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("out"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("pos"), 0},
+						[]any{alSym("u>"), alSym("pos"), alSym("cap")},
+						[]any{alSym("u>"), alSym("cap"), 268435456},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("out"), alSym("cap")},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("zz"), 0},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("u"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("vv")}}},
+						[]any{
+							alSym("tailcall"),
+							"rt_ffi_write_leb128_core",
+							alSym("out"),
+							alSym("pos"),
+							alSym("cap"),
+							alSym("u"),
+						},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("v"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("vv")}}},
+						[]any{
+							alSym("tailcall"),
+							"rt_ffi_write_leb128_core",
+							alSym("out"),
+							alSym("pos"),
+							alSym("cap"),
+							[]any{alSym("xor"), []any{alSym("shl"), alSym("v"), 1}, []any{alSym("sar"), alSym("v"), 63}},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_leb128",
+			[]any{
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+				[]any{alSym("vv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("ov")}},
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wc"), alSym("i64"), []any{alSym("val->i64"), alSym("cv")}},
+					[]any{alSym("wv"), alSym("i64"), []any{alSym("val->i64"), alSym("vv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("wo"), alSym("wp")},
+									[]any{alSym("or"), alSym("wc"), alSym("wv")},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("wo"), 0},
+						[]any{alSym("<"), alSym("wv"), 0},
+						[]any{alSym("u>"), alSym("wp"), alSym("wc")},
+						[]any{alSym("u>"), alSym("wc"), 2147483648},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_write_leb128_slow",
+						alSym("ov"),
+						alSym("pv"),
+						alSym("cv"),
+						alSym("vv"),
+						0,
+					},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_ffi_write_leb128_core",
+					[]any{alSym("shr"), alSym("wo"), 3},
+					[]any{alSym("shr"), alSym("wp"), 3},
+					[]any{alSym("shr"), alSym("wc"), 3},
+					[]any{alSym("shr"), alSym("wv"), 3},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_zigzag",
+			[]any{
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+				[]any{alSym("vv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("ov")}},
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wc"), alSym("i64"), []any{alSym("val->i64"), alSym("cv")}},
+					[]any{alSym("wv"), alSym("i64"), []any{alSym("val->i64"), alSym("vv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("wo"), alSym("wp")},
+									[]any{alSym("or"), alSym("wc"), alSym("wv")},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("wo"), 0},
+						[]any{alSym("u>"), alSym("wp"), alSym("wc")},
+						[]any{alSym("u>"), alSym("wc"), 2147483648},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_write_leb128_slow",
+						alSym("ov"),
+						alSym("pv"),
+						alSym("cv"),
+						alSym("vv"),
+						1,
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("v"), alSym("i64"), []any{alSym("sar"), alSym("wv"), 3}}},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_write_leb128_core",
+						[]any{alSym("shr"), alSym("wo"), 3},
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("wc"), 3},
+						[]any{alSym("xor"), []any{alSym("shl"), alSym("v"), 1}, []any{alSym("sar"), alSym("v"), 63}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_zigzag_from_slow",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("sfv"), alSym("val")},
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("s"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("sv")}},
+					[]any{alSym("sf"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("sfv")}},
+					[]any{alSym("out"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("ov")}},
+					[]any{alSym("pos"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("pv")}},
+					[]any{alSym("cap"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("cv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("=="), alSym("s"), 0}, []any{alSym("=="), alSym("out"), 0}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("pos"), 0},
+						[]any{alSym("u>"), alSym("pos"), alSym("cap")},
+						[]any{alSym("u>"), alSym("cap"), 268435456},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("out"), alSym("cap")},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("saddr"),
+							alSym("i64"),
+							[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("s"), alSym("sf")},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("saddr"), 0},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("saddr"), 8},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("v"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("saddr")}, 0},
+							},
+						},
+						[]any{
+							alSym("tailcall"),
+							"rt_ffi_write_leb128_core",
+							alSym("out"),
+							alSym("pos"),
+							alSym("cap"),
+							[]any{alSym("xor"), []any{alSym("shl"), alSym("v"), 1}, []any{alSym("sar"), alSym("v"), 63}},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_zigzag_from",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("sfv"), alSym("val")},
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("sv")}},
+					[]any{alSym("wsf"), alSym("i64"), []any{alSym("val->i64"), alSym("sfv")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("ov")}},
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wc"), alSym("i64"), []any{alSym("val->i64"), alSym("cv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("ws"), alSym("wsf")},
+									[]any{alSym("or"), alSym("wo"), []any{alSym("or"), alSym("wp"), alSym("wc")}},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("ws"), 0},
+						[]any{alSym("<="), alSym("wo"), 0},
+						[]any{alSym("<="), alSym("wsf"), []any{alSym("-"), 0, alSym("ws")}},
+						[]any{alSym("u>"), alSym("wp"), alSym("wc")},
+						[]any{alSym("u>"), alSym("wc"), 2147483648},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_write_zigzag_from_slow",
+						alSym("sv"),
+						alSym("sfv"),
+						alSym("ov"),
+						alSym("pv"),
+						alSym("cv"),
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("v"),
+							alSym("i64"),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{
+									alSym("i64->ptr"),
+									[]any{alSym("+"), []any{alSym("shr"), alSym("ws"), 3}, []any{alSym("sar"), alSym("wsf"), 3}},
+								},
+								0,
+							},
+						},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_write_leb128_core",
+						[]any{alSym("shr"), alSym("wo"), 3},
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("wc"), 3},
+						[]any{alSym("xor"), []any{alSym("shl"), alSym("v"), 1}, []any{alSym("sar"), alSym("v"), 63}},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Bulk frameless non-overlapping ZigZag LEB128 array decoder/encoder (`ffi-read-zigzag-array`, `ffi-write-zigzag-array`).
+// Source and destination buffers must not overlap (same contract as `ffi-memcpy` / `ffi-copy-at`).
+// local
+func xaAirRtPalFfiLeb128ArrayRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_zigzag_arr_core",
+			[]any{
+				[]any{alSym("s"), alSym("i64")},
+				[]any{alSym("pos"), alSym("i64")},
+				[]any{alSym("end"), alSym("i64")},
+				[]any{alSym("dst"), alSym("i64")},
+				[]any{alSym("cnt"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("p"), alSym("i64"), alSym("pos")},
+					[]any{alSym("d"), alSym("i64"), alSym("dst")},
+					[]any{alSym("rem"), alSym("i64"), alSym("cnt")},
+					[]any{alSym("safe"), alSym("i64"), []any{alSym("-"), alSym("end"), 10}},
+				},
+				[]any{
+					alSym("while"),
+					[]any{
+						alSym("and"),
+						[]any{alSym(">"), alSym("rem"), 0},
+						[]any{alSym("<="), alSym("p"), alSym("safe")},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("w"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("and"), alSym("w"), 128}, 0},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("b0"), alSym("i64"), []any{alSym("and"), alSym("w"), 127}}},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), alSym("d")},
+									0,
+									[]any{
+										alSym("xor"),
+										[]any{alSym("shr"), alSym("b0"), 1},
+										[]any{alSym("-"), 0, []any{alSym("and"), alSym("b0"), 1}},
+									},
+								},
+								[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{alSym("acc"), alSym("i64"), []any{alSym("and"), alSym("w"), 127}},
+									[]any{alSym("rw"), alSym("i64"), []any{alSym("shr"), alSym("w"), 8}},
+									[]any{alSym("sh"), alSym("i64"), 7},
+									[]any{alSym("done"), alSym("i64"), 0},
+								},
+								[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+								[]any{
+									alSym("while"),
+									[]any{alSym("and"), []any{alSym("<"), alSym("sh"), 56}, []any{alSym("=="), alSym("done"), 0}},
+									[]any{
+										alSym("let"),
+										[]any{[]any{alSym("b"), alSym("i64"), []any{alSym("and"), alSym("rw"), 255}}},
+										[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+										[]any{
+											alSym("set!"),
+											alSym("acc"),
+											[]any{
+												alSym("or"),
+												alSym("acc"),
+												[]any{alSym("shl"), []any{alSym("and"), alSym("b"), 127}, alSym("sh")},
+											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("<"), alSym("b"), 128},
+											[]any{alSym("set!"), alSym("done"), 1},
+											[]any{
+												alSym("progn"),
+												[]any{alSym("set!"), alSym("rw"), []any{alSym("shr"), alSym("rw"), 8}},
+												[]any{alSym("set!"), alSym("sh"), []any{alSym("+"), alSym("sh"), 7}},
+											},
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("done"), 0},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("b8"),
+												alSym("i64"),
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+												},
+											},
+										},
+										[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+										[]any{
+											alSym("set!"),
+											alSym("acc"),
+											[]any{alSym("or"), alSym("acc"), []any{alSym("shl"), []any{alSym("and"), alSym("b8"), 127}, 56}},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym(">="), alSym("b8"), 128},
+											[]any{
+												alSym("let"),
+												[]any{
+													[]any{
+														alSym("b9"),
+														alSym("i64"),
+														[]any{
+															alSym("zext"),
+															alSym("i64"),
+															[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+														},
+													},
+												},
+												[]any{
+													alSym("if"),
+													[]any{alSym("u>"), alSym("b9"), 1},
+													[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+												},
+												[]any{
+													alSym("set!"),
+													alSym("acc"),
+													[]any{alSym("or"), alSym("acc"), []any{alSym("shl"), alSym("b9"), 63}},
+												},
+												[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+											},
+										},
+									},
+								},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), alSym("d")},
+									0,
+									[]any{
+										alSym("xor"),
+										[]any{alSym("shr"), alSym("acc"), 1},
+										[]any{alSym("-"), 0, []any{alSym("and"), alSym("acc"), 1}},
+									},
+								},
+							},
+						},
+					},
+					[]any{alSym("set!"), alSym("d"), []any{alSym("+"), alSym("d"), 8}},
+					[]any{alSym("set!"), alSym("rem"), []any{alSym("-"), alSym("rem"), 1}},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym(">"), alSym("rem"), 0},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">="), alSym("p"), alSym("end")},
+						[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("b0"),
+								alSym("i64"),
+								[]any{
+									alSym("zext"),
+									alSym("i64"),
+									[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+								},
+							},
+						},
+						[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), alSym("b0"), 128},
+							[]any{
+								alSym("store"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), alSym("d")},
+								0,
+								[]any{
+									alSym("xor"),
+									[]any{alSym("shr"), alSym("b0"), 1},
+									[]any{alSym("-"), 0, []any{alSym("and"), alSym("b0"), 1}},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{alSym("acc"), alSym("i64"), []any{alSym("and"), alSym("b0"), 127}},
+									[]any{alSym("sh"), alSym("i64"), 7},
+									[]any{alSym("done"), alSym("i64"), 0},
+								},
+								[]any{
+									alSym("while"),
+									[]any{alSym("and"), []any{alSym("<"), alSym("sh"), 63}, []any{alSym("=="), alSym("done"), 0}},
+									[]any{
+										alSym("if"),
+										[]any{alSym(">="), alSym("p"), alSym("end")},
+										[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+									},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("b"),
+												alSym("i64"),
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+												},
+											},
+										},
+										[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+										[]any{
+											alSym("set!"),
+											alSym("acc"),
+											[]any{
+												alSym("or"),
+												alSym("acc"),
+												[]any{alSym("shl"), []any{alSym("and"), alSym("b"), 127}, alSym("sh")},
+											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), []any{alSym("and"), alSym("b"), 128}, 0},
+											[]any{alSym("set!"), alSym("done"), 1},
+											[]any{alSym("set!"), alSym("sh"), []any{alSym("+"), alSym("sh"), 7}},
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("done"), 0},
+									[]any{
+										alSym("progn"),
+										[]any{
+											alSym("if"),
+											[]any{alSym(">="), alSym("p"), alSym("end")},
+											[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+										},
+										[]any{
+											alSym("let"),
+											[]any{
+												[]any{
+													alSym("b9"),
+													alSym("i64"),
+													[]any{
+														alSym("zext"),
+														alSym("i64"),
+														[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("s")}, alSym("p")},
+													},
+												},
+											},
+											[]any{
+												alSym("if"),
+												[]any{alSym("u>"), alSym("b9"), 1},
+												[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+											},
+											[]any{
+												alSym("set!"),
+												alSym("acc"),
+												[]any{alSym("or"), alSym("acc"), []any{alSym("shl"), alSym("b9"), 63}},
+											},
+											[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+										},
+									},
+								},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), alSym("d")},
+									0,
+									[]any{
+										alSym("xor"),
+										[]any{alSym("shr"), alSym("acc"), 1},
+										[]any{alSym("-"), 0, []any{alSym("and"), alSym("acc"), 1}},
+									},
+								},
+							},
+						},
+					},
+					[]any{alSym("set!"), alSym("d"), []any{alSym("+"), alSym("d"), 8}},
+					[]any{alSym("set!"), alSym("rem"), []any{alSym("-"), alSym("rem"), 1}},
+				},
+				[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("p"), 3}}},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_zigzag_arr_slow",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("ev"), alSym("val")},
+				[]any{alSym("dv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("s"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("sv")}},
+					[]any{alSym("pos"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("pv")}},
+					[]any{alSym("end"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("ev")}},
+					[]any{alSym("dst"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("dv")}},
+					[]any{alSym("cnt"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("cv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("=="), alSym("s"), 0}, []any{alSym("=="), alSym("dst"), 0}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("pos"), 0},
+						[]any{alSym("u>"), alSym("pos"), alSym("end")},
+						[]any{alSym("u>"), alSym("end"), 268435456},
+						[]any{alSym("<"), alSym("cnt"), 0},
+						[]any{alSym("u>"), alSym("cnt"), 33554432},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("s"), alSym("end")},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("cnt"), 0},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("dst"), []any{alSym("shl"), alSym("cnt"), 3}},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_ffi_read_zigzag_arr_core",
+					alSym("s"),
+					alSym("pos"),
+					alSym("end"),
+					alSym("dst"),
+					alSym("cnt"),
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_zigzag_array",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("ev"), alSym("val")},
+				[]any{alSym("dv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("sv")}},
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("we"), alSym("i64"), []any{alSym("val->i64"), alSym("ev")}},
+					[]any{alSym("wd"), alSym("i64"), []any{alSym("val->i64"), alSym("dv")}},
+					[]any{alSym("wc"), alSym("i64"), []any{alSym("val->i64"), alSym("cv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("ws"), alSym("wp")},
+									[]any{alSym("or"), alSym("we"), []any{alSym("or"), alSym("wd"), alSym("wc")}},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("ws"), 0},
+						[]any{alSym("<="), alSym("wd"), 0},
+						[]any{alSym("u>"), alSym("wp"), alSym("we")},
+						[]any{alSym("u>"), alSym("we"), 2147483648},
+						[]any{alSym("u>"), alSym("wc"), 268435456},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_read_zigzag_arr_slow",
+						alSym("sv"),
+						alSym("pv"),
+						alSym("ev"),
+						alSym("dv"),
+						alSym("cv"),
+					},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_ffi_read_zigzag_arr_core",
+					[]any{alSym("shr"), alSym("ws"), 3},
+					[]any{alSym("shr"), alSym("wp"), 3},
+					[]any{alSym("shr"), alSym("we"), 3},
+					[]any{alSym("shr"), alSym("wd"), 3},
+					[]any{alSym("shr"), alSym("wc"), 3},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_zigzag_arr_core",
+			[]any{
+				[]any{alSym("src"), alSym("i64")},
+				[]any{alSym("cnt"), alSym("i64")},
+				[]any{alSym("out"), alSym("i64")},
+				[]any{alSym("pos"), alSym("i64")},
+				[]any{alSym("cap"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("s"), alSym("i64"), alSym("src")},
+					[]any{alSym("rem"), alSym("i64"), alSym("cnt")},
+					[]any{alSym("p"), alSym("i64"), alSym("pos")},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym(">"), alSym("rem"), 0},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("sv"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("s")}, 0},
+							},
+							[]any{
+								alSym("u"),
+								alSym("i64"),
+								[]any{alSym("xor"), []any{alSym("shl"), alSym("sv"), 1}, []any{alSym("sar"), alSym("sv"), 63}},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("<"), alSym("p"), alSym("cap")},
+								[]any{alSym("u<"), alSym("u"), 128},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("store"),
+									alSym("i8"),
+									[]any{alSym("i64->ptr"), alSym("out")},
+									alSym("p"),
+									[]any{alSym("trunc"), alSym("i8"), alSym("u")},
+								},
+								[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym(">="), []any{alSym("-"), alSym("cap"), alSym("p")}, 10},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("while"),
+										[]any{alSym("u>="), alSym("u"), 128},
+										[]any{
+											alSym("store"),
+											alSym("i8"),
+											[]any{alSym("i64->ptr"), alSym("out")},
+											alSym("p"),
+											[]any{
+												alSym("trunc"),
+												alSym("i8"),
+												[]any{alSym("or"), []any{alSym("and"), alSym("u"), 127}, 128},
+											},
+										},
+										[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+										[]any{alSym("set!"), alSym("u"), []any{alSym("shr"), alSym("u"), 7}},
+									},
+									[]any{
+										alSym("store"),
+										alSym("i8"),
+										[]any{alSym("i64->ptr"), alSym("out")},
+										alSym("p"),
+										[]any{alSym("trunc"), alSym("i8"), alSym("u")},
+									},
+									[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+								},
+								[]any{
+									alSym("let"),
+									[]any{[]any{true, alSym("i64"), alSym("u")}, []any{alSym("need"), alSym("i64"), 1}},
+									[]any{
+										alSym("while"),
+										[]any{alSym("u>="), true, 128},
+										[]any{alSym("set!"), true, []any{alSym("shr"), true, 7}},
+										[]any{alSym("set!"), alSym("need"), []any{alSym("+"), alSym("need"), 1}},
+									},
+									[]any{
+										alSym("if"),
+										[]any{alSym(">"), []any{alSym("+"), alSym("p"), alSym("need")}, alSym("cap")},
+										[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+									},
+									[]any{
+										alSym("while"),
+										[]any{alSym("u>="), alSym("u"), 128},
+										[]any{
+											alSym("store"),
+											alSym("i8"),
+											[]any{alSym("i64->ptr"), alSym("out")},
+											alSym("p"),
+											[]any{
+												alSym("trunc"),
+												alSym("i8"),
+												[]any{alSym("or"), []any{alSym("and"), alSym("u"), 127}, 128},
+											},
+										},
+										[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+										[]any{alSym("set!"), alSym("u"), []any{alSym("shr"), alSym("u"), 7}},
+									},
+									[]any{
+										alSym("store"),
+										alSym("i8"),
+										[]any{alSym("i64->ptr"), alSym("out")},
+										alSym("p"),
+										[]any{alSym("trunc"), alSym("i8"), alSym("u")},
+									},
+									[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 1}},
+								},
+							},
+						},
+					},
+					[]any{alSym("set!"), alSym("s"), []any{alSym("+"), alSym("s"), 8}},
+					[]any{alSym("set!"), alSym("rem"), []any{alSym("-"), alSym("rem"), 1}},
+				},
+				[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("p"), 3}}},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_zigzag_arr_slow",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("capv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("s"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("sv")}},
+					[]any{alSym("cnt"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("cv")}},
+					[]any{alSym("out"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("ov")}},
+					[]any{alSym("pos"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("pv")}},
+					[]any{alSym("cap"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("capv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("=="), alSym("s"), 0}, []any{alSym("=="), alSym("out"), 0}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("cnt"), 0},
+						[]any{alSym("u>"), alSym("cnt"), 33554432},
+						[]any{alSym("<"), alSym("pos"), 0},
+						[]any{alSym("u>"), alSym("pos"), alSym("cap")},
+						[]any{alSym("u>"), alSym("cap"), 268435456},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("cnt"), 0},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("s"), []any{alSym("shl"), alSym("cnt"), 3}},
+				},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("out"), alSym("cap")},
+				[]any{
+					alSym("tailcall"),
+					"rt_ffi_write_zigzag_arr_core",
+					alSym("s"),
+					alSym("cnt"),
+					alSym("out"),
+					alSym("pos"),
+					alSym("cap"),
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_write_zigzag_array",
+			[]any{
+				[]any{alSym("sv"), alSym("val")},
+				[]any{alSym("cv"), alSym("val")},
+				[]any{alSym("ov"), alSym("val")},
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("capv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("sv")}},
+					[]any{alSym("wc"), alSym("i64"), []any{alSym("val->i64"), alSym("cv")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("ov")}},
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wcap"), alSym("i64"), []any{alSym("val->i64"), alSym("capv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("or"), alSym("ws"), alSym("wc")},
+									[]any{alSym("or"), alSym("wo"), []any{alSym("or"), alSym("wp"), alSym("wcap")}},
+								},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("ws"), 0},
+						[]any{alSym("<="), alSym("wo"), 0},
+						[]any{alSym("u>"), alSym("wc"), 268435456},
+						[]any{alSym("u>"), alSym("wp"), alSym("wcap")},
+						[]any{alSym("u>"), alSym("wcap"), 2147483648},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_write_zigzag_arr_slow",
+						alSym("sv"),
+						alSym("cv"),
+						alSym("ov"),
+						alSym("pv"),
+						alSym("capv"),
+					},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_ffi_write_zigzag_arr_core",
+					[]any{alSym("shr"), alSym("ws"), 3},
+					[]any{alSym("shr"), alSym("wc"), 3},
+					[]any{alSym("shr"), alSym("wo"), 3},
+					[]any{alSym("shr"), alSym("wp"), 3},
+					[]any{alSym("shr"), alSym("wcap"), 3},
+				},
+			},
+		},
+	}
+}
+
+// Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.
 func xaAirRtPalFfiScanRoutines() any {
 	return xaAppendFast(
 		[]any{
@@ -8601,11 +11065,15 @@ func xaAirRtPalFfiScanRoutines() any {
 			},
 		},
 		func() any {
-			__th_1 := xaAirRtPalFfiParseI64Routines()
-			__th_2 := xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_1)
-			__th_3 := xaAppendFast(xaAirRtPalFfiJsonLong(), __th_2)
-			__th_4 := xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_3)
-			return xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_4)
+			__th_1 := xaAirRtPalFfiLeb128ArrayRoutines()
+			__th_2 := xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_1)
+			__th_3 := xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_2)
+			__th_4 := xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_3)
+			__th_5 := xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_4)
+			__th_6 := xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_5)
+			__th_7 := xaAppendFast(xaAirRtPalFfiJsonLong(), __th_6)
+			__th_8 := xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_7)
+			return xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_8)
 		}(),
 	)
 }

@@ -326,6 +326,26 @@ def xa_acr_rt_data_shared_ir(acc):
         quad_data(0),
         label("acr_cap_cnt"),
         quad_data(0),
+        label("acr_old_pool_lock"),
+        quad_data(0),
+        label("acr_old_pool_free"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_old_pool_cnt"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_old_pool_cap"),
+        quad_data(0),
+        label("acr_old_pool_bytes"),
+        quad_data(0),
+        label("acr_old_pool_hits"),
+        quad_data(0),
+        label("acr_old_pool_misses"),
+        quad_data(0),
         label("acr_vdso_clock_fn"),
         quad_data(0),
         label("acr_vdso_clock_clo"),
@@ -463,6 +483,13 @@ def xa_acr_rt_data_labels():
         "acr_cap_lock",
         "acr_cap_free",
         "acr_cap_cnt",
+        "acr_old_pool_lock",
+        "acr_old_pool_free",
+        "acr_old_pool_cnt",
+        "acr_old_pool_cap",
+        "acr_old_pool_bytes",
+        "acr_old_pool_hits",
+        "acr_old_pool_misses",
         "acr_vdso_clock_fn",
         "acr_vdso_clock_clo",
         "acr_apply_list_clo",
@@ -648,6 +675,7 @@ def xa_acr_rt_data_forms():
         [sym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="],
         [sym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="],
         [sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="],
+        [sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="],
         [sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="],
         [sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"],
         [sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"],
@@ -1746,7 +1774,11 @@ def xa_acr_rt_abi_mailbox_empty():
                                             [sym("<"), sym("dl_ns"), 0],
                                             [sym(">="), [sym("-"), sym("dl_ns"), sym("now")], 50000000]
                                         ],
-                                        [sym("call-void"), "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1]
+                                        [
+                                            sym("progn"),
+                                            [sym("call-void"), "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1],
+                                            [sym("call-void"), "rt_acr_old_pool_trim_idle", 0, 0, 0, -1]
+                                        ]
                                     ],
                                     [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("act")], 120, 1],
                                     [
@@ -2513,6 +2545,16 @@ def xa_acr_rt_abi_move_detach():
                                     ],
                                     [sym("memcpy"), [sym("i64->ptr"), sym("pg")], [sym("i64->ptr"), sym("a")], sym("len")],
                                     [sym("call-void"), "rt_acr_madvise_inward", sym("a"), sym("b")]
+                                ],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("!="), sym("os"), 0],
+                                        [sym("u>="), sym("obj"), sym("os")],
+                                        [sym("u<="), [sym("+"), sym("obj"), sym("totb")], [sym("tc-load"), sym("old-bump")]]
+                                    ],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 184]], 0, 1]
                                 ]
                             ],
                             [
@@ -2965,7 +3007,11 @@ def xa_acr_rt_abi_move_adopt():
                             [
                                 sym("if"),
                                 [sym("=="), sym("rc"), sym("dst")],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 24, 0],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 184]], 0, 1],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 24, 0]
+                                ],
                                 [
                                     sym("progn"),
                                     [
@@ -2980,6 +3026,7 @@ def xa_acr_rt_abi_move_adopt():
                                         [
                                             sym("let"),
                                             [[sym("rr"), sym("i64"), [sym("sys"), sym("mmap"), sym("dst"), sym("len"), 3, 1048610, -1, 0]]],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 184]], 0, 1],
                                             [
                                                 sym("if"),
                                                 [sym("!="), sym("rr"), sym("dst")],
@@ -4005,10 +4052,11 @@ def xa_acr_rt_forms():
         xa_acr_rt_core_routines(),
         xa_acr_rt_sched_routines(),
         xa_acr_rt_abi_routines(),
-        xa_acr_links_routines()
+        xa_acr_links_routines(),
+        [xa_air_rt_w1s_rt_gc_run_form_for(True)]
     ])
 
-# Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+# Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 # local
 def xa_acr_rt_expected_sigs_w9b():
     return [
@@ -4024,6 +4072,13 @@ def xa_acr_rt_expected_sigs_w9b():
             ["i64"]
         ],
         ["rt_acr_copy_capture", ["val", "i64"], ["val", "i64", "i64", "i64"]],
+        ["rt_acr_old_bucket", ["i64"], ["i64"]],
+        ["rt_acr_old_pool_reserve", ["i64", "i64"], ["i64"]],
+        ["rt_acr_old_alloc", ["i64"], ["i64"]],
+        ["rt_acr_old_free", ["i64", "i64", "i64"], None],
+        ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], None],
+        ["rt_acr_old_pool_drain", None, None],
+        ["rt_acr_gc_run", None, None],
         ["rt_acr_auxv_ehdr", None, ["i64"]],
         ["rt_acr_vdso_cstr_eq", ["i64", "i64"], ["i64"]],
         ["rt_acr_vdso_gnu_nsyms", ["i64"], ["i64"]],

@@ -643,60 +643,72 @@
     ((xa-air-ra-tgt-is-reserved-p tgt r) 'reserved)
     (t 'unknown)))
 
-;; Shared x86-64 target descriptor builder parameterized by root, volatile-FP, and pinned register sets.
-(def- xa-air-ra-mk-target-x64 (roots fps pinned)
+;; Shared x86-64 target descriptor builder parameterized by root, volatile-FP, pinned and reserved register sets.
+(def- xa-air-ra-mk-target-x64 (roots fps pinned reserved)
   (xa-air-ra-mk-target
     "x86-64" roots nil
     (list "rax" "rcx" "rdx" "rsi" "rdi" "r8" "r9" "r10")
-    fps nil pinned (list "r11") 8
+    fps nil pinned reserved 8
     (list "rdi" "rsi" "rdx" "rcx" "r8" "r9")
     (list "rax" "rdx" "rcx" "r8")))
 
-;; Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11`).
+;; Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11` and
+;; the scalar FP scratch `xmm15`, which every SysV caller-saved lowering temporary may clobber without a save).
 (def xa-air-ra-target-x64 ()
   (xa-air-ra-mk-target-x64
     (list "rbx" "r14" "r15")
     (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
-          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15")
-    (list "r12" "r13" "rbp" "rsp")))
+          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14")
+    (list "r12" "r13" "rbp" "rsp")
+    (list "r11" "xmm15")))
 
-;; Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`).
+;; Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, reserved
+;; `r11` and the FP scratch `xmm15`).
 (def xa-air-ra-target-x64-r15 ()
   (xa-air-ra-mk-target-x64
     (list "rbx" "r14")
     (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
-          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15")
-    (list "r12" "r13" "r15" "rbp" "rsp")))
+          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14")
+    (list "r12" "r13" "r15" "rbp" "rsp")
+    (list "r11" "xmm15")))
 
-;; Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
+;; Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only;
+;; `xmm15` is callee-saved there, so lowering temporaries keep saving it).
 (def xa-air-ra-target-win64 ()
   (xa-air-ra-mk-target-x64
     (list "rbx" "r14")
     (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5")
-    (list "r12" "r13" "r15" "rbp" "rsp")))
+    (list "r12" "r13" "r15" "rbp" "rsp")
+    (list "r11")))
 
-;; Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`).
+;; Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`;
+;; reserved `r11` and the FP scratch `xmm15`, as in `xa-air-ra-target-x64`).
 (def xa-air-ra-target-x64-nhr ()
   (xa-air-ra-mk-target-x64
     (list "rbx" "r14" "r15" "r12" "r13")
     (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
-          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15")
-    (list "rbp" "rsp")))
+          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14")
+    (list "rbp" "rsp")
+    (list "r11" "xmm15")))
 
-;; Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`).
+;; Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, reserved `r11`
+;; and the FP scratch `xmm15`).
 (def xa-air-ra-target-x64-r15-nhr ()
   (xa-air-ra-mk-target-x64
     (list "rbx" "r14" "r12" "r13")
     (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
-          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15")
-    (list "r15" "rbp" "rsp")))
+          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14")
+    (list "r15" "rbp" "rsp")
+    (list "r11" "xmm15")))
 
-;; Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`).
+;; Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`;
+;; `xmm15` stays callee-saved, as in `xa-air-ra-target-win64`).
 (def xa-air-ra-target-win64-nhr ()
   (xa-air-ra-mk-target-x64
     (list "rbx" "r14" "r12" "r13")
     (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5")
-    (list "r15" "rbp" "rsp")))
+    (list "r15" "rbp" "rsp")
+    (list "r11")))
 
 ;; Map an x86-64 RA target descriptor to its matching no-heap-regs twin (unlocking `r12`/`r13`), or unchanged if already unlocked/non-x64.
 (def xa-air-ra-target-x64-for-nhr (tgt)

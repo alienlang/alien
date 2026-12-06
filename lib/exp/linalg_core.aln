@@ -336,7 +336,7 @@
   (def vec-max-abs ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
     (if (fx>= i n)
       best
-      (let ((av (f64-abs (f64-vec-ref v i))))
+      (let* ((x (f64-vec-ref v i)) (av (cond ((f64< x 0.0) (f64- 0.0 x)) ((f64= x 0.0) 0.0) (t x))))
         (vec-max-abs v (fx+ i 1) n (if (f64> av best) av best)))))
 
   ;; Returns the Frobenius norm ||A||_F with overflow- and underflow-safe scaling.

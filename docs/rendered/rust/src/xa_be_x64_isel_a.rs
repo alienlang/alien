@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1429,10 +1429,10 @@ pub fn xa_be_x64_store_to_mem(ty: Val, base_reg: Val, disp: Val, op_val: Val, sc
             let t0 = xa_be_x64_pick_xmm_temp(None);
             let tmp1 = xa_be_x64_fr_tmp1(fr);
             let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp1, t0), __th_1);
+            let __th_2 = xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp1, t0, __th_1);
             let __th_3 = xa_be_x64_load_op_xmm(op_val, t0, loc_map, vmap, fr, data_map, __th_2);
             let __th_4 = xa_be_x64_emit(vec![96, base_reg, disp, t0], __th_3);
-            xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, t0, 5, tmp1), __th_4)
+            xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp1, __th_4)
         }
     } } else { (if (ty == "f32") { {
         let need_cvt = ((!al_truthy(&(v_var_p))) && (!(al_eq(xa_air_v_op_tag(op_val), sym("imm-i")))));
@@ -1441,12 +1441,12 @@ pub fn xa_be_x64_store_to_mem(ty: Val, base_reg: Val, disp: Val, op_val: Val, sc
         } else {
             let t0 = xa_be_x64_pick_xmm_temp(None);
             let tmp1 = xa_be_x64_fr_tmp1(fr);
-            let s0 = xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp1, t0), st);
+            let s0 = xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp1, t0, st);
             let s1 = xa_be_x64_load_op_xmm(op_val, t0, loc_map, vmap, fr, data_map, s0);
             let s2 = (if al_truthy(&(need_cvt)) { xa_be_x64_emit(vec![117, t0, t0], s1) } else { s1 });
             let __th_1 = s2;
             let __th_2 = xa_be_x64_emit(vec![115, base_reg, disp, t0], __th_1);
-            xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, t0, 5, tmp1), __th_2)
+            xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp1, __th_2)
         }
     } } else { (if (ty == "b1") { if (!(base_reg == 11)) {
         {
@@ -2104,46 +2104,80 @@ pub fn xa_be_x64_plan_max_raw(plan: Val, mx: Val) -> Val {
 /// Emit, on the cold path before the slow call's argument setup, the stores of every register a cold safepoint must
 /// preserve into its save slot (GPRs by mov, FP values by movsd).
 pub fn xa_be_x64_emit_csp_saves_cold(saves: Val, fr: Val, st: Val) -> Val {
-    if saves.is_none() {
-        st
-    } else {
-        let sv = head(saves);
-        let rx = xa_be_x64_resolve_loc(nth(0, sv), fr);
-        let sx = xa_be_x64_resolve_loc(nth(1, sv), fr);
-        xa_be_x64_emit_csp_saves_cold(tail(saves), fr, xa_be_x64_emit_cold(
-            if al_eq(head(rx), sym("xmm")) {
-                vec![96, 5, tail(sx), tail(rx)]
-            } else {
-                vec![3, 5, tail(sx), tail(rx)]
-            },
-            st
-        ))
-    }
+    xa_be_x64_emit_csp_saves_in(true, saves, fr, st)
 }
 
 /// Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
 /// reset to nil so no stale root outlives the call.
 pub fn xa_be_x64_emit_csp_restores_cold(saves: Val, fr: Val, st: Val) -> Val {
+    xa_be_x64_emit_csp_restores_in(true, saves, fr, st)
+}
+
+/// Emit `ins` onto the out-of-line cold stream when `cold-p`, else inline.
+pub fn xa_be_x64_emit_in(cold_p: Val, ins: Val, st: Val) -> Val {
+    if al_truthy(&(cold_p)) {
+        xa_be_x64_emit_cold(ins, st)
+    } else {
+        xa_be_x64_emit(ins, st)
+    }
+}
+
+/// Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
+/// the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
+pub fn xa_be_x64_emit_csp_saves_in(cold_p: Val, saves: Val, fr: Val, st: Val) -> Val {
     if saves.is_none() {
         st
     } else {
         let sv = head(saves);
         let rx = xa_be_x64_resolve_loc(nth(0, sv), fr);
         let sx = xa_be_x64_resolve_loc(nth(1, sv), fr);
-        let st1 = xa_be_x64_emit_cold(
-            if al_eq(head(rx), sym("xmm")) {
-                vec![95, tail(rx), 5, tail(sx)]
-            } else {
-                vec![2, tail(rx), 5, tail(sx)]
-            },
-            st
-        );
-        xa_be_x64_emit_csp_restores_cold(tail(saves), fr, if al_truthy(&(xa_air_ra_gc_slot_p(nth(1, sv)))) {
-            xa_be_x64_emit_cold(vec![142, 5, tail(sx), 7], st1)
+        xa_be_x64_emit_csp_saves_in(cold_p, tail(saves), fr, xa_be_x64_emit_in(cold_p, if al_eq(head(rx), sym("xmm")) {
+            vec![96, 5, tail(sx), tail(rx)]
+        } else {
+            vec![3, 5, tail(sx), tail(rx)]
+        }, st))
+    }
+}
+
+/// Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
+/// stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+pub fn xa_be_x64_emit_csp_restores_in(cold_p: Val, saves: Val, fr: Val, st: Val) -> Val {
+    if saves.is_none() {
+        st
+    } else {
+        let sv = head(saves);
+        let rx = xa_be_x64_resolve_loc(nth(0, sv), fr);
+        let sx = xa_be_x64_resolve_loc(nth(1, sv), fr);
+        let st1 = xa_be_x64_emit_in(cold_p, if al_eq(head(rx), sym("xmm")) {
+            vec![95, tail(rx), 5, tail(sx)]
+        } else {
+            vec![2, tail(rx), 5, tail(sx)]
+        }, st);
+        xa_be_x64_emit_csp_restores_in(cold_p, tail(saves), fr, if al_truthy(&(xa_air_ra_gc_slot_p(nth(1, sv)))) {
+            xa_be_x64_emit_in(cold_p, vec![142, 5, tail(sx), 7], st1)
         } else {
             st1
         })
     }
+}
+
+/// Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
+/// (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
+pub fn xa_be_x64_lower_inst_op_c(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val, opstr: Val, c0: Val, c2: Val, args: Val, dsts: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, has_d0: Val, d0: Val, d0_ty: Val, d0_xloc: Val) -> Val {
+    let saves = xa_be_x64_csp_saves(ctx, ipos);
+    xa_be_x64_emit_csp_restores_in(None, saves, fr, xa_be_x64_lower_call_op(
+        ins,
+        ctx,
+        xa_be_x64_emit_csp_saves_in(None, saves, fr, st),
+        opstr,
+        args,
+        dsts,
+        data_map,
+        loc_map,
+        vmap,
+        fr,
+        valtbl
+    ))
 }
 
 /// Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.

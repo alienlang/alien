@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -470,22 +470,62 @@ func xaBeWasmMemWidth(ty any) any {
 // Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes (its width plus any
 // static memarg offset). An address below 4 KiB, or one whose last byte lies past memory, raises the recoverable
 // memory-fault error (rt_wasm_oob_trap leaves through the exit tag) instead of an uncatchable wasm trap, so export-c
-// wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb);
-// $memlim4k is always far above nb, so the right side cannot wrap.
+// wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb),
+// read from a per-width limit global for the common widths; $memlim4k is always far above nb, so the right side
+// cannot wrap. A failing test branches to the function's shared trap block (xa-be-wasm-oob-br).
 func xaBeWasmChkAddr(nb any, fx any, mc any, acc any) any {
 	ta := alGet(fx, "ta")
+	lim := xaBeWasmGLim(nb)
 	__th_1 := acc
 	__th_2 := xaObjWasmLocalTee(ta, __th_1)
 	__th_3 := xaObjWasmI64Const(4096, __th_2)
 	__th_4 := xaObjWasmOp(125, __th_3)
-	__th_5 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_4)
-	__th_6 := xaBeWasmChkSpan(nb, __th_5)
-	__th_7 := xaObjWasmIf(64, __th_6)
-	__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_7)
-	__th_9 := xaObjWasmUnreachable(__th_8)
-	__th_10 := xaObjWasmEnd(__th_9)
-	__th_11 := xaObjWasmLocalGet(ta, __th_10)
-	return xaObjWasmOp(167, __th_11)
+	__th_5 := xaBeWasmChkLimit(nb, lim, __th_4)
+	__th_6 := xaBeWasmOobBr(__th_5)
+	__th_7 := xaObjWasmLocalGet(ta, __th_6)
+	return xaObjWasmOp(167, __th_7)
+}
+
+// Biased form of xa-be-wasm-chk-addr: the i64 on the stack is already addr - 4096, and the checked i32 it leaves
+// is that biased value, so the access adds 4096 back through its memarg offset (xa-be-wasm-moff).
+func xaBeWasmChkAddrB(nb any, fx any, mc any, acc any) any {
+	ta := alGet(fx, "ta")
+	__th_1 := acc
+	__th_2 := xaObjWasmLocalTee(ta, __th_1)
+	__th_3 := xaBeWasmChkLimit(nb, xaBeWasmGLim(nb), __th_2)
+	__th_4 := xaBeWasmOobBr(__th_3)
+	__th_5 := xaObjWasmLocalGet(ta, __th_4)
+	return xaObjWasmOp(167, __th_5)
+}
+
+// Does a load or store with offset operand off use the biased address form? Only a nonzero immediate offset folds
+// the -4096 bias into its own constant for free; the access then carries memarg offset 4096.
+func xaBeWasmBiasP(off any) any {
+	return (alEq(xaAirVOpTag(off), alSym("imm-i")) && (!(xaAirVOpArg1(off) == 0)))
+}
+
+// Memarg offset of a load or store addressed by xa-be-wasm-addr-b / xa-be-wasm-addrx-b with offset operand off.
+func xaBeWasmMoff(off any) any {
+	if alTruthy(xaBeWasmBiasP(off)) {
+		return 4096
+	} else {
+		return 0
+	}
+}
+
+// Compare addr - 4096 (on the stack) against the nb-byte access limit, from global lim when present.
+func xaBeWasmChkLimit(nb any, lim any, acc any) any {
+	if (lim == nil) {
+		return xaBeWasmChkSpan(nb, xaObjWasmGlobalGet(xaBeWasmGMemlim(), acc))
+	} else {
+		return xaObjWasmOp(86, xaObjWasmGlobalGet(lim, acc))
+	}
+}
+
+// Branch to the function's shared memory-fault trap block (rt_wasm_oob_trap) when the i32 on the stack is nonzero:
+// a `(tbr)` placeholder that xa-obj-wasm-pp-body turns into `br_if` once the body's nesting depth is known.
+func xaBeWasmOobBr(acc any) any {
+	return alCons([]any{alSym("tbr")}, acc)
 }
 
 // Finish the bounds compare of xa-be-wasm-chk-addr ($memlim4k is on the stack above addr - 4096): a one-byte access
@@ -512,10 +552,7 @@ func xaBeWasmChkRange(n any, fx any, mc any, acc any) any {
 	__th_6 := xaObjWasmOp(124, __th_5)
 	__th_7 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_6)
 	__th_8 := xaObjWasmOp(86, __th_7)
-	__th_9 := xaObjWasmIf(64, __th_8)
-	__th_10 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_9)
-	__th_11 := xaObjWasmUnreachable(__th_10)
-	return xaObjWasmEnd(__th_11)
+	return xaBeWasmOobBr(__th_8)
 }
 
 // Push the i32 address base + off (both operands, off typically immediate), checked for an nb-byte access.
@@ -532,6 +569,43 @@ func xaBeWasmAddr(base any, off any, nb any, fx any, mc any, acc any) any {
 	return alCons(xaBeWasmChkAddr(nb, fx, alTail(r1), alHead(r1)), alTail(r1))
 }
 
+// Load/store addressing: like xa-be-wasm-addr, but a nonzero immediate offset k is pushed as k - 4096 and checked
+// biased (xa-be-wasm-chk-addr-b), saving the separate bias subtraction; pair with memarg offset xa-be-wasm-moff.
+func xaBeWasmAddrB(base any, off any, nb any, fx any, mc any, acc any) any {
+	if alTruthy(xaBeWasmBiasP(off)) {
+		r0 := xaBeWasmOp(base, 126, nil, fx, mc, acc)
+		return alCons(xaBeWasmChkAddrB(
+			nb,
+			fx,
+			alTail(r0),
+			alCons(124, xaObjWasmI64Const((xaAirVOpArg1(off) - 4096), alHead(r0))),
+		), alTail(r0))
+	} else {
+		return xaBeWasmAddr(base, off, nb, fx, mc, acc)
+	}
+}
+
+// Indexed form of xa-be-wasm-addr-b: base + idx*scale + off (a zero immediate offset adds nothing).
+func xaBeWasmAddrxB(base any, idx any, scale any, off any, nb any, fx any, mc any, acc any) any {
+	r0 := xaBeWasmOp(base, 126, nil, fx, mc, acc)
+	r1 := xaBeWasmOp(idx, 126, nil, fx, alTail(r0), alHead(r0))
+	r2 := xaBeWasmOp(scale, 126, nil, fx, alTail(r1), alHead(r1))
+	a2 := alCons(124, alCons(126, alHead(r2)))
+	if alTruthy(xaBeWasmBiasP(off)) {
+		return alCons(xaBeWasmChkAddrB(
+			nb,
+			fx,
+			alTail(r2),
+			alCons(124, xaObjWasmI64Const((xaAirVOpArg1(off) - 4096), a2)),
+		), alTail(r2))
+	} else if alEq(xaAirVOpTag(off), alSym("imm-i")) {
+		return alCons(xaBeWasmChkAddr(nb, fx, alTail(r2), a2), alTail(r2))
+	} else {
+		r3 := xaBeWasmOp(off, 126, nil, fx, alTail(r2), a2)
+		return alCons(xaBeWasmChkAddr(nb, fx, alTail(r3), alCons(124, alHead(r3))), alTail(r3))
+	}
+}
+
 // Push the i32 address base + idx*scale + off, checked for an nb-byte access.
 func xaBeWasmAddrx(base any, idx any, scale any, off any, nb any, fx any, mc any, acc any) any {
 	r0 := xaBeWasmOp(base, 126, nil, fx, mc, acc)
@@ -544,46 +618,56 @@ func xaBeWasmAddrx(base any, idx any, scale any, off any, nb any, fx any, mc any
 
 // Emit a typed load from the i32 address on the stack, leaving the value in its natural valtype.
 func xaBeWasmLoadTy(ty any, acc any) any {
+	return xaBeWasmLoadTyO(ty, 0, acc)
+}
+
+// xa-be-wasm-load-ty with static memarg offset mo.
+func xaBeWasmLoadTyO(ty any, mo any, acc any) any {
 	if alEqual(ty, "f64") {
-		return xaObjWasmMem(43, 3, 0, acc)
+		return xaObjWasmMem(43, 3, mo, acc)
 	} else if alEqual(ty, "f32") {
-		return xaObjWasmMem(42, 2, 0, acc)
+		return xaObjWasmMem(42, 2, mo, acc)
 	} else if alEqual(ty, "i32") {
-		return xaObjWasmMem(52, 2, 0, acc)
+		return xaObjWasmMem(52, 2, mo, acc)
 	} else if alEqual(ty, "i16") {
-		return xaObjWasmMem(50, 1, 0, acc)
+		return xaObjWasmMem(50, 1, mo, acc)
 	} else if alEqual(ty, "i8") {
-		return xaObjWasmMem(48, 0, 0, acc)
+		return xaObjWasmMem(48, 0, mo, acc)
 	} else if alEqual(ty, "b1") {
 		__th_1 := acc
-		__th_2 := xaObjWasmMem(45, 0, 0, __th_1)
+		__th_2 := xaObjWasmMem(45, 0, mo, __th_1)
 		__th_3 := xaObjWasmI32Const(0, __th_2)
 		return xaObjWasmOp(71, __th_3)
 	} else if alEqual(ty, "vec") {
-		return xaObjWasmUleb(0, xaObjWasmUleb(4, xaObjWasmUleb(0, alCons(253, acc))))
+		return xaObjWasmUleb(mo, xaObjWasmUleb(4, xaObjWasmUleb(0, alCons(253, acc))))
 	} else {
-		return xaObjWasmMem(41, 3, 0, acc)
+		return xaObjWasmMem(41, 3, mo, acc)
 	}
 }
 
 // Emit a typed store of (i32 address, value) on the stack.
 func xaBeWasmStoreTy(ty any, acc any) any {
+	return xaBeWasmStoreTyO(ty, 0, acc)
+}
+
+// xa-be-wasm-store-ty with static memarg offset mo.
+func xaBeWasmStoreTyO(ty any, mo any, acc any) any {
 	if alEqual(ty, "f64") {
-		return xaObjWasmMem(57, 3, 0, acc)
+		return xaObjWasmMem(57, 3, mo, acc)
 	} else if alEqual(ty, "f32") {
-		return xaObjWasmMem(56, 2, 0, acc)
+		return xaObjWasmMem(56, 2, mo, acc)
 	} else if alEqual(ty, "i32") {
-		return xaObjWasmMem(62, 2, 0, acc)
+		return xaObjWasmMem(62, 2, mo, acc)
 	} else if alEqual(ty, "i16") {
-		return xaObjWasmMem(61, 1, 0, acc)
+		return xaObjWasmMem(61, 1, mo, acc)
 	} else if alEqual(ty, "i8") {
-		return xaObjWasmMem(60, 0, 0, acc)
+		return xaObjWasmMem(60, 0, mo, acc)
 	} else if alEqual(ty, "b1") {
-		return xaObjWasmMem(58, 0, 0, acc)
+		return xaObjWasmMem(58, 0, mo, acc)
 	} else if alEqual(ty, "vec") {
-		return xaObjWasmUleb(0, xaObjWasmUleb(4, xaObjWasmUleb(11, alCons(253, acc))))
+		return xaObjWasmUleb(mo, xaObjWasmUleb(4, xaObjWasmUleb(11, alCons(253, acc))))
 	} else {
-		return xaObjWasmMem(55, 3, 0, acc)
+		return xaObjWasmMem(55, 3, mo, acc)
 	}
 }
 
@@ -836,7 +920,7 @@ func xaBeWasmEmitCallCore(nm any, cargs any, fx any, mc any, acc any) any {
 func xaBeWasmEmitCall(ins any, bi any, ii any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	nm := xaAirVCalleeName(args)
-	sp := xaBeWasmSafepointP(ins)
+	sp := xaBeWasmSafepointP(ins, alGet(mc, "nogc"))
 	xs := func() any { if alTruthy(sp) { return xaBeWasmAcross(bi, ii, fx) }; return nil }()
 	a0 := xaBeWasmSpill(xs, fx, acc)
 	cr := xaBeWasmEmitCallCore(nm, alTail(args), fx, mc, a0)
@@ -1380,15 +1464,14 @@ func xaBeWasmEmitLoad(ins any, fx any, mc any, acc any) any {
 	rest := func() any { if (ty == nil) { return args }; return alTail(args) }()
 	d := alHead(xaAirInstDsts(ins))
 	mty := func() any { if (ty == nil) { return xaBeWasmTyname(xaAirVDstType(d)) }; return ty }()
-	r := xaBeWasmAddr(
-		nth(0, rest),
-		func() any { if pairp(alTail(rest)) { return nth(1, rest) }; return []any{alSym("imm-i"), 0} }(),
-		xaBeWasmMemWidth(mty),
+	off := func() any { if pairp(alTail(rest)) { return nth(1, rest) }; return []any{alSym("imm-i"), 0} }()
+	r := xaBeWasmAddrB(nth(0, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc)
+	return alCons(xaBeWasmSet(
+		xaAirVDstName(d),
+		xaBeWasmMemVt(mty),
 		fx,
-		mc,
-		acc,
-	)
-	return alCons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
+		xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), alHead(r)),
+	), alTail(r))
 }
 
 // Lower l.store family: (type T) base off val.
@@ -1398,9 +1481,9 @@ func xaBeWasmEmitStore(ins any, fx any, mc any, acc any) any {
 	rest := func() any { if (ty == nil) { return args }; return alTail(args) }()
 	vop := nth(2, rest)
 	mty := func() any { if (ty == nil) { return xaBeWasmOpty(vop, fx) }; return ty }()
-	r0 := xaBeWasmAddr(nth(0, rest), nth(1, rest), xaBeWasmMemWidth(mty), fx, mc, acc)
+	r0 := xaBeWasmAddrB(nth(0, rest), nth(1, rest), xaBeWasmMemWidth(mty), fx, mc, acc)
 	r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx, alTail(r0), alHead(r0))
-	return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
+	return alCons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(nth(1, rest)), alHead(r1)), alTail(r1))
 }
 
 // Lower l.loadx: (type T) base idx scale off.
@@ -1411,8 +1494,22 @@ func xaBeWasmEmitLoadx(ins any, fx any, mc any, acc any) any {
 	d := alHead(xaAirInstDsts(ins))
 	mty := func() any { if (ty == nil) { return xaBeWasmTyname(xaAirVDstType(d)) }; return ty }()
 	off := func() any { if (xaListLen(rest) >= 4) { return nth(3, rest) }; return []any{alSym("imm-i"), 0} }()
-	r := xaBeWasmAddrx(nth(0, rest), nth(1, rest), nth(2, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc)
-	return alCons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
+	r := xaBeWasmAddrxB(
+		nth(0, rest),
+		nth(1, rest),
+		nth(2, rest),
+		off,
+		xaBeWasmMemWidth(mty),
+		fx,
+		mc,
+		acc,
+	)
+	return alCons(xaBeWasmSet(
+		xaAirVDstName(d),
+		xaBeWasmMemVt(mty),
+		fx,
+		xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), alHead(r)),
+	), alTail(r))
 }
 
 // Lower l.storex: (type T) base idx scale off val.
@@ -1424,9 +1521,18 @@ func xaBeWasmEmitStorex(ins any, fx any, mc any, acc any) any {
 	vop := nth(alWrap((n - 1)), rest)
 	off := func() any { if (n >= 5) { return nth(3, rest) }; return []any{alSym("imm-i"), 0} }()
 	mty := func() any { if (ty == nil) { return xaBeWasmOpty(vop, fx) }; return ty }()
-	r0 := xaBeWasmAddrx(nth(0, rest), nth(1, rest), nth(2, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc)
+	r0 := xaBeWasmAddrxB(
+		nth(0, rest),
+		nth(1, rest),
+		nth(2, rest),
+		off,
+		xaBeWasmMemWidth(mty),
+		fx,
+		mc,
+		acc,
+	)
 	r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx, alTail(r0), alHead(r0))
-	return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
+	return alCons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), alHead(r1)), alTail(r1))
 }
 
 // Lower l.store.wb obj off v: plain store followed by the rt_rem_slot generational/arena barrier.
@@ -1510,7 +1616,7 @@ func xaBeWasmEmitMemBulk(ins any, copyP any, fx any, mc any, acc any) any {
 		lget(tc),
 		gget(xaBeWasmGMemlim()),
 		op(86),
-		trapIf("rt_wasm_oob_trap", mc),
+		xaBeWasmOobBr(),
 	)
 	r1 := xaBeWasmOp(nth(0, args), 126, nil, fx, alTail(r0), a0)
 	a1 := xaBeWasmChkRange(tc, fx, alTail(r1), xaBeWasmChkAddr(1, fx, alTail(r1), alHead(r1)))
@@ -2497,6 +2603,19 @@ func xaBeWasmEdgePop(rparams any, fx any, acc any) any {
 	}
 }
 
+// Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+func xaBeWasmBrifP(bref any, bi any, fx any) any {
+	return ((xaAirVOpArg2(bref) == nil) && (alGet(alGet(fx, "bidx"), xaAirVOpArg1(bref)) > bi))
+}
+
+// Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+func xaBeWasmBrif(bref any, bi any, d any, fx any, acc any) any {
+	return xaObjWasmBrIf(
+		alWrap((alWrap((alWrap((alGet(alGet(fx, "bidx"), xaAirVOpArg1(bref)) - bi)) - 1)) + d)),
+		acc,
+	)
+}
+
 // Is a block ref a no-argument fallthrough to the next block?
 func xaBeWasmFallP(bref any, bi any, fx any) any {
 	return ((xaAirVOpArg2(bref) == nil) &&
@@ -2669,7 +2788,13 @@ func xaBeWasmLowerTerm(tm any, bi any, d any, fx any, mc any, acc any) any {
 		r0 := xaBeWasmOp(nth(0, args), 127, nil, fx, mc, acc)
 		bt := nth(1, args)
 		bf := nth(2, args)
-		if ((d == 0) && alTruthy(xaBeWasmFallP(bf, bi, fx))) {
+		if ((d == 0) && alTruthy(xaBeWasmFallP(bt, bi, fx)) && alTruthy(xaBeWasmBrifP(bf, bi, fx))) {
+			return alCons(xaBeWasmBrif(bf, bi, d, fx, alCons(69, alHead(r0))), alTail(r0))
+		} else if alTruthy(xaBeWasmBrifP(bt, bi, fx)) {
+			return xaBeWasmEdge(bf, bi, d, fx, alTail(r0), xaBeWasmBrif(bt, bi, d, fx, alHead(r0)))
+		} else if alTruthy(xaBeWasmBrifP(bf, bi, fx)) {
+			return xaBeWasmEdge(bt, bi, d, fx, alTail(r0), xaBeWasmBrif(bf, bi, d, fx, alCons(69, alHead(r0))))
+		} else if ((d == 0) && alTruthy(xaBeWasmFallP(bf, bi, fx))) {
 			r1 := xaBeWasmEdge(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
 			return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
 		} else if ((d == 0) && alTruthy(xaBeWasmFallP(bt, bi, fx))) {
@@ -3192,7 +3317,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	cfg := xaBeWasmCfgInfo(blks, valtbl)
 	infos := nth(2, cfg)
 	livein := xaBeWasmLiveFix(infos, map[any]any{}, nb)
-	across := xaBeWasmAcrossAll(blks, infos, livein, 0, nb, valtbl, map[any]any{})
+	across := xaBeWasmAcrossAll(blks, infos, livein, 0, nb, valtbl, alGet(mc, "nogc"), map[any]any{})
 	sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
 	k := alTail(sl)
 	scan := xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil, nil)

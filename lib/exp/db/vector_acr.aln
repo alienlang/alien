@@ -122,7 +122,11 @@
     (if (fx>= i n) dst
       (copy-i32-chunk src (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) off (fx+ i 1) n)))
 
-  ;; Write f32 chunk i into preallocated dst of length dlen when bounds fit; ignore out-of-range chunks.
+  ;; Exact lane count of chunk i of a dlen-lane slab, or -1 when i is out of range (no valid chunk can match -1).
+  (def- chunk-want ((dlen i64) (i i64)) -> i64
+    (if (or (fx< i 0) (fx>= i (chunk-count dlen))) -1 (imin (chunk-lanes) (fx- dlen (fx* i (chunk-lanes))))))
+
+  ;; Write f32 chunk i into preallocated dst of length dlen (callers accept only exact in-range chunks).
   (def- put-flat-chunk ((dst !f32-vec) (dlen i64) (i i64) (lanes f32-vec)) -> !f32-vec
     (let* ((lo (fx* i (chunk-lanes)))
            (n (f32-vec-len lanes)))
@@ -130,13 +134,18 @@
         (copy-f32-chunk lanes dst lo 0 n)
         dst)))
 
-  ;; Write i32 chunk i into preallocated dst of length dlen when bounds fit; ignore out-of-range chunks.
+  ;; Write i32 chunk i into preallocated dst of length dlen (callers accept only exact in-range chunks).
   (def- put-graph-chunk ((dst !i32-vec) (dlen i64) (i i64) (lanes i32-vec)) -> !i32-vec
     (let* ((lo (fx* i (chunk-lanes)))
            (n (i32-vec-len lanes)))
       (if (and (fx>= i 0) (fx>= lo 0) (fx<= (fx+ lo n) dlen))
         (copy-i32-chunk lanes dst lo 0 n)
         dst)))
+
+  ;; Fresh received-chunk bitmap for a flen-lane flat slab plus a glen-lane graph slab (flat chunk i at byte i, graph
+  ;; chunk i at byte chunk-count(flen) + i), so a duplicate, out-of-range or wrongly sized chunk never counts.
+  (def- chunk-seen ((flen i64) (glen i64)) -> !u8-vec
+    (u8-vec-make (imax 1 (fx+ (chunk-count flen) (chunk-count glen))) 0))
 
   ;; Empty shell of ix with both large slabs stripped for <64 MiB actor transfer.
   (def- strip-slabs ((ix vec/HnswIndex)) -> vec/HnswIndex
@@ -168,20 +177,30 @@
          (search-worker ix wid)))
       ((VecReqStop) t)))
 
-  ;; Worker start entrypoint: preallocate flat and graph slabs once on the receiver, then fill them in-place.
+  ;; Worker start entrypoint: preallocate flat and graph slabs once on the receiver, then fill them in-place (the
+  ;; chunk total is recomputed from flen/glen, never trusted from the sender).
   (def- slab-worker-start ((ix vec/HnswIndex) (wid i64) (flen i64) (glen i64) (left i64)) -> bool !actors
     (let ((fl0 (imax 0 flen))
           (gr0 (imax 0 glen)))
-      (slab-worker ix wid (f32-vec-make fl0 0.0) fl0 (i32-vec-make gr0 0) gr0 left)))
+      (slab-worker ix wid (f32-vec-make fl0 0.0) fl0 (i32-vec-make gr0 0) gr0 (chunk-seen fl0 gr0)
+        (fx+ (chunk-count fl0) (chunk-count gr0)))))
 
-  ;; Worker start loop: receive flat and graph chunks in any order directly into preallocated slabs, then serve.
-  (def- slab-worker ((ix vec/HnswIndex) (wid i64) (fl !f32-vec) (flen i64) (gr !i32-vec) (glen i64) (left i64))
-      -> bool !actors
+  ;; Worker start loop: receive flat and graph chunks in any order directly into preallocated slabs, then serve. Only an
+  ;; in-range, exactly sized, first-seen chunk decrements left; malformed or duplicate chunks are dropped fail-closed.
+  (def- slab-worker ((ix vec/HnswIndex) (wid i64) (fl !f32-vec) (flen i64) (gr !i32-vec) (glen i64) (seen !u8-vec)
+                     (left i64)) -> bool !actors
     (if (fx<= left 0)
       (search-worker (vec/hnsw-with-slabs ix fl gr) wid)
       (recv-match
-        ((VecReqChunk i lanes) (slab-worker ix wid (put-flat-chunk fl flen i lanes) flen gr glen (fx- left 1)))
-        ((VecReqGraphChunk i lanes) (slab-worker ix wid fl flen (put-graph-chunk gr glen i lanes) glen (fx- left 1)))
+        ((VecReqChunk i lanes)
+         (if (and (fx= (f32-vec-len lanes) (chunk-want flen i)) (fx= (u8-vec-ref seen i) 0))
+           (slab-worker ix wid (put-flat-chunk fl flen i lanes) flen gr glen (u8-vec-set seen i 1) (fx- left 1))
+           (slab-worker ix wid fl flen gr glen seen left)))
+        ((VecReqGraphChunk i lanes)
+         (let ((si (fx+ (chunk-count flen) i)))
+           (if (and (fx= (i32-vec-len lanes) (chunk-want glen i)) (fx= (u8-vec-ref seen si) 0))
+             (slab-worker ix wid fl flen (put-graph-chunk gr glen i lanes) glen (u8-vec-set seen si 1) (fx- left 1))
+             (slab-worker ix wid fl flen gr glen seen left))))
         ((VecReqStop) t))))
 
   ;; Builder actor: build one shard, reply with it and exit.
@@ -310,20 +329,30 @@
                     (VecReqSearch (self) c (slice qs (chunk-lo nq nc c) (chunk-lo nq nc (fx+ c 1)) nil) k ef))))
           (seed-chunks ws qs k ef nc (fx+ c 1) lim)))))
 
-  ;; Dynamically feed remaining micro-batches nxt..nc-1 to whichever worker replies next until left reaches 0.
+  ;; True when a worker reply for micro-batch tag from worker wid is in range and holds exactly that chunk's rows of k
+  ;; ids (or none, the reply to an invalid query); the done bitmap check is applied by the caller.
+  (def- chunk-reply-ok ((nq i64) (nc i64) (nw i64) (k i64) (tag i64) (wid i64) (nids i64)) -> bool
+    (and (fx>= tag 0) (fx< tag nc) (fx>= wid 0) (fx< wid nw)
+         (or (fx= nids 0) (fx= nids (fx* k (fx- (chunk-lo nq nc (fx+ tag 1)) (chunk-lo nq nc tag)))))))
+
+  ;; Dynamically feed remaining micro-batches nxt..nc-1 to whichever worker replies next until left reaches 0; forged,
+  ;; duplicate, out-of-range or wrongly sized replies are dropped and never decrement left.
   (def- drain-chunks ((ws (vec (pid VecReq))) (qs (vec f32-vec)) (k i64) (ef i64) (nc i64) (nxt i64) (left i64)
-                      (r !i64-vec)) -> i64-vec !actors
+                      (done !u8-vec) (r !i64-vec)) -> i64-vec !actors
     (if (fx<= left 0) r
       (recv-match
         ((VecRepIds tag wid ids)
-         (let* ((nq (len qs))
-                (nxt2 (if (fx< nxt nc)
-                        (let ((_ (send (vec-ref ws wid)
-                                   (VecReqSearch (self) nxt
-                                     (slice qs (chunk-lo nq nc nxt) (chunk-lo nq nc (fx+ nxt 1)) nil) k ef))))
-                          (fx+ nxt 1))
-                        nxt)))
-           (drain-chunks ws qs k ef nc nxt2 (fx- left 1) (copy-ids ids r (fx* (chunk-lo nq nc tag) k) 0)))))))
+         (let* ((nq (len qs)))
+           (if (and (chunk-reply-ok nq nc (len ws) k tag wid (i64-vec-len ids)) (fx= (u8-vec-ref done tag) 0))
+             (let* ((nxt2 (if (fx< nxt nc)
+                            (let ((_ (send (vec-ref ws wid)
+                                       (VecReqSearch (self) nxt
+                                         (slice qs (chunk-lo nq nc nxt) (chunk-lo nq nc (fx+ nxt 1)) nil) k ef))))
+                              (fx+ nxt 1))
+                            nxt)))
+               (drain-chunks ws qs k ef nc nxt2 (fx- left 1) (u8-vec-set done tag 1)
+                 (copy-ids ids r (fx* (chunk-lo nq nc tag) k) 0)))
+             (drain-chunks ws qs k ef nc nxt left done r)))))))
 
   ;; Dynamic micro-batch search across replicated actor workers.
   (def- actor-pool-search ((ws (vec (pid VecReq))) (qs (vec f32-vec)) (k i64) (ef i64)) -> i64-vec !actors
@@ -333,7 +362,7 @@
         (let* ((nc (imin nq (imax w (imin 126 (fx* w 8)))))
                (lim (imin nc (fx* 2 w)))
                (nxt (seed-chunks ws qs k ef nc 0 lim)))
-          (drain-chunks ws qs k ef nc nxt nc (i64-vec-make (fx* nq k) -1))))))
+          (drain-chunks ws qs k ef nc nxt nc (u8-vec-make nc 0) (i64-vec-make (fx* nq k) -1))))))
 
   ;; Batch search through the pool: nq*k slot ids, row-major and -1 padded (identical to vec/hnsw-search-batch).
   ;; Shared-slab pools validate search args first and return an empty i64-vec on invalid queries (consistent with VecSlabPool).
@@ -413,36 +442,51 @@
       (let ((_ (send pid (VecSlabSwapGraphChunk owner c (graph-chunk gr c)))))
         (send-slab-swap-graph pid owner gr (fx+ c 1) n))))
 
-  ;; Coordinator startup entrypoint: preallocate flat and graph slabs once on the receiver, then fill them in-place.
+  ;; Coordinator startup entrypoint: preallocate flat and graph slabs once on the receiver, then fill them in-place
+  ;; (the chunk total is recomputed from flen/glen, never trusted from the sender).
   (def- slab-coord-init-start ((ix vec/HnswIndex) (w i64) (flen i64) (glen i64) (left i64)) -> bool !actors
     (let ((fl0 (imax 0 flen))
           (gr0 (imax 0 glen)))
-      (slab-coord-init ix w (f32-vec-make fl0 0.0) fl0 (i32-vec-make gr0 0) gr0 left)))
+      (slab-coord-init ix w (f32-vec-make fl0 0.0) fl0 (i32-vec-make gr0 0) gr0 (chunk-seen fl0 gr0)
+        (fx+ (chunk-count fl0) (chunk-count gr0)))))
 
-  ;; Coordinator startup loop: selectively receive left flat/graph chunk messages into preallocated slabs, then serve.
-  (def- slab-coord-init ((ix vec/HnswIndex) (w i64) (fl !f32-vec) (flen i64) (gr !i32-vec) (glen i64) (left i64))
-      -> bool !actors
+  ;; Coordinator startup loop: selectively receive flat/graph chunk messages into preallocated slabs, then serve. Only
+  ;; an in-range, exactly sized, first-seen chunk decrements left; malformed or duplicate chunks are dropped.
+  (def- slab-coord-init ((ix vec/HnswIndex) (w i64) (fl !f32-vec) (flen i64) (gr !i32-vec) (glen i64) (seen !u8-vec)
+                         (left i64)) -> bool !actors
     (if (fx<= left 0)
       (slab-coord-loop (vec/hnsw-with-slabs ix fl gr) w)
       (recv-match
-        ((VecSlabInitChunk i lanes) (slab-coord-init ix w (put-flat-chunk fl flen i lanes) flen gr glen (fx- left 1)))
+        ((VecSlabInitChunk i lanes)
+         (if (and (fx= (f32-vec-len lanes) (chunk-want flen i)) (fx= (u8-vec-ref seen i) 0))
+           (slab-coord-init ix w (put-flat-chunk fl flen i lanes) flen gr glen (u8-vec-set seen i 1) (fx- left 1))
+           (slab-coord-init ix w fl flen gr glen seen left)))
         ((VecSlabInitGraphChunk i lanes)
-         (slab-coord-init ix w fl flen (put-graph-chunk gr glen i lanes) glen (fx- left 1)))
+         (let ((si (fx+ (chunk-count flen) i)))
+           (if (and (fx= (i32-vec-len lanes) (chunk-want glen i)) (fx= (u8-vec-ref seen si) 0))
+             (slab-coord-init ix w fl flen (put-graph-chunk gr glen i lanes) glen (u8-vec-set seen si 1) (fx- left 1))
+             (slab-coord-init ix w fl flen gr glen seen left))))
         ((VecSlabStop) t))))
 
-  ;; Coordinator swap: selectively receive left flat/graph chunk messages from owner r into preallocated slabs, ack,
-  ;; and resume serving; if VecSlabStop arrives mid-swap, reply VecSlabOk nil to r so the swapper never blocks.
+  ;; Coordinator swap: selectively receive flat/graph chunk messages from owner r into preallocated slabs, ack, and
+  ;; resume serving; malformed, duplicate or foreign chunks never count, and if VecSlabStop arrives mid-swap it replies
+  ;; VecSlabOk nil to r so the swapper never blocks.
   (def- slab-coord-swap ((r (pid VecSlabRep)) (ix vec/HnswIndex) (w i64) (fl !f32-vec) (flen i64)
-                         (gr !i32-vec) (glen i64) (left i64)) -> bool !actors
+                         (gr !i32-vec) (glen i64) (seen !u8-vec) (left i64)) -> bool !actors
     (if (fx<= left 0)
       (let* ((full (vec/hnsw-with-slabs ix fl gr))
              (_ (send r (VecSlabOk t))))
         (slab-coord-loop full w))
       (recv-match
         ((VecSlabSwapChunk owner i lanes) :when (equal owner r)
-         (slab-coord-swap r ix w (put-flat-chunk fl flen i lanes) flen gr glen (fx- left 1)))
+         (if (and (fx= (f32-vec-len lanes) (chunk-want flen i)) (fx= (u8-vec-ref seen i) 0))
+           (slab-coord-swap r ix w (put-flat-chunk fl flen i lanes) flen gr glen (u8-vec-set seen i 1) (fx- left 1))
+           (slab-coord-swap r ix w fl flen gr glen seen left)))
         ((VecSlabSwapGraphChunk owner i lanes) :when (equal owner r)
-         (slab-coord-swap r ix w fl flen (put-graph-chunk gr glen i lanes) glen (fx- left 1)))
+         (let ((si (fx+ (chunk-count flen) i)))
+           (if (and (fx= (i32-vec-len lanes) (chunk-want glen i)) (fx= (u8-vec-ref seen si) 0))
+             (slab-coord-swap r ix w fl flen (put-graph-chunk gr glen i lanes) glen (u8-vec-set seen si 1) (fx- left 1))
+             (slab-coord-swap r ix w fl flen gr glen seen left))))
         ((VecSlabStop) (let ((_ (send r (VecSlabOk nil)))) t)))))
 
   ;; Coordinator actor loop: validates search args (never crashes/wedges on bad queries), serves atomic tombstones
@@ -458,9 +502,12 @@
               (_ (send r (VecSlabOk t))))
          (slab-coord-loop ix2 w)))
       ((VecSlabSwapInit r new-shell flen glen left)
-       (let ((fl0 (imax 0 flen))
-             (gr0 (imax 0 glen)))
-         (slab-coord-swap r new-shell w (f32-vec-make fl0 0.0) fl0 (i32-vec-make gr0 0) gr0 left)))
+       (let* ((fl0 (imax 0 flen))
+              (gr0 (imax 0 glen))
+              (want (fx+ (chunk-count fl0) (chunk-count gr0))))
+         (if (not (fx= left want))
+           (let ((_ (send r (VecSlabOk nil)))) (slab-coord-loop ix w))
+           (slab-coord-swap r new-shell w (f32-vec-make fl0 0.0) fl0 (i32-vec-make gr0 0) gr0 (chunk-seen fl0 gr0) want))))
       ((VecSlabCount r)
        (let ((_ (send r (VecSlabNum (vec/hnsw-count ix))))) (slab-coord-loop ix w)))
       ((VecSlabStop) t)))
@@ -531,23 +578,38 @@
                                      (slice data (chunk-lo (len data) ns s) (chunk-lo (len data) ns (fx+ s 1)) nil)))))
         (spawn-builders data mc dim m efc ns (fx+ s 1)))))
 
-  ;; Collect left built shards into slots of acc (indexed by shard number).
-  (def- collect-shards ((acc (vec vec/HnswIndex)) (left i64)) -> (vec vec/HnswIndex) !actors
+  ;; True when a builder reply for shard tag of ns is in range, not yet filled, and holds exactly the dim-lane shard of
+  ;; the expected size (n vectors split into ns contiguous chunks).
+  (def- shard-reply-ok ((filled i64-vec) (tag i64) (ix vec/HnswIndex) (dim i64) (n i64) (ns i64)) -> bool
+    (and (fx>= tag 0) (fx< tag ns) (fx= (i64-vec-ref filled tag) 0) (fx= (vec/hnsw-dim ix) dim)
+         (fx= (vec/hnsw-count ix) (fx- (chunk-lo n ns (fx+ tag 1)) (chunk-lo n ns tag)))))
+
+  ;; Collect left built shards into slots of acc (indexed by shard number); forged, duplicate, out-of-range or
+  ;; wrongly shaped replies are dropped and never decrement left.
+  (def- collect-shards ((acc (vec vec/HnswIndex)) (filled i64-vec) (dim i64) (n i64) (ns i64) (left i64))
+      -> (vec vec/HnswIndex) !actors
     (if (fx<= left 0) acc
       (recv-match
-        ((VecRepIndex tag ix) (collect-shards (vec-set acc tag ix) (fx- left 1))))))
+        ((VecRepIndex tag ix)
+         (if (shard-reply-ok filled tag ix dim n ns)
+           (collect-shards (vec-set acc tag ix) (i64-vec-set filled tag 1) dim n ns (fx- left 1))
+           (collect-shards acc filled dim n ns left))))))
 
   ;; Shard base offsets for nq vectors in ns shards.
   (def- bases-of ((n i64) (ns i64) (s i64) (d !i64-vec)) -> i64-vec
     (if (fx>= s ns) d (bases-of n ns (fx+ s 1) (i64-vec-set d s (chunk-lo n ns s)))))
 
-  ;; Build ns (>= 1) HNSW shards of data concurrently, one builder actor per shard.
+  ;; Build ns (>= 1) HNSW shards of data concurrently, one builder actor per shard. A vector whose length is not dim
+  ;; raises here, in the caller (as vec/hnsw-build-batch does), instead of killing a builder actor whose reply the
+  ;; collector would then wait for forever.
   (def hnsw-build-parallel ((metric vec/VecDist) (dim i64) (m i64) (ef-con i64) (data (vec f32-vec)) (ns i64))
       -> HnswShards !actors
-    (let* ((n (imax 1 (imin ns (imax 1 (len data)))))
+    (let* ((_ (if (qs-dim-ok data dim 0) t (error "hnsw-build-parallel: vector length differs from the index dimension")))
+           (n (imax 1 (imin ns (imax 1 (len data)))))
            (_ (spawn-builders data (metric-code metric) dim m ef-con n 0))
            (empty (vec/hnsw-new metric dim m ef-con)))
-      (make-hnswshards (collect-shards (apply vec (rep-index empty n nil)) n) (bases-of (len data) n 0 (i64-vec-make n 0))
+      (make-hnswshards (collect-shards (apply vec (rep-index empty n nil)) (i64-vec-make n 0) dim (len data) n n)
+        (bases-of (len data) n 0 (i64-vec-make n 0))
         (len data))))
 
   ;; n copies of an index (placeholders filled by collect-shards).
@@ -616,12 +678,18 @@
       (let ((_ (send (vec-ref (vecacrpool-workers p) c) (VecReqSearchDist (self) c qs k ef))))
         (send-all p qs k ef (fx+ c 1)))))
 
-  ;; Merge left shard replies into the running top-k.
-  (def- collect-dist ((p VecAcrPool) (top !f64-vec) (left i64) (k i64)) -> f64-vec !actors
+  ;; Merge left shard replies into the running top-k of n entries; a reply counts only when its shard tag is in range,
+  ;; not yet merged and it holds exactly n (or 0, an invalid query) ids with matching distances.
+  (def- collect-dist ((p VecAcrPool) (top !f64-vec) (n i64) (done !u8-vec) (left i64) (k i64)) -> f64-vec !actors
     (if (fx<= left 0) top
       (recv-match
         ((VecRepDist tag ids ds)
-         (collect-dist p (merge-shard top ids ds (i64-vec-ref (vecacrpool-bases p) tag) k 0) (fx- left 1) k)))))
+         (let ((ni (i64-vec-len ids)))
+           (if (and (fx>= tag 0) (fx< tag (len (vecacrpool-workers p))) (fx< tag (i64-vec-len (vecacrpool-bases p)))
+                    (or (fx= ni 0) (fx= ni n)) (fx= (f64-vec-len ds) ni) (fx= (u8-vec-ref done tag) 0))
+             (collect-dist p (merge-shard top ids ds (i64-vec-ref (vecacrpool-bases p) tag) k 0) n (u8-vec-set done tag 1)
+               (fx- left 1) k)
+             (collect-dist p top n done left k)))))))
 
   ;; Parallel shard search: every shard worker searches the whole batch; nq*k global slot ids (row-major, -1 padded).
   (def vec-acr-shard-pool-search ((p VecAcrPool) (qs (vec f32-vec)) (k i64) (ef i64)) -> i64-vec !actors
@@ -629,5 +697,6 @@
            (n (fx* (len qs) kk)))
       (if (fx= kk 0) (i64-vec-make 0 -1)
         (let ((_ (send-all p qs kk ef 0)))
-          (top-ids (collect-dist p (top-init n 0 (f64-vec-make (fx* 2 n) 0.0)) (len (vecacrpool-workers p)) kk) 0
+          (top-ids (collect-dist p (top-init n 0 (f64-vec-make (fx* 2 n) 0.0)) n
+                     (u8-vec-make (imax 1 (len (vecacrpool-workers p))) 0) (len (vecacrpool-workers p)) kk) 0
             (i64-vec-make n -1)))))))
