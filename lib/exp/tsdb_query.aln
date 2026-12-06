@@ -98,16 +98,15 @@
   (def- end-gap ((d f64) (thr f64) (avg f64)) -> f64
     (if (f64< d thr) d (f64/ avg 2.0)))
 
-  ;; Prometheus extrapolatedRate over samples [a, b) (b - a >= 2) for the window (end - win, end]: the
-  ;; counter increase extrapolated to the window edges, divided by the window in seconds when is-rate.
-  ;; Timestamps are milliseconds; every step follows the reference evaluation order.
-  (def- extrapolated ((ts i64-vec) (vs f64-vec) (resets i64-vec) (a i64) (b i64) (end int) (win int) (is-rate bool)) -> f64
+  ;; Prometheus extrapolatedRate over samples [a, b), using the already-computed window start and the exact
+  ;; sample duration dt. Every conversion, division and addition retains the reference evaluation order.
+  (def- extrapolated ((vs f64-vec) (resets i64-vec) (a i64) (b i64) (first-t int) (last-t int)
+                      (dt int) (start int) (end int) (win int) (is-rate bool)) -> f64
     (let* ((va (f64-vec-ref vs a))
            (result (reset-sum vs resets a b (f64- (f64-vec-ref vs (fx- b 1)) va)))
-           (first-t (i64-vec-ref ts a)) (last-t (i64-vec-ref ts (fx- b 1)))
-           (dstart0 (f64/ (f64 (- first-t (- end win))) 1000.0))
+           (dstart0 (f64/ (f64 (- first-t start)) 1000.0))
            (dend (f64/ (f64 (- end last-t)) 1000.0))
-           (sampled (f64/ (f64 (- last-t first-t)) 1000.0))
+           (sampled (f64/ (f64 dt) 1000.0))
            (avg (f64/ sampled (f64 (fx- (fx- b a) 1))))
            (dstart (if (and (f64> result 0.0) (or (f64> va 0.0) (f64= va 0.0)))
                      (fmin2 (f64* sampled (f64/ va result)) dstart0)
@@ -117,30 +116,31 @@
            (scaled (f64* result (f64/ ext sampled))))
       (if is-rate (f64/ scaled (f64/ (f64 win) 1000.0)) scaled)))
 
-  ;; Prometheus instantValue over the last two samples of [a, b): the per-second rate (irate) treating a drop
-  ;; as a counter reset; (values ok value), ok false when the two timestamps coincide.
-  (def- instant ((ts i64-vec) (vs f64-vec) (a i64) (b i64)) -> (values bool f64)
+  ;; Prometheus instantValue over the last two samples of [a, b), with a nonzero exact duration.
+  (def- instant ((vs f64-vec) (b i64) (dt int)) -> f64
     (let* ((lv (f64-vec-ref vs (fx- b 1))) (pv (f64-vec-ref vs (fx- b 2)))
-           (dt (- (i64-vec-ref ts (fx- b 1)) (i64-vec-ref ts (fx- b 2))))
            (dv (if (f64< lv pv) lv (f64- lv pv))))
-      (if (= dt 0) (values nil 0.0) (values t (f64/ dv (f64/ (f64 dt) 1000.0))))))
+      (f64/ dv (f64/ (f64 dt) 1000.0))))
 
-  ;; One function value at time te over the window (te - win, te] of sm: kind 0 rate, 1 increase, 2 irate.
-  ;; Returns (values ok value); ok is false with fewer than two samples in the window, or (rate and increase)
-  ;; when its first and last timestamps coincide. Timestamps are subtracted as exact integers before any
-  ;; conversion to f64, as Prometheus does, so nanosecond epochs beyond 2^53 keep their spacing.
-  (def- window-value ((ts i64-vec) (vs f64-vec) (rs i64-vec) (a i64) (b i64) (te int) (win int) (kind i64)) -> (values bool f64)
-    (cond
-      ((fx< (fx- b a) 2) (values nil 0.0))
-      ((fx= kind 2) (instant ts vs a b))
-      ((= (i64-vec-ref ts a) (i64-vec-ref ts (fx- b 1))) (values nil 0.0))
-      (t (values t (extrapolated ts vs rs a b te win (fx= kind 0))))))
+  ;; Evaluates one valid window without routing (values bool f64) through the hot range loop. Subtract
+  ;; timestamps as exact integers before converting to float, including epochs beyond 2^53.
+  (defmacro with-window (ts vs rs a b start te win kind v yes no)
+    `(if (fx< (fx- ,b ,a) 2) ,no
+       (let* ((last# (i64-vec-ref ,ts (fx- ,b 1)))
+              (irate# (fx= ,kind 2))
+              (first# (i64-vec-ref ,ts (if irate# (fx- ,b 2) ,a)))
+              (dt# (- last# first#)))
+         (if (= dt# 0) ,no
+           (let ((,v (if irate# (instant ,vs ,b dt#)
+                       (extrapolated ,vs ,rs ,a ,b first# last# dt# ,start ,te ,win (fx= ,kind 0)))))
+             ,yes)))))
 
   ;; kind at time te over (te - win, te] of sm (the single-evaluation entry points).
   (def- eval-at ((sm g/Samples) (te int) (win int) (kind i64)) -> (values bool f64)
     (let* ((ts (g/samples-ts sm)) (vs (g/samples-vals sm)) (n (i64-vec-len ts))
-           (b (upper-bound ts te 0 n)) (a (upper-bound ts (- te win) 0 b)))
-      (window-value ts vs (resets-of vs a b) a b te win kind)))
+           (start (- te win)) (b (upper-bound ts te 0 n)) (a (upper-bound ts start 0 b))
+           (rs (resets-of vs a b)))
+      (with-window ts vs rs a b start te win kind v (values t v) (values nil 0.0))))
 
   ;; rate(x[win]) at time te: (values ok value).
   (def rate-at ((sm g/Samples) (te int) (win int)) -> (values bool f64)
@@ -163,20 +163,20 @@
   (def- steps-loop ((ts i64-vec) (vs f64-vec) (rs i64-vec) (n i64) (te int) (end int) (step int) (win int) (kind i64) (a i64) (b i64)
                     (acc (list (pair int f64)))) -> (list (pair int f64))
     (if (> te end) acc
-      (let* ((b2 (advance ts b n te)) (a2 (advance ts (if (fx< a b2) a b2) b2 (- te win))))
-        (bind ((ok bool) (v f64)) (window-value ts vs rs a2 b2 te win kind)
-          (steps-loop ts vs rs n (+ te step) end step win kind a2 b2 (if ok (cons (cons te v) acc) acc))))))
+      (let* ((start (- te win)) (b2 (advance ts b n te)) (a2 (advance ts (if (fx< a b2) a b2) b2 start)))
+        (with-window ts vs rs a2 b2 start te win kind v
+          (steps-loop ts vs rs n (+ te step) end step win kind a2 b2 (cons (cons te v) acc))
+          (steps-loop ts vs rs n (+ te step) end step win kind a2 b2 acc)))))
 
   ;; The vector form of steps-loop for fixnum evaluation times: each evaluation that has a value goes to lane k of
   ;; tso and vso, and the result keeps the first k lanes (no copy when every step has a value).
   (def- steps-vec ((ts i64-vec) (vs f64-vec) (rs i64-vec) (n i64) (te i64) (end i64) (step i64) (win int) (kind i64) (a i64)
                    (b i64) (k i64) (tso !i64-vec) (vso !f64-vec)) -> g/Samples
     (if (fx> te end) (g/make-samples (iv-slice tso 0 k) (fv-slice vso 0 k))
-      (let* ((b2 (advance ts b n te)) (a2 (advance ts (if (fx< a b2) a b2) b2 (- te win))))
-        (bind ((ok bool) (v f64)) (window-value ts vs rs a2 b2 te win kind)
-          (if ok
-            (steps-vec ts vs rs n (fx+ te step) end step win kind a2 b2 (fx+ k 1) (i64-vec-set tso k te) (f64-vec-set vso k v))
-            (steps-vec ts vs rs n (fx+ te step) end step win kind a2 b2 k tso vso))))))
+      (let* ((start (- te win)) (b2 (advance ts b n te)) (a2 (advance ts (if (fx< a b2) a b2) b2 start)))
+        (with-window ts vs rs a2 b2 start te win kind v
+          (steps-vec ts vs rs n (fx+ te step) end step win kind a2 b2 (fx+ k 1) (i64-vec-set tso k te) (f64-vec-set vso k v))
+          (steps-vec ts vs rs n (fx+ te step) end step win kind a2 b2 k tso vso)))))
 
   ;; Samples from (time . value) pairs in order.
   (def- pairs-samples ((ps (list (pair int f64))) (n i64)) -> g/Samples
