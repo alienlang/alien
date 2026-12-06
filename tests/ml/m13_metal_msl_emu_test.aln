@@ -2,7 +2,8 @@
 ;;; Runs the embedded Metal Shading Language kernels of ext/ml/rt_metal_ops.h on the CPU through
 ;;; tests/ml/fixtures/m13_msl_cpu_emu.cpp: all 18 kernels (including the simdgroup_matrix GEMMs and the
 ;;; add / embed / cast / strided-copy decode kernels) against FP64 or bit-exact references, with IEEE-754
-;;; denormals and with flush-to-zero (which MSL allows GPUs to use), on hosts without an Apple GPU.
+;;; denormals and with flush-to-zero (which MSL allows GPUs to use), on hosts without an Apple GPU. When the
+;;; compiler links trapping UBSan, undefined behavior or a float division by zero also fails the run.
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -93,24 +94,60 @@
     (let ((hit (sh/which (car names))))
       (if (null hit) (find-cxx (cdr names)) hit))))
 
-;; Dumps rt_metal_msl_source(), compiles it as C++ against the emulator shim, and runs both FP modes.
+;; Trapping UBSan flag sets, the clang / GCC 12+ spelling first, then the one GCC 11 needs: no sanitizer
+;; runtime is linked, and undefined behavior or a float division by zero in the emulator or a kernel traps.
+(def- ubsan-trap-sets () -> (list (list str))
+  (list (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-trap=undefined,float-divide-by-zero")
+        (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-undefined-trap-on-error")))
+
+;; First flag set of sets with which cxx compiles and links the probe program, or nil when none does.
+(def- ubsan-trap-flags ((cxx str) (timer str) (probe str) (out str) (sets (list (list str)))) -> (list str) !exec
+  (cond
+    ((null sets) nil)
+    ((fx= (at (sh/exec-cmd (append (list timer "120" cxx "-std=c++17") (car sets) (list probe "-o" out)) "") 0) 0)
+     (car sets))
+    (t (ubsan-trap-flags cxx timer probe out (cdr sets)))))
+
+;; Runs the emulator binary and returns its output; a trap exit (SIGILL or SIGTRAP via timeout) names UBSan.
+(def- run-emu! ((timer str) (emu str) (ub (list str))) -> str !exec
+  (let* ((res (sh/exec-cmd (list timer "900" emu) ""))
+         (rc (at res 0)))
+    (cond
+      ((fx= rc 0) (at res 1))
+      ((and (not (null ub)) (or (fx= rc 132) (fx= rc 133)))
+       (error (cat "MSL CPU emulator trapped (rc=" (str rc) "): undefined behavior or a float division by zero under "
+                   (string-join ub " ") " (a UBSan build without the trap flag reports the line): "
+                   (at res 1) (at res 2))))
+      (t (error (cat "MSL CPU emulator failed (rc=" (str rc) "): " (at res 1) (at res 2)))))))
+
+;; Dumps rt_metal_msl_source(), compiles it as C++ against the emulator shim (with trapping UBSan when the
+;; compiler supports it), and runs both FP modes.
 (def- run-emulator! ((dir str) (cxx str) (timer str)) -> bool (!io !fs !fs-ro !exec)
   (let ((src "tests/ml/fixtures/m13_msl_cpu_emu.cpp")
         (dump (sh/path-join dir "m13-msl-dump"))
         (emu (sh/path-join dir "m13-msl-emu"))
-        (msl (sh/path-join dir "alien_kernels.metal")))
+        (msl (sh/path-join dir "alien_kernels.metal"))
+        (probe (sh/path-join dir "ubsan_probe.cpp")))
     (write-file (sh/path-join dir "metal_stdlib") "/* empty stand-in for <metal_stdlib> */\n")
     (write-file (sh/path-join dir "metal_simdgroup_matrix") "")
+    (write-file probe "int main() { return 0; }\n")
     (checked! timer "120" (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DM13_EMU_DUMP" "-I." src "-o" dump))
     (checked! timer "30" (list dump msl))
-    (checked! timer "300"
-      (list cxx "-std=c++17" "-O1" "-fsigned-char" "-fno-strict-aliasing" "-ffp-contract=off" "-fno-fast-math" "-pthread"
-        "-Wall" "-Wextra" "-Werror" "-Wno-attributes" (cat "-I" dir) (cat "-DMSL_FILE=\"" msl "\"") src "-o" emu))
-    (let ((out (checked! timer "900" (list emu))))
-      (print out)
-      (if (fx>= (string-find out "M13_MSL_CPU_EMU_PASSED" 0) 0)
-        t
-        (error "MSL CPU emulator did not report M13_MSL_CPU_EMU_PASSED")))))
+    (let ((ub (ubsan-trap-flags cxx timer probe (sh/path-join dir "ubsan_probe") (ubsan-trap-sets))))
+      (print (if (null ub)
+               (cat "[SKIP] MSL CPU emulator UBSan trap build: " cxx " links no trapping -fsanitize flags")
+               (cat "[INFO] MSL CPU emulator built with " (string-join ub " "))))
+      (checked! timer "300"
+        (append (list cxx "-std=c++17" "-O1" "-fsigned-char" "-fno-strict-aliasing" "-ffp-contract=off" "-fno-fast-math"
+                      "-pthread")
+                ub
+                (list "-Wall" "-Wextra" "-Werror" "-Wno-attributes" (cat "-I" dir) (cat "-DMSL_FILE=\"" msl "\"") src
+                      "-o" emu)))
+      (let ((out (run-emu! timer emu ub)))
+        (print out)
+        (if (fx>= (string-find out "M13_MSL_CPU_EMU_PASSED" 0) 0)
+          t
+          (error "MSL CPU emulator did not report M13_MSL_CPU_EMU_PASSED"))))))
 
 ;; Entrypoint: static geometry and coverage pins, then the emulator build and run when a C++ compiler is present.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
