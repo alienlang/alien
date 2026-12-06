@@ -315,6 +315,7 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 | MIR Verifier (V1) | `tools/ir_verify/xa_irv_mir_policy.aln` (NEW), `tools/ir_verify/xa_irv_tests_policy.aln` (NEW), minimal hooks in `xa_irv_mir.aln`, `xa_irv_mir_step.aln`, `xa_irv_selftest.aln`, `src/xa_comp_mod_mprelude.aln`, `Makefile` (`IR_VERIFY_MODULES`) | 3,000 LOC / 150 fn | New shards <= 700 LOC each; surgical hooks avoid peer merge conflicts |
 | Native Alien-S OS Tests | `tests/alien_s_os_selftest.aln`, `tests/run_alien_s_os_selftest.aln`, `tests/alien_s_typed_selftest.aln` | 3,000 / 2,000 LOC | Runs on x86-64 AND AArch64 (`qemu-aarch64`) |
 | S1 Differential Fuzz | `tests/alien_s_s1_fuzz_test.aln`, `tests/run_alien_s_s1_fuzz.aln`, `tests/alien_s_s1_fuzz_ref.c` | 3,000 LOC | o0/opt/fast-RA ELFs on x86-64 AND AArch64 vs a C oracle (`gcc -O2` + `clang` ASan/UBSan) |
+| S2/P1c Differential Fuzz | `tests/alien_s_s2_p1c_fuzz.aln`, `tests/run_alien_s_s2_p1c_fuzz.aln` | 3,000 LOC | 2,048 generated leaves x 16 inputs, o0/opt/fast/peep ELFs on x86-64 AND AArch64 vs generated `gcc -O2` and ASan/UBSan C oracles; strict MMIO access counts, transitive sync call effects, `S2P1C_MUTANT` mutation-score mode |
 | AlienOS Prototype + Wasm Demo | `examples/alien_os/{os_kernel,os_shell,os_wasm,build_os_wasm,test_os_native,test_os_wasm}.aln`, `examples/alien_os/web/{index.html,os_demo.mjs,os_demo.css}` | 2,000 LOC / 150 fn | Pure `--caps none` core; thin `!ffi` Wasm adapter; Alien-First test driver |
 
 ### 6.2 Mandatory Verification Gates
