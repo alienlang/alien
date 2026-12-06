@@ -150,8 +150,8 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
                             false -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
                                 true -> Name = xa_bi_name(Hn),
                                 Isnot = (Name =:= "not"),
-                                Tgt = case (al_truthy(Truth) andalso is_atom(al_car(Args))) of
-                                    true -> xa_typ_scalar_pred_target(Name);
+                                Tgt = case is_atom(al_car(Args)) of
+                                    true -> xa_typ_scalar_pred_fact(Name, Truth);
                                     false -> nil
                                 end,
                                 case (not (al_truthy(Isnot) orelse al_truthy(Tgt))) of
@@ -191,7 +191,7 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
 
 %% Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
 %% or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
-%% `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+%% `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 %% A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 %% narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 xa_typ_pred_refine_one(Tp, Tgt) ->
@@ -211,7 +211,7 @@ xa_typ_pred_refine_one(Tp, Tgt) ->
                 false -> "f64"
             end;
             false -> case (Tgt =:= "int") of
-                true -> case (Tp =:= 1) of
+                true -> case ((Tp =:= 1) orelse (Tp =:= "opt:i64")) of
                     true -> 1;
                     false -> case ((Tp =:= nil orelse Tp =:= []) orelse (Tp =:= 0)) of
                         true -> "int";
@@ -224,7 +224,7 @@ xa_typ_pred_refine_one(Tp, Tgt) ->
                         end
                     end
                 end;
-                false -> case (Tp =:= 1) of
+                false -> case ((Tp =:= 1) orelse (Tp =:= "opt:i64")) of
                     true -> 1;
                     false -> case ((Tp =:= nil orelse Tp =:= []) orelse (Tp =:= 0)) of
                         true -> 1;
@@ -249,7 +249,7 @@ xa_typ_f64_refine(Vars, Env) ->
         false ->
             Vn = al_car(al_car(Vars)),
             Tgt = al_cdr(al_car(Vars)),
-            Nt = xa_typ_pred_refine_one(xa_sb_get_val(Vn, Env), Tgt),
+            Nt = xa_typ_pred_refine_fact(xa_sb_get_val(Vn, Env), Tgt),
             case (Nt =:= dead) of
                 true -> nil;
                 false -> xa_typ_f64_refine(al_cdr(Vars), xa_avl_put(Vn, Nt, Env))
@@ -369,43 +369,22 @@ xa_typ_env_bind_params(Params, Ptypes, Env) ->
         end
     end.
 
-%% Refines dynamic locals without replacing type parameters or unresolved unification variables.
+%% Refines dynamic locals through held-`f64p` facts as `xa-gtyp-f64p-kind` classifies them, returning nil only when
+%% one makes the path unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
 xa_gtyp_f64_refine(Vars, Env, Subst) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> al_cons(true, Env);
         false ->
             Vn = al_car(al_car(Vars)),
-            Tgt = al_cdr(al_car(Vars)),
-            Tp = xa_gtyp_deref(xa_sb_get_val(Vn, al_car(Env)), Subst),
-            case (not (Tgt =:= "f64")) of
-                true -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst);
-                false -> case ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "?")) of
-                    true -> In = xa_gtyp_deref(al_nth(1, Tp), Subst),
-                    case ((is_list(In) andalso In =/= []) andalso (al_car(In) =:= "tp")) of
-                        true -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst);
-                        false -> case ((In =:= nil orelse In =:= []) orelse
-                            (In =:= "f64") orelse
-                            (In =:= "float") orelse
-                            ((is_list(In) andalso In =/= []) andalso (al_car(In) =:= "uv"))) of
-                            true -> xa_gtyp_f64_refine(al_cdr(Vars), xa_gtyp_env_put(Vn, "f64", Env), Subst);
-                            false -> nil
-                        end
-                    end;
-                    false -> case (is_list(Tp) andalso Tp =/= []) of
-                        true -> case ((al_car(Tp) =:= "g") orelse
-                            (al_car(Tp) =:= "fn") orelse
-                            (al_car(Tp) =:= "h") orelse
-                            (al_car(Tp) =:= "values")) of
-                            true -> nil;
-                            false -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst)
-                        end;
-                        false -> case ((Tp =:= nil orelse Tp =:= []) orelse
-                            (Tp =:= 0) orelse
-                            al_truthy(xa_str_in(Tp, "f64", "float", "any", "__err__", "num"))) of
-                            true -> xa_gtyp_f64_refine(al_cdr(Vars), xa_gtyp_env_put(Vn, "f64", Env), Subst);
-                            false -> nil
-                        end
-                    end
+            K = case (al_cdr(al_car(Vars)) =:= "f64") of
+                true -> xa_gtyp_f64p_kind(xa_sb_get_val(Vn, al_car(Env)), Subst);
+                false -> keep
+            end,
+            case (K =:= dead) of
+                true -> nil;
+                false -> case (K =:= f64) of
+                    true -> xa_gtyp_f64_refine(al_cdr(Vars), xa_gtyp_env_put(Vn, "f64", Env), Subst);
+                    false -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst)
                 end
             end
     end.

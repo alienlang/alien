@@ -2406,7 +2406,11 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_parquet_scale_test.aln",
         "tests/exp_parquet_fuzz_test.aln",
         "tests/exp_parquet_oracle_test.aln",
-        "tests/exp_parquet_hostile_test.aln"
+        "tests/exp_parquet_hostile_test.aln",
+        "tests/exp_image_test.aln",
+        "tests/exp_png_test.aln",
+        "tests/exp_jpeg_test.aln",
+        "tests/exp_image_scale_test.aln"
     ]
     return append(
         src_fs,
@@ -2526,7 +2530,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), env_s, wd, None),
         xrt_cmd_job("exp-thrift-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["thrift"]), env_s, wd, None),
         xrt_cmd_job("exp-snappy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["snappy"]), env_s, wd, None),
-        xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), env_s, wd, None)
+        xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), env_s, wd, None),
+        xrt_cmd_job("exp-image-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

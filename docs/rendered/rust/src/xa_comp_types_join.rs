@@ -644,14 +644,15 @@ pub fn xa_gtyp_or_filter_may(bn: Val, ms: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         xa_gtyp_or_filter_may(bn, tail(ms), if al_truthy(&(xa_gtyp_pred_kind_may_p(bn, xa_gtyp_member_kind(head(ms))))) {
-            cons(xa_gtyp_or_refine_mem(bn, head(ms)), acc)
+            cons(xa_gtyp_or_refine_mem(bn, head(ms), true), acc)
         } else {
             acc
         })
     }
 }
 
-/// Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
+/// Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
+/// `num` member to the half a failed numeric predicate leaves.
 pub fn xa_gtyp_or_filter_keep(bn: Val, ms: Val, acc: Val) -> Val {
     if ms.is_none() {
         reverse(acc)
@@ -659,7 +660,7 @@ pub fn xa_gtyp_or_filter_keep(bn: Val, ms: Val, acc: Val) -> Val {
         xa_gtyp_or_filter_keep(bn, tail(ms), if al_truthy(&(xa_gtyp_pred_kind_must_p(bn, xa_gtyp_member_kind(head(ms))))) {
             acc
         } else {
-            cons(head(ms), acc)
+            cons(xa_gtyp_or_refine_mem(bn, head(ms), None), acc)
         })
     }
 }
@@ -676,7 +677,7 @@ pub fn xa_gtyp_narrow_or_pred(bn: Val, ms: Val, isopt: Val, truth: Val) -> Val {
         }
     } else {
         let sel = xa_gtyp_or_filter_keep(bn, ms, None);
-        if (xa_list_len(sel) == xa_list_len(ms)) {
+        if (sel == ms) {
             None
         } else if (sel.is_none() && isopt.is_none()) {
             None
@@ -1349,7 +1350,7 @@ pub fn xa_gtyp_narrow_env_loop(stk: Val, env: Val, state: Val, dyn_: Val) -> Val
                             )
                         );
                         let bi_res = if (al_truthy(&(xa_gtyp_unshadowed_bi_p(rhn, env, state))) || al_truthy(&(is_std_pvecp))) {
-                            xa_gtyp_narrow_pred_type(bn, cur, truth)
+                            xa_gtyp_narrow_pred_num(bn, cur, truth)
                         } else {
                             None
                         };

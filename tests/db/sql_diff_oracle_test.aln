@@ -1,0 +1,591 @@
+;;; tests/db/sql_diff_oracle_test.aln -- Deterministic 270-query SQL differential oracle suite.
+;;; Seeds a multi-table DbSnap (users, orders, items) with NULLs, negative ints, duplicate keys,
+;;; empty groups, and quoted/spaced strings. Runs standalone with an in-process self-oracle via
+;;; --run main, or emits canonicalized rows for SQLite3 comparison via --run dump_oracle.
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.sql_compat :as sqlc)
+
+;; Write one line to stdout.
+(def- say ((s str)) -> bool !io
+  (let ((_ (write-stdout (cat s "\n")))) t))
+
+;; Advance a 31-bit deterministic LCG PRNG state.
+(def- lcg-next ((seed i64)) -> i64
+  (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Pick a non-negative integer in [0, bound) from PRNG state.
+(def- lcg-pick ((seed i64) (bound i64)) -> i64
+  (fxmod (if (fx< seed 0) (fx- 0 seed) seed) bound))
+
+;; Pick an element from a vector using PRNG state.
+(def- pick-v ((v (vec str)) (seed i64)) -> str
+  (at v (lcg-pick seed (len v))))
+
+;; Build the users table schema with nullable text and integer columns.
+(def- users-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "users" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "name" 'str t "")
+          (dbt/make-coldef "dept" 'str t "")
+          (dbt/make-coldef "age" 'i64 t "")
+          (dbt/make-coldef "tier" 'i64 t ""))
+    nil 'local))
+
+;; Build the orders table schema with nullable foreign key, status, amount, and qty.
+(def- orders-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "orders" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "user_id" 'i64 t "")
+          (dbt/make-coldef "status" 'str t "")
+          (dbt/make-coldef "amount" 'i64 t "")
+          (dbt/make-coldef "qty" 'i64 t ""))
+    nil 'local))
+
+;; Build the items table schema with nullable foreign key, sku, price, and tag.
+(def- items-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 3 "items" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "order_id" 'i64 t "")
+          (dbt/make-coldef "sku" 'str t "")
+          (dbt/make-coldef "price" 'i64 t "")
+          (dbt/make-coldef "tag" 'str t ""))
+    nil 'local))
+
+;; Wrap an optional i64 into DbInt or DbNull.
+(def- oi ((v (? i64))) -> dbt/DbVal
+  (if (null v) (dbt/DbNull) (dbt/DbInt v)))
+
+;; Wrap an optional str into DbText or DbNull.
+(def- os ((v (? str))) -> dbt/DbVal
+  (if (null v) (dbt/DbNull) (dbt/DbText v)))
+
+;; Insert a list of DbRows into table tid on snap.
+(def- put-rows ((snap st/DbSnap) (tid i64) (rows (list dbt/DbRow))) -> st/DbSnap
+  (if (null rows)
+    snap
+    (match (st/db-snap-put snap tid (car rows))
+      ((res/Ok s2) (put-rows s2 tid (cdr rows)))
+      ((res/Err _) snap))))
+
+;; Construct one users DbRow.
+(def- urow ((id i64) (nm (? str)) (dp (? str)) (age (? i64)) (tier (? i64))) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (os nm) (os dp) (oi age) (oi tier))))
+
+;; Construct one orders DbRow.
+(def- orow ((id i64) (uid (? i64)) (stx (? str)) (amt (? i64)) (qty (? i64))) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (oi uid) (os stx) (oi amt) (oi qty))))
+
+;; Construct one items DbRow.
+(def- irow ((id i64) (oid (? i64)) (sku (? str)) (pr (? i64)) (tag (? str))) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (oi oid) (os sku) (oi pr) (os tag))))
+
+;; Deterministic seed rows for users covering NULLs, negative ints, quotes, and spaces.
+(def- seed-users () -> (list dbt/DbRow)
+  (list
+    (urow 1 "Alice" "eng" 30 1)
+    (urow 2 "O'Brien" "eng" -5 1)
+    (urow 3 "  lead" "sales" 0 2)
+    (urow 4 "trail  " "sales" 42 nil)
+    (urow 5 "two words" "ops" -100 0)
+    (urow 6 "" "ops" nil 0)
+    (urow 7 nil nil nil nil)
+    (urow 8 "Bob" "O'Brien" 30 2)
+    (urow 9 "Carol" "  space  " 25 -1)
+    (urow 10 "d''art" "eng" 25 1)
+    (urow 11 "Eve" "empty_grp" 19 3)
+    (urow 12 "Frank" "" -1 -1)
+    (urow 13 "Grace" nil 0 2)
+    (urow 14 "Heidi" "sales" 30 1)))
+
+;; Deterministic seed rows for orders covering duplicates, refunds, NULLs, and orphan user_id.
+(def- seed-orders () -> (list dbt/DbRow)
+  (list
+    (orow 101 1 "paid" 100 2)
+    (orow 102 1 "paid" 250 1)
+    (orow 103 1 "void" -50 0)
+    (orow 104 2 "open" 0 5)
+    (orow 105 2 "paid" nil 3)
+    (orow 106 3 "O'Hare" 75 -2)
+    (orow 107 3 "  pad" -100 1)
+    (orow 108 4 "" 300 nil)
+    (orow 109 4 nil nil nil)
+    (orow 110 5 "paid" 100 2)
+    (orow 111 6 "open" -1 1)
+    (orow 112 7 "void" 0 0)
+    (orow 113 8 "paid" 500 10)
+    (orow 114 8 "open" 500 10)
+    (orow 115 9 "O'Hare" -25 4)
+    (orow 116 10 "paid" 75 1)
+    (orow 117 nil "open" 40 2)
+    (orow 118 nil nil nil 0)
+    (orow 119 999 "paid" 999 1)
+    (orow 120 12 "  pad" 0 -5)))
+
+;; Deterministic seed rows for items covering duplicates, negative prices, NULLs, and orphan order_id.
+(def- seed-items () -> (list dbt/DbRow)
+  (list
+    (irow 201 101 "alpha" 50 "hot")
+    (irow 202 101 "beta" 50 "hot")
+    (irow 203 102 "alpha" 250 "a 'b' c")
+    (irow 204 103 "gamma" -50 "  x  ")
+    (irow 205 104 "beta" 0 "")
+    (irow 206 105 nil nil nil)
+    (irow 207 106 "O'Brien" 75 "hot")
+    (irow 208 107 "  lead" -100 "cold")
+    (irow 209 108 "alpha" 150 "cold")
+    (irow 210 108 "alpha" 150 "cold")
+    (irow 211 109 "" 0 nil)
+    (irow 212 110 "delta" 100 "a 'b' c")
+    (irow 213 111 "gamma" -1 "hot")
+    (irow 214 113 "omega" 250 "hot")
+    (irow 215 113 "omega" 250 "  x  ")
+    (irow 216 114 "beta" 500 "")
+    (irow 217 115 "alpha" -25 "cold")
+    (irow 218 116 "delta" 75 nil)
+    (irow 219 117 "gamma" 40 "hot")
+    (irow 220 119 "omega" 999 "orphan")
+    (irow 221 nil "alpha" 10 "hot")
+    (irow 222 nil nil nil nil)
+    (irow 223 888 "ghost" -7 "cold")
+    (irow 224 120 "beta" 0 "  x  ")))
+
+;; Build the seeded multi-table DbSnap used by both standalone and SQLite3 oracle runs.
+(def- build-oracle-snap () -> st/DbSnap
+  (let* ((s0 (st/db-empty-snap "oracle-diff-0001"))
+         (s1 (res/result-unwrap-or (st/db-create-table s0 (users-schema)) s0))
+         (s2 (res/result-unwrap-or (st/db-create-table s1 (orders-schema)) s1))
+         (s3 (res/result-unwrap-or (st/db-create-table s2 (items-schema)) s2))
+         (s4 (put-rows s3 1 (seed-users)))
+         (s5 (put-rows s4 2 (seed-orders))))
+    (put-rows s5 3 (seed-items))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic 270-Query Generator
+;; ---------------------------------------------------------------------------
+
+;; Generate one atomic predicate on a given table alias ("" for unaliased).
+(def- gen-pred ((tbl i64) (pfx str) (seed i64)) -> str
+  (let* ((s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (op (pick-v (vec "=" "<>" "<" "<=" ">" ">=") s1))
+         (iv (pick-v (vec "-100" "-5" "-1" "0" "1" "2" "25" "30" "75" "100" "250") s2))
+         (k (lcg-pick seed 10)))
+    (cond
+      ((fx= tbl 0)
+       (cond
+         ((fx< k 3) (cat pfx "age " op " " iv))
+         ((fx< k 5) (cat pfx "tier " op " " iv))
+         ((fx= k 5) (cat pfx "dept = " (pick-v (vec "'eng'" "'sales'" "'ops'" "'O''Brien'" "'  space  '" "''") s2)))
+         ((fx= k 6) (cat pfx "name <> " (pick-v (vec "'Alice'" "'O''Brien'" "'  lead'" "'two words'" "''") s2)))
+         ((fx= k 7) (cat pfx "age IS NULL"))
+         ((fx= k 8) (cat pfx "dept IS NOT NULL"))
+         (t (cat pfx "tier IS NULL"))))
+      ((fx= tbl 1)
+       (cond
+         ((fx< k 3) (cat pfx "amount " op " " iv))
+         ((fx< k 5) (cat pfx "qty " op " " iv))
+         ((fx= k 5) (cat pfx "status = " (pick-v (vec "'paid'" "'open'" "'void'" "'O''Hare'" "'  pad'" "''") s2)))
+         ((fx= k 6) (cat pfx "status <> " (pick-v (vec "'paid'" "'open'" "'O''Hare'" "''") s2)))
+         ((fx= k 7) (cat pfx "amount IS NULL"))
+         ((fx= k 8) (cat pfx "user_id IS NOT NULL"))
+         (t (cat pfx "qty IS NULL"))))
+      (t
+       (cond
+         ((fx< k 4) (cat pfx "price " op " " iv))
+         ((fx= k 4) (cat pfx "sku = " (pick-v (vec "'alpha'" "'beta'" "'gamma'" "'O''Brien'" "'  lead'" "''") s2)))
+         ((fx= k 5) (cat pfx "tag = " (pick-v (vec "'hot'" "'cold'" "'a ''b'' c'" "'  x  '" "''") s2)))
+         ((fx= k 6) (cat pfx "sku <> 'alpha'"))
+         ((fx= k 7) (cat pfx "price IS NULL"))
+         ((fx= k 8) (cat pfx "tag IS NOT NULL"))
+         (t (cat pfx "order_id IS NULL")))))))
+
+;; Generate a compound WHERE clause with AND / OR / nested parentheses.
+(def- gen-where ((tbl i64) (pfx str) (seed i64)) -> str
+  (let* ((s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (p1 (gen-pred tbl pfx s1))
+         (p2 (gen-pred tbl pfx s2))
+         (p3 (gen-pred tbl pfx s3))
+         (mode (lcg-pick seed 5)))
+    (cond
+      ((fx= mode 0) "")
+      ((fx= mode 1) (cat " WHERE " p1))
+      ((fx= mode 2) (cat " WHERE " p1 " AND " p2))
+      ((fx= mode 3) (cat " WHERE " p1 " OR " p2))
+      (t (cat " WHERE (" p1 " OR " p2 ") AND " p3)))))
+
+;; Generate an optional LIMIT / OFFSET pagination suffix.
+(def- gen-limit ((seed i64)) -> str
+  (let* ((s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (mode (lcg-pick seed 5))
+         (lim (pick-v (vec "0" "1" "3" "5" "10" "50") s1))
+         (off (pick-v (vec "0" "1" "2" "5" "25") s2)))
+    (cond
+      ((fx< mode 2) "")
+      ((fx< mode 4) (cat " LIMIT " lim))
+      (t (cat " LIMIT " lim " OFFSET " off)))))
+
+;; Generate one single-table SELECT with compound WHERE, multi-column ORDER BY, and LIMIT/OFFSET.
+(def- gen-single-query ((seed i64)) -> str
+  (let* ((tbl (lcg-pick seed 3))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (s4 (lcg-next s3))
+         (d1 (pick-v (vec "ASC" "DESC") s2))
+         (d2 (pick-v (vec "ASC" "DESC") s3))
+         (w (gen-where tbl "" s1))
+         (lim (gen-limit s4)))
+    (cond
+      ((fx= tbl 0)
+       (let ((c1 (pick-v (vec "age" "tier" "dept" "name") s1))
+             (c2 (pick-v (vec "tier" "name" "age") s3)))
+         (cat "SELECT id, name, dept, age, tier FROM users" w " ORDER BY " c1 " " d1 ", " c2 " " d2 ", id ASC" lim)))
+      ((fx= tbl 1)
+       (let ((c1 (pick-v (vec "amount" "qty" "status" "user_id") s1))
+             (c2 (pick-v (vec "qty" "status" "amount") s3)))
+         (cat "SELECT id, user_id, status, amount, qty FROM orders" w " ORDER BY " c1 " " d1 ", " c2 " " d2 ", id ASC" lim)))
+      (t
+       (let ((c1 (pick-v (vec "price" "sku" "tag" "order_id") s1))
+             (c2 (pick-v (vec "tag" "sku" "price") s3)))
+         (cat "SELECT id, order_id, sku, price, tag FROM items" w " ORDER BY " c1 " " d1 ", " c2 " " d2 ", id ASC" lim))))))
+
+;; Generate one SELECT DISTINCT query with deterministic ORDER BY and optional LIMIT/OFFSET.
+(def- gen-distinct-query ((seed i64)) -> str
+  (let* ((tbl (lcg-pick seed 3))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (d1 (pick-v (vec "ASC" "DESC") s2))
+         (w (gen-where tbl "" s1))
+         (lim (gen-limit s3))
+         (pair-p (fx= (lcg-pick s2 2) 1)))
+    (cond
+      ((fx= tbl 0)
+       (if pair-p
+         (cat "SELECT DISTINCT dept, tier FROM users" w " ORDER BY dept " d1 ", tier ASC" lim)
+         (cat "SELECT DISTINCT dept FROM users" w " ORDER BY dept " d1 lim)))
+      ((fx= tbl 1)
+       (if pair-p
+         (cat "SELECT DISTINCT status, user_id FROM orders" w " ORDER BY status " d1 ", user_id ASC" lim)
+         (cat "SELECT DISTINCT status FROM orders" w " ORDER BY status " d1 lim)))
+      (t
+       (if pair-p
+         (cat "SELECT DISTINCT sku, tag FROM items" w " ORDER BY sku " d1 ", tag ASC" lim)
+         (cat "SELECT DISTINCT tag FROM items" w " ORDER BY tag " d1 lim))))))
+
+;; Generate a HAVING clause over grouped aggregates.
+(def- gen-having ((vcol str) (seed i64)) -> str
+  (let* ((s1 (lcg-next seed))
+         (mode (lcg-pick seed 6))
+         (thr (pick-v (vec "-50" "0" "1" "2" "50" "100") s1)))
+    (cond
+      ((fx= mode 0) "")
+      ((fx= mode 1) (cat " HAVING COUNT(*) >= " (pick-v (vec "1" "2" "3") s1)))
+      ((fx= mode 2) (cat " HAVING COUNT(" vcol ") > " (pick-v (vec "0" "1" "2") s1)))
+      ((fx= mode 3) (cat " HAVING SUM(" vcol ") > " thr))
+      ((fx= mode 4) (cat " HAVING MIN(" vcol ") <= " thr " AND MAX(" vcol ") >= " thr))
+      (t (cat " HAVING COUNT(*) >= 1 OR SUM(" vcol ") < 0")))))
+
+;; Generate one GROUP BY + HAVING + COUNT/SUM/MIN/MAX query.
+(def- gen-group-query ((seed i64)) -> str
+  (let* ((tbl (lcg-pick seed 3))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (s4 (lcg-next s3))
+         (d1 (pick-v (vec "ASC" "DESC") s3))
+         (w (if (fx= (lcg-pick s1 5) 0) " WHERE id < 0" (gen-where tbl "" s1)))
+         (lim (gen-limit s4)))
+    (cond
+      ((fx= tbl 0)
+       (let ((g (pick-v (vec "dept" "tier") s2))
+             (h (gen-having "age" s2)))
+         (cat "SELECT " g ", COUNT(*), COUNT(age), SUM(age), MIN(age), MAX(age) FROM users"
+              w " GROUP BY " g h " ORDER BY " g " " d1 lim)))
+      ((fx= tbl 1)
+       (let ((g (pick-v (vec "status" "user_id") s2))
+             (h (gen-having "amount" s2)))
+         (cat "SELECT " g ", COUNT(*), COUNT(amount), SUM(amount), MIN(amount), MAX(amount) FROM orders"
+              w " GROUP BY " g h " ORDER BY " g " " d1 lim)))
+      (t
+       (let ((g (pick-v (vec "tag" "sku" "order_id") s2))
+             (h (gen-having "price" s2)))
+         (cat "SELECT " g ", COUNT(*), COUNT(price), SUM(price), MIN(price), MAX(price) FROM items"
+              w " GROUP BY " g h " ORDER BY " g " " d1 lim))))))
+
+;; Generate one INNER JOIN (2-way or 3-way) query with deterministic ORDER BY.
+(def- gen-inner-join-query ((seed i64)) -> str
+  (let* ((mode (lcg-pick seed 3))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (s4 (lcg-next s3))
+         (d1 (pick-v (vec "ASC" "DESC") s3))
+         (dist (if (fx= (lcg-pick s2 4) 0) "DISTINCT " ""))
+         (lim (gen-limit s4)))
+    (cond
+      ((fx= mode 0)
+       (let ((w (if (fx= (lcg-pick s1 2) 0)
+                  (gen-where 0 "u." s1)
+                  (cat " WHERE " (gen-pred 0 "u." s1) " AND " (gen-pred 1 "o." s2)))))
+         (cat "SELECT " dist "u.id, u.name, o.id, o.status, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id"
+              w " ORDER BY o.amount " d1 ", u.id ASC, o.id ASC" lim)))
+      ((fx= mode 1)
+       (let ((w (if (fx= (lcg-pick s1 2) 0)
+                  (gen-where 1 "o." s1)
+                  (cat " WHERE " (gen-pred 1 "o." s1) " OR " (gen-pred 2 "i." s2)))))
+         (cat "SELECT " dist "o.id, o.status, i.id, i.sku, i.price FROM orders o INNER JOIN items i ON o.id = i.order_id"
+              w " ORDER BY i.price " d1 ", o.id ASC, i.id ASC" lim)))
+      (t
+       (let ((w (cat " WHERE " (gen-pred 0 "u." s1) " AND " (gen-pred 2 "i." s2))))
+         (cat "SELECT " dist "u.id, o.id, i.id, u.dept, i.price FROM users u INNER JOIN orders o ON u.id = o.user_id INNER JOIN items i ON o.id = i.order_id"
+              w " ORDER BY u.dept " d1 ", u.id ASC, o.id ASC, i.id ASC" lim))))))
+
+;; Generate one LEFT JOIN (2-way or 3-way) query testing NULL-padding and IS NULL filters.
+(def- gen-left-join-query ((seed i64)) -> str
+  (let* ((mode (lcg-pick seed 4))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (s4 (lcg-next s3))
+         (d1 (pick-v (vec "ASC" "DESC") s3))
+         (lim (gen-limit s4)))
+    (cond
+      ((fx= mode 0)
+       (let ((w (cond
+                  ((fx= (lcg-pick s1 3) 0) " WHERE o.id IS NULL")
+                  ((fx= (lcg-pick s1 3) 1) (cat " WHERE " (gen-pred 0 "u." s2)))
+                  (t (cat " WHERE " (gen-pred 0 "u." s1) " OR o.id IS NULL")))))
+         (cat "SELECT u.id, u.name, o.id, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id"
+              w " ORDER BY u.id " d1 ", o.id ASC" lim)))
+      ((fx= mode 1)
+       (let ((w (cond
+                  ((fx= (lcg-pick s1 3) 0) " WHERE i.id IS NULL")
+                  ((fx= (lcg-pick s1 3) 1) (cat " WHERE " (gen-pred 1 "o." s2)))
+                  (t (cat " WHERE o.amount IS NOT NULL AND (" (gen-pred 2 "i." s2) " OR i.id IS NULL)")))))
+         (cat "SELECT o.id, o.status, i.id, i.price FROM orders o LEFT JOIN items i ON o.id = i.order_id"
+              w " ORDER BY o.id " d1 ", i.id ASC" lim)))
+      ((fx= mode 2)
+       (let ((w (gen-where 0 "u." s1)))
+         (cat "SELECT u.id, o.id, i.id, i.tag FROM users u LEFT JOIN orders o ON u.id = o.user_id LEFT JOIN items i ON o.id = i.order_id"
+              w " ORDER BY u.id " d1 ", o.id ASC, i.id ASC" lim)))
+      (t
+       (let ((w (if (fx= (lcg-pick s1 2) 0) "" (cat " WHERE " (gen-pred 1 "o." s2)))))
+         (cat "SELECT u.id, u.dept, o.status, o.qty FROM users u LEFT JOIN orders o ON u.id = o.user_id"
+              w " ORDER BY o.qty " d1 ", u.id ASC, o.id ASC" lim))))))
+
+;; Generate one joined GROUP BY + HAVING + aggregates query.
+(def- gen-join-group-query ((seed i64)) -> str
+  (let* ((mode (lcg-pick seed 3))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (s4 (lcg-next s3))
+         (d1 (pick-v (vec "ASC" "DESC") s3))
+         (lim (gen-limit s4)))
+    (cond
+      ((fx= mode 0)
+       (let ((jtype (if (fx= (lcg-pick s1 2) 0) "INNER JOIN" "LEFT JOIN"))
+             (h (gen-having "o.amount" s2)))
+         (cat "SELECT u.id, COUNT(*), COUNT(o.id), SUM(o.amount), MIN(o.amount), MAX(o.amount) FROM users u "
+              jtype " orders o ON u.id = o.user_id GROUP BY u.id" h " ORDER BY u.id " d1 lim)))
+      ((fx= mode 1)
+       (let ((jtype (if (fx= (lcg-pick s1 2) 0) "INNER JOIN" "LEFT JOIN"))
+             (w (if (fx= (lcg-pick s2 2) 0) "" (cat " WHERE " (gen-pred 0 "u." s2))))
+             (h (gen-having "o.qty" s3)))
+         (cat "SELECT u.dept, COUNT(*), COUNT(o.qty), SUM(o.qty), MIN(o.qty), MAX(o.qty) FROM users u "
+              jtype " orders o ON u.id = o.user_id" w " GROUP BY u.dept" h " ORDER BY u.dept " d1 lim)))
+      (t
+       (let ((jtype (if (fx= (lcg-pick s1 2) 0) "INNER JOIN" "LEFT JOIN"))
+             (h (gen-having "i.price" s2)))
+         (cat "SELECT o.status, COUNT(*), COUNT(i.price), SUM(i.price), MIN(i.price), MAX(i.price) FROM orders o "
+              jtype " items i ON o.id = i.order_id GROUP BY o.status" h " ORDER BY o.status " d1 lim))))))
+
+;; Generate edge-case queries (self-joins, compound LEFT JOIN ON, ungrouped aggregates, NULLS FIRST/LAST, NOT).
+(def- gen-edge-query ((idx i64)) -> str
+  (let ((k (fx- idx 270)))
+    (cond
+      ((fx= k 0) "SELECT COUNT(*), COUNT(age), SUM(age), MIN(age), MAX(age) FROM users")
+      ((fx= k 1) "SELECT COUNT(*), COUNT(age), SUM(age), MIN(age), MAX(age) FROM users WHERE id < 0")
+      ((fx= k 2) "SELECT COUNT(*), COUNT(age), SUM(age), MIN(age), MAX(age) FROM users WHERE age IS NULL")
+      ((fx= k 3) "SELECT COUNT(*), COUNT(amount), SUM(amount), MIN(amount), MAX(amount) FROM orders WHERE amount < 0")
+      ((fx= k 4) "SELECT COUNT(*), COUNT(price), SUM(price), MIN(price), MAX(price) FROM items WHERE price IS NULL")
+      ((fx= k 5) "SELECT id, age FROM users ORDER BY age ASC NULLS FIRST, id ASC")
+      ((fx= k 6) "SELECT id, age FROM users ORDER BY age ASC NULLS LAST, id ASC")
+      ((fx= k 7) "SELECT id, age FROM users ORDER BY age DESC NULLS FIRST, id ASC")
+      ((fx= k 8) "SELECT id, age FROM users ORDER BY age DESC NULLS LAST, id ASC")
+      ((fx= k 9) "SELECT id, dept FROM users ORDER BY dept ASC NULLS LAST, id DESC")
+      ((fx= k 10) "SELECT u.id, o.id, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id AND o.amount > 0 ORDER BY u.id ASC, o.id ASC")
+      ((fx= k 11) "SELECT u.id, o.id, o.status FROM users u LEFT JOIN orders o ON u.id = o.user_id AND o.status = 'paid' ORDER BY u.id ASC, o.id ASC")
+      ((fx= k 12) "SELECT u.id, o.id FROM users u LEFT JOIN orders o ON u.id = o.user_id AND o.amount IS NULL ORDER BY u.id ASC, o.id ASC")
+      ((fx= k 13) "SELECT a.id, b.id, a.dept FROM users a INNER JOIN users b ON a.dept = b.dept WHERE a.id < b.id ORDER BY a.id ASC, b.id ASC")
+      ((fx= k 14) "SELECT a.id, b.id FROM users a LEFT JOIN users b ON a.tier = b.tier AND a.id < b.id ORDER BY a.id ASC, b.id ASC")
+      ((fx= k 15) "SELECT id, amount, qty FROM orders WHERE NOT (amount > 0) ORDER BY id ASC")
+      ((fx= k 16) "SELECT id, amount FROM orders WHERE NOT (amount IS NULL OR amount < 0) ORDER BY id ASC")
+      ((fx= k 17) "SELECT id, age FROM users WHERE age BETWEEN -5 AND 30 ORDER BY id ASC")
+      ((fx= k 18) "SELECT id, age FROM users WHERE age NOT BETWEEN 0 AND 30 ORDER BY id ASC")
+      ((fx= k 19) "SELECT id, status FROM orders WHERE status IN ('paid', 'O''Hare', '') ORDER BY id ASC")
+      ((fx= k 20) "SELECT id, status FROM orders WHERE status NOT IN ('paid', 'void') ORDER BY id ASC")
+      ((fx= k 21) "SELECT id, amount + qty FROM orders WHERE amount IS NOT NULL AND qty IS NOT NULL ORDER BY id ASC")
+      ((fx= k 22) "SELECT id, amount * qty FROM orders ORDER BY id ASC")
+      ((fx= k 23) "SELECT id, COALESCE(age, -999), COALESCE(dept, 'none') FROM users ORDER BY id ASC")
+      ((fx= k 24) "SELECT dept, COUNT(*), SUM(age) FROM users GROUP BY dept HAVING SUM(age) IS NULL ORDER BY dept ASC")
+      ((fx= k 25) "SELECT dept, COUNT(*), SUM(age) FROM users GROUP BY dept HAVING SUM(age) IS NOT NULL ORDER BY dept ASC")
+      ((fx= k 26) "SELECT DISTINCT age FROM users ORDER BY age DESC NULLS LAST")
+      ((fx= k 27) "SELECT u.id, COUNT(o.id), SUM(o.amount) FROM users u LEFT JOIN orders o ON u.id = o.user_id AND o.status = 'paid' GROUP BY u.id ORDER BY u.id ASC")
+      ((fx= k 28) "SELECT id, name FROM users WHERE name = '' OR name IS NULL ORDER BY id ASC")
+      (t "SELECT o.id, i.id FROM orders o LEFT JOIN items i ON o.id = i.order_id WHERE i.price < 0 OR i.id IS NULL ORDER BY o.id ASC, i.id ASC"))))
+
+;; Build query i (0..299) deterministically across all SQL feature categories.
+(def- query-at ((idx i64)) -> str
+  (let ((seed (fx+ (fx* idx 7919) 1337)))
+    (cond
+      ((fx= idx 0) "SELECT id, name, dept, age, tier FROM users ORDER BY id ASC")
+      ((fx= idx 1) "SELECT id, user_id, status, amount, qty FROM orders ORDER BY id ASC")
+      ((fx= idx 2) "SELECT id, order_id, sku, price, tag FROM items ORDER BY id ASC")
+      ((fx< idx 43) (gen-single-query seed))
+      ((fx< idx 73) (gen-distinct-query seed))
+      ((fx< idx 123) (gen-group-query seed))
+      ((fx< idx 173) (gen-inner-join-query seed))
+      ((fx< idx 223) (gen-left-join-query seed))
+      ((fx< idx 270) (gen-join-group-query seed))
+      (t (gen-edge-query idx)))))
+
+;; Total number of queries in the differential suite.
+(def- total-queries () -> i64 300)
+
+;; ---------------------------------------------------------------------------
+;; Canonical Row Formatting (for SQLite3 oracle diffing)
+;; ---------------------------------------------------------------------------
+
+;; Format one DbVal into a canonical unambiguous token for diff comparison.
+(def- canon-val ((v dbt/DbVal)) -> str
+  (match v
+    (dbt/DbNull "NULL")
+    ((dbt/DbInt n) (cat "I:" (str n)))
+    ((dbt/DbReal r) (cat "R:" (str r)))
+    ((dbt/DbText s) (cat "T:" s))
+    ((dbt/DbBool b) (if b "B:1" "B:0"))
+    ((dbt/DbBytes bs) (cat "X:" bs))))
+
+;; Join one row's canonical cell tokens with TAB separators.
+(def- canon-row-loop ((cs (list dbt/DbVal)) (acc (list str))) -> str
+  (if (null cs)
+    (bytes-concat (reverse acc))
+    (let ((tok (canon-val (car cs))))
+      (canon-row-loop (cdr cs) (if (null acc) (cons tok acc) (cons tok (cons "\t" acc)))))))
+
+;; Print every canonicalized row for query idx.
+(def- dump-rows-loop ((idx i64) (rows (list (list dbt/DbVal)))) -> bool !io
+  (if (null rows)
+    t
+    (let ((_ (say (cat "ROW|" (str idx) "|" (canon-row-loop (car rows) nil)))))
+      (dump-rows-loop idx (cdr rows)))))
+
+;; Execute all 270 queries and emit machine-parseable oracle output for SQLite3 comparison.
+(def- dump-loop ((snap st/DbSnap) (idx i64) (n i64)) -> bool !io
+  (if (fx>= idx n)
+    t
+    (let ((q (query-at idx)))
+      (say (cat "Q|" (str idx) "|" q))
+      (match (sqlc/db-sql-query snap q nil)
+        ((res/Err e)
+         (say (cat "ERR|" (str idx) "|" (dbt/db-err-msg e)))
+         (say (cat "END|" (str idx)))
+         (dump-loop snap (fx+ idx 1) n))
+        ((res/Ok qr)
+         (let ((rows (sqlc/sqlcompatresult-rows qr)))
+           (say (cat "OK|" (str idx) "|" (str (len rows))))
+           (dump-rows-loop idx rows)
+           (say (cat "END|" (str idx)))
+           (dump-loop snap (fx+ idx 1) n)))))))
+
+;; Entrypoint for external SQLite3 oracle harness (tests/db/run_sql_diff_oracle.py).
+(def dump_oracle () -> str !io
+  (let* ((snap (build-oracle-snap))
+         (_ (dump-loop snap 0 (total-queries))))
+    "DUMP_ORACLE_DONE"))
+
+;; ---------------------------------------------------------------------------
+;; Standalone Zero-Python Self-Oracle (in-process invariants & golden checks)
+;; ---------------------------------------------------------------------------
+
+;; Check whether all rows in a DISTINCT result are unique by canonical key.
+(def- distinct-unique-p ((rows (list (list dbt/DbVal))) (seen (map str bool))) -> bool
+  (if (null rows)
+    t
+    (let ((k (canon-row-loop (car rows) nil)))
+      (if (has seen k) nil (distinct-unique-p (cdr rows) (put seen k t))))))
+
+;; Check whether a query result satisfies standalone structural invariants.
+(def- check-query-invariants ((idx i64) (q str) (qr sqlc/SqlCompatResult)) -> bool
+  (let ((rows (sqlc/sqlcompatresult-rows qr))
+        (cols (sqlc/sqlcompatresult-cols qr)))
+    (cond
+      ((null cols) nil)
+      ((and (fx>= idx 43) (fx< idx 73)) (distinct-unique-p rows (map)))
+      ((fx= idx 0) (fx= (len rows) 14))
+      ((fx= idx 1) (fx= (len rows) 20))
+      ((fx= idx 2) (fx= (len rows) 24))
+      (t t))))
+
+;; Run all 270 queries standalone, counting passes and reporting any error or invariant violation.
+(def- self-oracle-loop ((snap st/DbSnap) (idx i64) (n i64) (ok-cnt i64) (fail-cnt i64))
+    -> (pair i64 i64) !io
+  (if (fx>= idx n)
+    (cons ok-cnt fail-cnt)
+    (let ((q (query-at idx)))
+      (match (sqlc/db-sql-query snap q nil)
+        ((res/Err e)
+         (say (cat "  [FAIL] q#" (str idx) " err=" (dbt/db-err-msg e) " sql=" q))
+         (self-oracle-loop snap (fx+ idx 1) n ok-cnt (fx+ fail-cnt 1)))
+        ((res/Ok qr)
+         (if (check-query-invariants idx q qr)
+           (self-oracle-loop snap (fx+ idx 1) n (fx+ ok-cnt 1) fail-cnt)
+           (progn
+             (say (cat "  [FAIL] q#" (str idx) " invariant failed sql=" q))
+             (self-oracle-loop snap (fx+ idx 1) n ok-cnt (fx+ fail-cnt 1)))))))))
+
+;; Verify golden relational identities (INNER <= LEFT, empty-group aggregates, quoted string match).
+(def- check-golden-identities ((snap st/DbSnap)) -> bool !io
+  (let* ((q-in "SELECT u.id, o.id FROM users u INNER JOIN orders o ON u.id = o.user_id")
+         (q-lf "SELECT u.id, o.id FROM users u LEFT JOIN orders o ON u.id = o.user_id")
+         (q-un "SELECT u.id FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE o.id IS NULL ORDER BY u.id")
+         (q-qt "SELECT id FROM users WHERE name = 'O''Brien' OR dept = 'O''Brien' ORDER BY id")
+         (q-eg "SELECT COUNT(*), COUNT(age), SUM(age), MIN(age), MAX(age) FROM users WHERE id < 0")
+         (n-in (match (sqlc/db-sql-query snap q-in nil) ((res/Ok r) (len (sqlc/sqlcompatresult-rows r))) (_ -1)))
+         (n-lf (match (sqlc/db-sql-query snap q-lf nil) ((res/Ok r) (len (sqlc/sqlcompatresult-rows r))) (_ -1)))
+         (n-un (match (sqlc/db-sql-query snap q-un nil) ((res/Ok r) (len (sqlc/sqlcompatresult-rows r))) (_ -1)))
+         (n-qt (match (sqlc/db-sql-query snap q-qt nil) ((res/Ok r) (len (sqlc/sqlcompatresult-rows r))) (_ -1)))
+         (eg-ok (match (sqlc/db-sql-query snap q-eg nil)
+                  ((res/Ok r)
+                   (let ((rows (sqlc/sqlcompatresult-rows r)))
+                     (and (fx= (len rows) 1)
+                          (equal (canon-row-loop (car rows) nil) "I:0\tI:0\tNULL\tNULL\tNULL"))))
+                  (_ nil)))
+         (ok (and (fx> n-in 0) (fx= (fx+ n-in n-un) n-lf) (fx= n-un 3) (fx= n-qt 2) eg-ok)))
+    (if ok
+      (say (cat "  [PASS] golden relational identities (inner=" (str n-in) " unmatched=" (str n-un)
+                " left=" (str n-lf) " quoted=" (str n-qt) ")"))
+      (say (cat "  [FAIL] golden relational identities (inner=" (str n-in) " unmatched=" (str n-un)
+                " left=" (str n-lf) " quoted=" (str n-qt) ")")))
+    ok))
+
+;; Standalone entrypoint: runs all 270 queries + in-process self-oracle with zero Python.
+(def main () -> str !io
+  (let* ((snap (build-oracle-snap))
+         (gold (check-golden-identities snap))
+         (res (self-oracle-loop snap 0 (total-queries) 0 0))
+         (ok-cnt (car res))
+         (fail-cnt (cdr res)))
+    (say (cat "SQL diff self-oracle: " (str ok-cnt) "/" (str (total-queries)) " passed, "
+              (str fail-cnt) " failed"))
+    (if (and gold (fx= fail-cnt 0))
+      "SQL_DIFF_ORACLE_OK"
+      (error "SQL diff self-oracle failed"))))

@@ -2823,7 +2823,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_parquet_scale_test.aln",
         "tests/exp_parquet_fuzz_test.aln",
         "tests/exp_parquet_oracle_test.aln",
-        "tests/exp_parquet_hostile_test.aln"
+        "tests/exp_parquet_hostile_test.aln",
+        "tests/exp_image_test.aln",
+        "tests/exp_png_test.aln",
+        "tests/exp_jpeg_test.aln",
+        "tests/exp_image_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3377,6 +3381,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-parquet-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["parquet"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-image-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]),
             EnvS,
             Wd,
             nil

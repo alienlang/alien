@@ -12,6 +12,7 @@
 (import exp.ml.nn :as nn)
 (import exp.ml.optim :as opt)
 (import exp.ml.runtime :as rt)
+(import exp.ml.runtime_build :as rb)
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.mixed_precision :as mp)
 
@@ -446,13 +447,10 @@
 ;; Gate M7-2b: GPU driver / cuBLAS / NCCL ABI under ASan + UBSan (-fsanitize=function)
 ;; ---------------------------------------------------------------------------
 
-;; Returns the clang used for the sanitizer ABI gate (ALIEN_ML_SAN_CC, else clang on PATH), or "".
-(def find-ubsan-clang () -> str (!fs-ro !exec)
-  (let ((san-cc (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
-    (if (and (fx> (len san-cc) 0) (sh/file-p san-cc))
-      san-cc
-      (let ((cl (sh/which "clang")))
-        (if (null cl) "" cl)))))
+;; Returns the clang used for the sanitizer ABI gate (ALIEN_ML_SAN_CC, else clang on PATH) when its ASan+UBSan
+;; runtime works (probed in tmpdir), or "".
+(def find-ubsan-clang ((tmpdir str)) -> str (!fs !fs-ro !exec)
+  (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") tmpdir))
 
 ;; Compiles one ext/ml source with ASan and non-recovering UBSan, failing the gate on any warning.
 (def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!exec)
@@ -525,10 +523,10 @@
 ;; mock definition (a type mismatch is undefined behavior even when the ABI happens to line up).
 (def test-gate-m7-2b-ubsan-abi! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[Gate M7-2b] GPU driver / cuBLAS / NCCL ABI under ASan + UBSan (sanitized mocks)...")
-  (let ((clang (find-ubsan-clang)))
+  (let ((clang (find-ubsan-clang tmpdir)))
     (if (fx= (len clang) 0)
       (progn
-        (print "[SKIP] Gate M7-2b GPU ABI under UBSan: clang not found")
+        (print "[SKIP] Gate M7-2b GPU ABI under UBSan: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)")
         t)
       (let* ((rt-bin (sh/path-join tmpdir "alien-ml-rt-ubsan"))
              (cuda-so (sh/path-join tmpdir "mock_libcuda_ubsan.so"))

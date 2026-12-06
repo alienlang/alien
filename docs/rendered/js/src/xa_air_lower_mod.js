@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 206 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -756,6 +756,8 @@ function xaAirLCmodCapsMask(dcaps, mask) {
 function xaAirLCmodStructRetGuardNonopt(pt, cmod) {
   if ((!stringp(pt))) {
     return null;
+  } else if (al_truthy(xaSymLitP(pt))) {
+    return [sym("symlit"), xaSymLitName(pt)];
   } else if (al_equal(pt, "pvec")) {
     return [sym("pvec")];
   } else if (al_equal(pt, "future")) {
@@ -872,6 +874,33 @@ function xaAirLCmodStructRetGuard(pt, cmod) {
 }
 
 /**
+ * Return type a definition's runtime return guard checks. An unannotated definition's type is only inferred, and
+ * the checker infers a singleton symbol type (or a closed union of them) for a body returning symbol literals; its
+ * guard widens to plain `sym` (`(? sym)` when nullable), the guard such a body got before Wave-T12, so a tail call
+ * to a differently typed callee keeps its constant-space `rt_tail_guard` form. A declared return keeps its exact type.
+ */
+function xaAirLCmodGuardRetType(fname, rtype, cmod) {
+  if ((!(xaCmodDeclaredRetcnt(fname, cmod) === null))) {
+    return rtype;
+  } else if (al_truthy(xaSymLitP(rtype))) {
+    return "sym";
+  } else if ((al_truthy(xaAirLTyOrP(rtype)) ||
+    al_truthy(xaAirLTyOptP(rtype)) ||
+    (stringp(rtype) && (al_len(rtype) >= 5n) && al_equal(al_sub(rtype, 0n, 4n), "opt:")))) {
+    const fl = xaAirLTyFlatten(rtype);
+    if ((!al_truthy(xaSymAllLitP(tail(fl))))) {
+      return rtype;
+    } else if (al_truthy(head(fl))) {
+      return "opt:sym";
+    } else {
+      return "sym";
+    }
+  } else {
+    return rtype;
+  }
+}
+
+/**
  * Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
  * guards, tracing, and caps.
  */
@@ -886,7 +915,7 @@ function xaAirLCmodBuildDef(fname, frec, cmod, ftypes, fncaps, tfn) {
     const obody1 = ((body0 === null) ? [null] : body0);
     const fthit = ((ftypes === null) ? null : xaSbGet(fname, ftypes));
     const ptypes = ((fthit === null) ? null : head(tail(fthit)));
-    const rtype = ((fthit === null) ? 0n : tail(tail(fthit)));
+    const rtype = ((fthit === null) ? 0n : xaAirLCmodGuardRetType(fname, tail(tail(fthit)), cmod));
     const sguard = xaAirLCmodStructRetGuard(rtype, cmod);
     const symret = ((sguard === null) ? xaAirLCmodStructGuardExpr(sym("__air_ret"), rtype, cmod) : null);
     const guardP = ((!(symret === null)) ? true : xaAirLCmodHasStructParamP(ptypes, cmod));
@@ -1625,6 +1654,34 @@ function xaAirLCwRetKind(nm, ctx) {
 }
 
 /**
+ * Kind of a call's result when its callee checks return guard descriptor `d`: a singleton symbol guard, or a union
+ * of them, proves `symbol`. `xa-air-l-cw-desc-kind` keeps both unknown, so no such guard is ever proven redundant
+ * from a plain `symbol` body kind.
+ */
+function xaAirLCwRetDescKind(d) {
+  if (al_truthy(xaAirLGkSymlitP(d))) {
+    return "symbol";
+  } else if ((al_truthy(xaAirLGkOrP(d)) && al_truthy(xaAirLCwAllSymlitP(tail(d))))) {
+    return "symbol";
+  } else {
+    return xaAirLCwDescKind(d);
+  }
+}
+
+/** True when every member of a non-empty union guard member list is a singleton symbol descriptor. */
+function xaAirLCwAllSymlitP(ms) {
+  if ((!pairp(ms))) {
+    return null;
+  } else if ((!al_truthy(xaAirLGkSymlitP(head(ms))))) {
+    return null;
+  } else if ((tail(ms) === null)) {
+    return true;
+  } else {
+    return xaAirLCwAllSymlitP(tail(ms));
+  }
+}
+
+/**
  * xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
  * already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
  */
@@ -1640,7 +1697,7 @@ function xaAirLCwRetKindRk(sig, rk) {
     } else if (stringp(head(rg))) {
       return head(rg);
     } else {
-      return xaAirLCwDescKind(head(rg));
+      return xaAirLCwRetDescKind(head(rg));
     }
   } else if ((rk === null)) {
     return sym("none");

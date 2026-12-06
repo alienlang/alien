@@ -3,6 +3,8 @@
 (import exp.regex :as rx)
 (import exp.crypto :as crypto)
 (import exp.deflate :as zip)
+(import exp.zstd :as zstd)
+(import exp.lz4 :as lz4)
 (import exp.csv :as csv)
 (import exp.uri :as uri)
 (import exp.unicode :as uc)
@@ -88,6 +90,8 @@
         ((equal work "deflate")
          (let ((packed (zip/deflate-compress-level s 1)))
            (cons (require-ok (zip/deflate-decompress packed)) (len packed))))
+        ((string-eq-at work 0 "zstd-") (cons (require-ok (zstd/decompress-limits s 67108864 134217728)) 0))
+        ((string-eq-at work 0 "lz4-") (cons (require-ok (lz4/frame-decompress s)) 0))
         (t (error (cat "unknown benchmark: " work)))))
 
 ;; Use bounded deterministic sampling in timed processes, not an extra whole-payload hash.

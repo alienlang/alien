@@ -1342,7 +1342,8 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
     const rfact = (stringp(rg0) ? (al_equal(rg0, "fix") ? "fix" : (al_truthy(xaAirLGkIntP(rg0)) ? null : ((!(xaAirKindInfo(rg0) === null)) ? ["kind", rg0] : null))) : (pairp(rg0) ? ((al_eq(head(rg0), sym("tup")) ||
       al_eq(head(rg0), sym("struct")) ||
       al_eq(head(rg0), sym("adt")) ||
-      al_eq(head(rg0), sym("pvec"))) ? ["kind", "vec"] : (al_eq(head(rg0), sym("tvec")) ? ["kind", nth(1n, rg0)] : (al_eq(head(rg0), sym("raw-f64-struct")) ? ["kind", "raw-f64-struct"] : (al_eq(head(rg0), sym("raw-i64-struct")) ? ["kind", "raw-i64-struct"] : null)))) : null));
+      al_eq(head(rg0), sym("pvec"))) ? ["kind", "vec"] : (al_eq(head(rg0), sym("tvec")) ? ["kind", nth(1n, rg0)] : (al_eq(head(rg0), sym("raw-f64-struct")) ? ["kind", "raw-f64-struct"] : (al_eq(head(rg0), sym("raw-i64-struct")) ? ["kind", "raw-i64-struct"] : ((al_truthy(xaAirLGkSymlitP(rg0)) ||
+      (al_truthy(xaAirLGkOrP(rg0)) && al_truthy(xaAirLCwAllSymlitP(tail(rg0))))) ? ["kind", "symbol"] : null))))) : null));
     const r = (
       (rfact === null)
         ? xaAirLEmit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0)

@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m14_gap2_prefill_bshd_cublaslt_test.aln -- Gap 2 regressions for BSHD FlashAttention
-;;; prefill/decode and cuBLASLt plain GEMM transpose, capture, and workspace retirement.
+;;; prefill/decode and cuBLASLt plain GEMM transpose, capture, workspace retirement, and the
+;;; strict-FP32 hot-shape tuning behind a queued backlog.
 ;;; Run from repo root:
 ;;;   ./build/alien-run tests/ml/m14_gap2_prefill_bshd_cublaslt_test.aln [--rt <daemon>] [--require-gpu]
 ;;;
@@ -1678,6 +1679,81 @@
     (check-clean-session! sess "variable-M non-thrash")
     t))
 
+;; Verifies every F32 element in raw[0..n) matches expected bit pattern want-u32.
+(def- check-f32-bits-loop! ((label str) (raw str) (want-u32 i64) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (let ((got (get-u32-le raw (fx* i 4))))
+      (if (fx= got want-u32)
+        (check-f32-bits-loop! label raw want-u32 (fx+ i 1) n)
+        (check (cat label " F32 mismatch at idx " (str i) ": want=" (str want-u32) " got=" (str got)) nil)))))
+
+;; Enqueues count GEMM_INTO calls of one shape back to back without synchronizing.
+(def- gemm-repeat! ((sess rt/RtSession) (label str) (ha i64) (hb i64) (hc i64)
+                    (m i64) (n i64) (k-len i64) (count i64)) -> bool (!io !net !try)
+  (if (fx<= count 0)
+    t
+    (progn
+      (ok! label (cg/cg-gemm-into! sess ha hb hc m n k-len nil nil))
+      (gemm-repeat! sess label ha hb hc m n k-len (fx- count 1)))))
+
+;; Enqueues count cold FP32 GEMMs of distinct M (each shape used once, so none is tuned).
+(def- gemm-backlog! ((sess rt/RtSession) (ha i64) (hb i64) (hc i64) (i i64) (count i64)
+                     (m-base i64) (n i64) (k-len i64)) -> bool (!io !net !try)
+  (if (fx>= i count)
+    t
+    (progn
+      (ok! "FP32 backlog GEMM_INTO" (cg/cg-gemm-into! sess ha hb hc (fx+ m-base (fx* i 8)) n k-len nil nil))
+      (gemm-backlog! sess ha hb hc (fx+ i 1) count m-base n k-len))))
+
+;; Returns the wall-clock milliseconds until every queued launch of the session completes.
+(def- sync-ms! ((sess rt/RtSession) (label str) (t0 i64)) -> i64 (!io !net !try)
+  (ok! label (rt/rt-sync sess))
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; A hot strict-FP32 plain GEMM (multi-millisecond, the 1B Wdown prefill shape) whose one-time
+;; tuning call waits behind a long queued backlog must drain that backlog first and then finish
+;; its timed trials (heuristic #0 and classic cuBLAS) inside the call; a fixed budget that the
+;; backlog consumes instead leaves the queue pending. Results stay exact eagerly and in a graph.
+(def- cublaslt-fp32-classic-compare! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 512) (n 2048) (k-len 8192) (nb 16) (bm 1024) (bn 8192) (bk 4096)
+         (bm-max (fx+ bm (fx* (fx* nb 2) 8)))
+         (want (bc/f32-to-bits 1024.0))
+         (ha (ok! "fp32 hot A" (rt/rt-fill sess "f32" (fx* m k-len) 0.25)))
+         (hb (ok! "fp32 hot B" (rt/rt-fill sess "f32" (fx* k-len n) 0.5)))
+         (hc (ok! "fp32 hot C" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (hz (ok! "fp32 hot Z" (rt/rt-fill sess "f32" (fx* m n) 0.0)))
+         (xa (ok! "backlog A" (rt/rt-fill sess "f32" (fx* bm-max bk) 0.125)))
+         (xb (ok! "backlog B" (rt/rt-fill sess "f32" (fx* bk bn) 0.25)))
+         (xc (ok! "backlog C" (cg/cg-alloc! sess "f32" (fx* bm-max bn))))
+         (_w (ok! "warm graph workspaces" (cg/cg-gemm-into! sess xa xb xc 64 64 64 nil nil)))
+         (_s0 (ok! "fp32 hot sync0" (rt/rt-sync sess)))
+         ;; Reference: how long the cold backlog alone keeps the stream busy.
+         (t0 (sys-time-ns))
+         (_b0 (gemm-backlog! sess xa xb xc 0 nb bm bn bk))
+         (backlog-ms (sync-ms! sess "backlog sync" t0)))
+    (gemm-repeat! sess "fp32 hot 1-2" ha hb hc m n k-len 2)
+    (gemm-backlog! sess xa xb xc nb (fx* nb 2) bm bn bk)
+    ;; The third nearby call tunes while a fresh cold backlog is still queued.
+    (gemm-repeat! sess "fp32 hot 3-4" ha hb hc m n k-len 2)
+    (let ((left-ms (sync-ms! sess "fp32 hot sync1" (sys-time-ns))))
+      (check (cat "FP32 tuning must drain its queued backlog: " (str left-ms) " ms of work left after the tuned call (backlog "
+                  (str backlog-ms) " ms)")
+             (fx< (fx* left-ms 2) backlog-ms))
+      (check-f32-bits-loop! "fp32 hot eager" (ok! "dl fp32 hot" (rt/rt-download-bytes sess hc)) want 0 (fx* m n))
+      (ok! "fp32 tuned begin" (cg/cg-begin! sess))
+      (gemm-repeat! sess "fp32 tuned capture" ha hb hc m n k-len 2)
+      (let ((gid (ok! "fp32 tuned end" (cg/cg-end! sess))))
+        (ok! "fp32 clear C" (cg/cg-copy-into! sess hz hc))
+        (ok! "fp32 tuned replay" (cg/cg-run! sess gid t 2))
+        (check-f32-bits-loop! "fp32 tuned graph" (ok! "dl fp32 tuned" (rt/rt-download-bytes sess hc)) want 0 (fx* m n))
+        (ok! "free fp32 tuned graph" (cg/cg-free! sess gid)))
+      (print (cat "[PASS] Gate 4f: strict-FP32 hot GEMM 512x2048x8192 tuned behind a " (str backlog-ms)
+                  " ms queued backlog (" (str left-ms) " ms left after tuning; eager and graph exact 1024.0)")))
+    (free-all! sess (list ha hb hc hz xa xb xc))
+    (check-clean-session! sess "FP32 classic compare")
+    t))
+
 ;; Runs the complete physical CUDA regression suite on one live sm_80+ session.
 (def- run-physical-cuda! ((rt-bin str) (req-gpu bool)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((r (xa-try (lambda () (rt/rt-start rt-bin "cuda")))))
@@ -1715,6 +1791,7 @@
                         (cublaslt-graph-ws-isolation! sess)
                         (cublaslt-workspace-retirement! sess)
                         (cublaslt-var-m-non-thrash! sess)
+                        (cublaslt-fp32-classic-compare! sess)
                         (check-clean-session! sess "final physical CUDA")))))
             (let ((st (ok! "stop cuda daemon" (rt/rt-stop sess))))
               (check (cat "cuda daemon exit 0, got " (str st)) (equal st 0)))

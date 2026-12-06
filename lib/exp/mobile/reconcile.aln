@@ -474,11 +474,13 @@
           ((has seen sid) (res/Err (p/AM-ERR-DUP-KEY)))
           (t (validate-pres-entries (cdr pres) (put seen sid t)))))))
 
-  ;; Validate the presentation entries (at most 255), then the optional root and every screen tree for
-  ;; uniqueness and depth.
+  ;; Validate the presentation entries (at most AM_MAX_PRESENT_DEPTH, else INVALID, as am_layout.c lay_build_roots),
+  ;; then the optional root and every screen tree for uniqueness and depth.
   (def- validate-layout-all ((root (res/Option lay/LayoutNode))
                              (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result i64 i64)
-    (match (if (> (len pres) 255) (res/Err (p/AM-ERR-INVALID)) (validate-pres-entries pres (map)))
+    (match (if (> (len pres) (p/AM-MAX-PRESENT-DEPTH))
+             (res/Err (p/AM-ERR-INVALID))
+             (validate-pres-entries pres (map)))
       ((res/Err e) (res/Err e))
       ((res/Ok _)
        (let* ((st0 (res/Ok (cons (map) (map))))
@@ -1610,7 +1612,7 @@
   ;; uses conservative bounds; an inconclusive result defers to the encoder.
   (def- dry-run-reset-fits? ((root (res/Option lay/LayoutNode))
                              (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> bool
-    (if (> (len pres) 255)
+    (if (> (len pres) (p/AM-MAX-PRESENT-DEPTH))
       nil
       (let* ((has-root (res/some-p root))
              (a0 (reset-cost (+ (p/AM-AMBP-HDR-SIZE) (if has-root 7 2)) (if has-root 2 1)))

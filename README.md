@@ -142,6 +142,14 @@ On `W=4` workers (median of 5 runs, zero external packages, verified identical c
 
 ---
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg">
+    <img src="docs/assets/alien-db-icon.svg" alt="AlienDB icon" width="40">
+  </picture>
+</p>
+
 ## 2. Database (AlienDB)
 
 **AlienDB (`lib/exp/db/`, 19 modules)** lets you start small as an embedded local library with zero external runtime and scale out to distributed Raft clusters. Typed schemas and verified transactions compile directly to native B+Tree, HAMT, and SIMD columnar loops while speaking standard SQL and the PostgreSQL v3.0 wire protocol.
@@ -199,9 +207,17 @@ SELECT SUM(balance) FROM account WHERE balance >= $1;
 
 ---
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg">
+    <img src="docs/assets/alien-web-icon.svg" alt="AlienWeb icon" width="40">
+  </picture>
+</p>
+
 ## 3. Web (AlienWeb)
 
-**AlienWeb (`lib/exp/web/`)** is a pure-Alien web stack on green actors combining multi-acceptor HTTP/1.1, native TLS 1.3 + HTTP/2, typed binary RPC (`ALNR` v1 + browser `wasm32` client), commit-atomic live CDC views, and XSS-immune `SafeHtml`, needing no C libraries or reverse proxy.
+**AlienWeb (`lib/exp/web/`)** is a pure-Alien web stack on green actors combining multi-acceptor HTTP/1.1, native TLS 1.3 + HTTP/2 and HTTP/3 over QUIC, typed binary RPC (`ALNR` v1 + browser `wasm32` client), commit-atomic live CDC views, and XSS-immune `SafeHtml`, needing no C libraries or reverse proxy.
 
 - **Native throughput against C, Go & Node.js:** **501.7k req/s** dynamic JSON API (**2.28x** Go, **3.16x** Node, 93% of minimal C `-O3`), **603.6k RPC/s** typed binary RPC (beating C, **1.15x** Go, **1.88x** Node), **87.1k pages/s** escaped 100-row SSR HTML (beating C, **13.07x** Go, **4.36x** Node), **561.6k req/s** HTTP + 10k KV, and **904.0k patches/s** live CDC fan-out at 1,000 subscribers (**1.32x** Go).
 - **Injection-proof & formally verified:** Closed `SafeHtml` tree and streaming `SafeHtmlBuilder` with no raw-HTML escape hatch and strict URL scheme allowlists, backed by **121 machine-checked safety proofs** (zero unproven gaps) in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) covering escaping, HTTP/1.1 smuggling resistance, TLS 1.3, RPC flow control, CDC watermarks, and MVCC leases.
@@ -267,9 +283,17 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ![AlienWeb vs. C, Go & Node.js](docs/assets/bench-web.svg)
 
-**Deep links:** [Quickstart](docs/ALIEN-WEB-GUIDE.md#quick-start-http11-json-and-html) · [Typed Routing](docs/ALIEN-WEB-GUIDE.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/ALIEN-WEB-GUIDE.md#safe-server-rendered-html) · [TLS 1.3 & HTTP/2](docs/ALIEN-WEB-GUIDE.md#native-tls-13-and-http2) · [Typed RPC & `wasm32`](docs/ALIEN-WEB-GUIDE.md#pure-alien-typed-rpc) · [Benchmarks](bench/web/README.md)
+**Deep links:** [Quickstart](docs/ALIEN-WEB-GUIDE.md#quick-start-http11-json-and-html) · [Typed Routing](docs/ALIEN-WEB-GUIDE.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/ALIEN-WEB-GUIDE.md#safe-server-rendered-html) · [TLS 1.3 & HTTP/2](docs/ALIEN-WEB-GUIDE.md#native-tls-13-and-http2) · [Typed RPC & `wasm32`](docs/ALIEN-WEB-GUIDE.md#pure-alien-typed-rpc) · [14-Stack & Core Benchmarks](bench/web/README.md)
 
 ---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-mobile-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-mobile-icon.svg">
+    <img src="docs/assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="40">
+  </picture>
+</p>
 
 ## 4. Mobile (Alien-Mobile)
 
@@ -489,6 +513,14 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 **Deep links:** [60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) · [Distributed Training](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) · [Quantized Inference](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f)
 
 ---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-warehouse-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-warehouse-icon.svg">
+    <img src="docs/assets/alien-warehouse-icon.svg" alt="AlienDW icon" width="40">
+  </picture>
+</p>
 
 ## 6. Data Warehouse (AlienDW)
 

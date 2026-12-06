@@ -11,7 +11,8 @@
     H2WGoAwayAndClose H2WStop H2SrvStream make-h2srvstream h2srvstream-method h2srvstream-path
     h2srvstream-scheme h2srvstream-authority h2srvstream-headers h2srvstream-body-chunks
     h2srvstream-recv-bytes h2srvstream-clen h2srvstream-recv-win h2srvstream-recv-consumed H2SrvCoordMsg
-    H2SrvInFrame H2SrvInErr H2SrvInEof H2SrvWriterEv H2SrvCtlAck H2SrvHandlerDone H2SrvStopConn H2ReaderMsg
+    H2SrvInFrame H2SrvInErr H2SrvInEof H2SrvWriterEv H2SrvCtlAck H2SrvWorkerDone H2SrvWorkerIdleExit H2SrvStopConn
+    H2ReaderMsg
     H2RdCredit H2RdStop H2SrvState make-h2srvstate h2srvstate-writer h2srvstate-hpack h2srvstate-streams
     h2srvstate-active h2srvstate-cont-sid h2srvstate-cont-chunks h2srvstate-cont-es h2srvstate-conn-win
     h2srvstate-conn-consumed h2srvstate-last-sid h2srvstate-got-settings h2srvstate-max-body
@@ -19,7 +20,8 @@
     h2srvstate-with-hpack h2srvstate-with-streams h2srvstate-with-active h2srvstate-with-cont-sid
     h2srvstate-with-cont-chunks h2srvstate-with-cont-es h2srvstate-with-conn-win
     h2srvstate-with-conn-consumed h2srvstate-with-last-sid h2srvstate-with-buffered
-    h2srvstate-with-ctl-pending H2HandlerFin H2SrvMgrMsg H2MgrAccept H2MgrAccepterDone H2MgrConnDone
+    h2srvstate-with-ctl-pending h2srvstate-workers h2srvstate-idle h2srvstate-wsid H2WorkerMsg H2WkRun H2WkPooled
+    H2WkStop H2SrvMgrMsg H2MgrAccept H2MgrAccepterDone H2MgrConnDone
     H2MgrStop H2MgrStopped H2AcceptMsg H2AcceptStop H2ExactRes H2ExactOk H2ExactEof H2ParsedHeaders
     h2parsedheaders-err h2parsedheaders-method h2parsedheaders-path h2parsedheaders-scheme
     h2parsedheaders-authority h2parsedheaders-status h2parsedheaders-headers h2parsedheaders-clen
@@ -28,8 +30,9 @@
     drop-pending-stream adjust-stream-wins stream-wins-overflow-p writer-ack reader-await-credit
     header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway srv-drop-stream
     srv-send-ctl srv-grant-credit srv-reset-stream srv-apply-writer-ev srv-await-slot srv-clear-cont
-    srv-on-settings stop-all-srv-conns h2-srv-mgr-drain h2-accept-loop H2WriterAck H2HandlerWatchMsg
-    H2SrvMgrReply H2OutBuf h2outbuf-bytes h2outbuf-evs outbuf-new outbuf-push outbuf-defer
+    srv-on-settings stop-all-srv-conns h2-srv-mgr-drain h2-accept-loop H2WriterAck srv-pool-cap srv-worker-take
+    srv-worker-assign srv-worker-cancel srv-worker-done srv-worker-down srv-worker-idle-exit srv-stop-workers
+    srv-worker-verdict H2SrvMgrReply H2OutBuf h2outbuf-bytes h2outbuf-evs outbuf-new outbuf-push outbuf-defer
     outbuf-drop-bytes outbuf-wire outbuf-fits-p outbuf-full-p outbuf-idle-p
     outbuf-data-limit)
   (import acr_net :as net)
@@ -88,14 +91,24 @@
     (recv-win i64)
     (recv-consumed i64))
 
-  ;; Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
+  ;; Messages to a pooled per-connection handler worker: run one complete request of stream sid, the
+  ;; coordinator's verdict on a finished job (pooled for reuse), or exit.
+  (data H2WorkerMsg
+    (H2WkRun (sid i64) (method str) (path str) (scheme str) (authority str)
+      (headers (map str str)) (trailers (map str str)) (body str))
+    (H2WkPooled)
+    (H2WkStop))
+
+  ;; Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
+  ;; H2SrvWorkerDone reports a clean handler completion; H2SrvWorkerIdleExit asks to retire an idle worker.
   (data H2SrvCoordMsg
     (H2SrvInFrame (frame H2Frame))
     (H2SrvInErr (code i64) (detail str))
     (H2SrvInEof)
     (H2SrvWriterEv (sid i64) (kind i64))
     (H2SrvCtlAck)
-    (H2SrvHandlerDone (sid i64))
+    (H2SrvWorkerDone (sid i64) (w (pid H2WorkerMsg)))
+    (H2SrvWorkerIdleExit (w (pid H2WorkerMsg)))
     (H2SrvStopConn))
 
   ;; Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
@@ -109,6 +122,9 @@
   ;; the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
   ;; control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
   ;; received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+  ;; workers maps each live monitored handler worker to its state (0 idle, sid > 0 running stream sid,
+  ;; -sid still running stream sid after the client reset it, srv-retired-tag stopping), idle lists
+  ;; the pooled idle workers, and wsid maps a running stream to its worker.
   (struct H2SrvState
     (writer (pid H2WriterCmd))
     (reader (pid H2ReaderMsg))
@@ -131,11 +147,10 @@
     (buf-max i64)
     (ctl-pending i64)
     (ctl-recv i64)
-    (rd-consumed i64))
-
-  ;; Signal from a handler actor to its watcher that the response was handed to the writer.
-  (data H2HandlerWatchMsg
-    (H2HandlerFin))
+    (rd-consumed i64)
+    (workers (map (pid H2WorkerMsg) i64))
+    (idle (list (pid H2WorkerMsg)))
+    (wsid (map i64 (pid H2WorkerMsg))))
 
   ;; Messages handled by the server manager / connection tracker actor.
   (data H2SrvMgrMsg
@@ -588,8 +603,8 @@
       ss
       (recv-match
         ((H2SrvWriterEv sid kind) (srv-await-slot (srv-apply-writer-ev ss sid kind) ms))
-        ((H2SrvHandlerDone sid)
-         (srv-await-slot (h2srvstate-with-active ss (active-clear (h2srvstate-active ss) sid 2)) ms))
+        ((H2SrvWorkerDone sid w) (srv-await-slot (srv-worker-done ss sid w) ms))
+        ((list 'down p _) :when (has (h2srvstate-workers ss) p) (srv-await-slot (srv-worker-down ss p) ms))
         ((:after ms) ss))))
 
   ;; Clear any pending CONTINUATION accumulation.
@@ -647,4 +662,118 @@
       ((:after 0)
        (let ((cfd (net/acr-tcp-accept-opt lfd 200)))
          (if (not (null cfd)) (send mgr (H2MgrAccept cfd)) nil)
-         (h2-accept-loop lfd mgr))))))
+         (h2-accept-loop lfd mgr)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Per-Connection Handler Worker Pool
+  ;; ---------------------------------------------------------------------------
+
+  ;; Worker state of a worker told to stop (pool full or idle retirement) whose down notice is pending.
+  (def- srv-retired-tag () -> i64
+    -1152921504606846976)
+
+  ;; Idle workers a connection keeps for reuse: at most 32 and never more than max-streams.
+  (def srv-pool-cap ((ss H2SrvState)) -> i64
+    (fx-min 32 (h2srvstate-max-streams ss)))
+
+  ;; Most recently pooled idle worker, or nil when none is idle (the caller then spawns a fresh one).
+  (def srv-worker-take ((ss H2SrvState)) -> (? (pid H2WorkerMsg))
+    (let ((idle (h2srvstate-idle ss)))
+      (if (null idle) nil (car idle))))
+
+  ;; Record worker w (the pooled head or a freshly spawned one) as running stream sid.
+  (def srv-worker-assign ((ss H2SrvState) (w (pid H2WorkerMsg)) (sid i64)) -> H2SrvState
+    (let ((idle (h2srvstate-idle ss)))
+      (h2srvstate-with-wsid
+        (h2srvstate-with-workers
+          (h2srvstate-with-idle ss (if (and (not (null idle)) (equal (car idle) w)) (cdr idle) idle))
+          (put (h2srvstate-workers ss) w sid))
+        (put (h2srvstate-wsid ss) sid w))))
+
+  ;; After a client reset of stream sid, mark its running worker cancelled. As before pooling, the handler
+  ;; runs to completion and keeps its slot (the writer drops its response), but the worker is never reused.
+  (def srv-worker-cancel ((ss H2SrvState) (sid i64)) -> H2SrvState
+    (let ((m (h2srvstate-wsid ss)))
+      (if (not (has m sid))
+        ss
+        (h2srvstate-with-wsid (h2srvstate-with-workers ss (put (h2srvstate-workers ss) (get m sid) (fx- 0 sid)))
+          (del m sid)))))
+
+  ;; Tell worker w to exit, keeping it tracked until its down notice arrives.
+  (def- srv-retire-worker ((ss H2SrvState) (w (pid H2WorkerMsg))) -> H2SrvState !actors
+    (send w (H2WkStop))
+    (h2srvstate-with-workers ss (put (h2srvstate-workers ss) w (srv-retired-tag))))
+
+  ;; Remove pid p from a worker list.
+  (def- remove-pid ((xs (list (pid H2WorkerMsg))) (p (pid H2WorkerMsg)) (acc (list (pid H2WorkerMsg))))
+                    -> (list (pid H2WorkerMsg))
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) p) (remove-pid (cdr xs) p acc))
+      (t (remove-pid (cdr xs) p (cons (car xs) acc)))))
+
+  ;; A worker finished stream sid cleanly (its response is already queued on the writer): release the
+  ;; handler slot and pool the worker, or stop it past the pool bound or when the stream was reset.
+  (def srv-worker-done ((ss H2SrvState) (sid i64) (w (pid H2WorkerMsg))) -> H2SrvState !actors
+    (let* ((workers (h2srvstate-workers ss))
+           (st (get-or workers w 0)))
+      (if (not (or (fx= st sid) (fx= st (fx- 0 sid))))
+        ss
+        (let ((ss1 (h2srvstate-with-wsid
+                     (h2srvstate-with-active ss (active-clear (h2srvstate-active ss) sid 2))
+                     (del (h2srvstate-wsid ss) sid))))
+          (if (and (fx= st sid) (fx< (len (h2srvstate-idle ss1)) (srv-pool-cap ss1)))
+            (progn
+              (send w (H2WkPooled))
+              (h2srvstate-with-idle (h2srvstate-with-workers ss1 (put workers w 0)) (cons w (h2srvstate-idle ss1))))
+            (srv-retire-worker ss1 w))))))
+
+  ;; A monitored worker exited. One still running a stream crashed, so that stream is reset with INTERNAL_ERROR
+  ;; (when still open) and both its open and handler bits are cleared (the writer reports no end for a reset);
+  ;; a cancelled one releases the handler slot of its reset stream; an idle one leaves the pool.
+  (def srv-worker-down ((ss H2SrvState) (p (pid H2WorkerMsg))) -> H2SrvState !actors
+    (let* ((st (get (h2srvstate-workers ss) p))
+           (ss1 (h2srvstate-with-workers ss (del (h2srvstate-workers ss) p))))
+      (cond
+        ((fx= st (srv-retired-tag)) ss1)
+        ((fx= st 0) (h2srvstate-with-idle ss1 (remove-pid (h2srvstate-idle ss1) p nil)))
+        ((fx> st 0)
+         (send (h2srvstate-writer ss1) (H2WResetIfOpen st 2))
+         (h2srvstate-with-wsid (h2srvstate-with-active ss1 (active-clear (h2srvstate-active ss1) st 3))
+           (del (h2srvstate-wsid ss1) st)))
+        (t (h2srvstate-with-active ss1 (active-clear (h2srvstate-active ss1) (fx- 0 st) 2))))))
+
+  ;; An idle worker asked to retire after a long idle spell: stop it while it is still idle (a job
+  ;; already sent to it wins, and the worker serves that job instead).
+  (def srv-worker-idle-exit ((ss H2SrvState) (w (pid H2WorkerMsg))) -> H2SrvState !actors
+    (let ((workers (h2srvstate-workers ss)))
+      (if (and (has workers w) (fx= (get workers w) 0))
+        (srv-retire-worker (h2srvstate-with-idle ss (remove-pid (h2srvstate-idle ss) w nil)) w)
+        ss)))
+
+  ;; After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
+  ;; stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
+  ;; swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+  (def srv-worker-verdict ((coord (pid H2SrvCoordMsg)) (deadline-ns i64)) -> bool (!io !actors)
+    (let ((rem (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+      (if (fx<= rem 0)
+        nil
+        (recv-match
+          ((H2WkPooled) t)
+          ((H2WkStop) nil)
+          ((list 'down p _) :when (equal p coord) nil)
+          (_ (srv-worker-verdict coord deadline-ns))
+          ((:after rem) nil)))))
+
+  ;; Send a stop to each worker in ws.
+  (def- stop-worker-list ((ws (list (pid H2WorkerMsg)))) -> bool !actors
+    (if (null ws)
+      t
+      (progn
+        (send (car ws) (H2WkStop))
+        (stop-worker-list (cdr ws)))))
+
+  ;; Tell every live worker to exit as the connection ends: idle ones exit at once and running ones as soon
+  ;; as their handler returns (the closed writer drops their responses).
+  (def srv-stop-workers ((ss H2SrvState)) -> bool !actors
+    (stop-worker-list (map-keys (h2srvstate-workers ss)))))

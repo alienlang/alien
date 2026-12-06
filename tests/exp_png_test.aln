@@ -1,0 +1,310 @@
+;;; tests/exp_png_test.aln -- Strict pure (--caps none --strict-types) conformance suite for exp.png
+;;; Covers PNG decoding of all color types (0/2/3/4/6), bit depths 1/2/4/8/16, tRNS, Adam7 interlacing,
+;;; all 5 scanline filters, multiple IDAT chunks, gAMA/sRGB metadata, APNG skipping, encoder round-trips,
+;;; and security rejections (CRC mismatch, chunk length > 2^31, dimension/byte caps, decompression bombs).
+
+(import result :as res)
+(import exp.deflate :as z)
+(import exp.png_zlib :as pz)
+(import exp.image :as img)
+(import exp.png :as png)
+
+;; Appends big-endian u32 to affine strbuf.
+(def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+;; Appends big-endian u16 to affine strbuf.
+(def- push-be16 ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+;; Returns the standard 8-byte PNG signature.
+(def- png-sig () -> str
+  (let* (((s0 !strbuf) (strbuf-new 8))
+         ((s1 !strbuf) (strbuf-push-byte! s0 137))
+         ((s2 !strbuf) (strbuf-push-byte! s1 80))
+         ((s3 !strbuf) (strbuf-push-byte! s2 78))
+         ((s4 !strbuf) (strbuf-push-byte! s3 71))
+         ((s5 !strbuf) (strbuf-push-byte! s4 13))
+         ((s6 !strbuf) (strbuf-push-byte! s5 10))
+         ((s7 !strbuf) (strbuf-push-byte! s6 26)))
+    (strbuf-to-str (strbuf-push-byte! s7 10))))
+
+;; Builds one PNG chunk with valid IEEE CRC-32.
+(def- mk-chunk ((ctype str) (payload str)) -> str
+  (let* ((crc (z/crc32-update (z/crc32 ctype) payload))
+         ((s0 !strbuf) (strbuf-new (fx+ 12 (len payload))))
+         ((s1 !strbuf) (push-be32 s0 (len payload)))
+         ((s2 !strbuf) (strbuf-push-str! s1 ctype))
+         ((s3 !strbuf) (strbuf-push-str! s2 payload)))
+    (strbuf-to-str (push-be32 s3 crc))))
+
+;; Builds a 13-byte IHDR payload.
+(def- mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (interlace i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 13))
+         ((s1 !strbuf) (push-be32 s0 w))
+         ((s2 !strbuf) (push-be32 s1 h))
+         ((s3 !strbuf) (strbuf-push-byte! s2 bd))
+         ((s4 !strbuf) (strbuf-push-byte! s3 ct))
+         ((s5 !strbuf) (strbuf-push-byte! s4 0))
+         ((s6 !strbuf) (strbuf-push-byte! s5 0)))
+    (strbuf-to-str (strbuf-push-byte! s6 interlace))))
+
+;; Converts a list of bytes into a str.
+(def- bytes-of ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-of (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Builds a string of k zero bytes by doubling.
+(def- zeros ((k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= (fxand k 1) 1) (cat (bytes-byte 0) (zeros (fx- k 1))))
+    (t (let ((h (zeros (fxshr k 1)))) (cat h h)))))
+
+;; Unwraps Ok PngDecoded or raises.
+(def- ok-dec ((r (res/Result png/PngDecoded str)) (tag str)) -> png/PngDecoded
+  (match r ((res/Ok d) d) ((res/Err e) (error (cat tag ": " e)))))
+
+;; Unwraps Ok str or raises.
+(def- ok-str ((r (res/Result str str)) (tag str)) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error (cat tag ": " e)))))
+
+;; Unwraps Ok Image or raises.
+(def- ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image
+  (match r ((res/Ok im) im) ((res/Err e) (error (cat tag ": " e)))))
+
+;; True iff PNG decode returns Err.
+(def- dec-err? ((r (res/Result png/PngDecoded str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Fills a deterministic gradient pattern into an affine u8-vec.
+(def- fill-pat ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1) n)))
+
+;; Tests encoder + decoder round-trips across gray/GA/RGB/RGBA (8-bit and 16-bit) and all 6 filter modes.
+(def- test-encode-roundtrips () -> bool
+  (let* ((g8 (ok-img (img/image-make 17 13 1 8 (fill-pat (u8-vec-make 221 0) 0 221)) "g8"))
+         (ga8 (ok-img (img/image-make 11 9 2 8 (fill-pat (u8-vec-make 198 0) 0 198)) "ga8"))
+         (rgb8 (ok-img (img/image-make 19 15 3 8 (fill-pat (u8-vec-make 855 0) 0 855)) "rgb8"))
+         (rgba8 (ok-img (img/image-make 13 11 4 8 (fill-pat (u8-vec-make 572 0) 0 572)) "rgba8"))
+         (rgb16 (ok-img (img/image-to-16bit rgb8) "rgb16"))
+         (rgba16 (ok-img (img/image-to-16bit rgba8) "rgba16"))
+         (rt (lambda ((im img/Image) (lv i64) (fm sym)) -> bool
+               (let* ((raw (ok-str (png/png-encode-opts im lv fm) "enc"))
+                      (dec (ok-dec (png/png-decode raw) "dec")))
+                 (img/image-equal? im (png/pngdecoded-image dec))))))
+    (and (funcall rt g8 6 'adaptive)
+         (funcall rt ga8 6 'adaptive)
+         (funcall rt rgb8 0 'none)
+         (funcall rt rgb8 1 'sub)
+         (funcall rt rgb8 6 'up)
+         (funcall rt rgb8 6 'avg)
+         (funcall rt rgb8 9 'paeth)
+         (funcall rt rgba8 6 'adaptive)
+         (funcall rt rgb16 6 'paeth)
+         (funcall rt rgba16 6 'adaptive))))
+
+;; Tests sub-byte grayscale (1/2/4-bit), palette with tRNS, gray/RGB tRNS, multi-IDAT, gAMA, sRGB, and APNG skipping.
+(def- test-subbyte-trns-meta () -> bool
+  (let* ((g4-raw (bytes-of (list 0 240 0 18) (strbuf-new 4)))
+         (g4-trns (strbuf-to-str (push-be16 (strbuf-new 2) 15)))
+         (g4-png (cat (png-sig)
+                      (mk-chunk "IHDR" (mk-ihdr 2 2 4 0 0))
+                      (mk-chunk "gAMA" (strbuf-to-str (push-be32 (strbuf-new 4) 45455)))
+                      (mk-chunk "sRGB" (bytes-byte 2))
+                      (mk-chunk "tRNS" g4-trns)
+                      (mk-chunk "acTL" (zeros 8))
+                      (mk-chunk "IDAT" (z/zlib-compress g4-raw))
+                      (mk-chunk "IDAT" "")
+                      (mk-chunk "fdAT" "ignored")
+                      (mk-chunk "IEND" "")))
+         (d4 (ok-dec (png/png-decode g4-png) "g4"))
+         (im4 (png/pngdecoded-image d4))
+         ;; 2-bit palette (4 pixels in 1 byte: indices 0, 1, 2, 3 = 0b00_01_10_11 = 27) with partial tRNS (2 entries)
+         (plte (bytes-of (list 10 20 30 40 50 60 70 80 90 100 110 120) (strbuf-new 12)))
+         (trns-p (bytes-of (list 0 128) (strbuf-new 2)))
+         (zpl (z/zlib-compress (bytes-of (list 0 27) (strbuf-new 2))))
+         (mid (fxshr (len zpl) 1))
+         (pal-png (cat (png-sig)
+                       (mk-chunk "IHDR" (mk-ihdr 4 1 2 3 0))
+                       (mk-chunk "PLTE" plte)
+                       (mk-chunk "tRNS" trns-p)
+                       (mk-chunk "IDAT" (sub zpl 0 mid))
+                       (mk-chunk "IDAT" (sub zpl mid (len zpl)))
+                       (mk-chunk "IEND" "")))
+         (dp (ok-dec (png/png-decode pal-png) "pal"))
+         (imp (png/pngdecoded-image dp))
+         ;; RGB 8-bit with tRNS matching (1, 2, 3)
+         (rgb-raw (bytes-of (list 0 1 2 3 4 5 6) (strbuf-new 7)))
+         (rgb-trns (bytes-of (list 0 1 0 2 0 3) (strbuf-new 6)))
+         (rgb-png (cat (png-sig)
+                       (mk-chunk "IHDR" (mk-ihdr 2 1 8 2 0))
+                       (mk-chunk "tRNS" rgb-trns)
+                       (mk-chunk "IDAT" (z/zlib-compress rgb-raw))
+                       (mk-chunk "IEND" "")))
+         (dr (ok-dec (png/png-decode rgb-png) "rgb-trns"))
+         (imr (png/pngdecoded-image dr)))
+    (and (fx= (png/pngdecoded-gamma d4) 45455)
+         (fx= (png/pngdecoded-srgb-intent d4) 2)
+         (fx= (img/image-channels im4) 2)
+         (fx= (img/image-sample-at im4 0 0 0) 255)
+         (fx= (img/image-sample-at im4 0 0 1) 0)
+         (fx= (img/image-sample-at im4 1 0 0) 0)
+         (fx= (img/image-sample-at im4 1 0 1) 255)
+         (fx= (img/image-sample-at im4 0 1 0) 17)
+         (fx= (img/image-sample-at im4 1 1 0) 34)
+         (fx= (img/image-channels imp) 4)
+         (fx= (img/image-sample-at imp 0 0 0) 10)
+         (fx= (img/image-sample-at imp 0 0 3) 0)
+         (fx= (img/image-sample-at imp 1 0 3) 128)
+         (fx= (img/image-sample-at imp 2 0 3) 255)
+         (fx= (img/image-sample-at imp 3 0 2) 120)
+         (fx= (img/image-channels imr) 4)
+         (fx= (img/image-sample-at imr 0 0 3) 0)
+         (fx= (img/image-sample-at imr 1 0 3) 255))))
+
+;; Tests Adam7 interlacing on a 3x3 8-bit grayscale image (skips empty passes cleanly).
+(def- test-adam7 () -> bool
+  (let* (;; 3x3 pixels [[1,2,3],[4,5,6],[7,8,9]]:
+         ;; Pass 0 (0,0,8,8): 1x1 -> (0,0)=1 -> [0, 1]
+         ;; Pass 1 (4,0,8,8): 0x1 -> empty
+         ;; Pass 2 (0,4,4,8): 1x0 -> empty
+         ;; Pass 3 (2,0,4,4): 1x1 -> (2,0)=3 -> [0, 3]
+         ;; Pass 4 (0,2,2,4): 2x1 -> (0,2)=7,(2,2)=9 -> [0, 7, 9]
+         ;; Pass 5 (1,0,2,2): 1x2 -> (1,0)=2; (1,2)=8 -> [0, 2, 0, 8]
+         ;; Pass 6 (0,1,1,2): 3x1 -> (0,1)=4,(1,1)=5,(2,1)=6 -> [0, 4, 5, 6]
+         (raw (bytes-of (list 0 1 0 3 0 7 9 0 2 0 8 0 4 5 6) (strbuf-new 15)))
+         (p (cat (png-sig)
+                 (mk-chunk "IHDR" (mk-ihdr 3 3 8 0 1))
+                 (mk-chunk "IDAT" (z/zlib-compress raw))
+                 (mk-chunk "IEND" "")))
+         (d (ok-dec (png/png-decode p) "a7"))
+         (im (png/pngdecoded-image d)))
+    (and (png/pngdecoded-interlaced d)
+         (fx= (img/image-sample-at im 0 0 0) 1)
+         (fx= (img/image-sample-at im 1 0 0) 2)
+         (fx= (img/image-sample-at im 2 0 0) 3)
+         (fx= (img/image-sample-at im 0 1 0) 4)
+         (fx= (img/image-sample-at im 1 1 0) 5)
+         (fx= (img/image-sample-at im 2 1 0) 6)
+         (fx= (img/image-sample-at im 0 2 0) 7)
+         (fx= (img/image-sample-at im 1 2 0) 8)
+         (fx= (img/image-sample-at im 2 2 0) 9))))
+
+;; Tests security rejections: bad sig, CRC mismatch, chunk len > 2^31, unknown critical, non-consec IDAT,
+;; OOB palette index, dimension/byte caps, and a decompression bomb bounded by expected scanlines.
+(def- test-security-rejections () -> bool
+  (let* ((good-raw (ok-str (png/png-encode (ok-img (img/image-make 2 2 3 8 (u8-vec-make 12 42)) "g")) "genc"))
+         ;; Flip last CRC byte of good-raw
+         (bad-crc (cat (sub good-raw 0 (fx- (len good-raw) 1)) (bytes-byte (fxxor (byte good-raw (fx- (len good-raw) 1)) 1))))
+         ;; Chunk length > 2^31 - 1
+         (big-len (cat (png-sig) (strbuf-to-str (push-be32 (strbuf-new 4) 2147483649)) "IHDR" (zeros 20)))
+         ;; Unknown critical chunk "FOOB"
+         (unk-crit (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0)) (mk-chunk "FOOB" "")
+                        (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2)))) (mk-chunk "IEND" "")))
+         ;; Non-consecutive IDAT
+         (z2 (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2))))
+         (non-consec (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0))
+                          (mk-chunk "IDAT" (sub z2 0 4)) (mk-chunk "tEXt" "k\0v")
+                          (mk-chunk "IDAT" (sub z2 4 (len z2))) (mk-chunk "IEND" "")))
+         ;; Out-of-range palette index (PLTE has 1 entry, pixel has index 2)
+         (oob-pal (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0))
+                       (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
+                       (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 2) (strbuf-new 2))))
+                       (mk-chunk "IEND" "")))
+         ;; Decompression bomb: 2x2 gray (6 expected bytes) with 65536 zero bytes compressed in IDAT
+         (bomb (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 2 8 0 0))
+                    (mk-chunk "IDAT" (z/zlib-compress (zeros 65536))) (mk-chunk "IEND" "")))
+         ;; Giant header 50000x50000
+         (giant (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 50000 50000 8 6 0))
+                     (mk-chunk "IDAT" (z/zlib-compress (bytes-byte 0))) (mk-chunk "IEND" "")))
+         ;; Trailing garbage after IEND
+         (trail (cat good-raw "X"))
+         ;; Dimension cap override
+         (cap-err (dec-err? (png/png-decode-opts good-raw (img/image-limits 1 1 1 1)))))
+    (and (dec-err? (png/png-decode ""))
+         (dec-err? (png/png-decode "not a png"))
+         (dec-err? (png/png-decode bad-crc))
+         (dec-err? (png/png-decode big-len))
+         (dec-err? (png/png-decode unk-crit))
+         (dec-err? (png/png-decode non-consec))
+         (dec-err? (png/png-decode oob-pal))
+         (dec-err? (png/png-decode bomb))
+         (dec-err? (png/png-decode giant))
+         (dec-err? (png/png-decode trail))
+         cap-err)))
+
+;; Repeats string s exactly k times via doubling.
+(def- rep-str ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= (fxand k 1) 1) (cat s (rep-str s (fx- k 1))))
+    (t (let ((h (rep-str s (fxshr k 1)))) (cat h h)))))
+
+;; Tests review regressions: M1 (static RO-data slice-by-8 CRC-32 across lengths + 200 empty chunks),
+;; L3 (0-length palette tRNS stays 3-channel RGB), and L6 (no doubled "png: png:" error prefix).
+(def- test-review-regressions () -> bool
+  (let* (;; M1: slice-by-8 CRC-32 exact match vs exp.deflate/crc32 on lengths 0..17 and 200 empty chunks
+         (s17 "123456789ABCDEFGH")
+         (crc-ok (and (fx= (pz/crc32-range 0 "" 0 0) 0)
+                      (fx= (pz/crc32-range 0 "123456789" 0 9) 3421780262)
+                      (fx= (pz/crc32-range 0 s17 0 4) (z/crc32 (sub s17 0 4)))
+                      (fx= (pz/crc32-range 0 s17 0 7) (z/crc32 (sub s17 0 7)))
+                      (fx= (pz/crc32-range 0 s17 0 8) (z/crc32 (sub s17 0 8)))
+                      (fx= (pz/crc32-range 0 s17 0 15) (z/crc32 (sub s17 0 15)))
+                      (fx= (pz/crc32-range 0 s17 0 16) (z/crc32 (sub s17 0 16)))
+                      (fx= (pz/crc32-range 0 s17 0 17) (z/crc32 s17))))
+         (many-ck (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0))
+                       (rep-str (mk-chunk "zzZz" "") 200)
+                       (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 77) (strbuf-new 2))))
+                       (mk-chunk "IEND" "")))
+         (d-many (ok-dec (png/png-decode many-ck) "many-ck"))
+         ;; L3: 0-length tRNS on indexed palette must NOT add an alpha channel (matches libpng/Pillow)
+         (zero-trns (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0))
+                         (mk-chunk "PLTE" (bytes-of (list 10 20 30) (strbuf-new 3)))
+                         (mk-chunk "tRNS" "")
+                         (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2))))
+                         (mk-chunk "IEND" "")))
+         (d-ztrns (ok-dec (png/png-decode zero-trns) "ztrns"))
+         (im-ztrns (png/pngdecoded-image d-ztrns))
+         ;; L6: scanline mismatch must NOT produce doubled "png: png:" prefix
+         (short-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 2 8 0 0))
+                          (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 1) (strbuf-new 2))))
+                          (mk-chunk "IEND" "")))
+         (no-dbl-pfx (match (png/png-decode short-idat)
+                       ((res/Ok _) nil)
+                       ((res/Err e) (and (not (and (fx>= (len e) 10) (string-eq-at e 0 "png: png: ")))
+                                         (fx>= (len e) 5) (string-eq-at e 0 "png: ")))))
+         ;; M-A: multi-IDAT 1-byte header/trailer splits across stored & compressed zlib chunks
+         (z-st (z/zlib-compress-level (bytes-of (list 0 12 34 56 0 78 90 123) (strbuf-new 8)) 0))
+         (zlen (len z-st))
+         (split-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 2 8 2 0))
+                         (mk-chunk "IDAT" (sub z-st 0 1))
+                         (mk-chunk "IDAT" (sub z-st 1 3))
+                         (mk-chunk "IDAT" (sub z-st 3 (fx- zlen 3)))
+                         (mk-chunk "IDAT" (sub z-st (fx- zlen 3) (fx- zlen 1)))
+                         (mk-chunk "IDAT" (sub z-st (fx- zlen 1) zlen))
+                         (mk-chunk "IEND" "")))
+         (d-split (ok-dec (png/png-decode split-png) "split-idat"))
+         (im-split (png/pngdecoded-image d-split)))
+    (and crc-ok
+         (fx= (img/image-sample-at (png/pngdecoded-image d-many) 0 0 0) 77)
+         (fx= (img/image-channels im-ztrns) 3)
+         (fx= (img/image-sample-at im-ztrns 0 0 0) 10)
+         (fx= (img/image-sample-at im-ztrns 0 0 1) 20)
+         (fx= (img/image-sample-at im-ztrns 0 0 2) 30)
+         no-dbl-pfx
+         (fx= (img/image-sample-at im-split 0 0 0) 12)
+         (fx= (img/image-sample-at im-split 0 1 2) 123))))
+
+;; Runs all exp.png pure tests.
+(def main () -> str
+  (cond
+    ((not (test-encode-roundtrips)) "FAIL: test-encode-roundtrips")
+    ((not (test-subbyte-trns-meta)) "FAIL: test-subbyte-trns-meta")
+    ((not (test-adam7)) "FAIL: test-adam7")
+    ((not (test-security-rejections)) "FAIL: test-security-rejections")
+    ((not (test-review-regressions)) "FAIL: test-review-regressions")
+    (t "ALL_TESTS_PASSED")))

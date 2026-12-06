@@ -5315,12 +5315,18 @@ fn xa_air_rt_pal_ffi_json_entry() -> Val {
                             ],
                             0
                         ],
-                        vec![sym("<="), sym("wd"), 0],
-                        vec![sym("<="), sym("ws"), 0],
+                        vec![
+                            sym("<"),
+                            vec![
+                                sym("or"),
+                                vec![sym("or"), vec![sym("-"), sym("wd"), 8], sym("wd")],
+                                vec![sym("or"), vec![sym("-"), sym("ws"), 8], sym("ws")]
+                            ],
+                            0
+                        ],
                         vec![sym("u>"), sym("wo"), sym("wc")],
-                        vec![sym("u>"), sym("wc"), 2147483648],
-                        vec![sym("u>"), sym("wl"), sym("we")],
-                        vec![sym("u>"), sym("we"), 2147483648]
+                        vec![sym("u>="), vec![sym("or"), sym("wc"), sym("we")], 2147483648],
+                        vec![sym("u>"), sym("wl"), sym("we")]
                     ],
                     vec![
                         sym("tailcall"),
@@ -5736,8 +5742,15 @@ fn xa_air_rt_pal_ffi_parse_i64_routines() -> Val {
                                     ],
                                     0
                                 ],
-                                vec![sym("<="), sym("ws"), 0],
-                                vec![sym("<="), sym("wo"), 0],
+                                vec![
+                                    sym("<"),
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("or"), vec![sym("-"), sym("ws"), 8], sym("ws")],
+                                        vec![sym("or"), vec![sym("-"), sym("wo"), 8], sym("wo")]
+                                    ],
+                                    0
+                                ],
                                 vec![sym("u>"), sym("wp"), sym("we")],
                                 vec![sym("u>"), sym("we"), 2147483648],
                                 vec![sym("<="), sym("wf"), vec![sym("-"), 0, sym("wo")]]
@@ -6403,8 +6416,15 @@ fn xa_air_rt_pal_ffi_parse_f64_routines() -> Val {
                             ],
                             0
                         ],
-                        vec![sym("<="), sym("ws"), 0],
-                        vec![sym("<="), sym("wo"), 0],
+                        vec![
+                            sym("<"),
+                            vec![
+                                sym("or"),
+                                vec![sym("or"), vec![sym("-"), sym("ws"), 8], sym("ws")],
+                                vec![sym("or"), vec![sym("-"), sym("wo"), 8], sym("wo")]
+                            ],
+                            0
+                        ],
                         vec![sym("u>"), sym("wp"), sym("we")],
                         vec![sym("u>"), sym("we"), 2147483648],
                         vec![sym("<="), sym("wf"), vec![sym("-"), 0, sym("wo")]]

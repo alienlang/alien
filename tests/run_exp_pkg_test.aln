@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -59,7 +59,7 @@
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln), unclosed-fence list item regressions (tests/exp_markdown_open_fence_test.aln), and the 16 MB inline-syntax bound (tests/exp_markdown_mem_test.aln).
 ;;;   semver   exp.semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
-;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the tiny-chunk encoder bound (tests/exp_http1_mem_test.aln).
+;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the tiny-chunk and 500k-trailer format heap bounds (tests/exp_http1_mem_test.aln).
 ;;;   csv      exp.csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   template exp.template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
 ;;;   glob     exp.glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
@@ -90,7 +90,9 @@
 ;;;         (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the native 50k-op and bomb gates.
 ;;;   cron     exp.cron pure Vixie/Quartz cron and RFC 5545 RRULE engine (--strict-types --caps none), AArch64 -O2 under
 ;;;         qemu-aarch64, and the 100k pair, <1 ms bomb, <30 ms per-search budget and <600 ms 100k-listing gates.
-;;;   ml       exp.ml checkpoint (safetensors) packers and the u8-vec byte packer bound (tests/exp_ml_mem_test.aln).
+;;;   ml       exp.ml checkpoint (safetensors) R59/R61 regression suite (tests/exp_ml_ckpt_r59_test.aln, all modes +
+;;;            AArch64 -O2 under qemu-aarch64) and the checkpoint/JSON-escape/transposed-view/u8-vec heap bounds
+;;;            (tests/exp_ml_mem_test.aln).
 ;;;   unicode  exp.unicode (UCD 16.0.0) strict zero-capability compile, the UCD conformance and unit suite in every mode
 ;;;         and AArch64 -O2 under qemu-aarch64, the Python unicodedata cross-check ([SKIP] without a supported
 ;;;         python3) and the native 1 MiB throughput and hostile-input gates.
@@ -105,6 +107,9 @@
 ;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln) and the round-56 zone-map
 ;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
 ;;;            both --strict-types --caps none, every mode plus AArch64 -O2 under qemu-aarch64.
+;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
+;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
+;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1169,25 +1174,50 @@
 (def markdown-mem-cases ()
   (list "md-lt" "md-escapes" "md-entities" "md-brackets" "md-bracket-tail" "md-images"))
 
-;; Case functions of tests/exp_http1_mem_test.aln: 8 MB through http-encode-chunked with 1- and 16-byte chunks.
+;; Case functions of tests/exp_http1_mem_test.aln: 8 MB through http-encode-chunked with 1- and 16-byte chunks and
+;; 500k trailers through http-format-response-obj (tight 16 MiB PEAK_LIVE bound for the exact-size strbuf path).
 (def http1-mem-cases ()
-  (list "h1-chunk-1" "h1-chunk-16-trailers"))
+  (list "h1-chunk-1" "h1-chunk-16-trailers" (cons "h1-fmt-trailers" (mem-limits 16777216 402653184 163840))))
 
 ;; Case functions of tests/exp_lsp_mem_test.aln: 8 MB of percent escapes through pct-decode and uri-to-path.
 (def lsp-mem-cases ()
   (list "lsp-pct-decode" "lsp-uri-to-path"))
 
-;; Case functions of tests/exp_ml_mem_test.aln: safetensors packers per dtype and the 32 MB u8-vec byte packer. The
-;; 8M-element u8 and bool cases also hold the 8M-element tensor itself, so they get a higher live and RSS bound.
+;; Case functions of tests/exp_ml_mem_test.aln: safetensors packers per dtype, the 32 MB u8-vec byte packer,
+;; escape-heavy metadata decoding (32 MiB PEAK_LIVE cap), and 1000x1000 transposed f64 view encoding (80 MiB PEAK_LIVE
+;; cap). The 8M-element u8 and bool cases also hold the 8M-element tensor itself, so they get a higher live and RSS
+;; bound.
 (def ml-mem-cases ()
   (list "ml-f64" "ml-i64" "ml-i32" "ml-f16" "ml-bf16" (cons "ml-u8" (mem-limits 134217728 6442450944 229376))
-        (cons "ml-bool" (mem-limits 134217728 6442450944 229376)) "ml-u8-bytes"))
+        (cons "ml-bool" (mem-limits 134217728 6442450944 229376)) "ml-u8-bytes"
+        (cons "ml-json-escapes" (mem-limits 33554432 6442450944 163840))
+        (cons "ml-transposed-f64" (mem-limits 83886080 6442450944 163840))))
 
-;; Section ml: the exp.ml checkpoint (safetensors) packer and u8-vec byte packer heap bound (each
+;; Builds tests/exp_ml_ckpt_r59_test.aln for AArch64 at -O2 and runs it under qemu-aarch64 when available.
+(def run-ml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_ml_ckpt_r59 aarch64 -O2: qemu-aarch64 not found")
+        tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_ml_ckpt_r59_a64"))
+             (t1 (run-marker-check repo-dir "exp_ml_ckpt_r59 build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
+                         "tests/exp_ml_ckpt_r59_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_ml_ckpt_r59 aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section ml: exp.ml.ckpt audit R59 regressions (all modes + AArch64) and the checkpoint/u8-vec heap bounds (each
 ;; tests/exp_ml_mem_test.aln case in its own process; default caps, since exp.ml.ckpt imports exp.sh).
 (def run-ml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (run-peak-live-cases repo-dir alien tmp-dir "exp_ml_mem" "tests/exp_ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
-    (mem-limits 100663296 6442450944 163840) (list 'o1 'o2) tally))
+  (->> tally
+    (run-modes repo-dir alien "exp_ml_ckpt_r59" "tests/exp_ml_ckpt_r59_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+    (run-ml-a64 repo-dir alien tmp-dir)
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_ml_mem" "tests/exp_ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
+      (mem-limits 100663296 6442450944 163840) (list 'o1 'o2))))
 
 ;; Builds the exp.toml suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-toml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -1749,10 +1779,47 @@
       (list "--strict-types" "--caps" "none") "DW_R56_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r56" "tests/dw/dw_r56_regress_test.aln")))
 
-;; Runs the selected experimental test section and returns the (pass . fail) tally.
-(def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
+;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.
+(def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.png compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/png.aln"
+        "--bin" (sh/path-join tmp-dir "png_core")) nil nil)
+    (run-modes repo-dir alien "exp_png --strict-types --caps none" "tests/exp_png_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_png" "tests/exp_png_test.aln")
+    (run-modes repo-dir alien "exp_image_scale PNG fixtures, 100 MiB bomb, H2 >256 MiB Adam7, M-A >64 MiB IDAT"
+      "tests/exp_image_scale_test.aln"
+      (list "--strict-types" "--caps" "io,fs" "--args" (cat "(\"png:" tmp-dir "\")")) "PNG_SCALE_OK" (list 'o2))))
+
+;; Section jpeg: zero-caps strict compile of exp.jpeg, pure suite across all modes and AArch64, plus fixture/bomb/scale gate.
+(def run-jpeg ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.jpeg compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/jpeg.aln"
+        "--bin" (sh/path-join tmp-dir "jpeg_core")) nil nil)
+    (run-modes repo-dir alien "exp_jpeg --strict-types --caps none" "tests/exp_jpeg_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_jpeg" "tests/exp_jpeg_test.aln")
+    (run-modes repo-dir alien "exp_image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates"
+      "tests/exp_image_scale_test.aln"
+      (list "--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (list 'o2))))
+
+;; Section image: zero-caps strict compile of exp.image, pure suite across all modes and AArch64, plus resize/normalize scale gate.
+(def run-image ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.image compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/image.aln"
+        "--bin" (sh/path-join tmp-dir "image_core")) nil nil)
+    (run-modes repo-dir alien "exp_image --strict-types --caps none" "tests/exp_image_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_image" "tests/exp_image_test.aln")
+    (run-modes repo-dir alien "exp_image_scale resize, normalize, and PNM scale gate" "tests/exp_image_scale_test.aln"
+      (list "--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (list 'o2))))
+
+;; Runs the selected experimental test section and updates tally.
+(def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
-         (t0 (cons 0 0))
          (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir t0) t0))
          (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
          (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien tmp-dir t2) t2))
@@ -1798,18 +1865,43 @@
          (t43 (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42))
          (t44 (if (or all-p (equal section "thrift")) (run-thrift repo-dir alien tmp-dir t43) t43))
          (t45 (if (or all-p (equal section "snappy")) (run-snappy repo-dir alien tmp-dir t44) t44))
-         (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45) t45)))
-    (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46)))
+         (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45) t45))
+         (t47 (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46))
+         (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
+         (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48) t48)))
+    (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49)))
 
-;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
+;; Valid CLI section names accepted by run_exp_pkg_test.aln.
+(def valid-sections ()
+  (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto"
+        "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
+        "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
+        "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
+        "png" "jpeg" "image"))
+
+;; True iff every section argument in xs is a recognized section name.
+(def all-valid-sections-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (member (car xs) (valid-sections))) nil)
+    (t (all-valid-sections-p (cdr xs)))))
+
+;; Runs each section name in xs sequentially, accumulating the (pass . fail) tally.
+(def run-sections (repo-dir alien tmp-dir xs tally) (!io !fs !exec)
+  (if (null xs)
+    tally
+    (run-sections repo-dir alien tmp-dir (cdr xs) (run-suite-into repo-dir alien tmp-dir (car xs) tally))))
+
+;; Entry point locating alien, running the requested exp suite section(s), cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
-         (section (if (pairp args) (car args) "all"))
+         (sections (if (pairp args) args (list "all")))
+         (label (string-join sections ","))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw")))
+      ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
@@ -1826,8 +1918,8 @@
                (progn
                  (print-err "Error: failed to create temporary directory")
                  1)
-               (let* ((_h (print (cat "=== Running exp test suites (" section ") with " alien " ===")))
-                      (tally (run-suite repo-dir alien tmp-dir section))
+               (let* ((_h (print (cat "=== Running exp test suites (" label ") with " alien " ===")))
+                      (tally (run-sections repo-dir alien tmp-dir sections (cons 0 0)))
                       (_rm (sh/rm-rf tmp-dir))
                       (p-cnt (car tally))
                       (f-cnt (cdr tally)))

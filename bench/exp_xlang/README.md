@@ -73,6 +73,23 @@ Process times include startup, the input read and page faults, which were slow o
 
 "Before" is `exp.unicode` as first merged. Each operation reads UTF-8 one 32-bit word at a time and tests two-, three- and four-byte sequences straight from the word against generated bit sets. NFC, `nfc?` and grapheme counting therefore lead ICU, the Rust crates and Go, and `nfc?` leads CPython, whose C code walks a fixed-width code point array. Uppercasing is bound by one string-builder call per changed code point, because Alien has no bulk ASCII uppercase primitive. Recomposition (`nfc-from-nfd`) still runs the general segment path.
 
+## Zstandard and LZ4 decode rows
+
+`--only codecs` runs all 15 decode rows, or use a single key such as `zstd-3-json` or `lz4-12-text`. The three source corpora are the existing log text, parcel JSON and generated binary. The untimed fixture phase uses `zstd -T1 --check` at levels 1, 3 and 19, and `lz4 -BI -B7 --content-size` at levels 1 and 12 (LZ4HC). The CLI version, compressed size and input digest are recorded. The uncompressed size, full SHA-256 and bounded sample are pinned in `goldens.json`, independent of the installed encoder version. Every eligible decoder reads the same frame bytes and must produce the pinned output before timing.
+
+The C comparator loads `libzstd.so.1` or `liblz4.so.1` at runtime. It uses `ZSTD_decompress` and `LZ4F_decompress` respectively; the latter includes frame headers and checksums, unlike timing `LZ4_decompress_safe` on a raw block. The Rust `zstd` crate also uses libzstd (bundled by `zstd-sys`), whereas Go `klauspost/compress` and Rust `lz4_flex` are independent implementations. Configure the optional Go and Rust arms explicitly, for example:
+
+```sh
+scratch=$(mktemp -d)
+(cd bench/exp_xlang/codec_go && CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$scratch/go-codecs" .)
+cargo build --locked --release --manifest-path bench/exp_xlang/codec_rust/Cargo.toml --target-dir "$scratch/rust"
+EXP_XLANG_GO_CODECS="$scratch/go-codecs" \
+  EXP_XLANG_RUST_CODECS="$scratch/rust/release/exp-xlang-codec-reference" \
+  build/alien-run -O2 bench/exp_xlang/run.aln --only codecs --reps 9 --out "$scratch/results.json"
+```
+
+The runner does not download packages. Missing encoders or comparators appear as `[SKIP]`, not passes. The checked-in historical results snapshot predates these rows.
+
 ## Comparators and skips
 
 Alien uses `-O2` and `lib/exp`; C uses `cc -std=c11 -O2` and libc, with POSIX ERE from libc. The handwritten C comparators cover the benchmark dialects, not every validation feature of a production JSON, CSV or URL library. Rust uses `rustc -O` with no crates. It round-trips its own Base64 output without validating the encoded input and materializes CSV fields into a flat byte buffer instead of a vector of row vectors. Go uses only its standard library, with cgo and module downloads disabled. Node requires `/usr/bin/node` version 24 and does not implement CSV; CPython uses `/usr/bin/python3 -I`. Erlang uses OTP standard modules and does not implement CSV; its JSON arm needs OTP 27+. C and Rust do not implement DEFLATE. A missing tool or unsupported pair is printed as `[SKIP]` and recorded separately from a failed arm.

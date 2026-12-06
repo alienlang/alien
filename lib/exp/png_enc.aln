@@ -1,0 +1,177 @@
+;;; lib/exp/png_enc.aln -- Pure PNG encoder (8-bit and 16-bit gray, gray-alpha, RGB, RGBA, adaptive row filtering, zlib)
+;;; Internal shard imported by exp.png; compiles with --caps none --strict-types.
+
+(module exp.png_enc
+  (export png-encode-raw)
+
+  (import result :as res)
+  (import exp.deflate :as z)
+  (import exp.image_ops :as ops)
+
+  ;; Absolute value of a fixnum.
+  (def- iabs ((x i64)) -> i64
+    (if (fx< x 0) (fx- 0 x) x))
+
+  ;; Signed magnitude cost of a filtered byte b in 0..255 (libpng minimum-sum-of-abs heuristic).
+  (def- byte-cost ((b i64)) -> i64
+    (if (fx< b 128) b (fx- 256 b)))
+
+  ;; PNG spec Paeth predictor.
+  (def- paeth ((a i64) (b i64) (c i64)) -> i64
+    (let* ((p (fx- (fx+ a b) c))
+           (pa (iabs (fx- p a)))
+           (pb (iabs (fx- p b)))
+           (pc (iabs (fx- p c))))
+      (cond
+        ((and (fx<= pa pb) (fx<= pa pc)) a)
+        ((fx<= pb pc) b)
+        (t c))))
+
+  ;; Computes one filtered byte at column i for filter type ft (0..4).
+  (def- filt-byte ((ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                   (i i64) (bpp i64)) -> i64
+    (let ((x (u8-vec-ref cur (fx+ coff i))))
+      (cond
+        ((fx= ft 0) x)
+        ((fx= ft 1)
+         (let ((a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0)))
+           (fxand (fx- x a) 255)))
+        ((fx= ft 2)
+         (let ((b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0)))
+           (fxand (fx- x b) 255)))
+        ((fx= ft 3)
+         (let ((a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
+               (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0)))
+           (fxand (fx- x (fxshr (fx+ a b) 1)) 255)))
+        (t (let ((a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
+                 (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0))
+                 (c (if (and has-prev (fx>= i bpp)) (u8-vec-ref prev (fx+ poff (fx- i bpp))) 0)))
+             (fxand (fx- x (paeth a b c)) 255))))))
+
+  ;; Scores filter type ft across row bytes i..n, stopping early once acc >= best.
+  (def- score-filter ((ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                      (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
+    (cond
+      ((fx>= acc best) acc)
+      ((fx>= i n) acc)
+      (t (score-filter ft cur coff prev poff has-prev (fx+ i 1) n bpp
+                       (fx+ acc (byte-cost (filt-byte ft cur coff prev poff has-prev i bpp))) best))))
+
+  ;; Picks the filter type 0..4 minimizing sum of absolute signed bytes for one row.
+  (def- pick-best-filter ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                          (rb i64) (bpp i64) (ft i64) (best-ft i64) (best-cost i64)) -> i64
+    (if (fx>= ft 5)
+      best-ft
+      (let ((c (score-filter ft cur coff prev poff has-prev 0 rb bpp 0 best-cost)))
+        (if (fx< c best-cost)
+          (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) ft c)
+          (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) best-ft best-cost)))))
+
+  ;; Pushes filtered row bytes (0..n) for chosen filter type ft into affine strbuf sb.
+  (def- push-filt-row ((sb !strbuf) (ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
+                       (has-prev bool) (i i64) (n i64) (bpp i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (push-filt-row (strbuf-push-byte! sb (filt-byte ft cur coff prev poff has-prev i bpp))
+                     ft cur coff prev poff has-prev (fx+ i 1) n bpp)))
+
+  ;; Filters all h scanlines into affine strbuf sb according to filter-mode (-1 = adaptive, 0..4 = fixed).
+  (def- filter-all-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                         (bpp i64) (fmode i64) (y i64) (h i64)) -> str
+    (if (fx>= y h)
+      (strbuf-to-str sb)
+      (let* ((cr (ops/row-u8-ref bytes chunks crows rb y))
+             (hp (fx> y 0))
+             (pr (if hp (ops/row-u8-ref bytes chunks crows rb (fx- y 1)) cr))
+             (ft (if (fx< fmode 0)
+                   (pick-best-filter (car cr) (cdr cr) (car pr) (cdr pr) hp rb bpp 0 0 922337203685477580)
+                   fmode))
+             ((s1 !strbuf) (strbuf-push-byte! sb ft))
+             ((s2 !strbuf) (push-filt-row s1 ft (car cr) (cdr cr) (car pr) (cdr pr) hp 0 rb bpp)))
+        (filter-all-rows s2 bytes chunks crows rb bpp fmode (fx+ y 1) h))))
+
+  ;; Appends a big-endian 32-bit unsigned integer to affine strbuf sb.
+  (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s3 (fxand v 255))))
+
+  ;; Appends one complete PNG chunk (length + 4-byte type + payload + CRC-32) to affine strbuf sb.
+  (def- push-chunk ((sb !strbuf) (ctype str) (payload str)) -> !strbuf
+    (let* ((crc (z/crc32-update (z/crc32 ctype) payload))
+           ((s1 !strbuf) (push-be32 sb (len payload)))
+           ((s2 !strbuf) (strbuf-push-str! s1 ctype))
+           ((s3 !strbuf) (strbuf-push-str! s2 payload)))
+      (push-be32 s3 crc)))
+
+  ;; Builds the 13-byte IHDR payload.
+  (def- make-ihdr ((w i64) (h i64) (depth i64) (ct i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-new 13))
+           ((s1 !strbuf) (push-be32 s0 w))
+           ((s2 !strbuf) (push-be32 s1 h))
+           ((s3 !strbuf) (strbuf-push-byte! s2 depth))
+           ((s4 !strbuf) (strbuf-push-byte! s3 ct))
+           ((s5 !strbuf) (strbuf-push-byte! s4 0))
+           ((s6 !strbuf) (strbuf-push-byte! s5 0)))
+      (strbuf-to-str (strbuf-push-byte! s6 0))))
+
+  ;; PNG 8-byte file signature.
+  (def- png-sig () -> str
+    (let* (((s0 !strbuf) (strbuf-new 8))
+           ((s1 !strbuf) (strbuf-push-byte! s0 137))
+           ((s2 !strbuf) (strbuf-push-byte! s1 80))
+           ((s3 !strbuf) (strbuf-push-byte! s2 78))
+           ((s4 !strbuf) (strbuf-push-byte! s3 71))
+           ((s5 !strbuf) (strbuf-push-byte! s4 13))
+           ((s6 !strbuf) (strbuf-push-byte! s5 10))
+           ((s7 !strbuf) (strbuf-push-byte! s6 26)))
+      (strbuf-to-str (strbuf-push-byte! s7 10))))
+
+  ;; Maps filter mode symbol to integer (-1 adaptive, 0..4 fixed, -2 invalid).
+  (def- parse-filter-mode ((mode sym)) -> i64
+    (cond
+      ((eq mode 'adaptive) -1)
+      ((eq mode 'none) 0)
+      ((eq mode 'sub) 1)
+      ((eq mode 'up) 2)
+      ((eq mode 'avg) 3)
+      ((eq mode 'paeth) 4)
+      (t -2)))
+
+  ;; Maps colorspace to PNG color type (0/2/4/6), or -1 if unsupported (e.g., CMYK).
+  (def- cs-to-png-ct ((cs sym)) -> i64
+    (cond
+      ((eq cs 'gray) 0)
+      ((eq cs 'rgb) 2)
+      ((eq cs 'gray-alpha) 4)
+      ((eq cs 'rgba) 6)
+      (t -1)))
+
+  ;; Encodes an image buffer to PNG bytes (<= 64 MiB), using filter-mode and deflate level (0..9).
+  (def png-encode-raw ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
+                       (crows i64) (level i64) (filter-mode sym)) -> (res/Result str str)
+    (let ((ct (cs-to-png-ct cs))
+          (fmode (parse-filter-mode filter-mode)))
+      (cond
+        ((fx< ct 0) (res/Err "png: encoder supports gray, gray-alpha, rgb, and rgba only"))
+        ((not (or (fx= depth 8) (fx= depth 16))) (res/Err "png: encoder supports depth 8 or 16 only"))
+        ((fx< fmode -1) (res/Err "png: invalid filter mode (expected 'adaptive, 'none, 'sub, 'up, 'avg, or 'paeth)"))
+        ((or (fx<= w 0) (fx<= h 0) (fx> w 2147483647) (fx> h 2147483647))
+         (res/Err "png: invalid dimensions for PNG encoding"))
+        (t (let* ((bpp (fx* ch (fxshr depth 3)))
+                  (rb (fx* w bpp))
+                  (raw-row (fx+ 1 rb)))
+             (if (fx> h (fx/ 67084288 raw-row))
+               (res/Err "png: filtered image exceeds 64 MiB encoder buffer limit")
+               (let* ((filtered (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode 0 h))
+                      (zdata (z/zlib-compress-level filtered level))
+                      (out-len (fx+ 57 (len zdata))))
+                 (if (fx> out-len 67108864)
+                   (res/Err "png: encoded PNG exceeds 64 MiB string limit")
+                   (let* (((sb0 !strbuf) (strbuf-new out-len))
+                          ((sb1 !strbuf) (strbuf-push-str! sb0 (png-sig)))
+                          ((sb2 !strbuf) (push-chunk sb1 "IHDR" (make-ihdr w h depth ct)))
+                          ((sb3 !strbuf) (push-chunk sb2 "IDAT" zdata))
+                          ((sb4 !strbuf) (push-chunk sb3 "IEND" "")))
+                     (res/Ok (strbuf-to-str sb4))))))))))))

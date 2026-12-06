@@ -78,10 +78,9 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln c
 # CLI driver.
 # Linker forms are assembled in their original order, from the scope scanner through the CLI driver.
 XAO_LINKER_MODULES := tools/link/xa_xao_scope.aln tools/xao_linker/xa_xao_objects.aln tools/xao_linker/xa_xao_elf.aln tools/xao_linker/xa_xao_interfaces.aln tools/xao_linker/xa_xao_build.aln tools/xao_linker/xa_xao_self_test.aln tools/xao_linker/xa_xao_cli.aln tools/xa_xao_linker.aln
-# alien-eval source shards, in concatenation order: the module-scope scanner shard, the driver (every macro
-# and the reader, evaluator and CLI the later shards build on), the word-builtin handlers, then the Wave-T12
-# shards and suites.
-EVAL_MODULES := tools/eval/xa_eval_scope.aln tools/xa_eval_ext.aln tools/eval/xa_eval_word.aln tools/eval/xa_eval_t12.aln tools/eval/xa_eval_t11_tests.aln tools/eval/xa_eval_t12_tests.aln
+# alien-eval source shards, in concatenation order: scope scanner, reference evaluator, CLI driver,
+# word builtins, then the later language features and their suites.
+EVAL_MODULES := tools/eval/xa_eval_scope.aln tools/eval/xa_eval_core.aln tools/eval/xa_eval_control.aln tools/eval/xa_eval_types.aln tools/eval/xa_eval_traits.aln tools/eval/xa_eval_hot.aln tools/eval/xa_eval_builtins.aln tools/eval/xa_eval_modules.aln tools/eval/xa_eval_validate.aln tools/eval/xa_eval_match.aln tools/eval/xa_eval_dispatch.aln tools/eval/xa_eval_tests_a.aln tools/eval/xa_eval_tests_b.aln tools/xa_eval_ext.aln tools/eval/xa_eval_word.aln tools/eval/xa_eval_t12.aln tools/eval/xa_eval_t11_tests.aln tools/eval/xa_eval_t12_tests.aln
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
 # alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
 # compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
@@ -469,11 +468,9 @@ build/xa_xao_linker_all.aln: $(XAO_LINKER_MODULES) Makefile | build
 build/alien-link: build/xa_xao_linker_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-# alien-eval is split across the tools/eval/xa_eval_scope.aln module-scope scanner, the
-# tools/xa_eval_ext.aln driver (which defines every macro and the reader, evaluator and CLI the later
-# shards build on) and the Wave-T12 tools/eval/*.aln shards. They are concatenated in EVAL_MODULES order,
-# with one newline between shards, into the gitignored build/xa_eval_all.aln, which is the first
-# prerequisite so the tool cache key covers all shards.
+# EVAL_MODULES preserves source order so macros precede their uses, including xae-def-b* in xa_eval_word.aln.
+# Keep tests/multi_target/macos_host_test.aln's Make-free assembly in the same order. The gitignored
+# build/xa_eval_all.aln is the first prerequisite so the tool cache key covers all shards.
 build/xa_eval_all.aln: $(EVAL_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_eval_all.XXXXXX); \
 	trap 'rm -f -- "$$tmp"' EXIT; \
