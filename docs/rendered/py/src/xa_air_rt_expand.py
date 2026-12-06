@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -118,9 +118,12 @@ def xa_air_rt_s_small_p(k):
         (al_bool((not f64p(k))) and (al_bool((k >= -2147483648)) and al_bool((k <= 2147483647))))
     )
 
-# Records fact a - b <= c, dropping trivial or oversized facts and keeping only the tightest c per (a, b).
+# Records the tightest fact per pair. Bounds relative to zero may describe the entire signed range.
 def xa_air_rt_s_fact_add(fs, a, b, c):
-    if (not al_truthy(xa_air_rt_s_small_p(c))):
+    if (not (al_truthy(xa_air_rt_s_small_p(c)) or
+        ((al_equal(a, xa_air_rt_s_zero()) or al_equal(b, xa_air_rt_s_zero())) and
+            (c >= -9223372036854775808) and
+            (c <= 9223372036854775808)))):
         return fs
     elif (al_equal(a, b) and (c >= 0)):
         return fs
@@ -443,8 +446,7 @@ def xa_air_rt_s_flow_syms(stk, acc):
     else:
         return xa_air_rt_s_flow_syms(tail(stk), acc)
 
-# Collects the symbols a value can be a linear alias of: locals and slices of (len s) reached through +, -
-# and the arms of an if-expression (other operators and loads cannot alias an index for the prover).
+# Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
 def xa_air_rt_s_value_syms(stk, acc):
     if (stk is None):
         return acc
@@ -454,7 +456,8 @@ def xa_air_rt_s_value_syms(stk, acc):
             return xa_air_rt_s_value_syms(tail(stk), (acc if ((x is None) or al_truthy(xa_air_rt_in_list_p(x, acc))) else cons(x, acc)))
         elif (al_truthy(xa_air_rt_s_form_p(x, 2)) and al_eq(head(x), sym("len"))):
             return xa_air_rt_s_value_syms(cons(nth(1, x), tail(stk)), acc)
-        elif (al_truthy(xa_air_rt_s_form_p(x, 3)) and (al_eq(head(x), sym("+")) or al_eq(head(x), sym("-")))):
+        elif (al_truthy(xa_air_rt_s_form_p(x, 3)) and
+            al_truthy(xa_air_rt_in_list_p(head(x), [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("shr")]))):
             return xa_air_rt_s_value_syms(cons(nth(1, x), cons(nth(2, x), tail(stk))), acc)
         elif (al_truthy(xa_air_rt_s_form_p(x, 4)) and al_eq(head(x), sym("if"))):
             return xa_air_rt_s_value_syms(cons(nth(2, x), cons(nth(3, x), tail(stk))), acc)
@@ -731,33 +734,35 @@ def xa_air_rt_s_cmp_facts(op, a, b, pol, env, fs):
 
 # Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
 def xa_air_rt_s_cmp_facts_lin(op, a, b, pol, env, fs):
-    la = xa_air_rt_s_rel_lin(a, env, fs)
-    lb = xa_air_rt_s_rel_lin(b, env, fs)
+    fa = xa_air_rt_s_after_read(a, env, fs, fs)
+    fs_2 = xa_air_rt_s_after_read(b, env, fs, fa)
+    la = xa_air_rt_s_rel_lin(a, env, fs_2)
+    lb = xa_air_rt_s_rel_lin(b, env, fs_2)
     z = cons(xa_air_rt_s_zero(), 0)
     if al_eq(op, sym("<")):
         if al_truthy(pol):
-            return xa_air_rt_s_fact_lin(fs, la, lb, -1)
+            return xa_air_rt_s_fact_lin(fs_2, la, lb, -1)
         else:
-            return xa_air_rt_s_fact_lin(fs, lb, la, 0)
+            return xa_air_rt_s_fact_lin(fs_2, lb, la, 0)
     elif al_eq(op, sym("<=")):
         if al_truthy(pol):
-            return xa_air_rt_s_fact_lin(fs, la, lb, 0)
+            return xa_air_rt_s_fact_lin(fs_2, la, lb, 0)
         else:
-            return xa_air_rt_s_fact_lin(fs, lb, la, -1)
+            return xa_air_rt_s_fact_lin(fs_2, lb, la, -1)
     elif ((al_eq(op, sym("=")) and al_truthy(pol)) or (al_eq(op, sym("!=")) and (not al_truthy(pol)))):
-        return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs, la, lb, 0), lb, la, 0)
+        return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, la, lb, 0), lb, la, 0)
     elif (al_eq(op, sym("u<")) or al_eq(op, sym("u<="))):
         strict = (-1 if al_eq(op, sym("u<")) else 0)
-        if (al_truthy(pol) and al_truthy(xa_air_rt_s_nonneg_p(fs, lb))):
-            return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs, z, la, 0), la, lb, strict)
+        if (al_truthy(pol) and al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))):
+            return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, la, 0), la, lb, strict)
         elif ((not al_truthy(pol)) and
-            al_truthy(xa_air_rt_s_nonneg_p(fs, la)) and
-            al_truthy(xa_air_rt_s_nonneg_p(fs, lb))):
-            return xa_air_rt_s_fact_lin(fs, lb, la, (-1 - strict))
+            al_truthy(xa_air_rt_s_nonneg_p(fs_2, la)) and
+            al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))):
+            return xa_air_rt_s_fact_lin(fs_2, lb, la, (-1 - strict))
         else:
-            return fs
+            return fs_2
     else:
-        return fs
+        return fs_2
 
 # Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
 def xa_air_rt_s_cond_facts(c, pol, env, fs):
@@ -809,15 +814,101 @@ def xa_air_rt_s_conj_facts(cs, pol, env, fs):
 def xa_air_rt_s_assign_if(fs, x, e, env):
     return xa_air_rt_s_join(xa_air_rt_s_assign(xa_air_rt_s_cond_facts(nth(1, e), True, env, fs), x, nth(2, e), env), xa_air_rt_s_assign(xa_air_rt_s_cond_facts(nth(1, e), None, env, fs), x, nth(3, e), env))
 
-# Facts after local x takes the value of source expression e (if-expressions join both arms);
-# a local that cannot matter to a bounds proof just loses its facts.
+# Returns the absolute upper bound of a linear expression, if known against zero.
+def xa_air_rt_s_upper(e, env, fs):
+    l = xa_air_rt_s_lin(e, env, fs)
+    hi = (None if (l is None) else xa_air_rt_s_bound(fs, head(l), xa_air_rt_s_zero()))
+    if (hi is None):
+        return None
+    else:
+        return (hi + tail(l))
+
+# A nonnegative AND operand bounds the result above and clears its sign bit.
+def xa_air_rt_s_mask_upper(e, env, fs):
+    c = xa_air_rt_s_const_form(e, env)
+    k = (e if numberp(e) else c)
+    hi = (xa_air_rt_s_upper(e, env, fs) if (k is None) else k)
+    if ((not (hi is None)) and
+        (hi >= 0) and
+        ((not (k is None)) or al_truthy(xa_air_rt_s_nonneg_p(fs, xa_air_rt_s_lin(e, env, fs))))):
+        return hi
+    else:
+        return None
+
+# Bounds directly recognizable unsigned loads, logical shifts, and nonnegative linear expressions.
+def xa_air_rt_s_upper_atom(e, env, fs):
+    span = xa_air_rt_s_read_span(e, env)
+    if (not (span is None)):
+        w = nth(3, span)
+        if (w < 8):
+            return (xa_air_opt_pow2_val((8 * w), 1) - 1)
+        else:
+            return None
+    elif (al_truthy(xa_air_rt_s_form_p(e, 3)) and al_eq(head(e), sym("shr"))):
+        k = nth(2, e)
+        n = ((((k % 64) + 64) % 64) if numberp(k) else 0)
+        if (n > 0):
+            return (xa_air_opt_pow2_val((64 - n), 1) - 1)
+        else:
+            return None
+    else:
+        return xa_air_rt_s_mask_upper(e, env, fs)
+
+# Combines two bounds, rejecting additions and multiplications that can wrap into the signed range.
+def xa_air_rt_s_upper_merge(op, a, b):
+    if al_eq(op, sym("bit-and")):
+        if (a is None):
+            return b
+        elif (b is None):
+            return a
+        elif (a < b):
+            return a
+        else:
+            return b
+    elif ((a is None) or (b is None)):
+        return None
+    else:
+        hi = ((a * b) if al_eq(op, sym("*")) else (a + b))
+        if (hi <= 9223372036854775807):
+            return hi
+        else:
+            return None
+
+# Evaluates bounds in postorder using an explicit stack, keeping Stage-0 recursion tail-only.
+def xa_air_rt_s_upper_loop(work, vals, env, fs):
+    if (work is None):
+        return head(vals)
+    else:
+        op = head(head(work))
+        rest = tail(work)
+        if al_eq(op, sym("expr")):
+            e = nth(1, head(work))
+            bin = (head(e) if al_truthy(xa_air_rt_s_form_p(e, 3)) else None)
+            if al_truthy(xa_air_rt_in_list_p(bin, [sym("bit-and"), sym("+"), sym("*")])):
+                return xa_air_rt_s_upper_loop(cons([sym("expr"), nth(1, e)], cons([sym("expr"), nth(2, e)], cons([bin], rest))), vals, env, fs)
+            else:
+                return xa_air_rt_s_upper_loop(rest, cons(xa_air_rt_s_upper_atom(e, env, fs), vals), env, fs)
+        else:
+            return xa_air_rt_s_upper_loop(rest, cons(xa_air_rt_s_upper_merge(op, head(vals), nth(1, vals)), tail(tail(vals))), env, fs)
+
+# Returns an absolute upper bound for a nonnegative expression, or nil when it cannot be proved.
+def xa_air_rt_s_unsigned_upper(e, env, fs):
+    return xa_air_rt_s_upper_loop([[sym("expr"), e]], None, env, fs)
+
+# Facts after local x takes the value of e: use linear relations first, then nonnegative intervals.
 def xa_air_rt_s_assign(fs, x, e, env):
     if (not al_truthy(xa_air_rt_s_rel_p(x, env))):
         return xa_air_rt_s_elim(fs, x)
     elif (al_truthy(xa_air_rt_s_form_p(e, 4)) and al_eq(head(e), sym("if"))):
         return xa_air_rt_s_assign_if(fs, x, e, env)
     else:
-        return xa_air_rt_s_assign_lin(fs, x, xa_air_rt_s_rel_lin(e, env, fs))
+        l = xa_air_rt_s_rel_lin(e, env, fs)
+        next = xa_air_rt_s_assign_lin(fs, x, l)
+        hi = (xa_air_rt_s_unsigned_upper(e, env, fs) if (l is None) else None)
+        if (hi is None):
+            return next
+        else:
+            return xa_air_rt_s_fact_add(xa_air_rt_s_fact_add(next, xa_air_rt_s_zero(), x, 0), x, xa_air_rt_s_zero(), hi)
 
 # Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
 def xa_air_rt_s_assign_lin(fs, x, l):
@@ -829,21 +920,20 @@ def xa_air_rt_s_assign_lin(fs, x, l):
         fs1 = xa_air_rt_s_elim(fs, x)
         return xa_air_rt_s_fact_add(xa_air_rt_s_fact_add(fs1, x, head(l), tail(l)), head(l), x, (0 - tail(l)))
 
-# Chooses which index checks a w-byte access at source index idx must keep: both, neg, end, or none.
+# Selects residual guards. A proven minimum length permits one unsigned index comparison for wide accesses.
 def xa_air_rt_s_check_mode(idx, sl, w, env, fs):
     l = xa_air_rt_s_lin(idx, env, fs)
+    n = symbol_to_string(nth(1, sl))
     lo = xa_air_rt_s_nonneg_p(fs, l)
-    hi = (
-        xa_air_rt_s_prove(fs, head(l), symbol_to_string(nth(1, sl)), (0 - (tail(l) + w)))
-        if (not (l is None))
-        else None
-    )
+    hi = (xa_air_rt_s_prove(fs, head(l), n, (0 - (tail(l) + w))) if (not (l is None)) else None)
     if (al_truthy(lo) and al_truthy(hi)):
         return sym("none")
-    elif al_truthy(lo):
-        return sym("end")
     elif al_truthy(hi):
         return sym("neg")
+    elif ((w > 1) and al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), n, (0 - w)))):
+        return sym("range")
+    elif al_truthy(lo):
+        return sym("end")
     else:
         return sym("both")
 
@@ -978,7 +1068,7 @@ def xa_air_rt_s_expr_type(x, env, fs):
             c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env, fs)
             a = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), True, env, fs))
             b = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), None, env, fs))
-            return cons(sym("i64"), [sym("if"), c, a, b])
+            return cons(sym("i64"), xa_air_rt_s_if_value(c, a, b))
         elif ((al_eq(op, sym("and")) or al_eq(op, sym("or"))) and (xa_list_len(x) >= 2)):
             return cons(sym("bool"), cons(op, xa_air_rt_s_bool_args(tail(x), al_eq(op, sym("and")), env, fs, None)))
         elif (al_eq(op, sym("not")) and al_truthy(xa_air_rt_s_form_p(x, 2))):
@@ -1003,7 +1093,7 @@ def xa_air_rt_s_expr_type(x, env, fs):
         elif (al_truthy(xa_air_rt_s_form_p(x, 3)) and al_truthy(xa_air_rt_s_shift_p(op))):
             a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs)
             b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
-            return cons(sym("i64"), [op, a, xa_air_rt_s_shift_cnt(b)])
+            return cons(sym("i64"), xa_air_rt_s_shift_expr(op, a, b))
         else:
             raise RuntimeError("Alien-S: unsupported expression or wrong operand count")
     else:
@@ -1059,12 +1149,72 @@ def xa_air_rt_s_binop_target(op):
 def xa_air_rt_s_shift_p(op):
     return xa_air_rt_in_list_p(op, [sym("shl"), sym("shr"), sym("sar")])
 
-# Mask an i64 shift count modulo 64 (0..63), folding integer literals at expansion time.
-def xa_air_rt_s_shift_cnt(b):
-    if numberp(b):
-        return (((b % 64) + 64) % 64)
+# Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics.
+def xa_air_rt_s_shift_expr(op, a, b):
+    n = ((((b % 64) + 64) % 64) if numberp(b) else b)
+    if (al_eq(op, sym("shl")) and numberp(a) and numberp(n)):
+        u = ((((a * xa_air_opt_pow2_val(n, 1)) % 18446744073709551616) + 18446744073709551616) % 18446744073709551616)
+        return xa_air_opt_i64_wrap(u)
     else:
-        return [sym("and"), b, 63]
+        return [op, a, n]
+
+# Materialize a single-bit mask from a boolean without branching. All other conditional arms stay lazy.
+def xa_air_rt_s_if_value(c, a, b):
+    if (numberp(a) and numberp(b)):
+        flip = al_bool(al_num_eq(a, 0))
+        bit = (b if al_truthy(flip) else a)
+        z = (a if al_truthy(flip) else b)
+        k = xa_air_opt_u64_pow2_exp(xa_air_opt_u64_wrap(bit))
+        if (al_num_eq(z, 0) and al_num_eq(bit, 1)):
+            return [sym("zext"), sym("i64"), ([sym("not"), c] if al_truthy(flip) else c)]
+        elif (al_num_eq(z, 0) and (k >= 0)):
+            return [sym("shl"), [sym("zext"), sym("i64"), ([sym("not"), c] if al_truthy(flip) else c)], k]
+        else:
+            return [sym("if"), c, a, b]
+    else:
+        return [sym("if"), c, a, b]
+
+# Describes a checked read as (slice index span width), or nil for a different expression.
+def xa_air_rt_s_read_span(e, env):
+    if (not pairp(e)):
+        return None
+    elif al_truthy(xa_air_rt_s_form_p(e, 3)):
+        op = head(e)
+        if al_eq(op, sym("at")):
+            return [nth(1, e), nth(2, e), 1, 1]
+        elif al_eq(op, sym("load-u16")):
+            return [nth(1, e), nth(2, e), 2, 2]
+        elif al_eq(op, sym("load-u32")):
+            return [nth(1, e), nth(2, e), 4, 4]
+        elif al_eq(op, sym("load-u64")):
+            return [nth(1, e), nth(2, e), 8, 8]
+        else:
+            return None
+    elif (al_eq(head(e), sym("field-get")) and al_truthy(xa_air_rt_s_form_p(e, 5))):
+        fld = xa_air_rt_s_lookup_field(nth(1, e), nth(2, e), env)
+        return [nth(3, e), nth(4, e), (nth(0, fld) + nth(1, fld)), nth(1, fld)]
+    else:
+        return None
+
+# Learns the minimum length and index bounds on the continuation of a checked access.
+# Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
+def xa_air_rt_s_after_access(sl, index, span, env, entry, fs):
+    n = symbol_to_string(nth(1, sl))
+    z = xa_air_rt_s_zero()
+    idx = xa_air_rt_s_rel_lin(index, env, entry)
+    next = xa_air_rt_s_fact_add(fs, z, n, (0 - span))
+    if (idx is None):
+        return next
+    else:
+        return xa_air_rt_s_fact_add(xa_air_rt_s_fact_add(next, z, head(idx), tail(idx)), head(idx), n, (0 - (tail(idx) + span)))
+
+# Learn only from a directly evaluated checked read, never from an unchecked or conditional subexpression.
+def xa_air_rt_s_after_read(e, env, entry, fs):
+    span = xa_air_rt_s_read_span(e, env)
+    if (span is None):
+        return fs
+    else:
+        return xa_air_rt_s_after_access(xa_air_rt_s_slice(head(span), env), nth(1, span), nth(2, span), env, entry, fs)
 
 # Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
 def xa_air_rt_s_bindings(bs, env, fs, acc, names):
@@ -1078,8 +1228,9 @@ def xa_air_rt_s_bindings(bs, env, fs, acc, names):
             else raise_err("Alien-S: expected (name i64 initializer)")
         )
         nm = xa_air_rt_s_name(head(b))
-        init = xa_air_rt_s_expr(nth(2, b), sym("i64"), env, fs)
-        return xa_air_rt_s_bindings(tail(bs), xa_sb_put(nm, sym("i64"), env), xa_air_rt_s_assign(fs, nm, nth(2, b), env), cons([head(b), sym("i64"), init], acc), cons(nm, names))
+        e = nth(2, b)
+        init = xa_air_rt_s_expr(e, sym("i64"), env, fs)
+        return xa_air_rt_s_bindings(tail(bs), xa_sb_put(nm, sym("i64"), env), xa_air_rt_s_assign(xa_air_rt_s_after_read(e, env, fs, fs), nm, e, env), cons([head(b), sym("i64"), init], acc), cons(nm, names))
 
 # Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
 # Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
@@ -1096,11 +1247,12 @@ def xa_air_rt_s_let_bindings(bs, outer_env, body_env, fs0, fs, seen, acc, syms):
         )
         nm = xa_air_rt_s_name(head(b))
         dup = (True if (xa_sb_get(nm, seen) is None) else raise_err(("Alien-S: duplicate let binding " + nm)))
-        init = xa_air_rt_s_expr(nth(2, b), sym("i64"), outer_env, fs0)
+        e = nth(2, b)
+        init = xa_air_rt_s_expr(e, sym("i64"), outer_env, fs0)
         fs1 = (
             xa_air_rt_s_elim(fs, nm)
-            if al_truthy(xa_air_rt_s_mentions_p([nth(2, b)], syms))
-            else xa_air_rt_s_assign(fs, nm, nth(2, b), outer_env)
+            if al_truthy(xa_air_rt_s_mentions_p([e], syms))
+            else xa_air_rt_s_assign(xa_air_rt_s_after_read(e, outer_env, fs0, fs), nm, e, outer_env)
         )
         return xa_air_rt_s_let_bindings(tail(bs), outer_env, xa_sb_put(nm, sym("i64"), body_env), fs0, fs1, xa_sb_put(nm, True, seen), cons([head(b), sym("i64"), init], acc), cons(head(b), syms))
 
@@ -1178,7 +1330,12 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
             val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)
             mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs)
-            return [[sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val], fs, None, brk]
+            return [
+                [sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val],
+                xa_air_rt_s_after_access(sl, nth(2, x), 1, env, fs, fs),
+                None,
+                brk
+            ]
         elif ((al_eq(op, sym("put-u16!")) or al_eq(op, sym("put-u32!")) or al_eq(op, sym("put-u64!"))) and
             al_num_eq(n, 4)):
             w = (2 if al_eq(op, sym("put-u16!")) else (4 if al_eq(op, sym("put-u32!")) else 8))
@@ -1186,7 +1343,12 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
             val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)
             mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs)
-            return [[sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val], fs, None, brk]
+            return [
+                [sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val],
+                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                None,
+                brk
+            ]
         elif (al_eq(op, sym("field-put!")) and al_num_eq(n, 6)):
             fld = xa_air_rt_s_lookup_field(nth(1, x), nth(2, x), env)
             off = nth(0, fld)
@@ -1195,7 +1357,12 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             idx = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs)
             val = xa_air_rt_s_expr(nth(5, x), sym("i64"), env, fs)
             mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs)
-            return [[sym("xa-s-put-w"), w, off, mode, head(sl), nth(1, sl), idx, val], fs, None, brk]
+            return [
+                [sym("xa-s-put-w"), w, off, mode, head(sl), nth(1, sl), idx, val],
+                xa_air_rt_s_after_access(sl, nth(4, x), (off + w), env, fs, fs),
+                None,
+                brk
+            ]
         elif (al_eq(op, sym("break")) and al_num_eq(n, 1)):
             if al_eq(brk, sym("none")):
                 raise RuntimeError("Alien-S: break outside while")
@@ -1497,7 +1664,18 @@ def xa_air_rt_s_expand_in(form, stbl, ftbl):
         ptrs = nth(2, p)
         stmts = (body if (ptrs is None) else [cons(sym("let"), cons(ptrs, body))])
         return append(
-            [sym("routine"), name, nth(1, p), sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")]],
+            [
+                sym("routine"),
+                name,
+                nth(1, p),
+                sym("->"),
+                [sym("i64")],
+                (
+                    [sym("attrs"), sym("noguard")]
+                    if (ftbl is None)
+                    else [sym("attrs"), sym("noguard"), sym("no-tc")]
+                )
+            ],
             stmts
         )
 
