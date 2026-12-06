@@ -176,8 +176,21 @@
 ;; -g checks
 ;; ---------------------------------------------------------------------------
 
+;; Strip a leading binutils readelf form tag like `(string) ` (binutils 2.42) or `(indirect string, offset: ...): `.
+(def- strip-dw-form-tag ((s str)) -> str
+  (if (not (s/starts-with s "("))
+    s
+    (let ((rp (string-find s ")" 1)))
+      (if (fx< rp 0)
+        s
+        (let ((after (sub s (fx+ rp 1) (len s))))
+          (cond
+            ((s/starts-with after ": ") (s/trim (sub after 2 (len after))))
+            ((s/starts-with after " ") (s/trim (sub after 1 (len after))))
+            (t s)))))))
+
 ;; True when `ln` is a readelf `DW_AT_name` attribute line whose value equals `want`
-;; (agnostic to binutils readelf column padding between `DW_AT_name` and `:`).
+;; (agnostic to binutils readelf column padding and `(string) ` / `(indirect string, ...): ` form prefixes).
 (def- dw-name-line-p ((ln str) (want str)) -> bool
   (let ((k (string-find ln "DW_AT_name" 0)))
     (if (or (fx< k 0) (and (fx> k 0) (not (equal (s/trim (sub ln (fx- k 1) k)) ""))))
@@ -186,8 +199,7 @@
         (if (or (fx< c 0) (not (equal (s/trim (sub ln (fx+ k 10) c)) "")))
           nil
           (let ((rest (s/trim (sub ln (fx+ c 1) (len ln)))))
-            (or (equal rest want)
-                (and (s/starts-with rest "(") (s/ends-with rest (cat "): " want))))))))))
+            (or (equal rest want) (equal (strip-dw-form-tag rest) want))))))))
 
 ;; True when any line of `lines` carries `DW_AT_name` equal to `want`.
 (def- has-dw-name-p ((lines StrList) (want str)) -> bool
