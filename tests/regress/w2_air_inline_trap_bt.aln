@@ -12,8 +12,9 @@
          (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin fn) "")))
     (list (car r) (nth 2 r))))
 
-;; Prevent inlining via indirect call through an opaque single-element vector.
-(def- hide-fn (f) (vec-ref (vec f) 0))
+;; Prevent inlining via indirect call through an opaque single-element vector; the never-taken self call keeps every
+;; inliner from cloning it (inlined, the vector read folds and the call target becomes a known, inlinable leaf).
+(def- hide-fn (f) (if (null f) (hide-fn (list f)) (vec-ref (vec f) 0)))
 
 ;; Pure frameless leaf functions trapping on inline car and typed-i64 check
 (def- bt-car-leaf (x) (car x))
