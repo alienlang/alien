@@ -2887,21 +2887,33 @@ static bool rt_plan_cg_bind_moves(RtState *st, RtCompiledPlan *pl, RtSlot *const
     return true;
 }
 
-/* Replay gate: true unless a bind recapture is pending, in which case the live graph is
- * destroyed and the run falls through to the (bind-policy) capture path. */
-static bool rt_plan_cg_bind_gate(RtState *st, RtCompiledPlan *pl, bool *bind_capture) {
-    if (!pl->cg_bind_pending) return true;
-    *bind_capture = true;
-    rt_plan_cg_destroy(st, pl);
-    return false;
-}
-
 /* True when input i of this run may be bound by the capture in progress: binding is wanted and
  * the input still sits at the address that held for the whole streak (a pending bind whose input
  * moved, or a signature change that brought a new buffer, captures it staged). */
 static bool rt_plan_cg_may_bind(const RtCompiledPlan *pl, int i, const RtSlot *in_s) {
     return pl->cg_bind_enable && pl->cg_bind_want[i] && !pl->cg_bind_never[i] && in_s->dev_ptr != 0 &&
            in_s->dev_ptr == pl->cg_last_ptr[i] && pl->cg_ptr_streak[i] >= RT_PLAN_BIND_STREAK;
+}
+
+/* Replay gate (signature hit, live graph): true unless a bind recapture is pending and would bind
+ * something, in which case the live graph is destroyed and the run falls through to the
+ * (bind-policy) capture path. A pending bind none of whose candidates still sits at its streak
+ * address would recapture binding nothing, so it is cancelled and the staged graph replays (the
+ * plan may arm again after a fresh streak). */
+static bool rt_plan_cg_bind_gate(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots, int ni,
+                                 bool *bind_capture) {
+    if (!pl->cg_bind_pending) return true;
+    bool any = false;
+    for (int i = 0; i < ni && i < pl->cg_n_in && !any; ++i)
+        any = in_slots[i] && rt_plan_cg_may_bind(pl, i, in_slots[i]);
+    if (!any) {
+        pl->cg_bind_pending = false;
+        memset(pl->cg_bind_want, 0, sizeof(pl->cg_bind_want));
+        return true;
+    }
+    *bind_capture = true;
+    rt_plan_cg_destroy(st, pl);
+    return false;
 }
 
 /* Records each input's caller address after a run that used (or just built) the graph. Once, when
@@ -3134,7 +3146,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     bool cg_sig = cg_elig && rt_plan_cg_sig_match(pl, in_slots, (int)ni);
     bool cg_bind_capture = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)ni) && cg_sig;
     if (cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured &&
-        rt_plan_ref_handles_live(st, pl) && rt_plan_cg_bind_gate(st, pl, &cg_bind_capture)) {
+        rt_plan_ref_handles_live(st, pl) && rt_plan_cg_bind_gate(st, pl, in_slots, (int)ni, &cg_bind_capture)) {
         int n_alloced = 0;
         bool launched = false;
         /* Reserve every output slot before any copy or launch: a full slot table then fails the
