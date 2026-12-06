@@ -1859,6 +1859,7 @@
              (p i64 (call "rt_alloc" totb))
              (c i64 (or p 5)))
         (memcpy (i64->ptr p) (i64->ptr (- (val->i64 g) 5)) totb)
+        (store i64 (i64->ptr p) 0 (and (load i64 (i64->ptr p) 0) -5))
         (if (== (call "rt_w1d_rng_run" c (sar (val->i64 ob_v) 3) (sar (val->i64 mt_v) 3) (val->i64 s) (sar (val->i64 b_v) 3)
                   (load f64 (i64->ptr (val->i64 qadd)) 3) (val->i64 fl) (sar (val->i64 dim_v) 3) (sar (val->i64 rs_v) 3)
                   (sar (val->i64 mc_v) 3)) 0)
