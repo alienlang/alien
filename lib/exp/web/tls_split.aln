@@ -42,15 +42,15 @@
     (TlsAccH1Active (spid (pid sym)) (reply (pid bool)))
     (TlsAccH2Transferred (spid (pid sym))))
 
-  ;; Generate a 128-bit CSPRNG base64url CSP nonce from kernel /proc/sys/kernel/random/uuid (fails closed to "").
+  ;; Draw 128 bits directly from the OS CSPRNG. If entropy is unavailable, abort rather than issue a nonce.
   (def- fresh-csp-nonce () -> str !fs-ro
-    (if (null (sys-stat "/proc/sys/kernel/random/uuid"))
-      ""
-      (let ((u1 (read-file "/proc/sys/kernel/random/uuid"))
-            (u2 (read-file "/proc/sys/kernel/random/uuid")))
-        (if (and (fx= (len u1) 37) (fx= (len u2) 37))
-          (crypto/base64url-nopad-encode (sub (crypto/sha256 (cat u1 u2)) 0 16))
-          ""))))
+    (crypto/base64url-nopad-encode (sys-random-bytes 16)))
+
+  ;; Use one monotonic timestamp for both clocks and mint an independent nonce for each handler call.
+  (def- tls-req-env ((wall-off-s i64)) -> wt/ReqEnv (!io !fs-ro)
+    (let* ((mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
+           (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)))
+      (wt/make-reqenv now-u mono-ms (fresh-csp-nonce) nil "" "")))
 
   ;; Convert header map keys into ordered (k . v) pairs.
   (def- map-to-pairs ((m (map str str)) (ks (list str)) (acc (list (pair str str)))) -> (list (pair str str))
@@ -80,7 +80,7 @@
     (if (null hs)
       (res/Ok acc)
       (let* ((kv (car hs))
-             (lk (wt/ascii-lower (car kv)))
+             (lk (string-downcase (car kv)))
              (v (cdr kv)))
         (cond
           ((or (equal lk "connection") (equal lk "transfer-encoding") (equal lk "keep-alive")
@@ -104,10 +104,7 @@
       (if (equal meth "TRACE")
         (h2/acr-h2-response 405 (map "allow" "GET, HEAD, OPTIONS" "x-content-type-options" "nosniff") "Method Not Allowed")
         (let* ((req (h2-to-webreq hreq peer-cert))
-               (mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
-               (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
-               (env (wt/make-reqenv now-u mono-ms (fresh-csp-nonce) nil "" ""))
-               (resp (funcall handler req env)))
+               (resp (funcall handler req (tls-req-env wall-off-s))))
           (match (wt/webresp-body resp)
             ((wt/RespAssetId _)
              (h2/acr-h2-response 501 (map "content-type" "text/plain" "x-content-type-options" "nosniff")
@@ -117,7 +114,7 @@
                ((res/Err _)
                 (h2/acr-h2-response 500 (map "content-type" "text/plain" "x-content-type-options" "nosniff") "Internal Server Error"))
                ((res/Ok _)
-                (match (pairs-to-h2-map (wt/webresp-headers resp) (map) 0)
+                (match (pairs-to-h2-map (wt/webresp-headers resp) (map "x-content-type-options" "nosniff") 0)
                   ((res/Err _)
                    (h2/acr-h2-response 500 (map "content-type" "text/plain" "x-content-type-options" "nosniff") "Internal Server Error"))
                   ((res/Ok hm0)
@@ -129,9 +126,8 @@
                                     ((wt/RespEmpty) "")
                                     ((wt/RespBytes b) b)
                                     ((wt/RespHtml doc) (html/safehtml-bytes doc))
-                                    ((wt/RespAssetId _) ""))))
-                          (hm (put hm0 "x-content-type-options" "nosniff")))
-                     (h2/acr-h2-response st hm body))))))))))))
+                                    ((wt/RespAssetId _) "")))))
+                     (h2/acr-h2-response st hm0 body))))))))))))
 
   ;; Incremental O(N) TLS header reader: scans only 3-byte overlap tail + new chunk, concatenating ONCE on delimiter.
   (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
@@ -228,10 +224,10 @@
                                      c1)))
                          (if (null c1b)
                            nil
-                           (let* ((bdl-ns (fx+ (net/acr-monotonic-ns) 30000000000))
-                                  (br (if (fx<= need-total (len raw))
+                           (let* ((br (if (fx<= need-total (len raw))
                                         (cons c1b (res/Ok raw))
-                                        (tls-read-exact c1b (list raw) (len raw) need-total bdl-ns)))
+                                        (tls-read-exact c1b (list raw) (len raw) need-total
+                                          (fx+ (net/acr-monotonic-ns) 30000000000))))
                                   (c2 (car br)))
                              (if (null c2)
                                nil
@@ -247,10 +243,7 @@
                                                  (srv/h1head-raw-query hd) (srv/h1head-authority hd) (srv/h1head-headers hd)
                                                  #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes body-s))
                                                  "" (tls/acr-tls-peer-cert c2) 0 ""))
-                                          (mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
-                                          (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
-                                          (env (wt/make-reqenv now-u mono-ms (fresh-csp-nonce) nil "" ""))
-                                          (resp (funcall handler req env)))
+                                          (resp (funcall handler req (tls-req-env wall-off-s))))
                                      (match (wt/webresp-body resp)
                                        ((wt/RespAssetId _) (tls-write-err-and-close c2 501))
                                        (_
@@ -390,7 +383,7 @@
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
           (cond
             ((null cfd) (tls-acc-loop lfd am1 cap cfg wall-off-s handler))
-            ((fx>= (len (map-keys am1)) cap)
+            ((fx>= (len am1) cap)
              (net/acr-tcp-close cfd)
              (tls-acc-loop lfd am1 cap cfg wall-off-s handler))
             (t
