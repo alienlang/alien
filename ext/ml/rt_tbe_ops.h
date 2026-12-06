@@ -2572,6 +2572,22 @@ static int rt_tbe_quant_check_finite_guarded(const float *wp, int64_t n) {
     return res;
 }
 
+/* Keep affine dequantization finite even if the stored f32 scale rounds up.
+ * Match both the f32 multiply/add and the wide fallback used by consumers. */
+static inline float rt_tbe_quant_stored_scale(double exact, double qmax, float mn, float mx) {
+    float scale = (float)exact;
+    if (mx > FLT_MAX / 2.0f) {
+        for (;;) {
+            double prod = (double)scale * qmax;
+            double decoded = (prod <= FLT_MAX ? (double)(float)prod : prod) + (double)mn;
+            /* Half an f32 ULP above FLT_MAX rounds to infinity (the even endpoint). */
+            if (decoded < 0x1.ffffffp127) break;
+            scale = nextafterf(scale, 0.0f);
+        }
+    }
+    return scale;
+}
+
 /* Quantizes a contiguous range of rows using AVX-512 min/max and IEEE-754 double rounding
  * matching rt_tbe_quant_scalar bit-for-bit (including signed-zero bias tie-breaking). */
 static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
@@ -2623,7 +2639,7 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
 #endif
         double range = (double)mx - (double)mn;
         double scale_d = (range > 0.0) ? (range / qmax_d) : 0.0;
-        float scale_f = (float)scale_d;
+        float scale_f = rt_tbe_quant_stored_scale(scale_d, qmax_d, mn, mx);
         c->pp[2 * r] = scale_f;
         c->pp[2 * r + 1] = mn;
 

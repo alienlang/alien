@@ -618,7 +618,7 @@
       ((fx= r n) (strbuf-to-str buf))
       ((fx= c m) (cross-bytes u v (fx+ r 1) 0 n m rank buf))
       (t (let* ((x (if (null v) (float-at u (fx+ (fx* c n) r)) (cross-dot u v r c n rank 0 0.0)))
-                (bits (bc/f32-rounded-to-bits x)))
+                (bits (if (null v) (bc/f32-rounded-to-bits x) (bc/f32-to-bits x))))
            (if (fx= (fxand bits 2139095040) 2139095040)
              (error "non-finite transformed F32 cross weight")
              (cross-bytes u v r (fx+ c 1) n m rank (strbuf-push-str! buf (bytes-u32 bits))))))))
