@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 review: a header name used both as a row variable and as a type is rejected.
+(def (bad-row r) ((u r) (a (record (:x i64) &open r))) -> i64 (get a ':x))
+(def main () (bad-row 42 (map ':x 1)))
