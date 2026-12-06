@@ -1,0 +1,388 @@
+;;; Straight-sided triangular P1/P2 meshes and reference-element integration.
+
+(module exp.fem_mesh
+  (export FemLimits make-femlimits femlimits-nodes femlimits-tris femlimits-entries fem-limits fem-limits-valid-p
+          FemMesh femmesh-x femmesh-y femmesh-tris femmesh-order femmesh-component
+          femmesh-boundary femmesh-tags fem-node-count fem-triangle-count fem-width fem-boundary-count
+          fem-mesh-from-arrays fem-mesh-rect fem-mesh-p2-upgrade
+          FemField FemGeom fem-geometry femgeom-x femgeom-y femgeom-xx femgeom-xy femgeom-yx femgeom-yy
+          femgeom-det femgeom-dx femgeom-dy fem-point-x fem-point-y fem-finite-p fem-finite-vector-p
+          fem-quadrature fem-edge-quadrature fem-shape fem-sample fem-l2-error fem-h1-error)
+
+  (import result :as r)
+  (import exp.sparse_core :as sc)
+
+  (type FemField (fn (f64 f64) f64))
+
+  ;; Limits include intermediate COO entries, not just the final nonzero count.
+  (struct FemLimits (nodes int) (tris int) (entries int))
+
+  ;; Defaults leave headroom for solver and topology scratch space.
+  (def fem-limits () -> FemLimits (make-femlimits 1000000 1000000 16000000))
+
+  ;; Checks that one limit field is a positive fixnum within the packed vector lane ceiling.
+  (def- limit-ok-p ((n int)) -> bool
+    (and (fixnump n) (fx> (fx+ n 0) 0) (fx<= (fx+ n 0) 33554432)))
+
+  ;; Narrows a previously validated integer limit to i64 without risking a runtime fixnum trap.
+  (def- limit-i64 ((n int)) -> i64
+    (if (fixnump n) (fx+ n 0) 0))
+
+  ;; Every limit is independently bounded by the packed vector lane ceiling.
+  (def fem-limits-valid-p ((lim FemLimits)) -> bool
+    (and (limit-ok-p (femlimits-nodes lim))
+         (limit-ok-p (femlimits-tris lim))
+         (limit-ok-p (femlimits-entries lim))))
+
+  ;; Construction is private so kernels can trust the packed indices. Boundary entries are
+  ;; oriented halfedge slots in the original corner numbering (3 slots per triangle).
+  (struct FemMesh (x f64-vec) (y f64-vec) (tris i32-vec) (order i64)
+    (mates i32-vec) (component i32-vec) (boundary i32-vec) (tags i32-vec))
+
+  ;; Counts the independent nodal coefficients.
+  (def fem-node-count ((m FemMesh)) -> i64 (f64-vec-len (femmesh-x m)))
+
+  ;; Counts cells independently of the approximation order.
+  (def fem-triangle-count ((m FemMesh)) -> i64 (fx/ (i32-vec-len (femmesh-tris m)) (fem-width m)))
+
+  ;; Local ordering is corners 0, 1, 2 then edges (0,1), (1,2), (2,0).
+  (def fem-width ((m FemMesh)) -> i64 (if (fx= (femmesh-order m) 1) 3 6))
+
+  ;; Counts exterior edges with or without an explicit tag.
+  (def fem-boundary-count ((m FemMesh)) -> i64 (i32-vec-len (femmesh-boundary m)))
+
+  ;; Uses a subtraction test that rejects both NaN and infinity.
+  (def fem-finite-p ((x f64)) -> bool (sc/finite-p x))
+
+  ;; Checks packed coefficients without unpacking the normal finite case.
+  (def fem-finite-vector-p ((v f64-vec)) -> bool (sc/vec-finite-p v))
+
+  ;; Rotates an oriented halfedge to the next corner of its cell.
+  (def- next-corner ((s i64)) -> i64 (if (fx= (fxmod s 3) 2) (fx- s 2) (fx+ s 1)))
+
+  ;; Enforces positive orientation, valid indices and representable affine gradients.
+  (def- check-tris ((x f64-vec) (y f64-vec) (tris i32-vec) (s i64) (n i64) (end i64)) -> bool
+    (if (fx= s end) t
+      (let* ((a (i32-vec-ref tris s)) (b (i32-vec-ref tris (fx+ s 1))) (c (i32-vec-ref tris (fx+ s 2))))
+        (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n) (fx>= c 0) (fx< c n)
+             (let* ((xx (f64- (f64-vec-ref x b) (f64-vec-ref x a)))
+                    (xy (f64- (f64-vec-ref y b) (f64-vec-ref y a)))
+                    (yx (f64- (f64-vec-ref x c) (f64-vec-ref x a)))
+                    (yy (f64- (f64-vec-ref y c) (f64-vec-ref y a)))
+                    (det (f64- (f64* xx yy) (f64* xy yx))))
+               (and (f64> det 0.0) (fem-finite-p det)
+                    (fem-finite-p (f64/ xx det)) (fem-finite-p (f64/ xy det))
+                    (fem-finite-p (f64/ yx det)) (fem-finite-p (f64/ yy det))
+                    (fem-finite-p (f64/ (f64- xy yy) det)) (fem-finite-p (f64/ (f64- yx xx) det))
+                    (check-tris x y tris (fx+ s 3) n end)))))))
+
+  ;; Buckets halfedges by their smaller vertex, without comparison sorting or hashing.
+  (def- bucket-edges ((tris i32-vec) (s i64) (head !i32-vec) (links !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx= s (i32-vec-len tris)) (cons head links)
+      (let* ((a (i32-vec-ref tris s)) (b (i32-vec-ref tris (next-corner s)))
+             (lo (if (fx< a b) a b)) (prev (i32-vec-ref head lo)))
+        (bucket-edges tris (fx+ s 1) (i32-vec-set head lo s) (i32-vec-set links s prev)))))
+
+  ;; Joins reverse halfedges in O(nodes + triangles). The mark lives for one bucket;
+  ;; a repeated orientation or third incidence rejects a duplicate/nonmanifold edge.
+  (def- pair-edges ((tris i32-vec) (head i32-vec) (links i32-vec)
+                    (lo i64) (s i64) (seen !i32-vec) (stamp !i32-vec) (mates !i32-vec)) -> (r/Result i32-vec str)
+    (cond
+      ((fx= lo (i32-vec-len head)) (r/Ok mates))
+      ((fx< s 0)
+       (let ((j (fx+ lo 1)))
+         (pair-edges tris head links j (if (fx< j (i32-vec-len head)) (i32-vec-ref head j) -1) seen stamp mates)))
+      (t
+       (let* ((a (i32-vec-ref tris s)) (b (i32-vec-ref tris (next-corner s)))
+              (hi (if (fx= lo a) b a)) (next (i32-vec-ref links s)))
+         (if (not (fx= lo (i32-vec-ref stamp hi)))
+           (pair-edges tris head links lo next (i32-vec-set seen hi s) (i32-vec-set stamp hi lo) mates)
+           (let ((prev (i32-vec-ref seen hi)))
+             (if (or (fx>= (i32-vec-ref mates prev) 0) (fx= a (i32-vec-ref tris prev)))
+               (r/Err "fem: inconsistent or nonmanifold edge")
+               (pair-edges tris head links lo next seen stamp (i32-vec-set (i32-vec-set mates s prev) prev s)))))))))
+
+  ;; Labels edge-connected components with a bounded DFS stack and marks cells on push.
+  ;; A drained stack resumes the linear scan for the next component seed.
+  (def- cell-components ((mates i32-vec) (scan i64) (root i64) (s i64) (j i64) (top i64)
+                        (stack !i32-vec) (labels !i32-vec)) -> i32-vec
+    (cond
+      ((fx< root 0)
+       (cond
+         ((fx= scan (i32-vec-len labels)) labels)
+         ((fx>= (i32-vec-ref labels scan) 0)
+          (cell-components mates (fx+ scan 1) -1 0 0 0 stack labels))
+         (t (cell-components mates (fx+ scan 1) scan (fx* 3 scan) 0 0 stack (i32-vec-set labels scan scan)))))
+      ((fx= j 3)
+       (if (fx= top 0) (cell-components mates scan -1 0 0 0 stack labels)
+         (cell-components mates scan root (fx* 3 (i32-vec-ref stack (fx- top 1))) 0 (fx- top 1) stack labels)))
+      (t
+       (let* ((adj (i32-vec-ref mates (fx+ s j))) (e (if (fx< adj 0) -1 (fx/ adj 3))))
+         (if (or (fx< e 0) (fx>= (i32-vec-ref labels e) 0))
+           (cell-components mates scan root s (fx+ j 1) top stack labels)
+           (cell-components mates scan root s (fx+ j 1) (fx+ top 1) (i32-vec-set stack top e) (i32-vec-set labels e root)))))))
+
+  ;; Rejects vertex-only hinges between edge components and nodes unused by every cell.
+  (def- node-components ((tris i32-vec) (labels i32-vec) (out !i32-vec) (s i64) (used i64)) -> (r/Result i32-vec str)
+    (if (fx= s (i32-vec-len tris))
+      (if (fx= used (i32-vec-len out)) (r/Ok out) (r/Err "fem: unused mesh node"))
+      (let* ((i (i32-vec-ref tris s)) (root (i32-vec-ref labels (fx/ s 3))) (old (i32-vec-ref out i)))
+        (cond
+          ((fx< old 0) (node-components tris labels (i32-vec-set out i root) (fx+ s 1) (fx+ used 1)))
+          ((fx= old root) (node-components tris labels out (fx+ s 1) used))
+          (t (r/Err "fem: mesh components meet at a vertex only"))))))
+
+  ;; Counts exterior slots and requires tags to apply only to exterior halfedges.
+  (def- count-boundary ((mates i32-vec) (tags i32-vec) (tagged bool) (s i64) (n i64)) -> i64
+    (if (fx= s (i32-vec-len mates)) n
+      (let* ((tag (if tagged (i32-vec-ref tags s) 0)) (ext (fx< (i32-vec-ref mates s) 0)))
+        (cond
+          ((or (fx< tag 0) (and (not ext) (fx> tag 0))) -1)
+          (t (count-boundary mates tags tagged (fx+ s 1) (if ext (fx+ n 1) n)))))))
+
+  ;; Compacts exterior halfedge slots and their corresponding boundary tags.
+  (def- fill-boundary ((mates i32-vec) (tags i32-vec) (tagged bool) (s i64) (k i64)
+                       (edges !i32-vec) (out !i32-vec)) -> (pair i32-vec i32-vec)
+    (cond
+      ((fx= s (i32-vec-len mates)) (cons edges out))
+      ((fx>= (i32-vec-ref mates s) 0) (fill-boundary mates tags tagged (fx+ s 1) k edges out))
+      (t (fill-boundary mates tags tagged (fx+ s 1) (fx+ k 1)
+           (i32-vec-set edges k s) (i32-vec-set out k (if tagged (i32-vec-ref tags s) 0))))))
+
+  ;; Finishes topology validation before exposing an opaque mesh.
+  (def- mesh-topology ((x f64-vec) (y f64-vec) (tris i32-vec) (tags i32-vec) (n i64) (nt i64)) -> (r/Result FemMesh str)
+    (let* ((slots (i32-vec-len tris))
+           (buckets (bucket-edges tris 0 (i32-vec-make n -1) (i32-vec-make slots -1)))
+           (head (car buckets))
+           (tagged (fx> (i32-vec-len tags) 0)))
+      (match (pair-edges tris head (cdr buckets) 0 (i32-vec-ref head 0)
+               (i32-vec-make n 0) (i32-vec-make n -1) (i32-vec-make slots -1))
+        ((r/Err why) (r/Err why))
+        ((r/Ok mates)
+         (let ((nb (count-boundary mates tags tagged 0 0)))
+           (if (fx< nb 0) (r/Err "fem: invalid exterior edge tag")
+             (match (node-components tris (cell-components mates 0 -1 0 0 0 (i32-vec-make nt 0) (i32-vec-make nt -1))
+                      (i32-vec-make n -1) 0 0)
+               ((r/Err why) (r/Err why))
+               ((r/Ok labels)
+                (let ((exterior (fill-boundary mates tags tagged 0 0 (i32-vec-make nb 0) (i32-vec-make nb 0))))
+                  (r/Ok (make-femmesh x y tris 1 mates labels (car exterior) (cdr exterior))))))))))))
+
+  ;; Imports a P1 mesh with CCW connectivity. Optional tags (empty means all zero)
+  ;; are per local directed edge, with zero required on all interior edges.
+  (def fem-mesh-from-arrays ((x f64-vec) (y f64-vec) (tris i32-vec) (tags i32-vec) (lim FemLimits)) -> (r/Result FemMesh str)
+    (let* ((n (f64-vec-len x)) (slots (i32-vec-len tris)) (nt (fx/ slots 3)) (ng (i32-vec-len tags)))
+      (cond
+        ((not (fem-limits-valid-p lim)) (r/Err "fem: invalid limits"))
+        ((or (fx< n 3) (fx> n (limit-i64 (femlimits-nodes lim))) (fx= nt 0) (fx> nt (limit-i64 (femlimits-tris lim)))
+             (fx> slots 33554432)) (r/Err "fem: empty or oversized mesh"))
+        ((or (not (fx= (f64-vec-len y) n)) (not (fx= (fxmod slots 3) 0)) (and (fx> ng 0) (not (fx= ng slots))))
+         (r/Err "fem: inconsistent mesh array lengths"))
+        ((fx> n slots) (r/Err "fem: more nodes than corners"))
+        ((not (and (fem-finite-vector-p x) (fem-finite-vector-p y) (check-tris x y tris 0 n slots)))
+         (r/Err "fem: invalid coordinates, connectivity or orientation"))
+        (t (mesh-topology x y tris tags n nt)))))
+
+  ;; Emits exact endpoints and avoids overflow in the interior interpolation.
+  (def- rect-axis ((lo f64) (hi f64) (i i64) (n i64)) -> f64
+    (cond ((fx= i 0) lo) ((fx= i n) hi) (t (f64+ lo (f64* (f64/ (f64 i) (f64 n)) (f64- hi lo))))))
+
+  ;; Uses a row-major grid with exact coordinates along all four roundoff-sensitive sides.
+  (def- rect-coords ((bounds (tuple f64 f64 f64 f64)) (nx i64) (ny i64) (k i64) (w i64)
+                     (x !f64-vec) (y !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= k (f64-vec-len x)) (cons x y)
+      (rect-coords bounds nx ny (fx+ k 1) w
+        (f64-vec-set x k (rect-axis (at bounds 0) (at bounds 2) (fxmod k w) nx))
+        (f64-vec-set y k (rect-axis (at bounds 1) (at bounds 3) (fx/ k w) ny)))))
+
+  ;; Emits (a,b,d),(a,d,c) for each rectangular cell with CCW exterior tags 1..4.
+  (def- rect-tris ((nx i64) (ny i64) (k i64) (t0 !i32-vec) (tags !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx= k (fx* nx ny)) (cons t0 tags)
+      (let* ((i (fxmod k nx)) (j (fx/ k nx)) (a (fx+ k j)) (b (fx+ a 1))
+             (c (fx+ b nx)) (d (fx+ c 1)) (s (fx* 6 k)))
+        (rect-tris nx ny (fx+ k 1)
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set t0 s a)
+            (fx+ s 1) b) (fx+ s 2) d) (fx+ s 3) a) (fx+ s 4) d) (fx+ s 5) c)
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tags s (if (fx= j 0) 1 0))
+            (fx+ s 1) (if (fx= i (fx- nx 1)) 2 0))
+            (fx+ s 4) (if (fx= j (fx- ny 1)) 3 0)) (fx+ s 5) (if (fx= i 0) 4 0))))))
+
+  ;; Builds a rectangular P1 mesh (bottom/right/top/left tags 1/2/3/4) after size preflight.
+  (def fem-mesh-rect ((nx int) (ny int) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (lim FemLimits)) -> (r/Result FemMesh str)
+    (cond
+      ((not (fem-limits-valid-p lim)) (r/Err "fem: invalid limits"))
+      ((or (not (fixnump nx)) (not (fixnump ny))) (r/Err "fem: invalid grid division count"))
+      (t
+       (let ((mx (fx+ nx 0)) (my (fx+ ny 0))
+             (max-n (limit-i64 (femlimits-nodes lim))) (max-t (limit-i64 (femlimits-tris lim))))
+         (cond
+           ((or (fx<= mx 0) (fx<= my 0) (fx>= mx max-n) (fx>= my max-n))
+            (r/Err "fem: invalid grid division count"))
+           ((not (and (f64> x1 x0) (f64> y1 y0) (fem-finite-p (f64- x1 x0)) (fem-finite-p (f64- y1 y0))))
+            (r/Err "fem: invalid grid bounds"))
+           (t
+            (let* ((w (fx+ mx 1)) (n (fx* w (fx+ my 1))) (nt (fx* 2 (fx* mx my))))
+              (if (or (fx> n max-n) (fx> nt max-t) (fx> (fx* nt 3) 33554432))
+                (r/Err "fem: rectangular mesh exceeds limits")
+                (let* ((xy (rect-coords (vec x0 y0 x1 y1) mx my 0 w (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+                       (tt (rect-tris mx my 0 (i32-vec-make (fx* 3 nt) 0) (i32-vec-make (fx* 3 nt) 0))))
+                  (fem-mesh-from-arrays (car xy) (cdr xy) (car tt) (cdr tt) lim))))))))))
+
+  ;; Copies existing vertices, then appends midpoint slots without sharing the output vectors.
+  (def- copy-vertices ((m FemMesh) (n i64) (i i64) (slots i64) (x !f64-vec) (y !f64-vec) (comp !i32-vec)) -> FemMesh
+    (if (fx= i n) (upgrade-edges m 0 slots n x y comp (i32-vec-make (fx* 2 slots) 0))
+      (copy-vertices m n (fx+ i 1) slots (f64-vec-set x i (f64-vec-ref (femmesh-x m) i))
+        (f64-vec-set y i (f64-vec-ref (femmesh-y m) i)) (i32-vec-set comp i (i32-vec-ref (femmesh-component m) i)))))
+
+  ;; Avoids midpoint overflow and avoids halving equal or nearly equal subnormals first.
+  (def- midpoint ((a f64) (b f64)) -> f64
+    (let ((s (f64+ a b))) (if (fem-finite-p s) (f64* 0.5 s) (f64+ (f64* 0.5 a) (f64* 0.5 b)))))
+
+  ;; Reuses the earlier midpoint of a paired halfedge; emits exactly one per unique edge.
+  (def- upgrade-edges ((m FemMesh) (s i64) (n i64) (nnext i64)
+                       (x !f64-vec) (y !f64-vec) (comp !i32-vec) (tris !i32-vec)) -> FemMesh
+    (if (fx= n s) (make-femmesh x y tris 2 (femmesh-mates m) comp (femmesh-boundary m) (femmesh-tags m))
+      (let* ((e (fx/ s 3)) (j (fxmod s 3)) (k (fx+ (fx* 6 e) j))
+             (a (i32-vec-ref (femmesh-tris m) s)) (mate (i32-vec-ref (femmesh-mates m) s)))
+        (if (and (fx>= mate 0) (fx< mate s))
+          (let ((mid (i32-vec-ref tris (fx+ (fx* 6 (fx/ mate 3)) (fx+ 3 (fxmod mate 3))))))
+            (upgrade-edges m (fx+ s 1) n nnext x y comp (i32-vec-set (i32-vec-set tris k a) (fx+ k 3) mid)))
+          (let* ((b (i32-vec-ref (femmesh-tris m) (next-corner s)))
+                 (px (midpoint (f64-vec-ref x a) (f64-vec-ref x b))) (py (midpoint (f64-vec-ref y a) (f64-vec-ref y b))))
+            (upgrade-edges m (fx+ s 1) n (fx+ nnext 1) (f64-vec-set x nnext px) (f64-vec-set y nnext py)
+              (i32-vec-set comp nnext (i32-vec-ref comp a)) (i32-vec-set (i32-vec-set tris k a) (fx+ k 3) nnext)))))))
+
+  ;; Upgrades P1 to straight-sided P2 in O(nodes + edges), preserving boundary tags.
+  (def fem-mesh-p2-upgrade ((m FemMesh) (lim FemLimits)) -> (r/Result FemMesh str)
+    (let* ((nt (fem-triangle-count m)) (nv (fem-node-count m)) (slots (fx* 3 nt))
+           (n (if (fx= (femmesh-order m) 2) nv (fx+ nv (fx/ (fx+ slots (fem-boundary-count m)) 2)))))
+      (cond
+        ((or (not (fem-limits-valid-p lim)) (fx> n (limit-i64 (femlimits-nodes lim)))
+             (fx> nt (limit-i64 (femlimits-tris lim))) (fx> nt 5592405))
+         (r/Err "fem: quadratic mesh exceeds limits"))
+        ((fx= (femmesh-order m) 2) (r/Ok m))
+        (t (r/Ok (copy-vertices m nv 0 slots (f64-vec-make n 0.0) (f64-vec-make n 0.0) (i32-vec-make n 0)))))))
+
+  ;; Affine map and physical derivatives of its barycentric coordinates.
+  (struct FemGeom (x f64) (y f64) (xx f64) (xy f64) (yx f64) (yy f64) (det f64) (dx f64-vec) (dy f64-vec))
+
+  ;; Builds the Jacobian for a cell, or returns None for an invalid index.
+  (def fem-geometry ((m FemMesh) (e int)) -> (r/Option FemGeom)
+    (if (not (fixnump e)) (r/None)
+      (let ((k (fx+ e 0)))
+        (if (or (fx< k 0) (fx>= k (fem-triangle-count m))) (r/None)
+          (let* ((s (fx* k (fem-width m))) (idx (femmesh-tris m)) (xs (femmesh-x m)) (ys (femmesh-y m))
+                 (a (i32-vec-ref idx s)) (b (i32-vec-ref idx (fx+ s 1))) (c (i32-vec-ref idx (fx+ s 2)))
+                 (x (f64-vec-ref xs a)) (y (f64-vec-ref ys a))
+                 (xx (f64- (f64-vec-ref xs b) x)) (xy (f64- (f64-vec-ref ys b) y))
+                 (yx (f64- (f64-vec-ref xs c) x)) (yy (f64- (f64-vec-ref ys c) y))
+                 (det (f64- (f64* xx yy) (f64* yx xy))))
+            (r/Some (make-femgeom x y xx xy yx yy det
+              (f64-vec-from-list (list (f64/ (f64- xy yy) det) (f64/ yy det) (f64/ (f64- 0.0 xy) det)))
+              (f64-vec-from-list (list (f64/ (f64- yx xx) det) (f64/ (f64- 0.0 yx) det) (f64/ xx det))))))))))
+
+  ;; Evaluates an affine x-coordinate at reference (r,s).
+  (def fem-point-x ((g FemGeom) (u f64) (v f64)) -> f64
+    (f64+ (femgeom-x g) (f64+ (f64* u (femgeom-xx g)) (f64* v (femgeom-yx g)))))
+
+  ;; Evaluates an affine y-coordinate at reference (r,s).
+  (def fem-point-y ((g FemGeom) (u f64) (v f64)) -> f64
+    (f64+ (femgeom-y g) (f64+ (f64* u (femgeom-xy g)) (f64* v (femgeom-yy g)))))
+
+  ;; Degree-five Dunavant rule. Each lane is (r,s,w); weights sum to reference area 1/2.
+  (def fem-quadrature () -> (vec (tuple f64 f64 f64))
+    (vec (vec 0.33333333333333333 0.33333333333333333 0.1125)
+      (vec 0.47014206410511509 0.47014206410511509 0.06619707639425309)
+      (vec 0.05971587178976982 0.47014206410511509 0.06619707639425309)
+      (vec 0.47014206410511509 0.05971587178976982 0.06619707639425309)
+      (vec 0.10128650732345634 0.10128650732345634 0.062969590272413576)
+      (vec 0.79742698535308732 0.10128650732345634 0.062969590272413576)
+      (vec 0.10128650732345634 0.79742698535308732 0.062969590272413576)))
+
+  ;; Degree-five Gauss-Legendre rule on [0,1], for edge loads and Robin terms.
+  (def fem-edge-quadrature () -> (vec (pair f64 f64))
+    (vec (cons 0.11270166537925831 0.27777777777777778) (cons 0.5 0.44444444444444444)
+      (cons 0.88729833462074169 0.27777777777777778)))
+
+  ;; Fills one lane per basis function, returning (value, physical dx, physical dy) blocks.
+  (def- shape-loop ((g FemGeom) (l f64-vec) (n i64) (i i64) (v !f64-vec) (dx !f64-vec) (dy !f64-vec))
+      -> (tuple f64-vec f64-vec f64-vec)
+    (if (fx= i n) (vec v dx dy)
+      (let* ((a (if (fx< i 3) i (fx- i 3))) (b (fxmod (fx+ a 1) 3)) (la (f64-vec-ref l a))
+             (ax (f64-vec-ref (femgeom-dx g) a)) (ay (f64-vec-ref (femgeom-dy g) a)))
+        (cond
+          ((fx= n 3) (shape-loop g l n (fx+ i 1) (f64-vec-set v i la) (f64-vec-set dx i ax) (f64-vec-set dy i ay)))
+          ((fx< i 3)
+           (let ((scale (f64- (f64* 4.0 la) 1.0)))
+             (shape-loop g l n (fx+ i 1) (f64-vec-set v i (f64* la (f64- (f64* 2.0 la) 1.0)))
+               (f64-vec-set dx i (f64* scale ax)) (f64-vec-set dy i (f64* scale ay)))))
+          (t
+           (let* ((lb (f64-vec-ref l b)) (bx (f64-vec-ref (femgeom-dx g) b)) (by (f64-vec-ref (femgeom-dy g) b)))
+             (shape-loop g l n (fx+ i 1) (f64-vec-set v i (f64* 4.0 (f64* la lb)))
+               (f64-vec-set dx i (f64* 4.0 (f64+ (f64* lb ax) (f64* la bx))))
+               (f64-vec-set dy i (f64* 4.0 (f64+ (f64* lb ay) (f64* la by)))))))))))
+
+  ;; Evaluates P1/P2 Lagrange basis and physical gradients; other orders yield empty blocks.
+  (def fem-shape ((g FemGeom) (order int) (u f64) (v f64)) -> (tuple f64-vec f64-vec f64-vec)
+    (if (not (fixnump order))
+      (let ((none (f64-vec-make 0 0.0))) (vec none none none))
+      (let ((ord (fx+ order 0))
+            (bary (f64-vec-from-list (list (f64- 1.0 (f64+ u v)) u v))))
+        (cond
+          ((fx= ord 1) (vec bary (femgeom-dx g) (femgeom-dy g)))
+          ((fx= ord 2) (shape-loop g bary 6 0 (f64-vec-make 6 0.0) (f64-vec-make 6 0.0) (f64-vec-make 6 0.0)))
+          (t (let ((none (f64-vec-make 0 0.0))) (vec none none none)))))))
+
+  ;; Interpolates a nodal field, checking every callback result before proceeding.
+  (def- sample-nodes ((m FemMesh) (f FemField) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (fem-node-count m)) (r/Ok out)
+      (let ((v (funcall f (f64-vec-ref (femmesh-x m) i) (f64-vec-ref (femmesh-y m) i))))
+        (if (fem-finite-p v) (sample-nodes m f (fx+ i 1) (f64-vec-set out i v)) (r/Err "fem: non-finite nodal field")))))
+
+  ;; Interpolates exact/initial data at all nodes of a validated mesh.
+  (def fem-sample ((m FemMesh) (f FemField)) -> (r/Result f64-vec str)
+    (sample-nodes m f 0 (f64-vec-make (fem-node-count m) 0.0)))
+
+  ;; Evaluates the discrete field or one derivative against a local basis block.
+  (def- interpolate ((tris i32-vec) (u f64-vec) (phi f64-vec) (s i64) (i i64) (sum f64)) -> f64
+    (if (fx= i (f64-vec-len phi)) sum
+      (interpolate tris u phi s (fx+ i 1)
+        (f64+ sum (f64* (f64-vec-ref phi i) (f64-vec-ref u (i32-vec-ref tris (fx+ s i))))))))
+
+  ;; Accumulates the squared value error and, optionally, both squared gradient errors.
+  (def- error-points ((m FemMesh) (e i64) (g FemGeom) (u f64-vec) (f FemField) (fx0 FemField) (fy0 FemField)
+                      (h1 bool) (q (vec (tuple f64 f64 f64))) (i i64) (sum f64)) -> f64
+    (if (fx= i (len q)) sum
+      (let* ((p (at q i)) (a (at p 0)) (b (at p 1)) (s (fx* e (fem-width m))) (tris (femmesh-tris m))
+             (x (fem-point-x g a b)) (y (fem-point-y g a b)) (basis (fem-shape g (femmesh-order m) a b))
+             (dv (f64- (interpolate tris u (at basis 0) s 0 0.0) (funcall f x y)))
+             (ds (if h1
+                   (let ((dx (f64- (interpolate tris u (at basis 1) s 0 0.0) (funcall fx0 x y)))
+                         (dy (f64- (interpolate tris u (at basis 2) s 0 0.0) (funcall fy0 x y))))
+                     (f64+ (f64* dx dx) (f64* dy dy))) 0.0))
+             (v (f64+ sum (f64* (f64* (femgeom-det g) (at p 2)) (f64+ (f64* dv dv) ds)))))
+        (if (fem-finite-p v) (error-points m e g u f fx0 fy0 h1 q (fx+ i 1) v) v))))
+
+  ;; Integrates over every cell and reports non-finite data as a value error.
+  (def- error-cells ((m FemMesh) (u f64-vec) (f FemField) (dx FemField) (dy FemField) (h1 bool)
+                     (q (vec (tuple f64 f64 f64))) (e i64) (sum f64)) -> (r/Result f64 str)
+    (if (fx= e (fem-triangle-count m)) (r/Ok (f64sqrt sum))
+      (match (fem-geometry m e)
+        ((r/None) (r/Err "fem: invalid error integration cell"))
+        ((r/Some g)
+         (let ((v (error-points m e g u f dx dy h1 q 0 sum)))
+           (if (fem-finite-p v) (error-cells m u f dx dy h1 q (fx+ e 1) v)
+             (r/Err "fem: non-finite error integrand")))))))
+
+  ;; Shared length check for both norms before indexed access.
+  (def- error-norm ((m FemMesh) (u f64-vec) (f FemField) (dx FemField) (dy FemField) (h1 bool)) -> (r/Result f64 str)
+    (if (fx= (f64-vec-len u) (fem-node-count m)) (error-cells m u f dx dy h1 (fem-quadrature) 0 0.0)
+      (r/Err "fem: invalid error coefficient count")))
+
+  ;; Estimates the L2 error with the degree-five triangle rule.
+  (def fem-l2-error ((m FemMesh) (u f64-vec) (f FemField)) -> (r/Result f64 str)
+    (error-norm m u f f f nil))
+
+  ;; Estimates the full H1 norm, including the L2 part, with the same rule.
+  (def fem-h1-error ((m FemMesh) (u f64-vec) (f FemField) (dx FemField) (dy FemField)) -> (r/Result f64 str)
+    (error-norm m u f dx dy t)))
