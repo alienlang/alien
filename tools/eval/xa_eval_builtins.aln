@@ -1540,7 +1540,7 @@
                (xae-mod-add-trait-defs
                  (cons (xae-mod-trait-decl-name f mname) (xae-mod-trait-method-names (cddr f) mname nil))
                  defmap)
-               typmap adtset))
+               (xae-t15-mod-add-trait-assocs f typmap) adtset))
             ((equal hn "impl")
              (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps defmap typmap adtset))
             ((or (equal hn "struct") (equal hn "defstruct"))
@@ -1894,6 +1894,7 @@
          texpr
          (xae-mod-rw-sym texpr tpset t env))))
     ((xae-t12-quote-type-p texpr) texpr)
+    ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env))
     ((and (xae-t12-refine-shape-p texpr) (xae-t12-mod-refine-base-p (car texpr) tpset env))
      (cons (xae-mod-rw-type (car texpr) tpset env) (cdr texpr)))
     ((and (pairp texpr) (fx>= (xae-proper-list-len-loop texpr 0) 0))

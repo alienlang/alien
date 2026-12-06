@@ -404,9 +404,9 @@
       (let ((s (at snd 2)))
         (if (and (fx> (len s) 0) (not (fx= (at s 0) 33))) s nil)))))
 
-;; Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
+;; Collect value type parameter names from a header list, stopping at `:where` and skipping `!`-prefixed effect variables.
 (def xaf-bind-tparams-map (pitems bmap)
-  (if (null pitems)
+  (if (or (null pitems) (equal (xaf-sym-low (xaf-item-node (car pitems))) ":where"))
     bmap
     (let ((nm (xaf-tparam-name (xaf-item-node (car pitems)))))
       (if (null nm)
@@ -1087,18 +1087,12 @@
          (values (list a0 (car rest) (cadr rest)) (cddr rest)))
         ((and (equal hn "impl")
               (pairp rest)
-              (xaf-impl-cons-shape-p (xaf-item-node a0))
-              (let ((a1-nd (xaf-item-node (car rest))))
-                (and (eq (at a1-nd 0) 'list)
-                     (pairp (at a1-nd 1))
-                     (pairp (cdr (at a1-nd 1)))
-                     (let ((h1 (xaf-sym-low (xaf-item-node (car (at a1-nd 1))))))
-                       (and (not (null h1)) (not (xaf-defun-head-p h1)))))))
+              (xaf-t15-pimpl-hdr-p (xaf-item-node a0) (xaf-item-node (car rest))))
          (values (list a0 (car rest)) (cdr rest)))
         (t (values (list a0) rest))))))
 
-;; Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
-;; defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
+;; Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, an associated
+;; type `(:type Name ...)`, or the defined name of a `def`/`def-`/`defun`/`defun-local` member.
 (def- xaf-trait-impl-member-name (nd)
   (if (not (and (eq (at nd 0) 'list) (pairp (at nd 1))))
     nil
@@ -1106,6 +1100,7 @@
            (hn (xaf-sym-low (xaf-item-node (car xs)))))
       (cond
         ((null hn) nil)
+        ((equal hn ":type") (xaf-t15-assoc-member-name nd))
         ((xaf-defun-head-p hn)
          (if (pairp (cdr xs)) (xaf-type-hdr-name (xaf-item-node (cadr xs))) nil))
         (t hn)))))
@@ -2066,6 +2061,8 @@
                                (xaf-mk-type-or-node (cons hd-it new-args) (at nd 2))
                                (xaf-mk-list-node (cons hd-it new-args) (at nd 2))))
                    (values nil nd)))))
+            ((xaf-t15-record-head-p hn)
+             (xaf-t15-xform-record-type nd items bound flags src))
             ((and (or (equal hn "fn") (equal hn "function")) (pairp (cdr items)))
              (xaf-xform-fn-type nd items bound flags))
             ((equal hn "quote")
@@ -2131,6 +2128,7 @@
           (cond
             ((and (equal hn "or") (pairp (cdr items)) (xaf-items-have-singleton-type-p (cdr items))) t)
             ((xaf-is-refinement-type-p nd tmap) t)
+            ((xaf-t15-record-head-p hn) t)
             (t (xaf-any-p (cdr items) (lambda (it) (xaf-type-has-wrap-p (xaf-item-node it) tmap))))))))))
 
 ;; Tag the `->` atom of a rebuilt `def`/`lambda` return header when its return type follows the 88-col budget.
@@ -2501,6 +2499,8 @@
                       (fx>= (xaf-list-len xs) 4)
                       (xaf-param-spec-node-p (xaf-item-node (nth 2 xs))))))
       (cond
+        ((xaf-t15-assoc-entry-p nd)
+         (xaf-xform-trait-members (cdr items) is-trait bound flags (cons it acc) any-chg))
         (defp
          (bind (chg nd2) (xaf-xform-node nd bound flags)
            (let ((it2 (if chg (xaf-item-with-node it nd2) it)))
@@ -2527,7 +2527,9 @@
                   (put bound "__xaf_fn_tparams__"
                     (xaf-bind-tparams-map (at h0 1) (get-or bound "__xaf_fn_tparams__" (map)))))
                  (t bound))))
-      (bind (chg ms) (xaf-xform-trait-members members (equal hn "trait") b0 flags nil nil)
+      (bind (chg ms) (xaf-xform-trait-members members (equal hn "trait") b0
+                       (if (xaf-t15-no-fold-trait-impl-p hn hdr members) (xaf-t15-flags-no-fold flags) flags)
+                       nil nil)
         (xaf-ret-list-if chg (cons (car items) (xaf-append hdr ms)) (at nd 2) nd)))))
 
 ;; Top-level CST node transformer; folds discovered templates in preorder before descending.
@@ -2588,18 +2590,19 @@
                    (get-or bound "__xaf_fn_tparams__" (map))))
                bound))
          (b2 (xaf-bind-param-spec p-nd b1)))
-    (bind (pchg p-nd2) (xaf-xform-typed-binders-node p-nd b1 flags)
-      (bind (hdr rest1) (xaf-skip-defun-header (cdr (cddr items)))
-        (bind (hchg hdr2) (xaf-xform-ret-hdr hdr b1 flags)
-          (bind (ctrs body) (xaf-skip-defun-contracts rest1 nil)
-            (bind (bchg body2) (xaf-xform-items body b2 flags)
-              (xaf-ret-list-if (or pchg hchg bchg)
-                (cons (car items)
-                      (cons (cadr items)
-                            (cons (if pchg (xaf-item-with-node p-it p-nd2) p-it)
-                                  (xaf-append (xaf-tag-t12-ret-hdr hdr2 (get b1 "__xaf_types__"))
-                                              (xaf-append ctrs body2)))))
-                (at nd 2) nd))))))))
+    (bind (wchg hdr-nd2) (xaf-t15-xform-where-hdr hdr-nd bound)
+      (bind (pchg p-nd2) (xaf-xform-typed-binders-node p-nd b1 flags)
+        (bind (hdr rest1) (xaf-skip-defun-header (cdr (cddr items)))
+          (bind (hchg hdr2) (xaf-xform-ret-hdr hdr b1 flags)
+            (bind (ctrs body) (xaf-skip-defun-contracts rest1 nil)
+              (bind (bchg body2) (xaf-xform-items body b2 flags)
+                (xaf-ret-list-if (or wchg pchg hchg bchg)
+                  (cons (car items)
+                        (cons (if wchg (xaf-item-with-node (cadr items) hdr-nd2) (cadr items))
+                              (cons (if pchg (xaf-item-with-node p-it p-nd2) p-it)
+                                    (xaf-append (xaf-tag-t12-ret-hdr hdr2 (get b1 "__xaf_types__"))
+                                                (xaf-append ctrs body2)))))
+                  (at nd 2) nd)))))))))
 
 ;; Transform a `(module name ...)` body with module-scoped macros, types, and optional fold context.
 (def- xaf-xform-module-form (nd items bound flags)

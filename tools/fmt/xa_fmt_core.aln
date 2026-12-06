@@ -1178,6 +1178,7 @@
       (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
       (equal s "i32-vec") (equal s "u8-vec")
       (equal s "vec") (equal s "vector") (equal s "pvec") (equal s "map")
+      (equal s "record")
       (equal s "pid") (equal s "pair") (equal s "list")
       (equal s "?") (equal s "or") (equal s "tuple") (equal s "future")
       (equal s "fn") (equal s "function") (equal s "values")
@@ -1230,7 +1231,8 @@
 ;; Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments).
 (def xaf-is-type-ctor-head-p (s)
   (or (equal s "?") (equal s "list") (equal s "vec") (equal s "vector")
-      (equal s "pvec") (equal s "map") (equal s "pair") (equal s "tuple")
+      (equal s "pvec") (equal s "map") (equal s "record") (equal s "!record")
+      (equal s "pair") (equal s "tuple")
       (equal s "future") (equal s "fn") (equal s "function") (equal s "values")
       (equal s "pid") (equal s "chan")
       (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")

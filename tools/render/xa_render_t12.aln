@@ -378,3 +378,35 @@
   (bind (has-sym has-ref) (xar-t12-flags-loop (list forms) stbl nil nil)
     (let ((s1 (if has-sym (put stbl "__has_sym_lit" t) stbl)))
       (if has-ref (put s1 "__has_refine" t) s1))))
+
+;; True when any field in `fields` has a different lowercase key than `klow` that sanitizes to the same `kstem`.
+(def xar-t15-kstem-coll-p (fields (klow str) (kstem str) kw) -> bool
+  (cond
+    ((not (pairp fields)) nil)
+    ((let ((k2 (str (car (car fields)))))
+       (and (not (equal (string-downcase k2) klow))
+            (equal (xar-pascal-ident (sub k2 1 (len k2)) kw) kstem)))
+     t)
+    (t (xar-t15-kstem-coll-p (cdr fields) klow kstem kw))))
+
+;; Bind `match` pattern variables into `st`, using ADT variant field types when known and shadowing outer bindings.
+(def xar-t15-match-pat-st (pat st)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)))
+     (let ((low (string-downcase (str pat))))
+       (if (or (equal low "_") (equal low "else")) st (xar-t15-var st pat nil))))
+    ((and (pairp pat) (symbolp (car pat)) (not (null (car pat))))
+     (let ((sig (xar-t15-find (get st "registry") "sig/" (car pat) (get st "scope") (get st "imports"))))
+       (xar-t15-match-pat-fields (cdr pat) (if sig (cadr sig) nil) st)))
+    (t st)))
+
+;; Bind constructor pattern field variables to their variant field types (or nil when untyped/nested).
+(def- xar-t15-match-pat-fields (ps ftys st)
+  (if (not (pairp ps))
+    st
+    (let ((p (car ps))
+          (ft (if (pairp ftys) (car ftys) nil)))
+      (xar-t15-match-pat-fields (cdr ps) (if (pairp ftys) (cdr ftys) nil)
+        (if (and (symbolp p) (not (null p)) (not (eq p t)) (not (equal (string-downcase (str p)) "_")))
+          (xar-t15-var st p ft)
+          (xar-t15-match-pat-st p st))))))
