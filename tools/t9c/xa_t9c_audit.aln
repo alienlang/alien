@@ -19,8 +19,8 @@
 (def- xat9-user-compound-p ((a any)) -> bool
   (and (pairp a) (symbolp (car a)) (car a)
        (not (member (car a) '(list pair map pvec future pid fn function ? or values quote
-                              __xat9_het_list __xat9_het_vec __xat9_tp_vec __xat9_lit_map __xat9_het_val
-                              i64-vec f64-vec f32-vec i32-vec u8-vec)))))
+                              __xat9_het_list __xat9_het_vec __xat9_tp_vec __xat9_lit_map __xat9_lit_map_ref
+                              __xat9_het_val __xat9_lam_uv i64-vec f64-vec f32-vec i32-vec u8-vec)))))
 
 ;; True when a type fits the bare `vec` slot (vectors, tuples, vecp-narrowed TVs, or user struct/ADT values).
 (def- xat9-vec-like-p ((a any)) -> bool
@@ -61,11 +61,63 @@
     ((xat9-form-p d 'or) (xat9-union-accepts-p (cdr d) (cons '__xat9_het_vec elems)))
     (t nil)))
 
+;; True when `ty` contains any synthetic unannotated-lambda parameter variable `(__xat9_lam_uv id)`.
+(def- xat9-has-lam-uv-p ((ty any)) -> bool
+  (cond
+    ((not (pairp ty)) nil)
+    ((eq (car ty) '__xat9_lam_uv) t)
+    (t (or (xat9-has-lam-uv-p (car ty)) (xat9-has-lam-uv-p (cdr ty))))))
+
+;; Unifies expected `d` against actual `a` while threading `lam_uv` bindings `sol` across correlated fn slots.
+(def- xat9-unify-lam-uv ((d any) (a any) (sol (map i64 any))) -> (pair bool (map i64 any))
+  (cond
+    ((or (xat9-budget-err-p d) (xat9-budget-err-p a)) (cons nil sol))
+    ((xat9-lam-uv-p a)
+     (let ((id (cadr a)))
+       (if (has sol id)
+         (cons (xat9-compatible-p d (get sol id)) sol)
+         (cons t (if (or (null d) (eq d 'any) (xat9-lam-uv-p d)) sol (put sol id d))))))
+    ((xat9-lam-uv-p d)
+     (let ((id (cadr d)))
+       (if (has sol id)
+         (cons (xat9-compatible-p (get sol id) a) sol)
+         (cons t (if (or (null a) (eq a 'any) (xat9-lam-uv-p a)) sol (put sol id a))))))
+    ((and (not (xat9-has-lam-uv-p d)) (not (xat9-has-lam-uv-p a)))
+     (cons (xat9-compatible-p d a) sol))
+    ((and (or (xat9-form-p d 'fn) (xat9-form-p d 'function))
+          (or (xat9-form-p a 'fn) (xat9-form-p a 'function))
+          (pairp (cdr d)) (pairp (cddr d)) (pairp (cdr a)) (pairp (cddr a)))
+     (let ((pr (xat9-unify-lam-uv-list (cadr a) (cadr d) sol)))
+       (if (car pr) (xat9-unify-lam-uv (nth 2 d) (nth 2 a) (cdr pr)) pr)))
+    ((and (pairp d) (pairp a) (equal (car d) (car a)))
+     (if (and (eq (car d) 'vec) (or (null (cddr d)) (null (cddr a))))
+       (xat9-unify-lam-uv (cadr d) (cadr a) sol)
+       (xat9-unify-lam-uv-list (cdr d) (cdr a) sol)))
+    (t (cons (xat9-compatible-p d a) sol))))
+
+;; Positionally unifies two lists of component types under `xat9-unify-lam-uv`.
+(def- xat9-unify-lam-uv-list ((ds any) (as any) (sol (map i64 any))) -> (pair bool (map i64 any))
+  (cond
+    ((and (null ds) (null as)) (cons t sol))
+    ((not (and (pairp ds) (pairp as))) (cons nil sol))
+    (t
+     (let ((r (xat9-unify-lam-uv (car ds) (car as) sol)))
+       (if (car r) (xat9-unify-lam-uv-list (cdr ds) (cdr as) (cdr r)) r)))))
+
+;; Checks function type compatibility, unifying correlated `(__xat9_lam_uv id)` variables across params and return.
+(def- xat9-fn-compatible-p ((dps any) (dret any) (aps any) (aret any)) -> bool
+  (if (or (xat9-has-lam-uv-p dps) (xat9-has-lam-uv-p dret)
+          (xat9-has-lam-uv-p aps) (xat9-has-lam-uv-p aret))
+    (let ((pr (xat9-unify-lam-uv-list aps dps (map))))
+      (and (car pr) (car (xat9-unify-lam-uv dret aret (cdr pr)))))
+    (and (xat9-compatible-list-p aps dps) (xat9-compatible-p dret aret))))
+
 ;; Gradual consistency over source types. A dynamic leaf accepts a TV only at the same structural position.
 (def- xat9-compatible-p ((d any) (a any)) -> bool
   (cond
     ((or (xat9-budget-err-p d) (xat9-budget-err-p a)) nil)
-    ((or (null d) (null a) (eq d 'any) (eq a 'any) (eq a '__xat9_err) (equal d a)) t)
+    ((or (null d) (null a) (eq d 'any) (eq a 'any) (eq a '__xat9_err) (equal d a)
+         (xat9-lam-uv-p d) (xat9-lam-uv-p a)) t)
     ((xat9-form-p a '__xat9_tp_vec)
      (or (xat9-compatible-p d (cadr a)) (eq d 'vec) (eq d '__xat9_idx) (eq d '__xat9_seq)))
     ((xat9-form-p d '__xat9_tp_vec) (xat9-compatible-p (cadr d) a))
@@ -111,7 +163,7 @@
      (and (xat9-compatible-p (cadr d) (cadr a)) (xat9-compatible-p d (nth 2 a))))
     ((and (or (xat9-form-p d 'fn) (xat9-form-p d 'function))
           (or (xat9-form-p a 'fn) (xat9-form-p a 'function)))
-     (and (xat9-compatible-list-p (cadr a) (cadr d)) (xat9-compatible-p (nth 2 d) (nth 2 a))))
+     (xat9-fn-compatible-p (cadr d) (nth 2 d) (cadr a) (nth 2 a)))
     ((and (pairp d) (pairp a) (equal (car d) (car a)))
      (if (and (eq (car d) 'vec) (or (null (cddr d)) (null (cddr a))))
        (xat9-compatible-p (cadr d) (cadr a))
@@ -136,6 +188,7 @@
     ((eq ty '__xat9_idx) (cons "indexable" (fx- bud 1)))
     ((eq ty '__xat9_seq) (cons "sequence" (fx- bud 1)))
     ((eq ty '__xat9_pair_list) (cons "pair/list" (fx- bud 1)))
+    ((xat9-form-p ty '__xat9_lam_uv) (cons "?" (fx- bud 1)))
     ((xat9-form-p ty '__xat9_tp_vec) (cons (str (cadr ty)) (fx- bud 1)))
     ((xat9-form-p ty '__xat9_het_list) (cons "list" (fx- bud 1)))
     ((xat9-form-p ty '__xat9_het_vec) (cons "vec" (fx- bud 1)))
@@ -212,10 +265,6 @@
         ((eq h 'or) (xat9-tail-lambda-list-p args))
         ((and (eq h 'and) (pairp args)) (xat9-tail-lambda-p (xat9-last args)))
         (t nil)))))
-
-;; Budget exhaustion failure pair returned whenever the shared audit step budget runs out.
-(def- xat9-bud-fail () -> (pair (? str) i64)
-  (cons "Type error: inferred type exceeds the type size budget" -1))
 
 ;; Refines an unrefined inferred-map local `v` in `env` with newly observed key/value types `mk`/`mv`.
 (def- xat9-refine-lit-map-var ((v any) (mk any) (mv any) (env (map sym any))) -> (map sym any)
@@ -339,79 +388,113 @@
     (xat9-pattern-items (cdr ps) (if (pairp ts) (cdr ts) nil)
       (xat9-pattern-types (car ps) (if (pairp ts) (car ts) nil) env sigs) sigs)))
 
-;; True when a typed let initializer is checked bidirectionally against `decl`, matching `xa-gtyp-eval-uniq`.
-(def- xat9-bidir-let-rhs-p ((rhs any) (decl any)) -> bool
-  (let ((u (or (xat9-unwrap-nullable decl) decl)))
-    (or (and (pairp rhs) (symbolp (car rhs))
-             (member (car rhs) '(if cond case match progn let let* par-let bind mv-let when unless lambda vec)))
-        (and (xat9-fn-type-p u) (xat9-tail-lambda-p rhs)))))
-
-;; Checks let initializers under shared budget `bud` and returns `(vec err new-env rem-bud)` without re-typing.
-(def- xat9-check-let ((bs any) (seq bool) (outer (map sym any)) (cur (map sym any)) (ctx (vec any))
-                      (bud i64)) -> (vec any)
+;; Dereferences live `(__xat9_lit_map_ref id)` cells in `ty` against `mref` under budget `bud`, returning `(ty . bud)`.
+(def- xat9-deref-b ((ty any) (mref (map i64 any)) (bud i64)) -> (pair any i64)
   (cond
-    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" cur -1))
-    ((not (pairp bs)) (vec nil cur bud))
+    ((or (fx= (len mref) 0) (not (pairp ty))) (cons ty bud))
+    ((fx<= bud 0) (cons '__xat9_type_budget_err -1))
+    ((xat9-form-p ty '__xat9_lit_map_ref)
+     (let* ((cell (get-or mref (cadr ty) (cons nil nil)))
+            (kr (xat9-deref-b (car cell) mref (fx- bud 1))))
+       (if (fx<= (cdr kr) 0)
+         kr
+         (let ((vr (xat9-deref-b (cdr cell) mref (cdr kr))))
+           (if (fx<= (cdr vr) 0) vr (cons (list '__xat9_lit_map (car kr) (car vr)) (cdr vr)))))))
     (t
-     (let ((b (car bs)) (env (if seq cur outer)) (sigs (at ctx 0)) (vars (at ctx 1)))
-       (if (not (and (pairp b) (pairp (cdr b))))
-         (xat9-check-let (cdr bs) seq outer cur ctx bud)
-         (let* ((rhs (cadr b))
-                (tr (xat9-type-b rhs env sigs bud))
-                (actual (car tr))
-                (b1 (cdr tr))
-                (decl (xat9-expand (xat9-ann (car b)) sigs vars)))
-           (cond
-             ((xat9-budget-err-msg decl) (vec (xat9-budget-err-msg decl) cur -1))
-             ((xat9-budget-err-msg actual) (vec (xat9-budget-err-msg actual) cur -1))
-             ((fx<= b1 0) (vec "Type error: inferred type exceeds the type size budget" cur -1))
-             (t
-              (let* ((sub-lam (and decl (not (eq decl 'any)) (xat9-lambda-subsumed-p rhs decl)))
-                     (er (if sub-lam (cons nil b1) (xat9-check-expr rhs env ctx b1))))
-                (if (car er)
-                  (vec (car er) cur (cdr er))
-                  (let ((mr (cond
-                              ((or (null decl) (eq decl 'any)) (cons nil (cdr er)))
-                              ((xat9-bidir-let-rhs-p rhs decl)
-                               (xat9-check-expected rhs decl "let binding" env ctx (cdr er)))
-                              (t (cons (xat9-mismatch decl actual "let binding" ctx) (cdr er))))))
-                    (if (car mr)
-                      (vec (car mr) cur (cdr mr))
-                      (let ((rr (if seq
-                                  (xat9-refine-env-step rhs t cur sigs (cdr mr))
-                                  (xat9-refine-env-step rhs nil cur sigs (cdr mr)))))
-                        (if (or (fx<= (cdr rr) 0) (xat9-budget-err-p (car rr)))
-                          (vec (or (xat9-budget-err-msg (car rr))
-                                   "Type error: inferred type exceeds the type size budget") cur -1)
-                          (xat9-check-let (cdr bs) seq outer
-                            (xat9-let-bind-one (car b) actual (car rr) sigs vars) ctx (cdr rr))))))))))))))))
+     (let ((lr (xat9-deref-b (car ty) mref (fx- bud 1))))
+       (if (fx<= (cdr lr) 0)
+         lr
+         (let ((rr (xat9-deref-b (cdr ty) mref (cdr lr))))
+           (if (fx<= (cdr rr) 0) rr (cons (cons (car lr) (car rr)) (cdr rr)))))))))
+
+;; Resolves any live inferred-map references in `ty` against `mref`, short-circuiting in O(1) when `mref` is empty.
+(def- xat9-deref ((ty any) (mref (map i64 any))) -> any
+  (if (or (fx= (len mref) 0) (not (pairp ty))) ty (car (xat9-deref-b ty mref 4096))))
+
+;; Resolves any live inferred-map references across a list of argument types, O(1) when `mref` is empty.
+(def- xat9-deref-list ((ts any) (mref (map i64 any)) (acc (list any))) -> (list any)
+  (cond
+    ((fx= (len mref) 0) ts)
+    ((not (pairp ts)) (reverse acc))
+    (t (xat9-deref-list (cdr ts) mref (cons (xat9-deref (car ts) mref) acc)))))
+
+;; Allocates a fresh live inferred-map cell `(__xat9_lit_map_ref id)` in audit state `st = (vec mref next-id)`.
+(def- xat9-alloc-lit-map ((st (vec any))) -> (pair any (vec any))
+  (let ((id (at st 1)))
+    (cons (list '__xat9_lit_map_ref id) (vec (put (at st 0) id (cons nil nil)) (fx+ id 1)))))
+
+;; Updates a live inferred-map cell on `put`/`map-put`, filling open (`nil`) slots monotonically in `mref` while
+;; returning a snapshot `(__xat9_lit_map nk nv)` if widening/heterogeneity diverges from the cell's unified slot types.
+(def- xat9-put-lit-map-ref ((id i64) (bk any) (bv any) (st (vec any))) -> (pair any (vec any))
+  (let* ((mref (at st 0))
+         (cell (get-or mref id (cons nil nil)))
+         (ok (car cell))
+         (ov (cdr cell))
+         (dk (xat9-deref bk mref))
+         (dv (xat9-deref bv mref))
+         (nk (xat9-lit-map-join ok dk nil))
+         (nv (xat9-lit-map-join ov dv nil)))
+    (cond
+      ((xat9-budget-err-p nk) (cons nk st))
+      ((xat9-budget-err-p nv) (cons nv st))
+      (t
+       (let* ((rk (if (null ok) nk ok))
+              (rv (if (null ov) nv ov))
+              (nmref (if (and (equal rk ok) (equal rv ov)) mref (put mref id (cons rk rv))))
+              (nst (vec nmref (at st 1))))
+         (if (and (equal nk rk) (equal nv rv))
+           (cons (list '__xat9_lit_map_ref id) nst)
+           (cons (xat9-cap-ty (list '__xat9_lit_map nk nv)) nst)))))))
+
+;; Fills open (`nil`) slots of a live inferred-map cell when it flows into a declared `(map K V)` slot.
+(def- xat9-refine-map-slot ((ty any) (exp any) (st (vec any))) -> (vec any)
+  (let ((uexp (or (xat9-unwrap-nullable exp) exp)))
+    (if (not (and (xat9-form-p ty '__xat9_lit_map_ref) (xat9-form-p uexp 'map)))
+      st
+      (let* ((id (cadr ty))
+             (mref (at st 0))
+             (cell (get-or mref id (cons nil nil)))
+             (ok (car cell))
+             (ov (cdr cell))
+             (ek (xat9-element uexp 'map 1))
+             (ev (xat9-element uexp 'map 2))
+             (nk (if (and (null ok) (not (null ek)) (not (xat9-budget-err-p ek))) ek ok))
+             (nv (if (and (null ov) (not (null ev)) (not (xat9-budget-err-p ev))) ev ov)))
+        (if (and (equal nk ok) (equal nv ov)) st (vec (put mref id (cons nk nv)) (at st 1)))))))
+
+;; Refines any live inferred-map arguments against instantiated callee parameter slots `sps`.
+(def- xat9-refine-map-args ((ts any) (sps any) (st (vec any))) -> (vec any)
+  (if (not (and (pairp ts) (pairp sps)))
+    st
+    (xat9-refine-map-args (cdr ts) (cdr sps) (xat9-refine-map-slot (car ts) (car sps) st))))
 
 ;; Checks each bind annotation against the corresponding known producer component.
-(def- xat9-check-bind ((ps any) (ts any) (ctx (vec any))) -> (? str)
+(def- xat9-check-bind ((ps any) (ts any) (mref (map i64 any)) (ctx (vec any))) -> (? str)
   (if (not (and (pairp ps) (pairp ts))) nil
-    (let ((decl (xat9-expand (xat9-ann (car ps)) (at ctx 0) (at ctx 1))))
+    (let ((decl (xat9-expand (xat9-ann (car ps)) (at ctx 0) (at ctx 1)))
+          (act (xat9-deref (car ts) mref)))
       (or (xat9-budget-err-msg decl)
-          (xat9-budget-err-msg (car ts))
-          (xat9-mismatch decl (car ts) "bind component" ctx)
-          (xat9-check-bind (cdr ps) (cdr ts) ctx)))))
+          (xat9-budget-err-msg act)
+          (xat9-mismatch decl act "bind component" ctx)
+          (xat9-check-bind (cdr ps) (cdr ts) mref ctx)))))
 
 ;; Checks one callable's arguments against declared slots under budget `bud`, pushing concrete `(fn ...)` types into tail lambdas.
 (def- xat9-check-args ((ps any) (args any) (ts any) (push-lam bool) (env (map sym any)) (ctx (vec any))
-                       (bud i64)) -> (pair (? str) i64)
+                       (st (vec any)) (bud i64)) -> (vec any)
   (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((not (and (pairp ps) (pairp args) (pairp ts))) (cons nil bud))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (and (pairp ps) (pairp args) (pairp ts))) (vec nil nil st bud))
     (t
      (let* ((p (car ps))
             (a (car args))
             (et (or (xat9-unwrap-nullable p) p))
             (merr (xat9-mismatch p (car ts) "call argument" ctx)))
        (if merr
-         (cons merr bud)
+         (vec merr nil st bud)
          (let ((lr (if (and push-lam (xat9-fn-type-p et) (xat9-fn-has-concrete-p et) (xat9-tail-lambda-p a))
-                     (xat9-check-expected a et "call argument" env ctx bud)
-                     (cons nil bud))))
-           (if (car lr) lr (xat9-check-args (cdr ps) (cdr args) (cdr ts) push-lam env ctx (cdr lr)))))))))
+                     (xat9-check a et "call argument" env ctx st bud)
+                     (vec nil nil st bud))))
+           (if (at lr 0) lr (xat9-check-args (cdr ps) (cdr args) (cdr ts) push-lam env ctx (at lr 2) (at lr 3)))))))))
 
 ;; Builds a list of `n` copies of `v` for variadic concrete builtins such as `cat` and `+`.
 (def- xat9-repeat ((v any) (n i64) (acc (list any))) -> (list any)
@@ -504,6 +587,17 @@
           (or (xat9-mismatch (xat9-element t0 'map 1) t1 "call argument" ctx)
               (xat9-mismatch (xat9-element t0 'map 2) t2 "call argument" ctx)))
          ((xat9-form-p t0 '__xat9_lit_map) nil)
+         ((and (eq h 'put) (xat9-form-p t0 'tuple))
+          (or (xat9-mismatch 'i64 t1 "call argument" ctx)
+              (let ((idx (if (and (pairp args) (pairp (cdr args))) (cadr args) nil)))
+                (if (fixnump idx)
+                  (let* ((es (cdr t0))
+                         (n (xat9-list-len es 0))
+                         (ridx (if (fx< idx 0) (fx+ n idx) idx)))
+                    (if (and (fx>= ridx 0) (fx< ridx n))
+                      (xat9-mismatch (nth ridx es) t2 "call argument" ctx)
+                      nil))
+                  nil))))
          ((and (eq h 'put) (xat9-form-p t0 'vec))
           (or (xat9-mismatch 'i64 t1 "call argument" ctx)
               (xat9-mismatch (xat9-element t0 'vec 1) t2 "call argument" ctx)))
@@ -521,7 +615,19 @@
                  (xat9-mismatch v t2 "call argument" ctx) nil)))
          nil))
       ((eq h 'vec-set)
-       (if (xat9-form-p t0 'vec) (xat9-mismatch (xat9-element t0 'vec 1) t2 "call argument" ctx) nil))
+       (cond
+         ((xat9-form-p t0 'tuple)
+          (let ((idx (if (and (pairp args) (pairp (cdr args))) (cadr args) nil)))
+            (if (fixnump idx)
+              (let* ((es (cdr t0))
+                     (n (xat9-list-len es 0))
+                     (ridx (if (fx< idx 0) (fx+ n idx) idx)))
+                (if (and (fx>= ridx 0) (fx< ridx n))
+                  (xat9-mismatch (nth ridx es) t2 "call argument" ctx)
+                  nil))
+              nil)))
+         ((xat9-form-p t0 'vec) (xat9-mismatch (xat9-element t0 'vec 1) t2 "call argument" ctx))
+         (t nil)))
       ((eq h 'pvec-push)
        (if (xat9-form-p t0 'pvec) (xat9-mismatch (xat9-element t0 'pvec 1) t1 "call argument" ctx) nil))
       ((eq h 'pvec-set)
@@ -539,16 +645,41 @@
                    (t (or (xat9-element t0 'vec 1) (xat9-element t0 'pvec 1))))))
          (if (and el (not (eq el 'any)) (not (eq t2 '__xat9_nil)))
            (xat9-mismatch el t2 "call argument" ctx) nil)))
+      ((eq h 'map-merge)
+       (cond
+         ((and (xat9-form-p t0 'map) (or (xat9-form-p t1 'map) (xat9-form-p t1 '__xat9_lit_map)))
+          (xat9-mismatch t0 t1 "call argument" ctx))
+         ((and (xat9-form-p t1 'map) (xat9-form-p t0 '__xat9_lit_map))
+          (xat9-mismatch t1 t0 "call argument" ctx))
+         (t nil)))
       ((eq h 'list-head-or)
        (let ((el (or (xat9-element t0 'list 1) (xat9-element t0 'pair 1))))
          (if (and el (not (eq el 'any)) (not (eq t1 '__xat9_nil)))
            (xat9-mismatch el t1 "call argument" ctx) nil)))
       (t nil))))
 
-;; Binds lambda parameters against expected `(fn (fps...) ...)` slots, checking explicit annotations contravariantly.
-(def- xat9-check-lam-params ((rawps any) (fps any) (env (map sym any)) (ctx (vec any))) -> (pair (? str) (map sym any))
+;; Checks a synthesized result type `ty` against optional `expected`, refining any open inferred-map cell.
+(def- xat9-finish ((ty any) (expected any) (pos str) (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
+  (cond
+    ((xat9-budget-err-msg ty) (vec (xat9-budget-err-msg ty) ty st -1))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" ty st -1))
+    ((not expected) (vec nil ty st bud))
+    (t
+     (let ((dty (xat9-deref ty (at st 0))))
+       (cond
+         ((xat9-budget-err-msg dty) (vec (xat9-budget-err-msg dty) ty st -1))
+         (t
+          (let ((merr (xat9-mismatch expected dty pos ctx)))
+            (if merr
+              (vec merr ty st bud)
+              (vec nil ty (xat9-refine-map-slot ty expected st) bud)))))))))
+
+;; Binds lambda parameters against expected `(fn (fps...) ...)` slots, checking explicit annotations contravariantly
+;; and assigning fresh `(__xat9_lam_uv id)` placeholders when an expected slot is unknown or `any`.
+(def- xat9-check-lam-params ((rawps any) (fps any) (env (map sym any)) (ctx (vec any)) (st (vec any))
+                             (acc (list any))) -> (vec any)
   (if (not (and (pairp rawps) (pairp fps)))
-    (cons nil env)
+    (vec nil env (reverse acc) st)
     (let* ((p (car rawps))
            (fp (car fps))
            (name (xat9-name p))
@@ -557,274 +688,304 @@
            (vars (at ctx 1)))
       (if rawt
         (let ((pt (xat9-expand rawt sigs vars)))
-          (cond
-            ((eq pt '__xat9_budget_err) (cons "Type alias expansion size limit exceeded" env))
-            (t
-             (let ((err (xat9-mismatch pt fp "lambda parameter" ctx)))
-               (if err
-                 (cons err env)
-                 (xat9-check-lam-params (cdr rawps) (cdr fps)
-                   (if (and name (symbolp name)) (put env name pt) env) ctx))))))
-        (xat9-check-lam-params (cdr rawps) (cdr fps)
-          (if (and name (symbolp name)) (put env name fp) env) ctx)))))
+          (if (eq pt '__xat9_budget_err)
+            (vec "Type alias expansion size limit exceeded" env nil st)
+            (let ((err (xat9-mismatch pt fp "lambda parameter" ctx)))
+              (if err
+                (vec err env nil st)
+                (xat9-check-lam-params (cdr rawps) (cdr fps)
+                  (if (and name (symbolp name)) (put env name pt) env) ctx st (cons pt acc))))))
+        (let* ((use-uv (or (null fp) (eq fp 'any)))
+               (bt (if use-uv (list '__xat9_lam_uv (at st 1)) fp))
+               (nst (if use-uv (vec (at st 0) (fx+ (at st 1) 1)) st)))
+          (xat9-check-lam-params (cdr rawps) (cdr fps)
+            (if (and name (symbolp name)) (put env name bt) env) ctx nst (cons bt acc)))))))
 
-;; Bidirectionally checks a literal `(lambda rawps [-> rawret] body...)` against expected function type `dexp` under `bud`.
-(def- xat9-check-lambda ((e any) (dexp any) (pos str) (env (map sym any)) (ctx (vec any))
-                         (bud i64)) -> (pair (? str) i64)
-  (if (fx<= bud 0)
-    (xat9-bud-fail)
-    (let* ((sigs (at ctx 0))
-           (vars (at ctx 1))
-           (rawps (cadr e))
-           (fps (cadr dexp))
-           (fret (nth 2 dexp))
-           (raw-rt (xat9-ret (cddr e)))
-           (lbody (if raw-rt (cdr (cddr e)) (cddr e))))
-      (if (not (fx= (xat9-list-len rawps 0) (xat9-list-len fps 0)))
-        (let ((lr (xat9-lambda-type-b e env sigs bud)))
-          (if (or (fx<= (cdr lr) 0) (xat9-budget-err-p (car lr)))
-            (cons (or (xat9-budget-err-msg (car lr)) "Type error: inferred type exceeds the type size budget") -1)
-            (cons (xat9-mismatch dexp (car lr) pos ctx) (cdr lr))))
-        (let ((pr (xat9-check-lam-params rawps fps env ctx)))
-          (cond
-            ((car pr) (cons (car pr) bud))
-            (raw-rt
-             (let ((dret (xat9-expand raw-rt sigs vars)))
-               (cond
-                 ((eq dret '__xat9_budget_err) (cons "Type alias expansion size limit exceeded" -1))
-                 (t
-                  (let ((merr (xat9-mismatch fret dret pos ctx)))
-                    (if merr (cons merr bud) (xat9-check-body lbody dret (cdr pr) ctx bud)))))))
-            (t (xat9-check-body lbody fret (cdr pr) ctx bud))))))))
+;; Single-pass bidirectional checker for `(lambda ps [-> ret] body...)`, checking the body once.
+(def- xat9-check-lambda-form ((e any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
+                              (st (vec any)) (bud i64)) -> (vec any)
+  (let* ((sigs (at ctx 0))
+         (vars (at ctx 1))
+         (ps (cadr e))
+         (raw-rt (xat9-ret (cddr e)))
+         (lbody (if raw-rt (cdr (cddr e)) (cddr e)))
+         (dexp (if expected (or (xat9-unwrap-nullable expected) expected) nil)))
+    (if (and dexp (xat9-fn-type-p dexp) (fx= (xat9-list-len ps 0) (xat9-list-len (cadr dexp) 0)))
+      (let ((pr (xat9-check-lam-params ps (cadr dexp) env ctx st nil)))
+        (cond
+          ((at pr 0) (vec (at pr 0) nil (at pr 3) bud))
+          (raw-rt
+           (let ((dret (xat9-expand raw-rt sigs vars)))
+             (if (eq dret '__xat9_budget_err)
+               (vec "Type alias expansion size limit exceeded" nil (at pr 3) -1)
+               (let ((merr (xat9-mismatch (nth 2 dexp) dret pos ctx)))
+                 (if merr
+                   (vec merr nil (at pr 3) bud)
+                   (let ((br (xat9-check-body lbody dret "return" (at pr 1) ctx (at pr 3) bud)))
+                     (if (at br 0) br (vec nil (xat9-cap-ty (list 'fn (at pr 2) dret)) (at br 2) (at br 3)))))))))
+          (t
+           (let ((br (xat9-check-body lbody (nth 2 dexp) "return" (at pr 1) ctx (at pr 3) bud)))
+             (if (at br 0) br (vec nil (xat9-cap-ty (list 'fn (at pr 2) (nth 2 dexp))) (at br 2) (at br 3)))))))
+      (let* ((rt (xat9-expand raw-rt sigs vars))
+             (pr (xat9-bind-lam-uvs ps env sigs vars (at st 1) nil)))
+        (if (or (eq rt '__xat9_budget_err) (eq (at pr 1) '__xat9_budget_err))
+          (vec "Type alias expansion size limit exceeded" nil st -1)
+          (let ((br (xat9-check-body lbody rt "return" (at pr 0) ctx (vec (at st 0) (at pr 2)) bud)))
+            (if (at br 0)
+              br
+              (xat9-finish (xat9-cap-ty (list 'fn (at pr 1) (if raw-rt rt (at br 1))))
+                expected pos ctx (at br 2) (at br 3)))))))))
 
-;; True when `e` is a literal `(lambda ...)` whose parameter arity matches expected function type `expected`,
-;; so `xat9-check-lambda` subsumes `xat9-check-expr` and avoids exponential re-checking on nested lambdas.
-(def- xat9-lambda-subsumed-p ((e any) (expected any)) -> bool
-  (and expected (xat9-form-p e 'lambda) (pairp (cdr e))
-       (let ((dexp (or (xat9-unwrap-nullable expected) expected)))
-         (and (xat9-fn-type-p dexp)
-              (fx= (xat9-list-len (cadr e) 0) (xat9-list-len (cadr dexp) 0))))))
-
-;; Checks a tail `let`/`let*`/`par-let` or `bind`/`mv-let` once while forwarding `expected`, avoiding duplicate re-typing.
-(def- xat9-check-body-tail ((e any) (expected any) (env (map sym any)) (ctx (vec any))
-                            (bud i64)) -> (pair (? str) i64)
-  (let ((h (if (pairp e) (car e) nil)) (sigs (at ctx 0)) (vars (at ctx 1)))
-    (cond
-      ((and expected (or (eq h 'let) (eq h 'let*) (eq h 'par-let)) (pairp (cdr e)))
-       (let ((lr (xat9-check-let (cadr e) (eq h 'let*) env env ctx (fx- bud 1))))
-         (if (at lr 0) (cons (at lr 0) (at lr 2)) (xat9-check-body (cddr e) expected (at lr 1) ctx (at lr 2)))))
-      ((and expected (or (eq h 'bind) (eq h 'mv-let)) (pairp (cdr e)) (pairp (cddr e)))
-       (let ((vr (xat9-values-types-b (nth 2 e) env sigs (fx- bud 1))))
-         (if (or (fx<= (cdr vr) 0) (xat9-budget-err-p (car vr)))
-           (cons (or (xat9-budget-err-msg (car vr)) "Type error: inferred type exceeds the type size budget") -1)
-           (let ((pr (xat9-check-expr (nth 2 e) env ctx (cdr vr))))
-             (if (car pr)
-               pr
-               (let ((berr (xat9-check-bind (cadr e) (car vr) ctx)))
-                 (if berr
-                   (cons berr (cdr pr))
-                   (xat9-check-body (cdr (cddr e)) expected
-                     (xat9-bind-types (cadr e) (car vr) env sigs vars) ctx (cdr pr)))))))))
-      ((xat9-lambda-subsumed-p e expected) (xat9-check-expected e expected "return" env ctx bud))
-      (t
-       (let ((er (xat9-check-expr e env ctx bud)))
-         (if (car er) er (xat9-check-expected e expected "return" env ctx (cdr er))))))))
-
-;; Finds the optional declared result and checks only it, threading shared budget and inferred-map call refinements.
-(def- xat9-check-body ((es any) (expected any) (env (map sym any)) (ctx (vec any))
-                       (bud i64)) -> (pair (? str) i64)
+;; Checks non-tail statements in reversed sequence order (matching `xa-gtyp-chk-push-seq`) while threading `st` and `bud`.
+(def- xat9-check-body-rev ((es any) (env (map sym any)) (ctx (vec any)) (st (vec any))
+                           (bud i64)) -> (vec any)
   (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((not (pairp es)) (cons nil bud))
-    ((pairp (cdr es))
-     (let ((er (xat9-check-expr (car es) env ctx bud)))
-       (if (car er)
-         er
-         (let ((rr (xat9-refine-env-step (car es) nil env (at ctx 0) (cdr er))))
-           (if (or (fx<= (cdr rr) 0) (xat9-budget-err-p (car rr)))
-             (cons (or (xat9-budget-err-msg (car rr)) "Type error: inferred type exceeds the type size budget") -1)
-             (xat9-check-body (cdr es) expected (car rr) ctx (cdr rr)))))))
-    (t (xat9-check-body-tail (car es) expected env ctx bud))))
-
-;; Unwraps result-bearing match clauses while respecting guards, pattern scope, and shared budget `bud`.
-(def- xat9-check-match ((cls any) (sty any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
-                        (bud i64)) -> (pair (? str) i64)
-  (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((not (pairp cls)) (cons nil bud))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (pairp es)) (vec nil nil st bud))
     (t
-     (let* ((c (car cls))
-            (cr (if (and (pairp c) (pairp (cdr c)))
-                  (let ((nenv (xat9-pattern-types (car c) sty env (at ctx 0)))
-                        (body (if (and (eq (cadr c) ':when) (pairp (cddr c))) (cddr c) (cdr c))))
-                    (if expected
-                      (xat9-check-expected (xat9-last body) expected pos nenv ctx bud)
-                      (xat9-check-body body nil nenv ctx bud)))
-                  (cons nil bud))))
-       (if (car cr) cr (xat9-check-match (cdr cls) sty expected pos env ctx (cdr cr)))))))
+     (let ((r (xat9-check (car es) nil "expression" env ctx st bud)))
+       (if (at r 0) r (xat9-check-body-rev (cdr es) env ctx (at r 2) (at r 3)))))))
 
-;; Walks cond clauses while threading narrowing, budget `bud`, and checking implicit nil fallthrough when non-exhaustive.
-(def- xat9-check-cond ((cls any) (expected any) (pos str) (exh bool) (env (map sym any)) (ctx (vec any))
-                       (bud i64)) -> (pair (? str) i64)
+;; Checks a statement sequence once in compiler right-to-left stack order (`xa-gtyp-chk-push-seq`), forwarding `expected` to the tail.
+(def- xat9-check-body ((es any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
+                       (st (vec any)) (bud i64)) -> (vec any)
+  (cond
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (pairp es)) (xat9-finish nil expected pos ctx st bud))
+    ((not (pairp (cdr es))) (xat9-check (car es) expected pos env ctx st bud))
+    (t
+     (let* ((rev (reverse es))
+            (tr (xat9-check (car rev) expected pos env ctx st bud)))
+       (if (at tr 0)
+         tr
+         (let ((rr (xat9-check-body-rev (cdr rev) env ctx (at tr 2) (at tr 3))))
+           (if (at rr 0) rr (vec nil (at tr 1) (at rr 2) (at rr 3)))))))))
+
+;; True when a typed let initializer is checked bidirectionally against `decl`, matching `xa-gtyp-eval-uniq`.
+(def- xat9-bidir-let-rhs-p ((rhs any) (decl any)) -> bool
+  (let ((u (or (xat9-unwrap-nullable decl) decl)))
+    (or (and (pairp rhs) (symbolp (car rhs))
+             (member (car rhs) '(if cond case match progn let let* par-let bind mv-let when unless lambda vec)))
+        (and (xat9-fn-type-p u) (xat9-tail-lambda-p rhs)))))
+
+;; Single-pass checker for `let`/`let*`/`par-let` bindings, threading `st` left-to-right and returning `(vec err env st bud)`.
+(def- xat9-check-let ((bs any) (seq bool) (outer (map sym any)) (cur (map sym any)) (ctx (vec any))
+                      (st (vec any)) (bud i64)) -> (vec any)
+  (cond
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" cur st -1))
+    ((not (pairp bs)) (vec nil cur st bud))
+    (t
+     (let ((b (car bs)) (env (if seq cur outer)) (sigs (at ctx 0)) (vars (at ctx 1)))
+       (if (not (and (pairp b) (pairp (cdr b))))
+         (xat9-check-let (cdr bs) seq outer cur ctx st bud)
+         (let ((decl (xat9-expand (xat9-ann (car b)) sigs vars)))
+           (if (xat9-budget-err-msg decl)
+             (vec (xat9-budget-err-msg decl) cur st -1)
+             (let* ((rhs (cadr b))
+                    (has-decl (and decl (not (eq decl 'any))))
+                    (bidir (and has-decl (xat9-bidir-let-rhs-p rhs decl)))
+                    (rr (xat9-check rhs (if bidir decl nil) "let binding" env ctx st bud)))
+               (if (at rr 0)
+                 (vec (at rr 0) cur (at rr 2) (at rr 3))
+                 (let ((fr (if (and has-decl (not bidir))
+                             (xat9-finish (at rr 1) decl "let binding" ctx (at rr 2) (at rr 3))
+                             rr)))
+                   (if (at fr 0)
+                     (vec (at fr 0) cur (at fr 2) (at fr 3))
+                     (xat9-check-let (cdr bs) seq outer
+                       (xat9-let-bind-one (car b) (at fr 1) cur sigs vars) ctx (at fr 2) (at fr 3)))))))))))))
+
+;; Single-pass checker for `if`, pushing `expected` into both narrowed arms and threading `st` from cond -> then -> else.
+(def- xat9-check-if ((args any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
+                     (st (vec any)) (bud i64)) -> (vec any)
+  (let* ((c (car args))
+         (sigs (at ctx 0))
+         (r0 (xat9-check c nil "condition" env ctx st bud)))
+    (if (at r0 0)
+      r0
+      (let ((r1 (xat9-check (cadr args) expected pos (xat9-narrow c t env sigs) ctx (at r0 2) (at r0 3))))
+        (cond
+          ((at r1 0) r1)
+          ((pairp (cddr args))
+           (let ((r2 (xat9-check (nth 2 args) expected pos (xat9-narrow c nil env sigs) ctx (at r1 2) (at r1 3))))
+             (if (at r2 0)
+               r2
+               (let ((mref (at (at r2 2) 0)))
+                 (vec nil (xat9-join-mode (xat9-deref (at r1 1) mref) (xat9-deref (at r2 1) mref) nil)
+                   (at r2 2) (at r2 3))))))
+          (t
+           (let ((merr (if expected (xat9-mismatch expected '__xat9_nil pos ctx) nil)))
+             (if merr
+               (vec merr nil (at r1 2) (at r1 3))
+               (vec nil (xat9-join-mode (xat9-deref (at r1 1) (at (at r1 2) 0)) '__xat9_nil t)
+                 (at r1 2) (at r1 3))))))))))
+
+;; Single-pass checker for `cond` clauses, threading flow narrowing, joined type `acc`, `st`, and budget `bud`.
+(def- xat9-check-cond ((cls any) (expected any) (pos str) (exh bool) (acc any) (env (map sym any))
+                       (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
   (let ((sigs (at ctx 0)) (vars (at ctx 1)))
     (cond
-      ((fx<= bud 0) (xat9-bud-fail))
+      ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
       ((not (pairp cls))
-       (cons (if (and expected (not exh)) (xat9-mismatch expected '__xat9_nil pos ctx) nil) bud))
+       (let ((merr (if (and expected (not exh)) (xat9-mismatch expected '__xat9_nil pos ctx) nil)))
+         (vec merr (if exh (if (eq acc '__xat9_err) 'any acc) 'any) st bud)))
       (t
        (let ((c (car cls)))
          (if (not (pairp c))
-           (xat9-check-cond (cdr cls) expected pos exh env ctx bud)
+           (xat9-check-cond (cdr cls) expected pos exh acc env ctx st bud)
            (let* ((test (car c))
                   (isdef (xat9-cond-default-p test env sigs))
                   (tenv (xat9-narrow test t env sigs))
                   (eenv (xat9-narrow test nil env sigs))
                   (nexh (or exh isdef (and test (symbolp test) (has env test) (xat9-never-nil-p (get env test) vars))))
-                  (cr (if expected
-                        (if (pairp (cdr c))
-                          (xat9-check-expected (xat9-last (cdr c)) expected pos tenv ctx bud)
-                          (let* ((tr (if isdef (cons 'bool bud) (xat9-type-b test tenv sigs bud)))
-                                 (tt (car tr))
-                                 (b1 (cdr tr)))
-                            (if (or (fx<= b1 0) (xat9-budget-err-p tt))
-                              (cons (or (xat9-budget-err-msg tt) "Type error: inferred type exceeds the type size budget") -1)
-                              (let* ((vt (if isdef 'bool (or (xat9-unwrap-nullable tt) tt)))
-                                     (merr (xat9-mismatch expected vt pos ctx)))
-                                (cond
-                                  (merr (cons merr b1))
-                                  ((and (xat9-fn-type-p (or (xat9-unwrap-nullable expected) expected))
-                                        (xat9-tail-lambda-p test))
-                                   (xat9-check-expected test (xat9-mk-opt expected) pos env ctx b1))
-                                  (t (cons nil b1)))))))
-                        (let ((er (xat9-check-expr test env ctx bud)))
-                          (if (car er) er (xat9-check-body (cdr c) nil tenv ctx (cdr er)))))))
-             (cond
-               ((car cr) cr)
-               (isdef (cons nil (cdr cr)))
-               (t (xat9-check-cond (cdr cls) expected pos nexh eenv ctx (cdr cr)))))))))))
+                  (tr (if isdef (vec nil 'bool st bud) (xat9-check test nil "cond test" env ctx st bud))))
+             (if (at tr 0)
+               tr
+               (let ((ar (if (pairp (cdr c))
+                           (xat9-check-body (cdr c) expected pos tenv ctx (at tr 2) (at tr 3))
+                           (let* ((dt (xat9-deref (at tr 1) (at (at tr 2) 0)))
+                                  (vt (if isdef 'bool (or (xat9-unwrap-nullable dt) dt)))
+                                  (merr (if expected (xat9-mismatch expected vt pos ctx) nil)))
+                             (cond
+                               (merr (vec merr vt (at tr 2) (at tr 3)))
+                               ((and expected (xat9-fn-type-p (or (xat9-unwrap-nullable expected) expected))
+                                     (xat9-tail-lambda-p test))
+                                (xat9-check test (xat9-mk-opt expected) pos env ctx (at tr 2) (at tr 3)))
+                               (t (vec nil vt (at tr 2) (at tr 3))))))))
+                 (if (at ar 0)
+                   ar
+                   (let* ((aty (xat9-deref (at ar 1) (at (at ar 2) 0)))
+                          (nacc (if (eq acc '__xat9_err) aty (xat9-join acc aty))))
+                     (if isdef
+                       (vec nil nacc (at ar 2) (at ar 3))
+                       (xat9-check-cond (cdr cls) expected pos nexh nacc eenv ctx (at ar 2) (at ar 3))))))))))))))
 
-;; Walks case arm expressions under budget `bud` and checks implicit nil fallthrough when non-exhaustive.
-(def- xat9-check-case ((cls any) (expected any) (pos str) (has-def bool) (env (map sym any)) (ctx (vec any))
-                       (bud i64)) -> (pair (? str) i64)
+;; Single-pass checker for `case` arms, joining arm types and checking implicit nil fallthrough when non-exhaustive.
+(def- xat9-check-case ((cls any) (expected any) (pos str) (has-def bool) (acc any) (env (map sym any))
+                       (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
   (cond
-    ((fx<= bud 0) (xat9-bud-fail))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
     ((not (pairp cls))
-     (cons (if (and expected (not has-def)) (xat9-mismatch expected '__xat9_nil pos ctx) nil) bud))
+     (let ((merr (if (and expected (not has-def)) (xat9-mismatch expected '__xat9_nil pos ctx) nil)))
+       (vec merr (if has-def (if (eq acc '__xat9_err) 'any acc) 'any) st bud)))
     (t
      (let ((c (car cls)))
        (if (not (pairp c))
-         (xat9-check-case (cdr cls) expected pos has-def env ctx bud)
+         (xat9-check-case (cdr cls) expected pos has-def acc env ctx st bud)
          (let* ((nd (or has-def (and (pairp (cdr c)) (xat9-case-default-p (car c)))))
-                (cr (cond
-                      ((pairp (cdr c))
-                       (if expected
-                         (xat9-check-expected (xat9-last (cdr c)) expected pos env ctx bud)
-                         (xat9-check-body (cdr c) nil env ctx bud)))
-                      (expected (cons (xat9-mismatch expected '__xat9_nil pos ctx) bud))
-                      (t (cons nil bud)))))
-           (if (car cr) cr (xat9-check-case (cdr cls) expected pos nd env ctx (cdr cr)))))))))
+                (cr (if (pairp (cdr c))
+                      (xat9-check-body (cdr c) expected pos env ctx st bud)
+                      (vec (if expected (xat9-mismatch expected '__xat9_nil pos ctx) nil) '__xat9_nil st bud))))
+           (if (at cr 0)
+             cr
+             (let* ((aty (xat9-deref (at cr 1) (at (at cr 2) 0)))
+                    (nacc (if (eq acc '__xat9_err) aty (xat9-join acc aty))))
+               (xat9-check-case (cdr cls) expected pos nd nacc env ctx (at cr 2) (at cr 3))))))))))
 
-;; Checks `(or e1 ... en)` bidirectionally when expecting a function type under budget `bud`.
-(def- xat9-check-or-fn ((es any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
-                        (bud i64)) -> (pair (? str) i64)
+;; Single-pass checker for `match` clauses with pattern typing and optional `:when` guards.
+(def- xat9-check-match ((cls any) (sty any) (expected any) (pos str) (acc any) (env (map sym any))
+                        (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
   (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((not (pairp es)) (cons nil bud))
-    ((not (pairp (cdr es))) (xat9-check-expected (car es) expected pos env ctx bud))
-    ((null (car es)) (xat9-check-or-fn (cdr es) expected pos env ctx bud))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (pairp cls)) (vec nil (if (eq acc '__xat9_err) nil acc) st bud))
     (t
-     (let ((er (xat9-check-expected (car es) (xat9-mk-opt expected) pos env ctx bud)))
-       (if (car er) er (xat9-check-or-fn (cdr es) expected pos (xat9-narrow (car es) nil env (at ctx 0)) ctx (cdr er)))))))
+     (let* ((c (car cls))
+            (cr (if (and (pairp c) (pairp (cdr c)))
+                  (let ((nenv (xat9-pattern-types (car c) sty env (at ctx 0))))
+                    (if (and (eq (cadr c) ':when) (pairp (cddr c)))
+                      (if (pairp (cdr (cddr c)))
+                        (let ((gr (xat9-check (nth 2 c) nil "match guard" nenv ctx st bud)))
+                          (if (at gr 0)
+                            gr
+                            (xat9-check-body (cdr (cddr c)) expected pos nenv ctx (at gr 2) (at gr 3))))
+                        (xat9-check-body (cddr c) expected pos nenv ctx st bud))
+                      (xat9-check-body (cdr c) expected pos nenv ctx st bud)))
+                  (vec nil '__xat9_err st bud))))
+       (if (at cr 0)
+         cr
+         (let* ((aty (xat9-deref (at cr 1) (at (at cr 2) 0)))
+                (nacc (if (eq acc '__xat9_err) aty (xat9-join acc aty))))
+           (xat9-check-match (cdr cls) sty expected pos nacc env ctx (at cr 2) (at cr 3))))))))
 
-;; Checks and/or operands sequentially under budget `bud` while threading short-circuit narrowing.
-(def- xat9-check-short ((es any) (truth bool) (env (map sym any)) (ctx (vec any))
-                        (bud i64)) -> (pair (? str) i64)
+;; Single-pass checker for `(and ...)` threading truthy flow narrowing and computing optional result types.
+(def- xat9-check-and ((args any) (expected any) (pos str) (multi bool) (env (map sym any))
+                      (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
   (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((not (pairp es)) (cons nil bud))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (pairp args)) (xat9-finish 'bool expected pos ctx st bud))
+    ((not (pairp (cdr args)))
+     (if (and (not multi) expected (xat9-fn-type-p expected))
+       (xat9-check (car args) expected pos env ctx st bud)
+       (let ((r (xat9-check (car args) nil "and operand" env ctx st bud)))
+         (if (at r 0)
+           r
+           (let* ((tn (xat9-deref (at r 1) (at (at r 2) 0)))
+                  (res (cond
+                         ((or (eq tn 'bool) (eq tn '__xat9_nil)) 'bool)
+                         ((and multi tn (not (eq tn 'any)) (not (eq tn '__xat9_err))) (xat9-mk-opt tn))
+                         (t tn))))
+             (xat9-finish res expected pos ctx (at r 2) (at r 3)))))))
     (t
-     (let ((er (xat9-check-expr (car es) env ctx bud)))
-       (if (car er) er (xat9-check-short (cdr es) truth (xat9-narrow (car es) truth env (at ctx 0)) ctx (cdr er)))))))
+     (let ((r (xat9-check (car args) nil "and operand" env ctx st bud)))
+       (if (at r 0)
+         r
+         (xat9-check-and (cdr args) expected pos t (xat9-narrow (car args) t env (at ctx 0))
+           ctx (at r 2) (at r 3)))))))
 
-;; Checks tuple literal elements positionally against their declared tuple slot types under budget `bud`.
-(def- xat9-check-tuple-items ((es any) (ts any) (pos str) (env (map sym any)) (ctx (vec any))
-                              (bud i64)) -> (pair (? str) i64)
+;; Single-pass checker for `(or ...)` threading falsy narrowing, pushing `(fn ...)` expectations when `push-fn` is true.
+(def- xat9-check-or ((args any) (expected any) (pos str) (push-fn bool) (acc any) (env (map sym any))
+                     (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
   (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((not (and (pairp es) (pairp ts))) (cons nil bud))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (pairp args)) (xat9-finish (if (eq acc '__xat9_err) '__xat9_nil acc) expected pos ctx st bud))
+    ((not (pairp (cdr args)))
+     (if push-fn
+       (xat9-check (car args) expected pos env ctx st bud)
+       (let ((r (xat9-check (car args) nil "or operand" env ctx st bud)))
+         (if (at r 0)
+           r
+           (let* ((tn (xat9-deref (at r 1) (at (at r 2) 0)))
+                  (res (if (eq acc '__xat9_err) tn (xat9-join-mode acc tn t))))
+             (xat9-finish res expected pos ctx (at r 2) (at r 3)))))))
     (t
-     (let ((er (xat9-check-expected (car es) (car ts) pos env ctx bud)))
-       (if (car er) er (xat9-check-tuple-items (cdr es) (cdr ts) pos env ctx (cdr er)))))))
+     (let* ((e0 (car args))
+            (eexp (if (and push-fn (not (null e0))) (xat9-mk-opt expected) nil))
+            (r (xat9-check e0 eexp pos env ctx st bud)))
+       (if (at r 0)
+         r
+         (let* ((t0 (xat9-deref (at r 1) (at (at r 2) 0)))
+                (nacc (if (eq t0 '__xat9_nil) acc
+                        (let ((u (or (xat9-unwrap-nullable t0) t0)))
+                          (if (eq acc '__xat9_err) u (xat9-join acc u))))))
+           (xat9-check-or (cdr args) expected pos push-fn nacc (xat9-narrow e0 nil env (at ctx 0))
+             ctx (at r 2) (at r 3))))))))
 
-;; Synthesizes `e`'s type under budget `bud` and checks it against `expected`, failing closed on budget exhaustion.
-(def- xat9-check-expected-leaf ((e any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
-                                (bud i64)) -> (pair (? str) i64)
-  (let ((tr (xat9-type-b e env (at ctx 0) bud)))
-    (if (or (fx<= (cdr tr) 0) (xat9-budget-err-p (car tr)))
-      (cons (or (xat9-budget-err-msg (car tr)) "Type error: inferred type exceeds the type size budget") -1)
-      (cons (xat9-mismatch expected (car tr) pos ctx) (cdr tr)))))
-
-;; Bidirectionally checks expression `e` against expected type `expected` across branches, wrappers, and lambdas under `bud`.
-(def- xat9-check-expected ((e any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
-                           (bud i64)) -> (pair (? str) i64)
+;; Checks `(vec ...)` literal elements positionally against an expected `(tuple T0 ... Tn)` without re-walking elements.
+(def- xat9-check-tuple-lit ((args any) (ts any) (pos str) (env (map sym any)) (ctx (vec any))
+                            (st (vec any)) (bud i64) (acc (list any))) -> (vec any)
   (cond
-    ((not expected) (cons nil bud))
-    ((xat9-budget-err-msg expected) (cons (xat9-budget-err-msg expected) -1))
-    ((fx<= bud 0) (xat9-bud-fail))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (and (pairp args) (pairp ts))) (vec nil (xat9-cap-ty (cons 'tuple (reverse acc))) st bud))
     (t
-     (let ((sigs (at ctx 0)) (vars (at ctx 1)) (h (if (pairp e) (car e) nil)) (b1 (fx- bud 1)))
-       (cond
-         ((and (eq h 'lambda) (pairp (cdr e)))
-          (let ((dexp (or (xat9-unwrap-nullable expected) expected)))
-            (if (xat9-fn-type-p dexp)
-              (xat9-check-lambda e dexp pos env ctx b1)
-              (xat9-check-expected-leaf e expected pos env ctx b1))))
-         ((and (eq h 'if) (pairp (cdr e)) (pairp (cddr e)))
-          (let* ((c (cadr e))
-                 (r1 (xat9-check-expected (nth 2 e) expected pos (xat9-narrow c t env sigs) ctx b1)))
-            (cond
-              ((car r1) r1)
-              ((pairp (cdr (cddr e)))
-               (xat9-check-expected (nth 3 e) expected pos (xat9-narrow c nil env sigs) ctx (cdr r1)))
-              (t (cons (xat9-mismatch expected '__xat9_nil pos ctx) (cdr r1))))))
-         ((or (eq h 'progn) (eq h 'with-arena))
-          (xat9-check-expected (xat9-last (cdr e)) expected pos env ctx b1))
-         ((and (or (eq h 'when) (eq h 'unless)) (pairp (cdr e)))
-          (let ((r1 (xat9-check-expected (xat9-last (cddr e)) expected pos
-                      (xat9-narrow (cadr e) (eq h 'when) env sigs) ctx b1)))
-            (if (car r1) r1 (cons (xat9-mismatch expected '__xat9_nil pos ctx) (cdr r1)))))
-         ((eq h 'cond) (xat9-check-cond (cdr e) expected pos nil env ctx b1))
-         ((and (eq h 'case) (pairp (cdr e)))
-          (let ((sr (xat9-type-b (cadr e) env sigs b1)))
-            (if (or (fx<= (cdr sr) 0) (xat9-budget-err-p (car sr)))
-              (cons (or (xat9-budget-err-msg (car sr)) "Type error: inferred type exceeds the type size budget") -1)
-              (xat9-check-case (cddr e) expected pos (xat9-case-exhaustive-p (car sr) (cddr e)) env ctx (cdr sr)))))
-         ((and (eq h 'match) (pairp (cdr e)))
-          (let ((sr (xat9-type-b (cadr e) env sigs b1)))
-            (if (or (fx<= (cdr sr) 0) (xat9-budget-err-p (car sr)))
-              (cons (or (xat9-budget-err-msg (car sr)) "Type error: inferred type exceeds the type size budget") -1)
-              (xat9-check-match (cddr e) (car sr) expected pos env ctx (cdr sr)))))
-         ((and (or (eq h 'let) (eq h 'let*) (eq h 'par-let)) (pairp (cdr e)))
-          (let ((lr (xat9-let-types-b (cadr e) (eq h 'let*) env env sigs vars b1)))
-            (if (or (fx<= (cdr lr) 0) (xat9-budget-err-p (car lr)))
-              (cons (or (xat9-budget-err-msg (car lr)) "Type error: inferred type exceeds the type size budget") -1)
-              (xat9-check-expected (xat9-last (cddr e)) expected pos (car lr) ctx (cdr lr)))))
-         ((and (or (eq h 'bind) (eq h 'mv-let)) (pairp (cdr e)) (pairp (cddr e)))
-          (let ((vr (xat9-values-types-b (nth 2 e) env sigs b1)))
-            (if (or (fx<= (cdr vr) 0) (xat9-budget-err-p (car vr)))
-              (cons (or (xat9-budget-err-msg (car vr)) "Type error: inferred type exceeds the type size budget") -1)
-              (xat9-check-expected (xat9-last (cdr (cddr e))) expected pos
-                (xat9-bind-types (cadr e) (car vr) env sigs vars) ctx (cdr vr)))))
-         ((and (eq h 'or) (pairp (cdr e)) (xat9-fn-type-p expected))
-          (xat9-check-or-fn (cdr e) expected pos env ctx b1))
-         ((and (eq h 'and) (pairp (cdr e)) (null (cddr e)) (xat9-fn-type-p expected))
-          (xat9-check-expected (cadr e) expected pos env ctx b1))
-         ((and (eq h 'vec) (xat9-form-p (or (xat9-unwrap-nullable expected) expected) 'tuple))
-          (let ((tup (or (xat9-unwrap-nullable expected) expected)))
-            (if (fx= (xat9-list-len (cdr e) 0) (xat9-list-len (cdr tup) 0))
-              (xat9-check-tuple-items (cdr e) (cdr tup) pos env ctx b1)
-              (xat9-check-expected-leaf e expected pos env ctx b1))))
-         (t (xat9-check-expected-leaf e expected pos env ctx b1)))))))
+     (let ((r (xat9-check (car args) (car ts) pos env ctx st bud)))
+       (if (at r 0) r (xat9-check-tuple-lit (cdr args) (cdr ts) pos env ctx (at r 2) (at r 3) (cons (at r 1) acc)))))))
+
+;; Checks call arguments left-to-right once, pushing concrete `(fn ...)` expectations from `pre-ps` into tail lambdas.
+(def- xat9-check-args-list ((args any) (pre-ps any) (env (map sym any)) (ctx (vec any))
+                            (st (vec any)) (bud i64) (acc (list any))) -> (vec any)
+  (cond
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((not (pairp args)) (vec nil (reverse acc) st bud))
+    (t
+     (let* ((a (car args))
+            (p (if (pairp pre-ps) (car pre-ps) nil))
+            (et (if p (or (xat9-unwrap-nullable p) p) nil))
+            (aexp (if (and et (xat9-fn-type-p et) (xat9-fn-has-concrete-p et) (xat9-tail-lambda-p a)) et nil))
+            (r (xat9-check a aexp "call argument" env ctx st bud)))
+       (if (at r 0)
+         r
+         (xat9-check-args-list (cdr args) (if (pairp pre-ps) (cdr pre-ps) nil) env ctx
+           (at r 2) (at r 3) (cons (at r 1) acc)))))))
 
 ;; True when a trait method call passes a caller type variable at a receiver slot (`xa-tr-stub-call` binds args in temps).
 (def- xat9-trait-tv-recv-p ((ps any) (ts any) (vs (map sym bool)) (vars (map sym bool))) -> bool
@@ -832,23 +993,6 @@
     ((not (and (pairp ps) (pairp ts))) nil)
     ((and (xat9-has-var-p (car ps) vs) (xat9-has-var-p (car ts) vars)) t)
     (t (xat9-trait-tv-recv-p (cdr ps) (cdr ts) vs vars))))
-
-;; Checks arguments passed to a function-typed callee value (local binding, funcall target, or direct lambda) under `bud`.
-(def- xat9-check-fn-call ((fty any) (args any) (env (map sym any)) (ctx (vec any))
-                          (bud i64)) -> (pair (? str) i64)
-  (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((xat9-budget-err-msg fty) (cons (xat9-budget-err-msg fty) -1))
-    (t
-     (let* ((ar (xat9-arg-types-b args env (at ctx 0) nil bud))
-            (ts (car ar))
-            (b1 (cdr ar))
-            (ps (or (xat9-element fty 'fn 1) (xat9-element fty 'function 1))))
-       (cond
-         ((or (fx<= b1 0) (xat9-budget-err-p ts))
-          (cons (or (xat9-budget-err-msg ts) "Type error: inferred type exceeds the type size budget") -1))
-         (ps (xat9-check-args ps args ts t env ctx b1))
-         (t (cons nil b1)))))))
 
 ;; Checks every parameter annotation in `ps` for alias expansion budget overflow before auditing a body.
 (def- xat9-check-param-anns ((ps any) (sigs (map sym any)) (vars (map sym bool))) -> (? str)
@@ -858,148 +1002,202 @@
      "Type alias expansion size limit exceeded")
     (t (xat9-check-param-anns (cdr ps) sigs vars))))
 
-;; True when builtin `h` needs argument types computed for `xat9-check-container-call` or constructor size budgets.
-(def- xat9-needs-bi-types-p ((h sym)) -> bool
-  (member h '(put map-put map-get get map-has has map-del del map-get-or get-or
-              vec-set pvec-push pvec-set vec-get-or pvec-get-or list-head-or
-              cons list vec values)))
-
-;; Checks a call headed by an unshadowed symbol `h` (user/generic `sig` or builtin) under shared budget `bud`.
-(def- xat9-check-sym-call ((h sym) (args any) (env (map sym any)) (ctx (vec any))
-                           (bud i64)) -> (pair (? str) i64)
-  (let* ((sigs (at ctx 0))
-         (vars (at ctx 1))
-         (raw (get-or sigs h nil))
-         (sig (if (vecp raw) raw nil))
-         (ps (if sig nil (xat9-builtin-params h (xat9-list-len args 0)))))
-    (if (and (null sig) (null ps) (not (xat9-needs-bi-types-p h)))
-      (xat9-check-body args nil env ctx bud)
-      (let* ((ar (xat9-arg-types-b args env sigs nil bud))
-             (ts (car ar))
-             (b1 (cdr ar)))
-        (cond
-          ((or (fx<= b1 0) (xat9-budget-err-p ts))
-           (cons (or (xat9-budget-err-msg ts) "Type error: inferred type exceeds the type size budget") -1))
-          ((and (member h '(cons put map-put list vec values)) (fx<= (xat9-charge-nodes ts 4096) 0))
-           (xat9-bud-fail))
-          (t
-           (let ((cr (if sig
-                       (let* ((vs (at sig 0))
-                              (sps0 (at sig 1))
-                              (sol (xat9-unify-list sps0 ts vs (map)))
-                              (sps (xat9-subst sps0 vs sol))
-                              (sret (xat9-subst (at sig 2) vs sol))
-                              (push-lam (not (and (fx>= (len sig) 4) (xat9-trait-tv-recv-p sps0 ts vs vars))))
-                              (serr (or (xat9-budget-err-msg sps) (xat9-budget-err-msg sret))))
-                         (if serr (cons serr -1) (xat9-check-args sps args ts push-lam env ctx b1)))
-                       (let ((pr (if ps (xat9-check-args ps args ts t env ctx b1) (cons nil b1))))
-                         (if (car pr) pr (cons (xat9-check-container-call h args ts ctx) (cdr pr)))))))
-             (if (car cr) cr (xat9-check-body args nil env ctx (cdr cr))))))))))
-
-;; Checks a direct `((lambda ps [-> ret] body...) args...)` call under budget `bud`, binding unannotated params to arg types.
-(def- xat9-check-direct-lam ((h any) (args any) (env (map sym any)) (ctx (vec any))
-                             (bud i64)) -> (pair (? str) i64)
-  (let* ((sigs (at ctx 0))
-         (vars (at ctx 1))
-         (ar (xat9-arg-types-b args env sigs nil bud))
-         (ts (car ar))
-         (b1 (cdr ar)))
-    (if (or (fx<= b1 0) (xat9-budget-err-p ts))
-      (cons (or (xat9-budget-err-msg ts) "Type error: inferred type exceeds the type size budget") -1)
-      (let* ((raw-rt (xat9-ret (cddr h)))
-             (rt (xat9-expand raw-rt sigs vars))
-             (perr (xat9-check-param-anns (cadr h) sigs vars))
-             (ps-exp (xat9-anns-exp (cadr h) (xat9-aliases sigs) (xat9-ptypes sigs) vars nil)))
-        (cond
-          (perr (cons perr -1))
-          ((or (eq rt '__xat9_budget_err) (null (car ps-exp)))
-           (cons "Type alias expansion size limit exceeded" -1))
-          (t
-           (let ((cr (xat9-check-args (cdr ps-exp) args ts t env ctx b1)))
-             (if (car cr)
+;; Single-pass checker for a call to a function-typed callee value (local var, funcall, or computed head).
+(def- xat9-check-fn-call ((fty any) (args any) (expected any) (pos str) (env (map sym any))
+                          (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
+  (let ((dfty (xat9-deref fty (at st 0))))
+    (cond
+      ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+      ((xat9-budget-err-msg dfty) (vec (xat9-budget-err-msg dfty) nil st -1))
+      (t
+       (let* ((ps (or (xat9-element dfty 'fn 1) (xat9-element dfty 'function 1)))
+              (ar (xat9-check-args-list args ps env ctx st bud nil)))
+         (if (at ar 0)
+           ar
+           (let* ((ts (at ar 1))
+                  (st1 (at ar 2))
+                  (b1 (at ar 3))
+                  (dts (xat9-deref-list ts (at st1 0) nil))
+                  (cr (if ps (xat9-check-args ps args dts nil env ctx st1 b1) (vec nil nil st1 b1))))
+             (if (at cr 0)
                cr
-               (let ((br (xat9-check-body (if raw-rt (cdr (cddr h)) (cddr h)) rt
-                           (xat9-bind-types (cadr h) ts env sigs vars) ctx (cdr cr))))
-                 (if (car br) br (xat9-check-body args nil env ctx (cdr br))))))))))))
+               (xat9-finish (xat9-fn-ret dfty) expected pos ctx
+                 (if ps (xat9-refine-map-args ts ps (at cr 2)) (at cr 2)) (at cr 3))))))))))
 
-;; Walks lexical expressions under shared budget `bud`, checking only mismatches with source-level type-variable evidence.
-(def- xat9-check-expr ((e any) (env (map sym any)) (ctx (vec any)) (bud i64)) -> (pair (? str) i64)
+;; Single-pass checker for a direct `((lambda ps [-> ret] body...) args...)` call, checking args and body once.
+(def- xat9-check-direct-lam ((h any) (args any) (expected any) (pos str) (env (map sym any))
+                             (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
+  (let* ((sigs (at ctx 0))
+         (vars (at ctx 1))
+         (raw-rt (xat9-ret (cddr h)))
+         (rt (xat9-expand raw-rt sigs vars))
+         (perr (xat9-check-param-anns (cadr h) sigs vars))
+         (ps-exp (xat9-anns-exp (cadr h) (xat9-aliases sigs) (xat9-ptypes sigs) vars nil)))
+    (cond
+      (perr (vec perr nil st -1))
+      ((or (eq rt '__xat9_budget_err) (null (car ps-exp)))
+       (vec "Type alias expansion size limit exceeded" nil st -1))
+      (t
+       (let ((ar (xat9-check-args-list args (cdr ps-exp) env ctx st bud nil)))
+         (if (at ar 0)
+           ar
+           (let* ((ts (at ar 1))
+                  (st1 (at ar 2))
+                  (b1 (at ar 3))
+                  (dts (xat9-deref-list ts (at st1 0) nil))
+                  (cr (xat9-check-args (cdr ps-exp) args dts nil env ctx st1 b1)))
+             (if (at cr 0)
+               cr
+               (let* ((st2 (xat9-refine-map-args ts (cdr ps-exp) (at cr 2)))
+                      (br (xat9-check-body (if raw-rt (cdr (cddr h)) (cddr h)) rt "return"
+                            (xat9-bind-types (cadr h) ts env sigs vars) ctx st2 (at cr 3))))
+                 (if (at br 0)
+                   br
+                   (xat9-finish (if raw-rt rt (at br 1)) expected pos ctx (at br 2) (at br 3))))))))))))
+
+;; Single-pass checker for a call headed by an unshadowed symbol `h` (user/generic `sig` or builtin).
+(def- xat9-check-sym-call ((h sym) (args any) (expected any) (pos str) (env (map sym any))
+                           (ctx (vec any)) (st (vec any)) (bud i64)) -> (vec any)
+  (if (and (or (eq h 'map) (eq h 'make-map)) (null args))
+    (let ((mr (xat9-alloc-lit-map st)))
+      (xat9-finish (car mr) expected pos ctx (cdr mr) bud))
+    (let* ((sigs (at ctx 0))
+           (vars (at ctx 1))
+           (raw (get-or sigs h nil))
+           (sig (if (vecp raw) raw nil))
+           (pre-ps (if (and sig (fx= (len (at sig 0)) 0) (fx< (len sig) 4)) (at sig 1) nil))
+           (ar (xat9-check-args-list args pre-ps env ctx st bud nil)))
+      (if (at ar 0)
+        ar
+        (let* ((ts (at ar 1))
+               (st1 (at ar 2))
+               (b1 (at ar 3))
+               (dts (xat9-deref-list ts (at st1 0) nil)))
+          (cond
+            ((and (member h '(cons put map-put list vec values)) (fx<= (xat9-charge-nodes dts 4096) 0))
+             (vec "Type error: inferred type exceeds the type size budget" nil st1 -1))
+            (sig
+             (let* ((vs (at sig 0))
+                    (sps0 (at sig 1))
+                    (sol0 (xat9-unify-list sps0 dts vs (map)))
+                    (sps (xat9-subst sps0 vs sol0))
+                    (sret (xat9-subst (at sig 2) vs (xat9-free-vs-to-any (map-keys vs) sps0 sol0)))
+                    (need-push (and (null pre-ps) (not (and (fx>= (len sig) 4) (xat9-trait-tv-recv-p sps0 dts vs vars)))))
+                    (serr (or (xat9-budget-err-msg sps) (xat9-budget-err-msg sret))))
+               (if serr
+                 (vec serr nil st1 -1)
+                 (let ((cr (xat9-check-args sps args dts need-push env ctx st1 b1)))
+                   (if (at cr 0)
+                     cr
+                     (let ((st2 (xat9-refine-map-args ts sps (at cr 2)))
+                           (rty (if (and (null (at sig 2)) (fx= (len vs) 0)) 'any sret)))
+                       (xat9-finish rty expected pos ctx st2 (at cr 3))))))))
+            (t
+             (let* ((ps (xat9-builtin-params h (xat9-list-len args 0)))
+                    (cr (if ps (xat9-check-args ps args dts nil env ctx st1 b1) (vec nil nil st1 b1))))
+               (if (at cr 0)
+                 cr
+                 (let ((cerr (xat9-check-container-call h args dts ctx)))
+                   (cond
+                     (cerr (vec cerr nil (at cr 2) (at cr 3)))
+                     ((and (or (eq h 'put) (eq h 'map-put)) (pairp ts) (xat9-form-p (car ts) '__xat9_lit_map_ref))
+                      (let* ((bk (if (pairp (cdr ts)) (cadr ts) nil))
+                             (bv (if (and (pairp (cdr ts)) (pairp (cddr ts))) (nth 2 ts) nil))
+                             (pr (xat9-put-lit-map-ref (cadr (car ts)) bk bv (at cr 2))))
+                        (xat9-finish (car pr) expected pos ctx (cdr pr) (at cr 3))))
+                     (t
+                      (xat9-finish (xat9-builtin-from-ts h args dts vars nil)
+                        expected pos ctx (at cr 2) (at cr 3))))))))))))))
+
+;; Single-pass bidirectional checker and type synthesizer, returning `(vec err inferred-ty updated-st rem-bud)`.
+(def- xat9-check ((e any) (expected any) (pos str) (env (map sym any)) (ctx (vec any))
+                  (st (vec any)) (bud i64)) -> (vec any)
   (cond
-    ((fx<= bud 0) (xat9-bud-fail))
-    ((not (pairp e)) (cons nil (fx- bud 1)))
+    ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
+    ((xat9-budget-err-msg expected) (vec (xat9-budget-err-msg expected) nil st -1))
+    ((not (pairp e))
+     (let ((ty (cond
+                 ((null e) '__xat9_nil)
+                 ((eq e t) 'bool)
+                 ((f64p e) 'f64)
+                 ((numberp e) (xat9-int-lit-type e))
+                 ((stringp e) 'str)
+                 ((symbolp e) (get-or env e nil))
+                 (t nil))))
+       (xat9-finish ty expected pos ctx st (fx- bud 1))))
     (t
      (let ((h (car e)) (args (cdr e)) (sigs (at ctx 0)) (vars (at ctx 1)) (b1 (fx- bud 1)))
        (cond
-         ((or (eq h 'quote) (eq h 'quasiquote) (eq h '__xa_vec_lit) (eq h '__xan_float)) (cons nil b1))
-         ((and (eq h 'if) (pairp args) (pairp (cdr args)))
-          (let* ((c (car args))
-                 (r0 (xat9-check-expr c env ctx b1)))
-            (if (car r0) r0
-              (let ((r1 (xat9-check-expr (cadr args) (xat9-narrow c t env sigs) ctx (cdr r0))))
-                (cond
-                  ((car r1) r1)
-                  ((pairp (cddr args))
-                   (xat9-check-expr (nth 2 args) (xat9-narrow c nil env sigs) ctx (cdr r1)))
-                  (t r1))))))
+         ((eq h 'quote) (xat9-finish (if (pairp args) (xat9-quote-type (car args)) nil) expected pos ctx st b1))
+         ((eq h '__xan_float) (xat9-finish 'f64 expected pos ctx st b1))
+         ((or (eq h 'quasiquote) (eq h '__xa_vec_lit)) (xat9-finish nil expected pos ctx st b1))
+         ((and (eq h 'lambda) (pairp args)) (xat9-check-lambda-form e expected pos env ctx st b1))
+         ((and (eq h 'if) (pairp args) (pairp (cdr args))) (xat9-check-if args expected pos env ctx st b1))
          ((and (or (eq h 'when) (eq h 'unless)) (pairp args))
-          (let ((r0 (xat9-check-expr (car args) env ctx b1)))
-            (if (car r0) r0
-              (xat9-check-body (cdr args) nil (xat9-narrow (car args) (eq h 'when) env sigs) ctx (cdr r0)))))
-         ((eq h 'and) (xat9-check-short args t env ctx b1))
-         ((eq h 'or) (xat9-check-short args nil env ctx b1))
+          (let ((r0 (xat9-check (car args) nil "condition" env ctx st b1)))
+            (if (at r0 0)
+              r0
+              (let ((r1 (xat9-check-body (cdr args) expected pos
+                          (xat9-narrow (car args) (eq h 'when) env sigs) ctx (at r0 2) (at r0 3))))
+                (if (at r1 0)
+                  r1
+                  (let ((merr (if expected (xat9-mismatch expected '__xat9_nil pos ctx) nil)))
+                    (vec merr (xat9-join-mode (xat9-deref (at r1 1) (at (at r1 2) 0)) '__xat9_nil t)
+                      (at r1 2) (at r1 3))))))))
+         ((or (eq h 'progn) (eq h 'with-arena)) (xat9-check-body args expected pos env ctx st b1))
+         ((eq h 'and) (xat9-check-and args expected pos nil env ctx st b1))
+         ((eq h 'or) (xat9-check-or args expected pos (and expected (xat9-fn-type-p expected)) '__xat9_err env ctx st b1))
          ((and (or (eq h 'let) (eq h 'let*) (eq h 'par-let)) (pairp args))
-          (let ((lr (xat9-check-let (car args) (eq h 'let*) env env ctx b1)))
-            (if (at lr 0) (cons (at lr 0) (at lr 2)) (xat9-check-body (cdr args) nil (at lr 1) ctx (at lr 2)))))
+          (let ((lr (xat9-check-let (car args) (eq h 'let*) env env ctx st b1)))
+            (if (at lr 0)
+              (vec (at lr 0) nil (at lr 2) (at lr 3))
+              (xat9-check-body (cdr args) expected pos (at lr 1) ctx (at lr 2) (at lr 3)))))
          ((and (or (eq h 'bind) (eq h 'mv-let)) (pairp args) (pairp (cdr args)))
-          (let ((vr (xat9-values-types-b (cadr args) env sigs b1)))
-            (if (or (fx<= (cdr vr) 0) (xat9-budget-err-p (car vr)))
-              (cons (or (xat9-budget-err-msg (car vr)) "Type error: inferred type exceeds the type size budget") -1)
-              (let ((pr (xat9-check-expr (cadr args) env ctx (cdr vr))))
-                (if (car pr) pr
-                  (let ((berr (xat9-check-bind (car args) (car vr) ctx)))
-                    (if berr (cons berr (cdr pr))
-                      (xat9-check-body (cddr args) nil
-                        (xat9-bind-types (car args) (car vr) env sigs vars) ctx (cdr pr)))))))))
-         ((and (eq h 'match) (pairp args))
-          (let ((sr (xat9-type-b (car args) env sigs b1)))
-            (if (or (fx<= (cdr sr) 0) (xat9-budget-err-p (car sr)))
-              (cons (or (xat9-budget-err-msg (car sr)) "Type error: inferred type exceeds the type size budget") -1)
-              (let ((er (xat9-check-expr (car args) env ctx (cdr sr))))
-                (if (car er) er (xat9-check-match (cdr args) (car sr) nil "return" env ctx (cdr er)))))))
+          (let ((pr (xat9-check (cadr args) nil "bind producer" env ctx st b1)))
+            (if (at pr 0)
+              pr
+              (let* ((pty (at pr 1))
+                     (st1 (at pr 2))
+                     (ts (if (xat9-form-p pty 'values) (cdr pty) nil))
+                     (berr (xat9-check-bind (car args) ts (at st1 0) ctx)))
+                (if berr
+                  (vec berr nil st1 (at pr 3))
+                  (xat9-check-body (cddr args) expected pos
+                    (xat9-bind-types (car args) ts env sigs vars) ctx st1 (at pr 3)))))))
+         ((eq h 'cond) (xat9-check-cond args expected pos nil '__xat9_err env ctx st b1))
          ((and (eq h 'case) (pairp args))
-          (let ((er (xat9-check-expr (car args) env ctx b1)))
-            (if (car er) er (xat9-check-case (cdr args) nil "return" nil env ctx (cdr er)))))
-         ((eq h 'cond) (xat9-check-cond args nil "return" nil env ctx b1))
-         ((and (eq h 'lambda) (pairp args))
-          (let* ((raw-rt (xat9-ret (cdr args)))
-                 (rt (xat9-expand raw-rt sigs vars))
-                 (perr (xat9-check-param-anns (car args) sigs vars)))
-            (cond
-              (perr (cons perr -1))
-              ((eq rt '__xat9_budget_err) (cons "Type alias expansion size limit exceeded" -1))
-              (t (xat9-check-body (if raw-rt (cdr (cddr args)) (cdr args)) rt
-                   (xat9-bind-types (car args) nil env sigs vars) ctx b1)))))
+          (let ((sr (xat9-check (car args) nil "case scrutinee" env ctx st b1)))
+            (if (at sr 0)
+              sr
+              (let ((exh (xat9-case-exhaustive-p (xat9-deref (at sr 1) (at (at sr 2) 0)) (cdr args))))
+                (xat9-check-case (cdr args) expected pos exh '__xat9_err env ctx (at sr 2) (at sr 3))))))
+         ((and (eq h 'match) (pairp args))
+          (let ((sr (xat9-check (car args) nil "match scrutinee" env ctx st b1)))
+            (if (at sr 0)
+              sr
+              (xat9-check-match (cdr args) (xat9-deref (at sr 1) (at (at sr 2) 0)) expected pos
+                '__xat9_err env ctx (at sr 2) (at sr 3)))))
+         ((eq h 'values)
+          (let ((ar (xat9-check-args-list args nil env ctx st b1 nil)))
+            (if (at ar 0)
+              ar
+              (xat9-finish (xat9-cap-ty (cons 'values (at ar 1))) expected pos ctx (at ar 2) (at ar 3)))))
+         ((and (eq h 'vec) expected
+               (let ((tup (or (xat9-unwrap-nullable expected) expected)))
+                 (and (xat9-form-p tup 'tuple) (fx= (xat9-list-len args 0) (xat9-list-len (cdr tup) 0)))))
+          (let ((tup (or (xat9-unwrap-nullable expected) expected)))
+            (xat9-check-tuple-lit args (cdr tup) pos env ctx st b1 nil)))
          ((and (eq h 'funcall) (not (has env 'funcall)) (pairp args))
           (if (and (xat9-form-p (car args) 'lambda) (pairp (cdar args)))
-            (xat9-check-direct-lam (car args) (cdr args) env ctx b1)
-            (let ((fr (xat9-type-b (car args) env sigs b1)))
-              (if (or (fx<= (cdr fr) 0) (xat9-budget-err-p (car fr)))
-                (cons (or (xat9-budget-err-msg (car fr)) "Type error: inferred type exceeds the type size budget") -1)
-                (let ((cr (xat9-check-fn-call (car fr) (cdr args) env ctx (cdr fr))))
-                  (if (car cr) cr (xat9-check-body args nil env ctx (cdr cr))))))))
-         ((and h (symbolp h) (not (has env h))) (xat9-check-sym-call h args env ctx b1))
-         ((and h (symbolp h) (has env h))
-          (let ((cr (xat9-check-fn-call (get env h) args env ctx b1)))
-            (if (car cr) cr (xat9-check-body args nil env ctx (cdr cr)))))
-         ((and (xat9-form-p h 'lambda) (pairp (cdr h))) (xat9-check-direct-lam h args env ctx b1))
+            (xat9-check-direct-lam (car args) (cdr args) expected pos env ctx st b1)
+            (let ((fr (xat9-check (car args) nil "callee" env ctx st b1)))
+              (if (at fr 0) fr (xat9-check-fn-call (at fr 1) (cdr args) expected pos env ctx (at fr 2) (at fr 3))))))
+         ((and h (symbolp h) (not (has env h))) (xat9-check-sym-call h args expected pos env ctx st b1))
+         ((and h (symbolp h) (has env h)) (xat9-check-fn-call (get env h) args expected pos env ctx st b1))
+         ((and (xat9-form-p h 'lambda) (pairp (cdr h))) (xat9-check-direct-lam h args expected pos env ctx st b1))
          (t
-          (let ((fr (xat9-type-b h env sigs b1)))
-            (if (or (fx<= (cdr fr) 0) (xat9-budget-err-p (car fr)))
-              (cons (or (xat9-budget-err-msg (car fr)) "Type error: inferred type exceeds the type size budget") -1)
-              (let ((cr (xat9-check-fn-call (car fr) args env ctx (cdr fr))))
-                (if (car cr) cr
-                  (let ((hr (xat9-check-expr h env ctx (cdr cr))))
-                    (if (car hr) hr (xat9-check-body args nil env ctx (cdr hr))))))))))))))
+          (let ((fr (xat9-check h nil "callee" env ctx st b1)))
+            (if (at fr 0) fr (xat9-check-fn-call (at fr 1) args expected pos env ctx (at fr 2) (at fr 3))))))))))
 
 ;; Runs before either tool substitutes an implementation type for the caller's own variables, under a shared 65536-step budget.
 (def xat9-audit ((name str) (vars (map sym bool)) (ps any) (body any) (ret any) (sigs (map sym any))) -> (? str)
@@ -1012,4 +1210,5 @@
         (cond
           (perr perr)
           ((eq eret '__xat9_budget_err) "Type alias expansion size limit exceeded")
-          (t (car (xat9-check-body body eret (xat9-bind-types ps nil (map) esigs vars) (vec esigs vars name) 65536))))))))
+          (t (at (xat9-check-body body eret "return" (xat9-bind-types ps nil (map) esigs vars)
+                   (vec esigs vars name) (vec (map) 0) 65536) 0)))))))
