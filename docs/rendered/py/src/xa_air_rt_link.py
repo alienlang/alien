@@ -525,6 +525,8 @@ def xa_air_rt_bclo_table():
         ["ffi_skip_json_ws", 3, "rt_ffi_skip_json_ws"],
         ["ffi_span_eq", 3, "rt_ffi_span_eq"],
         ["ffi_copy_at", 5, "rt_ffi_copy_at"],
+        ["ffi_scan_copy_json_str", 6, "rt_ffi_scan_copy_json_str"],
+        ["ffi_parse_i64_to", 5, "rt_ffi_parse_i64_to"],
         ["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
         ["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
         ["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],

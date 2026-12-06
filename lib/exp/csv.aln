@@ -94,33 +94,62 @@
   (def- boundary? ((b i64) (sep i64) (q i64)) -> bool
     (or (fx= b sep) (fx= b q) (fx= b 10) (fx= b 13)))
 
-  ;; Scan an unquoted field only as far as the field budget permits.
-  (def- bare-end ((s str) (i i64) (end i64) (sep i64) (q i64)) -> i64
-    (if (or (fx>= i end) (boundary? (byte s i) sep q)) i
-      (bare-end s (fx+ i 1) end sep q)))
+  ;; Scan an unquoted field tail one byte at a time until end or a boundary byte.
+  (def- bare-end-tail ((s str) (i i64) (end i64) (sep i64) (q i64)) -> i64
+    (if (fx>= i end) i
+      (let ((b (byte s i)))
+        (if (or (fx= b sep) (fx= b q) (fx= b 10) (fx= b 13)) i
+          (bare-end-tail s (fx+ i 1) end sep q)))))
 
-  ;; Count decoded bytes before copying; -1 is an unclosed quote and -2 a field limit.
+  ;; Scan an unquoted field 4 bytes at a time via SWAR masks for delimiter, quote, LF, and CR.
+  (def- bare-end-swar ((s str) (i i64) (end i64) (sep i64) (q i64) (msep i64) (mq i64)) -> i64
+    (if (fx<= (fx+ i 4) end)
+      (let* ((w (bytes-u32-at s i))
+             (x0 (fxxor w msep)) (h0 (fxand (fx- x0 16843009) (fxxor x0 -1)))
+             (x1 (fxxor w mq)) (h1 (fxand (fx- x1 16843009) (fxxor x1 -1)))
+             (x2 (fxxor w 168430090)) (h2 (fxand (fx- x2 16843009) (fxxor x2 -1)))
+             (x3 (fxxor w 218959117)) (h3 (fxand (fx- x3 16843009) (fxxor x3 -1))))
+        (if (fx= (fxand (fxor (fxor h0 h1) (fxor h2 h3)) 2155905152) 0)
+          (bare-end-swar s (fx+ i 4) end sep q msep mq)
+          (bare-end-tail s i end sep q)))
+      (bare-end-tail s i end sep q)))
+
+  ;; Scan a validated quote-free, CR-free line tail for the delimiter byte.
+  (def- find-sep-tail ((s str) (i i64) (end i64) (sep i64)) -> i64
+    (if (or (fx>= i end) (fx= (byte s i) sep)) i
+      (find-sep-tail s (fx+ i 1) end sep)))
+
+  ;; Scan a validated quote-free, CR-free line 4 bytes at a time for the delimiter byte.
+  (def- find-sep-swar ((s str) (i i64) (end i64) (sep i64) (msep i64)) -> i64
+    (if (fx<= (fx+ i 4) end)
+      (let ((x (fxxor (bytes-u32-at s i) msep)))
+        (if (fx= (fxand (fxand (fx- x 16843009) (fxxor x -1)) 2155905152) 0)
+          (find-sep-swar s (fx+ i 4) end sep msep)
+          (find-sep-tail s i end sep)))
+      (find-sep-tail s i end sep)))
+
+  ;; Find the closing quote via bounded SIMD byte search; -1 is unclosed quote and -2 is field limit.
   (def- quoted-end ((s str) (i i64) (n i64) (q i64) (left i64) (doubles i64)) -> (values i64 i64)
-    (cond
-      ((fx< left 0) (values -2 0))
-      ((fx>= i n) (values -1 0))
-      ((fx= (byte s i) q)
-       (let ((j (fx+ i 1)))
-         (if (and (fx< j n) (fx= (byte s j) q))
-           (quoted-end s (fx+ j 1) n q (fx- left 1) (fx+ doubles 1))
-           (values i doubles))))
-      (t (quoted-end s (fx+ i 1) n q (fx- left 1) doubles))))
+    (let* ((lim (fx+ i (fx+ left 1)))
+           (stop (if (fx< lim n) lim n))
+           (j (bytes-find-byte-in s i stop q)))
+      (if (fx< j 0)
+        (if (fx> (fx- stop i) left) (values -2 0) (values -1 0))
+        (let ((rem (fx- left (fx- j i))) (j1 (fx+ j 1)))
+          (if (and (fx< j1 n) (fx= (byte s j1) q))
+            (if (fx= rem 0) (values -2 0) (quoted-end s (fx+ j1 1) n q (fx- rem 1) (fx+ doubles 1)))
+            (values j doubles))))))
 
   ;; Copy a checked quoted field in whole runs, dropping one byte from each escaped pair.
   (def- unquote-field ((s str) (i i64) (end i64) (q i64) (left i64) (out !strbuf)) -> str
     (if (fx= left 0)
       (strbuf-to-str (strbuf-push-slice! out s i end))
-      (let ((j (fx+ (bytes-find-byte s i q) 1)))
+      (let ((j (fx+ (bytes-find-byte-in s i end q) 1)))
         (unquote-field s (fx+ j 1) end q (fx- left 1) (strbuf-push-slice! out s i j)))))
 
   ;; Check that a closed quote is followed by EOF, delimiter, or a line ending.
   (def- read-quoted ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)) -> (values bool str i64 i64)
-    (bind (j doubles) (quoted-end s i n q max-field 0)
+    (bind ((j i64) (doubles i64)) (quoted-end s i n q max-field 0)
       (cond
         ((fx= j -2) (values nil "csv: field exceeds max-field-bytes" 0 0))
         ((fx= j -1) (values nil "csv: unclosed quoted field" 0 0))
@@ -131,9 +160,6 @@
                          (unquote-field s i j q doubles (strbuf-new (fx- (fx- j i) doubles)))) end b)
                (values nil "csv: trailing byte after closing quote" 0 0)))))))
 
-  ;; The row scanner returns its width separately to enforce whole-document bounds.
-  (data RowRead (RowOk (row Row) (width i64) (next i64)) (RowErr (msg str)))
-
   ;; Skip one LF, CR, or CRLF record break; EOF is already at its final offset.
   (def- next-record ((s str) (end i64) (n i64) (b i64)) -> i64
     (if (fx= end n) n
@@ -141,45 +167,161 @@
         (if (and (fx= b 13) (fx< j n) (fx= (byte s j) 10)) (fx+ j 1) j))))
 
   ;; Decode the next field and its first following byte without allocating a tagged cell record.
-  (def- read-cell ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)) -> (values bool str i64 i64)
+  (def- read-cell ((s str) (i i64) (n i64) (sep i64) (q i64) (msep i64) (mq i64) (max-field i64))
+    -> (values bool str i64 i64)
     (if (and (fx< i n) (fx= (byte s i) q))
       (read-quoted s (fx+ i 1) n sep q max-field)
       (let* ((stop (fx+ i max-field))
-             (end (bare-end s i (if (fx< stop n) stop n) sep q))
+             (end (bare-end-swar s i (if (fx< stop n) stop n) sep q msep mq))
              (b (if (fx< end n) (byte s end) -1)))
         (cond ((fx= b q) (values nil "csv: stray quote in unquoted field" 0 0))
               ((or (fx= b -1) (fx= b sep) (line-byte? b))
                (values t (if (fx= i end) "" (sub s i end)) end b))
               (t (values nil "csv: field exceeds max-field-bytes" 0 0))))))
 
-  ;; Decode a row without allocating any cell past the column or remaining cell limit.
-  (def- read-row ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)
-                 (max-cols i64) (cell-budget i64) (width i64) (acc (list str))) -> RowRead
+  ;; Continue decoding a general row beyond four columns without allocating past column or cell caps.
+  (def- read-row-more ((s str) (i i64) (n i64) (sep i64) (q i64) (msep i64) (mq i64) (max-field i64)
+                       (max-cols i64) (cell-budget i64) (width i64) (acc (list str))) -> (values i64 Row i64 str)
     (cond
-      ((fx>= width max-cols) (RowErr "csv: row exceeds max-cols"))
-      ((fx>= width cell-budget) (RowErr "csv: input exceeds max-cells"))
+      ((fx>= width max-cols) (values -1 (vec) 0 "csv: row exceeds max-cols"))
+      ((fx>= width cell-budget) (values -1 (vec) 0 "csv: input exceeds max-cells"))
       (t
-       (bind ((ok bool) (value str) (end i64) (b i64)) (read-cell s i n sep q max-field)
-         (if (not ok) (RowErr value)
+       (bind ((ok bool) (value str) (end i64) (b i64)) (read-cell s i n sep q msep mq max-field)
+         (if (not ok) (values -1 (vec) 0 value)
            (let ((xs (cons value acc)) (count (fx+ width 1)))
              (if (fx= b sep)
-               (read-row s (fx+ end 1) n sep q max-field max-cols cell-budget count xs)
-               (RowOk (list-to-vec (reverse xs)) count (next-record s end n b)))))))))
+               (read-row-more s (fx+ end 1) n sep q msep mq max-field max-cols cell-budget count xs)
+               (values count (list-to-vec (reverse xs)) (next-record s end n b) ""))))))))
 
-  ;; Consume records left to right. A terminator ends a row but never creates a phantom row.
-  (def- read-rows ((s str) (i i64) (n i64) (sep i64) (q i64) (o CsvOpts)
-                  (count i64) (cells i64) (expected i64) (acc (list Row))) -> (res/Result Rows str)
+  ;; Decode a general row (possibly quoted or CR-terminated), avoiding intermediate lists for 1..4 columns.
+  (def- read-row ((s str) (i i64) (n i64) (sep i64) (q i64) (msep i64) (mq i64) (max-field i64)
+                  (max-cols i64) (cell-budget i64)) -> (values i64 Row i64 str)
     (cond
-      ((fx= i n) (res/Ok (list-to-vec (reverse acc))))
-      ((fx>= count (csvopts-limit-rows o)) (res/Err "csv: input exceeds max-rows"))
-      (t (match (read-row s i n sep q (csvopts-limit-field-bytes o) (csvopts-limit-cols o)
-                          (fx- (csvopts-limit-cells o) cells) 0 nil)
-           ((RowErr msg) (res/Err msg))
-           ((RowOk row width next)
-            (if (and (fx>= expected 0) (not (fx= width expected)))
-              (res/Err "csv: nonrectangular rows")
-              (read-rows s next n sep q o (fx+ count 1) (fx+ cells width)
-                (if (csvopts-strict-cols o) width -1) (cons row acc))))))))
+      ((fx<= max-cols 0) (values -1 (vec) 0 "csv: row exceeds max-cols"))
+      ((fx<= cell-budget 0) (values -1 (vec) 0 "csv: input exceeds max-cells"))
+      (t (bind ((ok0 bool) (c0 str) (e0 i64) (b0 i64)) (read-cell s i n sep q msep mq max-field)
+           (cond
+             ((not ok0) (values -1 (vec) 0 c0))
+             ((not (fx= b0 sep)) (values 1 (vec c0) (next-record s e0 n b0) ""))
+             ((fx<= max-cols 1) (values -1 (vec) 0 "csv: row exceeds max-cols"))
+             ((fx<= cell-budget 1) (values -1 (vec) 0 "csv: input exceeds max-cells"))
+             (t (bind ((ok1 bool) (c1 str) (e1 i64) (b1 i64)) (read-cell s (fx+ e0 1) n sep q msep mq max-field)
+                  (cond
+                    ((not ok1) (values -1 (vec) 0 c1))
+                    ((not (fx= b1 sep)) (values 2 (vec c0 c1) (next-record s e1 n b1) ""))
+                    ((fx<= max-cols 2) (values -1 (vec) 0 "csv: row exceeds max-cols"))
+                    ((fx<= cell-budget 2) (values -1 (vec) 0 "csv: input exceeds max-cells"))
+                    (t (bind ((ok2 bool) (c2 str) (e2 i64) (b2 i64)) (read-cell s (fx+ e1 1) n sep q msep mq max-field)
+                         (cond
+                           ((not ok2) (values -1 (vec) 0 c2))
+                           ((not (fx= b2 sep)) (values 3 (vec c0 c1 c2) (next-record s e2 n b2) ""))
+                           ((fx<= max-cols 3) (values -1 (vec) 0 "csv: row exceeds max-cols"))
+                           ((fx<= cell-budget 3) (values -1 (vec) 0 "csv: input exceeds max-cells"))
+                           (t (bind ((ok3 bool) (c3 str) (e3 i64) (b3 i64)) (read-cell s (fx+ e2 1) n sep q msep mq max-field)
+                                (cond
+                                  ((not ok3) (values -1 (vec) 0 c3))
+                                  ((not (fx= b3 sep)) (values 4 (vec c0 c1 c2 c3) (next-record s e3 n b3) ""))
+                                  (t (read-row-more s (fx+ e3 1) n sep q msep mq max-field max-cols cell-budget 4
+                                       (list c3 c2 c1 c0)))))))))))))))))
+
+  ;; Continue decoding a quote-free, CR-free line beyond four columns.
+  (def- read-plain-more ((s str) (i i64) (lf i64) (sep i64) (msep i64) (max-field i64)
+                         (max-cols i64) (cell-budget i64) (width i64) (acc (list str))) -> (values i64 Row str)
+    (cond
+      ((fx>= width max-cols) (values -1 (vec) "csv: row exceeds max-cols"))
+      ((fx>= width cell-budget) (values -1 (vec) "csv: input exceeds max-cells"))
+      (t (let ((e (find-sep-swar s i lf sep msep)))
+           (if (fx> (fx- e i) max-field) (values -1 (vec) "csv: field exceeds max-field-bytes")
+             (let ((xs (cons (if (fx= i e) "" (sub s i e)) acc)) (cnt (fx+ width 1)))
+               (if (fx< e lf)
+                 (read-plain-more s (fx+ e 1) lf sep msep max-field max-cols cell-budget cnt xs)
+                 (values cnt (list-to-vec (reverse xs)) ""))))))))
+
+  ;; Decode a quote-free, CR-free line directly into a flat vector without intermediate lists for 1..4 columns.
+  (def- read-plain-line ((s str) (i i64) (lf i64) (sep i64) (msep i64) (max-field i64)
+                         (max-cols i64) (cell-budget i64)) -> (values i64 Row str)
+    (cond
+      ((fx<= max-cols 0) (values -1 (vec) "csv: row exceeds max-cols"))
+      ((fx<= cell-budget 0) (values -1 (vec) "csv: input exceeds max-cells"))
+      (t (let ((e0 (find-sep-swar s i lf sep msep)))
+           (if (fx> (fx- e0 i) max-field) (values -1 (vec) "csv: field exceeds max-field-bytes")
+             (let ((c0 (if (fx= i e0) "" (sub s i e0))))
+               (cond
+                 ((fx= e0 lf) (values 1 (vec c0) ""))
+                 ((fx<= max-cols 1) (values -1 (vec) "csv: row exceeds max-cols"))
+                 ((fx<= cell-budget 1) (values -1 (vec) "csv: input exceeds max-cells"))
+                 (t (let* ((i1 (fx+ e0 1)) (e1 (find-sep-swar s i1 lf sep msep)))
+                      (if (fx> (fx- e1 i1) max-field) (values -1 (vec) "csv: field exceeds max-field-bytes")
+                        (let ((c1 (if (fx= i1 e1) "" (sub s i1 e1))))
+                          (cond
+                            ((fx= e1 lf) (values 2 (vec c0 c1) ""))
+                            ((fx<= max-cols 2) (values -1 (vec) "csv: row exceeds max-cols"))
+                            ((fx<= cell-budget 2) (values -1 (vec) "csv: input exceeds max-cells"))
+                            (t (let* ((i2 (fx+ e1 1)) (e2 (find-sep-swar s i2 lf sep msep)))
+                                 (if (fx> (fx- e2 i2) max-field) (values -1 (vec) "csv: field exceeds max-field-bytes")
+                                   (let ((c2 (if (fx= i2 e2) "" (sub s i2 e2))))
+                                     (cond
+                                       ((fx= e2 lf) (values 3 (vec c0 c1 c2) ""))
+                                       ((fx<= max-cols 3) (values -1 (vec) "csv: row exceeds max-cols"))
+                                       ((fx<= cell-budget 3) (values -1 (vec) "csv: input exceeds max-cells"))
+                                       (t (let* ((i3 (fx+ e2 1)) (e3 (find-sep-swar s i3 lf sep msep)))
+                                            (if (fx> (fx- e3 i3) max-field) (values -1 (vec) "csv: field exceeds max-field-bytes")
+                                              (let ((c3 (if (fx= i3 e3) "" (sub s i3 e3))))
+                                                (if (fx= e3 lf) (values 4 (vec c0 c1 c2 c3) "")
+                                                  (read-plain-more s (fx+ e3 1) lf sep msep max-field max-cols cell-budget 4
+                                                    (list c3 c2 c1 c0))))))))))))))))))))))))
+
+  ;; Find the next occurrence of byte b at or after i, returning n when absent.
+  (def- find-or-end ((s str) (i i64) (n i64) (b i64)) -> i64
+    (let ((j (bytes-find-byte s i b))) (if (fx< j 0) n j)))
+
+  ;; Flatten reversed 8-row chunk vectors directly into forward-order cells with contiguous cache locality.
+  (def- flatten-row-blocks ((blks (list (vec Row))) (tail (list Row))) -> (list Row)
+    (if (null blks) tail
+      (let ((b (car blks)))
+        (flatten-row-blocks (cdr blks)
+          (cons (at b 0) (cons (at b 1) (cons (at b 2) (cons (at b 3)
+            (cons (at b 4) (cons (at b 5) (cons (at b 6) (cons (at b 7) tail))))))))))))
+
+  ;; Pack eight reversed tail rows into one forward-order block vector.
+  (def- pack-row-block ((rem (list Row))) -> (vec Row)
+    (let* ((r7 (car rem)) (t6 (cdr rem)) (r6 (car t6)) (t5 (cdr t6))
+           (r5 (car t5)) (t4 (cdr t5)) (r4 (car t4)) (t3 (cdr t4))
+           (r3 (car t3)) (t2 (cdr t3)) (r2 (car t2)) (t1 (cdr t2))
+           (r1 (car t1)) (r0 (car (cdr t1))))
+      (vec r0 r1 r2 r3 r4 r5 r6 r7)))
+
+  ;; Consume records left to right using cached quote/CR/LF positions so every input byte is scanned at most once.
+  (def- read-rows ((s str) (i i64) (n i64) (sep i64) (q i64) (msep i64) (mq i64)
+                   (lim i64-vec) (nq i64) (ncr i64) (nlf i64) (count i64) (cells i64) (expected i64)
+                   (k i64) (rem (list Row)) (blks (list (vec Row)))) -> (res/Result Rows str)
+    (cond
+      ((fx= k 8)
+       (read-rows s i n sep q msep mq lim nq ncr nlf count cells expected 0 nil (cons (pack-row-block rem) blks)))
+      ((fx>= i n) (res/Ok (list-to-vec (flatten-row-blocks blks (reverse rem)))))
+      ((fx>= count (i64-vec-ref lim 0)) (res/Err "csv: input exceeds max-rows"))
+      (t (let* ((nq2 (if (fx< nq i) (find-or-end s i n q) nq))
+                (ncr2 (if (fx< ncr i) (find-or-end s i n 13) ncr))
+                (nlf2 (if (fx< nlf i) (find-or-end s i n 10) nlf))
+                (eol (if (fx< ncr2 nlf2) ncr2 nlf2)))
+           (if (fx<= eol nq2)
+             (bind ((w i64) (row Row) (msg str))
+               (read-plain-line s i eol sep msep (i64-vec-ref lim 3) (i64-vec-ref lim 1) (fx- (i64-vec-ref lim 2) cells))
+               (cond
+                 ((fx< w 0) (res/Err msg))
+                 ((and (fx>= expected 0) (not (fx= w expected))) (res/Err "csv: nonrectangular rows"))
+                 (t (let ((next (cond ((fx= eol n) n)
+                                      ((and (fx= eol ncr2) (fx< nlf2 n) (fx= nlf2 (fx+ ncr2 1))) (fx+ nlf2 1))
+                                      (t (fx+ eol 1)))))
+                      (read-rows s next n sep q msep mq lim nq2 ncr2 nlf2
+                        (fx+ count 1) (fx+ cells w) (if (fx= (i64-vec-ref lim 4) 1) w -1) (fx+ k 1) (cons row rem) blks)))))
+             (bind ((w i64) (row Row) (next i64) (msg str))
+               (read-row s i n sep q msep mq (i64-vec-ref lim 3) (i64-vec-ref lim 1) (fx- (i64-vec-ref lim 2) cells))
+               (cond
+                 ((fx< w 0) (res/Err msg))
+                 ((and (fx>= expected 0) (not (fx= w expected))) (res/Err "csv: nonrectangular rows"))
+                 (t (read-rows s next n sep q msep mq lim nq2 ncr2 nlf2
+                      (fx+ count 1) (fx+ cells w) (if (fx= (i64-vec-ref lim 4) 1) w -1) (fx+ k 1) (cons row rem) blks)))))))))
 
   ;; Remove only a complete UTF-8 BOM at byte zero, leaving later BOMs untouched.
   (def- initial-bom? ((s str)) -> bool
@@ -191,8 +333,13 @@
       (cond
         ((not (valid-dialect? sep q)) (res/Err "csv: invalid delimiter or quote"))
         ((fx> (len src) (csvopts-limit-bytes o)) (res/Err "csv: input exceeds max-bytes"))
-        (t (let ((i (if (and (csvopts-strip-bom o) (initial-bom? src)) 3 0)))
-             (read-rows src i (len src) (byte sep 0) (byte q 0) o 0 0 -1 nil))))))
+        (t (let* ((i (if (and (csvopts-strip-bom o) (initial-bom? src)) 3 0))
+                  (n (len src)) (sb (byte sep 0)) (qb (byte q 0))
+                  (lim (i64-vec-from-list
+                         (list (csvopts-limit-rows o) (csvopts-limit-cols o) (csvopts-limit-cells o)
+                               (csvopts-limit-field-bytes o) (if (csvopts-strict-cols o) 1 0)))))
+             (read-rows src i n sb qb (fx* sb 16843009) (fx* qb 16843009)
+               lim (find-or-end src i n qb) (find-or-end src i n 13) (find-or-end src i n 10) 0 0 -1 0 nil nil))))))
 
   ;; Reject non-string inputs before their representation reaches the byte scanner.
   (def (csv-parse-opts a) ((src a) (opts CsvOpts)) -> (res/Result Rows str)
