@@ -1686,6 +1686,9 @@ xrt_compiler_modules() ->
         "src/xa_comp_refine.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_modscope.aln",
+        "src/xa_dwarf_cfi.aln",
+        "src/xa_dwarf.aln",
+        "src/xa_dwarf_obj.aln",
         "src/xa_acr_driver.aln",
         "src/xa_acr_x64_switch.aln",
         "src/xa_acr_a64_switch.aln",
@@ -2693,6 +2696,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
         "tests/rt3_tls_check.aln",
+        "tests/dwarf_debuginfo_test.aln",
         "tests/run_alien_s_selftest.aln",
         "tests/run_alien_s_num_selftest.aln",
         "tests/run_air_selftest.aln",
@@ -2902,6 +2906,12 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
             "tls-layout-sandbox",
             "",
             al_vec([Repo, NeedCd, "tlschk", xrt_aln_script(Repo, "tests/rt3_tls_check.aln", nil), EnvS])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "dwarf-debuginfo (-g)",
+            "",
+            al_vec([Repo, NeedCd, "dwarf", xrt_aln_script(Repo, "tests/dwarf_debuginfo_test.aln", nil), EnvS])
         ),
         xrt_mk_job(
             'temp-cmd',
