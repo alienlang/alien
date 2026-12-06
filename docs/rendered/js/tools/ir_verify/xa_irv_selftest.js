@@ -3299,7 +3299,10 @@ function xavAirSelfTestTargets() {
 /** Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job. */
 /** @param {string} msg */
 function xavStCrashRes(kind, msg) {
-  if ((al_eq(kind, sym("neg-air")) || al_eq(kind, sym("gcd")) || al_eq(kind, sym("sh")))) {
+  if ((al_eq(kind, sym("neg-air")) ||
+    al_eq(kind, sym("gcd")) ||
+    al_eq(kind, sym("sh")) ||
+    al_eq(kind, sym("a64")))) {
     return [null, 0n, 0n, null, msg];
   } else if (al_eq(kind, sym("enc"))) {
     return [null, msg, null];
@@ -3385,6 +3388,8 @@ function xavStRunOneRaw(job, comp, td, rtTbls, verbose) {
   } else if (al_eq(kind, sym("enc"))) {
     const [ok, msg, skipMsg] = xavRunCheckEncoderQuiet(comp, td);
     return [ok, msg, skipMsg];
+  } else if (al_eq(kind, sym("a64"))) {
+    return xavRunA64Selftest(comp, td, rtTbls, verbose);
   } else if (al_eq(kind, sym("neg-air"))) {
     const negs = xavAirNegativeTests();
     const extras = xavAirExtraNegResults(rtTbls);
@@ -4230,6 +4235,7 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
     [sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
     [sym("gcd"), "gcd"],
     [sym("sh"), "sh"],
+    [sym("a64"), "a64"],
     [sym("neg-air"), "neg:air"]
   ];
   const rmap = xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs);
@@ -4261,7 +4267,19 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
             if ((al_at(renc, 0n) === null)) {
               return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
             } else {
-              return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n))), al_at(renc, 1n));
+              const ra64 = rmap.get("a64");
+              if ((ra64 === null)) {
+                return [null, "AArch64 MIR verifier: missing worker result"];
+              } else {
+                if (pairp(al_at(ra64, 3n))) {
+                  xavPrintLines(al_at(ra64, 3n));
+                }
+                if ((al_at(ra64, 0n) === null)) {
+                  return [null, ("AArch64 MIR verification failed: " + al_str(al_at(ra64, 4n)))];
+                } else {
+                  return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n))), al_at(renc, 1n));
+                }
+              }
             }
           }
         }

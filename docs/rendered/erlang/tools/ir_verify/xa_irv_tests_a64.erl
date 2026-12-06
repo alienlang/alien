@@ -1,0 +1,1174 @@
+% [Alien pure view (erlang) | 14 fns, 0 structs | 2 effectful]
+-module(alien_mod).
+-export([xav_run_a64_selftest/4]).
+
+%% Build a 5-element AArch64 MIR dump fixture (no jump-table metadata).
+% local
+% -spec xav_a64_dump(string(), list()) -> list().
+xav_a64_dump(Fname, Insts) ->
+    ['xa-air-a64-mir-dump', "a64-test", nil, nil, [[Fname, 0, 32, true, Insts]]].
+
+%% Build a 6-element AArch64 MIR dump fixture with explicit ordered jump-table metadata.
+% local
+% -spec xav_a64_jtbl_dump(string(), list(), list()) -> list().
+xav_a64_jtbl_dump(Fname, Insts, Jtbls) ->
+    ['xa-air-a64-mir-dump', "a64-test", nil, nil, [[Fname, 0, 32, true, Insts, Jtbls]]].
+
+%% Positive AArch64 MIR fixtures `(name strict-also-p dump)`.
+% local
+% -spec xav_a64_pos_cases() -> list().
+xav_a64_pos_cases() ->
+    [
+        [
+            "a64-pos-frameless-leaf",
+            true,
+            xav_a64_dump("xfn_a64p1", [[lbl, "xfn_a64p1"], ['add-i', 0, 0, 8], ['dmb-ish'], [ret]])
+        ],
+        [
+            "a64-pos-framed-cs-call",
+            true,
+            xav_a64_dump(
+                "xfn_a64p2",
+                [
+                    [lbl, "xfn_a64p2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['stp-off', 20, 19, 29, -3],
+                    ['mov-rr', 19, 0],
+                    ['mov-rr', 20, 1],
+                    [bl, "rt_b_cons"],
+                    ['ldp-off', 20, 19, 29, -3],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-jtbl-cmp-cs",
+            true,
+            xav_a64_jtbl_dump(
+                "xfn_a64p3",
+                [
+                    [lbl, "xfn_a64p3"],
+                    ['cmp-i', 0, 2],
+                    [bcond, "cs", "xjtd_p3"],
+                    ['adr-lbl', 16, "xjtbl_p3"],
+                    ['ldr-rx', 16, 16, 0, 1],
+                    [br, 16],
+                    [lbl, "xjta_p3"],
+                    [movz, 0, 7, 0],
+                    [ret],
+                    [lbl, "xjtd_p3"],
+                    [movz, 0, 15, 0],
+                    [ret]
+                ],
+                [["xjtbl_p3", "xjta_p3", "xjtd_p3"]]
+            )
+        ],
+        [
+            "a64-pos-jtbl-and-bm",
+            true,
+            xav_a64_jtbl_dump(
+                "xfn_a64p4",
+                [
+                    [lbl, "xfn_a64p4"],
+                    ['and-bm', 1, 0, 0, 1],
+                    ['adr-lbl', 16, "xjtbl_p4"],
+                    ['ldr-rx', 16, 16, 1, 1],
+                    [br, 16],
+                    [lbl, "xjta_p4"],
+                    [movz, 0, 7, 0],
+                    [ret],
+                    [lbl, "xjtd_p4"],
+                    [movz, 0, 15, 0],
+                    [ret]
+                ],
+                [["xjtbl_p4", "xjta_p4", "xjtd_p4", "xjtd_p4", "xjtd_p4"]]
+            )
+        ],
+        [
+            "a64-pos-heap-bump-alloc",
+            true,
+            xav_a64_dump(
+                "xfn_a64p5",
+                [
+                    [lbl, "xfn_a64p5"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['add-i', 16, 27, 24],
+                    ['cmp-r', 16, 26],
+                    [bcond, "hi", ".Lslow"],
+                    ['mov-rr', 0, 27],
+                    ['mov-rr', 27, 16],
+                    [b, ".Ldone"],
+                    [lbl, ".Lslow"],
+                    [movz, 0, 24, 0],
+                    [bl, "rt_alloc"],
+                    [lbl, ".Ldone"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-verified-clo-blr",
+            true,
+            xav_a64_dump(
+                "xfn_a64p6",
+                [
+                    [lbl, "xfn_a64p6"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", ".Lslow"],
+                    ['mov-rr', 9, 0],
+                    ['ldur-x', 16, 9, 4],
+                    [blr, 16],
+                    [b, ".Ldone"],
+                    [lbl, ".Lslow"],
+                    [movz, 0, 7, 0],
+                    [lbl, ".Ldone"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-strict-pure-clo",
+            true,
+            xav_a64_dump("xfn_a64p7", [[lbl, "xfn_a64p7"], ['adr-lbl-add', 0, "rt_clo_car", 4], [ret]])
+        ],
+        [
+            "a64-pos-tierA-ffi",
+            nil,
+            xav_a64_dump(
+                "xfn_a64p8",
+                [
+                    [lbl, "xfn_a64p8"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "rt_ffi_read_u8"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ]
+    ].
+
+%% Negative AArch64 MIR fixtures group 1: privileged/system ops, standalone brk, x18, and unvalidated br/blr.
+% local
+% -spec xav_a64_neg_priv_cases() -> list().
+xav_a64_neg_priv_cases() ->
+    [
+        [
+            "a64-neg-priv-svc",
+            nil,
+            xav_a64_dump("xfn_a64n1", [[lbl, "xfn_a64n1"], [movz, 8, 93, 0], [svc, 0], [ret]]),
+            "forbidden privileged/system instruction: svc"
+        ],
+        [
+            "a64-neg-priv-hvc",
+            nil,
+            xav_a64_dump("xfn_a64n2", [[lbl, "xfn_a64n2"], [hvc, 0], [ret]]),
+            "forbidden privileged/system instruction: hvc"
+        ],
+        [
+            "a64-neg-priv-smc",
+            nil,
+            xav_a64_dump("xfn_a64n3", [[lbl, "xfn_a64n3"], [smc, 0], [ret]]),
+            "forbidden privileged/system instruction: smc"
+        ],
+        [
+            "a64-neg-priv-msr-tpidr",
+            nil,
+            xav_a64_dump("xfn_a64n4", [[lbl, "xfn_a64n4"], ['msr-tpidr', 0], [ret]]),
+            "forbidden privileged/system instruction: msr-tpidr"
+        ],
+        [
+            "a64-neg-priv-mrs-tpidr",
+            nil,
+            xav_a64_dump("xfn_a64n5", [[lbl, "xfn_a64n5"], ['mrs-tpidr', 0], [ret]]),
+            "forbidden privileged/system instruction: mrs-tpidr"
+        ],
+        [
+            "a64-neg-priv-dc-cvau",
+            nil,
+            xav_a64_dump("xfn_a64n6", [[lbl, "xfn_a64n6"], ['dc-cvau', 0], [ret]]),
+            "forbidden privileged/system instruction: dc-cvau"
+        ],
+        [
+            "a64-neg-standalone-brk",
+            nil,
+            xav_a64_dump("xfn_a64n7", [[lbl, "xfn_a64n7"], [brk, 0], [ret]]),
+            "forbidden standalone brk"
+        ],
+        [
+            "a64-neg-write-x18",
+            nil,
+            xav_a64_dump("xfn_a64n8", [[lbl, "xfn_a64n8"], [movz, 18, 1, 0], [ret]]),
+            "forbidden write to platform register x18"
+        ],
+        [
+            "a64-neg-unvalidated-br",
+            nil,
+            xav_a64_dump("xfn_a64n9", [[lbl, "xfn_a64n9"], [br, 0]]),
+            "unvalidated indirect branch br x0"
+        ],
+        [
+            "a64-neg-unvalidated-blr",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n10",
+                [
+                    [lbl, "xfn_a64n10"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [blr, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unvalidated indirect call blr x0"
+        ]
+    ].
+
+%% Negative AArch64 MIR fixtures group 2: stack alignment, frame pairing, below-SP writes, x29/x30 & callee-saved.
+% local
+% -spec xav_a64_neg_frame_cases() -> list().
+xav_a64_neg_frame_cases() ->
+    [
+        [
+            "a64-neg-unaligned-sp",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n11",
+                [
+                    [lbl, "xfn_a64n11"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 8],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unaligned stack pointer sp"
+        ],
+        [
+            "a64-neg-write-below-sp",
+            nil,
+            xav_a64_dump("xfn_a64n12", [[lbl, "xfn_a64n12"], ['stur-x', 0, 31, -8], [ret]]),
+            "write below stack pointer sp"
+        ],
+        [
+            "a64-neg-x29-clobber-saved-lr",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n13",
+                [
+                    [lbl, "xfn_a64n13"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-x', 0, 29, 8],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "overwrites saved x29/x30"
+        ],
+        [
+            "a64-neg-x29-below-sp",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n14",
+                [
+                    [lbl, "xfn_a64n14"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-x', 0, 29, -32],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "write below stack pointer sp"
+        ],
+        [
+            "a64-neg-corrupt-x29",
+            nil,
+            xav_a64_dump("xfn_a64n15", [[lbl, "xfn_a64n15"], [movz, 29, 0, 0], [ret]]),
+            "corrupted frame pointer x29"
+        ],
+        [
+            "a64-neg-corrupt-x30",
+            nil,
+            xav_a64_dump("xfn_a64n16", [[lbl, "xfn_a64n16"], [movz, 30, 0, 0], [ret]]),
+            "corrupted link register x30"
+        ],
+        [
+            "a64-neg-unbalanced-ret",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n17",
+                [[lbl, "xfn_a64n17"], ['stp-pre', 29, 30, 31, -2], ['mov-rr', 29, 31], [ret]]
+            ),
+            "unbalanced x29/x30 frame"
+        ],
+        [
+            "a64-neg-call-unsaved-x30",
+            nil,
+            xav_a64_dump("xfn_a64n18", [[lbl, "xfn_a64n18"], [bl, "rt_b_cons"], [ret]]),
+            "clobbers unsaved link register x30"
+        ],
+        [
+            "a64-neg-unrestored-x19",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n19",
+                [
+                    [lbl, "xfn_a64n19"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    [movz, 19, 42, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register"
+        ]
+    ].
+
+%% Negative AArch64 MIR fixtures group 3: heap/TC integrity (x26/x27/x28), Tier A/B call policy, and branches/jtbls.
+% local
+% -spec xav_a64_neg_policy_cases() -> list().
+xav_a64_neg_policy_cases() ->
+    [
+        [
+            "a64-neg-clobber-x28",
+            nil,
+            xav_a64_dump("xfn_a64n20", [[lbl, "xfn_a64n20"], [movz, 28, 0, 0], [ret]]),
+            "forbidden modification of TC register x28"
+        ],
+        [
+            "a64-neg-private-tc-store",
+            nil,
+            xav_a64_dump("xfn_a64n21", [[lbl, "xfn_a64n21"], ['str-x', 0, 28, 504], [ret]]),
+            "forbidden write to private TC slot [x28 + 504]"
+        ],
+        [
+            "a64-neg-clobber-x26",
+            nil,
+            xav_a64_dump("xfn_a64n22", [[lbl, "xfn_a64n22"], [movz, 26, 0, 0], [ret]]),
+            "forbidden modification of heap-limit register x26"
+        ],
+        [
+            "a64-neg-corrupt-x27",
+            nil,
+            xav_a64_dump("xfn_a64n23", [[lbl, "xfn_a64n23"], [movz, 27, 0, 0], [ret]]),
+            "corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-unaligned-x27",
+            nil,
+            xav_a64_dump("xfn_a64n24", [[lbl, "xfn_a64n24"], ['add-i', 27, 27, 3], [ret]]),
+            "unaligned or non-positive heap pointer bump on x27"
+        ],
+        [
+            "a64-neg-unguarded-x27-mov",
+            nil,
+            xav_a64_dump("xfn_a64n25", [[lbl, "xfn_a64n25"], ['add-i', 16, 27, 24], ['mov-rr', 27, 16], [ret]]),
+            "corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-call-rt-pal",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n26",
+                [
+                    [lbl, "xfn_a64n26"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "rt_pal_mprotect"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "non-user-callable runtime routine: rt_pal_mprotect"
+        ],
+        [
+            "a64-neg-call-rt-gc-run",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n27",
+                [
+                    [lbl, "xfn_a64n27"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "rt_gc_run"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "non-user-callable runtime routine: rt_gc_run"
+        ],
+        [
+            "a64-neg-strict-write-file",
+            true,
+            xav_a64_dump(
+                "xfn_a64n28",
+                [
+                    [lbl, "xfn_a64n28"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "rt_b_write_file"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_b_write_file"
+        ],
+        [
+            "a64-neg-strict-ffi",
+            true,
+            xav_a64_dump(
+                "xfn_a64n29",
+                [
+                    [lbl, "xfn_a64n29"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "rt_ffi_read_u8"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_read_u8"
+        ],
+        [
+            "a64-neg-strict-clo-write",
+            true,
+            xav_a64_dump("xfn_a64n30", [[lbl, "xfn_a64n30"], ['adr-lbl-add', 0, "rt_clo_write_file", 4], [ret]]),
+            "forbidden adr-lbl of effectful builtin closure under --strict-unpriv: rt_clo_write_file"
+        ],
+        [
+            "a64-neg-strict-cross-unit",
+            true,
+            xav_a64_dump(
+                "xfn_a64n31",
+                [
+                    [lbl, "xfn_a64n31"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "xfn_external_unverified"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden cross-unit call/jump under --strict-unpriv: xfn_external_unverified"
+        ],
+        [
+            "a64-neg-undef-local-br",
+            nil,
+            xav_a64_dump("xfn_a64n32", [[lbl, "xfn_a64n32"], [b, ".Lmissing_target"]]),
+            "branch to undefined local label: .Lmissing_target"
+        ],
+        [
+            "a64-neg-jtbl-oob",
+            nil,
+            xav_a64_jtbl_dump(
+                "xfn_a64n33",
+                [
+                    [lbl, "xfn_a64n33"],
+                    ['cmp-i', 0, 3],
+                    [bcond, "cs", "xjtd_n33"],
+                    ['adr-lbl', 16, "xjtbl_n33"],
+                    ['ldr-rx', 16, 16, 0, 1],
+                    [br, 16],
+                    [lbl, "xjta_n33"],
+                    [movz, 0, 7, 0],
+                    [ret],
+                    [lbl, "xjtd_n33"],
+                    [movz, 0, 15, 0],
+                    [ret]
+                ],
+                [["xjtbl_n33", "xjta_n33", "xjtd_n33"]]
+            ),
+            "exceeds table span 2"
+        ],
+        [
+            "a64-neg-jtbl-signed-ge",
+            nil,
+            xav_a64_jtbl_dump(
+                "xfn_a64n34",
+                [
+                    [lbl, "xfn_a64n34"],
+                    ['cmp-i', 0, 2],
+                    [bcond, "ge", "xjtd_n34"],
+                    ['adr-lbl', 16, "xjtbl_n34"],
+                    ['ldr-rx', 16, 16, 0, 1],
+                    [br, 16],
+                    [lbl, "xjta_n34"],
+                    [movz, 0, 7, 0],
+                    [ret],
+                    [lbl, "xjtd_n34"],
+                    [movz, 0, 15, 0],
+                    [ret]
+                ],
+                [["xjtbl_n34", "xjta_n34", "xjtd_n34"]]
+            ),
+            "not proven in [0, 2)"
+        ],
+        [
+            "a64-neg-jtbl-nometa",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n35",
+                [
+                    [lbl, "xfn_a64n35"],
+                    [movz, 0, 0, 0],
+                    ['adr-lbl', 16, "xjtbl_n35"],
+                    ['ldr-rx', 16, 16, 0, 1],
+                    [br, 16],
+                    [lbl, "xjta_n35"],
+                    [ret]
+                ]
+            ),
+            "missing jump-table metadata for xjtbl_n35"
+        ],
+        [
+            "a64-neg-fp-copy-clobber-lr",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n36",
+                [
+                    [lbl, "xfn_a64n36"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['add-i', 17, 29, 8],
+                    ['str-x', 0, 17, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "overwrites saved x29/x30"
+        ],
+        [
+            "a64-neg-fp-copy-below-sp",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n37",
+                [
+                    [lbl, "xfn_a64n37"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['sub-i', 17, 29, 512],
+                    ['str-x', 0, 17, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "write below stack pointer sp"
+        ],
+        [
+            "a64-neg-tc-copy-private-store",
+            nil,
+            xav_a64_dump(
+                "xfn_a64n38",
+                [[lbl, "xfn_a64n38"], ['add-i', 17, 28, 504], ['str-x', 0, 17, 0], [ret]]
+            ),
+            "forbidden write to private TC slot [x28 + 504]"
+        ],
+        [
+            "a64-neg-adr-str-rt-global",
+            nil,
+            xav_a64_dump("xfn_a64n39", [[lbl, "xfn_a64n39"], ['adr-str-x', 0, 17, "rt_sa_main_tc"], [ret]]),
+            "forbidden adr-str-x to non-global/counter label: rt_sa_main_tc"
+        ]
+    ].
+
+%% Negative AArch64 MIR fixtures group 4: adversarial red-team hardening (C1-C4, H1-H3, M1-M4).
+% local
+% -spec xav_a64_neg_hardening_cases() -> list().
+xav_a64_neg_hardening_cases() ->
+    [
+        [
+            "a64-neg-c1-stp-pre-x28",
+            nil,
+            xav_a64_dump("xfn_a64c1a", [[lbl, "xfn_a64c1a"], ['stp-pre', 0, 1, 28, 8], [ret]]),
+            "forbidden stp-pre writeback on non-sp base x28"
+        ],
+        [
+            "a64-neg-c1-ldp-post-x28",
+            nil,
+            xav_a64_dump("xfn_a64c1b", [[lbl, "xfn_a64c1b"], ['ldp-post', 0, 1, 28, 2], [ret]]),
+            "forbidden ldp-post writeback on non-sp base x28"
+        ],
+        [
+            "a64-neg-c2-launder-orr-x28",
+            nil,
+            xav_a64_dump("xfn_a64c2a", [[lbl, "xfn_a64c2a"], ['orr-r', 0, 31, 28], ['str-x', 1, 0, 504], [ret]]),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-neg-c2-launder-add-lsl-x28",
+            nil,
+            xav_a64_dump(
+                "xfn_a64c2b",
+                [[lbl, "xfn_a64c2b"], [movz, 1, 0, 0], ['add-r-lsl', 0, 28, 1, 0], ['str-x', 1, 0, 504], [ret]]
+            ),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-neg-c2-launder-csel-x29",
+            nil,
+            xav_a64_dump(
+                "xfn_a64c2c",
+                [
+                    [lbl, "xfn_a64c2c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [csel, 0, 29, 1, "eq"],
+                    ['str-x', 2, 0, 8],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-neg-c2-launder-fmov-x28",
+            nil,
+            xav_a64_dump(
+                "xfn_a64c2d",
+                [[lbl, "xfn_a64c2d"], ['fmov-dx', 0, 28], ['fmov-xd', 1, 0], ['str-x', 2, 1, 504], [ret]]
+            ),
+            "forbidden move of TC/frame/stack pointer into FP/SIMD"
+        ],
+        [
+            "a64-neg-c2-escape-x28-mem",
+            nil,
+            xav_a64_dump("xfn_a64c2e", [[lbl, "xfn_a64c2e"], ['str-x', 28, 0, 0], [ret]]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-c2-tc-base-reload",
+            nil,
+            xav_a64_dump("xfn_a64c2f", [[lbl, "xfn_a64c2f"], ['ldr-x', 0, 28, 0], ['str-x', 1, 0, 504], [ret]]),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-neg-c3-unframed-sp-alias",
+            nil,
+            xav_a64_dump("xfn_a64c3", [[lbl, "xfn_a64c3"], ['mov-rr', 0, 31], ['stur-x', 1, 0, -16], [ret]]),
+            "write below stack pointer sp"
+        ],
+        [
+            "a64-neg-c4-onesided-ptr-merge",
+            nil,
+            xav_a64_dump(
+                "xfn_a64c4",
+                [
+                    [lbl, "xfn_a64c4"],
+                    [cbz, 1, ".Lc4_b"],
+                    [movz, 0, 0, 0],
+                    [b, ".Lc4_m"],
+                    [lbl, ".Lc4_b"],
+                    ['mov-rr', 0, 28],
+                    [lbl, ".Lc4_m"],
+                    ['str-x', 2, 0, 504],
+                    [ret]
+                ]
+            ),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-neg-h1-sp-clobber-saved-fp",
+            nil,
+            xav_a64_dump(
+                "xfn_a64h1a",
+                [
+                    [lbl, "xfn_a64h1a"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['str-x', 0, 31, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "overwrites saved x29/x30 or caller frame"
+        ],
+        [
+            "a64-neg-h1-sp-clobber-cs-save",
+            nil,
+            xav_a64_dump(
+                "xfn_a64h1b",
+                [
+                    [lbl, "xfn_a64h1b"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-x', 19, 29, -16],
+                    [movz, 19, 99, 0],
+                    ['str-x', 0, 31, 0],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register"
+        ],
+        [
+            "a64-neg-h2-unk-x2-store",
+            nil,
+            xav_a64_dump("xfn_a64h2", [[lbl, "xfn_a64h2"], ['orr-r', 2, 31, 28], ['str-x', 0, 2, 0], [ret]]),
+            "store through unknown-offset frame/TC pointer x2"
+        ],
+        [
+            "a64-neg-h3-flag-sp-escape",
+            nil,
+            xav_a64_dump(
+                "xfn_a64h3a",
+                [
+                    [lbl, "xfn_a64h3a"],
+                    ['ldr-x', 9, 28, 208],
+                    [cbz, 9, ".Lh3a"],
+                    ['ldr-x', 29, 9, 8],
+                    ['mov-rr', 31, 16],
+                    [ret],
+                    [lbl, ".Lh3a"],
+                    [ret]
+                ]
+            ),
+            "corrupted frame pointer x29"
+        ],
+        [
+            "a64-neg-h3-fake-unwind-tail",
+            nil,
+            xav_a64_dump(
+                "xfn_a64h3b",
+                [
+                    [lbl, "xfn_a64h3b"],
+                    ['ldr-x', 29, 9, 8],
+                    ['ldr-x', 16, 9, 16],
+                    ['mov-rr', 31, 16],
+                    ['ldr-x', 16, 9, 24],
+                    [br, 16]
+                ]
+            ),
+            "catch unwind tail without verified non-null catch-top in x9"
+        ],
+        [
+            "a64-neg-m1-unchecked-x27-bump",
+            nil,
+            xav_a64_dump("xfn_a64m1", [[lbl, "xfn_a64m1"], ['add-i', 27, 27, 16], [ret]]),
+            "unchecked heap pointer bump on x27 without x26 limit proof"
+        ],
+        [
+            "a64-neg-m3-paciasp",
+            nil,
+            xav_a64_dump("xfn_a64m3a", [[lbl, "xfn_a64m3a"], [paciasp], [ret]]),
+            "forbidden privileged/system instruction: paciasp"
+        ],
+        [
+            "a64-neg-m3-autiasp",
+            nil,
+            xav_a64_dump("xfn_a64m3b", [[lbl, "xfn_a64m3b"], [autiasp], [ret]]),
+            "forbidden privileged/system instruction: autiasp"
+        ],
+        [
+            "a64-neg-m3-bti",
+            nil,
+            xav_a64_dump("xfn_a64m3c", [[lbl, "xfn_a64m3c"], [bti], [ret]]),
+            "forbidden privileged/system instruction: bti"
+        ],
+        [
+            "a64-neg-m3-retaa",
+            nil,
+            xav_a64_dump("xfn_a64m3d", [[lbl, "xfn_a64m3d"], [retaa]]),
+            "forbidden privileged/system instruction: retaa"
+        ],
+        [
+            "a64-neg-m3-braa",
+            nil,
+            xav_a64_dump("xfn_a64m3e", [[lbl, "xfn_a64m3e"], [braa, 0, 1]]),
+            "forbidden privileged/system instruction: braa"
+        ],
+        [
+            "a64-neg-m3-dc-zva",
+            nil,
+            xav_a64_dump("xfn_a64m3f", [[lbl, "xfn_a64m3f"], ['dc-zva', 0], [ret]]),
+            "forbidden privileged/system instruction: dc-zva"
+        ],
+        [
+            "a64-neg-m3-dc-civac",
+            nil,
+            xav_a64_dump("xfn_a64m3g", [[lbl, "xfn_a64m3g"], ['dc-civac', 0], [ret]]),
+            "forbidden privileged/system instruction: dc-civac"
+        ],
+        [
+            "a64-neg-m3-mrs-cntvct",
+            nil,
+            xav_a64_dump("xfn_a64m3h", [[lbl, "xfn_a64m3h"], ['mrs-cntvct', 0], [ret]]),
+            "forbidden privileged/system instruction: mrs-cntvct"
+        ],
+        [
+            "a64-neg-m3-sys",
+            nil,
+            xav_a64_dump("xfn_a64m3i", [[lbl, "xfn_a64m3i"], [sys, 0, 0, 0, 0], [ret]]),
+            "forbidden privileged/system instruction: sys"
+        ],
+        [
+            "a64-neg-m4-and-bm-sp",
+            nil,
+            xav_a64_dump("xfn_a64m4", [[lbl, "xfn_a64m4"], ['and-bm', 31, 0, 0, 3], [ret]]),
+            "invalid logical bitmask operand (rd=31 writes sp)"
+        ],
+        [
+            "a64-neg-tc-wide-stp-spill",
+            nil,
+            xav_a64_dump("xfn_a64tw", [[lbl, "xfn_a64tw"], ['stp-q-off', 0, 1, 28, 16], [ret]]),
+            "forbidden write to private TC slot [x28 + 256]"
+        ],
+        [
+            "a64-neg-clo-self-clobber-and",
+            nil,
+            xav_a64_dump(
+                "xfn_a64csc",
+                [
+                    [lbl, "xfn_a64csc"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['and-bm', 0, 0, 0, 2],
+                    ['cmp-i', 0, 4],
+                    [bcond, "ne", ".Lbad"],
+                    ['ldur-x', 16, 0, 4],
+                    [blr, 16],
+                    [lbl, ".Lbad"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unvalidated indirect call blr x16"
+        ]
+    ].
+
+%% Negative AArch64 MIR fixtures group 5: Round-2 adversarial fixes (A-1..A-3, B-H1, B-H2).
+% local
+% -spec xav_a64_neg_round2_cases() -> list().
+xav_a64_neg_round2_cases() ->
+    [
+        [
+            "a64-neg-a1-crec-merge-launder",
+            nil,
+            xav_a64_dump(
+                "xfn_a64a1",
+                [
+                    [lbl, "xfn_a64a1"],
+                    [cbz, 1, ".La1_b"],
+                    [movz, 17, 8704, 0],
+                    ['add-r', 2, 28, 17],
+                    [b, ".La1_m"],
+                    [lbl, ".La1_b"],
+                    [movz, 2, 0, 0],
+                    [lbl, ".La1_m"],
+                    ['str-x', 0, 2, 0],
+                    [ret]
+                ]
+            ),
+            "store through unknown-offset frame/TC pointer x2"
+        ],
+        [
+            "a64-neg-a2-adr-str-escape-x28",
+            nil,
+            xav_a64_dump("xfn_a64a2", [[lbl, "xfn_a64a2"], ['adr-str-x', 28, 17, "xglb_leak"], [ret]]),
+            "forbidden adr-str-x escaping TC/frame/stack pointer"
+        ],
+        [
+            "a64-neg-a3-casal-clobber-x28",
+            nil,
+            xav_a64_dump("xfn_a64a3a", [[lbl, "xfn_a64a3a"], ['casal-x', 28, 0, 1], [ret]]),
+            "forbidden modification of TC register x28"
+        ],
+        [
+            "a64-neg-a3-casal-clobber-x19",
+            nil,
+            xav_a64_dump("xfn_a64a3c", [[lbl, "xfn_a64a3c"], ['casal-x', 19, 0, 1], [ret]]),
+            "unrestored callee-saved register"
+        ],
+        [
+            "a64-neg-a3-casal-escape-x28",
+            nil,
+            xav_a64_dump("xfn_a64a3b", [[lbl, "xfn_a64a3b"], ['casal-x', 0, 28, 1], [ret]]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-bh1-stale-hp-pre",
+            nil,
+            xav_a64_dump(
+                "xfn_a64bh1",
+                [
+                    [lbl, "xfn_a64bh1"],
+                    ['add-i', 16, 27, 2048],
+                    ['cmp-r', 16, 26],
+                    [bcond, "hi", ".Lbh1_s"],
+                    ['add-i', 27, 27, 2048],
+                    ['cmp-r', 16, 26],
+                    [bcond, "hi", ".Lbh1_s"],
+                    ['add-i', 27, 27, 2048],
+                    [ret],
+                    [lbl, ".Lbh1_s"],
+                    [ret]
+                ]
+            ),
+            "unchecked heap pointer bump on x27 without x26 limit proof"
+        ],
+        [
+            "a64-neg-bh2-clobber-saved-x9",
+            nil,
+            xav_a64_dump(
+                "xfn_a64bh2",
+                [
+                    [lbl, "xfn_a64bh2"],
+                    ['ldr-x', 9, 28, 208],
+                    [cbz, 9, ".Lbh2_z"],
+                    ['stp-pre', 9, 30, 31, -2],
+                    ['str-x', 0, 31, 0],
+                    ['ldp-post', 9, 30, 31, 2],
+                    ['ldr-x', 29, 9, 8],
+                    ['ldr-x', 16, 9, 16],
+                    ['mov-rr', 31, 16],
+                    ['ldr-x', 16, 9, 24],
+                    [br, 16],
+                    [lbl, ".Lbh2_z"],
+                    [ret]
+                ]
+            ),
+            "catch unwind tail without verified non-null catch-top in x9"
+        ]
+    ].
+
+%% Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
+% local
+% -spec xav_a64_run_pos_loop(list(), list(), list(), integer()) -> {boolean(), integer(), string() | nil}.
+xav_a64_run_pos_loop(Cases, RtA, RtB, Cnt) ->
+    case (Cases =:= nil orelse Cases =:= []) of
+        true -> {values, true, Cnt, nil};
+        false ->
+            C = al_car(Cases),
+            Nm = al_nth(0, C),
+            AlsoB = al_nth(1, C),
+            Dump = al_nth(2, C),
+            {values, Ok1, M1, _A1, _F1, _I1} = xav_a64_verify_form_rt(Dump, RtA),
+            case (Ok1 =:= nil orelse Ok1 =:= []) of
+                true -> {values, nil, Cnt, ("A64 positive failed (Tier A): " ++ Nm ++ " -> " ++ M1)};
+                false -> case al_truthy(AlsoB) of
+                    true -> {values, Ok2, M2, _A2, _F2, _I2} = xav_a64_verify_form_rt(Dump, RtB),
+                    case (Ok2 =:= nil orelse Ok2 =:= []) of
+                        true -> {values, nil, Cnt, ("A64 positive failed (Tier B): " ++ Nm ++ " -> " ++ M2)};
+                        false -> xav_a64_run_pos_loop(al_cdr(Cases), RtA, RtB, al_wrap((Cnt + 1)))
+                    end;
+                    false -> xav_a64_run_pos_loop(al_cdr(Cases), RtA, RtB, al_wrap((Cnt + 1)))
+                end
+            end
+    end.
+
+%% Run all synthetic negative AArch64 fixtures and verify every case fails with its expected substring.
+% local
+% -spec xav_a64_run_neg_loop(list(), list(), list(), integer()) -> {boolean(), integer(), string() | nil}.
+xav_a64_run_neg_loop(Cases, RtA, RtB, Cnt) ->
+    case (Cases =:= nil orelse Cases =:= []) of
+        true -> {values, true, Cnt, nil};
+        false ->
+            C = al_car(Cases),
+            Nm = al_nth(0, C),
+            StrictOnly = al_nth(1, C),
+            Dump = al_nth(2, C),
+            Want = al_nth(3, C),
+            Tbls = case al_truthy(StrictOnly) of
+                true -> RtB;
+                false -> RtA
+            end,
+            {values, Ok, Msg, _A, _F, _I} = xav_a64_verify_form_rt(Dump, Tbls),
+            case al_truthy(Ok) of
+                true -> {values, nil, Cnt, ("A64 negative unexpectedly passed: " ++ Nm)};
+                false -> case (not al_truthy(xav_str_contains_p(Msg, Want))) of
+                    true -> {values, nil, Cnt, ("A64 negative wrong reason: " ++ Nm ++ " (want \"" ++ Want ++ "\", got \"" ++ Msg ++ "\")")};
+                    false -> xav_a64_run_neg_loop(al_cdr(Cases), RtA, RtB, al_wrap((Cnt + 1)))
+                end
+            end
+    end.
+
+%% Extract the quoted Typed Alien-S module list from `(def xa-os-s-kernel-mod-src () '(...))` in `forms`.
+% local
+xav_a64_find_os_s_mod(Forms) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+            F = al_car(Forms),
+            ((is_list(F) andalso F =/= []) andalso
+                (xav_list_len(F) >= 4) andalso
+                (xav_air_id(al_nth(0, F)) =:= "def") andalso
+                (xav_air_id(al_nth(1, F)) =:= "xa-os-s-kernel-mod-src") andalso
+                al_pairp(al_nth(3, F)) andalso
+                (xav_air_id(al_car(al_nth(3, F))) =:= "quote"))
+        end) of
+            true -> al_nth(1, al_nth(3, al_car(Forms)));
+            false -> xav_a64_find_os_s_mod(al_cdr(Forms))
+        end
+    end.
+
+%% Serialize a list of top-level forms into newline-separated S-expression source text.
+% local
+% -spec xav_a64_forms_to_src_loop(list(), list()) -> string().
+xav_a64_forms_to_src_loop(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> xav_a64_forms_to_src_loop(al_cdr(Xs), ["\n" | al_cons(format_sexp(al_car(Xs)), Acc)])
+    end.
+
+%% Verify real compiled AArch64 MIR dumps of `examples/hello_pure.aln`, `examples/alien_os/os_kernel.aln`
+%% (Tier B --strict-unpriv), and `tests/alien_s_os_selftest.aln` Layer-0 kernel module (Tier B --strict-unpriv).
+% local
+% !caps: (!fs !exec !try)
+% -spec xav_a64_run_real_dumps(string(), string(), list(), list(), any()) -> {boolean(), integer(), integer(), list(), string() | nil}.
+xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose) ->
+    OsPath = "examples/alien_os/os_kernel.aln",
+    SPath = "tests/alien_s_os_selftest.aln",
+    HpPath = "examples/hello_pure.aln",
+    OsBundle = xav_path_join(Td, "a64_os_kernel_bundle.aln"),
+    SModFile = xav_path_join(Td, "a64_alien_s_os_mod.aln"),
+    case (not (al_truthy(xav_file_exists_p(HpPath)) andalso
+        al_truthy(xav_file_exists_p(OsPath)) andalso
+        al_truthy(xav_file_exists_p(SPath)) andalso
+        al_truthy(xav_file_exists_p("lib/exp/json_scan.aln")) andalso
+        al_truthy(xav_file_exists_p("lib/exp/json.aln")))) of
+        true -> {values, nil, 0, 0, nil, "missing real AArch64 self-test source file"};
+        false -> OsSrc = bytes_concat([read_file("lib/exp/json_scan.aln"), "\n", read_file("lib/exp/json.aln"), "\n", read_file(OsPath)]),
+        _W1 = write_file(OsBundle, OsSrc),
+        SParsed = parse_lisp(read_file(SPath)),
+        SMod = xav_a64_find_os_s_mod(SParsed),
+        case (not (is_list(SMod) andalso SMod =/= [])) of
+            true -> {values, nil, 0, 0, nil, "could not extract xa-os-s-kernel-mod-src from tests/alien_s_os_selftest.aln"};
+            false ->
+                _W2 = write_file(SModFile, xav_a64_forms_to_src_loop(SMod, nil)),
+                {values, Ok1, M1, _A1, Mf1, Mi1} = xav_a64_verify_lisp_rt(Comp, HpPath, Td, "st_a64_hp", nil, RtA),
+                case (Ok1 =:= nil orelse Ok1 =:= []) of
+                    true -> {values, nil, 0, 0, nil, ("A64 real dump hello_pure -O1 failed: " ++ M1)};
+                    false ->
+                        {values, Ok2, M2, _A2, Mf2, Mi2} = xav_a64_verify_lisp_rt(Comp, OsBundle, Td, "st_a64_os_o1", nil, RtB),
+                        case (Ok2 =:= nil orelse Ok2 =:= []) of
+                            true -> {values, nil, 0, 0, nil, ("A64 real dump os_kernel -O1 (--strict-unpriv) failed: " ++ M2)};
+                            false ->
+                                {values, Ok3, M3, _A3, Mf3, Mi3} = xav_a64_verify_lisp_rt(Comp, OsBundle, Td, "st_a64_os_o2", true, RtB),
+                                case (Ok3 =:= nil orelse Ok3 =:= []) of
+                                    true -> {values, nil, 0, 0, nil, ("A64 real dump os_kernel -O2 (--strict-unpriv) failed: " ++ M3)};
+                                    false ->
+                                        {values, Ok4, M4, _A4, Mf4, Mi4} = xav_a64_verify_s_lisp_rt(Comp, SModFile, Td, "st_a64_s_os", RtB),
+                                        case (Ok4 =:= nil orelse Ok4 =:= []) of
+                                            true -> {values, nil, 0, 0, nil, ("A64 real dump alien_s_os_selftest (--strict-unpriv) failed: " ++ M4)};
+                                            false ->
+                                                TotF = al_wrap((Mf1 + al_wrap((Mf2 + al_wrap((Mf3 + Mf4)))))),
+                                                TotI = al_wrap((Mi1 + al_wrap((Mi2 + al_wrap((Mi3 + Mi4)))))),
+                                                Logs = case al_truthy(Verbose) of
+                                                    true ->
+                                                        [
+                                                            ("  [OK] A64 hello_pure -O1: fns=" ++ al_str(Mf1) ++ " insts=" ++ al_str(Mi1)),
+                                                            ("  [OK] A64 os_kernel -O1 (--strict-unpriv): fns=" ++ al_str(Mf2) ++ " insts=" ++ al_str(Mi2)),
+                                                            ("  [OK] A64 os_kernel -O2 (--strict-unpriv): fns=" ++ al_str(Mf3) ++ " insts=" ++ al_str(Mi3)),
+                                                            ("  [OK] A64 alien_s_os_selftest (--strict-unpriv): fns=" ++ al_str(Mf4) ++ " insts=" ++ al_str(Mi4))
+                                                        ];
+                                                    false -> nil
+                                                end,
+                                                {values, true, TotF, TotI, Logs, nil}
+                                        end
+                                end
+                        end
+                end
+        end
+    end.
+
+%% Run the complete AArch64 MIR verifier self-test suite (positives + 73 negatives + real compiled dumps).
+%% Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
+% !caps: (!fs !exec !try)
+% -spec xav_run_a64_selftest(string(), string(), list(), any()) -> list().
+xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
+    RtB = xav_make_rt_tables_opts(true),
+    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ xav_a64_neg_round2_cases())))),
+    {values, Okp, Np, Errp} = xav_a64_run_pos_loop(xav_a64_pos_cases(), RtA, RtB, 0),
+    case (Okp =:= nil orelse Okp =:= []) of
+        true -> al_vec([nil, 0, Np, nil, Errp]);
+        false ->
+            {values, Okn, Nn, Errn} = xav_a64_run_neg_loop(Negs, RtA, RtB, 0),
+            case (Okn =:= nil orelse Okn =:= []) of
+                true -> al_vec([nil, Nn, Np, nil, Errn]);
+                false ->
+                    {values, Okr, Rf, Ri, Logs, Errr} = xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose),
+                    case (Okr =:= nil orelse Okr =:= []) of
+                        true -> al_vec([nil, Nn, Np, Logs, Errr]);
+                        false -> al_vec([true, Nn, Np, Logs, ("a64_fns=" ++ al_str(Rf) ++ " a64_insts=" ++ al_str(Ri))])
+                    end
+            end
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
+
