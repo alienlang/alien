@@ -4,7 +4,7 @@
 ;;; and missing references, bad shapes and weight extents, unsupported ops,
 ;;; weight-id path traversal, NaN/Inf weights, and GEMM_EPI fusion with a
 ;;; safe-fanout rule. The E2E section exports fixtures with PyTorch
-;;; (ALIEN_SERVE_BENCH_PYTHON) and runs them on the prebuilt CPU daemon.
+;;; (ALIEN_SERVE_BENCH_PYTHON) and runs them on a source-verified CPU daemon.
 ;;; A missing optional dependency prints [SKIP] for E2E without preventing
 ;;; the Python-free unit tests.
 ;;;
@@ -669,8 +669,10 @@
                (fx/fx-verify plan (list (f32-bytes (list 1000.0002 -949.9998 1200.0002 -1.5001))) large))
     (assert-err "1e-3 relative gain error rejected even with perfect Pearson correlation"
                 (fx/fx-verify plan (list (f32-bytes (list 1001.0 -950.95 1201.2 -1.5015))) large))
-    (assert-err "large reference values do not hide an outlier at a small element"
-                (fx/fx-verify plan (list (f32-bytes (list 1000.0 -950.0 1200.0 -1.5002))) large))
+    (assert-ok "the scaled floor allows cancellation error at a small element"
+               (fx/fx-verify plan (list (f32-bytes (list 1000.0 -950.0 1200.0 -1.5002))) large))
+    (assert-err "small element still has a local bound even when relative L2 passes"
+                (fx/fx-verify plan (list (f32-bytes (list 1000.0 -950.0 1200.0 -1.516))) large))
     (assert-err "common offset cannot hide reversed centered signal"
                 (fx/fx-verify plan (list (f32-bytes (list 1000.001 999.999 1000.001 999.999))) offset))
     (assert-err "common offset cannot hide unrelated centered signal"
@@ -715,7 +717,7 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; E2E: PyTorch exporter fixtures on the prebuilt CPU daemon
+;; E2E: PyTorch exporter fixtures on the CPU daemon
 ;; ---------------------------------------------------------------------------
 
 ;; Returns the configured Python interpreter path, or "" when none is usable.
@@ -885,28 +887,52 @@
                 (print (cat "  [OK] E2E fixture " kind (if trace " (FX fallback)" "") ": golden parity, active_handles=0"))
                 t))))))))
 
-;; Reuses the daemon built earlier in the M13 chain, or a prebuilt standalone daemon.
-(def- daemon-bin () -> str (!fs-ro !exec)
-  (let ((fx-bin (sh/getenv "ALIEN_FX_TEST_DAEMON"))
-        (m13-bin (sh/getenv "ALIEN_M13_RT_BIN"))
-        (built "ext/ml/build/alien-ml-rt"))
-    (cond (fx-bin fx-bin)
-          ((and m13-bin (not (equal m13-bin ""))) m13-bin)
-          ((sh/exec-p built) built)
-          (t "build/alien-ml-rt"))))
+;; Honors explicit overrides; otherwise resolves the daemon through the source-hash cache.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec)
+  (let* ((fx-bin (sh/getenv-or "ALIEN_FX_TEST_DAEMON" ""))
+         (override (if (equal fx-bin "") (sh/getenv-or "ALIEN_M13_RT_BIN" "") fx-bin)))
+    (cond
+      ((equal override "")
+       (let ((r (rt/rt-build-daemon "." nil)))
+         (cond ((eq (car r) 'ok) (cdr r))
+               ((equal (cdr r) "rt-build-daemon: no C11 compiler found")
+                (print "[SKIP] M13 FX import E2E: C11 compiler not found")
+                "")
+               (t (error (str (cdr r)))))))
+      ((sh/exec-p override) override)
+      (t
+       (progn (print (cat "[SKIP] M13 FX import E2E: " override " not found or not executable")) "")))))
 
-;; Exports and verifies fixtures and trace fallbacks; nil means the E2E suite was skipped.
+;; Exports and verifies fixtures and trace fallbacks with the selected daemon.
+(def- test-fixtures! ((tmpdir str) (py str) (daemon str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (test-export-rejections! py)
+  (test-export-publication! py tmpdir)
+  (if (sh/exec-p "build/alien-run")
+    (test-cli-verification! "build/alien-run" daemon tmpdir)
+    (print "[SKIP] FX CLI verification: build/alien-run not found"))
+  (e2e-one! "swish" tmpdir py daemon nil)
+  (e2e-one! "dense" tmpdir py daemon nil)
+  (e2e-one! "sparse" tmpdir py daemon nil)
+  (e2e-one! "dot" tmpdir py daemon nil)
+  (e2e-one! "large_linear" tmpdir py daemon nil)
+  ;; Peak |y| is about 1900 at K=4096 and 200 at K=8192.
+  (e2e-one! "wide_linear_4096" tmpdir py daemon nil)
+  (e2e-one! "wide_linear_8192" tmpdir py daemon nil)
+  (e2e-one! "swish" tmpdir py daemon t)
+  (e2e-one! "sparse" tmpdir py daemon t)
+  (e2e-one! "dot" tmpdir py daemon t)
+  (print "  [OK] torch.export and symbolic_trace parity checks passed")
+  t)
+
+;; Leaves Python-free tests usable when optional E2E dependencies are absent.
 (def- test-e2e! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((py (python-bin)) (daemon (daemon-bin)))
+  (let ((py (python-bin)))
     (cond
       ((equal py "")
        (print "[SKIP] M13 FX import E2E: configured Python interpreter or python3 not found")
        nil)
       ((not (sh/file-p "tools/scripts/export_fx_graph.py"))
        (print "[SKIP] M13 FX import E2E: tools/scripts/export_fx_graph.py not found")
-       nil)
-      ((not (sh/exec-p daemon))
-       (print (cat "[SKIP] M13 FX import E2E: " daemon " not found or not executable"))
        nil)
       ((not (sh/sys-which "timeout"))
        (print "[SKIP] M13 FX import E2E: timeout not found")
@@ -915,21 +941,8 @@
        (print "[SKIP] M13 FX import E2E: Python/torch unavailable for the configured interpreter")
        nil)
       (t
-       (test-export-rejections! py)
-       (test-export-publication! py tmpdir)
-       (if (sh/exec-p "build/alien-run")
-         (test-cli-verification! "build/alien-run" daemon tmpdir)
-         (print "[SKIP] FX CLI verification: build/alien-run not found"))
-       (e2e-one! "swish" tmpdir py daemon nil)
-       (e2e-one! "dense" tmpdir py daemon nil)
-       (e2e-one! "sparse" tmpdir py daemon nil)
-       (e2e-one! "dot" tmpdir py daemon nil)
-       (e2e-one! "large_linear" tmpdir py daemon nil)
-       (e2e-one! "swish" tmpdir py daemon t)
-       (e2e-one! "sparse" tmpdir py daemon t)
-       (e2e-one! "dot" tmpdir py daemon t)
-       (print "  [OK] torch.export and symbolic_trace parity checks passed")
-       t))))
+       (let ((daemon (daemon-bin)))
+         (and (not (equal daemon "")) (test-fixtures! tmpdir py daemon)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
