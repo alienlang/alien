@@ -1678,48 +1678,263 @@
         (t (xae-mod-chk-priv-stk rem privmap ownmod))))))
 
 ;; Generated-name collision guard (twin of the compiler's xa-mod-chk-gen-collisions). Macro output in a `__xa_mod_top`
-;; wrapper defines global names, so a same-named definition with a different form from another module or the top
-;; level would silently rebind this module's calls; such a pair is rejected. Identical copies and repeats within one
-;; scope keep last-wins.
+;; wrapper defines global names, so a same-named definition with a different form from another scope (a module, or
+;; top-level code) would silently rebind the first scope's calls; such a pair is rejected. Tracked: every `/`-free
+;; `def`/`def-`/`defun`/`defun-local` name and every helper a `/`-free `struct`/`defstruct`/`data` declaration
+;; generates. One scope may repeat a name (last wins) until a second scope binds it; from then on every definition of
+;; it, from any scope, must be equivalent.
 (def xae-mod-chk-gen-collisions ((forms (list any)) (seen (map str any))) -> bool
-  (if (null forms)
-    t
-    (let* ((f (car forms))
-           (hn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (string-downcase (str (car f))) "")))
+  (let ((units (xae-mod-gen-units (xae-mod-gen-own-all nil forms nil) nil)))
+    (xae-mod-gen-scan units units seen nil)))
+
+;; Prepends `(own . x)` for every form x of `xs` (in order) onto `rest`.
+(def xae-mod-gen-own-all (own (xs any) (rest (list any))) -> (list any)
+  (append (xae-mod-gen-own-rev own xs nil) rest))
+
+;; `(own . x)` for each form x of `xs`, preserving order.
+(def xae-mod-gen-own-rev (own (xs any) (acc (list any))) -> (list any)
+  (if (pairp xs)
+    (xae-mod-gen-own-rev own (cdr xs) (cons (cons own (car xs)) acc))
+    (reverse acc)))
+
+;; Lowercase head of a top-level form with at least one argument, or "".
+(def xae-mod-gen-head (f) -> str
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))) (string-downcase (str (car f))) ""))
+
+;; Whether `hn` is a definition head (`def`, `def-`, `defun`, `defun-local`).
+(def xae-mod-gen-def-head-p ((hn str)) -> bool
+  (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")))
+
+;; Whether `hn` is a struct/data declaration head (`struct`, `defstruct`, `data`).
+(def xae-mod-gen-decl-head-p ((hn str)) -> bool
+  (or (equal hn "struct") (equal hn "defstruct") (equal hn "data")))
+
+;; The `(own . form)` units of the work list `stk`, in order: a `progn` body is spliced under its owner and the form of
+;; a `(__xa_mod_top mod form)` wrapper belongs to module `mod` (nil owns top-level code).
+(def xae-mod-gen-units ((stk (list any)) (acc (list any))) -> (list any)
+  (if (null stk)
+    (reverse acc)
+    (let* ((u (car stk))
+           (f (cdr u))
+           (hn (xae-mod-gen-head f)))
       (cond
         ((and (equal hn "__xa_mod_top") (pairp (cddr f)))
-         (let ((inner (nth 2 f)))
-           (if (and (pairp inner) (symbolp (car inner)) (equal (string-downcase (str (car inner))) "progn"))
-             (xae-mod-chk-gen-collisions (xae-mod-wrap-top-all (cadr f) (cdr inner) (cdr forms) nil) seen)
-             (xae-mod-chk-gen-collisions (cdr forms) (xae-mod-gen-note inner (cadr f) seen)))))
-        ((equal hn "progn") (xae-mod-chk-gen-collisions (append (cdr f) (cdr forms)) seen))
-        (t (xae-mod-chk-gen-collisions (cdr forms) (xae-mod-gen-note f nil seen)))))))
+         (xae-mod-gen-units (cons (cons (cadr f) (nth 2 f)) (cdr stk)) acc))
+        ((and (equal hn "progn") (xae-proper-list-p f))
+         (xae-mod-gen-units (xae-mod-gen-own-all (car u) (cdr f) (cdr stk)) acc))
+        (t (xae-mod-gen-units (cdr stk) (cons u acc)))))))
 
-;; Prepends `(__xa_mod_top own x)` for every form x of `xs` (in order) onto `rest`.
-(def xae-mod-wrap-top-all (own (xs any) (rest (list any)) (acc (list any))) -> (list any)
-  (if (pairp xs)
-    (xae-mod-wrap-top-all own (cdr xs) rest (cons (list '__xa_mod_top own (car xs)) acc))
-    (append (reverse acc) rest)))
+;; Lowercase header name of a definition or type declaration `f`, or "" when it has none.
+(def xae-mod-gen-hdr-str (f) -> str
+  (let ((nm0 (xae-def-hdr-name (cadr f))))
+    (if (null nm0) "" (string-downcase (str nm0)))))
 
-;; Records a global (`/`-free) definition `f` owned by module `own` (nil for the top level) in `seen` (name ->
-;; (own . form)); raises when a different scope already bound the name with a different form.
-(def xae-mod-gen-note (f own (seen (map str any))) -> (map str any)
-  (let ((hn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (string-downcase (str (car f))) "")))
-    (if (not (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")))
-      seen
-      (let* ((nm0 (xae-def-hdr-name (cadr f)))
-             (nm (if (null nm0) "" (string-downcase (str nm0)))))
-        (cond
-          ((or (equal nm "") (fx>= (string-find nm "/" 0) 0)) seen)
-          ((not (has seen nm)) (put seen nm (cons own f)))
-          ((or (equal (car (get seen nm)) own) (equal (cdr (get seen nm)) f)) (put seen nm (cons own f)))
-          (t (xae-raise (cat "Module error: generated definition `" nm "` in " (xae-mod-gen-scope own)
-                          " conflicts with the one in " (xae-mod-gen-scope (car (get seen nm)))
-                          " (macro-generated definition names are global; give each expansion a distinct name)"))))))))
+;; Folds the guard over `rest`, a suffix of `units`; `seen` and `pins` as in `xae-mod-gen-note`.
+(def xae-mod-gen-scan ((rest (list any)) (units (list any)) (seen (map str any)) pins) -> bool
+  (if (null rest)
+    t
+    (let* ((own (car (car rest)))
+           (f (cdr (car rest)))
+           (hn (xae-mod-gen-head f))
+           (r (cond
+                ((xae-mod-gen-def-head-p hn)
+                 (let ((nm (xae-mod-gen-hdr-str f)))
+                   (if (or (equal nm "") (fx>= (string-find nm "/" 0) 0))
+                     (cons seen pins)
+                     ;; Alias heads compare equal (`defun` is `def`, `defun-local` is `def-`); visibility must match.
+                     (xae-mod-gen-note nm own (cons (if (or (equal hn "def") (equal hn "defun")) 'def 'def-) (cdr f))
+                       units seen pins))))
+                ((xae-mod-gen-decl-head-p hn)
+                 (xae-mod-gen-note-all (xae-mod-gen-decl-names hn f) own
+                   (list '__xa_gen_decl (cons (if (equal hn "data") 'data 'struct) (cdr f))) units seen pins))
+                (t (cons seen pins)))))
+      (xae-mod-gen-scan (cdr rest) units (car r) (cdr r)))))
+
+;; `xae-mod-gen-note` for each of `names` with one shared `form`; returns `(seen . pins)`.
+(def xae-mod-gen-note-all (names own form (units (list any)) (seen (map str any)) pins)
+  (if (null names)
+    (cons seen pins)
+    (let ((r (xae-mod-gen-note (car names) own form units seen pins)))
+      (xae-mod-gen-note-all (cdr names) own form units (car r) (cdr r)))))
+
+;; Records definition `form` of global name `nm` from scope `own` (a module name, nil for top-level code); returns
+;; `(seen . pins)`. `seen` maps a name to `(first-own shared other-own form)`: while one scope owns the name it may
+;; redefine it (last wins); an equivalent definition from another scope makes the name shared, and from then on every
+;; definition from any scope must stay equivalent. Anything else raises, naming a scope other than `own`. `pins` is nil
+;; until a comparison first needs `(list (xae-mod-gen-pins units (map)))` (xa-mod-gen-note).
+(def xae-mod-gen-note ((nm str) own form (units (list any)) (seen (map str any)) pins)
+  (cond
+    ((not (has seen nm)) (cons (put seen nm (list own nil nil form)) pins))
+    ((and (null (nth 1 (get seen nm))) (equal own (nth 0 (get seen nm))))
+     (cons (put seen nm (list own nil nil form)) pins))
+    (t
+     (let* ((e (get seen nm))
+            (pins1 (if (or (not (null pins)) (equal (nth 3 e) form)) pins (list (xae-mod-gen-pins units (map))))))
+       (if (xae-mod-gen-same-p (nth 3 e) form (car pins1))
+         (cons (if (nth 1 e) seen (put seen nm (list (nth 0 e) t own (nth 3 e)))) pins1)
+         (xae-raise (cat "Module error: generated definition `" nm "` in " (xae-mod-gen-scope own)
+                      " conflicts with the one in "
+                      (xae-mod-gen-scope (if (and (nth 1 e) (equal own (nth 0 e))) (nth 2 e) (nth 0 e)))
+                      " (macro-generated definition names are global; give each expansion a distinct name)")))))))
 
 ;; Diagnostic name of a definition scope: `module NAME`, or `top-level code` for nil.
 (def xae-mod-gen-scope (own) -> str
   (if (null own) "top-level code" (cat "module " (str own))))
+
+;; The global helper names (lowercase) a `/`-free struct/defstruct (`hn`) or data declaration `f` generates; nil for a
+;; qualified or unnamed one (xa-mod-gen-decl-names).
+(def xae-mod-gen-decl-names ((hn str) f) -> (list str)
+  (let ((nm (xae-mod-gen-hdr-str f)))
+    (cond
+      ((or (equal nm "") (fx>= (string-find nm "/" 0) 0)) nil)
+      ((equal hn "data") (xae-mod-gen-variant-names (cddr f) (list (cat nm "-p"))))
+      (t (xae-mres-field-names nm (xae-mod-gen-sfields (cadr f) (cddr f)) (list (cat "make-" nm) (cat nm "-p")))))))
+
+;; Field specs of struct specs `r2` (header `hdr`). A lone list spec `(a X ...)` is the typed field `a` when X is surely
+;; a type (`xae-mod-gen-sure-type-p`); otherwise it may be the old-syntax field list `a X ...`, decided later against
+;; the type table, whose names include the typed reading's, so its elements are returned (xa-mod-gen-sfields).
+(def xae-mod-gen-sfields (hdr r2)
+  (let ((f0 (if (and (pairp r2) (null (cdr r2))) (car r2) nil)))
+    (cond
+      ((not (pairp f0)) r2)
+      ((and (symbolp (car f0)) (pairp (cdr f0)) (null (cddr f0)) (xae-mod-gen-sure-type-p (cadr f0) hdr)) r2)
+      (t f0))))
+
+;; Whether field type `x` is a type under both tools' struct-field readings whatever the program declares: a type
+;; application `(C ...)`, a `/`-qualified name, a builtin scalar type or one of header `hdr`'s type parameters.
+(def xae-mod-gen-sure-type-p (x hdr) -> bool
+  (cond
+    ((pairp x) (and (symbolp (car x)) (not (null (car x))) (xae-proper-list-p x)))
+    ((and (symbolp x) (not (null x)))
+     (let ((s (string-downcase (str x))))
+       (or (fx>= (string-find s "/" 0) 0)
+           (equal s "any") (equal s "i64") (equal s "int") (equal s "fixnum") (equal s "f64") (equal s "float")
+           (equal s "bool") (equal s "boolean") (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
+           (and (pairp hdr) (xae-mod-gen-sym-in-p s (cdr hdr))))))
+    (t nil)))
+
+;; Whether some symbol of list `xs` has the lowercase name `s`.
+(def xae-mod-gen-sym-in-p ((s str) xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (not (null (car xs))) (equal (string-downcase (str (car xs))) s)) t)
+    (t (xae-mod-gen-sym-in-p s (cdr xs)))))
+
+;; The `/`-free constructor, predicate and field accessor names of data variants `vars`, onto `acc`.
+(def xae-mod-gen-variant-names (vars (acc (list str))) -> (list str)
+  (if (not (pairp vars))
+    acc
+    (let* ((v (car vars))
+           (vs (if (pairp v) (car v) v))
+           (vn (if (and (symbolp vs) (not (null vs))) (string-downcase (str vs)) "")))
+      (xae-mod-gen-variant-names (cdr vars)
+        (cond
+          ((or (equal vn "") (fx>= (string-find vn "/" 0) 0)) acc)
+          ((pairp v) (xae-mres-vfield-names vn (cdr v) (cons vn (cons (cat vn "-p") acc))))
+          (t (cons vn (cons (cat vn "-p") acc))))))))
+
+;; True when generated definitions `a` and `b` are equal up to a consistent renaming of the gensym ids (`__mg_<id>_`) of
+;; their local names; a gensym in `pins` (it names a global or is used as data) must match exactly (xa-mod-gen-same-p).
+(def xae-mod-gen-same-p (a b pins) -> bool
+  (or (equal a b)
+      (equal (xae-mod-gen-canon (list a) nil (map) 0 pins) (xae-mod-gen-canon (list b) nil (map) 0 pins))))
+
+;; Gensym id span of a lowercase symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits), or
+;; nil when the name carries no gensym (the compiler's xa-mpm-mg-span).
+(def xae-mod-gen-mg-span ((s str))
+  (let ((i (string-find s "__mg_" 0)))
+    (if (fx< i 0)
+      nil
+      (let ((j (xae-mod-gen-digits-end s (fx+ i 5) (len s))))
+        (if (and (fx> j (fx+ i 5)) (fx< j (len s)) (fx= (at s j) 95))
+          (cons i j)
+          nil)))))
+
+;; Index of the first non-digit byte of `s` at or after `i`.
+(def xae-mod-gen-digits-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (at s i) 48) (fx<= (at s i) 57))
+    (xae-mod-gen-digits-end s (fx+ i 1) n)
+    i))
+
+;; Flattens a work list of forms into canonical tokens (reversed), renumbering gensym ids by first occurrence (tag "g")
+;; except in the names of `pins`, which stay plain symbols (tag "s", exact case) like every other symbol.
+(def xae-mod-gen-canon ((stk (list any)) (acc (list any)) idmap (nid i64) pins) -> (list any)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null x) (xae-mod-gen-canon rem (cons (cons "n" nil) acc) idmap nid pins))
+        ((symbolp x)
+         (let* ((s (str x))
+                (ls (string-downcase s))
+                (sp (if (and (not (null pins)) (has pins ls)) nil (xae-mod-gen-mg-span ls))))
+           (if (null sp)
+             (xae-mod-gen-canon rem (cons (cons "s" s) acc) idmap nid pins)
+             (let* ((id (sub s (fx+ (car sp) 5) (cdr sp)))
+                    (k (if (has idmap id) (get idmap id) nid)))
+               (xae-mod-gen-canon rem (cons (cons "g" (cat (sub s 0 (car sp)) "__mg_c" (str k) (sub s (cdr sp) (len s)))) acc)
+                 (if (has idmap id) idmap (put idmap id k)) (if (has idmap id) nid (fx+ nid 1)) pins)))))
+        ((pairp x) (xae-mod-gen-canon (cons (car x) (cons (cdr x) rem)) (cons (cons "p" nil) acc) idmap nid pins))
+        ((vecp x) (xae-mod-gen-canon (xae-push-vec-work x (fx- (len x) 1) rem) (cons (cons "v" (len x)) acc) idmap nid pins))
+        (t (xae-mod-gen-canon rem (cons (cons "a" x) acc) idmap nid pins))))))
+
+;; The gensym-bearing (`__mg_`) names (lowercase set) that `xae-mod-gen-same-p` must compare exactly, over the top-level
+;; `units`: global names (definition names, struct/data type and helper names) and every gensym used as data (under
+;; `quote`/`quasiquote`, in a vector or among `case` keys); in any other top-level form, every gensym (xa-mod-gen-pins).
+(def xae-mod-gen-pins ((units (list any)) acc)
+  (if (null units)
+    acc
+    (let* ((f (cdr (car units)))
+           (hn (xae-mod-gen-head f)))
+      (xae-mod-gen-pins (cdr units)
+        (cond
+          ((xae-mod-gen-def-head-p hn)
+           (xae-mod-gen-pin-walk (list (cons f nil)) (xae-mod-gen-pin-strs (list (xae-mod-gen-hdr-str f)) acc)))
+          ((xae-mod-gen-decl-head-p hn)
+           (xae-mod-gen-pin-walk (list (cons f nil))
+             (xae-mod-gen-pin-strs (cons (xae-mod-gen-hdr-str f) (xae-mod-gen-decl-names hn f)) acc)))
+          (t (xae-mod-gen-pin-walk (list (cons f t)) acc)))))))
+
+;; Adds each gensym-bearing name of `strs` to the set `acc`.
+(def xae-mod-gen-pin-strs (strs acc)
+  (cond
+    ((null strs) acc)
+    ((fx>= (string-find (car strs) "__mg_" 0) 0) (xae-mod-gen-pin-strs (cdr strs) (put acc (car strs) t)))
+    (t (xae-mod-gen-pin-strs (cdr strs) acc))))
+
+;; Adds to the set `acc` the lowercase name of every gensym-bearing symbol of the work list `stk` of `(x . data)` items
+;; that sits in a data position (`data` set: under `quote`/`quasiquote`, in a vector or among `case` keys).
+(def xae-mod-gen-pin-walk ((stk (list any)) acc)
+  (if (null stk)
+    acc
+    (let* ((x (car (car stk)))
+           (d (cdr (car stk)))
+           (rem (cdr stk))
+           (hn (if (and (pairp x) (symbolp (car x)) (not (null (car x)))) (string-downcase (str (car x))) "")))
+      (cond
+        ((and (symbolp x) (not (null x)))
+         (xae-mod-gen-pin-walk rem (if d (xae-mod-gen-pin-strs (list (string-downcase (str x))) acc) acc)))
+        ((or (equal hn "quote") (equal hn "quasiquote")) (xae-mod-gen-pin-walk (cons (cons (cdr x) t) rem) acc))
+        ((and (equal hn "case") (pairp (cdr x)))
+         (xae-mod-gen-pin-walk (cons (cons (cadr x) d) (xae-mod-gen-pin-clauses (cddr x) d rem)) acc))
+        ((pairp x) (xae-mod-gen-pin-walk (cons (cons (car x) d) (cons (cons (cdr x) d) rem)) acc))
+        ((vecp x) (xae-mod-gen-pin-walk (xae-mod-gen-pin-vec x 0 (len x) rem) acc))
+        (t (xae-mod-gen-pin-walk rem acc))))))
+
+;; Pushes the elements of vector `v` from index `i` onto `rem` as data items.
+(def xae-mod-gen-pin-vec (v (i i64) (n i64) (rem (list any))) -> (list any)
+  (if (fx>= i n)
+    rem
+    (xae-mod-gen-pin-vec v (fx+ i 1) n (cons (cons (at v i) t) rem))))
+
+;; Pushes the `case` clauses `cls` onto `rem` for `xae-mod-gen-pin-walk`: each clause's keys as data, its body as `d`.
+(def xae-mod-gen-pin-clauses (cls d (rem (list any))) -> (list any)
+  (cond
+    ((not (pairp cls)) (cons (cons cls d) rem))
+    ((pairp (car cls))
+     (xae-mod-gen-pin-clauses (cdr cls) d (cons (cons (car (car cls)) t) (cons (cons (cdr (car cls)) d) rem))))
+    (t (xae-mod-gen-pin-clauses (cdr cls) d (cons (cons (car cls) d) rem)))))
 
 ;; Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
 (def xae-mod-enforce-privs-loop ((forms (list any)) (privmap xae-str-map) (hasauth bool) (authcounts xae-str-int-map) (acc (list any))) -> (list any)
