@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -1918,6 +1918,59 @@ xa_be_x64_rotate_selftest() ->
         (xa_enc_inst_raw_opts(R9, 0, #{}, nil, nil, true) =:= xa_enc_inst_raw(R9, 0, #{}, nil))) of
         true -> true;
         false -> error("x64 selftest: 64-bit rotate idiom (ror r64) regression")
+    end.
+
+%% Helper: build a stub AIR-L instruction with op and optional symbolic callee arg.
+% local
+xa_be_x64_st_nhr_ins(Op, Callee) ->
+    xa_air_mk_inst(
+        nil,
+        Op,
+        case (Callee =:= nil orelse Callee =:= []) of
+            true -> nil;
+            false -> [['imm-sym', Callee]]
+        end,
+        nil,
+        nil,
+        nil
+    ).
+
+%% Helper: build a minimal one-block AIR-L function from an explicit instruction list.
+% local
+xa_be_x64_st_nhr_fn(Name, Insts) ->
+    xa_air_mk_fn(
+        Name,
+        nil,
+        nil,
+        nil,
+        nil,
+        [xa_air_mk_blk(nil, nil, nil, Insts, xa_air_mk_term(ret, nil, nil, nil), nil)],
+        nil,
+        nil,
+        nil,
+        nil
+    ).
+
+%% Selftest: no-heap-regs GFP rejects hp/hl-reading RT helpers, l.arena.*, and transitive non-tail callers.
+xa_be_x64_nhr_harden_selftest() ->
+    FnPure = xa_be_x64_st_nhr_fn("nhr_pure", nil),
+    FnOkcall = xa_be_x64_st_nhr_fn("nhr_okcall", [xa_be_x64_st_nhr_ins(call, "nhr_pure")]),
+    FnSbuf = xa_be_x64_st_nhr_fn("nhr_sbuf", [xa_be_x64_st_nhr_ins('call.rt', "rt_w1d_strbuf_writable")]),
+    FnEq = xa_be_x64_st_nhr_fn("nhr_eq", [xa_be_x64_st_nhr_ins('call.rt', "rt_b_equal")]),
+    FnMap = xa_be_x64_st_nhr_fn("nhr_map", [xa_be_x64_st_nhr_ins('call.rt', "rt_b_map_get")]),
+    FnAr = xa_be_x64_st_nhr_fn("nhr_ar", [xa_be_x64_st_nhr_ins('l.arena.enter', nil)]),
+    FnBadcall = xa_be_x64_st_nhr_fn("nhr_badcall", [xa_be_x64_st_nhr_ins(call, "nhr_eq")]),
+    M = xa_be_x64_compute_nhr_fns([FnPure, FnOkcall, FnSbuf, FnEq, FnMap, FnAr, FnBadcall]),
+    case (al_truthy(M) andalso
+        maps:is_key("nhr_pure", M) andalso
+        maps:is_key("nhr_okcall", M) andalso
+        (not maps:is_key("nhr_sbuf", M)) andalso
+        (not maps:is_key("nhr_eq", M)) andalso
+        (not maps:is_key("nhr_map", M)) andalso
+        (not maps:is_key("nhr_ar", M)) andalso
+        (not maps:is_key("nhr_badcall", M))) of
+        true -> true;
+        false -> error("x64 selftest: no-heap-regs hardening regression")
     end.
 
 %% Alien semantics helpers

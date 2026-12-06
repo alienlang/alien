@@ -2762,6 +2762,16 @@ func xaBeX64RtNhrP(callee any) any {
 				(!(alEqual(callee, "rt_fatal_str"))) &&
 				(!(alEqual(callee, "rt_w1d_in_nursery"))) &&
 				(!(alEqual(callee, "rt_w1d_vec_writable"))) &&
+				(!(alEqual(callee, "rt_w1d_strbuf_writable"))) &&
+				(!(alEqual(callee, "rt_b_equal"))) &&
+				(!(alEqual(callee, "rt_equal_bool"))) &&
+				(!(alEqual(callee, "rt_b_map_get"))) &&
+				(!(alEqual(callee, "rt_b_map_has"))) &&
+				(!(alEqual(callee, "rt_b_map_get_raw"))) &&
+				(!(alEqual(callee, "rt_b_map_has_raw"))) &&
+				(!(alEqual(callee, "rt_b_map_get_sym_raw"))) &&
+				(!(alEqual(callee, "rt_b_map_has_sym_raw"))) &&
+				(!(alEqual(callee, "rt_map_get_str_range"))) &&
 				(!(alEqual(callee, "rt_b_fx_add"))) &&
 				(!(alEqual(callee, "rt_b_fx_sub"))) &&
 				(!(alEqual(callee, "rt_b_fx_mul"))) &&
@@ -2809,6 +2819,8 @@ func xaBeX64NhrInstDeps(insts any, i any, n any, deps any) any {
 					alEqual(op, "l.sys") ||
 					alEqual(op, "l.store.wb") ||
 					alEqual(op, "l.fp.get") ||
+					alEqual(op, "l.arena.enter") ||
+					alEqual(op, "l.arena.exit") ||
 					alEqual(op, "l.hp.get") ||
 					alEqual(op, "l.hp.set") ||
 					alEqual(op, "l.hl.get") ||

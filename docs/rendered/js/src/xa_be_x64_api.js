@@ -2632,12 +2632,42 @@ function xaBeX64RtNhrP(callee) {
                     (
                       al_bool((!(al_equal(callee, "rt_w1d_vec_writable")))) &&
                       (
-                        al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
+                        al_bool((!(al_equal(callee, "rt_w1d_strbuf_writable")))) &&
                         (
-                          al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                          al_bool((!(al_equal(callee, "rt_b_equal")))) &&
                           (
-                            al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
-                            (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                            al_bool((!(al_equal(callee, "rt_equal_bool")))) &&
+                            (
+                              al_bool((!(al_equal(callee, "rt_b_map_get")))) &&
+                              (
+                                al_bool((!(al_equal(callee, "rt_b_map_has")))) &&
+                                (
+                                  al_bool((!(al_equal(callee, "rt_b_map_get_raw")))) &&
+                                  (
+                                    al_bool((!(al_equal(callee, "rt_b_map_has_raw")))) &&
+                                    (
+                                      al_bool((!(al_equal(callee, "rt_b_map_get_sym_raw")))) &&
+                                      (
+                                        al_bool((!(al_equal(callee, "rt_b_map_has_sym_raw")))) &&
+                                        (
+                                          al_bool((!(al_equal(callee, "rt_map_get_str_range")))) &&
+                                          (
+                                            al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
+                                            (
+                                              al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                                              (
+                                                al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
+                                                (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
                           )
                         )
                       )
@@ -2686,6 +2716,8 @@ function xaBeX64NhrInstDeps(insts, i, n, deps) {
         al_equal(op, "l.sys") ||
         al_equal(op, "l.store.wb") ||
         al_equal(op, "l.fp.get") ||
+        al_equal(op, "l.arena.enter") ||
+        al_equal(op, "l.arena.exit") ||
         al_equal(op, "l.hp.get") ||
         al_equal(op, "l.hp.set") ||
         al_equal(op, "l.hl.get") ||
