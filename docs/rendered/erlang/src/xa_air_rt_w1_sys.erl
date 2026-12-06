@@ -47,6 +47,8 @@ xa_air_rt_w1s_data() ->
     [data, "rt_d_w1s_rl_toolarge", "string", "read-line exceeded 16 MiB limit\n"],
     [data, "rt_d_w1s_proc_handle", "string", "proc: invalid or closed handle\n"],
     [data, "rt_d_w1s_proc_full", "string", "proc-spawn: process table full\n"],
+    [data, "rt_d_w1s_argv_big", "string", "sys-exec/proc-spawn: argv exceeds 1048576 entries\n"],
+    [data, "rt_d_w1s_argv_bytes", "string", "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n"],
     [
         data,
         "rt_d_w1s_sexec_post",
@@ -970,23 +972,11 @@ xa_air_rt_w1s_proc_routines_part_02() ->
                 [progn, ['call-void', "rt_err_pair"], [ret, [nil]]]
             ],
             [
-                'let',
-                [[av_buf, i64, ['ptr->i64', [alloca, 2064]]], [cur, val, argv], [argc, i64, 0]],
+                'let*',
                 [
-                    while,
-                    ['==', ['and', ['val->i64', cur], 7], 1],
-                    ['if', ['>=', argc, 256], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
-                    [
-                        'let',
-                        [[elem, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]]],
-                        ['call-void', "rt_w1s_str_check_no_nul", elem],
-                        [storex, i64, ['i64->ptr', av_buf], argc, 8, 0, ['+', ['-', ['val->i64', elem], 2], 16]],
-                        ['set!', argc, ['+', argc, 1]],
-                        ['set!', cur, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
-                    ]
+                    [av_stk, i64, ['ptr->i64', [alloca, 2064]]],
+                    [av_buf, i64, [call, "rt_w1s_argv_build", argv, av_stk]]
                 ],
-                ['if', ['!=', ['val->i64', cur], 7], [progn, ['call-void', "rt_err_pair"], [ret, [nil]]]],
-                [storex, i64, ['i64->ptr', av_buf], argc, 8, 0, 0],
                 [
                     'let',
                     [[slot_idx, i64, -1], [handle_i, i64, 0], [tab, i64, ['sym-addr', "rt_proc_tab"]]],

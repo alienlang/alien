@@ -46,6 +46,18 @@ pub fn xa_air_rt_w1s_data() -> Val {
             vec![sym("data"), "rt_d_w1s_proc_full", "string", "proc-spawn: process table full\n"],
             vec![
                 sym("data"),
+                "rt_d_w1s_argv_big",
+                "string",
+                "sys-exec/proc-spawn: argv exceeds 1048576 entries\n"
+            ],
+            vec![
+                sym("data"),
+                "rt_d_w1s_argv_bytes",
+                "string",
+                "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n"
+            ],
+            vec![
+                sym("data"),
                 "rt_d_w1s_sexec_post",
                 "string",
                 "' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)"
@@ -1601,63 +1613,11 @@ fn xa_air_rt_w1s_proc_routines_part_02() -> Val {
                 vec![sym("progn"), vec![sym("call-void"), "rt_err_pair"], vec![sym("ret"), vec![None]]]
             ],
             vec![
-                sym("let"),
+                sym("let*"),
                 vec![
-                    vec![sym("av_buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2064]]],
-                    vec![sym("cur"), sym("val"), sym("argv")],
-                    vec![sym("argc"), sym("i64"), 0]
+                    vec![sym("av_stk"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2064]]],
+                    vec![sym("av_buf"), sym("i64"), vec![sym("call"), "rt_w1s_argv_build", sym("argv"), sym("av_stk")]]
                 ],
-                vec![
-                    sym("while"),
-                    vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("cur")], 7], 1],
-                    vec![
-                        sym("if"),
-                        vec![sym(">="), sym("argc"), 256],
-                        vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
-                    ],
-                    vec![
-                        sym("let"),
-                        vec![
-                            vec![
-                                sym("elem"),
-                                sym("val"),
-                                vec![
-                                    sym("load"),
-                                    sym("val"),
-                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("cur")], 1]],
-                                    8
-                                ]
-                            ]
-                        ],
-                        vec![sym("call-void"), "rt_w1s_str_check_no_nul", sym("elem")],
-                        vec![
-                            sym("storex"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), sym("av_buf")],
-                            sym("argc"),
-                            8,
-                            0,
-                            vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("elem")], 2], 16]
-                        ],
-                        vec![sym("set!"), sym("argc"), vec![sym("+"), sym("argc"), 1]],
-                        vec![
-                            sym("set!"),
-                            sym("cur"),
-                            vec![
-                                sym("load"),
-                                sym("val"),
-                                vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("cur")], 1]],
-                                16
-                            ]
-                        ]
-                    ]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("!="), vec![sym("val->i64"), sym("cur")], 7],
-                    vec![sym("progn"), vec![sym("call-void"), "rt_err_pair"], vec![sym("ret"), vec![None]]]
-                ],
-                vec![sym("storex"), sym("i64"), vec![sym("i64->ptr"), sym("av_buf")], sym("argc"), 8, 0, 0],
                 vec![
                     sym("let"),
                     vec![

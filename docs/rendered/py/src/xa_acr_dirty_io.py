@@ -343,7 +343,14 @@ def xa_acr_dio_data_forms():
         [sym("data"), "acr_d_dio_nl", "string", "\n"],
         [sym("data"), "acr_d_dio_rl_toolarge", "string", "read-line exceeded 16 MiB limit\n"],
         [sym("data"), "acr_d_dio_proc_handle", "string", "proc: invalid or closed handle\n"],
-        [sym("data"), "acr_d_dio_proc_full", "string", "proc-spawn: process table full\n"]
+        [sym("data"), "acr_d_dio_proc_full", "string", "proc-spawn: process table full\n"],
+        [sym("data"), "acr_d_dio_argv_big", "string", "sys-exec/proc-spawn: argv exceeds 1048576 entries\n"],
+        [
+            sym("data"),
+            "acr_d_dio_argv_bytes",
+            "string",
+            "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n"
+        ]
     ]
 
 # Emit the actor-side epoll wait and read-file wrappers.
