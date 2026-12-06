@@ -262,9 +262,13 @@ def dlrm():
         tab.weight.data.mul_(0.15)
     features = len(tables)
     bot, top = mlp(nd, 12, d), mlp(d + features * (features + 1) // 2, 9, 1)
-    # Small logits put the permutation inside the INT8 absolute budget; relative drift remains.
+    # Small logits put the permutation inside the quantized absolute budgets.
     top[-1].weight.mul_(0.15)
     top[-1].bias.mul_(0.15).sub_(0.02)
+    # Keep the original seeded weights, then add distinct rows for meaningful spread/correlation.
+    dense = torch.cat([dense, torch.randn(5, nd)])
+    bags += [[[2, 15], [9], [0]], [[39], [12], [1, 6]], [[19], [3, 14], []],
+             [[3, 5], [7], [2]], [[8], [0, 15], [0, 5, 7]]]
     w = {'ebc.embedding_bags.wide.weight.rows.13': tables[0].weight[13:],
          'ebc.embedding_bags.wide.weight.rows.0': tables[0].weight[:13],
          'custom.narrow.weight': tables[1].weight,
@@ -287,7 +291,20 @@ def dlrm():
     cfg = dict(embedding_bag_collection=ebc)
     checkpoint('dlrm', w, forward, dense, bags, cfg, shard=True)
     req = dict(items=[dict(dense=x, sparse=s) for x, s in zip(dense.tolist(), bags)])
-    write('permuted.ref.safetensors', dict(logits=forward(permuted=True)), dict(request_json=json.dumps(req)))
+    meta = dict(request_json=json.dumps(req))
+    write('permuted.ref.safetensors', dict(logits=forward(permuted=True)), meta)
+    # Use the identical weights and requests except for a realistic CTR base-rate logit.
+    top[-1].bias.sub_(3.0)
+    checkpoint('dlrm-offset', w, forward, dense, bags, cfg)
+    write('permuted-offset.ref.safetensors', dict(logits=forward(permuted=True)), meta)
+    # A constant path through the top MLP isolates one BF16 cast. The rounded
+    # golden matches BF16 and is within 1e-5 of FP32, but the direct delta fails.
+    flat = {k: torch.zeros_like(v) for k, v in w.items()}
+    flat['top_mlp.0.bias'][0] = 1.0
+    flat['top_mlp.1.weight'][0, 0] = 0.001
+    rounded = flat['top_mlp.1.weight'][0, 0].bfloat16().float().item()
+    write('flat.safetensors', flat, dict(alien_import=json.dumps(cfg)))
+    write('flat.ref.safetensors', dict(logits=torch.full((len(bags), 1), rounded)), meta)
 
 
 def pool(tables, bags):
@@ -397,33 +414,48 @@ with torch.inference_mode():
 (def- result-json ((stdout str)) -> (map str any)
   (checked "CLI JSON report" (json/decode (car (reverse (sx/split-lines (sx/trim-right stdout)))))))
 
-;; Executes the shipped CLI binary against a fixture and checks the live daemon results.
-(def- verify-cli! ((bin str) (dir str) (src str) (arch str) (quant str) (max-diff f64)) -> (map str any)
+;; Checks the numerical budgets independently of the CLI's reported pass flag.
+(def- check-parity ((v (map str any)) (quant str)) -> bool
+  (let* ((p (get v "parity")) (fp (if (equal quant "fp32") p (get v "fp32_parity"))))
+    (check "golden FP32 max_abs_diff <= 1e-5"
+           (and (json/json-true-p (get fp "passed")) (num/f64-le (get fp "max_abs_diff") 0.00001)))
+    (if (equal quant "fp32") t
+      (let* ((delta (get p "vs_fp32")) (i4 (equal quant "int4"))
+             (rms (cond (i4 0.20) ((equal quant "int8") 0.12) (t 0.08))))
+        (check "quantized parity against both references passed"
+               (and (json/json-true-p (get p "passed")) (json/json-true-p (get delta "passed"))))
+        (check "quantized parity RMS against golden and FP32"
+               (and (num/f64-le (get p "normalized_rms_diff") rms) (num/f64-le (get delta "normalized_rms_diff") rms)))
+        (check "quantized parity max abs against golden and FP32"
+               (and (num/f64-le (get p "max_abs_diff") (get p "abs_tolerance"))
+                    (num/f64-le (get delta "max_abs_diff") (get delta "abs_tolerance"))))
+        (check "quantized Pearson against golden" (num/f64-ge (get p "pearson") (if i4 0.99 0.998)))))))
+
+;; Executes the shipped CLI binary against a fixture and checks the live daemon and published receipt.
+(def- verify-cli! ((bin str) (dir str) (src str) (arch str) (fixture str) (quant str)) -> (map str any)
   (!io !fs-ro !exec !try)
-  (let* ((out (sh/path-join dir (cat arch "-" quant)))
+  (let* ((out (sh/path-join dir (cat fixture "-" quant)))
          (r (sys-exec (list bin "--checkpoint" (sh/path-join dir src) "--arch" arch "--out" out
-                            "--quant" quant "--verify-ref" (sh/path-join dir (cat arch ".ref.safetensors")) "--bench") ""))
-         (_ (check (cat arch "/" quant " failed: " (str (at r 1)) " " (str (at r 2))) (fx= (at r 0) 0)))
-         (m (result-json (at r 1))) (v (get m "verification")) (p (get v "parity")) (lat (get v "latency")))
+                            "--quant" quant "--verify-ref" (sh/path-join dir (cat fixture ".ref.safetensors")) "--bench") ""))
+         (_ (check (cat fixture "/" quant " failed: " (str (at r 1)) " " (str (at r 2))) (fx= (at r 0) 0)))
+         (m (result-json (at r 1))) (v (get m "verification")) (lat (get v "latency")))
     (check "CLI used live daemon and released handles" (equal (get v "active_handles_after_free") 0))
-    (check "pytorch parity status" (json/json-true-p (get p "passed")))
-    (check "pytorch parity max_abs_diff" (num/f64-le (get p "max_abs_diff") max-diff))
-    (check "pytorch parity cosine" (f64> (get p "cosine_sim") 0.99))
+    (check-parity v quant)
     (check "warm daemon latency" (and (equal (get lat "samples") 31) (f64> (get lat "daemon_p50_us") 0.0)
                                       (num/f64-ge (get lat "daemon_p95_us") (get lat "daemon_p50_us"))
                                       (f64> (get lat "speedup") 0.0)))
     (check "published receipt includes the same verification outcome as stdout"
            (equal m (checked "read receipt" (pt/read-json! (sh/path-join out "import-receipt.json")))))
-    (print (cat "[PASS] " arch "/" quant "  " (json/encode p)))
+    (print (cat "[PASS] " fixture "/" quant "  " (json/encode (get v "parity"))))
     m))
 
 ;; Requires a nonzero CLI exit, preserves any existing output, and rejects stray staging directories.
-(def- verify-failure! ((bin str) (dir str) (out str) (gold str) (quant str) (message str)) -> str (!fs-ro !exec)
+(def- verify-failure! ((bin str) (dir str) (src str) (out str) (gold str) (quant str) (message str)) -> str (!fs-ro !exec)
   (let* ((path (sh/path-join dir out)) (before (sys-lstat path))
-         (r (sys-exec (list bin "--checkpoint" (sh/path-join dir "model.safetensors.index.json") "--arch" "dlrm"
+         (r (sys-exec (list bin "--checkpoint" (sh/path-join dir src) "--arch" "dlrm"
                            "--out" path "--quant" quant "--verify-ref" (sh/path-join dir gold)) ""))
          (stderr (at r 2)))
-    (check (cat "expected diagnostic: " message " got: " stderr)
+    (check (cat gold "/" quant ": expected diagnostic " message ", got " stderr)
            (and (not (fx= (at r 0) 0)) (sx/contains stderr message)))
     (check "failure leaves output unchanged" (equal (sys-lstat path) before))
     (check "failure removes staged bundle" (not (stage-present-p (sys-readdir dir))))
@@ -437,16 +469,37 @@ with torch.inference_mode():
      (checked "rejected parity JSON" (json/decode (sub (car lines) 8 (len (car lines))))))
     (t (rejected-parity (cdr lines)))))
 
-;; Proves the INT8 interaction permutation is rejected even though absolute error and cosine pass.
-(def- permutation-failure! ((bin str) (dir str)) -> bool (!io !fs-ro !exec)
-  (let* ((stderr (verify-failure! bin dir "bad-permutation" "permuted.ref.safetensors" "int8" "parity tolerance exceeded"))
-         (p (rejected-parity (sx/split-lines stderr))))
-    (check "permutation is inside the INT8 absolute budget" (num/f64-le (get p "max_abs_diff") (get p "abs_tolerance")))
-    (check "permutation is inside the INT8 cosine budget" (num/f64-ge (get p "cosine_sim") (get p "min_cosine")))
-    (check "normalized RMS catches the INT8 permutation" (f64> (get p "normalized_rms_diff") (get p "normalized_rms_tolerance")))
-    (check "INT8 permutation did not pass" (json/json-false-p (get p "passed")))
-    (print (cat "[PASS] INT8 interaction permutation rejected: " (json/encode p)))
+;; Requires every engine to reject the interaction permutation at the initial FP32 gate.
+(def- permutation-failures! ((bin str) (dir str) (src str) (fixture str) (quants (list str))) -> bool (!io !fs-ro !exec)
+  (if (null quants) t
+    (let* ((quant (car quants)) (out (cat fixture "-" quant))
+           (_ (check "negative fixture output starts absent" (null (sys-lstat (sh/path-join dir out)))))
+           (stderr (verify-failure! bin dir src out (cat fixture ".ref.safetensors") quant "fp32 parity tolerance exceeded"))
+           (p (rejected-parity (sx/split-lines stderr))))
+      (check "FP32 absolute error catches the permutation"
+             (and (json/json-false-p (get p "passed")) (f64> (get p "max_abs_diff") 0.00001)))
+      (check "std-normalized RMS detects the permutation even with a common bias"
+             (f64> (get p "normalized_rms_diff") 0.20))
+      (print (cat "[PASS] " fixture "/" quant " rejected before publish"))
+      (permutation-failures! bin dir src fixture (cdr quants)))))
+
+;; A quantized result that matches golden still cannot publish if its direct FP32 delta fails.
+(def- quantization-failure! ((bin str) (dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((stderr (verify-failure! bin dir "flat.safetensors" "flat-bf16" "flat.ref.safetensors" "bf16"
+                                 "bf16 parity tolerance exceeded"))
+         (p (rejected-parity (sx/split-lines stderr))) (delta (get p "vs_fp32")))
+    (check "BF16 matches golden exactly" (and (f64= (get p "max_abs_diff") 0.0) (f64= (get p "pearson") 1.0)))
+    (check "BF16 delta from verified FP32 exceeds the RMS budget"
+           (and (json/json-false-p (get delta "passed")) (f64> (get delta "normalized_rms_diff") 0.08)))
+    (print "[PASS] BF16 drift from verified FP32 rejected despite matching golden")
     t))
+
+;; Confirms the matching biased checkpoint is valid for the same engines as the unbiased one.
+(def- offset-parity! ((bin str) (dir str) (src str) (quants (list str))) -> bool (!io !fs-ro !exec !try)
+  (if (null quants) t
+    (progn
+      (verify-cli! bin dir src "dlrm" "dlrm-offset" (car quants))
+      (offset-parity! bin dir src (cdr quants)))))
 
 ;; Verifies that benchmark-only mode uses a live synthetic request and leaves speedup unknown.
 (def- benchmark-only! ((bin str) (dir str)) -> bool !exec
@@ -458,9 +511,9 @@ with torch.inference_mode():
 
 ;; Exercises each supported live inference mode and asserts that quantization really reduces resident bytes.
 (def- integration! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((idx "model.safetensors.index.json")
-         (fp (verify-cli! bin dir idx "dlrm" "fp32" 0.00001)) (bf (verify-cli! bin dir idx "dlrm" "bf16" 0.006))
-         (i8 (verify-cli! bin dir idx "dlrm" "int8" 0.01)) (i4 (verify-cli! bin dir idx "dlrm" "int4" 0.03))
+  (let* ((idx "model.safetensors.index.json") (off "dlrm-offset.safetensors") (quants (list "fp32" "bf16" "int8" "int4"))
+         (fp (verify-cli! bin dir idx "dlrm" "dlrm" "fp32")) (bf (verify-cli! bin dir idx "dlrm" "dlrm" "bf16"))
+         (i8 (verify-cli! bin dir idx "dlrm" "dlrm" "int8")) (i4 (verify-cli! bin dir idx "dlrm" "dlrm" "int4"))
          (n-fp (get (get fp "verification") "measured_resident_bytes"))
          (n-bf (get (get bf "verification") "measured_resident_bytes"))
          (n-8 (get (get i8 "verification") "measured_resident_bytes"))
@@ -470,13 +523,16 @@ with torch.inference_mode():
     (check "resident INT4 shrinks INT8" (< n-4 n-8))
     (check "row-fragment provenance" (equal (get (get (get fp "mapping") "sparse.wide") "source")
                                             (vec "ebc.embedding_bags.wide.weight.rows.0" "ebc.embedding_bags.wide.weight.rows.13")))
-    (verify-cli! bin dir "dcnv2.safetensors" "dcnv2" "fp32" 0.00001)
-    (verify-cli! bin dir "mmoe.safetensors" "mmoe" "fp32" 0.00001)
-    (verify-cli! bin dir "hstu.safetensors" "hstu" "fp32" 0.00001)
-    (verify-failure! bin dir "dlrm-fp32" "dlrm.ref.safetensors" "fp32" "output must be a new directory")
-    (verify-failure! bin dir "bad-parity" "bad.ref.safetensors" "fp32" "parity tolerance exceeded")
-    (verify-failure! bin dir "bad-shape" "badshape.ref.safetensors" "fp32" "golden logits shape")
-    (permutation-failure! bin dir)
+    (verify-cli! bin dir "dcnv2.safetensors" "dcnv2" "dcnv2" "fp32")
+    (verify-cli! bin dir "mmoe.safetensors" "mmoe" "mmoe" "fp32")
+    (verify-cli! bin dir "hstu.safetensors" "hstu" "hstu" "fp32")
+    (verify-failure! bin dir idx "dlrm-fp32" "dlrm.ref.safetensors" "fp32" "output must be a new directory")
+    (verify-failure! bin dir idx "bad-parity" "bad.ref.safetensors" "fp32" "fp32 parity tolerance exceeded")
+    (verify-failure! bin dir idx "bad-shape" "badshape.ref.safetensors" "fp32" "golden logits shape")
+    (offset-parity! bin dir off quants)
+    (permutation-failures! bin dir idx "permuted" quants)
+    (permutation-failures! bin dir off "permuted-offset" quants)
+    (quantization-failure! bin dir)
     (benchmark-only! bin dir)))
 
 ;; Generates the fixtures and builds the CLI once, then runs the assertions with cleanup on failure.
