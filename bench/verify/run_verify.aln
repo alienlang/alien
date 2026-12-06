@@ -3502,9 +3502,31 @@
     ((rv-import-meta-component-p (car comps)) (car comps))
     (t (rv-first-meta-import-comp (cdr comps)))))
 
+;; Exact full-module allowlist of the project-local crypto bridge modules under bench/verify/crypto that a proof
+;; file may import, each #(module kind repo-path source roots). An 'extracted module is regenerated from its .aln
+;; source by `alien --expand-macros` + `alien-lean --roots` and must equal the checked-in file byte for byte; a
+;; 'proof module is a hand-written proof file that passes the same gate and axiom audit as the importing file.
+(def rv-crypto-modules ()
+  (list
+    (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/exp/crypto_field25519.aln"
+         "fp-add,fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask")
+    (vec "Field25519Proofs" 'proof "bench/verify/crypto/Field25519Proofs.lean" nil nil)))
+
+;; The crypto bridge entry named exactly nm, or nil.
+(def rv-crypto-module-entry (nm)
+  (rv-crypto-module-find nm (rv-crypto-modules)))
+
+;; Linear lookup behind rv-crypto-module-entry.
+(def rv-crypto-module-find (nm entries)
+  (cond
+    ((null entries) nil)
+    ((equal (at (car entries) 0) nm) (car entries))
+    (t (rv-crypto-module-find nm (cdr entries)))))
+
 ;; Test whether an import root is allowed. The list is exact, not a prefix test: `Init` and `Std` are the Lean
 ;; 4 prelude and standard library, the rest are the project-local proof modules this harness generates and
 ;; audits itself, so an invented module such as `Alien_evil` (which could sit anywhere on LEAN_PATH) is refused.
+;; A crypto bridge module (rv-crypto-modules) is a root only as the whole module name (rv-import-reject-reason).
 (def rv-import-root-allowed-p (root)
   (or (equal root "Init")
       (equal root "Std")
@@ -3512,7 +3534,8 @@
       (equal root "AlienPrelude")
       (equal root "alien_extracted")
       (equal root "alien_compiler_proofs")
-      (equal root "alien_opt_rules")))
+      (equal root "alien_opt_rules")
+      (not (null (rv-crypto-module-entry root)))))
 
 ;; Return why import path nm is forbidden, or nil when the strict allowlist accepts it. A proof file that can
 ;; `import Lean` is a metaprogram: it can register an elaborator, mutate the environment past the kernel and
@@ -3536,6 +3559,8 @@
         ((not (rv-import-root-allowed-p (car comps)))
          (cat "forbidden 'import " nm
               "': only Init, Std and project-local Alien proof modules may be imported"))
+        ((and (not (null (rv-crypto-module-entry (car comps)))) (not (null (cdr comps))))
+         (cat "forbidden 'import " nm "': a crypto bridge module is allowed only by its exact full module name"))
         (t nil)))))
 
 ;; Enforce the strict import allowlist on `import <path>`, failing closed on everything else, including a module name
@@ -6643,6 +6668,11 @@
                         "namespace Evil\nabbrev Decidable := LT\ninstance : Decidable Nat := ⟨fun _ _ => True⟩\ntheorem bad : (5 : Nat) < 1 := trivial\n#print axioms bad\nend Evil\n")
                    (vec "w56 MED-2 instance (priority := high) OfNat Nat 0 (audit)" "--audit-lean-file" 1
                         "namespace Evil\ninstance (priority := high) : OfNat Nat 0 := ⟨1⟩\ntheorem zero_eq_one : (0 : Nat) = 1 := rfl\n#print axioms zero_eq_one\nend Evil\n")
+                   ;; Crypto bridge modules are allowed only by their exact full module name.
+                   (vec "m1 crypto import Field25519Extracted.Evil (verify-acr)" "--verify-acr-file" 1
+                        "import Field25519Extracted.Evil\nnamespace Evil\ntheorem t : True := trivial\n#print axioms t\nend Evil\n")
+                   (vec "m1 crypto import Field25519ProofsEvil (audit)" "--audit-lean-file" 1
+                        "import Field25519ProofsEvil\nnamespace Evil\ntheorem t : True := trivial\n#print axioms t\nend Evil\n")
                    (vec "w56 MED-2 instance (priority := high) LT Nat (verify-acr)" "--verify-acr-file" 1
                         "namespace Evil\ninstance (priority := high) : LT Nat := ⟨fun _ _ => True⟩\ntheorem five_lt_one : (5 : Nat) < 1 := trivial\n#print axioms five_lt_one\nend Evil\n")
                    (vec "w56 MED-2 instance (priority := 10000) on Decidable" "--audit-lean-file" 1
@@ -7804,13 +7834,174 @@
     (rv-build-synth-axiom-audits (cdr pub)
       (cons (cat "#print axioms _root_." (car pub) "\n") acc))))
 
+;;; ----------------------------------------------------------------------------------------------------------------
+;;; Crypto bridge modules: exact allowlist, fresh provenance and an isolated LEAN_PATH for --verify-acr-file
+;;; ----------------------------------------------------------------------------------------------------------------
+
+;; Module names a Lean file imports, read from its comment- and string-stripped text (the static gate has already
+;; validated every import line, so only the names are collected here).
+(def rv-lean-file-imports (raw)
+  (rv-lean-import-names (s/split-lines (rv-strip-lean-comments-and-strings raw)) nil))
+
+;; Collects the tokens after each `import` keyword line by line.
+(def rv-lean-import-names (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (let ((ws (s/split-ws (car lines))))
+      (rv-lean-import-names (cdr lines)
+        (if (and (pairp ws) (equal (car ws) "import")) (rv-rev-onto (cdr ws) acc) acc)))))
+
+;; Prepends xs, reversed, onto acc.
+(def rv-rev-onto (xs acc)
+  (if (null xs) acc (rv-rev-onto (cdr xs) (cons (car xs) acc))))
+
+;; Regenerates an 'extracted crypto module from its source with the repository's own build/alien and
+;; build/alien-lean in work-dir. Returns ('ok . lean-bytes) or ('err . msg).
+(def rv-crypto-regen (root entry work-dir) (!fs !exec !try)
+  (let* ((mod (at entry 0))
+         (alien (sh/path-join root "build/alien"))
+         (alien-lean (sh/path-join root "build/alien-lean"))
+         (src (sh/path-join root (at entry 3)))
+         (expanded (sh/path-join work-dir (cat mod ".expanded.aln")))
+         (regen (sh/path-join work-dir (cat mod ".regen.lean")))
+         (tsecs (rv-detect-acr-timeout)))
+    (cond
+      ((not (sh/file-p alien)) (cons 'err (cat mod ": build/alien is missing (run make all) for the provenance check")))
+      ((not (sh/file-p alien-lean)) (cons 'err (cat mod ": build/alien-lean is missing for the provenance check")))
+      (t
+       (let ((r1 (sh/exec-timeout tsecs nil (list alien "--expand-macros" "--file" src "--lib-dir"
+                                                  (sh/path-join root "lib") "--out" expanded) "")))
+         (if (not (fx= (at r1 0) 0))
+           (cons 'err (cat mod ": alien --expand-macros failed on " (at entry 3) ": " (at r1 1) (at r1 2)))
+           (let ((r2 (sh/exec-timeout tsecs nil (list alien-lean "--file" expanded "--roots" (at entry 4)
+                                                      "--module" mod "--out" regen) "")))
+             (if (not (fx= (at r2 0) 0))
+               (cons 'err (cat mod ": alien-lean --roots extraction failed: " (at r2 1) (at r2 2)))
+               (let ((rd (rv-read-nonlink-file regen)))
+                 (if (car rd)
+                   (cons 'ok (cdr rd))
+                   (cons 'err (cat mod ": cannot read the regenerated module: " (cdr rd)))))))))))))
+
+;; Fails closed unless raw (the checked-in bytes of an 'extracted module) equals a fresh regeneration exactly.
+(def rv-crypto-regen-check (root entry raw work-dir) (!fs !exec !try)
+  (let ((r (rv-crypto-regen root entry work-dir)))
+    (cond
+      ((not (eq (car r) 'ok)) r)
+      ((not (equal (cdr r) raw))
+       (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction of "
+                       (at entry 3) " (run make crypto-extract)")))
+      (t (cons 'ok nil)))))
+
+;; `--crypto-extract`: rewrites every checked-in 'extracted crypto module from its source (make crypto-extract).
+(def rv-run-crypto-extract (root entries) (!io !fs !exec !try)
+  (cond
+    ((null entries) 0)
+    ((not (eq (at (car entries) 1) 'extracted)) (rv-run-crypto-extract root (cdr entries)))
+    (t
+     (let* ((entry (car entries))
+            (work (sh/mktemp-dir "alien_crypto_extract"))
+            (r (if (null work) (cons 'err "failed to create a temporary directory") (rv-crypto-regen root entry work)))
+            (dst (sh/path-join root (at entry 2)))
+            (w (if (eq (car r) 'ok) (rv-try-write-file dst (cdr r)) (cons nil (cdr r)))))
+       (if (not (null work)) (sh/rm-rf work) nil)
+       (if (car w)
+         (progn (print (cat "[OK] " (at entry 2) " regenerated from " (at entry 3))) (rv-run-crypto-extract root (cdr entries)))
+         (progn (print-err (cat "[FAIL] " (at entry 2) ": " (cdr w))) 1))))))
+
+;; Audits, regenerates (for 'extracted) and compiles one crypto bridge module and, first, every crypto module it
+;; imports, writing <Module>.olean into snap-dir. built maps finished modules; active lists the modules being
+;; built, so an import cycle fails closed. Returns ('ok . built) or ('err . msg).
+(def rv-crypto-build-module (root entry snap-dir lean-bin built active) (!fs !exec !try)
+  (let* ((mod (at entry 0))
+         (path (sh/path-join root (at entry 2)))
+         (rd (rv-read-nonlink-file path)))
+    (cond
+      ((not (car rd)) (cons 'err (cat mod ": cannot read " (at entry 2) ": " (cdr rd))))
+      (t
+       (let* ((raw (cdr rd))
+              (label (sh/basename path))
+              (g (rv-static-gate raw label t))
+              (cov (cond
+                     ((not (eq (car g) 'ok)) g)
+                     ((eq (at entry 1) 'proof) (rv-check-audit-coverage (cdr g) label t))
+                     (t (cons 'ok nil))))
+              (fresh (cond
+                       ((not (eq (car cov) 'ok)) cov)
+                       ((eq (at entry 1) 'extracted) (rv-crypto-regen-check root entry raw snap-dir))
+                       (t (cons 'ok nil)))))
+         (if (not (eq (car fresh) 'ok))
+           fresh
+           (let ((deps (rv-crypto-build-imports root (rv-lean-file-imports raw) snap-dir lean-bin built
+                                                (cons mod active))))
+             (if (not (eq (car deps) 'ok))
+               deps
+               (rv-crypto-compile-module mod raw label (cdr cov) snap-dir lean-bin (cdr deps))))))))))
+
+;; Compiles one audited crypto module snapshot to <Module>.olean under the isolated LEAN_PATH; its output may hold
+;; only its own axiom reports.
+(def rv-crypto-compile-module (mod raw label audited snap-dir lean-bin built) (!fs !exec !try)
+  (let* ((src (sh/path-join snap-dir (cat mod ".lean")))
+         (olean (sh/path-join snap-dir (cat mod ".olean")))
+         (wr (rv-try-write-file src raw)))
+    (if (not (car wr))
+      (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
+      (let* ((res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir))
+                                   (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean src) ""))
+             (out (cat (at res 1) (at res 2)))
+             (chk (rv-check-acr-lean-output out (at res 0) label audited)))
+        (if (eq (car chk) 'ok)
+          (cons 'ok (put built mod t))
+          (cons 'err (cat (cdr chk) (if (fx> (len out) 0) (cat "\n" out) ""))))))))
+
+;; Builds every crypto bridge module among names (Init/Std imports need nothing), in import order.
+(def rv-crypto-build-imports (root names snap-dir lean-bin built active) (!fs !exec !try)
+  (if (null names)
+    (cons 'ok built)
+    (let ((entry (rv-crypto-module-entry (car names))))
+      (cond
+        ((or (null entry) (has built (car names)))
+         (rv-crypto-build-imports root (cdr names) snap-dir lean-bin built active))
+        ((member (car names) active) (cons 'err (cat "import cycle through crypto module " (car names))))
+        ((null root) (cons 'err (cat "cannot locate the repository root to build crypto module " (car names))))
+        (t
+         (let ((r (rv-crypto-build-module root entry snap-dir lean-bin built active)))
+           (if (eq (car r) 'ok)
+             (rv-crypto-build-imports root (cdr names) snap-dir lean-bin (cdr r) active)
+             r)))))))
+
+;; Prepares the isolated LEAN_PATH for one --verify-acr-file run: a file named after an 'extracted crypto module
+;; must itself be a fresh extraction, and every crypto module the file imports is built into snap-dir. Returns
+;; ('ok . env-pairs) with LEAN_PATH pinned to snap-dir, ('ok . nil) when nothing is imported, or ('err . msg).
+(def rv-crypto-prepare (root path raw snap-dir lean-bin) (!fs !exec !try)
+  (let* ((base (sh/basename path))
+         (self-entry (if (s/ends-with base ".lean") (rv-crypto-module-entry (sub base 0 (fx- (len base) 5))) nil))
+         (fresh (cond
+                  ((or (null self-entry) (not (eq (at self-entry 1) 'extracted))) (cons 'ok nil))
+                  ((null root) (cons 'err (cat base ": cannot locate the repository root for the provenance check")))
+                  (t (rv-crypto-regen-check root self-entry raw snap-dir))))
+         (names (rv-lean-file-imports raw)))
+    (cond
+      ((not (eq (car fresh) 'ok)) fresh)
+      ((null (rv-crypto-any-import-p names)) (cons 'ok nil))
+      (t
+       (let ((b (rv-crypto-build-imports root names snap-dir lean-bin (map)
+                                         (if (null self-entry) nil (list (at self-entry 0))))))
+         (if (eq (car b) 'ok) (cons 'ok (list (cons "LEAN_PATH" snap-dir))) b))))))
+
+;; True when some imported name is a crypto bridge module.
+(def rv-crypto-any-import-p (names)
+  (cond
+    ((null names) nil)
+    ((not (null (rv-crypto-module-entry (car names)))) t)
+    (t (rv-crypto-any-import-p (cdr names)))))
+
 ;; Verify one `bench/verify/acr` proof file for `make verify-acr`: the static gate with no `macro`, then write the
 ;; exact scanned bytes to a private 0700 temp snapshot (eliminating TOCTOU file swaps) and run
 ;; `lean -DwarningAsError=true` on that snapshot under a bounded timeout (`VERIFY_STEP_TIMEOUT`, default 300s).
 ;; When a file declares public theorems without explicit `#print axioms` commands, synthetic `#print axioms _root_.<t>`
 ;; commands are appended to the snapshot so every public theorem's kernel axiom footprint is verified.
 ;; lean-opt is the `--lean` binary to run (nil: the first lean sh/find-lean locates). Returns the process exit code.
-(def rv-run-verify-acr-file (path lean-opt) (!io !fs !exec !try)
+(def rv-run-verify-acr-file (path lean-opt root) (!io !fs !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
     (if (not (car rd))
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
@@ -7836,14 +8027,22 @@
                                        raw))
                          (expected-aud (if synth-p pub file-aud))
                          (snap-path (sh/path-join snap-dir "snapshot.lean"))
-                         (wr (rv-try-write-file snap-path snap-bytes)))
-                    (if (not (car wr))
+                         (wr (rv-try-write-file snap-path snap-bytes))
+                         (prep (if (car wr) (rv-crypto-prepare root path raw snap-dir lean-bin) (cons 'ok nil))))
+                    (cond
+                      ((not (car wr))
                       (progn
                         (sh/rm-rf snap-dir)
                         (print-err (cat "[REJECT] " label ": failed to write snapshot: " (cdr wr)))
-                        1)
+                        1))
+                      ((not (eq (car prep) 'ok))
+                       (progn
+                         (sh/rm-rf snap-dir)
+                         (print-err (cat "[REJECT] " label ": " (cdr prep)))
+                         1))
+                      (t
                       (let* ((tsecs (rv-detect-acr-timeout))
-                             (res (sh/exec-timeout tsecs nil (list lean-bin "-DwarningAsError=true" snap-path) ""))
+                             (res (sh/exec-timeout tsecs (cdr prep) (list lean-bin "-DwarningAsError=true" snap-path) ""))
                              (_rm (sh/rm-rf snap-dir))
                              (out (cat (at res 1) (at res 2)))
                              (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
@@ -7855,7 +8054,7 @@
                           (progn
                             (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
                                         (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
-                            0))))))))))))))
+                            0)))))))))))))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
 (def xa-cli-main () (!io !fs !exec !actors !try)
@@ -7867,6 +8066,7 @@
                   (list "audit-lean-file" 'str nil nil "Statically audit one Lean 4 proof file against the proof gate and exit 1 if it is rejected")
                   (list "scan-lean-file" 'str nil nil "Statically scan one Lean 4 file with no axiom reports: the audit without coverage, and no macro")
                   (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
+                  (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
                   (list "lean" 'str nil nil "Lean 4 binary for --verify-acr-file and the full run (default: the first lean sh/find-lean locates)")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
                   (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
@@ -7914,8 +8114,14 @@
             (rv-run-audit-lean-file audit-file nil))
            ((not (null scan-file))
             (rv-run-audit-lean-file scan-file t))
+           ((get opts "crypto-extract")
+            (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
+              (if (null root)
+                (progn (print-err "ERROR: could not locate the Alien repository root") 1)
+                (rv-run-crypto-extract root (rv-crypto-modules)))))
            ((not (null acr-file))
-            (rv-run-verify-acr-file acr-file lean-opt))
+            (rv-run-verify-acr-file acr-file lean-opt
+              (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
            (t

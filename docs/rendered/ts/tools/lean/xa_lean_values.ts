@@ -855,6 +855,8 @@ export function xalAvalTypePredFn(ty: unknown, tenv: unknown): unknown {
         return "aIsI32Vec";
       } else if (al_equal(s, "u8-vec")) {
         return "aIsU8Vec";
+      } else if (al_equal(s, "strbuf")) {
+        return "aIsStrbuf";
       } else if (((!(smap === null)) && smap.has(ty))) {
         return xalStructGuardPred(ty, smap.get(ty));
       } else if (((!(dmap === null)) && dmap.has(ty))) {
@@ -1294,7 +1296,7 @@ export function xalBuiltinUnary(op: unknown): unknown {
     }
     default:
     {
-      return null;
+      return xalBytesBuiltinUnary(op);
     }
   }
 }
@@ -1341,6 +1343,10 @@ export function xalBuiltinBinary(op: unknown): unknown {
     case sym("fxshr"):
     {
       return "aFxShr";
+    }
+    case sym("fxmulhi"):
+    {
+      return "aFxMulHi";
     }
     case sym("<"):
     {
@@ -1500,7 +1506,7 @@ export function xalBuiltinBinary(op: unknown): unknown {
     }
     default:
     {
-      return null;
+      return xalBytesBuiltinBinary(op);
     }
   }
 }
@@ -1734,7 +1740,7 @@ function xalEmitExprPrimitives(hd: unknown, args: unknown, nf: unknown, intVars:
   } else if ((al_eq(hd, sym("string-append")) || al_eq(hd, sym("cat")))) {
     const es = xalEmitExprList(args, nf, intVars, tenv, bvars, null);
     if ((es === null)) {
-      return "(AVal.str \"\")";
+      return "(AVal.str [])";
     } else if ((tail(es) === null)) {
       return head(es);
     } else {
@@ -1818,7 +1824,7 @@ export function xalEmitExpr(expr: unknown, nf: unknown, intVars: unknown, tenv: 
   } else if (numberp(expr)) {
     return ("(AVal.int " + xalLeanInt(expr) + ")");
   } else if (stringp(expr)) {
-    return ("(AVal.str " + xalLeanStr(expr) + ")");
+    return ("(AVal.str " + xalLeanBytes(expr) + ")");
   } else if (symbolp(expr)) {
     if (((!(intVars === null)) && al_truthy(member(expr, intVars)))) {
       return ("(AVal.int " + xalLeanVar(expr) + ")");
@@ -1888,6 +1894,10 @@ export function xalFxBinIntFn(op: unknown): unknown {
     case sym("fxshr"):
     {
       return "aFxShrInt";
+    }
+    case sym("fxmulhi"):
+    {
+      return "aFxMulHiInt";
     }
     default:
     {
@@ -2470,7 +2480,11 @@ export function xalKindLeanTypeInner(k: unknown, topP: unknown): unknown {
   } else if ((al_eq(k, sym("bool")) || al_eq(k, sym("tbool")))) {
     return "Bool";
   } else if (al_eq(k, sym("str"))) {
-    return "String";
+    if (al_truthy(topP)) {
+      return "List UInt8";
+    } else {
+      return "(List UInt8)";
+    }
   } else if (al_eq(k, sym("aval"))) {
     return "AVal";
   } else if ((al_eq(k, sym("i64vec")) || al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec")))) {
@@ -2551,7 +2565,11 @@ export function xalTypeToLeanInner(ty: unknown, tpset: unknown, smap: unknown, d
       } else if (al_equal(s, "bool")) {
         return "Bool";
       } else if ((al_equal(s, "str") || al_equal(s, "string"))) {
-        return "String";
+        if (al_truthy(topP)) {
+          return "List UInt8";
+        } else {
+          return "(List UInt8)";
+        }
       } else if ((al_equal(s, "f64") || al_equal(s, "float"))) {
         return "Float";
       } else if ((al_equal(s, "i64-vec") || al_equal(s, "i32-vec") || al_equal(s, "u8-vec"))) {

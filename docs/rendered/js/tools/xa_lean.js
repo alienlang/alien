@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 12 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 14 fns, 0 structs | 6 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -40,6 +40,10 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -166,6 +170,7 @@ function xalPrintHelp() {
   print("  --file <in.aln>      Input pure Alien source file to translate");
   print("  --out <out.lean>     Output Lean 4 file path (default: stdout)");
   print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
+  print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)");
   print("  --lean <path>        Explicit lean4 binary path for --self-test");
   print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)");
   print("  --stats              Print LEAN stats line");
@@ -237,6 +242,8 @@ function xalParseArgsLoop(args, opts) {
       return xalTakeStr(a, rest, opts, "out");
     } else if (al_equal(a, "--module")) {
       return xalTakeStr(a, rest, opts, "module");
+    } else if (al_equal(a, "--roots")) {
+      return xalTakeStr(a, rest, opts, "roots");
     } else if (al_equal(a, "--lean")) {
       return xalTakeStr(a, rest, opts, "lean");
     } else if (al_equal(a, "--jobs")) {
@@ -258,6 +265,36 @@ function xalFormatStats(dcnt, pureOk, lcnt, ms) {
   return ("LEAN defuns=" + al_str(dcnt) + " pure_ok=" + (al_truthy(pureOk) ? "t" : "nil") + " lean_lines=" + al_str(lcnt) + " ms=" + al_str(ms));
 }
 
+/** Splits a `--roots` value at commas, dropping empty segments. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} start @param {readonly string[]} acc @returns {readonly string[]} */
+function xalSplitCommas(s, i, start, acc) {
+  if ((i === al_len(s))) {
+    return reverse(((i > start) ? cons(al_sub(s, start, i), acc) : acc));
+  } else if ((al_at(s, i) === 44n)) {
+    return xalSplitCommas(s, al_wrap((i + 1n)), al_wrap((i + 1n)), ((i > start) ? cons(al_sub(s, start, i), acc) : acc));
+  } else {
+    return xalSplitCommas(s, al_wrap((i + 1n)), start, acc);
+  }
+}
+
+/** Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune). */
+// local
+/** @param {string} src @returns {XalRespair} */
+function xalParseLispForRoots(src) {
+  const r = tryParseLisp(src);
+  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
+    return cons(null, ("parse error: " + al_str(al_at(r, 1n))));
+  } else if (al_truthy(xalHasF64P([al_at(r, 1n)]))) {
+    return cons(
+      null,
+      "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
+    );
+  } else {
+    return cons(true, al_at(r, 1n));
+  }
+}
+
 /** Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats. */
 /** @param {ReadonlyMap<string, unknown>} opts @caps (!io !fs) @returns {bigint} */
 function xalRunExtractFile(opts) {
@@ -268,14 +305,17 @@ function xalRunExtractFile(opts) {
     return xalErr(("input file not found: " + inPath));
   } else {
     const t0 = sysTimeNs();
-    const pres = xalParseLispGuarded(readFile(inPath));
+    const rootsS = al_map_get_or(opts, "roots", null);
+    const roots = ((rootsS === null) ? null : xalSplitCommas(rootsS, 0n, 0n, null));
+    const src = readFile(inPath);
+    const pres = (((!(rootsS === null)) && (roots === null)) ? cons(null, "--roots needs at least one name") : ((roots === null) ? xalParseLispGuarded(src) : xalParseLispForRoots(src)));
     if ((head(pres) === null)) {
       return xalErr(("parse error in " + inPath + ": " + tail(pres)));
     } else {
       const modName = al_map_get_or(opts, "module", "AlienExtracted");
       const outPath = al_map_get_or(opts, "out", null);
       const wantStats = al_map_get_or(opts, "stats", null);
-      const [ok, res, dcnt, lcnt] = xalTranslateProgram(tail(pres), modName);
+      const [ok, res, dcnt, lcnt] = xalTranslateProgramRoots(tail(pres), modName, null, roots);
       if ((ok === null)) {
         return xalErr(res);
       } else {

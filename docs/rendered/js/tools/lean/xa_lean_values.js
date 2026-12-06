@@ -855,6 +855,8 @@ function xalAvalTypePredFn(ty, tenv) {
         return "aIsI32Vec";
       } else if (al_equal(s, "u8-vec")) {
         return "aIsU8Vec";
+      } else if (al_equal(s, "strbuf")) {
+        return "aIsStrbuf";
       } else if (((!(smap === null)) && smap.has(ty))) {
         return xalStructGuardPred(ty, smap.get(ty));
       } else if (((!(dmap === null)) && dmap.has(ty))) {
@@ -1294,7 +1296,7 @@ function xalBuiltinUnary(op) {
     }
     default:
     {
-      return null;
+      return xalBytesBuiltinUnary(op);
     }
   }
 }
@@ -1341,6 +1343,10 @@ function xalBuiltinBinary(op) {
     case sym("fxshr"):
     {
       return "aFxShr";
+    }
+    case sym("fxmulhi"):
+    {
+      return "aFxMulHi";
     }
     case sym("<"):
     {
@@ -1500,7 +1506,7 @@ function xalBuiltinBinary(op) {
     }
     default:
     {
-      return null;
+      return xalBytesBuiltinBinary(op);
     }
   }
 }
@@ -1734,7 +1740,7 @@ function xalEmitExprPrimitives(hd, args, nf, intVars, tenv, bvars) {
   } else if ((al_eq(hd, sym("string-append")) || al_eq(hd, sym("cat")))) {
     const es = xalEmitExprList(args, nf, intVars, tenv, bvars, null);
     if ((es === null)) {
-      return "(AVal.str \"\")";
+      return "(AVal.str [])";
     } else if ((tail(es) === null)) {
       return head(es);
     } else {
@@ -1818,7 +1824,7 @@ function xalEmitExpr(expr, nf, intVars, tenv, bvars) {
   } else if (numberp(expr)) {
     return ("(AVal.int " + xalLeanInt(expr) + ")");
   } else if (stringp(expr)) {
-    return ("(AVal.str " + xalLeanStr(expr) + ")");
+    return ("(AVal.str " + xalLeanBytes(expr) + ")");
   } else if (symbolp(expr)) {
     if (((!(intVars === null)) && al_truthy(member(expr, intVars)))) {
       return ("(AVal.int " + xalLeanVar(expr) + ")");
@@ -1888,6 +1894,10 @@ function xalFxBinIntFn(op) {
     case sym("fxshr"):
     {
       return "aFxShrInt";
+    }
+    case sym("fxmulhi"):
+    {
+      return "aFxMulHiInt";
     }
     default:
     {
@@ -2470,7 +2480,11 @@ function xalKindLeanTypeInner(k, topP) {
   } else if ((al_eq(k, sym("bool")) || al_eq(k, sym("tbool")))) {
     return "Bool";
   } else if (al_eq(k, sym("str"))) {
-    return "String";
+    if (al_truthy(topP)) {
+      return "List UInt8";
+    } else {
+      return "(List UInt8)";
+    }
   } else if (al_eq(k, sym("aval"))) {
     return "AVal";
   } else if ((al_eq(k, sym("i64vec")) || al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec")))) {
@@ -2551,7 +2565,11 @@ function xalTypeToLeanInner(ty, tpset, smap, dmap, topP) {
       } else if (al_equal(s, "bool")) {
         return "Bool";
       } else if ((al_equal(s, "str") || al_equal(s, "string"))) {
-        return "String";
+        if (al_truthy(topP)) {
+          return "List UInt8";
+        } else {
+          return "(List UInt8)";
+        }
       } else if ((al_equal(s, "f64") || al_equal(s, "float"))) {
         return "Float";
       } else if ((al_equal(s, "i64-vec") || al_equal(s, "i32-vec") || al_equal(s, "u8-vec"))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1096,15 +1096,166 @@ func xalMnormNeededP(e any, pending []any) bool {
 	}
 }
 
+// Name of a top-level definition form (generic `(name a !e)` headers included), or nil for any other form.
+// local
+func xalRootsDefName(f any) any {
+	if (pairp(f) &&
+		pairp(alTail(f)) &&
+		(alEq(alHead(f), alSym("def")) ||
+			alEq(alHead(f), alSym("def-")) ||
+			alEq(alHead(f), alSym("defun")) ||
+			alEq(alHead(f), alSym("defun-local")))) {
+		h := alHead(alTail(f))
+		if symbolp(h) {
+			return h
+		} else if (pairp(h) && symbolp(alHead(h))) {
+			return alHead(h)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Indexes the definitions of a flattened program by name.
+// local
+func xalRootsDefMap(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		nm := xalRootsDefName(alHead(forms))
+		return xalRootsDefMap(
+			alTail(forms),
+			func() any { if (nm == nil) { return acc }; return alPut(acc, nm, alHead(forms)) }(),
+		)
+	}
+}
+
+// Definition names matching one requested root: the exact name, or a module-qualified `m/name` for `name`.
+// local
+func xalRootsMatches(root any, keys any, acc any) any {
+	if (keys == nil) {
+		return acc
+	} else {
+		k := alStr(alHead(keys))
+		hit := (alEqual(k, root) ||
+			((alLen(k) > alLen(root)) &&
+				alEqual(alSub(k, alWrap((alLen(k) - alWrap((alLen(root) + 1)))), alLen(k)), alCat("/", root))))
+		return xalRootsMatches(
+			root,
+			alTail(keys),
+			func() any { if alTruthy(hit) { return alCons(alHead(keys), acc) }; return acc }(),
+		)
+	}
+}
+
+// Resolves every root to exactly one definition, failing closed on a missing or ambiguous name.
+// local
+func xalRootsResolveAll(roots any, keys any, acc any) any {
+	if (roots == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		ms := xalRootsMatches(alHead(roots), keys, nil)
+		if (ms == nil) {
+			return alCons(nil, alCat("--roots: no definition named ", alHead(roots)))
+		} else if (!(alTail(ms) == nil)) {
+			return alCons(nil, alCat("--roots: ambiguous definition name ", alHead(roots)))
+		} else {
+			return xalRootsResolveAll(alTail(roots), keys, alCons(alHead(ms), acc))
+		}
+	}
+}
+
+// Marks every definition reachable from the worklist: any symbol occurring in a kept body that names a definition
+// is kept (a conservative over-approximation of the call graph, so no callee is ever dropped).
+// local
+func xalRootsClose(stk any, defs any, keep any) any {
+	if (stk == nil) {
+		return keep
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if pairp(x) {
+			return xalRootsClose(alCons(alHead(x), alCons(alTail(x), rest)), defs, keep)
+		} else if vecp(x) {
+			return xalRootsClose(xalRevAppend(reverse(xalVecToList(x)), rest), defs, keep)
+		} else if (symbolp(x) && (!(x == nil)) && alHas(defs, x) && (!(alHas(keep, x)))) {
+			return xalRootsClose(alCons(alGet(defs, x), rest), defs, alPut(keep, x, true))
+		} else {
+			return xalRootsClose(rest, defs, keep)
+		}
+	}
+}
+
+// Keeps every non-definition form and exactly the definitions reachable from the roots, in source order.
+// local
+func xalRootsFilter(forms any, keep any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		nm := xalRootsDefName(alHead(forms))
+		return xalRootsFilter(
+			alTail(forms),
+			keep,
+			func() any { if ((nm == nil) || alHas(keep, nm)) { return alCons(alHead(forms), acc) }; return acc }(),
+		)
+	}
+}
+
+// `--roots` slicing: prunes a flattened program to the call-graph closure of the named roots, failing closed on an
+// unknown root and re-running the non-UTF-8 literal check over what is kept (only pruned code may hold such bytes).
+func xalRootsPrune(forms any, roots any) any {
+	defs := xalRootsDefMap(forms, map[any]any{})
+	return xalLetOk(
+		(resolved(xalRootsResolveAll(roots, mapKeys(defs), nil)))(),
+		func() any {
+			keep := xalRootsClose(
+				xalListMap(
+					func(k any) any {
+						return alGet(defs, k)
+					},
+					resolved,
+				),
+				defs,
+				xalRootsMark(resolved, map[any]any{}),
+			)
+			kept := xalRootsFilter(forms, keep, nil)
+			if alTruthy(xalHasNonUtf8P([]any{kept})) {
+				return alCons(nil, xalNonUtf8Msg())
+			} else {
+				return alCons(true, kept)
+			}
+		}(),
+	)
+}
+
+// Seeds the reachability set with the resolved roots themselves.
+// local
+func xalRootsMark(names any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		return xalRootsMark(alTail(names), alPut(acc, alHead(names), true))
+	}
+}
+
 // End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 func xalTranslateProgramOpts(forms0 any, modName any, usePre any) any {
+	return xalTranslateProgramRoots(forms0, modName, usePre, nil)
+}
+
+// Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
+// before the purity audit, so only the named definitions and their callees must have a Lean model.
+func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) any {
 	return xalLetOkOr(
 		xalFailMv4,
 		(nforms(func() any { if alTruthy(xalMnormNeededP(forms0, nil)) { return xalMnormEval(forms0, nil) }; return alCons(true, forms0) }()))(
 			_pc(xalT9cPrecheckRaw(nforms)),
 			mforms(xalExpandModules(nforms)),
 			tforms(xalT9cDesugar(mforms)),
-			forms(xalExpandThreadForms(tforms)),
+			forms1(xalExpandThreadForms(tforms)),
+			forms(func() any { if (roots == nil) { return alCons(true, forms1) }; return xalRootsPrune(forms1, roots) }()),
 			pinfo(xalVerifyPurityAndParse(forms)),
 		),
 		func() any {
@@ -3949,7 +4100,8 @@ func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 		alEqual(hn, "fxor") ||
 		alEqual(hn, "fxxor") ||
 		alEqual(hn, "fxshl") ||
-		alEqual(hn, "fxshr")) {
+		alEqual(hn, "fxshr") ||
+		alEqual(hn, "fxmulhi")) {
 		if (alEq(alAt(ctx, 6), alSym("check")) && (!alTruthy(xalT9cAllKnownP(atys)))) {
 			return nil
 		} else {

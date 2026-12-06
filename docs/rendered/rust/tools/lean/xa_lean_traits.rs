@@ -60,28 +60,31 @@ fn xal_t9c_operand_op_p(hn: String) -> bool {
                                 (
                                     (hn == "fxshr") ||
                                     (
-                                        (hn == "fx=") ||
+                                        (hn == "fxmulhi") ||
                                         (
-                                            (hn == "fx<") ||
+                                            (hn == "fx=") ||
                                             (
-                                                (hn == "fx>") ||
+                                                (hn == "fx<") ||
                                                 (
-                                                    (hn == "fx<=") ||
+                                                    (hn == "fx>") ||
                                                     (
-                                                        (hn == "fx>=") ||
+                                                        (hn == "fx<=") ||
                                                         (
-                                                            (hn == "+") ||
+                                                            (hn == "fx>=") ||
                                                             (
-                                                                (hn == "-") ||
+                                                                (hn == "+") ||
                                                                 (
-                                                                    (hn == "*") ||
+                                                                    (hn == "-") ||
                                                                     (
-                                                                        (hn == "<") ||
+                                                                        (hn == "*") ||
                                                                         (
-                                                                            (hn == ">") ||
+                                                                            (hn == "<") ||
                                                                             (
-                                                                                (hn == "<=") ||
-                                                                                ((hn == ">=") || ((hn == "cat") || ((hn == "string-append") || (hn == "string-length"))))
+                                                                                (hn == ">") ||
+                                                                                (
+                                                                                    (hn == "<=") ||
+                                                                                    ((hn == ">=") || ((hn == "cat") || ((hn == "string-append") || (hn == "string-length"))))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )

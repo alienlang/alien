@@ -728,6 +728,8 @@ def xal_aval_type_pred_fn(ty, tenv):
                 return "aIsI32Vec"
             elif al_equal(s, "u8-vec"):
                 return "aIsU8Vec"
+            elif al_equal(s, "strbuf"):
+                return "aIsStrbuf"
             elif ((not (smap is None)) and (ty in smap)):
                 return xal_struct_guard_pred(ty, smap.get(ty))
             elif ((not (dmap is None)) and (ty in dmap)):
@@ -1044,7 +1046,7 @@ def xal_builtin_unary(op):
     elif al_equal(__xar_case_k, sym("u8-vecp")):
         return "aU8VecP"
     else:
-        return None
+        return xal_bytes_builtin_unary(op)
 
 # Maps 2-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
 def xal_builtin_binary(op):
@@ -1069,6 +1071,8 @@ def xal_builtin_binary(op):
         return "aFxShl"
     elif al_equal(__xar_case_k, sym("fxshr")):
         return "aFxShr"
+    elif al_equal(__xar_case_k, sym("fxmulhi")):
+        return "aFxMulHi"
     elif al_equal(__xar_case_k, sym("<")):
         return "aLt"
     elif al_equal(__xar_case_k, sym(">")):
@@ -1148,7 +1152,7 @@ def xal_builtin_binary(op):
     elif al_equal(__xar_case_k, sym("u8-vec-ref")):
         return "aU8VecRef"
     else:
-        return None
+        return xal_bytes_builtin_binary(op)
 
 # Maps 3-argument typed-vector Alien builtins to their Lean `AVal` prelude function names.
 def xal_builtin_ternary(op):
@@ -1338,7 +1342,7 @@ def xal_emit_expr_primitives(hd, args, nf, int_vars, tenv, bvars):
     elif (al_eq(hd, sym("string-append")) or al_eq(hd, sym("cat"))):
         es = xal_emit_expr_list(args, nf, int_vars, tenv, bvars, None)
         if (es is None):
-            return "(AVal.str \"\")"
+            return "(AVal.str [])"
         elif (tail(es) is None):
             return head(es)
         else:
@@ -1416,7 +1420,7 @@ def xal_emit_expr(expr, nf, int_vars, tenv, bvars):
     elif numberp(expr):
         return ("(AVal.int " + xal_lean_int(expr) + ")")
     elif stringp(expr):
-        return ("(AVal.str " + xal_lean_str(expr) + ")")
+        return ("(AVal.str " + xal_lean_bytes(expr) + ")")
     elif symbolp(expr):
         if ((not (int_vars is None)) and al_truthy(member(expr, int_vars))):
             return ("(AVal.int " + xal_lean_var(expr) + ")")
@@ -1461,6 +1465,8 @@ def xal_fx_bin_int_fn(op):
         return "aFxShlInt"
     elif al_equal(__xar_case_k, sym("fxshr")):
         return "aFxShrInt"
+    elif al_equal(__xar_case_k, sym("fxmulhi")):
+        return "aFxMulHiInt"
     else:
         return None
 
@@ -1927,7 +1933,10 @@ def xal_kind_lean_type_inner(k, top_p):
     elif (al_eq(k, sym("bool")) or al_eq(k, sym("tbool"))):
         return "Bool"
     elif al_eq(k, sym("str")):
-        return "String"
+        if al_truthy(top_p):
+            return "List UInt8"
+        else:
+            return "(List UInt8)"
     elif al_eq(k, sym("aval")):
         return "AVal"
     elif (al_eq(k, sym("i64vec")) or al_eq(k, sym("i32vec")) or al_eq(k, sym("u8vec"))):
@@ -1997,7 +2006,10 @@ def xal_type_to_lean_inner(ty, tpset, smap, dmap, top_p):
             elif al_equal(s, "bool"):
                 return "Bool"
             elif (al_equal(s, "str") or al_equal(s, "string")):
-                return "String"
+                if al_truthy(top_p):
+                    return "List UInt8"
+                else:
+                    return "(List UInt8)"
             elif (al_equal(s, "f64") or al_equal(s, "float")):
                 return "Float"
             elif (al_equal(s, "i64-vec") or al_equal(s, "i32-vec") or al_equal(s, "u8-vec")):
