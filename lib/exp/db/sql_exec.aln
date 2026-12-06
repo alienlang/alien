@@ -1,7 +1,8 @@
 ;;; PostgreSQL-facing SQL adaptations for the bounded exp.sql relational executor.
 (module exp.db.sql_exec
   (export sql-command SqlCommand sqlcommand-stmt sqlcommand-body sqlcommand-returning
-    sql-index-ddls sql-index-ddls-for sql-index-ddl sql-index-known-p sql-record-index sql-create-table sql-hidden-table-p sql-guard-write
+    sql-index-ddls sql-index-ddls-for sql-index-ddl sql-index-known-p sql-table-has-index-p
+    sql-record-index sql-create-table sql-hidden-table-p sql-guard-write
     sql-normalize pg-select-text sql-param-count sql-returning-query sql-describe-query)
   (import result :as res)
   (import exp.sql :as sql)
@@ -74,14 +75,53 @@
   ;; Hide SQL implementation metadata from projected tables and PostgreSQL catalogs.
   (def sql-hidden-table-p ((name str)) -> bool (equal (string-downcase name) (catalog-name)))
 
-  ;; Reserve a write-set key outside the native row key namespace, per SQL target table.
-  ;; SQL writes and CREATE INDEX share the key, including writers with older snapshots.
-  (def sql-guard-write ((tx st/DbTxn) (name str)) -> st/DbTxn
+  ;; True when any row in rows is a SQL index targeting lowercased table name target-lc.
+  (def- table-has-index-loop ((rows (list dbt/DbRow)) (target-lc str)) -> bool
+    (cond
+      ((null rows) nil)
+      ((match (dbt/dbrow-vals (car rows))
+         ((vec _ _ (dbt/DbText tbl) _ _) (equal (string-downcase tbl) target-lc))
+         (_ nil)) t)
+      (t (table-has-index-loop (cdr rows) target-lc))))
+
+  ;; True when snap defines any durable SQL index on table name (O(1) false when no SQL indexes exist).
+  (def sql-table-has-index-p ((snap st/DbSnap) (name str)) -> bool
+    (let ((id (get (st/dbsnap-name-to-id snap) (catalog-name))))
+      (and (not (null id))
+           (table-has-index-loop (st/db-snap-all-rows snap id) (string-downcase name)))))
+
+  ;; Always reserve the per-table write-set guard key in tx.
+  (def- force-guard-write ((tx st/DbTxn) (name str)) -> st/DbTxn
     (let ((keys (st/dbtxn-touched-keys tx)))
       (if (null keys) tx
         (st/make-dbtxn (st/dbtxn-base-snap tx) (st/dbtxn-staging-snap tx) (st/dbtxn-ops tx)
           (put keys (cat "sql-table:" (string-downcase name)) t) (st/dbtxn-touched-tables tx)
           (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx)))))
+
+  ;; Resolve a table's numeric ID case-insensitively in snap's name-to-id map, or -1 if absent.
+  (def- find-table-id-ci ((m (map str i64)) (names (list str)) (target-lc str)) -> i64
+    (cond
+      ((null names) -1)
+      ((equal (string-downcase (car names)) target-lc) (get m (car names)))
+      (t (find-table-id-ci m (cdr names) target-lc))))
+
+  ;; Reserve both the per-table write guard and the symmetric CREATE INDEX fence key for target table name.
+  (def- guard-index-create ((tx st/DbTxn) (name str)) -> st/DbTxn
+    (let* ((tx1 (force-guard-write tx name))
+           (keys (st/dbtxn-touched-keys tx1))
+           (m (st/dbsnap-name-to-id (st/dbtxn-staging-snap tx1)))
+           (tid (find-table-id-ci m (map-keys m) (string-downcase name))))
+      (if (or (null keys) (fx< tid 0)) tx1
+        (st/make-dbtxn (st/dbtxn-base-snap tx1) (st/dbtxn-staging-snap tx1) (st/dbtxn-ops tx1)
+          (put keys (cat "sql-idx-create:" (str tid)) t) (st/dbtxn-touched-tables tx1)
+          (st/dbtxn-lease-id tx1) (st/dbtxn-lease-deadline tx1)))))
+
+  ;; Reserve a per-table write-set guard key when the table has a durable SQL index (unindexed tables use row-level
+  ;; SI conflict keys plus db-commit-si CREATE INDEX fencing, avoiding false conflicts on disjoint primary keys).
+  (def sql-guard-write ((tx st/DbTxn) (name str)) -> st/DbTxn
+    (if (sql-table-has-index-p (st/dbtxn-staging-snap tx) name)
+      (force-guard-write tx name)
+      tx))
 
   ;; Pick a table ID without assuming IDs in an imported snapshot are contiguous.
   (def- free-table-id ((snap st/DbSnap) (id i64)) -> i64
@@ -178,9 +218,9 @@
   (def- free-index-pk ((rows (map i64 dbt/DbRow)) (pk i64)) -> i64
     (if (has rows pk) (free-index-pk rows (fx+ pk 1)) pk))
 
-  ;; Register a validated SQL definition in the same transaction as its target write guard.
+  ;; Register a validated SQL definition in the same transaction as its target write guard and index fence.
   (def sql-record-index ((tx st/DbTxn) (name str) (table str) (col str) (uniq bool)) -> (res/Result st/DbTxn dbt/DbErr)
-    (match (ensure-catalog (sql-guard-write tx table))
+    (match (ensure-catalog (guard-index-create tx table))
       ((res/Err e) (res/Err e))
       ((res/Ok tx2)
        (let* ((snap (st/dbtxn-staging-snap tx2))

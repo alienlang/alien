@@ -4,9 +4,10 @@
 ;;; handles are independent. NULL is checked; foreign, stale and double-closed
 ;;; pointers are outside the contract. Close every handle before unloading the library.
 ;;;
-;;; Table IDs: 0..31. Each table holds at most 256 rows. A handle supports 64
-;;; subscriptions for its lifetime, with 1-based IDs. Keys, values and query args
-;;; are full signed C int64_t. Query kinds and (result_i64, result_aux) pairs:
+;;; Table IDs: 0..31. Each table holds at most 256 rows. A handle supports up to 64
+;;; active subscriptions at a time, with 1-based IDs; unsubscribed slots are reused
+;;; by subsequent react-subscribe-table calls (callers must not retain stale IDs).
+;;; Keys, values and query args are full signed C int64_t. Query kinds and (result_i64, result_aux) pairs:
 ;;;   1: lookup key arg1 (arg2 ignored)    -> (value, 1) or (0, 0) if missing
 ;;;   2: count values in [arg1, arg2]     -> (count, 0)
 ;;;   3: sum values in [arg1, arg2]       -> (low, high) of an exact signed 128-bit sum
@@ -29,11 +30,11 @@
 ;;; successful no-op, and the next export can reset the error.
 
 (module exp.db.embed_reactive
-  (export react-open react-close react-subscribe-table react-put-i64 react-del
+  (export react-open react-close react-subscribe-table react-unsubscribe react-put-i64 react-del
           react-poll-dirty react-result-i64 react-result-aux react-version
           react-revision react-dirty-mask)
 
-  ;; Header byte offsets: revision=0, dirty mask=8, subscription count=16.
+  ;; Header byte offsets: revision=0, dirty mask=8, active subscription count=16.
   ;; Subscription offsets: table ID=0, next ID=8, kind=16, arg1=24, arg2=32,
   ;; live low/aux=40/48, published low/aux=56/64, live/published version=72/80.
   ;; Table offsets: row count=0, subscription head=8, pending count=16, dense
@@ -78,9 +79,10 @@
   (def- table-ok? ((h int) (id i64)) -> bool
     (and (not (ffi-ptr-null? h)) (fx>= id 0) (fx< id (tables))))
 
-  ;; Rejects invalid IDs before any access to a subscription record.
+  ;; Rejects invalid or unsubscribed IDs before any access to a subscription record.
   (def- sub-ok? ((h int) (id i64)) -> bool !ffi
-    (and (not (ffi-ptr-null? h)) (fx> id 0) (<= id (ffi-read-i64 h 16))))
+    (and (not (ffi-ptr-null? h)) (fx> id 0) (fx<= id (subscriptions))
+         (fx> (meta h (fx+ (sub-offset id) 16)) 0)))
 
   ;; Loads a bounded metadata word; row keys, values and low result words use int.
   (def- meta ((h int) (off i64)) -> i64 !ffi
@@ -129,11 +131,19 @@
         (let ((total (aggregate h (fx+ (row-offset table 0) 8) n kind a b 0)))
           (if (fx= kind 3) (split-sum total) (values total 0))))))
 
-  ;; Links a fully initialized subscription and publishes its initial snapshot.
+  ;; Finds the lowest unused 1-based subscription slot (kind == 0), or -2 when all 64 slots are active.
+  (def- find-free-sub ((h int) (id i64)) -> i64 !ffi
+    (cond
+      ((fx> id (subscriptions)) -2)
+      ((fx= (meta h (fx+ (sub-offset id) 16)) 0) id)
+      (t (find-free-sub h (fx+ id 1)))))
+
+  ;; Links a fully initialized subscription into slot id and publishes its initial snapshot.
   (def- add-sub ((h int) (id i64) (tid i64) (kind i64) (a int) (b int)) -> i64 !ffi
     (let* ((table (table-offset tid))
            (off (sub-offset id))
-           (head (meta h (fx+ table 8))))
+           (head (meta h (fx+ table 8)))
+           (active (meta h 16)))
       (bind (value aux) (initial-result h table kind a b)
         (ffi-write-i64 h off tid)
         (ffi-write-i64 h (fx+ off 8) head)
@@ -144,17 +154,51 @@
         (ffi-write-i64 h (fx+ off 48) aux)
         (ffi-write-i64 h (fx+ off 56) value)
         (ffi-write-i64 h (fx+ off 64) aux)
+        (ffi-write-i64 h (fx+ off 72) 0)
+        (ffi-write-i64 h (fx+ off 80) 0)
         (ffi-write-i64 h (fx+ table 8) id)
-        (ffi-write-i64 h 16 id)
+        (ffi-write-i64 h 16 (fx+ active 1))
         id)))
 
-  ;; Registers one table query without changing revision or dirtiness.
+  ;; Registers one table query in the lowest free slot without changing revision or dirtiness.
   (def react-subscribe-table ((h int) (tid i64) (kind i64) (a int) (b int)) -> i64 !ffi
     (if (and (table-ok? h tid) (fx>= kind 1) (fx<= kind 3)
              (signed-word? a) (signed-word? b) (or (fx= kind 1) (<= a b)))
-      (let ((n (meta h 16)))
-        (if (fx>= n (subscriptions)) -2 (add-sub h (fx+ n 1) tid kind a b)))
+      (let ((slot (find-free-sub h 1)))
+        (if (fx< slot 0) -2 (add-sub h slot tid kind a b)))
       -1))
+
+  ;; Walks a table's subscription chain to unlink target id from its predecessor.
+  (def- unlink-sub ((h int) (prev-next-off i64) (cur i64) (target i64) (next i64)) -> i64 !ffi
+    (cond
+      ((fx= cur 0) 0)
+      ((fx= cur target) (ffi-write-i64 h prev-next-off next) 1)
+      (t (let ((cur-next-off (fx+ (sub-offset cur) 8)))
+           (unlink-sub h cur-next-off (meta h cur-next-off) target next)))))
+
+  ;; Removes an active subscription, updates table pending/dirty metadata, and frees its slot for reuse.
+  (def react-unsubscribe ((h int) (id i64)) -> i64 !ffi
+    (if (not (sub-ok? h id)) -1
+      (let* ((off (sub-offset id))
+             (tid (meta h off))
+             (table (table-offset tid))
+             (next (meta h (fx+ off 8)))
+             (was-dirty (not (fx= (meta h (fx+ off 72)) (meta h (fx+ off 80)))))
+             (active (meta h 16)))
+        (unlink-sub h (fx+ table 8) (meta h (fx+ table 8)) id next)
+        (if was-dirty
+          (let* ((pending-off (fx+ table 16))
+                 (pending (fx- (meta h pending-off) 1))
+                 (mask (meta h 8))
+                 (new-mask (if (fx= pending 0) (fxxor mask (fxshl 1 tid)) mask)))
+            (ffi-write-i64 h pending-off pending)
+            (ffi-write-i64 h 8 new-mask)
+            0)
+          0)
+        (ffi-write-i64 h (fx+ off 8) 0)
+        (ffi-write-i64 h (fx+ off 16) 0)
+        (ffi-write-i64 h 16 (fx- active 1))
+        1)))
 
   ;; A staged write set contains only results that really changed. It has no
   ;; foreign pointers and is discarded before returning to the host.
@@ -305,6 +349,7 @@
   (export-c "alndb_react_close" react-close ((handle c-ptr)) -> void)
   (export-c "alndb_react_subscribe_table" react-subscribe-table
     ((handle c-ptr) (table_id i32) (query_kind i32) (arg1 int) (arg2 int)) -> i32)
+  (export-c "alndb_react_unsubscribe" react-unsubscribe ((handle c-ptr) (sub_id i32)) -> i32)
   (export-c "alndb_react_put_i64" react-put-i64 ((handle c-ptr) (table_id i32) (pk int) (val int)) -> i32)
   (export-c "alndb_react_del" react-del ((handle c-ptr) (table_id i32) (pk int)) -> i32)
   (export-c "alndb_react_poll_dirty" react-poll-dirty ((handle c-ptr) (sub_id i32)) -> i32)

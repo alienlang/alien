@@ -756,15 +756,47 @@
       ((has m (car ks)) t)
       (t (keys-overlap-p (cdr ks) m))))
 
-  ;; Check whether staged write keys overlap any committed entry with tx_id > base_tx.
-  (def- hist-conflict-p ((hist (list CommitHistEntry)) (base-tx i64) (staged-ks (list str))) -> bool
+  ;; Extract "<tid>:" row-key prefixes for every "sql-idx-create:<tid>" marker staged in tx.
+  (def- idx-create-prefixes ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (if (and (fx> (len k) 15) (string-eq-at k 0 "sql-idx-create:"))
+          (idx-create-prefixes (cdr ks) (cons (cat (sub k 15 (len k)) ":") acc))
+          (idx-create-prefixes (cdr ks) acc)))))
+
+  ;; Build "sql-idx-create:<tid>" fence keys for every table ID touched by tx.
+  (def- tid-idx-keys ((tids (list i64)) (acc (list str))) -> (list str)
+    (if (null tids)
+      acc
+      (tid-idx-keys (cdr tids) (cons (cat "sql-idx-create:" (str (car tids))) acc))))
+
+  ;; True when any string in eks starts with prefix pfx.
+  (def- any-key-has-prefix-p ((eks (list str)) (pfx str)) -> bool
+    (cond
+      ((null eks) nil)
+      ((string-eq-at (car eks) 0 pfx) t)
+      (t (any-key-has-prefix-p (cdr eks) pfx))))
+
+  ;; True when any prefix in pfxs matches any key in eks.
+  (def- prefixes-overlap-keys-p ((pfxs (list str)) (eks (list str))) -> bool
+    (cond
+      ((null pfxs) nil)
+      ((any-key-has-prefix-p eks (car pfxs)) t)
+      (t (prefixes-overlap-keys-p (cdr pfxs) eks))))
+
+  ;; Check whether staged write keys or table-level CREATE INDEX fences overlap any commit with tx_id > base_tx.
+  (def- hist-conflict-p ((hist (list CommitHistEntry)) (base-tx i64) (staged-ks (list str))
+                         (idx-keys (list str)) (idx-pfxs (list str))) -> bool
     (if (null hist)
       nil
       (let ((e (car hist)))
         (cond
           ((fx<= (commithistentry-tx-id e) base-tx) nil)
           ((keys-overlap-p staged-ks (commithistentry-keys e)) t)
-          (t (hist-conflict-p (cdr hist) base-tx staged-ks))))))
+          ((and (not (null idx-keys)) (keys-overlap-p idx-keys (commithistentry-keys e))) t)
+          ((and (not (null idx-pfxs)) (prefixes-overlap-keys-p idx-pfxs (map-keys (commithistentry-keys e)))) t)
+          (t (hist-conflict-p (cdr hist) base-tx staged-ks idx-keys idx-pfxs))))))
 
   ;; Verify every accessed table retains its exact base schema_version in current-snap.
   (def- schema-versions-match-p ((cur DbSnap) (tt (map i64 i64)) (tids (list i64))) -> bool
@@ -806,7 +838,12 @@
               (res/Err (dbt/DbErrHistoryPruned "SI conflict history pruned past base_tx")))
              ((not (schema-versions-match-p (dbengine-snap eng) tt (map-keys tt)))
               (res/Err (dbt/DbErrConflict "schema version changed during SI txn")))
-             ((hist-conflict-p (dbengine-history eng) base-tx (map-keys tkeys))
+             ((let* ((hist (dbengine-history eng))
+                     (has-newer (and (not (null hist)) (fx> (commithistentry-tx-id (car hist)) base-tx))))
+                (and has-newer
+                     (let ((ks (map-keys tkeys)))
+                       (hist-conflict-p hist base-tx ks (tid-idx-keys (map-keys tt) nil)
+                                        (idx-create-prefixes ks nil)))))
               (res/Err (dbt/DbErrConflict "write-write conflict detected (First-Committer-Wins SI)")))
              (t
               (match (apply-ops-loop (dbengine-snap eng) ops-ord)
