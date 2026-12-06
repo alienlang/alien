@@ -2886,6 +2886,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
         "tests/exp_trees_test.aln",
+        "tests/exp_combopt_test.aln",
+        "tests/exp_combopt_edge_test.aln",
+        "tests/exp_combopt_milp_review_test.aln",
         "tests/exp_flatbuffers_test.aln",
         "tests/exp_arrow_ipc_test.aln",
         "tests/exp_arrow_ipc_hostile_test.aln",
@@ -3535,6 +3538,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-stats-trees-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-combopt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["combopt"]),
             EnvS,
             Wd,
             nil

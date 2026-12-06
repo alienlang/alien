@@ -1804,6 +1804,7 @@
                         "tests/exp_sqlite_test.aln" "tests/exp_sqlite_scale_test.aln" "tests/exp_sqlite_oracle_test.aln"
                         "tests/exp_git_test.aln" "tests/exp_git_scale_test.aln" "tests/exp_git_oracle_test.aln"
                         "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln" "tests/exp_trees_test.aln"
+                        "tests/exp_combopt_test.aln" "tests/exp_combopt_edge_test.aln" "tests/exp_combopt_milp_review_test.aln"
                         "tests/exp_flatbuffers_test.aln" "tests/exp_arrow_ipc_test.aln" "tests/exp_arrow_ipc_hostile_test.aln"
                         "tests/exp_arrow_ipc_oracle_test.aln" "tests/exp_arrow_ipc_scale_test.aln" "tests/exp_arrow_ipc_regress_test.aln"
                         "tests/exp_pdf_test.aln" "tests/exp_pdf_hostile_test.aln" "tests/exp_pdf_oracle_test.aln" "tests/exp_pdf_scale_test.aln"
@@ -2007,6 +2008,8 @@
     (xrt-cmd-job "exp-flatbuffers-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "flatbuffers")) env-s wd nil)
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
+    (xrt-cmd-job "exp-combopt-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "combopt")) env-s wd nil)
     (xrt-cmd-job "exp-arrow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "arrow")) env-s wd nil)
     (xrt-cmd-job "exp-pdf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pdf")) env-s wd nil)
     (xrt-cmd-job "exp-fft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fft")) env-s wd nil)

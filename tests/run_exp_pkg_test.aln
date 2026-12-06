@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -148,6 +148,8 @@
 ;;;   fft      exp.fft zero-caps strict compile, pure FFT/IFFT/RFFT/Bluestein/2D-FFT/Convolve/Windows/STFT suite (-O1/-O2/GC64K, AArch64 under qemu), and live NumPy differential oracle ([SKIP] without numpy).
 ;;;   linalg   exp.linalg and exp.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
 ;;;   stats    exp.stats / exp.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
+;;;   combopt  exp.flow, exp.assign, and exp.milp strict zero-caps compiles, certificate and exhaustive oracles,
+;;;            60,000 rejection cases in every mode including AArch64, and optional live SciPy assignment parity.
 ;;;   trees    exp.trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
 ;;;   binfmt   exp.{binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/exp_binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
 ;;;   bpe      exp.bpe, exp.bpe_pretok and exp.wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
@@ -2397,6 +2399,54 @@
     (run-pure-a64 repo-dir alien tmp-dir "exp_stats_r85" "tests/exp_stats_r85_regress_test.aln")
     (run-stats-oracle repo-dir alien tmp-dir)))
 
+;; Runs strict standalone compile checks and certificate/validation suites, plus optional SciPy parity.
+(def run-combopt (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-combopt-modules repo-dir alien tmp-dir (list "combopt_limits" "assign_dyadic" "assign_kernel" "assign" "flow_core" "flow_match" "flow_cost" "flow"
+      "milp_exact" "milp_tableau" "milp_lp" "milp_discrete" "milp"))
+    (run-modes repo-dir alien "combopt certificates and exhaustive oracles" "tests/exp_combopt_test.aln"
+      (list "--strict-types" "--caps" "none") "parity=2388295568:2875258816 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_combopt" "tests/exp_combopt_test.aln"
+      "parity=2388295568:2875258816 ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "combopt 60,000-trial rejection corpus" "tests/exp_combopt_edge_test.aln"
+      (list "--strict-types" "--caps" "none") "COMBOPT_EDGE_OK" (all-modes))
+    (run-modes repo-dir alien "combopt MILP numerical review (11 cases)" "tests/exp_combopt_milp_review_test.aln"
+      (list "--strict-types" "--caps" "none") "COMBOPT_MILP_REVIEW_OK" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_combopt_milp_review" "tests/exp_combopt_milp_review_test.aln")
+    (run-pure-a64 repo-dir alien tmp-dir "exp_combopt_edge" "tests/exp_combopt_edge_test.aln")
+    (run-marker-check repo-dir "combopt 20-city Held-Karp"
+      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "tests/exp_combopt_edge_test.aln"
+        "--run" "main-tsp20") nil "COMBOPT_TSP20_OK")
+    (run-combopt-scipy repo-dir alien tmp-dir)))
+
+;; Checks that internal shards as well as public facades compile without capabilities.
+(def run-combopt-modules (repo-dir alien tmp-dir modules tally) (!io !exec)
+  (if (null modules) tally
+    (let* ((name (car modules))
+           (next (run-marker-check repo-dir (cat "exp." name " strict and pure")
+                   (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file"
+                     (cat "lib/exp/" name ".aln") "--bin" (sh/path-join tmp-dir (cat "combopt_" name))) nil nil tally)))
+      (run-combopt-modules repo-dir alien tmp-dir (cdr modules) next))))
+
+;; Runs SciPy only as an optional independent oracle, never as a solver dependency.
+(def run-combopt-scipy (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (let* ((configured (env-nonempty-nil "ALIEN_PYTHON_BIN"))
+         (python (if (null configured) (sh/which "python3") configured)))
+    (cond
+      ((or (null python) (not (sh/exec-p python))) (progn (print "[SKIP] combopt SciPy oracle: python3 not found") tally))
+      (t (let* ((r (sh/exec-in-dir repo-dir (list (cons "OPENBLAS_NUM_THREADS" "1"))
+                     (list python "bench/combopt/baseline.py" "scipy-oracle") ""))
+                (file (sh/path-join tmp-dir "combopt_scipy.aln")))
+           (cond
+             ((fx= (at r 0) 77) (progn (print "[SKIP] combopt SciPy oracle: scipy.optimize not available") tally))
+             ((not (fx= (at r 0) 0)) (progn (print (cat "[FAIL] SciPy oracle generator: " (at r 2)))
+                                        (cons (car tally) (fx+ (cdr tally) 1))))
+             (t (write-file file (at r 1))
+                (run-marker-check repo-dir "assignment vs live scipy.optimize"
+                  (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" file "--run" "main")
+                  nil "COMBOPT_SCIPY_OK" tally))))))))
+
 ;; Runs the pure tree and clustering checks on x86-64 and AArch64.
 (def run-trees (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -2880,7 +2930,8 @@
          (t56 (if (or all-p (equal section "fft")) (run-fft repo-dir alien tmp-dir t55) t55))
          (t57 (if (or all-p (equal section "linalg")) (run-linalg repo-dir alien tmp-dir t56) t56))
          (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57) t57))
-         (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58) t58))
+         (t58b (if (or all-p (equal section "combopt")) (run-combopt repo-dir alien tmp-dir t58) t58))
+         (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58b) t58b))
          (t60 (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59))
          (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60) t60))
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
@@ -3164,7 +3215,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt"))
 
 ;; True iff every section argument in xs is a recognized section name.
@@ -3237,7 +3288,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
