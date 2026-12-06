@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 83 fns, 8 structs | 27 effectful]
+// [Alien pure view (ts) | 86 fns, 8 structs | 29 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -60,24 +60,39 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as crdt from "./acr_crdt";
 
 export namespace acr_swim {
-  // export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
+  // export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimstatus, swimphase, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
+
+  /** Membership state of one node; a closed union so member dispatch is exhaustive and typo-proof. */
+  export type SwimStatus = "alive" | "suspect" | "dead";
+
+  /** Failure-detector probe phase: no probe in flight, awaiting a direct ACK, or awaiting an indirect ACK. */
+  export type SwimPhase = "idle" | "direct" | "indirect";
+
+  /** Positive protocol timing in milliseconds (a zero period or timeout would spin the detector). */
+  export type SwimMs = bigint /* refine ms: (> ms 0) */;
+
+  /** Non-negative peer count for indirect-probe helpers and gossip fanout. */
+  export type SwimFanout = bigint /* refine k: (>= k 0) */;
+
+  /** Admissible incarnation number in [0, 2^60 - 1] (see swim-incarnation-max). */
+  export type SwimInc = bigint /* refine n: (and (>= n 0) (<= n 1152921504606846975)) */;
 
   /** Tunable SWIM failure-detector and gossip protocol timings (milliseconds and fanout counts). */
   export interface SwimConfig {
-    readonly periodMs: bigint;
-    readonly ackTimeoutMs: bigint;
-    readonly indirectTimeoutMs: bigint;
-    readonly suspectTimeoutMs: bigint;
-    readonly indirectK: bigint;
-    readonly gossipFanout: bigint;
+    readonly periodMs: SwimMs;
+    readonly ackTimeoutMs: SwimMs;
+    readonly indirectTimeoutMs: SwimMs;
+    readonly suspectTimeoutMs: SwimMs;
+    readonly indirectK: SwimFanout;
+    readonly gossipFanout: SwimFanout;
   }
 
   /** Membership table record; since-ns is when it entered SUSPECT or DEAD (0 while ALIVE). */
   export interface SwimMember {
     readonly id: string;
     readonly nodePid: Pid<SwimMsg>;
-    readonly status: string;
-    readonly incarnation: bigint;
+    readonly status: SwimStatus;
+    readonly incarnation: SwimInc;
     readonly sinceNs: bigint;
   }
 
@@ -89,9 +104,9 @@ export namespace acr_swim {
     readonly incarnation: bigint;
   }
 
-  /** Active failure-detector probe tracking (phase is 'idle, 'direct, or 'indirect). */
+  /** Active failure-detector probe tracking for the current probe phase. */
   export interface SwimProbe {
-    readonly phase: string;
+    readonly phase: SwimPhase;
     readonly seq: bigint;
     readonly targetId: string;
     readonly targetPid: Pid<SwimMsg> | null;
@@ -284,17 +299,48 @@ export namespace acr_swim {
     }
   }
 
-  /** Map SWIM member status symbol to precedence rank (alive < suspect < dead), -1 if unknown. */
+  /** Narrow a wire rumor status into SwimStatus, or nil for an unknown status (such rumors are ignored). */
   // local
-  function statusRank(st: string): bigint {
-    if (al_eq(st, sym("dead"))) {
-      return 2n;
-    } else if (al_eq(st, sym("suspect"))) {
-      return 1n;
-    } else if (al_eq(st, sym("alive"))) {
-      return 0n;
-    } else {
-      return -1n;
+  function rumorStatus(st: string): SwimStatus | null {
+    switch (st) {
+      case sym("alive"):
+      {
+        return sym("alive");
+      }
+      case sym("suspect"):
+      {
+        return sym("suspect");
+      }
+      case sym("dead"):
+      {
+        return sym("dead");
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+
+  /** Precedence rank of a member status (alive < suspect < dead) for equal-incarnation merges. */
+  // local
+  function statusRank(st: SwimStatus): bigint {
+    switch (st) {
+      case sym("alive"):
+      {
+        return 0n;
+      }
+      case sym("suspect"):
+      {
+        return 1n;
+      }
+      case sym("dead"):
+      {
+        return 2n;
+      }
+      default: {
+        return null;
+      }
     }
   }
 
@@ -514,14 +560,23 @@ export namespace acr_swim {
   // local
   /** @caps !actors */
   function applyRumor(st: SwimState, r: SwimRumor, now: bigint): SwimState {
+    const rst = rumorStatus(swimrumorStatus(r));
+    const rinc = swimrumorIncarnation(r);
+    if (((rst === null) || (rinc < 0n) || (rinc > swimIncarnationMax()))) {
+      return st;
+    } else {
+      return applyKnownRumor(st, r, rst, rinc, now);
+    }
+  }
+
+  /** Merge a rumor whose status and incarnation were already validated by apply-rumor. */
+  // local
+  /** @caps !actors */
+  function applyKnownRumor(st: SwimState, r: SwimRumor, rst: SwimStatus, rinc: SwimInc, now: bigint): SwimState {
     const myId = swimstateId(st);
     const rid = swimrumorId(r);
     const rpid = swimrumorNodePid(r);
-    const rst = swimrumorStatus(r);
-    const rinc = swimrumorIncarnation(r);
-    if (((rinc < 0n) || (rinc > swimIncarnationMax()) || (statusRank(rst) < 0n))) {
-      return st;
-    } else if (al_equal(rid, myId)) {
+    if (al_equal(rid, myId)) {
       if (((!(al_eq(rst, sym("alive")))) &&
         (rinc >= swimstateIncarnation(st)) &&
         (rinc < swimIncarnationMax()))) {
@@ -707,6 +762,33 @@ export namespace acr_swim {
   }
 
   /**
+   * Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
+   * target at once when no helper (or no target pid) is available.
+   */
+  // local
+  /** @caps !actors */
+  function escalateDirectProbe(st: SwimState, pr: SwimProbe, now: bigint): SwimState {
+    const tid = swimprobeTargetId(pr);
+    const tpid = swimprobeTargetPid(pr);
+    const cfg = swimstateCfg(st);
+    const helpers = collectPeersLoop(mapKeys(swimstateMembers(st)), swimstateMembers(st), swimstateId(st), tid, true, null);
+    const picked = pickKMembers(helpers, swimconfigIndirectK(cfg), swimstateRng(st), null);
+    const chosen = head(picked);
+    if (((chosen === null) || (tpid === null))) {
+      return withProbe(markSuspect(st, tid, now), idleProbe());
+    } else {
+      sendToMembers(chosen, SwimPingReq(swimprobeSeq(pr), tid, tpid, swimstateMe(st), stateRumors(st)));
+      return withRng(withProbe(st, makeSwimprobe(
+        sym("indirect"),
+        swimprobeSeq(pr),
+        tid,
+        tpid,
+        al_wrap((now + msToNs(swimconfigIndirectTimeoutMs(cfg))))
+      )), tail(picked));
+    }
+  }
+
+  /**
    * Handle expired direct or indirect probe timers; an expired probe is always cleared, even when the
    * target is already SUSPECT, DEAD, or retired, so failure detection can never stall.
    */
@@ -714,32 +796,31 @@ export namespace acr_swim {
   /** @caps !actors */
   function checkProbeTimeout(st: SwimState, now: bigint): SwimState {
     const pr = swimstateProbe(st);
-    const ph = swimprobePhase(pr);
-    if (al_eq(ph, sym("idle"))) {
-      return st;
-    } else if ((now < swimprobeDeadlineNs(pr))) {
-      return st;
-    } else if (al_eq(ph, sym("direct"))) {
-      const tid = swimprobeTargetId(pr);
-      const tpid = swimprobeTargetPid(pr);
-      const cfg = swimstateCfg(st);
-      const helpers = collectPeersLoop(mapKeys(swimstateMembers(st)), swimstateMembers(st), swimstateId(st), tid, true, null);
-      const picked = pickKMembers(helpers, swimconfigIndirectK(cfg), swimstateRng(st), null);
-      const chosen = head(picked);
-      if (((chosen === null) || (tpid === null))) {
-        return withProbe(markSuspect(st, tid, now), idleProbe());
-      } else {
-        sendToMembers(chosen, SwimPingReq(swimprobeSeq(pr), tid, tpid, swimstateMe(st), stateRumors(st)));
-        return withRng(withProbe(st, makeSwimprobe(
-          sym("indirect"),
-          swimprobeSeq(pr),
-          tid,
-          tpid,
-          al_wrap((now + msToNs(swimconfigIndirectTimeoutMs(cfg))))
-        )), tail(picked));
+    const pending = al_bool((now < swimprobeDeadlineNs(pr)));
+    switch (swimprobePhase(pr)) {
+      case sym("idle"):
+      {
+        return st;
       }
-    } else {
-      return withProbe(markSuspect(st, swimprobeTargetId(pr), now), idleProbe());
+      case sym("direct"):
+      {
+        if (al_truthy(pending)) {
+          return st;
+        } else {
+          return escalateDirectProbe(st, pr, now);
+        }
+      }
+      case sym("indirect"):
+      {
+        if (al_truthy(pending)) {
+          return st;
+        } else {
+          return withProbe(markSuspect(st, swimprobeTargetId(pr), now), idleProbe());
+        }
+      }
+      default: {
+        return null;
+      }
     }
   }
 
@@ -1071,7 +1152,7 @@ export namespace acr_swim {
   }
 
   /** Phase of the active probe in st ('idle, 'direct, or 'indirect). */
-  export function swimStateProbePhase(st: SwimState): string {
+  export function swimStateProbePhase(st: SwimState): SwimPhase {
     return swimprobePhase(swimstateProbe(st));
   }
 
