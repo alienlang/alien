@@ -1518,7 +1518,8 @@
           (cond
             ((equal hn "trait") (xa-tr-lower-loop (cdr forms) ctx acc))
             ((equal hn "impl")
-             (let* ((r (cond
+             (let* ((_rt (xa-trmp-chk-rec-targets f ctx))
+                    (r (cond
                          ((xa-trmp-impl-form-p f ctx) (xa-trmp-lower-impl f ctx))
                          ((xa-tr-pimpl-form-p f) (xa-tr-lower-pimpl f ctx))
                          (t (xa-tr-lower-impl f ctx))))

@@ -234,12 +234,21 @@
     (cond
       ((equal (at h 0) 33) (error (cat "Type error: associated type " (cat adisp " cannot be bound to a unique type"))))
       ((equal h "quote") nil)
+      ((equal h "record") (xa-trat-bind-rec-kids x whole ivs))
       ((and (equal h "fn") (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
        (xa-append-fast (nth 1 x) (xa-trat-fn-tail (cdr (cdr x)))))
       ((or (xa-builtin-type-ctor-p h) (xa-sb-has-p (cat "ty:" h) ctx) (xa-sb-has-p (cat "tya:" h) ctx)
          (xa-sb-has-p (cat "at:" h) ctx))
        (cdr x))
       (t (xa-trat-undeclared whole (format-sexp (car x)))))))
+
+;; Wave-T15 A+B: type positions of a structural record binding `(record (:k T) ... [&open r])`: its field types
+;; (the field grammar checked by `xa-rec-parse`); a row variable must be one of the impl's own variables.
+(def xa-trat-bind-rec-kids (x whole ivs)
+  (let ((rv (xa-rec-p-row (xa-rec-parse x))))
+    (if (and (not (null rv)) (null (xa-str-in-list-p rv ivs)))
+      (xa-trat-undeclared whole rv)
+      (xa-rec-raw-field-types x))))
 
 ;; Type positions of a function type's tail `(R [effects])`: the return type, and each effect token of a
 ;; concrete effect list on its own (so `(!io !fs)` is read as effects, never as a unique type).
