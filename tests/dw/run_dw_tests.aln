@@ -29,6 +29,8 @@
 (import exp.dw.sql_parser)
 (import exp.dw.sql_bridge)
 (import exp.dw.codec_csv)
+(import exp.dw.codec_arrow)
+(import exp.dw.codec_parquet)
 (import exp.dw.ml_bridge)
 (import exp.dw.db_bridge)
 (import exp.dw.db_cdc_actor)
@@ -46,6 +48,9 @@
 
 (exp.dw.query_dsl/defquery-global-agg q1-staged ev-schema 0 3 5 4)
 (exp.dw.query_dsl/defquery-direct-group q2-staged ev-schema 2 5 16)
+;; Hygiene regression: user UDF binds names `acc` and `r` (formerly internal macro names!)
+(exp.dw.query_dsl/defquery-udf-filter-agg staged-udf-price ev-schema 0 3 5 4 acc r
+  (f64+ (f64* acc (f64 r)) (f64* 0.05 (f64* acc acc))))
 
 ;; Print test failure diagnostic and return 0/1 pass bit.
 (def check ((name str) (ok bool)) -> i64 (!io)
@@ -1075,7 +1080,82 @@
     (check "m2a-multiwriter-vacuum-stream-htap"
            (and upgrade-ok lease-ok stream-ok par-wr-ok htap-ok))))
 
-;; Run all M1a+M1b+M1c+M2a verification suites and exit 0 iff every suite passes.
+;; Helper: build N x D f32 embeddings + ids + cats for M2b Hybrid ANN_TOPK test.
+(def- m2b-fill-ann ((i i64) (n i64) (d i64) (j i64) (ids !i64-vec) (cats !i32-vec) (flat !f32-vec))
+                   -> (tuple i64-vec i32-vec f32-vec)
+  (cond
+    ((fx>= i n) (vec ids cats flat))
+    ((fx>= j d)
+     (m2b-fill-ann (fx+ i 1) n d 0 (i64-vec-set ids i (fx+ 1000 i)) (i32-vec-set cats i (fxmod i 4)) flat))
+    (t
+     (let ((v (if (and (fx= i 42) (fx= j 0)) 10.0 (f64* 0.01 (f64 (fxmod (fx+ i j) 7))))))
+       (m2b-fill-ann i n d (fx+ j 1) ids cats (f32-vec-set flat (fx+ (fx* i d) j) v))))))
+
+;; Suite 12: Wave 3 (M2b) pure-Alien Arrow IPC (File+Stream+LZ4) & Parquet (Uncompressed+LZ4_RAW+projection)
+;; round-trips, Hybrid IVF-Flat + exact SIMD ANN_TOPK filtered vector search, and compile-time UDF JIT.
+(def- test-m2b-codecs-ann-udf () -> i64 (!io !fs !fs-ro !try)
+  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (sc (ev-schema))
+         (dt (exp.dw.column/dw-build-table-from-rows sbbf-t sc
+               (exp.dw.schema/dw-pvec-from-list
+                 (list (exp.dw.schema/dw-pvec-from-list
+                         (list (exp.dw.schema/DwValI64 100) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 2)
+                               (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValF64 10.0)))
+                       (exp.dw.schema/dw-pvec-from-list
+                         (list (exp.dw.schema/DwValI64 200) (exp.dw.schema/DwValI64 2) (exp.dw.schema/DwValI32 4)
+                               (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValI32 5) (exp.dw.schema/DwValF64 20.0)))
+                       (exp.dw.schema/dw-pvec-from-list
+                         (list (exp.dw.schema/DwValI64 300) (exp.dw.schema/DwValI64 3) (exp.dw.schema/DwValI32 6)
+                               (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValF64 40.0)))))
+               0))
+         ;; 1. Pure-Alien Arrow IPC File (uncompressed & LZ4_FRAME) + Stream round-trip!
+         (af-ok (match (exp.dw.codec_arrow/dw-table->arrow-ipc-file dt nil)
+                  ((result/Err _) nil)
+                  ((result/Ok bs)
+                   (match (exp.dw.codec_arrow/dw-arrow-ipc->table sbbf-t "af" bs)
+                     ((result/Err _) nil)
+                     ((result/Ok dt2) (fx= (exp.dw.column/dwtable-total-rows dt2) 3))))))
+         (af-lz4-ok (match (exp.dw.codec_arrow/dw-table->arrow-ipc-file dt t)
+                      ((result/Err _) nil)
+                      ((result/Ok bs)
+                       (match (exp.dw.codec_arrow/dw-arrow-ipc->table sbbf-t "af_lz4" bs)
+                         ((result/Err _) nil)
+                         ((result/Ok dt2) (fx= (exp.dw.column/dwtable-total-rows dt2) 3))))))
+         (as-ok (match (exp.dw.codec_arrow/dw-table->arrow-ipc-stream dt nil)
+                  ((result/Err _) nil)
+                  ((result/Ok bs)
+                   (match (exp.dw.codec_arrow/dw-arrow-ipc->table sbbf-t "as" bs)
+                     ((result/Err _) nil)
+                     ((result/Ok dt2) (fx= (exp.dw.column/dwtable-total-rows dt2) 3))))))
+         ;; 2. Pure-Alien Parquet (UNCOMPRESSED & LZ4_RAW & column projection) round-trip!
+         (pq-ok (match (exp.dw.codec_parquet/dw-table->parquet dt (exp.dw.codec_parquet/PQ-CODEC-LZ4-RAW) 65536)
+                  ((result/Err _) nil)
+                  ((result/Ok pbs)
+                   (and (match (exp.dw.codec_parquet/dw-parquet->table sbbf-t "pq" pbs)
+                          ((result/Err _) nil)
+                          ((result/Ok dt2) (and (fx= (exp.dw.column/dwtable-total-rows dt2) 3)
+                                                (fx= (exp.dw.schema/dw-schema-col-count (exp.dw.column/dwtable-schema dt2)) 6))))
+                        (match (exp.dw.codec_parquet/dw-parquet->table-projected sbbf-t "pq_p" pbs (list "ts" "amt") nil)
+                          ((result/Err _) nil)
+                          ((result/Ok dt3) (and (fx= (exp.dw.column/dwtable-total-rows dt3) 3)
+                                                (fx= (exp.dw.schema/dw-schema-col-count (exp.dw.column/dwtable-schema dt3)) 2))))))))
+         ;; 3. Hybrid SIMD Exact & IVF-Flat Filtered ANN_TOPK + empty-dataset safety check!
+         (ann-d (m2b-fill-ann 0 128 16 0 (i64-vec-make 128 0) (i32-vec-make 128 0) (f32-vec-make 2048 0.0)))
+         (qvec (f32-vec-set (f32-vec-make 16 0.0) 0 1.0))
+         (ex-top (exp.dw.ml_bridge/dw-ann-exact-simd-topk (vec-ref ann-d 0) (vec-ref ann-d 1) (vec-ref ann-d 2) 16 2 2 qvec 3))
+         (ivf-idx (exp.dw.ml_bridge/dw-ann-ivf-build (vec-ref ann-d 0) (vec-ref ann-d 1) (vec-ref ann-d 2) 16 8))
+         (ivf-top (exp.dw.ml_bridge/dw-ann-ivf-topk-filtered ivf-idx 2 2 qvec 3 4))
+         (empty-ivf (exp.dw.ml_bridge/dw-ann-ivf-build (i64-vec-make 0 0) (i32-vec-make 0 0) (f32-vec-make 0 0.0) 4 2))
+         (empty-ok (null (exp.dw.ml_bridge/dw-ann-ivf-topk-filtered empty-ivf 0 10 qvec 3 2)))
+         (ann-ok (and (fx= (length ex-top) 3) (fx= (car (car ex-top)) 1042)
+                      (fx= (length ivf-top) 3) (fx= (car (car ivf-top)) 1042) empty-ok))
+         ;; 4. Compile-time UDF JIT (defquery-udf-filter-agg): rows 0 (amt=10,qty=3 -> 35.0) & 2 (amt=40,qty=2 -> 160.0) -> sum=195.0!
+         (udf-ok (match (staged-udf-price dt 100 300 1)
+                   ((result/Err _) nil)
+                   ((result/Ok v) (and (fx= (vec-ref v 0) 2) (f64= (vec-ref v 1) 195.0))))))
+    (check "m2b-codecs-ann-udf" (and af-ok af-lz4-ok as-ok pq-ok ann-ok udf-ok))))
+
+;; Run all M1a+M1b+M1c+M2a+M2b verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1088,6 +1168,7 @@
          (p9 (test-m1b-compiler-and-fallbacks))
          (p10 (test-m1c-runtime-and-lz4))
          (p11 (test-m2a-multiwriter-vacuum-stream-htap))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 p11))))))))))))
-    (print "ALIEN-DW M1a+M1b+M1c+M2a TEST SUITE:" tot "/ 11 PASS")
-    (if (fx= tot 11) 0 1)))
+         (p12 (test-m2b-codecs-ann-udf))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 p12)))))))))))))
+    (print "ALIEN-DW M1a+M1b+M1c+M2a+M2b TEST SUITE:" tot "/ 12 PASS")
+    (if (fx= tot 12) 0 1)))
