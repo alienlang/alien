@@ -1782,10 +1782,10 @@
             ((res/Err e) (res/Err e))
             ((res/Ok tx2) (w9/w9-maintain-cidxs before tx2)))))))
 
-  ;; Execute a Wave 9 SQL admin command (BACKUP TO, VACUUM, CHECKPOINT, ANALYZE) wired to exp.db.pitr.
-  (def w7-w9-admin-exec ((snap st/DbSnap) (ddb (? stor/DiskDb)) (sql str))
-      -> (res/Result sqlc/SqlCompatResult dbt/DbErr) (!fs !fs-ro !try !io)
-    (w9/w9-exec-admin snap ddb sql))
+  ;; Execute a Wave 9 SQL admin command (BACKUP TO, VACUUM, CHECKPOINT, ANALYZE) returning updated DiskDb handle.
+  (def w7-w9-admin-exec ((snap st/DbSnap) (ddb (? stor/DiskDb)) (sql str) (backup-root (? str)))
+      -> (res/Result w9/W9AdminOut dbt/DbErr) (!fs !fs-ro !try !io)
+    (w9/w9-exec-admin snap ddb sql backup-root))
 
   ;; Execute a Wave 9 paged SQL table statement (CREATE TABLE ... USING pager, DML, SELECT).
   (def w7-w9-pager-exec ((env w9/W9PagerEnv) (sql str))
