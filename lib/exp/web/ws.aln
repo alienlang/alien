@@ -11,10 +11,10 @@
     WsFragment ws-fragment-new ws-fragment-step ws-decode-message-frame
     ws-sha1 ws-base64 ws-base64-decode ws-accept-key
     ws-upgrade-validate ws-upgrade-response-bytes ws-upgrade-error-response-bytes
-    ws-encode-close-payload ws-encode-frame ws-encode-masked-frame ws-decode-frame)
+    ws-encode-close-payload ws-encode-frame ws-encode-masked-frame ws-decode-frame ws-decode-server-frame)
 
   (import result :as res)
-  (import acr_ws_wire :as wire)
+  (import exp.json_scan :as scan)
   (import exp.crypto :as crypto)
   (import exp.web.types :as wt)
 
@@ -188,6 +188,10 @@
            ((res/Ok raw) (fx= (len raw) 16))
            ((res/Err _) nil))))
 
+  ;; True iff header key appears more than once (RFC 6455 4.2.1 / RFC 6454 7.3 single-value headers).
+  (def- header-repeated-p ((req wt/WebReq) (key str)) -> bool
+    (fx> (len (wt/req-headers-all req key)) 1))
+
   ;; Validate an HTTP/1.1 WebSocket upgrade request with a mandatory fail-closed Origin allowlist.
   (def ws-upgrade-validate ((req wt/WebReq) (allowed-origins (list str))) -> (res/Result str wt/WebErr)
     (let* ((upgs (wt/req-headers-all req "upgrade"))
@@ -204,6 +208,10 @@
          (res/Err (wt/WebErrBadRequest "missing Upgrade: websocket header")))
         ((not (headers-have-token-p conns "upgrade"))
          (res/Err (wt/WebErrBadRequest "missing Connection: Upgrade header")))
+        ((or (header-repeated-p req "sec-websocket-key") (header-repeated-p req "origin"))
+         (res/Err (wt/WebErrBadRequest "duplicate Sec-WebSocket-Key or Origin header")))
+        ((header-repeated-p req "sec-websocket-version")
+         (res/Err (wt/WebErrBadRequest "duplicate Sec-WebSocket-Version header")))
         ((not (equal ver "13"))
          (res/Err (wt/WebErrBadRequest "unsupported Sec-WebSocket-Version (expected 13)")))
         ((not (valid-ws-key-p key))
@@ -265,9 +273,27 @@
   (def- xor-mask-slice ((data str) (off i64) (n i64) (mask-key str)) -> str
     (xor-mask-loop data off n (byte mask-key 0) (byte mask-key 1) (byte mask-key 2) (byte mask-key 3) 0 (strbuf-new n)))
 
-  ;; Encode a close status and truncate its reason only at a UTF-8 character boundary.
+  ;; True iff code may appear on the wire per RFC 6455 7.4 and the IANA registry: 1000-1003, 1007-1014, 3000-4999.
+  ;; Kept local (mirroring acr_ws_wire) so this module stays importable under --caps none.
+  (def- valid-close-code-p ((code i64)) -> bool
+    (or (and (fx>= code 1000) (fx<= code 1003))
+        (and (fx>= code 1007) (fx<= code 1014))
+        (and (fx>= code 3000) (fx<= code 4999))))
+
+  ;; Retreat cut past trailing UTF-8 continuation bytes so s[0..cut) ends on a code point boundary.
+  (def- utf8-cut-loop ((s str) (cut i64)) -> i64
+    (cond
+      ((fx<= cut 0) 0)
+      ((fx= (fxand (byte s cut) 192) 128) (utf8-cut-loop s (fx- cut 1)))
+      (t cut)))
+
+  ;; Encode a close status and truncate its reason only at a UTF-8 character boundary; a status that may not
+  ;; appear on the wire (0-999, 1004-1006, 1015, unassigned 1016-2999, 5000+) yields an empty status-less payload.
   (def ws-encode-close-payload ((code i64) (reason str)) -> str
-    (wire/encode-close-payload code (if (wire/ws-valid-utf8-p reason) reason "")))
+    (if (valid-close-code-p code)
+      (let ((r (if (scan/valid-utf8-p reason) reason "")))
+        (cat (u16-be-bytes code) (if (fx<= (len r) 123) r (sub r 0 (utf8-cut-loop r 123)))))
+      ""))
 
   ;; Encode an unmasked server-to-client RFC 6455 frame supporting 7-bit, 16-bit, and 64-bit lengths (control payloads capped at 125 bytes).
   (def ws-encode-frame ((fin bool) (opcode i64) (payload str)) -> str
@@ -321,10 +347,10 @@
     (cond
       ((and (fx= op (WS-OP-CLOSE)) (fx>= (len pl) 2))
        (cond
-         ((not (wire/ws-valid-close-code-p (u16-be-at pl 0))) (WsErr 1002 "invalid close status"))
-         ((not (wire/ws-valid-utf8-p (sub pl 2 (len pl)))) (WsErr 1007 "invalid close reason"))
+         ((not (valid-close-code-p (u16-be-at pl 0))) (WsErr 1002 "invalid close status"))
+         ((not (scan/valid-utf8-p (sub pl 2 (len pl)))) (WsErr 1007 "invalid close reason"))
          (t (WsFrame (make-wsframedata fin op masked pl) consumed))))
-      ((and fin (fx= op (WS-OP-TEXT)) (not (wire/ws-valid-utf8-p pl)))
+      ((and fin (fx= op (WS-OP-TEXT)) (not (scan/valid-utf8-p pl)))
        (WsErr 1007 "invalid UTF-8 text"))
       (t (WsFrame (make-wsframedata fin op masked pl) consumed))))
 
@@ -342,8 +368,9 @@
       (t
        (checked-frame fin op nil (sub buf hdr-len (fx+ hdr-len plen)) (fx+ hdr-len plen)))))
 
-  ;; Decode RFC 6455 framing, optionally checking the opcode against message state first.
-  (def- ws-decode-frame-core ((buf str) (require-mask bool) (max-frame i64) (message-op i64)) -> WsDecodeResult
+  ;; Decode RFC 6455 framing, optionally checking the opcode against message state first; mask-policy 1 requires a
+  ;; masked (client-to-server) frame, -1 forbids masking (server-to-client, RFC 6455 5.1), and 0 accepts both.
+  (def- ws-decode-frame-core ((buf str) (mask-policy i64) (max-frame i64) (message-op i64)) -> WsDecodeResult
     (let ((blen (len buf)))
       (if (fx< blen 2)
         (WsNeedMore 2)
@@ -365,7 +392,8 @@
             ((and is-ctrl (not fin)) (WsErr 1002 "fragmented control frame"))
             ((and is-ctrl (fx> len7 125)) (WsErr 1002 "control frame payload exceeds 125 bytes"))
             ((and (fx= op (WS-OP-CLOSE)) (fx= len7 1)) (WsErr 1002 "close frame payload cannot be 1 byte"))
-            ((and require-mask (not masked)) (WsErr 1002 "client frame must be masked"))
+            ((and (fx> mask-policy 0) (not masked)) (WsErr 1002 "client frame must be masked"))
+            ((and (fx< mask-policy 0) masked) (WsErr 1002 "server frame must not be masked"))
             ((fx<= len7 125)
              (decode-frame-payload buf blen fin op masked (fx+ 2 mask-sz) len7 max-frame))
             ((fx= len7 126)
@@ -386,14 +414,18 @@
 
   ;; Decode a standalone frame without assuming anything about preceding fragments.
   (def ws-decode-frame ((buf str) (require-mask bool) (max-frame i64)) -> WsDecodeResult
-    (ws-decode-frame-core buf require-mask max-frame -1))
+    (ws-decode-frame-core buf (if require-mask 1 0) max-frame -1))
+
+  ;; Decode a standalone frame received by a client, failing closed with 1002 on any masked frame.
+  (def ws-decode-server-frame ((buf str) (max-frame i64)) -> WsDecodeResult
+    (ws-decode-frame-core buf -1 max-frame -1))
 
   ;; Track the current message and retain only bounded, nonempty text fragments.
   (struct WsFragment (opcode i64) (size i64) (text (list str)))
 
   ;; Reject sequencing errors at the header, before checking a new frame's payload semantics.
   (def ws-decode-message-frame ((buf str) (require-mask bool) (max-frame i64) (state WsFragment)) -> WsDecodeResult
-    (ws-decode-frame-core buf require-mask max-frame (wsfragment-opcode state)))
+    (ws-decode-frame-core buf (if require-mask 1 0) max-frame (wsfragment-opcode state)))
 
   ;; Start a connection with no fragmented message in progress.
   (def ws-fragment-new () -> WsFragment
@@ -413,7 +445,7 @@
                         (wsfragment-text state))))
            (cond
              ((not (wsframedata-fin f)) (res/Ok (make-wsfragment op (fx+ size (len pl)) parts)))
-             ((and (fx= op (WS-OP-TEXT)) (not (wire/ws-valid-utf8-p (bytes-concat (reverse parts)))))
+             ((and (fx= op (WS-OP-TEXT)) (not (scan/valid-utf8-p (bytes-concat (reverse parts)))))
               (res/Err 1007))
              (t (res/Ok (ws-fragment-new)))))))))
 
