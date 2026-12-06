@@ -3246,25 +3246,37 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         return xa_air_ra_mk_minst(opstr, uses, defs, None, 0)
     else:
         attrs = xa_air_inst_attrs(ins)
-        call_p = (
-            (
-                al_equal(opstr, "call") or
-                (
-                    al_equal(opstr, "call.u") or
-                    (
-                        al_equal(opstr, "call.clo") or
-                        (al_equal(opstr, "call.rt") or (al_equal(opstr, "call.ext") or al_equal(opstr, "call.ext.raw")))
-                    )
-                )
-            )
-            if al_num_eq(c0, 99)
-            else al_equal(opstr, "h.mv.call")
-        )
-        clo_call_p = (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call"))
         rt_call_p = (al_bool(al_num_eq(c0, 99)) and al_equal(opstr, "call.rt"))
         ext_call_p = (al_bool(al_num_eq(c0, 99)) and al_equal(opstr, "call.ext"))
         ext_raw_p = (al_bool(al_num_eq(c0, 99)) and al_equal(opstr, "call.ext.raw"))
         rt_callee = (xa_air_v_callee_name(raw_args) if (al_truthy(rt_call_p) and pairp(raw_args)) else None)
+        in_nurs_p = (
+            (
+                al_equal(rt_callee, "rt_w1d_in_nursery") and
+                (al_bool(al_num_eq(xa_list_len(raw_args), 2)) and al_bool(al_num_eq(xa_list_len(def_vids), 1)))
+            )
+            if al_truthy(rt_call_p)
+            else None
+        )
+        call_p = (
+            None
+            if al_truthy(in_nurs_p)
+            else (
+                (
+                    al_equal(opstr, "call") or
+                    (
+                        al_equal(opstr, "call.u") or
+                        (
+                            al_equal(opstr, "call.clo") or
+                            (al_equal(opstr, "call.rt") or (al_equal(opstr, "call.ext") or al_equal(opstr, "call.ext.raw")))
+                        )
+                    )
+                )
+                if al_num_eq(c0, 99)
+                else al_equal(opstr, "h.mv.call")
+            )
+        )
+        clo_call_p = (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call"))
         rt_gc_p = (True if (rt_callee is None) else al_bool((not al_truthy(xa_be_x64_rt_nogc_p(rt_callee)))))
         nogc_call_p = (
             ext_raw_p
@@ -3344,14 +3356,15 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         )
         f0 = (1 if al_truthy(safepoint_p) else 0)
         f1 = ((f0 | 2) if al_truthy(call_p) else f0)
-        f4 = ((f1 | 16) if al_truthy(arena_enter_p) else f1)
+        f2 = ((f1 | 4) if al_truthy(in_nurs_p) else f1)
+        f4 = ((f2 | 16) if al_truthy(arena_enter_p) else f2)
         f5 = ((f4 | 32) if al_truthy(arena_exit_p) else f4)
         f6 = ((f5 | 64) if al_truthy(catch_enter_p) else f5)
         flags = ((f6 | 128) if al_truthy(catch_exit_p) else f6)
         clobbers = (append(all_caller_clobs, xa_air_ra_tgt_root(target)) if al_truthy(ext_call_p) else (all_caller_clobs if (al_truthy(call_p) or
             al_truthy(arena_exit_p) or
             al_truthy(safepoint_p) or
-            al_truthy(arena_enter_p)) else None))
+            al_truthy(arena_enter_p)) else (["r10"] if al_truthy(in_nurs_p) else None)))
         var_rt_p = (
             (xa_be_x64_rt_variadic_p(rt_callee) if (not (rt_callee is None)) else None)
             if al_truthy(rt_call_p)
