@@ -290,43 +290,34 @@
                       nil
                       (make-routematch wid (rev-params-vec (cons (cons (trienode-wild-name node) (sub path pos n)) caps)))))))))))))
 
-  ;; Scan path segments rejecting "." and ".." dot-segments anywhere in path.
-  (def- no-dot-segs-loop ((p str) (pos i64) (n i64)) -> bool
-    (if (fx>= pos n)
-      t
-      (let* ((sl (bytes-find-byte p pos 47))
-             (end (if (fx< sl 0) n sl))
-             (slen (fx- end pos)))
-        (cond
-          ((and (fx= slen 1) (fx= (byte p pos) 46)) nil)
-          ((and (fx= slen 2) (fx= (byte p pos) 46) (fx= (byte p (fx+ pos 1)) 46)) nil)
-          ((fx< sl 0) t)
-          (t (no-dot-segs-loop p (fx+ sl 1) n))))))
+  ;; Scan segment boundaries once, rejecting empty and dot segments without slicing.
+  (def- canonical-segs-p ((p str) (pos i64) (n i64)) -> bool
+    (let* ((sl (bytes-find-byte p pos 47))
+           (end (if (fx< sl 0) n sl))
+           (slen (fx- end pos)))
+      (cond
+        ((fx= slen 0) nil)
+        ((and (fx<= slen 2) (fx= (byte p pos) 46)
+               (or (fx= slen 1) (fx= (byte p (fx+ pos 1)) 46))) nil)
+        ((fx< sl 0) t)
+        ((fx= (fx+ sl 1) n) nil)
+        (t (canonical-segs-p p (fx+ sl 1) n)))))
 
   ;; Reject non-canonical request paths (empty, missing leading '/', "//", trailing '/' when len > 1, or "."/".." segments)
   ;; so exact static lookups and dynamic trie lookups NEVER disagree on path spelling.
   (def- canonical-req-path-p ((p str)) -> bool
     (let ((n (len p)))
-      (cond
-        ((or (fx= n 0) (not (fx= (byte p 0) 47))) nil)
-        ((and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) nil)
-        ((fx>= (string-find p "//" 0) 0) nil)
-        ((not (no-dot-segs-loop p 1 n)) nil)
-        (t t))))
+      (and (fx> n 0) (fx= (byte p 0) 47)
+           (or (fx= n 1) (canonical-segs-p p 1 n)))))
 
-  ;; Match one concrete HTTP method against exact static table first, then compressed radix trie (canonical paths only).
+  ;; Match an already validated path against the exact table before trying the trie.
   (def- match-method ((r Router) (m str) (path str)) -> (? RouteMatch)
-    (if (not (canonical-req-path-p path))
-      nil
-      (let* ((ex-m (get (router-exact r) m))
-             (ex-id (if (null ex-m) nil (get ex-m path))))
-        (if (not (null ex-id))
-          (make-routematch ex-id #())
-          (let ((tr (get (router-tries r) m)))
-            (cond
-              ((null tr) nil)
-              ((equal path "/") (trie-match tr path 1 1 nil))
-              (t (trie-match tr path 1 (len path) nil))))))))
+    (let* ((ex-m (get (router-exact r) m))
+           (ex-id (if (null ex-m) nil (get ex-m path))))
+      (if (not (null ex-id))
+        (make-routematch ex-id #())
+        (let ((tr (get (router-tries r) m)))
+          (if (null tr) nil (trie-match tr path 1 (len path) nil))))))
 
   ;; Collect all registered HTTP methods that match path (for 405 Allow header).
   (def- collect-allowed ((r Router) (ms (list str)) (path str) (acc (list str))) -> (list str)
@@ -344,25 +335,30 @@
       (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", "))))
         (join-methods (cdr ms) nil (strbuf-push-str! sb1 (car ms))))))
 
-  ;; Match (method, path) with TRACE -> 405, exact static > param > wildcard, and 405 Allow computation.
+  ;; Compute Allow only after canonical path matching has failed for the requested method.
+  (def- route-miss ((r Router) (path str)) -> RouteOutcome
+    (let ((allowed (collect-allowed r (router-methods r) path nil)))
+      (if (null allowed)
+        (RouteNotFound)
+        (RouteMethodNotAllowed (join-methods allowed t (strbuf-new 32))))))
+
+  ;; Match (method, path) with TRACE -> 405 and a single canonical path check.
   (def router-match ((r Router) (method str) (path str)) -> RouteOutcome
     (cond
       ((equal method "TRACE") (RouteMethodNotAllowed "GET, HEAD, OPTIONS"))
+      ((not (canonical-req-path-p path)) (RouteNotFound))
       (t
        (let ((hit (match-method r method path)))
-         (if (not (null hit))
-           (RouteHit hit)
-           (let ((allowed (collect-allowed r (router-methods r) path nil)))
-             (if (null allowed)
-               (RouteNotFound)
-               (RouteMethodNotAllowed (join-methods allowed t (strbuf-new 32))))))))))
+         (if (null hit) (route-miss r path) (RouteHit hit))))))
 
   ;; Match (method, path) with automatic HEAD -> GET fallback when no explicit HEAD route exists.
   (def router-match-with-head ((r Router) (method str) (path str)) -> RouteOutcome
     (if (equal method "HEAD")
-      (let ((h (match-method r "HEAD" path)))
-        (if (not (null h))
-          (RouteHit h)
-          (let ((g (match-method r "GET" path)))
-            (if (not (null g)) (RouteHit g) (router-match r "HEAD" path)))))
+      (if (not (canonical-req-path-p path))
+        (RouteNotFound)
+        (let ((h (match-method r "HEAD" path)))
+          (if (not (null h))
+            (RouteHit h)
+            (let ((g (match-method r "GET" path)))
+              (if (null g) (route-miss r path) (RouteHit g))))))
       (router-match r method path))))
