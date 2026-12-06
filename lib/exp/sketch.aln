@@ -140,7 +140,7 @@
   ;; Narrow dynamically at the public boundary. The heterogeneous tuple erases the generic
   ;; type only after its packed-vector predicate succeeds, so no failed cast can raise.
   (def- (checked-packed a) ((input a)) -> (? i64-vec)
-    (if (i64-vecp input) (vec-ref (vec input 0) 0) nil))
+    (if (i64-vecp input) (let ((k__ 0)) (vec-ref (vec input 0) k__)) nil))
 
   ;; Sentinel for a corrupt packed state. Never escapes a public boundary.
   (def- bad-state () -> !i64-vec (i64-vec-make 0 0))
@@ -360,7 +360,7 @@
   ;; Narrow supported key batches only after checking shape and the element-count budget.
   (def- (key-batch a b) ((raw a)) -> (? (or (vec b) i64-vec))
     (if (and (or (i64-vecp raw) (vecp raw)) (fx<= (len raw) 16777216))
-      (vec-ref (vec raw 0) 0) nil))
+      (let ((k__ 0)) (vec-ref (vec raw 0) k__)) nil))
 
   ;; Consume a slice of validated batch storage, rejecting an invalid item without publishing partial work.
   (def- (hll-keys a) ((keys (or (vec a) i64-vec)) (v !i64-vec) (i i64) (n i64) (p i64) (sl i64) (sh i64)) -> !i64-vec
@@ -678,7 +678,7 @@
     (cond
       ((null xs) (res/Ok (reverse-onto acc nil)))
       ((or (fx= left 0) (not (pairp xs))) (res/Err "cms: expected up to 65536 proper list candidates"))
-      (t (let* (((p (pair a a)) (vec-ref (vec xs 0) 0)) (key (car p)) (n (cms-lookup v key)))
+      (t (let* (((p (pair a a)) (let ((k__ 0)) (vec-ref (vec xs 0) k__))) (key (car p)) (n (cms-lookup v key)))
            (if (fx< n 0) (res/Err "cms: invalid candidate or counters")
              (cms-candidates v (cdr p) threshold (fx- left 1)
                (if (fx< n threshold) acc (cons (cons (candidate-key key) n) acc))))))))
@@ -838,7 +838,7 @@
 
   ;; Narrow an untrusted value to the packed f64 representation after its predicate succeeds.
   (def- (checked-floats a) ((input a)) -> (? f64-vec)
-    (if (f64-vecp input) (vec-ref (vec input 0) 0) nil))
+    (if (f64-vecp input) (let ((k__ 0)) (vec-ref (vec input 0) k__)) nil))
 
   ;; Fallible narrowing for exact f64 counters and buffer lengths.
   (def- counter-int ((x f64) (max i64)) -> i64
@@ -1139,12 +1139,12 @@
   ;; Validate the scheduling header and the sample shape without an unsafe struct cast.
   (def- (checked-rv a) ((input a)) -> (? Reservoir)
     (if (and (vecp input) (fx= (len input) 3))
-      (let* (((v (vec a)) (vec-ref (vec input 0) 0)) (h (checked-packed (at v 0)))
+      (let* (((v (vec a)) (let ((k__ 0)) (vec-ref (vec input 0) k__))) (h (checked-packed (at v 0)))
              (weight (at v 1)) (x (at v 2)))
         (if (and (not (null h)) (fx= (len h) 6) (state-header? h 5396017) (f64p weight) (pvecp x))
           (let* ((k (bounded (at h 1) 1 4096)) (n (bounded (at h 2) 0 (count-limit)))
                  (skip (bounded (at h 5) 0 (count-limit))) (w (f64 weight))
-                 ((samples (pvec Sample)) (vec-ref (vec x 0) 0)))
+                 ((samples (pvec Sample)) (let ((k__ 0)) (vec-ref (vec x 0) k__))))
             (if (and (fx> k 0) (fx>= n 0) (fx>= skip 0) (or (fx> (at h 3) 0) (fx> (at h 4) 0))
                      (or (probability? w) (and (f64= w 0.0) (fx= skip 0)))
                      (or (fx>= n k) (f64= w 0.0)) (fx= (pvec-len samples) (if (fx< n k) n k)))

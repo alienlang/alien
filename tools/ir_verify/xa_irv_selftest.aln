@@ -274,7 +274,7 @@
       (list 0 "xfn_r28_pos_1") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5)
       (list 15 11 "xfn_r28_pos_1") (list 4 0 8) (list 7 "rt_tail_guard"))))
 
-;; Positive MIR fixtures 03, entries 32-45 of xav-air-mir-positive-tests, in original suite order.
+;; Positive MIR fixtures 03, entries 32-47 of xav-air-mir-positive-tests, in original suite order.
 (def- xav-air-mir-pos-group-03 () -> list
   (list
     ;; a handler that overwrites r11 before storing it
@@ -374,7 +374,27 @@
              (= (c val) (h.clo.new (sym sys-fd-read-ptr)))
              (= (d val) (h.clo.new (sym u8-vec-copy-str)))
              (= (e val) (h.clo.new (sym ffi-memcpy)))
-             (ret a)))))))
+             (ret a)))))
+    ;; R61 MED-1 positive controls: non-address proven fixnum index through lea-sib scale 3 and shl 3 stays valid.
+    (xav-amir-pos "air-mir-pos-r61-leasib-scale3-fx" "xfn_n3r61_pos_1" 2 t
+      (list 0 "xfn_n3r61_pos_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 24 0 0) (list 24 1 1) (list 148 3 1 0 3 0) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16)
+      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-pos "air-mir-pos-r61-shl3-fx" "xfn_n3r61_pos_2" 2 t
+      (list 0 "xfn_n3r61_pos_2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 24 0 0) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16)
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; R63 MED-1 positive fixture: catch handler entry clears fpm key 38 on rax (delivered value) even when rax held an
+    ;; address-derived word at the throwing call, so spilling rax into a GC slot stays tagged rather than `'adr`.
+    (xav-amir-pos "air-mir-pos-r63-handler-clears-adr-rax" "xfn_n3r63_pos_1" 4 t
+      (list 0 "xfn_n3r63_pos_1") (list 18 5) (list 1 5 4) (list 20 4) (list 18 3) (list 18 14) (list 18 15)
+      (list 20 7) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 14 2 1 32) (list 70 0 0) (list 11 0 63392)
+      (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11) (list 0 9) (list 70 2 0) (list 11 2 8704)
+      (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2)
+      (list 2 0 5 8) (list 4 7 7) (list 9 "rt_b_cons") (list 70 11 208) (list 2 11 11 0) (list 71 208 11)
+      (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21)
+      (list 0 12) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 3 5 -40 0) (list 4 7 7)
+      (list 9 "rt_b_cons") (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 ;; --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
@@ -1038,7 +1058,7 @@
     (cons "air-mir-neg-o2r35-h1-lrip-xa-table" "xfn_o2r35_607@4: forbidden lea-rip of a label outside the user code and static data namespaces: xa_exports_table")
     (cons "air-mir-neg-o2r35-h1-callr-sa-main-tc" "xfn_o2r35_608@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_sa_main_tc")))
 
-;; Expected rejection reasons 06, entries 623-688 of xav-air-neg-expected, in original suite order.
+;; Expected rejection reasons 06, entries 623-707 of xav-air-neg-expected, in original suite order.
 (def- xav-air-neg-expected-group-06 () -> xai-str-pair-list
   (list
     (cons "air-mir-neg-o2r35-h1-callr-xstr" "xfn_o2r35_609@5: forbidden indirect call-r to local code label")
@@ -1106,7 +1126,47 @@
     (cons "air-mir-neg-o2r37-l2-quad-acr-global" "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global")
     (cons "air-mir-neg-o2r37-l2-quad-undefined-numeric" "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999")
     (cons "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")))
+    (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-adr-shr3-shl3-imul1-rbp" "xfn_n3r49_673@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-shl3-rbp" "xfn_n3r49_674@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-shl3-guard-rbp" "xfn_n3r49_675@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-imul8-tcbase" "xfn_n3r49_676@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-imulrri8-rbp" "xfn_n3r49_677@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andri-rbp" "xfn_n3r49_678@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andri-retaddr" "xfn_n3r49_679@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andri-fresh-ptr" "xfn_n3r49_680@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sub-neg-shr-shl-rbp" "xfn_n3r49_681@14: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-push-pop-r12" "xfn_n3r49_682@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-leasib-scale3-rbp-shr" "xfn_n3r61_683@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-leasib-scale3-rbp" "xfn_n3r61_684@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-leasib-scale3-rbp-d8" "xfn_n3r61_685@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-leasib-scale3-r12" "xfn_n3r61_686@9: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-leasib-scale3-retaddr" "xfn_n3r61_687@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr4-shl4-rbp" "xfn_n3r61_688@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-imulrri16-rbp" "xfn_n3r61_689@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andrr-rbp" "xfn_n3r61_690@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andrr-fresh-ptr" "xfn_n3r61_691@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-retaddr-shr-shl" "xfn_n3r63_692@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-savedrbp-andri" "xfn_n3r63_693@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-savedrbp-andrr" "xfn_n3r63_694@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-retaddr-leasib3" "xfn_n3r63_695@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-retaddr-imul8" "xfn_n3r63_696@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-xmm95-retaddr-shr-shl" "xfn_n3r63_697@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-xmm95-savedrbp-andrr" "xfn_n3r63_698@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-rspbase-retaddr" "xfn_n3r63_699@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-r12spill-sib44-shr-shl" "xfn_n3r63_700@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib120-retaddr-shl3" "xfn_n3r63_701@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-rbpcopy-retaddr" "xfn_n3r63_702@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-xmm79-r12-shr-shl" "xfn_n3r63_703@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-retaddr-xmm79-shr-shl" "xfn_n3r63_704@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-freshptr-xmm79-andri" "xfn_n3r63_705@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib40-retaddr-2byte-or" "xfn_n3r63_706@14: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib42-retaddr-2dword-or" "xfn_n3r63_707@15: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-gcslot-andrr" "xfn_n3r63_708@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-xmm97-retaddr-andrr" "xfn_n3r63_709@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-xmm114-savedrbp-shl3" "xfn_n3r63_710@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sib44-retaddr-cmov-andrr" "xfn_n3r63_711@15: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-r63-deliver-adr-k38" "xfn_n3r63_712@5: catch-return value rdi is a frame or thread-context pointer or a raw word")))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
@@ -1188,6 +1248,15 @@
 ;; across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
 (def xav-air-wordfx-path () -> str
   "tests/regress/r16_word_live_gc.aln")
+
+;; Regression sources for R63 MED-1: catch handlers receiving delivered values in rax after throwing points where rax
+;; carried fpm key 38 must clear key 38 on rax and verify clean across AIR, AIR-M4b and AIR -O2.
+(def xav-air-cr-loop-path () -> str
+  "tests/regress/act3_pmap_cr_loop.aln")
+
+;; Regression source for R63 MED-1: arena catch-handler paths that spill delivered values in rax must verify clean.
+(def xav-air-arena-hnd-path () -> str
+  "tests/regress/w9_arena_handler_def_gc64k.aln")
 
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list
@@ -1504,8 +1573,8 @@
            (fx+ mi (fx+ (at r1 4) (at r2 4)))
            nil))))))
 
-;; Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_wordfx, reg_tailfall) into the running
-;; AIR totals.
+;; Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_wordfx, reg_cr_loop, reg_arena_hnd,
+;; reg_tailfall) into the running AIR totals.
 (def xav-collect-air-regs (rmap (af i64) (mf i64) (mi i64) verbose) !io
   (bind (ok1 af1 mf1 mi1 err1) (xav-collect-air-reg rmap "reg_n22" af mf mi verbose)
     (if (null ok1)
@@ -1519,7 +1588,13 @@
               (bind (ok4 af4 mf4 mi4 err4) (xav-collect-air-reg rmap "reg_wordfx" af3 mf3 mi3 verbose)
                 (if (null ok4)
                   (values nil af4 mf4 mi4 err4)
-                  (xav-collect-air-reg-tailfall rmap af4 mf4 mi4 verbose))))))))))
+                  (bind (ok5 af5 mf5 mi5 err5) (xav-collect-air-reg rmap "reg_cr_loop" af4 mf4 mi4 verbose)
+                    (if (null ok5)
+                      (values nil af5 mf5 mi5 err5)
+                      (bind (ok6 af6 mf6 mi6 err6) (xav-collect-air-reg rmap "reg_arena_hnd" af5 mf5 mi5 verbose)
+                        (if (null ok6)
+                          (values nil af6 mf6 mi6 err6)
+                          (xav-collect-air-reg-tailfall rmap af6 mf6 mi6 verbose))))))))))))))
 
 ;; Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
 ;; --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
@@ -1712,6 +1787,12 @@
                      (vec 'air "air:reg_wordfx:air" (xav-air-wordfx-path) "reg_wordfx_air" nil)
                      (vec 'air "air:reg_wordfx:m4b" (xav-air-wordfx-path) "reg_wordfx_m4b" t)
                      (vec 'air-o2 "air:reg_wordfx:o2" (xav-air-wordfx-path) "reg_wordfx_air_o2")
+                     (vec 'air "air:reg_cr_loop:air" (xav-air-cr-loop-path) "reg_cr_loop_air" nil)
+                     (vec 'air "air:reg_cr_loop:m4b" (xav-air-cr-loop-path) "reg_cr_loop_m4b" t)
+                     (vec 'air-o2 "air:reg_cr_loop:o2" (xav-air-cr-loop-path) "reg_cr_loop_air_o2")
+                     (vec 'air "air:reg_arena_hnd:air" (xav-air-arena-hnd-path) "reg_arena_hnd_air" nil)
+                     (vec 'air "air:reg_arena_hnd:m4b" (xav-air-arena-hnd-path) "reg_arena_hnd_m4b" t)
+                     (vec 'air-o2 "air:reg_arena_hnd:o2" (xav-air-arena-hnd-path) "reg_arena_hnd_air_o2")
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")

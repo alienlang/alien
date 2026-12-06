@@ -2344,4 +2344,5 @@
       (xav-air-neg-group-25) (xav-air-neg-group-26) (xav-air-neg-group-27) (xav-air-neg-group-28)
       (xav-air-neg-group-29) (xav-air-neg-group-30) (xav-air-neg-group-31) (xav-air-neg-group-32)
       (xav-air-neg-group-33) (xav-air-neg-group-34) (xav-air-neg-group-35) (xav-air-neg-group-36)
-      (xav-air-neg-group-37) (xav-air-neg-group-38)) nil))
+      (xav-air-neg-group-37) (xav-air-neg-group-38) (xav-air-negative-tests-r2-03)
+      (xav-air-negative-tests-r2-03-sib-xmm)) nil))
