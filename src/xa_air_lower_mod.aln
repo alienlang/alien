@@ -422,6 +422,7 @@
 (def xa-air-l-cmod-struct-ret-guard-nonopt (pt cmod)
   (cond
     ((not (stringp pt)) nil)
+    ((xa-sym-lit-p pt) (list 'symlit (xa-sym-lit-name pt)))
     ((equal pt "pvec") (list 'pvec))
     ((equal pt "future") "future")
     ((not (null (xa-air-l-vn-spec pt)))
@@ -494,6 +495,23 @@
        (if (null ig) nil (list 'opt ig))))
     (t (xa-air-l-cmod-struct-ret-guard-nonopt pt cmod))))
 
+;; Return type a definition's runtime return guard checks. An unannotated definition's type is only inferred, and
+;; the checker infers a singleton symbol type (or a closed union of them) for a body returning symbol literals; its
+;; guard widens to plain `sym` (`(? sym)` when nullable), the guard such a body got before Wave-T12, so a tail call
+;; to a differently typed callee keeps its constant-space `rt_tail_guard` form. A declared return keeps its exact type.
+(def xa-air-l-cmod-guard-ret-type (fname rtype cmod)
+  (cond
+    ((not (null (xa-cmod-declared-retcnt fname cmod))) rtype)
+    ((xa-sym-lit-p rtype) "sym")
+    ((or (xa-air-l-ty-or-p rtype) (xa-air-l-ty-opt-p rtype)
+         (and (stringp rtype) (fx>= (len rtype) 5) (equal (sub rtype 0 4) "opt:")))
+     (let ((fl (xa-air-l-ty-flatten rtype)))
+       (cond
+         ((not (xa-sym-all-lit-p (cdr fl))) rtype)
+         ((car fl) "opt:sym")
+         (t "sym"))))
+    (t rtype)))
+
 ;; Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 ;; guards, tracing, and caps.
 (def xa-air-l-cmod-build-def (fname frec cmod ftypes fncaps tfn)
@@ -508,7 +526,7 @@
             (obody1 (if (null body0) (list nil) body0))
             (fthit (if (null ftypes) nil (xa-sb-get fname ftypes)))
             (ptypes (if (null fthit) nil (car (cdr fthit))))
-            (rtype (if (null fthit) 0 (cdr (cdr fthit))))
+            (rtype (if (null fthit) 0 (xa-air-l-cmod-guard-ret-type fname (cdr (cdr fthit)) cmod)))
             (sguard (xa-air-l-cmod-struct-ret-guard rtype cmod))
             (symret (if (null sguard) (xa-air-l-cmod-struct-guard-expr '__air_ret rtype cmod) nil))
             (guard-p (or (not (null symret)) (xa-air-l-cmod-has-struct-param-p ptypes cmod)))
@@ -977,6 +995,23 @@
 (def xa-air-l-cw-ret-kind (nm ctx)
   (xa-air-l-cw-ret-kind-rk (xa-sb-get-val nm (vec-ref ctx 1)) (xa-sb-get-val nm (vec-ref ctx 4))))
 
+;; Kind of a call's result when its callee checks return guard descriptor `d`: a singleton symbol guard, or a union
+;; of them, proves `symbol`. `xa-air-l-cw-desc-kind` keeps both unknown, so no such guard is ever proven redundant
+;; from a plain `symbol` body kind.
+(def xa-air-l-cw-ret-desc-kind (d)
+  (cond
+    ((xa-air-l-gk-symlit-p d) "symbol")
+    ((and (xa-air-l-gk-or-p d) (xa-air-l-cw-all-symlit-p (cdr d))) "symbol")
+    (t (xa-air-l-cw-desc-kind d))))
+
+;; True when every member of a non-empty union guard member list is a singleton symbol descriptor.
+(def xa-air-l-cw-all-symlit-p (ms)
+  (cond
+    ((not (pairp ms)) nil)
+    ((not (xa-air-l-gk-symlit-p (car ms))) nil)
+    ((null (cdr ms)) t)
+    (t (xa-air-l-cw-all-symlit-p (cdr ms)))))
+
 ;; xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 ;; already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
 (def xa-air-l-cw-ret-kind-rk (sig rk)
@@ -988,7 +1023,7 @@
        (cond
          ((not (and (null (cdr rg)) (equal (nth 1 sig) 1))) 'none)
          ((stringp (car rg)) (car rg))
-         (t (xa-air-l-cw-desc-kind (car rg)))))
+         (t (xa-air-l-cw-ret-desc-kind (car rg)))))
       ((null rk) 'none)
       (t rk))))
 
