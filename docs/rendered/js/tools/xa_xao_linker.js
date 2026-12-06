@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 768 fns, 0 structs | 192 effectful]
+// [Alien pure view (js) | 765 fns, 0 structs | 191 effectful]
 // effects: sys-exec=38, spawn=8, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7440,6 +7440,10 @@ function xalXao6EntryName(fn) {
     return "xa-compile-xao7-a64";
   } else if (al_equal(fn, "xa-compile-xao-air-x64")) {
     return "xa-compile-xao7-air-x64";
+  } else if (al_equal(fn, "xa-compile-xao-a64-xme")) {
+    return "xa-compile-xao7-a64-xme";
+  } else if (al_equal(fn, "xa-compile-xao-air-x64-xme")) {
+    return "xa-compile-xao7-air-x64-xme";
   } else if (al_equal(fn, "xa-compile-stdlib-xao-a64")) {
     return "xa-compile-stdlib-xao7-a64";
   } else if (al_equal(fn, "xa-compile-stdlib-xao-air-x64")) {
@@ -7663,7 +7667,7 @@ function xalExecIfaceJobNt(job, ts) {
         ? [
           comp,
           "--call",
-          "xa-xao-iface-with",
+          xalXmeCallFn("xa-xao-iface-with", srcPath),
           "--aln-file-arg",
           srcTmp,
           "--aln-file-arg",
@@ -7672,7 +7676,16 @@ function xalExecIfaceJobNt(job, ts) {
           "--out",
           outTmp
         ]
-        : [comp, "--call", "xa-xao-iface", "--aln-file-arg", srcTmp, "--raw", "--out", outTmp]
+        : [
+          comp,
+          "--call",
+          xalXmeCallFn("xa-xao-iface", srcPath),
+          "--aln-file-arg",
+          srcTmp,
+          "--raw",
+          "--out",
+          outTmp
+        ]
     );
     const res = sysExec(argv, "");
     const rc = head(res);
@@ -7819,7 +7832,10 @@ function xalExecCompileJobXaoNt(job, ts) {
     const origPath = al_vec_get_or(meta, 5n, srcPath);
     const modeTag = al_vec_get_or(meta, 6n, null);
     const tcMode = al_vec_get_or(meta, 7n, "");
-    const callFn = ((al_eq(modeTag, true) || al_equal(modeTag, "aarch64-linux")) ? "xa-compile-xao-a64" : "xa-compile-xao-air-x64");
+    const callFn = xalXmeCallFn(
+      ((al_eq(modeTag, true) || al_equal(modeTag, "aarch64-linux")) ? "xa-compile-xao-a64" : "xa-compile-xao-air-x64"),
+      srcPath
+    );
     const source = xalReadMatchingSourceNotry(srcPath, al_at(meta, 4n));
     const tag = ("u" + al_str(idx));
     const suffix = (tag + "_" + ts + "_" + objId + stem + ".aln");
@@ -10593,26 +10609,30 @@ function xalXifOtherOwner(ixs, self) {
 
 /**
  * Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
- * expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
- * top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
+ * expand across all units through the shared macro prelude and per-unit wave expansion), every unqualified
+ * top-level import (`iowners`, which binds a module member in unqualified call position and captures the method),
+ * and every binding a module body takes and calls (`sowners`, `xal-scope-owner-map`).
  */
-/** @param {readonly unknown[]} ms @param {bigint} i @param {ReadonlyMap<string, XalIntList>} owners @param {ReadonlyMap<string, bigint>} mowners @param {ReadonlyMap<string, bigint>} iowners @param {XalStrList} paths */
-function xalXifTraitCollideUnit(ms, i, owners, mowners, iowners, paths) {
+/** @param {readonly unknown[]} ms @param {bigint} i @param {ReadonlyMap<string, XalIntList>} owners @param {ReadonlyMap<string, bigint>} mowners @param {ReadonlyMap<string, bigint>} iowners @param {ReadonlyMap<string, unknown>} sowners @param {XalStrList} paths */
+function xalXifTraitCollideUnit(ms, i, owners, mowners, iowners, sowners, paths) {
   if ((ms === null)) {
     return null;
   } else {
     const m = head(head(ms));
     const k = al_map_get_or(mowners, m, -1n);
     const q = al_map_get_or(iowners, m, -1n);
+    const s = al_map_get_or(sowners, m, null);
     const j = xalXifOtherOwner(al_map_get_or(owners, m, null), i);
     if ((k >= 0n)) {
       return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of macro " + m + " in " + nth(k, paths));
     } else if ((q >= 0n)) {
       return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with imported name " + m + " in " + nth(q, paths));
+    } else if (pairp(s)) {
+      return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with " + tail(s) + " in " + nth(head(s), paths));
     } else if ((j >= 0n)) {
       return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of " + m + " in " + nth(j, paths));
     } else {
-      return xalXifTraitCollideUnit(tail(ms), i, owners, mowners, iowners, paths);
+      return xalXifTraitCollideUnit(tail(ms), i, owners, mowners, iowners, sowners, paths);
     }
   }
 }
@@ -10620,32 +10640,33 @@ function xalXifTraitCollideUnit(ms, i, owners, mowners, iowners, paths) {
 /**
  * Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
  * unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
- * unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
- * across the whole manifest, independent of which interfaces each unit pulls.
+ * unit (`mowners`), like an unqualified top-level import (`iowners`) or like a module-scope binding a module body
+ * calls (`sowners`) would capture calls. Rejects every such pair across the whole manifest, independent of which
+ * interfaces each unit pulls.
  */
-/** @param {XalIdxVecMap} imap @param {XalVecList} sums @param {bigint} n @param {XalStrList} paths @param {ReadonlyMap<string, bigint>} mowners @param {ReadonlyMap<string, bigint>} iowners */
-function xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, iowners) {
+/** @param {XalIdxVecMap} imap @param {XalVecList} sums @param {bigint} n @param {XalStrList} paths @param {ReadonlyMap<string, bigint>} mowners @param {ReadonlyMap<string, bigint>} iowners @param {ReadonlyMap<string, unknown>} sowners */
+function xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, iowners, sowners) {
   const owners = xalXifOwnerMap(0n, n, imap, sums, new Map());
-  return xalXifTraitCollideLoop(0n, n, imap, owners, mowners, iowners, paths);
+  return xalXifTraitCollideLoop(0n, n, imap, owners, mowners, iowners, sowners, paths);
 }
 
-/** Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners. */
+/** Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import or module-scope owners. */
 /** @param {XalIdxVecMap} imap @param {XalVecList} sums @param {bigint} n @param {XalStrList} paths @param {ReadonlyMap<string, bigint>} mowners */
 function xalXifTraitCollideCheck(imap, sums, n, paths, mowners) {
-  return xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, new Map());
+  return xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, new Map(), new Map());
 }
 
 /** Walks every unit's trait records for `xal-xif-trait-collide-check-with`. */
-/** @param {bigint} i @param {bigint} n @param {XalIdxVecMap} imap @param {ReadonlyMap<string, XalIntList>} owners @param {ReadonlyMap<string, bigint>} mowners @param {ReadonlyMap<string, bigint>} iowners @param {XalStrList} paths */
-function xalXifTraitCollideLoop(i, n, imap, owners, mowners, iowners, paths) {
+/** @param {bigint} i @param {bigint} n @param {XalIdxVecMap} imap @param {ReadonlyMap<string, XalIntList>} owners @param {ReadonlyMap<string, bigint>} mowners @param {ReadonlyMap<string, bigint>} iowners @param {ReadonlyMap<string, unknown>} sowners @param {XalStrList} paths */
+function xalXifTraitCollideLoop(i, n, imap, owners, mowners, iowners, sowners, paths) {
   if ((i >= n)) {
     return null;
   } else {
-    const e = xalXifTraitCollideUnit(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null), i, owners, mowners, iowners, paths);
+    const e = xalXifTraitCollideUnit(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null), i, owners, mowners, iowners, sowners, paths);
     if (al_truthy(e)) {
       return e;
     } else {
-      return xalXifTraitCollideLoop(al_wrap((i + 1n)), n, imap, owners, mowners, iowners, paths);
+      return xalXifTraitCollideLoop(al_wrap((i + 1n)), n, imap, owners, mowners, iowners, sowners, paths);
     }
   }
 }
@@ -10696,26 +10717,6 @@ function xalSrcMacroNames(src) {
     } else {
       return null;
     }
-  }
-}
-
-/** Records unit `i` as the owner of every name in `names`. */
-/** @param {XalStrList} names @param {bigint} i @param {ReadonlyMap<string, bigint>} acc @returns {ReadonlyMap<string, bigint>} */
-function xalPutOwner(names, i, acc) {
-  if ((names === null)) {
-    return acc;
-  } else {
-    return xalPutOwner(tail(names), i, mapPut(acc, head(names), i));
-  }
-}
-
-/** Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`. */
-/** @param {XalStrList} ks @param {ReadonlyMap<string, bigint>} src @param {ReadonlyMap<string, bigint>} dst @returns {ReadonlyMap<string, bigint>} */
-function xalMergeOwnerKeys(ks, src, dst) {
-  if ((ks === null)) {
-    return dst;
-  } else {
-    return xalMergeOwnerKeys(tail(ks), src, mapPut(dst, head(ks), src.get(head(ks))));
   }
 }
 
@@ -10954,62 +10955,36 @@ function xalImportOpts(opts, hasAs, hasOnly, onlySyms) {
   }
 }
 
-/** Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`. */
-/** @param {readonly unknown[]} forms @param {ReadonlyMap<string, XalStrList>} modExps @param {XalStrList} acc @returns {XalStrList} */
-function xalImportNamesLoop(forms, modExps, acc) {
-  if ((!pairp(forms))) {
+/** `(name . "imported <mod>/<name>")` of each name the unqualified `(import ...)` clauses of a module body bind. */
+/** @param {readonly unknown[]} body @param {ReadonlyMap<string, XalStrList>} modExps @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xalModImportNames(body, modExps, acc) {
+  if ((!pairp(body))) {
     return acc;
   } else {
-    const f = head(forms);
-    if ((pairp(f) &&
-      symbolp(head(f)) &&
-      (!(head(f) === null)) &&
-      al_equal(stringDowncase(al_str(head(f))), "import") &&
-      pairp(tail(f)) &&
-      symbolp(head(tail(f))) &&
-      (!(head(tail(f)) === null)))) {
-      const tname = stringDowncase(al_str(head(tail(f))));
-      const op = xalImportOpts(tail(tail(f)), null, null, null);
-      const hasAs = head(op);
-      const hasOnly = head(tail(op));
-      const onlySyms = tail(tail(op));
-      if (al_truthy(hasAs)) {
-        return xalImportNamesLoop(tail(forms), modExps, acc);
-      } else if (al_truthy(hasOnly)) {
-        return xalImportNamesLoop(tail(forms), modExps, xalSymNamesLower(onlySyms, acc));
-      } else {
-        return xalImportNamesLoop(tail(forms), modExps, xalStrPrepend(al_map_get_or(modExps, tname, null), acc));
-      }
-    } else {
-      return xalImportNamesLoop(tail(forms), modExps, acc);
-    }
+    const f = head(body);
+    return xalModImportNames(tail(body), modExps, (
+      (al_equal(xalFormHead(f), "import") &&
+        pairp(tail(f)) &&
+        symbolp(head(tail(f))) &&
+        (!(head(tail(f)) === null)))
+        ? (() => {
+          const tname = stringDowncase(al_str(head(tail(f))));
+          const op = xalImportOpts(tail(tail(f)), null, null, null);
+          const names = (al_truthy(head(op)) ? null : (al_truthy(head(tail(op))) ? xalSymNamesLower(tail(tail(op)), null) : al_map_get_or(modExps, tname, null)));
+          return xalImportedDescs(names, tname, acc);
+        })()
+        : acc
+    ));
   }
 }
 
-/** Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings). */
-/** @param {string} src @param {ReadonlyMap<string, XalStrList>} modExps @returns {XalStrList} */
-function xalSrcUnqualImportNames(src, modExps) {
-  if ((!((bytesFindByte(src, 0n, 124n) >= 0n) || (stringFind(stringDowncase(src), "import", 0n) >= 0n)))) {
-    return null;
-  } else {
-    const n = al_len(src);
-    const r = tryParseLisp(al_sub(src, xalSkipShebang(src, n), n));
-    if (al_eq(al_at(r, 0n), sym("ok"))) {
-      return xalImportNamesLoop(al_at(r, 1n), modExps, null);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait. */
-/** @param {XalStrList} paths @param {ReadonlyMap<string, XalStrList>} modExps @param {bigint} i @param {ReadonlyMap<string, bigint>} acc @caps !fs-ro */
-function xalImportOwnerMap(paths, modExps, i, acc) {
-  if ((paths === null)) {
+/** Pairs each name of `names` with its `imported <mod>/<name>` description. */
+/** @param {XalStrList} names @param {string} tname @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xalImportedDescs(names, tname, acc) {
+  if ((names === null)) {
     return acc;
   } else {
-    const src = readFile(head(paths));
-    return xalImportOwnerMap(tail(paths), modExps, al_wrap((i + 1n)), (stringp(src) ? xalPutOwner(xalSrcUnqualImportNames(src, modExps), i, acc) : acc));
+    return xalImportedDescs(tail(names), tname, cons(cons(head(names), ("imported " + tname + "/" + head(names))), acc));
   }
 }
 
@@ -13618,7 +13593,8 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
               const modExps = xalPreludeModExports(preTxt, xalImapModExports(0n, nU, imap0, new Map()));
               const mowners = xalMergeOwnerMap(xmeMowners, xalPreludeMacroOwners(preTxt, nUser, xalMacroOwnerMap(userPaths, 0n, new Map())));
               const iowners = xalMergeOwnerMap(xmeIowners, xalImportOwnerMap(userPaths, modExps, 0n, new Map()));
-              return xalXifTraitCollideCheckWith(imap0, sums, nU, userPaths, mowners, iowners);
+              const sowners = xalScopeOwnerMap(userPaths, modExps, 0n, new Map());
+              return xalXifTraitCollideCheckWith(imap0, sums, nU, userPaths, mowners, iowners, sowners);
             })()
             : null
         )
@@ -14573,9 +14549,26 @@ function xalRunSelfTestT9cTypes() {
     return "Self-test failed: linker accepted an .xme payload missing xao-xme-meta";
   } else if ((!(xalParseXmeMeta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n") === null))) {
     return "Self-test failed: linker accepted a malformed xao-xme-meta header";
-  } else if ((xalXifTraitCollideCheckWith(imapNohij, null, 2n, paths, new Map(), mapPut(new Map(), "pt-x", 1n)) === null)) {
+  } else if ((xalXifTraitCollideCheckWith(imapNohij, null, 2n, paths, new Map(), mapPut(new Map(), "pt-x", 1n), new Map()) === null)) {
     return "Self-test failed: linker accepted a trait method named like an unqualified import";
-  } else if ((!(al_equal(xalSrcUnqualImportNames("(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n", mapPut(mapPut(new Map(), "mb", ["bar"]), "mc", ["baz"])), ["qux", "bar"])))) {
+  } else if ((xalXifTraitCollideCheckWith(imapNohij, null, 2n, paths, new Map(), new Map(), xalUnitScopeOwners(
+    al_at(tryParseLisp("(module mc (export f) (import mb) (def f () (pt-x 1)))"), 1n),
+    mapPut(new Map(), "mb", ["pt-x"]),
+    1n,
+    new Map()
+  )) === null)) {
+    return "Self-test failed: linker accepted a trait method named like a module-scope import its module calls";
+  } else if ((!(xalXifTraitCollideCheckWith(imapNohij, null, 2n, paths, new Map(), new Map(), xalUnitScopeOwners(
+    al_at(tryParseLisp("(module mc (export f) (import mb :as b) (def- pt-y () 0) (def f () (b/pt-x 1)))"), 1n),
+    mapPut(new Map(), "mb", ["pt-x"]),
+    1n,
+    new Map()
+  )) === null))) {
+    return "Self-test failed: linker rejected a qualified module import or an uncalled module definition";
+  } else if ((!(al_equal(xalSrcUnqualImportNames(
+    "(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n",
+    mapPut(mapPut(new Map(), "mb", ["bar"]), "mc", ["baz"])
+  ), ["qux", "bar"])))) {
     return "Self-test failed: linker miscollected unqualified import names from source";
   } else if ((!((xalListLen(al_at(rec, 2n)) === 1n) &&
     al_equal(al_at(head(al_at(rec, 2n)), 0n), "max-of") &&
