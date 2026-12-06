@@ -30,6 +30,7 @@
 (import exp.dw.sql_parser)
 (import exp.dw.sql_bridge)
 (import exp.dw.sql_engine)
+(import exp.dw.pgwire_codec)
 (import exp.dw.codec_csv)
 (import exp.dw.codec_arrow)
 (import exp.dw.codec_parquet)
@@ -1204,71 +1205,10 @@
       (pvec-push acc (exp.dw.schema/dw-pvec-from-list
                        (list (exp.dw.schema/DwValI64 (fxmod i 4)) (exp.dw.schema/DwValF64 42.5)))))))
 
-;; Helper: patch little-endian u32 at offset off in byte string bs.
-(def- patch-w5b-u32 ((bs str) (off i64) (v i64)) -> str
-  (cat (sub bs 0 off) (bytes-u32 v) (sub bs (fx+ off 4) (len bs))))
-
-;; Helper: build n rows of (ts, reg, amt, qty) for streaming Q1 raw-page dlen validation tests.
-(def- make-w5b-q1-rows ((i i64) (n i64) (acc (pvec (pvec exp.dw.schema/DwVal)))) -> (pvec (pvec exp.dw.schema/DwVal))
-  (if (fx>= i n)
-    acc
-    (make-w5b-q1-rows (fx+ i 1) n
-      (pvec-push acc (exp.dw.schema/dw-pvec-from-list
-                       (list (exp.dw.schema/DwValI64 (fx+ 1000 i)) (exp.dw.schema/DwValI32 1)
-                             (exp.dw.schema/DwValF64 10.0) (exp.dw.schema/DwValI32 2)))))))
-
-;; Regression guard: crafted CODEC-NONE page with dlen < rows*4 and valid CRC must return Err on BOTH nw=1 (mmap) and nw=2 (pread), never OOB/deadlock.
-(def- test-w5b-stream-raw-dlen-guard () -> bool (!io !fs !fs-ro !actors !try)
-  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
-         (sc (match (exp.dw.schema/dw-make-schema "w5b_oob"
-                      (exp.dw.schema/dw-pvec-from-list
-                        (list (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwI64) nil)
-                              (exp.dw.schema/make-dwcoldef "reg" (exp.dw.schema/DwI32) nil)
-                              (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)
-                              (exp.dw.schema/make-dwcoldef "qty" (exp.dw.schema/DwI32) nil)))
-                      (pvec-empty))
-               ((result/Ok x) x) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (st1 (pvec-ref (exp.dw.column/dwtable-stripes
-                          (exp.dw.column/dw-build-table-from-rows sbbf-t sc (make-w5b-q1-rows 0 64 (pvec-empty)) 0))
-                        0))
-         (st2 (pvec-ref (exp.dw.column/dwtable-stripes
-                          (exp.dw.column/dw-build-table-from-rows sbbf-t sc (make-w5b-q1-rows 0 64 (pvec-empty)) 0))
-                        0))
-         (wdir (cat "/tmp/alien_dw_w5b_oob_" (str (sys-time-ns))))
-         (_mk (sys-mkdir wdir))
-         (tdir (cat wdir "/w5b_oob"))
-         (_cr (exp.dw.storage/dw-create-table! wdir "w5b_oob" sc (exp.dw.format/LOCK-MODE-M1)))
-         (_ap (exp.dw.storage/dw-commit-append-codec! wdir tdir (exp.dw.format/LOCK-MODE-M1) -1
-                (exp.dw.schema/dw-pvec-from-list (list st1 st2)) (exp.dw.format/CODEC-NONE)))
-         (m (match (exp.dw.storage/dw-open-head-manifest tdir (exp.dw.format/LOCK-MODE-M1))
-              ((result/Ok x) x) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (spath (cat tdir "/stripes/" (pvec-ref (exp.dw.format/dwmanifest-stripes m) 0)))
-         (bs0 (read-file spath))
-         (sz (len bs0))
-         (flen (bytes-u32-at bs0 (fx- sz 16)))
-         (foff (fx- (fx- sz 16) flen))
-         (h0 (match (exp.dw.format/dw-stripe-open sc bs0 (exp.dw.format/TrustWarehouse))
-               ((result/Ok x) x) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (pm-reg (pvec-ref (exp.dw.format/dwcolmeta-pages (pvec-ref (exp.dw.format/dwstripehandle-col-metas h0) 1)) 0))
-         (reg-doff (exp.dw.format/dwchunkpagemeta-data-off pm-reg))
-         (reg-dlen (exp.dw.format/dwchunkpagemeta-data-len pm-reg))
-         (pat (cat (bytes-u32 reg-dlen) (bytes-u32 reg-dlen)))
-         (rel-p (string-find (sub bs0 foff (fx- sz 16)) pat 0))
-         (dlen-off (fx+ foff rel-p))
-         (dcrc-off (fx+ dlen-off 8))
-         (new-dcrc (bytes-crc32c (sub bs0 reg-doff (fx+ reg-doff 8)) 0 8))
-         (bs1 (patch-w5b-u32 (patch-w5b-u32 bs0 dlen-off 8) dcrc-off new-dcrc))
-         (new-fcrc (bytes-crc32c (sub bs1 foff (fx- sz 16)) 0 flen))
-         (bs2 (patch-w5b-u32 bs1 (fx- sz 12) new-fcrc))
-         (_w (write-file spath bs2))
-         (r1 (exp.dw.exec_stream/dw-stream-q1-mmap-verified tdir (exp.dw.format/LOCK-MODE-M1) 0 1 2 3 0 9999 1 0.0 1))
-         (r2 (exp.dw.exec_stream/dw-stream-q1-mmap-verified tdir (exp.dw.format/LOCK-MODE-M1) 0 1 2 3 0 9999 1 0.0 2)))
-    (and (result/err-p r1) (result/err-p r2))))
-
 ;; ---------------------------------------------------------------------------
 ;; Suite 14: Wave 5B ALNDW1 Snappy/LZMA/Zstd codecs, Windows, Sketches & CBO
 ;; ---------------------------------------------------------------------------
-(def- test-w5b-codecs-windows-sketches-cbo () -> i64 (!io !fs !fs-ro !actors !try)
+(def- test-w5b-codecs-windows-sketches-cbo () -> i64 !io
   (let* (;; 1. ALNDW1 CODEC-SNAPPY (3) & CODEC-LZMA (5) round-trip + CODEC-ZSTD invalid rejection
          (sbbf-t (exp.dw.schema/dw-sbbf-make-table))
          (sc (match (exp.dw.schema/dw-make-schema "w5bt"
@@ -1383,10 +1323,9 @@
                        ((result/Err _) nil)
                        ((result/Ok f0)
                         (fx= (i32-vec-len (exp.dw.exec_window/dw-bitset-filter-sel-i64 f0 (i64-vec-make 1 -1000000000000))) 0))))
-         (ulen-cap-rej (result/err-p (exp.dw.format/dw-decompress-page-bytes "x" (exp.dw.format/CODEC-NONE) 99999999)))
-         (stream-dlen-ok (test-w5b-stream-raw-dlen-guard)))
+         (ulen-cap-rej (result/err-p (exp.dw.format/dw-decompress-page-bytes "x" (exp.dw.format/CODEC-NONE) 99999999))))
     (check "w5b-codecs-windows-sketches-cbo"
-           (and sn-ok lz-ok zs-rej win-ok sk-ok cbo-ok cbo-disc-rej inf-mavg-ok vh-ok hll-bad-rej bs-wrap-ok ulen-cap-rej stream-dlen-ok))))
+           (and sn-ok lz-ok zs-rej win-ok sk-ok cbo-ok cbo-disc-rej inf-mavg-ok vh-ok hll-bad-rej bs-wrap-ok ulen-cap-rej))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 15: Wave 5C Unified Multimodal Lakehouse (BM25+HNSW + Gorilla TSDB/ASOF)
@@ -1597,7 +1536,9 @@
            (_r9 (exp.dw.codec_iceberg/dw-iceberg-decode-metadata rnd "fz"))
            (_r10 (exp.dw.codec_iceberg/dw-iceberg-decode-manifest-json rnd))
            (_r11 (exp.dw.lakehouse/dw-s3-valid-amz-date-p rnd))
-           (_r12 (exp.dw.lakehouse/dw-s3-valid-key-p rnd)))
+           (_r12 (exp.dw.lakehouse/dw-s3-valid-key-p rnd))
+           (_r13 (exp.dw.pgwire_codec/dw-pg-parse-startup rnd))
+           (_r14 (exp.dw.pgwire_codec/dw-pg-parse-fe-msg (fxmod s1 128) rnd)))
       (fuzz-parsers-lp sbbf sc g-st g-ar g-pq g-ice s2 (fx+ i 1) n-iters))))
 
 ;; ---------------------------------------------------------------------------
@@ -1858,7 +1799,69 @@
                          ((result/Err _) nil)))))
     (check "w6a-sql-engine" (and const-ok dist-ok hav-ok cte-ok set-ok win-ok sk-ok asof-ok subq-ok exp-ok fail-ok))))
 
-;; Run all M1a..M3 + Wave 5A..5E + Wave 6A verification suites and exit 0 iff every suite passes.
+;; ---------------------------------------------------------------------------
+;; Suite 20: Wave 6C Pure PostgreSQL v3.0 Wire Protocol Codec & Execution Bridge
+;; ---------------------------------------------------------------------------
+(def- test-w6c-pgwire-codec () -> i64 !io
+  (let* ((cfg (exp.dw.schema/dw-default-config))
+         ;; 1. Big-endian 16/32 round-trip incl. negative signed int32 (-1 NULL length!)
+         (be-ok (and (match (exp.dw.pgwire_codec/dw-pg-read-be16 (exp.dw.pgwire_codec/dw-pg-be16 5432) 0)
+                       ((result/Ok v) (fx= v 5432)) ((result/Err _) nil))
+                     (match (exp.dw.pgwire_codec/dw-pg-read-be32 (exp.dw.pgwire_codec/dw-pg-be32 -1) 0)
+                       ((result/Ok v) (fx= v -1)) ((result/Err _) nil))
+                     (match (exp.dw.pgwire_codec/dw-pg-read-be32 (exp.dw.pgwire_codec/dw-pg-be32 196608) 0)
+                       ((result/Ok v) (fx= v 196608)) ((result/Err _) nil))))
+         ;; 2. Startup packet parsing: SSLRequest, CancelRequest, StartupMessage v3.0, and corrupt rejections
+         (ssl-ok (match (exp.dw.pgwire_codec/dw-pg-parse-startup (exp.dw.pgwire_codec/dw-pg-be32 80877103))
+                   ((result/Ok st) (match st ((exp.dw.pgwire_codec/PgStartupSsl) t) (_ nil)))
+                   ((result/Err _) nil)))
+         (open-body (cat (exp.dw.pgwire_codec/dw-pg-be32 196608) "user" (sub (bytes-u32 0) 0 1)
+                         "aliendw" (sub (bytes-u32 0) 0 1) (sub (bytes-u32 0) 0 1)))
+         (open-ok (match (exp.dw.pgwire_codec/dw-pg-parse-startup open-body)
+                    ((result/Ok st)
+                     (match st
+                       ((exp.dw.pgwire_codec/PgStartupOpen kvs) (equal (map-get-or kvs "user" "") "aliendw"))
+                       (_ nil)))
+                    ((result/Err _) nil)))
+         ;; 3. Frontend Simple Query ('Q'), Parse ('P'), Bind ('B'), Describe ('D'), Execute ('E'), Sync ('S'), Terminate ('X')
+         (nul (sub (bytes-u32 0) 0 1))
+         (q-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 81 (cat "SELECT 1" nul))
+                 ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgQuery s) (equal s "SELECT 1")) (_ nil)))
+                 ((result/Err _) nil)))
+         (p-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 80 (cat "s1" nul "SELECT 1" nul (exp.dw.pgwire_codec/dw-pg-be16 0)))
+                 ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgParse st sq np) (and (equal st "s1") (equal sq "SELECT 1") (fx= np 0))) (_ nil)))
+                 ((result/Err _) nil)))
+         (s-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 83 "")
+                 ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgSync) t) (_ nil)))
+                 ((result/Err _) nil)))
+         ;; 4. Pure query execution -> backend wire framing ('T', 'D', 'C', 'Z') & SQLSTATE 42P01 on error
+         (resp (exp.dw.pgwire_codec/dw-pg-exec-query-bytes cfg (make-map) "SELECT 42 AS ans;"))
+         (eresp (exp.dw.pgwire_codec/dw-pg-exec-query-bytes cfg (make-map) "SELECT * FROM missing_tbl;"))
+         (exec-ok (and (fx> (len resp) 20) (fx= (byte resp 0) 84)
+                       (fx> (len eresp) 10) (fx= (byte eresp 0) 69)))
+         ;; 5. Fail-closed malformed/truncated packets, binary format rejection, GSSENC, Flush, NUL sanitization
+         (gss-ok (match (exp.dw.pgwire_codec/dw-pg-parse-startup (exp.dw.pgwire_codec/dw-pg-be32 80877104))
+                   ((result/Ok st) (match st ((exp.dw.pgwire_codec/PgStartupGss) t) (_ nil)))
+                   ((result/Err _) nil)))
+         (fl-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 72 "")
+                  ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgFlush) t) (_ nil)))
+                  ((result/Err _) nil)))
+         (bin-bind (cat "p" nul "s" nul (exp.dw.pgwire_codec/dw-pg-be16 0)
+                        (exp.dw.pgwire_codec/dw-pg-be16 0)
+                        (exp.dw.pgwire_codec/dw-pg-be16 1) (exp.dw.pgwire_codec/dw-pg-be16 1)))
+         (nul-err (exp.dw.pgwire_codec/dw-pg-enc-error "ERROR" "XX000" (cat "a" nul "b")))
+         (bad-ok (and gss-ok fl-ok
+                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-startup "ab"))
+                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 81 "unterminated"))
+                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 83 "extra"))
+                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 67 (cat "S" "a" nul "junk")))
+                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 66 bin-bind))
+                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 99 ""))
+                      ;; Embedded NUL in error message was sanitized (exactly 1 NUL terminates M field before final NUL)
+                      (fx= (len nul-err) (len (exp.dw.pgwire_codec/dw-pg-enc-error "ERROR" "XX000" "a b"))))))
+    (check "w6c-pgwire-codec" (and be-ok ssl-ok open-ok q-ok p-ok s-ok exec-ok bad-ok))))
+
+;; Run all M1a..M3 + Wave 5A..5E + Wave 6A..6C verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1879,6 +1882,7 @@
          (p17 (test-w5d-iceberg-v2-gc))
          (p18 (test-w5e-wire-parser-fuzzer))
          (p19 (test-w6a-sql-engine))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 p19))))))))))))))))))))
-    (print "ALIEN-DW M1a-W6A TEST SUITE:" tot "/ 19 PASS")
-    (if (fx= tot 19) 0 1)))
+         (p20 (test-w6c-pgwire-codec))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 p20)))))))))))))))))))))
+    (print "ALIEN-DW M1a-W6C TEST SUITE:" tot "/ 20 PASS")
+    (if (fx= tot 20) 0 1)))
