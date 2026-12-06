@@ -3923,14 +3923,14 @@ xa_air_rt_w1d_bytes_crc_pvec() ->
             [
                 'let*',
                 [[wv0, i64, ['val->i64', v]], [w0, i64, ['val->i64', start_v]], [w1, i64, ['val->i64', cnt_v]]],
-                ['if', ['!=', ['and', wv0, 7], 5], [tailcall, "rt_w1d_err_len_type_val"]],
+                ['if', ['!=', ['and', wv0, 7], 5], [tailcall, "rt_w1d_err_len_type_val", v]],
                 [
                     'let*',
                     [[sub, i64, ['and', [load, i64, ['i64->ptr', wv0], -5], 248]], [sh, i64, -1]],
                     ['if', ['or', ['==', sub, 56], ['==', sub, 136]], ['set!', sh, 3]],
                     ['if', ['or', ['==', sub, 88], ['==', sub, 184]], ['set!', sh, 2]],
                     ['if', ['==', sub, 248], ['set!', sh, 0]],
-                    ['if', ['<', sh, 0], [tailcall, "rt_w1d_err_len_type_val"]],
+                    ['if', ['<', sh, 0], [tailcall, "rt_w1d_err_len_type_val", v]],
                     ['if', ['or', ['!=', ['and', w0, 7], 0], ['!=', ['and', w1, 7], 0]], [tailcall, "rt_prim_oob_val"]],
                     [
                         'let',
@@ -4230,6 +4230,7 @@ xa_air_rt_w1d_pvec_sel2() ->
                                 'let*',
                                 [
                                     [sbuf, ptr, [alloca, 16388]],
+                                    [sbuf_i, i64, ['ptr->i64', sbuf]],
                                     [vp, ptr, ['i64->ptr', ['+', ['val->i64', v], 11]]],
                                     [sp, ptr, ['i64->ptr', ['+', ['val->i64', sel], 11]]],
                                     [j, i64, 0],
@@ -4267,7 +4268,7 @@ xa_air_rt_w1d_pvec_sel2() ->
                                         [
                                             progn,
                                             [store, i64, ['i64->ptr', ['+', p, ['-', totb, 8]]], 0, 0],
-                                            [memcpy, ['i64->ptr', ['+', p, 16]], sbuf, nb]
+                                            [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', sbuf_i], nb]
                                         ]
                                     ],
                                     [ret, ['i64->val', ['or', p, 5]]]
