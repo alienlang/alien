@@ -1,0 +1,847 @@
+;;; lib/acr_quic_wire.aln -- Macro-free RFC 9000/9001/9002 wire helpers for lib/acr_quic.aln
+;;; Byte and hex helpers, varints and packet numbers, ACK range codecs, Initial secrets and header protection
+;;; masks, AVL trees for out-of-order reassembly (ChunkTree) and in-flight packets (SentTree, generic over the
+;;; frame type), transport parameters, handshake secrets and the RFC 9002 RTT/NewReno arithmetic.
+;;; Internal sub-module: import lib/acr_quic.aln (which keeps the public API) rather than this file.
+
+(module acr_quic_wire
+  (export
+    b1 be32 rd24 rd32 be-int zeros xor-bytes ct-eq imin imax hex-loop unhex hexc vlq-ceiling vlq-encode vlq
+    vlq-size-at vlq-ok vlq-at vlq-decode vlqs pn-bytes enc-ack max-stream-count zero-run stream-count-at
+    dec-ack-ranges dec-lenbytes pn-nonce hp-mask pad-min reserved-set QSent make-qsent qsent-pn qsent-time
+    qsent-size qsent-frames ChunkTree CkTip SentTree SnTip QStream make-qstream qstream-id qstream-tx-buf
+    qstream-tx-off qstream-tx-fin qstream-tx-fin-sent qstream-tx-max qstream-tx-reset qstream-rx-chunks
+    qstream-rx-off qstream-rx-ready qstream-rx-ready-len qstream-rx-fin qstream-rx-high qstream-rx-max
+    qstream-rx-read qstream-rx-reset qstream-fin-delivered qstream-with-tx-buf qstream-with-tx-off
+    qstream-with-tx-fin qstream-with-tx-fin-sent qstream-with-tx-max qstream-with-tx-reset
+    qstream-with-rx-chunks qstream-with-rx-ready qstream-with-rx-ready-len qstream-with-rx-fin
+    qstream-with-rx-max qstream-with-rx-read qstream-with-rx-reset qstream-with-fin-delivered QCong
+    make-qcong qcong-cwnd qcong-ssthresh qcong-bif qcong-srtt qcong-pto-count qcong-probes qcong-with-bif
+    qcong-with-pto-count qcong-with-probes QFlow make-qflow qflow-peer-max-data qflow-tx-data
+    qflow-rx-max-data qflow-rx-data qflow-rx-read qflow-peer-sd-bl qflow-peer-sd-br qflow-peer-sd-uni
+    qflow-peer-max-bidi qflow-peer-max-uni qflow-next-bidi qflow-next-uni qflow-peer-bidi-count
+    qflow-peer-uni-count qflow-our-max-bidi qflow-our-max-uni qflow-peer-bidi-closed qflow-peer-uni-closed
+    qflow-with-peer-max-data qflow-with-tx-data qflow-with-rx-max-data qflow-with-rx-data qflow-with-rx-read
+    qflow-with-peer-max-bidi qflow-with-peer-max-uni qflow-with-next-bidi qflow-with-next-uni
+    qflow-with-peer-bidi-count qflow-with-peer-uni-count qflow-with-our-max-bidi qflow-with-our-max-uni
+    qflow-with-peer-bidi-closed qflow-with-peer-uni-closed QCnt make-qcnt qcnt-sent qcnt-recv qcnt-lost
+    qcnt-retx qcnt-dropped qcnt-app-elic qcnt-with-sent qcnt-with-recv qcnt-with-lost qcnt-with-retx
+    qcnt-with-dropped qcnt-with-app-elic QHs make-qhs qhs-priv qhs-pub qhs-random qhs-transcript
+    qhs-hs-secret qhs-c-hs qhs-s-hs qhs-peer-key qhs-step qhs-with-transcript qhs-with-hs-secret
+    qhs-with-c-hs qhs-with-s-hs qhs-with-peer-key qhs-with-step new-stream seed-bytes random-seed sent-bytes
+    take-ranges ranges-add-loop drop-ranges ranges-has RxIns rxins-chunks rxins-off rxins-data rxins-ok
+    stream-chunk-cap crypto-chunk-cap ck-count ck-bytes reasm-insert chunks-len rev-onto tp-int tp-bytes
+    decode-tp peer-tp-flow hs-wrap hs-secrets ap-secrets finished-mac cv-content alpn-bytes sn-count sn-tmax
+    sn-put sn-get sn-min sn-drop-min sn-del sn-range-desc sn-all loss-delay pto-period rtt-update cc-on-ack
+    cc-on-loss acked-packets lost-packets loss-deadline-loop dl-min uni-sid stream-sendable drop-sid
+    max-path-resps pn-sum max-pkt deadline-after max-server-conns dgram-dcid call-tag)
+  (import acr_tls :as tls)
+
+  ;; ==========================================================================
+  ;; 1. Byte and hex helpers
+  ;; ==========================================================================
+
+  ;; Encode the low 8 bits of v as one byte.
+  (def b1 ((v i64)) -> str (bytes-byte (fxand v 255)))
+
+  ;; Encode the low 16 bits of v big-endian.
+  (def- be16 ((v i64)) -> str (cat (b1 (fxshr v 8)) (b1 v)))
+
+  ;; Encode the low 24 bits of v big-endian (handshake message lengths).
+  (def- be24 ((v i64)) -> str (cat (b1 (fxshr v 16)) (b1 (fxshr v 8)) (b1 v)))
+
+  ;; Encode the low 32 bits of v big-endian.
+  (def be32 ((v i64)) -> str (cat (be16 (fxshr v 16)) (be16 v)))
+
+  ;; Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number).
+  (def- be64 ((v i64)) -> str (cat (be32 (fxshr v 32)) (be32 v)))
+
+  ;; Read a big-endian 24-bit integer at offset i.
+  (def rd24 ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2)))))
+
+  ;; Read a big-endian 32-bit integer at offset i.
+  (def rd32 ((s str) (i i64)) -> i64
+    (fxor (fxshl (rd24 s i) 8) (byte s (fx+ i 3))))
+
+  ;; Fold a bounded big-endian byte span into an integer for packet numbers and varints.
+  (def be-int ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (be-int s (fx+ i 1) end (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; Accumulate n copies of byte b into chunk list acc.
+  (def- rep-loop ((n i64) (b str) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (rep-loop (fx- n 1) b (cons b acc))))
+
+  ;; Build n zero bytes for padding, nonces and HKDF inputs.
+  (def zeros ((n i64)) -> str
+    (if (fx<= n 0) "" (zeros-pos n)))
+
+  ;; n > 0 zero bytes built from 8-byte chunks.
+  (def- zeros-pos ((n i64)) -> str
+    (rep-loop (fxshr n 3) (bytes-u64 0) (list (sub (bytes-u64 0) 0 (fxand n 7)))))
+
+  ;; XOR two byte strings over the length of a, building the result back to front.
+  (def- xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (xor-loop a b (fx- i 1) (cons (b1 (fxxor (byte a i) (byte b i))) acc))))
+
+  ;; XOR equal-length byte strings (nonce construction and header protection masks).
+  (def xor-bytes ((a str) (b str)) -> str (xor-loop a b (fx- (len a) 1) nil))
+
+  ;; Accumulate byte differences so the comparison time depends only on the length.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (d i64)) -> bool
+    (if (fx>= i (len a)) (fx= d 0) (ct-eq-loop a b (fx+ i 1) (fxor d (fxxor (byte a i) (byte b i))))))
+
+  ;; Constant-time equality for Finished verification.
+  (def ct-eq ((a str) (b str)) -> bool
+    (and (fx= (len a) (len b)) (ct-eq-loop a b 0 0)))
+
+  ;; Smaller of two fixnums.
+  (def imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Lowercase hex digit for a nibble.
+  (def- hex-nib ((v i64)) -> str (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+
+  ;; Hex-encode s from the end so the chunk list comes out in order.
+  (def hex-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (hex-loop s (fx- i 1) (cons (hex-nib (fxshr (byte s i) 4)) (cons (hex-nib (fxand (byte s i) 15)) acc)))))
+
+  ;; Decode one hex digit to 0..15, or -1 when invalid.
+  (def- unhex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Decode hex pairs from offset i, failing on any invalid digit.
+  (def- unhex-loop ((s str) (i i64) (acc (list str))) -> (? str)
+    (if (fx>= i (len s)) (bytes-concat (reverse acc))
+      (let ((h (unhex-val (byte s i)))
+            (l (unhex-val (byte s (fx+ i 1)))))
+        (if (or (fx< h 0) (fx< l 0)) nil (unhex-loop s (fx+ i 2) (cons (b1 (fxor (fxshl h 4) l)) acc))))))
+
+  ;; Decode a hex string to bytes, or nil for odd length or invalid digits.
+  (def unhex ((s str)) -> (? str)
+    (if (fx= (fxand (len s) 1) 1) nil (unhex-loop s 0 nil)))
+
+  ;; Decode a trusted constant hex string, failing loudly on a typo.
+  (def hexc ((s str)) -> str
+    (let ((r (unhex s)))
+      (if (null r) (error "acr_quic: bad hex constant") r)))
+
+  ;; ==========================================================================
+  ;; 2. RFC 9000 Section 16 variable-length integers
+  ;; ==========================================================================
+
+  ;; Largest varint this implementation represents (fixnum ceiling 2^60-1, below the RFC's 2^62-1).
+  (def vlq-ceiling () -> i64 1152921504606846975)
+
+  ;; Minimal varint encoding of v, or nil when v is negative or above the fixnum ceiling.
+  (def vlq-encode ((v i64)) -> (? str)
+    (cond
+      ((or (fx< v 0) (fx> v (vlq-ceiling))) nil)
+      ((fx< v 64) (b1 v))
+      ((fx< v 16384) (be16 (fxor v 16384)))
+      ((fx< v 1073741824) (be32 (fxor v 2147483648)))
+      (t (cat (be32 (fxor (fxshr v 32) 3221225472)) (be32 v)))))
+
+  ;; Encode a varint the implementation produced itself; an out-of-range value is a bug.
+  (def vlq ((v i64)) -> str
+    (let ((e (vlq-encode v)))
+      (if (null e) (error "acr_quic: varint out of range") e)))
+
+  ;; Encoded size announced by the two high bits of the first byte.
+  (def vlq-size-at ((s str) (off i64)) -> i64 (fxshl 1 (fxshr (byte s off) 6)))
+
+  ;; True when a complete varint fits before end and its value stays within the fixnum ceiling.
+  (def vlq-ok ((s str) (off i64) (end i64)) -> bool
+    (and (fx>= off 0) (fx< off end) (fx<= (fx+ off (vlq-size-at s off)) end)
+         (or (fx< (byte s off) 192) (fx< (fxand (byte s off) 63) 16))))
+
+  ;; Value of the varint at off (caller has checked vlq-ok).
+  (def vlq-at ((s str) (off i64)) -> i64
+    (be-int s (fx+ off 1) (fx+ off (vlq-size-at s off)) (fxand (byte s off) 63)))
+
+  ;; Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
+  (def vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
+    (if (vlq-ok s off (len s)) (cons (vlq-at s off) (fx+ off (vlq-size-at s off))) nil))
+
+  ;; Read n consecutive varints before end as (values . next-offset), or nil when malformed.
+  (def vlqs ((s str) (off i64) (end i64) (n i64) (acc (list i64))) -> (? (pair (list i64) i64))
+    (cond
+      ((fx<= n 0) (cons (reverse acc) off))
+      ((vlq-ok s off end) (vlqs s (fx+ off (vlq-size-at s off)) end (fx- n 1) (cons (vlq-at s off) acc)))
+      (t nil)))
+
+  ;; ==========================================================================
+  ;; 3. Packet number encoding
+  ;; ==========================================================================
+
+  ;; Low n bytes of pn, big-endian.
+  (def pn-bytes ((pn i64) (n i64)) -> str (sub (be32 pn) (fx- 4 n) 4))
+
+  ;; ==========================================================================
+  ;; 4. Frame field codecs (RFC 9000 Section 19)
+  ;; ==========================================================================
+
+  ;; Encode the additional ACK ranges as gap/length varint pairs after the first range.
+  (def- enc-ack-ranges ((prev-lo i64) (rs (list (pair i64 i64))) (acc (list str))) -> str
+    (if (null rs) (bytes-concat (reverse acc))
+      (let ((hi (car (car rs)))
+            (lo (cdr (car rs))))
+        (enc-ack-ranges lo (cdr rs) (cons (cat (vlq (fx- (fx- prev-lo hi) 2)) (vlq (fx- hi lo))) acc)))))
+
+  ;; Encode an ACK frame (type 0x02) from descending ranges.
+  (def enc-ack ((delay i64) (rs (list (pair i64 i64)))) -> str
+    (let ((hi (car (car rs)))
+          (lo (cdr (car rs))))
+      (cat (b1 2) (vlq hi) (vlq delay) (vlq (fx- (len rs) 1)) (vlq (fx- hi lo))
+           (enc-ack-ranges lo (cdr rs) nil))))
+
+  ;; Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
+  ;; received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
+  (def max-stream-count () -> i64 288230376151711744)
+
+  ;; Count a run of zero bytes (consecutive PADDING frames).
+  (def zero-run ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (byte s i) 0)) (zero-run s (fx+ i 1) end) i))
+
+  ;; Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
+  ;; 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
+  (def stream-count-at ((s str) (off i64) (end i64)) -> (? (pair i64 i64))
+    (cond
+      ((vlq-ok s off end) (cons (vlq-at s off) (fx+ off (vlq-size-at s off))))
+      ((and (fx>= off 0) (fx<= (fx+ off 8) end) (fx= (byte s off) 208) (fx= (zero-run s (fx+ off 1) (fx+ off 8)) (fx+ off 8)))
+       (cons (vlq-ceiling) (fx+ off 8)))
+      (t nil)))
+
+  ;; Decode additional ACK ranges, rejecting any that would go below packet number zero.
+  (def dec-ack-ranges ((s str) (p i64) (end i64) (n i64) (prev-lo i64) (acc (list (pair i64 i64))))
+    -> (? (pair (list (pair i64 i64)) i64))
+    (if (fx<= n 0) (cons (reverse acc) p)
+      (let ((r (vlqs s p end 2 nil)))
+        (if (null r) nil
+          (let ((gap (nth 0 (car r)))
+                (rl (nth 1 (car r))))
+            (if (or (fx< gap 0) (fx< prev-lo 2) (fx> gap (fx- prev-lo 2))) nil
+              (let ((hi (fx- (fx- prev-lo gap) 2)))
+                (if (or (fx< rl 0) (fx> rl hi)) nil
+                  (dec-ack-ranges s (cdr r) end (fx- n 1) (fx- hi rl) (cons (cons hi (fx- hi rl)) acc))))))))))
+
+  ;; Decode a varint length followed by that many bytes as (bytes . next), or nil.
+  (def dec-lenbytes ((s str) (p i64) (end i64)) -> (? (pair str i64))
+    (if (not (vlq-ok s p end)) nil
+      (let* ((n (vlq-at s p))
+             (q (fx+ p (vlq-size-at s p))))
+        (if (or (fx< n 0) (fx> n (fx- end q))) nil (cons (sub s q (fx+ q n)) (fx+ q n))))))
+
+  ;; ==========================================================================
+  ;; 5. Packet protection helpers (RFC 9001 Section 5)
+  ;; ==========================================================================
+
+  ;; Per-packet AEAD nonce: the IV XORed with the left-padded packet number.
+  (def pn-nonce ((iv str) (pn i64)) -> str (xor-bytes iv (cat (zeros 4) (be64 pn))))
+
+  ;; ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
+  (def hp-mask ((hp str) (sample str)) -> str
+    (sub (tls/chacha20-block hp (bytes-u32-at sample 0) (sub sample 4 16)) 0 5))
+
+  ;; Append zero bytes (PADDING frames) until payload has at least n bytes.
+  (def pad-min ((payload str) (n i64)) -> str
+    (if (fx>= (len payload) n) payload (cat payload (zeros (fx- n (len payload))))))
+
+  ;; True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18).
+  (def reserved-set ((long bool) (b0 i64)) -> bool (not (fx= (fxand b0 (if long 12 24)) 0)))
+
+  ;; ==========================================================================
+  ;; 6. Connection state records and the in-flight SentTree
+  ;; ==========================================================================
+
+  ;; One sent ack-eliciting packet awaiting acknowledgement.
+  (struct (QSent f) (pn i64) (time i64) (size i64) (frames (list f)))
+
+  ;; Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
+  ;; tree whose nodes cache their height and chunk count (CkTip is the empty tree).
+  (data ChunkTree
+    (CkTip)
+    (CkNode (l ChunkTree) (k i64) (v str) (r ChunkTree) (h i64) (n i64)))
+
+  ;; In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
+  ;; their height, packet count and latest send time (SnTip is the empty tree).
+  (data (SentTree f)
+    (SnTip)
+    (SnNode (l (SentTree f)) (p (QSent f)) (r (SentTree f)) (h i64) (n i64) (tmax i64)))
+
+  ;; One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
+  ;; (reversed), final size, highest offset, advertised limit, bytes read and reset code.
+  (struct QStream
+    (id i64) (tx-buf str) (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
+    (rx-chunks ChunkTree) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
+    (rx-high i64) (rx-max i64) (rx-read i64) (rx-reset i64) (fin-delivered bool))
+
+  ;; RFC 9002 congestion and RTT state (nanoseconds).
+  (struct QCong
+    (cwnd i64) (ssthresh i64) (bif i64) (recovery i64) (srtt i64) (rttvar i64) (latest i64)
+    (pto-count i64) (probes i64))
+
+  ;; Connection flow control and stream accounting.
+  (struct QFlow
+    (peer-max-data i64) (tx-data i64) (rx-max-data i64) (rx-data i64) (rx-read i64)
+    (peer-sd-bl i64) (peer-sd-br i64) (peer-sd-uni i64) (peer-max-bidi i64) (peer-max-uni i64)
+    (next-bidi i64) (next-uni i64) (peer-bidi-count i64) (peer-uni-count i64)
+    (our-max-bidi i64) (our-max-uni i64) (peer-bidi-closed i64) (peer-uni-closed i64))
+
+  ;; Packet counters.
+  (struct QCnt (sent i64) (recv i64) (lost i64) (retx i64) (dropped i64) (app-elic i64))
+
+  ;; Handshake secrets and progress (client steps 0..5, server steps 10..12).
+  (struct QHs
+    (priv str) (pub str) (random str) (transcript str) (hs-secret str) (c-hs str) (s-hs str)
+    (peer-key str) (step i64))
+
+  ;; Fresh stream with the given send and receive limits.
+  (def new-stream ((sid i64) (tx-max i64) (rx-max i64)) -> QStream
+    (make-qstream sid "" 0 nil nil tx-max nil (CkTip) 0 nil 0 -1 0 rx-max 0 -1 nil))
+
+  ;; Derive 32 independent bytes for purpose label from a connection seed.
+  (def seed-bytes ((seed str) (label str)) -> str (hmac-sha256 seed label))
+
+  ;; 32-byte seed from three kernel CSPRNG UUIDs.
+  (def random-seed () -> str !fs-ro
+    (sha256 (cat (read-file "/proc/sys/kernel/random/uuid") (read-file "/proc/sys/kernel/random/uuid")
+                 (read-file "/proc/sys/kernel/random/uuid"))))
+
+  ;; Sum the in-flight bytes of sent packets.
+  (def (sent-bytes f) ((ps (list (QSent f))) (acc i64)) -> i64
+    (if (null ps) acc (sent-bytes (cdr ps) (fx+ acc (qsent-size (car ps))))))
+
+  ;; ==========================================================================
+  ;; 7. Received packet number ranges and reassembly
+  ;; ==========================================================================
+
+  ;; Keep at most n leading ranges.
+  (def take-ranges ((rs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null rs) (fx<= n 0)) (reverse acc) (take-ranges (cdr rs) (fx- n 1) (cons (car rs) acc))))
+
+  ;; Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+  (def ranges-add-loop ((rs (list (pair i64 i64))) (pn i64) (prefix (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null rs) (append (reverse prefix) (list (cons pn pn)))
+      (let ((hi (car (car rs)))
+            (lo (cdr (car rs))))
+        (cond
+          ((fx> pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn pn) rs)))
+          ((fx= pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn lo) (cdr rs))))
+          ((fx>= pn lo) (append (reverse prefix) rs))
+          ((fx= pn (fx- lo 1))
+           (let ((rest (cdr rs)))
+             (if (and (not (null rest)) (fx= (car (car rest)) (fx- pn 1)))
+               (append (reverse prefix) (cons (cons hi (cdr (car rest))) (cdr rest)))
+               (append (reverse prefix) (cons (cons hi pn) rest)))))
+          (t (ranges-add-loop (cdr rs) pn (cons (car rs) prefix)))))))
+
+  ;; Ranges after the first n (the ones take-ranges drops).
+  (def drop-ranges ((rs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
+    (if (or (null rs) (fx<= n 0)) rs (drop-ranges (cdr rs) (fx- n 1))))
+
+  ;; True when pn was already received (duplicate suppression).
+  (def ranges-has ((rs (list (pair i64 i64))) (pn i64)) -> bool
+    (cond
+      ((null rs) nil)
+      ((and (fx<= pn (car (car rs))) (fx>= pn (cdr (car rs)))) t)
+      (t (ranges-has (cdr rs) pn))))
+
+  ;; True when pn lies in one of the acknowledged ranges.
+  (def- in-ranges ((rs (list (pair i64 i64))) (pn i64)) -> bool (ranges-has rs pn))
+
+  ;; Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
+  ;; newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
+  (struct RxIns (chunks ChunkTree) (off i64) (data (list str)) (ok bool))
+
+  ;; Most out-of-order chunks buffered per stream (legitimate 1000-byte framing of a 256 KiB window
+  ;; needs about 262).
+  (def stream-chunk-cap () -> i64 1024)
+
+  ;; Most out-of-order CRYPTO chunks buffered per packet number space (a 64 KiB window of 900-byte
+  ;; frames needs about 73).
+  (def crypto-chunk-cap () -> i64 256)
+
+  ;; Height of a chunk tree (0 when empty).
+  (def- ck-height ((ck ChunkTree)) -> i64
+    (match ck ((CkNode _ _ _ _ h _) h) (_ 0)))
+
+  ;; Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
+  (def ck-count ((ck ChunkTree)) -> i64
+    (match ck ((CkNode _ _ _ _ _ n) n) (_ 0)))
+
+  ;; Node over two subtrees with its cached height and chunk count.
+  (def- ck-node ((l ChunkTree) (k i64) (v str) (r ChunkTree)) -> ChunkTree
+    (CkNode l k v r (fx+ 1 (imax (ck-height l) (ck-height r))) (fx+ 1 (fx+ (ck-count l) (ck-count r)))))
+
+  ;; Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+  (def- ck-balance ((l ChunkTree) (k i64) (v str) (r ChunkTree)) -> ChunkTree
+    (let ((hl (ck-height l))
+          (hr (ck-height r)))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l
+           ((CkNode ll lk lv lr _ _)
+            (if (fx>= (ck-height ll) (ck-height lr))
+              (ck-node ll lk lv (ck-node lr k v r))
+              (match lr
+                ((CkNode ml mk mv mr _ _) (ck-node (ck-node ll lk lv ml) mk mv (ck-node mr k v r)))
+                (_ (ck-node l k v r)))))
+           (_ (ck-node l k v r))))
+        ((fx> hr (fx+ hl 1))
+         (match r
+           ((CkNode rl rk rv rr _ _)
+            (if (fx>= (ck-height rr) (ck-height rl))
+              (ck-node (ck-node l k v rl) rk rv rr)
+              (match rl
+                ((CkNode ml mk mv mr _ _) (ck-node (ck-node l k v ml) mk mv (ck-node mr rk rv rr)))
+                (_ (ck-node l k v r)))))
+           (_ (ck-node l k v r))))
+        (t (ck-node l k v r)))))
+
+  ;; Insert the chunk v starting at k (replacing a chunk with an equal start).
+  (def- ck-put ((ck ChunkTree) (k i64) (v str)) -> ChunkTree
+    (match ck
+      ((CkNode l k0 v0 r _ _)
+       (cond
+         ((fx< k k0) (ck-balance (ck-put l k v) k0 v0 r))
+         ((fx> k k0) (ck-balance l k0 v0 (ck-put r k v)))
+         (t (ck-node l k v r))))
+      (_ (ck-node (CkTip) k v (CkTip)))))
+
+  ;; Lowest chunk as (start . data), or nil when the tree is empty.
+  (def- ck-min ((ck ChunkTree)) -> (? (pair i64 str))
+    (match ck
+      ((CkNode l k v _ _ _) (if (fx= (ck-count l) 0) (cons k v) (ck-min l)))
+      (_ nil)))
+
+  ;; Tree without its lowest chunk.
+  (def- ck-drop-min ((ck ChunkTree)) -> ChunkTree
+    (match ck
+      ((CkNode l k v r _ _) (if (fx= (ck-count l) 0) r (ck-balance (ck-drop-min l) k v r)))
+      (_ ck)))
+
+  ;; Chunk with the greatest start at or below x as (start . data), else best.
+  (def- ck-floor ((ck ChunkTree) (x i64) (best (? (pair i64 str)))) -> (? (pair i64 str))
+    (match ck
+      ((CkNode l k v r _ _)
+       (cond
+         ((fx= k x) (cons k v))
+         ((fx< k x) (ck-floor r x (cons k v)))
+         (t (ck-floor l x best))))
+      (_ best)))
+
+  ;; Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
+  (def- ck-range ((ck ChunkTree) (lo i64) (hi i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (match ck
+      ((CkNode l k v r _ _)
+       (let* ((acc1 (if (fx< (fx+ k 1) hi) (ck-range r lo hi acc) acc))
+              (acc2 (if (and (fx>= k lo) (fx< k hi)) (cons (cons k v) acc1) acc1)))
+         (if (fx> k lo) (ck-range l lo hi acc2) acc2)))
+      (_ acc)))
+
+  ;; Total bytes buffered in a chunk tree.
+  (def ck-bytes ((ck ChunkTree)) -> i64
+    (match ck ((CkNode l _ v r _ _) (fx+ (len v) (fx+ (ck-bytes l) (ck-bytes r)))) (_ 0)))
+
+  ;; Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
+  ;; uncovered from a onward, prepended to acc.
+  (def- gap-pieces ((d str) (off i64) (end i64) (a i64) (cs (list (pair i64 str))) (acc (list (pair i64 str))))
+    -> (list (pair i64 str))
+    (if (null cs)
+      (if (fx< a end) (cons (cons a (sub d (fx- a off) (fx- end off))) acc) acc)
+      (let* ((k (car (car cs)))
+             (acc1 (if (fx< a k) (cons (cons a (sub d (fx- a off) (fx- k off))) acc) acc)))
+        (gap-pieces d off end (imax a (fx+ k (len (cdr (car cs))))) (cdr cs) acc1))))
+
+  ;; Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
+  ;; chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
+  (def- uncovered-pieces ((ck ChunkTree) (off i64) (d str)) -> (list (pair i64 str))
+    (let* ((end (fx+ off (len d)))
+           (p (ck-floor ck off nil))
+           (a (if (null p) off (imax off (fx+ (car p) (len (cdr p)))))))
+      (gap-pieces d off end a (ck-range ck (fx+ off 1) end nil) nil)))
+
+  ;; Store disjoint pieces in the chunk tree.
+  (def- put-pieces ((ck ChunkTree) (ps (list (pair i64 str)))) -> ChunkTree
+    (if (null ps) ck (put-pieces (ck-put ck (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+  ;; Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
+  ;; (chunks . tail) where tail is the part of the one chunk that may straddle end.
+  (def- absorb ((ck ChunkTree) (end i64) (tail str)) -> (pair ChunkTree str)
+    (let ((m (ck-min ck)))
+      (if (null m) (cons ck tail)
+        (let ((k (car m))
+              (x (cdr m)))
+          (if (fx>= k end) (cons ck tail)
+            (absorb (ck-drop-min ck) end (if (fx> (fx+ k (len x)) end) (sub x (fx- end k) (len x)) tail)))))))
+
+  ;; Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
+  (def- reasm-drain ((ck ChunkTree) (rxo i64) (acc (list str))) -> RxIns
+    (let ((m (ck-min ck)))
+      (cond
+        ((null m) (make-rxins ck rxo (reverse acc) t))
+        ((not (fx= (car m) rxo)) (make-rxins ck rxo (reverse acc) t))
+        (t
+         (reasm-drain (ck-drop-min ck) (fx+ rxo (len (cdr m))) (cons (cdr m) acc))))))
+
+  ;; Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
+  ;; trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
+  ;; held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
+  ;; buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
+  ;; included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+  (def reasm-insert ((chunks ChunkTree) (rxo i64) (off i64) (d str) (cap i64)) -> RxIns
+    (let ((end (fx+ off (len d))))
+      (cond
+        ((or (fx= (len d) 0) (fx<= end rxo)) (make-rxins chunks rxo nil t))
+        ((fx<= off rxo)
+         (let* ((head (sub d (fx- rxo off) (len d)))
+                (ab (absorb chunks end ""))
+                (first (if (fx= (len (cdr ab)) 0) (list head) (list (cdr ab) head))))
+           (reasm-drain (car ab) (fx+ end (len (cdr ab))) first)))
+        (t
+         (let ((ps (uncovered-pieces chunks off d)))
+           (cond
+             ((null ps) (make-rxins chunks rxo nil t))
+             ((fx> (fx+ (ck-count chunks) (len ps)) cap) (make-rxins chunks rxo nil nil))
+             (t (make-rxins (put-pieces chunks ps) rxo nil t))))))))
+
+  ;; Total length of byte chunks.
+  (def chunks-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (chunks-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Prepend xs onto acc in reverse (pushes in-order chunks onto a reversed queue).
+  (def rev-onto ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; ==========================================================================
+  ;; 8. Transport parameters and handshake secrets
+  ;; ==========================================================================
+
+  ;; Encode one integer transport parameter.
+  (def tp-int ((id i64) (v i64)) -> str
+    (let ((e (vlq v))) (cat (vlq id) (vlq (len e)) e)))
+
+  ;; Encode one byte-string transport parameter.
+  (def tp-bytes ((id i64) (b str)) -> str (cat (vlq id) (vlq (len b)) b))
+
+  ;; Decode transport parameters into id -> raw value, rejecting duplicates and truncation.
+  (def decode-tp ((s str) (off i64) (acc (map i64 str))) -> (? (map i64 str))
+    (cond
+      ((fx>= off (len s)) acc)
+      ((not (vlq-ok s off (len s))) nil)
+      (t
+       (let* ((id (vlq-at s off))
+              (rs (dec-lenbytes s (fx+ off (vlq-size-at s off)) (len s))))
+         (if (or (null rs) (has acc id)) nil (decode-tp s (cdr rs) (put acc id (car rs))))))))
+
+  ;; Integer transport parameter id, dflt when absent, or -1 when malformed.
+  (def- tp-get ((m (map i64 str)) (id i64) (dflt i64)) -> i64
+    (if (not (has m id)) dflt
+      (let* ((raw (get m id))
+             (r (vlq-decode raw 0)))
+        (if (and (not (null r)) (fx= (cdr r) (len raw))) (car r) -1))))
+
+  ;; Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
+  ;; absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
+  (def- tp-stream-count ((m (map i64 str)) (id i64) (dflt i64)) -> i64
+    (if (not (has m id)) dflt
+      (let* ((raw (get m id))
+             (r (stream-count-at raw 0 (len raw))))
+        (if (and (not (null r)) (fx= (cdr r) (len raw))) (imin (car r) (max-stream-count)) -1))))
+
+  ;; Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
+  ;; or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
+  ;; without Retry, neither side sends 0x10.
+  (def peer-tp-flow ((m (map i64 str)) (fl QFlow) (client bool) (dcid str) (odcid str)) -> (? QFlow)
+    (let* ((idle (tp-get m 1 0))
+           (udp (tp-get m 3 65527))
+           (md (tp-get m 4 0))
+           (bl (tp-get m 5 0))
+           (br (tp-get m 6 0))
+           (uni (tp-get m 7 0))
+           (mb (tp-stream-count m 8 0))
+           (mu (tp-stream-count m 9 0))
+           (ade (tp-get m 10 3))
+           (mad (tp-get m 11 25))
+           (acl (tp-get m 14 2))
+           (mig-bad (and (has m 12) (not (fx= (len (get m 12)) 0))))
+           (cid-ok (and (has m 15) (equal (get m 15) dcid)))
+           (odcid-ok (or (not client) (and (has m 0) (equal (get m 0) odcid))))
+           (role-ok (if client (not (has m 16))
+                      (not (or (has m 0) (has m 2) (has m 13) (has m 16)))))
+           (bad (or mig-bad (fx< idle 0) (fx< udp 1200) (fx< md 0) (fx< bl 0) (fx< br 0) (fx< uni 0)
+                    (fx< mb 0) (fx< mu 0)
+                    (fx< ade 0) (fx> ade 20) (fx< mad 0) (fx>= mad 16384) (fx< acl 2))))
+      (if (or bad (not cid-ok) (not odcid-ok) (not role-ok)) nil
+        (qflow-with-peer-max-uni (qflow-with-peer-max-bidi (qflow-with-peer-sd-uni
+                                   (qflow-with-peer-sd-br (qflow-with-peer-sd-bl (qflow-with-peer-max-data fl md) bl) br)
+                                   uni) mb) mu))))
+
+  ;; Frame one handshake message as type, 24-bit length and body.
+  (def hs-wrap ((mt i64) (body str)) -> str (cat (b1 mt) (be24 (len body)) body))
+
+  ;; TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
+  (def hs-secrets ((shared str) (th str)) -> (list str)
+    (let* ((z (zeros 32))
+           (early (tls/hkdf-extract z z))
+           (hs (tls/hkdf-extract (tls/derive-secret early "derived" "") shared)))
+      (list hs (tls/hkdf-expand-label hs "c hs traffic" th 32) (tls/hkdf-expand-label hs "s hs traffic" th 32))))
+
+  ;; TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
+  (def ap-secrets ((hs str) (th str)) -> (pair str str)
+    (let ((master (tls/hkdf-extract (tls/derive-secret hs "derived" "") (zeros 32))))
+      (cons (tls/hkdf-expand-label master "c ap traffic" th 32) (tls/hkdf-expand-label master "s ap traffic" th 32))))
+
+  ;; Finished verify_data: HMAC of the transcript hash under the finished key of base.
+  (def finished-mac ((base str) (th str)) -> str
+    (hmac-sha256 (tls/hkdf-expand-label base "finished" "" 32) th))
+
+  ;; TLS 1.3 CertificateVerify signed content for the server.
+  (def cv-content ((th str)) -> str
+    (cat (rep-loop 64 " " nil) "TLS 1.3, server CertificateVerify" (b1 0) th))
+
+  ;; Encode ALPN as a one-byte length prefix and the protocol name.
+  (def alpn-bytes ((alpn str)) -> str (cat (b1 (len alpn)) alpn))
+
+  ;; ==========================================================================
+  ;; 9. Loss detection and congestion control (RFC 9002)
+  ;; ==========================================================================
+
+  ;; Height of a sent-packet tree (0 when empty).
+  (def- (sn-height f) ((st (SentTree f))) -> i64
+    (match st ((SnNode _ _ _ h _ _) h) (_ 0)))
+
+  ;; Number of in-flight packets in a sent-packet tree, cached in every node.
+  (def (sn-count f) ((st (SentTree f))) -> i64
+    (match st ((SnNode _ _ _ _ n _) n) (_ 0)))
+
+  ;; Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
+  (def (sn-tmax f) ((st (SentTree f))) -> i64
+    (match st ((SnNode _ _ _ _ _ tm) tm) (_ -1)))
+
+  ;; Node over two subtrees with its cached height, packet count and latest send time.
+  (def- (sn-node f) ((l (SentTree f)) (p (QSent f)) (r (SentTree f))) -> (SentTree f)
+    (SnNode l p r (fx+ 1 (imax (sn-height l) (sn-height r))) (fx+ 1 (fx+ (sn-count l) (sn-count r)))
+            (imax (qsent-time p) (imax (sn-tmax l) (sn-tmax r)))))
+
+  ;; Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+  (def- (sn-balance f) ((l (SentTree f)) (p (QSent f)) (r (SentTree f))) -> (SentTree f)
+    (let ((hl (sn-height l))
+          (hr (sn-height r)))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l
+           ((SnNode ll lp lr _ _ _)
+            (if (fx>= (sn-height ll) (sn-height lr))
+              (sn-node ll lp (sn-node lr p r))
+              (match lr
+                ((SnNode ml mp mr _ _ _) (sn-node (sn-node ll lp ml) mp (sn-node mr p r)))
+                (_ (sn-node l p r)))))
+           (_ (sn-node l p r))))
+        ((fx> hr (fx+ hl 1))
+         (match r
+           ((SnNode rl rp rr _ _ _)
+            (if (fx>= (sn-height rr) (sn-height rl))
+              (sn-node (sn-node l p rl) rp rr)
+              (match rl
+                ((SnNode ml mp mr _ _ _) (sn-node (sn-node l p ml) mp (sn-node mr rp rr)))
+                (_ (sn-node l p r)))))
+           (_ (sn-node l p r))))
+        (t (sn-node l p r)))))
+
+  ;; Insert packet p (replacing an entry with the same packet number).
+  (def (sn-put f) ((st (SentTree f)) (p (QSent f))) -> (SentTree f)
+    (match st
+      ((SnNode l q r _ _ _)
+       (cond
+         ((fx< (qsent-pn p) (qsent-pn q)) (sn-balance (sn-put l p) q r))
+         ((fx> (qsent-pn p) (qsent-pn q)) (sn-balance l q (sn-put r p)))
+         (t (sn-node l p r))))
+      (_ (sn-node (SnTip) p (SnTip)))))
+
+  ;; In-flight packet pn, or nil.
+  (def (sn-get f) ((st (SentTree f)) (pn i64)) -> (? (QSent f))
+    (match st
+      ((SnNode l q r _ _ _)
+       (cond
+         ((fx< pn (qsent-pn q)) (sn-get l pn))
+         ((fx> pn (qsent-pn q)) (sn-get r pn))
+         (t q)))
+      (_ nil)))
+
+  ;; Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
+  (def (sn-min f) ((st (SentTree f))) -> (? (QSent f))
+    (match st
+      ((SnNode l q _ _ _ _) (if (fx= (sn-count l) 0) q (sn-min l)))
+      (_ nil)))
+
+  ;; Tree without its lowest numbered packet.
+  (def (sn-drop-min f) ((st (SentTree f))) -> (SentTree f)
+    (match st
+      ((SnNode l q r _ _ _) (if (fx= (sn-count l) 0) r (sn-balance (sn-drop-min l) q r)))
+      (_ st)))
+
+  ;; Tree without packet pn (unchanged when pn is not in flight).
+  (def (sn-del f) ((st (SentTree f)) (pn i64)) -> (SentTree f)
+    (match st
+      ((SnNode l q r _ _ _)
+       (cond
+         ((fx< pn (qsent-pn q)) (sn-balance (sn-del l pn) q r))
+         ((fx> pn (qsent-pn q)) (sn-balance l q (sn-del r pn)))
+         (t (let ((m (sn-min r)))
+              (if (null m) l (sn-balance l m (sn-drop-min r)))))))
+      (_ st)))
+
+  ;; Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
+  ;; packets returned.
+  (def (sn-range-desc f) ((st (SentTree f)) (lo i64) (hi i64) (acc (list (QSent f)))) -> (list (QSent f))
+    (match st
+      ((SnNode l q r _ _ _)
+       (let* ((k (qsent-pn q))
+              (acc1 (if (fx> k lo) (sn-range-desc l lo hi acc) acc))
+              (acc2 (if (and (fx>= k lo) (fx<= k hi)) (cons q acc1) acc1)))
+         (if (fx< k hi) (sn-range-desc r lo hi acc2) acc2)))
+      (_ acc)))
+
+  ;; Every in-flight packet in descending packet number order, prepended to acc.
+  (def (sn-all f) ((st (SentTree f)) (acc (list (QSent f)))) -> (list (QSent f))
+    (match st
+      ((SnNode l q r _ _ _) (sn-all r (cons q (sn-all l acc))))
+      (_ acc)))
+
+  ;; Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+  (def loss-delay ((cc QCong)) -> i64
+    (imax 1000000 (fx/ (fx* 9 (imax (qcong-srtt cc) (qcong-latest cc))) 8)))
+
+  ;; Probe timeout period for space i, before exponential backoff.
+  (def pto-period ((cc QCong) (i i64)) -> i64
+    (fx+ (qcong-srtt cc) (fx+ (imax (fx* 4 (qcong-rttvar cc)) 1000000) (if (fx= i 2) 5000000 0))))
+
+  ;; Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+  (def rtt-update ((cc QCong) (sample i64)) -> QCong
+    (let ((s (imax sample 1000)))
+      (if (fx= (qcong-latest cc) 0)
+        (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc s) (fx/ s 2)) s)
+        (let ((var (fx+ (fx/ (fx* 3 (qcong-rttvar cc)) 4) (fx/ (imax (fx- (qcong-srtt cc) s) (fx- s (qcong-srtt cc))) 4))))
+          (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc (fx+ (fx/ (fx* 7 (qcong-srtt cc)) 8) (fx/ s 8))) var) s)))))
+
+  ;; NewReno growth for one acknowledged packet: slow start below ssthresh, else congestion avoidance.
+  (def (cc-on-ack f) ((cc QCong) (p (QSent f))) -> QCong
+    (let ((bif (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p))))))
+      (cond
+        ((fx<= (qsent-time p) (qcong-recovery cc)) bif)
+        ((fx< (qcong-cwnd cc) (qcong-ssthresh cc)) (qcong-with-cwnd bif (fx+ (qcong-cwnd cc) (qsent-size p))))
+        (t (qcong-with-cwnd bif (fx+ (qcong-cwnd cc) (imax 1 (fx/ (fx* 1200 (qsent-size p)) (qcong-cwnd cc)))))))))
+
+  ;; NewReno congestion event: halve the window once per recovery period.
+  (def cc-on-loss ((cc QCong) (sent-time i64) (now i64)) -> QCong
+    (if (fx<= sent-time (qcong-recovery cc)) cc
+      (let ((half (imax 2400 (fx/ (qcong-cwnd cc) 2))))
+        (qcong-with-cwnd (qcong-with-ssthresh (qcong-with-recovery cc now) half) half))))
+
+  ;; True when every range of rs is non-empty and lies strictly below the range before it, as in every
+  ;; decoded ACK frame, so no packet number falls in two ranges.
+  (def- ranges-descending ((rs (list (pair i64 i64)))) -> bool
+    (if (null rs) t (ranges-desc-loop (cdr rs) (car rs))))
+
+  ;; ranges-descending step: prev is the range before rs.
+  (def- ranges-desc-loop ((rs (list (pair i64 i64))) (prev (pair i64 i64))) -> bool
+    (cond
+      ((fx> (cdr prev) (car prev)) nil)
+      ((null rs) t)
+      ((fx>= (car (car rs)) (cdr prev)) nil)
+      (t (ranges-desc-loop (cdr rs) (car rs)))))
+
+  ;; In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+  (def- (acked-scan f) ((ps (list (QSent f))) (rs (list (pair i64 i64))) (acc (list (QSent f)))) -> (list (QSent f))
+    (if (null ps) acc
+      (acked-scan (cdr ps) rs (if (in-ranges rs (qsent-pn (car ps))) (cons (car ps) acc) acc))))
+
+  ;; In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
+  (def- (acked-ranges-loop f) ((sent (SentTree f)) (rs (list (pair i64 i64))) (acc (list (QSent f)))) -> (list (QSent f))
+    (if (null rs) acc
+      (acked-ranges-loop sent (cdr rs) (sn-range-desc sent (cdr (car rs)) (car (car rs)) acc))))
+
+  ;; In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
+  ;; and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
+  ;; over every packet in flight; any other range list (built only by local callers) is scanned in full.
+  (def (acked-packets f) ((sent (SentTree f)) (rs (list (pair i64 i64)))) -> (list (QSent f))
+    (if (ranges-descending rs)
+      (acked-ranges-loop sent (reverse rs) nil)
+      (acked-scan (reverse (sn-all sent nil)) rs nil)))
+
+  ;; Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
+  ;; the same order.
+  (def (lost-packets f) ((ps (list (QSent f))) (la i64) (cutoff i64) (acc (list (QSent f)))) -> (list (QSent f))
+    (if (null ps) (reverse acc)
+      (let ((p (car ps)))
+        (lost-packets (cdr ps) la cutoff
+          (if (or (fx>= (fx- la (qsent-pn p)) 3) (fx<= (qsent-time p) cutoff)) (cons p acc) acc)))))
+
+  ;; Earliest non-negative deadline of ps (send time plus delay), else best.
+  (def (loss-deadline-loop f) ((ps (list (QSent f))) (delay i64) (best i64)) -> i64
+    (if (null ps) best
+      (let ((dl (fx+ (qsent-time (car ps)) delay)))
+        (loss-deadline-loop (cdr ps) delay (if (and (fx>= dl 0) (or (fx< best 0) (fx< dl best))) dl best)))))
+
+  ;; Minimum of two deadlines where -1 means none.
+  (def dl-min ((a i64) (b i64)) -> i64
+    (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
+
+  ;; ==========================================================================
+  ;; 10. Stream, send-path, endpoint and debug helpers
+  ;; ==========================================================================
+
+  ;; True for unidirectional stream ids.
+  (def uni-sid ((sid i64)) -> bool (fx= (fxand sid 2) 2))
+
+  ;; True when a stream has bytes or a FIN waiting to be sent.
+  (def stream-sendable ((st QStream)) -> bool
+    (and (not (qstream-tx-reset st))
+         (or (fx> (len (qstream-tx-buf st)) 0) (and (qstream-tx-fin st) (not (qstream-tx-fin-sent st))))))
+
+  ;; Remove sid from a pending accept queue, so a collected stream never stays queued and the queue
+  ;; stays bounded by the live stream map (itself bounded by MAX_STREAMS).
+  (def drop-sid ((xs (list i64)) (sid i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (car xs) sid) (drop-sid (cdr xs) sid acc))
+      (t (drop-sid (cdr xs) sid (cons (car xs) acc)))))
+
+  ;; Most PATH_RESPONSE frames queued at once; further PATH_CHALLENGEs are dropped until one is sent.
+  (def max-path-resps () -> i64 8)
+
+  ;; Sum of the packet numbers of ps.
+  (def (pn-sum f) ((ps (list (QSent f))) (acc i64)) -> i64
+    (if (null ps) acc (pn-sum (cdr ps) (fx+ acc (qsent-pn (car ps))))))
+
+  ;; Largest protected packet the send path builds (padded Initial with a 20-byte DCID), used to keep
+  ;; the anti-amplification check conservative.
+  (def max-pkt () -> i64 1300)
+
+  ;; Absolute deadline tmo milliseconds after now.
+  (def deadline-after ((now i64) (tmo i64)) -> i64 (fx+ now (fx* (imax 0 tmo) 1000000)))
+
+  ;; Most concurrently live server connections per listener.
+  (def max-server-conns () -> i64 512)
+
+  ;; Destination connection ID of a datagram's first packet, or "".
+  (def dgram-dcid ((d str)) -> str
+    (cond
+      ((fx< (len d) 9) "")
+      ((fx= (fxand (byte d 0) 128) 0) (sub d 1 9))
+      ((fx> (fx+ 6 (byte d 5)) (len d)) "")
+      (t (sub d 6 (fx+ 6 (byte d 5))))))
+
+  ;; Unique tag for correlating one call with its reply.
+  (def call-tag () -> i64 !io (sys-time-ns)))
