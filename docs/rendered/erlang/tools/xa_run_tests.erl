@@ -2735,7 +2735,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/audio/bench_audio.aln",
         "bench/tsdb/run.aln",
         "bench/tsdb/driver.aln",
-        "bench/tsdb/fixtures.aln"
+        "bench/tsdb/fixtures.aln",
+        "bench/search/run.aln",
+        "bench/search/bm25_alien.aln",
+        "bench/search/hnsw_alien.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2886,7 +2889,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_audio_mem_test.aln",
         "tests/exp_tsdb_test.aln",
         "tests/exp_tsdb_hostile_test.aln",
-        "tests/exp_tsdb_regress_test.aln"
+        "tests/exp_tsdb_regress_test.aln",
+        "tests/exp_search_test.aln",
+        "tests/exp_search_hostile_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3544,6 +3549,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-tsdb-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["tsdb"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-search-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["search"]),
             EnvS,
             Wd,
             nil
