@@ -158,6 +158,8 @@ For a plain-English introduction to how Alien's verification works and real bugs
 
 Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` deterministic LCG rows, `seed = 42`, pinned cores `0-7`, p50 latency in ms, bit-exact parity across all engines). AlienDW beats **DuckDB 2.0.1**, **Polars 2.2.0**, **Apache DataFusion 55.0.0**, and **SQLite3** across every query `Q1`-`Q10` at both single-thread (`T=1`) and 8-thread (`T=8`):
 
+![AlienDW vs. DuckDB, Polars, DataFusion & SQLite](assets/bench-dw.svg)
+
 | Workload (`N = 1,000,000` rows, p50 ms) | **AlienDW (`-O2`)** | DuckDB `2.0.1` | Polars `2.2.0` | DataFusion `55.0.0` | SQLite3 |
 |---|---:|---:|---:|---:|---:|
 | **Q1** (`T=1`): Sorted-range filtered agg | **0.67 ms** | 1.31 ms | 1.54 ms | 3.64 ms | 37.85 ms |
