@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 2 structs | 21 effectful]
+// [Alien pure view (rust) | 99 fns, 2 structs | 22 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -18,7 +18,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_parse {
-    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
     use acr_net as net;
 
@@ -446,62 +446,72 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy.
+    /// Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
+    /// length n. OR-ing 0x20 folds an ASCII letter onto its lowercase form and keeps '-'; the only other byte that
+    /// folds onto either is CR (onto '-'), and a field name never holds one, so folded 4-byte words compare exactly.
+    // local
+    fn ci_name_eq_loop(raw: String, lo: i64, target: String, i: i64, n: i64) -> bool {
+        if (al_wrap((i + 4)) <= n) {
+            if ((bytes_u32_at(raw, al_wrap((lo + i))) | 538976288) == bytes_u32_at(target, i)) {
+                ci_name_eq_loop(raw, lo, target, al_wrap((i + 4)), n)
+            } else {
+                None
+            }
+        } else if (i < n) {
+            if ((al_at(raw, al_wrap((lo + i))) | 32) == al_at(target, i)) {
+                ci_name_eq_loop(raw, lo, target, al_wrap((i + 1)), n)
+            } else {
+                None
+            }
+        } else {
+            true
+        }
+    }
+
+    /// Returns target when field name raw[lo..lo+len(target)) equals it case-insensitively (see ci-name-eq-loop).
+    // local
+    fn ci_name_match(raw: String, lo: i64, target: String) -> Option<String> {
+        if al_truthy(&(ci_name_eq_loop(raw, lo, target, 0, target.len()))) {
+            target
+        } else {
+            None
+        }
+    }
+
+    /// Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. The caller passes a
+    /// name range with no CR, as ci-name-eq-loop requires; a matched name proves token syntax.
     // local
     fn common_header_name(raw: String, lo: i64, hi: i64) -> Option<String> {
         match al_wrap((hi - lo)) {
             4 => {
-                if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "host"))) {
-                    "host"
-                } else {
-                    None
-                }
+                ci_name_match(raw, lo, "host")
             }
             6 => {
-                if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "accept"))) {
-                    "accept"
-                } else {
-                    None
-                }
+                ci_name_match(raw, lo, "accept")
             }
             10 => {
-                if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "user-agent"))) {
-                    "user-agent"
-                } else if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "connection"))) {
-                    "connection"
-                } else if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "set-cookie"))) {
-                    "set-cookie"
+                let b = (al_at(raw, lo) | 32);
+                if (b == 99) {
+                    ci_name_match(raw, lo, "connection")
+                } else if (b == 117) {
+                    ci_name_match(raw, lo, "user-agent")
+                } else if (b == 115) {
+                    ci_name_match(raw, lo, "set-cookie")
                 } else {
                     None
                 }
             }
             12 => {
-                if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "content-type"))) {
-                    "content-type"
-                } else {
-                    None
-                }
+                ci_name_match(raw, lo, "content-type")
             }
             14 => {
-                if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "content-length"))) {
-                    "content-length"
-                } else {
-                    None
-                }
+                ci_name_match(raw, lo, "content-length")
             }
             15 => {
-                if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "accept-encoding"))) {
-                    "accept-encoding"
-                } else {
-                    None
-                }
+                ci_name_match(raw, lo, "accept-encoding")
             }
             17 => {
-                if al_truthy(&(eq_ci_slice_p(raw, lo, hi, "transfer-encoding"))) {
-                    "transfer-encoding"
-                } else {
-                    None
-                }
+                ci_name_match(raw, lo, "transfer-encoding")
             }
             _ => {
                 None
@@ -509,57 +519,47 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
+    /// Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent): ALPHA, DIGIT and
+    /// !#$%&'*+-.^_`|~, tested by byte range so a letter costs two or three compares.
     // local
     fn tchar_p(b: i64) -> bool {
-        (
-            ((b >= 97) && (b <= 122)) ||
+        if (b >= 97) {
+            ((b <= 122) || ((b == 124) || (b == 126)))
+        } else if (b >= 65) {
+            ((b <= 90) || ((b == 94) || ((b == 95) || (b == 96))))
+        } else if (b >= 48) {
+            (b <= 57)
+        } else {
             (
-                ((b >= 65) && (b <= 90)) ||
+                (b == 45) ||
                 (
-                    ((b >= 48) && (b <= 57)) ||
+                    (b == 46) ||
                     (
-                        (b == 45) ||
+                        (b == 33) ||
                         (
-                            (b == 95) ||
-                            (
-                                (b == 46) ||
-                                (
-                                    (b == 33) ||
-                                    (
-                                        (b == 35) ||
-                                        (
-                                            (b == 36) ||
-                                            (
-                                                (b == 37) ||
-                                                (
-                                                    (b == 38) ||
-                                                    (
-                                                        (b == 39) ||
-                                                        ((b == 42) || ((b == 43) || ((b == 94) || ((b == 96) || ((b == 124) || (b == 126))))))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                            (b == 35) ||
+                            ((b == 36) || ((b == 37) || ((b == 38) || ((b == 39) || ((b == 42) || (b == 43))))))
                         )
                     )
                 )
             )
-        )
+        }
     }
 
-    /// Returns t if every byte of s[i..n) is a tchar.
+    /// Returns t if every byte of s[i..n) is a tchar. Letters (OR-ing 0x20 folds exactly A-Z onto a-z) and '-',
+    /// nearly every field-name byte, are tested inline before the full tchar-p class test.
     // local
     fn token_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy(&(tchar_p(al_at(s, i)))) {
-            token_loop(s, al_wrap((i + 1)), n)
         } else {
-            None
+            let b = al_at(s, i);
+            let f = (b | 32);
+            if al_truthy(&((if ((f >= 97) && (f <= 122)) { true } else { (if (b == 45) { true } else { tchar_p(b) }) }))) {
+                token_loop(s, al_wrap((i + 1)), n)
+            } else {
+                None
+            }
         }
     }
 
@@ -784,10 +784,22 @@ pub mod acr_http_parse {
         }
     }
 
+    /// Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
+    /// repeats the previous one on the connection shares its string and needs no record update.
+    // local
+    fn reuse_range(raw: String, lo: i64, hi: i64, old: String) -> String {
+        if ((old.len() == al_wrap((hi - lo))) && al_truthy(&(string_eq_at(raw, lo, old)))) {
+            old
+        } else {
+            (&raw[lo..hi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    }
+
     /// The fixed-width HTTP version places the second space without scanning the target twice.
     /// GET/HEAD prove their method token by matching the literal; other methods still need validation.
+    /// old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
     // local
-    fn parse_request_line_range(raw: String, start: i64, n: i64) -> ReqLine {
+    fn parse_request_line_range(raw: String, start: i64, n: i64, old_path: String, old_query: String) -> ReqLine {
         let known = (if al_truthy(&(string_eq_at(raw, start, "GET "))) { "GET" } else { (if al_truthy(&(string_eq_at(raw, start, "HEAD "))) { "HEAD" } else { None }) });
         let sp1 = (if known.is_none() { bytes_find_byte(raw, start, 32) } else { al_wrap((start + known.len())) });
         let tlo = al_wrap((sp1 + 1));
@@ -806,12 +818,8 @@ pub mod acr_http_parse {
                 vec![
                     sym("ok"),
                     (if known.is_none() { intern_method(raw, start, sp1) } else { known }),
-                    (&raw[tlo..qidx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    if (qidx == sp2) {
-                        ""
-                    } else {
-                        (&raw[al_wrap((qidx + 1))..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    },
+                    reuse_range(raw, tlo, qidx, old_path),
+                    (if (qidx == sp2) { "" } else { reuse_range(raw, al_wrap((qidx + 1)), sp2, old_query) }),
                     intern_version(raw, al_wrap((sp2 + 1)), n)
                 ]
             }
@@ -909,46 +917,19 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately.
+    /// Accepts URI unreserved and sub-delimiter bytes (ALPHA, DIGIT, -._~ and !$&'()*+,;=), tested by byte range;
+    /// duplicate Host lines are rejected separately.
     // local
     fn host_name_byte_p(b: i64) -> bool {
-        (
-            ((b >= 65) && (b <= 90)) ||
-            (
-                ((b >= 97) && (b <= 122)) ||
-                (
-                    ((b >= 48) && (b <= 57)) ||
-                    (
-                        (b == 45) ||
-                        (
-                            (b == 46) ||
-                            (
-                                (b == 95) ||
-                                (
-                                    (b == 126) ||
-                                    (
-                                        (b == 33) ||
-                                        (
-                                            (b == 36) ||
-                                            (
-                                                (b == 38) ||
-                                                (
-                                                    (b == 39) ||
-                                                    (
-                                                        (b == 40) ||
-                                                        ((b == 41) || ((b == 42) || ((b == 43) || ((b == 44) || ((b == 59) || (b == 61))))))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+        if (b >= 97) {
+            ((b <= 122) || (b == 126))
+        } else if (b >= 65) {
+            ((b <= 90) || (b == 95))
+        } else if (b >= 48) {
+            ((b <= 57) || ((b == 59) || (b == 61)))
+        } else {
+            ((b == 45) || ((b == 46) || ((b == 33) || ((b == 36) || ((b >= 38) && (b <= 44))))))
+        }
     }
 
     /// Validates a URI registered name in place, including well-formed percent escapes.
@@ -1080,6 +1061,20 @@ pub mod acr_http_parse {
             } else {
                 None
             }
+        }
+    }
+
+    /// t when this request's Host value is nonempty and equals the one of pr, the previous request accepted on the
+    /// connection: request-host-ok-p already validated those bytes, and a nonempty value's validity depends on
+    /// them alone, so a client repeating its Host is not validated again on every request.
+    // local
+    fn host_repeats_p(pr: Option<HttpParseReq>, headers: HttpHeaders) -> bool {
+        if pr.is_none() {
+            None
+        } else {
+            let h = headers.get("host");
+            let ph = pr.get(sym(":headers")).get("host");
+            (stringp(h) && (stringp(ph) && ((h.len() > 0) && (h == ph))))
         }
     }
 
@@ -1819,12 +1814,57 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Validates a delimited head and copies the unread suffix only for a framed body.
+    /// The request record of one parse. prev is the previous result on the same connection: when its request holds
+    /// exactly the nine plain fields it is the template, and only the fields whose values differ are put, which is
+    /// much cheaper than building a fresh nine-field record; otherwise a fresh record is built.
+    // local
+    fn build_tcp_req(prev: TcpReq, method: String, path: String, query: String, version: String, headers: HttpHeaders, body: String, fd: i64, ka: bool, wr_tmo: i64) -> HttpParseReq {
+        let pr = al_at(prev, 2);
+        if (pr.is_none() || (!(pr.len() == 9))) {
+            HashMap::from([
+                (sym(":method"), method),
+                (sym(":path"), path),
+                (sym(":query"), query),
+                (sym(":version"), version),
+                (sym(":headers"), headers),
+                (sym(":body"), body),
+                (sym(":fd"), fd),
+                (sym(":keep-alive"), ka),
+                (sym(":write-timeout-ms"), wr_tmo)
+            ])
+        } else {
+            let r0 = (if al_eq(pr.get(sym(":method")), method) { pr } else { map_put(pr, sym(":method"), method) });
+            let r1 = (if al_eq(r0.get(sym(":path")), path) { r0 } else { map_put(r0, sym(":path"), path) });
+            let r2 = (if al_eq(r1.get(sym(":query")), query) { r1 } else { map_put(r1, sym(":query"), query) });
+            let r3 = if al_eq(r2.get(sym(":version")), version) {
+                r2
+            } else {
+                map_put(r2, sym(":version"), version)
+            };
+            let r4 = if al_eq(r3.get(sym(":headers")), headers) {
+                r3
+            } else {
+                map_put(r3, sym(":headers"), headers)
+            };
+            let r5 = (if al_eq(r4.get(sym(":body")), body) { r4 } else { map_put(r4, sym(":body"), body) });
+            let r6 = (if (r5.get(sym(":fd")) == fd) { r5 } else { map_put(r5, sym(":fd"), fd) });
+            let r7 = (if al_eq(r6.get(sym(":keep-alive")), ka) { r6 } else { map_put(r6, sym(":keep-alive"), ka) });
+            if (r7.get(sym(":write-timeout-ms")) == wr_tmo) {
+                r7
+            } else {
+                map_put(r7, sym(":write-timeout-ms"), wr_tmo)
+            }
+        }
+    }
+
+    /// Validates a delimited head and copies the unread suffix only for a framed body. prev is the previous result on
+    /// the connection (see build-tcp-req), whose target strings are reused when the new request repeats them.
     // local
     // !caps: !io
-    fn parse_tcp_request(fd: i64, raw: String, base: i64, end: i64, rd_tmo: i64, cfg: HttpCfg) -> TcpReq {
+    fn parse_tcp_request(fd: i64, raw: String, base: i64, end: i64, rd_tmo: i64, max_body: i64, wr_tmo: i64, prev: TcpReq) -> TcpReq {
+        let pr = al_at(prev, 2);
         let rline_end = string_find(raw, "\r\n", base);
-        let rl = parse_request_line_range(raw, base, rline_end);
+        let rl = parse_request_line_range(raw, base, rline_end, (if pr.is_none() { "" } else { pr.get(sym(":path")) }), (if pr.is_none() { "" } else { pr.get(sym(":query")) }));
         let headers = if al_eq(al_at(rl, 0), sym("ok")) {
             parse_headers_loop(raw, al_wrap((rline_end + 2)), end, HashMap::new(), None, true)
         } else {
@@ -1834,7 +1874,8 @@ pub mod acr_http_parse {
             tcp_req_error(sym("bad-request"), al_at(rl, 1))
         } else if headers.is_none() {
             tcp_req_error(sym("bad-request"), "invalid header field")
-        } else if (!(al_truthy(&(request_host_ok_p(al_at(rl, 4), al_at(rl, 1), al_at(rl, 2), headers))))) {
+        } else if (!(al_truthy(&(host_repeats_p(pr, headers))) ||
+            al_truthy(&(request_host_ok_p(al_at(rl, 4), al_at(rl, 1), al_at(rl, 2), headers))))) {
             tcp_req_error(sym("bad-request"), "missing or invalid Host")
         } else {
             let method = al_at(rl, 1);
@@ -1852,7 +1893,7 @@ pub mod acr_http_parse {
             let framed = (if al_truthy(&(has_te)) { has_te } else { (!cl.is_none()) });
             let next = al_wrap((end + 4));
             let br = if al_truthy(&(framed)) {
-                read_tcp_request_body(fd, after_header(raw, end), te, cl, cfg.get(sym(":max-body-bytes")), rd_tmo)
+                read_tcp_request_body(fd, after_header(raw, end), te, cl, max_body, rd_tmo)
             } else {
                 None
             };
@@ -1866,17 +1907,7 @@ pub mod acr_http_parse {
                 vec![
                     sym("ok"),
                     "",
-                    HashMap::from([
-                        (sym(":method"), method),
-                        (sym(":path"), al_at(rl, 2)),
-                        (sym(":query"), al_at(rl, 3)),
-                        (sym(":version"), version),
-                        (sym(":headers"), headers),
-                        (sym(":body"), (if br.is_none() { "" } else { al_at(br, 1) })),
-                        (sym(":fd"), fd),
-                        (sym(":keep-alive"), ka),
-                        (sym(":write-timeout-ms"), cfg.get(sym(":write-timeout-ms")))
-                    ]),
+                    build_tcp_req(prev, method, al_at(rl, 2), al_at(rl, 3), version, headers, (if br.is_none() { "" } else { al_at(br, 1) }), fd, ka, wr_tmo),
                     (if br.is_none() { raw } else { al_at(br, 2) }),
                     (if br.is_none() { next } else { 0 }),
                     if (!al_truthy(&(framed))) {
@@ -1899,16 +1930,28 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Delimits the current request and dispatches it to the strict parser without copying the head.
+    /// A placeholder previous result for a connection's first request: no template request.
+    pub fn no_prev_req() -> TcpReq {
+        vec![sym("none"), "", None, "", 0, None]
+    }
+
+    /// read-http-request with the connection limits passed directly (no record to check per request) and prev, the
+    /// previous result this function returned on the same connection (no-prev-req for the first): the new record
+    /// is built from its request (see build-tcp-req), and a repeated Host value is not validated again.
     // !caps: !io
-    pub fn read_http_request(fd: i64, buf: String, start: i64, cfg: HttpCfg) -> TcpReq {
-        let rd_tmo = cfg.get(sym(":read-timeout-ms"));
-        let hr = read_header_range(fd, buf, start, cfg.get(sym(":max-header-bytes")), rd_tmo, start);
+    pub fn read_http_request_from(fd: i64, buf: String, start: i64, rd_tmo: i64, max_hdr: i64, max_body: i64, wr_tmo: i64, prev: TcpReq) -> TcpReq {
+        let hr = read_header_range(fd, buf, start, max_hdr, rd_tmo, start);
         if al_eq(al_at(hr, 0), sym("ok")) {
-            parse_tcp_request(fd, al_at(hr, 1), al_at(hr, 3), al_at(hr, 2), rd_tmo, cfg)
+            parse_tcp_request(fd, al_at(hr, 1), al_at(hr, 3), al_at(hr, 2), rd_tmo, max_body, wr_tmo, prev)
         } else {
             tcp_req_error(al_at(hr, 0), al_at(hr, 1))
         }
+    }
+
+    /// Delimits the current request and dispatches it to the strict parser without copying the head.
+    // !caps: !io
+    pub fn read_http_request(fd: i64, buf: String, start: i64, cfg: HttpCfg) -> TcpReq {
+        read_http_request_from(fd, buf, start, cfg.get(sym(":read-timeout-ms")), cfg.get(sym(":max-header-bytes")), cfg.get(sym(":max-body-bytes")), cfg.get(sym(":write-timeout-ms")), no_prev_req())
     }
 
     /// Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
@@ -1929,7 +1972,7 @@ pub mod acr_http_parse {
                 let rline_end = (if (first_crlf >= 0) { first_crlf } else { hblen });
                 let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
                 let rl = if al_truthy(&(head_framing_ok_p(hdr_block))) {
-                    parse_request_line_range(hdr_block, 0, rline_end)
+                    parse_request_line_range(hdr_block, 0, rline_end, "", "")
                 } else {
                     vec![sym("err"), "invalid header framing", "", "", ""]
                 };

@@ -851,6 +851,7 @@
                                  "t51_acr_churn_fastpath"
                                  "t52_acr_timers_mbox_scale"
                                  "t58_acr_http_crown"
+                                 "t_perf_acr_http_home_rr"
                                  "t_r16_acr_tcp_rbuf"
                                  "t59_acr_ring_handoff"
                                  "t61_acr_darwin_kqueue"
