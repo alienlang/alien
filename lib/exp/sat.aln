@@ -1,10 +1,21 @@
-;;; Zero-capability CDCL with signed DIMACS literals and independently checkable answers.
+;;; Zero-capability CDCL with signed DIMACS literals and independently checkable answers. The search runs on
+;;; the flat-arena engine of exp.sat_cdcl (two watched literals with blockers, binary implication lists, integer
+;;; EVSIDS heap, first-UIP learning with recursive minimization, Luby restarts and LBD clause reduction), and
+;;; refutations are replayed by the incremental checker of exp.sat_check.
 (module exp.sat
   (import result :as r)
+  (import exp.sat_arena :as a)
+  (import exp.sat_cdcl :as c)
+  (import exp.sat_check :as k)
+  (import exp.sat_dimacs :as d)
   (export SatResult Sat Unsat Unknown SatOpts make-satopts sat-default-opts
           Cnf cnf-nvars cnf-clauses SatEncoding satencoding-clauses satencoding-next-aux
           sat-solve sat-solve-opts sat-verify-model sat-verify-rup dimacs-parse dimacs-format
-          sat-at-most-one sat-exactly-one sat-implies sat-iff sat-xor)
+          sat-at-most-one sat-exactly-one sat-implies sat-iff sat-xor
+          SatBudget make-satbudget satbudget-max-conflicts satbudget-max-decisions satbudget-max-props
+          satbudget-proof sat-budget-default SatRun satrun-status satrun-reason satrun-nvars satrun-conflicts
+          satrun-decisions satrun-propagations satrun-restarts satrun-reductions satrun-deleted
+          sat-solve-flat sat-run-result sat-run-model sat-run-proof sat-run-model-ok sat-run-proof-ok sat-check-drat)
 
   ;; A total signed model, an addition-only RUP refutation, or no conclusion.
   (data SatResult (Sat (model (list i64))) (Unsat (proof (list (list i64)))) (Unknown (reason str)))
@@ -21,10 +32,6 @@
   ;; Counts of the raw input, before normalization, or the first validation error.
   (struct Counts (clauses i64) (lits i64) (problem str))
 
-  ;; Offsets into one affine scratch/DB arena, plus its absolute capacity ceiling.
-  (struct Layout (n i64) (val i64) (level i64) (reason i64) (phase i64) (act i64) (seen i64)
-    (trail i64) (cuts i64) (levels i64) (heads i64) (db i64) (cap i64))
-
   ;; Bounds variable-indexed arrays and parsed variable numbers.
   (def- hard-vars () -> i64 16384)
 
@@ -39,9 +46,6 @@
 
   ;; A bounded signed literal has a positive variable index.
   (def- var ((lit i64)) -> i64 (if (fx< lit 0) (fx- 0 lit) lit))
-
-  ;; Two distinct watch buckets per variable, one for each literal polarity.
-  (def- lit-key ((lit i64)) -> i64 (fx+ (fx* (var lit) 2) (if (fx< lit 0) 1 0)))
 
   ;; Exact comparisons precede all fixnum arithmetic on untrusted numbers.
   (def- (in-range a) ((x a) (lo i64) (hi i64)) -> bool
@@ -73,318 +77,64 @@
              ((fx= next -2) (make-counts k used "literal-limit"))
              (t (count-clauses (cdr xs) n (fx+ k 1) next max-c max-l))))))))
 
-  ;; Deduplicates in input order, returning nil for a tautological nonempty clause.
-  (def- clean-clause ((xs (list i64)) (seen (!map i64 i64)) (acc (list i64))) -> (list i64)
-    (if (null xs)
-      (reverse acc)
-      (let* ((lit (car xs))
-             (v (var lit))
-             (old (get-or seen v 0)))
-        (cond
-          ((fx= old 0) (clean-clause (cdr xs) (put seen v lit) (cons lit acc)))
-          ((fx= old lit) (clean-clause (cdr xs) seen acc))
-          (t nil)))))
-
-  ;; Retains empty clauses, but removes tautologies before either propagation engine runs.
-  (def- normalise ((xs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-    (if (null xs)
-      (reverse acc)
-      (let* ((c (car xs))
-             (clean (clean-clause c (map) nil)))
-        (normalise (cdr xs) (if (and (null clean) (not (null c))) acc (cons clean acc))))))
-
   ;; Default search budgets, with the full supported input shape limits.
   (def sat-default-opts () -> SatOpts
     (make-satopts 40000 150000 (hard-vars) (hard-clauses)))
 
-  ;; Indices 0..8 hold trail size, queue head, DB end, conflict, level, bump, fuel, scratch, and learned DB start.
-  (def- layout ((n i64) (words i64)) -> Layout
-    (let* ((s (fx+ n 1)) (a 10) (b (fx+ a s)) (c (fx+ b s)) (d (fx+ c s))
-           (e (fx+ d s)) (f (fx+ e s)) (g (fx+ f s)) (h (fx+ g s)) (j (fx+ h s)) (k (fx+ j s))
-           (db (fxand (fx+ (fx+ k (fx* 2 s)) 1) -2)))
-      (make-layout n a b c d e f g h j k db (fx+ db (fx+ words 2000000)))))
+  ;; The verifier's proof shape limits (clauses, literals), as before.
+  (def- proof-max-clauses () -> i64 50001)
 
-  ;; A packed clause has two next pointers, length, LBD, reason lock, then its literals.
-  (def- clause-words ((k i64)) -> i64 (fxand (fx+ k 6) -2))
+  ;; Literal limit of proofs accepted by sat-verify-rup.
+  (def- proof-max-lits () -> i64 3100000)
 
-  ;; Copies a full arena on geometric growth; clause and watch identifiers stay stable.
-  (def- copy-arena ((dst !i64-vec) (src i64-vec) (i i64) (stop i64)) -> !i64-vec
-    (if (fx>= i stop) dst (copy-arena (put dst i (at src i)) src (fx+ i 1) stop)))
+  ;; Propagation budget of the legacy entry points: bounded work for every input within the hard limits.
+  (def- legacy-props () -> i64 20000000)
 
-  ;; Grows lazily, so easy instances do not reserve the entire learned-clause budget.
-  (def- reserve ((m !i64-vec) (need i64) (cap i64)) -> !i64-vec
-    (let ((size (len m)) (end (at m 2)))
+  ;; Writes validated clauses into a DIMACS literal stream from index k.
+  (def- fill-flat ((out !i32-vec) (xs (list (list i64))) (k i64)) -> !i32-vec
+    (if (null xs) out (fill-flat (fill-row out (car xs) k) (cdr xs) (fx+ k (fx+ (length (car xs)) 1)))))
+
+  ;; Writes one clause and its 0 terminator at k.
+  (def- fill-row ((out !i32-vec) (xs (list i64)) (k i64)) -> !i32-vec
+    (if (null xs) (put out k 0) (fill-row (put out k (car xs)) (cdr xs) (fx+ k 1))))
+
+  ;; Normalized engine buffer of clauses already validated by count-clauses.
+  (def- norm-of ((n i64) (clauses (list (list i64))) (cs Counts)) -> i32-vec
+    (let* ((words (fx+ (counts-lits cs) (counts-clauses cs)))
+           (flat (fill-flat (i32-vec-make words 0) clauses 0)))
+      (a/arena-normalize flat words n)))
+
+  ;; Signed model v..1 of a satisfying arena, prepended to acc.
+  (def- arena-model ((m i32-vec) (v i64) (acc (list i64))) -> (list i64)
+    (if (fx= v 0) acc (arena-model m (fx- v 1) (cons (c/cdcl-model-lit m v) acc))))
+
+  ;; Signed DIMACS literals of internal literals m[i..i+cnt).
+  (def- proof-lits ((m i32-vec) (i i64) (cnt i64) (acc (list i64))) -> (list i64)
+    (if (fx<= cnt 0) (reverse acc)
+      (let ((l (i32-vec-ref m i))) (proof-lits m (fx+ i 1) (fx- cnt 1) (cons (if (fx= (fxand l 1) 1) (fx- 0 (fxshr l 1)) (fxshr l 1)) acc)))))
+
+  ;; The additions of proof log m[i..stop) as clause lists, then the final empty clause.
+  (def- proof-list ((m i32-vec) (i i64) (stop i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= i stop) (reverse (cons nil acc))
+      (let ((k (i32-vec-ref m i)))
+        (if (fx< k 0) (proof-list m (fx+ i (fx+ (fx- 0 k) 1)) stop acc)
+          (proof-list m (fx+ i (fx+ k 1)) stop (cons (proof-lits m (fx+ i 1) k nil) acc))))))
+
+  ;; The legacy result of an engine run over n variables.
+  (def- legacy-result ((run c/CdclRun) (n i64)) -> SatResult
+    (let ((st (c/cdclrun-status run)) (m (c/cdclrun-arena run)))
       (cond
-        ((fx<= need size) m)
-        ((fx<= need (fx* 2 size)) (copy-arena (i64-vec-make (min-fx cap (fx* 2 size)) 0) m 0 end))
-        (t (copy-arena (i64-vec-make need 0) m 0 end)))))
+        ((fx= st 10) (Sat (arena-model m n nil)))
+        ((fx= st 20) (Unsat (proof-list m (c/cdcl-proof-start m) (c/cdcl-proof-end m) nil)))
+        (t (Unknown (c/cdclrun-reason run))))))
 
-  ;; Adds a watch node to the front of the literal's intrusive linked list.
-  (def- add-watch ((l Layout) (m !i64-vec) (node i64) (lit i64)) -> !i64-vec
-    (let* ((head (fx+ (layout-heads l) (lit-key lit)))
-           (next (at m head)))
-      (put (put m node next) head node)))
-
-  ;; Copies immutable clause literals into the packed DB at a stable, even address.
-  (def- write-lits ((m !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-    (if (null xs) m (write-lits (put m i (car xs)) (fx+ i 1) (cdr xs))))
-
-  ;; Appends a clause and watches its first two literals when non-unit.
-  (def- store-clause ((l Layout) (m !i64-vec) (xs (list i64)) (k i64) (lbd i64)) -> !i64-vec
-    (let* ((c (at m 2))
-           (end (fx+ c (clause-words k)))
-           ((m !i64-vec) (reserve m end (layout-cap l)))
-           ((m !i64-vec) (put (put (put m 2 end) (fx+ c 2) k) (fx+ c 3) lbd))
-           ((m !i64-vec) (write-lits m (fx+ c 5) xs)))
-      (if (fx< k 2) m (add-watch l (add-watch l m c (car xs)) (fx+ c 1) (car (cdr xs))))))
-
-  ;; Enqueues an unset literal, saves its phase, and protects its reason from deletion.
-  (def- enqueue ((l Layout) (m !i64-vec) (lit i64) (why i64)) -> !i64-vec
-    (let* ((v (var lit)) (p (if (fx< lit 0) -1 1)) (top (at m 0)) (dl (at m 4))
-           ((m !i64-vec) (put (put (put m (fx+ (layout-val l) v) p) (fx+ (layout-phase l) v) p) (fx+ (layout-level l) v) dl))
-           ((m !i64-vec) (put (put (put m (fx+ (layout-reason l) v) why) (fx+ (layout-trail l) top) lit) 0 (fx+ top 1))))
-      (if (fx= why 0) m (put m (fx+ why 4) 1))))
-
-  ;; Seeds variable occurrence scores; phase zero denotes a variable absent from the DB.
-  (def- seed-vars ((l Layout) (m !i64-vec) (xs (list i64))) -> !i64-vec
-    (if (null xs)
-      m
-      (let* ((v (var (car xs))) (a (fx+ (layout-act l) v)) (score (at m a)))
-        (seed-vars l (put (put m a (fx+ score 1)) (fx+ (layout-phase l) v) -1) (cdr xs)))))
-
-  ;; Loads the original DB, enqueuing root units and recording any immediate contradiction.
-  (def- install ((l Layout) (m !i64-vec) (xs (list (list i64)))) -> !i64-vec
-    (if (or (null xs) (fx> (at m 3) 0))
-      m
-      (let* ((c (at m 2)) (cl (car xs)) (k (length cl))
-             ((m !i64-vec) (store-clause l (seed-vars l m cl) cl k -1)))
-        (cond
-          ((fx= k 0) (put m 3 c))
-          ((fx> k 1) (install l m (cdr xs)))
-          (t (let* ((lit (car cl)) (value (fx* lit (at m (fx+ (layout-val l) (var lit))))))
-               (cond
-                 ((fx< value 0) (put m 3 c))
-                 ((fx> value 0) (install l m (cdr xs)))
-                 (t (install l (enqueue l m lit c) (cdr xs))))))))))
-
-  ;; Searches the unwatched suffix and writes the replacement index (or 0) to scratch.
-  (def- replacement ((l Layout) (m !i64-vec) (i i64) (end i64)) -> !i64-vec
-    (if (fx>= i end)
-      (put m 7 0)
-      (let* ((lit (at m i)) (v (at m (fx+ (layout-val l) (var lit)))))
-        (if (fx>= (fx* lit v) 0) (put m 7 i) (replacement l m (fx+ i 1) end)))))
-
-  ;; Visits only watches of the falsified literal; link is the address pointing to the current node.
-  (def- propagate-watches ((l Layout) (m !i64-vec) (link i64)) -> !i64-vec
-    (let ((node (at m link))
-          (fuel (at m 6)))
-      (if (or (fx= node 0) (fx<= fuel 0))
-        m
-        (let* ((c (fxand node -2))
-               (next (at m node))
-               (other (fxxor node 1))
-               ((m !i64-vec) (put m 6 (fx- fuel 1))))
-          (if (fx= (at m (fx+ c 3)) 0)
-            (propagate-watches l (put m link next) link)
-            (let* ((unit (at m (fx+ other 5)))
-                   (v (fx* unit (at m (fx+ (layout-val l) (var unit))))))
-              (if (fx> v 0)
-                (propagate-watches l m node)
-                (let* ((k (at m (fx+ c 2)))
-                       ((m !i64-vec) (replacement l m (fx+ c 7) (fx+ (fx+ c 5) k)))
-                       (pos (at m 7))
-                       (spent (if (fx= pos 0) (fx- k 2) (fx- pos (fx+ c 6))))
-                       ((m !i64-vec) (put m 6 (fx- (at m 6) spent))))
-                  (cond
-                    ((fx> pos 0)
-                     (let* ((p (fx+ node 5)) (old (at m p)) (new (at m pos))
-                            ((m !i64-vec) (put (put (put m link next) p new) pos old)))
-                       (propagate-watches l (add-watch l m node new) link)))
-                    ((fx< v 0) (put m 3 c))
-                    (t (propagate-watches l (enqueue l m unit c) node)))))))))))
-
-  ;; Drains the trail queue, unless it finds a conflict or consumes the work budget.
-  (def- propagate ((l Layout) (m !i64-vec)) -> !i64-vec
-    (let ((q (at m 1)))
-      (if (or (fx>= q (at m 0)) (fx> (at m 3) 0) (fx<= (at m 6) 0))
-        m
-        (let* ((lit (at m (fx+ (layout-trail l) q)))
-               (bucket (fx+ (layout-heads l) (lit-key (fx- 0 lit)))))
-          (propagate l (propagate-watches l (put m 1 (fx+ q 1)) bucket))))))
-
-  ;; Clears the trail suffix and unlocks its reasons, retaining saved phases.
-  (def- unassign ((l Layout) (m !i64-vec) (i i64) (stop i64)) -> !i64-vec
-    (if (fx< i stop)
-      m
-      (let* ((v (var (at m (fx+ (layout-trail l) i))))
-             (why (at m (fx+ (layout-reason l) v)))
-             ((m !i64-vec) (put m (fx+ (layout-val l) v) 0))
-             ((m !i64-vec) (if (fx= why 0) m (put m (fx+ why 4) 0))))
-        (unassign l m (fx- i 1) stop))))
-
-  ;; A decision cut is the trail length immediately before entering its level.
-  (def- backjump ((l Layout) (m !i64-vec) (dl i64)) -> !i64-vec
-    (if (fx>= dl (at m 4))
-      m
-      (let* ((stop (at m (fx+ (layout-cuts l) (fx+ dl 1)))) (top (at m 0))
-             ((m !i64-vec) (unassign l m (fx- top 1) stop)))
-        (put (put (put (put m 0 stop) 1 stop) 4 dl) 3 0))))
-
-  ;; Writes the best unassigned occurring variable to scratch; zero means none remains.
-  (def- choose-var ((l Layout) (m !i64-vec) (v i64) (best i64) (score i64)) -> !i64-vec
-    (if (fx> v (layout-n l))
-      (put m 7 best)
-      (let ((a (at m (fx+ (layout-act l) v))))
-        (if (and (fx> a score) (fx= (at m (fx+ (layout-val l) v)) 0))
-          (choose-var l m (fx+ v 1) v a)
-          (choose-var l m (fx+ v 1) best score)))))
-
-  ;; Opens a new decision level using the selected variable's last phase.
-  (def- decide ((l Layout) (m !i64-vec) (v i64)) -> !i64-vec
-    (let* ((dl (fx+ (at m 4) 1)) (top (at m 0))
-           (lit (fx* v (at m (fx+ (layout-phase l) v)))))
-      (enqueue l (put (put m 4 dl) (fx+ (layout-cuts l) dl) top) lit 0)))
-
-  ;; Scales activity scores before the fixed-point bump can approach fixnum overflow.
-  (def- rescale ((l Layout) (m !i64-vec) (v i64)) -> !i64-vec
-    (if (fx> v (layout-n l))
-      (put m 5 (fxshr (at m 5) 16))
-      (let* ((p (fx+ (layout-act l) v)) (a (at m p)))
-        (rescale l (if (fx> a 0) (put m p (fx+ 1 (fxshr a 16))) m) (fx+ v 1)))))
-
-  ;; Marks one resolvent frontier, counting current-level literals separately from older ones.
-  (def- analyse-reason ((l Layout) (m !i64-vec) (i i64) (end i64) (skip i64) (ti i64)
-                        (dl i64) (stamp i64) (open i64) (older (list i64)) (proof (list (list i64)))
-                        (opts SatOpts) (decisions i64) (restart i64) (next i64)) -> SatResult
-    (cond
-      ((fx<= (at m 6) 0) (Unknown "work-limit"))
-      ((fx>= i end) (analyse-trail l m ti dl stamp open older proof opts decisions restart next))
-      (t (let* ((lit (at m i)) (v (var lit)) (lev (at m (fx+ (layout-level l) v))) (s (fx+ (layout-seen l) v)))
-        (if (or (fx= v skip) (fx= lev 0) (fx= (at m s) stamp))
-          (analyse-reason l m (fx+ i 1) end skip ti dl stamp open older proof opts decisions restart next)
-          (let* ((a (fx+ (layout-act l) v)) (score (fx+ (at m a) (at m 5)))
-                 ((m !i64-vec) (put (put m s stamp) a score)))
-            (if (fx= lev dl)
-              (analyse-reason l m (fx+ i 1) end skip ti dl stamp (fx+ open 1) older proof opts decisions restart next)
-              (analyse-reason l m (fx+ i 1) end skip ti dl stamp open (cons lit older) proof opts decisions restart next))))))))
-
-  ;; Resolves backward until exactly one current-level frontier literal (the first UIP) remains.
-  (def- analyse-trail ((l Layout) (m !i64-vec) (ti i64) (dl i64) (stamp i64) (open i64) (older (list i64))
-                       (proof (list (list i64))) (opts SatOpts) (decisions i64) (restart i64) (next i64)) -> SatResult
-    (let* ((lit (at m (fx+ (layout-trail l) ti))) (v (var lit)) (fuel (at m 6))
-           ((m !i64-vec) (put m 6 (fx- fuel 1))))
-      (cond
-        ((fx<= fuel 0) (Unknown "work-limit"))
-        ((not (fx= (at m (fx+ (layout-seen l) v)) stamp))
-         (analyse-trail l m (fx- ti 1) dl stamp open older proof opts decisions restart next))
-        ((fx= open 1)
-         (minimise l (put m (fx+ (layout-levels l) dl) stamp) older (fx- 0 lit) 0 0 nil 1 stamp dl proof opts decisions restart next))
-        (t (let* ((c (at m (fx+ (layout-reason l) v))) (i (fx+ c 5)) (k (at m (fx+ c 2))))
-             (analyse-reason l (put m 6 (fx- (at m 6) k)) i (fx+ i k) v (fx- ti 1) dl stamp (fx- open 1)
-                             older proof opts decisions restart next))))))
-
-  ;; Records whether every non-root reason antecedent is already in the older frontier.
-  (def- redundant ((l Layout) (m !i64-vec) (v i64) (i i64) (end i64) (stamp i64) (dl i64)) -> !i64-vec
-    (if (fx>= i end)
-      (put m 7 1)
-      (let* ((w (var (at m i))) (lev (at m (fx+ (layout-level l) w))))
-        (if (or (fx= w v) (fx= lev 0) (and (fx< lev dl) (fx= (at m (fx+ (layout-seen l) w)) stamp)))
-          (redundant l m v (fx+ i 1) end stamp dl)
-          (put m 7 0)))))
-
-  ;; Minimizes via the acyclic trail reasons, counts distinct levels, and chooses the second watch.
-  (def- minimise ((l Layout) (m !i64-vec) (xs (list i64)) (uip i64) (second i64) (jump i64) (keep (list i64))
-                  (lbd i64) (stamp i64) (dl i64) (proof (list (list i64))) (opts SatOpts) (decisions i64)
-                  (restart i64) (next i64)) -> SatResult
-    (cond
-      ((fx<= (at m 6) 0) (Unknown "work-limit"))
-      ((null xs)
-       (learn l m (cons uip (if (fx= second 0) keep (cons second keep))) jump lbd stamp proof opts decisions restart next))
-      (t (let* ((lit (car xs)) (v (var lit)) (why (at m (fx+ (layout-reason l) v)))
-                (k (if (fx= why 0) 0 (at m (fx+ why 2))))
-                ((m !i64-vec) (if (fx= why 0) m (redundant l m v (fx+ why 5) (fx+ (fx+ why 5) k) stamp dl)))
-                (drop (and (fx> why 0) (fx= (at m 7) 1)))
-                ((m !i64-vec) (put m 6 (fx- (at m 6) (fx+ k 1)))))
-           (if drop
-             (minimise l m (cdr xs) uip second jump keep lbd stamp dl proof opts decisions restart next)
-             (let* ((lev (at m (fx+ (layout-level l) v))) (p (fx+ (layout-levels l) lev))
-                    (fresh (not (fx= (at m p) stamp)))
-                    ((m !i64-vec) (if fresh (put m p stamp) m))
-                    (b (fx> lev jump)))
-               (minimise l m (cdr xs) uip (if b lit second) (if b lev jump)
-                         (if b (if (fx= second 0) keep (cons second keep)) (cons lit keep))
-                         (if fresh (fx+ lbd 1) lbd) stamp dl proof opts decisions restart next)))))))
-
-  ;; Periodically retires old high-LBD unlocked clauses; watch lists unlink them lazily.
-  (def- reduce-db ((m !i64-vec) (c i64) (stop i64)) -> !i64-vec
-    (if (or (fx>= c stop) (fx<= (at m 6) 0))
-      m
-      (let* ((next (fx+ c (clause-words (at m (fx+ c 2)))))
-             (p (fx+ c 3)) (lbd (at m p)) (locked (at m (fx+ c 4)))
-             ((m !i64-vec) (put m 6 (fx- (at m 6) 1))))
-        (reduce-db (if (and (fx> lbd 4) (fx= locked 0)) (put m p 0) m) next stop))))
-
-  ;; Adds an asserting clause at the backjump level and preserves it in the certificate.
-  (def- learn ((l Layout) (m !i64-vec) (cl (list i64)) (jump i64) (lbd i64) (stamp i64)
-               (proof (list (list i64))) (opts SatOpts) (decisions i64) (restart i64) (next i64)) -> SatResult
-    (let ((c (at m 2)) (k (length cl)))
-      (if (fx> (fx+ c (clause-words k)) (layout-cap l))
-        (Unknown "learned-memory-limit")
-        (let* ((bump (at m 5))
-               ((m !i64-vec) (put m 5 (fx+ bump (fx/ bump 20))))
-               ((m !i64-vec) (if (fx>= bump 35184372088832) (rescale l m 1) m))
-               ((m !i64-vec) (store-clause l (backjump l m jump) cl k lbd))
-               ((m !i64-vec) (enqueue l m (car cl) c))
-               (start (at m 8))
-               ((m !i64-vec) (if (fx= (fxand stamp 127) 0) (reduce-db m start (fx- c 4096)) m)))
-          (search-cdcl l m (cons cl proof) opts stamp decisions restart next)))))
-
-  ;; Highest power of two not above the current Luby index plus one.
-  (def- luby-power ((i i64) (p i64)) -> i64
-    (if (fx> (fx* p 2) (fx+ i 1)) p (luby-power i (fx* p 2))))
-
-  ;; 1-indexed Luby sequence: 1, 1, 2, 1, 1, 2, 4, ...
-  (def- luby ((i i64)) -> i64
-    (let ((p (luby-power i 1)))
-      (if (fx= (fx+ i 1) p) (fx/ p 2) (luby (fx+ (fx- i p) 1)))))
-
-  ;; Materializes a total model, choosing false for variables not used by the solver.
-  (def- model-from ((m i64-vec) (base i64) (v i64) (acc (list i64))) -> (list i64)
-    (if (fx= v 0) acc
-      (model-from m base (fx- v 1) (cons (if (fx> (at m (fx+ base v)) 0) v (fx- 0 v)) acc))))
-
-  ;; Drives propagation, first-UIP analysis, Luby restarts and EVSIDS decisions under hard budgets.
-  (def- search-cdcl ((l Layout) (m !i64-vec) (proof (list (list i64))) (opts SatOpts) (conflicts i64)
-                     (decisions i64) (restart i64) (next i64)) -> SatResult
-    (let* (((m !i64-vec) (propagate l m)) (c (at m 3)) (dl (at m 4)) (fuel (at m 6)))
-      (cond
-        ((fx<= fuel 0) (Unknown "work-limit"))
-        ((fx> c 0)
-         (cond
-           ((fx>= conflicts (satopts-max-conflicts opts)) (Unknown "max-conflicts"))
-           ((fx= dl 0) (Unsat (reverse (cons nil proof))))
-           (t (let* ((i (fx+ c 5)) (k (at m (fx+ c 2))) (ti (fx- (at m 0) 1)))
-                (analyse-reason l (put m 6 (fx- fuel k)) i (fx+ i k) 0 ti dl (fx+ conflicts 1) 0 nil proof opts decisions restart next)))))
-        ((fx>= conflicts next)
-         (let ((k (fx+ restart 1)))
-           (search-cdcl l (backjump l m 0) proof opts conflicts decisions k (fx+ conflicts (fx* 64 (luby k))))))
-        (t (let* (((m !i64-vec) (choose-var l m 1 0 0)) (v (at m 7)))
-             (cond
-               ((fx= v 0) (Sat (model-from m (layout-val l) (layout-n l) nil)))
-               ((fx>= decisions (satopts-max-decisions opts)) (Unknown "max-decisions"))
-               (t (search-cdcl l (decide l (put m 6 (fx- fuel (layout-n l))) v)
-                               proof opts conflicts (fx+ decisions 1) restart next))))))))
-
-  ;; The verifier bounds repeated propagation, independently of the search's work accounting.
-  (def- rup-fuel () -> i64 80000000)
-
-  ;; Large certificates may exceed the replayer's budget. Do not return one it cannot check.
+  ;; Large certificates may exceed the replayer's limits. Do not return one it cannot check.
   (def- check-large-proof ((n i64) (clauses (list (list i64))) (cs Counts) (res SatResult)) -> SatResult
     (match res
       ((Unsat proof)
-       (let* ((ps (count-clauses proof n 0 0 50001 3100000))
+       (let* ((ps (count-clauses proof n 0 0 (proof-max-clauses) (proof-max-lits)))
               (bound (fx+ (counts-lits ps) (fx* (counts-clauses ps) (fx+ (counts-lits cs) (counts-lits ps))))))
-         (if (and (fx= (len (counts-problem ps)) 0) (or (fx<= bound (rup-fuel)) (sat-verify-rup n clauses proof)))
+         (if (and (fx= (len (counts-problem ps)) 0) (or (fx<= bound 80000000) (sat-verify-rup n clauses proof)))
            res
            (Unknown "certificate-not-verified"))))
       (_ res)))
@@ -397,15 +147,11 @@
   (def- solve-valid ((n i64) (clauses (list (list i64))) (cs Counts) (opts SatOpts)) -> SatResult
     (if (member nil clauses)
       (Unsat (list nil))
-      (let ((clean (normalise clauses nil)))
-        (if (null clean)
+      (let ((norm (norm-of n clauses cs)))
+        (if (fx= (i32-vec-ref norm 0) 0)
           (Sat (false-model n nil))
-          (let* ((words (fx+ (counts-lits cs) (fx* 6 (counts-clauses cs))))
-                 (l (layout n words))
-                 ((m !i64-vec) (i64-vec-make (fx+ (layout-db l) (fx+ words 64)) 0))
-                 ((m !i64-vec) (install l (put (put (put m 2 (layout-db l)) 5 1024) 6 40000000) clean))
-                 ((m !i64-vec) (put m 8 (at m 2))))
-            (check-large-proof n clauses cs (search-cdcl l m nil opts 0 0 1 64)))))))
+          (let ((lim (c/make-cdcllimits (satopts-max-conflicts opts) (satopts-max-decisions opts) (legacy-props) (a/arena-max-words))))
+            (check-large-proof n clauses cs (legacy-result (c/cdcl-run norm n lim t) n)))))))
 
   ;; Validates untrusted CNF values and clamps caller budgets before any allocation by size.
   (def (sat-solve-opts a b) ((raw-n a) (raw-cnf b) (opts SatOpts)) -> SatResult
@@ -461,106 +207,18 @@
          (let ((a (read-model model 1 nvars (i64-vec-make (fx+ nvars 1) 0))))
            (and (fx= (at a 0) 1) (model-clauses clauses a))))))
 
-  ;; The checker uses occurrence lists and remaining-literal counts, not the solver's watch state.
-  (struct RupLayout (queue i64) (heads i64))
-
-  ;; Decodes the checker's signed-literal key (even positive, odd negative).
-  (def- key-lit ((key i64)) -> i64
-    (let ((v (fxshr key 1))) (if (fx= (fxand key 1) 1) (fx- 0 v) v)))
-
-  ;; Installs occurrences as (next, owner) records, and accumulates the XOR of literal keys.
-  (def- rup-index ((l RupLayout) (m !i64-vec) (xs (list i64)) (c i64) (i i64) (keys i64)) -> !i64-vec
-    (if (null xs)
-      (put (put m (fx+ c 1) keys) 1 i)
-      (let* ((key (lit-key (car xs))) (h (fx+ (ruplayout-heads l) key)) (next (at m h))
-             ((m !i64-vec) (put (put (put m i next) (fx+ i 1) c) h i)))
-        (rup-index l m (cdr xs) c (fx+ i 2) (fxxor keys key)))))
-
-  ;; Counter record: original count/XOR, epoch, current count/XOR, then occurrence records.
-  (def- rup-add ((l RupLayout) (m !i64-vec) (xs (list i64))) -> !i64-vec
-    (let ((c (at m 1)))
-      (rup-index l (put m c (length xs)) xs c (fx+ c 5) 0)))
-
-  ;; Assigns a literal once per epoch, queueing its complement for occurrence propagation.
-  (def- rup-assign ((l RupLayout) (m !i64-vec) (lit i64) (epoch i64)) -> !i64-vec
-    (let* ((v (fx+ 4 (var lit))) (tag (if (fx< lit 0) (fx- 0 epoch) epoch)) (old (at m v)) (top (at m 0)))
-      (cond
-        ((fx= old tag) m)
-        ((fx= old (fx- 0 tag)) (put m 2 1))
-        (t (put (put (put m v tag) (fx+ (ruplayout-queue l) top) (fxxor (lit-key lit) 1)) 0 (fx+ top 1))))))
-
-  ;; Seeds root units or the negated candidate clause, detecting contradictory assumptions.
-  (def- rup-seed ((l RupLayout) (m !i64-vec) (xs (list i64)) (sign i64) (epoch i64)) -> !i64-vec
-    (let ((fuel (at m 3)))
-      (if (or (null xs) (fx> (at m 2) 0) (fx<= fuel 0)) m
-        (rup-seed l (rup-assign l (put m 3 (fx- fuel 1)) (fx* sign (car xs)) epoch) (cdr xs) sign epoch))))
-
-  ;; Counting only falsified occurrences leaves a lone unit or proves a zero-count contradiction.
-  (def- rup-effects ((l RupLayout) (m !i64-vec) (node i64) (key i64) (epoch i64)) -> !i64-vec
-    (let ((fuel (at m 3)))
-      (if (or (fx= node 0) (fx> (at m 2) 0) (fx<= fuel 0))
-        m
-        (let* ((c (at m (fx+ node 1))) (next (at m node)) (fresh (not (fx= (at m (fx+ c 2)) epoch)))
-               (left (fx- (at m (if fresh c (fx+ c 3))) 1))
-               (keys (fxxor (at m (fx+ c (if fresh 1 4))) key))
-               ((m !i64-vec) (put m 3 (fx- fuel 1))))
-          (if (fx= left 0)
-            (put m 2 1)
-            (let (((m !i64-vec) (put (put (put m (fx+ c 2) epoch) (fx+ c 3) left) (fx+ c 4) keys)))
-              (rup-effects l (if (fx= left 1) (rup-assign l m (key-lit keys) epoch) m) next key epoch)))))))
-
-  ;; Runs independent unit propagation to a fixed point or contradiction.
-  (def- rup-drain ((l RupLayout) (m !i64-vec) (q i64) (epoch i64)) -> !i64-vec
-    (if (or (fx>= q (at m 0)) (fx> (at m 2) 0) (fx<= (at m 3) 0))
-      m
-      (let* ((key (at m (fx+ (ruplayout-queue l) q)))
-             (node (at m (fx+ (ruplayout-heads l) key))))
-        (rup-drain l (rup-effects l m node key epoch) (fx+ q 1) epoch))))
-
-  ;; RUP assumes the negation of each learned clause and requires a propagation conflict.
-  (def- rup-steps ((l RupLayout) (m !i64-vec) (proof (list (list i64))) (units (list i64)) (epoch i64)) -> bool
-    (and (not (null proof))
-         (let* ((raw (car proof)) (more (cdr proof)) (cl (clean-clause raw (map) nil)))
-           (cond
-             ((and (null cl) (not (null raw))) (rup-steps l m more units (fx+ epoch 1)))
-             ((not (eq (null cl) (null more))) nil)
-             (t (let (((m !i64-vec) (rup-drain l (rup-seed l (rup-seed l (put (put m 0 0) 2 0) cl -1 epoch)
-                                                         units 1 epoch) 0 epoch)))
-                  (and (fx= (at m 2) 1)
-                       (or (null more)
-                           (if (null (cdr cl))
-                             (rup-steps l m more (cons (car cl) units) (fx+ epoch 1))
-                             (rup-steps l (rup-add l m cl) more units (fx+ epoch 1)))))))))))
-
-  ;; Since an original empty clause implies everything, just check the refutation's final shape.
-  (def- rup-empty-input ((proof (list (list i64)))) -> bool
-    (and (not (null proof)) (if (null (car proof)) (null (cdr proof)) (rup-empty-input (cdr proof)))))
-
-  ;; Builds the independent occurrence index and a separate list of original unit clauses.
-  (def- rup-init ((l RupLayout) (m !i64-vec) (xs (list (list i64))) (proof (list (list i64)))
-                  (units (list i64))) -> bool
-    (if (null xs)
-      (rup-steps l m proof units 1)
-      (let ((cl (car xs)))
-        (cond
-          ((null cl) (rup-empty-input proof))
-          ((null (cdr cl)) (rup-init l m (cdr xs) proof (cons (car cl) units)))
-          (t (rup-init l (rup-add l m cl) (cdr xs) proof units))))))
-
-  ;; Validates the addition-only proof against the original CNF, requiring a final empty clause.
+  ;; Validates the addition-only proof against the original CNF, requiring a final empty clause: tautological
+  ;; lemmas are skipped, only the last lemma may be empty, and every lemma must be RUP with respect to the
+  ;; formula and the earlier lemmas.
   (def (sat-verify-rup a b c) ((raw-n a) (raw-cnf b) (raw-proof c)) -> bool
     (let ((nvars (if (numberp raw-n) (int raw-n) -1))
           (clauses (vec-ref (vec 0 raw-cnf) 1))
           (proof (vec-ref (vec 0 raw-proof) 1)))
       (and (in-range nvars 0 (hard-vars))
          (let* ((cs (count-clauses clauses nvars 0 0 (hard-clauses) (hard-lits)))
-                (ps (count-clauses proof nvars 0 0 50001 3100000)))
+                (ps (count-clauses proof nvars 0 0 (proof-max-clauses) (proof-max-lits))))
            (and (fx= (len (counts-problem cs)) 0) (fx= (len (counts-problem ps)) 0)
-                (let* ((s (fx+ nvars 1)) (q (fx+ 4 s)) (h (fx+ q s)) (db (fx+ h (fx* 2 s)))
-                       (cl (normalise clauses nil))
-                       (size (fx+ db (fx+ (fx* 5 (fx+ (counts-clauses cs) (counts-clauses ps)))
-                                          (fx* 2 (fx+ (counts-lits cs) (counts-lits ps)))))))
-                  (rup-init (make-ruplayout q h) (put (put (i64-vec-make size 0) 1 db) 3 (rup-fuel)) cl proof nil)))))))
+                (k/check-rup-list (norm-of nvars clauses cs) nvars proof))))))
 
   ;; DIMACS uses horizontal space within its mandatory problem line.
   (def- dimacs-hspace ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
@@ -694,4 +352,249 @@
 
   ;; Encodes exclusive disjunction of two valid signed literals as two clauses.
   (def sat-xor ((a i64) (b i64)) -> (list (list i64))
-    (list (list a b) (list (- a) (- b)))))
+    (list (list a b) (list (- a) (- b))))
+
+  ;; Budgets of sat-solve-flat: conflicts, decisions, propagated literals, arena words (memory in 4-byte words, at
+  ;; most 134,217,724), and whether to log a proof.
+  (struct SatBudget (max-conflicts i64) (max-decisions i64) (max-props i64) (max-words i64) (proof bool))
+
+  ;; Effectively unbounded search with the largest arena and proof logging off.
+  (def sat-budget-default () -> SatBudget (make-satbudget 2000000000 2000000000 1000000000000000 (a/arena-max-words) nil))
+
+  ;; Outcome of sat-solve-flat: status 10 (SAT), 20 (UNSAT) or 0 (unknown, see reason), the formula's variable
+  ;; count, the engine's variable map (`back`, empty when variable v is engine variable v), the engine arena holding
+  ;; the model and proof log (empty when none was allocated), whether a proof was logged, and search statistics.
+  (struct SatRun (status i64) (reason str) (nvars i64) (back i32-vec) (arena i32-vec) (logged bool) (conflicts i64) (decisions i64)
+    (propagations i64) (restarts i64) (reductions i64) (deleted i64))
+
+  ;; Largest variable of a literal stream whose words lie in -n..n and whose last word is a terminator, or -1.
+  (def- stream-max ((lits i32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i (len lits))
+      (if (or (fx= (len lits) 0) (fx= (i32-vec-ref lits (fx- (len lits) 1)) 0)) acc -1)
+      (let* ((x (i32-vec-ref lits i)) (v (if (fx< x 0) (fx- 0 x) x)))
+        (if (fx> v n) -1 (stream-max lits (fx+ i 1) n (if (fx> v acc) v acc))))))
+
+  ;; ---- Sparse variable renumbering ----
+  ;; Per-variable engine storage follows the largest occurring variable. When the variables are sparse (the largest
+  ;; exceeds twice the stream length), they are renumbered to 1..k in increasing order, which keeps memory linear
+  ;; in the input. The map is monotone, so the heap seeding order, every tie and hence the whole search are the
+  ;; same as on the original numbering.
+
+  ;; A renumbered stream and record stream, the original variable of each engine variable (index 0 unused), and
+  ;; the engine size.
+  (struct Renum (lits i32-vec) (recs i32-vec) (back i32-vec) (k i64))
+
+  ;; Population count of a 32-bit value.
+  (def- pop32 ((x i64)) -> i64
+    (let* ((a (fx- x (fxand (fxshr x 1) 1431655765))) (b (fx+ (fxand a 858993459) (fxand (fxshr a 2) 858993459)))
+           (c (fxand (fx+ b (fxshr b 4)) 252645135)))
+      (fxand (fxshr (fx* c 16843009) 24) 255)))
+
+  ;; Sets the bit of every variable of lits[i..) in the 32-variables-per-word bitmap bm.
+  (def- mark-vars ((bm !i64-vec) (lits i32-vec) (i i64)) -> !i64-vec
+    (if (fx>= i (len lits)) bm
+      (let* ((x (i32-vec-ref lits i)) (v (if (fx< x 0) (fx- 0 x) x)) (w (fxshr v 5)) (old (i64-vec-ref bm w)))
+        (mark-vars (if (fx= v 0) bm (put bm w (fxor old (fxshl 1 (fxand v 31))))) lits (fx+ i 1)))))
+
+  ;; Sets the bit of every variable of the internal-literal records recs[i..] ([count, lits] or [-count, lits]).
+  (def- mark-recs ((bm !i64-vec) (recs i32-vec) (i i64)) -> !i64-vec
+    (if (fx>= i (len recs)) bm
+      (let* ((h (i32-vec-ref recs i)) (c (if (fx< h 0) (fx- 0 h) h)))
+        (mark-recs (mark-rec bm recs (fx+ i 1) (fx+ i (fx+ c 1))) recs (fx+ i (fx+ c 1))))))
+
+  ;; Sets the bit of the variable of every internal literal recs[i..stop).
+  (def- mark-rec ((bm !i64-vec) (recs i32-vec) (i i64) (stop i64)) -> !i64-vec
+    (if (fx>= i stop) bm
+      (let* ((v (fxshr (i32-vec-ref recs i) 1)) (w (fxshr v 5)) (old (i64-vec-ref bm w)))
+        (mark-rec (put bm w (fxor old (fxshl 1 (fxand v 31)))) recs (fx+ i 1) stop))))
+
+  ;; Largest variable of the internal-literal records recs[i..], at least acc.
+  (def- recs-max ((recs i32-vec) (i i64) (j i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i (len recs)) acc)
+      ((fx< i j) (let ((v (fxshr (i32-vec-ref recs i) 1))) (recs-max recs (fx+ i 1) j (if (fx> v acc) v acc))))
+      (t (let* ((h (i32-vec-ref recs i)) (c (if (fx< h 0) (fx- 0 h) h))) (recs-max recs (fx+ i 1) (fx+ i (fx+ c 1)) acc)))))
+
+  ;; Exclusive prefix counts of the bitmap's set bits per word.
+  (def- prefix ((pre !i64-vec) (bm i64-vec) (w i64) (acc i64)) -> !i64-vec
+    (if (fx>= w (len bm)) pre (prefix (put pre w acc) bm (fx+ w 1) (fx+ acc (pop32 (i64-vec-ref bm w))))))
+
+  ;; Engine variable (1-based rank) of a marked variable v.
+  (def- rank ((bm i64-vec) (pre i64-vec) (v i64)) -> i64
+    (let ((w (fxshr v 5))) (fx+ 1 (fx+ (i64-vec-ref pre w) (pop32 (fxand (i64-vec-ref bm w) (fx- (fxshl 1 (fxand v 31)) 1)))))))
+
+  ;; The stream with every variable replaced by its rank.
+  (def- remap ((out !i32-vec) (lits i32-vec) (i i64) (bm i64-vec) (pre i64-vec)) -> !i32-vec
+    (if (fx>= i (len lits)) out
+      (let* ((x (i32-vec-ref lits i)) (y (cond ((fx= x 0) 0) ((fx< x 0) (fx- 0 (rank bm pre (fx- 0 x)))) (t (rank bm pre x)))))
+        (remap (put out i y) lits (fx+ i 1) bm pre))))
+
+  ;; The records with every internal literal's variable replaced by its rank (headers copied).
+  (def- remap-recs ((out !i32-vec) (recs i32-vec) (i i64) (j i64) (bm i64-vec) (pre i64-vec)) -> !i32-vec
+    (cond
+      ((fx>= i (len recs)) out)
+      ((fx< i j)
+       (let ((l (i32-vec-ref recs i))) (remap-recs (put out i (fx+ (fx* 2 (rank bm pre (fxshr l 1))) (fxand l 1))) recs (fx+ i 1) j bm pre)))
+      (t (let* ((h (i32-vec-ref recs i)) (c (if (fx< h 0) (fx- 0 h) h))) (remap-recs (put out i h) recs (fx+ i 1) (fx+ i (fx+ c 1)) bm pre)))))
+
+  ;; back[r] = original variable of rank r, scanning variables v..vmax (whole empty words at a time).
+  (def- backmap ((back !i32-vec) (bm i64-vec) (v i64) (vmax i64) (r i64)) -> !i32-vec
+    (cond
+      ((fx> v vmax) back)
+      ((and (fx= (fxand v 31) 0) (fx= (i64-vec-ref bm (fxshr v 5)) 0)) (backmap back bm (fx+ v 32) vmax r))
+      ((fx= (fxand (fxshr (i64-vec-ref bm (fxshr v 5)) (fxand v 31)) 1) 1) (backmap (put back r v) bm (fx+ v 1) vmax (fx+ r 1)))
+      (t (backmap back bm (fx+ v 1) vmax r))))
+
+  ;; The engine view of a valid stream and record stream whose largest variable is vmax: themselves when vmax is at
+  ;; most 1024 more than twice the number of distinct variables, else renumbered. Repeated or empty clauses cannot
+  ;; inflate the engine: its size is bounded by the distinct variables, not the stream length.
+  (def- renumber ((lits i32-vec) (recs i32-vec) (vmax i64)) -> Renum
+    (if (fx<= vmax 1024) (make-renum lits recs (i32-vec-make 0 0) vmax)
+      (let* ((words (fx+ (fxshr vmax 5) 1)) (bm (mark-recs (mark-vars (i64-vec-make words 0) lits 0) recs 0))
+             (pre (prefix (i64-vec-make words 0) bm 0 0))
+             (k (fx+ (i64-vec-ref pre (fx- words 1)) (pop32 (i64-vec-ref bm (fx- words 1))))))
+        (if (fx<= vmax (fx+ 1024 (fx* 2 k))) (make-renum lits recs (i32-vec-make 0 0) vmax)
+          (make-renum (remap (i32-vec-make (len lits) 0) lits 0 bm pre) (remap-recs (i32-vec-make (len recs) 0) recs 0 0 bm pre)
+                      (backmap (i32-vec-make (fx+ k 1) 0) bm 1 vmax 1) k)))))
+
+  ;; Clamps a budget to the engine's 31-bit counters (non-negative).
+  (def- clamp ((x i64) (hi i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x hi) hi) (t x)))
+
+  ;; A run that never started.
+  (def- no-run ((n i64) (why str)) -> SatRun (make-satrun 0 why n (i32-vec-make 0 0) (i32-vec-make 0 0) nil 0 0 0 0 0 0))
+
+  ;; Solves a FlatCnf under a budget; malformed literal streams yield status 0 with reason "invalid-cnf", and a
+  ;; stream longer than flat-max-words or an arena beyond max-words yields "memory-limit". Engine memory follows
+  ;; the distinct variables, whatever the declared variable count (see the renumbering above).
+  (def sat-solve-flat ((cnf d/FlatCnf) (budget SatBudget)) -> SatRun
+    (let* ((n (d/flatcnf-nvars cnf)) (lits (d/flatcnf-lits cnf))
+           (vmax (if (or (fx< n 0) (fx> n (d/flat-max-vars))) -1 (stream-max lits 0 n 0))))
+      (cond
+        ((fx< vmax 0) (no-run (if (fx< n 0) 0 n) "invalid-cnf"))
+        ((fx> (len lits) (d/flat-max-words)) (no-run n "memory-limit"))
+        (t (let* ((rn (renumber lits (i32-vec-make 0 0) vmax)) (k (renum-k rn))
+                  (norm (a/arena-normalize (renum-lits rn) (len lits) k))
+                  (lim (c/make-cdcllimits (clamp (satbudget-max-conflicts budget) 2000000000)
+                                          (clamp (satbudget-max-decisions budget) 4000000000000)
+                                          (clamp (satbudget-max-props budget) 4000000000000000)
+                                          (clamp (satbudget-max-words budget) (a/arena-max-words))))
+                  (run (c/cdcl-run norm k lim (satbudget-proof budget))))
+             (make-satrun (c/cdclrun-status run) (c/cdclrun-reason run) n (renum-back rn) (c/cdclrun-arena run)
+               (satbudget-proof budget) (c/cdclrun-conflicts run) (c/cdclrun-decisions run) (c/cdclrun-propagations run) (c/cdclrun-restarts run)
+               (c/cdclrun-reductions run) (c/cdclrun-deleted run)))))))
+
+  ;; Engine variable count of a run.
+  (def- run-k ((run SatRun)) -> i64
+    (let ((m (satrun-arena run)) (back (satrun-back run)))
+      (cond ((fx> (len back) 0) (fx- (len back) 1)) ((fx> (len m) 0) (i32-vec-ref m (a/h-n))) (t 0))))
+
+  ;; Signed model v..1 of a run whose engine variables are the formula's variables up to k, prepended to acc.
+  (def- dense-model ((m i32-vec) (v i64) (k i64) (acc (list i64))) -> (list i64)
+    (cond ((fx= v 0) acc) ((fx> v k) (dense-model m (fx- v 1) k (cons (fx- 0 v) acc))) (t (dense-model m (fx- v 1) k (cons (c/cdcl-model-lit m v) acc)))))
+
+  ;; Signed model v..1 of a renumbered run (back[1..j] are the original variables of engine variables 1..j).
+  (def- sparse-model ((m i32-vec) (back i32-vec) (j i64) (v i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx= v 0) acc)
+      ((and (fx>= j 1) (fx= (i32-vec-ref back j) v))
+       (sparse-model m back (fx- j 1) (fx- v 1) (cons (if (fx> (c/cdcl-model-lit m j) 0) v (fx- 0 v)) acc)))
+      (t (sparse-model m back j (fx- v 1) (cons (fx- 0 v) acc)))))
+
+  ;; Total signed model of a satisfiable run (variables in order; unassigned and absent ones false), nil otherwise.
+  (def sat-run-model ((run SatRun)) -> (list i64)
+    (let ((m (satrun-arena run)) (back (satrun-back run)) (n (satrun-nvars run)))
+      (cond
+        ((not (fx= (satrun-status run) 10)) nil)
+        ((fx> (len back) 0) (sparse-model m back (fx- (len back) 1) n nil))
+        (t (dense-model m n (run-k run) nil)))))
+
+  ;; Original variable of engine variable r.
+  (def- orig-var ((back i32-vec) (r i64)) -> i64 (if (fx> (len back) 0) (i32-vec-ref back r) r))
+
+  ;; Signed original literals of internal literals m[i..i+cnt).
+  (def- mapped-lits ((m i32-vec) (back i32-vec) (i i64) (cnt i64) (acc (list i64))) -> (list i64)
+    (if (fx<= cnt 0) (reverse acc)
+      (let* ((l (i32-vec-ref m i)) (v (orig-var back (fxshr l 1))))
+        (mapped-lits m back (fx+ i 1) (fx- cnt 1) (cons (if (fx= (fxand l 1) 1) (fx- 0 v) v) acc)))))
+
+  ;; The additions of proof log m[i..stop) as original clause lists, then the final empty clause.
+  (def- mapped-proof ((m i32-vec) (back i32-vec) (i i64) (stop i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= i stop) (reverse (cons nil acc))
+      (let ((k (i32-vec-ref m i)))
+        (if (fx< k 0) (mapped-proof m back (fx+ i (fx+ (fx- 0 k) 1)) stop acc)
+          (mapped-proof m back (fx+ i (fx+ k 1)) stop (cons (mapped-lits m back (fx+ i 1) k nil) acc))))))
+
+  ;; Additions of a refuted run's proof log as clause lists ending with the empty clause; nil unless the run is
+  ;; UNSAT and was solved with proof logging.
+  (def sat-run-proof ((run SatRun)) -> (list (list i64))
+    (let ((m (satrun-arena run)))
+      (cond
+        ((not (and (fx= (satrun-status run) 20) (satrun-logged run))) nil)
+        ((and (fx> (len m) 0) (fx> (c/cdcl-proof-end m) (c/cdcl-proof-start m)))
+         (mapped-proof m (satrun-back run) (c/cdcl-proof-start m) (c/cdcl-proof-end m) nil))
+        (t (list nil)))))
+
+  ;; The SatResult view of a run.
+  (def sat-run-result ((run SatRun)) -> SatResult
+    (cond
+      ((fx= (satrun-status run) 10) (Sat (sat-run-model run)))
+      ((fx= (satrun-status run) 20) (Unsat (sat-run-proof run)))
+      (t (Unknown (satrun-reason run)))))
+
+  ;; Engine variable of original variable v in a renumbered run (binary search of back[lo..hi]), or 0 if absent.
+  (def- engine-var ((back i32-vec) (v i64) (lo i64) (hi i64)) -> i64
+    (if (fx> lo hi) 0
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (b (i32-vec-ref back mid)))
+        (cond ((fx= b v) mid) ((fx< b v) (engine-var back v (fx+ mid 1) hi)) (t (engine-var back v lo (fx- mid 1)))))))
+
+  ;; True when original literal x is true in a satisfiable run's arena m (renumbered through back).
+  (def- lit-holds ((m i32-vec) (back i32-vec) (x i64)) -> bool
+    (let* ((v (if (fx< x 0) (fx- 0 x) x))
+           (r (if (fx> (len back) 0) (engine-var back v 1 (fx- (len back) 1)) v))
+           (val
+             (cond
+               ((or (fx= r 0) (fx> r (i32-vec-ref m (a/h-n)))) (fx- 0 v))
+               ((fx> (c/cdcl-model-lit m r) 0) v)
+               (t (fx- 0 v)))))
+      (fx= val x)))
+
+  ;; True when every clause of lits[i..) has a true literal (sat tracks the current clause).
+  (def- clauses-true ((lits i32-vec) (i i64) (m i32-vec) (back i32-vec) (sat bool)) -> bool
+    (if (fx>= i (len lits)) t
+      (let ((x (i32-vec-ref lits i)))
+        (if (fx= x 0) (and sat (clauses-true lits (fx+ i 1) m back nil))
+          (clauses-true lits (fx+ i 1) m back (or sat (lit-holds m back x)))))))
+
+  ;; Independently re-evaluates every original clause under a satisfiable run's model; false for a malformed cnf
+  ;; (a literal outside the variable range or an unterminated last clause).
+  (def sat-run-model-ok ((cnf d/FlatCnf) (run SatRun)) -> bool
+    (let ((n (d/flatcnf-nvars cnf)) (lits (d/flatcnf-lits cnf)))
+      (and (fx= (satrun-status run) 10) (fx= (satrun-nvars run) n) (fx> (len (satrun-arena run)) 0)
+           (fx>= n 0) (fx<= n (d/flat-max-vars)) (fx>= (stream-max lits 0 n 0) 0)
+           (clauses-true lits 0 (satrun-arena run) (satrun-back run) nil))))
+
+  ;; Replays a refuted run's proof log (solve with proof logging) against the formula with the RUP checker, in the
+  ;; engine's numbering; a formula with an empty clause needs no log entries.
+  (def sat-run-proof-ok ((cnf d/FlatCnf) (run SatRun)) -> bool
+    (let* ((m (satrun-arena run)) (n (d/flatcnf-nvars cnf)) (lits (d/flatcnf-lits cnf))
+           (vmax (if (or (fx< n 0) (fx> n (d/flat-max-vars)) (fx> (len lits) (d/flat-max-words))) -1 (stream-max lits 0 n 0))))
+      (and (fx= (satrun-status run) 20) (satrun-logged run) (fx= (satrun-nvars run) n) (fx>= vmax 0)
+           (let* ((rn (renumber lits (i32-vec-make 0 0) vmax)) (k (renum-k rn)) (norm (a/arena-normalize (renum-lits rn) (len lits) k)))
+             (or (fx= (i32-vec-ref norm 1) 1)
+                 (and (fx> (len m) 0) (fx= k (run-k run))
+                      (k/check-drup-flat norm k m (c/cdcl-proof-start m) (c/cdcl-proof-end m))))))))
+
+  ;; Checks DRAT/DRUP proof text (lemma lines `l1 .. lk 0`, deletion lines `d l1 .. lk 0`) against a FlatCnf with
+  ;; the forward RUP checker: true when the text parses, every lemma is RUP, and the formula plus the lemmas is
+  ;; refuted by unit propagation. Deletions of binary and long clauses remove them from propagation (unit, empty and
+  ;; absent deletions are ignored), which never makes the check accept more. The formula and proof variables are
+  ;; renumbered together, so memory follows the variables that occur, not the declared count.
+  (def sat-check-drat ((cnf d/FlatCnf) (proof str)) -> bool
+    (let* ((n (d/flatcnf-nvars cnf)) (lits (d/flatcnf-lits cnf))
+           (vmax (if (or (fx< n 0) (fx> n (d/flat-max-vars)) (fx> (len lits) (d/flat-max-words))) -1 (stream-max lits 0 n 0))))
+      (and (fx>= vmax 0)
+           (match (d/drat-parse-flat proof n)
+             ((r/Ok recs)
+              (let* ((pm (recs-max recs 0 0 0)) (rn (renumber lits recs (if (fx> pm vmax) pm vmax))) (k (renum-k rn)) (rr (renum-recs rn)))
+                (k/check-drup-flat (a/arena-normalize (renum-lits rn) (len lits) k) k rr 0 (len rr))))
+             (_ nil))))))

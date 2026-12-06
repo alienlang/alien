@@ -270,13 +270,15 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
 
 ## 8. Additional A/B Harnesses
 
-Interleaved A/B harnesses compare two compiler builds on focused runtime routines; each benchmark prints a checksum or digest prefix so the two builds' results can be compared:
+Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
 | Harness | Measures | Usage |
 |---|---|---|
 | [`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln) | Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)) | `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
 | [`bench/hmac_bench_run.aln`](../bench/hmac_bench_run.aln) | SHA-256/HMAC-SHA256 on 64 MiB bulk data and 300,000 small messages ([`bench/hmac_bench.aln`](../bench/hmac_bench.aln)) | `bench/hmac_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
 | [`bench/map_key_prepare.aln`](../bench/map_key_prepare.aln) | One `map-keys` call over keys that share an `n`-node graph | compile it, then run `--call bench-deep --args '(8192)'` |
+| [`bench/sat/run.aln`](../bench/sat/run.aln) | Pure CDCL SAT ([`exp.sat`](../lib/exp/README.md#expsat-sataln)) against C `-O3`, Go, Node.js and Python implementations of the same search (identical conflict, decision and propagation counts) on 21 generated instances (random 3-SAT, pigeonhole, Tseitin, mutilated chessboard, Ramsey, Sudoku, N-Queens, coloring, multiplier miters); every answer is certified before timing ([`bench/sat/README.md`](../bench/sat/README.md)) | `bench/sat/run.aln [--reps N] [--pin CPU] [--quick] [--baseline-rev REV]` |
+| [`bench/sat/differential.aln`](../bench/sat/differential.aln) | `exp.sat` soundness: 1,013 instances at `-O1`, `-O2`, GC64K and AArch64 against the C comparator (optionally ASan+UBSan), the legacy API and a baseline revision, plus hostile DIMACS/DRAT fuzzing | `bench/sat/differential.aln [--count N] [--sanitize] [--baseline-rev REV] [--fuzz N]` |
 | [`bench/word_bench_run.aln`](../bench/word_bench_run.aln) | One build, not two: a `bytes-u56-at` word scan, a `strbuf-push-u56!` word append and an `fxmulhi` multiply chain against their former idioms and a `gcc -O2` baseline ([`bench/word_bench.aln`](../bench/word_bench.aln), [`bench/word_bench.c`](../bench/word_bench.c)); kernel time only, checksums cross-checked | `PIN=4 bench/word_bench_run.aln [--reps N] [--compiler PATH]` |
 
 ---
