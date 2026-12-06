@@ -164,10 +164,15 @@
   (def- name-tok? ((tk Tok)) -> bool
     (or (fx= (tok-kind tk) 1) (fx= (tok-kind tk) 2) (fx= (tok-kind tk) 3)))
 
-  ;; Keywords that end a type name and start a column constraint.
+  ;; Keywords that end a type name and start a column constraint (GENERATED only when followed by ALWAYS AS).
   (def- constraint-kw? ((tk Tok)) -> bool
     (or (kw? tk "CONSTRAINT") (kw? tk "PRIMARY") (kw? tk "NOT") (kw? tk "NULL") (kw? tk "UNIQUE") (kw? tk "CHECK")
-        (kw? tk "DEFAULT") (kw? tk "COLLATE") (kw? tk "REFERENCES") (kw? tk "AS") (kw? tk "GENERATED")))
+        (kw? tk "DEFAULT") (kw? tk "COLLATE") (kw? tk "REFERENCES") (kw? tk "AS")))
+
+  ;; True when ts starts a column constraint rather than continuing a declared type name.
+  (def- type-end-kw? ((ts (list Tok))) -> bool
+    (or (constraint-kw? (car ts))
+        (and (next-kw? ts "GENERATED") (next-kw? (cdr ts) "ALWAYS") (next-kw? (cddr ts) "AS"))))
 
   ;; sqlite3Dequote of a type span: a leading quote character strips up to its closing quote.
   (def- dequote-type ((s str)) -> str
@@ -221,7 +226,7 @@
 
   ;; Type-name tokens at the head of ts: returns the span end (or -1 when there is no type) and the rest.
   (def- type-span ((ts (list Tok)) (end i64)) -> (values i64 (list Tok))
-    (cond ((and (pairp ts) (name-tok? (car ts)) (not (constraint-kw? (car ts)))) (type-span (cdr ts) (tok-end (car ts))))
+    (cond ((and (pairp ts) (name-tok? (car ts)) (not (type-end-kw? ts))) (type-span (cdr ts) (tok-end (car ts))))
           ((and (fx>= end 0) (next-op? ts "("))
            (let ((close (group-close ts 0))) (values (if (fx< close 0) end close) (skip-group ts 0))))
           (t (values end ts))))
