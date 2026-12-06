@@ -1719,6 +1719,16 @@ func xaAcrLibFreeRoutines() any {
 							0,
 						},
 					},
+					[]any{
+						alSym("rbufs"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_rbufs"}},
+							0,
+						},
+					},
 					[]any{alSym("i"), alSym("i64"), 0},
 				},
 				[]any{
@@ -1752,6 +1762,11 @@ func xaAcrLibFreeRoutines() any {
 					alSym("if"),
 					[]any{alSym("!="), alSym("fst"), 0},
 					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("fst"), 4194304},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("rbufs"), 0},
+					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("rbufs"), 12451840},
 				},
 				[]any{
 					alSym("if"),
@@ -1829,6 +1844,13 @@ func xaAcrLibFreeRoutines() any {
 					alSym("store-rel"),
 					alSym("i64"),
 					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_rbufs"}},
 					0,
 					0,
 				},

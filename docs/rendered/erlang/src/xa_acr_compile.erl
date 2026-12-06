@@ -1114,6 +1114,7 @@ xa_acr_lib_free_routines() ->
                     [nsh, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]],
                     [fst, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0]],
                     [tbl, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
+                    [rbufs, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_rbufs"]], 0]],
                     [i, i64, 0]
                 ],
                 [
@@ -1130,6 +1131,7 @@ xa_acr_lib_free_routines() ->
                     ['call-void', "rt_pal_munmap_raw", shs, ['and', ['+', [shl, nsh, 7], 4095], -4096]]
                 ],
                 ['if', ['!=', fst, 0], ['call-void', "rt_pal_munmap_raw", fst, 4194304]],
+                ['if', ['!=', rbufs, 0], ['call-void', "rt_pal_munmap_raw", rbufs, 12451840]],
                 [
                     'if',
                     ['!=', tbl, 0],
@@ -1154,6 +1156,7 @@ xa_acr_lib_free_routines() ->
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_rbufs"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_inited"]], 0, 0],
