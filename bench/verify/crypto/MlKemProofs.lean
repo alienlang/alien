@@ -14,20 +14,25 @@
      - `mont-red` (`qinv = 62209`, `q * 62209 = 1 mod 2^16`): outputs `r in (-q, q)` with
        `r * 2^16 = a mod q` for all `|a| < q * 2^15`, with zero 61-bit fixnum overflow.
      - `barrett-red` (`v = 20159`, `>> 26`): exact congruence mod `q` and tight centered range
-       `[-1664, 1664]` for all `|a| < 2^15` (including the conservative `bm-pairs` envelope `8q = 26,632`),
-       zero overflow.
+       `[-1664, 1664]` for all `|a| < 2^15` (including worst-case `invntt-pass1` layer-8 sums
+       `8q = 26,632`), zero overflow.
      - `cadd-q`: maps `[-q, q)` into `[0, q)` branch-free with exact congruence mod `q`.
   4. All 128 NTT zetas & NTT/INTT invertibility + layer growth bounds:
      - Every one of Alien's 128 table entries equals `17^BitRev7(i) * 2^16 mod 3329` (centered in `[-1664, 1664]`).
      - Cooley-Tukey / Gentleman-Sande butterfly cancellation and all 127 zeta-pair inverse identities.
-     - Full 7-layer NTT/INTT invertibility: `invntt(ntt(f)) = 2^16 * f mod q` and
-       `montRed(invntt(ntt(f))) = f mod q` on `R_q = Z_q[X]/(X^256 + 1)`.
+     - Full 7-layer NTT/INTT invertibility for both the per-layer reference model (`invnttPoly`) and
+       Alien's shipped 3-pass fused `invntt-at` (`invnttFused`: `invntt-pass1`/`invntt-r8-body`,
+       `invntt-pass2`/`invntt-r4`, `invntt-pass3`): `invnttFused(nttPoly(f)) = 2^16 * f mod q` and
+       `montRed(invnttFused(nttPoly(f))) = f mod q` on `R_q = Z_q[X]/(X^256 + 1)`.
      - `basemul` computes exact multiplication in `Z_q[X]/(X^2 - gamma_p)` scaled by `2^-16 mod q`, with
        all 128 signed gammas `+-alienZeta(64 + p/2)` verified equal to `17^(2*BitRev7(p)+1) * 2^16 mod q`.
        This is componentwise algebra, not a proof that the NTT maps negacyclic multiplication to `basemul`.
-     - Layer growth bounds: `ntt` stays `< 7q < 2^15` through all seven layers before Barrett reduction;
-       `invntt` stays strictly in `(-q, q)` at every layer; `basemul-acc-at` (`k <= 4`) stays `< 7q < 2^15`
-       even for unchecked 12-bit decapsulation secret keys (`[0, 4095]`).
+     - Layer growth and overflow bounds: `ntt` (`ntt-pass1/2/3`) stays `< 7q < 2^15` through all seven layers
+       before Barrett reduction; shipped fused `invntt-at` (`invnttFused`) stays within `(-2q, 2q)` / `(-4q, 4q)`
+       at unreduced layers (Barrett inputs `< 8q = 26,632 < 2^15`, Montgomery inputs `< 1664 * 8q < q * 2^15`)
+       and strictly in `(-q, q)` after each pass; shipped `basemul-acc-at` deferred-reduction paths
+       (`bm-k3-{row,col}`, `bm-pairs-k{1,3,4}`) and per-step Barrett fallback (`bm-acc-term`) stay strictly in
+       `(-q, q)` with zero overflow even for unchecked 12-bit decapsulation secret keys (`[0, 4095]`).
   5. Division-free Barrett `Compress_d` / `Decompress_d` (anti-KyberSlash):
      - Exact multiply-shift `(y * 330282857) >> 40 = y / 3329` for all `y < 346,086,168` (tight bound!).
      - Exact equivalence of Alien's fixnum `compress-d` / `decompress-d` with FIPS 203 for all `x < 3329`,
@@ -35,8 +40,9 @@
      - v4.1 circular-distance bound: `distQ (decompressD (compressD x d) d) x <= round(q / 2^(d+1))`
        for every `x in [0, 3328]` and `d in {1, 4, 5, 10, 11}`.
   6. FIPS 203 S7.2 encapsulation key modulus check, S7.3 lengths & `X25519MLKEM768` combiner:
-     - Exact equivalence of Alien's bit-accumulator `enc-loop` (including `cadd-q`) and `dec-loop` for
-       `d = 12` with `ByteEncode_12` / `ByteDecode_12`, round-trip, and `count-ge-q` exactness.
+     - Exact equivalence of Alien's fast-path `enc-d12` / `dec-d12` (whole-key composition `fxDecD12`) and
+       generic bit-accumulator `enc-loop` / `dec-loop` for `d = 12` with `ByteEncode_12` / `ByteDecode_12`,
+       round-trip, and `count-ge-q` exactness.
      - `ekValid ek k` accepts iff `len(ek) = 384*k + 32` and every 12-bit coefficient of `ek[0..384*k]` is `< 3329`,
        preserving arbitrary 32-byte trailing seed `rho`.
      - Parameter set lengths and decapsulation guards (with a supplied digest),
@@ -469,7 +475,7 @@ theorem barrettRed_bounds (a : Int) (hlo : -32768 < a) (hhi : a < 32768) :
     -1664 ≤ barrettRed a ∧ barrettRed a ≤ 1664 := by
   unfold barrettRed BARRETT_V Q; dsimp only; omega
 
-/-- Combined specification for `fxBarrettRed` covering `|a| < 2^15` (including worst-case `bm-pairs` `8q = 26,632`). -/
+/-- Combined specification for `fxBarrettRed` covering `|a| < 2^15` (including worst-case `invntt-pass1` layer-8 sums `8q = 26,632`). -/
 theorem fxBarrettRed_spec (a : Int) (hlo : -32768 < a) (hhi : a < 32768) :
     -1664 ≤ fxBarrettRed a ∧ fxBarrettRed a ≤ 1664 ∧ fxBarrettRed a % Q = a % Q := by
   rw [fxBarrettRed_eq a hlo hhi]
@@ -758,7 +764,9 @@ theorem ntt_zeta_pair_product_all (s m : Nat) (hs : s < 7)
   simp only [hm, ↓reduceIte, decide_eq_true_eq] at hm'
   exact hm'
 
-/-- Single forward NTT layer of block half-size `len` (exact functional model of `ntt-blocks` + `ntt-bf`). -/
+/-- Single forward NTT layer of block half-size `len` (arithmetically equivalent to the fused
+    `ntt-pass1`, `ntt-pass2`/`ntt-r4-16`, and `ntt-pass3`/`ntt-r8-body` passes in `lib/exp/crypto_mlkem_ntt.aln`,
+    which perform no intermediate reductions and apply one final `barrett-red`). -/
 def nttLayer (len : Nat) (f : Nat → Int) (i : Nat) : Int :=
   let block := i / (2 * len)
   let off := i % (2 * len)
@@ -768,7 +776,10 @@ def nttLayer (len : Nat) (f : Nat → Int) (i : Nat) : Int :=
   else
     f (i - len) - montRed (z * f i)
 
-/-- Single inverse NTT layer of block half-size `len` (exact functional model of `invntt-blocks` + `invntt-bf`). -/
+/-- Per-layer Barrett-reduced inverse NTT reference layer of block half-size `len`.
+    Shipped `invntt-at` uses the 3-pass fused model `invnttFused` below (`invntt-pass1`/`invntt-r8-body`,
+    `invntt-pass2`/`invntt-r4`, `invntt-pass3`), which is proved congruent to this reference and
+    overflow-safe under its actual intermediate bounds (`2q`, `4q`, `8q`). -/
 def invnttLayer (len : Nat) (f : Nat → Int) (i : Nat) : Int :=
   let block := i / (2 * len)
   let off := i % (2 * len)
@@ -778,21 +789,61 @@ def invnttLayer (len : Nat) (f : Nat → Int) (i : Nat) : Int :=
   else
     montRed (z * (f i - f (i - len)))
 
+/-- Unreduced inverse NTT layer of block half-size `len`, matching the unreduced sum layers
+    in Alien's shipped `invntt-r8-body` (layers 2, 4), `invntt-r4` (layer 16), and `invntt-pass3` (layer 64). -/
+def invnttLayerUnred (len : Nat) (f : Nat → Int) (i : Nat) : Int :=
+  let block := i / (2 * len)
+  let off := i % (2 * len)
+  let z := zetaAt (256 / len - 1 - block)
+  if off < len then
+    f i + f (i + len)
+  else
+    montRed (z * (f i - f (i - len)))
+
 /-- All 7 forward NTT layers (`len = 128, 64, 32, 16, 8, 4, 2`). -/
 def nttLayers (f : Nat → Int) : Nat → Int :=
   nttLayer 2 (nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))))
 
-/-- Forward NTT (`ntt-at`): 7 Cooley-Tukey layers followed by Barrett reduction (`reduce-at`). -/
+/-- Forward NTT (`ntt-at`): 7 Cooley-Tukey layers (`ntt-pass1/2/3`) followed by Barrett reduction. -/
 def nttPoly (f : Nat → Int) (i : Nat) : Int :=
   barrettRed (nttLayers f i)
 
-/-- All 7 inverse NTT layers (`len = 2, 4, 8, 16, 32, 64, 128`). -/
+/-- Per-layer Barrett-reduced reference for all 7 inverse NTT layers (`len = 2, 4, 8, 16, 32, 64, 128`). -/
 def invnttLayers (f : Nat → Int) : Nat → Int :=
   invnttLayer 128 (invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))))))
 
-/-- Inverse NTT (`invntt-at`): 7 Gentleman-Sande layers followed by `scale-mont` with `1441`. -/
+/-- Per-layer reference inverse NTT: 7 Barrett-reduced Gentleman-Sande layers followed by `scale-mont` with `1441`. -/
 def invnttPoly (f : Nat → Int) (i : Nat) : Int :=
   montRed (F_INVNTT * invnttLayers f i)
+
+/-- Exact functional model of shipped `invntt-pass1` (`invntt-r8-body`): layers 2 and 4 unreduced,
+    layer 8 Barrett-reduced on sums. -/
+def invnttPass1 (f : Nat → Int) : Nat → Int :=
+  invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f))
+
+/-- Exact functional model of shipped `invntt-pass2` (`invntt-r4`): layer 16 unreduced,
+    layer 32 Barrett-reduced on sums. -/
+def invnttPass2 (f : Nat → Int) : Nat → Int :=
+  invnttLayer 32 (invnttLayerUnred 16 f)
+
+/-- Exact functional model of layer 128 fused with Montgomery scaling in shipped `invntt-pass3`:
+    top half `mont-red(1441 * (u0 + u2))`, bottom half `mont-red(1397 * (u2 - u0))`
+    where `1397 = mont-red(1441 * zetaAt 1)`. -/
+def invnttLayer128Fused (f : Nat → Int) (i : Nat) : Int :=
+  if i < 128 then
+    montRed (F_INVNTT * (f i + f (i + 128)))
+  else
+    montRed (F_INVNTT_Z1 * (f i - f (i - 128)))
+
+/-- Exact functional model of shipped `invntt-pass3`: layer 64 unreduced (literal twiddles
+    `zetaAt 3 = -1517`, `zetaAt 2 = -359`), followed by fused layer 128 + Montgomery scale. -/
+def invnttPass3 (f : Nat → Int) : Nat → Int :=
+  invnttLayer128Fused (invnttLayerUnred 64 f)
+
+/-- Exact functional model of Alien's shipped 3-pass fused `invntt-at`
+    (`invntt-pass1`, `invntt-pass2`, `invntt-pass3` in `lib/exp/crypto_mlkem_ntt.aln`). -/
+def invnttFused (f : Nat → Int) : Nat → Int :=
+  invnttPass3 (invnttPass2 (invnttPass1 f))
 
 private theorem block_end_le_256 (len i : Nat) (hlen : 0 < len) (hi : i < 256)
     (hdiv : 2 * len ∣ 256) :
@@ -966,8 +1017,9 @@ theorem invnttLayers_nttLayers_cancel (f : Nat → Int) (i : Nat) (hi : i < 256)
     invnttLayer_nttLayer_cancel 6 (by decide) _ i hi
   rw [Int.mul_emod, hc, ← Int.mul_emod, ← Int.mul_assoc]; rfl
 
-/-- Full `invntt(ntt(f))` theorem: Alien's `invntt-at (ntt-at f)` computes `2^16 * f (mod 3329)`,
-    so `montRed (invnttPoly (nttPoly f) i) = f i (mod 3329)`. -/
+/-- Per-layer reference `invntt(ntt(f))` theorem: `invnttPoly (nttPoly f)` computes `2^16 * f (mod 3329)`,
+    so `montRed (invnttPoly (nttPoly f) i) = f i (mod 3329)`. See `invnttFused_ntt_invertible` below for
+    Alien's shipped 3-pass fused `invntt-at`. -/
 theorem invntt_ntt_invertible (f : Nat → Int) (i : Nat) (hi : i < 256) :
     invnttPoly (nttPoly f) i % Q = (65536 * f i) % Q ∧
     montRed (invnttPoly (nttPoly f) i) % Q = f i % Q := by
@@ -999,13 +1051,110 @@ theorem invntt_ntt_invertible (f : Nat → Int) (i : Nat) (hi : i < 256) :
   apply emod_mul_cancel_65536
   rw [montRed_cong, h1, Int.mul_comm 65536 (f i)]
 
-/-- Exact signed zeta used by `bm-pairs` in `lib/exp/crypto_mlkem_ntt.aln`:
+/-- An unreduced inverse NTT layer is congruent mod `q` to the Barrett-reduced reference layer. -/
+theorem invnttLayerUnred_congr_invnttLayer (len : Nat) (f : Nat → Int) (i : Nat) :
+    invnttLayerUnred len f i % Q = invnttLayer len f i % Q := by
+  unfold invnttLayerUnred invnttLayer
+  dsimp only
+  by_cases hoff : i % (2 * len) < len
+  · simp only [hoff, ↓reduceIte]
+    exact (barrettRed_cong _).symm
+  · simp only [hoff, ↓reduceIte]
+
+private theorem montRed_fused_z1_cong (x : Int) :
+    montRed (F_INVNTT_Z1 * x) % Q = montRed (F_INVNTT * montRed (zetaAt 1 * x)) % Q := by
+  have hm1 : montRed (F_INVNTT * zetaAt 1) = F_INVNTT_Z1 := by decide
+  have h1 : (montRed (F_INVNTT_Z1 * x) * 65536) % Q = (F_INVNTT_Z1 * x) % Q :=
+    montRed_cong (F_INVNTT_Z1 * x)
+  have h2 : (F_INVNTT_Z1 * 65536) % Q = (F_INVNTT * zetaAt 1) % Q := by
+    rw [← hm1]; exact montRed_cong (F_INVNTT * zetaAt 1)
+  have h3 : (montRed (F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q =
+      (F_INVNTT * montRed (zetaAt 1 * x)) % Q :=
+    montRed_cong (F_INVNTT * montRed (zetaAt 1 * x))
+  have h4 : (montRed (zetaAt 1 * x) * 65536) % Q = (zetaAt 1 * x) % Q :=
+    montRed_cong (zetaAt 1 * x)
+  apply emod_mul_cancel_65536
+  rw [h1, h3]
+  apply emod_mul_cancel_65536
+  calc ((F_INVNTT_Z1 * x) * 65536) % Q
+      = ((F_INVNTT_Z1 * 65536) * x) % Q := by congr 1; rw [Int.mul_right_comm]
+    _ = ((F_INVNTT * zetaAt 1) * x) % Q := by rw [Int.mul_emod, h2, ← Int.mul_emod]
+    _ = (F_INVNTT * (zetaAt 1 * x)) % Q := by rw [Int.mul_assoc]
+    _ = (F_INVNTT * (montRed (zetaAt 1 * x) * 65536)) % Q := by
+          rw [Int.mul_emod, ← h4, ← Int.mul_emod]
+    _ = ((F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q := by rw [Int.mul_assoc]
+
+/-- Fused layer 128 + Montgomery scale in `invntt-pass3` is congruent mod `q` to
+    `montRed (1441 * invnttLayer 128 f i)` for all `i < 256` (also verifying `invntt-pass3`'s
+    literal twiddles `zetaAt 3 = -1517`, `zetaAt 2 = -359`, `zetaAt 1 = -758`). -/
+theorem invnttLayer128Fused_congr (f : Nat → Int) (i : Nat) (hi : i < 256) :
+    invnttLayer128Fused f i % Q = montRed (F_INVNTT * invnttLayer 128 f i) % Q := by
+  unfold invnttLayer128Fused invnttLayer
+  dsimp only
+  have hmod : i % (2 * 128) = i := Nat.mod_eq_of_lt (by omega)
+  have hdiv : i / (2 * 128) = 0 := Nat.div_eq_of_lt (by omega)
+  have hidx : 256 / 128 - 1 - 0 = 1 := by decide
+  rw [hmod, hdiv, hidx]
+  by_cases hlt : i < 128
+  · simp only [hlt, ↓reduceIte]
+    apply emod_mul_cancel_65536
+    rw [montRed_cong, montRed_cong, Int.mul_emod F_INVNTT (barrettRed _), barrettRed_cong, ← Int.mul_emod]
+  · simp only [hlt, ↓reduceIte]
+    exact montRed_fused_z1_cong (f i - f (i - 128))
+
+/-- Alien's shipped 3-pass fused `invntt-at` (`invntt-pass1`, `invntt-pass2`, `invntt-pass3`) is
+    congruent mod `3329` to the per-layer reference `invnttPoly` for every input polynomial `f`. -/
+theorem invnttFused_congr_invnttPoly (f : Nat → Int) (i : Nat) (hi : i < 256) :
+    invnttFused f i % Q = invnttPoly f i % Q := by
+  unfold invnttFused invnttPass3 invnttPass2 invnttPass1 invnttPoly invnttLayers
+  have c2 : ∀ j < 256, invnttLayerUnred 2 f j % Q = invnttLayer 2 f j % Q :=
+    fun j _ => invnttLayerUnred_congr_invnttLayer 2 f j
+  have c4 : ∀ j < 256,
+      invnttLayerUnred 4 (invnttLayerUnred 2 f) j % Q =
+      invnttLayer 4 (invnttLayer 2 f) j % Q := fun j hj => by
+    rw [invnttLayerUnred_congr_invnttLayer]
+    exact invnttLayer_congr 4 _ _ (by decide) c2 j hj (by decide)
+  have c8 : ∀ j < 256,
+      invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f)) j % Q =
+      invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)) j % Q :=
+    fun j hj => invnttLayer_congr 8 _ _ (by decide) c4 j hj (by decide)
+  have c16 : ∀ j < 256,
+      invnttLayerUnred 16 (invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f))) j % Q =
+      invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))) j % Q := fun j hj => by
+    rw [invnttLayerUnred_congr_invnttLayer]
+    exact invnttLayer_congr 16 _ _ (by decide) c8 j hj (by decide)
+  have c32 : ∀ j < 256,
+      invnttLayer 32 (invnttLayerUnred 16 (invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f)))) j % Q =
+      invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f)))) j % Q :=
+    fun j hj => invnttLayer_congr 32 _ _ (by decide) c16 j hj (by decide)
+  have c64 : ∀ j < 256,
+      invnttLayerUnred 64 (invnttLayer 32 (invnttLayerUnred 16 (invnttLayer 8 (invnttLayerUnred 4 (invnttLayerUnred 2 f))))) j % Q =
+      invnttLayer 64 (invnttLayer 32 (invnttLayer 16 (invnttLayer 8 (invnttLayer 4 (invnttLayer 2 f))))) j % Q := fun j hj => by
+    rw [invnttLayerUnred_congr_invnttLayer]
+    exact invnttLayer_congr 64 _ _ (by decide) c32 j hj (by decide)
+  rw [invnttLayer128Fused_congr _ i hi]
+  apply emod_mul_cancel_65536
+  rw [montRed_cong, montRed_cong, Int.mul_emod,
+      invnttLayer_congr 128 _ _ (by decide) c64 i hi (by decide), ← Int.mul_emod]
+
+/-- Full `invntt-at (ntt-at f)` invertibility for Alien's shipped 3-pass fused `invntt-at`:
+    `invnttFused (nttPoly f) i = 2^16 * f i (mod 3329)` and `montRed (invnttFused (nttPoly f) i) = f i (mod 3329)`. -/
+theorem invnttFused_ntt_invertible (f : Nat → Int) (i : Nat) (hi : i < 256) :
+    invnttFused (nttPoly f) i % Q = (65536 * f i) % Q ∧
+    montRed (invnttFused (nttPoly f) i) % Q = f i % Q := by
+  have hcongr := invnttFused_congr_invnttPoly (nttPoly f) i hi
+  have hinv := invntt_ntt_invertible f i hi
+  refine ⟨by rw [hcongr]; exact hinv.1, ?_⟩
+  apply emod_mul_cancel_65536
+  rw [montRed_cong, hcongr, hinv.1, Int.mul_comm 65536 (f i)]
+
+/-- Exact signed zeta used by `bm-pairs-k{1,3,4}`, `bm-k3-{row,col}`, and `bm-acc-term` in `lib/exp/crypto_mlkem_ntt.aln`:
     `z = +zeta(64 + p/2)` for even `p`, `-zeta(64 + p/2)` for odd `p`. -/
 def basemulZeta (p : Nat) : Int :=
   let z0 := zetaAt (64 + p / 2)
   if p % 2 = 0 then z0 else -z0
 
-/-- Every one of the 128 signed gammas used by `bm-pairs` equals
+/-- Every one of the 128 signed gammas used by `basemul-acc-at` equals
     `17^(2 * bitRev7(p) + 1) * 2^16 (mod 3329)` and lies in `[-1664, 1664]`. -/
 theorem basemulZeta_spec (p : Nat) (hp : p < 128) :
     basemulZeta p % Q = ((powMod 17 (2 * bitRev7 p + 1) Q_NAT : Int) * 65536) % Q ∧
@@ -1041,7 +1190,7 @@ theorem basemulPair_spec (a0 a1 b0 b1 gamma z : Int)
     rw [ht1, ← Int.add_emod, Int.add_comm]
   · rw [Int.add_mul, Int.add_emod, montRed_cong, montRed_cong, ← Int.add_emod]
 
-/-- Exact algebra of `bm-pairs` at pair index `p < 128` using Alien's `basemulZeta p`. -/
+/-- Exact algebra of `basemulPair` at pair index `p < 128` using Alien's `basemulZeta p`. -/
 theorem basemulPair_spec_at (p : Nat) (hp : p < 128) (a0 a1 b0 b1 : Int) :
     let gamma : Int := (powMod 17 (2 * bitRev7 p + 1) Q_NAT : Int)
     let (r0, r1) := basemulPair a0 a1 b0 b1 (basemulZeta p)
@@ -1164,7 +1313,9 @@ theorem nttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j < Q
   have hbar := barrettRed_bounds (nttLayers f i) (by unfold Q at b0; omega) (by unfold Q at b0; omega)
   exact ⟨b0.1, b0.2, hbar.1, hbar.2⟩
 
-/-- Every inverse NTT layer preserves strict `(-q, q)` bounds (zero overflow at every layer). -/
+/-- Per-layer Barrett-reduced reference inverse NTT layer preserves strict `(-q, q)` bounds.
+    See `invnttFused_bounds` below for the real intermediate bounds (`2q`, `4q`, `8q`) of Alien's
+    shipped 3-pass fused `invntt-at`. -/
 theorem invnttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int)
     (hf : ∀ j < 256, -Q < f j ∧ f j < Q) (i : Nat) (hi : i < 256) :
     -Q < invnttLayer (2 ^ (s + 1)) f i ∧ invnttLayer (2 ^ (s + 1)) f i < Q := by
@@ -1206,7 +1357,7 @@ theorem invnttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int)
     exact montRed_bounds (zetaAt (256 / len - 1 - i / (2 * len)) * (f i - f (i - len)))
       (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
 
-/-- Full 7-layer inverse NTT output lies strictly in `(-q, q)`. -/
+/-- Per-layer reference inverse NTT output lies strictly in `(-q, q)`. -/
 theorem invnttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j < Q) (i : Nat) (hi : i < 256) :
     -Q < invnttPoly f i ∧ invnttPoly f i < Q := by
   have c0 : ∀ j < 256, -Q < invnttLayer 2 f j ∧ invnttLayer 2 f j < Q :=
@@ -1232,6 +1383,166 @@ theorem invnttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j 
     (by decide) (by unfold F_INVNTT; omega) (by unfold F_INVNTT; omega) (by omega) (by omega)
   exact montRed_bounds _ (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
 
+/-- Unreduced inverse NTT layer bound: if `|f j| < B` with `Q <= B` and `2*B <= 8*Q`, then every
+    Montgomery input satisfies `|z * (f i - f (i - len))| < 1664 * 8*Q = 44,315,648 < Q * 2^15`
+    (zero overflow) and every output lies strictly in `(-2*B, 2*B)`. -/
+theorem invnttLayerUnred_bound (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
+    (hBQ : Q ≤ B) (hB : 2 * B ≤ 8 * Q)
+    (hf : ∀ j < 256, -B < f j ∧ f j < B) (i : Nat) (hi : i < 256) :
+    -(2 * B) < invnttLayerUnred (2 ^ (s + 1)) f i ∧ invnttLayerUnred (2 ^ (s + 1)) f i < 2 * B := by
+  let len := 2 ^ (s + 1)
+  have hprops : 0 < len ∧ 2 * len ∣ 256 ∧ 1 ≤ 256 / len ∧ 256 / len ≤ 128 := by
+    have hcheck : checkTree (fun s' =>
+        if s' < 7 then
+          let l := 2 ^ (s' + 1)
+          decide (0 < l ∧ 256 % (2 * l) = 0 ∧ 1 ≤ 256 / l ∧ 256 / l ≤ 128)
+        else true) 0 3 = true := by decide
+    have h := checkTree_spec _ 0 3 hcheck s (Nat.zero_le s) (by omega)
+    simp only [hs, ↓reduceIte, decide_eq_true_eq] at h
+    exact ⟨h.1, Nat.dvd_of_mod_eq_zero h.2.1, h.2.2.1, h.2.2.2⟩
+  have hbound := block_end_le_256 len i hprops.1 hi hprops.2.1
+  have hdm : i = i / (2 * len) * (2 * len) + i % (2 * len) := by
+    rw [Nat.mul_comm]; exact (Nat.div_add_mod i (2 * len)).symm
+  change -(2 * B) < invnttLayerUnred len f i ∧ invnttLayerUnred len f i < 2 * B
+  unfold invnttLayerUnred
+  dsimp only
+  by_cases hoff : i % (2 * len) < len
+  · simp only [hoff, ↓reduceIte]
+    have hi2 : i + len < 256 := by omega
+    have hfi := hf i hi
+    have hfi2 := hf (i + len) hi2
+    omega
+  · simp only [hoff, ↓reduceIte]
+    have hi2 : i - len < 256 := by omega
+    have hfi := hf i hi
+    have hfi2 := hf (i - len) hi2
+    have hk_lt : 256 / len - 1 - i / (2 * len) < 128 := by
+      have h1 := hprops.2.2.1
+      have h2 := hprops.2.2.2
+      have h3 : 256 / len - 1 < 128 := by omega
+      exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) h3
+    have hz := alienZetas_bounds_all (256 / len - 1 - i / (2 * len)) hk_lt
+    have hprod := int_mul_bound (zetaAt (256 / len - 1 - i / (2 * len))) (f i - f (i - len))
+      1664 (8 * Q) (by decide) hz.1 hz.2 (by omega) (by omega)
+    have hm := montRed_bounds (zetaAt (256 / len - 1 - i / (2 * len)) * (f i - f (i - len)))
+      (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+    omega
+
+/-- Generalized Barrett-reduced inverse NTT layer bound for unreduced inputs `|f j| < B` with `2*B <= 8*Q`:
+    Barrett sum inputs are `< 8*Q = 26,632 < 2^15`, Montgomery inputs are `< 1664 * 8*Q < Q * 2^15`,
+    and all outputs return strictly to `(-Q, Q)`. -/
+theorem invnttLayer_bound_gen (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
+    (hB : 2 * B ≤ 8 * Q)
+    (hf : ∀ j < 256, -B < f j ∧ f j < B) (i : Nat) (hi : i < 256) :
+    -Q < invnttLayer (2 ^ (s + 1)) f i ∧ invnttLayer (2 ^ (s + 1)) f i < Q := by
+  let len := 2 ^ (s + 1)
+  have hprops : 0 < len ∧ 2 * len ∣ 256 ∧ 1 ≤ 256 / len ∧ 256 / len ≤ 128 := by
+    have hcheck : checkTree (fun s' =>
+        if s' < 7 then
+          let l := 2 ^ (s' + 1)
+          decide (0 < l ∧ 256 % (2 * l) = 0 ∧ 1 ≤ 256 / l ∧ 256 / l ≤ 128)
+        else true) 0 3 = true := by decide
+    have h := checkTree_spec _ 0 3 hcheck s (Nat.zero_le s) (by omega)
+    simp only [hs, ↓reduceIte, decide_eq_true_eq] at h
+    exact ⟨h.1, Nat.dvd_of_mod_eq_zero h.2.1, h.2.2.1, h.2.2.2⟩
+  have hbound := block_end_le_256 len i hprops.1 hi hprops.2.1
+  have hdm : i = i / (2 * len) * (2 * len) + i % (2 * len) := by
+    rw [Nat.mul_comm]; exact (Nat.div_add_mod i (2 * len)).symm
+  change -Q < invnttLayer len f i ∧ invnttLayer len f i < Q
+  unfold invnttLayer
+  dsimp only
+  by_cases hoff : i % (2 * len) < len
+  · simp only [hoff, ↓reduceIte]
+    have hi2 : i + len < 256 := by omega
+    have hfi := hf i hi
+    have hfi2 := hf (i + len) hi2
+    have hb := barrettRed_bounds (f i + f (i + len)) (by unfold Q at *; omega) (by unfold Q at *; omega)
+    unfold Q; omega
+  · simp only [hoff, ↓reduceIte]
+    have hi2 : i - len < 256 := by omega
+    have hfi := hf i hi
+    have hfi2 := hf (i - len) hi2
+    have hk_lt : 256 / len - 1 - i / (2 * len) < 128 := by
+      have h1 := hprops.2.2.1
+      have h2 := hprops.2.2.2
+      have h3 : 256 / len - 1 < 128 := by omega
+      exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) h3
+    have hz := alienZetas_bounds_all (256 / len - 1 - i / (2 * len)) hk_lt
+    have hprod := int_mul_bound (zetaAt (256 / len - 1 - i / (2 * len))) (f i - f (i - len))
+      1664 (8 * Q) (by decide) hz.1 hz.2 (by omega) (by omega)
+    exact montRed_bounds (zetaAt (256 / len - 1 - i / (2 * len)) * (f i - f (i - len)))
+      (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+
+/-- Complete intermediate and output bounds for Alien's shipped 3-pass fused `invntt-at`
+    (`invntt-pass1`/`invntt-r8-body`, `invntt-pass2`/`invntt-r4`, `invntt-pass3`):
+    proves exact layer growth (`2q`, `4q`, `8q` before layer-8 Barrett, `2q`/`4q` in passes 2 and 3),
+    zero Barrett or Montgomery overflow at every operation, and final output strictly in `(-q, q)`. -/
+theorem invnttFused_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j < Q) (i : Nat) (hi : i < 256) :
+    -(2 * Q) < invnttLayerUnred 2 f i ∧ invnttLayerUnred 2 f i < 2 * Q ∧
+    -(4 * Q) < invnttLayerUnred 4 (invnttLayerUnred 2 f) i ∧
+      invnttLayerUnred 4 (invnttLayerUnred 2 f) i < 4 * Q ∧
+    -Q < invnttPass1 f i ∧ invnttPass1 f i < Q ∧
+    -(2 * Q) < invnttLayerUnred 16 (invnttPass1 f) i ∧
+      invnttLayerUnred 16 (invnttPass1 f) i < 2 * Q ∧
+    -Q < invnttPass2 (invnttPass1 f) i ∧ invnttPass2 (invnttPass1 f) i < Q ∧
+    -(2 * Q) < invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) i ∧
+      invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) i < 2 * Q ∧
+    -Q < invnttFused f i ∧ invnttFused f i < Q := by
+  have b2 : ∀ j < 256, -(2 * Q) < invnttLayerUnred 2 f j ∧ invnttLayerUnred 2 f j < 2 * Q :=
+    fun j hj => invnttLayerUnred_bound 0 (by decide) f Q (Int.le_refl Q) (by unfold Q; omega) hf j hj
+  have b4 : ∀ j < 256, -(4 * Q) < invnttLayerUnred 4 (invnttLayerUnred 2 f) j ∧
+      invnttLayerUnred 4 (invnttLayerUnred 2 f) j < 4 * Q := fun j hj => by
+    have h := invnttLayerUnred_bound 1 (by decide) (invnttLayerUnred 2 f) (2 * Q)
+      (by unfold Q; omega) (by unfold Q; omega) b2 j hj
+    have heq : 2 ^ (1 + 1) = 4 := by decide
+    rw [heq] at h; omega
+  have bp1 : ∀ j < 256, -Q < invnttPass1 f j ∧ invnttPass1 f j < Q := fun j hj => by
+    unfold invnttPass1
+    have h := invnttLayer_bound_gen 2 (by decide) _ (4 * Q) (by unfold Q; omega) b4 j hj
+    have heq : 2 ^ (2 + 1) = 8 := by decide
+    rw [heq] at h; exact h
+  have b16 : ∀ j < 256, -(2 * Q) < invnttLayerUnred 16 (invnttPass1 f) j ∧
+      invnttLayerUnred 16 (invnttPass1 f) j < 2 * Q := fun j hj => by
+    have h := invnttLayerUnred_bound 3 (by decide) (invnttPass1 f) Q
+      (Int.le_refl Q) (by unfold Q; omega) bp1 j hj
+    have heq : 2 ^ (3 + 1) = 16 := by decide
+    rw [heq] at h; exact h
+  have bp2 : ∀ j < 256, -Q < invnttPass2 (invnttPass1 f) j ∧ invnttPass2 (invnttPass1 f) j < Q := fun j hj => by
+    unfold invnttPass2
+    have h := invnttLayer_bound_gen 4 (by decide) _ (2 * Q) (by unfold Q; omega) b16 j hj
+    have heq : 2 ^ (4 + 1) = 32 := by decide
+    rw [heq] at h; exact h
+  have b64 : ∀ j < 256, -(2 * Q) < invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) j ∧
+      invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) j < 2 * Q := fun j hj => by
+    have h := invnttLayerUnred_bound 5 (by decide) (invnttPass2 (invnttPass1 f)) Q
+      (Int.le_refl Q) (by unfold Q; omega) bp2 j hj
+    have heq : 2 ^ (5 + 1) = 64 := by decide
+    rw [heq] at h; exact h
+  have bp3 : -Q < invnttFused f i ∧ invnttFused f i < Q := by
+    unfold invnttFused invnttPass3 invnttLayer128Fused
+    by_cases hlt : i < 128
+    · simp only [hlt, ↓reduceIte]
+      have h1 := b64 i hi
+      have h2 := b64 (i + 128) (by omega)
+      have hprod := int_mul_bound F_INVNTT
+        (invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) i +
+         invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) (i + 128))
+        1441 (4 * Q) (by decide)
+        (by unfold F_INVNTT; omega) (by unfold F_INVNTT; omega) (by omega) (by omega)
+      exact montRed_bounds _ (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+    · simp only [hlt, ↓reduceIte]
+      have h1 := b64 i hi
+      have h2 := b64 (i - 128) (by omega)
+      have hprod := int_mul_bound F_INVNTT_Z1
+        (invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) i -
+         invnttLayerUnred 64 (invnttPass2 (invnttPass1 f)) (i - 128))
+        1397 (4 * Q) (by decide)
+        (by unfold F_INVNTT_Z1; omega) (by unfold F_INVNTT_Z1; omega) (by omega) (by omega)
+      exact montRed_bounds _ (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+  exact ⟨(b2 i hi).1, (b2 i hi).2, (b4 i hi).1, (b4 i hi).2, (bp1 i hi).1, (bp1 i hi).2,
+         (b16 i hi).1, (b16 i hi).2, (bp2 i hi).1, (bp2 i hi).2, (b64 i hi).1, (b64 i hi).2,
+         bp3.1, bp3.2⟩
+
 /-- `basemulPair` output lies strictly in `(-4600, 4600)` even for raw 12-bit inputs `|a|, |b| < 4096`
     (covering both canonical/NTT polynomials in `(-q, q)` and unchecked 12-bit decapsulation secret keys
     `s-hat` in `[0, 4095]`). -/
@@ -1255,7 +1566,9 @@ theorem basemulPair_bounds (a0 a1 b0 b1 z : Int)
   have m10 := montRed_small (a1 * b0) (by unfold Q; omega) (by unfold Q; omega)
   omega
 
-/-- Exact `k`-term accumulation of `bm-even` and `bm-odd` in `basemul-acc-at`. -/
+/-- Reference unreduced `k`-term accumulation of `basemulPair` (bound envelope `< 7q` for `k <= 4`).
+    Shipped `basemul-acc-at` uses `basemulDeferred` for `k in {1, 3, 4}` (`bm-k3-row`, `bm-k3-col`,
+    `bm-pairs-k{1,3,4}`) and `basemulGenAcc` (`bm-acc-term` + `bm-gen-loop`, per-step Barrett) for other `k`. -/
 def basemulAcc (k : Nat) (a0 a1 b0 b1 : Nat → Int) (z : Int) : Int × Int :=
   match k with
   | 0 => (0, 0)
@@ -1264,9 +1577,9 @@ def basemulAcc (k : Nat) (a0 a1 b0 b1 : Nat → Int) (z : Int) : Int × Int :=
     let (r0, r1) := basemulPair (a0 j) (a1 j) (b0 j) (b1 j) z
     (acc0 + r0, acc1 + r1)
 
-/-- `basemul-acc-at` accumulation bound for any rank `k <= 4` (ML-KEM-768 `k = 3`, ML-KEM-1024 `k = 4`):
-    even with unchecked 12-bit secret keys (`[0, 4095]`), the accumulator has magnitude at most `4600*k`,
-    hence strictly below `7q < 2^15`. `barrett-red` then has zero overflow and outputs in `[-1664, 1664]`. -/
+/-- Reference unreduced accumulation bound for any rank `k <= 4`: even with unchecked 12-bit
+    secret keys (`[0, 4095]`), the accumulator has magnitude at most `4600*k < 7q < 2^15`, so a
+    final `barrett-red` has zero overflow and outputs in `[-1664, 1664]`. -/
 theorem basemulAcc_bounds (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int) (z : Int)
     (ha0 : ∀ j < k, -4096 < a0 j ∧ a0 j < 4096) (ha1 : ∀ j < k, -4096 < a1 j ∧ a1 j < 4096)
     (hb0 : ∀ j < k, -4096 < b0 j ∧ b0 j < 4096) (hb1 : ∀ j < k, -4096 < b1 j ∧ b1 j < 4096)
@@ -1404,6 +1717,77 @@ theorem basemulDeferred_spec (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int
               rw [Int.mul_emod, hm11_c, ← Int.mul_emod]
     rw [Int.add_emod, hprod_z, ← Int.add_emod]
   exact ⟨hc0, hc1, hr0_bnd.1, hr0_bnd.2, hr1_bnd.1, hr1_bnd.2⟩
+
+/-- Exact model of Alien's general-`k` fallback `bm-gen-loop` + `bm-acc-term` (`k not in {1, 3, 4}`
+    in `basemul-acc-at`): computes each single term via `basemulDeferred 1` and applies `barrettRed`
+    after each addition. -/
+def basemulGenAcc (k : Nat) (a0 a1 b0 b1 : Nat → Int) (z : Int) : Int × Int :=
+  match k with
+  | 0 => (0, 0)
+  | 1 => basemulDeferred 1 a0 a1 b0 b1 z
+  | j + 1 =>
+    let (acc0, acc1) := basemulGenAcc j a0 a1 b0 b1 z
+    let (r0, r1) := basemulDeferred 1 (fun _ => a0 j) (fun _ => a1 j) (fun _ => b0 j) (fun _ => b1 j) z
+    (barrettRed (acc0 + r0), barrettRed (acc1 + r1))
+
+/-- Exact congruence and zero-overflow bounds for `bm-gen-loop` + `bm-acc-term` for ANY `k >= 1`:
+    every `barrettRed` input is in `(-2q, 2q) < 2^15`, and the output lies strictly in `(-q, q)`. -/
+theorem basemulGenAcc_spec (k : Nat) (hk : 1 ≤ k) (a0 a1 b0 b1 : Nat → Int) (gamma z : Int)
+    (ha0 : ∀ j < k, -4096 < a0 j ∧ a0 j < 4096) (ha1 : ∀ j < k, -4096 < a1 j ∧ a1 j < 4096)
+    (hb0 : ∀ j < k, -Q < b0 j ∧ b0 j < Q) (hb1 : ∀ j < k, -Q < b1 j ∧ b1 j < Q)
+    (hz : -1664 ≤ z ∧ z ≤ 1664) (hgz : (gamma * 65536) % Q = z % Q) :
+    ((basemulGenAcc k a0 a1 b0 b1 z).1 * 65536) % Q =
+      (sumProd k a0 b0 + sumProd k a1 b1 * gamma) % Q ∧
+    ((basemulGenAcc k a0 a1 b0 b1 z).2 * 65536) % Q =
+      (sumProd k a0 b1 + sumProd k a1 b0) % Q ∧
+    -Q < (basemulGenAcc k a0 a1 b0 b1 z).1 ∧ (basemulGenAcc k a0 a1 b0 b1 z).1 < Q ∧
+    -Q < (basemulGenAcc k a0 a1 b0 b1 z).2 ∧ (basemulGenAcc k a0 a1 b0 b1 z).2 < Q := by
+  induction k with
+  | zero => omega
+  | succ m ih =>
+    cases m with
+    | zero =>
+      exact basemulDeferred_spec 1 (by decide) a0 a1 b0 b1 gamma z ha0 ha1 hb0 hb1 hz hgz
+    | succ j =>
+      have ih' := ih (by omega)
+        (fun i hi => ha0 i (by omega)) (fun i hi => ha1 i (by omega))
+        (fun i hi => hb0 i (by omega)) (fun i hi => hb1 i (by omega))
+      have hterm := basemulDeferred_spec 1 (by decide)
+        (fun _ => a0 (j + 1)) (fun _ => a1 (j + 1)) (fun _ => b0 (j + 1)) (fun _ => b1 (j + 1))
+        gamma z
+        (fun _ _ => ha0 (j + 1) (by omega)) (fun _ _ => ha1 (j + 1) (by omega))
+        (fun _ _ => hb0 (j + 1) (by omega)) (fun _ _ => hb1 (j + 1) (by omega)) hz hgz
+      let r := basemulDeferred 1 (fun _ => a0 (j + 1)) (fun _ => a1 (j + 1))
+        (fun _ => b0 (j + 1)) (fun _ => b1 (j + 1)) z
+      let acc := basemulGenAcc (j + 1) a0 a1 b0 b1 z
+      have hstep : basemulGenAcc (j + 2) a0 a1 b0 b1 z =
+          (barrettRed (acc.1 + r.1), barrettRed (acc.2 + r.2)) := rfl
+      rw [hstep]
+      have hb0' := barrettRed_bounds (acc.1 + r.1)
+        (by dsimp only [acc, r]; unfold Q at *; omega) (by dsimp only [acc, r]; unfold Q at *; omega)
+      have hb1' := barrettRed_bounds (acc.2 + r.2)
+        (by dsimp only [acc, r]; unfold Q at *; omega) (by dsimp only [acc, r]; unfold Q at *; omega)
+      refine ⟨?_, ?_, by unfold Q; omega, by unfold Q; omega, by unfold Q; omega, by unfold Q; omega⟩
+      · rw [Int.mul_emod, barrettRed_cong, ← Int.mul_emod, Int.add_mul, Int.add_emod,
+            ih'.1, hterm.1, ← Int.add_emod]
+        have hs00 : sumProd (j + 2) a0 b0 = sumProd (j + 1) a0 b0 + a0 (j + 1) * b0 (j + 1) := rfl
+        have hs11 : sumProd (j + 2) a1 b1 = sumProd (j + 1) a1 b1 + a1 (j + 1) * b1 (j + 1) := rfl
+        have hr00 : sumProd 1 (fun _ => a0 (j + 1)) (fun _ => b0 (j + 1)) = a0 (j + 1) * b0 (j + 1) := by
+          simp [sumProd]
+        have hr11 : sumProd 1 (fun _ => a1 (j + 1)) (fun _ => b1 (j + 1)) = a1 (j + 1) * b1 (j + 1) := by
+          simp [sumProd]
+        rw [hs00, hs11, hr00, hr11, Int.add_mul]
+        congr 1; omega
+      · rw [Int.mul_emod, barrettRed_cong, ← Int.mul_emod, Int.add_mul, Int.add_emod,
+            ih'.2.1, hterm.2.1, ← Int.add_emod]
+        have hs01 : sumProd (j + 2) a0 b1 = sumProd (j + 1) a0 b1 + a0 (j + 1) * b1 (j + 1) := rfl
+        have hs10 : sumProd (j + 2) a1 b0 = sumProd (j + 1) a1 b0 + a1 (j + 1) * b0 (j + 1) := rfl
+        have hr01 : sumProd 1 (fun _ => a0 (j + 1)) (fun _ => b1 (j + 1)) = a0 (j + 1) * b1 (j + 1) := by
+          simp [sumProd]
+        have hr10 : sumProd 1 (fun _ => a1 (j + 1)) (fun _ => b0 (j + 1)) = a1 (j + 1) * b0 (j + 1) := by
+          simp [sumProd]
+        rw [hs01, hs10, hr01, hr10]
+        congr 1; omega
 
 /-! ## Section 5: Division-Free Barrett `Compress_d` / `Decompress_d` (anti-KyberSlash!) -/
 
@@ -2179,6 +2563,44 @@ theorem fxDecD12Block_eq_byteDecode12 (b0 b1 b2 b3 b4 b5 : Nat)
       fxShr_nat u1 4, Int.toNat_natCast, Int.toNat_natCast]
   exact decD12_nat_eq b0 b1 b2 b3 b4 b5 h0 h1 h2 h3 h4 h5
 
+/-- Exact whole-key fast-path `ByteDecode_12` loop (`dec-d12` in `lib/exp/crypto_mlkem_ntt.aln`,
+    dispatched by `byte-decode` when `d = 12`): unpacks `4 * m` coefficients from `6 * m` bytes
+    using `fxDecD12Block` per 6-byte chunk. -/
+def fxDecD12 (bs : List Nat) (m : Nat) : List Nat :=
+  match m, bs with
+  | 0, _ => []
+  | m' + 1, b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: rest =>
+    fxDecD12Block b0 b1 b2 b3 b4 b5 ++ fxDecD12 rest m'
+  | _ + 1, _ => []
+
+/-- Whole-key prefix equivalence: `dec-d12` over `bs ++ rest` (reading `4 * m` coefficients from
+    the `6 * m`-byte prefix `bs`, leaving trailing `rest` untouched) equals `byteDecode12 bs`. -/
+theorem fxDecD12_prefix (bs rest : List Nat) (m : Nat)
+    (hlen : bs.length = 6 * m) (hbytes : ∀ b ∈ bs, b < 256) :
+    fxDecD12 (bs ++ rest) m = byteDecode12 bs := by
+  induction m generalizing bs with
+  | zero =>
+    cases bs with
+    | nil => simp [fxDecD12, byteDecode12]
+    | cons _ _ => simp at hlen
+  | succ m' ih =>
+    match bs with
+    | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: tl =>
+      simp only [List.length_cons] at hlen
+      have htl : tl.length = 6 * m' := by omega
+      have h0 : b0 < 256 := hbytes b0 (by simp)
+      have h1 : b1 < 256 := hbytes b1 (by simp)
+      have h2 : b2 < 256 := hbytes b2 (by simp)
+      have h3 : b3 < 256 := hbytes b3 (by simp)
+      have h4 : b4 < 256 := hbytes b4 (by simp)
+      have h5 : b5 < 256 := hbytes b5 (by simp)
+      have htlb : ∀ b ∈ tl, b < 256 := fun b hb => hbytes b (by simp [hb])
+      simp only [List.cons_append, fxDecD12]
+      rw [fxDecD12Block_eq_byteDecode12 b0 b1 b2 b3 b4 b5 h0 h1 h2 h3 h4 h5, ih tl htl htlb]
+      simp only [byteDecode12, List.cons_append, List.nil_append]
+    | [] | [_] | [_, _] | [_, _, _] | [_, _, _, _] | [_, _, _, _, _] =>
+      simp only [List.length_cons, List.length_nil] at hlen; omega
+
 theorem byteDecode12_range (bs : List Nat) :
     ∀ c ∈ byteDecode12 bs, c < 4096 := by
   match bs with
@@ -2267,7 +2689,8 @@ private theorem ekDecode_prefix (ek : List Nat) (k : Nat) (hlen : 384 * k ≤ ek
   rw [List.take_append_drop, show 2 * (128 * k) = 256 * k by omega] at heq
   exact heq
 
-/-- As in Alien's `ek-valid`, pass the whole key to the decoder, including `rho`. -/
+/-- Generic `dec-loop` fallback equivalence: passing the whole key (including `rho`) to `fxDecLoop`.
+    See `ekValid_fxDecD12_iff` below for the production `d = 12` fast path `dec-d12`. -/
 theorem ekValid_fxDecLoop_iff (ek : List Nat) (k : Nat) (hbytes : ∀ b ∈ ek, b < 256) :
     ekValid ek k = true ↔
       ek.length = 384 * k + 32 ∧ ∀ c ∈ fxDecLoop ek (256 * k) 12 4095, c < 3329 := by
@@ -2276,8 +2699,8 @@ theorem ekValid_fxDecLoop_iff (ek : List Nat) (k : Nat) (hbytes : ∀ b ∈ ek, 
   · rw [ekDecode_prefix ek k (by omega) hbytes]
   · simp [hlen]
 
-/-- For the supported ranks, the fixnum counter on the actual decoder's output
-    implements the S7.2 modulus check after the public length guard. -/
+/-- Generic `dec-loop` fallback + `ge-q-loop` modulus check equivalence for `k <= 4`.
+    See `ekValid_fxDecD12_countGeQ_iff` below for the production `dec-d12` + `ge-q-loop` composition. -/
 theorem ekValid_fxCountGeQ_iff (ek : List Nat) (k : Nat) (hk : k ≤ 4)
     (hbytes : ∀ b ∈ ek, b < 256) :
     ekValid ek k = true ↔ ek.length = 384 * k + 32 ∧
@@ -2288,6 +2711,40 @@ theorem ekValid_fxCountGeQ_iff (ek : List Nat) (k : Nat) (hk : k ≤ 4)
     have htlen : bs.length = 384 * k := by dsimp [bs]; rw [List.length_take]; omega
     have hdecLen := byteDecode12_length bs (by omega)
     rw [ekDecode_prefix ek k (by omega) hbytes]
+    change (_ ∧ ∀ c ∈ byteDecode12 bs, c < 3329) ↔ (_ ∧ fxCountGeQLoop (byteDecode12 bs) 0 = 0)
+    rw [fxCountGeQLoop_eq _ 0 (by decide) (by omega) (byteDecode12_range bs), Int.zero_add,
+      Int.natCast_eq_zero, countGeQ_zero_iff]
+  · simp [hlen]
+
+/-- Production whole-key `dec-d12` equivalence: `byte-decode` for `d = 12` dispatches to `dec-d12`
+    over `64 * k` 6-byte blocks (`384 * k` bytes, `256 * k` coefficients), leaving trailing `rho` untouched. -/
+theorem ekValid_fxDecD12_iff (ek : List Nat) (k : Nat) (hbytes : ∀ b ∈ ek, b < 256) :
+    ekValid ek k = true ↔
+      ek.length = 384 * k + 32 ∧ ∀ c ∈ fxDecD12 ek (64 * k), c < 3329 := by
+  rw [ekValid_iff]
+  by_cases hlen : ek.length = 384 * k + 32
+  · have htlen : (ek.take (384 * k)).length = 6 * (64 * k) := by rw [List.length_take]; omega
+    have htbytes : ∀ b ∈ ek.take (384 * k), b < 256 := fun b hb => hbytes b (List.mem_of_mem_take hb)
+    have heq := fxDecD12_prefix (ek.take (384 * k)) (ek.drop (384 * k)) (64 * k) htlen htbytes
+    rw [List.take_append_drop] at heq
+    rw [heq]
+  · simp [hlen]
+
+/-- Production whole-key `dec-d12` + `ge-q-loop` modulus check equivalence for `k <= 4`
+    (exact composition of `byte-decode` for `d = 12` and `count-ge-q` in `ek-valid`). -/
+theorem ekValid_fxDecD12_countGeQ_iff (ek : List Nat) (k : Nat) (hk : k ≤ 4)
+    (hbytes : ∀ b ∈ ek, b < 256) :
+    ekValid ek k = true ↔ ek.length = 384 * k + 32 ∧
+      fxCountGeQLoop (fxDecD12 ek (64 * k)) 0 = 0 := by
+  rw [ekValid_iff]
+  by_cases hlen : ek.length = 384 * k + 32
+  · let bs := ek.take (384 * k)
+    have htlen : bs.length = 384 * k := by dsimp [bs]; rw [List.length_take]; omega
+    have hdecLen := byteDecode12_length bs (by omega)
+    have htbytes : ∀ b ∈ bs, b < 256 := fun b hb => hbytes b (List.mem_of_mem_take hb)
+    have heq := fxDecD12_prefix bs (ek.drop (384 * k)) (64 * k) (by omega) htbytes
+    rw [List.take_append_drop] at heq
+    rw [heq]
     change (_ ∧ ∀ c ∈ byteDecode12 bs, c < 3329) ↔ (_ ∧ fxCountGeQLoop (byteDecode12 bs) 0 = 0)
     rw [fxCountGeQLoop_eq _ 0 (by decide) (by omega) (byteDecode12_range bs), Int.zero_add,
       Int.natCast_eq_zero, countGeQ_zero_iff]
@@ -2966,6 +3423,10 @@ end MlKemProofs
 #print axioms MlKemProofs.invnttLayer_scale
 #print axioms MlKemProofs.invnttLayers_nttLayers_cancel
 #print axioms MlKemProofs.invntt_ntt_invertible
+#print axioms MlKemProofs.invnttLayerUnred_congr_invnttLayer
+#print axioms MlKemProofs.invnttLayer128Fused_congr
+#print axioms MlKemProofs.invnttFused_congr_invnttPoly
+#print axioms MlKemProofs.invnttFused_ntt_invertible
 #print axioms MlKemProofs.basemulZeta_spec
 #print axioms MlKemProofs.basemulPair_spec
 #print axioms MlKemProofs.basemulPair_spec_at
@@ -2973,9 +3434,13 @@ end MlKemProofs
 #print axioms MlKemProofs.nttPoly_bounds
 #print axioms MlKemProofs.invnttLayer_bound
 #print axioms MlKemProofs.invnttPoly_bounds
+#print axioms MlKemProofs.invnttLayerUnred_bound
+#print axioms MlKemProofs.invnttLayer_bound_gen
+#print axioms MlKemProofs.invnttFused_bounds
 #print axioms MlKemProofs.basemulPair_bounds
 #print axioms MlKemProofs.basemulAcc_bounds
 #print axioms MlKemProofs.basemulDeferred_spec
+#print axioms MlKemProofs.basemulGenAcc_spec
 #print axioms MlKemProofs.barrett_div_q_exact
 #print axioms MlKemProofs.barrett_div_q_tight
 #print axioms MlKemProofs.fips_round_div_q
@@ -2997,6 +3462,7 @@ end MlKemProofs
 #print axioms MlKemProofs.fxDecLoop12_prefix
 #print axioms MlKemProofs.fxEncD12Block_eq_byteEncode12
 #print axioms MlKemProofs.fxDecD12Block_eq_byteDecode12
+#print axioms MlKemProofs.fxDecD12_prefix
 #print axioms MlKemProofs.byteDecode12_range
 #print axioms MlKemProofs.byteDecode12_length
 #print axioms MlKemProofs.byteEncode12_byteDecode12_eq
@@ -3004,6 +3470,8 @@ end MlKemProofs
 #print axioms MlKemProofs.ekValid_iff
 #print axioms MlKemProofs.ekValid_fxDecLoop_iff
 #print axioms MlKemProofs.ekValid_fxCountGeQ_iff
+#print axioms MlKemProofs.ekValid_fxDecD12_iff
+#print axioms MlKemProofs.ekValid_fxDecD12_countGeQ_iff
 #print axioms MlKemProofs.ekValid_reencode
 #print axioms MlKemProofs.ekValid_rho_independent
 #print axioms MlKemProofs.fips203_param_lengths
