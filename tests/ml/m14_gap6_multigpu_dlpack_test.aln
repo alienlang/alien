@@ -79,6 +79,12 @@
       ((and (stringp env-rt2) (fx> (len env-rt2) 0) (sh/exec-p env-rt2)) env-rt2)
       (t (str (ok! "build daemon" (rt/rt-build-daemon "." nil)))))))
 
+;; The daemon a worker role runs: the coordinator's --rt (it always passes one), else the coordinator's
+;; own resolution, never an unchecked prebuilt binary (tests/ml/m12_rt_daemon_freshness_test).
+(def- worker-rt-bin! ((args (list str))) -> str (!io !fs !fs-ro !exec !try)
+  (let ((flag (cli-get args "--rt" "")))
+    (if (fx> (len flag) 0) flag (ensure-rt-bin!))))
+
 ;; Builds deterministic f64 list of length n for rank r: (r + 1) * 0.5 + ((i mod 13) - 6) * 0.25.
 (def- mk-vals ((r i64) (i i64) (n i64) (acc (list f64))) -> (list f64)
   (if (fx>= i n)
@@ -666,13 +672,13 @@
          (role (cli-get args "--role" "coord")))
     (cond
       ((equal role "worker")
-       (let ((rt-bin (cli-get args "--rt" "ext/ml/build/alien-ml-rt"))
+       (let ((rt-bin (worker-rt-bin! args))
              (rank (s/parse-int-strict (cli-get args "--rank" "0")))
              (w (s/parse-int-strict (cli-get args "--world" "2")))
              (port (s/parse-int-strict (cli-get args "--port" "29640"))))
          (worker-main! rt-bin (if (null rank) 0 rank) (if (null w) 2 w) (if (null port) 29640 port))))
       ((equal role "wd-graph")
-       (let ((rt-bin (cli-get args "--rt" "ext/ml/build/alien-ml-rt"))
+       (let ((rt-bin (worker-rt-bin! args))
              (rank (s/parse-int-strict (cli-get args "--rank" "0")))
              (port (s/parse-int-strict (cli-get args "--port" "29670"))))
          (watchdog-graph-worker! rt-bin (if (null rank) 0 rank) (if (null port) 29670 port))))

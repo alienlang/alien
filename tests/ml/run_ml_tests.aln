@@ -1657,7 +1657,10 @@
       (run-modes-entry-env repo-dir alien "m13_lean_ml_proofs_test" "tests/ml/m13_lean_ml_proofs_test.aln"
         nil "xa-cli-main" "passed, 0 failed," (list 'o1) venv)
       (run-modes-entry-env repo-dir alien "t12_ml_types_test" "tests/ml/t12_ml_types_test.aln"
-        nil "main" "T12_ML_TYPES_ALL_PASSED" (list 'o1) venv))))
+        nil "main" "T12_ML_TYPES_ALL_PASSED" (list 'o1) venv)
+      (run-marker-check repo-dir "m13_metal_rt_r53_regress_test (metal_rt load validation and failure cleanup)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_metal_rt_r53_regress_test.aln") nil
+        "M13_METAL_RT_R53_REGRESS_PASSED"))))
 
 ;; Runs the M14 GAP-1..6 suites at -O1, sharing one alien-ml-rt daemon and skipping GPU-only suites on CPU hosts.
 (def- run-m14 ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
