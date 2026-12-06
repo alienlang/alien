@@ -411,6 +411,7 @@ typedef struct {
     bool       batch_full;
     uint32_t   mmq_pos;
     uint16_t   round;
+    uint32_t   agg_native_config_bytes;
 } Lay;
 
 static int lay_charge(Lay *L, int64_t units) {
@@ -480,7 +481,12 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
     if (depth > AM_MAX_TREE_DEPTH) return AM_ERR_INVALID;
     int rc = lay_charge(L, 1);
     if (rc != AM_OK) return rc;
-    if (in_row && vn->kind == AM_VIEW_LAZY_LIST) return AM_ERR_INVALID;
+    if (in_row && (vn->kind == AM_VIEW_LAZY_LIST || vn->kind == AM_VIEW_NATIVE)) {
+        return AM_ERR_INVALID;
+    }
+    if (vn->kind == AM_VIEW_NATIVE && vn->child_count != 0U) {
+        return AM_ERR_INVALID;
+    }
     AmTNode *n = &L->nodes[idx];
     L->aux[idx].vn = vn;
     n->kind = vn->kind;
@@ -501,8 +507,12 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
     /* props: kept vnode props (sorted) + injected TEXT_REV / SCROLL_CONTENT_H / TEXT */
     uint32_t kept = 0, str_bytes = 0;
     bool has_text = false;
+    bool has_native_kind = false;
     for (uint32_t i = 0; i < vn->prop_count; ++i) {
         const AmPropEntry *e = &vn->props[i];
+        if (e->prop_id == AM_PROP_NATIVE_KIND || e->prop_id == AM_PROP_NATIVE_CONFIG) {
+            if (vn->kind != AM_VIEW_NATIVE) return AM_ERR_INVALID;
+        }
         if (!lay_keep_prop(vn->kind, e, L->ctx)) continue;
         kept += 1U;
         if (e->prop_id == AM_PROP_TEXT) has_text = true;
@@ -510,9 +520,21 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
             const uint8_t *s = NULL;
             uint32_t l = 0;
             (void)am_val_get_str(L->ctx, e->str_val, &s, &l);
+            if (e->prop_id == AM_PROP_NATIVE_KIND) {
+                if (!am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) return AM_ERR_INVALID;
+                has_native_kind = true;
+            }
+            if (e->prop_id == AM_PROP_NATIVE_CONFIG) {
+                uint32_t cap = (L->app->slab_bytes < 1024U * 1024U)
+                    ? AM_NATIVE_CONFIG_AGG_WIDGET
+                    : AM_NATIVE_CONFIG_AGG_LARGE;
+                if (l > cap || L->agg_native_config_bytes > cap - l) return AM_ERR_OOM;
+                L->agg_native_config_bytes += l;
+            }
             str_bytes += (uint32_t)am_align8(l);
         }
     }
+    if (vn->kind == AM_VIEW_NATIVE && !has_native_kind) return AM_ERR_INVALID;
     bool inj_rev = vn->kind == AM_VIEW_TEXT_FIELD;
     bool inj_text = vn->kind == AM_VIEW_TEXT_FIELD && !has_text;
     bool inj_sch = vn->kind == AM_VIEW_SCROLL_VIEW;
@@ -1310,7 +1332,13 @@ int am_layout_run(AmApp *app) {
         roots[nr].x = 0;
         roots[nr].y = t->vp.safe_top;
         roots[nr].w = t->vp.w;
-        roots[nr].h = content_h;
+        if (app->profile == AM_PROFILE_UI_V1 && p->pres_kind == AM_PRES_SHEET) {
+            int64_t sheet_h64 = (int64_t)t->vp.h - (int64_t)t->vp.safe_top -
+                                (int64_t)AM_SHEET_TOP_MARGIN_Q4;
+            roots[nr].h = (int32_t)am_clamp_i64(sheet_h64, 0, AM_Q4_COORD_MAX);
+        } else {
+            roots[nr].h = content_h;
+        }
         nr += 1U;
     }
     rc = lay_subtrees(&L, roots, nr);

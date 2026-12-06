@@ -316,11 +316,6 @@ static bool vn_prop_raw_u32(uint16_t id) {
            id == AM_PROP_FIELD_ID;
 }
 
-static bool vn_bind_kind_ok(int64_t k) {
-    return k == AM_EV_TAP || k == AM_EV_LONG_PRESS || k == AM_EV_TEXT_CHANGE ||
-           k == AM_EV_TOGGLE || k == AM_EV_SCROLL || k == AM_EV_NAV_POP;
-}
-
 static void vn_default_style(AmLayoutStyle *s) {
     am_memset(s, 0, sizeof(*s));
     s->w_q4 = -1;
@@ -380,12 +375,20 @@ static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
     return AM_OK;
 }
 
+static uint32_t ctx_profile(const AmExecCtx *ctx) {
+    return (ctx != NULL && ctx->app != NULL)
+        ? (uint32_t)ctx->app->profile
+        : (uint32_t)AM_PROFILE_LEGACY_V1;
+}
+
 AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err) {
     if (argc < AM_VN_ARGC_MIN || argc > AM_VN_ARGC_MAX || args == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
+    uint32_t profile = ctx_profile(ctx);
     AmVal a[AM_VN_ARGC_MAX];
     for (uint32_t i = 0; i < AM_VN_ARGC_MAX; ++i) a[i] = (i < argc) ? args[i] : AM_NIL;
     int64_t kind, key;
-    if (!am_val_get_i64(a[AM_VN_ARG_KIND], &kind) || kind < 0 || kind >= AM_VIEW_KIND_COUNT) {
+    if (!am_val_get_i64(a[AM_VN_ARG_KIND], &kind) || kind < 0 ||
+        !am_profile_view_admitted(profile, (uint32_t)kind)) {
         return rt_err(ctx, err, AM_ERR_INVALID);
     }
     if (!am_val_get_i64(a[AM_VN_ARG_KEY], &key)) return rt_err(ctx, err, AM_ERR_INVALID);
@@ -414,6 +417,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     AmPropEntry props[64];
     uint32_t np = 0;
     uint32_t field_id = 0;
+    bool has_native_kind = false;
     for (uint32_t i = 0; i < pn; ++i) {
         AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, pv[i], AM_TAG_PAIR);
         int64_t id;
@@ -424,7 +428,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         am_memset(&e, 0, sizeof(e));
         e.prop_id = pid;
         e.str_val = AM_NIL;
-        if (am_prop_is_i32(pid)) {
+        if (am_profile_prop_i32_admitted(profile, pid)) {
             if (pid == AM_PROP_TEXT_REV || pid == AM_PROP_SCROLL_CONTENT_H) return rt_err(ctx, err, AM_ERR_INVALID);
             int64_t x;
             if (pr->cdr == AM_TRUE) x = 1;
@@ -445,10 +449,21 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
             }
             e.is_str = 0;
             e.i32_val = v32;
-        } else if (am_prop_is_str(pid)) {
+        } else if (am_profile_prop_str_admitted(profile, pid)) {
             const uint8_t *s;
             uint32_t l;
             if (!am_val_get_str(ctx, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) return rt_err(ctx, err, AM_ERR_INVALID);
+            if (pid == AM_PROP_NATIVE_KIND) {
+                if (k != AM_VIEW_NATIVE || !am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) {
+                    return rt_err(ctx, err, AM_ERR_INVALID);
+                }
+                has_native_kind = true;
+            } else if (pid == AM_PROP_NATIVE_CONFIG) {
+                if (k != AM_VIEW_NATIVE || l > AM_NATIVE_CONFIG_MAX_BYTES || am_bytes_have_nul(s, l)) {
+                    return rt_err(ctx, err, AM_ERR_INVALID);
+                }
+                if (!am_utf8_valid(s, l)) return rt_err(ctx, err, AM_ERR_UTF8);
+            }
             e.is_str = 1;
             e.str_val = pr->cdr;
         } else {
@@ -465,6 +480,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         np += 1U;
     }
     if (k == AM_VIEW_TEXT_FIELD && field_id == 0U) return rt_err(ctx, err, AM_ERR_INVALID);
+    if (k == AM_VIEW_NATIVE && !has_native_kind) return rt_err(ctx, err, AM_ERR_INVALID);
 
     AmBindEntry binds[16];
     uint32_t nb = 0;
@@ -474,7 +490,10 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         if (pr == NULL || !am_val_get_i64(pr->car, &ek) || !am_val_get_i64(pr->cdr, &hid)) {
             return rt_err(ctx, err, AM_ERR_INVALID);
         }
-        if (!vn_bind_kind_ok(ek) || hid < 0 || hid > INT64_C(0xFFFFFFFF)) return rt_err(ctx, err, AM_ERR_INVALID);
+        if (ek < 0 || ek > 255 || !am_profile_event_bindable(profile, (uint32_t)k, (uint32_t)ek) ||
+            hid < 0 || hid > INT64_C(0xFFFFFFFF)) {
+            return rt_err(ctx, err, AM_ERR_INVALID);
+        }
         if (hid == 0) continue;
         AmBindEntry b;
         am_memset(&b, 0, sizeof(b));
@@ -578,17 +597,26 @@ static uint32_t effect_cap(int64_t kind) {
         case AM_EFF_HAPTIC:  return AM_CAP_HAPTIC;
         case AM_EFF_HTTP:    return AM_CAP_NET;
         case AM_EFF_STORAGE: return AM_CAP_STORAGE;
+        case AM_EFF_NATIVE:  return AM_CAP_NATIVE;
         default:             return 0;
     }
 }
 
 AmVal am_rt_mk_effect(AmExecCtx *ctx, int64_t kind, AmVal payload_str, int *err) {
+    uint32_t profile = ctx_profile(ctx);
+    if (kind < 0 || kind > 255 || !am_profile_effect_admitted(profile, (uint32_t)kind)) {
+        return rt_err(ctx, err, AM_ERR_INVALID);
+    }
     uint32_t cap = effect_cap(kind);
     if (cap == 0U) return rt_err(ctx, err, AM_ERR_INVALID);
     if ((ctx->cap_mask & cap) == 0U) return rt_err(ctx, err, AM_ERR_CAP_DENIED);
     const uint8_t *s;
     uint32_t l;
     if (!am_val_get_str(ctx, payload_str, &s, &l) || l > AM_STR_MAX_BYTES) return rt_err(ctx, err, AM_ERR_INVALID);
+    if (kind == AM_EFF_NATIVE) {
+        int frc = am_eff_native_validate_payload(s, l);
+        if (frc != AM_OK) return rt_err(ctx, err, frc);
+    }
     AmVal f[1] = { payload_str };
     return am_rt_mk_struct(ctx, am_struct_tag(AM_EFFECT_TYPE_ID, (uint16_t)kind), f, 1, err);
 }
@@ -815,8 +843,10 @@ static int bc_verify_code(const AmBcView *v) {
     return AM_OK;
 }
 
-int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
-                       uint8_t *scratch, size_t scratch_bytes, AmBcView *out) {
+int am_bc_verify_sized_profile(uint32_t profile, const uint8_t *buf, size_t len,
+                               uint32_t host_policy_mask, uint8_t *scratch,
+                               size_t scratch_bytes, AmBcView *out) {
+    if (!am_profile_valid(profile)) return AM_ERR_INVALID;
     if (buf == NULL || out == NULL || scratch == NULL) return AM_ERR_VERIFY;
     if (len < (size_t)AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES || len > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;
     AmBcHeader *h = &out->hdr;
@@ -840,6 +870,7 @@ int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask
     uint8_t digest[32];
     am_sha256(buf, len - AM_BC_SHA256_BYTES, digest);
     if (!am_ct_memeq(digest, buf + len - AM_BC_SHA256_BYTES, AM_BC_SHA256_BYTES)) return AM_ERR_VERIFY;
+    if ((h->cap_mask & ~am_profile_cap_mask(profile)) != 0U) return AM_ERR_VERIFY;
     if ((h->cap_mask & ~host_policy_mask) != 0U) return AM_ERR_CAP_DENIED;
     if (h->const_count > AM_BC_MAX_CONSTS || h->str_count > AM_BC_MAX_STRS) return AM_ERR_VERIFY;
     if (h->fn_count < 1U || h->fn_count > AM_BC_MAX_FNS) return AM_ERR_VERIFY;
@@ -941,10 +972,22 @@ int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask
     return bc_verify_code(out);
 }
 
+int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
+                       uint8_t *scratch, size_t scratch_bytes, AmBcView *out) {
+    return am_bc_verify_sized_profile(AM_PROFILE_LEGACY_V1, buf, len, host_policy_mask,
+                                      scratch, scratch_bytes, out);
+}
+
 int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
                  uint8_t *scratch, AmBcView *out) {
-    return am_bc_verify_sized(buf, len, host_policy_mask, scratch,
-                              AM_BC_VERIFY_SCRATCH, out);
+    return am_bc_verify_sized_profile(AM_PROFILE_LEGACY_V1, buf, len, host_policy_mask,
+                                      scratch, AM_BC_VERIFY_SCRATCH, out);
+}
+
+int am_bc_verify_profile(uint32_t profile, const uint8_t *buf, size_t len,
+                         uint32_t host_policy_mask, uint8_t *scratch, AmBcView *out) {
+    return am_bc_verify_sized_profile(profile, buf, len, host_policy_mask,
+                                      scratch, AM_BC_VERIFY_SCRATCH, out);
 }
 
 int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len) {
@@ -954,8 +997,9 @@ int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len
         len > app->cfg.bc_max_bytes) return AM_ERR_VERIFY;
     am_memcpy(slot->bc, buf, len);
     AmBcView v;
-    int rc = am_bc_verify_sized(slot->bc, len, app->host_policy_mask,
-                                app->verify_scratch, app->cfg.bc_verify_scratch_bytes, &v);
+    int rc = am_bc_verify_sized_profile((uint32_t)app->profile, slot->bc, len,
+                                        app->host_policy_mask, app->verify_scratch,
+                                        app->cfg.bc_verify_scratch_bytes, &v);
     if (rc != AM_OK) return rc;
     /* Only tier-admitted counts can size the slab writes below. */
     if (v.hdr.const_count > app->cfg.bc_max_consts ||
