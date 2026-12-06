@@ -1600,7 +1600,7 @@ func xrtFilterHave(names XrtStrList, have XrtStrSet, wantPresent bool, acc XrtSt
 // !caps: !fs-ro
 func xrtStage0MapCheck(repoRoot string) XrtCmdRes {
 	vmPath := sh.pathJoin(repoRoot, "tools/bootstrap/stage0_vm.c")
-	stPath := sh.pathJoin(repoRoot, "tools/xa_self_test.aln")
+	stPath := sh.pathJoin(repoRoot, "tools/self_test/xa_st_core.aln")
 	if (!alTruthy(sh.fileP(vmPath))) {
 		return []any{1, "", alCat("missing ", vmPath, "\n")}
 	} else if (!alTruthy(sh.fileP(stPath))) {
@@ -1750,6 +1750,16 @@ func xrtCompilerModules() any {
 		"src/xa_air_ra_alloc.aln",
 		"src/xa_air_ra_emit.aln",
 		"src/xa_be_x64.aln",
+		"src/xa_be_x64_isel_a.aln",
+		"src/xa_be_x64_isel_b.aln",
+		"src/xa_be_x64_term.aln",
+		"src/xa_be_x64_peep.aln",
+		"src/xa_be_x64_opts_a.aln",
+		"src/xa_be_x64_opts_b.aln",
+		"src/xa_be_x64_api.aln",
+		"src/xa_be_x64_selftest_a.aln",
+		"src/xa_be_x64_selftest_b.aln",
+		"src/xa_be_x64_leaf.aln",
 		"src/xa_be_a64.aln",
 		"src/xa_be_a64_asm_a.aln",
 		"src/xa_be_a64_asm_b.aln",

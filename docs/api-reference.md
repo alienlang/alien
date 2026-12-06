@@ -254,12 +254,12 @@ Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`pvec-empty`](../src/xa_stdlib_embed.aln#L1118) | `(pvec-empty)` | `pure` | Return an empty persistent 32-way vector (`(pvec a)`). |
-| [`pvecp`](../src/xa_stdlib_embed.aln#L1121) | `(pvecp x)` | `pure` | `t` iff `x` is a `pvec`. |
-| [`pvec-len`](../src/xa_stdlib_embed.aln#L1124) | `(pvec-len pv)` | `pure` | Number of elements in `pv` (`(pvec a) -> i64`). |
-| [`pvec-ref`](../src/xa_stdlib_embed.aln#L1126) | `(pvec-ref pv i)` | `pure` | Read element at 0-based index `i` (`(pvec a) i64 -> a`). |
-| [`pvec-set`](../src/xa_stdlib_embed.aln#L1128) | `(pvec-set pv i val)` | `pure` | Return new `pvec` with index `i` updated to `val` (`(pvec a) i64 a -> (pvec a)`). |
-| [`pvec-push`](../src/xa_stdlib_embed.aln#L1139) | `(pvec-push pv val)` | `pure` | Return new `pvec` with `val` appended at the end (`(pvec a) a -> (pvec a)`). |
+| [`pvec-empty`](../src/xa_stdlib_embed.aln#L1155) | `(pvec-empty)` | `pure` | Return an empty persistent 32-way vector (`(pvec a)`). |
+| [`pvecp`](../src/xa_stdlib_embed.aln#L1158) | `(pvecp x)` | `pure` | `t` iff `x` is a `pvec`. |
+| [`pvec-len`](../src/xa_stdlib_embed.aln#L1161) | `(pvec-len pv)` | `pure` | Number of elements in `pv` (`(pvec a) -> i64`). |
+| [`pvec-ref`](../src/xa_stdlib_embed.aln#L1163) | `(pvec-ref pv i)` | `pure` | Read element at 0-based index `i` (`(pvec a) i64 -> a`). |
+| [`pvec-set`](../src/xa_stdlib_embed.aln#L1165) | `(pvec-set pv i val)` | `pure` | Return new `pvec` with index `i` updated to `val` (`(pvec a) i64 a -> (pvec a)`). |
+| [`pvec-push`](../src/xa_stdlib_embed.aln#L1176) | `(pvec-push pv val)` | `pure` | Return new `pvec` with `val` appended at the end (`(pvec a) a -> (pvec a)`). |
 
 ### Safe Container Lookups & Pure Parse (Embedded Stdlib, `6`)
 
@@ -267,12 +267,12 @@ Together with the 6 `pvec-*` operations above, these **6** embedded public stdli
 
 | Op | Signature | Cap | Polymorphic Type & Semantics |
 |---|---|---|---|
-| [`map-get-or`](../src/xa_stdlib_embed.aln#L1152) | `(map-get-or m k default)` | `pure` | `(map k v) k v -> v`. Checks `(map-has m k)` so present `nil` values are preserved instead of returning `default`. Raises `map-get-or: expected map` on non-map input. **Uniqueness**: borrows `!map` arg 0 without consuming ownership; arg 2 `default` is consumed. |
-| [`get-or`](../src/xa_stdlib_embed.aln#L1158) | `(get-or m k default)` | `pure` | `(map k v) k v -> v`. Concise alias for `map-get-or` with identical `map-has` preservation and arg-0 `!map` borrow semantics. |
-| [`vec-get-or`](../src/xa_stdlib_embed.aln#L1164) | `(vec-get-or v i default)` | `pure` | `(vec a) i64 a -> a` (and on `(tuple T1 ... TN)` with constant `i`: `Ti` when in bounds, or `default`'s type when out of bounds). Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. **Uniqueness**: borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed. |
-| [`pvec-get-or`](../src/xa_stdlib_embed.aln#L1174) | `(pvec-get-or pv i default)` | `pure` | `(pvec a) i64 a -> a`. Safe persistent-vector lookup supporting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `pvec-get-or: expected pvec` or `pvec-get-or: expected integer index` on invalid types. |
-| [`list-head-or`](../src/xa_stdlib_embed.aln#L1184) | `(list-head-or xs default)` | `pure` | `(list a) a -> a`. Returns `(car xs)` on any pair (preserving `nil` cars and supporting dotted pairs), `default` on `nil`, and raises `list-head-or: expected list` on non-list values. |
-| [`try-parse-lisp`](../src/xa_stdlib_embed.aln#L1191) | `(try-parse-lisp src)` | `pure` | `str -> vec`. Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (`Unexpected ')'`, `Unclosed '(' or '#(' or dangling quote`, `Dangling quote before ')'`, `Dotted pair syntax not allowed inside vector literal`, `Unterminated string literal`, `Unterminated \|symbol\|`). Raises `Expected string` on non-string input. |
+| [`map-get-or`](../src/xa_stdlib_embed.aln#L1189) | `(map-get-or m k default)` | `pure` | `(map k v) k v -> v`. Checks `(map-has m k)` so present `nil` values are preserved instead of returning `default`. Raises `map-get-or: expected map` on non-map input. **Uniqueness**: borrows `!map` arg 0 without consuming ownership; arg 2 `default` is consumed. |
+| [`get-or`](../src/xa_stdlib_embed.aln#L1195) | `(get-or m k default)` | `pure` | `(map k v) k v -> v`. Concise alias for `map-get-or` with identical `map-has` preservation and arg-0 `!map` borrow semantics. |
+| [`vec-get-or`](../src/xa_stdlib_embed.aln#L1201) | `(vec-get-or v i default)` | `pure` | `(vec a) i64 a -> a` (and on `(tuple T1 ... TN)` with constant `i`: `Ti` when in bounds, or `default`'s type when out of bounds). Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. **Uniqueness**: borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed. |
+| [`pvec-get-or`](../src/xa_stdlib_embed.aln#L1211) | `(pvec-get-or pv i default)` | `pure` | `(pvec a) i64 a -> a`. Safe persistent-vector lookup supporting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `pvec-get-or: expected pvec` or `pvec-get-or: expected integer index` on invalid types. |
+| [`list-head-or`](../src/xa_stdlib_embed.aln#L1221) | `(list-head-or xs default)` | `pure` | `(list a) a -> a`. Returns `(car xs)` on any pair (preserving `nil` cars and supporting dotted pairs), `default` on `nil`, and raises `list-head-or: expected list` on non-list values. |
+| [`try-parse-lisp`](../src/xa_stdlib_embed.aln#L1228) | `(try-parse-lisp src)` | `pure` | `str -> vec`. Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (`Unexpected ')'`, `Unclosed '(' or '#(' or dangling quote`, `Dangling quote before ')'`, `Dotted pair syntax not allowed inside vector literal`, `Unterminated string literal`, `Unterminated \|symbol\|`). Raises `Expected string` on non-string input. |
 
 ### Zero-Copy Slices (`slice*`)
 
