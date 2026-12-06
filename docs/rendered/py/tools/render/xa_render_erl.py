@@ -856,7 +856,11 @@ def xar_erl_tvar_name(tp):
 def xar_erl_render_type(ty0, env, stbl, tpset):
     ty = xar_canon_or_nil_ty(ty0)
     eff_tp = xar_eff_tpset(tpset, stbl)
-    if symbolp(ty):
+    if al_truthy(xar_t12_sym_lit_p(ty)):
+        return xar_t12_sym_union_erl([xar_t12_sym_lit_name(ty)], xar_erl_env_kw(env), None)
+    elif al_truthy(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env))):
+        return xar_erl_render_type(xar_t12_refine_base(ty), env, stbl, tpset)
+    elif symbolp(ty):
         isb, nm = xar_strip_bang(string_downcase(str(ty)))
         raw_sym = (al_sub(str(ty), 1, al_len(str(ty))) if al_truthy(isb) else str(ty))
         if ((not (eff_tp is None)) and (nm in eff_tp)):
@@ -956,11 +960,15 @@ def xar_erl_render_type(ty0, env, stbl, tpset):
             else:
                 return "any()"
         elif al_equal(hn, "or"):
-            ts = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(args), env, stbl, eff_tp, None))
-            if (ts is None):
-                return "any()"
+            sn = xar_t12_sym_union_names(xar_flatten_or_args(args))
+            if (not (sn is None)):
+                return xar_t12_sym_union_erl(sn, xar_erl_env_kw(env), None)
             else:
-                return string_join(ts, " | ")
+                ts = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(args), env, stbl, eff_tp, None))
+                if (ts is None):
+                    return "any()"
+                else:
+                    return string_join(ts, " | ")
         elif al_equal(hn, "pid"):
             return "pid()"
         else:

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: a fully pure length-polymorphic program, the shape checked under `--strict-types` and
+;; `--caps none`: every parameter and return is annotated and no effect is claimed.
+(def (axpy N) ((x (f64-vec N)) (y (f64-vec N)) (k f64)) -> (f64-vec N)
+  (f64-vec-add (f64-vec-scale x k) y))
+(def main () -> f64
+  (f64-vec-sum (axpy (f64-vec-from-list (list 1.0 2.0)) (f64-vec-from-list (list 3.0 4.0)) 2.0)))

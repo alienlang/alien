@@ -728,22 +728,23 @@
        (not (fx= (nth 3 ins) d)))
       (else nil))))
 
-;; Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching tailcall/bl/ret).
+;; Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or caller-saved temp x12..x17 reaching bl/ret/tail-b).
 (def xa-be-a64-peep-gpr-dead-in-p (xs d fuel)
-  (cond
-    ((null xs) (or (fx= d 16) (fx= d 17)))
-    ((fx<= fuel 0) nil)
-    (t
-     (let* ((ins (car xs))
-            (op (car ins)))
-       (cond
-         ((xa-be-a64-peep-kills-gpr-p ins d) t)
-         ((and (or (fx= d 16) (fx= d 17))
-               (or (eq op 'bl) (eq op 'ret)
-                   (and (eq op 'b) (not (xa-be-a64-peep-local-lbl-p (nth 1 ins))))))
-          t)
-         ((xa-be-a64-peep-not-reads-gpr-p ins d) (xa-be-a64-peep-gpr-dead-in-p (cdr xs) d (fx- fuel 1)))
-         (t nil))))))
+  (let ((tmp-p (and (fx>= d 12) (fx<= d 17))))
+    (cond
+      ((null xs) (or (fx= d 16) (fx= d 17)))
+      ((fx<= fuel 0) nil)
+      (t
+       (let* ((ins (car xs))
+              (op (car ins)))
+         (cond
+           ((xa-be-a64-peep-kills-gpr-p ins d) t)
+           ((and tmp-p
+                 (or (eq op 'bl) (eq op 'ret)
+                     (and (eq op 'b) (not (xa-be-a64-peep-local-lbl-p (nth 1 ins))))))
+            t)
+           ((xa-be-a64-peep-not-reads-gpr-p ins d) (xa-be-a64-peep-gpr-dead-in-p (cdr xs) d (fx- fuel 1)))
+           (t nil)))))))
 
 ;; Fold `(mov-rr d s)` on scratch `x16`/`x17` into a following load/store mentioning `d` when `d` is proven dead.
 (def xa-be-a64-peep-fold-mov-mem (d s ins1 rest)
@@ -825,8 +826,16 @@
     (eor-r (case sk (lsl 'eor-r-lsl) (lsr 'eor-r-lsr) (else 'eor-r-asr)))
     (else nil)))
 
-;; Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction.
-(def xa-be-a64-peep-fold-shift-alu (ins ins1)
+;; Map unshifted 2-reg compare/test op + shift kind (`lsl`/`lsr`/`asr`) to shifted-register mnemonic.
+(def xa-be-a64-peep-sh-cmp-op (op1 sk)
+  (case op1
+    (cmp-r (case sk (lsl 'cmp-r-lsl) (lsr 'cmp-r-lsr) (else 'cmp-r-asr)))
+    (tst-r (case sk (lsl 'tst-r-lsl) (lsr 'tst-r-lsr) (else 'tst-r-asr)))
+    (else nil)))
+
+;; Fold constant shift (`ubfm`/`sbfm`) + 3-reg ALU/logical or `cmp-r`/`tst-r` into one shifted-register instruction
+;; when the shifted temp `d` is overwritten by `ins1` or proven dead in `rest`, respecting SP/XZR operand rules.
+(def xa-be-a64-peep-fold-shift-alu-ex (ins ins1 rest)
   (let* ((op0 (car ins))
          (d (nth 1 ins))
          (rn (nth 2 ins))
@@ -839,16 +848,31 @@
              ((and (eq op0 'sbfm) (fx= imms 63)) (cons 'asr immr))
              ((and (eq op0 'ubfm) (fx>= immr 1) (fx= imms (fx- immr 1))) (cons 'lsl (fx- 64 immr)))
              (t nil))))
-    (if (or (null sh-info) (not (fx< d 31)) (fx= d 29) (not (fx< rn 31)) (not (equal (nth 1 ins1) d)))
+    (if (or (null sh-info) (not (fx< d 31)) (fx= d 29) (not (fx< rn 31)))
       nil
       (let ((mop (xa-be-a64-peep-sh-op op1 (car sh-info))))
-        (if (null mop)
-          nil
-          (let ((a (nth 2 ins1)) (b (nth 3 ins1)))
-            (cond
-              ((and (equal b d) (not (equal a d)) (fx< a 31)) (list mop d a rn (cdr sh-info)))
-              ((and (not (eq op1 'sub-r)) (equal a d) (not (equal b d)) (fx< b 31)) (list mop d b rn (cdr sh-info)))
-              (t nil))))))))
+        (if (not (null mop))
+          (let ((xd (nth 1 ins1)) (a (nth 2 ins1)) (b (nth 3 ins1)))
+            (if (and (fx< xd 31) (not (fx= xd 29))
+                     (or (equal xd d) (xa-be-a64-peep-gpr-dead-in-p rest d 16)))
+              (cond
+                ((and (equal b d) (not (equal a d)) (fx< a 31)) (list mop xd a rn (cdr sh-info)))
+                ((and (not (eq op1 'sub-r)) (equal a d) (not (equal b d)) (fx< b 31))
+                 (list mop xd b rn (cdr sh-info)))
+                (t nil))
+              nil))
+          (let ((cop (xa-be-a64-peep-sh-cmp-op op1 (car sh-info))))
+            (if (and (not (null cop)) (xa-be-a64-peep-gpr-dead-in-p rest d 16))
+              (let ((a (nth 1 ins1)) (b (nth 2 ins1)))
+                (cond
+                  ((and (equal b d) (not (equal a d)) (fx< a 31)) (list cop a rn (cdr sh-info)))
+                  ((and (eq op1 'tst-r) (equal a d) (not (equal b d)) (fx< b 31)) (list cop b rn (cdr sh-info)))
+                  (t nil)))
+              nil)))))))
+
+;; Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction.
+(def xa-be-a64-peep-fold-shift-alu (ins ins1)
+  (xa-be-a64-peep-fold-shift-alu-ex ins ins1 nil))
 
 ;; Read-only presence check for register `r` in extension-knowledge alist.
 (def xa-be-a64-peep-al-has-ext-p (r al)
@@ -1383,9 +1407,13 @@
        (xa-be-a64-peep-fpd-set (nth 2 ins) nil fpd))
       ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
         ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+        casal-x casal-w casal-h casal-b
         ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx adr-ldr-x
         fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (xa-be-a64-peep-fpd-set (nth 1 ins) esc fpd))
+      ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+        ldsetal-x ldsetal-w ldclral-x ldclral-w)
+       (xa-be-a64-peep-fpd-set (nth 2 ins) esc fpd))
       ((ldp-off ldp-post)
        (xa-be-a64-peep-fpd-set (nth 2 ins) esc (xa-be-a64-peep-fpd-set (nth 1 ins) esc fpd)))
       ((bl blr)
@@ -1398,8 +1426,8 @@
         dmb-ish dsb-ish isb yield clrex dc-cvau ic-ivau msr-tpidr
         cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
-        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fcmp-d fmov-dd fmov-dx scvtf-dx
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
+        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx scvtf-dx
+        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
         ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
         cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl
         v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0
@@ -1415,7 +1443,9 @@
      (not (fx= (fxand fpd (xa-be-a64-peep-gbit (nth 2 ins))) 0)))
     ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq)
      (not (fx= (fxand fpd (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))) 0)))
-    ((stp-off stp-pre stp-d-off stp-q-off stlxr-x stlxr-w stlxr-h stlxr-b)
+    ((stp-off stp-pre stp-d-off stp-q-off stlxr-x stlxr-w stlxr-h stlxr-b
+      casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+      swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
      (not (fx= (fxand fpd (xa-be-a64-peep-gbit (nth 3 ins))) 0)))
     (else nil)))
 
@@ -1433,8 +1463,11 @@
   (case (car ins)
     ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb)
      (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 2 ins) fpd))
-    ((stlxr-x stlxr-w stlxr-h stlxr-b)
+    ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b)
      (xa-be-a64-peep-fpd-esc-data-p (nth 2 ins) (nth 3 ins) fpd))
+    ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+      ldsetal-x ldsetal-w ldclral-x ldclral-w)
+     (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 3 ins) fpd))
     ((stp-off stp-pre)
      (and (not (and (fx= (nth 1 ins) 29) (fx= (nth 2 ins) 30) (fx= (nth 3 ins) 31)))
           (or (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 3 ins) fpd)
@@ -1513,8 +1546,8 @@
           dmb-ish dsb-ish isb yield clrex dc-cvau ic-ivau
           cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
           tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
-          fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fcmp-d fmov-dd
-          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fcmp-s fmov-ss fcvt-ds fcvt-sd
+          fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
+          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
           cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl
           v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0
@@ -1544,8 +1577,13 @@
          (if (and (fx= (cadr ins) 29) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31)))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
-        ((stlxr-x stlxr-w stlxr-h stlxr-b)
+        ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b)
          (if (and (fx= (nth 2 ins) 29) (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31)))
+           t
+           (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
+        ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+          ldsetal-x ldsetal-w ldclral-x ldclral-w)
+         (if (and (fx= (nth 1 ins) 29) (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31)))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
         ((stp-off stp-pre)

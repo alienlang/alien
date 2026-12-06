@@ -341,8 +341,7 @@ xa_be_x64_ffi_nogc_p(Nm) ->
         (Nm =:= "rt_ffi_write_i64") orelse
         (Nm =:= "rt_ffi_write_f64") orelse
         (Nm =:= "rt_ffi_scan_copy_json_str") orelse
-        (Nm =:= "rt_ffi_parse_i64_to") orelse
-        (Nm =:= "rt_ffi_parse_f64_to")).
+        (Nm =:= "rt_ffi_parse_i64_to")).
 
 %% Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 %% safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
@@ -452,11 +451,7 @@ xa_be_x64_rt_nogc_p(RtName) ->
                             case (RtName =:= "rt_f64_both") of
                                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
-                                    case (RtName =:= "rt_fatal_str") of
-                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                        _ ->
-                                            xa_be_x64_ffi_nogc_p(RtName)
-                                    end
+                                    xa_be_x64_ffi_nogc_p(RtName)
                             end
                     end;
                     109 -> (RtName =:= "rt_map_get_str_range");
@@ -1623,6 +1618,7 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "l.xadd") orelse
         (Op =:= "l.cas") orelse
         (Op =:= "l.fma") orelse
+        (Op =:= "l.fmsub") orelse
         (Op =:= "l.fsqrt") orelse
         (Op =:= "l.fadd") orelse
         (Op =:= "l.fsub") orelse
@@ -1656,7 +1652,6 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "v.mul") orelse
         (Op =:= "v.fma") orelse
         (Op =:= "v.cmpeq") orelse
-        (Op =:= "v.cmpgt") orelse
         (Op =:= "v.movemask") orelse
         (Op =:= "v.broadcast") orelse
         (Op =:= "v.reduce") orelse
@@ -3317,7 +3312,6 @@ xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, Dsts) ->
         false -> case ((Opstr =:= "v.add") orelse
             (Opstr =:= "v.mul") orelse
             (Opstr =:= "v.cmpeq") orelse
-            (Opstr =:= "v.cmpgt") orelse
             (Opstr =:= "v.or")) of
             true -> case ((is_list(RawArgs) andalso RawArgs =/= []) andalso
                 (xa_air_v_op_tag(al_car(RawArgs)) =:= var) andalso

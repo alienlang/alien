@@ -114,7 +114,10 @@ def xa_air_opt_gvn_nonbarrier_fast_p(op):
                             al_equal(op, "l.fmul") or
                             (
                                 al_equal(op, "l.fdiv") or
-                                (al_equal(op, "l.fsqrt") or (al_equal(op, "l.fma") or al_equal(op, "l.fcmp")))
+                                (
+                                    al_equal(op, "l.fsqrt") or
+                                    (al_equal(op, "l.fma") or (al_equal(op, "l.fmsub") or al_equal(op, "l.fcmp")))
+                                )
                             )
                         )
                     )

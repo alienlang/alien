@@ -681,17 +681,17 @@
       ((IntOrdNode _ 1 _ kids) (vec-ref kids 0))
       (res res)))
 
-  ;; Collect PKs from leaf kv[i..end-1] onto acc in ascending index order, yielding descending list directly.
+  ;; Collect PKs using packed word offsets, avoiding pair-to-word conversion on each visit.
   (def- leaf-collect-asc ((kv i64-vec) (i i64) (end i64) (acc (list i64))) -> (list i64)
     (if (fx>= i end)
       acc
-      (leaf-collect-asc kv (fx+ i 1) end (cons (i64-vec-ref kv (fx+ (fxshl i 1) 1)) acc))))
+      (leaf-collect-asc kv (fx+ i 2) end (cons (i64-vec-ref kv i) acc))))
 
   ;; Collect all PKs in subtree tr in ascending order onto acc (yielding descending list without reverse).
   (def- iord-collect-all-asc ((tr IntOrdTree) (acc (list i64))) -> (list i64)
     (match tr
       (IntOrdEmpty acc)
-      ((IntOrdLeaf sz kv) (leaf-collect-asc kv 0 sz acc))
+      ((IntOrdLeaf sz kv) (leaf-collect-asc kv 1 (fxshl sz 1) acc))
       ((IntOrdNode _ n _ kids) (kids-collect-all-asc kids 0 n acc))))
 
   ;; Collect all PKs across children kids[i..n-1] in ascending order onto acc.
@@ -718,7 +718,7 @@
         (IntOrdEmpty acc)
         ((IntOrdLeaf sz kv)
          (let ((start (if (fx> sz rem) (fx- sz rem) 0)))
-           (leaf-collect-asc kv start sz acc)))
+           (leaf-collect-asc kv (fx+ (fxshl start 1) 1) (fxshl sz 1) acc)))
         ((IntOrdNode sz n _ kids)
          (if (fx>= rem sz)
            (kids-collect-all-asc kids 0 n acc)
@@ -732,7 +732,7 @@
         (IntOrdEmpty nil)
         ((IntOrdLeaf sz kv)
          (let ((start (if (fx> sz limit) (fx- sz limit) 0)))
-           (leaf-collect-asc kv start sz nil)))
+           (leaf-collect-asc kv (fx+ (fxshl start 1) 1) (fxshl sz 1) nil)))
         ((IntOrdNode sz n _ kids)
          (if (fx>= limit sz)
            (kids-collect-all-asc kids 0 n nil)

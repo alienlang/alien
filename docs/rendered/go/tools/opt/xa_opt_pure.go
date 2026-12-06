@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -388,16 +388,97 @@ func xaoIntTypeP(ty any) any {
 	return alOr(xaoI64TypeP(ty), func() any { return xaoExactIntTypeP(ty) })
 }
 
+// Unwrap a Wave-T12 refinement type `(Base binder pred ...)` to its base, bounded so a malformed or cyclic
+// annotation cannot loop; any other annotation is returned unchanged.
+// local
+func xaoDeclTypeBase(ty any, depth int64) any {
+	if ((depth < 32) && alTruthy(xaoRefineTypeFormP(ty, nil, nil))) {
+		return xaoDeclTypeBase(alHead(ty), alWrap((depth + 1)))
+	} else {
+		return ty
+	}
+}
+
 // Map a declared binder or parameter annotation to the type-environment kind it forces, or nil when the annotation
 // decides nothing: `int` binds the exact-integer kind (no fix61 facts) and `num` the fail-closed numeric kind, so
-// neither can ever be refined into a fixnum fact by the surrounding RHS or call-site inference.
+// neither can ever be refined into a fixnum fact by the surrounding RHS or call-site inference. A Wave-T12
+// refinement is classified by its base, so `(int p (>= p 0))` keeps the exact-integer kind of `int`.
 func xaoDeclaredTypeKind(ty any) any {
-	if alTruthy(xaoExactIntTypeP(ty)) {
+	base := xaoDeclTypeBase(ty, 0)
+	if alTruthy(xaoExactIntTypeP(base)) {
 		return alSym("exact-int")
-	} else if alTruthy(xaoNumTypeP(ty)) {
+	} else if alTruthy(xaoNumTypeP(base)) {
 		return alSym("num")
 	} else {
 		return nil
+	}
+}
+
+// Resolve a declared annotation to the fail-closed kind it forces, following `(type ...)` aliases (0-parameter and
+// generic, substituting the arguments at the use site) and unwrapping Wave-T12 refinements, with the usual cycle
+// and depth guards, so `(type PosInt (int p (>= p 0)))`, a plain `(type MyInt int)` and `(type (Id a) a)` applied
+// as `(Id num)` all keep the fail-closed kind of their base instead of looking like an unknown type.
+// local
+func xaoDeclKindResolve(ty any, subst any, aliases any, visiting any, depth int64) any {
+	base := xaoDeclTypeBase(ty, 0)
+	if alTruthy(xaoExactIntTypeP(base)) {
+		return alSym("exact-int")
+	} else if alTruthy(xaoNumTypeP(base)) {
+		return alSym("num")
+	} else if (depth >= 24) {
+		return nil
+	} else if alTruthy(xaoNonNilSymP(base)) {
+		s := stringDowncase(alStr(base))
+		if ((!(subst == nil)) && alHas(subst, s)) {
+			return xaoDeclKindResolve(alGet(subst, s), nil, aliases, visiting, alWrap((depth + 1)))
+		} else if ((aliases == nil) || alHas(visiting, s) || (!(alHas(aliases, s)))) {
+			return nil
+		} else {
+			entry := alGet(aliases, s)
+			if (alEq(alAt(entry, 0), alSym("alias")) && (alAt(entry, 1) == nil)) {
+				eal := func() any { if ((alLen(entry) > 3) && (!(alAt(entry, 3) == nil))) { return alAt(entry, 3) }; return aliases }()
+				return xaoDeclKindResolve(alAt(entry, 2), nil, eal, alPut(visiting, s, true), alWrap((depth + 1)))
+			} else {
+				return nil
+			}
+		}
+	} else if (pairp(base) &&
+		alTruthy(xaoProperListP(base)) &&
+		alTruthy(xaoNonNilSymP(alHead(base))) &&
+		(!(aliases == nil))) {
+		s := stringDowncase(alStr(alHead(base)))
+		args := alTail(base)
+		if (alHas(visiting, s) || (!(alHas(aliases, s)))) {
+			return nil
+		} else {
+			entry := alGet(aliases, s)
+			if (alEq(alAt(entry, 0), alSym("alias")) &&
+				(!(alAt(entry, 1) == nil)) &&
+				(xaoProperListLen(args) == xaoProperListLen(alAt(entry, 1)))) {
+				eal := func() any { if ((alLen(entry) > 3) && (!(alAt(entry, 3) == nil))) { return alAt(entry, 3) }; return aliases }()
+				return xaoDeclKindResolve(
+					alAt(entry, 2),
+					xaoTyuseBind(alAt(entry, 1), args, subst, map[any]any{}),
+					eal,
+					alPut(visiting, s, true),
+					alWrap((depth + 1)),
+				)
+			} else {
+				return nil
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Alias-aware declared kind: same contract as xao-declared-type-kind, but an annotation naming a declared alias is
+// followed to its target first, so an `int` or `num` reached through an alias still fails closed.
+func xaoDeclaredTypeKindAl(ty any, aliases any) any {
+	if (aliases == nil) {
+		return xaoDeclaredTypeKind(ty)
+	} else {
+		return xaoDeclKindResolve(ty, nil, aliases, map[any]any{}, 0)
 	}
 }
 
@@ -576,19 +657,19 @@ func xaoIntvarsDelParams(params []any, iv XaoSymAnyMap) XaoSymAnyMap {
 
 // Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 // a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
-func xaoIntvarsUpdateBinderParamsLoop(params []any, iv XaoSymAnyMap, afterRest bool) XaoSymAnyMap {
+func xaoIntvarsUpdateBinderParamsLoop(params []any, iv XaoSymAnyMap, afterRest bool, aliases any) XaoSymAnyMap {
 	if (params == nil) {
 		return iv
 	} else {
 		p := alHead(params)
 		if alTruthy(xaoRestKwP(p)) {
-			return xaoIntvarsUpdateBinderParamsLoop(alTail(params), iv, true)
+			return xaoIntvarsUpdateBinderParamsLoop(alTail(params), iv, true, aliases)
 		} else {
 			ps := xaoParamSym(p)
 			pt := xaoParamType(p)
-			dk := xaoDeclaredTypeKind(pt)
+			dk := xaoDeclaredTypeKindAl(pt, aliases)
 			if (ps == nil) {
-				return xaoIntvarsUpdateBinderParamsLoop(alTail(params), iv, afterRest)
+				return xaoIntvarsUpdateBinderParamsLoop(alTail(params), iv, afterRest, aliases)
 			} else {
 				return xaoIntvarsUpdateBinderParamsLoop(
 					alTail(params),
@@ -604,6 +685,7 @@ func xaoIntvarsUpdateBinderParamsLoop(params []any, iv XaoSymAnyMap, afterRest b
 						}
 					}(),
 					afterRest,
+					aliases,
 				)
 			}
 		}
@@ -612,7 +694,13 @@ func xaoIntvarsUpdateBinderParamsLoop(params []any, iv XaoSymAnyMap, afterRest b
 
 // Update the type environment on lambda or bind/mv-let entry: drop outer facts and mark rest or non-int binders as `'non-int`.
 func xaoIntvarsUpdateBinderParams(params []any, iv XaoSymAnyMap) XaoSymAnyMap {
-	return xaoIntvarsUpdateBinderParamsLoop(params, iv, nil)
+	return xaoIntvarsUpdateBinderParamsLoop(params, iv, nil, nil)
+}
+
+// Alias-aware lambda binder environment update: a binder annotated with a declared alias of `int` or `num` keeps
+// that fail-closed kind instead of reading as an unknown, non-integer type.
+func xaoIntvarsUpdateBinderParamsAl(params []any, iv XaoSymAnyMap, aliases any) XaoSymAnyMap {
+	return xaoIntvarsUpdateBinderParamsLoop(params, iv, nil, aliases)
 }
 
 // Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
@@ -776,6 +864,435 @@ func xaoUniqTypedVecCtorP(s string) bool {
 // local
 func xaoValidVecLenP(x any) bool {
 	return (numberp(x) && (!f64p(x)) && (x >= 0) && (x <= 1048576))
+}
+
+// Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
+// enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+// local
+func xaoVecLenCtxP(x any, tpset any, subst any, depth int64) bool {
+	if alTruthy(xaoValidVecLenP(x)) {
+		return true
+	} else if ((depth >= 32) || (!alTruthy(xaoNonNilSymP(x)))) {
+		return nil
+	} else {
+		s := stringDowncase(alStr(x))
+		if ((!(subst == nil)) && alHas(subst, s)) {
+			bnd := alGet(subst, s)
+			return xaoVecLenCtxP(alAt(bnd, 0), tpset, alAt(bnd, 1), alWrap((depth + 1)))
+		} else if ((!(tpset == nil)) && alHas(tpset, s)) {
+			return true
+		} else {
+			return nil
+		}
+	}
+}
+
+// A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
+// generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+// local
+func xaoVecLenPosOkP(x any, intarg any) bool {
+	return ((intarg == nil) || alTruthy(xaoValidVecLenP(x)))
+}
+
+// One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
+// malformed and the def carrying it is kept verbatim.
+// local
+func xaoVecElemLenClashP(elem any, lenx any) bool {
+	return (alTruthy(xaoNonNilSymP(elem)) &&
+		alTruthy(xaoNonNilSymP(lenx)) &&
+		alEqual(stringDowncase(alStr(elem)), stringDowncase(alStr(lenx))))
+}
+
+// Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
+// is rejected elsewhere.
+// local
+func xaoTyuseNote(s string, tpset any, acc any) any {
+	if ((!(tpset == nil)) && alHas(tpset, s)) {
+		return alPut(acc, s, true)
+	} else {
+		return acc
+	}
+}
+
+// Follow a symbol through the alias-argument substitution so a binder passed into a generic alias is scored in the
+// position the alias actually uses it in, not the position it was written in.
+// local
+func xaoTyuseResolve(ty any, subst any, depth int64) any {
+	if ((depth < 16) &&
+		alTruthy(xaoNonNilSymP(ty)) &&
+		(!(subst == nil)) &&
+		alHas(subst, stringDowncase(alStr(ty)))) {
+		return xaoTyuseResolve(alGet(subst, stringDowncase(alStr(ty))), subst, alWrap((depth + 1)))
+	} else {
+		return ty
+	}
+}
+
+// Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
+// counts `n` as a length use.
+// local
+func xaoTyuseLenNote(x any, subst any, tpset any, lset any) any {
+	r := xaoTyuseResolve(x, subst, 0)
+	if alTruthy(xaoNonNilSymP(r)) {
+		return xaoTyuseNote(stringDowncase(alStr(r)), tpset, lset)
+	} else {
+		return lset
+	}
+}
+
+// Queue every argument of an applied type for scanning in the enclosing substitution scope.
+// local
+func xaoTyusePush(args any, subst any, depth int64, stk any) any {
+	if (!pairp(args)) {
+		return stk
+	} else {
+		return xaoTyusePush(alTail(args), subst, depth, alCons([]any{alHead(args), subst, depth}, stk))
+	}
+}
+
+// Bind a generic alias's parameters to the concrete arguments at this use site, resolving each argument in the
+// caller's own substitution so nested alias applications stay accurate.
+// local
+func xaoTyuseBind(aparams any, args any, subst any, acc any) any {
+	if ((!pairp(aparams)) || (!pairp(args))) {
+		return acc
+	} else {
+		return xaoTyuseBind(
+			alTail(aparams),
+			alTail(args),
+			subst,
+			alPut(acc, alHead(aparams), xaoTyuseResolve(alHead(args), subst, 0)),
+		)
+	}
+}
+
+// Explicit-stack scan of a signature's surface types collecting, per header binder, whether it is used as a vector
+// LENGTH index and whether it is used as an element or ordinary type, expanding declared generic aliases on the
+// way. Returns `(lset . eset)`, or nil when the fuel runs out so the caller can fail safe.
+// local
+func xaoTyuseLoop(stk any, tpset any, aliases any, fuel int64, lset any, eset any) any {
+	if (fuel <= 0) {
+		return nil
+	} else if (stk == nil) {
+		return alCons(lset, eset)
+	} else {
+		it := alHead(stk)
+		ty := alAt(it, 0)
+		subst := alAt(it, 1)
+		depth := alAt(it, 2)
+		rem := alTail(stk)
+		if alTruthy(xaoNonNilSymP(ty)) {
+			s := stringDowncase(alStr(ty))
+			if ((!(subst == nil)) && alHas(subst, s) && (depth < 24)) {
+				return xaoTyuseLoop(
+					alCons([]any{alGet(subst, s), nil, alWrap((depth + 1))}, rem),
+					tpset,
+					aliases,
+					alWrap((fuel - 1)),
+					lset,
+					eset,
+				)
+			} else {
+				return xaoTyuseLoop(rem, tpset, aliases, alWrap((fuel - 1)), lset, xaoTyuseNote(s, tpset, eset))
+			}
+		} else if (pairp(ty) && alTruthy(xaoProperListP(ty)) && alTruthy(xaoNonNilSymP(alHead(ty)))) {
+			s := stringDowncase(alStr(alHead(ty)))
+			args := alTail(ty)
+			argc := xaoProperListLen(args)
+			entry := func() any { if ((!(aliases == nil)) && alHas(aliases, s)) { return alGet(aliases, s) }; return nil }()
+			if alEqual(s, "quote") {
+				return xaoTyuseLoop(rem, tpset, aliases, alWrap((fuel - 1)), lset, eset)
+			} else if ((alEqual(s, "vec") || alEqual(s, "!vec")) && (argc == 2)) {
+				return xaoTyuseLoop(
+					alCons([]any{alHead(args), subst, depth}, rem),
+					tpset,
+					aliases,
+					alWrap((fuel - 1)),
+					xaoTyuseLenNote(alHead(alTail(args)), subst, tpset, lset),
+					eset,
+				)
+			} else if ((alTruthy(xaoTypedVecCtorP(s)) || alTruthy(xaoUniqTypedVecCtorP(s))) && (argc == 1)) {
+				return xaoTyuseLoop(
+					rem,
+					tpset,
+					aliases,
+					alWrap((fuel - 1)),
+					xaoTyuseLenNote(alHead(args), subst, tpset, lset),
+					eset,
+				)
+			} else if ((!(entry == nil)) &&
+				alEq(alAt(entry, 0), alSym("alias")) &&
+				(depth < 24) &&
+				(argc == xaoProperListLen(alAt(entry, 1)))) {
+				return xaoTyuseLoop(
+					alCons([]any{
+						alAt(entry, 2),
+						xaoTyuseBind(alAt(entry, 1), args, subst, map[any]any{}),
+						alWrap((depth + 1)),
+					}, rem),
+					tpset,
+					aliases,
+					alWrap((fuel - 1)),
+					lset,
+					eset,
+				)
+			} else {
+				return xaoTyuseLoop(
+					xaoTyusePush(args, subst, depth, rem),
+					tpset,
+					aliases,
+					alWrap((fuel - 1)),
+					lset,
+					xaoTyuseNote(s, tpset, eset),
+				)
+			}
+		} else {
+			return xaoTyuseLoop(rem, tpset, aliases, alWrap((fuel - 1)), lset, eset)
+		}
+	}
+}
+
+// Return true when any scanned binder is used both ways.
+// local
+func xaoTyuseClashLoop(ks []string, eset any) bool {
+	if (ks == nil) {
+		return nil
+	} else if alHas(eset, alHead(ks)) {
+		return true
+	} else {
+		return xaoTyuseClashLoop(alTail(ks), eset)
+	}
+}
+
+// Collect the declared type of every parameter spec (bare, typed or refined) for the signature scan.
+// local
+func xaoTyuseParamTypes(params any, acc any) any {
+	if (!pairp(params)) {
+		return acc
+	} else {
+		pt := xaoParamType(alHead(params))
+		return xaoTyuseParamTypes(
+			alTail(params),
+			func() any { if (pt == nil) { return acc }; return alCons(pt, acc) }(),
+		)
+	}
+}
+
+// A header binder that is both a vector length index and an element or ordinary type makes the whole signature
+// unclassifiable (`alien-verify` rejects it), so alien-opt must keep such a def verbatim rather than optimize
+// around an annotation it cannot read. Fails safe: an exhausted scan budget also reports a clash.
+func xaoDefLengthClashP(params any, rawret any, tpset any, aliases any) bool {
+	if ((tpset == nil) || (mapKeys(tpset) == nil)) {
+		return nil
+	} else {
+		tys := xaoTyuseParamTypes(
+			params,
+			func() any { if (rawret == nil) { return nil }; return []any{rawret} }(),
+		)
+		r := xaoTyuseLoop(xaoTyusePush(tys, nil, 0, nil), tpset, aliases, 4096, map[any]any{}, map[any]any{})
+		if (r == nil) {
+			return true
+		} else {
+			return xaoTyuseClashLoop(mapKeys(alHead(r)), alTail(r))
+		}
+	}
+}
+
+// Wave-T12 #4: a singleton symbol literal type `'ok` reads as `(quote ok)`; only a real symbol qualifies, so
+// `'nil`, `'t`, `'3`, `'"s"` and `'(a b)` are not singleton symbol types.
+// local
+func xaoSymLitTypeP(x any) bool {
+	return (pairp(x) &&
+		alTruthy(xaoListLenEq(x, 2)) &&
+		alEq(alHead(x), alSym("quote")) &&
+		alTruthy(xaoNonNilSymP(alHead(alTail(x)))) &&
+		(!(alEq(alHead(alTail(x)), true))) &&
+		(alLen(alStr(alHead(alTail(x)))) > 0))
+}
+
+// A singleton symbol type declares one exact symbol value, so it is legal only in parameter, return, union member
+// and struct or ADT field positions, never nested inside a container type argument.
+// local
+func xaoSymLitTypePosP(intarg any) bool {
+	return ((intarg == nil) || alEq(intarg, alSym("or")) || alEq(intarg, alSym("field")))
+}
+
+// Membership test for one quoted symbol among the remaining members of a union type.
+// local
+func xaoSymLitMemberP(s any, rest any) bool {
+	if (!pairp(rest)) {
+		return nil
+	} else if (alTruthy(xaoSymLitTypeP(alHead(rest))) && alEq(alHead(alTail(alHead(rest))), s)) {
+		return true
+	} else {
+		return xaoSymLitMemberP(s, alTail(rest))
+	}
+}
+
+// Does this union member tree contain a singleton symbol literal? A nested union carrying one cannot be checked
+// for coverage or duplicates by a flat scan, so a union mixing nesting with singletons is treated as malformed.
+// local
+func xaoUnionHasSymLitP(args any, depth int64) bool {
+	if ((!pairp(args)) || (depth >= 16)) {
+		return nil
+	} else if alTruthy(xaoSymLitTypeP(alHead(args))) {
+		return true
+	} else if (pairp(alHead(args)) &&
+		alTruthy(xaoProperListP(alHead(args))) &&
+		alTruthy(xaoNonNilSymP(alHead(alHead(args)))) &&
+		alEqual(stringDowncase(alStr(alHead(alHead(args)))), "or") &&
+		alTruthy(xaoUnionHasSymLitP(alTail(alHead(args)), alWrap((depth + 1))))) {
+		return true
+	} else {
+		return xaoUnionHasSymLitP(alTail(args), depth)
+	}
+}
+
+// A nested union inside a union whose members include singleton symbol literals is rejected, matching the
+// verifier, which only reads a FLAT closed union of singleton symbols.
+// local
+func xaoUnionNestedSymP(args any) bool {
+	if (!pairp(args)) {
+		return nil
+	} else if (pairp(alHead(args)) &&
+		alTruthy(xaoProperListP(alHead(args))) &&
+		alTruthy(xaoNonNilSymP(alHead(alHead(args)))) &&
+		alEqual(stringDowncase(alStr(alHead(alHead(args)))), "or") &&
+		alTruthy(xaoUnionHasSymLitP(alTail(alHead(args)), 0))) {
+		return true
+	} else {
+		return xaoUnionNestedSymP(alTail(args))
+	}
+}
+
+// A union repeating one singleton symbol literal is rejected by the Wave-T12 grammar, so alien-opt treats it as
+// malformed and keeps the declaration verbatim rather than optimizing around it.
+// local
+func xaoOrDupSymLitP(args any) bool {
+	if (!pairp(args)) {
+		return nil
+	} else if (alTruthy(xaoSymLitTypeP(alHead(args))) &&
+		alTruthy(xaoSymLitMemberP(alHead(alTail(alHead(args))), alTail(args)))) {
+		return true
+	} else {
+		return xaoOrDupSymLitP(alTail(args))
+	}
+}
+
+// Wave-T12 #6: every predicate of a refinement type is a contract form, so a non-pair in the predicate tail means
+// the form is an ordinary applied type rather than a refinement.
+// local
+func xaoRefinePredsP(ps any) bool {
+	if (ps == nil) {
+		return true
+	} else if (!pairp(ps)) {
+		return nil
+	} else if (pairp(alHead(ps)) && (!alTruthy(xaoFlFormP(alHead(ps))))) {
+		return xaoRefinePredsP(alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+// A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
+// qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
+// shadow only the declaration whose own target is being read right now, which `visiting` carries: in
+// `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
+// refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
+// local
+func xaoRefineBinderP(b any, curAl any, visiting any) bool {
+	return (alTruthy(xaoNonNilSymP(b)) &&
+		(!(alEq(b, true))) &&
+		(!alTruthy(xaoSymBangP(b))) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(b))
+			return ((alLen(s) > 0) &&
+				(!alTruthy(xaoStrHasSlash(s))) &&
+				(!(alEqual(s, "_"))) &&
+				(!alTruthy(xaoBuiltinTypeNameP(s))) &&
+				(!alTruthy(xaoBuiltinTypeCtorP(s))) &&
+				((curAl == nil) || (!(alHas(curAl, s))) || ((!(visiting == nil)) && alHas(visiting, s))))
+		}()))
+}
+
+// A refinement type expression is `(Base binder pred ...)` of length >= 3; alien-opt recognizes the shape only to
+// accept it, keeps every predicate verbatim and never reasons about any of them.
+// local
+func xaoRefineTypeFormP(expr any, curAl any, visiting any) bool {
+	return (pairp(expr) &&
+		alTruthy(xaoProperListP(expr)) &&
+		(xaoProperListLen(expr) >= 3) &&
+		(xaoProperListLen(alTail(alTail(expr))) <= 64) &&
+		alTruthy(xaoNonNilSymP(alHead(expr))) &&
+		alTruthy(xaoRefineBinderP(alHead(alTail(expr)), curAl, visiting)) &&
+		alTruthy(xaoRefinePredsP(alTail(alTail(expr)))))
+}
+
+// A refinement TYPE is confined to an alias target and to struct or ADT fields. Written directly as a parameter
+// or return type it is shape-identical to a parameterized type application, so alien-verify and alien-lean reject
+// it and alien-opt must treat the def carrying one as unclassifiable and keep it verbatim. No declaration target
+// is being read at a parameter or return position, so no binder is exempt from the shadowing rule here.
+func xaoInlineRefineTypeP(ty any, tpset any, tctx any) bool {
+	al := xaoTctxAliases(tctx)
+	return (pairp(ty) &&
+		alTruthy(xaoProperListP(ty)) &&
+		alTruthy(xaoNonNilSymP(alHead(ty))) &&
+		alTruthy(xaoRefineTypeFormP(ty, al, nil)) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(alHead(ty)))
+			return alAnd(
+				(!(alTruthy(xaoDeclGenericHeadP(s, al)))),
+				func() any {
+					return alOr(xaoRefineBaseKnownP(s, tpset, al), func() any { return xaoBuiltinTypeCtorP(s) })
+				},
+			)
+		}()))
+}
+
+// A refinement rides on a parameter, return or field declaration; a nested container position cannot discharge the
+// predicate, so refinements stay rejected there exactly as a length index is.
+// local
+func xaoRefineTypePosP(intarg any) bool {
+	return ((intarg == nil) || alEq(intarg, alSym("field")))
+}
+
+// A head naming a declared generic alias or nominal type is an ordinary type application with arguments, never a
+// refinement over a 0-arity base.
+// local
+func xaoDeclGenericHeadP(s string, curAl any) bool {
+	return ((!(curAl == nil)) && alHas(curAl, s) && (!(alAt(alGet(curAl, s), 1) == nil)))
+}
+
+// A refinement base is 0-arity: a builtin type name, an in-scope type parameter, or a declared 0-arity alias or
+// nominal type. Anything else is only a base when the file may name user types at all.
+// local
+func xaoRefineBaseKnownP(s string, tpset any, curAl any) bool {
+	return (alTruthy(xaoBuiltinTypeNameP(s)) ||
+		((!(tpset == nil)) && alHas(tpset, s)) ||
+		((!(curAl == nil)) && alHas(curAl, s) && (alAt(alGet(curAl, s), 1) == nil)))
+}
+
+// Every predicate heads with a comparison, boolean or type-test operator. Required only of a refinement over an
+// UNDECLARED user base, where the shape is otherwise indistinguishable from a malformed applied type, so a
+// previously rejected form such as `(MyType a (!vec i64))` keeps failing closed.
+// local
+func xaoRefinePredsStrictP(ps any) bool {
+	if (ps == nil) {
+		return true
+	} else if (!pairp(ps)) {
+		return nil
+	} else if alTruthy(xaoRetPredHeadP(alHead(ps))) {
+		return xaoRefinePredsStrictP(alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+// Guard the refinement reading of an applied form: a known 0-arity base accepts any contract predicate, while an
+// undeclared user base must neither be an expression, effect or definition head nor carry non-predicate arguments.
+// local
+func xaoRefineHeadOkP(s string, tpset any, curAl any) bool {
+	return xaoRefineBaseKnownP(s, tpset, curAl)
 }
 
 // Recognize built-in parameterized type constructors including length-indexed typed vectors.
@@ -1317,7 +1834,10 @@ func xaoTypeExprLoopEffCtx(stk any, tpset any, epset any, allowUser any, aliases
 		if alTruthy(xaoFlFormP(expr)) {
 			return nil
 		} else if (expr == nil) {
-			if (alEq(intarg, alSym("or")) || alEq(intarg, alSym("uarg")) || alEq(intarg, alSym("field"))) {
+			if (alEq(intarg, alSym("or")) ||
+				alEq(intarg, alSym("or-nested")) ||
+				alEq(intarg, alSym("uarg")) ||
+				alEq(intarg, alSym("field"))) {
 				return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 			} else {
 				return nil
@@ -1463,6 +1983,23 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 		} else {
 			return nil
 		}
+	} else if alEqual(s, "quote") {
+		if (alTruthy(xaoSymLitTypePosP(intarg)) && alTruthy(xaoSymLitTypeP(expr))) {
+			return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
+		} else {
+			return nil
+		}
+	} else if (alTruthy(xaoRefineTypePosP(intarg)) &&
+		alTruthy(xaoBuiltinTypeCtorP(s)) &&
+		alTruthy(xaoRefineTypeFormP(expr, curAl, visiting)) &&
+		alTruthy(xaoRefinePredsStrictP(alTail(alTail(expr))))) {
+		return xaoTypeExprLoopEffCtx(
+			alCons([]any{hd, intarg, subst, visiting, depth, curAl}, rem),
+			tpset,
+			epset,
+			allowUser,
+			aliases,
+		)
 	} else if alEqual(s, "!vec") {
 		if ((intarg == nil) && (argc == 1)) {
 			return xaoTypeExprLoopEffCtx(
@@ -1472,7 +2009,10 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 				allowUser,
 				aliases,
 			)
-		} else if ((intarg == nil) && (argc == 2) && alTruthy(xaoValidVecLenP(alHead(alTail(args))))) {
+		} else if ((intarg == nil) &&
+			(argc == 2) &&
+			alTruthy(xaoVecLenCtxP(alHead(alTail(args)), tpset, subst, 0)) &&
+			(!(alTruthy(xaoVecElemLenClashP(alHead(args), alHead(alTail(args))))))) {
 			return xaoTypeExprLoopEffCtx(
 				alCons([]any{alHead(args), true, subst, visiting, depth, curAl}, rem),
 				tpset,
@@ -1496,7 +2036,7 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 			return nil
 		}
 	} else if alTruthy(xaoUniqTypedVecCtorP(s)) {
-		if ((intarg == nil) && (argc == 1) && alTruthy(xaoValidVecLenP(alHead(args)))) {
+		if ((intarg == nil) && (argc == 1) && alTruthy(xaoVecLenCtxP(alHead(args), tpset, subst, 0))) {
 			return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 		} else {
 			return nil
@@ -1510,7 +2050,10 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 				allowUser,
 				aliases,
 			)
-		} else if ((argc == 2) && alTruthy(xaoValidVecLenP(alHead(alTail(args))))) {
+		} else if ((argc == 2) &&
+			alTruthy(xaoVecLenCtxP(alHead(alTail(args)), tpset, subst, 0)) &&
+			alTruthy(xaoVecLenPosOkP(alHead(alTail(args)), intarg)) &&
+			(!(alTruthy(xaoVecElemLenClashP(alHead(args), alHead(alTail(args))))))) {
 			return xaoTypeExprLoopEffCtx(
 				alCons([]any{alHead(args), true, subst, visiting, depth, curAl}, rem),
 				tpset,
@@ -1522,7 +2065,9 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 			return nil
 		}
 	} else if alTruthy(xaoTypedVecCtorP(s)) {
-		if ((argc == 1) && alTruthy(xaoValidVecLenP(alHead(args)))) {
+		if ((argc == 1) &&
+			alTruthy(xaoVecLenCtxP(alHead(args), tpset, subst, 0)) &&
+			alTruthy(xaoVecLenPosOkP(alHead(args), intarg))) {
 			return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 		} else {
 			return nil
@@ -1544,9 +2089,21 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 			return nil
 		}
 	} else if alEqual(s, "or") {
-		if ((argc >= 2) && alTruthy(xaoOrHasNonNilCtxP(args, subst, visiting, depth, curAl))) {
+		if ((argc >= 2) &&
+			((argc <= 512) || (!(alTruthy(xaoUnionHasSymLitP(args, 0))))) &&
+			(!alTruthy(xaoOrDupSymLitP(args))) &&
+			(!alTruthy(xaoUnionNestedSymP(args))) &&
+			alTruthy(xaoOrHasNonNilCtxP(args, subst, visiting, depth, curAl))) {
 			return xaoTypeExprLoopEffCtx(
-				xaoPushTargsCtxAl(reverse(args), alSym("or"), subst, visiting, depth, curAl, rem),
+				xaoPushTargsCtxAl(
+					reverse(args),
+					func() any { if alTruthy(xaoSymLitTypePosP(intarg)) { return alSym("or") }; return alSym("or-nested") }(),
+					subst,
+					visiting,
+					depth,
+					curAl,
+					rem,
+				),
 				tpset,
 				epset,
 				allowUser,
@@ -1639,6 +2196,17 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 		} else {
 			return nil
 		}
+	} else if (alTruthy(xaoRefineTypePosP(intarg)) &&
+		alTruthy(xaoRefineTypeFormP(expr, curAl, visiting)) &&
+		(!(alTruthy(xaoDeclGenericHeadP(s, curAl)))) &&
+		alTruthy(xaoRefineHeadOkP(s, tpset, curAl))) {
+		return xaoTypeExprLoopEffCtx(
+			alCons([]any{hd, intarg, subst, visiting, depth, curAl}, rem),
+			tpset,
+			epset,
+			allowUser,
+			aliases,
+		)
 	} else if ((!(curAl == nil)) && alHas(curAl, s)) {
 		entry := alGet(curAl, s)
 		aparams := alAt(entry, 1)
@@ -2328,6 +2896,8 @@ func xaoOrLooksLikePredLoop(stk any, valEnv any) bool {
 				alTruthy(xaoListLenEq(alTail(e), 2)) &&
 				alTruthy(xaoValidVecLenP(nth(2, e)))) {
 				return xaoOrLooksLikePredLoop(alCons(alHead(alTail(e)), rem), valEnv)
+			} else if alTruthy(xaoSymLitTypeP(e)) {
+				return xaoOrLooksLikePredLoop(rem, valEnv)
 			} else if (alTruthy(xaoRetPredHeadP(e)) ||
 				alTruthy(xaoPureOpP(hd)) ||
 				alTruthy(xaoSpecialOpaqueHeadP(hd)) ||
@@ -2477,7 +3047,9 @@ func xaoSplitRetRefinementWithCtx(rawret any, tpset any, epset any, valEnv any) 
 		(!alTruthy(xaoFlFormP(alHead(alTail(rawret)))))) {
 		t0 := alHead(rawret)
 		p0 := alHead(alTail(rawret))
-		if (symbolp(t0) && (!(t0 == nil))) {
+		if alTruthy(xaoSymLitTypeP(p0)) {
+			return alCons(rawret, nil)
+		} else if (symbolp(t0) && (!(t0 == nil))) {
 			ts := stringDowncase(alStr(t0))
 			if (alEqual(ts, "values") ||
 				alEqual(ts, "fn") ||
@@ -2647,19 +3219,19 @@ func xaoPrefixRetType(prefix any) any {
 
 // Tail-recursive parameter info collector tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 // `int` parameters bind the exact-integer kind and `num` parameters the fail-closed numeric kind, never a fixnum fact.
-func xaoSplitParamInfoLoop(params any, shadow any, iv any, allowBig any, afterRest bool) (any, any) {
+func xaoSplitParamInfoLoop(params any, shadow any, iv any, allowBig any, afterRest bool, aliases any) (any, any) {
 	if (params == nil) {
 		return shadow, iv
 	} else {
 		p := alHead(params)
 		if alTruthy(xaoRestKwP(p)) {
-			return xaoSplitParamInfoLoop(alTail(params), shadow, iv, allowBig, true)
+			return xaoSplitParamInfoLoop(alTail(params), shadow, iv, allowBig, true, aliases)
 		} else {
 			ps := xaoParamSym(p)
 			pt := xaoParamType(p)
-			dk := xaoDeclaredTypeKind(pt)
+			dk := xaoDeclaredTypeKindAl(pt, aliases)
 			if (ps == nil) {
-				return xaoSplitParamInfoLoop(alTail(params), shadow, iv, allowBig, afterRest)
+				return xaoSplitParamInfoLoop(alTail(params), shadow, iv, allowBig, afterRest, aliases)
 			} else {
 				sh1 := alPut(shadow, ps, true)
 				iv1 := func() any {
@@ -2675,15 +3247,21 @@ func xaoSplitParamInfoLoop(params any, shadow any, iv any, allowBig any, afterRe
 						return alDel(iv, ps)
 					}
 				}()
-				return xaoSplitParamInfoLoop(alTail(params), sh1, iv1, allowBig, afterRest)
+				return xaoSplitParamInfoLoop(alTail(params), sh1, iv1, allowBig, afterRest, aliases)
 			}
 		}
 	}
 }
 
+// Extend lexical shadow and known integer/non-int type maps from a defun's parameter list, following declared
+// `(type ...)` aliases so an `int` or `num` parameter spelled through an alias keeps its fail-closed kind.
+func xaoSplitParamInfoAl(params any, shadow any, iv any, allowBig any, aliases any) any {
+	return xaoSplitParamInfoLoop(params, shadow, iv, allowBig, nil, aliases)
+}
+
 // Extend lexical shadow and known integer/non-int type maps from a defun's parameter list (skipping `&rest`).
 func xaoSplitParamInfo(params any, shadow any, iv any, allowBig any) any {
-	return xaoSplitParamInfoLoop(params, shadow, iv, allowBig, nil)
+	return xaoSplitParamInfoLoop(params, shadow, iv, allowBig, nil, nil)
 }
 
 // Return true if a form head introduces a top-level function definition (defun, defun-local, def, def-).
@@ -2930,7 +3508,9 @@ func xaoValidDefParamWithP(p any, tpset any, epset any) bool {
 		alTruthy(xaoProperListP(p)) &&
 		((alHead(p) == nil) || (symbolp(alHead(p)) && (!alTruthy(xaoRestKwP(alHead(p))))))) {
 		n := xaoProperListLen(p)
-		return (((n == 2) || (n == 3)) && alTruthy(xaoTypeExprPWithEff(alHead(alTail(p)), tpset, epset, true)))
+		return (((n == 2) || (n == 3)) &&
+			(!(alTruthy(xaoInlineRefineTypeP(alHead(alTail(p)), tpset, epset)))) &&
+			alTruthy(xaoTypeExprPWithEff(alHead(alTail(p)), tpset, epset, true)))
 	} else {
 		return nil
 	}

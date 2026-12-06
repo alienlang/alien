@@ -131,8 +131,9 @@
     (xan-ids-key (cdr ids) (cons (cat "," (str (car ids))) acc))))
 
 ;; Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind.
-(def xan-st-app (st op-key op arg-ids kind)
-  (let ((key (cat op-key ":" (format-sexp kind) "(" (xan-ids-key arg-ids nil) ")")))
+(def xan-st-app (st op-key op arg-ids kind0)
+  (let* ((kind (xan-t12-term-kind-view kind0))
+         (key (cat op-key ":" (format-sexp kind) "(" (xan-ids-key arg-ids nil) ")")))
     (xan-st-alloc-cached st key (vec 'app op arg-ids kind))))
 
 ;; Check if a state is dead (contradictory under current path hypotheses)
@@ -526,8 +527,9 @@
 
 ;; Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
 ;; binds through its validated shape; trust is tracked on values, never inside type arguments).
-(def xan-unify-one (fty ak0 tp-set bind)
-  (let ((ak (xan-strip-utd ak0)))
+(def xan-unify-one (fty0 ak0 tp-set bind)
+  (let ((ak (xan-strip-utd ak0))
+        (fty (xan-t12-fty-base fty0)))
   (cond
     ((and (symbolp fty) (has tp-set fty))
      (if (has bind fty)
@@ -995,6 +997,8 @@
     ((or (xan-int-k-p k) (eq k 'bool) (eq k 'null) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
          (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec))
      t)
+    ;; A closed singleton symbol union is a symbol at runtime, so it has the same exact equality.
+    ((xan-t12-symset-k-p k) t)
     ;; `num` may hold an IEEE-754 float, so it has no exact mathematical equality.
     ((or (eq k 'float) (eq k 'num) (eq k 'f32vec) (eq k 'f64vec) (eq k 'vec) (eq k 'map) (eq k 'list))
      nil)
@@ -1034,6 +1038,7 @@
 ;; fields and payloads are never checked (NaN, floats, forged slots), so structural equal can be non-reflexive.
 (def xan-kind-runtime-equal-p (k)
   (or (xan-int-k-p k) (eq k 'bool) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
+      (xan-t12-symset-k-p k)
       (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec)))
 
 ;; Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
@@ -1082,7 +1087,7 @@
              (cons (xan-st-add-teq r2 a v2) tacc)
              (xan-st-int-ne-states r2 a v2 facc))))
         ((or (and (or (eq ka 'bool) (eq ka 'null)) (or (eq kb 'bool) (eq kb 'null)))
-             (and (eq ka 'sym) (eq kb 'sym)))
+             (and (eq (xan-t12-sym-view ka) 'sym) (eq (xan-t12-sym-view kb) 'sym)))
          (xan-vc-cond-eq-brs (cdr brs)
            (cons (xan-st-add-teq st0 a v2) tacc)
            (cons (xan-st-add-tne st0 a v2) facc)))
@@ -1100,6 +1105,7 @@
 ;; Return true if a validated kind can never hold runtime nil (so (null x) is always false).
 (def xan-nonnull-validated-kind-p (k)
   (cond
+    ((xan-t12-symset-k-p k) t)
     ((or (xan-int-k-p k) (eq k 'num) (eq k 'float) (eq k 'str) (eq k 'sym) (eq k 'slice) (eq k 'pid)
          (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec) (eq k 'f32vec) (eq k 'f64vec)
          (eq k 'vec) (eq k 'pvec) (eq k 'map) (eq k 'pair) (eq k 'fn))
@@ -1163,6 +1169,7 @@
     ((eq op 'symbolp)
      (cond
        ((eq k 'sym) 'yes)
+       ((xan-t12-symset-k-p k) 'yes)
        ((eq k 'bool) 'maybe)
        (t 'no)))
     ((eq op 'pidp) (if (xan-pid-kind-p k) 'yes 'no))
@@ -1227,6 +1234,7 @@
     ((xan-int-k-p k) 1)
     ((eq k 'str) 2)
     ((eq k 'sym) 3)
+    ((xan-t12-symset-k-p k) 3)
     ((eq k 'float) 4)
     ((xan-pid-kind-p k) 5)
     ((eq k 'slice) 6)
@@ -2171,7 +2179,7 @@
   (if (null fks)
     (cons (reverse acc) st)
     (let* ((fk (car fks))
-           (ar (xan-st-alloc-fresh st (vec 'var "__adt_f" fk))))
+           (ar (xan-st-alloc-fresh st (vec 'var "__adt_f" (xan-t12-term-kind-view fk)))))
       (xan-vc-alloc-adt-fields (cdr pats) (cdr fks) (cdr ar) (cons (car ar) acc)))))
 
 ;; Constrain sizeof(ctor) = 1 + sum(sizeof(adt_field_i)) to enable structural termination proofs.

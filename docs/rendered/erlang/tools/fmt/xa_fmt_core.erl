@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 135 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xaf_ws_p/1, xaf_delim_p/1, xaf_list_len_loop/2, xaf_list_len/1, xaf_rev_append/2, xaf_append/2, xaf_any_p/2, xaf_all_p/2, xaf_spaces_loop/2, xaf_spaces/1, xaf_line_col_loop/3, xaf_line_col/2, xaf_has_nl/1, xaf_trim_right_loop/2, xaf_trim_right/1, xaf_first_nl_pos/1, xaf_lit_p/1, xaf_step_mode/1, xaf_scan_mode/5, xaf_line_has_cmt_loop/5, xaf_has_trailing_line_cmt/1, xaf_find_last_nl/2, xaf_mk_item/3, xaf_item_triv/1, xaf_item_node/1, xaf_item_eol/1, xaf_node_kind/1, xaf_node_start/1, xaf_node_end/1, xaf_node_col/1, xaf_is_sym_node/1, xaf_digits_end/3, xaf_exp_end/3, xaf_atom_is_num_p/1, xaf_bar_name_loop/4, xaf_bar_low/1, xaf_sym_low/1, xaf_list_head_low/1, xaf_skip_lit_loop/5, xaf_scan_eol_cmt/3, xaf_scan_trivia_loop/6, xaf_bare_dot_item_p/1, xaf_dot_penult_p/1, xaf_merge_dot_tail/2, xaf_shebang_end/1, xaf_parse_cst/1, xaf_thread_bad_head_p/1, xaf_is_kw_sym_p/1, xaf_has_kw_arg_p/1, xaf_is_user_mac_p/2, xaf_is_core_fn_p/1, xaf_add_mac_names/3, xaf_collect_mod_macs/2, xaf_collect_export_syms/2, xaf_collect_mod_exports/2, xaf_collect_top_pass1/4, xaf_collect_imports_pass2/3, xaf_collect_scope_types/3, xaf_collect_mod_raw_types/2, xaf_merge_map_keys/3, xaf_bind_imp_types_loop/7, xaf_apply_type_imports/4, xaf_build_mod_type_maps/5, xaf_collect_hdr_evars/2, xaf_collect_evars_items/2, xaf_attach_type_maps/3, xaf_collect_macros_with_mods/2, xaf_collect_macros_with_mmods/2, xaf_collect_macros_loop/2, xaf_push_item_nodes/2, xaf_push_item_nodes_qq/3, xaf_mentions_push_children/3, xaf_mentions_sym_loop/2, xaf_mentions_sym/2, xaf_mentions_any_loop/2, xaf_mentions_any/2, xaf_has_user_mac_call_loop/2, xaf_has_user_mac_call_p/2, xaf_items_have_user_mac_call_p/2, xaf_has_internal_sym_loop/1, xaf_items_have_internal_sym_p/1, xaf_items_mention_sym/2, xaf_pure_atom_p/1, xaf_all_pure_atoms_p/1, xaf_pure_literal_p/1, xaf_node_struct_eq_list/2, xaf_node_struct_eq/2, xaf_bnd_lhs_sym/1, xaf_bnd_plain_sym/1, xaf_bnd_rhs_item/1, xaf_bnd_valid_p/1, xaf_all_bnds_valid_p/1, xaf_par_let_seq_safe_loop/3, xaf_par_let_seq_safe_p/2, xaf_cap_sym_p/1, xaf_is_builtin_type_name_p/1, xaf_bang_type_sym_p/1, xaf_push_type_items/5, xaf_type_alias_arg_top_p/3, xaf_evar_sym_p/2, xaf_node_has_bang_type_loop/5, xaf_lhs_is_uniq_p/2, xaf_bind_params_map/2, xaf_bind_let_bnds_map/2, xaf_bind_bnds_map/2, xaf_strip_blank_triv/2, xaf_prepend_triv_to_item/2, xaf_item_extra_cmts/1, xaf_mk_sym_item/1, xaf_mk_list_node/2, xaf_split_last_loop/2, xaf_item_has_cmts_p/1, xaf_items_have_cmts_p/1, xaf_match_thread_step/4, xaf_pairs_to_step_items/5, xaf_thread_suffix_loop/6, xaf_peel_leaf_safe_sym/2, xaf_maybe_peel_init/4, xaf_match_thread_body/4, xaf_try_thread_letstar/5, xaf_flatten_let_loop/5, xaf_cond_test_safe_p/1, xaf_collect_elseif_loop/3, xaf_try_elseif_to_cond/2, xaf_and_splice_ok_p/1, xaf_and_parts/1, xaf_try_then_guard/2, al_toplevel/0]).
+-export([xaf_ws_p/1, xaf_delim_p/1, xaf_list_len_loop/2, xaf_list_len/1, xaf_rev_append/2, xaf_append/2, xaf_any_p/2, xaf_all_p/2, xaf_spaces_loop/2, xaf_spaces/1, xaf_line_col_loop/3, xaf_line_col/2, xaf_has_nl/1, xaf_trim_right_loop/2, xaf_trim_right/1, xaf_first_nl_pos/1, xaf_lit_p/1, xaf_step_mode/1, xaf_scan_mode/5, xaf_line_has_cmt_loop/5, xaf_has_trailing_line_cmt/1, xaf_find_last_nl/2, xaf_mk_item/3, xaf_item_triv/1, xaf_item_node/1, xaf_item_eol/1, xaf_node_kind/1, xaf_node_start/1, xaf_node_end/1, xaf_node_col/1, xaf_is_sym_node/1, xaf_digits_end/3, xaf_exp_end/3, xaf_atom_is_num_p/1, xaf_bar_name_loop/4, xaf_bar_low/1, xaf_sym_low/1, xaf_list_head_low/1, xaf_skip_lit_loop/5, xaf_scan_eol_cmt/3, xaf_scan_trivia_loop/6, xaf_bare_dot_item_p/1, xaf_dot_penult_p/1, xaf_merge_dot_tail/2, xaf_shebang_end/1, xaf_parse_cst/1, xaf_thread_bad_head_p/1, xaf_is_kw_sym_p/1, xaf_has_kw_arg_p/1, xaf_is_user_mac_p/2, xaf_is_core_fn_p/1, xaf_add_mac_names/3, xaf_collect_mod_macs/2, xaf_collect_export_syms/2, xaf_collect_mod_exports/2, xaf_collect_top_pass1/4, xaf_collect_imports_pass2/3, xaf_collect_scope_types/3, xaf_collect_mod_raw_types/2, xaf_merge_map_keys/3, xaf_bind_imp_types_loop/7, xaf_apply_type_imports/4, xaf_build_mod_type_maps/5, xaf_collect_hdr_evars/2, xaf_collect_evars_items/2, xaf_attach_type_maps/3, xaf_collect_macros_with_mods/2, xaf_collect_macros_with_mmods/2, xaf_collect_macros_loop/2, xaf_push_item_nodes/2, xaf_push_item_nodes_qq/3, xaf_mentions_push_children/3, xaf_mentions_sym_loop/2, xaf_mentions_sym/2, xaf_mentions_any_loop/2, xaf_mentions_any/2, xaf_has_user_mac_call_loop/2, xaf_has_user_mac_call_p/2, xaf_items_have_user_mac_call_p/2, xaf_has_internal_sym_loop/1, xaf_items_have_internal_sym_p/1, xaf_items_mention_sym/2, xaf_pure_atom_p/1, xaf_all_pure_atoms_p/1, xaf_pure_literal_p/1, xaf_node_struct_eq_list/2, xaf_node_struct_eq/2, xaf_bnd_lhs_sym/1, xaf_bnd_plain_sym/1, xaf_bnd_rhs_item/1, xaf_bnd_valid_p/1, xaf_all_bnds_valid_p/1, xaf_par_let_seq_safe_loop/3, xaf_par_let_seq_safe_p/2, xaf_cap_sym_p/1, xaf_is_builtin_type_name_p/1, xaf_bang_type_sym_p/1, xaf_push_type_items/5, xaf_nominal_entry_p/1, xaf_is_singleton_type_p/1, xaf_items_have_singleton_type_p/1, xaf_is_atomic_base_type_p/1, xaf_is_type_ctor_head_p/1, xaf_is_refinement_base_sym_p/2, xaf_is_refinement_type_p/2, xaf_node_over_col_p/3, xaf_type_alias_arg_top_p/3, xaf_evar_sym_p/2, xaf_node_has_bang_type_loop/5, xaf_lhs_is_uniq_p/2, xaf_bind_params_map/2, xaf_bind_let_bnds_map/2, xaf_bind_bnds_map/2, xaf_strip_blank_triv/2, xaf_prepend_triv_to_item/2, xaf_item_extra_cmts/1, xaf_mk_sym_item/1, xaf_mk_list_node/2, xaf_mk_type_or_node/2, xaf_split_last_loop/2, xaf_item_has_cmts_p/1, xaf_items_have_cmts_p/1, xaf_match_thread_step/4, xaf_pairs_to_step_items/5, xaf_thread_suffix_loop/6, xaf_peel_leaf_safe_sym/2, xaf_maybe_peel_init/4, xaf_match_thread_body/4, xaf_try_thread_letstar/5, xaf_flatten_let_loop/5, xaf_cond_test_safe_p/1, xaf_collect_elseif_loop/3, xaf_try_elseif_to_cond/2, xaf_and_splice_ok_p/1, xaf_and_parts/1, xaf_try_then_guard/2, al_toplevel/0]).
 -export_type([xaf_strlist/0, xaf_strset/0, xaf_strmap/0, xaf_parseres/0, xaf_pred/1, xaf_cmp/1]).
 
 %% Shared type aliases for common formatter containers and pure higher-order callbacks.
@@ -1119,13 +1119,20 @@ xaf_collect_scope_types(Items, Owner, Acc) ->
                         );
                         false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")) andalso
                             al_pairp(al_cdr(Xs))) of
-                            true -> Sname = xaf_type_hdr_name(xaf_item_node(al_car(al_cdr(Xs)))),
+                            true -> HdrNd_1 = xaf_item_node(al_car(al_cdr(Xs))),
+                            Sname = xaf_type_hdr_name(HdrNd_1),
+                            Tag = case ((al_at(HdrNd_1, 0) =:= list) andalso
+                                al_pairp(al_at(HdrNd_1, 1)) andalso
+                                al_pairp(al_cdr(al_at(HdrNd_1, 1)))) of
+                                true -> 'nominal-param';
+                                false -> nominal
+                            end,
                             xaf_collect_scope_types(
                                 al_cdr(Items),
                                 Owner,
                                 case ((Sname =:= nil orelse Sname =:= []) orelse maps:is_key(Sname, Acc)) of
                                     true -> Acc;
-                                    false -> al_put(Acc, Sname, nominal)
+                                    false -> al_put(Acc, Sname, Tag)
                                 end
                             );
                             false -> xaf_collect_scope_types(al_cdr(Items), Owner, Acc)
@@ -1822,6 +1829,238 @@ xaf_push_type_items(Items, Tmap, Tps, TopP, Stk) ->
             )
     end.
 
+%% Recognize nominal `struct`/`data` entries (0-arity or parameterized) in a scope type table.
+xaf_nominal_entry_p(Ent) ->
+    ((Ent =:= nominal) orelse (Ent =:= 'nominal-param')).
+
+%% Recognize a singleton symbol literal type (`'ok` or `(quote ok)`).
+xaf_is_singleton_type_p(Nd) ->
+    K = al_at(Nd, 0),
+    case (K =:= quote) of
+        true -> case (al_at(Nd, 1) =:= "'") of
+            true ->
+                xaf_is_sym_node(xaf_item_node(al_at(Nd, 2)));
+            false -> nil
+        end;
+        false -> case (K =:= list) of
+            true -> Items = al_at(Nd, 1),
+            case (is_list(Items) andalso Items =/= []) of
+                true ->
+                    case al_pairp(al_cdr(Items)) of
+                        true ->
+                            case al_null(al_cdr(al_cdr(Items))) of
+                                true ->
+                                    case (xaf_sym_low(xaf_item_node(al_car(Items))) =:= "quote") of
+                                        true ->
+                                            xaf_is_sym_node(xaf_item_node(al_car(al_cdr(Items))));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Check whether any item in a union type arm list is a singleton symbol literal type.
+% -spec xaf_items_have_singleton_type_p(list(list())) -> boolean().
+xaf_items_have_singleton_type_p(Items) ->
+    xaf_any_p(Items, fun(It) -> xaf_is_singleton_type_p(xaf_item_node(It)) end).
+
+%% Recognize built-in non-parameterized atomic base types valid as refinement bases.
+xaf_is_atomic_base_type_p(S) ->
+    ((S =:= "i64") orelse
+        (S =:= "int") orelse
+        (S =:= "fixnum") orelse
+        (S =:= "f64") orelse
+        (S =:= "float") orelse
+        (S =:= "num") orelse
+        (S =:= "number") orelse
+        (S =:= "str") orelse
+        (S =:= "string") orelse
+        (S =:= "bool") orelse
+        (S =:= "boolean") orelse
+        (S =:= "sym") orelse
+        (S =:= "symbol") orelse
+        (S =:= "bytes") orelse
+        (S =:= "slice") orelse
+        (S =:= "any")).
+
+%% Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments).
+xaf_is_type_ctor_head_p(S) ->
+    ((S =:= "?") orelse
+        (S =:= "list") orelse
+        (S =:= "vec") orelse
+        (S =:= "vector") orelse
+        (S =:= "pvec") orelse
+        (S =:= "map") orelse
+        (S =:= "pair") orelse
+        (S =:= "tuple") orelse
+        (S =:= "future") orelse
+        (S =:= "fn") orelse
+        (S =:= "function") orelse
+        (S =:= "values") orelse
+        (S =:= "pid") orelse
+        (S =:= "chan") orelse
+        (S =:= "f64-vec") orelse
+        (S =:= "i64-vec") orelse
+        (S =:= "f32-vec") orelse
+        (S =:= "i32-vec") orelse
+        (S =:= "u8-vec")).
+
+%% Reject parameterized type constructors, keywords, and parameterized user types as refinement bases.
+xaf_is_refinement_base_sym_p(S, Tmap) ->
+    case (not (S =:= nil orelse S =:= [])) of
+        true ->
+            case (al_len(S) > 0) of
+                true ->
+                    case (not (al_at(S, 0) =:= 58)) of
+                        true ->
+                            case (not (al_at(S, 0) =:= 33)) of
+                                true ->
+                                    case (not ((S =:= "or") orelse
+                                        al_truthy(xaf_is_type_ctor_head_p(S)) orelse
+                                        (S =:= "quote") orelse
+                                        (S =:= "quasiquote") orelse
+                                        (S =:= "unquote") orelse
+                                        (S =:= "unquote-splicing") orelse
+                                        (S =:= "struct") orelse
+                                        (S =:= "defstruct") orelse
+                                        (S =:= "data") orelse
+                                        (S =:= "type") orelse
+                                        (S =:= "module") orelse
+                                        (S =:= "import") orelse
+                                        (S =:= "trait") orelse
+                                        (S =:= "impl") orelse
+                                        (S =:= "->") orelse
+                                        (S =:= "nil") orelse
+                                        (S =:= "t") orelse
+                                        (S =:= "_"))) of
+                                        true ->
+                                            case ((not (Tmap =:= nil orelse Tmap =:= [])) andalso maps:is_key(S, Tmap)) of
+                                                true ->
+                                                    Ent = maps:get(S, Tmap, nil),
+                                                    case (Ent =:= nominal) of
+                                                        true -> true;
+                                                        false -> case (Ent =:= 'nominal-param') of
+                                                            true -> nil;
+                                                            false -> (al_len(al_at(Ent, 0)) =:= 0)
+                                                        end
+                                                    end;
+                                                false -> true
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
+%% non-nil symbol binder, and all predicate elements are non-empty pair expressions; unknown imported
+%% heads additionally require the binder to occur in the predicates and reject type-constructor arms.
+xaf_is_refinement_type_p(Nd, Tmap) ->
+    case (al_at(Nd, 0) =:= list) of
+        true ->
+            begin
+                Items = al_at(Nd, 1),
+                case (is_list(Items) andalso Items =/= []) of
+                    true ->
+                        case al_pairp(al_cdr(Items)) of
+                            true ->
+                                case al_pairp(al_cdr(al_cdr(Items))) of
+                                    true ->
+                                        begin
+                                            Base = xaf_item_node(al_car(Items)),
+                                            Binder = xaf_item_node(al_car(al_cdr(Items))),
+                                            Preds = al_cdr(al_cdr(Items)),
+                                            case al_truthy(xaf_is_sym_node(Base)) of
+                                                true ->
+                                                    begin
+                                                        Bs = al_at(Base, 2),
+                                                        case al_truthy(xaf_is_refinement_base_sym_p(Bs, Tmap)) of
+                                                            true ->
+                                                                case al_truthy(xaf_is_sym_node(Binder)) of
+                                                                    true ->
+                                                                        begin
+                                                                            Bnm = al_at(Binder, 2),
+                                                                            case (not (Bnm =:= "nil")) of
+                                                                                true ->
+                                                                                    case (not al_truthy(xaf_is_kw_sym_p(Binder))) of
+                                                                                        true ->
+                                                                                            case al_truthy(xaf_all_p(
+                                                                                                Preds,
+                                                                                                fun(It) -> Pnd = xaf_item_node(It),
+                                                                                                    ((al_at(Pnd, 0) =:= list) andalso al_pairp(al_at(Pnd, 1))) end
+                                                                                            )) of
+                                                                                                true ->
+                                                                                                    case xaf_is_atomic_base_type_p(Bs) of
+                                                                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                                        _ ->
+                                                                                                            case ((not (Tmap =:= nil orelse Tmap =:= [])) andalso maps:is_key(Bs, Tmap)) of
+                                                                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                                                                _ ->
+                                                                                                                    case al_truthy(xaf_items_mention_sym(Preds, Bnm)) of
+                                                                                                                        true ->
+                                                                                                                            xaf_all_p(
+                                                                                                                                Preds,
+                                                                                                                                fun(It_1) -> Ph = xaf_list_head_low(xaf_item_node(It_1)),
+                                                                                                                                    ((Ph =:= nil orelse Ph =:= []) orelse (not al_truthy(xaf_is_type_ctor_head_p(Ph)))) end
+                                                                                                                            );
+                                                                                                                        false -> nil
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end
+                                                    end;
+                                                false -> nil
+                                            end
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
+%% Check whether an untouched single-line CST node extends past the given column budget.
+xaf_node_over_col_p(Nd, Src, Limit) ->
+    St = xaf_node_start(Nd),
+    case (St >= 0) of
+        true ->
+            case (not (Src =:= nil orelse Src =:= [])) of
+                true ->
+                    begin
+                        En = xaf_node_end(Nd),
+                        Col = xaf_node_col(Nd),
+                        Nl = bytes_find_byte(Src, St, 10),
+                        (((Nl < 0) orelse (Nl >= En)) andalso (al_wrap((Col + al_wrap((En - St)))) > Limit))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Return true when a parameterized type alias body can expose a type argument at top-level position.
 xaf_type_alias_arg_top_p(Ebody, Etps, Ntmap) ->
     case al_truthy(xaf_is_sym_node(Ebody)) of
@@ -1834,7 +2073,8 @@ xaf_type_alias_arg_top_p(Ebody, Etps, Ntmap) ->
                     Hs = al_at(Hd, 2),
                     ((Hs =:= "or") orelse
                         ((not al_truthy(xaf_is_builtin_type_name_p(Hs))) andalso
-                            (not ((not (Ntmap =:= nil orelse Ntmap =:= [])) andalso (maps:get(Hs, Ntmap, nil) =:= nominal)))))
+                            (not ((not (Ntmap =:= nil orelse Ntmap =:= [])) andalso
+                                al_truthy(xaf_nominal_entry_p(maps:get(Hs, Ntmap, nil)))))))
             end;
             false -> nil
         end
@@ -1870,7 +2110,7 @@ xaf_node_has_bang_type_loop(Stk, AllTmaps, HasExtImp, Evars, Seen) ->
                         true -> xaf_node_has_bang_type_loop(Rem, AllTmaps, HasExtImp, Evars, Seen);
                         false -> case ((not (Tmap =:= nil orelse Tmap =:= [])) andalso maps:is_key(S, Tmap)) of
                             true -> Ent = maps:get(S, Tmap, nil),
-                            case ((Ent =:= nominal) orelse (al_len(al_at(Ent, 0)) > 0)) of
+                            case (al_truthy(xaf_nominal_entry_p(Ent)) orelse (al_len(al_at(Ent, 0)) > 0)) of
                                 true -> xaf_node_has_bang_type_loop(Rem, AllTmaps, HasExtImp, Evars, Seen);
                                 false ->
                                     Eowner = al_at(Ent, 2),
@@ -1920,65 +2160,74 @@ xaf_node_has_bang_type_loop(Stk, AllTmaps, HasExtImp, Evars, Seen) ->
                                     Hs = al_at(HdNd, 2),
                                     case al_truthy(xaf_bang_type_sym_p(Hs)) of
                                         true -> true;
-                                        false -> case ((Hs =:= "struct") orelse (Hs =:= "fn") orelse (Hs =:= "function")) of
+                                        false -> case ((Hs =:= "struct") orelse (Hs =:= "fn") orelse (Hs =:= "function") orelse (Hs =:= "quote")) of
                                             true -> xaf_node_has_bang_type_loop(Rem, AllTmaps, HasExtImp, Evars, Seen);
-                                            false -> case ((not ((not (Tps =:= nil orelse Tps =:= [])) andalso maps:is_key(Hs, Tps))) andalso
-                                                (not (Tmap =:= nil orelse Tmap =:= [])) andalso
-                                                maps:is_key(Hs, Tmap)) of
-                                                true -> Ent_1 = maps:get(Hs, Tmap, nil),
-                                                case (Ent_1 =:= nominal) of
-                                                    true ->
-                                                        xaf_node_has_bang_type_loop(
-                                                            xaf_push_type_items(Args, Tmap, Tps, nil, Rem),
+                                            false -> case al_truthy(xaf_is_refinement_type_p(Nd, Tmap)) of
+                                                true -> xaf_node_has_bang_type_loop(
+                                                    al_cons(al_vec([HdNd, Tmap, Tps, TopP]), Rem),
+                                                    AllTmaps,
+                                                    HasExtImp,
+                                                    Evars,
+                                                    Seen
+                                                );
+                                                false -> case ((not ((not (Tps =:= nil orelse Tps =:= [])) andalso maps:is_key(Hs, Tps))) andalso
+                                                    (not (Tmap =:= nil orelse Tmap =:= [])) andalso
+                                                    maps:is_key(Hs, Tmap)) of
+                                                    true -> Ent_1 = maps:get(Hs, Tmap, nil),
+                                                    case al_truthy(xaf_nominal_entry_p(Ent_1)) of
+                                                        true ->
+                                                            xaf_node_has_bang_type_loop(
+                                                                xaf_push_type_items(Args, Tmap, Tps, nil, Rem),
+                                                                AllTmaps,
+                                                                HasExtImp,
+                                                                Evars,
+                                                                Seen
+                                                            );
+                                                        false ->
+                                                            Etps = al_at(Ent_1, 0),
+                                                            Ebody = al_at(Ent_1, 1),
+                                                            Eowner_1 = al_at(Ent_1, 2),
+                                                            Ntmap_1 = case (AllTmaps =:= nil orelse AllTmaps =:= []) of
+                                                                true -> Tmap;
+                                                                false -> al_map_get_or(AllTmaps, Eowner_1, Tmap)
+                                                            end,
+                                                            ArgTop = case al_truthy(TopP) of true -> xaf_type_alias_arg_top_p(Ebody, Etps, Ntmap_1); false -> nil end,
+                                                            Rem1 = xaf_push_type_items(Args, Tmap, Tps, ArgTop, Rem),
+                                                            Ckey_1 = (al_str(al_len(Eowner_1)) ++ ":" ++ Eowner_1 ++ ":" ++ al_at(Ent_1, 3)),
+                                                            case maps:is_key(Ckey_1, Seen) of
+                                                                true -> xaf_node_has_bang_type_loop(Rem1, AllTmaps, HasExtImp, Evars, Seen);
+                                                                false ->
+                                                                    xaf_node_has_bang_type_loop(
+                                                                        al_cons(al_vec([Ebody, Ntmap_1, Etps, TopP]), Rem1),
+                                                                        AllTmaps,
+                                                                        HasExtImp,
+                                                                        Evars,
+                                                                        al_put(Seen, Ckey_1, true)
+                                                                    )
+                                                            end
+                                                    end;
+                                                    false -> case (al_truthy(TopP) andalso
+                                                        al_truthy(HasExtImp) andalso
+                                                        (not ((not (Tps =:= nil orelse Tps =:= [])) andalso maps:is_key(Hs, Tps))) andalso
+                                                        (not al_truthy(xaf_is_builtin_type_name_p(Hs)))) of
+                                                        true -> true;
+                                                        false -> xaf_node_has_bang_type_loop(
+                                                            xaf_push_type_items(
+                                                                Args,
+                                                                Tmap,
+                                                                Tps,
+                                                                case (Hs =:= "or") of
+                                                                    true -> TopP;
+                                                                    false -> nil
+                                                                end,
+                                                                Rem
+                                                            ),
                                                             AllTmaps,
                                                             HasExtImp,
                                                             Evars,
                                                             Seen
-                                                        );
-                                                    false ->
-                                                        Etps = al_at(Ent_1, 0),
-                                                        Ebody = al_at(Ent_1, 1),
-                                                        Eowner_1 = al_at(Ent_1, 2),
-                                                        Ntmap_1 = case (AllTmaps =:= nil orelse AllTmaps =:= []) of
-                                                            true -> Tmap;
-                                                            false -> al_map_get_or(AllTmaps, Eowner_1, Tmap)
-                                                        end,
-                                                        ArgTop = case al_truthy(TopP) of true -> xaf_type_alias_arg_top_p(Ebody, Etps, Ntmap_1); false -> nil end,
-                                                        Rem1 = xaf_push_type_items(Args, Tmap, Tps, ArgTop, Rem),
-                                                        Ckey_1 = (al_str(al_len(Eowner_1)) ++ ":" ++ Eowner_1 ++ ":" ++ al_at(Ent_1, 3)),
-                                                        case maps:is_key(Ckey_1, Seen) of
-                                                            true -> xaf_node_has_bang_type_loop(Rem1, AllTmaps, HasExtImp, Evars, Seen);
-                                                            false ->
-                                                                xaf_node_has_bang_type_loop(
-                                                                    al_cons(al_vec([Ebody, Ntmap_1, Etps, TopP]), Rem1),
-                                                                    AllTmaps,
-                                                                    HasExtImp,
-                                                                    Evars,
-                                                                    al_put(Seen, Ckey_1, true)
-                                                                )
-                                                        end
-                                                end;
-                                                false -> case (al_truthy(TopP) andalso
-                                                    al_truthy(HasExtImp) andalso
-                                                    (not ((not (Tps =:= nil orelse Tps =:= [])) andalso maps:is_key(Hs, Tps))) andalso
-                                                    (not al_truthy(xaf_is_builtin_type_name_p(Hs)))) of
-                                                    true -> true;
-                                                    false -> xaf_node_has_bang_type_loop(
-                                                        xaf_push_type_items(
-                                                            Args,
-                                                            Tmap,
-                                                            Tps,
-                                                            case (Hs =:= "or") of
-                                                                true -> TopP;
-                                                                false -> nil
-                                                            end,
-                                                            Rem
-                                                        ),
-                                                        AllTmaps,
-                                                        HasExtImp,
-                                                        Evars,
-                                                        Seen
-                                                    )
+                                                        )
+                                                    end
                                                 end
                                             end
                                         end
@@ -2175,6 +2424,10 @@ xaf_mk_sym_item(Name) ->
 %% Create a synthetic list CST node (start=-1) that will be formatted by the emitter.
 xaf_mk_list_node(Items, Trail) ->
     al_vec([list, Items, Trail, -1, -1, -1]).
+
+%% Create a synthetic type-position singleton `(or ...)` list node tagged for 88-column layout.
+xaf_mk_type_or_node(Items, Trail) ->
+    al_vec([list, Items, Trail, -1, -1, -1, 'type-or']).
 
 %% Split a non-empty list into its leading prefix elements and its final element.
 % -spec xaf_split_last_loop(list(A), list(A)) -> any().

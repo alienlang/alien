@@ -1188,8 +1188,8 @@
          (r2 (xa-be-wasm-op (nth 0 args) 127 nil fx (cdr r1) (car r1))))
     (cons (xa-be-wasm-set dn vt fx (xa-obj-wasm-select (car r2))) (cdr r2))))
 
-;; Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
-(def xa-be-wasm-emit-fma (ins fx mc acc)
+;; Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`.
+(def xa-be-wasm-emit-fma-ex (ins neg-b-p fx mc acc)
   (let* ((args (xa-air-inst-args ins))
          (d (car (xa-air-inst-dsts ins)))
          (f32p (equal (xa-be-wasm-tyname (xa-air-v-dst-type d)) "f32"))
@@ -1197,11 +1197,16 @@
          (r0 (xa-be-wasm-op (nth 0 args) vt nil fx mc acc))
          (a0 (if f32p (cons 187 (car r0)) (car r0)))
          (r1 (xa-be-wasm-op (nth 1 args) vt nil fx (cdr r0) a0))
-         (a1 (if f32p (cons 187 (car r1)) (car r1)))
+         (a1a (if f32p (cons 187 (car r1)) (car r1)))
+         (a1 (if neg-b-p (cons 154 a1a) a1a))
          (r2 (xa-be-wasm-op (nth 2 args) vt nil fx (cdr r1) a1))
          (a2 (if f32p (cons 187 (car r2)) (car r2)))
          (a3 (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_wasm_fma" mc)) a2)))
     (cons (xa-be-wasm-set (xa-air-v-dst-name d) vt fx (if f32p (cons 182 a3) a3)) (cdr r2))))
+
+;; Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
+(def xa-be-wasm-emit-fma (ins fx mc acc)
+  (xa-be-wasm-emit-fma-ex ins nil fx mc acc))
 
 ;; Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address.
 (def xa-be-wasm-emit-sym-addr (ins fx mc acc)
@@ -1315,6 +1320,7 @@
       ("l.fmul" (xa-be-wasm-fbin ins 162 148 fx mc acc))
       ("l.fdiv" (xa-be-wasm-fbin ins 163 149 fx mc acc))
       ("l.fma" (xa-be-wasm-emit-fma ins fx mc acc))
+      ("l.fmsub" (xa-be-wasm-emit-fma-ex ins t fx mc acc))
       ("l.fcmp" (xa-be-wasm-fcmp ins fx mc acc))
       (("l.zext" "l.sext" "l.trunc" "l.bitcast" "l.not" "l.neg" "l.clz" "l.ctz" "l.popcnt" "l.bswap"
         "l.fsqrt" "l.cvt.i64.f64" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32")

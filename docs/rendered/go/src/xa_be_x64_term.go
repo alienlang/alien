@@ -3110,22 +3110,37 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 					} else {
 						ipos := alWrap((bstart + alWrap((2 * alWrap((i + 1))))))
 						st1 := func() any {
-							if ((c0 == 108) && (c2 == 102) && alEqual(opstr, "l.fma")) {
+							if ((c0 == 108) && (c2 == 102) && (alEqual(opstr, "l.fma") || alEqual(opstr, "l.fmsub"))) {
 								args := xaAirInstArgs(ins)
 								d0 := alHead(xaAirInstDsts(ins))
 								d0Xloc := xaBeX64VregLoc(xaAirVDstName(d0), alAt(ctx, 2), alAt(ctx, 3), alAt(ctx, 4))
-								return xaBeX64EmitFma(
-									d0Xloc,
-									xaAirVDstType(d0),
-									nth(0, args),
-									nth(1, args),
-									nth(2, args),
-									alAt(ctx, 2),
-									alAt(ctx, 3),
-									alAt(ctx, 4),
-									alAt(ctx, 1),
-									st,
-								)
+								if alEqual(opstr, "l.fmsub") {
+									return xaBeX64EmitFmsub(
+										d0Xloc,
+										xaAirVDstType(d0),
+										nth(0, args),
+										nth(1, args),
+										nth(2, args),
+										alAt(ctx, 2),
+										alAt(ctx, 3),
+										alAt(ctx, 4),
+										alAt(ctx, 1),
+										st,
+									)
+								} else {
+									return xaBeX64EmitFma(
+										d0Xloc,
+										xaAirVDstType(d0),
+										nth(0, args),
+										nth(1, args),
+										nth(2, args),
+										alAt(ctx, 2),
+										alAt(ctx, 3),
+										alAt(ctx, 4),
+										alAt(ctx, 1),
+										st,
+									)
+								}
 							} else {
 								return xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2)
 							}

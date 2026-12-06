@@ -16,12 +16,16 @@ typedef struct {
     AmViewKind kind;
     uint32_t parent_id, children[AM_MOCK_MAX_CHILDREN], child_count;
     int32_t x_q4,y_q4,w_q4,h_q4;
-    int32_t props[AM_PROP_SCROLL_CONTENT_H + 1U];
+    int32_t props[AM_PROP_SHEET_DETENT + 1U];
     /* Legacy counter-smoke aliases retained for source compatibility. */
     int32_t bg_rgba, fg_rgba, font_size_q4, enabled;
     uint8_t text[AM_MOCK_MAX_TEXT], placeholder[AM_MOCK_MAX_TEXT];
     uint16_t text_len, placeholder_len;
-    uint32_t handlers[AM_EV_KIND_MAX + 1U], handler_epoch[AM_EV_KIND_MAX + 1U];
+    uint8_t native_kind[AM_NATIVE_KIND_MAX_BYTES + 1U];
+    uint16_t native_kind_len;
+    uint8_t native_config[128U];
+    uint16_t native_config_len;
+    uint32_t handlers[AM_EV_KIND_MAX_UI + 1U], handler_epoch[AM_EV_KIND_MAX_UI + 1U];
     uint32_t tap_handler_id, tap_view_epoch;
     uint32_t list_id,total,first,end,scroll_gen,jump_seq;
     uint64_t bind_incarnation;

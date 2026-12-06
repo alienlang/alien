@@ -806,7 +806,7 @@ func xarRenderCaseIf(kvar any, clauses any, mode any, lvl any, env any, stbl any
 				tail := func() any { if alTruthy(first) { return xarEmitRetStr("None", mode, lvl, lang) }; return alCat(pad, "else:\n", xarEmitRetStr("None", mode, alWrap((lvl + 1)), lang)) }()
 				return bytesConcat(reverse(alCons(tail, acc)))
 			} else {
-				tail := func() any { if alTruthy(first) { return xarEmitRetStr(xarLitNil(lang), mode, lvl, lang) }; return alCat(pad, "} else {\n", xarEmitRetStr(xarLitNil(lang), mode, alWrap((lvl + 1)), lang), pad, "}\n") }()
+				tail := func() any { if alTruthy(first) { return xarEmitRetStr(xarT12CaseFallback(lang), mode, lvl, lang) }; return alCat(pad, "} else {\n", xarEmitRetStr(xarT12CaseFallback(lang), mode, alWrap((lvl + 1)), lang), pad, "}\n") }()
 				return bytesConcat(reverse(alCons(tail, acc)))
 			}
 		} else if (alTruthy(first) || alEqual(lang, "py")) {
@@ -1804,7 +1804,9 @@ func xarOuterTpset(otps any, onames any, kw any, tpset any) any {
 // scopes and bounds those enclosing type parameters without declaring them on this definition.
 func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any, lang any) any {
 	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
-	tparams, evars := xarPartitionTparams(tparams0)
+	tparamsAll, evars := xarPartitionTparams(tparams0)
+	lenvs := xarT12LenTparams(form, tparamsAll)
+	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarEnvKw(env0)
@@ -1819,7 +1821,7 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 	outer := func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__outer_tparams") }()
 	otps := xarTparamStrs(outer, nil)
 	onames := func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__outer_tp_names") }()
-	tpset := xarOuterTpset(otps, onames, kw, tpset0)
+	tpset := xarT12TpsetWithLens(xarOuterTpset(otps, onames, kw, tpset0), lenvs)
 	stblIn := func() any { if (outer == nil) { return stbl }; return alDel(alDel(stbl, "__outer_tparams"), "__outer_tp_names") }()
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 	bounds := xarTparamBounds(tparams, cmap, nil)

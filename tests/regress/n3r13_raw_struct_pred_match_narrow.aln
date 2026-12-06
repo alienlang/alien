@@ -43,7 +43,8 @@
 (def ret-pvec ((x any)) -> (pvec i64)
   (dyn-id x))
 
-;; Verifies subtag-exact struct predicates, match narrowing, vec-set widening, and pvec return guards.
+;; Verifies subtag-exact struct predicates, match narrowing, vec-set widening, and pvec return guards. Every
+;; `vec-set` goes through `dyn-id`: Wave-T12 seals writes into a statically typed struct or ADT value.
 (def main () -> any !try
   (let* ((rf (make-Rf2 1.5 2.5))
          (ri (make-Ri2 10 20))
@@ -55,8 +56,8 @@
          (forge-ri-bad (dyn-id (vec '__struct_ri2 "oops" 20)))
          (widened-rf (vec-set (dyn-id rf) 1 "w"))
          (widened-ri (vec-set (dyn-id ri) 1 "w"))
-         (kept-rf (vec-set rf 1 9.5))
-         (kept-ri (vec-set ri 1 30))
+         (kept-rf (vec-set (dyn-id rf) 1 9.5))
+         (kept-ri (vec-set (dyn-id ri) 1 30))
          (pv (pvec-push (pvec-empty) 42))
          (forge-pv (dyn-id (vec '__pvec 0 5 nil (vec 1 2)))))
     (list

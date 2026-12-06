@@ -1,5 +1,6 @@
 ;; regress: modes=o1,o2,gc64k
-;; Regression: mistyped struct vec-set widens to vec (kind=13) and is rejected statically in -O1 and -O2.
+;; Regression: a mistyped struct vec-set is rejected statically in -O1 and -O2; since Wave-T12 every direct
+;; vec-set into a typed struct value is sealed, so the seal rejects it before the field type is checked.
 (struct Acct (bal i64) (own str))
 
 (def bad ((a Acct)) -> i64

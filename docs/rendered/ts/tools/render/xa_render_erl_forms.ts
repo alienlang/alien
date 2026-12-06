@@ -116,14 +116,16 @@ export function xarErlHasAnyTypeP(ptypes: unknown): unknown {
 /** Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks. */
 export function xarErlRenderDefun(form: unknown, isLocal: unknown, isMacro: unknown, env0: unknown, stbl: unknown, doc: unknown, annotate: unknown): unknown {
   const [_fnSym, rawFn, tparams0] = xarSplitFnHdr(head(tail(form)));
-  const [tparams, evars] = xarPartitionTparams(tparams0);
+  const [tparamsAll, evars] = xarPartitionTparams(tparams0);
+  const lenvs = xarT12LenTparams(form, tparamsAll);
+  const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
   const params = head(tail(tail(form)));
   const rest = tail(tail(tail(form)));
   const kw = xarErlEnvKw(env0);
   const cm = xarErlEnvCurmod(env0);
   const fnName = xarErlFlatFnName(rawFn, cm, kw, stbl);
   const modCtx = xarEnvToModCtx(xarEnvWithMod(xarEnvEmpty("py"), cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)));
-  const tpset = ((tparams === null) ? null : xarTparamStrsToSet(tparams, new Map()));
+  const tpset = xarT12TpsetWithLens(((tparams === null) ? null : xarTparamStrsToSet(tparams, new Map())), lenvs);
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
   const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(form) : "");
@@ -801,9 +803,14 @@ export function xarErlRenderTypeAlias(form: unknown, env: unknown, stbl: unknown
   const tvars = xarErlAliasTparamsVars(tparams, targetTy, null);
   const rhs = xarErlRenderType(targetTy, env, stblTp, tpset);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(form) : "");
+  const note = (
+    al_truthy(xarT12RefineP(targetTy, stbl, xarEnvToModCtx(env)))
+      ? ("% " + xarT12RefineNote(targetTy) + "\n")
+      : ""
+  );
   const spos = ((stbl === null) ? null : stbl.get("__erl_safe_pos"));
   const pfx = (((!(spos === null)) && spos.has(posKey)) ? "-type " : "%% -type ");
-  return (ann + doc + pfx + tatom + "(" + stringJoin(tvars, ", ") + ") :: " + rhs + ".\n\n");
+  return (ann + doc + note + pfx + tatom + "(" + stringJoin(tvars, ", ") + ") :: " + rhs + ".\n\n");
 }
 
 /** Apply (import ...) to Erlang env */

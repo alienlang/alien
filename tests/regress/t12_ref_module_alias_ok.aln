@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: a module-scoped refined alias desugars after module qualification, so an exported
+;; `net/Port` refines the parameters of its own module's functions.
+(module net
+  (export Port mk)
+  (type Port (i64 p (and (>= p 1) (<= p 65535))))
+  (def mk ((x Port)) -> Port x))
+(import net)
+(def main () -> (list i64) (list (net/mk 80) (net/mk 8080)))

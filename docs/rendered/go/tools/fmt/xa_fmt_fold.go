@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -838,9 +838,11 @@ func xafTypeHdrTparams(nd any) any {
 	}
 }
 
-// Recognize built-in, `!Type`, compound, or type-parameter annotations in struct field specs.
+// Recognize built-in, `!Type`, singleton, compound, or type-parameter annotations in struct field specs.
 func xafIsBuiltinTypeNodeP(nd any, tparams any) any {
 	if alEq(alAt(nd, 0), alSym("list")) {
+		return true
+	} else if alTruthy(xafIsSingletonTypeP(nd)) {
 		return true
 	} else if alTruthy(xafIsSymNode(nd)) {
 		s := alAt(nd, 2)
@@ -1443,7 +1445,7 @@ func xafT2StaticTypeItemsOkP(items any, fctx any) any {
 }
 
 // Verify that a Tier-2 template static type CST node (lambda return type or typed binder annotation)
-// is purely static (no `,`, `,@`, `` ` ``, `'`, `(quote ...)`, or `x#`) and has no module-unsafe symbols.
+// is purely static (allowing singleton `'sym` types, rejecting `,`, `,@`, `` ` ``, or `x#`) and module-safe.
 func xafT2StaticTypeOkP(nd any, fctx any) any {
 	if (!(xafUnqInner(nd) == nil)) {
 		return nil
@@ -1454,7 +1456,15 @@ func xafT2StaticTypeOkP(nd any, fctx any) any {
 	} else if alTruthy(xafHasTrailingHashNodeP(nd)) {
 		return nil
 	} else if alEq(alAt(nd, 0), alSym("quote")) {
-		return nil
+		return alAnd(
+			alEqual(alAt(nd, 1), "'"),
+			func() any {
+				return func() any {
+					inner := xafItemNode(alAt(nd, 2))
+					return alAnd(xafIsSymNode(inner), func() any { return (!alTruthy(xafHasTrailingHashNodeP(inner))) })
+				}()
+			},
+		)
 	} else if alEq(alAt(nd, 0), alSym("atom")) {
 		if alTruthy(xafIsSymNode(nd)) {
 			return (!(alTruthy(xafTmplSymModUnsafeP(alAt(nd, 2), fctx))))
@@ -1463,7 +1473,21 @@ func xafT2StaticTypeOkP(nd any, fctx any) any {
 		}
 	} else if alEq(alAt(nd, 0), alSym("list")) {
 		if alEqual(xafListHeadLow(nd), "quote") {
-			return nil
+			xs := alAt(nd, 1)
+			return alAnd(
+				pairp(alTail(xs)),
+				func() any {
+					return alAnd(
+						(alTail(alTail(xs)) == nil),
+						func() any {
+							return func() any {
+								inner := xafItemNode(alHead(alTail(xs)))
+								return alAnd(xafIsSymNode(inner), func() any { return (!alTruthy(xafHasTrailingHashNodeP(inner))) })
+							}()
+						},
+					)
+				},
+			)
 		} else {
 			return xafT2StaticTypeItemsOkP(alAt(nd, 1), fctx)
 		}
@@ -3262,7 +3286,437 @@ func xafDefunHeadP(name any) any {
 		alEqual(name, "defun-local"))
 }
 
-// Transform top-level or direct `(module ...)` declaration items, preserving `(type ...)` aliases untouched.
+// Mark single-line predicate list items that exceed the column budget as synthetic so the emitter wraps them.
+// local
+func xafMarkOverColItems(items any, src any, limit any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(items)
+		nd := xafItemNode(it)
+		it2 := func() any {
+			if (alEq(alAt(nd, 0), alSym("list")) &&
+				pairp(alAt(nd, 1)) &&
+				pairp(alTail(alAt(nd, 1))) &&
+				alTruthy(xafNodeOverColP(nd, src, limit))) {
+				return xafItemWithNode(it, xafMkListNode(alAt(nd, 1), alAt(nd, 2)))
+			} else {
+				return it
+			}
+		}()
+		return xafMarkOverColItems(alTail(items), src, limit, alCons(it2, acc))
+	}
+}
+
+// Transform predicate expressions inside a refinement type `(Base b p1 p2 ...)` using ordinary expression rules.
+// local
+func xafXformRefinementType(nd any, items any, bound any, flags any, src any) (any, any) {
+	baseIt := alHead(items)
+	bIt := alHead(alTail(items))
+	preds := alTail(alTail(items))
+	bnm := alAt(xafItemNode(bIt), 2)
+	pbound := alPut(bound, bnm, true)
+	pflags := []any{alAt(flags, 0), alAt(flags, 1), alAt(flags, 2), alAt(flags, 3), nil, nil}
+	pchg, preds2 := xafXformItems(preds, pbound, pflags)
+	over := alAnd((!alTruthy(pchg)), func() any { return xafNodeOverColP(nd, src, 88) })
+	if (alTruthy(pchg) || alTruthy(over)) {
+		preds3 := func() any { if alTruthy(over) { return xafMarkOverColItems(preds2, src, 88, nil) }; return preds2 }()
+		return true, xafMkListNode(alCons(baseIt, alCons(bIt, preds3)), alAt(nd, 2))
+	} else {
+		return nil, nd
+	}
+}
+
+// Transform a list of sibling type-expression items, preserving unchanged items verbatim.
+// local
+func xafXformTypeItems(items any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (items == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		it := alHead(items)
+		nd := xafItemNode(it)
+		if alEq(alAt(nd, 0), alSym("list")) {
+			chg, nd2 := xafXformTypeNode(nd, bound, flags)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+			return xafXformTypeItems(
+				alTail(items),
+				bound,
+				flags,
+				alCons(it2, acc),
+				alOr(anyChg, func() any { return chg }),
+			)
+		} else {
+			return xafXformTypeItems(alTail(items), bound, flags, alCons(it, acc), anyChg)
+		}
+	}
+}
+
+// Transform parameter and return types inside a `(fn (A ...) R [eff])` function type.
+// local
+func xafXformFnType(nd any, items any, bound any, flags any) any {
+	pIt := alHead(alTail(items))
+	pNd := xafItemNode(pIt)
+	rest := alTail(alTail(items))
+	pchg, pIt2 := func() any {
+	if alEq(alAt(pNd, 0), alSym("list")) {
+		c, ps2 := xafXformTypeItems(alAt(pNd, 1), bound, flags, nil, nil)
+		if alTruthy(c) {
+			return alValues(true, xafItemWithNode(pIt, xafMkListNode(ps2, alAt(pNd, 2))))
+		} else {
+			return alValues(nil, pIt)
+		}
+	} else {
+		return alValues(nil, pIt)
+	}
+}()
+	rchg, rest2 := func() any {
+	if pairp(rest) {
+		c, r2 := xafXformTypeNode(xafItemNode(alHead(rest)), bound, flags)
+		if alTruthy(c) {
+			return alValues(true, alCons(xafItemWithNode(alHead(rest), r2), alTail(rest)))
+		} else {
+			return alValues(nil, rest)
+		}
+	} else {
+		return alValues(nil, rest)
+	}
+}()
+	return xafRetListIf(
+		alOr(pchg, func() any { return rchg }),
+		alCons(alHead(items), alCons(pIt2, rest2)),
+		alAt(nd, 2),
+		nd,
+	)
+}
+
+// Transform a type expression: format refinement predicates and wrap over-wide singleton unions at 88 cols.
+// local
+func xafXformTypeNode(nd any, bound any, flags any) (any, any) {
+	if (alTruthy(alAt(flags, 5)) || (!(alEq(alAt(nd, 0), alSym("list"))))) {
+		return nil, nd
+	} else {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return nil, nd
+		} else {
+			tmap := alGet(bound, "__xaf_types__")
+			src := alGet(bound, "__xaf_src__")
+			hdIt := alHead(items)
+			hn := xafSymLow(xafItemNode(hdIt))
+			if alTruthy(xafIsRefinementTypeP(nd, tmap)) {
+				return xafXformRefinementType(nd, items, bound, flags, src)
+			} else if (alEqual(hn, "or") && pairp(alTail(items))) {
+				chg, args2 := xafXformTypeItems(alTail(items), bound, flags, nil, nil)
+				newArgs := func() any { if alTruthy(chg) { return args2 }; return alTail(items) }()
+				hasSing := xafItemsHaveSingletonTypeP(newArgs)
+				wrapP := alAnd(
+					(!alTruthy(chg)),
+					func() any {
+						return alAnd(
+							pairp(alTail(alTail(items))),
+							func() any {
+								return alAnd(hasSing, func() any { return xafNodeOverColP(nd, src, 88) })
+							},
+						)
+					},
+				)
+				if (alTruthy(chg) || alTruthy(wrapP)) {
+					return true, func() any { if alTruthy(hasSing) { return xafMkTypeOrNode(alCons(hdIt, newArgs), alAt(nd, 2)) }; return xafMkListNode(alCons(hdIt, newArgs), alAt(nd, 2)) }()
+				} else {
+					return nil, nd
+				}
+			} else if ((alEqual(hn, "fn") || alEqual(hn, "function")) && pairp(alTail(items))) {
+				return xafXformFnType(nd, items, bound, flags)
+			} else if alEqual(hn, "quote") {
+				return nil, nd
+			} else {
+				chg, args2 := xafXformTypeItems(alTail(items), bound, flags, nil, nil)
+				return xafRetListIf(chg, alCons(hdIt, args2), alAt(nd, 2), nd)
+			}
+		}
+	}
+}
+
+// Transform the RHS type of a top-level or module `(type Name RHS)` alias declaration.
+func xafXformTypeDeclNode(nd any, bound any, flags any) (any, any) {
+	if (alTruthy(alAt(flags, 5)) ||
+		(!(alEq(alAt(nd, 0), alSym("list")))) ||
+		(!(xafListLen(alAt(nd, 1)) == 3))) {
+		return nil, nd
+	} else {
+		items := alAt(nd, 1)
+		hdrNd := xafItemNode(alHead(alTail(items)))
+		rhsIt := nth(2, items)
+		b1 := func() any {
+			if (alEq(alAt(hdrNd, 0), alSym("list")) && pairp(alAt(hdrNd, 1)) && pairp(alTail(alAt(hdrNd, 1)))) {
+				return alPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(
+					alTail(alAt(hdrNd, 1)),
+					alMapGetOr(bound, "__xaf_fn_tparams__", map[any]any{}),
+				))
+			} else {
+				return bound
+			}
+		}()
+		chg, rhs2 := xafXformTypeNode(xafItemNode(rhsIt), b1, flags)
+		return xafRetListIf(
+			chg,
+			[]any{alHead(items), alHead(alTail(items)), xafItemWithNode(rhsIt, rhs2)},
+			alAt(nd, 2),
+			nd,
+		)
+	}
+}
+
+// Transform the type annotation inside a single `(var Type)` binder item when present.
+// local
+func xafXformTypedBinderItem(it any, bound any, flags any) (any, any) {
+	nd := xafItemNode(it)
+	if (alEq(alAt(nd, 0), alSym("list")) &&
+		alTruthy(func() any {
+			xs := alAt(nd, 1)
+			return alAnd(
+				pairp(xs),
+				func() any {
+					return alAnd(
+						pairp(alTail(xs)),
+						func() any {
+							return alAnd((alTail(alTail(xs)) == nil), func() any { return xafIsSymNode(xafItemNode(alHead(xs))) })
+						},
+					)
+				},
+			)
+		}())) {
+		xs := alAt(nd, 1)
+		tyIt := alHead(alTail(xs))
+		chg, ty2 := xafXformTypeNode(xafItemNode(tyIt), bound, flags)
+		if alTruthy(chg) {
+			return true, xafItemWithNode(it, xafMkListNode([]any{alHead(xs), xafItemWithNode(tyIt, ty2)}, alAt(nd, 2)))
+		} else {
+			return nil, it
+		}
+	} else {
+		return nil, it
+	}
+}
+
+// Transform type annotations across a list of parameter or `bind` binder items.
+// local
+func xafXformTypedBindersLoop(items any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (items == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		chg, it2 := xafXformTypedBinderItem(alHead(items), bound, flags)
+		return xafXformTypedBindersLoop(
+			alTail(items),
+			bound,
+			flags,
+			alCons(it2, acc),
+			alOr(anyChg, func() any { return chg }),
+		)
+	}
+}
+
+// Transform type annotations inside a parenthesized parameter or `bind` binder list node.
+// local
+func xafXformTypedBindersNode(nd any, bound any, flags any) (any, any) {
+	if (!(alEq(alAt(nd, 0), alSym("list")))) {
+		return nil, nd
+	} else {
+		chg, xs2 := xafXformTypedBindersLoop(alAt(nd, 1), bound, flags, nil, nil)
+		return xafRetListIf(chg, xs2, alAt(nd, 2), nd)
+	}
+}
+
+// Detect whether a return-type CST node contains a singleton union or refinement under the active scope `tmap`.
+// local
+func xafTypeHasWrapP(nd any, tmap any) any {
+	if (!(alEq(alAt(nd, 0), alSym("list")))) {
+		return nil
+	} else {
+		items := alAt(nd, 1)
+		if (items == nil) {
+			return nil
+		} else {
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if (alEqual(hn, "or") &&
+				pairp(alTail(items)) &&
+				alTruthy(xafItemsHaveSingletonTypeP(alTail(items)))) {
+				return true
+			} else if alTruthy(xafIsRefinementTypeP(nd, tmap)) {
+				return true
+			} else {
+				return xafAnyP(
+					alTail(items),
+					func(it any) any {
+						return xafTypeHasWrapP(xafItemNode(it), tmap)
+					},
+				)
+			}
+		}
+	}
+}
+
+// Tag the `->` atom of a rebuilt `def`/`lambda` return header when its return type follows the 88-col budget.
+// local
+func xafTagT12RetHdr(hdr any, tmap any) any {
+	if (pairp(hdr) &&
+		pairp(alTail(hdr)) &&
+		alEqual(xafSymLow(xafItemNode(alHead(hdr))), "->") &&
+		alTruthy(xafTypeHasWrapP(xafItemNode(alHead(alTail(hdr))), tmap))) {
+		aIt := alHead(hdr)
+		aNd := xafItemNode(aIt)
+		tagged := []any{
+			alSym("atom"),
+			alAt(aNd, 1),
+			alAt(aNd, 2),
+			alAt(aNd, 3),
+			alAt(aNd, 4),
+			alAt(aNd, 5),
+			alAt(aNd, 6),
+			alSym("t12-ret"),
+		}
+		return alCons(xafItemWithNode(aIt, tagged), alTail(hdr))
+	} else {
+		return hdr
+	}
+}
+
+// Test whether a declaration head (`struct`/`defstruct`/`data`) is shadowed by a local binder or top-level def.
+// local
+func xafDeclShadowedP(hn string, bound map[any]any) bool {
+	return ((!(alGet(bound, hn) == nil)) ||
+		alTruthy(func() any {
+			ls := alGet(bound, "__xaf_ldef_set__")
+			return ((!(ls == nil)) && alHas(ls, hn))
+		}()))
+}
+
+// Transform the return type inside an optional `(-> RetType [!caps])` header list.
+// local
+func xafXformRetHdr(hdr any, bound any, flags any) (any, any) {
+	if (pairp(hdr) && pairp(alTail(hdr)) && alEqual(xafSymLow(xafItemNode(alHead(hdr))), "->")) {
+		rIt := alHead(alTail(hdr))
+		chg, r2 := xafXformTypeNode(xafItemNode(rIt), bound, flags)
+		if alTruthy(chg) {
+			return true, alCons(alHead(hdr), alCons(xafItemWithNode(rIt, r2), alTail(alTail(hdr))))
+		} else {
+			return nil, hdr
+		}
+	} else {
+		return nil, hdr
+	}
+}
+
+// Transform field type annotations inside a `struct` or `data` variant field list.
+// local
+func xafXformStructFields(fields any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (fields == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		chg, it2 := xafXformTypedBinderItem(alHead(fields), bound, flags)
+		return xafXformStructFields(
+			alTail(fields),
+			bound,
+			flags,
+			alCons(it2, acc),
+			alOr(anyChg, func() any { return chg }),
+		)
+	}
+}
+
+// Transform field type annotations inside a `struct`/`defstruct` declaration without touching field names.
+// local
+func xafXformStructForm(nd any, items any, bound any, flags any) (any, any) {
+	if ((alTail(items) == nil) || (alTail(alTail(items)) == nil)) {
+		return nil, nd
+	} else {
+		hdrNd := xafItemNode(alHead(alTail(items)))
+		fields := alTail(alTail(items))
+		b1 := func() any {
+			if (alEq(alAt(hdrNd, 0), alSym("list")) && pairp(alAt(hdrNd, 1)) && pairp(alTail(alAt(hdrNd, 1)))) {
+				return alPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(
+					alTail(alAt(hdrNd, 1)),
+					alMapGetOr(bound, "__xaf_fn_tparams__", map[any]any{}),
+				))
+			} else {
+				return bound
+			}
+		}()
+		if ((alTail(fields) == nil) &&
+			alTruthy(func() any {
+				f0 := xafItemNode(alHead(fields))
+				return (alEq(alAt(f0, 0), alSym("list")) &&
+					pairp(alAt(f0, 1)) &&
+					alEq(alAt(xafItemNode(alHead(alAt(f0, 1))), 0), alSym("list")))
+			}())) {
+			f0It := alHead(fields)
+			f0Nd := xafItemNode(alHead(fields))
+			chg, fs2 := xafXformStructFields(alAt(f0Nd, 1), b1, flags, nil, nil)
+			return xafRetListIf(
+				chg,
+				[]any{
+					alHead(items),
+					alHead(alTail(items)),
+					xafItemWithNode(f0It, xafMkListNode(fs2, alAt(f0Nd, 2))),
+				},
+				alAt(nd, 2),
+				nd,
+			)
+		} else {
+			chg, fs2 := xafXformStructFields(fields, b1, flags, nil, nil)
+			return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), fs2)), alAt(nd, 2), nd)
+		}
+	}
+}
+
+// Transform payload field types across all variants of a `data` declaration.
+// local
+func xafXformDataVariants(vars any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (vars == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		it := alHead(vars)
+		vnd := xafItemNode(it)
+		if (alEq(alAt(vnd, 0), alSym("list")) && pairp(alAt(vnd, 1)) && pairp(alTail(alAt(vnd, 1)))) {
+			xs := alAt(vnd, 1)
+			chg, fs2 := xafXformStructFields(alTail(xs), bound, flags, nil, nil)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, xafMkListNode(alCons(alHead(xs), fs2), alAt(vnd, 2))) }; return it }()
+			return xafXformDataVariants(
+				alTail(vars),
+				bound,
+				flags,
+				alCons(it2, acc),
+				alOr(anyChg, func() any { return chg }),
+			)
+		} else {
+			return xafXformDataVariants(alTail(vars), bound, flags, alCons(it, acc), anyChg)
+		}
+	}
+}
+
+// Transform variant field type annotations inside a `data` ADT declaration.
+// local
+func xafXformDataForm(nd any, items any, bound any, flags any) (any, any) {
+	if ((alTail(items) == nil) || (alTail(alTail(items)) == nil)) {
+		return nil, nd
+	} else {
+		hdrNd := xafItemNode(alHead(alTail(items)))
+		b1 := func() any {
+			if (alEq(alAt(hdrNd, 0), alSym("list")) && pairp(alAt(hdrNd, 1)) && pairp(alTail(alAt(hdrNd, 1)))) {
+				return alPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(
+					alTail(alAt(hdrNd, 1)),
+					alMapGetOr(bound, "__xaf_fn_tparams__", map[any]any{}),
+				))
+			} else {
+				return bound
+			}
+		}()
+		chg, vs2 := xafXformDataVariants(alTail(alTail(items)), b1, flags, nil, nil)
+		return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), vs2)), alAt(nd, 2), nd)
+	}
+}
+
+// Transform top-level or direct `(module ...)` declaration items, formatting `(type ...)` RHS refinements and unions.
 func xafXformDeclItems(items any, bound any, flags any, acc any, anyChg any) (any, any) {
 	if (items == nil) {
 		return anyChg, reverse(acc)
@@ -3270,7 +3724,15 @@ func xafXformDeclItems(items any, bound any, flags any, acc any, anyChg any) (an
 		it := alHead(items)
 		nd := xafItemNode(it)
 		if alEqual(xafListHeadLow(nd), "type") {
-			return xafXformDeclItems(alTail(items), bound, flags, alCons(it, acc), anyChg)
+			chg, nd2 := xafXformTypeDeclNode(nd, bound, flags)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+			return xafXformDeclItems(
+				alTail(items),
+				bound,
+				flags,
+				alCons(it2, acc),
+				alOr(anyChg, func() any { return chg }),
+			)
 		} else {
 			chg, nd2 := xafXformNode(nd, bound, flags)
 			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
@@ -3298,7 +3760,22 @@ func xafXformScopeItems(items any, bound any, flags any, mmods any, mexports any
 			b2 := alPut(bound, "__xaf_fold_ctx__", fctx2)
 			return xafXformScopeItems(alTail(items), b2, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
 		} else if alEqual(name, "type") {
-			return xafXformScopeItems(alTail(items), bound, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
+			if alTruthy(alAt(flags, 5)) {
+				return xafXformScopeItems(alTail(items), bound, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
+			} else {
+				chg, nd2 := xafXformTypeDeclNode(nd, bound, flags)
+				it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+				return xafXformScopeItems(
+					alTail(items),
+					bound,
+					flags,
+					mmods,
+					mexports,
+					aconf,
+					alCons(it2, acc),
+					alOr(anyChg, func() any { return chg }),
+				)
+			}
 		} else if (alTruthy(alAt(flags, 5)) && (!alTruthy(xafDefunHeadP(name)))) {
 			return xafXformScopeItems(alTail(items), bound, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
 		} else {
@@ -3318,7 +3795,7 @@ func xafXformScopeItems(items any, bound any, flags any, mmods any, mexports any
 	}
 }
 
-// Transform RHS expressions of `let`/`let*`/`par-let` bindings under the appropriate parallel or sequential scope.
+// Transform typed LHS annotations and RHS expressions of `let`/`let*`/`par-let` bindings under lexical scope.
 func xafXformLetBnds(bitems any, evalBound any, curBound any, seqP any, flags any, acc any, anyChg any) (any, any, any) {
 	if (bitems == nil) {
 		return anyChg, reverse(acc), curBound
@@ -3349,21 +3826,34 @@ func xafXformLetBnds(bitems any, evalBound any, curBound any, seqP any, flags an
 			tag := func() any { if (alEq(alAt(lhsNd, 0), alSym("list")) && alTruthy(xafLhsIsUniqP(lhsNd, curBound))) { return alSym("uniq") }; return true }()
 			eb := func() any { if alTruthy(seqP) { return curBound }; return evalBound }()
 			nb := func() any { if (nm == nil) { return curBound }; return alPut(curBound, nm, tag) }()
-			if alEq(alAt(rhsNd, 0), alSym("list")) {
-				chg, rhs2 := xafXformNode(rhsNd, eb, flags)
-				bi2 := func() any { if alTruthy(chg) { return xafItemWithNode(bi, xafMkListNode([]any{lhsIt, xafItemWithNode(rhsIt, rhs2)}, alAt(bnd, 2))) }; return bi }()
-				return xafXformLetBnds(
-					alTail(bitems),
-					evalBound,
-					nb,
-					seqP,
-					flags,
-					alCons(bi2, acc),
-					alOr(anyChg, func() any { return chg }),
-				)
-			} else {
-				return xafXformLetBnds(alTail(bitems), evalBound, nb, seqP, flags, alCons(bi, acc), anyChg)
-			}
+			lchg, lhsIt2 := xafXformTypedBinderItem(lhsIt, eb, flags)
+			rchg, rhs2 := func() any { if alEq(alAt(rhsNd, 0), alSym("list")) { return xafXformNode(rhsNd, eb, flags) }; return alValues(nil, rhsNd) }()
+			chg := alOr(lchg, func() any { return rchg })
+			bi2 := func() any {
+				if alTruthy(chg) {
+					return xafItemWithNode(
+						bi,
+						xafMkListNode(
+							[]any{
+								lhsIt2,
+								func() any { if alTruthy(rchg) { return xafItemWithNode(rhsIt, rhs2) }; return rhsIt }(),
+							},
+							alAt(bnd, 2),
+						),
+					)
+				} else {
+					return bi
+				}
+			}()
+			return xafXformLetBnds(
+				alTail(bitems),
+				evalBound,
+				nb,
+				seqP,
+				flags,
+				alCons(bi2, acc),
+				alOr(anyChg, func() any { return chg }),
+			)
 		} else {
 			return xafXformLetBnds(alTail(bitems), evalBound, curBound, seqP, flags, alCons(bi, acc), anyChg)
 		}
@@ -3689,10 +4179,28 @@ func xafSkipDefunContracts(rest any, acc any) (any, any) {
 	}
 }
 
-// Transform only the member definitions (`def`, `def-`, `defun`, `defun-local` with a body, fixed-arity or
-// rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
+// Transform parameter and return type annotations inside a bodyless trait method declaration.
 // local
-func xafXformTraitMembers(items any, bound any, flags any, acc any, anyChg any) (any, any) {
+func xafXformTraitMethodDecl(nd any, bound any, flags any) (any, any) {
+	xs := alAt(nd, 1)
+	if ((alTail(xs) == nil) || (!(alEq(alAt(xafItemNode(alHead(alTail(xs))), 0), alSym("list"))))) {
+		return nil, nd
+	} else {
+		pchg, ps2 := xafXformTypedBindersNode(xafItemNode(alHead(alTail(xs))), bound, flags)
+		hchg, rest2 := xafXformRetHdr(alTail(alTail(xs)), bound, flags)
+		return xafRetListIf(
+			alOr(pchg, func() any { return hchg }),
+			alCons(alHead(xs), alCons(func() any { if alTruthy(pchg) { return xafItemWithNode(alHead(alTail(xs)), ps2) }; return alHead(alTail(xs)) }(), rest2)),
+			alAt(nd, 2),
+			nd,
+		)
+	}
+}
+
+// Transform member definitions (`def`, `def-`, `defun`, `defun-local`) and bodyless `trait` method type
+// signatures while leaving `impl` non-def forms untouched.
+// local
+func xafXformTraitMembers(items any, isTrait any, bound any, flags any, acc any, anyChg any) (any, any) {
 	if (items == nil) {
 		return anyChg, reverse(acc)
 	} else {
@@ -3710,18 +4218,30 @@ func xafXformTraitMembers(items any, bound any, flags any, acc any, anyChg any) 
 				)
 			},
 		)
-		if (defp == nil) {
-			return xafXformTraitMembers(alTail(items), bound, flags, alCons(it, acc), anyChg)
-		} else {
+		if alTruthy(defp) {
 			chg, nd2 := xafXformNode(nd, bound, flags)
 			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
 			return xafXformTraitMembers(
 				alTail(items),
+				isTrait,
 				bound,
 				flags,
 				alCons(it2, acc),
 				alOr(anyChg, func() any { return chg }),
 			)
+		} else if (alTruthy(isTrait) && (!(xs == nil))) {
+			chg, nd2 := xafXformTraitMethodDecl(nd, bound, flags)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+			return xafXformTraitMembers(
+				alTail(items),
+				isTrait,
+				bound,
+				flags,
+				alCons(it2, acc),
+				alOr(anyChg, func() any { return chg }),
+			)
+		} else {
+			return xafXformTraitMembers(alTail(items), isTrait, bound, flags, alCons(it, acc), anyChg)
 		}
 	}
 }
@@ -3747,7 +4267,7 @@ func xafXformTraitImplForm(nd any, hn any, items any, bound any, flags any) any 
 			return bound
 		}
 	}()
-	chg, ms := xafXformTraitMembers(members, b0, flags, nil, nil)
+	chg, ms := xafXformTraitMembers(members, alEqual(hn, "trait"), b0, flags, nil, nil)
 	return xafRetListIf(chg, alCons(alHead(items), xafAppend(hdr, ms)), alAt(nd, 2), nd)
 }
 
@@ -3781,11 +4301,9 @@ func xafSkipHeadP(hn string, c0 int64) bool {
 	case 117:
 		return (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing"))
 	case 100:
-		return (alEqual(hn, "defmacro") || alEqual(hn, "defstruct") || alEqual(hn, "data"))
+		return alEqual(hn, "defmacro")
 	case 95:
 		return alEqual(hn, "__xa_vec_lit")
-	case 115:
-		return alEqual(hn, "struct")
 	case 101:
 		return (alEqual(hn, "export") || alEqual(hn, "extern-c") || alEqual(hn, "export-c"))
 	case 105:
@@ -3840,11 +4358,12 @@ func xafBindParamSpec(nd any, bmap any) any {
 	}
 }
 
-// Transform a `def`/`def-`/`defun`/`defun-local` body after binding its type parameters and params.
+// Transform a `def`/`def-`/`defun`/`defun-local` parameter types, return type, and body after binding tparams/params.
 // local
 func xafXformDefunForm(nd any, items any, bound any, flags any) any {
 	hdrNd := xafItemNode(alHead(alTail(items)))
-	pNd := xafItemNode(nth(2, items))
+	pIt := nth(2, items)
+	pNd := xafItemNode(pIt)
 	b1 := func() any {
 		if (alEq(alAt(hdrNd, 0), alSym("list")) && pairp(alAt(hdrNd, 1)) && pairp(alTail(alAt(hdrNd, 1)))) {
 			return alPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(
@@ -3856,12 +4375,14 @@ func xafXformDefunForm(nd any, items any, bound any, flags any) any {
 		}
 	}()
 	b2 := xafBindParamSpec(pNd, b1)
+	pchg, pNd2 := xafXformTypedBindersNode(pNd, b1, flags)
 	hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(items))))
+	hchg, hdr2 := xafXformRetHdr(hdr, b1, flags)
 	ctrs, body := xafSkipDefunContracts(rest1, nil)
-	chg, body2 := xafXformItems(body, b2, flags)
+	bchg, body2 := xafXformItems(body, b2, flags)
 	return xafRetListIf(
-		chg,
-		alCons(alHead(items), alCons(alHead(alTail(items)), alCons(nth(2, items), xafAppend(hdr, xafAppend(ctrs, body2))))),
+		alOr(pchg, func() any { return alOr(hchg, func() any { return bchg }) }),
+		alCons(alHead(items), alCons(alHead(alTail(items)), alCons(func() any { if alTruthy(pchg) { return xafItemWithNode(pIt, pNd2) }; return pIt }(), xafAppend(xafTagT12RetHdr(hdr2, alGet(b1, "__xaf_types__")), xafAppend(ctrs, body2))))),
 		alAt(nd, 2),
 		nd,
 	)
@@ -3890,16 +4411,18 @@ func xafXformModuleForm(nd any, items any, bound any, flags any) any {
 	}
 }
 
-// Transform a `(mv-let ...)` or `(bind ...)` form, extending bound with its value binders for the body.
+// Transform a `(mv-let ...)` or `(bind ...)` form, formatting typed binders and extending bound for the body.
 // local
 func xafXformMvletForm(nd any, items any, bound any, flags any) any {
-	vitems := alAt(xafItemNode(alHead(alTail(items))), 1)
-	b2 := xafBindParamsMap(vitems, bound)
+	vIt := alHead(alTail(items))
+	vNd := xafItemNode(vIt)
+	b2 := xafBindParamsMap(alAt(vNd, 1), bound)
+	vchg, vNd2 := xafXformTypedBindersNode(vNd, bound, flags)
 	chg1, p2 := xafXformNode(xafItemNode(nth(2, items)), bound, flags)
 	chg2, bd2 := xafXformItems(alTail(alTail(alTail(items))), b2, flags)
 	return xafFinishListNode(
-		alOr(chg1, func() any { return chg2 }),
-		alCons(alHead(items), alCons(alHead(alTail(items)), alCons(xafItemWithNode(nth(2, items), p2), bd2))),
+		alOr(vchg, func() any { return alOr(chg1, func() any { return chg2 }) }),
+		alCons(alHead(items), alCons(func() any { if alTruthy(vchg) { return xafItemWithNode(vIt, vNd2) }; return vIt }(), alCons(func() any { if alTruthy(chg1) { return xafItemWithNode(nth(2, items), p2) }; return nth(2, items) }(), bd2))),
 		alAt(nd, 2),
 		nd,
 		bound,
@@ -3939,6 +4462,28 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 							(xafListLen(items) >= 4) &&
 							alTruthy(xafParamSpecNodeP(xafItemNode(nth(2, items))))) {
 							return xafXformDefunForm(nd, items, bound, flags)
+						} else if alEqual(hn, "defstruct") {
+							if alTruthy(xafDeclShadowedP(hn, bound)) {
+								return alValues(nil, nd)
+							} else {
+								return xafXformStructForm(nd, items, bound, flags)
+							}
+						} else if alEqual(hn, "data") {
+							if alTruthy(xafDeclShadowedP(hn, bound)) {
+								return alValues(nil, nd)
+							} else {
+								return xafXformDataForm(nd, items, bound, flags)
+							}
+						} else {
+							return xafXformCallDefault(nd, items, bound, flags)
+						}
+					case 115:
+						if alEqual(hn, "struct") {
+							if alTruthy(xafDeclShadowedP(hn, bound)) {
+								return alValues(nil, nd)
+							} else {
+								return xafXformStructForm(nd, items, bound, flags)
+							}
 						} else {
 							return xafXformCallDefault(nd, items, bound, flags)
 						}
@@ -3969,12 +4514,20 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 						} else if (alEqual(hn, "lambda") &&
 							(xafListLen(items) >= 3) &&
 							alTruthy(xafParamSpecNodeP(xafItemNode(alHead(alTail(items)))))) {
-							b2 := xafBindParamSpec(xafItemNode(alHead(alTail(items))), bound)
+							pIt := alHead(alTail(items))
+							pNd := xafItemNode(pIt)
+							b2 := xafBindParamSpec(pNd, bound)
+							pchg, pNd2 := xafXformTypedBindersNode(pNd, bound, flags)
 							lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+							hchg, lhdr2 := xafXformRetHdr(lhdr, bound, flags)
 							chg, bd2 := xafXformItems(lbody, b2, flags)
+							any_2 := alOr(pchg, func() any { return alOr(hchg, func() any { return chg }) })
 							return xafFinishListNode(
-								chg,
-								alCons(alHead(items), alCons(alHead(alTail(items)), xafAppend(lhdr, bd2))),
+								any_2,
+								alCons(alHead(items), alCons(func() any { if alTruthy(pchg) { return xafItemWithNode(pIt, pNd2) }; return pIt }(), xafAppend(
+									func() any { if alTruthy(any_2) { return xafTagT12RetHdr(lhdr2, alGet(bound, "__xaf_types__")) }; return lhdr2 }(),
+									bd2,
+								))),
 								alAt(nd, 2),
 								nd,
 								bound,

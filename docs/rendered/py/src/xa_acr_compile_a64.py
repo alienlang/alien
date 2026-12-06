@@ -894,7 +894,10 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
         if (nth(0, ver) is None):
             raise RuntimeError(("acr-compile-a64: optional AIR verification failed: " + xa_be_a64_join_errs(nth(1, ver))))
         else:
-            cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b)
+            cmod0p = xa_be_a64_cmod_with_lse(
+                xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b),
+                xa_be_a64_cli_lse_p()
+            )
             f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None)
             ra_tgt = xa_air_ra_target_a64()
             sv_m = xa_be_a64_compute_sv_lbls(user_lfuncs, fn_lbl_map)
@@ -1085,7 +1088,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
         True,
         True,
         o2_p,
-        xa_mt_opts_mk(td1, True, lib_p1, pfx, None, None)
+        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, True, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p())
     )
     top_fn = nth(0, s1)
     fn_lbl_map0 = nth(1, s1)
@@ -1181,8 +1184,17 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
                 xa_obj_a64_rt_tramps(pthread_p, (lib_p1 if al_truthy(lib_p1) else has_ffi)),
                 tail(pswap)
             )
-            exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None)
-            cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map)
+            exp_ir = xa_obj_a64_emit_tramps_indexed(
+                exps,
+                pfx,
+                td1,
+                fn_lbl_map,
+                lib_p1,
+                None,
+                xa_be_a64_use_lse_p(cmod0b),
+                None
+            )
+            cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p1, td1, fn_lbl_map, xa_be_a64_use_lse_p(cmod0b))
             sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs)
             main_ir0 = (None if al_truthy(lib_p1) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
             entry_ir = (xa_acr_lib_shutdown_gate_a64(True, xa_be_a64_emit_lib_lifecycle_wrappers(pfx), None) if al_truthy(lib_p1) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))

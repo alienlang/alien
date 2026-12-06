@@ -1241,6 +1241,7 @@ def xav_air_op_rows() -> list[Any]:
         ["l.fdiv", 2, 2, None],
         ["l.fsqrt", 1, 1, None],
         ["l.fma", 3, 3, None],
+        ["l.fmsub", 3, 3, None],
         ["l.fcmp", 2, 3, None],
         ["l.fence", 0, 1, None],
         ["l.fp.get", 0, 0, True],
@@ -1317,7 +1318,6 @@ def xav_air_op_rows() -> list[Any]:
         ["v.fma", 3, 3, None],
         ["v.broadcast", 1, 2, None],
         ["v.cmpeq", 2, 2, None],
-        ["v.cmpgt", 2, 2, None],
         ["v.movemask", 1, 2, None],
         ["v.reduce", 1, 3, None],
         ["v.widen", 1, 2, None],
@@ -1523,7 +1523,6 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "ffi-free-buf",
         "ffi-memcpy",
         "ffi-memset",
-        "ffi-parse-f64-to",
         "ffi-parse-i64-to",
         "ffi-scan-copy-json-str",
         "ffi-skip-json-ws",
@@ -2502,7 +2501,8 @@ def xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiSt
         al_equal(op, "l.fmul") or
         al_equal(op, "l.fdiv") or
         al_equal(op, "l.fsqrt") or
-        al_equal(op, "l.fma")):
+        al_equal(op, "l.fma") or
+        al_equal(op, "l.fmsub")):
         return al_or(
             xav_air_dst1_err(dsts, "float", op),
             lambda: xav_air_opnds_in_err(args, d0, val_ty, op, 0)
@@ -2775,7 +2775,6 @@ def xav_air_v_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrM
         al_equal(op, "v.mul") or
         al_equal(op, "v.fma") or
         al_equal(op, "v.cmpeq") or
-        al_equal(op, "v.cmpgt") or
         al_equal(op, "v.or")):
         return al_or(
             xav_air_dst1_err(dsts, "vec", op),

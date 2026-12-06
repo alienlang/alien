@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 934 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 933 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2944,8 +2944,6 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![6, 6, "rt_ffi_scan_copy_json_str", "ffi"]
     } else if (hn == "ffi-parse-i64-to") {
         vec![5, 5, "rt_ffi_parse_i64_to", "ffi"]
-    } else if (hn == "ffi-parse-f64-to") {
-        vec![5, 5, "rt_ffi_parse_f64_to", "ffi"]
     } else if (hn == "ffi-read-f64-vec") {
         vec![2, 2, "rt_ffi_read_f64_vec", "ffi"]
     } else if (hn == "ffi-read-f64-vec-into!") {
@@ -3483,14 +3481,20 @@ pub fn xa_air_l_emit_tup_retguard(v: Val, n: Val, bok0: Val, bfail: Val, st: Val
     let trr = xa_air_l_guard_fail_blk("tgtr_", bfail, tail(okr));
     let bok = head(okr);
     let btr = head(trr);
-    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr));
-    let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
-    let vvr = xa_air_l_emit1("tgv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", "vec"]]], st2);
-    let lnr = xa_air_l_emit1("tgln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 3]], tail(vvr));
-    let lck = xa_air_l_emit1("tglk", "b1", "l.eq", vec![vec![sym("var"), head(lnr)], vec![sym("imm-i"), n]], tail(lnr));
-    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), bok, btr), tail(lck));
-    let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
-    cons(head(vvr), __th_2)
+    if n.is_none() {
+        let __th_1 = xa_air_l_emit_plain_vec_guard_br(v, bok, btr, tail(trr));
+        let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
+        cons(v, __th_2)
+    } else {
+        let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr));
+        let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
+        let vvr = xa_air_l_emit1("tgv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", "vec"]]], st2);
+        let lnr = xa_air_l_emit1("tgln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(vvr)], vec![sym("imm-i"), 3]], tail(vvr));
+        let lck = xa_air_l_emit1("tglk", "b1", "l.eq", vec![vec![sym("var"), head(lnr)], vec![sym("imm-i"), n]], tail(lnr));
+        let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), bok, btr), tail(lck));
+        let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
+        cons(head(vvr), __th_2)
+    }
 }
 
 /// Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
@@ -10671,11 +10675,15 @@ pub fn xa_air_l_vn_pfx_p(s: Val, p: Val) -> Val {
 /// Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 /// when the suffix is not a decimal count.
 pub fn xa_air_l_vn_mk(kind: Val, ns: Val) -> Val {
-    let n = xa_air_l_parse_uint(ns);
-    if n.is_none() {
-        None
+    if al_truthy(&(xa_vecn_sym_suffix_p(ns))) {
+        cons(kind, None)
     } else {
-        cons(kind, n)
+        let n = xa_air_l_parse_uint(ns);
+        if n.is_none() {
+            None
+        } else {
+            cons(kind, n)
+        }
     }
 }
 
@@ -10725,6 +10733,8 @@ pub fn xa_air_l_cmod_prim_guard_expr(var_sym: Val, pt: Val) -> Val {
         vec![sym("__xa_b_stringp"), var_sym]
     } else if (pt == "sym") {
         vec![sym("__xa_b_symbolp"), var_sym]
+    } else if al_truthy(&(xa_sym_lit_p(pt))) {
+        xa_sym_guard_ast(var_sym, xa_sym_lit_name(pt))
     } else if (pt == "pair") {
         vec![sym("__xa_b_pairp"), var_sym]
     } else if (pt == "list") {
@@ -10764,20 +10774,22 @@ pub fn xa_air_l_cmod_prim_guard_expr(var_sym: Val, pt: Val) -> Val {
 pub fn xa_air_l_cmod_struct_guard_nonopt(var_sym: Val, pt: Val, cmod: Val) -> Val {
     if (!stringp(pt)) {
         None
+    } else if al_truthy(&(xa_sym_lit_p(pt))) {
+        xa_sym_guard_ast(var_sym, xa_sym_lit_name(pt))
     } else if (!xa_air_l_vn_spec(pt).is_none()) {
         let sp = xa_air_l_vn_spec(pt);
         if (head(sp) == "vec") {
-            vec![
-                sym("and"),
+            xa_vecn_guard_and_len(
                 vec![sym("__xa_plain_vec_p"), var_sym],
-                vec![sym("__xa_b_fx="), vec![sym("__xa_b_vec-len"), var_sym], tail(sp)]
-            ]
+                vec![sym("__xa_b_vec-len"), var_sym],
+                tail(sp)
+            )
         } else {
-            vec![
-                sym("and"),
+            xa_vecn_guard_and_len(
                 xa_air_l_cmod_prim_guard_expr(var_sym, head(sp)),
-                vec![sym("__xa_b_fx="), vec![sym("__xa_b_len"), var_sym], tail(sp)]
-            ]
+                vec![sym("__xa_b_len"), var_sym],
+                tail(sp)
+            )
         }
     } else if ((pt.len() >= 5) &&
         ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "tup:")) {
@@ -11082,7 +11094,8 @@ pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Vec<Val>, rptypes: Vec<Val>,
     } else {
         let p = head(rparams);
         let pt = head(rptypes);
-        let g = xa_air_l_cmod_struct_guard_expr(p, pt, cmod);
+        let g0 = xa_air_l_cmod_struct_guard_expr(p, pt, cmod);
+        let g = xa_vecn_join_guard(g0, xa_vecn_param_len_guard(p, pt, tail(rparams), tail(rptypes)));
         let nbody = if g.is_none() {
             body
         } else {
@@ -11201,6 +11214,8 @@ pub fn xa_air_l_cmod_type_sym_name(tc: Val, allowbig: Val) -> Val {
         "i64"
     } else if (!xa_air_l_vn_spec(tc).is_none()) {
         None
+    } else if al_truthy(&(xa_sym_lit_p(tc))) {
+        None
     } else if stringp(tc) {
         if (((tc.len() >= 7) &&
                 ((&tc[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) ||
@@ -11284,6 +11299,8 @@ pub fn xa_air_l_cmod_struct_ret_guard_nonopt(pt: Val, cmod: Val) -> Val {
         let sp = xa_air_l_vn_spec(pt);
         if (head(sp) == "vec") {
             vec![sym("tup"), tail(sp)]
+        } else if tail(sp).is_none() {
+            xa_air_l_cmod_guard_kind_str(head(sp))
         } else {
             vec![sym("tvec"), head(sp), tail(sp)]
         }
@@ -11402,7 +11419,12 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
         let ptypes = (if fthit.is_none() { None } else { head(tail(fthit)) });
         let rtype = (if fthit.is_none() { 0 } else { tail(tail(fthit)) });
         let sguard = xa_air_l_cmod_struct_ret_guard(rtype, cmod);
-        let guard_p = xa_air_l_cmod_has_struct_param_p(ptypes, cmod);
+        let symret = if sguard.is_none() {
+            xa_air_l_cmod_struct_guard_expr(sym("__air_ret"), rtype, cmod)
+        } else {
+            None
+        };
+        let guard_p = (if (!symret.is_none()) { true } else { xa_air_l_cmod_has_struct_param_p(ptypes, cmod) });
         let rename_p = (if al_truthy(&(guard_p)) { xa_air_l_cmod_any_reserved_param_p(oparams0) } else { None });
         let params0 = if al_truthy(&(rename_p)) {
             xa_air_l_cmod_guard_fresh_params(oparams0, 0, None)
@@ -11422,12 +11444,13 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
         };
         let use_params = head(tr);
         let body3 = tail(tr);
+        let body3r = xa_vecn_wrap_ret_guards(body3, rtype, symret, use_params, ptypes, cmod);
         let body4 = if (!al_truthy(&(guard_p))) {
-            body3
+            body3r
         } else {
             {
                 let rp = xa_air_l_cmod_rev_param_types(use_params, ptypes, None, None);
-                xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
+                xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), body3r, cmod)
             }
         };
         let body = xa_air_l_strip_contracts(body4);
@@ -11480,7 +11503,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
                     xa_air_l_cmod_uniq_params(fname, use_params, cmod)
                 );
                 let sgi = if (al_truthy(&(guard_p)) && (!al_truthy(&(traced_p)))) {
-                    vec![body3, use_params, ptypes, xa_air_l_cmod_param_descs(use_params, ptypes, cmod, None)]
+                    vec![body3r, use_params, ptypes, xa_air_l_cmod_param_descs(use_params, ptypes, cmod, None)]
                 } else {
                     None
                 };
@@ -13434,7 +13457,7 @@ pub fn xa_air_l_cw_hook_name_p(nm: String) -> bool {
 }
 
 /// A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
-/// wraps the body (def field 12, `(body3 use-params ptypes sdescs)`, present only for struct-guarded definitions).
+/// wraps the body (def field 12, `(body3r use-params ptypes sdescs)`, present only for struct-guarded definitions).
 pub fn xa_air_l_cw_guards(d: Val) -> Val {
     let sg = (if (xa_list_len(d) > 12) { nth(12, d) } else { None });
     if sg.is_none() {
@@ -13610,19 +13633,10 @@ pub fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> V
     }
 }
 
-/// Parameter types with each dropped struct parameter's type replaced by untyped `0`.
-pub fn xa_air_l_cw_drop_types(pts: Val, drops: Val, acc: Val) -> Val {
-    if pts.is_none() {
-        reverse(acc)
-    } else {
-        xa_air_l_cw_drop_types(tail(pts), (if pairp(drops) { tail(drops) } else { None }), cons((if (pairp(drops) && al_truthy(&(head(drops)))) { 0 } else { head(pts) }), acc))
-    }
-}
-
-/// Rebuild a body from struct guard info `(body3 use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
+/// Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
 /// leaving out the struct guards of the dropped parameters.
 pub fn xa_air_l_cw_rewrap_body(sgi: Val, drops: Val, cmod: Val) -> Val {
-    let rp = xa_air_l_cmod_rev_param_types(nth(1, sgi), xa_air_l_cw_drop_types(nth(2, sgi), drops, None), None, None);
+    let rp = xa_air_l_cmod_rev_param_types(nth(1, sgi), xa_vecn_cw_drop_types(nth(2, sgi), drops, None), None, None);
     xa_air_l_strip_contracts(xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), nth(0, sgi), cmod))
 }
 

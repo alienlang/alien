@@ -50,14 +50,19 @@ pub fn xar_erl_has_any_type_p(ptypes: Val) -> Val {
 /// Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
 pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, stbl: Val, doc: Val, annotate: Val) -> Val {
     let (_fn_sym, raw_fn, tparams0) = xar_split_fn_hdr(head(tail(form)));
-    let (tparams, evars) = xar_partition_tparams(tparams0);
+    let (tparams_all, evars) = xar_partition_tparams(tparams0);
+    let lenvs = xar_t12_len_tparams(form, tparams_all);
+    let tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None);
     let params = head(tail(tail(form)));
     let rest = tail(tail(tail(form)));
     let kw = xar_erl_env_kw(env0);
     let cm = xar_erl_env_curmod(env0);
     let fn_name = xar_erl_flat_fn_name(raw_fn, cm, kw, stbl);
     let mod_ctx = xar_env_to_mod_ctx(xar_env_with_mod(xar_env_empty("py"), cm, xar_erl_env_aliases(env0), xar_erl_env_unqual(env0)));
-    let tpset = (if tparams.is_none() { None } else { xar_tparam_strs_to_set(tparams, HashMap::new()) });
+    let tpset = xar_t12_tpset_with_lens(
+        (if tparams.is_none() { None } else { xar_tparam_strs_to_set(tparams, HashMap::new()) }),
+        lenvs
+    );
     let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
     let stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset);
     let ann = (if al_truthy(&(annotate)) { xar_erl_annotate_line(form) } else { "" });
@@ -769,9 +774,14 @@ pub fn xar_erl_render_type_alias(form: Val, env: Val, stbl: Val, doc: Val, annot
     let tvars = xar_erl_alias_tparams_vars(tparams, target_ty, None);
     let rhs = xar_erl_render_type(target_ty, env, stbl_tp, tpset);
     let ann = (if al_truthy(&(annotate)) { xar_erl_annotate_line(form) } else { "" });
+    let note = if al_truthy(&(xar_t12_refine_p(target_ty, stbl, xar_env_to_mod_ctx(env)))) {
+        concat("% ", xar_t12_refine_note(target_ty), "\n")
+    } else {
+        ""
+    };
     let spos = (if stbl.is_none() { None } else { stbl.get("__erl_safe_pos") });
     let pfx = (if ((!spos.is_none()) && spos.contains_key(pos_key)) { "-type " } else { "%% -type " });
-    concat(ann, doc, pfx, tatom, "(", string_join(tvars, ", "), ") :: ", rhs, ".\n\n")
+    concat(ann, doc, note, pfx, tatom, "(", string_join(tvars, ", "), ") :: ", rhs, ".\n\n")
 }
 
 /// Apply (import ...) to Erlang env
