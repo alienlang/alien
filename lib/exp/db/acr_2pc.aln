@@ -14,7 +14,7 @@
     TwoPcPartReply PartVoteYes PartVoteNo PartAck PartBalance PartErr
     TwoPcMut make-twopcmut twopcmut-table-id twopcmut-key twopcmut-val
     twopcmut-expected-ver
-    coord-open coord-close coord-log-entry coord-recover-from-log
+    coord-open coord-close coord-log-entry coord-encode-entry coord-recover-from-log
     coord-run-2pc coord-run-2pc-with-hook
     part-open part-close part-actor-entry part-start
     part-prepare part-commit part-abort part-get-balance part-stop
@@ -190,6 +190,10 @@
     (if (fx>= (coordstate-log-fd cs) 0)
       (let ((_cl (fd-close (coordstate-log-fd cs)))) t)
       t))
+
+  ;; Exact CRC-framed bytes coord-log-entry appends for entry, so a caller can stage a rewritten log in one write.
+  (def coord-encode-entry ((entry TwoPcLogEntry)) -> str
+    (enc-log-entry entry))
 
   ;; Append and fdatasync one log entry; fail-closed on write or sync error.
   (def coord-log-entry ((cs CoordState) (entry TwoPcLogEntry)) -> (res/Result CoordState str) !fs
