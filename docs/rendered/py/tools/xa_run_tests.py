@@ -2301,7 +2301,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/verify/verif_targets.aln",
         "bench/verify/opt_law_obligations.aln",
         "bench/verify/audit_verif.aln",
-        "bench/verify/run_verify.aln"
+        "bench/verify/run_verify.aln",
+        "bench/pdf/pdf_report.aln",
+        "bench/pdf/run_pdf_bench.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2431,7 +2433,11 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_arrow_ipc_hostile_test.aln",
         "tests/exp_arrow_ipc_oracle_test.aln",
         "tests/exp_arrow_ipc_scale_test.aln",
-        "tests/exp_arrow_ipc_regress_test.aln"
+        "tests/exp_arrow_ipc_regress_test.aln",
+        "tests/exp_pdf_test.aln",
+        "tests/exp_pdf_hostile_test.aln",
+        "tests/exp_pdf_oracle_test.aln",
+        "tests/exp_pdf_scale_test.aln"
     ]
     return append(
         src_fs,
@@ -2556,7 +2562,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-sqlite-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), env_s, wd, None),
         xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["git"]), env_s, wd, None),
         xrt_cmd_job("exp-flatbuffers-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), env_s, wd, None),
-        xrt_cmd_job("exp-arrow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), env_s, wd, None)
+        xrt_cmd_job("exp-arrow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), env_s, wd, None),
+        xrt_cmd_job("exp-pdf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pdf"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
