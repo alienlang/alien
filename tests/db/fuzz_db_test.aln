@@ -188,21 +188,28 @@
     (and (decoder-no-trap kind (sub valid 0 i) snap m)
          (fuzz-all-trunc (fx+ i 1) kind valid snap m))))
 
-;; Verify CRC-valid but structurally reordered WAL frames fail through Result rather than trapping.
-(def- fuzz-wal-ordering ((header str) (body str) (snap st/DbSnap) (m wal/Manifest)) -> bool !try
-  (let* ((begin (sub body 0 36))
-         (put-end (fx+ 72 (bytes-u32-at body 60)))
-         (put-frame (sub body 36 put-end))
-         (commit (sub body put-end (len body)))
+;; Verify CRC-valid but structurally reordered WAL frames (including mid-txn SINGLE_OP) fail closed without trapping.
+(def- fuzz-wal-ordering ((header str) (multi-body str) (single-body str) (snap st/DbSnap) (m wal/Manifest)) -> bool !try
+  (let* ((begin (sub multi-body 0 36))
+         (put-end (fx+ 72 (bytes-u32-at multi-body 60)))
+         (put-frame (sub multi-body 36 put-end))
+         (commit-start (fx- (len multi-body) 48))
+         (commit (sub multi-body commit-start (len multi-body)))
          (op-first (cat header put-frame begin commit))
          (nested (cat header begin begin put-frame commit))
-         (commit-first (cat header commit begin put-frame)))
+         (commit-first (cat header commit begin put-frame))
+         (mid-single (cat header begin single-body commit)))
     (and (decoder-no-trap 2 op-first snap m)
          (decoder-no-trap 3 op-first snap m)
          (decoder-no-trap 2 nested snap m)
          (decoder-no-trap 3 nested snap m)
          (decoder-no-trap 2 commit-first snap m)
-         (decoder-no-trap 3 commit-first snap m))))
+         (decoder-no-trap 3 commit-first snap m)
+         (decoder-no-trap 2 mid-single snap m)
+         (decoder-no-trap 3 mid-single snap m)
+         (match (wal/wal-replay snap 1 mid-single)
+           ((res/Err (dbt/DbErrCorruptWal _ _)) t)
+           (_ nil)))))
 
 ;; Build valid manifest, checkpoint, and committed WAL streams, then run 500 mutations each.
 (def- fuzz-binary () -> bool !try
@@ -213,6 +220,9 @@
          (wh (res/result-unwrap-or (wal/wal-header-encode "0123456789abcdef" 1) ""))
          (body (res/result-unwrap-or
                  (wal/wal-encode-txn snap 1 1 (list (st/TxnPut 1 7 (fuzz-row 7 3)))) ""))
+         (multi-body (res/result-unwrap-or
+                       (wal/wal-encode-txn snap 1 1
+                         (list (st/TxnPut 1 7 (fuzz-row 7 3)) (st/TxnPut 1 8 (fuzz-row 8 4)))) ""))
          (wb (cat wh body)))
     (and (fx= (len mb) 64)
          (fuzz-all-trunc 0 0 mb snap m)
@@ -222,7 +232,7 @@
          (fuzz-codec-loop 0 500 1 cb snap m)
          (fuzz-codec-loop 0 500 2 wb snap m)
          (fuzz-codec-loop 0 500 3 wb snap m)
-         (fuzz-wal-ordering wh body snap m)
+         (fuzz-wal-ordering wh multi-body body snap m)
          (match (wal/wal-replay snap 1 wb)
            ((res/Ok rec) (fx= (st/dbsnap-tx-id (wal/walrecovery-snap rec)) 1))
            (_ nil)))))
