@@ -1524,6 +1524,7 @@ function xavAirOpRows() {
     ["l.fdiv", 2n, 2n, null],
     ["l.fsqrt", 1n, 1n, null],
     ["l.fma", 3n, 3n, null],
+    ["l.fmsub", 3n, 3n, null],
     ["l.fcmp", 2n, 3n, null],
     ["l.fence", 0n, 1n, null],
     ["l.fp.get", 0n, 0n, true],
@@ -2933,7 +2934,8 @@ function xavAirLMiscTypingErr(dsts, op, args, valTy) {
     al_equal(op, "l.fmul") ||
     al_equal(op, "l.fdiv") ||
     al_equal(op, "l.fsqrt") ||
-    al_equal(op, "l.fma"))) {
+    al_equal(op, "l.fma") ||
+    al_equal(op, "l.fmsub"))) {
     return al_or(xavAirDst1Err(dsts, "float", op), () => xavAirOpndsInErr(args, d0, valTy, op, 0n));
   } else if (al_equal(op, "l.cvt.i64.f64")) {
     return al_or(xavAirDst1Err(dsts, "i64", op), () => xavAirOpndsInErr(args, "f64", valTy, op, 0n));

@@ -1565,6 +1565,24 @@ export function xaireEvalLFloat(op: string, args: XaaeAnyList, d0ty: unknown): u
         )
       );
     }
+    case "l.fmsub":
+    {
+      return xaireReqMinArity(
+        3n,
+        "l.fmsub",
+        args,
+        xaireOkStar(
+          (a(xaireReqF64(nth(0n, args), op)))(
+            b(xaireReqF64(nth(1n, args), op)),
+            c(xaireReqF64(nth(2n, args), op))
+          ),
+          (() => {
+            const nb = xaireF64NegBits(b);
+            return [true, xaireMkF64((al_truthy(isF32) ? xaireF32Fma(a, nb, c) : xaireF64Fma(a, nb, c)))];
+          })()
+        )
+      );
+    }
     case "l.cvt.i64.f64":
     {
       return xaireReqMinArity(

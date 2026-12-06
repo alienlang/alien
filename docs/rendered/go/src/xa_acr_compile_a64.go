@@ -1508,8 +1508,8 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 				xaObjA64RtTramps(pthreadP, alOr(libP1, func() any { return hasFfi })),
 				alTail(pswap),
 			)
-			expIr := xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, nil)
-			cbIr := xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap)
+			expIr := xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, nil, xaBeA64UseLseP(cmod0b), nil)
+			cbIr := xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b))
 			saP := xaObjSaAnchorP(libP1, exps, cbs)
 			mainIr0 := func() any {
 				if alTruthy(libP1) {

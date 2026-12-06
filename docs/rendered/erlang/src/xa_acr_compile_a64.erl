@@ -1456,8 +1456,17 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         ),
                         al_cdr(Pswap)
                     ),
-                    ExpIr = xa_obj_a64_emit_tramps_opts(Exps, Pfx, Td1, FnLblMap, LibP1, nil),
-                    CbIr = xa_be_a64_emit_callback_tramps(Cbs, LibP1, Td1, FnLblMap),
+                    ExpIr = xa_obj_a64_emit_tramps_indexed(
+                        Exps,
+                        Pfx,
+                        Td1,
+                        FnLblMap,
+                        LibP1,
+                        nil,
+                        xa_be_a64_use_lse_p(Cmod0b),
+                        nil
+                    ),
+                    CbIr = xa_be_a64_emit_callback_tramps_lse(Cbs, LibP1, Td1, FnLblMap, xa_be_a64_use_lse_p(Cmod0b)),
                     SaP = xa_obj_sa_anchor_p(LibP1, Exps, Cbs),
                     MainIr0 = case al_truthy(LibP1) of
                         true -> nil;

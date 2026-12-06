@@ -1261,8 +1261,10 @@ function xaCliMain() {
   } else {
     return xacLetOkWith(
       e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))),
-      (opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts0.get("args")))),
+      (opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts00.get("args")))),
       (() => {
+        const lseEnv = ((opts00.get("a64-lse") === null) ? xacGetenv("ALIEN_A64_LSE") : null);
+        const opts0 = (al_equal(lseEnv, "1") ? mapPut(opts00, "a64-lse", "on") : (al_equal(lseEnv, "0") ? mapPut(opts00, "a64-lse", "off") : opts00));
         const sourceOutputErr = xacSourceOutputConflictErr(opts0);
         const preErr = (al_truthy(opts0.get("help")) ? null : ((al_truthy(opts0.get("strict-types")) && al_truthy(opts0.get("no-typecheck"))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy(opts0.get("native")) &&
           (opts0.get("verify") === null) &&
