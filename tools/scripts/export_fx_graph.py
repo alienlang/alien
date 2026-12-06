@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Export static PyTorch models to FX IR v1 and safetensors (PyTorch + stdlib).
 Commands: fixture NAME DIR, export MODULE:FACTORY DIR, bench MODULE:FACTORY REPS."""
-import argparse, array, copy, ctypes, importlib, json, math, operator, os, re, struct, sys, time
+import argparse, array, copy, ctypes, importlib, json, math, operator, os, re, stat, struct, sys, tempfile, time
 from pathlib import Path
 for _k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
     os.environ.setdefault(_k, "1")
@@ -19,6 +19,10 @@ def info_of(t):
 def clean(name):
     s = re.sub(r"[^A-Za-z0-9_]", "_", str(name)) or "v"
     return ("v_" + s if s[0].isdigit() or s == "__metadata__" else s)[:90]
+def open_staged(path):
+    """Create a new staging file without following a link or clobbering an entry."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    return os.fdopen(os.open(path, flags, 0o644), "wb")
 def write_safetensors(path, tensors):
     """Write bounded little-endian safetensors without NumPy or a codec package."""
     hdr, off = {}, 0
@@ -30,7 +34,7 @@ def write_safetensors(path, tensors):
     raw = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode(); raw += b" " * (-len(raw) % 8)
     if len(hdr) > 1024 or len(raw) > 1048576 or off + len(raw) + 8 > 134217728:
         raise ValueError("safetensors file exceeds profile limits")
-    with path.open("wb") as f:
+    with open_staged(path) as f:
         f.write(struct.pack("<Q", len(raw))); f.write(raw)
         for k, value in tensors.items():
             t = value.detach().cpu().resolve_neg().contiguous(); start, end = hdr[k]["data_offsets"]
@@ -327,13 +331,38 @@ def export_graph(module, examples):
         raise ValueError("graph exceeds profile limits")
     gold = {o["id"]: t.detach().cpu() for o, t in zip(outs, golden)}
     return {"version": 1, "inputs": exp.inputs, "weights": exp.weights, "nodes": exp.nodes, "outputs": outs}, exp.itensors, exp.wtensors, gold
+def check_destination(path):
+    """Allow new or regular-file members, but reject symlinks including dangling ones."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"refusing to replace non-regular bundle member: {path}")
 def write_package(graph, inputs, weights, gold, outdir):
-    raw = json.dumps(graph, separators=(",", ":"), allow_nan=False) + "\n"
+    raw = (json.dumps(graph, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
     if len(raw) > 4194304: raise ValueError("graph JSON exceeds profile limit")
-    out = Path(outdir); out.mkdir(parents=True, exist_ok=True)
-    for name, tensors in (("inputs", inputs), ("weights", weights), ("golden", gold)):
-        write_safetensors(out / (name + ".safetensors"), tensors)
-    (out / "fx_graph.json").write_text(raw, encoding="utf-8"); return out
+    out = Path(outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    if not stat.S_ISDIR(out.lstat().st_mode):
+        raise ValueError(f"bundle output must be a directory, not a symlink: {out}")
+    members = (("inputs.safetensors", inputs), ("weights.safetensors", weights), ("golden.safetensors", gold))
+    names = [name for name, _ in members] + ["fx_graph.json"]
+    for name in names:
+        check_destination(out / name)
+    # Stage the entire bundle before publishing. Each rename is atomic; the graph is published last.
+    # Like the importer, this assumes a caller-owned directory that is not concurrently replaced.
+    with tempfile.TemporaryDirectory(prefix=".fx-export-", dir=out) as staging:
+        stage = Path(staging)
+        for name, tensors in members:
+            write_safetensors(stage / name, tensors)
+        with open_staged(stage / "fx_graph.json") as f:
+            f.write(raw)
+        for name in names:
+            check_destination(out / name)
+        for name in names:
+            os.replace(stage / name, out / name)
+    return out
 def load_factory(spec):
     if ":" not in spec: raise ValueError("factory spec must be package.module:factory")
     mod_name, name = spec.rsplit(":", 1); fn = getattr(importlib.import_module(mod_name), name); module, examples = fn()
@@ -378,7 +407,18 @@ def sparse_model():
     torch.manual_seed(0); m = SparseModel()
     return m, (torch.tensor([1, 3, 0, 2, 5, 4], dtype=torch.int64), torch.tensor([0, 2, 5, 6], dtype=torch.int64), torch.tensor([0, 2, 1, 3], dtype=torch.int64), torch.tensor([0, 1, 4], dtype=torch.int64), torch.tensor([0.5, 1.0, 2.0, 0.25]), torch.randn(3, 8))
 def dot_model(): torch.manual_seed(0); return DotModel(), (torch.randn(3, 32),)
-FIXTURES = {"swish": swish_model, "dense": dense_model, "sparse": sparse_model, "dot": dot_model}
+class LargeLinearModel(nn.Module):
+    """Amplify FP32 rounding differences, including where the dot product nearly cancels."""
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(64, 8)
+    def forward(self, x):
+        return self.linear(x) * 1000.0
+def large_linear_model():
+    torch.manual_seed(1)
+    return LargeLinearModel(), (torch.randn(4, 64),)
+FIXTURES = {"swish": swish_model, "dense": dense_model, "sparse": sparse_model, "dot": dot_model,
+            "large_linear": large_linear_model}
 def main(argv=None):
     p = argparse.ArgumentParser(prog="export_fx_graph.py"); sub = p.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fixture"); f.add_argument("name", choices=list(FIXTURES)); f.add_argument("dir")

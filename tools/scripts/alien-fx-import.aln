@@ -82,7 +82,7 @@
       (let ((r (fx/fx-run live inputs)))
         (if (eq (car r) 'err) r
           (let ((v (fx/fx-verify p (cdr r) (cdr gold))))
-            (if (eq (car v) 'ok) (print "Golden parity: PASS (max abs and norm-relative <= 1e-5, cosine >= 0.99999)"))
+            (if (eq (car v) 'ok) (print "Golden parity: PASS (atol=1e-4, rtol=1e-5, relative L2 <= 1e-5, Pearson >= 0.99999 when applicable)"))
             v))))))
 
 ;; Exercises the opened plan and always attempts to close it, even after an unexpected failure.
@@ -108,21 +108,45 @@
           (let* ((sess (cdr r)) (v (xa-try (lambda () -> (pair sym any) (validate-live sess dir opts p)))) (z (rt/rt-stop sess)))
             (cond ((eq (at v 0) 'err) (fail (str (at v 1)))) ((eq (car z) 'err) z) (t (at v 1)))))))))
 
-;; Publishes the recipe only after daemon validation and all requested gates pass.
-(def- compile-directory ((dir str) (opts (map str any))) -> (pair sym any) (!io !fs !fs-ro !net !exec !try)
+;; Keeps the implicit recipe path consistent for publication and invalidation.
+(def- default-recipe ((dir str)) -> str
+  (sh/path-join dir "fx_plan.json"))
+
+;; Invalidates only the default recipe in a checked directory; unlink never follows a recipe symlink.
+(def- invalidate-recipe ((dir str)) -> bool (!fs !fs-ro)
+  (let ((root (fx/fx-bundle-dir dir)))
+    (if (null root) t
+      (let ((dst (default-recipe root)))
+        (or (null (sys-lstat dst)) (sys-unlink dst))))))
+
+;; Loads and validates the plan before returning it for publication.
+(def- checked-plan ((dir str) (opts (map str any))) -> (pair sym any) (!io !fs !fs-ro !net !exec !try)
   (let ((c (fx/fx-load dir)))
     (if (eq (car c) 'err) c
-      (let* ((plan (cdr c)) (v (validate-daemon dir opts plan)))
-        (if (eq (car v) 'err) v
-          (let* ((out (get opts "out")) (dst (if out out (sh/path-join dir "fx_plan.json"))))
-            (if (sh/write-atomic dst (fx/fx-artifact plan) 420)
-              (cons 'ok (cat "Wrote " dst " (" (str (len (fx/fx-lines plan))) " ops, active_handles=0)"))
-              (fail (cat "Cannot write plan artifact: " dst)))))))))
+      (let ((v (validate-daemon dir opts (cdr c))))
+        (if (eq (car v) 'err) v c)))))
+
+;; Publishes only after validation, invalidating stale defaults on failed verified runs.
+(def- compile-directory ((dir str) (opts (map str any))) -> (pair sym any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((a (xa-try (lambda () -> (pair sym any) (checked-plan dir opts))))
+         (v (if (eq (at a 0) 'err) (fail (str (at a 1))) (at a 1))))
+    (if (eq (car v) 'err)
+      (progn
+        (if (get opts "verify")
+          (let ((r (xa-try (lambda () -> bool (invalidate-recipe dir)))))
+            (if (not (and (eq (at r 0) 'ok) (at r 1)))
+              (print-err (cat "Cannot remove stale plan artifact: " (default-recipe dir))))))
+        v)
+      (let* ((plan (cdr v)) (out (get opts "out")) (dst (if out out (default-recipe dir))))
+        (if (sh/write-atomic dst (fx/fx-artifact plan) 420)
+          (cons 'ok (cat "Wrote " dst " (" (str (len (fx/fx-lines plan))) " ops, active_handles=0)"))
+          (fail (cat "Cannot write plan artifact: " dst)))))))
 
 ;; Reports supported modes and the scope of the baseline without implying device parity.
 (def- usage () -> i64 !io
   (print (cli/format-usage "alien-fx-import.aln [options] DIR" "Compile a static FX graph to PLAN_RUN." (specs)))
   (print "The recipe uses DIR/weights.safetensors. CUDA accepts only graphs with CUDA-supported daemon ops.")
+  (print "Failed validation with --verify removes the default DIR/fx_plan.json, never a custom --out file.")
   (print "--torch-factory executes trusted Python code; supply the same CPU model and input shapes as the bundle.")
   0)
 
