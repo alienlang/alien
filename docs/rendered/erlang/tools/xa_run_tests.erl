@@ -2778,7 +2778,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_mime_test.aln",
         "tests/exp_mime_scale_test.aln",
         "tests/exp_cron_test.aln",
-        "tests/exp_cron_scale_test.aln"
+        "tests/exp_cron_scale_test.aln",
+        "tests/exp_unicode_test.aln",
+        "tests/exp_unicode_scale_test.aln",
+        "tests/exp_unicode_python_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3267,6 +3270,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-cron-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cron"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-unicode-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["unicode"]),
             EnvS,
             Wd,
             nil

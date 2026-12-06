@@ -204,9 +204,12 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 - **Compact & multi-op WAL frames**: Single-op transactions write one self-contained `WAL-F-SINGLE-OP` frame (`107 B` for a 4-int row, header CRC32C + payload CRC32C); multi-op transactions write non-interleaved `BEGIN`/`OP`/`COMMIT` frames.
 - **Torn tail vs mid-log corruption**: `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly; any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`). For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption.
 
-### Shared Low-Level `fd-*` Builtins (Linux x86-64 & AArch64)
+### Shared Low-Level `fd-*`, Read-Only `mmap`, and `io_uring` Builtins (Linux x86-64 & AArch64)
 
-Alien provides 12 portable fd-based I/O builtins (`src/xa_air_rt_w1_fd.aln`, shared with AlienDW): `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock`.
+Alien provides 22 portable storage I/O builtins shared across AlienDB and AlienDW:
+- **12 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**: `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock`.
+- **7 read-only `mmap` handle builtins (`src/xa_air_rt_w1_uring.aln`)**: `fd-mmap-ro` (fstat-guarded `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, `fd-mmap-read-i64`, and zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` (allocating genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes).
+- **3 `io_uring` batch I/O builtins (`src/xa_air_rt_w1_uring.aln`)**: `uring-probe`, `uring-batch-pwrite-sync`, and `uring-batch-pread-u8` submitting real Linux `io_uring` `IORING_OP_WRITE`/`IORING_OP_READ` SQEs (with transparent `pwrite64`/`pread64` fallback whenever `io_uring_setup` is unavailable). In `exp.db.storage`, `disk-db-read-ckpt-mmap` and `disk-db-exec-batch-uring` (returning `DiskTxnOut`) build directly on these primitives.
 
 ---
 

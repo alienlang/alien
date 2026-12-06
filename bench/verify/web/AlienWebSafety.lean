@@ -1,7 +1,8 @@
 /- AlienWeb Formal Safety Models (`bench/verify/web/AlienWebSafety.lean`)
    Dependency-free Lean 4 (Init core only, no Lake, no Mathlib, 0 sorry, 0 admit, 0 custom axioms).
 
-   Proves six abstract safety models corresponding to `docs/ALIEN-WEB-DESIGN.md` Section 9:
+   Proves six core abstract safety models corresponding to `docs/ALIEN-WEB-DESIGN.md` Section 9 (Models 1-6)
+   plus two post-v2.4 formal verification extensions (Models 7-8):
    1. `HtmlEscapeSafety`: Byte-level HTML text escaping (`escapeText`), JSON-script escaping (`escapeJsonScript`),
       real byte-prefix URL scheme allowlist (`safeUrlBytes` checking `http://`, `https://`, `mailto:`, single-slash
       `/`, `./`, `../`, `#`, `?` while rejecting C0/DEL controls, backslash `\`, and `//`), and `u-` user ID prefixing.
@@ -16,6 +17,15 @@
       `watermarkSweep`/`resyncSnap` invariants, and conditional convergence reaching `shardHead` once a sweep
       and fresh snapshot (`snapTx >= max lastApplied targetTx`) complete.
    6. `ReaderFenceLease`: Multi-reader count fencing ensuring `pinReleased = true -> revoked = true /\ activeReaders = 0`.
+   7. `Http1FramingSafety` (post-v2.4 extension): HTTP/1.1 request framing state machine matching `lib/exp/web/server.aln`
+      (case-insensitive CL/TE classification, strict decimal `parseDec` binding `bodyLen`, CL+TE / duplicate TE /
+      non-chunked TE / HTTP/1.0 TE / duplicate CL / obs-fold / invalid header-value byte -> 400, HTTP/1.1 chunked TE
+      without CL -> 411 before dispatch, HTAB and obs-text >= 128 allowed per `slice-hval-loop`) and path canonicalization
+      matching `lib/exp/web/router.aln` (rejecting empty, missing `/`, trailing `/` when len > 1, `//`, `.`, `..` as 404).
+   8. `SafeHtmlStreamingSoundness` (post-v2.4 extension): Streaming `!strbuf` escaper soundness matching
+      `lib/exp/web/html.aln` (`strbuf-push-html-text!`, `strbuf-push-html-attr!`, `strbuf-push-safe-url!` with
+      `#blocked-url`, C0/DEL stripping in attributes, validated tag/attr names, buffer-level `noRawSpecials`, and
+      byte-for-byte equivalence to `HtmlEscapeSafety.escapeText`).
 
    Model assumptions (honest scope): these are abstract transition-system and byte-automaton models of the pure
    Alien modules under `lib/exp/web/`, paired with differential conformance and live integration tests in
@@ -647,6 +657,671 @@ theorem lease_multi_reader_fence_witness :
 
 end ReaderFenceLease
 
+-- ============================================================================
+-- 7. Http1FramingSafety (HTTP/1.1 Request Framing & Router Path Canonicalization)
+-- ============================================================================
+namespace Http1FramingSafety
+
+def asciiLowerByte (b : UInt8) : UInt8 :=
+  if 65 ≤ b && b ≤ 90 then b + 32 else b
+
+def eqAsciiCi : List UInt8 -> List UInt8 -> Bool
+  | [], [] => true
+  | x :: xs, y :: ys => asciiLowerByte x == asciiLowerByte y && eqAsciiCi xs ys
+  | _, _ => false
+
+def contentLengthName : List UInt8 :=
+  [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104] -- "content-length"
+
+def transferEncodingName : List UInt8 :=
+  [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103] -- "transfer-encoding"
+
+def chunkedValue : List UInt8 :=
+  [99, 104, 117, 110, 107, 101, 100] -- "chunked"
+
+def isContentLengthName (k : List UInt8) : Bool :=
+  eqAsciiCi k contentLengthName
+
+def isTransferEncodingName (k : List UInt8) : Bool :=
+  eqAsciiCi k transferEncodingName
+
+def isChunkedValue (v : List UInt8) : Bool :=
+  eqAsciiCi v chunkedValue
+
+-- Matches `slice-hval-loop` in `lib/exp/web/server.aln`: allows HTAB (9), SP..~ (32..126), and obs-text (>= 128).
+def isBadHdrValByte (b : UInt8) : Bool :=
+  (b < 32 && b != 9) || b == 127
+
+def hasBadHdrValByte : List UInt8 -> Bool
+  | [] => false
+  | b :: rest => isBadHdrValByte b || hasBadHdrValByte rest
+
+def isObsFoldName : List UInt8 -> Bool
+  | [] => true
+  | b :: _ => b == 32 || b == 9
+
+-- Strict non-empty ASCII decimal parser matching `wt/parse-nonneg-i64-strict`.
+def isAsciiDigit (b : UInt8) : Bool :=
+  48 ≤ b && b ≤ 57
+
+def parseDecLoop : List UInt8 -> Nat -> Option Nat
+  | [], acc => some acc
+  | b :: rest, acc =>
+    if isAsciiDigit b then
+      parseDecLoop rest (acc * 10 + (b.toNat - 48))
+    else none
+
+def parseDec : List UInt8 -> Option Nat
+  | [] => none
+  | b :: rest =>
+    if isAsciiDigit b then
+      parseDecLoop rest (b.toNat - 48)
+    else none
+
+-- Path canonicalization matching `canonical-req-path-p` in `lib/exp/web/router.aln`.
+def startsWithSlash : List UInt8 -> Bool
+  | 47 :: _ => true
+  | _ => false
+
+def endsWithSlash : List UInt8 -> Bool
+  | [] => false
+  | [b] => b == 47
+  | _ :: rest => endsWithSlash rest
+
+def hasTrailingSlash (p : List UInt8) : Bool :=
+  p.length > 1 && endsWithSlash p
+
+def hasDoubleSlash : List UInt8 -> Bool
+  | 47 :: 47 :: _ => true
+  | _ :: rest => hasDoubleSlash rest
+  | [] => false
+
+def hasDotSegment : List UInt8 -> Bool
+  | 47 :: 46 :: [] => true
+  | 47 :: 46 :: 47 :: _ => true
+  | 47 :: 46 :: 46 :: [] => true
+  | 47 :: 46 :: 46 :: 47 :: _ => true
+  | _ :: rest => hasDotSegment rest
+  | [] => false
+
+def isCanonicalPath (p : List UInt8) : Bool :=
+  startsWithSlash p && !(hasTrailingSlash p) && !(hasDoubleSlash p) && !(hasDotSegment p)
+
+inductive RouteLookupOutcome where
+  | routeHit (routeId : Nat)
+  | routeNotFound -- HTTP 404 (matches `router.aln` `match-method` -> `RouteNotFound`, NOT framing 400)
+  deriving DecidableEq
+
+def routeLookup (matcher : List UInt8 -> Option Nat) (path : List UInt8) : RouteLookupOutcome :=
+  if isCanonicalPath path then
+    match matcher path with
+    | some rid => .routeHit rid
+    | none => .routeNotFound
+  else
+    .routeNotFound
+
+theorem routeLookup_hit_implies_canonical {matcher : List UInt8 -> Option Nat} {path : List UInt8} {rid : Nat}
+    (h : routeLookup matcher path = .routeHit rid) : isCanonicalPath path = true := by
+  unfold routeLookup at h
+  cases hc : isCanonicalPath path
+  · simp [hc] at h
+  · rfl
+
+theorem routeLookup_noncanonical_is_404 (matcher : List UInt8 -> Option Nat) (path : List UInt8)
+    (hbad : isCanonicalPath path = false) : routeLookup matcher path = .routeNotFound := by
+  simp [routeLookup, hbad]
+
+inductive H1Version where
+  | http10 | http11
+  deriving DecidableEq
+
+inductive H1Status where
+  | parsing | parsed | dispatched | rejected400 | rejected411
+  deriving DecidableEq
+
+structure H1State where
+  ver     : H1Version
+  status  : H1Status
+  hasTE   : Bool
+  hasCL   : Bool
+  bodyLen : Nat
+  headers : List (List UInt8 × List UInt8)
+  deriving DecidableEq
+
+def H1State.init (ver : H1Version) : H1State :=
+  { ver := ver, status := .parsing, hasTE := false, hasCL := false, bodyLen := 0, headers := [] }
+
+-- Matches `parse-h1-hdrs-loop` + `conn-loop` in `lib/exp/web/server.aln`:
+-- - CL header: must be first CL and strictly parseable decimal (`parseDec val = some n`); else 400.
+-- - TE header: must be HTTP/1.1, first TE, and case-insensitively `"chunked"`; else 400.
+-- - Other header: must not be obs-fold, must have valid header-value bytes, and name must be neither CL nor TE.
+-- - End of headers: CL + TE together -> 400; otherwise transitions `.parsing -> .parsed`.
+-- - Pre-dispatch gate (`conn-loop`): chunked TE (`hasTE = true`) -> 411; otherwise `.parsed -> .dispatched`.
+inductive H1Step : H1State -> H1State -> Prop where
+  | acceptCL {s : H1State} (n : Nat) (val : List UInt8)
+      (hp : s.status = .parsing) (hfirst : s.hasCL = false) (hdec : parseDec val = some n) :
+      H1Step s { s with hasCL := true, bodyLen := n, headers := (contentLengthName, val) :: s.headers }
+  | rejectBadOrDupCL {s : H1State} (val : List UInt8)
+      (hp : s.status = .parsing) (hbad : s.hasCL = true ∨ parseDec val = none) :
+      H1Step s { s with status := .rejected400 }
+  | acceptChunkedTE {s : H1State} (val : List UInt8)
+      (hp : s.status = .parsing) (hv : s.ver = .http11) (hfirst : s.hasTE = false)
+      (hch : isChunkedValue val = true) :
+      H1Step s { s with hasTE := true, headers := (transferEncodingName, chunkedValue) :: s.headers }
+  | rejectBadTE {s : H1State} (val : List UInt8)
+      (hp : s.status = .parsing)
+      (hbad : s.ver = .http10 ∨ s.hasTE = true ∨ isChunkedValue val = false) :
+      H1Step s { s with status := .rejected400 }
+  | acceptOtherHeader {s : H1State} (k v : List UInt8)
+      (hp : s.status = .parsing)
+      (hnf : isObsFoldName k = false) (hclean : hasBadHdrValByte v = false)
+      (hnotcl : isContentLengthName k = false) (hnotte : isTransferEncodingName k = false) :
+      H1Step s { s with headers := (k, v) :: s.headers }
+  | rejectBadHeader {s : H1State} (k v : List UInt8)
+      (hp : s.status = .parsing) (hbad : isObsFoldName k = true ∨ hasBadHdrValByte v = true) :
+      H1Step s { s with status := .rejected400 }
+  | finishHeadersRejectClTe {s : H1State}
+      (hp : s.status = .parsing) (hcl : s.hasCL = true) (hte : s.hasTE = true) :
+      H1Step s { s with status := .rejected400 }
+  | finishHeadersOk {s : H1State}
+      (hp : s.status = .parsing) (hno : ¬ (s.hasCL = true ∧ s.hasTE = true)) :
+      H1Step s { s with status := .parsed }
+  | rejectChunkedBeforeDispatch {s : H1State}
+      (hp : s.status = .parsed) (hte : s.hasTE = true) :
+      H1Step s { s with status := .rejected411 }
+  | dispatch {s : H1State}
+      (hp : s.status = .parsed) (hnote : s.hasTE = false) :
+      H1Step s { s with status := .dispatched }
+
+inductive Reachable (ver : H1Version) : H1State -> Prop where
+  | base : Reachable ver (H1State.init ver)
+  | step {s s'} : Reachable ver s -> H1Step s s' -> Reachable ver s'
+
+theorem hasBadHdrValByte_false_forall (xs : List UInt8) (h : hasBadHdrValByte xs = false) :
+    ∀ b ∈ xs, (b = 9 ∨ b ≥ 32) ∧ b ≠ 127 := by
+  induction xs with
+  | nil => intro b hb; simp at hb
+  | cons x rest ih =>
+    simp [hasBadHdrValByte, isBadHdrValByte] at h
+    rcases h with ⟨⟨h1, h2⟩, hrest⟩
+    intro b hb
+    simp at hb
+    rcases hb with rfl | hmem
+    · refine ⟨?_, h2⟩
+      by_cases hb32 : b < 32
+      · exact Or.inl (h1 hb32)
+      · exact Or.inr (by simp [UInt8.le_iff_toNat_le, UInt8.lt_iff_toNat_lt] at hb32 ⊢; omega)
+    · exact ih hrest b hmem
+
+theorem parseDecLoop_all_digits (xs : List UInt8) (acc n : Nat) (h : parseDecLoop xs acc = some n) :
+    ∀ b ∈ xs, 48 ≤ b ∧ b ≤ 57 := by
+  induction xs generalizing acc with
+  | nil => intro b hb; simp at hb
+  | cons x rest ih =>
+    simp [parseDecLoop] at h
+    rcases h with ⟨hd, hrest⟩
+    simp [isAsciiDigit] at hd
+    intro b hb
+    simp at hb
+    rcases hb with rfl | hmem
+    · exact hd
+    · exact ih _ hrest b hmem
+
+theorem parseDec_all_digits (xs : List UInt8) (n : Nat) (h : parseDec xs = some n) :
+    ∀ b ∈ xs, 48 ≤ b ∧ b ≤ 57 := by
+  cases xs with
+  | nil => simp [parseDec] at h
+  | cons x rest =>
+    simp [parseDec] at h
+    rcases h with ⟨hd, hrest⟩
+    simp [isAsciiDigit] at hd
+    intro b hb
+    simp at hb
+    rcases hb with rfl | hmem
+    · exact hd
+    · exact parseDecLoop_all_digits rest (x.toNat - 48) n hrest b hmem
+
+theorem parseDec_valid_hdr_val (xs : List UInt8) (n : Nat) (h : parseDec xs = some n) :
+    ∀ b ∈ xs, (b = 9 ∨ b ≥ 32) ∧ b ≠ 127 := by
+  intro b hb
+  rcases parseDec_all_digits xs n h b hb with ⟨hlo, hhi⟩
+  simp [UInt8.le_iff_toNat_le] at hlo hhi
+  refine ⟨Or.inr (by simp [UInt8.le_iff_toNat_le]; omega), ?_⟩
+  intro heq; subst heq; simp at hhi
+
+theorem chunkedValue_valid_hdr_val :
+    ∀ b ∈ chunkedValue, (b = 9 ∨ b ≥ 32) ∧ b ≠ 127 := by
+  intro b hb
+  simp [chunkedValue] at hb
+  rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem cl_name_is_cl : isContentLengthName contentLengthName = true := by decide
+theorem cl_name_not_te : isTransferEncodingName contentLengthName = false := by decide
+theorem te_name_is_te : isTransferEncodingName transferEncodingName = true := by decide
+theorem te_name_not_cl : isContentLengthName transferEncodingName = false := by decide
+
+def Inv (s : H1State) : Prop :=
+  (s.hasCL = false ->
+    (s.headers.filter (fun p => isContentLengthName p.1)).length = 0 ∧ s.bodyLen = 0) ∧
+  (s.hasCL = true ->
+    (s.headers.filter (fun p => isContentLengthName p.1)).length = 1) ∧
+  (∀ kv ∈ s.headers, isContentLengthName kv.1 = true -> parseDec kv.2 = some s.bodyLen) ∧
+  (s.hasTE = false ->
+    (s.headers.filter (fun p => isTransferEncodingName p.1)).length = 0) ∧
+  (∀ kv ∈ s.headers, ∀ b ∈ kv.2, (b = 9 ∨ b ≥ 32) ∧ b ≠ 127) ∧
+  (s.status = .dispatched -> s.hasTE = false)
+
+theorem init_inv (ver : H1Version) : Inv (H1State.init ver) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro _; exact ⟨rfl, rfl⟩
+  · intro h; simp [H1State.init] at h
+  · intro kv hkv; simp [H1State.init] at hkv
+  · intro _; rfl
+  · intro kv hkv; simp [H1State.init] at hkv
+  · intro h; simp [H1State.init] at h
+
+theorem step_inv {s s'} (hi : Inv s) (hs : H1Step s s') : Inv s' := by
+  rcases hi with ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, hDisp⟩
+  cases hs with
+  | acceptCL n val hp hfirst hdec =>
+    have h0 := hNoCl hfirst
+    have hcl0 : ∀ kv ∈ s.headers, isContentLengthName kv.1 = false := by
+      intro kv hkv
+      cases hck : isContentLengthName kv.1
+      · rfl
+      · exfalso
+        have hmem : kv ∈ s.headers.filter (fun p => isContentLengthName p.1) :=
+          List.mem_filter.mpr ⟨hkv, hck⟩
+        have hne : (s.headers.filter (fun p => isContentLengthName p.1)).length > 0 :=
+          List.length_pos_of_mem hmem
+        omega
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro h; cases h
+    · intro _
+      simp [List.filter, cl_name_is_cl, h0.1]
+    · intro kv hkv hcl
+      simp at hkv
+      rcases hkv with rfl | hmem
+      · exact hdec
+      · exfalso; rw [hcl0 kv hmem] at hcl; cases hcl
+    · intro hte
+      simp [List.filter, cl_name_not_te, hNoTe hte]
+    · intro kv hkv
+      simp at hkv
+      rcases hkv with rfl | hmem
+      · exact parseDec_valid_hdr_val val n hdec
+      · exact hHdrVal kv hmem
+    · intro h; simp at h; rw [hp] at h; cases h
+  | rejectBadOrDupCL val hp hbad =>
+    refine ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, ?_⟩
+    intro h; cases h
+  | acceptChunkedTE val hp hv hfirst hch =>
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro hcl
+      have h0 := hNoCl hcl
+      exact ⟨by simp [List.filter, te_name_not_cl, h0.1], h0.2⟩
+    · intro hcl
+      simp [List.filter, te_name_not_cl, hHasCl hcl]
+    · intro kv hkv hcl
+      simp at hkv
+      rcases hkv with rfl | hmem
+      · exfalso; rw [te_name_not_cl] at hcl; cases hcl
+      · exact hClVal kv hmem hcl
+    · intro h; cases h
+    · intro kv hkv
+      simp at hkv
+      rcases hkv with rfl | hmem
+      · exact chunkedValue_valid_hdr_val
+      · exact hHdrVal kv hmem
+    · intro h; simp at h; rw [hp] at h; cases h
+  | rejectBadTE val hp hbad =>
+    refine ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, ?_⟩
+    intro h; cases h
+  | acceptOtherHeader k v hp hnf hclean hnotcl hnotte =>
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro hcl
+      have h0 := hNoCl hcl
+      exact ⟨by simp [List.filter, hnotcl, h0.1], h0.2⟩
+    · intro hcl
+      simp [List.filter, hnotcl, hHasCl hcl]
+    · intro kv hkv hcl
+      simp at hkv
+      rcases hkv with rfl | hmem
+      · exfalso; rw [hnotcl] at hcl; cases hcl
+      · exact hClVal kv hmem hcl
+    · intro hte
+      simp [List.filter, hnotte, hNoTe hte]
+    · intro kv hkv
+      simp at hkv
+      rcases hkv with rfl | hmem
+      · exact hasBadHdrValByte_false_forall v hclean
+      · exact hHdrVal kv hmem
+    · intro h; simp at h; rw [hp] at h; cases h
+  | rejectBadHeader k v hp hbad =>
+    refine ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, ?_⟩
+    intro h; cases h
+  | finishHeadersRejectClTe hp hcl hte =>
+    refine ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, ?_⟩
+    intro h; cases h
+  | finishHeadersOk hp hno =>
+    refine ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, ?_⟩
+    intro h; cases h
+  | rejectChunkedBeforeDispatch hp hte =>
+    refine ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, ?_⟩
+    intro h; cases h
+  | dispatch hp hnote =>
+    refine ⟨hNoCl, hHasCl, hClVal, hNoTe, hHdrVal, ?_⟩
+    intro _; exact hnote
+
+theorem reachable_inv {ver s} (hr : Reachable ver s) : Inv s := by
+  induction hr with
+  | base => exact init_inv ver
+  | step _ hs ih => exact step_inv ih hs
+
+theorem accepted_request_has_unique_body_length {ver s} (hr : Reachable ver s) (ha : s.status = .dispatched) :
+    (s.headers.filter (fun p => isTransferEncodingName p.1)).length = 0 ∧
+    (s.headers.filter (fun p => isContentLengthName p.1)).length ≤ 1 ∧
+    (∀ kv ∈ s.headers, isContentLengthName kv.1 = true -> parseDec kv.2 = some s.bodyLen) ∧
+    ((s.headers.filter (fun p => isContentLengthName p.1)).length = 0 -> s.bodyLen = 0) := by
+  rcases reachable_inv hr with ⟨hNoCl, hHasCl, hClVal, hNoTe, _, hDisp⟩
+  have hte0 : s.hasTE = false := hDisp ha
+  refine ⟨hNoTe hte0, ?_, hClVal, ?_⟩
+  · cases hcl : s.hasCL
+    · rw [(hNoCl hcl).1]; omega
+    · rw [hHasCl hcl]; omega
+  · intro hlen0
+    cases hcl : s.hasCL
+    · exact (hNoCl hcl).2
+    · have h1 := hHasCl hcl; omega
+
+theorem accepted_header_val_valid {ver s} (hr : Reachable ver s) (_ha : s.status = .dispatched) :
+    ∀ kv ∈ s.headers, ∀ b ∈ kv.2, (b = 9 ∨ b ≥ 32) ∧ b ≠ 127 :=
+  (reachable_inv hr).2.2.2.2.1
+
+theorem h1_framing_witness :
+    (∃ s, Reachable .http11 s ∧ s.status = .dispatched ∧ s.bodyLen = 42 ∧
+          (s.headers.filter (fun p => isContentLengthName p.1)).length = 1 ∧
+          (s.headers.filter (fun p => isTransferEncodingName p.1)).length = 0) ∧
+    (∃ s, Reachable .http11 s ∧ s.status = .rejected411) ∧
+    (∃ s, Reachable .http11 s ∧ s.status = .rejected400) ∧
+    (isCanonicalPath [47] = true ∧
+     isCanonicalPath [47, 117, 115, 101, 114, 115, 47] = false ∧
+     routeLookup (fun _ => some 1) [47, 117, 115, 101, 114, 115, 47] = .routeNotFound) := by
+  let clv : List UInt8 := [52, 50] -- "42"
+  let s1 : H1State := { H1State.init .http11 with hasCL := true, bodyLen := 42, headers := [(contentLengthName, clv)] }
+  let s2 : H1State := { s1 with status := .parsed }
+  let s3 : H1State := { s2 with status := .dispatched }
+  let t1 : H1State := { H1State.init .http11 with hasTE := true, headers := [(transferEncodingName, chunkedValue)] }
+  let t2 : H1State := { t1 with status := .parsed }
+  let t3 : H1State := { t2 with status := .rejected411 }
+  let b1 : H1State := { s1 with hasTE := true, headers := (transferEncodingName, chunkedValue) :: s1.headers }
+  let b2 : H1State := { b1 with status := .rejected400 }
+  refine ⟨⟨s3, ?_, rfl, rfl, by decide, by decide⟩, ⟨t3, ?_, rfl⟩, ⟨b2, ?_, rfl⟩, by decide⟩
+  · have r1 : Reachable .http11 s1 := Reachable.step Reachable.base (H1Step.acceptCL 42 clv rfl rfl (by decide))
+    have r2 : Reachable .http11 s2 := Reachable.step r1 (H1Step.finishHeadersOk rfl (by decide))
+    exact Reachable.step r2 (H1Step.dispatch rfl rfl)
+  · have r1 : Reachable .http11 t1 := Reachable.step Reachable.base (H1Step.acceptChunkedTE chunkedValue rfl rfl rfl (by decide))
+    have r2 : Reachable .http11 t2 := Reachable.step r1 (H1Step.finishHeadersOk rfl (by decide))
+    exact Reachable.step r2 (H1Step.rejectChunkedBeforeDispatch rfl rfl)
+  · have r1 : Reachable .http11 s1 := Reachable.step Reachable.base (H1Step.acceptCL 42 clv rfl rfl (by decide))
+    have r2 : Reachable .http11 b1 := Reachable.step r1 (H1Step.acceptChunkedTE chunkedValue rfl rfl rfl (by decide))
+    exact Reachable.step r2 (H1Step.finishHeadersRejectClTe rfl rfl rfl)
+
+end Http1FramingSafety
+
+-- ============================================================================
+-- 8. SafeHtmlStreamingSoundness (`strbuf-push-html-{text,attr}!` & `strbuf-push-safe-url!`)
+-- ============================================================================
+namespace SafeHtmlStreamingSoundness
+
+open HtmlEscapeSafety
+
+-- Exact fallback sentinel in `lib/exp/web/html.aln` (`html-safe-url` / `strbuf-push-safe-url!`).
+def blockedUrlBytes : List UInt8 :=
+  [35, 98, 108, 111, 99, 107, 101, 100, 45, 117, 114, 108] -- "#blocked-url"
+
+def safeUrlStreamBytes (u : List UInt8) : List UInt8 :=
+  if u.isEmpty || hasBadUrlByte u || isProtocolRelative u || !(hasAllowedUrlPrefix u) then
+    blockedUrlBytes
+  else u
+
+-- Matches `push-escaped-loop` (`strbuf-push-html-text!`) in `lib/exp/web/html.aln`.
+def pushTextLoop : List UInt8 -> List UInt8 -> List UInt8
+  | [], acc => acc
+  | b :: rest, acc => pushTextLoop rest (acc ++ escapeByte b)
+
+def pushTextBytes (xs : List UInt8) : List UInt8 :=
+  pushTextLoop xs []
+
+-- Matches `push-attr-loop` (`strbuf-push-html-attr!`) in `lib/exp/web/html.aln`:
+-- strips C0/DEL control bytes (b <= 31 || b == 127) and escapes &, <, >, ", '.
+def escapeAttrByte (b : UInt8) : List UInt8 :=
+  if b ≤ 31 || b == 127 then []
+  else escapeByte b
+
+def escapeAttr : List UInt8 -> List UInt8
+  | [] => []
+  | b :: rest => escapeAttrByte b ++ escapeAttr rest
+
+def pushAttrLoop : List UInt8 -> List UInt8 -> List UInt8
+  | [], acc => acc
+  | b :: rest, acc => pushAttrLoop rest (acc ++ escapeAttrByte b)
+
+def pushAttrBytes (xs : List UInt8) : List UInt8 :=
+  pushAttrLoop xs []
+
+def noRawAttrSpecials (xs : List UInt8) : Prop :=
+  ∀ c ∈ xs, c ≠ 60 ∧ c ≠ 62 ∧ c ≠ 34 ∧ c ≠ 39 ∧ c > 31 ∧ c ≠ 127
+
+-- Tag/attribute identifier validation predicate (`[a-z0-9-]+`, matching `html-tag-allowed-p`/`html-attr-allowed-p`).
+def isHtmlIdentByte (b : UInt8) : Bool :=
+  (97 ≤ b && b ≤ 122) || (48 ≤ b && b ≤ 57) || b == 45
+
+def isValidHtmlName (xs : List UInt8) : Bool :=
+  !xs.isEmpty && xs.all isHtmlIdentByte
+
+structure StreamBufState where
+  buf      : List UInt8
+  urlAttrs : List (List UInt8)
+  deriving DecidableEq
+
+def StreamBufState.init : StreamBufState :=
+  { buf := [], urlAttrs := [] }
+
+def pushText (st : StreamBufState) (txt : List UInt8) : StreamBufState :=
+  { st with buf := st.buf ++ pushTextBytes txt }
+
+def pushAttr (st : StreamBufState) (val : List UInt8) : StreamBufState :=
+  { st with buf := st.buf ++ pushAttrBytes val }
+
+def pushOpenTag (st : StreamBufState) (tag : List UInt8) : StreamBufState :=
+  { st with buf := st.buf ++ [60] ++ tag ++ [62] }
+
+def pushNamedAttr (st : StreamBufState) (name val : List UInt8) : StreamBufState :=
+  { st with buf := st.buf ++ [32] ++ name ++ [61, 34] ++ pushAttrBytes val ++ [34] }
+
+def pushSafeUrlAttr (st : StreamBufState) (name url : List UInt8) : StreamBufState :=
+  let su := safeUrlStreamBytes url
+  { buf := st.buf ++ [32] ++ name ++ [61, 34] ++ pushAttrBytes su ++ [34],
+    urlAttrs := su :: st.urlAttrs }
+
+inductive StreamStep : StreamBufState -> StreamBufState -> Prop where
+  | openTag {st : StreamBufState} (tag : List UInt8) (hvalid : isValidHtmlName tag = true) :
+      StreamStep st (pushOpenTag st tag)
+  | text {st : StreamBufState} (txt : List UInt8) :
+      StreamStep st (pushText st txt)
+  | attrVal {st : StreamBufState} (val : List UInt8) :
+      StreamStep st (pushAttr st val)
+  | namedAttr {st : StreamBufState} (name val : List UInt8) (hvalid : isValidHtmlName name = true) :
+      StreamStep st (pushNamedAttr st name val)
+  | safeUrlAttr {st : StreamBufState} (name url : List UInt8) (hvalid : isValidHtmlName name = true) :
+      StreamStep st (pushSafeUrlAttr st name url)
+
+inductive Reachable : StreamBufState -> Prop where
+  | base : Reachable StreamBufState.init
+  | step {st st'} : Reachable st -> StreamStep st st' -> Reachable st'
+
+theorem pushTextLoop_eq_append (xs acc : List UInt8) :
+    pushTextLoop xs acc = acc ++ escapeText xs := by
+  induction xs generalizing acc with
+  | nil => simp [pushTextLoop, escapeText]
+  | cons b rest ih =>
+    simp [pushTextLoop, escapeText, ih, List.append_assoc]
+
+theorem pushText_equiv_escapeText (st : StreamBufState) (txt : List UInt8) :
+    pushTextBytes txt = escapeText txt ∧ (pushText st txt).buf = st.buf ++ escapeText txt := by
+  have h : pushTextBytes txt = escapeText txt := by
+    unfold pushTextBytes
+    rw [pushTextLoop_eq_append]
+    simp
+  exact ⟨h, by simp [pushText, h]⟩
+
+theorem pushText_no_raw_specials (txt : List UInt8) :
+    noRawTagOrQuote (pushTextBytes txt) := by
+  rw [(pushText_equiv_escapeText StreamBufState.init txt).1]
+  exact escapeText_no_raw txt
+
+theorem pushText_buf_preserves_no_raw (st : StreamBufState) (txt : List UInt8)
+    (hbuf : noRawTagOrQuote st.buf) :
+    noRawTagOrQuote (pushText st txt).buf := by
+  intro c hc
+  simp [pushText] at hc
+  rcases hc with h1 | h2
+  · exact hbuf c h1
+  · exact pushText_no_raw_specials txt c h2
+
+theorem pushAttrLoop_eq_append (xs acc : List UInt8) :
+    pushAttrLoop xs acc = acc ++ escapeAttr xs := by
+  induction xs generalizing acc with
+  | nil => simp [pushAttrLoop, escapeAttr]
+  | cons b rest ih =>
+    simp [pushAttrLoop, escapeAttr, ih, List.append_assoc]
+
+theorem pushAttr_equiv_escapeAttr (st : StreamBufState) (val : List UInt8) :
+    pushAttrBytes val = escapeAttr val ∧ (pushAttr st val).buf = st.buf ++ escapeAttr val := by
+  have h : pushAttrBytes val = escapeAttr val := by
+    unfold pushAttrBytes
+    rw [pushAttrLoop_eq_append]
+    simp
+  exact ⟨h, by simp [pushAttr, h]⟩
+
+theorem escapeAttrByte_no_raw_specials (b : UInt8) :
+    noRawAttrSpecials (escapeAttrByte b) := by
+  unfold escapeAttrByte noRawAttrSpecials
+  split
+  · intro c hc; simp at hc
+  · rename_i hctl
+    simp at hctl
+    rcases hctl with ⟨hgt, hne127⟩
+    unfold escapeByte
+    split
+    · intro c hc; simp at hc; rcases hc with rfl | rfl | rfl | rfl | rfl <;> decide
+    · split
+      · intro c hc; simp at hc; rcases hc with rfl | rfl | rfl | rfl <;> decide
+      · split
+        · intro c hc; simp at hc; rcases hc with rfl | rfl | rfl | rfl <;> decide
+        · split
+          · intro c hc; simp at hc; rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+          · split
+            · intro c hc; simp at hc; rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+            · intro c hc
+              simp at hc
+              subst hc
+              rename_i h38 h60 h62 h34 h39
+              refine ⟨?_, ?_, ?_, ?_, by omega, hne127⟩
+              · intro h; subst h; exact h60 rfl
+              · intro h; subst h; exact h62 rfl
+              · intro h; subst h; exact h34 rfl
+              · intro h; subst h; exact h39 rfl
+
+theorem escapeAttr_no_raw_specials (xs : List UInt8) :
+    noRawAttrSpecials (escapeAttr xs) := by
+  induction xs with
+  | nil => intro c hc; simp [escapeAttr] at hc
+  | cons b rest ih =>
+    intro c hc
+    simp [escapeAttr] at hc
+    rcases hc with h1 | h2
+    · exact escapeAttrByte_no_raw_specials b c h1
+    · exact ih c h2
+
+theorem pushAttr_no_raw_specials (val : List UInt8) :
+    noRawAttrSpecials (pushAttrBytes val) := by
+  rw [(pushAttr_equiv_escapeAttr StreamBufState.init val).1]
+  exact escapeAttr_no_raw_specials val
+
+theorem pushAttr_buf_preserves_no_raw (st : StreamBufState) (val : List UInt8)
+    (hbuf : noRawAttrSpecials st.buf) :
+    noRawAttrSpecials (pushAttr st val).buf := by
+  intro c hc
+  simp [pushAttr] at hc
+  rcases hc with h1 | h2
+  · exact hbuf c h1
+  · exact pushAttr_no_raw_specials val c h2
+
+def UrlSafeInv (u : List UInt8) : Prop :=
+  hasAllowedUrlPrefix u = true ∧
+  isProtocolRelative u = false ∧
+  (∀ b ∈ u, b > 31 ∧ b ≠ 127 ∧ b ≠ 92)
+
+theorem safeUrlStream_safe (u : List UInt8) : UrlSafeInv (safeUrlStreamBytes u) := by
+  unfold safeUrlStreamBytes UrlSafeInv
+  split
+  · refine ⟨by decide, by decide, ?_⟩
+    intro b hb
+    simp [blockedUrlBytes] at hb
+    rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  · rename_i hcond
+    have hbad : hasBadUrlByte u = false := by
+      cases hb : hasBadUrlByte u
+      · rfl
+      · exfalso; apply hcond; simp [hb]
+    have hpr : isProtocolRelative u = false := by
+      cases hp : isProtocolRelative u
+      · rfl
+      · exfalso; apply hcond; simp [hp]
+    have hpre : hasAllowedUrlPrefix u = true := by
+      cases hp : hasAllowedUrlPrefix u
+      · exfalso; apply hcond; simp [hp]
+      · rfl
+    exact ⟨hpre, hpr, hasBadUrlByte_false_forall u hbad⟩
+
+theorem streaming_url_attr_safe {st : StreamBufState} (hr : Reachable st) :
+    ∀ u ∈ st.urlAttrs, UrlSafeInv u := by
+  induction hr with
+  | base =>
+    intro u hu
+    simp [StreamBufState.init] at hu
+  | step _ hs ih =>
+    cases hs with
+    | openTag _ _ => exact ih
+    | text _ => exact ih
+    | attrVal _ => exact ih
+    | namedAttr _ _ _ => exact ih
+    | safeUrlAttr name url _ =>
+      intro u hu
+      simp [pushSafeUrlAttr] at hu
+      rcases hu with rfl | hmem
+      · exact safeUrlStream_safe url
+      · exact ih u hmem
+
+theorem streaming_soundness_witness :
+    ∃ st, Reachable st ∧
+      st.urlAttrs = [[104, 116, 116, 112, 115, 58, 47, 47, 120], blockedUrlBytes] ∧
+      pushTextBytes [60, 38, 62] = [38, 108, 116, 59, 38, 97, 109, 112, 59, 38, 103, 116, 59] ∧
+      pushAttrBytes [0, 34, 127, 65] = [38, 113, 117, 111, 116, 59, 65] := by
+  let st1 := pushOpenTag StreamBufState.init [97] -- "a"
+  let st2 := pushSafeUrlAttr st1 [104, 114, 101, 102] [106, 97, 118, 97, 115, 99, 114, 105, 112, 116, 58, 49]
+  let st3 := pushSafeUrlAttr st2 [104, 114, 101, 102] [104, 116, 116, 112, 115, 58, 47, 47, 120]
+  let st4 := pushText st3 [60, 38, 62]
+  refine ⟨st4, ?_, by decide, by decide, by decide⟩
+  have r1 : Reachable st1 := Reachable.step Reachable.base (StreamStep.openTag _ (by decide))
+  have r2 : Reachable st2 := Reachable.step r1 (StreamStep.safeUrlAttr _ _ (by decide))
+  have r3 : Reachable st3 := Reachable.step r2 (StreamStep.safeUrlAttr _ _ (by decide))
+  exact Reachable.step r3 (StreamStep.text _)
+
+end SafeHtmlStreamingSoundness
+
 end AlienWebSafety
 
 -- Axiom audits (every public theorem uses only standard Lean axioms, 0 sorryAx, 0 custom axioms)
@@ -687,3 +1362,33 @@ end AlienWebSafety
 #print axioms AlienWebSafety.ReaderFenceLease.reachable_inv
 #print axioms AlienWebSafety.ReaderFenceLease.lease_no_active_reader_after_pin_release
 #print axioms AlienWebSafety.ReaderFenceLease.lease_multi_reader_fence_witness
+#print axioms AlienWebSafety.Http1FramingSafety.routeLookup_hit_implies_canonical
+#print axioms AlienWebSafety.Http1FramingSafety.routeLookup_noncanonical_is_404
+#print axioms AlienWebSafety.Http1FramingSafety.hasBadHdrValByte_false_forall
+#print axioms AlienWebSafety.Http1FramingSafety.parseDecLoop_all_digits
+#print axioms AlienWebSafety.Http1FramingSafety.parseDec_all_digits
+#print axioms AlienWebSafety.Http1FramingSafety.parseDec_valid_hdr_val
+#print axioms AlienWebSafety.Http1FramingSafety.chunkedValue_valid_hdr_val
+#print axioms AlienWebSafety.Http1FramingSafety.cl_name_is_cl
+#print axioms AlienWebSafety.Http1FramingSafety.cl_name_not_te
+#print axioms AlienWebSafety.Http1FramingSafety.te_name_is_te
+#print axioms AlienWebSafety.Http1FramingSafety.te_name_not_cl
+#print axioms AlienWebSafety.Http1FramingSafety.init_inv
+#print axioms AlienWebSafety.Http1FramingSafety.step_inv
+#print axioms AlienWebSafety.Http1FramingSafety.reachable_inv
+#print axioms AlienWebSafety.Http1FramingSafety.accepted_request_has_unique_body_length
+#print axioms AlienWebSafety.Http1FramingSafety.accepted_header_val_valid
+#print axioms AlienWebSafety.Http1FramingSafety.h1_framing_witness
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushTextLoop_eq_append
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushText_equiv_escapeText
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushText_no_raw_specials
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushText_buf_preserves_no_raw
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushAttrLoop_eq_append
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushAttr_equiv_escapeAttr
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.escapeAttrByte_no_raw_specials
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.escapeAttr_no_raw_specials
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushAttr_no_raw_specials
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.pushAttr_buf_preserves_no_raw
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.safeUrlStream_safe
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.streaming_url_attr_safe
+#print axioms AlienWebSafety.SafeHtmlStreamingSoundness.streaming_soundness_witness
