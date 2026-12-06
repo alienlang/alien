@@ -122,14 +122,29 @@
         ((wt/valid-header-name-p v) v)
         (t nil))))
 
+  ;; Index of the first ';' at or after pos outside a quoted-string (inside one, a backslash escapes the next byte),
+  ;; or n. A quoted value such as filename="a;b.txt" may contain ';', so parameters split here, not at every ';'.
+  (def- param-end ((s str) (pos i64) (n i64) (in-q bool)) -> i64
+    (if (fx>= pos n)
+      n
+      (let ((b (byte s pos)))
+        (cond
+          (in-q
+           (cond
+             ((fx= b 34) (param-end s (fx+ pos 1) n nil))
+             ((fx= b 92) (param-end s (fx+ pos 2) n t))
+             (t (param-end s (fx+ pos 1) n t))))
+          ((fx= b 59) pos)
+          ((fx= b 34) (param-end s (fx+ pos 1) n t))
+          (t (param-end s (fx+ pos 1) n nil))))))
+
   ;; Scan semicolon-delimited Content-Type parameters for a single valid boundary= value.
   (def- scan-boundary-params ((s str) (pos i64) (n i64) (found (? str))) -> (res/Result str MultipartErr)
     (if (fx>= pos n)
       (if (null found)
         (err-400 "multipart: missing boundary parameter")
         (res/Ok found))
-      (let* ((semi0 (bytes-find-byte s pos 59))
-             (end (if (fx< semi0 0) n semi0))
+      (let* ((end (param-end s pos n nil))
              (seg (wt/trim-ows (sub s pos end))))
         (if (fx= (len seg) 0)
           (scan-boundary-params s (fx+ end 1) n found)
@@ -281,8 +296,7 @@
       (if (or (null nm) (fx= (len nm) 0))
         (err-400 "multipart: Content-Disposition missing name parameter")
         (res/Ok (cons nm (if (null fn) "" fn))))
-      (let* ((semi0 (bytes-find-byte s pos 59))
-             (end (if (fx< semi0 0) n semi0))
+      (let* ((end (param-end s pos n nil))
              (seg (wt/trim-ows (sub s pos end))))
         (if (fx= (len seg) 0)
           (scan-disp-params s (fx+ end 1) n nm fn)
@@ -443,11 +457,18 @@
                                   (multipartstream-part-count st) (car nf) (cdr nf) ct nil 0
                                   (multipartstream-parts st))))))))))))
 
+  ;; Prepend body bytes c to the reversed chunk list, appending them to the head chunk while both stay under 256 bytes:
+  ;; a peer that dribbles its body in tiny feeds would otherwise cost a string plus a cons cell (~56 B) per body byte.
+  (def- push-chunk ((chunks (list str)) (c str)) -> (list str)
+    (cond
+      ((fx= (len c) 0) chunks)
+      ((and (not (null chunks)) (fx< (fx+ (len (car chunks)) (len c)) 256))
+       (cons (cat (car chunks) c) (cdr chunks)))
+      (t (cons c chunks))))
+
   ;; Finalize the active part from accumulated chunks plus final-tail, transitioning to next-state.
   (def- finish-part ((st MultipartStream) (final-tail str) (next-state i64) (rest-buf str)) -> MultipartStream
-    (let* ((chunks (if (fx> (len final-tail) 0)
-                     (cons final-tail (multipartstream-cur-chunks st))
-                     (multipartstream-cur-chunks st)))
+    (let* ((chunks (push-chunk (multipartstream-cur-chunks st) final-tail))
            (data (bytes-concat (reverse chunks)))
            (part (make-multipartpart (multipartstream-cur-name st)
                    (multipartstream-cur-filename st)
@@ -476,9 +497,7 @@
            (let ((after (fx+ idx dlen)))
              (cond
                ((fx< n (fx+ after 2))
-                (let ((chunks1 (if (fx> idx 0)
-                                 (cons (sub buf 0 idx) (multipartstream-cur-chunks st))
-                                 (multipartstream-cur-chunks st))))
+                (let ((chunks1 (push-chunk (multipartstream-cur-chunks st) (sub buf 0 idx))))
                   (res/Ok (cons nil (make-multipartstream cfg bnd 2
                                       (sub buf idx n) (multipartstream-total-bytes st)
                                       (multipartstream-part-count st)
@@ -500,7 +519,7 @@
                                  (multipartstream-part-count st)
                                  (multipartstream-cur-name st) (multipartstream-cur-filename st)
                                  (multipartstream-cur-ct st)
-                                 (cons (sub buf 0 flush-len) (multipartstream-cur-chunks st))
+                                 (push-chunk (multipartstream-cur-chunks st) (sub buf 0 flush-len))
                                  (fx+ (multipartstream-cur-bytes st) flush-len)
                                  (multipartstream-parts st)))))))
         (t (res/Ok (cons nil st))))))
