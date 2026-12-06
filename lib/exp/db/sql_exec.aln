@@ -1,7 +1,7 @@
 ;;; PostgreSQL-facing SQL adaptations for the bounded exp.sql relational executor.
 (module exp.db.sql_exec
   (export sql-command SqlCommand sqlcommand-stmt sqlcommand-body sqlcommand-returning
-    sql-index-ddls sql-index-ddl sql-index-known-p sql-record-index sql-create-table sql-hidden-table-p sql-guard-write
+    sql-index-ddls sql-index-ddls-for sql-index-ddl sql-index-known-p sql-record-index sql-create-table sql-hidden-table-p sql-guard-write
     sql-normalize pg-select-text sql-param-count sql-returning-query sql-describe-query)
   (import result :as res)
   (import exp.sql :as sql)
@@ -133,27 +133,46 @@
 
   ;; Rebuild SQL indexes from typed definitions and current snapshot rows.
   (def sql-index-ddls ((snap st/DbSnap)) -> (res/Result (list str) dbt/DbErr)
+    (sql-index-ddls-for snap nil))
+
+  ;; Index DDLs whose target table (lowercased) is in tables, or all of them when tables is nil, so a statement that
+  ;; projects only the tables it names never builds an index over a table it did not project.
+  (def sql-index-ddls-for ((snap st/DbSnap) (tables (? (map str bool)))) -> (res/Result (list str) dbt/DbErr)
     (match (index-catalog snap)
       ((res/Err e) (res/Err e))
       ((res/Ok td)
        (cond ((null td) (res/Ok nil))
              ((fx> (len (st/tabledata-rows td)) 256) (res/Err (dbt/DbErrRange "SQL index catalog exceeds 256 definitions")))
-             (t (index-ddls-loop (st/db-snap-all-rows snap (dbt/tableschema-id (st/tabledata-schema td))) nil))))))
+             (t (index-ddls-loop (st/db-snap-all-rows snap (dbt/tableschema-id (st/tabledata-schema td))) tables nil))))))
 
-  ;; Validate every durable catalog row before exposing it to the SQL planner.
-  (def- index-ddls-loop ((rows (list dbt/DbRow)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
+  ;; Validate every durable catalog row before exposing it to the SQL planner (rows of unselected tables included).
+  (def- index-ddls-loop ((rows (list dbt/DbRow)) (tables (? (map str bool))) (acc (list str)))
+      -> (res/Result (list str) dbt/DbErr)
     (if (null rows) (res/Ok (reverse acc))
       (match (dbt/dbrow-vals (car rows))
         ((vec _ (dbt/DbText name) (dbt/DbText table) (dbt/DbText col) (dbt/DbBool uniq))
          (match (sql-index-ddl name table col uniq)
            ((res/Err e) (res/Err e))
-           ((res/Ok ddl) (index-ddls-loop (cdr rows) (cons ddl acc)))))
+           ((res/Ok ddl)
+            (index-ddls-loop (cdr rows) tables
+                             (if (or (null tables) (has tables (string-downcase table))) (cons ddl acc) acc)))))
         (_ (res/Err (dbt/DbErrConstraint "invalid SQL index catalog row"))))))
 
-  ;; The catalog's native hash index supports idempotent CREATE INDEX IF NOT EXISTS.
+  ;; Index names are one case-insensitive namespace (SQLite rule): an exact hit uses the catalog's native hash
+  ;; index, otherwise every catalog row is compared case-folded so idx1 and IDX1 collide.
   (def sql-index-known-p ((snap st/DbSnap) (name str)) -> bool
     (let ((id (get (st/dbsnap-name-to-id snap) (catalog-name))))
-      (and (not (null id)) (not (null (st/db-index-eq snap id "by_name" (dbt/DbText name)))))))
+      (and (not (null id))
+           (or (not (null (st/db-index-eq snap id "by_name" (dbt/DbText name))))
+               (index-name-ci-loop (st/db-snap-all-rows snap id) (string-downcase name))))))
+
+  ;; Case-folded scan of catalog rows for an index name (malformed rows never match).
+  (def- index-name-ci-loop ((rows (list dbt/DbRow)) (lname str)) -> bool
+    (cond ((null rows) nil)
+          ((match (dbt/dbrow-vals (car rows))
+             ((vec _ (dbt/DbText n) _ _ _) (equal (string-downcase n) lname))
+             (_ nil)) t)
+          (t (index-name-ci-loop (cdr rows) lname))))
 
   ;; Find an unused catalog primary key even after a native removal leaves holes.
   (def- free-index-pk ((rows (map i64 dbt/DbRow)) (pk i64)) -> i64
@@ -219,6 +238,11 @@
          ((res/Err e) (res/Err (dbt/DbErrSql e)))
          ((res/Ok _) (st/db-txn-create-table tx sc))))))
 
+  ;; True when a table name in names equals low case-insensitively: the SQL projection folds names, so a second table
+  ;; differing only in case would make every statement naming either one fail with "table already exists".
+  (def- name-taken-p ((names (list str)) (low str)) -> bool
+    (cond ((null names) nil) ((equal (string-downcase (car names)) low) t) (t (name-taken-p (cdr names) low))))
+
   ;; Stage supported CREATE TABLE DDL as a native schema registration.
   (def sql-create-table ((tx st/DbTxn) (stmt p/Stmt)) -> (res/Result st/DbTxn dbt/DbErr)
     (match stmt
@@ -226,7 +250,7 @@
        (let* ((snap (st/dbtxn-staging-snap tx)) (pk (table-pk-name constraints)))
          (cond
            ((sql-hidden-table-p name) (res/Err (dbt/DbErrUnsupported "reserved SQL relation name")))
-           ((has (st/dbsnap-name-to-id snap) name)
+           ((name-taken-p (map-keys (st/dbsnap-name-to-id snap)) (string-downcase name))
             (if ifne (res/Ok tx) (res/Err (dbt/DbErrSql "table already exists"))))
            ((or (null pk) (not (null query)) (fx> (len cols) 128))
             (res/Err (dbt/DbErrUnsupported "CREATE TABLE requires explicit columns and one integer PRIMARY KEY (128 columns max)")))
