@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 18 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 16 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -283,89 +283,12 @@ fn xan_st_t12_good_limits() -> Val {
     ]
 }
 
-/// Wave-T14 match-binder positives: monomorphic refined alias, inline field refinement, closed symbol union,
-/// generic ADTs instantiated with refined/union type args, nested patterns, wildcards, and module-qualified variants.
-// local
-fn xan_st_t14_good_match(port: Val, meth2: Val) -> Val {
-    let res = "(data (Result a e) (Ok (val a)) (Err (err e)))";
-    let ep = "(data Ep (Ok (port Port)) (No))";
-    let vr = "(data Res (Err (v Method)))";
-    let vc = "(def vc ((v Method)) -> i64 (case v ((get) 1) ((post) 2)))";
-    vec![
-        concat(meth2, " ", vr, " ", vc, " (def rc ((r Res)) -> i64 (match r ((Err v) (vc v))))"),
-        concat(meth2, " ", vr, " (def rc ((r Res)) -> i64 (ensures (>= result 1)) (match r ((Err v) (case v ((get) 1) ((post) 2)))))"),
-        concat(meth2, " ", vr, " (def rc ((r Res)) -> i64 (ensures (>= result 1)) (match r ((Err v) (if (eq v 'get) 1 (if (eq v 'post) 2 -99)))))"),
-        concat(meth2, " ", vr, " (def rc ((r Res)) -> Method (match r ((Err v) v)))"),
-        concat(meth2, " ", vr, " (def rc ((r Res)) -> Res (match r ((Err v) (Err v))))"),
-        concat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))"),
-        concat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) (_ 1)))"),
-        concat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) :when (< p 1) (- 0 5)) ((Ok p) p) ((No) 1)))"),
-        concat(port, " (data Span (Range (lo Port) (hi Port))) (def plo ((s Span)) -> i64 (ensures (>= result 1)) (match s ((Range lo hi) lo)))"),
-        "(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def phi ((x Iv)) -> i64 (ensures (>= result 0)) (match x ((R a b) b)))",
-        concat(port, " (data PairPort (Mk (a Port) (b i64))) (def pf ((x PairPort)) -> i64 (ensures (>= result 1)) (match x ((Mk p _) p)))"),
-        concat(port, " ", res, " (def mk ((p Port)) -> (Result Port i64) (Ok p)) (def gp ((r (Result Port i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) 1)))"),
-        concat(meth2, " ", res, " ", vc, " (def gv ((r (Result i64 Method))) -> i64 (match r ((Ok n) n) ((Err v) (vc v))))"),
-        concat(port, " (type PrivPort (Port p (<= p 1023))) ", res, " (def f ((r (Result Port PrivPort))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err q) q)))"),
-        concat(port, " (type P2 Port) ", res, " (def f ((r (Result P2 i64))) -> (Result Port i64) r) (def g ((r (Result P2 i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) 1)))"),
-        concat(port, " ", ep, " (data Outer (Wrap (ep Ep)) (Empty)) (def pl ((o Outer)) -> i64 (ensures (>= result 1)) (match o ((Wrap (Ok p)) p) ((Wrap (No)) 1) ((Empty) 1)))"),
-        concat(port, " (data (Plist a) (Pnil) (Pcons (hd a) (tl (Plist a)))) (def snd-or ((xs (Plist Port))) -> i64 (ensures (>= result 1)) (match xs ((Pcons _ (Pcons p _)) p) ((Pcons p Pnil) p) (Pnil 1)))"),
-        concat("(module m (export Port Ep Ok No pl) ", port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1))))"),
-        concat("(module m (export Port Method Result Ok Err) ", port, " ", meth2, " ", res, ") (import m)", " (def vc ((v m/Method)) -> i64 (case v ((get) 1) ((post) 2)))", " (def gp ((r (m/Result m/Port i64))) -> i64 (ensures (>= result 1)) (match r ((m/Ok p) p) ((m/Err e) 1)))", " (def gv ((r (m/Result i64 m/Method))) -> i64 (match r ((m/Ok n) n) ((m/Err v) (vc v))))")
-    ]
-}
-
-/// Wave-T14 match-binder soundness negatives: over-strong ensures, plain/cross-variant fields, shadowing, any/utd
-/// scrutinees, wrapper laundering, generic retype/polymorphic laundering, container fields, and effectful forgery.
-// local
-fn xan_st_t14_bad_match(port: Val, meth2: Val) -> Val {
-    let res = "(data (Result a e) (Ok (val a)) (Err (err e)))";
-    let ep = "(data Ep (Ok (port Port)) (No))";
-    let vr = "(data Res (Err (v Method)))";
-    let vc = "(def vc ((v Method)) -> i64 (case v ((get) 1) ((post) 2)))";
-    vec![
-        concat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 99999)) (match e ((Ok p) p) ((No) 1)))"),
-        "(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def f ((x Iv)) -> i64 (ensures (>= result 0)) (match x ((R a b) a)))",
-        concat(port, " (data D (A (x Port)) (B (x i64))) (def f ((d D)) -> i64 (ensures (>= result 1)) (match d ((A x) x) ((B x) x)))"),
-        concat(port, " (data D (A (x Port)) (B (x i64))) (def f ((d D)) -> i64 (ensures (>= result 1)) (match d ((or (A x) (B x)) x)))"),
-        concat(port, " ", ep, " (def f ((x any)) -> i64 (ensures (>= result 1)) (match x ((Ok p) p) (_ 1)))"),
-        concat(port, " ", ep, " (def f ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (let ((p (- 0 5))) p)) ((No) 1)))"),
-        concat(port, " ", ep, " (data Pl (P (v i64))) (def f ((e Ep) (q Pl)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (match q ((P p) p))) ((No) 1)))"),
-        "(type Empty (i64 n (and (< n 0) (> n 0)))) (data Weird (W (e Empty) (x i64))) (def f ((w Weird)) -> i64 (ensures (>= result 999)) (match w ((W _ x) x)))",
-        concat(port, " ", ep, " (def bad () -> Ep (Ok 0))"),
-        "(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def bad () -> Iv (R 1 -1))",
-        concat(port, " ", res, " (def bad () -> (Result Port i64) (Ok 0))"),
-        concat(meth2, " ", res, " (def bad () -> (Result i64 Method) (Err 'delete))"),
-        concat(port, " (data (Plist a) (Pnil) (Pcons (hd a) (tl (Plist a)))) (def bad () -> (Plist Port) (Pcons 80 (Pcons 0 (Pnil))))"),
-        concat(port, " ", ep, " (def bad ((xs (vec Ep))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (vec-ref xs 0) ((Ok p) p) ((No) 1)))"),
-        concat(meth2, " ", vr, " ", vc, " (def bad ((xs (vec Res))) -> i64 (requires (> (vec-len xs) 0)) (match (vec-ref xs 0) ((Err v) (vc v))))"),
-        concat(meth2, " ", vr, " (def bad ((xs (vec Res))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (vec-ref xs 0) ((Err v) (case v ((get) 1) ((post) 2)))))"),
-        concat(port, " ", ep, " (data Outer (Wrap (ep Ep)) (Empty)) (def bad ((xs (vec Outer))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (vec-ref xs 0) ((Wrap (Ok p)) p) ((Wrap (No)) 1) ((Empty) 1)))"),
-        concat(port, " ", ep, " (data Outer (Wrap (ep Ep))) (def bad ((xs (vec Ep))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (Wrap (vec-ref xs 0)) ((Wrap (Ok p)) p) ((Wrap (No)) 1)))"),
-        concat(port, " ", ep, " (data (Box a) (Wrap (val a))) (def bad ((xs (vec Ep))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (Wrap (vec-ref xs 0)) ((Wrap (Ok p)) p) ((Wrap (No)) 1)))"),
-        concat(port, " ", ep, " (struct Wrap (ep Ep)) (def bad ((xs (vec Wrap))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (match (Wrap-ep (vec-ref xs 0)) ((Ok p) p) ((No) 1)))"),
-        concat(port, " ", res, " (def bad ((r (Result Port i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) e)))"),
-        concat(port, " ", res, " (def bad ((r (Result i64 i64))) -> (Result Port i64) (match r ((Ok n) r) ((Err e) (Err e))))"),
-        concat(port, " (type PrivPort (Port p (<= p 1023))) ", res, " (def bad ((r (Result i64 Port))) -> (Result i64 PrivPort) (match r ((Ok n) (Ok n)) ((Err e) r)))"),
-        concat(port, " ", res, " (def (wrap a) ((x a)) -> (Result a i64) (Ok x)) (def bad () -> (Result Port i64) (wrap 0))"),
-        concat(port, " ", res, " (def (id-res a) ((r (Result a i64)) (x a)) -> (Result a i64) (Ok x)) (def bad ((r (Result Port i64))) -> (Result Port i64) (id-res r 0))"),
-        concat(meth2, " ", res, " ", vr, " (def (rmk a) ((n i64) (r (Result a i64)) (x a)) -> (Result a i64) (requires (>= n 0)) (decreases n) (if (= n 0) (Ok x) (rmk (- n 1) r x))) (def bad ((r (Result Method i64)) (xs (vec Res))) -> (Result Method i64) (requires (> (vec-len xs) 0)) (match (vec-ref xs 0) ((Err v) (rmk 1 r v))))"),
-        concat(port, " (data (Bag a) (One (x a)) (Many (xs (vec a)))) (def bad ((b (Bag Port))) -> i64 (match b ((One x) x) ((Many xs) 1)))"),
-        concat(port, " ", res, " (def forge () -> (Result Port i64) (!io) (Ok -5))"),
-        concat(meth2, " ", res, " (struct Wrap (r (Result i64 Method))) (def forge () -> Wrap (!io) (make-Wrap (Err 'nope)))"),
-        concat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (pl (funcall Ok 0)))"),
-        concat(port, " ", ep, " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (pl (apply Ok (list 0))))"),
-        concat(port, " (struct S (port Port)) (def pl ((s S)) -> i64 (ensures (>= result 1)) (s-port s))", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (pl (funcall make-S 0)))"),
-        concat(port, " ", res, " (def gp ((r (Result Port i64))) -> i64 (ensures (>= result 1)) (match r ((Ok p) p) ((Err e) 1)))", " (def mk0 () -> (Result i64 i64) (Ok 0)) (def (go !e) ((f (fn () i64 !e))) -> i64 !e (gp (mk0)))"),
-        concat(port, " (def gq ((p Port)) -> i64 (ensures (>= result 1)) p)", " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (gq 0))"),
-        "(type a (i64 p (>= p 100))) (data (G a) (Mk (v a))) (def use ((g (G i64))) -> i64 (ensures (>= result 100)) (match g ((Mk v) v)))",
-        concat(meth2, " (type a Method) (data (G a) (Mk (v a)))", " (def use ((g (G sym))) -> i64 (ensures (<= result 2)) (match g ((Mk v) (case v ((get) 1) ((post) 2) (else 99)))))")
-    ]
-}
-
 /// Test 27 (Wave-T12): singleton symbol literal types with exhaustive `case` (#4), polymorphic length-indexed
-/// vectors (#5) and refinement type aliases with struct/ADT field invariants (#6), plus Wave-T14 ADT match-binder
-/// field invariants and generic ADT instantiations. Every positive carries real kernel certificates and every
-/// negative fails closed for its own stated reason.
+/// vectors (#5) and refinement type aliases with struct/ADT field invariants (#6). Every positive carries real
+/// kernel certificates and every negative fails closed for its own stated reason. The headline obligations are
+/// that a closed symbol union plus an exhaustive case discharges a real contract while its FALSE variant is
+/// refuted, that only the length RELATION (never an absolute length) is assumed for a symbolic index, and that
+/// a refinement predicate is proved at every construction site before any accessor may assume it.
 // !caps: (!io !try)
 pub fn xan_st_t12_sym_polyvec_refine() -> Val {
     let meth = "(type Method (or 'get 'post 'put 'delete))";
@@ -381,10 +304,7 @@ pub fn xan_st_t12_sym_polyvec_refine() -> Val {
                 xan_st_t12_good_refine(port, ep),
                 append(
                     xan_st_t12_good_review(port, meth2),
-                    append(
-                        xan_st_t12_good_review2(port),
-                        append(xan_st_t12_good_limits(), xan_st_t14_good_match(port, meth2))
-                    )
+                    append(xan_st_t12_good_review2(port), xan_st_t12_good_limits())
                 )
             )
         )
@@ -397,10 +317,7 @@ pub fn xan_st_t12_sym_polyvec_refine() -> Val {
                 xan_st_t12_bad_refine(port, ep),
                 append(
                     xan_st_t12_bad_review(port, meth2),
-                    append(
-                        xan_st_t12_bad_review2(port),
-                        append(xan_st_t12_bad_limits(), xan_st_t14_bad_match(port, meth2))
-                    )
+                    append(xan_st_t12_bad_review2(port), xan_st_t12_bad_limits())
                 )
             )
         )
@@ -417,28 +334,16 @@ pub fn xan_st_t12_sym_polyvec_refine() -> Val {
         "(def (copy N) ((a (i64-vec N))) -> int (+ (i64-vec-len a) 0))",
         "(def (copy N) ((a (i64-vec N))) -> int (i64-vec-len a))"
     );
-    let eq3 = xan_verify_opt_equiv(
-        concat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (+ p 0)) ((No) 1)))"),
-        concat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))")
-    );
     let eqb1 = xan_verify_opt_equiv(
         concat(meth, " (def c ((m Method)) -> i64 (case m ((get) 200) (t 1)))"),
         concat(meth, " (def c ((m Method)) -> i64 (case m ((get) 201) (t 1)))")
-    );
-    let eqb2 = xan_verify_opt_equiv(
-        concat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) (+ p 1)) ((No) 1)))"),
-        concat(port, " (data Ep (Ok (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))")
     );
     let ok = if al_truthy(&(head(gr))) {
         if al_truthy(&(head(br))) {
             if al_truthy(&(head(cnt))) {
                 if al_truthy(&(head(cnt6))) {
                     if al_truthy(&(head(eq1))) {
-                        if al_truthy(&(head(eq2))) {
-                            (if al_truthy(&(head(eq3))) { (head(eqb1).is_none() && head(eqb2).is_none()) } else { None })
-                        } else {
-                            None
-                        }
+                        (if al_truthy(&(head(eq2))) { head(eqb1).is_none() } else { None })
                     } else {
                         None
                     }
@@ -457,7 +362,7 @@ pub fn xan_st_t12_sym_polyvec_refine() -> Val {
     xan_st_report(
         "t12-sym-polyvec-refine",
         ok,
-        (if (!al_truthy(&(head(gr)))) { concat("positive suite failed: ", tail(gr).to_string()) } else { (if (!al_truthy(&(head(br)))) { concat("negative suite failed: ", tail(br).to_string()) } else { (if (!al_truthy(&(head(cnt)))) { concat("counted symbol-union positive failed: ", tail(cnt).to_string()) } else { (if (!al_truthy(&(head(cnt6)))) { concat("counted field-invariant positive failed: ", tail(cnt6).to_string()) } else { (if (!al_truthy(&(head(eq1)))) { concat("closed-union case equivalence failed: ", tail(eq1).to_string()) } else { (if (!al_truthy(&(head(eq2)))) { concat("length-indexed equivalence failed: ", tail(eq2).to_string()) } else { (if (!al_truthy(&(head(eq3)))) { concat("match-binder equivalence failed: ", tail(eq3).to_string()) } else { (if al_truthy(&(head(eqb1))) { "a drifted closed-union case body was accepted as equivalent" } else { (if al_truthy(&(head(eqb2))) { "a drifted match-binder body was accepted as equivalent" } else { concat("positive=", tail(gr).to_string(), " rejected=", tail(br).to_string(), "/", tail(br).to_string(), " case_vcs=", (al_at(tail(cnt), 3)).to_string(), " case_kernel_certs=", (al_at(tail(cnt), 4)).to_string(), " field_vcs=", (al_at(tail(cnt6), 3)).to_string(), " field_kernel_certs=", (al_at(tail(cnt6), 4)).to_string(), " equiv_valid=3/3 equiv_bad_rejected=2/2") }) }) }) }) }) }) }) }) })
+        (if (!al_truthy(&(head(gr)))) { concat("positive suite failed: ", tail(gr).to_string()) } else { (if (!al_truthy(&(head(br)))) { concat("negative suite failed: ", tail(br).to_string()) } else { (if (!al_truthy(&(head(cnt)))) { concat("counted symbol-union positive failed: ", tail(cnt).to_string()) } else { (if (!al_truthy(&(head(cnt6)))) { concat("counted field-invariant positive failed: ", tail(cnt6).to_string()) } else { (if (!al_truthy(&(head(eq1)))) { concat("closed-union case equivalence failed: ", tail(eq1).to_string()) } else { (if (!al_truthy(&(head(eq2)))) { concat("length-indexed equivalence failed: ", tail(eq2).to_string()) } else { (if al_truthy(&(head(eqb1))) { "a drifted closed-union case body was accepted as equivalent" } else { concat("positive=", tail(gr).to_string(), " rejected=", tail(br).to_string(), "/", tail(br).to_string(), " case_vcs=", (al_at(tail(cnt), 3)).to_string(), " case_kernel_certs=", (al_at(tail(cnt), 4)).to_string(), " field_vcs=", (al_at(tail(cnt6), 3)).to_string(), " field_kernel_certs=", (al_at(tail(cnt6), 4)).to_string(), " equiv_valid=2/2 equiv_bad_rejected=1/1") }) }) }) }) }) }) })
     )
 }
 

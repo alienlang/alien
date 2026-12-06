@@ -3839,7 +3839,7 @@ function xaO2PreLoop(stk, funs, globs, cspec, intop) {
                   }
                 }
               } else if (al_equal(hn, "__xa_uniq")) {
-                if (((argc < 2n) || (argc > 4n))) {
+                if (((argc < 2n) || (argc > 3n))) {
                   throw new Error("Malformed __xa_uniq form");
                 } else {
                   return xaO2PreLoop(cons(cons(nth(1n, args), lex), rem), funs, globs, cspec, intop);

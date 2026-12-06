@@ -2853,11 +2853,7 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		retain := ((!(fd == nil)) && (idleNs > 0) && (alLen(live) < limit))
 		nextIdle := func() any {
 			if alTruthy(retain) {
-				if (fd == nil) {
-					return idle
-				} else {
-					return alPut(idle, key, alCons(alCons(fd, alWrap((now + idleNs))), live))
-				}
+				return alPut(idle, key, alCons(alCons(fd, alWrap((now + idleNs))), live))
 			} else if ((!(entries == nil)) && (live == nil)) {
 				return alDel(idle, key)
 			} else if ((!(entries == nil)) && (alLen(live) < alLen(entries))) {

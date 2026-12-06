@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1074,43 +1074,6 @@ pub fn xa_typ_eval_let(isstar: Val, args: Val, env: Val, kstk: Val, state: Val) 
     }
 }
 
-/// Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
-/// whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
-pub fn xa_typ_mfld_call(args: Val, env: Val) -> Val {
-    let spec = xa_gtyp_mfld_spec(args);
-    let rhs = (if spec.is_none() { None } else { nth(1, args) });
-    let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs)).is_none())) {
-        nth(1, rhs)
-    } else {
-        None
-    };
-    let vh = (if vs.is_none() { None } else { xa_avl_get(vs.to_string(), env) });
-    if ((!vh.is_none()) &&
-        (tail(vh) == concat("struct:", nth(1, spec))) &&
-        (xa_avl_get(head(spec).to_string(), env)).is_none()) {
-        vec![head(spec), vs]
-    } else {
-        None
-    }
-}
-
-/// Legacy type of a generic ADT `match` field binder from the marker's instantiated raw-type hint (see
-/// `xa-mac-mfld-hint`), when the matched value is statically that ADT and the accessor is unshadowed; else nil.
-pub fn xa_typ_mfld_hint(args: Val, env: Val, state: Val) -> Val {
-    let spec = xa_gtyp_mfld_spec(args);
-    let call = (if (pairp(spec) && pairp(tail(tail(spec)))) { xa_typ_mfld_call(args, env) } else { None });
-    let ty = if call.is_none() {
-        0
-    } else {
-        xa_norm_type_in(nth(2, spec), nth(2, state), true, None, true)
-    };
-    if (ty == 0) {
-        None
-    } else {
-        ty
-    }
-}
-
 /// Core explicit-stack gradual type inferencer computing the static type of an expression under `env` and `state`.
 pub fn xa_typ_eval(expr: Val, env: Val, kstk: Val, state: Val) -> Val {
     if expr.is_none() {
@@ -1151,11 +1114,7 @@ pub fn xa_typ_eval(expr: Val, env: Val, kstk: Val, state: Val) -> Val {
                     xa_typ_eval(xa_typ_last_expr(args), env, kstk, state)
                 }
             } else if (hn == "__xa_uniq") {
-                if al_truthy(&(xa_typ_mfld_hint(args, env, state))) {
-                    xa_typ_cont(xa_typ_mfld_hint(args, env, state), kstk, state)
-                } else if al_truthy(&(xa_typ_mfld_call(args, env))) {
-                    xa_typ_eval(xa_typ_mfld_call(args, env), env, kstk, state)
-                } else if (pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(&(xa_cc_copy_tag_p(nth(2, args))))) {
+                if (pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(&(xa_cc_copy_tag_p(nth(2, args))))) {
                     xa_typ_eval(nth(1, nth(2, args)), env, kstk, state)
                 } else if pairp(tail(args)) {
                     let d = (if pairp(tail(tail(args))) { xa_typ_ann_num_name(nth(2, args), state) } else { None });
@@ -2351,13 +2310,7 @@ pub fn xa_typ_chk_loop(stk: Val, state: Val) -> Val {
                         } else if (hn == "__xa_contract_fail") {
                             xa_typ_chk_loop(xa_typ_chk_push_all0(args, env, rem), state)
                         } else if (hn == "__xa_uniq") {
-                            if (!xa_gtyp_mfld_spec(args).is_none()) {
-                                if al_truthy(&(xa_typ_chk_ret(expr, env, exp, state))) {
-                                    xa_typ_chk_loop(rem, state)
-                                } else {
-                                    None
-                                }
-                            } else if (pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(&(xa_cc_copy_tag_p(nth(2, args))))) {
+                            if (pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(&(xa_cc_copy_tag_p(nth(2, args))))) {
                                 xa_typ_chk_loop(cons(vec![nth(1, nth(2, args)), env, exp], rem), state)
                             } else if pairp(tail(args)) {
                                 xa_typ_chk_loop(cons(vec![nth(1, args), env, exp], rem), state)

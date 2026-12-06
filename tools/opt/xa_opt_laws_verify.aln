@@ -606,7 +606,7 @@
 
 ;; Return true if a variable is statically known to hold a proper list.
 (def xao-var-is-list-p ((s sym) (int-vars xao-sym-any-map)) -> bool
-  (xao-ivk-list-p (get-or int-vars s nil)))
+  (eq (get-or int-vars s nil) 'list))
 
 ;; Return the final element of a non-empty proper list.
 (def (xao-last-elem a) ((xs (list a))) -> a
@@ -809,7 +809,7 @@
      (if (and (symbolp expr) (not (eq expr t)) (not (null expr)))
        (let ((ivk (get-or int-vars expr nil)))
          (or (eq (get-or shadow expr nil) t)
-             (and (not (null ivk)) (not (xao-ivk-non-int-p ivk)))))
+             (and (not (null ivk)) (not (eq ivk 'non-int)))))
        t))
     ((not (and (symbolp (car expr)) (xao-proper-list-p expr))) nil)
     (t
@@ -1010,495 +1010,50 @@
       (eq rname 'and-true) (eq rname 'and-false) (eq rname 'or-false) (eq rname 'or-true)
       (eq rname 'append-nil-l) (eq rname 'car-cons) (eq rname 'cdr-cons)))
 
-;; Unwrap nested `#(ty-in inner-ty inner-al)` scope wrappers so a substituted type argument resolves in its defining alias map.
-(def- xao-unwrap-ty-env (ty al)
-  (if (and (vecp ty) (fx= (len ty) 3) (eq (at ty 0) 'ty-in))
-    (xao-unwrap-ty-env (at ty 1) (at ty 2))
-    (values ty al)))
-
-;; Bind every type parameter of a generic ADT/struct declaration to an opaque `#(ty-unknown)` sentinel so
-;; declaration type parameters shadow same-named aliases and never trust unchecked generic type arguments.
-(def- xao-bind-ty-unknown (tparams acc)
-  (if (null tparams)
-    acc
-    (xao-bind-ty-unknown (cdr tparams) (put acc (car tparams) (vec 'ty-unknown)))))
-
-;; Bind generic type parameter names to `(vec 'ty-in arg-ty arg-al)` entries for positional instantiation.
-(def- xao-bind-ty-subst (tparams args arg-al acc)
-  (if (or (null tparams) (null args))
-    acc
-    (xao-bind-ty-subst (cdr tparams) (cdr args) arg-al
-      (put acc (car tparams) (vec 'ty-in (car args) arg-al)))))
-
-;; Map `xao-subst-ty-vars` over a list of type argument expressions.
-(def- xao-subst-ty-list (xs subst (depth i64) acc)
-  (if (null xs)
-    (reverse acc)
-    (xao-subst-ty-list (cdr xs) subst depth (cons (xao-subst-ty-vars (car xs) subst depth) acc))))
-
-;; Substitute generic type parameters in a field or alias body type expression, preserving each argument's defining alias scope.
-(def- xao-subst-ty-vars (ty subst (depth i64))
-  (cond
-    ((or (null subst) (fx>= depth 24)) ty)
-    ((and (vecp ty) (fx>= (len ty) 1) (or (eq (at ty 0) 'ty-in) (eq (at ty 0) 'ty-unknown))) ty)
-    (t
-     (let ((base (xao-decl-type-base ty 0)))
-       (cond
-         ((xao-non-nil-sym-p base)
-          (let ((s (string-downcase (str base))))
-            (if (has subst s) (get subst s) base)))
-         ((and (pairp base) (xao-proper-list-p base))
-          (if (eq (car base) 'quote)
-            base
-            (cons (car base) (xao-subst-ty-list (cdr base) subst (fx+ depth 1) nil))))
-         (t base))))))
-
-;; Resolve a type expression through `#(ty-in ...)` wrappers, Wave-T12 refinements, and `(type ...)` aliases (plain and generic)
-;; until reaching a non-alias head, returning `(values resolved-ty resolved-al)` or `(values nil al)` on cycle/overflow.
-(def- xao-resolve-type-head (ty al visiting (depth i64))
-  (bind (ty1 al1) (xao-unwrap-ty-env ty al)
-    (let ((base (xao-decl-type-base ty1 0)))
-      (cond
-        ((fx>= depth 24) (values nil al1))
-        ((xao-non-nil-sym-p base)
-         (let ((s (string-downcase (str base))))
-           (if (and (not (null al1)) (not (has visiting s)) (has al1 s))
-             (let ((entry (get al1 s)))
-               (if (and (vecp entry) (eq (at entry 0) 'alias) (null (at entry 1)))
-                 (let ((eal (if (and (fx> (len entry) 3) (not (null (at entry 3)))) (at entry 3) al1)))
-                   (xao-resolve-type-head (at entry 2) eal (put visiting s t) (fx+ depth 1)))
-                 (values base al1)))
-             (values base al1))))
-        ((and (pairp base) (xao-proper-list-p base) (xao-non-nil-sym-p (car base)))
-         (let ((hs (string-downcase (str (car base))))
-               (args (cdr base)))
-           (if (and (not (null al1)) (not (has visiting hs)) (has al1 hs))
-             (let ((entry (get al1 hs)))
-               (if (and (vecp entry) (eq (at entry 0) 'alias) (not (null (at entry 1)))
-                        (fx= (xao-proper-list-len args) (xao-proper-list-len (at entry 1))))
-                 (let* ((subst (xao-bind-ty-subst (at entry 1) args al1 (map)))
-                        (eal (if (and (fx> (len entry) 3) (not (null (at entry 3)))) (at entry 3) al1))
-                        (inst (xao-subst-ty-vars (at entry 2) subst 0)))
-                   (xao-resolve-type-head inst eal (put visiting hs t) (fx+ depth 1)))
-                 (values base al1)))
-             (values base al1))))
-        (t (values base al1))))))
-
-;; Return true if `ty` resolves through refinements and `(type ...)` aliases to the fixnum type `i64`/`fixnum`.
-(def- xao-type-is-i64-p (ty al) -> bool
-  (bind (rty _ral) (xao-resolve-type-head ty al (map) 0)
-    (xao-i64-type-p rty)))
-
-;; True when 1..6 field types all resolve to `i64`: the compiler stores such a monomorphic struct's fields as raw 64-bit
-;; integers, so a field read may exceed the fix61 range and must be treated as an exact `int`.
-(def xao-raw-i64-ftys-p ((ftys (list any)) al) -> bool
-  (let ((n (xao-proper-list-len ftys)))
-    (and (fx>= n 1) (fx<= n 6) (xao-all-i64-tys-p ftys al))))
-
-;; True when every type in the list resolves to `i64`.
-(def- xao-all-i64-tys-p ((ftys (list any)) al) -> bool
-  (cond
-    ((null ftys) t)
-    ((xao-type-is-i64-p (car ftys) al) (xao-all-i64-tys-p (cdr ftys) al))
-    (t nil)))
-
-;; One `int` type per field, the binder typing of a raw all-`i64` struct.
-(def- xao-int-ftys ((ftys (list any)) acc) -> (list any)
-  (if (null ftys) acc (xao-int-ftys (cdr ftys) (cons 'int acc))))
-
-;; Recognize built-in non-exact-int, non-num primitive and container type names that cannot hold a BigInt directly.
-(def- xao-known-non-num-prim-p ((s str)) -> bool
-  (or (equal s "str") (equal s "string") (equal s "bool") (equal s "boolean")
-      (equal s "sym") (equal s "symbol") (equal s "f64") (equal s "float")
-      (equal s "pid") (equal s "slice") (equal s "nil") (equal s "fn") (equal s "function")
-      (equal s "vec") (equal s "!vec") (equal s "list") (equal s "pvec")
-      (equal s "map") (equal s "!map") (equal s "pair") (equal s "tuple") (equal s "future")
-      (xao-typed-vec-ctor-p s) (xao-uniq-typed-vec-ctor-p s)))
-
-;; Scan members of an `(or ...)` union type for `int`/`num`/unknown taint, returning `'num`, `'exact-int`, or nil.
-(def- xao-union-taint-loop (ms al visiting (depth i64) (has-exact bool) (has-other bool))
-  (if (null ms)
-    (cond
-      ((not has-exact) nil)
-      (has-other 'num)
-      (t 'exact-int))
-    (let* ((m (car ms))
-           (tk (xao-type-taint-kind m al visiting depth)))
-      (cond
-        ((eq tk 'num) 'num)
-        ((eq tk 'exact-int) (xao-union-taint-loop (cdr ms) al visiting depth t has-other))
-        (t (xao-union-taint-loop (cdr ms) al visiting depth has-exact
-             (or has-other (not (xao-type-is-i64-p m al)))))))))
-
-;; Classify a type expression for fail-closed match-binder taint: `'exact-int` for `int`/`integer`, `'num` for `num`/`number`,
-;; `any`, uninstantiated type params, or unknown/cyclic types, and nil only for proven fixnum or non-numeric types.
-(def- xao-type-taint-kind (ty al visiting (depth i64))
-  (bind (ty1 al1) (xao-unwrap-ty-env ty al)
-    (let ((base (xao-decl-type-base ty1 0)))
-      (cond
-        ((null base) nil)
-        ((fx>= depth 24) 'num)
-        ((xao-non-nil-sym-p base)
-         (let ((s (string-downcase (str base))))
-           (cond
-             ((xao-exact-int-type-p base) 'exact-int)
-             ((xao-num-type-p base) 'num)
-             ((xao-i64-type-p base) nil)
-             ((or (equal s "any") (equal s "val")) 'num)
-             ((xao-known-non-num-prim-p s) nil)
-             ((and (not (null al1)) (has al1 s))
-              (if (has visiting s)
-                'num
-                (let ((entry (get al1 s)))
-                  (cond
-                    ((and (vecp entry) (eq (at entry 0) 'alias) (null (at entry 1)))
-                     (let ((eal (if (and (fx> (len entry) 3) (not (null (at entry 3)))) (at entry 3) al1)))
-                       (xao-type-taint-kind (at entry 2) eal (put visiting s t) (fx+ depth 1))))
-                    ((and (vecp entry) (eq (at entry 0) 'nominal)) nil)
-                    (t 'num)))))
-             (t 'num))))
-        ((and (pairp base) (xao-proper-list-p base) (xao-non-nil-sym-p (car base)))
-         (let ((hs (string-downcase (str (car base))))
-               (args (cdr base)))
-           (cond
-             ((equal hs "quote") nil)
-             ((equal hs "?")
-              (if (and (xao-list-len-eq args 1)
-                    (null (xao-type-taint-kind (car args) al1 visiting (fx+ depth 1))))
-                nil
-                'num))
-             ((equal hs "or")
-              (if (null args) 'num (xao-union-taint-loop args al1 visiting (fx+ depth 1) nil nil)))
-             ((xao-known-non-num-prim-p hs) nil)
-             ((and (not (null al1)) (has al1 hs))
-              (if (has visiting hs)
-                'num
-                (let ((entry (get al1 hs)))
-                  (cond
-                    ((and (vecp entry) (eq (at entry 0) 'alias) (not (null (at entry 1)))
-                          (fx= (xao-proper-list-len args) (xao-proper-list-len (at entry 1))))
-                     (let* ((subst (xao-bind-ty-subst (at entry 1) args al1 (map)))
-                            (eal (if (and (fx> (len entry) 3) (not (null (at entry 3)))) (at entry 3) al1))
-                            (inst (xao-subst-ty-vars (at entry 2) subst 0)))
-                       (xao-type-taint-kind inst eal (put visiting hs t) (fx+ depth 1))))
-                    ((and (vecp entry) (eq (at entry 0) 'nominal)) nil)
-                    (t 'num)))))
-             (t 'num))))
-        (t 'num)))))
-
-;; Infer the declared static type and its alias scope for a match scrutinee expression when known, else `(values nil aliases)`.
-(def- xao-expr-static-type (e shadow (iv xao-sym-any-map) aliases)
-  (cond
-    ((xao-int-lit-p e) (values (if (xao-fixnum-fits e) 'i64 'int) aliases))
-    ((symbolp e)
-     (let ((k (get-or iv e nil)))
-       (cond
-         ((or (eq k 'fix) (eq k t)) (values 'i64 aliases))
-         ((eq k 'exact-int) (values 'int aliases))
-         ((eq k 'num) (values 'num aliases))
-         (t
-          (let ((te (xao-ivk-type-env k)))
-            (if (not (null te)) (values (car te) (cdr te)) (values nil aliases)))))))
-    ((and (xao-fix-result-p e shadow iv) (not (xao-expr-has-nonfix-typed-p e iv)))
-     (values 'i64 aliases))
-    (t (values nil aliases))))
-
-;; Join two match-binder type-env entries for the same variable (across `or`-pattern alternatives or repeated binders),
-;; always preferring the stricter fail-closed taint.
-(def- xao-pat-join-iv-entry (old new)
-  (cond
-    ((null old) new)
-    ((or (eq old 'num) (eq new 'num)) 'num)
-    ((or (eq old 'exact-int) (eq new 'exact-int))
-     (if (or (and (eq old 'exact-int) (or (eq new 'exact-int) (eq new 'clear)))
-             (and (eq new 'exact-int) (or (eq old 'exact-int) (eq old 'clear))))
-       'exact-int
-       'num))
-    ((equal old new) old)
-    (t 'non-int)))
-
-;; Record a joined type-env entry for a pattern variable symbol in `acc`.
-(def- xao-pat-acc-put (acc (v sym) ent)
-  (put acc v (xao-pat-join-iv-entry (get-or acc v nil) ent)))
-
-;; Fail-closed helper marking every variable bound inside `pat` as `'num`.
-(def- xao-pat-taint-vars-loop (vs acc)
-  (if (null vs)
-    acc
-    (let ((v (car vs)))
-      (xao-pat-taint-vars-loop (cdr vs) (if (symbolp v) (xao-pat-acc-put acc v 'num) acc)))))
-
-;; Mark every variable occurring in a subpattern as `'num` when constructor or arity resolution fails.
-(def- xao-pat-taint-all-vars (pat acc)
-  (xao-pat-taint-vars-loop (xao-collect-match-subpat-vars pat nil) acc))
-
-;; Mark every variable occurring in a list of subpatterns as `'num`.
-(def- xao-pat-taint-all-list (pats acc)
-  (if (null pats)
-    acc
-    (xao-pat-taint-all-list (cdr pats) (xao-pat-taint-all-vars (car pats) acc))))
-
-;; Compute the type-env entry for a bare pattern variable `v` given its expected type, top-level flag, and scrutinee kind.
-(def- xao-pat-var-entry (exp-ty exp-al (is-top bool) scrut-k)
-  (cond
-    (is-top
-     (cond
-       ((or (eq scrut-k 'num) (eq scrut-k 'exact-int))
-        (if (null exp-ty)
-          scrut-k
-          (let ((tk (xao-type-taint-kind exp-ty exp-al (map) 0)))
-            (if (eq tk 'num) 'num scrut-k))))
-       ((not (null exp-ty))
-        (let ((tk (xao-type-taint-kind exp-ty exp-al (map) 0)))
-          (cond
-            ((not (null tk)) tk)
-            ((xao-type-is-i64-p exp-ty exp-al) (if (null scrut-k) 'clear 'non-int))
-            (t (xao-mk-non-int-iv exp-ty exp-al)))))
-       (t (if (null scrut-k) 'clear scrut-k))))
-    ((null exp-ty) 'num)
-    (t
-     (let ((tk (xao-type-taint-kind exp-ty exp-al (map) 0)))
-       (cond
-         ((not (null tk)) tk)
-         ((xao-type-is-i64-p exp-ty exp-al) 'non-int)
-         (t (xao-mk-non-int-iv exp-ty exp-al)))))))
-
-;; Walk every alternative of an `or`-pattern under the same expected type and join variable entries across branches.
-(def- xao-pat-walk-or (alts exp-ty exp-al (is-top bool) scrut-k ctors aliases acc)
-  (if (null alts)
-    acc
-    (xao-pat-walk-or (cdr alts) exp-ty exp-al is-top scrut-k ctors aliases
-      (xao-pat-walk (car alts) exp-ty exp-al is-top scrut-k ctors aliases acc))))
-
-;; Walk a list of subpatterns that all share one expected element type (for `list` and homogeneous `vec` patterns).
-(def- xao-pat-walk-homog (pats elem-ty elem-al ctors aliases acc)
-  (if (null pats)
-    acc
-    (xao-pat-walk-homog (cdr pats) elem-ty elem-al ctors aliases
-      (xao-pat-walk (car pats) elem-ty elem-al nil nil ctors aliases acc))))
-
-;; Walk positional subpatterns against parallel field/tuple type expressions under `subst` and `field-al`.
-(def- xao-pat-walk-fields (pats ftys subst field-al ctors aliases acc)
-  (if (null pats)
-    acc
-    (let ((fty (if (null subst) (car ftys) (xao-subst-ty-vars (car ftys) subst 0))))
-      (xao-pat-walk-fields (cdr pats) (cdr ftys) subst field-al ctors aliases
-        (xao-pat-walk (car pats) fty field-al nil nil ctors aliases acc)))))
-
-;; Walk a struct or ADT variant constructor pattern `(Ctor p1 ... pn)`: only concrete field types checked by the
-;; constructor at runtime can be fixnum-safe; declaration type parameters shadow aliases and map to `#(ty-unknown)`,
-;; and a raw all-`i64` struct binds every field as an exact `int` (its 64-bit slots exceed fix61).
-(def- xao-pat-walk-ctor ((hn str) args ctors aliases acc)
-  (let ((ci (if (null ctors) nil (get-or ctors hn nil))))
-    (if (or (null ci) (eq ci 'ambiguous) (not (vecp ci))
-            (not (fx= (xao-proper-list-len args) (xao-proper-list-len (at ci 2)))))
-      (xao-pat-taint-all-list args acc)
-      (let* ((tparams (at ci 1))
-             (def-al (at ci 3))
-             (ftys0 (at ci 2))
-             (ftys (if (and (eq (at ci 4) t) (null tparams) (xao-raw-i64-ftys-p ftys0 def-al))
-                     (xao-int-ftys ftys0 nil)
-                     ftys0))
-             (subst (if (null tparams) nil (xao-bind-ty-unknown tparams (map)))))
-        (xao-pat-walk-fields args ftys subst def-al ctors aliases acc)))))
-
-;; Walk a `match` or `recv-match` pattern propagating runtime-checked field types top-down and collecting per-binder entries.
-;; List/pair/vec elements are not range-checked at runtime, so `cons`/`list`/`vec` subpatterns walk with unknown element type.
-(def- xao-pat-walk (pat exp-ty exp-al (is-top bool) scrut-k ctors aliases acc)
-  (cond
-    ((or (null pat) (eq pat t) (numberp pat) (stringp pat) (xao-fl-form-p pat)) acc)
-    ((symbolp pat)
-     (let ((low (string-downcase (str pat))))
-       (cond
-         ((or (equal low "_") (and is-top (equal low "else"))) acc)
-         ((and (not (null ctors)) (has ctors low)
-               (let ((ci (get ctors low)))
-                 (and (vecp ci) (null (at ci 4)) (null (at ci 2)))))
-          acc)
-         (t (xao-pat-acc-put acc pat (xao-pat-var-entry exp-ty exp-al is-top scrut-k))))))
-    ((not (and (pairp pat) (xao-proper-list-p pat) (symbolp (car pat))))
-     (xao-pat-taint-all-vars pat acc))
-    (t
-     (let ((hn (string-downcase (str (car pat))))
-           (args (cdr pat)))
-       (cond
-         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) acc)
-         ((equal hn "or") (xao-pat-walk-or args exp-ty exp-al is-top scrut-k ctors aliases acc))
-         ((equal hn "cons")
-          (if (not (xao-list-len-eq args 2))
-            (xao-pat-taint-all-list args acc)
-            (xao-pat-walk-homog args nil nil ctors aliases acc)))
-         ((or (equal hn "list") (equal hn "vec"))
-          (xao-pat-walk-homog args nil nil ctors aliases acc))
-         (t (xao-pat-walk-ctor hn args ctors aliases acc)))))))
-
-;; Apply per-variable match-binder entries from `acc` onto `iv` (`'clear` drops any outer fact).
-(def- xao-apply-pat-entries ((ks (list any)) acc (iv xao-sym-any-map)) -> xao-sym-any-map
-  (if (null ks)
-    iv
-    (let* ((v (car ks))
-           (ent (get acc v)))
-      (xao-apply-pat-entries (cdr ks) acc
-        (if (eq ent 'clear) (del iv v) (put iv v ent))))))
-
-;; Update `iv` for one `match` or `recv-match` clause pattern using declared ADT/struct field types and fail-closed taint.
-(def xao-match-clause-iv (pat scrut scrut-k shadow (iv xao-sym-any-map) tctx) -> xao-sym-any-map
-  (let* ((aliases (xao-tctx-caller-aliases tctx))
-         (ctors (xao-tctx-ctors tctx)))
-    (bind (scrut-ty scrut-al) (if (null scrut) (values nil aliases) (xao-expr-static-type scrut shadow iv aliases))
-      (let ((acc (xao-pat-walk pat scrut-ty scrut-al t scrut-k ctors aliases (map))))
-        (xao-apply-pat-entries (map-keys acc) acc iv)))))
-
-;; Push a list of expressions paired with a shared type environment `iv` onto the context-aware taint worklist.
-(def- xao-taint-push-list (xs iv stk)
-  (if (null xs) stk (xao-taint-push-list (cdr xs) iv (cons (cons (car xs) iv) stk))))
-
-;; Push vector elements paired with `iv` onto the context-aware taint worklist.
-(def- xao-taint-push-vec (v (idx i64) iv stk)
-  (if (fx< idx 0) stk (xao-taint-push-vec v (fx- idx 1) iv (cons (cons (at v idx) iv) stk))))
-
-;; Push `let`/`par-let` binding RHSes paired with outer `iv` onto the context-aware taint worklist.
-(def- xao-taint-push-bind-rhses (bnds iv stk)
-  (if (null bnds)
-    stk
-    (let ((b (car bnds)))
-      (xao-taint-push-bind-rhses (cdr bnds) iv
-        (if (and (pairp b) (pairp (cdr b))) (cons (cons (cadr b) iv) stk) stk)))))
-
-;; Push `match` or `recv-match` clause guards and bodies with each clause's pattern-bound `civ` onto the taint worklist.
-(def- xao-taint-push-match-clauses (clauses scrut scrut-k (recv bool) shadow iv0 tctx stk)
-  (if (null clauses)
-    stk
-    (let ((cl (car clauses)))
-      (cond
-        ((not (and (pairp cl) (xao-proper-list-p cl) (pairp (cdr cl))))
-         (xao-taint-push-match-clauses (cdr clauses) scrut scrut-k recv shadow iv0 tctx (cons (cons cl iv0) stk)))
-        ((and recv (pairp (car cl)) (symbolp (car (car cl)))
-              (equal (string-downcase (str (car (car cl)))) ":after"))
-         (let* ((a0 (car cl))
-                (s1 (xao-taint-push-list (cdr cl) iv0 stk))
-                (s2 (if (pairp (cdr a0)) (cons (cons (cadr a0) iv0) s1) s1)))
-           (xao-taint-push-match-clauses (cdr clauses) scrut scrut-k recv shadow iv0 tctx s2)))
-        (t
-         (bind (pat has-g guard body _wkw) (xao-split-match-clause cl)
-           (let* ((civ (xao-match-clause-iv pat scrut scrut-k shadow iv0 tctx))
-                  (civ1 (if has-g (xao-intvars-del-mut-syms (xao-collect-setq-vars guard nil) civ) civ))
-                  (s1 (xao-taint-push-list body civ1 stk))
-                  (s2 (if has-g (cons (cons guard civ) s1) s1)))
-             (xao-taint-push-match-clauses (cdr clauses) scrut scrut-k recv shadow iv0 tctx s2))))))))
-
-;; Step `let*` bindings sequentially for the context-aware taint scan, pushing each RHS under its prefix `iv` and body under the final `iv`.
-(def- xao-taint-push-letstar (bnds body sh iv muts tctx stk)
-  (if (null bnds)
-    (xao-taint-push-list body iv stk)
-    (let* ((b (car bnds))
-           (vs (xao-bind-var-sym b))
-           (sh1 (if (null vs) sh (put sh vs t)))
-           (s1 (if (and (pairp b) (pairp (cdr b))) (cons (cons (cadr b) iv) stk) stk))
-           (iv0 (if (and (pairp b) (pairp (cdr b)))
-                  (xao-intvars-del-mut-syms (xao-collect-setq-vars (cadr b) nil) iv)
-                  iv))
-           (iv1 (xao-intvars-del-mut-syms muts (xao-bind-update-intvars-ctx b sh iv0 tctx))))
-      (xao-taint-push-letstar (cdr bnds) body sh1 iv1 muts tctx s1))))
-
-;; Context- and scope-aware scan for any `int` or `num` value inside an expression, tracking match pattern binders and
-;; inner `let`/`let*` rebindings so `(fx* (match b ((Wrap v) v)) 8)` fails closed while shadowed fixnum lets stay untainted.
-(def- xao-expr-has-kind-ctx-loop ((stk (list any)) shadow tctx (num-only bool)) -> bool
+;; Iterative scan for a variable of declared `int` or `num` type anywhere inside an expression, vectors and quoted
+;; subforms included, so the fail-closed fixnum guard never misses an operand buried in a nested form; `num-only`
+;; narrows the scan to the numeric kind alone.
+(def- xao-expr-has-kind-loop ((stk (list any)) (int-vars xao-sym-any-map) (num-only bool)) -> bool
   (if (null stk)
     nil
-    (let* ((it (car stk))
-           (e (car it))
-           (iv (cdr it))
-           (rem (cdr stk)))
+    (let ((e (car stk))
+          (rem (cdr stk)))
       (cond
-        ((and (pairp e) (xao-proper-list-p e) (symbolp (car e)))
-         (let ((hd (car e)))
-           (cond
-             ((and (eq hd 'match) (fx>= (xao-proper-list-len e) 2) (xao-valid-match-clauses-p (cddr e)))
-              (let* ((scrut (cadr e))
-                     (scrut-k (xao-scrutinee-pvar-kind-ctx scrut
-                                (xao-expr-may-be-non-int-ctx-p scrut shadow iv tctx) shadow iv tctx))
-                     (iv0 (xao-intvars-del-mut-syms (xao-collect-setq-vars scrut nil) iv))
-                     (s1 (xao-taint-push-match-clauses (cddr e) scrut scrut-k nil shadow iv0 tctx rem)))
-                (xao-expr-has-kind-ctx-loop (cons (cons scrut iv) s1) shadow tctx num-only)))
-             ((and (eq hd 'recv-match) (fx>= (xao-proper-list-len e) 1))
-              (xao-expr-has-kind-ctx-loop
-                (xao-taint-push-match-clauses (cdr e) nil 'num t shadow iv tctx rem)
-                shadow tctx num-only))
-             ((and (or (eq hd 'let) (eq hd 'par-let)) (fx>= (xao-proper-list-len e) 3)
-                   (xao-proper-list-p (cadr e)) (xao-valid-let-binds-with-p (cadr e) nil tctx))
-              (let* ((bnds (cadr e))
-                     (body (cddr e))
-                     (muts (xao-collect-setq-vars-list body (xao-binds-rhs-setq-syms bnds nil)))
-                     (iv0 (xao-intvars-del-mut-syms muts iv)))
-                (bind (_bsh biv0) (xao-let-update-envs-ctx bnds shadow iv0 shadow iv0 tctx)
-                  (let* ((biv (xao-intvars-del-mut-syms muts biv0))
-                         (s1 (xao-taint-push-list body biv rem))
-                         (s2 (xao-taint-push-bind-rhses bnds iv0 s1)))
-                    (xao-expr-has-kind-ctx-loop s2 shadow tctx num-only)))))
-             ((and (eq hd 'let*) (fx>= (xao-proper-list-len e) 3)
-                   (xao-proper-list-p (cadr e)) (xao-valid-let-binds-with-p (cadr e) nil tctx))
-              (let* ((bnds (cadr e))
-                     (body (cddr e))
-                     (muts (xao-collect-setq-vars-list body (xao-binds-rhs-setq-syms bnds nil)))
-                     (iv0 (xao-intvars-del-mut-syms muts iv)))
-                (xao-expr-has-kind-ctx-loop
-                  (xao-taint-push-letstar bnds body shadow iv0 muts tctx rem)
-                  shadow tctx num-only)))
-             (t (xao-expr-has-kind-ctx-loop (cons (cons (car e) iv) (cons (cons (cdr e) iv) rem)) shadow tctx num-only)))))
-        ((pairp e)
-         (xao-expr-has-kind-ctx-loop (cons (cons (car e) iv) (cons (cons (cdr e) iv) rem)) shadow tctx num-only))
-        ((vecp e)
-         (xao-expr-has-kind-ctx-loop (xao-taint-push-vec e (fx- (len e) 1) iv rem) shadow tctx num-only))
+        ((pairp e) (xao-expr-has-kind-loop (cons (car e) (cons (cdr e) rem)) int-vars num-only))
+        ((vecp e) (xao-expr-has-kind-loop (xao-push-vec-elems e (fx- (len e) 1) rem) int-vars num-only))
         ((and (symbolp e) (not (null e))
               (if num-only
-                (xao-var-is-num-typed-p e iv)
-                (xao-var-is-nonfix-typed-p e iv)))
+                (xao-var-is-num-typed-p e int-vars)
+                (xao-var-is-nonfix-typed-p e int-vars)))
          t)
-        (t (xao-expr-has-kind-ctx-loop rem shadow tctx num-only))))))
-
-;; Return true if an expression mentions any `int`/`num` value (including through nested match binders) under `shadow` and `tctx`.
-(def xao-expr-has-nonfix-typed-ctx-p (e shadow (int-vars xao-sym-any-map) tctx) -> bool
-  (xao-expr-has-kind-ctx-loop (list (cons e int-vars)) shadow tctx nil))
-
-;; Return true if an expression mentions any `num` value (including through nested match binders) under `shadow` and `tctx`.
-(def xao-expr-has-num-typed-ctx-p (e shadow (int-vars xao-sym-any-map) tctx) -> bool
-  (xao-expr-has-kind-ctx-loop (list (cons e int-vars)) shadow tctx t))
+        (t (xao-expr-has-kind-loop rem int-vars num-only))))))
 
 ;; Return true if an expression mentions any value of declared static type `int`/`integer` or `num`/`number`.
 (def xao-expr-has-nonfix-typed-p (e (int-vars xao-sym-any-map)) -> bool
-  (xao-expr-has-nonfix-typed-ctx-p e (map) int-vars nil))
+  (xao-expr-has-kind-loop (list e) int-vars nil))
 
 ;; Return true if an expression mentions any value of declared static type `num`/`number`.
 (def xao-expr-has-num-typed-p (e (int-vars xao-sym-any-map)) -> bool
-  (xao-expr-has-num-typed-ctx-p e (map) int-vars nil))
-
-;; Context-aware taint kind an expression forces on a binder capturing its value, including nested match expressions.
-(def xao-expr-taint-kind-ctx (e shadow (int-vars xao-sym-any-map) tctx)
-  (cond
-    ((not (xao-expr-has-nonfix-typed-ctx-p e shadow int-vars tctx)) nil)
-    ((and (not (xao-expr-has-num-typed-ctx-p e shadow int-vars tctx)) (xao-int-result-p e shadow int-vars)) 'exact-int)
-    (t 'num)))
+  (xao-expr-has-kind-loop (list e) int-vars t))
 
 ;; Strictest fail-closed kind an expression forces on a binder that captures its value, so the `int`/`num` facts
 ;; of the operands survive every binding form instead of decaying into a plain integer or non-int fact: nil when no
 ;; `int` or `num` value is involved, `'exact-int` when no `num` value is involved and the expression provably
 ;; produces an exact integer, and `'num` otherwise.
 (def xao-expr-taint-kind (e shadow (int-vars xao-sym-any-map))
-  (xao-expr-taint-kind-ctx e shadow int-vars nil))
-
-;; Context-aware scrutinee kind forcing `int`/`num` taint (including from nested match expressions) before `'non-int`.
-(def xao-scrutinee-pvar-kind-ctx (e (may-be-non-int bool) shadow (int-vars xao-sym-any-map) tctx)
-  (let ((tk (xao-expr-taint-kind-ctx e shadow int-vars tctx)))
-    (cond
-      ((not (null tk)) tk)
-      (may-be-non-int 'non-int)
-      (t nil))))
+  (cond
+    ((not (xao-expr-has-nonfix-typed-p e int-vars)) nil)
+    ((and (not (xao-expr-has-num-typed-p e int-vars)) (xao-int-result-p e shadow int-vars)) 'exact-int)
+    (t 'num)))
 
 ;; Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
 ;; fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
 (def xao-scrutinee-pvar-kind (e (may-be-non-int bool) shadow (int-vars xao-sym-any-map))
-  (xao-scrutinee-pvar-kind-ctx e may-be-non-int shadow int-vars nil))
+  (let ((tk (xao-expr-taint-kind e shadow int-vars)))
+    (cond
+      ((not (null tk)) tk)
+      (may-be-non-int 'non-int)
+      (t nil))))
 
 ;; Record one type-environment kind for a list of binder symbols.
 (def xao-intvars-put-syms ((syms (list any)) k (iv xao-sym-any-map)) -> xao-sym-any-map
@@ -1517,26 +1072,18 @@
     ((eq k 'non-int) (xao-intvars-mark-non-int-syms pvars iv))
     (t (xao-intvars-put-syms pvars k iv))))
 
-;; Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-(def xao-env-has-nonfix-typed-ctx-p (ks env shadow (int-vars xao-sym-any-map) tctx) -> bool
-  (cond
-    ((null ks) nil)
-    ((xao-expr-has-nonfix-typed-ctx-p (get env (car ks)) shadow int-vars tctx) t)
-    (t (xao-env-has-nonfix-typed-ctx-p (cdr ks) env shadow int-vars tctx))))
-
 ;; Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value.
 (def xao-env-has-nonfix-typed-p (ks env (int-vars xao-sym-any-map)) -> bool
-  (xao-env-has-nonfix-typed-ctx-p ks env (map) int-vars nil))
-
-;; Context-aware T11 guard blocking non-exact-int-safe laws when any matched operand mentions an `int` or `num` value.
-(def xao-law-exact-int-blocked-ctx-p (rname ks env shadow (int-vars xao-sym-any-map) tctx) -> bool
-  (and (not (xao-exact-int-safe-law-p rname))
-       (xao-env-has-nonfix-typed-ctx-p ks env shadow int-vars tctx)))
+  (cond
+    ((null ks) nil)
+    ((xao-expr-has-nonfix-typed-p (get env (car ks)) int-vars) t)
+    (t (xao-env-has-nonfix-typed-p (cdr ks) env int-vars))))
 
 ;; Fail-closed T11 guard: a rewrite that is not certified sound over exact integers may not fire when any matched
 ;; operand mentions an `int` or `num` value, since neither carries the fix61 range those rewrites reason with.
 (def xao-law-exact-int-blocked-p (rname ks env (int-vars xao-sym-any-map)) -> bool
-  (xao-law-exact-int-blocked-ctx-p rname ks env (map) int-vars nil))
+  (and (not (xao-exact-int-safe-law-p rname))
+       (xao-env-has-nonfix-typed-p ks env int-vars)))
 
 ;; Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist.
 (def xao-push-ni-exprs (xs sh iv stk)
@@ -1565,8 +1112,9 @@
         (let ((ca (or has-ca (eq (car cl) 'else) (eq (car cl) t))))
           (xao-push-ni-case (cdr clauses) sh iv (cons (vec (xao-last-elem (cdr cl)) sh iv) stk) ca))))))
 
-;; Push result-position match clause tails onto the non-int worklist, binding pattern vars with field-aware taint and types.
-(def xao-push-ni-match (clauses scrut sh iv scrut-k tctx stk)
+;; Push result-position match clause tails onto the non-int worklist, binding pattern vars with the kind their
+;; scrutinee forces (`'non-int`, or its fail-closed `int`/`num` taint).
+(def xao-push-ni-match (clauses sh iv scrut-k stk)
   (if (null clauses)
     (cons t stk)
     (let ((cl (car clauses)))
@@ -1577,8 +1125,8 @@
             (cons nil nil)
             (let* ((pvars (xao-collect-match-pat-vars pat nil))
                    (csh (xao-shadow-add-syms pvars sh))
-                   (civ (xao-match-clause-iv pat scrut scrut-k sh iv tctx)))
-              (xao-push-ni-match (cdr clauses) scrut sh iv scrut-k tctx
+                   (civ (xao-intvars-bind-pat-vars pvars scrut-k iv)))
+              (xao-push-ni-match (cdr clauses) sh iv scrut-k
                 (cons (vec (xao-last-elem body) csh civ) stk)))))))))
 
 ;; Propagate positional `'non-int` facts from `(values e1 ...)` into `bind`/`mv-let` binders, with declared `int`
@@ -1589,21 +1137,18 @@
     (let* ((v (car vars))
            (ps (xao-param-sym v))
            (pt (xao-param-type v))
-           (al (xao-tctx-caller-aliases tctx))
-           (dk (xao-declared-type-kind-al pt al))
+           (dk (xao-declared-type-kind-al pt (xao-tctx-aliases tctx)))
            (has-val (pairp vals))
-           (tk (if has-val (xao-expr-taint-kind-ctx (car vals) shadow eval-iv tctx) nil))
+           (tk (if has-val (xao-expr-taint-kind (car vals) shadow eval-iv) nil))
            (nvals (if has-val (cdr vals) nil)))
       (if (null ps)
         (xao-bind-mv-values-loop (cdr vars) nvals shadow eval-iv target-iv tctx)
         (let ((iv1 (cond
                      ((not (null dk)) (put target-iv ps dk))
                      ((not (null tk)) (put target-iv ps tk))
-                     ((xao-non-int-type-p pt) (put target-iv ps (xao-mk-non-int-iv pt al)))
-                     ((not has-val) (put target-iv ps 'non-int))
-                     ((and (symbolp (car vals)) (xao-ivk-non-int-p (get-or eval-iv (car vals) nil)))
-                      (put target-iv ps (get eval-iv (car vals))))
-                     ((xao-expr-may-be-non-int-ctx-p (car vals) shadow eval-iv tctx)
+                     ((or (xao-non-int-type-p pt)
+                          (not has-val)
+                          (xao-expr-may-be-non-int-ctx-p (car vals) shadow eval-iv tctx))
                       (put target-iv ps 'non-int))
                      (t (del target-iv ps)))))
           (xao-bind-mv-values-loop (cdr vars) nvals shadow eval-iv iv1 tctx))))))
@@ -1622,8 +1167,7 @@
         (let ((iv1 (cond
                      ((not (null dk)) (put target-iv ps dk))
                      ((not (null rhs-tk)) (put target-iv ps rhs-tk))
-                     ((xao-non-int-type-p pt) (put target-iv ps (xao-mk-non-int-iv pt aliases)))
-                     (rhs-ni (put target-iv ps 'non-int))
+                     ((or rhs-ni (xao-non-int-type-p pt)) (put target-iv ps 'non-int))
                      (t (del target-iv ps)))))
           (xao-bind-mv-single-loop (cdr vars) rhs-ni rhs-tk iv1 aliases))))))
 
@@ -1632,7 +1176,7 @@
   (if (and (pairp rhs) (xao-proper-list-p rhs) (eq (car rhs) 'values) (not (has shadow 'values)))
     (xao-bind-mv-values-loop vars (cdr rhs) shadow eval-iv target-iv tctx)
     (xao-bind-mv-single-loop vars (xao-expr-may-be-non-int-ctx-p rhs shadow eval-iv tctx)
-                             (xao-expr-taint-kind-ctx rhs shadow eval-iv tctx) target-iv (xao-tctx-caller-aliases tctx))))
+                             (xao-expr-taint-kind rhs shadow eval-iv) target-iv (xao-tctx-aliases tctx))))
 
 ;; Conservative tail-recursive worklist checking whether an expression may evaluate to a non-integer value under type/effect context `tctx`.
 (def xao-expr-may-be-non-int-loop-ctx (stk tctx) -> bool
@@ -1648,7 +1192,7 @@
         ((or (null e) (eq e t) (stringp e) (f64p e) (xao-fl-form-p e)) t)
         ((symbolp e)
          (let ((k (get-or iv e nil)))
-           (if (or (xao-ivk-non-int-p k) (xao-ivk-list-p k) (eq k 'num))
+           (if (or (eq k 'non-int) (eq k 'list) (eq k 'num))
              t
              (xao-expr-may-be-non-int-loop-ctx rem tctx))))
         ((not (and (pairp e) (xao-proper-list-p e) (symbolp (car e)))) t)
@@ -1706,10 +1250,10 @@
                 (if (car r) (xao-expr-may-be-non-int-loop-ctx (cdr r) tctx) t)))
              ((and (eq hd 'match) (pairp args) (pairp (cdr args)))
               (let* ((scrut (car args))
-                     (scrut-k (xao-scrutinee-pvar-kind-ctx scrut
-                                (xao-expr-may-be-non-int-ctx-p scrut sh iv tctx) sh iv tctx))
+                     (scrut-k (xao-scrutinee-pvar-kind scrut
+                                (xao-expr-may-be-non-int-ctx-p scrut sh iv tctx) sh iv))
                      (iv0 (xao-intvars-del-mut-syms (xao-collect-setq-vars scrut nil) iv))
-                     (r (xao-push-ni-match (cdr args) scrut sh iv0 scrut-k tctx rem)))
+                     (r (xao-push-ni-match (cdr args) sh iv0 scrut-k rem)))
                 (if (car r) (xao-expr-may-be-non-int-loop-ctx (cdr r) tctx) t)))
              (t t))))))))
 
@@ -1736,7 +1280,7 @@
 ;; `int` or `num` operand carries no fix61 range, so every rewrite outside the exact-integer-safe set fails closed.
 (def xao-law-type-ok-k-ctx-p (rname env res shadow (int-vars xao-sym-any-map) k tctx) -> bool
   (cond
-    ((xao-law-exact-int-blocked-ctx-p rname (map-keys env) env shadow int-vars tctx) nil)
+    ((xao-law-exact-int-blocked-p rname (map-keys env) env int-vars) nil)
     ((and (xao-i64-law-p rname) (xao-env-has-non-int-ctx-p (map-keys env) env shadow int-vars tctx)) nil)
     ((eq k 'untyped) t)
     ((xao-type-narrowing-law-p rname) (xao-root-narrow-ok-p rname env res shadow int-vars k))
@@ -1850,26 +1394,21 @@
       target-iv
       (let* ((has-rhs (and (pairp b) (xao-list-len-eq b 2)))
              (bt (xao-bind-var-type b))
-             (al (xao-tctx-caller-aliases tctx))
-             (dk (xao-declared-type-kind-al bt al))
-             (tk (if has-rhs (xao-expr-taint-kind-ctx (cadr b) shadow eval-iv tctx) nil)))
+             (dk (xao-declared-type-kind-al bt (xao-tctx-aliases tctx)))
+             (tk (if has-rhs (xao-expr-taint-kind (cadr b) shadow eval-iv) nil)))
         (cond
           ((not (null dk)) (put target-iv vs dk))
           ((xao-non-int-type-p bt)
            (if (and has-rhs (xao-list-type-p bt) (xao-list-result-p (cadr b) shadow eval-iv))
-             (put target-iv vs (xao-mk-list-iv bt al))
-             (put target-iv vs (xao-mk-non-int-iv bt al))))
+             (put target-iv vs 'list)
+             (put target-iv vs 'non-int)))
           ((not (null tk)) (put target-iv vs tk))
           ((and has-rhs (xao-fix-result-p (cadr b) shadow eval-iv))
            (put target-iv vs 'fix))
           ((and has-rhs (xao-int-result-p (cadr b) shadow eval-iv))
            (put target-iv vs 'int))
           ((and has-rhs (xao-list-result-p (cadr b) shadow eval-iv))
-           (if (and (symbolp (cadr b)) (xao-ivk-list-p (get-or eval-iv (cadr b) nil)))
-             (put target-iv vs (get eval-iv (cadr b)))
-             (put target-iv vs 'list)))
-          ((and has-rhs (symbolp (cadr b)) (xao-ivk-non-int-p (get-or eval-iv (cadr b) nil)))
-           (put target-iv vs (get eval-iv (cadr b))))
+           (put target-iv vs 'list))
           ((and has-rhs (xao-expr-may-be-non-int-ctx-p (cadr b) shadow eval-iv tctx))
            (put target-iv vs 'non-int))
           (t (del target-iv vs)))))))
@@ -2088,7 +1627,7 @@
           nil
           (let* ((psh (xao-shadow-add-params ps1 shadow))
                  (muts (xao-collect-setq-vars-list body1 nil))
-                 (piv (xao-intvars-del-mut-syms muts (xao-intvars-update-binder-params-al ps1 int-vars (xao-tctx-caller-aliases tctx))))
+                 (piv (xao-intvars-del-mut-syms muts (xao-intvars-update-binder-params-al ps1 int-vars (xao-tctx-aliases tctx))))
                  (d (xao-find-single-diff-prefix body1 body2 piv nil)))
             (and (not (null d))
                  (let ((rec (cdr d)))
@@ -2195,9 +1734,9 @@
                        (scrut-ni (or (not is-m) (xao-expr-may-be-non-int-ctx-p s1 shadow int-vars tctx)))
                        (iv0 (if is-m (xao-intvars-del-mut-syms (xao-collect-setq-vars s1 nil) int-vars) int-vars))
                        (scrut-k (if is-m
-                                  (xao-scrutinee-pvar-kind-ctx s1 scrut-ni shadow int-vars tctx)
-                                  'num))
-                       (civ (xao-match-clause-iv (car c1) (if is-m s1 nil) scrut-k shadow iv0 tctx))
+                                  (xao-scrutinee-pvar-kind s1 scrut-ni shadow int-vars)
+                                  'non-int))
+                       (civ (xao-intvars-bind-pat-vars pvars scrut-k iv0))
                        (db (xao-find-single-diff-prefix (cdr c1) (cdr c2) civ nil)))
                   (and (not (null db))
                        (not (and (symbolp (car (at (cdr db) 0)))

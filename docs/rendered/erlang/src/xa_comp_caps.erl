@@ -1073,9 +1073,7 @@ xa_fncap_fn_nom_evars_p(Fn, Stypes) ->
         (not al_null(xa_fncap_rawt_nom_evars(al_car(Ghit), nil)))).
 
 %% Tests whether a dynamic call target expression is EFFECT-TRACKED: an effect-annotated binding, a
-%% projection out of one (seen through a `__xa_uniq` binder tag), an ADT `match` field read whose accessor would be
-%% tracked (the checker types the binder as that accessor call), or a call to a function whose declared return type
-%% publishes an effect variable.
+%% projection out of one, or a call to a function whose declared return type publishes an effect variable.
 %% The effect checker already charges the caller for such a call, so it is not the unaccounted `any`-typed
 %% dynamic call that `!dyn` isolation exists to catch; `xa-fncap-pass2-loop` exempts it.
 xa_fncap_eff_tracked_p(E, Bnd, Stypes, Depth) ->
@@ -1092,30 +1090,14 @@ xa_fncap_eff_tracked_p(E, Bnd, Stypes, Depth) ->
                 true -> nil;
                 false -> case (not al_null(xa_sb_has_p(al_str(al_car(E)), Bnd))) of
                     true -> nil;
-                    false -> case ((al_str(al_car(E)) =:= "__xa_uniq") andalso al_pairp(al_cdr(al_cdr(E)))) of
-                        true -> Spec = xa_gtyp_mfld_spec(al_cdr(E)),
-                        case case (not (Spec =:= nil orelse Spec =:= [])) of
-                            true ->
-                                case al_null(xa_sb_has_p(al_str(al_car(Spec)), Bnd)) of
-                                    true ->
-                                        xa_fncap_fn_ret_evars_p(al_str(al_car(Spec)), Stypes);
-                                    false -> nil
-                                end;
-                            false -> nil
-                        end of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                xa_fncap_eff_tracked_p(al_nth(2, E), Bnd, Stypes, (Depth + 1))
-                        end;
-                        false -> Hn = string:lowercase(al_str(al_car(E))),
-                        case al_truthy(xa_fncap_fn_ret_evars_p(Hn, Stypes)) of
-                            true -> true;
-                            false -> case (xa_bi_name(Hn) =:= "nth") of
-                                true -> xa_fncap_eff_tracked_p(xa_nth_safe(2, E), Bnd, Stypes, (Depth + 1));
-                                false -> case al_truthy(xa_fncap_proj_bi_p(xa_bi_name(Hn))) of
-                                    true -> xa_fncap_eff_tracked_p(al_nth(1, E), Bnd, Stypes, (Depth + 1));
-                                    false -> nil
-                                end
+                    false -> Hn = string:lowercase(al_str(al_car(E))),
+                    case al_truthy(xa_fncap_fn_ret_evars_p(Hn, Stypes)) of
+                        true -> true;
+                        false -> case (xa_bi_name(Hn) =:= "nth") of
+                            true -> xa_fncap_eff_tracked_p(xa_nth_safe(2, E), Bnd, Stypes, (Depth + 1));
+                            false -> case al_truthy(xa_fncap_proj_bi_p(xa_bi_name(Hn))) of
+                                true -> xa_fncap_eff_tracked_p(al_nth(1, E), Bnd, Stypes, (Depth + 1));
+                                false -> nil
                             end
                         end
                     end

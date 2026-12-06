@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2732,9 +2732,23 @@ def xa_be_a64_emit_fused_mul_addsub(m, ctx, st):
     __th_2 = xa_be_a64_emit([mop, rd, ra, rb, rc], __th_1)
     return xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
 
-# Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
+# Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
+# (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 # local
 def xa_be_a64_lower_blk_insts_op(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0):
+    rot = (
+        xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st)
+        if (al_num_eq(c0, 108) and (al_len(op0) > 2) and al_num_eq(al_at(op0, 2), 115))
+        else None
+    )
+    if (rot is None):
+        return xa_be_a64_lower_blk_insts_fuse(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0)
+    else:
+        return xa_be_a64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
+
+# Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
+# local
+def xa_be_a64_lower_blk_insts_fuse(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0):
     if (i >= n):
         return st
     elif (al_wrap((i + 1)) < n):
@@ -2880,6 +2894,33 @@ def xa_be_a64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st):
         op0 = xa_be_a64_op_str(xa_air_inst_op(ins))
         c0 = (al_at(op0, 0) if (al_len(op0) > 0) else 0)
         return xa_be_a64_lower_blk_insts_op(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0)
+
+# Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
+# one `ror xd, xn, #(64-k)` (EXTR) from x's register into the destination's (x16 when spilled). Returns the new
+# state, or nil. Writing d two instructions early is safe: only x and the dead halves end their lives in the window.
+def xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st):
+    m = xa_air_rotl_match(insts, i, n, xa_air_fn_valtbl(air_fn))
+    if ((m is None) or
+        (not al_equal(xa_be_a64_use_cnt_get(al_at(ctx, 8), nth(3, m)), 1)) or
+        (not al_equal(xa_be_a64_use_cnt_get(al_at(ctx, 8), nth(4, m)), 1))):
+        return None
+    else:
+        loc_map = al_at(ctx, 2)
+        vmap = al_at(ctx, 3)
+        fr = al_at(ctx, 4)
+        d_xloc = xa_be_a64_vreg_loc(nth(2, m), loc_map, vmap, fr)
+        dg = xa_be_a64_op_gpr_id(d_xloc)
+        rd = (dg if (dg >= 0) else 16)
+        xg = xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(head(m), loc_map, vmap, fr))
+        rn = (xg if (xg >= 0) else rd)
+        st1 = (
+            st
+            if (xg >= 0)
+            else xa_be_a64_load_op_gpr([sym("var"), head(m)], rd, loc_map, vmap, fr, None, al_at(ctx, 1), st)
+        )
+        __th_1 = st1
+        __th_2 = xa_be_a64_emit([sym("ror-i64"), rd, rn, al_wrap((64 - nth(1, m)))], __th_1)
+        return xa_be_a64_store_gpr(d_xloc, rd, __th_2)
 
 # Single-dispatch branch-fusion classifier checking `last-ins` and `br-cond-only-in-term-p` at most once per `br` block.
 # Returns `(cons 'tbz m)`, `(cons 'tst m)`, `(cons 'shc m)`, `'fuse`, or `nil`.
@@ -3253,6 +3294,15 @@ def xa_be_a64_chk_one_inst(ins, idx, errs):
                 return errs
             else:
                 return cons(("invalid ror-i32 operand at #" + str(idx)), errs)
+        elif al_equal(__xar_case_k, sym("ror-i64")):
+            if (al_truthy(xa_be_a64_chk_reg31_p(nth(1, ins))) and
+                al_truthy(xa_be_a64_chk_reg31_p(nth(2, ins))) and
+                al_truthy(xa_be_a64_chk_fx_p(nth(3, ins))) and
+                (nth(3, ins) >= 0) and
+                (nth(3, ins) <= 63)):
+                return errs
+            else:
+                return cons(("invalid ror-i64 operand at #" + str(idx)), errs)
         elif al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("orr-bm")) or al_equal(__xar_case_k, sym("eor-bm")) or al_equal(__xar_case_k, sym("and-bm0")) or al_equal(__xar_case_k, sym("orr-bm0")) or al_equal(__xar_case_k, sym("eor-bm0")) or al_equal(__xar_case_k, sym("ubfm")) or al_equal(__xar_case_k, sym("sbfm")):
             if (al_truthy(xa_be_a64_chk_reg31_p(nth(1, ins))) and
                 al_truthy(xa_be_a64_chk_reg31_p(nth(2, ins))) and

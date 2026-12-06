@@ -36,6 +36,7 @@
 (import exp.dw.multimodal)
 (import exp.ml.gpu_ir)
 (import exp.dw.gpu_kernels)
+(import exp.dw.codec_iceberg)
 (import exp.dw.db_bridge)
 (import exp.search)
 (import exp.tsdb)
@@ -1423,7 +1424,69 @@
                  (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-synth-sf10-kernel)))))
     (check "w5a-gpu-olap-ptx-verify" ok)))
 
-;; Run all M1a..M3 + Wave 5A/5B/5C verification suites and exit 0 iff every suite passes.
+;; ---------------------------------------------------------------------------
+;; Suite 17: Wave 5D Pure Apache Iceberg v2 Metadata Codec & Safe S3 GC Planner
+;; ---------------------------------------------------------------------------
+(def- test-w5d-iceberg-v2-gc () -> i64 !io
+  (let* (;; Include column named "a]b" to prove string-aware JSON scanner never truncates on ']'!
+         (sc (match (exp.dw.schema/dw-make-schema "ice_t"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "a]b" (exp.dw.schema/DwI64) nil)
+                              (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) t)
+                              (exp.dw.schema/make-dwcoldef "tag" (exp.dw.schema/DwStrView) nil)
+                              (exp.dw.schema/make-dwcoldef "price" (exp.dw.schema/DwDec64 2) nil)))
+                      (pvec-empty))
+               ((result/Ok s) s) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (df (exp.dw.codec_iceberg/make-dwicebergdatafile "data/part-0.parquet" 100 4096 "PARQUET"))
+         (dfs (pvec-push (pvec-empty) df))
+         (sn (exp.dw.codec_iceberg/make-dwicebergsnapshot 99 42 2 1796545000000 "metadata/snap-99-files.json" dfs))
+         (meta (exp.dw.codec_iceberg/make-dwicebergmeta "uuid-1234" "/tmp/ice_t" 2 1796545000000 sc 99 (pvec-push (pvec-empty) sn)))
+         (rt-ok (match (exp.dw.codec_iceberg/dw-iceberg-encode-metadata meta)
+                  ((result/Err _) nil)
+                  ((result/Ok mj)
+                   (match (exp.dw.codec_iceberg/dw-iceberg-decode-metadata mj "ice_t")
+                     ((result/Err _) nil)
+                     ((result/Ok m2)
+                      (and (equal (exp.dw.codec_iceberg/dwicebergmeta-uuid m2) "uuid-1234")
+                           (fx= (exp.dw.codec_iceberg/dwicebergmeta-current-snap-id m2) 99)
+                           (fx= (exp.dw.codec_iceberg/dwicebergsnapshot-parent-id
+                                  (pvec-ref (exp.dw.codec_iceberg/dwicebergmeta-snapshots m2) 0)) 42)
+                           (fx= (pvec-len (exp.dw.schema/dwschema-cols (exp.dw.codec_iceberg/dwicebergmeta-schema m2))) 4)))))))
+         (mf-ok (match (exp.dw.codec_iceberg/dw-iceberg-encode-manifest-json dfs)
+                  ((result/Err _) nil)
+                  ((result/Ok raw)
+                   (match (exp.dw.codec_iceberg/dw-iceberg-decode-manifest-json raw)
+                     ((result/Err _) nil)
+                     ((result/Ok dfs2)
+                      (and (fx= (pvec-len dfs2) 1)
+                           (fx= (exp.dw.codec_iceberg/dwicebergdatafile-rows (pvec-ref dfs2 0)) 100)))))))
+         ;; Adversarial parser & validation rejections
+         (v1-rej (result/err-p (exp.dw.codec_iceberg/dw-iceberg-decode-metadata
+                                 "{\"summary\":{\"format-version\":2},\"format-version\":1}" "t")))
+         (dec38-rej (and (result/err-p (exp.dw.codec_iceberg/dw-iceberg-parse-type "decimal(38,2)"))
+                         (result/err-p (exp.dw.codec_iceberg/dw-iceberg-parse-type "decimal(xyz,2)"))))
+         (trav-rej (and (result/err-p (exp.dw.codec_iceberg/dw-iceberg-encode-manifest-json
+                                        (pvec-push (pvec-empty)
+                                          (exp.dw.codec_iceberg/make-dwicebergdatafile "../escape.parquet" 1 1 "PARQUET"))))
+                        (result/err-p (exp.dw.codec_iceberg/dw-iceberg-encode-manifest-json
+                                        (pvec-push (pvec-empty)
+                                          (exp.dw.codec_iceberg/make-dwicebergdatafile "/abs.parquet" 1 1 "PARQUET"))))))
+         ;; Safe GC planner: requires trailing '/', prevents tbl/ -> tbl2/ bleed, deduplicates, protects metadata!
+         (gc-empty-rej (and (result/err-p (exp.dw.codec_iceberg/dw-lakehouse-plan-gc
+                                            (exp.dw.schema/dw-pvec-from-list (list "t/stripes/s1"))
+                                            (pvec-empty) "t/stripes/"))
+                            (result/err-p (exp.dw.codec_iceberg/dw-lakehouse-plan-gc
+                                            (exp.dw.schema/dw-pvec-from-list (list "tbl/s1" "tbl2/s1"))
+                                            (exp.dw.schema/dw-pvec-from-list (list "tbl/s1")) "tbl"))))
+         (gc-ok (match (exp.dw.codec_iceberg/dw-lakehouse-plan-gc
+                         (exp.dw.schema/dw-pvec-from-list
+                           (list "tbl/s1" "tbl/s1" "tbl/s2" "tbl2/live" "tbl/metadata/v1.metadata.json"))
+                         (exp.dw.schema/dw-pvec-from-list (list "tbl/s2")) "tbl/")
+                  ((result/Err _) nil)
+                  ((result/Ok dead) (and (fx= (pvec-len dead) 1) (equal (pvec-ref dead 0) "tbl/s1"))))))
+    (check "w5d-iceberg-v2-gc" (and rt-ok mf-ok v1-rej dec38-rej trav-rej gc-empty-rej gc-ok))))
+
+;; Run all M1a..M3 + Wave 5A/5B/5C/5D verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1441,6 +1504,7 @@
          (p14 (test-w5b-codecs-windows-sketches-cbo))
          (p15 (test-w5c-multimodal-search-tsdb-asof))
          (p16 (test-w5a-gpu-olap-ptx-verify))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 p16)))))))))))))))))
-    (print "ALIEN-DW M1a-W5A TEST SUITE:" tot "/ 16 PASS")
-    (if (fx= tot 16) 0 1)))
+         (p17 (test-w5d-iceberg-v2-gc))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 p17))))))))))))))))))
+    (print "ALIEN-DW M1a-W5D TEST SUITE:" tot "/ 17 PASS")
+    (if (fx= tot 17) 0 1)))

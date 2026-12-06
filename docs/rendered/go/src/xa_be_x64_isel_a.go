@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3428,6 +3428,45 @@ func xaBeX64EmitCallClo(dsts any, args any, locMap any, vmap any, fr any, valtbl
 	}
 }
 
+// Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
+// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
+// only clean TC slots and clobbers r10 and RFLAGS.
+// local
+func xaBeX64EmitNurseryWin(ro any, lmiss any, lastCc any, lastLbl any, st any) any {
+	__th_1 := st
+	__th_2 := xaBeX64Emit([]any{70, 10, 16}, __th_1)
+	__th_3 := xaBeX64Emit([]any{22, ro, 10}, __th_2)
+	__th_4 := xaBeX64Emit([]any{5, "b", lmiss}, __th_3)
+	__th_5 := xaBeX64Emit([]any{70, 10, 65488}, __th_4)
+	__th_6 := xaBeX64Emit([]any{22, ro, 10}, __th_5)
+	__th_7 := xaBeX64Emit([]any{5, "b", lmiss}, __th_6)
+	__th_8 := xaBeX64Emit([]any{22, ro, 13}, __th_7)
+	return xaBeX64Emit([]any{5, lastCc, lastLbl}, __th_8)
+}
+
+// Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
+// (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
+// through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+// local
+func xaBeX64EmitOldWin(ro any, lno any, st any) any {
+	__th_1 := st
+	__th_2 := xaBeX64Emit([]any{70, 10, 65488}, __th_1)
+	__th_3 := xaBeX64Emit([]any{28, 10, 10}, __th_2)
+	__th_4 := xaBeX64Emit([]any{5, "ne", lno}, __th_3)
+	__th_5 := xaBeX64Emit([]any{70, 10, 65496}, __th_4)
+	__th_6 := xaBeX64Emit([]any{28, 10, 10}, __th_5)
+	__th_7 := xaBeX64Emit([]any{5, "ne", lno}, __th_6)
+	__th_8 := xaBeX64Emit([]any{70, 10, 320}, __th_7)
+	__th_9 := xaBeX64Emit([]any{28, 10, 10}, __th_8)
+	__th_10 := xaBeX64Emit([]any{5, "ne", lno}, __th_9)
+	__th_11 := xaBeX64Emit([]any{70, 10, 40}, __th_10)
+	__th_12 := xaBeX64Emit([]any{22, ro, 10}, __th_11)
+	__th_13 := xaBeX64Emit([]any{5, "b", lno}, __th_12)
+	__th_14 := xaBeX64Emit([]any{70, 10, 56}, __th_13)
+	__th_15 := xaBeX64Emit([]any{22, ro, 10}, __th_14)
+	return xaBeX64Emit([]any{5, "ae", lno}, __th_15)
+}
+
 // Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
 // Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
 // `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
@@ -3444,20 +3483,13 @@ func xaBeX64EmitInNursery(d0 any, opObj any, locMap any, vmap any, fr any, dataM
 	ldn := alHead(ldnR)
 	__th_1 := alTail(ldnR)
 	__th_2 := xaBeX64LoadOpGpr(opObj, 11, locMap, vmap, fr, nil, dataMap, __th_1)
-	__th_3 := xaBeX64Emit([]any{70, 10, 16}, __th_2)
-	__th_4 := xaBeX64Emit([]any{22, 11, 10}, __th_3)
-	__th_5 := xaBeX64Emit([]any{5, "b", lno}, __th_4)
-	__th_6 := xaBeX64Emit([]any{70, 10, 65488}, __th_5)
-	__th_7 := xaBeX64Emit([]any{22, 11, 10}, __th_6)
-	__th_8 := xaBeX64Emit([]any{5, "b", lno}, __th_7)
-	__th_9 := xaBeX64Emit([]any{22, 11, 13}, __th_8)
-	__th_10 := xaBeX64Emit([]any{5, "ae", lno}, __th_9)
-	__th_11 := xaBeX64Emit([]any{4, rd, 1}, __th_10)
-	__th_12 := xaBeX64Emit([]any{7, ldn}, __th_11)
-	__th_13 := xaBeX64Emit([]any{0, lno}, __th_12)
-	__th_14 := xaBeX64Emit([]any{4, rd, 0}, __th_13)
-	__th_15 := xaBeX64Emit([]any{0, ldn}, __th_14)
-	return xaBeX64StoreGpr(dloc, rd, __th_15)
+	__th_3 := xaBeX64EmitNurseryWin(11, lno, "ae", lno, __th_2)
+	__th_4 := xaBeX64Emit([]any{4, rd, 1}, __th_3)
+	__th_5 := xaBeX64Emit([]any{7, ldn}, __th_4)
+	__th_6 := xaBeX64Emit([]any{0, lno}, __th_5)
+	__th_7 := xaBeX64Emit([]any{4, rd, 0}, __th_6)
+	__th_8 := xaBeX64Emit([]any{0, ldn}, __th_7)
+	return xaBeX64StoreGpr(dloc, rd, __th_8)
 }
 
 // Inline x86-64 fast path for `call.rt rt_w1d_vec_writable(obj) -> i64`: accepts nursery
@@ -3476,38 +3508,46 @@ func xaBeX64EmitVecWritable(d0 any, opObj any, locMap any, vmap any, fr any, dat
 	ldn := alHead(ldnR)
 	__th_1 := alTail(ldnR)
 	__th_2 := xaBeX64LoadOpGpr(opObj, 11, locMap, vmap, fr, nil, dataMap, __th_1)
-	__th_3 := xaBeX64Emit([]any{70, 10, 16}, __th_2)
-	__th_4 := xaBeX64Emit([]any{22, 11, 10}, __th_3)
-	__th_5 := xaBeX64Emit([]any{5, "b", lold}, __th_4)
-	__th_6 := xaBeX64Emit([]any{70, 10, 65488}, __th_5)
-	__th_7 := xaBeX64Emit([]any{22, 11, 10}, __th_6)
-	__th_8 := xaBeX64Emit([]any{5, "b", lold}, __th_7)
-	__th_9 := xaBeX64Emit([]any{22, 11, 13}, __th_8)
-	__th_10 := xaBeX64Emit([]any{5, "ae", lold}, __th_9)
-	__th_11 := xaBeX64Emit([]any{4, rd, 1}, __th_10)
-	__th_12 := xaBeX64Emit([]any{7, ldn}, __th_11)
-	__th_13 := xaBeX64Emit([]any{0, lold}, __th_12)
-	__th_14 := xaBeX64Emit([]any{70, 10, 65488}, __th_13)
-	__th_15 := xaBeX64Emit([]any{28, 10, 10}, __th_14)
-	__th_16 := xaBeX64Emit([]any{5, "ne", lno}, __th_15)
-	__th_17 := xaBeX64Emit([]any{70, 10, 65496}, __th_16)
-	__th_18 := xaBeX64Emit([]any{28, 10, 10}, __th_17)
-	__th_19 := xaBeX64Emit([]any{5, "ne", lno}, __th_18)
-	__th_20 := xaBeX64Emit([]any{70, 10, 320}, __th_19)
-	__th_21 := xaBeX64Emit([]any{28, 10, 10}, __th_20)
-	__th_22 := xaBeX64Emit([]any{5, "ne", lno}, __th_21)
-	__th_23 := xaBeX64Emit([]any{70, 10, 40}, __th_22)
-	__th_24 := xaBeX64Emit([]any{22, 11, 10}, __th_23)
-	__th_25 := xaBeX64Emit([]any{5, "b", lno}, __th_24)
-	__th_26 := xaBeX64Emit([]any{70, 10, 56}, __th_25)
-	__th_27 := xaBeX64Emit([]any{22, 11, 10}, __th_26)
-	__th_28 := xaBeX64Emit([]any{5, "ae", lno}, __th_27)
-	__th_29 := xaBeX64Emit([]any{4, rd, 1}, __th_28)
-	__th_30 := xaBeX64Emit([]any{7, ldn}, __th_29)
-	__th_31 := xaBeX64Emit([]any{0, lno}, __th_30)
-	__th_32 := xaBeX64Emit([]any{4, rd, 0}, __th_31)
-	__th_33 := xaBeX64Emit([]any{0, ldn}, __th_32)
-	return xaBeX64StoreGpr(dloc, rd, __th_33)
+	__th_3 := xaBeX64EmitNurseryWin(11, lold, "ae", lold, __th_2)
+	__th_4 := xaBeX64Emit([]any{4, rd, 1}, __th_3)
+	__th_5 := xaBeX64Emit([]any{7, ldn}, __th_4)
+	__th_6 := xaBeX64Emit([]any{0, lold}, __th_5)
+	__th_7 := xaBeX64EmitOldWin(11, lno, __th_6)
+	__th_8 := xaBeX64Emit([]any{4, rd, 1}, __th_7)
+	__th_9 := xaBeX64Emit([]any{7, ldn}, __th_8)
+	__th_10 := xaBeX64Emit([]any{0, lno}, __th_9)
+	__th_11 := xaBeX64Emit([]any{4, rd, 0}, __th_10)
+	__th_12 := xaBeX64Emit([]any{0, ldn}, __th_11)
+	return xaBeX64StoreGpr(dloc, rd, __th_12)
+}
+
+// Branch-fused form of the two probes above (`vw-p`: `rt_w1d_vec_writable`, else `rt_w1d_in_nursery`) for a
+// `br` on `w != 0`: jumps straight to the writable edge `wlbl` and the miss edge `nlbl` with no 0/1 result, `test` or
+// `jz`. A nursery hit takes one forward `jb wlbl` over the inline old-space half (which falls through to the writable
+// edge when `w-fall-p`); the in-nursery probe falls through on a hit instead. Kept inline so a frameless leaf never
+// needs a cold-section frame bridge. The object address is read from its own GPR when it has one (else loaded into
+// r11); only r10, r11 and RFLAGS are clobbered.
+func xaBeX64EmitWrProbeBr(vwP any, opObj any, wlbl any, nlbl any, wFallP any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	g := func() any { if alEq(xaAirVOpTag(opObj), alSym("var")) { return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opObj), locMap, vmap, fr)) }; return -1 }()
+	ro := func() any { if ((g >= 0) && (!(g == 4)) && (!(g == 10))) { return g }; return 11 }()
+	st0 := func() any { if (ro == 11) { return xaBeX64LoadOpGpr(opObj, 11, locMap, vmap, fr, nil, dataMap, st) }; return st }()
+	loldR := func() any { if alTruthy(vwP) { return xaBeX64NewLbl(".Lvwo_", st0) }; return alCons(nlbl, st0) }()
+	lold := alHead(loldR)
+	st1 := func() any {
+		if alTruthy(vwP) {
+			__th_1 := alTail(loldR)
+			__th_2 := xaBeX64EmitNurseryWin(ro, lold, "b", wlbl, __th_1)
+			__th_3 := xaBeX64Emit([]any{0, lold}, __th_2)
+			return xaBeX64EmitOldWin(ro, nlbl, __th_3)
+		} else {
+			return xaBeX64EmitNurseryWin(ro, nlbl, "ae", nlbl, alTail(loldR))
+		}
+	}()
+	if alTruthy(wFallP) {
+		return st1
+	} else {
+		return xaBeX64Emit([]any{7, wlbl}, st1)
+	}
 }
 
 func xaBeX64EmitCallRt(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, st any) any {

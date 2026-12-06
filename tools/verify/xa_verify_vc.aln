@@ -536,7 +536,6 @@
        (let ((prev (get bind fty)))
          (cond
            ((xan-kind-compat-p ak prev) (cons t bind))
-           ((and (xan-t12-ref-k-p prev) (xan-kind-compat-p ak (xan-t12-ref-k-base prev))) (cons t bind))
            ((and (eq prev 'empty-list) (xan-list-kind-p ak)) (cons t (put bind fty ak)))
            ((and (eq prev 'null) (or (xan-list-kind-p ak) (xan-opt-kind-p ak) (eq ak 'bool))) (cons t (put bind fty ak)))
            (t (cons nil nil))))
@@ -1088,9 +1087,7 @@
              (cons (xan-st-add-teq r2 a v2) tacc)
              (xan-st-int-ne-states r2 a v2 facc))))
         ((or (and (or (eq ka 'bool) (eq ka 'null)) (or (eq kb 'bool) (eq kb 'null)))
-             (and (eq (xan-t12-sym-view ka) 'sym) (eq (xan-t12-sym-view kb) 'sym))
-             (and (eq (xan-t12-sym-view (xan-strip-utd ka)) 'sym) (eq (xan-t12-sym-view kb) 'sym))
-             (and (eq (xan-t12-sym-view ka) 'sym) (eq (xan-t12-sym-view (xan-strip-utd kb)) 'sym)))
+             (and (eq (xan-t12-sym-view ka) 'sym) (eq (xan-t12-sym-view kb) 'sym)))
          (xan-vc-cond-eq-brs (cdr brs)
            (cons (xan-st-add-teq st0 a v2) tacc)
            (cons (xan-st-add-tne st0 a v2) facc)))
@@ -2048,8 +2045,7 @@
 
 ;; Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
 ;; scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
-;; `trust-inv` tracks whether the scrutinee comes from a validated ADT value so variant field invariants may be assumed.
-(def xan-vc-match-pat (pat sv sk0 env st genv from-or is-top trust-inv)
+(def xan-vc-match-pat (pat sv sk0 env st genv from-or is-top)
   (let* ((u (xan-utd-p sk0))
          (sk (xan-strip-utd sk0)))
   (cond
@@ -2130,51 +2126,41 @@
      (let ((hd (car pat)))
        (cond
          ((eq hd 'or)
-          (xan-vc-match-or-alts (cdr pat) sv sk0 env (list st) genv trust-inv nil))
+          (xan-vc-match-or-alts (cdr pat) sv sk0 env (list st) genv nil))
          ((has (xan-ge-vmap genv) hd)
-          (xan-vc-match-adt-ctor hd (cdr pat) sv sk env st genv trust-inv))
+          ;; ADT Constructor pattern (C p1 ... pk)
+          (let* ((vrec (get (xan-ge-vmap genv) hd))
+                 (dname (at vrec 0))
+                 (fspecs (at vrec 2)))
+            (if (not (and (pairp sk) (eq (car sk) 'data) (eq (cadr sk) dname)))
+              (cons nil (cat "ADT pattern '" (str hd) "' does not match scrutinee type " (str sk)))
+              (let* ((drec (get (xan-ge-dmap genv) dname))
+                     (tp-bind (xan-bind-tparams (at drec 0) (cddr sk) (map)))
+                     (fks-r (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind nil)))
+                (if (null (car fks-r))
+                  (xan-err-cat "Could not resolve ADT field types for "
+                    (str hd))
+                  (let ((fks (cdr fks-r))
+                        (bc (xan-vc-find-bound-ctor sv st)))
+                    (if (not (null bc))
+                      (if (eq (car bc) hd)
+                        (xan-vc-match-subpats (cdr pat) (cdr bc) fks (list (cons env st)) nil genv)
+                        (cons t (vec nil (list st))))
+                      (let* ((ar (xan-vc-alloc-adt-fields (cdr pat) fks st nil))
+                             (fids (car ar))
+                             (s1 (cdr ar))
+                             (cr (xan-st-app s1 (cat "ctor:" (str hd)) (cons 'ctor hd) fids sk))
+                             (cid (car cr))
+                             (s2 (cdr cr))
+                             (sr-sv (xan-st-sizeof s2 sv))
+                             (s3 (xan-vc-add-adt-sizeof-eq (car sr-sv) fids fks (cdr sr-sv)))
+                             (m-st (xan-st-add-teq s3 sv cid))
+                             (f-st (xan-st-add-tne s2 sv cid)))
+                        (xan-let-ok ((mp (xan-vc-prune-states (list m-st) nil))
+                                     (fp (xan-vc-prune-states (list f-st) nil)))
+                          (xan-vc-match-subpats (cdr pat) fids fks (xan-vc-tag-env env mp nil) fp genv))))))))))
          (t (xan-err-cat "Unsupported match pattern: " (str hd))))))
     (t (cons nil "Unsupported match pattern")))))
-
-;; Match an ADT constructor pattern `(hd pats...)` against scrutinee `(sv, sk)`, assuming declared and instantiated
-;; field invariants on non-wildcard binders whenever `trust-inv` holds and `sv` was not passed unvalidated.
-(def xan-vc-match-adt-ctor (hd pats sv sk env st genv trust-inv)
-  (let* ((vrec (get (xan-ge-vmap genv) hd))
-         (dname (at vrec 0))
-         (fspecs (at vrec 2)))
-    (if (not (and (pairp sk) (eq (car sk) 'data) (eq (cadr sk) dname)))
-      (cons nil (cat "ADT pattern '" (str hd) "' does not match scrutinee type " (str sk)))
-      (let* ((drec (get (xan-ge-dmap genv) dname))
-             (tp-bind (xan-bind-tparams (at drec 0) (cddr sk) (map)))
-             (fks-r (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind nil)))
-        (if (null (car fks-r))
-          (xan-err-cat "Could not resolve ADT field types for " (str hd))
-          (let ((fks (cdr fks-r))
-                (bc (xan-vc-find-bound-ctor sv st))
-                (eff-trust (and trust-inv (not (xan-t12-ev-utd-arg-p sv st)))))
-            (if (not (null bc))
-              (if (eq (car bc) hd)
-                (xan-let-ok ((msts (if eff-trust
-                                     (xan-t12-match-field-invs pats fspecs tp-bind (cdr bc) fks (list st) genv)
-                                     (cons t (list st)))))
-                  (xan-vc-match-subpats pats (cdr bc) fks (xan-vc-tag-env env msts nil) nil genv eff-trust))
-                (cons t (vec nil (list st))))
-              (let* ((ar (xan-vc-alloc-adt-fields pats fks st nil))
-                     (fids (car ar))
-                     (s1 (cdr ar))
-                     (cr (xan-st-app s1 (cat "ctor:" (str hd)) (cons 'ctor hd) fids sk))
-                     (cid (car cr))
-                     (s2 (cdr cr))
-                     (sr-sv (xan-st-sizeof s2 sv))
-                     (s3 (xan-vc-add-adt-sizeof-eq (car sr-sv) fids fks (cdr sr-sv)))
-                     (m-st (xan-st-add-teq s3 sv cid))
-                     (f-st (xan-st-add-tne s2 sv cid)))
-                (xan-let-ok ((mp (xan-vc-prune-states (list m-st) nil))
-                             (fp (xan-vc-prune-states (list f-st) nil))
-                             (msts (if eff-trust
-                                     (xan-t12-match-field-invs pats fspecs tp-bind fids fks mp genv)
-                                     (cons t mp))))
-                  (xan-vc-match-subpats pats fids fks (xan-vc-tag-env env msts nil) fp genv eff-trust))))))))))
 
 ;; Pair a symbolic environment with every state in a list.
 (def xan-vc-tag-env (env sts acc)
@@ -2213,48 +2199,44 @@
         (xan-vc-sum-adt-sizes (cdr fids) (cdr fks) st lin-acc)))))
 
 ;; Match constructor sub-patterns left-to-right against unpacked field IDs, collecting matched and fallthrough states.
-(def xan-vc-match-subpats (pats fids fks ests fsts genv trust-inv)
+(def xan-vc-match-subpats (pats fids fks ests fsts genv)
   (if (or (null pats) (null ests))
     (cons t (vec ests fsts))
-    (xan-let-ok ((r (xan-vc-match-subpat-one (car pats) (car fids) (car fks) ests genv trust-inv nil fsts)))
-      (xan-vc-match-subpats (cdr pats) (cdr fids) (cdr fks) (at r 0) (at r 1) genv trust-inv))))
+    (xan-let-ok ((r (xan-vc-match-subpat-one (car pats) (car fids) (car fks) ests genv nil fsts)))
+      (xan-vc-match-subpats (cdr pats) (cdr fids) (cdr fks) (at r 0) (at r 1) genv))))
 
 ;; Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
 ;; The field value is bound as unvalidated (utd): `match` never checks payload types.
-(def xan-vc-match-subpat-one (pat fid fk ests genv trust-inv macc facc)
+(def xan-vc-match-subpat-one (pat fid fk ests genv macc facc)
   (if (null ests)
     (cons t (vec (reverse macc) facc))
     (let* ((es (car ests))
            (env1 (car es))
            (st1 (cdr es))
-           (child-trust (and trust-inv (not (xan-t12-ev-utd-arg-p fid st1))))
-           ;; Wave-T14-1: mark a binder of a validated scrutinee so a call or constructor may accept it where a
-           ;; slot stores an invariant-carrying struct or ADT (`xan-t14-utd-inv-args`).
-           (st1 (if child-trust (xan-st-add-ev-fact st1 'inv-ok (list fid)) st1))
            (need-exp (and (pairp fk) (eq (car fk) 'data)
                           (not (xan-pat-irrefutable-p pat (xan-ge-vmap genv))))))
       (xan-let-ok ((er (if need-exp
                          (xan-vc-expand-adt-sts fid fk (list st1) genv nil)
                          (cons t (list st1))))
-                   (sr (xan-vc-match-arm-sts pat fid (xan-utd-kind fk) env1 er genv nil child-trust nil nil)))
-        (xan-vc-match-subpat-one pat fid fk (cdr ests) genv trust-inv
+                   (sr (xan-vc-match-arm-sts pat fid (xan-utd-kind fk) env1 er genv nil nil nil)))
+        (xan-vc-match-subpat-one pat fid fk (cdr ests) genv
           (xan-rev-append (at sr 0) macc)
           (xan-rev-append (at sr 1) facc))))))
 
 ;; Evaluate (or ...) pattern alternatives sequentially, threading unmatched states to subsequent alternatives.
-(def xan-vc-match-or-alts (alts sv sk env rem-sts genv trust-inv macc)
+(def xan-vc-match-or-alts (alts sv sk env rem-sts genv macc)
   (if (or (null alts) (null rem-sts))
     (cons t (vec (reverse macc) rem-sts))
-    (xan-let-ok ((r (xan-vc-match-or-step (car alts) sv sk env rem-sts genv trust-inv nil nil)))
-      (xan-vc-match-or-alts (cdr alts) sv sk env (at r 1) genv trust-inv
+    (xan-let-ok ((r (xan-vc-match-or-step (car alts) sv sk env rem-sts genv nil nil)))
+      (xan-vc-match-or-alts (cdr alts) sv sk env (at r 1) genv
         (xan-rev-append (at r 0) macc)))))
 
 ;; Match one (or ...) alternative pattern across all remaining unmatched states.
-(def xan-vc-match-or-step (pat sv sk env sts genv trust-inv macc facc)
+(def xan-vc-match-or-step (pat sv sk env sts genv macc facc)
   (if (null sts)
     (cons t (vec (reverse macc) (reverse facc)))
-    (xan-let-ok ((r (xan-vc-match-pat pat sv sk env (car sts) genv t nil trust-inv)))
-      (xan-vc-match-or-step pat sv sk env (cdr sts) genv trust-inv
+    (xan-let-ok ((r (xan-vc-match-pat pat sv sk env (car sts) genv t nil)))
+      (xan-vc-match-or-step pat sv sk env (cdr sts) genv
         (xan-rev-append (at r 0) macc)
         (xan-rev-append (at r 1) facc)))))
 
@@ -2457,9 +2439,7 @@
                               (tp-e (xan-bind-tparams (at drec 0) (cddr ek) (map)))
                               (fkb (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-b nil))
                               (fke (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-e nil)))
-                         (if (and (car fkb) (car fke) (equal (cdr fkb) (cdr fke))
-                                  (equal (xan-t12-field-refs fspecs tp-b nil)
-                                         (xan-t12-field-refs fspecs tp-e nil)))
+                         (if (and (car fkb) (car fke) (equal (cdr fkb) (cdr fke)))
                            (vec rid (if (xan-utd-p rk) (xan-utd-kind ek) ek) st)
                            b))))))
                b)))
@@ -2479,7 +2459,7 @@
                 (hasg (at sr 2))
                 (guard (at sr 3))
                 (body (at sr 4)))
-           (xan-let-ok ((mr (xan-vc-match-arm-sts pat sv sk env sts genv t (not (xan-utd-p sk)) nil nil)))
+           (xan-let-ok ((mr (xan-vc-match-arm-sts pat sv sk env sts genv t nil nil)))
              (let* ((m-ests (at mr 0))
                     (f-sts (at mr 1)))
                ;; Handle optional :when guard
@@ -2497,11 +2477,11 @@
                          (xan-rev-append br acc-brs))))))))))))))
 
 ;; Match a single clause's top-level pattern against every currently surviving fallthrough state.
-(def xan-vc-match-arm-sts (pat sv sk env sts genv is-top trust-inv macc facc)
+(def xan-vc-match-arm-sts (pat sv sk env sts genv is-top macc facc)
   (if (null sts)
     (cons t (vec (reverse macc) (reverse facc)))
-    (xan-let-ok ((r (xan-vc-match-pat pat sv sk env (car sts) genv nil is-top trust-inv)))
-      (xan-vc-match-arm-sts pat sv sk env (cdr sts) genv is-top trust-inv
+    (xan-let-ok ((r (xan-vc-match-pat pat sv sk env (car sts) genv nil is-top)))
+      (xan-vc-match-arm-sts pat sv sk env (cdr sts) genv is-top
         (xan-rev-append (at r 0) macc)
         (xan-rev-append (at r 1) facc)))))
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xao_filter_unshadowed_laws_loop/3, xao_filter_unshadowed_laws/2, xao_expr_has_relevant_op_loop/3, xao_lambda_paths_loop/2, xao_push_path_items/3, xao_lambda_moved_p/2, xao_vec_like_head_p/1, xao_tag_lit_p/1, xao_vec_tags_loop/2, xao_count_keys/2, xao_vec_tag_created_p/2, xao_some_key_grew_p/3, xao_keep_vec_tag/3, xao_egraph_optimize_single/7, xao_egraph_optimize_single_k_ctx/9, xao_egraph_optimize_single_k/8, xao_bcerts_pcerts/2, xao_drop_setq_iv/3, xao_drop_setq_iv_list/3, xao_opt_expr_list/13, xao_opt_bindings/13, xao_opt_letstar_bindings/14, xao_cond_marker_p/1, xao_when_kw_p/1, xao_guardless_body_fix/2, xao_opt_cond_clauses/13, xao_opt_case_clauses/13, xao_opt_match_clauses/15, xao_opt_recv_clauses/13, xao_classify_expr_loop/4, xao_optimize_expr_rec/9, xao_optimize_expr_rec_k/10, xao_opt_rec_let/10, xao_opt_rec_letstar/9, xao_opt_rec_lambda/9, xao_opt_rec_app/11, xao_optimize_expr/4, xao_put_sym_both/2, xao_put_sym_type/2, xao_shadow_struct_fields/3, xao_shadow_data_var_fields/3, xao_shadow_data_variants/2, xao_known_field_type_p/1, xao_tparams_set/2, xao_eparams_set/2, xao_extract_struct_fields_with/2, xao_extract_struct_fields/1, xao_trait_super_kw_p/1, xao_decl_result_taint_kind/1, xao_decl_result_taint_kind_al/2, xao_collect_taint_decls_al/3, xao_collect_taint_decls/2, xao_collect_module_taints_al/4, xao_collect_module_taints/3, xao_taints_merge/3, xao_shadow_trait_members/2, xao_collect_top_shadow/2, xao_shadow_prefix_all/4, xao_shadow_merge_op_only_loop/2, xao_shadow_merge_op_only/2, xao_shadow_merge_preserve_loop/3, xao_shadow_merge_preserve_val/2, xao_shadow_merge_loop/3, xao_shadow_merge/2, xao_defun_certifiable_p/9, xao_collect_mod_body_exps/3, xao_put_sym_both_shared/2, xao_append_syms_to_map/2, xao_export_kind/2, xao_rekind_exports_loop/3, xao_rekind_exports/2, xao_append_only_syms/3, xao_collect_mod_exports_with_imps/2, xao_has_top_module_p/2, xao_collect_ext_mod_exports/3, xao_collect_mod_exports/2, xao_mod_seg_start_p/1, xao_mod_seg_char_p/1, xao_valid_mod_seg_loop/3, xao_valid_mod_seg_p/1, xao_valid_mod_name_loop/5, xao_valid_mod_name_p/1, xao_split_mod_segs_loop/5, xao_mod_name_to_relpath/1, xao_all_syms_no_slash_p/1, xao_parse_import_opts_strict/4, xao_apply_import_shadow/3, xao_apply_imports_in_body/3, xao_any_custom_name_p/2, xao_certs_use_custom_p/2, xao_cert_shadow_keys/0, xao_narrow_cert_shadow_loop/3, xao_narrow_cert_shadow/1, xao_user_struct_base_p/1, xao_opt_one_defun_form_a/9, xao_opt_one_defun_form/8, xao_opt_impl_members_loop/14, xao_opt_one_top_form_a/11, xao_opt_one_top_form/10, xao_opt_one_form_task/8, xao_opt_program_seq_loop_m_a/16, xao_opt_program_seq_loop_m/15, xao_opt_program_seq_loop/14, xao_pair_forms_with_shadow/4, xao_opt_pforms_seq_loop_a/14, xao_opt_program_chunk_a/9, xao_opt_program_chunk/8, xao_form_opt_weight/1, xao_weigh_items_loop/4, xao_unwrap_wforms_loop/2, xao_take_weight_chunk/4, xao_split_4_chunks_by/2, xao_split_4_chunks/1, xao_pmap_chunks/2, xao_merge_chunk_results/1, xao_has_top_import_p/1, xao_opt_forms_chunk_uniform_a/10, xao_opt_forms_chunk_uniform/9, xao_split_4_chunks_plain/1, xao_opt_program_loop_ex_a/11, xao_opt_program_loop_ex/10, xao_opt_program_loop/8, xao_optimize_program_cert_with_shadow_ex/7, xao_optimize_program_cert_with_shadow/6, xao_optimize_program_cert_ex/5, xao_optimize_program_cert/4, xao_optimize_program/4]).
+-export([xao_filter_unshadowed_laws_loop/3, xao_filter_unshadowed_laws/2, xao_expr_has_relevant_op_loop/3, xao_lambda_paths_loop/2, xao_push_path_items/3, xao_lambda_moved_p/2, xao_vec_like_head_p/1, xao_tag_lit_p/1, xao_vec_tags_loop/2, xao_count_keys/2, xao_vec_tag_created_p/2, xao_some_key_grew_p/3, xao_keep_vec_tag/3, xao_egraph_optimize_single/7, xao_egraph_optimize_single_k_ctx/9, xao_egraph_optimize_single_k/8, xao_bcerts_pcerts/2, xao_drop_setq_iv/3, xao_drop_setq_iv_list/3, xao_opt_expr_list/13, xao_opt_bindings/13, xao_opt_letstar_bindings/14, xao_cond_marker_p/1, xao_when_kw_p/1, xao_guardless_body_fix/2, xao_opt_cond_clauses/13, xao_opt_case_clauses/13, xao_opt_match_clauses/14, xao_opt_recv_clauses/13, xao_classify_expr_loop/4, xao_optimize_expr_rec/9, xao_optimize_expr_rec_k/10, xao_opt_rec_let/10, xao_opt_rec_letstar/9, xao_opt_rec_lambda/9, xao_opt_rec_app/11, xao_optimize_expr/4, xao_put_sym_both/2, xao_put_sym_type/2, xao_shadow_struct_fields/3, xao_shadow_data_var_fields/3, xao_shadow_data_variants/2, xao_known_field_type_p/1, xao_tparams_set/2, xao_eparams_set/2, xao_extract_struct_fields_with/2, xao_extract_struct_fields/1, xao_trait_super_kw_p/1, xao_decl_result_taint_kind/1, xao_decl_result_taint_kind_al/2, xao_collect_taint_decls_al/3, xao_collect_taint_decls/2, xao_collect_module_taints_al/4, xao_collect_module_taints/3, xao_taints_merge/3, xao_shadow_trait_members/2, xao_collect_top_shadow/2, xao_shadow_prefix_all/4, xao_shadow_merge_op_only_loop/2, xao_shadow_merge_op_only/2, xao_shadow_merge_preserve_loop/3, xao_shadow_merge_preserve_val/2, xao_shadow_merge_loop/3, xao_shadow_merge/2, xao_defun_certifiable_p/9, xao_collect_mod_body_exps/3, xao_put_sym_both_shared/2, xao_append_syms_to_map/2, xao_export_kind/2, xao_rekind_exports_loop/3, xao_rekind_exports/2, xao_append_only_syms/3, xao_collect_mod_exports_with_imps/2, xao_has_top_module_p/2, xao_collect_ext_mod_exports/3, xao_collect_mod_exports/2, xao_mod_seg_start_p/1, xao_mod_seg_char_p/1, xao_valid_mod_seg_loop/3, xao_valid_mod_seg_p/1, xao_valid_mod_name_loop/5, xao_valid_mod_name_p/1, xao_split_mod_segs_loop/5, xao_mod_name_to_relpath/1, xao_all_syms_no_slash_p/1, xao_parse_import_opts_strict/4, xao_apply_import_shadow/3, xao_apply_imports_in_body/3, xao_any_custom_name_p/2, xao_certs_use_custom_p/2, xao_cert_shadow_keys/0, xao_narrow_cert_shadow_loop/3, xao_narrow_cert_shadow/1, xao_user_struct_base_p/1, xao_opt_one_defun_form_a/9, xao_opt_one_defun_form/8, xao_opt_impl_members_loop/14, xao_opt_one_top_form_a/11, xao_opt_one_top_form/10, xao_opt_one_form_task/8, xao_opt_program_seq_loop_m_a/16, xao_opt_program_seq_loop_m/15, xao_opt_program_seq_loop/14, xao_pair_forms_with_shadow/4, xao_opt_pforms_seq_loop_a/14, xao_opt_program_chunk_a/9, xao_opt_program_chunk/8, xao_form_opt_weight/1, xao_weigh_items_loop/4, xao_unwrap_wforms_loop/2, xao_take_weight_chunk/4, xao_split_4_chunks_by/2, xao_split_4_chunks/1, xao_pmap_chunks/2, xao_merge_chunk_results/1, xao_has_top_import_p/1, xao_opt_forms_chunk_uniform_a/10, xao_opt_forms_chunk_uniform/9, xao_split_4_chunks_plain/1, xao_opt_program_loop_ex_a/11, xao_opt_program_loop_ex/10, xao_opt_program_loop/8, xao_optimize_program_cert_with_shadow_ex/7, xao_optimize_program_cert_with_shadow/6, xao_optimize_program_cert_ex/5, xao_optimize_program_cert/4, xao_optimize_program/4]).
 
 %% Drop laws referencing any lexically shadowed symbol before proof verification.
 xao_filter_unshadowed_laws_loop(Laws, Shadow, Acc) ->
@@ -678,15 +678,15 @@ xao_opt_case_clauses(Clauses, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVar
             end
     end.
 
-%% Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut` and
-%% `scrut-k` supply the scrutinee expression and kind used to taint pattern binders against declared ADT/struct fields.
+%% Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut-k`
+%% is the kind the scrutinee forces on every variable the pattern binds.
 % local
-% -spec xao_opt_pattern_clause(any(), any(), any(), integer(), integer(), any(), any(), any(), boolean(), any(), any()) -> any().
-xao_opt_pattern_clause(Cl, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, ScrutK) ->
+% -spec xao_opt_pattern_clause(any(), any(), integer(), integer(), any(), any(), any(), boolean(), any(), any()) -> any().
+xao_opt_pattern_clause(Cl, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, ScrutK) ->
     {values, Pat, HasG, Guard, Body, Wkw} = xao_split_match_clause(Cl),
     Pvars = xao_collect_match_pat_vars(Pat, nil),
     Csh = xao_shadow_add_syms(Pvars, Shadow),
-    Civ = xao_match_clause_iv(Pat, Scrut, ScrutK, Shadow, IntVars, Epset),
+    Civ = xao_intvars_bind_pat_vars(Pvars, ScrutK, IntVars),
     case al_truthy(HasG) of
         true ->
             {values, Og, _Gs, Ok1, Chg1, Gpc} = xao_optimize_expr_rec(Guard, Laws, MaxIters, NodeCap, ImpureFns, Csh, Civ, HasSetq, Epset),
@@ -792,8 +792,8 @@ xao_opt_timeout_clause(Cl, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, 
 
 %% Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact.
 % local
-% -spec xao_opt_pattern_clauses(any(), any(), any(), integer(), integer(), any(), any(), any(), boolean(), any(), boolean(), any(), any(), any(), boolean(), boolean()) -> any().
-xao_opt_pattern_clauses(Clauses, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, Recv, ScrutK, Acc, Certs, AllOk, AnyChg) ->
+% -spec xao_opt_pattern_clauses(any(), any(), integer(), integer(), any(), any(), any(), boolean(), any(), boolean(), any(), any(), any(), boolean(), boolean()) -> any().
+xao_opt_pattern_clauses(Clauses, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, Recv, ScrutK, Acc, Certs, AllOk, AnyChg) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
         true -> {values, lists:reverse(Acc), AllOk, AnyChg, al_vec([opaque, Certs])};
         false ->
@@ -808,7 +808,6 @@ xao_opt_pattern_clauses(Clauses, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shad
                     false -> case al_pairp(al_cdr(Cl)) of
                         true -> xao_opt_pattern_clause(
                             Cl,
-                            Scrut,
                             Laws,
                             MaxIters,
                             NodeCap,
@@ -825,7 +824,6 @@ xao_opt_pattern_clauses(Clauses, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shad
             end,
             xao_opt_pattern_clauses(
                 al_cdr(Clauses),
-                Scrut,
                 Laws,
                 MaxIters,
                 NodeCap,
@@ -843,11 +841,10 @@ xao_opt_pattern_clauses(Clauses, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shad
             )
     end.
 
-%% Match patterns inherit the caller's scrutinee expression and classification.
-xao_opt_match_clauses(Clauses, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, ScrutK, Acc, Certs, AllOk, AnyChg) ->
+%% Match patterns inherit the caller's scrutinee classification.
+xao_opt_match_clauses(Clauses, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, ScrutK, Acc, Certs, AllOk, AnyChg) ->
     xao_opt_pattern_clauses(
         Clauses,
-        Scrut,
         Laws,
         MaxIters,
         NodeCap,
@@ -864,11 +861,10 @@ xao_opt_match_clauses(Clauses, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow
         AnyChg
     ).
 
-%% Actor messages may be any value including BigInts, and only receive allows an `:after` timeout clause.
+%% Actor messages may be non-integer, and only receive allows an `:after` timeout clause.
 xao_opt_recv_clauses(Clauses, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, Acc, Certs, AllOk, AnyChg) ->
     xao_opt_pattern_clauses(
         Clauses,
-        nil,
         Laws,
         MaxIters,
         NodeCap,
@@ -878,7 +874,7 @@ xao_opt_recv_clauses(Clauses, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVar
         HasSetq,
         Epset,
         true,
-        num,
+        'non-int',
         Acc,
         Certs,
         AllOk,
@@ -1125,17 +1121,15 @@ end};
                                                                     HasSetq,
                                                                     Epset
                                                                 ),
-                                                                ScrutK = xao_scrutinee_pvar_kind_ctx(
+                                                                ScrutK = xao_scrutinee_pvar_kind(
                                                                     al_car(al_cdr(Expr)),
                                                                     xao_expr_may_be_non_int_ctx_p(al_car(al_cdr(Expr)), Shadow, IntVars, Epset),
                                                                     Shadow,
-                                                                    IntVars,
-                                                                    Epset
+                                                                    IntVars
                                                                 ),
                                                                 Iv0_1 = xao_drop_setq_iv(al_car(al_cdr(Expr)), HasSetq, IntVars),
                                                                 {values, Ocl_2, Ok2_3, Chg2_3, Cpc_2} = xao_opt_match_clauses(
                                                                     al_cdr(al_cdr(Expr)),
-                                                                    al_car(al_cdr(Expr)),
                                                                     Laws,
                                                                     MaxIters,
                                                                     NodeCap,
@@ -1456,7 +1450,7 @@ xao_opt_rec_lambda(Expr, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, Ha
         true -> {values, Expr, nil, true, nil, nil};
         false ->
             Psh = xao_shadow_add_params(Params, Shadow),
-            Piv0 = xao_intvars_update_binder_params_al(Params, IntVars, xao_tctx_caller_aliases(Epset)),
+            Piv0 = xao_intvars_update_binder_params_al(Params, IntVars, xao_tctx_aliases(Epset)),
             Piv = xao_drop_setq_iv_list(Body, HasSetq, Piv0),
             {values, Obody0, Ok, Chg0, Certs0} = xao_opt_expr_list(
                 Body,
@@ -1912,58 +1906,17 @@ xao_defun_decl_ret_type(F) ->
         false -> nil
     end.
 
-%% Lowercased names of a type header's type parameters.
-% local
-% -spec xao_hdr_tparam_names(any()) -> list(string()).
-xao_hdr_tparam_names(Hdr) ->
-    xao_tparam_names_loop(xao_type_hdr_tparams(Hdr), nil).
-
-%% Lowercases each type parameter name, reading a constrained `(tyvar Trait)` binder as its tyvar.
-% local
-% -spec xao_tparam_names_loop(list(any()), list(string())) -> list(string()).
-xao_tparam_names_loop(Tps, Acc) ->
-    case (not (is_list(Tps) andalso Tps =/= [])) of
-        true -> Acc;
-        false ->
-            Tp = case al_pairp(al_car(Tps)) of
-                true -> al_car(al_car(Tps));
-                false -> al_car(Tps)
-            end,
-            xao_tparam_names_loop(
-                al_cdr(Tps),
-                case is_atom(Tp) of
-                    true -> al_cons(string:lowercase(al_str(Tp)), Acc);
-                    false -> Acc
-                end
-            )
-    end.
-
-%% Result taint of one field read: an exact `int` for a raw all-`i64` struct slot, a fail-closed `num` for a field
-%% typed by a declaration type parameter (its instantiation is unknown at the call site), else the declared type's.
-% local
-% -spec xao_field_read_taint(any(), list(string()), boolean(), any()) -> any().
-xao_field_read_taint(Fty, Tps, Raw, Aliases) ->
-    case al_truthy(Raw) of
-        true -> 'ret-exact-int';
-        false -> case (is_atom(Fty) andalso
-            (not (Fty =:= nil orelse Fty =:= [])) andalso
-            (not al_null(member(string:lowercase(al_str(Fty)), Tps)))) of
-            true -> 'ret-num';
-            false -> xao_decl_result_taint_kind_al(Fty, Aliases)
-        end
-    end.
-
 %% Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 %% The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
 % local
-% -spec xao_taints_fields(string(), list(any()), xao_sym_any_map(), any(), list(string()), boolean()) -> xao_sym_any_map().
-xao_taints_fields(Pfx, Fields, Acc, Aliases, Tps, Raw) ->
+% -spec xao_taints_fields(string(), list(any()), xao_sym_any_map(), any()) -> xao_sym_any_map().
+xao_taints_fields(Pfx, Fields, Acc, Aliases) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> Acc;
         false ->
             Fld = al_car(Fields),
             case (not ((is_list(Fld) andalso Fld =/= []) andalso is_atom(al_car(Fld)) andalso al_pairp(al_cdr(Fld)))) of
-                true -> xao_taints_fields(Pfx, al_cdr(Fields), Acc, Aliases, Tps, Raw);
+                true -> xao_taints_fields(Pfx, al_cdr(Fields), Acc, Aliases);
                 false ->
                     xao_taints_fields(
                         Pfx,
@@ -1971,19 +1924,17 @@ xao_taints_fields(Pfx, Fields, Acc, Aliases, Tps, Raw) ->
                         xao_taints_put_sym(
                             Acc,
                             al_sym((Pfx ++ "-" ++ al_str(al_car(Fld)))),
-                            xao_field_read_taint(al_car(al_cdr(Fld)), Tps, Raw, Aliases)
+                            xao_decl_result_taint_kind_al(al_car(al_cdr(Fld)), Aliases)
                         ),
-                        Aliases,
-                        Tps,
-                        Raw
+                        Aliases
                     )
             end
     end.
 
 %% Record the field taints of every variant of an ADT declaration.
 % local
-% -spec xao_taints_data_variants(list(any()), xao_sym_any_map(), any(), list(string())) -> xao_sym_any_map().
-xao_taints_data_variants(Vs, Acc, Aliases, Tps) ->
+% -spec xao_taints_data_variants(list(any()), xao_sym_any_map(), any()) -> xao_sym_any_map().
+xao_taints_data_variants(Vs, Acc, Aliases) ->
     case (Vs =:= nil orelse Vs =:= []) of
         true -> Acc;
         false ->
@@ -1994,51 +1945,11 @@ xao_taints_data_variants(Vs, Acc, Aliases, Tps) ->
                 true ->
                     xao_taints_data_variants(
                         al_cdr(Vs),
-                        xao_taints_fields(al_str(al_car(V)), al_cdr(V), Acc, Aliases, Tps, nil),
-                        Aliases,
-                        Tps
+                        xao_taints_fields(al_str(al_car(V)), al_cdr(V), Acc, Aliases),
+                        Aliases
                     );
-                false -> xao_taints_data_variants(al_cdr(Vs), Acc, Aliases, Tps)
+                false -> xao_taints_data_variants(al_cdr(Vs), Acc, Aliases)
             end
-    end.
-
-%% True for a struct the compiler stores with raw 64-bit `i64` slots (monomorphic, 1..6 fields, all `i64`).
-% local
-% -spec xao_raw_i64_struct_fields_p(list(string()), list(any()), any()) -> boolean().
-xao_raw_i64_struct_fields_p(Tps, Fields, Aliases) ->
-    case (Tps =:= nil orelse Tps =:= []) of
-        true ->
-            case al_truthy(xao_proper_list_p(Fields)) of
-                true ->
-                    case al_truthy(xao_list_all_pairs_p(Fields)) of
-                        true ->
-                            xao_raw_i64_ftys_p(xao_field_types_loop(Fields, nil), Aliases);
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% True when every element is a `(name type)` field spec.
-% local
-% -spec xao_list_all_pairs_p(list(any())) -> boolean().
-xao_list_all_pairs_p(Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> true;
-        false -> case (al_pairp(al_car(Xs)) andalso al_pairp(al_cdr(al_car(Xs)))) of
-            true -> xao_list_all_pairs_p(al_cdr(Xs));
-            false -> nil
-        end
-    end.
-
-%% Declared types of a `(name type)` field-spec list, in order.
-% local
-% -spec xao_field_types_loop(list(any()), list(any())) -> list(any()).
-xao_field_types_loop(Fs, Acc) ->
-    case (Fs =:= nil orelse Fs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> xao_field_types_loop(al_cdr(Fs), al_cons(al_car(al_cdr(al_car(Fs))), Acc))
     end.
 
 %% Record the return taint of one trait member: a Traits v2 `(def m ... -> R ...)` default or declaration, or a
@@ -2135,16 +2046,14 @@ xao_collect_taint_decls_al(Forms, Acc, Aliases) ->
                                 true -> xao_collect_taint_decls_al(al_cdr(Forms), Acc, Aliases);
                                 false ->
                                     Tpset = xao_tparams_set(xao_type_hdr_tparams(al_car(al_cdr(F))), #{}),
-                                    Tps = xao_hdr_tparam_names(al_car(al_cdr(F))),
                                     Fields = xao_extract_struct_fields_with(al_cdr(al_cdr(F)), Tpset),
-                                    Raw = xao_raw_i64_struct_fields_p(Tps, Fields, Aliases),
                                     Acc1 = case al_null(xao_struct_ambiguous_extra(al_cdr(al_cdr(F)), Tpset)) of
                                         true -> Acc;
-                                        false -> xao_taints_fields(al_str(SnSym), al_cdr(al_cdr(F)), Acc, Aliases, Tps, Raw)
+                                        false -> xao_taints_fields(al_str(SnSym), al_cdr(al_cdr(F)), Acc, Aliases)
                                     end,
                                     xao_collect_taint_decls_al(
                                         al_cdr(Forms),
-                                        xao_taints_fields(al_str(SnSym), Fields, Acc1, Aliases, Tps, Raw),
+                                        xao_taints_fields(al_str(SnSym), Fields, Acc1, Aliases),
                                         Aliases
                                     )
                             end;
@@ -2153,7 +2062,7 @@ xao_collect_taint_decls_al(Forms, Acc, Aliases) ->
                                     true ->
                                         xao_collect_taint_decls_al(
                                             al_cdr(Forms),
-                                            xao_taints_data_variants(al_cdr(al_cdr(F)), Acc, Aliases, xao_hdr_tparam_names(al_car(al_cdr(F)))),
+                                            xao_taints_data_variants(al_cdr(al_cdr(F)), Acc, Aliases),
                                             Aliases
                                         );
                                     false -> xao_collect_taint_decls_al(al_cdr(Forms), Acc, Aliases)
@@ -2965,7 +2874,7 @@ xao_opt_one_defun_form_a(F, Laws, MaxIters, NodeCap, ImpureFns, TopShadow, Requi
     Fname = xao_fn_hdr_name(Fhdr),
     Tpset = xao_tparams_set(xao_fn_hdr_tparams(Fhdr), #{}),
     Epset = xao_eparams_set(xao_fn_hdr_eparams(Fhdr), #{}),
-    Tctx = xao_make_tctx_full_ctors(Epset, xao_env_al(Aliases), Tpset, xao_env_ctors(Aliases)),
+    Tctx = xao_make_tctx_full(Epset, xao_env_al(Aliases), Tpset),
     Params = al_nth(2, F),
     Rest = al_cdr(al_cdr(al_cdr(F))),
     {values, Pok, _Fps, _Rp} = xao_parse_params_with(Params, true, true, Tpset, Tctx),
@@ -2989,13 +2898,7 @@ xao_opt_one_defun_form_a(F, Laws, MaxIters, NodeCap, ImpureFns, TopShadow, Requi
                 true -> {values, F, 1, 0, 0, nil};
                 false ->
                     AllowBig = xao_user_struct_base_with_p(Rbase, Tpset),
-                    {values, Psh, Piv0} = xao_split_param_info_al(
-                        Params,
-                        TopShadow,
-                        xao_env_taints(Aliases),
-                        AllowBig,
-                        xao_aliases_without_tpset(xao_env_al(Aliases), Tpset)
-                    ),
+                    {values, Psh, Piv0} = xao_split_param_info_al(Params, TopShadow, xao_env_taints(Aliases), AllowBig, xao_env_al(Aliases)),
                     SetqVars = xao_collect_setq_vars_list(Body, nil),
                     HasSetq = (not (SetqVars =:= nil orelse SetqVars =:= [])),
                     Piv = case al_truthy(HasSetq) of

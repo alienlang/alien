@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 151 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -30,13 +30,6 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
-}
-function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
-  if (v === null) return null;
-  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
-  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
-  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -439,143 +432,6 @@ export function xaMacPbPushVec(pats: unknown, vs: unknown, idx: unknown, stk: un
   }
 }
 
-/**
- * Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
- * reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
- * binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
- */
-export function xaMacAdtFldProj(vs: unknown, idx: unknown, vname: unknown, stbl: unknown): unknown {
-  const proj = [sym("__xa_b_vec-ref"), vs, idx];
-  const vrec = (
-    ((vname === null) || (symbolp(vs) === null))
-      ? null
-      : xaSbGetVal(("__data_var:" + vname), stbl)
-  );
-  const fnm = ((vrec === null) ? null : xaNthSafe((idx - 1n), nth(3n, vrec)));
-  const drec = ((fnm === null) ? null : xaSbGetVal(("__data_type:" + nth(0n, vrec)), stbl));
-  const raws = ((drec === null) ? null : tail(assoc(vname, nth(5n, drec))));
-  const rawt = (pairp(raws) ? xaNthSafe((idx - 1n), raws) : 0n);
-  if (((fnm === null) || (rawt === null) || al_equal(rawt, 0n))) {
-    return proj;
-  } else {
-    const acc = stringToSymbol((vname + ("-" + stringDowncase(al_str(fnm)))));
-    const hint = ((nth(4n, drec) === null) ? null : xaMacMfldHint(rawt, nth(0n, vrec), nth(4n, drec), vs, stbl));
-    return [
-      sym("__xa_uniq"),
-      null,
-      proj,
-      null,
-      [sym("quote"), ((hint === null) ? [acc, nth(0n, vrec)] : [acc, nth(0n, vrec), hint])]
-    ];
-  }
-}
-
-/**
- * Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
- * accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
- * any parameter stays unknown or the type mentions an effect token (only the generic checker models effects).
- */
-export function xaMacMfldHint(rawt: unknown, tname: unknown, tps: unknown, vs: unknown, stbl: unknown): unknown {
-  const srt = xaSbGetVal((" ?mvty:" + al_str(vs)), stbl);
-  const targs = (
-    (pairp(srt) &&
-      symbolp(head(srt)) &&
-      (!(head(srt) === null)) &&
-      al_equal(stringDowncase(al_str(head(srt))), tname))
-      ? tail(srt)
-      : null
-  );
-  const h = xaMacTySubstEval(rawt, tps, targs, null);
-  if (al_truthy(xaMacTyOpaqueP([h], stbl))) {
-    return null;
-  } else {
-    return h;
-  }
-}
-
-/**
- * True when a raw type worklist holds an unknown (0) slot, an effect token, or a type parameter of the enclosing
- * definition (a trait specialization rewrites those only inside type annotations) outside a quoted symbol.
- */
-export function xaMacTyOpaqueP(stk: unknown, stbl: unknown): unknown {
-  if ((stk === null)) {
-    return null;
-  } else if (al_equal(head(stk), 0n)) {
-    return true;
-  } else if ((symbolp(head(stk)) &&
-    (!(head(stk) === null)) &&
-    (al_equal(al_at(al_str(head(stk)), 0n), 33n) ||
-      al_truthy(xaMacFnTparamP(stringDowncase(al_str(head(stk))), stbl))))) {
-    return true;
-  } else if ((pairp(head(stk)) && al_equal(head(head(stk)), sym("quote")))) {
-    return xaMacTyOpaqueP(tail(stk), stbl);
-  } else if (pairp(head(stk))) {
-    return xaMacTyOpaqueP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), stbl);
-  } else {
-    return xaMacTyOpaqueP(tail(stk), stbl);
-  }
-}
-
-/**
- * Explicit-stack substitution of ADT type parameters `tps` by `targs` at every position of a raw type (an
- * unbound parameter becomes 0); quoted symbols are left alone.
- */
-export function xaMacTySubstEval(rt: unknown, tps: unknown, targs: unknown, kstk: unknown): unknown {
-  if ((symbolp(rt) && (!(rt === null)))) {
-    return xaMacTySubstCont(xaMacMatTargFor(stringDowncase(al_str(rt)), rt, tps, targs), tps, targs, kstk);
-  } else if ((pairp(rt) && al_equal(head(rt), sym("quote")))) {
-    return xaMacTySubstCont(rt, tps, targs, kstk);
-  } else if (pairp(rt)) {
-    return xaMacTySubstEval(head(rt), tps, targs, cons([null, tail(rt)], kstk));
-  } else {
-    return xaMacTySubstCont(rt, tps, targs, kstk);
-  }
-}
-
-/** Continuation step of `xa-mac-ty-subst-eval` rebuilding each list once its elements are substituted. */
-export function xaMacTySubstCont(val: unknown, tps: unknown, targs: unknown, kstk: unknown): unknown {
-  if ((kstk === null)) {
-    return val;
-  } else {
-    const fr = head(kstk);
-    const ndone = cons(val, nth(0n, fr));
-    const todo = nth(1n, fr);
-    if (pairp(todo)) {
-      return xaMacTySubstEval(head(todo), tps, targs, cons([ndone, tail(todo)], tail(kstk)));
-    } else {
-      return xaMacTySubstCont(xaRevPrepend(ndone, todo), tps, targs, tail(kstk));
-    }
-  }
-}
-
-/**
- * Records the declared raw type of a bound match value `vs` as ` ?mvty:<vs>` (from a typed scrutinee parameter or
- * from a field-read marker's instantiated hint), so nested field reads can instantiate generic field types.
- */
-export function xaMacMvtyNote(vs: unknown, ve: unknown, stbl: unknown): unknown {
-  const spec = ((pairp(ve) && al_equal(head(ve), sym("__xa_uniq"))) ? xaGtypMfldSpec(tail(ve)) : null);
-  if ((pairp(spec) && pairp(tail(tail(spec))))) {
-    return xaAvlPut((" ?mvty:" + al_str(vs)), nth(2n, spec), stbl);
-  } else {
-    return stbl;
-  }
-}
-
-/** Pushes variable-bearing ADT variant field subpatterns (last field first) paired with typed field reads. */
-export function xaMacPbPushAdt(pats: unknown, vs: unknown, idx: unknown, vname: unknown, stbl: unknown, stk: unknown): unknown {
-  if ((pats === null)) {
-    return stk;
-  } else {
-    const p = head(pats);
-    const nstk = (
-      al_truthy(xaMacPatHasVarsP(p))
-        ? cons(cons(p, xaMacAdtFldProj(vs, idx, vname, stbl)), stk)
-        : stk
-    );
-    return xaMacPbPushAdt(tail(pats), vs, (idx - 1n), vname, stbl, nstk);
-  }
-}
-
 /** Explicit-stack extractor producing `let*` variable bindings from a matched pattern without re-testing structure. */
 export function xaMacPbLoop(stk: unknown, allowAdt: unknown, bnds: unknown, stbl: unknown, gid: unknown): unknown {
   if ((stk === null)) {
@@ -625,7 +481,7 @@ export function xaMacPbCompound(hn: unknown, args: unknown, ve: unknown, rem: un
     const gp = xaMacGensym(gid);
     const vs = head(gp);
     const gid1 = tail(gp);
-    return xaMacPbCompoundSym(hn, args, vs, rem, allowAdt, cons([vs, ve], bnds), xaMacMvtyNote(vs, ve, stbl), gid1);
+    return xaMacPbCompoundSym(hn, args, vs, rem, allowAdt, cons([vs, ve], bnds), stbl, gid1);
   }
 }
 
@@ -649,7 +505,7 @@ export function xaMacPbCompoundSym(hn: unknown, args: unknown, vs: unknown, rem:
         return xaMacPbLoop(rem, allowAdt, bnds, stbl, gid);
       } else {
         const nf = xaListLen(nth(3n, tail(vhit)));
-        const s1 = xaMacPbPushAdt(reverse(args), vs, nf, stringDowncase(hn), stbl, rem);
+        const s1 = xaMacPbPushVec(reverse(args), vs, nf, rem);
         return xaMacPbLoop(s1, allowAdt, bnds, stbl, gid);
       }
     } else {
@@ -1335,14 +1191,14 @@ export function xaMacAdtNormScls(scls: unknown, acc: unknown): unknown {
   }
 }
 
-/** Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via typed field reads. */
-export function xaMacAdtBuildBnds(pats: unknown, vsym: unknown, idx: unknown, vname: unknown, stbl: unknown, acc: unknown): unknown {
+/** Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via `__xa_b_vec-ref`. */
+export function xaMacAdtBuildBnds(pats: unknown, vsym: unknown, idx: unknown, acc: unknown): unknown {
   if ((pats === null)) {
     return reverse(acc);
   } else {
     const p = head(pats);
-    const nacc = (al_equal(al_str(p), "_") ? acc : cons([p, xaMacAdtFldProj(vsym, idx, vname, stbl)], acc));
-    return xaMacAdtBuildBnds(tail(pats), vsym, (idx + 1n), vname, stbl, nacc);
+    const nacc = (al_equal(al_str(p), "_") ? acc : cons([p, [sym("__xa_b_vec-ref"), vsym, idx]], acc));
+    return xaMacAdtBuildBnds(tail(pats), vsym, (idx + 1n), nacc);
   }
 }
 
@@ -1668,19 +1524,6 @@ export function xaMacAdtUngSubsRows(subs: unknown, acc: unknown): unknown {
     return acc;
   } else {
     return xaMacAdtUngSubsRows(tail(subs), cons(nth(0n, head(subs)), acc));
-  }
-}
-
-/**
- * Declared raw type of a scrutinee naming a typed, never-rebound parameter of the enclosing definition (see
- * `xa-mac-def-scope-stbl`), or nil.
- */
-export function xaMacScrutRawt(scrut: unknown, stbl: unknown): unknown {
-  const pm = ((symbolp(scrut) && (!(scrut === null))) ? xaSbGetVal(" ?mtparams", stbl) : null);
-  if ((pm === null)) {
-    return null;
-  } else {
-    return xaSbGetVal(stringDowncase(al_str(scrut)), pm);
   }
 }
 
@@ -2019,27 +1862,24 @@ export function xaMacAdtFieldsEval(fargs: unknown, vsym: unknown, idx: unknown, 
   }
 }
 
-/** Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with typed field reads. */
-export function xaMacAdtFieldsPush(fargs: unknown, vsym: unknown, idx: unknown, vname: unknown, stbl: unknown, stk: unknown): unknown {
+/** Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with `__xa_b_vec-ref` projections. */
+export function xaMacAdtFieldsPush(fargs: unknown, vsym: unknown, idx: unknown, stk: unknown): unknown {
   if ((fargs === null)) {
     return stk;
   } else {
     const fa = head(fargs);
     const nstk = (
       al_truthy(xaMacPatHasVarsP(fa))
-        ? cons(cons(fa, xaMacAdtFldProj(vsym, idx, vname, stbl)), stk)
+        ? cons(cons(fa, [sym("__xa_b_vec-ref"), vsym, idx]), stk)
         : stk
     );
-    return xaMacAdtFieldsPush(tail(fargs), vsym, (idx + 1n), vname, stbl, nstk);
+    return xaMacAdtFieldsPush(tail(fargs), vsym, (idx + 1n), nstk);
   }
 }
 
-/**
- * Extracts `let*` variable bindings for all fields of the matched ADT variant that `xa-mac-adt-build-arms`
- * records under `" ?mvar"`.
- */
+/** Extracts `let*` variable bindings for all fields of a matched ADT variant. */
 export function xaMacAdtFieldsBnds(fargs: unknown, vsym: unknown, stbl: unknown, gid: unknown): unknown {
-  const stk = reverse(xaMacAdtFieldsPush(fargs, vsym, 1n, xaSbGetVal(" ?mvar", stbl), stbl, null));
+  const stk = reverse(xaMacAdtFieldsPush(fargs, vsym, 1n, null));
   if ((stk === null)) {
     return cons(null, gid);
   } else {
@@ -2191,7 +2031,7 @@ export function xaMacAdtBuildArms(vmeta: unknown, vcls: unknown, vsym: unknown, 
       if (((tail(subs) === null) &&
         (nth(1n, s0) === null) &&
         al_truthy(xaMacAdtSimpleFieldsP(nth(0n, s0), stbl)))) {
-        const bnds = xaMacAdtBuildBnds(nth(0n, s0), vsym, 1n, vname, stbl, null);
+        const bnds = xaMacAdtBuildBnds(nth(0n, s0), vsym, 1n, null);
         const bexpr = xaMacMkProgn(nth(3n, s0));
         const armbody0 = ((bnds === null) ? bexpr : [sym("let"), bnds, bexpr]);
         const armbody = [
@@ -2203,7 +2043,7 @@ export function xaMacAdtBuildArms(vmeta: unknown, vcls: unknown, vsym: unknown, 
         const arm = [[tagk], armbody];
         return xaMacAdtBuildArms(tail(vmeta), vcls, vsym, stbl, elsebody, gid, cons(arm, arms));
       } else {
-        const cr = xaMacAdtSubchainLoop(reverse(subs), vsym, xaAvlPut(" ?mvar", vname, stbl), gid, elsebody);
+        const cr = xaMacAdtSubchainLoop(reverse(subs), vsym, stbl, gid, elsebody);
         const armbody = [
           sym("if"),
           [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), vsym], (exp + 1n)],
@@ -2415,16 +2255,14 @@ export function xaMacSubstSymCont(val: unknown, target: unknown, rep: unknown, k
  * Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
  * or `if` chain.
  */
-export function xaMacExpandMatch(scrut: unknown, clauses: unknown, stbl0: unknown, gid0: unknown): unknown {
+export function xaMacExpandMatch(scrut: unknown, clauses: unknown, stbl: unknown, gid: unknown): unknown {
   const scls0 = xaMacSplitAllClauses(clauses, null);
-  const adt = xaMacAdtDetect(clauses, stbl0);
-  const allowAdt = ((!(adt === null)) ? true : xaMacHasAnyAdtP(clauses, stbl0));
-  const _dup = xaMacCheckClauseDups(scls0, allowAdt, stbl0);
-  const gp = xaMacGensym(gid0);
+  const adt = xaMacAdtDetect(clauses, stbl);
+  const allowAdt = ((!(adt === null)) ? true : xaMacHasAnyAdtP(clauses, stbl));
+  const _dup = xaMacCheckClauseDups(scls0, allowAdt, stbl);
+  const gp = xaMacGensym(gid);
   const vsym = head(gp);
   const gid1 = tail(gp);
-  const srt = xaMacScrutRawt(scrut, stbl0);
-  const stbl = ((srt === null) ? stbl0 : xaAvlPut((" ?mvty:" + al_str(vsym)), srt, stbl0));
   const res = (
     (adt === null)
       ? (() => {

@@ -3730,7 +3730,7 @@ pub fn xa_o2_pre_loop(stk: Val, funs: Val, globs: Val, cspec: Val, intop: Val) -
                                 }
                             }
                         } else if (hn == "__xa_uniq") {
-                            if ((argc < 2) || (argc > 4)) {
+                            if ((argc < 2) || (argc > 3)) {
                                 panic!("{}", "Malformed __xa_uniq form");
                             } else {
                                 xa_o2_pre_loop(cons(cons(nth(1, args), lex), rem), funs, globs, cspec, intop)
