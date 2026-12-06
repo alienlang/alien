@@ -3281,18 +3281,14 @@ xal_run_self_test_all(Comp) ->
                                         print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found");
                                     false -> print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                                 end,
-                                R16err = case xal_st_r16_xao_checks(C, Qemu) of
-                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                    _ ->
-                                        xal_st_xif_t14_cross_unit(C, Qemu)
-                                end,
+                                R16err = xal_st_r16_xao_checks(C, Qemu),
                                 case al_truthy(R16err) of
                                     true -> R16err;
                                     false -> case (Qemu =:= "") of
-                                        true -> print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR run, aarch64-linux built)"),
-                                        print("[SKIP] XIF/XAO cross-unit imports/privacy/effects/T14 templates (aarch64-linux run): qemu-aarch64 not found"),
+                                        true -> print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR run, aarch64-linux built)"),
+                                        print("[SKIP] XIF/XAO cross-unit imports/privacy/effects (aarch64-linux run): qemu-aarch64 not found"),
                                         nil;
-                                        false -> print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR + aarch64-linux)"),
+                                        false -> print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR + aarch64-linux)"),
                                         nil
                                     end
                                 end

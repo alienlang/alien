@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 41 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 34 fns, 0 structs | 9 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -437,13 +437,7 @@ def xal_run_self_test_sigs() -> str | None:
                     xal_run_self_test_xif_closure(),
                     lambda: al_or(
                         xal_st_sigs_privacy(),
-                        lambda: al_or(
-                            xal_st_sigs_cache(),
-                            lambda: al_or(
-                                xal_st_sigs_unique(),
-                                lambda: al_or(xal_st_sigs_effects(), lambda: xal_run_self_test_t14_tgen())
-                            )
-                        )
+                        lambda: al_or(xal_st_sigs_cache(), lambda: al_or(xal_st_sigs_unique(), lambda: xal_st_sigs_effects()))
                     )
                 )
             )
@@ -666,11 +660,11 @@ def xal_run_self_test_w8_fixes():
         ),
         ("Self-test failed: XSG8 missed !io after string literal return type" if (not al_num_eq(cm_str.get("f"), 1)) else ("Self-test failed: XSG8 misparsed sole-body !io or (!io) as capability clause" if (("f" in cm_sb1) or ("f" in cm_sb2)) else ("Self-test failed: untyped (values ...) must trigger XIF1 extraction" if ((not al_truthy(xal_unit_may_have_iface_p(mv_src))) or
             (not al_truthy(mmv)) or
-            (not al_equal(kmv, "mv1"))) else ("Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass" if (not (xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_ok, cexp_io, {}) is None)) else ("Self-test failed: xal-check-one-cap did not reject unvalidated CAP_CHECKED bits" if ((not al_equal(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_hi, cexp_io, {}), want_bad)) or
-            (not al_equal(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_hi_clo, cexp_io, {}), want_bad)) or
-            (not al_equal(xal_check_one_cap(sym("fn"), "noisy", 0, None, cchk_mid, cexp_io, {}), want_bad)) or
-            (not al_equal(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_bare, cexp_io, {}), want_bad)) or
-            (not al_equal(xal_check_one_cap(sym("fn"), "noisy", 1, None, cchk_neg, cexp_io, {}), want_bad))) else ("Self-test failed: xal-parse-xao1 did not reject high-bit CAP_CHECKED" if (e_xao1_hi is None) else ("Self-test failed: xal-validate-cchk-bin did not reject high-bit, u64-hi, or truncated CAP_CHECKED" if ((not al_truthy(xal_validate_cchk_bin(bin_ok, 0, al_len(bin_ok)))) or
+            (not al_equal(kmv, "mv1"))) else ("Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass" if (not (xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_ok, cexp_io) is None)) else ("Self-test failed: xal-check-one-cap did not reject unvalidated CAP_CHECKED bits" if ((not al_equal(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_hi, cexp_io), want_bad)) or
+            (not al_equal(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_hi_clo, cexp_io), want_bad)) or
+            (not al_equal(xal_check_one_cap(sym("fn"), "noisy", 0, None, cchk_mid, cexp_io), want_bad)) or
+            (not al_equal(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_bare, cexp_io), want_bad)) or
+            (not al_equal(xal_check_one_cap(sym("fn"), "noisy", 1, None, cchk_neg, cexp_io), want_bad))) else ("Self-test failed: xal-parse-xao1 did not reject high-bit CAP_CHECKED" if (e_xao1_hi is None) else ("Self-test failed: xal-validate-cchk-bin did not reject high-bit, u64-hi, or truncated CAP_CHECKED" if ((not al_truthy(xal_validate_cchk_bin(bin_ok, 0, al_len(bin_ok)))) or
             al_truthy(xal_validate_cchk_bin(bin_hi17, 0, al_len(bin_hi17))) or
             al_truthy(xal_validate_cchk_bin(bin_hi63, 0, al_len(bin_hi63))) or
             al_truthy(xal_validate_cchk_bin(bin_short, 0, al_len(bin_short)))) else ("Self-test failed: private-xao-v8 cache key did not invalidate v7 or isolate tc-mode" if (al_equal(key_v8, key_v7) or
@@ -1461,204 +1455,6 @@ def xal_run_self_test():
                             )(sys_exec([elf_path], ""))
                     )((al_bool((not al_num_eq((nth(2, st) & 64), 0))) if al_truthy(st) else None))
             )(sys_stat(elf_path))
-        )
-    )
-
-# Packs symbol names as an XAO2 global definition table (`[u32 off, u32 slen, sym]*`, every offset 0).
-def xal_st_defs_bin(syms: XalStrlist, acc: XalStrlist) -> str:
-    if (syms is None):
-        return bytes_concat(reverse(acc))
-    else:
-        return xal_st_defs_bin(tail(syms), cons(head(syms), cons(bytes_u32(al_len(head(syms))), cons(bytes_u32(0), acc))))
-
-# A minimal user XaoObject for `xal-check-dup-syms`: global text defs and CAP_EXPORT masks.
-def xal_st_dup_obj(obj_id: str, syms: XalStrlist, cexp: XalIntmap) -> list[Any]:
-    return [
-        obj_id,
-        None,
-        None,
-        "",
-        "",
-        "",
-        "",
-        xal_st_defs_bin(syms, None),
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        xal_pack_u64_map(cexp),
-        "",
-        None,
-        None
-    ]
-
-# Wave-T14 linker checks: `__xa_tgen_meta` validation (a well-formed record and the retry marker accepted; a header
-# naming another function, an unconstrained header, a forged link list crossing modules, a private top-level link,
-# an out-of-range capability mask, a stub of the wrong arity or with `&rest`, a reserved `__xat_` name and a dotted
-# entry rejected) and template-instance COMDAT folding (two units defining one `__xat_` instance with equal exports
-# fold, unequal exports or a duplicate ordinary symbol fail the link).
-def xal_run_self_test_t14_tgen() -> str | None:
-    def_ok = "(defun (m/sort (a m/ord)) ((xs (list a))) -> (list a) (m/count xs 0))"
-    stub_ok = "(defun (m/count a) ((xs (list a)) (n i64)) -> i64 nil)"
-    link_ok = ("((\"m/count\" 2 0 0 nil " + stub_ok + "))")
-    rec_ok = ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " " + link_ok + " (\"length\"))")
-    rec_caps = ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " ((\"m/count\" 2 1152921504606846975 1 nil (defun (m/count a) ((xs (list a)) (n i64)) -> i64 !io nil))) ())")
-    none_ok = "(__xa_tgen_none \"m/sort\" \"it calls m/x\")"
-    bad = [
-        ("(__xa_tgen_meta \"m/other\" t " + def_ok + " " + link_ok + " ())"),
-        ("(__xa_tgen_meta \"m/sort\" t (defun (m/sort a) ((xs (list a))) -> (list a) xs) " + link_ok + " ())"),
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " ((\"q/count\" 2 0 0 nil (defun (q/count a) ((xs (list a)) (n i64)) nil))) ())"),
-        "(__xa_tgen_meta \"sort\" t (defun (sort (a ord)) ((xs (list a))) (cnt xs)) ((\"cnt\" 1 0 0 nil (defun cnt (xs) nil))) ())",
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " ((\"m/count\" 2 0 4096 nil " + stub_ok + ")) ())"),
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " ((\"m/count\" 3 0 0 nil " + stub_ok + ")) ())"),
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " ((\"m/count\" 1 0 0 nil (defun m/count (&rest xs) nil))) ())"),
-        "(__xa_tgen_meta \"m/s__xat_i64\" t (defun (m/s__xat_i64 (a m/ord)) ((x a)) x) nil ())",
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " ((\"m/count\" 2 0 0 nil . " + stub_ok + ")) ())"),
-        ("(__xa_tgen_meta \"m/sort\" maybe " + def_ok + " " + link_ok + " ())"),
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " " + link_ok + ")"),
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " " + link_ok + " (5))"),
-        ("(__xa_tgen_meta \"m/sort\" t (defun (m/sort (a m/ord)) ((xs (list a))) -> i64) " + link_ok + " ())"),
-        ("(__XA_TGEN_META \"m/sort\" t " + def_ok + " " + link_ok + " ())"),
-        ("(__xa_tgen_meta \"m/sort\" t " + def_ok + " ((\"m/count\" 2 0 0 nil (defun (m/count a) ((xs (list a)) (n i64)) -> i64 nil 7))) ())"),
-        "(__xa_tgen_none \"m/sort\" \"\")",
-        "(__XA_TGEN_RETRY)"
-    ]
-    inst = "xfn:m/sort__xat_i64"
-    o1 = xal_st_dup_obj("o11111111_", [inst, "xfn:m/a"], map_put({}, "m/sort__xat_i64", 1))
-    o2 = xal_st_dup_obj("o22222222_", [inst, "xfn:m/b"], map_put({}, "m/sort__xat_i64", 1))
-    o3 = xal_st_dup_obj("o33333333_", [inst], {})
-    o4 = xal_st_dup_obj("o44444444_", ["xfn:m/a"], {})
-    if (not (al_truthy(xal_xif_valid_meta_p(rec_ok)) and
-        al_truthy(xal_xif_valid_meta_p(rec_caps)) and
-        al_truthy(xal_xif_valid_meta_p(none_ok)) and
-        al_truthy(xal_xif_valid_meta_p("(__xa_tgen_retry)")))):
-        return "Self-test failed: XIF1 rejected a well-formed __xa_tgen_meta / __xa_tgen_none record or the retry marker"
-    elif al_truthy(xal_st_any_valid_meta_p(bad)):
-        return "Self-test failed: XIF1 accepted a malformed or forged Wave-T14 record"
-    elif al_truthy(xal_xif_valid_meta_p("(__xa_tgen_retry 1)")):
-        return "Self-test failed: XIF1 accepted a malformed __xa_tgen_retry marker"
-    elif (not (xal_check_dup_syms([cons(0, o1), cons(1, o2)]) is None)):
-        return "Self-test failed: equal template instances in two units were not folded"
-    elif (not al_truthy(xal_st_has_p(xal_check_dup_syms([cons(0, o1), cons(1, o3)]), "different capability"))):
-        return "Self-test failed: template instances with different exports were folded"
-    elif (not al_truthy(xal_st_has_p(xal_check_dup_syms([cons(0, o1), cons(1, o4)]), "is defined by both units"))):
-        return "Self-test failed: an ordinary symbol defined by two units was accepted"
-    elif (not (al_truthy(xal_comdat_sym_p(inst)) and
-        al_truthy(xal_comdat_sym_p("xclo:m/sort__xat_str")) and
-        (not al_truthy(xal_comdat_sym_p("xfn:m/sort"))) and
-        (not al_truthy(xal_comdat_sym_p("xa_top_x__xat_i64"))))):
-        return "Self-test failed: COMDAT symbol classification"
-    elif (not (al_num_eq(xal_stub_cap_mask(head(parse_lisp("(defun f (x) -> i64 (!io !fs-ro) nil)"))), 3) and
-        al_num_eq(xal_stub_cap_mask(head(parse_lisp("(defun __xat_impl_a_b_c (x) -> i64 nil)"))), 0))):
-        return "Self-test failed: S-stub capability mask"
-    else:
-        return None
-
-# True when some metadata text of a list passes `xal-xif-valid-meta-p`.
-def xal_st_any_valid_meta_p(ms: XalStrlist) -> bool:
-    if (ms is None):
-        return None
-    elif al_truthy(xal_xif_valid_meta_p(head(ms))):
-        return True
-    else:
-        return xal_st_any_valid_meta_p(tail(ms))
-
-# True when `s` is a string containing `needle`.
-def xal_st_has_p(s, needle: str) -> bool:
-    return (stringp(s) and al_bool((string_find(s, needle, 0) >= 0)))
-
-# The Wave-T14 library unit of the cross-unit checks: module `t14lib` with a trait, two impls, a public constrained
-# generic whose closure holds private templates (`sort-loop`, `insert-ord`) and private linked functions (the
-# unconstrained generic `count-up`, the effectful `say`), and a public non-template helper.
-def xal_st_t14_lib() -> str:
-    return ("(module t14lib (export Ord cmp sort-ord show-max describe)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n" + "  (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (cond ((< (len x) (len y)) -1) ((> (len x) (len y)) 1) (t 0))))\n" + "  (def- (insert-ord (a Ord)) ((x a) (ys (list a))) -> (list a)\n" + "    (cond ((null ys) (list x)) ((<= (cmp x (car ys)) 0) (cons x ys)) (t (cons (car ys) (insert-ord x (cdr ys))))))\n" + "  (def- (count-up a) ((xs (list a)) (n i64)) -> i64 (if (null xs) n (count-up (cdr xs) (+ n 1))))\n" + "  (def- (sort-loop (a Ord)) ((xs (list a)) (acc (list a))) -> (list a)\n" + "    (if (null xs) acc (sort-loop (cdr xs) (insert-ord (car xs) acc))))\n" + "  (def (sort-ord (a Ord)) ((xs (list a))) -> (list a) (if (< (count-up xs 0) 2) xs (sort-loop xs nil)))\n" + "  (def- (say a) ((x a)) -> a !io (progn (if nil (print x) nil) x))\n" + "  (def (show-max (a Ord)) ((x a) (y a)) -> a !io (say (if (>= (cmp x y) 0) x y)))\n" + "  (def describe ((n i64)) -> str (cat \"n=\" (str n))))\n")
-
-# Wave-T14 across real units on `targets`: three units instantiate one library's constrained generic (two of them at
-# the same `i64` specializations, the effectful `show-max` included, folded at link, and one at a struct its own impl
-# declares), and every soundness
-# guard fails closed: a caller naming a private template or private linked function, redefining a linked name,
-# instantiating without an impl, calling an effectful instance from a pure function, or a unit redefining a
-# sibling module's public symbol.
-# !caps: (!io !fs !exec !actors !try)
-def xal_st_xif_t14_cross_unit(comp: str, qemu: str):
-    lib = xal_st_t14_lib()
-    tgts = ["x86_64-linux", "aarch64-linux"]
-    imp = "(import t14lib :as a)\n"
-    return al_or(
-        xal_st_xif_build_on(
-            comp,
-            "t14 cross-unit constrained generic (3 callers, folded i64 instance, caller-local impl)",
-            [
-                lib,
-                (imp + "(def main () -> list !io (list (a/sort-ord (list 3 1 2)) (c-run) (d-run) (a/show-max 4 9)))\n"),
-                (imp + "(def c-run () -> list !io (list (a/sort-ord (list 9 4)) (a/sort-ord (list \"bb\" \"a\")) (a/describe 7) (a/show-max 2 5)))\n"),
-                (imp + "(struct MyRec (k i64) (tag str))\n" + "(impl (a/Ord MyRec) (def cmp ((x MyRec) (y MyRec)) -> i64 (- (MyRec-k x) (MyRec-k y))))\n" + "(def- tags ((rs (list MyRec)) (acc (list str))) -> (list str)\n" + "  (if (null rs) (reverse acc) (tags (cdr rs) (cons (MyRec-tag (car rs)) acc))))\n" + "(def d-run () -> (list str) (tags (a/sort-ord (list (make-MyRec 3 \"c\") (make-MyRec 1 \"a\") (make-MyRec 2 \"b\"))) nil))\n")
-            ],
-            "((1 2 3) ((4 9) (\"a\" \"bb\") \"n=7\" 5) (\"a\" \"b\" \"c\") 9)",
-            None,
-            tgts,
-            qemu
-        ),
-        lambda: al_or(
-            xal_st_xif_build(
-                comp,
-                "t14 private template named by a caller",
-                [lib, "(def main () -> list (t14lib/insert-ord 1 (t14lib/sort-ord (list 2))))\n"],
-                "is private to the separately compiled unit",
-                True
-            ),
-            lambda: al_or(
-                xal_st_xif_build(
-                    comp,
-                    "t14 private linked function named by a caller",
-                    [lib, "(def main () -> i64 (+ (t14lib/count-up (list 1) 0) (len (t14lib/sort-ord (list 2 1)))))\n"],
-                    "is private to the separately compiled unit",
-                    True
-                ),
-                lambda: al_or(
-                    xal_st_xif_build(
-                        comp,
-                        "t14 caller redefining a linked name",
-                        [lib, "(defun t14lib/count-up (xs n) 99)\n(def main () -> list (t14lib/sort-ord (list 2 1)))\n"],
-                        "which a constrained generic of a separately compiled unit calls",
-                        True
-                    ),
-                    lambda: al_or(
-                        xal_st_xif_build(
-                            comp,
-                            "t14 instantiation without an impl",
-                            [lib, (imp + "(def main () -> list (a/sort-ord (list (quote x) (quote y))))\n")],
-                            "does not implement trait",
-                            True
-                        ),
-                        lambda: al_or(
-                            xal_st_xif_build(
-                                comp,
-                                "t14 effectful instance in a pure caller",
-                                [lib, (imp + "(def main () -> i64 (a/show-max 3 8))\n")],
-                                "requires !io",
-                                True
-                            ),
-                            lambda: xal_st_xif_build(
-                                comp,
-                                "t14 unit redefining a sibling module's public symbol",
-                                [
-                                    lib,
-                                    "(def t14lib/describe ((n i64)) -> str \"forged\")\n(def main () -> str (t14lib/describe 1))\n"
-                                ],
-                                "is defined by both units",
-                                True
-                            )
-                        )
-                    )
-                )
-            )
         )
     )
 

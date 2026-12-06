@@ -1329,6 +1329,10 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word((237030400 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fcmeq") {
         xa_be_a64_dproc2_word((237036544 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-cmgt") {
+        xa_be_a64_dproc2_word((236991488 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-fcmgt") {
+        xa_be_a64_dproc2_word((782296064 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-orr") {
         xa_be_a64_dproc2_word((245373952 | {
             let __xar_case_k_2 = a1;
@@ -1428,6 +1432,24 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc3_word(524320768, a1, a2, a3, a4)
     } else if __xar_case_k == sym("fmsub-s") {
         xa_be_a64_dproc3_word(520126464, a1, a2, a3, a4)
+    } else if __xar_case_k == sym("crc32cb") {
+        xa_be_a64_dproc2_word(448811008, a1, a2, a3)
+    } else if __xar_case_k == sym("crc32ch") {
+        xa_be_a64_dproc2_word(448812032, a1, a2, a3)
+    } else if __xar_case_k == sym("crc32cw") {
+        xa_be_a64_dproc2_word(448813056, a1, a2, a3)
+    } else if __xar_case_k == sym("crc32cx") {
+        xa_be_a64_dproc2_word(2596297728, a1, a2, a3)
+    } else if __xar_case_k == sym("v-rev32") {
+        xa_be_a64_dproc2_word(1847592960, a1, a2, 0)
+    } else if __xar_case_k == sym("v-sha256h") {
+        xa_be_a64_dproc2_word(1577074688, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha256h2") {
+        xa_be_a64_dproc2_word(1577078784, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha256su0") {
+        xa_be_a64_dproc2_word(1579689984, a1, a2, 0)
+    } else if __xar_case_k == sym("v-sha256su1") {
+        xa_be_a64_dproc2_word(1577082880, a1, a2, a3)
     } else {
         panic!("{}", concat("Unknown AArch64 opcode: ", op.to_string()));
     }

@@ -1292,7 +1292,7 @@ func xaCompileXao7AirX64Xme(forms any, objid any, extforms any) any {
 }
 
 // The `.xme` variant of `xa-xao-iface-with`: reads the privacy record of an authenticated macro expansion.
-// !caps: (!jit !try)
+// !caps: !jit
 func xaXaoIfaceWithXme(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
@@ -1302,7 +1302,7 @@ func xaXaoIfaceWithXme(forms0 any, extforms any) any {
 }
 
 // The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
-// !caps: (!jit !try)
+// !caps: !jit
 func xaXaoIfaceXme(forms0 any) any {
 	return xaXaoIfaceCore(forms0, nil, nil, true, true)
 }
