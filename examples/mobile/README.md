@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/alien-mobile-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/alien-mobile-icon.svg">
+    <img src="../../docs/assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="44">
+  </picture>
+</p>
+
 # Alien-Mobile Wave 2 prototype
 
 Alien-Mobile is an opt-in `exp.mobile` stack. It includes the checked mobile frontend, AMBC v1 bytecode emitter and verifier, C11 AOT emitter, deterministic VM/AOT runtime, transactional iOS and Android host adapters, authenticated development reload, and reproducible test and benchmark drivers. It does not alter the default Alien compiler or embedded standard library.

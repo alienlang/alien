@@ -518,6 +518,67 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
+## Ecosystem Pillars
+
+<table align="center">
+  <tr>
+    <td align="center" width="170">
+      <a href="#alienweb-native-web-safe-html--typed-rpc-expweb">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg">
+          <img src="docs/assets/alien-web-icon.svg" alt="AlienWeb icon" width="48">
+        </picture><br>
+        <strong>AlienWeb</strong>
+      </a><br>
+      <sub><code>exp.web</code> · Native Web &amp; RPC</sub>
+    </td>
+    <td align="center" width="170">
+      <a href="#aliendb-embedded-distributed-acr--unified-entity-link-graph-database-expdb">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg">
+          <img src="docs/assets/alien-db-icon.svg" alt="AlienDB icon" width="48">
+        </picture><br>
+        <strong>AlienDB</strong>
+      </a><br>
+      <sub><code>exp.db</code> · Database &amp; Graph</sub>
+    </td>
+    <td align="center" width="170">
+      <a href="docs/ALIEN-DW-DESIGN.md">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-warehouse-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-warehouse-icon.svg">
+          <img src="docs/assets/alien-warehouse-icon.svg" alt="AlienDW warehouse icon" width="48">
+        </picture><br>
+        <strong>AlienDW</strong>
+      </a><br>
+      <sub><code>exp.dw</code> · Columnar Warehouse</sub>
+    </td>
+    <td align="center" width="170">
+      <a href="#alien-mobile-cross-platform-native-ios--android-ui-expmobile">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-mobile-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-mobile-icon.svg">
+          <img src="docs/assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="48">
+        </picture><br>
+        <strong>Alien-Mobile</strong>
+      </a><br>
+      <sub><code>exp.mobile</code> · iOS &amp; Android UI</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg">
+    <img src="docs/assets/alien-db-icon.svg" alt="AlienDB icon" width="40">
+  </picture>
+</p>
+
 ## AlienDB: Embedded, Distributed ACR & Unified Entity-Link Graph Database (`exp.db`)
 
 **AlienDB (`exp.db`)** is an opt-in, pure-by-default, formally verified database ([`lib/exp/db/`](lib/exp/db/), 19 modules) built directly on Alien's type system, hygienic macros, Lean 4 verifier, and ACR green-actor runtime. One immutable core (`DbSnap`) serves embedded mobile/desktop `--lib` workloads, multi-shard distributed ACR clusters, 3-process TCP Raft & cross-shard 2PC with Tier 2 `fdatasync` WAL, Tier 2.5 mmap cold segments & LZ4/delta checkpoints, PostgreSQL v3.0 Extended Query + relational SQL wire clients, Zero-ETL AlienDW HTAP analytics, and a unified **AlienGraph typed entity-link graph + 2-tier Leader/Follower cache** ([AlienDB User Guide](docs/ALIEN-DB-GUIDE.md) · [Design Spec](docs/ALIEN-DB-DESIGN.md)).
@@ -646,6 +707,14 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg">
+    <img src="docs/assets/alien-web-icon.svg" alt="AlienWeb icon" width="40">
+  </picture>
+</p>
+
 ## AlienWeb: Native Web, Safe HTML & Typed RPC (`exp.web`)
 
 **AlienWeb (`exp.web`)** is an opt-in, pure-Alien web stack on ACR. One typed `WebReq` to `WebResp` handler serves multi-acceptor **HTTP/1.1**, native **TLS 1.3 + HTTP/2**, and **HTTP/3 over QUIC** (RFC 9114 with a fail-closed RFC 8470 replay gate), with no C libraries or reverse proxy.
@@ -719,6 +788,14 @@ ALIEN_ACR_WORKERS=4 ./web-demo
 **Start here:** **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[Architecture & Design](docs/ALIEN-WEB-DESIGN.md)** · **[Benchmarks](bench/web/README.md)** · **[Lean 4 Safety Models](bench/verify/web/AlienWebSafety.lean)**.
 
 ---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-mobile-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-mobile-icon.svg">
+    <img src="docs/assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="40">
+  </picture>
+</p>
 
 ## Alien-Mobile: Cross-Platform Native iOS & Android UI (`exp.mobile`)
 
@@ -809,7 +886,9 @@ For full 7-language steady-state, 6-language concurrency, Alien-ML, verification
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `trait`/`impl`, `int`/`num`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
+| **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** | Opt-in pure-Alien web stack on ACR (`lib/exp/web/`): multi-acceptor HTTP/1.1, native TLS 1.3 + HTTP/2, `ALNR` v1 typed RPC, `SafeHtml` streaming builder, WebSocket/SSE, live CDC, and 67 Lean 4 safety theorems ([Design Spec](docs/ALIEN-WEB-DESIGN.md)) |
 | **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** | Opt-in verified embedded, distributed ACR, and unified AlienGraph entity-link database (`lib/exp/db/`): DSL macros, MVCC/FCW SI, packed B+Tree, SIMD `ColSegment`, Tier 2 `fdatasync` WAL, 3-process TCP Raft, PG v3 Extended Query server, `--lib` mobile C-ABI, 48 Lean 4 theorems, and 7-DB benchmarks ([Design Spec](docs/ALIEN-DB-DESIGN.md)) |
+| **[AlienDW Design Spec (`exp.dw`)](docs/ALIEN-DW-DESIGN.md)** | Opt-in native verified columnar data warehouse & lakehouse (`lib/exp/dw/`): `ALNDW1` columnar format, staged & vectorized OLAP execution, SQL/DSL bridges, and zero-ETL AlienDB HTAP & Alien-ML integration |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 158 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md), [CPU ANN](docs/ML-ANN.md)) |
 | **[Alien-Mobile (`exp.mobile`)](docs/EXP-MOBILE.md)** | Opt-in cross-platform native iOS UIKit & Android View UI engine (`lib/exp/mobile/`, `ext/mobile/`): checked pure frontend, verified `AMBC v1` hot-reload VM & freestanding AOT C11 (`ios-arm64`, `android-arm64`, `wasm32`), `<1 MiB` widget slab, and 50 FPS live-device [`AlienPic`](examples/mobile/alienpic.aln) showcase ([Examples & CLI](examples/mobile/README.md)) |
 | **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |
