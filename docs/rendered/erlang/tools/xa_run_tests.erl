@@ -2739,6 +2739,8 @@ xrt_fmt_check_bench_files() ->
         "bench/pdf/run_pdf_bench.aln",
         "bench/linalg_fft/alien_arm.aln",
         "bench/linalg_fft/run_bench.aln",
+        "bench/graph_analytics/alien_arm.aln",
+        "bench/graph_analytics/run.aln",
         "bench/bzip2_xz/run.aln",
         "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
@@ -2918,6 +2920,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_toml_dos_time.aln",
         "tests/exp_toml_mem_test.aln",
         "tests/exp_cbor_scale_test.aln",
+        "tests/exp_graph_comm_test.aln",
+        "tests/exp_graph_comm_edge_test.aln",
+        "tests/exp_graph_comm_review_test.aln",
         "tests/exp_graph_test.aln",
         "tests/exp_diff_test.aln",
         "tests/exp_diff_scale_test.aln",
@@ -3760,6 +3765,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-stats-trees-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-graph-analytics-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["graph_comm"]),
             EnvS,
             Wd,
             nil
