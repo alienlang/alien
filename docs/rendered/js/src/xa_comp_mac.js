@@ -1160,6 +1160,8 @@ function xaBuiltinInfoFfi(name) {
     return [6n, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"];
   } else if (al_equal(name, "ffi-parse-i64-to")) {
     return [5n, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"];
+  } else if (al_equal(name, "ffi-parse-f64-to")) {
+    return [5n, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"];
   } else if (al_equal(name, "ffi-read-f64-vec")) {
     return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
   } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
@@ -3803,7 +3805,8 @@ function xaTypBuiltinRetFix(hname, argc) {
     } else {
       return 0n;
     }
-  } else if ((al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to")))) {
+  } else if ((al_equal(argc, 5n) &&
+    al_truthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to")))) {
     return 1n;
   } else if ((al_equal(argc, 6n) && al_equal(hname, "ffi-scan-copy-json-str"))) {
     return 1n;

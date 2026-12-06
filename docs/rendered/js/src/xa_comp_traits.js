@@ -8875,6 +8875,7 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "ffi-span-eq") ||
           al_equal(nm, "ffi-scan-copy-json-str") ||
           al_equal(nm, "ffi-parse-i64-to") ||
+          al_equal(nm, "ffi-parse-f64-to") ||
           al_equal(nm, "ffi-read-f64-vec") ||
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||

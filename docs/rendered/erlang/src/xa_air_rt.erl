@@ -3003,7 +3003,11 @@ xa_air_rt_step_expr_simd(Hd, Form, Kstk, St) ->
             Kstk,
             St
         );
-        false -> case ((Hd =:= "vadd") orelse (Hd =:= "vmul") orelse (Hd =:= "veq") orelse (Hd =:= "vor")) of
+        false -> case ((Hd =:= "vadd") orelse
+            (Hd =:= "vmul") orelse
+            (Hd =:= "veq") orelse
+            (Hd =:= "vgt") orelse
+            (Hd =:= "vor")) of
             true -> xa_air_rt_eval_args(
                 vbin,
                 case (Hd =:= "vadd") of
@@ -3012,7 +3016,10 @@ xa_air_rt_step_expr_simd(Hd, Form, Kstk, St) ->
                         true -> "v.mul";
                         false -> case (Hd =:= "vor") of
                             true -> "v.or";
-                            false -> "v.cmpeq"
+                            false -> case (Hd =:= "vgt") of
+                                true -> "v.cmpgt";
+                                false -> "v.cmpeq"
+                            end
                         end
                     end
                 end,
