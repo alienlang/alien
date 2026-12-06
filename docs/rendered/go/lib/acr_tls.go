@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 2 structs | 50 effectful]
+// [Alien pure view (go) | 166 fns, 3 structs | 54 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -88,6 +88,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alVecFromList(xs any) []any {
 	if s, ok := xs.([]any); ok {
 		out := make([]any, len(s))
@@ -595,10 +596,17 @@ func x25519Scalarmult(k string, u string) string {
 	}
 }
 
-// X25519 base-point multiplication (u = 9).
+// X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
+// comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
 func x25519Base(k string) string {
-	base9 := alCat(bytesByte(9), zeroBytes(31))
-	return x25519Scalarmult(k, base9)
+	if (!(alLen(k) == 32)) {
+		panic("X25519 requires 32-byte inputs")
+	} else {
+		pt := edScalarmultBase(x25519ClampScalar(k))
+		y := nth(1, pt)
+		z := nth(2, pt)
+		return fpToBytes(fpMul(fpAdd(z, y), fpInv(fpSub(z, y))))
+	}
 }
 
 // Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
@@ -1791,14 +1799,65 @@ func edScalarmult(scalar string, tbl []int64 /* len=640 */, secret bool) []Field
 	return edWindowLoop(scalar, tbl, secret, 63, edIdentity())
 }
 
-// The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
+// Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
+// swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
+// local
+func edCombMadd(p []Field, entry struct{ Head []Field; Tail int64 }) []Field {
+	n := alHead(entry)
+	neg := alTail(entry)
+	ypx := nth(0, n)
+	ymx := nth(1, n)
+	t2d := nth(2, n)
+	qp := fpSelect(ypx, ymx, neg)
+	qm := fpSelect(ymx, ypx, neg)
+	qt := fpSelect(t2d, fpSub(fpSmall(0), t2d), neg)
+	x1 := nth(0, p)
+	y1 := nth(1, p)
+	z1 := nth(2, p)
+	a := fpMul(fpSub(y1, x1), qm)
+	b := fpMul(fpAdd(y1, x1), qp)
+	c := fpMul(nth(3, p), qt)
+	dd := fpAdd(z1, z1)
+	e := fpSub(b, a)
+	f := fpSub(dd, c)
+	g := fpAdd(dd, c)
+	h := fpAdd(b, a)
+	return []any{fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)}
+}
+
+// Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
+// local
+func edCombLoop(e []int64 /* len=64 */, i int64, acc []Field) []Field {
+	if (i > 63) {
+		return acc
+	} else {
+		return edCombLoop(e, alWrap((i + 2)), edCombMadd(acc, edCombEntry(alShr(i, 1), alVecRef(e, i))))
+	}
+}
+
+// Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
+// then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+// local
+func edScalarmultBase(s string) []Field {
+	e := edCombDigits(s)
+	odd := edCombLoop(e, 1, edIdentity())
+	return edCombLoop(e, 0, edPointDouble(edPointDouble(edPointDouble(edPointDouble(odd)))))
+}
+
+// The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
+// [L]B = identity.
 // local
 func edWindowSelfCheck() bool {
 	tbl := edTable(edB())
 	k := alCat(bytesU64(-1), bytesU64(81985529216486895), zeroBytes(15), bytesByte(15))
+	k2 := alCat(bytesU64(-1), bytesU64(-1), bytesU64(-1), bytesU64(9223372036854775807))
 	lb := decimalToLe32("7237005577332262213973186563042994240857116359379907606001950938285454250989")
-	return (alEqual(edEncodePoint(edScalarmult(k, tbl, true)), edEncodePoint(edScalarmult(k, tbl, nil))) &&
-		alEqual(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity())))
+	kb := edEncodePoint(edScalarmult(k, tbl, true))
+	return (alEqual(kb, edEncodePoint(edScalarmult(k, tbl, nil))) &&
+		alEqual(kb, edEncodePoint(edScalarmultBase(k))) &&
+		alEqual(edEncodePoint(edScalarmult(k2, tbl, nil)), edEncodePoint(edScalarmultBase(k2))) &&
+		alEqual(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity())) &&
+		alEqual(edEncodePoint(edScalarmultBase(lb)), edEncodePoint(edIdentity())))
 }
 
 // ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
@@ -1881,7 +1940,7 @@ func edDecodePoint(s string) P {
 func ed25519Pubkey(seed string) string {
 	expanded := edExpandSecret(seed)
 	a := alHead(expanded)
-	return edEncodePoint(edScalarmult(a, edTable(edB()), true))
+	return edEncodePoint(edScalarmultBase(a))
 }
 
 // Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
@@ -1901,11 +1960,10 @@ func edSignCore(seed string, pub *string, msg string) string {
 	expanded := edExpandSecret(seed)
 	a := alHead(expanded)
 	prefix := alTail(expanded)
-	btbl := edTable(edB())
-	pub_2 := func() any { if (pub == nil) { return edEncodePoint(edScalarmult(a, btbl, true)) }; return pub }()
+	pub_2 := func() any { if (pub == nil) { return edEncodePoint(edScalarmultBase(a)) }; return pub }()
 	rHash := sha512(alCat(prefix, msg))
 	rSc := edHashToScalar(rHash)
-	rEnc := edEncodePoint(edScalarmult(rSc, btbl, true))
+	rEnc := edEncodePoint(edScalarmultBase(rSc))
 	kHash := sha512(alCat(rEnc, pub_2, msg))
 	k := edHashToScalar(kHash)
 	sv := decimalToLe32(alStr(alMod((alInt(le32Decimal(rSc)) + (alInt(le32Decimal(k)) * alInt(le32Decimal(a)))), alBigInt("7237005577332262213973186563042994240857116359379907606001950938285454250989"))))
@@ -1946,7 +2004,7 @@ func ed25519Verify(pub string, msg string, sig string) bool {
 				return nil
 			} else {
 				k := edHashToScalar(sha512(alCat(rBytes, pub, msg)))
-				sb := edScalarmult(sv, edTable(edB()), nil)
+				sb := edScalarmultBase(sv)
 				ka := edScalarmult(k, edTable(a), nil)
 				return edPointEq(sb, edPointAdd(r, ka))
 			}
@@ -2004,9 +2062,28 @@ func acrTlsSelfSignedCert() struct{ Head string; Tail string } {
 	return alCons(cert, seed)
 }
 
+// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
+// ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
+// (unread bytes of rbuf from offset roff).
+type TLSConnMeta struct {
+	UpdateOwed bool
+	Cipher int64
+	Alpn string
+	PeerCert string
+	Rbuf string
+	Roff int64
+}
+
+func makeTlsconnmeta(updateOwed bool, cipher int64, alpn string, peerCert string, rbuf string, roff int64) TLSConnMeta {
+	return TLSConnMeta{UpdateOwed: updateOwed, Cipher: cipher, Alpn: alpn, PeerCert: peerCert, Rbuf: rbuf, Roff: roff}
+}
+
 // Opaque application traffic state; use only the latest returned state for each socket. It keeps
 // both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
-// interface: lib/acr_http.aln and tests match all 11 positions to read fd.
+// interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
+// The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
+// ahead in the metadata. lib/acr_grpc_tls.aln splits a connection without its metadata, which lib/acr_grpc.aln does
+// right after the handshake; a split after acr-tls-read would drop read-ahead and fail closed on the next record.
 type TLSConnection struct {
 	Fd int64
 	Client bool
@@ -2018,10 +2095,10 @@ type TLSConnection struct {
 	SSeq Word64
 	CSecret string
 	SSecret string
-	Meta Tlsmeta
+	Meta TLSConnMeta
 }
 
-func makeTlsconnection(fd int64, client bool, cKey string, cIv string, sKey string, sIv string, cSeq Word64, sSeq Word64, cSecret string, sSecret string, meta Tlsmeta) TLSConnection {
+func makeTlsconnection(fd int64, client bool, cKey string, cIv string, sKey string, sIv string, cSeq Word64, sSeq Word64, cSecret string, sSecret string, meta TLSConnMeta) TLSConnection {
 	return TLSConnection{Fd: fd, Client: client, CKey: cKey, CIv: cIv, SKey: sKey, SIv: sIv, CSeq: cSeq, SSeq: sSeq, CSecret: cSecret, SSecret: sSecret, Meta: meta}
 }
 
@@ -2288,10 +2365,11 @@ func tlsConnectImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int64) 
 		if (fd == nil) {
 			return nil
 		} else {
-			priv := random32()
+			rnd := random32Pair()
+			priv := alHead(rnd)
 			pub := x25519Base(priv)
 			ch := tlsBuildClientHello(
-				random32(),
+				alTail(rnd),
 				pub,
 				tlsclientcfgSni(cfg),
 				tlsclientcfgCiphers(cfg),
@@ -2807,7 +2885,7 @@ func tlsAppConnection(fd int64, ak map[AlSym]string, client bool, cipher int64, 
 		tlsSeqZero(),
 		alGet(ak, alSym("c-ap")),
 		alGet(ak, alSym("s-ap")),
-		makeTlsmeta(nil, cipher, alpn, peer),
+		makeTlsconnmeta(nil, cipher, alpn, peer, "", 0),
 	)
 }
 
@@ -3070,13 +3148,14 @@ func tlsServerRetry(fd int64, cfg TLSServerCfg, deadline int64, ch1 string, hell
 // local
 // !caps: (!io !fs-ro)
 func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, prefix string, hello Tlshello, cipher int64, ccsSent bool) *TLSConnection {
-	priv := random32()
+	rnd := random32Pair()
+	priv := alHead(rnd)
 	shared := tlsSharedSecret(priv, alAt(hello, 0))
 	sid := alAt(hello, 1)
 	if (shared == nil) {
 		return tlsAbort(fd)
 	} else {
-		sh := tlsBuildServerHello(random32(), x25519Base(priv), sid, cipher)
+		sh := tlsBuildServerHello(alTail(rnd), x25519Base(priv), sid, cipher)
 		tr := alCat(prefix, sh)
 		hk := tls13DeriveHsSecrets(shared, sha256(tr), tlsCipherKeyLen(cipher))
 		if ((tlsWriteRecord(fd, 22, sh) == nil) ||
@@ -3254,7 +3333,7 @@ func tlsServerClientFin(fd int64, hk map[AlSym]string, tr string, ftr string, de
 // Whether this side still owes the peer its own KeyUpdate.
 // local
 func tlsUpdateOwed(c TLSConnection) bool {
-	return tlsmetaUpdateOwed(tlsconnectionMeta(c))
+	return tlsconnmetaUpdateOwed(tlsconnectionMeta(c))
 }
 
 // Copy the state with one direction's traffic secret, key, IV and sequence replaced.
@@ -3271,10 +3350,7 @@ func tlsSetDir(c TLSConnection, clientDir bool, secret string, key string, iv st
 		func() any { if alTruthy(clientDir) { return tlsconnectionSSeq(c) }; return seq }(),
 		func() any { if alTruthy(clientDir) { return secret }; return tlsconnectionCSecret(c) }(),
 		func() any { if alTruthy(clientDir) { return tlsconnectionSSecret(c) }; return secret }(),
-		func() any {
-			m := tlsconnectionMeta(c)
-			return makeTlsmeta(owed, tlsmetaCipher(m), tlsmetaAlpn(m), tlsmetaPeerCert(m))
-		}(),
+		tlsconnmetaWithUpdateOwed(tlsconnectionMeta(c), owed),
 	)
 }
 
@@ -3306,7 +3382,7 @@ func tlsRotate(c TLSConnection, clientDir bool, owed bool) TLSConnection {
 		c,
 		clientDir,
 		next,
-		hkdfExpandLabel(next, "key", "", tlsCipherKeyLen(tlsmetaCipher(tlsconnectionMeta(c)))),
+		hkdfExpandLabel(next, "key", "", tlsCipherKeyLen(acrTlsCipher(c))),
 		hkdfExpandLabel(next, "iv", "", 12),
 		tlsSeqZero(),
 		owed,
@@ -3432,7 +3508,9 @@ func tlsReadLoop[R any](conn TLSConnection, deadline int64, pend []string, have 
 	if ((budget <= 0) || (!alTruthy(tlsSeqOk(seq)))) {
 		return nil
 	} else {
-		rec := tlsReadRecord(tlsconnectionFd(conn), deadline)
+		m := tlsconnectionMeta(conn)
+		rr := tlsBufRecord(tlsconnectionFd(conn), tlsconnmetaRbuf(m), tlsconnmetaRoff(m), deadline)
+		rec := func() any { if (rr == nil) { return nil }; return alAt(rr, 0) }()
 		dec := func() any {
 			if (rec == nil) {
 				return nil
@@ -3450,7 +3528,15 @@ func tlsReadLoop[R any](conn TLSConnection, deadline int64, pend []string, have 
 		} else {
 			ct := alHead(dec)
 			body := alTail(dec)
-			next := tlsUpdateSeq(conn, (!alTruthy(client)), tlsSeqNext(seq))
+			c1 := tlsUpdateSeq(conn, (!alTruthy(client)), tlsSeqNext(seq))
+			m1 := tlsconnmetaWithRbuf(
+				tlsconnectionMeta(c1),
+				func() any { if (rr == nil) { return "" }; return alAt(rr, 1) }(),
+			)
+			next := tlsconnectionWithMeta(
+				c1,
+				tlsconnmetaWithRoff(m1, func() any { if (rr == nil) { return 0 }; return alAt(rr, 2) }()),
+			)
 			if (ct == 22) {
 				sp := tlsPhSplit(body, 0, pend, have, want, nil, client)
 				if (sp == nil) {
@@ -3475,6 +3561,91 @@ func tlsReadLoop[R any](conn TLSConnection, deadline int64, pend []string, have 
 	}
 }
 
+// Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
+// timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
+// A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
+// local
+// !caps: !io
+func tlsFillLoop(fd int64, have int64, need int64, deadline int64, acc []string) *string {
+	if (have >= need) {
+		if (alTail(acc) == nil) {
+			return alHead(acc)
+		} else {
+			return bytesConcat(reverse(acc))
+		}
+	} else {
+		miss := alWrap((need - have))
+		c := acrTcpReadOpt(
+			fd,
+			func() any { if (miss > 4096) { return alWrap((miss + 4096)) }; return 4096 }(),
+			tlsMsLeft(deadline),
+		)
+		if ((c == nil) || (alLen(c) == 0)) {
+			return nil
+		} else {
+			return tlsFillLoop(fd, alWrap((have + alLen(c))), need, deadline, alCons(c, acc))
+		}
+	}
+}
+
+// Read-ahead buffer buf extended to at least need bytes.
+// local
+// !caps: !io
+func tlsFill(fd int64, buf string, need int64, deadline int64) *string {
+	if (alLen(buf) >= need) {
+		return buf
+	} else if (alLen(buf) == 0) {
+		return tlsFillLoop(fd, 0, need, deadline, nil)
+	} else {
+		return tlsFillLoop(fd, alLen(buf), need, deadline, []any{buf})
+	}
+}
+
+// The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read).
+// local
+// !caps: !io
+func tlsFillAt(fd int64, buf string, off int64, need int64, deadline int64) *string {
+	return tlsFill(
+		fd,
+		func() any { if (off == 0) { return buf }; return alSub(buf, off, alLen(buf)) }(),
+		need,
+		deadline,
+	)
+}
+
+// Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
+// the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
+// two per record, and slicing never copies the unread tail.
+// local
+// !caps: !io
+func tlsBufRecord(fd int64, buf string, off int64, deadline int64) P {
+	result := func() P {
+		ok5 := (alWrap((alLen(buf) - off)) >= 5)
+		b0 := func() any { if alTruthy(ok5) { return buf }; return tlsFillAt(fd, buf, off, 5, deadline) }()
+		var b string = func() any { if (b0 == nil) { return "" }; return b0 }()
+		o := func() any { if alTruthy(ok5) { return off }; return 0 }()
+		hdr := func() any { if (b0 == nil) { return "" }; return alSub(b, o, alWrap((o + 5))) }()
+		if (!alTruthy(tlsRecordHeaderOk(hdr))) {
+			return nil
+		} else {
+			n := alWrap((5 + u16BeAt(hdr, 3)))
+			okb := (alWrap((alLen(b) - o)) >= n)
+			all := func() any { if alTruthy(okb) { return b }; return tlsFillAt(fd, b, o, n, deadline) }()
+			o2 := func() any { if alTruthy(okb) { return o }; return 0 }()
+			end := alWrap((o2 + n))
+			if (all == nil) {
+				return nil
+			} else if (end == alLen(all)) {
+				return []any{[]any{alAt(hdr, 0), hdr, alSub(all, alWrap((o2 + 5)), end)}, "", 0}
+			} else {
+				return []any{[]any{alAt(hdr, 0), hdr, alSub(all, alWrap((o2 + 5)), end)}, all, end}
+			}
+		}
+	}()
+	alAssert(alTruthy(tuple(tlsrecord, str, i64)), "ensures")
+	return result
+}
+
 // Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
 // its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
 // local
@@ -3492,7 +3663,7 @@ func tlsPostHsSelfCheck() bool {
 		makeWord64(0, 7),
 		sec,
 		sec,
-		makeTlsmeta(nil, 4867, "", ""),
+		makeTlsconnmeta(nil, 4867, "", "", "", 0),
 	)
 	ku := alCat(bytesByte(24), bytesU24Be(1), bytesByte(1))
 	nst := alCat(bytesByte(4), bytesU24Be(15), bytesU32Be(3600), bytesU32Be(0), bytesByte(1), "a", bytesU16Be(1), "b", bytesU16Be(0))
@@ -3552,23 +3723,23 @@ func acrTlsClose(conn TLSConnection) bool {
 
 // Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
 func acrTlsCipher(conn TLSConnection) int64 {
-	return tlsmetaCipher(tlsconnectionMeta(conn))
+	return tlsconnmetaCipher(tlsconnectionMeta(conn))
 }
 
 // Negotiated ALPN protocol, or "" when none was agreed.
 func acrTlsAlpn(conn TLSConnection) string {
-	return tlsmetaAlpn(tlsconnectionMeta(conn))
+	return tlsconnmetaAlpn(tlsconnectionMeta(conn))
 }
 
 // Whether this endpoint owes the peer a TLS 1.3 KeyUpdate response.
 func acrTlsUpdateOwed(conn TLSConnection) bool {
-	return tlsmetaUpdateOwed(tlsconnectionMeta(conn))
+	return tlsUpdateOwed(conn)
 }
 
 // DER leaf certificate the peer authenticated with: the server certificate on a client connection, the
 // verified client certificate on an mTLS server connection, or "" when the peer sent none.
 func acrTlsPeerCert(conn TLSConnection) string {
-	return tlsmetaPeerCert(tlsconnectionMeta(conn))
+	return tlsconnmetaPeerCert(tlsconnectionMeta(conn))
 }
 
 // Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
