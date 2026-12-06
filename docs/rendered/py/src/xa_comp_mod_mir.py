@@ -1033,11 +1033,11 @@ def xa_compile_air_a64_to_elf_packed(forms):
 def xa_compile_air_a64_to_elf_o2(forms):
     return xa_compile_air_a64_to_elf_full(forms, "all", True, True, True)
 
-# Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
+# Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex (string or chunk list).
 # !caps: (!jit !io !try)
 def xa_compile_air_a64_to_elf(forms):
     packed = xa_compile_air_a64_to_elf_packed(forms)
-    return xa_chunks_to_hex_loop(tail(packed), None)
+    return xa_chunks_to_hex_safe(tail(packed))
 
 # Emit an 8-byte-aligned tagged static heap string object (header tag 16) for M4b runtime diagnostic messages.
 def xa_air_m4b_data_tstr(lbl, sval, acc):

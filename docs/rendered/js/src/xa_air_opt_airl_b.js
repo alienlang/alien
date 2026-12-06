@@ -1313,9 +1313,10 @@ function xaAirOptGvnOpt(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP) {
 
 /**
  * Jump threading over GVN facts (AIR-H and AIR-L)
- * A join instruction can be bypassed only when it is pure: no effects, no op flags, not protected, no explicit effects.
+ * A join instruction can be bypassed only when it is pure and non-trapping: zero effects, zero op flags (rejecting
+ * loads, stores, volatiles, fences, calls, traps, and divs), not `l.load.imm`, not protected, no explicit effects.
  */
-function xaAirOptJtPureInstsP(insts, i, n) {
+function xaAirOptJtPureInstsP(insts, i, n, hi) {
   if ((i >= n)) {
     return true;
   } else {
@@ -1325,11 +1326,13 @@ function xaAirOptJtPureInstsP(insts, i, n) {
     const attrs = xaAirInstAttrs(ins);
     const info = xaAirOpInfo(op);
     if (((!(info === null)) &&
+      (!(al_equal(op, "l.load.imm"))) &&
+      (al_truthy(hi) || (al_equal(nth(0n, info), "l") && (xaAirInstFacts(ins) === null))) &&
       (((nth(4n, info) === 0n) && (nth(5n, info) === 0n)) ||
-        (al_truthy(xaAirOptHFix2CmpP(op)) && al_truthy(xaAirOptHBothFixAttrsP(attrs)))) &&
+        (al_truthy(hi) && al_truthy(xaAirOptHFix2CmpP(op)) && al_truthy(xaAirOptHBothFixAttrsP(attrs)))) &&
       (!al_truthy(xaAirOptProtectedOpP(op))) &&
       (!al_truthy(xaAirOptGvnSpecialAttrsP(attrs))))) {
-      return xaAirOptJtPureInstsP(insts, al_wrap((i + 1n)), n);
+      return xaAirOptJtPureInstsP(insts, al_wrap((i + 1n)), n, hi);
     } else {
       return null;
     }
@@ -1338,10 +1341,10 @@ function xaAirOptJtPureInstsP(insts, i, n) {
 
 /**
  * Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
- * `lim` pure instructions, and a `br` on a var between two distinct blk-refs that are not the block itself.
+ * `lim` pure non-trapping instructions, and a `br` on a var between two distinct blk-refs not naming the block itself.
  */
 /** @param {bigint} lim */
-function xaAirOptJtCand(blk, lim) {
+function xaAirOptJtCand(blk, lim, hi) {
   const term = xaAirBlkTerm(blk);
   const insts = xaAirBlkInsts(blk);
   const battrs = xaAirBlkAttrs(blk);
@@ -1361,7 +1364,7 @@ function xaAirOptJtCand(blk, lim) {
       (!(al_equal(xaAirVOpArg1(tr), xaAirVOpArg1(fr)))) &&
       (!(al_equal(xaAirVOpArg1(tr), bname))) &&
       (!(al_equal(xaAirVOpArg1(fr), bname))) &&
-      al_truthy(xaAirOptJtPureInstsP(insts, 0n, al_len(insts))))) {
+      al_truthy(xaAirOptJtPureInstsP(insts, 0n, al_len(insts), hi)))) {
       return [xaAirVOpArg1(c), tr, fr];
     } else {
       return null;
@@ -1372,7 +1375,7 @@ function xaAirOptJtCand(blk, lim) {
 }
 
 /**
- * Lists non-entry candidate joins: up to eight instructions at AIR-H, or no params or instructions at AIR-L.
+ * Lists non-entry candidate joins: up to eight pure instructions at AIR-H, or up to four pure instructions at AIR-L.
  * Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
  * execution of the join, but the edge evaluator keys both executions by the same SSA names.
  */
@@ -1381,19 +1384,13 @@ function xaAirOptJtFindCands(blocks, b, nb, predM, rpoNum, hi, acc) {
     return acc;
   } else {
     const blk = al_vec_ref(blocks, b);
-    const lim = (al_truthy(hi) ? 8n : 0n);
-    const ps = (
-      ((b > 0n) &&
-        (al_len(xaAirBlkInsts(blk)) <= lim) &&
-        (al_truthy(hi) || (xaAirBlkParams(blk) === null)))
-        ? (predM.get(b) ?? null)
-        : null
-    );
+    const lim = (al_truthy(hi) ? 8n : 4n);
+    const ps = (((b > 0n) && (al_len(xaAirBlkInsts(blk)) <= lim)) ? (predM.get(b) ?? null) : null);
     const cand = (
       (pairp(ps) &&
         pairp(tail(ps)) &&
         (!(al_truthy(xaAirOptHHasBackedgeP(ps, xaAirOptRnGet(rpoNum, b), rpoNum)))))
-        ? xaAirOptJtCand(blk, lim)
+        ? xaAirOptJtCand(blk, lim, hi)
         : null
     );
     return xaAirOptJtFindCands(blocks, al_wrap((b + 1n)), nb, predM, rpoNum, hi, ((cand === null) ? acc : cons(cons(b, cand), acc)));
@@ -1493,18 +1490,19 @@ function xaAirOptJtParamInfo(params, cst) {
   }
 }
 
-/** Records value info for every single-destination val definition in a block's instructions. */
+/** Records value info for every single-destination val or constant i64 definition in a block's instructions. */
 function xaAirOptJtInstInfo(insts, i, n, cst) {
   if ((i >= n)) {
     return cst;
   } else {
     const ins = al_vec_ref(insts, i);
     const dsts = xaAirInstDsts(ins);
-    const inf = (
-      (pairp(dsts) && (tail(dsts) === null) && al_equal(al_str(xaAirVDstType(head(dsts))), "val"))
-        ? xaAirOptJtDefInfo(ins)
-        : null
-    );
+    const dty = ((pairp(dsts) && (tail(dsts) === null)) ? al_str(xaAirVDstType(head(dsts))) : "");
+    const inf = (al_equal(dty, "val") ? xaAirOptJtDefInfo(ins) : ((al_equal(dty, "i64") &&
+      al_equal(al_str(xaAirInstOp(ins)), "l.add") &&
+      pairp(xaAirInstArgs(ins)) &&
+      pairp(tail(xaAirInstArgs(ins))) &&
+      al_equal(nth(1n, xaAirInstArgs(ins)), [sym("imm-i"), 0n])) ? xaAirOptJtImmInfo(head(xaAirInstArgs(ins)), true) : null));
     return xaAirOptJtInstInfo(insts, al_wrap((i + 1n)), n, ((inf === null) ? cst : mapPut(cst, xaAirVDstName(head(dsts)), inf)));
   }
 }
@@ -1532,8 +1530,7 @@ function xaAirOptJtScanBlks(blocks, bs, cst) {
 
 /**
  * Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
- * defined), keeping the threader linear in the size of the candidate neighbourhoods. AIR-H only: AIR-L joins have no
- * parameters, so constant operands could not differ between incoming edges.
+ * defined), keeping the threader linear in the size of the candidate neighbourhoods for both AIR-H and AIR-L.
  */
 function xaAirOptJtConstScan(cands, blocks, predM, cst) {
   if ((cands === null)) {
@@ -1699,10 +1696,10 @@ function xaAirOptJtEvalOp(op, args, kap, cst, dty, oty) {
   } else if (al_truthy(xaAirOptLBinOpP(op))) {
     if (al_truthy(xaAirVTypeIsP(dty, "i64"))) {
       const r = xaAirOptLEvalBin(op, tail(a), tail(b));
-      if ((r === null)) {
-        return null;
-      } else {
+      if (((!(r === null)) && al_truthy(xaAirLFixnumFits(tail(r))))) {
         return cons(sym("b"), tail(r));
+      } else {
+        return null;
       }
     } else {
       return null;
@@ -2529,8 +2526,8 @@ function xaAirOptJtApply(blocks, b, nb, grp, liftsM, ltgtM, acc) {
 
 /**
  * Threads every predecessor edge whose target join's branch the GVN dataflow state decides, sending it straight to
- * the known successor; returns the rewritten blocks, or nil when nothing was threaded. AIR-H also bypasses joins
- * whose names are used later (dominance-checked on GVN's unchanged CFG, lifting parameters onto a single-pred target
+ * the known successor; returns the rewritten blocks, or nil when nothing was threaded. Joins whose names are used
+ * later are dominance-checked on GVN's unchanged CFG (and AIR-H also lifts parameters onto a single-pred target
  * when all outside uses lie under that target).
  */
 function xaAirOptJt(blocks, blkidx, aux, hi, valtbl) {
@@ -2539,15 +2536,11 @@ function xaAirOptJt(blocks, blkidx, aux, hi, valtbl) {
   const predM = nth(2n, aux);
   const rr = nth(3n, aux);
   const nb = al_len(blocks);
-  const cands = (
-    ((!al_truthy(hi)) && (al_len(tests) === 0n))
-      ? null
-      : xaAirOptJtFindCands(blocks, 0n, nb, predM, tail(rr), hi, null)
-  );
+  const cands = xaAirOptJtFindCands(blocks, 0n, nb, predM, tail(rr), hi, null);
   if ((cands === null)) {
     return null;
   } else {
-    const cst = cons((al_truthy(hi) ? xaAirOptJtConstScan(cands, blocks, predM, new Map()) : new Map()), valtbl);
+    const cst = cons(xaAirOptJtConstScan(cands, blocks, predM, new Map()), valtbl);
     const decs = xaAirOptJtDecideCands(cands, blocks, exitM, tests, predM, cst, hi, valtbl, null);
     if ((decs === null)) {
       return null;
@@ -2560,7 +2553,7 @@ function xaAirOptJt(blocks, blkidx, aux, hi, valtbl) {
           : 0n
       );
       const usesM = ((al_len(defsM) === 0n) ? defsM : (al_truthy(rpoOk) ? xaAirOptJtUseRpo(head(rr), minRpo, blocks, defsM, new Map()) : xaAirOptJtUseBlocks(blocks, 0n, nb, defsM, new Map())));
-      const needDom = (al_truthy(hi) ? (al_truthy(rpoOk) ? xaAirOptJtNeedDomP(decs, usesM) : null) : null);
+      const needDom = (al_truthy(rpoOk) ? xaAirOptJtNeedDomP(decs, usesM) : null);
       const idom = (al_truthy(needDom) ? xaAirOptJtIdom(head(rr), predM, tail(rr), new Map(), 6n) : null);
       const cr = ((idom === null) ? null : cons(idom, predM));
       const idefsM = ((cr === null) ? new Map() : xaAirOptJtInstDefsMap(decs, blocks, new Map()));
@@ -2818,10 +2811,8 @@ function xaAirOptGvnJt(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP) {
   const jb = ((aux === null) ? null : xaAirOptJt(gb, blkidx, aux, hi, valtbl));
   if ((jb === null)) {
     return [gb, nth(1n, g), nth(2n, g), nth(3n, g)];
-  } else if (al_truthy(hi)) {
-    return [jb, true, true, null];
   } else {
-    return [jb, true, nth(2n, g), null];
+    return [jb, true, true, null];
   }
 }
 
@@ -4432,7 +4423,7 @@ function xaAirOptLKindGuardFold(fn) {
  * FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
  */
 function xaAirOptLFn(fn0) {
-  return xaAirOptPwfFn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLFnCore(fn0)))));
+  return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLFnCore(fn0)))))));
 }
 
 /**
@@ -4530,7 +4521,12 @@ function xaAirOptLFnCore(fn0) {
     al_truthy(tail(fd)) ||
     al_truthy(nth(2n, pr)) ||
     al_truthy(tail(dr)))) {
-    return xaAirOptRebuildFnBi(fn, head(cr), nth(1n, pr));
+    const nfn = xaAirOptRebuildFnBi(fn, head(cr), nth(1n, pr));
+    if (al_truthy(nth(2n, gv))) {
+      return xaAirOptLDomPropFn(nfn);
+    } else {
+      return nfn;
+    }
   } else if (al_truthy(tail(cr))) {
     return xaAirMkFn(
       xaAirFnName(fn),

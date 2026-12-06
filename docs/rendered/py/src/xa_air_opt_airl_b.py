@@ -1126,8 +1126,9 @@ def xa_air_opt_gvn_opt(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p)
     return [nth(0, r), nth(1, r), nth(2, r), nth(3, r)]
 
 # Jump threading over GVN facts (AIR-H and AIR-L)
-# A join instruction can be bypassed only when it is pure: no effects, no op flags, not protected, no explicit effects.
-def xa_air_opt_jt_pure_insts_p(insts, i, n):
+# A join instruction can be bypassed only when it is pure and non-trapping: zero effects, zero op flags (rejecting
+# loads, stores, volatiles, fences, calls, traps, and divs), not `l.load.imm`, not protected, no explicit effects.
+def xa_air_opt_jt_pure_insts_p(insts, i, n, hi):
     if (i >= n):
         return True
     else:
@@ -1137,17 +1138,21 @@ def xa_air_opt_jt_pure_insts_p(insts, i, n):
         attrs = xa_air_inst_attrs(ins)
         info = xa_air_op_info(op)
         if ((not (info is None)) and
+            (not al_equal(op, "l.load.imm")) and
+            (al_truthy(hi) or (al_equal(nth(0, info), "l") and (xa_air_inst_facts(ins) is None))) and
             ((al_num_eq(nth(4, info), 0) and al_num_eq(nth(5, info), 0)) or
-                (al_truthy(xa_air_opt_h_fix2_cmp_p(op)) and al_truthy(xa_air_opt_h_both_fix_attrs_p(attrs)))) and
+                (al_truthy(hi) and
+                    al_truthy(xa_air_opt_h_fix2_cmp_p(op)) and
+                    al_truthy(xa_air_opt_h_both_fix_attrs_p(attrs)))) and
             (not al_truthy(xa_air_opt_protected_op_p(op))) and
             (not al_truthy(xa_air_opt_gvn_special_attrs_p(attrs)))):
-            return xa_air_opt_jt_pure_insts_p(insts, al_wrap((i + 1)), n)
+            return xa_air_opt_jt_pure_insts_p(insts, al_wrap((i + 1)), n, hi)
         else:
             return None
 
 # Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
-# `lim` pure instructions, and a `br` on a var between two distinct blk-refs that are not the block itself.
-def xa_air_opt_jt_cand(blk, lim: int):
+# `lim` pure non-trapping instructions, and a `br` on a var between two distinct blk-refs not naming the block itself.
+def xa_air_opt_jt_cand(blk, lim: int, hi):
     term = xa_air_blk_term(blk)
     insts = xa_air_blk_insts(blk)
     battrs = xa_air_blk_attrs(blk)
@@ -1167,14 +1172,14 @@ def xa_air_opt_jt_cand(blk, lim: int):
             (not al_equal(xa_air_v_op_arg1(tr), xa_air_v_op_arg1(fr))) and
             (not al_equal(xa_air_v_op_arg1(tr), bname)) and
             (not al_equal(xa_air_v_op_arg1(fr), bname)) and
-            al_truthy(xa_air_opt_jt_pure_insts_p(insts, 0, al_len(insts)))):
+            al_truthy(xa_air_opt_jt_pure_insts_p(insts, 0, al_len(insts), hi))):
             return [xa_air_v_op_arg1(c), tr, fr]
         else:
             return None
     else:
         return None
 
-# Lists non-entry candidate joins: up to eight instructions at AIR-H, or no params or instructions at AIR-L.
+# Lists non-entry candidate joins: up to eight pure instructions at AIR-H, or up to four pure instructions at AIR-L.
 # Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
 # execution of the join, but the edge evaluator keys both executions by the same SSA names.
 def xa_air_opt_jt_find_cands(blocks, b, nb, pred_m, rpo_num, hi, acc):
@@ -1182,16 +1187,10 @@ def xa_air_opt_jt_find_cands(blocks, b, nb, pred_m, rpo_num, hi, acc):
         return acc
     else:
         blk = al_vec_ref(blocks, b)
-        lim = (8 if al_truthy(hi) else 0)
-        ps = (
-            pred_m.get(b)
-            if ((b > 0) and
-                (al_len(xa_air_blk_insts(blk)) <= lim) and
-                (al_truthy(hi) or (xa_air_blk_params(blk) is None)))
-            else None
-        )
+        lim = (8 if al_truthy(hi) else 4)
+        ps = (pred_m.get(b) if ((b > 0) and (al_len(xa_air_blk_insts(blk)) <= lim)) else None)
         cand = (
-            xa_air_opt_jt_cand(blk, lim)
+            xa_air_opt_jt_cand(blk, lim, hi)
             if (pairp(ps) and
                 pairp(tail(ps)) and
                 (not al_truthy(xa_air_opt_h_has_backedge_p(ps, xa_air_opt_rn_get(rpo_num, b), rpo_num))))
@@ -1280,18 +1279,19 @@ def xa_air_opt_jt_param_info(params, cst):
         )
         return xa_air_opt_jt_param_info(tail(params), (cst if (inf is None) else map_put(cst, xa_air_v_param_name(p), inf)))
 
-# Records value info for every single-destination val definition in a block's instructions.
+# Records value info for every single-destination val or constant i64 definition in a block's instructions.
 def xa_air_opt_jt_inst_info(insts, i, n, cst):
     if (i >= n):
         return cst
     else:
         ins = al_vec_ref(insts, i)
         dsts = xa_air_inst_dsts(ins)
-        inf = (
-            xa_air_opt_jt_def_info(ins)
-            if (pairp(dsts) and (tail(dsts) is None) and al_equal(str(xa_air_v_dst_type(head(dsts))), "val"))
-            else None
-        )
+        dty = (str(xa_air_v_dst_type(head(dsts))) if (pairp(dsts) and (tail(dsts) is None)) else "")
+        inf = (xa_air_opt_jt_def_info(ins) if al_equal(dty, "val") else (xa_air_opt_jt_imm_info(head(xa_air_inst_args(ins)), True) if (al_equal(dty, "i64") and
+            al_equal(str(xa_air_inst_op(ins)), "l.add") and
+            pairp(xa_air_inst_args(ins)) and
+            pairp(tail(xa_air_inst_args(ins))) and
+            al_equal(nth(1, xa_air_inst_args(ins)), [sym("imm-i"), 0])) else None))
         return xa_air_opt_jt_inst_info(insts, al_wrap((i + 1)), n, (cst if (inf is None) else map_put(cst, xa_air_v_dst_name(head(dsts)), inf)))
 
 # Records value info for one block's parameters and instructions unless the block was already scanned.
@@ -1312,8 +1312,7 @@ def xa_air_opt_jt_scan_blks(blocks, bs, cst):
         return xa_air_opt_jt_scan_blks(blocks, tail(bs), xa_air_opt_jt_scan_blk(blocks, head(bs), cst))
 
 # Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
-# defined), keeping the threader linear in the size of the candidate neighbourhoods. AIR-H only: AIR-L joins have no
-# parameters, so constant operands could not differ between incoming edges.
+# defined), keeping the threader linear in the size of the candidate neighbourhoods for both AIR-H and AIR-L.
 def xa_air_opt_jt_const_scan(cands, blocks, pred_m, cst):
     if (cands is None):
         return cst
@@ -1451,10 +1450,10 @@ def xa_air_opt_jt_eval_op(op, args, kap, cst, dty, oty):
     elif al_truthy(xa_air_opt_l_bin_op_p(op)):
         if al_truthy(xa_air_v_type_is_p(dty, "i64")):
             r = xa_air_opt_l_eval_bin(op, tail(a), tail(b))
-            if (r is None):
-                return None
-            else:
+            if ((not (r is None)) and al_truthy(xa_air_l_fixnum_fits(tail(r)))):
                 return cons(sym("b"), tail(r))
+            else:
+                return None
         else:
             return None
     else:
@@ -2180,8 +2179,8 @@ def xa_air_opt_jt_apply(blocks, b, nb, grp, lifts_m, ltgt_m, acc):
         return xa_air_opt_jt_apply(blocks, al_wrap((b + 1)), nb, grp, lifts_m, ltgt_m, cons(nblk, acc))
 
 # Threads every predecessor edge whose target join's branch the GVN dataflow state decides, sending it straight to
-# the known successor; returns the rewritten blocks, or nil when nothing was threaded. AIR-H also bypasses joins
-# whose names are used later (dominance-checked on GVN's unchanged CFG, lifting parameters onto a single-pred target
+# the known successor; returns the rewritten blocks, or nil when nothing was threaded. Joins whose names are used
+# later are dominance-checked on GVN's unchanged CFG (and AIR-H also lifts parameters onto a single-pred target
 # when all outside uses lie under that target).
 def xa_air_opt_jt(blocks, blkidx, aux, hi, valtbl):
     exit_m = nth(0, aux)
@@ -2189,15 +2188,11 @@ def xa_air_opt_jt(blocks, blkidx, aux, hi, valtbl):
     pred_m = nth(2, aux)
     rr = nth(3, aux)
     nb = al_len(blocks)
-    cands = (
-        None
-        if ((not al_truthy(hi)) and al_num_eq(al_len(tests), 0))
-        else xa_air_opt_jt_find_cands(blocks, 0, nb, pred_m, tail(rr), hi, None)
-    )
+    cands = xa_air_opt_jt_find_cands(blocks, 0, nb, pred_m, tail(rr), hi, None)
     if (cands is None):
         return None
     else:
-        cst = cons((xa_air_opt_jt_const_scan(cands, blocks, pred_m, {}) if al_truthy(hi) else {}), valtbl)
+        cst = cons(xa_air_opt_jt_const_scan(cands, blocks, pred_m, {}), valtbl)
         decs = xa_air_opt_jt_decide_cands(cands, blocks, exit_m, tests, pred_m, cst, hi, valtbl, None)
         if (decs is None):
             return None
@@ -2210,11 +2205,7 @@ def xa_air_opt_jt(blocks, blkidx, aux, hi, valtbl):
                 else 0
             )
             uses_m = (defs_m if al_num_eq(al_len(defs_m), 0) else (xa_air_opt_jt_use_rpo(head(rr), min_rpo, blocks, defs_m, {}) if al_truthy(rpo_ok) else xa_air_opt_jt_use_blocks(blocks, 0, nb, defs_m, {})))
-            need_dom = (
-                (xa_air_opt_jt_need_dom_p(decs, uses_m) if al_truthy(rpo_ok) else None)
-                if al_truthy(hi)
-                else None
-            )
+            need_dom = (xa_air_opt_jt_need_dom_p(decs, uses_m) if al_truthy(rpo_ok) else None)
             idom = (xa_air_opt_jt_idom(head(rr), pred_m, tail(rr), {}, 6) if al_truthy(need_dom) else None)
             cr = (None if (idom is None) else cons(idom, pred_m))
             idefs_m = ({} if (cr is None) else xa_air_opt_jt_inst_defs_map(decs, blocks, {}))
@@ -2435,10 +2426,8 @@ def xa_air_opt_gvn_jt(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p):
     jb = (None if (aux is None) else xa_air_opt_jt(gb, blkidx, aux, hi, valtbl))
     if (jb is None):
         return [gb, nth(1, g), nth(2, g), nth(3, g)]
-    elif al_truthy(hi):
-        return [jb, True, True, None]
     else:
-        return [jb, True, nth(2, g), None]
+        return [jb, True, True, None]
 
 # Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed rpo-pair).
 def xa_air_opt_gvn(blocks, blkidx, rr_opt, hi, valtbl):
@@ -3830,7 +3819,7 @@ def xa_air_opt_l_kind_guard_fold(fn):
 # functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
 # FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
 def xa_air_opt_l_fn(fn0):
-    return xa_air_opt_pwf_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_fn_core(fn0)))))
+    return xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_l_fn_core(fn0)))))))
 
 # The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 # (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
@@ -3921,7 +3910,11 @@ def xa_air_opt_l_fn_core(fn0):
         al_truthy(tail(fd)) or
         al_truthy(nth(2, pr)) or
         al_truthy(tail(dr))):
-        return xa_air_opt_rebuild_fn_bi(fn, head(cr), nth(1, pr))
+        nfn = xa_air_opt_rebuild_fn_bi(fn, head(cr), nth(1, pr))
+        if al_truthy(nth(2, gv)):
+            return xa_air_opt_l_dom_prop_fn(nfn)
+        else:
+            return nfn
     elif al_truthy(tail(cr)):
         return xa_air_mk_fn(
             xa_air_fn_name(fn),

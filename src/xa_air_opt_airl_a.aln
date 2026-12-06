@@ -96,10 +96,11 @@
         ((eq tag 'var) (xa-sb-get (nth 1 opnd) ci64-m))
         (t nil)))))
 
-;; Constant-folds AIR-L binary i64 arithmetic/bitwise/shift ops when inputs and results fit in 61-bit fixnums.
+;; Constant-folds AIR-L binary i64 arithmetic/bitwise/shift ops (61-bit fast path + full 64-bit bitwise/shift).
 (def xa-air-opt-l-eval-bin (opstr a b)
   (cond
-    ((not (and (xa-air-l-fixnum-fits a) (xa-air-l-fixnum-fits b))) nil)
+    ((not (and (xa-air-l-fixnum-fits a) (xa-air-l-fixnum-fits b)))
+     (xa-air-opt-l-eval-bin64 opstr a b))
     ((equal opstr "l.add")
      (let ((r (+ a b))) (if (xa-air-l-fixnum-fits r) (cons t r) nil)))
     ((equal opstr "l.sub")
@@ -109,17 +110,17 @@
     ((equal opstr "l.and") (cons t (fxand a b)))
     ((equal opstr "l.or")  (cons t (fxor a b)))
     ((equal opstr "l.xor") (cons t (fxxor a b)))
-    ((equal opstr "l.sar") (cons t (fxshr a b)))
-    ((equal opstr "l.shr") (if (>= a 0) (cons t (fxshr a b)) nil))
+    ((equal opstr "l.sar") (cons t (fxshr a (fxand b 63))))
+    ((equal opstr "l.shr") (if (>= a 0) (cons t (fxshr a (fxand b 63))) (xa-air-opt-l-eval-bin64 opstr a b)))
     ((equal opstr "l.shl")
      (let ((s (fxand b 63)))
        (cond
          ((fx= s 0) (cons t a))
          ((= a 0) (cons t 0))
-         ((fx> s 60) nil)
+         ((fx> s 60) (xa-air-opt-l-eval-bin64 opstr a b))
          (t
           (let ((r (* a (xa-air-opt-pow2-val s 1))))
-            (if (xa-air-l-fixnum-fits r) (cons t r) nil))))))
+            (if (xa-air-l-fixnum-fits r) (cons t r) (xa-air-opt-l-eval-bin64 opstr a b)))))))
     (t nil)))
 
 ;; Constant-folds signed and unsigned AIR-L integer comparisons (l.eq..l.uge) on two integer constants.
@@ -797,6 +798,11 @@
              (xa-air-opt-l-sr-sext insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc-keep nchg-keep d0 args fit61-m alloc-m fstore1))
 
+            ((and (equal (str (xa-air-v-dst-type (car dsts))) "i64") (pairp args)
+                  (or (equal opstr "l.ctz") (equal opstr "l.not")))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
+               (put def-m d0 (list (if (equal opstr "l.ctz") 'ctz 'not) (nth 0 args))) subst ext1 tmp-id acc-keep nchg-keep))
+
             (t
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))))))))
 
@@ -1039,7 +1045,7 @@
                    (not (null cb)) (numberp (cdr cb)) (not (f64p (cdr cb)))
                    (equal (str (xa-air-v-op-type a0 valtbl)) "i64"))
               (put def-m d0 (list 'add-imm a0 (- 0 (cdr cb)))))
-             (t def-m)))
+             (t (xa-air-opt-l-sr-record-bit-def def-m d0 opstr a0 a1 ca cb valtbl))))
          (is-f61
            (cond
              ((equal opstr "l.sar")
@@ -1117,6 +1123,43 @@
             (ndef (put def-m d0 (list 'shl x-op k))))
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id
          (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
+
+    ;; Bitwise/shift constant reassociation & `(a | b) & mask` alignment drop
+    ((not (null (xa-air-opt-l-match-bit-reassoc opstr a0 a1 ca cb def-m tag0-m)))
+     (let* ((br (xa-air-opt-l-match-bit-reassoc opstr a0 a1 ca cb def-m tag0-m))
+            (bk (car br)) (bx (nth 1 br)) (bv (nth 2 br)))
+       (cond
+         ((eq bk 'const)
+          (let ((nins (xa-air-mk-inst dsts "l.add" (list (list 'imm-i bv) (list 'imm-i 0)) facts isrc attrs)))
+            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (if (= (mod bv 8) 0) (put tag0-m d0 t) tag0-m)
+              (put ci64-m d0 bv) cb1-m not-b1-m def-m (put subst d0 (list 'imm-i bv))
+              (list (if (xa-air-l-fixnum-fits bv) (put fit61-m d0 t) fit61-m) alloc-m fstore1) tmp-id
+              (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
+         ((eq bk 'copy)
+          (let ((cr (xa-air-opt-l-copy-to-op d0 bx "i64" valtbl tag0-m ci64-m def-m fit61-m subst)))
+            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr)
+              (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))
+         (t
+          (let* ((nins (xa-air-mk-inst dsts opstr (list bx (list 'imm-i bv)) facts isrc attrs))
+                 (ndef (xa-air-opt-l-sr-record-bit-def def-m d0 opstr bx (list 'imm-i bv) nil (cons t bv) valtbl))
+                 (nt0 (if (or (and (equal opstr "l.shl") (fx>= bv 3))
+                              (and (equal opstr "l.and") (= (mod bv 8) 0)))
+                        (put tag0-m d0 t) tag0-m)))
+            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks nt0 ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id
+              (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))))
+
+    ;; CTZ bit-twiddling: `w | (1 << ctz(~w))` -> `w | (w + 1)` and `w & ~(1 << ctz(w))` -> `w & (w - 1)`
+    ((not (null (xa-air-opt-l-match-ctz-bit opstr a0 a1 def-m valtbl)))
+     (let* ((cm (xa-air-opt-l-match-ctz-bit opstr a0 a1 def-m valtbl))
+            (w-op (cdr cm))
+            (tr (xa-air-opt-fresh-var "_sr_bt_" tmp-id valtbl))
+            (tv (car tr))
+            (i1 (xa-air-mk-inst (list (list tv "i64")) (if (eq (car cm) 'set-low0) "l.add" "l.sub")
+                  (list w-op (list 'imm-i 1)) nil isrc nil))
+            (i2 (xa-air-mk-inst dsts opstr (list w-op (list 'var tv)) facts isrc attrs))
+            (acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
+       (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
+         (cdr tr) (cons i2 (cons i1 acc0)) t)))
 
     ;; Track tag0, shl, add-imm, and fit61 through non-folded binops (skipping irrelevant queries per op)
     (t

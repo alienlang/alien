@@ -759,10 +759,10 @@
 (def xa-compile-air-a64-to-elf-o2 (forms) (!jit !io !try)
   (xa-compile-air-a64-to-elf-full forms "all" t t t))
 
-;; Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
+;; Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex (string or chunk list).
 (def xa-compile-air-a64-to-elf (forms) (!jit !io !try)
   (let ((packed (xa-compile-air-a64-to-elf-packed forms)))
-    (xa-chunks-to-hex-loop (cdr packed) nil)))
+    (xa-chunks-to-hex-safe (cdr packed))))
 
 ;; Emit an 8-byte-aligned tagged static heap string object (header tag 16) for M4b runtime diagnostic messages.
 (def xa-air-m4b-data-tstr (lbl sval acc)

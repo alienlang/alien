@@ -1517,8 +1517,9 @@ func xaAirOptGvnOpt(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHn
 }
 
 // Jump threading over GVN facts (AIR-H and AIR-L)
-// A join instruction can be bypassed only when it is pure: no effects, no op flags, not protected, no explicit effects.
-func xaAirOptJtPureInstsP(insts any, i any, n any) any {
+// A join instruction can be bypassed only when it is pure and non-trapping: zero effects, zero op flags (rejecting
+// loads, stores, volatiles, fences, calls, traps, and divs), not `l.load.imm`, not protected, no explicit effects.
+func xaAirOptJtPureInstsP(insts any, i any, n any, hi any) any {
 	if (i >= n) {
 		return true
 	} else {
@@ -1528,11 +1529,13 @@ func xaAirOptJtPureInstsP(insts any, i any, n any) any {
 		attrs := xaAirInstAttrs(ins)
 		info := xaAirOpInfo(op)
 		if ((!(info == nil)) &&
+			(!(alEqual(op, "l.load.imm"))) &&
+			(alTruthy(hi) || (alEqual(nth(0, info), "l") && (xaAirInstFacts(ins) == nil))) &&
 			(((nth(4, info) == 0) && (nth(5, info) == 0)) ||
-				(alTruthy(xaAirOptHFix2CmpP(op)) && alTruthy(xaAirOptHBothFixAttrsP(attrs)))) &&
+				(alTruthy(hi) && alTruthy(xaAirOptHFix2CmpP(op)) && alTruthy(xaAirOptHBothFixAttrsP(attrs)))) &&
 			(!alTruthy(xaAirOptProtectedOpP(op))) &&
 			(!alTruthy(xaAirOptGvnSpecialAttrsP(attrs)))) {
-			return xaAirOptJtPureInstsP(insts, alWrap((i + 1)), n)
+			return xaAirOptJtPureInstsP(insts, alWrap((i + 1)), n, hi)
 		} else {
 			return nil
 		}
@@ -1540,8 +1543,8 @@ func xaAirOptJtPureInstsP(insts any, i any, n any) any {
 }
 
 // Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
-// `lim` pure instructions, and a `br` on a var between two distinct blk-refs that are not the block itself.
-func xaAirOptJtCand(blk any, lim int64) any {
+// `lim` pure non-trapping instructions, and a `br` on a var between two distinct blk-refs not naming the block itself.
+func xaAirOptJtCand(blk any, lim int64, hi any) any {
 	term := xaAirBlkTerm(blk)
 	insts := xaAirBlkInsts(blk)
 	battrs := xaAirBlkAttrs(blk)
@@ -1561,7 +1564,7 @@ func xaAirOptJtCand(blk any, lim int64) any {
 			(!(alEqual(xaAirVOpArg1(tr), xaAirVOpArg1(fr)))) &&
 			(!(alEqual(xaAirVOpArg1(tr), bname))) &&
 			(!(alEqual(xaAirVOpArg1(fr), bname))) &&
-			alTruthy(xaAirOptJtPureInstsP(insts, 0, alLen(insts)))) {
+			alTruthy(xaAirOptJtPureInstsP(insts, 0, alLen(insts), hi))) {
 			return []any{xaAirVOpArg1(c), tr, fr}
 		} else {
 			return nil
@@ -1571,7 +1574,7 @@ func xaAirOptJtCand(blk any, lim int64) any {
 	}
 }
 
-// Lists non-entry candidate joins: up to eight instructions at AIR-H, or no params or instructions at AIR-L.
+// Lists non-entry candidate joins: up to eight pure instructions at AIR-H, or up to four pure instructions at AIR-L.
 // Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
 // execution of the join, but the edge evaluator keys both executions by the same SSA names.
 func xaAirOptJtFindCands(blocks any, b any, nb any, predM any, rpoNum any, hi any, acc any) any {
@@ -1579,21 +1582,13 @@ func xaAirOptJtFindCands(blocks any, b any, nb any, predM any, rpoNum any, hi an
 		return acc
 	} else {
 		blk := alVecRef(blocks, b)
-		lim := func() any { if alTruthy(hi) { return 8 }; return 0 }()
-		ps := func() any {
-			if ((b > 0) &&
-				(alLen(xaAirBlkInsts(blk)) <= lim) &&
-				(alTruthy(hi) || (xaAirBlkParams(blk) == nil))) {
-				return alGet(predM, b)
-			} else {
-				return nil
-			}
-		}()
+		lim := func() any { if alTruthy(hi) { return 8 }; return 4 }()
+		ps := func() any { if ((b > 0) && (alLen(xaAirBlkInsts(blk)) <= lim)) { return alGet(predM, b) }; return nil }()
 		cand := func() any {
 			if (pairp(ps) &&
 				pairp(alTail(ps)) &&
 				(!(alTruthy(xaAirOptHHasBackedgeP(ps, xaAirOptRnGet(rpoNum, b), rpoNum))))) {
-				return xaAirOptJtCand(blk, lim)
+				return xaAirOptJtCand(blk, lim, hi)
 			} else {
 				return nil
 			}
@@ -1704,14 +1699,27 @@ func xaAirOptJtParamInfo(params any, cst any) any {
 	}
 }
 
-// Records value info for every single-destination val definition in a block's instructions.
+// Records value info for every single-destination val or constant i64 definition in a block's instructions.
 func xaAirOptJtInstInfo(insts any, i any, n any, cst any) any {
 	if (i >= n) {
 		return cst
 	} else {
 		ins := alVecRef(insts, i)
 		dsts := xaAirInstDsts(ins)
-		inf := func() any { if (pairp(dsts) && (alTail(dsts) == nil) && alEqual(alStr(xaAirVDstType(alHead(dsts))), "val")) { return xaAirOptJtDefInfo(ins) }; return nil }()
+		dty := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return alStr(xaAirVDstType(alHead(dsts))) }; return "" }()
+		inf := func() any {
+			if alEqual(dty, "val") {
+				return xaAirOptJtDefInfo(ins)
+			} else if (alEqual(dty, "i64") &&
+				alEqual(alStr(xaAirInstOp(ins)), "l.add") &&
+				pairp(xaAirInstArgs(ins)) &&
+				pairp(alTail(xaAirInstArgs(ins))) &&
+				alEqual(nth(1, xaAirInstArgs(ins)), []any{alSym("imm-i"), 0})) {
+				return xaAirOptJtImmInfo(alHead(xaAirInstArgs(ins)), true)
+			} else {
+				return nil
+			}
+		}()
 		return xaAirOptJtInstInfo(
 			insts,
 			alWrap((i + 1)),
@@ -1743,8 +1751,7 @@ func xaAirOptJtScanBlks(blocks any, bs any, cst any) any {
 }
 
 // Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
-// defined), keeping the threader linear in the size of the candidate neighbourhoods. AIR-H only: AIR-L joins have no
-// parameters, so constant operands could not differ between incoming edges.
+// defined), keeping the threader linear in the size of the candidate neighbourhoods for both AIR-H and AIR-L.
 func xaAirOptJtConstScan(cands any, blocks any, predM any, cst any) any {
 	if (cands == nil) {
 		return cst
@@ -1946,10 +1953,10 @@ func xaAirOptJtEvalOp(op any, args any, kap any, cst any, dty any, oty any) any 
 	} else if alTruthy(xaAirOptLBinOpP(op)) {
 		if alTruthy(xaAirVTypeIsP(dty, "i64")) {
 			r := xaAirOptLEvalBin(op, alTail(a), alTail(b))
-			if (r == nil) {
-				return nil
-			} else {
+			if ((!(r == nil)) && alTruthy(xaAirLFixnumFits(alTail(r)))) {
 				return alCons(alSym("b"), alTail(r))
+			} else {
+				return nil
 			}
 		} else {
 			return nil
@@ -2971,8 +2978,8 @@ func xaAirOptJtApply(blocks any, b any, nb any, grp any, liftsM any, ltgtM any, 
 }
 
 // Threads every predecessor edge whose target join's branch the GVN dataflow state decides, sending it straight to
-// the known successor; returns the rewritten blocks, or nil when nothing was threaded. AIR-H also bypasses joins
-// whose names are used later (dominance-checked on GVN's unchanged CFG, lifting parameters onto a single-pred target
+// the known successor; returns the rewritten blocks, or nil when nothing was threaded. Joins whose names are used
+// later are dominance-checked on GVN's unchanged CFG (and AIR-H also lifts parameters onto a single-pred target
 // when all outside uses lie under that target).
 func xaAirOptJt(blocks any, blkidx any, aux any, hi any, valtbl any) any {
 	exitM := nth(0, aux)
@@ -2980,11 +2987,11 @@ func xaAirOptJt(blocks any, blkidx any, aux any, hi any, valtbl any) any {
 	predM := nth(2, aux)
 	rr := nth(3, aux)
 	nb := alLen(blocks)
-	cands := func() any { if ((!alTruthy(hi)) && (alLen(tests) == 0)) { return nil }; return xaAirOptJtFindCands(blocks, 0, nb, predM, alTail(rr), hi, nil) }()
+	cands := xaAirOptJtFindCands(blocks, 0, nb, predM, alTail(rr), hi, nil)
 	if (cands == nil) {
 		return nil
 	} else {
-		cst := alCons(func() any { if alTruthy(hi) { return xaAirOptJtConstScan(cands, blocks, predM, map[any]any{}) }; return map[any]any{} }(), valtbl)
+		cst := alCons(xaAirOptJtConstScan(cands, blocks, predM, map[any]any{}), valtbl)
 		decs := xaAirOptJtDecideCands(cands, blocks, exitM, tests, predM, cst, hi, valtbl, nil)
 		if (decs == nil) {
 			return nil
@@ -3001,12 +3008,7 @@ func xaAirOptJt(blocks any, blkidx any, aux any, hi any, valtbl any) any {
 					return xaAirOptJtUseBlocks(blocks, 0, nb, defsM, map[any]any{})
 				}
 			}()
-			needDom := alAnd(
-				hi,
-				func() any {
-					return alAnd(rpoOk, func() any { return xaAirOptJtNeedDomP(decs, usesM) })
-				},
-			)
+			needDom := alAnd(rpoOk, func() any { return xaAirOptJtNeedDomP(decs, usesM) })
 			idom := func() any { if alTruthy(needDom) { return xaAirOptJtIdom(alHead(rr), predM, alTail(rr), map[any]any{}, 6) }; return nil }()
 			cr := func() any { if (idom == nil) { return nil }; return alCons(idom, predM) }()
 			idefsM := func() any { if (cr == nil) { return map[any]any{} }; return xaAirOptJtInstDefsMap(decs, blocks, map[any]any{}) }()
@@ -3412,10 +3414,8 @@ func xaAirOptGvnJt(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd
 	jb := func() any { if (aux == nil) { return nil }; return xaAirOptJt(gb, blkidx, aux, hi, valtbl) }()
 	if (jb == nil) {
 		return []any{gb, nth(1, g), nth(2, g), nth(3, g)}
-	} else if alTruthy(hi) {
-		return []any{jb, true, true, nil}
 	} else {
-		return []any{jb, true, nth(2, g), nil}
+		return []any{jb, true, true, nil}
 	}
 }
 
@@ -5344,7 +5344,7 @@ func xaAirOptLKindGuardFold(fn any) any {
 // functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
 // FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
 func xaAirOptLFn(fn0 any) any {
-	return xaAirOptPwfFn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLFnCore(fn0)))))
+	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLFnCore(fn0)))))))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
@@ -5443,7 +5443,12 @@ func xaAirOptLFnCore(fn0 any) any {
 		alTruthy(alTail(fd)) ||
 		alTruthy(nth(2, pr)) ||
 		alTruthy(alTail(dr))) {
-		return xaAirOptRebuildFnBi(fn, alHead(cr), nth(1, pr))
+		nfn := xaAirOptRebuildFnBi(fn, alHead(cr), nth(1, pr))
+		if alTruthy(nth(2, gv)) {
+			return xaAirOptLDomPropFn(nfn)
+		} else {
+			return nfn
+		}
 	} else if alTruthy(alTail(cr)) {
 		return xaAirMkFn(
 			xaAirFnName(fn),

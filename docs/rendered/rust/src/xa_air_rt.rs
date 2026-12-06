@@ -13,6 +13,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
@@ -1565,10 +1566,14 @@ pub fn xa_air_rt_s_load_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx
 
 /// True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
 pub fn xa_air_rt_s_imm_fits_p(val: Val, vmax: Val) -> Val {
-    (
-        al_eq(xa_air_v_op_tag(val), sym("imm-i")) &&
-        ((xa_air_v_op_arg1(val) >= 0) && (xa_air_v_op_arg1(val) <= vmax))
-    )
+    if al_eq(xa_air_v_op_tag(val), sym("imm-i")) {
+        {
+            let k = xa_air_v_op_arg1(val);
+            (numberp(k) && ((!f64p(k)) && ((k >= 0) && (k <= vmax))))
+        }
+    } else {
+        None
+    }
 }
 
 /// Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
@@ -1599,22 +1604,30 @@ pub fn xa_air_rt_s_put_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx:
     }
 }
 
-/// Checks both the mapping base and the byte offset for natural alignment, then bounds.
-/// Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
-pub fn xa_air_rt_s_mmio_checked(w: Val, len_2: Val, base: Val, idx: Val, val: Val, st: Val) -> Val {
+/// Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
+/// Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
+/// offset only needs to test `base & mask`.
+pub fn xa_air_rt_s_mmio_checked(w: Val, mode: Val, len_2: Val, base: Val, idx: Val, val: Val, st: Val) -> Val {
     let mask = (if (w == 4) { 3 } else { (if (w == 8) { 7 } else { panic!("{}", "xa-air-rt: invalid MMIO width") }) });
     let native_p = if al_truthy(&(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
         panic!("{}", "Alien-S: MMIO is not supported on wasm32")
     } else {
         true
     };
-    let bits = xa_air_rt_emit1("mo_", "i64", "l.or", vec![base, idx], st);
-    let low = xa_air_rt_emit1("ma_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), mask]], tail(bits));
+    let idx_al = (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), w) == 0));
+    let low = if al_truthy(&(idx_al)) {
+        xa_air_rt_emit1("ma_", "i64", "l.and", vec![base, vec![sym("imm-i"), mask]], st)
+    } else {
+        {
+            let bits = xa_air_rt_emit1("mo_", "i64", "l.or", vec![base, idx], st);
+            xa_air_rt_emit1("ma_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), mask]], tail(bits))
+        }
+    };
     let checks = cons(
         vec!["l.ne", head(head(low)), vec![sym("imm-i"), 0]],
-        xa_air_rt_s_idx_specs("both", len_2, idx, w)
+        xa_air_rt_s_idx_specs(mode, len_2, idx, w)
     );
-    let checks_2 = if (al_truthy(&(val)) && (w == 4)) {
+    let checks_2 = if (al_truthy(&(val)) && (w == 4) && (!(al_truthy(&(xa_air_rt_s_imm_fits_p(val, 4294967295)))))) {
         xa_append_fast(checks, vec![vec!["l.ugt", val, vec![sym("imm-i"), 4294967295]]])
     } else {
         checks
@@ -1623,10 +1636,12 @@ pub fn xa_air_rt_s_mmio_checked(w: Val, len_2: Val, base: Val, idx: Val, val: Va
 }
 
 /// Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
-pub fn xa_air_rt_s_mmio_load(w: Val, vals: Val, st: Val) -> Val {
+pub fn xa_air_rt_s_mmio_load(extra: Val, vals: Val, st: Val) -> Val {
+    let w = (if pairp(extra) { head(extra) } else { extra });
+    let mode = (if pairp(extra) { xa_air_rt_kw_str(tail(extra)) } else { "both" });
     let ptr = head(nth(0, vals));
     let idx = head(nth(3, vals));
-    let st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, None, st);
+    let st1 = xa_air_rt_s_mmio_checked(w, mode, head(nth(1, vals)), head(nth(2, vals)), idx, None, st);
     let ty = xa_air_rt_s_width_ty(w);
     let ld = xa_air_rt_emit1("mv_", ty, "l.load.vol", vec![vec![sym("imm-type"), ty], ptr, idx], st1);
     if (w == 8) {
@@ -1637,11 +1652,13 @@ pub fn xa_air_rt_s_mmio_load(w: Val, vals: Val, st: Val) -> Val {
 }
 
 /// Issues a single volatile register write (never a read/modify/write) after validation.
-pub fn xa_air_rt_s_mmio_put(w: Val, vals: Val, st: Val) -> Val {
+pub fn xa_air_rt_s_mmio_put(extra: Val, vals: Val, st: Val) -> Val {
+    let w = (if pairp(extra) { head(extra) } else { extra });
+    let mode = (if pairp(extra) { xa_air_rt_kw_str(tail(extra)) } else { "both" });
     let ptr = head(nth(0, vals));
     let idx = head(nth(3, vals));
     let val = head(nth(4, vals));
-    let st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, val, st);
+    let st1 = xa_air_rt_s_mmio_checked(w, mode, head(nth(1, vals)), head(nth(2, vals)), idx, val, st);
     let ty = xa_air_rt_s_width_ty(w);
     let v = if (w == 8) {
         cons(val, st1)

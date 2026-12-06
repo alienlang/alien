@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 114 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2846,6 +2846,70 @@ function xaBeX64TryMulMulh(ins0, ins1, ctx, st) {
 }
 
 /**
+ * Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store (type T) base off (var t))` (non-volatile only) when `t` has
+ * 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by `emit-store` address materialization).
+ */
+// local
+function xaBeX64TryTruncStore(ins, ins1, ctx, st) {
+  const op0 = al_str(xaAirInstOp(ins));
+  const op1 = al_str(xaAirInstOp(ins1));
+  if ((!(al_equal(op0, "l.trunc") && al_equal(op1, "l.store")))) {
+    return null;
+  } else {
+    const d0s = xaAirInstDsts(ins);
+    const a0 = xaAirInstArgs(ins);
+    const a1 = xaAirInstArgs(ins1);
+    if ((!(pairp(d0s) &&
+      (tail(d0s) === null) &&
+      pairp(a0) &&
+      pairp(tail(a0)) &&
+      al_eq(xaAirVOpTag(head(a0)), sym("imm-type")) &&
+      pairp(a1) &&
+      pairp(tail(a1)) &&
+      pairp(tail(tail(a1))) &&
+      pairp(tail(tail(tail(a1)))) &&
+      al_eq(xaAirVOpTag(head(a1)), sym("imm-type"))))) {
+      return null;
+    } else {
+      const tn = xaAirVDstName(head(d0s));
+      const tty = al_str(xaAirVOpArg1(head(a0)));
+      const src = nth(1n, a0);
+      const sty = al_str(xaAirVOpArg1(head(a1)));
+      const base = nth(1n, a1);
+      const off = nth(2n, a1);
+      const val = nth(3n, a1);
+      const uc = xaBeX64UseCnt(al_at(ctx, 8n), tn);
+      const sg = (
+        al_eq(xaAirVOpTag(src), sym("var"))
+          ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(src), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n)))
+          : -1n
+      );
+      if ((al_equal(tty, sty) &&
+        (al_equal(tty, "i8") || al_equal(tty, "i16") || al_equal(tty, "i32")) &&
+        (sg >= 0n) &&
+        (!(sg === 11n)) &&
+        (uc === 1n) &&
+        al_eq(xaAirVOpTag(val), sym("var")) &&
+        al_equal(xaAirVOpArg1(val), tn) &&
+        (!(al_eq(xaAirVOpTag(base), sym("var")) && al_equal(xaAirVOpArg1(base), tn))) &&
+        (!(al_eq(xaAirVOpTag(off), sym("var")) && al_equal(xaAirVOpArg1(off), tn))))) {
+        return xaBeX64EmitStore(
+          [head(a1), base, off, src],
+          null,
+          al_at(ctx, 2n),
+          al_at(ctx, 3n),
+          al_at(ctx, 4n),
+          al_at(ctx, 1n),
+          st
+        );
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/**
  * Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
  * Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
  */
@@ -2877,6 +2941,11 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
         ? xaBeX64FusibleLoadExtKind(ins, ins1, al_at(ctx, 8n))
         : null
     );
+    const tsSt = (
+      (al_truthy(hasNext) && (c0 === 108n) && (c2 === 116n))
+        ? xaBeX64TryTruncStore(ins, ins1, ctx, st)
+        : null
+    );
     if (al_eq(rmw, sym("skip"))) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, st);
     } else if ((!(rmw === null))) {
@@ -2885,6 +2954,8 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 3n)), n, bstart, airFn, ctx, rot);
     } else if ((!(vfused === null))) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, vfused);
+    } else if ((!(tsSt === null))) {
+      return xaBeX64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, tsSt);
     } else if ((!(lek === null))) {
       const zd0 = head(xaAirInstDsts(ins1));
       const zextP = al_eq(lek, sym("zext"));
@@ -3316,25 +3387,189 @@ function xaBeX64LowerBlksLoop(ord, airFn, ctx, st) {
   }
 }
 
-/** Partition the RA block order so non-entry `cold` blocks are deferred after hot blocks to improve I-cache locality. */
+/**
+ * True when `blk` is a pure negative-error-code stub (`ret -k` or `jump target(-k)` with `k < 0`, either direct
+ * or via a single constant-form `l.add -k 0`), which should be deferred after hot blocks so happy paths fall through.
+ */
+// local
+function xaBeX64NegErrStubP(blk) {
+  const attrs = xaAirBlkAttrs(blk);
+  const tm = xaAirBlkTerm(blk);
+  const insts = xaAirBlkInsts(blk);
+  const ni = xaAirVNinsts(insts);
+  if (((tm === null) ||
+    pairp(xaAirBlkParams(blk)) ||
+    (ni > 1n) ||
+    (pairp(attrs) &&
+      (al_truthy(xaAirVHasAttrP(attrs, "handler")) || al_truthy(xaAirVHasAttrP(attrs, "loop-header")))))) {
+    return null;
+  } else {
+    const cvar = (
+      (ni === 0n)
+        ? null
+        : (() => {
+          const ins = xaAirVInstAt(insts, 0n);
+          const ds = xaAirInstDsts(ins);
+          const ia = xaAirInstArgs(ins);
+          if ((al_equal(al_str(xaAirInstOp(ins)), "l.add") &&
+            pairp(ds) &&
+            (tail(ds) === null) &&
+            pairp(ia) &&
+            pairp(tail(ia)) &&
+            (tail(tail(ia)) === null) &&
+            al_eq(xaAirVOpTag(head(ia)), sym("imm-i")) &&
+            al_equal(nth(1n, ia), [sym("imm-i"), 0n]) &&
+            numberp(xaAirVOpArg1(head(ia))) &&
+            (!f64p(xaAirVOpArg1(head(ia)))) &&
+            (xaAirVOpArg1(head(ia)) < 0n))) {
+            return xaAirVDstName(head(ds));
+          } else {
+            return sym("bad");
+          }
+        })()
+    );
+    const top = al_str(xaAirTermOp(tm));
+    const args = xaAirTermArgs(tm);
+    if (al_eq(cvar, sym("bad"))) {
+      return null;
+    } else {
+      const opnd = ((al_equal(top, "ret") && pairp(args) && (tail(args) === null)) ? head(args) : ((al_equal(top, "jump") &&
+        pairp(args) &&
+        (tail(args) === null) &&
+        al_eq(xaAirVOpTag(head(args)), sym("blk-ref")) &&
+        pairp(xaAirVOpArg2(head(args))) &&
+        (tail(xaAirVOpArg2(head(args))) === null)) ? head(xaAirVOpArg2(head(args))) : null));
+      if ((opnd === null)) {
+        return null;
+      } else if ((ni === 0n)) {
+        return (
+          al_eq(xaAirVOpTag(opnd), sym("imm-i"))
+            ? (() => {
+              const k = xaAirVOpArg1(opnd);
+              return (numberp(k) && (al_bool((!f64p(k))) && al_bool((k < 0n))));
+            })()
+            : null
+        );
+      } else {
+        return (al_eq(xaAirVOpTag(opnd), sym("var")) && al_equal(xaAirVOpArg1(opnd), cvar));
+      }
+    }
+  }
+}
+
+/** True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub. */
+// local
+function xaBeX64BaseColdP(bid, blk, bjoinM) {
+  return (
+    (!(bid === 0n))
+      ? al_or(
+        (pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null),
+        () => (((!(bjoinM === null)) && bjoinM.has(xaAirBlkName(blk))) ? true : xaBeX64NegErrStubP(blk))
+      )
+      : null
+  );
+}
+
+/**
+ * Builds a `blk-name -> t` set of cold blocks: base cold blocks plus small non-loop blocks whose every outgoing
+ * edge targets an already-cold block (2-step fixpoint catches collapsed `len < 0` trap/error-only slow paths).
+ */
+// local
+/** @param {bigint} n */
+function xaBeX64ColdOrdSet(blks, n, bjoinM) {
+  const m0 = xaBeX64ColdOrdSeed(blks, 0n, n, bjoinM, new Map());
+  const m1 = xaBeX64ColdOrdGrow(blks, 0n, n, m0, m0);
+  return xaBeX64ColdOrdGrow(blks, 0n, n, m1, m1);
+}
+
+/** Seeds base cold block names into map `m`. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaBeX64ColdOrdSeed(blks, i, n, bjoinM, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const blk = xaAirVBlkAt(blks, i);
+    return xaBeX64ColdOrdSeed(blks, al_wrap((i + 1n)), n, bjoinM, (al_truthy(xaBeX64BaseColdP(i, blk, bjoinM)) ? mapPut(m, xaAirBlkName(blk), true) : m));
+  }
+}
+
+/** True when every `blk-ref` target of terminator `tm` (`jump` or `br`) is already in cold map `cm`. */
+// local
+function xaBeX64TermAllColdP(tm, cm) {
+  if ((tm === null)) {
+    return null;
+  } else {
+    const top = al_str(xaAirTermOp(tm));
+    const args = xaAirTermArgs(tm);
+    if ((al_equal(top, "jump") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("blk-ref")))) {
+      return al_bool(cm.has(xaAirVOpArg1(head(args))));
+    } else if ((al_equal(top, "br") &&
+      pairp(args) &&
+      pairp(tail(args)) &&
+      pairp(tail(tail(args))) &&
+      al_eq(xaAirVOpTag(nth(1n, args)), sym("blk-ref")) &&
+      al_eq(xaAirVOpTag(nth(2n, args)), sym("blk-ref")))) {
+      return (al_bool(cm.has(xaAirVOpArg1(nth(1n, args)))) && al_bool(cm.has(xaAirVOpArg1(nth(2n, args)))));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Propagates coldness backward by one step to small non-loop blocks (`<= 4` insts) whose successors are all cold. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaBeX64ColdOrdGrow(blks, i, n, cm, out) {
+  if ((i >= n)) {
+    return out;
+  } else {
+    const blk = xaAirVBlkAt(blks, i);
+    const bn = xaAirBlkName(blk);
+    const attrs = xaAirBlkAttrs(blk);
+    const add = (
+      (i > 0n)
+        ? (
+          (!out.has(bn))
+            ? (
+              (xaAirBlkParams(blk) === null)
+                ? (
+                  (xaAirVNinsts(xaAirBlkInsts(blk)) <= 4n)
+                    ? (
+                      (!(pairp(attrs) &&
+                        (al_truthy(xaAirVHasAttrP(attrs, "handler")) || al_truthy(xaAirVHasAttrP(attrs, "loop-header")))))
+                        ? xaBeX64TermAllColdP(xaAirBlkTerm(blk), cm)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaBeX64ColdOrdGrow(blks, al_wrap((i + 1n)), n, cm, (al_truthy(add) ? mapPut(out, bn, true) : out));
+  }
+}
+
+/** Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks. */
 function xaBeX64PartitionColdOrderEx(ord, blks, bjoinM, hotAcc, coldAcc) {
+  return xaBeX64PartitionColdLoop(ord, blks, xaBeX64ColdOrdSet(blks, xaAirVNblks(blks), bjoinM), hotAcc, coldAcc);
+}
+
+/** Linear split of `ord` against precomputed cold block-name set `cm`. */
+// local
+function xaBeX64PartitionColdLoop(ord, blks, cm, hotAcc, coldAcc) {
   if ((ord === null)) {
     return xaAppendFast(reverse(hotAcc), reverse(coldAcc));
   } else {
     const bid = head(ord);
     const blk = xaAirVBlkAt(blks, bid);
-    const coldP = (
-      (!(bid === 0n))
-        ? al_or(
-          (pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null),
-          () => (al_bool((!(bjoinM === null))) && al_bool(bjoinM.has(xaAirBlkName(blk))))
-        )
-        : null
-    );
-    if (al_truthy(coldP)) {
-      return xaBeX64PartitionColdOrderEx(tail(ord), blks, bjoinM, hotAcc, cons(bid, coldAcc));
+    if (cm.has(xaAirBlkName(blk))) {
+      return xaBeX64PartitionColdLoop(tail(ord), blks, cm, hotAcc, cons(bid, coldAcc));
     } else {
-      return xaBeX64PartitionColdOrderEx(tail(ord), blks, bjoinM, cons(bid, hotAcc), coldAcc);
+      return xaBeX64PartitionColdLoop(tail(ord), blks, cm, cons(bid, hotAcc), coldAcc);
     }
   }
 }

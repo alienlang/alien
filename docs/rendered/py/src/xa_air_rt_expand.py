@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -29,6 +29,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -887,8 +895,24 @@ def xa_air_rt_s_upper_loop(work, vals, env, fs):
             bin = (head(e) if al_truthy(xa_air_rt_s_form_p(e, 3)) else None)
             if al_truthy(xa_air_rt_in_list_p(bin, [sym("bit-and"), sym("+"), sym("*")])):
                 return xa_air_rt_s_upper_loop(cons([sym("expr"), nth(1, e)], cons([sym("expr"), nth(2, e)], cons([bin], rest))), vals, env, fs)
+            elif (al_eq(bin, sym("shl")) and
+                al_truthy((
+                    lambda k0:
+                        (
+                            lambda k:
+                                (numberp(k) and (al_bool((not f64p(k))) and (al_bool((k >= 0)) and al_bool((k <= 62)))))
+                        )((k0 if numberp(k0) else xa_air_rt_s_const_form(k0, env)))
+                )(nth(2, e)))):
+                k0 = nth(2, e)
+                k = (k0 if numberp(k0) else xa_air_rt_s_const_form(k0, env))
+                return xa_air_rt_s_upper_loop(cons([sym("expr"), nth(1, e)], cons([sym("shl-k"), k], rest)), vals, env, fs)
             else:
                 return xa_air_rt_s_upper_loop(rest, cons(xa_air_rt_s_upper_atom(e, env, fs), vals), env, fs)
+        elif al_eq(op, sym("shl-k")):
+            a = head(vals)
+            k = nth(1, head(work))
+            hi = (None if (a is None) else (a * xa_air_opt_pow2_val(k, 1)))
+            return xa_air_rt_s_upper_loop(rest, cons((hi if ((not (hi is None)) and (hi <= 9223372036854775807)) else None), tail(vals)), env, fs)
         else:
             return xa_air_rt_s_upper_loop(rest, cons(xa_air_rt_s_upper_merge(op, head(vals), nth(1, vals)), tail(tail(vals))), env, fs)
 
@@ -1204,6 +1228,10 @@ def xa_air_rt_s_read_span(e, env):
             return [nth(1, e), nth(2, e), 4, 4]
         elif al_eq(op, sym("load-u64")):
             return [nth(1, e), nth(2, e), 8, 8]
+        elif al_eq(op, sym("mmio-load-u32")):
+            return [nth(1, e), nth(2, e), 4, 4]
+        elif al_eq(op, sym("mmio-load-u64")):
+            return [nth(1, e), nth(2, e), 8, 8]
         else:
             return None
     elif (al_eq(head(e), sym("field-get")) and al_truthy(xa_air_rt_s_form_p(e, 5))):
@@ -1321,7 +1349,7 @@ def xa_air_rt_s_while_fix(x, env, base, cands, brk):
             brk
         ]
 
-# Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer.
+# Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 def xa_air_rt_s_mmio_form(x, env, fs, write_p):
     op = head(x)
     w = (4 if (al_eq(op, sym("mmio-load-u32")) or al_eq(op, sym("mmio-put-u32!"))) else 8)
@@ -1330,8 +1358,9 @@ def xa_air_rt_s_mmio_form(x, env, fs, write_p):
         if al_truthy(write_p)
         else xa_air_rt_s_slice(nth(1, x), env)
     )
+    mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs)
     idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
-    args = [w, head(sl), nth(1, sl), nth(3, sl), idx]
+    args = [cons(w, mode), head(sl), nth(1, sl), nth(3, sl), idx]
     if al_truthy(write_p):
         return cons(sym("xa-s-mmio-put"), append(args, [xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)]))
     else:
@@ -1383,7 +1412,14 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
                 brk
             ]
         elif ((al_eq(op, sym("mmio-put-u32!")) or al_eq(op, sym("mmio-put-u64!"))) and al_num_eq(n, 4)):
-            return [xa_air_rt_s_mmio_form(x, env, fs, True), fs, None, brk]
+            w = (4 if al_eq(op, sym("mmio-put-u32!")) else 8)
+            sl = xa_air_rt_s_mut_slice(nth(1, x), env)
+            return [
+                xa_air_rt_s_mmio_form(x, env, fs, True),
+                xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                None,
+                brk
+            ]
         elif (al_num_eq(n, 1) and
             al_truthy(xa_air_rt_in_list_p(op, [sym("fence-acq"), sym("fence-rel"), sym("fence-seq")]))):
             return [
@@ -1664,7 +1700,9 @@ def xa_air_rt_s_guard_count(stk, k):
         hd = head(f)
         mode = (nth(1, f) if (al_truthy(xa_air_rt_in_list_p(hd, [sym("xa-s-byte-at"), sym("xa-s-load-u64"), sym("xa-s-byte-put")])) and
             pairp(tail(f))) else (nth(3, f) if (al_truthy(xa_air_rt_in_list_p(hd, [sym("xa-s-load-w"), sym("xa-s-put-w")])) and
-            (xa_list_len(f) >= 4)) else sym("none")))
+            (xa_list_len(f) >= 4)) else (tail(nth(1, f)) if (al_truthy(xa_air_rt_in_list_p(hd, [sym("xa-s-mmio-load"), sym("xa-s-mmio-put")])) and
+            pairp(tail(f)) and
+            pairp(nth(1, f))) else sym("none"))))
         return xa_air_rt_s_guard_count(cons(head(f), cons(tail(f), tail(stk))), (k if al_eq(mode, sym("none")) else al_wrap((k + 1))))
 
 # Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove nonnegative.
@@ -1756,6 +1794,26 @@ def xa_air_rt_s_inv_args(xs, assigned, pfx, st, acc):
         r = xa_air_rt_s_inv_term(head(xs), assigned, pfx, st)
         return xa_air_rt_s_inv_args(tail(xs), assigned, pfx, tail(r), cons(head(r), acc))
 
+# Inverts an expanded `(while c body...)` to bottom-tested form when `fs` proves eager condition `src-c` holds on
+# entry and `body` contains no `continue`, eliminating the initial jump and redundant entry test.
+# local
+def xa_air_rt_s_invert_proven(stmt, src_c, env, fs):
+    if (pairp(stmt) and
+        al_eq(head(stmt), sym("while")) and
+        (not al_equal(nth(1, stmt), [sym("=="), 1, 1])) and
+        al_truthy(xa_air_rt_s_feasible_p(fs)) and
+        al_truthy(xa_air_rt_s_proven_p(src_c, env, fs)) and
+        (not al_truthy(xa_air_rt_s_has_continue_p(tail(tail(stmt)))))):
+        return cons(
+            sym("while"),
+            cons(
+                [sym("=="), 1, 1],
+                append(tail(tail(stmt)), [[sym("if"), [sym("not"), nth(1, stmt)], [sym("break")]]])
+            )
+        )
+    else:
+        return stmt
+
 # Hoists the loop-invariant total ALU terms of an expanded `(while c body...)` test into a `let` around the loop, so
 # they are computed once (operands never change in the loop and the operations cannot trap). The locals are named
 # xa-s-inv-<loop depth>-<k>, so a nested loop's hoisted names never shadow an enclosing loop's.
@@ -1766,37 +1824,337 @@ def xa_air_rt_s_hoist_while(stmt, assigned, depth):
     else:
         return [sym("let"), reverse(tail(tail(r))), cons(sym("while"), cons(head(r), tail(tail(stmt))))]
 
-# Expands a while loop, hoisting its invariant test terms. When a slice length is not known to be nonnegative and
-# assuming it removes residual guards, an outermost loop is versioned: `(if (< len 0) slow fast)`. A negative
-# length makes every access trap, so the slow copy keeps every guard while the fast copy runs only when the
-# assumption holds. Loops nested in a
-# loop are never versioned again (env key xa-s-nover), which bounds the code growth to one copy per outer loop.
-def xa_air_rt_s_while(x, env, fs, brk):
-    assigned = xa_air_rt_s_assigned(tail(tail(x)), None)
-    d0 = xa_sb_get_val("xa-s-depth", env)
-    depth = (0 if (d0 is None) else d0)
-    env2 = xa_sb_put("xa-s-depth", al_wrap((depth + 1)), xa_sb_put("xa-s-nover", True, env))
-    r1 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs, assigned), xa_air_rt_s_loop_cands(assigned, fs, assigned, None), brk)
-    g1 = xa_air_rt_s_guard_count([head(r1)], 0)
-    lens = (
-        None
-        if (al_num_eq(g1, 0) or (not (xa_sb_get("xa-s-nover", env) is None)))
-        else xa_air_rt_s_loop_lens(xa_air_rt_s_syms([x], None), env, fs, None)
-    )
-    if (lens is None):
-        return [xa_air_rt_s_hoist_while(head(r1), assigned, depth), nth(1, r1), nth(2, r1), nth(3, r1)]
+# Hoists invariant loop test terms and inverts the loop to bottom-tested form when entry facts prove `src-c`.
+# local
+def xa_air_rt_s_hoist_and_invert(stmt, src_c, env, fs, assigned, depth):
+    r = xa_air_rt_s_inv_term(nth(1, stmt), assigned, ("xa-s-inv-" + str(depth) + "-"), cons(0, None))
+    w1 = xa_air_rt_s_invert_proven(cons(sym("while"), cons(head(r), tail(tail(stmt)))), src_c, env, fs)
+    if (tail(tail(r)) is None):
+        return w1
     else:
-        fs2 = xa_air_rt_s_nonneg_lens(lens, fs)
-        r2 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs2, assigned), xa_air_rt_s_loop_cands(assigned, fs2, assigned, None), brk)
-        if (xa_air_rt_s_guard_count([head(r2)], 0) < g1):
+        return [sym("let"), reverse(tail(tail(r))), w1]
+
+# Splits non-empty list `xs` into `(prefix . last)` (tail-recursive for Stage-0).
+# local
+def xa_air_rt_s_split_last(xs, acc):
+    if (tail(xs) is None):
+        return cons(reverse(acc), head(xs))
+    else:
+        return xa_air_rt_s_split_last(tail(xs), cons(head(xs), acc))
+
+# True when any binding in `bs` declares symbol `v` or names `v` as its type.
+# local
+def xa_air_rt_s_binds_sym_p(bs, v):
+    if (not pairp(bs)):
+        return None
+    elif (pairp(head(bs)) and
+        (al_eq(head(head(bs)), v) or (pairp(tail(head(bs))) and al_eq(nth(1, head(bs)), v)))):
+        return True
+    else:
+        return xa_air_rt_s_binds_sym_p(tail(bs), v)
+
+# Checks that worklist `wl` has <= `lim` nodes and no disallowed ops (mutating/shadowing `v`, loops, exits, calls,
+# MMIO, quoted data, or `v` appearing in a non-expression struct/field/slice name slot).
+# local
+def xa_air_rt_s_unroll_body_ok_p(wl, v, lim: int):
+    if (lim < 0):
+        return None
+    elif (wl is None):
+        return True
+    else:
+        f = head(wl)
+        if (f is None):
+            return xa_air_rt_s_unroll_body_ok_p(tail(wl), v, lim)
+        elif (not pairp(f)):
+            return xa_air_rt_s_unroll_body_ok_p(tail(wl), v, al_wrap((lim - 1)))
+        else:
+            hd = head(f)
+            if al_eq(hd, v):
+                return None
+            elif al_truthy(xa_air_rt_in_list_p(
+                hd,
+                [
+                    sym("while"),
+                    sym("break"),
+                    sym("continue"),
+                    sym("return"),
+                    sym("call-leaf"),
+                    sym("quote"),
+                    sym("quasiquote"),
+                    sym("mmio-load-u32"),
+                    sym("mmio-load-u64"),
+                    sym("mmio-put-u32!"),
+                    sym("mmio-put-u64!"),
+                    sym("fence-acq"),
+                    sym("fence-rel"),
+                    sym("fence-seq")
+                ]
+            )):
+                return None
+            elif (al_eq(hd, sym("set!")) and pairp(tail(f)) and al_eq(nth(1, f), v)):
+                return None
+            elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("let*"))) and
+                pairp(tail(f)) and
+                al_truthy(xa_air_rt_s_binds_sym_p(nth(1, f), v))):
+                return None
+            elif ((al_eq(hd, sym("field-get")) or al_eq(hd, sym("field-put!"))) and
+                (xa_list_len(f) >= 4) and
+                (al_eq(nth(1, f), v) or al_eq(nth(2, f), v) or al_eq(nth(3, f), v))):
+                return None
+            elif (al_truthy(xa_air_rt_in_list_p(
+                    hd,
+                    [
+                        sym("sizeof"),
+                        sym("offsetof"),
+                        sym("len"),
+                        sym("at"),
+                        sym("at-unchecked"),
+                        sym("load-u16"),
+                        sym("load-u32"),
+                        sym("load-u64"),
+                        sym("put-u8!"),
+                        sym("put-u16!"),
+                        sym("put-u32!"),
+                        sym("put-u64!")
+                    ]
+                )) and
+                pairp(tail(f)) and
+                al_eq(nth(1, f), v)):
+                return None
+            elif pairp(hd):
+                return xa_air_rt_s_unroll_body_ok_p(cons(hd, xa_append_fast(tail(f), tail(wl))), v, al_wrap((lim - 1)))
+            else:
+                return xa_air_rt_s_unroll_body_ok_p(xa_append_fast(tail(f), tail(wl)), v, al_wrap((lim - 1)))
+
+# Number of leading non-expression list items (operator + non-expr name/binder slots) preserved verbatim by `subst`.
+# local
+def xa_air_rt_s_subst_keep_n(hd):
+    if (al_eq(hd, sym("field-get")) or al_eq(hd, sym("field-put!"))):
+        return 4
+    elif al_eq(hd, sym("set!")):
+        return 2
+    elif al_truthy(xa_air_rt_in_list_p(
+        hd,
+        [
+            sym("len"),
+            sym("at"),
+            sym("at-unchecked"),
+            sym("load-u16"),
+            sym("load-u32"),
+            sym("load-u64"),
+            sym("put-u8!"),
+            sym("put-u16!"),
+            sym("put-u32!"),
+            sym("put-u64!")
+        ]
+    )):
+        return 2
+    else:
+        return 1
+
+# Pushes `('lit . elem)` for the first `keep` items of `xs` and `('down . elem)` for the remaining expression items.
+# local
+def xa_air_rt_s_push_form(xs, keep: int, rest):
+    return xa_air_rt_s_push_tagged_rev(reverse(xa_air_rt_s_tag_form(xs, keep, None)), rest)
+
+# Tags the first `keep` elements of `xs` as `'lit` (non-expression positions) and the rest as `'down` (expressions).
+# local
+def xa_air_rt_s_tag_form(xs, keep: int, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_air_rt_s_tag_form(tail(xs), al_wrap((keep - 1)), cons(cons((sym("lit") if (keep > 0) else sym("down")), head(xs)), acc))
+
+# Pushes pre-tagged reversed worklist items onto `rest` (above their `'up` frame).
+# local
+def xa_air_rt_s_push_tagged_rev(rxs, rest):
+    if (rxs is None):
+        return rest
+    else:
+        return xa_air_rt_s_push_tagged_rev(tail(rxs), cons(head(rxs), rest))
+
+# Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+# local
+def xa_air_rt_s_push_binds(binds, rest):
+    return xa_air_rt_s_push_binds_rev(reverse(binds), cons(cons(sym("up"), xa_list_len(binds)), rest))
+
+# Reversed helper for `xa-air-rt-s-push-binds`.
+# local
+def xa_air_rt_s_push_binds_rev(rbs, rest):
+    if (rbs is None):
+        return rest
+    else:
+        b = head(rbs)
+        return xa_air_rt_s_push_binds_rev(tail(rbs), (
+            xa_air_rt_s_push_form(b, 1, cons(cons(sym("up"), xa_list_len(b)), rest))
+            if (pairp(b) and pairp(tail(b)))
+            else cons(cons(sym("lit"), b), rest)
+        ))
+
+# Expression-position-only substitution of `v -> k` inside a statement list (skips quotes, binders, and name slots).
+# local
+def xa_air_rt_s_subst_sym_stk(stmts, v, k):
+    w0 = xa_air_rt_s_push_tagged_rev(reverse(xa_air_rt_s_tag_form(stmts, 0, None)), [cons(sym("up"), xa_list_len(stmts))])
+    return xa_air_rt_s_subst_stk_loop(w0, None, v, k)
+
+# Stack machine for `xa-air-rt-s-subst-sym-stk`: `work` entries are `('down . node)`, `('lit . node)`, or `('up . n)`.
+# local
+def xa_air_rt_s_subst_stk_loop(work, vals, v, k):
+    if (work is None):
+        return head(vals)
+    else:
+        item = head(work)
+        rest = tail(work)
+        if al_eq(head(item), sym("up")):
+            r = xa_air_rt_s_pop_n(vals, tail(item), None)
+            return xa_air_rt_s_subst_stk_loop(rest, cons(head(r), tail(r)), v, k)
+        elif al_eq(head(item), sym("lit")):
+            return xa_air_rt_s_subst_stk_loop(rest, cons(tail(item), vals), v, k)
+        else:
+            nd = tail(item)
+            if al_eq(nd, v):
+                return xa_air_rt_s_subst_stk_loop(rest, cons(k, vals), v, k)
+            elif (not pairp(nd)):
+                return xa_air_rt_s_subst_stk_loop(rest, cons(nd, vals), v, k)
+            elif al_truthy(xa_air_rt_in_list_p(head(nd), [sym("quote"), sym("quasiquote"), sym("sizeof"), sym("offsetof")])):
+                return xa_air_rt_s_subst_stk_loop(rest, cons(nd, vals), v, k)
+            elif ((al_eq(head(nd), sym("let")) or al_eq(head(nd), sym("let*"))) and
+                pairp(tail(nd)) and
+                pairp(nth(1, nd))):
+                w_body = xa_air_rt_s_push_form(tail(tail(nd)), 0, cons(cons(sym("up"), xa_list_len(nd)), rest))
+                w_bnd = xa_air_rt_s_push_binds(nth(1, nd), w_body)
+                return xa_air_rt_s_subst_stk_loop(cons(cons(sym("lit"), head(nd)), w_bnd), vals, v, k)
+            else:
+                w1 = xa_air_rt_s_push_form(nd, xa_air_rt_s_subst_keep_n(head(nd)), cons(cons(sym("up"), xa_list_len(nd)), rest))
+                return xa_air_rt_s_subst_stk_loop(w1, vals, v, k)
+
+# Pops `n` values from `vals` into a list in order, returning `(list . remaining-vals)`.
+# local
+def xa_air_rt_s_pop_n(vals, n: int, acc):
+    if (n <= 0):
+        return cons(acc, vals)
+    else:
+        return xa_air_rt_s_pop_n(tail(vals), al_wrap((n - 1)), cons(head(vals), acc))
+
+# Builds the `N`-iteration unrolled statement list for `v = lo, lo+step, ..., lo+(n-1)*step` followed by `(set! v end)`.
+# local
+def xa_air_rt_s_unroll_build(prefix, v, cur: int, step: int, rem: int, acc):
+    if (rem <= 0):
+        return xa_append_fast(reverse(acc), [[sym("set!"), v, cur]])
+    else:
+        return xa_air_rt_s_unroll_build(prefix, v, (cur + step), step, al_wrap((rem - 1)), xa_rev_prepend(xa_air_rt_s_subst_sym_stk(prefix, v, cur), acc))
+
+# Fully unrolls a tiny constant-trip-count (2..8 iters) `(while (<|<= v HI) prefix... (set! v (+ v STEP)))`
+# when `fs` proves `v == LO` on entry and `prefix` is small, `v`/`HI` are unmutated, and `prefix` is exit/call/MMIO-free.
+# local
+def xa_air_rt_s_try_unroll_const(x, env, fs, brk):
+    c = nth(1, x)
+    body = tail(tail(x))
+    if (not (al_truthy(xa_air_rt_s_form_p(c, 3)) and
+        (al_eq(head(c), sym("<")) or al_eq(head(c), sym("<="))) and
+        symbolp(nth(1, c)) and
+        al_eq(xa_air_rt_s_binding(nth(1, c), env), sym("i64")) and
+        pairp(body) and
+        pairp(tail(body)) and
+        al_truthy(xa_air_rt_s_feasible_p(fs)))):
+        return None
+    else:
+        v = nth(1, c)
+        vn = symbol_to_string(v)
+        z = xa_air_rt_s_zero()
+        hi = (
+            nth(2, c)
+            if (numberp(nth(2, c)) and (not f64p(nth(2, c))))
+            else xa_air_rt_s_const_form(nth(2, c), env)
+        )
+        hi_v = xa_air_rt_s_bound(fs, vn, z)
+        lo_neg = xa_air_rt_s_bound(fs, z, vn)
+        lo = (
+            hi_v
+            if ((not (hi_v is None)) and (not (lo_neg is None)) and al_num_eq(hi_v, (0 - lo_neg)))
+            else None
+        )
+        sp = xa_air_rt_s_split_last(body, None)
+        prefix = head(sp)
+        last = tail(sp)
+        step = (
+            nth(2, nth(2, last))
+            if (al_truthy(xa_air_rt_s_form_p(last, 3)) and
+                al_eq(head(last), sym("set!")) and
+                al_eq(nth(1, last), v) and
+                al_truthy(xa_air_rt_s_form_p(nth(2, last), 3)) and
+                al_eq(head(nth(2, last)), sym("+")) and
+                al_eq(nth(1, nth(2, last)), v) and
+                numberp(nth(2, nth(2, last))) and
+                (not f64p(nth(2, nth(2, last)))))
+            else None
+        )
+        if (not ((not (lo is None)) and
+            (not (hi is None)) and
+            (not (step is None)) and
+            (step >= 1) and
+            (step <= 4096))):
+            return None
+        else:
+            inc_p = al_eq(head(c), sym("<="))
+            lim = (hi if al_truthy(inc_p) else (hi - 1))
+            ntrips = (0 if (lo > lim) else (al_div((lim - lo), step) + 1))
+            endv = (lo + (ntrips * step))
+            p_asgn = xa_air_rt_s_assigned(prefix, None)
+            if ((ntrips >= 2) and
+                (ntrips <= 8) and
+                (endv <= 2147483647) and
+                (endv >= -2147483648) and
+                (not al_truthy(xa_air_rt_in_list_p(vn, p_asgn))) and
+                (not al_truthy(xa_air_rt_s_mentions_p([nth(2, c)], xa_air_rt_s_assigned(body, None)))) and
+                al_truthy(xa_air_rt_s_unroll_body_ok_p(prefix, v, 80))):
+                unrolled = xa_air_rt_s_unroll_build(prefix, v, lo, step, ntrips, None)
+                r = xa_air_rt_s_stmts(unrolled, env, fs, brk, None, None)
+                return [cons(sym("progn"), nth(0, r)), nth(1, r), nth(2, r), nth(3, r)]
+            else:
+                return None
+
+# Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths.
+def xa_air_rt_s_while(x, env, fs, brk):
+    ur = xa_air_rt_s_try_unroll_const(x, env, fs, brk)
+    if (not (ur is None)):
+        return ur
+    else:
+        assigned = xa_air_rt_s_assigned(tail(tail(x)), None)
+        d0 = xa_sb_get_val("xa-s-depth", env)
+        depth = (0 if (d0 is None) else d0)
+        env2 = xa_sb_put("xa-s-depth", al_wrap((depth + 1)), xa_sb_put("xa-s-nover", True, env))
+        r1 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs, assigned), xa_air_rt_s_loop_cands(assigned, fs, assigned, None), brk)
+        g1 = xa_air_rt_s_guard_count([head(r1)], 0)
+        lens = (
+            None
+            if (al_num_eq(g1, 0) or (not (xa_sb_get("xa-s-nover", env) is None)))
+            else xa_air_rt_s_loop_lens(xa_air_rt_s_syms([x], None), env, fs, None)
+        )
+        if (lens is None):
             return [
-                xa_air_rt_s_emit_versioned(lens, head(r1), head(r2), fs, depth, assigned),
-                xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
-                None,
-                brk
+                xa_air_rt_s_hoist_and_invert(head(r1), nth(1, x), env, fs, assigned, depth),
+                nth(1, r1),
+                nth(2, r1),
+                nth(3, r1)
             ]
         else:
-            return [xa_air_rt_s_hoist_while(head(r1), assigned, depth), nth(1, r1), nth(2, r1), nth(3, r1)]
+            fs2 = xa_air_rt_s_nonneg_lens(lens, fs)
+            r2 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs2, assigned), xa_air_rt_s_loop_cands(assigned, fs2, assigned, None), brk)
+            if (xa_air_rt_s_guard_count([head(r2)], 0) < g1):
+                return [
+                    xa_air_rt_s_emit_versioned(lens, head(r1), head(r2), fs, depth, assigned),
+                    xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
+                    None,
+                    brk
+                ]
+            else:
+                return [
+                    xa_air_rt_s_hoist_and_invert(head(r1), nth(1, x), env, fs, assigned, depth),
+                    nth(1, r1),
+                    nth(2, r1),
+                    nth(3, r1)
+                ]
 
 # Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
 def xa_air_rt_s_lookup_struct(sname, env):

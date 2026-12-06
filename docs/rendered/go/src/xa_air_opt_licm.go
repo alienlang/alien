@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -214,6 +214,8 @@ func xaAirOptLicmPureOps() any {
 		"l.bswap",
 		"l.rotr32",
 		"l.ptr.add",
+		"l.ptr.from.i64",
+		"l.ptr.to.i64",
 		"l.sym.addr",
 		"h.const",
 	}
@@ -1351,6 +1353,62 @@ func xaAirOptLicmPreJumpP(pre any, blocks any) any {
 	}
 }
 
+// True when any instruction in list `xs` references SSA var `vn`.
+// local
+func xaAirOptLicmListUsesP(xs any, vn any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(xaAirOptLicmArgsUseP(xaAirInstArgs(alHead(xs)), vn)) {
+		return true
+	} else {
+		return xaAirOptLicmListUsesP(alTail(xs), vn)
+	}
+}
+
+// True when operand list `args` mentions SSA var `vn`.
+// local
+func xaAirOptLicmArgsUseP(args any, vn any) any {
+	if (args == nil) {
+		return nil
+	} else if (alTruthy(xaAirOptLicmVarP(alHead(args))) && alEqual(nth(1, alHead(args)), vn)) {
+		return true
+	} else {
+		return xaAirOptLicmArgsUseP(alTail(args), vn)
+	}
+}
+
+// Appends `kept` to preheader vector `pv`, placing it before a final `b1` compare that feeds `blk`'s `br` so
+// backend `cmp + br` fusion is never split by hoisted instructions.
+// local
+func xaAirOptLicmAppendPre(pv any, blk any, kept any) any {
+	n := alLen(pv)
+	tm := xaAirBlkTerm(blk)
+	brVar := func() any {
+		if ((n > 0) &&
+			(!(tm == nil)) &&
+			alEqual(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br") &&
+			pairp(xaAirTermArgs(tm)) &&
+			alTruthy(xaAirOptLicmVarP(alHead(xaAirTermArgs(tm))))) {
+			return nth(1, alHead(xaAirTermArgs(tm)))
+		} else {
+			return nil
+		}
+	}()
+	last := func() any { if (brVar == nil) { return nil }; return alVecRef(pv, alWrap((n - 1))) }()
+	ldsts := func() any { if (last == nil) { return nil }; return xaAirInstDsts(last) }()
+	keepLast := ((!(brVar == nil)) &&
+		pairp(ldsts) &&
+		(alTail(ldsts) == nil) &&
+		alEqual(nth(0, alHead(ldsts)), brVar) &&
+		alEqual(alStr(nth(1, alHead(ldsts))), "b1") &&
+		(!(alTruthy(xaAirOptLicmListUsesP(kept, brVar)))))
+	if alTruthy(keepLast) {
+		return xaAirOptLicmVecAppend(pv, 0, alWrap((n - 1)), xaAppendFast(kept, []any{last}), nil)
+	} else {
+		return xaAirOptLicmVecAppend(pv, 0, n, kept, nil)
+	}
+}
+
 // Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
 func xaAirOptLicmOne(h any, hm any, predsM any, rn any, rpo any, blocks any, blkidx any, valtbl any, gs any) any {
 	bm := alVecRef(gs, 0)
@@ -1457,7 +1515,7 @@ func xaAirOptLicmCommit(pre any, bids any, dd any, opt any, bm any, cx any, gs a
 		} else {
 			pv := alGet(bm1, pre)
 			return []any{
-				alPut(bm1, pre, xaAirOptLicmVecAppend(pv, 0, alLen(pv), us, nil)),
+				alPut(bm1, pre, xaAirOptLicmAppendPre(pv, alVecRef(alVecRef(cx, 4), pre), us)),
 				xaAirOptLicmMoveNames(names, pre, alVecRef(gs, 1)),
 				alVecRef(gs, 2),
 				cnt,

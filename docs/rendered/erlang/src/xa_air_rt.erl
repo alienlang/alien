@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_pcache/1, xa_air_rt_st_set_pcache/2, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_st_set_pcache_to/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_s_width_ty/1, xa_air_rt_s_addr/4, xa_air_rt_s_load_w/7, xa_air_rt_s_imm_fits_p/2, xa_air_rt_s_put_w/8, xa_air_rt_s_mmio_checked/6, xa_air_rt_s_mmio_load/3, xa_air_rt_s_mmio_put/3, xa_air_rt_s_call_leaf/3, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_pcache/1, xa_air_rt_st_set_pcache/2, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_st_set_pcache_to/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_s_width_ty/1, xa_air_rt_s_addr/4, xa_air_rt_s_load_w/7, xa_air_rt_s_imm_fits_p/2, xa_air_rt_s_put_w/8, xa_air_rt_s_mmio_checked/7, xa_air_rt_s_mmio_load/3, xa_air_rt_s_mmio_put/3, xa_air_rt_s_call_leaf/3, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -1733,9 +1733,14 @@ xa_air_rt_s_load_w(W, Off, Mode, Ptr, Len, Idx, St) ->
 
 %% True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
 xa_air_rt_s_imm_fits_p(Val, Vmax) ->
-    ((xa_air_v_op_tag(Val) =:= 'imm-i') andalso
-        (xa_air_v_op_arg1(Val) >= 0) andalso
-        (xa_air_v_op_arg1(Val) =< Vmax)).
+    case (xa_air_v_op_tag(Val) =:= 'imm-i') of
+        true ->
+            begin
+                K = xa_air_v_op_arg1(Val),
+                (is_number(K) andalso (not is_float(K)) andalso (K >= 0) andalso (K =< Vmax))
+            end;
+        false -> nil
+    end.
 
 %% Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
 %% Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before
@@ -1783,9 +1788,10 @@ xa_air_rt_s_put_w(W, Off, Mode, Ptr, Len, Idx, Val, St) ->
             )
     end.
 
-%% Checks both the mapping base and the byte offset for natural alignment, then bounds.
-%% Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
-xa_air_rt_s_mmio_checked(W, Len, Base, Idx, Val, St) ->
+%% Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
+%% Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
+%% offset only needs to test `base & mask`.
+xa_air_rt_s_mmio_checked(W, Mode, Len, Base, Idx, Val, St) ->
     Mask = case (W == 4) of
         true -> 3;
         false -> case (W == 8) of
@@ -1797,20 +1803,35 @@ xa_air_rt_s_mmio_checked(W, Len, Base, Idx, Val, St) ->
         true -> error("Alien-S: MMIO is not supported on wasm32");
         false -> true
     end,
-    Bits = xa_air_rt_emit1("mo_", "i64", "l.or", [Base, Idx], St),
-    Low = xa_air_rt_emit1("ma_", "i64", "l.and", [al_car(al_car(Bits)), ['imm-i', Mask]], al_cdr(Bits)),
-    Checks = al_cons(["l.ne", al_car(al_car(Low)), ['imm-i', 0]], xa_air_rt_s_idx_specs("both", Len, Idx, W)),
-    Checks_1 = case (al_truthy(Val) andalso (W == 4)) of
+    IdxAl = ((xa_air_v_op_tag(Idx) =:= 'imm-i') andalso (al_mod(xa_air_v_op_arg1(Idx), W) == 0)),
+    Low = case al_truthy(IdxAl) of
+        true -> xa_air_rt_emit1("ma_", "i64", "l.and", [Base, ['imm-i', Mask]], St);
+        false ->
+            Bits = xa_air_rt_emit1("mo_", "i64", "l.or", [Base, Idx], St),
+            xa_air_rt_emit1("ma_", "i64", "l.and", [al_car(al_car(Bits)), ['imm-i', Mask]], al_cdr(Bits))
+    end,
+    Checks = al_cons(["l.ne", al_car(al_car(Low)), ['imm-i', 0]], xa_air_rt_s_idx_specs(Mode, Len, Idx, W)),
+    Checks_1 = case (al_truthy(Val) andalso
+        (W == 4) andalso
+        (not al_truthy(xa_air_rt_s_imm_fits_p(Val, 4294967295)))) of
         true -> xa_append_fast(Checks, [["l.ugt", Val, ['imm-i', 4294967295]]]);
         false -> Checks
     end,
     xa_air_rt_s_guarded(Checks_1, al_cdr(Low)).
 
 %% Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
-xa_air_rt_s_mmio_load(W, Vals, St) ->
+xa_air_rt_s_mmio_load(Extra, Vals, St) ->
+    W = case (is_list(Extra) andalso Extra =/= []) of
+        true -> al_car(Extra);
+        false -> Extra
+    end,
+    Mode = case (is_list(Extra) andalso Extra =/= []) of
+        true -> xa_air_rt_kw_str(al_cdr(Extra));
+        false -> "both"
+    end,
     Ptr = al_car(al_nth(0, Vals)),
     Idx = al_car(al_nth(3, Vals)),
-    St1 = xa_air_rt_s_mmio_checked(W, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, nil, St),
+    St1 = xa_air_rt_s_mmio_checked(W, Mode, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, nil, St),
     Ty = xa_air_rt_s_width_ty(W),
     Ld = xa_air_rt_emit1("mv_", Ty, "l.load.vol", [['imm-type', Ty], Ptr, Idx], St1),
     case (W == 8) of
@@ -1819,11 +1840,19 @@ xa_air_rt_s_mmio_load(W, Vals, St) ->
     end.
 
 %% Issues a single volatile register write (never a read/modify/write) after validation.
-xa_air_rt_s_mmio_put(W, Vals, St) ->
+xa_air_rt_s_mmio_put(Extra, Vals, St) ->
+    W = case (is_list(Extra) andalso Extra =/= []) of
+        true -> al_car(Extra);
+        false -> Extra
+    end,
+    Mode = case (is_list(Extra) andalso Extra =/= []) of
+        true -> xa_air_rt_kw_str(al_cdr(Extra));
+        false -> "both"
+    end,
     Ptr = al_car(al_nth(0, Vals)),
     Idx = al_car(al_nth(3, Vals)),
     Val = al_car(al_nth(4, Vals)),
-    St1 = xa_air_rt_s_mmio_checked(W, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, Val, St),
+    St1 = xa_air_rt_s_mmio_checked(W, Mode, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, Val, St),
     Ty = xa_air_rt_s_width_ty(W),
     V = case (W == 8) of
         true -> al_cons(Val, St1);
@@ -4133,6 +4162,13 @@ xa_air_rt_lower_mod_groups(ModName, Target, DataList, RoutineLists) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

@@ -60,7 +60,7 @@ Alien source → AIR-H ─── legalize ──┐
 Typed Alien-S → runtime `routine` ──┘
 ```
 
-[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln#L1513) converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
+[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln#L1707) converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
 
 Typed Alien-S runtime leaves:
 
