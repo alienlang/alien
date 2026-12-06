@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 189 fns, 28 structs | 113 effectful]
-// effects: spawn=12
+// [Alien pure view (go) | 185 fns, 27 structs | 114 effectful]
+// effects: spawn=11
 package acr_grpc
 
 // Alien semantics helpers used below
@@ -151,7 +151,6 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
-func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
@@ -327,20 +326,14 @@ func codeIndex(names []AlSym, name AlSym, i int64) int64 {
 	}
 }
 
-// Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol.
-type GrpcTlsCtl interface {
-	isGrpcTlsCtl()
+// Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol (defined with
+// the split-direction TLS actors in lib/acr_grpc_tls.aln).
+type GrpcTlsCtl = gt.Grpctlsctl
+
+// Ask a TLS transport writer to send a KeyUpdate (request-peer also asks the peer to rotate its keys).
+func grpctlskeyupdate(requestPeer bool) GrpcTlsCtl {
+	return gt.grpctlskeyupdate(requestPeer)
 }
-
-type GrpcTlsKeyUpdate struct {
-	RequestPeer bool
-}
-
-func (GrpcTlsKeyUpdate) isGrpcTlsCtl() {}
-
-type GrpcTlsPeerUpdated struct{}
-
-func (GrpcTlsPeerUpdated) isGrpcTlsCtl() {}
 
 // An established TLS 1.3 ALPN h2 link: the actor-backed H2 transport, the writer's control handle,
 // and the negotiated cipher suite, ALPN protocol and peer certificate (DER, "" when none).
@@ -506,8 +499,29 @@ func makeGrpcserver(lfd int64, port int64, mgr AlPid[GsMgrMsg]) GrpcServer {
 	return GrpcServer{Lfd: lfd, Port: port, Mgr: mgr}
 }
 
+// Messages to a pooled handler watcher: run stream sid in a fresh handler actor, or cancel stream sid (0 stops
+// the watcher; a stale id is ignored).
+type GsWatchMsg interface {
+	isGsWatchMsg()
+}
+
+type GsWatchRun struct {
+	Sid int64
+	Path string
+	Req string
+	Md map[string]string
+}
+
+func (GsWatchRun) isGsWatchMsg() {}
+
+type GsWatchCancel struct {
+	Sid int64
+}
+
+func (GsWatchCancel) isGsWatchMsg() {}
+
 // Messages handled by a server connection coordinator: frames and end-of-input from its reader,
-// streamed messages and final statuses from handler actors, and the stop signal.
+// streamed messages and final statuses from handler actors, idle reports from watchers, and the stop signal.
 type GsMsg interface {
 	isGsMsg()
 }
@@ -553,6 +567,12 @@ type GsFinish struct {
 
 func (GsFinish) isGsMsg() {}
 
+type GsWatchIdle struct {
+	W AlPid[GsWatchMsg]
+}
+
+func (GsWatchIdle) isGsMsg() {}
+
 type GsStop struct{}
 
 func (GsStop) isGsMsg() {}
@@ -577,19 +597,6 @@ type GsReadAck interface {
 type GsReadNext struct{}
 
 func (GsReadNext) isGsReadAck() {}
-
-// Messages to a handler watcher: the handler finished, or the stream was cancelled.
-type GsWatchMsg interface {
-	isGsWatchMsg()
-}
-
-type GsHandlerFin struct{}
-
-func (GsHandlerFin) isGsWatchMsg() {}
-
-type GsWatchCancel struct{}
-
-func (GsWatchCancel) isGsWatchMsg() {}
 
 // Messages handled by the server manager actor that owns every live connection.
 type GsMgrMsg interface {
@@ -676,8 +683,11 @@ func makeGsstream(path string, headers map[string]string, chunks []string, recvB
 	return GsStream{Path: path, Headers: headers, Chunks: chunks, RecvBytes: recvBytes, RecvWin: recvWin, Unacked: unacked, RemoteClosed: remoteClosed, Watcher: watcher, SendWin: sendWin, RespStarted: respStarted, Out: out, OutOff: outOff, OutBytes: outBytes, Trailers: trailers, Finished: finished, Waiter: waiter, Deadline: deadline, RxAt: rxAt}
 }
 
-// Dispatch thunk of a running server: starts the method registered at path for one stream, in the
-// handler actor itself. Its !e publishes the handler capabilities, so no dispatch here is dynamic.
+// Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
+// stream's fresh handler actor. Its !e publishes the handler capabilities, so no dispatch here is dynamic. It should
+// end by tail-calling grpc-dispatch-unary or grpc-dispatch-stream: work after the final status still holds an
+// in-flight handler slot, with no stream deadline left to cancel it. A top-level function is spawned directly, so no
+// closure is copied per call.
 type GsDispatchOf = func(AlPid[GsMsg], int64, string, string, map[string]string) bool
 
 // What a running server dispatches through: a caller-supplied thunk or a route table (use-routes
@@ -694,7 +704,8 @@ func makeGsdisp(thunk GsDispatchOf, routes GrpcRoutesOf, useRoutes bool) GsDisp 
 
 // Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes (newest
 // first), progress-at the last progress event, activity its count, rx-progress the body bytes since
-// the last unit, and watchers every live handler watcher, cancelled ones included.
+// the last unit, and watchers every live handler watcher (cancelled ones included) with the stream it runs (0 once
+// its stream finished); idle holds the watchers that reported their handler gone and may take a new stream.
 type GsConn struct {
 	Tr h2.H2transport
 	Dec h2.Hpackctx
@@ -721,11 +732,12 @@ type GsConn struct {
 	ProgressAt int64
 	Activity int64
 	RxProgress int64
-	Watchers map[AlPid[GsWatchMsg]]bool
+	Watchers map[AlPid[GsWatchMsg]]int64
+	Idle []AlPid[GsWatchMsg]
 }
 
-func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, routesDispatch GsDisp, routesPaths map[string]bool, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, watchers map[AlPid[GsWatchMsg]]bool) GsConn {
-	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, Watchers: watchers}
+func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, routesDispatch GsDisp, routesPaths map[string]bool, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg]) GsConn {
+	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, Watchers: watchers, Idle: idle}
 }
 
 // Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -920,273 +932,12 @@ func gsNormOpts(o GrpcServerOpts) GrpcServerOpts {
 	)
 }
 
-// Give each authenticated requested KeyUpdate priority over the next application record.
-// local
-// !caps: (!io !actors)
-func tlsWriteOwed(fd int64, d gt.Grpctlsdir, until int64) *gt.Grpctlsdir {
-	__xar_msg := alRecvTimeout(0) // recv-match
-	if __xar_msg == nil {
-		return d
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if _, ok := __xar_m.(GrpcTlsPeerUpdated); ok {
-			next := gt.tlsWriteUpdate(fd, d, nil, until)
-			if (next == nil) {
-				return nil
-			} else {
-				return tlsWriteOwed(fd, next, until)
-			}
-		}
-		panic("non-exhaustive")
-	}
-}
-
-// Chunk a transport write into TLS records, sharing the same deadline throughout.
-// local
-// !caps: (!io !actors)
-func tlsWriteData(fd int64, d gt.Grpctlsdir, data string, off int64, until int64) *gt.Grpctlsdir {
-	if (off == alLen(data)) {
-		return d
-	} else {
-		end := gc.imin(alLen(data), alWrap((off + 16384)))
-		ready := tlsWriteOwed(fd, d, until)
-		if ((!(ready == nil)) && alTruthy(gt.tlsRecordWrite(fd, ready, 23, alSub(data, off, end), until))) {
-			return tlsWriteData(fd, gt.tlsDirNext(ready), data, end, until)
-		} else {
-			panic("non-exhaustive")
-		}
-	}
-}
-
-// Serialize all writes and close_notify. A failed or partial record write closes the socket
-// without attempting another encrypted record at that record number.
-// local
-// !caps: (!io !actors !try)
-func tlsWriterLoop(fd int64, d *gt.Grpctlsdir, closed bool) AlSym {
-	me := self()
-	__xar_msg := alRecv() // recv-match
-	if false {
-		next := func() any { if (d == nil) { return nil }; return tlsWriteData(fd, d, data, 0, gt.tlsUntil(ms)) }()
-		done := func() any { if ((d == nil) || (!(next == nil))) { return closed }; return net.acrTcpClose(fd) }()
-		if alTruthy(gt.grpcSend(
-			reply,
-			h2.h2trwriteres(me, func() any { if (next == nil) { return nil }; return alLen(data) }()),
-		)) {
-			return tlsWriterLoop(fd, next, done)
-		} else {
-			if (next == nil) {
-				_ = nil
-			} else {
-				net.acrTcpClose(fd)
-			}
-			return alSym("reply-failed")
-		}
-	}
-	if __xar_v, ok := __xar_msg.(GrpcTlsKeyUpdate); ok {
-		request := __xar_v.RequestPeer
-		_ = request
-		return tlsWriterUpdate(fd, d, closed, request)
-	}
-	if _, ok := __xar_msg.(GrpcTlsPeerUpdated); ok {
-		return tlsWriterUpdate(fd, d, closed, nil)
-	}
-	if false {
-		gt.grpcSend(reply, h2.h2trreadres(me, nil))
-		return tlsWriterLoop(fd, d, closed)
-	}
-	if false {
-		done := func() any {
-			if (d == nil) {
-				return closed
-			} else {
-				gt.tlsRecordWrite(fd, d, 21, gc.u16Be(256), gt.tlsUntil(500))
-				return net.acrTcpClose(fd)
-			}
-		}()
-		gt.grpcSend(reply, h2.h2trcloseres(me, done))
-		if alTruthy(done) {
-			return alSym("closed")
-		} else {
-			panic("TLS socket close unconfirmed")
-		}
-	}
-	return tlsWriterLoop(fd, d, closed)
-}
-
-// An explicit or peer-requested update follows the same failure-to-close rule as application writes.
-// local
-// !caps: (!io !actors !try)
-func tlsWriterUpdate(fd int64, d *gt.Grpctlsdir, closed bool, request bool) AlSym {
-	if (d == nil) {
-		return tlsWriterLoop(fd, nil, closed)
-	} else {
-		next := gt.tlsWriteUpdate(fd, d, request, gt.tlsUntil(1500))
-		return tlsWriterLoop(
-			fd,
-			next,
-			func() any { if (next == nil) { return net.acrTcpClose(fd) }; return nil }(),
-		)
-	}
-}
-
-// Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
-// queues exactly one write notification for each update_requested, never for an unrequested update.
-// local
-// !caps: (!actors !try)
-func tlsPostRead(d gt.Grpctlsdir, body string, off int64, p gt.Grpctlspost, client bool, writer AlPid[GrpcTlsCtl]) P {
-	result_2 := func() P {
-		if (off == alLen(body)) {
-			return alCons(d, p)
-		} else {
-			have := gt.grpctlspostHave(p)
-			need := gt.grpctlspostNeed(p)
-			n := gc.imin(alWrap((need - have)), alWrap((alLen(body) - off)))
-			end := alWrap((off + n))
-			parts := alCons(alSub(body, off, end), gt.grpctlspostParts(p))
-			total := alWrap((have + n))
-			if (total < need) {
-				return alCons(d, gt.makeGrpctlspost(parts, total, need))
-			} else if (need == 4) {
-				hdr := bytesConcat(reverse(parts))
-				typ := alAt(hdr, 0)
-				size := alWrap((4 + (gc.rdU32(hdr, 0) & 16777215)))
-				if ((alTruthy(client) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
-					((typ == 24) && (size == 5))) {
-					return tlsPostRead(d, body, end, gt.makeGrpctlspost([]any{hdr}, 4, size), client, writer)
-				} else {
-					panic("non-exhaustive")
-				}
-			} else {
-				msg := bytesConcat(reverse(parts))
-				empty := gt.makeGrpctlspost(nil, 0, 4)
-				if (alAt(msg, 0) == 4) {
-					if alTruthy(gt.tlsTicketOk(msg)) {
-						return tlsPostRead(d, body, end, empty, client, writer)
-					} else {
-						panic("non-exhaustive")
-					}
-				} else {
-					request := alAt(msg, 4)
-					if ((end == alLen(body)) &&
-						(request <= 1) &&
-						((request == 0) || alTruthy(gt.grpcSend(writer, GrpcTlsPeerUpdated{})))) {
-						return alCons(gt.tlsDirRotate(d), empty)
-					} else {
-						panic("non-exhaustive")
-					}
-				}
-			}
-		}
-	}()
-	alAssert(alTruthy(pair(gt.grpctlsdir, gt.grpctlspost)), "ensures")
-	return result_2
-}
-
-// Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
-// local
-// !caps: (!io !actors !try)
-func tlsReadData(fd int64, d gt.Grpctlsdir, client bool, writer AlPid[GrpcTlsCtl], until int64, p gt.Grpctlspost, budget int64) P {
-	result_2 := func() P {
-		r := func() any { if (budget > 0) { return gt.tlsRecordRead(fd, d, until) }; return nil }()
-		if (r == nil) {
-			return nil
-		} else {
-			next := gt.tlsDirNext(d)
-			typ := alHead(r)
-			body := alTail(r)
-			if (typ == 22) {
-				up := tlsPostRead(next, body, 0, p, client, writer)
-				if (up == nil) {
-					return nil
-				} else {
-					return tlsReadData(fd, alHead(up), client, writer, until, alTail(up), alWrap((budget - 1)))
-				}
-			} else if (!(gt.grpctlspostHave(p) == 0)) {
-				return nil
-			} else if ((typ == 23) && (alLen(body) > 0)) {
-				return alCons(next, body)
-			} else if (typ == 23) {
-				return tlsReadData(fd, next, client, writer, until, p, alWrap((budget - 1)))
-			} else if alEqual(body, gc.u16Be(256)) {
-				return alCons(next, "")
-			} else {
-				return nil
-			}
-		}
-	}()
-	alAssert(alTruthy(pair(gt.grpctlsdir, str)), "ensures")
-	return result_2
-}
-
-// Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor.
-// local
-// !caps: (!io !actors !try)
-func tlsReaderLoop(fd int64, d gt.Grpctlsdir, buf string, client bool, writer AlPid[GrpcTlsCtl]) AlSym {
-	me := self()
-	__xar_msg := alRecv() // recv-match
-	if false {
-		r := func() any { if (alLen(buf) > 0) { return alCons(d, buf) }; return tlsReadData(fd, d, client, writer, gt.tlsUntil(ms), gt.makeGrpctlspost(nil, 0, 4), 32) }()
-		if ((r == nil) || (alLen(alTail(r)) == 0)) {
-			gt.grpcSend(reply, h2.h2trreadres(me, func() any { if (r == nil) { return nil }; return "" }()))
-			return alSym("input-ended")
-		} else {
-			data := alTail(r)
-			n := alLen(data)
-			take := func() any { if (maxBytes > 0) { return gc.imin(n, maxBytes) }; return n }()
-			if alTruthy(gt.grpcSend(reply, h2.h2trreadres(me, alSub(data, 0, take)))) {
-				return tlsReaderLoop(fd, alHead(r), alSub(data, take, n), client, writer)
-			} else {
-				return alSym("reply-failed")
-			}
-		}
-	}
-	if false {
-		gt.grpcSend(reply, h2.h2trcloseres(me, true))
-		return alSym("closed")
-	}
-	if false {
-		gt.grpcSend(reply, h2.h2trwriteres(me, nil))
-		return tlsReaderLoop(fd, d, buf, client, writer)
-	}
-	return tlsReaderLoop(fd, d, buf, client, writer)
-}
-
-// Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
-// structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
-// local
-// !caps: (!io !actors !try)
-func tlsSplit(conn tls.Tlsconnection) struct{ Head h2.H2transport; Tail AlPid[GrpcTlsCtl] } {
-	_ = conn
-	if false {
-		c := gt.makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2))
-		s := gt.makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2))
-		out := func() any { if alTruthy(client) { return c }; return s }()
-		in := func() any { if alTruthy(client) { return s }; return c }()
-		wp := spawn(
-			func() any {
-				return tlsWriterLoop(fd, out, nil)
-			},
-			nil,
-		)
-		var wCmd AlPid[h2.H2transportcmd] = wp
-		var wCtl AlPid[GrpcTlsCtl] = wp
-		var rCmd AlPid[h2.H2transportcmd] = spawn(
-			func() any {
-				return tlsReaderLoop(fd, in, "", client, wCtl)
-			},
-			nil,
-		)
-		return alCons(h2.h2actortransport(rCmd, wCmd), wCtl)
-	}
-	panic("non-exhaustive")
-}
-
 // Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
 // cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
 // !caps: (!io !actors !try)
 func grpcH2TlsTransport(conn tls.Tlsconnection) *h2.H2transport {
 	if (alEqual(tls.acrTlsAlpn(conn), "h2") && (!alTruthy(tls.acrTlsUpdateOwed(conn)))) {
-		return alHead(tlsSplit(conn))
+		return alHead(gt.tlsSplit(conn))
 	} else {
 		_ = conn
 		if false {
@@ -1208,7 +959,7 @@ func tlsLink(conn *tls.Tlsconnection) *GrpcTlsLink {
 		tls.acrTlsClose(conn)
 		return nil
 	} else {
-		sp := tlsSplit(conn)
+		sp := gt.tlsSplit(conn)
 		return makeGrpctlslink(
 			alHead(sp),
 			alTail(sp),
@@ -1236,7 +987,7 @@ func grpcH2ConnectTls(host string, port int64, sni string, opts map[AlSym]string
 // Ask a TLS link's writer to send a KeyUpdate (request-peer also asks the peer to rotate its keys).
 // !caps: !actors
 func grpcH2TlsRekey(ctl AlPid[GrpcTlsCtl], requestPeer bool) bool {
-	send(ctl, GrpcTlsKeyUpdate{RequestPeer: requestPeer})
+	send(ctl, gt.grpctlskeyupdate(requestPeer))
 	return true
 }
 
@@ -1367,27 +1118,6 @@ func gsPush(st GsConn, wire string) GsConn {
 	return gsconnWithWbuf(st, alCons(wire, gsconnWbuf(st)))
 }
 
-// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
-// local
-func gsHeaderFrames(sid int64, block string, off int64, maxFrame int64, es bool, first bool, acc []string) string {
-	n := alLen(block)
-	take := gc.imin(alWrap((n - off)), maxFrame)
-	last := (alWrap((off + take)) >= n)
-	flags := (func() any { if (alTruthy(first) && alTruthy(es)) { return 1 }; return 0 }() | func() any { if alTruthy(last) { return 4 }; return 0 }())
-	frame := h2.acrH2EncodeFrame(
-		func() any { if alTruthy(first) { return 1 }; return 9 }(),
-		flags,
-		sid,
-		alSub(block, off, alWrap((off + take))),
-	)
-	acc1 := alCons(frame, acc)
-	if alTruthy(last) {
-		return bytesConcat(reverse(acc1))
-	} else {
-		return gsHeaderFrames(sid, block, alWrap((off + take)), maxFrame, es, nil, acc1)
-	}
-}
-
 // HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames.
 // local
 // !caps: !e
@@ -1395,31 +1125,8 @@ func gsEmitHeaders(st GsConn, sid int64, pairs []struct{ Head string; Tail strin
 	enc := h2.acrH2HpackEncode(gsconnEnc(st), pairs, true)
 	return gsPush(
 		gsconnWithEnc(st, alTail(enc)),
-		gsHeaderFrames(sid, alHead(enc), 0, gsconnPeerMaxFrame(st), es, true, nil),
+		gc.headerFrames(sid, alHead(enc), 0, gsconnPeerMaxFrame(st), es, true, nil),
 	)
-}
-
-// Validated custom trailer pairs from handler metadata (same rules as client metadata).
-// local
-func gsCustomPairs(md map[string]string) []struct{ Head string; Tail string } {
-	return gc.mdToWire(md, mapKeys(md), nil)
-}
-
-// Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata.
-// local
-func gsStatusPairs(status int64, message string, md map[string]string) []struct{ Head string; Tail string } {
-	base := func() any { if (alLen(message) == 0) { return []any{alCons("grpc-status", alStr(status))} }; return []any{alCons("grpc-status", alStr(status)), alCons("grpc-message", grpcPctEncode(message))} }()
-	return append(base, gsCustomPairs(md))
-}
-
-// Initial response header pairs for a gRPC response.
-// local
-func gsRespPairs() []struct{ Head string; Tail string } {
-	return []any{
-		alCons(":status", "200"),
-		alCons("content-type", "application/grpc"),
-		alCons("grpc-accept-encoding", "identity"),
-	}
 }
 
 // Tell a waiting streaming handler whether its emit succeeded.
@@ -1447,7 +1154,7 @@ func gsDrop(st GsConn, sid int64) GsConn {
 		if (w == nil) {
 			_ = nil
 		} else {
-			send(w, GsWatchCancel{})
+			send(w, GsWatchCancel{Sid: sid})
 		}
 		gsAck(gsstreamWaiter(s), nil)
 		return gsconnWithStreams(st, alDel(ss, sid))
@@ -1477,7 +1184,7 @@ func gsHttpError(st GsConn, sid int64, status int64) GsConn {
 // local
 // !caps: !e
 func gsTrailersOnly(st GsConn, sid int64, status int64, message string, md map[string]string) GsConn {
-	return gsEmitHeaders(st, sid, append(gsRespPairs(), gsStatusPairs(status, message, md)), true)
+	return gsEmitHeaders(st, sid, append(gc.respPairs(), gc.statusPairs(status, message, md)), true)
 }
 
 // Reject a new stream before its body: answer with a trailers-only status, and when the client is
@@ -1661,7 +1368,7 @@ func gsSendableP(st GsConn, ks []int64) bool {
 // local
 // !caps: !e
 func gsQueueMsg(st GsConn, sid int64, s GsStream, wire string) GsConn {
-	st1 := func() any { if alTruthy(gsstreamRespStarted(s)) { return st }; return gsEmitHeaders(st, sid, gsRespPairs(), nil) }()
+	st1 := func() any { if alTruthy(gsstreamRespStarted(s)) { return st }; return gsEmitHeaders(st, sid, gc.respPairs(), nil) }()
 	s1 := makeGsstream(
 		gsstreamPath(s),
 		gsstreamHeaders(s),
@@ -1764,7 +1471,7 @@ func gsOnFinish(st GsConn, sid int64, status int64, message string, payload stri
 				gsPut(
 					st1,
 					sid,
-					gsstreamWithFinished(gsstreamWithTrailers(s1, gsStatusPairs(status1, message1, md)), true),
+					gsstreamWithFinished(gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)), true),
 				),
 			)
 		}
@@ -1870,17 +1577,6 @@ func gsNoDispatch(coord AlPid[GsMsg], sid int64, path string, req string, md map
 	return nil
 }
 
-// Start the method a dispatch source names for stream sid, in the handler actor itself.
-// local
-// !caps: (!io !actors !e)
-func gsRunDisp(disp GsDisp, coord AlPid[GsMsg], sid int64, path string, req string, md map[string]string) bool {
-	if alTruthy(gsdispUseRoutes(disp)) {
-		return gsRunHandler(coord, sid, gsdispRoutes(disp), path, req, md)
-	} else {
-		return gsdispThunk(disp)(coord, sid, path, req, md)
-	}
-}
-
 // Kill the handler and exit only once it is really gone (a handler in dirty I/O dies late), so the
 // watcher's exit, which frees the coordinator's in-flight slot, never precedes the handler's.
 // local
@@ -1901,16 +1597,22 @@ func gsKillHandler(hp AlPid[GsAck]) AlSym {
 	panic("non-exhaustive")
 }
 
-// Translate handler crashes and cancel the handler if its stream or coordinator goes away.
+// Supervise the fresh handler of stream sid: kill it when the stream is cancelled or the coordinator exits.
+// Once it is gone, report the watcher idle after a normal exit (its final status was sent first), or report
+// any other exit as a crash and exit.
 // local
-// !caps: (!actors !try)
-func gsWatch(coord AlPid[GsMsg], sid int64, hp AlPid[GsAck]) AlSym {
+// !caps: (!io !actors !e !try)
+func gsWatch(coord AlPid[GsMsg], dispatch GsDisp, sid int64, hp AlPid[GsAck]) AlSym {
 	__xar_msg := alRecv() // recv-match
-	if _, ok := __xar_msg.(GsHandlerFin); ok {
-		return alSym("done")
+	if __xar_v, ok := __xar_msg.(GsWatchCancel); ok {
+		c := __xar_v.Sid
+		_ = c
+		if ((c == sid) || (c == 0)) {
+			return gsKillHandler(hp)
+		}
 	}
 	if _, ok := __xar_msg.(GsWatchCancel); ok {
-		return gsKillHandler(hp)
+		return gsWatch(coord, dispatch, sid, hp)
 	}
 	if (alIsPair(__xar_msg) &&
 		(alHead(__xar_msg) == alSym("down")) &&
@@ -1928,42 +1630,208 @@ func gsWatch(coord AlPid[GsMsg], sid int64, hp AlPid[GsAck]) AlSym {
 			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
 		p := alHead(alTail(__xar_msg))
 		_ = p
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
 		if alEqual(p, hp) {
-			if alTruthy(gt.grpcSend(
-				coord,
-				GsFinish{Sid: sid, Status: 2, Message: "handler crashed", Payload: "", Unary: nil, Trailers: map[any]any{}},
-			)) {
-				_ = nil
+			if (!(alEq(reason, alSym("normal")))) {
+				if alTruthy(gt.grpcSend(
+					coord,
+					GsFinish{Sid: sid, Status: 2, Message: "handler crashed", Payload: "", Unary: nil, Trailers: map[any]any{}},
+				)) {
+					_ = nil
+				} else {
+					sup.exitActor(coord, alSym("kill"))
+				}
+				return alSym("crashed")
+			} else if alTruthy(gt.grpcSend(coord, GsWatchIdle{W: self()})) {
+				return gsWatchIdle(coord, dispatch)
 			} else {
 				sup.exitActor(coord, alSym("kill"))
+				return alSym("crashed")
 			}
-			return alSym("crashed")
 		}
 	}
 	panic("non-exhaustive")
 }
 
-// Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid.
+// An idle pooled watcher: run the next stream in a fresh handler actor (so no mailbox, link or monitor of one
+// call reaches the next), or exit when stopped or when the coordinator exits.
 // local
 // !caps: (!io !actors !e !try)
-func gsSpawnHandler(coord AlPid[GsMsg], sid int64, dispatch GsDisp, path string, req string, md map[string]string) AlPid[GsWatchMsg] {
+func gsWatchIdle(coord AlPid[GsMsg], dispatch GsDisp) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(GsWatchRun); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		path := __xar_v.Path
+		_ = path
+		req := __xar_v.Req
+		_ = req
+		md := __xar_v.Md
+		_ = md
+		hp := gsSpawnHandler(coord, dispatch, sid, path, req, md)
+		monitor(hp)
+		return gsWatch(coord, dispatch, sid, hp)
+	}
+	if __xar_v, ok := __xar_msg.(GsWatchCancel); ok {
+		c := __xar_v.Sid
+		_ = c
+		if (c == 0) {
+			return alSym("stopped")
+		}
+	}
+	if _, ok := __xar_msg.(GsWatchCancel); ok {
+		return gsWatchIdle(coord, dispatch)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		if alEqual(p, coord) {
+			return alSym("coordinator-down")
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Spawn a dispatch thunk as the entry of a fresh handler actor with plain arguments: a top-level function is
+// spawned without copying any closure (a capturing lambda still has its captures copied).
+// local
+// !caps: (!io !actors !e)
+func gsSpawnThunk(thunk GsDispatchOf, coord AlPid[GsMsg], sid int64, path string, req string, md map[string]string) AlPid[GsAck] {
+	return spawn(thunk, []any{coord, sid, path, req, md})
+}
+
+// Spawn the fresh handler actor of one stream: the server's dispatch thunk itself, or a closure over its route
+// table (spawning a closure copies what it captures). Watchers run no user code.
+// local
+// !caps: (!io !actors !e !try)
+func gsSpawnHandler(coord AlPid[GsMsg], disp GsDisp, sid int64, path string, req string, md map[string]string) AlPid[GsAck] {
+	if alTruthy(gsdispUseRoutes(disp)) {
+		routes := gsdispRoutes(disp)
+		return spawn(
+			func() any {
+				return gsRunHandler(coord, sid, routes, path, req, md)
+			},
+			nil,
+		)
+	} else {
+		return gsSpawnThunk(gsdispThunk(disp), coord, sid, path, req, md)
+	}
+}
+
+// Spawn a pooled watcher. Watchers outlive their streams (only their handlers are per call), so a busy
+// connection spawns one actor per RPC rather than two.
+// local
+// !caps: (!io !actors !e !try)
+func gsSpawnWatcher(coord AlPid[GsMsg], dispatch GsDisp) AlPid[GsWatchMsg] {
 	return spawn(
 		func() any {
-			var wme AlPid[GsWatchMsg] = self()
-			var hp AlPid[GsAck] = spawn(
-				func() any {
-					gsRunDisp(dispatch, coord, sid, path, req, md)
-					send(wme, GsHandlerFin{})
-					return alSym("done")
-				},
-				nil,
-			)
-			monitor(hp)
 			monitor(coord)
-			return gsWatch(coord, sid, hp)
+			return gsWatchIdle(coord, dispatch)
 		},
 		nil,
 	)
+}
+
+// Idle watchers a connection keeps for reuse (never more than max-streams); a watcher reporting idle past this
+// bound is stopped.
+// local
+func gsPoolCap() int64 {
+	return 64
+}
+
+// Live watchers that are not idle: running a handler, finishing one, or being cancelled.
+// local
+// !caps: !e
+func gsBusyHandlers(st GsConn) int64 {
+	return alWrap((alLen(gsconnWatchers(st)) - alLen(gsconnIdle(st))))
+}
+
+// Run stream sid through an idle watcher, or a new monitored one, and record it on the stream.
+// local
+// !caps: (!io !actors !e !try)
+func gsStartHandler(st GsConn, sid int64, s0 GsStream, req string, md map[string]string) GsConn {
+	idle := gsconnIdle(st)
+	var w AlPid[GsWatchMsg] = func() any { if (idle == nil) { return gsSpawnWatcher(self(), gsconnRoutesDispatch(st)) }; return alHead(idle) }()
+	if (idle == nil) {
+		monitor(w)
+	}
+	send(w, GsWatchRun{Sid: sid, Path: gsstreamPath(s0), Req: req, Md: md})
+	return gsPut(
+		gsBump(
+			gsconnWithWatchers(
+				gsconnWithIdle(st, func() any { if (idle == nil) { return idle }; return alTail(idle) }()),
+				alPut(gsconnWatchers(st), w, sid),
+			),
+		),
+		sid,
+		gsstreamWithWatcher(s0, w),
+	)
+}
+
+// Unlink watcher w from stream sid, if the stream still names it, so completing or dropping the stream no
+// longer cancels a watcher whose handler already finished.
+// local
+// !caps: !e
+func gsDetach(st GsConn, sid int64, w AlPid[GsWatchMsg]) GsConn {
+	s := alMapGetOr(gsconnStreams(st), sid, nil)
+	if ((s == nil) || (!(alEqual(gsstreamWatcher(s), w)))) {
+		return st
+	} else {
+		return gsPut(st, sid, gsstreamWithWatcher(s, nil))
+	}
+}
+
+// A handler reported stream sid's final status: unlink the stream's watcher first (it reports idle once the
+// handler is gone).
+// local
+// !caps: !e
+func gsFinishedBy(st GsConn, sid int64) GsConn {
+	s := alMapGetOr(gsconnStreams(st), sid, nil)
+	w := func() any { if (s == nil) { return nil }; return gsstreamWatcher(s) }()
+	if ((w == nil) || (!(alEqual(alMapGetOr(gsconnWatchers(st), w, 0), sid)))) {
+		return st
+	} else {
+		return gsDetach(gsconnWithWatchers(st, alPut(gsconnWatchers(st), w, 0)), sid, w)
+	}
+}
+
+// A watcher's handler exited normally: fail its stream if no final status arrived first (a handler that ended
+// itself early), then pool the watcher, or stop it past the pool bound.
+// local
+// !caps: (!actors !e)
+func gsWatcherIdle(st GsConn, w AlPid[GsWatchMsg]) GsConn {
+	sid := alMapGetOr(gsconnWatchers(st), w, -1)
+	if (sid < 0) {
+		return st
+	} else {
+		s := alMapGetOr(gsconnStreams(st), sid, nil)
+		st0 := gsconnWithWatchers(st, alPut(gsconnWatchers(st), w, 0))
+		st1 := func() any {
+			if ((s == nil) || (!(alEqual(gsstreamWatcher(s), w)))) {
+				return st0
+			} else {
+				return gsOnFinish(
+					gsDetach(st0, sid, w),
+					sid,
+					2,
+					"handler exited without a status",
+					"",
+					nil,
+					map[any]any{},
+				)
+			}
+		}()
+		if (alLen(gsconnIdle(st1)) >= gc.imin(gsPoolCap(), grpcserveroptsMaxStreams(gsconnOpts(st1)))) {
+			send(w, GsWatchCancel{Sid: 0})
+			return st1
+		} else {
+			return gsconnWithIdle(st1, alCons(w, gsconnIdle(st1)))
+		}
+	}
 }
 
 // Handler metadata: request headers with "-bin" values decoded, client-sent grpc-peer-cert-bin
@@ -2022,7 +1890,7 @@ func gsExpire(st GsConn, sid int64, s GsStream) GsConn {
 	} else if (gsstreamOutOff(s) > 0) {
 		return gsReset(st, sid, 8)
 	} else {
-		return gsDrop(gsEmitHeaders(st, sid, gsStatusPairs(4, "deadline exceeded", map[any]any{}), true), sid)
+		return gsDrop(gsEmitHeaders(st, sid, gc.statusPairs(4, "deadline exceeded", map[any]any{}), true), sid)
 	}
 }
 
@@ -2060,27 +1928,14 @@ func gsDispatchBody(st GsConn, sid int64, s0 GsStream, body string) GsConn {
 				gsTrailersOnly(st, sid, 8, "request exceeds max receive message size", map[any]any{}),
 				sid,
 			)
-		} else if (alLen(gsconnWatchers(st)) >= grpcserveroptsMaxStreams(gsconnOpts(st))) {
+		} else if (gsBusyHandlers(st) >= grpcserveroptsMaxStreams(gsconnOpts(st))) {
 			return gsDrop(gsTrailersOnly(st, sid, 14, "too many in-flight handlers", map[any]any{}), sid)
 		} else {
 			md := gsHandlerMd(st, gsstreamHeaders(s0))
 			if alTruthy(gsExpiredP(s0, net.acrMonotonicNs())) {
 				return gsExpire(st, sid, s0)
 			} else {
-				w := gsSpawnHandler(
-					self(),
-					sid,
-					gsconnRoutesDispatch(st),
-					gsstreamPath(s0),
-					pb.grpcframePayload(alHead(frames)),
-					md,
-				)
-				monitor(w)
-				return gsPut(
-					gsBump(gsconnWithWatchers(st, alPut(gsconnWatchers(st), w, true))),
-					sid,
-					gsstreamWithWatcher(s0, w),
-				)
+				return gsStartHandler(st, sid, s0, pb.grpcframePayload(alHead(frames)), md)
 			}
 		}
 	}
@@ -2196,7 +2051,7 @@ func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *G
 			if alTruthy(gsconnGoawayIn(st2)) {
 				return gsPush(st2, h2.acrH2FrameRstStream(sid, 7))
 			} else if ((alLen(gsconnStreams(st2)) >= grpcserveroptsMaxStreams(gsconnOpts(st2))) ||
-				(alLen(gsconnWatchers(st2)) >= grpcserveroptsMaxStreams(gsconnOpts(st2)))) {
+				(gsBusyHandlers(st2) >= grpcserveroptsMaxStreams(gsconnOpts(st2)))) {
 				return gsPush(st2, h2.acrH2FrameRstStream(sid, 7))
 			} else {
 				return gsOpenStream(st2, sid, pairs, es, atNs)
@@ -2581,12 +2436,25 @@ func gsWriteOut(st GsConn) bool {
 	)
 }
 
-// Tear the connection down: cancel handlers and close the transport exactly once.
+// Tear the connection down: cancel handlers, stop idle watchers and close the transport exactly once.
 // local
 // !caps: (!io !actors !try !e)
 func gsShutdown(st GsConn) bool {
 	gsCancelAll(st, mapKeys(gsconnStreams(st)))
+	gsStopIdle(gsconnIdle(st))
 	return gt.trClose(gsconnTr(st))
+}
+
+// Stop every idle pooled watcher.
+// local
+// !caps: !actors
+func gsStopIdle(ws []AlPid[GsWatchMsg]) bool {
+	if (ws == nil) {
+		return true
+	} else {
+		send(alHead(ws), GsWatchCancel{Sid: 0})
+		return gsStopIdle(alTail(ws))
+	}
 }
 
 // Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
@@ -2697,11 +2565,38 @@ func gsCancelEmit(st GsConn, sid int64, token int64) GsConn {
 	}
 }
 
-// Forget a handler watcher that exited, freeing its in-flight handler slot.
+// Forget a watcher that exited, freeing its in-flight slot. A stream it was still running fails with UNKNOWN,
+// so a stream handed to a watcher that died first never waits for its deadline.
 // local
-// !caps: !e
+// !caps: (!actors !e)
 func gsWatcherDown(st GsConn, w AlPid[GsWatchMsg]) GsConn {
-	return gsconnWithWatchers(st, alDel(gsconnWatchers(st), w))
+	if (!(alHas(gsconnWatchers(st), w))) {
+		return st
+	} else {
+		sid := alGet(gsconnWatchers(st), w)
+		st1 := gsconnWithIdle(
+			gsconnWithWatchers(st, alDel(gsconnWatchers(st), w)),
+			gsWithout(gsconnIdle(st), w, nil),
+		)
+		s := alMapGetOr(gsconnStreams(st1), sid, nil)
+		if ((s == nil) || (!(alEqual(gsstreamWatcher(s), w)))) {
+			return st1
+		} else {
+			return gsOnFinish(gsDetach(st1, sid, w), sid, 2, "handler crashed", "", nil, map[any]any{})
+		}
+	}
+}
+
+// ws without w.
+// local
+func gsWithout(ws []AlPid[GsWatchMsg], w AlPid[GsWatchMsg], acc []AlPid[GsWatchMsg]) []AlPid[GsWatchMsg] {
+	if (ws == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(ws), w) {
+		return gsWithout(alTail(ws), w, acc)
+	} else {
+		return gsWithout(alTail(ws), w, alCons(alHead(ws), acc))
+	}
 }
 
 // Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
@@ -2827,7 +2722,12 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					_ = unary
 					md := __xar_v.Trailers
 					_ = md
-					return gsOnFinish(gsCheckDeadlines(s1), sid, status, message, payload, unary, md)
+					return gsOnFinish(gsFinishedBy(gsCheckDeadlines(s1), sid), sid, status, message, payload, unary, md)
+				}
+				if __xar_v, ok := __xar_m.(GsWatchIdle); ok {
+					w := __xar_v.W
+					_ = w
+					return gsWatcherIdle(s1, w)
 				}
 				if _, ok := __xar_m.(GsStop); ok {
 					return gsFatal(s1, 0, "server shutdown")
@@ -2891,6 +2791,7 @@ func gsConnRun(tr h2.H2transport, dispatch GsDisp, paths map[string]bool, opts G
 		0,
 		0,
 		map[any]any{},
+		nil,
 	)
 	monitor(reader)
 	return gsLoop(st, reader, 0)
@@ -3529,34 +3430,6 @@ func grpcConnectTls(host string, port int64, sni string, opts map[AlSym]string) 
 	}
 }
 
-// Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
-// and validated custom metadata.
-// local
-func callHeaders(md map[string]string, timeoutMs int64) map[string]string {
-	base := map[any]any{
-		"content-type": "application/grpc",
-		"te": "trailers",
-		"user-agent": "alien-grpc/1.0",
-	}
-	b1 := func() any { if (timeoutMs > 0) { return alPut(base, "grpc-timeout", grpcFormatTimeout(timeoutMs)) }; return base }()
-	return gc.pairsToMap(gc.mdToWire(md, mapKeys(md), nil), b1)
-}
-
-// Parse a grpc-status value: a decimal code, or -1 when malformed.
-// local
-func parseStatus(s string) int64 {
-	if ((alLen(s) == 0) || (alLen(s) > 2)) {
-		return -1
-	} else {
-		v := gc.parseDigits(s, 0, alLen(s), 0)
-		if (v > 16) {
-			return -1
-		} else {
-			return v
-		}
-	}
-}
-
 // Build a failed response for paths that have neither messages nor response metadata.
 // macro
 func grpcStreamError(code any, detail any) any {
@@ -3572,7 +3445,7 @@ func interpret(res h2.H2result) GrpcStreamResponse {
 		headers := gc.mdDecode(hdrs)
 		trailers := gc.mdDecode(trl)
 		src := func() any { if ((alLen(trl) == 0) && (alLen(body) == 0)) { return hdrs }; return trl }()
-		code := parseStatus(alMapGetOr(src, "grpc-status", ""))
+		code := gc.parseStatus(alMapGetOr(src, "grpc-status", ""))
 		msg := grpcPctDecode(alMapGetOr(src, "grpc-message", ""))
 		if ((!(status == 200)) && ((code < 0) || (code == 0))) {
 			return makeGrpcstreamresponse(
@@ -3676,7 +3549,7 @@ func callH2(client h2.H2client, path string, body string, md map[string]string, 
 			client,
 			"POST",
 			path,
-			callHeaders(md, func() any { if alTruthy(timeoutP) { return left }; return 0 }()),
+			gc.callHeaders(md, func() any { if alTruthy(timeoutP) { return left }; return 0 }()),
 			body,
 			left,
 		)
@@ -3695,27 +3568,6 @@ func callH2(client h2.H2client, path string, body string, md map[string]string, 
 		}
 		return r
 	}
-}
-
-// Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
-// local
-func pathOkLoop(s string, i int64, n int64) bool {
-	if (i >= n) {
-		return true
-	} else if alTruthy(func() any {
-		c := alAt(s, i)
-		return ((c >= 33) && (c <= 126))
-	}()) {
-		return pathOkLoop(s, alWrap((i + 1)), n)
-	} else {
-		return nil
-	}
-}
-
-// True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
-// local
-func grpcPathOk(path string) bool {
-	return ((alLen(path) > 0) && (alAt(path, 0) == 47) && alTruthy(pathOkLoop(path, 0, alLen(path))))
 }
 
 // Upper bound on how long a call waits for its proxy's down notice after the reply or the deadline; the
@@ -3822,27 +3674,30 @@ func callAwait(proxy AlPid[GrpcCallReply], until int64) h2.H2result {
 	}
 }
 
+// Proxy body of one call: reply once if the result made the deadline, then exit. It is spawned with plain
+// arguments (all serializable), so no closure capture is copied for each call.
+// local
+// !caps: (!io !actors)
+func callProxy(me AlPid[GrpcCallReply], client h2.H2client, path string, body string, md map[string]string, timeoutP bool, until int64) AlSym {
+	r := callH2(client, path, body, md, timeoutP, until)
+	if (gc.msUntil(until, net.acrMonotonicNs()) > 0) {
+		send(me, GrpcCallDone{From: self(), Res: r})
+	}
+	return alSym("done")
+}
+
 // Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
 // reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
 // reply and down notice are both consumed.
 // !caps: (!io !actors)
 func grpcCallRaw(c GrpcClient, path string, body string, md map[string]string, timeoutMs int64) GrpcStreamResponse {
-	if (!alTruthy(grpcPathOk(path))) {
+	if (!alTruthy(gc.grpcPathOk(path))) {
 		return grpcStreamError(3, "invalid grpc request path")
 	} else {
 		wait := func() any { if (timeoutMs > 0) { return gc.imin(timeoutMs, 86400000) }; return 3600000 }()
 		until := alWrap((net.acrMonotonicNs() + alWrap((wait * 1000000))))
 		var me AlPid[GrpcCallReply] = self()
-		var proxy AlPid[GrpcCallReply] = spawn(
-			func() any {
-				r := callH2(grpcclientH2(c), path, body, md, (timeoutMs > 0), until)
-				if (gc.msUntil(until, net.acrMonotonicNs()) > 0) {
-					send(me, GrpcCallDone{From: self(), Res: r})
-				}
-				return alSym("done")
-			},
-			nil,
-		)
+		var proxy AlPid[GrpcCallReply] = spawn(callProxy, []any{me, grpcclientH2(c), path, body, md, (timeoutMs > 0), until})
 		monitor(proxy)
 		return interpret(callAwait(proxy, until))
 	}

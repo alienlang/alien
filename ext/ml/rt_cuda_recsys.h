@@ -1609,7 +1609,11 @@ static int rt_cuda_ext_dispatch(RtState *st, const char *verb, char **toks, int 
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CGRAPH_RUN sync must be 0 or 1"); return -1;
         }
         if (ntoks >= 6 && !rt_parse_int(toks[5], &repeat)) { strcpy(errcode, "ERR_PARSE"); return -1; }
-        return rt_cgraph_run(st, gid, do_sync != 0, repeat, !many, errcode, errbuf, errsz) ? 1 : -1;
+        if (!rt_p2p_ar_check_poison(st, errcode, errbuf, errsz)) return -1;
+        if (!rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, errsz)) return -1;
+        if (!rt_cgraph_run(st, gid, do_sync != 0, repeat, !many, errcode, errbuf, errsz)) return -1;
+        if (do_sync != 0) rt_p2p_ar_on_stream_sync(st->cu.stream);
+        return rt_p2p_ar_check_poison(st, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "CGRAPH_FREE") == 0) {
         int gid = 0;

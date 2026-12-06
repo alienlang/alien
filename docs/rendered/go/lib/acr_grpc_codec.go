@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 1 structs | 0 effectful]
+// [Alien pure view (go) | 65 fns, 1 structs | 0 effectful]
 package acr_grpc_codec
 
 // Alien semantics helpers used below
@@ -142,7 +142,7 @@ func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
 // module acr_grpc_codec
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // import acr_h2 as h2
 
@@ -904,5 +904,87 @@ func chunksLen(xs []string, acc int64) int64 {
 	} else {
 		return chunksLen(alTail(xs), alWrap((acc + alLen(alHead(xs)))))
 	}
+}
+
+// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
+func headerFrames(sid int64, block string, off int64, maxFrame int64, es bool, first bool, acc []string) string {
+	n := alLen(block)
+	take := imin(alWrap((n - off)), maxFrame)
+	last := (alWrap((off + take)) >= n)
+	flags := (func() any { if (alTruthy(first) && alTruthy(es)) { return 1 }; return 0 }() | func() any { if alTruthy(last) { return 4 }; return 0 }())
+	frame := h2.acrH2EncodeFrame(
+		func() any { if alTruthy(first) { return 1 }; return 9 }(),
+		flags,
+		sid,
+		alSub(block, off, alWrap((off + take))),
+	)
+	acc1 := alCons(frame, acc)
+	if alTruthy(last) {
+		return bytesConcat(reverse(acc1))
+	} else {
+		return headerFrames(sid, block, alWrap((off + take)), maxFrame, es, nil, acc1)
+	}
+}
+
+// Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and validated custom
+// metadata (the same rules as client metadata).
+func statusPairs(status int64, message string, md map[string]string) []struct{ Head string; Tail string } {
+	base := func() any { if (alLen(message) == 0) { return []any{alCons("grpc-status", alStr(status))} }; return []any{alCons("grpc-status", alStr(status)), alCons("grpc-message", grpcPctEncode(message))} }()
+	return append(base, mdToWire(md, mapKeys(md), nil))
+}
+
+// Initial response header pairs for a gRPC response.
+func respPairs() []struct{ Head string; Tail string } {
+	return []any{
+		alCons(":status", "200"),
+		alCons("content-type", "application/grpc"),
+		alCons("grpc-accept-encoding", "identity"),
+	}
+}
+
+// Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
+// and validated custom metadata.
+func callHeaders(md map[string]string, timeoutMs int64) map[string]string {
+	base := map[any]any{
+		"content-type": "application/grpc",
+		"te": "trailers",
+		"user-agent": "alien-grpc/1.0",
+	}
+	b1 := func() any { if (timeoutMs > 0) { return alPut(base, "grpc-timeout", grpcFormatTimeout(timeoutMs)) }; return base }()
+	return pairsToMap(mdToWire(md, mapKeys(md), nil), b1)
+}
+
+// Parse a grpc-status value: a decimal code, or -1 when malformed.
+func parseStatus(s string) int64 {
+	if ((alLen(s) == 0) || (alLen(s) > 2)) {
+		return -1
+	} else {
+		v := parseDigits(s, 0, alLen(s), 0)
+		if (v > 16) {
+			return -1
+		} else {
+			return v
+		}
+	}
+}
+
+// Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
+// local
+func pathOkLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c >= 33) && (c <= 126))
+	}()) {
+		return pathOkLoop(s, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
+func grpcPathOk(path string) bool {
+	return ((alLen(path) > 0) && (alAt(path, 0) == 47) && alTruthy(pathOkLoop(path, 0, alLen(path))))
 }
 

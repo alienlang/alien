@@ -1,8 +1,8 @@
 /* tests/db/fixtures/embed_c_abi_harness.c -- C-ABI contract checks for lib/exp/db/embed_c.aln
  *
  * Built by tests/db/embed_c_abi_test.aln against the --lib object and its --emit-header header (alndb.h):
- *   - size validation (R61-1): row / user counts above 33,554,432 return 0 at once with no error (unchecked, the
- *     PK, index and TAO builders grew the heap for about 20 s and failed out of memory, and every later
+ *   - size validation (R61-1): row / node counts above 33,554,432 return 0 at once with no error (unchecked, the
+ *     PK, index and AlienGraph builders grew the heap for about 20 s and failed out of memory, and every later
  *     allocating call on that thread then failed too), non-positive sizes return 0, and the smallest valid
  *     requests still compute;
  *   - probe-key exactness (R61-2): 434,337,700 PK lookups over 3 rows match the closed-form C checksum (the key
@@ -11,7 +11,7 @@
  *     "i64 overflow" error, and the next successful call clears it;
  *   - alndb_validate_transfer edges (funds, negative balances, destination overflow);
  *   - alndb_wal_crc32c against an independent bitwise CRC32C (Castagnoli, reflected);
- *   - the SQLite3-verified W1 / W2 / W3 checksums of bench/db/bench_embed_c.c and the W7 TAO checksum;
+ *   - the SQLite3-verified W1 / W2 / W3 checksums of bench/db/bench_embed_c.c and the W7 AlienGraph checksum;
  *   - 8 threads calling every export concurrently, each detaching before it exits.
  * Prints EMBED_C_ABI_HARNESS_OK and exits 0 when every check passes.
  */
@@ -68,18 +68,18 @@ static void check_sizes(void) {
     expect_ok(alndb_bench_pk_500k(I61_MAX, 1), 0, "pk rejects 2^60 - 1 rows");
     expect_ok(alndb_bench_idx_50k(EMBED_MAX_ROWS + 1, 1), 0, "idx rejects 33,554,433 rows");
     expect_ok(alndb_bench_idx_50k(big, 1), 0, "idx rejects 2^40 rows");
-    expect_ok(alndb_bench_tao_200k(EMBED_MAX_ROWS + 1, 1), 0, "tao rejects 33,554,433 users");
-    expect_ok(alndb_bench_tao_200k(big, 1), 0, "tao rejects 2^40 users");
+    expect_ok(alndb_bench_graph_200k(EMBED_MAX_ROWS + 1, 1), 0, "graph rejects 33,554,433 nodes");
+    expect_ok(alndb_bench_graph_200k(big, 1), 0, "graph rejects 2^40 nodes");
     expect_ok(alndb_query_sum_ge(EMBED_MAX_ROWS + 1, 0), 0, "sum_ge rejects 33,554,433 rows");
     expect_ok(alndb_bench_agg_ge(EMBED_MAX_ROWS + 1, 0, 1), 0, "agg rejects 33,554,433 rows");
     expect_ok(alndb_bench_pk_500k(0, 1), 0, "pk rejects 0 rows");
     expect_ok(alndb_bench_pk_500k(1, -1), 0, "pk rejects -1 lookups");
     expect_ok(alndb_bench_idx_50k(-5, 1), 0, "idx rejects -5 rows");
-    expect_ok(alndb_bench_tao_200k(1, 0), 0, "tao rejects 0 edges");
+    expect_ok(alndb_bench_graph_200k(1, 0), 0, "graph rejects 0 edges");
     expect_ok(alndb_bench_agg_ge(1, 0, 0), 0, "agg rejects 0 iterations");
-    /* Smallest valid requests: balance(0) = 13; one TAO user holds 20 edges (T1 13 + T3 20). */
+    /* Smallest valid requests: balance(0) = 13; one AlienGraph node holds 20 edges (G1 13 + G3 20). */
     expect_ok(alndb_bench_pk_500k(1, 1), 13, "pk 1 row x 1 lookup");
-    expect_ok(alndb_bench_tao_200k(1, 1), 33, "tao 1 user x 1 edge");
+    expect_ok(alndb_bench_graph_200k(1, 1), 33, "graph 1 node x 1 edge");
     expect_ok(alndb_query_sum_ge(1, 0), 13, "sum_ge 1 row");
     expect_ok(alndb_bench_agg_ge(1, 0, 2), 26, "agg 1 row x 2 scans");
 }
@@ -122,16 +122,16 @@ static void check_crc(void) {
     expect_ok(alndb_wal_crc32c(-1), 0, "crc rejects -1 bytes");
 }
 
-/* The checksums bench/db/bench_embed_c.c verifies against SQLite3 (W1, W2, W3) and its W7 TAO checksum. */
+/* The checksums bench/db/bench_embed_c.c verifies against SQLite3 (W1, W2, W3) and its W7 AlienGraph checksum. */
 static void check_golden(void) {
     expect_ok(alndb_bench_pk_500k(50000, 500000), INT64_C(24997750000), "W1 pk 50k rows x 500k lookups");
     expect_ok(alndb_bench_idx_50k(50000, 50000), INT64_C(2499075000), "W2 idx 50k rows x 50k queries");
     expect_ok(alndb_bench_agg_ge(50000, 50000, 20), INT64_C(37493998820), "W3 agg 50k rows x 20 scans");
-    expect_ok(alndb_bench_tao_200k(10000, 200000), INT64_C(12500450000), "W7 tao 10k users x 200k edges");
+    expect_ok(alndb_bench_graph_200k(10000, 200000), INT64_C(12500450000), "W7 graph 10k nodes x 200k edges");
 }
 
 typedef struct {
-    int64_t pk, idx, tao, agg, crc;
+    int64_t pk, idx, graph, agg, crc;
 } Refs;
 
 static Refs g_refs;
@@ -142,7 +142,7 @@ static void *worker(void *arg) {
     for (int k = 0; k < THREAD_ITERS; ++k) {
         if (alndb_bench_pk_500k(5000, 20000) != g_refs.pk) (*bad)++;
         if (alndb_bench_idx_50k(5000, 5000) != g_refs.idx) (*bad)++;
-        if (alndb_bench_tao_200k(1000, 4000) != g_refs.tao) (*bad)++;
+        if (alndb_bench_graph_200k(1000, 4000) != g_refs.graph) (*bad)++;
         if (alndb_bench_agg_ge(5000, 50000, 3) != g_refs.agg) (*bad)++;
         if (alndb_wal_crc32c(4096) != g_refs.crc) (*bad)++;
         if (alndb_validate_transfer(1000, 500, 300) != 1) (*bad)++;
@@ -156,7 +156,7 @@ static void *worker(void *arg) {
 static void check_threads(void) {
     g_refs.pk = alndb_bench_pk_500k(5000, 20000);
     g_refs.idx = alndb_bench_idx_50k(5000, 5000);
-    g_refs.tao = alndb_bench_tao_200k(1000, 4000);
+    g_refs.graph = alndb_bench_graph_200k(1000, 4000);
     g_refs.agg = alndb_bench_agg_ge(5000, 50000, 3);
     g_refs.crc = alndb_wal_crc32c(4096);
     pthread_t th[N_THREADS];
