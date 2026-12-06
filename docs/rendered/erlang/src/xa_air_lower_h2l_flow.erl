@@ -662,8 +662,8 @@ xa_air_h2l_is_f64_consumer_op_p(Op, Args, Dsts, Attrs, Valtbl) ->
         end
     end.
 
-%% Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, or a
-%% typed `f64-vec` element read) eligible for box elision.
+%% Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
+%% typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
 xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Kmap) ->
     case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
         true -> nil;
@@ -709,9 +709,12 @@ xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Km
                                 true -> true;
                                 false -> case al_truthy(xa_air_h2l_tvec_float_p(xa_air_h2l_tvec_ref_kind(Cname, Args, OrigArgs, Dsts, Attrs, Kmap, Valtbl))) of
                                     true -> true;
-                                    false -> case al_truthy(xa_air_h2l_word_f64_p(Cname, Args, Valtbl)) of
+                                    false -> case al_truthy(xa_air_h2l_f64v_red_p(Cname, Args, al_nth(0, al_car(Dsts)), Valtbl)) of
                                         true -> true;
-                                        false -> nil
+                                        false -> case al_truthy(xa_air_h2l_word_f64_p(Cname, Args, Valtbl)) of
+                                            true -> true;
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end

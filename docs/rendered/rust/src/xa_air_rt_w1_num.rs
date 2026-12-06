@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5596,11 +5596,289 @@ fn xa_air_rt_w1n_flt_routines() -> Val {
     xa_append_fast(xa_air_rt_w1n_flt_part_1(), __th_9)
 }
 
+/// Raw-f64 reductions of `f64-vec-sum` and `f64-vec-dot` (the boxed rt_b_f64_vec_sum / rt_b_f64_vec_dot box these
+/// results): the exact kind and length checks, sandbox charge and 4-chunk AVX2/FMA reduction, returned in an f64
+/// register. H2L calls them directly so a result that feeds unboxed f64 arithmetic is never boxed.
+pub fn xa_air_rt_w1n_f64v_red_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_b_f64_vec_sum_u",
+            vec![vec![sym("v"), sym("val")]],
+            sym("->"),
+            vec![sym("f64")],
+            vec![
+                sym("let"),
+                vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("v")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("w"), 7], 5],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_err_not_f64v", sym("w")],
+                        vec![sym("ret"), vec![sym("f"), 0.0]]
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("ov"), sym("i64"), vec![sym("-"), sym("w"), 5]]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("!="),
+                            vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ov")], 0], 248],
+                            56
+                        ],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_err_not_f64v", sym("w")],
+                            vec![sym("ret"), vec![sym("f"), 0.0]]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("n"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ov")], 8]],
+                            vec![sym("acc"), sym("f64"), vec![sym("f"), 0.0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                            vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), sym("n"), 1]]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("has_avx"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym(">="), sym("n"), 16384],
+                                vec![
+                                    sym("let*"),
+                                    vec![
+                                        vec![sym("ch"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("n"), 2], -8]],
+                                        vec![
+                                            sym("c0"),
+                                            sym("f64"),
+                                            vec![sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), 0, sym("ch"), sym("has_avx")]
+                                        ],
+                                        vec![
+                                            sym("c1"),
+                                            sym("f64"),
+                                            vec![sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), sym("ch"), sym("ch"), sym("has_avx")]
+                                        ],
+                                        vec![
+                                            sym("c2"),
+                                            sym("f64"),
+                                            vec![
+                                                sym("call"),
+                                                "rt_w1d_f64_sum_chunk",
+                                                sym("v"),
+                                                vec![sym("*"), sym("ch"), 2],
+                                                sym("ch"),
+                                                sym("has_avx")
+                                            ]
+                                        ],
+                                        vec![sym("s3"), sym("i64"), vec![sym("*"), sym("ch"), 3]],
+                                        vec![
+                                            sym("c3"),
+                                            sym("f64"),
+                                            vec![
+                                                sym("call"),
+                                                "rt_w1d_f64_sum_chunk",
+                                                sym("v"),
+                                                sym("s3"),
+                                                vec![sym("-"), sym("n"), sym("s3")],
+                                                sym("has_avx")
+                                            ]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("set!"),
+                                        sym("acc"),
+                                        vec![sym("fadd"), vec![sym("fadd"), sym("c0"), sym("c1")], vec![sym("fadd"), sym("c2"), sym("c3")]]
+                                    ]
+                                ],
+                                vec![
+                                    sym("set!"),
+                                    sym("acc"),
+                                    vec![sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), 0, sym("n"), sym("has_avx")]
+                                ]
+                            ]
+                        ],
+                        vec![sym("ret"), sym("acc")]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_f64_vec_dot_u",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("f64")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("wa"), sym("i64"), vec![sym("val->i64"), sym("a")]],
+                    vec![sym("wb"), sym("i64"), vec![sym("val->i64"), sym("b")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("!="), vec![sym("and"), sym("wa"), 7], 5],
+                        vec![
+                            sym("!="),
+                            vec![
+                                sym("and"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wa"), 5]], 0],
+                                248
+                            ],
+                            56
+                        ]
+                    ],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_err_not_f64v", sym("wa")],
+                        vec![sym("ret"), vec![sym("f"), 0.0]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("!="), vec![sym("and"), sym("wb"), 7], 5],
+                        vec![
+                            sym("!="),
+                            vec![
+                                sym("and"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wb"), 5]], 0],
+                                248
+                            ],
+                            56
+                        ]
+                    ],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_err_not_f64v", sym("wb")],
+                        vec![sym("ret"), vec![sym("f"), 0.0]]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![
+                            sym("na"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wa"), 5]], 8]
+                        ],
+                        vec![
+                            sym("nb"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wb"), 5]], 8]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("na"), sym("nb")],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![sym("f"), 0.0]]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                        vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), sym("na"), 1]]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("has_avx"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                            ],
+                            vec![sym("acc"), sym("f64"), vec![sym("f"), 0.0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">="), sym("na"), 16384],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![sym("ch"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("na"), 2], -8]],
+                                    vec![
+                                        sym("c0"),
+                                        sym("f64"),
+                                        vec![sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), 0, sym("ch"), sym("has_avx")]
+                                    ],
+                                    vec![
+                                        sym("c1"),
+                                        sym("f64"),
+                                        vec![sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), sym("ch"), sym("ch"), sym("has_avx")]
+                                    ],
+                                    vec![
+                                        sym("c2"),
+                                        sym("f64"),
+                                        vec![
+                                            sym("call"),
+                                            "rt_w1d_f64_dot_chunk",
+                                            sym("a"),
+                                            sym("b"),
+                                            vec![sym("*"), sym("ch"), 2],
+                                            sym("ch"),
+                                            sym("has_avx")
+                                        ]
+                                    ],
+                                    vec![sym("s3"), sym("i64"), vec![sym("*"), sym("ch"), 3]],
+                                    vec![
+                                        sym("c3"),
+                                        sym("f64"),
+                                        vec![
+                                            sym("call"),
+                                            "rt_w1d_f64_dot_chunk",
+                                            sym("a"),
+                                            sym("b"),
+                                            sym("s3"),
+                                            vec![sym("-"), sym("na"), sym("s3")],
+                                            sym("has_avx")
+                                        ]
+                                    ]
+                                ],
+                                vec![
+                                    sym("set!"),
+                                    sym("acc"),
+                                    vec![sym("fadd"), vec![sym("fadd"), sym("c0"), sym("c1")], vec![sym("fadd"), sym("c2"), sym("c3")]]
+                                ]
+                            ],
+                            vec![
+                                sym("set!"),
+                                sym("acc"),
+                                vec![sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), 0, sym("na"), sym("has_avx")]
+                            ]
+                        ],
+                        vec![sym("ret"), sym("acc")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// The f64 binary-op routines followed by the raw-f64 f64-vec reductions.
+pub fn xa_air_rt_w1n_f64_ops() -> Val {
+    append(xa_air_rt_w1n_f64_binops(), xa_air_rt_w1n_f64v_red_routines())
+}
+
 /// Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
 /// fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
 pub fn xa_air_rt_w1n_routines() -> Val {
     append(
-        xa_air_rt_w1n_f64_binops(),
+        xa_air_rt_w1n_f64_ops(),
         cons(
             xa_air_rt_w1n_fmt_u64_d8_routine(),
             cons(
