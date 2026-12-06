@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 69 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -224,6 +224,19 @@ export function xcaWideAv(u: unknown, lo: bigint): unknown {
   }
 }
 
+/**
+ * Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
+ * lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
+ */
+export function xcaKeepRs(r: unknown, a: unknown): unknown {
+  const rs = ((xctSo(a) === null) ? xctRs(a) : xctRsAddUnk(xctRs(a)));
+  if ((rs === null)) {
+    return r;
+  } else {
+    return xctWithPo(xctWithRs(r, rs, null), null);
+  }
+}
+
 /** movz / movn / movk rd, imm, lsl #16*hw. */
 export function xcaStepMovw(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
   const op = head(ins);
@@ -232,7 +245,7 @@ export function xcaStepMovw(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
   const hw = nth(3n, ins);
   const u = (imm * xcaPow16(hw));
   const old = xcaRz(st, d);
-  const r = (al_eq(op, sym("movz")) ? xcaWideAv(u, ((hw === 0n) ? imm : 0n)) : (al_eq(op, sym("movn")) ? xcaWideAv((-1n - u), ((hw === 0n) ? (imm ^ 65535n) : 65535n)) : (((hw === 0n) && al_truthy(xctHz(old))) ? xctConst(imm) : ((hw === 0n) ? xctMk(xctS(old), (imm ^ 65535n), imm, null, null, null, null) : (al_truthy(xctKnownP(old)) ? xcaWideAv((xctKo(old) + u), xctKo(old)) : xctMk(xctS(old), xctKz(old), xctKo(old), null, null, null, null))))));
+  const r = (al_eq(op, sym("movz")) ? xcaWideAv(u, ((hw === 0n) ? imm : 0n)) : (al_eq(op, sym("movn")) ? xcaWideAv((-1n - u), ((hw === 0n) ? (imm ^ 65535n) : 65535n)) : (((hw === 0n) && al_truthy(xctHz(old))) ? xcaKeepRs(xctConst(imm), old) : ((hw === 0n) ? xcaKeepRs(xctMk(xctS(old), (imm ^ 65535n), imm, null, null, null, null), old) : (al_truthy(xctKnownP(old)) ? xcaKeepRs(xcaWideAv((xctKo(old) + u), xctKo(old)), old) : xcaKeepRs(xctMk(xctS(old), xctKz(old), xctKo(old), null, null, null, null), old))))));
   return [c, xcaWz(st, d, r, xcbFresh(idx)), 0n, null];
 }
 
@@ -447,9 +460,9 @@ export function xcaSext(a: unknown, immr: bigint, imms: bigint): unknown {
   const fx_2 = (al_bool((imms >= immr)) && al_bool((w <= 60n)));
   if ((immr === 0n)) {
     const m = ((w >= 16n) ? 65535n : al_wrap((al_wrap((1n << (w & 63n))) - 1n)));
-    return xctMk(xctS(a), (xctKz(a) & m), (xctKo(a) & m), null, fx_2, null, null);
+    return xcaKeepRs(xctMk(xctS(a), (xctKz(a) & m), (xctKo(a) & m), null, fx_2, null, null), a);
   } else {
-    return xctMk(xctS(a), 0n, 0n, null, fx_2, null, null);
+    return xcaKeepRs(xctMk(xctS(a), 0n, 0n, null, fx_2, null, null), a);
   }
 }
 
@@ -526,12 +539,17 @@ export function xcaStepCmp(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   );
   const bmP = (al_eq(op, sym("tst-bm")) || al_eq(op, sym("tst-bm0")));
   const n = nth(1n, ins);
-  const a = ((al_truthy(immP) || al_eq(op, sym("cmp-sp"))) ? xcbReg(st, n) : xcaRz(st, n));
+  const spN = (
+    al_truthy((al_truthy(immP) ? immP : al_eq(op, sym("cmp-sp"))))
+      ? al_bool((!(al_eq(op, sym("ccmp-i")))))
+      : null
+  );
+  const a = (al_truthy(spN) ? xcbReg(st, n) : xcaRz(st, n));
   const kind = (al_eq(op, sym("cmp-r-asr63")) ? "asr" : xcaShKind(op));
   const k = (al_eq(op, sym("cmp-r-asr63")) ? 63n : ((kind === null) ? 0n : nth(3n, ins)));
   const b = (al_truthy(xavStrEndsWithP(s, "12")) ? xctConst(al_wrap((nth(2n, ins) * 4096n))) : (al_truthy(immP) ? xctConst(nth(2n, ins)) : (al_truthy(bmP) ? xcaBmAv((al_eq(op, sym("tst-bm0")) ? 0n : 1n), nth(2n, ins), nth(3n, ins)) : xcaShiftAv(xcaRz(st, nth(2n, ins)), ((kind === null) ? "lsl" : kind), k))));
-  const va = xcbVn(st, n);
-  const vm = ((al_truthy(immP) || al_truthy(bmP)) ? null : xcbVn(st, nth(2n, ins)));
+  const va = (((n === 31n) && (!al_truthy(spN))) ? null : xcbVn(st, n));
+  const vm = ((al_truthy(immP) || al_truthy(bmP) || (nth(2n, ins) === 31n)) ? null : xcbVn(st, nth(2n, ins)));
   const sh3 = (
     al_equal(kind, "asr") &&
     (
@@ -639,29 +657,50 @@ export function xcaStVal(st: unknown, rt: bigint, vecP: boolean): unknown {
 export function xcaLd(c: XaiCfgMap, st: unknown, idx: bigint, dst: bigint, b: bigint, ix: bigint, disp: bigint, w: bigint, signedP: boolean, vn: string): unknown {
   const tco = ((ix < 0n) ? xcaTcOff(xcbReg(st, b), disp) : null);
   if ((!(tco === null))) {
-    return [c, (
-      (dst === 31n)
-        ? st
-        : xcbSetVn(st, dst, al_map_get_or((c.get("gs") ?? null), tco, xctPub()), vn)
-    ), 0n, null];
+    const v = xcaTcRegionJoin(c, al_map_get_or((c.get("gs") ?? null), tco, xctPub()));
+    return [xcbAddrCheck(c, st, b, ix, idx), ((dst === 31n) ? st : xcbSetVn(st, dst, v, vn)), 0n, null];
   } else {
     const [c2, av] = xcbLoad(c, st, b, ix, disp, w, signedP, idx);
     return [c2, ((dst === 31n) ? st : xcbSetVn(st, dst, av, vn)), 0n, null];
   }
 }
 
-/** Store w bytes of v to [b + ix + disp]; a secret store into the thread control block is a sink. */
-export function xcaSt(c: XaiCfgMap, st: unknown, idx: bigint, b: bigint, ix: bigint, disp: bigint, w: bigint, v: unknown): unknown {
-  const tco = ((ix < 0n) ? xcaTcOff(xcbReg(st, b), disp) : null);
-  if ((!(tco === null))) {
-    const c1 = (
-      al_truthy(xctS(v))
-        ? xctViol(c, (xcbWhere(c, idx) + ": secret store into the thread control block"))
-        : c
-    );
-    return [mapPut(c1, "gs", mapPut((c1.get("gs") ?? null), tco, xctJoin(((c1.get("gs") ?? null).get(tco) ?? null), v))), st, 0n, null];
+/**
+ * An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
+ * TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+ */
+export function xcaTcRegionJoin(c: XaiCfgMap, v: unknown): unknown {
+  const r = ((c.get("store") ?? null).get("tcb") ?? null);
+  if (((r === null) || (al_or(al_at(r, 0n), () => al_at(r, 1n)) === null))) {
+    return v;
   } else {
-    const [c2, st2] = xcbStore(c, st, b, ix, disp, w, v, idx);
+    return xctJoin(v, xctMk(true, 0n, 0n, null, null, null, null));
+  }
+}
+
+/** True when base value b may point into the thread control block. */
+export function xcaTcP(b: unknown): boolean {
+  const rs = xctRs(b);
+  return (al_bool((!(rs === null))) && al_bool(rs.has("tcb")));
+}
+
+/**
+ * Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
+ * block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+ */
+export function xcaSt(c: XaiCfgMap, st: unknown, idx: bigint, b: bigint, ix: bigint, disp: bigint, w: bigint, v: unknown): unknown {
+  const base = xcbReg(st, b);
+  const tco = ((ix < 0n) ? xcaTcOff(base, disp) : null);
+  const c1 = (
+    (al_truthy(xcaTcP(base)) && (al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c, v))))
+      ? xctViol(c, (xcbWhere(c, idx) + ": secret store into the thread control block"))
+      : c
+  );
+  if ((!(tco === null))) {
+    const c2 = xcbAddrCheck(c1, st, b, ix, idx);
+    return [mapPut(c2, "gs", mapPut((c2.get("gs") ?? null), tco, xctJoin(((c2.get("gs") ?? null).get(tco) ?? null), v))), st, 0n, null];
+  } else {
+    const [c2, st2] = xcbStore(c1, st, b, ix, disp, w, v, idx);
     return [c2, st2, 0n, null];
   }
 }

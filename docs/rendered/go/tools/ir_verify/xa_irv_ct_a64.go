@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -339,6 +339,17 @@ func xcaWideAv(u any, lo int64) any {
 	}
 }
 
+// Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
+// lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
+func xcaKeepRs(r any, a any) any {
+	rs := func() any { if (xctSo(a) == nil) { return xctRs(a) }; return xctRsAddUnk(xctRs(a)) }()
+	if (rs == nil) {
+		return r
+	} else {
+		return xctWithPo(xctWithRs(r, rs, nil), nil)
+	}
+}
+
 // movz / movn / movk rd, imm, lsl #16*hw.
 func xcaStepMovw(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	op := alHead(ins)
@@ -353,13 +364,13 @@ func xcaStepMovw(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		} else if alEq(op, alSym("movn")) {
 			return xcaWideAv((-1 - u), func() any { if (hw == 0) { return (imm ^ 65535) }; return 65535 }())
 		} else if ((hw == 0) && alTruthy(xctHz(old))) {
-			return xctConst(imm)
+			return xcaKeepRs(xctConst(imm), old)
 		} else if (hw == 0) {
-			return xctMk(xctS(old), (imm ^ 65535), imm, nil, nil, nil, nil)
+			return xcaKeepRs(xctMk(xctS(old), (imm ^ 65535), imm, nil, nil, nil, nil), old)
 		} else if alTruthy(xctKnownP(old)) {
-			return xcaWideAv((xctKo(old) + u), xctKo(old))
+			return xcaKeepRs(xcaWideAv((xctKo(old) + u), xctKo(old)), old)
 		} else {
-			return xctMk(xctS(old), xctKz(old), xctKo(old), nil, nil, nil, nil)
+			return xcaKeepRs(xctMk(xctS(old), xctKz(old), xctKo(old), nil, nil, nil, nil), old)
 		}
 	}()
 	return c, xcaWz(st, d, r, xcbFresh(idx)), 0, nil
@@ -585,9 +596,9 @@ func xcaSext(a any, immr int64, imms int64) any {
 	fx_2 := ((imms >= immr) && (w <= 60))
 	if (immr == 0) {
 		m := func() any { if (w >= 16) { return 65535 }; return alWrap((alWrap(alShl(1, w)) - 1)) }()
-		return xctMk(xctS(a), (xctKz(a) & m), (xctKo(a) & m), nil, fx_2, nil, nil)
+		return xcaKeepRs(xctMk(xctS(a), (xctKz(a) & m), (xctKo(a) & m), nil, fx_2, nil, nil), a)
 	} else {
-		return xctMk(xctS(a), 0, 0, nil, fx_2, nil, nil)
+		return xcaKeepRs(xctMk(xctS(a), 0, 0, nil, fx_2, nil, nil), a)
 	}
 }
 
@@ -690,7 +701,13 @@ func xcaStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 		alEq(op, alSym("ccmp-i")))
 	bmP := (alEq(op, alSym("tst-bm")) || alEq(op, alSym("tst-bm0")))
 	n := nth(1, ins)
-	a := func() any { if (alTruthy(immP) || alEq(op, alSym("cmp-sp"))) { return xcbReg(st, n) }; return xcaRz(st, n) }()
+	spN := alAnd(
+		alOr(immP, func() any { return alEq(op, alSym("cmp-sp")) }),
+		func() any {
+			return (!(alEq(op, alSym("ccmp-i"))))
+		},
+	)
+	a := func() any { if alTruthy(spN) { return xcbReg(st, n) }; return xcaRz(st, n) }()
 	kind := func() any {
 		if alEq(op, alSym("cmp-r-asr63")) {
 			return "asr"
@@ -726,8 +743,8 @@ func xcaStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 			)
 		}
 	}()
-	va := xcbVn(st, n)
-	vm := func() any { if (alTruthy(immP) || alTruthy(bmP)) { return nil }; return xcbVn(st, nth(2, ins)) }()
+	va := func() any { if ((n == 31) && (!alTruthy(spN))) { return nil }; return xcbVn(st, n) }()
+	vm := func() any { if (alTruthy(immP) || alTruthy(bmP) || (nth(2, ins) == 31)) { return nil }; return xcbVn(st, nth(2, ins)) }()
 	sh3 := (alEqual(kind, "asr") &&
 		(k == 3) &&
 		(!(vm == nil)) &&
@@ -848,21 +865,42 @@ func xcaStVal(st any, rt int64, vecP bool) any {
 func xcaLd(c XaiCfgMap, st any, idx int64, dst int64, b int64, ix int64, disp int64, w int64, signedP bool, vn string) any {
 	tco := func() any { if (ix < 0) { return xcaTcOff(xcbReg(st, b), disp) }; return nil }()
 	if (!(tco == nil)) {
-		return alValues(c, func() any { if (dst == 31) { return st }; return xcbSetVn(st, dst, alMapGetOr(alGet(c, "gs"), tco, xctPub()), vn) }(), 0, nil)
+		v := xcaTcRegionJoin(c, alMapGetOr(alGet(c, "gs"), tco, xctPub()))
+		return alValues(xcbAddrCheck(c, st, b, ix, idx), func() any { if (dst == 31) { return st }; return xcbSetVn(st, dst, v, vn) }(), 0, nil)
 	} else {
 		c2, av := xcbLoad(c, st, b, ix, disp, w, signedP, idx)
 		return alValues(c2, func() any { if (dst == 31) { return st }; return xcbSetVn(st, dst, av, vn) }(), 0, nil)
 	}
 }
 
-// Store w bytes of v to [b + ix + disp]; a secret store into the thread control block is a sink.
-func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, disp int64, w int64, v any) any {
-	tco := func() any { if (ix < 0) { return xcaTcOff(xcbReg(st, b), disp) }; return nil }()
-	if (!(tco == nil)) {
-		c1 := func() any { if alTruthy(xctS(v)) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
-		return alValues(alPut(c1, "gs", alPut(alGet(c1, "gs"), tco, xctJoin(alGet(alGet(c1, "gs"), tco), v))), st, 0, nil)
+// An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
+// TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+func xcaTcRegionJoin(c XaiCfgMap, v any) any {
+	r := alGet(alGet(c, "store"), "tcb")
+	if ((r == nil) || (alOr(alAt(r, 0), func() any { return alAt(r, 1) }) == nil)) {
+		return v
 	} else {
-		c2, st2 := xcbStore(c, st, b, ix, disp, w, v, idx)
+		return xctJoin(v, xctMk(true, 0, 0, nil, nil, nil, nil))
+	}
+}
+
+// True when base value b may point into the thread control block.
+func xcaTcP(b any) bool {
+	rs := xctRs(b)
+	return ((!(rs == nil)) && alHas(rs, "tcb"))
+}
+
+// Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
+// block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, disp int64, w int64, v any) any {
+	base := xcbReg(st, b)
+	tco := func() any { if (ix < 0) { return xcaTcOff(base, disp) }; return nil }()
+	c1 := func() any { if (alTruthy(xcaTcP(base)) && (alTruthy(xctS(v)) || alTruthy(xctStoreTaint(c, v)))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
+	if (!(tco == nil)) {
+		c2 := xcbAddrCheck(c1, st, b, ix, idx)
+		return alValues(alPut(c2, "gs", alPut(alGet(c2, "gs"), tco, xctJoin(alGet(alGet(c2, "gs"), tco), v))), st, 0, nil)
+	} else {
+		c2, st2 := xcbStore(c1, st, b, ix, disp, w, v, idx)
 		return alValues(c2, st2, 0, nil)
 	}
 }
