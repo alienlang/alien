@@ -3,7 +3,8 @@
 ;;; Enforces loopback-only 127.0.0.1 binding, fail-closed Host and Origin allowlists for the bound port,
 ;;; RFC 6455 Sec-WebSocket-Protocol: alien-dev-v1 negotiation, atomic subscribe + initial snapshot delivery,
 ;;; monotonic [rev:u32 LE][ambc] binary frames, a strict <= 1,024-byte cumulative client payload cap
-;;; (Close 1009 on overflow), and clean Close 1000 shutdown with zero FD leaks.
+;;; (Close 1009 on overflow), a 64 live-connection cap with acceptor-owned sockets, and clean Close 1000
+;;; shutdown with zero FD leaks.
 
 (module exp.web.dev_reload
   (export
@@ -20,6 +21,7 @@
 
   (import result :as res)
   (import acr_net :as net)
+  (import acr_supervisor :as sup)
   (import exp.crypto :as crypto)
   (import exp.json :as json)
   (import exp.web.types :as wt)
@@ -439,30 +441,57 @@
                        (subscribe-and-serve fd extra hub)
                        nil))))))))))))
 
-  ;; Non-blocking check for an acceptor stop command, returning the stop message or nil.
-  (def- poll-acceptor-stop () -> (? DevRelAccMsg) !actors
-    (recv-match
-      ((DevRelAccStop ref reply) (DevRelAccStop ref reply))
-      ((:after 0) nil)))
+  ;; Hard cap on live accepted TCP workers (pre-upgrade heads and upgraded clients), matching exp.web.dev_host.
+  (def- DEV-RELOAD-MAX-CONNS () -> i64 64)
 
-  ;; Accept loopback connections and spawn one isolated actor per client, closing lfd before acking stop.
-  (def- acceptor-loop ((lfd i64) (port i64) (hub (pid DevRelHubCmd))) -> bool (!io !actors)
-    (let ((st (poll-acceptor-stop)))
-      (if (not (null st))
-        (match st
-          ((DevRelAccStop ref reply)
-           (net/acr-tcp-close lfd)
-           (send reply (DevRelAck ref 0 0))
-           t))
-        (let ((cfd (net/acr-tcp-accept-opt lfd 20)))
-          (if (null cfd)
-            (acceptor-loop lfd port hub)
-            (progn
-              (spawn (lambda ()
-                       (handle-reload-conn cfd port hub)
-                       (net/acr-tcp-close cfd))
-                     nil)
-              (acceptor-loop lfd port hub)))))))
+  ;; Close the socket of a finished worker; the acceptor owns every accepted fd so a crashed worker cannot leak it.
+  (def- reap-worker ((active (map (pid sym) i64)) (p (pid sym))) -> (map (pid sym) i64) !io
+    (let ((fd (get active p)))
+      (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
+
+  ;; Kill every remaining worker after the shutdown grace period.
+  (def- kill-workers ((ps (list (pid sym)))) -> bool !actors
+    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-workers (cdr ps)))))
+
+  ;; Wait for DOWN from every worker, closing each socket only after its worker has exited.
+  (def- drain-workers ((active (map (pid sym) i64))) -> bool (!io !actors)
+    (if (null (map-keys active))
+      t
+      (recv-match
+        ((list 'down p _reason) (drain-workers (reap-worker active p))))))
+
+  ;; After stop: let clients finish their Close 1000 handshake until deadline, then kill stragglers and reclaim fds.
+  (def- stop-workers ((active (map (pid sym) i64)) (deadline i64)) -> bool (!io !actors)
+    (if (null (map-keys active))
+      t
+      (let ((rem (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem 0)
+          (progn (kill-workers (map-keys active)) (drain-workers active))
+          (recv-match
+            ((list 'down p _reason) (stop-workers (reap-worker active p) deadline))
+            ((:after rem) (stop-workers active deadline)))))))
+
+  ;; Accept loopback connections under the live-worker cap, one monitored actor per client; on stop, close lfd,
+  ;; ack, then drain workers so no accepted fd outlives the server.
+  (def- acceptor-loop ((lfd i64) (port i64) (hub (pid DevRelHubCmd)) (active (map (pid sym) i64))) -> bool (!io !actors)
+    (recv-match
+      ((DevRelAccStop ref reply)
+       (net/acr-tcp-close lfd)
+       (send reply (DevRelAck ref 0 0))
+       (stop-workers active (fx+ (net/acr-monotonic-ns) 3000000000)))
+      ((list 'down p _reason)
+       (acceptor-loop lfd port hub (reap-worker active p)))
+      ((:after 0)
+       (let ((cfd (net/acr-tcp-accept-opt lfd 20)))
+         (cond
+           ((null cfd) (acceptor-loop lfd port hub active))
+           ((fx>= (len (map-keys active)) (DEV-RELOAD-MAX-CONNS))
+            (net/acr-tcp-close cfd)
+            (acceptor-loop lfd port hub active))
+           (t
+            (let (((w (pid sym)) (spawn (lambda () (handle-reload-conn cfd port hub)) nil)))
+              (monitor w)
+              (acceptor-loop lfd port hub (put active w cfd)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Public Server Lifecycle & Publish API
@@ -491,7 +520,7 @@
                   ((hub (pid DevRelHubCmd))
                    (spawn (lambda () (hub-loop nil sid app-name init-rev init-ambc "")) nil))
                   ((ap (pid DevRelAccMsg))
-                   (spawn (lambda () (acceptor-loop lfd bp hub)) nil)))
+                   (spawn (lambda () (acceptor-loop lfd bp hub (map))) nil)))
              (res/Ok (make-devreloadserver bp sid ap hub))))))))
 
   ;; Start a loopback-only (127.0.0.1) dev hot-reload WebSocket server at rev 0.
