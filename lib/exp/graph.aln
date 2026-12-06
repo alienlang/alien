@@ -5,6 +5,7 @@
     Paths paths-source paths-distances paths-parents graph-infinity
     Scc scc-components scc-component-id Mst mst-weight mst-edges mst-component-count
     Matching matching-size matching-pairs Flow flow-value flow-source-side flow-edge-flows
+    Seq Elem seq-len seq-at
     graph-directed graph-undirected graph-bfs graph-dijkstra graph-bellman-ford graph-reconstruct-path
     graph-topo-sort graph-tarjan-scc graph-kruskal-mst graph-bipartite-matching graph-dinic-max-flow)
 
@@ -25,6 +26,36 @@
 
   ;; The singleton value lane and input-order flow lanes can hold full signed 64-bit integers.
   (struct Flow (value i64-vec) (source-side (list i64)) (edge-flows i64-vec))
+
+  ;; Indexed sequence trait with associated element type Elem for uniform container access.
+  (trait (Seq c)
+    (:type Elem)
+    (seq-len ((xs c)) -> i64)
+    (seq-at ((xs c) (i i64)) -> (Elem c)))
+
+  ;; Flat vector sequence implementation.
+  (impl (a) (Seq (vec a))
+    (:type Elem a)
+    (def seq-len ((xs (vec a))) -> i64 (len xs))
+    (def seq-at ((xs (vec a)) (i i64)) -> a (at xs i)))
+
+  ;; Persistent 32-way vector sequence implementation.
+  (impl (a) (Seq (pvec a))
+    (:type Elem a)
+    (def seq-len ((xs (pvec a))) -> i64 (pvec-len xs))
+    (def seq-at ((xs (pvec a)) (i i64)) -> a (pvec-ref xs i)))
+
+  ;; Singly linked list sequence implementation.
+  (impl (a) (Seq (list a))
+    (:type Elem a)
+    (def seq-len ((xs (list a))) -> i64 (len xs))
+    (def seq-at ((xs (list a)) (i i64)) -> a (nth i xs)))
+
+  ;; Byte string sequence implementation yielding 0..255 byte codes.
+  (impl (Seq str)
+    (:type Elem i64)
+    (def seq-len ((xs str)) -> i64 (len xs))
+    (def seq-at ((xs str) (i i64)) -> i64 (byte xs i)))
 
   ;; The canonic unreachable sentinel is outside the weight of any bounded simple path.
   (def graph-infinity () -> i64 576460752303423488)

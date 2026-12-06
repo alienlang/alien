@@ -608,13 +608,9 @@
            (n (imax 1 (imin ns (imax 1 (len data)))))
            (_ (spawn-builders data (metric-code metric) dim m ef-con n 0))
            (empty (vec/hnsw-new metric dim m ef-con)))
-      (make-hnswshards (collect-shards (apply vec (rep-index empty n nil)) (i64-vec-make n 0) dim (len data) n n)
+      (make-hnswshards (collect-shards (vec-make n empty) (i64-vec-make n 0) dim (len data) n n)
         (bases-of (len data) n 0 (i64-vec-make n 0))
         (len data))))
-
-  ;; n copies of an index (placeholders filled by collect-shards).
-  (def- rep-index ((ix vec/HnswIndex) (n i64) (acc (list vec/HnswIndex))) -> (list vec/HnswIndex)
-    (if (fx<= n 0) acc (rep-index ix (fx- n 1) (cons ix acc))))
 
   ;; Merge one shard's (ids . dists) rows into the running per-query top-k held in top (lane 2j = distance, 2j+1 =
   ;; global id of entry j; row q covers entries q*k .. q*k+k-1, ascending).

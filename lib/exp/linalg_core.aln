@@ -8,7 +8,8 @@
   (export mat-max-elems mat-eps
           Matrix matrix-p make-matrix matrix-rows matrix-cols matrix-data
           f64-abs f64-hypot f64-copysign f64-finite-p f64-vec-all-finite-p
-          vec-max-abs pow2-f64 pow2-scale-factors scale-f64-vec-2step scale-f64-2step
+          vec-max-abs vec-dot-n vec-axpy-n vec-norm2-n
+          pow2-f64 pow2-scale-factors scale-f64-vec-2step scale-f64-2step
           checked-mul-max alloc-zeros-f64 alloc-filled-f64 copy-f64-into
           mat-new mat-validate mat-zeros mat-eye mat-from-lists mat-get
           mat-add mat-sub mat-scale mat-vec-mul
@@ -338,6 +339,40 @@
       best
       (let* ((x (f64-vec-ref v i)) (av (cond ((f64< x 0.0) (f64- 0.0 x)) ((f64= x 0.0) 0.0) (t x))))
         (vec-max-abs v (fx+ i 1) n (if (f64> av best) av best)))))
+
+  ;; Computes the SIMD dot product of two statically equal-length f64 vectors.
+  (def (vec-dot-n N) ((a (f64-vec N)) (b (f64-vec N))) -> f64
+    (f64-vec-dot a b))
+
+  ;; Computes alpha * x + y over statically equal-length f64 vectors, preserving length N with O(1) stack.
+  (def (vec-axpy-n N) ((alpha f64) (x (f64-vec N)) (y (f64-vec N))) -> (f64-vec N)
+    (f64-vec-add (f64-vec-scale x alpha) y))
+
+  ;; Finds max |v[i]| propagating NaN for the scaled norm fallback with zero inner-loop bounds checks at -O2.
+  (def- norm2-max-abs ((v f64-vec) (i i64) (best f64)) -> f64
+    (if (fx< i (f64-vec-len v))
+      (let ((a (f64-abs (f64-vec-ref v i))))
+        (if (f64= a a)
+          (norm2-max-abs v (fx+ i 1) (if (f64> a best) a best))
+          a))
+      best))
+
+  ;; Accumulates sum of (v[i] / mx)^2 for the scaled norm fallback with zero inner-loop bounds checks at -O2.
+  (def- norm2-scaled-sq ((v f64-vec) (mx f64) (i i64) (acc f64)) -> f64
+    (if (fx< i (f64-vec-len v))
+      (let ((q (f64/ (f64-vec-ref v i) mx)))
+        (norm2-scaled-sq v mx (fx+ i 1) (f64+ acc (f64* q q))))
+      acc))
+
+  ;; Computes the overflow- and underflow-safe Euclidean norm of a length-indexed f64 vector (SIMD fast path).
+  (def (vec-norm2-n N) ((v (f64-vec N))) -> f64
+    (let ((ss (f64-vec-dot v v)))
+      (if (and (f64-finite-p ss) (f64> ss 1.0e-280))
+        (f64sqrt ss)
+        (let ((mx (norm2-max-abs v 0 0.0)))
+          (if (or (f64= mx 0.0) (not (f64-finite-p mx)))
+            mx
+            (f64* mx (f64sqrt (norm2-scaled-sq v mx 0 0.0))))))))
 
   ;; Returns the Frobenius norm ||A||_F with overflow- and underflow-safe scaling.
   (def mat-norm-fro ((a Matrix)) -> (res/Result f64 str)

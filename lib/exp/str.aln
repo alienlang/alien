@@ -10,7 +10,7 @@
           repeat pad-left pad-right trunc fmt-commas fmt-f64-1 fmt-f64-2
           fmt-ms-from-ns fmt-table
           parse-uint parse-pos-int parse-int-strict
-          Ord sort-ord sort-strings sort-ints sort-i64s sort-f64s uniq-sorted
+          Ord Convert convert sort-ord sort-strings sort-ints sort-i64s sort-f64s uniq-sorted
           median-i64 min-i64 max-i64 median-f64 min-f64 max-f64
           bytes-to-hex hex-to-bytes)
 
@@ -669,6 +669,26 @@
         ((f64< x y) -1)
         ((f64> x y) 1)
         (t 0))))
+
+  ;; Multi-parameter conversion trait whose target type b resolves from expected context.
+  (trait (Convert a b)
+    (convert ((x a)) -> b))
+
+  ;; Converts a fixnum to its decimal string representation.
+  (impl (Convert i64 str)
+    (def convert ((x i64)) -> str (number-to-string x)))
+
+  ;; Converts any exact integer (fixnum or BigInt) to its decimal string representation.
+  (impl (Convert int str)
+    (def convert ((x int)) -> str (str x)))
+
+  ;; Converts an IEEE-754 f64 to its shortest decimal string representation.
+  (impl (Convert f64 str)
+    (def convert ((x f64)) -> str (f64->str x)))
+
+  ;; Converts a symbol to its print name string.
+  (impl (Convert sym str)
+    (def convert ((x sym)) -> str (str x)))
 
   ;; Pushes up to n leading elements onto the reversed output when one side of a bounded merge runs out.
   (def- (push-run a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
