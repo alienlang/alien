@@ -1036,6 +1036,28 @@
       (and (fx= (nth 0 (dbg 2 (list (q/FStream 0 (fx- (ceil60) 2) "abcde" nil)))) 3)
            (fx= (nth 0 (dbg 0 (list (q/FCrypto (fx- (ceil60) 2) "abcde")))) 13)
            (fx= (nth 0 (dbg 2 (list (q/FStream 0 -3 "abcde" nil)))) 7)))
+    ;; R16 (791c79aa): with 2^60-1 windows, rx-data + delta wrapped the 61-bit fixnum to -1152921504606846876 and
+    ;; skipped FLOW_CONTROL_ERROR; a reset's returned credit likewise wrapped the MAX_DATA bump to -2.
+    (check "R16 2^60-1 windows: STREAM past the connection window fails without wrapping rx-data"
+      (let ((r (q/quic-debug-frames (dbg-cfg (ceil60) (ceil60)) nil 2
+                 (list (q/FStream 0 (fx- (ceil60) 1) "a" nil) (q/FStream 4 100 "b" nil)))))
+        (and (fx= (nth 0 r) 3) (fx= (nth 3 r) (ceil60)))))
+    (check "R16 2^60-1 windows: RESET_STREAM final past the connection window fails without wrapping rx-data"
+      (let ((r (q/quic-debug-frames (dbg-cfg (ceil60) (ceil60)) nil 2
+                 (list (q/FStream 0 (fx- (ceil60) 1) "a" nil) (q/FResetStream 4 0 101)))))
+        (and (fx= (nth 0 r) 3) (fx= (nth 3 r) (ceil60)))))
+    (check "R16 reset credit keeps MAX_DATA at the 2^60-1 ceiling and later data still fails flow control"
+      (let ((r (q/quic-debug-frames (dbg-cfg (ceil60) (ceil60)) nil 2 (list (q/FResetStream 0 0 (ceil60)))))
+            (r2 (q/quic-debug-frames (dbg-cfg (ceil60) (ceil60)) nil 2
+                  (list (q/FResetStream 0 0 (ceil60)) (q/FStream 4 0 "x" nil)))))
+        (and (fx= (nth 0 r) -1) (fx= (nth 9 r) (ceil60)) (fx= (nth 8 r) 0)
+             (fx= (nth 0 r2) 3) (fx= (nth 3 r2) (ceil60)))))
+    (check "R16 MAX_DATA bumps: capped near the ceiling, exact below it"
+      (let* ((md (fx- (ceil60) 500))
+             (r (q/quic-debug-frames (dbg-cfg md md) nil 2 (list (q/FResetStream 0 0 md))))
+             (r2 (q/quic-debug-frames (dbg-cfg 1000 1000) nil 2 (list (q/FResetStream 0 0 900)))))
+        (and (fx= (nth 0 r) -1) (fx= (nth 9 r) (ceil60)) (fx= (nth 8 r) 1)
+             (fx= (nth 0 r2) -1) (fx= (nth 9 r2) 1900) (fx= (nth 8 r2) 1))))
     (check "M5 pn-decode near the ceiling"
       (and (fx= (q/quic-pn-decode (fx- (ceil60) 10) (fxand (fx- (ceil60) 9) 4294967295) 32) (fx- (ceil60) 9))
            (fx= (q/quic-pn-decode (ceil60) 0 8) (fx+ (fx- (ceil60) 255) 0))
@@ -1078,7 +1100,7 @@
       (let ((tok (q/quic-protect-long 0 "ourscid1" "srvscid1" "tok" 0 -1 (q/quic-encode-frames (list (q/FPing))) sk))
             (none (q/quic-protect-long 0 "ourscid1" "srvscid1" "" 0 -1 (q/quic-encode-frames (list (q/FPing))) sk)))
         (and (fx= (last-row (dgrams t (list tok)) 2) 0) (fx= (last-row (dgrams t (list none)) 2) 1))))
-    19))
+    23))
 
 ;; n copies of the hex byte string h.
 (def- rep-hex ((h str) (n i64) (acc (list str))) -> str

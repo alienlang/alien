@@ -874,6 +874,28 @@ xa_acr_rt_core_tc_pool_get() ->
         ],
         [
             routine,
+            "rt_acr_pagesz",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[pg, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0]]],
+                [
+                    'if',
+                    ['==', pg, 0],
+                    [
+                        progn,
+                        ['set!', pg, [call, "rt_acr_probe_pagesz"]],
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0, ['if', ['==', pg, 0], -1, pg]]
+                    ]
+                ],
+                [ret, ['if', ['<', pg, 0], 0, pg]]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_madvise_inward",
             [[lo, i64], [hi, i64]],
             '->',
@@ -882,26 +904,7 @@ xa_acr_rt_core_tc_pool_get() ->
             [
                 'let',
                 [[pg, i64, 0]],
-                [
-                    impl,
-                    [apple, ['set!', pg, 16384]],
-                    [
-                        portable,
-                        [
-                            progn,
-                            ['set!', pg, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0]],
-                            [
-                                'if',
-                                ['==', pg, 0],
-                                [
-                                    progn,
-                                    ['set!', pg, [call, "rt_acr_probe_pagesz"]],
-                                    ['if', ['!=', pg, 0], ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0, pg]]
-                                ]
-                            ]
-                        ]
-                    ]
-                ],
+                [impl, [apple, ['set!', pg, 16384]], [portable, ['set!', pg, [call, "rt_acr_pagesz"]]]],
                 ['call-void', "rt_acr_madvise_pages", lo, hi, pg],
                 [ret]
             ]
@@ -932,11 +935,7 @@ xa_acr_rt_core_tc_pool_get() ->
                         ]
                     ]
                 ],
-                [
-                    impl,
-                    [apple, ['set!', pg, 16384]],
-                    [portable, ['set!', pg, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0]]]
-                ],
+                [impl, [apple, ['set!', pg, 16384]], [portable, ['set!', pg, [call, "rt_acr_pagesz"]]]],
                 ['if', ['==', pg, 0], [ret]],
                 [
                     'if',

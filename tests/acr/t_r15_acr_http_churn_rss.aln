@@ -530,22 +530,48 @@
   (let ((st (sys-stat path)))
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
 
-;; Locate qemu-aarch64 for AArch64 self-re-exec under qemu-user.
-(def- find-qemu () -> (? str) !fs-ro
-  (cond
-    ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-    ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
-    (t nil)))
+;; One NUL byte, the /proc/self/environ record separator.
+(def- nul-str () -> str
+  (sub (bytes-patch-u32 "...." 0 0) 0 1))
 
-;; Re-exec self with extra env binding and CLI mode flag, handling qemu-aarch64 transparently.
+;; Value of name in this process's environment (/proc/self/environ, which qemu-user presents too), or "".
+(def- env-of ((name str)) -> str !fs-ro
+  (if (null (sys-stat "/proc/self/environ"))
+    ""
+    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
+           (k (string-find env (cat (nul-str) name "=") 0))
+           (s (fx+ k (fx+ (len name) 2)))
+           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
+      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+
+;; True when dir/name is an executable regular file and neither it nor dir is group- or other-writable.
+(def- private-exec-p ((dir str) (name str)) -> bool !fs-ro
+  (let ((d (sys-stat dir))
+        (p (cat dir "/" name)))
+    (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
+
+;; qemu-aarch64 for an AArch64 child on a host without binfmt_misc: an absolute executable $QEMU_AARCH64 (the a64
+;; runner passes its own), else /usr/local/bin, /usr/bin, $HOME/.local/bin or $HOME/bin (the last two only when neither
+;; the file nor its directory is group- or other-writable), else nil.
+(def- find-qemu () -> (? str) !fs-ro
+  (let ((q (env-of "QEMU_AARCH64"))
+        (home (env-of "HOME")))
+    (cond
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
+      ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
+      ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
+      (t nil))))
+
+;; Re-exec self with extra env binding and CLI mode flag, handling qemu-aarch64 transparently: env exits 127 when exec
+;; fails with ENOENT and 126 for a foreign-arch ELF on a host without binfmt_misc (ENOEXEC, then /bin/sh).
 (def- reexec-self ((env-kv str) (mode-flag str) (tmo-s str)) -> (list any) (!io !fs-ro !exec)
   (let* ((exe (nth 0 (sys-argv)))
-         (r0 (sys-exec (list "/usr/bin/timeout" tmo-s "/usr/bin/env" env-kv exe "--" mode-flag) "")))
-    (if (and (fx= (nth 0 r0) 127) (not (null (find-qemu))))
-      (let ((q (find-qemu)))
-        (if (null q) r0
-          (sys-exec (list "/usr/bin/timeout" "45" "/usr/bin/env" env-kv q exe "--" mode-flag) "")))
-      r0)))
+         (r0 (sys-exec (list "/usr/bin/timeout" tmo-s "/usr/bin/env" env-kv exe "--" mode-flag) ""))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (find-qemu) nil)))
+    (if (null q) r0 (sys-exec (list "/usr/bin/timeout" tmo-s "/usr/bin/env" env-kv q exe "--" mode-flag) ""))))
 
 ;; Execute Phase 10: re-exec self under ALIEN_ACR_SIM_SEED=42 to verify persistent TCP never hangs.
 (def- phase10-sim-seed-tcp () -> bool (!io !fs-ro !exec)
