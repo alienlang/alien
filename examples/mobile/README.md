@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-# Alien-Mobile Wave 2 prototype
+# Alien-Mobile (`exp.mobile`)
 
-Alien-Mobile is an opt-in `exp.mobile` stack. It includes the checked mobile frontend, AMBC v1 bytecode emitter and verifier, C11 AOT emitter, deterministic VM/AOT runtime, transactional iOS and Android host adapters, authenticated development reload, and reproducible test and benchmark drivers. It does not alter the default Alien compiler or embedded standard library.
+Alien-Mobile is an opt-in `exp.mobile` stack. It includes the checked mobile frontend, AMBC v1 bytecode emitter and verifier, C11 AOT emitter, direct native ARM64 AOT object emitter (`lib/exp/mobile/aot_arm64.aln`), deterministic VM/AOT runtime, transactional iOS and Android host adapters (including Wave 3 core AMEV/insets/deep-links and Android View Host), authenticated development reload, and reproducible test and benchmark drivers. It does not alter the default Alien compiler or embedded standard library.
 
 The design and protocol contracts live in [`docs/EXP-MOBILE.md`](../../docs/EXP-MOBILE.md). This page describes what can be reproduced from the current checkout.
 
@@ -40,6 +40,15 @@ On each reload the host sends a fresh 16-byte challenge, then reads the 60-byte 
 | `ios-arm64` | `ios-arm64.o`, iOS 17 arm64 Mach-O AOT module | Clang |
 | `android-arm64` | `android-arm64.o`, Android API 29 aarch64 ELF PIC AOT module | Clang |
 | `android-apk` | `app.apk`, signed arm64-v8a APK using the SDK activity | JDK 17, SDK platform 35, build-tools 35.0.0, Linux x86-64 NDK |
+
+For **Direct Native ARM64 AOT** (emitting freestanding iOS Mach-O arm64 or Android ELF64 aarch64 `.o` modules directly from Alien with zero C compiler or Clang), use [`examples/mobile/emit_arm64.aln`](emit_arm64.aln) (and [`bench/mobile/bench_aot_arm64.aln`](../../bench/mobile/bench_aot_arm64.aln)):
+
+```sh
+build/alien-run --lib-dir lib examples/mobile/emit_arm64.aln \
+  examples/mobile/counter.aln /tmp/mobile-artifacts/counter_ios.o counter ios
+build/alien-run --lib-dir lib examples/mobile/emit_arm64.aln \
+  examples/mobile/counter.aln /tmp/mobile-artifacts/counter_android.o counter android
+```
 
 The object targets do not link, sign, or install a platform application. `--release` compiles native output with `ALIEN_MOBILE_RELEASE` and fails if the symbol audit cannot run or finds a reload symbol. For Mach-O, use `llvm-nm` on `PATH` or set `MOBILE_LLVM_NM` to its absolute path. The CLI also looks for `llvm-nm` in the configured NDK. AMBC carries no native reload symbols and is unchanged by `--release`.
 
@@ -85,7 +94,7 @@ build/alien-run --no-cache examples/mobile/emit_bytecode.aln \
   examples/mobile/alienpic.aln /tmp/alien-mobile-artifacts/alienpic.ambc
 ```
 
-Generate the 6 deterministic `AlienPic` alien-world PNGs (640x480, featuring the `docs/assets/alien-logo.svg` mascot):
+The full `AlienPic` editorial asset library (240 bespoke 640x480 alien photos across 6 worlds plus 12 dedicated creator profile avatars) is checked in under [`examples/alienpic/assets/`](../alienpic/assets/) (`photo_0..239.jpg` and `avatar_0..11.jpg`; see [`examples/alienpic/README.md`](../alienpic/README.md)). For minimal synthetic smoke tests, you can also generate the 6 legacy deterministic alien-world PNGs:
 
 ```sh
 clang -std=c11 -O2 -Wall -Wextra -Werror examples/mobile/alienpic_gen_assets.c \
@@ -167,4 +176,4 @@ The consolidated suite certifies the following on a Linux host when its tools ar
 - Clang cross-compilation to iOS arm64 Mach-O objects and Android API 29 aarch64 PIC ELF objects.
 - Release builds with reload entrypoints absent from audited symbols.
 
-Those checks do **not** certify an Apple SDK link, UIKit rendering, IME behavior on a real Simulator/device, ART execution, Android `View` rendering, APK installation, signing, platform lifecycle behavior, accessibility behavior, or device performance. Those boundaries require live macOS/Xcode Simulator and physical iOS execution, plus Android SDK/NDK emulator or physical-device builds and runs. Cross-object success and desktop JNI success must not be reported as device certification.
+Linux-host headless runs alone do **not** certify physical device performance or hardware-specific lifecycle behavior. Real Apple Silicon Xcode/UIKit SDK linking and iOS 26.2 Simulator 60 FPS live captures (SF Symbols + `UIVisualEffectView`), as well as real Android 15 (SDK 35) NDK/Gradle APK builds and Emulator 60 FPS live captures (Material 3), are separately certified in [`docs/EXP-MOBILE.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline`](../../docs/EXP-MOBILE.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline). Cross-object success and desktop JNI success on Linux must still not be reported as physical device certification.

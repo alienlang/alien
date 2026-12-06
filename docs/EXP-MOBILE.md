@@ -37,18 +37,19 @@ Following `docs/EXP-ML.md` §1.1 and `AGENTS.md`:
 - Extension-only host tools (`clang`, `gcc`, `javac`/`java` + JDK `jni.h`, `node`, `rustc`, `qemu-aarch64`, `lean`, ASan/UBSan) are preflight-checked by the standalone runner `tests/mobile/run_mobile_tests.aln`. Absent optional tools print `[SKIP] <check>: <tool> not found` and never count as passing a mandatory gate.
 - Fuzzers and sanitizer suites run under explicit memory limits (`systemd-run --user --scope -p MemoryMax=...` or strict allocator caps).
 
-### Planned Host Verification vs Platform Certification Boundaries
-All gates below are **planned prototype deliverables** (not yet executed), split across four distinct tiers:
-1. **Linux Host Execution & Cross-Object Checks (Targeted in Prototype)**:
-   - Native Alien x86-64 and AArch64 (`qemu-aarch64`) execution, kernel differential fuzzing, and 3-way app parity.
+### Host Verification vs Platform Certification Status
+Verification gates are split across four distinct tiers:
+1. **Linux Host Execution & Cross-Object Checks (Landed & Running in `tests/mobile/run_mobile_tests.aln`)**:
+   - Native Alien x86-64 and AArch64 (`qemu-aarch64`) execution, kernel differential fuzzing, and 3-way app parity (`native_alien == am_vm == aot_c11`).
+   - Direct native ARM64 AOT codegen and Mach-O/ELF64 object emission (`lib/exp/mobile/aot_arm64.aln`, `examples/mobile/emit_arm64.aln`, `bench/mobile/bench_aot_arm64.aln`, landed in Milestone 1 `4ad0585bc`).
    - Pure C11 core + iOS C reconciler (`am_ios_reconciler.c` driving `AMUIKitOps` vtable via `AMUIKitMockRuntime.c`) under `-Wall -Wextra -Werror -fsanitize=address,undefined`.
-   - Cross-object compilation of `am_vm.c`, `am_runtime.c`, `am_ios_reconciler.c`, `AMUIKitHost.m` (`-DALIEN_MOBILE_IOS_SHIM -fobjc-arc`), and generated AOT C11 with `clang --target=arm64-apple-ios17.0` to `Mach-O 64-bit arm64` `.o` files (**compiled against hand-written shims, not Apple's iOS SDK**; freestanding `am_mem.h` helpers avoid off-macOS `<string.h>` dependency).
+   - Cross-object compilation of `am_vm.c`, `am_runtime.c`, `am_ios_reconciler.c`, `AMUIKitHost.m` (`-DALIEN_MOBILE_IOS_SHIM -fobjc-arc`), and generated AOT C11 with `clang --target=arm64-apple-ios17.0` to `Mach-O 64-bit arm64` `.o` files (and direct ARM64 `.o` emission without Clang).
    - Cross-object compilation of `am_vm.c`, `am_runtime.c`, `am_jni_bridge.c` (`-DALIEN_MOBILE_ANDROID_SHIM` when no NDK sysroot is present), and generated AOT C11 with `clang --target=aarch64-linux-android29 -fPIC` to `ELF 64-bit ARM aarch64` `.o` files.
-   - Live Linux JVM (`javac` + `java -Xcheck:jni`) execution of `AlienMobileHost.java` + `AlienViewReconciler.java` + `HeadlessAndroidBackend.java` calling real compiled Linux `libalien_mobile_jni.so`. (`AndroidPlatformBackend.java` requires `android.jar` and reports `[SKIP]` when absent.)
+   - Live Linux JVM (`javac` + `java -Xcheck:jni`) execution of `AlienMobileHost.java` + `AlienViewReconciler.java` + `HeadlessAndroidBackend.java` (including Wave 3 `AndroidWave3Test.java`) calling real compiled Linux `libalien_mobile_jni.so`. (`AndroidPlatformBackend.java` requires `android.jar` and reports `[SKIP]` when absent.)
    - Mechanized Lean 4 (`4.36.0`, `0 sorry`, `0 sorryAx`) and `build/alien --verify-native` proofs on `verify_mobile.aln` with named-theorem audits and negative mutation tests.
-2. **SDK Link Certification (Deferred to macOS/Android CI)**: Linking `AMUIKitHost.m` against real Apple `UIKit.framework` in Xcode, and linking `am_jni_bridge.c` + `AndroidPlatformBackend.java` against Android NDK bionic + `android.jar` into an APK.
-3. **Simulator / Emulator Smoke Certification (Deferred)**: Running on iOS Simulator and Android Emulator (ART CheckJNI).
-4. **Physical Device Performance Certification (Deferred)**: Real iPhone / Pixel 120 Hz hardware runs comparing against matched release SwiftUI, Jetpack Compose, and React Native Fabric/Hermes builds. Dev hot-reload is strictly an internal development feature and no App Store distribution claim is made for it.
+2. **SDK Link Certification (Landed on Apple Silicon macOS & Android SDK 35; see §10)**: Real Apple `UIKit.framework` + SwiftUI builds in Xcode (`examples/alienpic/ios/`) and real Android NDK bionic + `android.jar` APK builds (`ext/mobile/android/sdk/`, `examples/mobile/mobile_cli.aln build --target android-apk`) are live and verified.
+3. **Simulator / Emulator Live Certification (Landed; see §10)**: Real iPhone 17 Pro (`iOS 26.2` M1 Simulator, SF Symbols + `UIVisualEffectView`) and Android 15 (`SDK 35` Emulator, Material 3) runs with 60 FPS continuous capture, 10K scroll, pinch-to-zoom, and live hot-reload state preservation are certified in §10.
+4. **Physical 120 Hz Device Performance Certification (Ongoing / Hardware-Dependent)**: Head-to-head physical iPhone / Pixel 120 Hz hardware runs comparing against matched release SwiftUI, Jetpack Compose, and React Native Fabric/Hermes builds remain separate from Simulator/Emulator captures. Dev hot-reload is strictly an internal development feature and no App Store distribution claim is made for it.
 
 ---
 
@@ -396,11 +397,10 @@ All work runs in `<worktree>` (`feat/exp-mobile`) with strict contract-first pha
 
 ---
 
-## 9. Deferred Post-Prototype Roadmap
+## 9. Post-Prototype Status & Remaining Roadmap
 
-- Real macOS/Xcode SDK link + iOS Simulator/iPhone 120 Hz certification and real Android NDK/Gradle APK + Pixel ART certification (with matched SwiftUI, Jetpack Compose, and React Native Fabric/Hermes device measurements).
-- Direct `Mach-O` / Android PIC `.so` emission and `libSystem`/`bionic` runtime backend inside core `src/xa_be_a64.aln`.
-- Multi-chunk `AMBP` (`CONTINUES`), variable-height `LazyList` (prefix-sum/Fenwick + scroll-anchor correction), multi-line `flex-wrap`, RTL bidi layout, declarative compositor animations (`OP_ANIMATE`), and DWARF/dSYM crash symbolication.
+- **Landed since prototype**: Real Apple Silicon Xcode/UIKit SDK link and iOS 26.2 Simulator 60 FPS certification plus real Android 15 NDK/Gradle APK and Emulator certification (§10); Direct ARM64 AOT codegen and Mach-O/ELF64 object writers in `lib/exp/mobile/aot_arm64.aln` (`4ad0585bc`, Milestone 1); Wave 3 Core AMEV/insets/deep-link admission (`392532337`) and Wave 3 Android View Host (`c2bfa5657`, see [EXP-MOBILE-WAVE3.md](EXP-MOBILE-WAVE3.md)); and smooth compositor/host transitions across Web/Wasm, iOS, and Android (`d1f11fde4`).
+- **Remaining roadmap**: Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, and React Native Fabric/Hermes builds; core `src/xa_be_a64.aln` `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission; multi-chunk `AMBP` (`CONTINUES`), variable-height `LazyList` (prefix-sum/Fenwick + scroll-anchor correction), multi-line `flex-wrap`, RTL bidi layout, and DWARF/dSYM crash symbolication.
 
 ---
 
