@@ -80,82 +80,79 @@ xa_air_pwf_imm_p(Op, K) ->
 %% plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
 %% thread context or an arena, or returns abnormally except by a noreturn trap.
 xa_air_pwf_safe_op_p(Op) ->
-    xa_str_in(
-        Op,
-        "h.const",
-        "h.refine",
-        "l.add",
-        "l.sub",
-        "l.mul",
-        "l.and",
-        "l.or",
-        "l.xor",
-        "l.shl",
-        "l.shr",
-        "l.sar",
-        "l.neg",
-        "l.not",
-        "l.add.ovf",
-        "l.sub.ovf",
-        "l.mul.ovf",
-        "l.add.c",
-        "l.sub.c",
-        "l.mulh",
-        "l.umulh",
-        "l.sdiv",
-        "l.srem",
-        "l.udiv",
-        "l.urem",
-        "l.eq",
-        "l.ne",
-        "l.lt",
-        "l.le",
-        "l.gt",
-        "l.ge",
-        "l.ult",
-        "l.ule",
-        "l.ugt",
-        "l.uge",
-        "l.select",
-        "l.copy",
-        "l.load",
-        "l.loadx",
-        "l.load.imm",
-        "l.tc.load",
-        "l.store",
-        "l.storex",
-        "l.fix.word",
-        "l.val.bits",
-        "l.tag",
-        "l.untag",
-        "l.i64.to.ptr",
-        "l.ptr.to.i64",
-        "l.ptr.add",
-        "l.trunc",
-        "l.zext",
-        "l.sext",
-        "l.fadd",
-        "l.fsub",
-        "l.fmul",
-        "l.fdiv",
-        "l.fsqrt",
-        "l.fma",
-        "l.fmsub",
-        "l.fcmp",
-        "l.cvt.i64.f64",
-        "l.cvt.f64.i64",
-        "l.cvt.f32.f64",
-        "l.cvt.f64.f32",
-        "l.bitcast",
-        "l.bits.f64",
-        "l.f64.bits",
-        "l.clz",
-        "l.ctz",
-        "l.popcnt",
-        "l.bswap",
-        "l.rotr32",
-        "l.nop"
-    ).
+    ((Op =:= "h.const") orelse
+        (Op =:= "h.refine") orelse
+        (Op =:= "l.add") orelse
+        (Op =:= "l.sub") orelse
+        (Op =:= "l.mul") orelse
+        (Op =:= "l.and") orelse
+        (Op =:= "l.or") orelse
+        (Op =:= "l.xor") orelse
+        (Op =:= "l.shl") orelse
+        (Op =:= "l.shr") orelse
+        (Op =:= "l.sar") orelse
+        (Op =:= "l.neg") orelse
+        (Op =:= "l.not") orelse
+        (Op =:= "l.add.ovf") orelse
+        (Op =:= "l.sub.ovf") orelse
+        (Op =:= "l.mul.ovf") orelse
+        (Op =:= "l.add.c") orelse
+        (Op =:= "l.sub.c") orelse
+        (Op =:= "l.mulh") orelse
+        (Op =:= "l.umulh") orelse
+        (Op =:= "l.sdiv") orelse
+        (Op =:= "l.srem") orelse
+        (Op =:= "l.udiv") orelse
+        (Op =:= "l.urem") orelse
+        (Op =:= "l.eq") orelse
+        (Op =:= "l.ne") orelse
+        (Op =:= "l.lt") orelse
+        (Op =:= "l.le") orelse
+        (Op =:= "l.gt") orelse
+        (Op =:= "l.ge") orelse
+        (Op =:= "l.ult") orelse
+        (Op =:= "l.ule") orelse
+        (Op =:= "l.ugt") orelse
+        (Op =:= "l.uge") orelse
+        (Op =:= "l.select") orelse
+        (Op =:= "l.copy") orelse
+        (Op =:= "l.load") orelse
+        (Op =:= "l.loadx") orelse
+        (Op =:= "l.load.imm") orelse
+        (Op =:= "l.tc.load") orelse
+        (Op =:= "l.store") orelse
+        (Op =:= "l.storex") orelse
+        (Op =:= "l.fix.word") orelse
+        (Op =:= "l.val.bits") orelse
+        (Op =:= "l.tag") orelse
+        (Op =:= "l.untag") orelse
+        (Op =:= "l.i64.to.ptr") orelse
+        (Op =:= "l.ptr.to.i64") orelse
+        (Op =:= "l.ptr.add") orelse
+        (Op =:= "l.trunc") orelse
+        (Op =:= "l.zext") orelse
+        (Op =:= "l.sext") orelse
+        (Op =:= "l.fadd") orelse
+        (Op =:= "l.fsub") orelse
+        (Op =:= "l.fmul") orelse
+        (Op =:= "l.fdiv") orelse
+        (Op =:= "l.fsqrt") orelse
+        (Op =:= "l.fma") orelse
+        (Op =:= "l.fmsub") orelse
+        (Op =:= "l.fcmp") orelse
+        (Op =:= "l.cvt.i64.f64") orelse
+        (Op =:= "l.cvt.f64.i64") orelse
+        (Op =:= "l.cvt.f32.f64") orelse
+        (Op =:= "l.cvt.f64.f32") orelse
+        (Op =:= "l.bitcast") orelse
+        (Op =:= "l.bits.f64") orelse
+        (Op =:= "l.f64.bits") orelse
+        (Op =:= "l.clz") orelse
+        (Op =:= "l.ctz") orelse
+        (Op =:= "l.popcnt") orelse
+        (Op =:= "l.bswap") orelse
+        (Op =:= "l.rotr32") orelse
+        (Op =:= "l.nop")).
 
 %% True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
 xa_air_pwf_safe_inst_p(Ins) ->
@@ -498,12 +495,15 @@ xa_air_pwf_fail_kind(Insts, I, N, V) ->
 %% Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
 xa_air_pwf_skip_op_p(Ins) ->
     Op = xa_air_pwf_op(Ins),
-    case xa_str_in(Op, "l.val.bits", "l.and", "l.eq", "l.ne", "l.load", "l.sub", "h.const") of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            ((Op =:= "call.rt") andalso
-                (xa_air_v_callee_name(xa_air_inst_args(Ins)) =:= "rt_w1d_vec_writable"))
-    end.
+    ((Op =:= "l.val.bits") orelse
+        (Op =:= "l.and") orelse
+        (Op =:= "l.eq") orelse
+        (Op =:= "l.ne") orelse
+        (Op =:= "l.load") orelse
+        (Op =:= "l.sub") orelse
+        (Op =:= "h.const") orelse
+        ((Op =:= "call.rt") andalso
+            (xa_air_v_callee_name(xa_air_inst_args(Ins)) =:= "rt_w1d_vec_writable"))).
 
 %% True when every instruction `i..n-1` of a skipped block is a pure guard computation whose value is used only
 %% inside the skipped blocks (`uses` counts the whole function, `lu` the skipped blocks).

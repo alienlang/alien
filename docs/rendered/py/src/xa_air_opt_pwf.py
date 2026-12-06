@@ -100,81 +100,216 @@ def xa_air_pwf_imm_p(op, k):
 # plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
 # thread context or an arena, or returns abnormally except by a noreturn trap.
 def xa_air_pwf_safe_op_p(op):
-    return xa_str_in(
-        op,
-        "h.const",
-        "h.refine",
-        "l.add",
-        "l.sub",
-        "l.mul",
-        "l.and",
-        "l.or",
-        "l.xor",
-        "l.shl",
-        "l.shr",
-        "l.sar",
-        "l.neg",
-        "l.not",
-        "l.add.ovf",
-        "l.sub.ovf",
-        "l.mul.ovf",
-        "l.add.c",
-        "l.sub.c",
-        "l.mulh",
-        "l.umulh",
-        "l.sdiv",
-        "l.srem",
-        "l.udiv",
-        "l.urem",
-        "l.eq",
-        "l.ne",
-        "l.lt",
-        "l.le",
-        "l.gt",
-        "l.ge",
-        "l.ult",
-        "l.ule",
-        "l.ugt",
-        "l.uge",
-        "l.select",
-        "l.copy",
-        "l.load",
-        "l.loadx",
-        "l.load.imm",
-        "l.tc.load",
-        "l.store",
-        "l.storex",
-        "l.fix.word",
-        "l.val.bits",
-        "l.tag",
-        "l.untag",
-        "l.i64.to.ptr",
-        "l.ptr.to.i64",
-        "l.ptr.add",
-        "l.trunc",
-        "l.zext",
-        "l.sext",
-        "l.fadd",
-        "l.fsub",
-        "l.fmul",
-        "l.fdiv",
-        "l.fsqrt",
-        "l.fma",
-        "l.fmsub",
-        "l.fcmp",
-        "l.cvt.i64.f64",
-        "l.cvt.f64.i64",
-        "l.cvt.f32.f64",
-        "l.cvt.f64.f32",
-        "l.bitcast",
-        "l.bits.f64",
-        "l.f64.bits",
-        "l.clz",
-        "l.ctz",
-        "l.popcnt",
-        "l.bswap",
-        "l.rotr32",
-        "l.nop"
+    return (
+        al_equal(op, "h.const") or
+        (
+            al_equal(op, "h.refine") or
+            (
+                al_equal(op, "l.add") or
+                (
+                    al_equal(op, "l.sub") or
+                    (
+                        al_equal(op, "l.mul") or
+                        (
+                            al_equal(op, "l.and") or
+                            (
+                                al_equal(op, "l.or") or
+                                (
+                                    al_equal(op, "l.xor") or
+                                    (
+                                        al_equal(op, "l.shl") or
+                                        (
+                                            al_equal(op, "l.shr") or
+                                            (
+                                                al_equal(op, "l.sar") or
+                                                (
+                                                    al_equal(op, "l.neg") or
+                                                    (
+                                                        al_equal(op, "l.not") or
+                                                        (
+                                                            al_equal(op, "l.add.ovf") or
+                                                            (
+                                                                al_equal(op, "l.sub.ovf") or
+                                                                (
+                                                                    al_equal(op, "l.mul.ovf") or
+                                                                    (
+                                                                        al_equal(op, "l.add.c") or
+                                                                        (
+                                                                            al_equal(op, "l.sub.c") or
+                                                                            (
+                                                                                al_equal(op, "l.mulh") or
+                                                                                (
+                                                                                    al_equal(op, "l.umulh") or
+                                                                                    (
+                                                                                        al_equal(op, "l.sdiv") or
+                                                                                        (
+                                                                                            al_equal(op, "l.srem") or
+                                                                                            (
+                                                                                                al_equal(op, "l.udiv") or
+                                                                                                (
+                                                                                                    al_equal(op, "l.urem") or
+                                                                                                    (
+                                                                                                        al_equal(op, "l.eq") or
+                                                                                                        (
+                                                                                                            al_equal(op, "l.ne") or
+                                                                                                            (
+                                                                                                                al_equal(op, "l.lt") or
+                                                                                                                (
+                                                                                                                    al_equal(op, "l.le") or
+                                                                                                                    (
+                                                                                                                        al_equal(op, "l.gt") or
+                                                                                                                        (
+                                                                                                                            al_equal(op, "l.ge") or
+                                                                                                                            (
+                                                                                                                                al_equal(op, "l.ult") or
+                                                                                                                                (
+                                                                                                                                    al_equal(op, "l.ule") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(op, "l.ugt") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(op, "l.uge") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(op, "l.select") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(op, "l.copy") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(op, "l.load") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(op, "l.loadx") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(op, "l.load.imm") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(op, "l.tc.load") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(op, "l.store") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(op, "l.storex") or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_equal(op, "l.fix.word") or
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_equal(op, "l.val.bits") or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_equal(op, "l.tag") or
+                                                                                                                                                                                        (
+                                                                                                                                                                                            al_equal(op, "l.untag") or
+                                                                                                                                                                                            (
+                                                                                                                                                                                                al_equal(op, "l.i64.to.ptr") or
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    al_equal(op, "l.ptr.to.i64") or
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        al_equal(op, "l.ptr.add") or
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            al_equal(op, "l.trunc") or
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                al_equal(op, "l.zext") or
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    al_equal(op, "l.sext") or
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        al_equal(op, "l.fadd") or
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            al_equal(op, "l.fsub") or
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                al_equal(op, "l.fmul") or
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    al_equal(op, "l.fdiv") or
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        al_equal(op, "l.fsqrt") or
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            al_equal(op, "l.fma") or
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                al_equal(op, "l.fmsub") or
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    al_equal(op, "l.fcmp") or
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        al_equal(op, "l.cvt.i64.f64") or
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            al_equal(op, "l.cvt.f64.i64") or
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                al_equal(op, "l.cvt.f32.f64") or
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    al_equal(op, "l.cvt.f64.f32") or
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        al_equal(op, "l.bitcast") or
+                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                            al_equal(op, "l.bits.f64") or
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                al_equal(op, "l.f64.bits") or
+                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                    al_equal(op, "l.clz") or
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        al_equal(op, "l.ctz") or
+                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                            al_equal(op, "l.popcnt") or
+                                                                                                                                                                                                                                                                                            (al_equal(op, "l.bswap") or (al_equal(op, "l.rotr32") or al_equal(op, "l.nop")))
+                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     )
 
 # True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
@@ -420,11 +555,29 @@ def xa_air_pwf_fail_kind(insts, i, n, v):
 # Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
 def xa_air_pwf_skip_op_p(ins):
     op = xa_air_pwf_op(ins)
-    return al_or(
-        xa_str_in(op, "l.val.bits", "l.and", "l.eq", "l.ne", "l.load", "l.sub", "h.const"),
-        lambda: (
-            al_equal(op, "call.rt") and
-            al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_vec_writable")
+    return (
+        al_equal(op, "l.val.bits") or
+        (
+            al_equal(op, "l.and") or
+            (
+                al_equal(op, "l.eq") or
+                (
+                    al_equal(op, "l.ne") or
+                    (
+                        al_equal(op, "l.load") or
+                        (
+                            al_equal(op, "l.sub") or
+                            (
+                                al_equal(op, "h.const") or
+                                (
+                                    al_equal(op, "call.rt") and
+                                    al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_vec_writable")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
         )
     )
 
