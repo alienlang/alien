@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 188 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 189 fns, 0 structs | 15 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1652,8 +1652,8 @@ pub fn xa_air_pool_raw_data(xs: Val) -> Val {
     }
 }
 
-/// Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
-pub fn xa_build_user_data_opts(mod_: Val, pool_p: Val) -> Val {
+/// Assemble user data, optionally pooling native constants and appending the native backtrace extension.
+pub fn xa_build_user_data_opts(mod_: Val, pool_p: Val, btbl_p: Val) -> Val {
     let rbigs = reverse(xa_cmod_xcmbigord(mod_));
     let rsyms = reverse(xa_cmod_xcmsymord(mod_));
     let d0 = xa_asm(None, label("xa_user_globals_start"));
@@ -1679,25 +1679,30 @@ pub fn xa_build_user_data_opts(mod_: Val, pool_p: Val) -> Val {
     );
     let d9 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod_), mod_, d8b);
     let d10 = xa_asm(d9, label("xa_exports_table"));
-    let expnames = xa_export_names_for(mod_);
-    let __th_1 = d10;
-    let __th_2 = xa_emit_data_exports_body(expnames, mod_, __th_1);
-    let __th_3 = xa_emit_exports_btbl_term_onto(__th_2);
-    let __th_4 = xa_emit_data_exports_body(xa_cmod_xcmfunord(mod_), mod_, __th_3);
-    let __th_5 = xa_emit_data_lam_btbl_loop(xa_cmod_xcmdata(mod_), mod_, __th_4);
-    let __th_6 = xa_emit_exports_term_onto(__th_5);
-    let __th_7 = xa_emit_data_prof_table(mod_, __th_6);
-    reverse(__th_7)
+    let d11 = xa_emit_data_exports_body(xa_export_names_for(mod_), mod_, d10);
+    let d12 = (if al_truthy(&(btbl_p)) { xa_emit_data_btbl(mod_, d11) } else { d11 });
+    let __th_1 = d12;
+    let __th_2 = xa_emit_exports_term_onto(__th_1);
+    let __th_3 = xa_emit_data_prof_table(mod_, __th_2);
+    reverse(__th_3)
+}
+
+/// Append the metadata used to symbolize native return addresses, after the public export entries.
+pub fn xa_emit_data_btbl(mod_: Val, acc: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = xa_emit_exports_btbl_term_onto(__th_1);
+    let __th_3 = xa_emit_data_exports_body(xa_cmod_xcmfunord(mod_), mod_, __th_2);
+    xa_emit_data_lam_btbl_loop(xa_cmod_xcmdata(mod_), mod_, __th_3)
 }
 
 /// Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
 pub fn xa_build_user_data(mod_: Val) -> Val {
-    xa_build_user_data_opts(mod_, None)
+    xa_build_user_data_opts(mod_, None, true)
 }
 
 /// Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 pub fn xa_build_user_data_pooled(mod_: Val) -> Val {
-    xa_build_user_data_opts(mod_, true)
+    xa_build_user_data_opts(mod_, true, true)
 }
 
 /// Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
