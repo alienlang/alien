@@ -1046,6 +1046,7 @@
     ((equal name "i64-vec-radix-part8") (list 4 "rt_b_i64_vec_radix_part8" "rt_clo_i64_vec_radix_part8"))
     ((equal name "i64-vec-count-distinct-sel") (list 2 "rt_b_i64_vec_count_distinct_sel" "rt_clo_i64_vec_count_distinct_sel"))
     ((equal name "i64-vec-hash-sum") (list 4 "rt_b_i64_vec_hash_sum" "rt_clo_i64_vec_hash_sum"))
+    ((equal name "i64-vec-ntt") (list 4 "rt_b_i64_vec_ntt" "rt_clo_i64_vec_ntt"))
     (t (xa-builtin-info-i32 name))))
 
 ;; Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
@@ -2460,7 +2461,7 @@
                    (and (equal argc 1) (equal hname "i64-vec-from-list"))
                    (and (equal argc 2) (equal hname "ffi-read-i64-vec"))
                    (and (equal argc 3) (xa-str-in hname "i64-vec-set" "fd-mmap-read-i64-vec" "bytes-to-i64-vec"))
-                   (and (equal argc 4) (equal hname "i32-vec-hist")))
+                   (and (equal argc 4) (xa-str-in hname "i32-vec-hist" "i64-vec-ntt")))
                "i64-vec")
               ((or (and (equal argc 1) (equal hname "i32-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "i32-vec-make" "i32-vec-add"))

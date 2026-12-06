@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -654,6 +654,8 @@ def xct_rt_kind(name: str):
         return "vset"
     elif al_equal(name, "rt_b_i64_vec_make"):
         return "vmake"
+    elif (al_equal(name, "rt_b_i64_vec_ntt") or al_equal(name, "rt_fbip_i64_vec_ntt")):
+        return "vntt"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif (al_equal(name, "rt_fbip_strbuf_push_u56") or
@@ -726,6 +728,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), a1, ("index passed to " + name), where)
         c2 = xct_need_fixnum(c1, a2, name, where)
         return (xct_rg_write_loop(c2, xct_base_ids(a0), 16, xct_store_taint(c2, a2), xct_fixnum_p(a2)), a0)
+    elif al_equal(kind, "vntt"):
+        return xct_rt_ntt(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
         c1 = xct_need_fixnum(xct_need_pub(c, a0, ("allocation length passed to " + name), where), a1, name, where)
         return (xct_rg_put(c1, site, None, xct_s(a1), xct_fixnum_p(a1), "i64vec"), xct_ptr_av(site, "i64vec"))
@@ -743,6 +747,20 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
             if al_truthy(ms)
             else c1
         ), site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+
+# CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
+# public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
+# input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
+# bit 60, so the content stays in fixnum range.
+def xct_rt_ntt(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), xct_arg(args, 1), ("mode passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), ("offset passed to " + name), where), xct_arg(args, 3), ("polynomial count passed to " + name), where)
+    s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
+    if al_equal(name, "rt_fbip_i64_vec_ntt"):
+        return (xct_rg_write_loop(c2, xct_base_ids(a0), 16, s, True), a0)
+    else:
+        return (xct_rg_put(c2, site, None, s, True, "i64vec"), xct_ptr_av(site, "i64vec"))
 
 # Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
 # Helpers without a summary fail closed when any input (or anything it points to) is secret.

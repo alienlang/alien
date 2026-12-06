@@ -327,6 +327,7 @@
        "(def- kem-ntt-probe ((s str)) -> i64 (at (kn/ntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
        "(def- kem-invntt-probe ((s str)) -> i64 (at (kn/invntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
        "(def- dsa-ntt-probe ((s str)) -> i64 (at (dn/ntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
+       "(def- ntt-secret-off-probe ((s str)) -> i64 (at (i64-vec-ntt (i64-vec-make 512 0) 2 (fxand (byte s 0) 1) 1) 5))\n"
        "(def- aes-block-probe ((k str) (blk str)) -> str (aes/aes-ct-encrypt-block (ks-from k 0 (i64-vec-make 88 0)) blk))\n"
        "(def xa-cli-main () !io\n"
        "  (let ((key \"0123456789abcdef\"))\n"
@@ -335,7 +336,7 @@
        "           (print (kem-invntt-probe key)) (print (dn/montgomery-reduce 12345)) (print (dn/reduce32 12345))\n"
        "           (print (dn/caddq -5)) (print (dn/freeze 77)) (print (dn/high-bits 12345 95232)) (print (dn/low-bits 12345 95232))\n"
        "           (print (dn/parts-hi (dn/decompose 12345 95232))) (print (dn/make-hint 1 2 95232)) (print (dn/use-hint 1 12345 95232))\n"
-       "           (print (dsa-ntt-probe key)) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
+       "           (print (dsa-ntt-probe key)) (print (ntt-secret-off-probe key)) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
        "           (print (aes/aes128-ct-block key key)) 0)))\n"))
 
 ;; P-256 audit fixture: exp.x509_crypto with its import closure and a driver reaching the CT field/scalar code.
@@ -356,9 +357,11 @@
 ;; Audit findings that still fail closed on both targets: (spec needle). ML-DSA decompose builds its Parts result
 ;; through an unaudited rt_alloc (and, unoptimized, a tag dispatch rt_val_to_raw_i64 on the secret fields); the
 ;; bitsliced AES rounds pass their 8 secret planes (11 arguments, 8 return values) through thread-control-block
-;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove.
+;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove; and an
+;; `i64-vec-ntt` call whose polynomial offset is secret violates the builtin's public-argument summary.
 (def- pq-findings () -> (list (list str))
   (list (list "decompose:0x" "unaudited runtime helper rt_alloc")
+        (list "ntt-secret-off-probe:0s" "secret offset passed to")
         (list "aes-block-probe:0s,1s" "secret store into the thread control block")
         (list "aes-ct-key-schedule:0s" "unproven fixnum range")))
 

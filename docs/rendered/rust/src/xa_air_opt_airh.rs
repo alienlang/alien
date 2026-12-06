@@ -404,7 +404,8 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_i64_vec_set") ||
         (rtn == "rt_b_bytes_to_i64_vec") ||
         (rtn == "rt_fbip_i64_vec_set") ||
-        (rtn == "rt_b_i32_vec_hist")) {
+        (rtn == "rt_b_i32_vec_hist") ||
+        al_truthy(&(xa_word_ntt_rt_p(rtn)))) {
         vec!["kind", "i64-vec"]
     } else if ((rtn == "rt_b_i32_vec_make") ||
         (rtn == "rt_b_i32_vec_from_list") ||
