@@ -1,0 +1,595 @@
+;;; xa_comp_traits_at.aln -- Wave-T15 associated types: declarations, bindings, projections and normalization
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;;; ============================================================================
+;;; Wave-T15 Feature A2: associated types (docs/WAVE-T15-DESIGN.md Section 3)
+;;; ============================================================================
+;;;   (trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))
+;;;   (impl (a) (Seq (list a)) (:type Elem a) (def seq-head ((xs (list a))) -> (? a) ...))
+;;;   (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) ...)
+;;; An associated type name is a trait member (`at:<name>` -> owning trait), in the namespace methods use. A
+;;; projection `(Elem T1 ... Tn)` applies it to the trait's parameters. Pass A expands a bare `Elem` inside the
+;;; trait into `(Elem tp1 ... tpn)` and inside an impl into its binding. Pass B normalizes every projection whose
+;;; arguments select an impl (`xa-trat-normalize`) and, inside a template's abstract check copy, replaces one over
+;;; rigid variables by a synthetic rigid parameter `__xat_at_<name>_<args>` (`xa-trat-skolem-name`). Normalization
+;;; shares one work budget and one active-path visited set, so a projection cycle through blanket impls fails
+;;; closed. Impl bindings live in `ab:<trait>|<tuple-ident>` (concrete) or in the parameterized impl record.
+
+;; Prefix of every synthetic rigid parameter a projection over template variables becomes in a check copy.
+(def xa-trat-skolem-pfx () "__xat_at_")
+
+;;; ---- declarations --------------------------------------------------------------
+
+;; Tests whether a type expression is a projection: a list headed by a declared associated type name.
+(def xa-trat-proj-p (x ctx)
+  (and (pairp x) (symbolp (car x)) (not (null (car x)))
+    (xa-sb-has-p (cat "at:" (string-downcase (str (car x)))) ctx)))
+
+;; Owning trait of an associated type name, or nil.
+(def xa-trat-owner (alow ctx)
+  (let ((h (xa-avl-get (cat "at:" alow) ctx))) (if (null h) nil (cdr h))))
+
+;; Registers each associated type of a trait in the program-wide member namespace.
+(def xa-trat-add-names (assocs tlow ctx)
+  (if (null (pairp assocs))
+    ctx
+    (xa-trat-add-names (cdr assocs) tlow
+      (xa-avl-put " ?hasat" t (xa-avl-put (cat "at:" (car (car assocs))) tlow ctx)))))
+
+;; Validates the bounds of an associated type declaration: single-parameter traits already declared.
+(def xa-trat-bounds (xs adisp disp ctx acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (null (xa-trmp-kw-p (car xs)))))
+     (error (cat "Trait error: malformed bound of associated type " (cat adisp (cat " in trait " disp)))))
+    (t
+     (let* ((blow (string-downcase (str (car xs))))
+            (br (xa-trmp-trec blow ctx)))
+       (cond
+         ((and (null br) (xa-sb-has-p " ?iface" ctx)) (xa-trat-bounds (cdr xs) adisp disp ctx (cons blow acc)))
+         ((null br) (error (cat "Trait error: unknown trait " (cat (str (car xs)) (cat " bounding associated type " adisp)))))
+         (t
+          (let ((_a (xa-trmp-chk-arity (str (car xs)) (xa-trmp-trec-n br) 1)))
+            (xa-trat-bounds (cdr xs) adisp disp ctx (cons blow acc)))))))))
+
+;; Diagnostic for an associated type name that collides with another declaration.
+(def xa-trat-collide (adisp disp what)
+  (error (cat "Trait error: associated type " (cat adisp (cat " of trait " (cat disp (cat " collides with " what)))))))
+
+;; Validates the name of one associated type against the Section 3.2 namespace rule.
+(def xa-trat-chk-name (nm adisp disp tps ctx seen)
+  (let ((base (xa-tr-base-name nm))
+        (mh (xa-avl-get (cat "m:" nm) ctx))
+        (ah (xa-avl-get (cat "at:" nm) ctx)))
+    (cond
+      ((or (null (xa-tr-qual-name-ok-p nm)) (xa-tr-reserved-name-p nm) (equal (at adisp 0) 33))
+       (error (cat "Trait error: invalid associated type name " (cat adisp (cat " in trait " disp)))))
+      ((or (xa-prim-type-name-p base) (equal base "record")) (xa-trat-collide adisp disp (cat "builtin type " base)))
+      ((xa-str-in-list-p nm tps) (xa-trat-collide adisp disp (cat "type parameter " nm)))
+      ((or (xa-sb-has-p (cat "ty:" nm) ctx) (xa-sb-has-p (cat "tya:" nm) ctx)) (xa-trat-collide adisp disp (cat "type " nm)))
+      ((not (null mh)) (xa-trat-collide adisp disp (cat "trait " (cdr mh))))
+      ((not (null ah)) (xa-trat-collide adisp disp (cat "trait " (cdr ah))))
+      ((xa-sb-has-p nm seen)
+       (error (cat "Trait error: duplicate associated type " (cat adisp (cat " in trait " disp)))))
+      (t t))))
+
+;; Validates every `(:type Name Bound ...)` entry of a trait into `((name-low disp (bound-low ...)) ...)`.
+(def xa-trat-parse-decls (es disp tlow tps ctx seen acc)
+  (if (null (pairp es))
+    (reverse acc)
+    (let* ((e (car es))
+           (_sh (if (and (xa-proper-list-p e) (pairp (cdr e)) (symbolp (nth 1 e)) (not (null (nth 1 e)))
+                      (null (xa-trmp-kw-p (nth 1 e))) (null (xa-decl-name-bad-p (nth 1 e))))
+                  t
+                  (error (cat "Trait error: malformed associated type declaration " (cat (format-sexp e)
+                    (cat " in trait " disp))))))
+           (adisp (str (nth 1 e)))
+           (nm (string-downcase adisp))
+           (_n (xa-trat-chk-name nm adisp disp tps ctx seen))
+           (bs (xa-trat-bounds (cdr (cdr e)) adisp disp ctx nil)))
+      (xa-trat-parse-decls (cdr es) disp tlow tps ctx (xa-avl-put nm t seen) (cons (list nm adisp bs) acc)))))
+
+;;; ---- bare associated type names ---------------------------------------------------
+
+;; Replacement map of the bare associated type names of a trait (`elem` -> `(Elem a b)`) when `binds` is nil, or
+;; of an impl's bindings (`elem` -> its bound type) otherwise.
+(def xa-trat-bare-env (assocs tps binds acc)
+  (if (null (pairp assocs))
+    acc
+    (let* ((a (car assocs))
+           (rep (if (null binds) (cons (sym (nth 1 a)) (xa-tr-syms tps nil)) (xa-trat-bind-of (car a) binds))))
+      (xa-trat-bare-env (cdr assocs) tps binds (if (null rep) acc (xa-avl-put (car a) rep acc))))))
+
+;; Bound type of one associated type in an impl's `((name . type) ...)` bindings, or nil.
+(def xa-trat-bind-of (nm binds)
+  (cond
+    ((null (pairp binds)) nil)
+    ((equal nm (car (car binds))) (cdr (car binds)))
+    (t (xa-trat-bind-of nm (cdr binds)))))
+
+;; Rewrites the bare associated type names of a type expression through `env`, leaving the head of an explicit
+;; projection in place so `(Elem c)` stays a projection.
+(def xa-trat-bare-ty (ty env)
+  (cond
+    ((null ty) ty)
+    ((symbolp ty)
+     (let ((h (xa-avl-get (string-downcase (str ty)) env))) (if (null h) ty (cdr h))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xa-sb-has-p (string-downcase (str (car ty))) env))
+     (cons (car ty) (xa-trat-bare-list (cdr ty) env nil)))
+    ((pairp ty) (xa-trat-bare-list ty env nil))
+    (t ty)))
+
+;; Spine walk of `xa-trat-bare-ty`, preserving a dotted tail.
+(def xa-trat-bare-list (xs env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-tr-rev-onto acc (xa-trat-bare-ty1 xs env)))
+    (t (xa-trat-bare-list (cdr xs) env (cons (xa-trat-bare-ty1 (car xs) env) acc)))))
+
+;; Indirection keeping `xa-trat-bare-ty` free of non-tail direct self-recursion.
+(def xa-trat-bare-ty1 (ty env)
+  (xa-trat-bare-ty ty env))
+
+;; Rewrites bare associated type names inside the method entries of a trait (`binds` nil) or the method
+;; definitions of an impl: signature types directly, and the type annotations of a default body through the
+;; `xa-tr-dm-subst` walker in its environment mode.
+(def xa-trat-expand-bare-ms (ms assocs tps binds)
+  (let ((env (xa-trat-bare-env assocs tps binds nil)))
+    (if (null env) ms (xa-trat-bare-ms-loop ms env nil))))
+
+;; Rewrites each method entry of `xa-trat-expand-bare-ms`.
+(def xa-trat-bare-ms-loop (ms env acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (xa-trat-bare-ms-loop (cdr ms) env (cons (xa-trat-bare-entry (car ms) env) acc))))
+
+;; Rewrites one method entry: `(def m params -> R body ...)` (default or impl method) or `(m params -> R ...)`.
+(def xa-trat-bare-entry (m env)
+  (cond
+    ((null (and (pairp m) (xa-proper-list-p m) (symbolp (car m)) (pairp (cdr m)))) m)
+    ((and (xa-str-in (xa-tr-base-name (string-downcase (str (car m)))) "def" "defun") (pairp (cdr (cdr m))))
+     (cons (car m) (cons (nth 1 m) (xa-trat-bare-sig (cdr (cdr m)) env t))))
+    (t (cons (car m) (xa-trat-bare-sig (cdr m) env nil)))))
+
+;; Rewrites `(params -> R rest ...)`: parameter types, the return type and, with `body`, the rest through the
+;; annotation walker; without it the rest (effects and contracts) is kept.
+(def xa-trat-bare-sig (xs env body)
+  (let* ((ps (car xs))
+         (nps (if (xa-proper-list-p ps) (xa-tr-dm-binders ps nil (xa-avl-put " ?bare" env nil) nil) ps))
+         (rest (cdr xs)))
+    (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)))
+      (cons nps (cons (car rest) (cons (xa-trat-bare-ty (nth 1 rest) env)
+        (if body (xa-tr-dm-subst (cdr (cdr rest)) nil (xa-avl-put " ?bare" env nil)) (cdr (cdr rest))))))
+      (cons nps (if body (xa-tr-dm-subst rest nil (xa-avl-put " ?bare" env nil)) rest)))))
+
+;;; ---- impl bindings ------------------------------------------------------------------
+
+;; The declaration of the associated type a binding names (matched by base name, so a module-qualified trait's
+;; `m/elem` and an impl's bare `Elem` agree), or nil.
+(def xa-trat-find-decl (nm assocs)
+  (cond
+    ((null assocs) nil)
+    ((equal (xa-tr-base-name (car (car assocs))) (xa-tr-base-name nm)) (car assocs))
+    (t (xa-trat-find-decl nm (cdr assocs)))))
+
+;; Validates every `(:type Name T)` entry of an impl into `((name-low . T) ...)`: each associated type of the trait
+;; bound exactly once, by a closed type over the impl's own variables (Section 3.3).
+(def xa-trat-parse-bindings (es trec tdisp tydisp ivs ctx acc)
+  (if (null (pairp es))
+    (xa-trat-chk-all-bound (xa-trmp-trec-assocs trec) acc tdisp tydisp)
+    (let* ((e (car es))
+           (_sh (if (and (xa-proper-list-p e) (equal (xa-list-len e) 3) (symbolp (nth 1 e)) (not (null (nth 1 e))))
+                  t
+                  (error (cat "Impl error: malformed associated type binding " (cat (format-sexp e)
+                    (cat " in impl of trait " (cat tdisp (cat " for " tydisp))))))))
+           (d (xa-trat-find-decl (string-downcase (str (nth 1 e))) (xa-trmp-trec-assocs trec)))
+           (_k (if (null d) (error (cat "Impl error: trait " (cat tdisp (cat " has no associated type " (str (nth 1 e)))))) t))
+           (_dup (if (null (xa-trat-bind-of (car d) acc))
+                   t
+                   (error (cat "Impl error: duplicate binding of associated type " (cat (nth 1 d)
+                     (cat " in impl of trait " (cat tdisp (cat " for " tydisp))))))))
+           (ty (xa-tr-exp-ty (nth 2 e) ivs ctx))
+           (_v (xa-trat-chk-binding (nth 2 e) (nth 1 d) ivs ctx))
+           (_ve (xa-trat-chk-binding ty (nth 1 d) ivs ctx)))
+      (xa-trat-parse-bindings (cdr es) trec tdisp tydisp ivs ctx (cons (cons (car d) ty) acc)))))
+
+;; Fails when an impl leaves an associated type of its trait unbound.
+(def xa-trat-chk-all-bound (assocs binds tdisp tydisp)
+  (cond
+    ((null assocs) (reverse binds))
+    ((null (xa-trat-bind-of (car (car assocs)) binds))
+     (error (cat "Impl error: impl of trait " (cat tdisp (cat " for " (cat tydisp
+       (cat " does not bind associated type " (nth 1 (car assocs)))))))))
+    (t (xa-trat-chk-all-bound (cdr assocs) binds tdisp tydisp))))
+
+;; Tests whether a type alias name is a refinement alias `(type Port (i64 p pred))`.
+(def xa-trat-refined-alias-p (nm ctx)
+  (let ((h (xa-avl-get (cat "tyar:" nm) ctx))) (and h (cdr h))))
+
+;; Validates the shape of one associated type binding: no uniqueness annotation, no effect, length or row
+;; variable the impl does not declare (it declares none), and no refined alias.
+(def xa-trat-chk-binding (ty adisp ivs ctx)
+  (xa-trat-chk-bind-loop (list ty) ty adisp ivs ctx))
+
+;; Diagnostic for a binding naming an undeclared variable.
+(def xa-trat-undeclared (whole x)
+  (error (cat "Type error: associated type binding " (cat (format-sexp whole) (cat " names undeclared variable " (str x))))))
+
+;; Explicit-stack walk of `xa-trat-chk-binding` over the type positions of a binding.
+(def xa-trat-chk-bind-loop (stk whole adisp ivs ctx)
+  (if (null stk)
+    t
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null x) (numberp x) (stringp x)) (xa-trat-chk-bind-loop rem whole adisp ivs ctx))
+        ((symbolp x) (let ((_s (xa-trat-chk-bind-sym x whole adisp ivs ctx))) (xa-trat-chk-bind-loop rem whole adisp ivs ctx)))
+        ((null (and (pairp x) (xa-proper-list-p x) (symbolp (car x)) (not (null (car x)))))
+         (xa-trat-undeclared whole (format-sexp x)))
+        (t (xa-trat-chk-bind-loop (xa-append-fast (xa-trat-bind-kids x whole adisp ivs ctx) rem) whole adisp ivs ctx))))))
+
+;; Pushes the type positions of one compound binding type onto the walk stack, after checking its head.
+(def xa-trat-bind-kids (x whole adisp ivs ctx)
+  (let ((h (string-downcase (str (car x)))))
+    (cond
+      ((equal (at h 0) 33) (error (cat "Type error: associated type " (cat adisp " cannot be bound to a unique type"))))
+      ((equal h "quote") nil)
+      ((and (equal h "fn") (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
+       (xa-append-fast (nth 1 x) (xa-trat-fn-tail (cdr (cdr x)))))
+      ((or (xa-builtin-type-ctor-p h) (xa-sb-has-p (cat "ty:" h) ctx) (xa-sb-has-p (cat "tya:" h) ctx)
+         (xa-sb-has-p (cat "at:" h) ctx))
+       (cdr x))
+      (t (xa-trat-undeclared whole (format-sexp (car x)))))))
+
+;; Type positions of a function type's tail `(R [effects])`: the return type, and each effect token of a
+;; concrete effect list on its own (so `(!io !fs)` is read as effects, never as a unique type).
+(def xa-trat-fn-tail (xs)
+  (cond
+    ((null (pairp xs)) nil)
+    ((and (pairp (cdr xs)) (pairp (nth 1 xs)) (xa-proper-list-p (nth 1 xs)) (symbolp (car (nth 1 xs)))
+       (xa-sym-bang-p (car (nth 1 xs))))
+     (cons (car xs) (xa-append-fast (nth 1 xs) (cdr (cdr xs)))))
+    (t xs)))
+
+;; Checks one symbol in a type position of a binding: a declared or builtin type, an impl variable, a projection
+;; head or a concrete capability; a uniqueness annotation or any other name is rejected.
+(def xa-trat-chk-bind-sym (x whole adisp ivs ctx)
+  (let* ((raw (str x))
+         (low (string-downcase raw)))
+    (cond
+      ((equal (at raw 0) 33)
+       (let ((k (xa-eff-token-name x)))
+         (cond
+           ((eq k 'cap) t)
+           ((null k) (error (cat "Type error: associated type " (cat adisp " cannot be bound to a unique type"))))
+           (t (xa-trat-undeclared whole raw)))))
+      ((xa-trat-refined-alias-p low ctx)
+       (error (cat "Type error: associated type " (cat adisp (cat " cannot be bound to the refined alias " (cat raw "; bind its base type"))))))
+      ((or (xa-str-in-list-p low ivs) (xa-prim-type-name-p low) (xa-sb-has-p (cat "ty:" low) ctx)
+         (xa-sb-has-p (cat "tya:" low) ctx) (xa-sb-has-p (cat "at:" low) ctx) (xa-str-in low "t" "nil"))
+       t)
+      (t (xa-trat-undeclared whole raw)))))
+
+;; Records a `(type Name body)` alias name for the namespace checks (`tya:`), and `tyar:` when its body is a
+;; refinement `(Base var pred)`, which an associated type binding may not name.
+(def xa-trat-note-alias (f disp ctx)
+  (let* ((low (string-downcase disp))
+         (b (if (pairp (cdr (cdr f))) (nth 2 f) nil))
+         (ref (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 3) (symbolp (nth 1 b)) (pairp (nth 2 b)))))
+    (xa-avl-put (cat "tyar:" low)
+      (or ref (xa-trat-refined-alias-p low ctx) (and (symbolp b) b (xa-trat-refined-alias-p (string-downcase (str b)) ctx)))
+      (xa-avl-put (cat "tya:" low) disp ctx))))
+
+;;; ---- projection normalization ------------------------------------------------------
+
+;; Diagnostic of an exhausted shared work budget.
+(def xa-trat-budget-err (tlow ctx)
+  (error (cat "Type error: trait resolution for " (cat (xa-tr-trait-disp tlow ctx) " exceeded its work budget"))))
+
+;; Normalizes every projection inside a type expression whose arguments select an impl: `self` (an impl's own
+;; `(trait patterns bindings)` while it is being lowered) first, then the concrete `ab:` bindings and the
+;; parameterized `pp:` records. A projection no impl selects is kept (abstract), with normalized arguments.
+;; Returns the normalized type; the work budget and the active-path visited set fail closed on a cycle.
+(def xa-trat-normalize (ty ctx self)
+  (if (or (null (pairp ty)) (null (xa-trat-has-proj-p ty ctx)))
+    ty
+    (car (xa-trat-norm ty ctx self (xa-trmp-budget) nil))))
+
+;; Tests whether a type expression contains any projection.
+(def xa-trat-has-proj-p (ty ctx)
+  (xa-trat-has-proj-loop (list ty) ctx))
+
+;; Explicit-stack walk of `xa-trat-has-proj-p`.
+(def xa-trat-has-proj-loop (stk ctx)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xa-trat-has-proj-loop (cdr stk) ctx))
+    ((xa-trat-proj-p (car stk) ctx) t)
+    (t (xa-trat-has-proj-loop (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) ctx))))
+
+;; Normalizes one type under a budget and a visited path, returning `(type . budget)`.
+(def xa-trat-norm (ty ctx self bud path)
+  (cond
+    ((null (pairp ty)) (cons ty bud))
+    ((xa-trat-proj-p ty ctx)
+     (let ((ra (xa-trat-norm-list (cdr ty) ctx self bud path nil)))
+       (xa-trat-norm-proj (cons (car ty) (car ra)) ctx self (cdr ra) path)))
+    (t
+     (let ((ra (xa-trat-norm-list ty ctx self bud path nil)))
+       (cons (car ra) (cdr ra))))))
+
+;; Normalizes each element of a list, threading the budget; returns `(list . budget)` (a dotted tail is kept).
+(def xa-trat-norm-list (xs ctx self bud path acc)
+  (cond
+    ((null xs) (cons (reverse acc) bud))
+    ((null (pairp xs)) (cons (xa-tr-rev-onto acc xs) bud))
+    (t
+     (let ((r (xa-trat-norm1 (car xs) ctx self bud path)))
+       (xa-trat-norm-list (cdr xs) ctx self (cdr r) path (cons (car r) acc))))))
+
+;; Indirection keeping `xa-trat-norm` free of non-tail direct self-recursion.
+(def xa-trat-norm1 (ty ctx self bud path)
+  (xa-trat-norm ty ctx self bud path))
+
+;; Resolves one projection whose arguments are already normalized: the bound type of the impl its arguments
+;; select, normalized in turn; the projection itself when no impl is selected.
+(def xa-trat-norm-proj (p ctx self bud path)
+  (let* ((alow (string-downcase (str (car p))))
+         (tlow (xa-trat-owner alow ctx))
+         (trec (xa-trmp-trec tlow ctx))
+         (_ar (xa-trmp-chk-arity (str (car p)) (xa-trmp-trec-n trec) (xa-list-len (cdr p))))
+         (key (cat "normalize|" (cat tlow (cat "|" (cat (format-sexp (xa-trmp-keys (cdr p) nil)) (cat "|" alow))))))
+         (_b (if (<= bud 0) (xa-trat-budget-err tlow ctx) t))
+         (_c (if (xa-str-in-list-p key path)
+               (error (cat "Type error: trait resolution for " (cat (xa-tr-trait-disp tlow ctx) " is cyclic")))
+               t))
+         (hit (xa-trat-lookup alow tlow (cdr p) ctx self)))
+    (if (null hit)
+      (cons p (- bud 1))
+      (xa-trat-norm1 hit ctx self (- bud 1) (cons key path)))))
+
+;; Bound type of associated type `alow` at the argument tuple `tys` of trait `tlow`, or nil when no impl matches.
+(def xa-trat-lookup (alow tlow tys ctx self)
+  (let* ((sh (if (and self (equal (nth 0 self) tlow)) (xa-trmp-pats-match (nth 1 self) tys nil) 'fail))
+         (ident (if (xa-trmp-closed-tuple-p tys) (xa-trmp-tuple-ident tys) nil))
+         (ab (if (null ident) nil (xa-avl-get (cat "ab:" (cat tlow (cat "|" ident))) ctx))))
+    (cond
+      ((null (eq sh 'fail)) (xa-trat-bound-in alow (nth 2 self) sh))
+      ((not (null ab)) (xa-trat-must-bind alow tlow tys (xa-trat-bound-in alow (cdr ab) nil) ctx))
+      ((and ident (xa-sb-has-p (cat "i:" (cat tlow (cat "|" ident))) ctx)) (xa-trat-must-bind alow tlow tys nil ctx))
+      (t (xa-trat-lookup-pp alow tys (xa-trmp-pp-of tlow ctx) ctx)))))
+
+;; A selected impl that lacks the binding (an impl seeded from a sibling unit whose own compile rejects it) fails
+;; with the same diagnostic that compile reports, whichever unit is built first.
+(def xa-trat-must-bind (alow tlow tys b ctx)
+  (if (null b)
+    (error (cat "Impl error: impl of trait " (cat (xa-tr-trait-disp tlow ctx) (cat " for "
+      (cat (if (null (cdr tys)) (xa-tr-ty-show (car tys)) (xa-trmp-tuple-show tys)) (cat " does not bind associated type " alow))))))
+    b))
+
+;; Searches the parameterized impls of a trait for one whose patterns match a tuple.
+(def xa-trat-lookup-pp (alow tys pps ctx)
+  (if (null pps)
+    nil
+    (let ((env (xa-trmp-pats-match (car (car pps)) tys nil)))
+      (cond
+        ((eq env 'fail) (xa-trat-lookup-pp alow tys (cdr pps) ctx))
+        ((and (xa-trmp-closed-tuple-p tys)
+           (null (xa-tr-has-cps-p (nth 1 (car pps)) (xa-tr-env-tys (nth 1 (car pps)) env nil) ctx 1)))
+         (error (cat "Type error: types " (cat (xa-trmp-tuple-show tys)
+           (cat " do not satisfy the element constraints of the impl that would bind associated type " alow)))))
+        (t (xa-trat-bound-in alow (nth 3 (car pps)) env))))))
+
+;; One binding of an impl's bindings, instantiated at the pattern environment `env` (nil when none).
+(def xa-trat-bound-in (alow binds env)
+  (let ((b (xa-trat-bind-of-base alow binds)))
+    (cond
+      ((null b) nil)
+      ((null env) b)
+      (t (xa-tr-subst-env b env)))))
+
+;; One binding by base name.
+(def xa-trat-bind-of-base (nm binds)
+  (cond
+    ((null (pairp binds)) nil)
+    ((equal (xa-tr-base-name (car (car binds))) (xa-tr-base-name nm)) (cdr (car binds)))
+    (t (xa-trat-bind-of-base nm (cdr binds)))))
+
+;;; ---- projections in Pass B ---------------------------------------------------------------
+
+;; Normalizes the projections of a type the rewriter computed; inside a template's abstract check copy (`" ?abs"`)
+;; a projection still open over the template's variables becomes its synthetic rigid parameter, or the type an
+;; equality constraint (`" ?eqs"`) fixes it to. The identity when the program declares no associated type.
+(def xa-trat-fix-ty (ty tps ctx)
+  (if (or (null (pairp ty)) (null (xa-sb-has-p " ?hasat" ctx)))
+    ty
+    (let ((n (xa-trat-normalize ty ctx nil)))
+      (if (xa-tr-abs-p tps) (xa-trat-skolemize n tps ctx) n))))
+
+;; Replaces every open projection of a normalized type by its equality-constrained type or synthetic parameter.
+(def xa-trat-skolemize (ty tps ctx)
+  (cond
+    ((null (pairp ty)) ty)
+    ((and (xa-trat-proj-p ty ctx) (xa-tr-ty-open-p ty tps))
+     (let* ((eh (xa-avl-get " ?eqs" tps))
+            (hit (if (null eh) nil (xa-trat-eq-lookup (xa-tr-ty-key ty) (cdr eh)))))
+       (cond
+         ((null hit) (sym (xa-trat-skolem-name ty)))
+         ((xa-avl-get " ?eqv" tps) hit)
+         (t (xa-trat-skolemize1 hit (xa-avl-put " ?eqv" t tps) ctx)))))
+    (t (xa-trat-skolem-list ty tps ctx nil))))
+
+;; Spine walk of `xa-trat-skolemize`.
+(def xa-trat-skolem-list (xs tps ctx acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-tr-rev-onto acc xs))
+    (t (xa-trat-skolem-list (cdr xs) tps ctx (cons (xa-trat-skolemize1 (car xs) tps ctx) acc)))))
+
+;; Indirection keeping `xa-trat-skolemize` free of non-tail direct self-recursion.
+(def xa-trat-skolemize1 (ty tps ctx)
+  (xa-trat-skolemize ty tps ctx))
+
+;; Type an equality constraint `((projection-key . T) ...)` fixes a projection to, or nil.
+(def xa-trat-eq-lookup (k eqs)
+  (cond
+    ((null eqs) nil)
+    ((equal k (car (car eqs))) (cdr (car eqs)))
+    (t (xa-trat-eq-lookup k (cdr eqs)))))
+
+;; Name of the synthetic rigid parameter of a projection: `__xat_at_<name>_<arg>...` (z-encoded components), so
+;; equal projections share one name and no user name can take it (`__xat_` is reserved).
+(def xa-trat-skolem-name (p)
+  (cat (xa-trat-skolem-pfx) (cat (xa-tr-zenc (str (car p))) (xa-trat-skolem-args (cdr p) ""))))
+
+;; Appends `_<component>` per projection argument.
+(def xa-trat-skolem-args (xs acc)
+  (if (null (pairp xs))
+    acc
+    (let ((c (xa-tr-ty-comp (car xs))))
+      (xa-trat-skolem-args (cdr xs) (cat acc (cat "_" (if (null c) (xa-tr-zenc (format-sexp (car xs))) c)))))))
+
+;; Open projections of a form (signature and body), deduplicated by key: the synthetic parameters a check copy
+;; declares.
+(def xa-trat-collect-projs (stk tps ctx seen acc)
+  (cond
+    ((null stk) (reverse acc))
+    ((null (pairp (car stk))) (xa-trat-collect-projs (cdr stk) tps ctx seen acc))
+    ((and (xa-trat-proj-p (car stk) ctx) (xa-tr-ty-open-p (car stk) tps))
+     (let ((k (xa-tr-ty-key (car stk))))
+       (xa-trat-collect-projs (cdr stk) tps ctx (xa-avl-put k t seen) (if (xa-sb-has-p k seen) acc (cons (car stk) acc)))))
+    ((and (symbolp (car (car stk))) (equal (string-downcase (str (car (car stk)))) "quote"))
+     (xa-trat-collect-projs (cdr stk) tps ctx seen acc))
+    (t (xa-trat-collect-projs (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) tps ctx seen acc))))
+
+;; Adds each synthetic parameter of `projs` (not fixed by an equality constraint) to the abstract mode map with the
+;; bounds its associated type declares, returning `(mode-map . header-symbols)`.
+(def xa-trat-add-skolems (projs tps ctx hs)
+  (if (null projs)
+    (cons tps (reverse hs))
+    (let* ((p (car projs))
+           (eh (xa-avl-get " ?eqs" tps))
+           (fixed (and eh (xa-trat-eq-lookup (xa-tr-ty-key p) (cdr eh))))
+           (nm (xa-trat-skolem-name p))
+           (bs (xa-trat-assoc-bounds (string-downcase (str (car p))) ctx)))
+      (if (or fixed (xa-str-in-list-p nm (xa-trat-sym-names hs nil)))
+        (xa-trat-add-skolems (cdr projs) tps ctx hs)
+        (xa-trat-add-skolems (cdr projs) (xa-avl-put nm bs tps) ctx (cons (sym nm) hs))))))
+
+;; Lowercase names of a symbol list.
+(def xa-trat-sym-names (xs acc)
+  (if (null xs) (reverse acc) (xa-trat-sym-names (cdr xs) (cons (string-downcase (str (car xs))) acc))))
+
+;; Declared bounds of an associated type (lowercase trait names), from its owning trait's record.
+(def xa-trat-assoc-bounds (alow ctx)
+  (let* ((tlow (xa-trat-owner alow ctx))
+         (trec (if (null tlow) nil (xa-trmp-trec tlow ctx)))
+         (d (if (null trec) nil (xa-trat-find-decl alow (xa-trmp-trec-assocs trec)))))
+    (if (null d) nil (nth 2 d))))
+
+;; Substitution through a specialization's or check copy's `" ?sub"` map, then projection fixing through its
+;; `" ?fix"` entry `(ctx . mode-map)`: the instantiation of every local annotation of a rewritten body.
+(def xa-trat-subst-sub (ty sub)
+  (let ((r (xa-tr-subst-env ty sub))
+        (fx (xa-avl-get " ?fix" sub)))
+    (if (null fx) r (xa-trat-fix-ty r (cdr (cdr fx)) (car (cdr fx))))))
+
+;; Seed context marking the program's refined aliases (`tyar:`), read from the forms before `xa-ref-desugar`
+;; rewrites each into a plain alias, so Pass A can reject an associated type bound to one; nil when there is none.
+(def xa-trat-refined-seed (forms00)
+  (xa-trat-refined-put (xa-ref-refined-names forms00) nil))
+
+;; Puts `tyar:<name>` for each refined alias name.
+(def xa-trat-refined-put (ns ctx)
+  (if (null ns) ctx (xa-trat-refined-put (cdr ns) (xa-avl-put (cat "tyar:" (car ns)) t ctx))))
+
+;;; ---- modules -----------------------------------------------------------------------------
+
+;; Adds the associated type names a module trait declares to the module's type scope (arity: the trait's own
+;; parameter count), so a bare `Elem` or a projection `(Elem c)` written in the module or by an importer
+;; resolves to the one member `m/elem`, as a module struct or alias name does.
+(def xa-trat-mod-assoc-types (f typmap)
+  (let ((n (if (and (pairp (cdr f)) (pairp (nth 1 f))) (xa-list-len (cdr (nth 1 f))) 0)))
+    (xa-trat-mod-assoc-loop (if (pairp (cdr f)) (cdr (cdr f)) nil) n typmap)))
+
+;; Walks the trait body entries of `xa-trat-mod-assoc-types`.
+(def xa-trat-mod-assoc-loop (es n typmap)
+  (cond
+    ((null (pairp es)) typmap)
+    ((and (xa-trmp-assoc-entry-p (car es)) (pairp (cdr (car es))) (symbolp (nth 1 (car es))) (not (null (nth 1 (car es)))))
+     (xa-trat-mod-assoc-loop (cdr es) n (xa-avl-put (string-downcase (str (nth 1 (car es)))) n typmap)))
+    (t (xa-trat-mod-assoc-loop (cdr es) n typmap))))
+
+;; Fails closed when an associated type takes the name of a definition, macro or FFI import of this unit, exactly
+;; as a trait method may not (`xa-tr-chk-collisions`).
+(def xa-trat-chk-def-collisions (ks ctx)
+  (cond
+    ((null ks) t)
+    ((and (> (len (car ks)) 3) (equal (sub (car ks) 0 3) "at:"))
+     (let ((nm (sub (car ks) 3 (len (car ks)))))
+       (if (or (xa-sb-has-p (cat "f:" nm) ctx) (xa-sb-has-p (cat "g:" nm) ctx) (xa-sb-has-p (cat "x:" nm) ctx))
+         (error (cat "Trait error: associated type " (cat nm (cat " of trait " (cat (cdr (xa-avl-get (car ks) ctx))
+           (cat " collides with the definition of " (cat nm " in this unit")))))))
+         (xa-trat-chk-def-collisions (cdr ks) ctx))))
+    (t (xa-trat-chk-def-collisions (cdr ks) ctx))))
+
+;;; ---- interface signature lines ---------------------------------------------------------------
+
+;; Associated type names declared by the unit's own trait forms and by the meta2 records of its sibling interface,
+;; as an AVL set: a projection over one of them in an `S` line is a template detail no sibling can resolve.
+(def xa-trat-iface-names (forms acc)
+  (cond
+    ((null (pairp forms)) acc)
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (string-downcase (str (car (car forms)))) "trait"))
+     (xa-trat-iface-names (cdr forms) (xa-trat-iface-decl-names (cdr (cdr (car forms))) acc)))
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (string-downcase (str (car (car forms)))) "__xa_trait_meta2"))
+     (xa-trat-iface-names (cdr forms) (xa-trat-iface-meta-names (xa-nth-safe 6 (car forms)) acc)))
+    (t (xa-trat-iface-names (cdr forms) acc))))
+
+;; Names of the `(:type Name ...)` entries of a trait body.
+(def xa-trat-iface-decl-names (es acc)
+  (cond
+    ((null (pairp es)) acc)
+    ((and (xa-trmp-assoc-entry-p (car es)) (pairp (cdr (car es))) (symbolp (nth 1 (car es))))
+     (xa-trat-iface-decl-names (cdr es) (xa-avl-put (string-downcase (str (nth 1 (car es)))) t acc)))
+    (t (xa-trat-iface-decl-names (cdr es) acc))))
+
+;; Names of the associated type slot of a meta2 record.
+(def xa-trat-iface-meta-names (as acc)
+  (if (null (pairp as)) acc (xa-trat-iface-meta-names (cdr as) (xa-avl-put (string-downcase (car (car as))) t acc))))
+
+;; Tests whether a type mentions a projection over a name of `atset`.
+(def xa-trat-iface-proj-p (stk atset)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xa-trat-iface-proj-p (cdr stk) atset))
+    ((and (symbolp (car (car stk))) (not (null (car (car stk)))) (xa-sb-has-p (string-downcase (str (car (car stk)))) atset)) t)
+    (t (xa-trat-iface-proj-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) atset))))
+
+;; Drops every parameter or return annotation that mentions a projection from the definitions an interface
+;; publishes `S` lines for (the parameter stays, untyped), so a sibling never meets an unresolvable type.
+(def xa-trat-iface-strip (defs atset acc)
+  (cond
+    ((null atset) defs)
+    ((null (pairp defs)) (reverse acc))
+    (t (xa-trat-iface-strip (cdr defs) atset (cons (xa-trat-strip-def (car defs) atset) acc)))))
+
+;; One definition of `xa-trat-iface-strip`.
+(def xa-trat-strip-def (f atset)
+  (if (null (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f))) (xa-proper-list-p (nth 2 f))))
+    f
+    (let* ((ps (xa-trat-strip-params (nth 2 f) atset nil))
+           (rest (cdr (cdr (cdr f))))
+           (nrest (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))
+                        (xa-trat-iface-proj-p (list (nth 1 rest)) atset))
+                    (cdr (cdr rest))
+                    rest)))
+      (cons (car f) (cons (nth 1 f) (cons ps nrest))))))
+
+;; Parameters with projection-typed annotations reduced to bare names.
+(def xa-trat-strip-params (ps atset acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (xa-trat-strip-params (cdr ps) atset
+        (cons (if (and (pairp p) (pairp (cdr p)) (xa-trat-iface-proj-p (list (nth 1 p)) atset)) (car p) p) acc)))))

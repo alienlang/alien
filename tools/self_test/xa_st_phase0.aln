@@ -498,19 +498,53 @@
     (bind (nm _e) (xat-sl-token s (if (and (fx< j n) (fx= (at s j) 40)) (fx+ j 1) j) n)
       nm)))
 
-;; Parse an `impl` header `(Trait Type)` at i into `(values trait type end)` (trait nil when malformed); a compound
-;; type keeps its raw source text so distinct instantiations never share a scope.
+;; Parse an `impl` header at i into `(values trait types end)` (trait nil when malformed): the concrete
+;; `(Trait T1 ... Tn)` or, for a parameterized `(impl (vars ...) (Trait P1 ... Pn) ...)`, the trait application after
+;; the variable list (the shared Wave-T15 rule: the second element is a list headed by a symbol that is no
+;; definition keyword and no keyword). Each target keeps its raw source text, the tuple space-joined, so distinct
+;; instantiations never share a scope and a single-target key reads exactly as before.
 (def- xat-sl-impl-hdr (s i n)
   (let ((j (xat-sl-ws s i n)))
     (if (or (fx>= j n) (not (fx= (at s j) 40)))
       (values nil nil j)
-      (bind (tr te) (xat-sl-token s (fx+ j 1) n)
-        (let* ((k (xat-sl-ws s te n))
-               (ke (if (null tr) -1 (xat-sl-skip-datum s k n)))
-               (cl (if (fx< ke 0) n (xat-sl-ws s ke n))))
-          (if (or (fx>= cl n) (not (fx= (at s cl) 41)))
-            (values nil nil j)
-            (values tr (sub s k ke) (fx+ cl 1))))))))
+      (let* ((xe (xat-sl-skip-datum s j n))
+             (k (if (fx< xe 0) n (xat-sl-ws s xe n))))
+        (if (xat-sl-pimpl-y-p s k n) (xat-sl-hdr-list s k n) (xat-sl-hdr-list s j n))))))
+
+;; Report whether the datum at k is a list headed by a symbol that is no definition keyword (by base name) and no
+;; keyword: the trait application of a parameterized impl.
+(def- xat-sl-pimpl-y-p (s k n)
+  (and (fx< k n) (fx= (at s k) 40)
+    (bind (h _he) (xat-sl-token s (fx+ k 1) n)
+      (and (not (null h)) (fx> (len h) 0) (not (fx= (at h 0) 58))
+        (not (xat-sl-def-head-p (string-downcase (xat-sl-base-name h))))))))
+
+;; Base name of a possibly module-qualified symbol text: everything after its last `/`.
+(def- xat-sl-base-name (h)
+  (let ((sl (xat-sl-last-slash h 0 -1)))
+    (if (fx< sl 0) h (sub h (fx+ sl 1) (len h)))))
+
+;; Index of the last `/` of a string, or -1.
+(def- xat-sl-last-slash (h i best)
+  (cond
+    ((fx>= i (len h)) best)
+    ((fx= (at h i) 47) (xat-sl-last-slash h (fx+ i 1) i))
+    (t (xat-sl-last-slash h (fx+ i 1) best))))
+
+;; Read the trait application list at j as `(values trait "T1 ... Tn" end)`, trait nil when malformed or empty.
+(def- xat-sl-hdr-list (s j n)
+  (bind (tr te) (xat-sl-token s (fx+ j 1) n)
+    (if (null tr) (values nil nil j) (xat-sl-hdr-tys s te n tr nil j))))
+
+;; Collect the raw target texts of a trait application up to its `)`.
+(def- xat-sl-hdr-tys (s i n tr acc j0)
+  (let ((k (xat-sl-ws s i n)))
+    (cond
+      ((fx>= k n) (values nil nil j0))
+      ((fx= (at s k) 41) (if (null acc) (values nil nil j0) (values tr (string-join (reverse acc) " ") (fx+ k 1))))
+      (t
+       (let ((ke (xat-sl-skip-datum s k n)))
+         (if (fx< ke 0) (values nil nil j0) (xat-sl-hdr-tys s ke n tr (cons (sub s k ke) acc) j0)))))))
 
 ;; Classify the list at j by its head: a definition is recorded as `(vec scope name start end)` and skipped whole (so
 ;; quoted templates inside it never count), `module`/`impl` bodies are walked at their allowed depth, and any other list
@@ -1254,6 +1288,17 @@
           (list (cons "src/a.aln" (cat "(module m\n" big ")\n"))) nil)
         (xat-sl-expect "impl-long" rt0 (list (cons "src/a.aln" (cat "(impl (Show i64)\n" big ")\n")))
           "(impl \"Show\" \"i64\") \"xa-big\": 155 LOC")
+        (xat-sl-expect "impl-nary-long" rt0 (list (cons "src/a.aln" (cat "(impl (Convert i64 str)\n" big ")\n")))
+          "(impl \"Convert\" \"i64 str\") \"xa-big\": 155 LOC")
+        (xat-sl-expect "impl-param-151" rt0
+          (list (cons "src/a.aln" (cat "(impl ((a Show) b) (Convert (pair a b) str)\n" (xat-sl-fake-fn "def" "xa-p" 151) ")\n")))
+          "(impl \"Convert\" \"(pair a b) str\") \"xa-p\": 151 LOC")
+        (xat-sl-expect "impl-param-150-ok" rt0
+          (list (cons "src/a.aln" (cat "(impl (a) (Seq (list a))\n  (:type Elem a)\n" (xat-sl-fake-fn "def" "xa-p" 150) ")\n")))
+          nil)
+        (xat-sl-expect "impl-defminus-151" rt0
+          (list (cons "src/a.aln" (cat "(impl (T i64)\n" (xat-sl-fake-fn "def-" "xa-q" 151) ")\n")))
+          "(impl \"T\" \"i64\") \"xa-q\": 151 LOC")
         (xat-sl-expect "mod-impl-long" rt0 (list (cons "lib/a.aln" (cat "(module m\n  (impl (Ord str)\n" big "))\n")))
           "(mod-impl \"m\" \"Ord\" \"str\") \"xa-big\": 155 LOC")
         (xat-sl-expect "generic-long" rt0 (list (cons "tools/t.aln" (xat-sl-fake-fn "def" "(xa-gen a !e)" 155)))
