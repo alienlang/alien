@@ -1055,6 +1055,7 @@
             (s (xae-unbang-type-str hd))
             (n (xae-proper-list-len-loop args 0)))
        (cond
+         ((xae-t15-record-head-p s) t)
          ((and is-bang (equal s "vec"))
           (and (fx= n 1) (xae-mod-type-expr-p (car args) typs aliases modmap tpset)))
          ((and is-bang (equal s "map"))
@@ -1294,6 +1295,8 @@
 ;; is qualified like an impl method, with the trait's type parameter kept unqualified.
 (def xae-mod-rw-trait-method (m curmod tpset env (tdisp str))
   (cond
+    ((xae-t15-assoc-form-p m)
+     (xae-t15-mod-rw-assoc-decl m curmod env tdisp))
     ((and (pairp m) (xae-impl-def-head-p (car m)))
      (xae-mod-rw-impl-method m curmod (xae-mod-env-with-tpset env tpset) tdisp))
     ((not (and (pairp m) (symbolp (car m)) (not (null (car m))) (xae-proper-list-p m) (pairp (cdr m))))
@@ -1359,24 +1362,27 @@
 ;; Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
 ;; module writing the impl, and its signature, contracts and body are resolved in that module's scope.
 (def xae-mod-rw-impl-method (d curmod env (tdisp str))
-  (if (not (and (pairp d) (symbolp (car d)) (xae-proper-list-p d) (xae-impl-def-head-p (car d))
-             (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d))) (pairp (cddr d))))
-    d
-    (let* ((nm (xae-mod-qualify-trait-binder (cadr d) curmod tdisp))
-           (pr (xae-mod-rw-params (nth 2 d) (map) env))
-           (lex (cdr pr))
-           (after (cdr (cddr d)))
-           (hasret (and (pairp after) (symbolp (car after)) (not (null (car after)))
-                     (equal (string-downcase (str (car after))) "->")))
-           (nret (if hasret (xae-mod-rw-ret-sig (cadr after) lex env) nil))
-           (after1 (if hasret (cddr after) after))
-           (hascap (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))))
-           (rawcap (if hascap (car after1) nil))
-           (rem (if hascap (cdr after1) after1))
-           (nbody (xae-mod-rw-contracts-body rem lex env nil))
-           (withcap (if hascap (cons rawcap nbody) nbody))
-           (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
-      (cons (car d) (cons nm (cons (car pr) nrest))))))
+  (cond
+    ((xae-t15-assoc-form-p d) (xae-t15-mod-rw-assoc-bind d env))
+    ((not (and (pairp d) (symbolp (car d)) (xae-proper-list-p d) (xae-impl-def-head-p (car d))
+          (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d))) (pairp (cddr d))))
+     d)
+    (t
+     (let* ((nm (xae-mod-qualify-trait-binder (cadr d) curmod tdisp))
+            (pr (xae-mod-rw-params (nth 2 d) (map) env))
+            (lex (cdr pr))
+            (after (cdr (cddr d)))
+            (hasret (and (pairp after) (symbolp (car after)) (not (null (car after)))
+                      (equal (string-downcase (str (car after))) "->")))
+            (nret (if hasret (xae-mod-rw-ret-sig (cadr after) lex env) nil))
+            (after1 (if hasret (cddr after) after))
+            (hascap (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))))
+            (rawcap (if hascap (car after1) nil))
+            (rem (if hascap (cdr after1) after1))
+            (nbody (xae-mod-rw-contracts-body rem lex env nil))
+            (withcap (if hascap (cons rawcap nbody) nbody))
+            (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
+       (cons (car d) (cons nm (cons (car pr) nrest)))))))
 
 ;; Qualifies every method of one impl block.
 (def xae-mod-rw-impl-methods (ds curmod env (tdisp str) acc)
@@ -1416,22 +1422,22 @@
          (env1 (xae-mod-env-with-tpset env tpset))
          (ncs (xae-mod-rw-hdr-tcons cs env nil))
          (ntr (xae-mod-rw-sym (car h) (map) nil env))
-         (nty (xae-mod-rw-type (cadr h) tpset env1))
+         (ntys (xae-mod-rw-type-list (cdr h) tpset env1 nil))
          (nds (xae-mod-rw-impl-methods (cdr (cddr f)) curmod env1 tdisp nil)))
-    (cons (car f) (cons ncs (cons (list ntr nty) nds)))))
+    (cons (car f) (cons ncs (cons (cons ntr ntys) nds)))))
 
-;; Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+;; Qualifies a plain `(impl (Trait Type ...) defs ...)` (see xae-mod-rw-impl-form).
 (def xae-mod-rw-impl-plain-form (f env)
   (let ((curmod (at env 0))
         (hdr (if (pairp (cdr f)) (cadr f) nil)))
-    (if (not (and (xae-proper-list-p f) (pairp hdr) (fx= (xae-proper-list-len-loop hdr 0) 2)
+    (if (not (and (xae-proper-list-p f) (pairp hdr) (fx>= (xae-proper-list-len-loop hdr 0) 2)
                (symbolp (car hdr)) (not (null (car hdr)))))
       (xae-raise "Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
       (let* ((tdisp (string-downcase (str (car hdr))))
              (ntr (xae-mod-rw-sym (car hdr) (map) nil env))
-             (nty (xae-mod-rw-type (cadr hdr) (map) env))
+             (ntys (xae-mod-rw-type-list (cdr hdr) (map) env nil))
              (nds (xae-mod-rw-impl-methods (cddr f) curmod env tdisp nil)))
-        (cons (car f) (cons (list ntr nty) nds))))))
+        (cons (car f) (cons (cons ntr ntys) nds))))))
 
 ;; Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
 ;; scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
@@ -1456,6 +1462,9 @@
   (cond
     ((null ps) (reverse acc))
     ((not (pairp ps)) (xae-rev-onto acc ps))
+    ((and (symbolp (car ps)) (not (null (car ps)))
+          (equal (string-downcase (str (car ps))) ":where"))
+     (append (reverse acc) (cons (car ps) (xae-t15-mod-rw-where-list (cdr ps) env nil))))
     (t (xae-mod-rw-hdr-tcons (cdr ps) env (cons (xae-mod-rw-hdr-tcon (car ps) env) acc)))))
 
 ;; Resolves the trait constraints of a definition header before it is qualified.

@@ -72,7 +72,7 @@ COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln ir_asm_enc.aln obj_elf.aln ob
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 # alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
 # then Compact, Go, Erlang, C++, Swift, Kotlin, the self-tests and finally the tools/xa_render.aln CLI driver.
-RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln core_types.aln t12.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln py_js_ts_rust_decls.aln compact.aln go.aln go_forms.aln erl.aln erl_forms.aln cpp.aln cpp_forms.aln cpp_prelude.aln swift.aln swift_forms.aln kotlin.aln kotlin_forms.aln selftest.aln selftest_regress.aln selftest_sk.aln selftest_types.aln) tools/xa_render.aln
+RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln core_types.aln t12.aln t15.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln py_js_ts_rust_decls.aln compact.aln go.aln go_forms.aln erl.aln erl_forms.aln cpp.aln cpp_forms.aln cpp_prelude.aln swift.aln swift_forms.aln kotlin.aln kotlin_forms.aln selftest.aln selftest_regress.aln selftest_sk.aln selftest_types.aln selftest_t15.aln) tools/xa_render.aln
 # alien-air-eval source shards, in concatenation order: values/arithmetic core, memory + parser + runtime helpers,
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
@@ -80,7 +80,7 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln c
 XAO_LINKER_MODULES := tools/link/xa_xao_scope.aln tools/link/xa_xao_t15.aln tools/xao_linker/xa_xao_objects.aln tools/xao_linker/xa_xao_elf.aln tools/xao_linker/xa_xao_interfaces.aln tools/xao_linker/xa_xao_build.aln tools/xao_linker/xa_xao_self_test.aln tools/xao_linker/xa_xao_cli.aln tools/xa_xao_linker.aln
 # alien-eval source shards, in concatenation order: scope scanner, reference evaluator, CLI driver,
 # word builtins, then the later language features and their suites.
-EVAL_MODULES := tools/eval/xa_eval_scope.aln tools/eval/xa_eval_core.aln tools/eval/xa_eval_control.aln tools/eval/xa_eval_types.aln tools/eval/xa_eval_traits.aln tools/eval/xa_eval_hot.aln tools/eval/xa_eval_builtins.aln tools/eval/xa_eval_modules.aln tools/eval/xa_eval_validate.aln tools/eval/xa_eval_match.aln tools/eval/xa_eval_dispatch.aln tools/eval/xa_eval_tests_a.aln tools/eval/xa_eval_tests_b.aln tools/xa_eval_ext.aln tools/eval/xa_eval_word.aln tools/eval/xa_eval_t12.aln tools/eval/xa_eval_t11_tests.aln tools/eval/xa_eval_t12_tests.aln
+EVAL_MODULES := tools/eval/xa_eval_scope.aln tools/eval/xa_eval_core.aln tools/eval/xa_eval_control.aln tools/eval/xa_eval_types.aln tools/eval/xa_eval_traits.aln tools/eval/xa_eval_hot.aln tools/eval/xa_eval_builtins.aln tools/eval/xa_eval_modules.aln tools/eval/xa_eval_validate.aln tools/eval/xa_eval_match.aln tools/eval/xa_eval_dispatch.aln tools/eval/xa_eval_tests_a.aln tools/eval/xa_eval_tests_b.aln tools/xa_eval_ext.aln tools/eval/xa_eval_word.aln tools/eval/xa_eval_t12.aln tools/eval/xa_eval_t15.aln tools/eval/xa_eval_t11_tests.aln tools/eval/xa_eval_t12_tests.aln tools/eval/xa_eval_t15_tests.aln
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
 # alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
 # compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
@@ -90,7 +90,7 @@ VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln t12.aln t15.aln 
 LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude_bytes.aln prelude.aln values.aln typed.aln contracts.aln modules.aln pipeline.aln traits.aln t12.aln t12_pass.aln t15.aln selftest_t12.aln selftest_t15.aln selftest_core.aln selftest_bytes.aln selftest_types.aln) tools/xa_lean.aln
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
-FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln selftest.aln) tools/xa_fmt.aln
+FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln t15.aln selftest.aln) tools/xa_fmt.aln
 IR_VERIFY_MODULES := $(addprefix tools/ir_verify/xa_irv_,core.aln dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln ct_air.aln ct.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln selftest.aln) tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
