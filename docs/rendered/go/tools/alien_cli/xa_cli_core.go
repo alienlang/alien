@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 50 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 50 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1865,8 +1865,6 @@ func xacPrintHelp() int64 {
 	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
 	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
 	print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
-	print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
-	print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
 	print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
 	print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
 	print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1874,6 +1872,8 @@ func xacPrintHelp() int64 {
 	print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
 	print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
 	print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+	print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
+	print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
 	print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
 	print("                            default: temp file cleaned up after run)")
 	print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
@@ -2065,6 +2065,11 @@ func xacTargetName(opts XacOpts) string {
 // Check whether the parsed CLI options target aarch64-linux.
 func xacA64TargetP(opts XacOpts) bool {
 	return alEqual(alGet(opts, "target"), "aarch64-linux")
+}
+
+// Check whether the parsed CLI options target any AArch64 platform (Linux, Android, Darwin, iOS, or iOS Simulator).
+func xacAnyA64TargetP(opts XacOpts) bool {
+	return xacStartsWithP(xacTargetName(opts), "aarch64-")
 }
 
 // Check whether the parsed CLI options target aarch64-apple-darwin.

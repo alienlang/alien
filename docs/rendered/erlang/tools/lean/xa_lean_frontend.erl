@@ -699,6 +699,8 @@ xal_impure_op_p(Sym) ->
                 (S =:= "ffi-skip-json-ws") orelse
                 (S =:= "ffi-span-eq") orelse
                 (S =:= "ffi-copy-at") orelse
+                (S =:= "ffi-scan-copy-json-str") orelse
+                (S =:= "ffi-parse-i64-to") orelse
                 (S =:= "ffi-read-f64-vec") orelse
                 (S =:= "ffi-read-f64-vec-into!") orelse
                 (S =:= "ffi-write-f64-vec") orelse
@@ -783,7 +785,9 @@ xal_builtin_arity_problem(Hd, Args) ->
 % local
 % -spec xal_unmodeled_bytes_p(atom()) -> boolean().
 xal_unmodeled_bytes_p(Op) ->
-    ((Op =:= 'bytes-find-non-ascii') orelse (Op =:= 'u8-vec-copy-str')).
+    ((Op =:= 'bytes-find-non-ascii') orelse
+        (Op =:= 'u8-vec-copy-str') orelse
+        (Op =:= 'strbuf-push-backref!')).
 
 %% Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
 xal_pure_builtin_p(Op) ->

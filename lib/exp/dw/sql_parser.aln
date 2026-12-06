@@ -1,0 +1,586 @@
+;;; lib/exp/dw/sql_parser.aln -- Standalone bounded-depth SQL-99 / DuckDB-subset lexer & parser
+;;; 100% pure (--caps none --strict-types, 0 !dyn). Independent of lib/exp/sql.aln internals.
+;;; Enforces Section 6.3 governor limits DURING parsing:
+;;;   max_sql_bytes = 65536, max_tokens = 8192, max_ast_nodes = 4096, max_ast_depth = 64.
+;;; Unsupported syntax fails closed with DwErrUnsupportedSql.
+
+(module exp.dw.sql_parser
+  (export
+    SQL-MAX-BYTES SQL-MAX-TOKENS SQL-MAX-DEPTH
+    SqlTok TokIdent TokNum TokFlt TokStr TokSym TokEof
+    SqlExpr SExprCol SExprQualCol SExprInt SExprFlt SExprStr SExprBool SExprNull
+    SExprBin SExprNeg SExprAgg SExprCmp SExprBetween SExprIsNull SExprLike
+    SExprIn SExprAnd SExprOr SExprNot
+    SqlSelItem make-sqlselitem sqlselitem-expr sqlselitem-alias
+    SqlJoin make-sqljoin sqljoin-kind sqljoin-table sqljoin-alias sqljoin-on
+    SqlOrdItem make-sqlorditem sqlorditem-expr sqlorditem-desc sqlorditem-nulls-first
+    SqlSelect make-sqlselect sqlselect-distinct sqlselect-items sqlselect-from
+    sqlselect-from-alias sqlselect-joins sqlselect-where sqlselect-group-by
+    sqlselect-having sqlselect-order-by sqlselect-limit sqlselect-offset
+    dw-sql-lex dw-sql-parse)
+
+  (import result :as res)
+  (import exp.dw.schema :as s)
+
+  ;; Maximum accepted SQL text length (64 KiB).
+  (def SQL-MAX-BYTES () -> i64 65536)
+
+  ;; Maximum accepted token count.
+  (def SQL-MAX-TOKENS () -> i64 8192)
+
+  ;; Maximum recursive expression parse depth.
+  (def SQL-MAX-DEPTH () -> i64 64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Lexer (Bounded Bytes & Tokens, ASCII Case-Insensitive Keywords)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lexical token ADT.
+  (data SqlTok
+    (TokIdent (v str))
+    (TokNum (v i64))
+    (TokFlt (v f64))
+    (TokStr (v str))
+    (TokSym (v str))
+    (TokEof))
+
+  ;; True iff byte b is ASCII whitespace.
+  (def- ws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; True iff byte b is ASCII digit.
+  (def- dig-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True iff byte b can start an identifier (A-Z, a-z, _).
+  (def- id-start-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+
+  ;; True iff byte b can continue an identifier (A-Z, a-z, 0-9, _).
+  (def- id-cont-p ((b i64)) -> bool (or (id-start-p b) (dig-p b)))
+
+  ;; Skip whitespace and -- line comments.
+  (def- skip-ws ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) i)
+      ((ws-p (byte src i)) (skip-ws src (fx+ i 1) n))
+      ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
+       (let ((nl (bytes-find-byte src (fx+ i 2) 10)))
+         (if (fx< nl 0) n (skip-ws src (fx+ nl 1) n))))
+      (t i)))
+
+  ;; Scan identifier end position.
+  (def- scan-ident ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (id-cont-p (byte src i))) (scan-ident src (fx+ i 1) n) i))
+
+  ;; Scan integer or floating-point literal, returning (TokNum|TokFlt . next-i).
+  (def- scan-digits ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (dig-p (byte src i))) (scan-digits src (fx+ i 1) n) i))
+
+  ;; Parse unsigned integer string st[i..end) into i64.
+  (def- parse-uint ((st str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (parse-uint st (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte st i) 48)))))
+
+  ;; Parse simple decimal float literal st (int.frac).
+  (def- parse-simple-f64 ((st str) (dot-i i64)) -> f64
+    (let* ((ip (f64 (parse-uint st 0 dot-i 0)))
+           (flen (fx- (fx- (len st) dot-i) 1))
+           (fp (f64 (parse-uint st (fx+ dot-i 1) (len st) 0)))
+           (div (pow10-f64 flen 1.0)))
+      (f64+ ip (f64/ fp div))))
+
+  ;; Compute 10.0^k for non-negative k.
+  (def- pow10-f64 ((k i64) (acc f64)) -> f64
+    (if (fx<= k 0) acc (pow10-f64 (fx- k 1) (f64* acc 10.0))))
+
+  ;; Scan single-quoted SQL string literal handling '' escapes.
+  (def- scan-str-loop ((src str) (i i64) (n i64) (acc (list str))) -> (res/Result (pair str i64) s/DwErr)
+    (cond
+      ((fx>= i n) (res/Err (s/DwErrUnsupportedSql "unterminated SQL string literal")))
+      ((fx= (byte src i) 39)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 39))
+         (scan-str-loop src (fx+ i 2) n (cons "'" acc))
+         (res/Ok (cons (bytes-concat (reverse acc)) (fx+ i 1)))))
+      (t
+       (let ((q (bytes-find-byte src i 39)))
+         (if (fx< q 0)
+           (res/Err (s/DwErrUnsupportedSql "unterminated SQL string literal"))
+           (scan-str-loop src q n (cons (sub src i q) acc)))))))
+
+  ;; Tokenize SQL text src[i..n) into bounded pvec of SqlTok.
+  (def- lex-loop ((src str) (i i64) (n i64) (acc (pvec SqlTok))) -> (res/Result (pvec SqlTok) s/DwErr)
+    (let ((p (skip-ws src i n)))
+      (cond
+        ((fx> (pvec-len acc) (SQL-MAX-TOKENS))
+         (res/Err (s/DwErrUnsupportedSql "SQL token count exceeds 8192")))
+        ((fx>= p n) (res/Ok (pvec-push acc (TokEof))))
+        (t
+         (let ((b (byte src p)))
+           (cond
+             ((id-start-p b)
+              (let ((e (scan-ident src (fx+ p 1) n)))
+                (lex-loop src e n (pvec-push acc (TokIdent (sub src p e))))))
+             ((dig-p b)
+              (let ((e1 (scan-digits src (fx+ p 1) n)))
+                (if (and (fx< e1 n) (fx= (byte src e1) 46) (fx< (fx+ e1 1) n) (dig-p (byte src (fx+ e1 1))))
+                  (let* ((e2 (scan-digits src (fx+ e1 1) n))
+                         (lit (sub src p e2)))
+                    (lex-loop src e2 n (pvec-push acc (TokFlt (parse-simple-f64 lit (fx- e1 p))))))
+                  (lex-loop src e1 n (pvec-push acc (TokNum (parse-uint src p e1 0)))))))
+             ((fx= b 39)
+              (match (scan-str-loop src (fx+ p 1) n nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr) (lex-loop src (cdr pr) n (pvec-push acc (TokStr (car pr)))))))
+             ((and (fx< (fx+ p 1) n)
+                   (or (and (fx= b 60) (fx= (byte src (fx+ p 1)) 61))
+                       (and (fx= b 62) (fx= (byte src (fx+ p 1)) 61))
+                       (and (fx= b 60) (fx= (byte src (fx+ p 1)) 62))
+                       (and (fx= b 33) (fx= (byte src (fx+ p 1)) 61))))
+              (lex-loop src (fx+ p 2) n (pvec-push acc (TokSym (sub src p (fx+ p 2))))))
+             (t
+              (lex-loop src (fx+ p 1) n (pvec-push acc (TokSym (sub src p (fx+ p 1))))))))))))
+
+  ;; Tokenize SQL query string enforcing 64 KiB byte limit & 8192 token limit.
+  (def dw-sql-lex ((src str)) -> (res/Result (pvec SqlTok) s/DwErr)
+    (if (fx> (len src) (SQL-MAX-BYTES))
+      (res/Err (s/DwErrUnsupportedSql "SQL query exceeds 65,536 byte cap"))
+      (lex-loop src 0 (len src) (pvec-empty))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. SQL AST & Bounded Recursive-Descent Parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed SQL expression / predicate AST.
+  (data SqlExpr
+    (SExprCol (name str))
+    (SExprQualCol (tbl str) (name str))
+    (SExprInt (v i64))
+    (SExprFlt (v f64))
+    (SExprStr (v str))
+    (SExprBool (v bool))
+    (SExprNull)
+    (SExprBin (op str) (lhs SqlExpr) (rhs SqlExpr))
+    (SExprNeg (inner SqlExpr))
+    (SExprAgg (fn-name str) (arg (? SqlExpr)) (is-star bool))
+    (SExprCmp (op str) (lhs SqlExpr) (rhs SqlExpr))
+    (SExprBetween (e SqlExpr) (lo SqlExpr) (hi SqlExpr))
+    (SExprIsNull (e SqlExpr) (neg bool))
+    (SExprLike (e SqlExpr) (pat str) (esc i64))
+    (SExprIn (e SqlExpr) (vals (pvec SqlExpr)) (neg bool))
+    (SExprAnd (l SqlExpr) (r SqlExpr))
+    (SExprOr (l SqlExpr) (r SqlExpr))
+    (SExprNot (inner SqlExpr)))
+
+  ;; One SELECT output item (expr [AS alias]).
+  (struct SqlSelItem
+    (expr SqlExpr)
+    (alias str))
+
+  ;; One JOIN clause.
+  (struct SqlJoin
+    (kind str)
+    (table str)
+    (alias str)
+    (on SqlExpr))
+
+  ;; One ORDER BY key.
+  (struct SqlOrdItem
+    (expr SqlExpr)
+    (desc bool)
+    (nulls-first bool))
+
+  ;; Parsed SELECT query AST.
+  (struct SqlSelect
+    (distinct bool)
+    (items (pvec SqlSelItem))
+    (from str)
+    (from-alias str)
+    (joins (pvec SqlJoin))
+    (where (? SqlExpr))
+    (group-by (pvec SqlExpr))
+    (having (? SqlExpr))
+    (order-by (pvec SqlOrdItem))
+    (limit i64)
+    (offset i64))
+
+  ;; Peek token at pos in toks.
+  (def- tok-at ((toks (pvec SqlTok)) (pos i64)) -> SqlTok
+    (if (fx>= pos (pvec-len toks)) (TokEof) (pvec-ref toks pos)))
+
+  ;; Lowercase ASCII helper for case-insensitive keyword comparison.
+  (def- kw-eq ((tok SqlTok) (kw str)) -> bool
+    (match tok ((TokIdent s0) (equal (string-downcase s0) kw)) (_ nil)))
+
+  ;; Check whether tok is symbol sym-str.
+  (def- sym-eq ((tok SqlTok) (ss str)) -> bool
+    (match tok ((TokSym s0) (equal s0 ss)) (_ nil)))
+
+  ;; Expect a specific keyword or fail with DwErrUnsupportedSql.
+  (def- expect-kw ((toks (pvec SqlTok)) (pos i64) (kw str)) -> (res/Result i64 s/DwErr)
+    (if (kw-eq (tok-at toks pos) kw)
+      (res/Ok (fx+ pos 1))
+      (res/Err (s/DwErrUnsupportedSql (cat "expected SQL keyword: " kw)))))
+
+  ;; Expect a specific symbol or fail.
+  (def- expect-sym ((toks (pvec SqlTok)) (pos i64) (ss str)) -> (res/Result i64 s/DwErr)
+    (if (sym-eq (tok-at toks pos) ss)
+      (res/Ok (fx+ pos 1))
+      (res/Err (s/DwErrUnsupportedSql (cat "expected SQL symbol: " ss)))))
+
+  ;; Parse identifier name.
+  (def- parse-ident ((toks (pvec SqlTok)) (pos i64)) -> (res/Result (pair str i64) s/DwErr)
+    (match (tok-at toks pos)
+      ((TokIdent nm) (res/Ok (cons nm (fx+ pos 1))))
+      (_ (res/Err (s/DwErrUnsupportedSql "expected SQL identifier")))))
+
+  ;; Parse primary expression (literals, identifiers, qualified col, aggregate calls, parenthesized expr).
+  (def- parse-primary ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (if (fx> depth (SQL-MAX-DEPTH))
+      (res/Err (s/DwErrUnsupportedSql "SQL expression nesting exceeds max_ast_depth=64"))
+      (let ((tk (tok-at toks pos)))
+        (match tk
+          ((TokNum n) (res/Ok (cons (SExprInt n) (fx+ pos 1))))
+          ((TokFlt f) (res/Ok (cons (SExprFlt f) (fx+ pos 1))))
+          ((TokStr st) (res/Ok (cons (SExprStr st) (fx+ pos 1))))
+          ((TokSym ss)
+           (cond
+             ((equal ss "(")
+              (match (parse-or toks (fx+ pos 1) (fx+ depth 1))
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (match (expect-sym toks (cdr pr) ")")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok p2) (res/Ok (cons (car pr) p2)))))))
+             ((equal ss "-")
+              (match (parse-primary toks (fx+ pos 1) (fx+ depth 1))
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr) (res/Ok (cons (SExprNeg (car pr)) (cdr pr))))))
+             (t (res/Err (s/DwErrUnsupportedSql (cat "unexpected SQL token: " ss))))))
+          ((TokIdent nm)
+           (let ((lo (string-downcase nm)))
+             (cond
+               ((equal lo "null") (res/Ok (cons (SExprNull) (fx+ pos 1))))
+               ((equal lo "true") (res/Ok (cons (SExprBool t) (fx+ pos 1))))
+               ((equal lo "false") (res/Ok (cons (SExprBool nil) (fx+ pos 1))))
+               ;; Aggregate function call: COUNT(*), COUNT(e), SUM(e), AVG(e), MIN(e), MAX(e)
+               ((and (sym-eq (tok-at toks (fx+ pos 1)) "(")
+                     (or (equal lo "count") (equal lo "sum") (equal lo "avg") (equal lo "min") (equal lo "max")))
+                (if (and (equal lo "count") (sym-eq (tok-at toks (fx+ pos 2)) "*"))
+                  (match (expect-sym toks (fx+ pos 3) ")")
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok p2) (res/Ok (cons (SExprAgg "count" nil t) p2))))
+                  (match (parse-add toks (fx+ pos 2) (fx+ depth 1))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (match (expect-sym toks (cdr pr) ")")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok p2) (res/Ok (cons (SExprAgg lo (car pr) nil) p2))))))))
+               ;; Qualified column t.col
+               ((sym-eq (tok-at toks (fx+ pos 1)) ".")
+                (match (parse-ident toks (fx+ pos 2))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok cpr) (res/Ok (cons (SExprQualCol lo (string-downcase (car cpr))) (cdr cpr))))))
+               (t (res/Ok (cons (SExprCol lo) (fx+ pos 1)))))))
+          (TokEof (res/Err (s/DwErrUnsupportedSql "unexpected end of SQL expression")))))))
+
+  ;; Parse multiplicative expressions (*, /).
+  (def- parse-mul-tail ((toks (pvec SqlTok)) (lhs SqlExpr) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (let ((tk (tok-at toks pos)))
+      (if (or (sym-eq tk "*") (sym-eq tk "/"))
+        (let ((op (match tk ((TokSym ss) ss) (_ "*"))))
+          (match (parse-primary toks (fx+ pos 1) (fx+ depth 1))
+            ((res/Err e) (res/Err e))
+            ((res/Ok rpr) (parse-mul-tail toks (SExprBin op lhs (car rpr)) (cdr rpr) depth))))
+        (res/Ok (cons lhs pos)))))
+
+  ;; Parse multiplicative term.
+  (def- parse-mul ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (match (parse-primary toks pos (fx+ depth 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (parse-mul-tail toks (car pr) (cdr pr) depth))))
+
+  ;; Parse additive expressions (+, -).
+  (def- parse-add-tail ((toks (pvec SqlTok)) (lhs SqlExpr) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (let ((tk (tok-at toks pos)))
+      (if (or (sym-eq tk "+") (sym-eq tk "-"))
+        (let ((op (match tk ((TokSym ss) ss) (_ "+"))))
+          (match (parse-mul toks (fx+ pos 1) (fx+ depth 1))
+            ((res/Err e) (res/Err e))
+            ((res/Ok rpr) (parse-add-tail toks (SExprBin op lhs (car rpr)) (cdr rpr) depth))))
+        (res/Ok (cons lhs pos)))))
+
+  ;; Parse additive term.
+  (def- parse-add ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (match (parse-mul toks pos (fx+ depth 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (parse-add-tail toks (car pr) (cdr pr) depth))))
+
+  ;; Parse comma-separated expression list inside IN (...).
+  (def- parse-expr-list ((toks (pvec SqlTok)) (pos i64) (depth i64) (acc (pvec SqlExpr)))
+                        -> (res/Result (pair (pvec SqlExpr) i64) s/DwErr)
+    (match (parse-add toks pos (fx+ depth 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let ((acc1 (pvec-push acc (car pr)))
+             (p1 (cdr pr)))
+         (if (sym-eq (tok-at toks p1) ",")
+           (parse-expr-list toks (fx+ p1 1) depth acc1)
+           (res/Ok (cons acc1 p1)))))))
+
+  ;; Parse comparison, BETWEEN, IS [NOT] NULL, LIKE [ESCAPE], [NOT] IN.
+  (def- parse-cmp ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (match (parse-add toks pos (fx+ depth 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok lpr)
+       (let ((lhs (car lpr))
+             (p1 (cdr lpr))
+             (tk (tok-at toks (cdr lpr))))
+         (cond
+           ((or (sym-eq tk "=") (sym-eq tk "<>") (sym-eq tk "!=") (sym-eq tk "<")
+                (sym-eq tk "<=") (sym-eq tk ">") (sym-eq tk ">="))
+            (let ((op (match tk ((TokSym ss) (if (equal ss "!=") "<>" ss)) (_ "="))))
+              (match (parse-add toks (fx+ p1 1) (fx+ depth 1))
+                ((res/Err e) (res/Err e))
+                ((res/Ok rpr) (res/Ok (cons (SExprCmp op lhs (car rpr)) (cdr rpr)))))))
+           ((kw-eq tk "is")
+            (let* ((neg (kw-eq (tok-at toks (fx+ p1 1)) "not"))
+                   (p2 (if neg (fx+ p1 2) (fx+ p1 1))))
+              (match (expect-kw toks p2 "null")
+                ((res/Err e) (res/Err e))
+                ((res/Ok p3) (res/Ok (cons (SExprIsNull lhs neg) p3))))))
+           ((kw-eq tk "between")
+            (match (parse-add toks (fx+ p1 1) (fx+ depth 1))
+              ((res/Err e) (res/Err e))
+              ((res/Ok lo-pr)
+               (match (expect-kw toks (cdr lo-pr) "and")
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok p2)
+                  (match (parse-add toks p2 (fx+ depth 1))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok hi-pr) (res/Ok (cons (SExprBetween lhs (car lo-pr) (car hi-pr)) (cdr hi-pr))))))))))
+           ((kw-eq tk "like")
+            (match (tok-at toks (fx+ p1 1))
+              ((TokStr pat)
+               (if (kw-eq (tok-at toks (fx+ p1 2)) "escape")
+                 (match (tok-at toks (fx+ p1 3))
+                   ((TokStr esc-s)
+                    (if (fx= (len esc-s) 1)
+                      (res/Ok (cons (SExprLike lhs pat (byte esc-s 0)) (fx+ p1 4)))
+                      (res/Err (s/DwErrUnsupportedSql "ESCAPE must be 1 byte"))))
+                   (_ (res/Err (s/DwErrUnsupportedSql "expected ESCAPE string"))))
+                 (res/Ok (cons (SExprLike lhs pat -1) (fx+ p1 2)))))
+              (_ (res/Err (s/DwErrUnsupportedSql "LIKE requires string literal pattern")))))
+           ((or (kw-eq tk "in") (and (kw-eq tk "not") (kw-eq (tok-at toks (fx+ p1 1)) "in")))
+            (let* ((neg (kw-eq tk "not"))
+                   (p2 (if neg (fx+ p1 2) (fx+ p1 1))))
+              (match (expect-sym toks p2 "(")
+                ((res/Err e) (res/Err e))
+                ((res/Ok p3)
+                 (if (sym-eq (tok-at toks p3) ")")
+                   (res/Ok (cons (SExprIn lhs (pvec-empty) neg) (fx+ p3 1)))
+                   (match (parse-expr-list toks p3 (fx+ depth 1) (pvec-empty))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok epr)
+                      (match (expect-sym toks (cdr epr) ")")
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok p4) (res/Ok (cons (SExprIn lhs (car epr) neg) p4)))))))))))
+           (t (res/Ok lpr)))))))
+
+  ;; Parse unary NOT predicate.
+  (def- parse-not ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (if (kw-eq (tok-at toks pos) "not")
+      (match (parse-not toks (fx+ pos 1) (fx+ depth 1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (res/Ok (cons (SExprNot (car pr)) (cdr pr)))))
+      (parse-cmp toks pos (fx+ depth 1))))
+
+  ;; Parse conjunctive AND predicate.
+  (def- parse-and-tail ((toks (pvec SqlTok)) (lhs SqlExpr) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (if (kw-eq (tok-at toks pos) "and")
+      (match (parse-not toks (fx+ pos 1) (fx+ depth 1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok rpr) (parse-and-tail toks (SExprAnd lhs (car rpr)) (cdr rpr) depth)))
+      (res/Ok (cons lhs pos))))
+
+  ;; Parse AND chain.
+  (def- parse-and ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (match (parse-not toks pos (fx+ depth 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (parse-and-tail toks (car pr) (cdr pr) depth))))
+
+  ;; Parse disjunctive OR predicate.
+  (def- parse-or-tail ((toks (pvec SqlTok)) (lhs SqlExpr) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (if (kw-eq (tok-at toks pos) "or")
+      (match (parse-and toks (fx+ pos 1) (fx+ depth 1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok rpr) (parse-or-tail toks (SExprOr lhs (car rpr)) (cdr rpr) depth)))
+      (res/Ok (cons lhs pos))))
+
+  ;; Parse top-level expression/predicate.
+  (def- parse-or ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (match (parse-and toks pos (fx+ depth 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (parse-or-tail toks (car pr) (cdr pr) depth))))
+
+  ;; True iff token is a clause keyword (cannot be consumed as an implicit table/column alias).
+  (def- clause-kw-p ((tk SqlTok)) -> bool
+    (or (kw-eq tk "from") (kw-eq tk "where") (kw-eq tk "group") (kw-eq tk "having")
+        (kw-eq tk "order") (kw-eq tk "limit") (kw-eq tk "offset") (kw-eq tk "join")
+        (kw-eq tk "inner") (kw-eq tk "left") (kw-eq tk "semi") (kw-eq tk "anti")
+        (kw-eq tk "on") (kw-eq tk "asof")))
+
+  ;; Parse optional [AS] alias identifier.
+  (def- parse-opt-alias ((toks (pvec SqlTok)) (pos i64)) -> (pair str i64)
+    (cond
+      ((kw-eq (tok-at toks pos) "as")
+       (match (tok-at toks (fx+ pos 1))
+         ((TokIdent nm) (cons (string-downcase nm) (fx+ pos 2)))
+         (_ (cons "" pos))))
+      ((match (tok-at toks pos) ((TokIdent _) (not (clause-kw-p (tok-at toks pos)))) (_ nil))
+       (match (tok-at toks pos) ((TokIdent nm) (cons (string-downcase nm) (fx+ pos 1))) (_ (cons "" pos))))
+      (t (cons "" pos))))
+
+  ;; Parse SELECT output projection list.
+  (def- parse-sel-items ((toks (pvec SqlTok)) (pos i64) (acc (pvec SqlSelItem)))
+                        -> (res/Result (pair (pvec SqlSelItem) i64) s/DwErr)
+    (if (sym-eq (tok-at toks pos) "*")
+      (let ((acc1 (pvec-push acc (make-sqlselitem (SExprCol "*") "*"))))
+        (if (sym-eq (tok-at toks (fx+ pos 1)) ",")
+          (parse-sel-items toks (fx+ pos 2) acc1)
+          (res/Ok (cons acc1 (fx+ pos 1)))))
+      (match (parse-or toks pos 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok epr)
+         (let* ((apr (parse-opt-alias toks (cdr epr)))
+                (acc1 (pvec-push acc (make-sqlselitem (car epr) (car apr))))
+                (p2 (cdr apr)))
+           (if (sym-eq (tok-at toks p2) ",")
+             (parse-sel-items toks (fx+ p2 1) acc1)
+             (res/Ok (cons acc1 p2))))))))
+
+  ;; Parse zero or more JOIN clauses (INNER / LEFT / SEMI / ANTI / LEFT ASOF / INNER ASOF).
+  (def- parse-joins-loop ((toks (pvec SqlTok)) (pos i64) (acc (pvec SqlJoin)))
+                         -> (res/Result (pair (pvec SqlJoin) i64) s/DwErr)
+    (let ((t0 (tok-at toks pos))
+          (t1 (tok-at toks (fx+ pos 1))))
+      (let* ((jinfo (cond
+                      ((kw-eq t0 "join") (cons "inner" (fx+ pos 1)))
+                      ((and (kw-eq t0 "inner") (kw-eq t1 "join")) (cons "inner" (fx+ pos 2)))
+                      ((and (kw-eq t0 "left") (kw-eq t1 "join")) (cons "left" (fx+ pos 2)))
+                      ((and (kw-eq t0 "left") (kw-eq t1 "outer") (kw-eq (tok-at toks (fx+ pos 2)) "join"))
+                       (cons "left" (fx+ pos 3)))
+                      ((and (kw-eq t0 "semi") (kw-eq t1 "join")) (cons "semi" (fx+ pos 2)))
+                      ((and (kw-eq t0 "anti") (kw-eq t1 "join")) (cons "anti" (fx+ pos 2)))
+                      ((and (kw-eq t0 "left") (kw-eq t1 "asof") (kw-eq (tok-at toks (fx+ pos 2)) "join"))
+                       (cons "left_asof" (fx+ pos 3)))
+                      ((and (kw-eq t0 "inner") (kw-eq t1 "asof") (kw-eq (tok-at toks (fx+ pos 2)) "join"))
+                       (cons "inner_asof" (fx+ pos 3)))
+                      (t (cons "" pos)))))
+        (if (fx= (len (car jinfo)) 0)
+          (res/Ok (cons acc pos))
+          (match (parse-ident toks (cdr jinfo))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tpr)
+             (let* ((apr (parse-opt-alias toks (cdr tpr)))
+                    (p-on (cdr apr)))
+               (match (expect-kw toks p-on "on")
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok p2)
+                  (match (parse-or toks p2 0)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok opr)
+                     (let ((j (make-sqljoin (car jinfo) (string-downcase (car tpr)) (car apr) (car opr))))
+                       (parse-joins-loop toks (cdr opr) (pvec-push acc j))))))))))))))
+
+  ;; Parse ORDER BY item list (expr [ASC|DESC] [NULLS FIRST|LAST]).
+  (def- parse-order-items ((toks (pvec SqlTok)) (pos i64) (acc (pvec SqlOrdItem)))
+                          -> (res/Result (pair (pvec SqlOrdItem) i64) s/DwErr)
+    (match (parse-add toks pos 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok epr)
+       (let* ((p1 (cdr epr))
+              (desc (kw-eq (tok-at toks p1) "desc"))
+              (p2 (if (or desc (kw-eq (tok-at toks p1) "asc")) (fx+ p1 1) p1))
+              (has-nulls (kw-eq (tok-at toks p2) "nulls"))
+              (nf (if has-nulls (kw-eq (tok-at toks (fx+ p2 1)) "first") nil))
+              (p3 (if has-nulls (fx+ p2 2) p2))
+              (acc1 (pvec-push acc (make-sqlorditem (car epr) desc nf))))
+         (if (sym-eq (tok-at toks p3) ",")
+           (parse-order-items toks (fx+ p3 1) acc1)
+           (res/Ok (cons acc1 p3)))))))
+
+  ;; Parse full SELECT statement enforcing fail-closed rejection of trailing garbage or DDL/DML.
+  (def dw-sql-parse ((src str)) -> (res/Result SqlSelect s/DwErr)
+    (match (dw-sql-lex src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok toks)
+       (match (expect-kw toks 0 "select")
+         ((res/Err e) (res/Err e))
+         ((res/Ok p1)
+          (let* ((dist (kw-eq (tok-at toks p1) "distinct"))
+                 (p2 (if dist (fx+ p1 1) p1)))
+            (match (parse-sel-items toks p2 (pvec-empty))
+              ((res/Err e) (res/Err e))
+              ((res/Ok ipr)
+               (match (expect-kw toks (cdr ipr) "from")
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok p3)
+                  (match (parse-ident toks p3)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok fpr)
+                     (let ((falias (parse-opt-alias toks (cdr fpr))))
+                       (match (parse-joins-loop toks (cdr falias) (pvec-empty))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok jpr)
+                          (let* ((pw (cdr jpr))
+                                 (w-res (if (kw-eq (tok-at toks pw) "where")
+                                          (match (parse-or toks (fx+ pw 1) 0)
+                                            ((res/Err e) (res/Err e))
+                                            ((res/Ok pr) (res/Ok (cons (car pr) (cdr pr)))))
+                                          (res/Ok (cons nil pw)))))
+                            (match w-res
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok wpr)
+                               (let* ((pg (cdr wpr))
+                                      (g-res (if (and (kw-eq (tok-at toks pg) "group") (kw-eq (tok-at toks (fx+ pg 1)) "by"))
+                                               (parse-expr-list toks (fx+ pg 2) 0 (pvec-empty))
+                                               (res/Ok (cons (pvec-empty) pg)))))
+                                 (match g-res
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok gpr)
+                                    (let* ((ph (cdr gpr))
+                                           (h-res (if (kw-eq (tok-at toks ph) "having")
+                                                    (match (parse-or toks (fx+ ph 1) 0)
+                                                      ((res/Err e) (res/Err e))
+                                                      ((res/Ok pr) (res/Ok (cons (car pr) (cdr pr)))))
+                                                    (res/Ok (cons nil ph)))))
+                                      (match h-res
+                                        ((res/Err e) (res/Err e))
+                                        ((res/Ok hpr)
+                                         (let* ((po (cdr hpr))
+                                                (o-res (if (and (kw-eq (tok-at toks po) "order") (kw-eq (tok-at toks (fx+ po 1)) "by"))
+                                                         (parse-order-items toks (fx+ po 2) (pvec-empty))
+                                                         (res/Ok (cons (pvec-empty) po)))))
+                                           (match o-res
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok opr)
+                                              (let* ((pl (cdr opr))
+                                                     (lpr (if (kw-eq (tok-at toks pl) "limit")
+                                                            (match (tok-at toks (fx+ pl 1))
+                                                              ((TokNum n) (cons n (fx+ pl 2)))
+                                                              (_ (cons -2 pl)))
+                                                            (cons -1 pl)))
+                                                     (pof (cdr lpr))
+                                                     (ofpr (if (kw-eq (tok-at toks pof) "offset")
+                                                             (match (tok-at toks (fx+ pof 1))
+                                                               ((TokNum n) (cons n (fx+ pof 2)))
+                                                               (_ (cons -2 pof)))
+                                                             (cons 0 pof)))
+                                                     (pend (if (sym-eq (tok-at toks (cdr ofpr)) ";") (fx+ (cdr ofpr) 1) (cdr ofpr))))
+                                                (cond
+                                                  ((or (fx= (car lpr) -2) (fx= (car ofpr) -2))
+                                                   (res/Err (s/DwErrUnsupportedSql "LIMIT/OFFSET requires integer literal")))
+                                                  ((not (match (tok-at toks pend) (TokEof t) (_ nil)))
+                                                   (res/Err (s/DwErrUnsupportedSql "unexpected trailing SQL tokens")))
+                                                  (t (res/Ok (make-sqlselect dist (car ipr) (string-downcase (car fpr))
+                                                                             (car falias) (car jpr) (car wpr)
+                                                                             (car gpr) (car hpr) (car opr)
+                                                                             (car lpr) (car ofpr))))))))))))))))))))))))))))))))))

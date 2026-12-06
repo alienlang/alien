@@ -9419,6 +9419,8 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-find-json-special") orelse
                     (Nm =:= "ffi-skip-json-ws") orelse
                     (Nm =:= "ffi-span-eq") orelse
+                    (Nm =:= "ffi-scan-copy-json-str") orelse
+                    (Nm =:= "ffi-parse-i64-to") orelse
                     (Nm =:= "ffi-read-f64-vec") orelse
                     (Nm =:= "ffi-read-f64-vec-into!") orelse
                     (Nm =:= "ffi-write-f64-vec") orelse
@@ -9427,7 +9429,16 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-f64-dot-ptr") orelse
                     (Nm =:= "ffi-f64-dot-norm-ptr")) of
                     true -> "ffi";
-                    false -> case ((Nm =:= "fd-pread") orelse (Nm =:= "fd-pread-u8") orelse (Nm =:= "fd-size")) of
+                    false -> case ((Nm =:= "fd-pread") orelse
+                        (Nm =:= "fd-pread-u8") orelse
+                        (Nm =:= "fd-size") orelse
+                        (Nm =:= "fd-mmap-ro") orelse
+                        (Nm =:= "fd-munmap") orelse
+                        (Nm =:= "fd-mmap-len") orelse
+                        (Nm =:= "fd-mmap-read-u8") orelse
+                        (Nm =:= "fd-mmap-read-i64") orelse
+                        (Nm =:= "fd-mmap-read-i64-vec") orelse
+                        (Nm =:= "fd-mmap-read-f64-vec")) of
                         true -> "fs-ro";
                         false -> case ((Nm =:= "fd-open") orelse
                             (Nm =:= "fd-close") orelse
@@ -9524,7 +9535,13 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "unix-write-bounded") orelse
                     (Nm =:= "unix-close")) of
                     true -> "net";
-                    false -> nil
+                    false -> case ((Nm =:= "uring-probe") orelse (Nm =:= "uring-batch-pread-u8")) of
+                        true -> "fs-ro";
+                        false -> case (Nm =:= "uring-batch-pwrite-sync") of
+                            true -> "fs-rw";
+                            false -> nil
+                        end
+                    end
                 end;
                 119 -> case (Nm =:= "write-file") of
                     true -> "fs-rw";

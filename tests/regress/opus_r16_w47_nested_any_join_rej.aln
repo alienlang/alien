@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus R16 (Neon review 702923da CRITICAL): the same nested `any`, through a branch join. The join must split
+;; into a closed union instead of widening the claiming argument away.
+(struct (Sink !e a) (f (fn (a) i64 !e)))
+
+;; Pure consumer trusting the `!pure` claim of the callback the sink hands it.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+;; The `!io` callback an `any` sink substitutes for the promised pure one.
+(def io-cb ((x i64)) -> i64 !io (progn (print "LIVE-IO-IN-PURE") (+ x 1)))
+
+;; A sink accepting a list of anything, which calls the first element with an effectful callback.
+(def mk-any-sink () -> (Sink !dyn (list any)) (!io !dyn)
+  (make-Sink (lambda ((hs (list any))) (funcall (car hs) io-cb))))
+
+;; The honest sink: it hands its argument a genuinely pure callback.
+(def mk-ho-sink () -> (Sink !dyn (list (fn ((fn (i64) i64 !pure)) i64 !dyn))) (!io !dyn)
+  (make-Sink (lambda ((hs (list (fn ((fn (i64) i64 !pure)) i64 !dyn))))
+               (funcall (car hs) (lambda ((x i64)) x)))))
+
+(def pick ((c bool)) -> i64 (!io !dyn)
+  (let ((s (if c (mk-ho-sink) (mk-any-sink))))
+    (funcall (Sink-f s) (list pure-g))))
+
+(def main () -> i64 (!io !dyn) (pick nil))

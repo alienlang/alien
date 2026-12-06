@@ -3064,6 +3064,10 @@ static bool rt_parse_header3(char *line, char **t0, char **t1, char **t2, char *
         while (*p == ' ' || *p == '\t') p++;
     }
     *rest = p;
+    /* The wire session is bound for both socket/ring and in-process dispatch.
+     * Only these two commands can preserve the dense-prefix producer fence. */
+    if (g_wire_st && g_wire_st->hybrid_tbe_state && strcmp(*t2, "HYBRID_TBE_DENSE") &&
+        strcmp(*t2, "HYBRID_TBE_PREFETCH")) ht_dense_invalidate(g_wire_st);
     return true;
 }
 

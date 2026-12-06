@@ -74,7 +74,7 @@ void am_set_allocator(AmAllocFn alloc_fn, AmFreeFn free_fn) {
 /* Slab tier presets and validation (feat-compact-slab)                      */
 /*                                                                           */
 /* Four self-contained freestanding presets:                                 */
-/*   AM_SLAB_WIDGET  <=512 KiB widgets, App Clips, and wasm32 embeds         */
+/*   AM_SLAB_WIDGET   <1 MiB   widgets, App Clips, and wasm32 embeds         */
 /*   AM_SLAB_COMPACT  <4 MiB   simple control-surface apps (counter, forms)  */
 /*   AM_SLAB_FEED     <8 MiB   virtualized feeds up to 2^24 logical rows     */
 /*   AM_SLAB_MAX     ~114 MiB  historical worst-case (matches am_app_required_bytes) */
@@ -107,26 +107,27 @@ const AmSlabConfig AM_SLAB_MAX = {
     .bc_verify_scratch_bytes = AM_BC_VERIFY_SCRATCH,
 };
 
-/* WIDGET tier: ultra-compact <=512 KiB preset sized for iOS WidgetKit, App
- * Clips, and wasm32 embeds (single linear-memory page budgets). Passes the
+/* WIDGET tier: frozen <1 MiB preset (ALIEN-UI-DESIGN §3.1) sized for embedded
+ * web islands, SDUI widgets, and App Clips (908,096 B LP64 release / 940,864 B
+ * LP64 dev; 22/23 fresh-instance wasm32 pages with 256 KiB stack). Passes the
  * full counter.ambc Wave 1B suite with byte-identical AMBP output. */
 const AmSlabConfig AM_SLAB_WIDGET = {
-    .frame_arena_bytes       = 12U   * 1024U,
-    .state_nursery_bytes     = 8U    * 1024U,
-    .old_gen_bytes           = 10U   * 1024U,
-    .layout_scratch_bytes    = 12U   * 1024U,
-    .patch_buf_bytes         = 8U    * 1024U,
-    .effect_buf_bytes        = 2U    * 1024U,
-    .tree_snapshot_bytes     = 12U   * 1024U,
-    .mmq_buf_bytes           = 4U    * 1024U,
-    .mcache_slots            = 64U,
-    .mcache_max_entries      = 32U,
-    .mcache_pool_bytes       = 4U    * 1024U,
-    .reload_amst_bytes       = 8U    * 1024U,
-    .bc_max_bytes            = 12U   * 1024U,
-    .bc_max_consts           = 256U,
-    .bc_max_strs             = 256U,
-    .code_str_arena_bytes    = 4U    * 1024U,
+    .frame_arena_bytes       = 32U   * 1024U,
+    .state_nursery_bytes     = 16U   * 1024U,
+    .old_gen_bytes           = 32U   * 1024U,
+    .layout_scratch_bytes    = 32U   * 1024U,
+    .patch_buf_bytes         = 32U   * 1024U,
+    .effect_buf_bytes        = 12U   * 1024U,
+    .tree_snapshot_bytes     = 24U   * 1024U, /* 8-byte aligned */
+    .mmq_buf_bytes           = 16U   * 1024U,
+    .mcache_slots            = 128U,          /* power of two */
+    .mcache_max_entries      = 64U,           /* < mcache_slots */
+    .mcache_pool_bytes       = 16U   * 1024U,
+    .reload_amst_bytes       = 32U   * 1024U, /* ignored in RELEASE */
+    .bc_max_bytes            = 32U   * 1024U,
+    .bc_max_consts           = 512U,
+    .bc_max_strs             = 512U,
+    .code_str_arena_bytes    = 32U   * 1024U,
     .bc_verify_scratch_bytes = 4U    * 1024U,
 };
 

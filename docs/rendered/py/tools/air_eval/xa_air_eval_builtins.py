@@ -436,6 +436,8 @@ def xaire_builtin_rt_alias(bname: str) -> str | None:
             return "rt_b_strbuf_push_slice"
         case "strbuf-push-i64!":
             return "rt_b_strbuf_push_i64"
+        case "strbuf-push-backref!":
+            return "rt_b_strbuf_push_backref"
         case "strbuf-clear!":
             return "rt_b_strbuf_clear"
         case "vec-len":

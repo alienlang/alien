@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 HIGH-3 (Opus R16): the branch join of two same-head generics must split into a closed union when an
+;; invariant or contravariant argument of one side makes a definite effect claim AT THAT POSITION'S POLARITY.
+;; Reading the claim positively only, `(if c ho-sink any-sink)` joined to `(Sink !dyn any)` and dropped the
+;; promise the HO position carries, so calling the joined sink with `pure-g` ran `!io` inside a pure function.
+(struct (Sink !e a) (f (fn (a) i64 !e)))
+
+;; Pure consumer trusting the `!pure` claim of the callback the sink hands it.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+;; The `!io` callback an `any` sink substitutes for the promised pure one.
+(def io-cb ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
+
+;; A sink accepting anything, which calls what it is given with an effectful callback.
+(def mk-any-sink () -> (Sink !dyn any) (!io !dyn) (make-Sink (lambda ((h any)) (funcall h io-cb))))
+
+;; The honest sink: it hands its argument a genuinely pure callback.
+(def mk-ho-sink () -> (Sink !dyn (fn ((fn (i64) i64 !pure)) i64 !dyn)) (!io !dyn)
+  (make-Sink (lambda ((h (fn ((fn (i64) i64 !pure)) i64 !dyn))) (funcall h (lambda ((x i64)) x)))))
+
+;; The join must keep both shapes instead of widening the claiming argument to `any`.
+(def pick ((c bool)) -> i64 (!io !dyn)
+  (let ((s (if c (mk-ho-sink) (mk-any-sink))))
+    (funcall (Sink-f s) pure-g)))
+
+(def main () -> i64 (!io !dyn) (pick nil))

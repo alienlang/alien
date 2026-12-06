@@ -440,6 +440,18 @@
                      (run-a64-lib-case-flags t66 acr-comp alien-cli "t37_acr_observer" "4" 180 verbose
                        (list "--strict-types"))
                      t66))
+              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t67 acr-comp alien-cli "t_w8g_obs_dns_rebind" "4" 180 verbose
+                       (list "--strict-types"))
+                     t67))
+              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t67 acr-comp alien-cli "t_w8g_obs_engine_cascade" "4" 180 verbose
+                       (list "--strict-types"))
+                     t67))
+              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t67 acr-comp alien-cli "t_w8h_obs_engine_restart" "4" 180 verbose
+                       (list "--strict-types"))
+                     t67))
               (t68 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t67 acr-comp alien-cli "t_hunt_acr_rt" "4" 120 verbose)
                      t67))
@@ -616,10 +628,14 @@
               (t111 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t110 acr-comp alien-cli "t_r45_acr_https_tiny_records" "4" 240 verbose
                         (list "--strict-types"))
-                      (record-skip t110 "t_r45_acr_https_tiny_records [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t111 0))
-                     " FAIL=" (str (at t111 1)) " SKIP=" (str (at t111 2)) " ==="))
-         (if (fx= (at t111 1) 0) 0 1))))))
+                      (record-skip t110 "t_r45_acr_https_tiny_records [aarch64]: build/alien CLI not found")))
+              (t112 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags-env t111 acr-comp alien-cli "t_r47_acr_uring_close_release" "4" 180
+                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1")) " io_uring=1")
+                      (record-skip t111 "t_r47_acr_uring_close_release [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t112 0))
+                     " FAIL=" (str (at t112 1)) " SKIP=" (str (at t112 2)) " ==="))
+         (if (fx= (at t112 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
