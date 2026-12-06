@@ -1,0 +1,390 @@
+;;; Uniform-square-cell, unit-density incompressible Navier-Stokes with a face-based MAC projection.
+
+(module exp.cfd_ns
+  (export NsState nsstate-nx nsstate-ny nsstate-u nsstate-v nsstate-impulse nsstate-h nsstate-dt
+          NsBoundary NsPeriodic Lid DrivenChannel OpenChannel NsAdvection Upwind Central
+          NsFields nsfields-ux nsfields-uy nsfields-vorticity nsfields-energy nsfields-divergence
+          cfd-ns-init cfd-ns-seed cfd-ns-step cfd-ns-run cfd-ns-max-divergence cfd-ns-fields)
+  (import result :as r)
+  (import exp.cfd_limits :as c)
+
+  ;; DrivenChannel wraps x and accepts a pressure-gradient body force; OpenChannel fixes inlet velocity and outlet pressure gauge.
+  (data NsBoundary (NsPeriodic) (Lid (speed f64)) (DrivenChannel) (OpenChannel (peak f64)))
+
+  ;; Choose first-order donor upwind or centered advection with a stricter explicit stability bound.
+  (data NsAdvection (Upwind) (Central))
+
+  ;; Padded planes store each cell's right and top faces and the impulse q = dt * pressure / h.
+  (struct NsState (nx int) (ny int) (h f64) (dt f64) (diff f64) (adv f64) (ax f64) (ay f64)
+    (boundary NsBoundary) (scheme NsAdvection) (limits c/CfdLimits) (u f64-vec) (v f64-vec) (impulse f64-vec))
+
+  ;; Compact cell-centered fields, cell-area-weighted kinetic energy, and the actual MAC divergence residual.
+  (struct NsFields (ux f64-vec) (uy f64-vec) (vorticity f64-vec) (energy f64) (divergence f64))
+
+  ;; Decode boundary flag groups once per numerical kernel.
+  (def- bc-flags ((b NsBoundary)) -> (values bool bool bool f64)
+    (match b ((NsPeriodic) (values t t nil 0.0)) ((DrivenChannel) (values t nil nil 0.0))
+      ((Lid u) (values nil nil nil u)) ((OpenChannel u) (values nil nil t u))))
+
+  ;; Explicit stability with a safety margin in both schemes; centered uses a conservative Fourier bound.
+  (def- stable? ((s NsAdvection) (diff f64) (adv f64) (u f64) (v f64)) -> bool
+    (let ((a (f64* adv (f64+ u v))) (d (f64* 4.0 diff)))
+      (and (f64> diff 0.0) (f64< d 1.0)
+           (match s ((Upwind) (f64< (f64+ a d) 1.0))
+             ((Central) (f64< (f64* a a) (f64* (f64* 2.0 diff) (f64- 1.0 d))))))))
+
+  ;; Face samples along the inlet are centered between the two no-slip walls.
+  (def- inlet ((peak f64) (y i64) (ny i64)) -> f64
+    (let ((z (f64/ (f64- (f64 y) 0.5) (f64 ny))))
+      (f64* (f64* 4.0 peak) (f64* z (f64- 1.0 z)))))
+
+  ;; Set the horizontal ghosts of one plane and the nonperiodic wall-normal x faces.
+  (def- halo-x ((a !f64-vec) (y i64) (nx i64) (ny i64) (w i64)
+                  (px bool) (open bool) (speed f64) (u bool)) -> !f64-vec
+    (if (fx> y ny) a
+      (let* ((i (fx* y w)) (last (fx+ i nx)) (first (fx+ i 1)) (end (fx+ last 1))
+             (left (cond (px (f64-vec-ref a last)) (u (if open (inlet speed y ny) 0.0))
+                     (t (f64- 0.0 (f64-vec-ref a first)))))
+             (right (cond (px (f64-vec-ref a first)) (open (f64-vec-ref a last))
+                      (u 0.0) (t (f64- 0.0 (f64-vec-ref a last)))))
+             ((b !f64-vec) (f64-vec-set (f64-vec-set a i left) end right)))
+        (halo-x (if (or (not u) px open) b (f64-vec-set b last 0.0)) (fx+ y 1) nx ny w px open speed u))))
+
+  ;; Set periodic or reflected y ghosts, including corner samples used for staggered cross advection.
+  (def- halo-y ((a !f64-vec) (x i64) (w i64) (end i64) (py bool) (lid f64) (u bool)) -> f64-vec
+    (if (fx= x w) a
+      (let* ((last (fx+ end x)) (first (fx+ w x)) (above (fx+ last w))
+             (lo (cond (py (f64-vec-ref a last)) (u (f64- 0.0 (f64-vec-ref a first))) (t 0.0)))
+             (hi (cond (py (f64-vec-ref a first)) (u (f64- (f64* 2.0 lid) (f64-vec-ref a last)))
+                   (t (f64- 0.0 (f64-vec-ref a (fx- last w))))))
+             ((b !f64-vec) (f64-vec-set (f64-vec-set a x lo) above hi)))
+        (halo-y (if (or py u) b (f64-vec-set b last 0.0)) (fx+ x 1) w end py lid u))))
+
+  ;; Refresh the ghosts in place and freeze each plane as it leaves the update.
+  (def- halos ((u !f64-vec) (v !f64-vec) (nx i64) (ny i64) (bc NsBoundary)) -> (values f64-vec f64-vec)
+    (bind (px py open speed) (bc-flags bc)
+      (let* ((w (fx+ nx 2)) (end (fx* w ny)) (lid (if open 0.0 speed)))
+        (values (halo-y (halo-x u 1 nx ny w px open speed t) 0 w end py lid t)
+                (halo-y (halo-x v 1 nx ny w px open speed nil) 0 w end py lid nil)))))
+
+  ;; A fully developed inlet is a divergence-free starting state, not a discontinuous inflow at t = 0.
+  (def- start-inlet ((a !f64-vec) (i i64) (end i64) (w i64) (ny i64) (peak f64)) -> !f64-vec
+    (if (fx= i end) a
+      (start-inlet (f64-vec-set a i (inlet peak (fx/ i w) ny)) (fx+ i 1) end w ny peak)))
+
+  ;; Publish with the same discretization and boundary data and new immutable face and pressure planes.
+  (def- with-planes ((s NsState) (u f64-vec) (v f64-vec) (p f64-vec)) -> NsState
+    (make-nsstate (nsstate-nx s) (nsstate-ny s) (nsstate-h s) (nsstate-dt s) (nsstate-diff s) (nsstate-adv s)
+      (nsstate-ax s) (nsstate-ay s) (nsstate-boundary s) (nsstate-scheme s) (nsstate-limits s) u v p))
+
+  ;; Check padded sizes, physical scales, and both explicit stability bounds before allocating.
+  (def cfd-ns-init ((nx int) (ny int) (h f64) (dt f64) (nu f64) (ax f64) (ay f64)
+                    (bc NsBoundary) (scheme NsAdvection) (limits c/CfdLimits)) -> (r/Result NsState str)
+    (cond
+      ((not (c/cfd-shape? nx ny t nil limits)) (r/Err "ns: padded grid exceeds allocation limits"))
+      ((not (and (not (f64< h 0.00000001)) (not (f64> h 1e12)) (c/cfd-finite? h)
+                 (f64> dt 0.0) (f64< dt 1e12) (f64> nu 0.0) (f64< nu 1e12)
+                 (f64< (c/cfd-abs ax) 1e12) (f64< (c/cfd-abs ay) 1e12))) (r/Err "ns: invalid physical scales"))
+      (t
+       (bind (_px _py open speed) (bc-flags bc)
+         (let* ((dv (f64/ dt h)) (diff (f64* (f64/ nu h) dv))
+                (kick-x (f64* dt ax)) (kick-y (f64* dt ay))
+                (bx (f64+ (c/cfd-abs speed) (c/cfd-abs kick-x))) (by (c/cfd-abs kick-y)))
+           (if (not (and (f64> dv 0.0) (f64< bx 1e12) (f64< by 1e12) (stable? scheme diff dv bx by)))
+             (r/Err "ns: CFL or viscous stability condition violated")
+             (let* ((x (c/cfd-fixed nx)) (y (c/cfd-fixed ny)) (w (fx+ x 2)) (n (fx* w (fx+ y 2)))
+                    ((zero !f64-vec) (f64-vec-make n 0.0))
+                    ((u !f64-vec) (if open (start-inlet zero w (fx* w (fx+ y 1)) w y speed) zero)))
+               (bind (uu vv) (halos u (f64-vec-make n 0.0) x y bc)
+                 (r/Ok (make-nsstate nx ny h dt diff dv kick-x kick-y bc scheme limits uu vv (f64-vec-make n 0.0)))))))))))
+
+  ;; Four staggered transverse neighbors interpolate the other velocity component at an advected face.
+  (def- avg4 ((a f64) (b f64) (c0 f64) (d f64)) -> f64
+    (f64* 0.25 (f64+ (f64+ a b) (f64+ c0 d))))
+
+  ;; Pick the directional derivative at one face without evaluating the unused stencil.
+  (def- slope ((a f64) (x f64) (b f64) (speed f64) (upwind bool)) -> f64
+    (cond ((not upwind) (f64* 0.5 (f64- b a)))
+      ((f64< speed 0.0) (f64- b x)) (t (f64- x a))))
+
+  ;; Explicit Euler predictor using the face-centered advective derivative and the five-point diffusion stencil.
+  (def- predict ((a f64-vec) (i i64) (w i64) (x f64) (y f64) (diff f64) (adv f64) (force f64) (upwind bool)) -> f64
+    (let* ((mid (f64-vec-ref a i)) (l (f64-vec-ref a (fx- i 1))) (r (f64-vec-ref a (fx+ i 1)))
+           (b (f64-vec-ref a (fx- i w))) (t0 (f64-vec-ref a (fx+ i w)))
+           (lap (f64- (f64+ (f64+ l r) (f64+ b t0)) (f64* 4.0 mid)))
+           (conv (f64+ (f64* x (slope l mid r x upwind)) (f64* y (slope b mid t0 y upwind)))))
+      (f64+ (f64+ mid (f64- (f64* diff lap) (f64* adv conv))) force)))
+
+  ;; March each free x face, extrapolating the predictor at the open pressure boundary.
+  (def- predict-u ((s NsState) (x i64) (i i64) (w i64) (nx i64) (px bool) (open bool) (up bool) (out !f64-vec)) -> !f64-vec
+    (cond ((fx= x nx) (cond (px (f64-vec-set out i (u-face s i w up)))
+                        (open (f64-vec-set out i (f64-vec-ref out (fx- i 1)))) (t out)))
+      (t (predict-u s (fx+ x 1) (fx+ i 1) w nx px open up (f64-vec-set out i (u-face s i w up))))))
+
+  ;; Predict the x component using the average of the surrounding y faces.
+  (def- u-face ((s NsState) (i i64) (w i64) (up bool)) -> f64
+    (let* ((u (nsstate-u s)) (v (nsstate-v s)) (b (fx- i w))
+           (cross (avg4 (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)) (f64-vec-ref v b) (f64-vec-ref v (fx+ b 1)))))
+      (predict u i w (f64-vec-ref u i) cross (nsstate-diff s) (nsstate-adv s) (nsstate-ax s) up)))
+
+  ;; Predict the y component using the average of the adjacent x faces.
+  (def- predict-v ((s NsState) (i i64) (end i64) (w i64) (up bool) (out !f64-vec)) -> !f64-vec
+    (if (fx= i end) out
+      (let* ((u (nsstate-u s)) (v (nsstate-v s)) (a (fx+ i w))
+             (cross (avg4 (f64-vec-ref u i) (f64-vec-ref u (fx- i 1)) (f64-vec-ref u a) (f64-vec-ref u (fx- a 1))))
+             (p (predict v i w cross (f64-vec-ref v i) (nsstate-diff s) (nsstate-adv s) (nsstate-ay s) up)))
+        (predict-v s (fx+ i 1) end w up (f64-vec-set out i p)))))
+
+  ;; Run the predictor over the free rows of a single affine face plane.
+  (def- predict-rows ((s NsState) (y i64) (w i64) (nx i64) (ny i64) (px bool) (py bool) (open bool)
+                       (up bool) (u bool) (a !f64-vec)) -> !f64-vec
+    (if (fx> y ny) a
+      (let ((i (fx+ (fx* w y) 1)))
+        (predict-rows s (fx+ y 1) w nx ny px py open up u
+          (cond (u (predict-u s 1 i w nx px open up a))
+                ((or py (fx< y ny)) (predict-v s i (fx+ i nx) w up a)) (t a))))))
+
+  ;; The dimensionless face flux difference is the Poisson right hand side and the divergence oracle.
+  (def- flux ((u f64-vec) (v f64-vec) (i i64) (w i64)) -> f64
+    (f64+ (f64- (f64-vec-ref u i) (f64-vec-ref u (fx- i 1)))
+          (f64- (f64-vec-ref v i) (f64-vec-ref v (fx- i w)))))
+
+  ;; Fill non-ghost RHS lanes; ghosts remain zero for homogeneous projection Neumann faces.
+  (def- rhs-lanes ((u f64-vec) (v f64-vec) (i i64) (end i64) (w i64) (a !f64-vec)) -> !f64-vec
+    (if (fx= i end) a (rhs-lanes u v (fx+ i 1) end w (f64-vec-set a i (flux u v i w)))))
+
+  ;; Preserve padded pressure indexing in the predictor's Poisson right hand side.
+  (def- rhs-rows ((u f64-vec) (v f64-vec) (j i64) (end i64) (nx i64) (w i64) (a !f64-vec)) -> f64-vec
+    (if (fx= j end) a (rhs-rows u v (fx+ j w) end nx w (rhs-lanes u v j (fx+ j nx) w a))))
+
+  ;; Pressure vector ghosts stay zero. Row offsets express either a periodic neighbor or a zero ghost.
+  (def- y-neighbors ((row i64) (w i64) (ny i64) (py bool)) -> (values i64 i64 i64)
+    (cond ((fx= row 1) (if py (values (fx* (fx- ny 1) w) w 4) (values (fx- 0 w) w 3)))
+      ((fx= row ny) (if py (values (fx- 0 w) (fx* (fx- 1 ny) w) 4) (values (fx- 0 w) w 3)))
+      (t (values (fx- 0 w) w 4))))
+
+  ;; Select neighbor indices and the positive diagonal of the negative Laplacian.
+  (def- stencil ((i i64) (x i64) (nx i64) (diag i64) (px bool) (open bool)) -> (values i64 i64 f64)
+    (let* ((l (if (and px (fx= x 1)) (fx+ i (fx- nx 1)) (fx- i 1)))
+           (r (if (and px (fx= x nx)) (fx- i (fx- nx 1)) (fx+ i 1)))
+           (d (cond (px diag) ((fx= x 1) (fx- diag 1)) ((fx= x nx) (if open (fx+ diag 1) (fx- diag 1))) (t diag))))
+      (values l r (f64 d))))
+
+  ;; Common update keeps the exact sum grouping at both edge and interior pressure cells.
+  (def- sor-value ((l f64) (r f64) (b f64) (a f64) (old f64) (rhs f64) (diag f64) (omega f64)) -> f64
+    (let* ((sum (f64+ (f64+ l r) (f64+ b a))) (target (f64/ (f64- sum rhs) diag)))
+      (f64+ old (f64* omega (f64- target old)))))
+
+  ;; The checkerboard interior has fixed offsets and diagonal. Avoid edge branches and multi-value index return here.
+  (def- sor-interior ((p !f64-vec) (rhs f64-vec) (i i64) (end i64) (hop i64)
+                       (lo i64) (hi i64) (diag f64) (omega f64)) -> !f64-vec
+    (if (fx>= i end) p
+      (let ((v (sor-value (f64-vec-ref p (fx- i 1)) (f64-vec-ref p (fx+ i 1)) (f64-vec-ref p (fx+ i lo))
+                 (f64-vec-ref p (fx+ i hi)) (f64-vec-ref p i) (f64-vec-ref rhs i) diag omega)))
+        (sor-interior (f64-vec-set p i v) rhs (fx+ i hop) end hop lo hi diag omega))))
+
+  ;; Apply the distinct pressure boundary stencil at one end of a row.
+  (def- sor-edge ((p !f64-vec) (rhs f64-vec) (i i64) (x i64) (nx i64) (lo i64) (hi i64)
+                   (d i64) (px bool) (open bool) (omega f64)) -> !f64-vec
+    (bind (l r diag) (stencil i x nx d px open)
+      (let ((v (sor-value (f64-vec-ref p l) (f64-vec-ref p r) (f64-vec-ref p (fx+ i lo)) (f64-vec-ref p (fx+ i hi))
+                 (f64-vec-ref p i) (f64-vec-ref rhs i) diag omega)))
+        (f64-vec-set p i v))))
+
+  ;; Peel boundary columns first and last, preserving lexicographic or color order on width-two grids too.
+  (def- sor-lanes ((p !f64-vec) (rhs f64-vec) (base i64) (x i64) (nx i64) (lo i64) (hi i64) (d i64)
+                    (hop i64) (px bool) (open bool) (omega f64)) -> !f64-vec
+    (let* (((left !f64-vec) (if (fx= x 1) (sor-edge p rhs (fx+ base 1) 1 nx lo hi d px open omega) p))
+           (start (if (fx= x 1) (fx+ x hop) x)) (last (fx+ base nx))
+           ((mid !f64-vec) (sor-interior left rhs (fx+ base start) last hop lo hi (f64 d) omega)))
+      (if (or (fx= hop 1) (fx= (fxand (fx- nx x) 1) 0)) (sor-edge mid rhs last nx nx lo hi d px open omega) mid)))
+
+  ;; Use red-black on bipartite grids and lexicographic SOR for odd periodic dimensions.
+  (def- sor-rows ((p !f64-vec) (rhs f64-vec) (row i64) (w i64) (nx i64) (ny i64)
+                   (color i64) (hop i64) (px bool) (py bool) (open bool) (omega f64)) -> !f64-vec
+    (if (fx> row ny) p
+      (bind (lo hi d) (y-neighbors row w ny py)
+        (let* ((x (if (fx= hop 1) 1 (fx+ 1 (fxand (fx+ (fx+ color row) 1) 1))))
+               ((pp !f64-vec) (sor-lanes p rhs (fx* row w) x nx lo hi d hop px open omega)))
+          (sor-rows pp rhs (fx+ row 1) w nx ny color hop px py open omega)))))
+
+  ;; Prove a true infinity residual bound, rejecting NaNs without relying on max semantics.
+  (def- residual-lanes? ((p f64-vec) (rhs f64-vec) (x i64) (base i64) (nx i64) (lo i64) (hi i64)
+                          (d i64) (px bool) (open bool) (tol f64)) -> bool
+    (or (fx> x nx)
+        (let ((i (fx+ base x)))
+          (bind (l r diag) (stencil i x nx d px open)
+            (let* ((sum (f64+ (f64+ (f64-vec-ref p l) (f64-vec-ref p r))
+                          (f64+ (f64-vec-ref p (fx+ i lo)) (f64-vec-ref p (fx+ i hi)))))
+                   (resid (f64- (f64- sum (f64* diag (f64-vec-ref p i))) (f64-vec-ref rhs i))))
+              (and (f64< (c/cfd-abs resid) tol) (residual-lanes? p rhs (fx+ x 1) base nx lo hi d px open tol)))))))
+
+  ;; Test the pressure residual to the physical divergence tolerance scaled by h.
+  (def- residual-rows? ((p f64-vec) (rhs f64-vec) (row i64) (w i64) (nx i64) (ny i64)
+                         (px bool) (py bool) (open bool) (tol f64)) -> bool
+    (or (fx> row ny)
+        (bind (lo hi d) (y-neighbors row w ny py)
+          (and (residual-lanes? p rhs 1 (fx* row w) nx lo hi d px open tol)
+               (residual-rows? p rhs (fx+ row 1) w nx ny px py open tol)))))
+
+  ;; Run a batch of pressure sweeps while the iterative buffer has a single owner.
+  (def- sweeps ((p !f64-vec) (rhs f64-vec) (w i64) (nx i64) (ny i64) (px bool) (py bool) (open bool)
+                  (hop i64) (omega f64) (left i64)) -> f64-vec
+    (if (fx= left 0) p
+      (let* (((a !f64-vec) (sor-rows p rhs 1 w nx ny 0 hop px py open omega))
+             ((b !f64-vec) (if (fx= hop 2) (sor-rows a rhs 1 w nx ny 1 hop px py open omega) a)))
+        (sweeps b rhs w nx ny px py open hop omega (fx- left 1)))))
+
+  ;; Check residuals between bounded sweep batches and at the iteration cap.
+  (def- poisson ((p f64-vec) (rhs f64-vec) (w i64) (nx i64) (ny i64) (px bool) (py bool) (open bool)
+                  (hop i64) (omega f64) (tol f64) (left i64)) -> (r/Result f64-vec str)
+    (cond ((residual-rows? p rhs 1 w nx ny px py open tol) (r/Ok p))
+      ((fx= left 0) (r/Err "ns: Poisson iteration budget exhausted"))
+      (t (let* ((count (if (fx< left 8) left 8))
+                (next (sweeps (f64-vec-axpy 1.0 p (f64-vec-make (len p) 0.0)) rhs w nx ny px py open hop omega count)))
+           (poisson next rhs w nx ny px py open hop omega tol (fx- left count))))))
+
+  ;; Remove the pressure gradient on free faces, with q = 0 half a cell past the rightmost center.
+  (def- correct-lanes ((a f64-vec) (p f64-vec) (i i64) (end i64) (offset i64) (edge i64)
+                        (open bool) (out !f64-vec)) -> !f64-vec
+    (if (fx= i end) out
+      (let* ((q (f64-vec-ref p i))
+             (g (cond ((fx< i edge) (f64- (f64-vec-ref p (fx+ i offset)) q))
+                  ((not (fx= offset 0)) (f64- (f64-vec-ref p (fx+ i offset)) q))
+                  (open (f64* -2.0 q)) (t 0.0))))
+        (correct-lanes a p (fx+ i 1) end offset edge open (f64-vec-set out i (f64- (f64-vec-ref a i) g))))))
+
+  ;; Project the two face planes using exactly the pressure stencil's boundary convention.
+  (def- correct-rows ((a f64-vec) (p f64-vec) (row i64) (w i64) (nx i64) (ny i64)
+                       (px bool) (py bool) (open bool) (u bool) (out !f64-vec)) -> !f64-vec
+    (if (fx> row ny) out
+      (let* ((i (fx+ (fx* row w) 1)) (last (fx+ i (fx- nx 1))) (end (fx+ last 1)))
+        (correct-rows a p (fx+ row 1) w nx ny px py open u
+          (if u
+            (correct-lanes a p last end (if px (fx- 1 nx) 0) last open (correct-lanes a p i last 1 last nil out))
+            (correct-lanes a p i end (cond ((fx< row ny) w) (py (fx* w (fx- 1 ny))) (t 0)) i nil out))))))
+
+  ;; Measure actual face speeds, returning a finite sentinel for any nonfinite or implausible sample.
+  (def- max-speed ((a f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx= i n) m
+      (let ((v (c/cfd-abs (f64-vec-ref a i))))
+        (if (f64< v 1e12) (max-speed a (fx+ i 1) n (c/cfd-max v m)) 1e12))))
+
+  ;; Scan the unprojected velocity fields before attempting a solve.
+  (def- finite-faces? ((u f64-vec) (v f64-vec)) -> bool
+    (and (f64< (max-speed u 0 (len u) 0.0) 1e12) (f64< (max-speed v 0 (len v) 0.0) 1e12)))
+
+  ;; Scan one row of fluxes; return a sentinel if the arithmetic is nonfinite.
+  (def- div-lanes ((u f64-vec) (v f64-vec) (i i64) (end i64) (w i64) (m f64)) -> f64
+    (if (fx= i end) m
+      (let ((f (c/cfd-abs (flux u v i w))))
+        (if (c/cfd-finite? f) (div-lanes u v (fx+ i 1) end w (c/cfd-max m f)) 1e300))))
+
+  ;; Accumulate the independently measured infinity norm, not the solver's last pressure update.
+  (def- div-rows ((u f64-vec) (v f64-vec) (i i64) (end i64) (nx i64) (w i64) (m f64)) -> f64
+    (if (fx= i end) m (div-rows u v (fx+ i w) end nx w (div-lanes u v i (fx+ i nx) w m))))
+
+  ;; Return the physical MAC divergence infinity norm from the published faces.
+  (def cfd-ns-max-divergence ((s NsState)) -> f64
+    (let* ((nx (c/cfd-fixed (nsstate-nx s))) (ny (c/cfd-fixed (nsstate-ny s))) (w (fx+ nx 2)))
+      (f64/ (div-rows (nsstate-u s) (nsstate-v s) (fx+ w 1) (fx+ (fx* w (fx+ ny 1)) 1) nx w 0.0) (nsstate-h s))))
+
+  ;; Form, solve, and certify a pressure projection from the caller's initial impulse guess.
+  (def- project ((s NsState) (u f64-vec) (v f64-vec) (guess f64-vec) (nx i64) (ny i64)) -> (r/Result NsState str)
+    (if (not (finite-faces? u v)) (r/Err "ns: nonfinite or excessive predictor velocities")
+      (bind (px py open _speed) (bc-flags (nsstate-boundary s))
+        (let* ((w (fx+ nx 2)) (n (len u))
+               (rhs (rhs-rows u v (fx+ w 1) (fx+ (fx* w (fx+ ny 1)) 1) nx w (f64-vec-make n 0.0)))
+               (hop (if (or (and px (fx= 1 (fxand nx 1))) (and py (fx= 1 (fxand ny 1)))) 1 2))
+               ;; Mixed Neumann/Dirichlet ends double the effective pressure wavelength in x.
+               (width (if open (fx* 2 nx) nx))
+               (m (if (fx< width ny) ny width))
+               (omega (f64/ 2.0 (f64+ 1.0 (f64/ 3.141592653589793 (f64 (if (fx< m 6) 6 m))))))
+               (it (c/cfd-fixed (c/cfdlimits-iterations (nsstate-limits s)))))
+          (match (poisson guess rhs w nx ny px py open hop omega (f64* 2.5e-9 (nsstate-h s)) it)
+            ((r/Err e) (r/Err e))
+            ((r/Ok p)
+             (let* (((a !f64-vec) (correct-rows u p 1 w nx ny px py open t (f64-vec-make n 0.0)))
+                    ((b !f64-vec) (correct-rows v p 1 w nx ny px py open nil (f64-vec-make n 0.0))))
+               (bind (aa bb) (halos a b nx ny (nsstate-boundary s))
+                 (let ((next (with-planes s aa bb p)))
+                   (if (and (finite-faces? aa bb) (f64< (cfd-ns-max-divergence next) 1e-8)) (r/Ok next)
+                     (r/Err "ns: projected velocity failed divergence certification")))))))))))
+
+  ;; Copy one compact MAC plane into fresh storage with ghost space, preserving the coordinate convention.
+  (def- seed-copy ((a f64-vec) (o !f64-vec) (i i64) (nx i64) (w i64) (n i64)) -> !f64-vec
+    (if (fx= i n) o
+      (let ((j (fx+ (fx* w (fx+ 1 (fx/ i nx))) (fx+ 1 (fxmod i nx)))))
+        (seed-copy a (f64-vec-set o j (f64-vec-ref a i)) (fx+ i 1) nx w n))))
+
+  ;; Replace compact right/top face samples, cold-project them, then certify the first-step CFL bound.
+  (def cfd-ns-seed ((s NsState) (u f64-vec) (v f64-vec)) -> (r/Result NsState str)
+    (let* ((x (c/cfd-fixed (nsstate-nx s))) (y (c/cfd-fixed (nsstate-ny s))) (n (fx* x y))
+           (w (fx+ x 2)) (pad (fx* w (fx+ y 2))))
+      (cond ((not (and (fx= n (len u)) (fx= n (len v)))) (r/Err "ns: seed shape mismatch"))
+        ((not (finite-faces? u v)) (r/Err "ns: bad seed velocities"))
+        (t (bind (a b) (halos (seed-copy u (f64-vec-make pad 0.0) 0 x w n)
+                         (seed-copy v (f64-vec-make pad 0.0) 0 x w n) x y (nsstate-boundary s))
+             (match (project s a b (f64-vec-make pad 0.0) x y)
+               ((r/Err e) (r/Err e))
+               ((r/Ok next) (if (step-stable? next w y) (r/Ok next) (r/Err "ns: seed violates CFL stability")))))))))
+
+  ;; Reflected ghosts are not physical characteristic speeds. Inspect faces and the prescribed lid instead.
+  (def- speed-row ((a f64-vec) (i i64) (end i64) (m f64)) -> f64
+    (if (fx= i end) m (speed-row a (fx+ i 1) end (c/cfd-max m (c/cfd-abs (f64-vec-ref a i))))))
+
+  ;; Scan only physical rows, including the inlet or left normal face at x = 0.
+  (def- physical-speed ((a f64-vec) (i i64) (end i64) (w i64) (m f64)) -> f64
+    (if (fx= i end) m (physical-speed a (fx+ i w) end w (speed-row a i (fx+ i (fx- w 1)) m))))
+
+  ;; Seeds and time steps use physical faces, the lid, and the same acceleration kick for CFL.
+  (def- step-stable? ((s NsState) (w i64) (ny i64)) -> bool
+    (let* ((lid (match (nsstate-boundary s) ((Lid speed) (c/cfd-abs speed)) (_ 0.0)))
+           (end (fx* w (fx+ ny 1)))
+           (um (physical-speed (nsstate-u s) w end w lid)) (vm (physical-speed (nsstate-v s) w end w 0.0)))
+      (stable? (nsstate-scheme s) (nsstate-diff s) (nsstate-adv s)
+        (f64+ um (c/cfd-abs (nsstate-ax s))) (f64+ vm (c/cfd-abs (nsstate-ay s))))))
+
+  ;; Advance one Chorin predictor/corrector update, rejecting unstable inputs or an unconverged projection.
+  (def cfd-ns-step ((s NsState)) -> (r/Result NsState str)
+    (let* ((x (c/cfd-fixed (nsstate-nx s))) (y (c/cfd-fixed (nsstate-ny s))) (w (fx+ x 2))
+           (n (len (nsstate-u s))) (up (match (nsstate-scheme s) ((Upwind) t) (_ nil))))
+      (if (not (step-stable? s w y))
+        (r/Err "ns: current step violates CFL stability")
+        (bind (px py open _speed) (bc-flags (nsstate-boundary s))
+          (let* (((u !f64-vec) (predict-rows s 1 w x y px py open up t (f64-vec-make n 0.0)))
+                 ((v !f64-vec) (predict-rows s 1 w x y px py open up nil (f64-vec-make n 0.0))))
+            (bind (a b) (halos u v x y (nsstate-boundary s)) (project s a b (nsstate-impulse s) x y)))))))
+
+  ;; Stop the integrator at the first failed predictor or Poisson correction.
+  (def- run-steps ((s NsState) (n i64)) -> (r/Result NsState str)
+    (if (fx= n 0) (r/Ok s)
+      (match (cfd-ns-step s) ((r/Ok next) (run-steps next (fx- n 1))) ((r/Err e) (r/Err e)))))
+
+  ;; Bound the step count before entering the loop or narrowing an exact integer.
+  (def cfd-ns-run ((s NsState) (steps int)) -> (r/Result NsState str)
+    (if (c/cfd-step-count? steps (nsstate-limits s)) (run-steps s (c/cfd-fixed steps)) (r/Err "ns: invalid step count")))
+
+  ;; Curl at one MAC vertex uses differences of the two surrounding normal faces.
+  (def- vertex-curl ((u f64-vec) (v f64-vec) (i i64) (w i64)) -> f64
+    (f64- (f64- (f64-vec-ref v (fx+ i 1)) (f64-vec-ref v i))
+          (f64- (f64-vec-ref u (fx+ i w)) (f64-vec-ref u i))))
+
+  ;; Average face velocities and vertex curl to cell centers; accumulate energy in row order.
+  (def- field-lanes ((s NsState) (i i64) (n i64) (nx i64) (w i64) (u !f64-vec) (v !f64-vec) (z !f64-vec)
+                      (e f64)) -> (values f64-vec f64-vec f64-vec f64)
+    (if (fx= i n) (values u v z e)
+      (let* ((j (fx+ (fx* w (fx+ 1 (fx/ i nx))) (fx+ 1 (fxmod i nx))))
+             (a (nsstate-u s)) (b (nsstate-v s)) (l (fx- j 1)) (d (fx- j w))
+             (ui (f64* 0.5 (f64+ (f64-vec-ref a j) (f64-vec-ref a l))))
+             (vi (f64* 0.5 (f64+ (f64-vec-ref b j) (f64-vec-ref b d))))
+             (zi (f64/ (avg4 (vertex-curl a b j w) (vertex-curl a b l w)
+                         (vertex-curl a b d w) (vertex-curl a b (fx- d 1) w)) (nsstate-h s)))
+             (ei (f64+ e (f64+ (f64* ui ui) (f64* vi vi)))))
+        (field-lanes s (fx+ i 1) n nx w (f64-vec-set u i ui) (f64-vec-set v i vi) (f64-vec-set z i zi) ei))))
+
+  ;; Publish compact fields (no ghosts) and physical integral and residual diagnostics.
+  (def cfd-ns-fields ((s NsState)) -> NsFields
+    (let* ((x (c/cfd-fixed (nsstate-nx s))) (y (c/cfd-fixed (nsstate-ny s))) (n (fx* x y)) (h (nsstate-h s)))
+      (bind (u v z e) (field-lanes s 0 n x (fx+ x 2) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0.0)
+        (make-nsfields u v z (f64* (f64* 0.5 h) (f64* h e)) (cfd-ns-max-divergence s))))))
