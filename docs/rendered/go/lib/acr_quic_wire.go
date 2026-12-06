@@ -709,10 +709,16 @@ func seedBytes(seed string, label string) string {
 	return hmacSha256(seed, label)
 }
 
-// 32-byte seed from three kernel CSPRNG UUIDs.
+// Fresh 32-byte connection seed straight from the OS CSPRNG (runtime PAL getrandom / arc4random_buf /
+// BCryptGenRandom); sys-random-bytes raises instead of returning short or predictable output.
 // !caps: !fs-ro
 func randomSeed() string {
-	return sha256(alCat(readFile("/proc/sys/kernel/random/uuid"), readFile("/proc/sys/kernel/random/uuid"), readFile("/proc/sys/kernel/random/uuid")))
+	r := sysRandomBytes(32)
+	if (alLen(r) == 32) {
+		return r
+	} else {
+		panic("acr_quic: OS CSPRNG returned short output")
+	}
 }
 
 // Sum the in-flight bytes of sent packets.

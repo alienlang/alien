@@ -502,7 +502,7 @@ func acrWsAcceptKey(clientKey string) string {
 	return wire.acrWsAcceptKey(clientKey)
 }
 
-// Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+// Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
 // !caps: !fs-ro
 func acrWsRandBytes(n int64) string {
 	return wire.acrWsRandBytes(n)

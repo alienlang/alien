@@ -55,12 +55,10 @@
   (def- proof ((secret str) (nonce str) (pin str) (body str)) -> str
     (crypto/hmac-sha256 secret (cat "AlienDB node RPC v2" nonce (crypto/sha256 pin) body)))
 
-  ;; Read fresh CSPRNG material; callers abort if the kernel source is unavailable.
+  ;; Read a fresh 32-byte challenge from the OS CSPRNG; callers abort if the source is unavailable.
   (def- challenge () -> str !fs-ro
-    (let ((a (read-file "/proc/sys/kernel/random/uuid"))
-          (b (read-file "/proc/sys/kernel/random/uuid")))
-      (if (and (fx= (len a) 37) (fx= (len b) 37)) (crypto/sha256 (cat a b))
-        (error "kernel random source unavailable"))))
+    (let ((r (sys-random-bytes 32)))
+      (if (fx= (len r) 32) r (error "OS random source unavailable"))))
 
   ;; Close a receive-failed connection; the read path has not advanced the send sequence.
   (def- receive-error ((c tls/TLSConnection) (why str)) -> (res/Result str str) !io

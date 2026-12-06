@@ -192,7 +192,7 @@
   (def acr-ws-accept-key ((client-key str)) -> str
     (wire/acr-ws-accept-key client-key))
 
-  ;; Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+  ;; Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
   (def acr-ws-rand-bytes ((n i64)) -> str !fs-ro
     (wire/acr-ws-rand-bytes n))
 

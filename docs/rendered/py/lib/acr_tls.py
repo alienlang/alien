@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 3 structs | 61 effectful]
+# [Alien pure view (python) | 149 fns, 3 structs | 60 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -77,32 +77,23 @@ def acr_tls__acr_tls_parse_pem(pem: str) -> list[str]:
 def acr_tls__acr_tls_load_system_ca() -> str:
     return pem_load_system_ca()
 
-# Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
-# local
-# !caps: !fs-ro
-def acr_tls__random_uuid() -> str:
-    u = read_file("/proc/sys/kernel/random/uuid")
-    if al_num_eq(al_len(u), 37):
-        return u
-    else:
-        raise RuntimeError("Could not read kernel random UUID")
-
-# Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
+# 32 fresh bytes straight from the OS CSPRNG (getrandom / arc4random_buf / BCryptGenRandom via the runtime PAL),
+# with no userspace pool to duplicate across fork; sys-random-bytes raises instead of returning short output.
 # local
 # !caps: !fs-ro
 def acr_tls__random32() -> str:
-    return sha256((acr_tls__random_uuid() + acr_tls__random_uuid() + acr_tls__random_uuid()))
+    r = sys_random_bytes(32)
+    if al_num_eq(al_len(r), 32):
+        return r
+    else:
+        raise RuntimeError("acr_tls: OS CSPRNG returned short output")
 
-# Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
-# random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+# Two independent 32-byte secrets for one handshake: an ephemeral X25519 key and a hello random.
 # local
 # !caps: !fs-ro
 def acr_tls__random32_pair() -> tuple[str, str]:
-    seed = acr_tls__random32()
-    return cons(
-        hkdf_expand_label_impl(seed, "alien key share", "", 32),
-        hkdf_expand_label_impl(seed, "alien hello random", "", 32)
-    )
+    k = acr_tls__random32()
+    return cons(k, acr_tls__random32())
 
 # Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
 def acr_tls__x25519_scalarmult(k: str, u: str) -> str:

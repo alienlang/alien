@@ -218,33 +218,22 @@
         (bytes-ct-eq-loop a b 0 na 0))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. Cryptographic Random Bytes (Kernel CSPRNG UUID + SHA-256)
+  ;; 3. Cryptographic Random Bytes (OS CSPRNG via sys-random-bytes)
   ;; ---------------------------------------------------------------------------
 
-  ;; Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error).
-  (def- kernel-random-uuid () -> str !fs-ro
-    (let ((u (read-file "/proc/sys/kernel/random/uuid")))
-      (if (fx= (len u) 37)
-        u
-        (error "acr_ws: could not read kernel CSPRNG UUID"))))
-
-  ;; Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs.
-  (def- rand-bytes-loop ((rem i64) (ctr i64) (acc (list str))) -> str !fs-ro
+  ;; Accumulate rem OS CSPRNG bytes in chunks of at most 256 (the sys-random-bytes limit); fails closed on error.
+  (def- rand-bytes-loop ((rem i64) (acc (list str))) -> str !fs-ro
     (if (fx<= rem 0)
       (bytes-concat (reverse acc))
-      (let* ((u0 (kernel-random-uuid))
-             (u1 (if (fx> rem 16) (kernel-random-uuid) ""))
-             (blk (sha256 (cat u0 ":" u1 ":" (str ctr)))))
-        (if (fx<= rem 32)
-          (bytes-concat (reverse (cons (sub blk 0 rem) acc)))
-          (rand-bytes-loop (fx- rem 32) (fx+ ctr 1) (cons blk acc))))))
+      (let ((k (if (fx> rem 256) 256 rem)))
+        (rand-bytes-loop (fx- rem k) (cons (sys-random-bytes k) acc)))))
 
-  ;; Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+  ;; Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
   (def acr-ws-rand-bytes ((n i64)) -> str !fs-ro
     (cond
       ((fx<= n 0) "")
       ((fx> n 1048576) (error "acr_ws: acr-ws-rand-bytes n exceeds maximum"))
-      (t (rand-bytes-loop n 0 nil))))
+      (t (rand-bytes-loop n nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Pure ASCII / HTTP Upgrade Header Helpers

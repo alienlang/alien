@@ -709,6 +709,8 @@ xal_impure_op_p(Sym) ->
                 (S =:= "ffi-write-i64-vec") orelse
                 (S =:= "ffi-alloc-buf") orelse
                 (S =:= "ffi-free-buf") orelse
+                (S =:= "ffi-secret-alloc") orelse
+                (S =:= "ffi-zeroize!") orelse
                 (S =:= "sys-fd-read-ptr") orelse
                 (S =:= "sys-fd-read-exact-ptr") orelse
                 (S =:= "sys-fd-write-ptr") orelse

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 150 fns, 3 structs | 61 effectful]
+% [Alien pure view (erlang) | 149 fns, 3 structs | 60 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -38,32 +38,25 @@ acr_tls_parse_pem(Pem) ->
 acr_tls_load_system_ca() ->
     pem_load_system_ca().
 
-%% Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
-% local
-% !caps: !fs-ro
-% -spec random_uuid() -> string().
-random_uuid() ->
-    U = read_file("/proc/sys/kernel/random/uuid"),
-    case (al_len(U) =:= 37) of
-        true -> U;
-        false -> error("Could not read kernel random UUID")
-    end.
-
-%% Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
+%% 32 fresh bytes straight from the OS CSPRNG (getrandom / arc4random_buf / BCryptGenRandom via the runtime PAL),
+%% with no userspace pool to duplicate across fork; sys-random-bytes raises instead of returning short output.
 % local
 % !caps: !fs-ro
 % -spec random32() -> string().
 random32() ->
-    sha256((random_uuid() ++ random_uuid() ++ random_uuid())).
+    R = sys_random_bytes(32),
+    case (al_len(R) =:= 32) of
+        true -> R;
+        false -> error("acr_tls: OS CSPRNG returned short output")
+    end.
 
-%% Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
-%% random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+%% Two independent 32-byte secrets for one handshake: an ephemeral X25519 key and a hello random.
 % local
 % !caps: !fs-ro
 % -spec random32_pair() -> {string(), string()}.
 random32_pair() ->
-    Seed = random32(),
-    al_cons(hkdf_expand_label_impl(Seed, "alien key share", "", 32), hkdf_expand_label_impl(Seed, "alien hello random", "", 32)).
+    K = random32(),
+    al_cons(K, random32()).
 
 %% Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
 % -spec x25519_scalarmult(string(), string()) -> string().

@@ -84,6 +84,7 @@ The table below reflects the **exact state of today's repository**, distinguishi
 | **ASN.1 / DER / X.509** | X.690 / RFC 5280 / RFC 6125 / RFC 7468 | [`lib/exp/asn1.aln`](../lib/exp/asn1.aln), [`lib/acr_tls_asn1.aln`](../lib/acr_tls_asn1.aln) | Pure (`--caps none` for `exp.asn1`; `!fs-ro` for system CA load) | Public certificate/wire parsing with strict byte, depth, and node bounds | Bounded DER/PEM/X.509 unit tests + TLS 1.3 path/SAN/KeyUsage/NameConstraints tests ([`tests/acr/t28_acr_tls_ca_p256.aln`](../tests/acr/t28_acr_tls_ca_p256.aln), [`tests/acr/t_hunt4c_x509_usage.aln`](../tests/acr/t_hunt4c_x509_usage.aln)) |
 | **X.509 PKI / ECDSA P-256 sign / OpenSSH keys (`exp.x509`)** | RFC 5280 / RFC 6125 / RFC 6979 / RFC 8017 / RFC 4055 / OpenSSH `SSHSIG` | [`lib/exp/x509.aln`](../lib/exp/x509.aln), [`lib/exp/x509_crypto.aln`](../lib/exp/x509_crypto.aln), [`lib/exp/x509_ext.aln`](../lib/exp/x509_ext.aln), [`lib/exp/x509_verify.aln`](../lib/exp/x509_verify.aln), [`lib/exp/ssh_key.aln`](../lib/exp/ssh_key.aln), [`lib/exp/pem.aln`](../lib/exp/pem.aln) | Pure (`--caps none --strict-types`) | **P-256 signing and key derivation are constant-time by construction** (fixed 64-window ladder with complete projective formulas, masked table selection, branch-free field reduction, fixed-limb Montgomery arithmetic mod `n`; only the RFC 6979 candidate accept bit and the public signature are released), but they are not yet covered by CT-taint or `dudect` evidence. RSA and P-384/P-521 verification use variable-time BigInt on public inputs, bounded by RSA `3 <= e < 2^32` / 16,384-bit caps and a per-chain signature-work budget. | RFC 6979 vectors, Bleichenbacher/PKI hostile suite + 65,000 mutants, adversarial-review regressions, and live OpenSSL / `ssh-keygen` / system CA-bundle oracle in [`tests/exp_x509_test.aln`](../tests/exp_x509_test.aln), [`tests/exp_x509_hostile_test.aln`](../tests/exp_x509_hostile_test.aln), [`tests/exp_x509_regress_test.aln`](../tests/exp_x509_regress_test.aln), [`tests/exp_x509_oracle_test.aln`](../tests/exp_x509_oracle_test.aln) |
 | **JWT / HOTP / TOTP** | RFC 7515 / RFC 7519 / RFC 4226 / RFC 6238 | [`lib/exp/webauth.aln`](../lib/exp/webauth.aln) | Pure (`--caps none`) | Uses `exp.crypto` HMAC-SHA256/512, Ed25519, and `ct-eq`; fixed signature widths and strict policy bounds | Tested in `exp.webauth` regression suite |
+| **OS CSPRNG & wipeable secret storage** | getrandom(2) / `arc4random_buf` / `BCryptGenRandom` | Builtin `sys-random-bytes` ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)), [`lib/exp/crypto_secret.aln`](../lib/exp/crypto_secret.aln) (`csprng-bytes`, `SecretBuf`, `secret-wipe!`, `with-secret`) | `!fs-ro` (entropy), `!ffi` (`SecretBuf`), `!try` (`with-secret`) | `secret-ct-eq` / `secret-ct-eq-bytes` scan the full public length with no data-dependent branch | Entropy, lifecycle, smaps flag, unmap-on-error and `-O2` disassembly checks in [`tests/crypto/csprng_secret_test.aln`](../tests/crypto/csprng_secret_test.aln) across `-O1`/`-O2`/GC64K/AArch64 |
 | **SCRAM-SHA-256** | RFC 5802 / RFC 7677 | [`lib/exp/db/acr_pg_auth.aln`](../lib/exp/db/acr_pg_auth.aln) | Pure verification core (`scram-verify-and-sign`); `!io`/`!net` handshake | Constant-time `ClientProof` check via `exp.crypto/ct-eq`; iteration cap `[1, 1000000]` against CPU DoS | Tested in AlienDB PostgreSQL v3.0 wire & `pg8000` real-client suites |
 
 ---
@@ -116,10 +117,22 @@ Alien strings (`str`) are immutable and managed by Alien's two-generation copyin
 - Private keys, seeds, passwords, and session keys stored in `str` **cannot be deterministically zeroized** (`explicit_bzero` / `memset_s`) when a function returns.
 - Copying GC collections may leave stale copies of key material in nursery/old-generation heap pages or core dumps until those pages are overwritten or unmapped.
 
+**Opt-in wipeable storage (`SecretBuf`, [`lib/exp/crypto_secret.aln`](../lib/exp/crypto_secret.aln))**: key bytes can instead live in a `SecretBuf`, which is never part of the GC heap:
+
+- `secret-new` / `secret-from-bytes` / `secret-random` allocate through the `ffi-secret-alloc` builtin: a private anonymous, page-aligned mapping that the collector never scans, copies or compacts. On Linux it is marked `MADV_DONTDUMP` (left out of core dumps) and `MADV_WIPEONFORK` (a forked child sees zero bytes), both best-effort; on Apple and Windows those hints are no-ops.
+- `secret-wipe!` and `secret-free!` clear the bytes with the `ffi-zeroize!` builtin. Its runtime routine (`rt_ffi_zeroize`, [`src/xa_air_rt_pal_ffi.aln`](../src/xa_air_rt_pal_ffi.aln)) writes zeros with release-ordered AIR stores (`l.store.rel`, which no AIR pass merges, sinks or deletes) and ends with a full fence, so dead-store elimination cannot drop a wipe that no later code reads, even right before the unmap. [`tests/crypto/csprng_secret_test.aln`](../tests/crypto/csprng_secret_test.aln) disassembles an `-O2 -g` build with `objdump -d` and checks that the callers still branch to `rt_ffi_zeroize` and that it keeps its zero stores and its fence.
+- `with-secret` / `with-secret-from` run a function on a fresh buffer and wipe and unmap it on return and on error (the error is re-raised).
+- Each handle carries a random 56-bit cookie that is mirrored in a header inside the mapping; every accessor checks it, so a stale handle whose address was re-used by a later mapping is rejected.
+
+**Scope of the guarantee**: only the `SecretBuf` pages are wiped. Bytes copied into GC `str` values (the input of `secret-from-bytes`, the output of `secret-to-bytes`, the transient `csprng-bytes` chunks of `secret-random`, and any `str` passed to the existing `exp.crypto` / `acr_tls` APIs), register residue and stack spill slots are not erased. The pages are not `mlock`ed and can be written to swap. `SIGKILL`, a crash or `exit` without `secret-free!` skips the wipe (the kernel still discards the pages, and `MADV_DONTDUMP` keeps them out of core files). Using a handle after `secret-free!` while its address is still unmapped faults (fail-stop) instead of reading other memory.
+
 ### 5. OS Entropy Source Unification
 
-- Alien's portable runtime PAL (`rt_pal_getrandom` in [`src/xa_air_rt_pal.aln`](../src/xa_air_rt_pal.aln) and [`src/xa_air_rt_pal_win.aln`](../src/xa_air_rt_pal_win.aln)) calls the native OS CSPRNG on each platform: Linux/Android `getrandom(2)`, Apple `arc4random_buf`, and Windows `BCryptGenRandom`.
-- However, [`lib/acr_tls.aln`](../lib/acr_tls.aln) (`random-uuid` / `random32`) currently reads Linux `/proc/sys/kernel/random/uuid` (hashing three UUIDs with SHA-256), which is Linux-procfs-specific and requires `!fs-ro`. Unifying TLS/QUIC/app randomness onto a dedicated `rt_pal_getrandom` builtin is planned.
+- Alien's portable runtime PAL (`rt_pal_getrandom` in [`src/xa_air_rt_pal.aln`](../src/xa_air_rt_pal.aln) and [`src/xa_air_rt_pal_win.aln`](../src/xa_air_rt_pal_win.aln)) calls the native OS CSPRNG on each platform: Linux/Android `getrandom(2)` (syscall 318 on x86-64, 278 on AArch64), Apple `arc4random_buf`, and Windows `BCryptGenRandom` (system-preferred RNG, chunked, any non-zero status fails).
+- The `sys-random-bytes` builtin (`rt_b_sys_random_bytes`, up to 256 bytes per call, `!fs-ro`) loops until every byte is filled, retries `EINTR` (`-4`) and short reads, and raises on any other error. It never falls back to a clock or a userspace PRNG.
+- Every key, seed, nonce and challenge in the TLS 1.3 (`lib/acr_tls.aln`: ephemeral X25519 keys, hello randoms, self-signed certificate seeds), QUIC (`lib/acr_quic_wire.aln` `random-seed`), WebSocket (`lib/acr_ws_wire.aln` `acr-ws-rand-bytes`), AlienDB mTLS RPC (`lib/exp/db/acr_mtls.aln`) and PostgreSQL SCRAM (`lib/exp/db/acr_pg_auth.aln`) paths now calls `sys-random-bytes` directly, replacing the earlier Linux-only `/proc/sys/kernel/random/uuid` reads. `csprng-bytes` in [`lib/exp/crypto_secret.aln`](../lib/exp/crypto_secret.aln) serves any length up to 64 MiB in 256-byte chunks.
+- Fork safety: there is no userspace entropy pool, buffer or seed anywhere in these paths, so a forked child (or any child process) always draws fresh kernel bytes and can never replay its parent's stream.
+- Remaining non-key uses: the runtime seeds its symbol-table hash from `getrandom` with a fixed fallback (hash flooding resistance only, never key material), and the `alien` CLI names its staging files from a procfs UUID (an unpredictable name, not a key) and uses a private `mktemp -d` directory when that read fails. The pure `exp.crypto*` modules take every random input (keys, `d`/`z`/`m` seeds, nonces) as an explicit argument, and `lib/acr_chaos.aln`'s SplitMix64 is a deterministic simulation PRNG, not a key source.
 
 ### 6. When to Use Alien Built-In Crypto vs. External Libraries
 
@@ -129,7 +142,7 @@ Alien strings (`str`) are immutable and managed by Alien's two-generation copyin
 | Pure verifiable business logic (hashing, HMAC, HKDF, AEAD, Ed25519/X25519) | **Alien built-in (`exp.crypto`)** with `--caps none --strict-types` and ChaCha20-Poly1305 / Ed25519. |
 | Regulatory FIPS 140-3 / Common Criteria compliance required | **External FIPS-validated library / proxy** (e.g. BoringSSL, OpenSSL FIPS provider, or a dedicated TLS termination proxy, or bind via Alien FFI v2 in [Multi-Target & C-ABI](MULTI-TARGET.md)). |
 | Mandated independent third-party crypto audit | **External audited library / proxy** until Alien completes an independent external audit. |
-| Multi-tenant hosts exposed to co-resident local cache-timing attackers | **External hardened library / proxy** (or strictly ChaCha20-Poly1305 + Ed25519 once CT scalar reduction, MIR CT verification, and secret zeroization milestones complete). |
+| Multi-tenant hosts exposed to co-resident local cache-timing attackers | **External hardened library / proxy** (or strictly ChaCha20-Poly1305 + Ed25519 once CT scalar reduction and MIR CT verification complete, keeping long-lived keys in `SecretBuf`). |
 
 ---
 
@@ -207,7 +220,10 @@ Compile and run with strict types and zero capabilities:
 ./build/alien --acr --lib-dir lib -O2 --file tests/acr/t34_acr_tls_mtls_aesgcm.aln --run main
 # (Or run the full ACR test suite via ./tests/acr/run-acr-tests.aln)
 
-# 4. Full formal verification suite (Lean 4 kernel checks, 0 sorry)
+# 4. OS CSPRNG + SecretBuf lifecycle + -O2 wipe disassembly (objdump / qemu-aarch64 optional, [SKIP] if absent)
+./build/alien-run --lib-dir lib tests/crypto/csprng_secret_test.aln
+
+# 5. Full formal verification suite (Lean 4 kernel checks, 0 sorry)
 make verify
 ```
 

@@ -229,7 +229,7 @@ pub mod acr_ws {
         wire::acr_ws_accept_key(client_key)
     }
 
-    /// Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+    /// Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
     // !caps: !fs-ro
     pub fn acr_ws_rand_bytes(n: i64) -> String {
         wire::acr_ws_rand_bytes(n)

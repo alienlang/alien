@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 3 structs | 61 effectful]
+// [Alien pure view (go) | 149 fns, 3 structs | 60 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -190,32 +190,25 @@ func acrTlsLoadSystemCa() string {
 	return pemLoadSystemCa()
 }
 
-// Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
-// local
-// !caps: !fs-ro
-func randomUuid() string {
-	u := readFile("/proc/sys/kernel/random/uuid")
-	if (alLen(u) == 37) {
-		return u
-	} else {
-		panic("Could not read kernel random UUID")
-	}
-}
-
-// Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
+// 32 fresh bytes straight from the OS CSPRNG (getrandom / arc4random_buf / BCryptGenRandom via the runtime PAL),
+// with no userspace pool to duplicate across fork; sys-random-bytes raises instead of returning short output.
 // local
 // !caps: !fs-ro
 func random32() string {
-	return sha256(alCat(randomUuid(), randomUuid(), randomUuid()))
+	r := sysRandomBytes(32)
+	if (alLen(r) == 32) {
+		return r
+	} else {
+		panic("acr_tls: OS CSPRNG returned short output")
+	}
 }
 
-// Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
-// random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+// Two independent 32-byte secrets for one handshake: an ephemeral X25519 key and a hello random.
 // local
 // !caps: !fs-ro
 func random32Pair() struct{ Head string; Tail string } {
-	seed := random32()
-	return alCons(hkdfExpandLabelImpl(seed, "alien key share", "", 32), hkdfExpandLabelImpl(seed, "alien hello random", "", 32))
+	k := random32()
+	return alCons(k, random32())
 }
 
 // Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
