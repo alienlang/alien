@@ -1407,13 +1407,20 @@
                 (bind (psh piv0) (xao-split-param-info-al params top-shadow (xao-env-taints aliases) allow-big (xao-env-al aliases))
                   (let* ((setq-vars (xao-collect-setq-vars-list body nil))
                          (has-setq (not (null setq-vars)))
-                         (piv (if has-setq (xao-intvars-del-mut-syms setq-vars piv0) piv0)))
-                    (bind (obody0 ok chg0 body-certs0)
-                      (let ((root-k (xao-def-root-class fhdr prefix body)))
+                         (piv (if has-setq (xao-intvars-del-mut-syms setq-vars piv0) piv0))
+                         ;; Wave-T15 literal-get law (never under a certifying mode), re-checked by its verifier.
+                         (lg (if (and (not has-setq) (xao-t15-litget-on-p require-lean-cert bmap))
+                               (xao-t15-litget-body body psh piv impure-fns) (cons body 0)))
+                         (lg-chg (and (fx> (cdr lg) 0) (xao-litget-verify-list body (car lg) psh piv impure-fns)))
+                         (body1 (if lg-chg (car lg) body)))
+                    (bind (obody00 ok chg00 body-certs0)
+                      (let ((root-k (xao-def-root-class fhdr prefix body1)))
                         (if (null root-k)
-                          (xao-opt-expr-list body laws max-iters node-cap impure-fns psh piv has-setq tctx nil nil t nil)
-                          (xao-opt-root-body (car body) laws max-iters node-cap impure-fns psh piv has-setq tctx root-k)))
-                      (let* ((obody (if chg0 (xao-def-body-keep-header prefix body obody0) obody0))
+                          (xao-opt-expr-list body1 laws max-iters node-cap impure-fns psh piv has-setq tctx nil nil t nil)
+                          (xao-opt-root-body (car body1) laws max-iters node-cap impure-fns psh piv has-setq tctx root-k)))
+                      (let* ((chg0 (or chg00 lg-chg))
+                             (obody0 (if chg00 obody00 body1))
+                             (obody (if chg0 (xao-def-body-keep-header prefix body obody0) obody0))
                              (chg (and chg0 (or (eq obody obody0) (not (equal obody body)))))
                              (body-certs (cond ((eq obody obody0) body-certs0)
                                                ((eq obody body) nil)
@@ -1713,7 +1720,14 @@
                                  (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls-al forms (map) (at ar 1)))))))
 
 ;; Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
+;; Wave-T15: `litget` enables the literal-get law (callers pass nil under `--equiv-orig`; it never runs under
+;; `require-lean-cert` either way).
 (def- xao-optimize-program-cert-with-shadow-ex-t ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (top-shadow xao-shadow-set) (mod-exps xao-mod-exports) mod-tdecls)
+  (xao-optimize-program-cert-with-shadow-ex-tl forms laws max-iters node-cap require-lean-cert top-shadow mod-exps mod-tdecls
+                                               (not require-lean-cert)))
+
+;; Optimize a whole program under an initial `top-shadow`, `mod-exps`, external `mod-tdecls` and the literal-get switch.
+(def xao-optimize-program-cert-with-shadow-ex-tl ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (top-shadow xao-shadow-set) (mod-exps xao-mod-exports) mod-tdecls (litget bool))
   (let* ((orig-nodes (xao-prog-ast-size forms))
          (ar (xao-collect-and-validate-aliases-with forms (map) (if (null mod-tdecls) (map) mod-tdecls))))
     (if (null (at ar 0))
@@ -1721,7 +1735,8 @@
       (let* ((aliases (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls-al forms (map) (at ar 1))))
              (impure-fns (xao-find-impure-defuns-with forms aliases))
              (law-idx (xao-ensure-law-index laws))
-             (bmap (xao-builtin-law-names-map)))
+             (bmap0 (xao-builtin-law-names-map))
+             (bmap (if (and litget (not require-lean-cert)) (put bmap0 (xao-t15-litget-flag) t) bmap0)))
         (bind (oforms cnts crecs)
           (xao-opt-program-loop-ex-a forms law-idx max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap t aliases)
           (let* ((rcnt (at cnts 1))

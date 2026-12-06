@@ -275,6 +275,7 @@
          (let ((low (string-downcase (str p))))
            (cond
              ((fx= (len low) 0) nil)
+             ((fx= (at low 0) 58) nil)
              ((xao-str-has-slash low) nil)
              ((has seen low) nil)
              ((fx= (at low 0) 33)
@@ -295,13 +296,15 @@
         (if (eq is-eff want-eff) (cons (xao-fn-hdr-param-binder p0) acc) acc)))))
 
 ;; Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
-;; `(tyvar TraitName)`, and effect params.
+;; `(tyvar TraitName)`, and effect params, optionally followed by a non-empty Wave-T15 `:where` constraint tail.
 (def xao-fn-hdr-valid-p (hdr)
   (cond
     ((and (xao-non-nil-sym-p hdr) (fx> (len (str hdr)) 0)) t)
     ((and (pairp hdr) (xao-proper-list-p hdr)
           (xao-non-nil-sym-p (car hdr)) (fx> (len (str (car hdr))) 0)
-          (pairp (cdr hdr)) (xao-fn-hdr-params-valid-loop (cdr hdr) (map)))
+          (pairp (cdr hdr)) (pairp (xao-t15-hdr-pre (cdr hdr)))
+          (xao-fn-hdr-params-valid-loop (xao-t15-hdr-pre (cdr hdr)) (map))
+          (xao-t15-hdr-where-ok-p (cdr hdr)))
      t)
     (t nil)))
 
@@ -315,13 +318,13 @@
 ;; parameterized function header, or nil.
 (def xao-fn-hdr-tparams (hdr)
   (if (and (pairp hdr) (xao-fn-hdr-valid-p hdr))
-    (xao-fn-hdr-filter-params-loop (cdr hdr) nil nil)
+    (xao-fn-hdr-filter-params-loop (xao-t15-hdr-pre (cdr hdr)) nil nil)
     nil))
 
 ;; Extract !e effect parameters from a parameterized function header, or nil.
 (def xao-fn-hdr-eparams (hdr)
   (if (and (pairp hdr) (xao-fn-hdr-valid-p hdr))
-    (xao-fn-hdr-filter-params-loop (cdr hdr) t nil)
+    (xao-fn-hdr-filter-params-loop (xao-t15-hdr-pre (cdr hdr)) t nil)
     nil))
 
 ;; Prepend an element onto a list only if not already present (preserving membership uniqueness).
