@@ -17,7 +17,8 @@
  *   - Without a Metal device (non-Apple host or headless VM) the GPU checks are
  *     skipped, METAL_SKIP_NO_DEVICE is printed, and the exit code is 0.
  *   - --bench prints Metal vs NEON timings (simdgroup_matrix vs 16x16 GEMM 512/1024/2048,
- *     Q8_0/Q4_G32 GEMV, SDPA).
+ *     Q8_0/Q4_G32 GEMV at the Llama-3-8B decode shapes N=4096/14336 K=4096, SDPA H=32 Hkv=8
+ *     D=128 decode Sq=1 Sk=2048 and prefill Sq=128 Sk=1024).
  *   - --dump-msl PATH writes rt_metal_msl_source() for offline `metal -c` checks.
  * Prints M13_METAL_FULL_DRIVER_PASSED on success; exits 1 on any failure.
  * ------------------------------------------------------------------------- */
@@ -632,13 +633,20 @@ static void test_q4_shape(size_t N, size_t K, size_t gs) {
 
 static void test_quant_all(void) {
     long mark = g_failures;
-    static const size_t q8[][2] = { {33, 160}, {33, 96}, {7, 224}, {5, 33}, {64, 4096}, {1, 1} };
+    /* Cooperative 2-rows-per-simdgroup edges: K % 4 != 0 (scalar rows), 16-element chunk tails, odd N. */
+    static const size_t q8[][2] = { {33, 160}, {33, 96}, {7, 224}, {5, 33}, {64, 4096}, {1, 1},
+                                    {1, 4}, {2, 4}, {7, 20}, {3, 515}, {17, 1028}, {9, 4096} };
     for (size_t i = 0; i < sizeof(q8) / sizeof(q8[0]); ++i) test_q8_shape(q8[i][0], q8[i][1]);
-    section(mark, "q8_0_gemv (N=33 K=160/96, 7x224, 5x33, 64x4096, 1x1; full int8 range)");
+    section(mark, "q8_0_gemv (N=33 K=160/96, 7x224, 5x33, 64x4096, 1x1, 1x4, 2x4, 7x20, 3x515, 17x1028, 9x4096; "
+                  "full int8 range)");
     mark = g_failures;
-    static const size_t q4[][3] = { {33, 160, 32}, {33, 96, 32}, {9, 4096, 32}, {17, 192, 64}, {3, 64, 2} };
+    /* Chunk path (gs % 32 == 0), per-word scales (gs = 8/16/24), word tails (K % 32 != 0), per-byte gs = 6. */
+    static const size_t q4[][3] = { {33, 160, 32}, {33, 96, 32}, {9, 4096, 32}, {17, 192, 64}, {3, 64, 2},
+                                    {5, 40, 8}, {7, 104, 8}, {3, 48, 16}, {11, 96, 24}, {4, 6, 6}, {6, 36, 6},
+                                    {1, 2, 2}, {3, 1056, 32}, {2, 128, 128} };
     for (size_t i = 0; i < sizeof(q4) / sizeof(q4[0]); ++i) test_q4_shape(q4[i][0], q4[i][1], q4[i][2]);
-    section(mark, "q4_g32_gemv (N=33 K=160/96, 9x4096, gs=64, gs=2; low nibble even, bias -8)");
+    section(mark, "q4_g32_gemv (N=33 K=160/96, 9x4096, gs=2/6/8/16/24/32/64/128, word tails; low nibble even, "
+                  "bias -8)");
 }
 
 /* -------------------------------------------------------------------------
@@ -850,12 +858,19 @@ static void test_sdpa_case(const SdpaShape *sh, float vmag, bool nan_q, const ch
     if (g_ctx) {
         uint64_t hq = gnew(Q, nq * 4u), hk = gnew(K, nkv * 4u), hv = gnew(V, nkv * 4u);
         uint64_t ho = gnew(NULL, nq * 4u);
-        snprintf(tag, sizeof(tag), "metal_sdpa %s", what);
-        expect_status(tag, rt_metal_causal_sdpa_f32(g_ctx, hq, hk, hv, ho, (uint32_t)sh->B, (uint32_t)sh->H,
-                                                    (uint32_t)sh->Hkv, (uint32_t)sh->Sq, (uint32_t)sh->Sk,
-                                                    (uint32_t)sh->D, sh->scale, sh->causal), RT_METAL_OK);
-        gget(ho, O, nq * 4u);
-        check_arr(tag, O, ref, NULL, nq, 2e-5, 1e-4);
+        /* Automatic split, then every forced key split (1 / 2 / 4 simdgroups per query row). */
+        static const uint32_t splits[4] = { 0u, 1u, 2u, 4u };
+        for (size_t si = 0; si < 4u; ++si) {
+            snprintf(tag, sizeof(tag), "metal_sdpa %s split=%u", what, splits[si]);
+            expect_status(tag, rt_metal_set_sdpa_split(g_ctx, splits[si]), RT_METAL_OK);
+            expect_status(tag, rt_metal_causal_sdpa_f32(g_ctx, hq, hk, hv, ho, (uint32_t)sh->B, (uint32_t)sh->H,
+                                                        (uint32_t)sh->Hkv, (uint32_t)sh->Sq, (uint32_t)sh->Sk,
+                                                        (uint32_t)sh->D, sh->scale, sh->causal), RT_METAL_OK);
+            gget(ho, O, nq * 4u);
+            check_arr(tag, O, ref, NULL, nq, 2e-5, 1e-4);
+        }
+        expect_status("metal_sdpa split=3", rt_metal_set_sdpa_split(g_ctx, 3u), RT_METAL_ERR_INVALID_ARG);
+        expect_status("metal_sdpa split=auto", rt_metal_set_sdpa_split(g_ctx, 0u), RT_METAL_OK);
         expect_status("metal_sdpa H%Hkv", rt_metal_causal_sdpa_f32(g_ctx, hq, hk, hv, ho, (uint32_t)sh->B,
                       (uint32_t)sh->H, (uint32_t)sh->H + 1u, (uint32_t)sh->Sq, (uint32_t)sh->Sk,
                       (uint32_t)sh->D, sh->scale, sh->causal), RT_METAL_ERR_INVALID_ARG);
@@ -881,8 +896,16 @@ static void test_sdpa_all(void) {
         test_sdpa_case(&e, 0.0f, true, c ? "nan query causal" : "nan query full");
         SdpaShape f = { 1, 2, 1, 6, 33, 40, 2.0f, c != 0 };
         test_sdpa_case(&f, FLT_MAX, false, c ? "V=FLT_MAX causal (halved accumulation)" : "V=FLT_MAX full");
+        SdpaShape g = { 1, 8, 2, 1, 133, 128, 0.0883883f, c != 0 };
+        test_sdpa_case(&g, 0.0f, false, c ? "decode GQA 8/2 Sq=1 Sk=133 D=128 causal (5 key tiles)"
+                                          : "decode GQA 8/2 Sq=1 Sk=133 D=128 full");
+        SdpaShape h = { 2, 8, 2, 40, 70, 32, 0.17f, c != 0 };
+        test_sdpa_case(&h, 0.0f, false, c ? "prefill B=2 GQA 8/2 Sq=40 Sk=70 D=32 causal" : "prefill Sq=40 Sk=70 D=32 full");
+        SdpaShape k = { 1, 3, 3, 9, 65, 7, 0.4f, c != 0 };
+        test_sdpa_case(&k, 0.0f, false, c ? "MHA D=7 Sk=65 causal (scalar dot)" : "MHA D=7 Sk=65 full");
     }
-    section(mark, "causal_sdpa_f32 (GQA 4/2 Sq=13 Sk=19 D=64, Sq>Sk, MQA D=300, V=3e38/FLT_MAX, NaN; causal + full)");
+    section(mark, "causal_sdpa_f32 (GQA 4/2 Sq=13 Sk=19 D=64, Sq>Sk, MQA D=300, V=3e38/FLT_MAX, NaN, decode Sk=133, "
+                  "prefill Sq=40, D=7; causal + full; split auto/1/2/4)");
 }
 
 /* -------------------------------------------------------------------------
@@ -1091,10 +1114,17 @@ static void test_sdpa_strided(void) {
     if (g_ctx) {
         uint64_t hq = gnew(Q, nq * 4u), hk = gnew(Kc, ncap * 4u), hv = gnew(Vc, ncap * 4u);
         uint64_t ho = gnew(NULL, nq * 4u);
-        expect_status("metal_sdpa_strided", rt_metal_sdpa_strided_f32(g_ctx, hq, hk, hv, ho, 1, 4, 2, 3, 6,
-                                                                      (uint32_t)Skcap, 16, 0.25f, true), RT_METAL_OK);
-        gget(ho, O, nq * 4u);
-        check_arr("metal_sdpa_strided Skcap=11 Sk=6", O, ref, NULL, nq, 2e-5, 1e-4);
+        static const uint32_t splits[4] = { 0u, 1u, 2u, 4u };
+        for (size_t si = 0; si < 4u; ++si) {
+            char tag[96];
+            snprintf(tag, sizeof(tag), "metal_sdpa_strided Skcap=11 Sk=6 split=%u", splits[si]);
+            expect_status(tag, rt_metal_set_sdpa_split(g_ctx, splits[si]), RT_METAL_OK);
+            expect_status(tag, rt_metal_sdpa_strided_f32(g_ctx, hq, hk, hv, ho, 1, 4, 2, 3, 6,
+                                                         (uint32_t)Skcap, 16, 0.25f, true), RT_METAL_OK);
+            gget(ho, O, nq * 4u);
+            check_arr(tag, O, ref, NULL, nq, 2e-5, 1e-4);
+        }
+        (void)rt_metal_set_sdpa_split(g_ctx, 0u);
         expect_status("metal_sdpa Sk>Skcap", rt_metal_sdpa_strided_f32(g_ctx, hq, hk, hv, ho, 1, 4, 2, 3, 12,
                                                                        (uint32_t)Skcap, 16, 0.25f, true),
                       RT_METAL_ERR_INVALID_ARG);
@@ -1337,8 +1367,10 @@ static void bench_quant(size_t N, size_t K) {
     free(a); free(s8); free(s4); free(y); free(w8); free(w4);
 }
 
-static void bench_sdpa(void) {
-    SdpaShape sh = { 1, 32, 8, 128, 1024, 128, 0.08838834764831845f, true };
+/* Llama-3-8B attention shapes: H=32, Hkv=8, D=128, causal, at the given Sq / Sk. */
+static void bench_sdpa(size_t Sq, size_t Sk) {
+    char what[64];
+    SdpaShape sh = { 1, 32, 8, Sq, Sk, 128, 0.08838834764831845f, true };
     size_t nq = sh.B * sh.H * sh.Sq * sh.D, nkv = sh.B * sh.Hkv * sh.Sk * sh.D;
     float *Q = (float *)xmalloc(nq * 4u), *K = (float *)xmalloc(nkv * 4u);
     float *V = (float *)xmalloc(nkv * 4u), *O = (float *)xmalloc(nq * 4u);
@@ -1346,19 +1378,25 @@ static void bench_sdpa(void) {
     fill_rand(K, nkv, 1.0f);
     fill_rand(V, nkv, 1.0f);
     uint64_t hq = gnew(Q, nq * 4u), hk = gnew(K, nkv * 4u), hv = gnew(V, nkv * 4u), ho = gnew(NULL, nq * 4u);
-    int iters = 5;
-    expect_status("bench sdpa", rt_metal_causal_sdpa_f32(g_ctx, hq, hk, hv, ho, 1, 32, 8, 128, 1024, 128,
+    int iters = Sq == 1u ? 50 : 5;
+    uint32_t sq = (uint32_t)Sq, sk = (uint32_t)Sk;
+    expect_status("bench sdpa", rt_metal_causal_sdpa_f32(g_ctx, hq, hk, hv, ho, 1, 32, 8, sq, sk, 128,
                                                          sh.scale, true), RT_METAL_OK);
     double t0 = now_s();
-    for (int i = 0; i < iters; ++i) rt_metal_causal_sdpa_f32(g_ctx, hq, hk, hv, ho, 1, 32, 8, 128, 1024, 128, sh.scale, true);
+    for (int i = 0; i < iters; ++i) rt_metal_causal_sdpa_f32(g_ctx, hq, hk, hv, ho, 1, 32, 8, sq, sk, 128, sh.scale, true);
     double tm = (now_s() - t0) / iters;
     t0 = now_s();
     neon_sdpa(&sh, Q, K, V, O);
     double tn = now_s() - t0;
     double visible = 0.0;
     for (size_t qi = 0; qi < sh.Sq; ++qi) visible += (double)sdpa_k_limit(&sh, qi);
-    bench_line("sdpa H=32 Hkv=8 Sq=128 Sk=1024 D=128", tm, tn,
-               4.0 * (double)sh.H * visible * (double)sh.D, "GFLOPS");
+    snprintf(what, sizeof(what), "sdpa H=32 Hkv=8 Sq=%zu Sk=%zu D=128", Sq, Sk);
+    bench_line(what, tm, tn, 4.0 * (double)sh.H * visible * (double)sh.D, "GFLOPS");
+    /* Decode attention is K/V-bandwidth bound: report the bytes of the visible K/V rows too. */
+    if (Sq == 1u) {
+        snprintf(what, sizeof(what), "sdpa decode Sq=1 Sk=%zu K/V stream", Sk);
+        bench_line(what, tm, tn, 2.0 * (double)sh.Hkv * (double)Sk * (double)sh.D * 4.0, "GB/s");
+    }
     gfree(hq); gfree(hk); gfree(hv); gfree(ho);
     free(Q); free(K); free(V); free(O);
 }
@@ -1373,8 +1411,10 @@ static void run_bench(void) {
     bench_gemm(512);
     bench_gemm(1024);
     bench_gemm(2048);
-    bench_quant(4096, 4096);
-    bench_sdpa();
+    bench_quant(4096, 4096);   /* Llama-3-8B decode q/o projection */
+    bench_quant(14336, 4096);  /* Llama-3-8B decode gate/up projection */
+    bench_sdpa(1, 2048);       /* Llama-3-8B decode attention */
+    bench_sdpa(128, 1024);     /* Llama-3-8B chunked prefill attention */
 }
 
 /* -------------------------------------------------------------------------

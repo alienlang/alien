@@ -3,6 +3,11 @@
  * Self-contained C11 + ext/ml/rt_neon_ops.h mobile ML parity & benchmark harness
  * with optional Alien C-ABI sampler linkage (-DMOBILE_ML_WITH_ALIEN) and
  * optional JNI bridge exports (-DMOBILE_ML_JNI).
+ *
+ * Usage: mobile_ml_kernel_bench [--bench] [--threads N|auto]
+ *   --threads (default 1, deterministic) adds pthreads row-split runs of the GEMM / Q8_0 / Q4_G32
+ *   GEMV benchmarks over N threads (auto = online cores, capped at MT_MAX_THREADS); each threaded
+ *   result must be bit-identical to the single-thread one, which counts as a parity failure otherwise.
  */
 
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
@@ -11,6 +16,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1340,10 +1346,209 @@ double mobile_ml_bench_decode_tok_per_sec(int32_t mode, int32_t iters) {
 }
 
 #ifndef MOBILE_ML_NO_MAIN
-static void run_bench_suite(void) {
+/* -------------------------------------------------------------------------
+ * Optional multi-threaded row-split dispatch (--threads N | auto)
+ *
+ * A persistent pthreads pool: run() hands rows [0, rows) to nthreads workers (the caller computes
+ * chunk 0) in `align`-row chunks so every row is computed by exactly the same single-thread kernel
+ * code path, and waits for all of them. Mutex + condition variables only (no pthread_barrier,
+ * which macOS lacks).
+ * ------------------------------------------------------------------------- */
+
+enum { MT_MAX_THREADS = 16 };
+
+typedef void (*MtRowFn)(const void *arg, int64_t r0, int64_t r1);
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work;
+    pthread_cond_t cv_done;
+    pthread_t tids[MT_MAX_THREADS];
+    int nthreads;
+    int pending;
+    unsigned long gen;
+    bool stop;
+    MtRowFn fn;
+    const void *arg;
+    int64_t rows;
+    int64_t align;
+} MtPool;
+
+typedef struct {
+    MtPool *pool;
+    int idx;
+} MtWorkerArg;
+
+static MtPool g_mt;
+static MtWorkerArg g_mt_args[MT_MAX_THREADS];
+static int g_threads = 1;
+
+/* Rows of chunk idx: equal align-multiple chunks, the last one clipped (possibly empty). */
+static void mt_chunk(const MtPool *p, int idx, int64_t *r0, int64_t *r1) {
+    int64_t units = (p->rows + p->align - 1) / p->align;
+    int64_t per = ((units + p->nthreads - 1) / p->nthreads) * p->align;
+    int64_t a = (int64_t)idx * per, b = a + per;
+    *r0 = a < p->rows ? a : p->rows;
+    *r1 = b < p->rows ? b : p->rows;
+}
+
+static void *mt_worker(void *raw) {
+    MtWorkerArg *wa = (MtWorkerArg *)raw;
+    MtPool *p = wa->pool;
+    unsigned long seen = 0;
+    pthread_mutex_lock(&p->mu);
+    for (;;) {
+        while (p->gen == seen && !p->stop) pthread_cond_wait(&p->cv_work, &p->mu);
+        if (p->stop) break;
+        seen = p->gen;
+        int64_t r0, r1;
+        mt_chunk(p, wa->idx, &r0, &r1);
+        MtRowFn fn = p->fn;
+        const void *arg = p->arg;
+        pthread_mutex_unlock(&p->mu);
+        if (r0 < r1) fn(arg, r0, r1);
+        pthread_mutex_lock(&p->mu);
+        if (--p->pending == 0) pthread_cond_signal(&p->cv_done);
+    }
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+/* Starts nthreads - 1 workers; returns the thread count actually available (>= 1). */
+static int mt_start(int nthreads) {
+    MtPool *p = &g_mt;
+    memset(p, 0, sizeof(*p));
+    p->nthreads = 1;
+    if (nthreads <= 1) return 1;
+    if (pthread_mutex_init(&p->mu, NULL) != 0) return 1;
+    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
+        pthread_mutex_destroy(&p->mu);
+        return 1;
+    }
+    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
+        pthread_cond_destroy(&p->cv_work);
+        pthread_mutex_destroy(&p->mu);
+        return 1;
+    }
+    for (int i = 1; i < nthreads; ++i) {
+        g_mt_args[i].pool = p;
+        g_mt_args[i].idx = i;
+        if (pthread_create(&p->tids[i], NULL, mt_worker, &g_mt_args[i]) != 0) break;
+        p->nthreads = i + 1;
+    }
+    return p->nthreads;
+}
+
+static void mt_stop(void) {
+    MtPool *p = &g_mt;
+    if (p->nthreads <= 1) return;
+    pthread_mutex_lock(&p->mu);
+    p->stop = true;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
+    for (int i = 1; i < p->nthreads; ++i) pthread_join(p->tids[i], NULL);
+    pthread_cond_destroy(&p->cv_done);
+    pthread_cond_destroy(&p->cv_work);
+    pthread_mutex_destroy(&p->mu);
+    p->nthreads = 1;
+}
+
+/* Runs fn over rows [0, rows) split across the pool (inline when the pool has one thread). */
+static void mt_run(MtRowFn fn, const void *arg, int64_t rows, int64_t align) {
+    MtPool *p = &g_mt;
+    if (p->nthreads <= 1) {
+        if (rows > 0) fn(arg, 0, rows);
+        return;
+    }
+    pthread_mutex_lock(&p->mu);
+    p->fn = fn;
+    p->arg = arg;
+    p->rows = rows;
+    p->align = align > 0 ? align : 1;
+    p->pending = p->nthreads - 1;
+    p->gen++;
+    pthread_cond_broadcast(&p->cv_work);
+    int64_t r0, r1;
+    mt_chunk(p, 0, &r0, &r1);
+    pthread_mutex_unlock(&p->mu);
+    if (r0 < r1) fn(arg, r0, r1);
+    pthread_mutex_lock(&p->mu);
+    while (p->pending > 0) pthread_cond_wait(&p->cv_done, &p->mu);
+    pthread_mutex_unlock(&p->mu);
+}
+
+typedef struct {
+    const float *A, *B;
+    float *C;
+    int64_t M, N, K;
+} MtGemmArg;
+
+static void mt_gemm_rows(const void *raw, int64_t r0, int64_t r1) {
+    const MtGemmArg *g = (const MtGemmArg *)raw;
+    rt_neon_gemm_f32_tile(g->A, g->B, g->C, g->M, g->N, g->K, false, false, r0, r1, 0, g->N);
+}
+
+typedef struct {
+    const int8_t *aq;
+    const float *a_scales;
+    float a_scale;
+    const void *wq;
+    const float *ws;
+    float *out;
+    int64_t K;
+} MtGemvArg;
+
+static void mt_q8_rows(const void *raw, int64_t r0, int64_t r1) {
+    const MtGemvArg *g = (const MtGemvArg *)raw;
+    rt_neon_q8_sdot_gemv_f32(g->aq, g->a_scale, (const int8_t *)g->wq + r0 * g->K, g->ws + r0, g->out + r0,
+                             r1 - r0, g->K);
+}
+
+static void mt_q4_rows(const void *raw, int64_t r0, int64_t r1) {
+    const MtGemvArg *g = (const MtGemvArg *)raw;
+    int64_t ng = g->K / 32;
+    rt_neon_q4_g32_sdot_gemv_f32(g->aq, g->a_scales, (const uint8_t *)g->wq + r0 * (g->K / 2), g->ws + r0 * ng,
+                                 g->out + r0, r1 - r0, g->K);
+}
+
+/* Times fn over the pool (same >= 20 iterations / >= 5 ms rule as the single-thread loops), checks
+ * the result is bit-identical to ref, prints `<name> threads=N <unit>=... speedup=...x bitexact=B`
+ * and returns 1 on a parity mismatch. work is the per-iteration flop or byte count. */
+static int mt_bench(const char *name, const char *unit, double work, double st_rate, MtRowFn fn,
+                    const void *arg, int64_t rows, float *out, const float *ref, size_t out_elems) {
+    memset(out, 0, out_elems * sizeof(float));
+    mt_run(fn, arg, rows, 8);
+    bool exact = memcmp(out, ref, out_elems * sizeof(float)) == 0;
+    volatile float sink = 0.0f;
+    int iters = 0;
+    double t0 = now_sec(), dt = 0.0;
+    do {
+        mt_run(fn, arg, rows, 8);
+        sink += out[iters & 15];
+        iters++;
+        dt = now_sec() - t0;
+    } while ((iters < 20 || dt < 0.005) && iters < 100000);
+    (void)sink;
+    double rate = (dt > 0.0) ? (work * (double)iters) / (dt * 1e9) : 0.0;
+    printf("%s threads=%d %s=%.3f speedup=%.2fx bitexact=%d\n", name, g_mt.nthreads, unit, rate,
+           st_rate > 0.0 ? rate / st_rate : 0.0, exact ? 1 : 0);
+    if (!exact) fprintf(stderr, "FAIL %s threads=%d: result differs from the single-thread run\n", name, g_mt.nthreads);
+    return exact ? 0 : 1;
+}
+#endif
+
+#ifndef MOBILE_ML_NO_MAIN
+/* Runs the single-thread benchmarks (and, with --threads > 1, their row-split pthreads variants);
+ * returns the number of threaded-vs-single-thread parity failures. */
+static int run_bench_suite(void) {
     long page_size = sysconf(_SC_PAGESIZE);
     int dotprod = rt_neon_has_dotprod() ? 1 : 0;
+    int mt_fails = 0;
     printf("bench arch=%s dotprod=%d page_size=%ld\n", detect_arch_name(), dotprod, page_size);
+    if (g_threads > 1) {
+        int got = mt_start(g_threads);
+        printf("bench threads requested=%d active=%d\n", g_threads, got);
+    }
 
     Prng rng = {0xBEEF2026ULL};
 
@@ -1356,7 +1561,8 @@ static void run_bench_suite(void) {
         if (!A || !B || !C) {
             fprintf(stderr, "FAIL bench gemm_f32 OOM\n");
             free(A); free(B); free(C);
-            return;
+            mt_stop();
+            return mt_fails + 1;
         }
         fill_f32(&rng, A, N * N, -1.0f, 1.0f);
         fill_f32(&rng, B, N * N, -1.0f, 1.0f);
@@ -1374,6 +1580,18 @@ static void run_bench_suite(void) {
         (void)sink;
         double gflops = (dt > 0.0) ? ((2.0 * (double)N * (double)N * (double)N * (double)iters) / (dt * 1e9)) : 0.0;
         printf("gemm_f32 256x256 gflops=%.3f\n", gflops);
+        if (g_mt.nthreads > 1) {
+            float *Cref = (float *)malloc((size_t)(N * N) * sizeof(float));
+            if (!Cref) {
+                mt_fails++;
+            } else {
+                memcpy(Cref, C, (size_t)(N * N) * sizeof(float));
+                MtGemmArg ga = {A, B, C, N, N, N};
+                mt_fails += mt_bench("gemm_f32 256x256", "gflops", 2.0 * (double)N * (double)N * (double)N, gflops,
+                                     mt_gemm_rows, &ga, N, C, Cref, (size_t)(N * N));
+                free(Cref);
+            }
+        }
         free(A); free(B); free(C);
     }
 
@@ -1387,7 +1605,8 @@ static void run_bench_suite(void) {
         if (!aq || !wq || !ws || !out) {
             fprintf(stderr, "FAIL bench q8_0_gemv OOM\n");
             free(aq); free(wq); free(ws); free(out);
-            return;
+            mt_stop();
+            return mt_fails + 1;
         }
         for (int64_t i = 0; i < K; ++i) aq[i] = (int8_t)((i % 127) - 63);
         for (int64_t i = 0; i < N * K; ++i) wq[i] = (int8_t)((i * 7 % 127) - 63);
@@ -1407,6 +1626,17 @@ static void run_bench_suite(void) {
         double bytes = (double)(N * K + N * (int64_t)sizeof(float) + K);
         double gbs = (dt > 0.0) ? ((bytes * (double)iters) / (dt * 1e9)) : 0.0;
         printf("q8_0_gemv 2048x2048 gbs=%.3f\n", gbs);
+        if (g_mt.nthreads > 1) {
+            float *ref = (float *)malloc((size_t)N * sizeof(float));
+            if (!ref) {
+                mt_fails++;
+            } else {
+                memcpy(ref, out, (size_t)N * sizeof(float));
+                MtGemvArg qa = {aq, NULL, 0.01f, wq, ws, out, K};
+                mt_fails += mt_bench("q8_0_gemv 2048x2048", "gbs", bytes, gbs, mt_q8_rows, &qa, N, out, ref, (size_t)N);
+                free(ref);
+            }
+        }
         free(aq); free(wq); free(ws); free(out);
     }
 
@@ -1421,7 +1651,8 @@ static void run_bench_suite(void) {
         if (!aq || !as || !wq || !ws || !out) {
             fprintf(stderr, "FAIL bench q4_g32_gemv OOM\n");
             free(aq); free(as); free(wq); free(ws); free(out);
-            return;
+            mt_stop();
+            return mt_fails + 1;
         }
         for (int64_t i = 0; i < K; ++i) aq[i] = (int8_t)((i % 127) - 63);
         for (int64_t i = 0; i < ng; ++i) as[i] = 0.01f;
@@ -1442,6 +1673,17 @@ static void run_bench_suite(void) {
         double bytes = (double)(N * (K / 2) + N * ng * (int64_t)sizeof(float) + K);
         double gbs = (dt > 0.0) ? ((bytes * (double)iters) / (dt * 1e9)) : 0.0;
         printf("q4_g32_gemv 2048x2048 gbs=%.3f\n", gbs);
+        if (g_mt.nthreads > 1) {
+            float *ref = (float *)malloc((size_t)N * sizeof(float));
+            if (!ref) {
+                mt_fails++;
+            } else {
+                memcpy(ref, out, (size_t)N * sizeof(float));
+                MtGemvArg qa = {aq, as, 0.0f, wq, ws, out, K};
+                mt_fails += mt_bench("q4_g32_gemv 2048x2048", "gbs", bytes, gbs, mt_q4_rows, &qa, N, out, ref, (size_t)N);
+                free(ref);
+            }
+        }
         free(aq); free(as); free(wq); free(ws); free(out);
     }
 
@@ -1452,6 +1694,22 @@ static void run_bench_suite(void) {
         double ms_tok = (tok_s > 0.0) ? (1000.0 / tok_s) : 0.0;
         printf("%s ms_per_tok=%.3f tok_per_sec=%.2f\n", names[mode], ms_tok, tok_s);
     }
+    mt_stop();
+    return mt_fails;
+}
+
+/* Parses --threads N|auto (also --threads=N); returns false on a malformed or out-of-range value. */
+static bool parse_threads(const char *v, int *out) {
+    if (strcmp(v, "auto") == 0) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        *out = n < 1 ? 1 : (n > MT_MAX_THREADS ? MT_MAX_THREADS : (int)n);
+        return true;
+    }
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 1 || n > MT_MAX_THREADS) return false;
+    *out = (int)n;
+    return true;
 }
 #endif
 
@@ -1474,11 +1732,19 @@ JNIEXPORT jdouble JNICALL Java_dev_alien_ml_MobileMlBridge_benchDecodeTokPerSec(
 int main(int argc, char **argv) {
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--bench") == 0) do_bench = true;
+        if (strcmp(argv[i], "--bench") == 0) {
+            do_bench = true;
+        } else if (strcmp(argv[i], "--threads") == 0 || strncmp(argv[i], "--threads=", 10) == 0) {
+            const char *v = argv[i][9] == '=' ? argv[i] + 10 : (i + 1 < argc ? argv[++i] : "");
+            if (!parse_threads(v, &g_threads)) {
+                fprintf(stderr, "usage: %s [--bench] [--threads N|auto] (1 <= N <= %d)\n", argv[0], MT_MAX_THREADS);
+                return 2;
+            }
+        }
     }
     int fails = mobile_ml_run_parity();
     if (do_bench) {
-        run_bench_suite();
+        fails += run_bench_suite();
     }
     printf("RESULT %s arch=%s dotprod=%d page_size=%ld failures=%d\n",
            (fails == 0) ? "PASS" : "FAIL",
