@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3166,4 +3166,78 @@ def xa_air_l_ident_data(pfx, kind, src, payload, st):
         ndata = cons([lbl, kind, payload], xa_air_l_st_datarev(st))
         st1 = xa_air_l_st_set_data(st, ntbl, ndata, al_wrap((did + 1)))
         return cons(lbl, st1)
+
+# Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
+# omit safepoint flags and avoid forcing counted GC frames.
+def xa_air_ffi_nogc_p(nm):
+    return (
+        al_equal(nm, "rt_ffi_find_json_special") or
+        (
+            al_equal(nm, "rt_ffi_skip_json_ws") or
+            (
+                al_equal(nm, "rt_ffi_span_eq") or
+                (
+                    al_equal(nm, "rt_ffi_memeq") or
+                    (
+                        al_equal(nm, "rt_ffi_copy_at") or
+                        (
+                            al_equal(nm, "rt_ffi_memcpy") or
+                            (
+                                al_equal(nm, "rt_ffi_memset") or
+                                (
+                                    al_equal(nm, "rt_ffi_read_u8") or
+                                    (
+                                        al_equal(nm, "rt_ffi_write_u8") or
+                                        (
+                                            al_equal(nm, "rt_ffi_read_i64_fx") or
+                                            (
+                                                al_equal(nm, "rt_ffi_read_i32") or
+                                                (
+                                                    al_equal(nm, "rt_ffi_read_u32") or
+                                                    (
+                                                        al_equal(nm, "rt_ffi_write_i32") or
+                                                        (
+                                                            al_equal(nm, "rt_ffi_write_i64") or
+                                                            (
+                                                                al_equal(nm, "rt_ffi_write_f64") or
+                                                                (
+                                                                    al_equal(nm, "rt_ffi_scan_copy_json_str") or
+                                                                    (
+                                                                        al_equal(nm, "rt_ffi_parse_i64_to") or
+                                                                        (
+                                                                            al_equal(nm, "rt_ffi_parse_f64_to") or
+                                                                            (
+                                                                                al_equal(nm, "rt_ffi_read_leb128_to") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_ffi_read_zigzag_to") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_ffi_read_zigzag_array") or
+                                                                                        (
+                                                                                            al_equal(nm, "rt_ffi_write_leb128") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_ffi_write_zigzag") or
+                                                                                                (al_equal(nm, "rt_ffi_write_zigzag_from") or al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 

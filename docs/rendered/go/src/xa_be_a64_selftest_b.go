@@ -3475,11 +3475,21 @@ func xaBeA64SelftestR4PerfCodegenChecks(lmod any, cmod0 any, fmap any, irs any, 
 																																																																	return alAnd(
 																																																																		xaBeA64RtNogcP("rt_ryu_ent_mv"),
 																																																																		func() any {
-																																																																			return ((!alTruthy(xaBeA64RtNogcP("rt_b_int"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_f64_to_int"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_string_to_number"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_string_ref"))) &&
-																																																																				(!alTruthy(xaBeA64RtNogcP("rt_b_elt"))))
+																																																																			return alAnd(
+																																																																				xaBeA64RtNogcP("rt_ffi_read_i64_fx"),
+																																																																				func() any {
+																																																																					return alAnd(
+																																																																						xaBeA64RtNogcP("rt_ffi_read_leb128_to"),
+																																																																						func() any {
+																																																																							return ((!alTruthy(xaBeA64RtNogcP("rt_b_int"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_f64_to_int"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_string_to_number"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_string_ref"))) &&
+																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_elt"))))
+																																																																						},
+																																																																					)
+																																																																				},
+																																																																			)
 																																																																		},
 																																																																	)
 																																																																},

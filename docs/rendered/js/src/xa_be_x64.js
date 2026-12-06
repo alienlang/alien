@@ -441,89 +441,14 @@ function xaBeX64RtVariadicP(rtName) {
   }
 }
 
-/**
- * Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
- * do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
- */
+/** Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves. */
 // local
 function xaBeX64FfiNogcP(nm) {
-  return (
-    al_equal(nm, "rt_ffi_find_json_special") ||
-    (
-      al_equal(nm, "rt_ffi_skip_json_ws") ||
-      (
-        al_equal(nm, "rt_ffi_span_eq") ||
-        (
-          al_equal(nm, "rt_ffi_memeq") ||
-          (
-            al_equal(nm, "rt_ffi_copy_at") ||
-            (
-              al_equal(nm, "rt_ffi_memcpy") ||
-              (
-                al_equal(nm, "rt_ffi_memset") ||
-                (
-                  al_equal(nm, "rt_ffi_read_u8") ||
-                  (
-                    al_equal(nm, "rt_ffi_write_u8") ||
-                    (
-                      al_equal(nm, "rt_ffi_read_i64_fx") ||
-                      (
-                        al_equal(nm, "rt_ffi_read_i32") ||
-                        (
-                          al_equal(nm, "rt_ffi_read_u32") ||
-                          (
-                            al_equal(nm, "rt_ffi_write_i32") ||
-                            (
-                              al_equal(nm, "rt_ffi_write_i64") ||
-                              (
-                                al_equal(nm, "rt_ffi_write_f64") ||
-                                (
-                                  al_equal(nm, "rt_ffi_scan_copy_json_str") ||
-                                  (
-                                    al_equal(nm, "rt_ffi_parse_i64_to") ||
-                                    (
-                                      al_equal(nm, "rt_ffi_parse_f64_to") ||
-                                      (
-                                        al_equal(nm, "rt_ffi_read_leb128_to") ||
-                                        (
-                                          al_equal(nm, "rt_ffi_read_zigzag_to") ||
-                                          (
-                                            al_equal(nm, "rt_ffi_read_zigzag_array") ||
-                                            (
-                                              al_equal(nm, "rt_ffi_write_leb128") ||
-                                              (
-                                                al_equal(nm, "rt_ffi_write_zigzag") ||
-                                                (
-                                                  al_equal(nm, "rt_ffi_write_zigzag_from") ||
-                                                  (
-                                                    al_equal(nm, "rt_ffi_write_zigzag_array") ||
-                                                    (
-                                                      al_equal(nm, "rt_ffi_bmi2_probe") ||
-                                                      (al_equal(nm, "rt_ffi_leb128_dec_bmi2") || al_equal(nm, "rt_ffi_leb128_enc_bmi2"))
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
+  return al_or(
+    xaAirFfiNogcP(nm),
+    () => (
+      al_equal(nm, "rt_ffi_bmi2_probe") ||
+      (al_equal(nm, "rt_ffi_leb128_dec_bmi2") || al_equal(nm, "rt_ffi_leb128_enc_bmi2"))
     )
   );
 }
