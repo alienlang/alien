@@ -1244,6 +1244,199 @@
       (xae-impl-chk-supers (at (car ps) 2) (at (car ps) 0) (at (car ps) 1) smap)
       (xae-impl-chk-pending (cdr ps) smap))))
 
+;; Picks elements from `xs` at 0-based indices `idxs` in order for index-mapped supertrait obligations.
+(def- xae-t15-pick-idxs (xs idxs acc)
+  (if (not (pairp idxs))
+    (reverse acc)
+    (xae-t15-pick-idxs xs (cdr idxs) (cons (xae-list-nth xs (car idxs)) acc))))
+
+;; True when `want` is in `trs` or in the transitive supertraits of any trait in `trs`.
+(def- xae-t15-traits-cover-p (trs (want str) smap (depth i64)) -> bool
+  (cond
+    ((or (not (pairp trs)) (fx> depth 16)) nil)
+    ((equal (car trs) want) t)
+    (t
+     (let* ((trec (xae-lookup-trait (car trs) smap))
+            (sups (if (and (not (null trec)) (fx>= (len trec) 4)) (at trec 3) nil)))
+       (if (xae-t15-traits-cover-p sups want smap (fx+ depth 1))
+         t
+         (xae-t15-traits-cover-p (cdr trs) want smap depth))))))
+
+;; Expands non-variable type aliases on a single target expression while leaving impl variables intact.
+(def- xae-t15-expand-req-ty (ty tpset smap)
+  (if (and (symbolp ty) (not (null ty)) (has tpset (string-downcase (str ty))))
+    ty
+    (xae-expand-type ty smap tpset (map) (map))))
+
+;; Expands non-variable elements across a target tuple.
+(def- xae-t15-expand-req-tuple (xs tpset smap acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xae-t15-expand-req-tuple (cdr xs) tpset smap (cons (xae-t15-expand-req-ty (car xs) tpset smap) acc))))
+
+;; True when every element of `xs` is a concrete symbol not in `tpset`.
+(def- xae-t15-all-conc-syms-p (xs tpset) -> bool
+  (cond
+    ((not (pairp xs)) t)
+    ((and (symbolp (car xs)) (not (null (car xs))) (not (has tpset (string-downcase (str (car xs))))))
+     (xae-t15-all-conc-syms-p (cdr xs) tpset))
+    (t nil)))
+
+;; Binds constructor pattern variables `vars` to argument types `args` in `sub`.
+(def- xae-t15-bind-pat-vars (vars args sub)
+  (if (or (not (pairp vars)) (not (pairp args)))
+    sub
+    (xae-t15-bind-pat-vars (cdr vars) (cdr args) (put sub (car vars) (car args)))))
+
+;; Matches a registered impl pattern tuple `epats` against `req`, returning `(values ok sub)`.
+(def- xae-t15-match-epats (epats req tpset smap sub)
+  (cond
+    ((and (null epats) (null req)) (values t sub))
+    ((or (null epats) (null req)) (values nil sub))
+    (t
+     (let* ((pat (car epats))
+            (k (at pat 0))
+            (a (xae-t15-expand-req-ty (car req) tpset smap)))
+       (cond
+         ((eq k 'var) (xae-t15-match-epats (cdr epats) (cdr req) tpset smap (put sub (at pat 1) a)))
+         ((eq k 'conc)
+          (if (and (symbolp a) (not (null a)) (not (has tpset (string-downcase (str a))))
+                   (equal (string-downcase (str a)) (at pat 1)))
+            (xae-t15-match-epats (cdr epats) (cdr req) tpset smap sub)
+            (values nil sub)))
+         ((eq k 'ctor)
+          (if (and (pairp a) (xae-proper-list-p a) (symbolp (car a)) (not (null (car a)))
+                   (equal (string-downcase (str (car a))) (at pat 1))
+                   (fx= (xae-proper-list-len-loop (cdr a) 0) (xae-proper-list-len-loop (at pat 2) 0)))
+            (xae-t15-match-epats (cdr epats) (cdr req) tpset smap (xae-t15-bind-pat-vars (at pat 2) (cdr a) sub))
+            (values nil sub)))
+         (t (values nil sub)))))))
+
+;; Checks every trait in `trs` is entailed for single type `ty` under `tpset`/`cns`.
+(def- xae-t15-entail-ty-traits-p (trs ty tpset cns smap (depth i64)) -> bool
+  (cond
+    ((not (pairp trs)) t)
+    ((xae-t15-entail-tuple-p (car trs) (list ty) tpset cns smap depth)
+     (xae-t15-entail-ty-traits-p (cdr trs) ty tpset cns smap depth))
+    (t nil)))
+
+;; Checks every element constraint `(var tr ...)` of a matched parameterized impl against `sub`.
+(def- xae-t15-entail-cns-p (ecns sub tpset cns smap (depth i64)) -> bool
+  (cond
+    ((not (pairp ecns)) t)
+    ((xae-t15-entail-ty-traits-p (cdr (car ecns)) (get sub (car (car ecns))) tpset cns smap depth)
+     (xae-t15-entail-cns-p (cdr ecns) sub tpset cns smap depth))
+    (t nil)))
+
+;; Checks Wave-T11 parameterized impl element trait lists against constructor argument types.
+(def- xae-t15-entail-par-args-p (args traits-list tpset cns smap (depth i64)) -> bool
+  (cond
+    ((or (not (pairp args)) (not (pairp traits-list))) t)
+    ((xae-t15-entail-ty-traits-p (car traits-list) (car args) tpset cns smap depth)
+     (xae-t15-entail-par-args-p (cdr args) (cdr traits-list) tpset cns smap depth))
+    (t nil)))
+
+;; Searches T15 `__impl_pats` entries for a matching impl whose own element constraints hold under `tpset`/`cns`.
+(def- xae-t15-entail-pats-loop (entries req tpset cns smap (depth i64)) -> bool
+  (if (not (pairp entries))
+    nil
+    (let ((e (car entries)))
+      (bind (ok sub) (xae-t15-match-epats (at e 1) req tpset smap (map))
+        (if (and ok (xae-t15-entail-cns-p (at e 2) sub tpset cns smap (fx+ depth 1)))
+          t
+          (xae-t15-entail-pats-loop (cdr entries) req tpset cns smap depth))))))
+
+;; Lowercases concrete symbol elements into a list of strings for tuple-key lookup.
+(def- xae-t15-req-sym-strs (xs acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xae-t15-req-sym-strs (cdr xs) (cons (string-downcase (str (car xs))) acc))))
+
+;; True when target tuple `req` implements trait `tr` under impl variables `tpset` and bounds `cns`.
+(def- xae-t15-entail-tuple-p ((tr str) req tpset cns smap (depth i64)) -> bool
+  (cond
+    ((or (fx> depth 16) (not (pairp req))) nil)
+    ((null (cdr req))
+     (let ((ty (xae-t15-expand-req-ty (car req) tpset smap)))
+       (cond
+         ((and (symbolp ty) (not (null ty)) (has tpset (string-downcase (str ty))))
+          (xae-t15-traits-cover-p (xae-tcon-traits-of cns (string-downcase (str ty))) tr smap 0))
+         ((and (symbolp ty) (not (null ty)))
+          (or (not (null (xae-trait-resolve-name tr (string-downcase (str ty)) smap)))
+              (xae-t15-entail-pats-loop (get-or smap (sym (cat "__impl_pats:" tr)) nil) (list ty) tpset cns smap depth)))
+         ((and (pairp ty) (xae-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))))
+          (let* ((ctor (string-downcase (str (car ty))))
+                 (par (get smap (xae-impl-par-key tr ctor))))
+            (if (and (not (null par))
+                     (fx= (xae-proper-list-len-loop (at par 1) 0) (xae-proper-list-len-loop (cdr ty) 0))
+                     (xae-t15-entail-par-args-p (cdr ty) (at par 2) tpset cns smap (fx+ depth 1)))
+              t
+              (xae-t15-entail-pats-loop (get-or smap (sym (cat "__impl_pats:" tr)) nil) (list ty) tpset cns smap depth))))
+         (t nil))))
+    (t
+     (let ((ereq (xae-t15-expand-req-tuple req tpset smap nil)))
+       (or (and (xae-t15-all-conc-syms-p ereq tpset)
+                (not (null (xae-lookup-impl tr (xae-t15-tuple-key (xae-t15-req-sym-strs ereq nil)) smap))))
+           (xae-t15-entail-pats-loop (get-or smap (sym (cat "__impl_pats:" tr)) nil) ereq tpset cns smap depth))))))
+
+;; Checks all index-mapped supertrait obligations of one Wave-T15 impl.
+(def- xae-t15-chk-pending-supers (smaps (tname str) targets tpset cns smap) -> bool
+  (if (not (pairp smaps))
+    t
+    (let* ((sm (car smaps))
+           (slow (car sm))
+           (req (xae-t15-pick-idxs targets (cdr sm) nil)))
+      (if (xae-t15-entail-tuple-p slow req tpset cns smap 0)
+        (xae-t15-chk-pending-supers (cdr smaps) tname targets tpset cns smap)
+        (xae-raise (cat "Impl error: "
+                        (if (null (cdr req))
+                          (cat "type " (xae-format-sexp (car req)))
+                          (cat "types " (xae-format-sexp req)))
+                        " must implement supertrait " slow " required by " tname))))))
+
+;; Checks one associated type's declared trait bounds against the type an impl bound it to.
+(def- xae-t15-chk-one-abound (bnds (anm str) (tname str) (key str) bty tpset cns smap) -> bool
+  (cond
+    ((not (pairp bnds)) t)
+    ((xae-t15-entail-tuple-p (car bnds) (list bty) tpset cns smap 0)
+     (xae-t15-chk-one-abound (cdr bnds) anm tname key bty tpset cns smap))
+    (t
+     (xae-raise (cat "Impl error: associated type " anm " of impl of trait " tname " for " key
+                     " is bound to " (xae-format-sexp bty) ", which does not implement its bound " (car bnds))))))
+
+;; Checks all declared associated-type bounds for one Wave-T15 impl.
+(def- xae-t15-chk-pending-abounds (assocs (tname str) (key str) abinds tpset cns smap) -> bool
+  (if (not (pairp assocs))
+    t
+    (let* ((a (car assocs))
+           (anm (at a 0))
+           (bnds (at a 1))
+           (bty (if (has abinds anm) (get abinds anm) (get abinds (xae-base-name anm)))))
+      (progn
+        (if (and (pairp bnds) (not (null bty)))
+          (xae-t15-chk-one-abound bnds anm tname key bty tpset cns smap)
+          t)
+        (xae-t15-chk-pending-abounds (cdr assocs) tname key abinds tpset cns smap)))))
+
+;; End-of-load audit verifying index-mapped supertraits and associated-type bounds for every Wave-T15 impl.
+(def xae-t15-chk-pending (ps smap) -> bool
+  (if (not (pairp ps))
+    t
+    (let* ((p (car ps))
+           (tname (at p 0))
+           (key (at p 1))
+           (targets (at p 2))
+           (tpset (at p 3))
+           (cns (at p 4))
+           (abinds (at p 5))
+           (trec (at p 6))
+           (smaps (if (fx>= (len trec) 7) (at trec 6) nil))
+           (assocs (xae-t15-trec-assocs trec)))
+      (progn
+        (xae-t15-chk-pending-supers smaps tname targets tpset cns smap)
+        (xae-t15-chk-pending-abounds assocs tname key abinds tpset cns smap)
+        (xae-t15-chk-pending (cdr ps) smap)))))
+
 ;; Shared tail of plain and parameterized impls: method clauses, inherited defaults, completeness, then registration
 ;; of the method table (and of a parameterized impl's element constraints `par`) plus the deferred supertrait audit.
 (def xae-impl-finish (dfs trec (tname str) (ty str) tysym btp par genv)

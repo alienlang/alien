@@ -11,7 +11,9 @@
        (xae-test-t15-records-rt)
        (xae-test-t15-records-static)
        (xae-test-t15-records-refine)
-       (xae-test-t15-rev-regress)))
+       (xae-test-t15-rev-regress)
+       (xae-test-t15-mrev-om1-om4)
+       (xae-test-t15-mrev-om4d-om5)))
 
 ;; Suite 19 part 1: multi-parameter traits, concrete & parameterized impls, return-only resolution via
 ;; typed let / declared return / callee parameter / cons / lambda return, and (def- ...) concrete impls.
@@ -386,7 +388,8 @@
       "(trait (Mix a b) (mix ((x a) (y b)) -> str))
        (impl (a) (Mix (list a) i64) (def mix ((x (list a)) (y i64)) -> str \"L\"))
        (impl (a b) (Mix (pair a b) i64) (def mix ((x (pair a b)) (y i64)) -> str \"P\"))
-       (list (mix (list 1) 5) (mix (cons 1 2) 5))"
+       (let (((p (pair i64 i64)) (cons 1 2)))
+         (list (mix (list 1) 5) (mix p 5)))"
       (list "L" "P")
       (xae-make-env))
     (xae-assert-run "t15-rev-h5-module-assoc-sig"
@@ -422,3 +425,161 @@
       "(type Cfg (record (:port i64)))
        (def f () -> Cfg (map ':port \"bad\"))"
       "record key :port expects i64, got str" (xae-make-env))))
+
+;; Suite 19 part 9: merge-review fixes OM1 (self-named refinement binder in record field), OM4(a) (N-ary
+;; index-mapped supertraits), OM4(b) (associated-type bounds), and OM4(c) (record returned via assoc trait method).
+(def xae-test-t15-mrev-om1-om4 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-run "t15-om1-refine-same-binder-ok"
+      "(type Port (i64 port (and (>= port 1) (<= port 65535))))
+       (type Cfg (record (:host str) (:port Port)))
+       (def f ((c Cfg)) -> i64 (get c ':port))
+       (f (map ':host \"h\" ':port 80))"
+      80
+      (xae-make-env))
+    (xae-assert-run "t15-om1-refine-same-binder-ctr-ok"
+      "(type Port (i64 port (and (>= port 1) (<= port 65535))))
+       (type Cfg (record (:host str) (:port Port)))
+       (def f ((c Cfg)) -> i64 (get c ':port))
+       (f (map ':host \"h\" ':port 80))"
+      80
+      (xae-make-env-ct))
+    (xae-assert-err "t15-om1-refine-same-binder-ctr-rej"
+      "(type Port (i64 port (and (>= port 1) (<= port 65535))))
+       (type Cfg (record (:host str) (:port Port)))
+       (def f ((c Cfg)) -> i64 (get c ':port))
+       (f (map ':host \"h\" ':port 0))"
+      (xae-make-env-ct))
+    (xae-assert-err-msg "t15-om1-refine-assoc-rec-rej"
+      "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))
+       (type P (i64 p (> p 0)))
+       (impl (Seq i64) (:type Elem (record (:a P))) (def seq-len ((xs i64)) -> i64 1))"
+      "cannot be bound to the refined alias" (xae-make-env))
+    (xae-assert-err-msg "t15-om4a-nary-missing-super-rej"
+      "(trait (Eqv a b) (eqv ((x a) (y b)) -> bool))
+       (trait (Ord2 a b) :super ((Eqv a b)) (lt ((x a) (y b)) -> bool))
+       (impl (Ord2 i64 str) (def lt ((x i64) (y str)) -> bool nil))"
+      "must implement supertrait eqv required by ord2" (xae-make-env))
+    (xae-assert-err-msg "t15-om4a-nary-swapped-super-rej"
+      "(trait (Eqv a b) (eqv ((x a) (y b)) -> bool))
+       (trait (Rev a b) :super ((Eqv b a)) (rv ((x a) (y b)) -> bool))
+       (impl (Eqv i64 str) (def eqv ((x i64) (y str)) -> bool t))
+       (impl (Rev i64 str) (def rv ((x i64) (y str)) -> bool nil))"
+      "must implement supertrait eqv required by rev" (xae-make-env))
+    (xae-assert-run "t15-om4a-nary-swapped-super-ok"
+      "(trait (Eqv a b) (eqv ((x a) (y b)) -> bool))
+       (trait (Rev a b) :super ((Eqv b a)) (rv ((x a) (y b)) -> bool))
+       (impl (Rev i64 str) (def rv ((x i64) (y str)) -> bool nil))
+       (impl (Eqv str i64) (def eqv ((x str) (y i64)) -> bool t))
+       (list (rv 1 \"a\") (eqv \"a\" 1))"
+      (list nil t)
+      (xae-make-env))
+    (xae-assert-err-msg "t15-om4a-nary-par-super-rej"
+      "(trait (Eqv a b) (eqv ((x a) (y b)) -> bool))
+       (trait (Rev a b) :super ((Eqv b a)) (rv ((x a) (y b)) -> bool))
+       (impl (a) (Eqv a str) (def eqv ((x a) (y str)) -> bool t))
+       (impl (a) (Rev a str) (def rv ((x a) (y str)) -> bool nil))"
+      "must implement supertrait eqv required by rev" (xae-make-env))
+    (xae-assert-err-msg "t15-om4b-assoc-bound-rej"
+      "(trait (Show a) (shw ((v a)) -> str))
+       (trait (Seq c) (:type Elem Show) (seq-first ((xs c)) -> Elem))
+       (impl (Seq i64) (:type Elem bool) (def seq-first ((xs i64)) -> bool t))"
+      "does not implement its bound show" (xae-make-env))
+    (xae-assert-run "t15-om4b-assoc-bound-ok"
+      "(trait (Show a) (shw ((v a)) -> str))
+       (impl (Show bool) (def shw ((v bool)) -> str \"b\"))
+       (trait (Seq c) (:type Elem Show) (seq-first ((xs c)) -> Elem))
+       (impl (Seq i64) (:type Elem bool) (def seq-first ((xs i64)) -> bool t))
+       (shw (seq-first 3))"
+      "b"
+      (xae-make-env))
+    (xae-assert-err-msg "t15-om4b-assoc-bound-pimpl-rej"
+      "(trait (Show a) (shw ((v a)) -> str))
+       (impl (Show i64) (def shw ((v i64)) -> str \"i\"))
+       (impl ((a Show)) (Show (list a)) (def shw ((v (list a))) -> str \"l\"))
+       (trait (Seq c) (:type Elem Show) (seq-len ((xs c)) -> i64))
+       (impl (Seq i64) (:type Elem (list bool)) (def seq-len ((xs i64)) -> i64 1))"
+      "does not implement its bound show" (xae-make-env))
+    (xae-assert-err-msg "t15-om4b-assoc-bound-unconstrained-var-rej"
+      "(trait (Show a) (shw ((v a)) -> str))
+       (trait (Seq c) (:type Elem Show) (seq-len ((xs c)) -> i64))
+       (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs)))"
+      "does not implement its bound show" (xae-make-env))
+    (xae-assert-run "t15-om4c-assoc-record-ok"
+      "(trait (Box c) (:type Elem) (unbox ((x c)) -> Elem))
+       (type R (record (:a i64) (:b :opt str)))
+       (impl (Box i64) (:type Elem R) (def unbox ((x i64)) -> R (map ':a x)))
+       (let ((r (unbox 5))) (list (get r ':a) (get-or r ':b \"d\") (len r)))"
+      (list 5 "d" 1)
+      (xae-make-env))
+    (xae-assert-err-msg "t15-om4c-assoc-record-bad-key-rej"
+      "(trait (Box c) (:type Elem) (unbox ((x c)) -> Elem))
+       (type R (record (:a i64) (:b :opt str)))
+       (impl (Box i64) (:type Elem R) (def unbox ((x i64)) -> R (map ':a x)))
+       (get (unbox 5) ':zz)"
+      "record has no key :zz" (xae-make-env))))
+
+;; Suite 19 part 10: merge-review fixes OM4(d) (no inference from untyped empty/map/cons literals) and OM5
+;; (substituting associated types inside record parameter types for both static checks and runtime guards).
+(def xae-test-t15-mrev-om4d-om5 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t15-om4d-empty-list-rej"
+      "(trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))
+       (impl (a) (Seq (list a)) (:type Elem a) (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs))))
+       (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-head xs))) (if (null h) d h)))
+       (first-or (list) 5)"
+      "cannot infer type argument c" (xae-make-env))
+    (xae-assert-err-msg "t15-om4d-het-list-rej"
+      "(trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))
+       (impl (a) (Seq (list a)) (:type Elem a) (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs))))
+       (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-head xs))) (if (null h) d h)))
+       (first-or (list 4 \"a\") 0)"
+      "cannot infer type argument c" (xae-make-env))
+    (xae-assert-err-msg "t15-om4d-list-of-map-lit-rej"
+      "(trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))
+       (impl (a) (Seq (list a)) (:type Elem a) (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs))))
+       (type R (record (:a i64)))
+       (def (h c :where (Seq c) (= (Elem c) R)) ((xs c)) -> i64 (let ((r (seq-head xs))) (if (null r) 0 (get r ':a))))
+       (h (list (map ':a 4)))"
+      "cannot infer type argument c" (xae-make-env))
+    (xae-assert-err-msg "t15-om4d-untyped-cons-rej"
+      "(trait (Show a) (shw ((v a)) -> str))
+       (impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
+       (impl (Show str) (def shw ((v str)) -> str v))
+       (trait (Convert a b) (convert ((x a)) -> b))
+       (impl ((a Show) (b Show)) (Convert (pair a b) str)
+         (def convert ((x (pair a b))) -> str (cat (shw (car x)) (cat \",\" (shw (cdr x))))))
+       (let (((s str) (convert (cons 1 \"x\")))) s)"
+      "cannot determine type parameter a of trait convert" (xae-make-env))
+    (xae-assert-err-msg "t15-om4d-untyped-map-to-unw-rej"
+      "(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))
+       (impl (Seq i64) (:type Elem str) (def hd ((xs i64)) -> str \"h\"))
+       (def (unw c :where (Seq c)) ((r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))
+       (unw (map ':e \"z\" ':x 5))"
+      "cannot infer type argument c" (xae-make-env))
+    (xae-assert-run "t15-om5-rec-assoc-field-ok"
+      "(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))
+       (impl (Seq i64) (:type Elem str) (def hd ((xs i64)) -> str \"h\"))
+       (def (unw c :where (Seq c)) ((r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))
+       (let (((r (record (:e str) (:x i64))) (map ':e \"z\" ':x 5))) (unw r))"
+      "z"
+      (xae-make-env))
+    (xae-assert-err-msg "t15-om5-rec-assoc-field-static-rej"
+      "(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))
+       (impl (Seq i64) (:type Elem str) (def hd ((xs i64)) -> str \"h\"))
+       (def (unw c :where (Seq c)) ((r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))
+       (let (((r (record (:e i64) (:x i64))) (map ':e 3 ':x 5))) (unw r))"
+      "record key :e expects str, got i64" (xae-make-env))
+    (xae-assert-err-msg "t15-om5-rec-assoc-lit-static-rej"
+      "(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))
+       (impl (Seq i64) (:type Elem str) (def hd ((xs i64)) -> str \"h\"))
+       (def (unw2 c :where (Seq c)) ((x c) (r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))
+       (unw2 5 (map ':e 3 ':x 5))"
+      "record key :e expects str, got i64" (xae-make-env))
+    (xae-assert-err "t15-om5-rec-assoc-any-rt-guard-rej"
+      "(trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))
+       (impl (Seq i64) (:type Elem str) (def hd ((xs i64)) -> str \"h\"))
+       (def (unw2 c :where (Seq c)) ((x c) (r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))
+       (def id ((x any)) -> any x)
+       (unw2 5 (id (map ':e 3 ':x 5)))"
+      (xae-make-env))))
