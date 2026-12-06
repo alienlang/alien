@@ -621,21 +621,24 @@
 (def xav-align-down-8 ((x i64)) -> i64
   (fxand x -8))
 
-;; Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
+;; Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi), keeping `'clob` and `'adr`.
 (def xav-taint-gc-loop ((slot i64) (end-slot i64) (rslots xai-rslots-map)) -> xai-rslots-map
   (if (fx> slot end-slot)
     rslots
-    (xav-taint-gc-loop (fx+ slot 8) end-slot (if (eq (xav-rs-get rslots slot) 'clob) rslots (xav-rs-put rslots slot t)))))
+    (xav-taint-gc-loop (fx+ slot 8) end-slot
+      (let ((tg (xav-rs-get rslots slot)))
+        (if (or (eq tg 'clob) (eq tg 'adr)) rslots (xav-rs-put rslots slot t))))))
 
 ;; Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-;; while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
-;; call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
+;; while a partially covered 'uninit or 'adr slot keeps its tag so unwritten bytes stay unreadable and address bytes keep
+;; provenance, and a call-clobbered dead spill ('clob) always stays 'clob.
 (def xav-taint-store-loop ((slot i64) (end-slot i64) (lo i64) (hi i64) (rslots xai-rslots-map)) -> xai-rslots-map
   (if (fx> slot end-slot)
     rslots
     (xav-taint-store-loop (fx+ slot 8) end-slot lo hi
       (let ((tag (xav-rs-get rslots slot)))
-        (if (or (eq tag 'clob) (and (or (fx< slot lo) (fx> (fx+ slot 8) hi)) (eq tag 'uninit)))
+        (if (or (eq tag 'clob)
+                (and (or (fx< slot lo) (fx> (fx+ slot 8) hi)) (or (eq tag 'uninit) (eq tag 'adr))))
           rslots
           (xav-rs-put rslots slot t))))))
 
@@ -647,14 +650,16 @@
       rslots
       (xav-taint-store-loop (xav-align-down-8 lo) (xav-align-down-8 (fx- ahi 1)) lo hi rslots))))
 
-;; Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-;; slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
+;; Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); `'clob` dead
+;; spills and `'adr` address spills always keep their tag across slot reuse, and with KEEP-RAW plain raw slots stay raw.
 (def xav-uninit-range-loop (off end rslots keep-raw)
   (if (fx< off end)
     rslots
     (xav-uninit-range-loop (fx- off 8) end
       (let ((tag (xav-rs-get rslots off)))
-        (if (or (eq tag 'clob) (and keep-raw (eq tag t))) rslots (xav-rs-put rslots off 'uninit)))
+        (if (or (eq tag 'clob) (eq tag 'adr) (and keep-raw (eq tag t)))
+          rslots
+          (xav-rs-put rslots off 'uninit)))
       keep-raw)))
 
 ;; Value kind of an 8-byte load from the frame slot at rbp offset ROFF (tracked when 8-aligned and <= TOP): 'nfx is a
@@ -671,7 +676,7 @@
     (t
      (let ((rtag (xav-rs-get rslots roff)))
        (cond
-         ((or (eq rtag 'nfx) (eq rtag 'fx)) 1)
+         ((or (eq rtag 'nfx) (eq rtag 'nfx-nil) (eq rtag 'fx)) 1)
          ((eq rtag 'uninit) (if gc-p 2 3))
          ((not (null rtag)) 2)
          (gc-p 1)
@@ -888,7 +893,9 @@
              (let ((roff (fx+ (fx+ be off) 8)))
                (values (xav-vk-set vk dst (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)))
                        rslots
-                       (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (xav-rs-get rslots roff) 'nfx))))))
+                       (xav-nfx-put nfx dst
+                         (and (fx= (fxand roff 7) 0)
+                              (let ((rt (xav-rs-get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil))))))))
             ((numberp be)
              ;; Outside a frame, every rsp/rbp/fp-copy load is raw (2): unframed stack slots are not tracked in rslots
              ;; and may hold saved rbp, the return address, or unframed raw pushes/writes.
@@ -963,7 +970,8 @@
                     ((numberp be) 2)
                     (t 3)))
               (dk (if (fx= op 74) (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
-              (ln (and fp (fx= (fxand roff 7) 0) (eq (xav-rs-get rslots roff) 'nfx)))
+              (ln (and fp (fx= (fxand roff 7) 0)
+                       (let ((rt (xav-rs-get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil)))))
               (dnfx (if (fx= op 74) (or ln (xav-nfx-p nfx 0)) ln))
               (nrslots (if fp (xav-taint-store-range roff (fx+ roff 8) rslots) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))

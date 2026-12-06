@@ -1755,11 +1755,15 @@
      t)
     (t (xa-gtyp-or-nil-ok-p (cdr ms)))))
 
-;; Tests whether any member of a closed union is statically known not to be a vector-like value, so an
-;; un-narrowed union never reaches `vec-ref` / `vec-set`.
+;; Tests whether any member of a closed union is statically known not to be a vector-like value (including an
+;; unrefined or non-vec rigid `("tp" ...)` parameter), so an un-narrowed union never reaches `vec-ref` / `vec-set`.
 (def xa-gtyp-or-non-vec-p (ms)
   (cond
     ((null ms) nil)
+    ((and (pairp (car ms)) (equal (car (car ms)) "tp")
+          (not (xa-gtyp-vec-tp-p (car ms)))
+          (not (and (stringp (xa-gtyp-tp-ref-kind (car ms))) (xa-typ-is-struct-p (xa-gtyp-tp-ref-kind (car ms))))))
+     t)
     ((let ((k (xa-gtyp-member-kind (car ms))))
        (and (not (null k)) (null (xa-str-in k "vec" "tuple" "struct"))))
      t)
@@ -1792,6 +1796,11 @@
 (def xa-gtyp-or-non-idx-p (ms)
   (cond
     ((null ms) nil)
+    ((and (pairp (car ms)) (equal (car (car ms)) "tp")
+          (not (xa-str-in (xa-gtyp-tp-ref-kind (car ms))
+                 "vec" "str" "pair" "nil" "slice" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))
+          (not (and (stringp (xa-gtyp-tp-ref-kind (car ms))) (xa-typ-is-struct-p (xa-gtyp-tp-ref-kind (car ms))))))
+     t)
     ((let ((k (xa-gtyp-member-kind (car ms))))
        (and (not (null k))
          (null (xa-str-in k "str" "vec" "tuple" "struct" "list" "pair" "slice"
@@ -2345,7 +2354,7 @@
         ((stringp d) (xa-gtyp-fmt-cont-n (if (xa-sym-lit-p d) (xa-sym-disp d) d) subst kstk n1))
         ((and (pairp d) (equal (car d) "uv")) (xa-gtyp-fmt-cont-n "?" subst kstk n1))
         ((and (pairp d) (equal (car d) "tp"))
-         (xa-gtyp-fmt-cont-n (nth 1 d) subst kstk n1))
+         (xa-gtyp-fmt-cont-n (xa-gtyp-tp-fmt-name (nth 1 d)) subst kstk n1))
         ((and (pairp d) (equal (car d) "h"))
          (xa-gtyp-fmt-cont-n (cat (nth 1 d) " (heterogeneous)") subst kstk n1))
         ((and (pairp d) (equal (car d) "values"))

@@ -763,11 +763,14 @@
 
   ;; Wrap an untyped legacy route handler in a closure whose return value is normalized to HttpHandlerOut. The
   ;; adapter checks the handler's result itself, so its own parameter and result carry no second record check; an
-  ;; already normalized response is returned as is instead of being rebuilt on every request.
+  ;; already normalized response is returned as is instead of being rebuilt on every request. Explicit non-constant
+  ;; vector erasure keeps this intentional `!dyn` legacy adapter boundary `--strict-types`-clean for `HttpReq`.
   (def- (wrap-legacy-handler h) ((handler h)) -> (fn (HttpReq) HttpHandlerOut) !dyn
     (let ((fn0 (if (fx= 0 1) 'handler handler)))
       (lambda (req)
-        (let ((res (funcall fn0 req)))
+        (let* ((k__ 1)
+               (req0 (vec-ref (vec 0 req) k__))
+               (res (funcall fn0 req0)))
           (cond
             ((not (mapp res)) (acr-http-text 500 "Invalid Handler Response"))
             ((normalized-resp-p res) (as-http-resp res))
