@@ -3877,6 +3877,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("fmov-di"):
     case sym("align8"):
     case sym("align16"):
+    case sym("align32"):
     case sym("zeros"):
     case sym("bytes"):
     case sym("u64"):
@@ -4377,6 +4378,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("fmov-di"):
       case sym("align8"):
       case sym("align16"):
+      case sym("align32"):
       case sym("zeros"):
       case sym("bytes"):
       case sym("u64"):

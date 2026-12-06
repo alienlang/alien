@@ -588,7 +588,22 @@ pub fn xa_be_x64_emit_alu_gpr(rr_op: Val, ri_op: Val, dst_xloc: Val, op_a0: Val,
     } else {
         None
     };
-    if ((rr_op == 24) &&
+    if ((rr_op == 26) &&
+        al_truthy(&(xa_be_x64_w64_p(dty))) &&
+        al_eq(xa_air_v_op_tag(op_b), sym("imm-i")) &&
+        (xa_air_v_op_arg1(op_b) == 4294967295)) {
+        let r_d = (if (dg >= 0) { dg } else { 11 });
+        if (ag >= 0) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![56, r_d, ag], __th_1);
+            xa_be_x64_store_gpr(dst_xloc, r_d, __th_2)
+        } else {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(op_a, r_d, loc_map, vmap, fr, None, data_map, __th_1);
+            let __th_3 = xa_be_x64_emit(vec![56, r_d, r_d], __th_2);
+            xa_be_x64_store_gpr(dst_xloc, r_d, __th_3)
+        }
+    } else if ((rr_op == 24) &&
         al_eq(xa_air_v_op_tag(op_a), sym("imm-i")) &&
         (xa_air_v_op_arg1(op_a) == 0) &&
         al_truthy(&(b_var_p))) {

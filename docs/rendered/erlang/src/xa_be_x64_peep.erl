@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/3, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_label_info_ex/5, xa_be_x64_peep_label_info/3, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_copy_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_record_edge/4, xa_be_x64_peep_al_has_const_p/2, xa_be_x64_peep_al_del_const_loop/3, xa_be_x64_peep_al_del_const/3, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5]).
+-export([xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/3, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_label_info_ex/5, xa_be_x64_peep_label_info/3, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_copy_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_record_edge/4, xa_be_x64_peep_al_has_const_p/2, xa_be_x64_peep_al_del_const_loop/3, xa_be_x64_peep_al_del_const/3, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5]).
 
 %% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
 xa_be_x64_peep_al_get(K, Al) ->
@@ -1983,61 +1983,21 @@ xa_be_x64_peep_run_ex_tail(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM
                     al_cons(Ins, Acc)
                 )
         end;
-        145 -> case ((al_car(al_cdr(Ins)) =:= 8) andalso
-            (al_nth(2, Ins) =:= al_nth(3, Ins)) andalso
-            (is_list(R1) andalso R1 =/= []) andalso
-            (al_car(al_car(R1)) =:= 31) andalso
-            (al_nth(1, al_car(R1)) =:= al_nth(2, Ins)) andalso
-            (al_nth(2, al_car(R1)) =:= 255)) of
-            true ->
-                xa_be_x64_peep_run_ex(
-                    R1,
-                    RefM,
-                    SafeSlotMin,
-                    HasJtblP,
-                    CopyM,
-                    AndM,
-                    SlotM,
-                    ConstM,
-                    LastFlags,
-                    BackM,
-                    EdgeCm,
-                    Acc
-                );
-            false ->
-                D_1 = al_nth(2, Ins),
-                Cm1_5 = case (CopyM =:= nil orelse CopyM =:= []) of
-                    true -> nil;
-                    false -> xa_be_x64_peep_al_del_copy(D_1, CopyM, nil)
-                end,
-                Am1_5 = case (AndM =:= nil orelse AndM =:= []) of
-                    true -> nil;
-                    false -> xa_be_x64_peep_al_del_and(D_1, AndM, nil)
-                end,
-                Sm1_6 = case (SlotM =:= nil orelse SlotM =:= []) of
-                    true -> nil;
-                    false -> xa_be_x64_peep_al_del_slot_reg(D_1, SlotM, nil)
-                end,
-                Km1_6 = case (ConstM =:= nil orelse ConstM =:= []) of
-                    true -> nil;
-                    false -> xa_be_x64_peep_al_del_const(D_1, ConstM, nil)
-                end,
-                Lf1_4 = xa_be_x64_peep_flags_on_def(LastFlags, D_1),
-                xa_be_x64_peep_run_ex(
-                    R1,
-                    RefM,
-                    SafeSlotMin,
-                    HasJtblP,
-                    Cm1_5,
-                    Am1_5,
-                    Sm1_6,
-                    Km1_6,
-                    Lf1_4,
-                    BackM,
-                    EdgeCm,
-                    al_cons(Ins, Acc)
-                )
-        end;
+        145 -> xa_be_x64_peep_arm_145(
+            Ins,
+            R1,
+            RefM,
+            SafeSlotMin,
+            HasJtblP,
+            CopyM,
+            AndM,
+            SlotM,
+            ConstM,
+            LastFlags,
+            BackM,
+            EdgeCm,
+            Acc
+        );
         _ -> xa_be_x64_peep_run_ex_tail_b(
             Ins,
             Op,
@@ -2054,6 +2014,438 @@ xa_be_x64_peep_run_ex_tail(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM
             EdgeCm,
             Acc
         )
+    end.
+
+%% Sign-extend an integer immediate `v` to sub-64-bit AIR width `wty` ("i8"/"i16"/"i32"), matching `movsx`
+%% (normalizes negative `mod` remainders so negative fixnums and BigInts match 2's-complement bit truncation).
+xa_be_x64_fold_trunc_imm(V, Wty) ->
+    case (Wty =:= "i8") of
+        true -> B = al_mod(V, 256),
+        U = case (B < 0) of
+            true -> (B + 256);
+            false -> B
+        end,
+        case (U >= 128) of
+            true -> (U - 256);
+            false -> U
+        end;
+        false -> case (Wty =:= "i16") of
+            true -> B_1 = al_mod(V, 65536),
+            U_1 = case (B_1 < 0) of
+                true -> (B_1 + 65536);
+                false -> B_1
+            end,
+            case (U_1 >= 32768) of
+                true -> (U_1 - 65536);
+                false -> U_1
+            end;
+            false -> case (Wty =:= "i32") of
+                true -> B_2 = al_mod(V, 4294967296),
+                U_2 = case (B_2 < 0) of
+                    true -> (B_2 + 4294967296);
+                    false -> B_2
+                end,
+                case (U_2 >= 2147483648) of
+                    true -> (U_2 - 4294967296);
+                    false -> U_2
+                end;
+                false -> V
+            end
+        end
+    end.
+
+%% True when `op` is a narrow memory store whose width (8/16/32) is at most `w`, so it only reads the low bits.
+% local
+xa_be_x64_peep_narrow_store_p(Op, W) ->
+    (((Op =:= 39) andalso (W >= 8)) orelse
+        ((Op =:= 144) andalso (W >= 16)) orelse
+        ((Op =:= 136) andalso (W >= 32))).
+
+%% True when GPR `d` is neither a multi-value return register (rax/rcx/rdx/r8) nor callee-saved/frame/stack reg.
+% local
+xa_be_x64_peep_dead_at_ret_p(D) ->
+    ((not (D =:= 0)) andalso
+        (not (D =:= 1)) andalso
+        (not (D =:= 2)) andalso
+        (not (D =:= 8)) andalso
+        (not (D =:= 3)) andalso
+        (not (D =:= 4)) andalso
+        (not (D =:= 5)) andalso
+        (not (D =:= 12)) andalso
+        (not (D =:= 13)) andalso
+        (not (D =:= 14)) andalso
+        (not (D =:= 15))).
+
+%% True when GPR `d` is immediately dead (overwritten without being read, or function returns with d dead) in `xs`.
+% local
+% -spec xa_be_x64_peep_dead_after_p(any(), any(), integer()) -> any().
+xa_be_x64_peep_dead_after_p(D, Xs, Fuel) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Fuel =< 0)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case (Op =:= 21) of
+                true -> xa_be_x64_peep_dead_at_ret_p(D);
+                false -> case (Op =:= 4) of
+                    true -> case (al_car(al_cdr(Ins)) =:= D) of
+                        true -> true;
+                        false -> xa_be_x64_peep_dead_after_p(D, al_cdr(Xs), al_wrap((Fuel - 1)))
+                    end;
+                    false -> case (((Op =:= 27) orelse (Op =:= 163)) andalso (al_car(al_cdr(Ins)) =:= al_nth(2, Ins))) of
+                        true -> case (al_car(al_cdr(Ins)) =:= D) of
+                            true -> true;
+                            false -> xa_be_x64_peep_dead_after_p(D, al_cdr(Xs), al_wrap((Fuel - 1)))
+                        end;
+                        false -> case ((Op =:= 1) andalso (al_car(al_cdr(Ins)) =:= D) andalso (not (al_nth(2, Ins) =:= D))) of
+                            true -> true;
+                            false -> case ((Op =:= 14) andalso (al_car(al_cdr(Ins)) =:= D) andalso (not (al_nth(2, Ins) =:= D))) of
+                                true -> true;
+                                false -> case ((Op =:= 148) andalso
+                                    (al_car(al_cdr(Ins)) =:= D) andalso
+                                    (not (al_nth(2, Ins) =:= D)) andalso
+                                    (not (al_nth(3, Ins) =:= D))) of
+                                    true -> true;
+                                    false -> case ((Op =:= 39) orelse (Op =:= 136) orelse (Op =:= 144) orelse (Op =:= 3)) of
+                                        true -> case ((al_car(al_cdr(Ins)) =:= D) orelse (al_nth(3, Ins) =:= D)) of
+                                            true -> nil;
+                                            false -> xa_be_x64_peep_dead_after_p(D, al_cdr(Xs), al_wrap((Fuel - 1)))
+                                        end;
+                                        false -> case (Op =:= 150) of
+                                            true -> xa_be_x64_peep_dead_after_p(D, al_cdr(Xs), al_wrap((Fuel - 1)));
+                                            false -> case (Op =:= 142) of
+                                                true -> case (al_car(al_cdr(Ins)) =:= D) of
+                                                    true -> nil;
+                                                    false -> xa_be_x64_peep_dead_after_p(D, al_cdr(Xs), al_wrap((Fuel - 1)))
+                                                end;
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Try to eliminate `(189 d s)` + `(1 r d)` (e.g. `tzcnt rsi, rcx; mov rcx, rsi`) by targeting `r` directly and
+%% substituting straight-line uses of `d` -> `r` until `d` dies (ret/overwrite) before `r` is modified.
+%% Returns the rewritten tail `(cons (list 189 r s) rest')` or nil.
+% local
+% -spec xa_be_x64_peep_tzcnt_coal(any(), any(), any(), any(), integer(), any()) -> any().
+xa_be_x64_peep_tzcnt_coal(D, S, R, Rest, Fuel, Acc) ->
+    case ((Rest =:= nil orelse Rest =:= []) orelse (Fuel =< 0)) of
+        true -> nil;
+        false -> Ins = al_car(Rest),
+        Op = al_car(Ins),
+        case ((Op =:= 21) andalso al_truthy(xa_be_x64_peep_dead_at_ret_p(D))) of
+            true -> xa_rev_prepend(al_cons(Ins, Acc), al_cdr(Rest));
+            false -> case ((Op =:= 0) orelse
+                (Op =:= 5) orelse
+                (Op =:= 6) orelse
+                (Op =:= 7) orelse
+                (Op =:= 8) orelse
+                (Op =:= 9) orelse
+                (Op =:= 59) orelse
+                (Op =:= 60)) of
+                true -> nil;
+                false -> case ((Op =:= 4) andalso (not (al_car(al_cdr(Ins)) =:= R))) of
+                    true -> case (al_car(al_cdr(Ins)) =:= D) of
+                        true -> xa_rev_prepend(Acc, Rest);
+                        false -> xa_be_x64_peep_tzcnt_coal(D, S, R, al_cdr(Rest), al_wrap((Fuel - 1)), al_cons(Ins, Acc))
+                    end;
+                    false -> case (((Op =:= 57) orelse (Op =:= 58) orelse (Op =:= 67)) andalso
+                        (not (D =:= 1)) andalso
+                        (not (R =:= 1)) andalso
+                        (not (al_car(al_cdr(Ins)) =:= R)) andalso
+                        (not (al_car(al_cdr(Ins)) =:= D))) of
+                        true -> xa_be_x64_peep_tzcnt_coal(D, S, R, al_cdr(Rest), al_wrap((Fuel - 1)), al_cons(Ins, Acc));
+                        false -> case (((Op =:= 34) orelse (Op =:= 35) orelse (Op =:= 36) orelse (Op =:= 11) orelse (Op =:= 12)) andalso
+                            (not (al_car(al_cdr(Ins)) =:= R)) andalso
+                            (not (al_car(al_cdr(Ins)) =:= D))) of
+                            true -> xa_be_x64_peep_tzcnt_coal(D, S, R, al_cdr(Rest), al_wrap((Fuel - 1)), al_cons(Ins, Acc));
+                            false -> case ((Op =:= 1) andalso (not (al_car(al_cdr(Ins)) =:= R)) andalso (not (al_car(al_cdr(Ins)) =:= D))) of
+                                true -> S2 = case (al_nth(2, Ins) =:= D) of
+                                    true -> R;
+                                    false -> al_nth(2, Ins)
+                                end,
+                                xa_be_x64_peep_tzcnt_coal(
+                                    D,
+                                    S,
+                                    R,
+                                    al_cdr(Rest),
+                                    al_wrap((Fuel - 1)),
+                                    al_cons([1, al_car(al_cdr(Ins)), S2], Acc)
+                                );
+                                false -> case (((Op =:= 23) orelse (Op =:= 24) orelse (Op =:= 25) orelse (Op =:= 26) orelse (Op =:= 27)) andalso
+                                    (not (al_car(al_cdr(Ins)) =:= R)) andalso
+                                    (not (al_car(al_cdr(Ins)) =:= D))) of
+                                    true -> S2_1 = case (al_nth(2, Ins) =:= D) of
+                                        true -> R;
+                                        false -> al_nth(2, Ins)
+                                    end,
+                                    xa_be_x64_peep_tzcnt_coal(
+                                        D,
+                                        S,
+                                        R,
+                                        al_cdr(Rest),
+                                        al_wrap((Fuel - 1)),
+                                        al_cons([Op, al_car(al_cdr(Ins)), S2_1], Acc)
+                                    );
+                                    false -> case (((Op =:= 188) orelse (Op =:= 45)) andalso
+                                        (not (al_nth(1, Ins) =:= D)) andalso
+                                        (not (al_nth(2, Ins) =:= D))) of
+                                        true -> Sv = case (al_nth(3, Ins) =:= D) of
+                                            true -> R;
+                                            false -> al_nth(3, Ins)
+                                        end,
+                                        Nins = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Ins))))) of
+                                            true -> [Op, al_nth(1, Ins), al_nth(2, Ins), Sv, al_nth(4, Ins)];
+                                            false -> [Op, al_nth(1, Ins), al_nth(2, Ins), Sv]
+                                        end,
+                                        xa_be_x64_peep_tzcnt_coal(D, S, R, al_cdr(Rest), al_wrap((Fuel - 1)), al_cons(Nins, Acc));
+                                        false -> case ((Op =:= 148) andalso
+                                            (not (al_car(al_cdr(Ins)) =:= R)) andalso
+                                            (not (al_car(al_cdr(Ins)) =:= D))) of
+                                            true -> B = case (al_nth(2, Ins) =:= D) of
+                                                true -> R;
+                                                false -> al_nth(2, Ins)
+                                            end,
+                                            Ix = case (al_nth(3, Ins) =:= D) of
+                                                true -> R;
+                                                false -> al_nth(3, Ins)
+                                            end,
+                                            case (Ix =:= 4) of
+                                                true -> nil;
+                                                false ->
+                                                    xa_be_x64_peep_tzcnt_coal(
+                                                        D,
+                                                        S,
+                                                        R,
+                                                        al_cdr(Rest),
+                                                        al_wrap((Fuel - 1)),
+                                                        al_cons([148, al_car(al_cdr(Ins)), B, Ix, al_nth(4, Ins), al_nth(5, Ins)], Acc)
+                                                    )
+                                            end;
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% `(145 w d s)` arm: drop redundant movsx before narrow stores (or 8-bit `and 255`) by forwarding `s` directly.
+xa_be_x64_peep_arm_145(Ins, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, ConstM, LastFlags, BackM, EdgeCm, Acc) ->
+    W = al_car(al_cdr(Ins)),
+    D = al_nth(2, Ins),
+    S = al_nth(3, Ins),
+    case ((W =:= 8) andalso
+        (D =:= S) andalso
+        (is_list(R1) andalso R1 =/= []) andalso
+        (al_car(al_car(R1)) =:= 31) andalso
+        (al_nth(1, al_car(R1)) =:= D) andalso
+        (al_nth(2, al_car(R1)) =:= 255)) of
+        true -> xa_be_x64_peep_run_ex(
+            R1,
+            RefM,
+            SafeSlotMin,
+            HasJtblP,
+            CopyM,
+            AndM,
+            SlotM,
+            ConstM,
+            LastFlags,
+            BackM,
+            EdgeCm,
+            Acc
+        );
+        false -> case ((is_list(R1) andalso R1 =/= []) andalso
+            (not (S =:= 4)) andalso
+            (not (S =:= 5)) andalso
+            al_truthy(xa_be_x64_peep_narrow_store_p(al_car(al_car(R1)), W)) andalso
+            (al_nth(3, al_car(R1)) =:= D) andalso
+            (not (al_nth(1, al_car(R1)) =:= D))) of
+            true -> StIns = al_car(R1),
+            Nst = [al_car(StIns), al_nth(1, StIns), al_nth(2, StIns), S],
+            case al_truthy(xa_be_x64_peep_dead_after_p(D, al_cdr(R1), 4)) of
+                true ->
+                    xa_be_x64_peep_run_ex(
+                        al_cons(Nst, al_cdr(R1)),
+                        RefM,
+                        SafeSlotMin,
+                        HasJtblP,
+                        CopyM,
+                        AndM,
+                        SlotM,
+                        ConstM,
+                        LastFlags,
+                        BackM,
+                        EdgeCm,
+                        Acc
+                    );
+                false ->
+                    Cm1 = case (CopyM =:= nil orelse CopyM =:= []) of
+                        true -> nil;
+                        false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                    end,
+                    Am1 = case (AndM =:= nil orelse AndM =:= []) of
+                        true -> nil;
+                        false -> xa_be_x64_peep_al_del_and(D, AndM, nil)
+                    end,
+                    Sm1 = case (SlotM =:= nil orelse SlotM =:= []) of
+                        true -> nil;
+                        false -> xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil)
+                    end,
+                    Km1 = case (ConstM =:= nil orelse ConstM =:= []) of
+                        true -> nil;
+                        false -> xa_be_x64_peep_al_del_const(D, ConstM, nil)
+                    end,
+                    Lf1 = xa_be_x64_peep_flags_on_def(LastFlags, D),
+                    xa_be_x64_peep_run_ex(
+                        al_cons(Nst, al_cdr(R1)),
+                        RefM,
+                        SafeSlotMin,
+                        HasJtblP,
+                        Cm1,
+                        Am1,
+                        Sm1,
+                        Km1,
+                        Lf1,
+                        BackM,
+                        EdgeCm,
+                        al_cons(Ins, Acc)
+                    )
+            end;
+            false -> Cm1_1 = case (CopyM =:= nil orelse CopyM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+            end,
+            Am1_1 = case (AndM =:= nil orelse AndM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_and(D, AndM, nil)
+            end,
+            Sm1_1 = case (SlotM =:= nil orelse SlotM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil)
+            end,
+            Km1_1 = case (ConstM =:= nil orelse ConstM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_const(D, ConstM, nil)
+            end,
+            Lf1_1 = xa_be_x64_peep_flags_on_def(LastFlags, D),
+            xa_be_x64_peep_run_ex(
+                R1,
+                RefM,
+                SafeSlotMin,
+                HasJtblP,
+                Cm1_1,
+                Am1_1,
+                Sm1_1,
+                Km1_1,
+                Lf1_1,
+                BackM,
+                EdgeCm,
+                al_cons(Ins, Acc)
+            )
+        end
+    end.
+
+%% `(189 d s)` arm: coalesce `(189 d s)` + `(1 r d)` into `(189 r s)` when `d` dies before `r` changes.
+xa_be_x64_peep_arm_189(Ins, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, ConstM, LastFlags, BackM, EdgeCm, Acc) ->
+    D = al_car(al_cdr(Ins)),
+    S = al_nth(2, Ins),
+    Coal = case ((is_list(R1) andalso R1 =/= []) andalso
+        (al_car(al_car(R1)) =:= 1) andalso
+        (al_nth(2, al_car(R1)) =:= D) andalso
+        al_truthy(begin
+            R = al_car(al_cdr(al_car(R1))),
+            ((not (R =:= D)) andalso (not (R =:= 4)) andalso (not (R =:= 5)))
+        end)) of
+        true -> xa_be_x64_peep_tzcnt_coal(D, S, al_car(al_cdr(al_car(R1))), al_cdr(R1), 12, nil);
+        false -> nil
+    end,
+    case (not (Coal =:= nil orelse Coal =:= [])) of
+        true ->
+            R_1 = al_car(al_cdr(al_car(R1))),
+            Acc0 = case ((is_list(Acc) andalso Acc =/= []) andalso
+                (al_car(al_car(Acc)) =:= 163) andalso
+                (al_car(al_cdr(al_car(Acc))) =:= D) andalso
+                (al_nth(2, al_car(Acc)) =:= D)) of
+                true -> al_cdr(Acc);
+                false -> Acc
+            end,
+            Acc1 = case (R_1 =:= S) of
+                true -> Acc0;
+                false -> al_cons([163, R_1, R_1], Acc0)
+            end,
+            Cm1 = case (CopyM =:= nil orelse CopyM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_copy(R_1, xa_be_x64_peep_al_del_copy(D, CopyM, nil), nil)
+            end,
+            Am1 = case (AndM =:= nil orelse AndM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_and(R_1, xa_be_x64_peep_al_del_and(D, AndM, nil), nil)
+            end,
+            Sm1 = case (SlotM =:= nil orelse SlotM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_slot_reg(R_1, xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil), nil)
+            end,
+            Km1 = case (ConstM =:= nil orelse ConstM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_const(R_1, xa_be_x64_peep_al_del_const(D, ConstM, nil), nil)
+            end,
+            xa_be_x64_peep_run_ex(
+                Coal,
+                RefM,
+                SafeSlotMin,
+                HasJtblP,
+                Cm1,
+                Am1,
+                Sm1,
+                Km1,
+                nil,
+                BackM,
+                EdgeCm,
+                al_cons([189, R_1, S], Acc1)
+            );
+        false ->
+            Cm1_1 = case (CopyM =:= nil orelse CopyM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+            end,
+            Am1_1 = case (AndM =:= nil orelse AndM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_and(D, AndM, nil)
+            end,
+            Sm1_1 = case (SlotM =:= nil orelse SlotM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil)
+            end,
+            Km1_1 = case (ConstM =:= nil orelse ConstM =:= []) of
+                true -> nil;
+                false -> xa_be_x64_peep_al_del_const(D, ConstM, nil)
+            end,
+            xa_be_x64_peep_run_ex(
+                R1,
+                RefM,
+                SafeSlotMin,
+                HasJtblP,
+                Cm1_1,
+                Am1_1,
+                Sm1_1,
+                Km1_1,
+                nil,
+                BackM,
+                EdgeCm,
+                al_cons(Ins, Acc)
+            )
     end.
 
 %% Continuation of `xa-be-x64-peep-run-ex-tail`: remaining opcode arms.
@@ -2596,7 +2988,22 @@ xa_be_x64_peep_run_ex_tail_b(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, An
                     al_cons(Ins, Acc)
                 )
         end;
-        AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 29; AlCase_7 =:= 30; AlCase_7 =:= 34; AlCase_7 =:= 35; AlCase_7 =:= 36; AlCase_7 =:= 37; AlCase_7 =:= 57; AlCase_7 =:= 58; AlCase_7 =:= 61; AlCase_7 =:= 62; AlCase_7 =:= 67; AlCase_7 =:= 69; AlCase_7 =:= 78; AlCase_7 =:= 189; AlCase_7 =:= 137; AlCase_7 =:= 183; AlCase_7 =:= 138; AlCase_7 =:= 139; AlCase_7 =:= 163 -> D_5 = al_car(al_cdr(Ins)),
+        189 -> xa_be_x64_peep_arm_189(
+            Ins,
+            R1,
+            RefM,
+            SafeSlotMin,
+            HasJtblP,
+            CopyM,
+            AndM,
+            SlotM,
+            ConstM,
+            LastFlags,
+            BackM,
+            EdgeCm,
+            Acc
+        );
+        AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 29; AlCase_7 =:= 30; AlCase_7 =:= 34; AlCase_7 =:= 35; AlCase_7 =:= 36; AlCase_7 =:= 37; AlCase_7 =:= 57; AlCase_7 =:= 58; AlCase_7 =:= 61; AlCase_7 =:= 62; AlCase_7 =:= 67; AlCase_7 =:= 69; AlCase_7 =:= 78; AlCase_7 =:= 137; AlCase_7 =:= 183; AlCase_7 =:= 138; AlCase_7 =:= 139; AlCase_7 =:= 163 -> D_5 = al_car(al_cdr(Ins)),
         Cm1_6 = case (CopyM =:= nil orelse CopyM =:= []) of
             true -> nil;
             false -> xa_be_x64_peep_al_del_copy(D_5, CopyM, nil)
@@ -2859,12 +3266,41 @@ xa_be_x64_peep_arm_1(Ins, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, C
                 EdgeCm,
                 Acc
             );
-            false -> case ((not (D =:= 4)) andalso
+            false -> case ((S =:= 11) andalso
+                (not (D =:= 4)) andalso
                 (not (D =:= 5)) andalso
+                (not (D =:= 11)) andalso
                 (is_list(R1) andalso R1 =/= []) andalso
-                al_truthy(xa_be_x64_peep_overwrites_gpr_p(al_car(R1), D))) of
-                true -> xa_be_x64_peep_run_ex(
-                    R1,
+                (al_car(al_car(R1)) =:= 33) andalso
+                (al_nth(1, al_car(R1)) =:= D) andalso
+                al_pairp(al_cdr(R1)) andalso
+                (al_car(al_car(al_cdr(R1))) =:= 190) andalso
+                al_truthy(begin
+                    Rmw = al_car(al_cdr(R1)),
+                    case (al_nth(3, Rmw) =:= D) of
+                        true ->
+                            case (not (al_nth(1, Rmw) =:= 11)) of
+                                true ->
+                                    case (not (al_nth(2, Rmw) =:= 11)) of
+                                        true ->
+                                            case al_truthy(xa_be_x64_peep_dead_after_p(D, al_cdr(al_cdr(R1)), 6)) of
+                                                true ->
+                                                    xa_be_x64_peep_dead_after_p(11, al_cdr(al_cdr(R1)), 6);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+                end)) of
+                true -> XorI = al_car(R1),
+                Rmw_1 = al_car(al_cdr(R1)),
+                Nxor = [33, 11, al_nth(2, XorI)],
+                Nrmw = [190, al_nth(1, Rmw_1), al_nth(2, Rmw_1), 11, al_nth(4, Rmw_1), al_nth(5, Rmw_1)],
+                xa_be_x64_peep_run_ex(
+                    [Nxor | al_cons(Nrmw, al_cdr(al_cdr(R1)))],
                     RefM,
                     SafeSlotMin,
                     HasJtblP,
@@ -2877,113 +3313,112 @@ xa_be_x64_peep_arm_1(Ins, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, C
                     EdgeCm,
                     Acc
                 );
-                false -> case ((is_list(R1) andalso R1 =/= []) andalso
-                    (al_car(al_car(R1)) =:= 31) andalso
-                    (al_nth(1, al_car(R1)) =:= D)) of
-                    true -> Ins1 = al_car(R1),
-                    Imm = al_nth(2, Ins1),
-                    R2 = al_cdr(R1),
-                    CurAnd = case (AndM =:= nil orelse AndM =:= []) of
-                        true -> nil;
-                        false -> xa_be_x64_peep_al_get(D, AndM)
-                    end,
-                    NextCmpP = case (not (CurAnd =:= nil orelse CurAnd =:= [])) of
-                        true ->
-                            case (al_car(CurAnd) =:= S) of
-                                true ->
-                                    case (al_cdr(CurAnd) =:= Imm) of
-                                        true ->
-                                            case (is_list(R2) andalso R2 =/= []) of
-                                                true ->
-                                                    begin
-                                                        Op2 = al_car(al_car(R2)),
-                                                        (((Op2 =:= 10) andalso (al_nth(1, al_car(R2)) =:= D)) orelse
-                                                            ((Op2 =:= 22) andalso ((al_nth(1, al_car(R2)) =:= D) orelse (al_nth(2, al_car(R2)) =:= D))))
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end,
-                    case al_truthy(NextCmpP) of
-                        true ->
-                            xa_be_x64_peep_run_ex(
-                                R2,
-                                RefM,
-                                SafeSlotMin,
-                                HasJtblP,
-                                CopyM,
-                                AndM,
-                                SlotM,
-                                ConstM,
-                                nil,
-                                BackM,
-                                EdgeCm,
-                                Acc
-                            );
-                        false ->
-                            Cm1 = case (CopyM =:= nil orelse CopyM =:= []) of
-                                true -> nil;
-                                false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
-                            end,
-                            Am1 = al_cons([D | al_cons(S, Imm)], case (AndM =:= nil orelse AndM =:= []) of
+                false -> case ((not (D =:= 4)) andalso
+                    (not (D =:= 5)) andalso
+                    (is_list(R1) andalso R1 =/= []) andalso
+                    al_truthy(xa_be_x64_peep_overwrites_gpr_p(al_car(R1), D))) of
+                    true -> xa_be_x64_peep_run_ex(
+                        R1,
+                        RefM,
+                        SafeSlotMin,
+                        HasJtblP,
+                        CopyM,
+                        AndM,
+                        SlotM,
+                        ConstM,
+                        LastFlags,
+                        BackM,
+                        EdgeCm,
+                        Acc
+                    );
+                    false -> case ((is_list(R1) andalso R1 =/= []) andalso
+                        (al_car(al_car(R1)) =:= 31) andalso
+                        (al_nth(1, al_car(R1)) =:= D)) of
+                        true -> Ins1 = al_car(R1),
+                        Imm = al_nth(2, Ins1),
+                        R2 = al_cdr(R1),
+                        CurAnd = case (AndM =:= nil orelse AndM =:= []) of
+                            true -> nil;
+                            false -> xa_be_x64_peep_al_get(D, AndM)
+                        end,
+                        NextCmpP = case (not (CurAnd =:= nil orelse CurAnd =:= [])) of
+                            true ->
+                                case (al_car(CurAnd) =:= S) of
+                                    true ->
+                                        case (al_cdr(CurAnd) =:= Imm) of
+                                            true ->
+                                                case (is_list(R2) andalso R2 =/= []) of
+                                                    true ->
+                                                        begin
+                                                            Op2 = al_car(al_car(R2)),
+                                                            (((Op2 =:= 10) andalso (al_nth(1, al_car(R2)) =:= D)) orelse
+                                                                ((Op2 =:= 22) andalso ((al_nth(1, al_car(R2)) =:= D) orelse (al_nth(2, al_car(R2)) =:= D))))
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        case al_truthy(NextCmpP) of
+                            true ->
+                                xa_be_x64_peep_run_ex(
+                                    R2,
+                                    RefM,
+                                    SafeSlotMin,
+                                    HasJtblP,
+                                    CopyM,
+                                    AndM,
+                                    SlotM,
+                                    ConstM,
+                                    nil,
+                                    BackM,
+                                    EdgeCm,
+                                    Acc
+                                );
+                            false ->
+                                Cm1 = case (CopyM =:= nil orelse CopyM =:= []) of
+                                    true -> nil;
+                                    false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                                end,
+                                Am1 = al_cons([D | al_cons(S, Imm)], case (AndM =:= nil orelse AndM =:= []) of
     true -> nil;
     false -> xa_be_x64_peep_al_del_and(D, AndM, nil)
 end),
-                            Sm1 = case (SlotM =:= nil orelse SlotM =:= []) of
-                                true -> nil;
-                                false -> xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil)
-                            end,
-                            Km1 = case (ConstM =:= nil orelse ConstM =:= []) of
-                                true -> nil;
-                                false -> xa_be_x64_peep_al_del_const(D, ConstM, nil)
-                            end,
-                            xa_be_x64_peep_run_ex(
-                                R2,
-                                RefM,
-                                SafeSlotMin,
-                                HasJtblP,
-                                Cm1,
-                                Am1,
-                                Sm1,
-                                Km1,
-                                al_cons(logic, D),
-                                BackM,
-                                EdgeCm,
-                                [Ins1 | al_cons(Ins, Acc)]
-                            )
-                    end;
-                    false -> case ((not (CopyM =:= nil orelse CopyM =:= [])) andalso
-                        al_truthy(begin
-                            C1 = xa_be_x64_peep_al_get(D, CopyM),
-                            C2 = xa_be_x64_peep_al_get(S, CopyM),
-                            (((not (C1 =:= nil orelse C1 =:= [])) andalso (C1 =:= S)) orelse
-                                ((not (C2 =:= nil orelse C2 =:= [])) andalso (C2 =:= D)))
-                        end)) of
-                        true -> xa_be_x64_peep_run_ex(
-                            R1,
-                            RefM,
-                            SafeSlotMin,
-                            HasJtblP,
-                            CopyM,
-                            AndM,
-                            SlotM,
-                            ConstM,
-                            LastFlags,
-                            BackM,
-                            EdgeCm,
-                            Acc
-                        );
-                        false -> case ((not (D =:= 4)) andalso
-                            (not (D =:= 5)) andalso
-                            is_number(Sc) andalso
-                            al_truthy(xa_be_x64_i32_fits(Sc)) andalso
-                            (not al_truthy(xa_be_x64_peep_feeds_fx_guard_p(D, R1, 4)))) of
+                                Sm1 = case (SlotM =:= nil orelse SlotM =:= []) of
+                                    true -> nil;
+                                    false -> xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil)
+                                end,
+                                Km1 = case (ConstM =:= nil orelse ConstM =:= []) of
+                                    true -> nil;
+                                    false -> xa_be_x64_peep_al_del_const(D, ConstM, nil)
+                                end,
+                                xa_be_x64_peep_run_ex(
+                                    R2,
+                                    RefM,
+                                    SafeSlotMin,
+                                    HasJtblP,
+                                    Cm1,
+                                    Am1,
+                                    Sm1,
+                                    Km1,
+                                    al_cons(logic, D),
+                                    BackM,
+                                    EdgeCm,
+                                    [Ins1 | al_cons(Ins, Acc)]
+                                )
+                        end;
+                        false -> case ((not (CopyM =:= nil orelse CopyM =:= [])) andalso
+                            al_truthy(begin
+                                C1 = xa_be_x64_peep_al_get(D, CopyM),
+                                C2 = xa_be_x64_peep_al_get(S, CopyM),
+                                (((not (C1 =:= nil orelse C1 =:= [])) andalso (C1 =:= S)) orelse
+                                    ((not (C2 =:= nil orelse C2 =:= [])) andalso (C2 =:= D)))
+                            end)) of
                             true -> xa_be_x64_peep_run_ex(
-                                al_cons([4, D, Sc], R1),
+                                R1,
                                 RefM,
                                 SafeSlotMin,
                                 HasJtblP,
@@ -2997,139 +3432,134 @@ end),
                                 Acc
                             );
                             false -> case ((not (D =:= 4)) andalso
-                                (not (S =:= 4)) andalso
                                 (not (D =:= 5)) andalso
-                                (not (S =:= 5)) andalso
-                                (is_list(R1) andalso R1 =/= []) andalso
-                                ((al_car(al_car(R1)) =:= 11) orelse (al_car(al_car(R1)) =:= 12)) andalso
-                                (al_nth(1, al_car(R1)) =:= D) andalso
-                                al_truthy(begin
-                                    Disp = case (al_car(al_car(R1)) =:= 11) of
-                                        true -> al_nth(2, al_car(R1));
-                                        false -> al_wrap((0 - al_nth(2, al_car(R1))))
-                                    end,
-                                    case al_truthy(xa_be_x64_i32_fits(Disp)) of
-                                        true ->
-                                            xa_be_x64_peep_flags_dead_next_p(al_cdr(R1), al_cdr(RefM), 8);
-                                        false -> nil
-                                    end
-                                end)) of
-                                true -> Disp_1 = case (al_car(al_car(R1)) =:= 11) of
-                                    true -> al_nth(2, al_car(R1));
-                                    false -> al_wrap((0 - al_nth(2, al_car(R1))))
-                                end,
-                                case (Disp_1 =:= 0) of
-                                    true ->
-                                        xa_be_x64_peep_run_ex(
-                                            al_cons(Ins, al_cdr(R1)),
-                                            RefM,
-                                            SafeSlotMin,
-                                            HasJtblP,
-                                            CopyM,
-                                            AndM,
-                                            SlotM,
-                                            ConstM,
-                                            LastFlags,
-                                            BackM,
-                                            EdgeCm,
-                                            Acc
-                                        );
-                                    false ->
-                                        CmPost = case (CopyM =:= nil orelse CopyM =:= []) of
-                                            true -> nil;
-                                            false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
-                                        end,
-                                        xa_be_x64_peep_run_ex(
-                                            al_cons([14, D, S, Disp_1], al_cdr(R1)),
-                                            RefM,
-                                            SafeSlotMin,
-                                            HasJtblP,
-                                            CmPost,
-                                            AndM,
-                                            SlotM,
-                                            ConstM,
-                                            LastFlags,
-                                            BackM,
-                                            EdgeCm,
-                                            Acc
-                                        )
-                                end;
+                                is_number(Sc) andalso
+                                al_truthy(xa_be_x64_i32_fits(Sc)) andalso
+                                (not al_truthy(xa_be_x64_peep_feeds_fx_guard_p(D, R1, 4)))) of
+                                true -> xa_be_x64_peep_run_ex(
+                                    al_cons([4, D, Sc], R1),
+                                    RefM,
+                                    SafeSlotMin,
+                                    HasJtblP,
+                                    CopyM,
+                                    AndM,
+                                    SlotM,
+                                    ConstM,
+                                    LastFlags,
+                                    BackM,
+                                    EdgeCm,
+                                    Acc
+                                );
                                 false -> case ((not (D =:= 4)) andalso
                                     (not (S =:= 4)) andalso
                                     (not (D =:= 5)) andalso
                                     (not (S =:= 5)) andalso
                                     (is_list(R1) andalso R1 =/= []) andalso
-                                    (al_car(al_car(R1)) =:= 23) andalso
+                                    ((al_car(al_car(R1)) =:= 11) orelse (al_car(al_car(R1)) =:= 12)) andalso
                                     (al_nth(1, al_car(R1)) =:= D) andalso
                                     al_truthy(begin
-                                        RawR2 = al_nth(2, al_car(R1)),
-                                        CmD = case (CopyM =:= nil orelse CopyM =:= []) of
-                                            true -> nil;
-                                            false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                                        Disp = case (al_car(al_car(R1)) =:= 11) of
+                                            true -> al_nth(2, al_car(R1));
+                                            false -> al_wrap((0 - al_nth(2, al_car(R1))))
                                         end,
-                                        R2_1 = xa_be_x64_peep_copy_root(RawR2, CmD, 4),
-                                        case (not (RawR2 =:= D)) of
+                                        case al_truthy(xa_be_x64_i32_fits(Disp)) of
                                             true ->
-                                                case (not (R2_1 =:= D)) of
-                                                    true ->
-                                                        case (not (R2_1 =:= 4)) of
-                                                            true ->
-                                                                case (not (R2_1 =:= 5)) of
-                                                                    true ->
-                                                                        case ((not ((R2_1 band 7) =:= 4)) orelse (not ((S band 7) =:= 4))) of
-                                                                            true ->
-                                                                                xa_be_x64_peep_flags_dead_next_p(al_cdr(R1), al_cdr(RefM), 8);
-                                                                            false -> nil
-                                                                        end;
-                                                                    false -> nil
-                                                                end;
-                                                            false -> nil
-                                                        end;
-                                                    false -> nil
-                                                end;
+                                                xa_be_x64_peep_flags_dead_next_p(al_cdr(R1), al_cdr(RefM), 8);
                                             false -> nil
                                         end
                                     end)) of
-                                    true -> CmD_1 = case (CopyM =:= nil orelse CopyM =:= []) of
-                                        true -> nil;
-                                        false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                                    true -> Disp_1 = case (al_car(al_car(R1)) =:= 11) of
+                                        true -> al_nth(2, al_car(R1));
+                                        false -> al_wrap((0 - al_nth(2, al_car(R1))))
                                     end,
-                                    R2_2 = xa_be_x64_peep_copy_root(al_nth(2, al_car(R1)), CmD_1, 4),
-                                    Swp = ((R2_2 band 7) =:= 4),
-                                    Lb = case al_truthy(Swp) of
-                                        true -> R2_2;
-                                        false -> S
-                                    end,
-                                    Li = case al_truthy(Swp) of
-                                        true -> S;
-                                        false -> R2_2
-                                    end,
-                                    xa_be_x64_peep_run_ex(
-                                        al_cons([148, D, Lb, Li, 0, 0], al_cdr(R1)),
-                                        RefM,
-                                        SafeSlotMin,
-                                        HasJtblP,
-                                        CopyM,
-                                        AndM,
-                                        SlotM,
-                                        ConstM,
-                                        LastFlags,
-                                        BackM,
-                                        EdgeCm,
-                                        Acc
-                                    );
+                                    case (Disp_1 =:= 0) of
+                                        true ->
+                                            xa_be_x64_peep_run_ex(
+                                                al_cons(Ins, al_cdr(R1)),
+                                                RefM,
+                                                SafeSlotMin,
+                                                HasJtblP,
+                                                CopyM,
+                                                AndM,
+                                                SlotM,
+                                                ConstM,
+                                                LastFlags,
+                                                BackM,
+                                                EdgeCm,
+                                                Acc
+                                            );
+                                        false ->
+                                            CmPost = case (CopyM =:= nil orelse CopyM =:= []) of
+                                                true -> nil;
+                                                false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                                            end,
+                                            xa_be_x64_peep_run_ex(
+                                                al_cons([14, D, S, Disp_1], al_cdr(R1)),
+                                                RefM,
+                                                SafeSlotMin,
+                                                HasJtblP,
+                                                CmPost,
+                                                AndM,
+                                                SlotM,
+                                                ConstM,
+                                                LastFlags,
+                                                BackM,
+                                                EdgeCm,
+                                                Acc
+                                            )
+                                    end;
                                     false -> case ((not (D =:= 4)) andalso
                                         (not (S =:= 4)) andalso
                                         (not (D =:= 5)) andalso
                                         (not (S =:= 5)) andalso
-                                        (not ((S band 7) =:= 4)) andalso
                                         (is_list(R1) andalso R1 =/= []) andalso
-                                        (al_car(al_car(R1)) =:= 34) andalso
+                                        (al_car(al_car(R1)) =:= 23) andalso
                                         (al_nth(1, al_car(R1)) =:= D) andalso
-                                        (al_nth(2, al_car(R1)) =:= 1) andalso
-                                        al_truthy(xa_be_x64_peep_flags_dead_next_p(al_cdr(R1), al_cdr(RefM), 8))) of
-                                        true -> xa_be_x64_peep_run_ex(
-                                            al_cons([148, D, S, S, 0, 0], al_cdr(R1)),
+                                        al_truthy(begin
+                                            RawR2 = al_nth(2, al_car(R1)),
+                                            CmD = case (CopyM =:= nil orelse CopyM =:= []) of
+                                                true -> nil;
+                                                false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                                            end,
+                                            R2_1 = xa_be_x64_peep_copy_root(RawR2, CmD, 4),
+                                            case (not (RawR2 =:= D)) of
+                                                true ->
+                                                    case (not (R2_1 =:= D)) of
+                                                        true ->
+                                                            case (not (R2_1 =:= 4)) of
+                                                                true ->
+                                                                    case (not (R2_1 =:= 5)) of
+                                                                        true ->
+                                                                            case ((not ((R2_1 band 7) =:= 4)) orelse (not ((S band 7) =:= 4))) of
+                                                                                true ->
+                                                                                    xa_be_x64_peep_flags_dead_next_p(al_cdr(R1), al_cdr(RefM), 8);
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end
+                                        end)) of
+                                        true -> CmD_1 = case (CopyM =:= nil orelse CopyM =:= []) of
+                                            true -> nil;
+                                            false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                                        end,
+                                        R2_2 = xa_be_x64_peep_copy_root(al_nth(2, al_car(R1)), CmD_1, 4),
+                                        Swp = ((R2_2 band 7) =:= 4),
+                                        Lb = case al_truthy(Swp) of
+                                            true -> R2_2;
+                                            false -> S
+                                        end,
+                                        Li = case al_truthy(Swp) of
+                                            true -> S;
+                                            false -> R2_2
+                                        end,
+                                        xa_be_x64_peep_run_ex(
+                                            al_cons([148, D, Lb, Li, 0, 0], al_cdr(R1)),
                                             RefM,
                                             SafeSlotMin,
                                             HasJtblP,
@@ -3142,41 +3572,66 @@ end),
                                             EdgeCm,
                                             Acc
                                         );
-                                        false -> Cm0 = case (CopyM =:= nil orelse CopyM =:= []) of
-                                            true -> nil;
-                                            false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
-                                        end,
-                                        Cm1_1 = case ((D =:= 4) orelse (D =:= 5) orelse (S =:= 4) orelse (S =:= 5)) of
-                                            true -> Cm0;
-                                            false -> al_cons(al_cons(D, S), Cm0)
-                                        end,
-                                        Am1_1 = case (AndM =:= nil orelse AndM =:= []) of
-                                            true -> nil;
-                                            false -> xa_be_x64_peep_al_del_and(D, AndM, nil)
-                                        end,
-                                        Sm1_1 = case (SlotM =:= nil orelse SlotM =:= []) of
-                                            true -> nil;
-                                            false -> xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil)
-                                        end,
-                                        Km1_1 = case (ConstM =:= nil orelse ConstM =:= []) of
-                                            true -> nil;
-                                            false -> xa_be_x64_peep_al_del_const(D, ConstM, nil)
-                                        end,
-                                        Lf1 = xa_be_x64_peep_flags_on_def(LastFlags, D),
-                                        xa_be_x64_peep_run_ex(
-                                            R1,
-                                            RefM,
-                                            SafeSlotMin,
-                                            HasJtblP,
-                                            Cm1_1,
-                                            Am1_1,
-                                            Sm1_1,
-                                            Km1_1,
-                                            Lf1,
-                                            BackM,
-                                            EdgeCm,
-                                            al_cons(Ins, Acc)
-                                        )
+                                        false -> case ((not (D =:= 4)) andalso
+                                            (not (S =:= 4)) andalso
+                                            (not (D =:= 5)) andalso
+                                            (not (S =:= 5)) andalso
+                                            (not ((S band 7) =:= 4)) andalso
+                                            (is_list(R1) andalso R1 =/= []) andalso
+                                            (al_car(al_car(R1)) =:= 34) andalso
+                                            (al_nth(1, al_car(R1)) =:= D) andalso
+                                            (al_nth(2, al_car(R1)) =:= 1) andalso
+                                            al_truthy(xa_be_x64_peep_flags_dead_next_p(al_cdr(R1), al_cdr(RefM), 8))) of
+                                            true -> xa_be_x64_peep_run_ex(
+                                                al_cons([148, D, S, S, 0, 0], al_cdr(R1)),
+                                                RefM,
+                                                SafeSlotMin,
+                                                HasJtblP,
+                                                CopyM,
+                                                AndM,
+                                                SlotM,
+                                                ConstM,
+                                                LastFlags,
+                                                BackM,
+                                                EdgeCm,
+                                                Acc
+                                            );
+                                            false -> Cm0 = case (CopyM =:= nil orelse CopyM =:= []) of
+                                                true -> nil;
+                                                false -> xa_be_x64_peep_al_del_copy(D, CopyM, nil)
+                                            end,
+                                            Cm1_1 = case ((D =:= 4) orelse (D =:= 5) orelse (S =:= 4) orelse (S =:= 5)) of
+                                                true -> Cm0;
+                                                false -> al_cons(al_cons(D, S), Cm0)
+                                            end,
+                                            Am1_1 = case (AndM =:= nil orelse AndM =:= []) of
+                                                true -> nil;
+                                                false -> xa_be_x64_peep_al_del_and(D, AndM, nil)
+                                            end,
+                                            Sm1_1 = case (SlotM =:= nil orelse SlotM =:= []) of
+                                                true -> nil;
+                                                false -> xa_be_x64_peep_al_del_slot_reg(D, SlotM, nil)
+                                            end,
+                                            Km1_1 = case (ConstM =:= nil orelse ConstM =:= []) of
+                                                true -> nil;
+                                                false -> xa_be_x64_peep_al_del_const(D, ConstM, nil)
+                                            end,
+                                            Lf1 = xa_be_x64_peep_flags_on_def(LastFlags, D),
+                                            xa_be_x64_peep_run_ex(
+                                                R1,
+                                                RefM,
+                                                SafeSlotMin,
+                                                HasJtblP,
+                                                Cm1_1,
+                                                Am1_1,
+                                                Sm1_1,
+                                                Km1_1,
+                                                Lf1,
+                                                BackM,
+                                                EdgeCm,
+                                                al_cons(Ins, Acc)
+                                            )
+                                        end
                                     end
                                 end
                             end
@@ -4024,6 +4479,13 @@ xa_be_x64_collect_fn_arities(Blks, I, N, FnLblMap, M) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

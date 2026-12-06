@@ -85,10 +85,10 @@ xa_dump_air_lean_core(Forms, O2) ->
     ),
     Sets = xa_air_lean_label_sets(Code, #{}, #{}),
     Seed = xa_air_lean_seed_ext(maps:keys(al_car(Sets)), al_cdr(Sets), 71303168, nil),
-    Rel = xa_relax_code_chunk(Code, 176, 4194304, Seed),
+    Rel = xa_relax_code_chunk(Code, xa_elf_code_off(), 4194304, Seed),
     Tbl = al_nth(1, Rel),
     _Th1 = nil,
-    _Th2 = xa_lean_collect_ir_raw(al_nth(2, Rel), 176, 4194304, Tbl, _Th1),
+    _Th2 = xa_lean_collect_ir_raw(al_nth(2, Rel), xa_elf_code_off(), 4194304, Tbl, _Th1),
     _Th3 = lists:reverse(_Th2),
     xa_lean_format_live_ir(_Th3).
 

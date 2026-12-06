@@ -2494,7 +2494,7 @@ func xalCollectTopSyms(initSyms any, symVa any, acc any) any {
 // Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap XalIdxintmap, initSymsRev XalStrlist, rtRev []XalIdxobjpair, nonrtRev []XalIdxobjpair, isA64 bool, venCounts any) []any {
 	if (iobjs == nil) {
-		pad := xalAlignPad(curOff, 16)
+		pad := xalAlignPad(curOff, 32)
 		initOff := alWrap((curOff + pad))
 		baseInitSyms := reverse(initSymsRev)
 		topSyms := xalCollectTopSyms(baseInitSyms, symVa, nil)
@@ -2573,7 +2573,7 @@ func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap Xa
 				0,
 			}
 		} else {
-			pad := xalAlignPad(curOff, 16)
+			pad := xalAlignPad(curOff, 32)
 			objOff := alWrap((curOff + pad))
 			symVa2, err := xalRegDefs(tdefs, alWrap((4194304 + objOff)), tlen, []any{objId, "TEXT_DEF"}, symVa)
 			if alTruthy(err) {
@@ -2607,7 +2607,7 @@ func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap Xa
 	}
 }
 
-// Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
+// Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
 func xalP1TextStart(iobjs []XalIdxobjpair, isA64 bool, venCounts any) []any {
 	return xalP1Text(iobjs, 176, map[any]any{}, map[any]any{}, nil, nil, nil, isA64, venCounts)
 }
