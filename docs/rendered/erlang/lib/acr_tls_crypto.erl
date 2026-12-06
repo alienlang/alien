@@ -92,8 +92,8 @@ u16_be_at(S, I) ->
 u24_be_at(S, I) ->
     (al_wrap((al_at(S, I) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor al_at(S, al_wrap((I + 2))))).
 
-%% Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
-%% local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+%% Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
+%% (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
 % -spec decimal_to_le32(string()) -> string().
 decimal_to_le32(Dec) ->
     Number = al_int(Dec),
@@ -501,10 +501,11 @@ ed_expand_secret(Seed) ->
     A = (bytes_byte(B0) ++ al_sub(ABytes, 1, 31) ++ bytes_byte(B31)),
     al_cons(A, al_sub(H, 32, 64)).
 
-%% Reduce the 64-byte little-endian hash modulo the group order.
+%% Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
+%% exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
 % -spec ed_hash_to_scalar(string()) -> string().
 ed_hash_to_scalar(H) ->
-    decimal_to_le32(al_str(al_mod((al_int(le32_decimal(al_sub(H, 0, 32))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936 * al_int(le32_decimal(al_sub(H, 32, 64))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989))).
+    ed_reduce64_ct(H).
 
 %% Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
 % local

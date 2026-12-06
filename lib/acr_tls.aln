@@ -4,11 +4,12 @@
 ;;; EC/PKCS8 private key parsing, ALPN, mutual TLS client authentication, TLS 1.3 records and HTTPS.
 ;;; Secret X25519 and Ed25519 scalar multiplications use masked selection. Base-point multiplications (Ed25519 keys,
 ;;; signatures and the [s]B half of verification, and X25519 key generation through the Edwards map) read a
-;;; compile-time radix-16 comb table with full masked row scans. Ed25519 scalar reduction,
-;;; ECDSA-P256 signing (a fixed-length Montgomery ladder over exact BigInts) and public signature
-;;; verification use variable-time BigInt arithmetic. AES uses bounds-checked 256-byte S-box lookups (not
-;;; cache-timing hardened) with arithmetic MixColumns; GHASH (masked integer-multiply carry-less products),
-;;; ChaCha20, Poly1305 and every tag/Finished comparison are table-free and branch-free over secret data.
+;;; compile-time radix-16 comb table with full masked row scans. Ed25519 scalar reduction mod L uses the
+;;; constant-time fixed-limb exp.crypto_scalar25519 arithmetic. ECDSA-P256 signing (a fixed-length Montgomery
+;;; ladder over exact BigInts) and public signature verification use variable-time BigInt arithmetic. AES is
+;;; the table-free bitsliced exp.crypto_aes_ct cipher (Boyar-Peralta S-box circuit, no secret-indexed loads);
+;;; GHASH (masked integer-multiply carry-less products), ChaCha20, Poly1305 and every tag/Finished comparison
+;;; are table-free and branch-free over secret data.
 ;;; Record ciphers keep their state in unrolled locals and read inputs in place, so a block allocates only
 ;;; its output buffer and an AEAD call never copies the whole record. Application records are sliced out of a read-ahead
 ;;; buffer carried in TLSConnection, so queued records cost one socket read between them instead of two per record.
@@ -37,6 +38,8 @@
   (import acr_net)
   (import acr_tls_crypto)
   (import exp.crypto_field25519)
+  (import exp.crypto_scalar25519)
+  (import exp.crypto_aes_ct)
   (import acr_tls_asn1)
   (import acr_tls_msg)
 
@@ -263,108 +266,6 @@
   ;; 2b. FIPS 197 AES-128 & NIST SP 800-38D AES-128-GCM AEAD
   ;; ============================================================
 
-  ;; Concatenate 16 byte values into one S-box row.
-  (def- bytes16 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)
-                 (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64)) -> str
-    (cat (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d)
-         (bytes-byte e) (bytes-byte f) (bytes-byte g) (bytes-byte h)
-         (bytes-byte i) (bytes-byte j) (bytes-byte k) (bytes-byte l)
-         (bytes-byte m) (bytes-byte n) (bytes-byte o) (bytes-byte p)))
-
-  ;; FIPS 197 forward S-box (SubBytes lookup table), indexed by the input byte.
-  (def- aes-sbox () -> str
-    (bytes-concat
-      (list
-        (bytes16 99 124 119 123 242 107 111 197 48 1 103 43 254 215 171 118)
-        (bytes16 202 130 201 125 250 89 71 240 173 212 162 175 156 164 114 192)
-        (bytes16 183 253 147 38 54 63 247 204 52 165 229 241 113 216 49 21)
-        (bytes16 4 199 35 195 24 150 5 154 7 18 128 226 235 39 178 117)
-        (bytes16 9 131 44 26 27 110 90 160 82 59 214 179 41 227 47 132)
-        (bytes16 83 209 0 237 32 252 177 91 106 203 190 57 74 76 88 207)
-        (bytes16 208 239 170 251 67 77 51 133 69 249 2 127 80 60 159 168)
-        (bytes16 81 163 64 143 146 157 56 245 188 182 218 33 16 255 243 210)
-        (bytes16 205 12 19 236 95 151 68 23 196 167 126 61 100 93 25 115)
-        (bytes16 96 129 79 220 34 42 144 136 70 238 184 20 222 94 11 219)
-        (bytes16 224 50 58 10 73 6 36 92 194 211 172 98 145 149 228 121)
-        (bytes16 231 200 55 109 141 213 78 169 108 86 244 234 101 122 174 8)
-        (bytes16 186 120 37 46 28 166 180 198 232 221 116 31 75 189 139 138)
-        (bytes16 112 62 181 102 72 3 246 14 97 53 87 185 134 193 29 158)
-        (bytes16 225 248 152 17 105 217 142 148 155 30 135 233 206 85 40 223)
-        (bytes16 140 161 137 13 191 230 66 104 65 153 45 15 176 84 187 22))))
-
-  ;; GF(2^8) doubling modulo the AES polynomial x^8+x^4+x^3+x+1, branch-free in the input byte.
-  (def- aes-xtime ((a i64)) -> i64
-    (fxxor (fxand (fxshl a 1) 255) (fxand 27 (fx- 0 (fxshr a 7)))))
-
-  ;; Eleven AES-128 round keys as 44 little-endian 32-bit words.
-  (type AesKeys i64-vec)
-
-  ;; S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
-  (def- aes-sub-shift ((sbox str) (a i64) (b i64) (c i64) (d i64)) -> i64
-    (fxor (fxor (byte sbox (fxand a 255)) (fxshl (byte sbox (fxand (fxshr b 8) 255)) 8))
-          (fxor (fxshl (byte sbox (fxand (fxshr c 16) 255)) 16) (fxshl (byte sbox (fxshr d 24)) 24))))
-
-  ;; MixColumns of one little-endian packed column u, then AddRoundKey rk.
-  (def- aes-mix-column ((u i64) (rk i64)) -> i64
-    (let* ((r1 (fxand (fxor (fxshr u 8) (fxshl u 24)) 4294967295))
-           (t0 (fxxor u r1))
-           (xt (fxxor (fxshl (fxand t0 2139062143) 1) (fx* (fxand (fxshr t0 7) 16843009) 27)))
-           (r2 (fxand (fxor (fxshr t0 16) (fxshl t0 16)) 4294967295)))
-      (fxxor (fxxor xt r1) (fxxor r2 rk))))
-
-  ;; FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
-  ;; one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
-  (def- aes128-expand ((sbox str) (i i64) (rcon i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (acc (list i64))) -> (list i64)
-    (if (fx= i 44) (reverse acc)
-      (let* ((word0 (fx= (fxand i 3) 0))
-             (rot (fxor (fxshr w3 8) (fxshl (fxand w3 255) 24)))
-             (w (if word0 (fxxor (fxxor w0 rcon) (aes-sub-shift sbox rot rot rot rot)) (fxxor w0 w3))))
-        (aes128-expand sbox (fx+ i 1) (if word0 (aes-xtime rcon) rcon) w1 w2 w3 w (cons w acc)))))
-
-  ;; Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
-  (def- aes128-key-schedule ((sbox str) (key str)) -> AesKeys
-    (let* ((k0 (bytes-u32-at key 0)) (k1 (bytes-u32-at key 4)) (k2 (bytes-u32-at key 8)) (k3 (bytes-u32-at key 12))
-           (ks (i64-vec-from-list (aes128-expand sbox 4 1 k0 k1 k2 k3 (list k3 k2 k1 k0)))))
-      ks))
-
-  ;; Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals.
-  (defmacro aes128-unrolled-xor (sbox ks w0 w1 w2 w3 data off)
-    (let* ((add-round (lambda (r acc)
-                        (let ((base (* r 4)))
-                          (cons '(s3 t3) (cons '(s2 t2) (cons '(s1 t1) (cons '(s0 t0)
-                            (cons (list 't3 (list 'aes-mix-column (list 'aes-sub-shift sbox 's3 's0 's1 's2) (list 'i64-vec-ref ks (+ base 3))))
-                              (cons (list 't2 (list 'aes-mix-column (list 'aes-sub-shift sbox 's2 's3 's0 's1) (list 'i64-vec-ref ks (+ base 2))))
-                                (cons (list 't1 (list 'aes-mix-column (list 'aes-sub-shift sbox 's1 's2 's3 's0) (list 'i64-vec-ref ks (+ base 1))))
-                                  (cons (list 't0 (list 'aes-mix-column (list 'aes-sub-shift sbox 's0 's1 's2 's3) (list 'i64-vec-ref ks base)))
-                                    acc)))))))))))
-           (rounds (lambda (self r acc)
-                     (if (>= r 10) acc (self self (+ r 1) (add-round r acc)))))
-           (init (list (list 's3 (list 'fxxor w3 (list 'i64-vec-ref ks 3)))
-                       (list 's2 (list 'fxxor w2 (list 'i64-vec-ref ks 2)))
-                       (list 's1 (list 'fxxor w1 (list 'i64-vec-ref ks 1)))
-                       (list 's0 (list 'fxxor w0 (list 'i64-vec-ref ks 0)))))
-           (final-word (lambda (a b c d ki byte-off)
-                         (let ((pos (if (= byte-off 0) off (list 'fx+ off byte-off))))
-                           (list 'bytes-u32
-                             (list 'fxxor (list 'fxxor (list 'aes-sub-shift sbox a b c d) (list 'i64-vec-ref ks ki))
-                               (list 'bytes-u32-at data pos)))))))
-      (list 'let* (reverse (rounds rounds 1 init))
-        (list 'cat
-          (final-word 's0 's1 's2 's3 40 0)
-          (final-word 's1 's2 's3 's0 41 4)
-          (final-word 's2 's3 's0 's1 42 8)
-          (final-word 's3 's0 's1 's2 43 12)))))
-
-  ;; Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-  ;; All ten rounds are unrolled at compile time into flat locals so state stays in registers.
-  (def- aes-xor-block ((sbox str) (ks AesKeys) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (data str) (off i64)) -> str
-    (aes128-unrolled-xor sbox ks w0 w1 w2 w3 data off))
-
-  ;; Encrypt one 16-byte block.
-  (def- aes128-block ((sbox str) (ks AesKeys) (input str)) -> str
-    (aes-xor-block sbox ks (bytes-u32-at input 0) (bytes-u32-at input 4) (bytes-u32-at input 8)
-      (bytes-u32-at input 12) (zero-bytes 16) 0))
-
   ;; Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
   (def- bswap32 ((v i64)) -> i64
     (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand v 65280) 8))
@@ -472,24 +373,11 @@
       (bswap32 (bytes-u32-at h 0)) (bswap32 (bytes-u32-at h 4)) (bswap32 (bytes-u32-at h 8)) (bswap32 (bytes-u32-at h 12))
       0 0 0 0))
 
-  ;; CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
-  ;; incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
-  (def- aes-gcm-ctr ((sbox str) (ks AesKeys) (n0 i64) (n1 i64) (n2 i64) (data str) (off i64) (end i64)
-                     (ctr i64) (acc (list str))) -> str
-    (let ((rem (fx- end off)))
-      (cond
-        ((fx<= rem 0) (bytes-concat (reverse acc)))
-        ((fx>= rem 16)
-         (aes-gcm-ctr sbox ks n0 n1 n2 data (fx+ off 16) end (fxand (fx+ ctr 1) 4294967295)
-           (cons (aes-xor-block sbox ks n0 n1 n2 (bswap32 ctr) data off) acc)))
-        (t (bytes-concat (reverse (cons (bytes-xor (sub data off end)
-                                          (sub (aes-xor-block sbox ks n0 n1 n2 (bswap32 ctr) (zero-bytes 16) 0) 0 rem))
-                                        acc)))))))
-
-  ;; Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
-  (def- aes-gcm-tag ((sbox str) (ks AesKeys) (nonce str) (aad str) (ct str) (ct-len i64)) -> str
-    (block16-xor (ghash (aes128-block sbox ks (zero-bytes 16)) aad ct ct-len)
-                 (aes128-block sbox ks (cat (sub nonce 0 12) (bytes-u32-be 1)))))
+  ;; Tag for ciphertext ct[0..ct-len): GHASH_H xor E(K, J0) with H = E(K, 0^128) and J0 = nonce||1 for
+  ;; 96-bit nonces. Both blocks come from the table-free bitsliced cipher (exp.crypto_aes_ct).
+  (def- aes-gcm-tag ((ks i64-vec) (nonce str) (aad str) (ct str) (ct-len i64)) -> str
+    (let ((z (zero-bytes 16)))
+      (block16-xor (ghash (aes-ct-encrypt-block ks z) aad ct ct-len) (aes-ct-gcm-ctr ks nonce 1 z 0 16))))
 
   ;; Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
   (def- aes-gcm-inputs-ok ((key str) (nonce str) (n i64)) -> bool
@@ -499,10 +387,9 @@
   (def aes128-gcm-encrypt ((key str) (nonce str) (aad str) (plaintext str)) -> str
     (if (not (aes-gcm-inputs-ok key nonce (len plaintext)))
       (error "AES-128-GCM requires a 16-byte key and a 12-byte nonce")
-      (let* ((sbox (aes-sbox)) (ks (aes128-key-schedule sbox key))
-             (ct (aes-gcm-ctr sbox ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)
-                   plaintext 0 (len plaintext) 2 nil)))
-        (cat ct (aes-gcm-tag sbox ks nonce aad ct (len ct))))))
+      (let* ((ks (aes-ct-key-schedule key))
+             (ct (aes-ct-gcm-ctr ks nonce 2 plaintext 0 (len plaintext))))
+        (cat ct (aes-gcm-tag ks nonce aad ct (len ct))))))
 
   ;; AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
   ;; constant time over the ciphertext prefix in place, before any plaintext is produced).
@@ -510,10 +397,9 @@
     (let ((total (len ciphertext-tag)))
       (if (or (fx< total 16) (not (aes-gcm-inputs-ok key nonce (fx- total 16)))) nil
         (let* ((ct-len (fx- total 16))
-               (sbox (aes-sbox)) (ks (aes128-key-schedule sbox key)))
-          (if (bytes-ct-eq (sub ciphertext-tag ct-len total) (aes-gcm-tag sbox ks nonce aad ciphertext-tag ct-len))
-            (aes-gcm-ctr sbox ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)
-              ciphertext-tag 0 ct-len 2 nil)
+               (ks (aes-ct-key-schedule key)))
+          (if (bytes-ct-eq (sub ciphertext-tag ct-len total) (aes-gcm-tag ks nonce aad ciphertext-tag ct-len))
+            (aes-ct-gcm-ctr ks nonce 2 ciphertext-tag 0 ct-len)
             nil)))))
 
   ;; Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305.
@@ -701,7 +587,8 @@
 
   ;; Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
   ;; (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-  ;; table and the masked fixed-window lookup, so no table read depends on a key bit.
+  ;; table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+  ;; constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
   (def- ed-sign-core ((seed str) (pub (? str)) (msg str)) -> str
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded))
@@ -712,10 +599,7 @@
            (r-enc (ed-encode-point (ed-scalarmult-base r-sc)))
            (k-hash (sha512 (cat r-enc pub msg)))
            (k (ed-hash-to-scalar k-hash))
-           (sv (decimal-to-le32
-                 (str (mod (+ (int (le32-decimal r-sc))
-                              (* (int (le32-decimal k)) (int (le32-decimal a))))
-                           7237005577332262213973186563042994240857116359379907606001950938285454250989)))))
+           (sv (ed-scalar-muladd-ct r-sc k a)))
       (cat r-enc sv)))
 
   ;; Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
@@ -733,7 +617,7 @@
   (def ed25519-verify ((pub str) (msg str) (sig str)) -> bool
     (if (or (not (fx= (len pub) 32)) (not (fx= (len sig) 64))) nil
       (let ((sv (sub sig 32 64)))
-        (if (>= (int (le32-decimal sv)) 7237005577332262213973186563042994240857116359379907606001950938285454250989) nil
+        (if (not (ed-scalar-lt-l-ct sv)) nil
           (let* ((r-bytes (sub sig 0 32)) (r (ed-decode-point r-bytes)) (a (ed-decode-point pub)))
             (if (or (null r) (null a) (ed-small-order r) (ed-small-order a)) nil
               (let* ((k (ed-hash-to-scalar (sha512 (cat r-bytes pub msg))))

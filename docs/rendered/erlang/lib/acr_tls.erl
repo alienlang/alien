@@ -1,8 +1,7 @@
-% [Alien pure view (erlang) | 159 fns, 3 structs | 57 effectful]
+% [Alien pure view (erlang) | 149 fns, 3 structs | 57 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
--export_type([aeskeys/0]).
 
 %% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
 %% ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
@@ -21,9 +20,6 @@
 %% server preference order, client trust anchors (non-empty requests a client certificate), whether a
 %% client certificate is mandatory, and an optional single permitted suite (0 accepts the client's order).
 -record(tlsservercfg, {chain, key, key_kind, alpn, client_roots, require_client, cipher_pref}).
-
-%% Eleven AES-128 round keys as 44 little-endian 32-bit words.
--type aeskeys() :: list(integer()).
 
 % module acr_tls
 
@@ -402,160 +398,6 @@ aead_decrypt(Key, Nonce, Aad, CiphertextTag) ->
             end
     end.
 
-%% Concatenate 16 byte values into one S-box row.
-% local
-% -spec bytes16(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
-bytes16(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P) ->
-    (bytes_byte(A) ++ bytes_byte(B) ++ bytes_byte(C) ++ bytes_byte(D) ++ bytes_byte(E) ++ bytes_byte(F) ++ bytes_byte(G) ++ bytes_byte(H) ++ bytes_byte(I) ++ bytes_byte(J) ++ bytes_byte(K) ++ bytes_byte(L) ++ bytes_byte(M) ++ bytes_byte(N) ++ bytes_byte(O) ++ bytes_byte(P)).
-
-%% FIPS 197 forward S-box (SubBytes lookup table), indexed by the input byte.
-% local
-% -spec aes_sbox() -> string().
-aes_sbox() ->
-    bytes_concat(
-        [
-            bytes16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-            bytes16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-            bytes16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-            bytes16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-            bytes16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-            bytes16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-            bytes16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-            bytes16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-            bytes16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-            bytes16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-            bytes16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-            bytes16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-            bytes16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-            bytes16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-            bytes16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-            bytes16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22)
-        ]
-    ).
-
-%% GF(2^8) doubling modulo the AES polynomial x^8+x^4+x^3+x+1, branch-free in the input byte.
-% local
-% -spec aes_xtime(integer()) -> integer().
-aes_xtime(A) ->
-    ((al_wrap((A bsl 1)) band 255) bxor (27 band al_wrap((0 - (A bsr 7))))).
-
-%% S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
-% local
-% -spec aes_sub_shift(string(), integer(), integer(), integer(), integer()) -> integer().
-aes_sub_shift(Sbox, A, B, C, D) ->
-    ((al_at(Sbox, (A band 255)) bor al_wrap((al_at(Sbox, ((B bsr 8) band 255)) bsl 8))) bor (al_wrap((al_at(Sbox, ((C bsr 16) band 255)) bsl 16)) bor al_wrap((al_at(Sbox, (D bsr 24)) bsl 24)))).
-
-%% MixColumns of one little-endian packed column u, then AddRoundKey rk.
-% local
-% -spec aes_mix_column(integer(), integer()) -> integer().
-aes_mix_column(U, Rk) ->
-    R1 = (((U bsr 8) bor al_wrap((U bsl 24))) band 4294967295),
-    T0 = (U bxor R1),
-    Xt = (al_wrap(((T0 band 2139062143) bsl 1)) bxor al_wrap((((T0 bsr 7) band 16843009) * 27))),
-    R2 = (((T0 bsr 16) bor al_wrap((T0 bsl 16))) band 4294967295),
-    ((Xt bxor R1) bxor (R2 bxor Rk)).
-
-%% FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
-%% one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
-% local
-% -spec aes128_expand(string(), integer(), integer(), integer(), integer(), integer(), integer(), list(integer())) -> list(integer()).
-aes128_expand(Sbox, I, Rcon, W0, W1, W2, W3, Acc) ->
-    case (I =:= 44) of
-        true -> lists:reverse(Acc);
-        false ->
-            Word0 = ((I band 3) =:= 0),
-            Rot = ((W3 bsr 8) bor al_wrap(((W3 band 255) bsl 24))),
-            W = case al_truthy(Word0) of
-                true -> ((W0 bxor Rcon) bxor aes_sub_shift(Sbox, Rot, Rot, Rot, Rot));
-                false -> (W0 bxor W3)
-            end,
-            aes128_expand(
-                Sbox,
-                al_wrap((I + 1)),
-                case al_truthy(Word0) of
-                    true -> aes_xtime(Rcon);
-                    false -> Rcon
-                end,
-                W1,
-                W2,
-                W3,
-                W,
-                al_cons(W, Acc)
-            )
-    end.
-
-%% Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
-% local
-% -spec aes128_key_schedule(string(), string()) -> aeskeys().
-aes128_key_schedule(Sbox, Key) ->
-    K0 = bytes_u32_at(Key, 0),
-    K1 = bytes_u32_at(Key, 4),
-    K2 = bytes_u32_at(Key, 8),
-    K3 = bytes_u32_at(Key, 12),
-    Ks = al_vec(aes128_expand(Sbox, 4, 1, K0, K1, K2, K3, [K3, K2, K1, K0])),
-    Ks.
-
-%% Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals.
-% @macro
-aes128_unrolled_xor(Sbox, Ks, W0, W1, W2, W3, Data, Off) ->
-    AddRound = fun(R, Acc) -> Base = (R * 4),
-        [[s3, t3] | [[s2, t2] | [[s1, t1] | [[s0, t0] | [[t3, ['aes-mix-column', ['aes-sub-shift', Sbox, s3, s0, s1, s2], ['i64-vec-ref', Ks, (Base + 3)]]] | [[t2, ['aes-mix-column', ['aes-sub-shift', Sbox, s2, s3, s0, s1], ['i64-vec-ref', Ks, (Base + 2)]]] | [[t1, ['aes-mix-column', ['aes-sub-shift', Sbox, s1, s2, s3, s0], ['i64-vec-ref', Ks, (Base + 1)]]] | al_cons([t0, ['aes-mix-column', ['aes-sub-shift', Sbox, s0, s1, s2, s3], ['i64-vec-ref', Ks, Base]]], Acc)]]]]]]] end,
-    Rounds = fun(Self, R_1, Acc_1) -> case (R_1 >= 10) of
-            true -> Acc_1;
-            false -> Self(Self, (R_1 + 1), AddRound(R_1, Acc_1))
-        end end,
-    Init = [
-        [s3, [fxxor, W3, ['i64-vec-ref', Ks, 3]]],
-        [s2, [fxxor, W2, ['i64-vec-ref', Ks, 2]]],
-        [s1, [fxxor, W1, ['i64-vec-ref', Ks, 1]]],
-        [s0, [fxxor, W0, ['i64-vec-ref', Ks, 0]]]
-    ],
-    FinalWord = fun(A, B, C, D, Ki, ByteOff) -> Pos = case (ByteOff == 0) of
-            true -> Off;
-            false -> ['fx+', Off, ByteOff]
-        end,
-        [
-            'bytes-u32',
-            [
-                fxxor,
-                [fxxor, ['aes-sub-shift', Sbox, A, B, C, D], ['i64-vec-ref', Ks, Ki]],
-                ['bytes-u32-at', Data, Pos]
-            ]
-        ] end,
-    [
-        'let*',
-        lists:reverse(Rounds(Rounds, 1, Init)),
-        [
-            cat,
-            FinalWord(s0, s1, s2, s3, 40, 0),
-            FinalWord(s1, s2, s3, s0, 41, 4),
-            FinalWord(s2, s3, s0, s1, 42, 8),
-            FinalWord(s3, s0, s1, s2, 43, 12)
-        ]
-    ].
-
-%% Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-%% All ten rounds are unrolled at compile time into flat locals so state stays in registers.
-% local
-% -spec aes_xor_block(string(), aeskeys(), integer(), integer(), integer(), integer(), string(), integer()) -> string().
-aes_xor_block(Sbox, Ks, W0, W1, W2, W3, Data, Off) ->
-    aes128_unrolled_xor(Sbox, Ks, W0, W1, W2, W3, Data, Off).
-
-%% Encrypt one 16-byte block.
-% local
-% -spec aes128_block(string(), aeskeys(), string()) -> string().
-aes128_block(Sbox, Ks, Input) ->
-    aes_xor_block(
-        Sbox,
-        Ks,
-        bytes_u32_at(Input, 0),
-        bytes_u32_at(Input, 4),
-        bytes_u32_at(Input, 8),
-        bytes_u32_at(Input, 12),
-        zero_bytes(16),
-        0
-    ).
-
 %% Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
 % local
 % -spec bswap32(integer()) -> integer().
@@ -715,43 +557,15 @@ ghash(H, Aad, Ct, CtLen) ->
         0
     ).
 
-%% CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
-%% incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
+%% Tag for ciphertext ct[0..ct-len): GHASH_H xor E(K, J0) with H = E(K, 0^128) and J0 = nonce||1 for
+%% 96-bit nonces. Both blocks come from the table-free bitsliced cipher (exp.crypto_aes_ct).
 % local
-% -spec aes_gcm_ctr(string(), aeskeys(), integer(), integer(), integer(), string(), integer(), integer(), integer(), list(string())) -> string().
-aes_gcm_ctr(Sbox, Ks, N0, N1, N2, Data, Off, End, Ctr, Acc) ->
-    Rem = al_wrap((End - Off)),
-    case (Rem =< 0) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> case (Rem >= 16) of
-            true -> aes_gcm_ctr(
-                Sbox,
-                Ks,
-                N0,
-                N1,
-                N2,
-                Data,
-                al_wrap((Off + 16)),
-                End,
-                (al_wrap((Ctr + 1)) band 4294967295),
-                al_cons(aes_xor_block(Sbox, Ks, N0, N1, N2, bswap32(Ctr), Data, Off), Acc)
-            );
-            false -> bytes_concat(
-                lists:reverse(al_cons(bytes_xor(
-                    al_sub(Data, Off, End),
-                    al_sub(aes_xor_block(Sbox, Ks, N0, N1, N2, bswap32(Ctr), zero_bytes(16), 0), 0, Rem)
-                ), Acc))
-            )
-        end
-    end.
-
-%% Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
-% local
-% -spec aes_gcm_tag(string(), aeskeys(), string(), string(), string(), integer()) -> string().
-aes_gcm_tag(Sbox, Ks, Nonce, Aad, Ct, CtLen) ->
+% -spec aes_gcm_tag(list(integer()), string(), string(), string(), integer()) -> string().
+aes_gcm_tag(Ks, Nonce, Aad, Ct, CtLen) ->
+    Z = zero_bytes(16),
     block16_xor(
-        ghash(aes128_block(Sbox, Ks, zero_bytes(16)), Aad, Ct, CtLen),
-        aes128_block(Sbox, Ks, (al_sub(Nonce, 0, 12) ++ bytes_u32_be(1)))
+        ghash(aes_ct_encrypt_block(Ks, Z), Aad, Ct, CtLen),
+        aes_ct_gcm_ctr(Ks, Nonce, 1, Z, 0, 16)
     ).
 
 %% Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
@@ -769,21 +583,9 @@ aes128_gcm_encrypt(Key, Nonce, Aad, Plaintext) ->
     case (not al_truthy(aes_gcm_inputs_ok(Key, Nonce, al_len(Plaintext)))) of
         true -> error("AES-128-GCM requires a 16-byte key and a 12-byte nonce");
         false ->
-            Sbox = aes_sbox(),
-            Ks = aes128_key_schedule(Sbox, Key),
-            Ct = aes_gcm_ctr(
-                Sbox,
-                Ks,
-                bytes_u32_at(Nonce, 0),
-                bytes_u32_at(Nonce, 4),
-                bytes_u32_at(Nonce, 8),
-                Plaintext,
-                0,
-                al_len(Plaintext),
-                2,
-                nil
-            ),
-            (Ct ++ aes_gcm_tag(Sbox, Ks, Nonce, Aad, Ct, al_len(Ct)))
+            Ks = aes_ct_key_schedule(Key),
+            Ct = aes_ct_gcm_ctr(Ks, Nonce, 2, Plaintext, 0, al_len(Plaintext)),
+            (Ct ++ aes_gcm_tag(Ks, Nonce, Aad, Ct, al_len(Ct)))
     end.
 
 %% AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
@@ -795,25 +597,9 @@ aes128_gcm_decrypt(Key, Nonce, Aad, CiphertextTag) ->
         true -> nil;
         false ->
             CtLen = al_wrap((Total - 16)),
-            Sbox = aes_sbox(),
-            Ks = aes128_key_schedule(Sbox, Key),
-            case al_truthy(bytes_ct_eq(
-                al_sub(CiphertextTag, CtLen, Total),
-                aes_gcm_tag(Sbox, Ks, Nonce, Aad, CiphertextTag, CtLen)
-            )) of
-                true ->
-                    aes_gcm_ctr(
-                        Sbox,
-                        Ks,
-                        bytes_u32_at(Nonce, 0),
-                        bytes_u32_at(Nonce, 4),
-                        bytes_u32_at(Nonce, 8),
-                        CiphertextTag,
-                        0,
-                        CtLen,
-                        2,
-                        nil
-                    );
+            Ks = aes_ct_key_schedule(Key),
+            case al_truthy(bytes_ct_eq(al_sub(CiphertextTag, CtLen, Total), aes_gcm_tag(Ks, Nonce, Aad, CiphertextTag, CtLen))) of
+                true -> aes_ct_gcm_ctr(Ks, Nonce, 2, CiphertextTag, 0, CtLen);
                 false -> nil
             end
     end.
@@ -1116,7 +902,8 @@ ed25519_sign(Seed, Msg) ->
 
 %% Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
 %% (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-%% table and the masked fixed-window lookup, so no table read depends on a key bit.
+%% table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+%% constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 % local
 % -spec ed_sign_core(string(), string() | nil, string()) -> string().
 ed_sign_core(Seed, Pub, Msg) ->
@@ -1132,7 +919,7 @@ ed_sign_core(Seed, Pub, Msg) ->
     REnc = ed_encode_point(ed_scalarmult_base(RSc)),
     KHash = sha512((REnc ++ Pub_1 ++ Msg)),
     K = ed_hash_to_scalar(KHash),
-    Sv = decimal_to_le32(al_str(al_mod((al_int(le32_decimal(RSc)) + (al_int(le32_decimal(K)) * al_int(le32_decimal(A)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989))),
+    Sv = ed_scalar_muladd_ct(RSc, K, A),
     (REnc ++ Sv).
 
 %% Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
@@ -1167,7 +954,7 @@ ed25519_verify(Pub, Msg, Sig) ->
         true -> nil;
         false ->
             Sv = al_sub(Sig, 32, 64),
-            case (al_int(le32_decimal(Sv)) >= 7237005577332262213973186563042994240857116359379907606001950938285454250989) of
+            case (not al_truthy(ed_scalar_lt_l_ct(Sv))) of
                 true -> nil;
                 false ->
                     RBytes = al_sub(Sig, 0, 32),
@@ -3556,13 +3343,6 @@ al_assert(Cond, Kind) ->
         false -> erlang:error({contract_failed, Kind})
     end.
 
-al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
-    M = A rem B,
-    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
-        true -> M + B;
-        false -> M
-    end.
-
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
@@ -3622,14 +3402,6 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
-
-al_int(X) when is_integer(X) -> X;
-al_int(X) when is_float(X) -> trunc(X);
-al_int(S) when is_list(S) ->
-    case string:to_integer(string:trim(S, leading)) of
-        {N, _} when is_integer(N) -> N;
-        _ -> 0
-    end.
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.

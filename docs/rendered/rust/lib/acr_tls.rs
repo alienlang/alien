@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 3 structs | 57 effectful]
+// [Alien pure view (rust) | 149 fns, 3 structs | 57 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -108,7 +108,6 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
-fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls {
@@ -119,6 +118,10 @@ pub mod acr_tls {
     use acr_tls_crypto::*;
 
     use exp::crypto_field25519::*;
+
+    use exp::crypto_scalar25519::*;
+
+    use exp::crypto_aes_ct::*;
 
     use acr_tls_asn1::*;
 
@@ -486,200 +489,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Concatenate 16 byte values into one S-box row.
-    // local
-    fn bytes16(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64, k: i64, l: i64, m: i64, n: i64, o: i64, p: i64) -> String {
-        concat(bytes_byte(a), bytes_byte(b), bytes_byte(c), bytes_byte(d), bytes_byte(e), bytes_byte(f), bytes_byte(g), bytes_byte(h), bytes_byte(i), bytes_byte(j), bytes_byte(k), bytes_byte(l), bytes_byte(m), bytes_byte(n), bytes_byte(o), bytes_byte(p))
-    }
-
-    /// FIPS 197 forward S-box (SubBytes lookup table), indexed by the input byte.
-    // local
-    fn aes_sbox() -> String {
-        bytes_concat(
-            vec![
-                bytes16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-                bytes16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-                bytes16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-                bytes16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-                bytes16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-                bytes16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-                bytes16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-                bytes16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-                bytes16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-                bytes16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-                bytes16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-                bytes16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-                bytes16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-                bytes16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-                bytes16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-                bytes16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22)
-            ]
-        )
-    }
-
-    /// GF(2^8) doubling modulo the AES polynomial x^8+x^4+x^3+x+1, branch-free in the input byte.
-    // local
-    fn aes_xtime(a: i64) -> i64 {
-        ((al_wrap((a << 1)) & 255) ^ (27 & al_wrap((0 - (a >> 7)))))
-    }
-
-    /// Eleven AES-128 round keys as 44 little-endian 32-bit words.
-    pub type AesKeys = Vec<i64>;
-
-    /// S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
-    // local
-    fn aes_sub_shift(sbox: String, a: i64, b: i64, c: i64, d: i64) -> i64 {
-        ((al_at(sbox, (a & 255)) | al_wrap((al_at(sbox, ((b >> 8) & 255)) << 8))) | (al_wrap((al_at(sbox, ((c >> 16) & 255)) << 16)) | al_wrap((al_at(sbox, (d >> 24)) << 24))))
-    }
-
-    /// MixColumns of one little-endian packed column u, then AddRoundKey rk.
-    // local
-    fn aes_mix_column(u: i64, rk: i64) -> i64 {
-        let r1 = (((u >> 8) | al_wrap((u << 24))) & 4294967295);
-        let t0 = (u ^ r1);
-        let xt = (al_wrap(((t0 & 2139062143) << 1)) ^ al_wrap((((t0 >> 7) & 16843009) * 27)));
-        let r2 = (((t0 >> 16) | al_wrap((t0 << 16))) & 4294967295);
-        ((xt ^ r1) ^ (r2 ^ rk))
-    }
-
-    /// FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
-    /// one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
-    // local
-    fn aes128_expand(sbox: String, i: i64, rcon: i64, w0: i64, w1: i64, w2: i64, w3: i64, acc: Vec<i64>) -> Vec<i64> {
-        if (i == 44) {
-            reverse(acc)
-        } else {
-            let word0 = ((i & 3) == 0);
-            let rot = ((w3 >> 8) | al_wrap(((w3 & 255) << 24)));
-            let w = if al_truthy(&(word0)) {
-                ((w0 ^ rcon) ^ aes_sub_shift(sbox, rot, rot, rot, rot))
-            } else {
-                (w0 ^ w3)
-            };
-            aes128_expand(sbox, al_wrap((i + 1)), (if al_truthy(&(word0)) { aes_xtime(rcon) } else { rcon }), w1, w2, w3, w, cons(w, acc))
-        }
-    }
-
-    /// Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
-    // local
-    fn aes128_key_schedule(sbox: String, key: String) -> AesKeys {
-        let k0 = bytes_u32_at(key, 0);
-        let k1 = bytes_u32_at(key, 4);
-        let k2 = bytes_u32_at(key, 8);
-        let k3 = bytes_u32_at(key, 12);
-        let ks = (aes128_expand(sbox, 4, 1, k0, k1, k2, k3, vec![k3, k2, k1, k0])).clone();
-        ks
-    }
-
-    /// Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals.
-    // macro
-    pub fn aes128_unrolled_xor(sbox: Val, ks: Val, w0: Val, w1: Val, w2: Val, w3: Val, data: Val, off: Val) -> Val {
-        let add_round = (|r, acc| {
-            let base = (r * 4);
-            cons(
-                vec![sym("s3"), sym("t3")],
-                cons(
-                    vec![sym("s2"), sym("t2")],
-                    cons(
-                        vec![sym("s1"), sym("t1")],
-                        cons(
-                            vec![sym("s0"), sym("t0")],
-                            cons(
-                                vec![
-                                    sym("t3"),
-                                    vec![
-                                        sym("aes-mix-column"),
-                                        vec![sym("aes-sub-shift"), sbox, sym("s3"), sym("s0"), sym("s1"), sym("s2")],
-                                        vec![sym("i64-vec-ref"), ks, (base + 3)]
-                                    ]
-                                ],
-                                cons(
-                                    vec![
-                                        sym("t2"),
-                                        vec![
-                                            sym("aes-mix-column"),
-                                            vec![sym("aes-sub-shift"), sbox, sym("s2"), sym("s3"), sym("s0"), sym("s1")],
-                                            vec![sym("i64-vec-ref"), ks, (base + 2)]
-                                        ]
-                                    ],
-                                    cons(
-                                        vec![
-                                            sym("t1"),
-                                            vec![
-                                                sym("aes-mix-column"),
-                                                vec![sym("aes-sub-shift"), sbox, sym("s1"), sym("s2"), sym("s3"), sym("s0")],
-                                                vec![sym("i64-vec-ref"), ks, (base + 1)]
-                                            ]
-                                        ],
-                                        cons(
-                                            vec![
-                                                sym("t0"),
-                                                vec![
-                                                    sym("aes-mix-column"),
-                                                    vec![sym("aes-sub-shift"), sbox, sym("s0"), sym("s1"), sym("s2"), sym("s3")],
-                                                    vec![sym("i64-vec-ref"), ks, base]
-                                                ]
-                                            ],
-                                            acc
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        });
-        let rounds = (|self_, r, acc| {
-            if (r >= 10) {
-                acc
-            } else {
-                self_(self_, (r + 1), add_round(r, acc))
-            }
-        });
-        let init = vec![
-            vec![sym("s3"), vec![sym("fxxor"), w3, vec![sym("i64-vec-ref"), ks, 3]]],
-            vec![sym("s2"), vec![sym("fxxor"), w2, vec![sym("i64-vec-ref"), ks, 2]]],
-            vec![sym("s1"), vec![sym("fxxor"), w1, vec![sym("i64-vec-ref"), ks, 1]]],
-            vec![sym("s0"), vec![sym("fxxor"), w0, vec![sym("i64-vec-ref"), ks, 0]]]
-        ];
-        let final_word = (|a, b, c, d, ki, byte_off| {
-            let pos = (if (byte_off == 0) { off } else { vec![sym("fx+"), off, byte_off] });
-            vec![
-                sym("bytes-u32"),
-                vec![
-                    sym("fxxor"),
-                    vec![sym("fxxor"), vec![sym("aes-sub-shift"), sbox, a, b, c, d], vec![sym("i64-vec-ref"), ks, ki]],
-                    vec![sym("bytes-u32-at"), data, pos]
-                ]
-            ]
-        });
-        vec![
-            sym("let*"),
-            reverse(rounds(rounds, 1, init)),
-            vec![
-                sym("cat"),
-                final_word(sym("s0"), sym("s1"), sym("s2"), sym("s3"), 40, 0),
-                final_word(sym("s1"), sym("s2"), sym("s3"), sym("s0"), 41, 4),
-                final_word(sym("s2"), sym("s3"), sym("s0"), sym("s1"), 42, 8),
-                final_word(sym("s3"), sym("s0"), sym("s1"), sym("s2"), 43, 12)
-            ]
-        ]
-    }
-
-    /// Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-    /// All ten rounds are unrolled at compile time into flat locals so state stays in registers.
-    // local
-    fn aes_xor_block(sbox: String, ks: AesKeys, w0: i64, w1: i64, w2: i64, w3: i64, data: String, off: i64) -> String {
-        aes128_unrolled_xor(sbox, ks, w0, w1, w2, w3, data, off)
-    }
-
-    /// Encrypt one 16-byte block.
-    // local
-    fn aes128_block(sbox: String, ks: AesKeys, input: String) -> String {
-        aes_xor_block(sbox, ks, bytes_u32_at(input, 0), bytes_u32_at(input, 4), bytes_u32_at(input, 8), bytes_u32_at(input, 12), zero_bytes(16), 0)
-    }
-
     /// Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
     // local
     fn bswap32(v: i64) -> i64 {
@@ -972,34 +781,12 @@ pub mod acr_tls {
         ghash_loop(aad, 0, aad.len(), vec![cons(ct, ct_len), cons(concat(ghash_bit_length(aad.len()), ghash_bit_length(ct_len)), 16)], bswap32(bytes_u32_at(h, 0)), bswap32(bytes_u32_at(h, 4)), bswap32(bytes_u32_at(h, 8)), bswap32(bytes_u32_at(h, 12)), 0, 0, 0, 0)
     }
 
-    /// CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
-    /// incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
+    /// Tag for ciphertext ct[0..ct-len): GHASH_H xor E(K, J0) with H = E(K, 0^128) and J0 = nonce||1 for
+    /// 96-bit nonces. Both blocks come from the table-free bitsliced cipher (exp.crypto_aes_ct).
     // local
-    fn aes_gcm_ctr(sbox: String, ks: AesKeys, n0: i64, n1: i64, n2: i64, data: String, off: i64, end: i64, ctr: i64, acc: Vec<String>) -> String {
-        let rem = al_wrap((end - off));
-        if (rem <= 0) {
-            bytes_concat(reverse(acc))
-        } else if (rem >= 16) {
-            aes_gcm_ctr(sbox, ks, n0, n1, n2, data, al_wrap((off + 16)), end, (al_wrap((ctr + 1)) & 4294967295), cons(aes_xor_block(sbox, ks, n0, n1, n2, bswap32(ctr), data, off), acc))
-        } else {
-            bytes_concat(
-                reverse(
-                    cons(
-                        bytes_xor(
-                            (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            (&(aes_xor_block(sbox, ks, n0, n1, n2, bswap32(ctr), zero_bytes(16), 0))[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                        ),
-                        acc
-                    )
-                )
-            )
-        }
-    }
-
-    /// Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
-    // local
-    fn aes_gcm_tag(sbox: String, ks: AesKeys, nonce: String, aad: String, ct: String, ct_len: i64) -> String {
-        block16_xor(ghash(aes128_block(sbox, ks, zero_bytes(16)), aad, ct, ct_len), aes128_block(sbox, ks, concat((&nonce[0..12] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_u32_be(1))))
+    fn aes_gcm_tag(ks: Vec<i64>, nonce: String, aad: String, ct: String, ct_len: i64) -> String {
+        let z = zero_bytes(16);
+        block16_xor(ghash(aes_ct_encrypt_block(ks, z), aad, ct, ct_len), aes_ct_gcm_ctr(ks, nonce, 1, z, 0, 16))
     }
 
     /// Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
@@ -1013,10 +800,9 @@ pub mod acr_tls {
         if (!(al_truthy(&(aes_gcm_inputs_ok(key, nonce, plaintext.len()))))) {
             panic!("{}", "AES-128-GCM requires a 16-byte key and a 12-byte nonce");
         } else {
-            let sbox = aes_sbox();
-            let ks = aes128_key_schedule(sbox, key);
-            let ct = aes_gcm_ctr(sbox, ks, bytes_u32_at(nonce, 0), bytes_u32_at(nonce, 4), bytes_u32_at(nonce, 8), plaintext, 0, plaintext.len(), 2, None);
-            concat(ct, aes_gcm_tag(sbox, ks, nonce, aad, ct, ct.len()))
+            let ks = aes_ct_key_schedule(key);
+            let ct = aes_ct_gcm_ctr(ks, nonce, 2, plaintext, 0, plaintext.len());
+            concat(ct, aes_gcm_tag(ks, nonce, aad, ct, ct.len()))
         }
     }
 
@@ -1028,13 +814,12 @@ pub mod acr_tls {
             None
         } else {
             let ct_len = al_wrap((total - 16));
-            let sbox = aes_sbox();
-            let ks = aes128_key_schedule(sbox, key);
+            let ks = aes_ct_key_schedule(key);
             if al_truthy(&(bytes_ct_eq(
                 (&ciphertext_tag[ct_len..total] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                aes_gcm_tag(sbox, ks, nonce, aad, ciphertext_tag, ct_len)
+                aes_gcm_tag(ks, nonce, aad, ciphertext_tag, ct_len)
             ))) {
-                aes_gcm_ctr(sbox, ks, bytes_u32_at(nonce, 0), bytes_u32_at(nonce, 4), bytes_u32_at(nonce, 8), ciphertext_tag, 0, ct_len, 2, None)
+                aes_ct_gcm_ctr(ks, nonce, 2, ciphertext_tag, 0, ct_len)
             } else {
                 None
             }
@@ -1332,7 +1117,8 @@ pub mod acr_tls {
 
     /// Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
     /// (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-    /// table and the masked fixed-window lookup, so no table read depends on a key bit.
+    /// table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+    /// constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
     // local
     fn ed_sign_core(seed: String, pub_: Option<String>, msg: String) -> String {
         let expanded = ed_expand_secret(seed);
@@ -1344,7 +1130,7 @@ pub mod acr_tls {
         let r_enc = ed_encode_point(ed_scalarmult_base(r_sc));
         let k_hash = sha512(concat(r_enc, pub__2, msg));
         let k = ed_hash_to_scalar(k_hash);
-        let sv = decimal_to_le32((al_mod(((le32_decimal(r_sc) as i64) + ((le32_decimal(k) as i64) * (le32_decimal(a) as i64))), compile_error!("Alien integer literal 7237005577332262213973186563042994240857116359379907606001950938285454250989 exceeds the Rust view's i128 range"))).to_string());
+        let sv = ed_scalar_muladd_ct(r_sc, k, a);
         concat(r_enc, sv)
     }
 
@@ -1379,7 +1165,7 @@ pub mod acr_tls {
             None
         } else {
             let sv = (&sig[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if ((le32_decimal(sv) as i64) >= compile_error!("Alien integer literal 7237005577332262213973186563042994240857116359379907606001950938285454250989 exceeds the Rust view's i128 range")) {
+            if (!al_truthy(&(ed_scalar_lt_l_ct(sv)))) {
                 None
             } else {
                 let r_bytes = (&sig[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
