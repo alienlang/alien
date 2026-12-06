@@ -2751,6 +2751,8 @@ xrt_fmt_check_bench_files() ->
         "bench/raster/run.aln",
         "bench/physics2d/scene.aln",
         "bench/physics2d/run.aln",
+        "bench/physics3d/scene.aln",
+        "bench/physics3d/run.aln",
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
         "bench/raft/run.aln",
@@ -3025,6 +3027,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_physics2d_test.aln",
         "tests/exp_physics2d_edge_test.aln",
         "tests/exp_physics2d_review_test.aln",
+        "tests/exp_physics3d_test.aln",
+        "tests/exp_physics3d_edge_test.aln",
+        "tests/exp_physics3d_review_test.aln",
         "tests/exp_x509_test.aln",
         "tests/exp_x509_hostile_test.aln",
         "tests/exp_x509_oracle_test.aln",
@@ -3918,6 +3923,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-physics2d-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["physics2d"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-physics3d-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["physics3d"]),
             EnvS,
             Wd,
             nil

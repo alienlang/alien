@@ -1,0 +1,204 @@
+;;; Pure geometry and uniform-density mass properties for exp.physics3d.
+(module exp.physics3d_quat
+  (import result :as r)
+  (import exp.geo_geodesic :as trig)
+  (export V3 make-v3 v3-x v3-y v3-z zero ex ey ez v+ v- scale add-scaled dot dot-difference cross norm norm2 unit-or
+          absf minf maxf clamp le ge finite? bounded-v? size? mass?
+          Quat make-quat quat-w quat-x quat-y quat-z identity unit-quat? normalize-quat
+          multiply conjugate rotate unrotate axis-angle rotation-matrix
+          M3 make-m3 m3-x m3-y m3-z transpose mv world-tensor world-inv-inertia
+          box-inertia sphere-inertia capsule-inertia angular-momentum rotational-energy advance-rotation)
+
+  ;; Cartesian point or free vector in a right-handed frame.
+  (struct V3 (x f64) (y f64) (z f64))
+
+  ;; Zero displacement.
+  (def zero () -> V3 (make-v3 0.0 0.0 0.0))
+  ;; First Cartesian unit direction.
+  (def ex () -> V3 (make-v3 1.0 0.0 0.0))
+  ;; Second Cartesian unit direction.
+  (def ey () -> V3 (make-v3 0.0 1.0 0.0))
+  ;; Third Cartesian unit direction.
+  (def ez () -> V3 (make-v3 0.0 0.0 1.0))
+  ;; Compose two displacements.
+  (def v+ ((a V3) (b V3)) -> V3
+    (make-v3 (f64+ (v3-x a) (v3-x b)) (f64+ (v3-y a) (v3-y b)) (f64+ (v3-z a) (v3-z b))))
+  ;; Displacement from b to a.
+  (def v- ((a V3) (b V3)) -> V3
+    (make-v3 (f64- (v3-x a) (v3-x b)) (f64- (v3-y a) (v3-y b)) (f64- (v3-z a) (v3-z b))))
+  ;; Scalar multiple of a displacement.
+  (def scale ((a V3) (s f64)) -> V3
+    (make-v3 (f64* (v3-x a) s) (f64* (v3-y a) s) (f64* (v3-z a) s)))
+  ;; Euclidean inner product with explicit evaluation order.
+  (def dot ((a V3) (b V3)) -> f64
+    (f64+ (f64+ (f64* (v3-x a) (v3-x b)) (f64* (v3-y a) (v3-y b))) (f64* (v3-z a) (v3-z b))))
+  ;; Add a scaled update without allocating a temporary displacement.
+  (def add-scaled ((a V3) (b V3) (s f64)) -> V3
+    (make-v3 (f64+ (v3-x a) (f64* (v3-x b) s)) (f64+ (v3-y a) (f64* (v3-y b) s))
+      (f64+ (v3-z a) (f64* (v3-z b) s))))
+  ;; Project b - c directly, keeping the projection order of dot unchanged.
+  (def dot-difference ((a V3) (b V3) (c V3)) -> f64
+    (f64+ (f64+ (f64* (v3-x a) (f64- (v3-x b) (v3-x c)))
+                (f64* (v3-y a) (f64- (v3-y b) (v3-y c))))
+      (f64* (v3-z a) (f64- (v3-z b) (v3-z c)))))
+  ;; Right-handed vector product, used for torques and orientation.
+  (def cross ((a V3) (b V3)) -> V3
+    (let ((ax (v3-x a)) (ay (v3-y a)) (az (v3-z a)) (bx (v3-x b)) (by (v3-y b)) (bz (v3-z b)))
+      (make-v3 (f64- (f64* ay bz) (f64* az by)) (f64- (f64* az bx) (f64* ax bz)) (f64- (f64* ax by) (f64* ay bx)))))
+  ;; Squared length for the engine's bounded numeric domain.
+  (def norm2 ((a V3)) -> f64 (dot a a))
+  ;; Length for the engine's bounded numeric domain.
+  (def norm ((a V3)) -> f64 (f64sqrt (norm2 a)))
+  ;; Absolute magnitude without integer conversion.
+  (def absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Lower of two finite numbers.
+  (def minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  ;; Higher of two finite numbers.
+  (def maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  ;; Project a finite scalar onto a closed interval.
+  (def clamp ((x f64) (lo f64) (hi f64)) -> f64 (minf hi (maxf lo x)))
+  ;; Ordered non-strict comparison excludes unordered inputs.
+  (def le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Ordered non-strict comparison excludes unordered inputs.
+  (def ge ((a f64) (b f64)) -> bool (le b a))
+  ;; Self-difference distinguishes finite numbers from infinity and NaN.
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Bound each component independently, rejecting NaN before any physics arithmetic.
+  (def bounded-v? ((a V3) (cap f64)) -> bool
+    (and (le (absf (v3-x a)) cap) (le (absf (v3-y a)) cap) (le (absf (v3-z a)) cap)))
+  ;; Use a deterministic fallback for an undefined or numerically degenerate direction.
+  (def unit-or ((a V3) (fallback V3)) -> V3
+    (let ((n2 (norm2 a))) (if (and (f64> n2 1.0e-300) (finite? n2)) (scale a (f64/ 1.0 (f64sqrt n2))) fallback)))
+  ;; Supported positive size domain keeps inertia and its inverse representable.
+  (def size? ((x f64)) -> bool (and (ge x 1.0e-6) (le x 1.0e6)))
+  ;; Supported positive dynamic mass domain also bounds mass-ratio arithmetic.
+  (def mass? ((x f64)) -> bool (and (ge x 1.0e-9) (le x 1.0e9)))
+
+  ;; Hamilton quaternion, scalar first. Raw values are admitted only after validation.
+  (struct Quat (w f64) (x f64) (y f64) (z f64))
+
+  ;; Neutral local-to-world rotation.
+  (def identity () -> Quat (make-quat 1.0 0.0 0.0 0.0))
+  ;; Vector part of a Hamilton quaternion.
+  (def- imaginary ((a Quat)) -> V3 (make-v3 (quat-x a) (quat-y a) (quat-z a)))
+  ;; Join scalar and vector parts without changing their magnitudes.
+  (def- quat ((w f64) (a V3)) -> Quat (make-quat w (v3-x a) (v3-y a) (v3-z a)))
+  ;; Sum of four squares, for admission and renormalization.
+  (def- qnorm2 ((a Quat)) -> f64 (f64+ (f64* (quat-w a) (quat-w a)) (norm2 (imaginary a))))
+  ;; Pose admission accepts only finite unit quaternions within rounding tolerance.
+  (def unit-quat? ((a Quat)) -> bool (le (absf (f64- (qnorm2 a) 1.0)) 1.0e-10))
+  ;; Scale with a precomputed norm, avoiding a second square sum on integration stages.
+  (def- renorm-with-norm ((a Quat) (n2 f64)) -> Quat
+    (let ((s (f64/ 1.0 (f64sqrt n2)))) (quat (f64* (quat-w a) s) (scale (imaginary a) s))))
+  ;; Scale before squaring so normalization works even for very large or subnormal inputs.
+  (def normalize-quat ((a Quat)) -> (r/Result Quat str)
+    (let* ((w (quat-w a)) (x (quat-x a)) (y (quat-y a)) (z (quat-z a))
+           (s (maxf (maxf (absf w) (absf x)) (maxf (absf y) (absf z)))))
+      (if (and (finite? w) (finite? x) (finite? y) (finite? z) (f64> s 0.0))
+        (let ((b (make-quat (f64/ w s) (f64/ x s) (f64/ y s) (f64/ z s))))
+          (r/Ok (renorm-with-norm b (qnorm2 b))))
+        (r/Err "physics3d: cannot normalize quaternion"))))
+  ;; Keep normal integration unchanged, scaling first only for extreme intermediates.
+  (def- renorm ((a Quat)) -> Quat
+    (let ((n2 (qnorm2 a)))
+      (if (and (f64> n2 1.0e-300) (finite? n2)) (renorm-with-norm a n2)
+        (match (normalize-quat a) ((r/Ok b) b) ((r/Err _) (identity))))))
+  ;; Hamilton product: apply b first, then a.
+  (def multiply ((a Quat) (b Quat)) -> Quat
+    (let* ((aw (quat-w a)) (bw (quat-w b)) (av (imaginary a)) (bv (imaginary b)))
+      (quat (f64- (f64* aw bw) (dot av bv)) (v+ (v+ (scale bv aw) (scale av bw)) (cross av bv)))))
+  ;; Inverse of a unit quaternion.
+  (def conjugate ((a Quat)) -> Quat (quat (quat-w a) (scale (imaginary a) -1.0)))
+  ;; Rotate without constructing a pure quaternion and computing two full products.
+  (def rotate ((a Quat) (v V3)) -> V3
+    (let* ((u (imaginary a)) (t0 (scale (cross u v) 2.0)))
+      (v+ (add-scaled v t0 (quat-w a)) (cross u t0))))
+  ;; Express a world vector in the local frame of a unit quaternion.
+  (def unrotate ((a Quat) (v V3)) -> V3 (rotate (conjugate a) v))
+  ;; Build a unit rotation about a nonzero axis; angles are radians in the trig kernel's domain.
+  (def axis-angle ((axis V3) (angle f64)) -> (r/Result Quat str)
+    (let* ((h (f64* angle 0.5)) (u (unit-or axis (zero))))
+      (if (and (f64< (absf h) 1048576.0) (f64> (norm2 u) 0.0))
+        (normalize-quat (quat (trig/geo-cos h) (scale u (trig/geo-sin h))))
+        (r/Err "physics3d: invalid axis or angle"))))
+
+  ;; Column-major 3-by-3 operator on Cartesian vectors.
+  (struct M3 (x V3) (y V3) (z V3))
+  ;; Body axes expressed in the world frame.
+  (def rotation-matrix ((a Quat)) -> M3
+    (make-m3 (rotate a (ex)) (rotate a (ey)) (rotate a (ez))))
+  ;; Exchange matrix rows and columns.
+  (def transpose ((a M3)) -> M3
+    (let ((x (m3-x a)) (y (m3-y a)) (z (m3-z a)))
+      (make-m3 (make-v3 (v3-x x) (v3-x y) (v3-x z)) (make-v3 (v3-y x) (v3-y y) (v3-y z))
+        (make-v3 (v3-z x) (v3-z y) (v3-z z)))))
+  ;; Three products in the established accumulation order; no intermediate vector boxes.
+  (def- lin3 ((ux f64) (uy f64) (uz f64) (x f64) (y f64) (z f64)) -> f64
+    (f64+ (f64+ (f64* ux x) (f64* uy y)) (f64* uz z)))
+  ;; Apply a column-major linear map to a vector.
+  (def mv ((a M3) (b V3)) -> V3
+    (let ((u (m3-x a)) (v (m3-y a)) (w (m3-z a)) (x (v3-x b)) (y (v3-y b)) (z (v3-z b)))
+      (make-v3 (lin3 (v3-x u) (v3-x v) (v3-x w) x y z)
+        (lin3 (v3-y u) (v3-y v) (v3-y w) x y z)
+        (lin3 (v3-z u) (v3-z v) (v3-z w) x y z))))
+  ;; Apply a diagonal map in the body's principal frame.
+  (def- diag ((a V3) (b V3)) -> V3
+    (make-v3 (f64* (v3-x a) (v3-x b)) (f64* (v3-y a) (v3-y b)) (f64* (v3-z a) (v3-z b))))
+  ;; R D R^T applied directly, without allocating the full matrix.
+  (def angular-momentum ((a Quat) (principal V3) (omega V3)) -> V3
+    (rotate a (diag principal (unrotate a omega))))
+  ;; Build R D R^T from the local diagonal (inertia or inverse inertia).
+  (def world-tensor ((a Quat) (principal V3)) -> M3
+    (let* ((rm (rotation-matrix a)) (rt (transpose rm)))
+      (make-m3 (mv rm (diag principal (m3-x rt))) (mv rm (diag principal (m3-y rt))) (mv rm (diag principal (m3-z rt))))))
+  ;; Invert a positive principal tensor and rotate it into world coordinates.
+  (def world-inv-inertia ((a Quat) (principal V3)) -> (r/Result M3 str)
+    (let ((x (v3-x principal)) (y (v3-y principal)) (z (v3-z principal)))
+      (if (and (unit-quat? a) (ge x 1.0e-300) (ge y 1.0e-300) (ge z 1.0e-300)
+               (finite? x) (finite? y) (finite? z))
+        (r/Ok (world-tensor a (make-v3 (f64/ 1.0 x) (f64/ 1.0 y) (f64/ 1.0 z))))
+        (r/Err "physics3d: invalid orientation or inertia"))))
+  ;; 1/2 omega dot L, evaluated in the principal frame.
+  (def rotational-energy ((a Quat) (principal V3) (omega V3)) -> f64
+    (let ((u (unrotate a omega))) (f64* 0.5 (dot u (diag principal u)))))
+
+  ;; Principal inertia of a uniform solid box, with extents measured from its center.
+  (def box-inertia ((mass f64) (half V3)) -> (r/Result V3 str)
+    (let ((x (v3-x half)) (y (v3-y half)) (z (v3-z half)))
+      (if (and (mass? mass) (size? x) (size? y) (size? z))
+        (let ((k (f64/ mass 3.0)) (xx (f64* x x)) (yy (f64* y y)) (zz (f64* z z)))
+          (r/Ok (make-v3 (f64* k (f64+ yy zz)) (f64* k (f64+ xx zz)) (f64* k (f64+ xx yy)))))
+        (r/Err "physics3d: invalid box mass or size"))))
+  ;; Principal inertia of a uniform solid sphere.
+  (def sphere-inertia ((mass f64) (radius f64)) -> (r/Result V3 str)
+    (if (and (mass? mass) (size? radius))
+      (let ((d (f64* (f64* mass 0.4) (f64* radius radius)))) (r/Ok (make-v3 d d d)))
+      (r/Err "physics3d: invalid sphere mass or size")))
+  ;; Integrate the cylinder and both hemispheres, including the hemisphere centroid offset 3r/8.
+  (def capsule-inertia ((mass f64) (radius f64) (half f64)) -> (r/Result V3 str)
+    (if (and (mass? mass) (size? radius) (ge half 0.0) (le half 1.0e6))
+      (let* ((sphere (f64* (f64/ (f64* 2.0 radius) (f64+ (f64* 3.0 half) (f64* 2.0 radius))) mass))
+             (cyl (f64- mass sphere)) (rr (f64* radius radius)) (hh (f64* half half))
+             (base (f64* (f64* 0.4 sphere) rr))
+             (ax (f64+ base (f64* (f64* 0.5 cyl) rr)))
+             (tr (f64+ (f64* cyl (f64+ (f64* 0.25 rr) (f64/ hh 3.0)))
+                   (f64+ base (f64* sphere (f64+ hh (f64* 0.75 (f64* half radius))))))))
+        (r/Ok (make-v3 tr ax tr)))
+      (r/Err "physics3d: invalid capsule mass or size")))
+
+  ;; Add a weighted derivative to the orientation in R^4.
+  (def- add-derivative ((a Quat) (b Quat) (s f64)) -> Quat
+    (quat (f64+ (quat-w a) (f64* (quat-w b) s)) (v+ (imaginary a) (scale (imaginary b) s))))
+  ;; Torque-free ODE q' = (0, I_world^-1 L) q / 2; stage q is projected onto SO(3).
+  (def- derivative ((a Quat) (inv V3) (momentum V3)) -> Quat
+    (let* ((u (renorm a)) (w (scale (angular-momentum u inv momentum) 0.5)))
+      (multiply (quat 0.0 w) u)))
+  ;; Integrate orientation at fixed world spin momentum (fourth order, validated domain).
+  (def advance-rotation ((a Quat) (inv V3) (momentum V3) (dt f64)) -> Quat
+    (if (f64= (norm2 momentum) 0.0) a
+      (let* ((h (f64* dt 0.5)) (k1 (derivative a inv momentum))
+             (k2 (derivative (add-derivative a k1 h) inv momentum))
+             (k3 (derivative (add-derivative a k2 h) inv momentum))
+             (k4 (derivative (add-derivative a k3 dt) inv momentum))
+             (s (f64/ dt 6.0)))
+        (renorm (add-derivative (add-derivative (add-derivative (add-derivative a k1 s) k2 (f64* 2.0 s)) k3 (f64* 2.0 s)) k4 s))))))

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...
 ;;;   (default: all)
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
@@ -267,6 +267,7 @@
 ;;;         80,000-mutant grammar/input fuzz suite (tests/exp_peg_hostile_test.aln, 0 raises, bounded RSS, all modes + AArch64).
 ;;;   physics2d   strict pure convex collision and rigid-body world suites, exact state parity across modes and AArch64,
 ;;;               four review regressions, and 40,000 rejection and degeneracy trials at -O2 and -O2 GC64K.
+;;;   physics3d  Pure rigid-body mechanics, SHA-256 transcript parity, and 64,000 bounded edge trials in two GC modes.
 ;;;   scicomp  exp.sparse, exp.ode and exp.interp (and their submodules) zero-caps strict compiles, the pure suite
 ;;;         (tests/exp_scicomp_test.aln) and the adversarial-review regressions (tests/exp_scicomp_regress_test.aln,
 ;;;         22 checks) in every mode and AArch64 -O2 under qemu-aarch64, the 56,000-case hostile fuzz
@@ -3444,6 +3445,37 @@
         "tests/exp_physics2d_review_test.aln" (list "main") "PHYSICS2D_REVIEW_OK")
       (run-physics2d-edges repo-dir alien tmp-dir flags))))
 
+;; Compile the rejection campaign once and check wall time, managed heap and GNU time RSS in both modes.
+(def- run-physics3d-edges ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "physics3d_edges"))
+         (argv (list alien "-O2" "--lib-dir" "lib" "--strict-types" "--caps" "none"
+                     "--file" "tests/exp_physics3d_edge_test.aln" "--bin" bin))
+         (built (run-marker-check repo-dir "exp.physics3d edge binary" argv nil nil tally))
+         (tm (sh/find-gnu-time)))
+    (cond ((not (sh/file-p bin)) built)
+      ((null (sh/which "timeout")) (print "[SKIP] exp.physics3d edges: timeout not found") built)
+      (t (let* ((cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+                (limits (vec 16777216 2147483648 (if tm 65536 0) 60))
+                (marker "P3D_EDGE_OK trials=64000 rejected=58000 valid=6000 raises=0 nonfinite=0"))
+           (if tm nil (print "[SKIP] exp.physics3d edge RSS: GNU time not found"))
+           (->> built
+             (run-peak-live-case cmd "exp.physics3d edges -O2" "main" marker limits)
+             (run-peak-live-case (append cmd (list "--gc-size" "65536"))
+               "exp.physics3d edges -O2 GC64K" "main" marker limits)))))))
+
+;; Exercise all three strict modules, the deterministic mechanics transcript and the bounded edge campaign.
+(def- run-physics3d ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "physics3d_quat" "physics3d_collide" "physics3d_world"))
+    (run-modes repo-dir alien "exp.physics3d mechanics oracles" "tests/exp_physics3d_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_physics3d" "tests/exp_physics3d_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_physics3d_review" "tests/exp_physics3d_review_test.aln")
+    (run-physics3d-edges repo-dir alien tmp-dir)))
+
 ;; Hashes the oracle's native stdout, excluding compilation logs and stderr, and pins the full report.
 (def- timeseries-hash (repo-dir cmd label tally) (!io !exec)
   (let* ((r (sh/exec-in-dir repo-dir nil (append (list "timeout" "60") cmd) ""))
@@ -4319,7 +4351,8 @@
          (t73 (if (or all-p (equal section "ropecrdt")) (run-ropecrdt repo-dir alien tmp-dir t72) t72))
          (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73))
          (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74))
-         (t76 (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
+         (t76a (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
+         (t76 (if (or all-p (equal section "physics3d")) (run-physics3d repo-dir alien tmp-dir t76a) t76a))
          (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76))
          (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77))
          (t79 (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78))
@@ -4652,7 +4685,7 @@
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "delaunay" "ann" "ddg" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "http2" "peg" "physics2d" "timeseries"
+        "ropecrdt" "http2" "peg" "physics2d" "physics3d" "timeseries"
         "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam"))
 
 ;; True iff every section argument in xs is a recognized section name.
@@ -4725,7 +4758,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
