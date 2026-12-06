@@ -1,9 +1,11 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 100,000-trial hostile & differential fuzz gate:
-;;;   - 50,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, exp.html5, js_vm)
-;;;   - 20,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
-;;;   - 15,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
-;;;   - 15,000 sec_url RFC 3986 / IPv6 / SSRF / Punycode differential trials (accepted URLs satisfy strict invariants)
-;;; Compile & run: build/alien --lib-dir lib --caps none -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 1,000,000-trial hostile & differential fuzz gate:
+;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, exp.html5, js_vm)
+;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
+;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
+;;;   - 250,000 sec_url RFC 3986 / IPv6 / SSRF / Punycode differential trials (accepted URLs satisfy strict invariants)
+;;;   - 250,000 CookieJar 3P/CRLF smuggling + HttpCache origin-partition + PDF-magic + SSE crash-freedom trials
+;;;   - 100,000 js_compile (JBC) <-> js_vm (AST) differential equivalence trials
+;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
 (import exp.browser.verify_sec :as vs)
@@ -17,7 +19,10 @@
 (import exp.browser.bipc :as bp)
 (import exp.browser.css_parse :as css)
 (import exp.browser.js_vm :as js)
+(import exp.browser.js_compile :as jc)
 (import exp.browser.legacy_html :as lh)
+(import exp.browser.net_cache :as nc)
+(import exp.browser.pdf_view :as pv)
 
 ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
 (def lcg-next ((st i64)) -> i64
@@ -209,6 +214,80 @@
                        (not (equal h "169.254.169.254"))))))))
       (if (not ok) (cons (+ 85000 (+ i 1)) r1) (fuzz-diff-url-loop (+ i 1) total r1 pol)))))
 
+;; Phase 5: Differential equivalence fuzzing between flat-register JBC (`js_compile.aln`) and AST interpreter (`js_vm.aln`).
+;; Exercises self-aliasing RHS (`x = y + x`, `x = 2 * x`, `x = y - x`, `x = (x + 1) * x`), asserts compiled path
+;; actually runs on eligible shapes, and compares compiled DOM & variable outputs directly against js_vm!
+(def- fuzz-diff-jbc-loop ((i i64) (total i64) (rng i64) (r0 js/JsRealm) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (n (fx+ 1 (mod r1 20)))
+           (a0 (fx+ 1 (mod (fxshr r1 5) 17)))
+           (k (mod (fxshr r1 10) 8))
+           (must-compile? (fx< k 6))
+           (src (cond
+                  ((fx= k 0) (cat "let s = " (str a0) "; let i = 0; while (i < " (str n) ") { s = s + i; i = i + 1; } document.getElementById(\"out\").textContent = \"v=\" + s;"))
+                  ((fx= k 1) (cat "let x = " (str a0) "; let y = " (str n) "; x = y + x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 2) (cat "let x = " (str a0) "; x = 2 * x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 3) (cat "let x = " (str a0) "; let y = " (str n) "; x = y - x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 4) (cat "let x = " (str a0) "; x = (x + 1) * x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 5) (cat "let x = " (str a0) "; let y = " (str n) "; if (x > y) { x = y * 2 + x; } else { x = (y - x) + x * 3; } document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 6) (cat "let b = " (str a0) " < " (str n) "; document.getElementById(\"out\").textContent = \"v=\" + b;"))
+                  (t "eval(\"1+1\");")))
+           (ok
+             (if (fx= k 7)
+               (match (jc/js-exec-fast src r0 lims) ((res/Err _) t) ((res/Ok _) nil))
+               (let ((prog (jc/js-compile src)))
+                 (if (and must-compile? (null prog))
+                   nil
+                   (match (jc/js-exec-fast src r0 lims)
+                     ((res/Err _) nil)
+                     ((res/Ok pr1)
+                      (match (js/js-exec-source src r0 lims)
+                        ((res/Err _) nil)
+                        ((res/Ok pr2)
+                         (let* ((d1 (js/jsdomnode-text (get (js/jsrealm-dom (cdr pr1)) "out")))
+                                (d2 (js/jsdomnode-text (get (js/jsrealm-dom (cdr pr2)) "out")))
+                                (v1 (js/jsrealm-vars (cdr pr1)))
+                                (v2 (js/jsrealm-vars (cdr pr2)))
+                                (vx-ok (or (not (has v2 "x"))
+                                           (and (has v1 "x")
+                                                (equal (js/js-val-to-str (get v1 "x"))
+                                                       (js/js-val-to-str (get v2 "x")))))))
+                           (and (equal d1 d2) vx-ok)))))))))))
+      (if (not ok) (cons (fx+ 800000 (fx+ i 1)) r1) (fuzz-diff-jbc-loop (fx+ i 1) total r1 r0 lims)))))
+
+;; Phase 6: CookieJar CRLF/3P smuggling + HttpCache origin-partition + PDF-magic + SSE crash-freedom fuzzing.
+(def- fuzz-v3-net-pdf-loop ((i i64) (total i64) (rng i64) (orig-a u/Origin) (orig-b u/Origin)
+                            (su-a u/SafeUrl) (su-b u/SafeUrl) (pol u/UrlPolicy) (lims lim/BrowserLimits))
+    -> (pair i64 i64)
+  (if (fx>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (k (mod r1 5))
+           (ok
+             (cond
+               ((fx= k 0)
+                (match (nc/cookie-jar-set-header (nc/cookie-jar-new) orig-a su-b
+                         (cat "trk" (str (mod r1 99)) "=1; Secure; Path=/"))
+                  ((res/Err _) t) ((res/Ok _) nil)))
+               ((fx= k 1)
+                (match (nc/cookie-jar-set-header (nc/cookie-jar-new) orig-a su-a
+                         (cat "a=1\r\nX-Smuggle: " (str (mod r1 99))))
+                  ((res/Err _) t) ((res/Ok _) nil)))
+               ((fx= k 2)
+                (let* ((u (cat "https://cdn.dev/r/" (str (mod r1 999))))
+                       (c1 (nc/http-cache-put (nc/http-cache-new 8 8192) orig-a u "application/vnd.alien.aml+bin"
+                             200 "application/vnd.alien.aml+bin" "\"e\"" "max-age=60" "B" 100)))
+                  (null (nc/http-cache-lookup c1 orig-b u "application/vnd.alien.aml+bin" 200))))
+               ((fx= k 3)
+                (let ((_ (pv/pdf-open-and-lower (mutate-str "%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF" r1) pol lims))) t))
+               (t
+                (let ((_ (nc/sse-parse-events (mutate-str "id: 1\nevent: x\ndata: hi\n\n" r1) lims))) t)))))
+      (if (not ok)
+        (cons (fx+ 600000 (fx+ i 1)) r1)
+        (fuzz-v3-net-pdf-loop (fx+ i 1) total r1 orig-a orig-b su-a su-b pol lims)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -216,7 +295,10 @@
                  2000 4000 100000 512 65536 500 8 32 4000 4 4 262144))
          (pol (u/url-default-policy))
          (apol (sv/audit-default-policy))
-         (orig (u/make-origin 1 "https" "alien.dev" 443 nil))
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.dev" 443 nil))
+         (orig-b (u/make-origin (vs/SCHEME-HTTPS) "https" "evil.dev" 443 nil))
+         (su-a (match (u/sec-url-parse "https://alien.dev/p" pol) ((res/Ok x) x) ((res/Err e) (error e))))
+         (su-b (match (u/sec-url-parse "https://evil.dev/p" pol) ((res/Ok x) x) ((res/Err e) (error e))))
          (seed-aml "(aml 1 (head (title \"Fuzz\") (caps none) (theme (token bg #0e1116) (style c (bg @bg) (pad 8px)))) (state (x i64 1)) (update (on (Inc) (set x (+ x 1)))) (view (page :style c (h1 \"Hi\") (p (bind-text (int->str x))) (btn :on-tap (Inc) \"+\"))))")
          (seed-doc (match (ap/aml-parse-opts seed-aml lims)
                      ((res/Ok d) d)
@@ -227,14 +309,17 @@
          (seed-css "@media (min-width: 640px) { .card { background: #161b22; padding: 12px; --v: 8px; margin: var(--v, 4px); } }")
          (seed-html "<html><head><title>T</title><style>p{color:red}</style></head><body><div class=\"card\"><a href=\"https://alien.dev\">Hi</a></div></body></html>")
          (seed-js "let a = 1; while (a < 5) { a = a + 1; } console.log(a);")
-         (r0 (js/js-realm-new (map)))
-         (p1 (fuzz-hostile-loop 0 50000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
-         (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 20000 (cdr p1) orig apol lims) p1))
-         (p3 (if (= (car p2) 0) (fuzz-diff-vm-loop 0 15000 (cdr p2) lims) p2))
-         (p4 (if (= (car p3) 0) (fuzz-diff-url-loop 0 15000 (cdr p3) pol) p3)))
-    (if (= (car p4) 0)
+         (r0 (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
+         (p1 (fuzz-hostile-loop 0 250000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
+         (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 50000 (cdr p1) orig apol lims) p1))
+         (p3 (if (= (car p2) 0) (fuzz-diff-vm-loop 0 100000 (cdr p2) lims) p2))
+         (p4 (if (= (car p3) 0) (fuzz-diff-url-loop 0 250000 (cdr p3) pol) p3))
+         (p5 (if (= (car p4) 0) (fuzz-v3-net-pdf-loop 0 250000 (cdr p4) orig orig-b su-a su-b pol lims) p4))
+         (p6 (if (= (car p5) 0) (fuzz-diff-jbc-loop 0 100000 (cdr p5) r0 lims) p5)))
+    (if (= (car p6) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 100000/100000 hostile + differential trials clean "
-                    "(50k hostile + 20k aml<->amlb + 15k amlv1 + 15k url, seed=" (str seed) ")\n"))
+        (print (cat "[PASS] test_browser_fuzz: 1000000/1000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k cookie/cache/pdf/sse + 100k jbc<->ast, seed="
+                    (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p4)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p6)) " (seed=" (str seed) ")")))))

@@ -10,17 +10,23 @@
           livefetchresp-final-url livefetchresp-final-origin livefetchresp-status
           livefetchresp-content-type livefetchresp-body livefetchresp-raw-sha256
           livefetchresp-hops livefetchresp-pinned-ip livefetchresp-headers
-          net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned)
+          CachedFetchOutcome make-cachedfetchoutcome cachedfetchoutcome-p
+          cachedfetchoutcome-resp cachedfetchoutcome-cache cachedfetchoutcome-jar cachedfetchoutcome-from-cache
+          net-live-accept-header net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
+          net-live-fetch-cached net-live-fetch-cached-pinned
+          net-live-fetch-sse net-live-fetch-sse-pinned net-live-ws-exchange)
 
   (import result :as res)
   (import acr_net :as anet)
   (import acr_http :as http)
   (import acr_http_client :as hc)
+  (import acr_ws :as ws)
   (import exp.deflate :as z)
   (import exp.browser.verify_sec :as vs)
   (import exp.browser.limits :as lim)
   (import exp.browser.sec_url :as u)
   (import exp.browser.sec_validate :as sv)
+  (import exp.browser.net_cache :as nc)
 
   ;; Verified live HTTP/HTTPS fetch response with authenticated final origin and raw payload SHA-256.
   (struct LiveFetchResp
@@ -99,12 +105,16 @@
   (def- live-accept-header () -> str
     "application/vnd.alien.aml+bin, application/vnd.alien.aml+sexp;q=0.9, text/html;q=0.5")
 
-  ;; Strip Cookie/Authorization headers on cross-origin redirect hops.
+  ;; Canonical AlienBrowser Accept negotiation header.
+  (def net-live-accept-header () -> str
+    (live-accept-header))
+
+  ;; Strip Cookie, Authorization, and If-None-Match headers on cross-origin redirect hops (prevents ETag tracking!).
   (def- strip-cred-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs)
       (reverse acc)
       (let ((k (bytes-ascii-downcase (car (car hs)))))
-        (if (or (equal k "cookie") (equal k "authorization"))
+        (if (or (equal k "cookie") (equal k "authorization") (equal k "if-none-match"))
           (strip-cred-hdrs (cdr hs) acc)
           (strip-cred-hdrs (cdr hs) (cons (car hs) acc))))))
 
@@ -129,9 +139,12 @@
             (t (res/Err (cat "ERR_ENCODING: unsupported live Content-Encoding " enc))))))))
 
   ;; Perform one IP-pinned HTTP/HTTPS fetch hop, recursively following validated redirects (<= 5 hops).
+  ;; When `check-sse?` is true, re-verifies `sse-url-allowed?` on EVERY redirect hop (Opus H2 / Neon H4 fix!).
   (def- fetch-hop-loop ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
                         (upol u/UrlPolicy) (lims lim/BrowserLimits) (pinned-tls-pub str)
-                        (timeout-ms i64)) -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
+                        (timeout-ms i64) (check-sse? bool) (cap-mask i64)
+                        (tab-orig (? u/Origin)) (allow-origs (list str)))
+      -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
     (let* ((orig (u/safeurl-origin su))
            (sid (u/safeurl-scheme-id su)))
       (if (= sid (vs/SCHEME-AML))
@@ -168,11 +181,15 @@
                         ((res/Ok _)
                          (let* ((same? (u/origin-same? orig (u/safeurl-origin next-su)))
                                 (hdrs1 (if same? hdr-pairs (strip-cred-hdrs hdr-pairs nil))))
-                           ;; M9 FIX: fail closed on cross-origin HTTPS redirect when carrying a single-origin TLS pin.
-                           (if (and (not same?) (= (u/safeurl-scheme-id next-su) (vs/SCHEME-HTTPS))
-                                    (> (len pinned-tls-pub) 0))
-                             (res/Err "ERR_TLS_PIN: cross-origin HTTPS redirect refused under single-origin TLS pin")
-                             (fetch-hop-loop next-su hdrs1 (+ hops 1) upol lims pinned-tls-pub timeout-ms)))))))
+                           (cond
+                             ((and check-sse? (not (null tab-orig))
+                                   (not (nc/sse-url-allowed? cap-mask tab-orig next-su allow-origs)))
+                              (res/Err "ERR_CAP_SSE_REDIRECT: SSE redirect denied by origin/capability policy"))
+                             ((and (not same?) (= (u/safeurl-scheme-id next-su) (vs/SCHEME-HTTPS))
+                                   (> (len pinned-tls-pub) 0))
+                              (res/Err "ERR_TLS_PIN: cross-origin HTTPS redirect refused under single-origin TLS pin"))
+                             (t (fetch-hop-loop next-su hdrs1 (+ hops 1) upol lims pinned-tls-pub timeout-ms
+                                  check-sse? cap-mask tab-orig allow-origs))))))))
                    (let* ((enc (get-or nhdrs "content-encoding" ""))
                           (ct (get-or nhdrs "content-type" "application/octet-stream"))
                           (raw-body (get raw-resp (quote :body))))
@@ -181,6 +198,144 @@
                        ((res/Ok body)
                         (res/Ok (make-livefetchresp (u/safeurl-canonical su) orig st ct body (sha256 raw-body)
                                   hops pinned-ip nhdrs))))))))))))))
+
+  ;; Verified live fetch outcome bundled with updated origin-partitioned HTTP cache and first-party CookieJar.
+  (struct CachedFetchOutcome
+    (resp LiveFetchResp)
+    (cache nc/HttpCache)
+    (jar nc/CookieJar)
+    (from-cache bool))
+
+  ;; Execute a live HTTP or pinned-TLS HTTPS fetch integrated with origin-partitioned HTTP Cache
+  ;; (including 304 Not Modified body reuse + TTL refresh -- Opus M3 / Neon M8 fix!) and strict 1P CookieJar.
+  (def net-live-fetch-cached-pinned ((raw-url str) (top-origin u/Origin) (cache nc/HttpCache) (jar nc/CookieJar)
+                                     (now-ms i64) (upol u/UrlPolicy) (limits lim/BrowserLimits)
+                                     (pinned-tls-pub str) (timeout-ms i64))
+      -> (res/Result CachedFetchOutcome str) (!io !fs-ro !try)
+    (match (u/sec-url-parse raw-url upol)
+      ((res/Err e) (res/Err e))
+      ((res/Ok su)
+       (if (= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
+         (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
+         (let* ((acc (live-accept-header))
+                (canon (u/safeurl-canonical su))
+                (hit (nc/http-cache-lookup cache top-origin canon acc now-ms)))
+           (if (not (null hit))
+             (let ((resp (make-livefetchresp canon (u/safeurl-origin su) (nc/cacheentry-status hit)
+                           (nc/cacheentry-content-type hit) (nc/cacheentry-body hit)
+                           (sha256 (nc/cacheentry-body hit)) 0 "cache" (map))))
+               (res/Ok (make-cachedfetchoutcome resp cache jar t)))
+             (let* ((cond-h (nc/http-cache-conditional-headers cache top-origin canon acc))
+                    (ck (nc/cookie-jar-build-header-at jar top-origin su now-ms))
+                    (base-h (list (cons "accept" acc)
+                                  (cons "accept-encoding" "gzip, deflate")
+                                  (cons "referrer-policy" "no-referrer")
+                                  (cons "user-agent" "AlienBrowser/3.0")))
+                    (h1 (append cond-h base-h))
+                    (h2 (if (> (len ck) 0) (cons (cons "cookie" ck) h1) h1)))
+               (match (fetch-hop-loop su h2 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms
+                        nil 0 nil nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok resp)
+                  (let* ((nh (livefetchresp-headers resp))
+                         (sc (get-or nh "set-cookie" ""))
+                         (jar1 (if (> (len sc) 0)
+                                 (match (u/sec-url-parse (livefetchresp-final-url resp) upol)
+                                   ((res/Ok fsu)
+                                    (match (nc/cookie-jar-set-header-at jar top-origin fsu sc now-ms)
+                                      ((res/Ok j1) j1)
+                                      ((res/Err _) jar)))
+                                   ((res/Err _) jar))
+                                 jar))
+                         (st (livefetchresp-status resp))
+                         (et (get-or nh "etag" ""))
+                         (cc (get-or nh "cache-control" ""))
+                         (vary (bytes-ascii-downcase (get-or nh "vary" "")))
+                         (vary-bad (or (equal vary "*") (>= (bytes-find-byte vary 0 42) 0))))
+                    (if (= st 304)
+                      (let ((stale (nc/http-cache-lookup-stale cache top-origin canon acc)))
+                        (if (null stale)
+                          (res/Ok (make-cachedfetchoutcome resp cache jar1 nil))
+                          (let* ((et1 (if (> (len et) 0) et (nc/cacheentry-etag stale)))
+                                 (body1 (nc/cacheentry-body stale))
+                                 (ct1 (nc/cacheentry-content-type stale))
+                                 (cache1 (if vary-bad cache
+                                           (nc/http-cache-put cache top-origin canon acc 200 ct1 et1 cc body1 now-ms)))
+                                 (resp200 (make-livefetchresp canon (livefetchresp-final-origin resp) 200 ct1
+                                            body1 (sha256 body1) (livefetchresp-hops resp)
+                                            (livefetchresp-pinned-ip resp) nh)))
+                            (res/Ok (make-cachedfetchoutcome resp200 cache1 jar1 t)))))
+                      (let ((cache1 (if (and (= st 200) (not vary-bad))
+                                      (nc/http-cache-put cache top-origin (livefetchresp-final-url resp) acc
+                                        200 (livefetchresp-content-type resp) et cc (livefetchresp-body resp) now-ms)
+                                      cache)))
+                        (res/Ok (make-cachedfetchoutcome resp cache1 jar1 nil))))))))))))))
+
+  ;; Convenience HTTP cached fetch wrapper (passes empty TLS pin).
+  (def net-live-fetch-cached ((raw-url str) (top-origin u/Origin) (cache nc/HttpCache) (jar nc/CookieJar)
+                              (now-ms i64) (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
+      -> (res/Result CachedFetchOutcome str) (!io !fs-ro !try)
+    (net-live-fetch-cached-pinned raw-url top-origin cache jar now-ms upol limits "" timeout-ms))
+
+  ;; Capability-gated, DNS-rebind-pinned SSE fetch enforcing sse-url-allowed? on EVERY redirect hop (Opus H2/M4 fix!).
+  (def net-live-fetch-sse-pinned ((raw-url str) (cap-mask i64) (tab-origin u/Origin)
+                                  (allow-origins (list str)) (upol u/UrlPolicy) (limits lim/BrowserLimits)
+                                  (pinned-tls-pub str) (timeout-ms i64))
+      -> (res/Result (list nc/SseEvent) str) (!io !fs-ro !try)
+    (match (u/sec-url-parse raw-url upol)
+      ((res/Err e) (res/Err e))
+      ((res/Ok su)
+       (if (not (nc/sse-url-allowed? cap-mask tab-origin su allow-origins))
+         (res/Err "ERR_CAP_SSE: tab lacks CAP_NET_SSE or directional network capability")
+         (let ((hdrs (list (cons "accept" "text/event-stream")
+                           (cons "cache-control" "no-cache")
+                           (cons "referrer-policy" "no-referrer")
+                           (cons "user-agent" "AlienBrowser/3.0"))))
+           (match (fetch-hop-loop su hdrs 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms
+                    t cap-mask tab-origin allow-origins)
+             ((res/Err e) (res/Err e))
+             ((res/Ok resp) (nc/sse-parse-events (livefetchresp-body resp) limits))))))))
+
+  ;; Convenience HTTP SSE fetch wrapper.
+  (def net-live-fetch-sse ((raw-url str) (cap-mask i64) (tab-origin u/Origin)
+                           (allow-origins (list str)) (upol u/UrlPolicy) (limits lim/BrowserLimits)
+                           (timeout-ms i64))
+      -> (res/Result (list nc/SseEvent) str) (!io !fs-ro !try)
+    (net-live-fetch-sse-pinned raw-url cap-mask tab-origin allow-origins upol limits "" timeout-ms))
+
+  ;; Capability-gated, DNS-rebind-pinned live WebSocket single text message exchange over acr_ws.
+  ;; Fails closed on HTTPS/WSS to prevent silent plaintext downgrade (Opus H1 / Neon H3 fix!),
+  ;; and enforces msg <= 65536 bytes before sending.
+  (def net-live-ws-exchange ((raw-url str) (cap-mask i64) (tab-origin u/Origin) (allow-origins (list str))
+                             (msg str) (upol u/UrlPolicy) (timeout-ms i64))
+      -> (res/Result str str) (!io !fs-ro !actors !try !dyn)
+    (if (> (len msg) 65536)
+      (res/Err "ERR_WS_LIMIT: WebSocket message exceeds 65536 bytes")
+      (match (u/sec-url-parse raw-url upol)
+        ((res/Err e) (res/Err e))
+        ((res/Ok su)
+         (cond
+           ((not (nc/ws-url-allowed? cap-mask tab-origin su allow-origins))
+            (res/Err "ERR_CAP_WS: tab lacks CAP_NET_WS, allowlist, or mixed-content permission"))
+           ((= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))
+            (res/Err "ERR_WS_TLS: refusing plaintext TCP connection for wss:// HTTPS WebSocket"))
+           (t
+            (match (net-resolve-and-pin-ip su upol timeout-ms)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pinned-ip)
+               (let* ((req-path (if (> (len (u/safeurl-query su)) 0)
+                                  (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                  (u/safeurl-path su)))
+                      (opts (ws/make-wsopts 65536 timeout-ms timeout-ms 10))
+                      (conn (ws/acr-ws-connect-opts pinned-ip (u/safeurl-port su) req-path opts)))
+                 (if (null conn)
+                   (res/Err "ERR_WS_NET: WebSocket connect failed")
+                   (let* ((_ (ws/acr-ws-send-text conn msg))
+                          (reply (ws/acr-ws-recv-timeout conn timeout-ms))
+                          (_ (ws/acr-ws-close conn 1000 "done")))
+                     (if (null reply)
+                       (res/Err "ERR_WS_TIMEOUT: no WebSocket response received")
+                       (res/Ok (ws/wsmessage-data reply))))))))))))))
 
   ;; Prepare and execute a live HTTP fetch (with DNS-rebind IP pinning, redirect validation, Accept negotiation).
   (def net-live-fetch ((raw-url str) (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
@@ -199,5 +354,6 @@
          (let ((hdrs (list (cons "accept" (live-accept-header))
                            (cons "accept-encoding" "gzip, deflate")
                            (cons "referrer-policy" "no-referrer")
-                           (cons "user-agent" "AlienBrowser/1.0"))))
-           (fetch-hop-loop su hdrs 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms)))))))
+                           (cons "user-agent" "AlienBrowser/3.0"))))
+           (fetch-hop-loop su hdrs 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms
+             nil 0 nil nil)))))))
