@@ -46,13 +46,10 @@
       (values -1 0)))
 
   ;; Multiply by MurmurHash64A's 0xc6a4a7935bd1e995 modulo 2^64.
-  ;; Split the low-limb product into 16-bit columns to get the carry without a BigInt.
+  ;; Scaling the unsigned low limb by 2^28 makes fxmulhi recover its carry at bit 32.
   (def- murmur-mul ((lo i64) (hi i64)) -> (values i64 i64)
-    (let* ((a (fxand lo 65535)) (b (fxshr lo 16))
-           (mid (fx+ (fx+ (fx* a 23505) (fx* b 59797)) (fxshr (fx* a 59797) 16)))
-           (carry (fx+ (fx* b 23505) (fxshr mid 16))))
-      (values (u32 (fx* lo 1540483477))
-        (u32 (fx+ carry (fx+ (fx* lo 3332679571) (fx* hi 1540483477)))))))
+    (values (u32 (fx* lo 1540483477))
+      (u32 (fx+ (fxmulhi (fxshl lo 28) 1540483477) (fx+ (fx* lo 3332679571) (fx* hi 1540483477))))))
 
   ;; Mix one full little-endian word into MurmurHash64A's running state.
   (def- murmur-block ((lo i64) (hi i64) (klo i64) (khi i64)) -> (values i64 i64)
@@ -326,12 +323,21 @@
               (if (fx= (len next) 0) (res/Err "hll: invalid register or sparse table") (res/Ok next)))))
         (res/Err "hll: invalid state"))))
 
+  ;; Update a validated dense register. For common ranks, compare the suffix with
+  ;; the old rank's threshold before counting leading zeros.
+  (def- dense-hash-put ((v !i64-vec) (lo i64) (hi i64) (p i64)) -> !i64-vec
+    (let* ((cell (fx+ (header-size) (fxshr hi (fx- 32 p))))
+           (old (at v cell)) (rest (u32 (fxshl hi p))))
+      (cond
+        ((and (fx<= old 32) (fx>= rest (fxshl 1 (fx- 32 old)))) v)
+        (t (let ((rank (hll-rank lo hi p)))
+             (if (fx> rank old) (put v cell rank) v))))))
+
   ;; Tight affine loop over a dense table after validation. Caller already owns the table.
   (def- hll-dense-range ((v !i64-vec) (i i64) (end i64) (p i64) (sl i64) (sh i64)) -> !i64-vec
     (if (fx= i end) v
       (bind ((lo i64) (hi i64)) (murmur-int (u32 i) (u32 (fxshr i 32)) sl sh)
-        (let (((v !i64-vec) (dense-put v (fxshr hi (fx- 32 p)) (hll-rank lo hi p))))
-          (hll-dense-range v (fx+ i 1) end p sl sh)))))
+        (hll-dense-range (dense-hash-put v lo hi p) (fx+ i 1) end p sl sh))))
 
   ;; Fill the sparse table first and tail-switch to the dense loop when it converts.
   (def- hll-range ((v !i64-vec) (i i64) (end i64) (p i64) (sl i64) (sh i64)) -> !i64-vec
@@ -710,12 +716,12 @@
   (def- bloom-next ((i i64) (step i64) (m i64)) -> i64
     (let ((n (fx+ i step))) (if (fx>= n m) (fx- n m) n)))
 
-  ;; Set multiple bits by recycling the destination packed storage.
+  ;; Set probes in an owned filter whose words were already validated at entry.
   (def- bloom-set ((v !i64-vec) (i i64) (step i64) (m i64) (k i64)) -> !i64-vec
     (if (fx= k 0) v
-      (let* ((cell (fx+ 5 (fxshr i 5))) (old (bounded (at v cell) 0 4294967295)))
-        (if (fx< old 0) (bad-state)
-          (bloom-set (put v cell (fxor old (fxshl 1 (fxand i 31)))) (bloom-next i step m) step m (fx- k 1))))))
+      (let* ((cell (fx+ 5 (fxshr i 5))) (old (at v cell)))
+        (bloom-set (put v cell (fxor old (fxshl 1 (fxand i 31))))
+          (bloom-next i step m) step m (fx- k 1)))))
 
   ;; Probe strictly bounded locations and separate corrupt words from membership misses.
   (def- bloom-probe ((v i64-vec) (i i64) (step i64) (m i64) (k i64)) -> i64
@@ -784,20 +790,24 @@
           (if (fx= (len out) 0) (res/Err "bloom: invalid words") (res/Ok out)))
         (res/Err "bloom: incompatible or invalid states"))))
 
-  ;; Join valid 32-bit words in register order; nil means a malformed table.
-  (def- bloom-bytes ((v i64-vec) (i i64) (parts (list str))) -> (list str)
-    (if (fx< i 5) parts
+  ;; Append checked words directly to the wire builder without one allocation per word.
+  (def- bloom-bytes ((v i64-vec) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx= i n) out
       (let ((cell (bounded (at v i) 0 4294967295)))
-        (if (fx< cell 0) nil (bloom-bytes v (fx- i 1) (cons (bytes-u32 cell) parts))))))
+        (if (fx< cell 0) (strbuf-new 0)
+          (bloom-bytes v (fx+ i 1) n (strbuf-push-u32! out cell))))))
 
   ;; Encode BLM1 followed by word count, probe count, seed and little-endian words.
   (def (bloom-serialize a) ((raw a)) -> (res/Result str str)
     (let ((v (checked-packed raw)))
       (if (and (not (null v)) (bloom-header? v))
-        (let ((words (bloom-bytes v (fx- (len v) 1) nil)))
-          (if (null words) (res/Err "bloom: invalid words")
-            (res/Ok (bytes-concat (cons (cat "BLM1" (bytes-u32 (at v 1)) (bytes-byte (at v 2))
-                                           (bytes-u32 (at v 3)) (bytes-u32 (at v 4))) words)))))
+        (let* ((w (at v 1)) (n (len v))
+               (header (cat "BLM1" (bytes-u32 w) (bytes-byte (at v 2))
+                            (bytes-u32 (at v 3)) (bytes-u32 (at v 4))))
+               ((out !strbuf) (strbuf-push-str! (strbuf-new (fx+ 17 (fxshl w 2))) header))
+               ((out !strbuf) (bloom-bytes v 5 n out)))
+          (if (fx= (strbuf-len out) 0) (res/Err "bloom: invalid words")
+            (res/Ok (strbuf-to-str out))))
         (res/Err "bloom: invalid state"))))
 
   ;; Populate a freshly allocated table from a length-checked wire payload.

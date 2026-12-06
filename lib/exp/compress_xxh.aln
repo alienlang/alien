@@ -9,11 +9,11 @@
   (def- rot32 ((x i64) (k i64)) -> i64
     (low32 (fxor (fxshl x k) (fxshr x (fx- 32 k)))))
 
-  ;; Inlines a stripe round so the hot loop retains unboxed fixnum intermediates.
-  ;; Upper bits from the left shift cannot affect the final low-32 product.
-  (defmacro mix32 (x word)
-    `(let ((xx-lane (fx+ ,x (fx* ,word 2246822519))))
-       (fxand (fx* (fxor (fxshl xx-lane 13) (fxand (fxshr xx-lane 19) 8191)) 2654435761) 4294967295)))
+  ;; Work modulo 2^61 with fx*, so the low 32 bits still equal a u32 product.
+  ;; Only those bits feed the next round; the right shift selects its high 13.
+  (defmacro mix32 (x word p1 p2)
+    `(let ((xx-lane (fx+ ,x (fx* ,p2 ,word))))
+       (fx* ,p1 (fxor (fxshl xx-lane 13) (fxand (fxshr xx-lane 19) 8191)))))
 
   ;; Avalanches the unaligned tail after all whole words have been consumed.
   (def- tail32 ((s str) (p i64) (end i64) (h i64)) -> i64
@@ -27,29 +27,36 @@
            (fxxor b (fxshr b 16))))))
 
   ;; One stripe advances the four independent checksum states.
-  (defmacro stripe32 (s p a b c d x y z w body)
-    `(let ((,x (mix32 ,a (bytes-u32-at ,s ,p)))
-           (,y (mix32 ,b (bytes-u32-at ,s (fx+ ,p 4))))
-           (,z (mix32 ,c (bytes-u32-at ,s (fx+ ,p 8))))
-           (,w (mix32 ,d (bytes-u32-at ,s (fx+ ,p 12)))))
+  (defmacro stripe32 (s p a b c d x y z w p1 p2 body)
+    `(let ((,x (mix32 ,a (bytes-u32-at ,s ,p) ,p1 ,p2))
+           (,y (mix32 ,b (bytes-u32-at ,s (fx+ ,p 4)) ,p1 ,p2))
+           (,z (mix32 ,c (bytes-u32-at ,s (fx+ ,p 8)) ,p1 ,p2))
+           (,w (mix32 ,d (bytes-u32-at ,s (fx+ ,p 12)) ,p1 ,p2)))
        ,body))
 
-  ;; Two stripes fit in the steady state, then one full stripe and its byte tail remain.
-  (def- stripes32 ((s str) (p i64) (end i64) (n i64) (a i64) (b i64) (c i64) (d i64)) -> i64
-    (cond ((fx<= (fx+ p 32) end)
-           (stripe32 s p a b c d a1 b1 c1 d1
-             (stripe32 s (fx+ p 16) a1 b1 c1 d1 a2 b2 c2 d2
-               (stripes32 s (fx+ p 32) end n a2 b2 c2 d2))))
-          ((fx<= (fx+ p 16) end)
-           (stripe32 s p a b c d a1 b1 c1 d1
-             (stripes32 s (fx+ p 16) end n a1 b1 c1 d1)))
-          (t (tail32 s p end (low32 (fx+ n (fx+ (fx+ (rot32 a 1) (rot32 b 7)) (fx+ (rot32 c 12) (rot32 d 18)))))))))
+  ;; Two stripes fit in the steady state. Passing invariant primes makes the
+  ;; lowering untag the multipliers rather than the changing lane operands.
+  (def- stripes32 ((s str) (p i64) (stop i64) (a i64) (b i64) (c i64) (d i64) (p1 i64) (p2 i64))
+    -> (values i64 i64 i64 i64)
+    (cond
+      ((fx<= (fx+ p 32) stop)
+       (stripe32 s p a b c d a1 b1 c1 d1 p1 p2
+         (stripe32 s (fx+ p 16) a1 b1 c1 d1 a2 b2 c2 d2 p1 p2
+           (stripes32 s (fx+ p 32) stop a2 b2 c2 d2 p1 p2))))
+      ((fx<= (fx+ p 16) stop)
+       (stripe32 s p a b c d a1 b1 c1 d1 p1 p2
+         (stripes32 s (fx+ p 16) stop a1 b1 c1 d1 p1 p2)))
+      (t (values (low32 a) (low32 b) (low32 c) (low32 d)))))
 
   ;; Hashes a caller-checked slice for frame and block checksums without allocating a substring.
   (def xxh32-range ((s str) (p i64) (end i64)) -> i64
     (let ((n (fx- end p)))
       (if (fx< n 16) (tail32 s p end (low32 (fx+ n 374761393)))
-        (stripes32 s p end n 606290984 2246822519 0 1640531535))))
+        (let ((stop (fx+ p (fxand n -16))))
+          (bind ((a i64) (b i64) (c i64) (d i64))
+              (stripes32 s p stop 606290984 2246822519 0 1640531535 2654435761 2246822519)
+            (tail32 s stop end
+              (low32 (fx+ n (fx+ (fx+ (rot32 a 1) (rot32 b 7)) (fx+ (rot32 c 12) (rot32 d 18)))))))))))
 
   ;; Exposes the unsigned seed-zero XXH32 value.
   (def xxh32 ((s str)) -> i64 (xxh32-range s 0 (len s)))
@@ -133,39 +140,45 @@
                       (bind ((w i64) (x i64)) (merge64 u v ch cl)
                         (merge64 w x dh dl))))))))))))
 
-  ;; A split product retains u32 lanes while native multiply-high avoids partial products.
-  (defmacro mix64-at (s p ah al hi lo body)
-    (list 'let*
-      (append (list (list 'xx-p p) (list 'xx-wl (list 'bytes-u32-at s 'xx-p))
-                    (list 'xx-wh (list 'bytes-u32-at s '(fx+ xx-p 4)))
-                    (list 'xx-sum (list 'fx+ al '(fxand (fx* xx-wl 668265295) 4294967295))))
-              '((xx-y (fxand xx-sum 4294967295)))
-              (list (list 'xx-x (list 'fxand (list 'fx+ ah
-                      '(fx+ (fxshr xx-sum 32) (fx+ (fxmulhi (fxshl xx-wl 28) 668265295)
-                                                  (fx+ (fx* xx-wh 668265295) (fx* xx-wl 3266489917))))) 4294967295)))
-              '((xx-rh (fxand (fxor (fxshl xx-x 31) (fxshr xx-y 1)) 4294967295))
-                (xx-rl (fxand (fxor (fxshl xx-y 31) (fxshr xx-x 1)) 4294967295)))
-              (list (list hi '(fxand (fx+ (fxmulhi (fxshl xx-rl 28) 2246822535)
-                                           (fx+ (fx* xx-rh 2246822535) (fx* xx-rl 2654435761))) 4294967295))
-                    (list lo '(fxand (fx* xx-rl 2246822535) 4294967295)))) body))
+  ;; Bulk lanes split at bit 56, so a seven-byte load and one byte give the two
+  ;; limbs. Multiplying the scaled low limb by the low prime recovers its carry.
+  (defmacro mix64-at (s p ah al p1 p2 hi lo body)
+    `(let* ((xx-p ,p) (xx-wl (bytes-u56-at ,s xx-p)) (xx-wh (byte ,s (fx+ xx-p 7)))
+            (xx-sum (fx+ ,al (fxand (fx* ,p2 xx-wl) 72057594037927935)))
+            (xx-high (fx+ ,ah (fx+ (fxshr xx-sum 56)
+                               (fx+ (fxmulhi (fxshl xx-wl 4) ,p2)
+                                    (fx+ (fx* xx-wl 194) (fx* xx-wh 79))))))
+            (xx-rh (fxand (fxshr xx-sum 25) 255))
+            (xx-rl (fxand (fxor (fxshl xx-sum 31) (fxor (fxshl (fxand xx-high 255) 23)
+                                                       (fxand (fxshr xx-sum 33) 8388607))) 72057594037927935))
+            (,hi (fx+ (fxmulhi (fxshl xx-rl 4) ,p1) (fx+ (fx* xx-rl 158) (fx* xx-rh 135))))
+            (,lo (fxand (fx* ,p1 xx-rl) 72057594037927935)))
+       ,body))
 
-  ;; Processes 32-byte stripes in constant space before mixing the tail.
+  ;; Rejoin the high byte and the upper 24 bits of the low limb for the 32-bit tail routines.
+  (def- high32-from56 ((h i64) (l i64)) -> i64
+    (fxor (fxshl (fxand h 255) 24) (fxshr l 32)))
+
+  ;; Process 32-byte stripes in constant space. High limbs need not be normalized until rotation or exit.
   (def- stripes64 ((s str) (p i64) (end i64) (ah i64) (al i64) (bh i64) (bl i64)
-                   (ch i64) (cl i64) (dh i64) (dl i64)) -> (values i64 i64)
+                   (ch i64) (cl i64) (dh i64) (dl i64) (p1 i64) (p2 i64)) -> (values i64 i64)
     (if (fx> (fx+ p 32) end)
-      (bind ((x i64) (y i64)) (combine64 ah al bh bl ch cl dh dl)
+      (bind ((x i64) (y i64)) (combine64 (high32-from56 ah al) (low32 al) (high32-from56 bh bl) (low32 bl)
+                                       (high32-from56 ch cl) (low32 cl) (high32-from56 dh dl) (low32 dl))
         (bind ((a i64) (b i64)) (add64 x y 0 end) (tail64 s p end a b)))
-      (mix64-at s p ah al a b
-        (mix64-at s (fx+ p 8) bh bl c d
-          (mix64-at s (fx+ p 16) ch cl e f
-            (mix64-at s (fx+ p 24) dh dl g j
-              (stripes64 s (fx+ p 32) end a b c d e f g j)))))))
+      (mix64-at s p ah al p1 p2 a b
+        (mix64-at s (fx+ p 8) bh bl p1 p2 c d
+          (mix64-at s (fx+ p 16) ch cl p1 p2 e f
+            (mix64-at s (fx+ p 24) dh dl p1 p2 g j
+              (stripes64 s (fx+ p 32) end a b c d e f g j p1 p2)))))))
 
-  ;; Initializes the XXH64 lanes or the short-input path.
+  ;; Initialize the XXH64 bulk lanes as high byte and low 56 bits. Pass the low
+  ;; limbs of P1 (0x9e3779b185ebca87) and P2 (0xc2b2ae3d27d4eb4f) as invariants.
   (def- hash64 ((s str)) -> (values i64 i64)
     (let ((n (len s)))
       (if (fx< n 32) (tail64 s 0 n 668265263 (fx+ n 374761413))
-        (stripes64 s 0 n 1625958382 2915087830 3266489917 668265295 0 0 1640531534 2048144761))))
+        (stripes64 s 0 n 96 65909050621081046 194 50294123539000143 0 0 97 56442666955847033
+          15614927082080903 50294123539000143))))
 
   ;; Returns the unsigned seed-zero hash as an exact integer.
   (def xxh64 ((s str)) -> int
