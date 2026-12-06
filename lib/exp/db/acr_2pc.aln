@@ -592,6 +592,17 @@
               (check-expected-vers snap (cdr muts))
               nil))))))
 
+  ;; True when every mutation can be staged on snap (its table exists and the row passes the store's checks), so a
+  ;; YES vote never promises a COMMIT that apply-mutations would then refuse, wedging the prepared intent forever.
+  (def- muts-applicable ((snap st/DbSnap) (muts (list TwoPcMut))) -> bool
+    (if (null muts)
+      t
+      (let* ((m (car muts))
+             (row (dbt/make-dbrow (twopcmut-key m) (vec (dbt/DbInt (twopcmut-key m)) (dbt/DbInt (twopcmut-val m))))))
+        (match (st/db-snap-put snap (twopcmut-table-id m) row)
+          ((res/Err _) nil)
+          ((res/Ok s2) (muts-applicable s2 (cdr muts)))))))
+
   ;; Handle PREPARE command idempotently with expected-ver validation.
   (def- handle-prepare ((ps PartActorState) (tx-id i64) (muts (list TwoPcMut)))
       -> (pair PartActorState TwoPcPartReply) (!fs !try)
@@ -606,6 +617,8 @@
        (cons ps (PartVoteNo "write-intent lock conflict")))
       ((not (check-expected-vers (stor/diskdb-snap (partactorstate-ddb ps)) muts))
        (cons ps (PartVoteNo "expected-ver mismatch")))
+      ((not (muts-applicable (stor/diskdb-snap (partactorstate-ddb ps)) muts))
+       (cons ps (PartVoteNo "mutation cannot be applied")))
       (t
        (let ((end (part-log-write (partactorstate-log-fd ps) (partactorstate-log-end ps) 1 tx-id muts)))
          (if (fx< end 0)
@@ -939,10 +952,32 @@
       -> (pair CoordState bool) (!io !fs !actors)
     (coord-run-2pc-with-hook cs tx-id shard-ports muts-by-shard nil))
 
-  ;; Run 2PC with optional fault-injection hook for testing crash scenarios.
+  ;; True when tx-id is fresh (absent from every logged entry), the port and mutation lists align one-to-one, and no
+  ;; port is repeated. A reused tx-id would be answered from the participants' idempotency tables (VoteYes / PartAck
+  ;; for the old transaction) and silently drop the new mutations, so it is refused before anything is logged.
+  (def- run-args-ok ((cs CoordState) (tx-id i64) (ports (list i64)) (muts (list (list TwoPcMut)))) -> bool
+    (and (null (find-shard-ports (coordstate-entries cs) tx-id)) (not (has-complete (coordstate-entries cs) tx-id))
+         (fx= (len ports) (len muts)) (distinct-ports ports (map))))
+
+  ;; True when no port occurs twice in ports.
+  (def- distinct-ports ((ports (list i64)) (seen (map i64 bool))) -> bool
+    (cond ((null ports) t)
+          ((has seen (car ports)) nil)
+          (t (distinct-ports (cdr ports) (put seen (car ports) t)))))
+
+  ;; Run 2PC with optional fault-injection hook for testing crash scenarios (nil, logging nothing, when run-args-ok
+  ;; rejects a reused tx-id, misaligned shard/mutation lists or a repeated port).
   (def coord-run-2pc-with-hook ((cs CoordState) (tx-id i64) (shard-ports (list i64))
                                  (muts-by-shard (list (list TwoPcMut)))
                                  (hook (? sym))) -> (pair CoordState bool) (!io !fs !actors)
+    (if (not (run-args-ok cs tx-id shard-ports muts-by-shard))
+      (cons cs nil)
+      (coord-run-checked cs tx-id shard-ports muts-by-shard hook)))
+
+  ;; Body of coord-run-2pc-with-hook after argument validation: log PREPARE, vote, decide, then run phase two.
+  (def- coord-run-checked ((cs CoordState) (tx-id i64) (shard-ports (list i64))
+                           (muts-by-shard (list (list TwoPcMut)))
+                           (hook (? sym))) -> (pair CoordState bool) (!io !fs !actors)
     (match (coord-log-entry cs (LogPrepareStart tx-id shard-ports))
       ((res/Err e) (cons cs nil))
       ((res/Ok cs1)
