@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/xa_run_tests.aln -- Standalone Zero-Libc Native Alien Test, Examples & Verify Runner
 ;;; Pure Alien test runner with OS-thread parallel waves and zero-fork checks.
-;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]
+;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]
 ;;; Or compile standalone: build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 
 (import exp.str :as s)
@@ -280,12 +280,14 @@
 (def xrt-cli-specs ()
   (list (list "jobs" 'str "-j" nil "Max parallel jobs (1..9999; default auto 1..8)")
         (list "gc-size" 'str nil nil "Runtime GC nursery size in bytes (ELF _start flag)")
-        (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")))
+        (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")
+        (list "fast" 'flag nil nil "Run the default AlienWeb suite (web only)")
+        (list "full" 'flag nil nil "Include long fuzz and DST suites (web only)")))
 
 ;; Format the concise usage string plus exp.cli option details.
 (def xrt-usage-text (prog)
   (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
-    (cat "usage: " p " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n"
+    (cat "usage: " p " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n"
          (cli/format-usage p "Native Alien test, examples, and verification runner." (xrt-cli-specs)))))
 
 ;; Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -451,10 +453,11 @@
     ((< n 1) 1)
     (t n)))
 
-;; Test whether cmd is one of the seven supported subcommands.
+;; Recognize a supported subcommand before probing the toolchain.
 (def xrt-valid-cmd-p (cmd)
   (or (equal cmd "deps")
       (equal cmd "test")
+      (equal cmd "web")
       (equal cmd "examples")
       (equal cmd "verify")
       (equal cmd "all")
@@ -2258,6 +2261,22 @@
       (let ((st (xrt-do-test-body (xrt-new-state nil) cfg jobs "" "")))
         (car (xrt-summary st))))))
 
+;; Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
+(def- xrt-cmd-web (cfg jobs opts) (!io !fs-ro !exec)
+  (let* ((repo (get cfg "repo"))
+         (runner (sh/path-join repo "build/alien-run"))
+         (script "tests/web/run_web_tests.aln")
+         (args (append (list "--lib-dir" "lib" script "--jobs" (str (xrt-cap16 jobs)))
+                       (if (get opts "fast") (list "--fast") nil)
+                       (if (get opts "full") (list "--full") nil))))
+    (if (not (and (sh/file-p runner) (sh/exec-p runner)))
+      (progn (print-err "[FAIL] web: build/alien-run not found or not executable") 1)
+      (let ((r (xrt-exec-in-repo repo (get cfg "need-cd")
+                 (list (cons "PATH" (get cfg "script-path"))) (cons runner args))))
+        (xrt-write-stdout (at r 1))
+        (xrt-write-stderr (at r 2))
+        (at r 0)))))
+
 ;; Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
 (def xrt-cmd-examples (cfg jobs) (!io !fs !exec !actors !try)
   (let ((drc (xrt-ensure-deps cfg)))
@@ -2680,6 +2699,9 @@
                                  2)
                                (let ((jobs (cdr jobs-res)))
                                  (cond
+                                   ((equal cmd "web") (xrt-cmd-web cfg jobs opts))
+                                   ((or (get opts "fast") (get opts "full"))
+                                    (progn (print-err "ERROR: --fast and --full are only supported by web") 2))
                                    ((equal cmd "deps") (xrt-run-deps (get cfg "repo") (get cfg "aug-path")))
                                    ((equal cmd "summary-selftest") (xrt-cmd-summary-selftest cfg))
                                    ((equal cmd "test") (xrt-cmd-test cfg jobs))
