@@ -1,5 +1,5 @@
 ;;; tools/eval/xa_eval_word.aln -- alien-eval handlers for the word-access, multiply-high, float-load, f64-vec-make,
-;;; ASCII case and range-hash builtins.
+;;; vec-make, ASCII case and range-hash builtins.
 ;;; The string word loads check the string and offset before calling the native builtin, so they raise the
 ;;; compiled-code errors ("Expected string", "Index out of bounds"); `fxmulhi` checks fixnum operands like `fxxor`;
 ;;; the strbuf integer and float appends run the native shared-copy builtins through xae-dispatch-strbuf, keeping their
@@ -40,6 +40,8 @@
 
 ;; An f64-vec of n copies of a number; the native builtin raises the compiled-code size and fill errors.
 (xae-def-b xae-b-f64-vec-make "f64-vec-make" f64-vec-make any any)
+;; A fresh vec of n copies of any value; the native builtin raises the compiled-code count and size errors.
+(xae-def-b xae-b-vec-make "vec-make" vec-make any any)
 
 ;; ASCII-only case maps (the string itself when no byte changes).
 (xae-def-b xae-b-bytes-ascii-upcase "bytes-ascii-upcase" bytes-ascii-upcase str)
@@ -62,7 +64,7 @@
   (xae-reg-builtins m
     '(bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
       strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
-      bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make bytes-ascii-upcase bytes-ascii-downcase
+      bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make vec-make bytes-ascii-upcase bytes-ascii-downcase
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32!)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
@@ -81,6 +83,7 @@
     (bytes-f32-at (xae-b-bytes-f32-at arg-vals genv))
     (bytes-f64be-at (xae-b-bytes-f64be-at arg-vals genv))
     (f64-vec-make (xae-b-f64-vec-make arg-vals genv))
+    (vec-make (xae-b-vec-make arg-vals genv))
     (bytes-ascii-upcase (xae-b-bytes-ascii-upcase arg-vals genv))
     (bytes-ascii-downcase (xae-b-bytes-ascii-downcase arg-vals genv))
     (bytes-xxh32 (xae-b-bytes-xxh arg-vals "bytes-xxh32" 'h32))

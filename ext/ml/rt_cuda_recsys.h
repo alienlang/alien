@@ -1010,6 +1010,142 @@ static const char RT_CUDA_RECSYS_PTX[] =
     "L_END: ret;\n"
     "}\n";
 
+/* D=64 additions are also a standalone PTX module for assembler checks. The
+ * loader appends their entries to the scalar module so one handle owns both. */
+#define RT_TBE_D64_PTX_PREAMBLE ".version 7.0\n.target sm_80\n.address_size 64\n"
+/* The scalar D=64 reduction visits offsets 32, 16, 8, 4, 2, 1.
+ * With four contiguous columns per lane, the first four offsets correspond
+ * to lane XOR 8, 4, 2, 1. The last two are local to a lane. */
+#define RT_TBE_ADAGRAD_FOLD(OFFSET, SQUARE) \
+    "  mov.b64 {%u2,%u3}, " SQUARE ";\n" \
+    "  shfl.sync.bfly.b32 %u2, %u2, " OFFSET ", 31, %u1;\n" \
+    "  shfl.sync.bfly.b32 %u3, %u3, " OFFSET ", 31, %u1;\n" \
+    "  mov.b64 %d4, {%u2,%u3}; add.f64 " SQUARE ", " SQUARE ", %d4;\n"
+#define RT_TBE_ADAGRAD_HALF_WARP(SQUARE) \
+    RT_TBE_ADAGRAD_FOLD("8", SQUARE) RT_TBE_ADAGRAD_FOLD("4", SQUARE) \
+    RT_TBE_ADAGRAD_FOLD("2", SQUARE) RT_TBE_ADAGRAD_FOLD("1", SQUARE)
+
+static const char RT_CUDA_TBE_D64_PTX[] =
+    RT_TBE_D64_PTX_PREAMBLE
+    /* Eight bags per block, with the same CSR order and bounds as scalar. */
+    ".visible .entry alien_tbe_fwd_f32_d64(\n"
+    "  .param .u64 p_tables, .param .u64 p_row_offs, .param .u64 p_indices,\n"
+    "  .param .u64 p_offsets, .param .u64 p_out,\n"
+    "  .param .s32 p_B, .param .s32 p_T, .param .s32 p_D,\n"
+    "  .param .s32 p_out_F, .param .s32 p_out_f_off, .param .s32 p_mode_mean,\n"
+    "  .param .u64 p_total_rows, .param .s32 p_nnz_cap\n"
+    ")\n"
+    ".reqntid 128\n"
+    "{\n"
+    "  .reg .pred %p<6>; .reg .s32 %r<16>; .reg .s64 %rd<18>; .reg .f32 %f<9>;\n"
+    "  ld.param.u64 %rd0, [p_tables]; ld.param.u64 %rd1, [p_row_offs];\n"
+    "  ld.param.u64 %rd2, [p_indices]; ld.param.u64 %rd3, [p_offsets]; ld.param.u64 %rd4, [p_out];\n"
+    "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_T]; ld.param.s32 %r2, [p_D];\n"
+    "  ld.param.s32 %r3, [p_out_F]; ld.param.s32 %r4, [p_out_f_off]; ld.param.s32 %r5, [p_mode_mean];\n"
+    "  ld.param.u64 %rd14, [p_total_rows]; ld.param.s32 %r14, [p_nnz_cap];\n"
+    "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y; mov.u32 %r8, %tid.x;\n"
+    "  shr.u32 %r9, %r8, 4; mad.lo.s32 %r6, %r6, 8, %r9;\n"
+    "  and.b32 %r8, %r8, 15; shl.b32 %r8, %r8, 2;\n"
+    "  setp.ge.s32 %p0, %r6, %r0; setp.ge.s32 %p1, %r7, %r1; setp.ge.s32 %p2, %r8, %r2;\n"
+    "  or.pred %p0, %p0, %p1; or.pred %p0, %p0, %p2; @%p0 bra L_END;\n"
+    "  cvt.u64.u32 %rd5, %r6; mad.wide.u32 %rd5, %r7, %r0, %rd5; shl.b64 %rd6, %rd5, 2; add.u64 %rd7, %rd3, %rd6;\n"
+    "  ld.global.s32 %r10, [%rd7]; ld.global.s32 %r11, [%rd7 + 4];\n"
+    "  max.s32 %r10, %r10, 0; max.s32 %r11, %r11, 0; min.s32 %r11, %r11, %r14;\n"
+    "  cvt.s64.s32 %rd8, %r7; shl.b64 %rd9, %rd8, 3; add.u64 %rd10, %rd1, %rd9;\n"
+    "  ld.global.s64 %rd11, [%rd10];\n"
+    "  mov.u64 %rd15, %rd14; add.s32 %r15, %r7, 1; setp.lt.s32 %p4, %r15, %r1;\n"
+    "  @%p4 ld.global.s64 %rd15, [%rd10 + 8];\n"
+    "  setp.le.u64 %p4, %rd15, %rd14; setp.le.and.u64 %p4, %rd11, %rd15, %p4;\n"
+    "  sub.u64 %rd15, %rd15, %rd11; @!%p4 mov.u64 %rd15, 0;\n"
+    "  cvt.s64.s32 %rd12, %r2; cvt.s64.s32 %rd13, %r8;\n"
+    "  mov.f32 %f0, 0.0; mov.f32 %f3, 0.0; mov.f32 %f4, 0.0; mov.f32 %f5, 0.0;\n"
+    "  mov.s32 %r12, %r10;\n"
+    "L_LOOP:\n"
+    "  setp.ge.s32 %p1, %r12, %r11; @%p1 bra L_DONE;\n"
+    "  cvt.s64.s32 %rd5, %r12; shl.b64 %rd6, %rd5, 2; add.u64 %rd7, %rd2, %rd6;\n"
+    "  ld.global.s32 %r13, [%rd7]; cvt.s64.s32 %rd5, %r13; setp.lt.u64 %p4, %rd5, %rd15;\n"
+    "  add.s64 %rd5, %rd5, %rd11; setp.lt.u64 %p5, %rd5, %rd14; and.pred %p4, %p4, %p5; @!%p4 bra L_SKIP;\n"
+    "  mad.lo.s64 %rd5, %rd5, %rd12, %rd13; shl.b64 %rd6, %rd5, 2; add.u64 %rd7, %rd0, %rd6;\n"
+    "  ld.global.v4.f32 {%f1,%f6,%f7,%f8}, [%rd7];\n"
+    "  add.f32 %f0, %f0, %f1; add.f32 %f3, %f3, %f6;\n"
+    "  add.f32 %f4, %f4, %f7; add.f32 %f5, %f5, %f8;\n"
+    "L_SKIP:\n"
+    "  add.s32 %r12, %r12, 1; bra L_LOOP;\n"
+    "L_DONE:\n"
+    "  setp.ne.s32 %p2, %r5, 0; @!%p2 bra L_STORE;\n"
+    "  sub.s32 %r12, %r11, %r10; setp.le.s32 %p3, %r12, 0; @%p3 bra L_STORE;\n"
+    "  cvt.rn.f32.s32 %f2, %r12;\n"
+    "  div.rn.f32 %f0, %f0, %f2; div.rn.f32 %f3, %f3, %f2;\n"
+    "  div.rn.f32 %f4, %f4, %f2; div.rn.f32 %f5, %f5, %f2;\n"
+    "L_STORE:\n"
+    "  add.s32 %r12, %r7, %r4; cvt.s64.s32 %rd5, %r12; mul.wide.s32 %rd16, %r6, %r3; add.s64 %rd5, %rd5, %rd16;\n"
+    "  mad.lo.s64 %rd5, %rd5, %rd12, %rd13;\n"
+    "  shl.b64 %rd6, %rd5, 2; add.u64 %rd7, %rd4, %rd6;\n"
+    "  st.global.v4.f32 [%rd7], {%f0,%f3,%f4,%f5};\n"
+    "L_END: ret;\n"
+    "}\n"
+    /* Clear eight contiguous D=64 rows with per-lane vector stores. The
+     * count can exceed capacity if malformed CSR bags overlap across tables. */
+    ".visible .entry alien_tbe_bwd_zero_grads_d64(\n"
+    "  .param .u64 p_active_grads, .param .u64 p_active_cnt, .param .u32 p_max_active\n"
+    ")\n"
+    ".reqntid 128\n"
+    "{\n"
+    "  .reg .pred %p; .reg .u32 %r<6>; .reg .u64 %rd<3>;\n"
+    "  ld.param.u64 %rd0, [p_active_grads]; ld.param.u64 %rd1, [p_active_cnt];\n"
+    "  ld.param.u32 %r5, [p_max_active]; ld.global.u32 %r0, [%rd1]; min.u32 %r0, %r0, %r5;\n"
+    "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x;\n"
+    "  shr.u32 %r3, %r2, 4; mad.lo.u32 %r4, %r1, 8, %r3;\n"
+    "  setp.ge.u32 %p, %r4, %r0; @%p ret;\n"
+    "  mul.wide.u32 %rd2, %r4, 256; add.u64 %rd2, %rd0, %rd2;\n"
+    "  and.b32 %r2, %r2, 15; shl.b32 %r2, %r2, 4; cvt.u64.u32 %rd1, %r2; add.u64 %rd2, %rd2, %rd1;\n"
+    "  st.global.v4.b32 [%rd2], {0,0,0,0}; ret;\n"
+    "}\n"
+    /* Vector D=64 update. Each half warp owns one independent row. */
+    ".visible .entry alien_tbe_rowwise_adagrad_d64(\n"
+    "  .param .u64 p_tables, .param .u64 p_row_acc, .param .u64 p_active_rows,\n"
+    "  .param .u64 p_active_grads, .param .u64 p_active_cnt,\n"
+    "  .param .u32 p_max_active, .param .f32 p_lr, .param .f32 p_eps\n"
+    ")\n"
+    ".reqntid 128\n"
+    "{\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<8>, %u<4>; .reg .u64 %rd<10>;\n"
+    "  .reg .f32 %f<13>; .reg .f64 %d<5>;\n"
+    "  ld.param.u64 %rd0, [p_tables]; ld.param.u64 %rd1, [p_row_acc];\n"
+    "  ld.param.u64 %rd2, [p_active_rows]; ld.param.u64 %rd3, [p_active_grads];\n"
+    "  ld.param.u64 %rd4, [p_active_cnt]; ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_eps];\n"
+    "  ld.param.u32 %r7, [p_max_active]; ld.global.u32 %r0, [%rd4]; min.u32 %r0, %r0, %r7;\n"
+    "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x;\n"
+    "  shr.u32 %r3, %r2, 4; mad.lo.u32 %r4, %r1, 8, %r3;\n"
+    "  setp.lt.u32 %p0, %r4, %r0; vote.sync.ballot.b32 %u1, %p0, 0xffffffff; @!%p0 ret;\n"
+    "  and.b32 %r5, %r2, 15; mul.wide.u32 %rd5, %r5, 16;\n"
+    "  mul.wide.u32 %rd6, %r4, 256; add.u64 %rd6, %rd6, %rd5; add.u64 %rd6, %rd3, %rd6;\n"
+    "  ld.global.v4.f32 {%f2,%f3,%f4,%f5}, [%rd6];\n"
+    "  cvt.f64.f32 %d0, %f2; mul.f64 %d0, %d0, %d0;\n"
+    "  cvt.f64.f32 %d1, %f3; mul.f64 %d1, %d1, %d1;\n"
+    "  cvt.f64.f32 %d2, %f4; mul.f64 %d2, %d2, %d2;\n"
+    "  cvt.f64.f32 %d3, %f5; mul.f64 %d3, %d3, %d3;\n"
+    RT_TBE_ADAGRAD_HALF_WARP("%d0")
+    RT_TBE_ADAGRAD_HALF_WARP("%d1")
+    RT_TBE_ADAGRAD_HALF_WARP("%d2")
+    RT_TBE_ADAGRAD_HALF_WARP("%d3")
+    "  mul.wide.u32 %rd7, %r4, 4; add.u64 %rd7, %rd2, %rd7; ld.global.u32 %r6, [%rd7];\n"
+    "  setp.eq.u32 %p1, %r5, 0; mov.f32 %f7, 0.0; @!%p1 bra L_BROADCAST;\n"
+    "  add.f64 %d0, %d0, %d2; add.f64 %d1, %d1, %d3; add.f64 %d0, %d0, %d1;\n"
+    "  mul.f64 %d0, %d0, 0d3F90000000000000; cvt.rn.f32.f64 %f6, %d0;\n"
+    "  mul.wide.u32 %rd8, %r6, 4; add.u64 %rd8, %rd1, %rd8;\n"
+    "  ld.global.f32 %f7, [%rd8]; add.f32 %f7, %f7, %f6; st.global.f32 [%rd8], %f7;\n"
+    "  sqrt.rn.f32 %f7, %f7; add.f32 %f7, %f7, %f1; div.rn.f32 %f7, %f0, %f7;\n"
+    "L_BROADCAST:\n"
+    "  mov.b32 %u0, %f7; shfl.sync.idx.b32 %u0, %u0, 0, 0x100f, %u1;\n"
+    "  mov.b32 %f8, %u0; neg.f32 %f8, %f8;\n"
+    "  mul.wide.u32 %rd9, %r6, 256; add.u64 %rd9, %rd9, %rd5; add.u64 %rd9, %rd0, %rd9;\n"
+    "  ld.global.v4.f32 {%f9,%f10,%f11,%f12}, [%rd9];\n"
+    "  fma.rn.f32 %f9, %f8, %f2, %f9; fma.rn.f32 %f10, %f8, %f3, %f10;\n"
+    "  fma.rn.f32 %f11, %f8, %f4, %f11; fma.rn.f32 %f12, %f8, %f5, %f12;\n"
+    "  st.global.v4.f32 [%rd9], {%f9,%f10,%f11,%f12}; ret;\n"
+    "}\n";
+
 static bool rt_cuda_ensure_recsys_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.recsys_mod) return true;
     if (!st->is_cuda || !st->cu.loaded) {
@@ -1018,7 +1154,19 @@ static bool rt_cuda_ensure_recsys_mod(RtState *st, char *errcode, char *errbuf, 
         return false;
     }
     CUmodule mod = NULL;
-    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_RECSYS_PTX, 0, NULL, NULL);
+    const size_t scalar_len = sizeof(RT_CUDA_RECSYS_PTX) - 1;
+    const size_t preamble_len = sizeof(RT_TBE_D64_PTX_PREAMBLE) - 1;
+    const size_t vec_len = sizeof(RT_CUDA_TBE_D64_PTX) - preamble_len;
+    char *ptx = malloc(scalar_len + vec_len);
+    if (!ptx) {
+        if (errcode) strcpy(errcode, "ERR_OOM");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cannot assemble RecSys PTX module");
+        return false;
+    }
+    memcpy(ptx, RT_CUDA_RECSYS_PTX, scalar_len);
+    memcpy(ptx + scalar_len, RT_CUDA_TBE_D64_PTX + preamble_len, vec_len);
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx, 0, NULL, NULL);
+    free(ptx);
     if (r != CUDA_SUCCESS || !mod) {
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(recsys) failed: %d", r);
@@ -1026,6 +1174,7 @@ static bool rt_cuda_ensure_recsys_mod(RtState *st, char *errcode, char *errbuf, 
     }
     bool ok = true;
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_fwd,          mod, "alien_tbe_fwd_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_fwd_d64, mod, "alien_tbe_fwd_f32_d64") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_ht_clear,     mod, "alien_tbe_ht_clear") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_dedup_insert, mod, "alien_tbe_dedup_insert") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_dedup_lookup, mod, "alien_tbe_dedup_lookup") == CUDA_SUCCESS);
@@ -1035,6 +1184,8 @@ static bool rt_cuda_ensure_recsys_mod(RtState *st, char *errcode, char *errbuf, 
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_dedup_link_det,   mod, "alien_tbe_dedup_link_det") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_bwd_accum_det,    mod, "alien_tbe_bwd_accum_det") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_adagrad_apply,mod, "alien_tbe_rowwise_adagrad_apply") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_zero_grads_d64, mod, "alien_tbe_bwd_zero_grads_d64") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_tbe_adagrad_d64, mod, "alien_tbe_rowwise_adagrad_d64") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_interact_fwd,     mod, "alien_dlrm_interact_fwd_f32") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_interact_bwd,     mod, "alien_dlrm_interact_bwd_f32") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_bias_relu_fwd,    mod, "alien_bias_relu_fwd_f32") == CUDA_SUCCESS);
@@ -1146,10 +1297,18 @@ static bool rt_recsys_tbe_fwd(RtState *st, RtSlot *tables, RtSlot *row_offs,
     }
     CUdeviceptr p0 = tables->dev_ptr, p1 = row_offs->dev_ptr, p2 = indices->dev_ptr,
                 p3 = offsets->dev_ptr, p4 = out->dev_ptr;
+    if (((p0 | p2 | p3 | p4) & 3u) || (p1 & 7u)) {
+        return rt_rs_fail("TBE_FWD: operands must be naturally aligned", errcode, errbuf, errsz);
+    }
     void *params[13] = { &p0, &p1, &p2, &p3, &p4, &B, &T, &D, &out_F, &out_f_off, &mode_mean,
                          &total_rows, &nnz_cap };
-    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_tbe_fwd, (unsigned int)B, (unsigned int)T, 1u,
-                                       (unsigned int)D, 1u, 1u, 0, st->cu.stream, params, NULL);
+    /* rt_rs_tbe_check bounded out_f_off + T by out_F. Both offsets are in
+     * whole features, so at D=64 even an odd feature index preserves alignment. */
+    const bool vector = D == 64 && B >= 8 && ((p0 | p4) & 15u) == 0;
+    const unsigned int batch = (unsigned int)B;
+    CUresult r = st->cu.cuLaunchKernel(vector ? st->cu.fn_tbe_fwd_d64 : st->cu.fn_tbe_fwd,
+                                      vector ? (batch + 7u) / 8u : batch, (unsigned int)T, 1u,
+                                      vector ? 128u : (unsigned int)D, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "TBE_FWD launch failed: %d", r); return false; }
     st->cuda_launches++;
     return true;
@@ -1215,6 +1374,9 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
                 pi = indices->dev_ptr, po = offsets->dev_ptr, pdo = dout->dev_ptr,
                 phk = ht_keys->dev_ptr, phs = ht_slots->dev_ptr, par = active_rows->dev_ptr,
                 pac = active_cnt->dev_ptr, pns = nnz_slot->dev_ptr, pag = active_grads->dev_ptr;
+    if (((pt | pa | pi | po | pdo | phk | phs | par | pac | pns | pag) & 3u) || (pro & 7u)) {
+        return rt_rs_fail("TBE_BWD_ADAGRAD: operands must be naturally aligned", errcode, errbuf, errsz);
+    }
     unsigned int bag_blocks = rt_cuda_grid_1d((uint64_t)B * (uint64_t)T, 128u);
     CUresult r;
     /* 1. Clear hash table + active_cnt */
@@ -1229,6 +1391,10 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
      * (ALIEN_ML_DETERMINISTIC=1 / SET_DETERMINISTIC 1): S16 linked occurrence lists summed per
      * active row in fixed CSR order, so CUDA Graph replays are bitwise identical. */
     const bool det = st->deterministic;
+    const unsigned int active = (unsigned int)max_active;
+    const bool vec_zero = D == 64 && active >= 8 && (pag & 15u) == 0;
+    const bool vec_apply = vec_zero && (pt & 15u) == 0;
+    const unsigned int vec_grid = (active + 7u) / 8u;
     /* 2. Pass 1: CAS-insert unique active global rows (deadlock-free, invalid indices skipped) */
     {
         /* Device-side caps (S7 follow-up): probe count <= ht_cap and active slot < max_active keep
@@ -1264,9 +1430,10 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
         st->cuda_launches++;
     } else {
         /* 4a. Zero active_grads[0..active_cnt * D) */
-        void *pz[3] = { &pag, &pac, &D };
-        r = st->cu.cuLaunchKernel(st->cu.fn_tbe_zero_grads, (unsigned int)max_active, 1u, 1u,
-                                  (unsigned int)D, 1u, 1u, 0, st->cu.stream, pz, NULL);
+        void *pz[3] = { &pag, &pac, vec_zero ? &max_active : &D };
+        CUfunction zero = vec_zero ? st->cu.fn_tbe_zero_grads_d64 : st->cu.fn_tbe_zero_grads;
+        r = st->cu.cuLaunchKernel(zero, vec_zero ? vec_grid : active, 1u, 1u,
+                                  vec_zero ? 128u : (unsigned int)D, 1u, 1u, 0, st->cu.stream, pz, NULL);
         if (r != CUDA_SUCCESS) goto fail;
         st->cuda_launches++;
         /* 4b. Accumulate bag grads into active_grads */
@@ -1278,9 +1445,10 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
     }
     /* 5. Sparse active-row-only RowWiseAdagrad update */
     {
-        void *p[8] = { &pt, &pa, &par, &pag, &pac, &D, &lr, &eps };
-        unsigned int bx = rt_next_pow2_u32((unsigned int)D);
-        r = st->cu.cuLaunchKernel(st->cu.fn_tbe_adagrad_apply, (unsigned int)max_active, 1u, 1u,
+        void *p[8] = { &pt, &pa, &par, &pag, &pac, vec_apply ? &max_active : &D, &lr, &eps };
+        CUfunction apply = vec_apply ? st->cu.fn_tbe_adagrad_d64 : st->cu.fn_tbe_adagrad_apply;
+        unsigned int bx = vec_apply ? 128u : rt_next_pow2_u32((unsigned int)D);
+        r = st->cu.cuLaunchKernel(apply, vec_apply ? vec_grid : active, 1u, 1u,
                                   bx, 1u, 1u, 0, st->cu.stream, p, NULL);
         if (r != CUDA_SUCCESS) goto fail;
         st->cuda_launches++;

@@ -471,7 +471,8 @@ function xalContractIntList(xs, vt, tsigs, tenv, wrapFn, acc) {
 
 /** Translates an Alien expression inside a contract (`requires`/`ensures`/`decreases`) and taints untrusted bools. */
 function xalContractTerm(expr, vt, tsigs, tenv, expectedK) {
-  return xalTaintResult(expr, tsigs, xalContractTermCore(expr, vt, tsigs, tenv, xalStripUtd(expectedK)));
+  const ek = xalStripUtd(expectedK);
+  return xalOptCoerceRes(xalTaintResult(expr, tsigs, xalContractTermCore(expr, vt, tsigs, tenv, ek)), ek);
 }
 
 /** Verify argument kinds and emit the selected ADT constructor. */
@@ -1039,12 +1040,19 @@ function xalContractTermU8Vectors(hd, args, len_2, vt, tsigs, tenv, expectedK, v
 function xalContractTermControl(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, sop, smap, dmap) {
   if ((al_eq(hd, sym("null")) && (len_2 === 1n))) {
     const r = xalContractTerm(head(args), vt, tsigs, tenv, null);
-    if (((!(r === null)) && al_truthy(xalListKindP(head(r))))) {
+    if ((r === null)) {
+      return null;
+    } else if (al_truthy(xalListKindP(head(r)))) {
       return cons(sym("bool"), ("(" + tail(r) + ").isEmpty"));
+    } else if (al_truthy(xalOptKindP(head(r)))) {
+      return cons(sym("bool"), ("(" + tail(r) + ").isNone"));
     } else {
       return null;
     }
-  } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))) &&
+  } else if (((al_eq(hd, sym("length")) ||
+      al_eq(hd, sym("len")) ||
+      al_eq(hd, sym("string-length")) ||
+      al_eq(hd, sym("vec-len"))) &&
     (len_2 === 1n))) {
     const r = xalContractTerm(head(args), vt, tsigs, tenv, null);
     if ((r === null)) {
@@ -1052,6 +1060,8 @@ function xalContractTermControl(hd, args, len_2, vt, tsigs, tenv, expectedK, vma
     } else if ((al_truthy(xalnTagP(r, sym("str"))) &&
       (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))))) {
       return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"));
+    } else if ((al_eq(hd, sym("vec-len")) && al_eq(head(r), sym("bvec")))) {
+      return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
     } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) ||
       (al_eq(hd, sym("len")) && al_truthy(xalTypedVecLenKindP(head(r)))))) {
       return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
@@ -1060,27 +1070,54 @@ function xalContractTermControl(hd, args, len_2, vt, tsigs, tenv, expectedK, vma
     }
   } else if ((al_eq(hd, sym("if")) && (len_2 === 3n))) {
     const condE = nth(0n, args);
-    const pc = xalContractProp(condE, vt, tsigs, tenv);
-    const vtT = xalVtAddNzFromPred(condE, vt);
-    const vtF = xalVtAddNzFromPred([sym("not"), condE], vt);
-    const rt0 = xalContractTerm(nth(1n, args), vtT, tsigs, tenv, expectedK);
-    const expB = ((!(expectedK === null)) ? expectedK : ((rt0 === null) ? null : head(rt0)));
-    const rf = xalContractTerm(nth(2n, args), vtF, tsigs, tenv, expB);
-    const rt = (
-      ((rt0 === null) && (!(rf === null)) && (expectedK === null))
-        ? xalContractTerm(nth(1n, args), vtT, tsigs, tenv, head(rf))
-        : rt0
-    );
-    if (((!(pc === null)) &&
-      (!(rt === null)) &&
-      (!(rf === null)) &&
-      (!(xalKindJoin(head(rt), head(rf)) === null)))) {
-      return cons(
-        xalKindJoin(head(rt), head(rf)),
-        ("(if _h : " + pc + " then " + tail(rt) + " else " + tail(rf) + ")")
+    const ov = xalOptIfVar(condE, vt);
+    if ((!(ov === null))) {
+      const v = al_at(ov, 0n);
+      const ik = al_at(ov, 1n);
+      const nullThen = al_at(ov, 2n);
+      const lv = xalContractVar(v, vt);
+      const eNone = (al_truthy(nullThen) ? nth(1n, args) : nth(2n, args));
+      const eSome = (al_truthy(nullThen) ? nth(2n, args) : nth(1n, args));
+      const vtSome = mapPut(vt, v, ik);
+      const rn0 = xalContractTerm(eNone, vt, tsigs, tenv, expectedK);
+      const expS = ((!(expectedK === null)) ? expectedK : ((rn0 === null) ? null : head(rn0)));
+      const rs = xalContractTerm(eSome, vtSome, tsigs, tenv, expS);
+      const rn = (
+        ((rn0 === null) && (!(rs === null)) && (expectedK === null))
+          ? xalContractTerm(eNone, vt, tsigs, tenv, head(rs))
+          : rn0
       );
+      if (((!(rn === null)) && (!(rs === null)) && (!(xalKindJoin(head(rn), head(rs)) === null)))) {
+        return cons(
+          xalKindJoin(head(rn), head(rs)),
+          ("(match " + lv + " with | none => " + tail(rn) + " | some " + lv + " => " + tail(rs) + ")")
+        );
+      } else {
+        return null;
+      }
     } else {
-      return null;
+      const pc = xalContractProp(condE, vt, tsigs, tenv);
+      const vtT = xalVtAddNzFromPred(condE, vt);
+      const vtF = xalVtAddNzFromPred([sym("not"), condE], vt);
+      const rt0 = xalContractTerm(nth(1n, args), vtT, tsigs, tenv, expectedK);
+      const expB = ((!(expectedK === null)) ? expectedK : ((rt0 === null) ? null : head(rt0)));
+      const rf = xalContractTerm(nth(2n, args), vtF, tsigs, tenv, expB);
+      const rt = (
+        ((rt0 === null) && (!(rf === null)) && (expectedK === null))
+          ? xalContractTerm(nth(1n, args), vtT, tsigs, tenv, head(rf))
+          : rt0
+      );
+      if (((!(pc === null)) &&
+        (!(rt === null)) &&
+        (!(rf === null)) &&
+        (!(xalKindJoin(head(rt), head(rf)) === null)))) {
+        return cons(
+          xalKindJoin(head(rt), head(rf)),
+          ("(if _h : " + pc + " then " + tail(rt) + " else " + tail(rf) + ")")
+        );
+      } else {
+        return null;
+      }
     }
   } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
     (len_2 >= 2n) &&
@@ -1143,7 +1180,11 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
   } else if (al_eq(expr, true)) {
     return cons(sym("bool"), "true");
   } else if ((expr === null)) {
-    return cons(sym("bool"), "false");
+    if (al_truthy(xalOptKindP(expectedK))) {
+      return cons(expectedK, ("(none : " + xalKindLeanType(expectedK) + ")"));
+    } else {
+      return cons(sym("bool"), "false");
+    }
   } else if (stringp(expr)) {
     return cons(sym("str"), xalLeanStr(expr));
   } else if ((!(xalT12SymlitName(expr) === null))) {
@@ -1471,15 +1512,32 @@ function xalContractProp(expr, vt, tsigs, tenv) {
       }
     } else if ((al_eq(hd, sym("if")) && (len_2 === 3n))) {
       const condE = nth(0n, args);
-      const pc = xalContractProp(condE, vt, tsigs, tenv);
-      const vtT = xalVtAddNzFromPred(condE, vt);
-      const vtF = xalVtAddNzFromPred([sym("not"), condE], vt);
-      const pt = xalContractProp(nth(1n, args), vtT, tsigs, tenv);
-      const pf = xalContractProp(nth(2n, args), vtF, tsigs, tenv);
-      if (((!(pc === null)) && (!(pt === null)) && (!(pf === null)))) {
-        return ("(if _h : " + pc + " then " + pt + " else " + pf + ")");
+      const ov = xalOptIfVar(condE, vt);
+      if ((!(ov === null))) {
+        const v = al_at(ov, 0n);
+        const ik = al_at(ov, 1n);
+        const nullThen = al_at(ov, 2n);
+        const lv = xalContractVar(v, vt);
+        const eNone = (al_truthy(nullThen) ? nth(1n, args) : nth(2n, args));
+        const eSome = (al_truthy(nullThen) ? nth(2n, args) : nth(1n, args));
+        const pn = xalContractProp(eNone, vt, tsigs, tenv);
+        const ps = xalContractProp(eSome, mapPut(vt, v, ik), tsigs, tenv);
+        if (((!(pn === null)) && (!(ps === null)))) {
+          return ("(match " + lv + " with | none => " + pn + " | some " + lv + " => " + ps + ")");
+        } else {
+          return null;
+        }
       } else {
-        return null;
+        const pc = xalContractProp(condE, vt, tsigs, tenv);
+        const vtT = xalVtAddNzFromPred(condE, vt);
+        const vtF = xalVtAddNzFromPred([sym("not"), condE], vt);
+        const pt = xalContractProp(nth(1n, args), vtT, tsigs, tenv);
+        const pf = xalContractProp(nth(2n, args), vtF, tsigs, tenv);
+        if (((!(pc === null)) && (!(pt === null)) && (!(pf === null)))) {
+          return ("(if _h : " + pc + " then " + pt + " else " + pf + ")");
+        } else {
+          return null;
+        }
       }
     } else {
       const rt = xalContractTerm(expr, vt, tsigs, tenv, sym("bool"));
@@ -1754,6 +1812,7 @@ function xalDecAtom(expr, vt, tsigs, tenv) {
       al_eq(k, sym("u8vec")) ||
       al_eq(k, sym("f32vec")) ||
       al_eq(k, sym("f64vec")) ||
+      al_eq(k, sym("bvec")) ||
       al_truthy(xalListKindP(k)) ||
       (pairp(k) && al_truthy(xalnTagP(k, sym("data")))))) {
       return ("sizeOf " + s);

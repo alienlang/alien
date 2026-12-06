@@ -36,6 +36,8 @@ xaeDefBBytesAt(xaeBBytesF64beAt, "bytes-f64be-at", 8n, bytesF64beAt);
 
 xaeDefB(xaeBF64VecMake, "f64-vec-make", f64VecMake, any, any);
 
+xaeDefB(xaeBVecMake, "vec-make", vecMake, any, any);
+
 xaeDefB(xaeBBytesAsciiUpcase, "bytes-ascii-upcase", bytesAsciiUpcase, str);
 
 xaeDefB(xaeBBytesAsciiDowncase, "bytes-ascii-downcase", bytesAsciiDowncase, str);
@@ -79,6 +81,7 @@ function xaeWordRegBuiltins(m) {
       sym("bytes-f32-at"),
       sym("bytes-f64be-at"),
       sym("f64-vec-make"),
+      sym("vec-make"),
       sym("bytes-ascii-upcase"),
       sym("bytes-ascii-downcase"),
       sym("bytes-xxh32"),
@@ -144,6 +147,10 @@ function xaeDispatchWord(bname, argVals, genv) {
     case sym("f64-vec-make"):
     {
       return xaeBF64VecMake(argVals, genv);
+    }
+    case sym("vec-make"):
+    {
+      return xaeBVecMake(argVals, genv);
     }
     case sym("bytes-ascii-upcase"):
     {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -384,15 +384,25 @@ export function xaSymMembersGen(tp: unknown): unknown {
   }
 }
 
-/** Closed singleton symbol members of a MONO-pass type (`"sym:x"` or `(or m ...)`), else `nil`. */
+/** Closed singleton symbol members of a MONO-pass type (`"sym:x"`, `(or m ...)`, or narrowed `(or-inf m ...)`), else `nil`. */
 export function xaSymMembersMono(tp: unknown): unknown {
   if (al_truthy(xaSymLitP(tp))) {
     return [tp];
-  } else if ((pairp(tp) && al_eq(head(tp), sym("or")) && al_truthy(xaSymAllLitP(tail(tp))))) {
+  } else if ((pairp(tp) &&
+    (al_eq(head(tp), sym("or")) || al_eq(head(tp), sym("or-inf"))) &&
+    al_truthy(xaSymAllLitP(tail(tp))))) {
     return tail(tp);
   } else {
     return null;
   }
+}
+
+/**
+ * Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
+ * and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
+ */
+export function xaSymOrInfP(tp: unknown): unknown {
+  return (pairp(tp) && (al_equal(head(tp), "or") && al_bool((!(xaNthSafe(2n, tp) === null)))));
 }
 
 /**
@@ -429,14 +439,22 @@ export function xaSymSymishP(tp: unknown): unknown {
 
 /**
  * Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
- * to `(or 'get 'post)`, mixing with non-singleton `sym` (or overflowing the union budget) widens cleanly to
- * `sym`, and any non-symbol side returns `nil` so the caller keeps its ordinary join.
+ * to `("or" ("sym:get" "sym:post") 'inf)`, mixing with non-singleton `sym` (or overflowing the union budget)
+ * widens cleanly to `sym`, and joining two identical DECLARED closed unions preserves declared provenance.
  */
 export function xaSymJoinGen(d1: unknown, d2: unknown): unknown {
   if ((al_equal(d1, "sym") && al_truthy(xaSymSymishP(d2)))) {
     return "sym";
   } else if ((al_equal(d2, "sym") && al_truthy(xaSymSymishP(d1)))) {
     return "sym";
+  } else if ((al_truthy(xaGtypOrP(d1)) &&
+    al_truthy(xaGtypOrP(d2)) &&
+    (xaSymOrInfP(d1) === null) &&
+    (xaSymOrInfP(d2) === null) &&
+    al_truthy(xaSymAllLitP(nth(1n, d1))) &&
+    al_truthy(xaSymAllLitP(nth(1n, d2))) &&
+    al_truthy(xaGtypOrSetEqP(nth(1n, d1), nth(1n, d2))))) {
+    return d1;
   } else {
     const a = xaSymMembersGen(d1);
     const b = xaSymMembersGen(d2);
@@ -449,7 +467,7 @@ export function xaSymJoinGen(d1: unknown, d2: unknown): unknown {
       } else if ((tail(ms) === null)) {
         return head(ms);
       } else {
-        return ["or", ms];
+        return ["or", ms, sym("inf")];
       }
     }
   }
@@ -595,7 +613,8 @@ export function xaSymNarrowWide(cur: unknown, nm: unknown, truth: unknown): unkn
 
 /**
  * Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
- * false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable).
+ * false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable). A multi-member
+ * narrowed remainder carries the `'inf` provenance marker so a catch-all `case` in that branch stays open.
  */
 export function xaSymNarrowIn(cur: unknown, nm: unknown, truth: unknown): unknown {
   const ms = xaSymMembersGen(cur);
@@ -616,7 +635,7 @@ export function xaSymNarrowIn(cur: unknown, nm: unknown, truth: unknown): unknow
     } else if ((tail(rest) === null)) {
       return cons(true, head(rest));
     } else {
-      return cons(true, ["or", rest]);
+      return cons(true, ["or", rest, sym("inf")]);
     }
   }
 }
@@ -661,9 +680,10 @@ export function xaSymEqTestPair(args: unknown, mset: unknown): unknown {
 
 /**
  * Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
- * unmutated local on its TRUE branch: `(local . "sym:<name>")`, or `nil` when the test proves nothing.
+ * unmutated local: `(local . "sym:<name>")` on its TRUE branch and `(local . (sym-not . <name>))` on its FALSE
+ * branch, or `nil` when the test proves nothing.
  */
-export function xaSymMonoEqFact(hn: unknown, args: unknown, env: unknown, funs: unknown, mset: unknown): unknown {
+export function xaSymMonoEqFact(hn: unknown, args: unknown, env: unknown, funs: unknown, mset: unknown, truth: unknown): unknown {
   if ((xaStrIn(xaBiName(hn), "eq", "equal") === null)) {
     return null;
   } else if (((xaBiAliasP(hn) === null) && (al_truthy(xaSbHasP(hn, env)) || al_truthy(xaSbHasP(hn, funs))))) {
@@ -675,7 +695,63 @@ export function xaSymMonoEqFact(hn: unknown, args: unknown, env: unknown, funs: 
     if (((pr === null) || (xaSbHasP(head(pr), env) === null))) {
       return null;
     } else {
-      return cons(head(pr), xaSymMk(tail(pr)));
+      return cons(head(pr), (al_truthy(truth) ? xaSymMk(tail(pr)) : cons(sym("sym-not"), tail(pr))));
+    }
+  }
+}
+
+/**
+ * Narrowing of a mono-pass local descriptor through a positive singleton equality (`"sym:<name>"`) or negative
+ * subtraction (`(sym-not . <name>)`), preserving an outer `(opt ...)` wrapper on the false branch.
+ */
+export function xaSymMonoRefine(tp: unknown, tgt: unknown): unknown {
+  const isopt = (pairp(tp) && al_eq(head(tp), sym("opt")));
+  const isoptS = (stringp(tp) ? xaTypIsOptP(tp) : null);
+  const inner = (al_truthy(isopt) ? tail(tp) : (al_truthy(isoptS) ? xaTypOptInner(tp) : tp));
+  const ms = xaSymMembersMono(inner);
+  if ((pairp(tgt) && al_eq(head(tgt), sym("sym-not")))) {
+    if ((ms === null)) {
+      return tp;
+    } else {
+      const rest = xaSymDropName(ms, tail(tgt), null);
+      if (al_equal(xaListLen(rest), xaListLen(ms))) {
+        return tp;
+      } else if ((rest === null)) {
+        if ((al_truthy(isopt) || al_truthy(isoptS))) {
+          return "nil";
+        } else {
+          return sym("dead");
+        }
+      } else if ((tail(rest) === null)) {
+        if ((al_truthy(isopt) || al_truthy(isoptS))) {
+          return ("opt:" + head(rest));
+        } else {
+          return head(rest);
+        }
+      } else {
+        const u = cons(sym("or-inf"), rest);
+        if ((al_truthy(isopt) || al_truthy(isoptS))) {
+          return cons(sym("opt"), u);
+        } else {
+          return u;
+        }
+      }
+    }
+  } else {
+    const nm = xaSymLitName(tgt);
+    if ((!(ms === null))) {
+      if (al_truthy(xaSymNameMemberP(nm, ms))) {
+        return tgt;
+      } else {
+        return sym("dead");
+      }
+    } else if (((inner === null) ||
+      al_equal(inner, 0n) ||
+      al_equal(inner, "sym") ||
+      al_equal(inner, "__err__"))) {
+      return tgt;
+    } else {
+      return tp;
     }
   }
 }
@@ -900,10 +976,9 @@ export function xaSymCaseExhP(ms: unknown, cls: unknown): unknown {
 
 /**
  * Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
- * whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
- * closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
- * rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
- * catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
+ * whether the form is total; every other scrutinee keeps the caller's `hasdef`. Declared closed unions of
+ * two or more members (`("or" ms)` without `'inf`) keep the unreachable-arm typo check even under a catch-all,
+ * while inferred branch joins and narrowed unions (`("or" ms 'inf)`) and lone singletons keep the open scan.
  */
 export function xaSymCaseChkGen(scrut: unknown, vt: unknown, cls: unknown, hasdef: unknown): unknown {
   if ((xaSymCaseScrutOkP(scrut) === null)) {
@@ -913,7 +988,10 @@ export function xaSymCaseChkGen(scrut: unknown, vt: unknown, cls: unknown, hasde
     if ((ms === null)) {
       return hasdef;
     } else {
-      return al_or(xaSymCaseVerify(ms, cls, null), () => hasdef);
+      return al_or(
+        xaSymCaseVerify(ms, cls, (pairp(tail(ms)) && al_bool((xaSymOrInfP(vt) === null)))),
+        () => hasdef
+      );
     }
   }
 }
@@ -949,20 +1027,21 @@ export function xaSymCaseChkEval(scrut: unknown, vt: unknown, cls: unknown, hasd
 
 /**
  * Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
- * message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
- * pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
- * annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
- * (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
+ * message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. Declared
+ * multi-member unions `(or ...)` keep the unreachable-arm check under a catch-all, while false-branch narrowed
+ * `(or-inf ...)` unions and lone singletons get the open scan.
  */
 export function xaSymCaseExhMono(scrut: unknown, cls: unknown, env: unknown, state: unknown): unknown {
   if ((xaSymCaseScrutOkP(scrut) === null)) {
     return null;
   } else {
-    const ms = xaSymMembersMono(xaTypInferVal(scrut, env, state));
+    const vt = xaTypInferVal(scrut, env, state);
+    const ms = xaSymMembersMono(vt);
+    const isinf = (pairp(vt) && al_eq(head(vt), sym("or-inf")));
     if ((ms === null)) {
       return null;
     } else {
-      return xaSymCaseVerify(ms, cls, pairp(tail(ms)));
+      return xaSymCaseVerify(ms, cls, (pairp(tail(ms)) && al_bool((isinf === null))));
     }
   }
 }
