@@ -1612,7 +1612,7 @@
   ;; uses conservative bounds; an inconclusive result defers to the encoder.
   (def- dry-run-reset-fits? ((root (res/Option lay/LayoutNode))
                              (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> bool
-    (if (> (len pres) 255)
+    (if (> (len pres) (p/AM-MAX-PRESENT-DEPTH))
       nil
       (let* ((has-root (res/some-p root))
              (a0 (reset-cost (+ (p/AM-AMBP-HDR-SIZE) (if has-root 7 2)) (if has-root 2 1)))

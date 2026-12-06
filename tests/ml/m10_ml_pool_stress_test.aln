@@ -89,7 +89,7 @@
 
 ;; Runs the C11 pool stress fixture under ASan+UBSan (-fno-sanitize-recover=all).
 (def- test-asan-ubsan! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (find-san-cc (list "-fsanitize=address,undefined") tmpdir)))
+  (let ((cc (find-san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") tmpdir)))
     (if (null cc)
       (progn (print "  [SKIP] Gate 2 ASan+UBSan pool stress: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)") t)
       (let ((bin (build-fixture! "ASan+UBSan" cc
